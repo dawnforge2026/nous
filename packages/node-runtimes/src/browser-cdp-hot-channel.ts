@@ -275,6 +275,365 @@ function parseKeyChord(rawKey: string): { descriptor: KeyDescriptor; modifiers: 
  * caching (`Target.attachToTarget({ targetId, flatten: true })`), automatic detachment cleanup,
  * idle timeout (`.unref()`), and `AbortSignal` support.
  */
+export interface CdpPointerActionResult {
+  matchedLocator?: string;
+  stableLocators?: string[];
+  tagName?: string;
+}
+
+export interface CdpFillActionResult {
+  matchedLocator?: string;
+  stableLocators?: string[];
+  isPasswordInput?: boolean;
+  inputNameHint?: string;
+}
+
+export interface CdpSelectActionResult {
+  matchedLocator?: string;
+  stableLocators?: string[];
+}
+
+export interface CdpStableLocatorInspection {
+  found: boolean;
+  locators: string[];
+  isPasswordInput: boolean;
+  inputNameHint?: string;
+  tagName?: string;
+}
+
+/**
+ * Shared in-page DOM helper injected into `Runtime.evaluate` for multi-candidate stable locator
+ * resolution (`CSS`, `css=...`, `role=<role>[name='...']`, `text=...`) and ranked stable
+ * locator extraction (`[data-testid]`, `#id`, `[aria-label]`, `[name]`, `role=...`, short CSS, `text=...`).
+ */
+function buildBrowserLocatorHelpersJs(): string {
+  return `
+    const isVisibleEl = (el) => {
+      if (!el || el.nodeType !== 1) return false;
+      const style = window.getComputedStyle(el);
+      if (!style || style.display === "none" || style.visibility === "hidden" || parseFloat(style.opacity || "1") === 0) {
+        return false;
+      }
+      const rect = el.getBoundingClientRect();
+      return rect.width > 0 && rect.height > 0;
+    };
+
+    const normText = (s) => String(s || "").replace(/\\s+/g, " ").trim();
+
+    const getImplicitRole = (el) => {
+      const explicit = (el.getAttribute && el.getAttribute("role") || "").trim().toLowerCase();
+      if (explicit) return explicit;
+      const tag = (el.tagName || "").toLowerCase();
+      if (tag === "button") return "button";
+      if (tag === "a" && el.hasAttribute("href")) return "link";
+      if (tag === "textarea") return "textbox";
+      if (tag === "select") return "combobox";
+      if (tag === "dialog") return "dialog";
+      if (tag === "option") return "option";
+      if (/^h[1-6]$/.test(tag)) return "heading";
+      if (tag === "input") {
+        const type = ((el.getAttribute("type") || el.type || "text") + "").toLowerCase();
+        if (type === "button" || type === "submit" || type === "reset") return "button";
+        if (type === "checkbox") return "checkbox";
+        if (type === "radio") return "radio";
+        return "textbox";
+      }
+      if (el.isContentEditable) return "textbox";
+      return "";
+    };
+
+    const getAccessibleName = (el) => {
+      if (!el || el.nodeType !== 1) return "";
+      const ariaLabel = normText(el.getAttribute && el.getAttribute("aria-label"));
+      if (ariaLabel) return ariaLabel;
+      const labelledBy = normText(el.getAttribute && el.getAttribute("aria-labelledby"));
+      if (labelledBy) {
+        const parts = labelledBy.split(/\\s+/).map((id) => {
+          const ref = document.getElementById(id);
+          return ref ? normText(ref.innerText || ref.textContent) : "";
+        }).filter(Boolean);
+        if (parts.length > 0) return parts.join(" ");
+      }
+      const tag = (el.tagName || "").toLowerCase();
+      if (tag === "input" || tag === "select" || tag === "textarea") {
+        if (el.id) {
+          const lbl = document.querySelector('label[for="' + CSS.escape(el.id) + '"]');
+          if (lbl) {
+            const t = normText(lbl.innerText || lbl.textContent);
+            if (t) return t;
+          }
+        }
+        const parentLbl = el.closest && el.closest("label");
+        if (parentLbl) {
+          const t = normText(parentLbl.innerText || parentLbl.textContent);
+          if (t) return t;
+        }
+        const type = ((el.getAttribute("type") || el.type || "") + "").toLowerCase();
+        if (type === "button" || type === "submit" || type === "reset") {
+          const v = normText(el.value);
+          if (v) return v;
+        }
+        const ph = normText(el.getAttribute("placeholder"));
+        if (ph) return ph;
+      }
+      const title = normText(el.getAttribute && el.getAttribute("title"));
+      if (title) return title;
+      const alt = normText(el.getAttribute && el.getAttribute("alt"));
+      if (alt) return alt;
+      return normText(el.innerText || el.textContent);
+    };
+
+    const isPasswordLikeEl = (el) => {
+      if (!el || el.nodeType !== 1) return false;
+      const type = ((el.getAttribute && el.getAttribute("type")) || el.type || "").toLowerCase();
+      if (type === "password") return true;
+      const ac = ((el.getAttribute && el.getAttribute("autocomplete")) || "").toLowerCase();
+      if (ac.includes("password") || ac === "one-time-code") return true;
+      const meta = [
+        el.id || "",
+        (el.getAttribute && el.getAttribute("name")) || "",
+        (el.getAttribute && el.getAttribute("aria-label")) || "",
+        (el.getAttribute && el.getAttribute("placeholder")) || "",
+      ].join(" ").toLowerCase();
+      return /\\b(?:password|passwd|pwd|passcode|secret|api[_-]?key|token|otp)\\b/i.test(meta);
+    };
+
+    const cssEscape = (val) => {
+      if (typeof CSS !== "undefined" && typeof CSS.escape === "function") {
+        return CSS.escape(val);
+      }
+      return String(val).replace(/[^a-zA-Z0-9_-]/g, (ch) => "\\\\" + ch);
+    };
+
+    const attrQuote = (val) => JSON.stringify(String(val));
+
+    const isUniqueCss = (sel, targetEl) => {
+      try {
+        const list = document.querySelectorAll(sel);
+        return list.length === 1 && list[0] === targetEl;
+      } catch {
+        return false;
+      }
+    };
+
+    const buildShortCssPath = (el) => {
+      const parts = [];
+      let cur = el;
+      let depth = 0;
+      while (cur && cur.nodeType === 1 && depth < 4) {
+        const tag = (cur.tagName || "").toLowerCase();
+        if (!tag || tag === "html" || tag === "body") break;
+        const dtid = cur.getAttribute && cur.getAttribute("data-testid");
+        if (dtid && dtid.length <= 64) {
+          parts.unshift('[data-testid=' + attrQuote(dtid) + ']');
+          break;
+        }
+        if (cur.id && cur.id.length <= 64 && !/^[0-9a-f]{8}-[0-9a-f]{4}-/i.test(cur.id)) {
+          parts.unshift("#" + cssEscape(cur.id));
+          break;
+        }
+        let seg = tag;
+        const clsList = Array.from(cur.classList || []).filter((c) => c && c.length <= 40 && !/^\\d/.test(c)).slice(0, 2);
+        if (clsList.length > 0) {
+          seg += clsList.map((c) => "." + cssEscape(c)).join("");
+        }
+        const parent = cur.parentElement;
+        if (parent) {
+          const sameTagSiblings = Array.from(parent.children).filter((s) => s.tagName === cur.tagName);
+          if (sameTagSiblings.length > 1) {
+            const idx = sameTagSiblings.indexOf(cur) + 1;
+            seg += ":nth-of-type(" + idx + ")";
+          }
+        }
+        parts.unshift(seg);
+        const candidate = parts.join(" > ");
+        if (isUniqueCss(candidate, el)) return candidate;
+        cur = parent;
+        depth += 1;
+      }
+      const joined = parts.join(" > ");
+      return joined && isUniqueCss(joined, el) ? joined : null;
+    };
+
+    const extractStableLocators = (el) => {
+      if (!el || el.nodeType !== 1) return [];
+      const out = [];
+      const add = (loc) => {
+        if (!loc || typeof loc !== "string") return;
+        const t = loc.trim();
+        if (!t || t.length > 512 || t.startsWith("-") || /^@e\\d+$/i.test(t)) return;
+        if (!out.includes(t) && out.length < 6) out.push(t);
+      };
+      for (const attr of ["data-testid", "data-test", "data-cy"]) {
+        const v = el.getAttribute && el.getAttribute(attr);
+        if (v && v.trim().length > 0 && v.trim().length <= 120) {
+          const sel = "[" + attr + "=" + attrQuote(v.trim()) + "]";
+          if (isUniqueCss(sel, el)) add(sel);
+        }
+      }
+      if (el.id && el.id.trim().length > 0 && el.id.trim().length <= 120) {
+        const sel = "#" + cssEscape(el.id.trim());
+        if (isUniqueCss(sel, el)) add(sel);
+      }
+      const aria = el.getAttribute && el.getAttribute("aria-label");
+      if (aria && aria.trim().length > 0 && aria.trim().length <= 120) {
+        const sel = "[aria-label=" + attrQuote(aria.trim()) + "]";
+        if (isUniqueCss(sel, el)) add(sel);
+      }
+      const nameAttr = el.getAttribute && el.getAttribute("name");
+      const tag = (el.tagName || "").toLowerCase();
+      if (nameAttr && nameAttr.trim().length > 0 && nameAttr.trim().length <= 120) {
+        const sel = tag + "[name=" + attrQuote(nameAttr.trim()) + "]";
+        if (isUniqueCss(sel, el)) add(sel);
+      }
+      const role = getImplicitRole(el);
+      const accName = getAccessibleName(el);
+      if (role && accName && accName.length <= 64 && !isPasswordLikeEl(el)) {
+        add("role=" + role + "[name=" + attrQuote(accName) + "]");
+      }
+      const shortCss = buildShortCssPath(el);
+      if (shortCss) add(shortCss);
+      if ((tag === "button" || tag === "a" || role === "button" || role === "link") && accName && accName.length <= 48 && !isPasswordLikeEl(el)) {
+        add("text=" + attrQuote(accName));
+      }
+      return out;
+    };
+
+    const queryLocatorElements = (rawLocator) => {
+      const loc = String(rawLocator || "").trim();
+      if (!loc || loc.startsWith("-") || /^@e\\d+$/i.test(loc)) return [];
+
+      if (/^css=/i.test(loc)) {
+        const css = loc.slice(4).trim();
+        if (!css) return [];
+        try {
+          return Array.from(document.querySelectorAll(css));
+        } catch {
+          return [];
+        }
+      }
+
+      const roleMatch = /^role=([a-z0-9_-]+)(?:\\[name=(?:"([^"]*)"|'([^']*)')\\])?$/i.exec(loc);
+      if (roleMatch) {
+        const targetRole = roleMatch[1].toLowerCase();
+        const targetName = (roleMatch[2] ?? roleMatch[3] ?? "").trim().toLowerCase();
+        const all = Array.from(document.querySelectorAll("*"));
+        const matches = [];
+        for (const el of all) {
+          if (getImplicitRole(el) !== targetRole) continue;
+          if (targetName) {
+            const name = getAccessibleName(el).toLowerCase();
+            if (name !== targetName) continue;
+          }
+          matches.push(el);
+        }
+        return matches;
+      }
+
+      if (/^text=/i.test(loc)) {
+        const rawText = loc.slice(5).trim();
+        if (!rawText) return [];
+        let exact = false;
+        let needle = rawText;
+        if (
+          (rawText.startsWith('"') && rawText.endsWith('"') && rawText.length >= 2) ||
+          (rawText.startsWith("'") && rawText.endsWith("'") && rawText.length >= 2)
+        ) {
+          exact = true;
+          needle = rawText.slice(1, -1);
+        }
+        const needleNorm = normText(needle).toLowerCase();
+        if (!needleNorm) return [];
+        const all = Array.from(document.querySelectorAll("button, a, [role='button'], [role='link'], input, label, li, span, div, p, h1, h2, h3, h4, h5, h6, td, th"));
+        const matched = [];
+        for (const el of all) {
+          const txt = normText(el.innerText || el.textContent).toLowerCase();
+          if (!txt) continue;
+          const ok = exact ? txt === needleNorm : txt.includes(needleNorm);
+          if (!ok) continue;
+          // Skip ancestors when a child element also matches (prefer deepest matching element)
+          const hasMatchingChild = Array.from(el.children || []).some((ch) => {
+            const ct = normText(ch.innerText || ch.textContent).toLowerCase();
+            return exact ? ct === needleNorm : ct.includes(needleNorm);
+          });
+          if (!hasMatchingChild) matched.push(el);
+        }
+        // Prefer interactive elements first
+        const isInteractive = (el) => {
+          const t = (el.tagName || "").toLowerCase();
+          const r = (el.getAttribute && el.getAttribute("role") || "").toLowerCase();
+          return t === "button" || t === "a" || t === "input" || r === "button" || r === "link";
+        };
+        matched.sort((a, b) => Number(isInteractive(b)) - Number(isInteractive(a)));
+        return matched;
+      }
+
+      try {
+        return Array.from(document.querySelectorAll(loc));
+      } catch {
+        return [];
+      }
+    };
+
+    const resolveFirstLocator = (locators, requireVisible) => {
+      for (const loc of locators) {
+        const els = queryLocatorElements(loc);
+        if (els.length === 0) continue;
+        if (requireVisible) {
+          const vis = els.find((el) => isVisibleEl(el));
+          if (vis) return { el: vis, matchedLocator: loc };
+        } else {
+          const vis = els.find((el) => isVisibleEl(el));
+          return { el: vis || els[0], matchedLocator: loc };
+        }
+      }
+      return null;
+    };
+  `;
+}
+
+function buildInlineSingleElLocatorExtractorJs(): string {
+  return `
+    const __isPw = (e) => {
+      const t = ((e.getAttribute && e.getAttribute("type")) || e.type || "").toLowerCase();
+      if (t === "password") return true;
+      const ac = ((e.getAttribute && e.getAttribute("autocomplete")) || "").toLowerCase();
+      if (ac.includes("password") || ac === "one-time-code") return true;
+      const m = [e.id || "", (e.getAttribute && e.getAttribute("name")) || "", (e.getAttribute && e.getAttribute("aria-label")) || "", (e.getAttribute && e.getAttribute("placeholder")) || ""].join(" ");
+      return /\\b(?:password|passwd|pwd|passcode|secret|api[_-]?key|token|otp)\\b/i.test(m);
+    };
+    const __stable = (e) => {
+      const out = [];
+      const add = (s) => { if (s && !s.startsWith("-") && !/^@e\\d+$/i.test(s) && !out.includes(s) && out.length < 6) out.push(s); };
+      const uniq = (sel) => { try { const n = document.querySelectorAll(sel); return n.length === 1 && n[0] === e; } catch { return false; } };
+      const esc = (v) => (typeof CSS !== "undefined" && typeof CSS.escape === "function" ? CSS.escape(v) : String(v).replace(/[^a-zA-Z0-9_-]/g, (c) => "\\\\" + c));
+      for (const a of ["data-testid", "data-test", "data-cy"]) {
+        const v = e.getAttribute && e.getAttribute(a);
+        if (v && v.trim() && v.trim().length <= 120) {
+          const sel = "[" + a + "=" + JSON.stringify(v.trim()) + "]";
+          if (uniq(sel)) add(sel);
+        }
+      }
+      if (e.id && e.id.trim() && e.id.trim().length <= 120) {
+        const sel = "#" + esc(e.id.trim());
+        if (uniq(sel)) add(sel);
+      }
+      const aria = e.getAttribute && e.getAttribute("aria-label");
+      if (aria && aria.trim() && aria.trim().length <= 120) {
+        const sel = "[aria-label=" + JSON.stringify(aria.trim()) + "]";
+        if (uniq(sel)) add(sel);
+      }
+      const nm = e.getAttribute && e.getAttribute("name");
+      const tag = (e.tagName || "").toLowerCase();
+      if (nm && nm.trim() && nm.trim().length <= 120) {
+        const sel = tag + "[name=" + JSON.stringify(nm.trim()) + "]";
+        if (uniq(sel)) add(sel);
+      }
+      return out;
+    };
+  `;
+}
+
 export class CdpBrowserConnection {
   private readonly ws: WebSocket;
   private readonly commandTimeoutMs: number;
@@ -1131,9 +1490,16 @@ export class BrowserCdpHotChannelPool {
     selector: string,
     kind: "click" | "dblclick" | "hover",
     opts: { signal?: AbortSignal; timeoutMs?: number } = {},
-  ): Promise<void> {
+  ): Promise<CdpPointerActionResult> {
     const selJson = JSON.stringify(selector);
-    const box = await this.evaluateValue<{ ok: boolean; x?: number; y?: number; reason?: string }>(
+    const box = await this.evaluateValue<{
+      ok: boolean;
+      x?: number;
+      y?: number;
+      stableLocators?: string[];
+      tagName?: string;
+      reason?: string;
+    }>(
       conn,
       sessionId,
       `(() => {
@@ -1146,10 +1512,13 @@ export class BrowserCdpHotChannelPool {
         if (rect.width <= 0 || rect.height <= 0) {
           return { ok: false, reason: "Element is not visible (zero bounding box)" };
         }
+        ${buildInlineSingleElLocatorExtractorJs()}
         return {
           ok: true,
           x: rect.left + rect.width / 2,
           y: rect.top + rect.height / 2,
+          stableLocators: __stable(el),
+          tagName: (el.tagName || "").toLowerCase(),
         };
       })()`,
       opts,
@@ -1165,7 +1534,13 @@ export class BrowserCdpHotChannelPool {
       { type: "mouseMoved", x: box.x, y: box.y, button: "none", buttons: 0 },
       cmdOpts,
     );
-    if (kind === "hover") return;
+    if (kind === "hover") {
+      return {
+        matchedLocator: selector,
+        stableLocators: box.stableLocators,
+        tagName: box.tagName,
+      };
+    }
 
     const clicks = kind === "dblclick" ? 2 : 1;
     for (let clickCount = 1; clickCount <= clicks; clickCount += 1) {
@@ -1180,6 +1555,92 @@ export class BrowserCdpHotChannelPool {
         cmdOpts,
       );
     }
+    return {
+      matchedLocator: selector,
+      stableLocators: box.stableLocators,
+      tagName: box.tagName,
+    };
+  }
+
+  public async pointerActionLocators(
+    conn: CdpBrowserConnection,
+    sessionId: string,
+    locators: readonly string[],
+    kind: "click" | "dblclick" | "hover",
+    opts: { signal?: AbortSignal; timeoutMs?: number } = {},
+  ): Promise<CdpPointerActionResult> {
+    const locsJson = JSON.stringify(locators);
+    const box = await this.evaluateValue<{
+      ok: boolean;
+      x?: number;
+      y?: number;
+      matchedLocator?: string;
+      stableLocators?: string[];
+      tagName?: string;
+      reason?: string;
+    }>(
+      conn,
+      sessionId,
+      `(() => {
+        ${buildBrowserLocatorHelpersJs()}
+        const resolved = resolveFirstLocator(${locsJson}, true) || resolveFirstLocator(${locsJson}, false);
+        if (!resolved) return { ok: false, reason: "Element not found" };
+        const el = resolved.el;
+        if (typeof el.scrollIntoView === "function") {
+          el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
+        }
+        const rect = el.getBoundingClientRect();
+        if (rect.width <= 0 || rect.height <= 0) {
+          return { ok: false, reason: "Element is not visible (zero bounding box)" };
+        }
+        return {
+          ok: true,
+          x: rect.left + rect.width / 2,
+          y: rect.top + rect.height / 2,
+          matchedLocator: resolved.matchedLocator,
+          stableLocators: extractStableLocators(el),
+          tagName: (el.tagName || "").toLowerCase(),
+        };
+      })()`,
+      opts,
+    );
+
+    if (!box?.ok || typeof box.x !== "number" || typeof box.y !== "number") {
+      throw new Error(`${box?.reason || "Element not found"}: ${locators.join(" | ")}`);
+    }
+
+    const cmdOpts = { sessionId, signal: opts.signal, timeoutMs: opts.timeoutMs };
+    await conn.send(
+      "Input.dispatchMouseEvent",
+      { type: "mouseMoved", x: box.x, y: box.y, button: "none", buttons: 0 },
+      cmdOpts,
+    );
+    if (kind === "hover") {
+      return {
+        matchedLocator: box.matchedLocator,
+        stableLocators: box.stableLocators,
+        tagName: box.tagName,
+      };
+    }
+
+    const clicks = kind === "dblclick" ? 2 : 1;
+    for (let clickCount = 1; clickCount <= clicks; clickCount += 1) {
+      await conn.send(
+        "Input.dispatchMouseEvent",
+        { type: "mousePressed", x: box.x, y: box.y, button: "left", buttons: 1, clickCount },
+        cmdOpts,
+      );
+      await conn.send(
+        "Input.dispatchMouseEvent",
+        { type: "mouseReleased", x: box.x, y: box.y, button: "left", buttons: 0, clickCount },
+        cmdOpts,
+      );
+    }
+    return {
+      matchedLocator: box.matchedLocator,
+      stableLocators: box.stableLocators,
+      tagName: box.tagName,
+    };
   }
 
   public async fill(
@@ -1188,10 +1649,16 @@ export class BrowserCdpHotChannelPool {
     selector: string,
     value: string,
     opts: { signal?: AbortSignal; timeoutMs?: number } = {},
-  ): Promise<void> {
+  ): Promise<CdpFillActionResult> {
     const selJson = JSON.stringify(selector);
     const valJson = JSON.stringify(value);
-    const res = await this.evaluateValue<{ ok: boolean; reason?: string }>(
+    const res = await this.evaluateValue<{
+      ok: boolean;
+      reason?: string;
+      stableLocators?: string[];
+      isPasswordInput?: boolean;
+      inputNameHint?: string;
+    }>(
       conn,
       sessionId,
       `(() => {
@@ -1199,6 +1666,10 @@ export class BrowserCdpHotChannelPool {
         if (!el) return { ok: false, reason: "Element not found" };
         if (typeof el.focus === "function") el.focus();
         const tag = (el.tagName || "").toLowerCase();
+        ${buildInlineSingleElLocatorExtractorJs()}
+        const isPasswordInput = __isPw(el);
+        const inputNameHint = (el.getAttribute && (el.getAttribute("name") || el.getAttribute("id") || el.getAttribute("aria-label"))) || "";
+        const stableLocators = __stable(el);
         const nextVal = ${valJson};
         if (tag === "input" || tag === "textarea") {
           const proto = tag === "textarea" ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
@@ -1210,13 +1681,13 @@ export class BrowserCdpHotChannelPool {
           }
           el.dispatchEvent(new Event("input", { bubbles: true }));
           el.dispatchEvent(new Event("change", { bubbles: true }));
-          return { ok: true };
+          return { ok: true, stableLocators, isPasswordInput, inputNameHint };
         }
         if (el.isContentEditable) {
           el.textContent = nextVal;
           el.dispatchEvent(new Event("input", { bubbles: true }));
           el.dispatchEvent(new Event("change", { bubbles: true }));
-          return { ok: true };
+          return { ok: true, stableLocators, isPasswordInput, inputNameHint };
         }
         return { ok: false, reason: "Target element is not fillable" };
       })()`,
@@ -1225,6 +1696,87 @@ export class BrowserCdpHotChannelPool {
     if (!res?.ok) {
       throw new Error(`${res?.reason || "Fill failed"}: ${selector}`);
     }
+    return {
+      matchedLocator: selector,
+      stableLocators: res.stableLocators,
+      isPasswordInput: res.isPasswordInput,
+      inputNameHint: res.inputNameHint,
+    };
+  }
+
+  public async fillLocators(
+    conn: CdpBrowserConnection,
+    sessionId: string,
+    locators: readonly string[],
+    value: string,
+    opts: { signal?: AbortSignal; timeoutMs?: number } = {},
+  ): Promise<CdpFillActionResult> {
+    const locsJson = JSON.stringify(locators);
+    const valJson = JSON.stringify(value);
+    const res = await this.evaluateValue<{
+      ok: boolean;
+      reason?: string;
+      matchedLocator?: string;
+      stableLocators?: string[];
+      isPasswordInput?: boolean;
+      inputNameHint?: string;
+    }>(
+      conn,
+      sessionId,
+      `(() => {
+        ${buildBrowserLocatorHelpersJs()}
+        const resolved = resolveFirstLocator(${locsJson}, true) || resolveFirstLocator(${locsJson}, false);
+        if (!resolved) return { ok: false, reason: "Element not found" };
+        const el = resolved.el;
+        if (typeof el.focus === "function") el.focus();
+        const tag = (el.tagName || "").toLowerCase();
+        const isPasswordInput = isPasswordLikeEl(el);
+        const inputNameHint = (el.getAttribute && (el.getAttribute("name") || el.getAttribute("id") || el.getAttribute("aria-label"))) || "";
+        const stableLocators = extractStableLocators(el);
+        const nextVal = ${valJson};
+        if (tag === "input" || tag === "textarea") {
+          const proto = tag === "textarea" ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+          const desc = Object.getOwnPropertyDescriptor(proto, "value");
+          if (desc && typeof desc.set === "function") {
+            desc.set.call(el, nextVal);
+          } else {
+            el.value = nextVal;
+          }
+          el.dispatchEvent(new Event("input", { bubbles: true }));
+          el.dispatchEvent(new Event("change", { bubbles: true }));
+          return {
+            ok: true,
+            matchedLocator: resolved.matchedLocator,
+            stableLocators,
+            isPasswordInput,
+            inputNameHint,
+          };
+        }
+        if (el.isContentEditable) {
+          el.textContent = nextVal;
+          el.dispatchEvent(new Event("input", { bubbles: true }));
+          el.dispatchEvent(new Event("change", { bubbles: true }));
+          return {
+            ok: true,
+            matchedLocator: resolved.matchedLocator,
+            stableLocators,
+            isPasswordInput,
+            inputNameHint,
+          };
+        }
+        return { ok: false, reason: "Target element is not fillable" };
+      })()`,
+      opts,
+    );
+    if (!res?.ok) {
+      throw new Error(`${res?.reason || "Fill failed"}: ${locators.join(" | ")}`);
+    }
+    return {
+      matchedLocator: res.matchedLocator,
+      stableLocators: res.stableLocators,
+      isPasswordInput: res.isPasswordInput,
+      inputNameHint: res.inputNameHint,
+    };
   }
 
   public async insertText(
@@ -1286,11 +1838,15 @@ export class BrowserCdpHotChannelPool {
     value: string,
     by: "value" | "label",
     opts: { signal?: AbortSignal; timeoutMs?: number } = {},
-  ): Promise<void> {
+  ): Promise<CdpSelectActionResult> {
     const selJson = JSON.stringify(selector);
     const valJson = JSON.stringify(value);
     const byJson = JSON.stringify(by);
-    const res = await this.evaluateValue<{ ok: boolean; reason?: string }>(
+    const res = await this.evaluateValue<{
+      ok: boolean;
+      reason?: string;
+      stableLocators?: string[];
+    }>(
       conn,
       sessionId,
       `(() => {
@@ -1311,13 +1867,308 @@ export class BrowserCdpHotChannelPool {
         match.selected = true;
         el.dispatchEvent(new Event("input", { bubbles: true }));
         el.dispatchEvent(new Event("change", { bubbles: true }));
-        return { ok: true };
+        ${buildInlineSingleElLocatorExtractorJs()}
+        return { ok: true, stableLocators: __stable(el) };
       })()`,
       opts,
     );
     if (!res?.ok) {
       throw new Error(`${res?.reason || "Select failed"}: ${selector}`);
     }
+    return {
+      matchedLocator: selector,
+      stableLocators: res.stableLocators,
+    };
+  }
+
+  public async selectLocators(
+    conn: CdpBrowserConnection,
+    sessionId: string,
+    locators: readonly string[],
+    value: string,
+    by: "value" | "label",
+    opts: { signal?: AbortSignal; timeoutMs?: number } = {},
+  ): Promise<CdpSelectActionResult> {
+    const locsJson = JSON.stringify(locators);
+    const valJson = JSON.stringify(value);
+    const byJson = JSON.stringify(by);
+    const res = await this.evaluateValue<{
+      ok: boolean;
+      reason?: string;
+      matchedLocator?: string;
+      stableLocators?: string[];
+    }>(
+      conn,
+      sessionId,
+      `(() => {
+        ${buildBrowserLocatorHelpersJs()}
+        const resolved = resolveFirstLocator(${locsJson}, true) || resolveFirstLocator(${locsJson}, false);
+        const el = resolved ? resolved.el : null;
+        if (!el || (el.tagName || "").toLowerCase() !== "select") {
+          return { ok: false, reason: "Select element not found" };
+        }
+        const by = ${byJson};
+        const targetVal = ${valJson};
+        const options = Array.from(el.options || []);
+        const match = options.find((opt) =>
+          by === "label"
+            ? opt.label === targetVal || (opt.textContent || "").trim() === targetVal
+            : opt.value === targetVal,
+        );
+        if (!match) return { ok: false, reason: "Option not found" };
+        el.value = match.value;
+        match.selected = true;
+        el.dispatchEvent(new Event("input", { bubbles: true }));
+        el.dispatchEvent(new Event("change", { bubbles: true }));
+        return {
+          ok: true,
+          matchedLocator: resolved.matchedLocator,
+          stableLocators: extractStableLocators(el),
+        };
+      })()`,
+      opts,
+    );
+    if (!res?.ok) {
+      throw new Error(`${res?.reason || "Select failed"}: ${locators.join(" | ")}`);
+    }
+    return {
+      matchedLocator: res.matchedLocator,
+      stableLocators: res.stableLocators,
+    };
+  }
+
+  public async getTextLocators(
+    conn: CdpBrowserConnection,
+    sessionId: string,
+    locators: readonly string[],
+    opts: { signal?: AbortSignal; timeoutMs?: number } = {},
+  ): Promise<{ matchedLocator: string; text: string; stableLocators?: string[] }> {
+    const locsJson = JSON.stringify(locators);
+    const result = await this.evaluateValue<{
+      found: boolean;
+      text?: string;
+      matchedLocator?: string;
+      stableLocators?: string[];
+    }>(
+      conn,
+      sessionId,
+      `(() => {
+        ${buildBrowserLocatorHelpersJs()}
+        const resolved = resolveFirstLocator(${locsJson}, false);
+        if (!resolved) return { found: false };
+        const el = resolved.el;
+        return {
+          found: true,
+          matchedLocator: resolved.matchedLocator,
+          text: String(el.innerText ?? el.textContent ?? "").trim(),
+          stableLocators: extractStableLocators(el),
+        };
+      })()`,
+      opts,
+    );
+    if (!result?.found || !result.matchedLocator) {
+      throw new Error(`Element not found for locators: ${locators.join(" | ")}`);
+    }
+    return {
+      matchedLocator: result.matchedLocator,
+      text: result.text ?? "",
+      stableLocators: result.stableLocators,
+    };
+  }
+
+  public async existsLocators(
+    conn: CdpBrowserConnection,
+    sessionId: string,
+    locators: readonly string[],
+    timeoutMs: number,
+    opts: { signal?: AbortSignal } = {},
+  ): Promise<{ found: boolean; matchedLocator?: string }> {
+    const locsJson = JSON.stringify(locators);
+    const deadline = Date.now() + Math.max(1, timeoutMs);
+    const checkExpr = `(() => {
+      ${buildBrowserLocatorHelpersJs()}
+      const resolved = resolveFirstLocator(${locsJson}, true);
+      if (!resolved) return { found: false };
+      return { found: true, matchedLocator: resolved.matchedLocator };
+    })()`;
+
+    while (true) {
+      const remaining = deadline - Date.now();
+      const res = await this.evaluateValue<{ found: boolean; matchedLocator?: string }>(
+        conn,
+        sessionId,
+        checkExpr,
+        {
+          signal: opts.signal,
+          timeoutMs: Math.max(500, remaining + 500),
+        },
+      );
+      if (res?.found) return res;
+      if (Date.now() >= deadline) return { found: false };
+      await sleepAbortable(
+        Math.min(POLL_INTERVAL_MS, Math.max(1, deadline - Date.now())),
+        opts.signal,
+      );
+    }
+  }
+
+  public async waitForLocators(
+    conn: CdpBrowserConnection,
+    sessionId: string,
+    locators: readonly string[],
+    state: "visible" | "hidden" | "attached" | "detached",
+    timeoutMs: number,
+    opts: { signal?: AbortSignal } = {},
+  ): Promise<{ matchedLocator?: string }> {
+    const locsJson = JSON.stringify(locators);
+    const stateJson = JSON.stringify(state);
+    const deadline = Date.now() + Math.max(1, timeoutMs);
+    const checkExpr = `(() => {
+      ${buildBrowserLocatorHelpersJs()}
+      const locs = ${locsJson};
+      const state = ${stateJson};
+      if (state === "visible") {
+        const res = resolveFirstLocator(locs, true);
+        return res ? { satisfied: true, matchedLocator: res.matchedLocator } : { satisfied: false };
+      }
+      if (state === "attached") {
+        const res = resolveFirstLocator(locs, false);
+        return res ? { satisfied: true, matchedLocator: res.matchedLocator } : { satisfied: false };
+      }
+      if (state === "hidden") {
+        const res = resolveFirstLocator(locs, true);
+        return { satisfied: !res };
+      }
+      const res = resolveFirstLocator(locs, false);
+      return { satisfied: !res };
+    })()`;
+
+    while (true) {
+      const remaining = deadline - Date.now();
+      const res = await this.evaluateValue<{ satisfied: boolean; matchedLocator?: string }>(
+        conn,
+        sessionId,
+        checkExpr,
+        {
+          signal: opts.signal,
+          timeoutMs: Math.max(500, remaining + 500),
+        },
+      );
+      if (res?.satisfied) {
+        return { ...(res.matchedLocator ? { matchedLocator: res.matchedLocator } : {}) };
+      }
+      if (Date.now() >= deadline) {
+        throw new Error(
+          `Timed out after ${timeoutMs}ms waiting for locators (${state}): ${locators.join(" | ")}`,
+        );
+      }
+      await sleepAbortable(
+        Math.min(POLL_INTERVAL_MS, Math.max(1, deadline - Date.now())),
+        opts.signal,
+      );
+    }
+  }
+
+  public async scrollLocators(
+    conn: CdpBrowserConnection,
+    sessionId: string,
+    params:
+      | { direction: "up" | "down" | "left" | "right"; amount: number; locators?: readonly string[] }
+      | { locators: readonly string[] },
+    opts: { signal?: AbortSignal; timeoutMs?: number } = {},
+  ): Promise<{ matchedLocator?: string }> {
+    if ("direction" in params) {
+      const dx =
+        params.direction === "left"
+          ? -params.amount
+          : params.direction === "right"
+            ? params.amount
+            : 0;
+      const dy =
+        params.direction === "up"
+          ? -params.amount
+          : params.direction === "down"
+            ? params.amount
+            : 0;
+      const locsJson = params.locators && params.locators.length > 0 ? JSON.stringify(params.locators) : "null";
+      const res = await this.evaluateValue<{ ok: boolean; reason?: string; matchedLocator?: string }>(
+        conn,
+        sessionId,
+        `(() => {
+          ${buildBrowserLocatorHelpersJs()}
+          const locs = ${locsJson};
+          if (locs) {
+            const resolved = resolveFirstLocator(locs, false);
+            if (!resolved) return { ok: false, reason: "Scroll container not found" };
+            resolved.el.scrollBy(${dx}, ${dy});
+            return { ok: true, matchedLocator: resolved.matchedLocator };
+          }
+          window.scrollBy(${dx}, ${dy});
+          return { ok: true };
+        })()`,
+        opts,
+      );
+      if (!res?.ok) {
+        throw new Error(`${res?.reason || "Scroll failed"}`);
+      }
+      return { ...(res.matchedLocator ? { matchedLocator: res.matchedLocator } : {}) };
+    }
+
+    const locsJson = JSON.stringify(params.locators);
+    const res = await this.evaluateValue<{ ok: boolean; reason?: string; matchedLocator?: string }>(
+      conn,
+      sessionId,
+      `(() => {
+        ${buildBrowserLocatorHelpersJs()}
+        const resolved = resolveFirstLocator(${locsJson}, false);
+        if (!resolved) return { ok: false, reason: "Element not found" };
+        resolved.el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
+        return { ok: true, matchedLocator: resolved.matchedLocator };
+      })()`,
+      opts,
+    );
+    if (!res?.ok) {
+      throw new Error(`${res?.reason || "Scroll into view failed"}: ${params.locators.join(" | ")}`);
+    }
+    return { ...(res.matchedLocator ? { matchedLocator: res.matchedLocator } : {}) };
+  }
+
+  public async inspectStableLocators(
+    conn: CdpBrowserConnection,
+    sessionId: string,
+    targetSelector?: string,
+    opts: { signal?: AbortSignal; timeoutMs?: number } = {},
+  ): Promise<CdpStableLocatorInspection> {
+    const selJson = targetSelector ? JSON.stringify(targetSelector) : "null";
+    const res = await this.evaluateValue<CdpStableLocatorInspection>(
+      conn,
+      sessionId,
+      `(() => {
+        ${buildBrowserLocatorHelpersJs()}
+        const sel = ${selJson};
+        let el = null;
+        if (sel && !/^@e\\d+$/i.test(sel.trim())) {
+          const resolved = resolveFirstLocator([sel], true) || resolveFirstLocator([sel], false);
+          el = resolved ? resolved.el : null;
+        } else {
+          const active = document.activeElement;
+          if (active && active !== document.body && active !== document.documentElement) {
+            el = active;
+          }
+        }
+        if (!el) return { found: false, locators: [], isPasswordInput: false };
+        const inputNameHint = (el.getAttribute && (el.getAttribute("name") || el.getAttribute("id") || el.getAttribute("aria-label"))) || undefined;
+        return {
+          found: true,
+          locators: extractStableLocators(el),
+          isPasswordInput: isPasswordLikeEl(el),
+          ...(inputNameHint ? { inputNameHint } : {}),
+          tagName: (el.tagName || "").toLowerCase(),
+        };
+      })()`,
+      opts,
+    );
+    return res ?? { found: false, locators: [], isPasswordInput: false };
   }
 
   public async scroll(

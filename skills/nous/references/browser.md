@@ -4,7 +4,7 @@ Use Nous browser automation for web navigation, UI verification, form entry, scr
 
 ## Native MCP Tools for Bots (`nous_browser_*`)
 
-Agents running inside Nous sessions receive 6 native Hub-controlled MCP tools via `ControlledToolGateway` (no shell wrappers needed):
+Agents running inside Nous sessions receive 7 native Hub-controlled MCP tools via `ControlledToolGateway` (no shell wrappers needed):
 
 | MCP Tool | Purpose | Security & Lifecycle |
 | :--- | :--- | :--- |
@@ -14,6 +14,7 @@ Agents running inside Nous sessions receive 6 native Hub-controlled MCP tools vi
 | `nous_browser_sso_probe` | Check SSO cookie health (`healthy` \| `expired` \| `error`) for a profile | Base **`L1`**. Redacts sensitive URL query parameters before returning and persists health metadata in `browser_profiles_meta`. |
 | `nous_browser_close` | Release a specific `leaseId` or `closeAll: true` for the caller session | Base **`L1`**. Ownership-checked; keeps shared Chrome daemon alive for sibling tabs. |
 | `nous_browser_request_takeover` | Request non-blocking human takeover (`nodeId?`, `profileId`, `leaseId?`, `reason`, `hintUrl?`, `checkUrl?`, `loginUrlPattern?`) for SSO login, 2FA, or CAPTCHA | Base **`L1`** (Owner only; **`L0` blocked**). **Never blocks synchronously** — pauses the lease, captures an optional redacted thumbnail (`ArtifactRef`), returns an immediate `async_handoff` receipt, and auto-resumes the Bot once the user hands back. |
+| `nous_browser_flow` | Manage and execute compiled 0-LLM deterministic `BrowserFlow` specs (`operation`: `list` \| `get` \| `save` \| `compile` \| `run` \| `heal` \| `delete`) stored in the user's private Knowledge repo (`browser-flows/<slug>.json`) | Base **`L1`** (Owner only; **`L0` blocked**). Rejects `@eN` refs, `upload`/`eval`/`cdp`/`script`, and any hardcoded secrets (`assertNoSecrets`). Runs deterministically over the loopback CDP hot channel (0 LLM turns, 0 CLI spawns), enforces strict domain intersection + Hard-Stop pause, and returns single-point `needs_heal` payloads on UI drift. |
 
 - **Async Human Takeover Handoff (`nous_browser_request_takeover`)**:
   1. Bot calls `nous_browser_request_takeover` when it hits login/SSO/2FA/verification and receives an immediate `{ takeoverId, status: "waiting_human", mode: "async_handoff", instruction }` receipt — the Bot stops browser calls, briefly tells the user why takeover is needed, and ends its turn.
@@ -88,6 +89,16 @@ nous browser action --node <nodeId> --lease <leaseId> --action errors --json
 # 4. Probe SSO cookie health (healthy | expired | error)
 nous browser sso-probe --node <nodeId> --profile work-sso --url https://app.example.com --login-pattern "/login" --json
 
+# 4b. Compiled 0-LLM Browser Flows (stored in private Knowledge repo `browser-flows/<slug>.json`)
+nous browser flow list --json
+nous browser flow get <slug> --json
+nous browser flow save --file ./my-flow.json --json
+nous browser flow compile --slug my-flow --name "My Flow" --lease <leaseId> --save --json
+nous browser flow run my-flow --profile work-sso --node <nodeId> --inputs-json '{"query":"alpha"}' --json
+nous browser flow heal my-flow --step-index 4 --locators '[data-testid="submit-v2"]' --locators '#submit-v2' \
+  --replay-remaining --lease <leaseId> --json
+nous browser flow delete my-flow --json
+
 # 5. Always release the tab lease when done (keeps shared Chrome host alive for sibling tabs)
 nous browser release --node <nodeId> --lease <leaseId> --json
 ```
@@ -118,6 +129,11 @@ nous browser release --node <nodeId> --lease <leaseId> --json
 | **Context (2)** | `frame` | `--target <main\|iframeSelector>` |
 | | `dialog` | `--dialog-action status\|accept\|dismiss`, optional `--value <promptText>` |
 | **Code-Mode (1)** | `script` | `--script <code\|@file>` or `--script-stdin`, `--max-ops <1..80>` (default `40`), `--timeout-ms <1..60000>` (default `25000`), `--final-observe delta_snapshot\|snapshot\|url\|none` (default `delta_snapshot`). Runs in an isolated `worker_threads` + `vm.Context` (`codeGeneration: { strings: false, wasm: false }`, empty `env: {}`, zero host APIs) exposing only frozen `page.*` (`open`, `back`, `forward`, `reload`, `url`, `click`, `dblclick`, `hover`, `fill`, `insertText`, `press`, `select`, `scroll`, `waitFor`, `exists`, `frame`, `dialog`, `snapshot`, `text`, `extract`, `sleep`) and bounded `log(...)`. Enforces per-op domain/scheme containment, zero-argv `fill`/`insertText`, and immediate Hard-Stop on human takeover pause (terminates Worker and discards buffered logs). |
+
+## Compiled 0-LLM Deterministic Browser Flows & Single-Point Self-Healing
+- **Check Existing Flows First (`nous_browser_flow(operation="run")`)**: For recurring or regression web workflows (dashboards, report filters, table exports, UI smoke checks), check `nous_browser_flow(operation="list")` and run an existing flow directly via `nous_browser_flow(operation="run", slug=..., inputs=...)`. Compiled flows execute deterministically over the loopback CDP hot channel with **0 LLM turns and 0 CLI spawns** (supporting ranked multi-candidate locators: CSS, `css=...`, `role=<role>[name='...']`, `text=...`, plus `dismiss_if_present` / `optional` skipping and structured assertions).
+- **Compile Proven Interactions (`operation="compile"`)**: After completing a recurring flow interactively or via Code-Mode `script`, call `nous_browser_flow(operation="compile", slug=..., name=..., leaseId=..., save=true)` to upgrade recorded actions into ranked stable locators (`[data-testid]`, `#id`, `[aria-label]`, `role=...`, short CSS, `text=...`), strip `@eN` refs, automatically parameterize sensitive/password inputs into `{{inputs.<key>}}`, and commit cleanly into the user's private Knowledge repo (`browser-flows/<slug>.json` — strictly secret-checked via `assertNoSecrets`).
+- **1-Turn Single-Point Self-Healing (`needs_heal` -> `operation="heal"`)**: When minor UI drift breaks a step locator, `run` returns `{ status: "needs_heal", failedStepIndex, failedStep, triedLocators, error, snapshot }` (security blocks like `BROWSER_DOMAIN_BLOCKED` fail hard and never downgrade to `needs_heal`). Inspect the single fresh `snapshot` to pick updated stable locators (never `@eN`) and call `nous_browser_flow(operation="heal", slug=..., stepIndex=failedStepIndex, newLocators=[...], replayRemaining=true)` to bump `version` & `selfHealCount`, persist to KnowledgeRepo, and immediately resume the remaining steps in 1 turn.
 
 ## Fast Browser Subagent Pattern & Takeover Passthrough
 - **Delegate Heavy Browser Exploration to a Lightweight Subagent**: For multi-step web exploration, scraping, or UI verification, the parent Bot should delegate via `nous_bot_delegate` (single workflow) or `nous_bot_delegate_batch` (parallel fan-out) with:

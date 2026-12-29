@@ -192,7 +192,7 @@ export class BrowserLeaseRegistry {
 
 export function classifyBrowserRpcError(
   err: unknown,
-): { status: 400 | 403 | 404 | 422 | 502 | 503 | 504; body: { error: string; message: string } } | null {
+): { status: 400 | 403 | 404 | 409 | 422 | 502 | 503 | 504; body: { error: string; message: string } } | null {
   if (err instanceof NodeNotConnectedError) {
     return { status: 503, body: { error: "NODE_OFFLINE", message: redactSecrets(err.message) } };
   }
@@ -210,6 +210,18 @@ export function classifyBrowserRpcError(
     }
     if (/\bBROWSER_SCHEME_BLOCKED\b/.test(msg)) {
       return { status: 400, body: { error: "BROWSER_SCHEME_BLOCKED", message: safeMsg } };
+    }
+    if (/\bBROWSER_FLOW_INVALID_INPUT\b/.test(msg)) {
+      return { status: 400, body: { error: "BROWSER_FLOW_INVALID_INPUT", message: safeMsg } };
+    }
+    if (/\bBROWSER_FLOW_COMPILE_EMPTY\b/.test(msg)) {
+      return { status: 400, body: { error: "BROWSER_FLOW_COMPILE_EMPTY", message: safeMsg } };
+    }
+    if (/\bSECRET_DETECTED\b/.test(msg)) {
+      return { status: 400, body: { error: "SECRET_DETECTED", message: safeMsg } };
+    }
+    if (/\bPROFILE_IN_HUMAN_TAKEOVER\b/.test(msg)) {
+      return { status: 409, body: { error: "PROFILE_IN_HUMAN_TAKEOVER", message: safeMsg } };
     }
     if (/\bBROWSER_SCRIPT_OP_FORBIDDEN\b/.test(msg)) {
       return { status: 403, body: { error: "BROWSER_SCRIPT_OP_FORBIDDEN", message: safeMsg } };

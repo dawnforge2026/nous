@@ -8,6 +8,8 @@ export * from "./interactive-pty.js";
 export * from "./browser-bridge.js";
 export * from "./browser-cdp-hot-channel.js";
 export * from "./browser-concurrency-gate.js";
+export * from "./browser-flow-compiler.js";
+export * from "./browser-flow-runner.js";
 export * from "./browser-script-runner.js";
 export * from "./browser-bench.js";
 export * from "./desktop-cua.js";

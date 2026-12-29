@@ -516,4 +516,239 @@ export function registerBrowserCommands(ctx: CliContext): void {
         g.json,
       );
     });
+
+  // ---------- Browser Automation PR-3: Compiled 0-LLM Deterministic Browser Flows ----------
+  const browserFlowCmd = browserCmd
+    .command("flow")
+    .alias("flows")
+    .description(
+      "Manage, compile, replay (0-LLM over CDP), and single-step self-heal compiled BrowserFlows",
+    );
+
+  const parseInputsJsonOpt = (raw: unknown): Record<string, string | number | boolean> | undefined => {
+    if (raw === undefined) return undefined;
+    const str = String(raw).trim();
+    if (!str) return undefined;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(str);
+    } catch (err) {
+      throw new Error(
+        `Invalid --inputs-json: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new Error("Invalid --inputs-json: must be a JSON object");
+    }
+    return parsed as Record<string, string | number | boolean>;
+  };
+
+  const collectLocators = (value: string, prev: string[] = []): string[] => {
+    const trimmed = value.trim();
+    if (!trimmed) return prev;
+    if (trimmed.startsWith("[") && trimmed.endsWith("]")) {
+      try {
+        const parsed = JSON.parse(trimmed) as unknown;
+        if (Array.isArray(parsed)) {
+          return [...prev, ...parsed.map((item) => String(item).trim()).filter(Boolean)];
+        }
+      } catch {
+        // CSS attribute selector like `[data-testid="submit-v2"]` — keep literal
+      }
+    }
+    return [...prev, trimmed];
+  };
+
+  browserFlowCmd
+    .command("list")
+    .description("List compiled BrowserFlows stored in the private Knowledge repository")
+    .action(async () => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      printOut(await hubApi("/api/v1/browser/flows"), g.json);
+    });
+
+  browserFlowCmd
+    .command("get <slug>")
+    .description("Get a compiled BrowserFlow definition by slug")
+    .action(async (slug: string) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      printOut(await hubApi(`/api/v1/browser/flows/${encodeURIComponent(slug)}`), g.json);
+    });
+
+  browserFlowCmd
+    .command("save")
+    .description("Save/upsert a BrowserFlow JSON file into the private Knowledge repository")
+    .requiredOption("--file <jsonPath>", "Path to BrowserFlow JSON file")
+    .option("--commit-message <msg>", "Optional Knowledge Git commit message")
+    .action(async (opts) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      const raw = readFileSync(String(opts.file), "utf-8");
+      const parsed = JSON.parse(raw) as Record<string, unknown>;
+      const payload = opts.commitMessage
+        ? { flow: parsed, commitMessage: String(opts.commitMessage) }
+        : parsed;
+      printOut(
+        await hubApi("/api/v1/browser/flows", {
+          method: "POST",
+          body: JSON.stringify(payload),
+        }),
+        g.json,
+      );
+    });
+
+  browserFlowCmd
+    .command("compile")
+    .description("Compile a lease's recorded trajectory (or --file draftSteps) into a stable BrowserFlow")
+    .requiredOption("--slug <slug>", "Target flow slug (lowercase alphanumeric + hyphens)")
+    .requiredOption("--name <name>", "Human-readable flow name")
+    .requiredOption("--lease <leaseId>", "Active browser lease ID with recorded trajectory")
+    .option("--node <nodeId>", "Optional target node ID (inferred from tracked lease if omitted)")
+    .option("--description <text>", "Optional flow description")
+    .option("--allowed-domains <domains...>", "Optional domain allowlist")
+    .option("--tags <csv>", "Optional comma-separated tags")
+    .option("--save", "Immediately persist the compiled flow into KnowledgeRepo", false)
+    .option("--commit-message <msg>", "Optional commit message when --save is set")
+    .action(async (opts) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      const allowedDomains = Array.isArray(opts.allowedDomains)
+        ? opts.allowedDomains
+            .flatMap((d: string) => d.split(","))
+            .map((d: string) => d.trim())
+            .filter(Boolean)
+        : undefined;
+      const tags =
+        opts.tags !== undefined
+          ? String(opts.tags)
+              .split(",")
+              .map((t) => t.trim())
+              .filter(Boolean)
+          : undefined;
+      const payload: Record<string, unknown> = {
+        leaseId: String(opts.lease).trim(),
+        slug: String(opts.slug).trim(),
+        name: String(opts.name).trim(),
+        ...(opts.node ? { nodeId: String(opts.node).trim() } : {}),
+        ...(opts.description !== undefined ? { description: String(opts.description) } : {}),
+        ...(allowedDomains && allowedDomains.length > 0 ? { allowedDomains } : {}),
+        ...(tags && tags.length > 0 ? { tags } : {}),
+        ...(opts.save ? { save: true } : {}),
+        ...(opts.commitMessage ? { commitMessage: String(opts.commitMessage) } : {}),
+      };
+      printOut(
+        await hubApi("/api/v1/browser/flows/compile", {
+          method: "POST",
+          body: JSON.stringify(payload),
+        }),
+        g.json,
+      );
+    });
+
+  browserFlowCmd
+    .command("run <slug>")
+    .description("Replay a compiled BrowserFlow deterministically (0 LLM turns over CDP hot channel)")
+    .option("--lease <leaseId>", "Existing browser lease ID to replay on")
+    .option("--profile <profileId>", "Browser profile ID (used with --node when --lease is omitted)")
+    .option("--node <nodeId>", "Target node ID")
+    .option("--session <sessionId>", "Optional session ID when acquiring a new lease")
+    .option("--inputs-json <json>", "JSON object of runtime input values")
+    .option("--start-step <n>", "0-based step index to start/resume replay from")
+    .option("--timeout-ms <ms>", "Total flow timeout in milliseconds (1..120000)")
+    .option("--final-observe <mode>", "Post-flow observation: none|url|snapshot|delta_snapshot")
+    .option("--ephemeral", "Acquire an ephemeral isolated lease when --lease is omitted", false)
+    .action(async (slug: string, opts) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      const inputs = parseInputsJsonOpt(opts.inputsJson);
+      const nodeId =
+        opts.node !== undefined
+          ? String(opts.node).trim()
+          : !opts.lease && opts.profile
+            ? await resolveBrowserNodeId(undefined)
+            : undefined;
+      const payload: Record<string, unknown> = {
+        ...(opts.lease ? { leaseId: String(opts.lease).trim() } : {}),
+        ...(opts.profile ? { profileId: String(opts.profile).trim() } : {}),
+        ...(nodeId ? { nodeId } : {}),
+        ...(opts.session ? { sessionId: String(opts.session).trim() } : {}),
+        ...(inputs !== undefined ? { inputs } : {}),
+        ...(opts.startStep !== undefined
+          ? { startStepIndex: parseBoundedIntOption(opts.startStep, "--start-step", 0, 59) }
+          : {}),
+        ...(opts.timeoutMs !== undefined
+          ? { timeoutMs: parseBoundedIntOption(opts.timeoutMs, "--timeout-ms", 1, 120_000) }
+          : {}),
+        ...(opts.finalObserve !== undefined ? { finalObserve: String(opts.finalObserve) } : {}),
+        ...(opts.ephemeral ? { ephemeral: true } : {}),
+      };
+      printOut(
+        await hubApi(`/api/v1/browser/flows/${encodeURIComponent(slug)}/run`, {
+          method: "POST",
+          body: JSON.stringify(payload),
+          signal: AbortSignal.timeout(135_000),
+        }),
+        g.json,
+      );
+    });
+
+  browserFlowCmd
+    .command("heal <slug>")
+    .description("Patch a drifted step's locators, bump flow version & selfHealCount, and optionally replay remaining steps")
+    .requiredOption("--step-index <n>", "0-based failed step index to patch")
+    .requiredOption(
+      "--locators <locator>",
+      "Replacement stable locator (repeatable or JSON array; @eN refs forbidden)",
+      collectLocators,
+      [],
+    )
+    .option("--replay-remaining", "Immediately resume replay from --step-index on the active lease", false)
+    .option("--lease <leaseId>", "Active browser lease ID for --replay-remaining")
+    .option("--profile <profileId>", "Browser profile ID for --replay-remaining")
+    .option("--node <nodeId>", "Target node ID for --replay-remaining")
+    .option("--inputs-json <json>", "JSON object of runtime input values for --replay-remaining")
+    .option("--timeout-ms <ms>", "Total flow timeout in milliseconds (1..120000)")
+    .option("--final-observe <mode>", "Post-flow observation: none|url|snapshot|delta_snapshot")
+    .option("--commit-message <msg>", "Optional Knowledge Git commit message")
+    .action(async (slug: string, opts) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      const stepIndex = parseBoundedIntOption(opts.stepIndex, "--step-index", 0, 59);
+      const newLocators = Array.isArray(opts.locators) ? opts.locators : [];
+      if (newLocators.length === 0) {
+        throw new Error("Invalid browser flow heal options: at least one --locators value is required");
+      }
+      const inputs = parseInputsJsonOpt(opts.inputsJson);
+      const payload: Record<string, unknown> = {
+        stepIndex,
+        newLocators,
+        replayRemaining: Boolean(opts.replayRemaining),
+        ...(opts.lease ? { leaseId: String(opts.lease).trim() } : {}),
+        ...(opts.profile ? { profileId: String(opts.profile).trim() } : {}),
+        ...(opts.node ? { nodeId: String(opts.node).trim() } : {}),
+        ...(inputs !== undefined ? { inputs } : {}),
+        ...(opts.timeoutMs !== undefined
+          ? { timeoutMs: parseBoundedIntOption(opts.timeoutMs, "--timeout-ms", 1, 120_000) }
+          : {}),
+        ...(opts.finalObserve !== undefined ? { finalObserve: String(opts.finalObserve) } : {}),
+        ...(opts.commitMessage ? { commitMessage: String(opts.commitMessage) } : {}),
+      };
+      printOut(
+        await hubApi(`/api/v1/browser/flows/${encodeURIComponent(slug)}/heal`, {
+          method: "POST",
+          body: JSON.stringify(payload),
+          ...(opts.replayRemaining ? { signal: AbortSignal.timeout(135_000) } : {}),
+        }),
+        g.json,
+      );
+    });
+
+  browserFlowCmd
+    .command("delete <slug>")
+    .description("Delete a compiled BrowserFlow from the private Knowledge repository")
+    .action(async (slug: string) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      printOut(
+        await hubApi(`/api/v1/browser/flows/${encodeURIComponent(slug)}`, {
+          method: "DELETE",
+        }),
+        g.json,
+      );
+    });
 }

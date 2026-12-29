@@ -7,12 +7,19 @@ import { StringDecoder } from "node:string_decoder";
 import WebSocket from "ws";
 import {
   BrowserExtractSpecSchema,
+  BrowserFlowCompileParamsSchema,
+  BrowserFlowRunParamsSchema,
   BrowserNetworkRequestSummarySchema,
   type BrowserAcquireResult,
   type BrowserActionParams,
   type BrowserExtractField,
   type BrowserExtractSpec,
   type BrowserFinalObserve,
+  type BrowserFlowAssertion,
+  type BrowserFlowCompileParams,
+  type BrowserFlowRunParamsInput,
+  type BrowserFlowRunResult,
+  type BrowserFlowStep,
   type BrowserInputEvent,
   type BrowserLeaseRequest,
   type BrowserListProfilesResult,
@@ -41,6 +48,18 @@ import {
   type CdpBrowserConnection,
 } from "./browser-cdp-hot-channel.js";
 import { BrowserConcurrencyGate } from "./browser-concurrency-gate.js";
+import {
+  compileTrajectoryToBrowserFlow,
+  LeaseTrajectoryBuffer,
+  type CompiledBrowserFlowResult,
+  type RecordedBrowserTrajectoryEntry,
+  type RecordTrajectoryInput,
+} from "./browser-flow-compiler.js";
+import {
+  BrowserFlowInputError,
+  executeBrowserFlow,
+  type FlowStepExecutionContext,
+} from "./browser-flow-runner.js";
 import {
   DEFAULT_BROWSER_SCRIPT_MAX_OPS,
   DEFAULT_BROWSER_SCRIPT_TIMEOUT_MS,
@@ -836,6 +855,7 @@ export class BrowserBridge {
   private readonly streams = new Map<string, ActiveStream>();
   private readonly pausedLeases = new Map<string, { takeoverId?: string; pausedAt: number }>();
   private readonly activeLeasePauseListeners = new Map<string, Set<(takeoverId?: string) => void>>();
+  private readonly leaseTrajectories = new Map<string, LeaseTrajectoryBuffer>();
   private readonly lastSsoHealth = new Map<string, BrowserSsoHealth>();
   private readonly activeSessionAborts = new Map<string, Set<AbortController>>();
   /** Tracks the currently focused tab label per daemon session to avoid redundant `tab <label>` calls that wipe `@eN` refs. */
@@ -1020,6 +1040,1185 @@ export class BrowserBridge {
     }
   }
 
+  private recordLeaseTrajectory(leaseId: string, input: RecordTrajectoryInput): void {
+    if (!this.leases.has(leaseId)) return;
+    let buf = this.leaseTrajectories.get(leaseId);
+    if (!buf) {
+      buf = new LeaseTrajectoryBuffer();
+      this.leaseTrajectories.set(leaseId, buf);
+    }
+    buf.push(input, redactBrowserUrl, redactBrowserText);
+  }
+
+  private async recordCliActionTrajectory(
+    lease: InternalLease,
+    params: Omit<BrowserActionParams, "observe" | "delta"> & { observe?: boolean; delta?: boolean },
+    signal: AbortSignal,
+  ): Promise<void> {
+    const inspectActiveOrTarget = async (target?: string) => {
+      if (!this.cdpHotChannelEnabled || !lease.targetId || lease.inSubframe) {
+        return null;
+      }
+      try {
+        const handle = await this.resolveHotTabHandle(lease, { signal, timeoutMs: 800 });
+        return await this.cdpPool.inspectStableLocators(handle.conn, handle.sessionId, target, {
+          signal,
+          timeoutMs: 800,
+        });
+      } catch {
+        return null;
+      }
+    };
+
+    switch (params.action) {
+      case "open":
+        if (params.target) {
+          this.recordLeaseTrajectory(lease.leaseId, { op: "open", url: params.target });
+        }
+        break;
+      case "click":
+      case "dblclick":
+      case "hover": {
+        const inspected = await inspectActiveOrTarget(params.target);
+        this.recordLeaseTrajectory(lease.leaseId, {
+          op: params.action,
+          locators: [...(inspected?.locators ?? []), params.target],
+          rawTarget: params.target,
+        });
+        break;
+      }
+      case "fill": {
+        const inspected = await inspectActiveOrTarget(params.target);
+        this.recordLeaseTrajectory(lease.leaseId, {
+          op: "fill",
+          locators: [...(inspected?.locators ?? []), params.target],
+          rawTarget: params.target,
+          value: params.value ?? "",
+          isPasswordInput: inspected?.isPasswordInput,
+          inputHint: inspected?.inputNameHint,
+        });
+        break;
+      }
+      case "insert_text":
+        this.recordLeaseTrajectory(lease.leaseId, {
+          op: "insert_text",
+          value: params.value ?? "",
+        });
+        break;
+      case "press":
+        if (params.value ?? params.target) {
+          this.recordLeaseTrajectory(lease.leaseId, {
+            op: "press",
+            value: params.value ?? params.target,
+          });
+        }
+        break;
+      case "select": {
+        const inspected = await inspectActiveOrTarget(params.target);
+        this.recordLeaseTrajectory(lease.leaseId, {
+          op: "select",
+          locators: [...(inspected?.locators ?? []), params.target],
+          rawTarget: params.target,
+          value: params.value,
+          by: params.by ?? "value",
+        });
+        break;
+      }
+      case "scroll":
+        this.recordLeaseTrajectory(lease.leaseId, {
+          op: "scroll",
+          direction: params.direction,
+          amount: params.amount,
+          locators: params.selector || params.target ? [params.selector ?? params.target] : undefined,
+        });
+        break;
+      case "wait": {
+        const mode =
+          params.waitMode ??
+          (params.loadState
+            ? "load"
+            : params.target || params.selector
+              ? "selector"
+              : undefined);
+        if (mode) {
+          this.recordLeaseTrajectory(lease.leaseId, {
+            op: "wait",
+            waitMode: mode,
+            locators: params.target || params.selector ? [params.target ?? params.selector] : undefined,
+            value: params.value,
+            waitState: params.waitState,
+            loadState: params.loadState,
+            timeoutMs: params.timeoutMs,
+          });
+        }
+        break;
+      }
+      case "get_text":
+        if (params.target ?? params.selector) {
+          const t = params.target ?? params.selector;
+          this.recordLeaseTrajectory(lease.leaseId, {
+            op: "text",
+            locators: [t],
+            rawTarget: t,
+          });
+        }
+        break;
+      case "dialog":
+        this.recordLeaseTrajectory(lease.leaseId, {
+          op: "dialog",
+          dialogAction: params.dialogAction ?? "status",
+          value: params.value,
+        });
+        break;
+      default:
+        break;
+    }
+  }
+
+  /**
+   * Returns a read-only redacted copy of recorded trajectory entries for an active lease.
+   */
+  public getLeaseTrajectory(leaseId: string): RecordedBrowserTrajectoryEntry[] {
+    return this.leaseTrajectories.get(leaseId)?.snapshot() ?? [];
+  }
+
+  /**
+   * Compiles the recorded in-memory trajectory for `leaseId` (or explicit `draftSteps`)
+   * into a validated, parameterized, secret-free `BrowserFlow` candidate with stable locators.
+   */
+  public async compileRecordedTrajectory(
+    params: BrowserFlowCompileParams,
+    opts: { signal?: AbortSignal } = {},
+  ): Promise<CompiledBrowserFlowResult> {
+    const parsed = BrowserFlowCompileParamsSchema.parse(params);
+    const lease = this.leases.get(parsed.leaseId);
+    if (!lease) {
+      if (this.deadLeases.has(parsed.leaseId)) {
+        throw new BrowserGuardError(
+          "BROWSER_LEASE_GONE",
+          `Browser tab lease "${parsed.leaseId}" is no longer valid`,
+        );
+      }
+      throw new Error(`Unknown or released browser tab lease: ${parsed.leaseId}`);
+    }
+    if (opts.signal?.aborted) {
+      throw makeAbortError(opts.signal.reason);
+    }
+    const entries = this.getLeaseTrajectory(lease.leaseId);
+    return compileTrajectoryToBrowserFlow(entries, parsed, {
+      leaseAllowedDomains: lease.allowedDomains,
+      redactUrl: redactBrowserUrl,
+      redactText: redactBrowserText,
+    });
+  }
+
+  /**
+   * Executes a compiled, parameterized `BrowserFlow` deterministically with 0 LLM turns
+   * directly over PR-2's loopback CDP hot channel (0 CLI spawns on happy path), enforcing
+   * strict domain containment, Hard-Stop pause/takeover interruption, and single-point
+   * `needs_heal` recovery on UI drift.
+   */
+  public async runFlow(
+    rawParams: BrowserFlowRunParamsInput,
+    opts: { signal?: AbortSignal } = {},
+  ): Promise<BrowserFlowRunResult> {
+    const params = BrowserFlowRunParamsSchema.parse(rawParams);
+    const lease = this.leases.get(params.leaseId);
+    if (!lease) {
+      if (this.deadLeases.has(params.leaseId)) {
+        throw new BrowserGuardError(
+          "BROWSER_LEASE_GONE",
+          `Browser tab lease "${params.leaseId}" is no longer valid (Chrome daemon exited or tab closed)`,
+        );
+      }
+      throw new Error(`Unknown or released browser tab lease: ${params.leaseId}`);
+    }
+
+    const controller = new AbortController();
+    const onExternalAbort = () => controller.abort(opts.signal?.reason);
+    if (opts.signal) {
+      if (opts.signal.aborted) {
+        controller.abort(opts.signal.reason);
+      } else {
+        opts.signal.addEventListener("abort", onExternalAbort, { once: true });
+      }
+    }
+
+    let sessionControllers = this.activeSessionAborts.get(lease.sessionId);
+    if (!sessionControllers) {
+      sessionControllers = new Set();
+      this.activeSessionAborts.set(lease.sessionId, sessionControllers);
+    }
+    sessionControllers.add(controller);
+
+    const lockKey = lease.ephemeral ? lease.leaseId : lease.profileId;
+
+    try {
+      return await this.withKeyedLock(this.leaseExecutionLocks, lease.leaseId, async () => {
+        if (!this.leases.has(lease.leaseId)) {
+          throw new BrowserGuardError(
+            "BROWSER_LEASE_GONE",
+            `Browser tab lease "${lease.leaseId}" is no longer valid`,
+          );
+        }
+        lease.lastUsedAt = Date.now();
+
+        return executeBrowserFlow(
+          {
+            isPaused: () => {
+              const entry = this.pausedLeases.get(lease.leaseId);
+              return entry
+                ? { paused: true, ...(entry.takeoverId ? { takeoverId: entry.takeoverId } : {}) }
+                : { paused: false };
+            },
+            onPauseInterrupt: (listener) => {
+              let set = this.activeLeasePauseListeners.get(lease.leaseId);
+              if (!set) {
+                set = new Set();
+                this.activeLeasePauseListeners.set(lease.leaseId, set);
+              }
+              set.add(listener);
+              return () => {
+                const current = this.activeLeasePauseListeners.get(lease.leaseId);
+                current?.delete(listener);
+                if (current && current.size === 0) {
+                  this.activeLeasePauseListeners.delete(lease.leaseId);
+                }
+              };
+            },
+            getCurrentUrl: () => lease.url,
+            isHardSecurityOrLifecycleError: (err) =>
+              err instanceof BrowserGuardError ||
+              err instanceof CdpNonLoopbackError ||
+              err instanceof BrowserFlowInputError,
+            redactText: redactBrowserText,
+            redactUrl: redactBrowserUrl,
+            executeStep: (step, resolved, stepCtx) =>
+              this.executeFlowStepOnLease(lease, lockKey, step, resolved, stepCtx),
+            verifyAssertion: (assertion, resolvedValue, outputs, stepCtx) =>
+              this.verifyFlowAssertionOnLease(
+                lease,
+                lockKey,
+                assertion,
+                resolvedValue,
+                outputs,
+                stepCtx,
+              ),
+            captureRecoverySnapshot: async (signal) =>
+              this.withProfileLock(lockKey, async () => {
+                if (!this.leases.has(lease.leaseId)) return "";
+                await this.ensureLeaseTabFocusedOrEvict(lease, { signal, timeoutMs: 10_000 });
+                const { stdout } = await this.runForLease(lease, ["snapshot", "-i"], {
+                  signal,
+                  timeoutMs: 15_000,
+                });
+                return redactBrowserText(stdout);
+              }),
+            captureFinalObserve: async (mode, signal) => {
+              if (mode === "none") return undefined;
+              if (mode === "url") {
+                if (this.cdpHotChannelEnabled && lease.targetId && !lease.inSubframe) {
+                  try {
+                    return await this.withSharedProfileRead(lockKey, lease.leaseId, async () => {
+                      const handle = await this.resolveHotTabHandle(lease, { signal });
+                      const rawUrl = (
+                        await this.cdpPool.getUrl(handle.conn, handle.sessionId, handle.targetId, {
+                          signal,
+                        })
+                      ).trim();
+                      if (rawUrl && looksLikeBrowserUrl(rawUrl)) lease.url = rawUrl;
+                      return redactBrowserUrl(rawUrl);
+                    });
+                  } catch (err) {
+                    if (!(err instanceof CdpFallbackError)) throw err;
+                  }
+                }
+                return this.withProfileLock(lockKey, async () => {
+                  await this.ensureLeaseTabFocusedOrEvict(lease, { signal });
+                  const { stdout } = await this.runForLease(lease, ["get", "url"], { signal });
+                  const rawUrl = stdout.trim();
+                  if (rawUrl && looksLikeBrowserUrl(rawUrl)) lease.url = rawUrl;
+                  return redactBrowserUrl(rawUrl);
+                });
+              }
+              return this.withProfileLock(lockKey, async () => {
+                await this.ensureLeaseTabFocusedOrEvict(lease, { signal });
+                const snapArgs =
+                  mode === "delta_snapshot" ? ["snapshot", "-i", "--delta"] : ["snapshot", "-i"];
+                const { stdout } = await this.runForLease(lease, snapArgs, { signal });
+                return redactBrowserText(stdout);
+              });
+            },
+          },
+          {
+            flow: params.flow,
+            inputs: params.inputs,
+            startStepIndex: params.startStepIndex,
+            timeoutMs: params.timeoutMs,
+            finalObserve: params.finalObserve,
+            signal: controller.signal,
+          },
+        );
+      });
+    } finally {
+      opts.signal?.removeEventListener("abort", onExternalAbort);
+      const set = this.activeSessionAborts.get(lease.sessionId);
+      set?.delete(controller);
+      if (set && set.size === 0) {
+        this.activeSessionAborts.delete(lease.sessionId);
+      }
+    }
+  }
+
+  private assertFlowUrlAllowed(
+    label: string,
+    rawUrl: string,
+    lease: InternalLease,
+    flowAllowedDomains: readonly string[],
+  ): string {
+    const safeUrl = assertSafeBrowserUrl(label, rawUrl);
+    if (lease.allowedDomains.length > 0) {
+      assertAllowedDomain(safeUrl, lease.allowedDomains);
+    }
+    if (flowAllowedDomains.length > 0) {
+      assertAllowedDomain(safeUrl, [...flowAllowedDomains]);
+    }
+    return safeUrl;
+  }
+
+  private isFlowUrlAllowed(
+    rawUrl: string,
+    lease: InternalLease,
+    flowAllowedDomains: readonly string[],
+  ): boolean {
+    if (lease.allowedDomains.length > 0 && !isUrlAllowedByDomains(rawUrl, lease.allowedDomains)) {
+      return false;
+    }
+    if (flowAllowedDomains.length > 0 && !isUrlAllowedByDomains(rawUrl, [...flowAllowedDomains])) {
+      return false;
+    }
+    return true;
+  }
+
+  private async enforceFlowCdpContainment(
+    lease: InternalLease,
+    flowAllowedDomains: readonly string[],
+    conn: CdpBrowserConnection,
+    sessionId: string,
+    targetId: string,
+    preTargetIds: ReadonlySet<string> | null,
+    opts: { signal?: AbortSignal; timeoutMs?: number },
+  ): Promise<{ newPopups: BrowserPopupDescriptor[]; tabCount?: number }> {
+    const activeContainment = lease.allowedDomains.length > 0 || flowAllowedDomains.length > 0;
+    if (!activeContainment) {
+      return { newPopups: [] };
+    }
+    const newPopups: BrowserPopupDescriptor[] = [];
+    let tabCount: number | undefined;
+    const currentUrl = (await this.cdpPool.getUrl(conn, sessionId, targetId, opts)).trim();
+    if (currentUrl && looksLikeBrowserUrl(currentUrl)) {
+      if (!this.isFlowUrlAllowed(currentUrl, lease, flowAllowedDomains)) {
+        await conn
+          .send("Page.navigate", { url: "about:blank" }, { sessionId, timeoutMs: 3_000 })
+          .catch(() => undefined);
+        lease.url = "about:blank";
+        const effective = [...new Set([...lease.allowedDomains, ...flowAllowedDomains])];
+        throw new BrowserGuardError(
+          "BROWSER_DOMAIN_BLOCKED",
+          `Navigation to "${redactBrowserUrl(currentUrl)}" blocked (outside allowedDomains [${effective.join(", ")}])`,
+        );
+      }
+      lease.url = currentUrl;
+    }
+
+    if (preTargetIds !== null) {
+      const knownLeaseTargetIds = new Set<string>(
+        [...this.leases.values()]
+          .filter((l) => l.sessionName === lease.sessionName && Boolean(l.targetId))
+          .map((l) => l.targetId!),
+      );
+      const postTargets = await this.cdpPool.getPageTargets(conn, opts);
+      tabCount = postTargets.length;
+      for (const tab of postTargets) {
+        if (preTargetIds.has(tab.targetId) || knownLeaseTargetIds.has(tab.targetId)) {
+          continue;
+        }
+        const tabUrl = tab.url.trim();
+        const disallowed =
+          !tabUrl || tabUrl === "about:blank" || !this.isFlowUrlAllowed(tabUrl, lease, flowAllowedDomains);
+        if (disallowed) {
+          await this.cdpPool.closeTarget(conn, tab.targetId, opts).catch(() => undefined);
+          throw new BrowserGuardError(
+            "BROWSER_DOMAIN_BLOCKED",
+            `Popup tab "${redactBrowserUrl(tabUrl || "about:blank")}" blocked by flow domain containment`,
+          );
+        }
+        newPopups.push({ targetId: tab.targetId, url: redactBrowserUrl(tabUrl) });
+      }
+    }
+
+    return { newPopups, ...(tabCount !== undefined ? { tabCount } : {}) };
+  }
+
+  private normalizeLocatorForCli(locator: string): string {
+    const trimmed = locator.trim();
+    if (/^css=/i.test(trimmed)) {
+      return trimmed.slice(4).trim();
+    }
+    return trimmed;
+  }
+
+  private async executeFlowStepOnLease(
+    lease: InternalLease,
+    lockKey: string,
+    step: BrowserFlowStep,
+    resolved: { url?: string; value?: string },
+    ctx: FlowStepExecutionContext,
+  ): Promise<{ output?: unknown; skipped?: boolean; matchedLocator?: string }> {
+    const opTimeoutMs = Math.min(
+      DEFAULT_CLI_TIMEOUT_MS,
+      Math.max(500, step.timeoutMs ?? ctx.remainingMs),
+    );
+    const cdpOpts = { signal: ctx.signal, timeoutMs: opTimeoutMs };
+    const runOpts: BrowserCliRunOptions = { signal: ctx.signal, timeoutMs: opTimeoutMs };
+    const canAttemptCdp = this.cdpHotChannelEnabled && Boolean(lease.targetId) && !lease.inSubframe;
+    const needsContainment = lease.allowedDomains.length > 0 || ctx.flowAllowedDomains.length > 0;
+
+    // 1. Tab-scoped Read-Only Flow Steps over Shared-Read CDP Hot Channel
+    if (canAttemptCdp && (step.op === "url" || step.op === "text" || step.op === "extract" || step.op === "wait")) {
+      const trySharedHot = async <T>(
+        fn: (handle: { conn: CdpBrowserConnection; sessionId: string; targetId: string }) => Promise<T>,
+      ): Promise<{ ok: true; value: T } | { ok: false }> => {
+        try {
+          const value = await this.withSharedProfileRead(lockKey, lease.leaseId, async () => {
+            if (!this.leases.has(lease.leaseId)) {
+              throw new BrowserGuardError(
+                "BROWSER_LEASE_GONE",
+                `Browser tab lease "${lease.leaseId}" is no longer valid`,
+              );
+            }
+            const handle = await this.resolveHotTabHandle(lease, cdpOpts);
+            return fn(handle);
+          });
+          ctx.onHotOp();
+          return { ok: true, value };
+        } catch (err) {
+          if (err instanceof CdpFallbackError) return { ok: false };
+          throw err;
+        }
+      };
+
+      if (step.op === "url") {
+        const res = await trySharedHot(async (handle) => {
+          const rawUrl = (
+            await this.cdpPool.getUrl(handle.conn, handle.sessionId, handle.targetId, cdpOpts)
+          ).trim();
+          if (rawUrl && looksLikeBrowserUrl(rawUrl)) {
+            if (!this.isFlowUrlAllowed(rawUrl, lease, ctx.flowAllowedDomains)) {
+              await handle.conn
+                .send("Page.navigate", { url: "about:blank" }, { sessionId: handle.sessionId, timeoutMs: 3_000 })
+                .catch(() => undefined);
+              lease.url = "about:blank";
+              throw new BrowserGuardError(
+                "BROWSER_DOMAIN_BLOCKED",
+                `Navigation to "${redactBrowserUrl(rawUrl)}" blocked by flow domain containment`,
+              );
+            }
+            lease.url = rawUrl;
+          }
+          return { output: redactBrowserUrl(rawUrl) };
+        });
+        if (res.ok) return res.value;
+      } else if (step.op === "text") {
+        const locators = step.locators ?? [];
+        const res = await trySharedHot(async (handle) => {
+          const got = await this.cdpPool.getTextLocators(handle.conn, handle.sessionId, locators, cdpOpts);
+          if (needsContainment) {
+            const info = await this.enforceFlowCdpContainment(
+              lease,
+              ctx.flowAllowedDomains,
+              handle.conn,
+              handle.sessionId,
+              handle.targetId,
+              null,
+              cdpOpts,
+            );
+            ctx.onContainment(info);
+          }
+          return { output: redactBrowserText(got.text), matchedLocator: got.matchedLocator };
+        });
+        if (res.ok) return res.value;
+      } else if (step.op === "extract") {
+        const spec = BrowserExtractSpecSchema.parse(step.extract);
+        const res = await trySharedHot(async (handle) => {
+          const expr = buildControlledExtractExpression(spec);
+          const rawRows = await this.cdpPool.evaluateValue<unknown>(
+            handle.conn,
+            handle.sessionId,
+            expr,
+            cdpOpts,
+          );
+          const rows = sanitizeExtractedRowValues(rawRows, spec);
+          if (needsContainment) {
+            const info = await this.enforceFlowCdpContainment(
+              lease,
+              ctx.flowAllowedDomains,
+              handle.conn,
+              handle.sessionId,
+              handle.targetId,
+              null,
+              cdpOpts,
+            );
+            ctx.onContainment(info);
+          }
+          return { output: rows };
+        });
+        if (res.ok) return res.value;
+      } else if (step.op === "wait") {
+        const mode =
+          step.waitMode ??
+          (step.loadState
+            ? "load"
+            : step.locators && step.locators.length > 0
+              ? "selector"
+              : step.url
+                ? "url"
+                : "text");
+        const waitTimeout = Math.min(step.timeoutMs ?? 10_000, ctx.remainingMs);
+        if (mode !== "load" || step.loadState !== "networkidle") {
+          const res = await trySharedHot(async (handle) => {
+            let matchedLocator: string | undefined;
+            if (mode === "selector") {
+              const w = await this.cdpPool.waitForLocators(
+                handle.conn,
+                handle.sessionId,
+                step.locators ?? [],
+                step.waitState ?? "visible",
+                waitTimeout,
+                { signal: ctx.signal },
+              );
+              matchedLocator = w.matchedLocator;
+            } else if (mode === "text") {
+              await this.cdpPool.waitFor(
+                handle.conn,
+                handle.sessionId,
+                handle.targetId,
+                { mode: "text", text: resolved.value ?? "" },
+                waitTimeout,
+                { signal: ctx.signal },
+              );
+            } else if (mode === "url") {
+              await this.cdpPool.waitFor(
+                handle.conn,
+                handle.sessionId,
+                handle.targetId,
+                { mode: "url", pattern: resolved.value ?? resolved.url ?? "" },
+                waitTimeout,
+                { signal: ctx.signal },
+              );
+            } else {
+              await this.cdpPool.waitFor(
+                handle.conn,
+                handle.sessionId,
+                handle.targetId,
+                { mode: "load", loadState: step.loadState === "domcontentloaded" ? "domcontentloaded" : "load" },
+                waitTimeout,
+                { signal: ctx.signal },
+              );
+            }
+            if (needsContainment) {
+              const info = await this.enforceFlowCdpContainment(
+                lease,
+                ctx.flowAllowedDomains,
+                handle.conn,
+                handle.sessionId,
+                handle.targetId,
+                null,
+                cdpOpts,
+              );
+              ctx.onContainment(info);
+            }
+            return { output: "OK", ...(matchedLocator ? { matchedLocator } : {}) };
+          });
+          if (res.ok) return res.value;
+        }
+      }
+    }
+
+    // 2. Exclusive Profile Lock: Interactive CDP Hot Path OR CLI Fallback
+    return this.withProfileLock(lockKey, async () => {
+      if (!this.leases.has(lease.leaseId)) {
+        throw new BrowserGuardError(
+          "BROWSER_LEASE_GONE",
+          `Browser tab lease "${lease.leaseId}" is no longer valid`,
+        );
+      }
+
+      if (canAttemptCdp) {
+        try {
+          if (step.op === "open") {
+            const safeUrl = this.assertFlowUrlAllowed(
+              "flow open URL",
+              resolved.url ?? "",
+              lease,
+              ctx.flowAllowedDomains,
+            );
+            const handle = await this.resolveHotTabHandle(lease, cdpOpts);
+            const preTargetIds = needsContainment
+              ? new Set((await this.cdpPool.getPageTargets(handle.conn, cdpOpts)).map((t) => t.targetId))
+              : null;
+            await this.cdpPool.navigate(handle.conn, handle.sessionId, safeUrl, cdpOpts);
+            lease.url = safeUrl;
+            lease.inSubframe = false;
+            if (needsContainment) {
+              const info = await this.enforceFlowCdpContainment(
+                lease,
+                ctx.flowAllowedDomains,
+                handle.conn,
+                handle.sessionId,
+                handle.targetId,
+                preTargetIds,
+                cdpOpts,
+              );
+              ctx.onContainment(info);
+            }
+            ctx.onHotOp();
+            return { output: redactBrowserUrl(lease.url ?? safeUrl) };
+          }
+
+          const handle = await this.resolveHotTabHandle(lease, cdpOpts);
+          const preTargetIds = needsContainment
+            ? new Set((await this.cdpPool.getPageTargets(handle.conn, cdpOpts)).map((t) => t.targetId))
+            : null;
+
+          const finishHot = async (
+            result: { output?: unknown; skipped?: boolean; matchedLocator?: string },
+          ) => {
+            if (needsContainment) {
+              const info = await this.enforceFlowCdpContainment(
+                lease,
+                ctx.flowAllowedDomains,
+                handle.conn,
+                handle.sessionId,
+                handle.targetId,
+                preTargetIds,
+                cdpOpts,
+              );
+              ctx.onContainment(info);
+            }
+            ctx.onHotOp();
+            return result;
+          };
+
+          switch (step.op) {
+            case "dismiss_if_present": {
+              const locators = step.locators ?? [];
+              const probeTimeout = Math.min(step.timeoutMs ?? 600, ctx.remainingMs);
+              const found = await this.cdpPool.existsLocators(
+                handle.conn,
+                handle.sessionId,
+                locators,
+                probeTimeout,
+                { signal: ctx.signal },
+              );
+              if (!found.found) {
+                ctx.onHotOp();
+                return { skipped: true };
+              }
+              const targetLocs = found.matchedLocator ? [found.matchedLocator, ...locators] : locators;
+              const clicked = await this.cdpPool.pointerActionLocators(
+                handle.conn,
+                handle.sessionId,
+                targetLocs,
+                "click",
+                cdpOpts,
+              );
+              return finishHot({ output: "OK", matchedLocator: clicked.matchedLocator });
+            }
+            case "click":
+            case "dblclick":
+            case "hover": {
+              const clicked = await this.cdpPool.pointerActionLocators(
+                handle.conn,
+                handle.sessionId,
+                step.locators ?? [],
+                step.op,
+                cdpOpts,
+              );
+              return finishHot({ output: "OK", matchedLocator: clicked.matchedLocator });
+            }
+            case "fill": {
+              const filled = await this.cdpPool.fillLocators(
+                handle.conn,
+                handle.sessionId,
+                step.locators ?? [],
+                resolved.value ?? "",
+                cdpOpts,
+              );
+              return finishHot({ output: "OK", matchedLocator: filled.matchedLocator });
+            }
+            case "insert_text": {
+              await this.cdpPool.insertText(handle.conn, handle.sessionId, resolved.value ?? "", cdpOpts);
+              return finishHot({ output: "OK" });
+            }
+            case "press": {
+              await this.cdpPool.press(handle.conn, handle.sessionId, resolved.value ?? "", cdpOpts);
+              return finishHot({ output: "OK" });
+            }
+            case "select": {
+              const selected = await this.cdpPool.selectLocators(
+                handle.conn,
+                handle.sessionId,
+                step.locators ?? [],
+                resolved.value ?? "",
+                step.by ?? "value",
+                cdpOpts,
+              );
+              return finishHot({ output: "OK", matchedLocator: selected.matchedLocator });
+            }
+            case "scroll": {
+              const scrolled = step.direction
+                ? await this.cdpPool.scrollLocators(
+                    handle.conn,
+                    handle.sessionId,
+                    {
+                      direction: step.direction,
+                      amount: Math.max(1, Math.min(20_000, Math.trunc(step.amount ?? 500))),
+                      ...(step.locators ? { locators: step.locators } : {}),
+                    },
+                    cdpOpts,
+                  )
+                : await this.cdpPool.scrollLocators(
+                    handle.conn,
+                    handle.sessionId,
+                    { locators: step.locators ?? [] },
+                    cdpOpts,
+                  );
+              return finishHot({ output: "OK", matchedLocator: scrolled.matchedLocator });
+            }
+            case "dialog": {
+              const action = step.dialogAction ?? "status";
+              const res = await this.cdpPool.dialog(
+                handle.conn,
+                handle.sessionId,
+                action,
+                action === "accept" ? resolved.value : undefined,
+                cdpOpts,
+              );
+              ctx.onDialogOpen(res.open);
+              return finishHot({
+                output:
+                  action === "status"
+                    ? redactBrowserText(JSON.stringify({ open: res.open, dialog: res.dialog ?? null }))
+                    : "OK",
+              });
+            }
+            default:
+              throw new CdpFallbackError(`Flow op ${step.op} falls back to CLI`);
+          }
+        } catch (err) {
+          if (!(err instanceof CdpFallbackError)) {
+            throw err;
+          }
+          // Fall through cleanly to CLI fallback path
+        }
+      }
+
+      // CLI Fallback Path
+      if (await this.ensureLeaseTabFocusedOrEvict(lease, runOpts)) {
+        ctx.onRefsInvalidated();
+      }
+      ctx.onCliFallbackOp();
+
+      const verifyCliPostContainment = async (preTabs: RawAgentBrowserTab[] | null) => {
+        if (!needsContainment) return;
+        const info = await this.enforcePostActionDomainContainment(lease, preTabs, runOpts);
+        ctx.onContainment(info);
+        if (ctx.flowAllowedDomains.length > 0 && lease.url && looksLikeBrowserUrl(lease.url)) {
+          if (!isUrlAllowedByDomains(lease.url, [...ctx.flowAllowedDomains])) {
+            await this.runForLease(lease, ["open", "--", "about:blank"], runOpts).catch(() => undefined);
+            lease.url = "about:blank";
+            throw new BrowserGuardError(
+              "BROWSER_DOMAIN_BLOCKED",
+              `Navigation blocked by flow allowedDomains [${ctx.flowAllowedDomains.join(", ")}]`,
+            );
+          }
+        }
+      };
+
+      const tryCliLocators = async <T>(
+        locators: readonly string[],
+        fn: (cliSel: string) => Promise<T>,
+      ): Promise<{ value: T; matchedLocator: string }> => {
+        let lastErr: unknown;
+        for (const loc of locators) {
+          const cliSel = this.normalizeLocatorForCli(loc);
+          try {
+            const value = await fn(cliSel);
+            return { value, matchedLocator: loc };
+          } catch (err) {
+            if (err instanceof BrowserGuardError) throw err;
+            lastErr = err;
+          }
+        }
+        throw lastErr instanceof Error
+          ? lastErr
+          : new Error(`No candidate locator matched: ${locators.join(" | ")}`);
+      };
+
+      const preTabs = needsContainment ? await this.tryListRawTabsForLease(lease, runOpts) : null;
+
+      switch (step.op) {
+        case "open": {
+          const safeUrl = this.assertFlowUrlAllowed(
+            "flow open URL",
+            resolved.url ?? "",
+            lease,
+            ctx.flowAllowedDomains,
+          );
+          await this.runForLease(lease, ["open", "--", safeUrl], runOpts);
+          lease.url = safeUrl;
+          lease.inSubframe = false;
+          await verifyCliPostContainment(preTabs);
+          return { output: redactBrowserUrl(lease.url ?? safeUrl) };
+        }
+        case "dismiss_if_present": {
+          const locators = step.locators ?? [];
+          const probeMs = Math.min(step.timeoutMs ?? 600, ctx.remainingMs);
+          for (const loc of locators) {
+            const cliSel = this.normalizeLocatorForCli(loc);
+            try {
+              await this.runForLease(
+                lease,
+                ["wait", cliSel, "--state", "visible", "--timeout", String(probeMs)],
+                runOpts,
+              );
+              await this.runForLease(lease, ["click", "--", cliSel], runOpts);
+              await verifyCliPostContainment(preTabs);
+              return { output: "OK", matchedLocator: loc };
+            } catch {
+              // Try next locator
+            }
+          }
+          return { skipped: true };
+        }
+        case "click":
+        case "dblclick":
+        case "hover": {
+          const r = await tryCliLocators(step.locators ?? [], async (cliSel) => {
+            await this.runForLease(lease, [step.op, "--", cliSel], runOpts);
+            return "OK";
+          });
+          await verifyCliPostContainment(preTabs);
+          return { output: r.value, matchedLocator: r.matchedLocator };
+        }
+        case "fill": {
+          const val = resolved.value ?? "";
+          const r = await tryCliLocators(step.locators ?? [], async (cliSel) => {
+            const { stdout } = await this.runForLease(lease, ["batch", "--json", "--omit-command"], {
+              ...runOpts,
+              stdin: JSON.stringify([["fill", cliSel, "--", val]]),
+            });
+            if (this.hasBatchFailure(stdout)) throw new Error("Browser fill failed");
+            return "OK";
+          });
+          await verifyCliPostContainment(preTabs);
+          return { output: r.value, matchedLocator: r.matchedLocator };
+        }
+        case "insert_text": {
+          const val = resolved.value ?? "";
+          const { stdout } = await this.runForLease(lease, ["batch", "--json", "--omit-command"], {
+            ...runOpts,
+            stdin: JSON.stringify([["keyboard", "inserttext", "--", val]]),
+          });
+          if (this.hasBatchFailure(stdout)) throw new Error("Browser insert_text failed");
+          await verifyCliPostContainment(preTabs);
+          return { output: "OK" };
+        }
+        case "press": {
+          await this.runForLease(lease, ["press", "--", resolved.value ?? ""], runOpts);
+          await verifyCliPostContainment(preTabs);
+          return { output: "OK" };
+        }
+        case "select": {
+          const val = resolved.value ?? "";
+          const by = step.by ?? "value";
+          const r = await tryCliLocators(step.locators ?? [], async (cliSel) => {
+            await this.runForLease(lease, ["select", cliSel, "--by", by, "--", val], runOpts);
+            return "OK";
+          });
+          await verifyCliPostContainment(preTabs);
+          return { output: r.value, matchedLocator: r.matchedLocator };
+        }
+        case "scroll": {
+          if (step.direction) {
+            const amt = String(Math.max(1, Math.min(20_000, Math.trunc(step.amount ?? 500))));
+            const args = ["scroll", step.direction, amt];
+            if (step.locators && step.locators.length > 0) {
+              args.push("--selector", this.normalizeLocatorForCli(step.locators[0]!));
+            }
+            await this.runForLease(lease, args, runOpts);
+            await verifyCliPostContainment(preTabs);
+            return { output: "OK" };
+          }
+          const r = await tryCliLocators(step.locators ?? [], async (cliSel) => {
+            await this.runForLease(lease, ["scrollintoview", "--", cliSel], runOpts);
+            return "OK";
+          });
+          await verifyCliPostContainment(preTabs);
+          return { output: r.value, matchedLocator: r.matchedLocator };
+        }
+        case "wait": {
+          const mode = step.waitMode ?? (step.loadState ? "load" : step.locators ? "selector" : "text");
+          const waitTimeout = String(Math.min(step.timeoutMs ?? 10_000, ctx.remainingMs));
+          if (mode === "selector") {
+            const r = await tryCliLocators(step.locators ?? [], async (cliSel) => {
+              const cliArgs = ["wait", cliSel];
+              if (step.waitState) cliArgs.push("--state", step.waitState);
+              cliArgs.push("--timeout", waitTimeout);
+              await this.runForLease(lease, cliArgs, runOpts);
+              return "OK";
+            });
+            await verifyCliPostContainment(null);
+            return { output: "OK", matchedLocator: r.matchedLocator };
+          }
+          if (mode === "text") {
+            await this.runForLease(lease, ["wait", "--text", resolved.value ?? "", "--timeout", waitTimeout], runOpts);
+          } else if (mode === "url") {
+            await this.runForLease(
+              lease,
+              ["wait", "--url", resolved.value ?? resolved.url ?? "", "--timeout", waitTimeout],
+              runOpts,
+            );
+          } else {
+            await this.runForLease(
+              lease,
+              ["wait", "--load", step.loadState ?? "load", "--timeout", waitTimeout],
+              runOpts,
+            );
+          }
+          await verifyCliPostContainment(null);
+          return { output: "OK" };
+        }
+        case "extract": {
+          const spec = BrowserExtractSpecSchema.parse(step.extract);
+          const rows = await this.executeExtractOnLease(lease, spec, runOpts);
+          await verifyCliPostContainment(null);
+          return { output: rows };
+        }
+        case "text": {
+          const r = await tryCliLocators(step.locators ?? [], async (cliSel) => {
+            const { stdout } = await this.runForLease(lease, ["get", "text", cliSel], runOpts);
+            return redactBrowserText(stdout.trim());
+          });
+          await verifyCliPostContainment(null);
+          return { output: r.value, matchedLocator: r.matchedLocator };
+        }
+        case "url": {
+          const { stdout } = await this.runForLease(lease, ["get", "url"], runOpts);
+          const rawUrl = stdout.trim();
+          if (rawUrl && looksLikeBrowserUrl(rawUrl)) {
+            if (!this.isFlowUrlAllowed(rawUrl, lease, ctx.flowAllowedDomains)) {
+              await this.runForLease(lease, ["open", "--", "about:blank"], runOpts).catch(() => undefined);
+              lease.url = "about:blank";
+              throw new BrowserGuardError(
+                "BROWSER_DOMAIN_BLOCKED",
+                `Navigation to "${redactBrowserUrl(rawUrl)}" blocked by flow domain containment`,
+              );
+            }
+            lease.url = rawUrl;
+          }
+          return { output: redactBrowserUrl(rawUrl) };
+        }
+        case "dialog": {
+          const action = step.dialogAction ?? "status";
+          const args = ["dialog", action];
+          if (action === "accept" && resolved.value !== undefined) {
+            args.push(resolved.value);
+          }
+          const { stdout } = await this.runForLease(lease, args, runOpts);
+          await verifyCliPostContainment(preTabs);
+          return { output: redactBrowserText(stdout) };
+        }
+        case "sleep":
+          return { output: "OK" };
+      }
+    });
+  }
+
+  private async verifyFlowAssertionOnLease(
+    lease: InternalLease,
+    lockKey: string,
+    assertion: BrowserFlowAssertion,
+    resolvedValue: string | undefined,
+    outputs: Readonly<Record<string, unknown>>,
+    ctx: FlowStepExecutionContext,
+  ): Promise<{ passed: boolean; error?: string; triedLocators?: string[] }> {
+    if (assertion.type === "extracted_min_rows") {
+      const extracted = outputs[assertion.key];
+      const count = Array.isArray(extracted) ? extracted.length : -1;
+      if (count >= assertion.min) {
+        return { passed: true };
+      }
+      return {
+        passed: false,
+        error: `Assertion extracted_min_rows failed: outputs["${assertion.key}"] has ${count < 0 ? "non-array" : count} rows (expected >= ${assertion.min})`,
+      };
+    }
+
+    const canAttemptCdp = this.cdpHotChannelEnabled && Boolean(lease.targetId) && !lease.inSubframe;
+    const cdpOpts = { signal: ctx.signal, timeoutMs: Math.min(10_000, ctx.remainingMs) };
+
+    if (canAttemptCdp) {
+      try {
+        const res = await this.withSharedProfileRead(lockKey, lease.leaseId, async () => {
+          const handle = await this.resolveHotTabHandle(lease, cdpOpts);
+          if (assertion.type === "url_contains") {
+            const rawUrl = (
+              await this.cdpPool.getUrl(handle.conn, handle.sessionId, handle.targetId, cdpOpts)
+            ).trim();
+            const needle = resolvedValue ?? assertion.value;
+            return rawUrl.includes(needle)
+              ? { passed: true }
+              : {
+                  passed: false,
+                  error: `Assertion url_contains failed: "${redactBrowserUrl(rawUrl)}" does not contain "${needle}"`,
+                };
+          }
+          if (assertion.type === "selector_visible" || assertion.type === "selector_hidden") {
+            const timeoutMs = Math.min(assertion.timeoutMs ?? 2_000, ctx.remainingMs);
+            try {
+              await this.cdpPool.waitForLocators(
+                handle.conn,
+                handle.sessionId,
+                assertion.locators,
+                assertion.type === "selector_visible" ? "visible" : "hidden",
+                timeoutMs,
+                { signal: ctx.signal },
+              );
+              return { passed: true };
+            } catch (err) {
+              return {
+                passed: false,
+                error: err instanceof Error ? err.message : String(err),
+                triedLocators: [...assertion.locators],
+              };
+            }
+          }
+          if (assertion.type === "text_contains") {
+            const needle = resolvedValue ?? assertion.value;
+            if (assertion.locators && assertion.locators.length > 0) {
+              try {
+                const got = await this.cdpPool.getTextLocators(
+                  handle.conn,
+                  handle.sessionId,
+                  assertion.locators,
+                  cdpOpts,
+                );
+                return got.text.includes(needle)
+                  ? { passed: true }
+                  : {
+                      passed: false,
+                      error: `Assertion text_contains failed: target text does not contain "${needle}"`,
+                      triedLocators: [...assertion.locators],
+                    };
+              } catch (err) {
+                return {
+                  passed: false,
+                  error: err instanceof Error ? err.message : String(err),
+                  triedLocators: [...assertion.locators],
+                };
+              }
+            }
+            const bodyText = await this.cdpPool.evaluateValue<string>(
+              handle.conn,
+              handle.sessionId,
+              `String((document.body && document.body.innerText) || (document.documentElement && document.documentElement.textContent) || "")`,
+              cdpOpts,
+            );
+            return (bodyText ?? "").includes(needle)
+              ? { passed: true }
+              : {
+                  passed: false,
+                  error: `Assertion text_contains failed: page text does not contain "${needle}"`,
+                };
+          }
+          return { passed: true };
+        });
+        ctx.onHotOp();
+        return res;
+      } catch (err) {
+        if (!(err instanceof CdpFallbackError)) {
+          throw err;
+        }
+      }
+    }
+
+    // CLI fallback for assertions
+    return this.withProfileLock(lockKey, async () => {
+      const runOpts: BrowserCliRunOptions = { signal: ctx.signal, timeoutMs: Math.min(10_000, ctx.remainingMs) };
+      if (await this.ensureLeaseTabFocusedOrEvict(lease, runOpts)) {
+        ctx.onRefsInvalidated();
+      }
+      ctx.onCliFallbackOp();
+      if (assertion.type === "url_contains") {
+        const { stdout } = await this.runForLease(lease, ["get", "url"], runOpts);
+        const needle = resolvedValue ?? assertion.value;
+        return stdout.trim().includes(needle)
+          ? { passed: true }
+          : { passed: false, error: `Assertion url_contains failed: "${redactBrowserUrl(stdout.trim())}"` };
+      }
+      if (assertion.type === "selector_visible" || assertion.type === "selector_hidden") {
+        const state = assertion.type === "selector_visible" ? "visible" : "hidden";
+        const timeoutMs = String(Math.min(assertion.timeoutMs ?? 2_000, ctx.remainingMs));
+        for (const loc of assertion.locators) {
+          try {
+            await this.runForLease(
+              lease,
+              ["wait", this.normalizeLocatorForCli(loc), "--state", state, "--timeout", timeoutMs],
+              runOpts,
+            );
+            return { passed: true };
+          } catch {
+            // try next
+          }
+        }
+        return {
+          passed: false,
+          error: `Assertion ${assertion.type} failed for locators: ${assertion.locators.join(" | ")}`,
+          triedLocators: [...assertion.locators],
+        };
+      }
+      if (assertion.type === "text_contains") {
+        const needle = resolvedValue ?? assertion.value;
+        if (assertion.locators && assertion.locators.length > 0) {
+          for (const loc of assertion.locators) {
+            try {
+              const { stdout } = await this.runForLease(
+                lease,
+                ["get", "text", this.normalizeLocatorForCli(loc)],
+                runOpts,
+              );
+              if (stdout.includes(needle)) return { passed: true };
+            } catch {
+              // try next
+            }
+          }
+          return {
+            passed: false,
+            error: `Assertion text_contains failed for "${needle}"`,
+            triedLocators: [...assertion.locators],
+          };
+        }
+        const { stdout } = await this.runForLease(lease, ["get", "text", "body"], runOpts);
+        return stdout.includes(needle)
+          ? { passed: true }
+          : { passed: false, error: `Assertion text_contains failed for "${needle}"` };
+      }
+      return { passed: true };
+    });
+  }
+
   /**
    * Lists known browser profiles with active lease counts, stream state, cached SSO health,
    * and optional recursive disk size (`includeSize: false` by default to avoid walking Chrome Cache/).
@@ -1103,6 +2302,7 @@ export class BrowserBridge {
   private evictLease(lease: InternalLease, markDead = true): void {
     this.leases.delete(lease.leaseId);
     this.pausedLeases.delete(lease.leaseId);
+    this.leaseTrajectories.delete(lease.leaseId);
     this.activeTabBySession.delete(lease.sessionName);
     if (lease.targetId) {
       this.cdpPool.invalidateTarget(lease.sessionName, lease.targetId);
@@ -1941,6 +3141,10 @@ export class BrowserBridge {
               cliFallbackOps: 1,
               durationMs: Math.max(0, Date.now() - actionStartedAt),
             };
+            this.recordLeaseTrajectory(lease.leaseId, {
+              op: "extract",
+              extract: spec,
+            });
             return {
               leaseId: lease.leaseId,
               action: "extract",
@@ -2324,6 +3528,7 @@ export class BrowserBridge {
               if (rawUrl && looksLikeBrowserUrl(rawUrl)) {
                 lease.url = rawUrl;
               }
+              this.recordLeaseTrajectory(lease.leaseId, { op: "url" });
               return {
                 leaseId: lease.leaseId,
                 action: params.action,
@@ -2349,6 +3554,8 @@ export class BrowserBridge {
                 }
               }
             }
+
+            await this.recordCliActionTrajectory(lease, params, controller.signal);
 
             return {
               leaseId: lease.leaseId,
@@ -2426,6 +3633,7 @@ export class BrowserBridge {
 
       this.leases.delete(leaseId);
       this.pausedLeases.delete(leaseId);
+      this.leaseTrajectories.delete(leaseId);
       this.activeTabBySession.delete(lease.sessionName);
       if (lease.targetId) {
         this.cdpPool.invalidateTarget(lease.sessionName, lease.targetId);
@@ -3081,6 +4289,7 @@ export class BrowserBridge {
     this.leases.clear();
     this.deadLeases.clear();
     this.pausedLeases.clear();
+    this.leaseTrajectories.clear();
     this.profileLeases.clear();
     this.touchedProfiles.clear();
     this.activeTabBySession.clear();
@@ -3915,6 +5124,10 @@ export class BrowserBridge {
           cdpOpts,
         );
       }
+      this.recordLeaseTrajectory(lease.leaseId, {
+        op: "extract",
+        extract: spec,
+      });
       return {
         leaseId: lease.leaseId,
         action: "extract",
@@ -3941,6 +5154,7 @@ export class BrowserBridge {
         }
         lease.url = rawUrl;
       }
+      this.recordLeaseTrajectory(lease.leaseId, { op: "url" });
       return {
         leaseId: lease.leaseId,
         action: "get_url",
@@ -3966,6 +5180,11 @@ export class BrowserBridge {
           cdpOpts,
         );
       }
+      this.recordLeaseTrajectory(lease.leaseId, {
+        op: "text",
+        locators: [safeTarget],
+        rawTarget: safeTarget,
+      });
       return {
         leaseId: lease.leaseId,
         action: "get_text",
@@ -4075,6 +5294,7 @@ export class BrowserBridge {
           lease.url = safeUrl;
           lease.inSubframe = false;
           output = redactBrowserUrl(safeUrl);
+          this.recordLeaseTrajectory(lease.leaseId, { op: "open", url: safeUrl });
           break;
         }
         case "back":
@@ -4093,25 +5313,40 @@ export class BrowserBridge {
         case "dblclick":
         case "hover": {
           if (!params.target) throw new Error(`browser.action ${params.action} requires \`target\``);
-          await this.cdpPool.pointerAction(
+          const safeTarget = assertNonFlagArg(`${params.action} target`, params.target);
+          const res = await this.cdpPool.pointerAction(
             handle.conn,
             handle.sessionId,
-            assertNonFlagArg(`${params.action} target`, params.target),
+            safeTarget,
             params.action,
             cdpOpts,
           );
+          this.recordLeaseTrajectory(lease.leaseId, {
+            op: params.action,
+            locators: [...(res.stableLocators ?? []), safeTarget],
+            rawTarget: safeTarget,
+          });
           break;
         }
         case "fill": {
           if (!params.target) throw new Error("browser.action fill requires `target` ref/selector");
+          const safeTarget = assertNonFlagArg("fill target", params.target);
           try {
-            await this.cdpPool.fill(
+            const res = await this.cdpPool.fill(
               handle.conn,
               handle.sessionId,
-              assertNonFlagArg("fill target", params.target),
+              safeTarget,
               params.value ?? "",
               cdpOpts,
             );
+            this.recordLeaseTrajectory(lease.leaseId, {
+              op: "fill",
+              locators: [...(res.stableLocators ?? []), safeTarget],
+              rawTarget: safeTarget,
+              value: params.value ?? "",
+              isPasswordInput: res.isPasswordInput,
+              inputHint: res.inputNameHint,
+            });
           } catch (err) {
             if (err instanceof CdpFallbackError || err instanceof BrowserGuardError) throw err;
             throw sanitizeInsertTextError(err, params.value ?? "");
@@ -4121,6 +5356,10 @@ export class BrowserBridge {
         case "insert_text": {
           try {
             await this.cdpPool.insertText(handle.conn, handle.sessionId, params.value ?? "", cdpOpts);
+            this.recordLeaseTrajectory(lease.leaseId, {
+              op: "insert_text",
+              value: params.value ?? "",
+            });
           } catch (err) {
             if (err instanceof CdpFallbackError || err instanceof BrowserGuardError) throw err;
             throw sanitizeInsertTextError(err, params.value ?? "");
@@ -4130,25 +5369,31 @@ export class BrowserBridge {
         case "press": {
           const key = params.value ?? params.target;
           if (!key) throw new Error("browser.action press requires `value` or `target` key name");
-          await this.cdpPool.press(
-            handle.conn,
-            handle.sessionId,
-            assertNonFlagArg("press key", key),
-            cdpOpts,
-          );
+          const safeKey = assertNonFlagArg("press key", key);
+          await this.cdpPool.press(handle.conn, handle.sessionId, safeKey, cdpOpts);
+          this.recordLeaseTrajectory(lease.leaseId, { op: "press", value: safeKey });
           break;
         }
         case "select": {
           if (!params.target) throw new Error("browser.action select requires `target` selector");
           if (params.value === undefined) throw new Error("browser.action select requires `value`");
-          await this.cdpPool.select(
+          const safeTarget = assertNonFlagArg("select target", params.target);
+          const by = params.by ?? "value";
+          const res = await this.cdpPool.select(
             handle.conn,
             handle.sessionId,
-            assertNonFlagArg("select target", params.target),
+            safeTarget,
             params.value,
-            params.by ?? "value",
+            by,
             cdpOpts,
           );
+          this.recordLeaseTrajectory(lease.leaseId, {
+            op: "select",
+            locators: [...(res.stableLocators ?? []), safeTarget],
+            rawTarget: safeTarget,
+            value: params.value,
+            by,
+          });
           break;
         }
         case "scroll": {
@@ -5280,6 +6525,7 @@ export class BrowserBridge {
         await this.cdpPool.navigate(handle.conn, handle.sessionId, safeOpenUrl!, cdpOpts);
         lease.url = safeOpenUrl!;
         lease.inSubframe = false;
+        this.recordLeaseTrajectory(lease.leaseId, { op: "open", url: safeOpenUrl! });
         const result = await finishWithContainment(redactBrowserUrl(lease.url));
         return { handled: true, value: redactBrowserUrl(lease.url ?? result.value) };
       }
@@ -5299,26 +6545,41 @@ export class BrowserBridge {
       case "dblclick":
       case "hover": {
         const target = String(args[0] ?? "");
-        await this.cdpPool.pointerAction(
+        const safeTarget = assertNonFlagArg(`${op} target`, target);
+        const res = await this.cdpPool.pointerAction(
           handle.conn,
           handle.sessionId,
-          assertNonFlagArg(`${op} target`, target),
+          safeTarget,
           op,
           cdpOpts,
         );
+        this.recordLeaseTrajectory(lease.leaseId, {
+          op,
+          locators: [...(res.stableLocators ?? []), safeTarget],
+          rawTarget: safeTarget,
+        });
         return finishWithContainment("OK");
       }
       case "fill": {
         const target = String(args[0] ?? "");
+        const safeTarget = assertNonFlagArg("fill target", target);
         const value = args[1] === undefined || args[1] === null ? "" : String(args[1]);
         try {
-          await this.cdpPool.fill(
+          const res = await this.cdpPool.fill(
             handle.conn,
             handle.sessionId,
-            assertNonFlagArg("fill target", target),
+            safeTarget,
             value,
             cdpOpts,
           );
+          this.recordLeaseTrajectory(lease.leaseId, {
+            op: "fill",
+            locators: [...(res.stableLocators ?? []), safeTarget],
+            rawTarget: safeTarget,
+            value,
+            isPasswordInput: res.isPasswordInput,
+            inputHint: res.inputNameHint,
+          });
         } catch (err) {
           if (err instanceof CdpFallbackError || err instanceof BrowserGuardError) throw err;
           throw sanitizeInsertTextError(err, value);
@@ -5329,6 +6590,7 @@ export class BrowserBridge {
         const value = args[0] === undefined || args[0] === null ? "" : String(args[0]);
         try {
           await this.cdpPool.insertText(handle.conn, handle.sessionId, value, cdpOpts);
+          this.recordLeaseTrajectory(lease.leaseId, { op: "insert_text", value });
         } catch (err) {
           if (err instanceof CdpFallbackError || err instanceof BrowserGuardError) throw err;
           throw sanitizeInsertTextError(err, value);
@@ -5338,12 +6600,9 @@ export class BrowserBridge {
       case "press": {
         const key = typeof args[0] === "string" ? args[0] : "";
         if (!key) throw new Error("page.press(key) requires a key name");
-        await this.cdpPool.press(
-          handle.conn,
-          handle.sessionId,
-          assertNonFlagArg("press key", key),
-          cdpOpts,
-        );
+        const safeKey = assertNonFlagArg("press key", key);
+        await this.cdpPool.press(handle.conn, handle.sessionId, safeKey, cdpOpts);
+        this.recordLeaseTrajectory(lease.leaseId, { op: "press", value: safeKey });
         return finishWithContainment("OK");
       }
       case "select": {
@@ -5354,14 +6613,23 @@ export class BrowserBridge {
         if (!target || value === undefined) {
           throw new Error("page.select(target, value, opts?) requires target and value");
         }
-        await this.cdpPool.select(
+        const safeTarget = assertNonFlagArg("select target", target);
+        const by = opts?.by === "label" ? "label" : "value";
+        const res = await this.cdpPool.select(
           handle.conn,
           handle.sessionId,
-          assertNonFlagArg("select target", target),
+          safeTarget,
           value,
-          opts?.by === "label" ? "label" : "value",
+          by,
           cdpOpts,
         );
+        this.recordLeaseTrajectory(lease.leaseId, {
+          op: "select",
+          locators: [...(res.stableLocators ?? []), safeTarget],
+          rawTarget: safeTarget,
+          value,
+          by,
+        });
         return finishWithContainment("OK");
       }
       case "scroll": {

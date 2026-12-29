@@ -2,11 +2,16 @@ import { createServer, type Server } from "node:http";
 import { mkdirSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { BrowserFlow } from "@nous/protocol";
 import { BrowserBridge } from "./browser-bridge.js";
 import { findBrowserExecutable, resolveAgentBrowserBinary } from "./doctor.js";
 
 export interface BrowserBenchWorkflowMetrics {
-  mode: "legacy_step_by_step" | "pr1_cli_code_mode" | "pr2_cdp_hot_code_mode";
+  mode:
+    | "legacy_step_by_step"
+    | "pr1_cli_code_mode"
+    | "pr2_cdp_hot_code_mode"
+    | "pr3_compiled_flow_0llm";
   wallClockMs: number;
   opsExecuted: number;
   avgMsPerOp: number;
@@ -14,6 +19,28 @@ export interface BrowserBenchWorkflowMetrics {
   hotChannelOps: number;
   cliFallbackOps: number;
   extractedRows: number;
+}
+
+export interface BrowserBenchCompiledFlowMetrics {
+  replay: BrowserBenchWorkflowMetrics & {
+    llmTurns: 0;
+    assertionsPassed: number;
+  };
+  speedupVsLegacy: number;
+  speedupVsCliCodeMode: number;
+  speedupVsCdpHotCodeMode: number;
+  selfHeal: {
+    driftDetectedStatus: "needs_heal";
+    failedStepIndex: number;
+    driftDetectMs: number;
+    snapshotChars: number;
+    healedVersion: number;
+    healedReplayStatus: "completed";
+    healedReplayMs: number;
+    healedCliSpawns: number;
+    healedHotChannelOps: number;
+    healedExtractedRows: number;
+  };
 }
 
 export interface BrowserBenchConcurrentMetrics {
@@ -57,6 +84,7 @@ export interface BrowserBenchmarkReport {
     speedup: number;
   };
   scenarioC: BrowserBenchAcquireMetrics;
+  scenarioD: BrowserBenchCompiledFlowMetrics;
 }
 
 export interface RunBrowserBenchmarkOptions {
@@ -66,7 +94,9 @@ export interface RunBrowserBenchmarkOptions {
   binaryPath?: string;
 }
 
-function buildFixtureHtml(tabTag: string): string {
+function buildFixtureHtml(tabTag: string, driftSubmit = false): string {
+  const submitId = driftSubmit ? "filter-submit-v2" : "filter-submit";
+  const submitLabel = driftSubmit ? "Run Filter V2" : "Apply Filter";
   return `<!doctype html>
 <html lang="en">
 <head>
@@ -82,17 +112,17 @@ function buildFixtureHtml(tabTag: string): string {
 <body>
   <div id="promo-modal" role="dialog">
     <span>Welcome Banner (${tabTag})</span>
-    <button id="promo-dismiss" type="button">Dismiss Modal</button>
+    <button id="promo-dismiss" data-testid="promo-dismiss" type="button">Dismiss Modal</button>
   </div>
   <form id="filter-form">
-    <input id="search-input" type="text" placeholder="Filter rows..." aria-label="Search" />
+    <input id="search-input" data-testid="search-input" type="text" placeholder="Filter rows..." aria-label="Search" />
     <select id="category-select" aria-label="Category">
       <option value="all">All</option>
       <option value="core">Core</option>
       <option value="edge">Edge</option>
     </select>
     <input id="secret-password" type="password" value="BenchTopSecret#2026" aria-label="Password" />
-    <button id="filter-submit" type="submit">Apply Filter</button>
+    <button id="${submitId}" data-testid="${submitId}" type="submit">${submitLabel}</button>
   </form>
   <div id="summary-banner">Tab=${tabTag} | Total=30 | Page=1</div>
   <button id="next-page" type="button">Next Page</button>
@@ -159,8 +189,9 @@ async function startFixtureServer(): Promise<{ server: Server; baseUrl: string }
   const server = createServer((req, res) => {
     const parsed = new URL(req.url ?? "/", "http://127.0.0.1");
     const tabTag = parsed.searchParams.get("tab") || "A";
+    const driftSubmit = parsed.searchParams.get("drift") === "1";
     res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
-    res.end(buildFixtureHtml(tabTag));
+    res.end(buildFixtureHtml(tabTag, driftSubmit));
   });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
   const addr = server.address() as { port: number };
@@ -520,6 +551,190 @@ export async function runBrowserBenchmark(
     const serializedCli = await runConcurrentReadBench("scen-b-cli", false);
     const sharedReadCdp = await runConcurrentReadBench("scen-b-hot", true);
 
+    // =========================================================================
+    // Scenario D: PR-3 0-LLM Compiled Flow Replay + Single-Point Self-Heal
+    // =========================================================================
+    const scenDFlow = makeBridge("scen-d-flow", true);
+    const leaseFlow = await scenDFlow.bridge.acquireTabLease({
+      profileId: "bench_d_flow",
+      sessionId: "bench-d-flow",
+      initialUrl: pageUrlA,
+      allowedDomains: ["127.0.0.1"],
+    });
+    // Warm CDP URL cache once so replay measures steady-state 0-CLI-spawn hot flow execution
+    await scenDFlow.bridge.executeAction({ leaseId: leaseFlow.leaseId, action: "get_url" });
+
+    const compiledFlowV1: BrowserFlow = {
+      slug: "bench-filter-report",
+      name: "Bench Filter Report",
+      description: "0-LLM deterministic replay of Scenario A conditional workflow",
+      version: 1,
+      allowedDomains: ["127.0.0.1"],
+      inputs: [
+        { key: "query", label: "Search Query", type: "string", required: true },
+        {
+          key: "category",
+          label: "Category",
+          type: "select",
+          options: ["all", "core", "edge"],
+          defaultValue: "core",
+        },
+      ],
+      steps: [
+        { id: "open", op: "open", url: `${baseUrl}/?tab=A` },
+        { id: "url", op: "url", saveAs: "curUrl" },
+        {
+          id: "dismiss-modal",
+          op: "dismiss_if_present",
+          locators: ['[data-testid="promo-dismiss"]', "#promo-dismiss"],
+          timeoutMs: 1_000,
+        },
+        {
+          id: "fill-search",
+          op: "fill",
+          locators: ['[data-testid="search-input"]', "#search-input"],
+          value: "{{inputs.query}}",
+        },
+        {
+          id: "select-category",
+          op: "select",
+          locators: ["#category-select"],
+          value: "{{inputs.category}}",
+          by: "value",
+        },
+        {
+          id: "submit-filter",
+          op: "click",
+          locators: ['[data-testid="filter-submit"]', "#filter-submit", 'role=button[name="Apply Filter"]'],
+        },
+        {
+          id: "wait-rows",
+          op: "wait",
+          waitMode: "selector",
+          locators: ["#data-tbody tr a.row-link"],
+          timeoutMs: 5_000,
+        },
+        {
+          id: "read-summary",
+          op: "text",
+          locators: ["#summary-banner"],
+          saveAs: "summary",
+        },
+        {
+          id: "extract-rows",
+          op: "extract",
+          extract: {
+            selector: "#data-tbody tr a.row-link",
+            fields: ["text", "href"],
+            limit: 30,
+            maxFieldChars: 300,
+          },
+          saveAs: "rows",
+        },
+        {
+          id: "extract-pw",
+          op: "extract",
+          extract: {
+            selector: "#secret-password",
+            fields: ["value"],
+            limit: 1,
+            maxFieldChars: 100,
+          },
+          saveAs: "pw",
+        },
+      ],
+      assertions: [
+        { type: "url_contains", value: "tab=A" },
+        { type: "selector_hidden", locators: ["#promo-modal"] },
+        { type: "text_contains", value: "Total=15", locators: ["#summary-banner"] },
+        { type: "extracted_min_rows", key: "rows", min: 15 },
+      ],
+      tags: ["benchmark"],
+      selfHealCount: 0,
+    };
+
+    scenDFlow.resetSpawns();
+    const flowT0 = performance.now();
+    const flowRunRes = await scenDFlow.bridge.runFlow({
+      leaseId: leaseFlow.leaseId,
+      flow: compiledFlowV1,
+      inputs: { query: "alpha", category: "core" },
+      finalObserve: "none",
+    });
+    const flowMs = Math.max(1, Math.round(performance.now() - flowT0));
+    if (flowRunRes.status !== "completed") {
+      throw new Error(`Scenario D replay failed: expected completed, got ${flowRunRes.status}`);
+    }
+    const flowPw = flowRunRes.outputs.pw as Array<{ value?: string }> | undefined;
+    if (flowPw?.[0]?.value !== "[REDACTED]") {
+      throw new Error("Scenario D invariant failed: password input was not redacted");
+    }
+    const flowRows = Array.isArray(flowRunRes.outputs.rows) ? flowRunRes.outputs.rows.length : 0;
+    const flowOps = flowRunRes.stateSummary.opsExecuted ?? compiledFlowV1.steps.length;
+    const compiledReplayMetrics: BrowserBenchCompiledFlowMetrics["replay"] = {
+      mode: "pr3_compiled_flow_0llm",
+      llmTurns: 0,
+      wallClockMs: flowMs,
+      opsExecuted: flowOps,
+      avgMsPerOp: round2(flowMs / Math.max(1, flowOps)),
+      cliSpawns: scenDFlow.getSpawns(),
+      hotChannelOps: flowRunRes.stateSummary.hotChannelOps ?? 0,
+      cliFallbackOps: flowRunRes.stateSummary.cliFallbackOps ?? 0,
+      extractedRows: flowRows,
+      assertionsPassed: flowRunRes.assertionsPassed ?? 0,
+    };
+
+    // Mutate fixture DOM (`?drift=1`: #filter-submit -> #filter-submit-v2) -> verify needs_heal -> heal -> replay
+    const driftedFlowV1: BrowserFlow = {
+      ...compiledFlowV1,
+      steps: compiledFlowV1.steps.map((s, idx) =>
+        idx === 0 ? { ...s, url: `${baseUrl}/?tab=A&drift=1` } : s,
+      ),
+    };
+    const driftT0 = performance.now();
+    const driftRes = await scenDFlow.bridge.runFlow({
+      leaseId: leaseFlow.leaseId,
+      flow: driftedFlowV1,
+      inputs: { query: "alpha", category: "core" },
+      finalObserve: "none",
+    });
+    const driftDetectMs = Math.max(1, Math.round(performance.now() - driftT0));
+    if (driftRes.status !== "needs_heal" || driftRes.failedStepIndex !== 5) {
+      throw new Error(
+        `Scenario D drift test failed: expected needs_heal at step 5, got ${driftRes.status} at step ${String(driftRes.failedStepIndex)}`,
+      );
+    }
+
+    const healedFlowV2: BrowserFlow = {
+      ...driftedFlowV1,
+      version: 2,
+      selfHealCount: 1,
+      steps: driftedFlowV1.steps.map((s, idx) =>
+        idx === 5
+          ? {
+              ...s,
+              locators: ['[data-testid="filter-submit-v2"]', "#filter-submit-v2", 'role=button[name="Run Filter V2"]'],
+            }
+          : s,
+      ),
+    };
+
+    scenDFlow.resetSpawns();
+    const healReplayT0 = performance.now();
+    const healReplayRes = await scenDFlow.bridge.runFlow({
+      leaseId: leaseFlow.leaseId,
+      flow: healedFlowV2,
+      inputs: { query: "alpha", category: "core" },
+      finalObserve: "none",
+    });
+    const healedReplayMs = Math.max(1, Math.round(performance.now() - healReplayT0));
+    if (healReplayRes.status !== "completed") {
+      throw new Error(`Scenario D healed replay failed: got ${healReplayRes.status}`);
+    }
+    const healedRows = Array.isArray(healReplayRes.outputs.rows) ? healReplayRes.outputs.rows.length : 0;
+    const healedCliSpawns = scenDFlow.getSpawns();
+    await scenDFlow.bridge.releaseTabLease(leaseFlow.leaseId, true);
+
     return {
       timestamp: new Date().toISOString(),
       platform: process.platform,
@@ -549,6 +764,30 @@ export async function runBrowserBenchmark(
         warmCliSpawns,
         warmSnapshotChars,
       },
+      scenarioD: {
+        replay: compiledReplayMetrics,
+        speedupVsLegacy: round2(
+          legacyMetrics.wallClockMs / Math.max(1, compiledReplayMetrics.wallClockMs),
+        ),
+        speedupVsCliCodeMode: round2(
+          cliCodeModeMetrics.wallClockMs / Math.max(1, compiledReplayMetrics.wallClockMs),
+        ),
+        speedupVsCdpHotCodeMode: round2(
+          cdpHotMetrics.wallClockMs / Math.max(1, compiledReplayMetrics.wallClockMs),
+        ),
+        selfHeal: {
+          driftDetectedStatus: "needs_heal",
+          failedStepIndex: driftRes.failedStepIndex,
+          driftDetectMs,
+          snapshotChars: driftRes.snapshot?.length ?? 0,
+          healedVersion: healedFlowV2.version,
+          healedReplayStatus: "completed",
+          healedReplayMs,
+          healedCliSpawns,
+          healedHotChannelOps: healReplayRes.stateSummary.hotChannelOps ?? 0,
+          healedExtractedRows: healedRows,
+        },
+      },
     };
   } finally {
     for (const bridge of bridges) {
@@ -560,20 +799,21 @@ export async function runBrowserBenchmark(
 }
 
 export function formatBrowserBenchmarkMarkdown(report: BrowserBenchmarkReport): string {
-  const { scenarioA, scenarioB, scenarioC } = report;
+  const { scenarioA, scenarioB, scenarioC, scenarioD } = report;
   return [
     `## Nous Offline Browser Benchmark (${report.platform}/${report.arch}, Node ${report.nodeVersion})`,
     "",
     "### Scenario A — 10-Op Conditional Workflow (Modal Dismiss + Filter + Wait + Text + Extract + Redaction)",
     "",
-    "| Mode | Wall-Clock (ms) | Avg ms/op | CLI Spawns | Hot-Channel Ops | CLI Fallback Ops | Rows |",
-    "| :--- | ---: | ---: | ---: | ---: | ---: | ---: |",
-    `| Legacy Step-by-Step (CLI) | ${scenarioA.legacy.wallClockMs} | ${scenarioA.legacy.avgMsPerOp} | ${scenarioA.legacy.cliSpawns} | ${scenarioA.legacy.hotChannelOps} | ${scenarioA.legacy.cliFallbackOps} | ${scenarioA.legacy.extractedRows} |`,
-    `| PR-1 CLI Code-Mode | ${scenarioA.cliCodeMode.wallClockMs} | ${scenarioA.cliCodeMode.avgMsPerOp} | ${scenarioA.cliCodeMode.cliSpawns} | ${scenarioA.cliCodeMode.hotChannelOps} | ${scenarioA.cliCodeMode.cliFallbackOps} | ${scenarioA.cliCodeMode.extractedRows} |`,
-    `| **PR-2 CDP Hot-Channel Code-Mode** | **${scenarioA.cdpHotCodeMode.wallClockMs}** | **${scenarioA.cdpHotCodeMode.avgMsPerOp}** | **${scenarioA.cdpHotCodeMode.cliSpawns}** | **${scenarioA.cdpHotCodeMode.hotChannelOps}** | **${scenarioA.cdpHotCodeMode.cliFallbackOps}** | ${scenarioA.cdpHotCodeMode.extractedRows} |`,
+    "| Mode | LLM Turns | Wall-Clock (ms) | Avg ms/op | CLI Spawns | Hot-Channel Ops | CLI Fallback Ops | Rows |",
+    "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+    `| Legacy Step-by-Step (CLI) | ~10 | ${scenarioA.legacy.wallClockMs} | ${scenarioA.legacy.avgMsPerOp} | ${scenarioA.legacy.cliSpawns} | ${scenarioA.legacy.hotChannelOps} | ${scenarioA.legacy.cliFallbackOps} | ${scenarioA.legacy.extractedRows} |`,
+    `| PR-1 CLI Code-Mode | 1 | ${scenarioA.cliCodeMode.wallClockMs} | ${scenarioA.cliCodeMode.avgMsPerOp} | ${scenarioA.cliCodeMode.cliSpawns} | ${scenarioA.cliCodeMode.hotChannelOps} | ${scenarioA.cliCodeMode.cliFallbackOps} | ${scenarioA.cliCodeMode.extractedRows} |`,
+    `| PR-2 CDP Hot-Channel Code-Mode | 1 | ${scenarioA.cdpHotCodeMode.wallClockMs} | ${scenarioA.cdpHotCodeMode.avgMsPerOp} | ${scenarioA.cdpHotCodeMode.cliSpawns} | ${scenarioA.cdpHotCodeMode.hotChannelOps} | ${scenarioA.cdpHotCodeMode.cliFallbackOps} | ${scenarioA.cdpHotCodeMode.extractedRows} |`,
+    `| **PR-3 0-LLM Compiled Flow Replay** | **0** | **${scenarioD.replay.wallClockMs}** | **${scenarioD.replay.avgMsPerOp}** | **${scenarioD.replay.cliSpawns}** | **${scenarioD.replay.hotChannelOps}** | **${scenarioD.replay.cliFallbackOps}** | ${scenarioD.replay.extractedRows} |`,
     "",
-    `- Speedup vs Legacy Step-by-Step: **${scenarioA.speedupVsLegacy}x**`,
-    `- Speedup vs PR-1 CLI Code-Mode: **${scenarioA.speedupVsCliCodeMode}x**`,
+    `- PR-2 Speedup vs Legacy Step-by-Step: **${scenarioA.speedupVsLegacy}x** (vs PR-1 CLI Code-Mode: **${scenarioA.speedupVsCliCodeMode}x**)`,
+    `- **PR-3 0-LLM Compiled Flow Speedup vs Legacy**: **${scenarioD.speedupVsLegacy}x** (vs PR-1: **${scenarioD.speedupVsCliCodeMode}x**, vs PR-2: **${scenarioD.speedupVsCdpHotCodeMode}x**, **0 LLM turns**, ${scenarioD.replay.assertionsPassed} assertions passed)`,
     "",
     `### Scenario B — Same-Profile 2-Tab Concurrent Read Extraction (${scenarioB.sharedReadCdp.rounds} rounds × 2 tabs × 3 ops = ${scenarioB.sharedReadCdp.totalOps} ops)`,
     "",
@@ -590,5 +830,12 @@ export function formatBrowserBenchmarkMarkdown(report: BrowserBenchmarkReport): 
     "| :--- | ---: | ---: | ---: |",
     `| Cold Acquire | ${scenarioC.coldAcquireMs} | ${scenarioC.coldCliSpawns} | ${scenarioC.coldSnapshotChars} |`,
     `| Warm Acquire | ${scenarioC.warmAcquireMs} | ${scenarioC.warmCliSpawns} | ${scenarioC.warmSnapshotChars} |`,
+    "",
+    "### Scenario D — Single-Point Self-Heal Verification (Simulated DOM Drift)",
+    "",
+    "| Phase | Status | Step Index | Wall-Clock (ms) | CLI Spawns | Hot Ops | Detail |",
+    "| :--- | :--- | ---: | ---: | ---: | ---: | :--- |",
+    `| Drift Detection | \`${scenarioD.selfHeal.driftDetectedStatus}\` | ${scenarioD.selfHeal.failedStepIndex} | ${scenarioD.selfHeal.driftDetectMs} | 1 (snapshot) | - | snapshot=${scenarioD.selfHeal.snapshotChars} chars |`,
+    `| Healed Replay (v${scenarioD.selfHeal.healedVersion}) | \`${scenarioD.selfHeal.healedReplayStatus}\` | - | **${scenarioD.selfHeal.healedReplayMs}** | **${scenarioD.selfHeal.healedCliSpawns}** | **${scenarioD.selfHeal.healedHotChannelOps}** | rows=${scenarioD.selfHeal.healedExtractedRows} |`,
   ].join("\n");
 }
