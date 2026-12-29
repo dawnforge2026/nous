@@ -1,9 +1,13 @@
 import {
+  ChannelAdapterStatusSummarySchema,
   ChannelCapabilitiesSchema,
   InboundEnvelopeSchema,
   OutboundResponseSchema,
   type ApprovalDecision,
   type ApprovalRequest,
+  type ChannelAdapterStatusSummary,
+  type ChannelConfigPatch,
+  type ChannelConfigState,
   type InboundAttachment,
   type InboundEnvelope,
   type OutboundAction,
@@ -12,7 +16,11 @@ import {
   type SkillDraft,
 } from "@nous/protocol";
 import { adaptOutboundForCapabilities } from "./degradation.js";
-import type { ChannelAdapter } from "./types.js";
+import type {
+  ChannelAdapter,
+  ChannelTestMessageParams,
+  ChannelTestMessageResult,
+} from "./types.js";
 
 export type NonOwnerPolicyMode = "ignore" | "read_only_l0";
 
@@ -44,6 +52,11 @@ export interface ChannelGatewayHandlers {
    * or atomically records it and returns `false` if this is the first delivery.
    */
   claimIdempotency(channelId: string, idempotencyKey: string): boolean;
+  /**
+   * Optional rollback hook invoked when a retryable turn submission fails (e.g. `SESSION_BUSY`,
+   * budget limit, or transient error) so the same `idempotencyKey` is not permanently burned.
+   */
+  releaseIdempotency?(channelId: string, idempotencyKey: string): void | Promise<void>;
   resolveOrCreateSession(params: {
     channelId: string;
     externalKey: string;
@@ -94,6 +107,38 @@ export interface InboundHandlingOutcome {
 
 export function buildExternalSessionKey(conversationKey: string, threadKey?: string): string {
   return threadKey ? `${conversationKey}::${threadKey}` : conversationKey;
+}
+
+export function buildGuestExternalSessionKey(
+  conversationKey: string,
+  senderId: string,
+  threadKey?: string,
+): string {
+  return `${buildExternalSessionKey(conversationKey, threadKey)}::guest:${senderId}`;
+}
+
+function classifyTurnSubmissionFeedback(err: unknown): string | null {
+  const code =
+    err && typeof err === "object" && "code" in err && typeof (err as { code?: unknown }).code === "string"
+      ? (err as { code: string }).code
+      : "";
+  const message = err instanceof Error ? err.message : String(err ?? "");
+
+  if (
+    code === "SESSION_BUSY" ||
+    /\bSESSION_BUSY\b|already has an active run|session is busy/i.test(message)
+  ) {
+    return "This session is currently busy processing another request. Please wait a moment and try again, or send `/cancel` to stop the current run.";
+  }
+
+  if (
+    /BUDGET/i.test(code) ||
+    /\bBUDGET_EXCEEDED\b|budget.*exceeded|budget.*limit/i.test(message)
+  ) {
+    return "Unable to start this request because the configured budget limit has been exceeded.";
+  }
+
+  return null;
 }
 
 export function buildApprovalCard(
@@ -456,13 +501,144 @@ export class ChannelGateway {
   public static readonly buildBrowserTakeoverCard = buildBrowserTakeoverCard;
 
   private readonly adapters = new Map<string, ChannelAdapter>();
-  private readonly nonOwnerMode: NonOwnerPolicyMode;
+  private readonly startedAdapters = new Set<string>();
+  private readonly adapterTelemetry = new Map<
+    string,
+    {
+      lastInboundAt: number | null;
+      lastOutboundAt: number | null;
+      lastError: string | null;
+    }
+  >();
+  private nonOwnerMode: NonOwnerPolicyMode;
+  private defaultBotId: string | null;
 
   constructor(
     private readonly handlers: ChannelGatewayHandlers,
-    opts: { nonOwnerMode?: NonOwnerPolicyMode } = {},
+    opts: { nonOwnerMode?: NonOwnerPolicyMode; defaultBotId?: string | null } = {},
   ) {
     this.nonOwnerMode = opts.nonOwnerMode ?? "ignore";
+    this.defaultBotId = opts.defaultBotId?.trim() || null;
+  }
+
+  public getNonOwnerMode(): NonOwnerPolicyMode {
+    return this.nonOwnerMode;
+  }
+
+  public setNonOwnerMode(mode: NonOwnerPolicyMode): NonOwnerPolicyMode {
+    this.nonOwnerMode = mode;
+    return this.nonOwnerMode;
+  }
+
+  public getDefaultBotId(): string | null {
+    return this.defaultBotId;
+  }
+
+  public setDefaultBotId(botId: string | null): string | null {
+    this.defaultBotId = botId && botId.trim().length > 0 ? botId.trim() : null;
+    return this.defaultBotId;
+  }
+
+  public getConfig(): ChannelConfigState {
+    return {
+      nonOwnerMode: this.nonOwnerMode,
+      defaultBotId: this.defaultBotId,
+    };
+  }
+
+  public updateConfig(patch: ChannelConfigPatch): ChannelConfigState {
+    if (patch.nonOwnerMode !== undefined) {
+      this.nonOwnerMode = patch.nonOwnerMode;
+    }
+    if (patch.defaultBotId !== undefined) {
+      this.defaultBotId =
+        patch.defaultBotId && patch.defaultBotId.trim().length > 0
+          ? patch.defaultBotId.trim()
+          : null;
+    }
+    return this.getConfig();
+  }
+
+  private getOrInitTelemetry(channelId: string) {
+    let entry = this.adapterTelemetry.get(channelId);
+    if (!entry) {
+      entry = { lastInboundAt: null, lastOutboundAt: null, lastError: null };
+      this.adapterTelemetry.set(channelId, entry);
+    }
+    return entry;
+  }
+
+  private resolveAdapterPlatform(adapter: ChannelAdapter): string {
+    const explicit = adapter.platform?.trim();
+    if (explicit) return explicit;
+    const prefix = adapter.id.split(/[:_-]/)[0]?.trim().toLowerCase();
+    return prefix || "generic";
+  }
+
+  public getAdapterStatuses(
+    bindingCounts?: ReadonlyMap<string, number> | Readonly<Record<string, number>>,
+  ): ChannelAdapterStatusSummary[] {
+    const readCount = (channelId: string): number => {
+      if (!bindingCounts) return 0;
+      if (bindingCounts instanceof Map) return bindingCounts.get(channelId) ?? 0;
+      const raw = (bindingCounts as Readonly<Record<string, number>>)[channelId];
+      return typeof raw === "number" && Number.isFinite(raw) && raw >= 0 ? Math.trunc(raw) : 0;
+    };
+
+    const statuses: ChannelAdapterStatusSummary[] = [];
+    for (const adapter of this.adapters.values()) {
+      const snap = adapter.getHealthSnapshot?.();
+      const telemetry = this.adapterTelemetry.get(adapter.id);
+      const platform =
+        (snap?.platform && snap.platform.trim()) || this.resolveAdapterPlatform(adapter);
+      const connected =
+        snap?.connected !== undefined ? Boolean(snap.connected) : this.startedAdapters.has(adapter.id);
+      const lastInboundAt = snap?.lastInboundAt ?? telemetry?.lastInboundAt ?? null;
+      const lastOutboundAt = snap?.lastOutboundAt ?? telemetry?.lastOutboundAt ?? null;
+      const lastError = snap?.lastError ?? telemetry?.lastError ?? null;
+      const configuredAuth =
+        snap?.configuredAuth !== undefined ? Boolean(snap.configuredAuth) : true;
+      statuses.push(
+        ChannelAdapterStatusSummarySchema.parse({
+          id: adapter.id,
+          platform,
+          connected,
+          lastInboundAt,
+          lastOutboundAt,
+          lastError,
+          bindingCount: readCount(adapter.id),
+          configuredAuth,
+        }),
+      );
+    }
+    return statuses;
+  }
+
+  public async sendTestMessage(
+    channelId: string,
+    params: ChannelTestMessageParams = {},
+  ): Promise<{ supported: false } | ({ supported: true } & ChannelTestMessageResult)> {
+    const adapter = this.adapters.get(channelId);
+    if (!adapter) {
+      throw new Error(`Channel adapter "${channelId}" is not registered`);
+    }
+    if (!adapter.sendTestMessage) {
+      return { supported: false };
+    }
+    const telemetry = this.getOrInitTelemetry(channelId);
+    try {
+      const result = await adapter.sendTestMessage(params);
+      if (result.ok) {
+        telemetry.lastOutboundAt = Date.now();
+        telemetry.lastError = null;
+      } else if (result.message) {
+        telemetry.lastError = result.message;
+      }
+      return { supported: true, ...result };
+    } catch (err) {
+      telemetry.lastError = err instanceof Error ? err.message : String(err);
+      throw err;
+    }
   }
 
   public buildBrowserTakeoverCard(
@@ -488,20 +664,31 @@ export class ChannelGateway {
 
   public async startAll(): Promise<void> {
     for (const adapter of this.adapters.values()) {
-      await adapter.start(async (env) => {
-        await this.handleInbound(env);
-      });
+      const telemetry = this.getOrInitTelemetry(adapter.id);
+      try {
+        await adapter.start(async (env) => {
+          return (await this.handleInbound(env)) as unknown as void;
+        });
+        this.startedAdapters.add(adapter.id);
+        telemetry.lastError = null;
+      } catch (err) {
+        this.startedAdapters.delete(adapter.id);
+        telemetry.lastError = err instanceof Error ? err.message : String(err);
+        throw err;
+      }
     }
   }
 
   public async stopAll(): Promise<void> {
     for (const adapter of this.adapters.values()) {
       await adapter.stop();
+      this.startedAdapters.delete(adapter.id);
     }
   }
 
   public async handleInbound(rawEnv: InboundEnvelope): Promise<InboundHandlingOutcome> {
     const env = InboundEnvelopeSchema.parse(rawEnv);
+    this.getOrInitTelemetry(env.channelId).lastInboundAt = Date.now();
 
     // 1. Strict idempotency dedupe by platform message_id / callback_id
     if (this.handlers.claimIdempotency(env.channelId, env.idempotencyKey)) {
@@ -545,6 +732,27 @@ export class ChannelGateway {
         return { status: "non_owner_ignored" };
       }
       // nonOwnerMode === 'read_only_l0': strictly locked to L0 read-only context
+      // Isolate non-owner traffic into a dedicated guest binding key so group guests never
+      // share the owner's private session history or taint it with hasNonOwnerTraffic.
+      const guestExternalKey = buildGuestExternalSessionKey(
+        env.conversationKey,
+        env.sender.id,
+        env.threadKey,
+      );
+      return await this.submitTurnWithRecovery(env, guestExternalKey, "L0", true);
+    }
+
+    // 4. Owner message -> isolate per (conversationKey, threadKey) session at L1 default
+    return await this.submitTurnWithRecovery(env, externalKey, "L1", false);
+  }
+
+  private async submitTurnWithRecovery(
+    env: InboundEnvelope,
+    externalKey: string,
+    permissionLevel: PermissionLevel,
+    readOnlyNonOwner: boolean,
+  ): Promise<InboundHandlingOutcome> {
+    try {
       const { sessionId, cwd } = await this.handlers.resolveOrCreateSession({
         channelId: env.channelId,
         externalKey,
@@ -552,38 +760,33 @@ export class ChannelGateway {
         threadKey: env.threadKey,
         envelope: env,
       });
-      const prompt = this.formatInboundPrompt(env, true);
+
       await this.handlers.submitTurn({
         callerId: `channel:${env.channelId}`,
         requestId: env.idempotencyKey,
         sessionId,
         cwd,
-        userPrompt: prompt,
+        userPrompt: this.formatInboundPrompt(env, readOnlyNonOwner),
         attachments: env.attachments,
-        permissionLevel: "L0",
+        permissionLevel,
       });
-      return { status: "turn_submitted", sessionId, permissionLevel: "L0" };
+      return { status: "turn_submitted", sessionId, permissionLevel };
+    } catch (err) {
+      await Promise.resolve(
+        this.handlers.releaseIdempotency?.(env.channelId, env.idempotencyKey),
+      ).catch(() => undefined);
+
+      const feedback = classifyTurnSubmissionFeedback(err);
+      if (feedback && this.adapters.has(env.channelId)) {
+        await this.send(env.channelId, {
+          conversationKey: env.conversationKey,
+          threadKey: env.threadKey,
+          markdown: feedback,
+          ...(env.channelMeta ? { channelMeta: env.channelMeta } : {}),
+        }).catch(() => undefined);
+      }
+      throw err;
     }
-
-    // 4. Owner message -> isolate per (conversationKey, threadKey) session at L1 default
-    const { sessionId, cwd } = await this.handlers.resolveOrCreateSession({
-      channelId: env.channelId,
-      externalKey,
-      conversationKey: env.conversationKey,
-      threadKey: env.threadKey,
-      envelope: env,
-    });
-
-    await this.handlers.submitTurn({
-      callerId: `channel:${env.channelId}`,
-      requestId: env.idempotencyKey,
-      sessionId,
-      cwd,
-      userPrompt: this.formatInboundPrompt(env, false),
-      attachments: env.attachments,
-      permissionLevel: "L1",
-    });
-    return { status: "turn_submitted", sessionId, permissionLevel: "L1" };
   }
 
   /**
@@ -601,10 +804,18 @@ export class ChannelGateway {
     const response = OutboundResponseSchema.parse(rawResponse);
     const chunks = adaptOutboundForCapabilities(response, adapter.capabilities);
     const sent: Array<{ externalMessageId: string }> = [];
-    for (const chunk of chunks) {
-      sent.push(await adapter.send(chunk));
+    const telemetry = this.getOrInitTelemetry(channelId);
+    try {
+      for (const chunk of chunks) {
+        sent.push(await adapter.send(chunk));
+      }
+      telemetry.lastOutboundAt = Date.now();
+      telemetry.lastError = null;
+      return sent;
+    } catch (err) {
+      telemetry.lastError = err instanceof Error ? err.message : String(err);
+      throw err;
     }
-    return sent;
   }
 
   public async recall(channelId: string, externalMessageId: string): Promise<boolean> {
@@ -637,7 +848,9 @@ export class ChannelGateway {
   private parseTextSlashCommand(text: string): Record<string, unknown> | null {
     const trimmed = text.trim();
     const approveMatch =
-      /^\/approve\s+(\S+)(?:\s+(allow_once|allow_session|allow_tree))?(?:\s+(\S+))?$/i.exec(trimmed);
+      /^\/approve(?:@[A-Za-z0-9_]+)?\s+(\S+)(?:\s+(allow_once|allow_session|allow_tree))?(?:\s+(\S+))?$/i.exec(
+        trimmed,
+      );
     if (approveMatch) {
       return {
         kind: "approval",
@@ -646,7 +859,8 @@ export class ChannelGateway {
         sessionId: approveMatch[3],
       };
     }
-    const rejectMatch = /^\/reject\s+(\S+)(?:\s+(\S+))?$/i.exec(trimmed);
+    const rejectMatch =
+      /^\/reject(?:@[A-Za-z0-9_]+)?\s+(\S+)(?:\s+(\S+))?$/i.exec(trimmed);
     if (rejectMatch) {
       return {
         kind: "approval",
@@ -655,7 +869,8 @@ export class ChannelGateway {
         sessionId: rejectMatch[2],
       };
     }
-    const draftMatch = /^\/draft\s+(approve|reject)\s+(\S+)$/i.exec(trimmed);
+    const draftMatch =
+      /^\/draft(?:@[A-Za-z0-9_]+)?\s+(approve|reject)\s+(\S+)$/i.exec(trimmed);
     if (draftMatch) {
       return {
         kind: "skill_draft",
@@ -672,7 +887,7 @@ export class ChannelGateway {
         ...(takeoverCmd.note ? { note: takeoverCmd.note } : {}),
       };
     }
-    if (/^\/cancel\b/i.test(trimmed)) {
+    if (/^\/cancel(?:@[A-Za-z0-9_]+)?(?:\s|$)/i.test(trimmed)) {
       return { kind: "cancel" };
     }
     return null;

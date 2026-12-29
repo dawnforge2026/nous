@@ -24,6 +24,7 @@ struct QRScannerSheetView: View {
     var initialInput: String? = nil
     var startInManualMode: Bool = false
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
 
     @State private var inputMode: PairingInputMode
     @State private var manualInput: String = ""
@@ -151,9 +152,17 @@ struct QRScannerSheetView: View {
                 }
             }
             .onChange(of: inputMode) { _, nextMode in
-                if nextMode == .qrOrLink && cameraPermission == .checking {
+                if nextMode == .qrOrLink && (cameraPermission == .checking || cameraPermission == .denied) {
                     Task { await checkCameraPermission() }
                 }
+            }
+            .onChange(of: scenePhase) { _, nextPhase in
+                if nextPhase == .active && inputMode == .qrOrLink && (cameraPermission == .denied || cameraPermission == .checking) {
+                    Task { await checkCameraPermission() }
+                }
+            }
+            .onChange(of: initialInput) { _, nextInput in
+                applyInitialInputIfPresent(nextInput)
             }
             .onChange(of: decodedPreview?.ticket) { _, _ in
                 syncDecodedHubNameIfNeeded()
@@ -166,12 +175,8 @@ struct QRScannerSheetView: View {
                 if scanStatusText.isEmpty {
                     scanStatusText = L10n.t("Point camera at Hub Pairing QR", "将镜头对准桌面端配对二维码")
                 }
-                if let initial = initialInput?.trimmingCharacters(in: .whitespacesAndNewlines),
-                   !initial.isEmpty,
-                   manualInput.isEmpty {
-                    manualInput = initial
-                    scanStatusText = L10n.t("Pairing link loaded — verify preview below", "已加载配对链接，请核对下方信息")
-                    syncDecodedHubNameIfNeeded()
+                if manualInput.isEmpty {
+                    applyInitialInputIfPresent(initialInput)
                 }
                 // Skip camera permission prompt when opened directly in manual mode
                 if !startInManualMode && inputMode == .qrOrLink {
@@ -416,6 +421,18 @@ struct QRScannerSheetView: View {
                 CameraQRScannerView(
                     scanEpoch: scanEpoch,
                     onCodeScanned: { scanned in
+                        guard (try? PairingQrPayload.parse(from: scanned)) != nil else {
+                            Haptics.warning()
+                            scanStatusText = L10n.t("Not a Nous pairing QR — keep scanning", "非 Nous 配对二维码，继续扫描…")
+                            Task { @MainActor in
+                                try? await Task.sleep(nanoseconds: 1_500_000_000)
+                                if !isPairing {
+                                    scanStatusText = L10n.t("Point camera at Hub Pairing QR", "将镜头对准桌面端配对二维码")
+                                    scanEpoch += 1
+                                }
+                            }
+                            return
+                        }
                         Haptics.success()
                         manualInput = scanned
                         syncDecodedHubNameIfNeeded()
@@ -507,6 +524,16 @@ struct QRScannerSheetView: View {
         }
     }
     #endif
+
+    private func applyInitialInputIfPresent(_ raw: String?) {
+        guard let initial = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !initial.isEmpty else { return }
+        inputMode = .qrOrLink
+        manualInput = initial
+        errorMessage = nil
+        scanStatusText = L10n.t("Pairing link loaded — verify preview below", "已加载配对链接，请核对下方信息")
+        syncDecodedHubNameIfNeeded()
+    }
 
     private func syncDecodedHubNameIfNeeded() {
         guard let payload = decodedPreview else {
@@ -754,6 +781,27 @@ private final class QRScannerObserverBag: @unchecked Sendable {
     }
 }
 
+private enum QRScannerSetupFailure: Sendable {
+    case deviceUnavailable
+    case inputAttachFailed
+    case outputAttachFailed
+    case qrUnsupported
+
+    @MainActor
+    var localizedMessage: String {
+        switch self {
+        case .deviceUnavailable:
+            return L10n.t("Camera device is unavailable.", "摄像头设备不可用。")
+        case .inputAttachFailed:
+            return L10n.t("Unable to attach camera input.", "无法连接摄像头输入。")
+        case .outputAttachFailed:
+            return L10n.t("Unable to attach QR metadata output.", "无法初始化二维码识别输出。")
+        case .qrUnsupported:
+            return L10n.t("QR scanning is not supported on this camera.", "当前摄像头不支持二维码扫描。")
+        }
+    }
+}
+
 /// Serializes ALL `AVCaptureSession` mutations (`beginConfiguration`/`addInput`/`addOutput`/`metadataObjectTypes`/`commitConfiguration`)
 /// and lifecycle (`startRunning`/`stopRunning`) onto a single dedicated serial queue.
 private final class QRScannerCaptureRunner: @unchecked Sendable {
@@ -763,7 +811,7 @@ private final class QRScannerCaptureRunner: @unchecked Sendable {
 
     func configureAndStart(
         coordinator: QRScannerMetadataCoordinator,
-        onFailure: @escaping @Sendable (String) -> Void
+        onFailure: @escaping @Sendable (QRScannerSetupFailure) -> Void
     ) {
         queue.async {
             if !self.isConfigured {
@@ -779,27 +827,27 @@ private final class QRScannerCaptureRunner: @unchecked Sendable {
         }
     }
 
-    private func configureSessionOnQueue(coordinator: QRScannerMetadataCoordinator) -> String? {
+    private func configureSessionOnQueue(coordinator: QRScannerMetadataCoordinator) -> QRScannerSetupFailure? {
         session.beginConfiguration()
         defer { session.commitConfiguration() }
 
         guard let device = AVCaptureDevice.default(for: .video) else {
-            return "Camera device is unavailable."
+            return .deviceUnavailable
         }
         guard let input = try? AVCaptureDeviceInput(device: device),
               session.canAddInput(input) else {
-            return "Unable to attach camera input."
+            return .inputAttachFailed
         }
         session.addInput(input)
 
         let output = AVCaptureMetadataOutput()
         guard session.canAddOutput(output) else {
-            return "Unable to attach QR metadata output."
+            return .outputAttachFailed
         }
         session.addOutput(output)
         output.setMetadataObjectsDelegate(coordinator, queue: .main)
         guard output.availableMetadataObjectTypes.contains(.qr) else {
-            return "QR scanning is not supported on this camera."
+            return .qrUnsupported
         }
         output.metadataObjectTypes = [.qr]
         return nil
@@ -924,9 +972,9 @@ private final class QRScannerViewController: UIViewController {
             }
         }
         self.metadataCoordinator = coordinator
-        captureRunner.configureAndStart(coordinator: coordinator) { [weak self] failureMsg in
+        captureRunner.configureAndStart(coordinator: coordinator) { [weak self] failure in
             Task { @MainActor [weak self] in
-                self?.onStatusChanged?(failureMsg)
+                self?.onStatusChanged?(failure.localizedMessage)
             }
         }
     }
@@ -953,6 +1001,22 @@ private final class QRScannerViewController: UIViewController {
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
         previewLayer?.frame = view.bounds
+        syncPreviewVideoRotation()
+    }
+
+    private func syncPreviewVideoRotation() {
+        guard let connection = previewLayer?.connection else { return }
+        let orientation = view.window?.windowScene?.interfaceOrientation ?? .portrait
+        let angle: CGFloat
+        switch orientation {
+        case .landscapeRight: angle = 0
+        case .landscapeLeft: angle = 180
+        case .portraitUpsideDown: angle = 270
+        default: angle = 90
+        }
+        if connection.isVideoRotationAngleSupported(angle) {
+            connection.videoRotationAngle = angle
+        }
     }
 
     override func viewWillDisappear(_ animated: Bool) {

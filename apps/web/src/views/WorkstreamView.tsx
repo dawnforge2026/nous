@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import * as Tabs from "@radix-ui/react-tabs";
 import {
   AlertTriangle, Archive, ArchiveRestore, ArrowLeft, Bot, FileText, GitBranch, Layers,
-  MessageSquare, Plus, RefreshCw, ShieldAlert, Sparkles,
+  MessageSquare, Plus, RefreshCw, ShieldAlert, Sparkles, Workflow,
 } from "lucide-react";
 import {
   WORKSTREAM_PHASE_LABELS,
@@ -28,6 +28,7 @@ import { WorkstreamSessionsTab } from "./workstream/WorkstreamSessionsTab.js";
 import { WorkstreamTraceTab } from "./workstream/WorkstreamTraceTab.js";
 import { WorkstreamWorktreesTab } from "./workstream/WorkstreamWorktreesTab.js";
 import { WorkstreamArchiveTab } from "./workstream/WorkstreamArchiveTab.js";
+import { WorkflowRecipesPanel } from "../components/WorkflowRecipesPanel.js";
 
 export type { WorkstreamSubTab } from "./workstream/helpers.js";
 export { WorkstreamListView, type WorkstreamListViewProps } from "./workstream/WorkstreamListView.js";
@@ -64,26 +65,27 @@ export function WorkstreamView({
   const [pendingReuseIntent, setPendingReuseIntent] = useState<WorkstreamReuseWorktreeIntent | null>(null);
   const [briefDirty, setBriefDirty] = useState(false);
   const [docDirty, setDocDirty] = useState(false);
+  const [archiveDirty, setArchiveDirty] = useState(false);
 
   const reuseNonceRef = useRef(0);
   const confirmingRef = useRef(false);
   const briefDirtyRef = useRef(false);
   const docDirtyRef = useRef(false);
+  const archiveDirtyRef = useRef(false);
   briefDirtyRef.current = briefDirty;
   docDirtyRef.current = docDirty;
+  archiveDirtyRef.current = archiveDirty;
   const onDirtyChangeRef = useRef(onDirtyChange);
   onDirtyChangeRef.current = onDirtyChange;
   const workstreamStatusRef = useRef(workstreamSummary?.status);
   workstreamStatusRef.current = workstreamSummary?.status;
 
-  useEffect(() => { onDirtyChangeRef.current?.(briefDirty || docDirty); }, [briefDirty, docDirty]);
+  useEffect(() => { onDirtyChangeRef.current?.(briefDirty || docDirty || archiveDirty); }, [briefDirty, docDirty, archiveDirty]);
   useEffect(() => () => { onDirtyChangeRef.current?.(false); }, []);
 
   const handleWorkstreamReset = useCallback(() => {
-    briefDirtyRef.current = false;
-    docDirtyRef.current = false;
-    setBriefDirty(false);
-    setDocDirty(false);
+    briefDirtyRef.current = docDirtyRef.current = archiveDirtyRef.current = false;
+    setBriefDirty(false); setDocDirty(false); setArchiveDirty(false);
     userExplicitlySelectedTabRef.current = false;
     setSubTab(resolveWorkstreamSubTabForSwitch(readSavedWorkstreamSubTab(), workstreamStatusRef.current));
     setPendingOpenComposer(false);
@@ -120,6 +122,7 @@ export function WorkstreamView({
 
   const handleBriefDirtyChange = useCallback((dirty: boolean) => { briefDirtyRef.current = dirty; setBriefDirty(dirty); }, []);
   const handleDocDirtyChange = useCallback((dirty: boolean) => { docDirtyRef.current = dirty; setDocDirty(dirty); }, []);
+  const handleArchiveDirtyChange = useCallback((dirty: boolean) => { archiveDirtyRef.current = dirty; setArchiveDirty(dirty); }, []);
   const handleConsumeOpenComposer = useCallback(() => setPendingOpenComposer(false), []);
   const handleConsumeReuseIntent = useCallback(() => setPendingReuseIntent(null), []);
   const handleRefreshPreview = useCallback(() => void data.loadArchivePreview(), [data.loadArchivePreview]);
@@ -133,25 +136,28 @@ export function WorkstreamView({
     async (nextTab: WorkstreamSubTab): Promise<boolean> => {
       if (nextTab === subTab) return true;
       if (confirmingRef.current) return false;
-      if (subTab === "brief" && (docDirtyRef.current || briefDirtyRef.current)) {
-        const title =
-          docDirtyRef.current && briefDirtyRef.current
+      const leavingBrief = subTab === "brief" && (docDirtyRef.current || briefDirtyRef.current);
+      const leavingArchive = subTab === "archive" && archiveDirtyRef.current;
+      if (leavingBrief || leavingArchive) {
+        const title = leavingArchive
+          ? "当前结项归档有未保存的摘要或提案"
+          : docDirtyRef.current && briefDirtyRef.current
             ? "当前共享背景与按需文档有未保存修改"
             : docDirtyRef.current ? "当前按需文档有未保存修改" : "当前需求共享背景有未保存修改";
         confirmingRef.current = true;
         try {
           const ok = await confirm({
             title,
-            description: "切换标签页将放弃未保存的编辑内容，确认离开当前标签页吗？",
+            description: leavingArchive
+              ? "切换标签页将放弃已编辑或生成的结项摘要与未提交的知识提案，确认离开当前标签页吗？"
+              : "切换标签页将放弃未保存的编辑内容，确认离开当前标签页吗？",
             confirmLabel: "放弃修改并切换",
             cancelLabel: "留在当前页",
             variant: "danger",
           });
           if (!ok) return false;
-          briefDirtyRef.current = false;
-          docDirtyRef.current = false;
-          setBriefDirty(false);
-          setDocDirty(false);
+          if (leavingBrief) { briefDirtyRef.current = docDirtyRef.current = false; setBriefDirty(false); setDocDirty(false); }
+          if (leavingArchive) { archiveDirtyRef.current = false; setArchiveDirty(false); }
         } finally {
           confirmingRef.current = false;
         }
@@ -212,6 +218,7 @@ export function WorkstreamView({
   const subTabs = [
     { id: "brief", label: `背景与文档 (${docs.length})`, icon: FileText },
     { id: "sessions", label: `阶段会话 (${logicalSessionCount})`, icon: MessageSquare },
+    { id: "recipes", label: "自动化配方 (Recipes)", icon: Workflow },
     { id: "trace", label: "协作与成本", icon: Sparkles },
     { id: "worktrees", label: `跨仓 Worktrees (${worktrees.length})`, icon: GitBranch },
     { id: "archive", label: isArchived ? "归档快照与恢复" : "结项归档", icon: Archive },
@@ -350,17 +357,14 @@ export function WorkstreamView({
           />
         )}
 
+        {subTab === "recipes" && (
+          <WorkflowRecipesPanel key={ws.id} hubUrl={hubUrl} workstreamId={ws.id} bots={bots} eventTick={eventTick} workstreamEventTick={workstreamEventTick} onOpenSession={onOpenSession} onRefreshWorkstreams={onRefresh} />
+        )}
         {subTab === "trace" && (
           <div style={{ maxWidth: 1200, margin: "0 auto" }}>
-            <WorkstreamTraceTab
-              key={ws.id} hubUrl={hubUrl} workstreamId={ws.id}
-              eventTick={eventTick} workstreamEventTick={workstreamEventTick}
-              lastEventWorkstreamId={lastEventWorkstreamId} reconnectTick={reconnectTick}
-              onOpenSession={onOpenSession}
-            />
+            <WorkstreamTraceTab key={ws.id} hubUrl={hubUrl} workstreamId={ws.id} eventTick={eventTick} workstreamEventTick={workstreamEventTick} lastEventWorkstreamId={lastEventWorkstreamId} reconnectTick={reconnectTick} onOpenSession={onOpenSession} />
           </div>
         )}
-
         {subTab === "worktrees" && (
           <WorkstreamWorktreesTab
             worktrees={worktrees} projects={projects} nodes={nodes} isArchived={isArchived}
@@ -369,7 +373,6 @@ export function WorkstreamView({
             onOpenProject={onOpenProject} onOpenInspector={onOpenInspector}
           />
         )}
-
         {subTab === "archive" && (
           <WorkstreamArchiveTab
             key={ws.id} hubUrl={hubUrl} workstream={ws} worktrees={worktrees} nodes={nodes} theme={theme}
@@ -379,6 +382,7 @@ export function WorkstreamView({
             reopening={data.reopening} onToggleRemoveWorktree={data.handleToggleRemoveWorktree}
             onSelectAllSafeWorktrees={data.handleSelectAllSafeWorktrees} onRefreshPreview={handleRefreshPreview}
             onReopen={handleReopen} onArchived={data.handleArchived} onDeleted={onDeleted} onRefresh={onRefresh}
+            onArchiveDirtyChange={handleArchiveDirtyChange}
           />
         )}
       </div>

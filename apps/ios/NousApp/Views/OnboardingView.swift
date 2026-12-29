@@ -1,11 +1,22 @@
 import NousCore
 import SwiftUI
 
+private enum OnboardingSheet: Identifiable {
+    case qr(initialInput: String?)
+    case manual
+
+    var id: String {
+        switch self {
+        case .qr(let input): return "qr:\(input ?? "")"
+        case .manual: return "manual"
+        }
+    }
+}
+
 /// Dedicated full-screen Calm Precision first-run onboarding when zero Hubs are paired.
 struct OnboardingView: View {
     @Bindable var store: MultiHubStore
-    @State private var showQRScanner = false
-    @State private var openManualMode = false
+    @State private var activeSheet: OnboardingSheet? = nil
 
     var body: some View {
         ZStack {
@@ -82,8 +93,7 @@ struct OnboardingView: View {
                         VStack(spacing: 12) {
                             Button {
                                 Haptics.medium()
-                                openManualMode = false
-                                showQRScanner = true
+                                activeSheet = .qr(initialInput: store.pendingPairingUri)
                             } label: {
                                 HStack(spacing: 8) {
                                     Image(systemName: "qrcode.viewfinder")
@@ -101,8 +111,7 @@ struct OnboardingView: View {
 
                             Button {
                                 Haptics.light()
-                                openManualMode = true
-                                showQRScanner = true
+                                activeSheet = .manual
                             } label: {
                                 HStack(spacing: 8) {
                                     Image(systemName: "doc.on.clipboard")
@@ -142,19 +151,39 @@ struct OnboardingView: View {
                 .scrollBounceBehavior(.basedOnSize)
             }
         }
-        .sheet(isPresented: $showQRScanner) {
-            QRScannerSheetView(
-                store: store,
-                initialInput: store.pendingPairingUri,
-                startInManualMode: openManualMode
-            )
+        .onAppear {
+            presentPendingPairingUriIfNeeded()
         }
-        .sheet(isPresented: Binding(
-            get: { store.pendingPairingUri != nil && !showQRScanner },
-            set: { if !$0 { store.pendingPairingUri = nil } }
-        )) {
-            QRScannerSheetView(store: store, initialInput: store.pendingPairingUri)
+        .onChange(of: store.pendingPairingUri) { _, _ in
+            presentPendingPairingUriIfNeeded()
         }
+        .sheet(item: $activeSheet, onDismiss: {
+            if store.pendingPairingUri != nil {
+                store.pendingPairingUri = nil
+            }
+        }) { sheet in
+            switch sheet {
+            case .qr(let initialInput):
+                QRScannerSheetView(
+                    store: store,
+                    initialInput: initialInput ?? store.pendingPairingUri,
+                    startInManualMode: false
+                )
+            case .manual:
+                QRScannerSheetView(
+                    store: store,
+                    initialInput: nil,
+                    startInManualMode: true
+                )
+            }
+        }
+    }
+
+    private func presentPendingPairingUriIfNeeded() {
+        guard let uri = store.pendingPairingUri?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !uri.isEmpty else { return }
+        if case .qr = activeSheet { return }
+        activeSheet = .qr(initialInput: uri)
     }
 
     private func featureRow(icon: String, tint: Color, title: String, subtitle: String) -> some View {

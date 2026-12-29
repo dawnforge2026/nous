@@ -23,7 +23,7 @@ describe("@nous/channel-webhook", () => {
       });
 
       const sendSigned = async (payload: Record<string, unknown>, deliveryId: string) => {
-        const raw = JSON.stringify(payload);
+        const raw = JSON.stringify({ ...payload, idempotencyKey: deliveryId });
         const r = await adapter.handleHttpRequest({
           rawBody: raw,
           headers: {

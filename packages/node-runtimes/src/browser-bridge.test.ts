@@ -304,7 +304,9 @@ describe("@nous/node-runtimes BrowserBridge (agent-browser)", () => {
         observe: false,
       });
       const argv = JSON.parse(openRes.output) as string[];
-      expect(argv).toContain(urlWithAmpersand);
+      // `&` parameters survive intact (zero cmd.exe truncation) while sensitive `token=` query param is redacted
+      expect(argv).toContain("https://example.com/app?a=1&b=2&token=[REDACTED]");
+      expect(openRes.output).not.toContain("token=xyz");
       expect(argv).toContain("--");
     }
 
@@ -585,6 +587,7 @@ describe("@nous/node-runtimes BrowserBridge (agent-browser)", () => {
     cleanups.push(() => rmSync(profilesDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
 
     const actionCalls: string[][] = [];
+    const actionStdins: Array<string | undefined> = [];
     let lastScreenshotPath: string | null = null;
     let oversizedScreenshot = false;
 
@@ -592,9 +595,10 @@ describe("@nous/node-runtimes BrowserBridge (agent-browser)", () => {
       binaryPath: "mock-agent-browser",
       profilesDir,
       executor: {
-        async run(args) {
+        async run(args, _env, opts) {
           const cmd = args.slice(4);
           actionCalls.push(cmd);
+          actionStdins.push(opts?.stdin);
           if (cmd[0] === "get" && cmd[1] === "cdp-url") {
             return { stdout: JSON.stringify({ success: true, data: { cdpUrl: "ws://127.0.0.1:9222/b" } }), stderr: "" };
           }
@@ -658,7 +662,7 @@ describe("@nous/node-runtimes BrowserBridge (agent-browser)", () => {
               stderr: "",
             };
           }
-          if (cmd[0] === "keyboard" && cmd[1] === "inserttext" && cmd[3] === "FAIL_SECRET_PW_999") {
+          if (cmd[0] === "batch" && opts?.stdin?.includes("FAIL_SECRET_PW_999")) {
             throw new Error("CLI failed typing FAIL_SECRET_PW_999");
           }
           return { stdout: "OK", stderr: "" };
@@ -673,6 +677,7 @@ describe("@nous/node-runtimes BrowserBridge (agent-browser)", () => {
       initialUrl: "https://app.example.com/",
     });
     const lastCmd = () => actionCalls[actionCalls.length - 1]!;
+    const lastStdin = () => actionStdins[actionStdins.length - 1];
 
     // 1-5: Navigation
     await bridge.executeAction({ leaseId: lease.leaseId, action: "open", target: "https://app.example.com/p1", observe: true });
@@ -774,10 +779,12 @@ describe("@nous/node-runtimes BrowserBridge (agent-browser)", () => {
     expect(lastCmd()).toEqual(["hover", "--", "@e3"]);
 
     await bridge.executeAction({ leaseId: lease.leaseId, action: "fill", target: "#q", value: "hello", observe: true });
-    expect(lastCmd()).toEqual(["--observe", "fill", "#q", "--", "hello"]);
+    expect(lastCmd()).toEqual(["batch", "--json", "--omit-command"]);
+    expect(lastStdin()).toBe(JSON.stringify([["--observe", "fill", "#q", "--", "hello"]]));
 
     await bridge.executeAction({ leaseId: lease.leaseId, action: "insert_text", value: "你好" });
-    expect(lastCmd()).toEqual(["keyboard", "inserttext", "--", "你好"]);
+    expect(lastCmd()).toEqual(["batch", "--json", "--omit-command"]);
+    expect(lastStdin()).toBe(JSON.stringify([["keyboard", "inserttext", "--", "你好"]]));
 
     // insert_text error MUST scrub typed secret text
     await expect(
@@ -2148,7 +2155,7 @@ describe("@nous/node-runtimes BrowserBridge (agent-browser)", () => {
     await bridge.executeAction({ leaseId: leaseA.leaseId, action: "click", target: "@e2", observe: false });
     expect(cmds).toEqual([
       ["snapshot", "-i"],
-      ["fill", "@e1", "--", "hello"],
+      ["batch", "--json", "--omit-command"],
       ["click", "--", "@e2"],
     ]);
 
@@ -2178,7 +2185,7 @@ describe("@nous/node-runtimes BrowserBridge (agent-browser)", () => {
     expect(cmds).toEqual([
       ["tab", labelA],
       ["snapshot", "-i"],
-      ["fill", "@e1", "--", "world"],
+      ["batch", "--json", "--omit-command"],
     ]);
 
     // Interleaving back to leaseB MUST emit `tab <labelB>` once
@@ -2186,7 +2193,7 @@ describe("@nous/node-runtimes BrowserBridge (agent-browser)", () => {
     await bridge.executeAction({ leaseId: leaseB.leaseId, action: "fill", target: "@e1", value: "b-val", observe: false });
     expect(cmds).toEqual([
       ["tab", labelB],
-      ["fill", "@e1", "--", "b-val"],
+      ["batch", "--json", "--omit-command"],
     ]);
 
     // 3. focusTab to a leased tab updates tracker; focusTab to an unmanaged tab invalidates tracker
@@ -2278,7 +2285,7 @@ describe("@nous/node-runtimes BrowserBridge (agent-browser)", () => {
     await bridge.executeAction({ leaseId: ephLease.leaseId, action: "click", target: "@e2", observe: false });
     expect(cmds).toEqual([
       ["snapshot", "-i"],
-      ["fill", "@e1", "--", "eph"],
+      ["batch", "--json", "--omit-command"],
       ["click", "--", "@e2"],
     ]);
   });

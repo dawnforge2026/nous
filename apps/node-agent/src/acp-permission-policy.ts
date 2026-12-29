@@ -1003,32 +1003,23 @@ function classifyGitPushSegment(
   }
 
   const tokens = tokenizeSimpleShellWords(rawSegment);
-  // Locate `git` verb (skip leading env vars / env / command wrappers)
+  const startIdx = skipLeadingWrapperTokens(tokens, { unwrapPrivilege: true });
   let gitIdx = -1;
-  for (let i = 0; i < tokens.length; i++) {
-    const t = tokens[i]!;
-    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(t)) continue;
-    const base = t.replace(/^.*[/\\]/, "").toLowerCase();
-    if (base === "env" || base === "command" || base === "builtin") {
-      if (base === "env") {
-        while (
-          i + 1 < tokens.length &&
-          (tokens[i + 1]!.startsWith("-") || /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[i + 1]!))
-        ) {
-          i++;
-        }
-      }
-      continue;
-    }
+  if (startIdx < tokens.length) {
+    const base = tokens[startIdx]!.replace(/^.*[/\\]/, "").toLowerCase();
     if (base === "git" || base === "git.exe") {
-      gitIdx = i;
-      break;
-    }
-    // Check if `git` appeared inside a wrapper like `bash -c "git push ..."`
-    if (base === "sh" || base === "bash" || base === "zsh" || base === "dash" || base === "ksh") {
-      const cIdx = tokens.findIndex((x) => x === "-c" || x === "-lc");
-      if (cIdx >= 0 && tokens[cIdx + 1]) {
-        const innerTokens = tokenizeSimpleShellWords(tokens[cIdx + 1]!);
+      gitIdx = startIdx;
+    } else if (
+      base === "sh" ||
+      base === "bash" ||
+      base === "zsh" ||
+      base === "dash" ||
+      base === "ksh"
+    ) {
+      const rest = tokens.slice(startIdx + 1);
+      const cIdx = rest.findIndex((x) => x === "-c" || x === "-lc");
+      if (cIdx >= 0 && rest[cIdx + 1]) {
+        const innerTokens = tokenizeSimpleShellWords(rest[cIdx + 1]!);
         const innerGit = innerTokens.findIndex((x) => /^(?:.*[/\\])?git(?:\.exe)?$/i.test(x));
         if (innerGit >= 0) {
           return classifyGitPushTokens(
@@ -1039,7 +1030,6 @@ function classifyGitPushSegment(
         }
       }
     }
-    break;
   }
 
   if (gitIdx < 0) {
@@ -1348,11 +1338,96 @@ const EXEC_HEREDOC_CONSUMERS = new Set([
   "duckdb",
 ]);
 
-function extractSegmentCommandVerb(seg: string): string {
-  const words = tokenizeSimpleShellWords(seg);
+function tokenizeShellWordsWithOffsets(
+  segment: string,
+): Array<{ word: string; start: number; end: number }> {
+  const out: Array<{ word: string; start: number; end: number }> = [];
+  let cur = "";
+  let quote: "'" | '"' | null = null;
+  let escaped = false;
+  let has = false;
+  let start = 0;
+
+  for (let i = 0; i < segment.length; i++) {
+    const ch = segment[i]!;
+    if (!has && !/\s/.test(ch)) {
+      start = i;
+    }
+    if (escaped) {
+      cur += ch;
+      escaped = false;
+      has = true;
+      continue;
+    }
+    if (quote === "'") {
+      if (ch === "'") quote = null;
+      else cur += ch;
+      has = true;
+      continue;
+    }
+    if (quote === '"') {
+      if (ch === "\\" && isDoubleQuoteEscapable(segment[i + 1])) escaped = true;
+      else if (ch === '"') quote = null;
+      else cur += ch;
+      has = true;
+      continue;
+    }
+    if (ch === "\\") {
+      const next = segment[i + 1];
+      if (
+        /(?:^|=)[a-zA-Z]:/.test(cur) ||
+        cur.startsWith("\\\\") ||
+        cur.includes("=\\\\") ||
+        (next && /[A-Za-z0-9._~-]/.test(next) && cur.includes("\\"))
+      ) {
+        cur += ch;
+        has = true;
+        continue;
+      }
+      escaped = true;
+      has = true;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      has = true;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (has) {
+        out.push({ word: cur, start, end: i });
+        cur = "";
+        has = false;
+      }
+      continue;
+    }
+    cur += ch;
+    has = true;
+  }
+  if (has) out.push({ word: cur, start, end: segment.length });
+  return out;
+}
+
+function skipLeadingWrapperTokens(
+  words: readonly string[],
+  opts: { unwrapPrivilege?: boolean } = {},
+): number {
+  const unwrapPrivilege = opts.unwrapPrivilege ?? true;
   let i = 0;
   while (i < words.length) {
     const w = words[i]!;
+    if (
+      w === "!" ||
+      w === "{" ||
+      w === "if" ||
+      w === "elif" ||
+      w === "then" ||
+      w === "else" ||
+      w === "do"
+    ) {
+      i++;
+      continue;
+    }
     if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(w)) {
       i++;
       continue;
@@ -1360,21 +1435,276 @@ function extractSegmentCommandVerb(seg: string): string {
     const base = w.replace(/^.*[/\\]/, "").toLowerCase().replace(/\.exe$/, "");
     if (base === "env") {
       i++;
-      while (
-        i < words.length &&
-        (words[i]!.startsWith("-") || /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[i]!))
-      ) {
-        i++;
+      while (i < words.length) {
+        const tok = words[i]!;
+        if (tok === "--") {
+          i++;
+          break;
+        }
+        if (tok.startsWith("-")) {
+          i++;
+          if (
+            tok === "-u" ||
+            tok === "--unset" ||
+            tok === "-C" ||
+            tok === "--chdir" ||
+            tok === "-S" ||
+            tok === "--split-string"
+          ) {
+            i++;
+          }
+          continue;
+        }
+        if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(tok)) {
+          i++;
+          continue;
+        }
+        break;
       }
       continue;
     }
     if (base === "command" || base === "builtin" || base === "nohup" || base === "time") {
       i++;
+      while (i < words.length && words[i]!.startsWith("-")) {
+        const flag = words[i]!;
+        i++;
+        if (flag === "--") break;
+        if (
+          base === "time" &&
+          (flag === "-f" || flag === "-o" || flag === "--format" || flag === "--output")
+        ) {
+          i++;
+        }
+      }
       continue;
     }
-    return base;
+    if (base === "exec") {
+      i++;
+      while (i < words.length && words[i]!.startsWith("-")) {
+        const flag = words[i]!;
+        i++;
+        if (flag === "--") break;
+        if (flag === "-a") i++;
+      }
+      continue;
+    }
+    if (base === "timeout") {
+      i++;
+      while (i < words.length && words[i]!.startsWith("-")) {
+        const flag = words[i]!;
+        i++;
+        if (flag === "--") break;
+        if (flag === "-k" || flag === "--kill-after" || flag === "-s" || flag === "--signal") {
+          i++;
+        }
+      }
+      // Skip duration positional argument
+      if (i < words.length) i++;
+      continue;
+    }
+    if (base === "nice") {
+      i++;
+      while (i < words.length && words[i]!.startsWith("-")) {
+        const flag = words[i]!;
+        i++;
+        if (flag === "--") break;
+        if (flag === "-n" || flag === "--adjustment") i++;
+      }
+      continue;
+    }
+    if (base === "setsid") {
+      i++;
+      while (i < words.length && words[i]!.startsWith("-")) {
+        const flag = words[i]!;
+        i++;
+        if (flag === "--") break;
+      }
+      continue;
+    }
+    if (base === "stdbuf") {
+      i++;
+      while (i < words.length && words[i]!.startsWith("-")) {
+        const flag = words[i]!;
+        i++;
+        if (flag === "--") break;
+        if (
+          flag === "-i" ||
+          flag === "-o" ||
+          flag === "-e" ||
+          flag === "--input" ||
+          flag === "--output" ||
+          flag === "--error"
+        ) {
+          i++;
+        }
+      }
+      continue;
+    }
+    if (base === "ionice") {
+      i++;
+      while (i < words.length && words[i]!.startsWith("-")) {
+        const flag = words[i]!;
+        i++;
+        if (flag === "--") break;
+        if (
+          flag === "-c" ||
+          flag === "--class" ||
+          flag === "-n" ||
+          flag === "--classdata" ||
+          flag === "-p" ||
+          flag === "--pid" ||
+          flag === "-P" ||
+          flag === "--pgid" ||
+          flag === "-u" ||
+          flag === "--uid"
+        ) {
+          i++;
+        }
+      }
+      continue;
+    }
+    if (base === "chrt") {
+      i++;
+      while (i < words.length && words[i]!.startsWith("-")) {
+        const flag = words[i]!;
+        i++;
+        if (flag === "--") break;
+      }
+      if (i < words.length && /^-?\d+$/.test(words[i]!)) {
+        i++;
+      }
+      continue;
+    }
+    if (base === "strace") {
+      i++;
+      while (i < words.length && words[i]!.startsWith("-")) {
+        const flag = words[i]!;
+        i++;
+        if (flag === "--") break;
+        if (
+          flag === "-o" ||
+          flag === "-e" ||
+          flag === "-p" ||
+          flag === "-s" ||
+          flag === "-u" ||
+          flag === "-E" ||
+          flag === "-P" ||
+          flag === "-S" ||
+          flag === "-I" ||
+          flag === "-b" ||
+          flag === "-a" ||
+          flag === "-O" ||
+          flag === "-X" ||
+          flag === "--output" ||
+          flag === "--trace" ||
+          flag === "--attach" ||
+          flag === "--string-limit" ||
+          flag === "--user" ||
+          flag === "--env"
+        ) {
+          i++;
+        }
+      }
+      continue;
+    }
+    if (unwrapPrivilege && (base === "sudo" || base === "doas")) {
+      i++;
+      while (i < words.length && words[i]!.startsWith("-")) {
+        const flag = words[i]!;
+        i++;
+        if (flag === "--") break;
+        if (
+          flag === "-u" ||
+          flag === "-g" ||
+          flag === "-C" ||
+          flag === "-h" ||
+          flag === "-p" ||
+          flag === "-T" ||
+          flag === "-D" ||
+          flag === "-r" ||
+          flag === "-t" ||
+          flag === "-U" ||
+          flag === "--user" ||
+          flag === "--group" ||
+          flag === "--prompt" ||
+          flag === "--chdir"
+        ) {
+          i++;
+        }
+      }
+      continue;
+    }
+    break;
   }
-  return "";
+  return i;
+}
+
+function stripSegmentWrappers(
+  seg: string,
+  opts: { unwrapPrivilege?: boolean } = {},
+): string {
+  const tokWithOffsets = tokenizeShellWordsWithOffsets(seg);
+  if (tokWithOffsets.length === 0) return "";
+  const idx = skipLeadingWrapperTokens(
+    tokWithOffsets.map((t) => t.word),
+    opts,
+  );
+  if (idx >= tokWithOffsets.length) return "";
+  return seg.slice(tokWithOffsets[idx]!.start);
+}
+
+function extractInlineShellScriptFromSegment(seg: string): string | null {
+  const words = tokenizeSimpleShellWords(seg);
+  const idx = skipLeadingWrapperTokens(words, { unwrapPrivilege: true });
+  if (idx >= words.length) return null;
+  const verb = words[idx]!.replace(/^.*[/\\]/, "").toLowerCase().replace(/\.exe$/, "");
+  const args = words.slice(idx + 1);
+  if (
+    verb === "sh" ||
+    verb === "bash" ||
+    verb === "zsh" ||
+    verb === "dash" ||
+    verb === "ksh" ||
+    verb === "fish" ||
+    verb === "ash"
+  ) {
+    for (let i = 0; i < args.length; i++) {
+      const a = args[i]!;
+      if (a === "--") break;
+      if ((a === "-c" || a === "-lc" || /^-[a-zA-Z]*c$/.test(a)) && args[i + 1] !== undefined) {
+        return args[i + 1]!;
+      }
+    }
+    return null;
+  }
+  if (verb === "powershell" || verb === "pwsh") {
+    for (let i = 0; i < args.length; i++) {
+      const lower = args[i]!.toLowerCase();
+      if ((lower === "-c" || lower === "-command") && args[i + 1] !== undefined) {
+        return args[i + 1]!;
+      }
+    }
+    return null;
+  }
+  if (verb === "cmd") {
+    for (let i = 0; i < args.length; i++) {
+      if (args[i]!.toLowerCase() === "/c" && args[i + 1] !== undefined) {
+        return args.slice(i + 1).join(" ");
+      }
+    }
+    return null;
+  }
+  if (verb === "eval" && args.length > 0) {
+    return args.join(" ");
+  }
+  return null;
+}
+
+function extractSegmentCommandVerb(seg: string): string {
+  const words = tokenizeSimpleShellWords(seg);
+  const idx = skipLeadingWrapperTokens(words, { unwrapPrivilege: true });
+  if (idx >= words.length) return "";
+  return words[idx]!.replace(/^.*[/\\]/, "").toLowerCase().replace(/\.exe$/, "");
 }
 
 function isDataHeredocConsumerVerb(verb: string): boolean {
@@ -1385,17 +1715,17 @@ function isDataHeredocConsumerVerb(verb: string): boolean {
 }
 
 /**
- * Classifies whether a heredoc introduced on `headingLine` feeds a non-shell data consumer
- * (`cat`, `tee`, `python3`, `node`, `ruby`, `perl`, `jq`, `awk`, `sed`, or pure file redirection)
- * vs an execution consumer (`sh`, `bash`, `zsh`, `powershell`, `eval`, `ssh`, SQL clients, or
- * piped downstream into a shell like `cat <<'EOF' | bash`). Fail-closed!
+ * Classifies whether a specific heredoc operator at `hdOffsetInLine` on `headingLine` feeds a
+ * non-shell data consumer (`cat`, `tee`, `python3`, `node`, `ruby`, `perl`, `jq`, `awk`, `sed`,
+ * or pure file redirection) vs an execution consumer (`sh`, `bash`, `zsh`, `powershell`, `eval`,
+ * `ssh`, SQL clients, or piped downstream into a shell like `cat <<'EOF' | bash`). Fail-closed!
  */
-function classifyHeadingLineHeredocAsData(headingLine: string): boolean {
+function classifyHeadingLineHeredocAsData(headingLine: string, hdOffsetInLine: number): boolean {
   const { detailedSegments } = splitShellSegments(headingLine);
-  // Locate the segment containing `<<`
   let hdSegIdx = -1;
   for (let i = 0; i < detailedSegments.length; i++) {
-    if (/(?<!<)<<(?!<)/.test(detailedSegments[i]!.text)) {
+    const seg = detailedSegments[i]!;
+    if (hdOffsetInLine >= seg.startIndex && hdOffsetInLine <= seg.startIndex + seg.text.length) {
       hdSegIdx = i;
       break;
     }
@@ -1425,10 +1755,130 @@ function classifyHeadingLineHeredocAsData(headingLine: string): boolean {
   return isDataHeredocConsumerVerb(verb);
 }
 
+function parseHeredocDelimiterToken(rest: string): {
+  delimiter: string;
+  stripTabs: boolean;
+  isQuotedDelimiter: boolean;
+} | null {
+  const m = /^(-?)\s*((?:(?:'[^'\r\n]*')|(?:"[^"\r\n]*")|(?:\\[^\r\n])|[A-Za-z0-9_.-])+)/.exec(
+    rest,
+  );
+  if (!m) return null;
+  const stripTabs = m[1] === "-";
+  const rawDelim = m[2]!;
+  const isQuotedDelimiter = /['"\\]/.test(rawDelim);
+  let delimiter = "";
+  for (let k = 0; k < rawDelim.length; k++) {
+    const c = rawDelim[k]!;
+    if (c === "'") {
+      const end = rawDelim.indexOf("'", k + 1);
+      if (end < 0) return null;
+      delimiter += rawDelim.slice(k + 1, end);
+      k = end;
+    } else if (c === '"') {
+      const end = rawDelim.indexOf('"', k + 1);
+      if (end < 0) return null;
+      delimiter += rawDelim.slice(k + 1, end);
+      k = end;
+    } else if (c === "\\") {
+      if (k + 1 < rawDelim.length) {
+        delimiter += rawDelim[k + 1]!;
+        k++;
+      }
+    } else {
+      delimiter += c;
+    }
+  }
+  if (!delimiter) return null;
+  return { delimiter, stripTabs, isQuotedDelimiter };
+}
+
+function extractUnquotedHeredocSubstitutions(body: string): string[] {
+  const subs: string[] = [];
+  for (let i = 0; i < body.length; i++) {
+    const ch = body[i]!;
+    // In POSIX unquoted heredocs, `\` escapes `$`, `` ` ``, `\`, and newline
+    if (ch === "\\") {
+      const next = body[i + 1];
+      if (next === "$" || next === "`" || next === "\\" || next === "\n" || next === "\r") {
+        i++;
+      }
+      continue;
+    }
+    if (ch === "$" && body[i + 1] === "(") {
+      let depth = 1;
+      let j = i + 2;
+      let q: "'" | '"' | null = null;
+      let esc = false;
+      while (j < body.length && depth > 0) {
+        const c = body[j]!;
+        if (esc) {
+          esc = false;
+          j++;
+          continue;
+        }
+        if (q === "'") {
+          if (c === "'") q = null;
+          j++;
+          continue;
+        }
+        if (q === '"') {
+          if (c === "\\" && isDoubleQuoteEscapable(body[j + 1])) esc = true;
+          else if (c === '"') q = null;
+          j++;
+          continue;
+        }
+        if (c === "\\") {
+          esc = true;
+          j++;
+          continue;
+        }
+        if (c === "'" || c === '"') {
+          q = c;
+          j++;
+          continue;
+        }
+        if (c === "(") depth++;
+        else if (c === ")") depth--;
+        j++;
+      }
+      const inner = depth === 0 ? body.slice(i + 2, j - 1) : body.slice(i + 2);
+      if (inner.trim()) subs.push(inner);
+      i = j - 1;
+      continue;
+    }
+    if (ch === "`") {
+      let j = i + 1;
+      let inner = "";
+      while (j < body.length) {
+        const c = body[j]!;
+        if (c === "\\") {
+          const next = body[j + 1];
+          if (next === "$" || next === "`" || next === "\\") {
+            inner += next;
+            j += 2;
+            continue;
+          }
+        }
+        if (c === "`") {
+          break;
+        }
+        inner += c;
+        j++;
+      }
+      if (inner.trim()) subs.push(inner);
+      i = j;
+    }
+  }
+  return subs;
+}
+
 interface LogicalLineEntry {
   text: string;
   isHeredocBody: boolean;
   isDataHeredoc: boolean;
+  isQuotedDelimiter: boolean;
+  heredocId?: number;
 }
 
 function splitShellLogicalLines(text: string): {
@@ -1436,20 +1886,49 @@ function splitShellLogicalLines(text: string): {
   hasUnclosedQuote: boolean;
 } {
   const lines: LogicalLineEntry[] = [];
-  const pendingHeredocs: Array<{ delimiter: string; stripTabs: boolean; isDataHeredoc: boolean }> = [];
-  let pendingForCurrentLine: Array<{ delimiter: string; stripTabs: boolean }> = [];
-  let activeHeredoc: { delimiter: string; stripTabs: boolean; isDataHeredoc: boolean } | null = null;
+  const pendingHeredocs: Array<{
+    id: number;
+    delimiter: string;
+    stripTabs: boolean;
+    isDataHeredoc: boolean;
+    isQuotedDelimiter: boolean;
+  }> = [];
+  let pendingForCurrentLine: Array<{
+    delimiter: string;
+    stripTabs: boolean;
+    isQuotedDelimiter: boolean;
+    offsetInLine: number;
+  }> = [];
+  let activeHeredoc: {
+    id: number;
+    delimiter: string;
+    stripTabs: boolean;
+    isDataHeredoc: boolean;
+    isQuotedDelimiter: boolean;
+  } | null = null;
+  let nextHeredocId = 1;
   let current = "";
   let quote: "'" | '"' | null = null;
   let escaped = false;
   let inComment = false;
 
   const finishHeadingLine = () => {
-    lines.push({ text: current, isHeredocBody: false, isDataHeredoc: false });
+    lines.push({
+      text: current,
+      isHeredocBody: false,
+      isDataHeredoc: false,
+      isQuotedDelimiter: false,
+    });
     if (pendingForCurrentLine.length > 0) {
-      const isData = classifyHeadingLineHeredocAsData(current);
       for (const hd of pendingForCurrentLine) {
-        pendingHeredocs.push({ ...hd, isDataHeredoc: isData });
+        const isData = classifyHeadingLineHeredocAsData(current, hd.offsetInLine);
+        pendingHeredocs.push({
+          id: nextHeredocId++,
+          delimiter: hd.delimiter,
+          stripTabs: hd.stripTabs,
+          isQuotedDelimiter: hd.isQuotedDelimiter,
+          isDataHeredoc: isData,
+        });
       }
       pendingForCurrentLine = [];
     }
@@ -1473,6 +1952,8 @@ function splitShellLogicalLines(text: string): {
           text: rawBodyLine,
           isHeredocBody: true,
           isDataHeredoc: activeHeredoc.isDataHeredoc,
+          isQuotedDelimiter: activeHeredoc.isQuotedDelimiter,
+          heredocId: activeHeredoc.id,
         });
       }
       if (nlIdx < 0) break;
@@ -1527,13 +2008,12 @@ function splitShellLogicalLines(text: string): {
       continue;
     }
     if (ch === "<" && text[i + 1] === "<" && text[i + 2] !== "<" && text[i - 1] !== "<") {
-      const rest = text.slice(i + 2);
-      const hdMatch = /^(-?)\s*(?:'([^'\r\n]+)'|"([^"\r\n]+)"|([A-Za-z0-9_.-]+))/.exec(rest);
-      if (hdMatch) {
-        const delim = hdMatch[2] ?? hdMatch[3] ?? hdMatch[4];
-        if (delim) {
-          pendingForCurrentLine.push({ delimiter: delim, stripTabs: hdMatch[1] === "-" });
-        }
+      const parsed = parseHeredocDelimiterToken(text.slice(i + 2));
+      if (parsed) {
+        pendingForCurrentLine.push({
+          ...parsed,
+          offsetInLine: current.length,
+        });
       }
     }
     if (ch === "\r" && text[i + 1] === "\n") {
@@ -1549,7 +2029,12 @@ function splitShellLogicalLines(text: string): {
   }
 
   if (current.length > 0) {
-    lines.push({ text: current, isHeredocBody: false, isDataHeredoc: false });
+    lines.push({
+      text: current,
+      isHeredocBody: false,
+      isDataHeredoc: false,
+      isQuotedDelimiter: false,
+    });
   }
 
   return {
@@ -1841,6 +2326,7 @@ function scanNormalizedTextForL2(
   normalizedText: string,
   customPatterns: string[] | undefined,
   opts: ScanOptions,
+  depth = 0,
 ): L2PatternMatch | null {
   const { lines, hasUnclosedQuote: hasScriptUnclosedQuote } = splitShellLogicalLines(normalizedText);
   let firstSoftMatch: L2PatternMatch | null = null;
@@ -1864,15 +2350,52 @@ function scanNormalizedTextForL2(
     return null;
   };
 
-  for (const entry of lines) {
-    const line = entry.text;
-    if (!line.trim()) continue;
+  let pendingUnquotedHeredocId: number | undefined;
+  let pendingUnquotedHeredocLines: string[] = [];
 
-    // Data heredocs (feeding `cat`, `tee`, `python3`, `node`, `ruby`, `perl`, `jq`, `awk`, `sed`, or file redirection)
-    // contain non-shell text/code data and MUST NOT trigger shell-command L2 rules!
+  const flushUnquotedDataHeredoc = (): L2PatternMatch | null => {
+    if (pendingUnquotedHeredocLines.length === 0) return null;
+    const body = pendingUnquotedHeredocLines.join("\n");
+    pendingUnquotedHeredocLines = [];
+    pendingUnquotedHeredocId = undefined;
+    if (depth >= 4) return null;
+    const subs = extractUnquotedHeredocSubstitutions(body);
+    for (const sub of subs) {
+      const subHit = scanNormalizedTextForL2(sub, customPatterns, opts, depth + 1);
+      if (subHit) {
+        if (subHit.riskTier === "hard_l2") return subHit;
+        if (!firstSoftMatch) firstSoftMatch = subHit;
+      }
+    }
+    return null;
+  };
+
+  for (const entry of lines) {
+    // Quoted data heredocs contain inert text/code data; unquoted data heredocs (`cat <<EOF`)
+    // still evaluate unescaped `$(...)` and backtick substitutions in POSIX shells!
     if (entry.isHeredocBody && entry.isDataHeredoc) {
+      if (entry.isQuotedDelimiter) {
+        const flushed = flushUnquotedDataHeredoc();
+        if (flushed) return flushed;
+        continue;
+      }
+      if (
+        pendingUnquotedHeredocId !== undefined &&
+        entry.heredocId !== pendingUnquotedHeredocId
+      ) {
+        const flushed = flushUnquotedDataHeredoc();
+        if (flushed) return flushed;
+      }
+      pendingUnquotedHeredocId = entry.heredocId;
+      pendingUnquotedHeredocLines.push(entry.text);
       continue;
     }
+
+    const flushed = flushUnquotedDataHeredoc();
+    if (flushed) return flushed;
+
+    const line = entry.text;
+    if (!line.trim()) continue;
 
     const split = splitShellSegments(line);
     const maskedLine = buildMaskedLine(split.detailedSegments, { preserveSqlQuotes: false });
@@ -1893,11 +2416,40 @@ function scanNormalizedTextForL2(
     }
 
     // 2. Quote-aware segment checks (`&&`, `||`, `;`, `|`, `&`):
-    //    `git push` split, recursive-force `rm`, PowerShell `Remove-Item`, Windows `rmdir /s`, `$IFS` & `rm` expansion
+    //    wrapper-stripped command-position rules, `git push` split, recursive-force `rm`,
+    //    PowerShell `Remove-Item`, Windows `rmdir /s`, `$IFS`, `rm` expansion, and inline shell scripts
     for (const segTok of split.detailedSegments) {
       const trimmedSeg = segTok.text.trim();
       if (!trimmedSeg) continue;
       const maskedSeg = maskShellSegmentForRuleScan(trimmedSeg);
+
+      // 2.0 Evaluate command-position rules on wrapper-stripped segment (catches `nohup sudo ...`,
+      //     `nice chmod -R 777 /`, `setsid shutdown`, `timeout 10 mkfs.ext4 ...`, `sudo nice chmod -R 777 /`)
+      const strippedNonPriv = stripSegmentWrappers(trimmedSeg, { unwrapPrivilege: false });
+      const strippedAll = stripSegmentWrappers(trimmedSeg, { unwrapPrivilege: true });
+      const strippedVariants: string[] = [];
+      if (strippedNonPriv && strippedNonPriv !== trimmedSeg) {
+        strippedVariants.push(strippedNonPriv);
+      }
+      if (strippedAll && strippedAll !== trimmedSeg && strippedAll !== strippedNonPriv) {
+        strippedVariants.push(strippedAll);
+      }
+      for (const variant of strippedVariants) {
+        const maskedVariant = maskShellSegmentForRuleScan(variant);
+        const maskedSqlVariant = maskShellSegmentForRuleScan(variant, { preserveSqlQuotes: true });
+        for (const rule of DEFAULT_HIGH_RISK_L2_RULES) {
+          const target = rule.preserveSqlQuotes ? maskedSqlVariant : maskedVariant;
+          const m = rule.pattern.exec(target);
+          if (m) {
+            const hardHit = consider({
+              matchedRule: rule.id,
+              matchedSnippet: formatMatchedSnippet(trimmedSeg),
+              baseRiskTier: rule.riskTier,
+            });
+            if (hardHit) return hardHit;
+          }
+        }
+      }
 
       // 2a. `git push` -> `git_push_dangerous` (Hard L2) vs `git_push_feature` (Soft L2)
       const gitPush = classifyGitPushSegment(
@@ -1984,6 +2536,18 @@ function scanNormalizedTextForL2(
         });
         if (hardHit) return hardHit;
       }
+
+      // 2g. Inline shell script recursion (`exec bash -c "chmod -R 777 /"`, `timeout 10 sh -c "sudo ..."`)
+      if (depth < 4) {
+        const inlineScript = extractInlineShellScriptFromSegment(trimmedSeg);
+        if (inlineScript && inlineScript.trim()) {
+          const innerHit = scanNormalizedTextForL2(inlineScript, customPatterns, opts, depth + 1);
+          if (innerHit) {
+            if (innerHit.riskTier === "hard_l2") return innerHit;
+            if (!firstSoftMatch) firstSoftMatch = innerHit;
+          }
+        }
+      }
     }
 
     // 3. Fail-closed on unclosed quotes inside a shell command line (or any line invoking `rm`)
@@ -2021,6 +2585,9 @@ function scanNormalizedTextForL2(
       }
     }
   }
+
+  const trailingFlushed = flushUnquotedDataHeredoc();
+  if (trailingFlushed) return trailingFlushed;
 
   // Fail-closed if an unclosed quote spanned across the script
   if (hasScriptUnclosedQuote) {
@@ -2243,20 +2810,53 @@ function matchesNormalizedGuardPath(
   rawCandidate: string,
   rawPattern: string,
   cwd?: string,
+  pathOpts?: AllowedRootsCheckOptions,
 ): boolean {
   const patInfo = normalizePathPattern(rawPattern);
   if (!patInfo.normalized) return false;
 
+  const patterns = [patInfo];
+  if (patInfo.isAnchoredAbsolute) {
+    try {
+      const canonicalPat = resolveCanonicalPath(rawPattern, pathOpts);
+      const canonPatInfo = normalizePathPattern(canonicalPat);
+      if (canonPatInfo.normalized && canonPatInfo.normalized !== patInfo.normalized) {
+        patterns.push(canonPatInfo);
+      }
+    } catch {
+      // Ignore canonicalization error on synthetic pattern
+    }
+  }
+
   const candidates = new Set<string>();
   const normRaw = normalizeCrossPlatformPath(rawCandidate);
+  const rawIsAbsolute = normRaw.startsWith("/") || /^[a-zA-Z]:\//.test(normRaw);
+  const platform = pathOpts?.platform ?? process.platform;
   if (normRaw) {
     candidates.add(normRaw);
-    // Also resolve relative candidates against cwd when cwd is provided
-    if (cwd && !normRaw.startsWith("/") && !/^[a-zA-Z]:\//.test(normRaw)) {
+    if (rawIsAbsolute) {
+      try {
+        const canonRaw = normalizeCrossPlatformPath(resolveCanonicalPath(rawCandidate, pathOpts));
+        if (canonRaw) candidates.add(canonRaw);
+      } catch {
+        // Ignore canonicalization error
+      }
+    } else if (cwd) {
+      // Resolve relative candidates against cwd (both lexical and canonical via realpath)
       const normCwd = normalizeCrossPlatformPath(cwd).replace(/\/+$/, "");
       if (normCwd) {
         const joined = posix.normalize(`${normCwd}/${normRaw}`);
         candidates.add(joined);
+        const useWin = platform === "win32" || /^[a-zA-Z]:[\\/]/.test(cwd) || cwd.startsWith("\\\\");
+        const resolved = (useWin ? win32 : posix).resolve(cwd, rawCandidate);
+        try {
+          const canonResolved = normalizeCrossPlatformPath(
+            resolveCanonicalPath(resolved, pathOpts),
+          );
+          if (canonResolved) candidates.add(canonResolved);
+        } catch {
+          // Ignore canonicalization error
+        }
       }
     }
   }
@@ -2264,27 +2864,29 @@ function matchesNormalizedGuardPath(
   for (const cand of candidates) {
     const cleanCand = cand === "/" ? "/" : cand.replace(/\/+$/, "");
     const candHasDrive = /^[a-zA-Z]:(?:\/|$)/.test(cleanCand);
-    const caseInsensitive = patInfo.isCaseInsensitive || candHasDrive;
-    const cmpCand = caseInsensitive ? cleanCand.toLowerCase() : cleanCand;
-    const cmpPat = caseInsensitive ? patInfo.normalized.toLowerCase() : patInfo.normalized;
+    for (const pat of patterns) {
+      const caseInsensitive = pat.isCaseInsensitive || candHasDrive;
+      const cmpCand = caseInsensitive ? cleanCand.toLowerCase() : cleanCand;
+      const cmpPat = caseInsensitive ? pat.normalized.toLowerCase() : pat.normalized;
 
-    if (cmpPat === "/") {
-      if (cmpCand.startsWith("/")) return true;
-      continue;
-    }
-
-    if (patInfo.isAnchoredAbsolute) {
-      if (cmpCand === cmpPat || cmpCand.startsWith(`${cmpPat}/`)) {
-        return true;
+      if (cmpPat === "/") {
+        if (cmpCand.startsWith("/")) return true;
+        continue;
       }
-    } else {
-      if (
-        cmpCand === cmpPat ||
-        cmpCand.startsWith(`${cmpPat}/`) ||
-        cmpCand.endsWith(`/${cmpPat}`) ||
-        cmpCand.includes(`/${cmpPat}/`)
-      ) {
-        return true;
+
+      if (pat.isAnchoredAbsolute) {
+        if (cmpCand === cmpPat || cmpCand.startsWith(`${cmpPat}/`)) {
+          return true;
+        }
+      } else {
+        if (
+          cmpCand === cmpPat ||
+          cmpCand.startsWith(`${cmpPat}/`) ||
+          cmpCand.endsWith(`/${cmpPat}`) ||
+          cmpCand.includes(`/${cmpPat}/`)
+        ) {
+          return true;
+        }
       }
     }
   }
@@ -2347,6 +2949,7 @@ function evaluateInvariantGuardsForAcpRequest(
   req: AcpPermissionPromptInput,
   fullCommand: string | undefined,
   cwd?: string,
+  pathOpts?: AllowedRootsCheckOptions,
 ): InvariantGuardEvaluationHit | null {
   if (guards.length === 0) return null;
 
@@ -2359,6 +2962,7 @@ function evaluateInvariantGuardsForAcpRequest(
     : undefined;
   const rawCmdLower = effectiveCmd?.toLowerCase();
   const normCmdLower = normalizedCmd?.toLowerCase();
+  const effectiveCwd = effectiveCmd ? extractShellWorkingDir(req.rawInput, cwd) : cwd;
 
   // Lazily gather path candidates only if at least one `path` guard is configured
   let pathCandidates: string[] | null = null;
@@ -2366,8 +2970,7 @@ function evaluateInvariantGuardsForAcpRequest(
     if (pathCandidates !== null) return pathCandidates;
     const out: string[] = [];
     if (effectiveCmd) {
-      const shellCwd = extractShellWorkingDir(req.rawInput, cwd);
-      out.push(...extractMutatingShellPathCandidates(effectiveCmd, shellCwd));
+      out.push(...extractMutatingShellPathCandidates(effectiveCmd, effectiveCwd));
     } else if (!isReadOnlyTool) {
       collectGuardCandidatePathsFromRawInput(req.rawInput, out);
       if (out.length === 0 && req.title.trim()) {
@@ -2424,7 +3027,7 @@ function evaluateInvariantGuardsForAcpRequest(
     } else if (guard.matchKind === "path") {
       const candidates = getPathCandidates();
       for (const cand of candidates) {
-        if (matchesNormalizedGuardPath(cand, guard.pattern, cwd)) {
+        if (matchesNormalizedGuardPath(cand, guard.pattern, effectiveCwd, pathOpts)) {
           matched = true;
           matchedPath = cand;
           matchedSnippet = formatMatchedSnippet(effectiveCmd ?? cand);
@@ -2521,7 +3124,13 @@ export function evaluateAcpPermissionRequest(
 
   // 2c. Declarative L2 Invariant hard guardrails — evaluated BEFORE `bypass`, `auto_l1`, and Soft L2 grant bypass!
   if (invariantGuards && invariantGuards.length > 0) {
-    const guardHit = evaluateInvariantGuardsForAcpRequest(invariantGuards, req, fullCommand, cwd);
+    const guardHit = evaluateInvariantGuardsForAcpRequest(
+      invariantGuards,
+      req,
+      fullCommand,
+      cwd,
+      pathOpts,
+    );
     if (guardHit) {
       const { guard } = guardHit;
       const matchedInvariantGuard: MatchedInvariantGuard = {

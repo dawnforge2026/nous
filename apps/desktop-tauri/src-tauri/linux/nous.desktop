@@ -1,0 +1,13 @@
+[Desktop Entry]
+{{#if categories}}
+Categories={{categories}}
+{{/if}}
+{{#if comment}}
+Comment={{comment}}
+{{/if}}
+Exec={{exec}} %U
+Icon={{icon}}
+Name={{name}}
+Terminal=false
+Type=Application
+MimeType=x-scheme-handler/nous;{{#if mime_type}}{{mime_type}};{{/if}}

@@ -247,7 +247,8 @@ private struct SandboxedInlineVisualWebView: UIViewRepresentable {
 
     func makeUIView(context: Context) -> WKWebView {
         let userContent = WKUserContentController()
-        userContent.add(context.coordinator, name: "nousVisualResize")
+        let proxy = WeakScriptMessageProxy(target: context.coordinator)
+        userContent.add(proxy, name: "nousVisualResize")
 
         let config = WKWebViewConfiguration()
         config.userContentController = userContent
@@ -256,6 +257,7 @@ private struct SandboxedInlineVisualWebView: UIViewRepresentable {
 
         let webView = WKWebView(frame: .zero, configuration: config)
         webView.navigationDelegate = context.coordinator
+        webView.uiDelegate = context.coordinator
         webView.isOpaque = false
         webView.backgroundColor = .clear
         webView.scrollView.isScrollEnabled = allowScroll
@@ -279,11 +281,28 @@ private struct SandboxedInlineVisualWebView: UIViewRepresentable {
     static func dismantleUIView(_ webView: WKWebView, coordinator: Coordinator) {
         webView.configuration.userContentController.removeScriptMessageHandler(forName: "nousVisualResize")
         webView.navigationDelegate = nil
+        webView.uiDelegate = nil
         webView.stopLoading()
     }
 
     @MainActor
-    final class Coordinator: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
+    private final class WeakScriptMessageProxy: NSObject, WKScriptMessageHandler {
+        weak var target: (any WKScriptMessageHandler)?
+
+        init(target: any WKScriptMessageHandler) {
+            self.target = target
+        }
+
+        func userContentController(
+            _ userContentController: WKUserContentController,
+            didReceive message: WKScriptMessage
+        ) {
+            target?.userContentController(userContentController, didReceive: message)
+        }
+    }
+
+    @MainActor
+    final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler {
         var onHeightChange: @MainActor (CGFloat) -> Void
         var lastLoadedHTML: String = ""
 
@@ -321,6 +340,43 @@ private struct SandboxedInlineVisualWebView: UIViewRepresentable {
             } else {
                 decisionHandler(.cancel)
             }
+        }
+
+        func webView(
+            _ webView: WKWebView,
+            runJavaScriptAlertPanelWithMessage message: String,
+            initiatedByFrame frame: WKFrameInfo,
+            completionHandler: @escaping @MainActor @Sendable () -> Void
+        ) {
+            completionHandler()
+        }
+
+        func webView(
+            _ webView: WKWebView,
+            runJavaScriptConfirmPanelWithMessage message: String,
+            initiatedByFrame frame: WKFrameInfo,
+            completionHandler: @escaping @MainActor @Sendable (Bool) -> Void
+        ) {
+            completionHandler(false)
+        }
+
+        func webView(
+            _ webView: WKWebView,
+            runJavaScriptTextInputPanelWithPrompt prompt: String,
+            defaultText: String?,
+            initiatedByFrame frame: WKFrameInfo,
+            completionHandler: @escaping @MainActor @Sendable (String?) -> Void
+        ) {
+            completionHandler(nil)
+        }
+
+        func webView(
+            _ webView: WKWebView,
+            createWebViewWith configuration: WKWebViewConfiguration,
+            for navigationAction: WKNavigationAction,
+            windowFeatures: WKWindowFeatures
+        ) -> WKWebView? {
+            nil
         }
     }
 }

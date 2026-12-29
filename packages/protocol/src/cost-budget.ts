@@ -267,7 +267,12 @@ export type CostBudgetStatusResponse = z.infer<typeof CostBudgetStatusResponseSc
 
 // ---------- Session Export ----------
 
-export const SessionExportFormatSchema = z.enum(["markdown", "jsonl", "trace_bundle"]);
+export const SessionExportFormatSchema = z.enum([
+  "markdown",
+  "jsonl",
+  "trace_bundle",
+  "html_report",
+]);
 export type SessionExportFormat = z.infer<typeof SessionExportFormatSchema>;
 
 // ---------- Structured Child Report Meta & Delegation Batch Views ----------

@@ -2,9 +2,11 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { buildCli } from "./index.js";
+import { CLI_SKILLS_MANUAL } from "./skills-doc.js";
 
 describe("@nous/cli Proactive AgentOps commands (budget, session export, knowledge doctor)", () => {
   const cleanups: Array<() => Promise<void> | void> = [];
@@ -34,6 +36,16 @@ describe("@nous/cli Proactive AgentOps commands (budget, session export, knowled
         requests.push({ method: req.method ?? "GET", url: req.url ?? "/", body });
 
         if (req.url?.startsWith("/api/v1/sessions/sess_export_1/export")) {
+          if (req.url.includes("format=html_report")) {
+            res.writeHead(200, {
+              "content-type": "text/html; charset=utf-8",
+              "content-disposition": 'attachment; filename="demo-replay.html"',
+            });
+            res.end(
+              '<!DOCTYPE html><html><head><meta http-equiv="Content-Security-Policy" content="default-src \'none\'; style-src \'unsafe-inline\'; script-src \'unsafe-inline\'; img-src data:;"></head><body><h1>Replay</h1><p>[REDACTED_SECRET]</p></body></html>\n',
+            );
+            return;
+          }
           if (req.url.includes("format=trace_bundle")) {
             res.writeHead(200, {
               "content-type": "application/json; charset=utf-8",
@@ -214,7 +226,7 @@ describe("@nous/cli Proactive AgentOps commands (budget, session export, knowled
     ]);
     expect(requests[3]).toMatchObject({ method: "DELETE", url: "/api/v1/budgets/cbdg_new" });
 
-    // 4. session export --out
+    // 4. session export --out (legacy --session flag)
     const tmp = mkdtempSync(join(tmpdir(), "nous-cli-export-"));
     cleanups.push(() => rmSync(tmp, { recursive: true, force: true }));
     const outFile = join(tmp, "export.md");
@@ -242,6 +254,54 @@ describe("@nous/cli Proactive AgentOps commands (budget, session export, knowled
     );
     expect(readFileSync(outFile, "utf-8")).toContain("[REDACTED]");
 
+    // 4b. session export <sessionId> --format html_report --out <file> --json (positional form without --hub/--token, using NOUS_HUB_URL & NOUS_API_TOKEN)
+    const htmlOutFile = join(tmp, "replay.html");
+    const prevHubEnv = process.env.NOUS_HUB_URL;
+    const prevTokenEnv = process.env.NOUS_API_TOKEN;
+    const prevProfileEnv = process.env.NOUS_PROFILE;
+    try {
+      process.env.NOUS_HUB_URL = hubUrl;
+      process.env.NOUS_API_TOKEN = "tok_env";
+      delete process.env.NOUS_PROFILE;
+      await buildCli().parseAsync([
+        "node",
+        "nous",
+        "--json",
+        "session",
+        "export",
+        "sess_export_1",
+        "--format",
+        "html_report",
+        "--out",
+        htmlOutFile,
+      ]);
+    } finally {
+      if (prevHubEnv === undefined) delete process.env.NOUS_HUB_URL;
+      else process.env.NOUS_HUB_URL = prevHubEnv;
+      if (prevTokenEnv === undefined) delete process.env.NOUS_API_TOKEN;
+      else process.env.NOUS_API_TOKEN = prevTokenEnv;
+      if (prevProfileEnv === undefined) delete process.env.NOUS_PROFILE;
+      else process.env.NOUS_PROFILE = prevProfileEnv;
+    }
+    expect(requests[5]?.url).toBe(
+      "/api/v1/sessions/sess_export_1/export?format=html_report&includeRolloverChain=true",
+    );
+    const htmlReceipt = JSON.parse(logs.at(-1)!) as { ok: boolean; format: string; out: string };
+    expect(htmlReceipt.ok).toBe(true);
+    expect(htmlReceipt.format).toBe("html_report");
+    const savedHtml = readFileSync(htmlOutFile, "utf-8");
+    expect(savedHtml).toContain("<!DOCTYPE html>");
+    expect(savedHtml).toContain("default-src 'none'");
+    expect(savedHtml).toContain("[REDACTED_SECRET]");
+
+    // Verify Rule 6 docs sync (CLI skills manual & skills/nous/references/ops.md)
+    expect(CLI_SKILLS_MANUAL).toContain("html_report");
+    const opsDocPath = resolve(
+      dirname(fileURLToPath(import.meta.url)),
+      "../../../skills/nous/references/ops.md",
+    );
+    expect(readFileSync(opsDocPath, "utf-8")).toContain("html_report");
+
     // 5. knowledge doctor
     await buildCli().parseAsync([
       "node",
@@ -256,7 +316,7 @@ describe("@nous/cli Proactive AgentOps commands (budget, session export, knowled
       "--stale-days",
       "60",
     ]);
-    expect(requests[5]?.url).toBe("/api/v1/knowledge/diagnostics?staleDays=60");
+    expect(requests[6]?.url).toBe("/api/v1/knowledge/diagnostics?staleDays=60");
     expect(JSON.parse(logs.at(-1)!).summary.invalidSkillsCount).toBe(1);
   });
 });

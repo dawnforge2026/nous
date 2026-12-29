@@ -46,7 +46,6 @@ struct SessionsListView: View {
     @State private var globalSearchHits: [GlobalSearchHit] = []
     @State private var isSearching = false
     @State private var searchTask: Task<Void, Never>? = nil
-    @State private var pendingHighlightTurnIndex: Int? = nil
     @State private var inspectedSearchWorkstream: (workstreamId: String, docSlug: String?)? = nil
 
     @State private var showNewSessionSheet = false
@@ -252,7 +251,7 @@ struct SessionsListView: View {
         }
         .onChange(of: store.selectedSessionId) { _, nextId in
             if nextId == nil {
-                pendingHighlightTurnIndex = nil
+                store.pendingHighlightTurnIndex = nil
             }
         }
         .modifier(ConditionalSessionNavigationDestination(
@@ -260,7 +259,7 @@ struct SessionsListView: View {
             selectedSessionId: $store.selectedSessionId,
             store: store,
             startConversationAtTop: startConversationAtTop,
-            highlightTurnIndex: pendingHighlightTurnIndex
+            highlightTurnIndex: store.pendingHighlightTurnIndex
         ))
         .refreshable {
             await store.refreshActiveHub()
@@ -317,7 +316,7 @@ struct SessionsListView: View {
         ) {
             if let target = archivingSession {
                 Button(L10n.t("Archive Anyway", "确认归档"), role: .destructive) {
-                    Task { await store.updateSession(sessionId: target.id, archived: true) }
+                    Task { await store.archiveSession(sessionId: target.id, cancelPendingWakeups: true) }
                     archivingSession = nil
                     archivePreview = nil
                 }
@@ -754,12 +753,12 @@ struct SessionsListView: View {
         switch hit.type {
         case .session:
             if let sid = hit.resolvedSessionId {
-                pendingHighlightTurnIndex = nil
+                store.pendingHighlightTurnIndex = nil
                 store.selectedSessionId = sid
             }
         case .message:
             if let sid = hit.resolvedSessionId {
-                pendingHighlightTurnIndex = (hit.turnIndex ?? 0) > 0 ? hit.turnIndex : nil
+                store.pendingHighlightTurnIndex = (hit.turnIndex ?? 0) > 0 ? hit.turnIndex : nil
                 store.selectedSessionId = sid
             }
         case .workstream:
@@ -777,6 +776,7 @@ struct SessionsListView: View {
             }
         case .unknown:
             if let sid = hit.resolvedSessionId {
+                store.pendingHighlightTurnIndex = nil
                 store.selectedSessionId = sid
             }
         }
@@ -891,7 +891,7 @@ struct SessionsListView: View {
 
         Button {
             Haptics.light()
-            pendingHighlightTurnIndex = nil
+            store.pendingHighlightTurnIndex = nil
             store.selectedSessionId = session.id
         } label: {
             HStack(alignment: .top, spacing: 11) {
@@ -1032,6 +1032,9 @@ struct SessionsListView: View {
 
 struct NewSessionSheetView: View {
     @Bindable var store: MultiHubStore
+    var initialBotId: String? = nil
+    var initialProjectId: String? = nil
+    var initialWorkstreamId: String? = nil
     @Environment(\.dismiss) private var dismiss
 
     @State private var selectedBotId: String = ""
@@ -1044,7 +1047,7 @@ struct NewSessionSheetView: View {
     @State private var isCreating = false
     @State private var createErrorMessage: String? = nil
 
-    private let efforts = ["", "low", "medium", "high", "xhigh"]
+    private let efforts = ["", "low", "medium", "high", "xhigh", "max"]
 
     private var selectedBot: BotSummary? {
         store.snapshot.bots.first(where: { $0.id == selectedBotId }) ?? store.snapshot.bots.first
@@ -1206,11 +1209,19 @@ struct NewSessionSheetView: View {
                 }
             }
             .onAppear {
-                if let first = store.snapshot.bots.first {
-                    selectedBotId = first.id
-                    selectedModel = first.defaultModel
-                    selectedEffort = first.defaultEffort ?? ""
-                    selectedProjectId = first.defaultProjectId ?? ""
+                let preferredBot = initialBotId.flatMap { bid in
+                    store.snapshot.bots.first(where: { $0.id == bid })
+                } ?? store.snapshot.bots.first
+                if let bot = preferredBot {
+                    selectedBotId = bot.id
+                    selectedModel = bot.defaultModel
+                    selectedEffort = bot.defaultEffort ?? ""
+                    selectedProjectId = initialProjectId ?? bot.defaultProjectId ?? ""
+                } else if let initialProjectId {
+                    selectedProjectId = initialProjectId
+                }
+                if let initialWorkstreamId {
+                    selectedWorkstreamId = initialWorkstreamId
                 }
             }
         }

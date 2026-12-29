@@ -6,12 +6,24 @@ import {
   IdempotencyConflictError,
   type SessionRecord,
 } from "@nous/core-engine";
-import { redactSecrets, redactUnknownPayload } from "@nous/knowledge";
+import {
+  extractMarkdownHeadings,
+  redactSecrets,
+  redactUnknownPayload,
+  searchKnowledgeIndex,
+  type KnowledgeSearchDocument,
+} from "@nous/knowledge";
 import {
   ApprovalGrantScopeKindSchema,
   ApprovalResolutionSchema,
+  BulkSessionsRequestSchema,
   detectBlockedNativeSlashPrompt,
+  EnqueueTurnRequestSchema,
+  GlobalSearchEntityTypeSchema,
   isWriteCapableModeId,
+  normalizeSessionTag,
+  normalizeSessionTags,
+  ResumeSessionQueueRequestSchema,
   RollbackSessionRequestSchema,
   SessionBroadcastRequestSchema,
   SessionCompletionCallbackInputSchema,
@@ -20,8 +32,12 @@ import {
   SessionUpdateInputSchema,
   SidechatCreateInputSchema,
   SidechatUpdateInputSchema,
+  UpdateQueuedTurnRequestSchema,
+  UpsertTurnBookmarkRequestSchema,
   WorktreeLiveDiffModeSchema,
   type EffortLevel,
+  type GlobalSearchEntityType,
+  type GlobalSearchHitDto,
   type RollbackRestoreSummary,
   type SessionBroadcastCreatedItem,
   type SessionBroadcastErrorItem,
@@ -29,6 +45,7 @@ import {
   type SessionSetConfigOptionResult,
   type SessionSetModeResult,
   type SubagentSummaryRecord,
+  type TurnBookmark,
   type WorktreeLiveDiffResult,
   type WorktreeStatus,
 } from "@nous/protocol";
@@ -238,27 +255,91 @@ function computeSessionContextMeter(session: SessionRecord): SessionContextMeter
   return { usedTokens: peak, windowTokens, pct, level, unknown };
 }
 
+function escapeRegexLiteral(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function buildRedactedHighlightedSnippet(rawText: string, query: string, maxLen = 200): string {
+  const safe = redactSecrets(rawText).replace(/\s+/g, " ").trim();
+  if (!safe) return "";
+  const tokens = [...new Set(query.trim().split(/\s+/).filter(Boolean))].slice(0, 12);
+  let slice = safe;
+  if (safe.length > maxLen) {
+    const lower = safe.toLowerCase();
+    let bestIdx = -1;
+    for (const tok of [query.trim(), ...tokens]) {
+      if (!tok) continue;
+      const idx = lower.indexOf(tok.toLowerCase());
+      if (idx >= 0 && (bestIdx < 0 || idx < bestIdx)) {
+        bestIdx = idx;
+      }
+    }
+    const start = bestIdx > 40 ? Math.max(0, bestIdx - 40) : 0;
+    const end = Math.min(safe.length, start + maxLen);
+    slice = `${start > 0 ? "…" : ""}${safe.slice(start, end)}${end < safe.length ? "…" : ""}`;
+  }
+  const highlightTokens = tokens.filter((t) => t.length >= 1).sort((a, b) => b.length - a.length);
+  if (highlightTokens.length === 0) return slice;
+  try {
+    const re = new RegExp(`(${highlightTokens.map(escapeRegexLiteral).join("|")})`, "gi");
+    return slice.replace(re, "<mark>$1</mark>");
+  } catch {
+    return slice;
+  }
+}
+
+function sanitizeBookmarkForHttp(b: TurnBookmark): TurnBookmark {
+  return {
+    ...b,
+    note: b.note ? redactSecrets(b.note) : "",
+  };
+}
+
+function sanitizeGlobalHitForHttp(hit: GlobalSearchHitDto): GlobalSearchHitDto {
+  return {
+    ...hit,
+    title: redactSecrets(hit.title),
+    snippet: redactSecrets(hit.snippet),
+    ...(hit.note !== undefined ? { note: redactSecrets(hit.note) } : {}),
+  };
+}
+
+const CORE_GLOBAL_SEARCH_TYPES = new Set<GlobalSearchEntityType>([
+  "sessions",
+  "messages",
+  "workstreams",
+  "docs",
+  "bookmarks",
+]);
+
 export function registerSessionRoutes(app: Hono, ctx: HubContext): void {
-  // Unified global search across sessions, messages, workstreams, and workstream docs
+  // Unified cross-corpus global search across sessions, messages, workstreams, docs, knowledge, memory & bookmarks
   app.get("/api/v1/search/global", (c) => {
-    const q = c.req.query("q") ?? "";
+    const q = (c.req.query("q") ?? "").trim();
     const rawLimit = Number(c.req.query("limit") ?? 20);
     const limit = Number.isFinite(rawLimit) ? Math.min(100, Math.max(1, Math.trunc(rawLimit))) : 20;
     const rawTypes = c.req.query("types")?.trim();
-    const allowedTypes = new Set(["sessions", "messages", "workstreams", "docs"]);
-    const types = rawTypes
-      ? (rawTypes
-          .split(",")
-          .map((t) => t.trim().toLowerCase())
-          .filter((t) => allowedTypes.has(t)) as Array<
-          "sessions" | "messages" | "workstreams" | "docs"
-        >)
-      : undefined;
+    const parsedTypes: GlobalSearchEntityType[] = [];
+    if (rawTypes) {
+      for (const rawTok of rawTypes.split(",")) {
+        const parsed = GlobalSearchEntityTypeSchema.safeParse(rawTok.trim().toLowerCase());
+        if (parsed.success && !parsedTypes.includes(parsed.data)) {
+          parsedTypes.push(parsed.data);
+        }
+      }
+    }
+    const requestedTypes = new Set<GlobalSearchEntityType>(
+      parsedTypes.length > 0
+        ? parsedTypes
+        : ["sessions", "messages", "workstreams", "docs", "knowledge", "memory", "bookmarks"],
+    );
+
     const rawBotId = c.req.query("botId")?.trim() || undefined;
-    const botId = rawBotId
-      ? (ctx.orchestrator.getBotByNameOrId(rawBotId)?.id ?? rawBotId)
-      : undefined;
+    const matchedBot = rawBotId ? ctx.orchestrator.getBotByNameOrId(rawBotId) : null;
+    const botId = matchedBot?.id ?? rawBotId;
     const workstreamId = c.req.query("workstreamId")?.trim() || undefined;
+    const rawTag = c.req.query("tag")?.trim() || undefined;
+    const tag = rawTag ? (normalizeSessionTag(rawTag) ?? undefined) : undefined;
     const includeArchivedParam = c.req.query("includeArchived");
     const includeArchived =
       includeArchivedParam === "false" || includeArchivedParam === "0"
@@ -266,15 +347,283 @@ export function registerSessionRoutes(app: Hono, ctx: HubContext): void {
         : includeArchivedParam === "true" || includeArchivedParam === "1"
           ? true
           : undefined;
-    return c.json({
-      hits: ctx.orchestrator.searchGlobal(q, {
-        limit,
-        ...(types && types.length > 0 ? { types } : {}),
+
+    if (!q) {
+      return c.json({ hits: [] });
+    }
+
+    const mergedHits: GlobalSearchHitDto[] = [];
+
+    // 1. Core SQLite entities (sessions, messages, workstreams, docs, bookmarks)
+    const coreTypes = [...requestedTypes].filter((t) => CORE_GLOBAL_SEARCH_TYPES.has(t));
+    if (coreTypes.length > 0) {
+      const coreHits = ctx.orchestrator.searchGlobal(q, {
+        limit: Math.min(100, limit * 2),
+        types: coreTypes,
         ...(botId ? { botId } : {}),
         ...(workstreamId ? { workstreamId } : {}),
+        ...(tag ? { tag } : {}),
         ...(includeArchived !== undefined ? { includeArchived } : {}),
-      }),
-    });
+      });
+      for (const h of coreHits) {
+        mergedHits.push(sanitizeGlobalHitForHttp(h));
+      }
+    }
+
+    // 2. Knowledge corpus (INVARIANTS.md, SOUL.md, skills)
+    if (requestedTypes.has("knowledge") && !tag && !workstreamId) {
+      const botTarget = matchedBot
+        ? ctx.services.knowledge.botKnowledgeTarget(matchedBot)
+        : undefined;
+      const seenKnowledgeIds = new Set<string>();
+      const kHits = ctx.knowledge.searchKnowledgeIndex(q, botTarget, {
+        limit: Math.min(50, limit * 2),
+      });
+      const nowMs = Date.now();
+      for (const kh of kHits) {
+        if (kh.kind !== "skill" && kh.kind !== "invariant") continue;
+        const id = `knowledge:${kh.kind}:${kh.path ?? kh.name}`;
+        if (seenKnowledgeIds.has(id)) continue;
+        seenKnowledgeIds.add(id);
+        const normalizedScore = Math.min(115, Math.round(52 + kh.score * 2));
+        mergedHits.push(
+          sanitizeGlobalHitForHttp({
+            type: "knowledge",
+            id,
+            title: kh.kind === "invariant" ? `Invariant · ${kh.name}` : kh.name,
+            snippet: buildRedactedHighlightedSnippet(
+              kh.snippet || kh.description || kh.name,
+              q,
+            ),
+            score: normalizedScore,
+            updatedAt: nowMs,
+            knowledgeKind: kh.kind,
+            ...(kh.path ? { path: kh.path } : {}),
+            ...(kh.source ? { source: kh.source } : {}),
+            ...(matchedBot ? { botId: matchedBot.id } : {}),
+          }),
+        );
+      }
+
+      // Also search SOUL.md (global + filtered bot or all bots when unfiltered)
+      const soulDocs: Array<{
+        doc: KnowledgeSearchDocument;
+        botId?: string;
+      }> = [];
+      const globalCompiled = ctx.knowledge.compileTurnContext(botTarget);
+      if (globalCompiled.soulMd?.trim()) {
+        soulDocs.push({
+          doc: {
+            kind: "invariant",
+            name: matchedBot ? `${matchedBot.name} · SOUL.md` : "SOUL.md",
+            source: matchedBot ? "bot" : "global",
+            path: matchedBot ? `bots/${matchedBot.slug}/SOUL.md` : "SOUL.md",
+            description: matchedBot ? `Bot Soul (${matchedBot.name})` : "Global Soul",
+            headings: extractMarkdownHeadings(globalCompiled.soulMd),
+            body: globalCompiled.soulMd,
+          },
+          ...(matchedBot ? { botId: matchedBot.id } : {}),
+        });
+      }
+      if (!matchedBot) {
+        for (const b of ctx.orchestrator.listBots()) {
+          const bTarget = ctx.services.knowledge.botKnowledgeTarget(b);
+          const bInvHits = ctx.knowledge.searchKnowledgeIndex(q, bTarget, { limit: 10 });
+          for (const kh of bInvHits) {
+            if (kh.kind !== "skill" && kh.kind !== "invariant") continue;
+            const id = `knowledge:${kh.kind}:${kh.path ?? kh.name}`;
+            if (seenKnowledgeIds.has(id)) continue;
+            seenKnowledgeIds.add(id);
+            const normalizedScore = Math.min(115, Math.round(52 + kh.score * 2));
+            mergedHits.push(
+              sanitizeGlobalHitForHttp({
+                type: "knowledge",
+                id,
+                title: kh.kind === "invariant" ? `Invariant · ${kh.name}` : kh.name,
+                snippet: buildRedactedHighlightedSnippet(
+                  kh.snippet || kh.description || kh.name,
+                  q,
+                ),
+                score: normalizedScore,
+                updatedAt: nowMs,
+                knowledgeKind: kh.kind,
+                ...(kh.path ? { path: kh.path } : {}),
+                ...(kh.source ? { source: kh.source } : {}),
+                botId: b.id,
+              }),
+            );
+          }
+        }
+      }
+      if (soulDocs.length > 0) {
+        const soulHits = searchKnowledgeIndex(
+          q,
+          soulDocs.map((s) => s.doc),
+          { limit: 10 },
+        );
+        for (const sh of soulHits) {
+          const id = `knowledge:soul:${sh.path ?? sh.name}`;
+          if (seenKnowledgeIds.has(id)) continue;
+          seenKnowledgeIds.add(id);
+          const matchedMeta = soulDocs.find((s) => s.doc.path === sh.path);
+          mergedHits.push(
+            sanitizeGlobalHitForHttp({
+              type: "knowledge",
+              id,
+              title: sh.name,
+              snippet: buildRedactedHighlightedSnippet(
+                matchedMeta?.doc.body || sh.snippet || sh.name,
+                q,
+              ),
+              score: Math.min(112, Math.round(50 + sh.score * 2)),
+              updatedAt: nowMs,
+              knowledgeKind: "soul",
+              ...(sh.path ? { path: sh.path } : {}),
+              ...(sh.source ? { source: sh.source } : {}),
+              ...(matchedMeta?.botId ? { botId: matchedMeta.botId } : {}),
+            }),
+          );
+        }
+      }
+    }
+
+    // 3. Bounded State Memory active cards (global, bot, project scopes)
+    if (requestedTypes.has("memory") && !tag && !workstreamId) {
+      const activeCards = ctx.knowledge.listMemoryCards({
+        scope: "all",
+        includeExpired: false,
+      });
+      const filteredCards = matchedBot
+        ? activeCards.filter(
+            (card) => card.scope === "global" || (card.scope === "bot" && card.scopeId === matchedBot.slug),
+          )
+        : activeCards;
+
+      if (filteredCards.length > 0) {
+        const cardByPath = new Map(filteredCards.map((card) => [card.relativePath, card]));
+        const botsBySlug = new Map(ctx.orchestrator.listBots().map((b) => [b.slug, b]));
+        const memDocs: KnowledgeSearchDocument[] = filteredCards.map((card) => ({
+          kind: "memory",
+          name: `${card.category}/${card.key}`,
+          source: card.scope,
+          path: card.relativePath,
+          description: card.summary,
+          headings: card.content ? extractMarkdownHeadings(card.content) : [],
+          body: `${card.summary}\n${card.content}`,
+        }));
+        const memHits = searchKnowledgeIndex(q, memDocs, {
+          limit: Math.min(50, limit * 2),
+        });
+        for (const mh of memHits) {
+          const card = mh.path ? cardByPath.get(mh.path) : undefined;
+          const cardBot =
+            card?.scope === "bot" && card.scopeId ? botsBySlug.get(card.scopeId) : undefined;
+          const updatedAtMs = card?.updatedAt ? Date.parse(card.updatedAt) : Date.now();
+          const safeUpdatedAt = Number.isFinite(updatedAtMs) && updatedAtMs > 0 ? updatedAtMs : Date.now();
+          const snippetBody = card ? `${card.summary} — ${card.content}` : (mh.snippet || mh.description || mh.name);
+          mergedHits.push(
+            sanitizeGlobalHitForHttp({
+              type: "memory",
+              id: `memory:${card?.relativePath ?? mh.name}`,
+              title: card ? `${card.category}/${card.key}` : mh.name,
+              snippet: buildRedactedHighlightedSnippet(snippetBody, q),
+              score: Math.min(118, Math.round(54 + mh.score * 2)),
+              updatedAt: safeUpdatedAt,
+              ...(card ? { category: card.category, memoryKey: card.key, scope: card.scope } : {}),
+              ...(mh.path ? { path: mh.path } : {}),
+              ...(mh.source ? { source: mh.source } : {}),
+              ...(cardBot ? { botId: cardBot.id } : {}),
+            }),
+          );
+        }
+      }
+    }
+
+    mergedHits.sort((a, b) => b.score - a.score || b.updatedAt - a.updatedAt);
+    return c.json({ hits: mergedHits.slice(0, limit) });
+  });
+
+  // Server-synced turn bookmarks list (optional ?sessionId= & ?q= & ?limit=)
+  app.get("/api/v1/bookmarks", (c) => {
+    const sessionId = c.req.query("sessionId")?.trim() || undefined;
+    const q = c.req.query("q")?.trim() || undefined;
+    const rawLimit = Number(c.req.query("limit") ?? 200);
+    const limit = Number.isFinite(rawLimit) ? Math.min(500, Math.max(1, Math.trunc(rawLimit))) : 200;
+    const bookmarks = ctx.orchestrator
+      .listTurnBookmarks({
+        ...(sessionId ? { sessionId } : {}),
+        ...(q ? { query: q } : {}),
+        limit,
+      })
+      .map(sanitizeBookmarkForHttp);
+    return c.json({ bookmarks });
+  });
+
+  // MUST be registered BEFORE /api/v1/sessions/:id!
+  // Bulk session operations with per-session partial-skip safety
+  app.post("/api/v1/sessions/bulk", async (c) => {
+    let rawBody: unknown;
+    try {
+      rawBody = await c.req.json();
+    } catch (parseErr) {
+      return c.json(
+        {
+          error: "VALIDATION_ERROR",
+          message: parseErr instanceof Error ? parseErr.message : "Invalid JSON request body",
+        },
+        400,
+      );
+    }
+
+    try {
+      const parsed = BulkSessionsRequestSchema.parse(rawBody);
+      const safeTag = parsed.tag !== undefined ? redactSecrets(parsed.tag) : undefined;
+      const result = ctx.orchestrator.bulkOperateSessions({
+        sessionIds: parsed.sessionIds,
+        action: parsed.action,
+        ...(safeTag !== undefined ? { tag: safeTag } : {}),
+        ...(parsed.cancelPendingWakeups !== undefined
+          ? { cancelPendingWakeups: parsed.cancelPendingWakeups }
+          : {}),
+      });
+
+      if (result.action === "archive") {
+        for (const sid of result.succeededIds) {
+          ctx.services.browser.reclaimSessionBrowserLeases(sid);
+          if (
+            ctx.services.browser.cleanupSessionTakeoverRuntimeState(sid, {
+              unpauseOnNode: false,
+            })
+          ) {
+            ctx.services.browser.broadcastBrowserTakeoversUpdated("superseded", undefined, {
+              reason: "session_archived",
+              sessionId: sid,
+            });
+          }
+        }
+      }
+
+      if (result.succeededIds.length > 0) {
+        ctx.broadcastUi({
+          scope: "durable",
+          event: {
+            kind: "sessions_bulk_updated",
+            payload: result,
+            createdAt: Date.now(),
+          },
+        });
+      }
+
+      return c.json(result);
+    } catch (err) {
+      if (err instanceof GuardrailError) {
+        return c.json({ error: err.code, message: err.message }, 400);
+      }
+      if ((err instanceof Error && err.name === "ZodError") || err instanceof SyntaxError) {
+        return c.json({ error: "VALIDATION_ERROR", message: err.message }, 400);
+      }
+      throw err;
+    }
   });
 
   // MUST be registered BEFORE /api/v1/sessions/:id!
@@ -422,6 +771,74 @@ export function registerSessionRoutes(app: Hono, ctx: HubContext): void {
       ...(liveSnapshot?.thinkingText ? { liveThinking: liveSnapshot.thinkingText } : {}),
       ...(activeTurnStartedAt !== null ? { activeTurnStartedAt } : {}),
     });
+  });
+
+  app.get("/api/v1/sessions/:id/bookmarks", (c) => {
+    const sessionId = c.req.param("id");
+    const session = ctx.orchestrator.getSession(sessionId);
+    if (!session) {
+      return c.json({ error: "SESSION_NOT_FOUND", message: `Unknown session: ${sessionId}` }, 404);
+    }
+    const bookmarks = ctx.orchestrator
+      .listTurnBookmarks({ sessionId })
+      .map(sanitizeBookmarkForHttp);
+    return c.json({ bookmarks });
+  });
+
+  app.post("/api/v1/sessions/:id/bookmarks", async (c) => {
+    const sessionId = c.req.param("id");
+    let rawBody: unknown;
+    try {
+      rawBody = await c.req.json();
+    } catch (parseErr) {
+      return c.json(
+        {
+          error: "VALIDATION_ERROR",
+          message: parseErr instanceof Error ? parseErr.message : "Invalid JSON request body",
+        },
+        400,
+      );
+    }
+
+    try {
+      const parsed = UpsertTurnBookmarkRequestSchema.parse(rawBody);
+      const safeNote = parsed.note !== undefined ? redactSecrets(parsed.note) : undefined;
+      const bookmark = sanitizeBookmarkForHttp(
+        ctx.orchestrator.upsertTurnBookmark({
+          sessionId,
+          turnIndex: parsed.turnIndex,
+          ...(safeNote !== undefined ? { note: safeNote } : {}),
+        }),
+      );
+      return c.json({ bookmark }, 201);
+    } catch (err) {
+      if (err instanceof GuardrailError) {
+        const status = err.code.endsWith("_NOT_FOUND") ? 404 : 400;
+        return c.json({ error: err.code, message: err.message }, status);
+      }
+      if ((err instanceof Error && err.name === "ZodError") || err instanceof SyntaxError) {
+        return c.json({ error: "VALIDATION_ERROR", message: err.message }, 400);
+      }
+      throw err;
+    }
+  });
+
+  app.delete("/api/v1/sessions/:id/bookmarks/:turnIndex", (c) => {
+    const sessionId = c.req.param("id");
+    const rawTurnIndex = c.req.param("turnIndex");
+    if (!/^\d+$/.test(rawTurnIndex)) {
+      return c.json(
+        { error: "VALIDATION_ERROR", message: `Invalid turnIndex: "${rawTurnIndex}"` },
+        400,
+      );
+    }
+    const turnIndex = Number.parseInt(rawTurnIndex, 10);
+    const session = ctx.orchestrator.getSession(sessionId);
+    if (!session) {
+      return c.json({ error: "SESSION_NOT_FOUND", message: `Unknown session: ${sessionId}` }, 404);
+    }
+    const res = ctx.orchestrator.deleteTurnBookmark({ sessionId, turnIndex });
+    return c.json({ ok: true, deleted: res.deleted });
   });
 
   app.get("/api/v1/sessions/:id/sidechats", (c) => {
@@ -618,6 +1035,7 @@ export function registerSessionRoutes(app: Hono, ctx: HubContext): void {
         headers: {
           "content-type": exported.contentType,
           "content-disposition": `attachment; filename="${exported.filename}"`,
+          "x-content-type-options": "nosniff",
         },
       });
     } catch (err) {
@@ -844,8 +1262,18 @@ export function registerSessionRoutes(app: Hono, ctx: HubContext): void {
         }
       }
 
-      const { canRun: sidechatCanRunPatch, closed: sidechatClosedPatch, ...sessionPatch } =
-        enrichedPatch;
+      const {
+        canRun: sidechatCanRunPatch,
+        closed: sidechatClosedPatch,
+        tags: rawTagsPatch,
+        ...restSessionPatch
+      } = enrichedPatch;
+      const sessionPatch = {
+        ...restSessionPatch,
+        ...(rawTagsPatch !== undefined
+          ? { tags: normalizeSessionTags(rawTagsPatch.map((t) => redactSecrets(t))) }
+          : {}),
+      };
       const hasSidechatFieldPatch =
         sidechatCanRunPatch !== undefined || sidechatClosedPatch !== undefined;
       if (hasSidechatFieldPatch && existing.edgeKind !== "sidechat") {
@@ -1222,6 +1650,356 @@ export function registerSessionRoutes(app: Hono, ctx: HubContext): void {
     }
   });
 
+  // ---------- Session Follow-Up Prompt Queue (Non-Interrupting Multi-Turn Staging) ----------
+
+  app.get("/api/v1/sessions/:id/queue", (c) => {
+    try {
+      const sessionId = c.req.param("id");
+      const queue = ctx.orchestrator.listSessionQueue(sessionId);
+      return c.json({ queue });
+    } catch (err) {
+      if (err instanceof GuardrailError && err.code === "SESSION_NOT_FOUND") {
+        return c.json({ error: err.code, message: err.message }, 404);
+      }
+      throw err;
+    }
+  });
+
+  app.post("/api/v1/sessions/:id/queue", async (c) => {
+    try {
+      const sessionId = c.req.param("id");
+      let rawBody: unknown;
+      try {
+        rawBody = await c.req.json();
+      } catch (parseErr) {
+        return c.json(
+          {
+            error: "INVALID_REQUEST",
+            message: parseErr instanceof Error ? parseErr.message : "Invalid JSON request body",
+          },
+          400,
+        );
+      }
+      const parsed = EnqueueTurnRequestSchema.safeParse(rawBody);
+      if (!parsed.success) {
+        return c.json(
+          {
+            error: "VALIDATION_ERROR",
+            message: parsed.error.issues
+              .map((issue) => `${issue.path.join(".") || "body"}: ${issue.message}`)
+              .join("; "),
+          },
+          400,
+        );
+      }
+      const targetSession = ctx.orchestrator.getSession(sessionId);
+      if (!targetSession) {
+        return c.json({ error: "SESSION_NOT_FOUND", message: `Unknown session: ${sessionId}` }, 404);
+      }
+      const cachedNativeCommands =
+        ctx.services.nativeCapabilities.getSessionSnapshot(targetSession).availableCommands;
+      const blockedSlash = detectBlockedNativeSlashPrompt(
+        parsed.data.userPrompt,
+        cachedNativeCommands,
+      );
+      if (blockedSlash.blocked) {
+        return c.json(
+          {
+            error: "NATIVE_SLASH_BLOCKED",
+            command: blockedSlash.command,
+            message:
+              blockedSlash.message ??
+              `Native slash command "${blockedSlash.command ?? ""}" is blocked by Nous control-plane policy.`,
+          },
+          400,
+        );
+      }
+
+      const reqBaseUrl = ctx.resolveRequestBaseUrl({
+        host: c.req.header("host"),
+        xForwardedProto: c.req.header("x-forwarded-proto"),
+      });
+      const resolvedArtifacts = ctx.services.turnLifecycle.resolveTurnArtifacts(
+        parsed.data.artifacts,
+        reqBaseUrl,
+      );
+
+      const enqueued = ctx.orchestrator.enqueueTurn(sessionId, {
+        userPrompt: parsed.data.userPrompt,
+        artifacts: resolvedArtifacts,
+        cwd: parsed.data.cwd,
+      });
+      ctx.services.outboxAndEvents.broadcastSessionQueueUpdated(sessionId, enqueued.queue);
+
+      let dispatched = false;
+      let receipt: ReturnType<CoreOrchestrator["submitTurn"]> | undefined;
+      let finalQueue = enqueued.queue;
+      if (parsed.data.dispatchIfIdle === true && !enqueued.queue.paused) {
+        const drain = await ctx.services.outboxAndEvents.drainSessionQueueIfIdle(sessionId, {
+          cwd: parsed.data.cwd,
+          callerId: c.req.header("x-caller-id") ?? "http:queue",
+        });
+        dispatched = drain.dispatched;
+        receipt = drain.receipt;
+        if (drain.queue) {
+          finalQueue = drain.queue;
+        }
+      }
+
+      return c.json(
+        {
+          item: enqueued.item,
+          queue: finalQueue,
+          dispatched,
+          ...(receipt ? { receipt } : {}),
+        },
+        201,
+      );
+    } catch (err) {
+      if (err instanceof GuardrailError) {
+        const status = err.code.endsWith("_NOT_FOUND") ? 404 : 400;
+        return c.json({ error: err.code, message: err.message }, status);
+      }
+      if ((err instanceof Error && err.name === "ZodError") || err instanceof SyntaxError) {
+        return c.json({ error: "VALIDATION_ERROR", message: err.message }, 400);
+      }
+      throw err;
+    }
+  });
+
+  app.post("/api/v1/sessions/:id/queue/resume", async (c) => {
+    try {
+      const sessionId = c.req.param("id");
+      const rawBody = await c.req.json().catch(() => ({}));
+      const parsed = ResumeSessionQueueRequestSchema.safeParse(rawBody);
+      if (!parsed.success) {
+        return c.json(
+          {
+            error: "VALIDATION_ERROR",
+            message: parsed.error.issues
+              .map((issue) => `${issue.path.join(".") || "body"}: ${issue.message}`)
+              .join("; "),
+          },
+          400,
+        );
+      }
+      const resumedQueue = ctx.orchestrator.resumeSessionQueue(sessionId);
+      ctx.services.outboxAndEvents.broadcastSessionQueueUpdated(sessionId, resumedQueue);
+
+      const drain = await ctx.services.outboxAndEvents.drainSessionQueueIfIdle(sessionId, {
+        cwd: parsed.data.cwd,
+        callerId: c.req.header("x-caller-id") ?? "http:queue_resume",
+      });
+      const safeReceipt = drain.receipt?.continuityBrief
+        ? { ...drain.receipt, continuityBrief: redactSecrets(drain.receipt.continuityBrief) }
+        : drain.receipt;
+      return c.json({
+        ok: true,
+        dispatched: drain.dispatched,
+        ...(safeReceipt ? { receipt: safeReceipt } : {}),
+        queue: drain.queue ?? resumedQueue,
+      });
+    } catch (err) {
+      if (err instanceof GuardrailError) {
+        const status = err.code.endsWith("_NOT_FOUND") ? 404 : 400;
+        return c.json({ error: err.code, message: err.message }, status);
+      }
+      throw err;
+    }
+  });
+
+  app.patch("/api/v1/sessions/:id/queue/:itemId", async (c) => {
+    try {
+      const sessionId = c.req.param("id");
+      const itemId = c.req.param("itemId");
+      let rawBody: unknown;
+      try {
+        rawBody = await c.req.json();
+      } catch (parseErr) {
+        return c.json(
+          {
+            error: "INVALID_REQUEST",
+            message: parseErr instanceof Error ? parseErr.message : "Invalid JSON request body",
+          },
+          400,
+        );
+      }
+      const parsed = UpdateQueuedTurnRequestSchema.safeParse(rawBody);
+      if (!parsed.success) {
+        return c.json(
+          {
+            error: "VALIDATION_ERROR",
+            message: parsed.error.issues
+              .map((issue) => `${issue.path.join(".") || "body"}: ${issue.message}`)
+              .join("; "),
+          },
+          400,
+        );
+      }
+      if (parsed.data.userPrompt !== undefined) {
+        const targetSession = ctx.orchestrator.getSession(sessionId);
+        if (targetSession) {
+          const cachedNativeCommands =
+            ctx.services.nativeCapabilities.getSessionSnapshot(targetSession).availableCommands;
+          const blockedSlash = detectBlockedNativeSlashPrompt(
+            parsed.data.userPrompt,
+            cachedNativeCommands,
+          );
+          if (blockedSlash.blocked) {
+            return c.json(
+              {
+                error: "NATIVE_SLASH_BLOCKED",
+                command: blockedSlash.command,
+                message:
+                  blockedSlash.message ??
+                  `Native slash command "${blockedSlash.command ?? ""}" is blocked by Nous control-plane policy.`,
+              },
+              400,
+            );
+          }
+        }
+      }
+      const updated = ctx.orchestrator.updateQueuedTurn(sessionId, itemId, parsed.data);
+      ctx.services.outboxAndEvents.broadcastSessionQueueUpdated(sessionId, updated.queue);
+      return c.json({ item: updated.item, queue: updated.queue });
+    } catch (err) {
+      if (err instanceof GuardrailError) {
+        const status = err.code.endsWith("_NOT_FOUND") ? 404 : 400;
+        return c.json({ error: err.code, message: err.message }, status);
+      }
+      throw err;
+    }
+  });
+
+  app.delete("/api/v1/sessions/:id/queue/:itemId", (c) => {
+    try {
+      const sessionId = c.req.param("id");
+      const itemId = c.req.param("itemId");
+      const res = ctx.orchestrator.removeQueuedTurn(sessionId, itemId);
+      ctx.services.outboxAndEvents.broadcastSessionQueueUpdated(sessionId, res.queue);
+      return c.json({ ok: true, removed: res.removed, queue: res.queue });
+    } catch (err) {
+      if (err instanceof GuardrailError) {
+        const status = err.code.endsWith("_NOT_FOUND") ? 404 : 400;
+        return c.json({ error: err.code, message: err.message }, status);
+      }
+      throw err;
+    }
+  });
+
+  app.delete("/api/v1/sessions/:id/queue", (c) => {
+    try {
+      const sessionId = c.req.param("id");
+      const res = ctx.orchestrator.clearSessionQueue(sessionId);
+      ctx.services.outboxAndEvents.broadcastSessionQueueUpdated(sessionId, res.queue);
+      return c.json({ ok: true, clearedCount: res.clearedCount, queue: res.queue });
+    } catch (err) {
+      if (err instanceof GuardrailError) {
+        const status = err.code.endsWith("_NOT_FOUND") ? 404 : 400;
+        return c.json({ error: err.code, message: err.message }, status);
+      }
+      throw err;
+    }
+  });
+
+  app.post("/api/v1/sessions/:id/queue/:itemId/promote-steer", async (c) => {
+    try {
+      const sessionId = c.req.param("id");
+      const itemId = c.req.param("itemId");
+      const active = ctx.orchestrator.getActiveRun(sessionId);
+      if (!active) {
+        return c.json(
+          {
+            error: "SESSION_NOT_RUNNING",
+            delivered: false,
+            mode: "not_running",
+            message: "Session has no active run to steer",
+          },
+          409,
+        );
+      }
+      const promoted = ctx.orchestrator.promoteQueuedTurnToSteer(sessionId, itemId);
+      ctx.services.outboxAndEvents.broadcastSessionQueueUpdated(sessionId, promoted.queue);
+
+      const reqBaseUrl = ctx.resolveRequestBaseUrl({
+        host: c.req.header("host"),
+        xForwardedProto: c.req.header("x-forwarded-proto"),
+      });
+      const resolvedArtifacts = ctx.services.turnLifecycle.resolveTurnArtifacts(
+        promoted.item.artifacts,
+        reqBaseUrl,
+        { skipUnknown: true },
+      );
+      const steerId = `str_${randomUUID().replaceAll("-", "").slice(0, 12)}`;
+      try {
+        const result = await ctx.nodeBridge.callNodeRpc<{ delivered: boolean; mode: string }>(
+          active.nodeId,
+          "session.steer",
+          {
+            sessionId,
+            runId: active.runId,
+            generation: active.generation,
+            steerId,
+            text: promoted.item.userPrompt,
+            ...(resolvedArtifacts.length > 0 ? { artifacts: resolvedArtifacts } : {}),
+          },
+          { priority: "control", timeoutMs: 10_000 },
+        );
+        if (!result.delivered) {
+          const restored = ctx.orchestrator.requeueTurnAtFront(sessionId, promoted.item.id);
+          if (restored) {
+            ctx.services.outboxAndEvents.broadcastSessionQueueUpdated(sessionId, restored);
+          }
+          return c.json(
+            {
+              ok: false,
+              delivered: false,
+              runId: active.runId,
+              steerId,
+              mode: result.mode,
+              queue: restored ?? promoted.queue,
+            },
+            409,
+          );
+        }
+        ctx.orchestrator.recordSteerEvent({
+          sessionId,
+          runId: active.runId,
+          generation: active.generation,
+          steerId,
+          text: promoted.item.userPrompt,
+          mode: result.mode,
+          ...(resolvedArtifacts.length > 0 ? { artifacts: resolvedArtifacts } : {}),
+        });
+        return c.json({
+          ok: true,
+          delivered: true,
+          runId: active.runId,
+          steerId,
+          mode: result.mode,
+          promotedItem: promoted.item,
+          queue: promoted.queue,
+        });
+      } catch (rpcErr) {
+        const restored = ctx.orchestrator.requeueTurnAtFront(sessionId, promoted.item.id);
+        if (restored) {
+          ctx.services.outboxAndEvents.broadcastSessionQueueUpdated(sessionId, restored);
+        }
+        throw rpcErr;
+      }
+    } catch (err) {
+      if (err instanceof GuardrailError) {
+        const status = err.code.endsWith("_NOT_FOUND")
+          ? 404
+          : err.code === "SESSION_BUSY"
+            ? 409
+            : 400;
+        return c.json({ error: err.code, message: err.message }, status);
+      }
+      throw err;
+    }
+  });
+
   app.post("/api/v1/sessions/:id/retry", async (c) => {
     try {
       const sessionId = c.req.param("id");
@@ -1320,6 +2098,10 @@ export function registerSessionRoutes(app: Hono, ctx: HubContext): void {
       .map((t) => t.id);
     let runtimeChanged = cancelledTakeovers.length > 0;
     for (const cancelledId of res.cancelledSessionIds) {
+      ctx.services.outboxAndEvents.pauseSessionQueueOnAbnormalExit(
+        cancelledId,
+        body.reason || "turn_cancelled",
+      );
       ctx.services.browser.reclaimSessionBrowserLeases(cancelledId);
       if (
         ctx.services.browser.cleanupSessionTakeoverRuntimeState(cancelledId, {
@@ -1686,15 +2468,34 @@ export function registerSessionRoutes(app: Hono, ctx: HubContext): void {
       ...(includeSuperseded ? { includeSuperseded: true } : {}),
       excludeSubagentDetails,
     });
+    const isBackwardPagination =
+      (beforeSeq !== undefined && Number.isFinite(beforeSeq)) ||
+      (tail !== undefined && Number.isFinite(tail)) ||
+      (turnsLimit !== undefined && Number.isFinite(turnsLimit));
+    const hasAfterSeq = afterSeq !== undefined && Number.isFinite(afterSeq);
     const earliestSeq = events.length > 0 ? events[0]!.seq : undefined;
-    const hasMore =
-      earliestSeq !== undefined
+    const latestSeq = events.length > 0 ? events[events.length - 1]!.seq : undefined;
+    const hasMore = isBackwardPagination
+      ? earliestSeq !== undefined
         ? ctx.orchestrator.countSessionEventsBefore(sessionId, earliestSeq, {
             includeSuperseded,
             excludeSubagentDetails,
           }) > 0
-        : afterSeq !== undefined && Number.isFinite(afterSeq) && afterSeq > 0
-          ? ctx.orchestrator.countSessionEventsBefore(sessionId, afterSeq + 1, {
+        : false
+      : hasAfterSeq
+        ? events.length > 0
+          ? ctx.orchestrator.countSessionEventsAfter(sessionId, latestSeq!, {
+              includeSuperseded,
+              excludeSubagentDetails,
+            }) > 0
+          : Math.trunc(afterSeq!) > 0
+            ? ctx.orchestrator.countSessionEventsBefore(sessionId, Math.trunc(afterSeq!) + 1, {
+                includeSuperseded,
+                excludeSubagentDetails,
+              }) > 0
+            : false
+        : latestSeq !== undefined
+          ? ctx.orchestrator.countSessionEventsAfter(sessionId, latestSeq, {
               includeSuperseded,
               excludeSubagentDetails,
             }) > 0

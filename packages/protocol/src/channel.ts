@@ -72,3 +72,100 @@ export const OutboundResponseSchema = z.object({
   channelMeta: z.record(z.string(), z.unknown()).optional(),
 });
 export type OutboundResponse = z.infer<typeof OutboundResponseSchema>;
+
+export const ChannelNonOwnerModeSchema = z.enum(["read_only_l0", "ignore"]);
+export type ChannelNonOwnerMode = z.infer<typeof ChannelNonOwnerModeSchema>;
+
+/**
+ * Sanitized channel adapter health/status summary exposed by `/api/v1/channels`.
+ * Strictly contains ZERO credential or secret fields (`configuredAuth` is boolean only).
+ */
+export const ChannelAdapterStatusSummarySchema = z.object({
+  id: z.string().min(1),
+  platform: z.string().min(1),
+  connected: z.boolean(),
+  lastInboundAt: z.number().int().nonnegative().nullable(),
+  lastOutboundAt: z.number().int().nonnegative().nullable(),
+  lastError: z.string().nullable(),
+  bindingCount: z.number().int().nonnegative(),
+  configuredAuth: z.boolean(),
+});
+export type ChannelAdapterStatusSummary = z.infer<typeof ChannelAdapterStatusSummarySchema>;
+
+export const ChannelBindingMetaScalarSchema = z.union([
+  z.string(),
+  z.number(),
+  z.boolean(),
+  z.null(),
+]);
+export type ChannelBindingMetaScalar = z.infer<typeof ChannelBindingMetaScalarSchema>;
+
+/**
+ * Sanitized external conversation -> Nous session binding summary.
+ * `metaSummary` contains only redacted, non-secret scalar fields.
+ */
+export const ChannelBindingSummarySchema = z.object({
+  channelId: z.string().min(1),
+  conversationKey: z.string().min(1),
+  sessionId: z.string().min(1),
+  botId: z.string().min(1).nullable(),
+  updatedAt: z.number().int().nonnegative(),
+  metaSummary: z.record(z.string(), ChannelBindingMetaScalarSchema),
+});
+export type ChannelBindingSummary = z.infer<typeof ChannelBindingSummarySchema>;
+
+export const ChannelConfigStateSchema = z.object({
+  nonOwnerMode: ChannelNonOwnerModeSchema,
+  defaultBotId: z.string().min(1).nullable(),
+});
+export type ChannelConfigState = z.infer<typeof ChannelConfigStateSchema>;
+
+export const ChannelConfigPatchSchema = z
+  .object({
+    nonOwnerMode: ChannelNonOwnerModeSchema.optional(),
+    defaultBotId: z.string().trim().min(1).nullable().optional(),
+  })
+  .refine((v) => v.nonOwnerMode !== undefined || v.defaultBotId !== undefined, {
+    message: "At least one of nonOwnerMode or defaultBotId must be provided",
+  });
+export type ChannelConfigPatch = z.infer<typeof ChannelConfigPatchSchema>;
+
+export const ChannelTestPingRequestSchema = z.object({
+  targetChatId: z.string().trim().min(1).optional(),
+  text: z.string().trim().min(1).max(2000).optional(),
+});
+export type ChannelTestPingRequest = z.infer<typeof ChannelTestPingRequestSchema>;
+
+export const ChannelTestPingResponseSchema = z.object({
+  ok: z.boolean(),
+  channelId: z.string().min(1),
+  externalMessageId: z.string().min(1).optional(),
+  targetChatId: z.string().min(1).optional(),
+  message: z.string().optional(),
+});
+export type ChannelTestPingResponse = z.infer<typeof ChannelTestPingResponseSchema>;
+
+export const ChannelBindingRebindRequestSchema = z.object({
+  conversationKey: z.string().trim().min(1),
+  sessionId: z.string().trim().min(1),
+});
+export type ChannelBindingRebindRequest = z.infer<typeof ChannelBindingRebindRequestSchema>;
+
+export const ChannelListResponseSchema = z.object({
+  channels: z.array(ChannelAdapterStatusSummarySchema),
+  config: ChannelConfigStateSchema,
+  totalBindings: z.number().int().nonnegative(),
+});
+export type ChannelListResponse = z.infer<typeof ChannelListResponseSchema>;
+
+export const ChannelBindingsListResponseSchema = z.object({
+  channelId: z.string().min(1),
+  bindings: z.array(ChannelBindingSummarySchema),
+});
+export type ChannelBindingsListResponse = z.infer<typeof ChannelBindingsListResponseSchema>;
+
+export const SessionChannelBindingsResponseSchema = z.object({
+  sessionId: z.string().min(1),
+  bindings: z.array(ChannelBindingSummarySchema),
+});
+export type SessionChannelBindingsResponse = z.infer<typeof SessionChannelBindingsResponseSchema>;

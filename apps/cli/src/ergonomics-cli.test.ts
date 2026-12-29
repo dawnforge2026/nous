@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { Readable } from "node:stream";
 import { execFileSync } from "node:child_process";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { HubServer } from "@nous/hub";
 import {
   apiJson,
   defaultHubUrl,
@@ -16,10 +17,14 @@ import { initProfile } from "./profiles.js";
 
 describe("@nous/cli P1 ergonomics, profile alignment, session wait, URL encoding & worktree gc", () => {
   const tempDirs: string[] = [];
+  const activeHubs: HubServer[] = [];
 
-  afterEach(() => {
+  afterEach(async () => {
     process.exitCode = undefined;
     vi.restoreAllMocks();
+    for (const hub of activeHubs.splice(0)) {
+      await hub.stop();
+    }
     for (const d of tempDirs.splice(0)) {
       rmSync(d, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
@@ -74,135 +79,164 @@ describe("@nous/cli P1 ergonomics, profile alignment, session wait, URL encoding
     }
   });
 
-  it("supports session send --prompt-file / --prompt - / --wait (exitCode 0 on assistant_final, 1 on error) and URL-encodes session/approval IDs", async () => {
+  it("supports session send --prompt-file / --prompt - / --wait / --stream against a real ephemeral HubServer (kind=assistant_final|error|cancelled & liveText)", async () => {
     const dir = join(tmpdir(), `nous-cli-send-${Date.now()}`);
     mkdirSync(dir, { recursive: true });
     tempDirs.push(dir);
     const promptFile = join(dir, "prompt.txt");
     writeFileSync(promptFile, "Prompt from local file\nwith newline", "utf-8");
 
-    const requests: Array<{ method: string; url: string; body: string }> = [];
-    let pollStep = 0;
-    let terminalType: "assistant_final" | "error" = "assistant_final";
+    const token = "ergonomics-send-token";
+    const hub = new HubServer({
+      host: "127.0.0.1",
+      port: 0,
+      dbPath: ":memory:",
+      apiToken: token,
+      artifactPruneIntervalMs: 0,
+      browserLeaseSweepIntervalMs: 0,
+      lifecycleResumeDelayMs: 0,
+    });
+    activeHubs.push(hub);
+    const info = await hub.start();
 
+    hub.orchestrator.upsertNode({
+      id: "node-wait-1",
+      name: "Wait Test Node",
+      platform: "linux",
+      arch: "x64",
+      publicKey: "pub_wait_1",
+      status: "online",
+      capabilities: {
+        acpProviders: ["codex-acp"],
+        herdrCore: false,
+        agentBrowser: false,
+        osSandbox: "none",
+        cow: "none",
+      },
+    });
+    const bot = hub.orchestrator.createBot({
+      id: "bot-wait-1",
+      name: "Wait Bot",
+      defaultNodeId: "node-wait-1",
+      defaultProvider: "codex-acp",
+      defaultModel: "gpt-5.4",
+      homeDir: dir,
+    });
+    const session = hub.orchestrator.createSession({
+      id: "sess_wait_real",
+      botId: bot.id,
+      nodeId: "node-wait-1",
+      title: "Wait test session",
+    });
+
+    const logs: string[] = [];
+    vi.spyOn(console, "log").mockImplementation((msg?: unknown) => {
+      logs.push(String(msg ?? ""));
+    });
+
+    // 1. --prompt-file + --wait without --cwd succeeds on real Hub `kind: "assistant_final"`
+    const sendPromise1 = buildCli().parseAsync([
+      "node",
+      "nous",
+      "--hub",
+      info.baseUrl,
+      "--token",
+      token,
+      "--json",
+      "session",
+      "send",
+      session.id,
+      "--prompt-file",
+      promptFile,
+      "--wait",
+      "--wait-timeout-sec",
+      "10",
+    ]);
+
+    // Wait briefly for turn to be submitted, then ingest real assistant_final event
+    let activeRun1 = hub.orchestrator.getActiveRun(session.id);
+    for (let i = 0; i < 40 && !activeRun1; i++) {
+      await new Promise((r) => setTimeout(r, 25));
+      activeRun1 = hub.orchestrator.getActiveRun(session.id);
+    }
+    expect(activeRun1).toBeDefined();
+    hub.orchestrator.ingestTurnEvent({
+      sessionId: session.id,
+      runId: activeRun1!.runId,
+      generation: activeRun1!.generation,
+      event: { type: "done", finalText: "All done from real Hub!" },
+    });
+
+    await sendPromise1;
+    const outJson1 = JSON.parse(logs.at(-1)!) as {
+      terminalEvent: { kind: string; payload: { finalText: string } };
+    };
+    expect(outJson1.terminalEvent.kind).toBe("assistant_final");
+    expect(outJson1.terminalEvent.payload.finalText).toBe("All done from real Hub!");
+    expect(process.exitCode).toBeUndefined();
+
+    // 2. --prompt - reads stdin & sets exitCode=1 on real Hub terminal `error` event
+    const fakeStdin = Readable.from(["stdin prompt payload"]);
+    Object.defineProperty(process, "stdin", { value: fakeStdin, configurable: true });
+    const sendPromise2 = buildCli().parseAsync([
+      "node",
+      "nous",
+      "--hub",
+      info.baseUrl,
+      "--token",
+      token,
+      "--json",
+      "session",
+      "send",
+      "--session",
+      session.id,
+      "--prompt",
+      "-",
+      "--wait",
+      "--wait-timeout-sec",
+      "10",
+    ]);
+
+    let activeRun2 = hub.orchestrator.getActiveRun(session.id);
+    for (let i = 0; i < 40 && !activeRun2; i++) {
+      await new Promise((r) => setTimeout(r, 25));
+      activeRun2 = hub.orchestrator.getActiveRun(session.id);
+    }
+    expect(activeRun2).toBeDefined();
+    hub.orchestrator.ingestTurnEvent({
+      sessionId: session.id,
+      runId: activeRun2!.runId,
+      generation: activeRun2!.generation,
+      event: {
+        type: "error",
+        code: "PROVIDER_ERROR",
+        message: "Provider exploded",
+        retryable: false,
+      },
+    });
+    await sendPromise2;
+    expect(process.exitCode).toBe(1);
+    process.exitCode = undefined;
+
+    // 3. URL encoding on switch-model, cancel, and approve
+    const requests: Array<{ method: string; url: string }> = [];
     const server = createServer((req, res) => {
-      let body = "";
-      req.on("data", (c) => {
-        body += String(c);
-      });
+      req.resume();
       req.on("end", () => {
-        const url = req.url ?? "";
-        requests.push({ method: req.method ?? "GET", url, body });
+        requests.push({ method: req.method ?? "GET", url: req.url ?? "" });
         res.setHeader("content-type", "application/json");
-
-        if (url.includes("/turns") && req.method === "POST") {
-          pollStep = 0;
-          res.end(JSON.stringify({ accepted: true, sessionId: "sess_wait", runId: "run_w1" }));
-          return;
-        }
-        if (url.includes("/events?tail=1")) {
-          res.end(JSON.stringify({ events: [{ seq: 10, type: "user_message" }] }));
-          return;
-        }
-        if (url.includes("/events?afterSeq=")) {
-          pollStep += 1;
-          if (pollStep === 1) {
-            res.end(
-              JSON.stringify({
-                events: [{ seq: 11, runId: "run_w1", type: "text_delta", payload: { text: "partial " } }],
-              }),
-            );
-            return;
-          }
-          res.end(
-            JSON.stringify({
-              events: [
-                {
-                  seq: 12,
-                  runId: "run_w1",
-                  type: terminalType,
-                  payload:
-                    terminalType === "assistant_final"
-                      ? { finalText: "All done!" }
-                      : { error: "Provider exploded" },
-                },
-              ],
-            }),
-          );
-          return;
-        }
         res.end(JSON.stringify({ ok: true }));
       });
     });
-
     await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
     const port = (server.address() as { port: number }).port;
-    const hubUrl = `http://127.0.0.1:${port}`;
-
+    const mockUrl = `http://127.0.0.1:${port}`;
     try {
-      const logs: string[] = [];
-      vi.spyOn(console, "log").mockImplementation((msg?: unknown) => {
-        logs.push(String(msg ?? ""));
-      });
-
-      // 1. --prompt-file + --wait succeeds with exitCode unset/0
-      terminalType = "assistant_final";
       await buildCli().parseAsync([
         "node",
         "nous",
         "--hub",
-        hubUrl,
-        "--json",
-        "session",
-        "send",
-        "--session",
-        "sess_wait",
-        "--cwd",
-        dir,
-        "--prompt-file",
-        promptFile,
-        "--wait",
-        "--wait-timeout-sec",
-        "10",
-      ]);
-      const turnPost = requests.find((r) => r.url === "/api/v1/sessions/sess_wait/turns");
-      expect(JSON.parse(turnPost!.body).userPrompt).toBe("Prompt from local file\nwith newline");
-      const outJson = JSON.parse(logs.at(-1)!) as { terminalEvent: { type: string } };
-      expect(outJson.terminalEvent.type).toBe("assistant_final");
-      expect(process.exitCode).toBeUndefined();
-
-      // 2. --prompt - reads stdin & sets exitCode=1 on terminal error event
-      terminalType = "error";
-      const fakeStdin = Readable.from(["stdin prompt payload"]);
-      Object.defineProperty(process, "stdin", { value: fakeStdin, configurable: true });
-      await buildCli().parseAsync([
-        "node",
-        "nous",
-        "--hub",
-        hubUrl,
-        "--json",
-        "session",
-        "send",
-        "--session",
-        "sess_wait",
-        "--cwd",
-        dir,
-        "--prompt",
-        "-",
-        "--wait",
-        "--wait-timeout-sec",
-        "10",
-      ]);
-      expect(process.exitCode).toBe(1);
-      process.exitCode = undefined;
-
-      // 3. URL encoding on switch-model, cancel, and approve
-      requests.length = 0;
-      await buildCli().parseAsync([
-        "node",
-        "nous",
-        "--hub",
-        hubUrl,
+        mockUrl,
         "--json",
         "session",
         "switch-model",
@@ -215,7 +249,7 @@ describe("@nous/cli P1 ergonomics, profile alignment, session wait, URL encoding
         "node",
         "nous",
         "--hub",
-        hubUrl,
+        mockUrl,
         "--json",
         "session",
         "cancel",
@@ -226,7 +260,7 @@ describe("@nous/cli P1 ergonomics, profile alignment, session wait, URL encoding
         "node",
         "nous",
         "--hub",
-        hubUrl,
+        mockUrl,
         "--json",
         "approve",
         "--approval",

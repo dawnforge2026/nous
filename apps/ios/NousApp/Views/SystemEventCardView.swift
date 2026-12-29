@@ -770,12 +770,13 @@ struct ExternalDelegationCardBody: View {
 
     private var headerTitle: String {
         if env.mode == .batch {
-            let keyLabel = env.batchKey.map { "「\($0)」" } ?? ""
+            let enKeyLabel = env.batchKey.map { " \"\($0)\"" } ?? ""
+            let zhKeyLabel = env.batchKey.map { "「\($0)」" } ?? ""
             let done = env.completedCount ?? 0
             let total = env.totalCount ?? env.batchItems.count
             return L10n.t(
-                "External Batch \(keyLabel) · \(done)/\(total) done",
-                "批量外部委派\(keyLabel) · \(done)/\(total) 完成"
+                "External Batch\(enKeyLabel) · \(done)/\(total) done",
+                "批量外部委派\(zhKeyLabel) · \(done)/\(total) 完成"
             )
         }
         let bot = env.targetBot ?? L10n.t("Remote Bot", "远端 Bot")
