@@ -192,6 +192,11 @@ export interface NodeWsBridgeCallbacks {
   onPtyOutput: (nodeId: string, name: string, data: string) => void;
   onPtyExit: (nodeId: string, name: string, exitCode: number | null) => void;
   wakeAffectedBatchParents: (affected: AffectedBatchParent[] | undefined) => void;
+  getLivePartialTextForReconcile?: (params: {
+    sessionId: string;
+    runId: string;
+    generation: number;
+  }) => string | null | undefined;
   onNodeReconciledRuns?: (nodeId: string, retiredRuns: RetiredRunSummary[]) => void;
 }
 
@@ -698,6 +703,9 @@ export class NodeWsBridge implements NodeTransportBridge {
         const reconcile = this.opts.orchestrator.reconcileNodeRuns(
           reg.data.nodeId,
           reg.data.activeRuns,
+          this.opts.callbacks.getLivePartialTextForReconcile
+            ? { getPartialText: this.opts.callbacks.getLivePartialTextForReconcile }
+            : undefined,
         );
 
         // Reconcile any unresolved L2 approval requests still blocking active runs on this node.

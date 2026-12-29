@@ -368,6 +368,21 @@ export const PersistedEventEnvelopeSchema = z.object({
 export type PersistedEventEnvelope = z.infer<typeof PersistedEventEnvelopeSchema>;
 
 /**
+ * Durable `job_state` event payload persisted in SQLite `session_events` when a turn/job
+ * transitions via Hub-side lifecycle orchestration (cancel, reconnect reconcile `interrupted_unknown`,
+ * checkpoint unlock, etc.).
+ */
+export const JobStateEventPayloadSchema = z.object({
+  runId: z.string().min(1).optional(),
+  state: z.string().min(1),
+  reason: z.string().optional(),
+  message: z.string().optional(),
+  /** Optional bounded assistant prose already streamed before the run was interrupted. */
+  partialText: z.string().max(MAX_ERROR_PARTIAL_TEXT_CHARS).optional(),
+});
+export type JobStateEventPayload = z.infer<typeof JobStateEventPayloadSchema>;
+
+/**
  * Durable read-only session timeline notice event kind emitted when a pending one-shot wakeup
  * bound to a target session is cancelled by another session or an external operator/REST call.
  * Never enqueues a turn, never increments `turn_count`, and never mutates session running status.

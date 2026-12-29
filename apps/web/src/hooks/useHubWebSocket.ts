@@ -113,7 +113,16 @@ export function extractHydratableDurableEvent(raw: unknown): DurableEventRecord 
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const e = raw as Record<string, unknown>;
   const kind = typeof e.kind === "string" ? e.kind : "";
-  if (!HYDRATABLE_TERMINAL_DURABLE_KINDS.has(kind)) return null;
+  const payload =
+    e.payload && typeof e.payload === "object" && !Array.isArray(e.payload)
+      ? (e.payload as Record<string, unknown>)
+      : {};
+  const isHydratableJobState =
+    kind === "job_state" &&
+    (payload.state === "interrupted_unknown" ||
+      payload.state === "failed" ||
+      payload.state === "cancelled");
+  if (!HYDRATABLE_TERMINAL_DURABLE_KINDS.has(kind) && !isHydratableJobState) return null;
   const seq = e.seq;
   const eventId = e.eventId;
   const sessionId = e.sessionId;
@@ -136,10 +145,6 @@ export function extractHydratableDurableEvent(raw: unknown): DurableEventRecord 
     typeof e.generation === "number" && Number.isFinite(e.generation) && e.generation > 0
       ? e.generation
       : 1;
-  const payload =
-    e.payload && typeof e.payload === "object" && !Array.isArray(e.payload)
-      ? (e.payload as Record<string, unknown>)
-      : {};
   const createdAt =
     typeof e.createdAt === "number" && Number.isFinite(e.createdAt) && e.createdAt > 0
       ? e.createdAt
@@ -1145,14 +1150,14 @@ export function useHubWebSocket({
               (kind === "usage" ||
                 kind === "turn_done" ||
                 kind === "assistant_final" ||
-                kind === "error" ||
+                isTerminalError ||
                 isTerminalCancel ||
                 kind === "session_deleted" ||
                 kind === "session_rolled_over")
             ) {
               clearSessionLiveStepUsage(sid);
             }
-            if (sid && (kind === "assistant_final" || kind === "error" || isTerminalCancel)) {
+            if (sid && (kind === "assistant_final" || isTerminalError || isTerminalCancel)) {
               deltaBatcher.flushNow();
               streamRateTrackerRef.current.clearSession(sid);
               liveStreamStore.clearSessionLiveBuffers(sid);

@@ -2999,6 +2999,7 @@ public final class MultiHubStore: SyncEngineDelegate {
         if event.kind == "assistant_final"
             || event.kind == "error"
             || event.kind == "cancelled"
+            || event.isInterruptedUnknownJobState
             || event.kind == "session_rolled_over"
             || event.kind == "rollback" {
             compactingSessionIds.remove(event.sessionId)
@@ -3017,7 +3018,11 @@ public final class MultiHubStore: SyncEngineDelegate {
         }
 
         guard event.sessionId == selectedSessionId else { return }
-        if event.kind == "assistant_final" || event.kind == "error" || event.kind == "cancelled" || event.kind == "rollback" {
+        if event.kind == "assistant_final"
+            || event.kind == "error"
+            || event.kind == "cancelled"
+            || event.isInterruptedUnknownJobState
+            || event.kind == "rollback" {
             streamingText = ""
             streamingThinking = ""
             activeTurnStartedAtMs = nil

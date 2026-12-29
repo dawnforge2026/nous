@@ -1193,12 +1193,19 @@ public struct SessionEvent: Codable, Sendable, Equatable, Identifiable {
         self.createdAt = createdAt
     }
 
+    public var isInterruptedUnknownJobState: Bool {
+        kind == "job_state" && payload["state"]?.stringValue?.lowercased() == "interrupted_unknown"
+    }
+
     public var textContent: String? {
         if let s = payload["finalText"]?.stringValue { return s }
         if let s = payload["text"]?.stringValue { return s }
         if let s = payload["userPrompt"]?.stringValue { return s }
         if let s = payload["message"]?.stringValue { return s }
         if let s = payload["summary"]?.stringValue { return s }
+        if isInterruptedUnknownJobState {
+            return "Node reconnected without active run; retired without blind replay"
+        }
         return nil
     }
 
@@ -1234,6 +1241,8 @@ public struct SessionEvent: Codable, Sendable, Equatable, Identifiable {
              "decision_requested", "decision_answered", "browser_takeover_req",
              "provider_failover", "model_switch", "session_rolled_over":
             return true
+        case "job_state":
+            return isInterruptedUnknownJobState
         default:
             return false
         }

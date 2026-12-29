@@ -267,6 +267,7 @@ import {
   type PendingBrowserTakeoverFilter,
   type PendingChildReport,
   type PendingSteerRecoveryRecord,
+  type ReconcileNodeRunsOptions,
   type ReconcileSummary,
   type ReconcileTerminalStatusOptions,
   type ReconcileTerminalStatusResult,
@@ -745,8 +746,12 @@ export class CoreOrchestrator {
     return this.nodes.expireStaleOnlineNodes(timeoutMs, now, isActiveLive);
   }
 
-  public reconcileNodeRuns(nodeId: string, activeRuns: ActiveRunReport[]): ReconcileSummary {
-    return this.nodes.reconcileNodeRuns(nodeId, activeRuns);
+  public reconcileNodeRuns(
+    nodeId: string,
+    activeRuns: ActiveRunReport[],
+    options?: ReconcileNodeRunsOptions,
+  ): ReconcileSummary {
+    return this.nodes.reconcileNodeRuns(nodeId, activeRuns, options);
   }
 
   public createBot(params: {
