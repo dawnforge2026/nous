@@ -1633,7 +1633,7 @@ export function TokenFinOpsSankey({
               color: "var(--text-muted)",
             }}
           >
-            <Globe size={11} color="#b45309" style={{ flexShrink: 0 }} />
+            <Globe size={11} color="var(--status-warn)" style={{ flexShrink: 0 }} />
             <span>
               {`另有 ${unsyncedCount} 项跨 Hub 委派暂未同步远端 Token，以上占比仅统计已同步节点`}
             </span>
@@ -1885,8 +1885,8 @@ export function TokenFinOpsSankey({
                             gap: 3,
                             padding: "0 5px",
                             borderRadius: 999,
-                            border: "1px dashed color-mix(in srgb, #d97706 60%, var(--border-strong))",
-                            color: "#b45309",
+                            border: "1px dashed color-mix(in srgb, var(--status-warn) 60%, var(--border-strong))",
+                            color: "var(--status-warn)",
                             fontSize: 10,
                             fontWeight: 600,
                           }}
@@ -2351,7 +2351,7 @@ export function TokenFinOpsSankey({
               color: "var(--text-secondary)",
             }}
           >
-            <Globe size={11} color="#b45309" style={{ flexShrink: 0 }} />
+            <Globe size={11} color="var(--status-warn)" style={{ flexShrink: 0 }} />
             <span>
               {`注：另有 ${unsyncedCount} 项跨 Hub 委派暂未同步远端 Token，当前占比仅反映已同步节点`}
             </span>

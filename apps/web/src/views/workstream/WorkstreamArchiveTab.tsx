@@ -824,7 +824,7 @@ export const WorkstreamArchiveTab = memo(function WorkstreamArchiveTab({
                     gap: 7,
                     fontSize: 12.5,
                     cursor: "pointer",
-                    color: "#0284c7",
+                    color: "var(--accent-info)",
                   }}
                 >
                   <input

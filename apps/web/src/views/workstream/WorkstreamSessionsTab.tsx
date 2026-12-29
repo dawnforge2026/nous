@@ -863,29 +863,34 @@ export const WorkstreamSessionsTab = memo(function WorkstreamSessionsTab({
             return (
               <div
                 key={task.chain.rootId}
-                role="button"
-                tabIndex={0}
-                onClick={() => onOpenSession(sess.id)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter" || e.key === " ") {
-                    e.preventDefault();
-                    onOpenSession(sess.id);
-                  }
-                }}
                 style={{
                   border: `1px solid ${task.pendingApprovals.length > 0 ? "var(--status-warn)" : "var(--border-hairline)"}`,
                   borderRadius: "var(--radius-md, 10px)",
                   padding: "11px 14px",
                   background: "var(--bg-surface)",
                   opacity: sess.archived || statusInfo.isTerminal ? 0.72 : 1,
-                  cursor: "pointer",
                   display: "flex",
                   alignItems: "center",
                   justifyContent: "space-between",
                   gap: 10,
                 }}
               >
-                <div style={{ minWidth: 0, flex: 1 }}>
+                <button
+                  type="button"
+                  onClick={() => onOpenSession(sess.id)}
+                  style={{
+                    border: "none",
+                    background: "transparent",
+                    padding: 0,
+                    margin: 0,
+                    minWidth: 0,
+                    flex: 1,
+                    cursor: "pointer",
+                    textAlign: "left",
+                    color: "inherit",
+                    fontFamily: "inherit",
+                  }}
+                >
                   <div style={{ display: "flex", alignItems: "center", gap: 7, flexWrap: "wrap" }}>
                     <span className={`status-dot ${statusInfo.dotClass}`} />
                     <strong
@@ -931,17 +936,6 @@ export const WorkstreamSessionsTab = memo(function WorkstreamSessionsTab({
                       </span>
                     )}
                     <span className={`ui-badge ${statusInfo.badgeClass}`}>{statusInfo.label}</span>
-                    {task.pendingApprovals.length > 0 && (
-                      <button
-                        type="button"
-                        className="ui-badge ui-badge-warn"
-                        style={{ border: "none", cursor: "pointer", fontVariantNumeric: "tabular-nums" }}
-                        onClick={(e) => handleJumpApproval(task, e)}
-                      >
-                        <ShieldAlert size={10} />
-                        <span>待你审批 ({task.pendingApprovals.length})</span>
-                      </button>
-                    )}
                     {sess.archived && <span className="ui-badge">已归档</span>}
                   </div>
                   <div style={{ fontSize: 11.5, color: "var(--text-muted)", marginTop: 4 }}>
@@ -949,7 +943,18 @@ export const WorkstreamSessionsTab = memo(function WorkstreamSessionsTab({
                     {formatCompactNumber(task.totalTokens)} tokens ·{" "}
                     <span className="mono">{sess.model}</span> · {formatRelativeTime(sess.updatedAt)}
                   </div>
-                </div>
+                </button>
+                {task.pendingApprovals.length > 0 && (
+                  <button
+                    type="button"
+                    className="ui-badge ui-badge-warn"
+                    style={{ border: "none", cursor: "pointer", fontVariantNumeric: "tabular-nums", flexShrink: 0 }}
+                    onClick={(e) => handleJumpApproval(task, e)}
+                  >
+                    <ShieldAlert size={10} />
+                    <span>待你审批 ({task.pendingApprovals.length})</span>
+                  </button>
+                )}
               </div>
             );
           })}

@@ -33,7 +33,7 @@ import {
   setCachedSessionEvents,
   type SessionScrollSnapshot,
 } from "../../lib/conversation-session-cache.js";
-import { useSessionLiveStream } from "../../lib/live-stream-store.js";
+import { useSessionStreamMeta } from "../../lib/live-stream-store.js";
 import type { LiveStreamRateSnapshot } from "../../lib/stream-rate.js";
 import { toggleTurnBookmark, useSessionBookmarks } from "../../lib/turn-bookmarks.js";
 import type { RolloverChainInfo } from "./ConversationHeader.js";
@@ -524,21 +524,25 @@ export function useConversationStream({
   const activeStreamSessionIdRef = useRef<string>(session.id);
   const streamLaneIdRef = useRef<string>(session.logicalLaneId?.trim() || session.id);
 
-  // Scoped per-session external store subscription (0 re-renders for unrelated sessions or AppShell)
+  // Low-frequency per-session meta subscription: stays at 0 re-renders during 60fps
+  // `text_delta` / `thinking_delta` / `streamRate` ticks; leaf `<ActiveLiveTurnSlot>` owns 60Hz rendering.
   const hasExplicitLiveProps =
-    liveTextProp !== undefined &&
-    liveThinkingProp !== undefined &&
+    liveTextProp !== undefined ||
+    liveThinkingProp !== undefined ||
+    liveStreamRateProp !== undefined;
+  const hasExplicitMetaProps =
+    hasExplicitLiveProps &&
     liveStepUsageProp !== undefined &&
-    liveStreamRateProp !== undefined &&
     liveDurableEventsProp !== undefined;
-  const storeLive = useSessionLiveStream(hasExplicitLiveProps ? null : activeStreamSessionId);
-  const liveText = liveTextProp !== undefined ? liveTextProp : storeLive.liveText;
-  const liveThinking = liveThinkingProp !== undefined ? liveThinkingProp : storeLive.liveThinking;
+  const storeMeta = useSessionStreamMeta(hasExplicitMetaProps ? null : activeStreamSessionId);
+  const useLiveStoreForStream = !hasExplicitLiveProps;
+  const liveText = liveTextProp ?? "";
+  const liveThinking = liveThinkingProp ?? "";
+  const hasStoreLiveContent = useLiveStoreForStream ? storeMeta.hasLiveContent : false;
   const liveDurableEvents =
-    liveDurableEventsProp !== undefined ? liveDurableEventsProp : storeLive.liveDurableEvents;
-  const liveStepUsage = liveStepUsageProp !== undefined ? liveStepUsageProp : storeLive.liveStepUsage;
-  const liveStreamRate =
-    liveStreamRateProp !== undefined ? liveStreamRateProp : storeLive.liveStreamRate;
+    liveDurableEventsProp !== undefined ? liveDurableEventsProp : storeMeta.liveDurableEvents;
+  const liveStepUsage = liveStepUsageProp !== undefined ? liveStepUsageProp : storeMeta.liveStepUsage;
+  const liveStreamRate = liveStreamRateProp ?? null;
   const [rolloverChain, setRolloverChain] = useState<RolloverChainResponse | null>(null);
   const rolloverChainRef = useRef<RolloverChainResponse | null>(null);
   rolloverChainRef.current = rolloverChain;
@@ -1040,7 +1044,7 @@ export function useConversationStream({
   const eventsFetchAbortRef = useRef<AbortController | null>(null);
   const lastFetchedTargetRef = useRef<{ hubUrl: string; sessionId: string } | null>(null);
   const lastSeenEventTickRef = useRef<number>(eventTick);
-  const lastSeenSessionDurableTickRef = useRef<number>(storeLive.durableEventTick);
+  const lastSeenSessionDurableTickRef = useRef<number>(storeMeta.durableEventTick);
   const lastSeenReconnectTickRef = useRef<number | undefined>(reconnectTick);
 
   useEffect(() => {
@@ -1059,12 +1063,12 @@ export function useConversationStream({
       prevTarget.sessionId !== activeStreamSessionId;
     const eventTickChanged = lastSeenEventTickRef.current !== eventTick;
     const sessionEventTickChanged =
-      !targetChanged && lastSeenSessionDurableTickRef.current !== storeLive.durableEventTick;
+      !targetChanged && lastSeenSessionDurableTickRef.current !== storeMeta.durableEventTick;
     const reconnectTickChanged =
       reconnectTick !== undefined && lastSeenReconnectTickRef.current !== reconnectTick;
 
     lastSeenEventTickRef.current = eventTick;
-    lastSeenSessionDurableTickRef.current = storeLive.durableEventTick;
+    lastSeenSessionDurableTickRef.current = storeMeta.durableEventTick;
     lastSeenReconnectTickRef.current = reconnectTick;
 
     if (
@@ -1166,7 +1170,7 @@ export function useConversationStream({
           setLoadingEvents(false);
         }
       });
-  }, [hubUrl, activeStreamSessionId, eventTick, storeLive.durableEventTick, lastEventSessionId, reconnectTick]);
+  }, [hubUrl, activeStreamSessionId, eventTick, storeMeta.durableEventTick, lastEventSessionId, reconnectTick]);
 
   // Upward lazy-loading of the next contiguous prior generation (Gen#K) with exact scroll preservation (§4.2 #1)
   const handleLoadPriorGeneration = useCallback(
@@ -1428,6 +1432,7 @@ export function useConversationStream({
       !optimisticMsg &&
       !liveText &&
       !liveThinking &&
+      !hasStoreLiveContent &&
       (activeStreamSessionId !== session.id ||
         session.turnCount <= 0 ||
         lastTurn.turnIndex >= session.turnCount),
@@ -1435,7 +1440,7 @@ export function useConversationStream({
   const isSessionRunningRaw =
     isSessionTurnActive(session.status) ||
     (activeStreamSessionId !== session.id &&
-      Boolean(optimisticMsg || liveText || liveThinking || replayedLiveThinking));
+      Boolean(optimisticMsg || liveText || liveThinking || hasStoreLiveContent || replayedLiveThinking));
   const isRunning = isSessionRunningRaw && !isTurnAlreadySettledAtCurrentCount;
   isRunningRef.current = isRunning;
 
@@ -1552,7 +1557,9 @@ export function useConversationStream({
     return () => window.clearTimeout(timer);
   }, [retainedLive, isRunning, liveText, rawLiveThinking]);
 
-  const hasLiveStream = Boolean(effectiveLiveThinking || effectiveLiveText || isRunning);
+  const hasLiveStream = Boolean(
+    hasStoreLiveContent || effectiveLiveThinking || effectiveLiveText || isRunning,
+  );
   const liveAttachesToLastTurn = Boolean(
     hasLiveStream &&
       !optimisticMsg &&
@@ -1563,8 +1570,7 @@ export function useConversationStream({
       !lastTurn.cancelled,
   );
 
-  // Single live running stopwatch anchored to the persisted turn start timestamp
-  // (survives tab/session switches and browser refresh without resetting to 0s).
+  // Single live running stopwatch anchor timestamp (250ms timer lives strictly inside `<ActiveLiveStopwatch>` leaf!)
   const anchoredTurnStartMs = useMemo(
     () =>
       resolveRunningTurnStartMs({
@@ -1588,20 +1594,28 @@ export function useConversationStream({
   );
 
   useEffect(() => {
-    if (!isRunning || anchoredTurnStartMs === null) {
-      runningStartRef.current = null;
-      setRunningElapsedMs(0);
+    runningStartRef.current = isRunning ? anchoredTurnStartMs : null;
+  }, [isRunning, anchoredTurnStartMs]);
+
+  // Ref-only bottom-follow callback invoked by `<ActiveLiveTurnSlot>` leaf on 60fps frames (0 parent re-renders)
+  const notifyLiveStreamFrame = useCallback(() => {
+    if (
+      !shouldAutoFollowScroll({
+        isRunning: isRunningRef.current,
+        hasLiveText: true,
+        hasLiveThinking: false,
+        hasOptimisticMsg: hasOptimisticMsgRef.current,
+        userAtBottom: userAtBottomRef.current,
+        userLockedReading: userLockedReadingRef.current,
+      })
+    ) {
       return;
     }
-    runningStartRef.current = anchoredTurnStartMs;
-    setRunningElapsedMs(Math.max(0, Date.now() - anchoredTurnStartMs));
-    const timer = window.setInterval(() => {
-      if (runningStartRef.current !== null) {
-        setRunningElapsedMs(Math.max(0, Date.now() - runningStartRef.current));
-      }
-    }, 250);
-    return () => window.clearInterval(timer);
-  }, [isRunning, anchoredTurnStartMs]);
+    const el = scrollContainerRef.current;
+    if (!el) return;
+    programmaticScrollGuardUntilRef.current = Date.now() + PROGRAMMATIC_SCROLL_GUARD_MS;
+    el.scrollTop = el.scrollHeight;
+  }, []);
   const latestFinalTurnIndex = useMemo(() => {
     for (let i = turns.length - 1; i >= 0; i--) {
       if (turns[i]!.assistantFinal) return turns[i]!.turnIndex;
@@ -2206,6 +2220,10 @@ export function useConversationStream({
     optimisticMsg,
     setOptimisticMsg,
     runningElapsedMs,
+    anchoredTurnStartMs,
+    replayedLiveThinking,
+    useLiveStoreForStream,
+    notifyLiveStreamFrame,
     effectiveLiveText,
     effectiveLiveThinking,
     effectiveLiveStreamRate: liveStreamRate,

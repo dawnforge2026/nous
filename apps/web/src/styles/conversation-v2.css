@@ -140,30 +140,23 @@
   min-width: 84px;
 }
 
-/* Hover toolbar for Markdown table Copy Markdown / Copy CSV */
+/* Dedicated slim top bar above Markdown tables (matches .nous-codeblock-header, never overlaps <th>) */
 .nous-table-toolbar {
-  position: absolute;
-  top: 6px;
-  right: 6px;
-  z-index: 4;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 8px 4px 11px;
+  border-bottom: 1px solid var(--border-hairline);
+  background: var(--bg-subtle);
+  font-size: var(--font-size-xs);
+  color: var(--text-muted);
+}
+
+.nous-table-toolbar-actions {
   display: inline-flex;
   align-items: center;
   gap: 2px;
-  padding: 2px;
-  border-radius: 7px;
-  border: 1px solid var(--border-hairline);
-  background: color-mix(in srgb, var(--bg-surface) 92%, transparent);
-  backdrop-filter: blur(6px);
-  box-shadow: var(--shadow-xs);
-  opacity: 0;
-  pointer-events: none;
-  transition: opacity 150ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1));
-}
-
-.nous-markdown .md-table-wrap:hover .nous-table-toolbar,
-.nous-markdown .md-table-wrap:focus-within .nous-table-toolbar {
-  opacity: 1;
-  pointer-events: auto;
 }
 
 @media (hover: none), (pointer: coarse) {

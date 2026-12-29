@@ -2165,13 +2165,7 @@ export function MemoryCardsPanel({
               </div>
 
               {/* Optional TTL Days & Commit Message */}
-              <div
-                style={{
-                  display: "grid",
-                  gridTemplateColumns: "minmax(130px, 180px) minmax(180px, 1fr)",
-                  gap: 10,
-                }}
-              >
+              <div className="nous-form-grid-2">
                 <div>
                   <label htmlFor="memory-ttl-input" style={{ display: "block", fontSize: 12, fontWeight: 600, marginBottom: 4 }}>
                     有效期 TTL (天，留空为长期)
