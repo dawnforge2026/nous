@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import * as Dialog from "@radix-ui/react-dialog";
 import { toast } from "sonner";
 import {
@@ -21,12 +21,14 @@ import {
   Sparkles,
   Trash2,
   Webhook,
+  Workflow,
   X,
 } from "lucide-react";
 import {
   createHubHook,
   deleteHubHook,
   dryRunHubHooks,
+  fetchRecipes,
   updateHubHook,
   type GuardHookDecision,
   type HookDryRunEffectiveDecision,
@@ -37,11 +39,12 @@ import {
   type HubHookRecord,
   type HubHookRunRecord,
   type HubHookUpdateInput,
+  type WorkflowRecipeRecord,
 } from "../lib/api.js";
 import { useConfirm } from "./ConfirmDialog.js";
 
 export type HookAuditFilterCategory = "all" | "blocked" | "error" | "allow";
-export type HookFormMode = "declarative_guard" | "webhook_observer";
+export type HookFormMode = "declarative_guard" | "webhook_observer" | "run_recipe_observer";
 export type GuardFormAction = "deny" | "require_l2" | "allow";
 
 export const GUARD_HOOK_EVENTS: readonly HubHookEventName[] = [
@@ -56,6 +59,8 @@ export const OBSERVER_HOOK_EVENTS: readonly HubHookEventName[] = [
   "session_closed",
   "approval_requested",
   "approval_decided",
+  "anomaly_detected",
+  "budget_threshold_reached",
 ];
 
 export const ALL_HOOK_EVENTS: readonly HubHookEventName[] = [
@@ -67,6 +72,8 @@ export const ALL_HOOK_EVENTS: readonly HubHookEventName[] = [
   "session_closed",
   "approval_requested",
   "approval_decided",
+  "anomaly_detected",
+  "budget_threshold_reached",
 ];
 
 export interface HookStarterPreset {
@@ -383,6 +390,9 @@ export function LifecycleHooksStudio({
   const [formReason, setFormReason] = useState("");
   const [formWebhookUrl, setFormWebhookUrl] = useState("");
   const [formWebhookHeaders, setFormWebhookHeaders] = useState("");
+  const [formRecipeSlug, setFormRecipeSlug] = useState("");
+  const [formRecipeCooldownMs, setFormRecipeCooldownMs] = useState("60000");
+  const [availableRecipes, setAvailableRecipes] = useState<WorkflowRecipeRecord[]>([]);
   const [formTimeoutMs, setFormTimeoutMs] = useState("2000");
   const [formPriority, setFormPriority] = useState("0");
   const [formFailPolicy, setFormFailPolicy] = useState<"fail_closed" | "fail_open">("fail_closed");
@@ -433,6 +443,24 @@ export function LifecycleHooksStudio({
     [runs, hooksById, auditFilter, auditSearch],
   );
 
+  useEffect(() => {
+    if (!modalOpen || !hubUrl) return;
+    let cancelled = false;
+    void fetchRecipes(hubUrl)
+      .then((res) => {
+        if (cancelled) return;
+        const list = res.recipes ?? [];
+        setAvailableRecipes(list);
+        setFormRecipeSlug((prev) => prev || list[0]?.slug || "");
+      })
+      .catch(() => {
+        // Recipes endpoint optional in isolated unit tests
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [modalOpen, hubUrl]);
+
   function resetCreateForm() {
     setEditingHook(null);
     setFormMode("declarative_guard");
@@ -446,6 +474,8 @@ export function LifecycleHooksStudio({
     setFormReason("");
     setFormWebhookUrl("");
     setFormWebhookHeaders("");
+    setFormRecipeSlug(availableRecipes[0]?.slug ?? "");
+    setFormRecipeCooldownMs("60000");
     setFormTimeoutMs("2000");
     setFormPriority("0");
     setFormFailPolicy("fail_closed");
@@ -460,9 +490,11 @@ export function LifecycleHooksStudio({
   function openEditModal(hook: HubHookRecord) {
     setEditingHook(hook);
     const mode: HookFormMode =
-      hook.kind === "observer" || hook.handlerType === "webhook"
-        ? "webhook_observer"
-        : "declarative_guard";
+      hook.handlerType === "run_recipe"
+        ? "run_recipe_observer"
+        : hook.kind === "observer" || hook.handlerType === "webhook"
+          ? "webhook_observer"
+          : "declarative_guard";
     setFormMode(mode);
     setFormId(hook.id);
     setFormName(hook.name ?? "");
@@ -474,6 +506,8 @@ export function LifecycleHooksStudio({
     setFormReason(hook.reason ?? "");
     setFormWebhookUrl(hook.webhookUrl ?? "");
     setFormWebhookHeaders(formatWebhookHeadersForInput(hook.webhookHeaders));
+    setFormRecipeSlug(hook.recipeConfig?.recipeSlug ?? availableRecipes[0]?.slug ?? "");
+    setFormRecipeCooldownMs(String(hook.recipeConfig?.cooldownMs ?? 60_000));
     setFormTimeoutMs(String(hook.timeoutMs ?? 2000));
     setFormPriority(String(hook.priority ?? 0));
     setFormFailPolicy(hook.failPolicy ?? "fail_closed");
@@ -505,12 +539,20 @@ export function LifecycleHooksStudio({
     setFormError(null);
     if (nextMode === "declarative_guard") {
       setFormEvents(["before_tool_call"]);
-      if (formId.startsWith("observer-")) {
+      if (formId.startsWith("observer-") || formId.startsWith("recipe-")) {
         setFormId(makeUniqueHookId("guard-custom-rule", hooks));
+      }
+    } else if (nextMode === "run_recipe_observer") {
+      setFormEvents(["anomaly_detected"]);
+      if (formId.startsWith("guard-") || formId.startsWith("observer-")) {
+        setFormId(makeUniqueHookId("recipe-observer-hook", hooks));
+      }
+      if (!formRecipeSlug && availableRecipes[0]) {
+        setFormRecipeSlug(availableRecipes[0].slug);
       }
     } else {
       setFormEvents(["after_turn"]);
-      if (formId.startsWith("guard-")) {
+      if (formId.startsWith("guard-") || formId.startsWith("recipe-")) {
         setFormId(makeUniqueHookId("observer-webhook", hooks));
       }
     }
@@ -558,6 +600,9 @@ export function LifecycleHooksStudio({
     const isWebhook = editingHook
       ? editingHook.handlerType === "webhook"
       : formMode === "webhook_observer";
+    const isRunRecipe = editingHook
+      ? editingHook.handlerType === "run_recipe"
+      : formMode === "run_recipe_observer";
 
     let webhookHeaders: Record<string, string> | undefined;
     if (isWebhook) {
@@ -572,6 +617,21 @@ export function LifecycleHooksStudio({
         return;
       }
       webhookHeaders = parsedHeaders.headers;
+    }
+
+    let recipeConfig: { recipeSlug: string; cooldownMs: number } | undefined;
+    if (isRunRecipe) {
+      const cleanSlug = formRecipeSlug.trim();
+      if (!cleanSlug) {
+        setFormError("请选择要触发的自动化配方 (recipeSlug)");
+        return;
+      }
+      const cooldownMs = Number(formRecipeCooldownMs);
+      if (!Number.isInteger(cooldownMs) || cooldownMs < 100 || cooldownMs > 86_400_000) {
+        setFormError("冷却时间 cooldownMs 必须为 100 ~ 86400000 毫秒的整数（默认 60000）");
+        return;
+      }
+      recipeConfig = { recipeSlug: cleanSlug, cooldownMs };
     }
 
     setFormSubmitting(true);
@@ -596,6 +656,7 @@ export function LifecycleHooksStudio({
                 webhookHeaders: webhookHeaders ?? null,
               }
             : {}),
+          ...(isRunRecipe && recipeConfig ? { recipeConfig } : {}),
         };
         await updateHubHook(hubUrl, editingHook.id, patch);
         toast.success(`已更新 Hook "${formName.trim() || editingHook.id}"`);
@@ -604,7 +665,7 @@ export function LifecycleHooksStudio({
           id,
           name: formName.trim() || undefined,
           kind: isGuard ? "guard" : "observer",
-          handlerType: isWebhook ? "webhook" : "declarative",
+          handlerType: isRunRecipe ? "run_recipe" : isWebhook ? "webhook" : "declarative",
           events: formEvents,
           ...(isGuard ? { decision: guardActionToProtocolDecision(formAction) } : {}),
           ...(formReason.trim() ? { reason: formReason.trim() } : {}),
@@ -617,6 +678,7 @@ export function LifecycleHooksStudio({
                 ...(webhookHeaders ? { webhookHeaders } : {}),
               }
             : {}),
+          ...(isRunRecipe && recipeConfig ? { recipeConfig } : {}),
           timeoutMs,
           priority,
           failPolicy: formFailPolicy,
@@ -739,6 +801,9 @@ export function LifecycleHooksStudio({
   const isWebhookForm = editingHook
     ? editingHook.handlerType === "webhook"
     : formMode === "webhook_observer";
+  const isRunRecipeForm = editingHook
+    ? editingHook.handlerType === "run_recipe"
+    : formMode === "run_recipe_observer";
 
   return (
     <section data-testid="hub-hooks-panel" className="v2-settings-card">
@@ -966,6 +1031,11 @@ export function LifecycleHooksStudio({
                     {hook.webhookUrl && (
                       <code className="ui-badge mono" style={{ maxWidth: 320, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                         {hook.webhookUrl}
+                      </code>
+                    )}
+                    {hook.recipeConfig && (
+                      <code className="ui-badge ui-badge-accent mono">
+                        recipe: {hook.recipeConfig.recipeSlug} · cooldown {hook.recipeConfig.cooldownMs ?? 60_000}ms
                       </code>
                     )}
                     <span className="ui-badge mono">{hook.timeoutMs}ms</span>
@@ -1470,12 +1540,12 @@ export function LifecycleHooksStudio({
 
               {/* Mode Switcher (Create Mode) */}
               {!editingHook && (
-                <div style={{ display: "flex", gap: 6 }}>
+                <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
                   <button
                     type="button"
                     data-testid="hook-mode-guard"
                     className={`ui-btn ui-btn-sm ${formMode === "declarative_guard" ? "ui-btn-primary" : ""}`}
-                    style={{ flex: 1, justifyContent: "center" }}
+                    style={{ flex: "1 1 160px", justifyContent: "center" }}
                     onClick={() => handleSwitchFormMode("declarative_guard")}
                   >
                     <Shield size={13} />
@@ -1485,11 +1555,21 @@ export function LifecycleHooksStudio({
                     type="button"
                     data-testid="hook-mode-observer"
                     className={`ui-btn ui-btn-sm ${formMode === "webhook_observer" ? "ui-btn-primary" : ""}`}
-                    style={{ flex: 1, justifyContent: "center" }}
+                    style={{ flex: "1 1 160px", justifyContent: "center" }}
                     onClick={() => handleSwitchFormMode("webhook_observer")}
                   >
                     <Eye size={13} />
                     <span>Webhook Observer (异步通知)</span>
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="hook-mode-run-recipe"
+                    className={`ui-btn ui-btn-sm ${formMode === "run_recipe_observer" ? "ui-btn-primary" : ""}`}
+                    style={{ flex: "1 1 180px", justifyContent: "center" }}
+                    onClick={() => handleSwitchFormMode("run_recipe_observer")}
+                  >
+                    <Workflow size={13} />
+                    <span>触发自动化配方 (run_recipe)</span>
                   </button>
                 </div>
               )}
@@ -1612,6 +1692,59 @@ export function LifecycleHooksStudio({
                       onChange={(e) => setFormWebhookHeaders(e.target.value)}
                     />
                   </label>
+                </div>
+              )}
+
+              {/* Run Recipe Observer Configuration */}
+              {isRunRecipeForm && (
+                <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                  <div style={{ display: "grid", gridTemplateColumns: "1fr 160px", gap: 10 }}>
+                    <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12 }}>
+                      <span style={{ color: "var(--text-secondary)", fontWeight: 500 }}>
+                        目标自动化配方 (Recipe) *
+                      </span>
+                      {availableRecipes.length > 0 ? (
+                        <select
+                          data-testid="hook-form-recipe-slug"
+                          className="ui-input mono"
+                          value={formRecipeSlug}
+                          onChange={(e) => setFormRecipeSlug(e.target.value)}
+                        >
+                          {availableRecipes.map((r) => (
+                            <option key={r.slug} value={r.slug}>
+                              {r.name} ({r.slug})
+                            </option>
+                          ))}
+                        </select>
+                      ) : (
+                        <input
+                          data-testid="hook-form-recipe-slug"
+                          className="ui-input mono"
+                          required
+                          placeholder="pr-audit-pipeline"
+                          value={formRecipeSlug}
+                          onChange={(e) => setFormRecipeSlug(e.target.value)}
+                        />
+                      )}
+                    </label>
+                    <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12 }}>
+                      <span style={{ color: "var(--text-secondary)", fontWeight: 500 }}>
+                        冷却时间 cooldownMs *
+                      </span>
+                      <input
+                        data-testid="hook-form-recipe-cooldown-ms"
+                        type="number"
+                        className="ui-input mono"
+                        min={100}
+                        max={86400000}
+                        value={formRecipeCooldownMs}
+                        onChange={(e) => setFormRecipeCooldownMs(e.target.value)}
+                      />
+                    </label>
+                  </div>
+                  <span style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                    严格 Observer-Only 异步触发：内置防抖冷却 (默认 60000ms) 与 maxDepth=1 防递归循环熔断（由 Hook 触发产生的会话绝不再次触发 run_recipe）。
+                  </span>
                 </div>
               )}
 

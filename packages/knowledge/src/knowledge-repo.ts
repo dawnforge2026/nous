@@ -50,6 +50,8 @@ import {
   type PromptTemplateUpsertInput,
   type SkillDraft,
   type SkillIndexEntry,
+  type WorkflowRecipeInput,
+  type WorkflowRecipeRecord,
 } from "@nous/protocol";
 import {
   extractInvariantGuards,
@@ -86,6 +88,14 @@ import {
   parsePromptTemplateMarkdown,
   serializePromptTemplateMarkdown,
 } from "./templates.js";
+import {
+  assertValidRecipeSlug,
+  BUILTIN_WORKFLOW_RECIPES,
+  getBuiltinWorkflowRecipe,
+  isBuiltinWorkflowRecipeSlug,
+  parseWorkflowRecipeJson,
+  serializeWorkflowRecipeJson,
+} from "./recipes.js";
 import {
   MemoryStore,
   toProjectSlug,
@@ -2997,6 +3007,169 @@ export class KnowledgeRegistry {
           "commit",
           "-m",
           `knowledge(template): delete ${relPath}`,
+          "--",
+          relPath,
+        ]);
+      }
+      const commitOid = (await this.runKnowledgeGit(["rev-parse", "HEAD"])).stdout.trim();
+      return { slug: safeSlug, path: relPath, commitOid, deleted: true };
+    }
+
+    return { slug: safeSlug, path: relPath, commitOid: "0000000", deleted: true };
+  }
+
+  // ---------- Git-Versioned Workflow Recipes (`recipes/<slug>.json`) ----------
+
+  /**
+   * Lists merged workflow recipes: custom Git-backed recipes under `recipes/<slug>.json`
+   * override built-in starter recipes of the same slug; non-overridden built-ins carry `builtin: true`.
+   */
+  public listRecipes(): WorkflowRecipeRecord[] {
+    const bySlug = new Map<string, WorkflowRecipeRecord>();
+    for (const b of BUILTIN_WORKFLOW_RECIPES) {
+      const cloned = getBuiltinWorkflowRecipe(b.slug);
+      if (cloned) bySlug.set(b.slug, cloned);
+    }
+
+    const recipesDir = join(this.rootDir, "recipes");
+    const dirStat = safeLstat(recipesDir);
+    if (dirStat && dirStat.isDirectory()) {
+      for (const entry of readdirSync(recipesDir, { withFileTypes: true })) {
+        if (!entry.isFile() || !entry.name.endsWith(".json")) continue;
+        const slugFromFile = entry.name.slice(0, -5);
+        const relPath = `recipes/${entry.name}`;
+        const absPath = join(recipesDir, entry.name);
+        try {
+          this.assertRealPathContained(absPath, relPath);
+          const raw = readFileSync(absPath, "utf-8");
+          const parsed = parseWorkflowRecipeJson(raw, {
+            fallbackSlug: slugFromFile,
+            builtin: false,
+            overridesBuiltin: isBuiltinWorkflowRecipeSlug(slugFromFile),
+            path: relPath,
+          });
+          bySlug.set(parsed.slug, {
+            ...parsed,
+            builtin: false,
+            ...(isBuiltinWorkflowRecipeSlug(parsed.slug) ? { overridesBuiltin: true } : {}),
+          });
+        } catch {
+          // Skip malformed or uncontained recipe files without breaking list
+        }
+      }
+    }
+
+    return [...bySlug.values()].sort((a, b) => a.slug.localeCompare(b.slug));
+  }
+
+  public getRecipe(slug: string): WorkflowRecipeRecord | null {
+    const safeSlug = assertValidRecipeSlug(slug);
+    const relPath = `recipes/${safeSlug}.json`;
+    const absPath = join(this.rootDir, "recipes", `${safeSlug}.json`);
+    const fileStat = safeLstat(absPath);
+    if (fileStat && fileStat.isFile()) {
+      this.assertRealPathContained(absPath, relPath);
+      return parseWorkflowRecipeJson(readFileSync(absPath, "utf-8"), {
+        fallbackSlug: safeSlug,
+        builtin: false,
+        overridesBuiltin: isBuiltinWorkflowRecipeSlug(safeSlug),
+        path: relPath,
+      });
+    }
+    return getBuiltinWorkflowRecipe(safeSlug);
+  }
+
+  /**
+   * Validates schema + DAG acyclicity + `assertNoSecrets(...)`, writes `recipes/<slug>.json`,
+   * and commits cleanly to the Knowledge Git repository.
+   */
+  public async saveRecipe(
+    input: WorkflowRecipeInput,
+    opts?: { commitMessage?: string },
+  ): Promise<{
+    recipe: WorkflowRecipeRecord;
+    path: string;
+    commitOid: string;
+    changed: boolean;
+  }> {
+    const safeSlug = assertValidRecipeSlug(input.slug);
+    const relPath = `recipes/${safeSlug}.json`;
+    const absPath = join(this.rootDir, "recipes", `${safeSlug}.json`);
+
+    this.assertRealPathContained(absPath, relPath);
+    if (opts?.commitMessage) {
+      assertNoSecrets(opts.commitMessage);
+    }
+
+    const serialized = serializeWorkflowRecipeJson({
+      ...input,
+      slug: safeSlug,
+    });
+    assertNoSecrets(serialized);
+
+    mkdirSync(dirname(absPath), { recursive: true });
+    this.assertRealPathContained(absPath, relPath);
+    writeFileSync(absPath, serialized, "utf-8");
+
+    if (!this.hasManagedGitDir()) {
+      await this.init();
+    }
+
+    await this.runKnowledgeGit(["add", "--", relPath]);
+    const status = (await this.runKnowledgeGit(["status", "--porcelain", "--", relPath])).stdout.trim();
+    const changed = status.length > 0;
+    if (changed) {
+      const msg = opts?.commitMessage?.trim() || `knowledge(recipe): save ${relPath}`;
+      await this.runKnowledgeGit(["commit", "-m", msg, "--", relPath]);
+    }
+
+    const commitOid = (await this.runKnowledgeGit(["rev-parse", "HEAD"])).stdout.trim();
+    const recipe = parseWorkflowRecipeJson(serialized, {
+      fallbackSlug: safeSlug,
+      builtin: false,
+      overridesBuiltin: isBuiltinWorkflowRecipeSlug(safeSlug),
+      path: relPath,
+    });
+
+    return { recipe, path: relPath, commitOid, changed };
+  }
+
+  /**
+   * Deletes a custom Git-backed workflow recipe under `recipes/<slug>.json`.
+   * Refuses deleting pure built-in recipes.
+   */
+  public async deleteRecipe(
+    slug: string,
+  ): Promise<{ slug: string; path: string; commitOid: string; deleted: true }> {
+    const safeSlug = assertValidRecipeSlug(slug);
+    const relPath = `recipes/${safeSlug}.json`;
+    const absPath = join(this.rootDir, "recipes", `${safeSlug}.json`);
+
+    this.assertRealPathContained(absPath, relPath);
+    const fileStat = safeLstat(absPath);
+    if (!fileStat || !fileStat.isFile()) {
+      if (isBuiltinWorkflowRecipeSlug(safeSlug)) {
+        throw new KnowledgeGuardError(
+          "BUILTIN_RECIPE_READ_ONLY",
+          `Built-in workflow recipe "${safeSlug}" is read-only and cannot be deleted.`,
+        );
+      }
+      throw new KnowledgeGuardError(
+        "RECIPE_NOT_FOUND",
+        `Workflow recipe "${safeSlug}" not found.`,
+      );
+    }
+
+    rmSync(absPath, { force: true });
+
+    if (this.hasManagedGitDir()) {
+      await this.runKnowledgeGit(["add", "-A", "--", relPath]);
+      const status = (await this.runKnowledgeGit(["status", "--porcelain", "--", relPath])).stdout.trim();
+      if (status) {
+        await this.runKnowledgeGit([
+          "commit",
+          "-m",
+          `knowledge(recipe): delete ${relPath}`,
           "--",
           relPath,
         ]);

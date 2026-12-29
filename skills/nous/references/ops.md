@@ -197,6 +197,16 @@ nous cron run <cronId> --json
 nous hooks list --json
 nous hooks runs [--event before_tool_call] [--hook <hookId>] [--outcome deny] [--limit 50] --json
 nous hooks test --event before_tool_call --tool run_command --prompt "rm -rf /tmp/demo" --json
+
+# Executable Multi-Step Workflow Recipes (Knowledge Git `recipes/<slug>.json`, DAG-validated, secret-guarded, approval gates)
+nous recipes list --json
+nous recipes show pr-audit-pipeline --json
+nous recipes save custom-audit --file ./custom-audit.json --json
+nous recipes delete custom-audit --json
+nous recipes run pr-audit-pipeline --input target="feat/my-pr" --input focus="security,tests" [--workstream <id>] --json
+nous recipes runs [--recipe pr-audit-pipeline] [--limit 20] --json
+nous recipes approve-gate <runId> [--note "LGTM"] --json
+nous recipes cancel <runId> [--reason "Superseded"] --json
 ```
 
 ## Workstreams (Multi-Bot Workflows, On-Demand Docs & Cold Archiving)

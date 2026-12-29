@@ -4746,9 +4746,17 @@ export type HubHookEventName =
   | "session_created"
   | "session_closed"
   | "approval_requested"
-  | "approval_decided";
+  | "approval_decided"
+  | "anomaly_detected"
+  | "budget_threshold_reached";
 export type GuardHookDecision = "allow" | "deny" | "escalate_l2";
 export type HookRunOutcome = "allow" | "deny" | "escalate_l2" | "observed" | "timeout" | "error";
+
+export interface HookRunRecipeConfig {
+  recipeSlug: string;
+  inputs?: Record<string, string | number | boolean>;
+  cooldownMs?: number;
+}
 
 export interface HubHookSummaryStats {
   totalRuns: number;
@@ -4767,11 +4775,12 @@ export interface HubHookRecord {
   description?: string;
   kind: HubHookKind;
   events: HubHookEventName[];
-  handlerType: "declarative" | "webhook" | "local";
+  handlerType: "declarative" | "webhook" | "local" | "run_recipe";
   decision?: GuardHookDecision;
   reason?: string;
   webhookUrl?: string;
   webhookHeaders?: Record<string, string>;
+  recipeConfig?: HookRunRecipeConfig;
   toolPattern?: string;
   botId?: string;
   inputPattern?: string;
@@ -4788,11 +4797,12 @@ export interface HubHookCreateInput {
   description?: string;
   kind: HubHookKind;
   events: HubHookEventName[];
-  handlerType: "declarative" | "webhook";
+  handlerType: "declarative" | "webhook" | "run_recipe";
   decision?: GuardHookDecision;
   reason?: string;
   webhookUrl?: string;
   webhookHeaders?: Record<string, string>;
+  recipeConfig?: HookRunRecipeConfig;
   toolPattern?: string;
   botId?: string;
   inputPattern?: string;
@@ -4810,6 +4820,7 @@ export interface HubHookUpdateInput {
   reason?: string | null;
   webhookUrl?: string | null;
   webhookHeaders?: Record<string, string> | null;
+  recipeConfig?: HookRunRecipeConfig | null;
   toolPattern?: string | null;
   botId?: string | null;
   inputPattern?: string | null;
@@ -6466,6 +6477,232 @@ export async function triggerSessionCompact(
         ...(opts?.cwd ? { cwd: opts.cwd } : {}),
         ...(opts?.useSandbox !== undefined ? { useSandbox: opts.useSandbox } : {}),
       }),
+    },
+  );
+}
+
+// ---------- Executable Multi-Step Workflow Recipes & Runs ----------
+
+export type RecipeInputFieldType = "string" | "number" | "boolean" | "select";
+
+export interface RecipeInputField {
+  key: string;
+  label: string;
+  type: RecipeInputFieldType;
+  required?: boolean;
+  defaultValue?: string;
+  options?: string[];
+  description?: string;
+}
+
+export interface RecipeStage {
+  id: string;
+  name: string;
+  botId?: string;
+  botSlug?: string;
+  promptTemplate: string;
+  contextMode?: "standard" | "minimal";
+  approvalGate?: boolean;
+  approvalPrompt?: string;
+  dependsOn?: string[];
+  maxRetries?: number;
+}
+
+export interface WorkflowRecipeRecord {
+  slug: string;
+  name: string;
+  description: string;
+  version?: number;
+  inputs: RecipeInputField[];
+  stages: RecipeStage[];
+  tags?: string[];
+  builtin?: boolean;
+  overridesBuiltin?: boolean;
+  path?: string;
+}
+
+export type WorkflowRunStatus =
+  | "running"
+  | "waiting_gate"
+  | "completed"
+  | "failed"
+  | "cancelled";
+
+export type WorkflowStageRunStatus =
+  | "pending"
+  | "running"
+  | "waiting_gate"
+  | "completed"
+  | "failed"
+  | "cancelled";
+
+export interface WorkflowStageRunRecord {
+  stageId: string;
+  stageName: string;
+  stageIndex: number;
+  status: WorkflowStageRunStatus;
+  sessionId: string | null;
+  botId: string | null;
+  decisionId: string | null;
+  approvalGate: boolean;
+  dependsOn: string[];
+  retryCount: number;
+  maxRetries: number;
+  summaryText: string | null;
+  errorText: string | null;
+  startedAt: number | null;
+  finishedAt: number | null;
+}
+
+export interface WorkflowRunRecord {
+  id: string;
+  recipeSlug: string;
+  recipeName: string;
+  workstreamId: string;
+  status: WorkflowRunStatus;
+  origin: "manual" | "hook_recipe" | "cli";
+  triggerHookId?: string | null;
+  inputs: Record<string, unknown>;
+  currentStageId: string | null;
+  stages: WorkflowStageRunRecord[];
+  createdAt: number;
+  updatedAt: number;
+  finishedAt: number | null;
+  errorText: string | null;
+}
+
+export async function fetchRecipes(
+  hubUrl: string,
+  signal?: AbortSignal,
+): Promise<{ recipes: WorkflowRecipeRecord[] }> {
+  return await hubFetch<{ recipes: WorkflowRecipeRecord[] }>(
+    hubUrl,
+    "/api/v1/recipes",
+    signal ? { signal } : undefined,
+  );
+}
+
+export async function fetchRecipe(
+  hubUrl: string,
+  slug: string,
+  signal?: AbortSignal,
+): Promise<{ recipe: WorkflowRecipeRecord }> {
+  return await hubFetch<{ recipe: WorkflowRecipeRecord }>(
+    hubUrl,
+    `/api/v1/recipes/${encodeURIComponent(slug)}`,
+    signal ? { signal } : undefined,
+  );
+}
+
+export async function saveRecipe(
+  hubUrl: string,
+  slug: string,
+  recipe: Omit<WorkflowRecipeRecord, "builtin" | "overridesBuiltin" | "path"> & {
+    commitMessage?: string;
+  },
+): Promise<{ recipe: WorkflowRecipeRecord; path: string; commitOid: string; changed: boolean }> {
+  return await hubFetch<{
+    recipe: WorkflowRecipeRecord;
+    path: string;
+    commitOid: string;
+    changed: boolean;
+  }>(hubUrl, `/api/v1/recipes/${encodeURIComponent(slug)}`, {
+    method: "PUT",
+    body: JSON.stringify(recipe),
+  });
+}
+
+export async function deleteRecipe(
+  hubUrl: string,
+  slug: string,
+): Promise<{ ok: true; slug: string; path: string; commitOid: string; deleted: true }> {
+  return await hubFetch<{ ok: true; slug: string; path: string; commitOid: string; deleted: true }>(
+    hubUrl,
+    `/api/v1/recipes/${encodeURIComponent(slug)}`,
+    { method: "DELETE" },
+  );
+}
+
+export async function runRecipe(
+  hubUrl: string,
+  slug: string,
+  input?: {
+    inputs?: Record<string, unknown>;
+    workstreamId?: string;
+    title?: string;
+  },
+): Promise<{ run: WorkflowRunRecord }> {
+  return await hubFetch<{ run: WorkflowRunRecord }>(
+    hubUrl,
+    `/api/v1/recipes/${encodeURIComponent(slug)}/run`,
+    {
+      method: "POST",
+      body: JSON.stringify(input ?? {}),
+    },
+  );
+}
+
+export async function fetchRecipeRuns(
+  hubUrl: string,
+  filter?: {
+    recipe?: string;
+    workstreamId?: string;
+    status?: WorkflowRunStatus | "all";
+    limit?: number;
+  },
+  signal?: AbortSignal,
+): Promise<{ runs: WorkflowRunRecord[] }> {
+  const qs = new URLSearchParams();
+  if (filter?.recipe) qs.set("recipe", filter.recipe);
+  if (filter?.workstreamId) qs.set("workstreamId", filter.workstreamId);
+  if (filter?.status) qs.set("status", filter.status);
+  if (filter?.limit) qs.set("limit", String(filter.limit));
+  const suffix = qs.toString() ? `?${qs.toString()}` : "";
+  return await hubFetch<{ runs: WorkflowRunRecord[] }>(
+    hubUrl,
+    `/api/v1/recipe-runs${suffix}`,
+    signal ? { signal } : undefined,
+  );
+}
+
+export async function fetchRecipeRun(
+  hubUrl: string,
+  runId: string,
+  signal?: AbortSignal,
+): Promise<{ run: WorkflowRunRecord }> {
+  return await hubFetch<{ run: WorkflowRunRecord }>(
+    hubUrl,
+    `/api/v1/recipe-runs/${encodeURIComponent(runId)}`,
+    signal ? { signal } : undefined,
+  );
+}
+
+export async function approveRecipeGate(
+  hubUrl: string,
+  runId: string,
+  input?: { stageId?: string; note?: string },
+): Promise<{ run: WorkflowRunRecord }> {
+  return await hubFetch<{ run: WorkflowRunRecord }>(
+    hubUrl,
+    `/api/v1/recipe-runs/${encodeURIComponent(runId)}/approve-gate`,
+    {
+      method: "POST",
+      body: JSON.stringify(input ?? {}),
+    },
+  );
+}
+
+export async function cancelRecipeRun(
+  hubUrl: string,
+  runId: string,
+  reason?: string,
+): Promise<{ run: WorkflowRunRecord }> {
+  return await hubFetch<{ run: WorkflowRunRecord }>(
+    hubUrl,
+    `/api/v1/recipe-runs/${encodeURIComponent(runId)}/cancel`,
+    {
+      method: "POST",
+      body: JSON.stringify(reason ? { reason } : {}),
     },
   );
 }

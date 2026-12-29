@@ -100,6 +100,7 @@ import type {
 } from "./services/memory-consolidator.js";
 import type { ApnsPushProvider, MobilePushService } from "./services/mobile-push.js";
 import type { RelayTunnelService } from "./services/relay-tunnel.js";
+import type { RecipeRunnerService } from "./services/recipe-runner.js";
 import type { BrowserLeaseRegistry } from "./utils/browser-lease-registry.js";
 import type { UpdaterManifestService } from "./utils/updates.js";
 import type { WebBundleRegistry } from "./web-bundle.js";
@@ -1019,6 +1020,7 @@ export interface HubServices {
   relayTunnel: RelayTunnelService;
   cliQuota: HubCliQuotaService;
   nativeCapabilities: HubNativeCapabilitiesService;
+  recipeRunner: RecipeRunnerService;
 }
 
 /**

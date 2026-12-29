@@ -29,6 +29,7 @@ import { registerObservatoryRoutes } from "./observatory.js";
 import { registerProjectsAndWorkstreamsRoutes } from "./projects-workstreams.js";
 import { registerProviderRoutes } from "./providers.js";
 import { registerRaceRoutes } from "./races.js";
+import { registerRecipeRoutes } from "./recipes.js";
 import { registerRelayRoutes } from "./relay.js";
 import { registerSessionRoutes } from "./sessions.js";
 import { registerWorktreesGitPtyRoutes } from "./worktrees-git-pty.js";
@@ -65,6 +66,7 @@ export function buildHubHttpApp(ctx: HubContext): Hono {
   registerBrowserCuaRoutes(app, ctx);
   registerDesktopCuaRoutes(app, ctx);
   registerHookRoutes(app, ctx);
+  registerRecipeRoutes(app, ctx);
   registerRelayRoutes(app, ctx);
   registerFederationRoutes(app, ctx);
   registerSpaCatchAllRoute(app, ctx);

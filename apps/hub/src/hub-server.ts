@@ -173,6 +173,11 @@ import {
 import { TurnLifecycleService } from "./services/turn-lifecycle.js";
 import { SessionForkService } from "./services/session-fork-service.js";
 import { RaceService } from "./services/race-service.js";
+import {
+  interpolateRecipePrompt,
+  RecipeRunnerService,
+  validateAndNormalizeRecipeInputs,
+} from "./services/recipe-runner.js";
 import { WorkstreamService } from "./services/workstream-service.js";
 import {
   BrowserLeaseRegistry,
@@ -235,6 +240,9 @@ export {
   hasGitPathSegment,
   HUB_VERSION,
   HubHookRegistry,
+  interpolateRecipePrompt,
+  RecipeRunnerService,
+  validateAndNormalizeRecipeInputs,
   inspectNodeUpgradeTransport,
   isDisallowedUpdateIp,
   isHardL2ApprovalPayload,
@@ -1003,12 +1011,23 @@ export class HubServer {
       backgroundRefreshIntervalMs: opts.quotaBackgroundRefreshIntervalMs,
     });
     services.nativeCapabilities = new HubNativeCapabilitiesService(this.ctx);
+    services.recipeRunner = new RecipeRunnerService(this.ctx);
+
+    this.hooks.setRecipeTriggerHandler(({ hookId, recipeConfig }) =>
+      services.recipeRunner.startRecipeRun({
+        slug: recipeConfig.recipeSlug,
+        inputs: recipeConfig.inputs,
+        origin: "hook_recipe",
+        triggerHookId: hookId,
+      }),
+    );
 
     // Register all 49 built-in MCP tools, outbox handlers, and event bridges
     registerAllBuiltinMcpTools(this.ctx);
     services.outboxAndEvents.registerOutboxHandlers();
     this.unsubscribeBus = services.outboxAndEvents.wireDurableEventListeners();
     this.unsubscribeUiBridges = wireUiEventBridges(this.ctx);
+    services.recipeRunner.start();
     services.mobilePush.start();
     services.relayTunnel.start();
 
@@ -1499,6 +1518,7 @@ export class HubServer {
     this.cron.stop();
     void this.outbox.stop();
     this.unsubscribeHookBus();
+    this.ctx.services.recipeRunner.stop();
     this.unsubscribeSessionHooks();
     this.unsubscribeBus();
     this.unsubscribeUiBridges();

@@ -86,6 +86,7 @@ import type {
   WorkstreamUpdateInput,
   WorktreeRecord,
   WorktreeRecordStatus,
+  WorkflowRun,
 } from "@nous/protocol";
 import type { CoreDatabase } from "./database.js";
 import { CoreEventBus, type DurableEventBroadcast } from "./event-bus.js";
@@ -188,6 +189,15 @@ import {
   type CreateRaceParams,
   type ListRacesFilter,
 } from "./orchestrator/session-races.js";
+import {
+  WorkflowRunService,
+  type CreateWorkflowRunParams,
+  type HookCooldownAcquireResult,
+  type ListWorkflowRunsFilter,
+  type UpdateWorkflowStageRunPatch,
+  type WorkflowRunStageMatch,
+  type WorkflowRunWithSnapshot,
+} from "./orchestrator/workflow-runs.js";
 import {
   SessionTitleService,
   deriveGoalSessionTitle,
@@ -324,6 +334,15 @@ export {
   type ListRacesFilter,
 } from "./orchestrator/session-races.js";
 export {
+  WorkflowRunService,
+  type CreateWorkflowRunParams,
+  type HookCooldownAcquireResult,
+  type ListWorkflowRunsFilter,
+  type UpdateWorkflowStageRunPatch,
+  type WorkflowRunStageMatch,
+  type WorkflowRunWithSnapshot,
+} from "./orchestrator/workflow-runs.js";
+export {
   DEFAULT_FEDERATION_PROGRESS_INTERVAL_MS,
   type FederationCallbackDeliveryBody,
   type FederationNotifyCallbackOutboxPayload,
@@ -423,6 +442,7 @@ export class CoreOrchestrator {
   private readonly mobileDevicesSync: MobileDevicesSyncService;
   private readonly costBudgets: CostBudgetService;
   private readonly memoryStats: MemoryStatsService;
+  private readonly workflowRuns: WorkflowRunService;
   private readonly sessionLifecycleListeners = new Set<(evt: SessionLifecycleEvent) => void>();
 
   private get liveStepUsageBySession() {
@@ -591,6 +611,7 @@ export class CoreOrchestrator {
       getWorkstream: (id) => this.workstreams.getWorkstream(id),
     });
     this.memoryStats = new MemoryStatsService(this.ctx);
+    this.workflowRuns = new WorkflowRunService(this.ctx);
     this.backfillAutoSessionTitles();
   }
 
@@ -2696,5 +2717,65 @@ export class CoreOrchestrator {
 
   public deleteRace(raceId: string): boolean {
     return this.sessionRaces.deleteRace(raceId);
+  }
+
+  // ---------- Workflow Recipes & Runs (v35) ----------
+
+  public createWorkflowRun(params: CreateWorkflowRunParams): WorkflowRun {
+    return this.workflowRuns.createWorkflowRun(params);
+  }
+
+  public getWorkflowRun(runId: string): WorkflowRun | null {
+    return this.workflowRuns.getWorkflowRun(runId);
+  }
+
+  public getWorkflowRunWithSnapshot(runId: string): WorkflowRunWithSnapshot | null {
+    return this.workflowRuns.getWorkflowRunWithSnapshot(runId);
+  }
+
+  public listWorkflowRuns(filter?: ListWorkflowRunsFilter): WorkflowRun[] {
+    return this.workflowRuns.listWorkflowRuns(filter);
+  }
+
+  public findWorkflowRunBySessionId(sessionId: string): WorkflowRunStageMatch | null {
+    return this.workflowRuns.findWorkflowRunBySessionId(sessionId);
+  }
+
+  public findWorkflowRunByDecisionId(decisionId: string): WorkflowRunStageMatch | null {
+    return this.workflowRuns.findWorkflowRunByDecisionId(decisionId);
+  }
+
+  public isHookRecipeOrigin(params: { sessionId?: string; workstreamId?: string }): boolean {
+    return this.workflowRuns.isHookRecipeOrigin(params);
+  }
+
+  public updateWorkflowStageRun(
+    runId: string,
+    stageId: string,
+    patch: UpdateWorkflowStageRunPatch,
+  ): WorkflowRun {
+    return this.workflowRuns.updateWorkflowStageRun(runId, stageId, patch);
+  }
+
+  public completeWorkflowRun(
+    runId: string,
+    opts?: { status?: "completed" | "failed"; errorText?: string | null; finishedAt?: number },
+  ): WorkflowRun {
+    return this.workflowRuns.completeWorkflowRun(runId, opts);
+  }
+
+  public cancelWorkflowRun(
+    runId: string,
+    opts?: { reason?: string; finishedAt?: number },
+  ): WorkflowRun {
+    return this.workflowRuns.cancelWorkflowRun(runId, opts);
+  }
+
+  public tryAcquireWorkflowHookCooldown(
+    hookId: string,
+    cooldownMs: number,
+    now?: number,
+  ): HookCooldownAcquireResult {
+    return this.workflowRuns.tryAcquireHookCooldown(hookId, cooldownMs, now);
   }
 }

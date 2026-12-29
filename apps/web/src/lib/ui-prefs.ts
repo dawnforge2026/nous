@@ -27,6 +27,7 @@ const VALID_INSPECTOR_TABS = new Set<InspectorTab>([
 const VALID_WORKSTREAM_SUBTABS = new Set<WorkstreamSubTab>([
   "brief",
   "sessions",
+  "recipes",
   "trace",
   "worktrees",
   "archive",

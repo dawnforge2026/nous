@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import * as Tabs from "@radix-ui/react-tabs";
 import {
   AlertTriangle, Archive, ArchiveRestore, ArrowLeft, Bot, FileText, GitBranch, Layers,
-  MessageSquare, Plus, RefreshCw, ShieldAlert, Sparkles,
+  MessageSquare, Plus, RefreshCw, ShieldAlert, Sparkles, Workflow,
 } from "lucide-react";
 import {
   WORKSTREAM_PHASE_LABELS,
@@ -28,6 +28,7 @@ import { WorkstreamSessionsTab } from "./workstream/WorkstreamSessionsTab.js";
 import { WorkstreamTraceTab } from "./workstream/WorkstreamTraceTab.js";
 import { WorkstreamWorktreesTab } from "./workstream/WorkstreamWorktreesTab.js";
 import { WorkstreamArchiveTab } from "./workstream/WorkstreamArchiveTab.js";
+import { WorkflowRecipesPanel } from "../components/WorkflowRecipesPanel.js";
 
 export type { WorkstreamSubTab } from "./workstream/helpers.js";
 export { WorkstreamListView, type WorkstreamListViewProps } from "./workstream/WorkstreamListView.js";
@@ -212,6 +213,7 @@ export function WorkstreamView({
   const subTabs = [
     { id: "brief", label: `背景与文档 (${docs.length})`, icon: FileText },
     { id: "sessions", label: `阶段会话 (${logicalSessionCount})`, icon: MessageSquare },
+    { id: "recipes", label: "自动化配方 (Recipes)", icon: Workflow },
     { id: "trace", label: "协作与成本", icon: Sparkles },
     { id: "worktrees", label: `跨仓 Worktrees (${worktrees.length})`, icon: GitBranch },
     { id: "archive", label: isArchived ? "归档快照与恢复" : "结项归档", icon: Archive },
@@ -348,6 +350,10 @@ export function WorkstreamView({
             pendingReuseIntent={pendingReuseIntent} onConsumeReuseIntent={handleConsumeReuseIntent}
             onOpenSession={onOpenSession} onRefresh={onRefresh}
           />
+        )}
+
+        {subTab === "recipes" && (
+          <WorkflowRecipesPanel key={ws.id} hubUrl={hubUrl} workstreamId={ws.id} bots={bots} eventTick={eventTick} workstreamEventTick={workstreamEventTick} onOpenSession={onOpenSession} onRefreshWorkstreams={onRefresh} />
         )}
 
         {subTab === "trace" && (
