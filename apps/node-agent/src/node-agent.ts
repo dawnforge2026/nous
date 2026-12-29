@@ -1,9 +1,10 @@
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { cpus, freemem, homedir, loadavg, totalmem } from "node:os";
-import { join, resolve } from "node:path";
+import { isAbsolute, join, resolve } from "node:path";
 import WebSocket from "ws";
 import {
+  acquirePooledWorktree,
   captureCheckpoint,
   checkoutBranch,
   cloneWorktreeCow,
@@ -16,6 +17,7 @@ import {
   getWorktreeCommitDiff,
   getWorktreeCommitLog,
   getWorktreeLiveDiff,
+  getWorktreePoolStatus,
   getWorktreePrStatus,
   getWorktreeStatus,
   listCheckpoints,
@@ -24,9 +26,11 @@ import {
   pruneCheckpointsAfter,
   pushWorktree,
   readRepoFile,
+  releasePooledWorktree,
   removeWorktree,
   restoreCheckpoint,
   stageOrUnstageWorktreeFiles,
+  warmupWorktreePool,
 } from "@nous/git-workspace";
 import {
   BrowserBridge,
@@ -147,6 +151,10 @@ import {
   WorktreeDiscardParamsSchema,
   WorktreeListParamsSchema,
   WorktreeLiveDiffParamsSchema,
+  WorktreePoolAcquireParamsSchema,
+  WorktreePoolReleaseParamsSchema,
+  WorktreePoolStatusParamsSchema,
+  WorktreePoolWarmupParamsSchema,
   WorktreePrStatusParamsSchema,
   WorktreePushParamsSchema,
   WorktreeRemoveParamsSchema,
@@ -2934,6 +2942,77 @@ export class NodeAgent {
           const result = await getWorktreePrStatus({
             worktreePath: parsed.worktreePath,
           });
+          replyOk(result);
+          return;
+        }
+
+        case "worktree.pool.status": {
+          const parsed = WorktreePoolStatusParamsSchema.parse(params);
+          assertPathWithinAllowedRoots(parsed.repoPath, this.allowedRoots);
+          assertPathWithinAllowedRoots(parsed.poolRoot, this.allowedRoots);
+          const result = await getWorktreePoolStatus(parsed);
+          replyOk(result);
+          return;
+        }
+
+        case "worktree.pool.warmup": {
+          const parsed = WorktreePoolWarmupParamsSchema.parse(params);
+          assertPathWithinAllowedRoots(parsed.repoPath, this.allowedRoots);
+          assertPathWithinAllowedRoots(parsed.poolRoot, this.allowedRoots);
+          try {
+            assertPathNotInReadOnlyRoots(parsed.repoPath, this.readOnlyRoots);
+            assertPathNotInReadOnlyRoots(parsed.poolRoot, this.readOnlyRoots);
+          } catch (err) {
+            const detail = err instanceof Error ? err.message : String(err);
+            throw new Error(`READ_ONLY_ROOT: ${detail}`);
+          }
+          const result = await warmupWorktreePool(parsed);
+          replyOk(result);
+          return;
+        }
+
+        case "worktree.pool.acquire": {
+          const parsed = WorktreePoolAcquireParamsSchema.parse(params);
+          assertPathWithinAllowedRoots(parsed.repoPath, this.allowedRoots);
+          assertPathWithinAllowedRoots(parsed.poolRoot, this.allowedRoots);
+          try {
+            assertPathNotInReadOnlyRoots(parsed.repoPath, this.readOnlyRoots);
+            assertPathNotInReadOnlyRoots(parsed.poolRoot, this.readOnlyRoots);
+          } catch (err) {
+            const detail = err instanceof Error ? err.message : String(err);
+            throw new Error(`READ_ONLY_ROOT: ${detail}`);
+          }
+          const result = await acquirePooledWorktree(parsed);
+          replyOk(result);
+          return;
+        }
+
+        case "worktree.pool.release": {
+          const parsed = WorktreePoolReleaseParamsSchema.parse(params);
+          assertPathWithinAllowedRoots(parsed.repoPath, this.allowedRoots);
+          assertPathWithinAllowedRoots(parsed.poolRoot, this.allowedRoots);
+          if (isAbsolute(parsed.slotIdOrPath)) {
+            assertPathWithinAllowedRoots(parsed.slotIdOrPath, this.allowedRoots);
+          }
+          try {
+            assertPathNotInReadOnlyRoots(parsed.repoPath, this.readOnlyRoots);
+            assertPathNotInReadOnlyRoots(parsed.poolRoot, this.readOnlyRoots);
+            if (isAbsolute(parsed.slotIdOrPath)) {
+              assertPathNotInReadOnlyRoots(parsed.slotIdOrPath, this.readOnlyRoots);
+            }
+          } catch (err) {
+            const detail = err instanceof Error ? err.message : String(err);
+            throw new Error(`READ_ONLY_ROOT: ${detail}`);
+          }
+          const targetSlotPath = isAbsolute(parsed.slotIdOrPath)
+            ? parsed.slotIdOrPath
+            : join(parsed.poolRoot, parsed.slotIdOrPath);
+          await Promise.allSettled(
+            [...this.adapters.values()].map((adapter) =>
+              adapter.evictIdleWorkersForPath(targetSlotPath),
+            ),
+          );
+          const result = await releasePooledWorktree(parsed);
           replyOk(result);
           return;
         }

@@ -78,6 +78,12 @@ import {
   NodeProviderQuotaParamsSchema,
 } from "./cli-quota.js";
 import { ProviderNativeCapabilitiesSnapshotSchema } from "./native-capabilities.js";
+import {
+  WorktreePoolAcquireParamsSchema,
+  WorktreePoolReleaseParamsSchema,
+  WorktreePoolStatusParamsSchema,
+  WorktreePoolWarmupParamsSchema,
+} from "./workstream.js";
 
 export const WirePrioritySchema = z.enum(["control", "normal", "stream"]);
 export type WirePriority = z.infer<typeof WirePrioritySchema>;
@@ -600,6 +606,10 @@ export const RpcMethodSchemas = {
   "worktree.checkpoints": WorktreeCheckpointsListParamsSchema,
   "worktree.diff": WorktreeDiffParamsSchema,
   "worktree.restore": WorktreeRestoreParamsSchema,
+  "worktree.pool.warmup": WorktreePoolWarmupParamsSchema,
+  "worktree.pool.acquire": WorktreePoolAcquireParamsSchema,
+  "worktree.pool.release": WorktreePoolReleaseParamsSchema,
+  "worktree.pool.status": WorktreePoolStatusParamsSchema,
   "git.discover_repos": GitDiscoverReposParamsSchema,
   "repo.list_files": RepoListFilesParamsSchema,
   "repo.read_file": RepoReadFileParamsSchema,

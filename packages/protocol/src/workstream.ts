@@ -249,3 +249,161 @@ export const WorkstreamSearchHitSchema = z.object({
   matchDocTitle: z.string().min(1).optional(),
 });
 export type WorkstreamSearchHit = z.infer<typeof WorkstreamSearchHitSchema>;
+
+// ---------- Pre-Warmed Git Worktree Pool ----------
+
+export const WORKTREE_POOL_MIN_SLOTS = 1;
+export const WORKTREE_POOL_MAX_SLOTS = 8;
+
+/**
+ * Validates that a Git ref/branch name cannot inject CLI flags or path/range traversal.
+ */
+export function isSafeGitRef(ref: string): boolean {
+  if (typeof ref !== "string") return false;
+  const trimmed = ref.trim();
+  if (!trimmed || ref !== trimmed) return false;
+  if (/[\s\x00-\x1f\x7f]/.test(trimmed)) return false;
+  if (trimmed.startsWith("-")) return false;
+  const segments = trimmed.split("/");
+  if (
+    trimmed.includes("..") ||
+    trimmed.includes(":") ||
+    trimmed.includes("\\") ||
+    trimmed.includes("@{") ||
+    trimmed.includes("//") ||
+    trimmed.startsWith("/") ||
+    trimmed.endsWith("/") ||
+    trimmed.endsWith(".") ||
+    trimmed.endsWith(".lock") ||
+    segments.some((seg) => seg.startsWith(".") || seg.endsWith(".") || seg.endsWith(".lock"))
+  ) {
+    return false;
+  }
+  return true;
+}
+
+export const SafeGitRefSchema = z
+  .string()
+  .min(1, "Git ref must not be empty")
+  .max(256, "Git ref must not exceed 256 characters")
+  .refine(isSafeGitRef, {
+    message:
+      "Invalid git ref: must not start with '-', contain whitespace/control chars, or use disallowed ref syntax",
+  });
+
+export const WorktreePoolSlotStateSchema = z.enum(["idle", "busy", "broken"]);
+export type WorktreePoolSlotState = z.infer<typeof WorktreePoolSlotStateSchema>;
+
+export const WorktreePoolSlotSchema = z.object({
+  slotId: z.string().min(1),
+  worktreePath: z.string().min(1),
+  state: WorktreePoolSlotStateSchema,
+  branch: z.string().nullable().default(null),
+  headOid: z.string().nullable().default(null),
+  baseRef: z.string().nullable().default(null),
+  ownerLabel: z.string().nullable().default(null),
+  workstreamId: z.string().nullable().default(null),
+  lockfileHash: z.string().nullable().default(null),
+  cowStrategy: CowStrategySchema.optional(),
+  hasNodeModules: z.boolean().optional(),
+  createdAt: z.number().int().positive(),
+  updatedAt: z.number().int().positive(),
+  acquiredAt: z.number().int().positive().nullable().optional(),
+  releasedAt: z.number().int().positive().nullable().optional(),
+  lastDurationMs: z.number().nonnegative().optional(),
+  preservedNodeModules: z.boolean().optional(),
+});
+export type WorktreePoolSlot = z.infer<typeof WorktreePoolSlotSchema>;
+
+export const WorktreePoolStatusSchema = z.object({
+  repoPath: z.string().min(1),
+  poolRoot: z.string().min(1),
+  maxSlots: z.number().int().min(WORKTREE_POOL_MIN_SLOTS).max(WORKTREE_POOL_MAX_SLOTS),
+  totalSlots: z.number().int().nonnegative(),
+  idleSlots: z.number().int().nonnegative(),
+  busySlots: z.number().int().nonnegative(),
+  brokenSlots: z.number().int().nonnegative().default(0),
+  cowStrategy: CowStrategySchema.optional(),
+  slots: z.array(WorktreePoolSlotSchema),
+  updatedAt: z.number().int().positive(),
+});
+export type WorktreePoolStatus = z.infer<typeof WorktreePoolStatusSchema>;
+
+export const WorktreePoolStatusParamsSchema = z.object({
+  repoPath: z.string().min(1),
+  poolRoot: z.string().min(1),
+});
+export type WorktreePoolStatusParams = z.infer<typeof WorktreePoolStatusParamsSchema>;
+
+export const WorktreePoolWarmupParamsSchema = z
+  .object({
+    repoPath: z.string().min(1),
+    poolRoot: z.string().min(1),
+    slots: z.number().int().min(WORKTREE_POOL_MIN_SLOTS).max(WORKTREE_POOL_MAX_SLOTS).default(2),
+    maxSlots: z.number().int().min(WORKTREE_POOL_MIN_SLOTS).max(WORKTREE_POOL_MAX_SLOTS).optional(),
+    baseRef: SafeGitRefSchema.optional(),
+    cowStrategy: CowStrategySchema.optional(),
+    includePaths: z.array(z.string().min(1)).max(64).optional(),
+  })
+  .refine((v) => v.maxSlots === undefined || v.slots <= v.maxSlots, {
+    message: "slots must not exceed maxSlots",
+    path: ["slots"],
+  });
+export type WorktreePoolWarmupParams = z.infer<typeof WorktreePoolWarmupParamsSchema>;
+
+export const WorktreePoolAcquireParamsSchema = z.object({
+  repoPath: z.string().min(1),
+  poolRoot: z.string().min(1),
+  branch: SafeGitRefSchema,
+  baseRef: SafeGitRefSchema.optional(),
+  ownerLabel: z.string().trim().min(1).max(160).optional(),
+  workstreamId: z.string().trim().min(1).max(160).optional(),
+  autoExpandMax: z
+    .number()
+    .int()
+    .min(WORKTREE_POOL_MIN_SLOTS)
+    .max(WORKTREE_POOL_MAX_SLOTS)
+    .optional(),
+  cowStrategy: CowStrategySchema.optional(),
+  includePaths: z.array(z.string().min(1)).max(64).optional(),
+});
+export type WorktreePoolAcquireParams = z.infer<typeof WorktreePoolAcquireParamsSchema>;
+
+export const WorktreePoolReleaseParamsSchema = z.object({
+  repoPath: z.string().min(1),
+  poolRoot: z.string().min(1),
+  slotIdOrPath: z.string().min(1),
+  baseRef: SafeGitRefSchema.optional(),
+  deleteBranch: z.boolean().default(false),
+});
+export type WorktreePoolReleaseParams = z.infer<typeof WorktreePoolReleaseParamsSchema>;
+
+export const WorktreePoolWarmupResultSchema = WorktreePoolStatusSchema.extend({
+  createdSlotIds: z.array(z.string()),
+  repairedSlotIds: z.array(z.string()),
+  preservedBusySlotIds: z.array(z.string()),
+  durationMs: z.number().nonnegative(),
+});
+export type WorktreePoolWarmupResult = z.infer<typeof WorktreePoolWarmupResultSchema>;
+
+export const WorktreePoolAcquireResultSchema = z.object({
+  slot: WorktreePoolSlotSchema,
+  worktreePath: z.string().min(1),
+  branch: z.string().min(1),
+  headOid: z.string().min(1),
+  baseRef: z.string().min(1),
+  expanded: z.boolean(),
+  preservedNodeModules: z.boolean(),
+  lockfileMatched: z.boolean(),
+  durationMs: z.number().nonnegative(),
+});
+export type WorktreePoolAcquireResult = z.infer<typeof WorktreePoolAcquireResultSchema>;
+
+export const WorktreePoolReleaseResultSchema = z.object({
+  slot: WorktreePoolSlotSchema,
+  released: z.boolean(),
+  deletedBranch: z.string().nullable(),
+  preservedNodeModules: z.boolean(),
+  durationMs: z.number().nonnegative(),
+});
+export type WorktreePoolReleaseResult = z.infer<typeof WorktreePoolReleaseResultSchema>;

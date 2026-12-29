@@ -421,6 +421,140 @@ export function registerGitPtyCommands(ctx: CliContext): void {
         g.json,
       );
     });
+  const poolCmd = wtCmd
+    .command("pool")
+    .description("Manage Pre-Warmed Git Worktree Pools for sub-second branch acquisition with CoW/hardlinked dependency preservation");
+  const resolvePoolRootOpt = (opts: { pool?: string; poolRoot?: string }): string => {
+    const raw = opts.pool ?? opts.poolRoot;
+    if (!raw || !String(raw).trim()) {
+      throw new Error("Missing required option: --pool <dir>");
+    }
+    return normalizeRemotePathInput(String(raw));
+  };
+  poolCmd
+    .command("status")
+    .description("Inspect live Pre-Warmed Worktree Pool slot states, HEAD OIDs, and active branches")
+    .option("--node <nodeId>", "Target node ID (auto-resolved when a single online node exists)")
+    .requiredOption("--repo <dir>", "Absolute path to the base Git repository")
+    .option("--pool <dir>", "Absolute path to the worktree pool root directory")
+    .option("--pool-root <dir>", "Alias for --pool")
+    .action(async (opts) => {
+      const g = program.opts<{ json: boolean }>();
+      const nodeId = await resolveOnlineNodeId(hubApi, opts.node);
+      const qs = new URLSearchParams({
+        nodeId,
+        repoPath: normalizeRemotePathInput(String(opts.repo)),
+        poolRoot: resolvePoolRootOpt(opts),
+      }).toString();
+      printOut(await hubApi(`/api/v1/worktrees/pool/status?${qs}`), g.json);
+    });
+  poolCmd
+    .command("warmup")
+    .description("Pre-warm detached worktree pool slots (1..8) with CoW/hardlinked node_modules preservation")
+    .option("--node <nodeId>", "Target node ID (auto-resolved when a single online node exists)")
+    .requiredOption("--repo <dir>", "Absolute path to the base Git repository")
+    .option("--pool <dir>", "Absolute path to the worktree pool root directory")
+    .option("--pool-root <dir>", "Alias for --pool")
+    .option("--slots <n>", "Number of slots to warm (1..8)", "2")
+    .option("--max-slots <n>", "Maximum pool slot capacity (1..8)")
+    .option("--base <ref>", "Optional base Git ref (defaults to repo HEAD)")
+    .option("--cow <strategy>", "Optional CoW strategy override: apfs|reflink|none")
+    .option("--include <csv>", "Optional comma-separated extra relative paths to copy into slots")
+    .action(async (opts) => {
+      const g = program.opts<{ json: boolean }>();
+      const nodeId = await resolveOnlineNodeId(hubApi, opts.node);
+      const slots = parseBoundedIntOption(opts.slots, "--slots", 1, 8);
+      const maxSlots =
+        opts.maxSlots !== undefined
+          ? parseBoundedIntOption(opts.maxSlots, "--max-slots", 1, 8)
+          : undefined;
+      const includePaths = splitCsv(opts.include);
+      printOut(
+        await hubApi(`/api/v1/worktrees/pool/warmup`, {
+          method: "POST",
+          body: JSON.stringify({
+            nodeId,
+            repoPath: normalizeRemotePathInput(String(opts.repo)),
+            poolRoot: resolvePoolRootOpt(opts),
+            slots,
+            ...(maxSlots !== undefined ? { maxSlots } : {}),
+            ...(opts.base ? { baseRef: String(opts.base).trim() } : {}),
+            ...(opts.cow ? { cowStrategy: String(opts.cow).trim() } : {}),
+            ...(includePaths && includePaths.length > 0 ? { includePaths } : {}),
+          }),
+        }),
+        g.json,
+      );
+    });
+  poolCmd
+    .command("acquire")
+    .description("Acquire an idle pre-warmed worktree slot onto a target branch in < 1s")
+    .option("--node <nodeId>", "Target node ID (auto-resolved when a single online node exists)")
+    .requiredOption("--repo <dir>", "Absolute path to the base Git repository")
+    .option("--pool <dir>", "Absolute path to the worktree pool root directory")
+    .option("--pool-root <dir>", "Alias for --pool")
+    .requiredOption("--branch <branch>", "Branch name to check out in the acquired slot")
+    .option("--base <ref>", "Optional base Git ref (defaults to repo HEAD)")
+    .option("--owner <label>", "Optional owner label (e.g. bot or task identifier)")
+    .option("--workstream <workstreamId>", "Optional workstream ID for automatic cleanup on archive")
+    .option("--auto-expand-max <n>", "Optionally expand pool up to N slots (1..8) if all are busy")
+    .action(async (opts) => {
+      const g = program.opts<{ json: boolean }>();
+      const nodeId = await resolveOnlineNodeId(hubApi, opts.node);
+      const autoExpandMax =
+        opts.autoExpandMax !== undefined
+          ? parseBoundedIntOption(opts.autoExpandMax, "--auto-expand-max", 1, 8)
+          : undefined;
+      printOut(
+        await hubApi(`/api/v1/worktrees/pool/acquire`, {
+          method: "POST",
+          body: JSON.stringify({
+            nodeId,
+            repoPath: normalizeRemotePathInput(String(opts.repo)),
+            poolRoot: resolvePoolRootOpt(opts),
+            branch: String(opts.branch).trim(),
+            ...(opts.base ? { baseRef: String(opts.base).trim() } : {}),
+            ...(opts.owner ? { ownerLabel: String(opts.owner).trim() } : {}),
+            ...(opts.workstream ? { workstreamId: String(opts.workstream).trim() } : {}),
+            ...(autoExpandMax !== undefined ? { autoExpandMax } : {}),
+          }),
+        }),
+        g.json,
+      );
+    });
+  poolCmd
+    .command("release")
+    .description("Reset, clean untracked files (preserving node_modules), detach, and return a slot to idle")
+    .option("--node <nodeId>", "Target node ID (auto-resolved when a single online node exists)")
+    .requiredOption("--repo <dir>", "Absolute path to the base Git repository")
+    .option("--pool <dir>", "Absolute path to the worktree pool root directory")
+    .option("--pool-root <dir>", "Alias for --pool")
+    .requiredOption("--slot <slotIdOrPath>", "Pool slot ID (e.g. slot-1) or absolute slot worktree path")
+    .option("--base <ref>", "Optional base Git ref to detach back to")
+    .option("--delete-branch", "Delete the temporary branch after detaching", false)
+    .action(async (opts) => {
+      const g = program.opts<{ json: boolean }>();
+      const nodeId = await resolveOnlineNodeId(hubApi, opts.node);
+      const rawSlot = String(opts.slot).trim();
+      const slotIdOrPath =
+        rawSlot.includes("/") || rawSlot.includes("\\")
+          ? normalizeRemotePathInput(rawSlot)
+          : rawSlot;
+      printOut(
+        await hubApi(`/api/v1/worktrees/pool/release`, {
+          method: "POST",
+          body: JSON.stringify({
+            nodeId,
+            repoPath: normalizeRemotePathInput(String(opts.repo)),
+            poolRoot: resolvePoolRootOpt(opts),
+            slotIdOrPath,
+            ...(opts.base ? { baseRef: String(opts.base).trim() } : {}),
+            ...(opts.deleteBranch ? { deleteBranch: true } : {}),
+          }),
+        }),
+        g.json,
+      );
+    });
   const ptyCmd = program.command("pty").description("Manage remote persistent interactive & herdr-core (hc) terminals");
   ptyCmd
     .command("list")

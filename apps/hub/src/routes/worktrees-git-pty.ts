@@ -14,6 +14,10 @@ import {
   WorktreeDiscardParamsSchema,
   WorktreeListParamsSchema,
   WorktreeLiveDiffModeSchema,
+  WorktreePoolAcquireParamsSchema,
+  WorktreePoolReleaseParamsSchema,
+  WorktreePoolStatusParamsSchema,
+  WorktreePoolWarmupParamsSchema,
   WorktreePrStatusParamsSchema,
   WorktreePushParamsSchema,
   WorktreeRemoveParamsSchema,
@@ -30,6 +34,10 @@ import {
   type WorktreeCommitResult,
   type WorktreeDiscardResult,
   type WorktreeLiveDiffResult,
+  type WorktreePoolAcquireResult,
+  type WorktreePoolReleaseResult,
+  type WorktreePoolStatus,
+  type WorktreePoolWarmupResult,
   type WorktreePrStatusResult,
   type WorktreePushResult,
   type WorktreeStatus,
@@ -39,6 +47,8 @@ import {
   assertSafeGitRef,
   classifyNodeFsRpcError,
   hasGitPathSegment,
+  isAbsoluteRemotePath,
+  isFilesystemRootPath,
   isPathPlatformCompatible,
   isUnderRemoteRoot,
   normalizeRemotePath,
@@ -862,6 +872,325 @@ export function registerWorktreesGitPtyRoutes(app: Hono, ctx: HubContext): void 
       timeoutMs: 30_000,
     });
     return c.json(res);
+  });
+
+  // ---------- Pre-Warmed Git Worktree Pool & Automatic Workstream Cleanup Hooks ----------
+
+  interface TrackedWorkstreamPoolLease {
+    nodeId: string;
+    repoPath: string;
+    poolRoot: string;
+    slotId: string;
+    worktreePath: string;
+    baseRef?: string;
+    workstreamId: string;
+  }
+
+  const poolLeasesByWorkstream = new Map<string, Map<string, TrackedWorkstreamPoolLease>>();
+
+  const makePoolLeaseKey = (nodeId: string, poolRoot: string, slotId: string): string =>
+    `${nodeId}\0${poolRoot}\0${slotId}`;
+
+  const trackWorkstreamPoolLease = (lease: TrackedWorkstreamPoolLease): void => {
+    let bucket = poolLeasesByWorkstream.get(lease.workstreamId);
+    if (!bucket) {
+      bucket = new Map();
+      poolLeasesByWorkstream.set(lease.workstreamId, bucket);
+    }
+    bucket.set(makePoolLeaseKey(lease.nodeId, lease.poolRoot, lease.slotId), lease);
+  };
+
+  const untrackPoolLease = (nodeId: string, poolRoot: string, slotIdOrPath: string): void => {
+    for (const [wsId, bucket] of poolLeasesByWorkstream.entries()) {
+      for (const [key, lease] of bucket.entries()) {
+        if (
+          lease.nodeId === nodeId &&
+          lease.poolRoot === poolRoot &&
+          (lease.slotId === slotIdOrPath || lease.worktreePath === slotIdOrPath)
+        ) {
+          bucket.delete(key);
+        }
+      }
+      if (bucket.size === 0) {
+        poolLeasesByWorkstream.delete(wsId);
+      }
+    }
+  };
+
+  const releaseWorkstreamPoolLeases = async (workstreamId: string): Promise<void> => {
+    const bucket = poolLeasesByWorkstream.get(workstreamId);
+    if (!bucket || bucket.size === 0) return;
+    const leases = [...bucket.values()];
+    poolLeasesByWorkstream.delete(workstreamId);
+    await Promise.allSettled(
+      leases.map(async (lease) => {
+        if (!ctx.nodeBridge.isNodeConnected(lease.nodeId)) return;
+        await ctx.nodeBridge.callNodeRpc<WorktreePoolReleaseResult>(
+          lease.nodeId,
+          "worktree.pool.release",
+          {
+            repoPath: lease.repoPath,
+            poolRoot: lease.poolRoot,
+            slotIdOrPath: lease.slotId,
+            ...(lease.baseRef ? { baseRef: lease.baseRef } : {}),
+            deleteBranch: false,
+          },
+          { priority: "normal", timeoutMs: 30_000 },
+        );
+      }),
+    );
+  };
+
+  // Automatic Workstream cleanup hook: release acquired pool slots when a workstream is archived/deleted
+  const originalBroadcastWorkstreamUpdate = ctx.broadcastWorkstreamUpdate;
+  ctx.broadcastWorkstreamUpdate = (workstreamId, action, extra) => {
+    originalBroadcastWorkstreamUpdate(workstreamId, action, extra);
+    if (action === "archived" || action === "deleted") {
+      void releaseWorkstreamPoolLeases(workstreamId);
+    }
+  };
+
+  const resolvePoolNode = (rawNodeId?: string | null) => {
+    const trimmed = typeof rawNodeId === "string" ? rawNodeId.trim() : "";
+    if (trimmed) {
+      const node = ctx.orchestrator.getNode(trimmed);
+      if (!node) {
+        return {
+          error: {
+            status: 404 as const,
+            body: { error: "NODE_NOT_FOUND", message: `Unknown node: ${trimmed}` },
+          },
+        };
+      }
+      return { node };
+    }
+    const onlineNodes = ctx.orchestrator
+      .listNodes()
+      .filter((n) => n.status === "online" && ctx.nodeBridge.isNodeConnected(n.id));
+    if (onlineNodes.length === 1) {
+      return { node: onlineNodes[0]! };
+    }
+    if (onlineNodes.length === 0) {
+      return {
+        error: {
+          status: 503 as const,
+          body: { error: "NODE_OFFLINE", message: "No online node available for worktree pool operation" },
+        },
+      };
+    }
+    return {
+      error: {
+        status: 400 as const,
+        body: {
+          error: "MISSING_NODE_ID",
+          message: `Multiple online nodes detected (${onlineNodes.map((n) => n.id).join(", ")}); specify nodeId explicitly.`,
+        },
+      },
+    };
+  };
+
+  const validatePoolPathForNode = (
+    node: { id: string; platform: string; allowedRoots: string[] },
+    rawPath: string,
+    label: string,
+  ): { status: 400; body: { error: string; message: string } } | null => {
+    const trimmed = rawPath.trim();
+    if (!trimmed || trimmed.includes("\0")) {
+      return {
+        status: 400,
+        body: { error: "INVALID_PATH", message: `${label} must be a non-empty path` },
+      };
+    }
+    if (hasGitPathSegment(trimmed) || hasGitPathSegment(normalizeRemotePath(node.platform, trimmed))) {
+      return {
+        status: 400,
+        body: {
+          error: "INVALID_PATH",
+          message: `${label} "${trimmed}" contains a disallowed .git path segment.`,
+        },
+      };
+    }
+    if (isFilesystemRootPath(node.platform, trimmed)) {
+      return {
+        status: 400,
+        body: {
+          error: "INVALID_PATH",
+          message: `${label} "${trimmed}" must not be a filesystem root.`,
+        },
+      };
+    }
+    if (
+      !isPathPlatformCompatible(node.platform, trimmed) ||
+      (node.allowedRoots.length > 0 && !isUnderRemoteRoot(node.platform, trimmed, node.allowedRoots))
+    ) {
+      return {
+        status: 400,
+        body: {
+          error: "PATH_OUTSIDE_ALLOWED_ROOTS",
+          message: `${label} "${trimmed}" is outside allowedRoots for node "${node.id}".`,
+        },
+      };
+    }
+    return null;
+  };
+
+  const classifyPoolRpcError = (
+    err: unknown,
+  ): { status: 400 | 403 | 404 | 409 | 503; body: { error: string; message: string } } | null => {
+    if (err instanceof Error) {
+      const msg = err.message;
+      if (/\bWORKTREE_POOL_EXHAUSTED\b/.test(msg)) {
+        return { status: 409, body: { error: "WORKTREE_POOL_EXHAUSTED", message: msg } };
+      }
+      if (/\bWORKTREE_POOL_SLOT_NOT_FOUND\b/.test(msg)) {
+        return { status: 404, body: { error: "WORKTREE_POOL_SLOT_NOT_FOUND", message: msg } };
+      }
+      if (/\bWORKTREE_POOL_INVALID_PATH\b/.test(msg)) {
+        return { status: 400, body: { error: "WORKTREE_POOL_INVALID_PATH", message: msg } };
+      }
+      if (/\bWORKTREE_POOL_LOCK_TIMEOUT\b/.test(msg)) {
+        return { status: 503, body: { error: "WORKTREE_POOL_LOCK_TIMEOUT", message: msg } };
+      }
+    }
+    const mapped = classifyNodeFsRpcError(err, { notFoundCode: "INVALID_WORKTREE_PATH" });
+    if (mapped) return mapped;
+    if (err instanceof Error) {
+      return { status: 400, body: { error: "GIT_OPERATION_FAILED", message: err.message } };
+    }
+    return null;
+  };
+
+  app.get("/api/v1/worktrees/pool/status", async (c) => {
+    try {
+      const resolved = resolvePoolNode(c.req.query("nodeId"));
+      if (resolved.error) return c.json(resolved.error.body, resolved.error.status);
+      const { node } = resolved;
+
+      const parsed = WorktreePoolStatusParamsSchema.parse({
+        repoPath: c.req.query("repoPath")?.trim() ?? "",
+        poolRoot: c.req.query("poolRoot")?.trim() ?? "",
+      });
+      const repoErr = validatePoolPathForNode(node, parsed.repoPath, "repoPath");
+      if (repoErr) return c.json(repoErr.body, repoErr.status);
+      const poolErr = validatePoolPathForNode(node, parsed.poolRoot, "poolRoot");
+      if (poolErr) return c.json(poolErr.body, poolErr.status);
+
+      const res = await ctx.nodeBridge.callNodeRpc<WorktreePoolStatus>(
+        node.id,
+        "worktree.pool.status",
+        parsed,
+        { priority: "normal", timeoutMs: 20_000 },
+      );
+      return c.json({ nodeId: node.id, ...res });
+    } catch (err) {
+      const mapped = classifyPoolRpcError(err);
+      if (mapped) return c.json(mapped.body, mapped.status);
+      throw err;
+    }
+  });
+
+  app.post("/api/v1/worktrees/pool/warmup", async (c) => {
+    try {
+      const raw = (await c.req.json()) as Record<string, unknown>;
+      const resolved = resolvePoolNode(typeof raw.nodeId === "string" ? raw.nodeId : undefined);
+      if (resolved.error) return c.json(resolved.error.body, resolved.error.status);
+      const { node } = resolved;
+
+      const parsed = WorktreePoolWarmupParamsSchema.parse(raw);
+      const repoErr = validatePoolPathForNode(node, parsed.repoPath, "repoPath");
+      if (repoErr) return c.json(repoErr.body, repoErr.status);
+      const poolErr = validatePoolPathForNode(node, parsed.poolRoot, "poolRoot");
+      if (poolErr) return c.json(poolErr.body, poolErr.status);
+      if (parsed.baseRef) assertSafeGitRef(parsed.baseRef, "baseRef");
+
+      const res = await ctx.nodeBridge.callNodeRpc<WorktreePoolWarmupResult>(
+        node.id,
+        "worktree.pool.warmup",
+        parsed,
+        { priority: "normal", timeoutMs: 180_000 },
+      );
+      return c.json({ nodeId: node.id, ...res });
+    } catch (err) {
+      const mapped = classifyPoolRpcError(err);
+      if (mapped) return c.json(mapped.body, mapped.status);
+      throw err;
+    }
+  });
+
+  app.post("/api/v1/worktrees/pool/acquire", async (c) => {
+    try {
+      const raw = (await c.req.json()) as Record<string, unknown>;
+      const resolved = resolvePoolNode(typeof raw.nodeId === "string" ? raw.nodeId : undefined);
+      if (resolved.error) return c.json(resolved.error.body, resolved.error.status);
+      const { node } = resolved;
+
+      const parsed = WorktreePoolAcquireParamsSchema.parse(raw);
+      const repoErr = validatePoolPathForNode(node, parsed.repoPath, "repoPath");
+      if (repoErr) return c.json(repoErr.body, repoErr.status);
+      const poolErr = validatePoolPathForNode(node, parsed.poolRoot, "poolRoot");
+      if (poolErr) return c.json(poolErr.body, poolErr.status);
+      assertSafeGitRef(parsed.branch, "branch");
+      if (parsed.baseRef) assertSafeGitRef(parsed.baseRef, "baseRef");
+
+      const res = await ctx.nodeBridge.callNodeRpc<WorktreePoolAcquireResult>(
+        node.id,
+        "worktree.pool.acquire",
+        parsed,
+        { priority: "normal", timeoutMs: 60_000 },
+      );
+      if (parsed.workstreamId) {
+        trackWorkstreamPoolLease({
+          nodeId: node.id,
+          repoPath: parsed.repoPath,
+          poolRoot: parsed.poolRoot,
+          slotId: res.slot.slotId,
+          worktreePath: res.worktreePath,
+          ...(parsed.baseRef ? { baseRef: parsed.baseRef } : {}),
+          workstreamId: parsed.workstreamId,
+        });
+      }
+      return c.json({ nodeId: node.id, ...res });
+    } catch (err) {
+      const mapped = classifyPoolRpcError(err);
+      if (mapped) return c.json(mapped.body, mapped.status);
+      throw err;
+    }
+  });
+
+  app.post("/api/v1/worktrees/pool/release", async (c) => {
+    try {
+      const raw = (await c.req.json()) as Record<string, unknown>;
+      const resolved = resolvePoolNode(typeof raw.nodeId === "string" ? raw.nodeId : undefined);
+      if (resolved.error) return c.json(resolved.error.body, resolved.error.status);
+      const { node } = resolved;
+
+      const parsed = WorktreePoolReleaseParamsSchema.parse(raw);
+      const repoErr = validatePoolPathForNode(node, parsed.repoPath, "repoPath");
+      if (repoErr) return c.json(repoErr.body, repoErr.status);
+      const poolErr = validatePoolPathForNode(node, parsed.poolRoot, "poolRoot");
+      if (poolErr) return c.json(poolErr.body, poolErr.status);
+      if (isAbsoluteRemotePath(node.platform, parsed.slotIdOrPath)) {
+        const slotErr = validatePoolPathForNode(node, parsed.slotIdOrPath, "slotIdOrPath");
+        if (slotErr) return c.json(slotErr.body, slotErr.status);
+      }
+      if (parsed.baseRef) assertSafeGitRef(parsed.baseRef, "baseRef");
+
+      const res = await ctx.nodeBridge.callNodeRpc<WorktreePoolReleaseResult>(
+        node.id,
+        "worktree.pool.release",
+        parsed,
+        { priority: "normal", timeoutMs: 30_000 },
+      );
+      untrackPoolLease(node.id, parsed.poolRoot, parsed.slotIdOrPath);
+      if (res.slot?.slotId) {
+        untrackPoolLease(node.id, parsed.poolRoot, res.slot.slotId);
+      }
+      return c.json({ nodeId: node.id, ...res });
+    } catch (err) {
+      const mapped = classifyPoolRpcError(err);
+      if (mapped) return c.json(mapped.body, mapped.status);
+      throw err;
+    }
   });
 
   // ---------- Phase 3: Live herdr-core PTY Terminal ----------
