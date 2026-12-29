@@ -337,6 +337,8 @@ export interface HubServerOptions {
   providerQuotaPolicy?: Partial<ProviderQuotaPolicy>;
   /** Background refresh interval for safe native CLI quota adapters (0 disables; minimum 15m when enabled). */
   quotaBackgroundRefreshIntervalMs?: number;
+  /** Optional additional canonicalized directories permitted for custom quota provider auth.tokenFilePath. */
+  customQuotaAllowedTokenDirs?: string[];
 }
 
 export interface WorkstreamClosureReport {
@@ -1083,7 +1085,11 @@ export interface HubContext {
   getWsNodeUrl(): string;
   getLocalHealthBaseUrl(): string;
   resolveRequestBaseUrl(headers?: { host?: string; xForwardedProto?: string }): string;
-  isOriginAllowed(origin: string, requestHost?: string): boolean;
+  isOriginAllowed(
+    origin: string,
+    requestHost?: string,
+    requestScheme?: "http:" | "https:",
+  ): boolean;
   isControlRequestAuthorized(
     headers: ControlAuthHeaders,
     queryToken?: string | null,

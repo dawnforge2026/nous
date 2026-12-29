@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { Bot, InlineKeyboard, InputFile } from "grammy";
-import type { ArtifactBridge, ChannelAdapter } from "@nous/channel-sdk";
+import type { ArtifactBridge, ChannelAdapter, NonOwnerPolicyMode } from "@nous/channel-sdk";
 import type {
   ChannelCapabilities,
   InboundAttachment,
@@ -90,7 +90,33 @@ export interface TelegramChannelOptions {
   transport?: TelegramTransport;
   /** Minimum interval (ms) between streaming message edits for the same editMessageId (default 1000ms). */
   editThrottleMs?: number;
+  /** Idle TTL (ms) after which streaming edit states are evicted from memory (default 600_000ms). */
+  editStateTtlMs?: number;
+  /** Hard cap on concurrent tracked `streamingEdits` entries (default 2000). */
+  maxStreamingEditEntries?: number;
+  /**
+   * Controls pre-auth attachment download behavior for non-owner senders.
+   * When `"ignore"` (default), remote media/files from non-owners are never downloaded or uploaded.
+   */
+  nonOwnerMode?: NonOwnerPolicyMode;
+  /**
+   * Optional pre-download authorization hook. When provided, overrides `nonOwnerMode` for deciding
+   * whether inbound attachments should be downloaded before dispatching the envelope.
+   */
+  shouldDownloadAttachment?: (ctx: {
+    senderId: string;
+    isOwner: boolean;
+    chatId: string;
+  }) => boolean;
 }
+
+export const MAX_TELEGRAM_TEXT_LENGTH = 4096;
+export const MAX_TELEGRAM_DOWNLOAD_BYTES = 20 * 1024 * 1024;
+const DEFAULT_EDIT_STATE_TTL_MS = 10 * 60_000;
+const DEFAULT_MAX_STREAMING_EDIT_ENTRIES = 2_000;
+const DEFAULT_TELEGRAM_RATE_LIMIT_RETRIES = 3;
+const MAX_TELEGRAM_RETRY_AFTER_MS = 60_000;
+const DEFAULT_POLLING_HEALTHY_RESET_MS = 60_000;
 
 export const TELEGRAM_CAPABILITIES: ChannelCapabilities = {
   streamingEdit: true,
@@ -272,11 +298,113 @@ function isSilentNoReplyMarkdown(markdown: string): boolean {
   return trimmed === "NO_REPLY" || trimmed === "`NO_REPLY`";
 }
 
+/**
+ * Redacts Telegram Bot API credentials (`bot<token>` and raw `<token>`) from error messages/causes
+ * so secrets never leak into logs, session events, or UI notifications.
+ */
+export function redactTelegramBotToken(text: string, botToken: string): string {
+  if (!text) return text;
+  let redacted = text;
+  if (botToken) {
+    redacted = redacted.split(`bot${botToken}`).join("bot[REDACTED]");
+    redacted = redacted.split(botToken).join("[REDACTED]");
+  }
+  redacted = redacted.replace(/\/bot\d+:[A-Za-z0-9_-]+/g, "/bot[REDACTED]");
+  return redacted;
+}
+
+function sanitizeTelegramError(err: unknown, botToken: string, prefix?: string): Error {
+  const rawMsg = err instanceof Error ? err.message : String(err ?? "unknown error");
+  const safeMsg = redactTelegramBotToken(rawMsg, botToken);
+  const message = prefix ? `${prefix}: ${safeMsg}` : safeMsg;
+  const causeRaw =
+    err instanceof Error && "cause" in err ? (err as { cause?: unknown }).cause : undefined;
+  if (causeRaw !== undefined) {
+    const safeCause = sanitizeTelegramError(causeRaw, botToken);
+    return new Error(message, { cause: safeCause });
+  }
+  return new Error(message);
+}
+
+function extractTelegramRetryAfterMs(err: unknown, attempt: number): number | null {
+  if (!err || typeof err !== "object") return null;
+  const rec = err as Record<string, unknown>;
+  const params =
+    rec.parameters && typeof rec.parameters === "object"
+      ? (rec.parameters as Record<string, unknown>)
+      : undefined;
+  const retryAfterParam = params?.retry_after;
+  if (typeof retryAfterParam === "number" && Number.isFinite(retryAfterParam) && retryAfterParam > 0) {
+    return Math.min(MAX_TELEGRAM_RETRY_AFTER_MS, Math.ceil(retryAfterParam * 1000));
+  }
+
+  const msg = err instanceof Error ? err.message : String(err ?? "");
+  const msgMatch = /retry after\s+(\d+)/i.exec(msg);
+  if (msgMatch) {
+    const sec = Number(msgMatch[1]);
+    if (Number.isFinite(sec) && sec > 0) {
+      return Math.min(MAX_TELEGRAM_RETRY_AFTER_MS, Math.ceil(sec * 1000));
+    }
+  }
+
+  const is429 =
+    rec.error_code === 429 ||
+    rec.status === 429 ||
+    /\b429\b|too many requests/i.test(msg);
+  if (!is429) return null;
+  return Math.min(15_000, 1_000 * 2 ** attempt);
+}
+
+/**
+ * Splits text so every chunk respects Telegram's hard 4096-character limit without
+ * splitting UTF-16 surrogate pairs in half.
+ */
+export function splitTelegramText(
+  text: string,
+  maxChars = MAX_TELEGRAM_TEXT_LENGTH,
+): string[] {
+  const limit = Math.max(64, Math.trunc(maxChars));
+  if (text.length <= limit) return [text];
+
+  const chunks: string[] = [];
+  let offset = 0;
+  while (offset < text.length) {
+    if (text.length - offset <= limit) {
+      chunks.push(text.slice(offset));
+      break;
+    }
+    let end = offset + limit;
+    // Prefer splitting cleanly at a newline within the second half of the window
+    const newlineIdx = text.lastIndexOf("\n", end);
+    if (newlineIdx > offset + Math.floor(limit / 2)) {
+      end = newlineIdx;
+    }
+    // Avoid splitting a UTF-16 surrogate pair
+    const lastCode = text.charCodeAt(end - 1);
+    if (lastCode >= 0xd800 && lastCode <= 0xdbff && end > offset + 1) {
+      end -= 1;
+    }
+    chunks.push(text.slice(offset, end));
+    offset = text[end] === "\n" ? end + 1 : end;
+  }
+  return chunks;
+}
+
 export interface GrammyTransportOptions {
   /** Optional custom Bot instance (for offline testing of start crash guard / reply_to_message). */
   bot?: Bot;
   /** Base backoff delay (ms) before restarting crashed polling loop (default 1000ms). */
   restartBackoffBaseMs?: number;
+  /** Duration (ms) polling must remain healthy before resetting `restartAttempt` to 0 (default 60_000ms). */
+  healthyResetMs?: number;
+  /** Maximum retries on Telegram HTTP 429 (`parameters.retry_after`) (default 3). */
+  maxRateLimitRetries?: number;
+  /** Maximum streaming download size cap in bytes for `downloadFile` (default 20 MiB). */
+  maxDownloadBytes?: number;
+  /** Optional custom `fetch` implementation for deterministic offline download tests. */
+  fetchImpl?: typeof fetch;
+  /** Optional custom sleep function for deterministic offline retry tests. */
+  sleepImpl?: (ms: number) => Promise<void>;
   /** Optional error hook invoked when `bot.start()` rejects before backoff restart. */
   onPollingError?: (err: unknown, attempt: number, backoffMs: number) => void;
 }
@@ -290,23 +418,80 @@ export function createGrammyTransport(
 ): TelegramTransport {
   const bot = opts.bot ?? new Bot(botToken);
   const restartBackoffBaseMs = Math.max(10, opts.restartBackoffBaseMs ?? 1_000);
+  const healthyResetMs = Math.max(10, opts.healthyResetMs ?? DEFAULT_POLLING_HEALTHY_RESET_MS);
+  const maxRateLimitRetries = Math.max(
+    0,
+    Math.trunc(opts.maxRateLimitRetries ?? DEFAULT_TELEGRAM_RATE_LIMIT_RETRIES),
+  );
+  const maxDownloadBytes = Math.max(
+    1,
+    Math.trunc(opts.maxDownloadBytes ?? MAX_TELEGRAM_DOWNLOAD_BYTES),
+  );
+  const fetchImpl = opts.fetchImpl ?? fetch;
+  const sleepImpl =
+    opts.sleepImpl ??
+    ((ms: number) =>
+      new Promise<void>((resolve) => {
+        const t = setTimeout(resolve, ms);
+        t.unref?.();
+      }));
+
   let started = false;
   let stopped = false;
+  let handlersRegistered = false;
+  let activeHandlers: {
+    onMessage: (evt: TelegramRawMessage) => Promise<void>;
+    onCallback: (evt: TelegramRawCallback) => Promise<void>;
+  } | null = null;
   let restartTimer: NodeJS.Timeout | null = null;
+  let healthyResetTimer: NodeJS.Timeout | null = null;
   let restartAttempt = 0;
+
+  const clearHealthyResetTimer = (): void => {
+    if (healthyResetTimer) {
+      clearTimeout(healthyResetTimer);
+      healthyResetTimer = null;
+    }
+  };
+
+  const withRateLimitRetry = async <T>(fn: () => Promise<T>): Promise<T> => {
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        return await fn();
+      } catch (err) {
+        const delayMs = extractTelegramRetryAfterMs(err, attempt);
+        if (delayMs !== null && attempt < maxRateLimitRetries && !stopped) {
+          await sleepImpl(delayMs);
+          continue;
+        }
+        throw err;
+      }
+    }
+  };
 
   const startPollingLoop = (): void => {
     if (stopped) return;
+    clearHealthyResetTimer();
+    healthyResetTimer = setTimeout(() => {
+      healthyResetTimer = null;
+      if (!stopped) {
+        restartAttempt = 0;
+      }
+    }, healthyResetMs);
+    healthyResetTimer.unref?.();
+
     void Promise.resolve(bot.start({ drop_pending_updates: false })).catch((err) => {
+      clearHealthyResetTimer();
       if (stopped) return;
       restartAttempt += 1;
       const backoffMs = Math.min(30_000, restartBackoffBaseMs * 2 ** Math.min(restartAttempt - 1, 5));
+      const safeErr = sanitizeTelegramError(err, botToken);
       if (opts.onPollingError) {
-        opts.onPollingError(err, restartAttempt, backoffMs);
+        opts.onPollingError(safeErr, restartAttempt, backoffMs);
       } else {
         console.error(
           `[telegram] polling crashed (attempt ${restartAttempt}); restarting in ${backoffMs}ms:`,
-          err instanceof Error ? err.message : String(err),
+          safeErr.message,
         );
       }
       restartTimer = setTimeout(() => {
@@ -323,60 +508,75 @@ export function createGrammyTransport(
     async start(handlers) {
       stopped = false;
       restartAttempt = 0;
+      activeHandlers = handlers;
 
-      bot.on("message", async (ctx) => {
-        const msg = ctx.message;
-        const from = msg.from;
-        const largestPhoto = msg.photo?.[msg.photo.length - 1];
-        const doc = msg.document;
-        const reply = msg.reply_to_message;
-        const quotedMessage = reply
-          ? {
-              id: `tg_${msg.chat.id}_${reply.message_id}`,
-              ...(reply.from?.username || reply.from?.first_name
-                ? { senderName: reply.from.username ?? reply.from.first_name }
-                : {}),
-              text:
-                reply.text ??
-                reply.caption ??
-                (reply.photo
-                  ? "[image]"
-                  : reply.document
-                    ? `[file: ${reply.document.file_name ?? "doc"}]`
-                    : ""),
-            }
-          : undefined;
+      if (!handlersRegistered) {
+        handlersRegistered = true;
 
-        await handlers.onMessage({
-          messageId: `tg_${msg.chat.id}_${msg.message_id}`,
-          chatId: String(msg.chat.id),
-          threadId: msg.message_thread_id ? String(msg.message_thread_id) : undefined,
-          fromUserId: from ? String(from.id) : "unknown",
-          fromName: from?.username ?? from?.first_name ?? "unknown",
-          text: msg.text ?? msg.caption ?? (largestPhoto ? "[image]" : doc ? `[file: ${doc.file_name ?? "doc"}]` : ""),
-          fileId: largestPhoto?.file_id ?? doc?.file_id,
-          fileKind: largestPhoto ? "image" : doc ? "file" : undefined,
-          mimeType: largestPhoto ? "image/jpeg" : doc?.mime_type,
-          filename: doc?.file_name,
-          ...(quotedMessage ? { quotedMessage } : {}),
-          timestampMs: msg.date * 1000,
+        bot.on("message", async (ctx) => {
+          const current = activeHandlers;
+          if (!current || stopped) return;
+          const msg = ctx.message;
+          const from = msg.from;
+          const largestPhoto = msg.photo?.[msg.photo.length - 1];
+          const doc = msg.document;
+          const reply = msg.reply_to_message;
+          const quotedMessage = reply
+            ? {
+                id: `tg_${msg.chat.id}_${reply.message_id}`,
+                ...(reply.from?.username || reply.from?.first_name
+                  ? { senderName: reply.from.username ?? reply.from.first_name }
+                  : {}),
+                text:
+                  reply.text ??
+                  reply.caption ??
+                  (reply.photo
+                    ? "[image]"
+                    : reply.document
+                      ? `[file: ${reply.document.file_name ?? "doc"}]`
+                      : ""),
+              }
+            : undefined;
+
+          await current.onMessage({
+            messageId: `tg_${msg.chat.id}_${msg.message_id}`,
+            chatId: String(msg.chat.id),
+            threadId: msg.message_thread_id ? String(msg.message_thread_id) : undefined,
+            fromUserId: from ? String(from.id) : "unknown",
+            fromName: from?.username ?? from?.first_name ?? "unknown",
+            text:
+              msg.text ??
+              msg.caption ??
+              (largestPhoto ? "[image]" : doc ? `[file: ${doc.file_name ?? "doc"}]` : ""),
+            fileId: largestPhoto?.file_id ?? doc?.file_id,
+            fileKind: largestPhoto ? "image" : doc ? "file" : undefined,
+            mimeType: largestPhoto ? "image/jpeg" : doc?.mime_type,
+            filename: doc?.file_name,
+            ...(quotedMessage ? { quotedMessage } : {}),
+            timestampMs: msg.date * 1000,
+          });
         });
-      });
 
-      bot.on("callback_query:data", async (ctx) => {
-        const cq = ctx.callbackQuery;
-        await ctx.answerCallbackQuery().catch(() => undefined);
-        const msg = cq.message;
-        await handlers.onCallback({
-          callbackQueryId: cq.id,
-          chatId: msg ? String(msg.chat.id) : String(cq.from.id),
-          messageId: msg ? String(msg.message_id) : undefined,
-          threadId: msg && "message_thread_id" in msg && msg.message_thread_id ? String(msg.message_thread_id) : undefined,
-          fromUserId: String(cq.from.id),
-          fromName: cq.from.username ?? cq.from.first_name ?? "unknown",
-          data: cq.data,
+        bot.on("callback_query:data", async (ctx) => {
+          const current = activeHandlers;
+          if (!current || stopped) return;
+          const cq = ctx.callbackQuery;
+          await ctx.answerCallbackQuery().catch(() => undefined);
+          const msg = cq.message;
+          await current.onCallback({
+            callbackQueryId: cq.id,
+            chatId: msg ? String(msg.chat.id) : String(cq.from.id),
+            messageId: msg ? String(msg.message_id) : undefined,
+            threadId:
+              msg && "message_thread_id" in msg && msg.message_thread_id
+                ? String(msg.message_thread_id)
+                : undefined,
+            fromUserId: String(cq.from.id),
+            fromName: cq.from.username ?? cq.from.first_name ?? "unknown",
+            data: cq.data,
+          });
         });
-      });
+      }
 
       started = true;
       startPollingLoop();
@@ -384,6 +584,8 @@ export function createGrammyTransport(
 
     async stop() {
       stopped = true;
+      activeHandlers = null;
+      clearHealthyResetTimer();
       if (restartTimer) {
         clearTimeout(restartTimer);
         restartTimer = null;
@@ -395,19 +597,23 @@ export function createGrammyTransport(
     },
 
     async sendMessage({ chatId, threadId, text, buttons }) {
-      const res = await bot.api.sendMessage(Number(chatId), text, {
-        message_thread_id: threadId ? Number(threadId) : undefined,
-        reply_markup: buildInlineKeyboard(buttons),
-      });
+      const res = await withRateLimitRetry(() =>
+        bot.api.sendMessage(Number(chatId), text, {
+          message_thread_id: threadId ? Number(threadId) : undefined,
+          reply_markup: buildInlineKeyboard(buttons),
+        }),
+      );
       return { messageId: `${chatId}:${res.message_id}` };
     },
 
     async editMessage({ chatId, messageId, text, buttons }) {
       const numericMsgId = Number(messageId.includes(":") ? messageId.split(":")[1] : messageId);
       try {
-        await bot.api.editMessageText(Number(chatId), numericMsgId, text, {
-          reply_markup: buildInlineKeyboard(buttons),
-        });
+        await withRateLimitRetry(() =>
+          bot.api.editMessageText(Number(chatId), numericMsgId, text, {
+            reply_markup: buildInlineKeyboard(buttons),
+          }),
+        );
       } catch (err) {
         if (isTelegramMessageNotModifiedError(err)) {
           return;
@@ -418,41 +624,98 @@ export function createGrammyTransport(
 
     async deleteMessage({ chatId, messageId }) {
       const numericMsgId = Number(messageId.includes(":") ? messageId.split(":")[1] : messageId);
-      await bot.api.deleteMessage(Number(chatId), numericMsgId);
+      await withRateLimitRetry(() => bot.api.deleteMessage(Number(chatId), numericMsgId));
     },
 
     async sendPhoto({ chatId, threadId, data, filename, caption }) {
-      const res = await bot.api.sendPhoto(
-        Number(chatId),
-        new InputFile(data, filename ?? "image.png"),
-        {
+      const res = await withRateLimitRetry(() =>
+        bot.api.sendPhoto(Number(chatId), new InputFile(data, filename ?? "image.png"), {
           message_thread_id: threadId ? Number(threadId) : undefined,
           ...(caption ? { caption } : {}),
-        },
+        }),
       );
       return { messageId: `${chatId}:${res.message_id}` };
     },
 
     async sendDocument({ chatId, threadId, data, filename, caption }) {
-      const res = await bot.api.sendDocument(
-        Number(chatId),
-        new InputFile(data, filename ?? "file.bin"),
-        {
+      const res = await withRateLimitRetry(() =>
+        bot.api.sendDocument(Number(chatId), new InputFile(data, filename ?? "file.bin"), {
           message_thread_id: threadId ? Number(threadId) : undefined,
           ...(caption ? { caption } : {}),
-        },
+        }),
       );
       return { messageId: `${chatId}:${res.message_id}` };
     },
 
     async downloadFile(fileId) {
-      const file = await bot.api.getFile(fileId);
+      let file: { file_path?: string };
+      try {
+        file = await withRateLimitRetry(() => bot.api.getFile(fileId));
+      } catch (err) {
+        throw sanitizeTelegramError(err, botToken);
+      }
       if (!file.file_path) throw new Error(`Telegram file ${fileId} has no file_path`);
       const url = `https://api.telegram.org/file/bot${botToken}/${file.file_path}`;
-      const res = await fetch(url, { signal: AbortSignal.timeout(30_000) });
+      let res: Response;
+      try {
+        res = await fetchImpl(url, { signal: AbortSignal.timeout(30_000) });
+      } catch (err) {
+        throw sanitizeTelegramError(err, botToken, "Telegram file download failed");
+      }
       if (!res.ok) throw new Error(`Telegram file download failed (${res.status})`);
+
+      const declaredLength = res.headers.get("content-length");
+      if (declaredLength !== null) {
+        const parsedLength = Number(declaredLength);
+        if (Number.isFinite(parsedLength) && parsedLength > maxDownloadBytes) {
+          await res.body?.cancel().catch(() => undefined);
+          throw new Error(
+            `Telegram file ${fileId} exceeds maximum size cap of ${maxDownloadBytes} bytes`,
+          );
+        }
+      }
+
+      let data: Buffer;
+      if (res.body) {
+        const reader = res.body.getReader();
+        const chunks: Uint8Array[] = [];
+        let totalBytes = 0;
+        try {
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            if (!value) continue;
+            totalBytes += value.byteLength;
+            if (totalBytes > maxDownloadBytes) {
+              await reader.cancel().catch(() => undefined);
+              throw new Error(
+                `Telegram file ${fileId} exceeds maximum size cap of ${maxDownloadBytes} bytes`,
+              );
+            }
+            chunks.push(value);
+          }
+        } catch (err) {
+          throw sanitizeTelegramError(err, botToken);
+        } finally {
+          reader.releaseLock();
+        }
+        data = Buffer.concat(chunks, totalBytes);
+      } else {
+        try {
+          const arr = await res.arrayBuffer();
+          if (arr.byteLength > maxDownloadBytes) {
+            throw new Error(
+              `Telegram file ${fileId} exceeds maximum size cap of ${maxDownloadBytes} bytes`,
+            );
+          }
+          data = Buffer.from(arr);
+        } catch (err) {
+          throw sanitizeTelegramError(err, botToken);
+        }
+      }
+
       return {
-        data: Buffer.from(await res.arrayBuffer()),
+        data,
         mimeType: res.headers.get("content-type") ?? "application/octet-stream",
       };
     },
@@ -629,6 +892,7 @@ interface StreamingEditState {
   lastSignature: string | null;
   pending: { text: string; buttons?: TelegramButtonSpec[][]; signature: string } | null;
   timer: NodeJS.Timeout | null;
+  cleanupTimer: NodeJS.Timeout | null;
   inFlight: Promise<void> | null;
 }
 
@@ -642,6 +906,14 @@ export class TelegramChannelAdapter implements ChannelAdapter {
   private readonly callbackPayloads = new Map<string, StoredCallbackEntry>();
   private readonly callbackTtlMs: number;
   private readonly editThrottleMs: number;
+  private readonly editStateTtlMs: number;
+  private readonly maxStreamingEditEntries: number;
+  private readonly nonOwnerMode: NonOwnerPolicyMode;
+  private readonly shouldDownloadAttachment?: (ctx: {
+    senderId: string;
+    isOwner: boolean;
+    chatId: string;
+  }) => boolean;
   private readonly streamingEdits = new Map<string, StreamingEditState>();
   private onInbound?: (env: InboundEnvelope) => Promise<void>;
 
@@ -651,6 +923,13 @@ export class TelegramChannelAdapter implements ChannelAdapter {
     this.artifactBridge = opts.artifactBridge;
     this.callbackTtlMs = opts.callbackTtlMs ?? DEFAULT_FALLBACK_CALLBACK_TTL_MS;
     this.editThrottleMs = opts.editThrottleMs ?? 1_000;
+    this.editStateTtlMs = opts.editStateTtlMs ?? DEFAULT_EDIT_STATE_TTL_MS;
+    this.maxStreamingEditEntries = Math.max(
+      1,
+      Math.trunc(opts.maxStreamingEditEntries ?? DEFAULT_MAX_STREAMING_EDIT_ENTRIES),
+    );
+    this.nonOwnerMode = opts.nonOwnerMode ?? "ignore";
+    this.shouldDownloadAttachment = opts.shouldDownloadAttachment;
     if (opts.transport) {
       this.transport = opts.transport;
     } else {
@@ -659,6 +938,10 @@ export class TelegramChannelAdapter implements ChannelAdapter {
       }
       this.transport = createGrammyTransport(opts.botToken);
     }
+  }
+
+  public get trackedStreamingEditCount(): number {
+    return this.streamingEdits.size;
   }
 
   public async start(onInbound: (env: InboundEnvelope) => Promise<void>): Promise<void> {
@@ -671,6 +954,11 @@ export class TelegramChannelAdapter implements ChannelAdapter {
 
   public async stop(): Promise<void> {
     await this.flushStreamingEdits();
+    for (const [key, state] of this.streamingEdits.entries()) {
+      if (state.timer) clearTimeout(state.timer);
+      if (state.cleanupTimer) clearTimeout(state.cleanupTimer);
+      this.streamingEdits.delete(key);
+    }
     this.onInbound = undefined;
     await this.transport.stop();
   }
@@ -683,6 +971,10 @@ export class TelegramChannelAdapter implements ChannelAdapter {
       if (state.timer) {
         clearTimeout(state.timer);
         state.timer = null;
+      }
+      if (state.cleanupTimer) {
+        clearTimeout(state.cleanupTimer);
+        state.cleanupTimer = null;
       }
       if (state.inFlight) {
         await state.inFlight.catch(() => undefined);
@@ -698,6 +990,46 @@ export class TelegramChannelAdapter implements ChannelAdapter {
     }
   }
 
+  private scheduleEditStateEviction(messageId: string, state: StreamingEditState): void {
+    if (state.cleanupTimer) {
+      clearTimeout(state.cleanupTimer);
+      state.cleanupTimer = null;
+    }
+    if (this.editStateTtlMs <= 0) return;
+    state.cleanupTimer = setTimeout(() => {
+      const current = this.streamingEdits.get(messageId);
+      if (!current || current !== state) return;
+      current.cleanupTimer = null;
+      if (!current.timer && !current.inFlight && !current.pending) {
+        this.streamingEdits.delete(messageId);
+      }
+    }, this.editStateTtlMs);
+    state.cleanupTimer.unref?.();
+  }
+
+  private enforceStreamingEditsCap(): void {
+    while (this.streamingEdits.size >= this.maxStreamingEditEntries) {
+      // Prefer evicting an idle entry first; fall back to oldest entry if all are busy
+      let victimKey: string | undefined;
+      for (const [key, st] of this.streamingEdits.entries()) {
+        if (!st.timer && !st.inFlight && !st.pending) {
+          victimKey = key;
+          break;
+        }
+      }
+      if (victimKey === undefined) {
+        victimKey = this.streamingEdits.keys().next().value;
+      }
+      if (victimKey === undefined) break;
+      const victim = this.streamingEdits.get(victimKey);
+      if (victim) {
+        if (victim.timer) clearTimeout(victim.timer);
+        if (victim.cleanupTimer) clearTimeout(victim.cleanupTimer);
+      }
+      this.streamingEdits.delete(victimKey);
+    }
+  }
+
   private async dispatchEdit(
     messageId: string,
     state: StreamingEditState,
@@ -706,9 +1038,17 @@ export class TelegramChannelAdapter implements ChannelAdapter {
     signature: string,
     evictWhenIdle: boolean,
   ): Promise<void> {
+    if (state.cleanupTimer) {
+      clearTimeout(state.cleanupTimer);
+      state.cleanupTimer = null;
+    }
     if (state.lastSignature === signature) {
-      if (evictWhenIdle && !state.timer && !state.pending && !state.inFlight) {
-        this.streamingEdits.delete(messageId);
+      if (!state.timer && !state.pending && !state.inFlight) {
+        if (evictWhenIdle) {
+          this.streamingEdits.delete(messageId);
+        } else {
+          this.scheduleEditStateEviction(messageId, state);
+        }
       }
       return;
     }
@@ -738,13 +1078,16 @@ export class TelegramChannelAdapter implements ChannelAdapter {
         state.inFlight = null;
       }
       if (
-        evictWhenIdle &&
         this.streamingEdits.get(messageId) === state &&
         !state.timer &&
         !state.pending &&
         !state.inFlight
       ) {
-        this.streamingEdits.delete(messageId);
+        if (evictWhenIdle) {
+          this.streamingEdits.delete(messageId);
+        } else {
+          this.scheduleEditStateEviction(messageId, state);
+        }
       }
     }
   }
@@ -759,12 +1102,14 @@ export class TelegramChannelAdapter implements ChannelAdapter {
     const signature = JSON.stringify({ text, buttons });
     let state = this.streamingEdits.get(messageId);
     if (!state) {
+      this.enforceStreamingEditsCap();
       state = {
         chatId,
         lastEditAt: 0,
         lastSignature: null,
         pending: null,
         timer: null,
+        cleanupTimer: null,
         inFlight: null,
       };
       this.streamingEdits.set(messageId, state);
@@ -779,12 +1124,15 @@ export class TelegramChannelAdapter implements ChannelAdapter {
       if (state.inFlight) {
         await state.inFlight.catch(() => undefined);
       }
+      if (this.streamingEdits.get(messageId) !== state) {
+        this.streamingEdits.set(messageId, state);
+      }
       await this.dispatchEdit(messageId, state, text, buttons, signature, isTerminal);
       return;
     }
 
     const elapsed = Date.now() - state.lastEditAt;
-    if (elapsed >= this.editThrottleMs && !state.timer) {
+    if (elapsed >= this.editThrottleMs && !state.timer && !state.inFlight) {
       await this.dispatchEdit(messageId, state, text, buttons, signature, false);
       return;
     }
@@ -862,10 +1210,29 @@ export class TelegramChannelAdapter implements ChannelAdapter {
       fallbackLines.length > 0
         ? `${res.markdown}\n\n${fallbackLines.join("\n")}`
         : res.markdown;
+    const chunks = splitTelegramText(text, MAX_TELEGRAM_TEXT_LENGTH);
 
     if (res.editMessageId) {
       const isTerminal = Boolean(res.isFinal || (res.actions && res.actions.length > 0));
-      await this.sendThrottledEdit(res.conversationKey, res.editMessageId, text, buttons, isTerminal);
+      const hasOverflow = chunks.length > 1;
+      await this.sendThrottledEdit(
+        res.conversationKey,
+        res.editMessageId,
+        chunks[0]!,
+        hasOverflow ? undefined : buttons,
+        isTerminal,
+      );
+      if (isTerminal && hasOverflow) {
+        for (let i = 1; i < chunks.length; i += 1) {
+          const isLast = i === chunks.length - 1;
+          await this.transport.sendMessage({
+            chatId: res.conversationKey,
+            threadId: res.threadKey,
+            text: chunks[i]!,
+            buttons: isLast ? buttons : undefined,
+          });
+        }
+      }
       if (isTerminal && res.artifactIds && res.artifactIds.length > 0) {
         await this.deliverOutboundArtifacts(res);
       }
@@ -873,13 +1240,18 @@ export class TelegramChannelAdapter implements ChannelAdapter {
     }
 
     await this.deliverOutboundArtifacts(res);
-    const sent = await this.transport.sendMessage({
-      chatId: res.conversationKey,
-      threadId: res.threadKey,
-      text,
-      buttons,
-    });
-    return { externalMessageId: sent.messageId };
+    let lastSentId = "";
+    for (let i = 0; i < chunks.length; i += 1) {
+      const isLast = i === chunks.length - 1;
+      const sent = await this.transport.sendMessage({
+        chatId: res.conversationKey,
+        threadId: res.threadKey,
+        text: chunks[i]!,
+        buttons: isLast ? buttons : undefined,
+      });
+      lastSentId = sent.messageId;
+    }
+    return { externalMessageId: lastSentId };
   }
 
   public async recall(externalMessageId: string): Promise<void> {
@@ -954,8 +1326,19 @@ export class TelegramChannelAdapter implements ChannelAdapter {
   private async handleMessage(evt: TelegramRawMessage): Promise<void> {
     if (!this.onInbound) return;
 
+    const isOwner = this.ownerSet.has(evt.fromUserId);
+    const allowMediaDownload = this.shouldDownloadAttachment
+      ? this.shouldDownloadAttachment({ senderId: evt.fromUserId, isOwner, chatId: evt.chatId })
+      : isOwner || this.nonOwnerMode !== "ignore";
+
     const attachments: InboundAttachment[] = [];
-    if (evt.fileId && evt.fileKind && this.transport.downloadFile && this.artifactBridge) {
+    if (
+      allowMediaDownload &&
+      evt.fileId &&
+      evt.fileKind &&
+      this.transport.downloadFile &&
+      this.artifactBridge
+    ) {
       const file = await this.transport.downloadFile(evt.fileId);
       const uploaded = await this.artifactBridge.upload({
         data: file.data,
@@ -978,7 +1361,7 @@ export class TelegramChannelAdapter implements ChannelAdapter {
       sender: {
         id: evt.fromUserId,
         name: evt.fromName,
-        isOwner: this.ownerSet.has(evt.fromUserId),
+        isOwner,
       },
       text: evt.text,
       attachments,

@@ -298,7 +298,7 @@ export function WorkstreamTraceTab({
   if (error && !trace) {
     return (
       <div
-        className="ui-card"
+        className="nous-card"
         style={{
           padding: 24,
           display: "flex",
@@ -322,7 +322,7 @@ export function WorkstreamTraceTab({
   if (!trace || trace.bots.length === 0) {
     return (
       <div
-        className="ui-card"
+        className="nous-card"
         style={{
           padding: "36px 20px",
           textAlign: "center",
@@ -358,7 +358,7 @@ export function WorkstreamTraceTab({
     <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
       {/* Top Objective Summary Bar + 3-Metric FinOps Switcher */}
       <div
-        className="ui-card"
+        className="nous-card"
         style={{
           padding: "12px 14px",
           display: "flex",
@@ -428,7 +428,7 @@ export function WorkstreamTraceTab({
         }}
       >
         <section
-          className="ui-card"
+          className="nous-card"
           style={{ padding: 14, display: "flex", flexDirection: "column", gap: 10, minWidth: 0 }}
         >
           <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
@@ -608,7 +608,7 @@ export function WorkstreamTraceTab({
         </section>
 
         <section
-          className="ui-card"
+          className="nous-card"
           style={{ padding: 14, display: "flex", flexDirection: "column", gap: 10, minWidth: 0 }}
         >
           <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
@@ -635,7 +635,7 @@ export function WorkstreamTraceTab({
       {/* Lower Selected Bot Drill-Down Card: 4-Quadrant Tokens, Duration Breakdown, Anomalies & Sessions */}
       {selectedBot && (
         <section
-          className="ui-card"
+          className="nous-card"
           style={{ padding: 16, display: "flex", flexDirection: "column", gap: 14 }}
         >
           <div

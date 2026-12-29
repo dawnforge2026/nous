@@ -841,24 +841,27 @@ function MarkdownTableWithToolbar({ children }: { children?: ReactNode }) {
   return (
     <div className="md-table-wrap" data-testid="md-table-wrap">
       <div className="nous-table-toolbar" data-testid="md-table-toolbar">
-        <button
-          type="button"
-          className="ui-btn ui-btn-ghost ui-btn-xs"
-          onClick={() => void handleCopyTable("md")}
-          title="复制为 Markdown 表格"
-        >
-          {copiedMode === "md" ? <Check size={11} /> : <Copy size={11} />}
-          <span>{copiedMode === "md" ? "已复制" : "Markdown"}</span>
-        </button>
-        <button
-          type="button"
-          className="ui-btn ui-btn-ghost ui-btn-xs"
-          onClick={() => void handleCopyTable("csv")}
-          title="复制为 CSV"
-        >
-          {copiedMode === "csv" ? <Check size={11} /> : <FileSpreadsheet size={11} />}
-          <span>{copiedMode === "csv" ? "已复制" : "CSV"}</span>
-        </button>
+        <span style={{ fontSize: 11, fontWeight: 500, color: "var(--text-muted)" }}>表格</span>
+        <div className="nous-table-toolbar-actions">
+          <button
+            type="button"
+            className="ui-btn ui-btn-ghost ui-btn-xs"
+            onClick={() => void handleCopyTable("md")}
+            title="复制为 Markdown 表格"
+          >
+            {copiedMode === "md" ? <Check size={11} /> : <Copy size={11} />}
+            <span>{copiedMode === "md" ? "已复制" : "Markdown"}</span>
+          </button>
+          <button
+            type="button"
+            className="ui-btn ui-btn-ghost ui-btn-xs"
+            onClick={() => void handleCopyTable("csv")}
+            title="复制为 CSV"
+          >
+            {copiedMode === "csv" ? <Check size={11} /> : <FileSpreadsheet size={11} />}
+            <span>{copiedMode === "csv" ? "已复制" : "CSV"}</span>
+          </button>
+        </div>
       </div>
       <div className="md-table-scroll">
         <table ref={tableRef}>{children}</table>

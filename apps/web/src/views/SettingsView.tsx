@@ -1186,12 +1186,7 @@ export function SettingsView({
                   {addingBookmark && (
                     <form
                       onSubmit={handleAddBookmark}
-                      style={{
-                        display: "grid",
-                        gridTemplateColumns: "minmax(140px, 1fr) minmax(200px, 1.5fr) auto",
-                        gap: 8,
-                        alignItems: "center",
-                      }}
+                      className="nous-form-grid-bookmark"
                     >
                       <input
                         className="ui-input"

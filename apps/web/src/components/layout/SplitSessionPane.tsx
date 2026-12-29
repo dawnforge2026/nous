@@ -88,6 +88,7 @@ export interface SplitSessionPaneProps {
   onPromoteToWorkstream: (session: SessionSummary) => void;
   onOpenBrowserTakeover: (params: BrowserTakeoverRouteParams) => void;
   onOpenInspector: (tab: InspectorTab, ctx?: InspectorOpenContext) => void;
+  onToggleInspector?: (sessionId?: string) => void;
   onCreateNewSessionForBot: (botId: string) => void;
   onRefresh: () => void;
   onConsumeLiveRollover: () => void;
@@ -130,6 +131,7 @@ function SplitSessionPaneInner({
   onPromoteToWorkstream,
   onOpenBrowserTakeover,
   onOpenInspector,
+  onToggleInspector,
   onCreateNewSessionForBot,
   onRefresh,
   onConsumeLiveRollover,
@@ -187,6 +189,7 @@ function SplitSessionPaneInner({
     onPromoteToWorkstream,
     onOpenBrowserTakeover,
     onOpenInspector,
+    onToggleInspector,
     onCreateNewSessionForBot,
     onRefresh,
     onConsumeLiveRollover,
@@ -200,6 +203,7 @@ function SplitSessionPaneInner({
     onPromoteToWorkstream,
     onOpenBrowserTakeover,
     onOpenInspector,
+    onToggleInspector,
     onCreateNewSessionForBot,
     onRefresh,
     onConsumeLiveRollover,
@@ -219,6 +223,9 @@ function SplitSessionPaneInner({
       ...ctx,
       sessionId: ctx?.sessionId ?? latestHandlersRef.current.sessionId,
     });
+  }, []);
+  const handleToggleInspector = useCallback(() => {
+    latestHandlersRef.current.onToggleInspector?.(latestHandlersRef.current.sessionId);
   }, []);
   const handleOpenBot = useCallback((bid: string, subTab?: BotHubSubTab) => {
     latestHandlersRef.current.onOpenBot(bid, subTab);
@@ -383,6 +390,8 @@ function SplitSessionPaneInner({
           onOpenBrowserTakeover={handleOpenBrowserTakeover}
           onRefresh={handleRefresh}
           onOpenInspector={handleOpenInspector}
+          onToggleInspector={onToggleInspector ? handleToggleInspector : undefined}
+          isSecondaryPane={true}
           onCreateNewSessionForBot={handleCreateNewSessionForBot}
           raceContext={raceContext}
           compactRacePane={Boolean(raceContext)}

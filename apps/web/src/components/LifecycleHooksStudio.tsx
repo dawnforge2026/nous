@@ -789,7 +789,7 @@ export function LifecycleHooksStudio({
               disabled={loading || !hubUrl}
               onClick={() => void onRefresh()}
             >
-              {loading ? <Loader2 size={12} className="spin" /> : <RefreshCw size={12} />}
+              {loading ? <Loader2 size={12} className="nous-spin" /> : <RefreshCw size={12} />}
               <span>刷新审计</span>
             </button>
           </div>
@@ -910,7 +910,7 @@ export function LifecycleHooksStudio({
                         onClick={() => void handleToggleHookEnabled(hook)}
                       >
                         {togglingId === hook.id ? (
-                          <Loader2 size={11} className="spin" />
+                          <Loader2 size={11} className="nous-spin" />
                         ) : (
                           <Power size={11} />
                         )}
@@ -939,7 +939,7 @@ export function LifecycleHooksStudio({
                         style={{ color: "var(--status-danger)" }}
                       >
                         {deletingId === hook.id ? (
-                          <Loader2 size={11} className="spin" />
+                          <Loader2 size={11} className="nous-spin" />
                         ) : (
                           <Trash2 size={11} />
                         )}
@@ -1014,7 +1014,7 @@ export function LifecycleHooksStudio({
                   <span style={{ color: "var(--text-muted)" }}>触发事件 (Event)</span>
                   <select
                     data-testid="dry-run-event"
-                    className="ui-input mono"
+                    className="ui-select mono"
                     value={dryRunEvent}
                     onChange={(e) => setDryRunEvent(e.target.value as HubHookEventName)}
                   >
@@ -1030,7 +1030,7 @@ export function LifecycleHooksStudio({
                   <span style={{ color: "var(--text-muted)" }}>评估范围 (Scope)</span>
                   <select
                     data-testid="dry-run-hook-id"
-                    className="ui-input"
+                    className="ui-select"
                     value={dryRunHookId}
                     onChange={(e) => setDryRunHookId(e.target.value)}
                   >
@@ -1119,7 +1119,7 @@ export function LifecycleHooksStudio({
                   className="ui-btn ui-btn-primary ui-btn-xs"
                   disabled={dryRunBusy || !hubUrl}
                 >
-                  {dryRunBusy ? <Loader2 size={12} className="spin" /> : <Play size={12} />}
+                  {dryRunBusy ? <Loader2 size={12} className="nous-spin" /> : <Play size={12} />}
                   <span>运行模拟评估</span>
                 </button>
                 {dryRunResult && (
@@ -1387,12 +1387,11 @@ export function LifecycleHooksStudio({
       {/* Create / Edit Hook Modal */}
       <Dialog.Root open={modalOpen} onOpenChange={setModalOpen}>
         <Dialog.Portal>
-          <Dialog.Overlay className="radix-overlay" style={{ zIndex: 70 }} />
+          <Dialog.Overlay className="radix-overlay" />
           <Dialog.Content
             data-testid="hook-create-modal"
             className="radix-content"
             style={{
-              zIndex: 71,
               width: "min(620px, calc(100vw - 24px))",
               maxHeight: "calc(100vh - 48px)",
               overflowY: "auto",
@@ -1495,7 +1494,7 @@ export function LifecycleHooksStudio({
               )}
 
               {/* ID & Name */}
-              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
+              <div className="nous-form-grid-2">
                 <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12 }}>
                   <span style={{ color: "var(--text-secondary)", fontWeight: 500 }}>Hook ID *</span>
                   <input
@@ -1545,14 +1544,14 @@ export function LifecycleHooksStudio({
 
               {/* Guard Declarative Action */}
               {isGuardForm && !isWebhookForm && (
-                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
+                <div className="nous-form-grid-2">
                   <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12 }}>
                     <span style={{ color: "var(--text-secondary)", fontWeight: 500 }}>
                       命中动作 (Action) *
                     </span>
                     <select
                       data-testid="hook-form-action"
-                      className="ui-input"
+                      className="ui-select"
                       value={formAction}
                       onChange={(e) => setFormAction(e.target.value as GuardFormAction)}
                     >
@@ -1567,7 +1566,7 @@ export function LifecycleHooksStudio({
                     </span>
                     <select
                       data-testid="hook-form-fail-policy"
-                      className="ui-input mono"
+                      className="ui-select mono"
                       value={formFailPolicy}
                       onChange={(e) =>
                         setFormFailPolicy(e.target.value as "fail_closed" | "fail_open")
@@ -1616,7 +1615,7 @@ export function LifecycleHooksStudio({
               )}
 
               {/* Matchers */}
-              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
+              <div className="nous-form-grid-2">
                 <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12 }}>
                   <span style={{ color: "var(--text-secondary)", fontWeight: 500 }}>
                     工具匹配 (Tool Pattern，支持 * 或 /regex/)
@@ -1658,7 +1657,7 @@ export function LifecycleHooksStudio({
               </label>
 
               {/* Optional Scope / Priority / Timeout */}
-              <div style={{ display: "grid", gridTemplateColumns: "1fr 110px 110px", gap: 10 }}>
+              <div className="nous-form-grid-scope">
                 <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12 }}>
                   <span style={{ color: "var(--text-secondary)", fontWeight: 500 }}>
                     限定 Bot (可选 ID/Slug)
@@ -1730,7 +1729,7 @@ export function LifecycleHooksStudio({
                   className="ui-btn ui-btn-primary ui-btn-sm"
                   disabled={formSubmitting}
                 >
-                  {formSubmitting ? <Loader2 size={13} className="spin" /> : <Plus size={13} />}
+                  {formSubmitting ? <Loader2 size={13} className="nous-spin" /> : <Plus size={13} />}
                   <span>{editingHook ? "保存修改" : "创建 Hook"}</span>
                 </button>
               </div>

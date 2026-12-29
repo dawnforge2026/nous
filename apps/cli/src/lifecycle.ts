@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { existsSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { CoreDatabase, CoreEventBus, CoreOrchestrator } from "@nous/core-engine";
 import type { HubLifecycleLauncher } from "@nous/hub";
@@ -29,8 +29,85 @@ import {
   loadProfile,
   profileConfigPath,
   resolveDefaultCliEntry,
-} from "./profiles.js";
+} from "./profile-config.js";
 import { CLI_VERSION } from "./skills-doc.js";
+
+export const DEFAULT_LIFECYCLE_MAX_BACKUPS = 10;
+
+export function resolveLifecycleMaxBackups(explicit?: number): number {
+  if (typeof explicit === "number" && Number.isSafeInteger(explicit) && explicit >= 1) {
+    return explicit;
+  }
+  const rawEnv = process.env.NOUS_LIFECYCLE_MAX_BACKUPS?.trim();
+  if (rawEnv && /^\d+$/.test(rawEnv)) {
+    const parsed = Number(rawEnv);
+    if (Number.isSafeInteger(parsed) && parsed >= 1) {
+      return parsed;
+    }
+  }
+  return DEFAULT_LIFECYCLE_MAX_BACKUPS;
+}
+
+/**
+ * Prunes older `pre-lifecycle-*` backup directories inside `<profile>/backups/`
+ * while preserving the newest `maxBackups` (default 10) and any explicitly preserved paths.
+ */
+export function pruneLifecycleBackups(
+  backupsDir: string,
+  opts: { maxBackups?: number; preservePaths?: string[] } = {},
+): { kept: string[]; removed: string[] } {
+  const absDir = resolve(backupsDir);
+  if (!existsSync(absDir)) return { kept: [], removed: [] };
+
+  const maxBackups = resolveLifecycleMaxBackups(opts.maxBackups);
+  const preserveSet = new Set((opts.preservePaths ?? []).map((p) => resolve(p)));
+
+  const entries: Array<{ name: string; fullPath: string; sortTs: number }> = [];
+  for (const name of readdirSync(absDir)) {
+    if (!name.startsWith("pre-lifecycle-")) continue;
+    const fullPath = resolve(absDir, name);
+    try {
+      const st = statSync(fullPath);
+      if (!st.isDirectory()) continue;
+      let sortTs = st.mtimeMs;
+      const manifestPath = join(fullPath, "backup-manifest.json");
+      if (existsSync(manifestPath)) {
+        try {
+          const parsed = JSON.parse(readFileSync(manifestPath, "utf-8")) as { createdAt?: unknown };
+          if (typeof parsed.createdAt === "number" && Number.isFinite(parsed.createdAt)) {
+            sortTs = parsed.createdAt;
+          }
+        } catch {
+          // Ignore malformed manifest and fall back to mtime
+        }
+      }
+      entries.push({ name, fullPath, sortTs });
+    } catch {
+      // Ignore vanished entries
+    }
+  }
+
+  // Sort newest first (manifest createdAt / mtime desc, then lexicographical name desc)
+  entries.sort((a, b) => b.sortTs - a.sortTs || b.name.localeCompare(a.name));
+
+  const kept: string[] = [];
+  const removed: string[] = [];
+  for (const entry of entries) {
+    if (preserveSet.has(entry.fullPath) || kept.length < maxBackups) {
+      kept.push(entry.fullPath);
+      continue;
+    }
+    try {
+      rmSync(entry.fullPath, { recursive: true, force: true });
+      removed.push(entry.fullPath);
+    } catch {
+      // Never fail lifecycle operation on best-effort backup retention cleanup
+      kept.push(entry.fullPath);
+    }
+  }
+
+  return { kept, removed };
+}
 
 export function resolveDefaultInstallDir(cliEntry: string = resolveDefaultCliEntry()): string {
   const envDir = process.env.NOUS_INSTALL_DIR?.trim();
@@ -273,6 +350,7 @@ export interface RunLifecycleCommandOptions {
   reportBotId?: string;
   healthTimeoutSec?: number;
   pollIntervalMs?: number;
+  maxBackups?: number;
   noRollback?: boolean;
   fromVersion?: string;
   cliEntry?: string;
@@ -419,7 +497,7 @@ export async function runLifecycleCommand(
     };
   }
 
-  return executeLifecycleOperation({
+  const result = await executeLifecycleOperation({
     operationId,
     action: opts.action,
     profile: profileCfg,
@@ -458,6 +536,15 @@ export async function runLifecycleCommand(
       });
     },
   });
+
+  if (result.backupDir) {
+    pruneLifecycleBackups(join(profileCfg.paths.rootDir, "backups"), {
+      maxBackups: opts.maxBackups,
+      preservePaths: [result.backupDir],
+    });
+  }
+
+  return result;
 }
 
 export async function runLifecycleStatusCommand(opts: {

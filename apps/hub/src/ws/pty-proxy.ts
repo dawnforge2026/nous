@@ -84,17 +84,42 @@ export class PtyWsProxy {
     return closed;
   }
 
+  public closeForNode(nodeId: string, reason = "node_disconnected"): number {
+    const prefix = `${nodeId}::`;
+    let closed = 0;
+    for (const [key, set] of [...this.ptyClients.entries()]) {
+      if (!key.startsWith(prefix)) continue;
+      this.ptyClients.delete(key);
+      for (const ws of [...set]) {
+        closed += 1;
+        try {
+          if (ws.readyState === ws.OPEN) {
+            ws.send(JSON.stringify({ type: "error", message: `Node ${nodeId} disconnected` }));
+          }
+          ws.close(1011, reason);
+        } catch {
+          // ignore
+        }
+      }
+    }
+    return closed;
+  }
+
   public deliverOutput(nodeId: string, name: string, data: string): void {
     const key = `${nodeId}::${name}`;
     const clients = this.ptyClients.get(key);
     if (!clients || clients.size === 0) return;
     const payload = JSON.stringify({ type: "output", data });
-    for (const clientWs of clients) {
+    for (const clientWs of [...clients]) {
       if (
         clientWs.readyState === clientWs.OPEN &&
         clientWs.bufferedAmount <= PTY_WS_MAX_BUFFERED_BYTES
       ) {
-        clientWs.send(payload);
+        try {
+          clientWs.send(payload);
+        } catch {
+          clients.delete(clientWs);
+        }
       }
     }
   }
@@ -104,9 +129,13 @@ export class PtyWsProxy {
     const clients = this.ptyClients.get(key);
     if (!clients || clients.size === 0) return;
     const payload = JSON.stringify({ type: "exit", exitCode });
-    for (const clientWs of clients) {
+    for (const clientWs of [...clients]) {
       if (clientWs.readyState === clientWs.OPEN) {
-        clientWs.send(payload);
+        try {
+          clientWs.send(payload);
+        } catch {
+          clients.delete(clientWs);
+        }
       }
     }
   }
@@ -175,7 +204,9 @@ export class PtyWsProxy {
       }
     });
 
+    let clientClosed = false;
     const cleanup = () => {
+      clientClosed = true;
       const set = this.ptyClients.get(key);
       if (!set) return;
       set.delete(ws);
@@ -210,28 +241,39 @@ export class PtyWsProxy {
         },
         { priority: "control", timeoutMs: 15_000 },
       );
-      if (ws.readyState === ws.OPEN) {
-        ws.send(
-          JSON.stringify({
-            type: "ready",
-            name: attached.name,
-            nodeId,
-            backend: attached.backend,
-            history: attached.history ?? "",
-            ...(attached.cols !== undefined ? { cols: attached.cols } : {}),
-            ...(attached.rows !== undefined ? { rows: attached.rows } : {}),
-          }),
-        );
+      if (clientClosed || ws.readyState !== ws.OPEN) {
+        const remaining = this.ptyClients.get(key);
+        if (!remaining || remaining.size === 0) {
+          if (this.nodeBridge.isNodeConnected(nodeId)) {
+            this.nodeBridge.sendNodeNotification(nodeId, "pty.detach", { name }, "control");
+          }
+        }
+        return;
       }
+      ws.send(
+        JSON.stringify({
+          type: "ready",
+          name: attached.name,
+          nodeId,
+          backend: attached.backend,
+          history: attached.history ?? "",
+          ...(attached.cols !== undefined ? { cols: attached.cols } : {}),
+          ...(attached.rows !== undefined ? { rows: attached.rows } : {}),
+        }),
+      );
     } catch (err) {
-      if (ws.readyState === ws.OPEN) {
-        ws.send(
-          JSON.stringify({
-            type: "error",
-            message: err instanceof Error ? err.message : String(err),
-          }),
-        );
-        ws.close(1011, "PTY attach failed");
+      if (!clientClosed && ws.readyState === ws.OPEN) {
+        try {
+          ws.send(
+            JSON.stringify({
+              type: "error",
+              message: err instanceof Error ? err.message : String(err),
+            }),
+          );
+          ws.close(1011, "PTY attach failed");
+        } catch {
+          // ignore
+        }
       }
       cleanup();
     }

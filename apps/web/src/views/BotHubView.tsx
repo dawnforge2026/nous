@@ -1835,15 +1835,6 @@ export function BotHubView({
                 return (
                   <div
                     key={sess.id}
-                    role="button"
-                    tabIndex={0}
-                    onClick={() => onOpenSession(sess.id)}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter" || e.key === " ") {
-                        e.preventDefault();
-                        onOpenSession(sess.id);
-                      }
-                    }}
                     style={{
                       width: "100%",
                       border: "1px solid var(--border-hairline)",
@@ -1855,12 +1846,25 @@ export function BotHubView({
                       alignItems: "center",
                       justifyContent: "space-between",
                       gap: 12,
-                      cursor: "pointer",
-                      textAlign: "left",
                       color: "var(--text-primary)",
                     }}
                   >
-                    <div style={{ minWidth: 0, flex: 1 }}>
+                    <button
+                      type="button"
+                      onClick={() => onOpenSession(sess.id)}
+                      style={{
+                        border: "none",
+                        background: "transparent",
+                        padding: 0,
+                        margin: 0,
+                        minWidth: 0,
+                        flex: 1,
+                        cursor: "pointer",
+                        textAlign: "left",
+                        color: "inherit",
+                        fontFamily: "inherit",
+                      }}
+                    >
                       <div style={{ display: "flex", alignItems: "center", gap: 7, flexWrap: "wrap" }}>
                         <span className={`status-dot ${statusInfo.dotClass}`} title={statusInfo.label} />
                         {sess.pinned && <Pin size={12} color="var(--accent-primary)" style={{ flexShrink: 0 }} />}
@@ -1919,7 +1923,7 @@ export function BotHubView({
                         {formatCompactNumber(sess.totalInputTokens + sess.totalOutputTokens)} tokens ·{" "}
                         <span className="mono">{sess.model}</span> · {formatRelativeTime(sess.updatedAt)}
                       </div>
-                    </div>
+                    </button>
 
                     <div style={{ display: "flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
                       <button
@@ -3323,6 +3327,7 @@ export function BotHubView({
                             className="ui-btn ui-btn-ghost ui-btn-xs"
                             disabled={idx === 0}
                             title="上移优先级"
+                            aria-label="上移优先级"
                             onClick={() =>
                               setFallbackProvidersList((prev) => {
                                 if (idx === 0) return prev;
@@ -3341,6 +3346,7 @@ export function BotHubView({
                             className="ui-btn ui-btn-ghost ui-btn-xs"
                             disabled={idx === fallbackProvidersList.length - 1}
                             title="下移优先级"
+                            aria-label="下移优先级"
                             onClick={() =>
                               setFallbackProvidersList((prev) => {
                                 if (idx >= prev.length - 1) return prev;
@@ -3358,6 +3364,7 @@ export function BotHubView({
                             type="button"
                             className="ui-btn ui-btn-ghost ui-btn-xs"
                             title="移除备用 Provider"
+                            aria-label="移除备用 Provider"
                             onClick={() =>
                               setFallbackProvidersList((prev) => prev.filter((_, i) => i !== idx))
                             }
@@ -3371,7 +3378,7 @@ export function BotHubView({
                 )}
 
                 {/* Add new fallback provider row */}
-                <div style={{ display: "grid", gridTemplateColumns: "minmax(140px, 1fr) minmax(160px, 1.2fr) 100px auto", gap: 6 }}>
+                <div className="nous-form-grid-fallback">
                   <select
                     className="ui-select mono"
                     value={newFallbackProvider}

@@ -726,7 +726,7 @@ export function BotMcpServersCard({
                     const sensitive = isSensitiveFieldName(entry.name) || entry.value === MASKED_SECRET_PLACEHOLDER;
                     const revealed = Boolean(revealedKeys[rowKey]);
                     return (
-                      <div key={rowKey} style={{ display: "grid", gridTemplateColumns: "1fr 1.3fr auto auto", gap: 6 }}>
+                      <div key={rowKey} className="nous-form-grid-kv">
                         <input
                           className="ui-input mono"
                           placeholder="Header 名称 (如 Authorization)"
@@ -750,6 +750,7 @@ export function BotMcpServersCard({
                             className="ui-btn ui-btn-ghost ui-btn-xs"
                             style={{ height: 32 }}
                             title={revealed ? "隐藏" : "显示"}
+                            aria-label={revealed ? "隐藏请求头值" : "显示请求头值"}
                             onClick={() =>
                               setRevealedKeys((prev) => ({ ...prev, [rowKey]: !prev[rowKey] }))
                             }
@@ -775,7 +776,7 @@ export function BotMcpServersCard({
               </>
             ) : (
               <>
-                <div style={{ display: "grid", gridTemplateColumns: "1fr 1.4fr", gap: 10 }}>
+                <div className="nous-form-grid-2">
                   <div>
                     <label
                       htmlFor="bot-mcp-command-input"
@@ -828,7 +829,7 @@ export function BotMcpServersCard({
                     const rowKey = `env-${idx}`;
                     const revealed = Boolean(revealedKeys[rowKey]);
                     return (
-                      <div key={rowKey} style={{ display: "grid", gridTemplateColumns: "1fr 1.3fr auto auto", gap: 6 }}>
+                      <div key={rowKey} className="nous-form-grid-kv">
                         <input
                           className="ui-input mono"
                           placeholder="变量名 (如 API_KEY)"
@@ -851,6 +852,7 @@ export function BotMcpServersCard({
                           className="ui-btn ui-btn-ghost ui-btn-xs"
                           style={{ height: 32 }}
                           title={revealed ? "隐藏" : "显示"}
+                          aria-label={revealed ? "隐藏环境变量值" : "显示环境变量值"}
                           onClick={() =>
                             setRevealedKeys((prev) => ({ ...prev, [rowKey]: !prev[rowKey] }))
                           }

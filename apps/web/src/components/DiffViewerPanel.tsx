@@ -315,6 +315,7 @@ function InlineReviewCommentList({
                     type="button"
                     className="ui-btn ui-btn-ghost ui-btn-xs"
                     title="删除批注"
+                    aria-label="删除批注"
                     style={{ color: "var(--status-danger)" }}
                     onClick={() => onDelete(comment.id)}
                   >
@@ -1105,6 +1106,7 @@ export function DiffViewerPanel({
                           type="button"
                           className="ui-btn ui-btn-ghost ui-btn-xs"
                           title="删除此批注"
+                          aria-label="删除此批注"
                           style={{ color: "var(--status-danger)", flexShrink: 0 }}
                           onClick={() => handleDeleteReviewComment(c.id)}
                         >

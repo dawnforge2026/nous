@@ -809,27 +809,57 @@ export class SessionService {
     if (this.deps.getSessionEffectivePermission(sessionId) === "L0") {
       return true;
     }
-    const latestJob = this.ctx.coreDb.db
-      .prepare(
-        `SELECT permission_level FROM jobs
-         WHERE session_id = ?
-         ORDER BY created_at DESC, rowid DESC LIMIT 1`,
-      )
-      .get(sessionId) as { permission_level?: PermissionLevel } | undefined;
-    if (latestJob?.permission_level === "L0") {
-      return true;
-    }
     const sess = this.getSession(sessionId);
     if (!sess) return false;
-    if (
-      typeof sess.source === "string" &&
-      /(?:^|[:/_-])(?:non[_-]?owner|guest|external[_-]?l0)(?:$|[:/_-])/i.test(sess.source)
+
+    // Collect the rollover chain (self + rolledOverTo successors + rollover predecessors) so
+    // channel_bindings migrated on rollover never strip non-owner security flags from S1 or S2.
+    const chainSessionIds: string[] = [sess.id];
+    const visited = new Set<string>([sess.id]);
+
+    let cursor: SessionRecord | null = sess;
+    while (cursor?.rolledOverTo && !visited.has(cursor.rolledOverTo) && visited.size < 64) {
+      visited.add(cursor.rolledOverTo);
+      chainSessionIds.push(cursor.rolledOverTo);
+      cursor = this.getSession(cursor.rolledOverTo);
+    }
+    cursor = sess;
+    while (
+      cursor?.edgeKind === "rollover" &&
+      cursor.parentSessionId &&
+      !visited.has(cursor.parentSessionId) &&
+      visited.size < 64
     ) {
+      visited.add(cursor.parentSessionId);
+      chainSessionIds.push(cursor.parentSessionId);
+      cursor = this.getSession(cursor.parentSessionId);
+    }
+
+    const placeholders = chainSessionIds.map(() => "?").join(", ");
+    const anyL0Job = this.ctx.coreDb.db
+      .prepare(
+        `SELECT 1 FROM jobs
+         WHERE session_id IN (${placeholders}) AND permission_level = 'L0'
+         LIMIT 1`,
+      )
+      .get(...chainSessionIds);
+    if (anyL0Job) {
       return true;
     }
-    const bindings = this.deps.listChannelBindingsBySession(sessionId);
-    if (bindings.some((b) => Boolean(b.meta.hasNonOwnerTraffic))) {
-      return true;
+
+    for (const cid of chainSessionIds) {
+      const s = cid === sess.id ? sess : this.getSession(cid);
+      if (
+        s &&
+        typeof s.source === "string" &&
+        /(?:^|[:/_-])(?:non[_-]?owner|guest|external[_-]?l0)(?:$|[:/_-])/i.test(s.source)
+      ) {
+        return true;
+      }
+      const bindings = this.deps.listChannelBindingsBySession(cid);
+      if (bindings.some((b) => Boolean(b.meta.hasNonOwnerTraffic))) {
+        return true;
+      }
     }
     return false;
   }

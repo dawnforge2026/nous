@@ -1889,8 +1889,8 @@ export function TaskCollaborationGraph({
                           padding: "1px 6px",
                           borderRadius: 999,
                           background: "color-mix(in srgb, #f59e0b 12%, var(--bg-surface))",
-                          border: "1px dashed color-mix(in srgb, #d97706 65%, var(--border-strong))",
-                          color: "#b45309",
+                          border: "1px dashed color-mix(in srgb, var(--status-warn) 65%, var(--border-strong))",
+                          color: "var(--status-warn)",
                           fontSize: 10,
                           fontWeight: 600,
                           maxWidth: "100%",
@@ -2103,8 +2103,8 @@ export function TaskCollaborationGraph({
                           padding: "1px 6px",
                           borderRadius: 999,
                           background: "color-mix(in srgb, #f59e0b 10%, var(--bg-surface))",
-                          border: "1px dashed color-mix(in srgb, #d97706 55%, var(--border-strong))",
-                          color: "#b45309",
+                          border: "1px dashed color-mix(in srgb, var(--status-warn) 55%, var(--border-strong))",
+                          color: "var(--status-warn)",
                           fontSize: 10,
                           fontWeight: 550,
                           maxWidth: "100%",
@@ -2190,17 +2190,17 @@ export function TaskCollaborationGraph({
                     opacity: isOnCausalPath ? 1 : 0.4,
                     ...(isForkEdge
                       ? {
-                          borderColor: "#8b5cf6",
-                          color: "#7c3aed",
+                          borderColor: "var(--accent-delegation)",
+                          color: "var(--accent-delegation)",
                           display: "inline-flex",
                           alignItems: "center",
                           gap: 3,
                         }
                       : isFedEdge
                         ? {
-                            borderColor: "#d97706",
+                            borderColor: "var(--status-warn)",
                             borderStyle: item.edgeKind === "federation" ? "dashed" : "solid",
-                            color: "#b45309",
+                            color: "var(--status-warn)",
                             display: "inline-flex",
                             alignItems: "center",
                             gap: 3,
@@ -2421,8 +2421,8 @@ export function TaskCollaborationGraph({
                               flexShrink: 0,
                               ...(openEdgeLayout.edgeKind === "fork"
                                 ? {
-                                    background: "color-mix(in srgb, #8b5cf6 15%, transparent)",
-                                    color: "#7c3aed",
+                                    background: "color-mix(in srgb, var(--accent-delegation) 15%, transparent)",
+                                    color: "var(--accent-delegation)",
                                   }
                                 : {}),
                             }}
