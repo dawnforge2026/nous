@@ -2,9 +2,12 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   Clock,
+  ExternalLink,
+  Globe,
   RefreshCw,
   ShieldAlert,
   Sparkles,
+  X,
   Zap,
 } from "lucide-react";
 import {
@@ -25,7 +28,16 @@ import {
   TOKEN_METRIC_LABELS,
   type TokenMetricMode,
 } from "../../lib/rollover-chains.js";
-import { TaskCollaborationGraph } from "../../components/TaskCollaborationGraph.js";
+import {
+  extractAggregatedFederatedTopology,
+  formatExternalPrChipLabel,
+  getExternalDelegationStatusMeta,
+  isSafeExternalHttpUrl,
+  makeFederatedGroupKey,
+  resolveRemoteSessionOpenUrl,
+  TaskCollaborationGraph,
+  type FederatedBotGroup,
+} from "../../components/TaskCollaborationGraph.js";
 import {
   computeTokenSankeyFlowTotal,
   getBotVizColor,
@@ -107,6 +119,10 @@ export function WorkstreamTraceTab({
   const [error, setError] = useState<string | null>(null);
   const [metric, setMetric] = useState<TokenMetricMode>("gross");
   const [selectedBotId, setSelectedBotId] = useState<string | null>(null);
+  const [selectedFederatedGroupKey, setSelectedFederatedGroupKey] = useState<string | null>(null);
+  const [selectedExternalDelegationId, setSelectedExternalDelegationId] = useState<string | null>(
+    null,
+  );
 
   const abortRef = useRef<AbortController | null>(null);
   const reqSeqRef = useRef(0);
@@ -163,6 +179,8 @@ export function WorkstreamTraceTab({
     lastReconnectTickRef.current = reconnectTick;
     setTrace(null);
     setSelectedBotId(null);
+    setSelectedFederatedGroupKey(null);
+    setSelectedExternalDelegationId(null);
     void loadTrace({ silent: false });
 
     return () => {
@@ -229,6 +247,29 @@ export function WorkstreamTraceTab({
         : [],
     [selectedBot],
   );
+
+  const federatedTopology = useMemo(
+    () => (trace ? extractAggregatedFederatedTopology(trace) : null),
+    [trace],
+  );
+
+  const selectedFederatedGroup: FederatedBotGroup | null = useMemo(() => {
+    if (!trace || !federatedTopology) return null;
+    if (selectedFederatedGroupKey) {
+      const matched = federatedTopology.groups.find((g) => g.groupKey === selectedFederatedGroupKey);
+      if (matched) return matched;
+    }
+    if (selectedExternalDelegationId) {
+      const ext = (trace.externalDelegations ?? []).find(
+        (d) => d.id === selectedExternalDelegationId,
+      );
+      if (ext) {
+        const key = makeFederatedGroupKey(ext.targetHubLabel, ext.targetBotName);
+        return federatedTopology.groups.find((g) => g.groupKey === key) ?? null;
+      }
+    }
+    return null;
+  }, [trace, federatedTopology, selectedFederatedGroupKey, selectedExternalDelegationId]);
 
   const selectedBotAnomalies = useMemo(() => {
     if (!trace || !selectedBot) return [];
@@ -399,10 +440,171 @@ export function WorkstreamTraceTab({
           <TaskCollaborationGraph
             trace={trace}
             selectedBotId={selectedBot?.botId ?? null}
+            selectedExternalDelegationId={selectedExternalDelegationId}
+            selectedFederatedGroupKey={selectedFederatedGroupKey}
             metric={metric}
             mode="expanded"
-            onSelectBot={setSelectedBotId}
+            onSelectBot={(botId) => {
+              setSelectedFederatedGroupKey(null);
+              setSelectedExternalDelegationId(null);
+              setSelectedBotId(botId);
+            }}
+            onSelectFederatedGroup={(groupKey) => {
+              setSelectedExternalDelegationId(null);
+              setSelectedFederatedGroupKey((prev) => (prev === groupKey ? null : groupKey));
+            }}
+            onSelectExternalDelegation={(delegationId) => {
+              setSelectedFederatedGroupKey(null);
+              setSelectedExternalDelegationId((prev) =>
+                prev === delegationId ? null : delegationId,
+              );
+            }}
           />
+          {selectedFederatedGroup && (
+            <div
+              data-testid="workstream-federated-group-detail"
+              style={{
+                border: "1px dashed color-mix(in srgb, #d97706 60%, var(--border-strong))",
+                borderRadius: "var(--radius-sm)",
+                background: "color-mix(in srgb, #f59e0b 6%, var(--bg-subtle))",
+                padding: "10px 12px",
+                display: "flex",
+                flexDirection: "column",
+                gap: 8,
+              }}
+            >
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 8,
+                  flexWrap: "wrap",
+                }}
+              >
+                <div style={{ display: "inline-flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                  <Globe size={13} color="#d97706" />
+                  <strong style={{ fontSize: 13 }}>{selectedFederatedGroup.targetBotName}</strong>
+                  <span className="ui-badge mono" style={{ fontSize: 10.5 }}>
+                    {selectedFederatedGroup.targetHubLabel}
+                  </span>
+                  <span
+                    className={`ui-badge ${getExternalDelegationStatusMeta(selectedFederatedGroup.effectiveStatus).badgeClass}`.trim()}
+                  >
+                    {getExternalDelegationStatusMeta(selectedFederatedGroup.effectiveStatus).label}
+                  </span>
+                  <span className="ui-badge mono" style={{ fontSize: 10.5 }}>
+                    {selectedFederatedGroup.delegationCount} 轮 · {selectedFederatedGroup.totalStepCount} 步
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  className="ui-btn ui-btn-ghost ui-btn-xs"
+                  aria-label="关闭跨 Hub 委派详情"
+                  onClick={() => {
+                    setSelectedFederatedGroupKey(null);
+                    setSelectedExternalDelegationId(null);
+                  }}
+                >
+                  <X size={12} />
+                </button>
+              </div>
+              {selectedFederatedGroup.tokens && (
+                <div
+                  className="mono"
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    gap: 10,
+                    fontSize: 11,
+                    color: "var(--text-secondary)",
+                    flexWrap: "wrap",
+                  }}
+                >
+                  <span>毛输入 {formatTokenCompact(selectedFederatedGroup.tokens.grossInput)}</span>
+                  <span>
+                    缓存 {formatTokenCompact(selectedFederatedGroup.tokens.cachedInput)} (
+                    {computeCacheHitPercent(
+                      selectedFederatedGroup.tokens.grossInput,
+                      selectedFederatedGroup.tokens.cachedInput,
+                    )}
+                    %)
+                  </span>
+                  <span>净新增 {formatTokenCompact(selectedFederatedGroup.tokens.uncachedInput)}</span>
+                  <span>输出 {formatTokenCompact(selectedFederatedGroup.tokens.output)}</span>
+                </div>
+              )}
+              <div style={{ display: "flex", flexDirection: "column", gap: 5 }}>
+                {selectedFederatedGroup.delegations.map((d) => {
+                  const st = getExternalDelegationStatusMeta(d.status);
+                  const safePr = d.prUrl && isSafeExternalHttpUrl(d.prUrl) ? d.prUrl : null;
+                  const remoteUrl = resolveRemoteSessionOpenUrl(d);
+                  return (
+                    <div
+                      key={d.id}
+                      data-testid="workstream-federated-delegation-row"
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: 8,
+                        padding: "6px 8px",
+                        borderRadius: "var(--radius-sm)",
+                        border: "1px solid var(--border-hairline)",
+                        background: "var(--bg-surface)",
+                        fontSize: 12,
+                      }}
+                    >
+                      <div style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0, flex: 1 }}>
+                        <span className={`ui-badge ${st.badgeClass}`.trim()} style={{ flexShrink: 0 }}>
+                          {st.label}
+                        </span>
+                        <span
+                          style={{
+                            overflow: "hidden",
+                            textOverflow: "ellipsis",
+                            whiteSpace: "nowrap",
+                            color: "var(--text-primary)",
+                            fontWeight: 550,
+                          }}
+                        >
+                          {sanitizeSessionTitle(d.title, 54) || d.remoteSessionId.slice(0, 12)}
+                        </span>
+                        <span className="mono" style={{ fontSize: 11, color: "var(--text-muted)", flexShrink: 0 }}>
+                          {d.stepCount} 步
+                        </span>
+                      </div>
+                      <div style={{ display: "inline-flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+                        {safePr && (
+                          <a
+                            href={safePr}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="ui-badge ui-badge-accent mono"
+                            style={{ textDecoration: "none" }}
+                          >
+                            {formatExternalPrChipLabel(safePr)}
+                          </a>
+                        )}
+                        {remoteUrl && (
+                          <a
+                            href={remoteUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="ui-btn ui-btn-ghost ui-btn-xs"
+                            title="打开远端会话"
+                          >
+                            <ExternalLink size={11} />
+                            <span>远端会话</span>
+                          </a>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
         </section>
 
         <section

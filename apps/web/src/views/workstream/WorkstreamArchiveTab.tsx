@@ -1,4 +1,4 @@
-import { memo, useEffect, useMemo, useState } from "react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 import {
   Archive,
@@ -59,6 +59,7 @@ export interface WorkstreamArchiveTabProps {
   onArchived: () => Promise<void>;
   onDeleted: () => void;
   onRefresh: () => void;
+  onArchiveDirtyChange?: (dirty: boolean) => void;
 }
 
 export const WorkstreamArchiveTab = memo(function WorkstreamArchiveTab({
@@ -82,6 +83,7 @@ export const WorkstreamArchiveTab = memo(function WorkstreamArchiveTab({
   onArchived,
   onDeleted,
   onRefresh,
+  onArchiveDirtyChange,
 }: WorkstreamArchiveTabProps) {
   const confirm = useConfirm();
   const isArchived = workstream.status === "archived";
@@ -107,6 +109,43 @@ export const WorkstreamArchiveTab = memo(function WorkstreamArchiveTab({
   const [deletingWorkstream, setDeletingWorkstream] = useState(false);
 
   const generatingClosure = generatingMode !== null;
+  const genSeqRef = useRef(0);
+  const lastReportedDirtyRef = useRef(false);
+
+  const hasUnsubmittedSuggestedDrafts = useMemo(
+    () => suggestedDrafts.some((_, idx) => !submittedDraftIndices.has(idx)),
+    [suggestedDrafts, submittedDraftIndices],
+  );
+
+  const archiveDirty = useMemo(() => {
+    if (isArchived) return false;
+    const baselineSummary = archivePreview?.suggestedClosureSummary ?? "";
+    const summaryModified = closureEdited && closureSummaryDraft !== baselineSummary;
+    return summaryModified || hasUnsubmittedSuggestedDrafts;
+  }, [
+    isArchived,
+    archivePreview?.suggestedClosureSummary,
+    closureEdited,
+    closureSummaryDraft,
+    hasUnsubmittedSuggestedDrafts,
+  ]);
+
+  useEffect(() => {
+    if (lastReportedDirtyRef.current !== archiveDirty) {
+      lastReportedDirtyRef.current = archiveDirty;
+      onArchiveDirtyChange?.(archiveDirty);
+    }
+  }, [archiveDirty, onArchiveDirtyChange]);
+
+  useEffect(() => {
+    return () => {
+      genSeqRef.current += 1;
+      if (lastReportedDirtyRef.current) {
+        lastReportedDirtyRef.current = false;
+        onArchiveDirtyChange?.(false);
+      }
+    };
+  }, [onArchiveDirtyChange]);
 
   const nodeById = useMemo(() => new Map(nodes.map((n) => [n.id, n])), [nodes]);
   const closureBytes = useMemo(() => utf8ByteLength(closureSummaryDraft), [closureSummaryDraft]);
@@ -128,9 +167,11 @@ export const WorkstreamArchiveTab = memo(function WorkstreamArchiveTab({
 
   async function handleGenerateClosureSummary(requestedMode: "deterministic" | "bot") {
     if (isArchived || generatingMode !== null) return;
+    const seq = ++genSeqRef.current;
     setGeneratingMode(requestedMode);
     try {
       const res = await generateWorkstreamClosureSummary(hubUrl, workstream.id, { mode: requestedMode });
+      if (seq !== genSeqRef.current) return;
       setClosureSummaryDraft(res.closureSummary);
       setClosureEdited(true);
       const nextDrafts = res.suggestedDrafts ?? [];
@@ -173,9 +214,12 @@ export const WorkstreamArchiveTab = memo(function WorkstreamArchiveTab({
         );
       }
     } catch (err) {
+      if (seq !== genSeqRef.current) return;
       toast.error(err instanceof Error ? err.message : "生成结项总结失败");
     } finally {
-      setGeneratingMode(null);
+      if (seq === genSeqRef.current) {
+        setGeneratingMode(null);
+      }
     }
   }
 
@@ -709,10 +753,16 @@ export const WorkstreamArchiveTab = memo(function WorkstreamArchiveTab({
                   <button
                     type="button"
                     className="ui-btn ui-btn-ghost ui-btn-xs"
+                    disabled={generatingClosure}
                     onClick={() => {
+                      genSeqRef.current += 1;
+                      setGeneratingMode(null);
                       setClosureSummaryDraft(archivePreview.suggestedClosureSummary);
                       setClosureEdited(false);
                       setClosureGenNotice(null);
+                      setSuggestedDrafts([]);
+                      setSelectedDraftIndices(new Set());
+                      setSubmittedDraftIndices(new Set());
                     }}
                   >
                     重置为自动摘要

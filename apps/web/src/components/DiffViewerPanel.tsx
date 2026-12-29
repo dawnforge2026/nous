@@ -84,7 +84,42 @@ export function isLargeDiff(files: readonly UnifiedDiffFile[]): boolean {
 }
 
 /**
- * Computes default expanded file keys (`${file.fileName}_${idx}`):
+ * Computes stable per-file React/state keys (`file.fileName` for first occurrence,
+ * `${file.fileName}#${occurrence}` only when duplicate filenames appear) so silent diff
+ * refreshes that insert or remove earlier files never shift indices or unmount open composers.
+ */
+export function computeStableDiffFileKeys(
+  files: readonly Pick<UnifiedDiffFile, "fileName">[],
+): string[] {
+  const seenCounts = new Map<string, number>();
+  return files.map((file) => {
+    const count = seenCounts.get(file.fileName) ?? 0;
+    seenCounts.set(file.fileName, count + 1);
+    return count === 0 ? file.fileName : `${file.fileName}#${count}`;
+  });
+}
+
+/**
+ * Removes only `idsToRemove` from persisted `sessionStorage` review comments for
+ * `(hubUrl, sessionId)`, preserving any comments added while an async send/clear was in-flight.
+ */
+export function removeDiffReviewCommentIdsFromStorage(
+  hubUrl: string | undefined,
+  sessionId: string,
+  idsToRemove: ReadonlySet<string>,
+): DiffReviewComment[] {
+  const stored = loadDiffReviewComments(hubUrl, sessionId);
+  const remaining = stored.filter((c) => !idsToRemove.has(c.id));
+  if (remaining.length === 0) {
+    clearDiffReviewComments(hubUrl, sessionId);
+  } else {
+    saveDiffReviewComments(hubUrl, sessionId, remaining);
+  }
+  return remaining;
+}
+
+/**
+ * Computes default expanded file keys using `computeStableDiffFileKeys(files)`:
  * - For large diffs (`files.length > 20 || totalChangedLines > 1500`), collapses ALL files by default
  *   except optionally the first file if it has `< 500` lines and is not a binary/lockfile,
  *   ensuring `<DiffView>` mounts strictly on demand (PR-A-P0-1).
@@ -94,6 +129,8 @@ export function computeDefaultExpandedFileKeys(files: readonly UnifiedDiffFile[]
   const expanded = new Set<string>();
   if (files.length === 0) return expanded;
 
+  const stableKeys = computeStableDiffFileKeys(files);
+
   if (isLargeDiff(files)) {
     const first = files[0]!;
     const firstLines = Math.max(first.additions + first.deletions, first.lineCount ?? 0);
@@ -102,7 +139,7 @@ export function computeDefaultExpandedFileKeys(files: readonly UnifiedDiffFile[]
       !LOCKFILE_RE.test(first.fileName) &&
       firstLines < LARGE_DIFF_FIRST_FILE_MAX_LINES
     ) {
-      expanded.add(`${first.fileName}_0`);
+      expanded.add(stableKeys[0]!);
     }
     return expanded;
   }
@@ -110,7 +147,7 @@ export function computeDefaultExpandedFileKeys(files: readonly UnifiedDiffFile[]
   for (let idx = 0; idx < files.length; idx++) {
     const f = files[idx]!;
     if (!shouldAutoCollapseDiffFile(f)) {
-      expanded.add(`${f.fileName}_${idx}`);
+      expanded.add(stableKeys[idx]!);
     }
   }
   return expanded;
@@ -609,8 +646,13 @@ export function DiffViewerPanel({
   const [sendingReview, setSendingReview] = useState(false);
   const [reviewPopoverOpen, setReviewPopoverOpen] = useState(false);
 
+  const activeReviewKey = `${reviewHubUrl ?? ""}::${reviewSessionId ?? ""}`;
+  const activeKeyRef = useRef(activeReviewKey);
+  activeKeyRef.current = activeReviewKey;
+
   // Reload sessionStorage drafts cleanly whenever session or Hub changes
   useEffect(() => {
+    setSendingReview(false);
     if (!reviewSessionId) {
       setReviewComments([]);
       setReviewPopoverOpen(false);
@@ -626,6 +668,7 @@ export function DiffViewerPanel({
   }, [reviewSessionRunning]);
 
   const files = useMemo(() => splitUnifiedDiffByFile(rawDiff), [rawDiff]);
+  const fileKeys = useMemo(() => computeStableDiffFileKeys(files), [files]);
   const totals = useMemo(
     () =>
       files.reduce(
@@ -652,11 +695,11 @@ export function DiffViewerPanel({
     const map = new Map<string, string>();
     files.forEach((f, idx) => {
       if (!map.has(f.fileName)) {
-        map.set(f.fileName, `${f.fileName}_${idx}`);
+        map.set(f.fileName, fileKeys[idx]!);
       }
     });
     return map;
-  }, [files]);
+  }, [files, fileKeys]);
 
   // Prune stale collapse/highlight overrides when files are removed/cleared, preserving user state across silent updates
   useEffect(() => {
@@ -665,7 +708,7 @@ export function DiffViewerPanel({
       setHighlightOverrides((prev) => (Object.keys(prev).length === 0 ? prev : {}));
       return;
     }
-    const validKeys = new Set(files.map((f, idx) => `${f.fileName}_${idx}`));
+    const validKeys = new Set(fileKeys);
     setExpandedOverrides((prev) => {
       const keys = Object.keys(prev);
       if (keys.every((k) => validKeys.has(k))) return prev;
@@ -684,7 +727,7 @@ export function DiffViewerPanel({
       }
       return next;
     });
-  }, [files]);
+  }, [files.length, fileKeys]);
 
   const isFileExpanded = (key: string): boolean => {
     if (key in expandedOverrides) return Boolean(expandedOverrides[key]);
@@ -721,8 +764,8 @@ export function DiffViewerPanel({
       if (!ok) return;
     }
     const next: Record<string, boolean> = {};
-    files.forEach((f, idx) => {
-      next[`${f.fileName}_${idx}`] = expand;
+    fileKeys.forEach((key) => {
+      next[key] = expand;
     });
     setExpandedOverrides(next);
   };
@@ -805,24 +848,42 @@ export function DiffViewerPanel({
 
   const handleClearAllReviewComments = useCallback(async () => {
     if (!reviewSessionId || reviewComments.length === 0) return;
+    const capturedHubUrl = reviewHubUrl;
+    const capturedSessionId = reviewSessionId;
+    const capturedKey = activeReviewKey;
+    const capturedIds = new Set(reviewComments.map((c) => c.id));
     const ok = await confirm({
-      title: `清空全部 ${reviewComments.length} 条 Review 批注？`,
+      title: `清空全部 ${capturedIds.size} 条 Review 批注？`,
       description: "清空后将移除当前会话尚未发送的所有行内 Diff 批注草稿，此操作不可撤销。",
       confirmLabel: "清空全部",
       variant: "danger",
     });
     if (!ok) return;
-    setReviewComments([]);
-    clearDiffReviewComments(reviewHubUrl, reviewSessionId);
-    setReviewPopoverOpen(false);
-  }, [confirm, reviewComments.length, reviewHubUrl, reviewSessionId]);
+    const remaining = removeDiffReviewCommentIdsFromStorage(
+      capturedHubUrl,
+      capturedSessionId,
+      capturedIds,
+    );
+    if (activeKeyRef.current === capturedKey) {
+      setReviewComments((prev) => prev.filter((c) => !capturedIds.has(c.id)));
+      if (remaining.length === 0) {
+        setReviewPopoverOpen(false);
+      }
+    }
+  }, [activeReviewKey, confirm, reviewComments, reviewHubUrl, reviewSessionId]);
 
   const handleSendReviewComments = useCallback(async () => {
     if (!reviewEnabled || !reviewSessionId || !onSendReviewComments) return;
     if (reviewComments.length === 0 || sendingReview) return;
 
+    const capturedHubUrl = reviewHubUrl;
+    const capturedSessionId = reviewSessionId;
+    const capturedKey = activeReviewKey;
+    const commentsSnapshot = [...reviewComments];
+    const sentIds = new Set(commentsSnapshot.map((c) => c.id));
+
     const markdown = formatDiffReviewPrompt({
-      comments: reviewComments,
+      comments: commentsSnapshot,
       diffContextLabel: reviewContextLabel,
       branchName: reviewBranchName,
       mergeBaseOid,
@@ -834,21 +895,32 @@ export function DiffViewerPanel({
     try {
       const ok = await onSendReviewComments({
         markdown,
-        commentCount: reviewComments.length,
+        commentCount: commentsSnapshot.length,
         mode,
       });
-      // Clear-on-success invariant: clear stored drafts ONLY after dispatch resolves `true`
+      // Clear-on-success invariant: remove ONLY sentIds from storage & active session state
       if (ok) {
-        setReviewComments([]);
-        clearDiffReviewComments(reviewHubUrl, reviewSessionId);
-        setReviewPopoverOpen(false);
+        const remaining = removeDiffReviewCommentIdsFromStorage(
+          capturedHubUrl,
+          capturedSessionId,
+          sentIds,
+        );
+        if (activeKeyRef.current === capturedKey) {
+          setReviewComments((prev) => prev.filter((c) => !sentIds.has(c.id)));
+          if (remaining.length === 0) {
+            setReviewPopoverOpen(false);
+          }
+        }
       }
     } catch {
       // Preserve all drafts on unexpected error; caller surfaces toast error
     } finally {
-      setSendingReview(false);
+      if (activeKeyRef.current === capturedKey) {
+        setSendingReview(false);
+      }
     }
   }, [
+    activeReviewKey,
     reviewEnabled,
     reviewSessionId,
     onSendReviewComments,
@@ -1153,7 +1225,7 @@ export function DiffViewerPanel({
     );
   }
 
-  const allExpanded = files.every((f, idx) => isFileExpanded(`${f.fileName}_${idx}`));
+  const allExpanded = fileKeys.every((key) => isFileExpanded(key));
   const showInlineRefreshSpinner = refreshing || (loading && Boolean(rawDiff));
   const shortMergeBase = mergeBaseOid?.trim() ? mergeBaseOid.trim().slice(0, 7) : null;
 
@@ -1327,7 +1399,7 @@ export function DiffViewerPanel({
           }}
         >
           {files.map((file, idx) => {
-            const key = `${file.fileName}_${idx}`;
+            const key = fileKeys[idx]!;
             const fileCommentCount = reviewEnabled
               ? (commentsByFile.get(file.fileName)?.length ?? 0)
               : 0;
@@ -1399,7 +1471,7 @@ export function DiffViewerPanel({
         }}
       >
         {files.map((file, idx) => {
-          const key = `${file.fileName}_${idx}`;
+          const key = fileKeys[idx]!;
           const expanded = isFileExpanded(key);
           const autoCollapsed = shouldAutoCollapseDiffFile(file);
           const totalLines = file.lineCount ?? file.additions + file.deletions;
