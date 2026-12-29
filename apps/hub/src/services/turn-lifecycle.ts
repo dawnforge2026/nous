@@ -1,17 +1,21 @@
+import { randomUUID } from "node:crypto";
 import {
   CoreOrchestrator,
   GuardrailError,
   redactContinuitySecrets,
   sanitizeAcpExtensionForPersistence,
+  type RolloverAssessment,
   type SessionRecord,
 } from "@nous/core-engine";
 import { redactSecrets, redactUnknownPayload, type CompiledKnowledgeContext } from "@nous/knowledge";
 import {
   ArtifactRefSchema,
+  BotSoftRolloverStepsSchema,
   buildNousHubMcpServerName,
   classifyToolCategory,
   EffortLevelSchema,
   isGenuineDelegationToolName,
+  parseBotSoftRolloverSteps,
   parseSubagentCallId,
   reconcileEffortAgainstChoices,
   type ArtifactRef,
@@ -23,7 +27,7 @@ import {
   type TaskTraceResponse,
   type ToolCategory,
 } from "@nous/protocol";
-import type { HubContext, TurnLifecycleServiceFacade } from "../context.js";
+import type { HubContext, HubSubmitTurnParams, TurnLifecycleServiceFacade } from "../context.js";
 import { sanitizeDesktopCuaToolInput } from "../desktop-cua-helpers.js";
 import { sanitizeMobileCuaToolInput } from "../mobile-cua-helpers.js";
 import {
@@ -549,32 +553,294 @@ export class TurnLifecycleService implements TurnLifecycleServiceFacade {
     };
   }
 
+  public getBotSoftRolloverSteps(botId: string): number | null {
+    const trimmed = botId.trim();
+    if (!trimmed) return null;
+    try {
+      const row = this.ctx.coreDb.db
+        .prepare("SELECT config_json FROM bots WHERE id = ?")
+        .get(trimmed) as { config_json?: string } | undefined;
+      if (!row?.config_json) return null;
+      return parseBotSoftRolloverSteps(row.config_json);
+    } catch {
+      return null;
+    }
+  }
+
+  public setBotSoftRolloverSteps(botId: string, softRolloverSteps: number | null): number | null {
+    const bot = this.ctx.orchestrator.getBotByNameOrId(botId);
+    if (!bot) {
+      throw new GuardrailError("BOT_NOT_FOUND", `Unknown bot: ${botId}`);
+    }
+    let validated: number | null = null;
+    if (softRolloverSteps !== null) {
+      const parsed = BotSoftRolloverStepsSchema.safeParse(softRolloverSteps);
+      if (!parsed.success) {
+        throw new GuardrailError(
+          "INVALID_BOT_CONFIG",
+          `softRolloverSteps must be an integer between 50 and 500 (received ${String(softRolloverSteps)})`,
+        );
+      }
+      validated = parsed.data;
+    }
+
+    const row = this.ctx.coreDb.db
+      .prepare("SELECT config_json FROM bots WHERE id = ?")
+      .get(bot.id) as { config_json?: string } | undefined;
+    let cfg: Record<string, unknown> = {};
+    try {
+      const parsed = JSON.parse(row?.config_json || "{}") as unknown;
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        cfg = parsed as Record<string, unknown>;
+      }
+    } catch {
+      cfg = {};
+    }
+    if (validated === null) {
+      delete cfg.softRolloverSteps;
+    } else {
+      cfg.softRolloverSteps = validated;
+    }
+    this.ctx.coreDb.db
+      .prepare("UPDATE bots SET config_json = ?, updated_at = ? WHERE id = ?")
+      .run(JSON.stringify(cfg), Date.now(), bot.id);
+    return validated;
+  }
+
+  public assessEffectiveRollover(
+    sessionId: string,
+  ): RolloverAssessment & { softRolloverSteps?: number } {
+    const base = this.ctx.orchestrator.assessRollover(sessionId);
+    const sess = this.ctx.orchestrator.getSession(sessionId);
+    if (!sess) return base;
+    const customSoftSteps = this.getBotSoftRolloverSteps(sess.botId);
+    if (customSoftSteps === null) return base;
+    if (base.level === "ok" && sess.stepCount >= customSoftSteps) {
+      return {
+        level: "soft_warn",
+        windowRatio: base.windowRatio,
+        stepCount: sess.stepCount,
+        reason: `Step count ${sess.stepCount} >= bot softRolloverSteps (${customSoftSteps})`,
+        softRolloverSteps: customSoftSteps,
+      };
+    }
+    return {
+      ...base,
+      softRolloverSteps: customSoftSteps,
+    };
+  }
+
+  private evaluateBotSoftRolloverWarning(
+    sess: SessionRecord | null | undefined,
+    userPrompt: string,
+    existingUpdate?: string,
+  ): {
+    systemContextUpdate?: string;
+    warnEvent?: {
+      sessionId: string;
+      turnIndex: number;
+      generation: number;
+      payload: {
+        windowRatio: number;
+        stepCount: number;
+        softRolloverSteps: number;
+        reason: string;
+      };
+    };
+  } {
+    const cleanExisting = existingUpdate?.trim() || undefined;
+    if (
+      !sess ||
+      sess.status === "closed" ||
+      sess.rolledOverTo !== null ||
+      sess.edgeKind === "sidechat" ||
+      this.ctx.orchestrator.isSessionBusy(sess.id) ||
+      /^\/compact(?:\s|$)/i.test(userPrompt.trimStart())
+    ) {
+      return { systemContextUpdate: cleanExisting };
+    }
+    const customSoftSteps = this.getBotSoftRolloverSteps(sess.botId);
+    if (customSoftSteps === null || sess.stepCount < customSoftSteps) {
+      return { systemContextUpdate: cleanExisting };
+    }
+    let base: RolloverAssessment;
+    try {
+      base = this.ctx.orchestrator.assessRollover(sess.id);
+    } catch {
+      return { systemContextUpdate: cleanExisting };
+    }
+    // Only trigger early soft warning when core rollover has not already reached soft_warn / hard_rollover
+    if (base.level !== "ok") {
+      return { systemContextUpdate: cleanExisting };
+    }
+    const reason = `Step count ${sess.stepCount} >= bot softRolloverSteps (${customSoftSteps})`;
+    const softWarnNotice = [
+      "## Soft Rollover Warning",
+      `Session step count (${sess.stepCount}) reached configured bot softRolloverSteps=${customSoftSteps}.`,
+      "Refresh your continuity brief / workstream summary soon or run `/compact` to avoid context bloat.",
+    ].join("\n");
+    return {
+      systemContextUpdate: cleanExisting
+        ? `${cleanExisting}\n\n${softWarnNotice}`
+        : softWarnNotice,
+      warnEvent: {
+        sessionId: sess.id,
+        turnIndex: sess.turnCount,
+        generation: sess.generation,
+        payload: {
+          windowRatio: base.windowRatio,
+          stepCount: sess.stepCount,
+          softRolloverSteps: customSoftSteps,
+          reason,
+        },
+      },
+    };
+  }
+
+  private emitSoftRolloverWarnEvent(warnEvent: {
+    sessionId: string;
+    turnIndex: number;
+    generation: number;
+    payload: {
+      windowRatio: number;
+      stepCount: number;
+      softRolloverSteps: number;
+      reason: string;
+    };
+  }): void {
+    const now = Date.now();
+    const eventId = `evt_${randomUUID().replaceAll("-", "").slice(0, 12)}`;
+    const info = this.ctx.coreDb.db
+      .prepare(
+        `INSERT INTO session_events (event_id, session_id, turn_index, generation, kind, payload_json, duration_ms, created_at, run_id, node_seq, subagent_id)
+         VALUES (?, ?, ?, ?, 'rollover_warn', ?, NULL, ?, NULL, NULL, NULL)`,
+      )
+      .run(
+        eventId,
+        warnEvent.sessionId,
+        warnEvent.turnIndex,
+        warnEvent.generation,
+        JSON.stringify(warnEvent.payload),
+        now,
+      );
+    this.ctx.eventBus.emitDurable({
+      seq: Number(info.lastInsertRowid),
+      eventId,
+      sessionId: warnEvent.sessionId,
+      turnIndex: warnEvent.turnIndex,
+      generation: warnEvent.generation,
+      kind: "rollover_warn",
+      payload: warnEvent.payload,
+      createdAt: now,
+    });
+  }
+
+  private shouldInjectPreRunContextPack(
+    sess: SessionRecord | null | undefined,
+    params: HubSubmitTurnParams,
+  ): boolean {
+    if (!sess || params.skipContextPack === true) return false;
+    if (sess.turnCount !== 0) return false;
+    if (sess.status === "closed" || sess.rolledOverTo !== null) return false;
+    if (sess.edgeKind === "sidechat") return false;
+    return (
+      sess.edgeKind === "delegation" ||
+      params.callerId.startsWith("delegate:") ||
+      params.callerId.startsWith("delegate_batch:") ||
+      params.callerId.startsWith("hub:recipe:")
+    );
+  }
+
   public submitTurnWithBriefRefresh(
-    params: Parameters<CoreOrchestrator["submitTurn"]>[0],
+    params: HubSubmitTurnParams,
   ): ReturnType<CoreOrchestrator["submitTurn"]> {
-    const sess = this.ctx.orchestrator.getSession(params.sessionId);
-    const refresh = this.computeWorkstreamBriefRefresh(sess, params.systemContextUpdate);
+    const { skipContextPack: _skip, targetPaths: _targetPaths, ...coreParams } = params;
+    const sess = this.ctx.orchestrator.getSession(coreParams.sessionId);
+    const refresh = this.computeWorkstreamBriefRefresh(sess, coreParams.systemContextUpdate);
+    const softWarn = this.evaluateBotSoftRolloverWarning(
+      sess,
+      coreParams.userPrompt,
+      refresh.systemContextUpdate,
+    );
     const receipt = this.ctx.orchestrator.submitTurn({
-      ...params,
-      ...(refresh.systemContextUpdate ? { systemContextUpdate: refresh.systemContextUpdate } : {}),
+      ...coreParams,
+      ...(softWarn.systemContextUpdate
+        ? { systemContextUpdate: softWarn.systemContextUpdate }
+        : {}),
     });
     if (refresh.briefHash) {
       this.ctx.sessionBriefHashes.set(receipt.sessionId, refresh.briefHash);
+    }
+    if (softWarn.warnEvent && !receipt.deduplicated && !receipt.rolledOverFrom) {
+      try {
+        this.emitSoftRolloverWarnEvent(softWarn.warnEvent);
+      } catch {
+        // Non-fatal soft rollover warning emission
+      }
     }
     return receipt;
   }
 
   public async submitTurnWithBriefRefreshAsync(
-    params: Parameters<CoreOrchestrator["submitTurn"]>[0],
+    params: HubSubmitTurnParams,
   ): Promise<ReturnType<CoreOrchestrator["submitTurn"]>> {
-    const sess = this.ctx.orchestrator.getSession(params.sessionId);
-    const refresh = this.computeWorkstreamBriefRefresh(sess, params.systemContextUpdate);
+    const { skipContextPack, targetPaths, ...coreParams } = params;
+    const sess = this.ctx.orchestrator.getSession(coreParams.sessionId);
+    const refresh = this.computeWorkstreamBriefRefresh(sess, coreParams.systemContextUpdate);
+    const softWarn = this.evaluateBotSoftRolloverWarning(
+      sess,
+      coreParams.userPrompt,
+      refresh.systemContextUpdate,
+    );
+
+    let effectiveSystemPrompt = coreParams.systemPrompt;
+    if (this.shouldInjectPreRunContextPack(sess, { ...coreParams, skipContextPack, targetPaths })) {
+      try {
+        const compilerOpts = {
+          prompt: coreParams.userPrompt,
+          targetPaths,
+        };
+        const pack = this.ctx.services.contextCompiler.needsLiveWorktreeRpc(sess!, compilerOpts)
+          ? await this.ctx.services.contextCompiler.compilePreRunContextPack(sess!, compilerOpts)
+          : this.ctx.services.contextCompiler.compilePreRunContextPackSync(sess!, compilerOpts);
+        if (pack.xml) {
+          if (effectiveSystemPrompt?.trim()) {
+            effectiveSystemPrompt = `${effectiveSystemPrompt.trim()}\n\n${pack.xml}`;
+          } else {
+            const botTarget = this.ctx.services.knowledge.resolveSessionBotTarget(sess!.id);
+            const compiledKnowledge = this.ctx.knowledge.compileTurnContext(botTarget);
+            const workstreamSection = this.ctx.services.workstream.buildActiveWorkstreamContext(
+              sess!,
+            );
+            const baseSystemPrompt = workstreamSection
+              ? `${compiledKnowledge.systemPromptSection}\n\n${workstreamSection}`
+              : compiledKnowledge.systemPromptSection;
+            effectiveSystemPrompt = baseSystemPrompt
+              ? `${baseSystemPrompt}\n\n${pack.xml}`
+              : pack.xml;
+          }
+        }
+      } catch {
+        // Pre-run context compilation is strictly best-effort and must never block turn submission
+      }
+    }
+
     const receipt = await this.ctx.orchestrator.submitTurnAsync({
-      ...params,
-      ...(refresh.systemContextUpdate ? { systemContextUpdate: refresh.systemContextUpdate } : {}),
+      ...coreParams,
+      ...(effectiveSystemPrompt ? { systemPrompt: effectiveSystemPrompt } : {}),
+      ...(softWarn.systemContextUpdate
+        ? { systemContextUpdate: softWarn.systemContextUpdate }
+        : {}),
     });
     if (refresh.briefHash) {
       this.ctx.sessionBriefHashes.set(receipt.sessionId, refresh.briefHash);
+    }
+    if (softWarn.warnEvent && !receipt.deduplicated && !receipt.rolledOverFrom) {
+      try {
+        this.emitSoftRolloverWarnEvent(softWarn.warnEvent);
+      } catch {
+        // Non-fatal soft rollover warning emission
+      }
     }
     return receipt;
   }

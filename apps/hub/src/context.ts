@@ -11,9 +11,15 @@ import type {
   HubCronScheduler,
   NodeRecord,
   OutboxWorker,
+  RolloverAssessment,
   SessionRecord,
 } from "@nous/core-engine";
-import type { BotKnowledgeTarget, CompiledKnowledgeContext, KnowledgeRegistry } from "@nous/knowledge";
+import type {
+  BotKnowledgeTarget,
+  CompiledKnowledgeContext,
+  KnowledgeRegistry,
+  SelectedMemoryCardMatch,
+} from "@nous/knowledge";
 import type {
   ApprovalRequest,
   ArtifactRef,
@@ -98,6 +104,10 @@ import type { MobileCuaPreflightCache } from "./mobile-cua-helpers.js";
 import type { HubHookRegistry } from "./hook-registry.js";
 import type { NodeHttp2ApnsProviderConfig } from "./services/apns-provider.js";
 import type { HubCliQuotaService } from "./services/cli-quota-service.js";
+import type {
+  CompiledPreRunContextPack,
+  CompilePreRunContextPackOptions,
+} from "./services/context-compiler.js";
 import type { HubNativeCapabilitiesService } from "./services/native-capabilities-service.js";
 import type {
   EnrichedMemoryConsolidationRun,
@@ -155,6 +165,10 @@ export interface DelegatedTaskInput {
   useSandbox?: boolean;
   /** Optional Soft L2 rule IDs to inherit from caller session (strictly intersection-checked against owner-approved caller grants). */
   inheritedSoftGrants?: string[];
+  /** Optional relative file path hints for pre-run L4 memory pathGlob matching. */
+  targetPaths?: string[];
+  /** Optional opt-out flag to disable Turn 0 pre-run `<context_pack>` injection. */
+  skipContextPack?: boolean;
 }
 
 export interface PreparedDelegatedTask {
@@ -165,6 +179,8 @@ export interface PreparedDelegatedTask {
   useSandbox: boolean;
   createdNewSession: boolean;
   inheritedSoftGrants?: string[];
+  targetPaths?: string[];
+  skipContextPack?: boolean;
   createdNewWorktree?: {
     nodeId: string;
     repoPath: string;
@@ -172,6 +188,11 @@ export interface PreparedDelegatedTask {
     worktreeId: string;
   };
 }
+
+export type HubSubmitTurnParams = Parameters<CoreOrchestrator["submitTurn"]>[0] & {
+  skipContextPack?: boolean;
+  targetPaths?: readonly string[];
+};
 
 export interface HubLifecycleLaunchRequest {
   operationId: string;
@@ -399,11 +420,16 @@ export interface TurnLifecycleServiceFacade {
     refreshed: boolean;
     reminded: boolean;
   };
+  getBotSoftRolloverSteps(botId: string): number | null;
+  setBotSoftRolloverSteps(botId: string, softRolloverSteps: number | null): number | null;
+  assessEffectiveRollover(
+    sessionId: string,
+  ): RolloverAssessment & { softRolloverSteps?: number };
   submitTurnWithBriefRefresh(
-    params: Parameters<CoreOrchestrator["submitTurn"]>[0],
+    params: HubSubmitTurnParams,
   ): ReturnType<CoreOrchestrator["submitTurn"]>;
   submitTurnWithBriefRefreshAsync(
-    params: Parameters<CoreOrchestrator["submitTurn"]>[0],
+    params: HubSubmitTurnParams,
   ): Promise<ReturnType<CoreOrchestrator["submitTurn"]>>;
   resolveTurnArtifacts(
     rawArtifacts: unknown[] | undefined,
@@ -433,6 +459,9 @@ export interface DelegationServiceFacade {
     callerSess: SessionRecord,
     task: DelegatedTaskInput,
   ): Promise<PreparedDelegatedTask>;
+  compilePreRunContextForChild(
+    prepared: Pick<PreparedDelegatedTask, "childSess" | "prompt" | "targetPaths" | "skipContextPack">,
+  ): Promise<CompiledPreRunContextPack>;
   rollbackPreparedTask(
     prepared: Pick<PreparedDelegatedTask, "childSess" | "createdNewSession" | "createdNewWorktree">,
   ): Promise<void>;
@@ -691,7 +720,32 @@ export interface MemoryServiceFacade {
   promoteCardToDraft(
     input: MemoryCardPromoteInput & { sourceSession?: string },
   ): { draft: EnrichedSkillDraft };
+  selectRelevantCards(opts: {
+    projectId?: string | null;
+    botId?: string | null;
+    stageTag?: string | null;
+    targetPaths?: readonly string[];
+    categories?: readonly MemoryCardCategory[];
+    maxCards?: number;
+    maxBytes?: number;
+    recordHits?: boolean;
+  }): SelectedMemoryCardMatch[];
   buildMemoryDiagnostics(opts?: { now?: Date }): KnowledgeMemoryDiagnostics;
+}
+
+export interface ContextCompilerServiceFacade {
+  needsLiveWorktreeRpc(
+    session: SessionRecord,
+    opts?: CompilePreRunContextPackOptions,
+  ): boolean;
+  compilePreRunContextPackSync(
+    session: SessionRecord,
+    opts?: CompilePreRunContextPackOptions,
+  ): CompiledPreRunContextPack;
+  compilePreRunContextPack(
+    session: SessionRecord,
+    opts?: CompilePreRunContextPackOptions,
+  ): Promise<CompiledPreRunContextPack>;
 }
 
 export interface MemoryConsolidatorServiceFacade {
@@ -1072,6 +1126,7 @@ export interface HubServices {
   decisions: DecisionServiceFacade;
   knowledge: KnowledgeServiceFacade;
   memory: MemoryServiceFacade;
+  contextCompiler: ContextCompilerServiceFacade;
   memoryConsolidator: MemoryConsolidatorServiceFacade;
   lifecycle: LifecycleServiceFacade;
   outboxAndEvents: OutboxAndEventsServiceFacade;

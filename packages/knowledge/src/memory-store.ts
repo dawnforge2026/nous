@@ -14,11 +14,15 @@ import { parse as parseYaml, stringify as stringifyYaml } from "yaml";
 import { runGit } from "@nous/git-workspace";
 import {
   DEFAULT_MEMORY_QUOTAS,
+  isSafeMemoryPathGlob,
   MEMORY_CARD_CATEGORIES,
   MEMORY_CARD_DEFAULT_STALE_DAYS,
   MEMORY_CARD_MAX_BODY_BYTES,
+  MEMORY_CARD_MAX_PATH_GLOBS,
+  MEMORY_CARD_MAX_STAGE_TAGS,
   MEMORY_CARD_MAX_SUMMARY_CHARS,
   MEMORY_CARD_SCOPES,
+  MEMORY_CARD_STAGE_TAG_REGEX,
   MEMORY_L4_INDEX_MAX_BYTES,
   MemoryCardCategorySchema,
   MemoryCardKeyRegex,
@@ -70,6 +74,8 @@ export interface MemoryCardUpsertParams extends MemoryCardLocation {
   verifiedAt?: string;
   updatedAt?: string;
   sourceSession?: string | null;
+  pathGlobs?: string[];
+  stageTags?: string[];
   commitMessage?: string;
   now?: Date;
 }
@@ -96,8 +102,36 @@ export interface ParsedMemoryCardFrontmatter {
   verifiedAt: string;
   ttlDays: number | null;
   sourceSession: string | null;
+  pathGlobs?: string[];
+  stageTags?: string[];
   content: string;
   byteSize: number;
+}
+
+export interface SelectedMemoryCardMatch {
+  card: MemoryCardDetail;
+  score: number;
+  matchedPathGlobs: string[];
+  matchedStageTag: string | null;
+}
+
+export interface SelectRelevantMemoryCardsParams {
+  projectSlug?: string | null;
+  botSlug?: string | null;
+  stageTag?: string | null;
+  targetPaths?: readonly string[];
+  categories?: readonly MemoryCardCategory[];
+  maxCards?: number;
+  maxBytes?: number;
+  now?: Date;
+  staleDays?: number;
+}
+
+export interface SelectedRelevantMemoryCardsResult {
+  matches: SelectedMemoryCardMatch[];
+  cards: MemoryCardDetail[];
+  totalBytes: number;
+  totalCandidates: number;
 }
 
 export interface MemoryUpsertResult {
@@ -262,9 +296,393 @@ export function computeMemoryCardStatus(params: {
 }
 
 /**
+ * Validates and deduplicates optional `pathGlobs` frontmatter entries (up to 16 safe relative globs).
+ */
+export function normalizeMemoryPathGlobs(
+  raw: readonly unknown[] | null | undefined,
+  opts: { strict?: boolean } = {},
+): string[] | undefined {
+  if (!Array.isArray(raw) || raw.length === 0) return undefined;
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (typeof item !== "string") {
+      if (opts.strict) {
+        throw new KnowledgeGuardError(
+          "INVALID_MEMORY_FRONTMATTER",
+          "Each pathGlobs entry must be a string.",
+        );
+      }
+      continue;
+    }
+    const normalized = item.trim().replace(/^\.\//, "");
+    if (!normalized) continue;
+    if (!isSafeMemoryPathGlob(normalized)) {
+      if (opts.strict) {
+        throw new KnowledgeGuardError(
+          "INVALID_MEMORY_FRONTMATTER",
+          `Invalid memory card pathGlob "${item}": must be a safe relative glob without '..' or absolute prefix.`,
+        );
+      }
+      continue;
+    }
+    if (seen.has(normalized)) continue;
+    seen.add(normalized);
+    out.push(normalized);
+    if (out.length > MEMORY_CARD_MAX_PATH_GLOBS) {
+      if (opts.strict) {
+        throw new KnowledgeGuardError(
+          "INVALID_MEMORY_FRONTMATTER",
+          `Memory card pathGlobs count exceeds maximum of ${MEMORY_CARD_MAX_PATH_GLOBS}.`,
+        );
+      }
+      out.length = MEMORY_CARD_MAX_PATH_GLOBS;
+      break;
+    }
+  }
+  return out.length > 0 ? out : undefined;
+}
+
+/**
+ * Validates and deduplicates optional `stageTags` frontmatter entries (up to 8 lowercase labels).
+ */
+export function normalizeMemoryStageTags(
+  raw: readonly unknown[] | null | undefined,
+  opts: { strict?: boolean } = {},
+): string[] | undefined {
+  if (!Array.isArray(raw) || raw.length === 0) return undefined;
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (typeof item !== "string") {
+      if (opts.strict) {
+        throw new KnowledgeGuardError(
+          "INVALID_MEMORY_FRONTMATTER",
+          "Each stageTags entry must be a string.",
+        );
+      }
+      continue;
+    }
+    const normalized = item.trim().toLowerCase();
+    if (!normalized) continue;
+    if (!MEMORY_CARD_STAGE_TAG_REGEX.test(normalized)) {
+      if (opts.strict) {
+        throw new KnowledgeGuardError(
+          "INVALID_MEMORY_FRONTMATTER",
+          `Invalid memory card stageTag "${item}": must match ${MEMORY_CARD_STAGE_TAG_REGEX.source}.`,
+        );
+      }
+      continue;
+    }
+    if (seen.has(normalized)) continue;
+    seen.add(normalized);
+    out.push(normalized);
+    if (out.length > MEMORY_CARD_MAX_STAGE_TAGS) {
+      if (opts.strict) {
+        throw new KnowledgeGuardError(
+          "INVALID_MEMORY_FRONTMATTER",
+          `Memory card stageTags count exceeds maximum of ${MEMORY_CARD_MAX_STAGE_TAGS}.`,
+        );
+      }
+      out.length = MEMORY_CARD_MAX_STAGE_TAGS;
+      break;
+    }
+  }
+  return out.length > 0 ? out : undefined;
+}
+
+/**
+ * Linear-time single-segment wildcard matcher (`*` matches 0+ chars, `?` matches 1 char).
+ */
+function matchGlobSegment(segment: string, pattern: string): boolean {
+  let s = 0;
+  let p = 0;
+  let starIdx = -1;
+  let matchIdx = 0;
+  while (s < segment.length) {
+    if (p < pattern.length && (pattern[p] === "?" || pattern[p] === segment[s])) {
+      s += 1;
+      p += 1;
+    } else if (p < pattern.length && pattern[p] === "*") {
+      starIdx = p;
+      matchIdx = s;
+      p += 1;
+    } else if (starIdx !== -1) {
+      p = starIdx + 1;
+      matchIdx += 1;
+      s = matchIdx;
+    } else {
+      return false;
+    }
+  }
+  while (p < pattern.length && pattern[p] === "*") {
+    p += 1;
+  }
+  return p === pattern.length;
+}
+
+/**
+ * ReDoS-safe segment-level glob matcher supporting `*`, `?`, and `**` across `/` boundaries.
+ */
+function matchPathSegments(pathSegs: readonly string[], globSegs: readonly string[]): boolean {
+  const m = pathSegs.length;
+  const n = globSegs.length;
+  const dp: boolean[] = new Array<boolean>(n + 1).fill(false);
+  dp[0] = true;
+  for (let j = 1; j <= n; j += 1) {
+    if (globSegs[j - 1] === "**") {
+      dp[j] = dp[j - 1]!;
+    }
+  }
+  for (let i = 1; i <= m; i += 1) {
+    const next: boolean[] = new Array<boolean>(n + 1).fill(false);
+    for (let j = 1; j <= n; j += 1) {
+      const g = globSegs[j - 1]!;
+      if (g === "**") {
+        // `**` matches 0 segments (next[j - 1]) OR consumes current segment (dp[j])
+        next[j] = Boolean(next[j - 1] || dp[j]);
+      } else if (dp[j - 1] && matchGlobSegment(pathSegs[i - 1]!, g)) {
+        next[j] = true;
+      }
+    }
+    for (let j = 0; j <= n; j += 1) {
+      dp[j] = next[j]!;
+    }
+  }
+  return Boolean(dp[n]);
+}
+
+function normalizeMatchTargetPath(raw: string): { normalized: string; isAbsolutePath: boolean } {
+  const slashed = raw.trim().replaceAll("\\", "/").replace(/\/{2,}/g, "/");
+  const isAbsolutePath = slashed.startsWith("/") || /^[A-Za-z]:\//.test(slashed);
+  const stripped = slashed
+    .replace(/^[A-Za-z]:\//, "")
+    .replace(/^\/+/, "")
+    .replace(/^(?:\.\/)+/, "")
+    .replace(/\/+$/, "");
+  return { normalized: stripped, isAbsolutePath };
+}
+
+/**
+ * Pure deterministic matcher checking whether `targetPath` matches a safe relative `glob`
+ * (e.g. `apps/web/**`, `packages/protocol/src/*.ts`, `apps/hub/src/context.ts`).
+ * When `targetPath` is absolute (e.g. `/repo/apps/web/src/App.tsx`), tests any segment suffix.
+ */
+export function matchesMemoryPathGlob(targetPath: string, glob: string): boolean {
+  const cleanGlob = glob.trim().replaceAll("\\", "/").replace(/^(?:\.\/)+/, "").replace(/\/+$/, "");
+  if (!cleanGlob || !isSafeMemoryPathGlob(cleanGlob)) return false;
+  const { normalized, isAbsolutePath } = normalizeMatchTargetPath(targetPath);
+  if (!normalized) return false;
+
+  const globSegs = cleanGlob.split("/").filter(Boolean);
+  const pathSegs = normalized.split("/").filter(Boolean);
+  if (globSegs.length === 0 || pathSegs.length === 0) return false;
+
+  if (matchPathSegments(pathSegs, globSegs)) {
+    return true;
+  }
+  if (isAbsolutePath) {
+    for (let start = 1; start < pathSegs.length; start += 1) {
+      if (matchPathSegments(pathSegs.slice(start), globSegs)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function isExactPathGlob(glob: string): boolean {
+  return !/[*?[\]{}]/.test(glob);
+}
+
+function scoreCardScopeCategory(scope: MemoryCardScope, category: MemoryCardCategory): number {
+  if (scope === "project") {
+    if (category === "pitfall") return 90;
+    if (category === "map") return 85;
+    if (category === "env") return 40;
+    return 15;
+  }
+  if (scope === "bot") {
+    if (category === "pitfall") return 70;
+    if (category === "map") return 65;
+    if (category === "env") return 35;
+    return 12;
+  }
+  if (category === "pitfall") return 50;
+  if (category === "map") return 30;
+  if (category === "env") return 25;
+  return 10;
+}
+
+function estimateCardSelectionBytes(card: MemoryCardDetail): number {
+  const header = `[${card.scope}:${card.category}/${card.key}] ${card.summary}\n`;
+  return Buffer.byteLength(header, "utf-8") + Math.min(card.byteSize, Buffer.byteLength(card.content, "utf-8"));
+}
+
+/**
+ * Pure deterministic scorer and budget selector over an in-memory list of memory cards.
+ * Strict scoring hierarchy:
+ * `pathGlobs` match (exact > wildcard) > `stageTags` match > `project` pitfall/map > `bot` pitfall/map > `global` pitfall > other.
+ */
+export function selectRelevantMemoryCards(
+  params: SelectRelevantMemoryCardsParams & {
+    cards?: readonly MemoryCardDetail[];
+    store?: MemoryStore;
+    rootDir?: string;
+  },
+): SelectedRelevantMemoryCardsResult {
+  const maxCards = Math.max(1, Math.trunc(params.maxCards ?? 6));
+  const maxBytes = Math.max(128, Math.trunc(params.maxBytes ?? 1536));
+  const normalizedStage = params.stageTag?.trim().toLowerCase() || null;
+  const targetPaths = (params.targetPaths ?? [])
+    .map((p) => p.trim())
+    .filter((p) => p.length > 0);
+  const categorySet =
+    params.categories && params.categories.length > 0 ? new Set(params.categories) : null;
+
+  let candidates: MemoryCardDetail[];
+  if (params.cards) {
+    candidates = params.cards.filter((c) => {
+      if (c.isExpired) return false;
+      if (c.scope === "project") {
+        if (!params.projectSlug?.trim()) return false;
+        if (c.scopeId !== params.projectSlug.trim()) return false;
+      } else if (c.scope === "bot") {
+        if (!params.botSlug?.trim()) return false;
+        if (c.scopeId !== params.botSlug.trim()) return false;
+      }
+      return true;
+    });
+  } else {
+    const store = params.store ?? (params.rootDir ? new MemoryStore(params.rootDir) : null);
+    if (!store) {
+      return { matches: [], cards: [], totalBytes: 0, totalCandidates: 0 };
+    }
+    candidates = [];
+    if (params.projectSlug?.trim()) {
+      candidates.push(
+        ...store.listCards({
+          scope: "project",
+          projectSlug: params.projectSlug.trim(),
+          includeExpired: false,
+          now: params.now,
+          staleDays: params.staleDays,
+        }),
+      );
+    }
+    if (params.botSlug?.trim()) {
+      candidates.push(
+        ...store.listCards({
+          scope: "bot",
+          botSlug: params.botSlug.trim(),
+          includeExpired: false,
+          now: params.now,
+          staleDays: params.staleDays,
+        }),
+      );
+    }
+    candidates.push(
+      ...store.listCards({
+        scope: "global",
+        includeExpired: false,
+        now: params.now,
+        staleDays: params.staleDays,
+      }),
+    );
+  }
+
+  if (categorySet) {
+    candidates = candidates.filter((c) => categorySet.has(c.category));
+  }
+
+  const scored: SelectedMemoryCardMatch[] = candidates.map((card) => {
+    const matchedPathGlobs: string[] = [];
+    let hasExactPathMatch = false;
+    if (targetPaths.length > 0 && card.pathGlobs && card.pathGlobs.length > 0) {
+      for (const glob of card.pathGlobs) {
+        if (targetPaths.some((tp) => matchesMemoryPathGlob(tp, glob))) {
+          matchedPathGlobs.push(glob);
+          if (isExactPathGlob(glob)) {
+            hasExactPathMatch = true;
+          }
+        }
+      }
+    }
+
+    const matchedStageTag =
+      normalizedStage && card.stageTags && card.stageTags.includes(normalizedStage)
+        ? normalizedStage
+        : null;
+
+    let score = scoreCardScopeCategory(card.scope, card.category);
+    if (matchedPathGlobs.length > 0) {
+      score += 1000;
+      if (hasExactPathMatch) {
+        score += 100;
+      }
+      score += Math.min(40, matchedPathGlobs.length * 10);
+    }
+    if (matchedStageTag) {
+      score += 400;
+    }
+    if (card.isStale) {
+      score -= 5;
+    }
+
+    return {
+      card,
+      score,
+      matchedPathGlobs,
+      matchedStageTag,
+    };
+  });
+
+  scored.sort((a, b) => {
+    if (b.score !== a.score) return b.score - a.score;
+    const dt = b.card.updatedAt.localeCompare(a.card.updatedAt);
+    if (dt !== 0) return dt;
+    const sc = a.card.scope.localeCompare(b.card.scope);
+    if (sc !== 0) return sc;
+    const cat = a.card.category.localeCompare(b.card.category);
+    if (cat !== 0) return cat;
+    return a.card.key.localeCompare(b.card.key);
+  });
+
+  const selected: SelectedMemoryCardMatch[] = [];
+  let totalBytes = 0;
+
+  for (const item of scored) {
+    if (selected.length >= maxCards) break;
+    const cardBytes = estimateCardSelectionBytes(item.card);
+    if (totalBytes + cardBytes <= maxBytes) {
+      selected.push(item);
+      totalBytes += cardBytes;
+    } else if (selected.length === 0) {
+      // Always allow at least the top matched card when its summary fits within maxBytes
+      const minHeaderBytes = Buffer.byteLength(
+        `[${item.card.scope}:${item.card.category}/${item.card.key}] ${item.card.summary}\n`,
+        "utf-8",
+      );
+      if (minHeaderBytes <= maxBytes) {
+        selected.push(item);
+        totalBytes += Math.min(cardBytes, maxBytes);
+      }
+    }
+  }
+
+  return {
+    matches: selected,
+    cards: selected.map((m) => m.card),
+    totalBytes,
+    totalCandidates: candidates.length,
+  };
+}
+
+/**
  * Pure serializer & validator for bounded state memory cards.
  * Enforces:
  * - Strict key, category, summary (<= 160 chars), body (<= 2048 UTF-8 bytes)
+ * - Optional safe relative `pathGlobs` (<= 16) and lowercase `stageTags` (<= 8)
  * - Zero secrets across summary, body, and serialized frontmatter
  */
 export function serializeMemoryCardMarkdown(input: {
@@ -275,8 +693,17 @@ export function serializeMemoryCardMarkdown(input: {
   verifiedAt: string;
   ttlDays?: number | null;
   sourceSession?: string | null;
+  pathGlobs?: string[];
+  stageTags?: string[];
   content: string;
-}): { markdown: string; byteSize: number; normalizedContent: string; normalizedSummary: string } {
+}): {
+  markdown: string;
+  byteSize: number;
+  normalizedContent: string;
+  normalizedSummary: string;
+  normalizedPathGlobs?: string[];
+  normalizedStageTags?: string[];
+} {
   const key = assertSafeMemoryKey(input.key);
   const category = assertSafeMemoryCategory(input.category);
 
@@ -331,6 +758,9 @@ export function serializeMemoryCardMarkdown(input: {
     );
   }
 
+  const normalizedPathGlobs = normalizeMemoryPathGlobs(input.pathGlobs, { strict: true });
+  const normalizedStageTags = normalizeMemoryStageTags(input.stageTags, { strict: true });
+
   assertNoSecrets(normalizedSummary);
   assertNoSecrets(normalizedContent);
 
@@ -342,13 +772,22 @@ export function serializeMemoryCardMarkdown(input: {
     verified_at: input.verifiedAt,
     ...(ttlDays !== null ? { ttl_days: ttlDays } : {}),
     ...(input.sourceSession?.trim() ? { source_session: input.sourceSession.trim() } : {}),
+    ...(normalizedPathGlobs ? { path_globs: normalizedPathGlobs } : {}),
+    ...(normalizedStageTags ? { stage_tags: normalizedStageTags } : {}),
   };
 
   const yamlBlock = stringifyYaml(fmObj, { lineWidth: 0 }).trimEnd();
   const markdown = `---\n${yamlBlock}\n---\n${normalizedContent}\n`;
   assertNoSecrets(markdown);
 
-  return { markdown, byteSize, normalizedContent, normalizedSummary };
+  return {
+    markdown,
+    byteSize,
+    normalizedContent,
+    normalizedSummary,
+    ...(normalizedPathGlobs ? { normalizedPathGlobs } : {}),
+    ...(normalizedStageTags ? { normalizedStageTags } : {}),
+  };
 }
 
 /**
@@ -426,6 +865,16 @@ export function parseMemoryCardMarkdown(
       ? rawSourceSession.trim()
       : null;
 
+  const rawPathGlobs = meta.path_globs ?? meta.pathGlobs;
+  const pathGlobs = Array.isArray(rawPathGlobs)
+    ? normalizeMemoryPathGlobs(rawPathGlobs, { strict: false })
+    : undefined;
+
+  const rawStageTags = meta.stage_tags ?? meta.stageTags;
+  const stageTags = Array.isArray(rawStageTags)
+    ? normalizeMemoryStageTags(rawStageTags, { strict: false })
+    : undefined;
+
   const content = (fmMatch[2] ?? "").replace(/\r\n/g, "\n").trim();
   const byteSize = Buffer.byteLength(content, "utf-8");
 
@@ -437,6 +886,8 @@ export function parseMemoryCardMarkdown(
     verifiedAt,
     ttlDays,
     sourceSession,
+    ...(pathGlobs ? { pathGlobs } : {}),
+    ...(stageTags ? { stageTags } : {}),
     content,
     byteSize,
   };
@@ -788,6 +1239,8 @@ export class MemoryStore {
             byteSize: parsed.byteSize,
             hitCount: 0,
             lastHitAt: null,
+            ...(parsed.pathGlobs ? { pathGlobs: parsed.pathGlobs } : {}),
+            ...(parsed.stageTags ? { stageTags: parsed.stageTags } : {}),
             content: parsed.content,
           });
         } catch {
@@ -934,8 +1387,19 @@ export class MemoryStore {
       byteSize: parsed.byteSize,
       hitCount: 0,
       lastHitAt: null,
+      ...(parsed.pathGlobs ? { pathGlobs: parsed.pathGlobs } : {}),
+      ...(parsed.stageTags ? { stageTags: parsed.stageTags } : {}),
       content: parsed.content,
     };
+  }
+
+  public selectRelevantMemoryCards(
+    params: SelectRelevantMemoryCardsParams,
+  ): SelectedRelevantMemoryCardsResult {
+    return selectRelevantMemoryCards({
+      ...params,
+      store: this,
+    });
   }
 
   public getScopeQuotaUsage(scope: MemoryCardScope, scopeSlug?: string | null): {
@@ -998,17 +1462,25 @@ export class MemoryStore {
     const updatedAt = params.updatedAt ?? today;
     const verifiedAt = params.verifiedAt ?? today;
 
-    const { markdown, byteSize, normalizedContent, normalizedSummary } =
-      serializeMemoryCardMarkdown({
-        key: resolved.key,
-        category: resolved.category,
-        summary: params.summary,
-        updatedAt,
-        verifiedAt,
-        ttlDays: params.ttlDays ?? null,
-        sourceSession: params.sourceSession ?? null,
-        content: params.content,
-      });
+    const {
+      markdown,
+      byteSize,
+      normalizedContent,
+      normalizedSummary,
+      normalizedPathGlobs,
+      normalizedStageTags,
+    } = serializeMemoryCardMarkdown({
+      key: resolved.key,
+      category: resolved.category,
+      summary: params.summary,
+      updatedAt,
+      verifiedAt,
+      ttlDays: params.ttlDays ?? null,
+      sourceSession: params.sourceSession ?? null,
+      pathGlobs: params.pathGlobs,
+      stageTags: params.stageTags,
+      content: params.content,
+    });
 
     const existingStat = safeLstat(resolved.absPath);
     if (existingStat && existingStat.isSymbolicLink()) {
@@ -1079,6 +1551,8 @@ export class MemoryStore {
       byteSize,
       hitCount: 0,
       lastHitAt: null,
+      ...(normalizedPathGlobs ? { pathGlobs: normalizedPathGlobs } : {}),
+      ...(normalizedStageTags ? { stageTags: normalizedStageTags } : {}),
       content: normalizedContent,
     };
 

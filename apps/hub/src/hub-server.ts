@@ -108,6 +108,16 @@ import {
   type HubTrajectoryDistillResult,
 } from "./services/anomaly-service.js";
 import { BrowserService } from "./services/browser-service.js";
+import {
+  ContextCompilerService,
+  extractTargetPathsFromPrompt,
+  PRE_RUN_CONTEXT_PACK_MAX_BYTES,
+  PRE_RUN_WORKTREE_MAX_CHANGED_FILES,
+  PRE_RUN_WORKTREE_STATUS_TIMEOUT_MS,
+  type CompiledPreRunContextPack,
+  type CompilePreRunContextPackOptions,
+  type PreRunWorktreeSnapshot,
+} from "./services/context-compiler.js";
 import { DecisionService } from "./services/decision-service.js";
 import { DelegationService } from "./services/delegation.js";
 import { HubFailoverService } from "./services/failover-service.js";
@@ -230,8 +240,13 @@ export {
   buildMobilePushDeepLink,
   classifyDesktopCuaError,
   compareSemver,
+  ContextCompilerService,
   createApnsJwt,
   createProxyAwarePushFetch,
+  extractTargetPathsFromPrompt,
+  PRE_RUN_CONTEXT_PACK_MAX_BYTES,
+  PRE_RUN_WORKTREE_MAX_CHANGED_FILES,
+  PRE_RUN_WORKTREE_STATUS_TIMEOUT_MS,
   DEFAULT_FEDERATION_LIVENESS_INTERVAL_MS,
   DEFAULT_FEDERATION_STALE_THRESHOLD_MS,
   DEFAULT_INTERACTIVE_PROFILE_LOCK_TTL_MS,
@@ -279,8 +294,11 @@ export {
   type ApnsJwtResult,
   type ApnsPushProvider,
   type ApnsPushSendResult,
+  type CompiledPreRunContextPack,
+  type CompilePreRunContextPackOptions,
   type ControlAuthHeaders,
   type ControlAuthResult,
+  type PreRunWorktreeSnapshot,
   type DesktopCuaMaterializedScreenshot,
   type DispatchPushOptions,
   type EnrichedAgentAnomaly,
@@ -1004,6 +1022,10 @@ export class HubServer {
         rawTurnLifecycle.computeWorkstreamBriefRefresh(s, u, o),
       computeKnowledgeContextRefresh: (s, k, u, o) =>
         rawTurnLifecycle.computeKnowledgeContextRefresh(s, k, u, o),
+      getBotSoftRolloverSteps: (botId) => rawTurnLifecycle.getBotSoftRolloverSteps(botId),
+      setBotSoftRolloverSteps: (botId, steps) =>
+        rawTurnLifecycle.setBotSoftRolloverSteps(botId, steps),
+      assessEffectiveRollover: (sid) => rawTurnLifecycle.assessEffectiveRollover(sid),
       submitTurnWithBriefRefresh: (params) => rawTurnLifecycle.submitTurnWithBriefRefresh(params),
       submitTurnWithBriefRefreshAsync: async (params) => {
         const sess = this.orchestrator.getSession(params.sessionId);
@@ -1051,6 +1073,7 @@ export class HubServer {
     services.decisions = new DecisionService(this.ctx);
     services.knowledge = new KnowledgeService(this.ctx);
     services.memory = new MemoryService(this.ctx);
+    services.contextCompiler = new ContextCompilerService(this.ctx);
     services.memoryConsolidator = new MemoryConsolidatorService(this.ctx, {
       config: opts.memoryConsolidator,
       gcTickMs: opts.memoryGcTickMs,
@@ -1723,6 +1746,25 @@ export class HubServer {
 
   public buildActiveWorkstreamContext(sess: SessionRecord): string {
     return this.ctx.services.workstream.buildActiveWorkstreamContext(sess);
+  }
+
+  public compilePreRunContextPack(
+    sess: SessionRecord,
+    opts?: CompilePreRunContextPackOptions,
+  ): Promise<CompiledPreRunContextPack> {
+    return this.ctx.services.contextCompiler.compilePreRunContextPack(sess, opts);
+  }
+
+  public getBotSoftRolloverSteps(botId: string): number | null {
+    return this.ctx.services.turnLifecycle.getBotSoftRolloverSteps(botId);
+  }
+
+  public setBotSoftRolloverSteps(botId: string, softRolloverSteps: number | null): number | null {
+    return this.ctx.services.turnLifecycle.setBotSoftRolloverSteps(botId, softRolloverSteps);
+  }
+
+  public assessEffectiveRollover(sessionId: string) {
+    return this.ctx.services.turnLifecycle.assessEffectiveRollover(sessionId);
   }
 
   public hasActiveBrowserStream(nodeId: string, profileId: string): boolean {

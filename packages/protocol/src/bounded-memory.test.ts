@@ -1,13 +1,18 @@
 import { describe, expect, it } from "vitest";
 import {
+  BotRolloverConfigSchema,
+  BotSoftRolloverStepsSchema,
   buildDefaultProfileConfig,
+  isSafeMemoryPathGlob,
   KnowledgeDiagnosticsResultSchema,
   MemoryCardCategorySchema,
   MemoryCardDetailSchema,
   MemoryCardKeyRegex,
+  MemoryCardPathGlobSchema,
   MemoryCardPromoteInputSchema,
   MemoryCardRecordSchema,
   MemoryCardScopeSchema,
+  MemoryCardStageTagSchema,
   MemoryCardUpsertInputSchema,
   MemoryConsolidationOpSchema,
   MemoryConsolidationPlanSchema,
@@ -15,6 +20,7 @@ import {
   MemoryConsolidatorConfigSchema,
   MemoryQuotasConfigSchema,
   NousProfileConfigSchema,
+  parseBotSoftRolloverSteps,
   SkillDraftSourceKindSchema,
 } from "./index.js";
 
@@ -195,5 +201,103 @@ describe("@nous/protocol bounded state memory schemas", () => {
       maxOpsPerRun: 8,
       dailyGcCron: "0 4 * * *",
     });
+  });
+
+  it("validates optional pathGlobs and stageTags on memory card schemas while preserving backward compatibility", () => {
+    expect(isSafeMemoryPathGlob("apps/web/**")).toBe(true);
+    expect(isSafeMemoryPathGlob("packages/protocol/src/*.ts")).toBe(true);
+    expect(isSafeMemoryPathGlob("/etc/passwd")).toBe(false);
+    expect(isSafeMemoryPathGlob("../escape/**")).toBe(false);
+    expect(isSafeMemoryPathGlob("apps/../escape/**")).toBe(false);
+    expect(isSafeMemoryPathGlob("C:/Users/secret")).toBe(false);
+    expect(isSafeMemoryPathGlob("apps\\web\\**")).toBe(false);
+
+    expect(MemoryCardPathGlobSchema.parse("  apps/hub/src/**  ")).toBe("apps/hub/src/**");
+    expect(() => MemoryCardPathGlobSchema.parse("../bad/**")).toThrow();
+    expect(MemoryCardStageTagSchema.parse("  QA  ")).toBe("qa");
+    expect(MemoryCardStageTagSchema.parse("dev")).toBe("dev");
+    expect(() => MemoryCardStageTagSchema.parse("bad stage!")).toThrow();
+
+    const upsertWithMeta = MemoryCardUpsertInputSchema.parse({
+      scope: "project",
+      projectId: "proj_1",
+      category: "pitfall",
+      key: "web-csp-sandbox",
+      summary: "Keep InlineVisualCard sandbox strict",
+      content: "Never add allow-same-origin to InlineVisualCard.",
+      pathGlobs: ["apps/web/**", "apps/web/src/components/InlineVisualCard.tsx"],
+      stageTags: ["Dev", "qa"],
+    });
+    expect(upsertWithMeta.pathGlobs).toEqual([
+      "apps/web/**",
+      "apps/web/src/components/InlineVisualCard.tsx",
+    ]);
+    expect(upsertWithMeta.stageTags).toEqual(["dev", "qa"]);
+
+    // Cap enforcement: > 16 pathGlobs or > 8 stageTags rejected
+    expect(() =>
+      MemoryCardUpsertInputSchema.parse({
+        scope: "global",
+        category: "map",
+        key: "too-many-globs",
+        summary: "Too many globs",
+        content: "Body",
+        pathGlobs: Array.from({ length: 17 }, (_, i) => `apps/pkg-${i}/**`),
+      }),
+    ).toThrow();
+    expect(() =>
+      MemoryCardUpsertInputSchema.parse({
+        scope: "global",
+        category: "map",
+        key: "too-many-stages",
+        summary: "Too many stages",
+        content: "Body",
+        stageTags: Array.from({ length: 9 }, (_, i) => `stage-${i}`),
+      }),
+    ).toThrow();
+
+    // Legacy records without pathGlobs/stageTags still parse with undefined
+    const legacyRecord = MemoryCardRecordSchema.parse({
+      scope: "global",
+      scopeId: null,
+      scopeLabel: "global",
+      category: "env",
+      key: "legacy-card",
+      relativePath: "global/memory/env/legacy-card.md",
+      summary: "Legacy card without metadata",
+      updatedAt: "2026-12-28",
+      verifiedAt: "2026-12-28",
+      ttlDays: null,
+      expiresAt: null,
+      isExpired: false,
+      isStale: false,
+      sourceSession: null,
+      byteSize: 32,
+      hitCount: 0,
+      lastHitAt: null,
+    });
+    expect(legacyRecord.pathGlobs).toBeUndefined();
+    expect(legacyRecord.stageTags).toBeUndefined();
+  });
+
+  it("validates configurable bot softRolloverSteps (50..500) and parses config JSON safely", () => {
+    expect(BotSoftRolloverStepsSchema.parse(50)).toBe(50);
+    expect(BotSoftRolloverStepsSchema.parse(120)).toBe(120);
+    expect(BotSoftRolloverStepsSchema.parse(500)).toBe(500);
+    expect(() => BotSoftRolloverStepsSchema.parse(49)).toThrow();
+    expect(() => BotSoftRolloverStepsSchema.parse(501)).toThrow();
+    expect(() => BotSoftRolloverStepsSchema.parse(80.5)).toThrow();
+
+    expect(BotRolloverConfigSchema.parse({})).toEqual({});
+    expect(BotRolloverConfigSchema.parse({ softRolloverSteps: 90 })).toEqual({
+      softRolloverSteps: 90,
+    });
+
+    expect(parseBotSoftRolloverSteps('{"softRolloverSteps": 80}')).toBe(80);
+    expect(parseBotSoftRolloverSteps({ softRolloverSteps: 200 })).toBe(200);
+    expect(parseBotSoftRolloverSteps("{}")).toBeNull();
+    expect(parseBotSoftRolloverSteps('{"softRolloverSteps": 10}')).toBeNull();
+    expect(parseBotSoftRolloverSteps("not-json")).toBeNull();
+    expect(parseBotSoftRolloverSteps(null)).toBeNull();
   });
 });
