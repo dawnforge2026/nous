@@ -477,6 +477,36 @@ export function registerChannelScheduleDecisionMcpTools(ctx: HubContext): void {
                   description: "Optional concise tradeoff or explanation.",
                 },
                 recommended: { type: "boolean", description: "Highlight as the recommended option." },
+                grantBundle: {
+                  type: "array",
+                  maxItems: 8,
+                  description:
+                    "Optional Soft L2 capability grants atomically minted to the workstream (or task tree) with a bounded TTL when the owner approves this option. Hard L2 rules and wildcards are strictly forbidden.",
+                  items: {
+                    type: "object",
+                    properties: {
+                      matchedRule: {
+                        type: "string",
+                        description:
+                          "Specific Soft L2 rule ID (e.g. git_push_feature, rm_recursive_force). Wildcards and Hard L2 rules are forbidden.",
+                      },
+                      targetScope: {
+                        type: "string",
+                        description: "Optional target scope filter (defaults to '*').",
+                      },
+                      ttlMs: {
+                        type: "number",
+                        description:
+                          "Optional grant TTL in milliseconds (60000..259200000, default 86400000 / 24h).",
+                      },
+                      label: {
+                        type: "string",
+                        description: "Optional human-readable label displayed to the owner.",
+                      },
+                    },
+                    required: ["matchedRule"],
+                  },
+                },
               },
               required: ["label"],
             },
@@ -516,10 +546,21 @@ export function registerChannelScheduleDecisionMcpTools(ctx: HubContext): void {
         label: redactSecrets(opt.label),
         ...(opt.description ? { description: redactSecrets(opt.description) } : {}),
         ...(opt.recommended === true ? { recommended: true } : {}),
+        ...(opt.grantBundle && opt.grantBundle.length > 0
+          ? {
+              grantBundle: opt.grantBundle.map((item) => ({
+                matchedRule: item.matchedRule,
+                targetScope: redactSecrets(item.targetScope),
+                ttlMs: item.ttlMs,
+                ...(item.label ? { label: redactSecrets(item.label) } : {}),
+              })),
+            }
+          : {}),
       }));
 
       let decision: DecisionRequestRecord;
       try {
+        ctx.services.decisions.validateOptionGrantBundles(safeOptions);
         decision = ctx.orchestrator.createDecisionRequest({
           sessionId: toolCtx.sessionId,
           botId: toolCtx.botId,

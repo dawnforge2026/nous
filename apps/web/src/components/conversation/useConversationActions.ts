@@ -1989,7 +1989,7 @@ export function useConversationActions({
 
   async function handleAnswerDecision(
     decisionId: string,
-    payload: { selectedOptionIds?: string[]; customText?: string },
+    payload: { selectedOptionIds?: string[]; customText?: string; skipGrantBundle?: boolean },
   ) {
     setBusyDecisionId(decisionId);
     try {

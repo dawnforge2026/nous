@@ -420,7 +420,7 @@ export interface ConversationTurnBlockProps {
   onCancelTakeover: (takeoverId: string) => Promise<void>;
   onAnswerDecision: (
     decisionId: string,
-    payload: { selectedOptionIds?: string[]; customText?: string },
+    payload: { selectedOptionIds?: string[]; customText?: string; skipGrantBundle?: boolean },
   ) => Promise<void>;
   onDismissDecision: (decisionId: string) => Promise<void>;
   onInlineRollback: (cp: CheckpointSummary) => Promise<void>;

@@ -21,6 +21,7 @@ import type {
   SelectedMemoryCardMatch,
 } from "@nous/knowledge";
 import type {
+  ApprovalGrantRecord,
   ApprovalRequest,
   ArtifactRef,
   BrowserSsoHealth,
@@ -31,6 +32,7 @@ import type {
   ClientDeviceScope,
   CloudPort,
   CronJob,
+  DecisionOptionInput,
   DecisionRequestRecord,
   DelegationBatchView,
   DraftApprovalScope,
@@ -646,6 +648,27 @@ export interface BrowserServiceFacade {
 
 export interface DecisionServiceFacade {
   enrichDecisionRequest(decision: DecisionRequestRecord): DecisionRequestRecord;
+  validateOptionGrantBundles(
+    options: ReadonlyArray<Pick<DecisionOptionInput, "label" | "grantBundle">>,
+  ): void;
+  mintDecisionGrantBundle(
+    decision: DecisionRequestRecord,
+    opts?: { skipGrantBundle?: boolean; now?: number },
+  ): ApprovalGrantRecord[];
+  answerDecisionWithGrantBundle(
+    decisionId: string,
+    input: {
+      selectedOptionIds?: string[];
+      customText?: string;
+      answeredBy?: string;
+      skipGrantBundle?: boolean;
+    },
+  ): {
+    decision: DecisionRequestRecord;
+    shouldResume: boolean;
+    supersededReason?: string;
+    mintedGrants: ApprovalGrantRecord[];
+  };
   broadcastDecisionsUpdated(
     action: string,
     decision?: DecisionRequestRecord,

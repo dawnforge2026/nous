@@ -4,6 +4,7 @@ import { CoreOrchestrator, GuardrailError, previewCronSchedule } from "@nous/cor
 import { redactSecrets } from "@nous/knowledge";
 import {
   CancelWakeupReasonSchema,
+  CreateDecisionHttpInputSchema,
   DecisionAnswerInputSchema,
   DecisionDismissInputSchema,
   LifecycleDrainRequestSchema,
@@ -164,6 +165,60 @@ export function registerCronDecisionsLifecycleRoutes(app: Hono, ctx: HubContext)
     }
   });
 
+  app.post("/api/v1/decisions", async (c) => {
+    try {
+      const raw = (await c.req.json().catch(() => ({}))) as unknown;
+      const parsed = CreateDecisionHttpInputSchema.parse(raw ?? {});
+      const safeTitle = redactSecrets(parsed.title);
+      const safeQuestion = redactSecrets(parsed.question);
+      const safeContextMd = parsed.contextMd ? redactSecrets(parsed.contextMd) : undefined;
+      const safeOptions = parsed.options.map((opt) => ({
+        ...(opt.id ? { id: opt.id } : {}),
+        label: redactSecrets(opt.label),
+        ...(opt.description ? { description: redactSecrets(opt.description) } : {}),
+        ...(opt.recommended === true ? { recommended: true } : {}),
+        ...(opt.grantBundle && opt.grantBundle.length > 0
+          ? {
+              grantBundle: opt.grantBundle.map((item) => ({
+                matchedRule: item.matchedRule,
+                targetScope: redactSecrets(item.targetScope),
+                ttlMs: item.ttlMs,
+                ...(item.label ? { label: redactSecrets(item.label) } : {}),
+              })),
+            }
+          : {}),
+      }));
+      ctx.services.decisions.validateOptionGrantBundles(safeOptions);
+      const decision = ctx.orchestrator.createDecisionRequest({
+        sessionId: parsed.sessionId,
+        ...(parsed.botId ? { botId: parsed.botId } : {}),
+        title: safeTitle,
+        ...(safeContextMd ? { contextMd: safeContextMd } : {}),
+        question: safeQuestion,
+        options: safeOptions,
+        multiSelect: parsed.multiSelect,
+        allowCustomText: parsed.allowCustomText,
+      });
+      ctx.services.decisions.broadcastDecisionsUpdated("created", decision);
+      return c.json(
+        {
+          ok: true,
+          decision: ctx.services.decisions.enrichDecisionRequest(decision),
+        },
+        201,
+      );
+    } catch (err) {
+      if (err instanceof GuardrailError) {
+        const status = err.code === "SESSION_NOT_FOUND" ? 404 : 400;
+        return c.json({ error: err.code, message: err.message }, status);
+      }
+      if ((err instanceof Error && err.name === "ZodError") || err instanceof SyntaxError) {
+        return c.json({ error: "VALIDATION_ERROR", message: err.message }, 400);
+      }
+      throw err;
+    }
+  });
+
   app.get("/api/v1/decisions/:id", (c) => {
     const dec = ctx.orchestrator.getDecisionRequest(c.req.param("id"));
     if (!dec) {
@@ -180,12 +235,12 @@ export function registerCronDecisionsLifecycleRoutes(app: Hono, ctx: HubContext)
       const decisionId = c.req.param("id");
       const raw = (await c.req.json().catch(() => ({}))) as unknown;
       const parsed = DecisionAnswerInputSchema.parse(raw ?? {});
-      const resolved = ctx.orchestrator.answerDecisionRequest(decisionId, {
+      const resolved = ctx.services.decisions.answerDecisionWithGrantBundle(decisionId, {
         selectedOptionIds: parsed.selectedOptionIds,
         customText: parsed.customText,
         answeredBy: parsed.answeredBy ?? "owner",
+        skipGrantBundle: parsed.skipGrantBundle,
       });
-      ctx.services.decisions.broadcastDecisionsUpdated("answered", resolved.decision);
       let resumed = false;
       if (resolved.shouldResume) {
         resumed = await ctx.services.decisions.dispatchPendingDecisionResumes(
@@ -196,6 +251,7 @@ export function registerCronDecisionsLifecycleRoutes(app: Hono, ctx: HubContext)
         ok: true,
         decision: ctx.services.decisions.enrichDecisionRequest(resolved.decision),
         resumed,
+        mintedGrants: resolved.mintedGrants,
         ...(resolved.supersededReason ? { supersededReason: resolved.supersededReason } : {}),
       });
     } catch (err) {

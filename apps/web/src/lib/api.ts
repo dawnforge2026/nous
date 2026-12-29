@@ -1231,11 +1231,19 @@ export interface NodeDoctorSyncResult {
 
 export type DecisionStatus = "pending" | "answered" | "dismissed" | "superseded";
 
+export interface DecisionGrantBundleItem {
+  matchedRule: string;
+  targetScope?: string;
+  ttlMs?: number;
+  label?: string;
+}
+
 export interface DecisionOption {
   id: string;
   label: string;
   description?: string;
   recommended?: boolean;
+  grantBundle?: DecisionGrantBundleItem[];
 }
 
 export interface DecisionRequestRecord {
@@ -3757,17 +3765,20 @@ export async function answerDecision(
     selectedOptionIds?: string[];
     customText?: string;
     answeredBy?: string;
+    skipGrantBundle?: boolean;
   },
 ): Promise<{
   ok: boolean;
   decision: DecisionRequestRecord;
   resumed: boolean;
+  mintedGrants?: ApprovalGrantRecord[];
   supersededReason?: string;
 }> {
   return await hubFetch<{
     ok: boolean;
     decision: DecisionRequestRecord;
     resumed: boolean;
+    mintedGrants?: ApprovalGrantRecord[];
     supersededReason?: string;
   }>(hubUrl, `/api/v1/decisions/${encodeURIComponent(decisionId)}/answer`, {
     method: "POST",
