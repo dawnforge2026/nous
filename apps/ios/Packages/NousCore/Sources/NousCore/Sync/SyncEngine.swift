@@ -1412,7 +1412,7 @@ public actor SyncEngine {
         }
     }
 
-    private func executeWithRevocationGuard<T: Sendable>(
+    internal func executeWithRevocationGuard<T: Sendable>(
         _ operation: (any HubTransport) async throws -> T
     ) async throws -> T {
         let transport = try await resolveWithRevocationGuard()
@@ -1424,7 +1424,7 @@ public actor SyncEngine {
         }
     }
 
-    private func withTransportRetry<T: Sendable>(
+    internal func withTransportRetry<T: Sendable>(
         initialTransport: (any HubTransport)? = nil,
         _ operation: (any HubTransport) async throws -> T
     ) async throws -> T {

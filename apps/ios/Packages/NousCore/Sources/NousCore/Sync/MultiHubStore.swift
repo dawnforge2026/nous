@@ -97,7 +97,7 @@ public final class MultiHubStore: SyncEngineDelegate {
     public private(set) var streamingText: String = ""
     public private(set) var streamingThinking: String = ""
     public private(set) var activeTurnStartedAtMs: Int64?
-    public private(set) var lastErrorMessage: String?
+    public internal(set) var lastErrorMessage: String?
     public private(set) var revokedNotice: String?
     public private(set) var isSyncing: Bool = false
     public private(set) var isAppActive: Bool = true
@@ -108,6 +108,17 @@ public final class MultiHubStore: SyncEngineDelegate {
     public private(set) var nativeCapabilitiesBySessionId: [String: ProviderNativeCapabilitiesSnapshot] = [:]
     public private(set) var nativeCapabilitiesByProviderKey: [String: ProviderNativeCapabilitiesSnapshot] = [:]
     public private(set) var compactingSessionIds: Set<String> = []
+    public internal(set) var observatoryOverview: ObservatoryOverview? = nil
+    public internal(set) var observatoryRange: ObservatoryRange = .h24
+    public internal(set) var anomalies: [AgentAnomalyRecord] = []
+    public internal(set) var anomalySummary: AgentAnomalySummary? = nil
+    public internal(set) var promptTemplates: [PromptTemplateSummary] = []
+    public internal(set) var memoryCards: [MemoryCardSummary] = []
+    public internal(set) var memoryQuotas: MemoryQuotasSnapshot? = nil
+    public internal(set) var observatoryUnsupportedByHub: Bool = false
+    public internal(set) var anomaliesUnsupportedByHub: Bool = false
+    public internal(set) var promptTemplatesUnsupportedByHub: Bool = false
+    public internal(set) var memoryCardsUnsupportedByHub: Bool = false
     /// Reusable Bark push template stored securely in Keychain across Hubs.
     public private(set) var savedBarkTemplate: SavedBarkTemplate?
     /// Queued cold-launch deep link route replayed once `connectActiveHub()` finishes.
@@ -118,6 +129,7 @@ public final class MultiHubStore: SyncEngineDelegate {
     public var pendingVoiceSheetRequest: VoiceSheetRequest?
     /// True when booted via `#if DEBUG -nous-showcase` so connectActiveHub() does not overwrite fixture state.
     public private(set) var isShowcaseMode: Bool = false
+    public var isDemoMode: Bool { isShowcaseMode }
 
     /// App-layer hook invoked whenever a new deduplicated alert arrives over live WS or delta sync.
     public var onAlert: ((MobileAlertItem) -> Void)?
@@ -140,7 +152,7 @@ public final class MultiHubStore: SyncEngineDelegate {
     private let cacheStore: EncryptedCacheStore
     private let biometricGuard: BiometricGuard
     private let userDefaults: UserDefaults
-    private var activeEngine: SyncEngine?
+    internal var activeEngine: SyncEngine?
     private var connectTask: Task<Void, Never>?
     private var connectEpoch: Int = 0
     private var openSessionEpoch: Int = 0
@@ -154,6 +166,11 @@ public final class MultiHubStore: SyncEngineDelegate {
     private var showcaseFilePreviewsByPath: [String: FilePreviewResponse] = [:]
     private var showcaseFileRawDataByPath: [String: Data] = [:]
     private var showcaseWorkspaceTreesByKey: [String: WorkspaceTreeResponse] = [:]
+    internal var showcaseObservatoryByRange: [ObservatoryRange: ObservatoryOverview] = [:]
+    internal var showcaseAnomalies: [AgentAnomalyRecord] = []
+    internal var showcasePromptTemplates: [PromptTemplateDetail] = []
+    internal var showcaseMemoryCards: [MemoryCardDetail] = []
+    internal var showcaseMemoryQuotas: MemoryQuotasSnapshot? = nil
 
     public init(
         keychain: KeychainStore = KeychainStore(),
@@ -292,6 +309,11 @@ public final class MultiHubStore: SyncEngineDelegate {
         filePreviewsByPath: [String: FilePreviewResponse] = [:],
         fileRawDataByPath: [String: Data] = [:],
         workspaceTreesByKey: [String: WorkspaceTreeResponse] = [:],
+        observatoryByRange: [ObservatoryRange: ObservatoryOverview] = [:],
+        anomalies: [AgentAnomalyRecord] = [],
+        promptTemplates: [PromptTemplateDetail] = [],
+        memoryCards: [MemoryCardDetail] = [],
+        memoryQuotas: MemoryQuotasSnapshot? = nil,
         selectedTab: CockpitTab = .sessions,
         selectedSessionId: String? = nil,
         selectedWorkstreamId: String? = nil,
@@ -309,6 +331,22 @@ public final class MultiHubStore: SyncEngineDelegate {
         self.showcaseFilePreviewsByPath = filePreviewsByPath
         self.showcaseFileRawDataByPath = fileRawDataByPath
         self.showcaseWorkspaceTreesByKey = workspaceTreesByKey
+        self.showcaseObservatoryByRange = observatoryByRange
+        self.showcaseAnomalies = anomalies
+        self.showcasePromptTemplates = promptTemplates
+        self.showcaseMemoryCards = memoryCards
+        self.showcaseMemoryQuotas = memoryQuotas
+        self.observatoryRange = .h24
+        self.observatoryOverview = observatoryByRange[.h24] ?? observatoryByRange.values.first
+        self.anomalies = anomalies
+        self.anomalySummary = anomalies.isEmpty ? nil : AgentAnomalySummary.computed(from: anomalies)
+        self.promptTemplates = promptTemplates.map { $0.toSummary() }
+        self.memoryCards = memoryCards.map { $0.summaryRecord }
+        self.memoryQuotas = memoryQuotas
+        self.observatoryUnsupportedByHub = false
+        self.anomaliesUnsupportedByHub = false
+        self.promptTemplatesUnsupportedByHub = false
+        self.memoryCardsUnsupportedByHub = false
         self.cronJobs = cronJobs
         self.providerCatalog = providerCatalog
         self.pairedDevices = pairedDevices
@@ -495,6 +533,7 @@ public final class MultiHubStore: SyncEngineDelegate {
         cronJobs = []
         providerCatalog = []
         pairedDevices = []
+        resetOpsAndKnowledgeState()
         activeSessionEvents = []
         activeRolloverChain = nil
         priorChapters = []
@@ -580,6 +619,7 @@ public final class MultiHubStore: SyncEngineDelegate {
         guard let hub = activeHub else {
             snapshot = CachedHubSnapshot()
             connectionStatus = ConnectionStatus(badge: .offline)
+            resetOpsAndKnowledgeState()
             onBadgeCountChanged?(0)
             return
         }
@@ -2706,6 +2746,7 @@ public final class MultiHubStore: SyncEngineDelegate {
             activeRolloverChain = nil
             priorChapters = []
             connectionStatus = ConnectionStatus(badge: .offline)
+            resetOpsAndKnowledgeState()
             alertTracker.reset(for: activeHubId)
             onBadgeCountChanged?(0)
         }

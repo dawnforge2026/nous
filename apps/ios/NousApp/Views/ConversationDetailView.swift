@@ -112,6 +112,7 @@ struct ConversationDetailView: View {
     @State private var showModelSwitcher = false
     @State private var showSessionInspector = false
     @State private var showNativeSlashSheet = false
+    @State private var showPromptTemplatePicker = false
     @State private var activeNativeCommand: ProviderSlashCommand? = nil
     @State private var isSwitchingMode = false
     @State private var isFindBarPresented = false
@@ -602,6 +603,18 @@ struct ConversationDetailView: View {
                         handleNativeSlashCommandSelection(cmd)
                     }
                 )
+            }
+        }
+        .sheet(isPresented: $showPromptTemplatePicker) {
+            PromptTemplatePickerSheetView(
+                store: store,
+                botId: session?.botId
+            ) { rendered in
+                composerText = PromptTemplateInterpolator.insertIntoDraft(
+                    existingDraft: composerText,
+                    renderedPrompt: rendered
+                )
+                isComposerFocused = true
             }
         }
         .sheet(isPresented: $showModelSwitcher) {
@@ -2738,6 +2751,22 @@ struct ConversationDetailView: View {
                     .accessibilityLabel(L10n.t("Native slash commands", "原生斜杠指令"))
                     .accessibilityIdentifier("conversation-slash-button")
                 }
+
+                Button {
+                    Haptics.light()
+                    showPromptTemplatePicker = true
+                } label: {
+                    Image(systemName: "text.badge.plus")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(NousTheme.inkSecondary)
+                        .frame(width: 30, height: 30)
+                        .background(NousTheme.surfaceSubtle, in: Circle())
+                        .frame(width: 36, height: 40)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(CalmPressButtonStyle())
+                .accessibilityLabel(L10n.t("Prompt templates", "提示词模板"))
+                .accessibilityIdentifier("conversation-templates-button")
 
                 TextField(
                     activeNativeCommand.map { cmd in
