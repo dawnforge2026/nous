@@ -631,7 +631,7 @@ describe("v0.8.0 Wave 1: One-shot wakeups, Decision Cards (nous_ask_decision) & 
         ?.capabilities?.tools?.listChanged,
     ).toBe(false);
 
-    // 2. Default bot in cluster WITHOUT desktopCua hides all 12 nous_computer_* tools & rejects invocation
+    // 2. Default bot in cluster WITHOUT desktopCua hides all 13 nous_computer_* tools & rejects invocation
     const defaultListBefore = await mcpRequest(baseUrl, hub, defaultSess.id, "tools/list");
     const defaultToolsBefore = (
       defaultListBefore.json.result as { tools: Array<{ name: string; description: string }> }
@@ -737,13 +737,13 @@ describe("v0.8.0 Wave 1: One-shot wakeups, Decision Cards (nous_ask_decision) & 
     expect(stillBlocked.isError).toBe(true);
     expect(stillBlocked.text).toContain("TOOL_NOT_ENABLED_FOR_SESSION");
 
-    // Brand-new session created AFTER mutation picks up updated toolGroups + all 12 computer tools!
+    // Brand-new session created AFTER mutation picks up updated toolGroups + all 13 computer tools!
     const freshSess = hub.orchestrator.createSession({ botId: gitCoderBot.id });
     const freshList = await mcpRequest(baseUrl, hub, freshSess.id, "tools/list");
     const freshNames = (
       freshList.json.result as { tools: Array<{ name: string }> }
     ).tools.map((t) => t.name);
-    expect(freshNames.filter((n) => n.startsWith("nous_computer_"))).toHaveLength(12);
+    expect(freshNames.filter((n) => n.startsWith("nous_computer_"))).toHaveLength(13);
     expect(freshNames).toContain("nous_browser_open");
     expect(freshNames).toContain("nous_ask_decision");
     expect(freshNames).toContain("nous_schedule_wakeup");

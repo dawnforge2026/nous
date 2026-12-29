@@ -743,7 +743,7 @@ describe("v0.7.4 Part D Multi-Component E2E: Native Desktop CUA (HubServer + Nod
     expect(missingNode?.capabilities.desktopCua?.unavailableReason).toBe("HELPER_UNAVAILABLE");
   }, 25_000);
 
-  it("2. L0 non-owner session is hard-blocked on ALL 12 nous_computer_* tools (including capabilities/apps/windows/snapshot/screenshot/launch_app)", async () => {
+  it("2. L0 non-owner session is hard-blocked on ALL 13 nous_computer_* tools (including capabilities/apps/windows/snapshot/screenshot/launch_app/script)", async () => {
     const workRoot = makeWorkRoot("nous-v074-l0");
     const tracePath = join(workRoot, "helper-trace.jsonl");
     const helperScript = createMockDesktopCuaHelperScript(workRoot, tracePath);
@@ -774,7 +774,7 @@ describe("v0.7.4 Part D Multi-Component E2E: Native Desktop CUA (HubServer + Nod
     });
     const sessL0 = hub.orchestrator.createSession({ botId: l0Bot.id });
 
-    const allTwelveCalls: Array<{ name: string; args: Record<string, unknown> }> = [
+    const allThirteenCalls: Array<{ name: string; args: Record<string, unknown> }> = [
       { name: "nous_computer_capabilities", args: {} },
       { name: "nous_computer_apps", args: {} },
       { name: "nous_computer_windows", args: { appId: "com.apple.iphonesimulator" } },
@@ -790,9 +790,10 @@ describe("v0.7.4 Part D Multi-Component E2E: Native Desktop CUA (HubServer + Nod
         args: { windowId: "win_sim_101", bounds: { x: 0, y: 0, width: 800, height: 600 } },
       },
       { name: "nous_computer_launch_app", args: { appId: "com.apple.iphonesimulator" } },
+      { name: "nous_computer_script", args: { windowId: "win_sim_101", script: "await win.focus();" } },
     ];
 
-    for (const call of allTwelveCalls) {
+    for (const call of allThirteenCalls) {
       const res = await callMcpTool(hub, baseUrl, sessL0.id, call.name, call.args);
       expect(res.isError, `Expected ${call.name} to be blocked in L0`).toBe(true);
       expect(res.text).toContain("FORBIDDEN_BY_L0_POLICY");
