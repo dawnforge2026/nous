@@ -46,7 +46,6 @@ struct SessionsListView: View {
     @State private var searchHits: [SessionSearchHit] = []
     @State private var isSearching = false
     @State private var searchTask: Task<Void, Never>? = nil
-    @State private var pendingHighlightTurnIndex: Int? = nil
 
     @State private var showNewSessionSheet = false
     @State private var renamingSession: SessionSummary? = nil
@@ -245,7 +244,7 @@ struct SessionsListView: View {
         }
         .onChange(of: store.selectedSessionId) { _, nextId in
             if nextId == nil {
-                pendingHighlightTurnIndex = nil
+                store.pendingHighlightTurnIndex = nil
             }
         }
         .modifier(ConditionalSessionNavigationDestination(
@@ -253,7 +252,7 @@ struct SessionsListView: View {
             selectedSessionId: $store.selectedSessionId,
             store: store,
             startConversationAtTop: startConversationAtTop,
-            highlightTurnIndex: pendingHighlightTurnIndex
+            highlightTurnIndex: store.pendingHighlightTurnIndex
         ))
         .refreshable {
             await store.refreshActiveHub()
@@ -622,7 +621,7 @@ struct SessionsListView: View {
                 ForEach(searchHits) { hit in
                     Button {
                         Haptics.light()
-                        pendingHighlightTurnIndex = hit.turnIndex > 0 ? hit.turnIndex : nil
+                        store.pendingHighlightTurnIndex = hit.turnIndex > 0 ? hit.turnIndex : nil
                         store.selectedSessionId = hit.sessionId
                     } label: {
                         VStack(alignment: .leading, spacing: 4) {
@@ -761,7 +760,7 @@ struct SessionsListView: View {
 
         Button {
             Haptics.light()
-            pendingHighlightTurnIndex = nil
+            store.pendingHighlightTurnIndex = nil
             store.selectedSessionId = session.id
         } label: {
             HStack(alignment: .top, spacing: 11) {

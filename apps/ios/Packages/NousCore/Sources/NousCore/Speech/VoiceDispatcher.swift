@@ -144,6 +144,7 @@ private final class VoiceTeardownBox: @unchecked Sendable {
     private var audioEngine: AVAudioEngine?
     private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
     private var recognitionTask: SFSpeechRecognitionTask?
+    private var recognitionTaskId: UInt64 = 0
     private var observers: [NSObjectProtocol] = []
 
     func setAudioEngine(_ engine: AVAudioEngine?) {
@@ -158,22 +159,31 @@ private final class VoiceTeardownBox: @unchecked Sendable {
         lock.unlock()
     }
 
-    func setRecognitionTask(_ task: SFSpeechRecognitionTask?) {
+    func setRecognitionTask(_ task: SFSpeechRecognitionTask?, id: UInt64) {
         lock.lock()
         recognitionTask = task
+        recognitionTaskId = task == nil ? 0 : id
         lock.unlock()
     }
 
-    func getRecognitionTask() -> SFSpeechRecognitionTask? {
+    func getRecognitionTask() -> (task: SFSpeechRecognitionTask, id: UInt64)? {
         lock.lock()
         defer { lock.unlock() }
-        return recognitionTask
+        guard let task = recognitionTask else { return nil }
+        return (task, recognitionTaskId)
     }
 
-    func clearRecognitionTaskIfSame(_ target: SFSpeechRecognitionTask) {
+    func isCurrentRecognitionTask(id: UInt64) -> Bool {
         lock.lock()
-        if recognitionTask === target {
+        defer { lock.unlock() }
+        return recognitionTask != nil && recognitionTaskId == id
+    }
+
+    func clearRecognitionTaskIfSame(id: UInt64) {
+        lock.lock()
+        if recognitionTaskId == id {
             recognitionTask = nil
+            recognitionTaskId = 0
         }
         lock.unlock()
     }
@@ -219,6 +229,7 @@ private final class VoiceTeardownBox: @unchecked Sendable {
         lock.lock()
         let task = recognitionTask
         recognitionTask = nil
+        recognitionTaskId = 0
         lock.unlock()
         task?.cancel()
         #if os(iOS)
@@ -240,13 +251,17 @@ public final class VoiceDispatcher {
     public private(set) var usingOnDeviceRecognition: Bool = false
     public private(set) var audioLevel: Float = 0
     public private(set) var errorMessage: String?
+    public private(set) var permissionDenied: Bool = false
 
     private let teardownBox = VoiceTeardownBox()
     private let levelThrottle = VoiceAudioLevelThrottle(minIntervalNs: 66_000_000)
     private var activeBots: [BotSummary] = []
     private var preferredBot: BotSummary?
-    /// Monotonic generation token preventing Hold-to-Speak quick-release races.
+    /// Monotonic generation token preventing Hold-to-Speak quick-release & locale-toggle races.
     public private(set) var listenGeneration: UInt64 = 0
+    /// Generation currently in the brief trailing-word finalization grace window (if any).
+    private var finalizingGeneration: UInt64?
+    private var nextTaskId: UInt64 = 0
     private var pendingFinalizeTask: Task<Void, Never>?
 
     public init() {}
@@ -334,12 +349,14 @@ public final class VoiceDispatcher {
         self.routedResult = nil
         self.audioLevel = 0
         self.errorMessage = nil
+        self.permissionDenied = false
         self.levelThrottle.reset()
 
         // 1. Request Microphone permission alongside Speech Recognition authorization
         let micGranted = await AVAudioApplication.requestRecordPermission()
         guard myGen == listenGeneration else { return }
         guard micGranted else {
+            self.permissionDenied = true
             self.errorMessage = "Microphone permission is required for voice dispatch."
             return
         }
@@ -347,6 +364,7 @@ public final class VoiceDispatcher {
         let authStatus = await Self.requestSpeechAuthorization()
         guard myGen == listenGeneration else { return }
         guard authStatus == .authorized else {
+            self.permissionDenied = true
             self.errorMessage = "Speech recognition permission is required."
             return
         }
@@ -431,30 +449,74 @@ public final class VoiceDispatcher {
             return
         }
 
+        nextTaskId &+= 1
+        let taskId = nextTaskId
         let task = Self.startRecognitionTask(recognizer: recognizer, request: request) { [weak self] transcript, error in
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                if let transcript {
-                    self.partialTranscript = transcript
-                    self.routedResult = VoiceHotwordRouter.route(
-                        transcript: transcript,
-                        bots: self.activeBots,
-                        defaultBot: self.preferredBot
-                    )
-                }
-                if let error, self.isListening {
-                    self.errorMessage = error.localizedDescription
-                    _ = self.stopListening()
-                }
+                let taskMatchesCurrent = self.teardownBox.isCurrentRecognitionTask(id: taskId)
+                self.handleRecognitionUpdate(
+                    generation: myGen,
+                    transcript: transcript,
+                    error: error,
+                    taskMatchesCurrent: taskMatchesCurrent
+                )
             }
         }
-        teardownBox.setRecognitionTask(task)
+        teardownBox.setRecognitionTask(task, id: taskId)
+    }
+
+    /// Fenced recognition update handler ensuring stale callbacks from cancelled or superseded
+    /// generations never overwrite `partialTranscript` or terminate a newer live session.
+    internal func handleRecognitionUpdate(
+        generation myGen: UInt64,
+        transcript: String?,
+        error: Error?,
+        taskMatchesCurrent: Bool = true
+    ) {
+        let isActiveGen = (self.listenGeneration == myGen && self.isListening && taskMatchesCurrent)
+        let isFinalizingGen = (self.finalizingGeneration == myGen && taskMatchesCurrent)
+        guard isActiveGen || isFinalizingGen else {
+            return
+        }
+        if let transcript {
+            self.partialTranscript = transcript
+            self.routedResult = VoiceHotwordRouter.route(
+                transcript: transcript,
+                bots: self.activeBots,
+                defaultBot: self.preferredBot
+            )
+        }
+        if let error, isActiveGen {
+            self.errorMessage = error.localizedDescription
+            _ = self.stopListening()
+        }
+    }
+
+    /// Internal test hook to simulate an active listening generation without hardware audio capture.
+    internal func beginSimulatedListeningForTesting(
+        bots: [BotSummary],
+        preferredBot: BotSummary? = nil
+    ) -> UInt64 {
+        teardownRecognitionImmediate()
+        listenGeneration &+= 1
+        self.activeBots = bots
+        self.preferredBot = preferredBot
+        self.partialTranscript = ""
+        self.routedResult = nil
+        self.audioLevel = 0
+        self.errorMessage = nil
+        self.permissionDenied = false
+        self.isListening = true
+        return listenGeneration
     }
 
     /// Stops audio capture immediately and allows a brief (~300ms) recognition finalization window
     /// before tearing down `recognitionTask` so trailing spoken words are never clipped.
     @discardableResult
     public func stopListening(finalizationGraceMs: UInt64 = 300) -> VoiceRoutingResult? {
+        let previousGen = listenGeneration
+        let wasListening = isListening
         listenGeneration &+= 1
         let stopGen = listenGeneration
         stopAudioEngineOnly()
@@ -462,19 +524,22 @@ public final class VoiceDispatcher {
         isListening = false
         audioLevel = 0
 
-        let taskToFinalize = teardownBox.getRecognitionTask()
+        let taskEntry = teardownBox.getRecognitionTask()
         pendingFinalizeTask?.cancel()
-        if let taskToFinalize, finalizationGraceMs > 0 {
+        if let taskEntry, finalizationGraceMs > 0 {
+            finalizingGeneration = wasListening ? previousGen : nil
             pendingFinalizeTask = Task { @MainActor [weak self] in
                 try? await Task.sleep(nanoseconds: finalizationGraceMs * 1_000_000)
                 guard let self, self.listenGeneration == stopGen else { return }
-                taskToFinalize.cancel()
-                self.teardownBox.clearRecognitionTaskIfSame(taskToFinalize)
+                self.finalizingGeneration = nil
+                taskEntry.task.cancel()
+                self.teardownBox.clearRecognitionTaskIfSame(id: taskEntry.id)
                 self.deactivateAudioSession()
             }
         } else {
-            taskToFinalize?.cancel()
-            teardownBox.setRecognitionTask(nil)
+            finalizingGeneration = nil
+            taskEntry?.task.cancel()
+            teardownBox.setRecognitionTask(nil, id: 0)
             deactivateAudioSession()
         }
 
@@ -483,6 +548,8 @@ public final class VoiceDispatcher {
 
     /// Async stop variant awaiting brief trailing-word finalization before returning final routed result.
     public func stopListeningAndFinalize(finalizationGraceMs: UInt64 = 300) async -> VoiceRoutingResult? {
+        let previousGen = listenGeneration
+        let wasListening = isListening
         listenGeneration &+= 1
         let stopGen = listenGeneration
         stopAudioEngineOnly()
@@ -490,14 +557,22 @@ public final class VoiceDispatcher {
         isListening = false
         audioLevel = 0
 
-        if teardownBox.getRecognitionTask() != nil && finalizationGraceMs > 0 {
+        let taskEntry = teardownBox.getRecognitionTask()
+        let shouldWaitForFinalize = (taskEntry != nil || wasListening) && finalizationGraceMs > 0
+        if shouldWaitForFinalize {
+            finalizingGeneration = wasListening ? previousGen : nil
             try? await Task.sleep(nanoseconds: finalizationGraceMs * 1_000_000)
         }
         guard stopGen == listenGeneration else {
             return currentRoutedResult()
         }
-        teardownBox.getRecognitionTask()?.cancel()
-        teardownBox.setRecognitionTask(nil)
+        finalizingGeneration = nil
+        if let taskEntry {
+            taskEntry.task.cancel()
+            teardownBox.clearRecognitionTaskIfSame(id: taskEntry.id)
+        } else {
+            teardownBox.setRecognitionTask(nil, id: 0)
+        }
         deactivateAudioSession()
         return currentRoutedResult()
     }
@@ -509,6 +584,7 @@ public final class VoiceDispatcher {
         routedResult = nil
         audioLevel = 0
         errorMessage = nil
+        permissionDenied = false
     }
 
     private func installLifecycleObservers(for engine: AVAudioEngine, generation: UInt64) {
@@ -570,6 +646,7 @@ public final class VoiceDispatcher {
     }
 
     private func teardownRecognitionImmediate() {
+        finalizingGeneration = nil
         pendingFinalizeTask?.cancel()
         pendingFinalizeTask = nil
         teardownBox.teardownAll()
