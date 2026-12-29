@@ -872,9 +872,23 @@ export function registerSessionRoutes(app: Hono, ctx: HubContext): void {
           400,
         );
       }
+      const parentSession = ctx.orchestrator.getSession(parentSessionId);
+      const targetProvider = parsed.data.provider ?? parentSession?.provider;
+      const targetModel = parsed.data.model ?? parentSession?.model;
+      const requestedEffort = parsed.data.effort ?? parentSession?.effort;
+      const clampedEffort =
+        parentSession && targetProvider && targetModel && requestedEffort
+          ? ctx.services.turnLifecycle.clampEffortForModel({
+              nodeId: parentSession.nodeId,
+              provider: targetProvider,
+              model: targetModel,
+              effort: requestedEffort,
+            })
+          : parsed.data.effort;
       const session = ctx.orchestrator.createSidechatSession({
         parentSessionId,
         ...parsed.data,
+        ...(clampedEffort !== undefined ? { effort: clampedEffort } : {}),
       });
       const sidechat = ctx.orchestrator.toSidechatSummary(session);
       ctx.broadcastUi({
@@ -2137,7 +2151,23 @@ export function registerSessionRoutes(app: Hono, ctx: HubContext): void {
       effort?: EffortLevel;
       contextWindowTokens?: number;
     };
-    const session = ctx.orchestrator.switchModel({ sessionId, ...body });
+    const targetProvider = (body.provider ?? prev?.provider ?? "").trim();
+    const targetModel = (body.model ?? prev?.model ?? "").trim();
+    const rawEffort = body.effort ?? prev?.effort;
+    const clampedEffort =
+      prev && targetProvider && targetModel && rawEffort
+        ? ctx.services.turnLifecycle.clampEffortForModel({
+            nodeId: prev.nodeId,
+            provider: targetProvider,
+            model: targetModel,
+            effort: rawEffort,
+          })
+        : body.effort;
+    const session = ctx.orchestrator.switchModel({
+      sessionId,
+      ...body,
+      ...(clampedEffort !== undefined ? { effort: clampedEffort } : {}),
+    });
     if (prev && prev.provider !== session.provider) {
       ctx.services.nativeCapabilities.clearSessionSnapshot(sessionId);
     }

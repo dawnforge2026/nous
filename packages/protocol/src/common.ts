@@ -57,6 +57,45 @@ export type CowStrategy = z.infer<typeof CowStrategySchema>;
 export const EffortLevelSchema = z.enum(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
 export type EffortLevel = z.infer<typeof EffortLevelSchema>;
 
+/**
+ * Clamps a canonical `EffortLevel` against a known non-empty list of allowed efforts.
+ * When `allowedEfforts` is empty (e.g. non-effort model or no live data), returns `effort` unchanged.
+ */
+export function reconcileEffortAgainstChoices(
+  effort: EffortLevel,
+  allowedEfforts: readonly EffortLevel[],
+): EffortLevel {
+  if (!Array.isArray(allowedEfforts) || allowedEfforts.length === 0) {
+    return effort;
+  }
+  if (allowedEfforts.includes(effort)) {
+    return effort;
+  }
+  if (effort === "max") {
+    if (allowedEfforts.includes("xhigh")) return "xhigh";
+    if (allowedEfforts.includes("high")) return "high";
+  }
+  if (effort === "xhigh") {
+    if (allowedEfforts.includes("high")) return "high";
+    if (allowedEfforts.includes("max")) return "max";
+  }
+  if (effort === "off" || effort === "minimal") {
+    if (allowedEfforts.includes("low")) return "low";
+    if (allowedEfforts.includes("medium")) return "medium";
+  }
+  if (effort === "high") {
+    if (allowedEfforts.includes("medium")) return "medium";
+    if (allowedEfforts.includes("xhigh")) return "xhigh";
+    if (allowedEfforts.includes("low")) return "low";
+  }
+  if (effort === "low") {
+    if (allowedEfforts.includes("medium")) return "medium";
+    if (allowedEfforts.includes("minimal")) return "minimal";
+    if (allowedEfforts.includes("off")) return "off";
+  }
+  return allowedEfforts.includes("medium") ? "medium" : allowedEfforts[0]!;
+}
+
 export const ProviderModelOptionSchema = z.object({
   id: z.string().min(1),
   label: z.string().min(1),

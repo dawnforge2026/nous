@@ -648,7 +648,7 @@ describe("@nous/web real-browser Playwright E2E: SideChat Selection Scroll Ancho
       await page.getByTestId("composer-model-option-pi-acp:anthropic/claude-sonnet-4").waitFor({ state: "visible" });
       await searchInput.fill("");
 
-      // Switch to Pi provider tab -> shows cross-CLI hint & 6-effort single-row segmented bar
+      // Switch to Pi provider tab -> shows cross-CLI hint & conservative 5-effort single-row segmented bar (NO xhigh without live data!)
       await page.getByTestId("composer-provider-tab-pi-acp").click();
       await page.getByTestId("composer-cross-cli-hint").waitFor({ state: "visible" });
       expect((await page.getByTestId("composer-cross-cli-hint").textContent()) ?? "").toContain(
@@ -667,7 +667,8 @@ describe("@nous/web real-browser Playwright E2E: SideChat Selection Scroll Ancho
           lastRight: btnRects[btnRects.length - 1]!.right,
         };
       });
-      expect(piEffortMetrics.count).toBe(6);
+      expect(piEffortMetrics.count).toBe(5);
+      expect(await page.getByTestId("composer-effort-btn-xhigh").count()).toBe(0);
       expect(piEffortMetrics.maxTop - piEffortMetrics.minTop).toBeLessThanOrEqual(1);
       expect(piEffortMetrics.barRight - piEffortMetrics.lastRight).toBeLessThanOrEqual(6);
 
@@ -736,21 +737,108 @@ describe("@nous/web real-browser Playwright E2E: SideChat Selection Scroll Ancho
       effort: "minimal",
     });
 
-    // 7. Switch to a catalog Pi model and verify Pi's 6 honest effort levels (`off..xhigh`, NO fake `max`)
+    // 7. Reproduce & verify stale-catalog race fix:
+    //    - Set agy-acp session to `xhigh` first
+    //    - Push delayed live `pi-acp` probe snapshot (simulating post-restart probe completion) with ONLY off..high (NO xhigh!)
+    //    - Open popover -> live-refreshes `/api/v1/providers/models` -> Pi tab shows ONLY 5 levels (NO xhigh!)
+    //    - Switch from agy-acp (`xhigh`) to pi-acp (`anthropic/claude-sonnet-4`) -> lands on `high`, NEVER resurrects `xhigh`!
     await modelTrigger.click();
-    await page.getByTestId("composer-effort-btn-off").waitFor({ state: "visible" });
-    await page.getByTestId("composer-effort-btn-minimal").waitFor({ state: "visible" });
-    await page.getByTestId("composer-effort-btn-xhigh").waitFor({ state: "visible" });
-    expect(await page.getByTestId("composer-effort-btn-max").count()).toBe(0);
-    await page.getByTestId("composer-model-option-pi-acp:anthropic/claude-sonnet-4").click();
+    await page.getByTestId("composer-provider-tab-agy-acp").click();
+    await page.getByTestId("composer-effort-btn-xhigh").click();
+    await page.getByTestId("composer-model-option-agy-acp:gemini-3-pro").click();
     await page.waitForFunction(
       () =>
-        document
-          .querySelector('[data-testid="composer-model-effort-trigger"]')
-          ?.textContent?.includes("Claude Sonnet 4 (Pi)") ?? false,
+        document.querySelector('[data-testid="composer-provider-badge"]')?.textContent?.trim() === "AGY" &&
+        (document.querySelector('[data-testid="composer-model-effort-trigger"]')?.textContent?.includes("xhigh") ?? false),
       undefined,
       { timeout: 8_000 },
     );
+
+    let catalogRefetches = 0;
+    page.on("request", (req) => {
+      if (req.method() === "GET" && req.url().includes("/api/v1/providers/models")) {
+        catalogRefetches += 1;
+      }
+    });
+
+    // Delayed node probe finishes for pi-acp AFTER initial page load!
+    nodeWs.send(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        priority: "normal",
+        method: "session.native_meta",
+        params: {
+          nodeId: "node-e2e-anchor",
+          snapshot: {
+            provider: "pi-acp",
+            source: "live",
+            availableCommands: [],
+            availableModes: [],
+            currentModeId: null,
+            extraConfigOptions: [],
+            availableModels: [
+              {
+                id: "anthropic/claude-sonnet-4",
+                label: "Claude Sonnet 4 (Pi)",
+                supportedEfforts: ["off", "minimal", "low", "medium", "high"],
+                supportsEffort: true,
+              },
+              {
+                id: "pi-catalog/fast-non-reasoning",
+                label: "Pi Fast Non-Reasoning",
+                supportedEfforts: [],
+                supportsEffort: false,
+              },
+            ],
+            availableEfforts: ["off", "minimal", "low", "medium", "high"],
+            supportsEffort: true,
+            supportsCompact: true,
+            updatedAt: Date.now(),
+          },
+        },
+      }),
+    );
+
+    // Wait briefly for Hub to ingest delayed snapshot, then open popover to trigger live catalog refresh
+    await page.waitForTimeout(250);
+    await modelTrigger.click();
+    await page.getByTestId("composer-model-effort-menu").waitFor({ state: "visible" });
+    expect(catalogRefetches).toBeGreaterThanOrEqual(1);
+
+    await page.getByTestId("composer-provider-tab-pi-acp").click();
+    await page.getByTestId("composer-effort-btn-off").waitFor({ state: "visible" });
+    await page.getByTestId("composer-effort-btn-minimal").waitFor({ state: "visible" });
+    await page.getByTestId("composer-effort-btn-high").waitFor({ state: "visible" });
+    expect(await page.getByTestId("composer-effort-btn-xhigh").count()).toBe(0);
+    expect(await page.getByTestId("composer-effort-btn-max").count()).toBe(0);
+
+    // Switch directly from agy-acp (`xhigh`) -> pi-acp (`anthropic/claude-sonnet-4`): MUST clamp to `high`!
+    await page.getByTestId("composer-model-option-pi-acp:anthropic/claude-sonnet-4").click();
+    await page.waitForFunction(
+      () =>
+        (document
+          .querySelector('[data-testid="composer-model-effort-trigger"]')
+          ?.textContent?.includes("Claude Sonnet 4 (Pi)") ?? false) &&
+        (document
+          .querySelector('[data-testid="composer-model-effort-trigger"]')
+          ?.textContent?.includes("high") ?? false) &&
+        !(document
+          .querySelector('[data-testid="composer-model-effort-trigger"]')
+          ?.textContent?.includes("xhigh") ?? false),
+      undefined,
+      { timeout: 8_000 },
+    );
+    expect(switchRequests[switchRequests.length - 1]).toMatchObject({
+      provider: "pi-acp",
+      model: "anthropic/claude-sonnet-4",
+      effort: "high",
+    });
+
+    // Reopen on Pi: STILL only 5 buttons (off..high), ZERO `xhigh` button!
+    await modelTrigger.click();
+    await page.getByTestId("composer-effort-btn-high").waitFor({ state: "visible" });
+    expect(await page.getByTestId("composer-effort-btn-xhigh").count()).toBe(0);
+    await page.keyboard.press("Escape");
 
     // 8. Verify real per-provider & per-model efforts across tabs:
     //    - Claude tab shows real `max` level (NOT hardcoded 4 levels!)
@@ -815,8 +903,16 @@ describe("@nous/web real-browser Playwright E2E: SideChat Selection Scroll Ancho
     expect((await modelUnsupportedNotice.textContent()) ?? "").toContain("当前模型不支持调节推理深度");
     await page.keyboard.press("Escape");
 
-    // 8d. SideChat popover also respects real per-provider efforts (Claude `max` & Gemini CLI unsupported notice)
+    // 8d. SideChat popover also live-refreshes catalog & respects real per-provider/per-model efforts:
+    //     - Inherits non-reasoning Pi model -> shows model-level unsupported notice
+    //     - Switching SideChat to reasoning Pi model (`anthropic/claude-sonnet-4`) -> shows 5 levels (NO `xhigh`)
+    //     - Claude tab shows `max`, Gemini CLI tab shows provider-level unsupported notice
     await page.getByTestId("sidechat-model-picker").click();
+    await page.getByTestId("sidechat-effort-unsupported").waitFor({ state: "visible" });
+    await page.getByTestId("sidechat-model-option-pi-acp:anthropic/claude-sonnet-4").click();
+    await page.getByTestId("sidechat-model-picker").click();
+    await page.getByTestId("sidechat-effort-high").waitFor({ state: "visible" });
+    expect(await page.getByTestId("sidechat-effort-xhigh").count()).toBe(0);
     await page.getByTestId("sidechat-provider-tab-claude-acp").click();
     await page.getByTestId("sidechat-effort-max").waitFor({ state: "visible" });
     await page.getByTestId("sidechat-provider-tab-gemini-cli").click();

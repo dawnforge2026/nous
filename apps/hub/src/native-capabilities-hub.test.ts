@@ -693,5 +693,109 @@ describe("Hub REST & WS: Native ACP Capabilities, Modes, L0 Guard, Tier 4 Slash 
     ).json()) as ProviderNativeCapabilitiesSnapshot;
     expect(capsAfter.provider).toBe("pi-acp");
     expect(capsAfter.availableEfforts).toBeUndefined();
+
+    // 5. Server-side effort clamping on switch-model & sidechat create when live pi-acp catalog only supports off..high (NO xhigh)
+    node.sendNotification("session.native_meta", {
+      nodeId: "node-live-models",
+      snapshot: {
+        provider: "pi-acp",
+        source: "live",
+        availableCommands: [],
+        availableModes: [],
+        currentModeId: null,
+        extraConfigOptions: [],
+        availableModels: [
+          {
+            id: "anthropic/claude-sonnet-4",
+            label: "Claude Sonnet 4 (Pi)",
+            supportedEfforts: ["off", "minimal", "low", "medium", "high"],
+            supportsEffort: true,
+          },
+          {
+            id: "custom/no-reasoning",
+            label: "No Reasoning Model",
+            supportedEfforts: [],
+            supportsEffort: false,
+          },
+        ],
+        availableEfforts: ["off", "minimal", "low", "medium", "high"],
+        supportsEffort: true,
+        supportsCompact: true,
+        updatedAt: Date.now(),
+      },
+    });
+    await new Promise((r) => setTimeout(r, 100));
+
+    // 5a. Explicit effort: "xhigh" -> clamped to "high" and persisted in SQLite
+    const clampExplicitRes = await fetch(`${hub.baseUrl}/api/v1/sessions/${sess.id}/switch-model`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        provider: "pi-acp",
+        model: "anthropic/claude-sonnet-4",
+        effort: "xhigh",
+      }),
+    });
+    expect(clampExplicitRes.status).toBe(200);
+    const clampExplicitJson = (await clampExplicitRes.json()) as {
+      session: { provider: string; model: string; effort: string };
+    };
+    expect(clampExplicitJson.session.effort).toBe("high");
+    expect(hub.orchestrator.getSession(sess.id)?.effort).toBe("high");
+
+    // 5b. Switch back to agy-acp with effort: "xhigh", then switch to pi-acp OMITTING effort -> still clamps xhigh -> high
+    await fetch(`${hub.baseUrl}/api/v1/sessions/${sess.id}/switch-model`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        provider: "agy-acp",
+        model: "gemini-3-pro",
+        effort: "xhigh",
+      }),
+    });
+    expect(hub.orchestrator.getSession(sess.id)?.effort).toBe("xhigh");
+
+    const clampOmittedRes = await fetch(`${hub.baseUrl}/api/v1/sessions/${sess.id}/switch-model`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        provider: "pi-acp",
+        model: "anthropic/claude-sonnet-4",
+      }),
+    });
+    expect(clampOmittedRes.status).toBe(200);
+    const clampOmittedJson = (await clampOmittedRes.json()) as {
+      session: { provider: string; model: string; effort: string };
+    };
+    expect(clampOmittedJson.session.effort).toBe("high");
+    expect(hub.orchestrator.getSession(sess.id)?.effort).toBe("high");
+
+    // 5c. Sidechat create with explicit/inherited xhigh targeting pi-acp off..high model -> clamped to high
+    const sidechatRes = await fetch(`${hub.baseUrl}/api/v1/sessions/${sess.id}/sidechats`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        provider: "pi-acp",
+        model: "anthropic/claude-sonnet-4",
+        effort: "xhigh",
+      }),
+    });
+    expect(sidechatRes.status).toBe(201);
+    const sidechatJson = (await sidechatRes.json()) as { sidechat: { effort: string } };
+    expect(sidechatJson.sidechat.effort).toBe("high");
+
+    // 5d. Non-effort model (supportsEffort: false / supportedEfforts: []) preserves incoming effort cleanly
+    const noEffRes = await fetch(`${hub.baseUrl}/api/v1/sessions/${sess.id}/switch-model`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        provider: "pi-acp",
+        model: "custom/no-reasoning",
+        effort: "medium",
+      }),
+    });
+    expect(noEffRes.status).toBe(200);
+    const noEffJson = (await noEffRes.json()) as { session: { effort: string } };
+    expect(noEffJson.session.effort).toBe("medium");
   });
 });

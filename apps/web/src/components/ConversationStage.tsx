@@ -127,7 +127,7 @@ function ConversationStageInner({
     liveAvailableModels: nativeCaps.capabilities?.provider === session.provider ? nativeCaps.capabilities?.availableModels : undefined,
     liveAvailableEfforts: nativeCaps.capabilities?.provider === session.provider ? nativeCaps.capabilities?.availableEfforts : undefined,
     liveSupportsEffort: nativeCaps.capabilities?.provider === session.provider ? nativeCaps.capabilities?.supportsEffort : undefined,
-    supportsCompact: nativeCaps.supportsCompact,
+    reconnectTick, supportsCompact: nativeCaps.supportsCompact,
     hasPlanMode: nativeCaps.hasPlanMode, onTriggerCompact: nativeCaps.handleTriggerCompact,
     onTogglePlanMode: nativeCaps.handleTogglePlanMode, onSetMode: nativeCaps.handleSetMode,
   });
@@ -452,7 +452,7 @@ function ConversationStageInner({
           slashActiveIdx={actions.slashActiveIdx} setSlashActiveIdx={actions.setSlashActiveIdx}
           executeSlashCommand={actions.executeSlashCommand} modelGroups={actions.modelGroups}
           customModelInput={actions.customModelInput} setCustomModelInput={actions.setCustomModelInput}
-          onSwitchModel={actions.handleSwitchModel} permissionLevel={actions.permissionLevel}
+          onSwitchModel={actions.handleSwitchModel} onModelMenuOpen={actions.refreshProviderCatalog} permissionLevel={actions.permissionLevel}
           setPermissionLevel={actions.setPermissionLevel} botPermissionCeiling={actions.botPermissionCeiling}
           botPermissionBadgeShortLabel={actions.botPermissionBadge.shortLabel}
           pasteShortcutLabel={actions.pasteShortcutLabel} rollbackEdit={actions.rollbackEdit}

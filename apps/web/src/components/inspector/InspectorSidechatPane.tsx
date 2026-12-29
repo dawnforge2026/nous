@@ -48,7 +48,6 @@ import {
   type BotSummary,
   type DurableEventRecord,
   type NodeSummary,
-  type ProviderCatalogEntry,
   type SessionSummary,
   type SidechatSummary,
 } from "../../lib/api.js";
@@ -77,6 +76,7 @@ import {
   formatProviderShortBadge,
   reconcileEffortForProvider,
   resolveModelEffortState,
+  useProviderModelCatalog,
 } from "../conversation/useSessionNativeCapabilities.js";
 import {
   PROGRAMMATIC_SCROLL_GUARD_MS,
@@ -126,6 +126,7 @@ export interface InspectorSidechatPaneProps {
   bot: BotSummary | null;
   node: NodeSummary | null;
   bots: BotSummary[];
+  reconnectTick?: number;
   linkContext?: ActiveLinkContext;
   onOpenFile?: (filePath: string) => void;
   onOpenWebPreview?: (url: string) => void;
@@ -553,6 +554,7 @@ function InspectorSidechatPaneInner({
   bot,
   node,
   bots,
+  reconnectTick = 0,
   linkContext,
   onOpenFile,
   onOpenWebPreview,
@@ -610,7 +612,10 @@ function InspectorSidechatPaneInner({
     Record<string, string>
   >({});
   const [bringBackMenuOpen, setBringBackMenuOpen] = useState(false);
-  const [providerCatalog, setProviderCatalog] = useState<ProviderCatalogEntry[]>([]);
+  const { providerCatalog, refreshProviderCatalog } = useProviderModelCatalog(hubUrl, {
+    active,
+    reconnectTick,
+  });
   const [capturePrefill, setCapturePrefill] = useState<QuickKnowledgeCapturePrefill | null>(null);
   const [captureModalOpen, setCaptureModalOpen] = useState(false);
 
@@ -691,24 +696,6 @@ function InspectorSidechatPaneInner({
       setHydratedParentSessionId(parentSessionId);
     }
   }, [parentSessionId, session?.provider, session?.model, session?.effort, bot?.defaultProvider, bot?.defaultModel, bot?.defaultEffort]);
-
-  // Fetch provider catalog once when active
-  useEffect(() => {
-    if (!active || !hubUrl || providerCatalog.length > 0) return;
-    let cancelled = false;
-    void hubFetch<{ providers?: ProviderCatalogEntry[] }>(hubUrl, "/api/v1/providers/models")
-      .then((res) => {
-        if (!cancelled && Array.isArray(res.providers)) {
-          setProviderCatalog(res.providers);
-        }
-      })
-      .catch(() => {
-        // Fallback to parent's model
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [active, hubUrl, providerCatalog.length]);
 
   const loadSidechats = useCallback(
     async (opts?: { selectLatestOpen?: boolean }) => {
@@ -1475,8 +1462,9 @@ function InspectorSidechatPaneInner({
     if (modelPopoverOpen) {
       setSidechatProviderTab(currentProvider);
       setSidechatPendingEffortByProvider({});
+      refreshProviderCatalog();
     }
-  }, [modelPopoverOpen, currentProvider]);
+  }, [modelPopoverOpen, currentProvider, refreshProviderCatalog]);
 
   const normSidechatProv = (p?: string | null) => {
     const t = (p ?? "").trim();
@@ -1526,7 +1514,7 @@ function InspectorSidechatPaneInner({
         modelSupportsEffort: activeSidechatModelMeta?.supportsEffort,
         providerAvailableEfforts: activeSidechatProviderEntry?.availableEfforts,
         providerSupportsEffort: activeSidechatProviderEntry?.supportsEffort,
-        includeCurrentEffort: true,
+        includeCurrentEffort: false,
       });
     }
     const allModelsUnsupported =
@@ -1559,19 +1547,35 @@ function InspectorSidechatPaneInner({
     sidechatPendingEffortByProvider,
   ]);
 
+  const displayedSidechatEffort = useMemo(() => {
+    if (!activeSidechatEffortState.supportsEffort || activeSidechatEffortState.choices.length === 0) {
+      return currentEffort;
+    }
+    return reconcileEffortForProvider(
+      currentEffort,
+      currentProvider,
+      activeSidechatEffortState.choices,
+    );
+  }, [
+    activeSidechatEffortState.supportsEffort,
+    activeSidechatEffortState.choices,
+    currentEffort,
+    currentProvider,
+  ]);
+
   const sidechatActiveEffortValue = useMemo(() => {
-    if (!isSidechatCrossProviderTab) return currentEffort;
+    if (!isSidechatCrossProviderTab) return displayedSidechatEffort;
     return (
       sidechatPendingEffortByProvider[activeSidechatTabProviderId] ??
       reconcileEffortForProvider(
-        currentEffort,
+        displayedSidechatEffort,
         activeSidechatTabProviderId,
         activeSidechatEffortState.supportsEffort ? activeSidechatEffortState.choices : [],
       )
     );
   }, [
     isSidechatCrossProviderTab,
-    currentEffort,
+    displayedSidechatEffort,
     sidechatPendingEffortByProvider,
     activeSidechatTabProviderId,
     activeSidechatEffortState.supportsEffort,
@@ -2280,7 +2284,11 @@ function InspectorSidechatPaneInner({
                   data-provider={currentProvider}
                   data-model={currentModel}
                   className="sidechat-model-picker-btn"
-                  aria-label={`独立切换旁聊模型 (${formatProviderShortBadge(currentProvider)} · ${currentModelLabel} · ${currentEffort})`}
+                  aria-label={
+                    activeSidechatEffortState.supportsEffort
+                      ? `独立切换旁聊模型 (${formatProviderShortBadge(currentProvider)} · ${currentModelLabel} · ${displayedSidechatEffort})`
+                      : `独立切换旁聊模型 (${formatProviderShortBadge(currentProvider)} · ${currentModelLabel})`
+                  }
                 >
                   <Cpu size={12} style={{ flexShrink: 0, color: "var(--accent-primary)" }} />
                   {currentProvider && (

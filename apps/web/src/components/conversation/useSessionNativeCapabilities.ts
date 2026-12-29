@@ -2,9 +2,11 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 import {
   fetchSessionNativeCapabilities,
+  hubFetch,
   setSessionNativeConfigOption,
   setSessionNativeMode,
   triggerSessionCompact,
+  type ProviderCatalogEntry,
   type ProviderExtraConfigOption,
   type ProviderMode,
   type ProviderModeSemantic,
@@ -283,7 +285,7 @@ export const CANONICAL_EFFORT_LEVELS = [
 ] as const;
 const CANONICAL_EFFORT_SET: ReadonlySet<string> = new Set<string>(CANONICAL_EFFORT_LEVELS);
 export const STANDARD_EFFORT_LEVELS = ["low", "medium", "high", "xhigh"] as const;
-export const PI_EFFORT_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh"] as const;
+export const PI_EFFORT_LEVELS = ["off", "minimal", "low", "medium", "high"] as const;
 export const ALL_EFFORT_LEVELS = ["low", "medium", "high", "xhigh", "max"] as const;
 
 export function normalizeCanonicalEffort(raw?: string | null): string | null {
@@ -374,7 +376,8 @@ export function resolveModelEffortState(params: {
   }
   const modelEfforts = sanitizeAdvertisedEfforts(params.modelSupportedEfforts);
   if (modelEfforts.length > 0) {
-    return { choices: appendCur(modelEfforts), supportsEffort: true };
+    // Real live per-model efforts are authoritative — NEVER resurrect an unsupported currentEffort
+    return { choices: modelEfforts, supportsEffort: true };
   }
 
   // 2. Active session-level live capabilities
@@ -383,7 +386,8 @@ export function resolveModelEffortState(params: {
   }
   const sessionEfforts = sanitizeAdvertisedEfforts(params.sessionAvailableEfforts);
   if (sessionEfforts.length > 0) {
-    return { choices: appendCur(sessionEfforts), supportsEffort: true };
+    // Real live session efforts are authoritative — NEVER resurrect an unsupported currentEffort
+    return { choices: sessionEfforts, supportsEffort: true };
   }
 
   // 3. Provider-catalog live capabilities
@@ -392,7 +396,8 @@ export function resolveModelEffortState(params: {
   }
   const providerEfforts = sanitizeAdvertisedEfforts(params.providerAvailableEfforts);
   if (providerEfforts.length > 0) {
-    return { choices: appendCur(providerEfforts), supportsEffort: true };
+    // Real live provider catalog efforts are authoritative — NEVER resurrect an unsupported currentEffort
+    return { choices: providerEfforts, supportsEffort: true };
   }
 
   // 4. Honest static fallback (only when no live capability says unsupported)
@@ -400,6 +405,102 @@ export function resolveModelEffortState(params: {
     choices: resolveEffortChoices(params.provider, cur),
     supportsEffort: true,
   };
+}
+
+export interface UseProviderModelCatalogOptions {
+  /** When false, pauses background fetches until active becomes true (default: true). */
+  active?: boolean;
+  /** WebSocket reconnect counter; increments trigger a fresh catalog fetch post-restart. */
+  reconnectTick?: number;
+  /** Debounce window (ms) for coalescing bursts of `SESSION_NATIVE_META_EVENT` notifications (default: 180ms). */
+  nativeMetaDebounceMs?: number;
+}
+
+/**
+ * Live-refreshed `/api/v1/providers/models` catalog hook shared by Main Composer and SideChat.
+ * Automatically refreshes on mount/hub switch, WS `reconnectTick`, debounced `SESSION_NATIVE_META_EVENT`,
+ * and imperative `refreshProviderCatalog()` (e.g. when the model picker popover opens), while cancelling
+ * superseded/unmounted fetches cleanly via `AbortController`.
+ */
+export function useProviderModelCatalog(
+  hubUrl: string,
+  opts: UseProviderModelCatalogOptions = {},
+): {
+  providerCatalog: ProviderCatalogEntry[];
+  refreshProviderCatalog: () => void;
+} {
+  const { active = true, reconnectTick = 0, nativeMetaDebounceMs = 180 } = opts;
+  const [providerCatalog, setProviderCatalog] = useState<ProviderCatalogEntry[]>([]);
+  const abortCtrlRef = useRef<AbortController | null>(null);
+  const debounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const hubUrlRef = useRef(hubUrl);
+  hubUrlRef.current = hubUrl;
+
+  const refreshProviderCatalog = useCallback(() => {
+    const url = hubUrlRef.current;
+    if (!url) return;
+    if (abortCtrlRef.current) {
+      abortCtrlRef.current.abort();
+    }
+    const ctrl = new AbortController();
+    abortCtrlRef.current = ctrl;
+    void hubFetch<{ providers?: ProviderCatalogEntry[] }>(url, "/api/v1/providers/models", {
+      signal: ctrl.signal,
+    })
+      .then((res) => {
+        if (ctrl.signal.aborted) return;
+        if (Array.isArray(res.providers)) {
+          setProviderCatalog(res.providers);
+        }
+      })
+      .catch(() => {
+        // Ignore aborted or transient offline errors; next trigger retries cleanly
+      });
+  }, []);
+
+  // Fetch on initial mount, hubUrl change, becoming active, or WS reconnectTick
+  useEffect(() => {
+    if (!active || !hubUrl) return;
+    refreshProviderCatalog();
+  }, [active, hubUrl, reconnectTick, refreshProviderCatalog]);
+
+  // Coalesce bursts of `SESSION_NATIVE_META_EVENT` into a single catalog refresh
+  useEffect(() => {
+    if (typeof window === "undefined" || !active || !hubUrl) return;
+    const onNativeMeta = () => {
+      if (debounceTimerRef.current !== null) {
+        clearTimeout(debounceTimerRef.current);
+      }
+      debounceTimerRef.current = setTimeout(() => {
+        debounceTimerRef.current = null;
+        refreshProviderCatalog();
+      }, Math.max(0, nativeMetaDebounceMs));
+    };
+    window.addEventListener(SESSION_NATIVE_META_EVENT, onNativeMeta);
+    return () => {
+      window.removeEventListener(SESSION_NATIVE_META_EVENT, onNativeMeta);
+      if (debounceTimerRef.current !== null) {
+        clearTimeout(debounceTimerRef.current);
+        debounceTimerRef.current = null;
+      }
+    };
+  }, [active, hubUrl, nativeMetaDebounceMs, refreshProviderCatalog]);
+
+  // Cancel any in-flight request on unmount
+  useEffect(() => {
+    return () => {
+      if (abortCtrlRef.current) {
+        abortCtrlRef.current.abort();
+        abortCtrlRef.current = null;
+      }
+      if (debounceTimerRef.current !== null) {
+        clearTimeout(debounceTimerRef.current);
+        debounceTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  return { providerCatalog, refreshProviderCatalog };
 }
 
 /**

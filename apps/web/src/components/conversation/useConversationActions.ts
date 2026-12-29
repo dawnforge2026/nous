@@ -85,6 +85,7 @@ import {
 import {
   formatProviderShortBadge,
   reconcileEffortForProvider,
+  useProviderModelCatalog,
 } from "./useSessionNativeCapabilities.js";
 import type {
   ModelGroupItem,
@@ -529,6 +530,7 @@ export interface UseConversationActionsParams {
   }> | null;
   liveAvailableEfforts?: readonly string[] | null;
   liveSupportsEffort?: boolean;
+  reconnectTick?: number;
   supportsCompact?: boolean;
   hasPlanMode?: boolean;
   onTriggerCompact?: () => void | Promise<void>;
@@ -568,6 +570,7 @@ export function useConversationActions({
   liveAvailableModels,
   liveAvailableEfforts,
   liveSupportsEffort,
+  reconnectTick = 0,
   supportsCompact = false,
   hasPlanMode = false,
   onTriggerCompact,
@@ -668,7 +671,9 @@ export function useConversationActions({
   const [sessionWakeups, setSessionWakeups] = useState<CronJobRecord[]>([]);
   const [wakeupActionBusy, setWakeupActionBusy] = useState(false);
   const [customModelInput, setCustomModelInput] = useState(session.model);
-  const [providerCatalog, setProviderCatalog] = useState<ProviderCatalogEntry[]>([]);
+  const { providerCatalog, refreshProviderCatalog } = useProviderModelCatalog(hubUrl, {
+    reconnectTick,
+  });
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [rollingBackTurn, setRollingBackTurn] = useState<number | null>(null);
   const [dragHoverActive, setDragHoverActive] = useState(false);
@@ -966,19 +971,6 @@ export function useConversationActions({
       desktopPlatformRef.current = info?.platform ?? null;
     });
   }, []);
-
-  // Load provider model catalog for real model preset selector (P1-08)
-  useEffect(() => {
-    let cancelled = false;
-    void hubFetch<{ providers: ProviderCatalogEntry[] }>(hubUrl, "/api/v1/providers/models")
-      .then((res) => {
-        if (!cancelled) setProviderCatalog(res.providers ?? []);
-      })
-      .catch(() => undefined);
-    return () => {
-      cancelled = true;
-    };
-  }, [hubUrl]);
 
   useEffect(() => {
     setTitleDraft(session.title ?? "");
@@ -2460,6 +2452,7 @@ export function useConversationActions({
     wakeupActionBusy,
     customModelInput,
     setCustomModelInput,
+    refreshProviderCatalog,
     copiedKey,
     rollingBackTurn,
     dragHoverActive,

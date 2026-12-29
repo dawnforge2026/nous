@@ -475,6 +475,7 @@ function AppShell() {
       bots={conn.bots}
       workstreams={conn.workstreams}
       eventTick={ws.eventTick}
+      reconnectTick={ws.reconnectTick}
       cronEventTick={ws.cronEventTick}
       sessionCheckpointTick={
         cockpit.inspectedSession ? (ws.sessionCheckpointTickBySession[cockpit.inspectedSession.id] ?? 0) : 0

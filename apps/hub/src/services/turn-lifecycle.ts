@@ -13,6 +13,7 @@ import {
   EffortLevelSchema,
   isGenuineDelegationToolName,
   parseSubagentCallId,
+  reconcileEffortAgainstChoices,
   type ArtifactRef,
   type CanonicalTurnEvent,
   type EffortLevel,
@@ -958,5 +959,107 @@ export class TurnLifecycleService implements TurnLifecycleServiceFacade {
     return [...byId.values()].sort(
       (a, b) => b.availableOnNodes.length - a.availableOnNodes.length || a.id.localeCompare(b.id),
     );
+  }
+
+  /**
+   * Clamps an incoming effort level against the Hub's live discovered effort choices for the
+   * target `(nodeId, provider, model)`. Preserves the incoming effort untouched when the model
+   * has `supportsEffort: false` (`supportedEfforts: []`) or when no live effort data is known yet.
+   */
+  public clampEffortForModel(params: {
+    nodeId?: string | null;
+    provider: string;
+    model: string;
+    effort: EffortLevel;
+  }): EffortLevel {
+    const normProv = (id: string) => {
+      const t = id.trim();
+      return t === "claude-code-acp" ? "claude-acp" : t;
+    };
+    const CANONICAL_ORDER: readonly EffortLevel[] = [
+      "off",
+      "minimal",
+      "low",
+      "medium",
+      "high",
+      "xhigh",
+      "max",
+    ];
+    const normalizeList = (raw?: readonly string[] | null): EffortLevel[] => {
+      if (!Array.isArray(raw) || raw.length === 0) return [];
+      const seen = new Set<EffortLevel>();
+      for (const item of raw) {
+        const lower = String(item ?? "").trim().toLowerCase();
+        const mapped = lower === "none" ? "off" : lower;
+        const parsed = EffortLevelSchema.safeParse(mapped);
+        if (parsed.success) seen.add(parsed.data);
+      }
+      return CANONICAL_ORDER.filter((lvl) => seen.has(lvl));
+    };
+
+    const targetProv = normProv(params.provider);
+    const targetModel = params.model.trim();
+    const targetNodeId = params.nodeId?.trim() || null;
+
+    // 1. Prefer live snapshot scoped to the exact `(nodeId, provider)` when available
+    const liveSnapshots = this.ctx.services.nativeCapabilities?.listLiveProviderSnapshots?.() ?? [];
+    const nodeSnap = targetNodeId
+      ? liveSnapshots.find(
+          (item) => item.nodeId === targetNodeId && normProv(item.provider) === targetProv,
+        )?.snapshot
+      : undefined;
+    if (nodeSnap) {
+      const snapModel = nodeSnap.availableModels?.find((m) => m.id === targetModel);
+      if (snapModel) {
+        if (
+          snapModel.supportsEffort === false ||
+          (Array.isArray(snapModel.supportedEfforts) && snapModel.supportedEfforts.length === 0)
+        ) {
+          return params.effort;
+        }
+        const modelEfforts = normalizeList(snapModel.supportedEfforts);
+        if (modelEfforts.length > 0) {
+          return reconcileEffortAgainstChoices(params.effort, modelEfforts);
+        }
+      }
+      if (nodeSnap.supportsEffort === false) {
+        return params.effort;
+      }
+      const provEfforts = normalizeList(nodeSnap.availableEfforts);
+      if (provEfforts.length > 0) {
+        return reconcileEffortAgainstChoices(params.effort, provEfforts);
+      }
+    }
+
+    // 2. Fallback to aggregated Hub catalog (covers node.capabilities.providerModels metadata)
+    const catalog = this.buildProviderModelCatalog();
+    const entry = catalog.find(
+      (p) =>
+        normProv(p.id) === targetProv &&
+        (!targetNodeId ||
+          p.availableOnNodes.length === 0 ||
+          p.availableOnNodes.includes(targetNodeId)),
+    );
+    if (!entry) return params.effort;
+
+    const modelEntry = entry.models.find((m) => m.id === targetModel);
+    if (modelEntry) {
+      if (
+        modelEntry.supportsEffort === false ||
+        (Array.isArray(modelEntry.supportedEfforts) && modelEntry.supportedEfforts.length === 0)
+      ) {
+        return params.effort;
+      }
+      if (modelEntry.supportedEfforts && modelEntry.supportedEfforts.length > 0) {
+        return reconcileEffortAgainstChoices(params.effort, modelEntry.supportedEfforts);
+      }
+    }
+    if (entry.supportsEffort === false) {
+      return params.effort;
+    }
+    if (entry.availableEfforts && entry.availableEfforts.length > 0) {
+      return reconcileEffortAgainstChoices(params.effort, entry.availableEfforts);
+    }
+    return params.effort;
   }
 }

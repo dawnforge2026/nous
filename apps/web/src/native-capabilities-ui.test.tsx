@@ -350,7 +350,7 @@ describe("PR 2 Web ACP Native Slash Picker, Mode Capsule, Extra ConfigOptions & 
       ]),
     ).toBe(false);
 
-    // Honest effort choices: exclude bogus `max` unless explicitly advertised or currently active
+    // Honest effort choices: exclude bogus `max` and keep Pi static fallback conservative (NO `xhigh` without live data)
     expect(resolveEffortChoices("agy-acp", "high")).toEqual(["low", "medium", "high", "xhigh"]);
     expect(resolveEffortChoices("agy-acp", "high")).not.toContain("max");
     expect(resolveEffortChoices("pi-acp", "medium")).toEqual([
@@ -359,8 +359,8 @@ describe("PR 2 Web ACP Native Slash Picker, Mode Capsule, Extra ConfigOptions & 
       "low",
       "medium",
       "high",
-      "xhigh",
     ]);
+    expect(resolveEffortChoices("pi-acp", "medium")).not.toContain("xhigh");
     expect(resolveEffortChoices("pi-acp", "medium")).not.toContain("max");
     expect(resolveEffortChoices("claude-acp", "high")).toEqual(["low", "medium", "high", "xhigh"]);
     expect(resolveEffortChoices("claude-acp", "max")).toContain("max");
@@ -846,5 +846,121 @@ describe("PR 2 Web ACP Native Slash Picker, Mode Capsule, Extra ConfigOptions & 
     expect(noEffTrigger).toContain('data-supports-effort="false"');
     expect(noEffTrigger).toContain("Gemini 2.5 Pro");
     expect(noEffTrigger).not.toContain("nous-composer-effort-label");
+
+    // Live Pi model supporting ONLY off..high with stale session.effort="xhigh":
+    // NEVER resurrects `xhigh` into choices, and reconciles displayed trigger effort to `high`!
+    expect(
+      resolveModelEffortState({
+        provider: "pi-acp",
+        currentEffort: "xhigh",
+        modelSupportedEfforts: ["off", "minimal", "low", "medium", "high"],
+        modelSupportsEffort: true,
+        includeCurrentEffort: true,
+      }),
+    ).toEqual({
+      choices: ["off", "minimal", "low", "medium", "high"],
+      supportsEffort: true,
+    });
+    expect(
+      resolveModelEffortState({
+        provider: "pi-acp",
+        currentEffort: "xhigh",
+        providerAvailableEfforts: ["off", "minimal", "low", "medium", "high"],
+        providerSupportsEffort: true,
+        includeCurrentEffort: true,
+      }),
+    ).toEqual({
+      choices: ["off", "minimal", "low", "medium", "high"],
+      supportsEffort: true,
+    });
+
+    const piStaleGroups = buildComposerModelGroups({
+      providerCatalog: [
+        {
+          id: "pi-acp",
+          label: "Pi (ACP)",
+          defaultModel: "custom/pi-sonnet",
+          models: [
+            {
+              id: "custom/pi-sonnet",
+              label: "Pi Sonnet",
+              supportedEfforts: ["off", "minimal", "low", "medium", "high"],
+              supportsEffort: true,
+            },
+          ],
+          availableOnNodes: ["node-1"],
+          availableEfforts: ["off", "minimal", "low", "medium", "high"],
+          supportsEffort: true,
+        },
+      ],
+      sessionProvider: "pi-acp",
+      sessionModel: "custom/pi-sonnet",
+      sessionNodeId: "node-1",
+    });
+    const piStaleHtml = renderToStaticMarkup(
+      createElement(ConversationComposer, {
+        session: makeSession({
+          provider: "pi-acp",
+          model: "custom/pi-sonnet",
+          effort: "xhigh",
+        }),
+        isRunning: false,
+        sending: false,
+        isViewingOlderSegment: false,
+        prompt: "",
+        setPromptState: () => undefined,
+        setPromptProgrammatically: () => undefined,
+        syncTextareaHeight: () => undefined,
+        textareaRef: createRef<HTMLTextAreaElement>(),
+        fileInputRef: createRef<HTMLInputElement>(),
+        attachments: [],
+        onRemoveAttachment: () => undefined,
+        onUploadFiles: async () => undefined,
+        onPaste: () => undefined,
+        matchedSlashCommands: [],
+        showSlashHints: false,
+        slashActiveIdx: 0,
+        setSlashActiveIdx: () => undefined,
+        executeSlashCommand: () => false,
+        modelGroups: piStaleGroups,
+        customModelInput: "",
+        setCustomModelInput: () => undefined,
+        onSwitchModel: async () => undefined,
+        permissionLevel: "L1",
+        setPermissionLevel: () => undefined,
+        botPermissionCeiling: 1,
+        botPermissionBadgeShortLabel: "L1",
+        pasteShortcutLabel: "⌘V",
+        onCancel: async () => undefined,
+        onSendOrSteer: async () => undefined,
+      }),
+    );
+    const piStaleTrigger = /<button[^>]*data-testid="composer-model-effort-trigger"[^>]*>[\s\S]*?<\/button>/.exec(
+      piStaleHtml,
+    )?.[0] ?? "";
+    expect(piStaleTrigger).toContain("Pi Sonnet");
+    expect(piStaleTrigger).toContain(">high<");
+    expect(piStaleTrigger).not.toContain("xhigh");
+
+    // Verify live-refresh wiring in useSessionNativeCapabilities, ConversationComposer, and InspectorSidechatPane
+    const hereDir = dirname(fileURLToPath(import.meta.url));
+    const hookSrc = readFileSync(
+      resolve(hereDir, "components/conversation/useSessionNativeCapabilities.ts"),
+      "utf-8",
+    );
+    expect(hookSrc).toContain("export function useProviderModelCatalog");
+    expect(hookSrc).toContain("SESSION_NATIVE_META_EVENT");
+    expect(hookSrc).toContain("AbortController");
+    const composerSrc = readFileSync(
+      resolve(hereDir, "components/conversation/ConversationComposer.tsx"),
+      "utf-8",
+    );
+    expect(composerSrc).toContain("onModelMenuOpen?.()");
+    const sidechatSrc = readFileSync(
+      resolve(hereDir, "components/inspector/InspectorSidechatPane.tsx"),
+      "utf-8",
+    );
+    expect(sidechatSrc).toContain("useProviderModelCatalog");
+    expect(sidechatSrc).toContain("refreshProviderCatalog()");
   });
 });

@@ -107,6 +107,7 @@ export interface RightInspectorProps {
   initialWorktreePath?: string | null;
   initialDiffMode?: InspectorDiffMode;
   eventTick?: number;
+  reconnectTick?: number;
   /** Dedicated cron/wakeup tick incremented ONLY on `cron_updated` and WS reconnect (never on unrelated tool/plan events). */
   cronEventTick?: number;
   /** Per-session checkpoint/rollback tick so Diff refreshes ONLY for this session without global eventTick flicker. */

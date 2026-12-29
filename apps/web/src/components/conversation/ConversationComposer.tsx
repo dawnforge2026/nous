@@ -459,6 +459,8 @@ export interface ConversationComposerProps {
   customModelInput: string;
   setCustomModelInput: (val: string) => void;
   onSwitchModel: (nextModel: string, nextEffort?: string, nextProvider?: string) => Promise<void>;
+  /** Optional callback triggered when the model/provider/effort popover opens to refresh live catalog capabilities. */
+  onModelMenuOpen?: () => void;
   permissionLevel: PermissionCapability;
   setPermissionLevel: (val: PermissionCapability) => void;
   botPermissionCeiling: number;
@@ -552,6 +554,7 @@ export function ConversationComposer({
   customModelInput,
   setCustomModelInput,
   onSwitchModel,
+  onModelMenuOpen,
   permissionLevel,
   setPermissionLevel,
   botPermissionCeiling,
@@ -619,8 +622,9 @@ export function ConversationComposer({
       setPendingEffortByProvider({});
       setCustomModelOpen(false);
       setUninstalledExpanded(false);
+      onModelMenuOpen?.();
     }
-  }, [modelMenuOpen, session.provider]);
+  }, [modelMenuOpen, session.provider, onModelMenuOpen]);
   useEffect(() => {
     if (customModelOpen) {
       window.requestAnimationFrame(() => customModelInputRef.current?.focus());
@@ -740,7 +744,7 @@ export function ConversationComposer({
       sessionSupportsEffort: capMatchesProvider ? nativeCapabilities?.supportsEffort : undefined,
       providerAvailableEfforts: currentProviderGroup?.availableEfforts,
       providerSupportsEffort: currentProviderGroup?.supportsEffort,
-      includeCurrentEffort: true,
+      includeCurrentEffort: false,
     });
   }, [
     session.provider,
@@ -750,6 +754,22 @@ export function ConversationComposer({
     nativeCapabilities,
     currentProviderGroup?.availableEfforts,
     currentProviderGroup?.supportsEffort,
+  ]);
+
+  const displayedSessionEffort = useMemo(() => {
+    if (!activeSessionEffortState.supportsEffort || activeSessionEffortState.choices.length === 0) {
+      return session.effort;
+    }
+    return reconcileEffortForProvider(
+      session.effort,
+      session.provider,
+      activeSessionEffortState.choices,
+    );
+  }, [
+    activeSessionEffortState.supportsEffort,
+    activeSessionEffortState.choices,
+    session.effort,
+    session.provider,
   ]);
 
   const activeTabGroup = useMemo<ProviderModelGroup | undefined>(() => {
@@ -797,18 +817,18 @@ export function ConversationComposer({
   const activeTabEffortChoices = activeTabEffortState.choices;
 
   const activeTabEffortValue = useMemo(() => {
-    if (!isCrossProviderPreview) return session.effort;
+    if (!isCrossProviderPreview) return displayedSessionEffort;
     return (
       pendingEffortByProvider[activeTabProviderId] ??
       reconcileEffortForProvider(
-        session.effort,
+        displayedSessionEffort,
         activeTabProviderId,
         activeTabEffortState.supportsEffort ? activeTabEffortChoices : [],
       )
     );
   }, [
     isCrossProviderPreview,
-    session.effort,
+    displayedSessionEffort,
     pendingEffortByProvider,
     activeTabProviderId,
     activeTabEffortState.supportsEffort,
@@ -2299,7 +2319,7 @@ export function ConversationComposer({
                       className="nous-composer-pill nous-composer-model-pill"
                       aria-label={
                         activeSessionEffortState.supportsEffort
-                          ? `切换 Provider、模型与推理强度 (${providerShortBadge} · ${friendlyModelLabel} · ${session.effort})`
+                          ? `切换 Provider、模型与推理强度 (${providerShortBadge} · ${friendlyModelLabel} · ${displayedSessionEffort})`
                           : `切换 Provider 与模型 (${providerShortBadge} · ${friendlyModelLabel})`
                       }
                     >
@@ -2316,7 +2336,7 @@ export function ConversationComposer({
                       {activeSessionEffortState.supportsEffort && (
                         <>
                           <span className="nous-composer-pill-sep" aria-hidden="true">·</span>
-                          <span className="nous-composer-effort-label">{session.effort}</span>
+                          <span className="nous-composer-effort-label">{displayedSessionEffort}</span>
                         </>
                       )}
                       {activeExtraConfigBadge && (
