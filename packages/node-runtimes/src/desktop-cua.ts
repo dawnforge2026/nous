@@ -15,12 +15,17 @@ import {
   DesktopCuaCapabilitiesParamsSchema,
   DesktopCuaCapabilitiesSchema,
   DesktopCuaErrorCodeSchema,
+  DesktopCuaFlowCompileParamsSchema,
+  DesktopCuaFlowRunParamsSchema,
   DesktopCuaHelperResponseSchema,
   DesktopCuaPolicySchema,
   DesktopCuaPreflightParamsSchema,
   DesktopCuaScreenshotParamsSchema,
   DesktopCuaScreenshotResultSchema,
+  DesktopCuaScriptParamsSchema,
+  DesktopCuaScriptResultSchema,
   DesktopCuaShutdownResultSchema,
+  DesktopCuaSnapshotFilterSchema,
   DesktopCuaSnapshotParamsSchema,
   DesktopCuaSnapshotResultSchema,
   DesktopCuaWindowsParamsSchema,
@@ -35,6 +40,11 @@ import {
   type DesktopCuaCapabilities,
   type DesktopCuaCapabilitiesParams,
   type DesktopCuaErrorCode,
+  type DesktopCuaFlow,
+  type DesktopCuaFlowCompileInput,
+  type DesktopCuaFlowRunInput,
+  type DesktopCuaFlowRunResult,
+  type DesktopCuaFocusPolicy,
   type DesktopCuaHelperMethod,
   type DesktopCuaHelperRequest,
   type DesktopCuaOperation,
@@ -43,9 +53,13 @@ import {
   type DesktopCuaPreflightParams,
   type DesktopCuaPreflightResult,
   type DesktopCuaProvider,
+  type DesktopCuaRect,
   type DesktopCuaScreenshotParams,
   type DesktopCuaScreenshotResult,
+  type DesktopCuaScriptParams,
+  type DesktopCuaScriptResult,
   type DesktopCuaSensitiveCategory,
+  type DesktopCuaSnapshotFilter,
   type DesktopCuaSnapshotParams,
   type DesktopCuaSnapshotResult,
   type DesktopCuaTreeDiff,
@@ -54,6 +68,20 @@ import {
   type DesktopCuaWindowsResult,
 } from "@nous/protocol";
 import { redactBrowserText } from "./browser-bridge.js";
+import {
+  runSandboxedDesktopCuaScript,
+  sleepAbortable,
+  type DesktopCuaScriptOpName,
+} from "./desktop-cua-script-runner.js";
+import {
+  compileDesktopCuaFlow,
+  DesktopCuaTrajectoryStore,
+  type DesktopCuaTrajectoryEntry,
+} from "./desktop-cua-flow-compiler.js";
+import {
+  executeDesktopCuaFlow,
+  matchesFlowAppIdentity,
+} from "./desktop-cua-flow-runner.js";
 import {
   findExecutableOnPath,
   killProcessTree,
@@ -459,6 +487,8 @@ export type DesktopCuaSnapshotInput = Pick<DesktopCuaSnapshotParams, "windowId">
   Partial<Omit<DesktopCuaSnapshotParams, "windowId">>;
 export type DesktopCuaScreenshotInput = Pick<DesktopCuaScreenshotParams, "windowId"> &
   Partial<Omit<DesktopCuaScreenshotParams, "windowId">>;
+export type DesktopCuaScriptInput = Pick<DesktopCuaScriptParams, "windowId" | "script"> &
+  Partial<Omit<DesktopCuaScriptParams, "windowId" | "script">>;
 
 export class DesktopCuaError extends Error {
   public readonly code: DesktopCuaErrorCode;
@@ -546,7 +576,36 @@ interface CachedWindowEntry {
   windowId: string;
   app: DesktopCuaVerifiedAppIdentity;
   title: string;
+  focused?: boolean;
   updatedAt: number;
+}
+
+interface PinnedProcessIdentity {
+  windowId: string;
+  pid: number;
+  processStartTimeMs?: number;
+  normalizedAppId: string;
+}
+
+interface DesktopCuaSemanticMatch {
+  ref: string;
+  role: string;
+  name?: string;
+  value?: string;
+  description?: string;
+  bounds?: DesktopCuaRect;
+  enabled?: boolean;
+  focused?: boolean;
+}
+
+interface DesktopCuaSemanticQuery {
+  role?: string;
+  name?: string;
+  nameContains?: string;
+  descriptionContains?: string;
+  interactiveOnly?: boolean;
+  maxDepth?: number;
+  limit?: number;
 }
 
 interface PendingRpc {
@@ -1196,6 +1255,210 @@ export function scrubDesktopCuaSnapshot(snapshot: DesktopCuaSnapshotResult): Des
   };
 }
 
+function normalizeA11yRole(role: string): string {
+  return role.trim().toLowerCase().replace(/^ax/, "");
+}
+
+function matchesA11yQuery(
+  node: DesktopCuaA11yNode,
+  query: {
+    role?: string;
+    name?: string;
+    nameContains?: string;
+    descriptionContains?: string;
+  },
+): boolean {
+  if (query.role !== undefined) {
+    if (normalizeA11yRole(node.role) !== normalizeA11yRole(query.role)) {
+      return false;
+    }
+  }
+  if (query.name !== undefined) {
+    if ((node.name ?? "").trim().toLowerCase() !== query.name.trim().toLowerCase()) {
+      return false;
+    }
+  }
+  if (query.nameContains !== undefined) {
+    if (!(node.name ?? "").toLowerCase().includes(query.nameContains.toLowerCase())) {
+      return false;
+    }
+  }
+  if (query.descriptionContains !== undefined) {
+    if (!(node.description ?? "").toLowerCase().includes(query.descriptionContains.toLowerCase())) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function countA11yNodes(nodes: readonly DesktopCuaA11yNode[]): number {
+  let count = 0;
+  for (const node of nodes) {
+    count += 1;
+    if (node.children && node.children.length > 0) {
+      count += countA11yNodes(node.children);
+    }
+  }
+  return count;
+}
+
+/**
+ * Applies optional `DesktopCuaSnapshotFilter` (`role`, `nameContains`, `maxNodes`) AFTER password
+ * scrubbing so `redactedPasswordCount` and `snapshotId` are always preserved.
+ */
+export function applyDesktopCuaSnapshotFilter(
+  snapshot: DesktopCuaSnapshotResult,
+  filter: DesktopCuaSnapshotFilter,
+): DesktopCuaSnapshotResult {
+  const parsedFilter = DesktopCuaSnapshotFilterSchema.parse(filter);
+  const maxNodes = parsedFilter.maxNodes ?? Number.POSITIVE_INFINITY;
+  let kept = 0;
+
+  const filterList = (nodes: readonly DesktopCuaA11yNode[]): DesktopCuaA11yNode[] => {
+    const out: DesktopCuaA11yNode[] = [];
+    for (const node of nodes) {
+      if (kept >= maxNodes) break;
+      const matchesSelf = matchesA11yQuery(node, {
+        ...(parsedFilter.role !== undefined ? { role: parsedFilter.role } : {}),
+        ...(parsedFilter.nameContains !== undefined
+          ? { nameContains: parsedFilter.nameContains }
+          : {}),
+      });
+      if (matchesSelf) {
+        kept += 1;
+        const filteredChildren =
+          node.children && node.children.length > 0 && kept < maxNodes
+            ? filterList(node.children)
+            : undefined;
+        out.push({
+          ...node,
+          ...(filteredChildren && filteredChildren.length > 0
+            ? { children: filteredChildren }
+            : { children: undefined }),
+        });
+      } else if (node.children && node.children.length > 0) {
+        const promoted = filterList(node.children);
+        for (const child of promoted) {
+          out.push(child);
+        }
+      }
+    }
+    return out;
+  };
+
+  const filteredTree = filterList(snapshot.tree).map((node) => {
+    const cleanNode = (n: DesktopCuaA11yNode): DesktopCuaA11yNode => {
+      if (n.children === undefined) {
+        const copy = { ...n };
+        delete copy.children;
+        return copy;
+      }
+      return { ...n, children: n.children.map(cleanNode) };
+    };
+    return cleanNode(node);
+  });
+
+  return {
+    ...snapshot,
+    tree: filteredTree,
+    nodeCount: countA11yNodes(filteredTree),
+  };
+}
+
+function collectSemanticMatches(
+  nodes: readonly DesktopCuaA11yNode[],
+  query: DesktopCuaSemanticQuery,
+  limit: number,
+  out: DesktopCuaSemanticMatch[],
+): void {
+  for (const node of nodes) {
+    if (out.length >= limit) return;
+    if (matchesA11yQuery(node, query)) {
+      out.push({
+        ref: node.ref,
+        role: node.role,
+        ...(node.name !== undefined ? { name: node.name } : {}),
+        ...(node.value !== undefined ? { value: node.value } : {}),
+        ...(node.description !== undefined ? { description: node.description } : {}),
+        ...(node.bounds !== undefined ? { bounds: node.bounds } : {}),
+        ...(node.enabled !== undefined ? { enabled: node.enabled } : {}),
+        ...(node.focused !== undefined ? { focused: node.focused } : {}),
+      });
+    }
+    if (node.children && node.children.length > 0 && out.length < limit) {
+      collectSemanticMatches(node.children, query, limit, out);
+    }
+  }
+}
+
+function scrubStringWithSecretSet(text: string, secrets: ReadonlySet<string>): string {
+  let out = text;
+  if (secrets.size > 0) {
+    const sorted = [...secrets].filter((s) => s.length >= 2).sort((a, b) => b.length - a.length);
+    for (const secret of sorted) {
+      if (out.includes(secret)) {
+        out = out.split(secret).join("[REDACTED_INPUT]");
+      }
+    }
+  }
+  return redactBrowserText(out);
+}
+
+function scrubErrorWithSecretSet(err: unknown, secrets: ReadonlySet<string>): Error {
+  if (err instanceof DesktopCuaError) {
+    const scrubbedDetails = err.details
+      ? scrubDetailsWithSecretSet(err.details, secrets)
+      : undefined;
+    return new DesktopCuaError(
+      err.code,
+      scrubStringWithSecretSet(err.message, secrets),
+      scrubbedDetails,
+    );
+  }
+  const rawMessage = err instanceof Error ? err.message : String(err);
+  const next = new Error(scrubStringWithSecretSet(rawMessage, secrets));
+  if (err instanceof Error && err.name) {
+    next.name = err.name;
+  }
+  return next;
+}
+
+function scrubDetailsWithSecretSet(
+  details: Record<string, unknown>,
+  secrets: ReadonlySet<string>,
+): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [key, val] of Object.entries(details)) {
+    if (key === "text" && secrets.size > 0) {
+      out[key] = "[REDACTED_INPUT]";
+      continue;
+    }
+    if (typeof val === "string") {
+      out[key] = scrubStringWithSecretSet(val, secrets);
+    } else if (val && typeof val === "object" && !Array.isArray(val)) {
+      out[key] = scrubDetailsWithSecretSet(val as Record<string, unknown>, secrets);
+    } else {
+      out[key] = val;
+    }
+  }
+  return out;
+}
+
+const FATAL_SCRIPT_SECURITY_CODES = new Set<DesktopCuaErrorCode>([
+  "DESKTOP_CUA_DISABLED",
+  "APP_DENYLISTED",
+  "APP_NOT_ALLOWLISTED",
+  "WINDOW_NOT_FOUND",
+  "PASSWORD_FIELD_BLOCKED",
+  "PERMISSION_DENIED",
+  "INSECURE_TRANSPORT_BLOCKED",
+  "DESKTOP_SESSION_LOCKED",
+  "DESKTOP_SESSION_DISCONNECTED",
+  "SECURE_DESKTOP_ACTIVE",
+  "SECURE_INPUT_ACTIVE",
+  "WINDOWS_SESSION_0_UNSUPPORTED",
+]);
+
 function scrubSensitiveString(text: string, sensitiveInput?: string): string {
   let out = text;
   if (sensitiveInput && sensitiveInput.length >= 2) {
@@ -1584,6 +1847,7 @@ export class DesktopCuaBridge {
   private readonly pending = new Map<number | string, PendingRpc>();
   private readonly windowCache = new Map<string, CachedWindowEntry>();
   private readonly windowLocks = new Map<string, Promise<void>>();
+  private readonly trajectoryStore = new DesktopCuaTrajectoryStore();
   private crashTimestamps: number[] = [];
   private idleTimer: ReturnType<typeof setTimeout> | null = null;
   private disposed = false;
@@ -1783,6 +2047,7 @@ export class DesktopCuaBridge {
         windowId: win.windowId,
         app: win.app,
         title: win.title,
+        focused: win.focused,
         updatedAt: now,
       });
     }
@@ -1843,6 +2108,209 @@ export class DesktopCuaBridge {
     };
   }
 
+  private verifyPinnedProcessIdentity(
+    pinned: PinnedProcessIdentity,
+    freshApp: DesktopCuaVerifiedAppIdentity,
+  ): void {
+    const policyEval = evaluateDesktopCuaPolicy(this.policy, freshApp, "write");
+    if (!policyEval.allowed || policyEval.policyDecision === "deny") {
+      this.windowCache.delete(pinned.windowId);
+      throw new DesktopCuaError(
+        policyEval.reason ?? "APP_DENYLISTED",
+        `Desktop CUA script blocked for "${freshApp.appId}"`,
+        { windowId: pinned.windowId, appId: freshApp.appId },
+      );
+    }
+
+    const sameAppId = normalizeDesktopCuaAppId(freshApp.appId) === pinned.normalizedAppId;
+    const samePid = freshApp.pid === pinned.pid;
+    const sameStartTime =
+      pinned.processStartTimeMs === undefined ||
+      freshApp.processStartTimeMs === undefined ||
+      freshApp.processStartTimeMs === pinned.processStartTimeMs;
+
+    if (!sameAppId || !samePid || !sameStartTime) {
+      this.windowCache.delete(pinned.windowId);
+      throw new DesktopCuaError(
+        "WINDOW_NOT_FOUND",
+        `Desktop CUA window "${pinned.windowId}" changed verified process identity mid-script`,
+        {
+          windowId: pinned.windowId,
+          expectedAppId: pinned.normalizedAppId,
+          actualAppId: freshApp.appId,
+          expectedPid: pinned.pid,
+          actualPid: freshApp.pid,
+        },
+      );
+    }
+  }
+
+  private async snapshotUnlocked(
+    parsed: DesktopCuaSnapshotParams,
+    targetWindow: CachedWindowEntry,
+    opts?: {
+      onHelperCall?: () => void;
+      pinnedIdentity?: PinnedProcessIdentity;
+    },
+  ): Promise<DesktopCuaSnapshotResult> {
+    const helperParams: Record<string, unknown> = {
+      windowId: parsed.windowId,
+      maxDepth: parsed.maxDepth,
+      interactiveOnly: parsed.interactiveOnly,
+      delta: parsed.delta,
+      ...(parsed.baseSnapshotId !== undefined ? { baseSnapshotId: parsed.baseSnapshotId } : {}),
+    };
+
+    let raw: unknown;
+    try {
+      opts?.onHelperCall?.();
+      raw = await this.callHelper("snapshot", helperParams);
+    } catch (err) {
+      if (err instanceof DesktopCuaError && err.code === "WINDOW_NOT_FOUND") {
+        this.windowCache.delete(parsed.windowId);
+      }
+      throw err;
+    }
+
+    const result = DesktopCuaSnapshotResultSchema.parse(raw);
+    const effectiveApp = mergeVerifiedSameProcessIdentity(targetWindow.app, result.app);
+    if (opts?.pinnedIdentity) {
+      this.verifyPinnedProcessIdentity(opts.pinnedIdentity, effectiveApp);
+    } else {
+      const postEval = evaluateDesktopCuaPolicy(this.policy, effectiveApp, "read");
+      if (!postEval.allowed || postEval.policyDecision === "deny") {
+        throw new DesktopCuaError(
+          postEval.reason ?? "APP_DENYLISTED",
+          `Desktop CUA snapshot blocked for "${effectiveApp.appId}"`,
+          { windowId: parsed.windowId, appId: effectiveApp.appId },
+        );
+      }
+    }
+
+    const scrubbed = scrubDesktopCuaSnapshot({
+      ...result,
+      app: effectiveApp,
+    });
+    this.trajectoryStore.recordSnapshot(scrubbed);
+    const finalResult = parsed.filter
+      ? applyDesktopCuaSnapshotFilter(scrubbed, parsed.filter)
+      : scrubbed;
+    this.windowCache.set(finalResult.windowId, {
+      windowId: finalResult.windowId,
+      app: finalResult.app,
+      title: targetWindow.title,
+      ...(targetWindow.focused !== undefined ? { focused: targetWindow.focused } : {}),
+      updatedAt: Date.now(),
+    });
+    return finalResult;
+  }
+
+  private async screenshotUnlocked(
+    parsed: DesktopCuaScreenshotParams,
+    targetWindow: CachedWindowEntry,
+    opts?: {
+      onHelperCall?: () => void;
+      pinnedIdentity?: PinnedProcessIdentity;
+    },
+  ): Promise<DesktopCuaScreenshotResult> {
+    const effectiveMaxWidth = Math.min(
+      parsed.maxWidth ?? this.policy.maxScreenshotWidth,
+      this.policy.maxScreenshotWidth,
+    );
+    const requestParams = {
+      ...parsed,
+      maxWidth: effectiveMaxWidth,
+    };
+
+    let raw: unknown;
+    try {
+      opts?.onHelperCall?.();
+      raw = await this.callHelper("screenshot", requestParams);
+    } catch (err) {
+      if (err instanceof DesktopCuaError && err.code === "WINDOW_NOT_FOUND") {
+        this.windowCache.delete(parsed.windowId);
+      }
+      throw err;
+    }
+
+    const result = DesktopCuaScreenshotResultSchema.parse(raw);
+    const effectiveApp = mergeVerifiedSameProcessIdentity(targetWindow.app, result.app);
+    if (opts?.pinnedIdentity) {
+      this.verifyPinnedProcessIdentity(opts.pinnedIdentity, effectiveApp);
+    } else {
+      const postEval = evaluateDesktopCuaPolicy(this.policy, effectiveApp, "screenshot");
+      if (!postEval.allowed || postEval.policyDecision === "deny") {
+        throw new DesktopCuaError(
+          postEval.reason ?? "APP_DENYLISTED",
+          `Desktop CUA screenshot blocked for "${effectiveApp.appId}"`,
+          { windowId: parsed.windowId, appId: effectiveApp.appId },
+        );
+      }
+    }
+
+    const decodedBytes = Buffer.byteLength(result.base64, "base64");
+    const actualBytes = Math.max(result.byteSize, decodedBytes);
+    if (actualBytes > DESKTOP_CUA_MAX_SCREENSHOT_BYTES) {
+      throw new DesktopCuaError(
+        "HELPER_UNAVAILABLE",
+        `Desktop CUA screenshot payload (${actualBytes} bytes) exceeds 4 MiB limit`,
+        {
+          windowId: parsed.windowId,
+          byteSize: actualBytes,
+          maxBytes: DESKTOP_CUA_MAX_SCREENSHOT_BYTES,
+        },
+      );
+    }
+
+    const enrichedApp = enrichAppIdentity(effectiveApp);
+    this.windowCache.set(result.windowId, {
+      windowId: result.windowId,
+      app: enrichedApp,
+      title: targetWindow.title,
+      ...(targetWindow.focused !== undefined ? { focused: targetWindow.focused } : {}),
+      updatedAt: Date.now(),
+    });
+
+    return {
+      ...result,
+      app: enrichedApp,
+    };
+  }
+
+  private async actionUnlocked(
+    effectiveParams: DesktopCuaActionParams,
+    opts?: { onHelperCall?: () => void; recordTrajectory?: boolean },
+  ): Promise<DesktopCuaActionResult> {
+    const isSensitiveInputAction =
+      effectiveParams.action === "type_text" || effectiveParams.action === "set_value";
+    const sensitiveInput = isSensitiveInputAction ? effectiveParams.text : undefined;
+
+    try {
+      opts?.onHelperCall?.();
+      const raw = await this.callHelper("action", effectiveParams);
+      const result = DesktopCuaActionResultSchema.parse(raw);
+      if (result.ok && opts?.recordTrajectory !== false) {
+        this.trajectoryStore.recordAction(effectiveParams);
+      }
+      if (result.detail !== undefined) {
+        return {
+          ...result,
+          detail: scrubSensitiveString(result.detail, sensitiveInput),
+        };
+      }
+      return result;
+    } catch (err) {
+      if (
+        err instanceof DesktopCuaError &&
+        err.code === "WINDOW_NOT_FOUND" &&
+        effectiveParams.windowId
+      ) {
+        this.windowCache.delete(effectiveParams.windowId);
+      }
+      throw scrubActionError(err, sensitiveInput);
+    }
+  }
+
   public async snapshot(params: DesktopCuaSnapshotInput): Promise<DesktopCuaSnapshotResult> {
     this.assertEnabled();
     const parsed = DesktopCuaSnapshotParamsSchema.parse(params);
@@ -1857,40 +2325,7 @@ export class DesktopCuaBridge {
       );
     }
 
-    return this.withWindowLock(parsed.windowId, async () => {
-      let raw: unknown;
-      try {
-        raw = await this.callHelper("snapshot", parsed);
-      } catch (err) {
-        if (err instanceof DesktopCuaError && err.code === "WINDOW_NOT_FOUND") {
-          this.windowCache.delete(parsed.windowId);
-        }
-        throw err;
-      }
-
-      const result = DesktopCuaSnapshotResultSchema.parse(raw);
-      const effectiveApp = mergeVerifiedSameProcessIdentity(targetWindow.app, result.app);
-      const postEval = evaluateDesktopCuaPolicy(this.policy, effectiveApp, "read");
-      if (!postEval.allowed || postEval.policyDecision === "deny") {
-        throw new DesktopCuaError(
-          postEval.reason ?? "APP_DENYLISTED",
-          `Desktop CUA snapshot blocked for "${effectiveApp.appId}"`,
-          { windowId: parsed.windowId, appId: effectiveApp.appId },
-        );
-      }
-
-      const scrubbed = scrubDesktopCuaSnapshot({
-        ...result,
-        app: effectiveApp,
-      });
-      this.windowCache.set(scrubbed.windowId, {
-        windowId: scrubbed.windowId,
-        app: scrubbed.app,
-        title: targetWindow.title,
-        updatedAt: Date.now(),
-      });
-      return scrubbed;
-    });
+    return this.withWindowLock(parsed.windowId, () => this.snapshotUnlocked(parsed, targetWindow));
   }
 
   public async screenshot(params: DesktopCuaScreenshotInput): Promise<DesktopCuaScreenshotResult> {
@@ -1907,64 +2342,7 @@ export class DesktopCuaBridge {
       );
     }
 
-    const effectiveMaxWidth = Math.min(
-      parsed.maxWidth ?? this.policy.maxScreenshotWidth,
-      this.policy.maxScreenshotWidth,
-    );
-    const requestParams = {
-      ...parsed,
-      maxWidth: effectiveMaxWidth,
-    };
-
-    return this.withWindowLock(parsed.windowId, async () => {
-      let raw: unknown;
-      try {
-        raw = await this.callHelper("screenshot", requestParams);
-      } catch (err) {
-        if (err instanceof DesktopCuaError && err.code === "WINDOW_NOT_FOUND") {
-          this.windowCache.delete(parsed.windowId);
-        }
-        throw err;
-      }
-
-      const result = DesktopCuaScreenshotResultSchema.parse(raw);
-      const effectiveApp = mergeVerifiedSameProcessIdentity(targetWindow.app, result.app);
-      const postEval = evaluateDesktopCuaPolicy(this.policy, effectiveApp, "screenshot");
-      if (!postEval.allowed || postEval.policyDecision === "deny") {
-        throw new DesktopCuaError(
-          postEval.reason ?? "APP_DENYLISTED",
-          `Desktop CUA screenshot blocked for "${effectiveApp.appId}"`,
-          { windowId: parsed.windowId, appId: effectiveApp.appId },
-        );
-      }
-
-      const decodedBytes = Buffer.byteLength(result.base64, "base64");
-      const actualBytes = Math.max(result.byteSize, decodedBytes);
-      if (actualBytes > DESKTOP_CUA_MAX_SCREENSHOT_BYTES) {
-        throw new DesktopCuaError(
-          "HELPER_UNAVAILABLE",
-          `Desktop CUA screenshot payload (${actualBytes} bytes) exceeds 4 MiB limit`,
-          {
-            windowId: parsed.windowId,
-            byteSize: actualBytes,
-            maxBytes: DESKTOP_CUA_MAX_SCREENSHOT_BYTES,
-          },
-        );
-      }
-
-      const enrichedApp = enrichAppIdentity(effectiveApp);
-      this.windowCache.set(result.windowId, {
-        windowId: result.windowId,
-        app: enrichedApp,
-        title: targetWindow.title,
-        updatedAt: Date.now(),
-      });
-
-      return {
-        ...result,
-        app: enrichedApp,
-      };
-    });
+    return this.withWindowLock(parsed.windowId, () => this.screenshotUnlocked(parsed, targetWindow));
   }
 
   public async action(params: DesktopCuaActionParams): Promise<DesktopCuaActionResult> {
@@ -2005,31 +2383,606 @@ export class DesktopCuaBridge {
       );
     }
 
-    const isSensitiveInputAction =
-      effectiveParams.action === "type_text" || effectiveParams.action === "set_value";
-    const sensitiveInput = isSensitiveInputAction ? effectiveParams.text : undefined;
+    return this.withWindowLock(lockKey, () => this.actionUnlocked(effectiveParams));
+  }
 
-    return this.withWindowLock(lockKey, async () => {
-      try {
-        const raw = await this.callHelper("action", effectiveParams);
-        const result = DesktopCuaActionResultSchema.parse(raw);
-        if (result.detail !== undefined) {
-          return {
-            ...result,
-            detail: scrubSensitiveString(result.detail, sensitiveInput),
-          };
+  /**
+   * Executes a single-window capability-restricted JS script inside an isolated Worker + VM
+   * sandbox while holding a single outer `withWindowLock(windowId)` across script execution and
+   * `finalObserve`. Pins verified OS process identity and scrubs all raw typed inputs from logs,
+   * serialized return values, and errors.
+   */
+  public async script(
+    params: DesktopCuaScriptInput,
+    opts?: { signal?: AbortSignal },
+  ): Promise<DesktopCuaScriptResult> {
+    this.assertEnabled();
+    const parsed = DesktopCuaScriptParamsSchema.parse(params);
+    const startedAt = Date.now();
+
+    const targetWindow = await this.requireWindowForPolicy(parsed.windowId);
+    const preEval = evaluateDesktopCuaPolicy(this.policy, targetWindow.app, "write");
+    if (!preEval.allowed || preEval.policyDecision === "deny") {
+      throw new DesktopCuaError(
+        preEval.reason ?? "APP_NOT_ALLOWLISTED",
+        `Desktop CUA script blocked for "${targetWindow.app.appId}"`,
+        { windowId: parsed.windowId, appId: targetWindow.app.appId },
+      );
+    }
+
+    const pinnedIdentity: PinnedProcessIdentity = {
+      windowId: parsed.windowId,
+      pid: targetWindow.app.pid,
+      ...(targetWindow.app.processStartTimeMs !== undefined
+        ? { processStartTimeMs: targetWindow.app.processStartTimeMs }
+        : {}),
+      normalizedAppId: normalizeDesktopCuaAppId(targetWindow.app.appId),
+    };
+
+    const defaultFocusPolicy: DesktopCuaFocusPolicy =
+      parsed.focusPolicy ?? this.policy.defaultFocusPolicy;
+    const defaultMaxDepth = parsed.snapshotMaxDepth ?? 6;
+    const defaultInteractiveOnly = parsed.snapshotInteractiveOnly ?? true;
+
+    return this.withWindowLock(parsed.windowId, async () => {
+      const typedSecrets = new Set<string>();
+      let helperCalls = 0;
+      let lastSnapshotId: string | undefined;
+      let latestApp: DesktopCuaVerifiedAppIdentity = enrichAppIdentity(targetWindow.app);
+      let focused: boolean | undefined = targetWindow.focused;
+
+      const countHelperCall = (): void => {
+        helperCalls += 1;
+      };
+      const redactText = (text: string): string => scrubStringWithSecretSet(text, typedSecrets);
+
+      const asObjectRecord = (val: unknown, opName: string): Record<string, unknown> => {
+        if (val === undefined || val === null) return {};
+        if (typeof val !== "object" || Array.isArray(val)) {
+          throw new Error(`INVALID_ARGUMENT: win.${opName} expects an options object`);
         }
-        return result;
-      } catch (err) {
+        return val as Record<string, unknown>;
+      };
+
+      const parseSemanticQuery = (raw: unknown, opName: string): DesktopCuaSemanticQuery => {
+        const obj = asObjectRecord(raw, opName);
+        const query: DesktopCuaSemanticQuery = {};
+        if (typeof obj.role === "string" && obj.role.trim().length > 0) {
+          query.role = obj.role.trim();
+        }
+        if (typeof obj.name === "string" && obj.name.trim().length > 0) {
+          query.name = obj.name.trim();
+        }
+        if (typeof obj.nameContains === "string" && obj.nameContains.trim().length > 0) {
+          query.nameContains = obj.nameContains.trim();
+        }
         if (
-          err instanceof DesktopCuaError &&
-          err.code === "WINDOW_NOT_FOUND" &&
-          effectiveParams.windowId
+          typeof obj.descriptionContains === "string" &&
+          obj.descriptionContains.trim().length > 0
         ) {
-          this.windowCache.delete(effectiveParams.windowId);
+          query.descriptionContains = obj.descriptionContains.trim();
         }
-        throw scrubActionError(err, sensitiveInput);
+        if (typeof obj.interactiveOnly === "boolean") {
+          query.interactiveOnly = obj.interactiveOnly;
+        }
+        if (typeof obj.maxDepth === "number" && Number.isInteger(obj.maxDepth)) {
+          query.maxDepth = Math.max(1, Math.min(16, obj.maxDepth));
+        }
+        if (typeof obj.limit === "number" && Number.isInteger(obj.limit)) {
+          query.limit = Math.max(1, Math.min(200, obj.limit));
+        }
+        return query;
+      };
+
+      const takeSnapshotInScript = async (snapOpts: {
+        maxDepth?: number;
+        interactiveOnly?: boolean;
+        delta?: boolean;
+        baseSnapshotId?: string;
+        filter?: DesktopCuaSnapshotFilter;
+      }): Promise<DesktopCuaSnapshotResult> => {
+        const snapParams = DesktopCuaSnapshotParamsSchema.parse({
+          windowId: parsed.windowId,
+          maxDepth: snapOpts.maxDepth ?? defaultMaxDepth,
+          interactiveOnly: snapOpts.interactiveOnly ?? defaultInteractiveOnly,
+          delta: snapOpts.delta ?? false,
+          ...(snapOpts.baseSnapshotId ? { baseSnapshotId: snapOpts.baseSnapshotId } : {}),
+          ...(snapOpts.filter ? { filter: snapOpts.filter } : {}),
+        });
+        const snap = await this.snapshotUnlocked(snapParams, targetWindow, {
+          onHelperCall: countHelperCall,
+          pinnedIdentity,
+        });
+        lastSnapshotId = snap.snapshotId;
+        latestApp = snap.app;
+        return snap;
+      };
+
+      const runFind = async (
+        query: DesktopCuaSemanticQuery,
+        limitOverride?: number,
+      ): Promise<{ snapshotId: string; matches: DesktopCuaSemanticMatch[] }> => {
+        const snap = await takeSnapshotInScript({
+          maxDepth: query.maxDepth ?? defaultMaxDepth,
+          interactiveOnly: query.interactiveOnly ?? false,
+          delta: false,
+        });
+        const limit = limitOverride ?? query.limit ?? 20;
+        const matches: DesktopCuaSemanticMatch[] = [];
+        collectSemanticMatches(snap.tree, query, limit, matches);
+        return { snapshotId: snap.snapshotId, matches };
+      };
+
+      const runClickAction = async (
+        action: "click" | "double_click" | "right_click",
+        rawOpts: unknown,
+        opName: string,
+      ): Promise<DesktopCuaActionResult> => {
+        const obj = asObjectRecord(rawOpts, opName);
+        const target =
+          typeof obj.target === "string" && obj.target.trim().length > 0
+            ? obj.target.trim()
+            : undefined;
+        if (!target && obj.point === undefined) {
+          throw new Error(`INVALID_ARGUMENT: win.${opName} requires either \`target\` or \`point\``);
+        }
+        const actionParams = DesktopCuaActionParamsSchema.parse({
+          windowId: parsed.windowId,
+          action,
+          ...(target ? { target } : {}),
+          ...(typeof obj.snapshotId === "string" && obj.snapshotId.trim().length > 0
+            ? { snapshotId: obj.snapshotId.trim() }
+            : {}),
+          ...(obj.point !== undefined ? { point: obj.point } : {}),
+          focusPolicy: (obj.focusPolicy as DesktopCuaFocusPolicy | undefined) ?? defaultFocusPolicy,
+        });
+        const res = await this.actionUnlocked(actionParams, { onHelperCall: countHelperCall });
+        if (res.focusChanged) focused = true;
+        return res;
+      };
+
+      const executeOp = async (
+        op: Exclude<DesktopCuaScriptOpName, "sleep">,
+        args: unknown[],
+        opCtx: { signal: AbortSignal; remainingMs: number },
+      ): Promise<unknown> => {
+        switch (op) {
+          case "snapshot": {
+            const obj = asObjectRecord(args[0], "snapshot");
+            const filter =
+              obj.filter !== undefined
+                ? DesktopCuaSnapshotFilterSchema.parse(obj.filter)
+                : undefined;
+            return takeSnapshotInScript({
+              ...(typeof obj.maxDepth === "number" ? { maxDepth: obj.maxDepth } : {}),
+              ...(typeof obj.interactiveOnly === "boolean"
+                ? { interactiveOnly: obj.interactiveOnly }
+                : {}),
+              ...(typeof obj.delta === "boolean" ? { delta: obj.delta } : {}),
+              ...(typeof obj.baseSnapshotId === "string" && obj.baseSnapshotId.trim().length > 0
+                ? { baseSnapshotId: obj.baseSnapshotId.trim() }
+                : obj.delta === true && lastSnapshotId
+                  ? { baseSnapshotId: lastSnapshotId }
+                  : {}),
+              ...(filter ? { filter } : {}),
+            });
+          }
+
+          case "find": {
+            const query = parseSemanticQuery(args[0], "find");
+            return runFind(query);
+          }
+
+          case "exists": {
+            const query = parseSemanticQuery(args[0], "exists");
+            const found = await runFind(query, 1);
+            return found.matches.length > 0;
+          }
+
+          case "waitFor": {
+            const obj = asObjectRecord(args[0], "waitFor");
+            const query = parseSemanticQuery(obj, "waitFor");
+            const gone = obj.gone === true;
+            const rawPollMs =
+              typeof obj.pollMs === "number" && Number.isFinite(obj.pollMs)
+                ? Math.trunc(obj.pollMs)
+                : 150;
+            const pollMs = Math.max(50, Math.min(1_000, rawPollMs));
+            const rawTimeoutMs =
+              typeof obj.timeoutMs === "number" && Number.isFinite(obj.timeoutMs)
+                ? Math.trunc(obj.timeoutMs)
+                : 5_000;
+            const effectiveTimeoutMs = Math.max(1, Math.min(opCtx.remainingMs, rawTimeoutMs));
+            const waitDeadline = Date.now() + effectiveTimeoutMs;
+
+            while (true) {
+              if (opCtx.signal.aborted) {
+                throw new Error("Desktop CUA script aborted during waitFor");
+              }
+              const found = await runFind(query, 1);
+              if (gone) {
+                if (found.matches.length === 0) {
+                  return { matched: true, snapshotId: found.snapshotId };
+                }
+              } else if (found.matches.length > 0) {
+                return {
+                  matched: true,
+                  snapshotId: found.snapshotId,
+                  node: found.matches[0],
+                };
+              }
+              const leftMs = waitDeadline - Date.now();
+              if (leftMs <= 0) {
+                throw new Error(
+                  `WAIT_FOR_TIMEOUT: Timed out after ${effectiveTimeoutMs}ms waiting for element ${gone ? "to disappear" : "to appear"}`,
+                );
+              }
+              await sleepAbortable(Math.min(pollMs, leftMs), opCtx.signal);
+            }
+          }
+
+          case "click":
+            return runClickAction("click", args[0], "click");
+
+          case "doubleClick":
+            return runClickAction("double_click", args[0], "doubleClick");
+
+          case "rightClick":
+            return runClickAction("right_click", args[0], "rightClick");
+
+          case "clickMatch": {
+            const obj = asObjectRecord(args[0], "clickMatch");
+            const query = parseSemanticQuery(obj, "clickMatch");
+            const rawIndex =
+              typeof obj.index === "number" && Number.isInteger(obj.index) ? obj.index : 0;
+            if (rawIndex < 0 || rawIndex >= 200) {
+              throw new Error("INVALID_ARGUMENT: win.clickMatch `index` must be between 0 and 199");
+            }
+            const rawButton = typeof obj.button === "string" ? obj.button.trim() : "left";
+            let action: "click" | "double_click" | "right_click";
+            if (rawButton === "" || rawButton === "left") {
+              action = "click";
+            } else if (rawButton === "double") {
+              action = "double_click";
+            } else if (rawButton === "right") {
+              action = "right_click";
+            } else {
+              throw new Error(
+                `INVALID_ARGUMENT: win.clickMatch \`button\` must be "left", "double", or "right" (got "${rawButton}")`,
+              );
+            }
+
+            const found = await runFind(query, Math.max(rawIndex + 1, 20));
+            const chosen = found.matches[rawIndex];
+            if (!chosen) {
+              throw new Error(
+                `ELEMENT_NOT_FOUND: win.clickMatch found ${found.matches.length} match(es), none at index ${rawIndex}`,
+              );
+            }
+            const actionParams = DesktopCuaActionParamsSchema.parse({
+              windowId: parsed.windowId,
+              action,
+              target: chosen.ref,
+              snapshotId: found.snapshotId,
+              focusPolicy:
+                (obj.focusPolicy as DesktopCuaFocusPolicy | undefined) ?? defaultFocusPolicy,
+            });
+            const res = await this.actionUnlocked(actionParams, { onHelperCall: countHelperCall });
+            if (res.focusChanged) focused = true;
+            return {
+              ...res,
+              snapshotId: found.snapshotId,
+              matched: chosen,
+            };
+          }
+
+          case "typeText":
+          case "setValue": {
+            const obj = asObjectRecord(args[0], op);
+            if (typeof obj.text !== "string") {
+              throw new Error(`INVALID_ARGUMENT: win.${op} requires string \`text\``);
+            }
+            if (obj.text.length >= 2) {
+              typedSecrets.add(obj.text);
+            }
+            const actionParams = DesktopCuaActionParamsSchema.parse({
+              windowId: parsed.windowId,
+              action: op === "typeText" ? "type_text" : "set_value",
+              ...(typeof obj.target === "string" && obj.target.trim().length > 0
+                ? { target: obj.target.trim() }
+                : {}),
+              ...(typeof obj.snapshotId === "string" && obj.snapshotId.trim().length > 0
+                ? { snapshotId: obj.snapshotId.trim() }
+                : {}),
+              text: obj.text,
+              focusPolicy:
+                (obj.focusPolicy as DesktopCuaFocusPolicy | undefined) ?? defaultFocusPolicy,
+            });
+            const res = await this.actionUnlocked(actionParams, { onHelperCall: countHelperCall });
+            if (res.focusChanged) focused = true;
+            return res;
+          }
+
+          case "pressKey": {
+            const obj = asObjectRecord(args[0], "pressKey");
+            if (
+              !Array.isArray(obj.keys) ||
+              obj.keys.length === 0 ||
+              obj.keys.length > 8 ||
+              obj.keys.some((k) => typeof k !== "string" || k.trim().length === 0)
+            ) {
+              throw new Error(
+                "INVALID_ARGUMENT: win.pressKey requires `keys` (array of 1..8 non-empty strings)",
+              );
+            }
+            const actionParams = DesktopCuaActionParamsSchema.parse({
+              windowId: parsed.windowId,
+              action: "press_key",
+              keys: obj.keys,
+              focusPolicy:
+                (obj.focusPolicy as DesktopCuaFocusPolicy | undefined) ?? defaultFocusPolicy,
+            });
+            const res = await this.actionUnlocked(actionParams, { onHelperCall: countHelperCall });
+            if (res.focusChanged) focused = true;
+            return res;
+          }
+
+          case "scroll": {
+            const obj = asObjectRecord(args[0], "scroll");
+            const actionParams = DesktopCuaActionParamsSchema.parse({
+              windowId: parsed.windowId,
+              action: "scroll",
+              ...(typeof obj.target === "string" && obj.target.trim().length > 0
+                ? { target: obj.target.trim() }
+                : {}),
+              ...(typeof obj.snapshotId === "string" && obj.snapshotId.trim().length > 0
+                ? { snapshotId: obj.snapshotId.trim() }
+                : {}),
+              ...(obj.point !== undefined ? { point: obj.point } : {}),
+              direction: obj.direction,
+              ...(obj.amount !== undefined ? { amount: obj.amount } : {}),
+              focusPolicy:
+                (obj.focusPolicy as DesktopCuaFocusPolicy | undefined) ?? defaultFocusPolicy,
+            });
+            const res = await this.actionUnlocked(actionParams, { onHelperCall: countHelperCall });
+            if (res.focusChanged) focused = true;
+            return res;
+          }
+
+          case "focus": {
+            const actionParams = DesktopCuaActionParamsSchema.parse({
+              windowId: parsed.windowId,
+              action: "focus",
+            });
+            const res = await this.actionUnlocked(actionParams, { onHelperCall: countHelperCall });
+            focused = true;
+            return res;
+          }
+        }
+      };
+
+      try {
+        const runResult = await runSandboxedDesktopCuaScript(
+          {
+            executeOp,
+            redactText,
+            isFatalSecurityError: (err) =>
+              err instanceof DesktopCuaError && FATAL_SCRIPT_SECURITY_CODES.has(err.code),
+          },
+          {
+            script: parsed.script,
+            maxOps: parsed.maxOps,
+            timeoutMs: parsed.timeoutMs,
+            signal: opts?.signal,
+          },
+        );
+
+        let finalSnapshot: DesktopCuaSnapshotResult | undefined;
+        let finalScreenshot: DesktopCuaScreenshotResult | undefined;
+
+        if (!opts?.signal?.aborted) {
+          if (parsed.finalObserve === "delta_snapshot") {
+            finalSnapshot = await takeSnapshotInScript({
+              maxDepth: defaultMaxDepth,
+              interactiveOnly: defaultInteractiveOnly,
+              delta: Boolean(lastSnapshotId),
+              ...(lastSnapshotId ? { baseSnapshotId: lastSnapshotId } : {}),
+            });
+          } else if (parsed.finalObserve === "snapshot") {
+            finalSnapshot = await takeSnapshotInScript({
+              maxDepth: defaultMaxDepth,
+              interactiveOnly: defaultInteractiveOnly,
+              delta: false,
+            });
+          } else if (parsed.finalObserve === "screenshot") {
+            const shotParams = DesktopCuaScreenshotParamsSchema.parse({
+              windowId: parsed.windowId,
+              annotated: false,
+              format: parsed.screenshotFormat ?? "jpeg",
+              quality: parsed.screenshotQuality ?? 82,
+              ...(parsed.screenshotMaxWidth !== undefined
+                ? { maxWidth: parsed.screenshotMaxWidth }
+                : {}),
+            });
+            finalScreenshot = await this.screenshotUnlocked(shotParams, targetWindow, {
+              onHelperCall: countHelperCall,
+              pinnedIdentity,
+            });
+            latestApp = finalScreenshot.app;
+          }
+        }
+
+        const safeWindowTitle = redactText(targetWindow.title);
+        return DesktopCuaScriptResultSchema.parse({
+          ok: true,
+          windowId: parsed.windowId,
+          app: latestApp,
+          ...(runResult.hasResult ? { result: runResult.result } : {}),
+          logs: runResult.logs,
+          stateSummary: {
+            windowId: parsed.windowId,
+            appId: latestApp.appId,
+            windowTitle: safeWindowTitle,
+            ...(focused !== undefined ? { focused } : {}),
+            opsExecuted: runResult.opsExecuted,
+            helperCalls,
+            durationMs: Math.max(0, Date.now() - startedAt),
+            ...(lastSnapshotId ? { lastSnapshotId } : {}),
+          },
+          ...(finalSnapshot ? { finalSnapshot } : {}),
+          ...(finalScreenshot ? { finalScreenshot } : {}),
+        });
+      } catch (err) {
+        throw scrubErrorWithSecretSet(err, typedSecrets);
       }
+    });
+  }
+
+  /**
+   * Returns a shallow copy of the bounded secret-free action trajectory recorded for a window.
+   */
+  public getWindowTrajectory(windowId: string, maxEntries?: number): DesktopCuaTrajectoryEntry[] {
+    return this.trajectoryStore.getTrajectory(windowId, maxEntries);
+  }
+
+  /**
+   * Compiles the recorded per-window Desktop CUA trajectory into a validated, secret-free,
+   * parameterized `DesktopCuaFlow` with ranked multi-candidate stable AX/UIA locators and zero `@uN` refs.
+   */
+  public async compileFlow(params: DesktopCuaFlowCompileInput): Promise<DesktopCuaFlow> {
+    this.assertEnabled();
+    const parsed = DesktopCuaFlowCompileParamsSchema.parse(params);
+    const targetWindow = await this.requireWindowForPolicy(parsed.windowId);
+    const preEval = evaluateDesktopCuaPolicy(this.policy, targetWindow.app, "read");
+    if (!preEval.allowed || preEval.policyDecision === "deny") {
+      throw new DesktopCuaError(
+        preEval.reason ?? "APP_NOT_ALLOWLISTED",
+        `Desktop CUA flow compile blocked for "${targetWindow.app.appId}"`,
+        { windowId: parsed.windowId, appId: targetWindow.app.appId },
+      );
+    }
+
+    const trajectory = this.trajectoryStore.getTrajectory(
+      parsed.windowId,
+      parsed.maxTrajectoryEntries,
+    );
+    return compileDesktopCuaFlow(parsed, {
+      appId: targetWindow.app.appId,
+      windowTitle: targetWindow.title,
+      platform: this.platform,
+      defaultFocusPolicy: this.policy.defaultFocusPolicy,
+      trajectory,
+    });
+  }
+
+  /**
+   * Executes a compiled `DesktopCuaFlow` directly inside one outer `withWindowLock(windowId)`
+   * with 0 LLM turns and 0 Worker spawns, enforcing strict app identity pinning, input scrubbing,
+   * deterministic assertions, and single-point `needs_heal` recovery (never downgrading hard security errors).
+   */
+  public async runFlow(
+    params: DesktopCuaFlowRunInput,
+    opts?: { signal?: AbortSignal },
+  ): Promise<DesktopCuaFlowRunResult> {
+    this.assertEnabled();
+    const parsed = DesktopCuaFlowRunParamsSchema.parse(params);
+
+    const targetWindow = await this.requireWindowForPolicy(parsed.windowId);
+    const preEval = evaluateDesktopCuaPolicy(this.policy, targetWindow.app, "write");
+    if (!preEval.allowed || preEval.policyDecision === "deny") {
+      throw new DesktopCuaError(
+        preEval.reason ?? "APP_NOT_ALLOWLISTED",
+        `Desktop CUA flow "${parsed.flow.slug}" blocked for "${targetWindow.app.appId}"`,
+        { windowId: parsed.windowId, appId: targetWindow.app.appId },
+      );
+    }
+
+    if (!matchesFlowAppIdentity(parsed.flow.appId, targetWindow.app)) {
+      throw new DesktopCuaError(
+        "APP_NOT_ALLOWLISTED",
+        `Desktop CUA flow "${parsed.flow.slug}" is bound to app "${parsed.flow.appId}" and cannot execute on window "${parsed.windowId}" belonging to "${targetWindow.app.appId}"`,
+        {
+          windowId: parsed.windowId,
+          expectedAppId: parsed.flow.appId,
+          actualAppId: targetWindow.app.appId,
+        },
+      );
+    }
+
+    const pinnedIdentity: PinnedProcessIdentity = {
+      windowId: parsed.windowId,
+      pid: targetWindow.app.pid,
+      ...(targetWindow.app.processStartTimeMs !== undefined
+        ? { processStartTimeMs: targetWindow.app.processStartTimeMs }
+        : {}),
+      normalizedAppId: normalizeDesktopCuaAppId(targetWindow.app.appId),
+    };
+
+    return this.withWindowLock(parsed.windowId, async () => {
+      let helperCalls = 0;
+      const countHelperCall = (): void => {
+        helperCalls += 1;
+      };
+
+      return executeDesktopCuaFlow(
+        parsed,
+        enrichAppIdentity(targetWindow.app),
+        targetWindow.title,
+        targetWindow.focused,
+        this.policy.defaultFocusPolicy,
+        {
+          takeSnapshot: (snapParams) =>
+            this.snapshotUnlocked(snapParams, targetWindow, {
+              onHelperCall: countHelperCall,
+              pinnedIdentity,
+            }),
+          takeScreenshot: (shotParams) =>
+            this.screenshotUnlocked(shotParams, targetWindow, {
+              onHelperCall: countHelperCall,
+              pinnedIdentity,
+            }),
+          executeAction: (actionParams) =>
+            this.actionUnlocked(actionParams, {
+              onHelperCall: countHelperCall,
+              recordTrajectory: false,
+            }),
+          getWindowTitle: async () => {
+            countHelperCall();
+            const raw = await this.callHelper("windows", { includeMinimized: true });
+            const parsedWin = DesktopCuaWindowsResultSchema.parse(raw);
+            const found = parsedWin.windows.find((w) => w.windowId === parsed.windowId);
+            if (!found) {
+              this.windowCache.delete(parsed.windowId);
+              throw new DesktopCuaError(
+                "WINDOW_NOT_FOUND",
+                `Window "${parsed.windowId}" disappeared during flow execution`,
+                { windowId: parsed.windowId },
+              );
+            }
+            const effectiveApp = mergeVerifiedSameProcessIdentity(targetWindow.app, found.app);
+            this.verifyPinnedProcessIdentity(pinnedIdentity, effectiveApp);
+            const safeTitle = redactBrowserText(found.title);
+            this.windowCache.set(found.windowId, {
+              windowId: found.windowId,
+              app: enrichAppIdentity(effectiveApp),
+              title: safeTitle,
+              focused: found.focused,
+              updatedAt: Date.now(),
+            });
+            return safeTitle;
+          },
+          getHelperCallCount: () => helperCalls,
+          redactText: (text, extraSecrets) => scrubStringWithSecretSet(text, extraSecrets),
+          scrubError: (err, extraSecrets) => scrubErrorWithSecretSet(err, extraSecrets),
+          extractErrorCode: (err) => (err instanceof DesktopCuaError ? err.code : null),
+          makePasswordBlockedError: (detail) =>
+            new DesktopCuaError("PASSWORD_FIELD_BLOCKED", detail, {
+              windowId: parsed.windowId,
+              appId: targetWindow.app.appId,
+            }),
+        },
+        opts,
+      );
     });
   }
 
@@ -2061,6 +3014,7 @@ export class DesktopCuaBridge {
     }
 
     this.windowCache.clear();
+    this.trajectoryStore.clearAll();
   }
 
   private assertEnabled(): void {

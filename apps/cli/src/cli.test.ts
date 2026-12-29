@@ -2983,6 +2983,284 @@ describe("@nous/cli", () => {
       ).rejects.toThrow(/Invalid computer snapshot options/);
       expect(requests).toHaveLength(0);
 
+      // 4b. `computer snapshot` with filter flags (--role, --name-contains, --max-nodes)
+      requests.length = 0;
+      await runCliAgainstStub([
+        "computer",
+        "snapshot",
+        "--window",
+        "win_101",
+        "--node",
+        "node-mac",
+        "--role",
+        "button",
+        "--name-contains",
+        "Save",
+        "--max-nodes",
+        "25",
+      ]);
+      expect(requests).toEqual([
+        {
+          method: "POST",
+          url: "/api/v1/nodes/node-mac/computer/snapshot",
+          body: {
+            windowId: "win_101",
+            maxDepth: 6,
+            interactiveOnly: true,
+            delta: false,
+            filter: { role: "button", nameContains: "Save", maxNodes: 25 },
+          },
+        },
+      ]);
+      await expect(
+        runCliAgainstStub(["computer", "snapshot", "--window", "win_101", "--max-nodes", "501"]),
+      ).rejects.toThrow(/--max-nodes/);
+
+      // 4c. `computer script` (inline --script, --script-file, options, and validation errors)
+      requests.length = 0;
+      await runCliAgainstStub([
+        "computer",
+        "script",
+        "--window",
+        "win_101",
+        "--node",
+        "node-mac",
+        "--script",
+        "await win.focus(); return 1;",
+        "--max-ops",
+        "20",
+        "--timeout-ms",
+        "12000",
+        "--focus-policy",
+        "allow_focus",
+        "--final-observe",
+        "screenshot",
+        "--screenshot-format",
+        "png",
+      ]);
+      expect(requests).toEqual([
+        {
+          method: "POST",
+          url: "/api/v1/nodes/node-mac/computer/script",
+          body: {
+            windowId: "win_101",
+            script: "await win.focus(); return 1;",
+            maxOps: 20,
+            timeoutMs: 12000,
+            focusPolicy: "allow_focus",
+            finalObserve: "screenshot",
+            screenshotFormat: "png",
+          },
+        },
+      ]);
+
+      const scriptFileDir = join(tmpdir(), `nous-cli-script-${Date.now()}`);
+      dirs.push(scriptFileDir);
+      mkdirSync(scriptFileDir, { recursive: true });
+      const scriptFilePath = join(scriptFileDir, "flow.js");
+      writeFileSync(scriptFilePath, "await win.clickMatch({ role: 'button' });", "utf8");
+      requests.length = 0;
+      await runCliAgainstStub([
+        "computer",
+        "script",
+        "--window",
+        "win_101",
+        "--script-file",
+        scriptFilePath,
+        "--final-observe",
+        "none",
+      ]);
+      expect(requests).toEqual([
+        { method: "GET", url: "/api/v1/nodes", body: undefined },
+        {
+          method: "POST",
+          url: "/api/v1/nodes/node-cua-auto/computer/script",
+          body: {
+            windowId: "win_101",
+            script: "await win.clickMatch({ role: 'button' });",
+            maxOps: 40,
+            timeoutMs: 25000,
+            finalObserve: "none",
+          },
+        },
+      ]);
+
+      requests.length = 0;
+      await expect(
+        runCliAgainstStub(["computer", "script", "--window", "win_101"]),
+      ).rejects.toThrow(/exactly one of --script/);
+      await expect(
+        runCliAgainstStub([
+          "computer",
+          "script",
+          "--window",
+          "win_101",
+          "--script",
+          "return 1;",
+          "--script-file",
+          scriptFilePath,
+        ]),
+      ).rejects.toThrow(/exactly one of --script/);
+
+      // 4d. `computer flow` (`list|get|save|delete|compile|run|heal`)
+      requests.length = 0;
+      await runCliAgainstStub(["computer", "flow", "list"]);
+      expect(requests).toEqual([{ method: "GET", url: "/api/v1/computer/flows", body: undefined }]);
+
+      requests.length = 0;
+      await runCliAgainstStub(["computer", "flow", "get", "quick-search"]);
+      expect(requests).toEqual([
+        { method: "GET", url: "/api/v1/computer/flows/quick-search", body: undefined },
+      ]);
+
+      const flowFilePath = join(scriptFileDir, "quick-search.json");
+      writeFileSync(
+        flowFilePath,
+        JSON.stringify({
+          slug: "quick-search",
+          title: "Quick Search",
+          appId: "com.example.app",
+          steps: [{ id: "s1", op: "focus" }],
+        }),
+        "utf8",
+      );
+      requests.length = 0;
+      await runCliAgainstStub([
+        "computer",
+        "flow",
+        "save",
+        "quick-search",
+        "--file",
+        flowFilePath,
+        "--expected-version",
+        "1",
+      ]);
+      expect(requests).toEqual([
+        {
+          method: "PUT",
+          url: "/api/v1/computer/flows/quick-search",
+          body: {
+            flow: {
+              slug: "quick-search",
+              title: "Quick Search",
+              appId: "com.example.app",
+              steps: [{ id: "s1", op: "focus" }],
+            },
+            expectedVersion: 1,
+          },
+        },
+      ]);
+
+      requests.length = 0;
+      await runCliAgainstStub([
+        "computer",
+        "flow",
+        "compile",
+        "--window",
+        "win_101",
+        "--slug",
+        "quick-search",
+        "--node",
+        "node-mac",
+        "--title",
+        "Quick Search",
+        "--save",
+      ]);
+      expect(requests).toEqual([
+        {
+          method: "POST",
+          url: "/api/v1/nodes/node-mac/computer/flows/compile",
+          body: {
+            windowId: "win_101",
+            slug: "quick-search",
+            title: "Quick Search",
+            maxTrajectoryEntries: 64,
+            save: true,
+          },
+        },
+      ]);
+
+      requests.length = 0;
+      await runCliAgainstStub([
+        "computer",
+        "flow",
+        "run",
+        "quick-search",
+        "--window",
+        "win_101",
+        "--node",
+        "node-mac",
+        "--input",
+        "query=hello",
+        "--final-observe",
+        "none",
+      ]);
+      expect(requests).toEqual([
+        {
+          method: "POST",
+          url: "/api/v1/nodes/node-mac/computer/flows/quick-search/run",
+          body: {
+            windowId: "win_101",
+            inputs: { query: "hello" },
+            finalObserve: "none",
+          },
+        },
+      ]);
+
+      requests.length = 0;
+      await runCliAgainstStub([
+        "computer",
+        "flow",
+        "heal",
+        "quick-search",
+        "--step-id",
+        "s1",
+        "--locators-json",
+        '[{"strategy":"role_name","role":"button","name":"Run"}]',
+        "--expected-version",
+        "1",
+        "--replay-remaining",
+        "--window",
+        "win_101",
+        "--node",
+        "node-mac",
+      ]);
+      expect(requests).toEqual([
+        {
+          method: "POST",
+          url: "/api/v1/nodes/node-mac/computer/flows/quick-search/heal",
+          body: {
+            slug: "quick-search",
+            stepId: "s1",
+            locators: [{ strategy: "role_name", role: "button", name: "Run" }],
+            expectedVersion: 1,
+            replayRemaining: true,
+            windowId: "win_101",
+            finalObserve: "delta_snapshot",
+          },
+        },
+      ]);
+
+      requests.length = 0;
+      await runCliAgainstStub(["computer", "flow", "delete", "quick-search"]);
+      expect(requests).toEqual([
+        { method: "DELETE", url: "/api/v1/computer/flows/quick-search", body: undefined },
+      ]);
+      requests.length = 0;
+      await expect(
+        runCliAgainstStub([
+          "computer",
+          "script",
+          "--window",
+          "win_101",
+          "--script",
+          "return 1;",
+          "--max-ops",
+          "100",
+        ]),
+      ).rejects.toThrow(/--max-ops/);
+      expect(requests).toEqual([]);
+
       // 5. `computer screenshot` (defaults, full flags, and Zod/bounds validation)
       requests.length = 0;
       await runCliAgainstStub([
@@ -3664,11 +3942,12 @@ describe("@nous/cli", () => {
       "computer.snapshot",
       "computer.screenshot",
       "computer.action",
+      "computer.script",
     ]) {
       expect(schemaJson.rpcMethods).toContain(rpc);
     }
 
-    // 2. `CLI_SKILLS_MANUAL` documents all 12 `nous_computer_*` MCP tools & all 6 CLI commands
+    // 2. `CLI_SKILLS_MANUAL` documents all 13 `nous_computer_*` MCP tools & all 7 CLI commands
     const expectedMcpTools = [
       "nous_computer_capabilities",
       "nous_computer_apps",
@@ -3682,6 +3961,8 @@ describe("@nous/cli", () => {
       "nous_computer_focus",
       "nous_computer_move_resize",
       "nous_computer_launch_app",
+      "nous_computer_script",
+      "nous_computer_flow",
     ];
     for (const tool of expectedMcpTools) {
       expect(CLI_SKILLS_MANUAL).toContain(tool);
@@ -3694,6 +3975,8 @@ describe("@nous/cli", () => {
       "nous computer snapshot",
       "nous computer screenshot",
       "nous computer action",
+      "nous computer script",
+      "nous computer flow",
       "ArtifactRef",
       "INSECURE_TRANSPORT_BLOCKED",
       "APP_DENYLISTED",
@@ -3736,6 +4019,8 @@ describe("@nous/cli", () => {
       "nous computer snapshot",
       "nous computer screenshot",
       "nous computer action",
+      "nous computer script",
+      "nous computer flow",
       "NousCuaHelper.app",
       "LSUIElement=true",
       "DESKTOP_SESSION_LOCKED",

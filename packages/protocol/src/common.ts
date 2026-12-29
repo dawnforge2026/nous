@@ -724,7 +724,7 @@ export function classifyToolCategory(toolName: string, rawInput?: unknown): Tool
   // 3. Native desktop computer-use (CUA) tools (check before generic MCP so hub computer tools map here)
   if (
     /(?:^|[:/__])(?:nous_computer_[a-z0-9_]+|desktop_cua_[a-z0-9_]+)$/i.test(singleLine) ||
-    /^computer\.(?:capabilities|apps|windows|preflight|snapshot|screenshot|action)$/i.test(
+    /^computer\.(?:capabilities|apps|windows|preflight|snapshot|screenshot|action|script|flow_run|flow_compile)$/i.test(
       singleLine,
     ) ||
     /^mcp__(?:[^_]|_(?!_))+__(?:.*nous_computer_.*|.*desktop_cua.*)$/i.test(singleLine) ||

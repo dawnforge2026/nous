@@ -86,6 +86,9 @@ import {
   DesktopCuaCapabilitiesParamsSchema,
   DesktopCuaPreflightParamsSchema,
   DesktopCuaScreenshotParamsSchema,
+  DesktopCuaFlowCompileParamsSchema,
+  DesktopCuaFlowRunParamsSchema,
+  DesktopCuaScriptParamsSchema,
   DesktopCuaSnapshotParamsSchema,
   DesktopCuaWindowsParamsSchema,
   GitDiscoverReposParamsSchema,
@@ -3592,6 +3595,69 @@ export class NodeAgent {
             }
           } catch (err) {
             const formatted = formatDesktopCuaRpcError(err, rawSensitiveText);
+            replyErr(formatted.message, formatted.code, formatted.data);
+          }
+          return;
+        }
+
+        case "computer.script": {
+          // NEVER log or echo raw params.script or typed inputs (AGENTS.md §4.5)
+          try {
+            const parsed = DesktopCuaScriptParamsSchema.parse(params);
+            const result = await this.desktopCua.script(parsed, {
+              signal: this.shutdownAbort.signal,
+            });
+            replyOk(result);
+          } catch (err) {
+            const formatted = formatDesktopCuaRpcError(err);
+            replyErr(formatted.message, formatted.code, formatted.data);
+          }
+          return;
+        }
+
+        case "computer.flow_run": {
+          // NEVER log or echo runtime flow inputs (AGENTS.md §4.5)
+          const rawInputs =
+            params &&
+            typeof params === "object" &&
+            (params as { inputs?: unknown }).inputs &&
+            typeof (params as { inputs?: unknown }).inputs === "object" &&
+            !Array.isArray((params as { inputs?: unknown }).inputs)
+              ? ((params as { inputs: Record<string, unknown> }).inputs)
+              : undefined;
+          const scrubFlowErr = (err: unknown): { code: number; message: string; data?: Record<string, unknown> } => {
+            const formatted = formatDesktopCuaRpcError(err);
+            if (!rawInputs) return formatted;
+            let msg = formatted.message;
+            for (const val of Object.values(rawInputs)) {
+              if (val === undefined || val === null) continue;
+              const str = String(val);
+              if (str.length >= 2 && msg.includes(str)) {
+                msg = msg.split(str).join("[REDACTED_INPUT]");
+              }
+            }
+            return { ...formatted, message: msg };
+          };
+          try {
+            const parsed = DesktopCuaFlowRunParamsSchema.parse(params);
+            const result = await this.desktopCua.runFlow(parsed, {
+              signal: this.shutdownAbort.signal,
+            });
+            replyOk(result);
+          } catch (err) {
+            const formatted = scrubFlowErr(err);
+            replyErr(formatted.message, formatted.code, formatted.data);
+          }
+          return;
+        }
+
+        case "computer.flow_compile": {
+          try {
+            const parsed = DesktopCuaFlowCompileParamsSchema.parse(params);
+            const result = await this.desktopCua.compileFlow(parsed);
+            replyOk(result);
+          } catch (err) {
+            const formatted = formatDesktopCuaRpcError(err);
             replyErr(formatted.message, formatted.code, formatted.data);
           }
           return;

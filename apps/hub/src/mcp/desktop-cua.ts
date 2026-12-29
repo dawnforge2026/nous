@@ -1,17 +1,27 @@
-import { redactSecrets } from "@nous/knowledge";
+import { KnowledgeGuardError, redactSecrets } from "@nous/knowledge";
 import {
+  DESKTOP_CUA_FLOW_SLUG_REGEX,
   DesktopCuaActionParamsSchema,
   DesktopCuaActionResultSchema,
   DesktopCuaAppsParamsSchema,
   DesktopCuaAppsResultSchema,
   DesktopCuaCapabilitiesParamsSchema,
   DesktopCuaCapabilitiesSchema,
+  DesktopCuaFinalObserveSchema,
+  DesktopCuaFlowCompileParamsSchema,
+  DesktopCuaFlowHealParamsSchema,
+  DesktopCuaFlowRunParamsSchema,
+  DesktopCuaFlowRunResultSchema,
+  DesktopCuaFlowSchema,
   DesktopCuaFocusPolicySchema,
   DesktopCuaPointSpaceSchema,
   DesktopCuaPreflightParamsSchema,
   DesktopCuaPreflightResultSchema,
   DesktopCuaScreenshotParamsSchema,
+  DesktopCuaScriptParamsSchema,
+  DesktopCuaScriptResultSchema,
   DesktopCuaScrollDirectionSchema,
+  DesktopCuaSnapshotFilterSchema,
   DesktopCuaSnapshotParamsSchema,
   DesktopCuaSnapshotResultSchema,
   DesktopCuaWindowsParamsSchema,
@@ -21,22 +31,29 @@ import {
   type DesktopCuaCapabilities,
   type DesktopCuaErrorCode,
   type DesktopCuaOperation,
+  type DesktopCuaPreflightResult,
   type DesktopCuaSnapshotResult,
   type DesktopCuaWindowsResult,
 } from "@nous/protocol";
 import type { HubContext } from "../context.js";
 import type { ControlledToolLevelDecision } from "../controlled-tools.js";
 import {
+  applyDesktopCuaFlowHealPatch,
   buildDesktopCuaApprovalSummary,
   DesktopCuaHubError,
   extractDesktopCuaErrorCode,
+  formatRedactedDesktopCuaScript,
   formatRedactedDesktopCuaText,
+  scrubFlowInputsFromErrorMessage,
   scrubRawTextFromErrorMessage,
+  summarizeDesktopCuaFlow,
 } from "../desktop-cua-helpers.js";
+import type { DesktopCuaRpcMethod } from "../ws/node-bridge.js";
 
 /**
- * Registers the 12 `computer` (Native Desktop CUA) MCP tools with shared
- * L0 zero-RPC ceiling, monotonic `resolveDesktopCuaLevel`, and per-app L2 scoping.
+ * Registers the 14 `computer` (Native Desktop CUA) MCP tools with shared
+ * L0 zero-RPC ceiling, short-TTL `allow_l1`-only preflight cache, monotonic
+ * `resolveDesktopCuaLevel`, and per-app L2 scoping.
  */
 export function registerDesktopCuaMcpTools(ctx: HubContext): void {
   const resolveComputerNodeId = (args: Record<string, unknown>, sessionId: string): string => {
@@ -48,6 +65,22 @@ export function registerDesktopCuaMcpTools(ctx: HubContext): void {
       throw new Error("NODE_REQUIRED: Unable to determine target nodeId for computer tool");
     }
     return targetNodeId;
+  };
+
+  const callDesktopCuaRpcChecked = async <T = unknown>(
+    nodeId: string,
+    method: DesktopCuaRpcMethod,
+    params: unknown,
+    opts?: { timeoutMs?: number; windowId?: string },
+  ): Promise<T> => {
+    try {
+      return await ctx.nodeBridge.callDesktopCuaRpc<T>(nodeId, method, params, {
+        ...(opts?.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
+      });
+    } catch (err) {
+      ctx.desktopCuaPreflightCache.invalidateOnError(err, nodeId, opts?.windowId);
+      throw err;
+    }
   };
 
   const desktopCuaPointInputSchema = {
@@ -85,24 +118,60 @@ export function registerDesktopCuaMcpTools(ctx: HubContext): void {
       throw new Error("INVALID_ARGUMENT: `windowId` must be a non-empty string");
     }
     const targetNodeId = resolveComputerNodeId(args, toolCtx.sessionId);
-    const preflightParams = DesktopCuaPreflightParamsSchema.parse(
-      targetKind === "app"
-        ? { appId, operation }
-        : {
+    const connectionGen = ctx.nodeBridge.getNodeConnectionGeneration?.(targetNodeId);
+
+    // Strictly fail-closed `allow_l1`-only window preflight cache (NEVER caches `launch_app`,
+    // `require_l2`, `deny`, or sensitive app categories; auto-invalidates on reconnect/TTL/error).
+    let preflight: DesktopCuaPreflightResult | undefined;
+    if (targetKind === "window" && connectionGen !== undefined) {
+      const cached = ctx.desktopCuaPreflightCache.get(
+        targetNodeId,
+        connectionGen,
+        windowId,
+        operation,
+      );
+      if (cached) {
+        ctx.nodeBridge.assertDesktopCuaTransportAllowed(targetNodeId);
+        preflight = cached;
+      }
+    }
+
+    if (!preflight) {
+      const preflightParams = DesktopCuaPreflightParamsSchema.parse(
+        targetKind === "app"
+          ? { appId, operation }
+          : {
+              windowId,
+              ...(appId ? { appId } : {}),
+              operation,
+            },
+      );
+      const rawPreflight = await callDesktopCuaRpcChecked<unknown>(
+        targetNodeId,
+        "computer.preflight",
+        preflightParams,
+        { timeoutMs: 20_000, ...(windowId ? { windowId } : {}) },
+      );
+      preflight = DesktopCuaPreflightResultSchema.parse(rawPreflight);
+
+      if (targetKind === "window" && connectionGen !== undefined) {
+        const currentGen = ctx.nodeBridge.getNodeConnectionGeneration?.(targetNodeId);
+        if (currentGen === connectionGen) {
+          ctx.desktopCuaPreflightCache.set(
+            targetNodeId,
+            connectionGen,
             windowId,
-            ...(appId ? { appId } : {}),
             operation,
-          },
-    );
-    const rawPreflight = await ctx.nodeBridge.callDesktopCuaRpc<unknown>(
-      targetNodeId,
-      "computer.preflight",
-      preflightParams,
-      { timeoutMs: 20_000 },
-    );
-    const preflight = DesktopCuaPreflightResultSchema.parse(rawPreflight);
+            preflight,
+          );
+        }
+      }
+    }
 
     if (preflight.policyDecision === "deny" || !preflight.allowed) {
+      if (windowId) {
+        ctx.desktopCuaPreflightCache.invalidateWindow(targetNodeId, windowId);
+      }
       const reason: DesktopCuaErrorCode = preflight.reason ?? "APP_NOT_ALLOWLISTED";
       const targetLabel = preflight.app?.appId ?? (targetKind === "app" ? appId! : windowId);
       throw new DesktopCuaHubError(reason, `Desktop CUA ${operation} blocked for "${targetLabel}"`, {
@@ -283,12 +352,22 @@ export function registerDesktopCuaMcpTools(ctx: HubContext): void {
           interactiveOnly: { type: "boolean" },
           delta: { type: "boolean" },
           baseSnapshotId: { type: "string" },
+          filter: {
+            type: "object",
+            properties: {
+              role: { type: "string" },
+              nameContains: { type: "string" },
+              maxNodes: { type: "integer", minimum: 1, maximum: 500 },
+            },
+          },
         },
         required: ["windowId"],
       },
     },
     async (args, toolCtx) => {
       const targetNodeId = resolveComputerNodeId(args, toolCtx.sessionId);
+      const filter =
+        args.filter !== undefined ? DesktopCuaSnapshotFilterSchema.parse(args.filter) : undefined;
       const params = DesktopCuaSnapshotParamsSchema.parse({
         windowId: args.windowId,
         ...(args.maxDepth !== undefined ? { maxDepth: args.maxDepth } : {}),
@@ -297,12 +376,13 @@ export function registerDesktopCuaMcpTools(ctx: HubContext): void {
         ...(typeof args.baseSnapshotId === "string" && args.baseSnapshotId.trim().length > 0
           ? { baseSnapshotId: args.baseSnapshotId.trim() }
           : {}),
+        ...(filter ? { filter } : {}),
       });
-      const raw = await ctx.nodeBridge.callDesktopCuaRpc<DesktopCuaSnapshotResult>(
+      const raw = await callDesktopCuaRpcChecked<DesktopCuaSnapshotResult>(
         targetNodeId,
         "computer.snapshot",
         params,
-        { timeoutMs: 30_000 },
+        { timeoutMs: 30_000, windowId: params.windowId },
       );
       const parsed = DesktopCuaSnapshotResultSchema.parse(raw);
       return { nodeId: targetNodeId, ...parsed };
@@ -353,11 +433,11 @@ export function registerDesktopCuaMcpTools(ctx: HubContext): void {
         ...(args.quality !== undefined ? { quality: args.quality } : {}),
         ...(args.maxWidth !== undefined ? { maxWidth: args.maxWidth } : {}),
       });
-      const raw = await ctx.nodeBridge.callDesktopCuaRpc<unknown>(
+      const raw = await callDesktopCuaRpcChecked<unknown>(
         targetNodeId,
         "computer.screenshot",
         params,
-        { timeoutMs: 30_000 },
+        { timeoutMs: 30_000, windowId: params.windowId },
       );
       return ctx.services.browser.materializeDesktopCuaScreenshot(raw, {
         nodeId: targetNodeId,
@@ -437,11 +517,11 @@ export function registerDesktopCuaMcpTools(ctx: HubContext): void {
         ...(args.point !== undefined ? { point: args.point } : {}),
         ...(args.focusPolicy !== undefined ? { focusPolicy: args.focusPolicy } : {}),
       });
-      const raw = await ctx.nodeBridge.callDesktopCuaRpc<DesktopCuaActionResult>(
+      const raw = await callDesktopCuaRpcChecked<DesktopCuaActionResult>(
         targetNodeId,
         "computer.action",
         params,
-        { timeoutMs: 30_000 },
+        { timeoutMs: 30_000, windowId: params.windowId },
       );
       const parsed = DesktopCuaActionResultSchema.parse(raw);
       return { nodeId: targetNodeId, ...parsed };
@@ -642,11 +722,11 @@ export function registerDesktopCuaMcpTools(ctx: HubContext): void {
         keys: args.keys,
         ...(args.focusPolicy !== undefined ? { focusPolicy: args.focusPolicy } : {}),
       });
-      const raw = await ctx.nodeBridge.callDesktopCuaRpc<DesktopCuaActionResult>(
+      const raw = await callDesktopCuaRpcChecked<DesktopCuaActionResult>(
         targetNodeId,
         "computer.action",
         params,
-        { timeoutMs: 30_000 },
+        { timeoutMs: 30_000, windowId: params.windowId },
       );
       const parsed = DesktopCuaActionResultSchema.parse(raw);
       return { nodeId: targetNodeId, ...parsed };
@@ -727,11 +807,11 @@ export function registerDesktopCuaMcpTools(ctx: HubContext): void {
         ...(args.amount !== undefined ? { amount: args.amount } : {}),
         ...(args.focusPolicy !== undefined ? { focusPolicy: args.focusPolicy } : {}),
       });
-      const raw = await ctx.nodeBridge.callDesktopCuaRpc<DesktopCuaActionResult>(
+      const raw = await callDesktopCuaRpcChecked<DesktopCuaActionResult>(
         targetNodeId,
         "computer.action",
         params,
-        { timeoutMs: 30_000 },
+        { timeoutMs: 30_000, windowId: params.windowId },
       );
       const parsed = DesktopCuaActionResultSchema.parse(raw);
       return { nodeId: targetNodeId, ...parsed };
@@ -780,11 +860,11 @@ export function registerDesktopCuaMcpTools(ctx: HubContext): void {
         windowId: args.windowId,
         action: "focus",
       });
-      const raw = await ctx.nodeBridge.callDesktopCuaRpc<DesktopCuaActionResult>(
+      const raw = await callDesktopCuaRpcChecked<DesktopCuaActionResult>(
         targetNodeId,
         "computer.action",
         params,
-        { timeoutMs: 20_000 },
+        { timeoutMs: 20_000, windowId: params.windowId },
       );
       const parsed = DesktopCuaActionResultSchema.parse(raw);
       return { nodeId: targetNodeId, ...parsed };
@@ -840,11 +920,11 @@ export function registerDesktopCuaMcpTools(ctx: HubContext): void {
         action: "move_resize",
         bounds: args.bounds,
       });
-      const raw = await ctx.nodeBridge.callDesktopCuaRpc<DesktopCuaActionResult>(
+      const raw = await callDesktopCuaRpcChecked<DesktopCuaActionResult>(
         targetNodeId,
         "computer.action",
         params,
-        { timeoutMs: 20_000 },
+        { timeoutMs: 20_000, windowId: params.windowId },
       );
       const parsed = DesktopCuaActionResultSchema.parse(raw);
       return { nodeId: targetNodeId, ...parsed };
@@ -902,11 +982,11 @@ export function registerDesktopCuaMcpTools(ctx: HubContext): void {
         action: "launch_app",
         appId,
       });
-      const raw = await ctx.nodeBridge.callDesktopCuaRpc<DesktopCuaActionResult>(
+      const raw = await callDesktopCuaRpcChecked<DesktopCuaActionResult>(
         targetNodeId,
         "computer.action",
         params,
-        { timeoutMs: 30_000 },
+        { timeoutMs: 30_000, windowId: params.windowId },
       );
       const parsed = DesktopCuaActionResultSchema.parse(raw);
       return { nodeId: targetNodeId, ...parsed };
@@ -925,6 +1005,601 @@ export function registerDesktopCuaMcpTools(ctx: HubContext): void {
           targetKind: "app",
           detail: "launch_app",
         }),
+    },
+  );
+
+  // 13. L1 / per-app L2: Sandboxed single-window Code-Mode Desktop CUA script runner
+  ctx.tools.registerTool(
+    {
+      name: "nous_computer_script",
+      description:
+        "Execute a multi-step single-window Native Desktop CUA JavaScript async script inside an isolated Worker+VM sandbox with frozen `win.*` helpers (`snapshot`, `find`, `exists`, `waitFor`, `click`, `doubleClick`, `rightClick`, `clickMatch`, `typeText`, `setValue`, `pressKey`, `scroll`, `focus`, `sleep`) and compact `stateSummary` + `finalObserve` (`delta_snapshot`|`snapshot`|`screenshot`|`none`). Raw script text and typed inputs are redacted from summaries, logs, and SQLite; screenshots are materialized as 15m TTL ArtifactRefs (zero raw base64).",
+      level: "L1",
+      group: "computer",
+      inputSchema: {
+        type: "object",
+        properties: {
+          nodeId: {
+            type: "string",
+            description: "Optional target Node ID (defaults to current session's Node)",
+          },
+          windowId: {
+            type: "string",
+            description: "Target single windowId from nous_computer_windows",
+          },
+          script: {
+            type: "string",
+            minLength: 1,
+            maxLength: 16_384,
+            description:
+              "JavaScript async function body receiving frozen `win` and `log` (redacted from summaries/logs)",
+          },
+          maxOps: { type: "integer", minimum: 1, maximum: 80 },
+          timeoutMs: { type: "integer", minimum: 1_000, maximum: 60_000 },
+          focusPolicy: { type: "string", enum: [...DesktopCuaFocusPolicySchema.options] },
+          finalObserve: { type: "string", enum: [...DesktopCuaFinalObserveSchema.unwrap().options] },
+          screenshotFormat: { type: "string", enum: ["jpeg", "png"] },
+          screenshotQuality: { type: "integer", minimum: 30, maximum: 95 },
+          screenshotMaxWidth: { type: "integer", minimum: 320, maximum: 1920 },
+          snapshotMaxDepth: { type: "integer", minimum: 1, maximum: 16 },
+          snapshotInteractiveOnly: { type: "boolean" },
+        },
+        required: ["windowId", "script"],
+      },
+    },
+    async (args, toolCtx) => {
+      const targetNodeId = resolveComputerNodeId(args, toolCtx.sessionId);
+      if (typeof args.script !== "string" || args.script.trim().length === 0) {
+        throw new Error("INVALID_ARGUMENT: `script` must be a non-empty string");
+      }
+      const params = DesktopCuaScriptParamsSchema.parse({
+        windowId: args.windowId,
+        script: args.script,
+        ...(args.maxOps !== undefined ? { maxOps: args.maxOps } : {}),
+        ...(args.timeoutMs !== undefined ? { timeoutMs: args.timeoutMs } : {}),
+        ...(args.focusPolicy !== undefined ? { focusPolicy: args.focusPolicy } : {}),
+        ...(args.finalObserve !== undefined ? { finalObserve: args.finalObserve } : {}),
+        ...(args.screenshotFormat !== undefined ? { screenshotFormat: args.screenshotFormat } : {}),
+        ...(args.screenshotQuality !== undefined
+          ? { screenshotQuality: args.screenshotQuality }
+          : {}),
+        ...(args.screenshotMaxWidth !== undefined
+          ? { screenshotMaxWidth: args.screenshotMaxWidth }
+          : {}),
+        ...(args.snapshotMaxDepth !== undefined ? { snapshotMaxDepth: args.snapshotMaxDepth } : {}),
+        ...(args.snapshotInteractiveOnly !== undefined
+          ? { snapshotInteractiveOnly: args.snapshotInteractiveOnly }
+          : {}),
+      });
+      const rpcTimeoutMs = Math.min(Math.max((params.timeoutMs ?? 25_000) + 10_000, 35_000), 75_000);
+      const raw = await callDesktopCuaRpcChecked<unknown>(
+        targetNodeId,
+        "computer.script",
+        params,
+        { timeoutMs: rpcTimeoutMs, windowId: params.windowId },
+      );
+      const parsed = DesktopCuaScriptResultSchema.parse(raw);
+      if (parsed.finalScreenshot) {
+        const materializedScreenshot = ctx.services.browser.materializeDesktopCuaScreenshot(
+          parsed.finalScreenshot,
+          {
+            nodeId: targetNodeId,
+            sessionId: toolCtx.sessionId,
+          },
+        );
+        const { finalScreenshot: _rawShot, ...rest } = parsed;
+        return {
+          nodeId: targetNodeId,
+          ...rest,
+          finalScreenshot: materializedScreenshot,
+        };
+      }
+      return { nodeId: targetNodeId, ...parsed };
+    },
+    (args) => {
+      const scriptLen = typeof args.script === "string" ? args.script.length : 0;
+      const redactedScript = formatRedactedDesktopCuaScript(scriptLen);
+      const finalObserve =
+        typeof args.finalObserve === "string" && args.finalObserve.trim().length > 0
+          ? args.finalObserve.trim()
+          : "delta_snapshot";
+      return {
+        summary: `Desktop CUA script on window "${String(args.windowId ?? "")}": ${redactedScript}`,
+        commandPreview: `nous_computer_script(windowId=${String(args.windowId ?? "")}, script=${redactedScript}, finalObserve=${finalObserve})`,
+        matchedSnippet: redactedScript,
+      };
+    },
+    {
+      resolveLevel: (args, toolCtx) => {
+        const scriptLen = typeof args.script === "string" ? args.script.length : 0;
+        return resolveDesktopCuaLevel(args, toolCtx, "write", {
+          detail: `script ${formatRedactedDesktopCuaScript(scriptLen)}`,
+          validateArgs: () => {
+            if (typeof args.script !== "string" || args.script.trim().length === 0) {
+              throw new Error("INVALID_ARGUMENT: `script` must be a non-empty string");
+            }
+            if (args.script.length > 16_384) {
+              throw new Error("INVALID_ARGUMENT: `script` must not exceed 16384 characters");
+            }
+          },
+        });
+      },
+    },
+  );
+
+  // 14. L1 / per-app L2: 0-LLM Compiled Desktop Flows (`list|get|save|delete|compile|run|heal`)
+  ctx.tools.registerTool(
+    {
+      name: "nous_computer_flow",
+      description:
+        "Manage, compile, execute (0-LLM, 0-Worker, 1-RPC), and single-point self-heal parameterized Native Desktop CUA flows stored in private Knowledge Git (`desktop-flows/<slug>.json`). Supports actions: `list`, `get`, `save`, `delete`, `compile`, `run`, `heal`. Enforces strict OS app-identity pinning, secret guards, input redaction, deterministic assertions, and 15m TTL `ArtifactRef` screenshots.",
+      level: "L1",
+      group: "computer",
+      inputSchema: {
+        type: "object",
+        properties: {
+          action: {
+            type: "string",
+            enum: ["list", "get", "save", "delete", "compile", "run", "heal"],
+            description: "Desktop flow operation to perform",
+          },
+          nodeId: {
+            type: "string",
+            description: "Optional target Node ID for compile/run/heal+replay (defaults to caller session's Node)",
+          },
+          windowId: {
+            type: "string",
+            description: "Target desktop windowId (required for compile, run, and heal with replayRemaining=true)",
+          },
+          slug: {
+            type: "string",
+            description: "Flow slug matching ^[a-z0-9][a-z0-9_-]{0,63}$",
+          },
+          flow: {
+            type: "object",
+            description: "Full DesktopCuaFlow JSON object for `save`",
+          },
+          save: {
+            type: "boolean",
+            description: "For `compile`: persist compiled flow immediately into KnowledgeRepo (default false)",
+          },
+          title: { type: "string", description: "Optional flow title for `compile`" },
+          description: { type: "string", description: "Optional flow description for `compile`" },
+          inputs: {
+            type: "object",
+            description: "Runtime input key/value map for `run` or `heal` (values are redacted in summaries and logs)",
+          },
+          inputFields: {
+            type: "array",
+            description: "Optional declared DesktopCuaFlowInputField[] for `compile`",
+          },
+          assertions: {
+            type: "array",
+            description: "Optional DesktopCuaFlowAssertion[] for `compile`",
+          },
+          maxTrajectoryEntries: {
+            type: "integer",
+            minimum: 1,
+            maximum: 64,
+            description: "For `compile`: maximum recent recorded actions to include (1..64)",
+          },
+          startStepIndex: {
+            type: "integer",
+            minimum: 0,
+            description: "For `run`: 0-based step index to resume from",
+          },
+          timeoutMs: {
+            type: "integer",
+            minimum: 1_000,
+            maximum: 60_000,
+            description: "For `run`: hard wall-clock flow timeout in ms (1000..60000)",
+          },
+          focusPolicy: { type: "string", enum: [...DesktopCuaFocusPolicySchema.options] },
+          finalObserve: { type: "string", enum: [...DesktopCuaFinalObserveSchema.unwrap().options] },
+          screenshotFormat: { type: "string", enum: ["jpeg", "png"] },
+          screenshotQuality: { type: "integer", minimum: 30, maximum: 95 },
+          screenshotMaxWidth: { type: "integer", minimum: 320, maximum: 1920 },
+          snapshotMaxDepth: { type: "integer", minimum: 1, maximum: 16 },
+          snapshotInteractiveOnly: { type: "boolean" },
+          stepId: { type: "string", description: "For `heal`: target step id to patch" },
+          stepIndex: { type: "integer", minimum: 0, description: "For `heal`: 0-based step index to patch" },
+          locators: {
+            type: "array",
+            description: "For `heal`: replacement ranked stable DesktopCuaFlowLocator[] (1..6 items, zero @uN refs)",
+          },
+          expectedVersion: {
+            type: "integer",
+            minimum: 1,
+            description: "Optional optimistic concurrency version check for `save` or `heal`",
+          },
+          replayRemaining: {
+            type: "boolean",
+            description: "For `heal`: immediately resume remaining steps from healed step on `windowId`",
+          },
+        },
+        required: ["action"],
+      },
+    },
+    async (args, toolCtx) => {
+      const action = typeof args.action === "string" ? args.action.trim() : "";
+
+      const materializeRunResult = (
+        rawResult: unknown,
+        nodeId: string,
+      ) => {
+        const parsed = DesktopCuaFlowRunResultSchema.parse(rawResult);
+        if (parsed.finalScreenshot) {
+          const materializedScreenshot = ctx.services.browser.materializeDesktopCuaScreenshot(
+            parsed.finalScreenshot,
+            {
+              nodeId,
+              sessionId: toolCtx.sessionId,
+            },
+          );
+          const { finalScreenshot: _rawShot, ...rest } = parsed;
+          return {
+            nodeId,
+            ...rest,
+            finalScreenshot: materializedScreenshot,
+          };
+        }
+        return { nodeId, ...parsed };
+      };
+
+      switch (action) {
+        case "list": {
+          const flows = ctx.knowledge.listDesktopFlows();
+          return {
+            flows: flows.map(summarizeDesktopCuaFlow),
+          };
+        }
+
+        case "get": {
+          const slug = typeof args.slug === "string" ? args.slug.trim() : "";
+          if (!slug) {
+            throw new Error("INVALID_ARGUMENT: `slug` is required for action \"get\"");
+          }
+          const flow = ctx.knowledge.getDesktopFlow(slug);
+          if (!flow) {
+            throw new KnowledgeGuardError(
+              "DESKTOP_FLOW_NOT_FOUND",
+              `Desktop flow "${slug}" not found.`,
+            );
+          }
+          return { flow };
+        }
+
+        case "save": {
+          if (!args.flow || typeof args.flow !== "object" || Array.isArray(args.flow)) {
+            throw new Error("INVALID_ARGUMENT: `flow` object is required for action \"save\"");
+          }
+          const candidate = {
+            ...(args.flow as Record<string, unknown>),
+            ...(typeof args.slug === "string" && args.slug.trim().length > 0
+              ? { slug: args.slug.trim() }
+              : {}),
+          };
+          const validated = DesktopCuaFlowSchema.parse(candidate);
+          const expectedVersion =
+            typeof args.expectedVersion === "number" && Number.isInteger(args.expectedVersion)
+              ? args.expectedVersion
+              : undefined;
+          const saved = await ctx.knowledge.saveDesktopFlow(validated, {
+            ...(expectedVersion !== undefined ? { expectedVersion } : {}),
+          });
+          return saved;
+        }
+
+        case "delete": {
+          const slug = typeof args.slug === "string" ? args.slug.trim() : "";
+          if (!slug) {
+            throw new Error("INVALID_ARGUMENT: `slug` is required for action \"delete\"");
+          }
+          return await ctx.knowledge.deleteDesktopFlow(slug);
+        }
+
+        case "compile": {
+          const targetNodeId = resolveComputerNodeId(args, toolCtx.sessionId);
+          const compileParams = DesktopCuaFlowCompileParamsSchema.parse({
+            windowId: args.windowId,
+            slug: args.slug,
+            ...(args.title !== undefined ? { title: args.title } : {}),
+            ...(args.description !== undefined ? { description: args.description } : {}),
+            ...(Array.isArray(args.inputFields)
+              ? { inputs: args.inputFields }
+              : Array.isArray(args.inputs)
+                ? { inputs: args.inputs }
+                : {}),
+            ...(args.maxTrajectoryEntries !== undefined
+              ? { maxTrajectoryEntries: args.maxTrajectoryEntries }
+              : {}),
+            ...(args.assertions !== undefined ? { assertions: args.assertions } : {}),
+          });
+          const rawCompiled = await callDesktopCuaRpcChecked<unknown>(
+            targetNodeId,
+            "computer.flow_compile",
+            compileParams,
+            { timeoutMs: 25_000, windowId: compileParams.windowId },
+          );
+          const compiled = DesktopCuaFlowSchema.parse(rawCompiled);
+          if (args.save === true) {
+            const saved = await ctx.knowledge.saveDesktopFlow(compiled);
+            return {
+              nodeId: targetNodeId,
+              flow: saved.flow,
+              saved: true,
+              path: saved.path,
+              commitOid: saved.commitOid,
+            };
+          }
+          return {
+            nodeId: targetNodeId,
+            flow: compiled,
+            saved: false,
+          };
+        }
+
+        case "run": {
+          const targetNodeId = resolveComputerNodeId(args, toolCtx.sessionId);
+          const slug = typeof args.slug === "string" ? args.slug.trim() : "";
+          if (!slug) {
+            throw new Error("INVALID_ARGUMENT: `slug` is required for action \"run\"");
+          }
+          const storedFlow = ctx.knowledge.getDesktopFlow(slug);
+          if (!storedFlow) {
+            throw new KnowledgeGuardError(
+              "DESKTOP_FLOW_NOT_FOUND",
+              `Desktop flow "${slug}" not found.`,
+            );
+          }
+          const rawInputs =
+            args.inputs && typeof args.inputs === "object" && !Array.isArray(args.inputs)
+              ? (args.inputs as Record<string, unknown>)
+              : undefined;
+          const runParams = DesktopCuaFlowRunParamsSchema.parse({
+            windowId: args.windowId,
+            flow: storedFlow,
+            ...(rawInputs ? { inputs: rawInputs } : {}),
+            ...(args.startStepIndex !== undefined ? { startStepIndex: args.startStepIndex } : {}),
+            ...(args.timeoutMs !== undefined ? { timeoutMs: args.timeoutMs } : {}),
+            ...(args.focusPolicy !== undefined ? { focusPolicy: args.focusPolicy } : {}),
+            ...(args.finalObserve !== undefined ? { finalObserve: args.finalObserve } : {}),
+            ...(args.screenshotFormat !== undefined ? { screenshotFormat: args.screenshotFormat } : {}),
+            ...(args.screenshotQuality !== undefined ? { screenshotQuality: args.screenshotQuality } : {}),
+            ...(args.screenshotMaxWidth !== undefined
+              ? { screenshotMaxWidth: args.screenshotMaxWidth }
+              : {}),
+            ...(args.snapshotMaxDepth !== undefined ? { snapshotMaxDepth: args.snapshotMaxDepth } : {}),
+            ...(args.snapshotInteractiveOnly !== undefined
+              ? { snapshotInteractiveOnly: args.snapshotInteractiveOnly }
+              : {}),
+          });
+          const rpcTimeoutMs = Math.min(
+            Math.max((runParams.timeoutMs ?? 45_000) + 10_000, 35_000),
+            75_000,
+          );
+          try {
+            const raw = await callDesktopCuaRpcChecked<unknown>(
+              targetNodeId,
+              "computer.flow_run",
+              runParams,
+              { timeoutMs: rpcTimeoutMs, windowId: runParams.windowId },
+            );
+            return materializeRunResult(raw, targetNodeId);
+          } catch (err) {
+            const rawMsg = err instanceof Error ? err.message : String(err);
+            const safeMsg = scrubFlowInputsFromErrorMessage(rawMsg, rawInputs);
+            if (safeMsg !== rawMsg) {
+              const cuaCode = extractDesktopCuaErrorCode(err);
+              if (cuaCode) {
+                throw new DesktopCuaHubError(cuaCode, safeMsg);
+              }
+              throw new Error(safeMsg);
+            }
+            throw err;
+          }
+        }
+
+        case "heal": {
+          const healParams = DesktopCuaFlowHealParamsSchema.parse({
+            slug: args.slug,
+            ...(args.stepId !== undefined ? { stepId: args.stepId } : {}),
+            ...(args.stepIndex !== undefined ? { stepIndex: args.stepIndex } : {}),
+            locators: args.locators,
+            ...(args.expectedVersion !== undefined ? { expectedVersion: args.expectedVersion } : {}),
+            ...(args.replayRemaining !== undefined ? { replayRemaining: args.replayRemaining } : {}),
+            ...(args.windowId !== undefined ? { windowId: args.windowId } : {}),
+            ...(args.inputs !== undefined ? { inputs: args.inputs } : {}),
+            ...(args.focusPolicy !== undefined ? { focusPolicy: args.focusPolicy } : {}),
+            ...(args.finalObserve !== undefined ? { finalObserve: args.finalObserve } : {}),
+          });
+          if (healParams.replayRemaining && !healParams.windowId) {
+            throw new Error(
+              "INVALID_ARGUMENT: `windowId` is required when `replayRemaining` is true",
+            );
+          }
+
+          const existing = ctx.knowledge.getDesktopFlow(healParams.slug);
+          if (!existing) {
+            throw new KnowledgeGuardError(
+              "DESKTOP_FLOW_NOT_FOUND",
+              `Desktop flow "${healParams.slug}" not found.`,
+            );
+          }
+          if (
+            healParams.expectedVersion !== undefined &&
+            existing.version !== healParams.expectedVersion
+          ) {
+            throw new KnowledgeGuardError(
+              "DESKTOP_FLOW_VERSION_CONFLICT",
+              `Desktop flow "${healParams.slug}" version conflict: expected v${healParams.expectedVersion}, found v${existing.version}.`,
+            );
+          }
+
+          const { updatedFlow, healedStepIndex, healedStepId } = applyDesktopCuaFlowHealPatch(
+            existing,
+            {
+              stepId: healParams.stepId,
+              stepIndex: healParams.stepIndex,
+              locators: healParams.locators,
+            },
+          );
+
+          const saved = await ctx.knowledge.saveDesktopFlow(updatedFlow, {
+            expectedVersion: existing.version,
+            commitMessage: `knowledge(desktop-flow): heal ${existing.slug} step ${healedStepId} (v${existing.version} -> v${updatedFlow.version})`,
+          });
+
+          if (!healParams.replayRemaining) {
+            return {
+              flow: saved.flow,
+              healedStepIndex,
+              healedStepId,
+              path: saved.path,
+              commitOid: saved.commitOid,
+              replayed: false,
+            };
+          }
+
+          const targetNodeId = resolveComputerNodeId(args, toolCtx.sessionId);
+          const rawInputs = healParams.inputs as Record<string, unknown> | undefined;
+          const runParams = DesktopCuaFlowRunParamsSchema.parse({
+            windowId: healParams.windowId!,
+            flow: saved.flow,
+            startStepIndex: healedStepIndex,
+            ...(rawInputs ? { inputs: rawInputs } : {}),
+            ...(healParams.focusPolicy !== undefined ? { focusPolicy: healParams.focusPolicy } : {}),
+            ...(healParams.finalObserve !== undefined
+              ? { finalObserve: healParams.finalObserve }
+              : {}),
+            ...(args.timeoutMs !== undefined ? { timeoutMs: args.timeoutMs } : {}),
+            ...(args.screenshotFormat !== undefined ? { screenshotFormat: args.screenshotFormat } : {}),
+            ...(args.screenshotQuality !== undefined ? { screenshotQuality: args.screenshotQuality } : {}),
+            ...(args.screenshotMaxWidth !== undefined
+              ? { screenshotMaxWidth: args.screenshotMaxWidth }
+              : {}),
+            ...(args.snapshotMaxDepth !== undefined ? { snapshotMaxDepth: args.snapshotMaxDepth } : {}),
+            ...(args.snapshotInteractiveOnly !== undefined
+              ? { snapshotInteractiveOnly: args.snapshotInteractiveOnly }
+              : {}),
+          });
+          const rpcTimeoutMs = Math.min(
+            Math.max((runParams.timeoutMs ?? 45_000) + 10_000, 35_000),
+            75_000,
+          );
+          try {
+            const raw = await callDesktopCuaRpcChecked<unknown>(
+              targetNodeId,
+              "computer.flow_run",
+              runParams,
+              { timeoutMs: rpcTimeoutMs, windowId: runParams.windowId },
+            );
+            const runResult = materializeRunResult(raw, targetNodeId);
+            return {
+              nodeId: targetNodeId,
+              flow: saved.flow,
+              healedStepIndex,
+              healedStepId,
+              path: saved.path,
+              commitOid: saved.commitOid,
+              replayed: true,
+              runResult,
+            };
+          } catch (err) {
+            const rawMsg = err instanceof Error ? err.message : String(err);
+            const safeMsg = scrubFlowInputsFromErrorMessage(rawMsg, rawInputs);
+            if (safeMsg !== rawMsg) {
+              const cuaCode = extractDesktopCuaErrorCode(err);
+              if (cuaCode) {
+                throw new DesktopCuaHubError(cuaCode, safeMsg);
+              }
+              throw new Error(safeMsg);
+            }
+            throw err;
+          }
+        }
+
+        default:
+          throw new Error(
+            `INVALID_ARGUMENT: \`action\` must be one of list|get|save|delete|compile|run|heal (got "${action}")`,
+          );
+      }
+    },
+    (args) => {
+      const action = typeof args.action === "string" ? args.action.trim() : "unknown";
+      const slug = typeof args.slug === "string" ? args.slug.trim() : "";
+      const inputKeys =
+        args.inputs && typeof args.inputs === "object" && !Array.isArray(args.inputs)
+          ? Object.keys(args.inputs as Record<string, unknown>)
+          : [];
+      const inputsSummary =
+        inputKeys.length > 0 ? `, inputs=[${inputKeys.join(",")} (redacted)]` : "";
+      return {
+        summary: `Desktop CUA flow ${action}${slug ? ` "${slug}"` : ""}${args.windowId ? ` on window "${String(args.windowId)}"` : ""}`,
+        commandPreview: `nous_computer_flow(action=${action}${slug ? `, slug=${slug}` : ""}${args.windowId ? `, windowId=${String(args.windowId)}` : ""}${inputsSummary})`,
+        matchedSnippet: `flow:${action}${slug ? `:${slug}` : ""}`,
+      };
+    },
+    {
+      resolveLevel: async (args, toolCtx) => {
+        // Hard L0 ceiling must never trigger node preflight RPCs
+        if (toolCtx.isReadOnlyL0) {
+          return { level: "L1" };
+        }
+        const action = typeof args.action === "string" ? args.action.trim() : "";
+        if (action === "list" || action === "get" || action === "save" || action === "delete") {
+          return { level: "L1" };
+        }
+        if (action === "compile") {
+          return resolveDesktopCuaLevel(args, toolCtx, "read", {
+            detail: `flow compile "${typeof args.slug === "string" ? args.slug.trim() : ""}"`,
+            validateArgs: () => {
+              const slug = typeof args.slug === "string" ? args.slug.trim() : "";
+              if (!DESKTOP_CUA_FLOW_SLUG_REGEX.test(slug)) {
+                throw new Error(
+                  `INVALID_ARGUMENT: \`slug\` must match ${DESKTOP_CUA_FLOW_SLUG_REGEX.source}`,
+                );
+              }
+            },
+          });
+        }
+        if (action === "run") {
+          const slug = typeof args.slug === "string" ? args.slug.trim() : "";
+          const inputCount =
+            args.inputs && typeof args.inputs === "object" && !Array.isArray(args.inputs)
+              ? Object.keys(args.inputs as Record<string, unknown>).length
+              : 0;
+          return resolveDesktopCuaLevel(args, toolCtx, "write", {
+            detail: `flow run "${slug}" (${inputCount} redacted input${inputCount === 1 ? "" : "s"})`,
+            validateArgs: () => {
+              if (!DESKTOP_CUA_FLOW_SLUG_REGEX.test(slug)) {
+                throw new Error(
+                  `INVALID_ARGUMENT: \`slug\` must match ${DESKTOP_CUA_FLOW_SLUG_REGEX.source}`,
+                );
+              }
+            },
+          });
+        }
+        if (action === "heal") {
+          if (args.replayRemaining === true) {
+            const slug = typeof args.slug === "string" ? args.slug.trim() : "";
+            return resolveDesktopCuaLevel(args, toolCtx, "write", {
+              detail: `flow heal+replay "${slug}"`,
+              validateArgs: () => {
+                if (!DESKTOP_CUA_FLOW_SLUG_REGEX.test(slug)) {
+                  throw new Error(
+                    `INVALID_ARGUMENT: \`slug\` must match ${DESKTOP_CUA_FLOW_SLUG_REGEX.source}`,
+                  );
+                }
+              },
+            });
+          }
+          return { level: "L1" };
+        }
+        throw new Error(
+          `INVALID_ARGUMENT: \`action\` must be one of list|get|save|delete|compile|run|heal (got "${action}")`,
+        );
+      },
     },
   );
 }

@@ -80,6 +80,7 @@ import {
   DESKTOP_CUA_ERROR_HTTP_STATUS,
   DESKTOP_CUA_SCREENSHOT_ARTIFACT_TTL_MS,
   DesktopCuaHubError,
+  DesktopCuaPreflightCache,
   extractDesktopCuaErrorCode,
   inspectNodeUpgradeTransport,
   isLoopbackRemoteAddress,
@@ -392,6 +393,7 @@ export class HubServer {
   private readonly interactiveProfileLocks = new Map<string, InteractiveProfileLock>();
   private readonly pausedLeases = new Map<string, PausedBrowserLeaseEntry>();
   private readonly ephemeralRunResolvers = new Map<string, EphemeralRunResolver>();
+  public readonly desktopCuaPreflightCache = new DesktopCuaPreflightCache();
 
   private readonly uiSockets: UiSocketHub;
   private readonly rawNodeBridge: NodeTransportBridge;
@@ -740,8 +742,12 @@ export class HubServer {
           this.browserStream.handleStreamClosed(nodeId, params),
         closeBrowserViewersForNode: (nodeId, reason) =>
           this.browserStream.closeBrowserViewersForNode(nodeId, reason),
+        onNodeConnected: (nodeId) => {
+          this.desktopCuaPreflightCache.invalidateNode(nodeId);
+        },
         onNodeDisconnected: (nodeId, reason) => {
           this.ptyProxy.closeForNode(nodeId, reason);
+          this.desktopCuaPreflightCache.invalidateNode(nodeId);
         },
         onPtyOutput: (nodeId, name, data) => this.ptyProxy.deliverOutput(nodeId, name, data),
         onPtyExit: (nodeId, name, exitCode) => this.ptyProxy.deliverExit(nodeId, name, exitCode),
@@ -792,6 +798,8 @@ export class HubServer {
     // Delegate bridge calls through HubServer public methods so external spies/stubs on HubServer stay honored
     this.nodeBridge = {
       isNodeConnected: (nodeId) => this.isNodeConnected(nodeId),
+      getNodeConnectionGeneration: (nodeId) =>
+        this.rawNodeBridge.getNodeConnectionGeneration?.(nodeId),
       listConnectedNodeIds: () => this.rawNodeBridge.listConnectedNodeIds(),
       callNodeRpc: <T = unknown>(
         nodeId: string,
@@ -929,6 +937,7 @@ export class HubServer {
       interactiveProfileLocks: this.interactiveProfileLocks,
       pausedLeases: this.pausedLeases,
       ephemeralRunResolvers: this.ephemeralRunResolvers,
+      desktopCuaPreflightCache: this.desktopCuaPreflightCache,
       services,
     };
 

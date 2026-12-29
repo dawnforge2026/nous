@@ -1,19 +1,39 @@
 import type { IncomingMessage } from "node:http";
 import { isIP } from "node:net";
-import { redactSecrets } from "@nous/knowledge";
+import { KnowledgeGuardError, redactSecrets } from "@nous/knowledge";
 import {
   DESKTOP_CUA_JSONRPC_ERROR_CODES,
   DesktopCuaErrorCodeSchema,
+  DesktopCuaFlowLocatorSchema,
+  DesktopCuaFlowSchema,
   type ArtifactRef,
   type DesktopCuaErrorCode,
+  type DesktopCuaFlow,
+  type DesktopCuaFlowLocator,
+  type DesktopCuaFlowRecord,
   type DesktopCuaImageSize,
   type DesktopCuaOperation,
+  type DesktopCuaPreflightResult,
   type DesktopCuaRect,
   type DesktopCuaVerifiedAppIdentity,
 } from "@nous/protocol";
 
 /** Default ArtifactStore TTL for Desktop CUA screenshots (15 minutes). */
 export const DESKTOP_CUA_SCREENSHOT_ARTIFACT_TTL_MS = 900_000;
+
+/** Default short TTL for Hub-side `allow_l1`-only Desktop CUA preflight cache (5 seconds). */
+export const DESKTOP_CUA_PREFLIGHT_CACHE_DEFAULT_TTL_MS = 5_000;
+
+/** Maximum bounded entries retained in `DesktopCuaPreflightCache`. */
+export const DESKTOP_CUA_PREFLIGHT_CACHE_MAX_ENTRIES = 512;
+
+/** Desktop CUA RPC errors that must immediately invalidate Hub preflight cache entries. */
+export const DESKTOP_CUA_CACHE_INVALIDATING_ERRORS: ReadonlySet<DesktopCuaErrorCode> = new Set([
+  "WINDOW_NOT_FOUND",
+  "APP_DENYLISTED",
+  "APP_NOT_ALLOWLISTED",
+  "DESKTOP_CUA_DISABLED",
+]);
 
 /** Defense-in-depth cap on decoded Desktop CUA screenshot payload size (4 MiB). */
 export const DESKTOP_CUA_MAX_SCREENSHOT_BYTES = 4 * 1024 * 1024;
@@ -357,11 +377,35 @@ export function classifyDesktopCuaError(
       },
     };
   }
+  if (err instanceof KnowledgeGuardError) {
+    const status: 400 | 404 | 409 =
+      err.code === "DESKTOP_FLOW_NOT_FOUND"
+        ? 404
+        : err.code === "DESKTOP_FLOW_VERSION_CONFLICT"
+          ? 409
+          : 400;
+    return {
+      status,
+      body: {
+        error: err.code,
+        message: formatMsg(err.message),
+      },
+    };
+  }
   if (err instanceof Error && /^INVALID_ARGUMENT\b/.test(err.message)) {
     return {
       status: 400,
       body: {
         error: "INVALID_REQUEST",
+        message: formatMsg(err.message),
+      },
+    };
+  }
+  if (err instanceof Error && /^NO_TRAJECTORY_ACTIONS\b/.test(err.message)) {
+    return {
+      status: 409,
+      body: {
+        error: "NO_TRAJECTORY_ACTIONS",
         message: formatMsg(err.message),
       },
     };
@@ -374,6 +418,16 @@ export function formatRedactedDesktopCuaText(charLength: number): string {
   return `[redacted text, ${safeLen} chars]`;
 }
 
+export function formatRedactedDesktopCuaScript(charLength: number): string {
+  const safeLen = Number.isFinite(charLength) ? Math.max(0, Math.floor(charLength)) : 0;
+  return `[redacted script, ${safeLen} chars]`;
+}
+
+export function formatRedactedDesktopCuaInput(charLength: number): string {
+  const safeLen = Number.isFinite(charLength) ? Math.max(0, Math.floor(charLength)) : 0;
+  return `[redacted input, ${safeLen} chars]`;
+}
+
 export function scrubRawTextFromErrorMessage(message: string, rawText?: string): string {
   let safe = redactSecrets(message);
   if (typeof rawText === "string" && rawText.length > 0 && safe.includes(rawText)) {
@@ -382,36 +436,200 @@ export function scrubRawTextFromErrorMessage(message: string, rawText?: string):
   return safe;
 }
 
+export function scrubFlowInputsFromErrorMessage(
+  message: string,
+  inputs?: Record<string, unknown>,
+): string {
+  let safe = redactSecrets(message);
+  if (!inputs) return safe;
+  const secrets = Object.values(inputs)
+    .filter((v) => v !== undefined && v !== null)
+    .map((v) => String(v))
+    .filter((s) => s.length >= 2)
+    .sort((a, b) => b.length - a.length);
+  for (const secret of secrets) {
+    if (safe.includes(secret)) {
+      safe = safe.split(secret).join(formatRedactedDesktopCuaInput(secret.length));
+    }
+  }
+  return safe;
+}
+
+/**
+ * Summarizes a compiled `DesktopCuaFlowRecord` into compact metadata for list responses.
+ */
+export function summarizeDesktopCuaFlow(flow: DesktopCuaFlowRecord) {
+  return {
+    slug: flow.slug,
+    version: flow.version,
+    title: flow.title,
+    ...(flow.description ? { description: flow.description } : {}),
+    appId: flow.appId,
+    platform: flow.platform,
+    stepCount: flow.steps.length,
+    inputKeys: flow.inputs.map((i) => i.key),
+    assertionCount: flow.assertions.length,
+    ...(flow.metadata ? { metadata: flow.metadata } : {}),
+    ...(flow.path ? { path: flow.path } : {}),
+  };
+}
+
+/**
+ * Applies a single-point self-healing locator patch to an existing compiled desktop flow,
+ * bumping `version++` and `metadata.healCount++` without modifying any other step.
+ */
+export function applyDesktopCuaFlowHealPatch(
+  existing: DesktopCuaFlow,
+  patch: {
+    stepId?: string;
+    stepIndex?: number;
+    locators: DesktopCuaFlowLocator[];
+  },
+): {
+  updatedFlow: DesktopCuaFlow;
+  healedStepIndex: number;
+  healedStepId: string;
+} {
+  const validatedLocators = patch.locators.map((loc) => DesktopCuaFlowLocatorSchema.parse(loc));
+  if (validatedLocators.length === 0 || validatedLocators.length > 6) {
+    throw new Error("INVALID_ARGUMENT: `locators` must contain 1..6 stable locators");
+  }
+
+  const hasStepId = typeof patch.stepId === "string" && patch.stepId.trim().length > 0;
+  const hasStepIndex = typeof patch.stepIndex === "number" && Number.isInteger(patch.stepIndex);
+  if (!hasStepId && !hasStepIndex) {
+    throw new Error("INVALID_ARGUMENT: heal requires either `stepId` or `stepIndex`");
+  }
+
+  let targetIdx = -1;
+  if (hasStepId) {
+    const cleanId = patch.stepId!.trim();
+    targetIdx = existing.steps.findIndex((s) => s.id === cleanId);
+    if (targetIdx < 0) {
+      throw new Error(
+        `INVALID_ARGUMENT: Step "${cleanId}" not found in desktop flow "${existing.slug}"`,
+      );
+    }
+    if (hasStepIndex && patch.stepIndex !== targetIdx) {
+      throw new Error(
+        `INVALID_ARGUMENT: stepId "${cleanId}" resolves to index ${targetIdx}, which conflicts with stepIndex ${patch.stepIndex}`,
+      );
+    }
+  } else {
+    targetIdx = patch.stepIndex!;
+    if (targetIdx < 0 || targetIdx >= existing.steps.length) {
+      throw new Error(
+        `INVALID_ARGUMENT: stepIndex (${targetIdx}) out of bounds for flow "${existing.slug}" (${existing.steps.length} steps)`,
+      );
+    }
+  }
+
+  const targetStep = existing.steps[targetIdx]!;
+  const updatedSteps = existing.steps.map((step, idx) =>
+    idx === targetIdx ? { ...step, locators: validatedLocators } : step,
+  );
+  const now = Date.now();
+  const updatedFlow = DesktopCuaFlowSchema.parse({
+    ...existing,
+    version: existing.version + 1,
+    steps: updatedSteps,
+    metadata: {
+      ...existing.metadata,
+      updatedAt: now,
+      healCount: (existing.metadata?.healCount ?? 0) + 1,
+      lastHealedStepId: targetStep.id,
+    },
+  });
+
+  return {
+    updatedFlow,
+    healedStepIndex: targetIdx,
+    healedStepId: targetStep.id,
+  };
+}
+
 const DESKTOP_CUA_TEXT_TOOL_RE =
   /(?:^|[.:/]|__)(?:nous_computer_type_text|computer\.action)$/i;
+
+const DESKTOP_CUA_SCRIPT_TOOL_RE =
+  /(?:^|[.:/]|__)(?:nous_computer_script|computer\.script)$/i;
+
+const DESKTOP_CUA_FLOW_TOOL_RE =
+  /(?:^|[.:/]|__)(?:nous_computer_flow|computer\.flow_run|computer\.flow_compile)$/i;
 
 export function isDesktopCuaTextInputToolName(toolName: string): boolean {
   return DESKTOP_CUA_TEXT_TOOL_RE.test(toolName.trim());
 }
 
-function redactTextInRecord(record: Record<string, unknown>, depth = 0): Record<string, unknown> {
+export function isDesktopCuaScriptToolName(toolName: string): boolean {
+  return DESKTOP_CUA_SCRIPT_TOOL_RE.test(toolName.trim());
+}
+
+export function isDesktopCuaFlowToolName(toolName: string): boolean {
+  return DESKTOP_CUA_FLOW_TOOL_RE.test(toolName.trim());
+}
+
+function redactDesktopCuaFieldsInRecord(
+  record: Record<string, unknown>,
+  opts: { redactText: boolean; redactScript: boolean; redactFlowInputs: boolean },
+  depth = 0,
+): Record<string, unknown> {
   if (depth > 4) return record;
   let mutated = false;
   const out: Record<string, unknown> = { ...record };
 
-  if (typeof out.text === "string") {
+  if (opts.redactText && typeof out.text === "string") {
     out.text = formatRedactedDesktopCuaText(out.text.length);
+    mutated = true;
+  }
+
+  if (opts.redactScript && typeof out.script === "string") {
+    out.script = formatRedactedDesktopCuaScript(out.script.length);
+    mutated = true;
+  }
+
+  if (
+    opts.redactFlowInputs &&
+    out.inputs &&
+    typeof out.inputs === "object" &&
+    !Array.isArray(out.inputs)
+  ) {
+    const rawInputs = out.inputs as Record<string, unknown>;
+    const redactedInputs: Record<string, string> = {};
+    for (const [k, v] of Object.entries(rawInputs)) {
+      const len = v === undefined || v === null ? 0 : String(v).length;
+      redactedInputs[k] = formatRedactedDesktopCuaInput(len);
+    }
+    out.inputs = redactedInputs;
     mutated = true;
   }
 
   for (const nestedKey of ["arguments", "params"] as const) {
     const nested = out[nestedKey];
     if (nested && typeof nested === "object" && !Array.isArray(nested)) {
-      const redactedNested = redactTextInRecord(nested as Record<string, unknown>, depth + 1);
+      const redactedNested = redactDesktopCuaFieldsInRecord(
+        nested as Record<string, unknown>,
+        opts,
+        depth + 1,
+      );
       if (redactedNested !== nested) {
         out[nestedKey] = redactedNested;
         mutated = true;
       }
-    } else if (typeof nested === "string" && nested.includes("text")) {
+    } else if (
+      typeof nested === "string" &&
+      ((opts.redactText && nested.includes("text")) ||
+        (opts.redactScript && nested.includes("script")) ||
+        (opts.redactFlowInputs && nested.includes("inputs")))
+    ) {
       try {
         const parsed = JSON.parse(nested) as unknown;
         if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-          const redactedNested = redactTextInRecord(parsed as Record<string, unknown>, depth + 1);
+          const redactedNested = redactDesktopCuaFieldsInRecord(
+            parsed as Record<string, unknown>,
+            opts,
+            depth + 1,
+          );
           if (redactedNested !== parsed) {
             out[nestedKey] = JSON.stringify(redactedNested);
             mutated = true;
@@ -427,18 +645,27 @@ function redactTextInRecord(record: Record<string, unknown>, depth = 0): Record<
 }
 
 /**
- * Redacts raw `text` arguments for `nous_computer_type_text` / `computer.action` before
- * persistence to SQLite (`session_events` `tool_start.input` and `approval_req.rawInput`).
+ * Redacts raw `text` arguments for `nous_computer_type_text` / `computer.action`, raw `script`
+ * bodies for `nous_computer_script` / `computer.script`, and runtime `inputs` values for
+ * `nous_computer_flow` / `computer.flow_run` before persistence to SQLite
+ * (`session_events` `tool_start.input` and `approval_req.rawInput`).
  */
 export function sanitizeDesktopCuaToolInput(toolName: string, input: unknown): unknown {
-  if (!isDesktopCuaTextInputToolName(toolName)) {
+  const redactText = isDesktopCuaTextInputToolName(toolName);
+  const redactScript = isDesktopCuaScriptToolName(toolName);
+  const redactFlowInputs = isDesktopCuaFlowToolName(toolName);
+  if (!redactText && !redactScript && !redactFlowInputs) {
     return input;
   }
+  const redactOpts = { redactText, redactScript, redactFlowInputs };
   if (typeof input === "string") {
     try {
       const parsed = JSON.parse(input) as unknown;
       if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-        const redacted = redactTextInRecord(parsed as Record<string, unknown>);
+        const redacted = redactDesktopCuaFieldsInRecord(
+          parsed as Record<string, unknown>,
+          redactOpts,
+        );
         return redacted !== parsed ? JSON.stringify(redacted) : input;
       }
     } catch {
@@ -447,9 +674,143 @@ export function sanitizeDesktopCuaToolInput(toolName: string, input: unknown): u
     return input;
   }
   if (input && typeof input === "object" && !Array.isArray(input)) {
-    return redactTextInRecord(input as Record<string, unknown>);
+    return redactDesktopCuaFieldsInRecord(input as Record<string, unknown>, redactOpts);
   }
   return input;
+}
+
+interface DesktopCuaPreflightCacheEntry {
+  nodeId: string;
+  windowId: string;
+  connectionGen: number;
+  result: DesktopCuaPreflightResult;
+  expiresAt: number;
+}
+
+/**
+ * Short-TTL, strictly fail-closed Hub-side cache for `allow_l1` window-scoped `computer.preflight`
+ * decisions. NEVER caches `require_l2`, `deny`, sensitive app categories, or `launch_app`.
+ * Auto-invalidates on TTL expiry, node connection generation changes, explicit disconnect/reconnect,
+ * or policy/window errors (`WINDOW_NOT_FOUND`, `APP_DENYLISTED`, `APP_NOT_ALLOWLISTED`,
+ * `DESKTOP_CUA_DISABLED`). Node-side `DesktopCuaBridge` always re-evaluates local policy on every call.
+ */
+export class DesktopCuaPreflightCache {
+  private readonly entries = new Map<string, DesktopCuaPreflightCacheEntry>();
+  private readonly ttlMs: number;
+  private readonly maxEntries: number;
+
+  constructor(opts: { ttlMs?: number; maxEntries?: number } = {}) {
+    this.ttlMs = Math.max(100, opts.ttlMs ?? DESKTOP_CUA_PREFLIGHT_CACHE_DEFAULT_TTL_MS);
+    this.maxEntries = Math.max(1, opts.maxEntries ?? DESKTOP_CUA_PREFLIGHT_CACHE_MAX_ENTRIES);
+  }
+
+  private buildKey(nodeId: string, windowId: string, operation: DesktopCuaOperation): string {
+    return `${nodeId}::${windowId}::${operation}`;
+  }
+
+  public get(
+    nodeId: string,
+    connectionGen: number,
+    windowId: string,
+    operation: DesktopCuaOperation,
+    now = Date.now(),
+  ): DesktopCuaPreflightResult | undefined {
+    const key = this.buildKey(nodeId, windowId, operation);
+    const entry = this.entries.get(key);
+    if (!entry) return undefined;
+    if (entry.expiresAt <= now || entry.connectionGen !== connectionGen) {
+      this.entries.delete(key);
+      return undefined;
+    }
+    return entry.result;
+  }
+
+  public set(
+    nodeId: string,
+    connectionGen: number,
+    windowId: string,
+    operation: DesktopCuaOperation,
+    result: DesktopCuaPreflightResult,
+    now = Date.now(),
+  ): boolean {
+    // Strict fail-closed eligibility: ONLY non-sensitive allow_l1 window decisions may be cached
+    if (
+      result.allowed !== true ||
+      result.policyDecision !== "allow_l1" ||
+      (result.app?.sensitiveCategory ?? "none") !== "none"
+    ) {
+      return false;
+    }
+
+    const key = this.buildKey(nodeId, windowId, operation);
+    if (this.entries.has(key)) {
+      this.entries.delete(key);
+    } else if (this.entries.size >= this.maxEntries) {
+      // Sweep expired entries first before LRU-evicting oldest entry
+      for (const [k, existing] of this.entries.entries()) {
+        if (existing.expiresAt <= now) {
+          this.entries.delete(k);
+        }
+      }
+      while (this.entries.size >= this.maxEntries) {
+        const oldestKey = this.entries.keys().next().value;
+        if (oldestKey === undefined) break;
+        this.entries.delete(oldestKey);
+      }
+    }
+
+    this.entries.set(key, {
+      nodeId,
+      windowId,
+      connectionGen,
+      result,
+      expiresAt: now + this.ttlMs,
+    });
+    return true;
+  }
+
+  public invalidateWindow(nodeId: string, windowId: string): number {
+    let removed = 0;
+    for (const [key, entry] of this.entries.entries()) {
+      if (entry.nodeId === nodeId && entry.windowId === windowId) {
+        this.entries.delete(key);
+        removed += 1;
+      }
+    }
+    return removed;
+  }
+
+  public invalidateNode(nodeId: string): number {
+    let removed = 0;
+    for (const [key, entry] of this.entries.entries()) {
+      if (entry.nodeId === nodeId) {
+        this.entries.delete(key);
+        removed += 1;
+      }
+    }
+    return removed;
+  }
+
+  public invalidateOnError(err: unknown, nodeId: string, windowId?: string): boolean {
+    const code = extractDesktopCuaErrorCode(err);
+    if (!code || !DESKTOP_CUA_CACHE_INVALIDATING_ERRORS.has(code)) {
+      return false;
+    }
+    if (code === "DESKTOP_CUA_DISABLED" || !windowId) {
+      this.invalidateNode(nodeId);
+    } else {
+      this.invalidateWindow(nodeId, windowId);
+    }
+    return true;
+  }
+
+  public clear(): void {
+    this.entries.clear();
+  }
+
+  public size(): number {
+    return this.entries.size;
+  }
 }
 
 /**

@@ -20,6 +20,8 @@ import {
   SKILL_SLUG_REGEX,
   type BrowserFlowInput,
   type BrowserFlowRecord,
+  type DesktopCuaFlowInput,
+  type DesktopCuaFlowRecord,
   type EffortLevel,
   type InvariantEntry,
   type InvariantGuardRule,
@@ -104,6 +106,11 @@ import {
   parseBrowserFlowJson,
   serializeBrowserFlowJson,
 } from "./browser-flows.js";
+import {
+  assertValidDesktopFlowSlug,
+  parseDesktopFlowJson,
+  serializeDesktopFlowJson,
+} from "./desktop-flows.js";
 import {
   MemoryStore,
   toProjectSlug,
@@ -3412,6 +3419,184 @@ export class KnowledgeRegistry {
     }
 
     return { slug: safeSlug, path: relPath, commitOid: "0000000", deleted: true };
+  }
+
+  // ---------- Git-Versioned Compiled Desktop CUA Flows (`desktop-flows/<slug>.json`) ----------
+
+  /**
+   * Lists compiled Desktop CUA flows stored under `desktop-flows/<slug>.json` inside the
+   * private Knowledge Git repository, sorted deterministically by slug.
+   */
+  public listDesktopFlows(): DesktopCuaFlowRecord[] {
+    const flowsDir = join(this.rootDir, "desktop-flows");
+    const dirStat = safeLstat(flowsDir);
+    if (!dirStat || !dirStat.isDirectory()) {
+      return [];
+    }
+
+    const flows: DesktopCuaFlowRecord[] = [];
+    for (const entry of readdirSync(flowsDir, { withFileTypes: true })) {
+      if (!entry.isFile() || !entry.name.endsWith(".json")) continue;
+      const slugFromFile = entry.name.slice(0, -5);
+      const relPath = `desktop-flows/${entry.name}`;
+      const absPath = join(flowsDir, entry.name);
+      try {
+        assertValidDesktopFlowSlug(slugFromFile);
+        this.assertRealPathContained(absPath, relPath);
+        const raw = readFileSync(absPath, "utf-8");
+        const parsed = parseDesktopFlowJson(raw, {
+          fallbackSlug: slugFromFile,
+          path: relPath,
+        });
+        flows.push(parsed);
+      } catch {
+        // Skip malformed or uncontained files without breaking list
+      }
+    }
+
+    return flows.sort((a, b) => a.slug.localeCompare(b.slug));
+  }
+
+  /**
+   * Reads a single compiled Desktop CUA flow from `desktop-flows/<slug>.json`, or returns `null`
+   * when absent. Validates slug strictly against `DESKTOP_CUA_FLOW_SLUG_REGEX`.
+   */
+  public getDesktopFlow(slug: string): DesktopCuaFlowRecord | null {
+    const safeSlug = assertValidDesktopFlowSlug(slug);
+    const relPath = `desktop-flows/${safeSlug}.json`;
+    const absPath = join(this.rootDir, "desktop-flows", `${safeSlug}.json`);
+    const fileStat = safeLstat(absPath);
+    if (!fileStat || !fileStat.isFile()) {
+      return null;
+    }
+    this.assertRealPathContained(absPath, relPath);
+    return parseDesktopFlowJson(readFileSync(absPath, "utf-8"), {
+      fallbackSlug: safeSlug,
+      path: relPath,
+    });
+  }
+
+  /**
+   * Validates schema (including zero `@uN` refs) + `assertNoSecrets(...)`, checks optional
+   * optimistic concurrency `expectedVersion`, persists `desktop-flows/<slug>.json`, and commits
+   * cleanly under `withGitRepoLock`.
+   */
+  public async saveDesktopFlow(
+    flow: DesktopCuaFlowInput,
+    opts?: { expectedVersion?: number; commitMessage?: string },
+  ): Promise<{
+    flow: DesktopCuaFlowRecord;
+    path: string;
+    commitOid: string;
+    changed: boolean;
+  }> {
+    return withGitRepoLock(this.rootDir, async () => {
+      const safeSlug = assertValidDesktopFlowSlug(flow.slug);
+      const relPath = `desktop-flows/${safeSlug}.json`;
+      const absPath = join(this.rootDir, "desktop-flows", `${safeSlug}.json`);
+
+      this.assertRealPathContained(absPath, relPath);
+      if (opts?.commitMessage) {
+        assertNoSecrets(opts.commitMessage);
+      }
+
+      if (opts?.expectedVersion !== undefined) {
+        const existingStat = safeLstat(absPath);
+        if (!existingStat || !existingStat.isFile()) {
+          throw new KnowledgeGuardError(
+            "DESKTOP_FLOW_VERSION_CONFLICT",
+            `Desktop flow "${safeSlug}" does not exist (expected version ${opts.expectedVersion}).`,
+          );
+        }
+        const existing = parseDesktopFlowJson(readFileSync(absPath, "utf-8"), {
+          fallbackSlug: safeSlug,
+          path: relPath,
+        });
+        if (existing.version !== opts.expectedVersion) {
+          throw new KnowledgeGuardError(
+            "DESKTOP_FLOW_VERSION_CONFLICT",
+            `Desktop flow "${safeSlug}" version conflict: expected v${opts.expectedVersion}, found v${existing.version}.`,
+          );
+        }
+      }
+
+      const serialized = serializeDesktopFlowJson({
+        ...flow,
+        slug: safeSlug,
+      });
+      assertNoSecrets(serialized);
+
+      mkdirSync(dirname(absPath), { recursive: true });
+      this.assertRealPathContained(absPath, relPath);
+      writeFileSync(absPath, serialized, "utf-8");
+
+      if (!this.hasManagedGitDir()) {
+        await this.initUnlocked();
+      }
+
+      await this.runKnowledgeGit(["add", "--", relPath]);
+      const status = (
+        await this.runKnowledgeGit(["status", "--porcelain", "--", relPath])
+      ).stdout.trim();
+      const changed = status.length > 0;
+      if (changed) {
+        const msg = opts?.commitMessage?.trim() || `knowledge(desktop-flow): save ${relPath}`;
+        await this.runKnowledgeGit(["commit", "-m", msg, "--", relPath]);
+      }
+
+      const commitOid = (await this.runKnowledgeGit(["rev-parse", "HEAD"])).stdout.trim();
+      const saved = parseDesktopFlowJson(serialized, {
+        fallbackSlug: safeSlug,
+        path: relPath,
+      });
+
+      return { flow: saved, path: relPath, commitOid, changed };
+    });
+  }
+
+  /**
+   * Deletes a compiled Desktop CUA flow under `desktop-flows/<slug>.json` and commits the removal
+   * under `withGitRepoLock`.
+   */
+  public async deleteDesktopFlow(
+    slug: string,
+  ): Promise<{ slug: string; path: string; commitOid: string; deleted: true }> {
+    return withGitRepoLock(this.rootDir, async () => {
+      const safeSlug = assertValidDesktopFlowSlug(slug);
+      const relPath = `desktop-flows/${safeSlug}.json`;
+      const absPath = join(this.rootDir, "desktop-flows", `${safeSlug}.json`);
+
+      this.assertRealPathContained(absPath, relPath);
+      const fileStat = safeLstat(absPath);
+      if (!fileStat || !fileStat.isFile()) {
+        throw new KnowledgeGuardError(
+          "DESKTOP_FLOW_NOT_FOUND",
+          `Desktop flow "${safeSlug}" not found.`,
+        );
+      }
+
+      rmSync(absPath, { force: true });
+
+      if (this.hasManagedGitDir()) {
+        await this.runKnowledgeGit(["add", "-A", "--", relPath]);
+        const status = (
+          await this.runKnowledgeGit(["status", "--porcelain", "--", relPath])
+        ).stdout.trim();
+        if (status) {
+          await this.runKnowledgeGit([
+            "commit",
+            "-m",
+            `knowledge(desktop-flow): delete ${relPath}`,
+            "--",
+            relPath,
+          ]);
+        }
+        const commitOid = (await this.runKnowledgeGit(["rev-parse", "HEAD"])).stdout.trim();
+        return { slug: safeSlug, path: relPath, commitOid, deleted: true };
+      }
+
+      return { slug: safeSlug, path: relPath, commitOid: "0000000", deleted: true };
+    });
   }
 }
 

@@ -272,12 +272,20 @@ export const DesktopCuaPreflightResultSchema = z.object({
 });
 export type DesktopCuaPreflightResult = z.infer<typeof DesktopCuaPreflightResultSchema>;
 
+export const DesktopCuaSnapshotFilterSchema = z.object({
+  role: z.string().trim().min(1).max(128).optional(),
+  nameContains: z.string().trim().min(1).max(256).optional(),
+  maxNodes: z.number().int().min(1).max(500).optional(),
+});
+export type DesktopCuaSnapshotFilter = z.infer<typeof DesktopCuaSnapshotFilterSchema>;
+
 export const DesktopCuaSnapshotParamsSchema = z.object({
   windowId: z.string().min(1),
   maxDepth: z.number().int().min(1).max(16).default(6),
   interactiveOnly: z.boolean().default(true),
   delta: z.boolean().default(false),
   baseSnapshotId: z.string().min(1).optional(),
+  filter: DesktopCuaSnapshotFilterSchema.optional(),
 });
 export type DesktopCuaSnapshotParams = z.infer<typeof DesktopCuaSnapshotParamsSchema>;
 
@@ -386,6 +394,441 @@ export const DesktopCuaActionResultSchema = z.object({
   detail: z.string().optional(),
 });
 export type DesktopCuaActionResult = z.infer<typeof DesktopCuaActionResultSchema>;
+
+export const DesktopCuaFinalObserveSchema = z
+  .enum(["delta_snapshot", "snapshot", "screenshot", "none"])
+  .default("delta_snapshot");
+export type DesktopCuaFinalObserve = z.infer<typeof DesktopCuaFinalObserveSchema>;
+
+export const DesktopCuaScriptParamsSchema = z.object({
+  windowId: z.string().min(1),
+  script: z.string().min(1).max(16_384),
+  maxOps: z.number().int().min(1).max(80).default(40),
+  timeoutMs: z.number().int().min(1_000).max(60_000).default(25_000),
+  focusPolicy: DesktopCuaFocusPolicySchema.optional(),
+  finalObserve: DesktopCuaFinalObserveSchema.default("delta_snapshot"),
+  screenshotFormat: z.enum(["jpeg", "png"]).optional(),
+  screenshotQuality: z.number().int().min(30).max(95).optional(),
+  screenshotMaxWidth: z.number().int().min(320).max(1920).optional(),
+  snapshotMaxDepth: z.number().int().min(1).max(16).optional(),
+  snapshotInteractiveOnly: z.boolean().optional(),
+});
+export type DesktopCuaScriptParams = z.infer<typeof DesktopCuaScriptParamsSchema>;
+
+export const DesktopCuaStateSummarySchema = z.object({
+  windowId: z.string().min(1),
+  appId: z.string().min(1),
+  windowTitle: z.string().optional(),
+  focused: z.boolean().optional(),
+  opsExecuted: z.number().int().nonnegative(),
+  helperCalls: z.number().int().nonnegative(),
+  durationMs: z.number().int().nonnegative(),
+  lastSnapshotId: z.string().min(1).optional(),
+});
+export type DesktopCuaStateSummary = z.infer<typeof DesktopCuaStateSummarySchema>;
+
+export const DesktopCuaScriptResultSchema = z.object({
+  ok: z.boolean(),
+  windowId: z.string().min(1),
+  app: DesktopCuaVerifiedAppIdentitySchema,
+  result: z.unknown().optional(),
+  logs: z.array(z.string()).default([]),
+  stateSummary: DesktopCuaStateSummarySchema,
+  finalSnapshot: DesktopCuaSnapshotResultSchema.optional(),
+  finalScreenshot: DesktopCuaScreenshotResultSchema.optional(),
+});
+export type DesktopCuaScriptResult = z.infer<typeof DesktopCuaScriptResultSchema>;
+
+// ---------- Desktop CUA PR-2: 0-LLM Compiled Desktop Flows & Stable AX/UIA Locators ----------
+
+export const DESKTOP_CUA_FLOW_SLUG_REGEX = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+export const DESKTOP_CUA_FLOW_INPUT_KEY_REGEX = /^[a-zA-Z_][a-zA-Z0-9_-]{0,63}$/;
+export const DESKTOP_CUA_FLOW_SAVE_AS_REGEX = /^[a-zA-Z_][a-zA-Z0-9_]{0,63}$/;
+export const DESKTOP_CUA_EPHEMERAL_REF_REGEX = /^@u\d+$/i;
+
+export const DesktopCuaFlowLocatorStrategySchema = z.enum([
+  "role_name",
+  "role_name_contains",
+  "role_description",
+  "name_exact",
+  "path_roles",
+  "window_norm_point",
+]);
+export type DesktopCuaFlowLocatorStrategy = z.infer<typeof DesktopCuaFlowLocatorStrategySchema>;
+
+export const DesktopCuaFlowNormPointSchema = z.object({
+  x: z.number().min(0).max(1),
+  y: z.number().min(0).max(1),
+});
+export type DesktopCuaFlowNormPoint = z.infer<typeof DesktopCuaFlowNormPointSchema>;
+
+export const DesktopCuaFlowLocatorSchema = z
+  .object({
+    strategy: DesktopCuaFlowLocatorStrategySchema,
+    role: z.string().trim().min(1).max(128).optional(),
+    name: z.string().trim().min(1).max(256).optional(),
+    nameContains: z.string().trim().min(1).max(256).optional(),
+    descriptionContains: z.string().trim().min(1).max(256).optional(),
+    rolePath: z.array(z.string().trim().min(1).max(128)).min(1).max(16).optional(),
+    index: z.number().int().min(0).max(100).optional(),
+    pointNorm: DesktopCuaFlowNormPointSchema.optional(),
+  })
+  .superRefine((loc, ctx) => {
+    const rejectEphemeralRef = (val: string | undefined, path: (string | number)[]): void => {
+      if (val !== undefined && DESKTOP_CUA_EPHEMERAL_REF_REGEX.test(val.trim())) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path,
+          message: `Ephemeral element ref "${val}" is not allowed in stable Desktop CUA flow locators`,
+        });
+      }
+    };
+
+    rejectEphemeralRef(loc.role, ["role"]);
+    rejectEphemeralRef(loc.name, ["name"]);
+    rejectEphemeralRef(loc.nameContains, ["nameContains"]);
+    rejectEphemeralRef(loc.descriptionContains, ["descriptionContains"]);
+    if (loc.rolePath) {
+      loc.rolePath.forEach((segment, idx) => rejectEphemeralRef(segment, ["rolePath", idx]));
+    }
+
+    if (loc.pointNorm !== undefined && loc.strategy !== "window_norm_point") {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["pointNorm"],
+        message: 'pointNorm is only allowed when strategy is "window_norm_point"',
+      });
+    }
+
+    switch (loc.strategy) {
+      case "role_name":
+        if (!loc.role) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: ["role"],
+            message: 'Locator strategy "role_name" requires role',
+          });
+        }
+        if (!loc.name) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: ["name"],
+            message: 'Locator strategy "role_name" requires name',
+          });
+        }
+        break;
+      case "role_name_contains":
+        if (!loc.role) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: ["role"],
+            message: 'Locator strategy "role_name_contains" requires role',
+          });
+        }
+        if (!loc.nameContains) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: ["nameContains"],
+            message: 'Locator strategy "role_name_contains" requires nameContains',
+          });
+        }
+        break;
+      case "role_description":
+        if (!loc.role) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: ["role"],
+            message: 'Locator strategy "role_description" requires role',
+          });
+        }
+        if (!loc.descriptionContains) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: ["descriptionContains"],
+            message: 'Locator strategy "role_description" requires descriptionContains',
+          });
+        }
+        break;
+      case "name_exact":
+        if (!loc.name) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: ["name"],
+            message: 'Locator strategy "name_exact" requires name',
+          });
+        }
+        break;
+      case "path_roles":
+        if (!loc.rolePath || loc.rolePath.length === 0) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: ["rolePath"],
+            message: 'Locator strategy "path_roles" requires rolePath',
+          });
+        }
+        break;
+      case "window_norm_point":
+        if (!loc.pointNorm) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: ["pointNorm"],
+            message: 'Locator strategy "window_norm_point" requires pointNorm',
+          });
+        }
+        break;
+    }
+  });
+export type DesktopCuaFlowLocator = z.infer<typeof DesktopCuaFlowLocatorSchema>;
+
+export const DesktopCuaFlowStepOpSchema = z.enum([
+  "click",
+  "double_click",
+  "right_click",
+  "type_text",
+  "set_value",
+  "press_key",
+  "scroll",
+  "focus",
+  "wait_for",
+  "read_value",
+  "sleep",
+]);
+export type DesktopCuaFlowStepOp = z.infer<typeof DesktopCuaFlowStepOpSchema>;
+
+export const DesktopCuaFlowInputValueSchema = z.union([z.string(), z.number(), z.boolean()]);
+export type DesktopCuaFlowInputValue = z.infer<typeof DesktopCuaFlowInputValueSchema>;
+
+export const DesktopCuaFlowInputFieldSchema = z.object({
+  key: z.string().regex(DESKTOP_CUA_FLOW_INPUT_KEY_REGEX),
+  label: z.string().trim().min(1).max(120).optional(),
+  type: z.enum(["string", "number", "boolean", "select"]).default("string"),
+  required: z.boolean().default(true),
+  defaultValue: DesktopCuaFlowInputValueSchema.optional(),
+  options: z.array(z.string().min(1)).max(64).optional(),
+  sensitive: z.boolean().optional(),
+});
+export type DesktopCuaFlowInputField = z.infer<typeof DesktopCuaFlowInputFieldSchema>;
+
+export const DesktopCuaFlowStepSchema = z
+  .object({
+    id: z.string().trim().min(1).max(64),
+    op: DesktopCuaFlowStepOpSchema,
+    locators: z.array(DesktopCuaFlowLocatorSchema).min(1).max(6).optional(),
+    value: z.string().optional(),
+    keys: z.array(z.string().min(1)).max(8).optional(),
+    direction: DesktopCuaScrollDirectionSchema.optional(),
+    amount: z.number().int().min(1).max(20_000).optional(),
+    gone: z.boolean().optional(),
+    saveAs: z.string().regex(DESKTOP_CUA_FLOW_SAVE_AS_REGEX).optional(),
+    optional: z.boolean().default(false),
+    timeoutMs: z.number().int().min(50).max(15_000).optional(),
+    sleepMs: z.number().int().min(0).max(5_000).optional(),
+    focusPolicy: DesktopCuaFocusPolicySchema.optional(),
+  })
+  .superRefine((step, ctx) => {
+    if (
+      (step.op === "click" ||
+        step.op === "double_click" ||
+        step.op === "right_click" ||
+        step.op === "wait_for" ||
+        step.op === "read_value") &&
+      (!step.locators || step.locators.length === 0)
+    ) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["locators"],
+        message: `Step op "${step.op}" requires at least one stable locator`,
+      });
+    }
+    if (step.op === "press_key" && (!step.keys || step.keys.length === 0)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["keys"],
+        message: 'Step op "press_key" requires at least one key in keys',
+      });
+    }
+    if (step.op === "scroll" && !step.direction) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["direction"],
+        message: 'Step op "scroll" requires direction',
+      });
+    }
+    if ((step.op === "type_text" || step.op === "set_value") && step.value === undefined) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["value"],
+        message: `Step op "${step.op}" requires value`,
+      });
+    }
+    if (step.op === "read_value" && !step.saveAs) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["saveAs"],
+        message: 'Step op "read_value" requires saveAs',
+      });
+    }
+  });
+export type DesktopCuaFlowStep = z.infer<typeof DesktopCuaFlowStepSchema>;
+export type DesktopCuaFlowStepInput = z.input<typeof DesktopCuaFlowStepSchema>;
+
+export const DesktopCuaFlowAssertionKindSchema = z.enum([
+  "window_title_contains",
+  "element_visible",
+  "element_hidden",
+  "element_value_contains",
+  "output_non_empty",
+]);
+export type DesktopCuaFlowAssertionKind = z.infer<typeof DesktopCuaFlowAssertionKindSchema>;
+
+export const DesktopCuaFlowAssertionSchema = z
+  .object({
+    kind: DesktopCuaFlowAssertionKindSchema,
+    locators: z.array(DesktopCuaFlowLocatorSchema).min(1).max(6).optional(),
+    expected: z.string().optional(),
+    outputKey: z.string().trim().min(1).max(64).optional(),
+    timeoutMs: z.number().int().min(50).max(15_000).optional(),
+  })
+  .superRefine((assertion, ctx) => {
+    if (
+      (assertion.kind === "element_visible" ||
+        assertion.kind === "element_hidden" ||
+        assertion.kind === "element_value_contains") &&
+      (!assertion.locators || assertion.locators.length === 0)
+    ) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["locators"],
+        message: `Assertion "${assertion.kind}" requires at least one stable locator`,
+      });
+    }
+    if (
+      (assertion.kind === "window_title_contains" || assertion.kind === "element_value_contains") &&
+      (assertion.expected === undefined || assertion.expected.length === 0)
+    ) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["expected"],
+        message: `Assertion "${assertion.kind}" requires non-empty expected string`,
+      });
+    }
+    if (assertion.kind === "output_non_empty" && !assertion.outputKey) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["outputKey"],
+        message: 'Assertion "output_non_empty" requires outputKey',
+      });
+    }
+  });
+export type DesktopCuaFlowAssertion = z.infer<typeof DesktopCuaFlowAssertionSchema>;
+
+export const DesktopCuaFlowMetadataSchema = z.object({
+  compiledFromTrajectory: z.boolean().optional(),
+  createdAt: z.number().int().nonnegative().optional(),
+  updatedAt: z.number().int().nonnegative().optional(),
+  healCount: z.number().int().nonnegative().optional(),
+  lastHealedStepId: z.string().min(1).max(64).optional(),
+});
+export type DesktopCuaFlowMetadata = z.infer<typeof DesktopCuaFlowMetadataSchema>;
+
+export const DesktopCuaFlowPlatformSchema = z.enum(["darwin", "win32", "linux", "any"]);
+export type DesktopCuaFlowPlatform = z.infer<typeof DesktopCuaFlowPlatformSchema>;
+
+export const DesktopCuaFlowSchema = z.object({
+  slug: z.string().regex(DESKTOP_CUA_FLOW_SLUG_REGEX),
+  version: z.number().int().min(1).default(1),
+  title: z.string().trim().min(1).max(200),
+  description: z.string().max(2000).optional(),
+  appId: z.string().trim().min(1).max(256),
+  platform: DesktopCuaFlowPlatformSchema.default("any"),
+  windowTitleContains: z.string().max(256).optional(),
+  defaultFocusPolicy: DesktopCuaFocusPolicySchema.optional(),
+  inputs: z.array(DesktopCuaFlowInputFieldSchema).max(32).default([]),
+  steps: z.array(DesktopCuaFlowStepSchema).min(1).max(80),
+  assertions: z.array(DesktopCuaFlowAssertionSchema).max(20).default([]),
+  metadata: DesktopCuaFlowMetadataSchema.optional(),
+});
+export type DesktopCuaFlow = z.infer<typeof DesktopCuaFlowSchema>;
+export type DesktopCuaFlowInput = z.input<typeof DesktopCuaFlowSchema>;
+
+export const DesktopCuaFlowRecordSchema = DesktopCuaFlowSchema.extend({
+  path: z.string().min(1).optional(),
+});
+export type DesktopCuaFlowRecord = z.infer<typeof DesktopCuaFlowRecordSchema>;
+
+export const DesktopCuaFlowRunParamsSchema = z.object({
+  windowId: z.string().min(1),
+  flow: DesktopCuaFlowSchema,
+  inputs: z.record(z.string(), DesktopCuaFlowInputValueSchema).optional(),
+  startStepIndex: z.number().int().min(0).default(0),
+  timeoutMs: z.number().int().min(1_000).max(60_000).default(45_000),
+  focusPolicy: DesktopCuaFocusPolicySchema.optional(),
+  finalObserve: DesktopCuaFinalObserveSchema.default("delta_snapshot"),
+  screenshotFormat: z.enum(["jpeg", "png"]).optional(),
+  screenshotQuality: z.number().int().min(30).max(95).optional(),
+  screenshotMaxWidth: z.number().int().min(320).max(1920).optional(),
+  snapshotMaxDepth: z.number().int().min(1).max(16).optional(),
+  snapshotInteractiveOnly: z.boolean().optional(),
+});
+export type DesktopCuaFlowRunParams = z.infer<typeof DesktopCuaFlowRunParamsSchema>;
+export type DesktopCuaFlowRunInput = z.input<typeof DesktopCuaFlowRunParamsSchema>;
+
+export const DesktopCuaFlowHealContextSchema = z.object({
+  failedStepIndex: z.number().int().min(0),
+  failedStepId: z.string().min(1).max(64).optional(),
+  op: z.string().min(1),
+  error: z.string().min(1),
+  triedLocators: z.array(z.string()),
+  recoverySnapshot: DesktopCuaSnapshotResultSchema.optional(),
+});
+export type DesktopCuaFlowHealContext = z.infer<typeof DesktopCuaFlowHealContextSchema>;
+
+export const DesktopCuaFlowRunResultSchema = z.object({
+  status: z.enum(["completed", "needs_heal"]),
+  slug: z.string().regex(DESKTOP_CUA_FLOW_SLUG_REGEX),
+  version: z.number().int().min(1),
+  windowId: z.string().min(1),
+  app: DesktopCuaVerifiedAppIdentitySchema,
+  stepsExecuted: z.number().int().nonnegative(),
+  totalSteps: z.number().int().positive(),
+  assertionsPassed: z.number().int().nonnegative(),
+  totalAssertions: z.number().int().nonnegative(),
+  helperCalls: z.number().int().nonnegative(),
+  durationMs: z.number().int().nonnegative(),
+  outputs: z.record(z.string(), z.unknown()).default({}),
+  stateSummary: DesktopCuaStateSummarySchema,
+  finalSnapshot: DesktopCuaSnapshotResultSchema.optional(),
+  finalScreenshot: DesktopCuaScreenshotResultSchema.optional(),
+  healContext: DesktopCuaFlowHealContextSchema.optional(),
+});
+export type DesktopCuaFlowRunResult = z.infer<typeof DesktopCuaFlowRunResultSchema>;
+
+export const DesktopCuaFlowCompileParamsSchema = z.object({
+  windowId: z.string().min(1),
+  slug: z.string().regex(DESKTOP_CUA_FLOW_SLUG_REGEX),
+  title: z.string().trim().min(1).max(200).optional(),
+  description: z.string().max(2000).optional(),
+  inputs: z.array(DesktopCuaFlowInputFieldSchema).max(32).optional(),
+  maxTrajectoryEntries: z.number().int().min(1).max(64).default(64),
+  assertions: z.array(DesktopCuaFlowAssertionSchema).max(20).optional(),
+});
+export type DesktopCuaFlowCompileParams = z.infer<typeof DesktopCuaFlowCompileParamsSchema>;
+export type DesktopCuaFlowCompileInput = z.input<typeof DesktopCuaFlowCompileParamsSchema>;
+
+export const DesktopCuaFlowHealParamsSchema = z.object({
+  slug: z.string().regex(DESKTOP_CUA_FLOW_SLUG_REGEX),
+  stepId: z.string().trim().min(1).max(64).optional(),
+  stepIndex: z.number().int().min(0).optional(),
+  locators: z.array(DesktopCuaFlowLocatorSchema).min(1).max(6),
+  expectedVersion: z.number().int().min(1).optional(),
+  replayRemaining: z.boolean().default(false),
+  windowId: z.string().min(1).optional(),
+  inputs: z.record(z.string(), DesktopCuaFlowInputValueSchema).optional(),
+  focusPolicy: DesktopCuaFocusPolicySchema.optional(),
+  finalObserve: DesktopCuaFinalObserveSchema.optional(),
+});
+export type DesktopCuaFlowHealParams = z.infer<typeof DesktopCuaFlowHealParamsSchema>;
+export type DesktopCuaFlowHealInput = z.input<typeof DesktopCuaFlowHealParamsSchema>;
 
 export const DesktopCuaShutdownResultSchema = z.object({
   ok: z.boolean(),

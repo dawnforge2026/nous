@@ -743,7 +743,7 @@ describe("v0.7.4 Part D Multi-Component E2E: Native Desktop CUA (HubServer + Nod
     expect(missingNode?.capabilities.desktopCua?.unavailableReason).toBe("HELPER_UNAVAILABLE");
   }, 25_000);
 
-  it("2. L0 non-owner session is hard-blocked on ALL 12 nous_computer_* tools (including capabilities/apps/windows/snapshot/screenshot/launch_app)", async () => {
+  it("2. L0 non-owner session is hard-blocked on ALL 14 nous_computer_* tools (including capabilities/apps/windows/snapshot/screenshot/launch_app/script/flow)", async () => {
     const workRoot = makeWorkRoot("nous-v074-l0");
     const tracePath = join(workRoot, "helper-trace.jsonl");
     const helperScript = createMockDesktopCuaHelperScript(workRoot, tracePath);
@@ -774,7 +774,7 @@ describe("v0.7.4 Part D Multi-Component E2E: Native Desktop CUA (HubServer + Nod
     });
     const sessL0 = hub.orchestrator.createSession({ botId: l0Bot.id });
 
-    const allTwelveCalls: Array<{ name: string; args: Record<string, unknown> }> = [
+    const allThirteenCalls: Array<{ name: string; args: Record<string, unknown> }> = [
       { name: "nous_computer_capabilities", args: {} },
       { name: "nous_computer_apps", args: {} },
       { name: "nous_computer_windows", args: { appId: "com.apple.iphonesimulator" } },
@@ -790,9 +790,11 @@ describe("v0.7.4 Part D Multi-Component E2E: Native Desktop CUA (HubServer + Nod
         args: { windowId: "win_sim_101", bounds: { x: 0, y: 0, width: 800, height: 600 } },
       },
       { name: "nous_computer_launch_app", args: { appId: "com.apple.iphonesimulator" } },
+      { name: "nous_computer_script", args: { windowId: "win_sim_101", script: "await win.focus();" } },
+      { name: "nous_computer_flow", args: { action: "list" } },
     ];
 
-    for (const call of allTwelveCalls) {
+    for (const call of allThirteenCalls) {
       const res = await callMcpTool(hub, baseUrl, sessL0.id, call.name, call.args);
       expect(res.isError, `Expected ${call.name} to be blocked in L0`).toBe(true);
       expect(res.text).toContain("FORBIDDEN_BY_L0_POLICY");
@@ -1602,4 +1604,407 @@ describe("v0.7.4 Part D Multi-Component E2E: Native Desktop CUA (HubServer + Nod
     expect(disjointReport.violations).toEqual([]);
     expect(() => ensureProfilesPhysicallyIsolated(disjointPair)).not.toThrow();
   });
+
+  it("PR-1 E2E: executes sandboxed nous_computer_script & REST /computer/script end-to-end with delta_snapshot, 15m TTL ArtifactRef screenshot, and allow_l1 preflight cache", async () => {
+    const workRoot = makeWorkRoot("nous-pr1-cua-script-e2e");
+    const tracePath = join(workRoot, "helper-trace.jsonl");
+    const helperScript = createMockDesktopCuaHelperScript(workRoot, tracePath);
+    const { hub, baseUrl, wsNodeUrl, authHeaders } = await startHub(workRoot);
+
+    const agent = new NodeAgent({
+      nodeId: "node-cua-pr1-e2e",
+      hubWsUrl: wsNodeUrl,
+      keyDir: join(workRoot, "keys-pr1"),
+      allowedRoots: [workRoot],
+      desktopCuaHelperPath: helperScript,
+      profileRootDir: join(workRoot, "profile-pr1"),
+      desktopCuaPolicy: {
+        enabled: true,
+        mode: "allowlist_only",
+        allowlistApps: [{ appId: "com.apple.iphonesimulator", allowWrite: true }],
+      },
+    });
+    await agent.start();
+    cleanups.push(() => agent.stop());
+
+    const bot = hub.orchestrator.createBot({
+      name: "CuaPr1Bot",
+      defaultNodeId: "node-cua-pr1-e2e",
+      defaultProvider: "mock-acp",
+      defaultModel: "mock-model",
+      homeDir: workRoot,
+      permissionPolicy: "L1",
+    });
+    const session = hub.orchestrator.createSession({
+      botId: bot.id,
+      nodeId: "node-cua-pr1-e2e",
+      title: "PR1 Script E2E",
+    });
+
+    // Discover windows
+    const winsRes = await callMcpTool(hub, baseUrl, session.id, "nous_computer_windows", {});
+    expect(winsRes.isError).toBe(false);
+    const winId = String((winsRes.data?.windows as Array<{ windowId: string }>)[0]?.windowId);
+    expect(winId).toBeTruthy();
+
+    // Instrument callNodeRpc to verify allow_l1 cache hit across consecutive calls
+    const origCallNodeRpc = hub.callNodeRpc.bind(hub);
+    const seenRpcs: string[] = [];
+    hub.callNodeRpc = (async (nodeId, method, params, opts) => {
+      seenRpcs.push(method);
+      return origCallNodeRpc(nodeId, method, params, opts);
+    }) as typeof hub.callNodeRpc;
+
+    // 1. MCP nous_computer_script with finalObserve: "delta_snapshot"
+    const scriptSecret = "E2E_SecretTypedValue_8842";
+    const scriptRes1 = await callMcpTool(hub, baseUrl, session.id, "nous_computer_script", {
+      windowId: winId,
+      finalObserve: "delta_snapshot",
+      script: `
+        const snap = await win.snapshot({ filter: { role: "button", maxNodes: 5 } });
+        await win.click({ target: "@u1", snapshotId: snap.snapshotId });
+        await win.typeText({ target: "@u2", snapshotId: snap.snapshotId, text: "${scriptSecret}" });
+        await win.pressKey({ keys: ["Enter"] });
+        log("typed secret:", "${scriptSecret}");
+        return { initialSnap: snap.snapshotId, echoed: "${scriptSecret}" };
+      `,
+    });
+    expect(scriptRes1.isError).toBe(false);
+    expect(scriptRes1.text).not.toContain(scriptSecret);
+    expect(scriptRes1.data?.ok).toBe(true);
+    const summary1 = scriptRes1.data?.stateSummary as Record<string, unknown>;
+    expect(Number(summary1?.opsExecuted)).toBe(4);
+    expect(Number(summary1?.helperCalls)).toBeGreaterThanOrEqual(5);
+    expect(scriptRes1.data?.finalSnapshot).toBeTruthy();
+
+    // 2. Second MCP nous_computer_script with finalObserve: "screenshot" hits allow_l1 preflight cache
+    //    (NO second computer.preflight RPC) and materializes 15m TTL ArtifactRef with zero base64!
+    seenRpcs.length = 0;
+    const scriptRes2 = await callMcpTool(hub, baseUrl, session.id, "nous_computer_script", {
+      windowId: winId,
+      finalObserve: "screenshot",
+      screenshotFormat: "png",
+      script: `await win.focus(); return { focused: true };`,
+    });
+    expect(scriptRes2.isError).toBe(false);
+    expect(seenRpcs).toEqual(["computer.script"]); // preflight served from allow_l1 cache!
+    expect(scriptRes2.text).not.toContain(GOLDEN_SCREENSHOT_BASE64);
+    const shot2 = scriptRes2.data?.finalScreenshot as Record<string, unknown>;
+    expect(shot2?.base64).toBeUndefined();
+    expect(shot2?.artifactId).toBeTruthy();
+
+    // 3. REST POST /api/v1/nodes/:nodeId/computer/script works end-to-end too
+    const restRes = await fetch(
+      `${baseUrl}/api/v1/nodes/node-cua-pr1-e2e/computer/script`,
+      {
+        method: "POST",
+        headers: { ...authHeaders, "content-type": "application/json" },
+        body: JSON.stringify({
+          windowId: winId,
+          script: `await win.focus(); return { viaRest: true };`,
+          finalObserve: "none",
+        }),
+      },
+    );
+    expect(restRes.status).toBe(200);
+    const restBody = (await restRes.json()) as {
+      ok: boolean;
+      result: { viaRest: boolean };
+      stateSummary: { opsExecuted: number };
+    };
+    expect(restBody.ok).toBe(true);
+    expect(restBody.result).toEqual({ viaRest: true });
+    expect(restBody.stateSummary.opsExecuted).toBe(1);
+
+    // Confirm helper stayed persistent (single startup across all ops)
+    const trace = readHelperTrace(tracePath);
+    expect(trace.filter((e) => e.kind === "startup")).toHaveLength(1);
+  }, 30_000);
+
+  it("PR-2 E2E: full compile -> save -> run -> drift(needs_heal) -> heal(v1->v2, replayRemaining) -> completed lifecycle across MCP & REST", async () => {
+    const workRoot = makeWorkRoot("nous-pr2-cua-flow-e2e");
+    const driftHelperPath = join(workRoot, "mock-pr2-flow-helper.mjs");
+    writeFileSync(
+      driftHelperPath,
+      `import readline from "node:readline";
+if (process.argv.includes("--probe")) {
+  process.stdout.write(JSON.stringify({ available: true, provider: "macos-ax", backgroundInput: true, sessionState: "active" }) + "\\n");
+  process.exit(0);
+}
+const APP = {
+  appId: "com.apple.iphonesimulator",
+  pid: 7331,
+  processStartTimeMs: 1700000003000,
+  bundleId: "com.apple.iphonesimulator",
+  executablePath: "/Applications/Xcode.app/Contents/Developer/Applications/Simulator.app/Contents/MacOS/Simulator",
+  codeSignValid: true,
+  sensitiveCategory: "none",
+};
+let snapSeq = 0;
+let submitName = "Submit";
+let queryText = "";
+let statusText = "Idle";
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  const t = line.trim();
+  if (!t) return;
+  const req = JSON.parse(t);
+  const ok = (result) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: req.id, result }) + "\\n");
+  switch (req.method) {
+    case "capabilities":
+      ok({ available: true, provider: "macos-ax", backgroundInput: true, sessionState: "active" });
+      break;
+    case "apps":
+      ok({ apps: [{ app: APP, name: "Simulator", active: true, windowCount: 1 }] });
+      break;
+    case "windows":
+      ok({
+        windows: [{
+          windowId: "win_pr2_1",
+          pid: APP.pid,
+          processStartTimeMs: APP.processStartTimeMs,
+          title: "Simulator Flow Workspace",
+          app: APP,
+          bounds: { x: 0, y: 0, width: 1000, height: 800 },
+          dpiScale: 2,
+          minimized: false,
+          focused: true,
+          elevated: false,
+        }],
+      });
+      break;
+    case "snapshot":
+      snapSeq += 1;
+      ok({
+        snapshotId: "snap_pr2_" + snapSeq,
+        windowId: "win_pr2_1",
+        app: APP,
+        bounds: { x: 0, y: 0, width: 1000, height: 800 },
+        dpiScale: 2,
+        tree: [{
+          ref: "@u0",
+          role: "window",
+          name: "Simulator Flow Workspace",
+          children: [
+            { ref: "@u1", role: "button", name: "Search", interactive: true, enabled: true, bounds: { x: 20, y: 20, width: 80, height: 32 } },
+            { ref: "@u2", role: "text_field", name: "Query", value: queryText, interactive: true, enabled: true, bounds: { x: 120, y: 20, width: 200, height: 32 } },
+            { ref: "@u3", role: "button", name: submitName, interactive: true, enabled: true, bounds: { x: 340, y: 20, width: 90, height: 32 } },
+            { ref: "@u4", role: "static_text", name: "Status", value: statusText, bounds: { x: 20, y: 80, width: 300, height: 24 } },
+          ],
+        }],
+        redactedPasswordCount: 0,
+        nodeCount: 5,
+      });
+      break;
+    case "screenshot":
+      ok({
+        screenshotId: "shot_pr2_1",
+        windowId: "win_pr2_1",
+        app: APP,
+        mimeType: "image/png",
+        base64: "${GOLDEN_SCREENSHOT_BASE64}",
+        byteSize: Buffer.from("${GOLDEN_SCREENSHOT_BASE64}", "base64").length,
+        imageSizePx: { width: 1000, height: 800 },
+        windowBoundsLogical: { x: 0, y: 0, width: 1000, height: 800 },
+        dpiScale: 2,
+        redactedRegionsCount: 0,
+      });
+      break;
+    case "action":
+      if (req.params?.action === "press_key" && req.params?.keys?.[0] === "__RENAME_SUBMIT__") {
+        submitName = "Execute Search";
+      }
+      if ((req.params?.action === "type_text" || req.params?.action === "set_value") && typeof req.params?.text === "string") {
+        queryText = req.params.text;
+      }
+      if (req.params?.action === "click" && req.params?.target === "@u3") {
+        statusText = "Completed:" + queryText;
+      }
+      ok({ ok: true, action: req.params?.action ?? "click", windowId: "win_pr2_1", tierUsed: "a11y_semantic", focusChanged: false });
+      break;
+    case "shutdown":
+      ok({ ok: true });
+      process.exit(0);
+      break;
+    default:
+      ok({ ok: true });
+  }
+});
+`,
+      "utf8",
+    );
+
+    const { hub, baseUrl, wsNodeUrl, authHeaders } = await startHub(workRoot);
+    const agent = new NodeAgent({
+      nodeId: "node-cua-pr2-e2e",
+      hubWsUrl: wsNodeUrl,
+      keyDir: join(workRoot, "keys-pr2"),
+      allowedRoots: [workRoot],
+      desktopCuaHelperPath: driftHelperPath,
+      profileRootDir: join(workRoot, "profile-pr2"),
+      desktopCuaPolicy: {
+        enabled: true,
+        mode: "allowlist_only",
+        allowlistApps: [{ appId: "com.apple.iphonesimulator", allowWrite: true }],
+      },
+    });
+    await agent.start();
+    cleanups.push(() => agent.stop());
+
+    const bot = hub.orchestrator.createBot({
+      name: "CuaPr2Bot",
+      defaultNodeId: "node-cua-pr2-e2e",
+      defaultProvider: "mock-acp",
+      defaultModel: "mock-model",
+      homeDir: workRoot,
+      permissionPolicy: "L1",
+    });
+    const session = hub.orchestrator.createSession({
+      botId: bot.id,
+      nodeId: "node-cua-pr2-e2e",
+      title: "PR2 Flow E2E",
+    });
+
+    // 1. Perform initial actions to record per-window trajectory
+    await callMcpTool(hub, baseUrl, session.id, "nous_computer_windows", {});
+    const snap = await callMcpTool(hub, baseUrl, session.id, "nous_computer_snapshot", {
+      windowId: "win_pr2_1",
+      interactiveOnly: false,
+    });
+    const snapId = String(snap.data?.snapshotId);
+    await callMcpTool(hub, baseUrl, session.id, "nous_computer_click", {
+      windowId: "win_pr2_1",
+      target: "@u1",
+      snapshotId: snapId,
+    });
+    await callMcpTool(hub, baseUrl, session.id, "nous_computer_type_text", {
+      windowId: "win_pr2_1",
+      target: "@u2",
+      snapshotId: snapId,
+      text: "initial-secret-query",
+    });
+    await callMcpTool(hub, baseUrl, session.id, "nous_computer_click", {
+      windowId: "win_pr2_1",
+      target: "@u3",
+      snapshotId: snapId,
+    });
+
+    // 2. Compile & save into Knowledge Git (`desktop-flows/e2e-search.json`)
+    const compiled = await callMcpTool(hub, baseUrl, session.id, "nous_computer_flow", {
+      action: "compile",
+      windowId: "win_pr2_1",
+      slug: "e2e-search",
+      title: "E2E Search",
+      save: true,
+      assertions: [
+        {
+          kind: "element_value_contains",
+          locators: [{ strategy: "role_name", role: "static_text", name: "Status" }],
+          expected: "Completed:",
+        },
+      ],
+    });
+    expect(compiled.isError).toBe(false);
+    expect(compiled.text).not.toContain("initial-secret-query");
+    expect(compiled.text).not.toMatch(/@u\d+/);
+    const compiledFlow = compiled.data?.flow as {
+      version: number;
+      steps: Array<{ id: string; locators?: Array<{ strategy: string }> }>;
+    };
+    expect(compiledFlow.version).toBe(1);
+    expect(compiledFlow.steps).toHaveLength(3);
+
+    // Narrow step 3 locators to role_name only (to deterministically test drift -> needs_heal)
+    const narrowedSteps = compiledFlow.steps.map((s, idx) =>
+      idx === 2
+        ? {
+            ...s,
+            timeoutMs: 180,
+            locators: [{ strategy: "role_name", role: "button", name: "Submit" }],
+          }
+        : s,
+    );
+    const savedNarrow = await callMcpTool(hub, baseUrl, session.id, "nous_computer_flow", {
+      action: "save",
+      slug: "e2e-search",
+      flow: { ...(compiled.data?.flow as Record<string, unknown>), steps: narrowedSteps },
+    });
+    expect(savedNarrow.isError).toBe(false);
+
+    // 3. Replay compiled flow (0-LLM, 0-Worker, 1-RPC) with screenshot ArtifactRef
+    const run1 = await callMcpTool(hub, baseUrl, session.id, "nous_computer_flow", {
+      action: "run",
+      slug: "e2e-search",
+      windowId: "win_pr2_1",
+      inputs: { query: "replay-run-1" },
+      finalObserve: "screenshot",
+      screenshotFormat: "png",
+    });
+    expect(run1.isError).toBe(false);
+    expect(run1.data?.status).toBe("completed");
+    expect(run1.data?.assertionsPassed).toBe(1);
+    expect(run1.text).not.toContain(GOLDEN_SCREENSHOT_BASE64);
+    expect((run1.data?.finalScreenshot as Record<string, unknown>)?.artifactId).toBeTruthy();
+
+    // 4. Trigger UI label drift ("Submit" -> "Execute Search") -> needs_heal with recoverySnapshot
+    await callMcpTool(hub, baseUrl, session.id, "nous_computer_press_key", {
+      windowId: "win_pr2_1",
+      keys: ["__RENAME_SUBMIT__"],
+    });
+    const runDrifted = await callMcpTool(hub, baseUrl, session.id, "nous_computer_flow", {
+      action: "run",
+      slug: "e2e-search",
+      windowId: "win_pr2_1",
+      inputs: { query: "replay-run-2" },
+      finalObserve: "none",
+    });
+    expect(runDrifted.isError).toBe(false);
+    expect(runDrifted.data?.status).toBe("needs_heal");
+    const healCtx = runDrifted.data?.healContext as {
+      failedStepIndex: number;
+      failedStepId: string;
+      recoverySnapshot?: { snapshotId: string };
+    };
+    expect(healCtx.failedStepIndex).toBe(2);
+    expect(healCtx.recoverySnapshot?.snapshotId).toBeTruthy();
+
+    // 5. Single-point heal (v1 -> v2) with replayRemaining: true -> completed PASS!
+    const healed = await callMcpTool(hub, baseUrl, session.id, "nous_computer_flow", {
+      action: "heal",
+      slug: "e2e-search",
+      stepId: healCtx.failedStepId,
+      expectedVersion: 1,
+      locators: [{ strategy: "role_name", role: "button", name: "Execute Search" }],
+      replayRemaining: true,
+      windowId: "win_pr2_1",
+      inputs: { query: "replay-run-2" },
+      finalObserve: "none",
+    });
+    expect(healed.isError).toBe(false);
+    expect((healed.data?.flow as { version: number }).version).toBe(2);
+    expect((healed.data?.runResult as { status: string }).status).toBe("completed");
+    expect((healed.data?.runResult as { assertionsPassed: number }).assertionsPassed).toBe(1);
+
+    // 6. REST GET & RUN verify persisted v2 flow runs cleanly
+    const restGet = await fetch(`${baseUrl}/api/v1/computer/flows/e2e-search`, {
+      headers: authHeaders,
+    });
+    expect(restGet.status).toBe(200);
+    expect(((await restGet.json()) as { flow: { version: number } }).flow.version).toBe(2);
+
+    const restRun = await fetch(
+      `${baseUrl}/api/v1/nodes/node-cua-pr2-e2e/computer/flows/e2e-search/run`,
+      {
+        method: "POST",
+        headers: { ...authHeaders, "content-type": "application/json" },
+        body: JSON.stringify({
+          windowId: "win_pr2_1",
+          inputs: { query: "via-rest-v2" },
+          finalObserve: "none",
+        }),
+      },
+    );
+    expect(restRun.status).toBe(200);
+    expect(((await restRun.json()) as { status: string }).status).toBe("completed");
+  }, 30_000);
 });

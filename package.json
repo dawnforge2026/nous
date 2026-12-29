@@ -26,6 +26,7 @@
     "test:e2e:harness": "node e2e/harness-e2e.mjs",
     "test:e2e": "pnpm test:e2e:cli && pnpm test:e2e:web && pnpm test:e2e:desktop && pnpm test:e2e:harness",
     "verify": "pnpm build && pnpm typecheck && pnpm test && pnpm test:rust",
+    "bench:desktop-cua": "node scripts/bench-desktop-cua.mjs",
     "spike:all": "pnpm --filter @nous/spikes run spike:all"
   },
   "devDependencies": {

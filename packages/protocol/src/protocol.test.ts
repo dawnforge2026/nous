@@ -82,6 +82,7 @@ import {
   resolveToolGroupsInput,
   ScheduleWakeupInputSchema,
   DelegationWakePolicySchema,
+  DESKTOP_CUA_FLOW_SLUG_REGEX,
   DESKTOP_CUA_JSONRPC_ERROR_CODES,
   DESKTOP_CUA_PASSWORD_REDACTED,
   DesktopCuaA11yNodeSchema,
@@ -95,6 +96,17 @@ import {
   DesktopCuaCapabilitiesParamsSchema,
   DesktopCuaCapabilitiesSchema,
   DesktopCuaErrorCodeSchema,
+  DesktopCuaFinalObserveSchema,
+  DesktopCuaFlowAssertionSchema,
+  DesktopCuaFlowCompileParamsSchema,
+  DesktopCuaFlowHealParamsSchema,
+  DesktopCuaFlowInputFieldSchema,
+  DesktopCuaFlowLocatorSchema,
+  DesktopCuaFlowRunParamsSchema,
+  DesktopCuaFlowRunResultSchema,
+  DesktopCuaFlowSchema,
+  DesktopCuaFlowStepOpSchema,
+  DesktopCuaFlowStepSchema,
   DesktopCuaFocusPolicySchema,
   DesktopCuaHelperErrorResponseSchema,
   DesktopCuaHelperRequestSchema,
@@ -108,10 +120,14 @@ import {
   DesktopCuaRectSchema,
   DesktopCuaScreenshotParamsSchema,
   DesktopCuaScreenshotResultSchema,
+  DesktopCuaScriptParamsSchema,
+  DesktopCuaScriptResultSchema,
   DesktopCuaSensitiveCategorySchema,
   DesktopCuaShutdownResultSchema,
+  DesktopCuaSnapshotFilterSchema,
   DesktopCuaSnapshotParamsSchema,
   DesktopCuaSnapshotResultSchema,
+  DesktopCuaStateSummarySchema,
   DesktopCuaTreeDiffSchema,
   DesktopCuaVerifiedAppIdentitySchema,
   DesktopCuaWindowInfoSchema,
@@ -3475,5 +3491,293 @@ describe("@nous/protocol schemas", () => {
     const report = assertProfilesPhysicallyIsolated([workShared, homeShared]);
     expect(report.isolated).toBe(false);
     expect(report.violations.some((v) => v.includes("overlapping piAgentDir"))).toBe(true);
+  });
+
+  it("Desktop CUA PR-1: validates script, stateSummary, finalObserve, snapshot filter schemas, computer.script RPC & failover mutation safety", () => {
+    expect(DesktopCuaFinalObserveSchema.parse(undefined)).toBe("delta_snapshot");
+    expect(DesktopCuaFinalObserveSchema.unwrap().options).toEqual([
+      "delta_snapshot",
+      "snapshot",
+      "screenshot",
+      "none",
+    ]);
+
+    const filter = DesktopCuaSnapshotFilterSchema.parse({
+      role: "  button ",
+      nameContains: " Save ",
+      maxNodes: 25,
+    });
+    expect(filter).toEqual({ role: "button", nameContains: "Save", maxNodes: 25 });
+    expect(DesktopCuaSnapshotFilterSchema.safeParse({ maxNodes: 0 }).success).toBe(false);
+    expect(DesktopCuaSnapshotFilterSchema.safeParse({ maxNodes: 501 }).success).toBe(false);
+
+    const snapWithFilter = DesktopCuaSnapshotParamsSchema.parse({
+      windowId: "win-1",
+      filter: { role: "button", maxNodes: 10 },
+    });
+    expect(snapWithFilter.filter).toEqual({ role: "button", maxNodes: 10 });
+
+    const scriptParams = DesktopCuaScriptParamsSchema.parse({
+      windowId: "win-1",
+      script: "await win.focus(); return 1;",
+    });
+    expect(scriptParams).toMatchObject({
+      windowId: "win-1",
+      maxOps: 40,
+      timeoutMs: 25_000,
+      finalObserve: "delta_snapshot",
+    });
+    expect(
+      DesktopCuaScriptParamsSchema.safeParse({
+        windowId: "win-1",
+        script: "x".repeat(16_385),
+      }).success,
+    ).toBe(false);
+    expect(
+      DesktopCuaScriptParamsSchema.safeParse({
+        windowId: "win-1",
+        script: "return 1;",
+        maxOps: 81,
+      }).success,
+    ).toBe(false);
+    expect(
+      DesktopCuaScriptParamsSchema.safeParse({
+        windowId: "win-1",
+        script: "return 1;",
+        timeoutMs: 500,
+      }).success,
+    ).toBe(false);
+
+    const summary = DesktopCuaStateSummarySchema.parse({
+      windowId: "win-1",
+      appId: "com.example.app",
+      windowTitle: "Main",
+      focused: true,
+      opsExecuted: 3,
+      helperCalls: 4,
+      durationMs: 120,
+      lastSnapshotId: "snap-4",
+    });
+    expect(summary.opsExecuted).toBe(3);
+
+    const scriptResult = DesktopCuaScriptResultSchema.parse({
+      ok: true,
+      windowId: "win-1",
+      app: { appId: "com.example.app", pid: 42 },
+      result: { ok: true },
+      logs: ["step 1"],
+      stateSummary: summary,
+    });
+    expect(scriptResult.ok).toBe(true);
+    expect(scriptResult.logs).toEqual(["step 1"]);
+
+    // RPC registration, tool category, and Zero-Mutation Failover Gate
+    expect(RpcMethodSchemas["computer.script"]).toBe(DesktopCuaScriptParamsSchema);
+    expect(classifyToolCategory("computer.script")).toBe("computer");
+    expect(classifyToolCategory("nous_computer_script")).toBe("computer");
+    expect(isToolCallMutating({ name: "computer.script" })).toBe(true);
+    expect(isToolCallMutating({ name: "nous_computer_script" })).toBe(true);
+  });
+
+  it("validates Desktop CUA PR-2 compiled flow schemas, rejects @uN refs and disallowed ops, and wires RPC/failover guards", () => {
+    // Slug regex
+    expect(DESKTOP_CUA_FLOW_SLUG_REGEX.test("quick-search_1")).toBe(true);
+    expect(DESKTOP_CUA_FLOW_SLUG_REGEX.test("../escape")).toBe(false);
+    expect(DESKTOP_CUA_FLOW_SLUG_REGEX.test("Upper")).toBe(false);
+
+    // Valid stable locators across all 6 strategies
+    expect(
+      DesktopCuaFlowLocatorSchema.parse({ strategy: "role_name", role: "button", name: "Submit" }),
+    ).toMatchObject({ strategy: "role_name", role: "button", name: "Submit" });
+    expect(
+      DesktopCuaFlowLocatorSchema.parse({
+        strategy: "role_name_contains",
+        role: "button",
+        nameContains: "Sub",
+      }),
+    ).toMatchObject({ strategy: "role_name_contains" });
+    expect(
+      DesktopCuaFlowLocatorSchema.parse({
+        strategy: "role_description",
+        role: "button",
+        descriptionContains: "Run search",
+      }),
+    ).toMatchObject({ strategy: "role_description" });
+    expect(
+      DesktopCuaFlowLocatorSchema.parse({ strategy: "name_exact", name: "Submit" }),
+    ).toMatchObject({ strategy: "name_exact" });
+    expect(
+      DesktopCuaFlowLocatorSchema.parse({
+        strategy: "path_roles",
+        rolePath: ["window", "toolbar", "button"],
+        index: 1,
+      }),
+    ).toMatchObject({ strategy: "path_roles", index: 1 });
+    expect(
+      DesktopCuaFlowLocatorSchema.parse({
+        strategy: "window_norm_point",
+        pointNorm: { x: 0.5, y: 0.25 },
+      }),
+    ).toMatchObject({ strategy: "window_norm_point" });
+
+    // Strict ephemeral @uN ref rejection across every string field
+    expect(
+      DesktopCuaFlowLocatorSchema.safeParse({ strategy: "role_name", role: "button", name: "@u1" })
+        .success,
+    ).toBe(false);
+    expect(
+      DesktopCuaFlowLocatorSchema.safeParse({ strategy: "role_name", role: "@u2", name: "Submit" })
+        .success,
+    ).toBe(false);
+    expect(
+      DesktopCuaFlowLocatorSchema.safeParse({
+        strategy: "role_name_contains",
+        role: "button",
+        nameContains: "@U42",
+      }).success,
+    ).toBe(false);
+    expect(
+      DesktopCuaFlowLocatorSchema.safeParse({
+        strategy: "role_description",
+        role: "button",
+        descriptionContains: "@u9",
+      }).success,
+    ).toBe(false);
+    expect(
+      DesktopCuaFlowLocatorSchema.safeParse({
+        strategy: "path_roles",
+        rolePath: ["window", "@u3"],
+      }).success,
+    ).toBe(false);
+
+    // pointNorm strictly disallowed for non-window_norm_point strategies & missing required fields rejected
+    expect(
+      DesktopCuaFlowLocatorSchema.safeParse({
+        strategy: "role_name",
+        role: "button",
+        name: "Submit",
+        pointNorm: { x: 0.5, y: 0.5 },
+      }).success,
+    ).toBe(false);
+    expect(
+      DesktopCuaFlowLocatorSchema.safeParse({ strategy: "role_name", role: "button" }).success,
+    ).toBe(false);
+    expect(
+      DesktopCuaFlowLocatorSchema.safeParse({ strategy: "window_norm_point" }).success,
+    ).toBe(false);
+
+    // Allowlisted step ops exclude launch_app, move_resize, script
+    expect(DesktopCuaFlowStepOpSchema.options).toEqual([
+      "click",
+      "double_click",
+      "right_click",
+      "type_text",
+      "set_value",
+      "press_key",
+      "scroll",
+      "focus",
+      "wait_for",
+      "read_value",
+      "sleep",
+    ]);
+    for (const forbiddenOp of ["launch_app", "move_resize", "script"]) {
+      expect(DesktopCuaFlowStepOpSchema.safeParse(forbiddenOp).success).toBe(false);
+    }
+
+    // Input field, step, assertion, flow, compile/run/heal schemas
+    const field = DesktopCuaFlowInputFieldSchema.parse({
+      key: "search_query",
+      type: "string",
+      required: true,
+    });
+    expect(field.key).toBe("search_query");
+
+    const step = DesktopCuaFlowStepSchema.parse({
+      id: "step_1",
+      op: "click",
+      locators: [{ strategy: "role_name", role: "button", name: "Search" }],
+    });
+    expect(step.optional).toBe(false);
+
+    const assertion = DesktopCuaFlowAssertionSchema.parse({
+      kind: "window_title_contains",
+      expected: "Results",
+    });
+    expect(assertion.kind).toBe("window_title_contains");
+
+    const flow = DesktopCuaFlowSchema.parse({
+      slug: "quick-search",
+      title: "Quick Search",
+      appId: "com.example.app",
+      inputs: [field],
+      steps: [step],
+      assertions: [assertion],
+    });
+    expect(flow.version).toBe(1);
+    expect(flow.platform).toBe("any");
+
+    const runParams = DesktopCuaFlowRunParamsSchema.parse({
+      windowId: "win-1",
+      flow,
+      inputs: { search_query: "hello" },
+    });
+    expect(runParams.startStepIndex).toBe(0);
+    expect(runParams.timeoutMs).toBe(45_000);
+    expect(runParams.finalObserve).toBe("delta_snapshot");
+
+    const compileParams = DesktopCuaFlowCompileParamsSchema.parse({
+      windowId: "win-1",
+      slug: "quick-search",
+    });
+    expect(compileParams.maxTrajectoryEntries).toBe(64);
+
+    const healParams = DesktopCuaFlowHealParamsSchema.parse({
+      slug: "quick-search",
+      stepId: "step_1",
+      locators: [{ strategy: "role_name", role: "button", name: "Find" }],
+      replayRemaining: true,
+      windowId: "win-1",
+    });
+    expect(healParams.replayRemaining).toBe(true);
+
+    const runResult = DesktopCuaFlowRunResultSchema.parse({
+      status: "completed",
+      slug: "quick-search",
+      version: 1,
+      windowId: "win-1",
+      app: { appId: "com.example.app", pid: 42 },
+      stepsExecuted: 1,
+      totalSteps: 1,
+      assertionsPassed: 1,
+      totalAssertions: 1,
+      helperCalls: 2,
+      durationMs: 25,
+      outputs: {},
+      stateSummary: {
+        windowId: "win-1",
+        appId: "com.example.app",
+        opsExecuted: 1,
+        helperCalls: 2,
+        durationMs: 25,
+      },
+    });
+    expect(runResult.status).toBe("completed");
+
+    // RPC registration, tool category, and Zero-Mutation Failover Gate
+    expect(RpcMethodSchemas["computer.flow_run"]).toBe(DesktopCuaFlowRunParamsSchema);
+    expect(RpcMethodSchemas["computer.flow_compile"]).toBe(DesktopCuaFlowCompileParamsSchema);
+    expect(classifyToolCategory("computer.flow_run")).toBe("computer");
+    expect(classifyToolCategory("computer.flow_compile")).toBe("computer");
+    expect(classifyToolCategory("nous_computer_flow")).toBe("computer");
+    expect(isToolCallMutating({ name: "computer.flow_run" })).toBe(true);
+    expect(isToolCallMutating({ name: "computer.flow_compile" })).toBe(true);
+    expect(isToolCallMutating({ name: "nous_computer_flow" })).toBe(true);
+
+    // Zero node:* imports in Layer 0 packages/protocol/src/desktop-cua.ts
+    const desktopCuaSrc = readFileSync(
+      resolve(dirname(fileURLToPath(import.meta.url)), "desktop-cua.ts"),
+      "utf8",
+    );
+    expect(desktopCuaSrc).not.toMatch(/from\s+["']node:/);
   });
 });

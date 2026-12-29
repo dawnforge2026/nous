@@ -24,6 +24,6 @@ export function registerAllBuiltinMcpTools(ctx: HubContext): void {
   registerWorktreeMcpTools(ctx); // git (3)
   registerChannelScheduleDecisionMcpTools(ctx); // channel (1) + scheduling (3) + decisions (1) = 5
   registerBrowserCuaMcpTools(ctx); // browser (6)
-  registerDesktopCuaMcpTools(ctx); // computer (12)
+  registerDesktopCuaMcpTools(ctx); // computer (14)
   registerLifecycleMcpTools(ctx); // lifecycle opt-in (1)
 }
