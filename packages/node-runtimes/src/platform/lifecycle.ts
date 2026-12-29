@@ -497,14 +497,31 @@ export function spawnDetachedLifecycleProcess(opts: {
   extraEnv?: Record<string, string | undefined>;
   macosStrategy?: "detached" | "launchctl";
   windowsStrategy?: "detached" | "schtask";
+  /** Optional test/override for `systemd-run` path on Linux. */
+  systemdRunPath?: string | null;
+  /** Optional test/override for `setsid` path on Linux. */
+  setsidPath?: string | null;
 }): DetachedSpawnResult {
   const platform = currentPlatform();
   const nodeBin = opts.nodeBin ?? process.execPath;
   mkdirSync(dirname(opts.logPath), { recursive: true });
 
-  const useLinuxSystemd = platform === "linux" && probeLinuxUserSystemdAvailable();
-  const systemdRunPath = useLinuxSystemd ? findExecutableOnPath("systemd-run") : null;
-  const setsidPath = platform === "linux" ? findExecutableOnPath("setsid") : null;
+  const useLinuxSystemd =
+    opts.systemdRunPath !== undefined
+      ? Boolean(opts.systemdRunPath)
+      : platform === "linux" && probeLinuxUserSystemdAvailable();
+  const systemdRunPath =
+    opts.systemdRunPath !== undefined
+      ? opts.systemdRunPath
+      : useLinuxSystemd
+        ? findExecutableOnPath("systemd-run")
+        : null;
+  const setsidPath =
+    opts.setsidPath !== undefined
+      ? opts.setsidPath
+      : platform === "linux"
+        ? findExecutableOnPath("setsid")
+        : null;
 
   let plan = buildDetachedLifecycleSpawnSpec({
     operationId: opts.operationId,
@@ -525,25 +542,109 @@ export function spawnDetachedLifecycleProcess(opts: {
     safeChmod(plan.plistPath, 0o600);
   }
 
+  const buildFallbackPlan = () =>
+    buildDetachedLifecycleSpawnSpec({
+      operationId: opts.operationId,
+      nodeBin,
+      cliEntry: opts.cliEntry,
+      args: opts.args,
+      logPath: opts.logPath,
+      cwd: opts.cwd,
+      platform,
+      systemdRunPath: null,
+      setsidPath: null,
+      macosStrategy: "detached",
+      windowsStrategy: "detached",
+    });
+
+  const cleanEnv = sanitizeSubprocessEnv(process.env, opts.extraEnv);
+
+  const launchWithLogFd = (
+    spec: DetachedLifecycleSpawnPlan,
+    fd: number,
+    onAsyncError: (err: Error) => void,
+  ) => {
+    const child = spawn(spec.command, spec.args, {
+      cwd: spec.spawnOptions.cwd,
+      detached: spec.spawnOptions.detached,
+      windowsHide: spec.spawnOptions.windowsHide ?? true,
+      stdio: ["ignore", fd, fd],
+      env: cleanEnv,
+      shell: false,
+    });
+    child.once("error", onAsyncError);
+    child.unref();
+    return child;
+  };
+
+  const launchFallbackAsync = (primaryErr: Error) => {
+    try {
+      appendFileSync(
+        opts.logPath,
+        `[${new Date().toISOString()}] detached primary spawn (${plan.strategy}) failed: ${primaryErr.message}; falling back to direct detached node spawn\n`,
+        "utf-8",
+      );
+    } catch {
+      // ignore log append errors
+    }
+    const fallbackPlan = buildFallbackPlan();
+    let fallbackFd: number | null = null;
+    try {
+      fallbackFd = openSync(opts.logPath, "a", 0o600);
+      safeChmod(opts.logPath, 0o600);
+      launchWithLogFd(fallbackPlan, fallbackFd, (fallbackErr) => {
+        try {
+          appendFileSync(
+            opts.logPath,
+            `[${new Date().toISOString()}] detached fallback spawn failed: ${fallbackErr.message}\n`,
+            "utf-8",
+          );
+        } catch {
+          // ignore
+        }
+      });
+    } catch (fallbackErr) {
+      try {
+        appendFileSync(
+          opts.logPath,
+          `[${new Date().toISOString()}] detached fallback spawn threw: ${fallbackErr instanceof Error ? fallbackErr.message : String(fallbackErr)}\n`,
+          "utf-8",
+        );
+      } catch {
+        // ignore
+      }
+    } finally {
+      if (fallbackFd !== null) {
+        try {
+          closeSync(fallbackFd);
+        } catch {
+          // ignore
+        }
+      }
+    }
+  };
+
   const logFd = openSync(opts.logPath, "a", 0o600);
   safeChmod(opts.logPath, 0o600);
   try {
-    const cleanEnv = sanitizeSubprocessEnv(process.env, opts.extraEnv);
-    const launch = (spec: DetachedLifecycleSpawnPlan) => {
-      const child = spawn(spec.command, spec.args, {
-        cwd: spec.spawnOptions.cwd,
-        detached: spec.spawnOptions.detached,
-        windowsHide: spec.spawnOptions.windowsHide ?? true,
-        stdio: ["ignore", logFd, logFd],
-        env: cleanEnv,
-        shell: false,
-      });
-      child.unref();
-      return child;
-    };
-
     try {
-      const child = launch(plan);
+      let fellBack = false;
+      const child = launchWithLogFd(plan, logFd, (err) => {
+        if (!plan.strategy.endsWith("-detached") && !fellBack) {
+          fellBack = true;
+          launchFallbackAsync(err);
+        } else {
+          try {
+            appendFileSync(
+              opts.logPath,
+              `[${new Date().toISOString()}] detached spawn error: ${err.message}\n`,
+              "utf-8",
+            );
+          } catch {
+            // ignore
+          }
+        }
+      });
       return {
         pid: child.pid,
         strategy: plan.strategy,
@@ -553,21 +654,19 @@ export function spawnDetachedLifecycleProcess(opts: {
         plan,
       };
     } catch {
-      // Fallback to direct Node detached spawn when systemd-run/setsid/schtask fails to exec
-      plan = buildDetachedLifecycleSpawnSpec({
-        operationId: opts.operationId,
-        nodeBin,
-        cliEntry: opts.cliEntry,
-        args: opts.args,
-        logPath: opts.logPath,
-        cwd: opts.cwd,
-        platform,
-        systemdRunPath: null,
-        setsidPath: null,
-        macosStrategy: "detached",
-        windowsStrategy: "detached",
+      // Synchronous fallback to direct Node detached spawn when systemd-run/setsid/schtask fails to exec
+      plan = buildFallbackPlan();
+      const child = launchWithLogFd(plan, logFd, (err) => {
+        try {
+          appendFileSync(
+            opts.logPath,
+            `[${new Date().toISOString()}] detached fallback spawn error: ${err.message}\n`,
+            "utf-8",
+          );
+        } catch {
+          // ignore
+        }
       });
-      const child = launch(plan);
       return {
         pid: child.pid,
         strategy: plan.strategy,
@@ -1100,6 +1199,26 @@ export function normalizeReleaseTag(rawTag: string): string {
   return normalized;
 }
 
+function assertSafeReleaseBaseUrl(rawBaseUrl: string): string {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawBaseUrl);
+  } catch {
+    throw new Error(`INVALID_RELEASE_BASE_URL: "${rawBaseUrl}" is not a valid URL`);
+  }
+  const host = parsed.hostname.trim().toLowerCase().replace(/^\[|\]$/g, "");
+  const isLoopback = host === "127.0.0.1" || host === "localhost" || host === "::1";
+  if (parsed.protocol === "https:") {
+    return rawBaseUrl.replace(/\/+$/, "");
+  }
+  if (parsed.protocol === "http:" && isLoopback) {
+    return rawBaseUrl.replace(/\/+$/, "");
+  }
+  throw new Error(
+    `INSECURE_RELEASE_BASE_URL: Refusing non-HTTPS release base URL "${rawBaseUrl}" (http: is permitted only for loopback test servers)`,
+  );
+}
+
 /**
  * Downloads official release `SHA256SUMS.txt` + `nous-runtime-<tag>.tar.gz`,
  * enforces strict SHA-256 verification (fail-closed BEFORE extraction or install),
@@ -1110,15 +1229,17 @@ export async function downloadAndVerifyReleaseBundle(opts: {
   releaseBaseUrl?: string;
   stagingDir: string;
   fetchImpl?: typeof fetch;
+  timeoutMs?: number;
 }): Promise<VerifiedReleaseBundle> {
   const tag = normalizeReleaseTag(opts.releaseTag);
-  const baseUrl = (opts.releaseBaseUrl ?? DEFAULT_RELEASE_BASE_URL).replace(/\/+$/, "");
+  const baseUrl = assertSafeReleaseBaseUrl(opts.releaseBaseUrl ?? DEFAULT_RELEASE_BASE_URL);
   const assetName = `nous-runtime-${tag}.tar.gz`;
   const sumsUrl = `${baseUrl}/${encodeURIComponent(tag)}/SHA256SUMS.txt`;
   const assetUrl = `${baseUrl}/${encodeURIComponent(tag)}/${encodeURIComponent(assetName)}`;
   const doFetch = opts.fetchImpl ?? fetch;
+  const timeoutMs = opts.timeoutMs ?? 60_000;
 
-  const sumsRes = await doFetch(sumsUrl);
+  const sumsRes = await doFetch(sumsUrl, { signal: AbortSignal.timeout(timeoutMs) });
   if (!sumsRes.ok) {
     throw new Error(`RELEASE_CHECKSUMS_FETCH_FAILED: HTTP ${sumsRes.status} from ${sumsUrl}`);
   }
@@ -1131,7 +1252,7 @@ export async function downloadAndVerifyReleaseBundle(opts: {
     );
   }
 
-  const assetRes = await doFetch(assetUrl);
+  const assetRes = await doFetch(assetUrl, { signal: AbortSignal.timeout(Math.max(timeoutMs, 120_000)) });
   if (!assetRes.ok) {
     throw new Error(`RELEASE_ASSET_FETCH_FAILED: HTTP ${assetRes.status} from ${assetUrl}`);
   }
@@ -1227,8 +1348,14 @@ async function prepareLocalSource(opts: {
 
   // Fallback: treat fromLocal as a Git ref inside installDir
   if (opts.installDir && existsSync(join(opts.installDir, ".git"))) {
+    const cleanRef = opts.fromLocal.trim();
+    if (!cleanRef || cleanRef.startsWith("-")) {
+      throw new Error(
+        `INVALID_LOCAL_SOURCE_REF: Git ref "${opts.fromLocal}" must be non-empty and must not start with '-'`,
+      );
+    }
     try {
-      await execFileAsync("git", ["-C", opts.installDir, "rev-parse", "--verify", opts.fromLocal], {
+      await execFileAsync("git", ["-C", opts.installDir, "rev-parse", "--verify", "--end-of-options", cleanRef], {
         timeout: 10_000,
         shell: false,
         env: sanitizeSubprocessEnv(process.env),
@@ -1242,7 +1369,7 @@ async function prepareLocalSource(opts: {
     mkdirSync(opts.stagingDir, { recursive: true });
     await execFileAsync(
       "git",
-      ["-C", opts.installDir, "worktree", "add", "--detach", wtDir, opts.fromLocal],
+      ["-C", opts.installDir, "worktree", "add", "--detach", wtDir, cleanRef],
       {
         timeout: 30_000,
         shell: false,
