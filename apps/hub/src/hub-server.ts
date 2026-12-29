@@ -187,6 +187,7 @@ import {
   isLoopbackBindHost,
   isWildcardBindHost,
   MAX_ARTIFACT_UPLOAD_BYTES,
+  parseSafeRequestHost,
 } from "./utils/http-helpers.js";
 import { hasGitPathSegment, isUnderRemoteRoot, normalizeRemotePath } from "./utils/path-git.js";
 import {
@@ -884,7 +885,8 @@ export class HubServer {
         return `http://${dialHost}:${this.boundPort}`;
       },
       resolveRequestBaseUrl: (headers) => this.resolveRequestBaseUrl(headers),
-      isOriginAllowed: (origin, requestHost) => this.isOriginAllowed(origin, requestHost),
+      isOriginAllowed: (origin, requestHost, requestScheme) =>
+        this.isOriginAllowed(origin, requestHost, requestScheme),
       isControlRequestAuthorized: (headers, queryToken) =>
         this.isControlRequestAuthorized(headers, queryToken),
       resolveControlAuth: (headers, queryToken) =>
@@ -1004,6 +1006,13 @@ export class HubServer {
       jitter: opts.cliQuotaJitter,
       initialPolicy: opts.providerQuotaPolicy,
       backgroundRefreshIntervalMs: opts.quotaBackgroundRefreshIntervalMs,
+      allowedTokenDirs: opts.customQuotaAllowedTokenDirs,
+      hubInternalPaths: [
+        ...(opts.dbPath && opts.dbPath !== ":memory:" ? [resolve(opts.dbPath)] : []),
+        resolve(resolvedArtifactDir),
+        resolve(resolvedKnowledgeDir),
+        ...(opts.keysDir ? [resolve(opts.keysDir)] : []),
+      ],
     });
     services.nativeCapabilities = new HubNativeCapabilitiesService(this.ctx);
 
@@ -1124,10 +1133,12 @@ export class HubServer {
       return this.configuredPublicBaseUrl;
     }
     if (isWildcardBindHost(this.host) && headers?.host?.trim()) {
-      const rawHost = headers.host.trim();
-      const rawProto = headers.xForwardedProto?.split(",")[0]?.trim().toLowerCase();
-      const proto = rawProto === "https" ? "https" : "http";
-      return `${proto}://${rawHost}`;
+      const safeHost = parseSafeRequestHost(headers.host);
+      if (safeHost) {
+        const rawProto = headers.xForwardedProto?.split(",")[0]?.trim().toLowerCase();
+        const proto = rawProto === "https" ? "https" : "http";
+        return `${proto}://${safeHost}`;
+      }
     }
     return this.baseUrl;
   }
@@ -1178,7 +1189,11 @@ export class HubServer {
     this.channelRoutes.push(rule);
   }
 
-  public isOriginAllowed(origin: string, requestHost?: string): boolean {
+  public isOriginAllowed(
+    origin: string,
+    requestHost?: string,
+    requestScheme?: "http:" | "https:",
+  ): boolean {
     const norm = origin.trim().replace(/\/$/, "").toLowerCase();
     if (!norm) return false;
     if (this.extraAllowedOrigins.has(norm)) return true;
@@ -1186,8 +1201,12 @@ export class HubServer {
     if (requestHost?.trim()) {
       try {
         const parsed = new URL(norm);
+        const schemeOk = requestScheme
+          ? parsed.protocol === requestScheme
+          : parsed.protocol === "http:" || parsed.protocol === "https:";
         if (
           (parsed.protocol === "http:" || parsed.protocol === "https:") &&
+          schemeOk &&
           parsed.host.toLowerCase() === requestHost.trim().toLowerCase()
         ) {
           return true;
@@ -1207,10 +1226,11 @@ export class HubServer {
       "https://nous-app.localhost",
     ]);
     if (port > 0) {
-      defaults.add(`http://127.0.0.1:${port}`);
-      defaults.add(`http://localhost:${port}`);
+      const loopbackScheme = requestScheme ?? "http:";
+      defaults.add(`${loopbackScheme}//127.0.0.1:${port}`);
+      defaults.add(`${loopbackScheme}//localhost:${port}`);
       if (!isWildcardBindHost(this.host)) {
-        defaults.add(`http://${this.host.toLowerCase()}:${port}`);
+        defaults.add(`${loopbackScheme}//${this.host.toLowerCase()}:${port}`);
       }
     }
     return defaults.has(norm);
@@ -1358,7 +1378,8 @@ export class HubServer {
     attachWsUpgradeRouter(this.server, this.wss, {
       nodeWss: this.nodeWss,
       getBoundPort: () => this.boundPort,
-      isOriginAllowed: (origin, reqHost) => this.isOriginAllowed(origin, reqHost),
+      isOriginAllowed: (origin, reqHost, reqScheme) =>
+        this.isOriginAllowed(origin, reqHost, reqScheme),
       isControlRequestAuthorized: (headers, queryToken) =>
         this.isControlRequestAuthorized(headers, queryToken),
       resolveControlAuth: (headers, queryToken) =>

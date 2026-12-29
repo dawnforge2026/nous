@@ -1,4 +1,5 @@
 import type { Hono } from "hono";
+import { z } from "zod";
 import { WebhookChannelAdapter } from "@nous/channel-webhook";
 import { GuardrailError, IdempotencyConflictError } from "@nous/core-engine";
 import { KnowledgeGuardError } from "@nous/knowledge";
@@ -15,10 +16,31 @@ import {
 } from "../services/relay-tunnel.js";
 import {
   acceptsGzipEncoding,
+  getRequestClientIp,
+  getRequestScheme,
   gzipAsync,
   HUB_JSON_GZIP_MIN_BYTES,
+  isRequestHttps,
+  parseJsonObjectBody,
+  SlidingWindowRateLimiter,
 } from "../utils/http-helpers.js";
 import { NodeNotConnectedError } from "../ws/node-bridge.js";
+
+const AuthSessionBodySchema = z.object({
+  token: z.string().optional(),
+});
+
+const McpJsonRpcItemSchema = z.object({
+  jsonrpc: z.string().optional(),
+  id: z.union([z.string(), z.number(), z.null()]).optional(),
+  method: z.string().optional(),
+  params: z.record(z.string(), z.unknown()).optional(),
+});
+
+const McpJsonRpcBodySchema = z.union([
+  McpJsonRpcItemSchema,
+  z.array(McpJsonRpcItemSchema).min(1),
+]);
 
 export const MAX_WEBHOOK_BODY_BYTES = 1024 * 1024; // 1 MiB
 
@@ -77,6 +99,15 @@ function mergeVaryOrigin(existing: string | null): string {
  * (exempting signed `GET`/`HEAD /api/v1/artifacts/:id?token=...`).
  */
 export function registerMiddlewareAndPreAuthRoutes(app: Hono, ctx: HubContext): void {
+  const authSessionFailureLimiter = new SlidingWindowRateLimiter({
+    windowMs: 60_000,
+    maxAttempts: 15,
+  });
+  const authSessionTotalLimiter = new SlidingWindowRateLimiter({
+    windowMs: 60_000,
+    maxAttempts: 60,
+  });
+
   app.onError((err, c) => {
     if (err instanceof IdempotencyConflictError) {
       return c.json({ error: "IDEMPOTENCY_CONFLICT", message: err.message }, 409);
@@ -111,8 +142,9 @@ export function registerMiddlewareAndPreAuthRoutes(app: Hono, ctx: HubContext): 
   // Strict Origin allowlist CORS (never reflect arbitrary untrusted Origins)
   app.use("*", async (c, next) => {
     const origin = c.req.header("origin");
+    const reqScheme = getRequestScheme(c);
     const allowedOrigin =
-      origin && ctx.isOriginAllowed(origin, c.req.header("host")) ? origin : null;
+      origin && ctx.isOriginAllowed(origin, c.req.header("host"), reqScheme) ? origin : null;
     if (origin) {
       if (allowedOrigin) {
         c.header("Access-Control-Allow-Origin", allowedOrigin);
@@ -171,19 +203,31 @@ export function registerMiddlewareAndPreAuthRoutes(app: Hono, ctx: HubContext): 
     if (!ctx.tools.verifySessionToken(sessionId, token)) {
       return c.json({ error: "UNAUTHORIZED_MCP_SESSION" }, 401);
     }
-    const rawBody = (await c.req.json()) as
-      | {
-          jsonrpc?: string;
-          id?: string | number | null;
-          method?: string;
-          params?: Record<string, unknown>;
-        }
-      | Array<{
-          jsonrpc?: string;
-          id?: string | number | null;
-          method?: string;
-          params?: Record<string, unknown>;
-        }>;
+    let parsedJson: unknown;
+    try {
+      parsedJson = await c.req.json();
+    } catch (err) {
+      return c.json(
+        {
+          error: "VALIDATION_ERROR",
+          message: err instanceof Error ? err.message : "Invalid JSON body",
+        },
+        400,
+      );
+    }
+    const validated = McpJsonRpcBodySchema.safeParse(parsedJson);
+    if (!validated.success) {
+      return c.json(
+        {
+          error: "VALIDATION_ERROR",
+          message: validated.error.issues
+            .map((i) => `${i.path.join(".") || "body"}: ${i.message}`)
+            .join("; "),
+        },
+        400,
+      );
+    }
+    const rawBody = validated.data;
     if (Array.isArray(rawBody)) {
       const responses: Array<Record<string, unknown>> = [];
       for (const item of rawBody) {
@@ -263,17 +307,50 @@ export function registerMiddlewareAndPreAuthRoutes(app: Hono, ctx: HubContext): 
 
   // One-time Token -> HttpOnly Session Cookie login endpoint for Web PWA / Tauri
   app.post("/api/v1/auth/session", async (c) => {
-    const body = (await c.req.json().catch(() => ({}))) as { token?: string };
-    const provided = typeof body.token === "string" ? body.token.trim() : "";
+    const clientIp = getRequestClientIp(c);
+    const failCheck = authSessionFailureLimiter.check(clientIp);
+    const totalCheck = authSessionTotalLimiter.check(clientIp);
+    if (!failCheck.allowed || !totalCheck.allowed) {
+      const retryAfter = Math.max(failCheck.retryAfterSec, totalCheck.retryAfterSec, 1);
+      c.header("Retry-After", String(retryAfter));
+      return c.json(
+        {
+          error: "RATE_LIMITED",
+          message: "Too many authentication attempts; please retry later",
+        },
+        429,
+      );
+    }
+    authSessionTotalLimiter.record(clientIp);
+
+    const parsedObj = await parseJsonObjectBody(c);
+    if (!parsedObj.ok) {
+      authSessionFailureLimiter.record(clientIp);
+      return parsedObj.response;
+    }
+    const validated = AuthSessionBodySchema.safeParse(parsedObj.value);
+    if (!validated.success) {
+      authSessionFailureLimiter.record(clientIp);
+      return c.json(
+        {
+          error: "VALIDATION_ERROR",
+          message: validated.error.issues
+            .map((i) => `${i.path.join(".") || "body"}: ${i.message}`)
+            .join("; "),
+        },
+        400,
+      );
+    }
+
+    const provided = typeof validated.data.token === "string" ? validated.data.token.trim() : "";
     if (!provided || !timingSafeTokenEqual(provided, ctx.apiToken)) {
+      authSessionFailureLimiter.record(clientIp);
       return c.json({ error: "UNAUTHORIZED" }, 401);
     }
     const maxAgeSec = 7 * 24 * 60 * 60;
     const expiresAt = Date.now() + maxAgeSec * 1000;
     const signed = signSessionCookie(ctx.cookieSecret, expiresAt);
-    const isHttps =
-      c.req.header("x-forwarded-proto") === "https" || c.req.url.startsWith("https://");
-    const securePart = isHttps ? "; Secure" : "";
+    const securePart = isRequestHttps(c) ? "; Secure" : "";
     c.header(
       "Set-Cookie",
       `${SESSION_COOKIE_NAME}=${encodeURIComponent(signed)}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${maxAgeSec}${securePart}`,
@@ -282,9 +359,10 @@ export function registerMiddlewareAndPreAuthRoutes(app: Hono, ctx: HubContext): 
   });
 
   app.delete("/api/v1/auth/session", (c) => {
+    const securePart = isRequestHttps(c) ? "; Secure" : "";
     c.header(
       "Set-Cookie",
-      `${SESSION_COOKIE_NAME}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0`,
+      `${SESSION_COOKIE_NAME}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0${securePart}`,
     );
     return c.json({ ok: true });
   });
@@ -431,6 +509,9 @@ export function registerMiddlewareAndPreAuthRoutes(app: Hono, ctx: HubContext): 
           reqPath === "/api/v1/nodes/enroll-token" ||
           /^\/api\/v1\/nodes\/[^/]+\/cli-versions\/update$/.test(reqPath) ||
           reqPath === "/api/v1/settings/provider-quota" ||
+          reqPath === "/api/v1/cli-quota/custom-providers" ||
+          reqPath.startsWith("/api/v1/cli-quota/custom-providers/") ||
+          reqPath === "/api/v1/observatory/compact" ||
           reqPath === "/api/v1/devices/pairing-tickets" ||
           /^\/api\/v1\/devices\/[^/]+\/revoke$/.test(reqPath))) ||
       (method === "DELETE" && /^\/api\/v1\/bots\/[^/]+$/.test(reqPath));
