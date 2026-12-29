@@ -19,6 +19,7 @@ async function connectMockNode(opts: {
   wsUrl: string;
   nodeId: string;
   keyPair?: { publicKeyPem: string; privateKeyPem: string };
+  capabilities?: Record<string, unknown>;
   onRpc: (method: string, params: unknown) => unknown | Promise<unknown>;
 }): Promise<{ ws: WebSocket; sendNotification: (method: string, params: unknown) => void; close: () => Promise<void> }> {
   const { publicKeyPem, privateKeyPem } = opts.keyPair ?? generateEd25519KeyPair();
@@ -48,7 +49,7 @@ async function connectMockNode(opts: {
               platform: "linux",
               arch: "x64",
               publicKey: publicKeyPem,
-              capabilities: {
+              capabilities: opts.capabilities ?? {
                 acpProviders: ["agy-acp", "claude-acp"],
                 osSandbox: "none",
                 cow: "none",
@@ -465,5 +466,145 @@ describe("Hub REST & WS: Native ACP Capabilities, Modes, L0 Guard, Tier 4 Slash 
     expect(liveSnap.availableCommands.map((c) => c.name)).toEqual(["compact", "custom-live-cmd"]);
     // Persisted session mode still reflected cleanly
     expect(liveSnap.currentModeId).toBe("plan");
+  });
+
+  it("replaces stale hardcoded agy-acp catalog models with live discovered availableModels, normalizes claude-code-acp -> claude-acp, and clears stale session capabilities on cross-CLI provider switch", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "nous-hub-live-models-"));
+    cleanups.push(async () => {
+      rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    });
+
+    const hub = new HubServer({
+      dbPath: join(dir, "hub.db"),
+      artifactDir: join(dir, "artifacts"),
+      knowledgeDir: join(dir, "knowledge"),
+      apiToken: "live-models-token",
+    });
+    await hub.start();
+    cleanups.push(async () => {
+      await hub.stop();
+    });
+
+    const keyPair = generateEd25519KeyPair();
+    hub.orchestrator.upsertNode({
+      id: "node-live-models",
+      name: "Live Models Node",
+      platform: "linux",
+      arch: "x64",
+      publicKey: keyPair.publicKeyPem,
+      capabilities: {
+        acpProviders: ["agy-acp", "pi-acp", "claude-code-acp"],
+        providerModels: {
+          "pi-acp": [
+            { id: "anthropic/claude-sonnet-4", label: "Claude Sonnet 4 (Pi)", contextWindowTokens: 200_000 },
+          ],
+        },
+        osSandbox: "none",
+        cow: "none",
+        herdrCore: false,
+        agentBrowser: false,
+      },
+      allowedRoots: [dir],
+    });
+
+    const node = await connectMockNode({
+      wsUrl: hub.wsNodeUrl,
+      nodeId: "node-live-models",
+      keyPair,
+      capabilities: {
+        acpProviders: ["agy-acp", "pi-acp", "claude-code-acp"],
+        providerModels: {
+          "pi-acp": [
+            { id: "anthropic/claude-sonnet-4", label: "Claude Sonnet 4 (Pi)", contextWindowTokens: 200_000 },
+          ],
+        },
+        osSandbox: "none",
+        cow: "none",
+        herdrCore: false,
+        agentBrowser: false,
+      },
+      onRpc: () => ({}),
+    });
+    cleanups.push(async () => {
+      await node.close();
+    });
+
+    const bot = hub.orchestrator.createBot({
+      name: "agy-bot",
+      defaultNodeId: "node-live-models",
+      defaultProvider: "agy-acp",
+      defaultModel: "gemini-3-pro",
+      permissionPolicy: "L1",
+      homeDir: dir,
+    });
+    const sess = hub.orchestrator.createSession({ botId: bot.id });
+    const headers = {
+      authorization: "Bearer live-models-token",
+      "content-type": "application/json",
+    };
+
+    // Push live agy-acp capabilities with real discovered models & efforts
+    node.sendNotification("session.native_meta", {
+      nodeId: "node-live-models",
+      sessionId: sess.id,
+      snapshot: {
+        provider: "agy-acp",
+        source: "live",
+        availableCommands: [],
+        availableModes: [
+          { id: "default", name: "Default", semantic: "default", requiresWritePermission: false },
+          { id: "plan", name: "Plan", semantic: "plan", requiresWritePermission: false },
+        ],
+        currentModeId: "default",
+        extraConfigOptions: [],
+        availableModels: [
+          { id: "gemini-3-pro", label: "Gemini 3 Pro" },
+          { id: "gemini-3-flash", label: "Gemini 3 Flash" },
+        ],
+        availableEfforts: ["low", "medium", "high", "xhigh"],
+        supportsCompact: true,
+        updatedAt: Date.now(),
+      },
+    });
+    await new Promise((r) => setTimeout(r, 100));
+
+    const catalogRes = await fetch(`${hub.baseUrl}/api/v1/providers/models`, { headers });
+    expect(catalogRes.status).toBe(200);
+    const catalog = (await catalogRes.json()) as {
+      providers: Array<{ id: string; availableOnNodes: string[]; models: Array<{ id: string }> }>;
+    };
+
+    // 1. agy-acp now shows live discovered models instead of stale hardcoded placeholders
+    const agyEntry = catalog.providers.find((p) => p.id === "agy-acp");
+    expect(agyEntry?.models.map((m) => m.id)).toEqual(["gemini-3-pro", "gemini-3-flash"]);
+    // 2. pi-acp retains live providerModels discovery
+    const piEntry = catalog.providers.find((p) => p.id === "pi-acp");
+    expect(piEntry?.models.map((m) => m.id)).toContain("anthropic/claude-sonnet-4");
+    // 3. claude-code-acp is normalized cleanly to claude-acp
+    const claudeEntry = catalog.providers.find((p) => p.id === "claude-acp");
+    expect(claudeEntry?.availableOnNodes).toContain("node-live-models");
+    expect(catalog.providers.some((p) => p.id === "claude-code-acp")).toBe(false);
+
+    // 4. Cross-provider switch clears stale agy-acp session snapshot so native-capabilities reflects pi-acp
+    const swRes = await fetch(`${hub.baseUrl}/api/v1/sessions/${sess.id}/switch-model`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        provider: "pi-acp",
+        model: "anthropic/claude-sonnet-4",
+        effort: "off",
+      }),
+    });
+    expect(swRes.status).toBe(200);
+    const swJson = (await swRes.json()) as { session: { provider: string; model: string; effort: string } };
+    expect(swJson.session.provider).toBe("pi-acp");
+    expect(swJson.session.model).toBe("anthropic/claude-sonnet-4");
+    expect(swJson.session.effort).toBe("off");
+
+    const capsAfter = (await (
+      await fetch(`${hub.baseUrl}/api/v1/sessions/${sess.id}/native-capabilities`, { headers })
+    ).json()) as ProviderNativeCapabilitiesSnapshot;
+    expect(capsAfter.provider).toBe("pi-acp");
+    expect(capsAfter.availableEfforts).toBeUndefined();
   });
 });

@@ -10,9 +10,13 @@ const cleanupCallbacks: Array<() => Promise<void> | void> = [];
 
 afterEach(async () => {
   for (const fn of cleanupCallbacks.splice(0).reverse()) {
-    await fn();
+    try {
+      await fn();
+    } catch {
+      // ignore teardown errors
+    }
   }
-});
+}, 30_000);
 
 const MIME_BY_EXT: Record<string, string> = {
   ".html": "text/html; charset=utf-8",
@@ -235,6 +239,7 @@ describe("@nous/web real-browser Playwright E2E: ACP Native Slash Picker, Pure P
           ],
         },
       ],
+      availableEfforts: ["low", "medium", "high", "xhigh", "max"],
       supportsCompact: true,
       updatedAt: Date.now(),
     };

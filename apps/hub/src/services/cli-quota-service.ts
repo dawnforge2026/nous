@@ -460,6 +460,13 @@ export function resolveLatestReleaseLookupSpec(
     };
   }
 
+  if (entry.id === "nous-pi-acp" || entry.id === "pi") {
+    return {
+      url: "https://registry.npmjs.org/%40earendil-works%2Fpi-coding-agent/latest",
+      parser: "npm_latest",
+    };
+  }
+
   return null;
 }
 
@@ -488,6 +495,9 @@ function matchingSessionProvidersForCli(cli: string): Set<string> {
   }
   if (key === "codex" || key === "codex-acp") {
     return new Set(["codex", "codex-acp"]);
+  }
+  if (key === "pi" || key === "pi-acp" || key === "nous-pi-acp") {
+    return new Set(["pi", "pi-acp", "nous-pi-acp"]);
   }
   return new Set([key]);
 }
@@ -853,6 +863,17 @@ export class HubCliQuotaService {
     }
   }
 
+  private buildHubCustomQuotaProbeOptions() {
+    const allowedTokenFileRoots = [...buildDefaultAllowedTokenDirs(), ...this.extraAllowedTokenDirs];
+    return {
+      nodeId: HUB_QUOTA_NODE_ID,
+      fetchImpl: this.fetchImpl,
+      now: this.now,
+      networkBoundary: this.ctx.networkBoundary,
+      ...(allowedTokenFileRoots.length > 0 ? { allowedTokenFileRoots } : {}),
+    };
+  }
+
   public async testCustomProvider(
     id: string,
   ): Promise<{ ok: boolean; reading: ProviderQuotaReading }> {
@@ -868,11 +889,10 @@ export class HubCliQuotaService {
 
     if (cfg.scope === "hub") {
       this.validateCustomProviderSecurity(cfg);
-      const rawReading = await probeCustomQuotaProvider(cfg, {
-        nodeId: HUB_QUOTA_NODE_ID,
-        fetchImpl: this.fetchImpl,
-        now: this.now,
-      });
+      const rawReading = await probeCustomQuotaProvider(
+        cfg,
+        this.buildHubCustomQuotaProbeOptions(),
+      );
       const sanitized: ProviderQuotaReading = {
         ...rawReading,
         nodeId: HUB_QUOTA_NODE_ID,
@@ -904,6 +924,7 @@ export class HubCliQuotaService {
           force: true,
           allowManualClaudeOAuth: false,
           customProviders: [cfg],
+          networkBoundary: this.ctx.networkBoundary,
         },
         { priority: "control", timeoutMs: Math.min(65_000, cfg.timeoutMs + 10_000) },
       );
@@ -1643,11 +1664,10 @@ export class HubCliQuotaService {
         const task = (async () => {
           try {
             this.validateCustomProviderSecurity(cfg);
-            const rawReading = await probeCustomQuotaProvider(cfg, {
-              nodeId: HUB_QUOTA_NODE_ID,
-              fetchImpl: this.fetchImpl,
-              now: this.now,
-            });
+            const rawReading = await probeCustomQuotaProvider(
+              cfg,
+              this.buildHubCustomQuotaProbeOptions(),
+            );
             this.mergeQuotaReadingIntoCache(HUB_QUOTA_NODE_STUB, {
               ...rawReading,
               nodeId: HUB_QUOTA_NODE_ID,
@@ -1747,7 +1767,9 @@ export class HubCliQuotaService {
             ...(targetProv ? { provider: targetProv } : {}),
             force: opts.force,
             allowManualClaudeOAuth: false,
-            ...(matchingCustoms.length > 0 ? { customProviders: matchingCustoms } : {}),
+            ...(matchingCustoms.length > 0
+              ? { customProviders: matchingCustoms, networkBoundary: this.ctx.networkBoundary }
+              : {}),
           },
           { priority: "control", timeoutMs: 30_000 },
         );

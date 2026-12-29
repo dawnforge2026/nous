@@ -70,6 +70,10 @@ import { isSessionTurnActive } from "../../lib/rollback-ux.js";
 import { getInspectorPaneState, patchInspectorPaneState } from "../../lib/ui-prefs.js";
 import { dispatchInsertComposerRef } from "../conversation/ConversationComposer.js";
 import {
+  reconcileEffortForProvider,
+  resolveEffortChoices,
+} from "../conversation/useSessionNativeCapabilities.js";
+import {
   PROGRAMMATIC_SCROLL_GUARD_MS,
   resolveScrollLockStateOnScroll,
 } from "../conversation/useConversationStream.js";
@@ -99,12 +103,15 @@ import {
   type SidechatWsEventDetail,
 } from "./sidechat-helpers.js";
 
-const EFFORT_OPTIONS: ReadonlyArray<{ id: "low" | "medium" | "high" | "xhigh"; label: string }> = [
-  { id: "low", label: "低" },
-  { id: "medium", label: "中" },
-  { id: "high", label: "高" },
-  { id: "xhigh", label: "极高" },
-];
+const EFFORT_LABELS: Readonly<Record<string, string>> = {
+  off: "关",
+  minimal: "极低",
+  low: "低",
+  medium: "中",
+  high: "高",
+  xhigh: "极高",
+  max: "最大",
+};
 
 export interface InspectorSidechatPaneProps {
   active: boolean;
@@ -995,7 +1002,7 @@ function InspectorSidechatPaneInner({
 
   const focusComposerSoon = useCallback(() => {
     requestAnimationFrame(() => {
-      textareaRef.current?.focus();
+      textareaRef.current?.focus({ preventScroll: true });
     });
   }, []);
 
@@ -1249,7 +1256,11 @@ function InspectorSidechatPaneInner({
 
   const handleSwitchSidechatModel = useCallback(
     async (nextProvider: string, nextModel: string, nextEffort?: string) => {
-      const resolvedEffort = nextEffort ?? (activeSidechat?.effort || draftEffort || "medium");
+      const baseEffort = nextEffort ?? (activeSidechat?.effort || draftEffort || "medium");
+      const resolvedEffort =
+        nextEffort !== undefined
+          ? nextEffort
+          : reconcileEffortForProvider(baseEffort, nextProvider);
       if (!activeSidechat) {
         setDraftProvider(nextProvider);
         setDraftModel(nextModel);
@@ -1433,6 +1444,14 @@ function InspectorSidechatPaneInner({
   const currentProvider = activeSidechat?.provider ?? draftProvider;
   const currentModel = activeSidechat?.model ?? draftModel;
   const currentEffort = activeSidechat?.effort ?? draftEffort;
+  const sidechatEffortChoices = useMemo(
+    () =>
+      resolveEffortChoices(currentProvider, currentEffort).map((id) => ({
+        id,
+        label: EFFORT_LABELS[id] ?? id,
+      })),
+    [currentProvider, currentEffort],
+  );
   const currentCanRun = activeSidechat ? activeSidechat.canRun : draftCanRun;
   const isCrossModel = Boolean(
     session && currentModel && currentModel !== session.model,
@@ -2155,9 +2174,9 @@ function InspectorSidechatPaneInner({
                   </div>
 
                   {/* Effort selector */}
-                  <div style={{ display: "flex", alignItems: "center", gap: 4, padding: "4px 4px 6px" }}>
+                  <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: 4, padding: "4px 4px 6px" }}>
                     <span style={{ fontSize: 11, color: "var(--text-muted)", marginRight: 4 }}>强度:</span>
-                    {EFFORT_OPTIONS.map((eff) => (
+                    {sidechatEffortChoices.map((eff) => (
                       <button
                         key={eff.id}
                         type="button"

@@ -1025,4 +1025,69 @@ describe("provider-quota: Generic Custom Quota Providers (HTTP JSON & Local Comm
       else process.env.FEISHU_APP_SECRET = origSecret;
     }
   });
+
+  it("detects embedded Pi SDK (@earendil-works/pi-coding-agent) version with honest non-runnable upgrade note and optional standalone global pi CLI", async () => {
+    const cache = new CliVersionProbeCache();
+
+    // 1. Embedded Pi SDK resolved directly from workspace (no mock readNpmPackage)
+    const workspaceReport = await probeLocalCliVersions({
+      force: true,
+      cache,
+      lookupExecutable: () => null,
+    });
+    const embeddedPi = workspaceReport.entries.find((e) => e.id === "nous-pi-acp");
+    expect(embeddedPi).toBeDefined();
+    expect(embeddedPi?.installed).toBe(true);
+    expect(embeddedPi?.providerId).toBe("pi-acp");
+    expect(embeddedPi?.npmPackage).toBe("@earendil-works/pi-coding-agent");
+    expect(embeddedPi?.installedVersion).toMatch(/^\d+\.\d+\.\d+/);
+    // Must report the real Pi SDK semver (e.g. 1.12.0), NOT private monorepo 0.9.0!
+    expect(embeddedPi?.installedVersion).not.toBe("0.9.0");
+    expect(embeddedPi?.updatePlan?.runnable).toBe(false);
+    expect(embeddedPi?.updatePlan?.command).not.toContain("@nous/provider-pi-acp");
+    expect(embeddedPi?.updatePlan?.note).toContain("@earendil-works/pi-coding-agent");
+
+    // 2. Fallback via `nous-pi-acp --version` + optional standalone global `pi` CLI on PATH
+    const fallbackReport = await probeLocalCliVersions({
+      force: true,
+      cache: new CliVersionProbeCache(),
+      lookupExecutable: (name) => {
+        if (name === "nous-pi-acp") return "/opt/nous/bin/nous-pi-acp";
+        if (name === "pi") return "/usr/local/bin/pi";
+        if (name === "npm") return "/usr/local/bin/npm";
+        return null;
+      },
+      resolveRealPath: (p) =>
+        p === "/usr/local/bin/pi"
+          ? "/usr/local/lib/node_modules/@earendil-works/pi-coding-agent/dist/cli.js"
+          : p,
+      statFile: () => ({ mtimeMs: 1000, size: 512 }),
+      checkWritable: () => true,
+      readNpmPackage: () => null,
+      execCli: async (bin) => {
+        if (bin.includes("nous-pi-acp")) {
+          return {
+            stdout: "nous-pi-acp 0.9.0 (@earendil-works/pi-coding-agent 1.12.0)\n",
+            stderr: "",
+            exitCode: 0,
+          };
+        }
+        return { stdout: "1.12.1\n", stderr: "", exitCode: 0 };
+      },
+    });
+    const fallbackEmbedded = fallbackReport.entries.find((e) => e.id === "nous-pi-acp");
+    expect(fallbackEmbedded?.installedVersion).toBe("1.12.0");
+    expect(fallbackEmbedded?.npmPackage).toBe("@earendil-works/pi-coding-agent");
+    expect(fallbackEmbedded?.updatePlan?.runnable).toBe(false);
+
+    const globalPi = fallbackReport.entries.find((e) => e.id === "pi");
+    expect(globalPi).toBeDefined();
+    expect(globalPi?.installed).toBe(true);
+    expect(globalPi?.installedVersion).toBe("1.12.1");
+    expect(globalPi?.installSource).toBe("npm_global");
+    expect(globalPi?.npmPackage).toBe("@earendil-works/pi-coding-agent");
+    expect(globalPi?.updatePlan?.command).toBe(
+      "npm install -g @earendil-works/pi-coding-agent@latest",
+    );
+  });
 });

@@ -2130,6 +2130,7 @@ export function registerSessionRoutes(app: Hono, ctx: HubContext): void {
 
   app.post("/api/v1/sessions/:id/switch-model", async (c) => {
     const sessionId = c.req.param("id");
+    const prev = ctx.orchestrator.getSession(sessionId);
     const body = (await c.req.json()) as {
       provider?: string;
       model: string;
@@ -2137,6 +2138,9 @@ export function registerSessionRoutes(app: Hono, ctx: HubContext): void {
       contextWindowTokens?: number;
     };
     const session = ctx.orchestrator.switchModel({ sessionId, ...body });
+    if (prev && prev.provider !== session.provider) {
+      ctx.services.nativeCapabilities.clearSessionSnapshot(sessionId);
+    }
     return c.json({ session });
   });
 

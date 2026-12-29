@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { MessagesSquare } from "lucide-react";
 import "../../styles/sidechat-v2.css";
 import { dispatchOpenSidechat } from "../inspector/sidechat-helpers.js";
+import { dispatchPinSelectionScrollAnchor } from "./useConversationStream.js";
 
 export interface SelectionSidechatPillProps {
   containerRef: React.RefObject<HTMLElement | null>;
@@ -16,10 +17,135 @@ interface PillCoords {
   text: string;
 }
 
+const CITED_HIGHLIGHT_NAME = "nous-sidechat-cited";
+const CITED_HIGHLIGHT_FADING_NAME = "nous-sidechat-cited-fading";
+const CITED_HIGHLIGHT_FADE_START_MS = 1900;
+const CITED_HIGHLIGHT_CLEAR_MS = 2600;
+
+interface ActiveHighlightCleanup {
+  cancel: () => void;
+}
+
+let activeTransientHighlight: ActiveHighlightCleanup | null = null;
+
+function findEnclosingBlockElement(range: Range, container: HTMLElement): HTMLElement | null {
+  const common = range.commonAncestorContainer;
+  const startEl =
+    common.nodeType === Node.ELEMENT_NODE
+      ? (common as Element)
+      : (common.parentElement ?? null);
+  if (!startEl || !container.contains(startEl)) return null;
+  const matched = startEl.closest<HTMLElement>(
+    "p, li, pre, blockquote, h1, h2, h3, h4, h5, h6, td, th, .nous-user-bubble, .nous-markdown, [data-turn-index]",
+  );
+  if (matched && container.contains(matched)) return matched;
+  return startEl instanceof HTMLElement ? startEl : null;
+}
+
+/**
+ * Applies a subtle, non-destructive transient highlight on the cited passage after the native
+ * selection is cleared so the user can immediately spot the quoted text alongside Side Chat.
+ * Uses CSS Custom Highlight API (`CSS.highlights`) when supported, with graceful fallback to a
+ * fading CSS class on the enclosing block element.
+ */
+export function applyTransientCitedHighlight(
+  range: Range | null,
+  blockElement: HTMLElement | null,
+): void {
+  if (activeTransientHighlight) {
+    activeTransientHighlight.cancel();
+    activeTransientHighlight = null;
+  }
+  if (typeof window === "undefined") return;
+
+  const cssWithHighlights =
+    typeof CSS !== "undefined"
+      ? (CSS as typeof CSS & {
+          highlights?: {
+            set: (name: string, highlight: unknown) => void;
+            delete: (name: string) => void;
+          };
+        })
+      : null;
+  const HighlightCtor = (
+    globalThis as unknown as { Highlight?: new (...ranges: Range[]) => unknown }
+  ).Highlight;
+
+  let usedCustomHighlight = false;
+  if (range && cssWithHighlights?.highlights && typeof HighlightCtor === "function") {
+    try {
+      const hl = new HighlightCtor(range);
+      cssWithHighlights.highlights.delete(CITED_HIGHLIGHT_FADING_NAME);
+      cssWithHighlights.highlights.set(CITED_HIGHLIGHT_NAME, hl);
+      usedCustomHighlight = true;
+    } catch {
+      usedCustomHighlight = false;
+    }
+  }
+
+  if (blockElement) {
+    blockElement.setAttribute("data-sidechat-cited", "true");
+    if (!usedCustomHighlight) {
+      blockElement.classList.remove("nous-sidechat-cited-block");
+      // Force reflow so repeat citations on the same block restart the fade animation cleanly
+      void blockElement.offsetWidth;
+      blockElement.classList.add("nous-sidechat-cited-block");
+    }
+  }
+
+  let fadeTimer: number | null = null;
+  let clearTimer: number | null = null;
+
+  const cleanup = () => {
+    if (fadeTimer !== null) {
+      window.clearTimeout(fadeTimer);
+      fadeTimer = null;
+    }
+    if (clearTimer !== null) {
+      window.clearTimeout(clearTimer);
+      clearTimer = null;
+    }
+    if (usedCustomHighlight && cssWithHighlights?.highlights) {
+      try {
+        cssWithHighlights.highlights.delete(CITED_HIGHLIGHT_NAME);
+        cssWithHighlights.highlights.delete(CITED_HIGHLIGHT_FADING_NAME);
+      } catch {
+        // ignore
+      }
+    }
+    if (blockElement) {
+      blockElement.removeAttribute("data-sidechat-cited");
+      blockElement.classList.remove("nous-sidechat-cited-block");
+    }
+  };
+
+  if (usedCustomHighlight && range && cssWithHighlights?.highlights && typeof HighlightCtor === "function") {
+    fadeTimer = window.setTimeout(() => {
+      try {
+        cssWithHighlights.highlights?.delete(CITED_HIGHLIGHT_NAME);
+        cssWithHighlights.highlights?.set(CITED_HIGHLIGHT_FADING_NAME, new HighlightCtor(range));
+      } catch {
+        // ignore
+      }
+    }, CITED_HIGHLIGHT_FADE_START_MS);
+  }
+
+  clearTimer = window.setTimeout(() => {
+    cleanup();
+    if (activeTransientHighlight?.cancel === cleanup) {
+      activeTransientHighlight = null;
+    }
+  }, CITED_HIGHLIGHT_CLEAR_MS);
+
+  activeTransientHighlight = { cancel: cleanup };
+}
+
 /**
  * Floating pill (`在旁聊中提问`) shown cleanly near text selected inside a main
  * conversation message. Clicking attaches the selection as a stackable quote chip
- * in Side Chat without dumping raw `> ` markdown into the composer textarea.
+ * in Side Chat without dumping raw `> ` markdown into the composer textarea, while
+ * pinning the main scroll viewport to the selected passage and applying a gentle
+ * transient highlight.
  */
 export function SelectionSidechatPill({
   containerRef,
@@ -132,8 +258,43 @@ export function SelectionSidechatPill({
       }}
       onClick={() => {
         const text = pill.text;
+        const container = containerRef.current;
+        const sel = window.getSelection();
+        let clonedRange: Range | null = null;
+        let blockElement: HTMLElement | null = null;
+        let viewportOffsetPx: number | null = null;
+
+        if (container && sel && sel.rangeCount > 0 && !sel.isCollapsed) {
+          try {
+            clonedRange = sel.getRangeAt(0).cloneRange();
+            blockElement = findEnclosingBlockElement(clonedRange, container);
+            const containerRect = container.getBoundingClientRect();
+            const rangeRect = clonedRange.getBoundingClientRect();
+            if (rangeRect && (rangeRect.width > 0 || rangeRect.height > 0)) {
+              viewportOffsetPx = rangeRect.top - containerRect.top;
+            } else if (blockElement) {
+              viewportOffsetPx = blockElement.getBoundingClientRect().top - containerRect.top;
+            }
+          } catch {
+            clonedRange = null;
+          }
+        }
+
+        // Pin main scroll anchor BEFORE clearing selection & opening docked RightInspector
+        if (viewportOffsetPx !== null && (clonedRange || blockElement)) {
+          dispatchPinSelectionScrollAnchor({
+            sessionId,
+            range: clonedRange,
+            blockElement,
+            viewportOffsetPx,
+          });
+        }
+
         setPill(null);
-        window.getSelection()?.removeAllRanges();
+        sel?.removeAllRanges();
+        if (clonedRange || blockElement) {
+          applyTransientCitedHighlight(clonedRange, blockElement);
+        }
         onOpenSidechat?.();
         dispatchOpenSidechat({
           parentSessionId: sessionId,

@@ -1,0 +1,459 @@
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
+import { dirname, extname, join, normalize, resolve, sep } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { afterEach, describe, expect, it } from "vitest";
+
+const cleanupCallbacks: Array<() => Promise<void> | void> = [];
+
+afterEach(async () => {
+  for (const fn of cleanupCallbacks.splice(0).reverse()) {
+    try {
+      await fn();
+    } catch {
+      // ignore teardown errors
+    }
+  }
+}, 30_000);
+
+const MIME_BY_EXT: Record<string, string> = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "application/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".svg": "image/svg+xml",
+  ".png": "image/png",
+  ".json": "application/json; charset=utf-8",
+  ".woff2": "font/woff2",
+};
+
+function findChromiumExecutable(): string | undefined {
+  const candidates = [
+    process.env.NOUS_CHROME_PATH,
+    "/usr/bin/google-chrome",
+    "/usr/bin/chromium",
+    "/usr/bin/chromium-browser",
+    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+  ].filter((p): p is string => Boolean(p));
+  for (const p of candidates) {
+    if (existsSync(p)) return p;
+  }
+  return undefined;
+}
+
+interface HubServerLike {
+  baseUrl: string;
+  wsNodeUrl: string;
+  start(): Promise<{ baseUrl: string; wsNodeUrl: string }>;
+  stop(): Promise<void>;
+  coreDb: {
+    db: {
+      prepare(sql: string): { run(...args: unknown[]): unknown };
+    };
+  };
+  orchestrator: {
+    createBot(input: Record<string, unknown>): { id: string };
+    createSession(input: Record<string, unknown>): { id: string };
+  };
+}
+
+interface HubAuthLike {
+  generateEd25519KeyPair(): { publicKeyPem: string; privateKeyPem: string };
+  signChallenge(nonce: string, nodeId: string, privateKeyPem: string): string;
+}
+
+describe("@nous/web real-browser Playwright E2E: SideChat Selection Scroll Anchor & Cross-CLI Model Switcher", () => {
+  it("preserves scroll position + highlights cited text when opening docked SideChat and switches live ACP providers (agy-acp <-> pi-acp) with honest effort tiers", async () => {
+    const here = dirname(fileURLToPath(import.meta.url));
+    const webDistDir = resolve(here, "..", "dist");
+    const hubDistEntry = resolve(here, "..", "..", "hub", "dist", "hub-server.js");
+    const hubAuthEntry = resolve(here, "..", "..", "hub", "dist", "auth.js");
+
+    if (!existsSync(join(webDistDir, "index.html"))) {
+      throw new Error(`Built web bundle missing at ${webDistDir}; run pnpm --filter @nous/web build first`);
+    }
+    if (!existsSync(hubDistEntry) || !existsSync(hubAuthEntry)) {
+      throw new Error(`Built Hub dist missing at ${hubDistEntry}; run pnpm --filter @nous/hub... build first`);
+    }
+
+    const { chromium } = await import("playwright-core");
+    const executablePath = findChromiumExecutable();
+    let browser;
+    try {
+      browser = await chromium.launch({
+        headless: true,
+        ...(executablePath ? { executablePath } : {}),
+        args: ["--no-sandbox", "--disable-setuid-sandbox"],
+      });
+    } catch (err) {
+      console.warn("[playwright test] Chromium unavailable, skipping browser E2E:", err);
+      return;
+    }
+    cleanupCallbacks.push(() => browser.close());
+
+    const hubMod = (await import(pathToFileURL(hubDistEntry).href)) as {
+      HubServer: new (opts: Record<string, unknown>) => HubServerLike;
+    };
+    const authMod = (await import(pathToFileURL(hubAuthEntry).href)) as HubAuthLike;
+
+    const webServer = createServer((req, res) => {
+      const reqPath = (req.url ?? "/").split("?")[0] || "/";
+      const rel = reqPath === "/" ? "/index.html" : reqPath;
+      const safeRel = normalize(rel).replace(/^(\.\.(\/|\\|$))+/, "");
+      let filePath = resolve(webDistDir, `.${safeRel.startsWith("/") ? safeRel : `/${safeRel}`}`);
+      if (
+        (filePath !== webDistDir && !filePath.startsWith(`${webDistDir}${sep}`)) ||
+        !existsSync(filePath) ||
+        !statSync(filePath).isFile()
+      ) {
+        filePath = join(webDistDir, "index.html");
+      }
+      const bytes = readFileSync(filePath);
+      const mime = MIME_BY_EXT[extname(filePath).toLowerCase()] ?? "application/octet-stream";
+      res.writeHead(200, { "content-type": mime, "content-length": bytes.byteLength });
+      res.end(bytes);
+    });
+    await new Promise<void>((r) => webServer.listen(0, "127.0.0.1", () => r()));
+    cleanupCallbacks.push(
+      () =>
+        new Promise<void>((r) => {
+          webServer.close(() => r());
+          webServer.closeAllConnections?.();
+        }),
+    );
+    const webPort = (webServer.address() as AddressInfo).port;
+    const crossOriginWebUrl = `http://localhost:${webPort}`;
+
+    const tmpWorkDir = mkdtempSync(join(tmpdir(), "nous-sidechat-anchor-e2e-"));
+    cleanupCallbacks.push(() => rmSync(tmpWorkDir, { recursive: true, force: true }));
+
+    const hub = new hubMod.HubServer({
+      host: "127.0.0.1",
+      port: 0,
+      dbPath: ":memory:",
+      artifactDir: join(tmpWorkDir, "artifacts"),
+      knowledgeDir: join(tmpWorkDir, "knowledge"),
+      apiToken: "playwright-anchor-token",
+      profileName: "home",
+      networkBoundary: "local_only",
+      allowedOrigins: [crossOriginWebUrl],
+      outboxPollMs: 40,
+      artifactPruneIntervalMs: 0,
+      browserLeaseSweepIntervalMs: 0,
+      lifecycleResumeDelayMs: 0,
+    });
+    const hubInfo = await hub.start();
+    cleanupCallbacks.push(() => hub.stop());
+
+    // Connect mock node advertising agy-acp & pi-acp ONLY (codex-acp uninstalled!)
+    const { publicKeyPem, privateKeyPem } = authMod.generateEd25519KeyPair();
+    const nodeWs = new WebSocket(hubInfo.wsNodeUrl);
+    cleanupCallbacks.push(() => {
+      try {
+        nodeWs.close();
+      } catch {
+        // ignore
+      }
+    });
+
+    await new Promise<void>((resolveReady, rejectReady) => {
+      const timer = setTimeout(() => rejectReady(new Error("Mock node registration timed out")), 10_000);
+      nodeWs.addEventListener("message", (ev) => {
+        const msg = JSON.parse(String(ev.data)) as {
+          id?: string | number;
+          method?: string;
+          params?: Record<string, unknown>;
+        };
+        if (msg.method === "node.challenge" && typeof msg.params?.nonce === "string") {
+          const sig = authMod.signChallenge(msg.params.nonce, "node-e2e-anchor", privateKeyPem);
+          nodeWs.send(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: "reg-anchor-1",
+              priority: "control",
+              method: "node.register",
+              params: {
+                nodeId: "node-e2e-anchor",
+                name: "Anchor E2E Node",
+                platform: "linux",
+                arch: "x64",
+                publicKey: publicKeyPem,
+                challengeSignature: sig,
+                allowedRoots: [tmpWorkDir],
+                readOnlyRoots: [],
+                activeRuns: [],
+                capabilities: {
+                  acpProviders: ["agy-acp", "pi-acp"],
+                  providerModels: {
+                    "pi-acp": [
+                      {
+                        id: "anthropic/claude-sonnet-4",
+                        label: "Claude Sonnet 4 (Pi)",
+                        contextWindowTokens: 200_000,
+                      },
+                    ],
+                  },
+                  osSandbox: "none",
+                  cow: "none",
+                  herdrCore: false,
+                  agentBrowser: false,
+                },
+              },
+            }),
+          );
+          return;
+        }
+        if (msg.id === "reg-anchor-1") {
+          clearTimeout(timer);
+          resolveReady();
+        }
+      });
+      nodeWs.addEventListener("error", (err) => {
+        clearTimeout(timer);
+        rejectReady(err);
+      });
+    });
+
+    const bot = hub.orchestrator.createBot({
+      name: "AnchorBot",
+      defaultNodeId: "node-e2e-anchor",
+      defaultProvider: "agy-acp",
+      defaultModel: "gemini-3-pro",
+      defaultEffort: "high",
+      permissionPolicy: "L1",
+      homeDir: tmpWorkDir,
+    });
+    const session = hub.orchestrator.createSession({
+      botId: bot.id,
+      title: "Long Reflow & Cross-CLI Test",
+    });
+
+    // Push live agy-acp capabilities with real models & efforts (no fake `max`)
+    nodeWs.send(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        priority: "normal",
+        method: "session.native_meta",
+        params: {
+          nodeId: "node-e2e-anchor",
+          sessionId: session.id,
+          snapshot: {
+            provider: "agy-acp",
+            source: "live",
+            availableCommands: [],
+            availableModes: [
+              { id: "default", name: "Default", semantic: "default", requiresWritePermission: false },
+              { id: "plan", name: "Plan", semantic: "plan", requiresWritePermission: false },
+            ],
+            currentModeId: "default",
+            extraConfigOptions: [],
+            availableModels: [
+              { id: "gemini-3-pro", label: "Gemini 3 Pro" },
+              { id: "gemini-3-flash", label: "Gemini 3 Flash" },
+            ],
+            availableEfforts: ["low", "medium", "high", "xhigh"],
+            supportsCompact: true,
+            updatedAt: Date.now(),
+          },
+        },
+      }),
+    );
+
+    // Seed 14 rich multi-sentence turns so narrowing by 460px causes substantial vertical re-wrapping!
+    const now = Date.now();
+    const insertEvent = hub.coreDb.db.prepare(
+      `INSERT INTO session_events (event_id, session_id, seq, turn_index, generation, kind, payload_json, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+    const TARGET_PHRASE = "SIDECHAT_ANCHOR_TARGET_PHRASE_TURN_7";
+    let seq = 1;
+    for (let t = 1; t <= 14; t++) {
+      insertEvent.run(
+        `evt_u_${t}`,
+        session.id,
+        seq++,
+        t,
+        1,
+        "user_msg",
+        JSON.stringify({
+          type: "user_msg",
+          text: `Question ${t}: Please explain how distributed layout reflow compensation behaves when the right-hand inspector drawer expands across desktop viewports and causes long multi-sentence paragraphs to wrap onto additional vertical lines.`,
+        }),
+        now - (15 - t) * 10_000,
+      );
+      const longParagraph =
+        `Turn ${t} analysis: ` +
+        (t === 7 ? `${TARGET_PHRASE} — ` : "") +
+        "When the docked right inspector opens at 460px width on desktop viewports, every prose paragraph above the active reading position narrows significantly and wraps into taller blocks. Because overflow-anchor is intentionally set to none to prevent WKWebView streaming scroll jumps, the scroll controller must synchronously compensate scrollTop using the selected passage anchor so the user never loses visual context while opening Side Chat.";
+      insertEvent.run(
+        `evt_a_${t}`,
+        session.id,
+        seq++,
+        t,
+        1,
+        "assistant_final",
+        JSON.stringify({
+          type: "assistant_final",
+          finalText: `${longParagraph}\n\n${longParagraph}`,
+        }),
+        now - (15 - t) * 10_000 + 2_000,
+      );
+    }
+    hub.coreDb.db
+      .prepare(`UPDATE sessions SET turn_count = 14, updated_at = ? WHERE id = ?`)
+      .run(now, session.id);
+
+    const context = await browser.newContext({ viewport: { width: 1440, height: 860 } });
+    cleanupCallbacks.push(() => context.close());
+    const page = await context.newPage();
+    const pageErrors: string[] = [];
+    page.on("pageerror", (err) => pageErrors.push(err.message));
+
+    await page.addInitScript(
+      ({ hubBaseUrl, token }: { hubBaseUrl: string; token: string }) => {
+        localStorage.setItem("nous_hub_base_url", hubBaseUrl);
+        sessionStorage.setItem("nous_hub_api_token", token);
+      },
+      { hubBaseUrl: hubInfo.baseUrl, token: "playwright-anchor-token" },
+    );
+
+    await page.goto(`${crossOriginWebUrl}/#/session/${encodeURIComponent(session.id)}`, {
+      waitUntil: "domcontentloaded",
+    });
+
+    const stageScroll = page.locator(".nous-stage-scroll");
+    await stageScroll.waitFor({ state: "visible", timeout: 15_000 });
+    await page.waitForFunction(
+      (phrase: string) => document.body.textContent?.includes(phrase) ?? false,
+      TARGET_PHRASE,
+      { timeout: 15_000 },
+    );
+
+    // 1. Verify overflow-anchor: none is preserved on .nous-stage-scroll
+    const overflowAnchor = await stageScroll.evaluate(
+      (el) => window.getComputedStyle(el).overflowAnchor,
+    );
+    expect(overflowAnchor).toBe("none");
+
+    // 2. Scroll mid-conversation (with real wheel intent) so TARGET_PHRASE is comfortably centered in .nous-stage-scroll
+    await page.waitForTimeout(350);
+    const beforeMetrics = await page.evaluate((phrase: string) => {
+      const container = document.querySelector<HTMLElement>(".nous-stage-scroll")!;
+      const paragraphs = Array.from(container.querySelectorAll<HTMLElement>("[data-turn-index] p"));
+      const targetP = paragraphs.find((p) => p.textContent?.includes(phrase))!;
+      const containerRect = container.getBoundingClientRect();
+      const targetRect = targetP.getBoundingClientRect();
+      // Simulate explicit user upward scroll intent so reading lock engages cleanly
+      container.dispatchEvent(new WheelEvent("wheel", { deltaY: -120, bubbles: true }));
+      // Scroll target paragraph to ~38% down the scroll container viewport
+      const desiredOffset = container.clientHeight * 0.38;
+      container.scrollTop += targetRect.top - containerRect.top - desiredOffset;
+      container.dispatchEvent(new Event("scroll"));
+
+      // Select the target phrase inside that paragraph
+      const walker = document.createTreeWalker(targetP, NodeFilter.SHOW_TEXT);
+      let textNode: Text | null = null;
+      while (walker.nextNode()) {
+        const node = walker.currentNode as Text;
+        if (node.nodeValue?.includes(phrase)) {
+          textNode = node;
+          break;
+        }
+      }
+      if (!textNode) throw new Error("Target text node not found");
+      const startOffset = textNode.nodeValue!.indexOf(phrase);
+      const range = document.createRange();
+      range.setStart(textNode, startOffset);
+      range.setEnd(textNode, startOffset + phrase.length);
+      const sel = window.getSelection()!;
+      sel.removeAllRanges();
+      sel.addRange(range);
+      document.dispatchEvent(new MouseEvent("mouseup", { bubbles: true }));
+
+      const updatedContainerRect = container.getBoundingClientRect();
+      const updatedRangeRect = range.getBoundingClientRect();
+      return {
+        containerWidth: container.clientWidth,
+        containerHeight: container.clientHeight,
+        rangeTopRel: updatedRangeRect.top - updatedContainerRect.top,
+        scrollTop: container.scrollTop,
+      };
+    }, TARGET_PHRASE);
+    expect(beforeMetrics.rangeTopRel).toBeGreaterThan(50);
+    expect(beforeMetrics.rangeTopRel).toBeLessThan(beforeMetrics.containerHeight * 0.7);
+
+    // 3. Click floating `在旁聊中提问` pill to open docked 460px RightInspector
+    const pill = page.getByTestId("sidechat-selection-pill");
+    await pill.waitFor({ state: "visible", timeout: 5_000 });
+    await pill.click();
+
+    await page.getByTestId("sidechat-pane").waitFor({ state: "visible", timeout: 8_000 });
+    await page.getByTestId("sidechat-cite-pill").waitFor({ state: "visible", timeout: 5_000 });
+
+    // Wait briefly for ResizeObserver + rAF settle frames
+    await page.waitForTimeout(250);
+
+    const afterMetrics = await page.evaluate((phrase: string) => {
+      const container = document.querySelector<HTMLElement>(".nous-stage-scroll")!;
+      const paragraphs = Array.from(container.querySelectorAll<HTMLElement>("[data-turn-index] p"));
+      const targetP = paragraphs.find((p) => p.textContent?.includes(phrase))!;
+      const containerRect = container.getBoundingClientRect();
+      const targetRect = targetP.getBoundingClientRect();
+      const citedBlock = container.querySelector('[data-sidechat-cited="true"]');
+      return {
+        containerWidth: container.clientWidth,
+        containerHeight: container.clientHeight,
+        targetTopRel: targetRect.top - containerRect.top,
+        targetBottomRel: targetRect.bottom - containerRect.top,
+        scrollTop: container.scrollTop,
+        hasCitedHighlight: Boolean(citedBlock),
+      };
+    }, TARGET_PHRASE);
+
+    // Docked inspector genuinely narrowed .nous-stage-scroll
+    expect(beforeMetrics.containerWidth - afterMetrics.containerWidth).toBeGreaterThanOrEqual(300);
+    // Selected passage stayed visible in viewport with minimal vertical drift (NOT pushed off-screen!)
+    expect(afterMetrics.targetTopRel).toBeGreaterThanOrEqual(0);
+    expect(afterMetrics.targetTopRel).toBeLessThanOrEqual(afterMetrics.containerHeight * 0.8);
+    expect(Math.abs(afterMetrics.targetTopRel - beforeMetrics.rangeTopRel)).toBeLessThan(80);
+    // Transient highlight applied on the cited block
+    expect(afterMetrics.hasCitedHighlight).toBe(true);
+
+    // 4. Verify live ACP models, honest effort tiers (NO fake `max`), and true cross-CLI switching (agy-acp -> pi-acp)
+    const modelTrigger = page.getByTestId("composer-model-effort-trigger");
+    await modelTrigger.waitFor({ state: "visible", timeout: 5_000 });
+    expect((await page.getByTestId("composer-provider-badge").textContent())?.trim()).toBe("AGY");
+
+    await modelTrigger.click();
+    await page.getByTestId("composer-model-effort-menu").waitFor({ state: "visible" });
+    // Honest effort tiers for agy-acp: low/medium/high/xhigh, NO fake `max`
+    await page.getByTestId("composer-effort-btn-xhigh").waitFor({ state: "visible" });
+    expect(await page.getByTestId("composer-effort-btn-max").count()).toBe(0);
+    // Live agy-acp models shown; uninstalled codex-acp hidden
+    await page.getByTestId("composer-model-option-agy-acp:gemini-3-pro").waitFor({ state: "visible" });
+    await page.getByTestId("composer-model-option-agy-acp:gemini-3-flash").waitFor({ state: "visible" });
+    expect(await page.getByTestId("composer-provider-group-codex-acp").count()).toBe(0);
+
+    // Switch across CLI providers from agy-acp -> pi-acp!
+    const piModelOption = page.getByTestId("composer-model-option-pi-acp:anthropic/claude-sonnet-4");
+    await piModelOption.waitFor({ state: "visible" });
+    await piModelOption.click();
+
+    await page.waitForFunction(
+      () => document.querySelector('[data-testid="composer-provider-badge"]')?.textContent?.trim() === "Pi",
+      undefined,
+      { timeout: 8_000 },
+    );
+
+    // Open menu again: Pi exposes off/minimal/low/medium/high/xhigh and still NO bogus `max`
+    await modelTrigger.click();
+    await page.getByTestId("composer-effort-btn-off").waitFor({ state: "visible" });
+    await page.getByTestId("composer-effort-btn-minimal").waitFor({ state: "visible" });
+    await page.getByTestId("composer-effort-btn-xhigh").waitFor({ state: "visible" });
+    expect(await page.getByTestId("composer-effort-btn-max").count()).toBe(0);
+    await page.keyboard.press("Escape");
+
+    expect(pageErrors).toEqual([]);
+  }, 45_000);
+});

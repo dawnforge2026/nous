@@ -759,7 +759,9 @@ export class NodeAgent {
           existingCached &&
           (existingCached.availableCommands.length > 0 ||
             existingCached.availableModes.length > 0 ||
-            existingCached.extraConfigOptions.length > 0)
+            existingCached.extraConfigOptions.length > 0 ||
+            (existingCached.availableModels?.length ?? 0) > 0 ||
+            (existingCached.availableEfforts?.length ?? 0) > 0)
         ) {
           this.probedNativeProviders.add(providerId);
           continue;
@@ -780,7 +782,9 @@ export class NodeAgent {
             snapshot &&
             (snapshot.availableCommands.length > 0 ||
               snapshot.availableModes.length > 0 ||
-              snapshot.extraConfigOptions.length > 0)
+              snapshot.extraConfigOptions.length > 0 ||
+              (snapshot.availableModels?.length ?? 0) > 0 ||
+              (snapshot.availableEfforts?.length ?? 0) > 0)
           ) {
             this.probedNativeProviders.add(providerId);
             if (this.isConnected && !this.stopped && !probeAc.signal.aborted) {
@@ -3665,6 +3669,7 @@ export class NodeAgent {
             ...(parsed.customProviders && parsed.customProviders.length > 0
               ? { customProviders: parsed.customProviders }
               : {}),
+            ...(parsed.networkBoundary ? { networkBoundary: parsed.networkBoundary } : {}),
             ...(this.browserExtraBinDirs.length > 0
               ? { extraBinDirs: this.browserExtraBinDirs }
               : {}),

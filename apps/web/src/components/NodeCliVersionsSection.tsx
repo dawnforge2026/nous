@@ -21,6 +21,16 @@ import {
 import { copyTextToClipboard } from "../lib/platform.js";
 import { useConfirm } from "./ConfirmDialog.js";
 
+export function isCopyableCliUpdateCommand(
+  plan: CliVersionEntry["updatePlan"] | null | undefined,
+): boolean {
+  if (!plan?.command?.trim()) return false;
+  if (plan.runnable) return true;
+  const cmd = plan.command.trim();
+  // Exclude descriptive non-shell guidance such as "Upgrade Nous runtime"
+  return /^(?:npm|pnpm|yarn|brew|winget|agy|claude|codex|pi)\b/i.test(cmd);
+}
+
 export function formatInstallSourceBadge(source: CliInstallSource): string {
   switch (source) {
     case "native":
@@ -335,20 +345,30 @@ export function NodeCliVersionsSection({
                           "未在 PATH 中检测到"
                         )}
                       </div>
+                      {!canRunUpdate && entry.installed && entry.updatePlan?.note && (
+                        <div
+                          data-testid={`node-cli-note-${nodeId}-${entry.id}`}
+                          style={{ fontSize: 10.5, color: "var(--text-muted)" }}
+                        >
+                          {entry.updatePlan.note}
+                        </div>
+                      )}
                     </div>
 
-                    {entry.installed && entry.updatePlan && (
+                    {entry.installed && entry.updatePlan && (canRunUpdate || isCopyableCliUpdateCommand(entry.updatePlan)) && (
                       <div style={{ display: "inline-flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
-                        <button
-                          type="button"
-                          className="ui-btn ui-btn-xs"
-                          data-testid={`node-cli-copy-${nodeId}-${entry.id}`}
-                          title={`复制命令：${entry.updatePlan.command}`}
-                          onClick={() => void handleCopyUpdateCommand(entry)}
-                        >
-                          {copiedId === entry.id ? <Check size={11} /> : <Copy size={11} />}
-                          <span>{copiedId === entry.id ? "已复制" : "复制命令"}</span>
-                        </button>
+                        {isCopyableCliUpdateCommand(entry.updatePlan) && (
+                          <button
+                            type="button"
+                            className="ui-btn ui-btn-xs"
+                            data-testid={`node-cli-copy-${nodeId}-${entry.id}`}
+                            title={`复制命令：${entry.updatePlan.command}`}
+                            onClick={() => void handleCopyUpdateCommand(entry)}
+                          >
+                            {copiedId === entry.id ? <Check size={11} /> : <Copy size={11} />}
+                            <span>{copiedId === entry.id ? "已复制" : "复制命令"}</span>
+                          </button>
+                        )}
                         {canRunUpdate && (
                           <button
                             type="button"

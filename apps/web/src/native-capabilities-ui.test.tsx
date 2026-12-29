@@ -30,9 +30,11 @@ import {
   isPermissionShadowedModeSemantic,
   matchesNativeMetaEvent,
   mergeLiveNativeSnapshot,
+  reconcileEffortForProvider,
   resolveEffortChoices,
   resolveTogglePlanModeId,
 } from "./components/conversation/useSessionNativeCapabilities.js";
+import { buildComposerModelGroups } from "./components/conversation/useConversationActions.js";
 import { ContextWaterLevelPopover } from "./components/ui/ContextWaterLevelPopover.js";
 
 const CLAUDE_NATIVE_COMMANDS: ProviderSlashCommand[] = [
@@ -344,8 +346,33 @@ describe("PR 2 Web ACP Native Slash Picker, Mode Capsule, Extra ConfigOptions & 
       ]),
     ).toBe(false);
 
-    expect(resolveEffortChoices("claude-acp", "high")).toContain("max");
+    // Honest effort choices: exclude bogus `max` unless explicitly advertised or currently active
+    expect(resolveEffortChoices("agy-acp", "high")).toEqual(["low", "medium", "high", "xhigh"]);
+    expect(resolveEffortChoices("agy-acp", "high")).not.toContain("max");
+    expect(resolveEffortChoices("pi-acp", "medium")).toEqual([
+      "off",
+      "minimal",
+      "low",
+      "medium",
+      "high",
+      "xhigh",
+    ]);
+    expect(resolveEffortChoices("pi-acp", "medium")).not.toContain("max");
+    expect(resolveEffortChoices("claude-acp", "high")).toEqual(["low", "medium", "high", "xhigh"]);
+    expect(resolveEffortChoices("claude-acp", "max")).toContain("max");
+    expect(
+      resolveEffortChoices("claude-acp", "high", ["low", "medium", "high", "max"]),
+    ).toEqual(["low", "medium", "high", "max"]);
+    expect(resolveEffortChoices("agy-acp", "high", ["low", "medium", "high"])).toEqual([
+      "low",
+      "medium",
+      "high",
+    ]);
+    expect(reconcileEffortForProvider("max", "agy-acp")).toBe("xhigh");
+    expect(reconcileEffortForProvider("off", "agy-acp")).toBe("low");
+    expect(reconcileEffortForProvider("off", "pi-acp")).toBe("off");
     expect(formatProviderShortBadge("antigravity")).toBe("AGY");
+    expect(formatProviderShortBadge("pi-acp")).toBe("Pi");
     expect(formatProviderShortBadge("codex-acp")).toBe("Codex");
     expect(formatProviderShortBadge("claude-acp")).toBe("Claude");
     expect(isActiveGoalState({ objective: "Fix tests", status: "running" })).toBe(true);
@@ -581,5 +608,57 @@ describe("PR 2 Web ACP Native Slash Picker, Mode Capsule, Extra ConfigOptions & 
     const inspectorLines = readFileSync(resolve(here, "components/RightInspector.tsx"), "utf8").split("\n").length;
     expect(stageLines).toBeLessThan(500);
     expect(inspectorLines).toBeLessThan(500);
+  });
+
+  it("filters composer model groups strictly by availableOnNodes, groups by provider, and preserves provider IDs for cross-CLI switching", () => {
+    const groups = buildComposerModelGroups({
+      providerCatalog: [
+        {
+          id: "agy-acp",
+          label: "Antigravity (ACP)",
+          defaultModel: "gemini-3-pro",
+          models: [
+            { id: "gemini-3-pro", label: "Gemini 3 Pro" },
+            { id: "claude-sonnet-4-6", label: "Claude Sonnet 4.6" },
+          ],
+          availableOnNodes: ["node-1"],
+        },
+        {
+          id: "pi-acp",
+          label: "Pi (ACP)",
+          defaultModel: "anthropic/claude-sonnet-4",
+          models: [{ id: "anthropic/claude-sonnet-4", label: "Claude Sonnet 4 (Pi)" }],
+          availableOnNodes: ["node-1"],
+        },
+        {
+          id: "codex-acp",
+          label: "OpenAI Codex (ACP)",
+          defaultModel: "gpt-5.4",
+          models: [{ id: "gpt-5.4", label: "GPT-5.4" }],
+          availableOnNodes: ["node-other"],
+        },
+      ],
+      sessionProvider: "agy-acp",
+      sessionModel: "gemini-3-pro",
+      sessionNodeId: "node-1",
+      liveAvailableModels: [
+        { id: "gemini-3.5-pro-live", label: "Gemini 3.5 Pro Live" },
+        { id: "gemini-3-pro", label: "Gemini 3 Pro" },
+      ],
+    });
+
+    // Current provider first, followed by node-available pi-acp; uninstalled codex-acp excluded!
+    expect(groups.byProvider.map((g) => g.providerId)).toEqual(["agy-acp", "pi-acp"]);
+    expect(groups.byProvider[0]?.isCurrent).toBe(true);
+    expect(groups.byProvider[0]?.models.map((m) => m.id)).toEqual([
+      "gemini-3.5-pro-live",
+      "gemini-3-pro",
+    ]);
+    expect(groups.byProvider[0]?.models.every((m) => m.provider === "agy-acp")).toBe(true);
+    expect(groups.byProvider[1]?.isCurrent).toBe(false);
+    expect(groups.byProvider[1]?.models[0]).toMatchObject({
+      id: "anthropic/claude-sonnet-4",
+      provider: "pi-acp",
+    });
   });
 });

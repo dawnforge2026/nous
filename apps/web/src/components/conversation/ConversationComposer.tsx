@@ -121,7 +121,16 @@ export const SEND_SHORTCUT_CHANGED_EVENT = "nous:send-shortcut-changed";
 export interface ModelGroupItem {
   id: string;
   label: string;
+  provider?: string;
+  providerLabel?: string;
   contextWindowTokens?: number;
+}
+
+export interface ProviderModelGroup {
+  providerId: string;
+  providerLabel: string;
+  isCurrent: boolean;
+  models: ModelGroupItem[];
 }
 
 export interface ComposerMentionItem {
@@ -361,10 +370,14 @@ export interface ConversationComposerProps {
   slashActiveIdx: number;
   setSlashActiveIdx: Dispatch<SetStateAction<number>>;
   executeSlashCommand: (cmd: string) => boolean;
-  modelGroups: { primary: ModelGroupItem[]; others: ModelGroupItem[] };
+  modelGroups: {
+    primary: ModelGroupItem[];
+    others: ModelGroupItem[];
+    byProvider?: ProviderModelGroup[];
+  };
   customModelInput: string;
   setCustomModelInput: (val: string) => void;
-  onSwitchModel: (nextModel: string, nextEffort?: string) => Promise<void>;
+  onSwitchModel: (nextModel: string, nextEffort?: string, nextProvider?: string) => Promise<void>;
   permissionLevel: PermissionCapability;
   setPermissionLevel: (val: PermissionCapability) => void;
   botPermissionCeiling: number;
@@ -558,12 +571,17 @@ export function ConversationComposer({
     [extraConfigOptions],
   );
   const effortChoices = useMemo(
-    () => resolveEffortChoices(session.provider, session.effort),
-    [session.provider, session.effort],
+    () =>
+      resolveEffortChoices(
+        session.provider,
+        session.effort,
+        nativeCapabilities?.availableEfforts,
+      ),
+    [session.provider, session.effort, nativeCapabilities?.availableEfforts],
   );
   const providerShortBadge = useMemo(
-    () => formatProviderShortBadge(nativeCapabilities?.provider || session.provider),
-    [nativeCapabilities?.provider, session.provider],
+    () => formatProviderShortBadge(session.provider || nativeCapabilities?.provider),
+    [session.provider, nativeCapabilities?.provider],
   );
   const activeSendShortcut = sendShortcut ?? localSendShortcut;
   const activeSendShortcutRef = useRef<ComposerSendShortcut>(activeSendShortcut);
@@ -2046,10 +2064,23 @@ export function ConversationComposer({
                   <button
                     type="button"
                     data-testid="composer-model-effort-trigger"
+                    data-provider={session.provider}
                     className="ui-btn ui-btn-ghost ui-btn-xs mono"
-                    title={`热切换模型与推理强度 (${session.model} · ${session.effort})`}
-                    style={{ minWidth: 0, maxWidth: 230, gap: 4 }}
+                    title={`热切换 Provider、模型与推理强度 (${session.provider} · ${session.model} · ${session.effort})`}
+                    style={{ minWidth: 0, maxWidth: 268, gap: 4 }}
                   >
+                    <span
+                      data-testid="composer-provider-badge"
+                      style={{
+                        color: "var(--accent-primary)",
+                        fontWeight: 600,
+                        flexShrink: 0,
+                        fontSize: 10.5,
+                      }}
+                    >
+                      {providerShortBadge}
+                    </span>
+                    <span style={{ color: "var(--text-faint)", flexShrink: 0 }}>·</span>
                     <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                       {session.model}
                     </span>
@@ -2070,10 +2101,11 @@ export function ConversationComposer({
                 <DropdownMenu.Portal>
                   <DropdownMenu.Content
                     className="radix-menu"
+                    data-testid="composer-model-effort-menu"
                     side="top"
                     align="start"
                     sideOffset={6}
-                    style={{ maxHeight: 420, overflowY: "auto", minWidth: 284 }}
+                    style={{ maxHeight: 420, overflowY: "auto", minWidth: 296 }}
                   >
                     <div style={{ padding: "4px 8px 2px", fontSize: 10.5, fontWeight: 600, color: "var(--text-muted)" }}>
                       推理强度 (Effort)
@@ -2086,7 +2118,7 @@ export function ConversationComposer({
                           data-testid={`composer-effort-btn-${eff}`}
                           className="nous-composer-effort-btn"
                           data-active={eff === session.effort ? "true" : "false"}
-                          onClick={() => void onSwitchModel(session.model, eff)}
+                          onClick={() => void onSwitchModel(session.model, eff, session.provider)}
                         >
                           {eff}
                         </button>
@@ -2157,52 +2189,129 @@ export function ConversationComposer({
                       </div>
                     )}
 
-                    <div
-                      style={{
-                        padding: "6px 8px 4px",
-                        borderTop: "1px solid var(--border-hairline)",
-                        fontSize: 10.5,
-                        fontWeight: 600,
-                        color: "var(--text-muted)",
-                      }}
-                    >
-                      当前 Provider ({session.provider}) 推荐模型
-                    </div>
-                    {modelGroups.primary.map((m) => (
-                      <DropdownMenu.Item
-                        key={m.id}
-                        className="radix-menu-item mono"
-                        onSelect={() => void onSwitchModel(m.id)}
-                      >
-                        <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>{m.label}</span>
-                        {m.id === session.model && <Check size={12} color="var(--accent-primary)" />}
-                      </DropdownMenu.Item>
-                    ))}
-
-                    {modelGroups.others.length > 0 && (
+                    {modelGroups.byProvider && modelGroups.byProvider.length > 0 ? (
+                      modelGroups.byProvider.map((group) => (
+                        <div
+                          key={group.providerId}
+                          data-testid={`composer-provider-group-${group.providerId}`}
+                        >
+                          <div
+                            style={{
+                              padding: "6px 8px 4px",
+                              marginTop: group.isCurrent ? 0 : 4,
+                              borderTop: "1px solid var(--border-hairline)",
+                              fontSize: 10.5,
+                              fontWeight: 600,
+                              color: "var(--text-muted)",
+                              display: "flex",
+                              alignItems: "center",
+                              justifyContent: "space-between",
+                              gap: 6,
+                            }}
+                          >
+                            <span>
+                              {group.isCurrent
+                                ? `当前 · ${group.providerLabel}`
+                                : group.providerLabel}
+                            </span>
+                            {!group.isCurrent && (
+                              <span
+                                style={{
+                                  fontSize: 9.5,
+                                  fontWeight: 500,
+                                  color: "var(--text-faint)",
+                                }}
+                              >
+                                跨 CLI 交接
+                              </span>
+                            )}
+                          </div>
+                          {group.models.map((m) => {
+                            const targetProv = m.provider ?? group.providerId;
+                            const isSelected =
+                              targetProv === session.provider && m.id === session.model;
+                            return (
+                              <DropdownMenu.Item
+                                key={`${targetProv}:${m.id}`}
+                                data-testid={`composer-model-option-${targetProv}:${m.id}`}
+                                className="radix-menu-item mono"
+                                onSelect={() => void onSwitchModel(m.id, undefined, targetProv)}
+                              >
+                                <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>
+                                  {m.label}
+                                </span>
+                                {isSelected && <Check size={12} color="var(--accent-primary)" />}
+                              </DropdownMenu.Item>
+                            );
+                          })}
+                        </div>
+                      ))
+                    ) : (
                       <>
                         <div
                           style={{
                             padding: "6px 8px 4px",
-                            marginTop: 4,
                             borderTop: "1px solid var(--border-hairline)",
                             fontSize: 10.5,
                             fontWeight: 600,
                             color: "var(--text-muted)",
                           }}
                         >
-                          其他可用模型
+                          当前 Provider ({session.provider}) 推荐模型
                         </div>
-                        {modelGroups.others.slice(0, 12).map((m) => (
+                        {modelGroups.primary.map((m) => (
                           <DropdownMenu.Item
-                            key={m.id}
+                            key={`${m.provider ?? session.provider}:${m.id}`}
+                            data-testid={`composer-model-option-${m.provider ?? session.provider}:${m.id}`}
                             className="radix-menu-item mono"
-                            onSelect={() => void onSwitchModel(m.id)}
+                            onSelect={() =>
+                              void onSwitchModel(m.id, undefined, m.provider ?? session.provider)
+                            }
                           >
-                            <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>{m.label}</span>
-                            {m.id === session.model && <Check size={12} color="var(--accent-primary)" />}
+                            <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>
+                              {m.label}
+                            </span>
+                            {m.id === session.model &&
+                              (m.provider ?? session.provider) === session.provider && (
+                                <Check size={12} color="var(--accent-primary)" />
+                              )}
                           </DropdownMenu.Item>
                         ))}
+
+                        {modelGroups.others.length > 0 && (
+                          <>
+                            <div
+                              style={{
+                                padding: "6px 8px 4px",
+                                marginTop: 4,
+                                borderTop: "1px solid var(--border-hairline)",
+                                fontSize: 10.5,
+                                fontWeight: 600,
+                                color: "var(--text-muted)",
+                              }}
+                            >
+                              其他可用模型
+                            </div>
+                            {modelGroups.others.slice(0, 12).map((m) => (
+                              <DropdownMenu.Item
+                                key={`${m.provider ?? "other"}:${m.id}`}
+                                data-testid={`composer-model-option-${m.provider ?? "other"}:${m.id}`}
+                                className="radix-menu-item mono"
+                                onSelect={() =>
+                                  void onSwitchModel(m.id, undefined, m.provider ?? session.provider)
+                                }
+                              >
+                                <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>
+                                  {m.label}
+                                </span>
+                                {m.id === session.model &&
+                                  (m.provider ?? session.provider) === session.provider && (
+                                    <Check size={12} color="var(--accent-primary)" />
+                                  )}
+                              </DropdownMenu.Item>
+                            ))}
+                          </>
+                        )}
                       </>
                     )}
 
@@ -2226,7 +2335,7 @@ export function ConversationComposer({
                       <button
                         type="button"
                         className="ui-btn ui-btn-primary ui-btn-xs"
-                        onClick={() => void onSwitchModel(customModelInput)}
+                        onClick={() => void onSwitchModel(customModelInput, undefined, session.provider)}
                       >
                         切换
                       </button>

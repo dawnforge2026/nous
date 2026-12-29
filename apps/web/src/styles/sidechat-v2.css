@@ -1239,6 +1239,37 @@
   border-color: var(--accent-primary);
 }
 
+/* Gentle transient highlight on main-conversation text cited into Side Chat */
+::highlight(nous-sidechat-cited) {
+  background-color: color-mix(in srgb, var(--accent-primary) 22%, transparent);
+  color: inherit;
+}
+
+::highlight(nous-sidechat-cited-fading) {
+  background-color: color-mix(in srgb, var(--accent-primary) 8%, transparent);
+  color: inherit;
+}
+
+.nous-sidechat-cited-block {
+  border-radius: 6px;
+  animation: nous-sidechat-cited-fade 2.5s ease-out forwards;
+}
+
+@keyframes nous-sidechat-cited-fade {
+  0% {
+    background-color: color-mix(in srgb, var(--accent-primary) 18%, transparent);
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent-primary) 14%, transparent);
+  }
+  70% {
+    background-color: color-mix(in srgb, var(--accent-primary) 12%, transparent);
+    box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent-primary) 8%, transparent);
+  }
+  100% {
+    background-color: transparent;
+    box-shadow: none;
+  }
+}
+
 /* 8. Ensure RightInspector 5-tab bar stays super crisp & never wraps down to 360px */
 .v2-inspector-tab.v2-inspector-tab-fit {
   padding: 0 5px;

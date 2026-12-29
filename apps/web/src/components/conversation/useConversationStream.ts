@@ -160,6 +160,127 @@ export function mergeLiveThinkingSnapshot(replayed: string, liveFromWs: string):
 
 export const USER_SCROLL_INTENT_UNLOCK_WINDOW_MS = 1500;
 export const PROGRAMMATIC_SCROLL_GUARD_MS = 280;
+export const SELECTION_ANCHOR_LOCK_MS = 450;
+export const PIN_SELECTION_SCROLL_ANCHOR_EVENT = "nous:pin-selection-scroll-anchor";
+
+export interface SelectionScrollAnchorDetail {
+  sessionId: string;
+  range: Range | null;
+  blockElement: HTMLElement | null;
+  viewportOffsetPx: number;
+}
+
+export function dispatchPinSelectionScrollAnchor(detail: SelectionScrollAnchorDetail): void {
+  if (typeof window === "undefined") return;
+  window.dispatchEvent(
+    new CustomEvent<SelectionScrollAnchorDetail>(PIN_SELECTION_SCROLL_ANCHOR_EVENT, { detail }),
+  );
+}
+
+export interface VisibleBlockScrollAnchor {
+  element: HTMLElement;
+  viewportOffsetPx: number;
+}
+
+const READING_ANCHOR_BLOCK_SELECTOR =
+  "[data-turn-index] p, [data-turn-index] li, [data-turn-index] pre, [data-turn-index] blockquote, [data-turn-index] table, [data-turn-index] h1, [data-turn-index] h2, [data-turn-index] h3, [data-turn-index] h4, [data-turn-index] h5, [data-turn-index] h6";
+
+/**
+ * Captures the first visible content block inside `.nous-stage-scroll` (falling back to the
+ * first visible `.nous-turn-item` / `[data-turn-index]`) and its Y offset relative to the
+ * scroll container top. Used for horizontal-reflow reading-anchor compensation while keeping
+ * `overflow-anchor: none` intact.
+ */
+export function captureVisibleReadingBlockAnchor(
+  container: HTMLElement,
+): VisibleBlockScrollAnchor | null {
+  const containerRect = container.getBoundingClientRect();
+  if (containerRect.height <= 0) return null;
+
+  const findFirstVisible = (nodes: NodeListOf<HTMLElement>): VisibleBlockScrollAnchor | null => {
+    for (const el of nodes) {
+      const rect = el.getBoundingClientRect();
+      if (rect.height <= 0) continue;
+      if (rect.bottom > containerRect.top + 8 && rect.top < containerRect.bottom) {
+        return {
+          element: el,
+          viewportOffsetPx: rect.top - containerRect.top,
+        };
+      }
+    }
+    return null;
+  };
+
+  const fineBlock = findFirstVisible(
+    container.querySelectorAll<HTMLElement>(READING_ANCHOR_BLOCK_SELECTOR),
+  );
+  if (fineBlock) return fineBlock;
+
+  return findFirstVisible(container.querySelectorAll<HTMLElement>(".nous-turn-item, [data-turn-index]"));
+}
+
+/**
+ * Pure scroll-top compensation helper that keeps an anchored block or text selection at its
+ * target viewport Y offset after horizontal reflow (e.g., opening/resizing RightInspector).
+ * When `clampToComfortBand` is true (selection anchor), clamps the desired viewport Y into
+ * `[15%, 75%]` of `containerClientHeight` so the quoted passage stays comfortably readable.
+ */
+export function computeAnchorCompensationScrollTop(params: {
+  currentTopRelativeToContainer: number;
+  targetOffsetPx: number;
+  containerClientHeight: number;
+  currentScrollTop: number;
+  maxScrollTop?: number;
+  clampToComfortBand?: boolean;
+}): number {
+  const {
+    currentTopRelativeToContainer,
+    targetOffsetPx,
+    containerClientHeight,
+    currentScrollTop,
+    maxScrollTop,
+    clampToComfortBand = false,
+  } = params;
+  let desiredOffset = targetOffsetPx;
+  if (clampToComfortBand && containerClientHeight > 0) {
+    const minY = containerClientHeight * 0.15;
+    const maxY = containerClientHeight * 0.75;
+    desiredOffset = Math.min(Math.max(desiredOffset, minY), maxY);
+  }
+  const drift = currentTopRelativeToContainer - desiredOffset;
+  const rawNext = Math.max(0, currentScrollTop + drift);
+  if (typeof maxScrollTop === "number" && Number.isFinite(maxScrollTop) && maxScrollTop >= 0) {
+    return Math.min(rawNext, maxScrollTop);
+  }
+  return rawNext;
+}
+
+function measureSelectionAnchorTopRelativeToContainer(
+  container: HTMLElement,
+  anchor: { range: Range | null; blockElement: HTMLElement | null },
+): number | null {
+  const containerRect = container.getBoundingClientRect();
+  if (anchor.range) {
+    try {
+      const startNode = anchor.range.startContainer;
+      if (container.contains(startNode)) {
+        const rangeRect = anchor.range.getBoundingClientRect();
+        if (rangeRect && (rangeRect.width > 0 || rangeRect.height > 0)) {
+          return rangeRect.top - containerRect.top;
+        }
+      }
+    } catch {
+      // Fall back to enclosing block element if range became invalid
+    }
+  }
+  if (anchor.blockElement && container.contains(anchor.blockElement)) {
+    const blockRect = anchor.blockElement.getBoundingClientRect();
+    if (blockRect && blockRect.height > 0) {
+      return blockRect.top - containerRect.top;
+    }
+  }
+  return null;
+}
 
 export interface ResolveScrollLockStateOnScrollParams {
   distanceFromBottom: number;
@@ -630,6 +751,16 @@ export function useConversationStream({
   // Smart scroll controller state (fixes StickToBottom hijack, programmatic pin race & reading memory)
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const lastClientHeightRef = useRef<number>(0);
+  const lastClientWidthRef = useRef<number>(0);
+  const readingBlockAnchorRef = useRef<VisibleBlockScrollAnchor | null>(null);
+  const selectionAnchorLockRef = useRef<{
+    range: Range | null;
+    blockElement: HTMLElement | null;
+    targetOffsetPx: number;
+    expiresAtMs: number;
+  } | null>(null);
+  const selectionAnchorRafRef = useRef<number | null>(null);
+  const anchorCompensatingUntilRef = useRef<number>(0);
   const submitScrollRafRef = useRef<number | null>(null);
   const userAtBottomRef = useRef<boolean>(initialSavedScroll ? initialSavedScroll.wasAtBottom : true);
   const userLockedReadingRef = useRef<boolean>(
@@ -1779,26 +1910,106 @@ export function useConversationStream({
     }
   }, [activeStreamSessionId, optimisticMsg, turns.length, lastTurnSteerCount]);
 
-  // Cleanup any pending submit scroll rAF on unmount
+  // Cleanup any pending submit/selection scroll rAF on unmount
   useEffect(() => {
     return () => {
       if (submitScrollRafRef.current !== null && typeof window !== "undefined") {
         window.cancelAnimationFrame(submitScrollRafRef.current);
         submitScrollRafRef.current = null;
       }
+      if (selectionAnchorRafRef.current !== null && typeof window !== "undefined") {
+        window.cancelAnimationFrame(selectionAnchorRafRef.current);
+        selectionAnchorRafRef.current = null;
+      }
     };
   }, []);
 
-  // ResizeObserver bottom-anchor compensation on `.nous-stage-scroll` AND its inner stream column:
-  // - Preserves bottom anchor with 0px drift when composer/dock shrinks the viewport OR when newly
-  //   submitted bubbles/attachments/media expand height while pinned at bottom.
-  // - NEVER alters `scrollTop` when the user is reading history (`userLockedReadingRef.current`).
+  const applySelectionAnchorCompensation = useCallback((container: HTMLElement): boolean => {
+    const lock = selectionAnchorLockRef.current;
+    if (!lock) return false;
+    if (Date.now() > lock.expiresAtMs) {
+      selectionAnchorLockRef.current = null;
+      return false;
+    }
+    const currentTopRel = measureSelectionAnchorTopRelativeToContainer(container, lock);
+    if (currentTopRel === null) return false;
+    const maxScrollTop = Math.max(0, container.scrollHeight - container.clientHeight);
+    const nextScrollTop = computeAnchorCompensationScrollTop({
+      currentTopRelativeToContainer: currentTopRel,
+      targetOffsetPx: lock.targetOffsetPx,
+      containerClientHeight: container.clientHeight,
+      currentScrollTop: container.scrollTop,
+      maxScrollTop,
+      clampToComfortBand: true,
+    });
+    if (Math.abs(nextScrollTop - container.scrollTop) > 0.5) {
+      anchorCompensatingUntilRef.current = Date.now() + 80;
+      container.scrollTop = nextScrollTop;
+    }
+    return true;
+  }, []);
+
+  // Listen for high-priority selection scroll anchor locks (e.g. clicking `在旁聊中提问`)
+  // so opening the docked RightInspector keeps the quoted text locked in view without bottom-pin hijack.
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const onPinSelection = (evt: Event) => {
+      const detail = (evt as CustomEvent<SelectionScrollAnchorDetail>).detail;
+      if (!detail || detail.sessionId !== activeStreamSessionIdRef.current) return;
+      selectionAnchorLockRef.current = {
+        range: detail.range,
+        blockElement: detail.blockElement,
+        targetOffsetPx: detail.viewportOffsetPx,
+        expiresAtMs: Date.now() + SELECTION_ANCHOR_LOCK_MS,
+      };
+      // Suppress bottom-pinning during inspector-open layout settle
+      pendingSubmitPinRef.current = false;
+      programmaticScrollGuardUntilRef.current = 0;
+      userAtBottomRef.current = false;
+      userLockedReadingRef.current = true;
+
+      if (selectionAnchorRafRef.current !== null) {
+        window.cancelAnimationFrame(selectionAnchorRafRef.current);
+        selectionAnchorRafRef.current = null;
+      }
+
+      // Compensate across layout settle frames in case inspector opens via CSS grid/flex transition
+      let framesRemaining = 12;
+      const settleFrame = () => {
+        selectionAnchorRafRef.current = null;
+        const container = scrollContainerRef.current;
+        const lock = selectionAnchorLockRef.current;
+        if (!container || !lock || Date.now() > lock.expiresAtMs) {
+          return;
+        }
+        applySelectionAnchorCompensation(container);
+        framesRemaining -= 1;
+        if (framesRemaining > 0) {
+          selectionAnchorRafRef.current = window.requestAnimationFrame(settleFrame);
+        }
+      };
+      selectionAnchorRafRef.current = window.requestAnimationFrame(settleFrame);
+    };
+
+    window.addEventListener(PIN_SELECTION_SCROLL_ANCHOR_EVENT, onPinSelection);
+    return () => {
+      window.removeEventListener(PIN_SELECTION_SCROLL_ANCHOR_EVENT, onPinSelection);
+    };
+  }, [applySelectionAnchorCompensation]);
+
+  // ResizeObserver vertical bottom-anchor + horizontal-reflow reading-anchor compensation on
+  // `.nous-stage-scroll` AND its inner stream column (keeps `overflow-anchor: none` intact!).
   useEffect(() => {
     const el = scrollContainerRef.current;
     if (!el) return;
     if (el.clientHeight > 0) {
       lastClientHeightRef.current = el.clientHeight;
     }
+    if (el.clientWidth > 0) {
+      lastClientWidthRef.current = el.clientWidth;
+    }
+    readingBlockAnchorRef.current = captureVisibleReadingBlockAnchor(el);
+
     if (typeof ResizeObserver === "undefined") return;
     const contentEl = el.firstElementChild;
     const observer = new ResizeObserver((entries) => {
@@ -1810,6 +2021,57 @@ export function useConversationStream({
       for (const entry of entries) {
         if (entry.target === container) containerResized = true;
         else contentResized = true;
+      }
+
+      const prevClientWidth = lastClientWidthRef.current;
+      const nextClientWidth = container.clientWidth;
+      const widthChanged =
+        prevClientWidth > 0 && nextClientWidth > 0 && prevClientWidth !== nextClientWidth;
+      if (nextClientWidth > 0) {
+        lastClientWidthRef.current = nextClientWidth;
+      }
+
+      // Priority 1: Active high-priority selection anchor lock (e.g. opening Side Chat from selection)
+      if (selectionAnchorLockRef.current) {
+        const applied = applySelectionAnchorCompensation(container);
+        if (applied) {
+          if (container.clientHeight > 0) {
+            lastClientHeightRef.current = container.clientHeight;
+          }
+          const distance = container.scrollHeight - container.scrollTop - container.clientHeight;
+          const canScroll = container.scrollHeight > container.clientHeight + 80;
+          setShowScrollBottomBtn(distance >= 72 && canScroll);
+          return;
+        }
+      }
+
+      // Priority 2: Horizontal reflow (opening/closing/resizing RightInspector or window resize)
+      if (widthChanged) {
+        if (userLockedReadingRef.current || !userAtBottomRef.current) {
+          const anchor = readingBlockAnchorRef.current;
+          if (anchor && container.contains(anchor.element)) {
+            const containerRect = container.getBoundingClientRect();
+            const blockRect = anchor.element.getBoundingClientRect();
+            if (blockRect.height > 0) {
+              const maxScrollTop = Math.max(0, container.scrollHeight - container.clientHeight);
+              const nextTop = computeAnchorCompensationScrollTop({
+                currentTopRelativeToContainer: blockRect.top - containerRect.top,
+                targetOffsetPx: anchor.viewportOffsetPx,
+                containerClientHeight: container.clientHeight,
+                currentScrollTop: container.scrollTop,
+                maxScrollTop,
+              });
+              if (Math.abs(nextTop - container.scrollTop) > 0.5) {
+                anchorCompensatingUntilRef.current = Date.now() + 80;
+                container.scrollTop = nextTop;
+              }
+            }
+          }
+        } else if (container.scrollHeight > container.clientHeight) {
+          programmaticScrollGuardUntilRef.current = Date.now() + PROGRAMMATIC_SCROLL_GUARD_MS;
+          container.scrollTop = container.scrollHeight;
+          setShowScrollBottomBtn(false);
+        }
       }
 
       if (containerResized) {
@@ -1861,7 +2123,7 @@ export function useConversationStream({
     return () => {
       observer.disconnect();
     };
-  }, [activeStreamSessionId]);
+  }, [activeStreamSessionId, applySelectionAnchorCompensation]);
 
   // Explicit user scroll intent (wheel / touchmove / scrollbar pointerdown / keyboard scroll):
   // records fresh user gesture timestamp and immediately disarms programmatic auto-scroll when scrolling up.
@@ -1869,6 +2131,11 @@ export function useConversationStream({
     lastUserScrollIntentAtRef.current = Date.now();
     programmaticScrollGuardUntilRef.current = 0;
     pendingSubmitPinRef.current = false;
+    selectionAnchorLockRef.current = null;
+    if (selectionAnchorRafRef.current !== null && typeof window !== "undefined") {
+      window.cancelAnimationFrame(selectionAnchorRafRef.current);
+      selectionAnchorRafRef.current = null;
+    }
     const el = scrollContainerRef.current;
     if (directionHint === "up") {
       if (submitScrollRafRef.current !== null && typeof window !== "undefined") {
@@ -1931,6 +2198,10 @@ export function useConversationStream({
     const canScroll = el.scrollHeight > currentClientHeight + 80;
     setShowScrollBottomBtn(!nextLockState.userAtBottom && canScroll);
 
+    if (now >= anchorCompensatingUntilRef.current) {
+      readingBlockAnchorRef.current = captureVisibleReadingBlockAnchor(el);
+    }
+
     if (initialScrollDoneRef.current && !loadingEvents) {
       persistCurrentScrollSnapshot();
     }
@@ -1985,6 +2256,7 @@ export function useConversationStream({
       const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
       const canScroll = el.scrollHeight > el.clientHeight + 80;
       setShowScrollBottomBtn(distanceFromBottom >= 72 && canScroll);
+      readingBlockAnchorRef.current = captureVisibleReadingBlockAnchor(el);
       return;
     }
 

@@ -51,6 +51,8 @@ import {
   assemblePromptTextBlocks,
   buildNativeCapabilitiesSnapshot,
   extractAvailableCommandsFromAcp,
+  extractAvailableEffortsFromAcp,
+  extractAvailableModelsFromAcp,
   extractExtraConfigOptionsFromAcp,
   extractGoalStateFromUpdate,
   extractModesFromAcp,
@@ -3353,6 +3355,8 @@ export class AcpProviderAdapter {
       }
 
       const extraConfigOptions = extractExtraConfigOptionsFromAcp(capturedConfigOptions);
+      const availableModels = extractAvailableModelsFromAcp(capturedConfigOptions);
+      const availableEfforts = extractAvailableEffortsFromAcp(capturedConfigOptions);
       const snapshot = buildNativeCapabilitiesSnapshot({
         provider: this.config.id,
         source: "live",
@@ -3360,13 +3364,17 @@ export class AcpProviderAdapter {
         availableModes: capturedModes,
         currentModeId: capturedCurrentModeId,
         extraConfigOptions,
+        availableModels,
+        availableEfforts,
         ...(capturedGoalState !== undefined ? { goalState: capturedGoalState } : {}),
       });
 
       if (
         snapshot.availableCommands.length > 0 ||
         snapshot.availableModes.length > 0 ||
-        snapshot.extraConfigOptions.length > 0
+        snapshot.extraConfigOptions.length > 0 ||
+        (snapshot.availableModels?.length ?? 0) > 0 ||
+        (snapshot.availableEfforts?.length ?? 0) > 0
       ) {
         this.latestProviderSnapshot = snapshot;
       }
@@ -6025,6 +6033,8 @@ export class AcpProviderAdapter {
     const modesState = entry.sessionModes.get(sessionId);
     const configOptions = entry.sessionConfigOptions.get(sessionId);
     const extraConfigOptions = extractExtraConfigOptionsFromAcp(configOptions);
+    const availableModels = extractAvailableModelsFromAcp(configOptions);
+    const availableEfforts = extractAvailableEffortsFromAcp(configOptions);
     const goalState = entry.sessionGoalState.get(sessionId);
     return buildNativeCapabilitiesSnapshot({
       provider: this.config.id,
@@ -6032,6 +6042,8 @@ export class AcpProviderAdapter {
       availableModes: modesState?.availableModes ?? [],
       currentModeId: modesState?.currentModeId ?? null,
       extraConfigOptions,
+      availableModels,
+      availableEfforts,
       ...(goalState !== undefined ? { goalState } : {}),
     });
   }
@@ -6048,6 +6060,12 @@ export class AcpProviderAdapter {
       availableModes: snapshot.availableModes,
       currentModeId: snapshot.currentModeId ?? null,
       extraConfigOptions: snapshot.extraConfigOptions,
+      ...(snapshot.availableModels && snapshot.availableModels.length > 0
+        ? { availableModels: snapshot.availableModels }
+        : {}),
+      ...(snapshot.availableEfforts && snapshot.availableEfforts.length > 0
+        ? { availableEfforts: snapshot.availableEfforts }
+        : {}),
       supportsCompact: snapshot.supportsCompact,
       ...(snapshot.goalState !== undefined ? { goalState: snapshot.goalState } : {}),
       updatedAt: snapshot.updatedAt,

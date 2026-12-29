@@ -1,6 +1,8 @@
 import { execFile } from "node:child_process";
-import { accessSync, constants, realpathSync, statSync } from "node:fs";
-import { delimiter, dirname, join } from "node:path";
+import { accessSync, constants, existsSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { createRequire } from "node:module";
+import { delimiter, dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import type {
   CliInstallSource,
@@ -16,6 +18,7 @@ import {
   currentPlatform,
   findExecutableOnPath,
   resolveBundledToolBinDirs,
+  resolveNpmPackageBin,
   sanitizeSubprocessEnv,
   unwrapWindowsCommandShim,
 } from "./platform/process-tree.js";
@@ -150,9 +153,14 @@ const ALLOWED_BREW_FORMULAS: Readonly<Record<string, string>> = {
 const ALLOWED_NPM_PACKAGES: Readonly<Record<string, string>> = {
   claude: "@anthropic-ai/claude-code",
   codex: "@openai/codex",
+  pi: "@earendil-works/pi-coding-agent",
   "claude-agent-acp": "@agentclientprotocol/claude-agent-acp",
   "codex-acp": "@agentclientprotocol/codex-acp",
 };
+
+const EMBEDDED_PI_SDK_PACKAGE = "@earendil-works/pi-coding-agent";
+const EMBEDDED_PI_SDK_UPGRADE_NOTE =
+  "Embedded Pi SDK (@earendil-works/pi-coding-agent) ships with the Nous runtime; upgrade the Nous runtime to update.";
 
 const ALLOWED_WINGET_IDS: Readonly<Record<string, string>> = {
   claude: "Anthropic.ClaudeCode",
@@ -260,8 +268,21 @@ export function detectCliInstallSource(
   if (cliId === "pi-acp" || cliId === "nous-pi-acp") {
     return {
       installSource: "acp_package",
-      npmPackage: "@nous/provider-pi-acp",
+      npmPackage: EMBEDDED_PI_SDK_PACKAGE,
     };
+  }
+
+  if (cliId === "pi") {
+    for (const lower of lowerCandidates) {
+      if (
+        lower.includes("/node_modules/") ||
+        lower.includes("@earendil-works/pi-coding-agent") ||
+        lower.includes("/appdata/roaming/npm/")
+      ) {
+        return { installSource: "npm_global", npmPackage: EMBEDDED_PI_SDK_PACKAGE };
+      }
+    }
+    return { installSource: "native" };
   }
 
   return { installSource: "unknown" };
@@ -525,6 +546,20 @@ export function buildCliUpdatePlan(input: BuildCliUpdatePlanInput): CliUpdatePla
     return buildNpmPlan();
   }
 
+  if (cliId === "nous-pi-acp" || cliId === "pi-acp") {
+    return {
+      runnable: false,
+      command: "Upgrade Nous runtime",
+      execArgs: [],
+      note: EMBEDDED_PI_SDK_UPGRADE_NOTE,
+    };
+  }
+
+  if (cliId === "pi") {
+    if (installSource === "npm_global") return buildNpmPlan();
+    return null;
+  }
+
   return null;
 }
 
@@ -671,7 +706,7 @@ const AGENT_CLI_SPECS: readonly AgentCliSpec[] = [
 ];
 
 const ACP_ADAPTER_SPECS: ReadonlyArray<{
-  id: "claude-agent-acp" | "codex-acp" | "nous-pi-acp";
+  id: "claude-agent-acp" | "codex-acp";
   displayName: string;
   pkgName: string;
   providerId: string;
@@ -688,13 +723,154 @@ const ACP_ADAPTER_SPECS: ReadonlyArray<{
     pkgName: "@agentclientprotocol/codex-acp",
     providerId: "codex-acp",
   },
-  {
-    id: "nous-pi-acp",
-    displayName: "Pi (ACP)",
-    pkgName: "@nous/provider-pi-acp",
-    providerId: "pi-acp",
-  },
 ];
+
+function readPkgJsonVersion(pkgJsonPath: string): { version: string; path: string } | null {
+  try {
+    if (!existsSync(pkgJsonPath)) return null;
+    const parsed = JSON.parse(readFileSync(pkgJsonPath, "utf-8")) as { version?: unknown };
+    if (typeof parsed.version === "string" && parsed.version.trim()) {
+      return { version: parsed.version.trim(), path: dirname(pkgJsonPath) };
+    }
+  } catch {
+    // ignore malformed package.json
+  }
+  return null;
+}
+
+function findPiSdkRelativeToPath(anchorPath: string): { version: string; path: string } | null {
+  let cursor = dirname(resolve(anchorPath));
+  const parts = EMBEDDED_PI_SDK_PACKAGE.split("/");
+  for (let depth = 0; depth < 6; depth++) {
+    const direct = readPkgJsonVersion(join(cursor, "node_modules", ...parts, "package.json"));
+    if (direct) return direct;
+    const parent = dirname(cursor);
+    if (parent === cursor) break;
+    cursor = parent;
+  }
+  try {
+    const req = createRequire(resolve(anchorPath));
+    const resolvedPkg = req.resolve(`${EMBEDDED_PI_SDK_PACKAGE}/package.json`);
+    return readPkgJsonVersion(resolvedPkg);
+  } catch {
+    return null;
+  }
+}
+
+export function extractEmbeddedPiSdkVersionFromOutput(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  const scopedMatch = /@earendil-works\/pi-coding-agent[^\d]*(\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?)/i.exec(
+    raw,
+  );
+  if (scopedMatch?.[1]) return scopedMatch[1];
+  const sdkMatch = /\bpi-coding-agent[^\d]*(\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?)/i.exec(raw);
+  if (sdkMatch?.[1]) return sdkMatch[1];
+  return null;
+}
+
+async function probeEmbeddedPiSdkEntry(params: {
+  opts: ProbeLocalCliVersionsOptions;
+  searchDirs: string[];
+  lookup: (name: string, extraDirs?: string[]) => string | null;
+  resolveReal: (p: string) => string;
+  checkWritable: (p: string) => boolean;
+  execCli: CliExecFn;
+  readNpm: (
+    pkgName: string,
+    opts: { npmToolsDir?: string; extraBinDirs?: string[] },
+  ) => { version: string; path: string } | null;
+  platform: Platform;
+  checkedAt: number;
+}): Promise<CliVersionEntry | null> {
+  const { opts, searchDirs, lookup, resolveReal, checkWritable, execCli, readNpm, platform, checkedAt } =
+    params;
+
+  let sdkPkg = readNpm(EMBEDDED_PI_SDK_PACKAGE, {
+    npmToolsDir: opts.npmToolsDir,
+    extraBinDirs: searchDirs,
+  });
+
+  // Only inspect workspace/packaged sibling paths on real filesystem when not using a custom mock readNpmPackage
+  const usingDefaultReadNpm = !opts.readNpmPackage;
+  const piAcpBin =
+    lookup("nous-pi-acp", searchDirs) ??
+    (usingDefaultReadNpm ? resolveNpmPackageBin("@nous/provider-pi-acp", "nous-pi-acp") : null);
+
+  if (!sdkPkg && usingDefaultReadNpm) {
+    const moduleDir = dirname(fileURLToPath(import.meta.url));
+    const candidateAnchors = [
+      resolve(moduleDir, "..", "..", "provider-pi-acp", "package.json"),
+      resolve(moduleDir, "..", "..", "provider-pi-acp", "dist", "cli.js"),
+      ...(piAcpBin ? [resolveReal(piAcpBin), piAcpBin] : []),
+    ];
+    for (const anchor of candidateAnchors) {
+      if (!existsSync(anchor)) continue;
+      const found = findPiSdkRelativeToPath(anchor);
+      if (found) {
+        sdkPkg = found;
+        break;
+      }
+    }
+  }
+
+  let installedVersion: string | null = sdkPkg
+    ? (extractSemverString(sdkPkg.version) ?? sdkPkg.version)
+    : null;
+  let rawVersionOutput: string | null = sdkPkg ? sdkPkg.version : null;
+  const resolvedPath = sdkPkg?.path ?? (piAcpBin ? resolveReal(piAcpBin) : null);
+
+  if (!installedVersion && piAcpBin) {
+    try {
+      const res = await execCli(piAcpBin, ["--version"], {
+        timeoutMs: CLI_VERSION_PROBE_TIMEOUT_MS,
+        env: buildProbeEnv(),
+      });
+      const firstLine = (res.stdout.trim() || res.stderr.trim()).split(/\r?\n/)[0]?.trim() ?? "";
+      if (firstLine) {
+        rawVersionOutput = redactCliOutput(firstLine).slice(0, 256);
+        installedVersion = extractEmbeddedPiSdkVersionFromOutput(rawVersionOutput);
+      }
+    } catch {
+      // ignore fallback probe failure
+    }
+  }
+
+  if (!installedVersion && !sdkPkg) {
+    return null;
+  }
+
+  const writable = resolvedPath ? checkWritable(resolvedPath) : false;
+  return {
+    id: "nous-pi-acp",
+    displayName: "Pi (Embedded SDK)",
+    category: "acp_adapter",
+    providerId: "pi-acp",
+    installed: true,
+    installedVersion,
+    rawVersionOutput,
+    latestVersion: null,
+    status: "unknown",
+    installSource: "acp_package",
+    npmPackage: EMBEDDED_PI_SDK_PACKAGE,
+    binaryPath: piAcpBin ?? resolvedPath,
+    realPath: resolvedPath,
+    writable,
+    updatePlan: buildCliUpdatePlan({
+      cliId: "nous-pi-acp",
+      installSource: "acp_package",
+      installedVersion,
+      binaryPath: piAcpBin ?? resolvedPath,
+      realPath: resolvedPath,
+      writable,
+      npmPackage: EMBEDDED_PI_SDK_PACKAGE,
+      platform,
+      lookupExecutable: lookup,
+    }),
+    checkedAt,
+    lookupError: null,
+    probeError: null,
+  };
+}
 
 export interface ProbeLocalCliVersionsOptions {
   force?: boolean;
@@ -981,6 +1157,103 @@ export async function probeLocalCliVersions(
     }
   }
 
+  const embeddedPiEntry = await probeEmbeddedPiSdkEntry({
+    opts,
+    searchDirs,
+    lookup,
+    resolveReal,
+    checkWritable,
+    execCli,
+    readNpm,
+    platform,
+    checkedAt,
+  });
+  if (embeddedPiEntry) {
+    acpEntries.push(embeddedPiEntry);
+  }
+
+  // Optional standalone global `pi` CLI binary probe (only reported if separately installed on PATH)
+  const standalonePiEntries: CliVersionEntry[] = [];
+  const standalonePiBin = lookup("pi", searchDirs);
+  if (standalonePiBin) {
+    try {
+      const piRealPath = resolveReal(standalonePiBin);
+      const embeddedReal = embeddedPiEntry?.realPath ?? null;
+      if (!embeddedReal || piRealPath !== embeddedReal) {
+        anyProbed = true;
+        const piDetected = detectCliInstallSource("pi", standalonePiBin, piRealPath);
+        const piWritable = checkWritable(piRealPath);
+        const fingerprint = computeBinaryFingerprint(piRealPath, statFn);
+        let installedVersion: string | null = null;
+        let rawVersionOutput: string | null = null;
+        let probeError: string | null = null;
+        let entryCheckedAt = checkedAt;
+
+        const cached = opts.force ? null : cache.get("pi", fingerprint, checkedAt);
+        if (cached) {
+          installedVersion = cached.installedVersion;
+          rawVersionOutput = cached.rawVersionOutput;
+          probeError = cached.probeError;
+          entryCheckedAt = cached.checkedAt;
+        } else {
+          allCached = false;
+          const res = await execCli(standalonePiBin, ["--version"], {
+            timeoutMs: CLI_VERSION_PROBE_TIMEOUT_MS,
+            env: buildProbeEnv(),
+          });
+          const firstLine = (res.stdout.trim() || res.stderr.trim()).split(/\r?\n/)[0]?.trim() ?? "";
+          rawVersionOutput = firstLine ? redactCliOutput(firstLine).slice(0, 256) : null;
+          installedVersion = extractSemverString(rawVersionOutput);
+          if (res.exitCode !== 0 && !installedVersion) {
+            probeError = redactCliOutput(
+              res.stderr.trim() || `Exit code ${res.exitCode ?? "unknown"}`,
+            ).slice(0, 256);
+          }
+          cache.set("pi", {
+            fingerprint,
+            installedVersion,
+            rawVersionOutput,
+            probeError,
+            checkedAt,
+          });
+        }
+
+        standalonePiEntries.push({
+          id: "pi",
+          displayName: "Pi CLI",
+          category: "agent_cli",
+          providerId: "pi-acp",
+          installed: true,
+          installedVersion,
+          rawVersionOutput,
+          latestVersion: null,
+          status: probeError && !installedVersion ? "error" : "unknown",
+          installSource: piDetected.installSource,
+          ...(piDetected.npmPackage ? { npmPackage: piDetected.npmPackage } : {}),
+          binaryPath: standalonePiBin,
+          realPath: piRealPath,
+          writable: piWritable,
+          updatePlan: buildCliUpdatePlan({
+            cliId: "pi",
+            installSource: piDetected.installSource,
+            installedVersion,
+            binaryPath: standalonePiBin,
+            realPath: piRealPath,
+            writable: piWritable,
+            npmPackage: piDetected.npmPackage,
+            platform,
+            lookupExecutable: lookup,
+          }),
+          checkedAt: entryCheckedAt,
+          lookupError: null,
+          probeError,
+        });
+      }
+    } catch {
+      // ignore non-fatal standalone pi probe errors
+    }
+  }
+
   return {
     platform,
     arch,
@@ -988,7 +1261,7 @@ export async function probeLocalCliVersions(
     status: "ok",
     checkedAt,
     cached: anyProbed && allCached && !opts.force,
-    entries: [...agentEntries, ...acpEntries],
+    entries: [...agentEntries, ...standalonePiEntries, ...acpEntries],
     outdatedCount: 0,
     error: null,
   };

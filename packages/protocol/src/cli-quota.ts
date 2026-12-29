@@ -524,6 +524,15 @@ export const ProviderQuotaPolicyPatchSchema = z.object({
 });
 export type ProviderQuotaPolicyPatch = z.infer<typeof ProviderQuotaPolicyPatchSchema>;
 
+export const CustomQuotaNetworkBoundarySchema = z.enum([
+  "local_only",
+  "intranet_only",
+  "lan",
+  "lan_with_relay",
+  "public_only",
+]);
+export type CustomQuotaNetworkBoundary = z.infer<typeof CustomQuotaNetworkBoundarySchema>;
+
 export const NodeProviderQuotaParamsSchema = z.object({
   provider: z.string().min(1).optional(),
   force: z.boolean().default(false),
@@ -533,6 +542,8 @@ export const NodeProviderQuotaParamsSchema = z.object({
   skipIfCredentialFingerprintMatches: z.string().min(1).optional(),
   /** Optional node-scoped custom quota provider configs pushed by Hub for on-node probing. */
   customProviders: z.array(CustomQuotaProviderConfigSchema).max(32).optional(),
+  /** Optional Hub-enforced network boundary propagated for node-scoped custom HTTP quota SSRF checks. */
+  networkBoundary: CustomQuotaNetworkBoundarySchema.optional(),
 });
 export type NodeProviderQuotaParams = z.infer<typeof NodeProviderQuotaParamsSchema>;
 
