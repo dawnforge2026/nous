@@ -315,8 +315,21 @@ describe("@nous/desktop-tauri Tauri v2 configuration & packaging invariants", ()
     expect(ciDoc.on?.workflow_dispatch?.inputs?.run_windows?.default).toBe(false);
     expect(ciDoc.on?.workflow_dispatch?.inputs?.run_rust?.default).toBe(false);
 
-    // Bounded test concurrency across CI runners; no redundant pnpm typecheck on macOS/Windows
-    for (const jobId of ["verify-ubuntu", "verify-macos", "verify-windows"]) {
+    // Bounded test concurrency across CI runners (2-way Ubuntu shards + single-shard macOS/Windows);
+    // run pnpm typecheck once on Linux (verify-ubuntu-packages) and avoid redundant typecheck elsewhere
+    for (const jobId of ["verify-ubuntu-packages", "verify-ubuntu-apps"]) {
+      const steps = ciDoc.jobs?.[jobId]?.steps ?? [];
+      expect(
+        steps.some(
+          (s) =>
+            s.run?.includes("pnpm -r ") &&
+            s.run?.includes("--workspace-concurrency=2 --if-present test --maxWorkers=2"),
+        ),
+      ).toBe(true);
+      const hasTypecheck = steps.some((s) => s.run?.includes("pnpm typecheck"));
+      expect(hasTypecheck).toBe(jobId === "verify-ubuntu-packages");
+    }
+    for (const jobId of ["verify-macos", "verify-windows"]) {
       const steps = ciDoc.jobs?.[jobId]?.steps ?? [];
       expect(
         steps.some((s) =>
@@ -324,11 +337,12 @@ describe("@nous/desktop-tauri Tauri v2 configuration & packaging invariants", ()
         ),
       ).toBe(true);
       const hasTypecheck = steps.some((s) => s.run?.includes("pnpm typecheck"));
-      expect(hasTypecheck).toBe(jobId === "verify-ubuntu");
+      expect(hasTypecheck).toBe(false);
     }
 
-    // CI Gate runs always() and allows skipped macOS/Windows when not requested
+    // CI Gate depends on both Ubuntu shards and runs always(), allowing skipped macOS/Windows when not requested
     expect(ciDoc.jobs?.["ci-gate"]?.if).toBe("always()");
+    expect(ciYml).toContain("needs: [changes, verify-ubuntu-packages, verify-ubuntu-apps, verify-macos, verify-windows]");
     expect(ciYml).toContain('elif [ "${MACOS_RESULT}" != "success" ] && [ "${MACOS_RESULT}" != "skipped" ]');
     expect(ciYml).toContain('elif [ "${WINDOWS_RESULT}" != "success" ] && [ "${WINDOWS_RESULT}" != "skipped" ]');
 
