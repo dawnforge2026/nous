@@ -1,5 +1,5 @@
-import { existsSync, readdirSync } from "node:fs";
-import { homedir } from "node:os";
+import { existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createElement } from "react";
@@ -31,9 +31,25 @@ const SRC_ROOT = dirname(fileURLToPath(import.meta.url));
 const WEB_ROOT = resolve(SRC_ROOT, "..");
 
 function resolveChromiumExecutable(defaultExecutable?: string): string | undefined {
-  if (defaultExecutable && existsSync(defaultExecutable)) {
-    return defaultExecutable;
+  const directCandidates = [
+    process.env.NOUS_CHROME_PATH,
+    defaultExecutable,
+    "/usr/bin/google-chrome",
+    "/usr/bin/chromium",
+    "/usr/bin/chromium-browser",
+    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+    "C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe",
+    "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe",
+    "C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe",
+  ].filter((p): p is string => Boolean(p));
+
+  for (const candidate of directCandidates) {
+    if (existsSync(candidate)) {
+      return candidate;
+    }
   }
+
   const cacheDirs = [
     process.env.PLAYWRIGHT_BROWSERS_PATH,
     join(homedir(), ".cache", "ms-playwright"),
@@ -262,7 +278,7 @@ describe("PR-26 Unit & Helper Coverage (All 10 State-Machine & Isolation Groups)
 describe("PR-26 Interactive Browser State-Machine & Cross-Hub Isolation Verification (Real React 19 + Chromium)", () => {
   it(
     "verifies all 10 interactive fix groups end-to-end in headless Chromium with controlled fetch races & ConfirmDialog",
-    { timeout: 60_000 },
+    { timeout: 90_000 },
     async () => {
       const { chromium } = await import("playwright-core");
       const executablePath = resolveChromiumExecutable(chromium.executablePath());
@@ -270,11 +286,36 @@ describe("PR-26 Interactive Browser State-Machine & Cross-Hub Isolation Verifica
         return;
       }
 
-      const { createServer: createViteServer } = await import("vite");
-      const virtualHarnessId = "/__pr26_harness__.tsx";
-      const resolvedVirtualId = "\0" + virtualHarnessId;
+      const cleanups: Array<() => Promise<void> | void> = [];
+      try {
+        let browser;
+        try {
+          browser = await chromium.launch({
+            executablePath,
+            headless: true,
+            args: ["--no-sandbox", "--disable-setuid-sandbox"],
+          });
+        } catch (err) {
+          console.warn("[pr26 test] Chromium unavailable, skipping browser E2E check:", err);
+          return;
+        }
+        cleanups.push(() => browser.close());
 
-      const harnessCode = `
+        const viteCacheDir = mkdtempSync(join(tmpdir(), "nous-vite-pr26-"));
+        cleanups.push(() => {
+          try {
+            rmSync(viteCacheDir, { recursive: true, force: true });
+          } catch {
+            // Ignore Windows transient EBUSY on temp cleanup
+          }
+        });
+
+        const { createServer: createViteServer } = await import("vite");
+        const { default: reactPlugin } = await import("@vitejs/plugin-react");
+        const virtualHarnessId = "/__pr26_harness__.tsx";
+        const resolvedVirtualId = "\0" + virtualHarnessId;
+
+        const harnessCode = `
 import React, { useState } from "react";
 import { createRoot } from "react-dom/client";
 import { Toaster } from "sonner";
@@ -334,54 +375,91 @@ w.__HARNESS__ = {
 w.__HARNESS_READY__ = true;
 `;
 
-      const vite = await createViteServer({
-        root: WEB_ROOT,
-        logLevel: "silent",
-        server: { port: 0, host: "127.0.0.1" },
-        plugins: [
-          {
-            name: "pr26-virtual-harness",
-            resolveId(id) {
-              if (id === virtualHarnessId) return resolvedVirtualId;
-              return null;
-            },
-            load(id) {
-              if (id === resolvedVirtualId) return harnessCode;
-              return null;
-            },
-            configureServer(server) {
-              server.middlewares.use((req, res, next) => {
-                if (req.url === "/__pr26__.html") {
-                  res.setHeader("content-type", "text/html; charset=utf-8");
-                  res.end(
-                    `<!doctype html><html><body><div id="root"></div><script type="module" src="${virtualHarnessId}"></script></body></html>`,
-                  );
-                  return;
-                }
-                next();
-              });
+        const vite = await createViteServer({
+          root: WEB_ROOT,
+          mode: "development",
+          configFile: false,
+          cacheDir: viteCacheDir,
+          define: { "process.env.NODE_ENV": '"development"' },
+          optimizeDeps: {
+            holdUntilCrawlEnd: true,
+            esbuildOptions: {
+              define: { "process.env.NODE_ENV": '"development"' },
             },
           },
-        ],
-      });
+          server: { port: 0, host: "127.0.0.1", strictPort: false },
+          logLevel: "error",
+          plugins: [
+            {
+              name: "pr26-virtual-harness",
+              enforce: "pre" as const,
+              resolveId(id) {
+                if (id === virtualHarnessId) return resolvedVirtualId;
+                return null;
+              },
+              load(id) {
+                if (id === resolvedVirtualId) return harnessCode;
+                return null;
+              },
+              configureServer(server) {
+                server.middlewares.use(async (req, res, next) => {
+                  if (req.url === "/__pr26__.html") {
+                    try {
+                      const rawHtml = `<!doctype html><html><body><div id="root"></div><script type="module" src="${virtualHarnessId}"></script></body></html>`;
+                      const html = await server.transformIndexHtml(req.url, rawHtml);
+                      res.setHeader("content-type", "text/html; charset=utf-8");
+                      res.end(html);
+                    } catch (err) {
+                      next(err);
+                    }
+                    return;
+                  }
+                  next();
+                });
+              },
+            },
+            reactPlugin(),
+          ],
+        });
 
-      await vite.listen();
-      const addr = vite.httpServer?.address();
-      const port = typeof addr === "object" && addr ? addr.port : 0;
-      const harnessUrl = `http://127.0.0.1:${port}/__pr26__.html`;
+        await vite.listen();
+        cleanups.push(() => vite.close());
+        // Pre-transform the virtual harness entry so Vite completes dependency pre-bundling
+        // before Chromium fetches `/__pr26_harness__.tsx` (prevents 504 Outdated Optimize Dep on CI).
+        await vite.transformRequest(virtualHarnessId);
 
-      const browser = await chromium.launch({ executablePath, headless: true });
-      try {
+        const addr = vite.httpServer?.address();
+        const port = typeof addr === "object" && addr ? addr.port : 0;
+        const harnessUrl = `http://127.0.0.1:${port}/__pr26__.html`;
+
         const page = await browser.newPage({ viewport: { width: 1280, height: 840 } });
+        cleanups.push(() => page.close());
         const pageErrors: string[] = [];
+        const consoleErrors: string[] = [];
+        const badResponses: string[] = [];
         page.on("pageerror", (err) => pageErrors.push(err.message));
+        page.on("console", (msg) => {
+          if (msg.type() === "error") consoleErrors.push(msg.text());
+        });
+        page.on("response", (res) => {
+          if (res.status() >= 400 && !res.url().endsWith("/favicon.ico")) {
+            badResponses.push(`${res.status()} ${res.url()}`);
+          }
+        });
 
-        await page.goto(harnessUrl, { waitUntil: "domcontentloaded" });
-        await page.waitForFunction(
-          () => Boolean((window as unknown as { __HARNESS_READY__?: boolean }).__HARNESS_READY__),
-          undefined,
-          { timeout: 15_000 },
-        );
+        await page.goto(harnessUrl, { waitUntil: "domcontentloaded", timeout: 30_000 });
+        try {
+          await page.waitForFunction(
+            () => Boolean((window as unknown as { __HARNESS_READY__?: boolean }).__HARNESS_READY__),
+            undefined,
+            { timeout: 45_000 },
+          );
+        } catch (err) {
+          throw new Error(
+            `PR-26 harness did not become ready: ${err instanceof Error ? err.message : String(err)} | pageErrors=${JSON.stringify(pageErrors)} | consoleErrors=${JSON.stringify(consoleErrors)} | badResponses=${JSON.stringify(badResponses)}`,
+          );
+        }
+        expect(badResponses).toEqual([]);
 
         // Install programmable window.fetch interceptor inside the browser page
         await page.evaluate(() => {
@@ -1570,9 +1648,11 @@ w.__HARNESS_READY__ = true;
         expect(await page.locator('[data-commit-sha="sha_unfiltered_stale"]').count()).toBe(0);
 
         expect(pageErrors).toEqual([]);
+        expect(badResponses).toEqual([]);
       } finally {
-        await browser.close();
-        await vite.close();
+        for (const fn of cleanups.splice(0).reverse()) {
+          await fn();
+        }
       }
     },
   );

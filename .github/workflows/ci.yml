@@ -222,7 +222,7 @@ jobs:
         run: pnpm typecheck
 
       - name: Run unit & E2E tests
-        run: pnpm -r --workspace-concurrency=2 --if-present test --maxWorkers=2
+        run: pnpm -r --workspace-concurrency=1 --if-present test --maxWorkers=2
 
       - name: Install Linux Tauri v2 system libraries
         if: needs.changes.outputs.run_tauri_rust == 'true'
@@ -276,7 +276,7 @@ jobs:
         run: pnpm build
 
       - name: Run unit & E2E tests
-        run: pnpm -r --workspace-concurrency=2 --if-present test --maxWorkers=2
+        run: pnpm -r --workspace-concurrency=1 --if-present test --maxWorkers=2
 
       - name: Restore Rust Cargo cache
         if: needs.changes.outputs.run_tauri_rust == 'true'
@@ -338,7 +338,7 @@ jobs:
         run: pnpm build
 
       - name: Run unit & E2E tests
-        run: pnpm -r --workspace-concurrency=2 --if-present test --maxWorkers=2
+        run: pnpm -r --workspace-concurrency=1 --if-present test --maxWorkers=2
 
       - name: Restore Rust Cargo cache
         if: needs.changes.outputs.run_tauri_rust == 'true' || needs.changes.outputs.run_win_cua_rust == 'true'

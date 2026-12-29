@@ -44,6 +44,164 @@ function findChromiumExecutable(): string | undefined {
   return undefined;
 }
 
+/**
+ * Advances past a string literal, template literal, or comment starting at `idx`.
+ * Returns the index immediately after the construct, or `-1` if none starts at `idx`.
+ */
+function skipJsToken(source: string, idx: number): number {
+  const ch = source[idx];
+  const next = source[idx + 1];
+  if (ch === "/" && next === "/") {
+    const nl = source.indexOf("\n", idx + 2);
+    return nl < 0 ? source.length : nl + 1;
+  }
+  if (ch === "/" && next === "*") {
+    const end = source.indexOf("*/", idx + 2);
+    return end < 0 ? source.length : end + 2;
+  }
+  if (ch === "'" || ch === '"') {
+    let i = idx + 1;
+    while (i < source.length) {
+      if (source[i] === "\\") {
+        i += 2;
+        continue;
+      }
+      if (source[i] === ch) return i + 1;
+      i += 1;
+    }
+    return source.length;
+  }
+  if (ch === "`") {
+    let i = idx + 1;
+    while (i < source.length) {
+      if (source[i] === "\\") {
+        i += 2;
+        continue;
+      }
+      if (source[i] === "$" && source[i + 1] === "{") {
+        i += 2;
+        let depth = 1;
+        while (i < source.length && depth > 0) {
+          const skipped = skipJsToken(source, i);
+          if (skipped >= 0) {
+            i = skipped;
+            continue;
+          }
+          if (source[i] === "{") depth += 1;
+          else if (source[i] === "}") depth -= 1;
+          i += 1;
+        }
+        continue;
+      }
+      if (source[i] === "`") return i + 1;
+      i += 1;
+    }
+    return source.length;
+  }
+  return -1;
+}
+
+/**
+ * Fail-fast helper that injects a statement at the start of a named function's body.
+ * Survives parameter/prop refactors and throws a clear diagnostic if the anchor drifts.
+ */
+function injectAtFunctionBodyStart(
+  source: string,
+  fnName: string,
+  statement: string,
+  fileLabel: string,
+): string {
+  const re = new RegExp(`\\bfunction\\s+${fnName}\\s*\\(`, "g");
+  const matches = [...source.matchAll(re)];
+  if (matches.length !== 1) {
+    throw new Error(
+      `Profiler harness failed in ${fileLabel}: expected exactly 1 "function ${fnName}(" declaration, found ${matches.length}`,
+    );
+  }
+  const openParenIdx = source.indexOf("(", matches[0]!.index!);
+  let i = openParenIdx + 1;
+  let parenDepth = 1;
+  while (i < source.length && parenDepth > 0) {
+    const skipped = skipJsToken(source, i);
+    if (skipped >= 0) {
+      i = skipped;
+      continue;
+    }
+    if (source[i] === "(") parenDepth += 1;
+    else if (source[i] === ")") parenDepth -= 1;
+    i += 1;
+  }
+  if (parenDepth !== 0) {
+    throw new Error(
+      `Profiler harness failed in ${fileLabel}: unbalanced parameter list for "function ${fnName}("`,
+    );
+  }
+  while (i < source.length && /\s/.test(source[i]!)) i += 1;
+  if (source[i] !== "{") {
+    throw new Error(
+      `Profiler harness failed in ${fileLabel}: expected "{" body immediately after "function ${fnName}(...)", found "${source.slice(i, i + 24)}"`,
+    );
+  }
+  return `${source.slice(0, i + 1)}\n  ${statement}\n${source.slice(i + 1)}`;
+}
+
+/**
+ * Fail-fast helper that wraps a single self-closing JSX element `<TagName ... />`
+ * regardless of prop formatting, throwing immediately if the element is missing,
+ * duplicated, or no longer self-closing.
+ */
+function wrapSelfClosingJsxElement(
+  source: string,
+  tagName: string,
+  openWrap: string,
+  closeWrap: string,
+  fileLabel: string,
+): string {
+  const re = new RegExp(`<${tagName}(?=[\\s/>])`, "g");
+  const matches = [...source.matchAll(re)];
+  if (matches.length !== 1) {
+    throw new Error(
+      `Profiler harness failed in ${fileLabel}: expected exactly 1 <${tagName} .../> element, found ${matches.length}`,
+    );
+  }
+  const start = matches[0]!.index!;
+  let i = start + 1 + tagName.length;
+  let braceDepth = 0;
+  while (i < source.length) {
+    const skipped = skipJsToken(source, i);
+    if (skipped >= 0) {
+      i = skipped;
+      continue;
+    }
+    const ch = source[i];
+    if (ch === "{") {
+      braceDepth += 1;
+      i += 1;
+      continue;
+    }
+    if (ch === "}") {
+      braceDepth = Math.max(0, braceDepth - 1);
+      i += 1;
+      continue;
+    }
+    if (braceDepth === 0) {
+      if (ch === "/" && source[i + 1] === ">") {
+        const end = i + 2;
+        return `${source.slice(0, start)}${openWrap}${source.slice(start, end)}${closeWrap}${source.slice(end)}`;
+      }
+      if (ch === ">") {
+        throw new Error(
+          `Profiler harness failed in ${fileLabel}: <${tagName}> is no longer a self-closing JSX element`,
+        );
+      }
+    }
+    i += 1;
+  }
+  throw new Error(
+    `Profiler harness failed in ${fileLabel}: unterminated <${tagName} JSX element`,
+  );
+}
+
 function makeSampleRace(): SessionRaceRecord {
   return {
     id: "race_ux_001",
@@ -368,6 +526,23 @@ describe("@nous/web Visual Design, WCAG Contrast, Windows Titlebar, Responsive, 
   });
 
   it("React Profiler verifies 60 streaming frames + stopwatch ticks cause <= 2 commits on ConversationStage chrome", async () => {
+    // Sanity-check fail-fast diagnostics on instrumentation helpers so anchor drift can never silently pass
+    expect(() =>
+      injectAtFunctionBodyStart("function Other() {}", "ConversationStageInner", "noop();", "test.tsx"),
+    ).toThrow(/expected exactly 1 "function ConversationStageInner\("/);
+    expect(() =>
+      wrapSelfClosingJsxElement("<div />", "MemoConversationHeader", "<P>", "</P>", "test.tsx"),
+    ).toThrow(/expected exactly 1 <MemoConversationHeader/);
+    expect(() =>
+      wrapSelfClosingJsxElement(
+        "<SessionPlanBar /><SessionPlanBar />",
+        "SessionPlanBar",
+        "<P>",
+        "</P>",
+        "test.tsx",
+      ),
+    ).toThrow(/found 2/);
+
     const { chromium } = await import("playwright-core");
     const executablePath = findChromiumExecutable();
     let browser;
@@ -434,44 +609,40 @@ describe("@nous/web Visual Design, WCAG Contrast, Windows Titlebar, Responsive, 
           },
           transform(code, id) {
             if (id.endsWith("components/ConversationStage.tsx")) {
-              return code
-                .replace(
-                  'import { memo, useCallback, useMemo, useRef, useState } from "react";',
-                  'import { Profiler, memo, useCallback, useMemo, useRef, useState } from "react";',
-                )
-                .replace(
-                  "const effectiveCwd = session.worktreePath",
-                  "(window as any).__stageInnerRenders = ((window as any).__stageInnerRenders ?? 0) + 1;\n  const effectiveCwd = session.worktreePath",
-                )
-                .replace(
-                  "<MemoConversationHeader",
-                  '<Profiler id="stage-header" onRender={() => { (window as any).__chromeProfilerCommits = ((window as any).__chromeProfilerCommits ?? 0) + 1; }}><MemoConversationHeader',
-                )
-                .replace(
-                  "isRunning={stream.isRunning} onTriggerCompact={nativeCaps.handleTriggerCompact}\n      />",
-                  "isRunning={stream.isRunning} onTriggerCompact={nativeCaps.handleTriggerCompact}\n      /></Profiler>",
-                )
-                .replace(
-                  "<SessionPlanBar",
-                  '<Profiler id="stage-planbar" onRender={() => { (window as any).__chromeProfilerCommits = ((window as any).__chromeProfilerCommits ?? 0) + 1; }}><SessionPlanBar',
-                )
-                .replace(
-                  "onOpenScheduleInspector={handleOpenScheduleInspector} onOpenCollaborationInspector={handleOpenCollaborationInspector}\n      />",
-                  "onOpenScheduleInspector={handleOpenScheduleInspector} onOpenCollaborationInspector={handleOpenCollaborationInspector}\n      /></Profiler>",
+              if (code.includes("__NousTestProfiler")) {
+                throw new Error(
+                  "Profiler harness failed in ConversationStage.tsx: unexpected __NousTestProfiler identifier collision",
                 );
+              }
+              let instrumented = `import { Profiler as __NousTestProfiler } from "react";\n${code}`;
+              instrumented = injectAtFunctionBodyStart(
+                instrumented,
+                "ConversationStageInner",
+                "(window as any).__stageInnerRenders = ((window as any).__stageInnerRenders ?? 0) + 1;",
+                "ConversationStage.tsx",
+              );
+              instrumented = wrapSelfClosingJsxElement(
+                instrumented,
+                "MemoConversationHeader",
+                '<__NousTestProfiler id="stage-header" onRender={() => { (window as any).__chromeProfilerCommits = ((window as any).__chromeProfilerCommits ?? 0) + 1; }}>',
+                "</__NousTestProfiler>",
+                "ConversationStage.tsx",
+              );
+              instrumented = wrapSelfClosingJsxElement(
+                instrumented,
+                "SessionPlanBar",
+                '<__NousTestProfiler id="stage-planbar" onRender={() => { (window as any).__chromeProfilerCommits = ((window as any).__chromeProfilerCommits ?? 0) + 1; }}>',
+                "</__NousTestProfiler>",
+                "ConversationStage.tsx",
+              );
+              return instrumented;
             }
             if (id.endsWith("components/conversation/ActiveLiveTurnSlot.tsx")) {
-              const fnIdx = code.indexOf("function ActiveLiveTurnSlot(");
-              const hookCall =
-                "const { effectiveLiveText, effectiveLiveThinking } = useActiveLiveLeaf({";
-              const hookIdx = fnIdx >= 0 ? code.indexOf(hookCall, fnIdx) : -1;
-              if (hookIdx < 0) {
-                throw new Error("Profiler harness failed to locate ActiveLiveTurnSlot body");
-              }
-              return (
-                code.slice(0, hookIdx) +
-                "(window as any).__leafRenders = ((window as any).__leafRenders ?? 0) + 1;\n  " +
-                code.slice(hookIdx)
+              return injectAtFunctionBodyStart(
+                code,
+                "ActiveLiveTurnSlot",
+                "(window as any).__leafRenders = ((window as any).__leafRenders ?? 0) + 1;",
+                "ActiveLiveTurnSlot.tsx",
               );
             }
             return null;

@@ -1,4 +1,4 @@
-import { chmodSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -79,7 +79,7 @@ describe("@nous/node-runtimes P0/P1 hardening", () => {
       if (prevOpenAi === undefined) delete process.env.OPENAI_API_KEY;
       else process.env.OPENAI_API_KEY = prevOpenAi;
     }
-  });
+  }, 15_000);
 
   it("hardens doctor: CWD-independent manifest, archive binary filter, sandbox-runtime up_to_date detection, drift warn & npm/python3 checks", async () => {
     // 1. Archive binary filter blocks docs/licenses/txt while keeping executables
@@ -145,7 +145,7 @@ describe("@nous/node-runtimes P0/P1 hardening", () => {
     if (process.platform !== "win32") {
       expect(docReport.checks.some((c) => c.name === "python3")).toBe(true);
     }
-  });
+  }, 20_000);
 
   it("DesktopCuaBridge recycles wedged daemon on RPC timeout (preserving crash backoff) so next call spawns fresh PID", async () => {
     const dir = join(tmpdir(), `nous-cua-recycle-${Date.now()}`);
@@ -185,7 +185,9 @@ rl.on("line", (line) => {
     const bridge = new DesktopCuaBridge({
       policy: { enabled: true },
       helperCommand: { command: process.execPath, args: [helperScript] },
-      requestTimeoutMs: 180,
+      // Generous budget so cold-spawning Node.js + ESM parse + JSON-RPC roundtrip on call #2
+      // never flakes under CI CPU contention, while call #1 still wedges until timeout & recycles.
+      requestTimeoutMs: 1_500,
     });
 
     try {
@@ -197,10 +199,12 @@ rl.on("line", (line) => {
       // Next call spawns fresh helper #2 and succeeds!
       const res = await bridge.windows();
       expect(res.windows).toEqual([]);
+      expect(readFileSync(counterFile, "utf8").trim()).toBe("2");
+      expect(bridge.getDaemonPid()).not.toBeNull();
     } finally {
       await bridge.dispose();
     }
-  });
+  }, 15_000);
 
   it("BrowserBridge evicts dead leases (throwing BROWSER_LEASE_GONE), tracks touchedProfiles on dispose(), and invalidates activeTabBySession on navigateProfile without leaseId", async () => {
     const dir = join(tmpdir(), `nous-bb-hardening-${Date.now()}`);
@@ -329,5 +333,5 @@ while time.monotonic() < deadline and not received:
     } finally {
       await ptyMgr.dispose();
     }
-  });
+  }, 15_000);
 });

@@ -224,12 +224,12 @@ describe("@nous/hub Wave 3B: Hub Lifecycle Hooks (Guard + Observer)", () => {
         events: ["before_tool_call"],
         handlerType: "local",
         toolPattern: "test_l1_tool",
-        timeoutMs: 120,
+        timeoutMs: 150,
         failPolicy: "fail_closed",
       },
       {
         localGuard: async () => {
-          await new Promise((r) => setTimeout(r, 400));
+          await new Promise((r) => setTimeout(r, 600));
           return "allow" as const;
         },
       },
@@ -307,7 +307,7 @@ describe("@nous/hub Wave 3B: Hub Lifecycle Hooks (Guard + Observer)", () => {
       },
       {
         localObserver: async (ctx) => {
-          await new Promise((r) => setTimeout(r, 80));
+          await new Promise((r) => setTimeout(r, 400));
           observedEvents.push(ctx.eventName);
         },
       },
@@ -340,12 +340,12 @@ describe("@nous/hub Wave 3B: Hub Lifecycle Hooks (Guard + Observer)", () => {
 
     const { session } = seedBotAndSession(hub, "L1");
 
-    // Measure tool call latency: MUST NOT wait for the 80ms slow observer!
+    // Measure tool call latency: MUST NOT wait for the 400ms slow observer!
     const t0 = Date.now();
     const out = await hub.tools.invokeTool(session.id, "fast_ping_tool", {});
     const elapsedMs = Date.now() - t0;
     expect(out.ok).toBe(true);
-    expect(elapsedMs).toBeLessThan(65);
+    expect(elapsedMs).toBeLessThan(250);
 
     // Close session to fire `session_closed`
     hub.orchestrator.updateSession(session.id, { archived: true });

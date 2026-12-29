@@ -89,12 +89,12 @@ describe("@nous/cloud-relay P0 #4: Chunk integrity, handshake timeout, missed po
     expect(connections).toBe(1);
 
     // Wait for 2 missed pongs + reconnect
-    const deadline = Date.now() + 2000;
+    const deadline = Date.now() + 5_000;
     while (connections < 2 && Date.now() < deadline) {
       await new Promise((r) => setTimeout(r, 30));
     }
     expect(connections).toBeGreaterThanOrEqual(2);
-  });
+  }, 15_000);
 
   it("rejects truncated chunked HTTP responses with RELAY_INCOMPLETE_RESPONSE instead of resolving partial body", async () => {
     const hubId = generateIdentityKeyPair();

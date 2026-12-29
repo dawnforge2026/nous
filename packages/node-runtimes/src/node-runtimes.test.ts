@@ -65,11 +65,11 @@ describe("@nous/node-runtimes", () => {
       command: process.execPath,
       args: ["-e", "setTimeout(() => console.log('never'), 30000)"],
       cwd: REPO_ROOT,
-      timeoutMs: 200,
+      timeoutMs: 400,
     });
     expect(timedOut.timedOut).toBe(true);
     expect(timedOut.exitCode).not.toBe(0);
-  });
+  }, 15_000);
 
   it("enforces OS sandbox write confinement via srt when bwrap/seatbelt is available", async () => {
     const kind = detectOsSandboxKind();

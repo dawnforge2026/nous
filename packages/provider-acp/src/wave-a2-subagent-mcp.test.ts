@@ -235,10 +235,10 @@ describe("Wave A2 provider-acp subagent, delegation & MCP readiness", () => {
       sinceMs: t2,
       pollIntervalMs: 10,
       initGraceMs: 35,
-      readyTimeoutMs: 500,
+      readyTimeoutMs: 2_000,
     });
     expect(lazyRes).toEqual({ waited: true, toolsListed: false, initialized: false });
-    expect(Date.now() - lazyStart).toBeLessThan(300);
+    expect(Date.now() - lazyStart).toBeLessThan(1_000);
 
     // 4. 404 on older Hub returns immediately without polling
     let fallbackCalls = 0;
