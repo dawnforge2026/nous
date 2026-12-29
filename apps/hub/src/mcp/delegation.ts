@@ -3,10 +3,13 @@ import { redactSecrets } from "@nous/knowledge";
 import {
   DelegationWakePolicySchema,
   EffortLevelSchema,
+  ExternalDelegationCallbackInputSchema,
   ExternalDelegationCreateInputSchema,
   ExternalDelegationUpdateInputSchema,
+  isExternalDelegationTerminalStatus,
   SessionContextModeSchema,
   type DelegationWakePolicy,
+  type FederationDelegateBatchTaskInput,
 } from "@nous/protocol";
 import type {
   DelegatedTaskInput,
@@ -17,16 +20,18 @@ import {
   broadcastExternalDelegationUpdated,
   buildExternalDelegationCallbackUrl,
   dispatchExternalDelegationWakeup,
+  emitFederationCompletedHook,
 } from "../routes/federation.js";
 
 /**
- * Registers the 6 `delegation` MCP tools:
+ * Registers the 7 `delegation` MCP tools:
  * - `nous_bot_delegate`
  * - `nous_bot_delegate_batch`
  * - `nous_session_send`
  * - `nous_external_delegation_track`
  * - `nous_federation_list_peers`
  * - `nous_federation_delegate`
+ * - `nous_federation_delegate_batch`
  */
 export function registerDelegationMcpTools(ctx: HubContext): void {
   // L1: Cross-Bot non-blocking task delegation with workstream inheritance, worktree provisioning & monotonic permission narrowing
@@ -568,6 +573,16 @@ export function registerDelegationMcpTools(ctx: HubContext): void {
             type: "string",
             description: "Optional http(s):// pull request URL.",
           },
+          changedAreas: {
+            type: "array",
+            maxItems: 32,
+            items: { type: "string" },
+            description: "Optional list of changed areas/packages carried to completion hooks.",
+          },
+          mergeSha: {
+            type: "string",
+            description: "Optional sanitized Git merge commit SHA (max 64 chars) carried to completion hooks.",
+          },
           wakeParentOnComplete: {
             type: "boolean",
             default: true,
@@ -625,6 +640,15 @@ export function registerDelegationMcpTools(ctx: HubContext): void {
             : {}),
         });
 
+        const hookMeta = ExternalDelegationCallbackInputSchema.pick({
+          changedAreas: true,
+          mergeSha: true,
+        }).parse({
+          ...(args.changedAreas !== undefined ? { changedAreas: args.changedAreas } : {}),
+          ...(args.mergeSha !== undefined ? { mergeSha: args.mergeSha } : {}),
+        });
+
+        const wasTerminalBefore = isExternalDelegationTerminalStatus(existing.status);
         const updated = ctx.orchestrator.updateExternalDelegation(existingId, {
           ...patch,
           ...(patch.title !== undefined ? { title: redactSecrets(patch.title) } : {}),
@@ -635,6 +659,13 @@ export function registerDelegationMcpTools(ctx: HubContext): void {
         }
 
         broadcastExternalDelegationUpdated(ctx, updated.record, "updated");
+
+        if (!wasTerminalBefore && isExternalDelegationTerminalStatus(updated.record.status)) {
+          emitFederationCompletedHook(ctx, updated.record, {
+            changedAreas: hookMeta.changedAreas,
+            mergeSha: hookMeta.mergeSha ?? null,
+          });
+        }
 
         let wakeup: Awaited<ReturnType<typeof dispatchExternalDelegationWakeup>> | undefined;
         if (updated.shouldWakeParent) {
@@ -878,6 +909,131 @@ export function registerDelegationMcpTools(ctx: HubContext): void {
           ...(typeof args.useSandbox === "boolean" ? { useSandbox: args.useSandbox } : {}),
           ...(args.race && typeof args.race === "object"
             ? { race: args.race as import("@nous/protocol").FederationRaceSpec }
+            : {}),
+        },
+      });
+    },
+  );
+
+  // L1: Native batch cross-Hub delegation with fail-closed DLP pre-validation, shared batchKey & wait_all wakeup
+  ctx.tools.registerTool(
+    {
+      name: "nous_federation_delegate_batch",
+      description:
+        "Fan out 1..8 cross-Hub tasks concurrently (bounded concurrency 4) to a configured federation peer Hub. Pre-validates ALL tasks against peer/caller/target allowlists and the outbound DLP gate BEFORE issuing any network call (fail-closed, zero partial leak), auto-generates a shared batchKey (`fedb_<random>`) if omitted, and wires `wakePolicy` (`wait_all` default) so the parent wakes once when the batch finishes.",
+      level: "L1",
+      group: "delegation",
+      inputSchema: {
+        type: "object",
+        properties: {
+          peerId: {
+            type: "string",
+            description:
+              "Configured federation peer ID (discoverable via nous_federation_list_peers).",
+          },
+          tasks: {
+            type: "array",
+            minItems: 1,
+            maxItems: 8,
+            description: "1..8 single cross-Hub delegation task specs to dispatch concurrently.",
+            items: {
+              type: "object",
+              properties: {
+                targetBot: {
+                  type: "string",
+                  description: "Target Bot ID, slug, or name on the peer Hub (required unless race is set).",
+                },
+                prompt: {
+                  type: "string",
+                  description: "Sanitized task prompt to send to the remote Bot (checked by DLP gate).",
+                },
+                title: { type: "string", description: "Optional concise task title." },
+                cwd: { type: "string", description: "Optional working directory override on the peer Hub." },
+                remoteSessionId: {
+                  type: "string",
+                  description: "Optional existing remote session ID on the peer Hub for a follow-up turn.",
+                },
+                branchName: { type: "string", description: "Optional Git branch name label." },
+                workstreamId: { type: "string", description: "Optional per-task workstream ID override." },
+                summary: { type: "string", description: "Optional initial sanitized task summary." },
+                useSandbox: { type: "boolean", description: "Optional sandbox flag forwarded to the remote turn." },
+                race: {
+                  type: "object",
+                  description: "Optional Multi-Lane Race spec on the peer Hub.",
+                },
+              },
+              required: ["prompt"],
+            },
+          },
+          batchKey: {
+            type: "string",
+            description: "Optional shared batch key (auto-generated as `fedb_<random>` if omitted).",
+          },
+          wakePolicy: {
+            type: "string",
+            enum: ["wait_all", "immediate"],
+            default: "wait_all",
+          },
+          wakeParentOnComplete: {
+            type: "boolean",
+            default: true,
+          },
+          workstreamId: {
+            type: "string",
+            description: "Optional shared local workstream ID override for all tasks in the batch.",
+          },
+        },
+        required: ["peerId", "tasks"],
+      },
+    },
+    async (args, toolCtx) => {
+      const rawTasks = Array.isArray(args.tasks) ? args.tasks : [];
+      const tasks: FederationDelegateBatchTaskInput[] = rawTasks.map((item) => {
+        const obj = (item && typeof item === "object" ? item : {}) as Record<string, unknown>;
+        return {
+          ...(typeof obj.targetBot === "string" && obj.targetBot.trim()
+            ? { targetBot: obj.targetBot }
+            : {}),
+          prompt: String(obj.prompt ?? ""),
+          ...(typeof obj.title === "string" ? { title: obj.title } : {}),
+          ...(typeof obj.cwd === "string" ? { cwd: obj.cwd } : {}),
+          ...(typeof obj.remoteSessionId === "string"
+            ? { remoteSessionId: obj.remoteSessionId }
+            : {}),
+          ...(typeof obj.branchName === "string" ? { branchName: obj.branchName } : {}),
+          ...(obj.workstreamId !== undefined
+            ? {
+                workstreamId: obj.workstreamId === null ? null : String(obj.workstreamId),
+              }
+            : {}),
+          ...(obj.summary !== undefined
+            ? { summary: obj.summary === null ? null : String(obj.summary) }
+            : {}),
+          ...(typeof obj.useSandbox === "boolean" ? { useSandbox: obj.useSandbox } : {}),
+          ...(obj.race && typeof obj.race === "object"
+            ? { race: obj.race as import("@nous/protocol").FederationRaceSpec }
+            : {}),
+        };
+      });
+
+      return ctx.services.federation.delegateBatchToPeer({
+        callerSessionId: toolCtx.sessionId,
+        input: {
+          peerId: String(args.peerId ?? ""),
+          tasks,
+          ...(args.batchKey !== undefined
+            ? { batchKey: args.batchKey === null ? null : String(args.batchKey) }
+            : {}),
+          ...(args.wakePolicy === "immediate" || args.wakePolicy === "wait_all"
+            ? { wakePolicy: args.wakePolicy }
+            : {}),
+          ...(typeof args.wakeParentOnComplete === "boolean"
+            ? { wakeParentOnComplete: args.wakeParentOnComplete }
+            : {}),
+          ...(args.workstreamId !== undefined
+            ? {
+                workstreamId: args.workstreamId === null ? null : String(args.workstreamId),
+              }
             : {}),
         },
       });

@@ -10,6 +10,8 @@ import {
   extractFrictionEntries,
   hasExplicitFrictionHeading,
   parseAndValidateSkillMarkdown,
+  redactSecrets,
+  redactUnknownPayload,
   toBotSlug,
 } from "@nous/knowledge";
 import {
@@ -1169,5 +1171,40 @@ export class WorkstreamService implements WorkstreamServiceFacade {
         note: message,
       };
     }
+  }
+
+  /**
+   * Emits the `"workstream_archived"` observer lifecycle hook with redacted metadata so
+   * `run_recipe` / `webhook` hooks can run deterministic post-archive automation (e.g. cleanup).
+   */
+  public emitWorkstreamArchivedHook(params: {
+    workstream: WorkstreamRecord;
+    sessionId?: string;
+    botId?: string;
+    activeWorktreeCount?: number;
+  }): void {
+    const { workstream } = params;
+    const activeWorktreeCount =
+      typeof params.activeWorktreeCount === "number"
+        ? Math.max(0, Math.trunc(params.activeWorktreeCount))
+        : this.ctx.orchestrator
+            .listWorktrees({ workstreamId: workstream.id })
+            .filter((wt) => wt.status !== "cleaned").length;
+    const payload = redactUnknownPayload({
+      workstreamId: workstream.id,
+      title: redactSecrets(workstream.title),
+      closureSummary:
+        typeof workstream.closureSummary === "string"
+          ? redactSecrets(workstream.closureSummary)
+          : null,
+      archivedAt: workstream.archivedAt ?? Date.now(),
+      activeWorktreeCount,
+    }) as Record<string, unknown>;
+
+    this.ctx.hooks.emitObserverEvent("workstream_archived", {
+      sessionId: params.sessionId,
+      botId: params.botId ?? workstream.coordinatorBotId ?? undefined,
+      payload,
+    });
   }
 }

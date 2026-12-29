@@ -2,7 +2,7 @@ import { createHmac, randomBytes } from "node:crypto";
 import { lookup as dnsLookup } from "node:dns/promises";
 import { isIP } from "node:net";
 import { GuardrailError, type CoreOrchestrator } from "@nous/core-engine";
-import { redactUnknownPayload } from "@nous/knowledge";
+import { redactSecrets, redactUnknownPayload } from "@nous/knowledge";
 import {
   DEFAULT_RECIPE_HOOK_COOLDOWN_MS,
   GuardHookDecisionSchema,
@@ -234,6 +234,87 @@ export interface HubHookRegistryOptions {
   networkBoundary?: NetworkBoundary;
   webhookDnsLookup?: (hostname: string) => Promise<Array<{ address: string; family?: number }>>;
   onTriggerRecipe?: HookRecipeTriggerFn;
+}
+
+const DISALLOWED_TEMPLATE_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
+function resolveTemplatePath(source: Record<string, unknown>, path: string): unknown {
+  const segments = path.split(".").filter(Boolean);
+  if (segments.length === 0) return undefined;
+  let current: unknown = source;
+  for (const seg of segments) {
+    if (DISALLOWED_TEMPLATE_KEYS.has(seg)) return undefined;
+    if (!current || typeof current !== "object" || Array.isArray(current)) return undefined;
+    if (!Object.prototype.hasOwnProperty.call(current, seg)) return undefined;
+    current = (current as Record<string, unknown>)[seg];
+  }
+  return current;
+}
+
+function stringifyTemplateValue(val: unknown): string {
+  if (val === undefined || val === null) return "";
+  if (typeof val === "string") return redactSecrets(val);
+  if (typeof val === "number" || typeof val === "boolean") return String(val);
+  if (Array.isArray(val)) {
+    const allPrimitives = val.every(
+      (item) => typeof item === "string" || typeof item === "number" || typeof item === "boolean",
+    );
+    if (allPrimitives) {
+      return redactSecrets(val.map((item) => String(item)).join(", "));
+    }
+    return redactSecrets(JSON.stringify(val));
+  }
+  return redactSecrets(JSON.stringify(val));
+}
+
+/**
+ * Pure, safe `{{event.<field>}}` template interpolation for `run_recipe` observer hook inputs.
+ * Only interpolates string values (preserving number/boolean values untouched), resolves fields
+ * from redacted observer payload with top-level event metadata fallbacks, and blocks prototype keys.
+ */
+export function interpolateRecipeHookInputs(
+  inputs: Record<string, string | number | boolean> | undefined,
+  ctx: ObserverHookHandlerContext,
+): Record<string, string | number | boolean> | undefined {
+  if (!inputs) return undefined;
+  const redactedPayload =
+    ctx.payload && typeof ctx.payload === "object" && !Array.isArray(ctx.payload)
+      ? (redactUnknownPayload(ctx.payload) as Record<string, unknown>)
+      : {};
+  const eventScope: Record<string, unknown> = {
+    eventName: ctx.eventName,
+    ...(ctx.sessionId !== undefined ? { sessionId: ctx.sessionId } : {}),
+    ...(ctx.botId !== undefined ? { botId: ctx.botId } : {}),
+    ...(ctx.botSlug !== undefined ? { botSlug: ctx.botSlug } : {}),
+    ...(ctx.botName !== undefined ? { botName: ctx.botName } : {}),
+    ...(ctx.toolName !== undefined ? { toolName: ctx.toolName } : {}),
+    ...redactedPayload,
+  };
+
+  const resolved: Record<string, string | number | boolean> = {};
+  for (const [key, value] of Object.entries(inputs)) {
+    if (typeof value !== "string") {
+      resolved[key] = value;
+      continue;
+    }
+    resolved[key] = value.replace(
+      /\{\{\s*event\.([a-zA-Z0-9_.-]+)\s*\}\}/g,
+      (_fullMatch, rawPath: string) => {
+        const resolvedVal = resolveTemplatePath(eventScope, rawPath.trim());
+        return stringifyTemplateValue(resolvedVal);
+      },
+    );
+  }
+  return resolved;
+}
+
+function serializeObserverPayload(payload: Record<string, unknown> | undefined): string {
+  if (payload === undefined) return "";
+  try {
+    return JSON.stringify(redactUnknownPayload(payload));
+  } catch {
+    return "";
+  }
 }
 
 function describeMatchedPattern(def: HubHookDefinition): string {
@@ -790,6 +871,16 @@ export class HubHookRegistry {
   }
 
   /**
+   * Alias for `dispatchObserver` for observer lifecycle hook emitters.
+   */
+  public emitObserverEvent(
+    eventName: HookEventName,
+    rawCtx: Omit<ObserverHookHandlerContext, "eventName">,
+  ): void {
+    this.dispatchObserver(eventName, rawCtx);
+  }
+
+  /**
    * Fires all matching Observer hooks asynchronously without blocking or throwing into callers.
    */
   public dispatchObserver(
@@ -801,7 +892,7 @@ export class HubHookRegistry {
       ...rawCtx,
       eventName,
     });
-    const inputText = ctx.payload !== undefined ? JSON.stringify(ctx.payload) : "";
+    const inputText = serializeObserverPayload(ctx.payload);
     const matching = this.getMatchingEntries("observer", eventName, {
       botId: ctx.botId,
       botSlug: ctx.botSlug,
@@ -864,9 +955,14 @@ export class HubHookRegistry {
           if (!this.recipeTriggerHandler) {
             throw new Error("Recipe trigger handler is not configured on HubHookRegistry");
           }
+          const interpolatedInputs = interpolateRecipeHookInputs(def.recipeConfig.inputs, ctx);
+          const resolvedRecipeConfig: HookRunRecipeConfig =
+            interpolatedInputs !== undefined
+              ? { ...def.recipeConfig, inputs: interpolatedInputs }
+              : def.recipeConfig;
           const run = await this.recipeTriggerHandler({
             hookId: def.id,
-            recipeConfig: def.recipeConfig,
+            recipeConfig: resolvedRecipeConfig,
             ctx,
           });
           customReason = `Triggered recipe "${def.recipeConfig.recipeSlug}" (run ${run.id})`;

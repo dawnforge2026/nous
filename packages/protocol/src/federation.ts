@@ -12,6 +12,10 @@ import { DelegationWakePolicySchema } from "./workstream.js";
 
 export const EXTERNAL_DELEGATION_TITLE_MAX_CHARS = 240;
 export const EXTERNAL_DELEGATION_SUMMARY_MAX_CHARS = 2000;
+export const EXTERNAL_DELEGATION_CHANGED_AREAS_MAX_ITEMS = 32;
+export const EXTERNAL_DELEGATION_MERGE_SHA_MAX_CHARS = 64;
+export const FEDERATION_BATCH_MIN_TASKS = 1;
+export const FEDERATION_BATCH_MAX_TASKS = 8;
 
 export const ExternalDelegationStatusSchema = z.enum([
   "pending",
@@ -209,6 +213,21 @@ export const ExternalDelegationCallbackInputSchema = z.object({
   summary: z.string().nullable().optional(),
   branchName: z.string().trim().min(1).max(200).nullable().optional(),
   prUrl: FederationHttpUrlSchema.nullable().optional(),
+  changedAreas: z
+    .array(z.string().trim().min(1).max(128))
+    .max(EXTERNAL_DELEGATION_CHANGED_AREAS_MAX_ITEMS)
+    .optional(),
+  mergeSha: z
+    .string()
+    .trim()
+    .min(1)
+    .max(EXTERNAL_DELEGATION_MERGE_SHA_MAX_CHARS)
+    .regex(
+      /^[a-zA-Z0-9._-]+$/,
+      "mergeSha must contain only alphanumeric characters, '.', '_', or '-'",
+    )
+    .nullable()
+    .optional(),
 });
 export type ExternalDelegationCallbackInput = z.infer<typeof ExternalDelegationCallbackInputSchema>;
 
@@ -281,6 +300,64 @@ export const FederationDelegateInputSchema = z
   });
 export type FederationDelegateInput = z.infer<typeof FederationDelegateInputSchema>;
 export type FederationDelegateInputRaw = z.input<typeof FederationDelegateInputSchema>;
+
+/**
+ * Single task specification inside a native batch cross-Hub delegation request.
+ */
+export const FederationDelegateBatchTaskSchema = z
+  .object({
+    targetBot: z.string().trim().min(1, "targetBot is required").max(120).optional(),
+    prompt: z.string().trim().min(1, "prompt must be a non-empty string"),
+    title: z.string().trim().min(1).max(EXTERNAL_DELEGATION_TITLE_MAX_CHARS).optional(),
+    cwd: z.string().trim().min(1).optional(),
+    remoteSessionId: z.string().trim().min(1).max(200).optional(),
+    branchName: z.string().trim().min(1).max(200).optional(),
+    workstreamId: z.string().trim().min(1).nullable().optional(),
+    summary: z.string().nullable().optional(),
+    useSandbox: z.boolean().optional(),
+    race: FederationRaceSpecSchema.optional(),
+  })
+  .superRefine((data, ctx) => {
+    if (!data.race && (!data.targetBot || !data.targetBot.trim())) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["targetBot"],
+        message: "targetBot is required when race is not specified",
+      });
+    }
+  });
+export type FederationDelegateBatchTask = z.infer<typeof FederationDelegateBatchTaskSchema>;
+export type FederationDelegateBatchTaskInput = z.input<typeof FederationDelegateBatchTaskSchema>;
+
+/**
+ * Caller-Hub native batch cross-Hub delegation input shared by
+ * `POST /api/v1/sessions/:id/federation/delegate-batch` and `nous_federation_delegate_batch`.
+ */
+export const FederationDelegateBatchInputSchema = z.object({
+  peerId: z
+    .string()
+    .trim()
+    .regex(
+      /^[a-z0-9][a-z0-9_-]{0,63}$/,
+      "peerId must be a lowercase slug (^[a-z0-9][a-z0-9_-]{0,63}$)",
+    ),
+  tasks: z
+    .array(FederationDelegateBatchTaskSchema)
+    .min(
+      FEDERATION_BATCH_MIN_TASKS,
+      `tasks must contain at least ${FEDERATION_BATCH_MIN_TASKS} task`,
+    )
+    .max(
+      FEDERATION_BATCH_MAX_TASKS,
+      `tasks may contain at most ${FEDERATION_BATCH_MAX_TASKS} tasks`,
+    ),
+  batchKey: z.string().trim().min(1).max(128).nullable().optional(),
+  wakePolicy: ExternalDelegationWakePolicySchema.optional().default("wait_all"),
+  wakeParentOnComplete: z.boolean().optional().default(true),
+  workstreamId: z.string().trim().min(1).nullable().optional(),
+});
+export type FederationDelegateBatchInput = z.infer<typeof FederationDelegateBatchInputSchema>;
+export type FederationDelegateBatchInputRaw = z.input<typeof FederationDelegateBatchInputSchema>;
 
 /**
  * Sanitized read-only external delegation projection exposed by

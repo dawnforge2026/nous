@@ -10,6 +10,7 @@ import {
   HubRelayConfigSchema,
   isCloudPortAllowedForBoundary,
   NousProfileConfigSchema,
+  ObserverHookEventNameSchema,
 } from "./index.js";
 
 describe("@nous/protocol Wave 3B: Hub Lifecycle Hooks & CloudPort Layer 1 Isolation", () => {
@@ -26,6 +27,22 @@ describe("@nous/protocol Wave 3B: Hub Lifecycle Hooks & CloudPort Layer 1 Isolat
       "approval_decided",
       "anomaly_detected",
       "budget_threshold_reached",
+      "federation_completed",
+      "workstream_archived",
+      "workflow_stage_failed",
+    ]);
+    expect(ObserverHookEventNameSchema.options).toEqual([
+      "after_tool_call",
+      "after_turn",
+      "session_created",
+      "session_closed",
+      "approval_requested",
+      "approval_decided",
+      "anomaly_detected",
+      "budget_threshold_reached",
+      "federation_completed",
+      "workstream_archived",
+      "workflow_stage_failed",
     ]);
     expect(GuardHookDecisionSchema.options).toEqual(["allow", "deny", "escalate_l2"]);
 
@@ -51,14 +68,38 @@ describe("@nous/protocol Wave 3B: Hub Lifecycle Hooks & CloudPort Layer 1 Isolat
     expect(observer.kind).toBe("observer");
     expect(observer.timeoutMs).toBe(500);
 
-    // Reject guard subscribing to observer-only events
-    const badGuardEvent = HubHookDefinitionSchema.safeParse({
-      id: "bad-guard",
-      kind: "guard",
-      events: ["after_turn"],
-      decision: "deny",
+    // Reject guard subscribing to observer-only events (including new lifecycle events)
+    for (const observerOnlyEvent of [
+      "after_turn",
+      "federation_completed",
+      "workstream_archived",
+      "workflow_stage_failed",
+    ] as const) {
+      const badGuardEvent = HubHookDefinitionSchema.safeParse({
+        id: `bad-guard-${observerOnlyEvent}`,
+        kind: "guard",
+        events: [observerOnlyEvent],
+        decision: "deny",
+      });
+      expect(badGuardEvent.success).toBe(false);
+    }
+
+    // Accept run_recipe observer hooks on federation_completed, workstream_archived, workflow_stage_failed
+    const recipeObserver = HubHookDefinitionSchema.safeParse({
+      id: "obs-recipe-lifecycle",
+      kind: "observer",
+      handlerType: "run_recipe",
+      events: ["federation_completed", "workstream_archived", "workflow_stage_failed"],
+      recipeConfig: {
+        recipeSlug: "post-merge-deploy",
+        inputs: {
+          prUrl: "{{event.prUrl}}",
+          mergeSha: "{{event.mergeSha}}",
+        },
+        cooldownMs: 1000,
+      },
     });
-    expect(badGuardEvent.success).toBe(false);
+    expect(recipeObserver.success).toBe(true);
 
     // Reject timeout outside 100..10000ms
     expect(
