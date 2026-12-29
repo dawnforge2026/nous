@@ -344,6 +344,20 @@ export class SessionForkService implements SessionForkServiceFacade {
         ),
         this.ctx.services.turnLifecycle.buildSessionMcpConfig(newSessionId),
       ];
+      let compiledSystemPrompt: string | undefined;
+      try {
+        const botTarget = this.ctx.services.knowledge.resolveSessionBotTarget(source.id);
+        const compiled = this.ctx.knowledge.compileTurnContext(botTarget);
+        const workstreamSection = this.ctx.services.workstream.buildActiveWorkstreamContext(source);
+        const combined = workstreamSection
+          ? `${compiled.systemPromptSection}\n\n${workstreamSection}`
+          : compiled.systemPromptSection;
+        if (combined.trim()) {
+          compiledSystemPrompt = combined;
+        }
+      } catch {
+        // Best-effort compilation; proceed without systemPrompt if unavailable
+      }
       try {
         const rpcRes = await this.ctx.nodeBridge.callNodeRpc<SessionForkRpcResult>(
           source.nodeId,
@@ -355,6 +369,7 @@ export class SessionForkService implements SessionForkServiceFacade {
             nativeSessionRef: source.nativeSessionRef!,
             atTurn: effectiveTurn,
             currentTurn: source.turnCount,
+            ...(compiledSystemPrompt ? { systemPrompt: compiledSystemPrompt } : {}),
             permissionLevel: effectivePermission,
             ...(bot.acpPermissionPolicy ? { acpPermissionPolicy: bot.acpPermissionPolicy } : {}),
             useSandbox: this.ctx.defaultUseSandbox,

@@ -13,13 +13,15 @@ import {
   clipContinuityBriefText,
   redactContinuitySecrets,
   resolveContinuityBriefMaxChars,
-  resolveDefaultContextWindowTokens,
   stripPriorBriefMarkers,
   type ContinuityBriefEvent,
 } from "../continuity.js";
 import type { DurableEventBroadcast } from "../event-bus.js";
 import type { OrchestratorContext } from "./context.js";
-import { formatSessionPreviewText } from "./helpers.js";
+import {
+  formatSessionPreviewText,
+  resolveNodeModelContextWindowTokens,
+} from "./helpers.js";
 import {
   GuardrailError,
   type BotRecord,
@@ -154,7 +156,12 @@ export class SessionForkService {
         params.contextWindowTokens > 0
           ? Math.trunc(params.contextWindowTokens)
           : providerChanged || modelChanged
-            ? resolveDefaultContextWindowTokens(resolvedProvider, resolvedModel)
+            ? resolveNodeModelContextWindowTokens(
+                this.ctx.coreDb,
+                source.nodeId,
+                resolvedProvider,
+                resolvedModel,
+              )
             : source.contextWindowTokens;
 
       // Monotonic privilege preservation: never escalate L0 -> L1 or expand frozen tool groups

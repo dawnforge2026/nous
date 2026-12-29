@@ -184,25 +184,42 @@ export class ObservatoryService {
     }>;
 
     const sessionsWithUsageEvents = new Set<string>();
+    const reportedCostBySession = new Map<string, { costUsd: number; hasReportedCost: boolean }>();
     for (const r of usageRows) {
       try {
         const p = JSON.parse(r.payload_json) as {
           inputTokens?: number;
           cachedTokens?: number;
           outputTokens?: number;
+          costUsd?: number;
         };
         const q = computeTokenQuadrant({
           inputTokens: typeof p.inputTokens === "number" ? p.inputTokens : 0,
           cachedTokens: typeof p.cachedTokens === "number" ? p.cachedTokens : 0,
           outputTokens: typeof p.outputTokens === "number" ? p.outputTokens : 0,
         });
-        const costUsd = estimateTokenCostUsd({
-          model: r.model,
-          uncachedInputTokens: q.uncachedInput,
-          cachedTokens: q.cachedInput,
-          outputTokens: q.output,
-        });
+        const reportedCost =
+          typeof p.costUsd === "number" && Number.isFinite(p.costUsd) && p.costUsd >= 0
+            ? p.costUsd
+            : null;
+        const costUsd =
+          reportedCost ??
+          estimateTokenCostUsd({
+            model: r.model,
+            uncachedInputTokens: q.uncachedInput,
+            cachedTokens: q.cachedInput,
+            outputTokens: q.output,
+          });
         sessionsWithUsageEvents.add(r.session_id);
+        if (reportedCost !== null) {
+          const prev = reportedCostBySession.get(r.session_id) ?? {
+            costUsd: 0,
+            hasReportedCost: false,
+          };
+          prev.costUsd += reportedCost;
+          prev.hasReportedCost = true;
+          reportedCostBySession.set(r.session_id, prev);
+        }
         const day = ensureDay(Number(r.created_at));
         day.grossInput += q.grossInput;
         day.cachedInput += q.cachedInput;
@@ -260,12 +277,16 @@ export class ObservatoryService {
           cachedTokens: Number(s.total_cached_tokens ?? 0),
           outputTokens: Number(s.total_output_tokens ?? 0),
         });
-        const costUsd = estimateTokenCostUsd({
-          model: s.model,
-          uncachedInputTokens: q.uncachedInput,
-          cachedTokens: q.cachedInput,
-          outputTokens: q.output,
-        });
+        const reported = reportedCostBySession.get(s.id);
+        const costUsd =
+          reported?.hasReportedCost
+            ? reported.costUsd
+            : estimateTokenCostUsd({
+                model: s.model,
+                uncachedInputTokens: q.uncachedInput,
+                cachedTokens: q.cachedInput,
+                outputTokens: q.output,
+              });
         totalInput += q.grossInput;
         totalCached += q.cachedInput;
         totalOutput += q.output;

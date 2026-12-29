@@ -507,7 +507,7 @@ export class RaceService implements RaceServiceFacade {
               const laneMode = target.worktreeMode ?? effectiveIsolationMode;
               const laneSlug = body.blindMode
                 ? `lane-${target.laneIndex + 1}`
-                : `lane-${target.laneIndex + 1}-${slugifyBranchSegment(`${target.provider}-${target.model}`).slice(0, 28)}`;
+                : `lane-${target.laneIndex + 1}-${slugifyBranchSegment(`${target.provider}-${target.model}`, 28)}`;
               const branch = assertSafeGitRef(
                 `race/${shortId.slice(0, 8)}/${laneSlug}`,
                 "branch",
@@ -861,7 +861,7 @@ export class RaceService implements RaceServiceFacade {
       for (const target of normalizedTargets) {
         const laneSlug = body.blindMode
           ? `fork-l${target.laneIndex + 1}`
-          : `fork-l${target.laneIndex + 1}-${slugifyBranchSegment(`${target.provider}-${target.model}`).slice(0, 24)}`;
+          : `fork-l${target.laneIndex + 1}-${slugifyBranchSegment(`${target.provider}-${target.model}`, 24)}`;
         const branch = assertSafeGitRef(
           `race/${shortId.slice(0, 8)}/${laneSlug}`,
           "branch",

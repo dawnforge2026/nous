@@ -257,6 +257,13 @@ export function detectCliInstallSource(
     };
   }
 
+  if (cliId === "pi-acp" || cliId === "nous-pi-acp") {
+    return {
+      installSource: "acp_package",
+      npmPackage: "@nous/provider-pi-acp",
+    };
+  }
+
   return { installSource: "unknown" };
 }
 
@@ -664,7 +671,7 @@ const AGENT_CLI_SPECS: readonly AgentCliSpec[] = [
 ];
 
 const ACP_ADAPTER_SPECS: ReadonlyArray<{
-  id: "claude-agent-acp" | "codex-acp";
+  id: "claude-agent-acp" | "codex-acp" | "nous-pi-acp";
   displayName: string;
   pkgName: string;
   providerId: string;
@@ -680,6 +687,12 @@ const ACP_ADAPTER_SPECS: ReadonlyArray<{
     displayName: "Codex ACP",
     pkgName: "@agentclientprotocol/codex-acp",
     providerId: "codex-acp",
+  },
+  {
+    id: "nous-pi-acp",
+    displayName: "Pi (ACP)",
+    pkgName: "@nous/provider-pi-acp",
+    providerId: "pi-acp",
   },
 ];
 

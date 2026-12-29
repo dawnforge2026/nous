@@ -7,10 +7,12 @@ import {
   type PermissionLevel,
   type RollbackSkipReason,
 } from "@nous/protocol";
-import { resolveDefaultContextWindowTokens } from "../continuity.js";
 import type { DurableEventBroadcast } from "../event-bus.js";
 import type { OrchestratorContext } from "./context.js";
-import { formatSessionPreviewText } from "./helpers.js";
+import {
+  formatSessionPreviewText,
+  resolveNodeModelContextWindowTokens,
+} from "./helpers.js";
 import {
   GuardrailError,
   type AffectedBatchParent,
@@ -49,7 +51,12 @@ export class SessionControlService {
       params.contextWindowTokens > 0
         ? Math.trunc(params.contextWindowTokens)
         : providerChanged || modelChanged
-          ? resolveDefaultContextWindowTokens(nextProvider, params.model)
+          ? resolveNodeModelContextWindowTokens(
+              this.ctx.coreDb,
+              sess.nodeId,
+              nextProvider,
+              params.model,
+            )
           : null;
     const nextGen = sess.generation + 1;
     const now = Date.now();

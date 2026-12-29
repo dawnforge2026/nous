@@ -140,6 +140,7 @@ import {
   type McpServerConfig,
   type NodeCapabilities,
   type PolicyRejectionRecord,
+  type ProviderModelOption,
   type SessionEventPush,
   type TerminalStatusEntry,
   type WirePriority,
@@ -148,6 +149,7 @@ import {
   AcpProviderAdapter,
   AcpTurnError,
   classifyProviderError,
+  discoverPiModelsFromDir,
   type AcpServerLaunchConfig,
 } from "@nous/provider-acp";
 import { evaluateAcpPermissionRequest, redactPolicySnippet } from "./acp-permission-policy.js";
@@ -541,6 +543,8 @@ export class NodeAgent {
   private readonly agentVersion: string;
   private readonly hubWsUrl: string;
   private readonly enrollToken?: string;
+  private readonly profileRootDir?: string;
+  private readonly providerConfigs = new Map<string, AcpServerLaunchConfig>();
   private readonly capabilitiesOverride?: Partial<NodeCapabilities>;
   private readonly heartbeatIntervalMs: number;
   private readonly pingIntervalMs: number;
@@ -575,6 +579,7 @@ export class NodeAgent {
     this.agentVersion = opts.agentVersion?.trim() || NODE_AGENT_VERSION;
     this.hubWsUrl = opts.hubWsUrl;
     this.enrollToken = opts.enrollToken?.trim() || undefined;
+    this.profileRootDir = opts.profileRootDir;
     this.allowedRoots = opts.allowedRoots ?? [];
     this.readOnlyRoots = opts.readOnlyRoots ?? [];
     this.sandboxPolicy = {
@@ -687,6 +692,7 @@ export class NodeAgent {
   }
 
   public registerProvider(cfg: AcpServerLaunchConfig): void {
+    this.providerConfigs.set(cfg.id, cfg);
     const adapter = new AcpProviderAdapter(cfg);
     adapter.setNativeMetaListener(({ nativeSessionRef, snapshot }) => {
       if (
@@ -800,6 +806,36 @@ export class NodeAgent {
 
     this.probePromise = run;
     return run;
+  }
+
+  private resolvePiAgentDir(): string | undefined {
+    const cfg = this.providerConfigs.get("pi-acp");
+    const envDir = cfg?.extraEnv?.PI_CODING_AGENT_DIR?.trim();
+    if (envDir) return resolve(envDir);
+    const args = cfg?.args ?? [];
+    for (let i = 0; i < args.length; i++) {
+      const a = args[i]!;
+      if (a === "--agent-dir" && i + 1 < args.length && args[i + 1]?.trim()) {
+        return resolve(args[i + 1]!.trim());
+      }
+      if (a.startsWith("--agent-dir=")) {
+        const val = a.slice("--agent-dir=".length).trim();
+        if (val) return resolve(val);
+      }
+    }
+    if (this.profileRootDir) {
+      return resolve(join(this.profileRootDir, "providers", "pi"));
+    }
+    return undefined;
+  }
+
+  private discoverProviderModels(): Record<string, ProviderModelOption[]> | undefined {
+    if (!this.adapters.has("pi-acp")) return undefined;
+    const piDir = this.resolvePiAgentDir();
+    if (!piDir) return undefined;
+    const piModels = discoverPiModelsFromDir(piDir);
+    if (piModels.length === 0) return undefined;
+    return { "pi-acp": piModels };
   }
 
   public listProviders(): string[] {
@@ -1208,6 +1244,14 @@ export class NodeAgent {
     const agentBrowserAvailable = this.browserExplicitlyConfigured
       ? this.browser.isAvailable
       : Boolean(probe?.agentBrowser || this.browser.isAvailable);
+    const discoveredProviderModels = this.discoverProviderModels();
+    const mergedProviderModels =
+      discoveredProviderModels || this.capabilitiesOverride?.providerModels
+        ? {
+            ...(discoveredProviderModels ?? {}),
+            ...(this.capabilitiesOverride?.providerModels ?? {}),
+          }
+        : undefined;
     const capabilities: NodeCapabilities = {
       acpProviders: [...this.adapters.keys()],
       herdrCore: Boolean(this.pty),
@@ -1220,6 +1264,7 @@ export class NodeAgent {
       cow: process.platform === "darwin" ? "apfs" : "none",
       desktopCua: desktopCuaCaps,
       ...this.capabilitiesOverride,
+      ...(mergedProviderModels ? { providerModels: mergedProviderModels } : {}),
     };
     this.latestCapabilities = capabilities;
     return capabilities;
@@ -1348,13 +1393,14 @@ export class NodeAgent {
 
   private sendHeartbeat(): void {
     const telemetry = this.sampleSystemTelemetry();
+    const now = Date.now();
     this.sendJson({
       jsonrpc: "2.0",
       priority: "control",
       method: "node.heartbeat",
       params: {
         nodeId: this.identity.nodeId,
-        timestamp: Date.now(),
+        timestamp: now,
         ...(telemetry.cpuLoadPct !== undefined ? { cpuLoadPct: telemetry.cpuLoadPct } : {}),
         ...(telemetry.memoryUsedMb !== undefined ? { memoryUsedMb: telemetry.memoryUsedMb } : {}),
         ...(telemetry.memoryTotalMb !== undefined ? { memoryTotalMb: telemetry.memoryTotalMb } : {}),
@@ -1362,6 +1408,40 @@ export class NodeAgent {
         activeRuns: this.listActiveRuns(),
       },
     });
+
+    // Dynamically propagate updated Pi `models.json` metadata when changed at runtime
+    if (this.adapters.has("pi-acp") && this.latestCapabilities && this.isConnected) {
+      const nextDiscovered = this.discoverProviderModels();
+      const prevPi = this.latestCapabilities.providerModels?.["pi-acp"] ?? [];
+      const nextPi = nextDiscovered?.["pi-acp"] ?? [];
+      if (JSON.stringify(prevPi) !== JSON.stringify(nextPi)) {
+        const nextProviderModels: Record<string, ProviderModelOption[]> = {
+          ...(this.latestCapabilities.providerModels ?? {}),
+        };
+        if (nextPi.length > 0) {
+          nextProviderModels["pi-acp"] = nextPi;
+        } else {
+          delete nextProviderModels["pi-acp"];
+        }
+        const updatedCaps: NodeCapabilities = {
+          ...this.latestCapabilities,
+          ...(Object.keys(nextProviderModels).length > 0
+            ? { providerModels: nextProviderModels }
+            : { providerModels: undefined }),
+        };
+        this.latestCapabilities = updatedCaps;
+        this.sendJson({
+          jsonrpc: "2.0",
+          priority: "control",
+          method: "node.capabilities_update",
+          params: {
+            nodeId: this.identity.nodeId,
+            timestamp: now,
+            capabilities: updatedCaps,
+          },
+        });
+      }
+    }
   }
 
   private startHeartbeat(): void {
@@ -3403,7 +3483,9 @@ export class NodeAgent {
                   ? new Set(["claude", "claude-acp", "claude-code", "claude-agent-acp"])
                   : cliKey === "codex" || cliKey === "codex-acp"
                     ? new Set(["codex", "codex-acp"])
-                    : new Set([cliKey]);
+                    : cliKey === "pi" || cliKey === "pi-acp" || cliKey === "nous-pi-acp"
+                      ? new Set(["pi", "pi-acp", "nous-pi-acp"])
+                      : new Set([cliKey]);
             const busyRun = [...this.activeRuns.values()].find((r) =>
               matchingProviders.has(r.provider.trim().toLowerCase()),
             );

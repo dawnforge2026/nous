@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import type { PermissionLevel } from "@nous/protocol";
 import { resolveDefaultContextWindowTokens } from "../continuity.js";
+import type { CoreDatabase } from "../database.js";
 import {
   DEFAULT_LONG_CONTEXT_ROLLOVER_HARD_STEPS,
   DEFAULT_LONG_CONTEXT_ROLLOVER_SOFT_WARN_STEPS,
@@ -201,8 +202,8 @@ export function normalizeObservatoryToolName(rawName: string): string {
   }
 
   if (
-    /^(?:grep_search|grep|find_by_name|glob|list_dir|search_files|ripgrep|find_files|search)$/i.test(stripped) ||
-    /^(?:grep_search|find_by_name|glob|search_files|ripgrep|list_dir|find_files)(?:\s*[:：]|\s+)\S+/i.test(stripped) ||
+    /^(?:grep_search|grep|find_by_name|glob|list_dir|search_files|ripgrep|find_files|tool_search|search)$/i.test(stripped) ||
+    /^(?:grep_search|find_by_name|glob|search_files|ripgrep|list_dir|find_files|tool_search)(?:\s*[:：]|\s+)\S+/i.test(stripped) ||
     /^(?:grep|find|search|list)(?:\s*[:：])\s*\S+/i.test(stripped)
   ) {
     return "Search";
@@ -234,6 +235,10 @@ export function normalizeObservatoryToolName(rawName: string): string {
     /^[a-zA-Z0-9._-]+(?:\/[a-zA-Z0-9._-]+)+\.[a-zA-Z0-9]{1,10}(?::\d+(?:-\d+)?)?$/.test(stripped)
   ) {
     return "File";
+  }
+
+  if (/^codemode$/i.test(stripped)) {
+    return "MCP:codemode";
   }
 
   if (/^(?:grep|glob|find|search|list)\s+\S+/i.test(stripped)) {
@@ -415,4 +420,60 @@ export function buildBoundaryAwareSnippet(content: string, tokens: string[], rad
 export function resolveEffectiveContextWindowTokens(sess: SessionRecord): number {
   if (sess.contextWindowTokens > 0) return sess.contextWindowTokens;
   return resolveDefaultContextWindowTokens(sess.provider, sess.model);
+}
+
+/**
+ * Resolves the effective context window for `(nodeId, provider, model)` by checking
+ * dynamic `node.capabilities.providerModels[provider]` metadata first (exact ID match,
+ * or unique bare suffix match for `<provider>/<modelId>`) before falling back to the
+ * static `resolveDefaultContextWindowTokens(provider, model)` heuristics.
+ */
+export function resolveNodeModelContextWindowTokens(
+  coreDb: CoreDatabase,
+  nodeId: string | null | undefined,
+  provider: string,
+  model: string,
+): number {
+  const trimmedNodeId = typeof nodeId === "string" ? nodeId.trim() : "";
+  const trimmedProvider = provider.trim();
+  const trimmedModel = model.trim();
+  if (trimmedNodeId && trimmedProvider && trimmedModel) {
+    try {
+      const row = coreDb.db
+        .prepare("SELECT capabilities FROM nodes WHERE id = ?")
+        .get(trimmedNodeId) as { capabilities?: string } | undefined;
+      if (row?.capabilities) {
+        const caps = JSON.parse(row.capabilities) as {
+          providerModels?: Record<
+            string,
+            Array<{ id?: string; contextWindowTokens?: number }>
+          >;
+        };
+        const models = caps?.providerModels?.[trimmedProvider];
+        if (Array.isArray(models) && models.length > 0) {
+          const exact = models.find((m) => m?.id === trimmedModel);
+          if (
+            exact &&
+            typeof exact.contextWindowTokens === "number" &&
+            Number.isFinite(exact.contextWindowTokens) &&
+            exact.contextWindowTokens > 0
+          ) {
+            return Math.trunc(exact.contextWindowTokens);
+          }
+          const suffixMatches = models.filter(
+            (m) => typeof m?.id === "string" && m.id.endsWith(`/${trimmedModel}`),
+          );
+          if (suffixMatches.length === 1) {
+            const cw = suffixMatches[0]!.contextWindowTokens;
+            if (typeof cw === "number" && Number.isFinite(cw) && cw > 0) {
+              return Math.trunc(cw);
+            }
+          }
+        }
+      }
+    } catch {
+      // Fail-safe fallback to static heuristics
+    }
+  }
+  return resolveDefaultContextWindowTokens(provider, model);
 }

@@ -54,8 +54,17 @@ export type OsSandboxKind = z.infer<typeof OsSandboxKindSchema>;
 export const CowStrategySchema = z.enum(["apfs", "reflink", "none"]);
 export type CowStrategy = z.infer<typeof CowStrategySchema>;
 
+export const ProviderModelOptionSchema = z.object({
+  id: z.string().min(1),
+  label: z.string().min(1),
+  contextWindowTokens: z.number().int().positive().optional(),
+});
+export type ProviderModelOption = z.infer<typeof ProviderModelOptionSchema>;
+
 export const NodeCapabilitiesSchema = z.object({
   acpProviders: z.array(z.string()).default([]),
+  /** Optional sanitized model metadata discovered per provider (id/label/contextWindowTokens only — zero secrets/URLs). */
+  providerModels: z.record(z.string(), z.array(ProviderModelOptionSchema)).optional(),
   herdrCore: z.boolean().default(false),
   agentBrowser: z.boolean().default(false),
   chromiumAvailable: z.boolean().optional(),
@@ -683,8 +692,9 @@ export function classifyToolCategory(toolName: string, rawInput?: unknown): Tool
     return "computer";
   }
 
-  // 4. Generic MCP & Hub controlled tools
+  // 4. Generic MCP & Hub controlled tools (including Pi codemode sandbox)
   if (
+    /^codemode$/i.test(singleLine) ||
     /^mcp__((?:[^_]|_(?!_))+)__(.+)$/i.test(singleLine) ||
     /^mcp:([^:]+):(.+)$/i.test(singleLine) ||
     /^nous_[a-z0-9_]+$/i.test(singleLine) ||
@@ -734,7 +744,7 @@ export function classifyToolCategory(toolName: string, rawInput?: unknown): Tool
 
   // 6. File inspection, search, glob, directory listing, and raw file paths
   if (
-    /^(?:read_file|read|view_file|readfile|file_read|view_file_outline|view_code_item|grep_search|grep|find_by_name|glob|list_dir|search_files|ripgrep|find_files|search|file|fs|filesystem)$/i.test(
+    /^(?:read_file|read|view_file|readfile|file_read|view_file_outline|view_code_item|grep_search|grep|find_by_name|glob|list_dir|search_files|ripgrep|find_files|tool_search|search|file|fs|filesystem)$/i.test(
       singleLine,
     ) ||
     /^(?:read|view|open|inspect|file|grep|glob|find|search|ripgrep|list_dir|list)(?:\s*[:：]|\s+)\S+/i.test(
@@ -854,13 +864,6 @@ export const GitRepoCandidateSchema = z.object({
   defaultBranch: z.string().min(1),
 });
 export type GitRepoCandidate = z.infer<typeof GitRepoCandidateSchema>;
-
-export const ProviderModelOptionSchema = z.object({
-  id: z.string().min(1),
-  label: z.string().min(1),
-  contextWindowTokens: z.number().int().positive().optional(),
-});
-export type ProviderModelOption = z.infer<typeof ProviderModelOptionSchema>;
 
 export const ProviderCatalogEntrySchema = z.object({
   id: z.string().min(1),

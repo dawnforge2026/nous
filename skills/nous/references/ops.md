@@ -124,6 +124,7 @@ nous devices rotate-token --device <deviceId> --json
 nous devices mute-session --device <deviceId> --session <sessionId> [--unmute] --json
 nous devices revoke <deviceId> --json
 nous providers models --json
+# Built-in ACP providers: `agy-acp`, `claude-acp`, `codex-acp`, and optional embedded `pi-acp` (`nous-pi-acp`, models discovered from isolated `<profileRoot>/providers/pi/models.json`; supports `piMcpExposure`: `deferred` | `direct` | `codemode`).
 nous providers health [--node <nodeId>] [--provider <name>] [--model <model>] [--reset] --json
 nous providers quota [--node <nodeId>] [--provider <name>] [--refresh] --json
 nous updates latest [--force] [--endpoint <http(s)Url>] --json

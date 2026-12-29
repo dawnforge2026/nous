@@ -45,6 +45,9 @@ export const NousProfilePathsSchema = z.object({
 });
 export type NousProfilePaths = z.infer<typeof NousProfilePathsSchema>;
 
+export const PiMcpExposureSchema = z.enum(["deferred", "direct", "codemode"]);
+export type PiMcpExposure = z.infer<typeof PiMcpExposureSchema>;
+
 export const ProfileProviderConfigSchema = z.object({
   id: z.string().min(1),
   command: z.string().min(1),
@@ -58,6 +61,12 @@ export const ProfileProviderConfigSchema = z.object({
   /** Optional isolated data directories (used by agy-acp launcher). */
   appDataDir: z.string().min(1).optional(),
   geminiDir: z.string().min(1).optional(),
+  /** Optional isolated Pi coding agent directory (used by pi-acp launcher). */
+  piAgentDir: z.string().min(1).optional(),
+  /** Optional MCP exposure mode for pi-acp (`deferred` | `direct` | `codemode`). */
+  piMcpExposure: PiMcpExposureSchema.optional(),
+  /** Optional MCP tool names exposed directly in pi-acp deferred/codemode modes. */
+  piDirectMcpTools: z.array(z.string().trim().min(1)).optional(),
   /** Optional extra read-only workspace directories mounted via `--add-dir` (e.g. `agy acp --add-dir`). */
   additionalReadDirs: z.array(z.string().trim().min(1)).optional(),
   /** Optional per-provider override for ACP permission handling (`auto_l1` | `strict_ask` | `bypass`). */
@@ -491,6 +500,35 @@ export function assertProfilesPhysicallyIsolated(
         }
         if (pathsOverlap(b.paths.rootDir, a.paths[k])) {
           violations.push(`${pair} ${a.profile}.paths.${k} overlaps ${b.profile}.paths.rootDir`);
+        }
+      }
+
+      // Verify isolated provider directories (piAgentDir / geminiDir) do not overlap across profiles
+      const piDirsA = [
+        join(a.paths.rootDir, "providers", "pi"),
+        ...a.node.providers
+          .map((p) => p.piAgentDir)
+          .filter((d): d is string => typeof d === "string" && d.trim().length > 0),
+      ];
+      const piDirsB = [
+        join(b.paths.rootDir, "providers", "pi"),
+        ...b.node.providers
+          .map((p) => p.piAgentDir)
+          .filter((d): d is string => typeof d === "string" && d.trim().length > 0),
+      ];
+      for (const dirA of piDirsA) {
+        for (const dirB of piDirsB) {
+          if (pathsOverlap(dirA, dirB)) {
+            violations.push(`${pair} overlapping piAgentDir: "${dirA}" vs "${dirB}"`);
+          }
+        }
+        if (pathsOverlap(dirA, b.paths.rootDir)) {
+          violations.push(`${pair} ${a.profile}.piAgentDir "${dirA}" overlaps ${b.profile}.paths.rootDir`);
+        }
+      }
+      for (const dirB of piDirsB) {
+        if (pathsOverlap(dirB, a.paths.rootDir)) {
+          violations.push(`${pair} ${b.profile}.piAgentDir "${dirB}" overlaps ${a.profile}.paths.rootDir`);
         }
       }
     }
