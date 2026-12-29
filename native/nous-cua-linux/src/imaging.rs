@@ -1,6 +1,6 @@
 use crate::protocol::{
-    DesktopCuaImageFormat, DesktopCuaImageSize, DesktopCuaPoint, DesktopCuaPointSpace,
-    DesktopCuaRect, HelperError, JSONRPC_INVALID_PARAMS,
+    DesktopCuaErrorCode, DesktopCuaImageFormat, DesktopCuaImageSize, DesktopCuaPoint,
+    DesktopCuaPointSpace, DesktopCuaRect, HelperError, JSONRPC_INVALID_PARAMS,
 };
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine;
@@ -12,6 +12,104 @@ use image::{ColorType, DynamicImage, ImageEncoder, Rgba, RgbaImage};
 pub const MAX_SCREENSHOT_WIDTH_CAP: u32 = 1920;
 pub const MIN_SCREENSHOT_WIDTH_CAP: u32 = 320;
 pub const DEFAULT_SCREENSHOT_MAX_WIDTH: u32 = 1280;
+pub const MAX_SCREENSHOT_PAYLOAD_BYTES: usize = 4 * 1024 * 1024;
+
+/// Computes the visible X11 root-crop physical rect `(cap_x, cap_y, cap_w, cap_h)` for a window
+/// `(wx, wy, ww, wh)` against root screen dimensions `(root_w, root_h)`.
+/// Returns `None` if the window is completely off-screen or has zero visible area.
+pub fn compute_root_crop_rect(
+    win_phys: (i32, i32, u32, u32),
+    root_size: (u32, u32),
+) -> Option<(i32, i32, u32, u32)> {
+    let (wx, wy, ww, wh) = win_phys;
+    let (root_w, root_h) = root_size;
+    if ww == 0 || wh == 0 || root_w == 0 || root_h == 0 {
+        return None;
+    }
+
+    let cx0 = wx.clamp(0, i32::from(i16::MAX));
+    let cy0 = wy.clamp(0, i32::from(i16::MAX));
+    let cx1 = (i64::from(wx) + i64::from(ww)).min(i64::from(root_w));
+    let cy1 = (i64::from(wy) + i64::from(wh)).min(i64::from(root_h));
+    if cx1 <= i64::from(cx0) || cy1 <= i64::from(cy0) {
+        return None;
+    }
+
+    let cw = ((cx1 - i64::from(cx0)) as u32).min(u32::from(u16::MAX));
+    let ch = ((cy1 - i64::from(cy0)) as u32).min(u32::from(u16::MAX));
+    if cw == 0 || ch == 0 {
+        return None;
+    }
+    Some((cx0, cy0, cw, ch))
+}
+
+/// Converts a physical pixel rect `(x, y, w, h)` to logical coordinates using `dpi_scale`.
+pub fn physical_rect_to_logical(phys: (i32, i32, u32, u32), dpi_scale: f64) -> DesktopCuaRect {
+    let scale = if dpi_scale.is_finite() && dpi_scale > 0.0 {
+        dpi_scale
+    } else {
+        1.0
+    };
+    DesktopCuaRect::new(
+        f64::from(phys.0) / scale,
+        f64::from(phys.1) / scale,
+        f64::from(phys.2) / scale,
+        f64::from(phys.3) / scale,
+    )
+}
+
+/// Translates a window-local logical rectangle from uncropped `win_phys` origin into
+/// `captured_phys` local logical coordinates (`dx = (cap_x - wx) / scale`, `dy = (cap_y - wy) / scale`).
+pub fn translate_rect_for_crop(
+    rect: &DesktopCuaRect,
+    win_phys: (i32, i32, u32, u32),
+    captured_phys: (i32, i32, u32, u32),
+    dpi_scale: f64,
+) -> DesktopCuaRect {
+    let scale = if dpi_scale.is_finite() && dpi_scale > 0.0 {
+        dpi_scale
+    } else {
+        1.0
+    };
+    let dx = f64::from(captured_phys.0 - win_phys.0) / scale;
+    let dy = f64::from(captured_phys.1 - win_phys.1) / scale;
+    DesktopCuaRect::new(rect.x - dx, rect.y - dy, rect.width, rect.height)
+}
+
+pub fn translate_rects_for_crop(
+    rects: &[DesktopCuaRect],
+    win_phys: (i32, i32, u32, u32),
+    captured_phys: (i32, i32, u32, u32),
+    dpi_scale: f64,
+) -> Vec<DesktopCuaRect> {
+    if captured_phys.0 == win_phys.0 && captured_phys.1 == win_phys.1 {
+        return rects.to_vec();
+    }
+    rects
+        .iter()
+        .map(|r| translate_rect_for_crop(r, win_phys, captured_phys, dpi_scale))
+        .collect()
+}
+
+pub fn translate_annotations_for_crop(
+    annotations: &[(String, DesktopCuaRect)],
+    win_phys: (i32, i32, u32, u32),
+    captured_phys: (i32, i32, u32, u32),
+    dpi_scale: f64,
+) -> Vec<(String, DesktopCuaRect)> {
+    if captured_phys.0 == win_phys.0 && captured_phys.1 == win_phys.1 {
+        return annotations.to_vec();
+    }
+    annotations
+        .iter()
+        .map(|(ref_id, rect)| {
+            (
+                ref_id.clone(),
+                translate_rect_for_crop(rect, win_phys, captured_phys, dpi_scale),
+            )
+        })
+        .collect()
+}
 
 /// Converts an `image_px` or `window_norm` point to physical screen pixel coordinates using
 /// the target window's physical bounding rect.
@@ -112,9 +210,34 @@ const ANNOTATION_BADGE_TEXT_RGBA: Rgba<u8> = Rgba([255, 255, 255, 255]);
 ///    strictly BEFORE annotations, resize, or encoding.
 /// 2. Optionally paints `@uN` annotation boxes when `annotated == true`.
 /// 3. Resizes preserving aspect ratio when width exceeds `max_width` (capped at `<= 1920`).
-/// 4. Encodes as JPEG or PNG and base64-encodes the payload.
+/// 4. Encodes as JPEG (adaptive quality step-down `[q, 60, 40, 30]`) or PNG respecting the
+///    4 MiB payload ceiling, and base64-encodes the payload.
 #[allow(clippy::too_many_arguments)]
 pub fn process_and_encode_screenshot(
+    image: RgbaImage,
+    window_bounds_logical: &DesktopCuaRect,
+    redaction_rects: &[DesktopCuaRect],
+    annotations: &[(String, DesktopCuaRect)],
+    annotated: bool,
+    format: DesktopCuaImageFormat,
+    quality: u8,
+    max_width: Option<u32>,
+) -> Result<EncodedScreenshot, HelperError> {
+    process_and_encode_screenshot_with_limit(
+        image,
+        window_bounds_logical,
+        redaction_rects,
+        annotations,
+        annotated,
+        format,
+        quality,
+        max_width,
+        MAX_SCREENSHOT_PAYLOAD_BYTES,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn process_and_encode_screenshot_with_limit(
     mut image: RgbaImage,
     window_bounds_logical: &DesktopCuaRect,
     redaction_rects: &[DesktopCuaRect],
@@ -123,6 +246,7 @@ pub fn process_and_encode_screenshot(
     format: DesktopCuaImageFormat,
     quality: u8,
     max_width: Option<u32>,
+    max_payload_bytes: usize,
 ) -> Result<EncodedScreenshot, HelperError> {
     let raw_w = image.width();
     let raw_h = image.height();
@@ -185,29 +309,8 @@ pub fn process_and_encode_screenshot(
         height: final_img.height(),
     };
 
-    // STEP 4: Encode JPEG or PNG.
-    let mut bytes = Vec::new();
-    match format {
-        DesktopCuaImageFormat::Jpeg => {
-            let rgb = DynamicImage::ImageRgba8(final_img).to_rgb8();
-            let mut encoder =
-                JpegEncoder::new_with_quality(&mut bytes, quality.clamp(30, 95));
-            encoder
-                .encode(rgb.as_raw(), rgb.width(), rgb.height(), ColorType::Rgb8.into())
-                .map_err(|e| HelperError::rpc(-32603, format!("JPEG encode failed: {e}")))?;
-        }
-        DesktopCuaImageFormat::Png => {
-            let encoder = PngEncoder::new(&mut bytes);
-            encoder
-                .write_image(
-                    final_img.as_raw(),
-                    final_img.width(),
-                    final_img.height(),
-                    ColorType::Rgba8.into(),
-                )
-                .map_err(|e| HelperError::rpc(-32603, format!("PNG encode failed: {e}")))?;
-        }
-    }
+    // STEP 4: Encode JPEG or PNG enforcing the payload byte ceiling (4 MiB default).
+    let bytes = encode_image_within_limit(&final_img, format, quality, max_payload_bytes)?;
 
     let byte_size = bytes.len();
     let base64 = BASE64_STANDARD.encode(&bytes);
@@ -219,6 +322,74 @@ pub fn process_and_encode_screenshot(
         image_size_px,
         redacted_regions_count,
     })
+}
+
+fn encode_image_within_limit(
+    final_img: &RgbaImage,
+    format: DesktopCuaImageFormat,
+    quality: u8,
+    max_payload_bytes: usize,
+) -> Result<Vec<u8>, HelperError> {
+    match format {
+        DesktopCuaImageFormat::Png => {
+            let mut bytes = Vec::new();
+            let encoder = PngEncoder::new(&mut bytes);
+            encoder
+                .write_image(
+                    final_img.as_raw(),
+                    final_img.width(),
+                    final_img.height(),
+                    ColorType::Rgba8.into(),
+                )
+                .map_err(|e| HelperError::rpc(-32603, format!("PNG encode failed: {e}")))?;
+            if bytes.len() <= max_payload_bytes {
+                return Ok(bytes);
+            }
+            Err(HelperError::cua(
+                DesktopCuaErrorCode::HelperUnavailable,
+                format!(
+                    "Encoded PNG screenshot exceeds 4 MiB limit ({} bytes; max {} bytes); request jpeg or smaller maxWidth.",
+                    bytes.len(),
+                    max_payload_bytes
+                ),
+            ))
+        }
+        DesktopCuaImageFormat::Jpeg => {
+            let rgb = DynamicImage::ImageRgba8(final_img.clone()).to_rgb8();
+            let initial_q = quality.clamp(30, 95);
+            let raw_candidates = [initial_q, initial_q.min(60), initial_q.min(40), 30];
+            let mut last_size = 0usize;
+            let mut prev_q: Option<u8> = None;
+
+            for q in raw_candidates {
+                if prev_q == Some(q) {
+                    continue;
+                }
+                prev_q = Some(q);
+                let mut bytes = Vec::new();
+                let mut encoder = JpegEncoder::new_with_quality(&mut bytes, q);
+                encoder
+                    .encode(
+                        rgb.as_raw(),
+                        rgb.width(),
+                        rgb.height(),
+                        ColorType::Rgb8.into(),
+                    )
+                    .map_err(|e| HelperError::rpc(-32603, format!("JPEG encode failed: {e}")))?;
+                last_size = bytes.len();
+                if last_size <= max_payload_bytes {
+                    return Ok(bytes);
+                }
+            }
+
+            Err(HelperError::cua(
+                DesktopCuaErrorCode::HelperUnavailable,
+                format!(
+                    "Encoded JPEG screenshot exceeds 4 MiB limit ({last_size} bytes; max {max_payload_bytes} bytes); request smaller maxWidth."
+                ),
+            ))
+        }
+    }
 }
 
 fn project_rect_to_pixels(
@@ -359,5 +530,204 @@ fn glyph_5x7(ch: char) -> [u8; 7] {
         '8' => [0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E],
         '9' => [0x0E, 0x11, 0x11, 0x0F, 0x01, 0x01, 0x0E],
         _ => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn noisy_rgba_image(width: u32, height: u32) -> RgbaImage {
+        let mut img = RgbaImage::new(width, height);
+        let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+        for y in 0..height {
+            for x in 0..width {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                let r = ((state >> 24) & 0xff) as u8;
+                let g = ((state >> 32) & 0xff) as u8;
+                let b = ((state >> 40) & 0xff) as u8;
+                img.put_pixel(x, y, Rgba([r, g, b, 255]));
+            }
+        }
+        img
+    }
+
+    #[test]
+    fn offscreen_root_crop_aligns_password_redaction_annotations_and_image_px_clicks() {
+        // Window partially off-screen to the left: (-100, 0, 800, 600) on 1920x1080 root.
+        let win_phys = (-100, 0, 800, 600);
+        let root_size = (1920, 1080);
+        let captured_phys = compute_root_crop_rect(win_phys, root_size).expect("visible crop");
+        assert_eq!(captured_phys, (0, 0, 700, 600));
+
+        // Window-local password rect at (150, 100, 120, 30) -> screen x = -100 + 150 = 50..170.
+        // Partially clipped password rect at (50, 200, 120, 30) -> screen x = -50..70 (visible 0..70).
+        let cached_pw = vec![
+            DesktopCuaRect::new(150.0, 100.0, 120.0, 30.0),
+            DesktopCuaRect::new(50.0, 200.0, 120.0, 30.0),
+        ];
+        let cached_ann = vec![("@u1".to_string(), DesktopCuaRect::new(400.0, 50.0, 80.0, 30.0))];
+
+        let translated_pw = translate_rects_for_crop(&cached_pw, win_phys, captured_phys, 1.0);
+        assert_eq!(translated_pw[0], DesktopCuaRect::new(50.0, 100.0, 120.0, 30.0));
+        assert_eq!(translated_pw[1], DesktopCuaRect::new(-50.0, 200.0, 120.0, 30.0));
+
+        let translated_ann =
+            translate_annotations_for_crop(&cached_ann, win_phys, captured_phys, 1.0);
+        assert_eq!(
+            translated_ann[0],
+            ("@u1".to_string(), DesktopCuaRect::new(300.0, 50.0, 80.0, 30.0))
+        );
+
+        let captured_logical = physical_rect_to_logical(captured_phys, 1.0);
+        assert_eq!(captured_logical, DesktopCuaRect::new(0.0, 0.0, 700.0, 600.0));
+
+        // Fill cropped 700x600 bitmap with bright green secret pixels.
+        let cropped_img = RgbaImage::from_pixel(700, 600, Rgba([0, 255, 0, 255]));
+        let encoded = process_and_encode_screenshot(
+            cropped_img,
+            &captured_logical,
+            &translated_pw,
+            &translated_ann,
+            true,
+            DesktopCuaImageFormat::Png,
+            85,
+            Some(1280),
+        )
+        .unwrap();
+
+        assert_eq!(encoded.redacted_regions_count, 2);
+        assert_eq!(encoded.image_size_px.width, 700);
+        assert_eq!(encoded.image_size_px.height, 600);
+
+        let decoded_bytes = BASE64_STANDARD.decode(&encoded.base64).unwrap();
+        let decoded = image::load_from_memory(&decoded_bytes).unwrap().to_rgba8();
+
+        // Screen x=50..170, y=100..130 MUST be redacted (zero green leakage).
+        for y in 100..130 {
+            for x in 50..170 {
+                assert_ne!(
+                    *decoded.get_pixel(x, y),
+                    Rgba([0, 255, 0, 255]),
+                    "secret leaked at ({x},{y})"
+                );
+            }
+        }
+        // Uncropped bug would have shifted this box right to x=150..270; verify x=200 is untouched!
+        assert_eq!(*decoded.get_pixel(200, 115), Rgba([0, 255, 0, 255]));
+
+        // Partially off-screen password rect visible part x=0..70, y=200..230 MUST be redacted.
+        for y in 200..230 {
+            for x in 0..70 {
+                assert_ne!(
+                    *decoded.get_pixel(x, y),
+                    Rgba([0, 255, 0, 255]),
+                    "clipped secret leaked at ({x},{y})"
+                );
+            }
+        }
+        assert_eq!(*decoded.get_pixel(100, 215), Rgba([0, 255, 0, 255]));
+
+        // Verify image_px click at (340, 65) (center of @u1 on cropped image) maps to exact
+        // physical screen coordinate (340, 65) = window_x(-100) + 440!
+        let click_pt = DesktopCuaPoint {
+            x: 340.0,
+            y: 65.0,
+            space: DesktopCuaPointSpace::ImagePx,
+            screenshot_id: Some("shot_crop".to_string()),
+        };
+        let (phys_x, phys_y) = map_point_from_logical_bounds(
+            &click_pt,
+            &captured_logical,
+            1.0,
+            Some(encoded.image_size_px),
+        )
+        .unwrap();
+        assert!((phys_x - 340.0).abs() < 1e-6);
+        assert!((phys_y - 65.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn enforces_4mib_ceiling_with_adaptive_jpeg_quality_step_down_and_png_error() {
+        let img = noisy_rgba_image(512, 512);
+        let logical = DesktopCuaRect::new(0.0, 0.0, 512.0, 512.0);
+
+        // Measure high-quality (95) vs low-quality (30) JPEG sizes on the same noisy image.
+        let high_q = process_and_encode_screenshot_with_limit(
+            img.clone(),
+            &logical,
+            &[],
+            &[],
+            false,
+            DesktopCuaImageFormat::Jpeg,
+            95,
+            Some(512),
+            MAX_SCREENSHOT_PAYLOAD_BYTES,
+        )
+        .unwrap();
+        let low_q = process_and_encode_screenshot_with_limit(
+            img.clone(),
+            &logical,
+            &[],
+            &[],
+            false,
+            DesktopCuaImageFormat::Jpeg,
+            30,
+            Some(512),
+            MAX_SCREENSHOT_PAYLOAD_BYTES,
+        )
+        .unwrap();
+        assert!(
+            high_q.byte_size > low_q.byte_size,
+            "expected q=95 ({}) > q=30 ({})",
+            high_q.byte_size,
+            low_q.byte_size
+        );
+
+        // Set a budget strictly below q=95 size and above q=30 size -> adaptive step-down succeeds!
+        let mid_budget = (high_q.byte_size + low_q.byte_size) / 2;
+        let stepped = process_and_encode_screenshot_with_limit(
+            img.clone(),
+            &logical,
+            &[],
+            &[],
+            false,
+            DesktopCuaImageFormat::Jpeg,
+            95,
+            Some(512),
+            mid_budget,
+        )
+        .expect("adaptive JPEG quality step-down should fit under mid_budget");
+        assert!(stepped.byte_size <= mid_budget);
+        assert!(stepped.byte_size < high_q.byte_size);
+
+        // Impossibly tiny budget fails cleanly for both JPEG and PNG.
+        let jpeg_err = process_and_encode_screenshot_with_limit(
+            img.clone(),
+            &logical,
+            &[],
+            &[],
+            false,
+            DesktopCuaImageFormat::Jpeg,
+            95,
+            Some(512),
+            128,
+        )
+        .unwrap_err();
+        assert!(jpeg_err.message.contains("4 MiB limit"));
+
+        let png_err = process_and_encode_screenshot_with_limit(
+            img,
+            &logical,
+            &[],
+            &[],
+            false,
+            DesktopCuaImageFormat::Png,
+            95,
+            Some(512),
+            1024,
+        )
+        .unwrap_err();
+        assert!(png_err.message.contains("4 MiB limit"));
     }
 }

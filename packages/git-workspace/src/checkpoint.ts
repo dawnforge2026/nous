@@ -170,6 +170,10 @@ export async function captureCheckpoint(
           continue;
         }
         const st = statSync(resolved);
+        if (st.isDirectory()) {
+          // Nested untracked directory (e.g. embedded .git repository) — skip safely
+          continue;
+        }
         if (st.isFile() && st.size > maxBytes) {
           skippedOversizedFiles.push({ path: relPath, bytes: st.size });
           continue;
@@ -323,6 +327,17 @@ export const getDiffBetweenRefs = diffCheckpoints;
 
 const HEX_OID_RE = /^[0-9a-f]{40,64}$/i;
 
+export interface MaterializeTreeishOptions {
+  maxUntrackedFileBytes?: number;
+}
+
+export interface MaterializeTreeishResult {
+  restoredFiles: number;
+  removedExtraFiles: string[];
+  preservedOversizedFiles: string[];
+  warnings: string[];
+}
+
 /**
  * Materializes a validated treeish (either a 40/64-char hex Git tree/commit OID or a whitelisted
  * `HEAD` / `refs/agentos/checkpoints/...` ref) into `worktreePath` using an isolated temporary
@@ -331,11 +346,14 @@ const HEX_OID_RE = /^[0-9a-f]{40,64}$/i;
 export async function materializeTreeishIntoWorktree(
   worktreePath: string,
   treeish: string,
-): Promise<{ restoredFiles: number; removedExtraFiles: string[] }> {
+  opts?: MaterializeTreeishOptions,
+): Promise<MaterializeTreeishResult> {
   const safeTreeish = HEX_OID_RE.test(treeish)
     ? treeish
     : assertSafeCheckpointRestoreRef(treeish);
   const cwd = resolve(worktreePath);
+  const realRoot = realpathSync(cwd);
+  const maxBytes = opts?.maxUntrackedFileBytes ?? DEFAULT_MAX_UNTRACKED_BYTES;
   const tmpIndex = join(tmpdir(), `nous-git-restore-${randomUUID()}`);
 
   try {
@@ -349,28 +367,92 @@ export async function materializeTreeishIntoWorktree(
     ]);
     const targetFiles = new Set(targetFilesRaw.split("\0").filter(Boolean));
 
-    // Find current tracked + untracked (non-ignored) files to remove extras absent from snapshot
-    const { stdout: currentRaw } = await runGit(cwd, [
-      "ls-files",
-      "--cached",
-      "--others",
-      "--exclude-standard",
-      "-z",
+    // Separate tracked vs untracked (non-ignored) files so oversized untracked files
+    // (> maxUntrackedFileBytes, never captured in checkpoints) are preserved rather than deleted.
+    const [{ stdout: trackedRaw }, { stdout: untrackedRaw }] = await Promise.all([
+      runGit(cwd, ["ls-files", "--cached", "-z"]),
+      runGit(cwd, ["ls-files", "--others", "--exclude-standard", "-z"]),
     ]);
-    const currentFiles = currentRaw.split("\0").filter(Boolean);
+    const trackedFiles = new Set(trackedRaw.split("\0").filter(Boolean));
+    const currentFiles = new Set([
+      ...trackedFiles,
+      ...untrackedRaw.split("\0").filter(Boolean),
+    ]);
+
     const removedExtraFiles: string[] = [];
+    const preservedOversizedFiles: string[] = [];
+    const warnings: string[] = [];
+
     for (const rel of currentFiles) {
-      if (!targetFiles.has(rel)) {
-        rmSync(join(cwd, rel), { force: true });
-        removedExtraFiles.push(rel);
+      if (targetFiles.has(rel)) continue;
+      const segments = rel.split(/[\\/]+/).filter(Boolean);
+      if (segments.some((seg) => seg.toLowerCase() === ".git")) {
+        warnings.push(`Skipped .git path during checkpoint restore: ${rel}`);
+        continue;
       }
+
+      const fullPath = resolve(cwd, rel);
+      const relFromCwd = relative(cwd, fullPath);
+      if (!relFromCwd || relFromCwd === "." || relFromCwd.startsWith("..") || isAbsolute(relFromCwd)) {
+        warnings.push(`Skipped out-of-worktree path during checkpoint restore: ${rel}`);
+        continue;
+      }
+
+      let lst;
+      try {
+        lst = lstatSync(fullPath);
+      } catch {
+        // Vanished concurrently; ignore safely
+        continue;
+      }
+
+      if (lst.isDirectory()) {
+        // Nested untracked directory (typically an embedded Git repository ending in "/").
+        // Never crash with EISDIR or destroy an embedded repo during restore.
+        warnings.push(`Skipped nested directory during checkpoint restore: ${rel}`);
+        continue;
+      }
+
+      if (!lst.isSymbolicLink()) {
+        let resolved: string;
+        try {
+          resolved = realpathSync(fullPath);
+        } catch {
+          continue;
+        }
+        const relToRealRoot = relative(realRoot, resolved);
+        if (
+          !relToRealRoot ||
+          relToRealRoot === "." ||
+          relToRealRoot.startsWith("..") ||
+          isAbsolute(relToRealRoot)
+        ) {
+          warnings.push(`Skipped escaping path during checkpoint restore: ${rel}`);
+          continue;
+        }
+        if (!trackedFiles.has(rel) && lst.isFile() && lst.size > maxBytes) {
+          preservedOversizedFiles.push(rel);
+          warnings.push(
+            `Preserved oversized untracked file (> ${maxBytes} bytes) not captured in checkpoint: ${rel}`,
+          );
+          continue;
+        }
+      }
+
+      rmSync(fullPath, { force: true });
+      removedExtraFiles.push(rel);
     }
 
     const indexEnv = { GIT_INDEX_FILE: tmpIndex };
     await runGit(cwd, ["read-tree", safeTreeish], indexEnv);
     await runGit(cwd, ["checkout-index", "-a", "-f"], indexEnv);
 
-    return { restoredFiles: targetFiles.size, removedExtraFiles };
+    return {
+      restoredFiles: targetFiles.size,
+      removedExtraFiles,
+      preservedOversizedFiles,
+      warnings,
+    };
   } finally {
     rmSync(tmpIndex, { force: true });
   }
@@ -387,9 +469,10 @@ export async function materializeTreeishIntoWorktree(
 export async function restoreCheckpoint(
   worktreePath: string,
   refName: string,
-): Promise<{ restoredFiles: number; removedExtraFiles: string[] }> {
+  opts?: MaterializeTreeishOptions,
+): Promise<MaterializeTreeishResult> {
   const safeRef = assertSafeCheckpointRestoreRef(refName);
-  return materializeTreeishIntoWorktree(worktreePath, safeRef);
+  return materializeTreeishIntoWorktree(worktreePath, safeRef, opts);
 }
 
 /**

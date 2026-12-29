@@ -440,7 +440,7 @@ export class HerdrStatusWatcher {
   }
 
   public async pollOnce(opts?: { forceFull?: boolean }): Promise<HerdrStatusPollResult> {
-    if (this.pollInFlight) {
+    while (this.pollInFlight) {
       const prev = await this.pollInFlight;
       if (!opts?.forceFull) {
         return prev;

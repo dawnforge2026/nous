@@ -2,7 +2,12 @@
 
 use crate::cache::{CachedNode, MAX_NODES_PER_WINDOW};
 use crate::imaging::{
-    bgra_buffer_to_rgba_image, physical_to_virtual_desktop_abs, VirtualDesktopMetrics,
+    bgra_buffer_to_rgba_image, compute_print_window_crop_plan, crop_rgba_image,
+    physical_to_virtual_desktop_abs, VirtualDesktopMetrics,
+};
+use crate::win_helpers::{
+    normalize_scroll_notches, plan_text_input_fallback, recv_mta_reply_checked,
+    TextInputFallbackStep, MTA_SHUTDOWN_JOIN_TIMEOUT, MTA_WORKER_TIMEOUT,
 };
 use crate::policy::{
     canonical_executable_basename, classify_sensitive_category, is_uipi_blocked_by_integrity,
@@ -1410,12 +1415,12 @@ impl MtaState {
             match self.capture_wgc(hwnd, false) {
                 Ok(img) => (img, "Windows.Graphics.Capture", false),
                 Err(_) => {
-                    let img = capture_print_window(hwnd, phys_w, phys_h)?;
+                    let img = capture_print_window(hwnd, phys)?;
                     (img, "PrintWindow", false)
                 }
             }
         } else {
-            match capture_print_window(hwnd, phys_w, phys_h) {
+            match capture_print_window(hwnd, phys) {
                 Ok(img) if !is_image_all_zero(&img) => (img, "PrintWindow", false),
                 _ => {
                     let img = self.capture_wgc(hwnd, true)?;
@@ -1815,8 +1820,8 @@ impl MtaState {
                 let direction = params
                     .direction
                     .unwrap_or(DesktopCuaScrollDirection::Down);
-                let amount = params.amount.unwrap_or(3).min(20_000) as i32;
-                send_mouse_scroll(abs_x, abs_y, direction, amount)?;
+                let notches = normalize_scroll_notches(params.amount.unwrap_or(3));
+                send_mouse_scroll(abs_x, abs_y, direction, notches)?;
             }
             DesktopCuaActionName::TypeText | DesktopCuaActionName::SetValue => {
                 // Click target first if specified so keyboard focus moves to that control.
@@ -1844,7 +1849,20 @@ impl MtaState {
                 }
 
                 let text = params.text.as_deref().unwrap_or("");
-                send_unicode_text(text)?;
+                for step in plan_text_input_fallback(params.action, text) {
+                    match step {
+                        TextInputFallbackStep::SelectAll => {
+                            send_key_combo(&["ctrl".to_string(), "a".to_string()])?;
+                            thread::sleep(Duration::from_millis(20));
+                        }
+                        TextInputFallbackStep::Backspace => {
+                            send_key_combo(&["backspace".to_string()])?;
+                        }
+                        TextInputFallbackStep::TypeUnicode(chunk) => {
+                            send_unicode_text(&chunk)?;
+                        }
+                    }
+                }
             }
             DesktopCuaActionName::PressKey => {
                 let keys = params.keys.as_deref().ok_or_else(|| {
@@ -1973,11 +1991,29 @@ fn map_uia_control_type(ct: UIA_CONTROLTYPE_ID, is_password: bool) -> (&'static 
     }
 }
 
-fn capture_print_window(
-    hwnd: HWND,
-    width: u32,
-    height: u32,
-) -> Result<image::RgbaImage, HelperError> {
+fn capture_print_window(hwnd: HWND, ext_rect: RECT) -> Result<image::RgbaImage, HelperError> {
+    let mut win_rect = RECT::default();
+    let plan = if unsafe { GetWindowRect(hwnd, &mut win_rect) }.is_ok() {
+        compute_print_window_crop_plan(
+            (win_rect.left, win_rect.top, win_rect.right, win_rect.bottom),
+            (ext_rect.left, ext_rect.top, ext_rect.right, ext_rect.bottom),
+        )
+    } else {
+        compute_print_window_crop_plan(
+            (ext_rect.left, ext_rect.top, ext_rect.right, ext_rect.bottom),
+            (ext_rect.left, ext_rect.top, ext_rect.right, ext_rect.bottom),
+        )
+    }
+    .ok_or_else(|| {
+        HelperError::cua(
+            DesktopCuaErrorCode::WindowMinimized,
+            "Target window has zero capture dimensions.",
+        )
+    })?;
+
+    let width = plan.capture_width;
+    let height = plan.capture_height;
+
     let screen_dc = unsafe { GetDC(None) };
     if screen_dc.is_invalid() {
         return Err(HelperError::rpc(-32603, "GetDC(NULL) failed"));
@@ -2049,7 +2085,14 @@ fn capture_print_window(
         return Err(HelperError::rpc(-32603, "GetDIBits returned 0 scanlines"));
     }
 
-    bgra_buffer_to_rgba_image(width, height, &bgra)
+    let full_img = bgra_buffer_to_rgba_image(width, height, &bgra)?;
+    crop_rgba_image(
+        &full_img,
+        plan.crop_x,
+        plan.crop_y,
+        plan.crop_width,
+        plan.crop_height,
+    )
 }
 
 fn is_image_all_zero(img: &image::RgbaImage) -> bool {
@@ -2504,11 +2547,23 @@ fn launch_app_no_shell(app_path: &str) -> Result<DesktopCuaActionResult, HelperE
     })
 }
 
-fn spawn_mta_worker() -> (mpsc::Sender<WorkerCommand>, JoinHandle<()>) {
+fn spawn_mta_worker() -> (mpsc::Sender<WorkerCommand>, JoinHandle<()>, mpsc::Receiver<()>) {
     let (tx, rx) = mpsc::channel::<WorkerCommand>();
+    let (done_tx, done_rx) = mpsc::channel::<()>();
+
+    struct WorkerExitSignal(Option<mpsc::Sender<()>>);
+    impl Drop for WorkerExitSignal {
+        fn drop(&mut self) {
+            if let Some(tx) = self.0.take() {
+                let _ = tx.send(());
+            }
+        }
+    }
+
     let handle = thread::Builder::new()
         .name("nous-cua-mta".to_string())
         .spawn(move || {
+            let _exit_signal = WorkerExitSignal(Some(done_tx));
             let com_hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
             let _ro_res = unsafe { RoInitialize(RO_INIT_MULTITHREADED) };
             let _guard = ComMtaGuard;
@@ -2614,12 +2669,13 @@ fn spawn_mta_worker() -> (mpsc::Sender<WorkerCommand>, JoinHandle<()>) {
         })
         .expect("failed to spawn COM MTA worker thread");
 
-    (tx, handle)
+    (tx, handle, done_rx)
 }
 
 pub struct WinDesktopCuaDriver {
     worker_tx: Option<mpsc::Sender<WorkerCommand>>,
     worker_handle: Option<JoinHandle<()>>,
+    worker_done_rx: Option<mpsc::Receiver<()>>,
 }
 
 impl Default for WinDesktopCuaDriver {
@@ -2633,16 +2689,38 @@ impl WinDesktopCuaDriver {
         Self {
             worker_tx: None,
             worker_handle: None,
+            worker_done_rx: None,
         }
     }
 
     fn worker(&mut self) -> &mpsc::Sender<WorkerCommand> {
         if self.worker_tx.is_none() {
-            let (tx, handle) = spawn_mta_worker();
+            let (tx, handle, done_rx) = spawn_mta_worker();
             self.worker_tx = Some(tx);
             self.worker_handle = Some(handle);
+            self.worker_done_rx = Some(done_rx);
         }
         self.worker_tx.as_ref().expect("worker initialized")
+    }
+
+    fn detach_wedged_worker(&mut self) {
+        self.worker_tx = None;
+        self.worker_handle = None;
+        self.worker_done_rx = None;
+    }
+
+    fn wait_mta_reply<T>(
+        &mut self,
+        reply_rx: mpsc::Receiver<Result<T, HelperError>>,
+        operation: &str,
+        window_id: Option<&str>,
+    ) -> Result<T, HelperError> {
+        let (res, channel_failed) =
+            recv_mta_reply_checked(&reply_rx, MTA_WORKER_TIMEOUT, operation, window_id);
+        if channel_failed {
+            self.detach_wedged_worker();
+        }
+        res
     }
 }
 
@@ -2795,7 +2873,8 @@ impl DesktopCuaDriver for WinDesktopCuaDriver {
     ) -> Result<SnapshotCapture, HelperError> {
         let (_pid, hwnd) = parse_window_id(&window.window_id)?;
         let (reply_tx, reply_rx) = mpsc::channel();
-        self.worker()
+        if self
+            .worker()
             .send(WorkerCommand::Snapshot {
                 window_id: window.window_id.clone(),
                 hwnd: hwnd.0 as isize,
@@ -2804,18 +2883,16 @@ impl DesktopCuaDriver for WinDesktopCuaDriver {
                 interactive_only: params.interactive_only,
                 reply: reply_tx,
             })
-            .map_err(|_| {
-                HelperError::cua(
-                    DesktopCuaErrorCode::HelperUnavailable,
-                    "COM MTA worker channel disconnected.",
-                )
-            })?;
-        reply_rx.recv().map_err(|_| {
-            HelperError::cua(
+            .is_err()
+        {
+            self.detach_wedged_worker();
+            return Err(HelperError::cua(
                 DesktopCuaErrorCode::HelperUnavailable,
-                "COM MTA worker terminated unexpectedly.",
+                "COM MTA worker channel disconnected.",
             )
-        })?
+            .with_window_id(&window.window_id));
+        }
+        self.wait_mta_reply(reply_rx, "capture_snapshot", Some(&window.window_id))
     }
 
     fn capture_screenshot(
@@ -2827,7 +2904,8 @@ impl DesktopCuaDriver for WinDesktopCuaDriver {
     ) -> Result<ScreenshotCapture, HelperError> {
         let (_pid, hwnd) = parse_window_id(&window.window_id)?;
         let (reply_tx, reply_rx) = mpsc::channel();
-        self.worker()
+        if self
+            .worker()
             .send(WorkerCommand::Screenshot {
                 window_id: window.window_id.clone(),
                 hwnd: hwnd.0 as isize,
@@ -2836,18 +2914,16 @@ impl DesktopCuaDriver for WinDesktopCuaDriver {
                 cached_annotations: cached_annotations.to_vec(),
                 reply: reply_tx,
             })
-            .map_err(|_| {
-                HelperError::cua(
-                    DesktopCuaErrorCode::HelperUnavailable,
-                    "COM MTA worker channel disconnected.",
-                )
-            })?;
-        reply_rx.recv().map_err(|_| {
-            HelperError::cua(
+            .is_err()
+        {
+            self.detach_wedged_worker();
+            return Err(HelperError::cua(
                 DesktopCuaErrorCode::HelperUnavailable,
-                "COM MTA worker terminated unexpectedly.",
+                "COM MTA worker channel disconnected.",
             )
-        })?
+            .with_window_id(&window.window_id));
+        }
+        self.wait_mta_reply(reply_rx, "capture_screenshot", Some(&window.window_id))
     }
 
     fn probe_element(
@@ -2857,7 +2933,8 @@ impl DesktopCuaDriver for WinDesktopCuaDriver {
     ) -> Result<Option<LiveElementProbe>, HelperError> {
         let (_pid, hwnd) = parse_window_id(&window.window_id)?;
         let (reply_tx, reply_rx) = mpsc::channel();
-        self.worker()
+        if self
+            .worker()
             .send(WorkerCommand::ProbeElement {
                 window_id: window.window_id.clone(),
                 ref_id: cached.ref_id.clone(),
@@ -2866,18 +2943,16 @@ impl DesktopCuaDriver for WinDesktopCuaDriver {
                 dpi_scale: window.dpi_scale,
                 reply: reply_tx,
             })
-            .map_err(|_| {
-                HelperError::cua(
-                    DesktopCuaErrorCode::HelperUnavailable,
-                    "COM MTA worker channel disconnected.",
-                )
-            })?;
-        reply_rx.recv().map_err(|_| {
-            HelperError::cua(
+            .is_err()
+        {
+            self.detach_wedged_worker();
+            return Err(HelperError::cua(
                 DesktopCuaErrorCode::HelperUnavailable,
-                "COM MTA worker terminated unexpectedly.",
+                "COM MTA worker channel disconnected.",
             )
-        })?
+            .with_window_id(&window.window_id));
+        }
+        self.wait_mta_reply(reply_rx, "probe_element", Some(&window.window_id))
     }
 
     fn execute_action(
@@ -2895,9 +2970,10 @@ impl DesktopCuaDriver for WinDesktopCuaDriver {
         };
 
         let (reply_tx, reply_rx) = mpsc::channel();
-        self.worker()
+        if self
+            .worker()
             .send(WorkerCommand::ExecuteAction {
-                window_id,
+                window_id: window_id.clone(),
                 hwnd,
                 dpi_scale,
                 params: params.clone(),
@@ -2905,26 +2981,38 @@ impl DesktopCuaDriver for WinDesktopCuaDriver {
                 resolved_point,
                 reply: reply_tx,
             })
-            .map_err(|_| {
-                HelperError::cua(
-                    DesktopCuaErrorCode::HelperUnavailable,
-                    "COM MTA worker channel disconnected.",
-                )
-            })?;
-        reply_rx.recv().map_err(|_| {
-            HelperError::cua(
+            .is_err()
+        {
+            self.detach_wedged_worker();
+            let mut err = HelperError::cua(
                 DesktopCuaErrorCode::HelperUnavailable,
-                "COM MTA worker terminated unexpectedly.",
-            )
-        })?
+                "COM MTA worker channel disconnected.",
+            );
+            if let Some(ref wid) = window_id {
+                err = err.with_window_id(wid);
+            }
+            return Err(err);
+        }
+        self.wait_mta_reply(reply_rx, "execute_action", window_id.as_deref())
     }
 
     fn shutdown(&mut self) {
         if let Some(tx) = self.worker_tx.take() {
             let _ = tx.send(WorkerCommand::Shutdown);
         }
+        let done_rx = self.worker_done_rx.take();
         if let Some(handle) = self.worker_handle.take() {
-            let _ = handle.join();
+            let exited = match done_rx {
+                Some(rx) => !matches!(
+                    rx.recv_timeout(MTA_SHUTDOWN_JOIN_TIMEOUT),
+                    Err(mpsc::RecvTimeoutError::Timeout)
+                ),
+                None => false,
+            };
+            if exited {
+                let _ = handle.join();
+            }
+            // Otherwise detach the wedged COM MTA thread so Drop never hangs indefinitely.
         }
     }
 }
