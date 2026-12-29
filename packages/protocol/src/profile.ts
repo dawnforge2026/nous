@@ -7,6 +7,7 @@ import {
   isCloudPortAllowedForBoundary,
 } from "./cloud-port.js";
 import { DesktopCuaPolicySchema, normalizeDesktopCuaAppId } from "./desktop-cua.js";
+import { MobileCuaPolicySchema, normalizeMobileCuaDeviceId } from "./mobile-cua.js";
 import { FederationHttpUrlSchema, isSafeFederationHttpUrl } from "./federation.js";
 import {
   DEFAULT_MEMORY_CONSOLIDATOR_CONFIG,
@@ -169,6 +170,8 @@ export const NousProfileConfigSchema = z.object({
     defaultUseSandbox: z.boolean().default(false),
     /** Explicitly allow Desktop CUA (`computer.*`) RPC over non-loopback cleartext ws:// links (for trusted private LANs without TLS). Defaults to false (fail-closed). */
     allowInsecureDesktopCuaTransport: z.boolean().default(false),
+    /** Explicitly allow Mobile CUA (`mobile.*`) RPC over non-loopback cleartext ws:// links (for trusted private LANs without TLS). Defaults to false (fail-closed). */
+    allowInsecureMobileCuaTransport: z.boolean().default(false),
     /** Optional static external MCP servers injected into turns alongside the Hub's built-in `nous-hub` MCP server. */
     mcpServers: z.array(McpServerConfigSchema).default([]),
     webDistDir: z.string().min(1).optional(),
@@ -202,6 +205,8 @@ export const NousProfileConfigSchema = z.object({
     providers: z.array(ProfileProviderConfigSchema).default([]),
     /** Optional Native Desktop CUA policy (disabled by default; strictly isolated across co-resident profiles). */
     desktopCua: DesktopCuaPolicySchema.optional(),
+    /** Optional Mobile CUA policy (disabled by default; strictly isolated across co-resident profiles). */
+    mobileCua: MobileCuaPolicySchema.optional(),
   }),
   paths: NousProfilePathsSchema,
   channels: z.object({
@@ -636,6 +641,68 @@ export function assertProfilesPhysicallyIsolated(
         if (overlapping.length > 0) {
           violations.push(
             `[${a.profile} <-> ${b.profile}] overlapping node.desktopCua.allowlistApps: ${overlapping.sort().join(", ")}`,
+          );
+        }
+      }
+    }
+  }
+
+  // Dual-instance shared Mobile CUA isolation (AGENTS.md §4.8):
+  // If >= 2 co-resident profiles enable Mobile CUA, every enabled profile must lock down to
+  // `allowlist_only` with `allowUnlistedDevices: false` and non-empty wildcard-free
+  // `allowlistDevices`, and normalized `deviceId` sets must be strictly mutually disjoint.
+  const mobileCuaEnabled = profiles.filter((p) => p.node.mobileCua?.enabled === true);
+  if (mobileCuaEnabled.length >= 2) {
+    const normalizedDeviceAllowlists: Array<Set<string>> = [];
+    for (const prof of mobileCuaEnabled) {
+      const policy = prof.node.mobileCua!;
+      if (policy.allowUnlistedDevices === true) {
+        violations.push(
+          `[${prof.profile}] node.mobileCua.allowUnlistedDevices must be false when multiple co-resident profiles enable mobileCua`,
+        );
+      }
+      if (policy.mode !== "allowlist_only") {
+        violations.push(
+          `[${prof.profile}] node.mobileCua.mode must be "allowlist_only" (got "${policy.mode}") when multiple co-resident profiles enable mobileCua`,
+        );
+      }
+
+      const normalizedSet = new Set<string>();
+      for (const rule of policy.allowlistDevices) {
+        const norm = normalizeMobileCuaDeviceId(rule.deviceId);
+        if (!norm) continue;
+        if (norm.includes("*")) {
+          violations.push(
+            `[${prof.profile}] node.mobileCua.allowlistDevices must not contain wildcard "${rule.deviceId}" when multiple co-resident profiles enable mobileCua`,
+          );
+          continue;
+        }
+        normalizedSet.add(norm);
+      }
+
+      if (normalizedSet.size === 0) {
+        violations.push(
+          `[${prof.profile}] node.mobileCua.allowlistDevices must be non-empty when multiple co-resident profiles enable mobileCua`,
+        );
+      }
+      normalizedDeviceAllowlists.push(normalizedSet);
+    }
+
+    for (let i = 0; i < mobileCuaEnabled.length; i++) {
+      for (let j = i + 1; j < mobileCuaEnabled.length; j++) {
+        const a = mobileCuaEnabled[i]!;
+        const b = mobileCuaEnabled[j]!;
+        const setA = normalizedDeviceAllowlists[i]!;
+        const setB = normalizedDeviceAllowlists[j]!;
+        const overlapping: string[] = [];
+        for (const deviceId of setA) {
+          if (setB.has(deviceId)) {
+            overlapping.push(deviceId);
+          }
+        }
+        if (overlapping.length > 0) {
+          violations.push(
+            `[${a.profile} <-> ${b.profile}] overlapping node.mobileCua.allowlistDevices: ${overlapping.sort().join(", ")}`,
           );
         }
       }

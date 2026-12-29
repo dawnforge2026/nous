@@ -42,6 +42,15 @@ import {
   DesktopCuaSnapshotParamsSchema,
   DesktopCuaWindowsParamsSchema,
 } from "./desktop-cua.js";
+import {
+  MobileCuaActionParamsSchema,
+  MobileCuaCapabilitiesParamsSchema,
+  MobileCuaDevicesParamsSchema,
+  MobileCuaPreflightParamsSchema,
+  MobileCuaScreenshotParamsSchema,
+  MobileCuaScriptParamsSchema,
+  MobileCuaSnapshotParamsSchema,
+} from "./mobile-cua.js";
 import { McpServerConfigSchema } from "./knowledge.js";
 import {
   AcpPermissionPolicySchema,
@@ -626,6 +635,13 @@ export const RpcMethodSchemas = {
   "computer.script": DesktopCuaScriptParamsSchema,
   "computer.flow_run": DesktopCuaFlowRunParamsSchema,
   "computer.flow_compile": DesktopCuaFlowCompileParamsSchema,
+  "mobile.capabilities": MobileCuaCapabilitiesParamsSchema,
+  "mobile.devices": MobileCuaDevicesParamsSchema,
+  "mobile.preflight": MobileCuaPreflightParamsSchema,
+  "mobile.snapshot": MobileCuaSnapshotParamsSchema,
+  "mobile.screenshot": MobileCuaScreenshotParamsSchema,
+  "mobile.action": MobileCuaActionParamsSchema,
+  "mobile.script": MobileCuaScriptParamsSchema,
 } as const;
 
 export type RpcMethodName = keyof typeof RpcMethodSchemas;

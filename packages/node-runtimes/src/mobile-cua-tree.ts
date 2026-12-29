@@ -1,0 +1,760 @@
+import {
+  MOBILE_CUA_PASSWORD_REDACTED,
+  type MobileCuaElementNode,
+  type MobileCuaRect,
+  type MobileCuaSnapshotFilter,
+  type MobileCuaTreeDiff,
+  type MobileCuaTreeDiffChange,
+} from "@nous/protocol";
+
+export interface MobileCuaParsedTree {
+  tree: MobileCuaElementNode[];
+  redactedPasswordCount: number;
+  nodeCount: number;
+}
+
+export interface MobileCuaParseOptions {
+  maxDepth?: number;
+  interactiveOnly?: boolean;
+}
+
+export interface MobileCuaElementQuery {
+  role?: string;
+  text?: string;
+  textContains?: string;
+  resourceId?: string;
+  accessibilityId?: string;
+  contentDescContains?: string;
+  limit?: number;
+}
+
+interface RawParsedNode {
+  role: string;
+  resourceId?: string;
+  accessibilityId?: string;
+  text?: string;
+  contentDesc?: string;
+  bounds?: MobileCuaRect;
+  clickable?: boolean;
+  editable?: boolean;
+  scrollable?: boolean;
+  enabled?: boolean;
+  focused?: boolean;
+  selected?: boolean;
+  checked?: boolean;
+  isPassword?: boolean;
+  interactive?: boolean;
+  children: RawParsedNode[];
+}
+
+function decodeXmlEntities(raw: string): string {
+  return raw
+    .replace(/&#x([0-9a-fA-F]+);/g, (_m, hex: string) => {
+      const code = Number.parseInt(hex, 16);
+      return Number.isFinite(code) ? String.fromCodePoint(code) : "";
+    })
+    .replace(/&#(\d+);/g, (_m, dec: string) => {
+      const code = Number.parseInt(dec, 10);
+      return Number.isFinite(code) ? String.fromCodePoint(code) : "";
+    })
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&amp;/g, "&");
+}
+
+function parseXmlAttributes(attrChunk: string): Record<string, string> {
+  const attrs: Record<string, string> = {};
+  const attrRe = /([A-Za-z0-9_.:-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g;
+  let match: RegExpExecArray | null;
+  while ((match = attrRe.exec(attrChunk)) !== null) {
+    const key = match[1]!;
+    const val = match[2] ?? match[3] ?? "";
+    attrs[key] = decodeXmlEntities(val);
+  }
+  return attrs;
+}
+
+function parseAndroidBounds(raw?: string): MobileCuaRect | undefined {
+  if (!raw) return undefined;
+  const m = /^\[\s*(-?\d+)\s*,\s*(-?\d+)\s*\]\[\s*(-?\d+)\s*,\s*(-?\d+)\s*\]$/.exec(raw.trim());
+  if (!m) return undefined;
+  const x1 = Number(m[1]);
+  const y1 = Number(m[2]);
+  const x2 = Number(m[3]);
+  const y2 = Number(m[4]);
+  if (!Number.isFinite(x1) || !Number.isFinite(y1) || !Number.isFinite(x2) || !Number.isFinite(y2)) {
+    return undefined;
+  }
+  return {
+    x: x1,
+    y: y1,
+    width: Math.max(0, x2 - x1),
+    height: Math.max(0, y2 - y1),
+  };
+}
+
+function normalizeAndroidRole(className?: string): string {
+  const raw = (className ?? "").trim();
+  if (!raw) return "view";
+  const lastDot = raw.lastIndexOf(".");
+  const short = (lastDot >= 0 ? raw.slice(lastDot + 1) : raw).toLowerCase();
+  if (short.includes("edittext") || short.includes("autocompletetextview")) return "text_field";
+  if (short.includes("imagebutton")) return "image_button";
+  if (short.includes("button")) return "button";
+  if (short.includes("checkbox")) return "checkbox";
+  if (short.includes("radiobutton")) return "radio_button";
+  if (short.includes("switch") || short.includes("togglebutton")) return "switch";
+  if (short.includes("textview")) return "text";
+  if (short.includes("imageview")) return "image";
+  if (short.includes("scrollview") || short.includes("recyclerview") || short.includes("listview")) {
+    return "scroll_view";
+  }
+  if (short.includes("webview")) return "web_view";
+  if (short.includes("layout") || short.includes("framelayout") || short.includes("viewgroup")) {
+    return "container";
+  }
+  return short || "view";
+}
+
+function normalizeIosRole(rawType?: string): string {
+  const clean = (rawType ?? "")
+    .trim()
+    .replace(/^XCUIElementType/i, "")
+    .replace(/^AX/i, "");
+  if (!clean) return "view";
+  const lower = clean.toLowerCase();
+  if (lower === "securetextfield") return "secure_text_field";
+  if (lower === "textfield" || lower === "textview") return "text_field";
+  if (lower === "searchfield") return "search_field";
+  if (lower === "statictext") return "text";
+  if (lower === "button") return "button";
+  if (lower === "switch" || lower === "toggle") return "switch";
+  if (lower === "checkbox") return "checkbox";
+  if (lower === "cell") return "cell";
+  if (lower === "scrollview" || lower === "table" || lower === "collectionview") return "scroll_view";
+  if (lower === "navigationbar") return "navigation_bar";
+  if (lower === "tabbar") return "tab_bar";
+  if (lower === "image") return "image";
+  if (lower === "link") return "link";
+  if (lower === "application") return "application";
+  if (lower === "window") return "window";
+  return clean
+    .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
+    .toLowerCase();
+}
+
+function parseBoolAttr(val: unknown): boolean | undefined {
+  if (typeof val === "boolean") return val;
+  if (typeof val === "string") {
+    const lower = val.trim().toLowerCase();
+    if (lower === "true" || lower === "1") return true;
+    if (lower === "false" || lower === "0") return false;
+  }
+  return undefined;
+}
+
+function isInteractiveNode(node: RawParsedNode): boolean {
+  if (node.clickable || node.editable || node.scrollable || node.isPassword) return true;
+  if (
+    node.role === "button" ||
+    node.role === "image_button" ||
+    node.role === "text_field" ||
+    node.role === "secure_text_field" ||
+    node.role === "search_field" ||
+    node.role === "checkbox" ||
+    node.role === "radio_button" ||
+    node.role === "switch" ||
+    node.role === "link" ||
+    node.role === "cell"
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function finalizeTree(
+  roots: RawParsedNode[],
+  opts: MobileCuaParseOptions = {},
+): MobileCuaParsedTree {
+  const maxDepth = Math.max(1, Math.min(24, Math.trunc(opts.maxDepth ?? 12)));
+  const interactiveOnly = opts.interactiveOnly ?? true;
+  let nextRefNum = 1;
+  let redactedPasswordCount = 0;
+  let nodeCount = 0;
+
+  const visit = (raw: RawParsedNode, depth: number): MobileCuaElementNode[] => {
+    if (depth > maxDepth) return [];
+
+    const isPassword = Boolean(raw.isPassword || raw.role === "secure_text_field");
+    if (isPassword) {
+      redactedPasswordCount += 1;
+    }
+
+    const childNodes: MobileCuaElementNode[] = [];
+    if (depth < maxDepth) {
+      for (const child of raw.children) {
+        childNodes.push(...visit(child, depth + 1));
+      }
+    }
+
+    const interactive = raw.interactive ?? isInteractiveNode(raw);
+    const hasMeaningfulIdentity = Boolean(
+      interactive ||
+        isPassword ||
+        (raw.text && raw.text.length > 0) ||
+        (raw.contentDesc && raw.contentDesc.length > 0) ||
+        (raw.resourceId && raw.resourceId.length > 0) ||
+        (raw.accessibilityId && raw.accessibilityId.length > 0),
+    );
+
+    if (interactiveOnly && !interactive && !isPassword) {
+      return childNodes;
+    }
+    if (!interactiveOnly && !hasMeaningfulIdentity && childNodes.length > 0) {
+      // Collapse pure layout wrappers without any identity/text when keeping tree compact
+      if (raw.role === "container" || raw.role === "view" || raw.role === "other") {
+        return childNodes;
+      }
+    }
+
+    const ref = `@m${nextRefNum++}`;
+    nodeCount += 1;
+
+    const text = isPassword
+      ? MOBILE_CUA_PASSWORD_REDACTED
+      : raw.text !== undefined && raw.text.length > 0
+        ? raw.text
+        : undefined;
+    const contentDesc = isPassword
+      ? undefined
+      : raw.contentDesc !== undefined && raw.contentDesc.length > 0
+        ? raw.contentDesc
+        : undefined;
+
+    const out: MobileCuaElementNode = {
+      ref,
+      role: raw.role,
+      ...(raw.resourceId ? { resourceId: raw.resourceId } : {}),
+      ...(raw.accessibilityId ? { accessibilityId: raw.accessibilityId } : {}),
+      ...(text !== undefined ? { text } : {}),
+      ...(contentDesc !== undefined ? { contentDesc } : {}),
+      ...(raw.bounds ? { bounds: raw.bounds } : {}),
+      ...(raw.clickable !== undefined ? { clickable: raw.clickable } : {}),
+      ...(raw.editable !== undefined ? { editable: raw.editable } : {}),
+      ...(raw.scrollable !== undefined ? { scrollable: raw.scrollable } : {}),
+      ...(raw.enabled !== undefined ? { enabled: raw.enabled } : {}),
+      ...(raw.focused !== undefined ? { focused: raw.focused } : {}),
+      ...(raw.selected !== undefined ? { selected: raw.selected } : {}),
+      ...(raw.checked !== undefined ? { checked: raw.checked } : {}),
+      ...(isPassword ? { isPassword: true } : {}),
+      ...(interactive !== undefined ? { interactive } : {}),
+      ...(childNodes.length > 0 ? { children: childNodes } : {}),
+    };
+    return [out];
+  };
+
+  const tree: MobileCuaElementNode[] = [];
+  for (const root of roots) {
+    tree.push(...visit(root, 1));
+  }
+  return { tree, redactedPasswordCount, nodeCount };
+}
+
+/**
+ * Pure-TS zero-dependency Android UIAutomator XML parser.
+ * Normalizes `<node ...>` elements into `MobileCuaElementNode[]` with `@mN` refs and
+ * unconditional password redaction (`[REDACTED_PASSWORD]`).
+ */
+export function parseAndroidUiAutomatorXml(
+  xml: string,
+  opts: MobileCuaParseOptions = {},
+): MobileCuaParsedTree {
+  const roots: RawParsedNode[] = [];
+  const stack: RawParsedNode[] = [];
+  const tagRe = /<\s*(\/?)\s*([A-Za-z0-9_.:-]+)([^<>]*?)(\/?)\s*>/g;
+
+  let match: RegExpExecArray | null;
+  while ((match = tagRe.exec(xml)) !== null) {
+    const isClosing = match[1] === "/";
+    const tagName = match[2]!;
+    const attrPart = match[3] ?? "";
+    const isSelfClosing = match[4] === "/";
+
+    if (tagName !== "node") continue;
+
+    if (isClosing) {
+      stack.pop();
+      continue;
+    }
+
+    const attrs = parseXmlAttributes(attrPart);
+    const role = normalizeAndroidRole(attrs["class"]);
+    const isPassword = parseBoolAttr(attrs["password"]) === true;
+    const clickable = parseBoolAttr(attrs["clickable"]);
+    const scrollable = parseBoolAttr(attrs["scrollable"]);
+    const enabled = parseBoolAttr(attrs["enabled"]);
+    const focused = parseBoolAttr(attrs["focused"]);
+    const selected = parseBoolAttr(attrs["selected"]);
+    const checked = parseBoolAttr(attrs["checked"]);
+    const editable = role === "text_field" || isPassword ? true : undefined;
+    const resourceId = attrs["resource-id"]?.trim() || undefined;
+    const text = attrs["text"] !== undefined && attrs["text"].length > 0 ? attrs["text"] : undefined;
+    const contentDesc =
+      attrs["content-desc"] !== undefined && attrs["content-desc"].length > 0
+        ? attrs["content-desc"]
+        : undefined;
+    const bounds = parseAndroidBounds(attrs["bounds"]);
+
+    const node: RawParsedNode = {
+      role,
+      ...(resourceId ? { resourceId } : {}),
+      ...(text !== undefined ? { text } : {}),
+      ...(contentDesc !== undefined ? { contentDesc } : {}),
+      ...(bounds ? { bounds } : {}),
+      ...(clickable !== undefined ? { clickable } : {}),
+      ...(editable !== undefined ? { editable } : {}),
+      ...(scrollable !== undefined ? { scrollable } : {}),
+      ...(enabled !== undefined ? { enabled } : {}),
+      ...(focused !== undefined ? { focused } : {}),
+      ...(selected !== undefined ? { selected } : {}),
+      ...(checked !== undefined ? { checked } : {}),
+      ...(isPassword ? { isPassword: true } : {}),
+      children: [],
+    };
+    node.interactive = isInteractiveNode(node);
+
+    const parent = stack[stack.length - 1];
+    if (parent) {
+      parent.children.push(node);
+    } else {
+      roots.push(node);
+    }
+    if (!isSelfClosing) {
+      stack.push(node);
+    }
+  }
+
+  return finalizeTree(roots, opts);
+}
+
+function parseIosXmlToRawNodes(xml: string): RawParsedNode[] {
+  const roots: RawParsedNode[] = [];
+  const stack: Array<{ tag: string; node: RawParsedNode | null }> = [];
+  const tagRe = /<\s*(\/?)\s*([A-Za-z0-9_.:-]+)([^<>]*?)(\/?)\s*>/g;
+
+  let match: RegExpExecArray | null;
+  while ((match = tagRe.exec(xml)) !== null) {
+    const isClosing = match[1] === "/";
+    const tagName = match[2]!;
+    const attrPart = match[3] ?? "";
+    const isSelfClosing = match[4] === "/";
+
+    if (tagName.startsWith("?") || tagName.startsWith("!")) continue;
+    if (isClosing) {
+      for (let i = stack.length - 1; i >= 0; i -= 1) {
+        if (stack[i]!.tag === tagName) {
+          stack.splice(i, stack.length - i);
+          break;
+        }
+      }
+      continue;
+    }
+
+    if (tagName === "AppiumAUT") {
+      if (!isSelfClosing) stack.push({ tag: tagName, node: null });
+      continue;
+    }
+
+    const attrs = parseXmlAttributes(attrPart);
+    const rawType = attrs["type"] || tagName;
+    const role = normalizeIosRole(rawType);
+    const isPassword =
+      role === "secure_text_field" ||
+      rawType.toLowerCase().includes("securetextfield") ||
+      parseBoolAttr(attrs["isPassword"]) === true;
+
+    const x = Number(attrs["x"]);
+    const y = Number(attrs["y"]);
+    const width = Number(attrs["width"]);
+    const height = Number(attrs["height"]);
+    const bounds: MobileCuaRect | undefined =
+      Number.isFinite(x) &&
+      Number.isFinite(y) &&
+      Number.isFinite(width) &&
+      Number.isFinite(height) &&
+      width >= 0 &&
+      height >= 0
+        ? { x, y, width, height }
+        : undefined;
+
+    const accessibilityId = attrs["name"]?.trim() || attrs["accessibilityId"]?.trim() || undefined;
+    const label = attrs["label"]?.trim() || undefined;
+    const value = attrs["value"] !== undefined && attrs["value"].length > 0 ? attrs["value"] : undefined;
+    const text = value ?? label;
+    const contentDesc = label && value && label !== value ? label : undefined;
+    const enabled = parseBoolAttr(attrs["enabled"]);
+    const focused = parseBoolAttr(attrs["focused"]) ?? parseBoolAttr(attrs["hasKeyboardFocus"]);
+    const selected = parseBoolAttr(attrs["selected"]);
+    const editable =
+      role === "text_field" || role === "secure_text_field" || role === "search_field"
+        ? true
+        : undefined;
+    const clickable =
+      role === "button" || role === "link" || role === "cell" || role === "switch" || role === "checkbox"
+        ? true
+        : parseBoolAttr(attrs["accessible"]);
+    const scrollable = role === "scroll_view" ? true : undefined;
+
+    const node: RawParsedNode = {
+      role,
+      ...(accessibilityId ? { accessibilityId } : {}),
+      ...(text !== undefined ? { text } : {}),
+      ...(contentDesc !== undefined ? { contentDesc } : {}),
+      ...(bounds ? { bounds } : {}),
+      ...(clickable !== undefined ? { clickable } : {}),
+      ...(editable !== undefined ? { editable } : {}),
+      ...(scrollable !== undefined ? { scrollable } : {}),
+      ...(enabled !== undefined ? { enabled } : {}),
+      ...(focused !== undefined ? { focused } : {}),
+      ...(selected !== undefined ? { selected } : {}),
+      ...(isPassword ? { isPassword: true } : {}),
+      children: [],
+    };
+    node.interactive = isInteractiveNode(node);
+
+    let parentNode: RawParsedNode | null = null;
+    for (let i = stack.length - 1; i >= 0; i -= 1) {
+      if (stack[i]!.node) {
+        parentNode = stack[i]!.node;
+        break;
+      }
+    }
+    if (parentNode) {
+      parentNode.children.push(node);
+    } else {
+      roots.push(node);
+    }
+    if (!isSelfClosing) {
+      stack.push({ tag: tagName, node });
+    }
+  }
+  return roots;
+}
+
+function parseGenericJsonNode(raw: unknown): RawParsedNode | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const rec = raw as Record<string, unknown>;
+  const rawType =
+    (typeof rec.type === "string" && rec.type) ||
+    (typeof rec.role === "string" && rec.role) ||
+    (typeof rec.class === "string" && rec.class) ||
+    "view";
+  const role = rawType.startsWith("android.")
+    ? normalizeAndroidRole(rawType)
+    : normalizeIosRole(rawType);
+  const isPassword =
+    role === "secure_text_field" ||
+    rawType.toLowerCase().includes("securetextfield") ||
+    parseBoolAttr(rec.isPassword) === true ||
+    parseBoolAttr(rec.password) === true;
+
+  const rectObj =
+    (rec.bounds && typeof rec.bounds === "object"
+      ? (rec.bounds as Record<string, unknown>)
+      : rec.rect && typeof rec.rect === "object"
+        ? (rec.rect as Record<string, unknown>)
+        : rec.frame && typeof rec.frame === "object"
+          ? (rec.frame as Record<string, unknown>)
+          : null);
+  let bounds: MobileCuaRect | undefined;
+  if (rectObj) {
+    const x = Number(rectObj.x);
+    const y = Number(rectObj.y);
+    const width = Number(rectObj.width);
+    const height = Number(rectObj.height);
+    if (
+      Number.isFinite(x) &&
+      Number.isFinite(y) &&
+      Number.isFinite(width) &&
+      Number.isFinite(height) &&
+      width >= 0 &&
+      height >= 0
+    ) {
+      bounds = { x, y, width, height };
+    }
+  }
+
+  const accessibilityId =
+    (typeof rec.accessibilityId === "string" && rec.accessibilityId.trim()) ||
+    (typeof rec.AXUniqueId === "string" && rec.AXUniqueId.trim()) ||
+    (typeof rec.name === "string" && rec.name.trim()) ||
+    undefined;
+  const resourceId =
+    typeof rec.resourceId === "string" && rec.resourceId.trim() ? rec.resourceId.trim() : undefined;
+  const rawLabel =
+    (typeof rec.AXLabel === "string" && rec.AXLabel.trim()) ||
+    (typeof rec.label === "string" && rec.label.trim()) ||
+    undefined;
+  const rawVal =
+    typeof rec.text === "string" && rec.text.length > 0
+      ? rec.text
+      : typeof rec.value === "string" && rec.value.length > 0
+        ? rec.value
+        : typeof rec.AXValue === "string" && rec.AXValue.length > 0
+          ? rec.AXValue
+          : undefined;
+  const text = rawVal ?? rawLabel;
+  const contentDesc =
+    (typeof rec.contentDesc === "string" && rec.contentDesc.trim()) ||
+    (rawLabel && rawVal && rawLabel !== rawVal ? rawLabel : undefined);
+
+  const enabled = parseBoolAttr(rec.enabled);
+  const focused = parseBoolAttr(rec.focused);
+  const selected = parseBoolAttr(rec.selected);
+  const checked = parseBoolAttr(rec.checked);
+  const editable =
+    parseBoolAttr(rec.editable) ??
+    (role === "text_field" || role === "secure_text_field" || role === "search_field"
+      ? true
+      : undefined);
+  const clickable =
+    parseBoolAttr(rec.clickable) ??
+    (role === "button" || role === "link" || role === "cell" || role === "switch" || role === "checkbox"
+      ? true
+      : undefined);
+  const scrollable = parseBoolAttr(rec.scrollable) ?? (role === "scroll_view" ? true : undefined);
+
+  const children: RawParsedNode[] = [];
+  if (Array.isArray(rec.children)) {
+    for (const child of rec.children) {
+      const parsedChild = parseGenericJsonNode(child);
+      if (parsedChild) children.push(parsedChild);
+    }
+  }
+
+  const node: RawParsedNode = {
+    role,
+    ...(resourceId ? { resourceId } : {}),
+    ...(accessibilityId ? { accessibilityId } : {}),
+    ...(text !== undefined ? { text } : {}),
+    ...(contentDesc !== undefined ? { contentDesc } : {}),
+    ...(bounds ? { bounds } : {}),
+    ...(clickable !== undefined ? { clickable } : {}),
+    ...(editable !== undefined ? { editable } : {}),
+    ...(scrollable !== undefined ? { scrollable } : {}),
+    ...(enabled !== undefined ? { enabled } : {}),
+    ...(focused !== undefined ? { focused } : {}),
+    ...(selected !== undefined ? { selected } : {}),
+    ...(checked !== undefined ? { checked } : {}),
+    ...(isPassword ? { isPassword: true } : {}),
+    children,
+  };
+  node.interactive = parseBoolAttr(rec.interactive) ?? isInteractiveNode(node);
+  return node;
+}
+
+/**
+ * Pure-TS parser normalizing iOS WDA XML, WDA JSON, or `idb describe-all --json` trees
+ * into unified `MobileCuaElementNode[]` with `@mN` refs and unconditional password scrubbing.
+ */
+export function parseIosWdaOrIdbTree(
+  raw: string | unknown,
+  opts: MobileCuaParseOptions = {},
+): MobileCuaParsedTree {
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (trimmed.startsWith("<")) {
+      return finalizeTree(parseIosXmlToRawNodes(trimmed), opts);
+    }
+    try {
+      const parsed = JSON.parse(trimmed) as unknown;
+      return parseIosWdaOrIdbTree(parsed, opts);
+    } catch {
+      return { tree: [], redactedPasswordCount: 0, nodeCount: 0 };
+    }
+  }
+  const roots: RawParsedNode[] = [];
+  if (Array.isArray(raw)) {
+    for (const item of raw) {
+      const parsed = parseGenericJsonNode(item);
+      if (parsed) roots.push(parsed);
+    }
+  } else {
+    const parsed = parseGenericJsonNode(raw);
+    if (parsed) roots.push(parsed);
+  }
+  return finalizeTree(roots, opts);
+}
+
+/**
+ * Re-normalizes an already-structured JSON node array (e.g. from `android_hot_http` or mock backend),
+ * enforcing deterministic `@mN` refs and unconditional password scrubbing (`[REDACTED_PASSWORD]`).
+ */
+export function normalizeMobileElementNodes(
+  rawNodes: unknown,
+  opts: MobileCuaParseOptions = {},
+): MobileCuaParsedTree {
+  return parseIosWdaOrIdbTree(rawNodes, opts);
+}
+
+export function flattenMobileCuaTree(nodes: readonly MobileCuaElementNode[]): MobileCuaElementNode[] {
+  const out: MobileCuaElementNode[] = [];
+  const walk = (list: readonly MobileCuaElementNode[]) => {
+    for (const node of list) {
+      out.push(node);
+      if (node.children && node.children.length > 0) {
+        walk(node.children);
+      }
+    }
+  };
+  walk(nodes);
+  return out;
+}
+
+function stripChildren(node: MobileCuaElementNode): MobileCuaElementNode {
+  const { children: _children, ...rest } = node;
+  return rest;
+}
+
+/**
+ * Applies a post-redaction snapshot filter (`role`, `textContains`, `resourceId`, `accessibilityId`,
+ * `maxNodes`), returning a compact flat array of matching nodes.
+ */
+export function applyMobileCuaSnapshotFilter(
+  tree: readonly MobileCuaElementNode[],
+  filter: MobileCuaSnapshotFilter,
+): MobileCuaElementNode[] {
+  const flat = flattenMobileCuaTree(tree);
+  const roleNeedle = filter.role?.trim().toLowerCase();
+  const textNeedle = filter.textContains?.trim().toLowerCase();
+  const resourceNeedle = filter.resourceId?.trim().toLowerCase();
+  const a11yNeedle = filter.accessibilityId?.trim().toLowerCase();
+
+  const matched: MobileCuaElementNode[] = [];
+  for (const node of flat) {
+    if (roleNeedle && node.role.toLowerCase() !== roleNeedle) continue;
+    if (resourceNeedle && !(node.resourceId ?? "").toLowerCase().includes(resourceNeedle)) continue;
+    if (a11yNeedle && !(node.accessibilityId ?? "").toLowerCase().includes(a11yNeedle)) continue;
+    if (textNeedle) {
+      const hay = `${node.text ?? ""} ${node.contentDesc ?? ""}`.toLowerCase();
+      if (!hay.includes(textNeedle)) continue;
+    }
+    matched.push(stripChildren(node));
+    if (filter.maxNodes !== undefined && matched.length >= filter.maxNodes) {
+      break;
+    }
+  }
+  return matched;
+}
+
+/**
+ * Computes incremental `MobileCuaTreeDiff` between a previous snapshot tree and the current tree.
+ */
+export function computeMobileCuaTreeDiff(
+  baseSnapshotId: string,
+  previousTree: readonly MobileCuaElementNode[],
+  currentTree: readonly MobileCuaElementNode[],
+): MobileCuaTreeDiff {
+  const prevMap = new Map<string, MobileCuaElementNode>();
+  for (const node of flattenMobileCuaTree(previousTree)) {
+    prevMap.set(node.ref, stripChildren(node));
+  }
+  const currMap = new Map<string, MobileCuaElementNode>();
+  for (const node of flattenMobileCuaTree(currentTree)) {
+    currMap.set(node.ref, stripChildren(node));
+  }
+
+  const added: MobileCuaElementNode[] = [];
+  const removedRefs: string[] = [];
+  const changed: MobileCuaTreeDiffChange[] = [];
+
+  const comparedKeys: Array<keyof MobileCuaElementNode> = [
+    "role",
+    "resourceId",
+    "accessibilityId",
+    "text",
+    "contentDesc",
+    "bounds",
+    "enabled",
+    "focused",
+    "selected",
+    "checked",
+    "isPassword",
+  ];
+
+  for (const [ref, curr] of currMap.entries()) {
+    const prev = prevMap.get(ref);
+    if (!prev) {
+      added.push(curr);
+      continue;
+    }
+    const diffFields: Record<string, unknown> = {};
+    for (const key of comparedKeys) {
+      if (JSON.stringify(prev[key]) !== JSON.stringify(curr[key])) {
+        diffFields[key] = curr[key] ?? null;
+      }
+    }
+    if (Object.keys(diffFields).length > 0) {
+      changed.push({ ref, fields: diffFields });
+    }
+  }
+
+  for (const ref of prevMap.keys()) {
+    if (!currMap.has(ref)) {
+      removedRefs.push(ref);
+    }
+  }
+
+  return { baseSnapshotId, added, removedRefs, changed };
+}
+
+/**
+ * Semantic element matcher used by Code-Mode `dev.find`, `dev.exists`, `dev.waitFor`, and `dev.tapMatch`.
+ */
+export function findMobileCuaElements(
+  tree: readonly MobileCuaElementNode[],
+  query: MobileCuaElementQuery,
+): MobileCuaElementNode[] {
+  const flat = flattenMobileCuaTree(tree);
+  const roleNeedle = query.role?.trim().toLowerCase();
+  const textExact = query.text?.trim().toLowerCase();
+  const textContains = query.textContains?.trim().toLowerCase();
+  const resourceIdNeedle = query.resourceId?.trim().toLowerCase();
+  const accessibilityIdNeedle = query.accessibilityId?.trim().toLowerCase();
+  const contentDescContains = query.contentDescContains?.trim().toLowerCase();
+  const limit = query.limit !== undefined ? Math.max(1, Math.min(200, Math.trunc(query.limit))) : 25;
+
+  const out: MobileCuaElementNode[] = [];
+  for (const node of flat) {
+    if (roleNeedle && node.role.toLowerCase() !== roleNeedle) continue;
+    if (textExact !== undefined) {
+      const t = (node.text ?? "").trim().toLowerCase();
+      const cd = (node.contentDesc ?? "").trim().toLowerCase();
+      if (t !== textExact && cd !== textExact) continue;
+    }
+    if (textContains) {
+      const hay = `${node.text ?? ""} ${node.contentDesc ?? ""}`.toLowerCase();
+      if (!hay.includes(textContains)) continue;
+    }
+    if (resourceIdNeedle && !(node.resourceId ?? "").toLowerCase().includes(resourceIdNeedle)) {
+      continue;
+    }
+    if (
+      accessibilityIdNeedle &&
+      !(node.accessibilityId ?? "").toLowerCase().includes(accessibilityIdNeedle)
+    ) {
+      continue;
+    }
+    if (
+      contentDescContains &&
+      !(node.contentDesc ?? "").toLowerCase().includes(contentDescContains)
+    ) {
+      continue;
+    }
+    out.push(stripChildren(node));
+    if (out.length >= limit) break;
+  }
+  return out;
+}

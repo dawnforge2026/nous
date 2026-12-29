@@ -7,6 +7,7 @@ import {
   resolveAgentBrowserBinary,
   resolveBundledToolBinDirs,
   type DesktopCuaPolicyInput,
+  type MobileCuaPolicyInput,
 } from "@nous/node-runtimes";
 import type { AcpServerLaunchConfig } from "@nous/provider-acp";
 import { createHubLifecycleLauncher } from "./lifecycle.js";
@@ -27,6 +28,7 @@ export interface StartHubRuntimeOptions {
   publicBaseUrl?: string;
   defaultUseSandbox?: boolean;
   allowInsecureDesktopCuaTransport?: boolean;
+  allowInsecureMobileCuaTransport?: boolean;
   dbPath?: string;
   webDistDir?: string;
   apiToken?: string;
@@ -69,6 +71,21 @@ export async function startHubRuntime(opts: StartHubRuntimeOptions = {}) {
     );
   }
 
+  const envAllowInsecureMobileCua = parseOptionalBooleanEnv(
+    process.env.NOUS_ALLOW_INSECURE_MOBILE_CUA_TRANSPORT,
+  );
+  const allowInsecureMobileCuaTransport =
+    opts.allowInsecureMobileCuaTransport ??
+    envAllowInsecureMobileCua ??
+    profileCfg?.hub.allowInsecureMobileCuaTransport ??
+    false;
+
+  if (allowInsecureMobileCuaTransport) {
+    console.warn(
+      "[nous hub] WARNING: allowInsecureMobileCuaTransport is enabled; Mobile CUA (mobile.*) RPCs are allowed over non-loopback cleartext ws:// links. Use only on a trusted private LAN or terminate TLS via wss://.",
+    );
+  }
+
   const hub = new HubServer({
     host: opts.host ?? profileCfg?.hub.host ?? "127.0.0.1",
     port: opts.port ?? profileCfg?.hub.port ?? 8787,
@@ -76,6 +93,7 @@ export async function startHubRuntime(opts: StartHubRuntimeOptions = {}) {
     defaultUseSandbox:
       opts.defaultUseSandbox ?? (envSandbox !== undefined ? undefined : profileCfg?.hub.defaultUseSandbox),
     allowInsecureDesktopCuaTransport,
+    allowInsecureMobileCuaTransport,
     dbPath: resolve(opts.dbPath ?? profileCfg?.paths.dbPath ?? join(homedir(), ".nous", "hub.sqlite")),
     artifactDir: profileCfg?.paths.artifactDir,
     knowledgeDir: profileCfg?.paths.knowledgeDir,
@@ -142,6 +160,7 @@ export interface StartNodeRuntimeOptions {
   agentBrowserBinary?: string;
   desktopCuaPolicy?: DesktopCuaPolicyInput;
   desktopCuaHelperPath?: string | null;
+  mobileCuaPolicy?: MobileCuaPolicyInput;
   profileRootDir?: string;
 }
 
@@ -184,6 +203,7 @@ export async function startNodeRuntime(opts: StartNodeRuntimeOptions = {}) {
     providers,
     desktopCuaPolicy: opts.desktopCuaPolicy ?? profileCfg?.node.desktopCua,
     desktopCuaHelperPath: opts.desktopCuaHelperPath,
+    mobileCuaPolicy: opts.mobileCuaPolicy ?? profileCfg?.node.mobileCua,
     profileRootDir: opts.profileRootDir ?? profileCfg?.paths.rootDir,
     browserBridge: new BrowserBridge({
       ...(opts.agentBrowserBinary !== undefined ? { binaryPath: opts.agentBrowserBinary } : {}),
@@ -210,6 +230,7 @@ export interface StartAllInOneRuntimeOptions extends StartHubRuntimeOptions {
   agentBrowserBinary?: string;
   desktopCuaPolicy?: DesktopCuaPolicyInput;
   desktopCuaHelperPath?: string | null;
+  mobileCuaPolicy?: MobileCuaPolicyInput;
   profileRootDir?: string;
 }
 
@@ -229,6 +250,7 @@ export async function startAllInOneRuntime(opts: StartAllInOneRuntimeOptions = {
       agentBrowserBinary: opts.agentBrowserBinary,
       desktopCuaPolicy: opts.desktopCuaPolicy,
       desktopCuaHelperPath: opts.desktopCuaHelperPath,
+      mobileCuaPolicy: opts.mobileCuaPolicy,
       profileRootDir: opts.profileRootDir,
     });
     return {

@@ -200,6 +200,15 @@ const EXPLICIT_READ_ONLY_TOOL_NAMES = new Set<string>([
   "computer.preflight",
   "computer.snapshot",
   "computer.screenshot",
+  "nous_mobile_capabilities",
+  "nous_mobile_devices",
+  "nous_mobile_snapshot",
+  "nous_mobile_screenshot",
+  "mobile.capabilities",
+  "mobile.devices",
+  "mobile.preflight",
+  "mobile.snapshot",
+  "mobile.screenshot",
 ]);
 
 const MUTATING_VERB_RE =

@@ -744,6 +744,7 @@ describe("v0.8.0 Wave 1: One-shot wakeups, Decision Cards (nous_ask_decision) & 
       freshList.json.result as { tools: Array<{ name: string }> }
     ).tools.map((t) => t.name);
     expect(freshNames.filter((n) => n.startsWith("nous_computer_"))).toHaveLength(14);
+    expect(freshNames.filter((n) => n.startsWith("nous_mobile_"))).toHaveLength(6);
     expect(freshNames).toContain("nous_browser_open");
     expect(freshNames).toContain("nous_ask_decision");
     expect(freshNames).toContain("nous_schedule_wakeup");

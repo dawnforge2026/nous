@@ -928,6 +928,7 @@ export async function resolveOnlineNodeId(
   preferredCapability?: (capabilities?: {
     agentBrowser?: boolean;
     desktopCua?: { available?: boolean };
+    mobileCua?: { available?: boolean };
   }) => boolean,
 ): Promise<string> {
   if (explicitNodeId?.trim()) return explicitNodeId.trim();
@@ -939,6 +940,7 @@ export async function resolveOnlineNodeId(
       capabilities?: {
         agentBrowser?: boolean;
         desktopCua?: { available?: boolean };
+        mobileCua?: { available?: boolean };
       };
     }>;
   };

@@ -1,0 +1,604 @@
+import { mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import WebSocket from "ws";
+import { afterEach, describe, expect, it } from "vitest";
+import { generateEd25519KeyPair, signChallenge } from "./auth.js";
+import { HubServer } from "./hub-server.js";
+import {
+  MOBILE_CUA_ERROR_HTTP_STATUS,
+  MobileCuaPreflightCache,
+  sanitizeMobileCuaToolInput,
+} from "./mobile-cua-helpers.js";
+import {
+  MOBILE_CUA_JSONRPC_ERROR_CODES,
+  MobileCuaErrorCodeSchema,
+  type MobileCuaDeviceInfo,
+} from "@nous/protocol";
+
+const PNG_1X1_BASE64 =
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+
+describe("Mobile CUA PR-1 Hub MCP, Preflight Cache, Transport Guard & REST Routes", () => {
+  const hubs: HubServer[] = [];
+  const sockets: WebSocket[] = [];
+  const dirs: string[] = [];
+
+  afterEach(async () => {
+    for (const ws of sockets.splice(0)) {
+      ws.close();
+    }
+    for (const hub of hubs.splice(0)) {
+      await hub.stop().catch(() => undefined);
+    }
+    for (const dir of dirs.splice(0)) {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  async function startHub(extra: Partial<ConstructorParameters<typeof HubServer>[0]> = {}) {
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), "nous-hub-mobile-cua-")));
+    dirs.push(dir);
+    const hub = new HubServer({
+      dbPath: join(dir, "hub.sqlite"),
+      artifactDir: join(dir, "artifacts"),
+      knowledgeDir: join(dir, "knowledge"),
+      port: 0,
+      outboxPollMs: 50,
+      ...extra,
+    });
+    hubs.push(hub);
+    const info = await hub.start();
+    return { hub, dir, ...info };
+  }
+
+  async function connectMockMobileNode(opts: {
+    wsUrl: string;
+    nodeId: string;
+    headers?: Record<string, string>;
+    onRpc: (method: string, params: Record<string, unknown>) => { result?: unknown; error?: { code: number; message: string; data?: Record<string, unknown> } };
+  }) {
+    const keys = generateEd25519KeyPair();
+    const ws = new WebSocket(opts.wsUrl, {
+      ...(opts.headers ? { headers: opts.headers } : {}),
+    });
+    sockets.push(ws);
+
+    await new Promise<void>((resolveReady, rejectReady) => {
+      ws.on("error", rejectReady);
+      ws.on("message", (raw) => {
+        const msg = JSON.parse(raw.toString("utf8")) as Record<string, unknown>;
+        if (msg.method === "node.challenge") {
+          const nonce = (msg.params as { nonce: string }).nonce;
+          const sig = signChallenge(nonce, opts.nodeId, keys.privateKeyPem);
+          ws.send(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: "reg-1",
+              method: "node.register",
+              params: {
+                nodeId: opts.nodeId,
+                name: opts.nodeId,
+                platform: "linux",
+                arch: "x64",
+                publicKey: keys.publicKeyPem,
+                challengeSignature: sig,
+                capabilities: {
+                  mobileCua: {
+                    available: true,
+                    androidAvailable: true,
+                    iosAvailable: false,
+                    adbWireAvailable: true,
+                    simctlAvailable: false,
+                    devicectlAvailable: false,
+                    idbAvailable: false,
+                  },
+                },
+                allowedRoots: [],
+              },
+            }),
+          );
+          return;
+        }
+        if (msg.id === "reg-1") {
+          resolveReady();
+          return;
+        }
+        if (typeof msg.id === "string" && typeof msg.method === "string") {
+          const res = opts.onRpc(msg.method, (msg.params ?? {}) as Record<string, unknown>);
+          if (res.error) {
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id: msg.id, error: res.error }));
+          } else {
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: res.result }));
+          }
+        }
+      });
+    });
+
+    return ws;
+  }
+
+  async function callMcp(hub: HubServer, baseUrl: string, sessionId: string, name: string, args: Record<string, unknown>) {
+    const token = hub.tools.signSessionToken(sessionId);
+    const res = await fetch(`${baseUrl}/mcp/v1/sessions/${encodeURIComponent(sessionId)}`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: { name, arguments: args },
+      }),
+    });
+    const json = (await res.json()) as {
+      result?: { isError?: boolean; content?: Array<{ text?: string }> };
+      error?: { message?: string };
+    };
+    const text = json.result?.content?.[0]?.text ?? json.error?.message ?? "";
+    return { status: res.status, isError: Boolean(json.result?.isError || json.error), text };
+  }
+
+  it("covers exhaustive HTTP status mapping, input scrubbing, and fail-closed MobileCuaPreflightCache", () => {
+    expect(Object.keys(MOBILE_CUA_ERROR_HTTP_STATUS).sort()).toEqual(
+      [...MobileCuaErrorCodeSchema.options].sort(),
+    );
+
+    // Input scrubbing redacts `text` in nous_mobile_act and `script` in nous_mobile_script
+    expect(
+      sanitizeMobileCuaToolInput("nous_mobile_act", {
+        deviceId: "emulator-5554",
+        action: "type_text",
+        text: "secret-otp-1234",
+      }),
+    ).toEqual({
+      deviceId: "emulator-5554",
+      action: "type_text",
+      text: "[redacted text, 15 chars]",
+    });
+    expect(
+      sanitizeMobileCuaToolInput("mcp__nous-hub__nous_mobile_script", {
+        deviceId: "emulator-5554",
+        script: "await dev.typeText({ text: 'secret' });",
+      }),
+    ).toEqual({
+      deviceId: "emulator-5554",
+      script: "[redacted script, 39 chars]",
+    });
+    expect(sanitizeMobileCuaToolInput("nous_knowledge_search", { text: "keep" })).toEqual({
+      text: "keep",
+    });
+
+    // MobileCuaPreflightCache: ONLY caches non-sensitive allow_l1; never caches L2, deny, or sensitive
+    const cache = new MobileCuaPreflightCache({ ttlMs: 5_000 });
+    const allowRes = {
+      allowed: true,
+      policyDecision: "allow_l1" as const,
+      denyAllowSession: false,
+      sensitiveCategory: "none" as const,
+    };
+    expect(cache.set("n1", 1, "emu-1", "write", allowRes, 1000)).toBe(true);
+    expect(cache.get("n1", 1, "emu-1", "write", 2000)).toEqual(allowRes);
+    // Connection gen change auto-invalidates
+    expect(cache.get("n1", 2, "emu-1", "write", 2000)).toBeUndefined();
+
+    // L2, deny, and sensitive are NEVER cached
+    expect(
+      cache.set(
+        "n1",
+        1,
+        "emu-2",
+        "write",
+        { allowed: true, policyDecision: "require_l2", denyAllowSession: true, sensitiveCategory: "none" },
+        1000,
+      ),
+    ).toBe(false);
+    expect(
+      cache.set(
+        "n1",
+        1,
+        "emu-3",
+        "write",
+        { allowed: false, policyDecision: "deny", reason: "APP_DENYLISTED", denyAllowSession: true },
+        1000,
+      ),
+    ).toBe(false);
+    expect(
+      cache.set(
+        "n1",
+        1,
+        "real-1",
+        "write",
+        { allowed: true, policyDecision: "allow_l1", denyAllowSession: false, sensitiveCategory: "banking" },
+        1000,
+      ),
+    ).toBe(false);
+  });
+
+  it("enforces 6 MCP tools, L0 hard-block (0 preflight RPC), MOBILE_CUA_DISABLED, REAL_DEVICE_NOT_ALLOWED, APP_DENYLISTED, L2 redaction, 15m ArtifactRef, preflight cache & REST/CORS", async () => {
+    const { hub, baseUrl, wsNodeUrl, dir } = await startHub();
+
+    const mobileSpecs = hub.tools.listTools().filter((t) => t.name.startsWith("nous_mobile_"));
+    expect(mobileSpecs.map((t) => t.name).sort()).toEqual([
+      "nous_mobile_act",
+      "nous_mobile_capabilities",
+      "nous_mobile_devices",
+      "nous_mobile_screenshot",
+      "nous_mobile_script",
+      "nous_mobile_snapshot",
+    ]);
+    for (const spec of mobileSpecs) {
+      expect(spec.group).toBe("mobile");
+      expect(spec.level).toBe("L1");
+    }
+
+    let preflightCalls = 0;
+    let mode: "disabled" | "allow_l1" | "require_l2" | "real_blocked" | "app_denied" = "disabled";
+
+    const sampleDevice: MobileCuaDeviceInfo = {
+      deviceId: "emulator-5554",
+      name: "Pixel 8",
+      platform: "android",
+      kind: "emulator",
+      state: "online",
+      foregroundApp: "com.example.demo",
+      driver: "adb_wire",
+    };
+
+    await connectMockMobileNode({
+      wsUrl: wsNodeUrl,
+      nodeId: "node-mob-1",
+      onRpc: (method, params) => {
+        if (method === "mobile.capabilities") {
+          return {
+            result: {
+              available: mode !== "disabled",
+              androidAvailable: mode !== "disabled",
+              iosAvailable: false,
+              adbWireAvailable: mode !== "disabled",
+              simctlAvailable: false,
+              devicectlAvailable: false,
+              idbAvailable: false,
+              ...(mode === "disabled" ? { unavailableReason: "MOBILE_CUA_DISABLED" } : {}),
+            },
+          };
+        }
+        if (method === "mobile.devices") {
+          if (mode === "disabled") {
+            return {
+              error: {
+                code: MOBILE_CUA_JSONRPC_ERROR_CODES.MOBILE_CUA_DISABLED,
+                message: "[MOBILE_CUA_DISABLED] Mobile CUA disabled",
+                data: { errorCode: "MOBILE_CUA_DISABLED" },
+              },
+            };
+          }
+          return { result: { devices: [sampleDevice] } };
+        }
+        if (method === "mobile.preflight") {
+          preflightCalls += 1;
+          if (mode === "disabled") {
+            return {
+              result: {
+                allowed: false,
+                reason: "MOBILE_CUA_DISABLED",
+                policyDecision: "deny",
+                denyAllowSession: true,
+              },
+            };
+          }
+          if (mode === "real_blocked") {
+            return {
+              result: {
+                allowed: false,
+                reason: "REAL_DEVICE_NOT_ALLOWED",
+                policyDecision: "deny",
+                denyAllowSession: true,
+              },
+            };
+          }
+          if (mode === "app_denied") {
+            return {
+              result: {
+                allowed: false,
+                reason: "APP_DENYLISTED",
+                policyDecision: "deny",
+                denyAllowSession: true,
+              },
+            };
+          }
+          if (mode === "require_l2") {
+            return {
+              result: {
+                allowed: true,
+                policyDecision: "require_l2",
+                denyAllowSession: true,
+                device: sampleDevice,
+                foregroundApp: "com.example.demo",
+                sensitiveCategory: "none",
+              },
+            };
+          }
+          return {
+            result: {
+              allowed: true,
+              policyDecision: "allow_l1",
+              denyAllowSession: false,
+              device: sampleDevice,
+              foregroundApp: "com.example.demo",
+              sensitiveCategory: "none",
+            },
+          };
+        }
+        if (method === "mobile.snapshot") {
+          return {
+            result: {
+              snapshotId: "msnap_hub1",
+              deviceId: String(params.deviceId),
+              platform: "android",
+              foregroundApp: "com.example.demo",
+              driverUsed: "adb_wire",
+              tree: [{ ref: "@m1", role: "button", text: "OK", interactive: true }],
+              redactedPasswordCount: 0,
+              nodeCount: 1,
+            },
+          };
+        }
+        if (method === "mobile.screenshot") {
+          return {
+            result: {
+              screenshotId: "mshot_hub1",
+              deviceId: String(params.deviceId),
+              platform: "android",
+              foregroundApp: "com.example.demo",
+              mimeType: "image/png",
+              base64: PNG_1X1_BASE64,
+              byteSize: Buffer.from(PNG_1X1_BASE64, "base64").byteLength,
+              imageSizePx: { width: 1, height: 1 },
+              driverUsed: "adb_wire",
+            },
+          };
+        }
+        if (method === "mobile.action") {
+          return {
+            result: {
+              ok: true,
+              action: String(params.action),
+              deviceId: String(params.deviceId),
+              platform: "android",
+              driverUsed: "adb_wire",
+              ...(params.finalObserve === "screenshot"
+                ? {
+                    finalScreenshot: {
+                      screenshotId: "mshot_act1",
+                      deviceId: String(params.deviceId),
+                      platform: "android",
+                      mimeType: "image/png",
+                      base64: PNG_1X1_BASE64,
+                      byteSize: Buffer.from(PNG_1X1_BASE64, "base64").byteLength,
+                      driverUsed: "adb_wire",
+                    },
+                  }
+                : {}),
+            },
+          };
+        }
+        if (method === "mobile.script") {
+          return {
+            result: {
+              ok: true,
+              deviceId: String(params.deviceId),
+              platform: "android",
+              kind: "emulator",
+              result: { steps: 3 },
+              logs: ["done"],
+              stateSummary: {
+                deviceId: String(params.deviceId),
+                platform: "android",
+                kind: "emulator",
+                driverUsed: "adb_wire",
+                opsExecuted: 3,
+                driverCalls: 3,
+                durationMs: 12,
+              },
+              finalScreenshot: {
+                screenshotId: "mshot_scr1",
+                deviceId: String(params.deviceId),
+                platform: "android",
+                mimeType: "image/png",
+                base64: PNG_1X1_BASE64,
+                byteSize: Buffer.from(PNG_1X1_BASE64, "base64").byteLength,
+                driverUsed: "adb_wire",
+              },
+            },
+          };
+        }
+        return { result: {} };
+      },
+    });
+
+    const botL1 = hub.orchestrator.createBot({
+      name: "mobile-l1",
+      defaultNodeId: "node-mob-1",
+      defaultProvider: "mock-acp",
+      defaultModel: "mock-m1",
+      homeDir: dir,
+      permissionPolicy: "L1",
+    });
+    const botL0 = hub.orchestrator.createBot({
+      name: "mobile-l0",
+      defaultNodeId: "node-mob-1",
+      defaultProvider: "mock-acp",
+      defaultModel: "mock-m1",
+      homeDir: dir,
+      permissionPolicy: "L0",
+    });
+    const sessL1 = hub.orchestrator.createSession({ botId: botL1.id });
+    const sessL0 = hub.orchestrator.createSession({ botId: botL0.id });
+
+    // 1. L0 hard-blocked with ZERO preflight RPC
+    const l0Res = await callMcp(hub, baseUrl, sessL0.id, "nous_mobile_snapshot", {
+      deviceId: "emulator-5554",
+    });
+    expect(l0Res.isError).toBe(true);
+    expect(preflightCalls).toBe(0);
+
+    // 2. MOBILE_CUA_DISABLED default
+    const disabledRes = await callMcp(hub, baseUrl, sessL1.id, "nous_mobile_snapshot", {
+      deviceId: "emulator-5554",
+    });
+    expect(disabledRes.isError).toBe(true);
+    expect(disabledRes.text).toContain("MOBILE_CUA_DISABLED");
+
+    // 3. allowRealDevices: false -> REAL_DEVICE_NOT_ALLOWED
+    mode = "real_blocked";
+    const realBlocked = await callMcp(hub, baseUrl, sessL1.id, "nous_mobile_snapshot", {
+      deviceId: "real-phone-1",
+    });
+    expect(realBlocked.isError).toBe(true);
+    expect(realBlocked.text).toContain("REAL_DEVICE_NOT_ALLOWED");
+
+    // 4. APP_DENYLISTED hard-deny
+    mode = "app_denied";
+    const appDenied = await callMcp(hub, baseUrl, sessL1.id, "nous_mobile_act", {
+      deviceId: "emulator-5554",
+      action: "back",
+    });
+    expect(appDenied.isError).toBe(true);
+    expect(appDenied.text).toContain("APP_DENYLISTED");
+
+    // 5. allow_l1 preflight cache hits on repeated writes + screenshot returns 15m TTL ArtifactRef with ZERO base64
+    mode = "allow_l1";
+    preflightCalls = 0;
+    const shotRes = await callMcp(hub, baseUrl, sessL1.id, "nous_mobile_screenshot", {
+      deviceId: "emulator-5554",
+    });
+    expect(shotRes.isError).toBe(false);
+    expect(shotRes.text).not.toContain(PNG_1X1_BASE64);
+    const shotParsed = JSON.parse(shotRes.text) as { artifactId: string; downloadUrl: string; expiresAt: number };
+    expect(shotParsed.artifactId).toBeTruthy();
+    expect(shotParsed.downloadUrl).toContain("/api/v1/artifacts/");
+    expect(shotParsed.expiresAt).toBeGreaterThan(Date.now() + 60_000);
+
+    // Two consecutive writes -> only 1 mobile.preflight RPC (second is cache hit!)
+    preflightCalls = 0;
+    const act1 = await callMcp(hub, baseUrl, sessL1.id, "nous_mobile_act", {
+      deviceId: "emulator-5554",
+      action: "back",
+    });
+    const act2 = await callMcp(hub, baseUrl, sessL1.id, "nous_mobile_script", {
+      deviceId: "emulator-5554",
+      script: "await dev.back();",
+      finalObserve: "screenshot",
+    });
+    expect(act1.isError).toBe(false);
+    expect(act2.isError).toBe(false);
+    expect(act2.text).not.toContain(PNG_1X1_BASE64);
+    expect(preflightCalls).toBe(1);
+
+    // 6. Per-device L2 approval redacts raw text in approval summary!
+    mode = "require_l2";
+    hub.mobileCuaPreflightCache.clear();
+    const secretTyped = "TopSecretPin_778899";
+    const pendingAct = callMcp(hub, baseUrl, sessL1.id, "nous_mobile_act", {
+      deviceId: "emulator-5554",
+      action: "type_text",
+      text: secretTyped,
+    });
+    // Wait briefly for pending approval to be recorded
+    await new Promise((r) => setTimeout(r, 80));
+    const pendingApprovals = hub.orchestrator.listPendingApprovals(10);
+    expect(pendingApprovals).toHaveLength(1);
+    expect(pendingApprovals[0]!.summary).not.toContain(secretTyped);
+    expect(pendingApprovals[0]!.summary).toContain("[redacted text, 19 chars]");
+    expect(JSON.stringify(pendingApprovals[0]!.rawInput)).not.toContain(secretTyped);
+    hub.orchestrator.resolveApproval({
+      approvalId: pendingApprovals[0]!.approvalId,
+      sessionId: sessL1.id,
+      decision: "allow_once",
+      resolvedBy: "owner",
+    });
+    const approvedAct = await pendingAct;
+    expect(approvedAct.isError).toBe(false);
+
+    // 7. REST endpoints + CORS headers for nous-app://localhost and http://tauri.localhost
+    mode = "allow_l1";
+    for (const origin of ["nous-app://localhost", "http://tauri.localhost"]) {
+      const capRes = await fetch(`${baseUrl}/api/v1/nodes/node-mob-1/mobile/capabilities`, {
+        headers: {
+          authorization: `Bearer ${hub.apiToken}`,
+          origin,
+        },
+      });
+      expect(capRes.status).toBe(200);
+      expect(capRes.headers.get("access-control-allow-origin")).toBe(origin);
+    }
+
+    const devRes = await fetch(`${baseUrl}/api/v1/nodes/node-mob-1/mobile/devices`, {
+      headers: { authorization: `Bearer ${hub.apiToken}` },
+    });
+    expect(devRes.status).toBe(200);
+    expect(((await devRes.json()) as { devices: unknown[] }).devices).toHaveLength(1);
+
+    const restShot = await fetch(`${baseUrl}/api/v1/nodes/node-mob-1/mobile/screenshot`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${hub.apiToken}`,
+      },
+      body: JSON.stringify({ deviceId: "emulator-5554" }),
+    });
+    expect(restShot.status).toBe(200);
+    const restShotText = await restShot.text();
+    expect(restShotText).not.toContain(PNG_1X1_BASE64);
+    expect(JSON.parse(restShotText).artifactId).toBeTruthy();
+  });
+
+  it("blocks non-loopback cleartext ws:// mobile.* RPCs with INSECURE_TRANSPORT_BLOCKED while allowing mobile.capabilities", async () => {
+    const { hub, baseUrl, wsNodeUrl } = await startHub({
+      allowInsecureMobileCuaTransport: false,
+    });
+
+    await connectMockMobileNode({
+      wsUrl: wsNodeUrl,
+      nodeId: "node-remote-cleartext",
+      headers: {
+        "x-forwarded-for": "203.0.113.55",
+        "x-forwarded-proto": "http",
+      },
+      onRpc: (method) => {
+        if (method === "mobile.capabilities") {
+          return {
+            result: {
+              available: true,
+              androidAvailable: true,
+              iosAvailable: false,
+              adbWireAvailable: true,
+              simctlAvailable: false,
+              devicectlAvailable: false,
+              idbAvailable: false,
+            },
+          };
+        }
+        return { result: { devices: [] } };
+      },
+    });
+
+    // Diagnostics mobile.capabilities remains allowed
+    const capRes = await fetch(
+      `${baseUrl}/api/v1/nodes/node-remote-cleartext/mobile/capabilities`,
+      { headers: { authorization: `Bearer ${hub.apiToken}` } },
+    );
+    expect(capRes.status).toBe(200);
+
+    // Operational mobile.devices is hard-blocked with 403 INSECURE_TRANSPORT_BLOCKED
+    const devRes = await fetch(`${baseUrl}/api/v1/nodes/node-remote-cleartext/mobile/devices`, {
+      headers: { authorization: `Bearer ${hub.apiToken}` },
+    });
+    expect(devRes.status).toBe(403);
+    const devBody = (await devRes.json()) as { error: string };
+    expect(devBody.error).toBe("INSECURE_TRANSPORT_BLOCKED");
+  });
+});

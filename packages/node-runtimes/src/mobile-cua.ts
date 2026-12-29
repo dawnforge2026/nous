@@ -1,0 +1,2222 @@
+import { randomUUID } from "node:crypto";
+import {
+  MobileCuaActionParamsSchema,
+  MobileCuaActionResultSchema,
+  MobileCuaCapabilitiesParamsSchema,
+  MobileCuaCapabilitiesSchema,
+  MobileCuaDevicesParamsSchema,
+  MobileCuaDevicesResultSchema,
+  MobileCuaPolicySchema,
+  MobileCuaPreflightParamsSchema,
+  MobileCuaPreflightResultSchema,
+  MobileCuaScreenshotParamsSchema,
+  MobileCuaScreenshotResultSchema,
+  MobileCuaScriptParamsSchema,
+  MobileCuaScriptResultSchema,
+  MobileCuaSnapshotParamsSchema,
+  MobileCuaSnapshotResultSchema,
+  normalizeMobileCuaAppId,
+  normalizeMobileCuaDeviceId,
+  type MobileCuaActionParams,
+  type MobileCuaActionResult,
+  type MobileCuaAppRule,
+  type MobileCuaCapabilities,
+  type MobileCuaCapabilitiesParams,
+  type MobileCuaDeviceInfo,
+  type MobileCuaDeviceRule,
+  type MobileCuaDevicesParams,
+  type MobileCuaDevicesResult,
+  type MobileCuaDriverKind,
+  type MobileCuaElementNode,
+  type MobileCuaErrorCode,
+  type MobileCuaImageSize,
+  type MobileCuaOperation,
+  type MobileCuaPoint,
+  type MobileCuaPolicy,
+  type MobileCuaPolicyDecision,
+  type MobileCuaPreflightParams,
+  type MobileCuaPreflightResult,
+  type MobileCuaScreenSize,
+  type MobileCuaScreenshotParams,
+  type MobileCuaScreenshotResult,
+  type MobileCuaScriptParams,
+  type MobileCuaScriptResult,
+  type MobileCuaSensitiveCategory,
+  type MobileCuaSnapshotParams,
+  type MobileCuaSnapshotResult,
+} from "@nous/protocol";
+import { redactBrowserText } from "./browser-bridge.js";
+import { sleepAbortable } from "./desktop-cua-script-runner.js";
+import { AdbWireClient } from "./mobile-adb-wire.js";
+import { MobileCuaError } from "./mobile-cua-error.js";
+import {
+  runSandboxedMobileCuaScript,
+  type MobileCuaScriptOpName,
+} from "./mobile-cua-script-runner.js";
+import {
+  applyMobileCuaSnapshotFilter,
+  computeMobileCuaTreeDiff,
+  findMobileCuaElements,
+  flattenMobileCuaTree,
+  normalizeMobileElementNodes,
+  parseAndroidUiAutomatorXml,
+  parseIosWdaOrIdbTree,
+  type MobileCuaElementQuery,
+  type MobileCuaParsedTree,
+} from "./mobile-cua-tree.js";
+import {
+  AndroidHotHttpClient,
+  assertLoopbackMobileDriverUrl,
+  assertSafeMobileOpenUrl,
+  IosCliAdapter,
+  WdaHttpClient,
+} from "./mobile-hot-driver.js";
+
+export const MOBILE_CUA_MAX_SCREENSHOT_BYTES = 4 * 1024 * 1024;
+const MAX_STORED_SNAPSHOTS_PER_DEVICE = 16;
+const MAX_STORED_SCREENSHOTS_PER_DEVICE = 8;
+
+/**
+ * Immutable local hard-denylist of mobile password managers, keychains, and 2FA authenticators.
+ * Cannot be overridden by Hub RPCs or `policy.allowlistApps` (AGENTS.md §4.5).
+ */
+export const MOBILE_CUA_HARD_DENYLIST_APP_IDS = Object.freeze([
+  // Password managers (Android & iOS)
+  "com.onepassword.android",
+  "com.agilebits.onepassword",
+  "com.1password.1password",
+  "com.1password.iphone",
+  "com.x8bit.bitwarden",
+  "com.8bit.bitwarden",
+  "com.kunzisoft.keepass.free",
+  "com.kunzisoft.keepass.libre",
+  "keepass2android.keepass2android",
+  "com.keepassium.ios",
+  "com.dashlane",
+  "com.dashlane.dashlanephonefinal",
+  "com.lastpass.lpandroid",
+  "com.lastpass.ilastpass",
+  "com.apple.passwords",
+  "com.android.keychain",
+  // 2FA authenticators (Android & iOS)
+  "com.google.android.apps.authenticator2",
+  "com.google.authenticator",
+  "com.authy.authy",
+  "com.twilio.authy",
+  "com.azure.authenticator",
+  "com.microsoft.authenticator",
+  "com.duosecurity.duomobile",
+  "com.duosecurity.duo-mobile",
+  "com.beemdevelopment.aegis",
+  "com.yubico.yubioath",
+  "com.okta.android.auth",
+  "com.okta.mobile.verify",
+] as const);
+
+const HARD_DENYLIST_APP_SET = new Set<string>(MOBILE_CUA_HARD_DENYLIST_APP_IDS);
+
+const AUTHENTICATOR_PATTERNS = [
+  "authenticator",
+  "authy",
+  "duomobile",
+  "duo-mobile",
+  "yubioath",
+  "aegis",
+  "okta.mobile.verify",
+  "okta.android.auth",
+  "2fa",
+  "totp",
+];
+
+const PASSWORD_MANAGER_PATTERNS = [
+  "1password",
+  "onepassword",
+  "bitwarden",
+  "keepass",
+  "dashlane",
+  "lastpass",
+  "com.apple.passwords",
+  "com.android.keychain",
+  "enpass",
+  "nordpass",
+];
+
+const BANKING_PATTERNS = [
+  "bank",
+  "wallet",
+  "alipay",
+  "eg.android.alipaygphone",
+  "com.alipay.",
+  "com.paypal.",
+  "com.venmo",
+  "com.squareup.cash",
+  "com.coinbase",
+  "com.chase.",
+  "com.wf.wellsfargomobile",
+  "com.bankofamerica",
+  "com.apple.passbook",
+];
+
+const MESSAGING_PATTERNS = [
+  "com.whatsapp",
+  "org.telegram",
+  "ph.telegra.telegraph",
+  "org.thoughtcrime.securesms",
+  "com.tencent.mm",
+  "com.tencent.xin",
+  "com.apple.mobilesms",
+  "com.google.android.apps.messaging",
+  "com.ss.android.lark",
+  "com.larksuite.lark",
+  "com.feishu",
+  "com.slack",
+  "com.discord",
+];
+
+const SYSTEM_SETTINGS_EXACT = new Set([
+  "com.android.settings",
+  "com.apple.preferences",
+  "com.apple.mobileslideshow.settings",
+]);
+
+export function classifyMobileSensitiveApp(appId?: string | null): MobileCuaSensitiveCategory {
+  const norm = normalizeMobileCuaAppId(appId ?? "");
+  if (!norm) return "none";
+  if (
+    PASSWORD_MANAGER_PATTERNS.some((p) => norm.includes(p)) ||
+    norm === "com.apple.passwords" ||
+    norm === "com.android.keychain"
+  ) {
+    return "password_manager";
+  }
+  if (AUTHENTICATOR_PATTERNS.some((p) => norm.includes(p))) {
+    return "authenticator";
+  }
+  if (SYSTEM_SETTINGS_EXACT.has(norm) || norm.endsWith(".settings")) {
+    return "system_settings";
+  }
+  if (BANKING_PATTERNS.some((p) => norm.includes(p))) {
+    return "banking";
+  }
+  if (MESSAGING_PATTERNS.some((p) => norm.includes(p))) {
+    return "messaging";
+  }
+  return "none";
+}
+
+export function isHardDenylistedMobileApp(appId?: string | null): boolean {
+  const norm = normalizeMobileCuaAppId(appId ?? "");
+  if (!norm) return false;
+  if (HARD_DENYLIST_APP_SET.has(norm)) return true;
+  const cat = classifyMobileSensitiveApp(norm);
+  return cat === "password_manager" || cat === "authenticator";
+}
+
+export type MobileCuaDeviceRuleInput = Omit<MobileCuaDeviceRule, "allowWrite"> & {
+  allowWrite?: boolean;
+};
+export type MobileCuaAppRuleInput = Omit<MobileCuaAppRule, "allowWrite"> & {
+  allowWrite?: boolean;
+};
+export type MobileCuaPolicyInput = Partial<
+  Omit<MobileCuaPolicy, "allowlistDevices" | "allowlistApps">
+> & {
+  allowlistDevices?: MobileCuaDeviceRuleInput[];
+  allowlistApps?: MobileCuaAppRuleInput[];
+};
+
+export type MobileCuaDevicesInput = Partial<MobileCuaDevicesParams>;
+export type MobileCuaSnapshotInput = Pick<MobileCuaSnapshotParams, "deviceId"> &
+  Partial<Omit<MobileCuaSnapshotParams, "deviceId">>;
+export type MobileCuaScreenshotInput = Pick<MobileCuaScreenshotParams, "deviceId"> &
+  Partial<Omit<MobileCuaScreenshotParams, "deviceId">>;
+export type MobileCuaActionInput = Pick<MobileCuaActionParams, "deviceId" | "action"> &
+  Partial<Omit<MobileCuaActionParams, "deviceId" | "action">>;
+export type MobileCuaScriptInput = Pick<MobileCuaScriptParams, "deviceId" | "script"> &
+  Partial<Omit<MobileCuaScriptParams, "deviceId" | "script">>;
+
+export interface MobileCuaPolicyEvaluation {
+  allowed: boolean;
+  reason?: MobileCuaErrorCode;
+  policyDecision: MobileCuaPolicyDecision;
+  denyAllowSession: boolean;
+  sensitiveCategory: MobileCuaSensitiveCategory;
+  matchedDeviceRule?: MobileCuaDeviceRule;
+  matchedAppRule?: MobileCuaAppRule;
+}
+
+/**
+ * Pure fail-closed Mobile CUA policy evaluator enforcing:
+ * - Opt-in `enabled` gate (`MOBILE_CUA_DISABLED`)
+ * - Device state (`DEVICE_OFFLINE`, `DEVICE_UNAUTHORIZED`) and `denylistDevices` (`DEVICE_DENYLISTED`)
+ * - Immutable password manager / authenticator hard-denylist + `denylistApps` (`APP_DENYLISTED`)
+ * - Fail-closed `allowRealDevices: false` guard (`REAL_DEVICE_NOT_ALLOWED`)
+ * - `allowlistDevices` / `allowlistApps` vs `allowlist_with_l2` with `denyAllowSession: true` on sensitive categories & real devices
+ */
+export function evaluateMobileCuaPolicy(
+  policy: MobileCuaPolicy,
+  target: {
+    device: MobileCuaDeviceInfo;
+    appId?: string;
+  },
+  operation: MobileCuaOperation,
+): MobileCuaPolicyEvaluation {
+  const effectiveApp = target.appId ?? target.device.foregroundApp;
+  const sensitiveCategory = classifyMobileSensitiveApp(effectiveApp);
+
+  if (!policy.enabled) {
+    return {
+      allowed: false,
+      reason: "MOBILE_CUA_DISABLED",
+      policyDecision: "deny",
+      denyAllowSession: true,
+      sensitiveCategory,
+    };
+  }
+
+  const normDeviceId = normalizeMobileCuaDeviceId(target.device.deviceId);
+  if (policy.denylistDevices.some((d) => normalizeMobileCuaDeviceId(d) === normDeviceId)) {
+    return {
+      allowed: false,
+      reason: "DEVICE_DENYLISTED",
+      policyDecision: "deny",
+      denyAllowSession: true,
+      sensitiveCategory,
+    };
+  }
+
+  if (target.device.state === "offline") {
+    return {
+      allowed: false,
+      reason: "DEVICE_OFFLINE",
+      policyDecision: "deny",
+      denyAllowSession: true,
+      sensitiveCategory,
+    };
+  }
+  if (target.device.state === "unauthorized") {
+    return {
+      allowed: false,
+      reason: "DEVICE_UNAUTHORIZED",
+      policyDecision: "deny",
+      denyAllowSession: true,
+      sensitiveCategory,
+    };
+  }
+
+  // Immutable hard-denylist & policy denylistApps ALWAYS win before allowlists or L2!
+  const appsToCheck = [target.device.foregroundApp, target.appId].filter(
+    (a): a is string => typeof a === "string" && a.trim().length > 0,
+  );
+  for (const app of appsToCheck) {
+    const normApp = normalizeMobileCuaAppId(app);
+    if (
+      isHardDenylistedMobileApp(normApp) ||
+      policy.denylistApps.some((d) => normalizeMobileCuaAppId(d) === normApp)
+    ) {
+      return {
+        allowed: false,
+        reason: "APP_DENYLISTED",
+        policyDecision: "deny",
+        denyAllowSession: true,
+        sensitiveCategory: classifyMobileSensitiveApp(normApp),
+      };
+    }
+  }
+
+  // Fail-closed real-device guard: personal phones carrying credentials/2FA are blocked unless opted in!
+  if (target.device.kind === "real" && !policy.allowRealDevices) {
+    return {
+      allowed: false,
+      reason: "REAL_DEVICE_NOT_ALLOWED",
+      policyDecision: "deny",
+      denyAllowSession: true,
+      sensitiveCategory,
+    };
+  }
+
+  const matchedDeviceRule = policy.allowlistDevices.find(
+    (r) => normalizeMobileCuaDeviceId(r.deviceId) === normDeviceId,
+  );
+  const normEffectiveApp = normalizeMobileCuaAppId(effectiveApp ?? "");
+  const matchedAppRule =
+    normEffectiveApp.length > 0
+      ? policy.allowlistApps.find((r) => normalizeMobileCuaAppId(r.appId) === normEffectiveApp)
+      : undefined;
+
+  // Optional app allowlist check when configured
+  if (policy.allowlistApps.length > 0 && normEffectiveApp.length > 0 && !matchedAppRule) {
+    if (policy.mode === "allowlist_with_l2") {
+      return {
+        allowed: true,
+        policyDecision: "require_l2",
+        denyAllowSession: true,
+        sensitiveCategory,
+        matchedDeviceRule,
+      };
+    }
+    return {
+      allowed: false,
+      reason: "APP_NOT_ALLOWLISTED",
+      policyDecision: "deny",
+      denyAllowSession: true,
+      sensitiveCategory,
+      matchedDeviceRule,
+    };
+  }
+
+  if (matchedDeviceRule) {
+    const isSensitive = sensitiveCategory !== "none";
+    const appRequiresWriteApproval =
+      operation === "write" && matchedAppRule !== undefined && matchedAppRule.allowWrite !== true;
+    const deviceAllowsOp = operation !== "write" || matchedDeviceRule.allowWrite === true;
+
+    if (!deviceAllowsOp || appRequiresWriteApproval) {
+      if (policy.mode === "allowlist_with_l2") {
+        return {
+          allowed: true,
+          policyDecision: "require_l2",
+          denyAllowSession: isSensitive || target.device.kind === "real",
+          sensitiveCategory,
+          matchedDeviceRule,
+          matchedAppRule,
+        };
+      }
+      return {
+        allowed: false,
+        reason: appRequiresWriteApproval ? "APP_NOT_ALLOWLISTED" : "DEVICE_NOT_ALLOWLISTED",
+        policyDecision: "deny",
+        denyAllowSession: true,
+        sensitiveCategory,
+        matchedDeviceRule,
+        matchedAppRule,
+      };
+    }
+
+    if (isSensitive) {
+      if (policy.mode === "allowlist_with_l2") {
+        return {
+          allowed: true,
+          policyDecision: "require_l2",
+          denyAllowSession: true,
+          sensitiveCategory,
+          matchedDeviceRule,
+          matchedAppRule,
+        };
+      }
+      // In allowlist_only, sensitive apps require explicit allowlistApps match
+      if (!matchedAppRule) {
+        return {
+          allowed: false,
+          reason: "APP_NOT_ALLOWLISTED",
+          policyDecision: "deny",
+          denyAllowSession: true,
+          sensitiveCategory,
+          matchedDeviceRule,
+        };
+      }
+    }
+
+    return {
+      allowed: true,
+      policyDecision: "allow_l1",
+      denyAllowSession: false,
+      sensitiveCategory,
+      matchedDeviceRule,
+      matchedAppRule,
+    };
+  }
+
+  // Unlisted device
+  if (policy.mode === "allowlist_with_l2" && policy.allowUnlistedDevices) {
+    return {
+      allowed: true,
+      policyDecision: "require_l2",
+      denyAllowSession: true,
+      sensitiveCategory,
+    };
+  }
+
+  return {
+    allowed: false,
+    reason: "DEVICE_NOT_ALLOWLISTED",
+    policyDecision: "deny",
+    denyAllowSession: true,
+    sensitiveCategory,
+  };
+}
+
+export interface MobileCuaBackendSnapshotPayload {
+  driverUsed: MobileCuaDriverKind;
+  foregroundApp?: string;
+  screenSize?: MobileCuaScreenSize;
+  androidXml?: string;
+  iosTreeRaw?: string | unknown;
+  nodes?: unknown;
+}
+
+export interface MobileCuaBackendScreenshotPayload {
+  driverUsed: MobileCuaDriverKind;
+  foregroundApp?: string;
+  mimeType: "image/png" | "image/jpeg";
+  data: Buffer;
+  screenSize?: MobileCuaScreenSize;
+}
+
+export interface MobileCuaBackendActionPayload {
+  device: MobileCuaDeviceInfo;
+  action: MobileCuaActionParams["action"];
+  x?: number;
+  y?: number;
+  endX?: number;
+  endY?: number;
+  direction?: MobileCuaActionParams["direction"];
+  durationMs?: number;
+  text?: string;
+  key?: string;
+  appId?: string;
+  url?: string;
+  targetNode?: MobileCuaElementNode;
+}
+
+export interface MobileCuaBackendActionResponse {
+  driverUsed: MobileCuaDriverKind;
+  detail?: string;
+}
+
+/**
+ * Pluggable backend interface for `MobileCuaBridge` (defaults to the live cross-OS ADB-wire +
+ * loopback WDA/Android-hot HTTP + simctl/devicectl/idb backend; injectable in tests & benchmarks).
+ */
+export interface MobileCuaDriverBackend {
+  probeCapabilities(opts?: {
+    refresh?: boolean;
+    signal?: AbortSignal;
+  }): Promise<MobileCuaCapabilities>;
+  listDevices(opts?: {
+    platform?: "android" | "ios";
+    includeOffline?: boolean;
+    signal?: AbortSignal;
+  }): Promise<MobileCuaDeviceInfo[]>;
+  getForegroundApp?(
+    device: MobileCuaDeviceInfo,
+    opts?: { signal?: AbortSignal },
+  ): Promise<string | undefined>;
+  captureTree(
+    device: MobileCuaDeviceInfo,
+    opts?: { signal?: AbortSignal },
+  ): Promise<MobileCuaBackendSnapshotPayload>;
+  captureScreenshot(
+    device: MobileCuaDeviceInfo,
+    opts: { format: "jpeg" | "png"; quality?: number; maxWidth?: number; signal?: AbortSignal },
+  ): Promise<MobileCuaBackendScreenshotPayload>;
+  executeAction(
+    payload: MobileCuaBackendActionPayload,
+    opts?: { signal?: AbortSignal },
+  ): Promise<MobileCuaBackendActionResponse>;
+}
+
+const ANDROID_KEYCODES: Record<string, number> = {
+  home: 3,
+  back: 4,
+  enter: 66,
+  return: 66,
+  tab: 61,
+  space: 62,
+  backspace: 67,
+  delete: 67,
+  escape: 111,
+  esc: 111,
+  up: 19,
+  down: 20,
+  left: 21,
+  right: 22,
+  volume_up: 24,
+  volume_down: 25,
+  power: 26,
+  menu: 82,
+  search: 84,
+  app_switch: 187,
+  recent: 187,
+};
+
+function escapeAdbShellSingleQuoted(str: string): string {
+  return `'${str.replace(/'/g, "'\\''")}'`;
+}
+
+function escapeAdbInputText(text: string): string {
+  // Android `input text` treats %s as space and requires shell escaping
+  return text.replace(/ /g, "%s");
+}
+
+function parseAndroidForegroundFromDumpsys(output: string): string | undefined {
+  // Matches `mCurrentFocus=Window{... com.example.app/com.example.MainActivity}`
+  // or `mResumedActivity: ActivityRecord{... com.example.app/.MainActivity ...}`
+  const m =
+    /(?:mCurrentFocus|mFocusedApp|mResumedActivity|topResumedActivity)[^\n]*?\s([a-zA-Z0-9_]+(?:\.[a-zA-Z0-9_]+)+)\//.exec(
+      output,
+    );
+  return m?.[1];
+}
+
+function parseAndroidWmSize(output: string): MobileCuaScreenSize | undefined {
+  const overrideMatch = /Override size:\s*(\d+)x(\d+)/i.exec(output);
+  const physicalMatch = /Physical size:\s*(\d+)x(\d+)/i.exec(output);
+  const chosen = overrideMatch ?? physicalMatch;
+  if (!chosen) return undefined;
+  const width = Number(chosen[1]);
+  const height = Number(chosen[2]);
+  if (!Number.isFinite(width) || width <= 0 || !Number.isFinite(height) || height <= 0) {
+    return undefined;
+  }
+  return { width, height };
+}
+
+function inspectImageDimensions(
+  data: Buffer,
+  mimeType: "image/png" | "image/jpeg",
+): MobileCuaImageSize | undefined {
+  if (mimeType === "image/png") {
+    // PNG signature (8 bytes) + IHDR length (4) + "IHDR" (4) + width (4 BE) + height (4 BE)
+    if (
+      data.byteLength >= 24 &&
+      data[0] === 0x89 &&
+      data[1] === 0x50 &&
+      data[2] === 0x4e &&
+      data[3] === 0x47
+    ) {
+      const width = data.readUInt32BE(16);
+      const height = data.readUInt32BE(20);
+      if (width > 0 && height > 0) return { width, height };
+    }
+    return undefined;
+  }
+  // Minimal JPEG SOF0/SOF2 marker scan
+  if (data.byteLength >= 4 && data[0] === 0xff && data[1] === 0xd8) {
+    let offset = 2;
+    while (offset + 9 < data.byteLength) {
+      if (data[offset] !== 0xff) break;
+      const marker = data[offset + 1]!;
+      if (marker === 0xd9 || marker === 0xda) break;
+      const segLen = data.readUInt16BE(offset + 2);
+      if (segLen < 2) break;
+      if (marker === 0xc0 || marker === 0xc2) {
+        const height = data.readUInt16BE(offset + 5);
+        const width = data.readUInt16BE(offset + 7);
+        if (width > 0 && height > 0) return { width, height };
+      }
+      offset += 2 + segLen;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Live cross-OS Mobile CUA driver backend combining:
+ * 1. Pure-Node zero-spawn ADB Server Wire Protocol (`127.0.0.1:5037`)
+ * 2. Pluggable loopback-only HTTP hot drivers (`ios_wda_http`, `android_hot_http`)
+ * 3. macOS `xcrun simctl` / `xcrun devicectl` / optional `idb` adapters
+ */
+export class DefaultMobileCuaDriverBackend implements MobileCuaDriverBackend {
+  private readonly adbWire: AdbWireClient;
+  private readonly iosCli: IosCliAdapter;
+  private readonly wdaClients = new Map<string, WdaHttpClient>();
+  private readonly androidHotClients = new Map<string, AndroidHotHttpClient>();
+  private readonly fetchImpl?: typeof fetch;
+
+  constructor(
+    private readonly getPolicy: () => MobileCuaPolicy,
+    opts: {
+      adbWire?: AdbWireClient;
+      iosCli?: IosCliAdapter;
+      fetchImpl?: typeof fetch;
+    } = {},
+  ) {
+    const policy = getPolicy();
+    this.adbWire =
+      opts.adbWire ??
+      new AdbWireClient({
+        host: policy.adbHost,
+        port: policy.adbPort,
+      });
+    this.iosCli = opts.iosCli ?? new IosCliAdapter();
+    this.fetchImpl = opts.fetchImpl;
+  }
+
+  private getHotDriverUrl(deviceId: string): string | undefined {
+    const urls = this.getPolicy().hotDriverUrls;
+    if (!urls) return undefined;
+    const direct = urls[deviceId];
+    if (typeof direct === "string" && direct.trim()) return direct.trim();
+    const norm = normalizeMobileCuaDeviceId(deviceId);
+    for (const [k, v] of Object.entries(urls)) {
+      if (normalizeMobileCuaDeviceId(k) === norm && typeof v === "string" && v.trim()) {
+        return v.trim();
+      }
+    }
+    return undefined;
+  }
+
+  private getWdaClient(deviceId: string, url: string): WdaHttpClient {
+    const validated = assertLoopbackMobileDriverUrl(url).toString().replace(/\/+$/, "");
+    const key = `${normalizeMobileCuaDeviceId(deviceId)}::${validated}`;
+    let client = this.wdaClients.get(key);
+    if (!client) {
+      client = new WdaHttpClient({ baseUrl: validated, fetchImpl: this.fetchImpl });
+      this.wdaClients.set(key, client);
+    }
+    return client;
+  }
+
+  private getAndroidHotClient(deviceId: string, url: string): AndroidHotHttpClient {
+    const validated = assertLoopbackMobileDriverUrl(url).toString().replace(/\/+$/, "");
+    const key = `${normalizeMobileCuaDeviceId(deviceId)}::${validated}`;
+    let client = this.androidHotClients.get(key);
+    if (!client) {
+      client = new AndroidHotHttpClient({ baseUrl: validated, fetchImpl: this.fetchImpl });
+      this.androidHotClients.set(key, client);
+    }
+    return client;
+  }
+
+  public async probeCapabilities(opts?: {
+    refresh?: boolean;
+    signal?: AbortSignal;
+  }): Promise<MobileCuaCapabilities> {
+    const policy = this.getPolicy();
+    const [adbWireAvailable, iosTools] = await Promise.all([
+      this.adbWire.ping({ timeoutMs: 1_500, signal: opts?.signal }),
+      this.iosCli.probeAvailability({ timeoutMs: 2_500, signal: opts?.signal }),
+    ]);
+
+    const hasHotDrivers = Object.keys(policy.hotDriverUrls ?? {}).length > 0;
+    const androidAvailable = adbWireAvailable || hasHotDrivers;
+    const iosAvailable =
+      iosTools.simctlAvailable || iosTools.devicectlAvailable || iosTools.idbAvailable || hasHotDrivers;
+    const available = androidAvailable || iosAvailable;
+
+    return {
+      available,
+      androidAvailable,
+      iosAvailable,
+      adbWireAvailable,
+      simctlAvailable: iosTools.simctlAvailable,
+      devicectlAvailable: iosTools.devicectlAvailable,
+      idbAvailable: iosTools.idbAvailable,
+      ...(!available ? { unavailableReason: "DRIVER_UNAVAILABLE" as const } : {}),
+    };
+  }
+
+  public async listDevices(opts?: {
+    platform?: "android" | "ios";
+    includeOffline?: boolean;
+    signal?: AbortSignal;
+  }): Promise<MobileCuaDeviceInfo[]> {
+    const policy = this.getPolicy();
+    const devicesById = new Map<string, MobileCuaDeviceInfo>();
+    const includeOffline = opts?.includeOffline ?? false;
+
+    const wantAndroid = !opts?.platform || opts.platform === "android";
+    const wantIos = !opts?.platform || opts.platform === "ios";
+
+    if (wantAndroid) {
+      try {
+        const adbDevices = await this.adbWire.listDevices({
+          timeoutMs: 3_000,
+          signal: opts?.signal,
+        });
+        for (const entry of adbDevices) {
+          if (!includeOffline && entry.state !== "online") continue;
+          const hotUrl = this.getHotDriverUrl(entry.deviceId);
+          devicesById.set(normalizeMobileCuaDeviceId(entry.deviceId), {
+            deviceId: entry.deviceId,
+            name: entry.name,
+            platform: "android",
+            kind: entry.kind,
+            state: entry.state,
+            ...(entry.model ? { model: entry.model } : {}),
+            driver: hotUrl ? "android_hot_http" : "adb_wire",
+          });
+        }
+      } catch {
+        // ADB server not running -> continue gracefully
+      }
+    }
+
+    if (wantIos) {
+      const [sims, reals] = await Promise.all([
+        this.iosCli.listSimulators({ includeOffline, signal: opts?.signal }).catch(() => []),
+        this.iosCli.listDevicectlDevices({ includeOffline, signal: opts?.signal }).catch(() => []),
+      ]);
+      for (const dev of [...sims, ...reals]) {
+        const hotUrl = this.getHotDriverUrl(dev.deviceId);
+        devicesById.set(normalizeMobileCuaDeviceId(dev.deviceId), {
+          ...dev,
+          driver: hotUrl ? "ios_wda_http" : dev.driver,
+        });
+      }
+    }
+
+    // Also probe any explicitly configured loopback hotDriverUrls that weren't discovered via ADB/simctl
+    for (const [deviceId, rawUrl] of Object.entries(policy.hotDriverUrls ?? {})) {
+      const normId = normalizeMobileCuaDeviceId(deviceId);
+      if (devicesById.has(normId)) continue;
+      const rule = policy.allowlistDevices.find(
+        (r) => normalizeMobileCuaDeviceId(r.deviceId) === normId,
+      );
+      const inferredPlatform =
+        rule?.platform ??
+        (normId.includes("ios") || normId.includes("iphone") || normId.includes("ipad")
+          ? "ios"
+          : "android");
+      if (opts?.platform && opts.platform !== inferredPlatform) continue;
+      // Validate loopback URL strictly before probing!
+      assertLoopbackMobileDriverUrl(rawUrl);
+      const inferredKind =
+        rule?.kind ??
+        (inferredPlatform === "ios"
+          ? normId.includes("sim")
+            ? "simulator"
+            : "real"
+          : normId.startsWith("emulator-")
+            ? "emulator"
+            : "real");
+      try {
+        if (inferredPlatform === "ios") {
+          const wda = this.getWdaClient(deviceId, rawUrl);
+          const st = await wda.status({ timeoutMs: 2_000, signal: opts?.signal });
+          const appInfo = await wda.activeAppInfo({ timeoutMs: 1_500, signal: opts?.signal });
+          const fg = appInfo.bundleId;
+          devicesById.set(normId, {
+            deviceId,
+            name: rule?.label ?? st.device ?? deviceId,
+            platform: "ios",
+            kind: inferredKind,
+            state: st.ready ? "online" : "offline",
+            ...(st.osVersion ? { osVersion: st.osVersion } : {}),
+            ...(fg ? { foregroundApp: fg, foregroundSensitiveCategory: classifyMobileSensitiveApp(fg) } : {}),
+            driver: "ios_wda_http",
+          });
+        } else {
+          const hot = this.getAndroidHotClient(deviceId, rawUrl);
+          const st = await hot.status({ timeoutMs: 2_000, signal: opts?.signal });
+          const fg = st.foregroundApp;
+          devicesById.set(normId, {
+            deviceId,
+            name: rule?.label ?? deviceId,
+            platform: "android",
+            kind: inferredKind,
+            state: st.ready ? "online" : "offline",
+            ...(st.screenSize ? { screenSize: st.screenSize } : {}),
+            ...(fg ? { foregroundApp: fg, foregroundSensitiveCategory: classifyMobileSensitiveApp(fg) } : {}),
+            driver: "android_hot_http",
+          });
+        }
+      } catch {
+        if (includeOffline) {
+          devicesById.set(normId, {
+            deviceId,
+            name: rule?.label ?? deviceId,
+            platform: inferredPlatform,
+            kind: inferredKind,
+            state: "offline",
+            driver: inferredPlatform === "ios" ? "ios_wda_http" : "android_hot_http",
+          });
+        }
+      }
+    }
+
+    return [...devicesById.values()];
+  }
+
+  public async getForegroundApp(
+    device: MobileCuaDeviceInfo,
+    opts?: { signal?: AbortSignal },
+  ): Promise<string | undefined> {
+    const hotUrl = this.getHotDriverUrl(device.deviceId);
+    if (device.platform === "ios") {
+      if (hotUrl) {
+        const wda = this.getWdaClient(device.deviceId, hotUrl);
+        const info = await wda.activeAppInfo({ signal: opts?.signal });
+        return info.bundleId;
+      }
+      return device.foregroundApp;
+    }
+    if (hotUrl) {
+      const hot = this.getAndroidHotClient(device.deviceId, hotUrl);
+      return hot.foreground({ signal: opts?.signal });
+    }
+    try {
+      const out = await this.adbWire.shell(
+        device.deviceId,
+        "dumpsys window displays | grep -E 'mCurrentFocus|mFocusedApp' || dumpsys activity activities | grep -E 'mResumedActivity|topResumedActivity'",
+        { timeoutMs: 5_000, signal: opts?.signal },
+      );
+      return parseAndroidForegroundFromDumpsys(out);
+    } catch {
+      return device.foregroundApp;
+    }
+  }
+
+  public async captureTree(
+    device: MobileCuaDeviceInfo,
+    opts?: { signal?: AbortSignal },
+  ): Promise<MobileCuaBackendSnapshotPayload> {
+    const hotUrl = this.getHotDriverUrl(device.deviceId);
+    if (device.platform === "ios") {
+      if (hotUrl) {
+        const wda = this.getWdaClient(device.deviceId, hotUrl);
+        const [source, appInfo, screenSize] = await Promise.all([
+          wda.source({ signal: opts?.signal }),
+          wda.activeAppInfo({ signal: opts?.signal }),
+          wda.windowSize({ signal: opts?.signal }),
+        ]);
+        return {
+          driverUsed: "ios_wda_http",
+          ...(appInfo.bundleId ? { foregroundApp: appInfo.bundleId } : {}),
+          ...(screenSize ? { screenSize } : {}),
+          iosTreeRaw: source,
+        };
+      }
+      const idbRaw = await this.iosCli.idbDescribeAll(device.deviceId, { signal: opts?.signal });
+      return {
+        driverUsed: "ios_idb",
+        iosTreeRaw: idbRaw,
+      };
+    }
+
+    // Android
+    if (hotUrl) {
+      const hot = this.getAndroidHotClient(device.deviceId, hotUrl);
+      const hier = await hot.hierarchy({ signal: opts?.signal });
+      return {
+        driverUsed: "android_hot_http",
+        ...(hier.foregroundApp ? { foregroundApp: hier.foregroundApp } : {}),
+        ...(hier.xml ? { androidXml: hier.xml } : {}),
+        ...(hier.nodes !== undefined ? { nodes: hier.nodes } : {}),
+      };
+    }
+
+    const [xml, wmOut, fg] = await Promise.all([
+      this.adbWire.dumpUiXml(device.deviceId, { signal: opts?.signal }),
+      this.adbWire.shell(device.deviceId, "wm size", { timeoutMs: 3_000, signal: opts?.signal }).catch(() => ""),
+      this.getForegroundApp(device, opts),
+    ]);
+    const screenSize = parseAndroidWmSize(wmOut) ?? device.screenSize;
+    return {
+      driverUsed: "adb_wire",
+      ...(fg ? { foregroundApp: fg } : {}),
+      ...(screenSize ? { screenSize } : {}),
+      androidXml: xml,
+    };
+  }
+
+  public async captureScreenshot(
+    device: MobileCuaDeviceInfo,
+    opts: { format: "jpeg" | "png"; quality?: number; maxWidth?: number; signal?: AbortSignal },
+  ): Promise<MobileCuaBackendScreenshotPayload> {
+    const hotUrl = this.getHotDriverUrl(device.deviceId);
+    if (device.platform === "ios") {
+      if (hotUrl) {
+        const wda = this.getWdaClient(device.deviceId, hotUrl);
+        const [b64, appInfo, screenSize] = await Promise.all([
+          wda.screenshot({ signal: opts.signal }),
+          wda.activeAppInfo({ signal: opts.signal }),
+          wda.windowSize({ signal: opts.signal }),
+        ]);
+        return {
+          driverUsed: "ios_wda_http",
+          ...(appInfo.bundleId ? { foregroundApp: appInfo.bundleId } : {}),
+          mimeType: "image/png",
+          data: Buffer.from(b64, "base64"),
+          ...(screenSize ? { screenSize } : {}),
+        };
+      }
+      if (device.kind === "simulator") {
+        const data = await this.iosCli.simctlScreenshotPng(device.deviceId, {
+          signal: opts.signal,
+        });
+        return {
+          driverUsed: "ios_simctl",
+          mimeType: "image/png",
+          data,
+        };
+      }
+      throw new MobileCuaError(
+        "DRIVER_UNAVAILABLE",
+        `No loopback WDA hotDriverUrl configured for iOS device "${device.deviceId}"`,
+      );
+    }
+
+    // Android
+    if (hotUrl) {
+      const hot = this.getAndroidHotClient(device.deviceId, hotUrl);
+      const [shot, fg] = await Promise.all([
+        hot.screenshot({ signal: opts.signal }),
+        hot.foreground({ signal: opts.signal }).catch(() => undefined),
+      ]);
+      return {
+        driverUsed: "android_hot_http",
+        ...(fg ? { foregroundApp: fg } : {}),
+        mimeType: shot.mimeType,
+        data: Buffer.from(shot.base64, "base64"),
+      };
+    }
+
+    const [data, fg] = await Promise.all([
+      this.adbWire.screencapPng(device.deviceId, {
+        maxBytes: MOBILE_CUA_MAX_SCREENSHOT_BYTES,
+        signal: opts.signal,
+      }),
+      this.getForegroundApp(device, opts),
+    ]);
+    return {
+      driverUsed: "adb_wire",
+      ...(fg ? { foregroundApp: fg } : {}),
+      mimeType: "image/png",
+      data,
+    };
+  }
+
+  public async executeAction(
+    payload: MobileCuaBackendActionPayload,
+    opts?: { signal?: AbortSignal },
+  ): Promise<MobileCuaBackendActionResponse> {
+    const { device, action } = payload;
+    const hotUrl = this.getHotDriverUrl(device.deviceId);
+
+    if (device.platform === "ios") {
+      if (hotUrl) {
+        const wda = this.getWdaClient(device.deviceId, hotUrl);
+        switch (action) {
+          case "tap":
+            await wda.tap(payload.x ?? 0, payload.y ?? 0, opts);
+            return { driverUsed: "ios_wda_http" };
+          case "double_tap":
+            await wda.doubleTap(payload.x ?? 0, payload.y ?? 0, opts);
+            return { driverUsed: "ios_wda_http" };
+          case "long_press":
+            await wda.longPress(payload.x ?? 0, payload.y ?? 0, payload.durationMs ?? 800, opts);
+            return { driverUsed: "ios_wda_http" };
+          case "swipe":
+            await wda.swipe(
+              payload.x ?? 0,
+              payload.y ?? 0,
+              payload.endX ?? 0,
+              payload.endY ?? 0,
+              payload.durationMs ?? 300,
+              opts,
+            );
+            return { driverUsed: "ios_wda_http" };
+          case "type_text":
+            await wda.typeText(payload.text ?? "", opts);
+            return { driverUsed: "ios_wda_http" };
+          case "press_key": {
+            const key = (payload.key ?? "").trim();
+            if (key.toLowerCase() === "home") {
+              await wda.pressButton("home", opts);
+            } else if (key.toLowerCase() === "enter" || key.toLowerCase() === "return") {
+              await wda.typeText("\n", opts);
+            } else {
+              await wda.typeText(key, opts);
+            }
+            return { driverUsed: "ios_wda_http" };
+          }
+          case "home":
+            await wda.pressButton("home", opts);
+            return { driverUsed: "ios_wda_http" };
+          case "back": {
+            // iOS edge-swipe back gesture
+            const height = device.screenSize?.height ?? 844;
+            const width = device.screenSize?.width ?? 390;
+            await wda.swipe(5, Math.round(height / 2), Math.round(width * 0.7), Math.round(height / 2), 250, opts);
+            return { driverUsed: "ios_wda_http" };
+          }
+          case "launch_app":
+            await wda.launchApp(payload.appId!, opts);
+            return { driverUsed: "ios_wda_http" };
+          case "stop_app":
+            await wda.terminateApp(payload.appId!, opts);
+            return { driverUsed: "ios_wda_http" };
+          case "open_url":
+            await wda.openUrl(payload.url!, opts);
+            return { driverUsed: "ios_wda_http" };
+        }
+      }
+
+      // Fallback to macOS simctl for app lifecycle & open_url on simulators
+      if (device.kind === "simulator") {
+        if (action === "launch_app") {
+          await this.iosCli.simctlLaunchApp(device.deviceId, payload.appId!, opts);
+          return { driverUsed: "ios_simctl" };
+        }
+        if (action === "stop_app") {
+          await this.iosCli.simctlTerminateApp(device.deviceId, payload.appId!, opts);
+          return { driverUsed: "ios_simctl" };
+        }
+        if (action === "open_url") {
+          await this.iosCli.simctlOpenUrl(device.deviceId, payload.url!, opts);
+          return { driverUsed: "ios_simctl" };
+        }
+      }
+
+      throw new MobileCuaError(
+        "DRIVER_UNAVAILABLE",
+        `Action "${action}" on iOS device "${device.deviceId}" requires a loopback WDA hotDriverUrl`,
+      );
+    }
+
+    // Android hot HTTP server when configured
+    if (hotUrl) {
+      const hot = this.getAndroidHotClient(device.deviceId, hotUrl);
+      await hot.action(
+        {
+          action,
+          ...(payload.x !== undefined ? { x: payload.x } : {}),
+          ...(payload.y !== undefined ? { y: payload.y } : {}),
+          ...(payload.endX !== undefined ? { endX: payload.endX } : {}),
+          ...(payload.endY !== undefined ? { endY: payload.endY } : {}),
+          ...(payload.durationMs !== undefined ? { durationMs: payload.durationMs } : {}),
+          ...(payload.text !== undefined ? { text: payload.text } : {}),
+          ...(payload.key !== undefined ? { key: payload.key } : {}),
+          ...(payload.appId !== undefined ? { appId: payload.appId } : {}),
+          ...(payload.url !== undefined ? { url: payload.url } : {}),
+        },
+        opts,
+      );
+      return { driverUsed: "android_hot_http" };
+    }
+
+    // Android zero-spawn ADB wire protocol!
+    const serial = device.deviceId;
+    const x = Math.round(payload.x ?? 0);
+    const y = Math.round(payload.y ?? 0);
+    switch (action) {
+      case "tap":
+        await this.adbWire.shell(serial, `input tap ${x} ${y}`, opts);
+        return { driverUsed: "adb_wire" };
+      case "double_tap":
+        await this.adbWire.shell(serial, `input tap ${x} ${y} && input tap ${x} ${y}`, opts);
+        return { driverUsed: "adb_wire" };
+      case "long_press": {
+        const dur = Math.max(200, Math.min(5_000, Math.round(payload.durationMs ?? 800)));
+        await this.adbWire.shell(serial, `input swipe ${x} ${y} ${x} ${y} ${dur}`, opts);
+        return { driverUsed: "adb_wire" };
+      }
+      case "swipe": {
+        const ex = Math.round(payload.endX ?? x);
+        const ey = Math.round(payload.endY ?? y);
+        const dur = Math.max(50, Math.min(5_000, Math.round(payload.durationMs ?? 300)));
+        await this.adbWire.shell(serial, `input swipe ${x} ${y} ${ex} ${ey} ${dur}`, opts);
+        return { driverUsed: "adb_wire" };
+      }
+      case "type_text": {
+        const escaped = escapeAdbShellSingleQuoted(escapeAdbInputText(payload.text ?? ""));
+        await this.adbWire.shell(serial, `input text ${escaped}`, opts);
+        return { driverUsed: "adb_wire" };
+      }
+      case "press_key": {
+        const rawKey = (payload.key ?? "").trim().toLowerCase();
+        const code = ANDROID_KEYCODES[rawKey] ?? Number.parseInt(rawKey, 10);
+        if (!Number.isInteger(code) || code <= 0) {
+          throw new MobileCuaError("UNSUPPORTED_ACTION", `Unknown Android key "${payload.key}"`);
+        }
+        await this.adbWire.shell(serial, `input keyevent ${code}`, opts);
+        return { driverUsed: "adb_wire" };
+      }
+      case "back":
+        await this.adbWire.shell(serial, "input keyevent 4", opts);
+        return { driverUsed: "adb_wire" };
+      case "home":
+        await this.adbWire.shell(serial, "input keyevent 3", opts);
+        return { driverUsed: "adb_wire" };
+      case "launch_app": {
+        const pkg = escapeAdbShellSingleQuoted(payload.appId!);
+        await this.adbWire.shell(
+          serial,
+          `monkey -p ${pkg} -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1`,
+          opts,
+        );
+        return { driverUsed: "adb_wire" };
+      }
+      case "stop_app": {
+        const pkg = escapeAdbShellSingleQuoted(payload.appId!);
+        await this.adbWire.shell(serial, `am force-stop ${pkg}`, opts);
+        return { driverUsed: "adb_wire" };
+      }
+      case "open_url": {
+        const safeUrl = assertSafeMobileOpenUrl(payload.url!);
+        await this.adbWire.shell(
+          serial,
+          `am start -a android.intent.action.VIEW -d ${escapeAdbShellSingleQuoted(safeUrl)}`,
+          opts,
+        );
+        return { driverUsed: "adb_wire" };
+      }
+    }
+  }
+}
+
+interface StoredSnapshotRecord {
+  snapshotId: string;
+  deviceId: string;
+  tree: MobileCuaElementNode[];
+  nodesByRef: Map<string, MobileCuaElementNode>;
+  screenSize?: MobileCuaScreenSize;
+}
+
+interface StoredScreenshotRecord {
+  screenshotId: string;
+  imageSizePx?: MobileCuaImageSize;
+  screenSize?: MobileCuaScreenSize;
+}
+
+export interface MobileCuaBridgeOptions {
+  policy?: MobileCuaPolicyInput;
+  backend?: MobileCuaDriverBackend;
+  adbWire?: AdbWireClient;
+  iosCli?: IosCliAdapter;
+  fetchImpl?: typeof fetch;
+}
+
+const FATAL_SCRIPT_ERROR_CODES = new Set<MobileCuaErrorCode>([
+  "MOBILE_CUA_DISABLED",
+  "DEVICE_NOT_FOUND",
+  "DEVICE_OFFLINE",
+  "DEVICE_UNAUTHORIZED",
+  "DEVICE_DENYLISTED",
+  "DEVICE_NOT_ALLOWLISTED",
+  "REAL_DEVICE_NOT_ALLOWED",
+  "APP_DENYLISTED",
+  "APP_NOT_ALLOWLISTED",
+  "PASSWORD_FIELD_BLOCKED",
+  "INSECURE_TRANSPORT_BLOCKED",
+  "INSECURE_DRIVER_URL_BLOCKED",
+  "SCRIPT_TIMEOUT",
+  "SCRIPT_MAX_OPS_EXCEEDED",
+]);
+
+function scrubSensitiveString(text: string, typedSecrets: readonly string[]): string {
+  let out = redactBrowserText(text);
+  const sorted = [...new Set(typedSecrets.filter((s) => s.length >= 2))].sort(
+    (a, b) => b.length - a.length,
+  );
+  for (const secret of sorted) {
+    if (out.includes(secret)) {
+      out = out.split(secret).join(`[redacted text, ${secret.length} chars]`);
+    }
+  }
+  return out;
+}
+
+/**
+ * Node-side Mobile CUA Bridge managing device discovery, policy enforcement,
+ * per-device non-reentrant locking, `@mN` snapshot freshness, password redaction,
+ * and sandboxed Code-Mode `script(...)` execution.
+ */
+export class MobileCuaBridge {
+  private policy: MobileCuaPolicy;
+  private readonly backend: MobileCuaDriverBackend;
+  private readonly deviceLocks = new Map<string, Promise<void>>();
+  private readonly snapshotsByDevice = new Map<string, StoredSnapshotRecord[]>();
+  private readonly screenshotsByDevice = new Map<string, StoredScreenshotRecord[]>();
+  private readonly deviceCache = new Map<string, MobileCuaDeviceInfo>();
+
+  constructor(opts: MobileCuaBridgeOptions = {}) {
+    this.policy = MobileCuaPolicySchema.parse(opts.policy ?? {});
+    // Eagerly validate configured hotDriverUrls so misconfigured remote URLs fail closed immediately
+    for (const url of Object.values(this.policy.hotDriverUrls)) {
+      assertLoopbackMobileDriverUrl(url);
+    }
+    this.backend =
+      opts.backend ??
+      new DefaultMobileCuaDriverBackend(() => this.policy, {
+        adbWire: opts.adbWire,
+        iosCli: opts.iosCli,
+        fetchImpl: opts.fetchImpl,
+      });
+  }
+
+  public getPolicy(): MobileCuaPolicy {
+    return {
+      ...this.policy,
+      allowlistDevices: [...this.policy.allowlistDevices],
+      denylistDevices: [...this.policy.denylistDevices],
+      allowlistApps: [...this.policy.allowlistApps],
+      denylistApps: [...this.policy.denylistApps],
+      hotDriverUrls: { ...this.policy.hotDriverUrls },
+    };
+  }
+
+  public updatePolicy(nextPolicy: MobileCuaPolicyInput): void {
+    const parsed = MobileCuaPolicySchema.parse(nextPolicy);
+    for (const url of Object.values(parsed.hotDriverUrls)) {
+      assertLoopbackMobileDriverUrl(url);
+    }
+    this.policy = parsed;
+  }
+
+  /**
+   * Non-reentrant per-device mutex ensuring atomic ownership across `snapshot`, `screenshot`,
+   * `action`, and multi-step `script` invocations.
+   */
+  private async withDeviceLock<T>(deviceId: string, fn: () => Promise<T>): Promise<T> {
+    const key = normalizeMobileCuaDeviceId(deviceId);
+    const previous = this.deviceLocks.get(key) ?? Promise.resolve();
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const nextChain = previous.then(() => gate);
+    this.deviceLocks.set(key, nextChain);
+
+    await previous;
+    try {
+      return await fn();
+    } finally {
+      release();
+      if (this.deviceLocks.get(key) === nextChain) {
+        this.deviceLocks.delete(key);
+      }
+    }
+  }
+
+  public async capabilities(
+    rawParams?: MobileCuaCapabilitiesParams,
+    opts?: { signal?: AbortSignal },
+  ): Promise<MobileCuaCapabilities> {
+    const params = MobileCuaCapabilitiesParamsSchema.parse(rawParams ?? {});
+    if (!this.policy.enabled) {
+      return MobileCuaCapabilitiesSchema.parse({
+        available: false,
+        androidAvailable: false,
+        iosAvailable: false,
+        adbWireAvailable: false,
+        simctlAvailable: false,
+        devicectlAvailable: false,
+        idbAvailable: false,
+        unavailableReason: "MOBILE_CUA_DISABLED",
+      });
+    }
+    const probed = await this.backend.probeCapabilities({
+      refresh: params.refresh,
+      signal: opts?.signal,
+    });
+    return MobileCuaCapabilitiesSchema.parse(probed);
+  }
+
+  public async devices(
+    rawParams?: MobileCuaDevicesInput,
+    opts?: { signal?: AbortSignal },
+  ): Promise<MobileCuaDevicesResult> {
+    if (!this.policy.enabled) {
+      throw new MobileCuaError(
+        "MOBILE_CUA_DISABLED",
+        "Mobile CUA is disabled in node policy (set node.mobileCua.enabled=true to opt in)",
+      );
+    }
+    const params = MobileCuaDevicesParamsSchema.parse(rawParams ?? {});
+    const rawDevices = await this.backend.listDevices({
+      platform: params.platform,
+      includeOffline: params.includeOffline,
+      signal: opts?.signal,
+    });
+    const enriched = rawDevices.map((d) => {
+      const fgCat =
+        d.foregroundSensitiveCategory ??
+        (d.foregroundApp ? classifyMobileSensitiveApp(d.foregroundApp) : undefined);
+      const info: MobileCuaDeviceInfo = {
+        ...d,
+        ...(fgCat ? { foregroundSensitiveCategory: fgCat } : {}),
+      };
+      this.deviceCache.set(normalizeMobileCuaDeviceId(info.deviceId), info);
+      return info;
+    });
+    return MobileCuaDevicesResultSchema.parse({ devices: enriched });
+  }
+
+  private async resolveDevice(
+    deviceId: string,
+    opts?: { signal?: AbortSignal; refreshForeground?: boolean },
+  ): Promise<MobileCuaDeviceInfo> {
+    const norm = normalizeMobileCuaDeviceId(deviceId);
+    const list = await this.backend.listDevices({ includeOffline: true, signal: opts?.signal });
+    for (const d of list) {
+      this.deviceCache.set(normalizeMobileCuaDeviceId(d.deviceId), d);
+    }
+    const found = list.find((d) => normalizeMobileCuaDeviceId(d.deviceId) === norm);
+    if (!found) {
+      throw new MobileCuaError("DEVICE_NOT_FOUND", `Mobile device "${deviceId}" not found`);
+    }
+    let foregroundApp = found.foregroundApp;
+    if (
+      opts?.refreshForeground !== false &&
+      (found.state === "online" || found.state === "booted") &&
+      this.backend.getForegroundApp
+    ) {
+      try {
+        const liveFg = await this.backend.getForegroundApp(found, { signal: opts?.signal });
+        if (liveFg) foregroundApp = liveFg;
+      } catch {
+        // Keep discovered foregroundApp if live query is unsupported
+      }
+    }
+    const enriched: MobileCuaDeviceInfo = {
+      ...found,
+      ...(foregroundApp
+        ? {
+            foregroundApp,
+            foregroundSensitiveCategory: classifyMobileSensitiveApp(foregroundApp),
+          }
+        : {}),
+    };
+    this.deviceCache.set(norm, enriched);
+    return enriched;
+  }
+
+  private assertOperationAllowed(
+    device: MobileCuaDeviceInfo,
+    operation: MobileCuaOperation,
+    appId?: string,
+  ): void {
+    const evalRes = evaluateMobileCuaPolicy(this.policy, { device, appId }, operation);
+    if (!evalRes.allowed) {
+      const code = evalRes.reason ?? "DEVICE_NOT_ALLOWLISTED";
+      throw new MobileCuaError(
+        code,
+        `Mobile CUA ${operation} blocked for device "${device.deviceId}"${appId ? ` (app=${appId})` : ""}`,
+        { deviceId: device.deviceId, ...(appId ? { appId } : {}) },
+      );
+    }
+  }
+
+  public async preflight(
+    rawParams: MobileCuaPreflightParams,
+    opts?: { signal?: AbortSignal },
+  ): Promise<MobileCuaPreflightResult> {
+    const params = MobileCuaPreflightParamsSchema.parse(rawParams);
+    if (!this.policy.enabled) {
+      return MobileCuaPreflightResultSchema.parse({
+        allowed: false,
+        reason: "MOBILE_CUA_DISABLED",
+        policyDecision: "deny",
+        denyAllowSession: true,
+      });
+    }
+    let device: MobileCuaDeviceInfo;
+    try {
+      device = await this.resolveDevice(params.deviceId, { signal: opts?.signal });
+    } catch (err) {
+      if (err instanceof MobileCuaError) {
+        return MobileCuaPreflightResultSchema.parse({
+          allowed: false,
+          reason: err.code,
+          policyDecision: "deny",
+          denyAllowSession: true,
+        });
+      }
+      throw err;
+    }
+
+    const evalRes = evaluateMobileCuaPolicy(
+      this.policy,
+      { device, appId: params.appId },
+      params.operation,
+    );
+    return MobileCuaPreflightResultSchema.parse({
+      allowed: evalRes.allowed,
+      ...(evalRes.reason ? { reason: evalRes.reason } : {}),
+      policyDecision: evalRes.policyDecision,
+      denyAllowSession: evalRes.denyAllowSession,
+      device,
+      ...(device.foregroundApp ? { foregroundApp: device.foregroundApp } : {}),
+      sensitiveCategory: evalRes.sensitiveCategory,
+    });
+  }
+
+  private getSnapshotsForDevice(deviceId: string): StoredSnapshotRecord[] {
+    const key = normalizeMobileCuaDeviceId(deviceId);
+    let list = this.snapshotsByDevice.get(key);
+    if (!list) {
+      list = [];
+      this.snapshotsByDevice.set(key, list);
+    }
+    return list;
+  }
+
+  private recordSnapshot(rec: StoredSnapshotRecord): void {
+    const list = this.getSnapshotsForDevice(rec.deviceId);
+    list.push(rec);
+    while (list.length > MAX_STORED_SNAPSHOTS_PER_DEVICE) {
+      list.shift();
+    }
+  }
+
+  private findSnapshotRecord(
+    deviceId: string,
+    snapshotId?: string,
+  ): StoredSnapshotRecord | undefined {
+    const list = this.getSnapshotsForDevice(deviceId);
+    if (list.length === 0) return undefined;
+    if (!snapshotId) return list[list.length - 1];
+    return list.find((s) => s.snapshotId === snapshotId);
+  }
+
+  private recordScreenshot(deviceId: string, rec: StoredScreenshotRecord): void {
+    const key = normalizeMobileCuaDeviceId(deviceId);
+    let list = this.screenshotsByDevice.get(key);
+    if (!list) {
+      list = [];
+      this.screenshotsByDevice.set(key, list);
+    }
+    list.push(rec);
+    while (list.length > MAX_STORED_SCREENSHOTS_PER_DEVICE) {
+      list.shift();
+    }
+  }
+
+  private findScreenshotRecord(
+    deviceId: string,
+    screenshotId?: string,
+  ): StoredScreenshotRecord | undefined {
+    const list = this.screenshotsByDevice.get(normalizeMobileCuaDeviceId(deviceId));
+    if (!list || list.length === 0) return undefined;
+    if (!screenshotId) return list[list.length - 1];
+    return list.find((s) => s.screenshotId === screenshotId);
+  }
+
+  private async snapshotUnlocked(
+    params: MobileCuaSnapshotParams,
+    opts?: { signal?: AbortSignal; device?: MobileCuaDeviceInfo; onDriverCall?: () => void },
+  ): Promise<MobileCuaSnapshotResult> {
+    const device = opts?.device ?? (await this.resolveDevice(params.deviceId, { signal: opts?.signal }));
+    this.assertOperationAllowed(device, "read");
+
+    opts?.onDriverCall?.();
+    const captured = await this.backend.captureTree(device, { signal: opts?.signal });
+    const liveFg = captured.foregroundApp ?? device.foregroundApp;
+    if (liveFg) {
+      this.assertOperationAllowed({ ...device, foregroundApp: liveFg }, "read");
+    }
+
+    const parseOpts = {
+      maxDepth: params.maxDepth,
+      interactiveOnly: params.interactiveOnly,
+    };
+    let parsed: MobileCuaParsedTree;
+    if (captured.androidXml !== undefined) {
+      parsed = parseAndroidUiAutomatorXml(captured.androidXml, parseOpts);
+    } else if (captured.iosTreeRaw !== undefined) {
+      parsed = parseIosWdaOrIdbTree(captured.iosTreeRaw, parseOpts);
+    } else if (captured.nodes !== undefined) {
+      parsed = normalizeMobileElementNodes(captured.nodes, parseOpts);
+    } else {
+      parsed = { tree: [], redactedPasswordCount: 0, nodeCount: 0 };
+    }
+
+    const snapshotId = `msnap_${randomUUID().replaceAll("-", "").slice(0, 12)}`;
+    const prevRecord = params.delta
+      ? this.findSnapshotRecord(device.deviceId, params.baseSnapshotId)
+      : undefined;
+
+    const nodesByRef = new Map<string, MobileCuaElementNode>();
+    for (const node of flattenMobileCuaTree(parsed.tree)) {
+      nodesByRef.set(node.ref, node);
+    }
+    const screenSize = captured.screenSize ?? device.screenSize;
+    this.recordSnapshot({
+      snapshotId,
+      deviceId: device.deviceId,
+      tree: parsed.tree,
+      nodesByRef,
+      screenSize,
+    });
+
+    const filteredTree = params.filter
+      ? applyMobileCuaSnapshotFilter(parsed.tree, params.filter)
+      : parsed.tree;
+    const diff = prevRecord
+      ? computeMobileCuaTreeDiff(prevRecord.snapshotId, prevRecord.tree, parsed.tree)
+      : undefined;
+
+    return MobileCuaSnapshotResultSchema.parse({
+      snapshotId,
+      deviceId: device.deviceId,
+      platform: device.platform,
+      ...(liveFg ? { foregroundApp: liveFg } : {}),
+      ...(screenSize ? { screenSize } : {}),
+      driverUsed: captured.driverUsed,
+      tree: filteredTree,
+      ...(diff ? { diff } : {}),
+      redactedPasswordCount: parsed.redactedPasswordCount,
+      nodeCount: params.filter ? filteredTree.length : parsed.nodeCount,
+    });
+  }
+
+  public async snapshot(
+    rawParams: MobileCuaSnapshotInput,
+    opts?: { signal?: AbortSignal },
+  ): Promise<MobileCuaSnapshotResult> {
+    const params = MobileCuaSnapshotParamsSchema.parse(rawParams);
+    return this.withDeviceLock(params.deviceId, () => this.snapshotUnlocked(params, opts));
+  }
+
+  private async screenshotUnlocked(
+    params: MobileCuaScreenshotParams,
+    opts?: { signal?: AbortSignal; device?: MobileCuaDeviceInfo; onDriverCall?: () => void },
+  ): Promise<MobileCuaScreenshotResult> {
+    const device = opts?.device ?? (await this.resolveDevice(params.deviceId, { signal: opts?.signal }));
+    this.assertOperationAllowed(device, "screenshot");
+
+    opts?.onDriverCall?.();
+    const captured = await this.backend.captureScreenshot(device, {
+      format: params.format,
+      quality: params.quality,
+      maxWidth: params.maxWidth ?? this.policy.maxScreenshotWidth,
+      signal: opts?.signal,
+    });
+    const liveFg = captured.foregroundApp ?? device.foregroundApp;
+    if (liveFg) {
+      this.assertOperationAllowed({ ...device, foregroundApp: liveFg }, "screenshot");
+    }
+    if (captured.data.byteLength === 0) {
+      throw new MobileCuaError("DRIVER_UNAVAILABLE", "Captured mobile screenshot is empty");
+    }
+    if (captured.data.byteLength > MOBILE_CUA_MAX_SCREENSHOT_BYTES) {
+      throw new MobileCuaError(
+        "DRIVER_UNAVAILABLE",
+        `Captured mobile screenshot (${captured.data.byteLength} bytes) exceeds ${MOBILE_CUA_MAX_SCREENSHOT_BYTES} byte limit`,
+      );
+    }
+
+    const screenshotId = `mshot_${randomUUID().replaceAll("-", "").slice(0, 12)}`;
+    const imageSizePx = inspectImageDimensions(captured.data, captured.mimeType);
+    const screenSize = captured.screenSize ?? device.screenSize ?? imageSizePx;
+    this.recordScreenshot(device.deviceId, {
+      screenshotId,
+      imageSizePx,
+      screenSize,
+    });
+
+    return MobileCuaScreenshotResultSchema.parse({
+      screenshotId,
+      deviceId: device.deviceId,
+      platform: device.platform,
+      ...(liveFg ? { foregroundApp: liveFg } : {}),
+      mimeType: captured.mimeType,
+      base64: captured.data.toString("base64"),
+      byteSize: captured.data.byteLength,
+      ...(imageSizePx ? { imageSizePx } : {}),
+      ...(screenSize ? { screenSize } : {}),
+      driverUsed: captured.driverUsed,
+    });
+  }
+
+  public async screenshot(
+    rawParams: MobileCuaScreenshotInput,
+    opts?: { signal?: AbortSignal },
+  ): Promise<MobileCuaScreenshotResult> {
+    const params = MobileCuaScreenshotParamsSchema.parse(rawParams);
+    return this.withDeviceLock(params.deviceId, () => this.screenshotUnlocked(params, opts));
+  }
+
+  private resolveTargetNode(
+    deviceId: string,
+    target: string,
+    snapshotId?: string,
+  ): { node: MobileCuaElementNode; snapshot: StoredSnapshotRecord } {
+    const snap = this.findSnapshotRecord(deviceId, snapshotId);
+    if (!snap) {
+      throw new MobileCuaError(
+        "STALE_ELEMENT_REF",
+        snapshotId
+          ? `Snapshot "${snapshotId}" not found or evicted for device "${deviceId}"`
+          : `No snapshot cached for device "${deviceId}"; capture snapshot before targeting "${target}"`,
+      );
+    }
+    const node = snap.nodesByRef.get(target);
+    if (!node) {
+      throw new MobileCuaError(
+        "STALE_ELEMENT_REF",
+        `Element ref "${target}" not found in snapshot "${snap.snapshotId}"`,
+      );
+    }
+    return { node, snapshot: snap };
+  }
+
+  private resolvePointToDeviceCoords(
+    device: MobileCuaDeviceInfo,
+    point: MobileCuaPoint,
+  ): { x: number; y: number } {
+    const shot = this.findScreenshotRecord(device.deviceId, point.screenshotId);
+    const snap = this.findSnapshotRecord(device.deviceId);
+    const screen = device.screenSize ?? shot?.screenSize ?? snap?.screenSize ?? {
+      width: 1080,
+      height: 1920,
+    };
+
+    if (point.space === "screen_norm") {
+      return {
+        x: Math.round(point.x * screen.width),
+        y: Math.round(point.y * screen.height),
+      };
+    }
+
+    // image_px -> map proportionally to screenSize if screenshot was downscaled
+    if (shot?.imageSizePx && shot.imageSizePx.width > 0 && shot.imageSizePx.height > 0) {
+      return {
+        x: Math.round((point.x / shot.imageSizePx.width) * screen.width),
+        y: Math.round((point.y / shot.imageSizePx.height) * screen.height),
+      };
+    }
+    return { x: Math.round(point.x), y: Math.round(point.y) };
+  }
+
+  private resolveSwipeVector(
+    device: MobileCuaDeviceInfo,
+    params: MobileCuaActionParams,
+  ): { x: number; y: number; endX: number; endY: number } {
+    const snap = this.findSnapshotRecord(device.deviceId);
+    const screen = device.screenSize ?? snap?.screenSize ?? { width: 1080, height: 1920 };
+
+    if (params.point && params.endPoint) {
+      const start = this.resolvePointToDeviceCoords(device, params.point);
+      const end = this.resolvePointToDeviceCoords(device, params.endPoint);
+      return { x: start.x, y: start.y, endX: end.x, endY: end.y };
+    }
+
+    const dir = params.direction ?? "up";
+    const cx = Math.round(screen.width * 0.5);
+    const cy = Math.round(screen.height * 0.5);
+    const dx = Math.round(screen.width * 0.35);
+    const dy = Math.round(screen.height * 0.3);
+
+    switch (dir) {
+      case "up":
+        return { x: cx, y: Math.min(screen.height - 10, cy + dy), endX: cx, endY: Math.max(10, cy - dy) };
+      case "down":
+        return { x: cx, y: Math.max(10, cy - dy), endX: cx, endY: Math.min(screen.height - 10, cy + dy) };
+      case "left":
+        return { x: Math.min(screen.width - 10, cx + dx), y: cy, endX: Math.max(10, cx - dx), endY: cy };
+      case "right":
+        return { x: Math.max(10, cx - dx), y: cy, endX: Math.min(screen.width - 10, cx + dx), endY: cy };
+    }
+  }
+
+  private async actionUnlocked(
+    params: MobileCuaActionParams,
+    opts?: {
+      signal?: AbortSignal;
+      device?: MobileCuaDeviceInfo;
+      onDriverCall?: () => void;
+      onTypedText?: (text: string) => void;
+    },
+  ): Promise<MobileCuaActionResult> {
+    const device = opts?.device ?? (await this.resolveDevice(params.deviceId, { signal: opts?.signal }));
+    this.assertOperationAllowed(device, "write", params.appId);
+
+    // Refresh foreground app check before mutating ops when available
+    if (this.backend.getForegroundApp) {
+      const liveFg = await this.backend.getForegroundApp(device, { signal: opts?.signal }).catch(() => undefined);
+      if (liveFg) {
+        this.assertOperationAllowed({ ...device, foregroundApp: liveFg }, "write", params.appId);
+      }
+    }
+
+    let x: number | undefined;
+    let y: number | undefined;
+    let endX: number | undefined;
+    let endY: number | undefined;
+    let targetNode: MobileCuaElementNode | undefined;
+
+    if (params.target) {
+      const resolved = this.resolveTargetNode(device.deviceId, params.target, params.snapshotId);
+      targetNode = resolved.node;
+      if (params.action === "type_text" && targetNode.isPassword) {
+        throw new MobileCuaError(
+          "PASSWORD_FIELD_BLOCKED",
+          `Refusing type_text into password field "${params.target}"`,
+        );
+      }
+      if (targetNode.bounds) {
+        x = Math.round(targetNode.bounds.x + targetNode.bounds.width / 2);
+        y = Math.round(targetNode.bounds.y + targetNode.bounds.height / 2);
+      }
+    }
+
+    if (params.action === "type_text") {
+      if (params.text === undefined) {
+        throw new MobileCuaError("UNSUPPORTED_ACTION", "type_text requires `text`");
+      }
+      opts?.onTypedText?.(params.text);
+      // Even without explicit target, block if currently focused node in latest snapshot is a password field!
+      if (!targetNode) {
+        const latest = this.findSnapshotRecord(device.deviceId);
+        if (latest) {
+          for (const node of latest.nodesByRef.values()) {
+            if (node.focused && node.isPassword) {
+              throw new MobileCuaError(
+                "PASSWORD_FIELD_BLOCKED",
+                `Refusing type_text while password field "${node.ref}" is focused`,
+              );
+            }
+          }
+        }
+      }
+      // If a non-password target with bounds was supplied, tap it first to focus before typing
+      if (targetNode && x !== undefined && y !== undefined) {
+        opts?.onDriverCall?.();
+        await this.backend.executeAction(
+          { device, action: "tap", x, y, targetNode },
+          { signal: opts?.signal },
+        );
+      }
+    } else if (
+      params.action === "tap" ||
+      params.action === "double_tap" ||
+      params.action === "long_press"
+    ) {
+      if (params.point) {
+        const pt = this.resolvePointToDeviceCoords(device, params.point);
+        x = pt.x;
+        y = pt.y;
+      }
+      if (x === undefined || y === undefined) {
+        throw new MobileCuaError(
+          "UNSUPPORTED_ACTION",
+          `${params.action} requires either a target ref with bounds or a point`,
+        );
+      }
+    } else if (params.action === "swipe") {
+      const vec = this.resolveSwipeVector(device, params);
+      x = vec.x;
+      y = vec.y;
+      endX = vec.endX;
+      endY = vec.endY;
+    } else if (params.action === "press_key") {
+      if (!params.key) {
+        throw new MobileCuaError("UNSUPPORTED_ACTION", "press_key requires `key`");
+      }
+    } else if (params.action === "launch_app" || params.action === "stop_app") {
+      if (!params.appId) {
+        throw new MobileCuaError("UNSUPPORTED_ACTION", `${params.action} requires \`appId\``);
+      }
+      this.assertOperationAllowed(device, "write", params.appId);
+    } else if (params.action === "open_url") {
+      if (!params.url) {
+        throw new MobileCuaError("UNSUPPORTED_ACTION", "open_url requires `url`");
+      }
+      assertSafeMobileOpenUrl(params.url);
+    }
+
+    opts?.onDriverCall?.();
+    const res = await this.backend.executeAction(
+      {
+        device,
+        action: params.action,
+        ...(x !== undefined ? { x } : {}),
+        ...(y !== undefined ? { y } : {}),
+        ...(endX !== undefined ? { endX } : {}),
+        ...(endY !== undefined ? { endY } : {}),
+        ...(params.direction ? { direction: params.direction } : {}),
+        ...(params.durationMs !== undefined ? { durationMs: params.durationMs } : {}),
+        ...(params.text !== undefined ? { text: params.text } : {}),
+        ...(params.key !== undefined ? { key: params.key } : {}),
+        ...(params.appId !== undefined ? { appId: params.appId } : {}),
+        ...(params.url !== undefined ? { url: params.url } : {}),
+        ...(targetNode ? { targetNode } : {}),
+      },
+      { signal: opts?.signal },
+    );
+
+    let finalSnapshot: MobileCuaSnapshotResult | undefined;
+    let finalScreenshot: MobileCuaScreenshotResult | undefined;
+
+    if (params.finalObserve === "snapshot" || params.finalObserve === "delta_snapshot") {
+      finalSnapshot = await this.snapshotUnlocked(
+        MobileCuaSnapshotParamsSchema.parse({
+          deviceId: device.deviceId,
+          delta: params.finalObserve === "delta_snapshot",
+        }),
+        { signal: opts?.signal, device, onDriverCall: opts?.onDriverCall },
+      );
+    } else if (params.finalObserve === "screenshot") {
+      finalScreenshot = await this.screenshotUnlocked(
+        MobileCuaScreenshotParamsSchema.parse({ deviceId: device.deviceId }),
+        { signal: opts?.signal, device, onDriverCall: opts?.onDriverCall },
+      );
+    }
+
+    return MobileCuaActionResultSchema.parse({
+      ok: true,
+      action: params.action,
+      deviceId: device.deviceId,
+      platform: device.platform,
+      driverUsed: res.driverUsed,
+      ...(res.detail ? { detail: res.detail } : {}),
+      ...(finalSnapshot ? { finalSnapshot } : {}),
+      ...(finalScreenshot ? { finalScreenshot } : {}),
+    });
+  }
+
+  public async action(
+    rawParams: MobileCuaActionInput,
+    opts?: { signal?: AbortSignal },
+  ): Promise<MobileCuaActionResult> {
+    const params = MobileCuaActionParamsSchema.parse(rawParams);
+    const typedSecrets: string[] =
+      params.action === "type_text" && typeof params.text === "string" ? [params.text] : [];
+    try {
+      return await this.withDeviceLock(params.deviceId, () => this.actionUnlocked(params, opts));
+    } catch (err) {
+      if (typedSecrets.length > 0 && err instanceof Error) {
+        const scrubbed = scrubSensitiveString(err.message, typedSecrets);
+        if (err instanceof MobileCuaError) {
+          throw new MobileCuaError(err.code, scrubbed, err.details);
+        }
+        throw new Error(scrubbed);
+      }
+      throw err;
+    }
+  }
+
+  /**
+   * Executes a single-device sandboxed Code-Mode script under ONE outer `withDeviceLock(deviceId)`
+   * (zero deadlock), enforcing policy/password/foreground guards, redacting all typed inputs across
+   * logs/results/errors, and capturing compact `stateSummary` + optional `finalObserve`.
+   */
+  public async script(
+    rawParams: MobileCuaScriptInput,
+    opts?: { signal?: AbortSignal },
+  ): Promise<MobileCuaScriptResult> {
+    const params = MobileCuaScriptParamsSchema.parse(rawParams);
+    const startedAt = Date.now();
+
+    return this.withDeviceLock(params.deviceId, async () => {
+      const device = await this.resolveDevice(params.deviceId, { signal: opts?.signal });
+      this.assertOperationAllowed(device, "write");
+
+      const typedSecrets: string[] = [];
+      let driverCalls = 0;
+      let lastDriverUsed: MobileCuaDriverKind = device.driver;
+      let lastSnapshotId: string | undefined = this.findSnapshotRecord(device.deviceId)?.snapshotId;
+      let lastForegroundApp: string | undefined = device.foregroundApp;
+
+      const redactText = (text: string): string => scrubSensitiveString(text, typedSecrets);
+
+      const takeScriptSnapshot = async (
+        rawSnapOpts: unknown,
+        signal: AbortSignal,
+      ): Promise<MobileCuaSnapshotResult> => {
+        const obj =
+          rawSnapOpts && typeof rawSnapOpts === "object" && !Array.isArray(rawSnapOpts)
+            ? (rawSnapOpts as Record<string, unknown>)
+            : {};
+        const snapParams = MobileCuaSnapshotParamsSchema.parse({
+          deviceId: device.deviceId,
+          maxDepth: obj.maxDepth ?? params.snapshotMaxDepth ?? 12,
+          interactiveOnly: obj.interactiveOnly ?? params.snapshotInteractiveOnly ?? true,
+          delta: Boolean(obj.delta),
+          ...(typeof obj.baseSnapshotId === "string" ? { baseSnapshotId: obj.baseSnapshotId } : {}),
+          ...(obj.filter !== undefined ? { filter: obj.filter } : {}),
+        });
+        const snap = await this.snapshotUnlocked(snapParams, {
+          signal,
+          device,
+          onDriverCall: () => {
+            driverCalls += 1;
+          },
+        });
+        lastDriverUsed = snap.driverUsed;
+        lastSnapshotId = snap.snapshotId;
+        if (snap.foregroundApp) lastForegroundApp = snap.foregroundApp;
+        return snap;
+      };
+
+      const parseQuery = (raw: unknown): MobileCuaElementQuery & { timeoutMs?: number; intervalMs?: number } => {
+        if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+          return {};
+        }
+        const r = raw as Record<string, unknown>;
+        return {
+          ...(typeof r.role === "string" ? { role: r.role } : {}),
+          ...(typeof r.text === "string" ? { text: r.text } : {}),
+          ...(typeof r.textContains === "string" ? { textContains: r.textContains } : {}),
+          ...(typeof r.resourceId === "string" ? { resourceId: r.resourceId } : {}),
+          ...(typeof r.accessibilityId === "string" ? { accessibilityId: r.accessibilityId } : {}),
+          ...(typeof r.contentDescContains === "string"
+            ? { contentDescContains: r.contentDescContains }
+            : {}),
+          ...(typeof r.limit === "number" ? { limit: r.limit } : {}),
+          ...(typeof r.timeoutMs === "number" ? { timeoutMs: r.timeoutMs } : {}),
+          ...(typeof r.intervalMs === "number" ? { intervalMs: r.intervalMs } : {}),
+        };
+      };
+
+      const executeActionForScript = async (
+        actionParams: MobileCuaActionInput,
+        signal: AbortSignal,
+      ): Promise<MobileCuaActionResult> => {
+        const parsedAct = MobileCuaActionParamsSchema.parse({
+          ...actionParams,
+          deviceId: device.deviceId,
+          finalObserve: "none",
+        });
+        const actRes = await this.actionUnlocked(parsedAct, {
+          signal,
+          device,
+          onDriverCall: () => {
+            driverCalls += 1;
+          },
+          onTypedText: (txt) => {
+            if (txt.length > 0) typedSecrets.push(txt);
+          },
+        });
+        lastDriverUsed = actRes.driverUsed;
+        return actRes;
+      };
+
+      const runResult = await runSandboxedMobileCuaScript(
+        {
+          redactText,
+          isFatalSecurityError: (err) =>
+            err instanceof MobileCuaError && FATAL_SCRIPT_ERROR_CODES.has(err.code),
+          executeOp: async (
+            op: Exclude<MobileCuaScriptOpName, "sleep">,
+            args: unknown[],
+            opCtx: { signal: AbortSignal; remainingMs: number },
+          ) => {
+            const first = args[0];
+            const obj =
+              first && typeof first === "object" && !Array.isArray(first)
+                ? (first as Record<string, unknown>)
+                : {};
+            switch (op) {
+              case "snapshot":
+                return takeScriptSnapshot(first, opCtx.signal);
+              case "find": {
+                const snap = await takeScriptSnapshot({}, opCtx.signal);
+                return findMobileCuaElements(snap.tree, parseQuery(first));
+              }
+              case "exists": {
+                const snap = await takeScriptSnapshot({}, opCtx.signal);
+                return findMobileCuaElements(snap.tree, { ...parseQuery(first), limit: 1 }).length > 0;
+              }
+              case "waitFor": {
+                const q = parseQuery(first);
+                const waitMs = Math.min(
+                  Math.max(50, Math.trunc(q.timeoutMs ?? 3_000)),
+                  opCtx.remainingMs,
+                );
+                const pollMs = Math.max(50, Math.min(1_000, Math.trunc(q.intervalMs ?? 200)));
+                const waitDeadline = Date.now() + waitMs;
+                while (true) {
+                  const snap = await takeScriptSnapshot({}, opCtx.signal);
+                  const matches = findMobileCuaElements(snap.tree, { ...q, limit: 1 });
+                  if (matches.length > 0) {
+                    return matches[0]!;
+                  }
+                  if (Date.now() >= waitDeadline) {
+                    throw new Error(
+                      `waitFor timed out after ${waitMs}ms waiting for mobile element`,
+                    );
+                  }
+                  await sleepAbortable(
+                    Math.min(pollMs, Math.max(1, waitDeadline - Date.now())),
+                    opCtx.signal,
+                  );
+                }
+              }
+              case "tapMatch": {
+                const snap = await takeScriptSnapshot({}, opCtx.signal);
+                const matches = findMobileCuaElements(snap.tree, { ...parseQuery(first), limit: 1 });
+                if (matches.length === 0) {
+                  throw new Error("tapMatch found no matching mobile element");
+                }
+                const matched = matches[0]!;
+                return executeActionForScript(
+                  {
+                    deviceId: device.deviceId,
+                    action: "tap",
+                    target: matched.ref,
+                    snapshotId: snap.snapshotId,
+                  },
+                  opCtx.signal,
+                );
+              }
+              case "tap":
+              case "doubleTap":
+              case "longPress": {
+                const actionName =
+                  op === "tap" ? "tap" : op === "doubleTap" ? "double_tap" : "long_press";
+                const target =
+                  typeof first === "string"
+                    ? first
+                    : typeof obj.target === "string"
+                      ? obj.target
+                      : undefined;
+                return executeActionForScript(
+                  {
+                    deviceId: device.deviceId,
+                    action: actionName,
+                    ...(target ? { target } : {}),
+                    ...(typeof obj.snapshotId === "string" ? { snapshotId: obj.snapshotId } : {}),
+                    ...(obj.point !== undefined ? { point: obj.point as MobileCuaPoint } : {}),
+                    ...(typeof obj.durationMs === "number" ? { durationMs: obj.durationMs } : {}),
+                  },
+                  opCtx.signal,
+                );
+              }
+              case "swipe":
+                return executeActionForScript(
+                  {
+                    deviceId: device.deviceId,
+                    action: "swipe",
+                    ...(obj.point !== undefined ? { point: obj.point as MobileCuaPoint } : {}),
+                    ...(obj.endPoint !== undefined ? { endPoint: obj.endPoint as MobileCuaPoint } : {}),
+                    ...(typeof obj.direction === "string"
+                      ? { direction: obj.direction as MobileCuaActionParams["direction"] }
+                      : {}),
+                    ...(typeof obj.durationMs === "number" ? { durationMs: obj.durationMs } : {}),
+                  },
+                  opCtx.signal,
+                );
+              case "typeText": {
+                const text =
+                  typeof first === "string"
+                    ? first
+                    : typeof obj.text === "string"
+                      ? obj.text
+                      : undefined;
+                if (text === undefined) {
+                  throw new MobileCuaError("UNSUPPORTED_ACTION", "dev.typeText requires `text`");
+                }
+                return executeActionForScript(
+                  {
+                    deviceId: device.deviceId,
+                    action: "type_text",
+                    text,
+                    ...(typeof obj.target === "string" ? { target: obj.target } : {}),
+                    ...(typeof obj.snapshotId === "string" ? { snapshotId: obj.snapshotId } : {}),
+                  },
+                  opCtx.signal,
+                );
+              }
+              case "pressKey": {
+                const key =
+                  typeof first === "string"
+                    ? first
+                    : typeof obj.key === "string"
+                      ? obj.key
+                      : undefined;
+                if (!key) {
+                  throw new MobileCuaError("UNSUPPORTED_ACTION", "dev.pressKey requires `key`");
+                }
+                return executeActionForScript(
+                  { deviceId: device.deviceId, action: "press_key", key },
+                  opCtx.signal,
+                );
+              }
+              case "back":
+                return executeActionForScript(
+                  { deviceId: device.deviceId, action: "back" },
+                  opCtx.signal,
+                );
+              case "home":
+                return executeActionForScript(
+                  { deviceId: device.deviceId, action: "home" },
+                  opCtx.signal,
+                );
+              case "foregroundApp": {
+                if (this.backend.getForegroundApp) {
+                  driverCalls += 1;
+                  const fg = await this.backend.getForegroundApp(device, { signal: opCtx.signal });
+                  if (fg) lastForegroundApp = fg;
+                  return fg ?? null;
+                }
+                return lastForegroundApp ?? null;
+              }
+            }
+          },
+        },
+        {
+          script: params.script,
+          maxOps: params.maxOps,
+          timeoutMs: params.timeoutMs,
+          signal: opts?.signal,
+        },
+      );
+
+      let finalSnapshot: MobileCuaSnapshotResult | undefined;
+      let finalScreenshot: MobileCuaScreenshotResult | undefined;
+
+      if (params.finalObserve === "snapshot" || params.finalObserve === "delta_snapshot") {
+        finalSnapshot = await this.snapshotUnlocked(
+          MobileCuaSnapshotParamsSchema.parse({
+            deviceId: device.deviceId,
+            maxDepth: params.snapshotMaxDepth ?? 12,
+            interactiveOnly: params.snapshotInteractiveOnly ?? true,
+            delta: params.finalObserve === "delta_snapshot",
+          }),
+          {
+            signal: opts?.signal,
+            device,
+            onDriverCall: () => {
+              driverCalls += 1;
+            },
+          },
+        );
+        lastDriverUsed = finalSnapshot.driverUsed;
+        lastSnapshotId = finalSnapshot.snapshotId;
+        if (finalSnapshot.foregroundApp) lastForegroundApp = finalSnapshot.foregroundApp;
+      } else if (params.finalObserve === "screenshot") {
+        finalScreenshot = await this.screenshotUnlocked(
+          MobileCuaScreenshotParamsSchema.parse({
+            deviceId: device.deviceId,
+            format: params.screenshotFormat ?? "png",
+            ...(params.screenshotMaxWidth !== undefined
+              ? { maxWidth: params.screenshotMaxWidth }
+              : {}),
+          }),
+          {
+            signal: opts?.signal,
+            device,
+            onDriverCall: () => {
+              driverCalls += 1;
+            },
+          },
+        );
+        lastDriverUsed = finalScreenshot.driverUsed;
+        if (finalScreenshot.foregroundApp) lastForegroundApp = finalScreenshot.foregroundApp;
+      }
+
+      return MobileCuaScriptResultSchema.parse({
+        ok: true,
+        deviceId: device.deviceId,
+        platform: device.platform,
+        kind: device.kind,
+        ...(runResult.hasResult ? { result: runResult.result } : {}),
+        logs: runResult.logs,
+        stateSummary: {
+          deviceId: device.deviceId,
+          platform: device.platform,
+          kind: device.kind,
+          ...(lastForegroundApp ? { foregroundApp: lastForegroundApp } : {}),
+          driverUsed: lastDriverUsed,
+          opsExecuted: runResult.opsExecuted,
+          driverCalls,
+          durationMs: Math.max(0, Date.now() - startedAt),
+          ...(lastSnapshotId ? { lastSnapshotId } : {}),
+        },
+        ...(finalSnapshot ? { finalSnapshot } : {}),
+        ...(finalScreenshot ? { finalScreenshot } : {}),
+      });
+    });
+  }
+
+  public async dispose(): Promise<void> {
+    this.snapshotsByDevice.clear();
+    this.screenshotsByDevice.clear();
+    this.deviceCache.clear();
+  }
+}

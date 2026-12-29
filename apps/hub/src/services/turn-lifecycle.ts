@@ -25,6 +25,7 @@ import {
 } from "@nous/protocol";
 import type { HubContext, TurnLifecycleServiceFacade } from "../context.js";
 import { sanitizeDesktopCuaToolInput } from "../desktop-cua-helpers.js";
+import { sanitizeMobileCuaToolInput } from "../mobile-cua-helpers.js";
 import {
   extractDelegationLinkageFromRaw,
   extractMinimalBriefExcerpt,
@@ -270,7 +271,9 @@ export class TurnLifecycleService implements TurnLifecycleServiceFacade {
       return {
         ...restStartEvent,
         name: redactSecrets(event.name),
-        input: redactUnknownPayload(sanitizeDesktopCuaToolInput(event.name, event.input)),
+        input: redactUnknownPayload(
+          sanitizeMobileCuaToolInput(event.name, sanitizeDesktopCuaToolInput(event.name, event.input)),
+        ),
         toolCategory,
         ...(delegatedSessionId ? { delegatedSessionId } : {}),
         ...(batchId ? { batchId } : {}),

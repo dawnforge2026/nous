@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { DesktopCuaCapabilitiesSchema } from "./desktop-cua.js";
 import { McpToolGroupSchema } from "./knowledge.js";
+import { MobileCuaCapabilitiesSchema } from "./mobile-cua.js";
 
 export const PlatformSchema = z.enum(["linux", "darwin", "win32"]);
 export type Platform = z.infer<typeof PlatformSchema>;
@@ -114,6 +115,7 @@ export const NodeCapabilitiesSchema = z.object({
   chromiumAvailable: z.boolean().optional(),
   agentBrowserVersion: z.string().optional(),
   desktopCua: DesktopCuaCapabilitiesSchema.optional(),
+  mobileCua: MobileCuaCapabilitiesSchema.optional(),
   osSandbox: OsSandboxKindSchema.default("none"),
   cow: CowStrategySchema.default("none"),
 });
@@ -500,6 +502,7 @@ export const ToolCategorySchema = z.enum([
   "subagent",
   "browser",
   "computer",
+  "mobile",
   "other",
 ]);
 export type ToolCategory = z.infer<typeof ToolCategorySchema>;
@@ -513,6 +516,7 @@ export const ObservatoryLatencyCategorySchema = z.enum([
   "subagent",
   "browser",
   "computer",
+  "mobile",
   "approval_wait",
   "other",
 ]);
@@ -731,6 +735,18 @@ export function classifyToolCategory(toolName: string, rawInput?: unknown): Tool
     /^mcp:(?:[^:]+):(?:.*nous_computer_.*|.*desktop_cua.*)$/i.test(singleLine)
   ) {
     return "computer";
+  }
+
+  // 3b. Mobile CUA tools (Android / iOS automation; check before generic MCP)
+  if (
+    /(?:^|[:/__])(?:nous_mobile_[a-z0-9_]+|mobile_cua_[a-z0-9_]+)$/i.test(singleLine) ||
+    /^mobile\.(?:capabilities|devices|preflight|snapshot|screenshot|action|script)$/i.test(
+      singleLine,
+    ) ||
+    /^mcp__(?:[^_]|_(?!_))+__(?:.*nous_mobile_.*|.*mobile_cua.*)$/i.test(singleLine) ||
+    /^mcp:(?:[^:]+):(?:.*nous_mobile_.*|.*mobile_cua.*)$/i.test(singleLine)
+  ) {
+    return "mobile";
   }
 
   // 4. Generic MCP & Hub controlled tools (including Pi codemode sandbox)

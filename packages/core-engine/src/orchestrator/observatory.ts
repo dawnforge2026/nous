@@ -628,6 +628,8 @@ export class ObservatoryService {
           return "Browser";
         case "computer":
           return "Computer";
+        case "mobile":
+          return "Mobile";
         default:
           return classifyObservatoryToolCategory(toolName);
       }
