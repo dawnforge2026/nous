@@ -8,5 +8,6 @@ export * from "./trajectory-distiller.js";
 export * from "./templates.js";
 export * from "./recipes.js";
 export * from "./browser-flows.js";
+export * from "./desktop-flows.js";
 export * from "./memory-store.js";
 export * from "./knowledge-repo.js";

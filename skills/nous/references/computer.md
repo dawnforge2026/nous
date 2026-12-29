@@ -6,7 +6,7 @@ Use Nous Native Desktop CUA for opt-in accessibility tree inspection, redacted w
 
 ## Native MCP Tools for Bots (`nous_computer_*`)
 
-Agents running inside Nous sessions receive 13 native Hub-controlled MCP tools via `ControlledToolGateway`:
+Agents running inside Nous sessions receive 14 native Hub-controlled MCP tools via `ControlledToolGateway`:
 
 | MCP Tool | Key Parameters | Backing RPC | Security & Lifecycle |
 | :--- | :--- | :--- | :--- |
@@ -23,11 +23,12 @@ Agents running inside Nous sessions receive 13 native Hub-controlled MCP tools v
 | `nous_computer_move_resize` | `{ nodeId?, windowId, bounds }` | `computer.action` (`move_resize`) | Base **`L1`** + async `computer.preflight` (`write`). Updates window `{ x, y, width, height }`. |
 | `nous_computer_launch_app` | `{ nodeId?, appId }` | `computer.action` (`launch_app`) | Base **`L1`** + async `computer.preflight` (`write`, `appId` policy check): launches a desktop app by app name / Bundle ID / `.desktop` ID / executable path. **`L1`** on explicit `allowlistApps` with `allowWrite: true`, **`L2`** (per-app scoped) on other/unlisted apps in `allowlist_with_l2` mode, hard-denied on `APP_DENYLISTED` or unlisted in `allowlist_only`. |
 | `nous_computer_script` | `{ nodeId?, windowId, script, maxOps?, timeoutMs?, focusPolicy?, finalObserve?: "delta_snapshot"\|"snapshot"\|"screenshot"\|"none", screenshotFormat?, screenshotQuality?, screenshotMaxWidth?, snapshotMaxDepth?, snapshotInteractiveOnly? }` | `computer.script` | Base **`L1`** + async `computer.preflight` (`write`). Executes multi-step single-window JS inside an isolated `Worker` + `vm.Context` (`codeGeneration: { strings: false, wasm: false }`, `env: {}`) with frozen `win.*` helpers (`snapshot`, `find`, `exists`, `waitFor`, `click`, `doubleClick`, `rightClick`, `clickMatch`, `typeText`, `setValue`, `pressKey`, `scroll`, `focus`, `sleep`). Holds one outer per-window lock, pins OS process identity, redacts raw script & typed inputs from summaries/logs/results/SQLite, and materializes `finalScreenshot` as a 15m TTL `ArtifactRef` (zero raw `base64`). |
+| `nous_computer_flow` | `{ action: "list"\|"get"\|"save"\|"delete"\|"compile"\|"run"\|"heal", nodeId?, windowId?, slug?, flow?, save?, inputs?, startStepIndex?, timeoutMs?, focusPolicy?, finalObserve?, stepId?, stepIndex?, locators?, expectedVersion?, replayRemaining? }` | `computer.flow_compile`, `computer.flow_run` | Base **`L1`** (**`L0` hard-blocked with zero preflight RPC**). Stores secret-free compiled flows in private Knowledge Git (`desktop-flows/<slug>.json`, validated with `DesktopCuaFlowSchema` rejecting `@uN` refs + `assertNoSecrets`). `compile` requires `read` preflight; `run` and `heal(..., replayRemaining: true)` require `write` preflight and execute directly over the persistent OS helper (**0 LLM turns, 0 Worker spawns, 1 RPC**), enforcing strict OS `appId` pinning, input scrubbing, deterministic assertions, single-point `needs_heal` recovery (never downgrading hard security errors), and 15m TTL `ArtifactRef` screenshots. |
 
 ## Security, Policy & Isolation Invariants
 
 - **Default Disabled (`enabled: false`)**: `profile.json` `node.desktopCua.enabled` defaults to `false`; all desktop CUA operations fail closed with `DESKTOP_CUA_DISABLED` until explicitly enabled.
-- **`L0` Hard-Blocked**: All 13 `nous_computer_*` MCP tools have base level `L1`, so `L0` (non-owner / read-only) sessions are unconditionally blocked by `ControlledToolGateway`.
+- **`L0` Hard-Blocked**: All 14 `nous_computer_*` MCP tools have base level `L1`, so `L0` (non-owner / read-only) sessions are unconditionally blocked by `ControlledToolGateway`.
 - **Short-TTL `allow_l1`-Only Preflight Cache**: Hub caches ONLY `allowed: true && policyDecision === "allow_l1" && sensitiveCategory === "none"` window-scoped preflight results for `5_000` ms (bounded max 512 entries, keyed by `nodeId + connectionGen + windowId + operation`). `require_l2`, `deny`, sensitive categories, and `launch_app` are **NEVER** cached; entries immediately invalidate on `WINDOW_NOT_FOUND`, `APP_DENYLISTED`, `APP_NOT_ALLOWLISTED`, `DESKTOP_CUA_DISABLED`, or node disconnect/reconnect, while Node-side `DesktopCuaBridge` always re-evaluates local policy on every call.
 - **OS-Verified App Identity Only**: Policy matching inspects only OS-verified `bundleId` + canonical `executablePath` + `signingTeamId`/`codeSignValid` (macOS) or canonical `executablePath` + `packageFamilyName` (Windows) — **never** mutable window titles.
 - **`L1` Explicit `allowlistApps` vs Per-App `L2` Scoping**:
@@ -72,7 +73,21 @@ nous computer action --action launch_app --app com.apple.iphonesimulator [--node
 # 6. Execute a multi-step single-window Code-Mode script (1 RPC, compact stateSummary + finalObserve)
 nous computer script --window <windowId> --script 'await win.clickMatch({ role: "button", nameContains: "Search" }); await win.typeText({ text: "hello" }); await win.pressKey({ keys: ["Enter"] }); return await win.waitFor({ nameContains: "Results", timeoutMs: 2000 });' --final-observe delta_snapshot --json
 nous computer script --window <windowId> --script-file ./flow.js --max-ops 40 --timeout-ms 25000 --final-observe screenshot --json
+
+# 7. Compile, store, replay (0 LLM turns, 0 Worker spawns), and single-point self-heal Desktop Flows
+nous computer flow compile --window <windowId> --slug quick-search --title "Quick Search" --save --json
+nous computer flow list --json
+nous computer flow get quick-search --json
+nous computer flow run quick-search --window <windowId> --input query=hello --final-observe delta_snapshot --json
+nous computer flow heal quick-search --step-id step_3_click --locators-json '[{"strategy":"role_name","role":"button","name":"Run Search"}]' --expected-version 1 --replay-remaining --window <windowId> --input query=hello --json
+nous computer flow save quick-search --file ./quick-search.json --json
+nous computer flow delete quick-search --json
 ```
+
+### Compiled Desktop Flows: Stable AX/UIA Locators & Single-Point Self-Healing
+
+- **Ranked Multi-Candidate Locators (Zero `@uN` Refs)**: Every compiled step uses ranked stable locators (`role_name` -> `role_name_contains` -> `role_description` -> `name_exact` -> `path_roles` -> `window_norm_point`). Ephemeral `@uN` refs are strictly rejected by `DesktopCuaFlowLocatorSchema` and `KnowledgeRepo`.
+- **Single-Point Self-Healing (`needs_heal` -> `heal`)**: On minor UI label/layout drift, `computer.flow_run` stops at the drifted step, captures one compact redacted `recoverySnapshot`, and returns `status: "needs_heal"` with `healContext`. Patching ONLY the broken step via `nous_computer_flow(action="heal", ..., replayRemaining=true)` increments `version++` & `metadata.healCount++` in private Knowledge Git (`desktop-flows/<slug>.json`) and resumes from the healed step. Hard security/lifecycle errors (`APP_DENYLISTED`, `APP_NOT_ALLOWLISTED`, `PASSWORD_FIELD_BLOCKED`, `DESKTOP_SESSION_LOCKED`, `WINDOW_NOT_FOUND`, `ELEVATION_REQUIRED`, `CAPTURE_PROTECTED`, pinned process drift) **never** downgrade to `needs_heal` and always fail closed.
 
 ### Supported Actions (`DesktopCuaActionNameSchema`)
 

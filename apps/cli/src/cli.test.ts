@@ -3101,6 +3101,152 @@ describe("@nous/cli", () => {
           scriptFilePath,
         ]),
       ).rejects.toThrow(/exactly one of --script/);
+
+      // 4d. `computer flow` (`list|get|save|delete|compile|run|heal`)
+      requests.length = 0;
+      await runCliAgainstStub(["computer", "flow", "list"]);
+      expect(requests).toEqual([{ method: "GET", url: "/api/v1/computer/flows", body: undefined }]);
+
+      requests.length = 0;
+      await runCliAgainstStub(["computer", "flow", "get", "quick-search"]);
+      expect(requests).toEqual([
+        { method: "GET", url: "/api/v1/computer/flows/quick-search", body: undefined },
+      ]);
+
+      const flowFilePath = join(scriptFileDir, "quick-search.json");
+      writeFileSync(
+        flowFilePath,
+        JSON.stringify({
+          slug: "quick-search",
+          title: "Quick Search",
+          appId: "com.example.app",
+          steps: [{ id: "s1", op: "focus" }],
+        }),
+        "utf8",
+      );
+      requests.length = 0;
+      await runCliAgainstStub([
+        "computer",
+        "flow",
+        "save",
+        "quick-search",
+        "--file",
+        flowFilePath,
+        "--expected-version",
+        "1",
+      ]);
+      expect(requests).toEqual([
+        {
+          method: "PUT",
+          url: "/api/v1/computer/flows/quick-search",
+          body: {
+            flow: {
+              slug: "quick-search",
+              title: "Quick Search",
+              appId: "com.example.app",
+              steps: [{ id: "s1", op: "focus" }],
+            },
+            expectedVersion: 1,
+          },
+        },
+      ]);
+
+      requests.length = 0;
+      await runCliAgainstStub([
+        "computer",
+        "flow",
+        "compile",
+        "--window",
+        "win_101",
+        "--slug",
+        "quick-search",
+        "--node",
+        "node-mac",
+        "--title",
+        "Quick Search",
+        "--save",
+      ]);
+      expect(requests).toEqual([
+        {
+          method: "POST",
+          url: "/api/v1/nodes/node-mac/computer/flows/compile",
+          body: {
+            windowId: "win_101",
+            slug: "quick-search",
+            title: "Quick Search",
+            maxTrajectoryEntries: 64,
+            save: true,
+          },
+        },
+      ]);
+
+      requests.length = 0;
+      await runCliAgainstStub([
+        "computer",
+        "flow",
+        "run",
+        "quick-search",
+        "--window",
+        "win_101",
+        "--node",
+        "node-mac",
+        "--input",
+        "query=hello",
+        "--final-observe",
+        "none",
+      ]);
+      expect(requests).toEqual([
+        {
+          method: "POST",
+          url: "/api/v1/nodes/node-mac/computer/flows/quick-search/run",
+          body: {
+            windowId: "win_101",
+            inputs: { query: "hello" },
+            finalObserve: "none",
+          },
+        },
+      ]);
+
+      requests.length = 0;
+      await runCliAgainstStub([
+        "computer",
+        "flow",
+        "heal",
+        "quick-search",
+        "--step-id",
+        "s1",
+        "--locators-json",
+        '[{"strategy":"role_name","role":"button","name":"Run"}]',
+        "--expected-version",
+        "1",
+        "--replay-remaining",
+        "--window",
+        "win_101",
+        "--node",
+        "node-mac",
+      ]);
+      expect(requests).toEqual([
+        {
+          method: "POST",
+          url: "/api/v1/nodes/node-mac/computer/flows/quick-search/heal",
+          body: {
+            slug: "quick-search",
+            stepId: "s1",
+            locators: [{ strategy: "role_name", role: "button", name: "Run" }],
+            expectedVersion: 1,
+            replayRemaining: true,
+            windowId: "win_101",
+            finalObserve: "delta_snapshot",
+          },
+        },
+      ]);
+
+      requests.length = 0;
+      await runCliAgainstStub(["computer", "flow", "delete", "quick-search"]);
+      expect(requests).toEqual([
+        { method: "DELETE", url: "/api/v1/computer/flows/quick-search", body: undefined },
+      ]);
+      requests.length = 0;
       await expect(
         runCliAgainstStub([
           "computer",
@@ -3816,6 +3962,7 @@ describe("@nous/cli", () => {
       "nous_computer_move_resize",
       "nous_computer_launch_app",
       "nous_computer_script",
+      "nous_computer_flow",
     ];
     for (const tool of expectedMcpTools) {
       expect(CLI_SKILLS_MANUAL).toContain(tool);
@@ -3829,6 +3976,7 @@ describe("@nous/cli", () => {
       "nous computer screenshot",
       "nous computer action",
       "nous computer script",
+      "nous computer flow",
       "ArtifactRef",
       "INSECURE_TRANSPORT_BLOCKED",
       "APP_DENYLISTED",
@@ -3872,6 +4020,7 @@ describe("@nous/cli", () => {
       "nous computer screenshot",
       "nous computer action",
       "nous computer script",
+      "nous computer flow",
       "NousCuaHelper.app",
       "LSUIElement=true",
       "DESKTOP_SESSION_LOCKED",

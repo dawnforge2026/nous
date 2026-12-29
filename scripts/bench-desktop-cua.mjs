@@ -1,10 +1,13 @@
 #!/usr/bin/env node
 /**
- * Offline deterministic benchmark for Desktop CUA Efficiency PR-1:
+ * Offline deterministic benchmark for Desktop CUA Efficiency PR-1 & PR-2:
  *   1. Legacy atomic MCP calls (uncached preflight: 10 steps = 20 Hub<->Node RPCs)
  *   2. Atomic MCP calls with Hub allow_l1 preflight cache (10 steps = 11 Hub<->Node RPCs)
  *   3. PR-1 Code-Mode `nous_computer_script` (10 steps = 1 Hub<->Node RPC + 1 LLM turn,
  *      returning `delta_snapshot` + `stateSummary`)
+ *   4. PR-2 Compiled 0-LLM Desktop Flow `nous_computer_flow` (10 steps = 0 LLM turns,
+ *      1 Hub<->Node RPC, 0 Worker spawns, post-condition assertions verified)
+ *   5. PR-2 Drift -> Single-Point Self-Heal -> Replay Remaining (`needs_heal` -> `heal(v1->v2)` -> `completed`)
  *
  * Uses a real loopback HubServer + NodeAgent + persistent NDJSON mock Desktop CUA helper.
  * Cleans up all temporary directories on exit.
@@ -56,6 +59,9 @@ const WINDOW = {
 
 let snapSeq = 0;
 let helperCalls = 0;
+let submitLabel = "Submit";
+let queryValue = "";
+let statusValue = "Idle";
 
 const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
 rl.on("line", (line) => {
@@ -104,7 +110,7 @@ rl.on("line", (line) => {
             ref: "@u2",
             role: "text_field",
             name: "Query",
-            value: "",
+            value: queryValue,
             interactive: true,
             enabled: true,
             bounds: { x: 120, y: 10, width: 240, height: 32 },
@@ -112,10 +118,19 @@ rl.on("line", (line) => {
           {
             ref: "@u3",
             role: "button",
-            name: "Submit",
+            name: submitLabel,
             interactive: true,
             enabled: true,
             bounds: { x: 370, y: 10, width: 90, height: 32 },
+          },
+          {
+            ref: "@u4",
+            role: "static_text",
+            name: "Status",
+            value: statusValue,
+            interactive: false,
+            enabled: true,
+            bounds: { x: 10, y: 60, width: 300, height: 24 },
           },
         ],
         ...(isDelta
@@ -124,24 +139,35 @@ rl.on("line", (line) => {
                 baseSnapshotId: req.params.baseSnapshotId,
                 added: [],
                 removedRefs: [],
-                changed: [{ ref: "@u2", fields: { value: "bench-query" } }],
+                changed: [{ ref: "@u2", fields: { value: queryValue || "bench-query" } }],
               },
             }
           : {}),
         redactedPasswordCount: 0,
-        nodeCount: 3,
+        nodeCount: 4,
       });
       break;
     }
-    case "action":
+    case "action": {
+      const act = req.params?.action;
+      if (act === "press_key" && Array.isArray(req.params?.keys) && req.params.keys[0] === "__BENCH_DRIFT__") {
+        submitLabel = "Run Search";
+      }
+      if ((act === "type_text" || act === "set_value") && typeof req.params?.text === "string") {
+        queryValue = req.params.text;
+      }
+      if (act === "click" && req.params?.target === "@u3") {
+        statusValue = "Done:" + queryValue;
+      }
       reply({
         ok: true,
-        action: req.params?.action ?? "click",
+        action: act ?? "click",
         windowId: req.params?.windowId ?? WINDOW.windowId,
         tierUsed: "a11y_semantic",
         focusChanged: false,
       });
       break;
+    }
     case "shutdown":
       reply({ ok: true });
       process.exit(0);
@@ -211,6 +237,34 @@ await win.pressKey({ keys: ["Enter"] });
 await win.click({ target: "@u3" });
 return { completed: 10 };
 `.trim();
+
+const COMPILED_10_STEP_FLOW = {
+  slug: "bench-10step",
+  version: 1,
+  title: "Bench 10-Step Compiled Desktop Flow",
+  appId: "com.example.benchapp",
+  platform: "any",
+  inputs: [
+    { key: "query1", type: "string", required: true },
+    { key: "query2", type: "string", required: true },
+  ],
+  steps: [
+    { id: "s1", op: "click", locators: [{ strategy: "role_name", role: "button", name: "Search" }] },
+    { id: "s2", op: "type_text", locators: [{ strategy: "role_name", role: "text_field", name: "Query" }], value: "{{inputs.query1}}" },
+    { id: "s3", op: "press_key", keys: ["Tab"] },
+    { id: "s4", op: "click", locators: [{ strategy: "role_name", role: "button", name: "Submit" }], timeoutMs: 200 },
+    { id: "s5", op: "set_value", locators: [{ strategy: "role_name", role: "text_field", name: "Query" }], value: "{{inputs.query2}}" },
+    { id: "s6", op: "scroll", direction: "down", amount: 240 },
+    { id: "s7", op: "focus" },
+    { id: "s8", op: "click", locators: [{ strategy: "role_name", role: "button", name: "Search" }] },
+    { id: "s9", op: "press_key", keys: ["Enter"] },
+    { id: "s10", op: "click", locators: [{ strategy: "role_name", role: "button", name: "Submit" }], timeoutMs: 200 },
+  ],
+  assertions: [
+    { kind: "window_title_contains", expected: "BenchApp" },
+    { kind: "element_value_contains", locators: [{ strategy: "role_name", role: "static_text", name: "Status" }], expected: "Done:" },
+  ],
+};
 
 async function main() {
   const workRoot = realpathSync(mkdtempSync(join(tmpdir(), "nous-bench-cua-")));
@@ -313,8 +367,6 @@ async function main() {
     }
 
     // 3. PR-1 Code-Mode nous_computer_script (10 steps = 1 Hub<->Node RPC with warm preflight + 1 LLM turn)
-    // Prime allow_l1 preflight cache once so we measure steady-state script RPC (1 RPC),
-    // and also record cold-preflight script RPC count (2 RPCs).
     hub.desktopCuaPreflightCache.clear();
     rpcCounter = 0;
     await callMcpTool(hub, baseUrl, session.id, "nous_computer_script", {
@@ -346,9 +398,104 @@ async function main() {
       codeModeHelperCallsPerRun = res.stateSummary?.helperCalls ?? 0;
     }
 
+    // 4. PR-2 Compiled 0-LLM Desktop Flow (0 LLM turns, 1 Hub<->Node RPC, 0 Worker spawns, assertions verified)
+    await callMcpTool(hub, baseUrl, session.id, "nous_computer_flow", {
+      action: "save",
+      flow: COMPILED_10_STEP_FLOW,
+    });
+
+    hub.desktopCuaPreflightCache.clear();
+    rpcCounter = 0;
+    await callMcpTool(hub, baseUrl, session.id, "nous_computer_flow", {
+      action: "run",
+      slug: "bench-10step",
+      windowId: "win-bench-1",
+      inputs: { query1: "bench-query", query2: "bench-query-2" },
+      finalObserve: "delta_snapshot",
+    });
+    const compiledFlowColdRpcs = rpcCounter;
+
+    let compiledFlowTotalMs = 0;
+    let compiledFlowRpcPerRun = 0;
+    let compiledFlowHelperCallsPerRun = 0;
+    let compiledAssertionsPassed = 0;
+    for (let i = 0; i < ITERATIONS; i++) {
+      rpcCounter = 0;
+      const t0 = performance.now();
+      const res = await callMcpTool(hub, baseUrl, session.id, "nous_computer_flow", {
+        action: "run",
+        slug: "bench-10step",
+        windowId: "win-bench-1",
+        inputs: { query1: "bench-query", query2: "bench-query-2" },
+        finalObserve: "delta_snapshot",
+      });
+      if (res.status !== "completed") {
+        throw new Error(`Expected compiled flow completed, got ${JSON.stringify(res)}`);
+      }
+      compiledFlowTotalMs += performance.now() - t0;
+      compiledFlowRpcPerRun = rpcCounter;
+      compiledFlowHelperCallsPerRun = res.helperCalls ?? 0;
+      compiledAssertionsPassed = res.assertionsPassed ?? 0;
+    }
+
+    // 5. PR-2 Drift -> Single-Point Heal (v1 -> v2) -> Replay Remaining -> Completed PASS
+    await callMcpTool(hub, baseUrl, session.id, "nous_computer_flow", {
+      action: "save",
+      flow: {
+        slug: "bench-drift-heal",
+        version: 1,
+        title: "Bench Drift Heal Flow",
+        appId: "com.example.benchapp",
+        platform: "any",
+        inputs: [{ key: "query", type: "string", required: true }],
+        steps: [
+          { id: "h1_search", op: "click", locators: [{ strategy: "role_name", role: "button", name: "Search" }] },
+          { id: "h2_type", op: "type_text", locators: [{ strategy: "role_name", role: "text_field", name: "Query" }], value: "{{inputs.query}}" },
+          { id: "h3_submit", op: "click", locators: [{ strategy: "role_name", role: "button", name: "Submit" }], timeoutMs: 150 },
+        ],
+        assertions: [
+          { kind: "element_value_contains", locators: [{ strategy: "role_name", role: "static_text", name: "Status" }], expected: "Done:" },
+        ],
+      },
+    });
+    // Trigger UI label drift ("Submit" -> "Run Search")
+    await callMcpTool(hub, baseUrl, session.id, "nous_computer_press_key", {
+      windowId: "win-bench-1",
+      keys: ["__BENCH_DRIFT__"],
+    });
+    rpcCounter = 0;
+    const tHealStart = performance.now();
+    const drifted = await callMcpTool(hub, baseUrl, session.id, "nous_computer_flow", {
+      action: "run",
+      slug: "bench-drift-heal",
+      windowId: "win-bench-1",
+      inputs: { query: "healed-query" },
+      finalObserve: "none",
+    });
+    if (drifted.status !== "needs_heal" || drifted.healContext?.failedStepId !== "h3_submit") {
+      throw new Error(`Expected needs_heal at h3_submit, got ${JSON.stringify(drifted)}`);
+    }
+    const healed = await callMcpTool(hub, baseUrl, session.id, "nous_computer_flow", {
+      action: "heal",
+      slug: "bench-drift-heal",
+      stepId: "h3_submit",
+      expectedVersion: 1,
+      locators: [{ strategy: "role_name", role: "button", name: "Run Search" }],
+      replayRemaining: true,
+      windowId: "win-bench-1",
+      inputs: { query: "healed-query" },
+      finalObserve: "none",
+    });
+    const driftHealTotalMs = performance.now() - tHealStart;
+    const driftHealRpcs = rpcCounter;
+    if (healed.flow?.version !== 2 || healed.runResult?.status !== "completed") {
+      throw new Error(`Expected healed v2 completed, got ${JSON.stringify(healed)}`);
+    }
+
     const legacyAvgMs = legacyTotalMs / ITERATIONS;
     const cachedAvgMs = cachedTotalMs / ITERATIONS;
     const codeModeAvgMs = codeModeTotalMs / ITERATIONS;
+    const compiledFlowAvgMs = compiledFlowTotalMs / ITERATIONS;
 
     const report = {
       stepsPerWorkflow: 10,
@@ -357,6 +504,7 @@ async function main() {
         {
           mode: "legacy_atomic_uncached_preflight",
           llmTurns: 10,
+          workerSpawns: 0,
           rpcCount: legacyRpcPerRun,
           helperCalls: legacyHelperCallsPerRun,
           totalMs: Number(legacyAvgMs.toFixed(2)),
@@ -366,6 +514,7 @@ async function main() {
         {
           mode: "atomic_with_allow_l1_preflight_cache",
           llmTurns: 10,
+          workerSpawns: 0,
           rpcCount: cachedRpcPerRun,
           helperCalls: cachedHelperCallsPerRun,
           totalMs: Number(cachedAvgMs.toFixed(2)),
@@ -375,6 +524,7 @@ async function main() {
         {
           mode: "code_mode_nous_computer_script",
           llmTurns: 1,
+          workerSpawns: 1,
           rpcCount: codeModeRpcPerRun,
           coldPreflightRpcCount: codeModeColdRpcs,
           helperCalls: codeModeHelperCallsPerRun,
@@ -382,6 +532,30 @@ async function main() {
           msPerOp: Number((codeModeAvgMs / 10).toFixed(2)),
           rpcReductionFactor: Number((legacyRpcPerRun / Math.max(1, codeModeRpcPerRun)).toFixed(2)),
           speedupFactor: Number((legacyAvgMs / Math.max(0.01, codeModeAvgMs)).toFixed(2)),
+        },
+        {
+          mode: "compiled_0llm_desktop_flow",
+          llmTurns: 0,
+          workerSpawns: 0,
+          rpcCount: compiledFlowRpcPerRun,
+          coldPreflightRpcCount: compiledFlowColdRpcs,
+          helperCalls: compiledFlowHelperCallsPerRun,
+          assertionsPassed: compiledAssertionsPassed,
+          totalMs: Number(compiledFlowAvgMs.toFixed(2)),
+          msPerOp: Number((compiledFlowAvgMs / 10).toFixed(2)),
+          rpcReductionFactor: Number((legacyRpcPerRun / Math.max(1, compiledFlowRpcPerRun)).toFixed(2)),
+          speedupFactor: Number((legacyAvgMs / Math.max(0.01, compiledFlowAvgMs)).toFixed(2)),
+        },
+        {
+          mode: "desktop_flow_drift_heal_replay",
+          llmTurns: 1,
+          workerSpawns: 0,
+          rpcCount: driftHealRpcs,
+          driftedStepId: drifted.healContext.failedStepId,
+          healedVersion: healed.flow.version,
+          finalStatus: healed.runResult.status,
+          assertionsPassed: healed.runResult.assertionsPassed,
+          totalMs: Number(driftHealTotalMs.toFixed(2)),
         },
       ],
     };

@@ -475,7 +475,7 @@ describe("v0.7.4 Part D Hub: Desktop CUA MCP Tools, Async Per-App L2, Transport 
     ).toEqual({ text: "keep-me" });
   });
 
-  it("[MCP 13 Tools] registers all 13 nous_computer_* tools at base L1, executes full L1 allowlisted workflow, caches allow_l1 preflight & stores 15m TTL screenshot ArtifactRef (zero base64)", async () => {
+  it("[MCP 14 Tools] registers all 14 nous_computer_* tools at base L1, executes full L1 allowlisted workflow, caches allow_l1 preflight & stores 15m TTL screenshot ArtifactRef (zero base64)", async () => {
     const { hub, baseUrl, wsUrl, workspaceDir } = await startHub();
     const { calls } = await connectMockNode({
       wsUrl,
@@ -549,12 +549,13 @@ describe("v0.7.4 Part D Hub: Desktop CUA MCP Tools, Async Per-App L2, Transport 
 
     const { sessionId } = createSessionForNode(hub, "node-cua-l1", { permissionLevel: "L1" });
 
-    // Verify all 13 tools are listed with base level L1
+    // Verify all 14 tools are listed with base level L1
     const toolSpecs = hub.tools.listTools().filter((t) => t.name.startsWith("nous_computer_"));
     expect(toolSpecs.map((t) => t.name).sort()).toEqual([
       "nous_computer_apps",
       "nous_computer_capabilities",
       "nous_computer_click",
+      "nous_computer_flow",
       "nous_computer_focus",
       "nous_computer_launch_app",
       "nous_computer_move_resize",
@@ -749,7 +750,7 @@ describe("v0.7.4 Part D Hub: Desktop CUA MCP Tools, Async Per-App L2, Transport 
     expect(preflightOps).toEqual(["read", "screenshot", "write", "write"]);
   });
 
-  it("[L0 Hard-Block] blocks ALL 13 nous_computer_* MCP tools in L0 sessions with ZERO node RPCs", async () => {
+  it("[L0 Hard-Block] blocks ALL 14 nous_computer_* MCP tools in L0 sessions with ZERO node RPCs", async () => {
     const { hub, baseUrl, wsUrl, workspaceDir } = await startHub();
     const { calls } = await connectMockNode({
       wsUrl,
@@ -776,6 +777,8 @@ describe("v0.7.4 Part D Hub: Desktop CUA MCP Tools, Async Per-App L2, Transport 
       ["nous_computer_move_resize", { windowId: "win-sim-1", bounds: { x: 0, y: 0, width: 300, height: 200 } }],
       ["nous_computer_launch_app", { appId: "com.apple.iphonesimulator" }],
       ["nous_computer_script", { windowId: "win-sim-1", script: "await win.focus();" }],
+      ["nous_computer_flow", { action: "list" }],
+      ["nous_computer_flow", { action: "run", slug: "quick-search", windowId: "win-sim-1" }],
     ];
 
     for (const [toolName, args] of invocations) {
@@ -1427,6 +1430,7 @@ describe("v0.7.4 Part D Hub: Desktop CUA MCP Tools, Async Per-App L2, Transport 
       ["nous_computer_click", { windowId: "win-sim-1", target: "@u1" }],
       ["nous_computer_launch_app", { appId: "com.apple.iphonesimulator" }],
       ["nous_computer_script", { windowId: "win-sim-1", script: "await win.focus();" }],
+      ["nous_computer_flow", { action: "compile", windowId: "win-sim-1", slug: "demo-flow" }],
     ] as Array<[string, Record<string, unknown>]>) {
       const res = await callMcpTool(baseUrl, hub, sessionId, tool, args);
       expect(res.isError).toBe(true);
@@ -1895,5 +1899,263 @@ describe("v0.7.4 Part D Hub: Desktop CUA MCP Tools, Async Per-App L2, Transport 
     const restShotDl = await fetch(restScriptArt.downloadUrl!);
     expect(restShotDl.status).toBe(200);
     expect(Buffer.from(await restShotDl.arrayBuffer()).equals(SAMPLE_PNG_BYTES)).toBe(true);
+  });
+
+  it("[PR-2 Compiled Flows] supports nous_computer_flow MCP & REST CRUD/compile/run/heal, redacts flow inputs in L2 approvals, and materializes 15m TTL screenshot ArtifactRef", async () => {
+    // 1. sanitizeDesktopCuaToolInput redacts runtime `inputs` on nous_computer_flow & computer.flow_run
+    expect(
+      sanitizeDesktopCuaToolInput("nous_computer_flow", {
+        action: "run",
+        slug: "my-flow",
+        windowId: "win-1",
+        inputs: { query: "top-secret-flow-input", count: 42 },
+      }),
+    ).toEqual({
+      action: "run",
+      slug: "my-flow",
+      windowId: "win-1",
+      inputs: {
+        query: "[redacted input, 21 chars]",
+        count: "[redacted input, 2 chars]",
+      },
+    });
+    expect(
+      sanitizeDesktopCuaToolInput("computer.flow_run", {
+        params: { windowId: "win-1", inputs: { token: "secret-abc" } },
+      }),
+    ).toEqual({
+      params: { windowId: "win-1", inputs: { token: "[redacted input, 10 chars]" } },
+    });
+
+    const { hub, baseUrl, wsUrl, workspaceDir } = await startHub();
+    const authHeaders = {
+      authorization: "Bearer test-hub-token",
+      "content-type": "application/json",
+    };
+
+    const compiledFlowSample = {
+      slug: "sim-search",
+      version: 1,
+      title: "Simulator Search",
+      appId: SIMULATOR_APP.appId,
+      platform: "darwin",
+      inputs: [{ key: "query", type: "string", required: true }],
+      steps: [
+        {
+          id: "step_1_click",
+          op: "click",
+          locators: [{ strategy: "role_name", role: "button", name: "Search" }],
+        },
+        {
+          id: "step_2_type",
+          op: "type_text",
+          locators: [{ strategy: "role_name", role: "text_field", name: "Query" }],
+          value: "{{inputs.query}}",
+        },
+      ],
+      assertions: [],
+    };
+
+    const seenFlowRuns: Array<Record<string, unknown>> = [];
+
+    await connectMockNode({
+      wsUrl,
+      nodeId: "node-cua-flow",
+      allowedRoots: [workspaceDir],
+      onRpc: (method, params) => {
+        if (method === "computer.preflight") {
+          const winId = String(params.windowId ?? "");
+          if (winId === "win-flow-l2") {
+            return {
+              allowed: true,
+              policyDecision: "require_l2",
+              denyAllowSession: true,
+              app: SIMULATOR_APP,
+              windowTitle: "L2 Flow Window",
+            } satisfies DesktopCuaPreflightResult;
+          }
+          return {
+            allowed: true,
+            policyDecision: "allow_l1",
+            denyAllowSession: false,
+            app: SIMULATOR_APP,
+            windowTitle: "Sim Window",
+          } satisfies DesktopCuaPreflightResult;
+        }
+        if (method === "computer.flow_compile") {
+          return {
+            ...compiledFlowSample,
+            slug: String(params.slug ?? "sim-search"),
+          };
+        }
+        if (method === "computer.flow_run") {
+          seenFlowRuns.push(params);
+          const flowObj = params.flow as { slug: string; version: number; steps: unknown[] };
+          return {
+            status: "completed",
+            slug: flowObj.slug,
+            version: flowObj.version,
+            windowId: String(params.windowId ?? "win-sim-1"),
+            app: SIMULATOR_APP,
+            stepsExecuted: flowObj.steps.length - Number(params.startStepIndex ?? 0),
+            totalSteps: flowObj.steps.length,
+            assertionsPassed: 0,
+            totalAssertions: 0,
+            helperCalls: 2,
+            durationMs: 14,
+            outputs: {},
+            stateSummary: {
+              windowId: String(params.windowId ?? "win-sim-1"),
+              appId: SIMULATOR_APP.appId,
+              windowTitle: "Sim Window",
+              focused: true,
+              opsExecuted: flowObj.steps.length - Number(params.startStepIndex ?? 0),
+              helperCalls: 2,
+              durationMs: 14,
+            },
+            ...(params.finalObserve === "screenshot"
+              ? { finalScreenshot: SAMPLE_SCREENSHOT }
+              : { finalSnapshot: SAMPLE_SNAPSHOT }),
+          };
+        }
+        throw new Error(`Unexpected RPC: ${method}`);
+      },
+    });
+
+    const { sessionId } = createSessionForNode(hub, "node-cua-flow", { permissionLevel: "L1" });
+
+    // 2. Compile + save via MCP nous_computer_flow
+    const compiled = await callMcpTool(baseUrl, hub, sessionId, "nous_computer_flow", {
+      action: "compile",
+      windowId: "win-sim-1",
+      slug: "sim-search",
+      save: true,
+    });
+    expect(compiled.isError).toBe(false);
+    expect(compiled.data?.saved).toBe(true);
+    expect((compiled.data?.flow as { version: number }).version).toBe(1);
+
+    // 3. List & Get via MCP
+    const listed = await callMcpTool(baseUrl, hub, sessionId, "nous_computer_flow", {
+      action: "list",
+    });
+    expect(listed.isError).toBe(false);
+    expect((listed.data?.flows as Array<{ slug: string }>).map((f) => f.slug)).toEqual([
+      "sim-search",
+    ]);
+
+    const got = await callMcpTool(baseUrl, hub, sessionId, "nous_computer_flow", {
+      action: "get",
+      slug: "sim-search",
+    });
+    expect(got.isError).toBe(false);
+    expect((got.data?.flow as { slug: string }).slug).toBe("sim-search");
+
+    // 4. Run with finalObserve: "screenshot" -> 15m TTL ArtifactRef (zero base64)
+    const runRes = await callMcpTool(baseUrl, hub, sessionId, "nous_computer_flow", {
+      action: "run",
+      slug: "sim-search",
+      windowId: "win-sim-1",
+      inputs: { query: "hello" },
+      finalObserve: "screenshot",
+      screenshotFormat: "png",
+    });
+    expect(runRes.isError).toBe(false);
+    expect(runRes.text).not.toContain(SAMPLE_PNG_BASE64);
+    const runShot = runRes.data?.finalScreenshot as Record<string, unknown>;
+    expect(runShot?.base64).toBeUndefined();
+    const runArt = ArtifactRefSchema.parse(runShot?.artifact);
+    expect(runArt.downloadUrl).toBeTruthy();
+
+    // 5. Heal step_1_click (v1 -> v2) with replayRemaining: true -> starts at startStepIndex=0 and bumps healCount=1
+    const healed = await callMcpTool(baseUrl, hub, sessionId, "nous_computer_flow", {
+      action: "heal",
+      slug: "sim-search",
+      stepId: "step_1_click",
+      expectedVersion: 1,
+      locators: [{ strategy: "role_name", role: "button", name: "Find" }],
+      replayRemaining: true,
+      windowId: "win-sim-1",
+      inputs: { query: "hello" },
+      finalObserve: "screenshot",
+    });
+    expect(healed.isError).toBe(false);
+    expect(healed.text).not.toContain(SAMPLE_PNG_BASE64);
+    const healedFlow = healed.data?.flow as {
+      version: number;
+      metadata?: { healCount?: number; lastHealedStepId?: string };
+    };
+    expect(healedFlow.version).toBe(2);
+    expect(healedFlow.metadata?.healCount).toBe(1);
+    expect(healedFlow.metadata?.lastHealedStepId).toBe("step_1_click");
+    expect(seenFlowRuns.at(-1)?.startStepIndex).toBe(0);
+
+    // 6. Per-app L2 approval for nous_computer_flow redacts runtime `inputs` values!
+    const seenApprovals: Array<Record<string, unknown>> = [];
+    const unsub = hub.eventBus.onDurable((evt) => {
+      if (evt.kind === "approval_req" && evt.sessionId === sessionId) {
+        const p = evt.payload as Record<string, unknown> & { approvalId: string };
+        seenApprovals.push(p);
+        queueMicrotask(() => {
+          hub.orchestrator.resolveApproval({
+            approvalId: p.approvalId,
+            sessionId,
+            decision: "allow_once",
+            resolvedBy: "owner",
+            dispatchToNode: false,
+          });
+        });
+      }
+    });
+    cleanups.push(unsub);
+
+    const secretQuery = "SecretFlowInputValue_5599";
+    const l2Run = await callMcpTool(baseUrl, hub, sessionId, "nous_computer_flow", {
+      action: "run",
+      slug: "sim-search",
+      windowId: "win-flow-l2",
+      inputs: { query: secretQuery },
+    });
+    expect(l2Run.isError).toBe(false);
+    expect(seenApprovals).toHaveLength(1);
+    expect(JSON.stringify(seenApprovals[0])).not.toContain(secretQuery);
+
+    // 7. REST APIs: list, get, PUT (with 409 version conflict), run, heal, delete
+    const restList = await fetch(`${baseUrl}/api/v1/computer/flows`, { headers: authHeaders });
+    expect(restList.status).toBe(200);
+    expect(((await restList.json()) as { flows: Array<{ slug: string }> }).flows).toHaveLength(1);
+
+    const restConflict = await fetch(`${baseUrl}/api/v1/computer/flows/sim-search`, {
+      method: "PUT",
+      headers: authHeaders,
+      body: JSON.stringify({ flow: { ...compiledFlowSample, version: 3 }, expectedVersion: 1 }),
+    });
+    expect(restConflict.status).toBe(409);
+
+    const restRun = await fetch(
+      `${baseUrl}/api/v1/nodes/node-cua-flow/computer/flows/sim-search/run`,
+      {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({
+          windowId: "win-sim-1",
+          inputs: { query: "via-rest" },
+          finalObserve: "screenshot",
+        }),
+      },
+    );
+    expect(restRun.status).toBe(200);
+    const restRunText = await restRun.text();
+    expect(restRunText).not.toContain(SAMPLE_PNG_BASE64);
+
+    const restDelete = await fetch(`${baseUrl}/api/v1/computer/flows/sim-search`, {
+      method: "DELETE",
+      headers: authHeaders,
+    });
+    expect(restDelete.status).toBe(200);
+    const restAfterDel = await fetch(`${baseUrl}/api/v1/computer/flows/sim-search`, {
+      headers: authHeaders,
+    });
+    expect(restAfterDel.status).toBe(404);
   });
 });

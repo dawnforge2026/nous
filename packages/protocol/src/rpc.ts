@@ -34,6 +34,8 @@ import {
   DesktopCuaActionParamsSchema,
   DesktopCuaAppsParamsSchema,
   DesktopCuaCapabilitiesParamsSchema,
+  DesktopCuaFlowCompileParamsSchema,
+  DesktopCuaFlowRunParamsSchema,
   DesktopCuaPreflightParamsSchema,
   DesktopCuaScreenshotParamsSchema,
   DesktopCuaScriptParamsSchema,
@@ -622,6 +624,8 @@ export const RpcMethodSchemas = {
   "computer.screenshot": DesktopCuaScreenshotParamsSchema,
   "computer.action": DesktopCuaActionParamsSchema,
   "computer.script": DesktopCuaScriptParamsSchema,
+  "computer.flow_run": DesktopCuaFlowRunParamsSchema,
+  "computer.flow_compile": DesktopCuaFlowCompileParamsSchema,
 } as const;
 
 export type RpcMethodName = keyof typeof RpcMethodSchemas;

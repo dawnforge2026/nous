@@ -105,7 +105,9 @@ export type DesktopCuaRpcMethod =
   | "computer.snapshot"
   | "computer.screenshot"
   | "computer.action"
-  | "computer.script";
+  | "computer.script"
+  | "computer.flow_run"
+  | "computer.flow_compile";
 
 export interface EphemeralRunResolver {
   resolve: (text: string) => void;

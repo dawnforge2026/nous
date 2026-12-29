@@ -15,6 +15,8 @@ import {
   DesktopCuaCapabilitiesParamsSchema,
   DesktopCuaCapabilitiesSchema,
   DesktopCuaErrorCodeSchema,
+  DesktopCuaFlowCompileParamsSchema,
+  DesktopCuaFlowRunParamsSchema,
   DesktopCuaHelperResponseSchema,
   DesktopCuaPolicySchema,
   DesktopCuaPreflightParamsSchema,
@@ -38,6 +40,10 @@ import {
   type DesktopCuaCapabilities,
   type DesktopCuaCapabilitiesParams,
   type DesktopCuaErrorCode,
+  type DesktopCuaFlow,
+  type DesktopCuaFlowCompileInput,
+  type DesktopCuaFlowRunInput,
+  type DesktopCuaFlowRunResult,
   type DesktopCuaFocusPolicy,
   type DesktopCuaHelperMethod,
   type DesktopCuaHelperRequest,
@@ -67,6 +73,15 @@ import {
   sleepAbortable,
   type DesktopCuaScriptOpName,
 } from "./desktop-cua-script-runner.js";
+import {
+  compileDesktopCuaFlow,
+  DesktopCuaTrajectoryStore,
+  type DesktopCuaTrajectoryEntry,
+} from "./desktop-cua-flow-compiler.js";
+import {
+  executeDesktopCuaFlow,
+  matchesFlowAppIdentity,
+} from "./desktop-cua-flow-runner.js";
 import {
   findExecutableOnPath,
   killProcessTree,
@@ -1832,6 +1847,7 @@ export class DesktopCuaBridge {
   private readonly pending = new Map<number | string, PendingRpc>();
   private readonly windowCache = new Map<string, CachedWindowEntry>();
   private readonly windowLocks = new Map<string, Promise<void>>();
+  private readonly trajectoryStore = new DesktopCuaTrajectoryStore();
   private crashTimestamps: number[] = [];
   private idleTimer: ReturnType<typeof setTimeout> | null = null;
   private disposed = false;
@@ -2175,6 +2191,7 @@ export class DesktopCuaBridge {
       ...result,
       app: effectiveApp,
     });
+    this.trajectoryStore.recordSnapshot(scrubbed);
     const finalResult = parsed.filter
       ? applyDesktopCuaSnapshotFilter(scrubbed, parsed.filter)
       : scrubbed;
@@ -2262,7 +2279,7 @@ export class DesktopCuaBridge {
 
   private async actionUnlocked(
     effectiveParams: DesktopCuaActionParams,
-    opts?: { onHelperCall?: () => void },
+    opts?: { onHelperCall?: () => void; recordTrajectory?: boolean },
   ): Promise<DesktopCuaActionResult> {
     const isSensitiveInputAction =
       effectiveParams.action === "type_text" || effectiveParams.action === "set_value";
@@ -2272,6 +2289,9 @@ export class DesktopCuaBridge {
       opts?.onHelperCall?.();
       const raw = await this.callHelper("action", effectiveParams);
       const result = DesktopCuaActionResultSchema.parse(raw);
+      if (result.ok && opts?.recordTrajectory !== false) {
+        this.trajectoryStore.recordAction(effectiveParams);
+      }
       if (result.detail !== undefined) {
         return {
           ...result,
@@ -2818,6 +2838,154 @@ export class DesktopCuaBridge {
     });
   }
 
+  /**
+   * Returns a shallow copy of the bounded secret-free action trajectory recorded for a window.
+   */
+  public getWindowTrajectory(windowId: string, maxEntries?: number): DesktopCuaTrajectoryEntry[] {
+    return this.trajectoryStore.getTrajectory(windowId, maxEntries);
+  }
+
+  /**
+   * Compiles the recorded per-window Desktop CUA trajectory into a validated, secret-free,
+   * parameterized `DesktopCuaFlow` with ranked multi-candidate stable AX/UIA locators and zero `@uN` refs.
+   */
+  public async compileFlow(params: DesktopCuaFlowCompileInput): Promise<DesktopCuaFlow> {
+    this.assertEnabled();
+    const parsed = DesktopCuaFlowCompileParamsSchema.parse(params);
+    const targetWindow = await this.requireWindowForPolicy(parsed.windowId);
+    const preEval = evaluateDesktopCuaPolicy(this.policy, targetWindow.app, "read");
+    if (!preEval.allowed || preEval.policyDecision === "deny") {
+      throw new DesktopCuaError(
+        preEval.reason ?? "APP_NOT_ALLOWLISTED",
+        `Desktop CUA flow compile blocked for "${targetWindow.app.appId}"`,
+        { windowId: parsed.windowId, appId: targetWindow.app.appId },
+      );
+    }
+
+    const trajectory = this.trajectoryStore.getTrajectory(
+      parsed.windowId,
+      parsed.maxTrajectoryEntries,
+    );
+    return compileDesktopCuaFlow(parsed, {
+      appId: targetWindow.app.appId,
+      windowTitle: targetWindow.title,
+      platform: this.platform,
+      defaultFocusPolicy: this.policy.defaultFocusPolicy,
+      trajectory,
+    });
+  }
+
+  /**
+   * Executes a compiled `DesktopCuaFlow` directly inside one outer `withWindowLock(windowId)`
+   * with 0 LLM turns and 0 Worker spawns, enforcing strict app identity pinning, input scrubbing,
+   * deterministic assertions, and single-point `needs_heal` recovery (never downgrading hard security errors).
+   */
+  public async runFlow(
+    params: DesktopCuaFlowRunInput,
+    opts?: { signal?: AbortSignal },
+  ): Promise<DesktopCuaFlowRunResult> {
+    this.assertEnabled();
+    const parsed = DesktopCuaFlowRunParamsSchema.parse(params);
+
+    const targetWindow = await this.requireWindowForPolicy(parsed.windowId);
+    const preEval = evaluateDesktopCuaPolicy(this.policy, targetWindow.app, "write");
+    if (!preEval.allowed || preEval.policyDecision === "deny") {
+      throw new DesktopCuaError(
+        preEval.reason ?? "APP_NOT_ALLOWLISTED",
+        `Desktop CUA flow "${parsed.flow.slug}" blocked for "${targetWindow.app.appId}"`,
+        { windowId: parsed.windowId, appId: targetWindow.app.appId },
+      );
+    }
+
+    if (!matchesFlowAppIdentity(parsed.flow.appId, targetWindow.app)) {
+      throw new DesktopCuaError(
+        "APP_NOT_ALLOWLISTED",
+        `Desktop CUA flow "${parsed.flow.slug}" is bound to app "${parsed.flow.appId}" and cannot execute on window "${parsed.windowId}" belonging to "${targetWindow.app.appId}"`,
+        {
+          windowId: parsed.windowId,
+          expectedAppId: parsed.flow.appId,
+          actualAppId: targetWindow.app.appId,
+        },
+      );
+    }
+
+    const pinnedIdentity: PinnedProcessIdentity = {
+      windowId: parsed.windowId,
+      pid: targetWindow.app.pid,
+      ...(targetWindow.app.processStartTimeMs !== undefined
+        ? { processStartTimeMs: targetWindow.app.processStartTimeMs }
+        : {}),
+      normalizedAppId: normalizeDesktopCuaAppId(targetWindow.app.appId),
+    };
+
+    return this.withWindowLock(parsed.windowId, async () => {
+      let helperCalls = 0;
+      const countHelperCall = (): void => {
+        helperCalls += 1;
+      };
+
+      return executeDesktopCuaFlow(
+        parsed,
+        enrichAppIdentity(targetWindow.app),
+        targetWindow.title,
+        targetWindow.focused,
+        this.policy.defaultFocusPolicy,
+        {
+          takeSnapshot: (snapParams) =>
+            this.snapshotUnlocked(snapParams, targetWindow, {
+              onHelperCall: countHelperCall,
+              pinnedIdentity,
+            }),
+          takeScreenshot: (shotParams) =>
+            this.screenshotUnlocked(shotParams, targetWindow, {
+              onHelperCall: countHelperCall,
+              pinnedIdentity,
+            }),
+          executeAction: (actionParams) =>
+            this.actionUnlocked(actionParams, {
+              onHelperCall: countHelperCall,
+              recordTrajectory: false,
+            }),
+          getWindowTitle: async () => {
+            countHelperCall();
+            const raw = await this.callHelper("windows", { includeMinimized: true });
+            const parsedWin = DesktopCuaWindowsResultSchema.parse(raw);
+            const found = parsedWin.windows.find((w) => w.windowId === parsed.windowId);
+            if (!found) {
+              this.windowCache.delete(parsed.windowId);
+              throw new DesktopCuaError(
+                "WINDOW_NOT_FOUND",
+                `Window "${parsed.windowId}" disappeared during flow execution`,
+                { windowId: parsed.windowId },
+              );
+            }
+            const effectiveApp = mergeVerifiedSameProcessIdentity(targetWindow.app, found.app);
+            this.verifyPinnedProcessIdentity(pinnedIdentity, effectiveApp);
+            const safeTitle = redactBrowserText(found.title);
+            this.windowCache.set(found.windowId, {
+              windowId: found.windowId,
+              app: enrichAppIdentity(effectiveApp),
+              title: safeTitle,
+              focused: found.focused,
+              updatedAt: Date.now(),
+            });
+            return safeTitle;
+          },
+          getHelperCallCount: () => helperCalls,
+          redactText: (text, extraSecrets) => scrubStringWithSecretSet(text, extraSecrets),
+          scrubError: (err, extraSecrets) => scrubErrorWithSecretSet(err, extraSecrets),
+          extractErrorCode: (err) => (err instanceof DesktopCuaError ? err.code : null),
+          makePasswordBlockedError: (detail) =>
+            new DesktopCuaError("PASSWORD_FIELD_BLOCKED", detail, {
+              windowId: parsed.windowId,
+              appId: targetWindow.app.appId,
+            }),
+        },
+        opts,
+      );
+    });
+  }
+
   public async dispose(): Promise<void> {
     this.disposed = true;
     this.clearIdleTimer();
@@ -2846,6 +3014,7 @@ export class DesktopCuaBridge {
     }
 
     this.windowCache.clear();
+    this.trajectoryStore.clearAll();
   }
 
   private assertEnabled(): void {
