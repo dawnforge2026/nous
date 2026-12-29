@@ -210,6 +210,7 @@ import {
   type CreateWorkflowRunParams,
   type HookCooldownAcquireResult,
   type ListWorkflowRunsFilter,
+  type ResetStagesForLoopBackResult,
   type UpdateWorkflowStageRunPatch,
   type WorkflowRunStageMatch,
   type WorkflowRunWithSnapshot,
@@ -359,6 +360,7 @@ export {
   type CreateWorkflowRunParams,
   type HookCooldownAcquireResult,
   type ListWorkflowRunsFilter,
+  type ResetStagesForLoopBackResult,
   type UpdateWorkflowStageRunPatch,
   type WorkflowRunStageMatch,
   type WorkflowRunWithSnapshot,
@@ -2909,6 +2911,15 @@ export class CoreOrchestrator {
     patch: UpdateWorkflowStageRunPatch,
   ): WorkflowRun {
     return this.workflowRuns.updateWorkflowStageRun(runId, stageId, patch);
+  }
+
+  public resetStagesForLoopBack(
+    runId: string,
+    targetStageId: string,
+    currentStageId: string,
+    opts?: { now?: number },
+  ): ResetStagesForLoopBackResult {
+    return this.workflowRuns.resetStagesForLoopBack(runId, targetStageId, currentStageId, opts);
   }
 
   public completeWorkflowRun(

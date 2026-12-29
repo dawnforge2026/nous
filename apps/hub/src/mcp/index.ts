@@ -8,6 +8,7 @@ import { registerLifecycleMcpTools } from "./lifecycle.js";
 import { registerMemoryMcpTools } from "./memory.js";
 import { registerMobileCuaMcpTools } from "./mobile-cua.js";
 import { registerRaceMcpTools } from "./race.js";
+import { registerRecipeMcpTools } from "./recipes.js";
 import { registerWorkstreamMcpTools } from "./workstream.js";
 import { registerWorktreeMcpTools } from "./worktree.js";
 
@@ -21,6 +22,7 @@ export function registerAllBuiltinMcpTools(ctx: HubContext): void {
   registerMemoryMcpTools(ctx); // core (4)
   registerDelegationMcpTools(ctx); // delegation (6)
   registerRaceMcpTools(ctx); // delegation / multi-lane race (4)
+  registerRecipeMcpTools(ctx); // delegation / workflow recipes v2 (4)
   registerWorkstreamMcpTools(ctx); // workstream (8)
   registerWorktreeMcpTools(ctx); // git (3)
   registerChannelScheduleDecisionMcpTools(ctx); // channel (1) + scheduling (3) + decisions (1) = 5

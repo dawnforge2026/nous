@@ -1,4 +1,6 @@
 import { z } from "zod";
+import { EffortLevelSchema } from "./common.js";
+import { SessionRaceIsolationModeSchema, SessionRaceTargetSchema } from "./session-race.js";
 
 export const RECIPE_SLUG_REGEX = /^[a-z0-9][a-z0-9-]{0,62}$/;
 export const RECIPE_STAGE_ID_REGEX = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/;
@@ -50,26 +52,129 @@ export type RecipeInputField = z.infer<typeof RecipeInputFieldSchema>;
 export const RecipeStageContextModeSchema = z.enum(["standard", "minimal"]);
 export type RecipeStageContextMode = z.infer<typeof RecipeStageContextModeSchema>;
 
-export const RecipeStageSchema = z.object({
-  id: z
-    .string()
-    .min(1)
-    .max(64)
-    .regex(
-      RECIPE_STAGE_ID_REGEX,
-      "Stage id must start with alphanumeric and contain only letters, digits, _, or -",
-    ),
-  name: z.string().min(1).max(160),
-  botId: z.string().min(1).max(128).optional(),
-  botSlug: z.string().min(1).max(128).optional(),
-  promptTemplate: z.string().min(1).max(64_000),
-  contextMode: RecipeStageContextModeSchema.optional(),
-  approvalGate: z.boolean().optional(),
-  approvalPrompt: z.string().max(1_000).optional(),
-  dependsOn: z.array(z.string().min(1).max(64)).max(12).optional(),
-  maxRetries: z.number().int().min(0).max(5).optional(),
+export const RecipeStageKindSchema = z.enum([
+  "bot",
+  "shell",
+  "cua_flow",
+  "federation",
+  "race",
+]);
+export type RecipeStageKind = z.infer<typeof RecipeStageKindSchema>;
+
+export const RecipeStageWorktreePolicySchema = z.enum([
+  "inherit_run",
+  "new_worktree",
+  "readonly_main",
+]);
+export type RecipeStageWorktreePolicy = z.infer<typeof RecipeStageWorktreePolicySchema>;
+
+export const RecipeStageFlowRefSchema = z.object({
+  domain: z.enum(["browser", "desktop", "mobile"]),
+  slug: z.string().min(1).max(128),
+  params: z.record(z.string(), z.unknown()).optional(),
 });
+export type RecipeStageFlowRef = z.infer<typeof RecipeStageFlowRefSchema>;
+
+export const RecipeStageFederationSpecSchema = z.object({
+  peerId: z.string().min(1).max(128),
+  targetBot: z.string().min(1).max(128).optional(),
+  titleTemplate: z.string().min(1).max(200).optional(),
+  branchTemplate: z.string().min(1).max(128).optional(),
+});
+export type RecipeStageFederationSpec = z.infer<typeof RecipeStageFederationSpecSchema>;
+
+export const RecipeStageRaceSpecSchema = z.object({
+  targets: z.array(SessionRaceTargetSchema).min(2).max(6),
+  isolationMode: SessionRaceIsolationModeSchema.optional(),
+  blindMode: z.boolean().optional(),
+  baseRef: z.string().min(1).max(120).optional(),
+});
+export type RecipeStageRaceSpec = z.infer<typeof RecipeStageRaceSpecSchema>;
+
+export const RECIPE_LOOPBACK_MAX_ITERATIONS = 3;
+
+export const RecipeStageLoopBackSchema = z.object({
+  targetStageId: z.string().min(1).max(64),
+  whenField: z.string().min(1).max(64),
+  equals: z.union([z.string(), z.boolean(), z.number()]),
+  maxIterations: z.number().int().min(1).max(RECIPE_LOOPBACK_MAX_ITERATIONS).default(2),
+});
+export type RecipeStageLoopBack = z.infer<typeof RecipeStageLoopBackSchema>;
+
+export const RecipeStageSchema = z
+  .object({
+    id: z
+      .string()
+      .min(1)
+      .max(64)
+      .regex(
+        RECIPE_STAGE_ID_REGEX,
+        "Stage id must start with alphanumeric and contain only letters, digits, _, or -",
+      ),
+    name: z.string().min(1).max(160),
+    kind: RecipeStageKindSchema.default("bot"),
+    botId: z.string().min(1).max(128).optional(),
+    botSlug: z.string().min(1).max(128).optional(),
+    promptTemplate: z.string().min(1).max(64_000).optional(),
+    contextMode: RecipeStageContextModeSchema.optional(),
+    approvalGate: z.boolean().optional(),
+    approvalPrompt: z.string().max(1_000).optional(),
+    dependsOn: z.array(z.string().min(1).max(64)).max(12).optional(),
+    maxRetries: z.number().int().min(0).max(5).optional(),
+    // Workflow Engine v2 polymorphic stage fields
+    nodeId: z.string().min(1).max(128).optional(),
+    command: z.string().min(1).max(32_000).optional(),
+    cwd: z.string().min(1).max(2_000).optional(),
+    timeoutMs: z.number().int().min(1_000).max(600_000).optional(),
+    flowRef: RecipeStageFlowRefSchema.optional(),
+    federationSpec: RecipeStageFederationSpecSchema.optional(),
+    raceSpec: RecipeStageRaceSpecSchema.optional(),
+    provider: z.string().min(1).max(128).optional(),
+    model: z.string().min(1).max(160).optional(),
+    effort: EffortLevelSchema.optional(),
+    worktreePolicy: RecipeStageWorktreePolicySchema.optional(),
+    outputSchema: z.record(z.string(), z.unknown()).optional(),
+    loopBack: RecipeStageLoopBackSchema.optional(),
+  })
+  .superRefine((stage, ctx) => {
+    if (stage.kind === "bot" && (!stage.promptTemplate || !stage.promptTemplate.trim())) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["promptTemplate"],
+        message: `Bot stage "${stage.id}" requires a non-empty promptTemplate`,
+      });
+    }
+    if (stage.kind === "shell" && (!stage.command || !stage.command.trim())) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["command"],
+        message: `Shell stage "${stage.id}" requires a non-empty command`,
+      });
+    }
+    if (stage.kind === "cua_flow" && !stage.flowRef) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["flowRef"],
+        message: `CUA flow stage "${stage.id}" requires a flowRef`,
+      });
+    }
+    if (stage.kind === "federation" && !stage.federationSpec) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["federationSpec"],
+        message: `Federation stage "${stage.id}" requires a federationSpec`,
+      });
+    }
+    if (stage.kind === "race" && !stage.raceSpec) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["raceSpec"],
+        message: `Race stage "${stage.id}" requires a raceSpec`,
+      });
+    }
+  });
 export type RecipeStage = z.infer<typeof RecipeStageSchema>;
+export type RecipeStageInput = z.input<typeof RecipeStageSchema>;
 
 export interface RecipeDagValidationIssue {
   path: Array<string | number>;
@@ -81,9 +186,11 @@ export interface RecipeDagValidationIssue {
  * - Unique stage IDs
  * - Every `dependsOn` target exists and is not a self-dependency
  * - No dependency cycles (3-color DFS)
+ * - Every `loopBack.targetStageId` exists, is not self, is a strict ancestor in `dependsOn`
+ *   transitive closure (never downstream or unrelated), and satisfies `maxIterations <= 3`.
  */
 export function validateRecipeStagesDag(
-  stages: readonly Pick<RecipeStage, "id" | "dependsOn">[],
+  stages: readonly Pick<RecipeStage, "id" | "dependsOn" | "loopBack">[],
 ): RecipeDagValidationIssue[] {
   const issues: RecipeDagValidationIssue[] = [];
   const indexById = new Map<string, number>();
@@ -176,6 +283,64 @@ export function validateRecipeStagesDag(
     }
   }
 
+  if (issues.length > 0) {
+    return issues;
+  }
+
+  // Validate bounded loopBack targets: MUST be a strict ancestor in dependsOn transitive closure
+  const getAncestors = (stageId: string): Set<string> => {
+    const ancestors = new Set<string>();
+    const queue = [...(depsById.get(stageId) ?? [])];
+    while (queue.length > 0) {
+      const cur = queue.shift()!;
+      if (ancestors.has(cur)) continue;
+      ancestors.add(cur);
+      for (const nextDep of depsById.get(cur) ?? []) {
+        if (!ancestors.has(nextDep)) {
+          queue.push(nextDep);
+        }
+      }
+    }
+    return ancestors;
+  };
+
+  for (let i = 0; i < stages.length; i += 1) {
+    const stage = stages[i]!;
+    const lb = stage.loopBack;
+    if (!lb) continue;
+
+    if (lb.maxIterations > RECIPE_LOOPBACK_MAX_ITERATIONS || lb.maxIterations < 1) {
+      issues.push({
+        path: ["stages", i, "loopBack", "maxIterations"],
+        message: `Stage "${stage.id}" loopBack maxIterations must be between 1 and ${RECIPE_LOOPBACK_MAX_ITERATIONS}`,
+      });
+    }
+
+    if (lb.targetStageId === stage.id) {
+      issues.push({
+        path: ["stages", i, "loopBack", "targetStageId"],
+        message: `Stage "${stage.id}" loopBack cannot target itself (cycle detected)`,
+      });
+      continue;
+    }
+
+    if (!indexById.has(lb.targetStageId)) {
+      issues.push({
+        path: ["stages", i, "loopBack", "targetStageId"],
+        message: `Stage "${stage.id}" loopBack targets unknown stage "${lb.targetStageId}"`,
+      });
+      continue;
+    }
+
+    const ancestors = getAncestors(stage.id);
+    if (!ancestors.has(lb.targetStageId)) {
+      issues.push({
+        path: ["stages", i, "loopBack", "targetStageId"],
+        message: `Stage "${stage.id}" loopBack target "${lb.targetStageId}" must be a strict ancestor in dependsOn (never downstream or unrelated)`,
+      });
+    }
+  }
+
   return issues;
 }
 
@@ -228,7 +393,8 @@ export const WorkflowRecipeRecordSchema = WorkflowRecipeSchema.and(
     path: z.string().optional(),
   }),
 );
-export type WorkflowRecipeRecord = WorkflowRecipe & {
+export type WorkflowRecipeRecord = Omit<WorkflowRecipe, "stages"> & {
+  stages: Array<Omit<RecipeStage, "kind"> & { kind?: RecipeStageKind }>;
   builtin?: boolean;
   overridesBuiltin?: boolean;
   path?: string;
@@ -260,6 +426,7 @@ export const WorkflowStageRunSchema = z.object({
   stageId: z.string().min(1),
   stageName: z.string().min(1),
   stageIndex: z.number().int().nonnegative(),
+  kind: RecipeStageKindSchema.default("bot"),
   status: WorkflowStageRunStatusSchema,
   sessionId: z.string().nullable(),
   botId: z.string().nullable(),
@@ -268,6 +435,8 @@ export const WorkflowStageRunSchema = z.object({
   dependsOn: z.array(z.string()),
   retryCount: z.number().int().nonnegative(),
   maxRetries: z.number().int().nonnegative(),
+  iterationCount: z.number().int().nonnegative().default(0),
+  outputs: z.record(z.string(), z.unknown()).nullable().default(null),
   summaryText: z.string().nullable(),
   errorText: z.string().nullable(),
   startedAt: z.number().int().positive().nullable(),
@@ -283,6 +452,10 @@ export const WorkflowRunSchema = z.object({
   status: WorkflowRunStatusSchema,
   origin: WorkflowRunOriginSchema,
   triggerHookId: z.string().nullable().optional(),
+  sharedWorktreeId: z.string().nullable().optional(),
+  sharedWorktreePath: z.string().nullable().optional(),
+  parentSessionId: z.string().nullable().optional(),
+  wakeParentOnComplete: z.boolean().optional(),
   inputs: z.record(z.string(), z.unknown()),
   currentStageId: z.string().nullable(),
   stages: z.array(WorkflowStageRunSchema),
@@ -298,6 +471,10 @@ export const WorkflowRecipeRunRequestSchema = z.object({
   workstreamId: z.string().min(1).max(128).optional(),
   title: z.string().min(1).max(200).optional(),
   origin: WorkflowRunOriginSchema.optional(),
+  sharedWorktreeId: z.string().min(1).max(128).optional(),
+  sharedWorktreePath: z.string().min(1).max(2_000).optional(),
+  parentSessionId: z.string().min(1).max(128).optional(),
+  wakeParentOnComplete: z.boolean().optional(),
 });
 export type WorkflowRecipeRunRequest = z.infer<typeof WorkflowRecipeRunRequestSchema>;
 
