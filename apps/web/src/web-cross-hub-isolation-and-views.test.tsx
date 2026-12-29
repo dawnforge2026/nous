@@ -1336,6 +1336,7 @@ w.__HARNESS_READY__ = true;
           w.__CANCEL_COUNT__ = 0;
           w.__SET_PROPS__((prev: any) => ({ ...prev, isRenaming: false }));
         });
+        await renameInput.waitFor({ state: "hidden", timeout: 5_000 });
         await page.evaluate(() => {
           (window as unknown as Record<string, any>).__SET_PROPS__((prev: any) => ({ ...prev, isRenaming: true }));
         });
@@ -1353,6 +1354,7 @@ w.__HARNESS_READY__ = true;
           w.__COMMIT_COUNT__ = 0;
           w.__SET_PROPS__((prev: any) => ({ ...prev, isRenaming: false }));
         });
+        await renameInput.waitFor({ state: "hidden", timeout: 5_000 });
         await page.evaluate(() => {
           (window as unknown as Record<string, any>).__SET_PROPS__((prev: any) => ({ ...prev, isRenaming: true }));
         });

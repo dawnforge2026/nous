@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useRef, useState } from "react";
 import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
 import {
   Archive,
@@ -232,11 +232,13 @@ export function SidebarSessionRow({
   const [menuOpen, setMenuOpen] = useState(false);
   const renameIme = useImeCompositionGuard();
   const renameDoneRef = useRef(false);
-  useEffect(() => {
+  const prevIsRenamingRef = useRef(isRenaming);
+  if (prevIsRenamingRef.current !== isRenaming) {
+    prevIsRenamingRef.current = isRenaming;
     if (isRenaming) {
       renameDoneRef.current = false;
     }
-  }, [isRenaming]);
+  }
   const hasDraft = useHasSessionDraft(chain.allIds);
   const laneAliases = [chain.logicalLaneId, ...chain.allIds];
   const unseenStatus = useSessionLaneUnseenStatus(laneAliases);
