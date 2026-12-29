@@ -1,8 +1,12 @@
 import { randomUUID } from "node:crypto";
 import {
   AskDecisionInputSchema,
+  DECISION_GRANT_BUNDLE_DEFAULT_TTL_MS,
   DecisionAnswerInputSchema,
   DecisionStatusSchema,
+  isHardL2Rule,
+  isSafeGrantBundleRule,
+  type DecisionGrantBundleItem,
   type DecisionOption,
   type DecisionRequestRecord,
   type DecisionStatus,
@@ -102,6 +106,33 @@ export class DecisionService {
         optId = `opt_${idx + 1}_${usedIds.size + 1}`;
       }
       usedIds.add(optId);
+      let normalizedGrantBundle: DecisionGrantBundleItem[] | undefined;
+      if (opt.grantBundle && opt.grantBundle.length > 0) {
+        normalizedGrantBundle = opt.grantBundle.map((item) => {
+          const rule = item.matchedRule.trim();
+          if (isHardL2Rule(rule)) {
+            throw new GuardrailError(
+              "HARD_L2_CANNOT_BE_BUNDLED",
+              `Hard L2 rule "${rule}" cannot be bundled into a decision option`,
+            );
+          }
+          if (!isSafeGrantBundleRule(rule)) {
+            throw new GuardrailError(
+              "INVALID_GRANT_BUNDLE_RULE",
+              `Invalid grantBundle matchedRule "${rule}": wildcards and whitespace are not allowed`,
+            );
+          }
+          const targetScope = item.targetScope?.trim() || "*";
+          const ttlMs = item.ttlMs ?? DECISION_GRANT_BUNDLE_DEFAULT_TTL_MS;
+          const label = item.label?.trim();
+          return {
+            matchedRule: rule,
+            targetScope,
+            ttlMs,
+            ...(label ? { label } : {}),
+          };
+        });
+      }
       return {
         id: optId,
         label: opt.label,
@@ -109,6 +140,7 @@ export class DecisionService {
           ? { description: opt.description.trim() }
           : {}),
         ...(opt.recommended === true ? { recommended: true } : {}),
+        ...(normalizedGrantBundle ? { grantBundle: normalizedGrantBundle } : {}),
       };
     });
 

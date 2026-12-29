@@ -1397,6 +1397,17 @@ export class CoreOrchestrator {
     return this.approvalGrants.grantApproval(params);
   }
 
+  public upsertApprovalGrant(params: UpsertApprovalGrantParams): ApprovalGrantRecord {
+    return this.approvalGrants.grantApproval(params);
+  }
+
+  public upsertApprovalGrantsBatch(paramsList: UpsertApprovalGrantParams[]): ApprovalGrantRecord[] {
+    if (paramsList.length === 0) return [];
+    return this.ctx.coreDb.transaction(() =>
+      paramsList.map((params) => this.approvalGrants.upsertGrantInTx(params)),
+    );
+  }
+
   public getApprovalGrant(grantId: string): ApprovalGrantRecord | null {
     return this.approvalGrants.getGrant(grantId);
   }

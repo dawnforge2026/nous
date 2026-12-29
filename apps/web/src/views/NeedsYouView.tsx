@@ -381,7 +381,7 @@ export function NeedsYouView({
 
   async function handleAnswerDecision(
     decisionId: string,
-    payload: { selectedOptionIds?: string[]; customText?: string },
+    payload: { selectedOptionIds?: string[]; customText?: string; skipGrantBundle?: boolean },
   ) {
     setBusyId(`decision:${decisionId}`);
     try {

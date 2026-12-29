@@ -3052,14 +3052,35 @@ export function buildConversationTimeline(
         const rawOptions = Array.isArray(p.options) ? p.options : [];
         const options: DecisionOption[] = rawOptions
           .filter((o): o is Record<string, unknown> => Boolean(o && typeof o === "object"))
-          .map((o, idx) => ({
-            id: typeof o.id === "string" && o.id.trim() ? o.id.trim() : `opt_${idx + 1}`,
-            label: typeof o.label === "string" ? o.label : `Option ${idx + 1}`,
-            ...(typeof o.description === "string" && o.description.trim()
-              ? { description: o.description.trim() }
-              : {}),
-            ...(o.recommended === true ? { recommended: true } : {}),
-          }));
+          .map((o, idx) => {
+            const rawBundle = Array.isArray(o.grantBundle) ? o.grantBundle : [];
+            const grantBundle = rawBundle
+              .filter((g): g is Record<string, unknown> => Boolean(g && typeof g === "object"))
+              .map((g) => {
+                const matchedRule = typeof g.matchedRule === "string" ? g.matchedRule.trim() : "";
+                if (!matchedRule) return null;
+                return {
+                  matchedRule,
+                  ...(typeof g.targetScope === "string" && g.targetScope.trim()
+                    ? { targetScope: g.targetScope.trim() }
+                    : { targetScope: "*" }),
+                  ...(typeof g.ttlMs === "number" && Number.isFinite(g.ttlMs)
+                    ? { ttlMs: Math.trunc(g.ttlMs) }
+                    : {}),
+                  ...(typeof g.label === "string" && g.label.trim() ? { label: g.label.trim() } : {}),
+                };
+              })
+              .filter((g): g is NonNullable<typeof g> => g !== null);
+            return {
+              id: typeof o.id === "string" && o.id.trim() ? o.id.trim() : `opt_${idx + 1}`,
+              label: typeof o.label === "string" ? o.label : `Option ${idx + 1}`,
+              ...(typeof o.description === "string" && o.description.trim()
+                ? { description: o.description.trim() }
+                : {}),
+              ...(o.recommended === true ? { recommended: true } : {}),
+              ...(grantBundle.length > 0 ? { grantBundle } : {}),
+            };
+          });
         const item: TurnDecisionItem = {
           decisionId,
           title: String(p.title ?? "需要你做决策"),

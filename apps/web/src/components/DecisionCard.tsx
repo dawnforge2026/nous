@@ -1,9 +1,41 @@
 import { useMemo, useState } from "react";
-import { ArrowUpRight, Bot, Check, CheckSquare, HelpCircle, Send, Sparkles, Square, X } from "lucide-react";
-import type { DecisionOption, DecisionStatus } from "../lib/api.js";
+import {
+  ArrowUpRight,
+  Bot,
+  Check,
+  CheckSquare,
+  Clock,
+  HelpCircle,
+  Send,
+  ShieldCheck,
+  Sparkles,
+  Square,
+  X,
+} from "lucide-react";
+import type { DecisionGrantBundleItem, DecisionOption, DecisionStatus } from "../lib/api.js";
 import { formatRelativeTime } from "../lib/api.js";
 import { useImeCompositionGuard } from "../lib/ime.js";
 import { MarkdownRenderer } from "./MarkdownRenderer.js";
+
+const DEFAULT_GRANT_BUNDLE_TTL_MS = 24 * 3_600_000;
+
+export function formatGrantBundleTtl(ttlMs?: number): string {
+  const effectiveMs =
+    typeof ttlMs === "number" && Number.isFinite(ttlMs) && ttlMs > 0
+      ? Math.trunc(ttlMs)
+      : DEFAULT_GRANT_BUNDLE_TTL_MS;
+  const totalMinutes = Math.max(1, Math.round(effectiveMs / 60_000));
+  if (totalMinutes < 60) return `${totalMinutes}m`;
+  const hours = Math.floor(totalMinutes / 60);
+  const remMinutes = totalMinutes % 60;
+  return remMinutes > 0 ? `${hours}h ${remMinutes}m` : `${hours}h`;
+}
+
+export interface DecisionAnswerPayload {
+  selectedOptionIds?: string[];
+  customText?: string;
+  skipGrantBundle?: boolean;
+}
 
 export interface DecisionCardData {
   id: string;
@@ -31,10 +63,7 @@ export interface DecisionCardProps {
   busy?: boolean;
   /** Optional jump-to-session button shown when rendered inside Needs You Inbox. */
   onOpenSession?: (sessionId: string) => void;
-  onAnswer: (
-    decisionId: string,
-    payload: { selectedOptionIds?: string[]; customText?: string },
-  ) => void | Promise<void>;
+  onAnswer: (decisionId: string, payload: DecisionAnswerPayload) => void | Promise<void>;
   onDismiss: (decisionId: string) => void | Promise<void>;
 }
 
@@ -51,6 +80,94 @@ function getDecisionStatusBadge(status: DecisionStatus): { label: string; badgeC
   }
 }
 
+function renderGrantBundlePreview(
+  optionId: string,
+  grantBundle: readonly DecisionGrantBundleItem[],
+  skipped: boolean,
+) {
+  return (
+    <div
+      data-testid={`decision-option-grant-bundle-${optionId}`}
+      data-skipped={skipped ? "true" : "false"}
+      style={{
+        marginTop: 6,
+        padding: "6px 8px",
+        borderRadius: "var(--radius-sm, 6px)",
+        border: "1px dashed var(--border-hairline)",
+        background: "var(--bg-surface)",
+        opacity: skipped ? 0.55 : 1,
+        display: "flex",
+        flexDirection: "column",
+        gap: 4,
+      }}
+    >
+      <div
+        style={{
+          display: "flex",
+          alignItems: "center",
+          gap: 5,
+          fontSize: 11,
+          fontWeight: 600,
+          color: skipped ? "var(--text-muted)" : "var(--accent-primary)",
+        }}
+      >
+        <ShieldCheck size={12} style={{ flexShrink: 0 }} />
+        <span>
+          {skipped
+            ? `已跳过 ${grantBundle.length} 项附带 Soft L2 授权`
+            : `同意后附带 ${grantBundle.length} 项 Soft L2 工作流授权`}
+        </span>
+      </div>
+      <div style={{ display: "flex", flexWrap: "wrap", gap: 5 }}>
+        {grantBundle.map((item, idx) => {
+          const ttlLabel = formatGrantBundleTtl(item.ttlMs);
+          const hasCustomScope = Boolean(item.targetScope && item.targetScope !== "*");
+          return (
+            <span
+              key={`${item.matchedRule}_${item.targetScope ?? "*"}_${idx}`}
+              data-testid="decision-grant-bundle-item"
+              data-matched-rule={item.matchedRule}
+              className="ui-badge"
+              style={{
+                fontSize: 10.5,
+                padding: "2px 6px",
+                gap: 4,
+                textDecoration: skipped ? "line-through" : undefined,
+              }}
+            >
+              <span>{item.label ?? item.matchedRule}</span>
+              {item.label && item.label !== item.matchedRule && (
+                <code className="mono" style={{ fontSize: 10, opacity: 0.78 }}>
+                  {item.matchedRule}
+                </code>
+              )}
+              {hasCustomScope && (
+                <code className="mono" style={{ fontSize: 10, opacity: 0.78 }}>
+                  [{item.targetScope}]
+                </code>
+              )}
+              <span
+                className="mono"
+                data-testid="decision-grant-bundle-ttl"
+                style={{
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: 2,
+                  fontSize: 10,
+                  color: "var(--text-muted)",
+                }}
+              >
+                <Clock size={9} />
+                <span>{ttlLabel}</span>
+              </span>
+            </span>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
 /**
  * Interactive Structured Decision Card rendered both inline in ConversationStage and
  * inside the unified Needs You Inbox (`nous_ask_decision`).
@@ -65,12 +182,20 @@ export function DecisionCard({
 }: DecisionCardProps) {
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [customText, setCustomText] = useState("");
+  const [skipGrantBundle, setSkipGrantBundle] = useState(false);
   const customIme = useImeCompositionGuard();
 
   const isPending = decision.status === "pending";
   const statusMeta = getDecisionStatusBadge(decision.status);
   const optionById = useMemo(
     () => new Map(decision.options.map((opt) => [opt.id, opt])),
+    [decision.options],
+  );
+  const hasAnyGrantBundle = useMemo(
+    () =>
+      decision.options.some(
+        (opt) => Array.isArray(opt.grantBundle) && opt.grantBundle.length > 0,
+      ),
     [decision.options],
   );
 
@@ -86,7 +211,10 @@ export function DecisionCard({
     if (!decision.multiSelect) {
       // 1-click answer in single-select mode when custom text is empty; otherwise select option for combined submit
       if (!customText.trim()) {
-        void onAnswer(decision.id, { selectedOptionIds: [optId] });
+        void onAnswer(decision.id, {
+          selectedOptionIds: [optId],
+          ...(skipGrantBundle ? { skipGrantBundle: true } : {}),
+        });
       } else {
         setSelectedIds([optId]);
       }
@@ -104,6 +232,7 @@ export function DecisionCard({
     void onAnswer(decision.id, {
       ...(selectedIds.length > 0 ? { selectedOptionIds: selectedIds } : {}),
       ...(trimmedText ? { customText: trimmedText } : {}),
+      ...(skipGrantBundle ? { skipGrantBundle: true } : {}),
     });
   }
 
@@ -201,6 +330,7 @@ export function DecisionCard({
           <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
             {decision.options.map((opt) => {
               const checked = selectedIds.includes(opt.id);
+              const hasGrantBundle = Array.isArray(opt.grantBundle) && opt.grantBundle.length > 0;
               return (
                 <button
                   key={opt.id}
@@ -286,12 +416,51 @@ export function DecisionCard({
                           {opt.description}
                         </div>
                       )}
+                      {hasGrantBundle &&
+                        renderGrantBundlePreview(opt.id, opt.grantBundle!, skipGrantBundle)}
                     </div>
                   </div>
                 </button>
               );
             })}
           </div>
+
+          {/* Explicit opt-out toggle when any option declares bundled Soft L2 grants */}
+          {hasAnyGrantBundle && (
+            <label
+              data-testid="decision-skip-grant-bundle-row"
+              style={{
+                display: "flex",
+                alignItems: "flex-start",
+                gap: 7,
+                padding: "7px 10px",
+                borderRadius: "var(--radius-sm, 6px)",
+                background: "var(--bg-subtle)",
+                border: "1px solid var(--border-hairline)",
+                fontSize: 11.5,
+                color: "var(--text-secondary)",
+                cursor: busy ? "not-allowed" : "pointer",
+                userSelect: "none",
+              }}
+            >
+              <input
+                type="checkbox"
+                data-testid="decision-skip-grant-bundle-toggle"
+                checked={skipGrantBundle}
+                disabled={busy}
+                onChange={(e) => setSkipGrantBundle(e.target.checked)}
+                style={{ marginTop: 2, flexShrink: 0 }}
+              />
+              <span style={{ lineHeight: 1.45 }}>
+                <strong style={{ color: "var(--text-primary)", fontWeight: 600 }}>
+                  仅确认方案，暂不授予附带 Soft L2 权限
+                </strong>
+                <span style={{ display: "block", fontSize: 11, color: "var(--text-muted)" }}>
+                  附带授权仅作用于当前工作流/任务树，且随时可在「当前生效 L2 授权」面板一键撤销。
+                </span>
+              </span>
+            </label>
+          )}
 
           {/* Optional Custom Text Input + Submit / Dismiss actions */}
           <div style={{ display: "flex", flexDirection: "column", gap: 8, marginTop: 2 }}>

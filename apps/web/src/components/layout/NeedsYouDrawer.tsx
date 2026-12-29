@@ -269,10 +269,10 @@ export async function dispatchDrawerApprovalResolve(args: {
 export async function dispatchDrawerDecisionAnswer(args: {
   hubUrl: string;
   decisionId: string;
-  payload: { selectedOptionIds?: string[]; customText?: string };
+  payload: { selectedOptionIds?: string[]; customText?: string; skipGrantBundle?: boolean };
   onAnswerDecision?: (
     decisionId: string,
-    payload: { selectedOptionIds?: string[]; customText?: string },
+    payload: { selectedOptionIds?: string[]; customText?: string; skipGrantBundle?: boolean },
   ) => void | Promise<void>;
   onRefresh?: () => void;
 }): Promise<void> {
@@ -391,7 +391,7 @@ export interface NeedsYouDrawerProps {
   ) => void | Promise<void>;
   onAnswerDecision?: (
     decisionId: string,
-    payload: { selectedOptionIds?: string[]; customText?: string },
+    payload: { selectedOptionIds?: string[]; customText?: string; skipGrantBundle?: boolean },
   ) => void | Promise<void>;
   onDismissDecision?: (decisionId: string) => void | Promise<void>;
   onCancelTakeover?: (takeoverId: string) => void | Promise<void>;
