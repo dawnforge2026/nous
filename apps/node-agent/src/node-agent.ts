@@ -86,6 +86,7 @@ import {
   DesktopCuaCapabilitiesParamsSchema,
   DesktopCuaPreflightParamsSchema,
   DesktopCuaScreenshotParamsSchema,
+  DesktopCuaScriptParamsSchema,
   DesktopCuaSnapshotParamsSchema,
   DesktopCuaWindowsParamsSchema,
   GitDiscoverReposParamsSchema,
@@ -3592,6 +3593,21 @@ export class NodeAgent {
             }
           } catch (err) {
             const formatted = formatDesktopCuaRpcError(err, rawSensitiveText);
+            replyErr(formatted.message, formatted.code, formatted.data);
+          }
+          return;
+        }
+
+        case "computer.script": {
+          // NEVER log or echo raw params.script or typed inputs (AGENTS.md §4.5)
+          try {
+            const parsed = DesktopCuaScriptParamsSchema.parse(params);
+            const result = await this.desktopCua.script(parsed, {
+              signal: this.shutdownAbort.signal,
+            });
+            replyOk(result);
+          } catch (err) {
+            const formatted = formatDesktopCuaRpcError(err);
             replyErr(formatted.message, formatted.code, formatted.data);
           }
           return;

@@ -69,6 +69,7 @@ export const NODE_WS_AUTH_HANDSHAKE_TIMEOUT_MS = 10_000;
 
 export interface ConnectedNode {
   nodeId: string;
+  connectionGen: number;
   ws: WebSocket;
   remoteAddress?: string;
   isSecureTransport: boolean;
@@ -103,7 +104,8 @@ export type DesktopCuaRpcMethod =
   | "computer.preflight"
   | "computer.snapshot"
   | "computer.screenshot"
-  | "computer.action";
+  | "computer.action"
+  | "computer.script";
 
 export interface EphemeralRunResolver {
   resolve: (text: string) => void;
@@ -113,6 +115,7 @@ export interface EphemeralRunResolver {
 
 export interface NodeTransportBridge {
   isNodeConnected(nodeId: string): boolean;
+  getNodeConnectionGeneration?(nodeId: string): number | undefined;
   listConnectedNodeIds(): string[];
   getNodeApprovalRules?(nodeId: string): ApprovalRulesConfig | undefined;
   callNodeRpc<T = unknown>(
@@ -179,6 +182,7 @@ export interface NodeWsBridgeCallbacks {
     nodeSeq?: number;
   }) => { accepted: boolean; reason?: string };
   onSessionNativeMeta?: (nodeId: string, push: SessionNativeMetaPush) => void;
+  onNodeConnected?: (nodeId: string) => void;
   onNodeDisconnected?: (nodeId: string, reason: string) => void;
   sanitizeApprovalRequestForPersistence: (req: ApprovalRequest) => ApprovalRequest;
   reconcileNodeBrowserLeases: (nodeId: string, activeBrowserLeases: BrowserTabLease[]) => void;
@@ -220,6 +224,7 @@ export interface NodeWsBridgeOptions {
  */
 export class NodeWsBridge implements NodeTransportBridge {
   private readonly nodes = new Map<string, ConnectedNode>();
+  private nextConnectionGen = 0;
   private readonly nodeApprovalRules = new Map<string, ApprovalRulesConfig>();
   private readonly pendingRpcs = new Map<string, PendingRpc>();
   private readonly nodeEnrollTokens = new Map<string, NodeEnrollTokenRecord>();
@@ -234,6 +239,10 @@ export class NodeWsBridge implements NodeTransportBridge {
 
   public isNodeConnected(nodeId: string): boolean {
     return this.nodes.has(nodeId);
+  }
+
+  public getNodeConnectionGeneration(nodeId: string): number | undefined {
+    return this.nodes.get(nodeId)?.connectionGen;
   }
 
   public listConnectedNodeIds(): string[] {
@@ -673,6 +682,7 @@ export class NodeWsBridge implements NodeTransportBridge {
         }
         this.nodes.set(authedNodeId, {
           nodeId: authedNodeId,
+          connectionGen: ++this.nextConnectionGen,
           ws,
           ...(transportInfo.remoteAddress ? { remoteAddress: transportInfo.remoteAddress } : {}),
           isSecureTransport: transportInfo.isSecureTransport,
@@ -685,6 +695,7 @@ export class NodeWsBridge implements NodeTransportBridge {
           lastSeenAt: now,
           lastPingSentAt: now,
         });
+        this.opts.callbacks.onNodeConnected?.(authedNodeId);
 
         // Replay any buffered durable session events emitted while WS was offline BEFORE
         // `reconcileNodeRuns()` runs, so completed turns transition cleanly to `succeeded`/`idle`

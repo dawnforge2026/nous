@@ -88,7 +88,10 @@ import type {
   PausedBrowserLeaseEntry,
 } from "./browser-takeover-helpers.js";
 import type { ControlledToolGateway } from "./controlled-tools.js";
-import type { DesktopCuaMaterializedScreenshot } from "./desktop-cua-helpers.js";
+import type {
+  DesktopCuaMaterializedScreenshot,
+  DesktopCuaPreflightCache,
+} from "./desktop-cua-helpers.js";
 import type { HubHookRegistry } from "./hook-registry.js";
 import type { NodeHttp2ApnsProviderConfig } from "./services/apns-provider.js";
 import type { HubCliQuotaService } from "./services/cli-quota-service.js";
@@ -1153,6 +1156,7 @@ export interface HubContext {
   readonly interactiveProfileLocks: Map<string, InteractiveProfileLock>;
   readonly pausedLeases: Map<string, PausedBrowserLeaseEntry>;
   readonly ephemeralRunResolvers: Map<string, EphemeralRunResolver>;
+  readonly desktopCuaPreflightCache: DesktopCuaPreflightCache;
 
   // Bound domain services
   readonly services: HubServices;

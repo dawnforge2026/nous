@@ -6,12 +6,16 @@ import {
   DesktopCuaAppsResultSchema,
   DesktopCuaCapabilitiesParamsSchema,
   DesktopCuaCapabilitiesSchema,
+  DesktopCuaFinalObserveSchema,
   DesktopCuaFocusPolicySchema,
   DesktopCuaPointSpaceSchema,
   DesktopCuaPreflightParamsSchema,
   DesktopCuaPreflightResultSchema,
   DesktopCuaScreenshotParamsSchema,
+  DesktopCuaScriptParamsSchema,
+  DesktopCuaScriptResultSchema,
   DesktopCuaScrollDirectionSchema,
+  DesktopCuaSnapshotFilterSchema,
   DesktopCuaSnapshotParamsSchema,
   DesktopCuaSnapshotResultSchema,
   DesktopCuaWindowsParamsSchema,
@@ -21,6 +25,7 @@ import {
   type DesktopCuaCapabilities,
   type DesktopCuaErrorCode,
   type DesktopCuaOperation,
+  type DesktopCuaPreflightResult,
   type DesktopCuaSnapshotResult,
   type DesktopCuaWindowsResult,
 } from "@nous/protocol";
@@ -30,13 +35,16 @@ import {
   buildDesktopCuaApprovalSummary,
   DesktopCuaHubError,
   extractDesktopCuaErrorCode,
+  formatRedactedDesktopCuaScript,
   formatRedactedDesktopCuaText,
   scrubRawTextFromErrorMessage,
 } from "../desktop-cua-helpers.js";
+import type { DesktopCuaRpcMethod } from "../ws/node-bridge.js";
 
 /**
- * Registers the 12 `computer` (Native Desktop CUA) MCP tools with shared
- * L0 zero-RPC ceiling, monotonic `resolveDesktopCuaLevel`, and per-app L2 scoping.
+ * Registers the 13 `computer` (Native Desktop CUA) MCP tools with shared
+ * L0 zero-RPC ceiling, short-TTL `allow_l1`-only preflight cache, monotonic
+ * `resolveDesktopCuaLevel`, and per-app L2 scoping.
  */
 export function registerDesktopCuaMcpTools(ctx: HubContext): void {
   const resolveComputerNodeId = (args: Record<string, unknown>, sessionId: string): string => {
@@ -48,6 +56,22 @@ export function registerDesktopCuaMcpTools(ctx: HubContext): void {
       throw new Error("NODE_REQUIRED: Unable to determine target nodeId for computer tool");
     }
     return targetNodeId;
+  };
+
+  const callDesktopCuaRpcChecked = async <T = unknown>(
+    nodeId: string,
+    method: DesktopCuaRpcMethod,
+    params: unknown,
+    opts?: { timeoutMs?: number; windowId?: string },
+  ): Promise<T> => {
+    try {
+      return await ctx.nodeBridge.callDesktopCuaRpc<T>(nodeId, method, params, {
+        ...(opts?.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
+      });
+    } catch (err) {
+      ctx.desktopCuaPreflightCache.invalidateOnError(err, nodeId, opts?.windowId);
+      throw err;
+    }
   };
 
   const desktopCuaPointInputSchema = {
@@ -85,24 +109,60 @@ export function registerDesktopCuaMcpTools(ctx: HubContext): void {
       throw new Error("INVALID_ARGUMENT: `windowId` must be a non-empty string");
     }
     const targetNodeId = resolveComputerNodeId(args, toolCtx.sessionId);
-    const preflightParams = DesktopCuaPreflightParamsSchema.parse(
-      targetKind === "app"
-        ? { appId, operation }
-        : {
+    const connectionGen = ctx.nodeBridge.getNodeConnectionGeneration?.(targetNodeId);
+
+    // Strictly fail-closed `allow_l1`-only window preflight cache (NEVER caches `launch_app`,
+    // `require_l2`, `deny`, or sensitive app categories; auto-invalidates on reconnect/TTL/error).
+    let preflight: DesktopCuaPreflightResult | undefined;
+    if (targetKind === "window" && connectionGen !== undefined) {
+      const cached = ctx.desktopCuaPreflightCache.get(
+        targetNodeId,
+        connectionGen,
+        windowId,
+        operation,
+      );
+      if (cached) {
+        ctx.nodeBridge.assertDesktopCuaTransportAllowed(targetNodeId);
+        preflight = cached;
+      }
+    }
+
+    if (!preflight) {
+      const preflightParams = DesktopCuaPreflightParamsSchema.parse(
+        targetKind === "app"
+          ? { appId, operation }
+          : {
+              windowId,
+              ...(appId ? { appId } : {}),
+              operation,
+            },
+      );
+      const rawPreflight = await callDesktopCuaRpcChecked<unknown>(
+        targetNodeId,
+        "computer.preflight",
+        preflightParams,
+        { timeoutMs: 20_000, ...(windowId ? { windowId } : {}) },
+      );
+      preflight = DesktopCuaPreflightResultSchema.parse(rawPreflight);
+
+      if (targetKind === "window" && connectionGen !== undefined) {
+        const currentGen = ctx.nodeBridge.getNodeConnectionGeneration?.(targetNodeId);
+        if (currentGen === connectionGen) {
+          ctx.desktopCuaPreflightCache.set(
+            targetNodeId,
+            connectionGen,
             windowId,
-            ...(appId ? { appId } : {}),
             operation,
-          },
-    );
-    const rawPreflight = await ctx.nodeBridge.callDesktopCuaRpc<unknown>(
-      targetNodeId,
-      "computer.preflight",
-      preflightParams,
-      { timeoutMs: 20_000 },
-    );
-    const preflight = DesktopCuaPreflightResultSchema.parse(rawPreflight);
+            preflight,
+          );
+        }
+      }
+    }
 
     if (preflight.policyDecision === "deny" || !preflight.allowed) {
+      if (windowId) {
+        ctx.desktopCuaPreflightCache.invalidateWindow(targetNodeId, windowId);
+      }
       const reason: DesktopCuaErrorCode = preflight.reason ?? "APP_NOT_ALLOWLISTED";
       const targetLabel = preflight.app?.appId ?? (targetKind === "app" ? appId! : windowId);
       throw new DesktopCuaHubError(reason, `Desktop CUA ${operation} blocked for "${targetLabel}"`, {
@@ -283,12 +343,22 @@ export function registerDesktopCuaMcpTools(ctx: HubContext): void {
           interactiveOnly: { type: "boolean" },
           delta: { type: "boolean" },
           baseSnapshotId: { type: "string" },
+          filter: {
+            type: "object",
+            properties: {
+              role: { type: "string" },
+              nameContains: { type: "string" },
+              maxNodes: { type: "integer", minimum: 1, maximum: 500 },
+            },
+          },
         },
         required: ["windowId"],
       },
     },
     async (args, toolCtx) => {
       const targetNodeId = resolveComputerNodeId(args, toolCtx.sessionId);
+      const filter =
+        args.filter !== undefined ? DesktopCuaSnapshotFilterSchema.parse(args.filter) : undefined;
       const params = DesktopCuaSnapshotParamsSchema.parse({
         windowId: args.windowId,
         ...(args.maxDepth !== undefined ? { maxDepth: args.maxDepth } : {}),
@@ -297,12 +367,13 @@ export function registerDesktopCuaMcpTools(ctx: HubContext): void {
         ...(typeof args.baseSnapshotId === "string" && args.baseSnapshotId.trim().length > 0
           ? { baseSnapshotId: args.baseSnapshotId.trim() }
           : {}),
+        ...(filter ? { filter } : {}),
       });
-      const raw = await ctx.nodeBridge.callDesktopCuaRpc<DesktopCuaSnapshotResult>(
+      const raw = await callDesktopCuaRpcChecked<DesktopCuaSnapshotResult>(
         targetNodeId,
         "computer.snapshot",
         params,
-        { timeoutMs: 30_000 },
+        { timeoutMs: 30_000, windowId: params.windowId },
       );
       const parsed = DesktopCuaSnapshotResultSchema.parse(raw);
       return { nodeId: targetNodeId, ...parsed };
@@ -353,11 +424,11 @@ export function registerDesktopCuaMcpTools(ctx: HubContext): void {
         ...(args.quality !== undefined ? { quality: args.quality } : {}),
         ...(args.maxWidth !== undefined ? { maxWidth: args.maxWidth } : {}),
       });
-      const raw = await ctx.nodeBridge.callDesktopCuaRpc<unknown>(
+      const raw = await callDesktopCuaRpcChecked<unknown>(
         targetNodeId,
         "computer.screenshot",
         params,
-        { timeoutMs: 30_000 },
+        { timeoutMs: 30_000, windowId: params.windowId },
       );
       return ctx.services.browser.materializeDesktopCuaScreenshot(raw, {
         nodeId: targetNodeId,
@@ -437,11 +508,11 @@ export function registerDesktopCuaMcpTools(ctx: HubContext): void {
         ...(args.point !== undefined ? { point: args.point } : {}),
         ...(args.focusPolicy !== undefined ? { focusPolicy: args.focusPolicy } : {}),
       });
-      const raw = await ctx.nodeBridge.callDesktopCuaRpc<DesktopCuaActionResult>(
+      const raw = await callDesktopCuaRpcChecked<DesktopCuaActionResult>(
         targetNodeId,
         "computer.action",
         params,
-        { timeoutMs: 30_000 },
+        { timeoutMs: 30_000, windowId: params.windowId },
       );
       const parsed = DesktopCuaActionResultSchema.parse(raw);
       return { nodeId: targetNodeId, ...parsed };
@@ -642,11 +713,11 @@ export function registerDesktopCuaMcpTools(ctx: HubContext): void {
         keys: args.keys,
         ...(args.focusPolicy !== undefined ? { focusPolicy: args.focusPolicy } : {}),
       });
-      const raw = await ctx.nodeBridge.callDesktopCuaRpc<DesktopCuaActionResult>(
+      const raw = await callDesktopCuaRpcChecked<DesktopCuaActionResult>(
         targetNodeId,
         "computer.action",
         params,
-        { timeoutMs: 30_000 },
+        { timeoutMs: 30_000, windowId: params.windowId },
       );
       const parsed = DesktopCuaActionResultSchema.parse(raw);
       return { nodeId: targetNodeId, ...parsed };
@@ -727,11 +798,11 @@ export function registerDesktopCuaMcpTools(ctx: HubContext): void {
         ...(args.amount !== undefined ? { amount: args.amount } : {}),
         ...(args.focusPolicy !== undefined ? { focusPolicy: args.focusPolicy } : {}),
       });
-      const raw = await ctx.nodeBridge.callDesktopCuaRpc<DesktopCuaActionResult>(
+      const raw = await callDesktopCuaRpcChecked<DesktopCuaActionResult>(
         targetNodeId,
         "computer.action",
         params,
-        { timeoutMs: 30_000 },
+        { timeoutMs: 30_000, windowId: params.windowId },
       );
       const parsed = DesktopCuaActionResultSchema.parse(raw);
       return { nodeId: targetNodeId, ...parsed };
@@ -780,11 +851,11 @@ export function registerDesktopCuaMcpTools(ctx: HubContext): void {
         windowId: args.windowId,
         action: "focus",
       });
-      const raw = await ctx.nodeBridge.callDesktopCuaRpc<DesktopCuaActionResult>(
+      const raw = await callDesktopCuaRpcChecked<DesktopCuaActionResult>(
         targetNodeId,
         "computer.action",
         params,
-        { timeoutMs: 20_000 },
+        { timeoutMs: 20_000, windowId: params.windowId },
       );
       const parsed = DesktopCuaActionResultSchema.parse(raw);
       return { nodeId: targetNodeId, ...parsed };
@@ -840,11 +911,11 @@ export function registerDesktopCuaMcpTools(ctx: HubContext): void {
         action: "move_resize",
         bounds: args.bounds,
       });
-      const raw = await ctx.nodeBridge.callDesktopCuaRpc<DesktopCuaActionResult>(
+      const raw = await callDesktopCuaRpcChecked<DesktopCuaActionResult>(
         targetNodeId,
         "computer.action",
         params,
-        { timeoutMs: 20_000 },
+        { timeoutMs: 20_000, windowId: params.windowId },
       );
       const parsed = DesktopCuaActionResultSchema.parse(raw);
       return { nodeId: targetNodeId, ...parsed };
@@ -902,11 +973,11 @@ export function registerDesktopCuaMcpTools(ctx: HubContext): void {
         action: "launch_app",
         appId,
       });
-      const raw = await ctx.nodeBridge.callDesktopCuaRpc<DesktopCuaActionResult>(
+      const raw = await callDesktopCuaRpcChecked<DesktopCuaActionResult>(
         targetNodeId,
         "computer.action",
         params,
-        { timeoutMs: 30_000 },
+        { timeoutMs: 30_000, windowId: params.windowId },
       );
       const parsed = DesktopCuaActionResultSchema.parse(raw);
       return { nodeId: targetNodeId, ...parsed };
@@ -925,6 +996,125 @@ export function registerDesktopCuaMcpTools(ctx: HubContext): void {
           targetKind: "app",
           detail: "launch_app",
         }),
+    },
+  );
+
+  // 13. L1 / per-app L2: Sandboxed single-window Code-Mode Desktop CUA script runner
+  ctx.tools.registerTool(
+    {
+      name: "nous_computer_script",
+      description:
+        "Execute a multi-step single-window Native Desktop CUA JavaScript async script inside an isolated Worker+VM sandbox with frozen `win.*` helpers (`snapshot`, `find`, `exists`, `waitFor`, `click`, `doubleClick`, `rightClick`, `clickMatch`, `typeText`, `setValue`, `pressKey`, `scroll`, `focus`, `sleep`) and compact `stateSummary` + `finalObserve` (`delta_snapshot`|`snapshot`|`screenshot`|`none`). Raw script text and typed inputs are redacted from summaries, logs, and SQLite; screenshots are materialized as 15m TTL ArtifactRefs (zero raw base64).",
+      level: "L1",
+      group: "computer",
+      inputSchema: {
+        type: "object",
+        properties: {
+          nodeId: {
+            type: "string",
+            description: "Optional target Node ID (defaults to current session's Node)",
+          },
+          windowId: {
+            type: "string",
+            description: "Target single windowId from nous_computer_windows",
+          },
+          script: {
+            type: "string",
+            minLength: 1,
+            maxLength: 16_384,
+            description:
+              "JavaScript async function body receiving frozen `win` and `log` (redacted from summaries/logs)",
+          },
+          maxOps: { type: "integer", minimum: 1, maximum: 80 },
+          timeoutMs: { type: "integer", minimum: 1_000, maximum: 60_000 },
+          focusPolicy: { type: "string", enum: [...DesktopCuaFocusPolicySchema.options] },
+          finalObserve: { type: "string", enum: [...DesktopCuaFinalObserveSchema.unwrap().options] },
+          screenshotFormat: { type: "string", enum: ["jpeg", "png"] },
+          screenshotQuality: { type: "integer", minimum: 30, maximum: 95 },
+          screenshotMaxWidth: { type: "integer", minimum: 320, maximum: 1920 },
+          snapshotMaxDepth: { type: "integer", minimum: 1, maximum: 16 },
+          snapshotInteractiveOnly: { type: "boolean" },
+        },
+        required: ["windowId", "script"],
+      },
+    },
+    async (args, toolCtx) => {
+      const targetNodeId = resolveComputerNodeId(args, toolCtx.sessionId);
+      if (typeof args.script !== "string" || args.script.trim().length === 0) {
+        throw new Error("INVALID_ARGUMENT: `script` must be a non-empty string");
+      }
+      const params = DesktopCuaScriptParamsSchema.parse({
+        windowId: args.windowId,
+        script: args.script,
+        ...(args.maxOps !== undefined ? { maxOps: args.maxOps } : {}),
+        ...(args.timeoutMs !== undefined ? { timeoutMs: args.timeoutMs } : {}),
+        ...(args.focusPolicy !== undefined ? { focusPolicy: args.focusPolicy } : {}),
+        ...(args.finalObserve !== undefined ? { finalObserve: args.finalObserve } : {}),
+        ...(args.screenshotFormat !== undefined ? { screenshotFormat: args.screenshotFormat } : {}),
+        ...(args.screenshotQuality !== undefined
+          ? { screenshotQuality: args.screenshotQuality }
+          : {}),
+        ...(args.screenshotMaxWidth !== undefined
+          ? { screenshotMaxWidth: args.screenshotMaxWidth }
+          : {}),
+        ...(args.snapshotMaxDepth !== undefined ? { snapshotMaxDepth: args.snapshotMaxDepth } : {}),
+        ...(args.snapshotInteractiveOnly !== undefined
+          ? { snapshotInteractiveOnly: args.snapshotInteractiveOnly }
+          : {}),
+      });
+      const rpcTimeoutMs = Math.min(Math.max((params.timeoutMs ?? 25_000) + 10_000, 35_000), 75_000);
+      const raw = await callDesktopCuaRpcChecked<unknown>(
+        targetNodeId,
+        "computer.script",
+        params,
+        { timeoutMs: rpcTimeoutMs, windowId: params.windowId },
+      );
+      const parsed = DesktopCuaScriptResultSchema.parse(raw);
+      if (parsed.finalScreenshot) {
+        const materializedScreenshot = ctx.services.browser.materializeDesktopCuaScreenshot(
+          parsed.finalScreenshot,
+          {
+            nodeId: targetNodeId,
+            sessionId: toolCtx.sessionId,
+          },
+        );
+        const { finalScreenshot: _rawShot, ...rest } = parsed;
+        return {
+          nodeId: targetNodeId,
+          ...rest,
+          finalScreenshot: materializedScreenshot,
+        };
+      }
+      return { nodeId: targetNodeId, ...parsed };
+    },
+    (args) => {
+      const scriptLen = typeof args.script === "string" ? args.script.length : 0;
+      const redactedScript = formatRedactedDesktopCuaScript(scriptLen);
+      const finalObserve =
+        typeof args.finalObserve === "string" && args.finalObserve.trim().length > 0
+          ? args.finalObserve.trim()
+          : "delta_snapshot";
+      return {
+        summary: `Desktop CUA script on window "${String(args.windowId ?? "")}": ${redactedScript}`,
+        commandPreview: `nous_computer_script(windowId=${String(args.windowId ?? "")}, script=${redactedScript}, finalObserve=${finalObserve})`,
+        matchedSnippet: redactedScript,
+      };
+    },
+    {
+      resolveLevel: (args, toolCtx) => {
+        const scriptLen = typeof args.script === "string" ? args.script.length : 0;
+        return resolveDesktopCuaLevel(args, toolCtx, "write", {
+          detail: `script ${formatRedactedDesktopCuaScript(scriptLen)}`,
+          validateArgs: () => {
+            if (typeof args.script !== "string" || args.script.trim().length === 0) {
+              throw new Error("INVALID_ARGUMENT: `script` must be a non-empty string");
+            }
+            if (args.script.length > 16_384) {
+              throw new Error("INVALID_ARGUMENT: `script` must not exceed 16384 characters");
+            }
+          },
+        });
+      },
     },
   );
 }

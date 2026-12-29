@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import {
   parseBoundedIntOption,
   parseDesktopCuaBoundsOption,
@@ -12,6 +13,7 @@ const DESKTOP_CUA_ACTION_NAMES_DESC =
 const DESKTOP_CUA_POINT_SPACES_DESC = "image_px|window_norm";
 const DESKTOP_CUA_SCROLL_DIRECTIONS_DESC = "up|down|left|right";
 const DESKTOP_CUA_FOCUS_POLICIES_DESC = "background_only|allow_focus";
+const DESKTOP_CUA_FINAL_OBSERVE_DESC = "delta_snapshot|snapshot|screenshot|none";
 
 export function registerComputerCommands(ctx: CliContext): void {
   const { program, hubApi } = ctx;
@@ -84,8 +86,17 @@ export function registerComputerCommands(ctx: CliContext): void {
     .option("--all-nodes", "Include non-interactive accessibility nodes (sets interactiveOnly=false)", false)
     .option("--delta", "Return incremental treeDiff against previous snapshot", false)
     .option("--base-snapshot <id>", "Optional base snapshot ID for delta diffing")
+    .option("--role <role>", "Optional accessibility role filter (e.g. button, text_field)")
+    .option("--name-contains <text>", "Optional case-insensitive node name substring filter")
+    .option("--max-nodes <n>", "Optional maximum number of filtered nodes returned (1..500)")
     .action(async (opts) => {
       const g = program.opts<{ hub: string; json: boolean }>();
+      const filterObj: Record<string, unknown> = {};
+      if (opts.role !== undefined) filterObj.role = String(opts.role).trim();
+      if (opts.nameContains !== undefined) filterObj.nameContains = String(opts.nameContains).trim();
+      if (opts.maxNodes !== undefined) {
+        filterObj.maxNodes = parseBoundedIntOption(opts.maxNodes, "--max-nodes", 1, 500);
+      }
       const rawPayload: Record<string, unknown> = {
         windowId: String(opts.window).trim(),
         ...(opts.maxDepth !== undefined
@@ -96,6 +107,7 @@ export function registerComputerCommands(ctx: CliContext): void {
         ...(opts.baseSnapshot !== undefined
           ? { baseSnapshotId: String(opts.baseSnapshot).trim() }
           : {}),
+        ...(Object.keys(filterObj).length > 0 ? { filter: filterObj } : {}),
       };
       const { DesktopCuaSnapshotParamsSchema } = await import("@nous/protocol");
       const parsed = DesktopCuaSnapshotParamsSchema.safeParse(rawPayload);
@@ -272,6 +284,107 @@ export function registerComputerCommands(ctx: CliContext): void {
       const nodeId = await resolveComputerNodeId(opts.node);
       printOut(
         await hubApi(`/api/v1/nodes/${encodeURIComponent(nodeId)}/computer/action`, {
+          method: "POST",
+          body: JSON.stringify(parsed.data),
+        }),
+        g.json,
+      );
+    });
+  computerCmd
+    .command("script")
+    .description(
+      "Run a sandboxed single-window Code-Mode Desktop CUA JavaScript script with compact stateSummary and finalObserve",
+    )
+    .requiredOption("--window <windowId>", "Target desktop window ID")
+    .option("--node <nodeId>", "Target node ID (auto-selected when a single online node is connected)")
+    .option("--script <code>", "Inline JavaScript async function body receiving frozen `win` and `log`")
+    .option("--script-file <path>", "Path to a file containing the JavaScript async function body")
+    .option("--max-ops <n>", "Maximum operations permitted inside the script (1..80)")
+    .option("--timeout-ms <n>", "Hard wall-clock script timeout in ms (1000..60000)")
+    .option("--focus-policy <policy>", `Window focus policy: ${DESKTOP_CUA_FOCUS_POLICIES_DESC}`)
+    .option(
+      "--final-observe <mode>",
+      `Final observation mode after script completes: ${DESKTOP_CUA_FINAL_OBSERVE_DESC}`,
+    )
+    .option("--screenshot-format <format>", "Final screenshot format when --final-observe screenshot: jpeg|png")
+    .option("--screenshot-quality <n>", "Final screenshot JPEG quality (30..95)")
+    .option("--screenshot-max-width <n>", "Final screenshot max width in pixels (320..1920)")
+    .option("--snapshot-max-depth <n>", "Default snapshot max depth inside script (1..16)")
+    .option("--all-nodes", "Set default snapshotInteractiveOnly=false inside script", false)
+    .action(async (opts) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      const hasInline = typeof opts.script === "string";
+      const hasFile = typeof opts.scriptFile === "string";
+      if ((hasInline && hasFile) || (!hasInline && !hasFile)) {
+        throw new Error(
+          "Invalid computer script options: specify exactly one of --script <code> or --script-file <path>.",
+        );
+      }
+      const scriptBody = hasFile
+        ? readFileSync(String(opts.scriptFile).trim(), "utf8")
+        : String(opts.script);
+      const rawPayload: Record<string, unknown> = {
+        windowId: String(opts.window).trim(),
+        script: scriptBody,
+        ...(opts.maxOps !== undefined
+          ? { maxOps: parseBoundedIntOption(opts.maxOps, "--max-ops", 1, 80) }
+          : {}),
+        ...(opts.timeoutMs !== undefined
+          ? { timeoutMs: parseBoundedIntOption(opts.timeoutMs, "--timeout-ms", 1_000, 60_000) }
+          : {}),
+        ...(opts.focusPolicy !== undefined
+          ? { focusPolicy: String(opts.focusPolicy).trim() }
+          : {}),
+        ...(opts.finalObserve !== undefined
+          ? { finalObserve: String(opts.finalObserve).trim() }
+          : {}),
+        ...(opts.screenshotFormat !== undefined
+          ? { screenshotFormat: String(opts.screenshotFormat).trim() }
+          : {}),
+        ...(opts.screenshotQuality !== undefined
+          ? {
+              screenshotQuality: parseBoundedIntOption(
+                opts.screenshotQuality,
+                "--screenshot-quality",
+                30,
+                95,
+              ),
+            }
+          : {}),
+        ...(opts.screenshotMaxWidth !== undefined
+          ? {
+              screenshotMaxWidth: parseBoundedIntOption(
+                opts.screenshotMaxWidth,
+                "--screenshot-max-width",
+                320,
+                1920,
+              ),
+            }
+          : {}),
+        ...(opts.snapshotMaxDepth !== undefined
+          ? {
+              snapshotMaxDepth: parseBoundedIntOption(
+                opts.snapshotMaxDepth,
+                "--snapshot-max-depth",
+                1,
+                16,
+              ),
+            }
+          : {}),
+        ...(opts.allNodes ? { snapshotInteractiveOnly: false } : {}),
+      };
+      const { DesktopCuaScriptParamsSchema } = await import("@nous/protocol");
+      const parsed = DesktopCuaScriptParamsSchema.safeParse(rawPayload);
+      if (!parsed.success) {
+        const issue = parsed.error.issues[0];
+        const path = issue?.path?.length ? `${issue.path.join(".")}: ` : "";
+        throw new Error(
+          `Invalid computer script options: ${path}${issue?.message ?? parsed.error.message}`,
+        );
+      }
+      const nodeId = await resolveComputerNodeId(opts.node);
+      printOut(
+        await hubApi(`/api/v1/nodes/${encodeURIComponent(nodeId)}/computer/script`, {
           method: "POST",
           body: JSON.stringify(parsed.data),
         }),

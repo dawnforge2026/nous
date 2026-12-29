@@ -95,6 +95,7 @@ import {
   DesktopCuaCapabilitiesParamsSchema,
   DesktopCuaCapabilitiesSchema,
   DesktopCuaErrorCodeSchema,
+  DesktopCuaFinalObserveSchema,
   DesktopCuaFocusPolicySchema,
   DesktopCuaHelperErrorResponseSchema,
   DesktopCuaHelperRequestSchema,
@@ -108,10 +109,14 @@ import {
   DesktopCuaRectSchema,
   DesktopCuaScreenshotParamsSchema,
   DesktopCuaScreenshotResultSchema,
+  DesktopCuaScriptParamsSchema,
+  DesktopCuaScriptResultSchema,
   DesktopCuaSensitiveCategorySchema,
   DesktopCuaShutdownResultSchema,
+  DesktopCuaSnapshotFilterSchema,
   DesktopCuaSnapshotParamsSchema,
   DesktopCuaSnapshotResultSchema,
+  DesktopCuaStateSummarySchema,
   DesktopCuaTreeDiffSchema,
   DesktopCuaVerifiedAppIdentitySchema,
   DesktopCuaWindowInfoSchema,
@@ -3475,5 +3480,91 @@ describe("@nous/protocol schemas", () => {
     const report = assertProfilesPhysicallyIsolated([workShared, homeShared]);
     expect(report.isolated).toBe(false);
     expect(report.violations.some((v) => v.includes("overlapping piAgentDir"))).toBe(true);
+  });
+
+  it("Desktop CUA PR-1: validates script, stateSummary, finalObserve, snapshot filter schemas, computer.script RPC & failover mutation safety", () => {
+    expect(DesktopCuaFinalObserveSchema.parse(undefined)).toBe("delta_snapshot");
+    expect(DesktopCuaFinalObserveSchema.unwrap().options).toEqual([
+      "delta_snapshot",
+      "snapshot",
+      "screenshot",
+      "none",
+    ]);
+
+    const filter = DesktopCuaSnapshotFilterSchema.parse({
+      role: "  button ",
+      nameContains: " Save ",
+      maxNodes: 25,
+    });
+    expect(filter).toEqual({ role: "button", nameContains: "Save", maxNodes: 25 });
+    expect(DesktopCuaSnapshotFilterSchema.safeParse({ maxNodes: 0 }).success).toBe(false);
+    expect(DesktopCuaSnapshotFilterSchema.safeParse({ maxNodes: 501 }).success).toBe(false);
+
+    const snapWithFilter = DesktopCuaSnapshotParamsSchema.parse({
+      windowId: "win-1",
+      filter: { role: "button", maxNodes: 10 },
+    });
+    expect(snapWithFilter.filter).toEqual({ role: "button", maxNodes: 10 });
+
+    const scriptParams = DesktopCuaScriptParamsSchema.parse({
+      windowId: "win-1",
+      script: "await win.focus(); return 1;",
+    });
+    expect(scriptParams).toMatchObject({
+      windowId: "win-1",
+      maxOps: 40,
+      timeoutMs: 25_000,
+      finalObserve: "delta_snapshot",
+    });
+    expect(
+      DesktopCuaScriptParamsSchema.safeParse({
+        windowId: "win-1",
+        script: "x".repeat(16_385),
+      }).success,
+    ).toBe(false);
+    expect(
+      DesktopCuaScriptParamsSchema.safeParse({
+        windowId: "win-1",
+        script: "return 1;",
+        maxOps: 81,
+      }).success,
+    ).toBe(false);
+    expect(
+      DesktopCuaScriptParamsSchema.safeParse({
+        windowId: "win-1",
+        script: "return 1;",
+        timeoutMs: 500,
+      }).success,
+    ).toBe(false);
+
+    const summary = DesktopCuaStateSummarySchema.parse({
+      windowId: "win-1",
+      appId: "com.example.app",
+      windowTitle: "Main",
+      focused: true,
+      opsExecuted: 3,
+      helperCalls: 4,
+      durationMs: 120,
+      lastSnapshotId: "snap-4",
+    });
+    expect(summary.opsExecuted).toBe(3);
+
+    const scriptResult = DesktopCuaScriptResultSchema.parse({
+      ok: true,
+      windowId: "win-1",
+      app: { appId: "com.example.app", pid: 42 },
+      result: { ok: true },
+      logs: ["step 1"],
+      stateSummary: summary,
+    });
+    expect(scriptResult.ok).toBe(true);
+    expect(scriptResult.logs).toEqual(["step 1"]);
+
+    // RPC registration, tool category, and Zero-Mutation Failover Gate
+    expect(RpcMethodSchemas["computer.script"]).toBe(DesktopCuaScriptParamsSchema);
+    expect(classifyToolCategory("computer.script")).toBe("computer");
+    expect(classifyToolCategory("nous_computer_script")).toBe("computer");
+    expect(isToolCallMutating({ name: "computer.script" })).toBe(true);
+    expect(isToolCallMutating({ name: "nous_computer_script" })).toBe(true);
   });
 });

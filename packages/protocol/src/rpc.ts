@@ -36,6 +36,7 @@ import {
   DesktopCuaCapabilitiesParamsSchema,
   DesktopCuaPreflightParamsSchema,
   DesktopCuaScreenshotParamsSchema,
+  DesktopCuaScriptParamsSchema,
   DesktopCuaSnapshotParamsSchema,
   DesktopCuaWindowsParamsSchema,
 } from "./desktop-cua.js";
@@ -620,6 +621,7 @@ export const RpcMethodSchemas = {
   "computer.snapshot": DesktopCuaSnapshotParamsSchema,
   "computer.screenshot": DesktopCuaScreenshotParamsSchema,
   "computer.action": DesktopCuaActionParamsSchema,
+  "computer.script": DesktopCuaScriptParamsSchema,
 } as const;
 
 export type RpcMethodName = keyof typeof RpcMethodSchemas;

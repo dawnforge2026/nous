@@ -1602,4 +1602,120 @@ describe("v0.7.4 Part D Multi-Component E2E: Native Desktop CUA (HubServer + Nod
     expect(disjointReport.violations).toEqual([]);
     expect(() => ensureProfilesPhysicallyIsolated(disjointPair)).not.toThrow();
   });
+
+  it("PR-1 E2E: executes sandboxed nous_computer_script & REST /computer/script end-to-end with delta_snapshot, 15m TTL ArtifactRef screenshot, and allow_l1 preflight cache", async () => {
+    const workRoot = makeWorkRoot("nous-pr1-cua-script-e2e");
+    const tracePath = join(workRoot, "helper-trace.jsonl");
+    const helperScript = createMockDesktopCuaHelperScript(workRoot, tracePath);
+    const { hub, baseUrl, wsNodeUrl, authHeaders } = await startHub(workRoot);
+
+    const agent = new NodeAgent({
+      nodeId: "node-cua-pr1-e2e",
+      hubWsUrl: wsNodeUrl,
+      keyDir: join(workRoot, "keys-pr1"),
+      allowedRoots: [workRoot],
+      desktopCuaHelperPath: helperScript,
+      profileRootDir: join(workRoot, "profile-pr1"),
+      desktopCuaPolicy: {
+        enabled: true,
+        mode: "allowlist_only",
+        allowlistApps: [{ appId: "com.apple.iphonesimulator", allowWrite: true }],
+      },
+    });
+    await agent.start();
+    cleanups.push(() => agent.stop());
+
+    const bot = hub.orchestrator.createBot({
+      name: "CuaPr1Bot",
+      defaultNodeId: "node-cua-pr1-e2e",
+      defaultProvider: "mock-acp",
+      defaultModel: "mock-model",
+      homeDir: workRoot,
+      permissionPolicy: "L1",
+    });
+    const session = hub.orchestrator.createSession({
+      botId: bot.id,
+      nodeId: "node-cua-pr1-e2e",
+      title: "PR1 Script E2E",
+    });
+
+    // Discover windows
+    const winsRes = await callMcpTool(hub, baseUrl, session.id, "nous_computer_windows", {});
+    expect(winsRes.isError).toBe(false);
+    const winId = String((winsRes.data?.windows as Array<{ windowId: string }>)[0]?.windowId);
+    expect(winId).toBeTruthy();
+
+    // Instrument callNodeRpc to verify allow_l1 cache hit across consecutive calls
+    const origCallNodeRpc = hub.callNodeRpc.bind(hub);
+    const seenRpcs: string[] = [];
+    hub.callNodeRpc = (async (nodeId, method, params, opts) => {
+      seenRpcs.push(method);
+      return origCallNodeRpc(nodeId, method, params, opts);
+    }) as typeof hub.callNodeRpc;
+
+    // 1. MCP nous_computer_script with finalObserve: "delta_snapshot"
+    const scriptSecret = "E2E_SecretTypedValue_8842";
+    const scriptRes1 = await callMcpTool(hub, baseUrl, session.id, "nous_computer_script", {
+      windowId: winId,
+      finalObserve: "delta_snapshot",
+      script: `
+        const snap = await win.snapshot({ filter: { role: "button", maxNodes: 5 } });
+        await win.click({ target: "@u1", snapshotId: snap.snapshotId });
+        await win.typeText({ target: "@u2", snapshotId: snap.snapshotId, text: "${scriptSecret}" });
+        await win.pressKey({ keys: ["Enter"] });
+        log("typed secret:", "${scriptSecret}");
+        return { initialSnap: snap.snapshotId, echoed: "${scriptSecret}" };
+      `,
+    });
+    expect(scriptRes1.isError).toBe(false);
+    expect(scriptRes1.text).not.toContain(scriptSecret);
+    expect(scriptRes1.data?.ok).toBe(true);
+    const summary1 = scriptRes1.data?.stateSummary as Record<string, unknown>;
+    expect(Number(summary1?.opsExecuted)).toBe(4);
+    expect(Number(summary1?.helperCalls)).toBeGreaterThanOrEqual(5);
+    expect(scriptRes1.data?.finalSnapshot).toBeTruthy();
+
+    // 2. Second MCP nous_computer_script with finalObserve: "screenshot" hits allow_l1 preflight cache
+    //    (NO second computer.preflight RPC) and materializes 15m TTL ArtifactRef with zero base64!
+    seenRpcs.length = 0;
+    const scriptRes2 = await callMcpTool(hub, baseUrl, session.id, "nous_computer_script", {
+      windowId: winId,
+      finalObserve: "screenshot",
+      screenshotFormat: "png",
+      script: `await win.focus(); return { focused: true };`,
+    });
+    expect(scriptRes2.isError).toBe(false);
+    expect(seenRpcs).toEqual(["computer.script"]); // preflight served from allow_l1 cache!
+    expect(scriptRes2.text).not.toContain(GOLDEN_SCREENSHOT_BASE64);
+    const shot2 = scriptRes2.data?.finalScreenshot as Record<string, unknown>;
+    expect(shot2?.base64).toBeUndefined();
+    expect(shot2?.artifactId).toBeTruthy();
+
+    // 3. REST POST /api/v1/nodes/:nodeId/computer/script works end-to-end too
+    const restRes = await fetch(
+      `${baseUrl}/api/v1/nodes/node-cua-pr1-e2e/computer/script`,
+      {
+        method: "POST",
+        headers: { ...authHeaders, "content-type": "application/json" },
+        body: JSON.stringify({
+          windowId: winId,
+          script: `await win.focus(); return { viaRest: true };`,
+          finalObserve: "none",
+        }),
+      },
+    );
+    expect(restRes.status).toBe(200);
+    const restBody = (await restRes.json()) as {
+      ok: boolean;
+      result: { viaRest: boolean };
+      stateSummary: { opsExecuted: number };
+    };
+    expect(restBody.ok).toBe(true);
+    expect(restBody.result).toEqual({ viaRest: true });
+    expect(restBody.stateSummary.opsExecuted).toBe(1);
+
+    // Confirm helper stayed persistent (single startup across all ops)
+    const trace = readHelperTrace(tracePath);
+    expect(trace.filter((e) => e.kind === "startup")).toHaveLength(1);
+  }, 30_000);
 });

@@ -272,12 +272,20 @@ export const DesktopCuaPreflightResultSchema = z.object({
 });
 export type DesktopCuaPreflightResult = z.infer<typeof DesktopCuaPreflightResultSchema>;
 
+export const DesktopCuaSnapshotFilterSchema = z.object({
+  role: z.string().trim().min(1).max(128).optional(),
+  nameContains: z.string().trim().min(1).max(256).optional(),
+  maxNodes: z.number().int().min(1).max(500).optional(),
+});
+export type DesktopCuaSnapshotFilter = z.infer<typeof DesktopCuaSnapshotFilterSchema>;
+
 export const DesktopCuaSnapshotParamsSchema = z.object({
   windowId: z.string().min(1),
   maxDepth: z.number().int().min(1).max(16).default(6),
   interactiveOnly: z.boolean().default(true),
   delta: z.boolean().default(false),
   baseSnapshotId: z.string().min(1).optional(),
+  filter: DesktopCuaSnapshotFilterSchema.optional(),
 });
 export type DesktopCuaSnapshotParams = z.infer<typeof DesktopCuaSnapshotParamsSchema>;
 
@@ -386,6 +394,50 @@ export const DesktopCuaActionResultSchema = z.object({
   detail: z.string().optional(),
 });
 export type DesktopCuaActionResult = z.infer<typeof DesktopCuaActionResultSchema>;
+
+export const DesktopCuaFinalObserveSchema = z
+  .enum(["delta_snapshot", "snapshot", "screenshot", "none"])
+  .default("delta_snapshot");
+export type DesktopCuaFinalObserve = z.infer<typeof DesktopCuaFinalObserveSchema>;
+
+export const DesktopCuaScriptParamsSchema = z.object({
+  windowId: z.string().min(1),
+  script: z.string().min(1).max(16_384),
+  maxOps: z.number().int().min(1).max(80).default(40),
+  timeoutMs: z.number().int().min(1_000).max(60_000).default(25_000),
+  focusPolicy: DesktopCuaFocusPolicySchema.optional(),
+  finalObserve: DesktopCuaFinalObserveSchema.default("delta_snapshot"),
+  screenshotFormat: z.enum(["jpeg", "png"]).optional(),
+  screenshotQuality: z.number().int().min(30).max(95).optional(),
+  screenshotMaxWidth: z.number().int().min(320).max(1920).optional(),
+  snapshotMaxDepth: z.number().int().min(1).max(16).optional(),
+  snapshotInteractiveOnly: z.boolean().optional(),
+});
+export type DesktopCuaScriptParams = z.infer<typeof DesktopCuaScriptParamsSchema>;
+
+export const DesktopCuaStateSummarySchema = z.object({
+  windowId: z.string().min(1),
+  appId: z.string().min(1),
+  windowTitle: z.string().optional(),
+  focused: z.boolean().optional(),
+  opsExecuted: z.number().int().nonnegative(),
+  helperCalls: z.number().int().nonnegative(),
+  durationMs: z.number().int().nonnegative(),
+  lastSnapshotId: z.string().min(1).optional(),
+});
+export type DesktopCuaStateSummary = z.infer<typeof DesktopCuaStateSummarySchema>;
+
+export const DesktopCuaScriptResultSchema = z.object({
+  ok: z.boolean(),
+  windowId: z.string().min(1),
+  app: DesktopCuaVerifiedAppIdentitySchema,
+  result: z.unknown().optional(),
+  logs: z.array(z.string()).default([]),
+  stateSummary: DesktopCuaStateSummarySchema,
+  finalSnapshot: DesktopCuaSnapshotResultSchema.optional(),
+  finalScreenshot: DesktopCuaScreenshotResultSchema.optional(),
+});
+export type DesktopCuaScriptResult = z.infer<typeof DesktopCuaScriptResultSchema>;
 
 export const DesktopCuaShutdownResultSchema = z.object({
   ok: z.boolean(),

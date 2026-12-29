@@ -13,6 +13,7 @@ export * from "./browser-flow-runner.js";
 export * from "./browser-script-runner.js";
 export * from "./browser-bench.js";
 export * from "./desktop-cua.js";
+export * from "./desktop-cua-script-runner.js";
 export * from "./doctor.js";
 export * from "./cli-versions.js";
 export * from "./provider-quota.js";

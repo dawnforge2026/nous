@@ -29,7 +29,10 @@ import {
   isLoopbackRemoteAddress,
   NodeRpcError,
 } from "./hub-server.js";
-import { sanitizeDesktopCuaToolInput } from "./desktop-cua-helpers.js";
+import {
+  DesktopCuaPreflightCache,
+  sanitizeDesktopCuaToolInput,
+} from "./desktop-cua-helpers.js";
 
 const HOST_PLATFORM =
   process.platform === "win32" ? "win32" : process.platform === "darwin" ? "darwin" : "linux";
@@ -198,15 +201,17 @@ describe("v0.7.4 Part D Hub: Desktop CUA MCP Tools, Async Per-App L2, Transport 
     nodeId: string;
     allowedRoots: string[];
     headers?: Record<string, string>;
+    keyPair?: ReturnType<typeof generateEd25519KeyPair>;
     onRpc?: (
       method: string,
       params: Record<string, unknown>,
     ) => unknown | Promise<unknown>;
   }): Promise<{
     ws: WebSocket;
+    keyPair: ReturnType<typeof generateEd25519KeyPair>;
     calls: Array<{ method: string; params: Record<string, unknown> }>;
   }> {
-    const keyPair = generateEd25519KeyPair();
+    const keyPair = opts.keyPair ?? generateEd25519KeyPair();
     const calls: Array<{ method: string; params: Record<string, unknown> }> = [];
     const ws = new WebSocket(opts.wsUrl, opts.headers ? { headers: opts.headers } : undefined);
     cleanups.push(() => {
@@ -294,7 +299,7 @@ describe("v0.7.4 Part D Hub: Desktop CUA MCP Tools, Async Per-App L2, Transport 
       ws.on("error", reject);
     });
 
-    return { ws, calls };
+    return { ws, keyPair, calls };
   }
 
   function rpcError(code: DesktopCuaErrorCode, detail: string): { __rpcError: RpcErrorSpec } {
@@ -470,7 +475,7 @@ describe("v0.7.4 Part D Hub: Desktop CUA MCP Tools, Async Per-App L2, Transport 
     ).toEqual({ text: "keep-me" });
   });
 
-  it("[MCP 12 Tools] registers all 12 nous_computer_* tools at base L1, executes full L1 allowlisted workflow & stores 15m TTL screenshot ArtifactRef (zero base64)", async () => {
+  it("[MCP 13 Tools] registers all 13 nous_computer_* tools at base L1, executes full L1 allowlisted workflow, caches allow_l1 preflight & stores 15m TTL screenshot ArtifactRef (zero base64)", async () => {
     const { hub, baseUrl, wsUrl, workspaceDir } = await startHub();
     const { calls } = await connectMockNode({
       wsUrl,
@@ -515,6 +520,27 @@ describe("v0.7.4 Part D Hub: Desktop CUA MCP Tools, Async Per-App L2, Transport 
               tierUsed: "a11y_semantic",
               focusChanged: false,
             };
+          case "computer.script":
+            return {
+              ok: true,
+              windowId: String(params.windowId ?? SIMULATOR_WINDOW.windowId),
+              app: SIMULATOR_APP,
+              result: { steps: 2 },
+              logs: ["ran script"],
+              stateSummary: {
+                windowId: SIMULATOR_WINDOW.windowId,
+                appId: SIMULATOR_APP.appId,
+                windowTitle: SIMULATOR_WINDOW.title,
+                focused: true,
+                opsExecuted: 2,
+                helperCalls: 3,
+                durationMs: 12,
+                lastSnapshotId: SAMPLE_SNAPSHOT.snapshotId,
+              },
+              ...(params.finalObserve === "screenshot"
+                ? { finalScreenshot: SAMPLE_SCREENSHOT }
+                : { finalSnapshot: SAMPLE_SNAPSHOT }),
+            };
           default:
             throw new Error(`Unexpected RPC: ${method}`);
         }
@@ -523,7 +549,7 @@ describe("v0.7.4 Part D Hub: Desktop CUA MCP Tools, Async Per-App L2, Transport 
 
     const { sessionId } = createSessionForNode(hub, "node-cua-l1", { permissionLevel: "L1" });
 
-    // Verify all 12 tools are listed with base level L1
+    // Verify all 13 tools are listed with base level L1
     const toolSpecs = hub.tools.listTools().filter((t) => t.name.startsWith("nous_computer_"));
     expect(toolSpecs.map((t) => t.name).sort()).toEqual([
       "nous_computer_apps",
@@ -534,6 +560,7 @@ describe("v0.7.4 Part D Hub: Desktop CUA MCP Tools, Async Per-App L2, Transport 
       "nous_computer_move_resize",
       "nous_computer_press_key",
       "nous_computer_screenshot",
+      "nous_computer_script",
       "nous_computer_scroll",
       "nous_computer_snapshot",
       "nous_computer_type_text",
@@ -702,27 +729,27 @@ describe("v0.7.4 Part D Hub: Desktop CUA MCP Tools, Async Per-App L2, Transport 
       appId: SIMULATOR_APP.appId,
     });
 
-    // Verify preflight was invoked with correct operations
+    // 13. script (with finalObserve: "screenshot" materialized to 15m TTL ArtifactRef, zero base64)
+    const scripted = await callMcpTool(baseUrl, hub, sessionId, "nous_computer_script", {
+      windowId: "win-sim-1",
+      script: "await win.focus(); return { steps: 2 };",
+      finalObserve: "screenshot",
+    });
+    expect(scripted.isError).toBe(false);
+    expect(scripted.text).not.toContain(SAMPLE_PNG_BASE64);
+    const scriptShot = scripted.data?.finalScreenshot as Record<string, unknown>;
+    expect(scriptShot?.base64).toBeUndefined();
+    const scriptArtifact = ArtifactRefSchema.parse(scriptShot?.artifact);
+    expect(scriptArtifact.downloadUrl).toBeTruthy();
+
+    // Verify preflight was invoked once per distinct (windowId, operation) on allow_l1 cache + once for launch_app (never cached)
     const preflightOps = calls
       .filter((c) => c.method === "computer.preflight")
       .map((c) => c.params.operation);
-    expect(preflightOps).toEqual([
-      "read",
-      "screenshot",
-      "write",
-      "write",
-      "write",
-      "write",
-      "write",
-      "write",
-      "write",
-      "write",
-      "write",
-      "write",
-    ]);
+    expect(preflightOps).toEqual(["read", "screenshot", "write", "write"]);
   });
 
-  it("[L0 Hard-Block] blocks ALL 12 nous_computer_* MCP tools in L0 sessions with ZERO node RPCs", async () => {
+  it("[L0 Hard-Block] blocks ALL 13 nous_computer_* MCP tools in L0 sessions with ZERO node RPCs", async () => {
     const { hub, baseUrl, wsUrl, workspaceDir } = await startHub();
     const { calls } = await connectMockNode({
       wsUrl,
@@ -748,6 +775,7 @@ describe("v0.7.4 Part D Hub: Desktop CUA MCP Tools, Async Per-App L2, Transport 
       ["nous_computer_focus", { windowId: "win-sim-1" }],
       ["nous_computer_move_resize", { windowId: "win-sim-1", bounds: { x: 0, y: 0, width: 300, height: 200 } }],
       ["nous_computer_launch_app", { appId: "com.apple.iphonesimulator" }],
+      ["nous_computer_script", { windowId: "win-sim-1", script: "await win.focus();" }],
     ];
 
     for (const [toolName, args] of invocations) {
@@ -1398,6 +1426,7 @@ describe("v0.7.4 Part D Hub: Desktop CUA MCP Tools, Async Per-App L2, Transport 
       ["nous_computer_screenshot", { windowId: "win-sim-1" }],
       ["nous_computer_click", { windowId: "win-sim-1", target: "@u1" }],
       ["nous_computer_launch_app", { appId: "com.apple.iphonesimulator" }],
+      ["nous_computer_script", { windowId: "win-sim-1", script: "await win.focus();" }],
     ] as Array<[string, Record<string, unknown>]>) {
       const res = await callMcpTool(baseUrl, hub, sessionId, tool, args);
       expect(res.isError).toBe(true);
@@ -1581,5 +1610,290 @@ describe("v0.7.4 Part D Hub: Desktop CUA MCP Tools, Async Per-App L2, Transport 
       expect(errBody.error).toBe(code);
     }
     forcedErrorCode = null;
+  });
+
+  it("[PR-1 allow_l1 Preflight Cache, Script Redaction & REST Script ArtifactRef] caches ONLY non-sensitive allow_l1 window decisions, invalidates on error/reconnect, redacts script in L2/SQLite, and materializes REST finalScreenshot", async () => {
+    // 1. Unit-level DesktopCuaPreflightCache invariants (TTL, maxEntries, strict eligibility)
+    const cache = new DesktopCuaPreflightCache({ ttlMs: 1_000, maxEntries: 2 });
+    const allowSafe: DesktopCuaPreflightResult = {
+      allowed: true,
+      policyDecision: "allow_l1",
+      denyAllowSession: false,
+      app: SIMULATOR_APP,
+    };
+    const allowSensitive: DesktopCuaPreflightResult = {
+      allowed: true,
+      policyDecision: "allow_l1",
+      denyAllowSession: false,
+      app: TERMINAL_APP,
+    };
+    const requireL2: DesktopCuaPreflightResult = {
+      allowed: true,
+      policyDecision: "require_l2",
+      denyAllowSession: true,
+      app: SIMULATOR_APP,
+    };
+    const denyResult: DesktopCuaPreflightResult = {
+      allowed: false,
+      reason: "APP_DENYLISTED",
+      policyDecision: "deny",
+      denyAllowSession: true,
+      app: KEYCHAIN_APP,
+    };
+
+    expect(cache.set("n1", 1, "w1", "write", allowSensitive, 100)).toBe(false);
+    expect(cache.set("n1", 1, "w1", "write", requireL2, 100)).toBe(false);
+    expect(cache.set("n1", 1, "w1", "write", denyResult, 100)).toBe(false);
+    expect(cache.size()).toBe(0);
+
+    expect(cache.set("n1", 1, "w1", "write", allowSafe, 100)).toBe(true);
+    expect(cache.get("n1", 1, "w1", "write", 500)).toEqual(allowSafe);
+    // Different connectionGen auto-invalidates
+    expect(cache.get("n1", 2, "w1", "write", 500)).toBeUndefined();
+    // TTL expiry
+    expect(cache.set("n1", 1, "w1", "write", allowSafe, 100)).toBe(true);
+    expect(cache.get("n1", 1, "w1", "write", 1_101)).toBeUndefined();
+    // Bounded maxEntries eviction
+    cache.set("n1", 1, "w1", "write", allowSafe, 100);
+    cache.set("n1", 1, "w2", "write", allowSafe, 100);
+    cache.set("n1", 1, "w3", "write", allowSafe, 100);
+    expect(cache.size()).toBe(2);
+    expect(cache.get("n1", 1, "w1", "write", 200)).toBeUndefined();
+
+    // 2. sanitizeDesktopCuaToolInput redacts raw script across MCP and RPC tool names
+    const secretScript = `await win.typeText({ text: "top-secret-password-in-script" });`;
+    expect(
+      sanitizeDesktopCuaToolInput("nous_computer_script", {
+        windowId: "win-1",
+        script: secretScript,
+      }),
+    ).toEqual({
+      windowId: "win-1",
+      script: `[redacted script, ${secretScript.length} chars]`,
+    });
+    expect(
+      sanitizeDesktopCuaToolInput("mcp__nous-hub__nous_computer_script", {
+        arguments: JSON.stringify({ windowId: "win-1", script: secretScript }),
+      }),
+    ).toEqual({
+      arguments: JSON.stringify({
+        windowId: "win-1",
+        script: `[redacted script, ${secretScript.length} chars]`,
+      }),
+    });
+    expect(
+      sanitizeDesktopCuaToolInput("computer.script", {
+        params: { windowId: "win-1", script: secretScript },
+      }),
+    ).toEqual({
+      params: {
+        windowId: "win-1",
+        script: `[redacted script, ${secretScript.length} chars]`,
+      },
+    });
+
+    // 3. Live Hub integration: preflight cache hit, non-caching of sensitive/require_l2/deny,
+    //    error invalidation, reconnect invalidation, L2 redacted script approval, and REST script screenshot ArtifactRef
+    const { hub, baseUrl, wsUrl, workspaceDir } = await startHub();
+    const authHeaders = {
+      authorization: "Bearer test-hub-token",
+      "content-type": "application/json",
+    };
+
+    let throwWindowNotFoundNext = false;
+    let preflightCalls = 0;
+
+    const makeRpcHandler = () => (method: string, params: Record<string, unknown>) => {
+      if (method === "computer.preflight") {
+        preflightCalls += 1;
+        const winId = String(params.windowId ?? "");
+        if (winId === "win-l1-safe") {
+          return {
+            allowed: true,
+            policyDecision: "allow_l1",
+            denyAllowSession: false,
+            app: SIMULATOR_APP,
+            windowTitle: "Safe Window",
+          } satisfies DesktopCuaPreflightResult;
+        }
+        if (winId === "win-l1-sensitive") {
+          return {
+            allowed: true,
+            policyDecision: "allow_l1",
+            denyAllowSession: false,
+            app: TERMINAL_APP,
+            windowTitle: "Terminal",
+          } satisfies DesktopCuaPreflightResult;
+        }
+        if (winId === "win-l2-script") {
+          return {
+            allowed: true,
+            policyDecision: "require_l2",
+            denyAllowSession: true,
+            app: SIMULATOR_APP,
+            windowTitle: "Approval Window",
+          } satisfies DesktopCuaPreflightResult;
+        }
+        if (winId === "win-denied") {
+          return {
+            allowed: false,
+            reason: "APP_DENYLISTED",
+            policyDecision: "deny",
+            denyAllowSession: true,
+            app: KEYCHAIN_APP,
+          } satisfies DesktopCuaPreflightResult;
+        }
+      }
+      if (method === "computer.action") {
+        if (throwWindowNotFoundNext) {
+          throwWindowNotFoundNext = false;
+          throw rpcError("WINDOW_NOT_FOUND", "Window closed");
+        }
+        return { ok: true, action: params.action, windowId: params.windowId };
+      }
+      if (method === "computer.script") {
+        return {
+          ok: true,
+          windowId: String(params.windowId ?? "win-l1-safe"),
+          app: SIMULATOR_APP,
+          result: { ran: true },
+          logs: ["ok"],
+          stateSummary: {
+            windowId: String(params.windowId ?? "win-l1-safe"),
+            appId: SIMULATOR_APP.appId,
+            windowTitle: "Safe Window",
+            focused: true,
+            opsExecuted: 1,
+            helperCalls: 2,
+            durationMs: 10,
+          },
+          ...(params.finalObserve === "screenshot"
+            ? { finalScreenshot: SAMPLE_SCREENSHOT }
+            : { finalSnapshot: SAMPLE_SNAPSHOT }),
+        };
+      }
+      throw new Error(`Unexpected RPC: ${method}`);
+    };
+
+    const conn1 = await connectMockNode({
+      wsUrl,
+      nodeId: "node-cua-cache",
+      allowedRoots: [workspaceDir],
+      onRpc: makeRpcHandler(),
+    });
+
+    const { sessionId } = createSessionForNode(hub, "node-cua-cache", { permissionLevel: "L1" });
+
+    // Consecutive allow_l1 safe writes on same window -> ONLY 1 preflight RPC!
+    await callMcpTool(baseUrl, hub, sessionId, "nous_computer_focus", { windowId: "win-l1-safe" });
+    await callMcpTool(baseUrl, hub, sessionId, "nous_computer_focus", { windowId: "win-l1-safe" });
+    await callMcpTool(baseUrl, hub, sessionId, "nous_computer_script", {
+      windowId: "win-l1-safe",
+      script: "await win.focus();",
+    });
+    expect(preflightCalls).toBe(1);
+
+    // Sensitive category (terminal) is NEVER cached even when allow_l1 -> 2 calls = 2 preflights
+    await callMcpTool(baseUrl, hub, sessionId, "nous_computer_focus", { windowId: "win-l1-sensitive" });
+    await callMcpTool(baseUrl, hub, sessionId, "nous_computer_focus", { windowId: "win-l1-sensitive" });
+    expect(preflightCalls).toBe(3);
+
+    // Denied window is NEVER cached -> 2 calls = 2 preflights
+    const denied1 = await callMcpTool(baseUrl, hub, sessionId, "nous_computer_script", {
+      windowId: "win-denied",
+      script: "await win.focus();",
+    });
+    const denied2 = await callMcpTool(baseUrl, hub, sessionId, "nous_computer_script", {
+      windowId: "win-denied",
+      script: "await win.focus();",
+    });
+    expect(denied1.isError).toBe(true);
+    expect(denied1.text).toContain("APP_DENYLISTED");
+    expect(denied2.isError).toBe(true);
+    expect(preflightCalls).toBe(5);
+
+    // WINDOW_NOT_FOUND immediately invalidates cached (nodeId, windowId)
+    throwWindowNotFoundNext = true;
+    const missingRes = await callMcpTool(baseUrl, hub, sessionId, "nous_computer_focus", {
+      windowId: "win-l1-safe",
+    });
+    expect(missingRes.isError).toBe(true);
+    expect(missingRes.text).toContain("WINDOW_NOT_FOUND");
+    expect(preflightCalls).toBe(5); // hit cache before action failed
+    // Next call MUST re-run preflight because WINDOW_NOT_FOUND evicted the entry!
+    await callMcpTool(baseUrl, hub, sessionId, "nous_computer_focus", { windowId: "win-l1-safe" });
+    expect(preflightCalls).toBe(6);
+
+    // Node disconnect + reconnect auto-invalidates cache!
+    conn1.ws.close();
+    await new Promise((r) => setTimeout(r, 40));
+    expect(hub.desktopCuaPreflightCache.size()).toBe(0);
+    await connectMockNode({
+      wsUrl,
+      nodeId: "node-cua-cache",
+      allowedRoots: [workspaceDir],
+      keyPair: conn1.keyPair,
+      onRpc: makeRpcHandler(),
+    });
+    await callMcpTool(baseUrl, hub, sessionId, "nous_computer_focus", { windowId: "win-l1-safe" });
+    expect(preflightCalls).toBe(7);
+
+    // Per-app L2 approval for nous_computer_script redacts script body in approval payload (never raw script!)
+    const seenApprovals: Array<Record<string, unknown>> = [];
+    const unsub = hub.eventBus.onDurable((evt) => {
+      if (evt.kind === "approval_req" && evt.sessionId === sessionId) {
+        const p = evt.payload as Record<string, unknown> & { approvalId: string };
+        seenApprovals.push(p);
+        queueMicrotask(() => {
+          hub.orchestrator.resolveApproval({
+            approvalId: p.approvalId,
+            sessionId,
+            decision: "allow_once",
+            resolvedBy: "owner",
+            dispatchToNode: false,
+          });
+        });
+      }
+    });
+    cleanups.push(unsub);
+
+    const l2ScriptRes = await callMcpTool(baseUrl, hub, sessionId, "nous_computer_script", {
+      windowId: "win-l2-script",
+      script: secretScript,
+      finalObserve: "delta_snapshot",
+    });
+    expect(l2ScriptRes.isError).toBe(false);
+    expect(seenApprovals).toHaveLength(1);
+    const approvalSerialized = JSON.stringify(seenApprovals[0]);
+    expect(approvalSerialized).not.toContain("top-secret-password-in-script");
+    expect(approvalSerialized).toContain(`[redacted script, ${secretScript.length} chars]`);
+
+    // REST POST /api/v1/nodes/:nodeId/computer/script materializes finalScreenshot into 15m TTL ArtifactRef (zero base64)
+    const restScriptRes = await fetch(
+      `${baseUrl}/api/v1/nodes/node-cua-cache/computer/script`,
+      {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({
+          windowId: "win-l1-safe",
+          script: "await win.focus();",
+          finalObserve: "screenshot",
+          screenshotFormat: "png",
+        }),
+      },
+    );
+    expect(restScriptRes.status).toBe(200);
+    const restScriptText = await restScriptRes.text();
+    expect(restScriptText).not.toContain(SAMPLE_PNG_BASE64);
+    const restScriptJson = JSON.parse(restScriptText) as {
+      ok: boolean;
+      finalScreenshot: Record<string, unknown>;
+    };
+    expect(restScriptJson.ok).toBe(true);
+    expect(restScriptJson.finalScreenshot.base64).toBeUndefined();
+    const restScriptArt = ArtifactRefSchema.parse(restScriptJson.finalScreenshot.artifact);
+    const restShotDl = await fetch(restScriptArt.downloadUrl!);
+    expect(restShotDl.status).toBe(200);
+    expect(Buffer.from(await restShotDl.arrayBuffer()).equals(SAMPLE_PNG_BYTES)).toBe(true);
   });
 });

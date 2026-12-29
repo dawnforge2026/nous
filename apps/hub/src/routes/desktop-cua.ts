@@ -9,6 +9,8 @@ import {
   DesktopCuaCapabilitiesParamsSchema,
   DesktopCuaCapabilitiesSchema,
   DesktopCuaScreenshotParamsSchema,
+  DesktopCuaScriptParamsSchema,
+  DesktopCuaScriptResultSchema,
   DesktopCuaSnapshotParamsSchema,
   DesktopCuaSnapshotResultSchema,
   DesktopCuaWindowsParamsSchema,
@@ -160,6 +162,7 @@ export function registerDesktopCuaRoutes(app: Hono, ctx: HubContext): void {
       );
       return c.json(DesktopCuaSnapshotResultSchema.parse(raw));
     } catch (err) {
+      ctx.desktopCuaPreflightCache.invalidateOnError(err, c.req.param("nodeId"));
       const mapped = mapDesktopCuaRestError(err);
       if (mapped) return c.json(mapped.body, mapped.status);
       throw err;
@@ -209,6 +212,7 @@ export function registerDesktopCuaRoutes(app: Hono, ctx: HubContext): void {
       });
       return c.json(materialized);
     } catch (err) {
+      ctx.desktopCuaPreflightCache.invalidateOnError(err, c.req.param("nodeId"));
       const mapped = mapDesktopCuaRestError(err);
       if (mapped) return c.json(mapped.body, mapped.status);
       throw err;
@@ -257,11 +261,76 @@ export function registerDesktopCuaRoutes(app: Hono, ctx: HubContext): void {
       );
       return c.json(DesktopCuaActionResultSchema.parse(raw));
     } catch (err) {
+      ctx.desktopCuaPreflightCache.invalidateOnError(err, c.req.param("nodeId"));
       const mapped = mapDesktopCuaRestError(err, sensitiveText);
       if (mapped) return c.json(mapped.body, mapped.status);
       if (sensitiveText && err instanceof Error) {
         throw new Error(scrubRawTextFromErrorMessage(err.message, sensitiveText));
       }
+      throw err;
+    }
+  });
+
+  app.post("/api/v1/nodes/:nodeId/computer/script", async (c) => {
+    const nodeId = c.req.param("nodeId");
+    let windowIdForInvalidation: string | undefined;
+    try {
+      let rawBody: unknown;
+      try {
+        rawBody = await c.req.json();
+      } catch (parseErr) {
+        return c.json(
+          {
+            error: "INVALID_REQUEST",
+            message: parseErr instanceof Error ? parseErr.message : "Invalid JSON request body",
+          },
+          400,
+        );
+      }
+      const parsed = DesktopCuaScriptParamsSchema.safeParse(rawBody);
+      if (!parsed.success) {
+        return c.json(
+          {
+            error: "INVALID_REQUEST",
+            message: parsed.error.issues
+              .map((issue) => `${issue.path.join(".") || "body"}: ${issue.message}`)
+              .join("; "),
+          },
+          400,
+        );
+      }
+      windowIdForInvalidation = parsed.data.windowId;
+      const rpcTimeoutMs = Math.min(Math.max((parsed.data.timeoutMs ?? 25_000) + 10_000, 35_000), 75_000);
+      const raw = await ctx.nodeBridge.callDesktopCuaRpc<unknown>(
+        nodeId,
+        "computer.script",
+        parsed.data,
+        { timeoutMs: rpcTimeoutMs },
+      );
+      const result = DesktopCuaScriptResultSchema.parse(raw);
+      if (result.finalScreenshot) {
+        const reqBaseUrl = ctx.resolveRequestBaseUrl({
+          host: c.req.header("host"),
+          xForwardedProto: c.req.header("x-forwarded-proto"),
+        });
+        const materializedScreenshot = ctx.services.browser.materializeDesktopCuaScreenshot(
+          result.finalScreenshot,
+          {
+            nodeId,
+            baseUrl: reqBaseUrl,
+          },
+        );
+        const { finalScreenshot: _rawShot, ...rest } = result;
+        return c.json({
+          ...rest,
+          finalScreenshot: materializedScreenshot,
+        });
+      }
+      return c.json(result);
+    } catch (err) {
+      ctx.desktopCuaPreflightCache.invalidateOnError(err, nodeId, windowIdForInvalidation);
+      const mapped = mapDesktopCuaRestError(err);
+      if (mapped) return c.json(mapped.body, mapped.status);
       throw err;
     }
   });
