@@ -2319,12 +2319,16 @@ describe("@nous/web cockpit utilities", () => {
     expect(appSrc).toContain("onArchiveSession={cockpit.handleArchiveSession}");
     expect(appSrc).toContain("onDeleteSession={cockpit.handleDeleteSession}");
 
-    // 4. FE-P1-2: ConversationStage uses controlled Radix Dialog + rAF from mobile overflow DropdownMenu (no Popover)
-    expect(stageSrc).toContain("@radix-ui/react-dialog");
-    expect(stageSrc).not.toContain("@radix-ui/react-popover");
-    expect(stageSrc).toContain("<Dialog.Root");
-    expect(stageSrc).toContain("requestAnimationFrame(() => setWorkstreamModalOpen(true))");
-    expect(stageSrc).toContain("同时归入其全部子会话");
+    // 4. FE-P1-2: ConversationHeader workstream picker uses controlled Radix Dialog + rAF from mobile overflow DropdownMenu (no Popover)
+    const headerSrc = readFileSync(
+      join(srcRoot, "components", "conversation", "ConversationHeader.tsx"),
+      "utf-8",
+    );
+    expect(headerSrc).toContain("@radix-ui/react-dialog");
+    expect(headerSrc).not.toContain("@radix-ui/react-popover");
+    expect(headerSrc).toContain("<Dialog.Root");
+    expect(headerSrc).toContain("requestAnimationFrame(() => setWorkstreamModalOpen(true))");
+    expect(headerSrc).toContain("同时归入其全部子会话");
     expect(stageSrc).toContain("bindSessionToWorkstream(");
 
     // 5. P2 ConversationStage: dead session.status === "cancelled" branch removed + hljs command highlighting works safely

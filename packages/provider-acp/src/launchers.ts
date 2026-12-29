@@ -103,6 +103,18 @@ export function normalizeAdditionalReadDirs(
 const DEFAULT_AGY_ENV_ALLOWLIST = ["GOOGLE_API_KEY", "GEMINI_API_KEY", "GOOGLE_CLOUD_PROJECT"];
 const DEFAULT_CODEX_ENV_ALLOWLIST = ["OPENAI_API_KEY", "OPENAI_BASE_URL", "CODEX_HOME"];
 const DEFAULT_CLAUDE_ENV_ALLOWLIST = ["ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "CLAUDE_CONFIG_DIR"];
+const DEFAULT_GEMINI_ENV_ALLOWLIST = ["GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_CLOUD_PROJECT"];
+const DEFAULT_OPENCODE_ENV_ALLOWLIST = [
+  "OPENAI_API_KEY",
+  "OPENAI_BASE_URL",
+  "ANTHROPIC_API_KEY",
+  "ANTHROPIC_BASE_URL",
+  "GEMINI_API_KEY",
+  "GOOGLE_API_KEY",
+  "OPENROUTER_API_KEY",
+  "OPENCODE_CONFIG",
+  "OPENCODE_CONFIG_DIR",
+];
 const DEFAULT_PI_ENV_ALLOWLIST = [
   "OPENAI_API_KEY",
   "OPENAI_BASE_URL",
@@ -319,6 +331,79 @@ export function buildClaudeAcpLaunchConfig(
     allowlistEnvKeys: opts.allowlistEnvKeys ?? DEFAULT_CLAUDE_ENV_ALLOWLIST,
     extraEnv: opts.extraEnv,
     sandboxAllowWriteDirs: [claudeDir],
+    ...(opts.acpPermissionPolicy ? { acpPermissionPolicy: opts.acpPermissionPolicy } : {}),
+    ...(extractedBypassArgs.length > 0 ? { cliBypassArgs: extractedBypassArgs } : {}),
+    initializeTimeoutMs: opts.initializeTimeoutMs ?? 35_000,
+    ...(opts.setupRpcTimeoutMs !== undefined ? { setupRpcTimeoutMs: opts.setupRpcTimeoutMs } : {}),
+    ...(opts.setupRpcColdStartRetries !== undefined
+      ? { setupRpcColdStartRetries: opts.setupRpcColdStartRetries }
+      : {}),
+    idleTimeoutMs: opts.idleTimeoutMs,
+  };
+}
+
+/**
+ * Builds an ACP launch config for Gemini CLI (`gemini --acp`).
+ *
+ * Security invariant ([BE-P0-2]): strips any CLI bypass flags from shared `args` and isolates
+ * them in `cliBypassArgs` so `L0` processes can never run with CLI bypass enabled.
+ */
+export function buildGeminiAcpLaunchConfig(
+  opts: StandardAcpLauncherOptions = {},
+): AcpServerLaunchConfig {
+  const rawBin = opts.executable ?? "gemini";
+  const resolved = resolveDirectExecutable(rawBin);
+  const rawArgs = [...resolved.argsPrefix, "--acp", ...(opts.extraArgs ?? [])];
+  const { cleanArgs: args, extractedBypassArgs } = stripCliBypassFlags(rawArgs);
+  const geminiDir = opts.extraEnv?.GEMINI_CLI_HOME
+    ? resolve(opts.extraEnv.GEMINI_CLI_HOME)
+    : resolve(homedir(), ".gemini");
+  return {
+    id: opts.id ?? "gemini-cli",
+    command: resolved.command,
+    args,
+    allowlistEnvKeys: opts.allowlistEnvKeys ?? DEFAULT_GEMINI_ENV_ALLOWLIST,
+    extraEnv: opts.extraEnv,
+    sandboxAllowWriteDirs: [geminiDir],
+    ...(opts.acpPermissionPolicy ? { acpPermissionPolicy: opts.acpPermissionPolicy } : {}),
+    ...(extractedBypassArgs.length > 0 ? { cliBypassArgs: extractedBypassArgs } : {}),
+    initializeTimeoutMs: opts.initializeTimeoutMs ?? 35_000,
+    ...(opts.setupRpcTimeoutMs !== undefined ? { setupRpcTimeoutMs: opts.setupRpcTimeoutMs } : {}),
+    ...(opts.setupRpcColdStartRetries !== undefined
+      ? { setupRpcColdStartRetries: opts.setupRpcColdStartRetries }
+      : {}),
+    idleTimeoutMs: opts.idleTimeoutMs,
+  };
+}
+
+/**
+ * Builds an ACP launch config for OpenCode (`opencode acp`).
+ *
+ * Security invariant ([BE-P0-2]): strips any CLI bypass flags from shared `args` and isolates
+ * them in `cliBypassArgs` so `L0` processes can never run with CLI bypass enabled.
+ */
+export function buildOpenCodeAcpLaunchConfig(
+  opts: StandardAcpLauncherOptions = {},
+): AcpServerLaunchConfig {
+  const rawBin = opts.executable ?? "opencode";
+  const resolved = resolveDirectExecutable(rawBin);
+  const rawArgs = [...resolved.argsPrefix, "acp", ...(opts.extraArgs ?? [])];
+  const { cleanArgs: args, extractedBypassArgs } = stripCliBypassFlags(rawArgs);
+  const opencodeConfigDir = opts.extraEnv?.OPENCODE_CONFIG_DIR
+    ? resolve(opts.extraEnv.OPENCODE_CONFIG_DIR)
+    : resolve(homedir(), ".config", "opencode");
+  const opencodeDataDir = resolve(homedir(), ".local", "share", "opencode");
+  const sandboxAllowWriteDirs =
+    opencodeConfigDir === opencodeDataDir
+      ? [opencodeConfigDir]
+      : [opencodeConfigDir, opencodeDataDir];
+  return {
+    id: opts.id ?? "opencode",
+    command: resolved.command,
+    args,
+    allowlistEnvKeys: opts.allowlistEnvKeys ?? DEFAULT_OPENCODE_ENV_ALLOWLIST,
+    extraEnv: opts.extraEnv,
+    sandboxAllowWriteDirs,
     ...(opts.acpPermissionPolicy ? { acpPermissionPolicy: opts.acpPermissionPolicy } : {}),
     ...(extractedBypassArgs.length > 0 ? { cliBypassArgs: extractedBypassArgs } : {}),
     initializeTimeoutMs: opts.initializeTimeoutMs ?? 35_000,
@@ -561,8 +646,9 @@ function normalizeCustomProvider(
 }
 
 /**
- * Discovers locally installed standard ACP providers (`agy-acp`, `codex-acp`, `claude-acp`, `pi-acp`)
- * and merges them with explicit profile/custom providers (custom providers override by `id`).
+ * Discovers locally installed standard ACP providers (`agy-acp`, `codex-acp`, `claude-acp`,
+ * `gemini-cli`, `opencode`, `pi-acp`) and merges them with explicit profile/custom providers
+ * (custom providers override by `id`).
  */
 export function discoverInstalledAcpProviders(
   opts: DiscoverAcpProvidersOptions = {},
@@ -603,6 +689,28 @@ export function discoverInstalledAcpProviders(
       "claude-acp",
       buildClaudeAcpLaunchConfig({
         executable: claudeBin,
+        acpPermissionPolicy: opts.acpPermissionPolicy,
+      }),
+    );
+  }
+
+  const geminiBin = lookup("gemini", opts.extraBinDirs);
+  if (geminiBin) {
+    byId.set(
+      "gemini-cli",
+      buildGeminiAcpLaunchConfig({
+        executable: geminiBin,
+        acpPermissionPolicy: opts.acpPermissionPolicy,
+      }),
+    );
+  }
+
+  const opencodeBin = lookup("opencode", opts.extraBinDirs);
+  if (opencodeBin) {
+    byId.set(
+      "opencode",
+      buildOpenCodeAcpLaunchConfig({
+        executable: opencodeBin,
         acpPermissionPolicy: opts.acpPermissionPolicy,
       }),
     );

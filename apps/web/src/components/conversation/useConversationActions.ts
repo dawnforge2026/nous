@@ -89,6 +89,7 @@ import {
 import type {
   ModelGroupItem,
   ProviderModelGroup,
+  UninstalledProviderItem,
 } from "./ConversationComposer.js";
 import {
   base64ToBlob,
@@ -282,6 +283,7 @@ export function buildComposerModelGroups(params: {
   primary: ModelGroupItem[];
   others: ModelGroupItem[];
   byProvider: ProviderModelGroup[];
+  uninstalledProviders: UninstalledProviderItem[];
 } {
   const normalizeProv = (id?: string | null): string => {
     const t = (id ?? "").trim();
@@ -405,7 +407,24 @@ export function buildComposerModelGroups(params: {
     }
   }
 
-  return { primary, others, byProvider };
+  const uninstalledProviders: UninstalledProviderItem[] = [];
+  if (hasAnyNodeMatch && nodeId) {
+    const seenUninstalled = new Set<string>();
+    for (const p of params.providerCatalog) {
+      const normId = normalizeProv(p.id);
+      if (normId === normalizeProv(currentProviderId)) continue;
+      if (p.availableOnNodes.includes(nodeId)) continue;
+      if (seenUninstalled.has(normId)) continue;
+      seenUninstalled.add(normId);
+      uninstalledProviders.push({
+        providerId: p.id,
+        providerLabel: p.label,
+        shortBadge: formatProviderShortBadge(p.id),
+      });
+    }
+  }
+
+  return { primary, others, byProvider, uninstalledProviders };
 }
 
 export interface UseConversationActionsParams {

@@ -12,6 +12,8 @@ import {
   buildAgyAcpLaunchConfig,
   buildClaudeAcpLaunchConfig,
   buildCodexAcpLaunchConfig,
+  buildGeminiAcpLaunchConfig,
+  buildOpenCodeAcpLaunchConfig,
   buildCrossProviderHandoffPrompt,
   buildLiveStepUsageEvent,
   computePoolKey,
@@ -165,17 +167,58 @@ describe("@nous/provider-acp", () => {
     const claude = buildClaudeAcpLaunchConfig({ executable: "/usr/local/bin/claude-agent-acp" });
     expect(claude.id).toBe("claude-acp");
 
-    // Auto-discovery + custom override
+    const gemini = buildGeminiAcpLaunchConfig({
+      executable: "/usr/local/bin/gemini",
+      extraArgs: ["--yolo", "--model", "gemini-2.5-pro"],
+    });
+    expect(gemini.id).toBe("gemini-cli");
+    expect(gemini.command).toBe("/usr/local/bin/gemini");
+    expect(gemini.args).toEqual(["--acp", "--model", "gemini-2.5-pro"]);
+    expect(gemini.args).not.toContain("--yolo");
+    expect(gemini.cliBypassArgs).toEqual(["--yolo"]);
+    expect(gemini.sandboxAllowWriteDirs?.length).toBeGreaterThanOrEqual(1);
+    expect(() => buildGeminiAcpLaunchConfig({ executable: "npx" })).toThrow(/Refusing to launch ACP provider/);
+
+    const opencode = buildOpenCodeAcpLaunchConfig({
+      executable: "/usr/local/bin/opencode",
+      extraArgs: ["--dangerously-skip-permissions", "--print-logs"],
+    });
+    expect(opencode.id).toBe("opencode");
+    expect(opencode.command).toBe("/usr/local/bin/opencode");
+    expect(opencode.args).toEqual(["acp", "--print-logs"]);
+    expect(opencode.args).not.toContain("--dangerously-skip-permissions");
+    expect(opencode.cliBypassArgs).toEqual(["--dangerously-skip-permissions"]);
+    expect(opencode.sandboxAllowWriteDirs?.length).toBeGreaterThanOrEqual(1);
+    expect(() => buildOpenCodeAcpLaunchConfig({ executable: "npx" })).toThrow(/Refusing to launch ACP provider/);
+
+    // Auto-discovery + custom override (including gemini-cli and opencode)
     const discovered = discoverInstalledAcpProviders({
       appDataDir: "nous-discovered-agy",
       lookupExecutable: (name) => {
         if (name === "agy") return "/opt/bin/agy";
         if (name === "codex-acp") return "/opt/bin/codex-acp";
+        if (name === "gemini") return "/opt/bin/gemini";
+        if (name === "opencode") return "/opt/bin/opencode";
         return null;
       },
-      customProviders: [{ id: "custom-acp", command: process.execPath, args: ["-v"] }],
+      customProviders: [
+        { id: "custom-acp", command: process.execPath, args: ["-v"] },
+        { id: "gemini-cli", command: "/custom/bin/gemini", args: ["--acp", "--custom"] },
+      ],
     });
-    expect(discovered.map((p) => p.id)).toEqual(["agy-acp", "codex-acp", "custom-acp"]);
+    expect(discovered.map((p) => p.id)).toEqual([
+      "agy-acp",
+      "codex-acp",
+      "gemini-cli",
+      "opencode",
+      "custom-acp",
+    ]);
+    const discoveredGemini = discovered.find((p) => p.id === "gemini-cli")!;
+    expect(discoveredGemini.command).toBe("/custom/bin/gemini");
+    expect(discoveredGemini.args).toEqual(["--acp", "--custom"]);
+    const discoveredOpenCode = discovered.find((p) => p.id === "opencode")!;
+    expect(discoveredOpenCode.command).toBe("/opt/bin/opencode");
+    expect(discoveredOpenCode.args).toEqual(["acp"]);
 
     // Setup RPC timeout & cold-start retry propagation across all builders + normalizeCustomProvider
     expect(agy.setupRpcTimeoutMs).toBeUndefined();

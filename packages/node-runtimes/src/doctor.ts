@@ -432,17 +432,21 @@ export async function runDoctor(opts: {
   const moduleDir = dirname(fileURLToPath(import.meta.url));
   const workspacePiCli = resolve(moduleDir, "..", "..", "provider-pi-acp", "dist", "cli.js");
   const acpSpecs = [
-    ["agy-acp", "agy", null, false],
-    ["codex-acp", "codex-acp", "@agentclientprotocol/codex-acp", false],
-    ["claude-acp", "claude-agent-acp", "@agentclientprotocol/claude-agent-acp", false],
-    ["pi-acp", "nous-pi-acp", "@nous/provider-pi-acp", true],
+    ["agy-acp", "agy", null, false, null],
+    ["codex-acp", "codex-acp", "@agentclientprotocol/codex-acp", false, null],
+    ["claude-acp", "claude-agent-acp", "@agentclientprotocol/claude-agent-acp", false, null],
+    ["gemini-cli", "gemini", null, false, "Optional Gemini CLI (`gemini --acp`) provider not installed"],
+    ["opencode", "opencode", null, false, "Optional OpenCode (`opencode acp`) provider not installed"],
+    ["pi-acp", "nous-pi-acp", "@nous/provider-pi-acp", true, "Optional built-in Pi (ACP) provider not installed"],
   ] as const;
-  const acpBins = acpSpecs.map(([label, binName, pkgKey, isOptionalPi]) => ({
+  const acpBins = acpSpecs.map(([label, binName, pkgKey, isOptionalPi, missingNote]) => ({
     label,
     pkgKey,
     isOptionalPi,
+    missingNote,
     found:
       findExecutableOnPath(binName, searchDirs) ??
+      (label === "claude-acp" ? findExecutableOnPath("claude-code-acp", searchDirs) : null) ??
       (pkgKey ? resolveNpmPackageBin(pkgKey, binName) : null) ??
       (isOptionalPi && existsSync(workspacePiCli) ? workspacePiCli : null),
   }));
@@ -548,8 +552,8 @@ export async function runDoctor(opts: {
       path: item.found,
       note: drifted
         ? `Version drift: detected "${detected}", expected "${expected}".`
-        : !item.found && item.isOptionalPi
-          ? "Optional built-in Pi (ACP) provider not installed"
+        : !item.found && item.missingNote
+          ? item.missingNote
           : undefined,
     });
   });

@@ -48,8 +48,11 @@ export function dispatchCompactionUpdateEvent(detail: CompactionUpdateEventDetai
 export function formatProviderShortBadge(provider?: string | null): string {
   const norm = (provider ?? "").trim().toLowerCase();
   if (!norm) return "ACP";
-  if (norm.includes("antigravity") || norm === "agy" || norm.startsWith("agy-") || norm.includes("gemini")) {
+  if (norm.includes("antigravity") || norm === "agy" || norm.startsWith("agy-")) {
     return "AGY";
+  }
+  if (norm.includes("gemini")) {
+    return "Gemini";
   }
   if (norm === "pi" || norm === "pi-acp" || norm === "nous-pi-acp" || norm.startsWith("pi-")) {
     return "Pi";

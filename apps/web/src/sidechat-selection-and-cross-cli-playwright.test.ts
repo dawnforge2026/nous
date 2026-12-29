@@ -192,6 +192,11 @@ describe("@nous/web real-browser Playwright E2E: SideChat Selection Scroll Ancho
                         label: "Claude Sonnet 4 (Pi)",
                         contextWindowTokens: 200_000,
                       },
+                      ...Array.from({ length: 12 }, (_, idx) => ({
+                        id: `pi-catalog/model-${idx + 1}`,
+                        label: `Pi Model ${idx + 1}`,
+                        contextWindowTokens: idx % 2 === 0 ? 272_000 : 1_000_000,
+                      })),
                     ],
                   },
                   osSandbox: "none",
@@ -251,6 +256,10 @@ describe("@nous/web real-browser Playwright E2E: SideChat Selection Scroll Ancho
             availableModels: [
               { id: "gemini-3-pro", label: "Gemini 3 Pro" },
               { id: "gemini-3-flash", label: "Gemini 3 Flash" },
+              ...Array.from({ length: 14 }, (_, idx) => ({
+                id: `agy-catalog-model-${idx + 1}`,
+                label: `AGY Model ${idx + 1}`,
+              })),
             ],
             availableEfforts: ["low", "medium", "high", "xhigh"],
             supportsCompact: true,
@@ -420,40 +429,236 @@ describe("@nous/web real-browser Playwright E2E: SideChat Selection Scroll Ancho
     // Transient highlight applied on the cited block
     expect(afterMetrics.hasCitedHighlight).toBe(true);
 
-    // 4. Verify live ACP models, honest effort tiers (NO fake `max`), and true cross-CLI switching (agy-acp -> pi-acp)
+    // 4. Verify Composer Toolbar pixel-perfect alignment (unified 28px height, centered baseline, friendly label, no title tooltip)
     const modelTrigger = page.getByTestId("composer-model-effort-trigger");
     await modelTrigger.waitFor({ state: "visible", timeout: 5_000 });
     expect((await page.getByTestId("composer-provider-badge").textContent())?.trim()).toBe("AGY");
+    // Friendly label shown on trigger (NOT raw `gemini-3-pro`) and NO obstructive native `title` attribute
+    expect((await modelTrigger.textContent()) ?? "").toContain("Gemini 3 Pro");
+    expect((await modelTrigger.textContent()) ?? "").not.toContain("gemini-3-pro");
+    expect(await modelTrigger.getAttribute("title")).toBeNull();
+    expect(await modelTrigger.getAttribute("aria-label")).toContain("Gemini 3 Pro");
+
+    const toolbarMetrics = await page.evaluate(() => {
+      const selectors = [
+        '[data-testid="composer-attach-btn"]',
+        '[data-testid="composer-template-button"]',
+        '[data-testid="composer-voice-btn"]',
+        '[data-testid="composer-model-effort-trigger"]',
+        '[data-testid="composer-plan-toggle"]',
+        '[data-testid="composer-permission-trigger"]',
+        "#send-turn-btn",
+      ];
+      const items = selectors.map((sel) => {
+        const el = document.querySelector<HTMLElement>(sel);
+        if (!el) throw new Error(`Missing toolbar control: ${sel}`);
+        const r = el.getBoundingClientRect();
+        const cs = window.getComputedStyle(el);
+        return {
+          sel,
+          height: r.height,
+          centerY: r.top + r.height / 2,
+          fontFamily: cs.fontFamily,
+          borderRadius: cs.borderRadius,
+        };
+      });
+      const triggerEl = document.querySelector<HTMLElement>('[data-testid="composer-model-effort-trigger"]')!;
+      const planEl = document.querySelector<HTMLElement>('[data-testid="composer-plan-toggle"]')!;
+      const dividerEl = document.querySelector<HTMLElement>(".nous-composer-toolbar-divider");
+      return {
+        items,
+        triggerFontMatchesPlan:
+          window.getComputedStyle(triggerEl).fontFamily ===
+          window.getComputedStyle(planEl).fontFamily,
+        hasDivider: Boolean(dividerEl && dividerEl.getBoundingClientRect().height >= 12),
+      };
+    });
+    expect(toolbarMetrics.hasDivider).toBe(true);
+    expect(toolbarMetrics.triggerFontMatchesPlan).toBe(true);
+    const baselineHeight = toolbarMetrics.items[0]!.height;
+    const baselineCenterY = toolbarMetrics.items[0]!.centerY;
+    for (const item of toolbarMetrics.items) {
+      expect(Math.abs(item.height - 28)).toBeLessThanOrEqual(1);
+      expect(Math.abs(item.height - baselineHeight)).toBeLessThanOrEqual(1);
+      expect(Math.abs(item.centerY - baselineCenterY)).toBeLessThanOrEqual(1.5);
+    }
+
+    // 5. Verify 3-zone non-clipping Popover with 20+ models across multiple providers, adaptive Effort bars, search, custom model target, uninstalled hint & cross-CLI switch
+    const checkPopoverAndSidechatInTheme = async (themeMode: "light" | "dark") => {
+      await page.evaluate((mode: "light" | "dark") => {
+        document.documentElement.setAttribute("data-theme", mode);
+      }, themeMode);
+
+      await modelTrigger.click();
+      const menu = page.getByTestId("composer-model-effort-menu");
+      await menu.waitFor({ state: "visible" });
+
+      // Top Provider tabs & bottom Effort bar remain completely unclipped while middle list scrolls!
+      const popoverLayout = await page.evaluate(() => {
+        const menuEl = document.querySelector<HTMLElement>('[data-testid="composer-model-effort-menu"]')!;
+        const tabsEl = document.querySelector<HTMLElement>('[data-testid="composer-provider-tabs"]')!;
+        const searchEl = document.querySelector<HTMLElement>('[data-testid="composer-model-search-input"]')!;
+        const listEl = document.querySelector<HTMLElement>('[data-testid="composer-model-list"]')!;
+        const effortBarEl = document.querySelector<HTMLElement>('[data-testid="composer-effort-bar"]')!;
+        const effortBtns = Array.from(effortBarEl.querySelectorAll<HTMLElement>(".nous-composer-effort-btn"));
+        const menuRect = menuEl.getBoundingClientRect();
+        const tabsRect = tabsEl.getBoundingClientRect();
+        const searchRect = searchEl.getBoundingClientRect();
+        const effortRect = effortBarEl.getBoundingClientRect();
+        const btnRects = effortBtns.map((b) => b.getBoundingClientRect());
+        return {
+          menuTop: menuRect.top,
+          menuBottom: menuRect.bottom,
+          tabsTop: tabsRect.top,
+          searchTop: searchRect.top,
+          effortTop: effortRect.top,
+          effortBottom: effortRect.bottom,
+          effortRight: effortRect.right,
+          listScrollable: listEl.scrollHeight > listEl.clientHeight,
+          effortCount: effortBtns.length,
+          effortMinTop: Math.min(...btnRects.map((r) => r.top)),
+          effortMaxTop: Math.max(...btnRects.map((r) => r.top)),
+          effortMinWidth: Math.min(...btnRects.map((r) => r.width)),
+          effortMaxWidth: Math.max(...btnRects.map((r) => r.width)),
+          effortLastRight: btnRects[btnRects.length - 1]!.right,
+        };
+      });
+      expect(popoverLayout.tabsTop).toBeGreaterThanOrEqual(popoverLayout.menuTop);
+      expect(popoverLayout.searchTop).toBeGreaterThanOrEqual(popoverLayout.menuTop);
+      expect(popoverLayout.effortBottom).toBeLessThanOrEqual(popoverLayout.menuBottom + 1);
+      expect(popoverLayout.listScrollable).toBe(true);
+      // 4-effort bar (low/medium/high/xhigh): single row, equal widths, zero trailing column gap
+      expect(popoverLayout.effortCount).toBe(4);
+      expect(popoverLayout.effortMaxTop - popoverLayout.effortMinTop).toBeLessThanOrEqual(1);
+      expect(popoverLayout.effortMaxWidth - popoverLayout.effortMinWidth).toBeLessThanOrEqual(2);
+      expect(popoverLayout.effortRight - popoverLayout.effortLastRight).toBeLessThanOrEqual(6);
+
+      // Honest effort tiers for agy-acp: NO fake `max`
+      expect(await page.getByTestId("composer-effort-btn-max").count()).toBe(0);
+      await page.getByTestId("composer-model-option-agy-acp:gemini-3-pro").waitFor({ state: "visible" });
+      await page.getByTestId("composer-model-option-agy-acp:gemini-3-flash").waitFor({ state: "visible" });
+      expect(await page.getByTestId("composer-provider-group-codex-acp").count()).toBe(0);
+
+      // Uninstalled built-in providers expose subtle collapsed hint + `nous doctor --sync`
+      const uninstalledToggle = page.getByTestId("composer-uninstalled-providers-toggle");
+      await uninstalledToggle.waitFor({ state: "visible" });
+      await uninstalledToggle.click();
+      const uninstalledList = page.getByTestId("composer-uninstalled-providers-list");
+      await uninstalledList.waitFor({ state: "visible" });
+      const uninstalledText = (await uninstalledList.textContent()) ?? "";
+      expect(uninstalledText).toContain("Codex");
+      expect(uninstalledText).toContain("nous doctor --sync");
+
+      // Search filters across all available providers
+      const searchInput = page.getByTestId("composer-model-search-input");
+      await searchInput.fill("Claude Sonnet 4");
+      await page.getByTestId("composer-model-option-pi-acp:anthropic/claude-sonnet-4").waitFor({ state: "visible" });
+      await searchInput.fill("");
+
+      // Switch to Pi provider tab -> shows cross-CLI hint & 6-effort single-row segmented bar
+      await page.getByTestId("composer-provider-tab-pi-acp").click();
+      await page.getByTestId("composer-cross-cli-hint").waitFor({ state: "visible" });
+      expect((await page.getByTestId("composer-cross-cli-hint").textContent()) ?? "").toContain(
+        "跨 CLI 交接",
+      );
+
+      const piEffortMetrics = await page.evaluate(() => {
+        const effortBarEl = document.querySelector<HTMLElement>('[data-testid="composer-effort-bar"]')!;
+        const effortBtns = Array.from(effortBarEl.querySelectorAll<HTMLElement>(".nous-composer-effort-btn"));
+        const btnRects = effortBtns.map((b) => b.getBoundingClientRect());
+        return {
+          count: effortBtns.length,
+          minTop: Math.min(...btnRects.map((r) => r.top)),
+          maxTop: Math.max(...btnRects.map((r) => r.top)),
+          barRight: effortBarEl.getBoundingClientRect().right,
+          lastRight: btnRects[btnRects.length - 1]!.right,
+        };
+      });
+      expect(piEffortMetrics.count).toBe(6);
+      expect(piEffortMetrics.maxTop - piEffortMetrics.minTop).toBeLessThanOrEqual(1);
+      expect(piEffortMetrics.barRight - piEffortMetrics.lastRight).toBeLessThanOrEqual(6);
+
+      await page.keyboard.press("Escape");
+      await menu.waitFor({ state: "hidden" });
+
+      // SideChat Model Picker alignment & non-clipping verification
+      const scPicker = page.getByTestId("sidechat-model-picker");
+      await scPicker.waitFor({ state: "visible" });
+      expect((await scPicker.textContent()) ?? "").toContain("Gemini 3 Pro");
+      await scPicker.click();
+      const scPopover = page.getByTestId("sidechat-model-popover");
+      await scPopover.waitFor({ state: "visible" });
+      const scLayout = await page.evaluate(() => {
+        const pop = document.querySelector<HTMLElement>('[data-testid="sidechat-model-popover"]')!;
+        const bar = document.querySelector<HTMLElement>('[data-testid="sidechat-effort-bar"]')!;
+        const btns = Array.from(bar.querySelectorAll<HTMLElement>(".sidechat-effort-btn"));
+        const popRect = pop.getBoundingClientRect();
+        const barRect = bar.getBoundingClientRect();
+        const btnRects = btns.map((b) => b.getBoundingClientRect());
+        return {
+          barInsidePop: barRect.bottom <= popRect.bottom + 1 && barRect.top >= popRect.top,
+          singleRow: Math.max(...btnRects.map((r) => r.top)) - Math.min(...btnRects.map((r) => r.top)) <= 1,
+          count: btns.length,
+        };
+      });
+      expect(scLayout.barInsidePop).toBe(true);
+      expect(scLayout.singleRow).toBe(true);
+      expect(scLayout.count).toBe(4);
+      await page.keyboard.press("Escape");
+      await scPopover.waitFor({ state: "hidden" });
+    };
+
+    await checkPopoverAndSidechatInTheme("light");
+    await checkPopoverAndSidechatInTheme("dark");
+
+    // 6. Verify custom model submits to the ACTIVE TAB's provider (`pi-acp`), NOT hardcoded `session.provider` (`agy-acp`)
+    const switchRequests: Array<{ provider?: string; model?: string; effort?: string }> = [];
+    page.on("request", (req) => {
+      if (req.method() === "POST" && req.url().includes("/switch-model")) {
+        try {
+          switchRequests.push(JSON.parse(req.postData() || "{}"));
+        } catch {
+          // ignore
+        }
+      }
+    });
 
     await modelTrigger.click();
     await page.getByTestId("composer-model-effort-menu").waitFor({ state: "visible" });
-    // Honest effort tiers for agy-acp: low/medium/high/xhigh, NO fake `max`
-    await page.getByTestId("composer-effort-btn-xhigh").waitFor({ state: "visible" });
-    expect(await page.getByTestId("composer-effort-btn-max").count()).toBe(0);
-    // Live agy-acp models shown; uninstalled codex-acp hidden
-    await page.getByTestId("composer-model-option-agy-acp:gemini-3-pro").waitFor({ state: "visible" });
-    await page.getByTestId("composer-model-option-agy-acp:gemini-3-flash").waitFor({ state: "visible" });
-    expect(await page.getByTestId("composer-provider-group-codex-acp").count()).toBe(0);
-
-    // Switch across CLI providers from agy-acp -> pi-acp!
-    const piModelOption = page.getByTestId("composer-model-option-pi-acp:anthropic/claude-sonnet-4");
-    await piModelOption.waitFor({ state: "visible" });
-    await piModelOption.click();
+    await page.getByTestId("composer-provider-tab-pi-acp").click();
+    await page.getByTestId("composer-effort-btn-minimal").click();
+    await page.getByTestId("composer-custom-model-toggle").click();
+    const customInput = page.getByTestId("composer-custom-model-input");
+    await customInput.fill("pi-custom/my-model");
+    await customInput.press("Enter");
 
     await page.waitForFunction(
       () => document.querySelector('[data-testid="composer-provider-badge"]')?.textContent?.trim() === "Pi",
       undefined,
       { timeout: 8_000 },
     );
+    expect(switchRequests[switchRequests.length - 1]).toMatchObject({
+      provider: "pi-acp",
+      model: "pi-custom/my-model",
+      effort: "minimal",
+    });
 
-    // Open menu again: Pi exposes off/minimal/low/medium/high/xhigh and still NO bogus `max`
+    // 7. Switch to a catalog Pi model and verify Pi's 6 honest effort levels (`off..xhigh`, NO fake `max`)
     await modelTrigger.click();
     await page.getByTestId("composer-effort-btn-off").waitFor({ state: "visible" });
     await page.getByTestId("composer-effort-btn-minimal").waitFor({ state: "visible" });
     await page.getByTestId("composer-effort-btn-xhigh").waitFor({ state: "visible" });
     expect(await page.getByTestId("composer-effort-btn-max").count()).toBe(0);
-    await page.keyboard.press("Escape");
+    await page.getByTestId("composer-model-option-pi-acp:anthropic/claude-sonnet-4").click();
+    await page.waitForFunction(
+      () =>
+        document
+          .querySelector('[data-testid="composer-model-effort-trigger"]')
+          ?.textContent?.includes("Claude Sonnet 4 (Pi)") ?? false,
+      undefined,
+      { timeout: 8_000 },
+    );
 
     expect(pageErrors).toEqual([]);
-  }, 45_000);
+  }, 60_000);
 });

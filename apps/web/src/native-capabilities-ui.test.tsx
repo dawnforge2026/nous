@@ -19,7 +19,10 @@ import {
 } from "./components/conversation/PromptTemplatePicker.js";
 import {
   ConversationComposer,
+  formatContextWindowBadge,
+  resolveFriendlyModelLabel,
   serializePromptWithNativePrefix,
+  shouldShowModelIdSubtitle,
 } from "./components/conversation/ConversationComposer.js";
 import { SLASH_COMMANDS } from "./components/conversation/helpers.js";
 import {
@@ -372,9 +375,20 @@ describe("PR 2 Web ACP Native Slash Picker, Mode Capsule, Extra ConfigOptions & 
     expect(reconcileEffortForProvider("off", "agy-acp")).toBe("low");
     expect(reconcileEffortForProvider("off", "pi-acp")).toBe("off");
     expect(formatProviderShortBadge("antigravity")).toBe("AGY");
+    expect(formatProviderShortBadge("agy-acp")).toBe("AGY");
+    expect(formatProviderShortBadge("agy")).toBe("AGY");
+    expect(formatProviderShortBadge("gemini-cli")).toBe("Gemini");
+    expect(formatProviderShortBadge("gemini-acp")).toBe("Gemini");
     expect(formatProviderShortBadge("pi-acp")).toBe("Pi");
     expect(formatProviderShortBadge("codex-acp")).toBe("Codex");
     expect(formatProviderShortBadge("claude-acp")).toBe("Claude");
+    expect(formatProviderShortBadge("opencode")).toBe("OpenCode");
+    expect(formatContextWindowBadge(1_000_000)).toBe("1M");
+    expect(formatContextWindowBadge(272_000)).toBe("272K");
+    expect(formatContextWindowBadge(200_000)).toBe("200K");
+    expect(formatContextWindowBadge(undefined)).toBeNull();
+    expect(shouldShowModelIdSubtitle("gemini-2.5-pro", "Gemini 2.5 Pro")).toBe(true);
+    expect(shouldShowModelIdSubtitle("o3", "o3")).toBe(false);
     expect(isActiveGoalState({ objective: "Fix tests", status: "running" })).toBe(true);
     expect(isActiveGoalState({ objective: "Fix tests", status: "completed" })).toBe(false);
 
@@ -660,5 +674,64 @@ describe("PR 2 Web ACP Native Slash Picker, Mode Capsule, Extra ConfigOptions & 
       id: "anthropic/claude-sonnet-4",
       provider: "pi-acp",
     });
+    expect(groups.uninstalledProviders).toEqual([
+      {
+        providerId: "codex-acp",
+        providerLabel: "OpenAI Codex (ACP)",
+        shortBadge: "Codex",
+      },
+    ]);
+    expect(resolveFriendlyModelLabel(groups, "agy-acp", "gemini-3-pro")).toBe("Gemini 3 Pro");
+    expect(resolveFriendlyModelLabel(groups, "agy-acp", "unknown-custom-id")).toBe("unknown-custom-id");
+
+    // Verify composer-model-effort-trigger renders friendly label without `.mono` or obstructive `title` tooltip, and includes hairline divider
+    const composerHtml = renderToStaticMarkup(
+      createElement(ConversationComposer, {
+        session: makeSession({
+          provider: "agy-acp",
+          model: "gemini-3-pro",
+          effort: "high",
+        }),
+        isRunning: false,
+        sending: false,
+        isViewingOlderSegment: false,
+        prompt: "",
+        setPromptState: () => undefined,
+        setPromptProgrammatically: () => undefined,
+        syncTextareaHeight: () => undefined,
+        textareaRef: createRef<HTMLTextAreaElement>(),
+        fileInputRef: createRef<HTMLInputElement>(),
+        attachments: [],
+        onRemoveAttachment: () => undefined,
+        onUploadFiles: async () => undefined,
+        onPaste: () => undefined,
+        matchedSlashCommands: [],
+        showSlashHints: false,
+        slashActiveIdx: 0,
+        setSlashActiveIdx: () => undefined,
+        executeSlashCommand: () => false,
+        modelGroups: groups,
+        customModelInput: "",
+        setCustomModelInput: () => undefined,
+        onSwitchModel: async () => undefined,
+        permissionLevel: "L1",
+        setPermissionLevel: () => undefined,
+        botPermissionCeiling: 1,
+        botPermissionBadgeShortLabel: "L1",
+        pasteShortcutLabel: "⌘V",
+        onCancel: async () => undefined,
+        onSendOrSteer: async () => undefined,
+      }),
+    );
+    expect(composerHtml).toContain("nous-composer-toolbar-divider");
+    const triggerMatch = /<button[^>]*data-testid="composer-model-effort-trigger"[^>]*>[\s\S]*?<\/button>/.exec(
+      composerHtml,
+    );
+    expect(triggerMatch).not.toBeNull();
+    const triggerHtml = triggerMatch![0];
+    expect(triggerHtml).toContain("Gemini 3 Pro");
+    expect(triggerHtml).not.toContain('class="ui-btn ui-btn-ghost ui-btn-xs mono"');
+    expect(triggerHtml).not.toContain(" title=");
+    expect(triggerHtml).toContain("aria-label=");
   });
 });
