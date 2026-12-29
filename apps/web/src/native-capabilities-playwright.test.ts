@@ -476,17 +476,19 @@ describe("@nous/web real-browser Playwright E2E: ACP Native Slash Picker, Pure P
     });
     const codexPrompt = page.locator("#turn-prompt-input");
     await codexPrompt.waitFor({ state: "visible", timeout: 15_000 });
-    await page.getByTestId("composer-plan-toggle").waitFor({ state: "visible", timeout: 10_000 });
+    await page.getByTestId("composer-slash-btn").waitFor({ state: "visible", timeout: 10_000 });
+    expect(await page.getByTestId("composer-plan-toggle").count()).toBe(0);
     await codexPrompt.click();
     await codexPrompt.fill("/");
     await page.getByTestId("slash-section-native").waitFor({ state: "visible", timeout: 5_000 });
     expect((await page.getByTestId("slash-picker-provider-badge").textContent())?.trim()).toBe("Codex");
     await page.getByTestId("slash-picker-fallback-badge").waitFor({ state: "visible" });
+    await page.getByTestId("native-slash-option-plan").waitFor({ state: "visible" });
     await page.getByTestId("native-slash-option-review").waitFor({ state: "visible" });
     await page.getByTestId("native-slash-option-review-branch").waitFor({ state: "visible" });
     await page.getByTestId("native-slash-option-status").waitFor({ state: "visible" });
 
-    // 0b. Cold Claude session BEFORE live WS snapshot -> fallback renders `/batch`, `/loop`, `Fast`/`Ultracode` + `基线`
+    // 0b. Cold Claude session BEFORE live WS snapshot -> fallback renders `/plan`, `/batch`, `/loop`, `Fast`/`Ultracode` + `基线`
     await page.goto(`${crossOriginWebUrl}/#/session/${encodeURIComponent(session.id)}`, {
       waitUntil: "domcontentloaded",
     });
@@ -494,11 +496,9 @@ describe("@nous/web real-browser Playwright E2E: ACP Native Slash Picker, Pure P
     const promptInput = page.locator("#turn-prompt-input");
     await promptInput.waitFor({ state: "visible", timeout: 15_000 });
 
-    // Pure Plan Toggle Pill appears immediately from fallback; permission-shadowed CLI modes NEVER appear!
-    const planToggle = page.getByTestId("composer-plan-toggle");
-    await planToggle.waitFor({ state: "visible", timeout: 10_000 });
-    expect((await planToggle.textContent())?.trim()).toBe("Plan");
-    expect(await planToggle.getAttribute("data-active")).toBe("false");
+    // Always-on bottom Plan pill & permission-shadowed CLI modes NEVER clutter bottom toolbar; `/plan` lives in `/` menu
+    await page.getByTestId("composer-slash-btn").waitFor({ state: "visible", timeout: 10_000 });
+    expect(await page.getByTestId("composer-plan-toggle").count()).toBe(0);
     expect(await page.getByTestId("composer-mode-trigger").count()).toBe(0);
 
     await promptInput.click();
@@ -580,30 +580,37 @@ describe("@nous/web real-browser Playwright E2E: ACP Native Slash Picker, Pure P
     );
     expect(receivedPrompts).toContain("/goal Ship PR 2 cleanly");
 
-    // 4. Pure Plan Toggle Pill click & `Shift+Tab` cycle `default <-> plan` cleanly (zero permission-mode clutter!)
-    await planToggle.click();
+    // 4. Unified `/` button -> `/plan` toggle & `Shift+Tab` cycle `default <-> plan` cleanly (zero bottom Plan pill clutter!)
+    await page.getByTestId("composer-slash-btn").click();
+    const planMenuOption = page.getByTestId("native-slash-option-plan");
+    await planMenuOption.waitFor({ state: "visible", timeout: 5_000 });
+    expect(await planMenuOption.getAttribute("data-active")).toBe("false");
+    await planMenuOption.click();
     const planBanner = page.getByTestId("composer-plan-mode-banner");
     await planBanner.waitFor({ state: "visible", timeout: 10_000 });
     expect(await page.getByTestId("composer-card").getAttribute("data-plan-mode")).toBe("true");
-    expect(await planToggle.getAttribute("data-active")).toBe("true");
-    expect((await planToggle.textContent())?.trim()).toBe("Plan 已开");
     expect(receivedModes).toContain("plan");
+
+    // Re-opening `/` menu reflects active Plan checkmark/badge (`已开启`)
+    await page.getByTestId("composer-slash-btn").click();
+    await planMenuOption.waitFor({ state: "visible", timeout: 5_000 });
+    expect(await planMenuOption.getAttribute("data-active")).toBe("true");
+    expect((await planMenuOption.textContent()) ?? "").toContain("已开启");
+    await page.keyboard.press("Escape");
 
     // `Shift+Tab` cycles Plan -> Default cleanly
     await promptInput.click();
     await promptInput.press("Shift+Tab");
     await planBanner.waitFor({ state: "hidden", timeout: 10_000 });
-    expect(await planToggle.getAttribute("data-active")).toBe("false");
-    expect((await planToggle.textContent())?.trim()).toBe("Plan");
 
     // `Shift+Tab` cycles Default -> Plan, and `[退出 Plan]` exits cleanly
     await promptInput.press("Shift+Tab");
     await planBanner.waitFor({ state: "visible", timeout: 10_000 });
     await page.getByTestId("composer-exit-plan-btn").click();
     await planBanner.waitFor({ state: "hidden", timeout: 10_000 });
-    expect((await planToggle.textContent())?.trim()).toBe("Plan");
 
-    // Confirm permission-shadowed modes (Default / Accept Edits / Auto / Bypass) are NEVER shown in toolbar
+    // Confirm permission-shadowed modes (Default / Accept Edits / Auto / Bypass) and bottom Plan pill are NEVER shown
+    expect(await page.getByTestId("composer-plan-toggle").count()).toBe(0);
     expect(await page.getByTestId("composer-mode-trigger").count()).toBe(0);
     expect(await page.getByTestId("composer-custom-mode-trigger").count()).toBe(0);
 

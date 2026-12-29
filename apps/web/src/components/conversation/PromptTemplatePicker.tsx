@@ -222,13 +222,15 @@ export function buildSlashPickerEntries(params: {
 
 export interface PromptTemplatePickerProps {
   open: boolean;
-  /** "slash" when opened by typing `/` in composer; "popover" when opened via toolbar bookmark icon. */
+  /** "slash" when opened by typing `/` in composer; "popover" when opened via toolbar `/` button. */
   mode: "slash" | "popover";
   entries: readonly SlashPickerEntry[];
   activeIdx: number;
   onChangeActiveIdx: (idx: number) => void;
   providerBadge?: string | null;
   capabilitiesSource?: ProviderNativeCapabilitiesSource | null;
+  /** True when Plan mode is currently active so `/plan` displays an active checkmark badge. */
+  isPlanMode?: boolean;
   searchQuery?: string;
   onSearchQueryChange?: (q: string) => void;
   onSelectEntry: (entry: SlashPickerEntry) => void;
@@ -244,6 +246,7 @@ export function PromptTemplatePicker({
   onChangeActiveIdx,
   providerBadge = null,
   capabilitiesSource = null,
+  isPlanMode = false,
   searchQuery = "",
   onSearchQueryChange,
   onSelectEntry,
@@ -332,8 +335,8 @@ export function PromptTemplatePicker({
             data-testid="prompt-template-picker-search"
             value={searchQuery}
             onChange={(e) => onSearchQueryChange?.(e.target.value)}
-            placeholder="搜索提示词模板（名称、分类或描述）..."
-            aria-label="搜索提示词模板"
+            placeholder="搜索原生指令、快捷动作或提示词模板..."
+            aria-label="搜索指令或提示词模板"
             {...ime.compositionProps}
             onKeyDown={(e) => {
               if (ime.isImeEnterOrComposing(e)) return;
@@ -367,7 +370,7 @@ export function PromptTemplatePicker({
             className="nous-icon-btn"
             style={{ width: 22, height: 22, minWidth: 22, minHeight: 22 }}
             onClick={onClose}
-            aria-label="关闭模板选择器"
+            aria-label="关闭指令与模板菜单"
           >
             <X size={12} />
           </button>
@@ -438,6 +441,10 @@ export function PromptTemplatePicker({
                     const cmd = entry.command;
                     const selected = idx === activeIdx;
                     const actionBadge = formatNativeCommandActionBadge(cmd);
+                    const isPlanToggle =
+                      cmd.action === "mode_toggle" ||
+                      cmd.name.trim().replace(/^\//, "").toLowerCase() === "plan";
+                    const isPlanActive = Boolean(isPlanToggle && isPlanMode);
                     return (
                       <button
                         key={entry.id}
@@ -446,6 +453,7 @@ export function PromptTemplatePicker({
                         aria-selected={selected}
                         data-testid={`native-slash-option-${cmd.name}`}
                         data-native-action={cmd.action}
+                        data-active={isPlanActive ? "true" : "false"}
                         className="radix-menu-item"
                         style={{
                           width: "100%",
@@ -485,10 +493,19 @@ export function PromptTemplatePicker({
                             )}
                           </span>
                           <span
-                            className={`ui-badge ${cmd.action === "mode_toggle" || cmd.action === "immediate" ? "ui-badge-accent" : ""}`}
-                            style={{ fontSize: 10, padding: "0 5px", flexShrink: 0 }}
+                            className={`ui-badge ${isPlanActive || cmd.action === "mode_toggle" || cmd.action === "immediate" ? "ui-badge-accent" : ""}`}
+                            data-testid={isPlanToggle ? "native-slash-plan-badge" : undefined}
+                            style={{
+                              fontSize: 10,
+                              padding: "0 5px",
+                              flexShrink: 0,
+                              display: "inline-flex",
+                              alignItems: "center",
+                              gap: 3,
+                            }}
                           >
-                            {actionBadge}
+                            {isPlanActive && <Check size={10.5} style={{ flexShrink: 0 }} />}
+                            <span>{isPlanActive ? "已开启" : actionBadge}</span>
                           </span>
                         </div>
                         {cmd.description && (

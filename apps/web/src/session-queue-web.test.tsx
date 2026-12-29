@@ -110,7 +110,7 @@ describe("Session Follow-Up Prompt Queue Web UI", () => {
     expect(emptyHtml).toBe("");
   });
 
-  it("renders Composer busy mode toggle (Queue vs Steer) when isRunning", () => {
+  it("renders Composer compact split busy-mode action button (Queue vs Steer) without duplicate labels when isRunning", () => {
     const queueHtml = renderToStaticMarkup(
       <ConversationComposer
         session={baseSession}
@@ -148,11 +148,23 @@ describe("Session Follow-Up Prompt Queue Web UI", () => {
       />,
     );
 
-    expect(queueHtml).toContain('data-testid="composer-busy-mode-toggle"');
+    expect(queueHtml).not.toContain('data-testid="composer-busy-mode-toggle"');
+    expect(queueHtml).toContain('data-testid="composer-busy-send-split"');
+    expect(queueHtml).toContain('data-testid="composer-busy-mode-trigger"');
+    expect(queueHtml).toContain('aria-haspopup="menu"');
     expect(queueHtml).toContain('data-mode="queue"');
     expect(queueHtml).toContain('data-busy-mode="queue"');
-    expect(queueHtml).toContain("排队发送");
-    expect(queueHtml).toContain("插话纠偏");
+    expect(queueHtml).toContain(">排队发送<");
+    // No redundant segmented button repeating 排队发送 in the toolbar
+    expect(queueHtml.match(/>排队发送</g)?.length).toBe(1);
+    expect(queueHtml.match(/>插话纠偏</g)).toBeNull();
+    // Voice button lives in right action group adjacent to Stop / Split Send
+    expect(queueHtml.indexOf('data-testid="composer-permission-trigger"')).toBeLessThan(
+      queueHtml.indexOf('data-testid="composer-voice-btn"'),
+    );
+    expect(queueHtml.indexOf('data-testid="composer-voice-btn"')).toBeLessThan(
+      queueHtml.indexOf('data-testid="composer-stop-btn"'),
+    );
 
     const steerHtml = renderToStaticMarkup(
       <ConversationComposer
@@ -191,7 +203,11 @@ describe("Session Follow-Up Prompt Queue Web UI", () => {
       />,
     );
 
+    expect(steerHtml).toContain('data-testid="composer-busy-send-split"');
     expect(steerHtml).toContain('data-mode="steer"');
     expect(steerHtml).toContain('data-busy-mode="steer"');
+    expect(steerHtml).toContain(">插话纠偏<");
+    expect(steerHtml.match(/>插话纠偏</g)?.length).toBe(1);
+    expect(steerHtml.match(/>排队发送</g)).toBeNull();
   });
 });

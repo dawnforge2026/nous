@@ -418,7 +418,7 @@ describe("PR 2 Web ACP Native Slash Picker, Mode Capsule, Extra ConfigOptions & 
     expect(merged.availableCommands.map((c) => c.name)).toEqual(["plan"]);
   });
 
-  it("renders pure Plan Toggle Pill (hiding permission-shadowed CLI modes), Plan Banner, Prefix Chip, Extra Config Badge & Compacting Banner", () => {
+  it("renders Plan Banner (without bottom Plan pill), guarantees /plan in unified slash picker with active badge, Prefix Chip, Extra Config Badge & Compacting Banner", () => {
     const capsPlan = makeCapabilities({ currentModeId: "plan" });
     const goalCmd = CLAUDE_NATIVE_COMMANDS.find((c) => c.name === "goal")!;
     const html = renderToStaticMarkup(
@@ -427,7 +427,7 @@ describe("PR 2 Web ACP Native Slash Picker, Mode Capsule, Extra ConfigOptions & 
         isRunning: false,
         sending: false,
         isViewingOlderSegment: false,
-        prompt: "",
+        prompt: "/",
         setPromptState: () => undefined,
         setPromptProgrammatically: () => undefined,
         syncTextareaHeight: () => undefined,
@@ -437,8 +437,8 @@ describe("PR 2 Web ACP Native Slash Picker, Mode Capsule, Extra ConfigOptions & 
         onRemoveAttachment: () => undefined,
         onUploadFiles: async () => undefined,
         onPaste: () => undefined,
-        matchedSlashCommands: [],
-        showSlashHints: false,
+        matchedSlashCommands: SLASH_COMMANDS,
+        showSlashHints: true,
         slashActiveIdx: 0,
         setSlashActiveIdx: () => undefined,
         executeSlashCommand: () => false,
@@ -464,19 +464,59 @@ describe("PR 2 Web ACP Native Slash Picker, Mode Capsule, Extra ConfigOptions & 
     expect(html).toContain('data-plan-mode="true"');
     expect(html).toContain('data-testid="composer-native-command-chip"');
     expect(html).toContain("⚡ /goal");
-    expect(html).toContain('data-testid="composer-plan-toggle"');
+    // Always-on bottom Plan pill removed from toolbar; `/plan` lives inside unified `/` menu with active badge!
+    expect(html).not.toContain('data-testid="composer-plan-toggle"');
+    expect(html).toContain('data-testid="composer-slash-btn"');
+    expect(html).toContain('data-testid="native-slash-option-plan"');
     expect(html).toContain('data-active="true"');
-    expect(html).toContain("Plan 已开");
+    expect(html).toContain("已开启");
     expect(html).toContain('data-testid="composer-extra-config-active-badge"');
     // Permission-shadowed CLI modes MUST NEVER render in composer toolbar
     expect(html).not.toContain('data-testid="composer-mode-trigger"');
     expect(html).not.toContain('data-testid="composer-custom-mode-trigger"');
     expect(html).not.toContain("Accept Edits");
     expect(html).not.toContain("Bypass");
-    // Pure Plan toggle sits cleanly to the left of permission trigger
-    expect(html.indexOf('data-testid="composer-plan-toggle"')).toBeLessThan(
-      html.indexOf('data-testid="composer-permission-trigger"'),
+
+    // Even when a provider advertises `plan` in availableModes WITHOUT advertising `/plan` in availableCommands,
+    // Composer synthesizes `/plan` into the unified `/` menu automatically!
+    const htmlSynthesizedPlan = renderToStaticMarkup(
+      createElement(ConversationComposer, {
+        session: makeSession({ currentModeId: "default" }),
+        isRunning: false,
+        sending: false,
+        isViewingOlderSegment: false,
+        prompt: "/",
+        setPromptState: () => undefined,
+        setPromptProgrammatically: () => undefined,
+        syncTextareaHeight: () => undefined,
+        textareaRef: createRef<HTMLTextAreaElement>(),
+        fileInputRef: createRef<HTMLInputElement>(),
+        attachments: [],
+        onRemoveAttachment: () => undefined,
+        onUploadFiles: async () => undefined,
+        onPaste: () => undefined,
+        matchedSlashCommands: SLASH_COMMANDS,
+        showSlashHints: true,
+        slashActiveIdx: 0,
+        setSlashActiveIdx: () => undefined,
+        executeSlashCommand: () => false,
+        modelGroups: { primary: [], others: [] },
+        customModelInput: "",
+        setCustomModelInput: () => undefined,
+        onSwitchModel: async () => undefined,
+        permissionLevel: "L1",
+        setPermissionLevel: () => undefined,
+        botPermissionCeiling: 1,
+        botPermissionBadgeShortLabel: "L1",
+        pasteShortcutLabel: "Cmd+V",
+        nativeCapabilities: makeCapabilities({ availableCommands: [] }),
+        onCancel: async () => undefined,
+        onSendOrSteer: async () => undefined,
+      }),
     );
+    expect(htmlSynthesizedPlan).toContain('data-testid="native-slash-option-plan"');
+    expect(htmlSynthesizedPlan).toContain('data-active="false"');
+    expect(htmlSynthesizedPlan).toContain("切模式");
 
     // When availableModes is empty, neither Plan toggle nor custom dropdown is rendered
     const htmlNoModes = renderToStaticMarkup(
@@ -563,7 +603,7 @@ describe("PR 2 Web ACP Native Slash Picker, Mode Capsule, Extra ConfigOptions & 
         onSendOrSteer: async () => undefined,
       }),
     );
-    expect(htmlWithCustom).toContain('data-testid="composer-plan-toggle"');
+    expect(htmlWithCustom).not.toContain('data-testid="composer-plan-toggle"');
     expect(htmlWithCustom).toContain('data-testid="composer-custom-mode-trigger"');
   });
 

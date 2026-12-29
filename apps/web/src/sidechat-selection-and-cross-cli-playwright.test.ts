@@ -535,11 +535,10 @@ describe("@nous/web real-browser Playwright E2E: SideChat Selection Scroll Ancho
     const toolbarMetrics = await page.evaluate(() => {
       const selectors = [
         '[data-testid="composer-attach-btn"]',
-        '[data-testid="composer-template-button"]',
-        '[data-testid="composer-voice-btn"]',
+        '[data-testid="composer-slash-btn"]',
         '[data-testid="composer-model-effort-trigger"]',
-        '[data-testid="composer-plan-toggle"]',
         '[data-testid="composer-permission-trigger"]',
+        '[data-testid="composer-voice-btn"]',
         "#send-turn-btn",
       ];
       const items = selectors.map((sel) => {
@@ -549,6 +548,8 @@ describe("@nous/web real-browser Playwright E2E: SideChat Selection Scroll Ancho
         const cs = window.getComputedStyle(el);
         return {
           sel,
+          left: r.left,
+          right: r.right,
           height: r.height,
           centerY: r.top + r.height / 2,
           fontFamily: cs.fontFamily,
@@ -556,18 +557,25 @@ describe("@nous/web real-browser Playwright E2E: SideChat Selection Scroll Ancho
         };
       });
       const triggerEl = document.querySelector<HTMLElement>('[data-testid="composer-model-effort-trigger"]')!;
-      const planEl = document.querySelector<HTMLElement>('[data-testid="composer-plan-toggle"]')!;
+      const permEl = document.querySelector<HTMLElement>('[data-testid="composer-permission-trigger"]')!;
       const dividerEl = document.querySelector<HTMLElement>(".nous-composer-toolbar-divider");
+      const voiceInActions = Boolean(
+        document.querySelector('.nous-composer-actions [data-testid="composer-voice-btn"]'),
+      );
       return {
         items,
-        triggerFontMatchesPlan:
+        triggerFontMatchesPermission:
           window.getComputedStyle(triggerEl).fontFamily ===
-          window.getComputedStyle(planEl).fontFamily,
+          window.getComputedStyle(permEl).fontFamily,
         hasDivider: Boolean(dividerEl && dividerEl.getBoundingClientRect().height >= 12),
+        voiceInActions,
+        hasLegacyPlanPill: Boolean(document.querySelector('[data-testid="composer-plan-toggle"]')),
       };
     });
     expect(toolbarMetrics.hasDivider).toBe(true);
-    expect(toolbarMetrics.triggerFontMatchesPlan).toBe(true);
+    expect(toolbarMetrics.triggerFontMatchesPermission).toBe(true);
+    expect(toolbarMetrics.voiceInActions).toBe(true);
+    expect(toolbarMetrics.hasLegacyPlanPill).toBe(false);
     const baselineHeight = toolbarMetrics.items[0]!.height;
     const baselineCenterY = toolbarMetrics.items[0]!.centerY;
     for (const item of toolbarMetrics.items) {
