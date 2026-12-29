@@ -782,7 +782,9 @@ async function run() {
     assertEqual(await canRunSwitch.getAttribute("aria-checked"), "true", "canRun should toggle ON");
 
     await page.locator('[data-testid="sidechat-model-picker"]').click();
-    await page.locator('[data-testid="sidechat-model-option-claude-code-acp:claude-sonnet-4-6"]').click();
+    await page.locator('[data-testid="sidechat-provider-tab-claude-acp"]').click();
+    await page.locator('[data-testid="sidechat-effort-bar"]').waitFor({ state: "visible", timeout: 5_000 });
+    await page.locator('[data-testid="sidechat-model-option-claude-acp:claude-sonnet-4-6"]').click();
     await page.waitForTimeout(250);
 
     // Capture active side-by-side multi-tab screenshots at 1440x900 (Light & Dark) and 1280x800
@@ -829,9 +831,17 @@ async function run() {
       "true",
       "canRun=true MUST persist across reload",
     );
-    assert(
-      (await page.locator('[data-testid="sidechat-model-picker"]').textContent())?.includes("claude-sonnet-4-6"),
+    const persistedPicker = page.locator('[data-testid="sidechat-model-picker"]');
+    assertEqual(
+      await persistedPicker.getAttribute("data-model"),
+      "claude-sonnet-4-6",
       "Independent sidechat model claude-sonnet-4-6 MUST persist across reload",
+    );
+    const persistedPickerText = (await persistedPicker.textContent()) ?? "";
+    assert(
+      persistedPickerText.includes("Claude Sonnet 4.6") ||
+        persistedPickerText.includes("claude-sonnet-4-6"),
+      `SideChat model picker should show friendly model label after reload, got: ${persistedPickerText}`,
     );
     assertEqual(
       hub.orchestrator.getSession(parentSession.id).model,
