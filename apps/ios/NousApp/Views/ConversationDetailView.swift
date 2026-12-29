@@ -2856,6 +2856,7 @@ struct ConversationDetailView: View {
                 .padding(.horizontal, 14)
                 .padding(.vertical, 6)
                 .background(NousTheme.accent.opacity(0.09))
+                .accessibilityElement(children: .contain)
                 .accessibilityIdentifier("conversation-plan-mode-banner")
             } else if let goal = caps?.goalState, goal.isActiveOrPaused {
                 HStack(spacing: 6) {
@@ -2902,6 +2903,7 @@ struct ConversationDetailView: View {
                     .padding(.horizontal, 10)
                     .padding(.vertical, 4)
                     .background(NousTheme.accentSoft, in: Capsule())
+                    .accessibilityElement(children: .contain)
                     .accessibilityIdentifier("conversation-native-cmd-pill")
 
                     if let hint = cmd.inputHint, !hint.isEmpty {
@@ -5172,6 +5174,7 @@ private struct NativeSlashCommandsSheet: View {
     let onInsertTemplatePrompt: (String) -> Void
 
     @Environment(\.dismiss) private var dismiss
+    @State private var selectedDetent: PresentationDetent = .large
     @State private var searchQuery: String = ""
     @State private var selectedTemplateCategory: PromptTemplateCategory? = nil
     @State private var isLoadingTemplates = false
@@ -5267,7 +5270,7 @@ private struct NativeSlashCommandsSheet: View {
                 }
             }
         }
-        .presentationDetents([.large, .medium])
+        .presentationDetents([.medium, .large], selection: $selectedDetent)
         .presentationDragIndicator(.visible)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("native-slash-commands-sheet")
@@ -5417,6 +5420,7 @@ private struct NativeSlashCommandsSheet: View {
         .listStyle(.insetGrouped)
         .scrollContentBackground(.hidden)
         .background(NousTheme.surface)
+        .accessibilityIdentifier("slash-hub-list")
         .searchable(
             text: $searchQuery,
             placement: .navigationBarDrawer(displayMode: .always),

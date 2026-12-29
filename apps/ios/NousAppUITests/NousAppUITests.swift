@@ -903,18 +903,19 @@ final class NousAppUITests: XCTestCase {
         XCTAssertTrue(ensureExists(app.buttons["native-slash-row-compact"], timeout: 3), "Native command /compact should appear")
 
         // Verify CLI Skills section appears when scrolling down
+        let slashList = app.collectionViews["slash-hub-list"].exists
+            ? app.collectionViews["slash-hub-list"]
+            : (app.tables["slash-hub-list"].exists ? app.tables["slash-hub-list"] : sheet)
         let skillRow = app.buttons["native-slash-row-audit-security"]
-        for _ in 0..<3 where !skillRow.exists {
-            scrollDown(app)
+        for _ in 0..<4 where !skillRow.exists {
+            slashList.swipeUp()
         }
-        XCTAssertTrue(ensureExists(skillRow, timeout: 3), "CLI Skills section should surface /audit-security")
+        XCTAssertTrue(ensureExists(skillRow, timeout: 4), "CLI Skills section should surface /audit-security")
 
         // Scroll back to Prompt Templates and filter by Review category
         let reviewCategory = app.buttons["prompt-templates-category-review"]
-        for _ in 0..<3 where !reviewCategory.isHittable {
-            let start = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.30))
-            let end = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.78))
-            start.press(forDuration: 0.01, thenDragTo: end)
+        for _ in 0..<4 where !reviewCategory.isHittable {
+            slashList.swipeDown()
         }
         XCTAssertTrue(ensureExists(reviewCategory, timeout: 4), "Review category pill should exist in Slash Hub")
         reviewCategory.tap()

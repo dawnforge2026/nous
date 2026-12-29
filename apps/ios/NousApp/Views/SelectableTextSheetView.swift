@@ -33,6 +33,7 @@ struct SelectableTextSheetView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
 
+    @State private var selectedDetent: PresentationDetent = .large
     @State private var displayMode: DisplayMode = .readable
     @State private var selectedExcerpt: String = ""
     @State private var didCopyAll = false
@@ -183,7 +184,7 @@ struct SelectableTextSheetView: View {
                 selectedExcerpt = ""
             }
         }
-        .presentationDetents([.large, .medium])
+        .presentationDetents([.medium, .large], selection: $selectedDetent)
         .presentationDragIndicator(.visible)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("selectable-text-sheet")
