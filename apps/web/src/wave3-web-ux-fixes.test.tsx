@@ -16,6 +16,7 @@ import { ConfirmProvider } from "./components/ConfirmDialog.js";
 import { CommandPalette } from "./components/CommandPalette.js";
 import { ConnectHubScreen } from "./components/ConnectHubScreen.js";
 import { CronStudioPanel } from "./components/CronStudioPanel.js";
+import { findDuplicateMemoryCard } from "./components/MemoryCardsPanel.js";
 import {
   ArtifactGallery,
   appendDownloadQueryParam,
@@ -102,6 +103,77 @@ describe("Wave-3 Web Cockpit UX, Data-Loss, Focus-Trap & Reconnect Fixes (16 def
     // #7: Cross-scope stale selectedDetail cleared & Cmd/Ctrl+S blocked while delete/promote modal open
     expect(memorySrc).toContain("if (deleteOpen || promoteOpen) return;");
     expect(memorySrc).toContain("if (!listLoading && listData !== null)");
+
+    // #3 regression (bot.id !== bot.slug & project aliases): Hub returns bot.slug in cards[].scopeId
+    const botCard = {
+      scope: "bot" as const,
+      scopeId: "e2e-harness-bot-1-9be8a9",
+      scopeLabel: "Bot · QA",
+      category: "preference" as const,
+      key: "qa-card-1",
+      summary: "Existing bot card",
+      byteSize: 128,
+      relativePath: "bots/e2e-harness-bot-1-9be8a9/memory/preference/qa-card-1.md",
+      updatedAt: "2026-12-29T00:00:00.000Z",
+      verifiedAt: "2026-12-29T00:00:00.000Z",
+      ttlDays: null,
+      expiresAt: null,
+      isExpired: false,
+      isStale: false,
+      sourceSession: null,
+      hitCount: 0,
+      lastHitAt: null,
+    };
+    expect(
+      findDuplicateMemoryCard(
+        [botCard],
+        {
+          scope: "bot",
+          botId: "bot-qa-wave3",
+          lockedBotId: "bot-qa-wave3",
+          category: "preference",
+          key: "qa-card-1",
+        },
+        {
+          bots: [{ id: "bot-qa-wave3", slug: "e2e-harness-bot-1-9be8a9" }],
+        },
+      ),
+    ).toEqual(botCard);
+
+    // Works even before /api/v1/bots hydrates when mounted inside a single-Bot editor
+    expect(
+      findDuplicateMemoryCard(
+        [botCard],
+        {
+          scope: "bot",
+          botId: "bot-qa-wave3",
+          lockedBotId: "bot-qa-wave3",
+          category: "preference",
+          key: "qa-card-1",
+        },
+        { bots: [] },
+      ),
+    ).toEqual(botCard);
+
+    // Does NOT false-positive for a different bot when bots catalog is loaded
+    expect(
+      findDuplicateMemoryCard(
+        [botCard],
+        {
+          scope: "bot",
+          botId: "bot-other",
+          lockedBotId: null,
+          category: "preference",
+          key: "qa-card-1",
+        },
+        {
+          bots: [
+            { id: "bot-qa-wave3", slug: "e2e-harness-bot-1-9be8a9" },
+            { id: "bot-other", slug: "other-bot-slug" },
+          ],
+        },
+      ),
+    ).toBeNull();
   });
 
   it("Group A #4: ConnectHubScreen scopes auth_required token requirement to current Hub URL and clears stale bookmark labels", () => {

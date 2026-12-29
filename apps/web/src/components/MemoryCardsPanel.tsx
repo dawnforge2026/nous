@@ -149,6 +149,92 @@ export function computeUtf8ByteLength(text: string): number {
   return utf8Encoder.encode(text).length;
 }
 
+/**
+ * Resolves whether creating a card with `(scope, projectId/botId, category, key)` collides with
+ * an existing card in `cards`, accounting for Hub returning `bot.slug` (rather than `bot.id`) in
+ * `cards[].scopeId` for bot-scoped memory cards as well as project ID/slug aliases.
+ */
+export function findDuplicateMemoryCard(
+  cards: readonly MemoryCardRecord[],
+  target: {
+    scope: MemoryCardScope;
+    projectId?: string;
+    botId?: string;
+    lockedBotId?: string | null;
+    category: MemoryCardCategory;
+    key: string;
+  },
+  catalog?: {
+    bots?: readonly Pick<BotSummary, "id" | "slug">[];
+    projects?: readonly Pick<ProjectSummary, "id" | "name">[];
+  },
+): MemoryCardRecord | null {
+  const cleanKey = target.key.trim();
+  if (!cleanKey || !MEMORY_KEY_RE.test(cleanKey)) return null;
+
+  if (target.scope === "global") {
+    return (
+      cards.find(
+        (c) =>
+          c.scope === "global" &&
+          !c.scopeId &&
+          c.category === target.category &&
+          c.key === cleanKey,
+      ) ?? null
+    );
+  }
+
+  if (target.scope === "bot") {
+    const rawBot = target.botId?.trim() || "";
+    if (!rawBot) return null;
+    const matchedBot = catalog?.bots?.find((b) => b.id === rawBot || b.slug === rawBot);
+    const aliases = new Set<string>([rawBot]);
+    if (matchedBot?.id) aliases.add(matchedBot.id);
+    if (matchedBot?.slug) aliases.add(matchedBot.slug);
+
+    const exact = cards.find(
+      (c) =>
+        c.scope === "bot" &&
+        c.category === target.category &&
+        c.key === cleanKey &&
+        Boolean(c.scopeId && aliases.has(c.scopeId)),
+    );
+    if (exact) return exact;
+
+    if (!matchedBot && target.lockedBotId && rawBot === target.lockedBotId) {
+      return (
+        cards.find(
+          (c) => c.scope === "bot" && c.category === target.category && c.key === cleanKey,
+        ) ?? null
+      );
+    }
+    return null;
+  }
+
+  const rawProj = target.projectId?.trim() || "";
+  if (!rawProj) return null;
+  const matchedProj = catalog?.projects?.find((p) => p.id === rawProj || p.name === rawProj);
+  const projAliases = new Set<string>([rawProj]);
+  if (matchedProj?.id) projAliases.add(matchedProj.id);
+  if (matchedProj?.name) {
+    projAliases.add(matchedProj.name);
+    const normalizedSlug = matchedProj.name
+      .toLowerCase()
+      .replace(/[^a-z0-9._-]+/g, "-")
+      .replace(/^-+|-+$/g, "");
+    if (normalizedSlug) projAliases.add(normalizedSlug);
+  }
+  return (
+    cards.find(
+      (c) =>
+        c.scope === "project" &&
+        c.category === target.category &&
+        c.key === cleanKey &&
+        Boolean(c.scopeId && projAliases.has(c.scopeId)),
+    ) ?? null
+  );
+}
+
 export function evaluateMemoryByteBudget(
   content: string,
   maxBytes: number = MEMORY_CARD_MAX_BYTES,
@@ -869,19 +955,19 @@ export function MemoryCardsPanel({
 
   const duplicateExistingCard = useMemo(() => {
     if (mode !== "create" || !trimmedKey || !keyValid) return null;
-    const candidateId = buildCardIdentity({
-      scope: formScope,
-      scopeId:
-        formScope === "project"
-          ? formProjectId.trim() || null
-          : formScope === "bot"
-            ? resolvedFormBotId || null
-            : null,
-      category: formCategory,
-      key: trimmedKey,
-    });
-    return allCards.find((c) => buildCardIdentity(c) === candidateId) ?? null;
-  }, [mode, trimmedKey, keyValid, formScope, formProjectId, resolvedFormBotId, formCategory, allCards]);
+    return findDuplicateMemoryCard(
+      allCards,
+      {
+        scope: formScope,
+        projectId: formProjectId,
+        botId: resolvedFormBotId,
+        lockedBotId: botId,
+        category: formCategory,
+        key: trimmedKey,
+      },
+      { bots, projects },
+    );
+  }, [mode, trimmedKey, keyValid, allCards, formScope, formProjectId, resolvedFormBotId, botId, formCategory, bots, projects]);
 
   const isDirty = useMemo(() => {
     if (mode === "create") {
@@ -924,11 +1010,36 @@ export function MemoryCardsPanel({
 
   const handleSave = useCallback(async () => {
     if (!canSave) return;
-    if (mode === "create" && duplicateExistingCard) {
+    let existingDuplicate = mode === "create" ? duplicateExistingCard : null;
+    if (mode === "create" && !existingDuplicate && scopeFilter !== "all" && scopeFilter !== formScope) {
+      try {
+        const probe = await fetchMemoryCards(hubUrl, {
+          scope: formScope,
+          projectId: formScope === "project" ? formProjectId.trim() : undefined,
+          botId: formScope === "bot" ? resolvedFormBotId : undefined,
+          includeExpired: true,
+        });
+        existingDuplicate = findDuplicateMemoryCard(
+          probe.cards ?? [],
+          {
+            scope: formScope,
+            projectId: formProjectId,
+            botId: resolvedFormBotId,
+            lockedBotId: botId,
+            category: formCategory,
+            key: trimmedKey,
+          },
+          { bots, projects },
+        );
+      } catch {
+        // Non-fatal: proceed to server upsert if probe cannot complete
+      }
+    }
+    if (mode === "create" && existingDuplicate) {
       const ok = await confirm({
         title: "覆盖已存在的现态记忆卡？",
         description: `相同作用域与分类下已存在键名 "${trimmedKey}" 的现态记忆卡，继续保存将直接覆盖原内容。`,
-        detail: duplicateExistingCard.summary || duplicateExistingCard.key,
+        detail: existingDuplicate.summary || existingDuplicate.key,
         confirmLabel: "确认覆盖",
         cancelLabel: "取消",
         variant: "danger",
@@ -978,6 +1089,10 @@ export function MemoryCardsPanel({
     canSave,
     mode,
     duplicateExistingCard,
+    scopeFilter,
+    botId,
+    bots,
+    projects,
     confirm,
     hubUrl,
     formScope,
