@@ -499,17 +499,77 @@ export function RaceOverviewDiffView({
                   ) : (
                     <pre
                       className="mono"
+                      data-testid={`race-diff-code-${laneDiff.laneId}`}
                       style={{
                         margin: 0,
-                        padding: "8px 10px",
+                        padding: "6px 0",
                         fontSize: 11,
-                        lineHeight: 1.45,
+                        lineHeight: 1.5,
                         maxHeight: 300,
                         overflow: "auto",
                         whiteSpace: "pre",
                       }}
                     >
-                      {filteredDiffText}
+                      {filteredDiffText.split("\n").map((line, lineIdx) => {
+                        const isFileHeader =
+                          line.startsWith("diff --git ") ||
+                          line.startsWith("index ") ||
+                          line.startsWith("--- ") ||
+                          line.startsWith("+++ ");
+                        const isHunk = line.startsWith("@@");
+                        const isAdd = !isFileHeader && line.startsWith("+");
+                        const isDel = !isFileHeader && line.startsWith("-");
+                        const kind = isFileHeader
+                          ? "header"
+                          : isHunk
+                            ? "hunk"
+                            : isAdd
+                              ? "add"
+                              : isDel
+                                ? "del"
+                                : "ctx";
+                        return (
+                          <div
+                            key={lineIdx}
+                            data-diff-line-kind={kind}
+                            style={{
+                              padding: "0 10px",
+                              minHeight: "1.5em",
+                              ...(kind === "header"
+                                ? {
+                                    fontWeight: 650,
+                                    color: "var(--text-primary)",
+                                    background: "var(--bg-surface)",
+                                    borderTop:
+                                      line.startsWith("diff --git ") && lineIdx > 0
+                                        ? "1px solid var(--border-hairline)"
+                                        : undefined,
+                                  }
+                                : kind === "hunk"
+                                  ? {
+                                      color: "var(--accent-info)",
+                                      background:
+                                        "color-mix(in srgb, var(--accent-info) 10%, transparent)",
+                                    }
+                                  : kind === "add"
+                                    ? {
+                                        color: "var(--hljs-addition-fg)",
+                                        background: "var(--hljs-addition-bg)",
+                                      }
+                                    : kind === "del"
+                                      ? {
+                                          color: "var(--hljs-deletion-fg)",
+                                          background: "var(--hljs-deletion-bg)",
+                                        }
+                                      : {
+                                          color: "var(--text-secondary)",
+                                        }),
+                            }}
+                          >
+                            {line || " "}
+                          </div>
+                        );
+                      })}
                     </pre>
                   )}
                 </div>

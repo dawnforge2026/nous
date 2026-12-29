@@ -639,8 +639,26 @@ export function registerCronDecisionsLifecycleRoutes(app: Hono, ctx: HubContext)
     }
     const now = new Date();
     let deleted = false;
-    if (job.scheduleMode === "once" && job.enabled && (job.firedAt === null || job.firedAt === undefined)) {
+    if (job.scheduleMode === "once") {
+      if (!job.enabled || (job.firedAt !== null && job.firedAt !== undefined)) {
+        return c.json(
+          {
+            error: "CRON_ALREADY_FIRED",
+            message: `One-shot wakeup ${id} has already fired or is disabled`,
+          },
+          409,
+        );
+      }
       const claimed = ctx.orchestrator.claimManualOneShotCronJob(job.id, now.getTime());
+      if (!claimed.claimed) {
+        return c.json(
+          {
+            error: "CRON_ALREADY_CLAIMED",
+            message: `One-shot wakeup ${id} was already claimed concurrently`,
+          },
+          409,
+        );
+      }
       deleted = claimed.deleted;
     } else {
       ctx.orchestrator.markCronJobRan(job.id, now.getTime());

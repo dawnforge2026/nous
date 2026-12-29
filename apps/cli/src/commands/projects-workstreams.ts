@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
-import { printOut, splitCsv, type CliContext } from "../cli-helpers.js";
-import { normalizeRemotePathInput } from "../profiles.js";
+import { CliError, parseBoundedIntOption, printOut, splitCsv, type CliContext } from "../cli-helpers.js";
+import { normalizeRemotePathInput } from "../profile-lite.js";
 
 export function registerProjectWorkstreamCommands(ctx: CliContext): void {
   const { program, hubApi } = ctx;
@@ -234,7 +234,9 @@ export function registerProjectWorkstreamCommands(ctx: CliContext): void {
       const g = program.opts<{ hub: string; json: boolean }>();
       const params = new URLSearchParams({ q: query });
       if (opts.status) params.set("status", String(opts.status));
-      if (opts.limit !== undefined) params.set("limit", String(Number(opts.limit)));
+      if (opts.limit !== undefined) {
+        params.set("limit", String(parseBoundedIntOption(opts.limit, "--limit", 1, 200)));
+      }
       printOut(await hubApi(`/api/v1/workstreams/search?${params.toString()}`), g.json);
     });
   workstreamsCmd
@@ -299,8 +301,15 @@ export function registerProjectWorkstreamCommands(ctx: CliContext): void {
     .requiredOption("--title <title>", "Document title")
     .option("--content <md>", "Inline markdown content (<= 64 KiB)")
     .option("--file <path>", "Read markdown content from a local file")
+    .option("--allow-empty", "Explicitly allow writing an empty document when neither --content nor --file is passed", false)
     .action(async (workstreamId: string, slug: string, opts) => {
       const g = program.opts<{ hub: string; json: boolean }>();
+      if (opts.file === undefined && opts.content === undefined && !opts.allowEmpty) {
+        throw new CliError(
+          "Either --content <md> or --file <path> is required (or pass --allow-empty to intentionally write an empty document).",
+          { code: "CLI_USAGE_ERROR", exitCode: 2 },
+        );
+      }
       const contentMd =
         typeof opts.file === "string" ? readFileSync(opts.file, "utf-8") : String(opts.content ?? "");
       printOut(

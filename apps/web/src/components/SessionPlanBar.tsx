@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { memo, useEffect, useState } from "react";
 import {
   AlertTriangle,
   CheckCircle2,
@@ -312,7 +312,7 @@ export interface SessionPlanBarProps {
 /**
  * Sticky micro-level task progress, active collaboration & waiting-wakeup bar rendered directly above the Conversation Composer.
  */
-export function SessionPlanBar({
+export const SessionPlanBar = memo(function SessionPlanBar({
   plan,
   sessionStatus,
   sessionDerivedState,
@@ -395,37 +395,75 @@ export function SessionPlanBar({
               data-complete="false"
               data-state="waiting_delegation"
             >
-              <div
-                className="nous-plan-bar-header"
-                style={{ cursor: onOpenCollaborationInspector ? "pointer" : "default" }}
-                onClick={() => onOpenCollaborationInspector?.()}
-              >
-                <div style={{ display: "flex", alignItems: "center", gap: 7, minWidth: 0, flex: 1 }}>
-                  <Loader2
-                    size={13.5}
-                    className="animate-spin nous-plan-delegation-accent"
-                    style={{ flexShrink: 0 }}
-                  />
-                  <span
-                    className="nous-plan-delegation-accent"
+              <div className="nous-plan-bar-header">
+                {onOpenCollaborationInspector ? (
+                  <button
+                    type="button"
+                    onClick={() => onOpenCollaborationInspector()}
                     style={{
-                      fontSize: 12,
-                      fontWeight: 600,
-                      overflow: "hidden",
-                      textOverflow: "ellipsis",
-                      whiteSpace: "nowrap",
+                      border: "none",
+                      background: "transparent",
+                      padding: 0,
+                      margin: 0,
+                      display: "flex",
+                      alignItems: "center",
+                      gap: 7,
                       minWidth: 0,
-                      fontVariantNumeric: "tabular-nums",
+                      flex: 1,
+                      height: "100%",
+                      cursor: "pointer",
+                      textAlign: "left",
+                      color: "inherit",
                     }}
-                    title={`协作进行中 · ${waitTarget}`}
                   >
-                    协作进行中 · {waitTarget}
-                  </span>
-                </div>
+                    <Loader2
+                      size={13.5}
+                      className="animate-spin nous-plan-delegation-accent"
+                      style={{ flexShrink: 0 }}
+                    />
+                    <span
+                      className="nous-plan-delegation-accent"
+                      style={{
+                        fontSize: 12,
+                        fontWeight: 600,
+                        overflow: "hidden",
+                        textOverflow: "ellipsis",
+                        whiteSpace: "nowrap",
+                        minWidth: 0,
+                        fontVariantNumeric: "tabular-nums",
+                      }}
+                      title={`协作进行中 · ${waitTarget}`}
+                    >
+                      协作进行中 · {waitTarget}
+                    </span>
+                  </button>
+                ) : (
+                  <div style={{ display: "flex", alignItems: "center", gap: 7, minWidth: 0, flex: 1 }}>
+                    <Loader2
+                      size={13.5}
+                      className="animate-spin nous-plan-delegation-accent"
+                      style={{ flexShrink: 0 }}
+                    />
+                    <span
+                      className="nous-plan-delegation-accent"
+                      style={{
+                        fontSize: 12,
+                        fontWeight: 600,
+                        overflow: "hidden",
+                        textOverflow: "ellipsis",
+                        whiteSpace: "nowrap",
+                        minWidth: 0,
+                        fontVariantNumeric: "tabular-nums",
+                      }}
+                      title={`协作进行中 · ${waitTarget}`}
+                    >
+                      协作进行中 · {waitTarget}
+                    </span>
+                  </div>
+                )}
                 {onOpenCollaborationInspector && (
                   <div
                     style={{ display: "inline-flex", alignItems: "center", gap: 6, flexShrink: 0 }}
-                    onClick={(e) => e.stopPropagation()}
                   >
                     <button
                       type="button"
@@ -462,48 +500,98 @@ export function SessionPlanBar({
             data-complete="false"
             data-state="waiting_wakeup"
           >
-            <div
-              className="nous-plan-bar-header"
-              style={{ cursor: onOpenScheduleInspector ? "pointer" : "default" }}
-              onClick={() => onOpenScheduleInspector?.()}
-            >
-              <div style={{ display: "flex", alignItems: "center", gap: 7, minWidth: 0, flex: 1 }}>
-                <Clock size={13.5} style={{ color: "#0284c7", flexShrink: 0 }} />
-                <span
+            <div className="nous-plan-bar-header">
+              {onOpenScheduleInspector ? (
+                <button
+                  type="button"
+                  onClick={() => onOpenScheduleInspector()}
                   style={{
-                    fontSize: 12,
-                    fontWeight: 600,
-                    color: "#0284c7",
-                    flexShrink: 0,
-                    fontVariantNumeric: "tabular-nums",
+                    border: "none",
+                    background: "transparent",
+                    padding: 0,
+                    margin: 0,
+                    display: "flex",
+                    alignItems: "center",
+                    gap: 7,
+                    minWidth: 0,
+                    flex: 1,
+                    height: "100%",
+                    cursor: "pointer",
+                    textAlign: "left",
+                    color: "inherit",
                   }}
                 >
-                  {wakeupLabel}
-                </span>
-                {pendingWakeup?.name && (
+                  <Clock size={13.5} style={{ color: "var(--accent-info)", flexShrink: 0 }} />
                   <span
                     style={{
                       fontSize: 12,
-                      color: "var(--text-secondary)",
-                      overflow: "hidden",
-                      textOverflow: "ellipsis",
-                      whiteSpace: "nowrap",
-                      minWidth: 0,
+                      fontWeight: 600,
+                      color: "var(--accent-info)",
+                      flexShrink: 0,
+                      fontVariantNumeric: "tabular-nums",
                     }}
-                    title={pendingWakeup.name}
                   >
-                    · {pendingWakeup.name}
+                    {wakeupLabel}
                   </span>
-                )}
-                {extraCount > 1 && (
-                  <span className="ui-badge ui-badge-info mono" style={{ flexShrink: 0, fontSize: 10 }}>
-                    共 {extraCount} 项
+                  {pendingWakeup?.name && (
+                    <span
+                      style={{
+                        fontSize: 12,
+                        color: "var(--text-secondary)",
+                        overflow: "hidden",
+                        textOverflow: "ellipsis",
+                        whiteSpace: "nowrap",
+                        minWidth: 0,
+                      }}
+                      title={pendingWakeup.name}
+                    >
+                      · {pendingWakeup.name}
+                    </span>
+                  )}
+                  {extraCount > 1 && (
+                    <span className="ui-badge ui-badge-info mono" style={{ flexShrink: 0, fontSize: 10 }}>
+                      共 {extraCount} 项
+                    </span>
+                  )}
+                </button>
+              ) : (
+                <div style={{ display: "flex", alignItems: "center", gap: 7, minWidth: 0, flex: 1 }}>
+                  <Clock size={13.5} style={{ color: "var(--accent-info)", flexShrink: 0 }} />
+                  <span
+                    style={{
+                      fontSize: 12,
+                      fontWeight: 600,
+                      color: "var(--accent-info)",
+                      flexShrink: 0,
+                      fontVariantNumeric: "tabular-nums",
+                    }}
+                  >
+                    {wakeupLabel}
                   </span>
-                )}
-              </div>
+                  {pendingWakeup?.name && (
+                    <span
+                      style={{
+                        fontSize: 12,
+                        color: "var(--text-secondary)",
+                        overflow: "hidden",
+                        textOverflow: "ellipsis",
+                        whiteSpace: "nowrap",
+                        minWidth: 0,
+                      }}
+                      title={pendingWakeup.name}
+                    >
+                      · {pendingWakeup.name}
+                    </span>
+                  )}
+                  {extraCount > 1 && (
+                    <span className="ui-badge ui-badge-info mono" style={{ flexShrink: 0, fontSize: 10 }}>
+                      共 {extraCount} 项
+                    </span>
+                  )}
+                </div>
+              )}
               <div
                 style={{ display: "inline-flex", alignItems: "center", gap: 6, flexShrink: 0 }}
-                onClick={(e) => e.stopPropagation()}
               >
                 {onTriggerWakeupNow && (
                   <button
@@ -599,7 +687,7 @@ export function SessionPlanBar({
                   style={{ flexShrink: 0 }}
                 />
               ) : isWaitingWakeup ? (
-                <Clock size={13.5} style={{ color: "#0284c7", flexShrink: 0 }} />
+                <Clock size={13.5} style={{ color: "var(--accent-info)", flexShrink: 0 }} />
               ) : summary.allCompleted ? (
                 <CheckCircle2 size={13.5} style={{ color: "var(--status-ok)", flexShrink: 0 }} />
               ) : isRunning ? (
@@ -655,7 +743,7 @@ export function SessionPlanBar({
                       color: isWaitingDelegation
                         ? undefined
                         : isWaitingWakeup
-                          ? "#0284c7"
+                          ? "var(--accent-info)"
                           : isRunning
                             ? "var(--text-primary)"
                             : isError
@@ -958,4 +1046,4 @@ export function SessionPlanBar({
       </div>
     </div>
   );
-}
+});

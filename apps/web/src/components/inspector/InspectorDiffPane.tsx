@@ -416,32 +416,38 @@ export function InspectorDiffPane({
   const prevInitialDiffRangeRef = useRef(initialDiffRange);
 
   // Sync per-session workspace switcher & baseRef overrides when switching sessions
-  const prevDiffSessionIdRef = useRef<string | null>(session?.id ?? null);
+  const currentDiffSessionId = session?.id ?? null;
+  const [hydratedDiffSessionId, setHydratedDiffSessionId] = useState<string | null>(
+    currentDiffSessionId,
+  );
+  const prevDiffSessionIdRef = useRef<string | null>(currentDiffSessionId);
   useEffect(() => {
-    if (prevDiffSessionIdRef.current === (session?.id ?? null)) return;
-    prevDiffSessionIdRef.current = session?.id ?? null;
-    const saved = getInspectorPaneState(session?.id);
+    if (prevDiffSessionIdRef.current === currentDiffSessionId) return;
+    prevDiffSessionIdRef.current = currentDiffSessionId;
+    const saved = getInspectorPaneState(currentDiffSessionId);
     setWorkspaces([]);
     setSelectedWorkspaceKey(initialWorktreePath ? null : (saved?.diffSelectedWorkspaceKey ?? null));
     setSelectedCommitSha(saved?.diffSelectedCommitSha ?? null);
-    if (!initialDiffMode && !initialDiffRange?.toRef && saved?.diffMode) {
-      setDiffMode(saved.diffMode);
+    if (!initialDiffMode && !initialDiffRange?.toRef) {
+      setDiffMode(saved?.diffMode ?? "working_tree");
     }
     setBaseRefOverrides({});
     setBindPanelOpen(false);
     setSwitcherOpen(false);
     setCustomRefOpen(false);
     setCustomRefDraft("");
-  }, [session?.id, initialWorktreePath, initialDiffMode, initialDiffRange?.toRef]);
+    setHydratedDiffSessionId(currentDiffSessionId);
+  }, [currentDiffSessionId, initialWorktreePath, initialDiffMode, initialDiffRange?.toRef]);
 
   // Persist diff mode / workspace / commit selection across Cmd+. toggles within the same session
   useEffect(() => {
-    patchInspectorPaneState(session?.id, {
+    if (hydratedDiffSessionId !== currentDiffSessionId) return;
+    patchInspectorPaneState(currentDiffSessionId, {
       diffMode,
       diffSelectedWorkspaceKey: selectedWorkspaceKey,
       diffSelectedCommitSha: selectedCommitSha,
     });
-  }, [session?.id, diffMode, selectedWorkspaceKey, selectedCommitSha]);
+  }, [currentDiffSessionId, hydratedDiffSessionId, diffMode, selectedWorkspaceKey, selectedCommitSha]);
 
   // Reset selectedWorkspaceKey if caller opens a specific initialWorktreePath
   useEffect(() => {

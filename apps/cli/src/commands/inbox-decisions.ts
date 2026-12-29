@@ -1,4 +1,4 @@
-import { parseOptionIds, printOut, type CliContext } from "../cli-helpers.js";
+import { parseBoundedIntOption, parseOptionIds, printOut, type CliContext } from "../cli-helpers.js";
 
 export function registerInboxDecisionCommands(ctx: CliContext): void {
   const { program, hubApi } = ctx;
@@ -6,10 +6,9 @@ export function registerInboxDecisionCommands(ctx: CliContext): void {
   const inboxCmd = program
     .command("inbox")
     .description("View unified Needs You inbox (pending decisions, L2 approvals, browser takeovers, terminal attention, knowledge drafts, offline nodes, failed jobs)")
-    .option("--json", "Output machine-readable JSON", false)
-    .action(async (opts) => {
-      const g = program.opts<{ hub: string; json: boolean }>();
-      printOut(await hubApi("/api/v1/inbox"), Boolean(opts?.json || g.json));
+    .action(async () => {
+      const g = program.opts<{ json: boolean }>();
+      printOut(await hubApi("/api/v1/inbox"), g.json);
     });
   inboxCmd
     .command("answer <decisionId>")
@@ -69,7 +68,9 @@ export function registerInboxDecisionCommands(ctx: CliContext): void {
       if (opts.status) qs.set("status", String(opts.status));
       if (opts.session) qs.set("sessionId", String(opts.session));
       if (opts.bot) qs.set("botId", String(opts.bot));
-      if (opts.limit) qs.set("limit", String(opts.limit));
+      if (opts.limit !== undefined) {
+        qs.set("limit", String(parseBoundedIntOption(opts.limit, "--limit", 1, 500)));
+      }
       printOut(await hubApi(`/api/v1/decisions?${qs.toString()}`), g.json);
     });
   decisionsCmd

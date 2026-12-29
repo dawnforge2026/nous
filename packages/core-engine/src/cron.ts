@@ -326,6 +326,31 @@ export function previewCronSchedule(
   };
 }
 
+const PERMANENT_CRON_ERROR_CODES = new Set([
+  "BUDGET_LIMIT_EXCEEDED",
+  "ROOT_TOKEN_BUDGET_EXCEEDED",
+  "FORBIDDEN_BY_L0_POLICY",
+  "SESSION_NOT_FOUND",
+  "SESSION_CLOSED",
+  "BOT_NOT_FOUND",
+  "PAYLOAD_CONFLICT",
+  "CRON_TARGET_DELETED",
+]);
+
+export const DEFAULT_ONE_SHOT_MAX_RETRIES = 5;
+const ONE_SHOT_RETRY_BASE_BACKOFF_MS = 15_000;
+const ONE_SHOT_RETRY_MAX_BACKOFF_MS = 5 * 60_000;
+
+export function isPermanentCronTriggerError(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const rec = err as { code?: unknown; permanent?: unknown };
+  if (rec.permanent === true) return true;
+  if (typeof rec.code === "string" && PERMANENT_CRON_ERROR_CODES.has(rec.code)) {
+    return true;
+  }
+  return false;
+}
+
 export interface CronSchedulerDeps {
   listJobs: () => CronJob[];
   markJobRan: (jobId: string, now: number) => void;
@@ -335,6 +360,10 @@ export interface CronSchedulerDeps {
   claimOneShotJob?: (jobId: string, now: number) => boolean;
   /** Optional preservation/retry callback invoked if a claimed one-shot job fails transiently during dispatch. */
   deferOneShotJob?: (job: CronJob, nextRunAt: number) => void;
+  /** Optional cap on consecutive transient retries for one-shot wakeups (default 5). */
+  maxOneShotRetries?: number;
+  /** Optional hook invoked when a one-shot wakeup is dead-lettered (permanent error or retries exhausted). */
+  onOneShotDeadLettered?: (job: CronJob, err: unknown, attempts: number) => void;
   /** Optional error hook invoked when an individual job fails inside `tick()`. */
   onJobError?: (job: CronJob, err: unknown) => void;
   onTrigger: (job: CronJob, now: Date) => Promise<{ deferred?: boolean } | void>;
@@ -350,6 +379,7 @@ export class HubCronScheduler {
   private timer: NodeJS.Timeout | null = null;
   private running = false;
   private readonly fallbackClaimedOnce = new Set<string>();
+  private readonly oneShotRetryCounts = new Map<string, number>();
 
   constructor(
     private readonly deps: CronSchedulerDeps,
@@ -404,15 +434,31 @@ export class HubCronScheduler {
             }
             try {
               const outcome = await this.deps.onTrigger(job, now);
+              this.oneShotRetryCounts.delete(job.id);
               if (!outcome || !outcome.deferred) {
                 triggered.push(job.id);
               }
             } catch (triggerErr) {
-              // Preserve & retry one-shot wakeup on transient dispatch failure instead of losing it
-              if (claimedViaCallback) {
-                this.deps.deferOneShotJob?.(job, nowMs + 15_000);
+              const maxRetries = Math.max(
+                0,
+                Math.trunc(this.deps.maxOneShotRetries ?? DEFAULT_ONE_SHOT_MAX_RETRIES),
+              );
+              const attempts = (this.oneShotRetryCounts.get(job.id) ?? 0) + 1;
+              if (isPermanentCronTriggerError(triggerErr) || attempts > maxRetries) {
+                // Dead-letter permanently failed or retry-exhausted one-shot wakeups instead of looping every 15s
+                this.oneShotRetryCounts.delete(job.id);
+                this.deps.onOneShotDeadLettered?.(job, triggerErr, attempts);
               } else {
-                this.fallbackClaimedOnce.delete(job.id);
+                this.oneShotRetryCounts.set(job.id, attempts);
+                const backoffMs = Math.min(
+                  ONE_SHOT_RETRY_MAX_BACKOFF_MS,
+                  ONE_SHOT_RETRY_BASE_BACKOFF_MS * 2 ** (attempts - 1),
+                );
+                if (claimedViaCallback) {
+                  this.deps.deferOneShotJob?.(job, nowMs + backoffMs);
+                } else {
+                  this.fallbackClaimedOnce.delete(job.id);
+                }
               }
               this.deps.onJobError?.(job, triggerErr);
             }

@@ -389,7 +389,7 @@ private struct InboxSummarySnippetView: View {
                         .background(
                             counts.hardL2Count > 0
                                 ? NousTheme.dangerButtonFill
-                                : (counts.actionableTotal > 0 ? NousTheme.warn : NousTheme.okButtonBg),
+                                : (counts.actionableTotal > 0 ? NousTheme.warnButtonBg : NousTheme.okButtonBg),
                             in: Capsule()
                         )
                 }

@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import {
   AlertTriangle,
@@ -95,7 +95,15 @@ export function NodeCliVersionsSection({
   const confirm = useConfirm();
   const [expanded, setExpanded] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
-  const [updatingCli, setUpdatingCli] = useState<string | null>(null);
+  const [updatingClis, setUpdatingClis] = useState<Set<string>>(() => new Set());
+  const hubUrlRef = useRef(hubUrl);
+  hubUrlRef.current = hubUrl;
+  const nodeIdRef = useRef(nodeId);
+  nodeIdRef.current = nodeId;
+
+  useEffect(() => {
+    setUpdatingClis(new Set());
+  }, [hubUrl, nodeId]);
 
   const installedEntries = (report?.entries ?? []).filter((e) => e.installed);
   const outdatedCount = report?.outdatedCount ?? 0;
@@ -116,6 +124,9 @@ export function NodeCliVersionsSection({
 
   async function handleRunSafeUpdate(entry: CliVersionEntry, forceIfBusy = false) {
     if (!entry.updatePlan?.runnable) return;
+    if (!forceIfBusy && updatingClis.has(entry.id)) return;
+    const targetHubUrl = hubUrl;
+    const targetNodeId = nodeId;
     if (!forceIfBusy) {
       const ok = await confirm({
         title: `在节点「${nodeDisplayName}」更新 ${entry.displayName}？`,
@@ -123,21 +134,28 @@ export function NodeCliVersionsSection({
         detail: `${entry.installedVersion ?? "unknown"} → ${entry.latestVersion ?? "latest"}`,
         confirmLabel: "确认更新",
       });
-      if (!ok) return;
+      if (!ok || hubUrlRef.current !== targetHubUrl || nodeIdRef.current !== targetNodeId) return;
     }
 
-    setUpdatingCli(entry.id);
+    setUpdatingClis((prev) => {
+      const next = new Set(prev);
+      next.add(entry.id);
+      return next;
+    });
+    let retryingForced = false;
     try {
-      const res = await updateNodeCli(hubUrl, nodeId, { cli: entry.id, forceIfBusy });
+      const res = await updateNodeCli(targetHubUrl, targetNodeId, { cli: entry.id, forceIfBusy });
+      if (hubUrlRef.current !== targetHubUrl || nodeIdRef.current !== targetNodeId) return;
       if (res.ok) {
         toast.success(
           `${entry.displayName} 更新完成：${res.previousVersion ?? "?"} → ${res.newVersion ?? "?"}`,
         );
-        await onRefreshNode?.(nodeId);
+        await onRefreshNode?.(targetNodeId);
       } else {
         toast.error(res.error || `${entry.displayName} 更新失败`);
       }
     } catch (err) {
+      if (hubUrlRef.current !== targetHubUrl || nodeIdRef.current !== targetNodeId) return;
       if (!forceIfBusy && err instanceof HubApiError && err.status === 409 && err.code === "PROVIDER_BUSY") {
         const forceOk = await confirm({
           title: `${entry.displayName} 当前有活跃会话`,
@@ -145,8 +163,8 @@ export function NodeCliVersionsSection({
           detail: entry.updatePlan.command,
           confirmLabel: "强制更新",
         });
-        if (forceOk) {
-          setUpdatingCli(null);
+        if (forceOk && hubUrlRef.current === targetHubUrl && nodeIdRef.current === targetNodeId) {
+          retryingForced = true;
           await handleRunSafeUpdate(entry, true);
           return;
         }
@@ -154,7 +172,14 @@ export function NodeCliVersionsSection({
         toast.error(err instanceof Error ? err.message : "CLI 更新失败");
       }
     } finally {
-      setUpdatingCli(null);
+      if (!retryingForced && hubUrlRef.current === targetHubUrl && nodeIdRef.current === targetNodeId) {
+        setUpdatingClis((prev) => {
+          if (!prev.has(entry.id)) return prev;
+          const next = new Set(prev);
+          next.delete(entry.id);
+          return next;
+        });
+      }
     }
   }
 
@@ -271,7 +296,7 @@ export function NodeCliVersionsSection({
                   entry.updatePlan?.runnable === true &&
                   entry.writable &&
                   entry.status === "outdated";
-                const isUpdating = updatingCli === entry.id;
+                const isUpdating = updatingClis.has(entry.id);
 
                 return (
                   <div

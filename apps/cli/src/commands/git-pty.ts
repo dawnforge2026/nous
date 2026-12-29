@@ -1,16 +1,13 @@
+import type { RollbackSessionRequest } from "@nous/protocol";
 import {
-  gcOrphanWorktrees,
-  pruneOrphanCheckpoints,
-} from "@nous/node-agent";
-import { RollbackSessionRequestSchema, type RollbackSessionRequest } from "@nous/protocol";
-import {
+  parseBoundedIntOption,
   parseNonNegativeIntOption,
   printOut,
   resolveOnlineNodeId,
   splitCsv,
   type CliContext,
 } from "../cli-helpers.js";
-import { normalizeRemotePathInput } from "../profiles.js";
+import { normalizeRemotePathInput } from "../profile-lite.js";
 
 export function registerGitPtyCommands(ctx: CliContext): void {
   const { program, hubApi } = ctx;
@@ -73,6 +70,7 @@ export function registerGitPtyCommands(ctx: CliContext): void {
         ...(opts.ref ? { refName: String(opts.ref).trim() } : {}),
         ...(opts.chatOnly ? { chatOnly: true } : {}),
       };
+      const { RollbackSessionRequestSchema } = await import("@nous/protocol");
       const parsed = RollbackSessionRequestSchema.safeParse(rawBody);
       if (!parsed.success) {
         const issue = parsed.error.issues[0];
@@ -209,7 +207,7 @@ export function registerGitPtyCommands(ctx: CliContext): void {
           body: JSON.stringify({
             worktreePath: normalizeRemotePathInput(opts.worktree),
             ...(opts.base ? { baseRef: String(opts.base).trim() } : {}),
-            limit: Number(opts.limit) || 30,
+            limit: parseBoundedIntOption(opts.limit, "--limit", 1, 200),
           }),
         }),
         g.json,
@@ -266,7 +264,6 @@ export function registerGitPtyCommands(ctx: CliContext): void {
     .requiredOption("--worktree <dir>", "Absolute path of the worktree")
     .requiredOption("-m, --message <message>", "Non-empty commit message")
     .option("--stage-all", "Stage all tracked and non-sensitive untracked changes before committing", false)
-    .option("--json", "Output JSON", false)
     .action(async (opts) => {
       const g = program.opts<{ json: boolean }>();
       const nodeId = await resolveOnlineNodeId(hubApi, opts.node);
@@ -279,7 +276,7 @@ export function registerGitPtyCommands(ctx: CliContext): void {
             ...(opts.stageAll ? { stageAll: true } : {}),
           }),
         }),
-        Boolean(opts.json || g.json),
+        g.json,
       );
     });
   wtCmd
@@ -289,7 +286,6 @@ export function registerGitPtyCommands(ctx: CliContext): void {
     .requiredOption("--worktree <dir>", "Absolute path of the worktree")
     .requiredOption("--paths <csv>", "Comma-separated worktree-relative file paths to discard")
     .option("--include-untracked", "Also remove specified untracked files after saving safety checkpoint", false)
-    .option("--json", "Output JSON", false)
     .action(async (opts) => {
       const g = program.opts<{ json: boolean }>();
       const nodeId = await resolveOnlineNodeId(hubApi, opts.node);
@@ -306,7 +302,7 @@ export function registerGitPtyCommands(ctx: CliContext): void {
             ...(opts.includeUntracked ? { includeUntracked: true } : {}),
           }),
         }),
-        Boolean(opts.json || g.json),
+        g.json,
       );
     });
   wtCmd
@@ -317,7 +313,6 @@ export function registerGitPtyCommands(ctx: CliContext): void {
     .requiredOption("--branch <branch>", "Branch name to switch to or create")
     .option("-b, --create", "Create a new branch before checking out", false)
     .option("--base <ref>", "Optional base ref when creating a new branch")
-    .option("--json", "Output JSON", false)
     .action(async (opts) => {
       const g = program.opts<{ json: boolean }>();
       const nodeId = await resolveOnlineNodeId(hubApi, opts.node);
@@ -331,7 +326,7 @@ export function registerGitPtyCommands(ctx: CliContext): void {
             ...(opts.base ? { baseRef: String(opts.base).trim() } : {}),
           }),
         }),
-        Boolean(opts.json || g.json),
+        g.json,
       );
     });
   wtCmd
@@ -342,7 +337,6 @@ export function registerGitPtyCommands(ctx: CliContext): void {
     .option("--remote <remote>", "Git remote name", "origin")
     .option("--branch <branch>", "Optional branch name (defaults to current branch)")
     .option("-u, --set-upstream", "Set upstream tracking reference (-u)", false)
-    .option("--json", "Output JSON", false)
     .action(async (opts) => {
       const g = program.opts<{ json: boolean }>();
       const nodeId = await resolveOnlineNodeId(hubApi, opts.node);
@@ -356,7 +350,7 @@ export function registerGitPtyCommands(ctx: CliContext): void {
             ...(opts.setUpstream ? { setUpstream: true } : {}),
           }),
         }),
-        Boolean(opts.json || g.json),
+        g.json,
       );
     });
   wtCmd
@@ -364,7 +358,6 @@ export function registerGitPtyCommands(ctx: CliContext): void {
     .description("Non-blocking read-only probe for the current branch's GitHub PR status via gh")
     .option("--node <nodeId>", "Target node ID (auto-resolved when a single online node exists)")
     .requiredOption("--worktree <dir>", "Absolute path of the worktree")
-    .option("--json", "Output JSON", false)
     .action(async (opts) => {
       const g = program.opts<{ json: boolean }>();
       const nodeId = await resolveOnlineNodeId(hubApi, opts.node);
@@ -373,7 +366,7 @@ export function registerGitPtyCommands(ctx: CliContext): void {
       }).toString();
       printOut(
         await hubApi(`/api/v1/nodes/${encodeURIComponent(nodeId)}/worktrees/pr-status?${qs}`),
-        Boolean(opts.json || g.json),
+        g.json,
       );
     });
   wtCmd
@@ -410,6 +403,7 @@ export function registerGitPtyCommands(ctx: CliContext): void {
       const g = program.opts<{ json: boolean }>();
       const repoPath = normalizeRemotePathInput(opts.repo);
       const dryRun = Boolean(opts.dryRun);
+      const { gcOrphanWorktrees, pruneOrphanCheckpoints } = await import("@nous/node-agent");
       const worktreesResult = await gcOrphanWorktrees({
         repoPath,
         dryRun,
@@ -465,9 +459,10 @@ export function registerGitPtyCommands(ctx: CliContext): void {
     .option("--lines <n>", "Number of lines to read", "120")
     .action(async (opts) => {
       const g = program.opts<{ hub: string; json: boolean }>();
+      const lines = parseBoundedIntOption(opts.lines, "--lines", 1, 10_000);
       printOut(
         await hubApi(
-          `/api/v1/nodes/${encodeURIComponent(opts.node)}/pty/${encodeURIComponent(opts.name)}/read?lines=${Number(opts.lines)}`,
+          `/api/v1/nodes/${encodeURIComponent(opts.node)}/pty/${encodeURIComponent(opts.name)}/read?lines=${lines}`,
         ),
         g.json,
       );
@@ -511,27 +506,24 @@ export function registerGitPtyCommands(ctx: CliContext): void {
     .option("--node <nodeId>", "Filter by node ID")
     .option("--status <status>", "open|replied|dismissed|resolved|all", "open")
     .option("--limit <n>", "Max results", "100")
-    .option("--json", "Output machine-readable JSON", false)
     .action(async (opts) => {
-      const g = program.opts<{ hub: string; json: boolean }>();
+      const g = program.opts<{ json: boolean }>();
       const qs = new URLSearchParams();
       if (opts.node) qs.set("nodeId", String(opts.node).trim());
       if (opts.status) qs.set("status", String(opts.status).trim());
-      if (opts.limit) qs.set("limit", String(opts.limit).trim());
+      if (opts.limit !== undefined) {
+        qs.set("limit", String(parseBoundedIntOption(opts.limit, "--limit", 1, 500)));
+      }
       const suffix = qs.toString() ? `?${qs.toString()}` : "";
-      printOut(
-        await hubApi(`/api/v1/terminal-attention${suffix}`),
-        Boolean(opts.json || g.json),
-      );
+      printOut(await hubApi(`/api/v1/terminal-attention${suffix}`), g.json);
     });
   ptyCmd
     .command("attention-reply <id>")
     .description("Send an owner-authenticated reply to a terminal attention item and mark it replied")
     .requiredOption("--text <input>", "Reply text to write to the target terminal")
     .option("--no-newline", "Do not append trailing newline")
-    .option("--json", "Output machine-readable JSON", false)
     .action(async (id: string, opts) => {
-      const g = program.opts<{ hub: string; json: boolean }>();
+      const g = program.opts<{ json: boolean }>();
       const text = String(opts.text ?? "");
       if (!text.trim()) {
         throw new Error("Reply --text must not be empty");
@@ -544,21 +536,20 @@ export function registerGitPtyCommands(ctx: CliContext): void {
             appendNewline: opts.newline !== false,
           }),
         }),
-        Boolean(opts.json || g.json),
+        g.json,
       );
     });
   ptyCmd
     .command("attention-dismiss <id>")
     .description("Dismiss a terminal attention item until a new prompt/turn fingerprint arrives")
-    .option("--json", "Output machine-readable JSON", false)
-    .action(async (id: string, opts) => {
-      const g = program.opts<{ hub: string; json: boolean }>();
+    .action(async (id: string) => {
+      const g = program.opts<{ json: boolean }>();
       printOut(
         await hubApi(`/api/v1/terminal-attention/${encodeURIComponent(id)}/dismiss`, {
           method: "POST",
           body: JSON.stringify({}),
         }),
-        Boolean(opts.json || g.json),
+        g.json,
       );
     });
 }

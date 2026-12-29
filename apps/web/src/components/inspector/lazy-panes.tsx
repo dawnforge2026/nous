@@ -9,6 +9,10 @@ export const LazyInspectorSidechatPane = lazy(() =>
   import("./InspectorSidechatPane.js").then((m) => ({ default: m.InspectorSidechatPane })),
 );
 
+export const LazyInspectorDeliverablesPane = lazy(() =>
+  import("./InspectorDeliverablesPane.js").then((m) => ({ default: m.InspectorDeliverablesPane })),
+);
+
 export const LazyInspectorFilesPane = lazy(() =>
   import("./InspectorFilesPane.js").then((m) => ({ default: m.InspectorFilesPane })),
 );

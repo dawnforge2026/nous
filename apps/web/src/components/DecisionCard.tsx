@@ -265,7 +265,7 @@ export function DecisionCard({
                           flexShrink: 0,
                         }}
                       >
-                        {checked && <Check size={10} color="#fff" />}
+                        {checked && <Check size={10} color="var(--accent-primary-fg)" />}
                       </span>
                     )}
                     <div style={{ minWidth: 0, flex: 1 }}>

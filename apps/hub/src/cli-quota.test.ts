@@ -692,6 +692,8 @@ describe("Hub CLI Version Audit & Account-Safe Provider Quota", () => {
       port: 0,
       apiToken: "test-token",
       allowAutoEnroll: true,
+      networkBoundary: "lan",
+      customQuotaAllowedTokenDirs: [tempDir],
       cliQuotaFetch: mockFetch as unknown as typeof fetch,
       cliQuotaNow: () => now,
       quotaBackgroundRefreshIntervalMs: 0,

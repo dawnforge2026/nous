@@ -1,3 +1,4 @@
+import NousCore
 import SwiftUI
 #if canImport(UIKit)
 import UIKit
@@ -22,53 +23,62 @@ enum NousTheme {
         #endif
     }
 
+    static func adaptive(_ token: NousThemeTokens.AdaptiveHex) -> Color {
+        adaptive(
+            light: token.light,
+            dark: token.dark,
+            lightAlpha: CGFloat(token.lightAlpha),
+            darkAlpha: CGFloat(token.darkAlpha)
+        )
+    }
+
     // MARK: - Brand & Accent
 
-    static let accent = adaptive(light: 0x2563EB, dark: 0x60A5FA)
-    static let accentSoft = adaptive(light: 0x2563EB, dark: 0x60A5FA, lightAlpha: 0.11, darkAlpha: 0.18)
-    /// Dedicated solid primary CTA fill maintaining WCAG AA+ (>5.2:1) contrast with white text in BOTH Light & Dark modes.
-    static let primaryButtonBg = adaptive(light: 0x2563EB, dark: 0x2563EB)
+    static let accent = adaptive(NousThemeTokens.accent)
+    static let accentSoft = adaptive(NousThemeTokens.accentSoft)
+    /// Dedicated solid primary CTA fill maintaining WCAG AA+ (>5.1:1) contrast with white text in BOTH Light & Dark modes.
+    static let primaryButtonBg = adaptive(NousThemeTokens.primaryButtonBg)
     static let primaryButtonFg = Color.white
-    /// High-contrast solid Teal fill for prominent confirm/dispatch buttons in BOTH Light & Dark modes.
-    static let okButtonBg = adaptive(light: 0x0F766E, dark: 0x0D9488)
-    /// High-contrast solid Amber fill for prominent warning badges/CTAs with white text in BOTH Light & Dark modes.
-    static let warnButtonBg = adaptive(light: 0xB45309, dark: 0xB45309)
+    /// High-contrast solid Teal fill (5.47:1 with white) for prominent confirm/dispatch buttons in BOTH Light & Dark modes.
+    static let okButtonBg = adaptive(NousThemeTokens.okButtonBg)
+    /// High-contrast solid Amber fill (5.02:1 with white) for prominent warning badges/CTAs in BOTH Light & Dark modes.
+    static let warnButtonBg = adaptive(NousThemeTokens.warnButtonBg)
     /// High-contrast solid Violet fill for prominent delegation/relay pills with white text in BOTH Light & Dark modes.
-    static let delegationButtonBg = adaptive(light: 0x7C3AED, dark: 0x6D28D9)
+    static let delegationButtonBg = adaptive(NousThemeTokens.delegationButtonBg)
 
     // MARK: - Surfaces & Hairlines
 
-    static let canvas = adaptive(light: 0xFFFFFF, dark: 0x0E0F12)
-    static let surface = adaptive(light: 0xF7F7F8, dark: 0x131519)
-    static let surfaceElevated = adaptive(light: 0xF3F3F5, dark: 0x181A20)
-    static let surfaceSubtle = adaptive(light: 0xF4F4F6, dark: 0x1E2128)
-    static let cardBackground = adaptive(light: 0xFFFFFF, dark: 0x181A20)
-    static let codeBackground = adaptive(light: 0xF7F7F8, dark: 0x131519)
-    static let codeHeaderBackground = adaptive(light: 0xEFEFF2, dark: 0x1E2128)
+    static let canvas = adaptive(NousThemeTokens.canvas)
+    static let surface = adaptive(NousThemeTokens.surface)
+    static let surfaceElevated = adaptive(NousThemeTokens.surfaceElevated)
+    static let surfaceSubtle = adaptive(NousThemeTokens.surfaceSubtle)
+    static let cardBackground = adaptive(NousThemeTokens.cardBackground)
+    static let codeBackground = adaptive(NousThemeTokens.codeBackground)
+    static let codeHeaderBackground = adaptive(NousThemeTokens.codeHeaderBackground)
     static let hairline = adaptive(light: 0x111827, dark: 0xFFFFFF, lightAlpha: 0.08, darkAlpha: 0.09)
     static let strongHairline = adaptive(light: 0x111827, dark: 0xFFFFFF, lightAlpha: 0.14, darkAlpha: 0.15)
 
     // MARK: - Typography Ink
 
-    static let inkPrimary = adaptive(light: 0x111827, dark: 0xF3F4F6)
-    static let inkSecondary = adaptive(light: 0x4B5563, dark: 0x9CA3AF)
-    static let inkTertiary = adaptive(light: 0x6B7280, dark: 0x8B93A1)
-    static let inkMuted = adaptive(light: 0x6B7280, dark: 0x949BA8, lightAlpha: 0.78, darkAlpha: 0.85)
+    static let inkPrimary = adaptive(NousThemeTokens.inkPrimary)
+    static let inkSecondary = adaptive(NousThemeTokens.inkSecondary)
+    static let inkTertiary = adaptive(NousThemeTokens.inkTertiary)
+    static let inkMuted = adaptive(NousThemeTokens.inkMuted)
 
     // MARK: - Semantic Status Tokens
 
     /// OK / Online / Completed — Calm Teal
-    static let ok = adaptive(light: 0x0F766E, dark: 0x2DD4BF)
+    static let ok = adaptive(NousThemeTokens.ok)
     /// Warn / Needs You Soft L2 / Pending — Amber
-    static let warn = adaptive(light: 0xB45309, dark: 0xF59E0B)
+    static let warn = adaptive(NousThemeTokens.warn)
     /// Danger / Hard L2 / Error — Crimson
-    static let danger = adaptive(light: 0xB91C1C, dark: 0xF87171)
+    static let danger = adaptive(NousThemeTokens.danger)
     /// High-contrast solid Crimson fill for prominent destructive CTAs with white labels in both Light & Dark modes.
-    static let dangerButtonFill = adaptive(light: 0xB91C1C, dark: 0xDC2626)
-    /// Wakeup / Scheduled — Sky
-    static let wakeup = adaptive(light: 0x0284C7, dark: 0x38BDF8)
+    static let dangerButtonFill = adaptive(NousThemeTokens.dangerButtonFill)
+    /// Wakeup / Scheduled — Sky (5.93:1 in Light)
+    static let wakeup = adaptive(NousThemeTokens.wakeup)
     /// Delegation / Relay E2EE — Violet
-    static let delegation = adaptive(light: 0x7C3AED, dark: 0xC4B5FD)
+    static let delegation = adaptive(NousThemeTokens.delegation)
 
     // MARK: - Syntax Highlighting Tokens
 

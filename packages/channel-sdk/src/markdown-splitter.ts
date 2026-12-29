@@ -38,6 +38,7 @@ export function splitMarkdownLossless(markdown: string, maxMessageBytes: number)
   let bufBytes = 0;
 
   let activeFence: { marker: string; header: string } | null = null;
+  let fenceHasContent = false;
 
   const closingBytes = () =>
     activeFence ? Buffer.byteLength(`\n${activeFence.marker}`, "utf-8") : 0;
@@ -45,15 +46,25 @@ export function splitMarkdownLossless(markdown: string, maxMessageBytes: number)
   const flushChunk = () => {
     if (bufLines.length === 0) return;
     if (activeFence) {
-      bufLines.push(activeFence.marker);
+      if (!fenceHasContent && bufLines[bufLines.length - 1] === activeFence.header) {
+        // Avoid emitting a spurious empty fenced code block when the opening fence had no body lines yet.
+        bufLines.pop();
+        if (bufLines.length > 0) {
+          chunks.push(bufLines.join("\n"));
+        }
+      } else {
+        bufLines.push(activeFence.marker);
+        chunks.push(bufLines.join("\n"));
+      }
+      bufLines = [activeFence.header];
+      bufBytes = Buffer.byteLength(activeFence.header, "utf-8");
+      fenceHasContent = false;
+      return;
     }
+
     chunks.push(bufLines.join("\n"));
     bufLines = [];
     bufBytes = 0;
-    if (activeFence) {
-      bufLines.push(activeFence.header);
-      bufBytes = Buffer.byteLength(activeFence.header, "utf-8");
-    }
   };
 
   for (const rawLine of lines) {
@@ -64,7 +75,14 @@ export function splitMarkdownLossless(markdown: string, maxMessageBytes: number)
       const marker = fenceMatch[2]!;
       const info = (fenceMatch[3] ?? "").trim();
       if (!activeFence) {
-        toggledFence = { marker, header: `${marker}${info}` };
+        const candidateHeader = `${marker}${info}`;
+        const minFenceBlockBytes =
+          Buffer.byteLength(candidateHeader, "utf-8") +
+          Buffer.byteLength(`\n${marker}`, "utf-8");
+        // Only treat as a reopenable fence if header + closing marker fit within limit with room for content.
+        if (minFenceBlockBytes + 2 <= limit) {
+          toggledFence = { marker, header: candidateHeader };
+        }
       } else if (
         marker[0] === activeFence.marker[0] &&
         marker.length >= activeFence.marker.length &&
@@ -74,8 +92,46 @@ export function splitMarkdownLossless(markdown: string, maxMessageBytes: number)
       }
     }
 
-    const lineReserve = activeFence ? Buffer.byteLength(`\n${activeFence.marker}`, "utf-8") : 0;
-    const singleLineBudget = Math.max(32, limit - lineReserve - (activeFence ? Buffer.byteLength(`${activeFence.header}\n`, "utf-8") : 0));
+    const isOpeningFence = toggledFence !== undefined && toggledFence !== null;
+    const isClosingFence = toggledFence === null;
+
+    if (isOpeningFence && toggledFence) {
+      const openingCloseReserve = Buffer.byteLength(`\n${toggledFence.marker}`, "utf-8");
+      const openLine = toggledFence.header;
+      const openBytes = Buffer.byteLength(openLine, "utf-8");
+      const sepBytes = bufLines.length > 0 ? 1 : 0;
+      if (bufBytes + sepBytes + openBytes + openingCloseReserve > limit && bufLines.length > 0) {
+        flushChunk();
+      }
+      if (bufLines.length > 0) bufBytes += 1;
+      bufLines.push(openLine);
+      bufBytes += openBytes;
+      activeFence = toggledFence;
+      fenceHasContent = false;
+      continue;
+    }
+
+    if (isClosingFence && activeFence) {
+      // Closing fence needs closingReserve = 0 so it never prematurely flushes into an empty block.
+      const sepBytes = bufLines.length > 0 ? 1 : 0;
+      const rawBytes = Buffer.byteLength(rawLine, "utf-8");
+      const closeLine =
+        bufBytes + sepBytes + rawBytes <= limit ? rawLine : activeFence.marker;
+      const closeBytes = Buffer.byteLength(closeLine, "utf-8");
+      if (bufBytes + sepBytes + closeBytes > limit && bufLines.length > 0) {
+        flushChunk();
+      }
+      if (bufLines.length > 0) bufBytes += 1;
+      bufLines.push(closeLine);
+      bufBytes += closeBytes;
+      activeFence = null;
+      fenceHasContent = false;
+      continue;
+    }
+
+    const lineReserve = closingBytes();
+    const headerReserve = activeFence ? Buffer.byteLength(`${activeFence.header}\n`, "utf-8") : 0;
+    const singleLineBudget = Math.max(1, limit - lineReserve - headerReserve);
 
     const segments =
       Buffer.byteLength(rawLine, "utf-8") > singleLineBudget
@@ -95,10 +151,9 @@ export function splitMarkdownLossless(markdown: string, maxMessageBytes: number)
       if (bufLines.length > 0) bufBytes += 1;
       bufLines.push(seg);
       bufBytes += segBytes;
-    }
-
-    if (toggledFence !== undefined) {
-      activeFence = toggledFence;
+      if (activeFence) {
+        fenceHasContent = true;
+      }
     }
   }
 

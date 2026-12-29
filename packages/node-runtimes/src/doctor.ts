@@ -4,16 +4,19 @@ import {
   chmodSync,
   copyFileSync,
   existsSync,
+  lstatSync,
   mkdirSync,
+  mkdtempSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   rmSync,
   statSync,
   writeFileSync,
 } from "node:fs";
 import { createRequire } from "node:module";
 import { homedir, tmpdir } from "node:os";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, dirname, join, posix, resolve, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import {
@@ -166,9 +169,16 @@ async function probeVersion(bin: string, args: string[] = ["--version"]): Promis
   }
 }
 
-function versionMatches(detected: string | undefined, expected: string | undefined): boolean {
+export function versionMatches(
+  detected: string | undefined,
+  expected: string | undefined,
+): boolean {
   if (!detected || !expected) return false;
-  return detected.includes(expected);
+  const cleanExpected = expected.trim().replace(/^v/i, "");
+  if (!cleanExpected) return false;
+  const escaped = cleanExpected.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const tokenRe = new RegExp(`(?:^|[^0-9A-Za-z._-])v?${escaped}(?=$|[^0-9A-Za-z._-])`, "i");
+  return tokenRe.test(detected.trim());
 }
 
 const ARCHIVE_DOC_BASENAME_RE =
@@ -238,15 +248,54 @@ export function readInstalledNpmPackageVersion(
   return null;
 }
 
-function findExtractedFiles(dir: string): string[] {
+function isRealPathInsideDir(realTarget: string, realRoot: string): boolean {
+  const isWin =
+    process.platform === "win32" ||
+    /^[a-zA-Z]:[\\/]/.test(realTarget) ||
+    /^[a-zA-Z]:[\\/]/.test(realRoot);
+  const pathMod = isWin ? win32 : posix;
+  const cmpRoot = isWin ? realRoot.toLowerCase() : realRoot;
+  const cmpTarget = isWin ? realTarget.toLowerCase() : realTarget;
+  const rel = pathMod.relative(cmpRoot, cmpTarget);
+  return (
+    rel === "" ||
+    (rel !== ".." &&
+      !rel.startsWith(`..${pathMod.sep}`) &&
+      !rel.startsWith("../") &&
+      !rel.startsWith("..\\") &&
+      !pathMod.isAbsolute(rel) &&
+      !/^[a-zA-Z]:/.test(rel))
+  );
+}
+
+export function findExtractedFiles(dir: string, rootReal?: string): string[] {
+  const baseReal = rootReal ?? realpathSync(dir);
   const out: string[] = [];
   for (const entry of readdirSync(dir)) {
     const full = join(dir, entry);
-    const st = statSync(full);
+    let st;
+    try {
+      st = lstatSync(full);
+    } catch {
+      continue;
+    }
+    if (st.isSymbolicLink()) {
+      // Never follow archive symlinks (prevents arbitrary host file exfiltration into installBinDir)
+      continue;
+    }
+    let fullReal: string;
+    try {
+      fullReal = realpathSync(full);
+    } catch {
+      continue;
+    }
+    if (!isRealPathInsideDir(fullReal, baseReal)) {
+      continue;
+    }
     if (st.isDirectory()) {
-      out.push(...findExtractedFiles(full));
+      out.push(...findExtractedFiles(full, baseReal));
     } else if (st.isFile()) {
-      out.push(full);
+      out.push(fullReal);
     }
   }
   return out;
@@ -618,8 +667,8 @@ export async function syncManifestDependencies(
         continue;
       }
 
-      const scratch = join(tmpdir(), `nous-sync-${binName}-${Date.now()}`);
-      mkdirSync(scratch, { recursive: true });
+      const safeBinSlug = binName.replace(/[^A-Za-z0-9._-]/g, "_");
+      const scratch = mkdtempSync(join(tmpdir(), `nous-sync-${safeBinSlug}-`));
       try {
         const res = await fetch(target.url, { signal: AbortSignal.timeout(60_000) });
         if (!res.ok) {
@@ -760,12 +809,16 @@ export async function syncManifestDependencies(
       mkdirSync(npmToolsDir, { recursive: true });
       const npmBin = findExecutableOnPath("npm");
       if (!npmBin) throw new Error("npm binary not found on PATH");
-      const isWinShim = process.platform === "win32" && /\.(cmd|bat)$/i.test(npmBin);
-      await execFileAsync(npmBin, ["install", "--prefix", npmToolsDir, "--no-save", pinnedSpec], {
-        timeout: 120_000,
-        shell: isWinShim,
-        env: sanitizeSubprocessEnv(process.env),
-      });
+      const unwrappedNpm = unwrapWindowsCommandShim(npmBin, { rejectUnwrappedBatch: true });
+      await execFileAsync(
+        unwrappedNpm.command,
+        [...unwrappedNpm.argsPrefix, "install", "--prefix", npmToolsDir, "--no-save", pinnedSpec],
+        {
+          timeout: 120_000,
+          shell: false,
+          env: sanitizeSubprocessEnv(process.env),
+        },
+      );
       actions.push({
         name: item.pkg,
         kind: "npm_package",

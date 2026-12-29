@@ -128,6 +128,9 @@ struct SubagentDetailSheetView: View {
                     }
                     .padding(16)
                 }
+                .refreshable {
+                    await loadRemoteTrace(appendOlder: false)
+                }
                 .background(NousTheme.canvas)
             }
             .background(NousTheme.canvas)
@@ -322,7 +325,10 @@ struct SubagentDetailSheetView: View {
                             .font(.caption)
                             .foregroundStyle(NousTheme.inkSecondary)
                         ForEach(effectiveSummary.errorGroups) { g in
-                            Text("\(g.toolName ?? g.key) 失败 × \(g.count)\(g.sampleMessage.map { " · \($0)" } ?? "")")
+                            Text(L10n.t(
+                                "\(g.toolName ?? g.key) failed × \(g.count)\(g.sampleMessage.map { " · \($0)" } ?? "")",
+                                "\(g.toolName ?? g.key) 失败 × \(g.count)\(g.sampleMessage.map { " · \($0)" } ?? "")"
+                            ))
                                 .font(.caption.weight(.medium))
                                 .foregroundStyle(NousTheme.danger)
                                 .padding(9)
@@ -459,7 +465,10 @@ struct SubagentDetailSheetView: View {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .font(.caption)
                         .foregroundStyle(NousTheme.danger)
-                    Text("\(cluster.toolName) 失败 × \(cluster.count) · \(cluster.sampleMessage)")
+                    Text(L10n.t(
+                        "\(cluster.toolName) failed × \(cluster.count) · \(cluster.sampleMessage)",
+                        "\(cluster.toolName) 失败 × \(cluster.count) · \(cluster.sampleMessage)"
+                    ))
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(NousTheme.danger)
                         .lineLimit(2)
@@ -636,12 +645,18 @@ struct SubagentDetailSheetView: View {
                     )
                     metaRow(
                         label: L10n.t("Steps & Error Rate", "步数与错误率"),
-                        value: "\(effectiveSummary.stepCount) 步 · 成功 \(effectiveSummary.successCount) · 失败 \(effectiveSummary.errorCount) (\(Int((effectiveSummary.errorRate * 100).rounded()))%)"
+                        value: L10n.t(
+                            "\(effectiveSummary.stepCount) steps · \(effectiveSummary.successCount) ok · \(effectiveSummary.errorCount) failed (\(Int((effectiveSummary.errorRate * 100).rounded()))%)",
+                            "\(effectiveSummary.stepCount) 步 · 成功 \(effectiveSummary.successCount) · 失败 \(effectiveSummary.errorCount) (\(Int((effectiveSummary.errorRate * 100).rounded()))%)"
+                        )
                     )
                     if let usage = effectiveSummary.usage, usage.totalTokens > 0 {
                         metaRow(
                             label: L10n.t("Token Usage", "Token 用量"),
-                            value: "\(SubagentTimelineParser.formatTokenCompact(usage.totalTokens)) (入 \(SubagentTimelineParser.formatTokenCompact(usage.inputTokens ?? 0)) / 出 \(SubagentTimelineParser.formatTokenCompact(usage.outputTokens ?? 0)))"
+                            value: L10n.t(
+                                "\(SubagentTimelineParser.formatTokenCompact(usage.totalTokens)) (in \(SubagentTimelineParser.formatTokenCompact(usage.inputTokens ?? 0)) / out \(SubagentTimelineParser.formatTokenCompact(usage.outputTokens ?? 0)))",
+                                "\(SubagentTimelineParser.formatTokenCompact(usage.totalTokens)) (入 \(SubagentTimelineParser.formatTokenCompact(usage.inputTokens ?? 0)) / 出 \(SubagentTimelineParser.formatTokenCompact(usage.outputTokens ?? 0)))"
+                            )
                         )
                     }
                 }
