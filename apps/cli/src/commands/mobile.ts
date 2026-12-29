@@ -346,4 +346,333 @@ export function registerMobileCommands(ctx: CliContext): void {
         g.json,
       );
     });
+
+  const collectKv = (val: string, prev: string[]): string[] => [...prev, val];
+
+  const parseFlowInputsOptions = (
+    kvPairs: string[] | undefined,
+    inputsJson: string | undefined,
+  ): Record<string, string | number | boolean> | undefined => {
+    const out: Record<string, string | number | boolean> = {};
+    if (inputsJson !== undefined) {
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(inputsJson);
+      } catch (err) {
+        throw new Error(
+          `Invalid --inputs-json: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        throw new Error("Invalid --inputs-json: expected a JSON object");
+      }
+      for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+        if (typeof v !== "string" && typeof v !== "number" && typeof v !== "boolean") {
+          throw new Error(
+            `Invalid --inputs-json value for "${k}": expected string, number, or boolean`,
+          );
+        }
+        out[k] = v;
+      }
+    }
+    for (const pair of kvPairs ?? []) {
+      const eqIdx = pair.indexOf("=");
+      if (eqIdx <= 0) {
+        throw new Error(`Invalid --input "${pair}": expected key=value`);
+      }
+      const key = pair.slice(0, eqIdx).trim();
+      const rawVal = pair.slice(eqIdx + 1);
+      if (!key) {
+        throw new Error(`Invalid --input "${pair}": key must not be empty`);
+      }
+      out[key] = rawVal;
+    }
+    return Object.keys(out).length > 0 ? out : undefined;
+  };
+
+  const flowCmd = mobileCmd
+    .command("flow")
+    .description(
+      "Manage, compile, replay (0-LLM), and self-heal compiled Mobile CUA flows stored in Knowledge Git",
+    );
+
+  flowCmd
+    .command("list")
+    .description("List saved compiled mobile flows from Knowledge Git")
+    .action(async () => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      printOut(await hubApi("/api/v1/mobile/flows"), g.json);
+    });
+
+  flowCmd
+    .command("get <slug>")
+    .description("Fetch a compiled mobile flow definition by slug")
+    .action(async (slug: string) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      printOut(await hubApi(`/api/v1/mobile/flows/${encodeURIComponent(slug.trim())}`), g.json);
+    });
+
+  flowCmd
+    .command("save <slug>")
+    .description("Validate and save a compiled mobile flow JSON file to Knowledge Git")
+    .requiredOption("--file <path>", "Path to a MobileCuaFlow JSON file")
+    .option("--expected-version <n>", "Optional optimistic concurrency expected version")
+    .action(async (slug: string, opts) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      let flowObj: unknown;
+      try {
+        flowObj = JSON.parse(readFileSync(String(opts.file).trim(), "utf8"));
+      } catch (err) {
+        throw new Error(
+          `Failed to read/parse --file: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+      if (!flowObj || typeof flowObj !== "object" || Array.isArray(flowObj)) {
+        throw new Error("Invalid flow file: expected a JSON object");
+      }
+      const expectedVersion =
+        opts.expectedVersion !== undefined
+          ? parseBoundedIntOption(opts.expectedVersion, "--expected-version", 1, 1_000_000)
+          : undefined;
+      const body =
+        expectedVersion !== undefined
+          ? { flow: { ...(flowObj as Record<string, unknown>), slug: slug.trim() }, expectedVersion }
+          : { ...(flowObj as Record<string, unknown>), slug: slug.trim() };
+      printOut(
+        await hubApi(`/api/v1/mobile/flows/${encodeURIComponent(slug.trim())}`, {
+          method: "PUT",
+          body: JSON.stringify(body),
+        }),
+        g.json,
+      );
+    });
+
+  flowCmd
+    .command("delete <slug>")
+    .description("Delete a compiled mobile flow from Knowledge Git")
+    .action(async (slug: string) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      printOut(
+        await hubApi(`/api/v1/mobile/flows/${encodeURIComponent(slug.trim())}`, {
+          method: "DELETE",
+        }),
+        g.json,
+      );
+    });
+
+  flowCmd
+    .command("compile")
+    .description("Compile recorded per-device mobile trajectory into a stable compiled flow")
+    .requiredOption("--device <deviceId>", "Target mobile device ID")
+    .requiredOption("--slug <slug>", "Target flow slug (^[a-z0-9][a-z0-9_-]{0,63}$)")
+    .option("--node <nodeId>", "Target node ID (auto-selected when a single online node is connected)")
+    .option("--title <title>", "Optional flow title")
+    .option("--description <desc>", "Optional flow description")
+    .option("--app <appId>", "Optional foreground appId pin")
+    .option("--max-entries <n>", "Maximum recent trajectory entries to compile (1..64)")
+    .option("--save", "Save compiled flow immediately into Knowledge Git", false)
+    .action(async (opts) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      const rawPayload: Record<string, unknown> = {
+        deviceId: String(opts.device).trim(),
+        slug: String(opts.slug).trim(),
+        ...(opts.title !== undefined ? { title: String(opts.title).trim() } : {}),
+        ...(opts.description !== undefined ? { description: String(opts.description) } : {}),
+        ...(opts.app !== undefined ? { appId: String(opts.app).trim() } : {}),
+        ...(opts.maxEntries !== undefined
+          ? { maxTrajectoryEntries: parseBoundedIntOption(opts.maxEntries, "--max-entries", 1, 64) }
+          : {}),
+      };
+      const { MobileCuaFlowCompileParamsSchema } = await import("@nous/protocol");
+      const parsed = MobileCuaFlowCompileParamsSchema.safeParse(rawPayload);
+      if (!parsed.success) {
+        const issue = parsed.error.issues[0];
+        const path = issue?.path?.length ? `${issue.path.join(".")}: ` : "";
+        throw new Error(
+          `Invalid mobile flow compile options: ${path}${issue?.message ?? parsed.error.message}`,
+        );
+      }
+      const nodeId = await resolveMobileNodeId(opts.node);
+      printOut(
+        await hubApi(`/api/v1/nodes/${encodeURIComponent(nodeId)}/mobile/flows/compile`, {
+          method: "POST",
+          body: JSON.stringify({ ...parsed.data, ...(opts.save ? { save: true } : {}) }),
+        }),
+        g.json,
+      );
+    });
+
+  flowCmd
+    .command("run <slug>")
+    .description("Execute a compiled mobile flow with 0 LLM turns and 0 Worker spawns")
+    .requiredOption("--device <deviceId>", "Target mobile device ID")
+    .option("--node <nodeId>", "Target node ID (auto-selected when a single online node is connected)")
+    .option("--input <key=val>", "Flow input value (repeatable)", collectKv, [])
+    .option("--inputs-json <json>", "Flow inputs as JSON object")
+    .option("--start-step <n>", "0-based step index to start from")
+    .option("--timeout-ms <n>", "Hard wall-clock flow timeout in ms (1000..60000)")
+    .option(
+      "--final-observe <mode>",
+      `Final observation mode after flow completes: ${MOBILE_CUA_FINAL_OBSERVE_DESC}`,
+    )
+    .option("--screenshot-format <format>", "Final screenshot format: jpeg|png")
+    .option("--screenshot-quality <n>", "Final screenshot JPEG quality (30..95)")
+    .option("--screenshot-max-width <n>", "Final screenshot max width (320..1920)")
+    .option("--snapshot-max-depth <n>", "Snapshot max depth (1..24)")
+    .option("--all-nodes", "Set snapshotInteractiveOnly=false", false)
+    .action(async (slug: string, opts) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      const inputs = parseFlowInputsOptions(opts.input, opts.inputsJson);
+      const payload: Record<string, unknown> = {
+        deviceId: String(opts.device).trim(),
+        ...(inputs ? { inputs } : {}),
+        ...(opts.startStep !== undefined
+          ? { startStepIndex: parseBoundedIntOption(opts.startStep, "--start-step", 0, 79) }
+          : {}),
+        ...(opts.timeoutMs !== undefined
+          ? { timeoutMs: parseBoundedIntOption(opts.timeoutMs, "--timeout-ms", 1_000, 60_000) }
+          : {}),
+        ...(opts.finalObserve !== undefined
+          ? { finalObserve: String(opts.finalObserve).trim() }
+          : {}),
+        ...(opts.screenshotFormat !== undefined
+          ? { screenshotFormat: String(opts.screenshotFormat).trim() }
+          : {}),
+        ...(opts.screenshotQuality !== undefined
+          ? {
+              screenshotQuality: parseBoundedIntOption(
+                opts.screenshotQuality,
+                "--screenshot-quality",
+                30,
+                95,
+              ),
+            }
+          : {}),
+        ...(opts.screenshotMaxWidth !== undefined
+          ? {
+              screenshotMaxWidth: parseBoundedIntOption(
+                opts.screenshotMaxWidth,
+                "--screenshot-max-width",
+                320,
+                1920,
+              ),
+            }
+          : {}),
+        ...(opts.snapshotMaxDepth !== undefined
+          ? {
+              snapshotMaxDepth: parseBoundedIntOption(
+                opts.snapshotMaxDepth,
+                "--snapshot-max-depth",
+                1,
+                24,
+              ),
+            }
+          : {}),
+        ...(opts.allNodes ? { snapshotInteractiveOnly: false } : {}),
+      };
+      const nodeId = await resolveMobileNodeId(opts.node);
+      printOut(
+        await hubApi(
+          `/api/v1/nodes/${encodeURIComponent(nodeId)}/mobile/flows/${encodeURIComponent(slug.trim())}/run`,
+          {
+            method: "POST",
+            body: JSON.stringify(payload),
+          },
+        ),
+        g.json,
+      );
+    });
+
+  flowCmd
+    .command("heal <slug>")
+    .description(
+      "Patch a single drifted step's stable locators (version++) and optionally resume remaining steps",
+    )
+    .option("--step-id <id>", "Target step ID to patch")
+    .option("--step-index <n>", "Target 0-based step index to patch")
+    .option("--locators-json <json>", "Replacement stable locators as JSON array")
+    .option("--locators-file <path>", "Path to JSON file containing replacement stable locators array")
+    .option("--expected-version <n>", "Optional optimistic concurrency expected version")
+    .option(
+      "--replay-remaining",
+      "Immediately resume remaining steps from healed step on --device",
+      false,
+    )
+    .option("--device <deviceId>", "Target mobile deviceId (required when --replay-remaining is set)")
+    .option("--node <nodeId>", "Target node ID (auto-selected when a single online node is connected)")
+    .option("--input <key=val>", "Flow input value for replay (repeatable)", collectKv, [])
+    .option("--inputs-json <json>", "Flow inputs as JSON object for replay")
+    .option(
+      "--final-observe <mode>",
+      `Final observation mode for replay: ${MOBILE_CUA_FINAL_OBSERVE_DESC}`,
+    )
+    .action(async (slug: string, opts) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      const hasJson = typeof opts.locatorsJson === "string";
+      const hasFile = typeof opts.locatorsFile === "string";
+      if ((hasJson && hasFile) || (!hasJson && !hasFile)) {
+        throw new Error(
+          "Invalid mobile flow heal options: specify exactly one of --locators-json <json> or --locators-file <path>.",
+        );
+      }
+      let locators: unknown;
+      try {
+        const raw = hasFile
+          ? readFileSync(String(opts.locatorsFile).trim(), "utf8")
+          : String(opts.locatorsJson);
+        locators = JSON.parse(raw);
+      } catch (err) {
+        throw new Error(
+          `Invalid locators JSON: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+      if (!Array.isArray(locators)) {
+        throw new Error("Invalid locators: expected a JSON array of MobileCuaFlowLocator objects");
+      }
+      const inputs = parseFlowInputsOptions(opts.input, opts.inputsJson);
+      const rawPayload: Record<string, unknown> = {
+        slug: slug.trim(),
+        locators,
+        ...(opts.stepId !== undefined ? { stepId: String(opts.stepId).trim() } : {}),
+        ...(opts.stepIndex !== undefined
+          ? { stepIndex: parseBoundedIntOption(opts.stepIndex, "--step-index", 0, 79) }
+          : {}),
+        ...(opts.expectedVersion !== undefined
+          ? {
+              expectedVersion: parseBoundedIntOption(
+                opts.expectedVersion,
+                "--expected-version",
+                1,
+                1_000_000,
+              ),
+            }
+          : {}),
+        replayRemaining: Boolean(opts.replayRemaining),
+        ...(opts.device !== undefined ? { deviceId: String(opts.device).trim() } : {}),
+        ...(inputs ? { inputs } : {}),
+        ...(opts.finalObserve !== undefined
+          ? { finalObserve: String(opts.finalObserve).trim() }
+          : {}),
+      };
+      const { MobileCuaFlowHealParamsSchema } = await import("@nous/protocol");
+      const parsed = MobileCuaFlowHealParamsSchema.safeParse(rawPayload);
+      if (!parsed.success) {
+        const issue = parsed.error.issues[0];
+        const path = issue?.path?.length ? `${issue.path.join(".")}: ` : "";
+        throw new Error(
+          `Invalid mobile flow heal options: ${path}${issue?.message ?? parsed.error.message}`,
+        );
+      }
+      const nodeId = await resolveMobileNodeId(opts.node);
+      printOut(
+        await hubApi(
+          `/api/v1/nodes/${encodeURIComponent(nodeId)}/mobile/flows/${encodeURIComponent(slug.trim())}/heal`,
+          {
+            method: "POST",
+            body: JSON.stringify(parsed.data),
+          },
+        ),
+        g.json,
+      );
+    });
 }

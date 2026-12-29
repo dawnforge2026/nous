@@ -1,12 +1,16 @@
 import type { ArtifactStore } from "@nous/core-engine";
-import { redactSecrets } from "@nous/knowledge";
+import { KnowledgeGuardError, redactSecrets } from "@nous/knowledge";
 import {
   MOBILE_CUA_JSONRPC_ERROR_CODES,
   MobileCuaErrorCodeSchema,
+  MobileCuaFlowSchema,
   MobileCuaScreenshotResultSchema,
   type ArtifactRef,
   type MobileCuaDriverKind,
   type MobileCuaErrorCode,
+  type MobileCuaFlow,
+  type MobileCuaFlowLocator,
+  type MobileCuaFlowRecord,
   type MobileCuaImageSize,
   type MobileCuaOperation,
   type MobileCuaPlatform,
@@ -160,12 +164,134 @@ export function formatRedactedMobileCuaScript(charLength: number): string {
   return `[redacted script, ${safeLen} chars]`;
 }
 
+export function formatRedactedMobileCuaInput(charLength: number): string {
+  const safeLen = Number.isFinite(charLength) ? Math.max(0, Math.floor(charLength)) : 0;
+  return `[redacted input, ${safeLen} chars]`;
+}
+
 export function scrubRawMobileTextFromErrorMessage(message: string, rawText?: string): string {
   let safe = redactSecrets(message);
   if (typeof rawText === "string" && rawText.length > 0 && safe.includes(rawText)) {
     safe = safe.split(rawText).join(formatRedactedMobileCuaText(rawText.length));
   }
   return safe;
+}
+
+export function scrubMobileFlowInputsFromErrorMessage(
+  message: string,
+  rawInputs?: Record<string, unknown>,
+): string {
+  let safe = redactSecrets(message);
+  if (!rawInputs) return safe;
+  const secrets = Object.values(rawInputs)
+    .map((v) => (v === undefined || v === null ? "" : String(v)))
+    .filter((s) => s.length >= 2)
+    .sort((a, b) => b.length - a.length);
+  for (const s of secrets) {
+    if (safe.includes(s)) {
+      safe = safe.split(s).join(formatRedactedMobileCuaInput(s.length));
+    }
+  }
+  return safe;
+}
+
+export interface MobileCuaFlowSummary {
+  slug: string;
+  version: number;
+  title: string;
+  description?: string;
+  platform: string;
+  appId?: string;
+  inputCount: number;
+  stepCount: number;
+  assertionCount: number;
+  healCount: number;
+  path?: string;
+}
+
+export function summarizeMobileCuaFlow(flow: MobileCuaFlowRecord): MobileCuaFlowSummary {
+  return {
+    slug: flow.slug,
+    version: flow.version,
+    title: flow.title,
+    ...(flow.description ? { description: flow.description } : {}),
+    platform: flow.platform,
+    ...(flow.appId ? { appId: flow.appId } : {}),
+    inputCount: flow.inputs.length,
+    stepCount: flow.steps.length,
+    assertionCount: flow.assertions.length,
+    healCount: flow.metadata?.healCount ?? 0,
+    ...(flow.path ? { path: flow.path } : {}),
+  };
+}
+
+/**
+ * Applies a single-point locator patch to one targeted step of an existing `MobileCuaFlow`,
+ * bumping `version++` and `metadata.healCount++` while preserving all other steps untouched.
+ */
+export function applyMobileCuaFlowHealPatch(
+  existing: MobileCuaFlowRecord,
+  patch: {
+    stepId?: string;
+    stepIndex?: number;
+    locators: MobileCuaFlowLocator[];
+  },
+): {
+  updatedFlow: MobileCuaFlow;
+  healedStepIndex: number;
+  healedStepId: string;
+} {
+  let idx = -1;
+  if (patch.stepId !== undefined && patch.stepId.trim().length > 0) {
+    const targetId = patch.stepId.trim();
+    idx = existing.steps.findIndex((s) => s.id === targetId);
+    if (idx < 0) {
+      throw new Error(`INVALID_ARGUMENT: Step "${targetId}" not found in mobile flow "${existing.slug}"`);
+    }
+    if (patch.stepIndex !== undefined && patch.stepIndex !== idx) {
+      throw new Error(
+        `INVALID_ARGUMENT: stepId "${targetId}" is at index ${idx}, conflicting with stepIndex ${patch.stepIndex}`,
+      );
+    }
+  } else if (patch.stepIndex !== undefined) {
+    if (patch.stepIndex < 0 || patch.stepIndex >= existing.steps.length) {
+      throw new Error(
+        `INVALID_ARGUMENT: stepIndex ${patch.stepIndex} out of bounds for mobile flow "${existing.slug}" (${existing.steps.length} steps)`,
+      );
+    }
+    idx = patch.stepIndex;
+  } else {
+    throw new Error("INVALID_ARGUMENT: Either `stepId` or `stepIndex` must be provided for heal");
+  }
+
+  const targetStep = existing.steps[idx]!;
+  const nextSteps = existing.steps.map((s, i) =>
+    i === idx ? { ...s, locators: patch.locators } : s,
+  );
+  const now = Date.now();
+  const nextFlow = MobileCuaFlowSchema.parse({
+    slug: existing.slug,
+    version: existing.version + 1,
+    title: existing.title,
+    ...(existing.description !== undefined ? { description: existing.description } : {}),
+    platform: existing.platform,
+    ...(existing.appId !== undefined ? { appId: existing.appId } : {}),
+    inputs: existing.inputs,
+    steps: nextSteps,
+    assertions: existing.assertions,
+    metadata: {
+      ...(existing.metadata ?? {}),
+      updatedAt: now,
+      healCount: (existing.metadata?.healCount ?? 0) + 1,
+      lastHealedStepId: targetStep.id,
+    },
+  });
+
+  return {
+    updatedFlow: nextFlow,
+    healedStepIndex: idx,
+    healedStepId: targetStep.id,
+  };
 }
 
 export function classifyMobileCuaError(
@@ -210,6 +336,21 @@ export function classifyMobileCuaError(
       },
     };
   }
+  if (err instanceof KnowledgeGuardError) {
+    const status =
+      err.code === "MOBILE_FLOW_NOT_FOUND"
+        ? 404
+        : err.code === "MOBILE_FLOW_VERSION_CONFLICT"
+          ? 409
+          : 400;
+    return {
+      status,
+      body: {
+        error: err.code,
+        message: formatMsg(err.message),
+      },
+    };
+  }
   const guardrail = opts?.asGuardrailError?.(err);
   if (guardrail) {
     return {
@@ -220,11 +361,13 @@ export function classifyMobileCuaError(
       },
     };
   }
-  if (err instanceof Error && /^INVALID_ARGUMENT\b/.test(err.message)) {
+  if (err instanceof Error && /^(?:INVALID_ARGUMENT|NO_TRAJECTORY_ACTIONS)\b/.test(err.message)) {
     return {
       status: 400,
       body: {
-        error: "INVALID_REQUEST",
+        error: err.message.startsWith("NO_TRAJECTORY_ACTIONS")
+          ? "NO_TRAJECTORY_ACTIONS"
+          : "INVALID_REQUEST",
         message: formatMsg(err.message),
       },
     };
@@ -252,6 +395,7 @@ export function buildMobileCuaApprovalSummary(opts: {
 
 const MOBILE_CUA_ACT_TOOL_RE = /(?:^|[.:/]|__)(?:nous_mobile_act|mobile\.action)$/i;
 const MOBILE_CUA_SCRIPT_TOOL_RE = /(?:^|[.:/]|__)(?:nous_mobile_script|mobile\.script)$/i;
+const MOBILE_CUA_FLOW_TOOL_RE = /(?:^|[.:/]|__)(?:nous_mobile_flow|mobile\.flow_run)$/i;
 
 export function isMobileCuaActToolName(toolName: string): boolean {
   return MOBILE_CUA_ACT_TOOL_RE.test(toolName.trim());
@@ -261,9 +405,13 @@ export function isMobileCuaScriptToolName(toolName: string): boolean {
   return MOBILE_CUA_SCRIPT_TOOL_RE.test(toolName.trim());
 }
 
+export function isMobileCuaFlowToolName(toolName: string): boolean {
+  return MOBILE_CUA_FLOW_TOOL_RE.test(toolName.trim());
+}
+
 function redactMobileCuaFieldsInRecord(
   record: Record<string, unknown>,
-  opts: { redactText: boolean; redactScript: boolean },
+  opts: { redactText: boolean; redactScript: boolean; redactFlowInputs: boolean },
   depth = 0,
 ): Record<string, unknown> {
   if (depth > 4) return record;
@@ -276,6 +424,21 @@ function redactMobileCuaFieldsInRecord(
   }
   if (opts.redactScript && typeof out.script === "string") {
     out.script = formatRedactedMobileCuaScript(out.script.length);
+    mutated = true;
+  }
+  if (
+    opts.redactFlowInputs &&
+    out.inputs &&
+    typeof out.inputs === "object" &&
+    !Array.isArray(out.inputs)
+  ) {
+    const rawInputs = out.inputs as Record<string, unknown>;
+    const redactedInputs: Record<string, string> = {};
+    for (const [k, v] of Object.entries(rawInputs)) {
+      const len = v === undefined || v === null ? 0 : String(v).length;
+      redactedInputs[k] = formatRedactedMobileCuaInput(len);
+    }
+    out.inputs = redactedInputs;
     mutated = true;
   }
 
@@ -294,7 +457,8 @@ function redactMobileCuaFieldsInRecord(
     } else if (
       typeof nested === "string" &&
       ((opts.redactText && nested.includes("text")) ||
-        (opts.redactScript && nested.includes("script")))
+        (opts.redactScript && nested.includes("script")) ||
+        (opts.redactFlowInputs && nested.includes("inputs")))
     ) {
       try {
         const parsed = JSON.parse(nested) as unknown;
@@ -319,17 +483,19 @@ function redactMobileCuaFieldsInRecord(
 }
 
 /**
- * Redacts raw `text` in `nous_mobile_act` / `mobile.action` and raw `script` in
- * `nous_mobile_script` / `mobile.script` before persistence to SQLite (`session_events`
+ * Redacts raw `text` in `nous_mobile_act` / `mobile.action`, raw `script` in
+ * `nous_mobile_script` / `mobile.script`, and runtime `inputs` values in
+ * `nous_mobile_flow` / `mobile.flow_run` before persistence to SQLite (`session_events`
  * and `approval_req.rawInput`).
  */
 export function sanitizeMobileCuaToolInput(toolName: string, input: unknown): unknown {
   const redactText = isMobileCuaActToolName(toolName);
   const redactScript = isMobileCuaScriptToolName(toolName);
-  if (!redactText && !redactScript) {
+  const redactFlowInputs = isMobileCuaFlowToolName(toolName);
+  if (!redactText && !redactScript && !redactFlowInputs) {
     return input;
   }
-  const redactOpts = { redactText, redactScript };
+  const redactOpts = { redactText, redactScript, redactFlowInputs };
   if (typeof input === "string") {
     try {
       const parsed = JSON.parse(input) as unknown;

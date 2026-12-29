@@ -167,6 +167,22 @@ describe("Mobile CUA PR-1 Hub MCP, Preflight Cache, Transport Guard & REST Route
       deviceId: "emulator-5554",
       script: "[redacted script, 39 chars]",
     });
+    expect(
+      sanitizeMobileCuaToolInput("nous_mobile_flow", {
+        action: "run",
+        slug: "shop-search",
+        deviceId: "emulator-5554",
+        inputs: { query: "secret-order-991", count: 3 },
+      }),
+    ).toEqual({
+      action: "run",
+      slug: "shop-search",
+      deviceId: "emulator-5554",
+      inputs: {
+        query: "[redacted input, 16 chars]",
+        count: "[redacted input, 1 chars]",
+      },
+    });
     expect(sanitizeMobileCuaToolInput("nous_knowledge_search", { text: "keep" })).toEqual({
       text: "keep",
     });
@@ -217,7 +233,7 @@ describe("Mobile CUA PR-1 Hub MCP, Preflight Cache, Transport Guard & REST Route
     ).toBe(false);
   });
 
-  it("enforces 6 MCP tools, L0 hard-block (0 preflight RPC), MOBILE_CUA_DISABLED, REAL_DEVICE_NOT_ALLOWED, APP_DENYLISTED, L2 redaction, 15m ArtifactRef, preflight cache & REST/CORS", async () => {
+  it("enforces 7 MCP tools, L0 hard-block (0 preflight RPC), MOBILE_CUA_DISABLED, REAL_DEVICE_NOT_ALLOWED, APP_DENYLISTED, L2 redaction, 15m ArtifactRef, preflight cache & REST/CORS", async () => {
     const { hub, baseUrl, wsNodeUrl, dir } = await startHub();
 
     const mobileSpecs = hub.tools.listTools().filter((t) => t.name.startsWith("nous_mobile_"));
@@ -225,6 +241,7 @@ describe("Mobile CUA PR-1 Hub MCP, Preflight Cache, Transport Guard & REST Route
       "nous_mobile_act",
       "nous_mobile_capabilities",
       "nous_mobile_devices",
+      "nous_mobile_flow",
       "nous_mobile_screenshot",
       "nous_mobile_script",
       "nous_mobile_snapshot",
@@ -600,5 +617,221 @@ describe("Mobile CUA PR-1 Hub MCP, Preflight Cache, Transport Guard & REST Route
     expect(devRes.status).toBe(403);
     const devBody = (await devRes.json()) as { error: string };
     expect(devBody.error).toBe("INSECURE_TRANSPORT_BLOCKED");
+
+    // /ws/mobile/:nodeId/:deviceId is ALSO blocked on non-loopback cleartext node transport
+    const wsStreamUrl = `${baseUrl.replace(/^http:/, "ws:")}/ws/mobile/node-remote-cleartext/emulator-5554?token=${encodeURIComponent(hub.apiToken)}`;
+    const wsMessages: Array<Record<string, unknown>> = [];
+    const ws = new WebSocket(wsStreamUrl);
+    const closedCode = await new Promise<number>((resolveClose, rejectClose) => {
+      ws.on("message", (raw) => {
+        wsMessages.push(JSON.parse(raw.toString("utf8")) as Record<string, unknown>);
+      });
+      ws.on("close", (code) => resolveClose(code));
+      ws.on("error", rejectClose);
+    });
+    expect(closedCode).toBe(4003);
+    expect(wsMessages[0]?.code).toBe("INSECURE_TRANSPORT_BLOCKED");
+  });
+
+  it("supports nous_mobile_flow MCP & REST CRUD, L0 hard-block, L2 input redaction, 409 expectedVersion, 15m ArtifactRef finalScreenshot, and CORS", async () => {
+    const { hub, baseUrl, wsNodeUrl, dir } = await startHub();
+    let preflightCalls = 0;
+    let flowMode: "allow_l1" | "require_l2" = "allow_l1";
+
+    await connectMockMobileNode({
+      wsUrl: wsNodeUrl,
+      nodeId: "node-mob-flow",
+      onRpc: (method, params) => {
+        if (method === "mobile.preflight") {
+          preflightCalls += 1;
+          return {
+            result: {
+              allowed: true,
+              policyDecision: flowMode,
+              denyAllowSession: flowMode === "require_l2",
+              sensitiveCategory: "none",
+              device: {
+                deviceId: "emulator-5554",
+                name: "Pixel 8",
+                platform: "android",
+                kind: "emulator",
+                state: "online",
+                foregroundApp: "com.example.demo",
+                driver: "adb_wire",
+              },
+            },
+          };
+        }
+        if (method === "mobile.flow_compile") {
+          const p = params as { slug: string; title?: string };
+          return {
+            result: {
+              slug: p.slug,
+              version: 1,
+              title: p.title ?? p.slug,
+              platform: "android",
+              appId: "com.example.demo",
+              inputs: [{ key: "query", type: "string", required: true }],
+              steps: [
+                {
+                  id: "step_1_tap",
+                  op: "tap",
+                  locators: [{ strategy: "resource_id", resourceId: "com.example.demo:id/btn_go" }],
+                  optional: false,
+                },
+              ],
+              assertions: [],
+            },
+          };
+        }
+        if (method === "mobile.flow_run") {
+          const p = params as { flow: { slug: string; version: number; steps: unknown[] } };
+          return {
+            result: {
+              status: "completed",
+              slug: p.flow.slug,
+              version: p.flow.version,
+              deviceId: "emulator-5554",
+              platform: "android",
+              kind: "emulator",
+              foregroundApp: "com.example.demo",
+              stepsExecuted: p.flow.steps.length,
+              totalSteps: p.flow.steps.length,
+              assertionsPassed: 0,
+              totalAssertions: 0,
+              driverCalls: 2,
+              durationMs: 12,
+              outputs: {},
+              stateSummary: {
+                deviceId: "emulator-5554",
+                platform: "android",
+                kind: "emulator",
+                foregroundApp: "com.example.demo",
+                driverUsed: "adb_wire",
+                opsExecuted: p.flow.steps.length,
+                driverCalls: 2,
+                durationMs: 12,
+              },
+              finalScreenshot: {
+                screenshotId: "mshot_flow_1",
+                deviceId: "emulator-5554",
+                platform: "android",
+                foregroundApp: "com.example.demo",
+                mimeType: "image/png",
+                base64: PNG_1X1_BASE64,
+                byteSize: Buffer.from(PNG_1X1_BASE64, "base64").byteLength,
+                driverUsed: "adb_wire",
+              },
+            },
+          };
+        }
+        return { result: { ok: true } };
+      },
+    });
+
+    const botL0 = hub.orchestrator.createBot({
+      name: "MobFlowL0",
+      defaultNodeId: "node-mob-flow",
+      defaultProvider: "mock-acp",
+      defaultModel: "mock-model",
+      homeDir: dir,
+      permissionPolicy: "L0",
+    });
+    const sessL0 = hub.orchestrator.createSession({ botId: botL0.id, nodeId: "node-mob-flow" });
+    const botL1 = hub.orchestrator.createBot({
+      name: "MobFlowL1",
+      defaultNodeId: "node-mob-flow",
+      defaultProvider: "mock-acp",
+      defaultModel: "mock-model",
+      homeDir: dir,
+      permissionPolicy: "L1",
+    });
+    const sessL1 = hub.orchestrator.createSession({ botId: botL1.id, nodeId: "node-mob-flow" });
+
+    // L0 hard-block with ZERO preflight RPC
+    const l0Blocked = await callMcp(hub, baseUrl, sessL0.id, "nous_mobile_flow", {
+      action: "run",
+      slug: "demo-flow",
+      deviceId: "emulator-5554",
+    });
+    expect(l0Blocked.isError).toBe(true);
+    expect(preflightCalls).toBe(0);
+
+    // Compile + save via MCP
+    const compiled = await callMcp(hub, baseUrl, sessL1.id, "nous_mobile_flow", {
+      action: "compile",
+      deviceId: "emulator-5554",
+      slug: "demo-flow",
+      title: "Demo Flow",
+      save: true,
+    });
+    expect(compiled.isError).toBe(false);
+    expect(JSON.parse(compiled.text).saved).toBe(true);
+
+    // Run via MCP returns 15m TTL ArtifactRef (zero raw base64)
+    const runRes = await callMcp(hub, baseUrl, sessL1.id, "nous_mobile_flow", {
+      action: "run",
+      slug: "demo-flow",
+      deviceId: "emulator-5554",
+      inputs: { query: "hello" },
+      finalObserve: "screenshot",
+    });
+    expect(runRes.isError).toBe(false);
+    expect(runRes.text).not.toContain(PNG_1X1_BASE64);
+    expect(JSON.parse(runRes.text).finalScreenshot.artifactId).toBeTruthy();
+
+    // L2 approval redacts `inputs`
+    flowMode = "require_l2";
+    hub.mobileCuaPreflightCache.clear();
+    const secretVal = "TopSecretFlowVal#88";
+    const pendingRun = callMcp(hub, baseUrl, sessL1.id, "nous_mobile_flow", {
+      action: "run",
+      slug: "demo-flow",
+      deviceId: "emulator-5554",
+      inputs: { query: secretVal },
+    });
+    await new Promise((r) => setTimeout(r, 80));
+    const approvals = hub.orchestrator.listPendingApprovals(10);
+    expect(approvals).toHaveLength(1);
+    expect(approvals[0]!.summary).not.toContain(secretVal);
+    expect(JSON.stringify(approvals[0]!.rawInput)).not.toContain(secretVal);
+    hub.orchestrator.resolveApproval({
+      approvalId: approvals[0]!.approvalId,
+      sessionId: sessL1.id,
+      decision: "allow_once",
+      resolvedBy: "owner",
+    });
+    const approvedRun = await pendingRun;
+    expect(approvedRun.isError).toBe(false);
+
+    // REST CRUD + CORS + 409 optimistic version conflict
+    flowMode = "allow_l1";
+    for (const origin of ["nous-app://localhost", "http://tauri.localhost"]) {
+      const listRes = await fetch(`${baseUrl}/api/v1/mobile/flows`, {
+        headers: { authorization: `Bearer ${hub.apiToken}`, origin },
+      });
+      expect(listRes.status).toBe(200);
+      expect(listRes.headers.get("access-control-allow-origin")).toBe(origin);
+    }
+
+    const conflictHeal = await fetch(
+      `${baseUrl}/api/v1/nodes/node-mob-flow/mobile/flows/demo-flow/heal`,
+      {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${hub.apiToken}`,
+        },
+        body: JSON.stringify({
+          stepId: "step_1_tap",
+          locators: [{ strategy: "resource_id", resourceId: "com.example.demo:id/btn_go_v2" }],
+          expectedVersion: 99,
+        }),
+      },
+    );
+    expect(conflictHeal.status).toBe(409);
+    expect(((await conflictHeal.json()) as { error: string }).error).toBe(
+      "MOBILE_FLOW_VERSION_CONFLICT",
+    );
   });
 });

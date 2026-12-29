@@ -13,6 +13,8 @@ import {
 import {
   ApprovalRequestSchema,
   BrowserStreamEventRpcSchema,
+  MobileCuaStreamClosedEventSchema,
+  MobileCuaStreamFrameEventSchema,
   NodeCapabilitiesUpdateParamsSchema,
   NodeHeartbeatParamsSchema,
   NodeRegisterParamsSchema,
@@ -26,6 +28,8 @@ import {
   type BrowserStreamFrame,
   type BrowserTabLease,
   type CanonicalTurnEvent,
+  type MobileCuaStreamClosedEvent,
+  type MobileCuaStreamFrameEvent,
   type NodeCapabilities,
   type SessionEventPush,
   type SessionNativeMetaPush,
@@ -117,7 +121,12 @@ export type MobileCuaRpcMethod =
   | "mobile.snapshot"
   | "mobile.screenshot"
   | "mobile.action"
-  | "mobile.script";
+  | "mobile.script"
+  | "mobile.flow_run"
+  | "mobile.flow_compile"
+  | "mobile.stream_start"
+  | "mobile.stream_ack"
+  | "mobile.stream_stop";
 
 export interface EphemeralRunResolver {
   resolve: (text: string) => void;
@@ -212,6 +221,9 @@ export interface NodeWsBridgeCallbacks {
     params: { profileId: string; viewerId?: string; reason?: string },
   ) => void;
   closeBrowserViewersForNode: (nodeId: string, reason: string) => void;
+  onMobileStreamFrame?: (nodeId: string, frame: MobileCuaStreamFrameEvent) => void;
+  onMobileStreamClosed?: (nodeId: string, event: MobileCuaStreamClosedEvent) => void;
+  closeMobileViewersForNode?: (nodeId: string, reason: string) => void;
   onPtyOutput: (nodeId: string, name: string, data: string) => void;
   onPtyExit: (nodeId: string, name: string, exitCode: number | null) => void;
   wakeAffectedBatchParents: (affected: AffectedBatchParent[] | undefined) => void;
@@ -931,6 +943,20 @@ export class NodeWsBridge implements NodeTransportBridge {
           }
           break;
         }
+        case "mobile.stream_frame": {
+          const parsed = MobileCuaStreamFrameEventSchema.safeParse(frame.params);
+          if (parsed.success) {
+            this.opts.callbacks.onMobileStreamFrame?.(authedNodeId, parsed.data);
+          }
+          break;
+        }
+        case "mobile.stream_closed": {
+          const parsed = MobileCuaStreamClosedEventSchema.safeParse(frame.params);
+          if (parsed.success) {
+            this.opts.callbacks.onMobileStreamClosed?.(authedNodeId, parsed.data);
+          }
+          break;
+        }
         case "pty.output": {
           const p = frame.params as { name?: string; data?: string } | undefined;
           if (p?.name && typeof p.data === "string") {
@@ -1001,6 +1027,7 @@ export class NodeWsBridge implements NodeTransportBridge {
         this.opts.callbacks.broadcastNodeStatus(authedNodeId, "offline");
         this.rejectPendingRpcsForNode(authedNodeId, `Node ${authedNodeId} disconnected`);
         this.opts.callbacks.closeBrowserViewersForNode(authedNodeId, "node_disconnected");
+        this.opts.callbacks.closeMobileViewersForNode?.(authedNodeId, "node_disconnected");
         this.opts.callbacks.onNodeDisconnected?.(authedNodeId, "node_disconnected");
       }
     });
@@ -1027,6 +1054,7 @@ export class NodeWsBridge implements NodeTransportBridge {
     this.opts.callbacks.broadcastNodeStatus(nodeId, "offline");
     this.rejectPendingRpcsForNode(nodeId, reason);
     this.opts.callbacks.closeBrowserViewersForNode(nodeId, "node_disconnected");
+    this.opts.callbacks.closeMobileViewersForNode?.(nodeId, "node_disconnected");
     this.opts.callbacks.onNodeDisconnected?.(nodeId, reason);
     try {
       conn.ws.terminate();

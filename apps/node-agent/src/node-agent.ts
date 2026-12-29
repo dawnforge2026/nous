@@ -103,10 +103,15 @@ import {
   MobileCuaActionParamsSchema,
   MobileCuaCapabilitiesParamsSchema,
   MobileCuaDevicesParamsSchema,
+  MobileCuaFlowCompileParamsSchema,
+  MobileCuaFlowRunParamsSchema,
   MobileCuaPreflightParamsSchema,
   MobileCuaScreenshotParamsSchema,
   MobileCuaScriptParamsSchema,
   MobileCuaSnapshotParamsSchema,
+  MobileCuaStreamAckParamsSchema,
+  MobileCuaStreamStartParamsSchema,
+  MobileCuaStreamStopParamsSchema,
   NodeCliUpdateParamsSchema,
   NodeCliVersionsParamsSchema,
   NodeDoctorParamsSchema,
@@ -1270,6 +1275,7 @@ export class NodeAgent {
       this.herdrStatusWatcher?.stop();
       this.detachAllPtyStreams();
       this.detachAllBrowserStreams();
+      this.mobileCua.stopAllStreams("node_disconnected");
       if (code === 4003) {
         // Fatal auth/enrollment rejection: cannot recover pending approvals on this link
         this.rejectPendingApprovals();
@@ -3835,6 +3841,97 @@ export class NodeAgent {
               signal: this.shutdownAbort.signal,
             });
             replyOk(result);
+          } catch (err) {
+            const formatted = formatMobileCuaRpcError(err);
+            replyErr(formatted.message, formatted.code, formatted.data);
+          }
+          return;
+        }
+
+        case "mobile.flow_compile": {
+          try {
+            const parsed = MobileCuaFlowCompileParamsSchema.parse(params);
+            const result = await this.mobileCua.compileFlow(parsed, {
+              signal: this.shutdownAbort.signal,
+            });
+            replyOk(result);
+          } catch (err) {
+            const formatted = formatMobileCuaRpcError(err);
+            replyErr(formatted.message, formatted.code, formatted.data);
+          }
+          return;
+        }
+
+        case "mobile.flow_run": {
+          try {
+            const parsed = MobileCuaFlowRunParamsSchema.parse(params);
+            const result = await this.mobileCua.runFlow(parsed, {
+              signal: this.shutdownAbort.signal,
+            });
+            replyOk(result);
+          } catch (err) {
+            const formatted = formatMobileCuaRpcError(err);
+            replyErr(formatted.message, formatted.code, formatted.data);
+          }
+          return;
+        }
+
+        case "mobile.stream_start": {
+          try {
+            const parsed = MobileCuaStreamStartParamsSchema.parse(params);
+            const result = await this.mobileCua.startStream(
+              parsed,
+              {
+                onFrame: (frame) => {
+                  if (this.stopped || this.ws !== ws || ws.readyState !== WebSocket.OPEN) return;
+                  this.sendJson({
+                    jsonrpc: "2.0",
+                    priority: "stream",
+                    method: "mobile.stream_frame",
+                    params: frame,
+                  });
+                },
+                onClosed: (evt) => {
+                  if (this.stopped || this.ws !== ws || ws.readyState !== WebSocket.OPEN) return;
+                  this.sendJson({
+                    jsonrpc: "2.0",
+                    priority: "control",
+                    method: "mobile.stream_closed",
+                    params: evt,
+                  });
+                },
+              },
+              { signal: this.shutdownAbort.signal },
+            );
+            replyOk(result);
+          } catch (err) {
+            const formatted = formatMobileCuaRpcError(err);
+            replyErr(formatted.message, formatted.code, formatted.data);
+          }
+          return;
+        }
+
+        case "mobile.stream_ack": {
+          try {
+            const parsed = MobileCuaStreamAckParamsSchema.parse(params);
+            const accepted = this.mobileCua.ackStream(parsed.streamId, parsed.seq);
+            if (id !== undefined) {
+              replyOk({ ok: accepted });
+            }
+          } catch (err) {
+            if (id !== undefined) {
+              const formatted = formatMobileCuaRpcError(err);
+              replyErr(formatted.message, formatted.code, formatted.data);
+            }
+          }
+          return;
+        }
+
+        case "mobile.stream_stop": {
+          try {
+            const parsed = MobileCuaStreamStopParamsSchema.parse(params);
+            const stopped = this.mobileCua.stopStream(parsed.streamId, "stopped");
+            replyOk({ ok: stopped });
           } catch (err) {
             const formatted = formatMobileCuaRpcError(err);
             replyErr(formatted.message, formatted.code, formatted.data);

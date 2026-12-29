@@ -11,14 +11,26 @@ import {
   isLoopbackMobileHost,
   isToolCallMutating,
   MCP_TOOL_GROUPS,
+  MOBILE_CUA_EPHEMERAL_REF_REGEX,
+  MOBILE_CUA_FLOW_SLUG_REGEX,
   MOBILE_CUA_JSONRPC_ERROR_CODES,
   MOBILE_CUA_PASSWORD_REDACTED,
   MobileCuaActionParamsSchema,
   MobileCuaCapabilitiesSchema,
   MobileCuaErrorCodeSchema,
+  MobileCuaFlowAssertionSchema,
+  MobileCuaFlowLocatorSchema,
+  MobileCuaFlowSchema,
+  MobileCuaFlowStepOpSchema,
   MobileCuaPointSchema,
   MobileCuaPolicySchema,
   MobileCuaScriptParamsSchema,
+  MobileCuaStreamAckParamsSchema,
+  MobileCuaStreamClientControlSchema,
+  MobileCuaStreamClosedEventSchema,
+  MobileCuaStreamFrameEventSchema,
+  MobileCuaStreamStartParamsSchema,
+  MobileCuaStreamStopParamsSchema,
   NousProfileConfigSchema,
   RpcMethodSchemas,
 } from "./index.js";
@@ -219,5 +231,184 @@ describe("Mobile CUA PR-1 Protocol Contracts", () => {
     const okReport = assertProfilesPhysicallyIsolated([overlappingWork, disjointHome]);
     expect(okReport.isolated).toBe(true);
     expect(okReport.violations).toEqual([]);
+  });
+
+  it("validates PR-2 MobileCuaFlow locators (rejecting @mN refs), allowlisted ops, stream schemas, RPCs, category & failover safety", () => {
+    expect(MOBILE_CUA_FLOW_SLUG_REGEX.test("checkout-flow_1")).toBe(true);
+    expect(MOBILE_CUA_FLOW_SLUG_REGEX.test("../escape")).toBe(false);
+    expect(MOBILE_CUA_EPHEMERAL_REF_REGEX.test("@m12")).toBe(true);
+
+    // Valid 7 locator strategies
+    expect(
+      MobileCuaFlowLocatorSchema.safeParse({
+        strategy: "resource_id",
+        resourceId: "com.example:id/btn_ok",
+      }).success,
+    ).toBe(true);
+    expect(
+      MobileCuaFlowLocatorSchema.safeParse({
+        strategy: "accessibility_id",
+        accessibilityId: "btn_submit",
+      }).success,
+    ).toBe(true);
+    expect(
+      MobileCuaFlowLocatorSchema.safeParse({
+        strategy: "role_text",
+        role: "button",
+        text: "Submit",
+      }).success,
+    ).toBe(true);
+    expect(
+      MobileCuaFlowLocatorSchema.safeParse({
+        strategy: "role_text_contains",
+        role: "button",
+        textContains: "Sub",
+      }).success,
+    ).toBe(true);
+    expect(
+      MobileCuaFlowLocatorSchema.safeParse({
+        strategy: "role_desc",
+        role: "button",
+        contentDescContains: "Confirm",
+      }).success,
+    ).toBe(true);
+    expect(
+      MobileCuaFlowLocatorSchema.safeParse({
+        strategy: "path_roles",
+        rolePath: ["container", "button"],
+      }).success,
+    ).toBe(true);
+    expect(
+      MobileCuaFlowLocatorSchema.safeParse({
+        strategy: "screen_norm_point",
+        pointNorm: { x: 0.5, y: 0.25 },
+      }).success,
+    ).toBe(true);
+
+    // Strict ephemeral @mN rejection across every field
+    expect(
+      MobileCuaFlowLocatorSchema.safeParse({ strategy: "resource_id", resourceId: "@m1" }).success,
+    ).toBe(false);
+    expect(
+      MobileCuaFlowLocatorSchema.safeParse({
+        strategy: "accessibility_id",
+        accessibilityId: "@m2",
+      }).success,
+    ).toBe(false);
+    expect(
+      MobileCuaFlowLocatorSchema.safeParse({ strategy: "role_text", role: "@m3", text: "OK" })
+        .success,
+    ).toBe(false);
+    expect(
+      MobileCuaFlowLocatorSchema.safeParse({ strategy: "role_text", role: "button", text: "@m4" })
+        .success,
+    ).toBe(false);
+    expect(
+      MobileCuaFlowLocatorSchema.safeParse({
+        strategy: "role_text_contains",
+        role: "button",
+        textContains: "@m5",
+      }).success,
+    ).toBe(false);
+    expect(
+      MobileCuaFlowLocatorSchema.safeParse({
+        strategy: "role_desc",
+        role: "button",
+        contentDescContains: "@m6",
+      }).success,
+    ).toBe(false);
+    expect(
+      MobileCuaFlowLocatorSchema.safeParse({
+        strategy: "path_roles",
+        rolePath: ["container", "@m7"],
+      }).success,
+    ).toBe(false);
+
+    // Strategy required-field enforcement & pointNorm restriction
+    expect(MobileCuaFlowLocatorSchema.safeParse({ strategy: "resource_id" }).success).toBe(false);
+    expect(
+      MobileCuaFlowLocatorSchema.safeParse({
+        strategy: "resource_id",
+        resourceId: "com.example:id/a",
+        pointNorm: { x: 0.5, y: 0.5 },
+      }).success,
+    ).toBe(false);
+
+    // Allowlisted step ops strictly exclude launch_app, stop_app, open_url, script
+    expect(MobileCuaFlowStepOpSchema.safeParse("tap").success).toBe(true);
+    expect(MobileCuaFlowStepOpSchema.safeParse("read_value").success).toBe(true);
+    for (const forbidden of ["launch_app", "stop_app", "open_url", "script"]) {
+      expect(MobileCuaFlowStepOpSchema.safeParse(forbidden).success).toBe(false);
+    }
+
+    // Valid assertion & flow
+    expect(
+      MobileCuaFlowAssertionSchema.safeParse({
+        kind: "foreground_app_equals",
+        expected: "com.example.app",
+      }).success,
+    ).toBe(true);
+    const validFlow = MobileCuaFlowSchema.parse({
+      slug: "sample-flow",
+      title: "Sample",
+      steps: [
+        {
+          id: "s1",
+          op: "tap",
+          locators: [{ strategy: "resource_id", resourceId: "com.example:id/btn" }],
+        },
+      ],
+    });
+    expect(validFlow.version).toBe(1);
+    expect(validFlow.platform).toBe("any");
+
+    // Stream schemas
+    expect(
+      MobileCuaStreamStartParamsSchema.parse({ streamId: "s1", deviceId: "emulator-5554" }),
+    ).toMatchObject({ maxFps: 5, quality: 70, maxWidth: 720, format: "jpeg" });
+    expect(MobileCuaStreamAckParamsSchema.safeParse({ streamId: "s1", seq: 0 }).success).toBe(
+      false,
+    );
+    expect(MobileCuaStreamAckParamsSchema.parse({ streamId: "s1", seq: 1 })).toEqual({
+      streamId: "s1",
+      seq: 1,
+    });
+    expect(MobileCuaStreamStopParamsSchema.parse({ streamId: "s1" })).toEqual({ streamId: "s1" });
+    expect(
+      MobileCuaStreamFrameEventSchema.parse({
+        streamId: "s1",
+        deviceId: "emulator-5554",
+        seq: 1,
+        mimeType: "image/jpeg",
+        dataBase64: "AAAA",
+        width: 720,
+        height: 1280,
+        timestampMs: 1000,
+      }).seq,
+    ).toBe(1);
+    expect(
+      MobileCuaStreamClosedEventSchema.parse({
+        streamId: "s1",
+        deviceId: "emulator-5554",
+        reason: "app_denylisted",
+      }).reason,
+    ).toBe("app_denylisted");
+    expect(MobileCuaStreamClientControlSchema.parse({ type: "ack", seq: 2 }).seq).toBe(2);
+
+    // All 5 new RPCs registered, classified as "mobile", and excluded from read-only failover
+    const newRpcs = [
+      "mobile.flow_run",
+      "mobile.flow_compile",
+      "mobile.stream_start",
+      "mobile.stream_ack",
+      "mobile.stream_stop",
+    ] as const;
+    for (const method of newRpcs) {
+      expect(RpcMethodSchemas[method]).toBeDefined();
+      expect(classifyToolCategory(method)).toBe("mobile");
+      expect(isToolCallMutating({ name: method })).toBe(true);
+    }
+    expect(classifyToolCategory("nous_mobile_flow")).toBe("mobile");
+    expect(isToolCallMutating({ name: "nous_mobile_flow" })).toBe(true);
   });
 });

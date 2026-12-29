@@ -740,7 +740,7 @@ export function classifyToolCategory(toolName: string, rawInput?: unknown): Tool
   // 3b. Mobile CUA tools (Android / iOS automation; check before generic MCP)
   if (
     /(?:^|[:/__])(?:nous_mobile_[a-z0-9_]+|mobile_cua_[a-z0-9_]+)$/i.test(singleLine) ||
-    /^mobile\.(?:capabilities|devices|preflight|snapshot|screenshot|action|script)$/i.test(
+    /^mobile\.(?:capabilities|devices|preflight|snapshot|screenshot|action|script|flow_run|flow_compile|stream_start|stream_ack|stream_stop)$/i.test(
       singleLine,
     ) ||
     /^mcp__(?:[^_]|_(?!_))+__(?:.*nous_mobile_.*|.*mobile_cua.*)$/i.test(singleLine) ||
