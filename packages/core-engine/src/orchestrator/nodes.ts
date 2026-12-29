@@ -1,8 +1,11 @@
-import type {
-  ActiveRunReport,
-  NodeCapabilities,
-  Platform,
+import {
+  MAX_ERROR_PARTIAL_TEXT_CHARS,
+  type ActiveRunReport,
+  type JobStateEventPayload,
+  type NodeCapabilities,
+  type Platform,
 } from "@nous/protocol";
+import { redactContinuitySecrets } from "../continuity.js";
 import type { DurableEventBroadcast } from "../event-bus.js";
 import type { OrchestratorContext } from "./context.js";
 import {
@@ -11,6 +14,7 @@ import {
   type BotRecord,
   type NodeRecord,
   type NodeTelemetryUpdate,
+  type ReconcileNodeRunsOptions,
   type ReconcileSummary,
   type RetiredRunSummary,
   type SessionRecord,
@@ -464,7 +468,11 @@ export class NodeService {
    * - Active runs reported by the node whose Hub job/session is already cancelled, closed, unknown,
    *   or behind `session.generation` are returned in `staleRunsToCancel` so Hub can cancel them.
    */
-  public reconcileNodeRuns(nodeId: string, activeRuns: ActiveRunReport[]): ReconcileSummary {
+  public reconcileNodeRuns(
+    nodeId: string,
+    activeRuns: ActiveRunReport[],
+    options?: ReconcileNodeRunsOptions,
+  ): ReconcileSummary {
     const activeMap = new Map(activeRuns.map((r) => [r.runId, r]));
     const reattachedRunIds: string[] = [];
     const retiredRunIds: string[] = [];
@@ -562,13 +570,46 @@ export class NodeService {
 
           const refreshedSess = this.deps.getSession(job.session_id);
           if (refreshedSess) {
+            let safePartial: string | undefined;
+            if (options?.getPartialText) {
+              let rawPartial: string | null | undefined;
+              try {
+                rawPartial = options.getPartialText({
+                  sessionId: job.session_id,
+                  runId: job.run_id,
+                  generation: job.generation,
+                });
+              } catch {
+                rawPartial = undefined;
+              }
+              if (typeof rawPartial === "string") {
+                let redacted = redactContinuitySecrets(rawPartial);
+                if (this.ctx.options.redactSecrets) {
+                  redacted = this.ctx.options.redactSecrets(redacted);
+                }
+                if (redacted.trim().length > 0) {
+                  if (redacted.length > MAX_ERROR_PARTIAL_TEXT_CHARS) {
+                    const suffix = "\n\n…[truncated]";
+                    redacted = `${redacted.slice(0, MAX_ERROR_PARTIAL_TEXT_CHARS - suffix.length)}${suffix}`;
+                  }
+                  safePartial = redacted;
+                }
+              }
+            }
+            const jobStatePayload: JobStateEventPayload = {
+              runId: job.run_id,
+              state: "interrupted_unknown",
+              reason: "node_reconcile_missing",
+              message: "Node reconnected without active run; retired without blind replay",
+              ...(safePartial !== undefined ? { partialText: safePartial } : {}),
+            };
             published.push(
               this.ctx.appendEventInTx(
                 job.session_id,
                 refreshedSess.turnCount,
                 refreshedSess.generation,
                 "job_state",
-                { runId: job.run_id, state: "interrupted_unknown", reason: "node_reconcile_missing" },
+                jobStatePayload,
                 now,
               ),
             );

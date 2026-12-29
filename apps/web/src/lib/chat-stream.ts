@@ -2420,6 +2420,41 @@ export function buildConversationTimeline(
             settleTurnAsFailed(existingTurn);
           }
         }
+      } else if (state === "interrupted_unknown") {
+        const target =
+          evt.turnIndex > 0
+            ? getTurn(evt.turnIndex, evt.generation)
+            : turns.get(evt.turnIndex);
+        if (target) {
+          settleTurnAsFailed(target);
+          if (!target.assistantFinal && !target.error) {
+            const rawReason =
+              typeof p.reason === "string" && p.reason.trim().length > 0
+                ? p.reason.trim()
+                : "INTERRUPTED_UNKNOWN";
+            const rawMessage =
+              typeof p.message === "string" && p.message.trim().length > 0
+                ? p.message.trim()
+                : "Node reconnected without active run; retired without blind replay";
+            const partialText =
+              typeof p.partialText === "string" && p.partialText.trim().length > 0
+                ? p.partialText
+                : undefined;
+            target.error = {
+              eventId: evt.eventId,
+              code: rawReason.toUpperCase(),
+              message: rawMessage,
+              ...(partialText !== undefined ? { partialText } : {}),
+            };
+          }
+        }
+        for (const existingTurn of turns.values()) {
+          const hasOpenTool = existingTurn.tools.some((s) => s.status === "running");
+          const hasOpenApproval = existingTurn.approvals.some((a) => !a.resolvedDecision);
+          if (hasOpenTool || hasOpenApproval) {
+            settleTurnAsFailed(existingTurn);
+          }
+        }
       }
       continue;
     }

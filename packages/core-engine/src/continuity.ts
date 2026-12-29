@@ -91,7 +91,7 @@ const CONTINUITY_SECRET_RULES: ContinuitySecretRule[] = [
   },
   // URL embedded credentials (https://user:pass@host or scheme://user:pass@host)
   {
-    regex: /([a-z][a-z0-9+.-]*:\/\/[^/\s:@]*:)(?!\[REDACTED)([^/@?#\s]+)(@)/gi,
+    regex: /\b([a-z][a-z0-9+.-]{0,31}:\/\/[^/\s:@]*:)(?!\[REDACTED)([^/@?#\s]+)(@)/gi,
     replacement: "$1[REDACTED_SECRET]$3",
   },
   // Nous API tokens

@@ -752,6 +752,13 @@ export class HubServer {
         onPtyOutput: (nodeId, name, data) => this.ptyProxy.deliverOutput(nodeId, name, data),
         onPtyExit: (nodeId, name, exitCode) => this.ptyProxy.deliverExit(nodeId, name, exitCode),
         wakeAffectedBatchParents: (affected) => services.delegation.wakeAffectedBatchParents(affected),
+        getLivePartialTextForReconcile: ({ sessionId, runId, generation }) => {
+          const snap = services.outboxAndEvents.getLiveTextSnapshot(sessionId);
+          if (!snap) return null;
+          if (snap.generation !== generation) return null;
+          if (snap.runId && snap.runId !== runId) return null;
+          return snap.text;
+        },
         onNodeReconciledRuns: (nodeId, retiredRuns) => {
           const retiredBySession = new Map<string, (typeof retiredRuns)[number]>();
           for (const run of retiredRuns) {

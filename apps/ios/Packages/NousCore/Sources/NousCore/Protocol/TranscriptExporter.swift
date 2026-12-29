@@ -165,10 +165,16 @@ public enum ConversationSearchMatcher {
         let needle = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !needle.isEmpty else { return [] }
         return events.compactMap { ev in
-            guard searchableKinds.contains(ev.kind),
-                  let text = ev.textContent,
-                  !text.isEmpty,
-                  text.range(of: needle, options: [.caseInsensitive, .diacriticInsensitive]) != nil else {
+            guard searchableKinds.contains(ev.kind) || ev.isInterruptedUnknownJobState else {
+                return nil
+            }
+            let matchesText = ev.textContent.map {
+                !$0.isEmpty && $0.range(of: needle, options: [.caseInsensitive, .diacriticInsensitive]) != nil
+            } ?? false
+            let matchesPartial = ev.partialText.map {
+                $0.range(of: needle, options: [.caseInsensitive, .diacriticInsensitive]) != nil
+            } ?? false
+            guard matchesText || matchesPartial else {
                 return nil
             }
             return ev.id
@@ -306,6 +312,12 @@ public enum TranscriptExporter {
             return lhs.createdAt < rhs.createdAt
         }
 
+        let finalTurnIndices = Set(
+            events
+                .filter { $0.kind == "assistant_final" && $0.payload["superseded"]?.boolValue != true }
+                .map(\.turnIndex)
+        )
+
         var toolOrder: [String] = []
         var toolMap: [String: ExportedToolCall] = [:]
 
@@ -442,13 +454,26 @@ public enum TranscriptExporter {
 
             case "error":
                 flushTools()
-                if let partial = ev.partialText {
+                if !finalTurnIndices.contains(ev.turnIndex), let partial = ev.partialText {
                     lines.append("")
                     lines.append("### Assistant (Partial Output Before Error)")
                     lines.append("")
                     lines.append(sanitizeSecrets(partial))
                 }
                 let errText = ev.textContent?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "Turn error"
+                lines.append("")
+                lines.append("> **Error**: \(sanitizeSecrets(errText))")
+
+            case "job_state" where ev.isInterruptedUnknownJobState:
+                flushTools()
+                if !finalTurnIndices.contains(ev.turnIndex), let partial = ev.partialText {
+                    lines.append("")
+                    lines.append("### Assistant (Partial Output Before Error)")
+                    lines.append("")
+                    lines.append(sanitizeSecrets(partial))
+                }
+                let errText = ev.textContent?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    ?? "Node reconnected without active run; retired without blind replay"
                 lines.append("")
                 lines.append("> **Error**: \(sanitizeSecrets(errText))")
 

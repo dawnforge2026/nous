@@ -20,8 +20,12 @@ import {
 import { classifyCockpitShortcut } from "./hooks/useCockpitShortcuts.js";
 import { parseOpenInspectorTabDetail } from "./hooks/useAppShellEvents.js";
 import { isSidechatShortcutEvent, sidechatShortcutLabel } from "./lib/platform.js";
-import type { BotSummary, NodeSummary, SessionSummary } from "./lib/api.js";
-import type { ConversationTurn, ToolExecutionStep } from "./lib/chat-stream.js";
+import type { BotSummary, DurableEventRecord, NodeSummary, SessionSummary } from "./lib/api.js";
+import {
+  buildConversationTimeline,
+  type ConversationTurn,
+  type ToolExecutionStep,
+} from "./lib/chat-stream.js";
 
 const mockNode: NodeSummary = {
   id: "node_1",
@@ -542,5 +546,91 @@ describe("Web UI Side Chat (helpers, shortcuts, SSR contract & L0 ceiling)", () 
     expect(plainErrHtml).not.toContain('data-testid="sidechat-error-partial-text"');
     expect(plainErrHtml).toContain('data-testid="sidechat-error-box"');
     expect(plainErrHtml).toContain("Network dropped");
+
+    // End-to-end timeline build -> SidechatTurnItem for job_state(interrupted_unknown) WITH & WITHOUT partialText
+    const t0 = 1_700_000_050_000;
+    const interruptedEvents: DurableEventRecord[] = [
+      {
+        seq: 1,
+        eventId: "u_sc_int_1",
+        sessionId: "side_int_1",
+        turnIndex: 1,
+        generation: 1,
+        kind: "user_msg",
+        payload: { text: "解释这段代码" },
+        createdAt: t0,
+      },
+      {
+        seq: 2,
+        eventId: "tc_sc_int_1",
+        sessionId: "side_int_1",
+        turnIndex: 1,
+        generation: 1,
+        kind: "tool_call",
+        payload: { callId: "sc_call_1", name: "read_file", input: { path: "nodes.ts" } },
+        createdAt: t0 + 500,
+      },
+      {
+        seq: 3,
+        eventId: "js_sc_int_1",
+        sessionId: "side_int_1",
+        turnIndex: 1,
+        generation: 2,
+        kind: "job_state",
+        payload: {
+          runId: "run_sc_int_1",
+          state: "interrupted_unknown",
+          reason: "node_reconcile_missing",
+          message: "Node reconnected without active run; retired without blind replay",
+          partialText: "已读取 `nodes.ts`，正在总结对账流程。",
+        },
+        createdAt: t0 + 1_500,
+      },
+    ];
+    const interruptedTurns = buildConversationTimeline(interruptedEvents, []);
+    expect(interruptedTurns).toHaveLength(1);
+    expect(interruptedTurns[0]!.tools[0]?.status).toBe("error");
+    const scIntHtml = renderToStaticMarkup(
+      createElement(SidechatTurnItem, {
+        theme: "light",
+        turn: interruptedTurns[0]!,
+      }),
+    );
+    const scIntPartialPos = scIntHtml.indexOf('data-testid="sidechat-error-partial-text"');
+    const scIntErrPos = scIntHtml.indexOf('data-testid="sidechat-error-box"');
+    expect(scIntPartialPos).toBeGreaterThan(-1);
+    expect(scIntErrPos).toBeGreaterThan(scIntPartialPos);
+    expect(scIntHtml).toContain("正在总结对账流程");
+    expect(scIntHtml).toContain("Node reconnected without active run; retired without blind replay");
+
+    const legacyInterruptedEvents: DurableEventRecord[] = [
+      interruptedEvents[0]!,
+      {
+        seq: 2,
+        eventId: "js_sc_legacy_1",
+        sessionId: "side_int_1",
+        turnIndex: 1,
+        generation: 2,
+        kind: "job_state",
+        payload: {
+          runId: "run_sc_legacy_1",
+          state: "interrupted_unknown",
+          reason: "node_reconcile_missing",
+        },
+        createdAt: t0 + 1_500,
+      },
+    ];
+    const legacyScTurn = buildConversationTimeline(legacyInterruptedEvents, [])[0]!;
+    const legacyScHtml = renderToStaticMarkup(
+      createElement(SidechatTurnItem, {
+        theme: "light",
+        turn: legacyScTurn,
+      }),
+    );
+    expect(legacyScHtml).not.toContain('data-testid="sidechat-error-partial-text"');
+    expect(legacyScHtml).toContain('data-testid="sidechat-error-box"');
+    expect(legacyScHtml).toContain(
+      "Node reconnected without active run; retired without blind replay",
+    );
   });
 });

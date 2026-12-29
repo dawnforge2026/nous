@@ -891,4 +891,201 @@ describe("UI v2 Wave 3.8 — Stream Hydration, Independent Retention, Phase Pari
     expect(legacyHtml).toContain('data-testid="turn-error-banner"');
     expect(legacyHtml).toContain("Process exited unexpectedly");
   });
+
+  // =========================================================================
+  // 8. job_state(interrupted_unknown) partialText rescue & legacy fallback
+  // =========================================================================
+
+  it("handles job_state(interrupted_unknown) with & without partialText, settles tools/approvals, and avoids duplication when assistant_final exists", () => {
+    const t0 = 1_700_000_030_000;
+
+    // 8a. Live WS hydration accepts job_state(interrupted_unknown) and ignores non-terminal job_state
+    const rawWsInterrupted = {
+      seq: 5,
+      eventId: "js_int_1",
+      sessionId: "sess_w38_001",
+      turnIndex: 1,
+      generation: 2,
+      kind: "job_state",
+      payload: {
+        runId: "run_int_1",
+        state: "interrupted_unknown",
+        reason: "node_reconcile_missing",
+        message: "Node reconnected without active run; retired without blind replay",
+        partialText: "## Reconnect Rescue\n\nAlready streamed before node restart.",
+      },
+      createdAt: t0 + 4_000,
+    };
+    const hydrated = extractHydratableDurableEvent(rawWsInterrupted);
+    expect(hydrated).not.toBeNull();
+    expect(hydrated?.kind).toBe("job_state");
+    expect(hydrated?.payload.partialText).toBe(rawWsInterrupted.payload.partialText);
+
+    expect(
+      extractHydratableDurableEvent({
+        seq: 6,
+        eventId: "js_running_6",
+        sessionId: "sess_w38_001",
+        turnIndex: 1,
+        generation: 2,
+        kind: "job_state",
+        payload: { runId: "run_int_1", state: "running" },
+      }),
+    ).toBeNull();
+
+    // 8b. job_state(interrupted_unknown) WITH partialText + open running tool & pending approval
+    const eventsWithPartial: DurableEventRecord[] = [
+      {
+        seq: 1,
+        eventId: "u_int_1",
+        sessionId: "sess_w38_001",
+        turnIndex: 1,
+        generation: 1,
+        kind: "user_msg",
+        payload: { text: "Check cluster health" },
+        createdAt: t0,
+      },
+      {
+        seq: 2,
+        eventId: "tc_int_1",
+        sessionId: "sess_w38_001",
+        turnIndex: 1,
+        generation: 1,
+        kind: "tool_call",
+        payload: { callId: "call_open_1", name: "run_command", input: { command: "kubectl get pods" } },
+        createdAt: t0 + 1_000,
+      },
+      {
+        seq: 3,
+        eventId: "ap_int_1",
+        sessionId: "sess_w38_001",
+        turnIndex: 1,
+        generation: 1,
+        kind: "approval_req",
+        payload: {
+          approvalId: "appr_open_1",
+          toolName: "run_command",
+          summary: "Restart pod",
+          level: "L2",
+        },
+        createdAt: t0 + 2_000,
+      },
+      hydrated!,
+    ];
+
+    const turns = buildConversationTimeline(eventsWithPartial, []);
+    expect(turns).toHaveLength(1);
+    const interruptedTurn = turns[0]!;
+    expect(interruptedTurn.error).toEqual({
+      eventId: "js_int_1",
+      code: "NODE_RECONCILE_MISSING",
+      message: "Node reconnected without active run; retired without blind replay",
+      partialText: "## Reconnect Rescue\n\nAlready streamed before node restart.",
+    });
+    expect(interruptedTurn.tools[0]?.status).toBe("error");
+    expect(interruptedTurn.approvals[0]?.resolvedDecision).toBe("cancelled");
+    expect(interruptedTurn.approvals[0]?.cancelled).toBe(true);
+
+    // Retained live buffer clears cleanly once turn.error is hydrated
+    const retained = resolveRetainedLiveBuffers({
+      activeStreamSessionId: "sess_w38_001",
+      lastTurn: interruptedTurn,
+      hasOptimisticMsg: false,
+      liveText: "",
+      liveThinking: "",
+      retained: {
+        sessionId: "sess_w38_001",
+        turnIndex: 1,
+        text: rawWsInterrupted.payload.partialText,
+        thinking: "",
+      },
+    });
+    expect(retained.effectiveLiveText).toBe("");
+    expect(retained.shouldClearRetained).toBe(true);
+
+    // TurnBlock renders partial prose card ABOVE interruption error banner
+    const htmlWithPartial = renderToStaticMarkup(
+      createElement(ConversationTurnBlock, {
+        ...makeTurnBlockBaseProps(makeSession({ status: "interrupted_unknown" })),
+        turn: interruptedTurn,
+        turnEvents: eventsWithPartial,
+      }),
+    );
+    const partialIdx = htmlWithPartial.indexOf('data-testid="turn-error-partial-text"');
+    const bannerIdx = htmlWithPartial.indexOf('data-testid="turn-error-banner"');
+    expect(partialIdx).toBeGreaterThan(-1);
+    expect(bannerIdx).toBeGreaterThan(partialIdx);
+    expect(htmlWithPartial).toContain("Already streamed before node restart.");
+    expect(htmlWithPartial).toContain("NODE_RECONCILE_MISSING");
+    expect(htmlWithPartial).toContain(
+      "Node reconnected without active run; retired without blind replay",
+    );
+
+    // 8c. Historical job_state(interrupted_unknown) WITHOUT partialText or message -> clear banner, not blank
+    const legacyEvents: DurableEventRecord[] = [
+      eventsWithPartial[0]!,
+      eventsWithPartial[1]!,
+      {
+        seq: 3,
+        eventId: "js_legacy_1",
+        sessionId: "sess_w38_001",
+        turnIndex: 1,
+        generation: 2,
+        kind: "job_state",
+        payload: {
+          runId: "run_legacy_1",
+          state: "interrupted_unknown",
+          reason: "node_reconcile_missing",
+        },
+        createdAt: t0 + 3_000,
+      },
+    ];
+    const legacyTurn = buildConversationTimeline(legacyEvents, [])[0]!;
+    expect(legacyTurn.tools[0]?.status).toBe("error");
+    expect(legacyTurn.error?.partialText).toBeUndefined();
+    expect(legacyTurn.error?.code).toBe("NODE_RECONCILE_MISSING");
+    expect(legacyTurn.error?.message).toBe(
+      "Node reconnected without active run; retired without blind replay",
+    );
+    const legacyHtml = renderToStaticMarkup(
+      createElement(ConversationTurnBlock, {
+        ...makeTurnBlockBaseProps(makeSession({ status: "interrupted_unknown" })),
+        turn: legacyTurn,
+        turnEvents: legacyEvents,
+      }),
+    );
+    expect(legacyHtml).not.toContain('data-testid="turn-error-partial-text"');
+    expect(legacyHtml).toContain('data-testid="turn-error-banner"');
+    expect(legacyHtml).toContain(
+      "Node reconnected without active run; retired without blind replay",
+    );
+
+    // 8d. When assistant_final already exists on the turn, do NOT duplicate partialText or set error
+    const finalizedEvents: DurableEventRecord[] = [
+      eventsWithPartial[0]!,
+      {
+        seq: 2,
+        eventId: "af_int_1",
+        sessionId: "sess_w38_001",
+        turnIndex: 1,
+        generation: 1,
+        kind: "assistant_final",
+        payload: { finalText: "Final completed answer." },
+        createdAt: t0 + 2_500,
+      },
+      hydrated!,
+    ];
+    const finalizedTurn = buildConversationTimeline(finalizedEvents, [])[0]!;
+    expect(finalizedTurn.assistantFinal?.finalText).toBe("Final completed answer.");
+    expect(finalizedTurn.error).toBeUndefined();
+    const finalizedHtml = renderToStaticMarkup(
+      createElement(ConversationTurnBlock, {
+        ...makeTurnBlockBaseProps(makeSession()),
+        turn: finalizedTurn,
+        turnEvents: finalizedEvents,
+      }),
+    );
+    expect(finalizedHtml).not.toContain('data-testid="turn-error-partial-text"');
+    expect(finalizedHtml).toContain("Final completed answer.");
+  });
 });

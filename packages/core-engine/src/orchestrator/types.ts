@@ -479,6 +479,19 @@ export interface PendingSteerRecoveryRecord {
   dispatchedAt: number | null;
 }
 
+export interface ReconcileNodeRunsOptions {
+  /**
+   * Optional lookup for bounded in-memory live assistant prose buffered on the Hub for a
+   * `(sessionId, runId, generation)` triple being retired on node reconnect.
+   * Callers must strictly match `(sessionId, runId, generation)` so prose never bleeds across turns.
+   */
+  getPartialText?: (params: {
+    sessionId: string;
+    runId: string;
+    generation: number;
+  }) => string | null | undefined;
+}
+
 export interface ReconcileSummary {
   nodeId: string;
   reattachedRunIds: string[];

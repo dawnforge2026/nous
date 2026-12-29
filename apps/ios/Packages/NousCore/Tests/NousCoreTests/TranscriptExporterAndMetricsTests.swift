@@ -366,4 +366,123 @@ final class TranscriptExporterAndMetricsTests: XCTestCase {
         XCTAssertTrue(exported.contains("Partial report before timeout."))
         XCTAssertTrue(exported.contains("> **Error**: ACP turn inactivity timeout (300000ms)"))
     }
+
+    func testJobStateInterruptedUnknownPartialTextDecodingAndExport() {
+        let interruptedWithPartial = SessionEvent(
+            seq: 2,
+            eventId: "evt_js_int_1",
+            sessionId: "sess_reconcile",
+            turnIndex: 1,
+            generation: 2,
+            kind: "job_state",
+            payload: .object([
+                "runId": .string("run_1"),
+                "state": .string("interrupted_unknown"),
+                "reason": .string("node_reconcile_missing"),
+                "message": .string("Node reconnected without active run; retired without blind replay"),
+                "partialText": .string("Streamed diagnostics before node dropped."),
+            ]),
+            createdAt: 200
+        )
+        XCTAssertTrue(interruptedWithPartial.isInterruptedUnknownJobState)
+        XCTAssertTrue(interruptedWithPartial.isConversationalVisible)
+        XCTAssertEqual(interruptedWithPartial.partialText, "Streamed diagnostics before node dropped.")
+        XCTAssertEqual(
+            interruptedWithPartial.textContent,
+            "Node reconnected without active run; retired without blind replay"
+        )
+
+        let legacyInterrupted = SessionEvent(
+            seq: 3,
+            eventId: "evt_js_legacy_1",
+            sessionId: "sess_reconcile",
+            turnIndex: 2,
+            generation: 2,
+            kind: "job_state",
+            payload: .object([
+                "runId": .string("run_2"),
+                "state": .string("interrupted_unknown"),
+                "reason": .string("node_reconcile_missing"),
+            ]),
+            createdAt: 300
+        )
+        XCTAssertTrue(legacyInterrupted.isInterruptedUnknownJobState)
+        XCTAssertTrue(legacyInterrupted.isConversationalVisible)
+        XCTAssertNil(legacyInterrupted.partialText)
+        XCTAssertEqual(
+            legacyInterrupted.textContent,
+            "Node reconnected without active run; retired without blind replay"
+        )
+
+        let nonInterruptedJobState = SessionEvent(
+            seq: 4,
+            eventId: "evt_js_running_1",
+            sessionId: "sess_reconcile",
+            turnIndex: 3,
+            generation: 1,
+            kind: "job_state",
+            payload: .object([
+                "runId": .string("run_3"),
+                "state": .string("running"),
+            ]),
+            createdAt: 400
+        )
+        XCTAssertFalse(nonInterruptedJobState.isInterruptedUnknownJobState)
+        XCTAssertFalse(nonInterruptedJobState.isConversationalVisible)
+
+        let sess = SessionSummary(
+            id: "sess_reconcile",
+            botId: "b1",
+            nodeId: "n1",
+            title: "Reconnect Partial Export",
+            provider: "codex-acp",
+            model: "gpt-5.4",
+            effort: "medium",
+            generation: 2,
+            status: "interrupted_unknown",
+            turnCount: 2,
+            createdAt: 100,
+            updatedAt: 300
+        )
+
+        // Export with partialText + legacy without partialText
+        let exported = TranscriptExporter.renderMarkdown(
+            session: sess,
+            botName: "DevBot",
+            events: [interruptedWithPartial, legacyInterrupted, nonInterruptedJobState]
+        )
+        XCTAssertTrue(exported.contains("### Assistant (Partial Output Before Error)"))
+        XCTAssertTrue(exported.contains("Streamed diagnostics before node dropped."))
+        XCTAssertTrue(
+            exported.contains(
+                "> **Error**: Node reconnected without active run; retired without blind replay"
+            )
+        )
+
+        // Search matches both partialText and fallback message on interrupted_unknown job_state
+        let partialMatches = ConversationSearchMatcher.matchingEventIds(
+            query: "diagnostics before node",
+            in: [interruptedWithPartial, legacyInterrupted, nonInterruptedJobState]
+        )
+        XCTAssertEqual(partialMatches, ["evt_js_int_1"])
+
+        // When assistant_final already exists for the same turn, partialText is NOT duplicated
+        let finalEvt = SessionEvent(
+            seq: 1,
+            eventId: "evt_final_1",
+            sessionId: "sess_reconcile",
+            turnIndex: 1,
+            generation: 1,
+            kind: "assistant_final",
+            payload: .object(["finalText": .string("Complete final answer.")]),
+            createdAt: 150
+        )
+        let exportedWithFinal = TranscriptExporter.renderMarkdown(
+            session: sess,
+            botName: "DevBot",
+            events: [finalEvt, interruptedWithPartial]
+        )
+        XCTAssertTrue(exportedWithFinal.contains("Complete final answer."))
+        XCTAssertFalse(exportedWithFinal.contains("Streamed diagnostics before node dropped."))
+    }
 }

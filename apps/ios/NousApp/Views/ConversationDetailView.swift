@@ -718,7 +718,7 @@ struct ConversationDetailView: View {
         }
 
         for ev in events where ev.payload["superseded"]?.boolValue != true {
-            if ev.kind == "error" {
+            if ev.kind == "error" || ev.isInterruptedUnknownJobState {
                 latestErrId = ev.id
             } else if ev.kind == "subagent_spawn", let sid = ev.payload["subagentId"]?.stringValue {
                 if subagentMap[sid] == nil { subagentOrder.append(sid) }
@@ -1844,6 +1844,9 @@ struct ConversationDetailView: View {
             }
 
         case "error":
+            errorEventRow(event, isActiveFindMatch: isActiveFindMatch)
+
+        case "job_state" where event.isInterruptedUnknownJobState:
             errorEventRow(event, isActiveFindMatch: isActiveFindMatch)
 
         case "child_report":

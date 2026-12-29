@@ -152,6 +152,17 @@ export function wireUiEventBridges(ctx: HubContext): () => void {
   });
 
   const unsubDurable = ctx.eventBus.onDurable((evt) => {
+    const jobStateValue =
+      evt.kind === "job_state" &&
+      typeof evt.payload === "object" &&
+      evt.payload !== null &&
+      !Array.isArray(evt.payload)
+        ? (evt.payload as { state?: unknown }).state
+        : undefined;
+    const isTerminalJobState =
+      jobStateValue === "cancelled" ||
+      jobStateValue === "failed" ||
+      jobStateValue === "interrupted_unknown";
     if (
       evt.kind === "user_msg" ||
       evt.kind === "child_report" ||
@@ -161,11 +172,7 @@ export function wireUiEventBridges(ctx: HubContext): () => void {
       evt.kind === "session_rolled_over" ||
       evt.kind === "rollback" ||
       evt.kind === "session_deleted" ||
-      (evt.kind === "job_state" &&
-        typeof evt.payload === "object" &&
-        evt.payload !== null &&
-        !Array.isArray(evt.payload) &&
-        (evt.payload as { state?: unknown }).state === "cancelled")
+      isTerminalJobState
     ) {
       ctx.services.outboxAndEvents.clearLiveThinkingSnapshot(evt.sessionId);
       ctx.services.outboxAndEvents.clearLiveTextSnapshot(evt.sessionId);
@@ -205,11 +212,7 @@ export function wireUiEventBridges(ctx: HubContext): () => void {
       evt.kind === "plan_update" ||
       evt.kind === "error" ||
       evt.kind === "cancelled" ||
-      (evt.kind === "job_state" &&
-        typeof evt.payload === "object" &&
-        evt.payload !== null &&
-        !Array.isArray(evt.payload) &&
-        (evt.payload as { state?: unknown }).state === "cancelled");
+      isTerminalJobState;
     const wsId = isWorkstreamRefreshKind
       ? ctx.orchestrator.getSession(evt.sessionId)?.workstreamId
       : undefined;
