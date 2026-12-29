@@ -641,13 +641,21 @@ describe("@nous/web UI v2: Core Conversation, Markdown 2.0, Timelines, Plan Tray
       ),
     );
     expect(html).toContain('data-testid="composer-card"');
+    expect(html).toContain('data-testid="composer-slash-btn"');
     expect(html).toContain('data-testid="composer-model-effort-trigger"');
     expect(html).toContain("claude-sonnet-4");
     expect(html).toContain("high");
     expect(html).toContain('data-testid="composer-permission-trigger"');
     expect(html).toContain("L1 自动");
-    expect(html).toContain('data-testid="composer-context-chip"');
-    expect(html).toContain("feat/ui-v2-core");
+    // Bottom Git branch chip removed (ConversationHeaderGitPill renders live branch/dirty/PR status in header)
+    expect(html).not.toContain('data-testid="composer-context-chip"');
+    // Voice button sits in the right action group after permission trigger and before send button
+    expect(html.indexOf('data-testid="composer-permission-trigger"')).toBeLessThan(
+      html.indexOf('data-testid="composer-voice-btn"'),
+    );
+    expect(html.indexOf('data-testid="composer-voice-btn"')).toBeLessThan(
+      html.indexOf('id="send-turn-btn"'),
+    );
     expect(html).not.toContain('data-testid="send-shortcut-toggle"');
     expect(html).toContain('data-send-shortcut="mod_enter"');
     expect(html).toContain("⌘+Enter 发送，Enter 换行");

@@ -1360,6 +1360,8 @@
 }
 
 .nous-composer-model-pill {
+  justify-content: flex-start;
+  overflow: hidden;
   min-width: 0;
   max-width: 284px;
   flex-shrink: 1;
@@ -1378,6 +1380,8 @@
   font-weight: 500;
   font-size: 12px;
   line-height: 1;
+  min-width: 44px;
+  flex: 0 1 auto;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -1416,27 +1420,55 @@
   cursor: default;
 }
 
-.nous-composer-context-chip {
+.nous-composer-permission-label {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
-  max-width: 170px;
-  height: 24px;
-  padding: 0 8px;
-  border-radius: 999px;
-  border: 1px solid var(--border-hairline);
-  background: var(--bg-subtle);
-  color: var(--text-muted);
-  font-size: 11px;
-  line-height: 1;
   white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  flex-shrink: 1;
+}
+
+/* Progressive narrow-container degradation: hide effort first, then compact permission text & padding
+ * so model label stays legible with zero overlap or double-dot collapse even in narrow Split View. */
+@container composer (max-width: 640px) {
+  .nous-composer-effort-label,
+  .nous-composer-effort-sep {
+    display: none;
+  }
+
+  .nous-composer-toolbar {
+    gap: 6px;
+  }
+
+  .nous-composer-left {
+    gap: 4px;
+  }
+
+  .nous-composer-pill {
+    padding: 0 7px;
+    gap: 4px;
+  }
 }
 
 @container composer (max-width: 580px) {
-  .nous-composer-context-chip {
+  .nous-composer-permission-desc {
+    display: none;
+  }
+
+  .nous-composer-actions {
+    gap: 4px !important;
+  }
+
+  .nous-composer-stop-btn {
+    padding: 0 9px !important;
+  }
+
+  .nous-composer-split-send-main {
+    padding: 0 7px 0 9px !important;
+  }
+}
+
+@container composer (max-width: 440px) {
+  .nous-composer-provider-badge,
+  .nous-composer-provider-sep {
     display: none;
   }
 }
@@ -1459,6 +1491,61 @@
   font-size: 12px !important;
   line-height: 1 !important;
   font-weight: 550 !important;
+}
+
+.nous-composer-split-send {
+  display: inline-flex;
+  align-items: center;
+  height: 28px;
+  border-radius: 999px;
+  flex-shrink: 0;
+}
+
+.nous-composer-split-send-main {
+  height: 28px !important;
+  min-height: 28px !important;
+  border-radius: 999px 0 0 999px !important;
+  padding: 0 9px 0 11px !important;
+  font-size: 12px !important;
+  line-height: 1 !important;
+  font-weight: 550 !important;
+  white-space: nowrap;
+  gap: 5px;
+}
+
+.nous-composer-split-send-chevron {
+  height: 28px !important;
+  min-height: 28px !important;
+  width: 24px !important;
+  min-width: 24px !important;
+  padding: 0 6px 0 4px !important;
+  border-radius: 0 999px 999px 0 !important;
+  border-left: 1px solid color-mix(in srgb, var(--accent-btn-fg, #ffffff) 26%, transparent) !important;
+  margin-left: -1px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  line-height: 1 !important;
+  flex-shrink: 0;
+}
+
+.nous-composer-split-send[data-can-send="false"] .nous-composer-split-send-chevron {
+  background: var(--bg-subtle);
+  border-color: var(--border-hairline);
+  border-left-color: var(--border-hairline) !important;
+  color: var(--text-secondary);
+}
+
+.nous-composer-split-send[data-can-send="false"] .nous-composer-split-send-chevron:hover:not(:disabled),
+.nous-composer-split-send[data-can-send="false"] .nous-composer-split-send-chevron[data-state="open"] {
+  background: var(--bg-hover);
+  border-color: var(--border-strong);
+  border-left-color: var(--border-strong) !important;
+  color: var(--text-primary);
+}
+
+.nous-busy-mode-menu {
+  min-width: 216px;
 }
 
 /* =========================================================================
@@ -3255,54 +3342,8 @@
   min-width: 0;
 }
 
-.nous-busy-mode-toggle {
-  display: inline-flex;
-  align-items: center;
-  height: 28px;
-  box-sizing: border-box;
-  padding: 2px;
-  border-radius: 999px;
-  border: 1px solid var(--border-hairline);
-  background: var(--bg-subtle);
-  gap: 2px;
-  flex-shrink: 0;
-}
-
-.nous-busy-mode-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  height: 22px;
-  padding: 0 9px;
-  border: none;
-  border-radius: 999px;
-  background: transparent;
-  color: var(--text-muted);
-  font-size: 11.5px;
-  font-weight: 500;
-  line-height: 1;
-  cursor: pointer;
-  white-space: nowrap;
-  transition: background-color 140ms ease, color 140ms ease, box-shadow 140ms ease;
-}
-
-.nous-busy-mode-btn:hover {
-  color: var(--text-primary);
-}
-
-.nous-busy-mode-btn[data-active="true"] {
-  background: var(--bg-surface);
-  color: var(--text-primary);
-  box-shadow: var(--shadow-xs);
-  font-weight: 600;
-}
-
 @media (max-width: 640px) {
   .nous-queue-tray-wrap {
     padding: 0 10px 6px;
-  }
-  .nous-busy-mode-btn {
-    padding: 0 7px;
-    font-size: 11px;
   }
 }

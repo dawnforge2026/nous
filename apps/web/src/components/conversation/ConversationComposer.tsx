@@ -14,18 +14,15 @@ import * as Popover from "@radix-ui/react-popover";
 import {
   AlertTriangle,
   ArrowUp,
-  Bookmark,
   Bot,
   Check,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
-  Compass,
   EyeOff,
   FileCode2,
   Film,
   FolderKanban,
-  GitBranch,
   ImageOff,
   ListPlus,
   Loader2,
@@ -90,6 +87,7 @@ import {
   isImageAttachment,
   isVideoAttachment,
   PERMISSION_RANK,
+  SLASH_COMMANDS,
   type PendingAttachment,
 } from "./helpers.js";
 export {
@@ -357,15 +355,6 @@ function MentionKindIcon({ kind }: { kind: ComposerMentionItem["kind"] }) {
     default:
       return <FileCode2 size={12.5} style={{ flexShrink: 0, color: "var(--text-muted)" }} />;
   }
-}
-
-function formatWorktreeContextLabel(session: SessionSummary): string {
-  if (session.branchName?.trim()) return session.branchName.trim();
-  if (session.worktreePath?.trim()) {
-    const segs = session.worktreePath.replace(/\\/g, "/").split("/").filter(Boolean);
-    return segs[segs.length - 1] ?? "";
-  }
-  return "";
 }
 
 /**
@@ -651,10 +640,29 @@ export function ConversationComposer({
     [availableModes, session.currentModeId, nativeCapabilities?.currentModeId],
   );
   const isPlanMode = currentMode?.semantic === "plan";
-  const hasPlanMode = useMemo(
-    () => availableModes.some((m) => m.semantic === "plan" || m.id.toLowerCase() === "plan"),
+  const planModeDef = useMemo(
+    () => availableModes.find((m) => m.semantic === "plan" || m.id.toLowerCase() === "plan") ?? null,
     [availableModes],
   );
+  const hasPlanMode = Boolean(planModeDef);
+  const effectiveNativeCommands = useMemo<ProviderSlashCommand[]>(() => {
+    if (!hasPlanMode) return nativeCommands;
+    const hasPlanCmd = nativeCommands.some(
+      (c) =>
+        c.action !== "blocked" &&
+        (c.name.trim().replace(/^\//, "").toLowerCase() === "plan" || c.action === "mode_toggle"),
+    );
+    if (hasPlanCmd) return nativeCommands;
+    const synthesizedPlan: ProviderSlashCommand = {
+      name: "plan",
+      description: "规划模式：先输出完整方案，不直接修改文件 (Shift+Tab)",
+      tier: "workflow",
+      action: "mode_toggle",
+      semanticTags: ["plan"],
+      targetModeId: planModeDef?.id ?? "plan",
+    };
+    return [synthesizedPlan, ...nativeCommands];
+  }, [hasPlanMode, nativeCommands, planModeDef]);
   const customWorkflowModes = useMemo(
     () => getCustomWorkflowModes(availableModes),
     [availableModes],
@@ -997,6 +1005,29 @@ export function ConversationComposer({
     null,
   );
   const [templateInsertSource, setTemplateInsertSource] = useState<"slash" | "popover">("slash");
+  const slashPickerHostRef = useRef<HTMLDivElement | null>(null);
+  const slashTriggerBtnRef = useRef<HTMLButtonElement | null>(null);
+
+  useEffect(() => {
+    if (!templatePopoverOpen || typeof document === "undefined") return;
+    const onDocMouseDown = (e: MouseEvent) => {
+      const target = e.target as Node | null;
+      if (!target) return;
+      if (slashPickerHostRef.current?.contains(target)) return;
+      if (slashTriggerBtnRef.current?.contains(target)) return;
+      setTemplatePopoverOpen(false);
+      setTemplatePopoverQuery("");
+    };
+    document.addEventListener("mousedown", onDocMouseDown);
+    return () => document.removeEventListener("mousedown", onDocMouseDown);
+  }, [templatePopoverOpen]);
+
+  const popoverSlashCommands = useMemo(() => {
+    if (matchedSlashCommands.length === 0) return SLASH_COMMANDS;
+    const seen = new Set<string>(SLASH_COMMANDS.map((c) => c.cmd));
+    const extra = matchedSlashCommands.filter((c) => !seen.has(c.cmd));
+    return extra.length > 0 ? [...SLASH_COMMANDS, ...extra] : SLASH_COMMANDS;
+  }, [matchedSlashCommands]);
 
   const activeSlashQuery = useMemo(() => {
     if (isViewingOlderSegment) return null;
@@ -1014,16 +1045,17 @@ export function ConversationComposer({
     if (templatePopoverOpen) {
       return buildSlashPickerEntries({
         templates: resolvedPromptTemplates,
-        commands: matchedSlashCommands,
+        commands: popoverSlashCommands,
+        nativeCommands: effectiveNativeCommands,
         query: templatePopoverQuery,
-        includeCommands: false,
+        includeCommands: true,
       });
     }
     if (activeSlashQuery !== null) {
       return buildSlashPickerEntries({
         templates: resolvedPromptTemplates,
         commands: matchedSlashCommands,
-        nativeCommands,
+        nativeCommands: effectiveNativeCommands,
         query: activeSlashQuery,
         includeCommands: true,
       });
@@ -1034,8 +1066,9 @@ export function ConversationComposer({
     templatePopoverQuery,
     activeSlashQuery,
     resolvedPromptTemplates,
+    popoverSlashCommands,
     matchedSlashCommands,
-    nativeCommands,
+    effectiveNativeCommands,
   ]);
 
   const showUnifiedSlashPicker =
@@ -1084,7 +1117,10 @@ export function ConversationComposer({
     }
     if (entry.kind === "native" || entry.kind === "native_skill") {
       const cmd = entry.command;
-      setPromptProgrammatically("");
+      const currentDraft = textareaRef.current?.value ?? prompt;
+      if (source === "slash" || currentDraft.trimStart().startsWith("/")) {
+        setPromptProgrammatically("");
+      }
       if (cmd.action === "mode_toggle") {
         if (onTogglePlanMode) {
           void onTogglePlanMode(cmd.targetModeId);
@@ -1291,13 +1327,26 @@ export function ConversationComposer({
         rollbackEdit.stashedDraft.attachments.length > 0),
   );
   const isRollbackEdit = Boolean(rollbackEdit);
-  const contextChipLabel = formatWorktreeContextLabel(session);
-  const permissionShortLabel =
+  const canSendCurrentPrompt = Boolean(
+    prompt.trim() || resolvedActiveNativeCommand || attachments.length > 0,
+  );
+  const isSendDisabled =
+    isViewingOlderSegment ||
+    sending ||
+    (isRollbackEdit && (isRunning || rollingBackTurn !== null)) ||
+    !canSendCurrentPrompt;
+  const permissionCode =
     session.status === "awaiting_approval"
-      ? "L2 审批"
+      ? "L2"
       : permissionLevel === "L0"
-        ? "L0 只读"
-        : "L1 自动";
+        ? "L0"
+        : "L1";
+  const permissionDesc =
+    session.status === "awaiting_approval"
+      ? "审批"
+      : permissionLevel === "L0"
+        ? "只读"
+        : "自动";
   const permissionTooltip =
     permissionLevel === "L0"
       ? `L0 只读模式：仅允许读取与检索，禁止修改文件或执行命令（Bot 上限：${botPermissionBadgeShortLabel}）`
@@ -1306,37 +1355,40 @@ export function ConversationComposer({
   return (
     <div className="nous-composer-container" style={{ padding: "6px 16px 14px", flexShrink: 0 }}>
       <div className="nous-composer-inner">
-        {/* Unified 3-Section Slash Picker: Native Commands + Nous Actions + Prompt Templates (+ Search-only CLI Skills) */}
-        <PromptTemplatePicker
-          open={showUnifiedSlashPicker}
-          mode={templatePopoverOpen ? "popover" : "slash"}
-          entries={slashPickerEntries}
-          activeIdx={slashActiveIdx}
-          onChangeActiveIdx={setSlashActiveIdx}
-          providerBadge={providerShortBadge}
-          capabilitiesSource={nativeCapabilities?.source ?? null}
-          searchQuery={templatePopoverQuery}
-          onSearchQueryChange={setTemplatePopoverQuery}
-          onSelectEntry={handleSelectSlashEntry}
-          onOpenManager={() => {
-            setTemplatePopoverOpen(false);
-            setTemplatePopoverQuery("");
-            if (onOpenTemplateManager) {
-              onOpenTemplateManager();
-            } else {
-              dispatchOpenTemplateManager({ botId: session.botId });
-            }
-          }}
-          onClose={() => {
-            if (templatePopoverOpen) {
+        {/* Unified 3-Section Slash Picker: Native Commands (incl. /plan) + Nous Actions + Prompt Templates (+ Search-only CLI Skills) */}
+        <div ref={slashPickerHostRef}>
+          <PromptTemplatePicker
+            open={showUnifiedSlashPicker}
+            mode={templatePopoverOpen ? "popover" : "slash"}
+            entries={slashPickerEntries}
+            activeIdx={slashActiveIdx}
+            onChangeActiveIdx={setSlashActiveIdx}
+            providerBadge={providerShortBadge}
+            capabilitiesSource={nativeCapabilities?.source ?? null}
+            isPlanMode={isPlanMode}
+            searchQuery={templatePopoverQuery}
+            onSearchQueryChange={setTemplatePopoverQuery}
+            onSelectEntry={handleSelectSlashEntry}
+            onOpenManager={() => {
               setTemplatePopoverOpen(false);
               setTemplatePopoverQuery("");
-            } else {
-              setDismissedSlashPrompt(prompt);
-            }
-            textareaRef.current?.focus();
-          }}
-        />
+              if (onOpenTemplateManager) {
+                onOpenTemplateManager();
+              } else {
+                dispatchOpenTemplateManager({ botId: session.botId });
+              }
+            }}
+            onClose={() => {
+              if (templatePopoverOpen) {
+                setTemplatePopoverOpen(false);
+                setTemplatePopoverQuery("");
+              } else {
+                setDismissedSlashPrompt(prompt);
+              }
+              textareaRef.current?.focus();
+            }}
+          />
+        </div>
 
         {/* `@` Context Mention Keyboard-Navigable Menu */}
         {showMentionMenu && (
@@ -2213,10 +2265,10 @@ export function ConversationComposer({
           />
           </div>
 
-          {/* Decluttered 3-Group Bottom Toolbar: Left controls | Middle context chip | Right send/stop */}
+          {/* Streamlined 2-Group Bottom Toolbar: Left controls | Right voice + stop/send */}
           <div className="nous-composer-toolbar">
             <div className="nous-composer-left">
-              {/* Group 1a: Left Utility Icon Group (+, Template, Voice) */}
+              {/* Group 1a: Minimal Utility Icon Group (+, /) */}
               <input
                 ref={fileInputRef}
                 type="file"
@@ -2241,56 +2293,26 @@ export function ConversationComposer({
                 <Plus size={14} />
               </button>
 
-              {/* Group 1a-2: Prompt Templates Popover Trigger */}
+              {/* Group 1a-2: Unified `/` Slash Menu Trigger (Native Commands incl. /plan, Nous Actions, Prompt Templates, CLI Skills) */}
               <button
+                ref={slashTriggerBtnRef}
                 type="button"
-                data-testid="composer-template-button"
+                data-testid="composer-slash-btn"
                 className="nous-composer-icon-btn nous-touch-target"
                 data-active={templatePopoverOpen ? "true" : "false"}
+                aria-haspopup="listbox"
+                aria-expanded={templatePopoverOpen}
                 disabled={isViewingOlderSegment}
                 onClick={() => {
                   setTemplatePopoverOpen((v) => !v);
                   setTemplatePopoverQuery("");
                 }}
-                title="插入提示词模板（或在空输入框键入 / 唤起）"
-                aria-label="插入提示词模板"
+                title="指令、快捷动作与提示词模板（或在输入框键入 / 唤起）"
+                aria-label="打开指令与提示词菜单 (/)"
               >
-                <Bookmark size={13} />
-              </button>
-
-              {/* Group 1a-3: Push-to-Talk Voice Dictation Mic Button (Alt+V) */}
-              <button
-                type="button"
-                data-testid="composer-voice-btn"
-                data-listening={voice.isListening ? "true" : "false"}
-                data-supported={voice.isSupported ? "true" : "false"}
-                className="nous-composer-icon-btn nous-touch-target"
-                disabled={isViewingOlderSegment}
-                onClick={() => voice.toggle()}
-                title={
-                  !voice.isSupported
-                    ? "当前浏览器不支持 Web Speech 语音听写（建议使用 Chrome / Edge / Safari）"
-                    : voice.error === "permission-denied"
-                      ? "麦克风权限被拒绝，请在浏览器设置中允许麦克风访问后重试"
-                      : voice.isListening
-                        ? `停止语音听写 (${voice.lang === "zh-CN" ? "中文" : "English"} · Alt+V)`
-                        : `语音听写 (${voice.lang === "zh-CN" ? "中文" : "English"} · Alt+V)`
-                }
-                aria-label={
-                  !voice.isSupported
-                    ? "语音听写（当前浏览器不支持）"
-                    : voice.isListening
-                      ? "停止语音听写"
-                      : "开始语音听写"
-                }
-                aria-pressed={voice.isListening}
-                style={
-                  !voice.isSupported && !voice.isListening
-                    ? { color: "var(--text-faint)" }
-                    : undefined
-                }
-              >
-                {voice.isListening ? <Mic size={13.5} /> : voice.isSupported ? <Mic size={13.5} /> : <MicOff size={13} />}
+                <span className="mono" aria-hidden="true" style={{ fontSize: 13, fontWeight: 700, lineHeight: 1 }}>
+                  /
+                </span>
               </button>
 
               {/* Subtle Hairline Divider between Utility Icons & Session Control Pills */}
@@ -2329,13 +2351,13 @@ export function ConversationComposer({
                       >
                         {providerShortBadge}
                       </span>
-                      <span className="nous-composer-pill-sep" aria-hidden="true">·</span>
+                      <span className="nous-composer-pill-sep nous-composer-provider-sep" aria-hidden="true">·</span>
                       <span className="nous-composer-model-label">
                         {friendlyModelLabel}
                       </span>
                       {activeSessionEffortState.supportsEffort && (
                         <>
-                          <span className="nous-composer-pill-sep" aria-hidden="true">·</span>
+                          <span className="nous-composer-pill-sep nous-composer-effort-sep" aria-hidden="true">·</span>
                           <span className="nous-composer-effort-label">{displayedSessionEffort}</span>
                         </>
                       )}
@@ -2732,23 +2754,6 @@ export function ConversationComposer({
                 </Popover.Root>
               )}
 
-              {/* Group 1b-2: Pure Plan Workflow Toggle Pill (permission-shadowed CLI modes never shown alongside L0/L1/L2) */}
-              {hasPlanMode && (
-                <button
-                  type="button"
-                  data-testid="composer-plan-toggle"
-                  data-active={isPlanMode ? "true" : "false"}
-                  aria-pressed={isPlanMode}
-                  disabled={switchingMode || isViewingOlderSegment}
-                  className="nous-composer-pill"
-                  title="规划模式：先出方案不直接改文件 (Shift+Tab)"
-                  onClick={() => void onTogglePlanMode?.()}
-                >
-                  <Compass size={13} style={{ flexShrink: 0 }} />
-                  <span>{isPlanMode ? "Plan 已开" : "Plan"}</span>
-                </button>
-              )}
-
               {/* Optional secondary dropdown ONLY when provider advertises orthogonal custom workflow modes */}
               {customWorkflowModes.length > 0 && (
                 <DropdownMenu.Root>
@@ -2861,7 +2866,10 @@ export function ConversationComposer({
                       }
                       style={{ flexShrink: 0 }}
                     />
-                    <span>{permissionShortLabel}</span>
+                    <span className="nous-composer-permission-label">
+                      <span>{permissionCode}</span>
+                      <span className="nous-composer-permission-desc"> {permissionDesc}</span>
+                    </span>
                     <ChevronDown size={12} className="nous-composer-pill-chevron" />
                   </button>
                 </DropdownMenu.Trigger>
@@ -2899,59 +2907,47 @@ export function ConversationComposer({
                   </DropdownMenu.Content>
                 </DropdownMenu.Portal>
               </DropdownMenu.Root>
-
-              {/* Group 2: Subtle Branch / Worktree Context Chip */}
-              {contextChipLabel && (
-                <span
-                  className="nous-composer-context-chip mono"
-                  data-testid="composer-context-chip"
-                  title={session.worktreePath || session.branchName || contextChipLabel}
-                >
-                  <GitBranch size={10.5} style={{ flexShrink: 0 }} />
-                  <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>{contextChipLabel}</span>
-                </span>
-              )}
             </div>
 
-            {/* Group 3: Primary Send / Stop + Steer Actions (shortcut hint lives quietly in tooltip & placeholder) */}
+            {/* Right Action Group: Voice Dictation + Stop + Primary Send / Split Busy Action Button */}
             <div
               className="nous-composer-actions"
               style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0, whiteSpace: "nowrap" }}
             >
-              {isRunning && !isRollbackEdit && onChangeBusySendMode && (
-                <div
-                  className="nous-busy-mode-toggle"
-                  data-testid="composer-busy-mode-toggle"
-                  data-mode={effectiveBusySendMode}
-                  role="group"
-                  aria-label="运行中发送模式"
-                >
-                  <button
-                    type="button"
-                    className="nous-busy-mode-btn"
-                    data-testid="composer-busy-mode-queue"
-                    data-active={effectiveBusySendMode === "queue" ? "true" : "false"}
-                    aria-pressed={effectiveBusySendMode === "queue"}
-                    title="排队发送：不打断当前推理，本轮正常完成后自动按序发送下一条"
-                    onClick={() => onChangeBusySendMode("queue")}
-                  >
-                    <ListPlus size={12} />
-                    <span>排队发送</span>
-                  </button>
-                  <button
-                    type="button"
-                    className="nous-busy-mode-btn"
-                    data-testid="composer-busy-mode-steer"
-                    data-active={effectiveBusySendMode === "steer" ? "true" : "false"}
-                    aria-pressed={effectiveBusySendMode === "steer"}
-                    title="插话纠偏：立即注入当前运行中的轮次，调整执行方向"
-                    onClick={() => onChangeBusySendMode("steer")}
-                  >
-                    <Zap size={12} />
-                    <span>插话纠偏</span>
-                  </button>
-                </div>
-              )}
+              {/* Push-to-Talk Voice Dictation Mic Button (Alt+V) positioned directly left of Stop / Send */}
+              <button
+                type="button"
+                data-testid="composer-voice-btn"
+                data-listening={voice.isListening ? "true" : "false"}
+                data-supported={voice.isSupported ? "true" : "false"}
+                className="nous-composer-icon-btn nous-touch-target"
+                disabled={isViewingOlderSegment}
+                onClick={() => voice.toggle()}
+                title={
+                  !voice.isSupported
+                    ? "当前浏览器不支持 Web Speech 语音听写（建议使用 Chrome / Edge / Safari）"
+                    : voice.error === "permission-denied"
+                      ? "麦克风权限被拒绝，请在浏览器设置中允许麦克风访问后重试"
+                      : voice.isListening
+                        ? `停止语音听写 (${voice.lang === "zh-CN" ? "中文" : "English"} · Alt+V)`
+                        : `语音听写 (${voice.lang === "zh-CN" ? "中文" : "English"} · Alt+V)`
+                }
+                aria-label={
+                  !voice.isSupported
+                    ? "语音听写（当前浏览器不支持）"
+                    : voice.isListening
+                      ? "停止语音听写"
+                      : "开始语音听写"
+                }
+                aria-pressed={voice.isListening}
+                style={
+                  !voice.isSupported && !voice.isListening
+                    ? { color: "var(--text-faint)" }
+                    : undefined
+                }
+              >
+                {voice.isListening ? <Mic size={13.5} /> : voice.isSupported ? <Mic size={13.5} /> : <MicOff size={13} />}
+              </button>
 
               {isRunning && (
                 <button
@@ -2966,52 +2962,152 @@ export function ConversationComposer({
                 </button>
               )}
 
-              <button
-                id={isSecondaryPane ? `send-turn-btn-${session.id}` : "send-turn-btn"}
-                data-composer-session-id={session.id}
-                type="button"
-                data-send-shortcut={activeSendShortcut}
-                data-busy-mode={isRunning ? effectiveBusySendMode : "idle"}
-                className="ui-btn ui-btn-primary ui-btn-sm nous-touch-target nous-composer-send-btn"
-                disabled={
-                  isViewingOlderSegment ||
-                  sending ||
-                  (isRollbackEdit && (isRunning || rollingBackTurn !== null)) ||
-                  (!prompt.trim() && !resolvedActiveNativeCommand && attachments.length === 0)
-                }
-                onClick={() => void onSendOrSteer()}
-                title={
-                  isRollbackEdit
-                    ? `回退并重发 (${shortcutLabels.sendComboLabel})`
-                    : isRunning
-                      ? effectiveBusySendMode === "queue"
+              {isRunning && !isRollbackEdit && onChangeBusySendMode ? (
+                <div
+                  className="nous-composer-split-send"
+                  data-testid="composer-busy-send-split"
+                  data-mode={effectiveBusySendMode}
+                  data-can-send={!isSendDisabled ? "true" : "false"}
+                  role="group"
+                  aria-label="运行中发送操作"
+                >
+                  <button
+                    id={isSecondaryPane ? `send-turn-btn-${session.id}` : "send-turn-btn"}
+                    data-composer-session-id={session.id}
+                    type="button"
+                    data-send-shortcut={activeSendShortcut}
+                    data-busy-mode={effectiveBusySendMode}
+                    className="ui-btn ui-btn-primary ui-btn-sm nous-touch-target nous-composer-split-send-main"
+                    disabled={isSendDisabled}
+                    onClick={() => void onSendOrSteer()}
+                    title={
+                      effectiveBusySendMode === "queue"
                         ? `加入待发队列 (${shortcutLabels.sendComboLabel}) · 当前轮次正常完成后自动按序发送`
                         : `插话纠偏 (${shortcutLabels.sendComboLabel}) · 立即注入当前运行轮次`
-                      : `发送 (${shortcutLabels.sendComboLabel} · ${shortcutLabels.newlineComboLabel} 换行)`
-                }
-                style={{ whiteSpace: "nowrap" }}
-              >
-                {isRollbackEdit ? (
-                  <RotateCcw size={13} />
-                ) : isRunning ? (
-                  effectiveBusySendMode === "queue" ? (
-                    <ListPlus size={13.5} />
+                    }
+                    style={{ whiteSpace: "nowrap" }}
+                  >
+                    {effectiveBusySendMode === "queue" ? (
+                      <ListPlus size={13.5} />
+                    ) : (
+                      <Zap size={13} />
+                    )}
+                    <span>{effectiveBusySendMode === "queue" ? "排队发送" : "插话纠偏"}</span>
+                  </button>
+
+                  <DropdownMenu.Root>
+                    <DropdownMenu.Trigger asChild>
+                      <button
+                        type="button"
+                        data-testid="composer-busy-mode-trigger"
+                        data-mode={effectiveBusySendMode}
+                        className="ui-btn ui-btn-primary ui-btn-sm nous-touch-target nous-composer-split-send-chevron"
+                        disabled={isViewingOlderSegment}
+                        aria-haspopup="menu"
+                        aria-label={`切换运行中发送模式（当前：${effectiveBusySendMode === "queue" ? "排队发送" : "插话纠偏"}）`}
+                        title="切换发送模式：排队发送 / 插话纠偏"
+                      >
+                        <ChevronDown size={12.5} />
+                      </button>
+                    </DropdownMenu.Trigger>
+                    <DropdownMenu.Portal>
+                      <DropdownMenu.Content
+                        className="radix-menu nous-busy-mode-menu"
+                        data-testid="composer-busy-mode-menu"
+                        side="top"
+                        align="end"
+                        sideOffset={6}
+                      >
+                        <div style={{ padding: "4px 8px 2px", fontSize: 10.5, fontWeight: 600, color: "var(--text-muted)" }}>
+                          运行中发送模式
+                        </div>
+                        <DropdownMenu.Item
+                          data-testid="composer-busy-mode-queue"
+                          data-active={effectiveBusySendMode === "queue" ? "true" : "false"}
+                          className="radix-menu-item"
+                          style={{ alignItems: "flex-start", gap: 8 }}
+                          onSelect={() => onChangeBusySendMode("queue")}
+                        >
+                          <ListPlus size={13} style={{ marginTop: 2, flexShrink: 0, color: "var(--accent-primary)" }} />
+                          <span style={{ display: "flex", flexDirection: "column", gap: 1, minWidth: 0, flex: 1 }}>
+                            <span style={{ fontWeight: effectiveBusySendMode === "queue" ? 600 : 500, fontSize: 12 }}>
+                              排队发送
+                            </span>
+                            <span style={{ fontSize: 10.5, color: "var(--text-muted)", whiteSpace: "normal", lineHeight: 1.35 }}>
+                              不打断当前推理，本轮完成后自动按序发送
+                            </span>
+                          </span>
+                          {effectiveBusySendMode === "queue" && (
+                            <Check size={12} color="var(--accent-primary)" style={{ marginTop: 2, flexShrink: 0 }} />
+                          )}
+                        </DropdownMenu.Item>
+                        <DropdownMenu.Item
+                          data-testid="composer-busy-mode-steer"
+                          data-active={effectiveBusySendMode === "steer" ? "true" : "false"}
+                          className="radix-menu-item"
+                          style={{ alignItems: "flex-start", gap: 8 }}
+                          onSelect={() => onChangeBusySendMode("steer")}
+                        >
+                          <Zap size={13} style={{ marginTop: 2, flexShrink: 0, color: "var(--status-warn)" }} />
+                          <span style={{ display: "flex", flexDirection: "column", gap: 1, minWidth: 0, flex: 1 }}>
+                            <span style={{ fontWeight: effectiveBusySendMode === "steer" ? 600 : 500, fontSize: 12 }}>
+                              插话纠偏
+                            </span>
+                            <span style={{ fontSize: 10.5, color: "var(--text-muted)", whiteSpace: "normal", lineHeight: 1.35 }}>
+                              立即注入当前运行轮次，调整执行方向
+                            </span>
+                          </span>
+                          {effectiveBusySendMode === "steer" && (
+                            <Check size={12} color="var(--accent-primary)" style={{ marginTop: 2, flexShrink: 0 }} />
+                          )}
+                        </DropdownMenu.Item>
+                      </DropdownMenu.Content>
+                    </DropdownMenu.Portal>
+                  </DropdownMenu.Root>
+                </div>
+              ) : (
+                <button
+                  id={isSecondaryPane ? `send-turn-btn-${session.id}` : "send-turn-btn"}
+                  data-composer-session-id={session.id}
+                  type="button"
+                  data-send-shortcut={activeSendShortcut}
+                  data-busy-mode={isRunning ? effectiveBusySendMode : "idle"}
+                  className="ui-btn ui-btn-primary ui-btn-sm nous-touch-target nous-composer-send-btn"
+                  disabled={isSendDisabled}
+                  onClick={() => void onSendOrSteer()}
+                  title={
+                    isRollbackEdit
+                      ? `回退并重发 (${shortcutLabels.sendComboLabel})`
+                      : isRunning
+                        ? effectiveBusySendMode === "queue"
+                          ? `加入待发队列 (${shortcutLabels.sendComboLabel}) · 当前轮次正常完成后自动按序发送`
+                          : `插话纠偏 (${shortcutLabels.sendComboLabel}) · 立即注入当前运行轮次`
+                        : `发送 (${shortcutLabels.sendComboLabel} · ${shortcutLabels.newlineComboLabel} 换行)`
+                  }
+                  style={{ whiteSpace: "nowrap" }}
+                >
+                  {isRollbackEdit ? (
+                    <RotateCcw size={13} />
+                  ) : isRunning ? (
+                    effectiveBusySendMode === "queue" ? (
+                      <ListPlus size={13.5} />
+                    ) : (
+                      <Zap size={13} />
+                    )
                   ) : (
-                    <Zap size={13} />
-                  )
-                ) : (
-                  <ArrowUp size={14} />
-                )}
-                <span>
-                  {isRollbackEdit
-                    ? "回退并重发"
-                    : isRunning
-                      ? effectiveBusySendMode === "queue"
-                        ? "排队发送"
-                        : "插话纠偏"
-                      : "发送"}
-                </span>
-              </button>
+                    <ArrowUp size={14} />
+                  )}
+                  <span>
+                    {isRollbackEdit
+                      ? "回退并重发"
+                      : isRunning
+                        ? effectiveBusySendMode === "queue"
+                          ? "排队发送"
+                          : "插话纠偏"
+                        : "发送"}
+                  </span>
+                </button>
+              )}
             </div>
           </div>
         </div>

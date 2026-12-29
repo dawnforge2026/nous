@@ -224,7 +224,8 @@ describe("Web Prompt Templates & Slash Picker", () => {
         onSendOrSteer: async () => undefined,
       }),
     );
-    expect(composerHtml).toContain('data-testid="composer-template-button"');
+    expect(composerHtml).toContain('data-testid="composer-slash-btn"');
+    expect(composerHtml).not.toContain('data-testid="composer-template-button"');
     expect(composerHtml).toContain('data-testid="prompt-template-picker"');
     expect(composerHtml).toContain("/code-review");
 
