@@ -394,16 +394,12 @@ export function PromptTemplateManagerModal({
             创建、编辑、预览或删除保存在 Knowledge Git 仓库中的斜杠提示词模板。
           </Dialog.Description>
 
-          {/* Two-column body */}
-          <div style={{ flex: 1, minHeight: 0, display: "flex", overflow: "hidden" }}>
+          {/* Two-column body (stacks vertically on <=720px) */}
+          <div className="nous-split-pane">
             {/* Left sidebar list */}
             <div
+              className="nous-split-pane-sidebar"
               style={{
-                width: 280,
-                flexShrink: 0,
-                borderRight: "1px solid var(--border-hairline)",
-                display: "flex",
-                flexDirection: "column",
                 background: "var(--bg-subtle)",
               }}
             >
@@ -503,7 +499,7 @@ export function PromptTemplateManagerModal({
             </div>
 
             {/* Right editor / inspector pane */}
-            <div style={{ flex: 1, minWidth: 0, display: "flex", flexDirection: "column", overflow: "hidden" }}>
+            <div className="nous-split-pane-main">
               <div style={{ flex: 1, overflowY: "auto", padding: "16px 18px", display: "flex", flexDirection: "column", gap: 12 }}>
                 {isViewingPureBuiltin && selectedTemplate ? (
                   <div
@@ -551,7 +547,7 @@ export function PromptTemplateManagerModal({
                   </div>
                 )}
 
-                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
+                <div className="nous-form-grid-2">
                   <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
                     <span style={{ fontSize: 11.5, fontWeight: 600, color: "var(--text-secondary)" }}>
                       斜杠标识 (slug)
@@ -590,13 +586,13 @@ export function PromptTemplateManagerModal({
                   </label>
                 </div>
 
-                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
+                <div className="nous-form-grid-2">
                   <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
                     <span style={{ fontSize: 11.5, fontWeight: 600, color: "var(--text-secondary)" }}>
                       分类
                     </span>
                     <select
-                      className="ui-input"
+                      className="ui-select"
                       data-testid="template-form-category"
                       disabled={isViewingPureBuiltin}
                       value={form.category}
@@ -616,27 +612,27 @@ export function PromptTemplateManagerModal({
                     <span style={{ fontSize: 11.5, fontWeight: 600, color: "var(--text-secondary)" }}>
                       存储作用域
                     </span>
-                    <div style={{ display: "flex", gap: 6 }}>
+                    <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
                       <select
-                        className="ui-input"
+                        className="ui-select"
                         data-testid="template-form-scope"
                         disabled={isViewingPureBuiltin}
                         value={form.scope}
                         onChange={(e) =>
                           setForm((f) => ({ ...f, scope: e.target.value as PromptTemplateScope }))
                         }
-                        style={{ flex: 1 }}
+                        style={{ flex: 1, minWidth: 120 }}
                       >
                         <option value="global">全局共享 (global/templates)</option>
                         {bots.length > 0 && <option value="bot">Bot 专属 (bots/slug/templates)</option>}
                       </select>
                       {form.scope === "bot" && bots.length > 0 && (
                         <select
-                          className="ui-input"
+                          className="ui-select"
                           disabled={isViewingPureBuiltin}
                           value={form.botId}
                           onChange={(e) => setForm((f) => ({ ...f, botId: e.target.value }))}
-                          style={{ flex: 1 }}
+                          style={{ flex: 1, minWidth: 120 }}
                         >
                           {bots.map((b) => (
                             <option key={b.id} value={b.id}>

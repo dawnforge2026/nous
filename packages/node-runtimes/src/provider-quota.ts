@@ -1,8 +1,10 @@
 import { execFile, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { lookup as dnsLookup } from "node:dns/promises";
+import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { isIP } from "node:net";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { join, posix, resolve, win32 } from "node:path";
 import { promisify } from "node:util";
 import {
   HUB_QUOTA_NODE_ID,
@@ -63,6 +65,14 @@ export interface QuotaProbeContext {
   spawnProcess?: typeof spawn;
   fetchImpl?: typeof fetch;
   homeDir?: string;
+  /** Optional explicit opt-in to permit private/loopback/link-local targets in custom HTTP quota probes (default: false). */
+  allowPrivateNetwork?: boolean;
+  /** Optional DNS lookup override for deterministic SSRF testing. */
+  lookupDns?: (hostname: string) => Promise<string[]>;
+  /** Optional active profile directory to confine `tokenFilePath` and block sibling `~/.nous-profiles/*` access. */
+  profileRoot?: string;
+  /** Optional explicit list of allowed root directories for `tokenFilePath`. */
+  allowedTokenFileRoots?: string[];
 }
 
 /**
@@ -545,7 +555,26 @@ export class CodexAppServerQuotaAdapter implements QuotaProviderAdapter {
     }
 
     const spawnFn = ctx.spawnProcess ?? spawn;
-    const resolved = unwrapWindowsCommandShim(codexBin, { rejectUnwrappedBatch: true });
+    let resolved: ReturnType<typeof unwrapWindowsCommandShim>;
+    try {
+      resolved = unwrapWindowsCommandShim(codexBin, { rejectUnwrappedBatch: true });
+    } catch (err) {
+      return {
+        nodeId: ctx.nodeId,
+        provider: this.id,
+        displayName: this.displayName,
+        status: "error",
+        source: this.source,
+        planType: null,
+        reason: "invalid_command_shim",
+        windows: [],
+        buckets: [],
+        extraUsage: null,
+        fetchedAt,
+        stale: false,
+        lastError: redactCliOutput(err instanceof Error ? err.message : String(err)).slice(0, 512),
+      };
+    }
     const args = [
       ...resolved.argsPrefix,
       "-c",
@@ -1472,18 +1501,294 @@ export function parseMappedQuotaPayload(
   };
 }
 
-function readSecretTokenFileInMemory(filePath: string): { token: string } | { errorCode: string } {
+function isPathInsideRootForQuota(targetPath: string, rootPath: string): boolean {
+  const isWin =
+    process.platform === "win32" ||
+    /^[a-zA-Z]:[\\/]/.test(targetPath) ||
+    /^[a-zA-Z]:[\\/]/.test(rootPath);
+  const pathMod = isWin ? win32 : posix;
+  const cmpRoot = isWin ? rootPath.toLowerCase() : rootPath;
+  const cmpTarget = isWin ? targetPath.toLowerCase() : targetPath;
+  const rel = pathMod.relative(cmpRoot, cmpTarget);
+  return (
+    rel === "" ||
+    (rel !== ".." &&
+      !rel.startsWith(`..${pathMod.sep}`) &&
+      !rel.startsWith("../") &&
+      !rel.startsWith("..\\") &&
+      !pathMod.isAbsolute(rel) &&
+      !/^[a-zA-Z]:/.test(rel))
+  );
+}
+
+function tryRealpathForQuota(p: string): string {
   try {
-    const st = statSync(filePath);
+    return realpathSync(p);
+  } catch {
+    return resolve(p);
+  }
+}
+
+function isDisallowedTokenFilePath(
+  realPath: string,
+  opts: {
+    homeDir?: string;
+    profileRoot?: string;
+    allowedTokenFileRoots?: string[];
+  },
+): boolean {
+  const allowedRoots = (opts.allowedTokenFileRoots ?? []).map((r) => r.trim()).filter(Boolean);
+  if (allowedRoots.length > 0) {
+    const insideAllowed = allowedRoots.some((root) =>
+      isPathInsideRootForQuota(realPath, tryRealpathForQuota(root)),
+    );
+    if (!insideAllowed) {
+      return true;
+    }
+  }
+
+  const cleanProfileRoot = opts.profileRoot?.trim()
+    ? tryRealpathForQuota(opts.profileRoot.trim())
+    : null;
+  if (cleanProfileRoot && allowedRoots.length === 0) {
+    if (!isPathInsideRootForQuota(realPath, cleanProfileRoot)) {
+      return true;
+    }
+  }
+
+  const home = tryRealpathForQuota(opts.homeDir ?? homedir());
+  const forbiddenHomeTargets = [
+    join(home, ".ssh"),
+    join(home, ".aws"),
+    join(home, ".gnupg"),
+    join(home, ".kube"),
+    join(home, ".docker"),
+    join(home, ".npmrc"),
+    join(home, ".netrc"),
+    join(home, ".pypirc"),
+  ];
+  for (const forbidden of forbiddenHomeTargets) {
+    if (isPathInsideRootForQuota(realPath, tryRealpathForQuota(forbidden))) {
+      return true;
+    }
+  }
+
+  // Block sibling `~/.nous-profiles/*` outside the active profile
+  const profilesRoot = tryRealpathForQuota(join(home, ".nous-profiles"));
+  if (isPathInsideRootForQuota(realPath, profilesRoot)) {
+    if (cleanProfileRoot) {
+      if (!isPathInsideRootForQuota(realPath, cleanProfileRoot)) {
+        return true;
+      }
+    } else if (allowedRoots.length === 0) {
+      return true;
+    }
+  }
+
+  // Block sensitive Unix system files/pseudo-filesystems
+  if (process.platform !== "win32") {
+    const forbiddenSystemPaths = ["/etc/shadow", "/etc/gshadow", "/etc/sudoers", "/etc/passwd", "/proc", "/sys", "/dev"];
+    for (const sysPath of forbiddenSystemPaths) {
+      if (isPathInsideRootForQuota(realPath, sysPath)) {
+        return true;
+      }
+    }
+  }
+
+  return false;
+}
+
+function isPrivateOrBlockedIpAddress(rawIp: string): boolean {
+  const cleaned = rawIp.trim().toLowerCase().replace(/^\[|\]$/g, "").split("%")[0] ?? "";
+  const ipVer = isIP(cleaned);
+  if (ipVer === 4) {
+    const parts = cleaned.split(".").map((p) => Number.parseInt(p, 10));
+    if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
+      return true;
+    }
+    const [a, b] = parts as [number, number, number, number];
+    if (a === 0) return true; // 0.0.0.0/8
+    if (a === 10) return true; // 10.0.0.0/8 (RFC1918)
+    if (a === 127) return true; // 127.0.0.0/8 (loopback)
+    if (a === 169 && b === 254) return true; // 169.254.0.0/16 (link-local / cloud metadata)
+    if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12 (RFC1918)
+    if (a === 192 && b === 168) return true; // 192.168.0.0/16 (RFC1918)
+    if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 (CGNAT)
+    if (a >= 224) return true; // multicast / reserved
+    return false;
+  }
+  if (ipVer === 6) {
+    // Expand IPv4-mapped IPv6 addresses like `::ffff:127.0.0.1` or `::ffff:7f00:1`
+    const v4MappedDotted = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/i.exec(cleaned);
+    if (v4MappedDotted?.[1]) {
+      return isPrivateOrBlockedIpAddress(v4MappedDotted[1]);
+    }
+    const v4MappedHex = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i.exec(cleaned);
+    if (v4MappedHex?.[1] && v4MappedHex?.[2]) {
+      const hi = Number.parseInt(v4MappedHex[1], 16);
+      const lo = Number.parseInt(v4MappedHex[2], 16);
+      const v4 = `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+      return isPrivateOrBlockedIpAddress(v4);
+    }
+    if (cleaned === "::" || cleaned === "::1" || cleaned === "0:0:0:0:0:0:0:0" || cleaned === "0:0:0:0:0:0:0:1") {
+      return true;
+    }
+    const firstHextetStr = cleaned.split(":")[0] || "0";
+    const firstHextet = Number.parseInt(firstHextetStr, 16);
+    if (!Number.isFinite(firstHextet)) return true;
+    // fc00::/7 (Unique Local Addresses, includes fd00:ec2::254 AWS IPv6 IMDS)
+    if ((firstHextet & 0xfe00) === 0xfc00) return true;
+    // fe80::/10 (Link-local)
+    if ((firstHextet & 0xffc0) === 0xfe80) return true;
+    // ff00::/8 (Multicast)
+    if ((firstHextet & 0xff00) === 0xff00) return true;
+    return false;
+  }
+  return false;
+}
+
+async function checkQuotaUrlSsrf(
+  parsedUrl: URL,
+  ctx: QuotaProbeContext,
+): Promise<{ ok: true } | { ok: false; reason: string; message: string }> {
+  if (ctx.allowPrivateNetwork === true) {
+    return { ok: true };
+  }
+
+  const rawHost = parsedUrl.hostname.trim().toLowerCase().replace(/\.$/, "");
+  const hostNoBrackets = rawHost.replace(/^\[|\]$/g, "");
+  if (!hostNoBrackets) {
+    return { ok: false, reason: "ssrf_blocked", message: "Custom quota URL hostname is empty." };
+  }
+
+  if (
+    hostNoBrackets === "localhost" ||
+    hostNoBrackets.endsWith(".localhost") ||
+    hostNoBrackets === "metadata.google.internal" ||
+    hostNoBrackets === "metadata.goog"
+  ) {
+    return {
+      ok: false,
+      reason: "ssrf_blocked",
+      message: "Custom quota endpoint targets a blocked local or metadata host.",
+    };
+  }
+
+  if (isIP(hostNoBrackets) !== 0) {
+    if (isPrivateOrBlockedIpAddress(hostNoBrackets)) {
+      return {
+        ok: false,
+        reason: "ssrf_blocked",
+        message: "Custom quota endpoint targets a blocked private, loopback, or link-local IP address.",
+      };
+    }
+    return { ok: true };
+  }
+
+  // Resolve DNS when using real network fetch or when an explicit DNS resolver hook is supplied.
+  if (ctx.lookupDns || !ctx.fetchImpl) {
+    let resolvedIps: string[];
+    try {
+      if (ctx.lookupDns) {
+        resolvedIps = await ctx.lookupDns(hostNoBrackets);
+      } else {
+        const records = await dnsLookup(hostNoBrackets, { all: true, verbatim: true });
+        resolvedIps = records.map((r) => r.address);
+      }
+    } catch {
+      return {
+        ok: false,
+        reason: "dns_error",
+        message: "Unable to resolve custom quota endpoint hostname.",
+      };
+    }
+
+    if (resolvedIps.length === 0) {
+      return {
+        ok: false,
+        reason: "dns_error",
+        message: "Custom quota endpoint hostname resolved to no IP addresses.",
+      };
+    }
+    for (const ip of resolvedIps) {
+      if (isPrivateOrBlockedIpAddress(ip)) {
+        return {
+          ok: false,
+          reason: "ssrf_blocked",
+          message: "Custom quota endpoint hostname resolved to a blocked private or loopback IP address.",
+        };
+      }
+    }
+  }
+
+  return { ok: true };
+}
+
+async function readResponseTextWithByteLimit(
+  resp: Response,
+  maxBytes: number,
+  controller: AbortController,
+): Promise<{ ok: true; text: string } | { ok: false; reason: "response_too_large" }> {
+  if (resp.body && typeof resp.body.getReader === "function") {
+    const reader = resp.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let totalBytes = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value && value.byteLength > 0) {
+          totalBytes += value.byteLength;
+          if (totalBytes > maxBytes) {
+            await reader.cancel().catch(() => undefined);
+            controller.abort();
+            return { ok: false, reason: "response_too_large" };
+          }
+          chunks.push(value);
+        }
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    return { ok: true, text: Buffer.concat(chunks, totalBytes).toString("utf-8") };
+  }
+
+  const text = await resp.text();
+  if (Buffer.byteLength(text, "utf-8") > maxBytes) {
+    return { ok: false, reason: "response_too_large" };
+  }
+  return { ok: true, text };
+}
+
+function readSecretTokenFileInMemory(
+  filePath: string,
+  opts: {
+    homeDir?: string;
+    profileRoot?: string;
+    allowedTokenFileRoots?: string[];
+  } = {},
+): { token: string } | { errorCode: string } {
+  try {
+    if (!filePath || filePath.includes("\0")) {
+      return { errorCode: "INVALID_TOKEN_PATH" };
+    }
+    const realPath = realpathSync(filePath);
+    if (isDisallowedTokenFilePath(realPath, opts)) {
+      return { errorCode: "TOKEN_FILE_FORBIDDEN" };
+    }
+    const st = statSync(realPath);
     if (!st.isFile()) {
       return { errorCode: "NOT_A_FILE" };
     }
     if (st.size > MAX_TOKEN_FILE_BYTES) {
       return { errorCode: "FILE_TOO_LARGE" };
     }
-    const raw = readFileSync(filePath, "utf-8").trim();
+    const raw = readFileSync(realPath, "utf-8").trim();
     if (!raw) {
       return { errorCode: "EMPTY_TOKEN_FILE" };
+    }
+    if (/[\r\n\0]/.test(raw)) {
+      return { errorCode: "INVALID_TOKEN_CHARS" };
     }
     return { token: raw };
   } catch (err) {
@@ -1555,6 +1860,26 @@ export class GenericHttpQuotaAdapter implements QuotaProviderAdapter {
       };
     }
 
+    const ssrfCheck = await checkQuotaUrlSsrf(parsedUrl, ctx);
+    if (!ssrfCheck.ok) {
+      return {
+        nodeId: ctx.nodeId,
+        scope: this.config.scope,
+        provider: this.id,
+        displayName: this.displayName,
+        status: "error",
+        source: this.source,
+        planType: null,
+        reason: ssrfCheck.reason,
+        windows: [],
+        buckets: [],
+        extraUsage: null,
+        fetchedAt,
+        stale: false,
+        lastError: ssrfCheck.message,
+      };
+    }
+
     const secretsToScrub: string[] = [];
     const headers: Record<string, string> = {
       Accept: "application/json",
@@ -1577,7 +1902,11 @@ export class GenericHttpQuotaAdapter implements QuotaProviderAdapter {
     const auth = this.config.auth;
     if (auth && (auth.type === "bearer_file" || auth.type === "header_file")) {
       const tokenPath = auth.tokenFilePath ?? "";
-      const readRes = readSecretTokenFileInMemory(tokenPath);
+      const readRes = readSecretTokenFileInMemory(tokenPath, {
+        homeDir: ctx.homeDir,
+        profileRoot: ctx.profileRoot,
+        allowedTokenFileRoots: ctx.allowedTokenFileRoots,
+      });
       if ("errorCode" in readRes) {
         return {
           nodeId: ctx.nodeId,
@@ -1620,6 +1949,7 @@ export class GenericHttpQuotaAdapter implements QuotaProviderAdapter {
       const resp = await fetchFn(parsedUrl.toString(), {
         method: this.config.method,
         headers,
+        redirect: "error",
         ...(this.config.method === "POST" && this.config.body !== undefined
           ? { body: this.config.body }
           : {}),
@@ -1680,8 +2010,12 @@ export class GenericHttpQuotaAdapter implements QuotaProviderAdapter {
         };
       }
 
-      const rawText = await resp.text();
-      if (rawText.length > MAX_CUSTOM_HTTP_RESPONSE_BYTES) {
+      const readResult = await readResponseTextWithByteLimit(
+        resp,
+        MAX_CUSTOM_HTTP_RESPONSE_BYTES,
+        controller,
+      );
+      if (!readResult.ok) {
         return {
           nodeId: ctx.nodeId,
           scope: this.config.scope,
@@ -1700,6 +2034,7 @@ export class GenericHttpQuotaAdapter implements QuotaProviderAdapter {
           httpStatus: resp.status,
         };
       }
+      const rawText = readResult.text;
 
       if (!resp.ok) {
         const snippet = scrubCustomSecrets(rawText.trim(), secretsToScrub).slice(0, 240);
@@ -1843,7 +2178,27 @@ export class GenericCommandQuotaAdapter implements QuotaProviderAdapter {
     }
 
     const spawnFn = ctx.spawnProcess ?? spawn;
-    const unwrapped = unwrapWindowsCommandShim(resolvedBin, { rejectUnwrappedBatch: true });
+    let unwrapped: ReturnType<typeof unwrapWindowsCommandShim>;
+    try {
+      unwrapped = unwrapWindowsCommandShim(resolvedBin, { rejectUnwrappedBatch: true });
+    } catch (err) {
+      return {
+        nodeId: ctx.nodeId,
+        scope: this.config.scope,
+        provider: this.id,
+        displayName: this.displayName,
+        status: "error",
+        source: this.source,
+        planType: null,
+        reason: "invalid_command_shim",
+        windows: [],
+        buckets: [],
+        extraUsage: null,
+        fetchedAt,
+        stale: false,
+        lastError: redactCliOutput(err instanceof Error ? err.message : String(err)).slice(0, 512),
+      };
+    }
     const env = sanitizeSubprocessEnv(process.env, {
       AGENT_BROWSER_NO_VERSION_CHECK: "1",
     });
@@ -2011,6 +2366,10 @@ export async function probeCustomQuotaProvider(
     spawnProcess: opts.spawnProcess,
     fetchImpl: opts.fetchImpl,
     homeDir: opts.homeDir,
+    allowPrivateNetwork: opts.allowPrivateNetwork,
+    lookupDns: opts.lookupDns,
+    profileRoot: opts.profileRoot,
+    allowedTokenFileRoots: opts.allowedTokenFileRoots,
   };
   const adapter = createCustomQuotaAdapter(config);
   return adapter.probe(ctx);
@@ -2030,6 +2389,10 @@ export interface ProbeNodeProviderQuotaOptions {
   spawnProcess?: typeof spawn;
   fetchImpl?: typeof fetch;
   homeDir?: string;
+  allowPrivateNetwork?: boolean;
+  lookupDns?: (hostname: string) => Promise<string[]>;
+  profileRoot?: string;
+  allowedTokenFileRoots?: string[];
 }
 
 async function defaultExecQuotaCli(
@@ -2037,8 +2400,8 @@ async function defaultExecQuotaCli(
   args: string[],
   opts: { timeoutMs: number; env: NodeJS.ProcessEnv },
 ): Promise<{ stdout: string; stderr: string; exitCode: number | null }> {
-  const resolved = unwrapWindowsCommandShim(binary, { rejectUnwrappedBatch: true });
   try {
+    const resolved = unwrapWindowsCommandShim(binary, { rejectUnwrappedBatch: true });
     const { stdout, stderr } = await execFileAsync(
       resolved.command,
       [...resolved.argsPrefix, ...args],
@@ -2074,6 +2437,10 @@ export async function probeNodeProviderQuota(
     spawnProcess: opts.spawnProcess,
     fetchImpl: opts.fetchImpl,
     homeDir: opts.homeDir,
+    allowPrivateNetwork: opts.allowPrivateNetwork,
+    lookupDns: opts.lookupDns,
+    profileRoot: opts.profileRoot,
+    allowedTokenFileRoots: opts.allowedTokenFileRoots,
   };
 
   const targetProvider = opts.provider?.trim().toLowerCase();
@@ -2118,7 +2485,29 @@ export async function probeNodeProviderQuota(
     ? adapters.filter((a) => a.id.toLowerCase() === targetProvider)
     : adapters;
 
-  const readings = await Promise.all(selected.map((adapter) => adapter.probe(ctx)));
+  const settled = await Promise.allSettled(selected.map((adapter) => adapter.probe(ctx)));
+  const readings: ProviderQuotaReading[] = settled.map((res, idx) => {
+    if (res.status === "fulfilled") {
+      return res.value;
+    }
+    const adapter = selected[idx]!;
+    const msg = res.reason instanceof Error ? res.reason.message : String(res.reason);
+    return {
+      nodeId: opts.nodeId,
+      provider: adapter.id,
+      displayName: adapter.displayName,
+      status: "error",
+      source: adapter.source,
+      planType: null,
+      reason: "adapter_exception",
+      windows: [],
+      buckets: [],
+      extraUsage: null,
+      fetchedAt: nowFn(),
+      stale: false,
+      lastError: redactCliOutput(msg).slice(0, 512),
+    };
+  });
   return {
     nodeId: opts.nodeId,
     checkedAt,

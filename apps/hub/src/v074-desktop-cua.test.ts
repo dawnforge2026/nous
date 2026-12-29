@@ -397,14 +397,19 @@ describe("v0.7.4 Part D Hub: Desktop CUA MCP Tools, Async Per-App L2, Transport 
     expect(
       inspectNodeUpgradeTransport(makeReq("10.0.0.9", {}, { encrypted: true })).isSecureTransport,
     ).toBe(true);
+    // Spoofed X-Forwarded-Proto / Forwarded / wss:// URL from non-loopback cleartext peer MUST be rejected
     expect(
       inspectNodeUpgradeTransport(makeReq("10.0.0.9", { "x-forwarded-proto": "https" }))
         .isSecureTransport,
-    ).toBe(true);
+    ).toBe(false);
     expect(
       inspectNodeUpgradeTransport(makeReq("10.0.0.9", { forwarded: "for=10.0.0.9;proto=wss" }))
         .isSecureTransport,
-    ).toBe(true);
+    ).toBe(false);
+    expect(
+      inspectNodeUpgradeTransport(makeReq("10.0.0.9", {}, { url: "wss://hub.example/ws/node" }))
+        .isSecureTransport,
+    ).toBe(false);
     expect(
       inspectNodeUpgradeTransport(
         makeReq("127.0.0.1", { "x-forwarded-for": "203.0.113.42", "x-forwarded-proto": "http" }),
@@ -413,6 +418,11 @@ describe("v0.7.4 Part D Hub: Desktop CUA MCP Tools, Async Per-App L2, Transport 
     expect(
       inspectNodeUpgradeTransport(
         makeReq("127.0.0.1", { "x-forwarded-for": "203.0.113.42", "x-forwarded-proto": "https" }),
+      ).isSecureTransport,
+    ).toBe(true);
+    expect(
+      inspectNodeUpgradeTransport(
+        makeReq("127.0.0.1", { forwarded: "for=203.0.113.42;proto=wss" }),
       ).isSecureTransport,
     ).toBe(true);
 

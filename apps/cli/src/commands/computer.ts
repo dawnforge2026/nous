@@ -1,14 +1,4 @@
 import {
-  DesktopCuaActionNameSchema,
-  DesktopCuaActionParamsSchema,
-  DesktopCuaFocusPolicySchema,
-  DesktopCuaPointSpaceSchema,
-  DesktopCuaScreenshotParamsSchema,
-  DesktopCuaScrollDirectionSchema,
-  DesktopCuaSnapshotParamsSchema,
-  DesktopCuaWindowsParamsSchema,
-} from "@nous/protocol";
-import {
   parseBoundedIntOption,
   parseDesktopCuaBoundsOption,
   parseFiniteNumberOption,
@@ -16,6 +6,12 @@ import {
   resolveOnlineNodeId,
   type CliContext,
 } from "../cli-helpers.js";
+
+const DESKTOP_CUA_ACTION_NAMES_DESC =
+  "click|double_click|right_click|set_value|type_text|press_key|scroll|focus|move_resize|launch_app";
+const DESKTOP_CUA_POINT_SPACES_DESC = "image_px|window_norm";
+const DESKTOP_CUA_SCROLL_DIRECTIONS_DESC = "up|down|left|right";
+const DESKTOP_CUA_FOCUS_POLICIES_DESC = "background_only|allow_focus";
 
 export function registerComputerCommands(ctx: CliContext): void {
   const { program, hubApi } = ctx;
@@ -60,6 +56,7 @@ export function registerComputerCommands(ctx: CliContext): void {
         ...(opts.app !== undefined ? { appId: String(opts.app) } : {}),
         includeMinimized: opts.minimized !== false,
       };
+      const { DesktopCuaWindowsParamsSchema } = await import("@nous/protocol");
       const parsed = DesktopCuaWindowsParamsSchema.safeParse(rawParams);
       if (!parsed.success) {
         const issue = parsed.error.issues[0];
@@ -100,6 +97,7 @@ export function registerComputerCommands(ctx: CliContext): void {
           ? { baseSnapshotId: String(opts.baseSnapshot).trim() }
           : {}),
       };
+      const { DesktopCuaSnapshotParamsSchema } = await import("@nous/protocol");
       const parsed = DesktopCuaSnapshotParamsSchema.safeParse(rawPayload);
       if (!parsed.success) {
         const issue = parsed.error.issues[0];
@@ -139,6 +137,7 @@ export function registerComputerCommands(ctx: CliContext): void {
           ? { maxWidth: parseBoundedIntOption(opts.maxWidth, "--max-width", 320, 1920) }
           : {}),
       };
+      const { DesktopCuaScreenshotParamsSchema } = await import("@nous/protocol");
       const parsed = DesktopCuaScreenshotParamsSchema.safeParse(rawPayload);
       if (!parsed.success) {
         const issue = parsed.error.issues[0];
@@ -159,22 +158,22 @@ export function registerComputerCommands(ctx: CliContext): void {
   computerCmd
     .command("action")
     .description("Execute a structured Native Desktop CUA action on a window or application")
-    .requiredOption("--action <action>", DesktopCuaActionNameSchema.options.join("|"))
+    .requiredOption("--action <action>", DESKTOP_CUA_ACTION_NAMES_DESC)
     .option("--window <windowId>", "Target desktop window ID (required except for launch_app)")
     .option("--node <nodeId>", "Target node ID (auto-selected when a single online node is connected)")
     .option("--target <ref>", "Element ref from snapshot (e.g. @u12)")
     .option("--snapshot <id>", "Snapshot ID associated with --target")
     .option("--point-x <n>", "Point X coordinate (requires --point-y and --point-space)")
     .option("--point-y <n>", "Point Y coordinate (requires --point-x and --point-space)")
-    .option("--point-space <space>", `Point coordinate space: ${DesktopCuaPointSpaceSchema.options.join("|")}`)
+    .option("--point-space <space>", `Point coordinate space: ${DESKTOP_CUA_POINT_SPACES_DESC}`)
     .option("--screenshot <id>", "Optional screenshot ID associated with --point-x/--point-y")
     .option("--text <text>", "Text payload for type_text or set_value")
     .option("--keys <keys>", "Comma-separated key chord names for press_key (1..8 keys, e.g. Meta,k)")
-    .option("--direction <direction>", `Scroll direction: ${DesktopCuaScrollDirectionSchema.options.join("|")}`)
+    .option("--direction <direction>", `Scroll direction: ${DESKTOP_CUA_SCROLL_DIRECTIONS_DESC}`)
     .option("--amount <n>", "Scroll amount (1..20000)")
     .option("--bounds <x,y,w,h>", "Target window logical rect for move_resize (x,y,width,height)")
     .option("--app <appId>", "Verified application ID for launch_app")
-    .option("--focus-policy <policy>", `Window focus policy: ${DesktopCuaFocusPolicySchema.options.join("|")}`)
+    .option("--focus-policy <policy>", `Window focus policy: ${DESKTOP_CUA_FOCUS_POLICIES_DESC}`)
     .action(async (opts) => {
       const g = program.opts<{ hub: string; json: boolean }>();
       const hasAnyPointFlag =
@@ -228,6 +227,7 @@ export function registerComputerCommands(ctx: CliContext): void {
           ? { focusPolicy: String(opts.focusPolicy).trim() }
           : {}),
       };
+      const { DesktopCuaActionParamsSchema } = await import("@nous/protocol");
       const parsed = DesktopCuaActionParamsSchema.safeParse(rawPayload);
       if (!parsed.success) {
         const issue = parsed.error.issues[0];

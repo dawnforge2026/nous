@@ -270,15 +270,16 @@ describe("@nous/hub Wave B1: authenticated /files/preview, /files/raw, /files/op
     expect(previewJson.content).toContain("# Report");
     expect(previewJson.rawUrl).toContain("/api/v1/nodes/node_b1/files/raw?path=");
 
-    // 3. Authenticated /files/raw serves SVG & PDF with strict sandbox CSP + nosniff
+    // 3. Authenticated /files/raw forces SVG & PDF to attachment download (application/octet-stream) + sandbox CSP + nosniff
     const svgRawRes = await fetch(
       `${info.baseUrl}/api/v1/nodes/node_b1/files/raw?path=${encodeURIComponent(svgPath)}`,
       { headers },
     );
     expect(svgRawRes.status).toBe(200);
-    expect(svgRawRes.headers.get("content-type")).toBe("image/svg+xml");
+    expect(svgRawRes.headers.get("content-type")).toBe("application/octet-stream");
+    expect(svgRawRes.headers.get("content-disposition")).toBe('attachment; filename="chart.svg"');
     expect(svgRawRes.headers.get("x-content-type-options")).toBe("nosniff");
-    expect(svgRawRes.headers.get("content-security-policy")).toContain("sandbox");
+    expect(svgRawRes.headers.get("content-security-policy")).toBe("default-src 'none'; sandbox");
     expect(Buffer.from(await svgRawRes.arrayBuffer()).equals(svgBytes)).toBe(true);
 
     const pdfRawRes = await fetch(
@@ -286,9 +287,10 @@ describe("@nous/hub Wave B1: authenticated /files/preview, /files/raw, /files/op
       { headers },
     );
     expect(pdfRawRes.status).toBe(200);
-    expect(pdfRawRes.headers.get("content-type")).toBe("application/pdf");
+    expect(pdfRawRes.headers.get("content-type")).toBe("application/octet-stream");
+    expect(pdfRawRes.headers.get("content-disposition")).toBe('attachment; filename="manual.pdf"');
     expect(pdfRawRes.headers.get("x-content-type-options")).toBe("nosniff");
-    expect(pdfRawRes.headers.get("content-security-policy")).toContain("sandbox");
+    expect(pdfRawRes.headers.get("content-security-policy")).toBe("default-src 'none'; sandbox");
     expect(Buffer.from(await pdfRawRes.arrayBuffer()).equals(pdfBytes)).toBe(true);
 
     // 4. Paths outside allowedRoots return 403 PATH_OUTSIDE_ALLOWED_ROOTS on preview, raw, and open

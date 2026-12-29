@@ -303,6 +303,7 @@ export function useHubWebSocket({
   );
 
   const triggerSessionReload = useCallback((sessionId: string) => {
+    liveStreamStore.bumpDurableEventTick(sessionId);
     setLastEventSessionId(sessionId);
     setEventTick((t) => t + 1);
   }, []);
@@ -414,6 +415,11 @@ export function useHubWebSocket({
           : childHit
             ? activeInspectedChildId
             : latestEventSessionIdInBatch;
+        // Notify every session that received durable events in this batch independently
+        // so Split View & Race Arena panes never starve each other during concurrent activity.
+        if (pendingEventSessionIds.size > 0) {
+          liveStreamStore.bumpDurableEventTicks(pendingEventSessionIds);
+        }
         pendingEventSessionIds.clear();
         latestEventSessionIdInBatch = null;
         hasSessionEventTickInBatch = false;
@@ -1007,7 +1013,16 @@ export function useHubWebSocket({
                 (parsed.event?.payload?.state === "failed" ||
                   parsed.event?.payload?.state === "interrupted_unknown"));
             const isTerminalCompletion =
-              kind === "turn_done" || kind === "assistant_final";
+              kind === "turn_done" || kind === "turn_completed" || kind === "assistant_final";
+
+            if (sid && (isTerminalCompletion || isTerminalError || isTerminalCancel)) {
+              // Unconditionally release any pending /compact spinner on terminal turn frames
+              // even if a fast provider finished before session.status polled "running".
+              dispatchCompactionUpdateEvent({
+                sessionId: sid,
+                status: "turn_terminated",
+              });
+            }
 
             if (sid && (isTerminalCompletion || isTerminalError)) {
               const outcome: "completed" | "error" = isTerminalError ? "error" : "completed";

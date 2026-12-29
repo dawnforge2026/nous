@@ -240,6 +240,7 @@ export function ConnectHubScreen({
             className="ui-btn ui-btn-ghost ui-btn-sm"
             onClick={onToggleTheme}
             title="切换浅色 / 深色主题"
+            aria-label="切换浅色 / 深色主题"
           >
             {theme === "light" ? <Moon size={15} /> : <Sun size={15} />}
           </button>

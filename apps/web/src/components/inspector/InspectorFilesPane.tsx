@@ -477,14 +477,20 @@ export function InspectorFilesPane({
     treeAbortsRef.current.clear();
   }, []);
 
+  const currentFilesSessionId = sessionId ?? null;
+  const [hydratedFilesSessionId, setHydratedFilesSessionId] = useState<string | null>(
+    currentFilesSessionId,
+  );
+
   // Reset repo tree cache whenever target scope changes (preserve recent files for same node)
   useEffect(() => {
     targetScopeRef.current = targetKey;
     abortAllRequests();
     clearRawBlob();
     fileReqSeqRef.current += 1;
-    const saved = getInspectorPaneState(sessionId);
+    const saved = getInspectorPaneState(currentFilesSessionId);
     restoredOpenFileForKeyRef.current = null;
+    selectedFilePathRef.current = null;
     setDirEntries({});
     setDirTruncated({});
     setDirLoading({});
@@ -501,11 +507,12 @@ export function InspectorFilesPane({
     setFileLoading(false);
     setFileError(null);
     setHighlightRange(null);
+    setHydratedFilesSessionId(currentFilesSessionId);
     return () => {
       abortAllRequests();
       clearRawBlob();
     };
-  }, [targetKey, sessionId, abortAllRequests, clearRawBlob]);
+  }, [targetKey, currentFilesSessionId, abortAllRequests, clearRawBlob]);
 
   const loadDirectory = useCallback(
     async (dirPath: string, opts?: { force?: boolean }) => {
@@ -820,13 +827,14 @@ export function InspectorFilesPane({
   // Restore last opened file path when re-opening RightInspector via Cmd+. within the same session
   useEffect(() => {
     if (!active || requestedFilePath?.trim() || !hasNodeTarget) return;
+    if (hydratedFilesSessionId !== currentFilesSessionId) return;
     if (restoredOpenFileForKeyRef.current === targetKey) return;
     restoredOpenFileForKeyRef.current = targetKey;
-    const saved = getInspectorPaneState(sessionId);
+    const saved = getInspectorPaneState(currentFilesSessionId);
     if (saved?.openFilePath && !selectedFilePathRef.current) {
       void openFilePreview(saved.openFilePath, { expandAncestors: true });
     }
-  }, [active, requestedFilePath, hasNodeTarget, targetKey, sessionId, openFilePreview]);
+  }, [active, requestedFilePath, hasNodeTarget, targetKey, currentFilesSessionId, hydratedFilesSessionId, openFilePreview]);
 
   // Persist open file path & tree prefs for Cmd+. toggle retention within the same session
   useEffect(() => {
@@ -834,12 +842,13 @@ export function InspectorFilesPane({
       mountedFilesStateRef.current = true;
       return;
     }
-    patchInspectorPaneState(sessionId, {
+    if (hydratedFilesSessionId !== currentFilesSessionId) return;
+    patchInspectorPaneState(currentFilesSessionId, {
       ...(selectedFilePath ? { openFilePath: selectedFilePath } : {}),
       filesTreeCollapsed: treeCollapsed,
       filesExpandedDirs: expandedDirs,
     });
-  }, [sessionId, selectedFilePath, treeCollapsed, expandedDirs]);
+  }, [currentFilesSessionId, hydratedFilesSessionId, selectedFilePath, treeCollapsed, expandedDirs]);
 
   const isSvgFile = useMemo(
     () => Boolean(preview && isSvgFilePreview(preview)),

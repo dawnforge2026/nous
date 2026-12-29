@@ -215,7 +215,7 @@ function AppShell() {
     workstreamDirtyRef: nav.workstreamDirtyRef,
   });
 
-  useAppShellEvents({ inspectorOpen: nav.inspectorOpen, inspectorTab: nav.inspectorTab, openInspector: nav.openInspector, closeInspectorPanel: nav.closeInspectorPanel, routeRef: nav.routeRef, navigateGuardedRef: nav.navigateGuardedRef, activeSessionNodeId: cockpit.activeSession?.nodeId, setNeedsYouDrawerOpen });
+  useAppShellEvents({ inspectorOpen: nav.inspectorOpen, inspectorTab: nav.inspectorTab, inspectedSessionId: cockpit.inspectedSession?.id ?? nav.inspectedSessionId, openInspector: nav.openInspector, closeInspectorPanel: nav.closeInspectorPanel, routeRef: nav.routeRef, navigateGuardedRef: nav.navigateGuardedRef, activeSessionNodeId: cockpit.activeSession?.nodeId, setNeedsYouDrawerOpen });
 
   const isMacOverlay = Boolean(conn.desktopInfo?.overlayTitlebar);
   const isMacFullscreen = useMacFullscreen(isMacOverlay, conn.desktopInfo?.isFullscreen);
@@ -407,6 +407,7 @@ function AppShell() {
         setCreateWorkstreamOpen(true);
       }}
       onOpenInspector={nav.openInspector}
+      onToggleInspector={cockpit.toggleInspectorSmart}
       onOpenInspectorFile={nav.handleOpenInspectorFile}
       onOpenSessionWithTrace={(sessionId) => {
         void nav

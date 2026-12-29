@@ -18,15 +18,12 @@ import {
   type RolloverChainGeneration,
   type SessionSummary,
 } from "../../lib/api.js";
-import { formatDurationHuman, type ConversationTurn } from "../../lib/chat-stream.js";
+import { type ConversationTurn } from "../../lib/chat-stream.js";
 import { resolveScrollBottomPillState } from "../../lib/conversation-session-cache.js";
 import { useImeCompositionGuard } from "../../lib/ime.js";
 import type { ActiveLinkContext } from "../../lib/link-policy.js";
-import {
-  formatGenerationRate,
-  type LiveStreamRateSnapshot,
-} from "../../lib/stream-rate.js";
-import { MarkdownRenderer } from "../MarkdownRenderer.js";
+import type { LiveStreamRateSnapshot } from "../../lib/stream-rate.js";
+import { ActiveLiveTurnSlot } from "./ActiveLiveTurnSlot.js";
 import type { LoadedPriorSegment } from "./helpers.js";
 import {
   RolloverChapterDivider,
@@ -34,7 +31,6 @@ import {
   type RolloverPlanProgressSummary,
   type RolloverPriorMetrics,
 } from "./RolloverChapterDivider.js";
-import { ThinkingBlock } from "./ToolTimelineGroup.js";
 import { SelectionSidechatPill } from "./SelectionSidechatPill.js";
 import { ConversationTurnBlock, type ConversationTurnBlockProps } from "./TurnBlock.js";
 
@@ -268,6 +264,10 @@ export interface ConversationStreamListProps {
   liveThinking: string;
   liveStreamRate?: LiveStreamRateSnapshot | null;
   runningElapsedMs: number;
+  anchoredTurnStartMs?: number | null;
+  replayedLiveThinking?: string;
+  useLiveStore?: boolean;
+  onLiveStreamFrame?: () => void;
   onOpenFile: (filePath: string) => void;
   linkContext?: ActiveLinkContext;
   sharedTurnProps: SharedTurnBlockProps;
@@ -327,6 +327,10 @@ function ConversationStreamListInner({
   liveThinking,
   liveStreamRate = null,
   runningElapsedMs,
+  anchoredTurnStartMs = null,
+  replayedLiveThinking = "",
+  useLiveStore = false,
+  onLiveStreamFrame,
   onOpenFile,
   linkContext,
   sharedTurnProps,
@@ -851,6 +855,7 @@ function ConversationStreamListInner({
           ) : turns.length === 0 &&
             loadedPriorSegmentsLength === 0 &&
             !optimisticMsg &&
+            !hasLiveStream &&
             !liveText &&
             !liveThinking ? (
             <div
@@ -928,6 +933,9 @@ function ConversationStreamListInner({
                 <ConversationTurnBlock
                   {...sharedTurnProps}
                   runningElapsedMs={isStreamingThisTurn ? sharedTurnProps.runningElapsedMs : 0}
+                  anchoredTurnStartMs={isStreamingThisTurn ? (sharedTurnProps.anchoredTurnStartMs ?? null) : null}
+                  replayedLiveThinking={isStreamingThisTurn ? (sharedTurnProps.replayedLiveThinking ?? "") : ""}
+                  useLiveStore={isStreamingThisTurn ? Boolean(sharedTurnProps.useLiveStore) : false}
                   liveText={isStreamingThisTurn ? sharedTurnProps.liveText : ""}
                   liveThinking={isStreamingThisTurn ? sharedTurnProps.liveThinking : ""}
                   liveStreamRate={isStreamingThisTurn ? (sharedTurnProps.liveStreamRate ?? null) : null}
@@ -964,85 +972,25 @@ function ConversationStreamListInner({
             </div>
           )}
 
-          {/* Standalone Live Streaming Shell ONLY when live turn isn't yet persisted in `turns` (zero duplicate shell!) */}
+          {/* Standalone Live Streaming Shell ONLY when live turn isn't yet persisted in `turns` (leaf-isolated 60fps!) */}
           {hasLiveStream && !liveAttachesToLastTurn && (
-            <div
-              data-testid="assistant-turn-shell"
-              data-streaming="true"
-              style={{ display: "flex", flexDirection: "column", gap: 9 }}
-            >
-              <div style={{ display: "flex", alignItems: "center", gap: 7, fontSize: 12, color: "var(--text-muted)" }}>
-                <span
-                  style={{
-                    width: 20,
-                    height: 20,
-                    borderRadius: 6,
-                    background: "var(--accent-soft)",
-                    color: "var(--accent-primary)",
-                    display: "inline-flex",
-                    alignItems: "center",
-                    justifyContent: "center",
-                    fontSize: 11,
-                    fontWeight: 700,
-                    flexShrink: 0,
-                  }}
-                >
-                  {(bot?.name ?? "N").slice(0, 1).toUpperCase()}
-                </span>
-                <span style={{ fontWeight: 600, color: "var(--text-primary)" }}>
-                  {bot?.name ?? "Agent"}
-                </span>
-                <span
-                  data-testid="single-live-stopwatch"
-                  className="mono"
-                  style={{
-                    display: "inline-flex",
-                    alignItems: "center",
-                    gap: 5,
-                    fontSize: 11,
-                    color: "var(--accent-primary)",
-                    fontVariantNumeric: "tabular-nums",
-                  }}
-                >
-                  <Loader2 size={12} className="animate-spin" style={{ flexShrink: 0 }} />
-                  <span>
-                    {runningElapsedMs > 0 ? formatDurationHuman(runningElapsedMs) : "执行中…"}
-                  </span>
-                  {liveStreamRate?.active &&
-                    typeof liveStreamRate.tokensPerSec === "number" &&
-                    liveStreamRate.tokensPerSec > 0 && (
-                      <span
-                        data-testid="live-stream-rate"
-                        style={{
-                          color: "var(--text-muted)",
-                          fontVariantNumeric: "tabular-nums",
-                        }}
-                      >
-                        · {formatGenerationRate(liveStreamRate.tokensPerSec, { approximate: true })}
-                      </span>
-                    )}
-                </span>
-              </div>
-              {liveThinking && <ThinkingBlock text={liveThinking} live={true} />}
-              {liveText ? (
-                <div className="nous-assistant-body">
-                  <MarkdownRenderer
-                    content={liveText}
-                    eventId={`live_${activeStreamSessionId}`}
-                    streaming={true}
-                    theme={theme}
-                    onFileClick={onOpenFile}
-                    linkContext={linkContext}
-                  />
-                </div>
-              ) : (
-                !liveThinking && (
-                  <div style={{ color: "var(--text-muted)", fontSize: 13 }}>
-                    {bot?.name ?? "Agent"} 正在处理任务…
-                  </div>
-                )
-              )}
-            </div>
+            <ActiveLiveTurnSlot
+              sessionId={activeStreamSessionId}
+              useLiveStore={useLiveStore}
+              isRunning={sharedTurnProps.isRunning}
+              hasOptimisticMsg={Boolean(optimisticMsg)}
+              botName={bot?.name ?? "Agent"}
+              theme={theme}
+              anchoredTurnStartMs={anchoredTurnStartMs}
+              explicitElapsedMs={runningElapsedMs}
+              replayedLiveThinking={replayedLiveThinking}
+              liveTextOverride={liveText}
+              liveThinkingOverride={liveThinking}
+              liveStreamRateOverride={liveStreamRate}
+              onOpenFile={onOpenFile}
+              linkContext={linkContext}
+              onLiveStreamFrame={onLiveStreamFrame}
+            />
           )}
         </div>
       </div>
@@ -1056,7 +1004,11 @@ function ConversationStreamListInner({
           window.dispatchEvent(
             new CustomEvent("nous:open-inspector-tab", {
               cancelable: true,
-              detail: { tab: "sidechat", toggle: false },
+              detail: {
+                tab: "sidechat",
+                toggle: false,
+                ctx: { sessionId: activeStreamSessionId },
+              },
             }),
           );
         }}

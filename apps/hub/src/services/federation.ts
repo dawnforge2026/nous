@@ -90,11 +90,16 @@ const BUILTIN_FEDERATION_DLP_RULES: readonly BuiltinDlpRule[] = [
   },
   {
     name: "builtin:nous_api_token",
-    regex: /\bnous_(?:enroll_)?[a-f0-9]{16,}\b/i,
+    regex: /\bnous_(?:enroll_|dev_|hk_)?[a-f0-9]{16,}\b/i,
   },
   {
     name: "builtin:extcb_token",
     regex: /\bextcb_[a-f0-9]{16,}\b/i,
+  },
+  {
+    name: "builtin:camelcase_secret_assignment",
+    regex:
+      /(?<!\b(?:const|let|var)\s+)\b(?:(?:callback|access|auth|api|bearer|webhook|refresh|bot)Token|(?:signing|webhook|client|app|api)Secret)["']?\s*[:=]\s*["']?(?!\[REDACTED(?:_[A-Z0-9]+)?\])(?![^\s"'`]*\.\.\.)(?!<)(?!\$\{)(?!\$[A-Z_])(?![A-Za-z_][A-Za-z0-9_.]*\()[A-Za-z0-9_\-.+/@!$%^&*:=]{8,}/i,
   },
   {
     name: "builtin:bearer_token",
@@ -842,11 +847,27 @@ export class FederationService implements FederationServiceFacade {
         });
 
         const firstLane = raceResp.created?.[0];
+        const laneSessionIds = [
+          ...new Set(
+            (raceResp.created ?? [])
+              .map((lane) => lane.sessionId?.trim())
+              .filter((sid): sid is string => Boolean(sid)),
+          ),
+        ];
         const remoteSessionId =
           firstLane?.sessionId?.trim() || raceResp.raceId?.trim() || created.record.remoteSessionId;
         this.ctx.coreDb.db
-          .prepare("UPDATE external_delegations SET remote_session_id = ?, updated_at = ? WHERE id = ?")
-          .run(remoteSessionId, Date.now(), created.record.id);
+          .prepare(
+            `UPDATE external_delegations
+             SET remote_session_id = ?, remote_lane_session_ids_json = ?, updated_at = ?
+             WHERE id = ?`,
+          )
+          .run(
+            remoteSessionId,
+            laneSessionIds.length > 0 ? JSON.stringify(laneSessionIds) : null,
+            Date.now(),
+            created.record.id,
+          );
         const refreshedRecord =
           this.ctx.orchestrator.getExternalDelegation(created.record.id) ?? created.record;
         broadcastExternalDelegationUpdated(this.ctx, refreshedRecord, "created");
@@ -973,6 +994,15 @@ export class FederationService implements FederationServiceFacade {
       });
 
       const effectiveRemoteSessionId = turnReceipt.sessionId?.trim() || remoteSessionId;
+      if (effectiveRemoteSessionId !== remoteSessionId) {
+        this.ctx.coreDb.db
+          .prepare(
+            "UPDATE external_delegations SET remote_session_id = ?, updated_at = ? WHERE id = ?",
+          )
+          .run(effectiveRemoteSessionId, Date.now(), created.record.id);
+      }
+      const latestRecord =
+        this.ctx.orchestrator.getExternalDelegation(created.record.id) ?? created.record;
       return {
         toolCategory: "delegate",
         peerId: peer.id,
@@ -983,9 +1013,9 @@ export class FederationService implements FederationServiceFacade {
         remoteSessionId: effectiveRemoteSessionId,
         ...(turnReceipt.runId ? { remoteRunId: turnReceipt.runId } : {}),
         ...(turnReceipt.jobId ? { remoteJobId: turnReceipt.jobId } : {}),
-        externalDelegationId: created.record.id,
+        externalDelegationId: latestRecord.id,
         callbackUrl,
-        delegation: created.record,
+        delegation: latestRecord,
       };
     } catch (err) {
       const rawErrMsg = err instanceof Error ? err.message : String(err);
@@ -1120,16 +1150,41 @@ export class FederationService implements FederationServiceFacade {
     return null;
   }
 
+  private getPersistedRemoteLaneSessionIds(delegationId: string | undefined): string[] {
+    if (!delegationId) return [];
+    try {
+      const row = this.ctx.coreDb.db
+        .prepare("SELECT remote_lane_session_ids_json FROM external_delegations WHERE id = ?")
+        .get(delegationId) as { remote_lane_session_ids_json?: string | null } | undefined;
+      if (!row?.remote_lane_session_ids_json) return [];
+      const parsed = JSON.parse(row.remote_lane_session_ids_json);
+      if (!Array.isArray(parsed)) return [];
+      return [
+        ...new Set(
+          parsed
+            .map((v) => (typeof v === "string" ? v.trim() : ""))
+            .filter((v): v is string => v.length > 0),
+        ),
+      ];
+    } catch {
+      return [];
+    }
+  }
+
   /**
    * Executes a best-effort `federation.cancel_remote` control-lane outbox effect by invoking
    * `POST /api/v1/sessions/:remoteSessionId/cancel` on the Peer Hub using existing outbound
-   * federation credentials and timeout settings.
+   * federation credentials and timeout settings. For federated races, cancels ALL persisted lanes.
    */
   public async cancelRemoteDelegation(
     payload: FederationCancelRemoteOutboxPayload,
   ): Promise<void> {
-    const remoteSessionId = payload.remoteSessionId?.trim();
-    if (!remoteSessionId) return;
+    const primarySessionId = payload.remoteSessionId?.trim();
+    const persistedLanes = this.getPersistedRemoteLaneSessionIds(payload.externalDelegationId);
+    const targetSessionIds = [
+      ...new Set([...(primarySessionId ? [primarySessionId] : []), ...persistedLanes]),
+    ];
+    if (targetSessionIds.length === 0) return;
 
     const peerEntry = this.findPeerForExternalDelegation({
       remoteHubUrl: payload.remoteHubUrl,
@@ -1146,46 +1201,56 @@ export class FederationService implements FederationServiceFacade {
       return;
     }
 
-    const url = `${peer.hubUrl}/api/v1/sessions/${encodeURIComponent(remoteSessionId)}/cancel`;
-    let res: FederationHttpResponse;
-    try {
-      res = await federationHttpRequest(
-        url,
-        {
-          method: "POST",
-          headers: {
-            authorization: `Bearer ${peerToken}`,
-            "content-type": "application/json",
+    let firstErr: FederationCallbackDeliveryError | null = null;
+    for (const remoteSessionId of targetSessionIds) {
+      const url = `${peer.hubUrl}/api/v1/sessions/${encodeURIComponent(remoteSessionId)}/cancel`;
+      let res: FederationHttpResponse;
+      try {
+        res = await federationHttpRequest(
+          url,
+          {
+            method: "POST",
+            headers: {
+              authorization: `Bearer ${peerToken}`,
+              "content-type": "application/json",
+            },
+            body: JSON.stringify({
+              reason: `parent_cancelled: ${payload.reason || "user_cancelled"}`,
+            }),
+            timeoutMs: DEFAULT_FEDERATION_HTTP_TIMEOUT_MS,
           },
-          body: JSON.stringify({
-            reason: `parent_cancelled: ${payload.reason || "user_cancelled"}`,
-          }),
-          timeoutMs: DEFAULT_FEDERATION_HTTP_TIMEOUT_MS,
-        },
-        this.fetchImpl,
-      );
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      throw new FederationCallbackDeliveryError(
-        `Federation remote cancel network error: ${redactSecrets(msg)}`,
-        { retryable: true, maxAttempts: 3 },
-      );
-    }
+          this.fetchImpl,
+        );
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (!firstErr) {
+          firstErr = new FederationCallbackDeliveryError(
+            `Federation remote cancel network error: ${redactSecrets(msg)}`,
+            { retryable: true, maxAttempts: 3 },
+          );
+        }
+        continue;
+      }
 
-    if (res.ok || res.status === 404) {
-      // Cancelled cleanly or remote session no longer exists
-      return;
-    }
+      if (res.ok || res.status === 404) {
+        continue;
+      }
 
-    const failFast = res.status === 400 || res.status === 401 || res.status === 403;
-    throw new FederationCallbackDeliveryError(
-      `Federation remote cancel rejected with HTTP ${res.status}`,
-      {
-        retryable: !failFast,
-        statusCode: res.status,
-        maxAttempts: failFast ? 1 : 3,
-      },
-    );
+      const failFast = res.status === 400 || res.status === 401 || res.status === 403;
+      if (!firstErr) {
+        firstErr = new FederationCallbackDeliveryError(
+          `Federation remote cancel rejected with HTTP ${res.status}`,
+          {
+            retryable: !failFast,
+            statusCode: res.status,
+            maxAttempts: failFast ? 1 : 3,
+          },
+        );
+      }
+    }
+    if (firstErr) {
+      throw firstErr;
+    }
   }
 
   /**
@@ -1318,68 +1383,208 @@ export class FederationService implements FederationServiceFacade {
 
         summary.checked += 1;
 
-        let effectiveRemoteId = delegation.remoteSessionId;
-        let probedBody: Record<string, unknown> | null = null;
-        let notFound = false;
-        let probeError = false;
+        const persistedLanes = this.getPersistedRemoteLaneSessionIds(delegation.id);
+        const targetLaneIds =
+          persistedLanes.length > 1 ? persistedLanes : [delegation.remoteSessionId];
 
-        const visitedRemoteIds = new Set<string>();
-        for (let hop = 0; hop <= MAX_REMOTE_ROLLOVER_HOPS; hop++) {
-          if (visitedRemoteIds.has(effectiveRemoteId)) break;
-          visitedRemoteIds.add(effectiveRemoteId);
+        const probeSingleRemoteSession = async (
+          startRemoteId: string,
+        ): Promise<{
+          effectiveRemoteId: string;
+          probedBody: Record<string, unknown> | null;
+          notFound: boolean;
+          probeError: boolean;
+        }> => {
+          let effectiveRemoteId = startRemoteId;
+          let probedBody: Record<string, unknown> | null = null;
+          let notFound = false;
+          let probeError = false;
 
-          let res: FederationHttpResponse;
-          try {
-            res = await federationHttpRequest(
-              `${peer.hubUrl}/api/v1/sessions/${encodeURIComponent(effectiveRemoteId)}`,
-              {
-                method: "GET",
-                headers: { authorization: `Bearer ${peerToken}` },
-                timeoutMs: DEFAULT_FEDERATION_HTTP_TIMEOUT_MS,
-              },
-              this.fetchImpl,
-            );
-          } catch {
-            probeError = true;
+          const visitedRemoteIds = new Set<string>();
+          for (let hop = 0; hop <= MAX_REMOTE_ROLLOVER_HOPS; hop++) {
+            if (visitedRemoteIds.has(effectiveRemoteId)) break;
+            visitedRemoteIds.add(effectiveRemoteId);
+
+            let res: FederationHttpResponse;
+            try {
+              res = await federationHttpRequest(
+                `${peer.hubUrl}/api/v1/sessions/${encodeURIComponent(effectiveRemoteId)}`,
+                {
+                  method: "GET",
+                  headers: { authorization: `Bearer ${peerToken}` },
+                  timeoutMs: DEFAULT_FEDERATION_HTTP_TIMEOUT_MS,
+                },
+                this.fetchImpl,
+              );
+            } catch {
+              probeError = true;
+              break;
+            }
+
+            if (res.status === 404) {
+              notFound = true;
+              break;
+            }
+            if (!res.ok) {
+              probeError = true;
+              break;
+            }
+
+            let parsed: unknown;
+            try {
+              parsed = await res.json();
+            } catch {
+              probeError = true;
+              break;
+            }
+            if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+              probeError = true;
+              break;
+            }
+            probedBody = parsed as Record<string, unknown>;
+            const remoteSess =
+              probedBody.session &&
+              typeof probedBody.session === "object" &&
+              !Array.isArray(probedBody.session)
+                ? (probedBody.session as Record<string, unknown>)
+                : null;
+            const rolledOverTo =
+              typeof remoteSess?.rolledOverTo === "string" &&
+              remoteSess.rolledOverTo.trim().length > 0
+                ? remoteSess.rolledOverTo.trim()
+                : null;
+            if (rolledOverTo && !visitedRemoteIds.has(rolledOverTo)) {
+              effectiveRemoteId = rolledOverTo;
+              continue;
+            }
             break;
           }
 
-          if (res.status === 404) {
-            notFound = true;
-            break;
-          }
-          if (!res.ok) {
-            probeError = true;
-            break;
-          }
+          return { effectiveRemoteId, probedBody, notFound, probeError };
+        };
 
-          let parsed: unknown;
-          try {
-            parsed = await res.json();
-          } catch {
-            probeError = true;
-            break;
+        if (targetLaneIds.length > 1) {
+          const laneResults: Array<{
+            effectiveRemoteId: string;
+            probedBody: Record<string, unknown> | null;
+            notFound: boolean;
+            probeError: boolean;
+          }> = [];
+          let anyProbeError = false;
+          for (const laneId of targetLaneIds) {
+            const probed = await probeSingleRemoteSession(laneId);
+            laneResults.push(probed);
+            if (probed.probeError) anyProbeError = true;
           }
-          if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-            probeError = true;
-            break;
+          const updatedLaneIds = laneResults.map((r) => r.effectiveRemoteId);
+          const lanesChanged = updatedLaneIds.some((id, idx) => id !== targetLaneIds[idx]);
+          if (lanesChanged) {
+            this.ctx.coreDb.db
+              .prepare(
+                `UPDATE external_delegations
+                 SET remote_session_id = ?, remote_lane_session_ids_json = ?, updated_at = ?
+                 WHERE id = ?`,
+              )
+              .run(updatedLaneIds[0] ?? delegation.remoteSessionId, JSON.stringify(updatedLaneIds), now, delegation.id);
           }
-          probedBody = parsed as Record<string, unknown>;
-          const remoteSess =
-            probedBody.session &&
-            typeof probedBody.session === "object" &&
-            !Array.isArray(probedBody.session)
-              ? (probedBody.session as Record<string, unknown>)
-              : null;
-          const rolledOverTo =
-            typeof remoteSess?.rolledOverTo === "string" && remoteSess.rolledOverTo.trim().length > 0
-              ? remoteSess.rolledOverTo.trim()
-              : null;
-          if (rolledOverTo && !visitedRemoteIds.has(rolledOverTo)) {
-            effectiveRemoteId = rolledOverTo;
+          if (anyProbeError) {
+            summary.failedProbeIds.push(delegation.id);
             continue;
           }
-          break;
+          let anyActive = false;
+          let completedLanes = 0;
+          let cancelledLanes = 0;
+          let failedLanes = 0;
+          for (const lr of laneResults) {
+            if (lr.notFound) {
+              failedLanes += 1;
+              continue;
+            }
+            const body = lr.probedBody!;
+            const remoteSess =
+              body.session && typeof body.session === "object" && !Array.isArray(body.session)
+                ? (body.session as Record<string, unknown>)
+                : body;
+            const pendingAsyncObj =
+              body.pendingAsyncContinuation &&
+              typeof body.pendingAsyncContinuation === "object" &&
+              !Array.isArray(body.pendingAsyncContinuation)
+                ? (body.pendingAsyncContinuation as { waiting?: unknown })
+                : null;
+            const hasPending =
+              body.hasPendingAsyncContinuation === true ||
+              remoteSess.hasPendingAsyncContinuation === true ||
+              pendingAsyncObj?.waiting === true;
+            const rawStatus =
+              typeof remoteSess.status === "string" ? remoteSess.status.trim().toLowerCase() : "";
+            const rawDerived =
+              typeof remoteSess.derivedState === "string"
+                ? remoteSess.derivedState.trim().toLowerCase()
+                : typeof body.derivedState === "string"
+                  ? body.derivedState.trim().toLowerCase()
+                  : "";
+            if (
+              hasPending ||
+              ACTIVE_REMOTE_SESSION_STATUSES.has(rawStatus) ||
+              ACTIVE_REMOTE_DERIVED_STATES.has(rawDerived) ||
+              !TERMINAL_REMOTE_SESSION_STATUSES.has(rawStatus)
+            ) {
+              anyActive = true;
+              break;
+            }
+            if (rawStatus === "cancelled") cancelledLanes += 1;
+            else if (
+              rawStatus === "error" ||
+              rawStatus === "failed" ||
+              rawStatus === "interrupted_unknown" ||
+              rawDerived === "error"
+            ) {
+              failedLanes += 1;
+            } else {
+              completedLanes += 1;
+            }
+          }
+          if (anyActive) {
+            summary.skippedActiveIds.push(delegation.id);
+            continue;
+          }
+          const raceStatus: Extract<ExternalDelegationStatus, "completed" | "failed" | "cancelled"> =
+            completedLanes > 0
+              ? "completed"
+              : cancelledLanes === laneResults.length
+                ? "cancelled"
+                : "failed";
+          const updated = this.ctx.orchestrator.updateExternalDelegation(delegation.id, {
+            status: raceStatus,
+            summary: `Reconciled federated race (${completedLanes} completed, ${failedLanes} failed, ${cancelledLanes} cancelled across ${laneResults.length} lanes)`,
+            evaluateWakeup: true,
+          });
+          if (!updated) continue;
+          summary.reconciledIds.push(delegation.id);
+          broadcastExternalDelegationUpdated(this.ctx, updated.record, "updated");
+          if (updated.shouldWakeParent) {
+            const wake = await dispatchExternalDelegationWakeup(
+              this.ctx,
+              updated.record.parentSessionId,
+              updated.wakeRecords,
+            );
+            if (wake.woke && wake.targetSessionId) {
+              summary.wokeParentSessionIds.push(wake.targetSessionId);
+            }
+          }
+          continue;
+        }
+
+        const singleProbe = await probeSingleRemoteSession(delegation.remoteSessionId);
+        const { effectiveRemoteId, probedBody, notFound, probeError } = singleProbe;
+
+        if (effectiveRemoteId !== delegation.remoteSessionId) {
+          // Persist remote rollover target so future liveness checks & remote cancels target the successor session
+          this.ctx.coreDb.db
+            .prepare(
+              "UPDATE external_delegations SET remote_session_id = ?, updated_at = ? WHERE id = ?",
+            )
+            .run(effectiveRemoteId, now, delegation.id);
         }
 
         if (probeError) {

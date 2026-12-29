@@ -713,6 +713,7 @@ export function ObservatoryView({
     useState<MemoryConsolidationSummary | null>(null);
   const [consolidationUnsupported, setConsolidationUnsupported] = useState(false);
   const [loadingConsolidations, setLoadingConsolidations] = useState(false);
+  const [consolidationsError, setConsolidationsError] = useState<string | null>(null);
   const [runningMemoryGc, setRunningMemoryGc] = useState(false);
   const [lastMemoryGcResult, setLastMemoryGcResult] = useState<MemoryGcResponse | null>(null);
   const [revertingCommitSha, setRevertingCommitSha] = useState<string | null>(null);
@@ -721,6 +722,7 @@ export function ObservatoryView({
   const loadConsolidations = useCallback(
     async (signal?: AbortSignal) => {
       setLoadingConsolidations(true);
+      setConsolidationsError(null);
       try {
         const res = await fetchMemoryConsolidations(hubUrl, { limit: 20, signal });
         if (!signal?.aborted) {
@@ -728,8 +730,12 @@ export function ObservatoryView({
           setConsolidationSummary(res.summary);
           setConsolidationUnsupported(Boolean(res.unsupported));
         }
-      } catch {
-        // Non-fatal on older Hubs or aborted requests
+      } catch (err) {
+        if (signal?.aborted || (err instanceof DOMException && err.name === "AbortError")) return;
+        const msg = err instanceof Error ? err.message : "加载记忆整合记录失败";
+        if (!/\b404\b/.test(msg)) {
+          setConsolidationsError(msg);
+        }
       } finally {
         if (!signal?.aborted) setLoadingConsolidations(false);
       }
@@ -798,6 +804,7 @@ export function ObservatoryView({
   // USD Cost Budgets state
   const [budgetStatus, setBudgetStatus] = useState<CostBudgetStatusResponse | null>(null);
   const [loadingBudgets, setLoadingBudgets] = useState(false);
+  const [budgetsError, setBudgetsError] = useState<string | null>(null);
   const [showNewBudgetForm, setShowNewBudgetForm] = useState(false);
   const [newBudgetScope, setNewBudgetScope] = useState<CostBudgetScopeType>("global");
   const [newBudgetScopeId, setNewBudgetScopeId] = useState("");
@@ -811,11 +818,16 @@ export function ObservatoryView({
   const loadBudgets = useCallback(
     async (signal?: AbortSignal) => {
       setLoadingBudgets(true);
+      setBudgetsError(null);
       try {
         const res = await fetchCostBudgetsStatus(hubUrl, { signal });
         if (!signal?.aborted) setBudgetStatus(res);
-      } catch {
-        // Non-fatal on older Hubs or aborted requests
+      } catch (err) {
+        if (signal?.aborted || (err instanceof DOMException && err.name === "AbortError")) return;
+        const msg = err instanceof Error ? err.message : "加载费用预算状态失败";
+        if (!/\b404\b/.test(msg)) {
+          setBudgetsError(msg);
+        }
       } finally {
         if (!signal?.aborted) setLoadingBudgets(false);
       }
@@ -1448,7 +1460,7 @@ export function ObservatoryView({
                     </div>
                   </div>
 
-                  {/* Crisp Headline Metrics Row */}
+                  {/* Crisp Headline Metrics Row (Balanced 4-column KPI strip) */}
                   <div className="v2-obs-kpi-strip">
                     {[
                       {
@@ -1466,14 +1478,6 @@ export function ObservatoryView({
                         value: `${safeCacheHitPct}%`,
                         accent: "var(--text-primary)",
                       },
-                      {
-                        label: "预估费用 (USD)",
-                        value:
-                          typeof activeOverview?.tokens.estimatedCostUsd === "number"
-                            ? `$${activeOverview.tokens.estimatedCostUsd.toFixed(4)}`
-                            : "--",
-                        accent: "var(--text-secondary)",
-                      },
                     ].map((metric) => (
                       <div key={metric.label} style={{ minWidth: 0 }}>
                         <div className="v2-obs-kpi-label">{metric.label}</div>
@@ -1487,7 +1491,11 @@ export function ObservatoryView({
                         className="v2-obs-kpi-label"
                         style={{ display: "inline-flex", alignItems: "center", gap: 4 }}
                       >
-                        <span>参考估算花费</span>
+                        <span>
+                          {typeof activeOverview?.tokens.estimatedCostUsd === "number"
+                            ? "预估费用 (USD)"
+                            : "参考估算花费"}
+                        </span>
                         <Popover.Root
                           open={ratePopoverOpen}
                           onOpenChange={(nextOpen) => {
@@ -1511,14 +1519,11 @@ export function ObservatoryView({
                             <Popover.Content
                               align="end"
                               sideOffset={6}
+                              collisionPadding={{ top: 42, right: 12, bottom: 12, left: 12 }}
+                              className="radix-menu nous-popover"
                               style={{
-                                zIndex: 1200,
                                 width: 256,
                                 padding: 12,
-                                borderRadius: "var(--radius-md)",
-                                background: "var(--bg-surface)",
-                                border: "1px solid var(--border-strong)",
-                                boxShadow: "var(--shadow-md)",
                                 display: "flex",
                                 flexDirection: "column",
                                 gap: 8,
@@ -1616,9 +1621,15 @@ export function ObservatoryView({
                       <div
                         className="v2-obs-kpi-value mono"
                         style={{ color: "var(--text-primary)" }}
-                        title={`客户端参考估算：净增 $${pricingRates.uncachedInputPerMillionUsd}/1M · 缓存 $${pricingRates.cachedInputPerMillionUsd}/1M · 输出 $${pricingRates.outputPerMillionUsd}/1M`}
+                        title={
+                          typeof activeOverview?.tokens.estimatedCostUsd === "number"
+                            ? `Hub 预估 $${activeOverview.tokens.estimatedCostUsd.toFixed(4)} · 前端参考估算 ${formatEstimatedUsd(estimatedUsdSpend)}（净增 $${pricingRates.uncachedInputPerMillionUsd}/1M · 缓存 $${pricingRates.cachedInputPerMillionUsd}/1M · 输出 $${pricingRates.outputPerMillionUsd}/1M）`
+                            : `客户端参考估算：净增 $${pricingRates.uncachedInputPerMillionUsd}/1M · 缓存 $${pricingRates.cachedInputPerMillionUsd}/1M · 输出 $${pricingRates.outputPerMillionUsd}/1M`
+                        }
                       >
-                        {formatEstimatedUsd(estimatedUsdSpend)}
+                        {typeof activeOverview?.tokens.estimatedCostUsd === "number"
+                          ? `$${activeOverview.tokens.estimatedCostUsd.toFixed(4)}`
+                          : formatEstimatedUsd(estimatedUsdSpend)}
                       </div>
                     </div>
                   </div>
@@ -1945,6 +1956,7 @@ export function ObservatoryView({
                       onClick={() => void loadBudgets()}
                       disabled={loadingBudgets}
                       title="刷新费用预算状态"
+                      aria-label="刷新费用预算状态"
                     >
                       <RefreshCw size={12} className={loadingBudgets ? "animate-spin" : undefined} />
                     </button>
@@ -1960,12 +1972,39 @@ export function ObservatoryView({
                   </div>
                 </div>
 
+                {budgetsError && (
+                  <div
+                    role="alert"
+                    data-testid="observatory-budgets-error"
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 8,
+                      padding: "8px 10px",
+                      borderRadius: "var(--radius-sm)",
+                      background: "var(--status-danger-bg)",
+                      color: "var(--status-danger)",
+                      fontSize: 12,
+                    }}
+                  >
+                    <span>加载费用预算状态失败：{budgetsError}</span>
+                    <button
+                      type="button"
+                      className="ui-btn ui-btn-xs"
+                      onClick={() => void loadBudgets()}
+                    >
+                      重试
+                    </button>
+                  </div>
+                )}
+
                 {showNewBudgetForm && (
                   <div
                     data-testid="observatory-budget-create-form"
                     style={{
                       display: "grid",
-                      gridTemplateColumns: "repeat(auto-fit, minmax(120px, 1fr))",
+                      gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 130px), 1fr))",
                       gap: 8,
                       padding: 10,
                       borderRadius: "var(--radius-sm)",
@@ -1977,8 +2016,7 @@ export function ObservatoryView({
                     <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 11, color: "var(--text-muted)" }}>
                       <span>作用范围</span>
                       <select
-                        className="ui-input"
-                        style={{ height: 28, fontSize: 12 }}
+                        className="ui-select ui-select-sm"
                         value={newBudgetScope}
                         onChange={(e) => {
                           setNewBudgetScope(e.target.value as CostBudgetScopeType);
@@ -1995,8 +2033,7 @@ export function ObservatoryView({
                         <span>{newBudgetScope === "bot" ? "目标 Bot" : "Workstream ID"}</span>
                         {newBudgetScope === "bot" ? (
                           <select
-                            className="ui-input"
-                            style={{ height: 28, fontSize: 12 }}
+                            className="ui-select ui-select-sm"
                             value={newBudgetScopeId}
                             onChange={(e) => setNewBudgetScopeId(e.target.value)}
                           >
@@ -2019,8 +2056,7 @@ export function ObservatoryView({
                     <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 11, color: "var(--text-muted)" }}>
                       <span>周期 (UTC)</span>
                       <select
-                        className="ui-input"
-                        style={{ height: 28, fontSize: 12 }}
+                        className="ui-select ui-select-sm"
                         value={newBudgetWindow}
                         onChange={(e) => setNewBudgetWindow(e.target.value as CostBudgetWindow)}
                       >
@@ -2055,8 +2091,7 @@ export function ObservatoryView({
                     <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 11, color: "var(--text-muted)" }}>
                       <span>超限动作</span>
                       <select
-                        className="ui-input"
-                        style={{ height: 28, fontSize: 12 }}
+                        className="ui-select ui-select-sm"
                         value={newBudgetAction}
                         onChange={(e) => setNewBudgetAction(e.target.value as CostBudgetAction)}
                       >
@@ -2092,7 +2127,7 @@ export function ObservatoryView({
                     尚未配置 USD 费用预算守卫。点击「新增预算」为全局、单个 Bot 或需求设置日/月预算上限。
                   </div>
                 ) : (
-                  <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(260px, 1fr))", gap: 8 }}>
+                  <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(min(100%, 240px), 1fr))", gap: 8 }}>
                     {budgetStatus.budgets.map((b) => {
                       const cap = b.hardLimitUsd ?? b.softWarnUsd ?? 0;
                       const pct = Math.min(100, Math.max(0, b.utilizationPct ?? (cap > 0 ? (b.currentSpendUsd / cap) * 100 : 0)));
@@ -2135,6 +2170,7 @@ export function ObservatoryView({
                                 disabled={busyBudgetId === b.id}
                                 onClick={() => void handleToggleBudget(b.id, !b.enabled)}
                                 title={b.enabled ? "暂停该预算规则" : "启用该预算规则"}
+                                aria-label={b.enabled ? "暂停该预算规则" : "启用该预算规则"}
                               >
                                 {b.enabled ? <Pause size={11} /> : <Play size={11} />}
                               </button>
@@ -2144,6 +2180,7 @@ export function ObservatoryView({
                                 disabled={busyBudgetId === b.id}
                                 onClick={() => void handleDeleteBudget(b.id)}
                                 title="删除预算规则"
+                                aria-label="删除预算规则"
                               >
                                 <Trash2 size={11} />
                               </button>
@@ -2762,6 +2799,32 @@ export function ObservatoryView({
                     )}
 
                     {/* Recent Consolidation Runs Table */}
+                    {consolidationsError && (
+                      <div
+                        role="alert"
+                        data-testid="observatory-consolidations-error"
+                        style={{
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                          gap: 8,
+                          padding: "8px 10px",
+                          borderRadius: "var(--radius-sm)",
+                          background: "var(--status-danger-bg)",
+                          color: "var(--status-danger)",
+                          fontSize: 12,
+                        }}
+                      >
+                        <span>加载记忆整合记录失败：{consolidationsError}</span>
+                        <button
+                          type="button"
+                          className="ui-btn ui-btn-xs"
+                          onClick={() => void loadConsolidations()}
+                        >
+                          重试
+                        </button>
+                      </div>
+                    )}
                     {loadingConsolidations && consolidationRuns.length === 0 ? (
                       <div style={{ fontSize: 12.5, color: "var(--text-muted)", padding: "8px 2px" }}>
                         正在加载记忆整合记录...
@@ -2949,38 +3012,42 @@ export function ObservatoryView({
                   flexWrap: "wrap",
                 }}
               >
-                <div className="nous-segmented" role="tablist" aria-label="异常状态筛选">
-                  {(
-                    [
-                      { id: "open", label: `待处理 (${anomalySummary?.byStatus?.open ?? 0})` },
-                      {
-                        id: "acknowledged",
-                        label: `已确认 (${anomalySummary?.byStatus?.acknowledged ?? 0})`,
-                      },
-                      { id: "resolved", label: `已解决 (${anomalySummary?.byStatus?.resolved ?? 0})` },
-                      { id: "dismissed", label: `已忽略 (${anomalySummary?.byStatus?.dismissed ?? 0})` },
-                      { id: "all", label: `全部 (${anomalySummary?.total ?? 0})` },
-                    ] as const
-                  ).map((st) => (
-                    <button
-                      key={st.id}
-                      type="button"
-                      role="tab"
-                      aria-selected={anomalyStatusFilter === st.id}
-                      className="nous-segmented-item"
-                      data-active={anomalyStatusFilter === st.id}
-                      onClick={() => setAnomalyStatusFilter(st.id)}
-                    >
-                      {st.label}
-                    </button>
-                  ))}
+                <div className="nous-scroll-tabs-wrap" style={{ maxWidth: "100%" }}>
+                  <div className="nous-scroll-tabs">
+                    <div className="nous-segmented" role="tablist" aria-label="异常状态筛选">
+                      {(
+                        [
+                          { id: "open", label: `待处理 (${anomalySummary?.byStatus?.open ?? 0})` },
+                          {
+                            id: "acknowledged",
+                            label: `已确认 (${anomalySummary?.byStatus?.acknowledged ?? 0})`,
+                          },
+                          { id: "resolved", label: `已解决 (${anomalySummary?.byStatus?.resolved ?? 0})` },
+                          { id: "dismissed", label: `已忽略 (${anomalySummary?.byStatus?.dismissed ?? 0})` },
+                          { id: "all", label: `全部 (${anomalySummary?.total ?? 0})` },
+                        ] as const
+                      ).map((st) => (
+                        <button
+                          key={st.id}
+                          type="button"
+                          role="tab"
+                          aria-selected={anomalyStatusFilter === st.id}
+                          className="nous-segmented-item"
+                          data-active={anomalyStatusFilter === st.id}
+                          onClick={() => setAnomalyStatusFilter(st.id)}
+                        >
+                          {st.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
                 </div>
 
                 <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                   <select
                     aria-label="严重级别筛选"
-                    className="ui-input"
-                    style={{ height: 30, fontSize: 12, padding: "0 8px", width: "auto" }}
+                    className="ui-select ui-select-sm"
+                    style={{ height: 30, minHeight: 30, width: "auto" }}
                     value={anomalySeverityFilter}
                     onChange={(e) =>
                       setAnomalySeverityFilter(e.target.value as AgentAnomalySeverity | "all")
@@ -2994,8 +3061,8 @@ export function ObservatoryView({
 
                   <select
                     aria-label="异常类型筛选"
-                    className="ui-input"
-                    style={{ height: 30, fontSize: 12, padding: "0 8px", width: "auto" }}
+                    className="ui-select ui-select-sm"
+                    style={{ height: 30, minHeight: 30, width: "auto" }}
                     value={anomalyKindFilter}
                     onChange={(e) =>
                       setAnomalyKindFilter(e.target.value as AgentAnomalyKind | "all")

@@ -418,13 +418,27 @@ impl<D: DesktopCuaDriver> Router<D> {
         let result = match capture {
             ScreenshotCapture::Encoded(res) => res,
             ScreenshotCapture::Raw(raw) => {
+                let is_cropped = window
+                    .as_ref()
+                    .map(|w| {
+                        (w.bounds.x - raw.window_bounds_logical.x).abs() > 0.5
+                            || (w.bounds.y - raw.window_bounds_logical.y).abs() > 0.5
+                            || (w.bounds.width - raw.window_bounds_logical.width).abs() > 0.5
+                            || (w.bounds.height - raw.window_bounds_logical.height).abs() > 0.5
+                    })
+                    .unwrap_or(false);
+
                 let mut combined_redactions = raw.redaction_rects;
-                if combined_redactions.is_empty() && !cached_pw_rects.is_empty() && !params.full_screen
+                if combined_redactions.is_empty()
+                    && !cached_pw_rects.is_empty()
+                    && !params.full_screen
+                    && !is_cropped
                 {
                     combined_redactions.extend(cached_pw_rects);
                 }
 
-                let annotations = if raw.annotations.is_empty() && !params.full_screen {
+                let annotations = if raw.annotations.is_empty() && !params.full_screen && !is_cropped
+                {
                     cached_annotations
                 } else {
                     raw.annotations
