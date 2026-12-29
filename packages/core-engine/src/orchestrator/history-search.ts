@@ -1352,6 +1352,7 @@ export class HistorySearchService {
    * 30-day cold compaction: shrinks oversized tool_result payloads on closed sessions to keep SQLite compact.
    */
   public compactColdToolResults(olderThanMs = 30 * 24 * 60 * 60 * 1000, now = Date.now()): number {
+    if (!Number.isFinite(olderThanMs) || olderThanMs <= 0) return 0;
     const cutoff = now - olderThanMs;
     const rows = this.ctx.coreDb.db
       .prepare(
