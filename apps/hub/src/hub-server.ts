@@ -122,6 +122,7 @@ import { LifecycleService } from "./services/lifecycle-service.js";
 import {
   ConsolidatorPlanSchema,
   deriveConsolidationDetailStatus,
+  detectPolicyDenialSelfBanOp,
   matchesUserMemoryOrCorrectionCue,
   MemoryConsolidatorService,
   parseConsolidationPlanText,
@@ -256,6 +257,7 @@ export {
   MAX_LEASES_PER_SESSION,
   ConsolidatorPlanSchema,
   deriveConsolidationDetailStatus,
+  detectPolicyDenialSelfBanOp,
   matchesUserMemoryOrCorrectionCue,
   MemoryConsolidatorService,
   MemoryService,

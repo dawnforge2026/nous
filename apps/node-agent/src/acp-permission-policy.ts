@@ -98,8 +98,13 @@ const SHELL_ENV_PREFIX_SRC = `(?:(?:(?:\\/[a-z0-9._-]+)+\\/)?env(?:\\s+(?:-[a-zA
 const SHELL_ASSIGN_PREFIX_SRC = `(?:[A-Za-z_][A-Za-z0-9_]*=(?:[^\\s"'\`;&|]*|"[^"\\r\\n]*"|'[^'\\r\\n]*')\\s+)*`;
 const CMD_POS_PREFIX_SRC = `(?:^|[;&|]\\s*)${SHELL_ASSIGN_PREFIX_SRC}${SHELL_ENV_PREFIX_SRC}(?:(?:\\/[a-z0-9._-]+)+\\/)?`;
 
+const PRIVILEGE_ESCALATION_RE = new RegExp(`${CMD_POS_PREFIX_SRC}(?:sudo|doas)\\s+`, "i");
+
 /**
  * Default high-risk command rules evaluated against quote-aware, command-position-anchored shell text.
+ * - `privilege_escalation` (`sudo`/`doas`) is evaluated per segment so pure read-only `sudo` capability
+ *   probes (`sudo -n true`, `sudo -n -v`, `sudo -l`, `sudo -ll`, `sudo -V`, `sudo --version`) can be
+ *   exempted while every actual privileged command execution remains immutable Hard L2.
  * - `git push` is classified separately into `git_push_dangerous` (Hard L2) vs `git_push_feature` (Soft L2).
  * - `rm -rf`, PowerShell `Remove-Item -Recurse -Force`, and Windows `rmdir /s` are evaluated separately
  *   with cross-platform safe temp/clean root validation.
@@ -120,11 +125,6 @@ const DEFAULT_HIGH_RISK_L2_RULES: readonly HighRiskL2Rule[] = [
       `\\bgit${GIT_GLOBAL_OPTS_SRC}\\s+clean${GIT_SUBCMD_FLAGS_SRC}\\s+(?:-[a-zA-Z]*f[a-zA-Z]*|--force\\b)`,
       "i",
     ),
-  },
-  {
-    id: "privilege_escalation",
-    riskTier: "hard_l2",
-    pattern: new RegExp(`${CMD_POS_PREFIX_SRC}(?:sudo|doas)\\s+`, "i"),
   },
   {
     id: "system_destructive_cmd",
@@ -1039,6 +1039,143 @@ function classifyGitPushSegment(
   return classifyGitPushTokens(tokens.slice(gitIdx + 1), protectedBranchPatterns, currentBranch);
 }
 
+const SHELL_REDIR_STANDALONE_OP_RE = /^(?:\d+)?(?:>>?|>\||>&|&>>?|<<?|<&|<<<|<>)$/;
+const SHELL_REDIR_ATTACHED_TOKEN_RE = /^(?:\d+)?(?:>>?|>\||>&|&>>?|<<?|<&|<<<|<>).+$/;
+
+const HARMLESS_SUDO_PROBE_REDIR_RE =
+  /^(?:(?:[012&])?>&[012-]|(?:[012&])?>>?\/dev\/null|<\/dev\/null)$/i;
+
+/**
+ * Returns `true` ONLY for pure read-only / no-op `sudo` capability probes:
+ * `sudo -n true`, `sudo -n -v`, `sudo -l`, `sudo -ll`, `sudo -V`, `sudo --version`
+ * (plus equivalent `--non-interactive`/`--validate`/`--list` flag forms and harmless null/fd redirections).
+ * Every actual command execution via `sudo` or ANY `doas` invocation returns `false` (fail-closed Hard L2).
+ */
+function isReadOnlySudoCapabilityProbe(rawSegment: string): boolean {
+  if (!rawSegment.trim()) return false;
+  // Fail-closed on command substitution, backticks, `$IFS`, or variable expansion
+  if (
+    rawSegment.includes("$(") ||
+    rawSegment.includes("`") ||
+    IFS_EXPANSION_RE.test(rawSegment) ||
+    rawSegment.includes("$")
+  ) {
+    return false;
+  }
+
+  const tokWithOffsets = tokenizeShellWordsWithOffsets(rawSegment);
+  if (tokWithOffsets.length < 2) return false;
+  const words = tokWithOffsets.map((t) => t.word);
+  const startIdx = skipLeadingWrapperTokens(words, { unwrapPrivilege: false });
+  if (startIdx >= tokWithOffsets.length) return false;
+
+  // Reject quoted/escaped verb obfuscation (e.g. `su"do"`)
+  const rawVerbSlice = rawSegment.slice(tokWithOffsets[startIdx]!.start, tokWithOffsets[startIdx]!.end);
+  if (/['"\\]/.test(rawVerbSlice)) return false;
+
+  const verbBase = rawVerbSlice.replace(/^.*[/\\]/, "").toLowerCase();
+  if (verbBase !== "sudo") return false;
+
+  const rawArgs = words.slice(startIdx + 1);
+  const cleanArgs: string[] = [];
+  for (let i = 0; i < rawArgs.length; i++) {
+    const tok = rawArgs[i]!;
+    if (HARMLESS_SUDO_PROBE_REDIR_RE.test(tok)) {
+      continue;
+    }
+    if (/^(?:[012&])?>>?$/.test(tok) && rawArgs[i + 1] === "/dev/null") {
+      i++;
+      continue;
+    }
+    if (SHELL_REDIR_STANDALONE_OP_RE.test(tok) || SHELL_REDIR_ATTACHED_TOKEN_RE.test(tok)) {
+      return false;
+    }
+    cleanArgs.push(tok);
+  }
+
+  if (cleanArgs.length === 0) return false;
+
+  // 1. Version probe: `sudo -V` / `sudo --version`
+  if (cleanArgs.length === 1 && (cleanArgs[0] === "-V" || cleanArgs[0] === "--version")) {
+    return true;
+  }
+
+  let hasNonInteractive = false;
+  let hasList = false;
+  let hasValidate = false;
+  let afterDoubleDash = false;
+  const operands: string[] = [];
+
+  for (const arg of cleanArgs) {
+    if (!afterDoubleDash) {
+      if (arg === "--") {
+        afterDoubleDash = true;
+        continue;
+      }
+      if (arg === "-n" || arg === "--non-interactive") {
+        hasNonInteractive = true;
+        continue;
+      }
+      if (arg === "-l" || arg === "-ll" || arg === "--list") {
+        hasList = true;
+        continue;
+      }
+      if (arg === "-v" || arg === "--validate") {
+        hasValidate = true;
+        continue;
+      }
+      if (arg.startsWith("-") && !arg.startsWith("--") && arg.length > 2) {
+        const body = arg.slice(1);
+        if (/^[nlv]+$/.test(body)) {
+          if (body.includes("n")) hasNonInteractive = true;
+          if (body.includes("l")) hasList = true;
+          if (body.includes("v")) hasValidate = true;
+          continue;
+        }
+        return false;
+      }
+      if (arg.startsWith("-")) {
+        return false;
+      }
+    }
+    operands.push(arg);
+  }
+
+  // 2. Privilege list probe: `sudo -l`, `sudo -ll`, `sudo -n -l`, `sudo -n --list` (no extra command operands)
+  if (hasList && !hasValidate && operands.length === 0) {
+    return true;
+  }
+
+  // 3. Non-interactive credential check: `sudo -n -v`, `sudo -nv`, `sudo --non-interactive --validate`
+  if (hasNonInteractive && hasValidate && !hasList && operands.length === 0) {
+    return true;
+  }
+
+  // 4. Non-interactive no-op check: `sudo -n true` (or `/bin/true`, `/usr/bin/true`)
+  if (
+    hasNonInteractive &&
+    !hasList &&
+    !hasValidate &&
+    operands.length === 1 &&
+    (operands[0] === "true" || operands[0] === "/bin/true" || operands[0] === "/usr/bin/true")
+  ) {
+    return true;
+  }
+
+  return false;
+}
+
+function stripShellRedirectionTokenAt(tokens: readonly string[], idx: number): number {
+  const tok = tokens[idx]!;
+  if (SHELL_REDIR_STANDALONE_OP_RE.test(tok)) {
+    return idx + 1 < tokens.length ? 2 : 1;
+  }
+  if (SHELL_REDIR_ATTACHED_TOKEN_RE.test(tok)) {
+    return 1;
+  }
+  return 0;
+}
+
 function classifyGitPushTokens(
   afterGit: string[],
   protectedBranchPatterns: readonly string[],
@@ -1046,6 +1183,11 @@ function classifyGitPushTokens(
 ): GitPushClassification | null {
   let idx = 0;
   while (idx < afterGit.length) {
+    const redirSkip = stripShellRedirectionTokenAt(afterGit, idx);
+    if (redirSkip > 0) {
+      idx += redirSkip;
+      continue;
+    }
     const a = afterGit[idx]!;
     if (GIT_GLOBAL_VALUE_FLAGS.has(a)) {
       idx += 2;
@@ -1069,6 +1211,11 @@ function classifyGitPushTokens(
   let afterDoubleDash = false;
 
   for (let i = 0; i < pushArgs.length; i++) {
+    const redirSkip = stripShellRedirectionTokenAt(pushArgs, i);
+    if (redirSkip > 0) {
+      i += redirSkip - 1;
+      continue;
+    }
     const a = pushArgs[i]!;
     if (!afterDoubleDash && a === "--") {
       afterDoubleDash = true;
@@ -1653,12 +1800,20 @@ function stripSegmentWrappers(
   return seg.slice(tokWithOffsets[idx]!.start);
 }
 
-function extractInlineShellScriptFromSegment(seg: string): string | null {
-  const words = tokenizeSimpleShellWords(seg);
+interface InlineShellScriptSpan {
+  script: string;
+  start: number;
+  end: number;
+  verb: string;
+}
+
+function extractInlineShellScriptSpan(seg: string): InlineShellScriptSpan | null {
+  const tokWithOffsets = tokenizeShellWordsWithOffsets(seg);
+  if (tokWithOffsets.length === 0) return null;
+  const words = tokWithOffsets.map((t) => t.word);
   const idx = skipLeadingWrapperTokens(words, { unwrapPrivilege: true });
   if (idx >= words.length) return null;
   const verb = words[idx]!.replace(/^.*[/\\]/, "").toLowerCase().replace(/\.exe$/, "");
-  const args = words.slice(idx + 1);
   if (
     verb === "sh" ||
     verb === "bash" ||
@@ -1668,36 +1823,56 @@ function extractInlineShellScriptFromSegment(seg: string): string | null {
     verb === "fish" ||
     verb === "ash"
   ) {
-    for (let i = 0; i < args.length; i++) {
-      const a = args[i]!;
+    for (let i = idx + 1; i < words.length; i++) {
+      const a = words[i]!;
       if (a === "--") break;
-      if ((a === "-c" || a === "-lc" || /^-[a-zA-Z]*c$/.test(a)) && args[i + 1] !== undefined) {
-        return args[i + 1]!;
+      if ((a === "-c" || a === "-lc" || /^-[a-zA-Z]*c$/.test(a)) && i + 1 < words.length) {
+        const scriptTok = tokWithOffsets[i + 1]!;
+        return { script: scriptTok.word, start: scriptTok.start, end: scriptTok.end, verb };
       }
     }
     return null;
   }
   if (verb === "powershell" || verb === "pwsh") {
-    for (let i = 0; i < args.length; i++) {
-      const lower = args[i]!.toLowerCase();
-      if ((lower === "-c" || lower === "-command") && args[i + 1] !== undefined) {
-        return args[i + 1]!;
+    for (let i = idx + 1; i < words.length; i++) {
+      const lower = words[i]!.toLowerCase();
+      if ((lower === "-c" || lower === "-command") && i + 1 < words.length) {
+        const scriptTok = tokWithOffsets[i + 1]!;
+        return { script: scriptTok.word, start: scriptTok.start, end: scriptTok.end, verb };
       }
     }
     return null;
   }
   if (verb === "cmd") {
-    for (let i = 0; i < args.length; i++) {
-      if (args[i]!.toLowerCase() === "/c" && args[i + 1] !== undefined) {
-        return args.slice(i + 1).join(" ");
+    for (let i = idx + 1; i < words.length; i++) {
+      if (words[i]!.toLowerCase() === "/c" && i + 1 < words.length) {
+        const firstArg = tokWithOffsets[i + 1]!;
+        const lastArg = tokWithOffsets[tokWithOffsets.length - 1]!;
+        return {
+          script: words.slice(i + 1).join(" "),
+          start: firstArg.start,
+          end: lastArg.end,
+          verb,
+        };
       }
     }
     return null;
   }
-  if (verb === "eval" && args.length > 0) {
-    return args.join(" ");
+  if (verb === "eval" && idx + 1 < words.length) {
+    const firstArg = tokWithOffsets[idx + 1]!;
+    const lastArg = tokWithOffsets[tokWithOffsets.length - 1]!;
+    return {
+      script: words.slice(idx + 1).join(" "),
+      start: firstArg.start,
+      end: lastArg.end,
+      verb,
+    };
   }
   return null;
+}
+
+function extractInlineShellScriptFromSegment(seg: string): string | null {
+  return extractInlineShellScriptSpan(seg)?.script ?? null;
 }
 
 function extractSegmentCommandVerb(seg: string): string {
@@ -2079,12 +2254,122 @@ const INLINE_SQL_CLIENT_VERBS = new Set([
  * - Non-standalone word-glued quotes (`r"m"`, `-""rf`, `mkf"s"`) stay UNMASKED so obfuscation is caught.
  * - Unescaped `$(...)` and `` `...` `` command substitutions inside double quotes stay UNMASKED!
  */
+/**
+ * Masks the inline script argument span of an inline shell wrapper (`bash -lc '...'`, `sh -c "..."`,
+ * `pwsh -Command '...'`, `cmd /c ...`) in the outer segment when `scanNormalizedTextForL2` will
+ * recursively analyze the unwrapped script (at `depth < 4`).
+ * Keeps the outer command verb, leading wrappers (`sudo`), flags, pipes (`curl | bash`), process
+ * substitutions (`bash <(curl ...)`), and any outer-evaluated `$(...)` / backticks inside double quotes
+ * UNMASKED so outer security rules remain 100% effective while nested quoted data heredocs inside
+ * `bash -lc '... python3 - <<'\''PY'\''\n...\nPY'` do not false-trigger on the outer shell wrapper.
+ */
+function maskInlineShellScriptSpan(segment: string, start: number, end: number): string {
+  const chars = segment.split("");
+  let i = start;
+  let quote: "'" | '"' | null = null;
+  let escaped = false;
+
+  while (i < end) {
+    const ch = chars[i]!;
+    if (escaped) {
+      chars[i] = ch === "\n" ? "\n" : "_";
+      escaped = false;
+      i++;
+      continue;
+    }
+    if (quote === "'") {
+      if (ch === "'") {
+        quote = null;
+      } else {
+        chars[i] = ch === "\n" ? "\n" : "_";
+      }
+      i++;
+      continue;
+    }
+    if (quote === '"') {
+      if (ch === "\\" && isDoubleQuoteEscapable(chars[i + 1])) {
+        chars[i] = "_";
+        escaped = true;
+        i++;
+        continue;
+      }
+      if (ch === '"') {
+        quote = null;
+        i++;
+        continue;
+      }
+      // Keep outer-evaluated `$(...)` and backticks inside double quotes UNMASKED!
+      if (ch === "$" && i + 1 < end && chars[i + 1] === "(") {
+        let depth = 1;
+        i += 2;
+        while (i < end && depth > 0) {
+          if (chars[i] === "(") depth++;
+          else if (chars[i] === ")") depth--;
+          i++;
+        }
+        continue;
+      }
+      if (ch === "`") {
+        i++;
+        while (i < end && chars[i] !== "`") i++;
+        if (i < end) i++;
+        continue;
+      }
+      chars[i] = ch === "\n" ? "\n" : "_";
+      i++;
+      continue;
+    }
+
+    if (ch === "\\") {
+      chars[i] = "_";
+      escaped = true;
+      i++;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      i++;
+      continue;
+    }
+    if (ch === "$" && i + 1 < end && chars[i + 1] === "(") {
+      let depth = 1;
+      i += 2;
+      while (i < end && depth > 0) {
+        if (chars[i] === "(") depth++;
+        else if (chars[i] === ")") depth--;
+        i++;
+      }
+      continue;
+    }
+    if (ch === "`") {
+      i++;
+      while (i < end && chars[i] !== "`") i++;
+      if (i < end) i++;
+      continue;
+    }
+    chars[i] = ch === "\n" ? "\n" : "_";
+    i++;
+  }
+
+  // Fail-closed: if the script span itself ended with an unclosed quote, keep original unmasked
+  if (quote !== null) {
+    return segment;
+  }
+  return chars.join("");
+}
+
 function maskShellSegmentForRuleScan(
   segment: string,
-  opts: { preserveSqlQuotes?: boolean } = {},
+  opts: { preserveSqlQuotes?: boolean; deferInlineShellPayload?: boolean } = {},
 ): string {
   const verb = extractSegmentCommandVerb(segment);
   if (INLINE_SHELL_EXEC_VERBS.has(verb)) {
+    if (opts.deferInlineShellPayload && verb !== "eval" && verb !== "ssh") {
+      const span = extractInlineShellScriptSpan(segment);
+      if (span && span.script.trim()) {
+        return maskInlineShellScriptSpan(segment, span.start, span.end);
+      }
+    }
     return segment;
   }
   if (opts.preserveSqlQuotes && INLINE_SQL_CLIENT_VERBS.has(verb)) {
@@ -2203,7 +2488,7 @@ function maskShellSegmentForRuleScan(
 
 function buildMaskedLine(
   detailedSegments: ShellSegmentToken[],
-  opts: { preserveSqlQuotes?: boolean } = {},
+  opts: { preserveSqlQuotes?: boolean; deferInlineShellPayload?: boolean } = {},
 ): string {
   let out = "";
   for (const seg of detailedSegments) {
@@ -2398,8 +2683,15 @@ function scanNormalizedTextForL2(
     if (!line.trim()) continue;
 
     const split = splitShellSegments(line);
-    const maskedLine = buildMaskedLine(split.detailedSegments, { preserveSqlQuotes: false });
-    const maskedSqlLine = buildMaskedLine(split.detailedSegments, { preserveSqlQuotes: true });
+    const deferInlineShellPayload = depth < 4 && !split.hasUnclosedQuote;
+    const maskedLine = buildMaskedLine(split.detailedSegments, {
+      preserveSqlQuotes: false,
+      deferInlineShellPayload,
+    });
+    const maskedSqlLine = buildMaskedLine(split.detailedSegments, {
+      preserveSqlQuotes: true,
+      deferInlineShellPayload,
+    });
 
     // 1. Built-in line rules (evaluated before segment checks so multi-stage pipes like `curl ... | sh` stay intact)
     for (const rule of DEFAULT_HIGH_RISK_L2_RULES) {
@@ -2416,16 +2708,35 @@ function scanNormalizedTextForL2(
     }
 
     // 2. Quote-aware segment checks (`&&`, `||`, `;`, `|`, `&`):
-    //    wrapper-stripped command-position rules, `git push` split, recursive-force `rm`,
-    //    PowerShell `Remove-Item`, Windows `rmdir /s`, `$IFS`, `rm` expansion, and inline shell scripts
+    //    privilege_escalation (exempting read-only sudo probes), wrapper-stripped command-position rules,
+    //    `git push` split, recursive-force `rm`, PowerShell `Remove-Item`, Windows `rmdir /s`,
+    //    `$IFS`, `rm` expansion, and inline shell scripts
     for (const segTok of split.detailedSegments) {
       const trimmedSeg = segTok.text.trim();
       if (!trimmedSeg) continue;
-      const maskedSeg = maskShellSegmentForRuleScan(trimmedSeg);
+      const maskedSeg = maskShellSegmentForRuleScan(trimmedSeg, { deferInlineShellPayload });
 
-      // 2.0 Evaluate command-position rules on wrapper-stripped segment (catches `nohup sudo ...`,
-      //     `nice chmod -R 777 /`, `setsid shutdown`, `timeout 10 mkfs.ext4 ...`, `sudo nice chmod -R 777 /`)
+      // 2.0a Privilege escalation (`sudo` / `doas`) — immutable Hard L2 except for pure read-only `sudo` capability probes
       const strippedNonPriv = stripSegmentWrappers(trimmedSeg, { unwrapPrivilege: false });
+      const maskedNonPriv =
+        strippedNonPriv && strippedNonPriv !== trimmedSeg
+          ? maskShellSegmentForRuleScan(strippedNonPriv, { deferInlineShellPayload })
+          : maskedSeg;
+      if (
+        (PRIVILEGE_ESCALATION_RE.test(maskedSeg) ||
+          PRIVILEGE_ESCALATION_RE.test(maskedNonPriv)) &&
+        !isReadOnlySudoCapabilityProbe(trimmedSeg)
+      ) {
+        const hardHit = consider({
+          matchedRule: "privilege_escalation",
+          matchedSnippet: formatMatchedSnippet(trimmedSeg),
+          baseRiskTier: "hard_l2",
+        });
+        if (hardHit) return hardHit;
+      }
+
+      // 2.0b Evaluate command-position rules on wrapper-stripped segment (catches `nohup sudo ...`,
+      //      `nice chmod -R 777 /`, `setsid shutdown`, `timeout 10 mkfs.ext4 ...`, `sudo nice chmod -R 777 /`)
       const strippedAll = stripSegmentWrappers(trimmedSeg, { unwrapPrivilege: true });
       const strippedVariants: string[] = [];
       if (strippedNonPriv && strippedNonPriv !== trimmedSeg) {
@@ -2435,8 +2746,11 @@ function scanNormalizedTextForL2(
         strippedVariants.push(strippedAll);
       }
       for (const variant of strippedVariants) {
-        const maskedVariant = maskShellSegmentForRuleScan(variant);
-        const maskedSqlVariant = maskShellSegmentForRuleScan(variant, { preserveSqlQuotes: true });
+        const maskedVariant = maskShellSegmentForRuleScan(variant, { deferInlineShellPayload });
+        const maskedSqlVariant = maskShellSegmentForRuleScan(variant, {
+          preserveSqlQuotes: true,
+          deferInlineShellPayload,
+        });
         for (const rule of DEFAULT_HIGH_RISK_L2_RULES) {
           const target = rule.preserveSqlQuotes ? maskedSqlVariant : maskedVariant;
           const m = rule.pattern.exec(target);
@@ -2475,11 +2789,12 @@ function scanNormalizedTextForL2(
         if (hardHit) return hardHit;
       }
 
-      // 2b. Recursive-force `rm` (exempting strictly bounded cross-platform temp & `safeCleanRoots` subdirs).
+      // 2b. Recursive-force `rm` (exempting strictly bounded cross-platform temp & `safeCleanRoots` subdirs
+      //     ONLY at top level `depth === 0`, never when wrapped inside `bash -c` / inline shell sub-invocations).
       //     When combined with unquoted `${...}` / `$(...)` expansion, escalate directly to Hard L2 so Soft L2 grants cannot bypass it.
       const matchedRecursiveForceRm =
         hasRecursiveForceRm(maskedSeg) &&
-        !isSafeRmCleanSegment(trimmedSeg, opts.safeCleanRoots, opts.pathOpts);
+        (depth > 0 || !isSafeRmCleanSegment(trimmedSeg, opts.safeCleanRoots, opts.pathOpts));
       if (matchedRecursiveForceRm) {
         const hasExpansion = hasRmWithUnquotedExpansion(trimmedSeg);
         const hardHit = consider({

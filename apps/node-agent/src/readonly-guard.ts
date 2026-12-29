@@ -642,9 +642,7 @@ function classifyReadOnlyHeredocMode(
 }
 
 function splitSegmentsDetailed(text: string): DetailedShellSplit {
-  // Join backslash continuations and classify heredoc bodies before splitting
-  const joined = text.replace(/(?<!\\)((?:\\\\)*)\\\r?\n/g, "$1 ");
-  const lines = joined.split(/\r?\n/);
+  const rawLines = text.split(/\r?\n/);
   const activeLines: string[] = [];
   const opaqueHeredocBodies: string[] = [];
   const pendingHeredocs: Array<{
@@ -660,7 +658,14 @@ function splitSegmentsDetailed(text: string): DetailedShellSplit {
     isQuotedDelimiter: boolean;
   } | null = null;
 
-  for (const rawLine of lines) {
+  // Track quote/backtick state continuously across lines so valid multiline quoted strings
+  // do not corrupt heredoc detection or falsely trigger unclosed-quote fail-closed scanning.
+  let scanQuote: "'" | '"' | null = null;
+  let scanEsc = false;
+  let scanBacktick = false;
+  let logicalLineBuf = "";
+
+  for (const rawLine of rawLines) {
     if (heredocDelim) {
       const cmp = heredocDelim.stripTabs ? rawLine.replace(/^\t+/, "") : rawLine;
       if (cmp === heredocDelim.delimiter) {
@@ -683,30 +688,47 @@ function splitSegmentsDetailed(text: string): DetailedShellSplit {
     }
     activeLines.push(rawLine);
 
-    // Scan heading line for all unquoted `<<` heredoc operators
-    let q: "'" | '"' | null = null;
-    let esc = false;
+    const lineStartOffsetInLogical = logicalLineBuf.length;
+    logicalLineBuf += rawLine;
+
+    // Scan heading line for all unquoted `<<` heredoc operators while preserving quote state across lines
+    let lineEndsWithContinuation = false;
     for (let i = 0; i < rawLine.length; i++) {
       const ch = rawLine[i]!;
-      if (esc) {
-        esc = false;
+      if (scanEsc) {
+        scanEsc = false;
         continue;
       }
-      if (q === "'") {
-        if (ch === "'") q = null;
+      if (scanQuote === "'") {
+        if (ch === "'") scanQuote = null;
         continue;
       }
-      if (q === '"') {
-        if (ch === "\\" && isDoubleQuoteEscapable(rawLine[i + 1])) esc = true;
-        else if (ch === '"') q = null;
+      if (scanQuote === '"') {
+        if (ch === "\\" && i === rawLine.length - 1) {
+          lineEndsWithContinuation = true;
+          continue;
+        }
+        if (ch === "\\" && isDoubleQuoteEscapable(rawLine[i + 1])) scanEsc = true;
+        else if (ch === '"') scanQuote = null;
         continue;
       }
       if (ch === "\\") {
-        esc = true;
+        if (i === rawLine.length - 1) {
+          lineEndsWithContinuation = true;
+          continue;
+        }
+        scanEsc = true;
         continue;
       }
       if (ch === "'" || ch === '"') {
-        q = ch;
+        scanQuote = ch;
+        continue;
+      }
+      if (ch === "`") {
+        scanBacktick = !scanBacktick;
+        continue;
+      }
+      if (scanBacktick) {
         continue;
       }
       if (ch === "#" && (i === 0 || /[\s;&|]/.test(rawLine[i - 1]!))) {
@@ -717,31 +739,39 @@ function splitSegmentsDetailed(text: string): DetailedShellSplit {
         if (parsed) {
           pendingHeredocs.push({
             ...parsed,
-            mode: classifyReadOnlyHeredocMode(rawLine, i),
+            mode: classifyReadOnlyHeredocMode(logicalLineBuf, lineStartOffsetInLogical + i),
           });
         }
         i++;
       }
     }
-    if (!heredocDelim && pendingHeredocs.length > 0) {
-      heredocDelim = pendingHeredocs.shift() ?? null;
+    if (lineEndsWithContinuation) {
+      logicalLineBuf = logicalLineBuf.slice(0, -1) + (scanQuote === null ? " " : "");
+    } else if (scanQuote === null && !scanBacktick) {
+      logicalLineBuf = "";
+      if (!heredocDelim && pendingHeredocs.length > 0) {
+        heredocDelim = pendingHeredocs.shift() ?? null;
+      }
+    } else {
+      logicalLineBuf += "\n";
     }
   }
 
   const segments: string[] = [];
   const detailedSegments: DetailedShellSegment[] = [];
-  let hasUnclosedQuote = false;
+  let cur = "";
+  let quote: "'" | '"' | null = null;
+  let escaped = false;
+  let parenDepth = 0;
+  let inBacktick = false;
+  const pushSeg = (sep: string) => {
+    segments.push(cur);
+    detailedSegments.push({ text: cur, separatorAfter: sep });
+    cur = "";
+  };
+
   for (const line of activeLines) {
-    let cur = "";
-    let quote: "'" | '"' | null = null;
-    let escaped = false;
-    let parenDepth = 0;
-    let inBacktick = false;
-    const pushSeg = (sep: string) => {
-      segments.push(cur);
-      detailedSegments.push({ text: cur, separatorAfter: sep });
-      cur = "";
-    };
+    let lineEndsWithContinuation = false;
     for (let i = 0; i < line.length; i++) {
       const ch = line[i]!;
       if (escaped) {
@@ -755,12 +785,20 @@ function splitSegmentsDetailed(text: string): DetailedShellSplit {
         continue;
       }
       if (quote === '"') {
+        if (ch === "\\" && i === line.length - 1) {
+          lineEndsWithContinuation = true;
+          continue;
+        }
         cur += ch;
         if (ch === "\\" && isDoubleQuoteEscapable(line[i + 1])) escaped = true;
         else if (ch === '"') quote = null;
         continue;
       }
       if (ch === "\\") {
+        if (i === line.length - 1) {
+          lineEndsWithContinuation = true;
+          continue;
+        }
         cur += ch;
         escaped = true;
         continue;
@@ -779,6 +817,9 @@ function splitSegmentsDetailed(text: string): DetailedShellSplit {
         cur += ch;
         continue;
       }
+      if (ch === "#" && (i === 0 || /[\s;&|]/.test(line[i - 1]!))) {
+        break;
+      }
       if (ch === "(") {
         parenDepth++;
         cur += ch;
@@ -792,9 +833,6 @@ function splitSegmentsDetailed(text: string): DetailedShellSplit {
       if (parenDepth > 0) {
         cur += ch;
         continue;
-      }
-      if (ch === "#" && (i === 0 || /[\s;&|]/.test(line[i - 1]!))) {
-        break;
       }
       if (
         (ch === "&" && line[i + 1] === "&") ||
@@ -815,11 +853,22 @@ function splitSegmentsDetailed(text: string): DetailedShellSplit {
       }
       cur += ch;
     }
-    if (quote !== null || inBacktick) {
-      hasUnclosedQuote = true;
+
+    if (lineEndsWithContinuation) {
+      if (quote === null) {
+        cur += " ";
+      }
+    } else if (quote !== null || inBacktick || parenDepth > 0) {
+      cur += "\n";
+    } else {
+      pushSeg("\n");
     }
-    pushSeg("\n");
   }
+
+  if (cur.length > 0) {
+    pushSeg("");
+  }
+  const hasUnclosedQuote = quote !== null || inBacktick;
   return { segments, detailedSegments, opaqueHeredocBodies, hasUnclosedQuote };
 }
 
@@ -1945,6 +1994,230 @@ const OPAQUE_INTERPRETER_VERBS = new Set([
   "eval",
 ]);
 
+const NOUS_ROOT_VALUE_FLAGS = new Set([
+  "--profile",
+  "--timeout-ms",
+  "--hub",
+  "--token",
+  "--config",
+]);
+
+const NOUS_READ_ONLY_TWO_WORD_SUBCMDS: Readonly<Record<string, ReadonlySet<string>>> = {
+  nodes: new Set(["list", "ls", "get", "status"]),
+  sessions: new Set(["list", "ls", "get", "status", "events"]),
+  providers: new Set(["models", "list", "ls"]),
+  profile: new Set(["validate", "list", "ls", "show", "current"]),
+};
+
+/**
+ * Classifies `nous` CLI invocations as either:
+ * - remote cross-node `nous exec --node <targetNode> ...` (executes on target node under its own
+ *   `host.exec` policy; remote `--args`/`--cwd` payload does NOT mutate caller's local `readOnlyRoots`), or
+ * - strictly read-only `nous` subcommands (`nodes list`, `sessions list/get`, `providers models`,
+ *   `profile validate`, `status`, `--version`, `--help`).
+ */
+function isReadOnlyOrRemoteNousInvocation(args: readonly string[]): boolean {
+  let i = 0;
+  while (i < args.length) {
+    const a = args[i]!;
+    if (a === "--") {
+      i++;
+      break;
+    }
+    if (a === "--help" || a === "-h" || a === "--version" || a === "-V") {
+      return true;
+    }
+    if (a === "--json") {
+      i++;
+      continue;
+    }
+    if (NOUS_ROOT_VALUE_FLAGS.has(a)) {
+      i += 2;
+      continue;
+    }
+    if (
+      a.startsWith("--profile=") ||
+      a.startsWith("--timeout-ms=") ||
+      a.startsWith("--hub=") ||
+      a.startsWith("--token=") ||
+      a.startsWith("--config=")
+    ) {
+      i++;
+      continue;
+    }
+    if (a.startsWith("-")) {
+      return false;
+    }
+    break;
+  }
+
+  const subcmd = (args[i] ?? "").toLowerCase();
+  const subArgs = args.slice(i + 1);
+  if (!subcmd || subcmd === "help" || subcmd === "status") {
+    return true;
+  }
+
+  if (subcmd === "exec") {
+    for (let j = 0; j < subArgs.length; j++) {
+      const tok = subArgs[j]!;
+      if (tok === "--") break;
+      if (tok === "--node") {
+        const target = subArgs[j + 1]?.trim();
+        if (target && !target.startsWith("-") && !target.includes(CMDSUB_PLACEHOLDER)) {
+          return true;
+        }
+        return false;
+      }
+      if (tok.startsWith("--node=")) {
+        const target = tok.slice("--node=".length).trim();
+        if (target && !target.startsWith("-") && !target.includes(CMDSUB_PLACEHOLDER)) {
+          return true;
+        }
+        return false;
+      }
+    }
+    return false;
+  }
+
+  const allowedActions = NOUS_READ_ONLY_TWO_WORD_SUBCMDS[subcmd];
+  if (!allowedActions) {
+    return false;
+  }
+
+  for (const tok of subArgs) {
+    if (tok === "--") break;
+    if (tok === "--help" || tok === "-h") return true;
+    if (tok.startsWith("-")) continue;
+    return allowedActions.has(tok.toLowerCase());
+  }
+  return false;
+}
+
+const GH_READ_ONLY_SUBCMDS: Readonly<Record<string, ReadonlySet<string>>> = {
+  pr: new Set(["view", "list", "checks", "diff", "status"]),
+  run: new Set(["list", "view"]),
+  issue: new Set(["list", "view", "status"]),
+  repo: new Set(["view", "list"]),
+  auth: new Set(["status"]),
+};
+
+/**
+ * Classifies strictly read-only GitHub CLI (`gh`) invocations while keeping mutating subcommands
+ * (`gh pr merge`, `gh issue create`, `gh run download`, mutating `gh api`, etc.) fail-closed.
+ */
+function isReadOnlyGhInvocation(args: readonly string[]): boolean {
+  if (args.length === 0) return true;
+  const first = args[0]!;
+  if (first === "--help" || first === "-h" || first === "--version" || first.toLowerCase() === "help") {
+    return true;
+  }
+  const group = first.toLowerCase();
+  const rest = args.slice(1);
+
+  if (group === "api") {
+    for (let i = 0; i < rest.length; i++) {
+      const a = rest[i]!;
+      if (a === "--") break;
+      if (a === "-X" || a === "--method") {
+        const method = rest[i + 1]?.trim();
+        if (!method || method.includes(CMDSUB_PLACEHOLDER) || !/^(?:GET|HEAD)$/i.test(method)) {
+          return false;
+        }
+        i++;
+        continue;
+      }
+      if (a.startsWith("--method=")) {
+        const method = a.slice("--method=".length).trim();
+        if (!method || method.includes(CMDSUB_PLACEHOLDER) || !/^(?:GET|HEAD)$/i.test(method)) {
+          return false;
+        }
+        continue;
+      }
+      if (a.startsWith("-X") && a.length > 2) {
+        const method = a.slice(2).trim();
+        if (!method || method.includes(CMDSUB_PLACEHOLDER) || !/^(?:GET|HEAD)$/i.test(method)) {
+          return false;
+        }
+        continue;
+      }
+      if (
+        a === "-f" ||
+        a === "-F" ||
+        a === "--field" ||
+        a === "--raw-field" ||
+        a === "--input" ||
+        a.startsWith("--field=") ||
+        a.startsWith("--raw-field=") ||
+        a.startsWith("--input=")
+      ) {
+        return false;
+      }
+      if (a.startsWith("-") && !a.startsWith("--") && a.length > 1) {
+        const shortBody = a.slice(1);
+        if (shortBody.includes("f") || shortBody.includes("F")) {
+          return false;
+        }
+      }
+    }
+    return true;
+  }
+
+  const allowedActions = GH_READ_ONLY_SUBCMDS[group];
+  if (!allowedActions) {
+    return false;
+  }
+  for (const tok of rest) {
+    if (tok === "--") break;
+    if (tok === "--help" || tok === "-h") return true;
+    if (tok.startsWith("-")) continue;
+    return allowedActions.has(tok.toLowerCase());
+  }
+  return false;
+}
+
+const HELP_OR_VERSION_FLAGS = new Set(["--help", "-h", "--version", "-V"]);
+const HELP_PROBE_PLAIN_WORD_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]*$/;
+const HELP_PROBE_BLOCKED_VERBS = new Set(["eval", "source", "."]);
+const HELP_PROBE_SINGLE_ARG_ONLY_VERBS = new Set(["npx", "bunx", "uvx", "pipx"]);
+
+/**
+ * Recognizes strictly read-only `--help` / `-h` / `--version` / `-V` probes of binaries or scripts
+ * (e.g. `node <ro-root>/apps/cli/dist/index.js hub start --help`, `<ro-root>/.../bin/agent-browser batch --help`,
+ * `node <ro-root>/.../cli.js --version`) when there are no output redirections, command substitutions,
+ * inline-code evaluation flags, or non-subcommand path/flag arguments.
+ */
+function isReadOnlyHelpOrVersionProbe(verb: string, args: readonly string[]): boolean {
+  if (!verb || args.length === 0) return false;
+  if (HELP_PROBE_BLOCKED_VERBS.has(verb)) return false;
+
+  const last = args[args.length - 1]!;
+  if (!HELP_OR_VERSION_FLAGS.has(last)) return false;
+
+  const prefixArgs = args.slice(0, -1);
+  if (prefixArgs.includes("--")) return false;
+  if (HELP_PROBE_SINGLE_ARG_ONLY_VERBS.has(verb) && prefixArgs.length > 0) return false;
+
+  if (isOpaqueInterpreterVerb(verb) || verb === "perl") {
+    if (prefixArgs.length === 0) return true;
+    const scriptArg = prefixArgs[0]!;
+    if (
+      !scriptArg ||
+      scriptArg.startsWith("-") ||
+      scriptArg.toLowerCase() === "eval" ||
+      scriptArg.includes("$") ||
+      scriptArg.includes(CMDSUB_PLACEHOLDER)
+    ) {
+      return false;
+    }
+    const subWords = prefixArgs.slice(1);
+    if (subWords.length > 4) return false;
+    return subWords.every((w) => HELP_PROBE_PLAIN_WORD_RE.test(w));
+  }
+
+  if (prefixArgs.length > 4) return false;
+  return prefixArgs.every((w) => HELP_PROBE_PLAIN_WORD_RE.test(w));
+}
+
 function isOpaqueInterpreterVerb(verb: string): boolean {
   return OPAQUE_INTERPRETER_VERBS.has(verb) || /^python3(?:\.\d+)+$/.test(verb);
 }
@@ -2804,6 +3077,15 @@ function collectMutatingShellPathCandidatesInner(
       continue;
     }
 
+    // 8b. Cross-node `nous exec` & strictly read-only `nous` / `gh` CLI subcommands
+    if (verb === "nous" && isReadOnlyOrRemoteNousInvocation(args)) {
+      continue;
+    }
+
+    if (verb === "gh" && isReadOnlyGhInvocation(args)) {
+      continue;
+    }
+
     // 9. Known filesystem & text-mutating commands (precise target extraction)
     if (
       verb === "rm" ||
@@ -3028,6 +3310,16 @@ function collectMutatingShellPathCandidatesInner(
         }
         continue;
       }
+    }
+
+    // 9b. Strictly read-only `--help` / `-h` / `--version` / `-V` probes (only without redirections/substitutions)
+    if (
+      redirTargets.length === 0 &&
+      substitutions.length === 0 &&
+      !hasUnclosed &&
+      isReadOnlyHelpOrVersionProbe(verb, args)
+    ) {
+      continue;
     }
 
     // 10. Opaque interpreters (`python3.x`, `tsx`, `ts-node`, `npx`, `node`, etc.) & unknown commands -> FAIL-CLOSED!

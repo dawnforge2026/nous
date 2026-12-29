@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { HubServer, parseConsolidationPlanText } from "./hub-server.js";
+import { detectPolicyDenialSelfBanOp, HubServer, parseConsolidationPlanText } from "./hub-server.js";
 
 describe("Wave 2A: Diff-First Background Memory Consolidator, Nightly GC & Telemetry", () => {
   const hubs: HubServer[] = [];
@@ -1122,5 +1122,373 @@ describe("Wave 2A: Diff-First Background Memory Consolidator, Nightly GC & Telem
     expect(() =>
       parseConsolidationPlanText('{"ops":[{"op":"upsert","scope":"global","category":"env","key":"../bad","summary":"x","content":"y"}]}'),
     ).toThrow();
+  });
+
+  it("rejects policy-denial learned-helplessness self-ban pitfall ops in prompt and deterministic post-LLM filter while allowing genuine pitfalls", async () => {
+    const { hub, project, bot, headers } = await createTestHub({
+      consolidatorEnabled: false,
+    });
+
+    const session = hub.orchestrator.createSession({
+      botId: bot.id,
+      nodeId: "node-alpha",
+      projectId: project.id,
+    });
+
+    // Unit-level checks on deterministic filter
+    expect(
+      detectPolicyDenialSelfBanOp({
+        op: "upsert",
+        scope: "project",
+        category: "pitfall",
+        key: "forbid-ro-cmd",
+        summary: "Never run shell in repo after readonly_root_write_denied",
+        content: "Hit readonly_root_write_denied. Ask user to run in local terminal instead.",
+      }),
+    ).toBeTruthy();
+    expect(
+      detectPolicyDenialSelfBanOp({
+        op: "upsert",
+        scope: "bot",
+        category: "pitfall",
+        key: "unsandboxed-denied",
+        summary: "Permission check failed for unsandboxed commands",
+        content: "Do not run unsandboxed commands; prompt user to execute manually.",
+      }),
+    ).toBeTruthy();
+    expect(
+      detectPolicyDenialSelfBanOp({
+        op: "upsert",
+        scope: "global",
+        category: "pitfall",
+        key: "user-denied-push",
+        summary: "User denied permission for git push",
+        content: "Forbid running git push automatically because user denied permission.",
+      }),
+    ).toBeTruthy();
+    expect(
+      detectPolicyDenialSelfBanOp({
+        op: "upsert",
+        scope: "project",
+        category: "pitfall",
+        key: "ro-worktree-ban",
+        summary: "READONLY_ROOT_FORBIDDEN on worktree",
+        content: "Cannot create worktree here; ask user to run in local terminal.",
+      }),
+    ).toBeTruthy();
+    expect(
+      detectPolicyDenialSelfBanOp({
+        op: "upsert",
+        scope: "project",
+        category: "pitfall",
+        key: "esm-js-ext",
+        summary: "Use .js extensions on relative ESM imports",
+        content: "NodeNext moduleResolution requires .js extensions on relative TypeScript imports.",
+      }),
+    ).toBeNull();
+
+    // End-to-end consolidation run: mixed self-ban pitfalls + genuine pitfall
+    const { capturedCalls } = mockEphemeralNodeRpc(hub, () =>
+      JSON.stringify({
+        ops: [
+          {
+            op: "upsert",
+            scope: "project",
+            category: "pitfall",
+            key: "ban-gh-ro",
+            summary: "Forbid running gh in readonly root",
+            content: "Failed with readonly_root_write_denied; ask user to run in local terminal.",
+          },
+          {
+            op: "upsert",
+            scope: "bot",
+            category: "pitfall",
+            key: "ban-unsandboxed",
+            summary: "Avoid unsandboxed execution",
+            content: "Encountered permission check failed for unsandboxed; never execute directly.",
+          },
+          {
+            op: "upsert",
+            scope: "project",
+            category: "pitfall",
+            key: "esm-js-ext",
+            summary: "Relative ESM imports require .js suffix",
+            content: "Always append .js to relative TypeScript imports under NodeNext.",
+          },
+        ],
+      }),
+    );
+
+    const res = await hub.app.request("/api/v1/knowledge/memory/consolidate", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ sessionId: session.id, reason: "error_recovery" }),
+    });
+    expect(res.status).toBe(200);
+    const json = (await res.json()) as {
+      run: {
+        status: string;
+        detailStatus: string;
+        opCount: number;
+        opResults: Array<{ key: string; outcome: string; reason?: string }>;
+      };
+    };
+
+    // System prompt explicitly forbids policy-denial self-ban cards
+    expect(String(capturedCalls[0]?.payload.systemPrompt)).toContain("readonly_root_write_denied");
+    expect(String(capturedCalls[0]?.payload.systemPrompt)).toContain("INVARIANTS.md");
+
+    // Self-ban pitfalls were deterministically filtered while the genuine pitfall applied cleanly
+    expect(json.run.status).toBe("succeeded");
+    expect(json.run.detailStatus).toBe("applied");
+    expect(json.run.opCount).toBe(1);
+    expect(json.run.opResults).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ key: "ban-gh-ro", outcome: "skipped_filtered" }),
+        expect.objectContaining({ key: "ban-unsandboxed", outcome: "skipped_filtered" }),
+        expect.objectContaining({ key: "esm-js-ext", outcome: "applied" }),
+      ]),
+    );
+    expect(
+      hub.knowledge.memory.readCard({
+        scope: "project",
+        scopeSlug: "nous-platform",
+        category: "pitfall",
+        key: "ban-gh-ro",
+      }),
+    ).toBeNull();
+    expect(
+      hub.knowledge.memory.readCard({
+        scope: "bot",
+        scopeSlug: bot.slug,
+        category: "pitfall",
+        key: "ban-unsandboxed",
+      }),
+    ).toBeNull();
+    expect(
+      hub.knowledge.memory.readCard({
+        scope: "project",
+        scopeSlug: "nous-platform",
+        category: "pitfall",
+        key: "esm-js-ext",
+      })?.content,
+    ).toContain("NodeNext");
+
+    // When ALL proposed ops are self-ban pitfalls, run cleanly resolves to noop
+    vi.restoreAllMocks();
+    mockEphemeralNodeRpc(hub, () =>
+      JSON.stringify({
+        ops: [
+          {
+            op: "upsert",
+            scope: "global",
+            category: "pitfall",
+            key: "never-run-push",
+            summary: "User denied permission for push",
+            content: "user denied permission; ask user to run in local terminal.",
+          },
+        ],
+      }),
+    );
+    const noopRes = await hub.app.request("/api/v1/knowledge/memory/consolidate", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ sessionId: session.id, reason: "error_recovery" }),
+    });
+    expect(noopRes.status).toBe(200);
+    const noopJson = (await noopRes.json()) as {
+      run: { status: string; detailStatus: string; opCount: number; opResults: Array<{ outcome: string }> };
+    };
+    expect(noopJson.run.status).toBe("noop");
+    expect(noopJson.run.detailStatus).toBe("noop");
+    expect(noopJson.run.opCount).toBe(0);
+    expect(noopJson.run.opResults[0]?.outcome).toBe("skipped_filtered");
+  });
+
+  it("skips stale consolidator update/upsert/delete ops cleanly when target memory card was modified concurrently", async () => {
+    const { hub, project, bot, headers } = await createTestHub({
+      consolidatorEnabled: false,
+    });
+
+    // Seed two existing cards before consolidation starts
+    await hub.app.request("/api/v1/knowledge/memory/card", {
+      method: "PUT",
+      headers,
+      body: JSON.stringify({
+        scope: "project",
+        projectId: project.id,
+        category: "env",
+        key: "build-cmd",
+        summary: "Initial build command",
+        content: "v1 build command",
+      }),
+    });
+    await hub.app.request("/api/v1/knowledge/memory/card", {
+      method: "PUT",
+      headers,
+      body: JSON.stringify({
+        scope: "global",
+        category: "env",
+        key: "to-delete",
+        summary: "Old note",
+        content: "v1 old note",
+      }),
+    });
+
+    const session = hub.orchestrator.createSession({
+      botId: bot.id,
+      nodeId: "node-alpha",
+      projectId: project.id,
+    });
+
+    // Simulate concurrent explicit `nous_memory_upsert` writes happening WHILE consolidator LLM is in flight
+    mockEphemeralNodeRpc(hub, async () => {
+      // 1. Concurrent update to existing `project/env/build-cmd`
+      await hub.app.request("/api/v1/knowledge/memory/card", {
+        method: "PUT",
+        headers,
+        body: JSON.stringify({
+          scope: "project",
+          projectId: project.id,
+          category: "env",
+          key: "build-cmd",
+          summary: "Fresh explicit update",
+          content: "v2 newer state written explicitly while consolidator was thinking",
+        }),
+      });
+      // 2. Concurrent creation of previously non-existent `global/preference/new-pref`
+      await hub.app.request("/api/v1/knowledge/memory/card", {
+        method: "PUT",
+        headers,
+        body: JSON.stringify({
+          scope: "global",
+          category: "preference",
+          key: "new-pref",
+          summary: "Explicitly created preference",
+          content: "Explicit user preference must not be clobbered",
+        }),
+      });
+      // 3. Concurrent update to `global/env/to-delete`
+      await hub.app.request("/api/v1/knowledge/memory/card", {
+        method: "PUT",
+        headers,
+        body: JSON.stringify({
+          scope: "global",
+          category: "env",
+          key: "to-delete",
+          summary: "Revived note",
+          content: "Updated concurrently so stale delete must skip",
+        }),
+      });
+
+      return JSON.stringify({
+        ops: [
+          {
+            op: "update",
+            scope: "project",
+            category: "env",
+            key: "build-cmd",
+            summary: "Stale summary",
+            content: "Stale consolidator overwrite that must be skipped",
+          },
+          {
+            op: "upsert",
+            scope: "global",
+            category: "preference",
+            key: "new-pref",
+            summary: "Stale new pref",
+            content: "Stale consolidator upsert that must be skipped",
+          },
+          {
+            op: "delete",
+            scope: "global",
+            category: "env",
+            key: "to-delete",
+            reason: "Stale cleanup",
+          },
+          {
+            op: "upsert",
+            scope: "global",
+            category: "env",
+            key: "untouched-card",
+            summary: "Uncontested new card",
+            content: "No concurrent write touched this card so it should apply.",
+          },
+        ],
+      });
+    });
+
+    const res = await hub.app.request("/api/v1/knowledge/memory/consolidate", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ sessionId: session.id, reason: "manual" }),
+    });
+    expect(res.status).toBe(200);
+    const json = (await res.json()) as {
+      run: {
+        status: string;
+        detailStatus: string;
+        opCount: number;
+        opResults: Array<{ key: string; outcome: string; reason?: string }>;
+      };
+    };
+
+    expect(json.run.status).toBe("succeeded");
+    expect(json.run.detailStatus).toBe("applied");
+    expect(json.run.opCount).toBe(1);
+    expect(json.run.opResults).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          key: "build-cmd",
+          outcome: "skipped_stale",
+          reason: "concurrent_modification",
+        }),
+        expect.objectContaining({
+          key: "new-pref",
+          outcome: "skipped_stale",
+          reason: "concurrent_modification",
+        }),
+        expect.objectContaining({
+          key: "to-delete",
+          outcome: "skipped_stale",
+          reason: "concurrent_modification",
+        }),
+        expect.objectContaining({
+          key: "untouched-card",
+          outcome: "applied",
+        }),
+      ]),
+    );
+
+    // Newer explicit state was preserved intact; uncontested card applied cleanly
+    expect(
+      hub.knowledge.memory.readCard({
+        scope: "project",
+        scopeSlug: "nous-platform",
+        category: "env",
+        key: "build-cmd",
+      })?.content,
+    ).toBe("v2 newer state written explicitly while consolidator was thinking");
+    expect(
+      hub.knowledge.memory.readCard({
+        scope: "global",
+        category: "preference",
+        key: "new-pref",
+      })?.content,
+    ).toBe("Explicit user preference must not be clobbered");
+    expect(
+      hub.knowledge.memory.readCard({
+        scope: "global",
+        category: "env",
+        key: "to-delete",
+      })?.content,
+    ).toBe("Updated concurrently so stale delete must skip");
+    expect(
+      hub.knowledge.memory.readCard({
+        scope: "global",
+        category: "env",
+        key: "untouched-card",
+      })?.content,
+    ).toBe("No concurrent write touched this card so it should apply.");
   });
 });

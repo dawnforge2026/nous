@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { z } from "zod";
 import {
   buildMemoryCardStatKey,
@@ -57,6 +57,15 @@ const USER_MEMORY_CORRECTION_CUE_ZH_RE =
 const USER_MEMORY_CORRECTION_CUE_EN_RE =
   /\b(?:remember|from now on|update memory|save (?:this )?(?:to|in) memory|keep in mind)\b|\b(?:don'?t|do not)\b[^\r\n]{0,48}\banymore\b/i;
 
+const EXACT_TRANSIENT_POLICY_DENIAL_RE =
+  /\b(?:readonly_root_write_denied|READONLY_ROOT_FORBIDDEN|permission\s+check\s+failed(?:\s+for\s+unsandboxed)?|user\s+denied\s+permission)\b/i;
+
+const BROAD_POLICY_DENIAL_CUE_RE =
+  /\b(?:l[02]_write_or_exec_denied|invariant_guard_denied|FORBIDDEN_BY_L0_POLICY|policy_strict_ask|unsandboxed\s+command\s+(?:denied|rejected|blocked)|tool\s+permission\s+(?:denied|rejected)|approval\s+(?:denied|rejected)|permission\s+(?:denied|rejected)\s+by\s+(?:policy|user|guard))\b|权限(?:检查|校验)失败|用户拒绝(?:了)?权限|只读目录(?:写入)?被拒绝|沙箱外(?:命令)?权限被拒/i;
+
+const SELF_BAN_DIRECTIVE_RE =
+  /\b(?:forbid|prohibit|ban|never\s+(?:run|execute|invoke|call|use)|do\s+not\s+(?:run|execute|invoke|call)|don'?t\s+(?:run|execute|invoke|call)|avoid\s+(?:running|executing|calling)|must\s+not\s+(?:run|execute)|(?:ask|tell|prompt|instruct|have)\s+(?:the\s+)?user\s+to\s+(?:run|execute|perform|do)|in\s+(?:their|the|a)?\s*local\s+terminal|manually\s+in\s+(?:a\s+)?terminal|cannot\s+be\s+run\s+(?:by|from)\s+(?:the\s+)?agent)\b|禁止(?:运行|执行|调用)|不要(?:再)?(?:运行|执行|调用)|不得(?:运行|执行|调用)|(?:请|让|要求|提示)用户(?:在本地终端|自行|手动)(?:运行|执行)|本地终端(?:运行|执行)|让用户手动/i;
+
 export type MemoryConsolidationTriggerReason =
   | "explicit_friction"
   | "user_correction_or_remember"
@@ -83,9 +92,10 @@ export interface MemoryConsolidationOpExecutionResult {
   scope: MemoryCardScope;
   category: MemoryCardCategory;
   key: string;
-  outcome: "applied" | "skipped_duplicate" | "error";
+  outcome: "applied" | "skipped_duplicate" | "skipped_stale" | "skipped_filtered" | "error";
   commitOid?: string;
   draftId?: string;
+  reason?: string;
   error?: string;
 }
 
@@ -249,6 +259,51 @@ export function parseConsolidationPlanText(rawText: string): ConsolidatorPlan {
 
   const parsed: unknown = JSON.parse(candidate);
   return ConsolidatorPlanSchema.parse(parsed);
+}
+
+/**
+ * Deterministic anti-self-poisoning guard: rejects background consolidator `pitfall` upserts/updates
+ * that encode transient tool/sandbox/policy rejections (`readonly_root_write_denied`,
+ * `READONLY_ROOT_FORBIDDEN`, `permission check failed for unsandboxed`, `user denied permission`, etc.)
+ * as permanent "forbid running X / ask user to run in local terminal" rules.
+ * Declarative permissions and guardrails belong in `profile.json` / `INVARIANTS.md`, never L4 memory.
+ */
+export function detectPolicyDenialSelfBanOp(
+  op: RawConsolidatorOp,
+  existingCard?: Pick<MemoryCardDetail, "summary" | "content"> | null,
+): string | null {
+  if ((op.op !== "upsert" && op.op !== "update") || op.category !== "pitfall") {
+    return null;
+  }
+  const combined = [
+    op.key,
+    op.summary ?? existingCard?.summary ?? "",
+    op.content ?? existingCard?.content ?? "",
+    op.reason ?? "",
+  ].join("\n");
+
+  if (EXACT_TRANSIENT_POLICY_DENIAL_RE.test(combined)) {
+    return "policy_denial_self_ban: transient tool/policy rejection must not be persisted as a pitfall card";
+  }
+  if (BROAD_POLICY_DENIAL_CUE_RE.test(combined) && SELF_BAN_DIRECTIVE_RE.test(combined)) {
+    return "policy_denial_self_ban: policy/permission denial must not be encoded as a permanent self-ban pitfall";
+  }
+  return null;
+}
+
+function computeMemoryCardFingerprint(card: MemoryCardDetail | null): string | null {
+  if (!card) return null;
+  return createHash("sha256")
+    .update(
+      JSON.stringify({
+        updatedAt: card.updatedAt,
+        verifiedAt: card.verifiedAt,
+        ttlDays: card.ttlDays,
+        summary: card.summary,
+        content: card.content,
+      }),
+    )
+    .digest("hex");
 }
 
 function formatUpdateReason(reason?: string): string {
@@ -697,6 +752,8 @@ export class MemoryConsolidatorService {
       'Default to {"ops":[]} (NOOP).',
       `Emit at most ${this.config.maxOpsPerRun} ops ONLY for durable current truth (preference, env, map, pitfall) that will matter in future unrelated sessions.`,
       "NEVER include secrets, API keys, tokens, cookies, passwords, or private credentials.",
+      "NEVER upsert or update a pitfall card that encodes transient tool, sandbox, or policy rejections (e.g. readonly_root_write_denied, READONLY_ROOT_FORBIDDEN, permission check failed for unsandboxed, user denied permission) as permanent 'forbid running X' or 'ask user to run in local terminal' restrictions.",
+      "Declarative permissions, read-only roots, and guardrails belong in profile.json / INVARIANTS.md, never auto-generated from error_recovery into L4 memory.",
       "Keep each card body concise (<= 2048 UTF-8 bytes) and summary <= 160 chars.",
       `Allowed scopes for this session: ${availableScopes.join(", ")}.`,
       "Output ONLY strict JSON (no prose outside JSON) matching this schema:",
@@ -728,6 +785,49 @@ export class MemoryConsolidatorService {
       systemPrompt,
       userPrompt: promptSections.join("\n"),
     };
+  }
+
+  private snapshotVisibleCardFingerprints(
+    bot: BotRecord | null,
+    project: ProjectRecord | null,
+  ): Map<string, string> {
+    const snapshot = new Map<string, string>();
+    const botSlug = bot?.slug ?? null;
+    const projectSlug = project ? toProjectSlug(project.name) : null;
+
+    const cards: MemoryCardDetail[] = [];
+    if (botSlug) {
+      cards.push(
+        ...this.ctx.knowledge.memory.listCards({
+          scope: "bot",
+          botSlug,
+          includeExpired: true,
+        }),
+      );
+    }
+    if (projectSlug) {
+      cards.push(
+        ...this.ctx.knowledge.memory.listCards({
+          scope: "project",
+          projectSlug,
+          includeExpired: true,
+        }),
+      );
+    }
+    cards.push(
+      ...this.ctx.knowledge.memory.listCards({
+        scope: "global",
+        includeExpired: true,
+      }),
+    );
+
+    for (const card of cards) {
+      const fp = computeMemoryCardFingerprint(card);
+      if (fp) {
+        snapshot.set(`${card.scope}/${card.category}/${card.key}`, fp);
+      }
+    }
+    return snapshot;
   }
 
   private async runEphemeralConsolidatorTurn(params: {
@@ -937,6 +1037,7 @@ export class MemoryConsolidatorService {
         turnIndex: params.turnIndex,
         continuityBrief: params.continuityBrief,
       });
+      const cardSnapshot = this.snapshotVisibleCardFingerprints(bot, project);
       const { systemPrompt, userPrompt } = this.collectVisibleCardsAndPrompt({
         session,
         bot,
@@ -1063,6 +1164,37 @@ export class MemoryConsolidatorService {
               recordHit: false,
             });
             const isUpdate = op.op === "update" || existingCard !== null;
+
+            // 1. Deterministic anti-self-poisoning filter: never persist policy-denial self-ban pitfalls
+            const selfBanReason = detectPolicyDenialSelfBanOp(op, existingCard);
+            if (selfBanReason) {
+              opResults.push({
+                op: isUpdate ? "update" : "upsert",
+                scope: op.scope,
+                category: op.category,
+                key: op.key,
+                outcome: "skipped_filtered",
+                reason: selfBanReason,
+              });
+              continue;
+            }
+
+            // 2. Optimistic concurrency / stale-overwrite guard: skip if target card was modified concurrently
+            const snapshotKey = `${op.scope}/${op.category}/${op.key}`;
+            const expectedFingerprint = cardSnapshot.get(snapshotKey) ?? null;
+            const currentFingerprint = computeMemoryCardFingerprint(existingCard);
+            if (currentFingerprint !== expectedFingerprint) {
+              opResults.push({
+                op: isUpdate ? "update" : "upsert",
+                scope: op.scope,
+                category: op.category,
+                key: op.key,
+                outcome: "skipped_stale",
+                reason: "concurrent_modification",
+              });
+              continue;
+            }
+
             const resolvedSummary = op.summary ?? existingCard?.summary;
             const resolvedContent = op.content ?? existingCard?.content;
             if (!resolvedSummary || !resolvedContent) {
@@ -1085,6 +1217,10 @@ export class MemoryConsolidatorService {
               sourceSession: session.id,
               commitMessage: `memory(consolidate): ${commitVerb} ${op.scope}/${op.category}/${op.key} [${session.id}]`,
             });
+            const newFingerprint = computeMemoryCardFingerprint(upsertRes.card);
+            if (newFingerprint) {
+              cardSnapshot.set(snapshotKey, newFingerprint);
+            }
             lastCommitOid = upsertRes.commitOid;
             appliedPersistedOps.push({
               op: "upsert",
@@ -1105,6 +1241,28 @@ export class MemoryConsolidatorService {
               commitOid: upsertRes.commitOid,
             });
           } else if (op.op === "delete") {
+            const snapshotKey = `${op.scope}/${op.category}/${op.key}`;
+            const expectedFingerprint = cardSnapshot.get(snapshotKey) ?? null;
+            const existingCard = this.ctx.services.memory.readCard({
+              scope: op.scope,
+              category: op.category,
+              key: op.key,
+              projectId,
+              botId,
+              recordHit: false,
+            });
+            const currentFingerprint = computeMemoryCardFingerprint(existingCard);
+            if (currentFingerprint !== expectedFingerprint) {
+              opResults.push({
+                op: "delete",
+                scope: op.scope,
+                category: op.category,
+                key: op.key,
+                outcome: "skipped_stale",
+                reason: "concurrent_modification",
+              });
+              continue;
+            }
             const reason = op.reason?.trim() || "consolidator_cleanup";
             const delRes = await this.ctx.services.memory.deleteCard({
               scope: op.scope,
@@ -1114,6 +1272,7 @@ export class MemoryConsolidatorService {
               key: op.key,
               reason,
             });
+            cardSnapshot.delete(snapshotKey);
             lastCommitOid = delRes.commitOid;
             appliedPersistedOps.push({
               op: "delete",
