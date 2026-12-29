@@ -393,10 +393,11 @@ describe("@nous/web Visual Design, WCAG Contrast, Windows Titlebar, Responsive, 
       }
     });
     const { createServer: createViteServer } = await import("vite");
+    const { default: reactPlugin } = await import("@vitejs/plugin-react");
     const viteServer = await createViteServer({
       root: WEB_ROOT,
       mode: "development",
-      configFile: join(WEB_ROOT, "vite.config.ts"),
+      configFile: false,
       cacheDir: profilerCacheDir,
       define: { "process.env.NODE_ENV": '"development"' },
       optimizeDeps: {
@@ -439,12 +440,8 @@ describe("@nous/web Visual Design, WCAG Contrast, Windows Titlebar, Responsive, 
                   'import { Profiler, memo, useCallback, useMemo, useRef, useState } from "react";',
                 )
                 .replace(
-                  "function ConversationStageInner({",
-                  "function ConversationStageInner(props: ConversationStageProps) { (window as any).__stageInnerRenders = ((window as any).__stageInnerRenders ?? 0) + 1; const {",
-                )
-                .replace(
-                  "}: ConversationStageProps) {",
-                  "} = props;",
+                  "const effectiveCwd = session.worktreePath",
+                  "(window as any).__stageInnerRenders = ((window as any).__stageInnerRenders ?? 0) + 1;\n  const effectiveCwd = session.worktreePath",
                 )
                 .replace(
                   "<MemoConversationHeader",
@@ -464,12 +461,17 @@ describe("@nous/web Visual Design, WCAG Contrast, Windows Titlebar, Responsive, 
                 );
             }
             if (id.endsWith("components/conversation/ActiveLiveTurnSlot.tsx")) {
-              return code.replace(
-                "export const ActiveLiveTurnSlot = memo(function ActiveLiveTurnSlot({",
-                "export const ActiveLiveTurnSlot = memo(function ActiveLiveTurnSlot(props: ActiveLiveTurnSlotProps) { (window as any).__leafRenders = ((window as any).__leafRenders ?? 0) + 1; const {",
-              ).replace(
-                "}: ActiveLiveTurnSlotProps) {",
-                "} = props;",
+              const fnIdx = code.indexOf("function ActiveLiveTurnSlot(");
+              const hookCall =
+                "const { effectiveLiveText, effectiveLiveThinking } = useActiveLiveLeaf({";
+              const hookIdx = fnIdx >= 0 ? code.indexOf(hookCall, fnIdx) : -1;
+              if (hookIdx < 0) {
+                throw new Error("Profiler harness failed to locate ActiveLiveTurnSlot body");
+              }
+              return (
+                code.slice(0, hookIdx) +
+                "(window as any).__leafRenders = ((window as any).__leafRenders ?? 0) + 1;\n  " +
+                code.slice(hookIdx)
               );
             }
             return null;
@@ -581,6 +583,7 @@ describe("@nous/web Visual Design, WCAG Contrast, Windows Titlebar, Responsive, 
             `;
           },
         },
+        reactPlugin(),
       ],
     });
     await viteServer.listen();
