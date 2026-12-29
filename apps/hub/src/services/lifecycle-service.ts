@@ -332,126 +332,152 @@ export class LifecycleService implements LifecycleServiceFacade {
     reportBotId?: string | null;
   }) {
     const originSessionId = params.reportSessionId?.trim() || null;
+    const wasDrainingBefore = this.drainState.draining;
+    let enteredDrainHere = false;
 
-    if ((params.action === "restart" || params.action === "upgrade") && params.force !== true) {
-      if (params.drainWaitMs && params.drainWaitMs > 0) {
-        await this.enterDrainMode({
-          reason: `lifecycle:${params.action}`,
-          waitMs: params.drainWaitMs,
-          ...(originSessionId ? { excludeSessionId: originSessionId } : {}),
-        });
+    const rollbackDrainIfEntered = () => {
+      if (enteredDrainHere && this.drainState.draining) {
+        this.exitDrainMode();
       }
-      const rows = this.ctx.coreDb.db
-        .prepare(
-          `SELECT s.id,
-                  s.bot_id,
-                  s.title,
-                  s.status,
-                  (SELECT COUNT(*) FROM jobs j
-                   WHERE j.session_id = s.id AND j.state = 'queued') AS queued_jobs,
-                  (SELECT COUNT(*) FROM jobs j
-                   WHERE j.session_id = s.id AND j.state IN ('running', 'waiting_approval', 'stalled', 'checkpointing')) AS inflight_jobs
-           FROM sessions s
-           WHERE s.status IN ('running', 'awaiting_approval', 'checkpointing')
-           ORDER BY s.updated_at DESC`,
-        )
-        .all() as Array<{
-        id: string;
-        bot_id: string;
-        title: string | null;
-        status: string;
-        queued_jobs: number;
-        inflight_jobs: number;
-      }>;
-      const activeSiblings: ActiveSiblingSessionSummary[] = rows
-        .filter((row) => {
-          if (row.id === originSessionId) return false;
-          // In drain mode, sessions whose ONLY pending work is safely queued (`jobs.state = 'queued'`)
-          // have never been dispatched to a node and survive Hub restart intact.
-          if (
-            this.drainState.draining &&
-            row.status === "running" &&
-            Number(row.inflight_jobs) === 0 &&
-            Number(row.queued_jobs) > 0
-          ) {
-            return false;
-          }
-          return true;
-        })
-        .map((row) => ({
-          id: row.id,
-          botId: row.bot_id,
-          title: row.title ?? null,
-          status: row.status,
-        }));
-      if (activeSiblings.length > 0) {
-        throw new ActiveSessionsRunningError(params.action, activeSiblings);
-      }
-    }
-
-    if (!this.ctx.lifecycleLauncher) {
-      throw new GuardrailError(
-        "LIFECYCLE_LAUNCHER_UNAVAILABLE",
-        "Detached lifecycle runner is not configured on this Hub instance; start Hub via `nous hub start` or `nous all-in-one`.",
-      );
-    }
-
-    const operationId = `lcr_${randomUUID()}`;
-    const profile = params.profile?.trim() || this.ctx.profileName;
-    const sourceKind: LifecycleSourceKind =
-      params.action === "restart"
-        ? "restart_only"
-        : params.fromRelease
-          ? "release"
-          : "local_dist";
-    const targetRef =
-      params.action === "restart"
-        ? this.ctx.hubVersion
-        : params.fromRelease?.trim() || params.fromLocal?.trim() || this.ctx.hubVersion;
-
-    let originBotId = params.reportBotId?.trim() || null;
-    if (originSessionId && !originBotId) {
-      originBotId = this.ctx.orchestrator.getSession(originSessionId)?.botId ?? null;
-    }
-
-    // Persist durable report BEFORE spawning runner so pre-upgrade SQLite `.backup()` includes it!
-    this.ctx.orchestrator.createPendingLifecycleReport({
-      id: operationId,
-      action: params.action,
-      profile,
-      sourceKind,
-      fromVersion: this.ctx.hubVersion,
-      targetRef,
-      originSessionId,
-      originBotId,
-      status: "pending",
-    });
+    };
 
     try {
-      const launched = await this.ctx.lifecycleLauncher({
-        operationId,
+      if ((params.action === "restart" || params.action === "upgrade") && params.force !== true) {
+        if (params.drainWaitMs && params.drainWaitMs > 0) {
+          enteredDrainHere = !wasDrainingBefore;
+          await this.enterDrainMode({
+            ...(!wasDrainingBefore ? { reason: `lifecycle:${params.action}` } : {}),
+            waitMs: params.drainWaitMs,
+            ...(originSessionId ? { excludeSessionId: originSessionId } : {}),
+          });
+        }
+        const rows = this.ctx.coreDb.db
+          .prepare(
+            `SELECT s.id,
+                    s.bot_id,
+                    s.title,
+                    s.status,
+                    (SELECT COUNT(*) FROM jobs j
+                     WHERE j.session_id = s.id AND j.state = 'queued') AS queued_jobs,
+                    (SELECT COUNT(*) FROM jobs j
+                     WHERE j.session_id = s.id AND j.state IN ('running', 'waiting_approval', 'stalled', 'checkpointing')) AS inflight_jobs
+             FROM sessions s
+             WHERE s.status IN ('running', 'awaiting_approval', 'checkpointing')
+             ORDER BY s.updated_at DESC`,
+          )
+          .all() as Array<{
+          id: string;
+          bot_id: string;
+          title: string | null;
+          status: string;
+          queued_jobs: number;
+          inflight_jobs: number;
+        }>;
+        const activeSiblings: ActiveSiblingSessionSummary[] = rows
+          .filter((row) => {
+            if (row.id === originSessionId) return false;
+            // In drain mode, sessions whose ONLY pending work is safely queued (`jobs.state = 'queued'`)
+            // have never been dispatched to a node and survive Hub restart intact.
+            if (
+              this.drainState.draining &&
+              row.status === "running" &&
+              Number(row.inflight_jobs) === 0 &&
+              Number(row.queued_jobs) > 0
+            ) {
+              return false;
+            }
+            return true;
+          })
+          .map((row) => ({
+            id: row.id,
+            botId: row.bot_id,
+            title: row.title ?? null,
+            status: row.status,
+          }));
+        if (activeSiblings.length > 0) {
+          throw new ActiveSessionsRunningError(params.action, activeSiblings);
+        }
+      }
+
+      if (!this.ctx.lifecycleLauncher) {
+        throw new GuardrailError(
+          "LIFECYCLE_LAUNCHER_UNAVAILABLE",
+          "Detached lifecycle runner is not configured on this Hub instance; start Hub via `nous hub start` or `nous all-in-one`.",
+        );
+      }
+
+      const operationId = `lcr_${randomUUID()}`;
+      const profile = params.profile?.trim() || this.ctx.profileName;
+      const sourceKind: LifecycleSourceKind =
+        params.action === "restart"
+          ? "restart_only"
+          : params.fromRelease
+            ? "release"
+            : "local_dist";
+      const targetRef =
+        params.action === "restart"
+          ? this.ctx.hubVersion
+          : params.fromRelease?.trim() || params.fromLocal?.trim() || this.ctx.hubVersion;
+
+      let originBotId = params.reportBotId?.trim() || null;
+      if (originSessionId && !originBotId) {
+        originBotId = this.ctx.orchestrator.getSession(originSessionId)?.botId ?? null;
+      }
+
+      // Persist durable report BEFORE spawning runner so pre-upgrade SQLite `.backup()` includes it!
+      this.ctx.orchestrator.createPendingLifecycleReport({
+        id: operationId,
         action: params.action,
         profile,
-        target: params.target,
         sourceKind,
         fromVersion: this.ctx.hubVersion,
         targetRef,
-        ...(params.fromRelease ? { fromRelease: params.fromRelease } : {}),
-        ...(params.fromLocal ? { fromLocal: params.fromLocal } : {}),
-        ...(params.releaseBaseUrl ? { releaseBaseUrl: params.releaseBaseUrl } : {}),
-        ...(params.installDir ? { installDir: params.installDir } : {}),
-        healthTimeoutSec: params.healthTimeoutSec,
-        noRollback: params.noRollback,
-        detached: params.detached,
-        reportSessionId: originSessionId,
-        reportBotId: originBotId,
-        hubBaseUrl: this.ctx.getLocalHealthBaseUrl(),
+        originSessionId,
+        originBotId,
+        status: "pending",
       });
 
-      if (launched.logPath) {
-        this.ctx.orchestrator.updatePendingLifecycleReport(operationId, {
-          logPath: launched.logPath,
+      let launched;
+      try {
+        launched = await this.ctx.lifecycleLauncher({
+          operationId,
+          action: params.action,
+          profile,
+          target: params.target,
+          sourceKind,
+          fromVersion: this.ctx.hubVersion,
+          targetRef,
+          ...(params.fromRelease ? { fromRelease: params.fromRelease } : {}),
+          ...(params.fromLocal ? { fromLocal: params.fromLocal } : {}),
+          ...(params.releaseBaseUrl ? { releaseBaseUrl: params.releaseBaseUrl } : {}),
+          ...(params.installDir ? { installDir: params.installDir } : {}),
+          healthTimeoutSec: params.healthTimeoutSec,
+          noRollback: params.noRollback,
+          detached: params.detached,
+          reportSessionId: originSessionId,
+          reportBotId: originBotId,
+          hubBaseUrl: this.ctx.getLocalHealthBaseUrl(),
         });
+
+        if (launched.logPath) {
+          this.ctx.orchestrator.updatePendingLifecycleReport(operationId, {
+            logPath: launched.logPath,
+          });
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        this.ctx.orchestrator.updatePendingLifecycleReport(operationId, {
+          status: "failed",
+          summaryMd: `Failed to spawn detached lifecycle runner: ${redactSecrets(msg)}`,
+          completedAt: Date.now(),
+        });
+        throw err;
+      }
+
+      // Node-only lifecycle operations keep the Hub process alive, so Hub will not restart
+      // to clear in-memory drain state; release any drain entered by this call immediately.
+      if (params.target === "node") {
+        rollbackDrainIfEntered();
       }
 
       return {
@@ -474,12 +500,7 @@ export class LifecycleService implements LifecycleServiceFacade {
         ...(launched.taskName ? { taskName: launched.taskName } : {}),
       };
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      this.ctx.orchestrator.updatePendingLifecycleReport(operationId, {
-        status: "failed",
-        summaryMd: `Failed to spawn detached lifecycle runner: ${redactSecrets(msg)}`,
-        completedAt: Date.now(),
-      });
+      rollbackDrainIfEntered();
       throw err;
     }
   }

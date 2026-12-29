@@ -1,10 +1,17 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import WebSocket from "ws";
 import { afterEach, describe, expect, it } from "vitest";
-import { HubServer, type HubLifecycleLaunchRequest } from "./index.js";
+import {
+  generateEd25519KeyPair,
+  HubServer,
+  signChallenge,
+  type HubLifecycleLaunchRequest,
+} from "./index.js";
 
 const cleanupHubs: HubServer[] = [];
+const cleanupSockets: WebSocket[] = [];
 const cleanupDirs: string[] = [];
 
 function makeTempDir(prefix: string): string {
@@ -13,7 +20,88 @@ function makeTempDir(prefix: string): string {
   return dir;
 }
 
+async function connectMockNode(opts: {
+  wsUrl: string;
+  nodeId: string;
+  allowedRoots: string[];
+  onTurn?: (params: Record<string, unknown>) => void;
+}): Promise<WebSocket> {
+  const keys = generateEd25519KeyPair();
+  const ws = new WebSocket(opts.wsUrl);
+  cleanupSockets.push(ws);
+
+  await new Promise<void>((resolveReady, rejectReady) => {
+    const timer = setTimeout(() => rejectReady(new Error("Mock node handshake timeout")), 5_000);
+    ws.on("message", (raw) => {
+      const frame = JSON.parse(raw.toString("utf-8")) as {
+        id?: string;
+        method?: string;
+        params?: Record<string, unknown>;
+        error?: { message?: string };
+      };
+      if (frame.method === "node.challenge" && frame.params?.nonce) {
+        const sig = signChallenge(String(frame.params.nonce), opts.nodeId, keys.privateKeyPem);
+        ws.send(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: "reg_1",
+            priority: "control",
+            method: "node.register",
+            params: {
+              nodeId: opts.nodeId,
+              name: opts.nodeId,
+              platform: "linux",
+              arch: "x64",
+              publicKey: keys.publicKeyPem,
+              challengeSignature: sig,
+              allowedRoots: opts.allowedRoots,
+              agentVersion: "0.9.0",
+              capabilities: {
+                acpProviders: ["codex-acp"],
+                herdrCore: false,
+                agentBrowser: false,
+                osSandbox: "none",
+                cow: "none",
+              },
+              activeRuns: [],
+            },
+          }),
+        );
+        return;
+      }
+      if (frame.id === "reg_1") {
+        clearTimeout(timer);
+        if (frame.error) {
+          rejectReady(new Error(frame.error.message ?? "node.register rejected"));
+        } else {
+          resolveReady();
+        }
+        return;
+      }
+      if (frame.method && frame.id !== undefined) {
+        if (frame.method === "session.run_turn") {
+          opts.onTurn?.(frame.params ?? {});
+        }
+        ws.send(JSON.stringify({ jsonrpc: "2.0", id: frame.id, result: { ok: true } }));
+      }
+    });
+    ws.once("error", (err) => {
+      clearTimeout(timer);
+      rejectReady(err);
+    });
+  });
+
+  return ws;
+}
+
 afterEach(async () => {
+  for (const ws of cleanupSockets.splice(0)) {
+    try {
+      ws.close();
+    } catch {
+      // ignore
+    }
+  }
   for (const hub of cleanupHubs.splice(0)) {
     await hub.stop().catch(() => undefined);
   }
@@ -631,4 +719,445 @@ describe("@nous/hub reliability fixes (retry tail, lifecycle active-session guar
     ).json()) as { draining: boolean };
     expect(statusAfterTtl.draining).toBe(false);
   }, 25_000);
+
+  it("rolls back Hub drain mode on 409 drain timeout, missing/failing launcher, and report persistence failure while preserving caller-owned drain and happy paths", async () => {
+    const dir = makeTempDir("nous-drain-rollback-");
+    const launched: HubLifecycleLaunchRequest[] = [];
+    const receivedTurns: Array<{ sessionId: string; runId: string }> = [];
+
+    // 1. Drain timeout (409) rolls back Hub drain mode and immediately dispatches queued turns
+    const hub1 = new HubServer({
+      dbPath: join(dir, "hub1.sqlite"),
+      artifactDir: join(dir, "artifacts1"),
+      knowledgeDir: join(dir, "knowledge1"),
+      apiToken: "nous_rollback_token",
+      lifecycleResumeDelayMs: 0,
+      outboxPollMs: 60_000,
+      lifecycleLauncher: async (req) => {
+        launched.push(req);
+        return { detached: true, runnerPid: 61001, strategy: "direct" };
+      },
+    });
+    cleanupHubs.push(hub1);
+    const info1 = await hub1.start();
+    const authHeaders = {
+      "content-type": "application/json",
+      authorization: `Bearer ${hub1.apiToken}`,
+    };
+
+    await connectMockNode({
+      wsUrl: info1.localWsNodeUrl,
+      nodeId: "node-rb-1",
+      allowedRoots: [dir],
+      onTurn: (params) => {
+        receivedTurns.push({
+          sessionId: String(params.sessionId ?? ""),
+          runId: String(params.runId ?? ""),
+        });
+      },
+    });
+
+    const bot1 = hub1.orchestrator.createBot({
+      name: "rollback-bot",
+      defaultNodeId: "node-rb-1",
+      defaultProvider: "codex-acp",
+      defaultModel: "gpt-5",
+      homeDir: dir,
+    });
+    const sActive = hub1.orchestrator.createSession({ botId: bot1.id, title: "Active Sibling" });
+    const sQueued = hub1.orchestrator.createSession({ botId: bot1.id, title: "Queued During Wait" });
+
+    // Start an active in-flight turn on sActive that does not finish during drainWaitMs
+    const activeTurn = hub1.orchestrator.submitTurn({
+      callerId: "test-rb",
+      requestId: "req-rb-active-1",
+      sessionId: sActive.id,
+      userPrompt: "Long running turn",
+      cwd: dir,
+    });
+    const claimedActive = hub1.orchestrator.claimPendingOutbox("turn", 10);
+    expect(claimedActive.map((e) => e.runId)).toEqual([activeTurn.runId]);
+
+    // Enqueue a turn on sQueued mid-way through the drain wait while Hub is draining
+    let queuedTurnRunId = "";
+    const restartPromise = fetch(`${info1.baseUrl}/api/v1/lifecycle/restart`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({ target: "hub", drainWaitMs: 260 }),
+    });
+    await new Promise((r) => setTimeout(r, 80));
+    expect(hub1.outbox.isLanePaused("turn")).toBe(true);
+    const queuedTurn = hub1.orchestrator.submitTurn({
+      callerId: "test-rb",
+      requestId: "req-rb-queued-1",
+      sessionId: sQueued.id,
+      userPrompt: "Queued while waiting to restart",
+      cwd: dir,
+    });
+    queuedTurnRunId = queuedTurn.runId;
+    expect(receivedTurns.some((t) => t.runId === queuedTurnRunId)).toBe(false);
+
+    const restart409 = await restartPromise;
+    expect(restart409.status).toBe(409);
+    const restart409Json = (await restart409.json()) as { error: string };
+    expect(restart409Json.error).toBe("ACTIVE_SESSIONS_RUNNING");
+    expect(launched).toHaveLength(0);
+
+    // Immediately after 409: Hub drain mode is rolled back and turn outbox lane resumes!
+    const drainAfter409 = (await (
+      await fetch(`${info1.baseUrl}/api/v1/lifecycle/drain`, { headers: authHeaders })
+    ).json()) as { draining: boolean };
+    expect(drainAfter409.draining).toBe(false);
+    expect(hub1.outbox.isLanePaused("turn")).toBe(false);
+
+    const healthAfter409 = (await (
+      await fetch(`${info1.baseUrl}/api/v1/health`, { headers: authHeaders })
+    ).json()) as { draining?: boolean };
+    expect(healthAfter409.draining).toBe(false);
+
+    // Queued turn resumes and dispatches immediately without waiting for autoUndrainMs or outboxPollMs
+    const dispatchDeadline = Date.now() + 2_000;
+    while (!receivedTurns.some((t) => t.runId === queuedTurnRunId) && Date.now() < dispatchDeadline) {
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    expect(receivedTurns.some((t) => t.runId === queuedTurnRunId)).toBe(true);
+
+    // Settle sQueued so only sActive remains active, then verify upgrade 409 also rolls back drain
+    hub1.orchestrator.ingestTurnEvent({
+      sessionId: sQueued.id,
+      runId: queuedTurnRunId,
+      generation: queuedTurn.generation,
+      event: { type: "done", finalText: "Queued turn completed" },
+    });
+
+    const upgrade409 = await fetch(`${info1.baseUrl}/api/v1/lifecycle/upgrade`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({ fromRelease: "v0.9.9", target: "all", drainWaitMs: 120 }),
+    });
+    expect(upgrade409.status).toBe(409);
+    expect(hub1.outbox.isLanePaused("turn")).toBe(false);
+    const drainAfterUpgrade409 = (await (
+      await fetch(`${info1.baseUrl}/api/v1/lifecycle/drain`, { headers: authHeaders })
+    ).json()) as { draining: boolean };
+    expect(drainAfterUpgrade409.draining).toBe(false);
+
+    // 2. Caller-owned drain MUST be preserved when restart fails with 409
+    const manualDrainRes = await fetch(`${info1.baseUrl}/api/v1/lifecycle/drain`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({ reason: "operator-window", waitMs: 0 }),
+    });
+    expect(manualDrainRes.status).toBe(200);
+    expect(hub1.outbox.isLanePaused("turn")).toBe(true);
+
+    const callerOwned409 = await fetch(`${info1.baseUrl}/api/v1/lifecycle/restart`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({ target: "hub", drainWaitMs: 120 }),
+    });
+    expect(callerOwned409.status).toBe(409);
+    const drainAfterCallerOwned409 = (await (
+      await fetch(`${info1.baseUrl}/api/v1/lifecycle/drain`, { headers: authHeaders })
+    ).json()) as { draining: boolean; reason: string | null };
+    expect(drainAfterCallerOwned409.draining).toBe(true);
+    expect(drainAfterCallerOwned409.reason).toBe("operator-window");
+    expect(hub1.outbox.isLanePaused("turn")).toBe(true);
+
+    // Undrain & finish sActive so we can test happy path for target="hub" and target="all"
+    expect(
+      (await fetch(`${info1.baseUrl}/api/v1/lifecycle/undrain`, { method: "POST", headers: authHeaders }))
+        .status,
+    ).toBe(200);
+    hub1.orchestrator.ingestTurnEvent({
+      sessionId: sActive.id,
+      runId: activeTurn.runId,
+      generation: activeTurn.generation,
+      event: { type: "done", finalText: "Active turn done" },
+    });
+
+    // 3. Happy path unchanged: target="hub" and target="all" stay draining after 202
+    const restartHubOk = await fetch(`${info1.baseUrl}/api/v1/lifecycle/restart`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({ target: "hub", drainWaitMs: 150 }),
+    });
+    expect(restartHubOk.status).toBe(202);
+    expect(hub1.outbox.isLanePaused("turn")).toBe(true);
+    const drainAfterHub202 = (await (
+      await fetch(`${info1.baseUrl}/api/v1/lifecycle/drain`, { headers: authHeaders })
+    ).json()) as { draining: boolean; reason: string | null };
+    expect(drainAfterHub202.draining).toBe(true);
+    expect(drainAfterHub202.reason).toBe("lifecycle:restart");
+
+    // Reset drain and verify target="all" also remains draining after 202
+    await fetch(`${info1.baseUrl}/api/v1/lifecycle/undrain`, { method: "POST", headers: authHeaders });
+    const restartAllOk = await fetch(`${info1.baseUrl}/api/v1/lifecycle/restart`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({ target: "all", drainWaitMs: 150 }),
+    });
+    expect(restartAllOk.status).toBe(202);
+    expect(hub1.outbox.isLanePaused("turn")).toBe(true);
+    const drainAfterAll202 = (await (
+      await fetch(`${info1.baseUrl}/api/v1/lifecycle/drain`, { headers: authHeaders })
+    ).json()) as { draining: boolean };
+    expect(drainAfterAll202.draining).toBe(true);
+
+    // 4. Missing lifecycleLauncher (503 LIFECYCLE_LAUNCHER_UNAVAILABLE) rolls back drain unless caller-owned
+    const hubNoLauncher = new HubServer({
+      dbPath: join(dir, "hub-no-launcher.sqlite"),
+      artifactDir: join(dir, "artifacts-nl"),
+      knowledgeDir: join(dir, "knowledge-nl"),
+      apiToken: "nous_rollback_token",
+      lifecycleResumeDelayMs: 0,
+      outboxPollMs: 60_000,
+    });
+    cleanupHubs.push(hubNoLauncher);
+    const infoNoLauncher = await hubNoLauncher.start();
+
+    const noLauncherRes = await fetch(`${infoNoLauncher.baseUrl}/api/v1/lifecycle/restart`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({ target: "hub", drainWaitMs: 150 }),
+    });
+    expect(noLauncherRes.status).toBe(503);
+    const noLauncherJson = (await noLauncherRes.json()) as { error: string };
+    expect(noLauncherJson.error).toBe("LIFECYCLE_LAUNCHER_UNAVAILABLE");
+    expect(hubNoLauncher.outbox.isLanePaused("turn")).toBe(false);
+    const drainAfterNoLauncher = (await (
+      await fetch(`${infoNoLauncher.baseUrl}/api/v1/lifecycle/drain`, { headers: authHeaders })
+    ).json()) as { draining: boolean };
+    expect(drainAfterNoLauncher.draining).toBe(false);
+
+    // Caller-owned drain preserved on missing launcher too
+    await fetch(`${infoNoLauncher.baseUrl}/api/v1/lifecycle/drain`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({ reason: "caller-no-launcher", waitMs: 0 }),
+    });
+    const noLauncherCallerRes = await fetch(`${infoNoLauncher.baseUrl}/api/v1/lifecycle/restart`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({ target: "hub", drainWaitMs: 150 }),
+    });
+    expect(noLauncherCallerRes.status).toBe(503);
+    const drainAfterNoLauncherCaller = (await (
+      await fetch(`${infoNoLauncher.baseUrl}/api/v1/lifecycle/drain`, { headers: authHeaders })
+    ).json()) as { draining: boolean; reason: string | null };
+    expect(drainAfterNoLauncherCaller.draining).toBe(true);
+    expect(drainAfterNoLauncherCaller.reason).toBe("caller-no-launcher");
+    expect(hubNoLauncher.outbox.isLanePaused("turn")).toBe(true);
+
+    // 5. Throwing lifecycleLauncher & createPendingLifecycleReport error roll back drain unless caller-owned
+    let shouldThrowLauncher = true;
+    const hubFailLauncher = new HubServer({
+      dbPath: join(dir, "hub-fail-launcher.sqlite"),
+      artifactDir: join(dir, "artifacts-fl"),
+      knowledgeDir: join(dir, "knowledge-fl"),
+      apiToken: "nous_rollback_token",
+      lifecycleResumeDelayMs: 0,
+      outboxPollMs: 60_000,
+      lifecycleLauncher: async () => {
+        if (shouldThrowLauncher) {
+          throw new Error("spawn detached runner failed: ENOENT");
+        }
+        return { detached: true, runnerPid: 61002, strategy: "direct" };
+      },
+    });
+    cleanupHubs.push(hubFailLauncher);
+    const infoFailLauncher = await hubFailLauncher.start();
+
+    const failLauncherRes = await fetch(`${infoFailLauncher.baseUrl}/api/v1/lifecycle/restart`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({ target: "all", drainWaitMs: 150 }),
+    });
+    expect(failLauncherRes.status).toBe(500);
+    expect(hubFailLauncher.outbox.isLanePaused("turn")).toBe(false);
+    const drainAfterFailLauncher = (await (
+      await fetch(`${infoFailLauncher.baseUrl}/api/v1/lifecycle/drain`, { headers: authHeaders })
+    ).json()) as { draining: boolean };
+    expect(drainAfterFailLauncher.draining).toBe(false);
+
+    // Caller-owned drain preserved when lifecycleLauncher throws
+    await fetch(`${infoFailLauncher.baseUrl}/api/v1/lifecycle/drain`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({ reason: "caller-launcher-err", waitMs: 0 }),
+    });
+    const failLauncherCallerRes = await fetch(`${infoFailLauncher.baseUrl}/api/v1/lifecycle/restart`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({ target: "all", drainWaitMs: 150 }),
+    });
+    expect(failLauncherCallerRes.status).toBe(500);
+    const drainAfterFailLauncherCaller = (await (
+      await fetch(`${infoFailLauncher.baseUrl}/api/v1/lifecycle/drain`, { headers: authHeaders })
+    ).json()) as { draining: boolean; reason: string | null };
+    expect(drainAfterFailLauncherCaller.draining).toBe(true);
+    expect(drainAfterFailLauncherCaller.reason).toBe("caller-launcher-err");
+    expect(hubFailLauncher.outbox.isLanePaused("turn")).toBe(true);
+
+    // Undrain and test createPendingLifecycleReport failure path rollback
+    await fetch(`${infoFailLauncher.baseUrl}/api/v1/lifecycle/undrain`, {
+      method: "POST",
+      headers: authHeaders,
+    });
+    shouldThrowLauncher = false;
+    const origCreateReport = hubFailLauncher.orchestrator.createPendingLifecycleReport.bind(
+      hubFailLauncher.orchestrator,
+    );
+    hubFailLauncher.orchestrator.createPendingLifecycleReport = () => {
+      throw new Error("SQLITE_FULL: disk full");
+    };
+    try {
+      const reportFailRes = await fetch(`${infoFailLauncher.baseUrl}/api/v1/lifecycle/restart`, {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({ target: "hub", drainWaitMs: 150 }),
+      });
+      expect(reportFailRes.status).toBe(500);
+      expect(hubFailLauncher.outbox.isLanePaused("turn")).toBe(false);
+      const drainAfterReportFail = (await (
+        await fetch(`${infoFailLauncher.baseUrl}/api/v1/lifecycle/drain`, { headers: authHeaders })
+      ).json()) as { draining: boolean };
+      expect(drainAfterReportFail.draining).toBe(false);
+    } finally {
+      hubFailLauncher.orchestrator.createPendingLifecycleReport = origCreateReport;
+    }
+  }, 20_000);
+
+  it("exits operation-owned Hub drain after node-only restart/upgrade (target='node') while preserving caller-owned drain", async () => {
+    const dir = makeTempDir("nous-drain-node-target-");
+    const launched: HubLifecycleLaunchRequest[] = [];
+    const receivedTurns: Array<{ sessionId: string; runId: string }> = [];
+
+    const hub = new HubServer({
+      dbPath: join(dir, "hub.sqlite"),
+      artifactDir: join(dir, "artifacts"),
+      knowledgeDir: join(dir, "knowledge"),
+      apiToken: "nous_node_target_token",
+      lifecycleResumeDelayMs: 0,
+      outboxPollMs: 60_000,
+      lifecycleLauncher: async (req) => {
+        launched.push(req);
+        return { detached: true, runnerPid: 62001, strategy: "direct" };
+      },
+    });
+    cleanupHubs.push(hub);
+    const info = await hub.start();
+    const authHeaders = {
+      "content-type": "application/json",
+      authorization: `Bearer ${hub.apiToken}`,
+    };
+
+    await connectMockNode({
+      wsUrl: info.localWsNodeUrl,
+      nodeId: "node-only-1",
+      allowedRoots: [dir],
+      onTurn: (params) => {
+        receivedTurns.push({
+          sessionId: String(params.sessionId ?? ""),
+          runId: String(params.runId ?? ""),
+        });
+      },
+    });
+
+    const bot = hub.orchestrator.createBot({
+      name: "node-target-bot",
+      defaultNodeId: "node-only-1",
+      defaultProvider: "codex-acp",
+      defaultModel: "gpt-5",
+      homeDir: dir,
+    });
+    const sActive = hub.orchestrator.createSession({ botId: bot.id, title: "Active Before Node Restart" });
+    const sQueued = hub.orchestrator.createSession({ botId: bot.id, title: "Queued During Node Drain" });
+
+    // Start active job that finishes within drainWaitMs
+    const activeTurn = hub.orchestrator.submitTurn({
+      callerId: "test-node-target",
+      requestId: "req-nt-active",
+      sessionId: sActive.id,
+      userPrompt: "Finish soon",
+      cwd: dir,
+    });
+    expect(hub.orchestrator.claimPendingOutbox("turn", 10).map((e) => e.runId)).toEqual([
+      activeTurn.runId,
+    ]);
+
+    setTimeout(() => {
+      hub.orchestrator.ingestTurnEvent({
+        sessionId: sActive.id,
+        runId: activeTurn.runId,
+        generation: activeTurn.generation,
+        event: { type: "done", finalText: "Done before node restart" },
+      });
+    }, 120);
+
+    const nodeRestartPromise = fetch(`${info.baseUrl}/api/v1/lifecycle/restart`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({ target: "node", drainWaitMs: 2_000 }),
+    });
+
+    // While waiting for active job to drain, Hub IS temporarily draining and queues new turns
+    await new Promise((r) => setTimeout(r, 40));
+    expect(hub.outbox.isLanePaused("turn")).toBe(true);
+    const queuedTurn = hub.orchestrator.submitTurn({
+      callerId: "test-node-target",
+      requestId: "req-nt-queued",
+      sessionId: sQueued.id,
+      userPrompt: "Queued during node drain",
+      cwd: dir,
+    });
+    expect(receivedTurns.some((t) => t.runId === queuedTurn.runId)).toBe(false);
+
+    const nodeRestartRes = await nodeRestartPromise;
+    expect(nodeRestartRes.status).toBe(202);
+    expect(launched).toHaveLength(1);
+    expect(launched[0]?.target).toBe("node");
+
+    // Hub stays alive on target="node", so operation-owned drain MUST be exited immediately
+    const drainAfterNodeRestart = (await (
+      await fetch(`${info.baseUrl}/api/v1/lifecycle/drain`, { headers: authHeaders })
+    ).json()) as { draining: boolean };
+    expect(drainAfterNodeRestart.draining).toBe(false);
+    expect(hub.outbox.isLanePaused("turn")).toBe(false);
+
+    // Queued turn resumes immediately
+    const deadline = Date.now() + 2_000;
+    while (!receivedTurns.some((t) => t.runId === queuedTurn.runId) && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    expect(receivedTurns.some((t) => t.runId === queuedTurn.runId)).toBe(true);
+
+    // Settle sQueued and verify caller-owned drain IS preserved on target="node"
+    hub.orchestrator.ingestTurnEvent({
+      sessionId: sQueued.id,
+      runId: queuedTurn.runId,
+      generation: queuedTurn.generation,
+      event: { type: "done", finalText: "Queued turn done" },
+    });
+
+    await fetch(`${info.baseUrl}/api/v1/lifecycle/drain`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({ reason: "operator-node-maint", waitMs: 0 }),
+    });
+    const callerNodeRestart = await fetch(`${info.baseUrl}/api/v1/lifecycle/restart`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({ target: "node", drainWaitMs: 150 }),
+    });
+    expect(callerNodeRestart.status).toBe(202);
+    expect(launched).toHaveLength(2);
+
+    const drainAfterCallerNodeRestart = (await (
+      await fetch(`${info.baseUrl}/api/v1/lifecycle/drain`, { headers: authHeaders })
+    ).json()) as { draining: boolean; reason: string | null };
+    expect(drainAfterCallerNodeRestart.draining).toBe(true);
+    expect(drainAfterCallerNodeRestart.reason).toBe("operator-node-maint");
+    expect(hub.outbox.isLanePaused("turn")).toBe(true);
+  }, 15_000);
 });
