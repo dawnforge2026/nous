@@ -170,7 +170,7 @@ import {
   type AcpServerLaunchConfig,
 } from "@nous/provider-acp";
 import { evaluateAcpPermissionRequest, redactPolicySnippet } from "./acp-permission-policy.js";
-import { assertPathWithinAllowedRoots } from "./allowed-roots.js";
+import { assertPathWithinAllowedRoots, resolveAuthorizedSymlinkRoots } from "./allowed-roots.js";
 import { NodeApprovalGrantStore } from "./approval-grants.js";
 import { validateBrowserUploadFiles } from "./browser-upload-guard.js";
 import { openFileExternally, readFilePreview } from "./file-preview.js";
@@ -2942,11 +2942,16 @@ export class NodeAgent {
         case "repo.list_files": {
           const parsed = RepoListFilesParamsSchema.parse(params);
           assertPathWithinAllowedRoots(parsed.repoRoot, this.allowedRoots);
+          const symlinkAllowedRoots = resolveAuthorizedSymlinkRoots(
+            this.allowedRoots,
+            parsed.allowedBaseRoots,
+          );
           const listing = listRepoDirectory(parsed.repoRoot, parsed.relPath, {
             ...(parsed.maxEntries !== undefined ? { maxEntries: parsed.maxEntries } : {}),
             ...(parsed.allowedBaseRoots !== undefined
               ? { allowedBaseRoots: parsed.allowedBaseRoots }
               : {}),
+            ...(symlinkAllowedRoots ? { symlinkAllowedRoots } : {}),
           });
           replyOk(listing);
           return;
@@ -2955,11 +2960,16 @@ export class NodeAgent {
         case "repo.read_file": {
           const parsed = RepoReadFileParamsSchema.parse(params);
           assertPathWithinAllowedRoots(parsed.repoRoot, this.allowedRoots);
+          const symlinkAllowedRoots = resolveAuthorizedSymlinkRoots(
+            this.allowedRoots,
+            parsed.allowedBaseRoots,
+          );
           const file = readRepoFile(parsed.repoRoot, parsed.relPath, {
             ...(parsed.maxBytes !== undefined ? { maxBytes: parsed.maxBytes } : {}),
             ...(parsed.allowedBaseRoots !== undefined
               ? { allowedBaseRoots: parsed.allowedBaseRoots }
               : {}),
+            ...(symlinkAllowedRoots ? { symlinkAllowedRoots } : {}),
           });
           replyOk(file);
           return;

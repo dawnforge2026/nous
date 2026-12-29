@@ -71,16 +71,35 @@ function isAbsoluteForPlatform(platform: string, rawPath: string): boolean {
   return isAbsoluteRemotePath(platform, rawPath);
 }
 
+function isAbsoluteAnyPlatformPath(rawPath: string): boolean {
+  const trimmed = rawPath.trim();
+  return (
+    trimmed.startsWith("/") ||
+    /^[a-zA-Z]:[\\/]/.test(trimmed) ||
+    trimmed.startsWith("\\\\")
+  );
+}
+
 function resolvePreviewAllowedRoots(
   ctx: HubContext,
   node: NodeRecord,
   candidatePath: string,
-): { allowed: boolean; baseRoots?: string[] } {
+): { allowed: boolean; baseRoots?: string[]; bestRootLength: number } {
   if (!isPathPlatformCompatible(node.platform, candidatePath)) {
-    return { allowed: false };
+    return { allowed: false, bestRootLength: 0 };
   }
   if (node.allowedRoots.length > 0) {
-    return { allowed: isUnderRemoteRoot(node.platform, candidatePath, node.allowedRoots) };
+    let bestRootLength = 0;
+    let matched = false;
+    for (const root of node.allowedRoots) {
+      if (!isUnderRemoteRoot(node.platform, candidatePath, [root])) continue;
+      matched = true;
+      const norm = normalizeRemotePath(node.platform, root);
+      if (norm.length > bestRootLength) {
+        bestRootLength = norm.length;
+      }
+    }
+    return { allowed: matched, bestRootLength };
   }
 
   // Fail-closed when node.allowedRoots is empty: allow only registered projects, worktrees,
@@ -118,6 +137,7 @@ function resolvePreviewAllowedRoots(
 
   const matchedRoots: string[] = [];
   const seen = new Set<string>();
+  let bestRootLength = 0;
   for (const root of knownRoots) {
     if (!isUnderRemoteRoot(node.platform, candidatePath, [root])) continue;
     const norm = normalizeRemotePath(node.platform, root);
@@ -125,32 +145,38 @@ function resolvePreviewAllowedRoots(
     if (norm && !seen.has(key)) {
       seen.add(key);
       matchedRoots.push(norm);
+      if (norm.length > bestRootLength) {
+        bestRootLength = norm.length;
+      }
     }
   }
   if (matchedRoots.length === 0) {
-    return { allowed: false };
+    return { allowed: false, bestRootLength: 0 };
   }
-  return { allowed: true, baseRoots: matchedRoots };
+  return { allowed: true, baseRoots: matchedRoots, bestRootLength };
 }
+
+type AuthorizedPathResult = {
+  ok: true;
+  path: string;
+  cwd?: string;
+  baseRoots?: string[];
+  bestRootLength: number;
+};
+
+type RejectedPathResult = {
+  ok: false;
+  status: 400 | 403;
+  error: string;
+  message: string;
+};
 
 function validateAndAuthorizePath(
   ctx: HubContext,
   node: NodeRecord,
   rawPath: string,
   rawCwd?: string,
-):
-  | {
-      ok: true;
-      path: string;
-      cwd?: string;
-      baseRoots?: string[];
-    }
-  | {
-      ok: false;
-      status: 400 | 403;
-      error: string;
-      message: string;
-    } {
+): AuthorizedPathResult | RejectedPathResult {
   const path = rawPath.trim();
   const cwd = rawCwd?.trim() || undefined;
   if (!path) {
@@ -167,11 +193,19 @@ function validateAndAuthorizePath(
       message: `Disallowed URI scheme in file path: "${path}"`,
     };
   }
+  if (hasGitPathSegment(path)) {
+    return {
+      ok: false,
+      status: 403,
+      error: "SENSITIVE_FILE_BLOCKED",
+      message: `Access to ".git" internal metadata is not allowed: "${path}"`,
+    };
+  }
 
   let candidate: string;
   if (isAbsoluteForPlatform(node.platform, path)) {
     candidate = normalizeRemotePath(node.platform, path);
-  } else if (/^[a-zA-Z]:[\\/]/.test(path) || path.startsWith("\\\\") || path.startsWith("/")) {
+  } else if (isAbsoluteAnyPlatformPath(path)) {
     // Absolute path for a different OS platform than the target node
     return {
       ok: false,
@@ -199,7 +233,7 @@ function validateAndAuthorizePath(
     candidate = normalizeRemotePath(node.platform, joinRemotePath(node.platform, cwd, path));
   }
 
-  if (hasGitPathSegment(path) || hasGitPathSegment(candidate)) {
+  if (hasGitPathSegment(candidate)) {
     return {
       ok: false,
       status: 403,
@@ -223,7 +257,75 @@ function validateAndAuthorizePath(
     path,
     ...(cwd ? { cwd } : {}),
     ...(rootCheck.baseRoots ? { baseRoots: rootCheck.baseRoots } : {}),
+    bestRootLength: rootCheck.bestRootLength,
   };
+}
+
+interface AuthorizedFileTarget {
+  node: NodeRecord;
+  authz: AuthorizedPathResult;
+}
+
+function resolveAuthorizedFileTargets(
+  ctx: HubContext,
+  primaryNodeId: string,
+  rawPath: string,
+  rawCwd: string | undefined,
+  allowCrossNodeFallback: boolean,
+):
+  | { ok: true; targets: AuthorizedFileTarget[] }
+  | { ok: false; status: 400 | 403 | 404; error: string; message: string } {
+  const primaryNode = ctx.orchestrator.getNode(primaryNodeId);
+  if (!primaryNode) {
+    return {
+      ok: false,
+      status: 404,
+      error: "NODE_NOT_FOUND",
+      message: `Unknown node: ${primaryNodeId}`,
+    };
+  }
+
+  const primaryAuthz = validateAndAuthorizePath(ctx, primaryNode, rawPath, rawCwd);
+  if (primaryAuthz.ok) {
+    return {
+      ok: true,
+      targets: [{ node: primaryNode, authz: primaryAuthz }],
+    };
+  }
+
+  if (
+    !allowCrossNodeFallback ||
+    primaryAuthz.status !== 403 ||
+    primaryAuthz.error !== "PATH_OUTSIDE_ALLOWED_ROOTS" ||
+    !isAbsoluteAnyPlatformPath(rawPath)
+  ) {
+    return primaryAuthz;
+  }
+
+  const candidates: AuthorizedFileTarget[] = [];
+  for (const candidateNode of ctx.orchestrator.listNodes()) {
+    if (candidateNode.id === primaryNode.id) continue;
+    if (candidateNode.status !== "online" || !ctx.nodeBridge.isNodeConnected(candidateNode.id)) {
+      continue;
+    }
+    const candAuthz = validateAndAuthorizePath(ctx, candidateNode, rawPath, undefined);
+    if (candAuthz.ok) {
+      candidates.push({ node: candidateNode, authz: candAuthz });
+    }
+  }
+
+  if (candidates.length === 0) {
+    return primaryAuthz;
+  }
+
+  candidates.sort((a, b) => {
+    if (b.authz.bestRootLength !== a.authz.bestRootLength) {
+      return b.authz.bestRootLength - a.authz.bestRootLength;
+    }
+    return a.node.id < b.node.id ? -1 : a.node.id > b.node.id ? 1 : 0;
+  });
+
+  return { ok: true, targets: candidates };
 }
 
 function mapFilePreviewRpcError(
@@ -283,52 +385,74 @@ export function registerFilesPreviewRoutes(app: Hono, ctx: HubContext): void {
     rawPath: string,
     rawCwd: string | undefined,
     rawUrlPrefix: string,
+    allowCrossNodeFallback: boolean,
   ): Promise<Response> => {
     c.header("X-Content-Type-Options", "nosniff");
-    const node = ctx.orchestrator.getNode(nodeId);
-    if (!node) {
+    const resolvedTargets = resolveAuthorizedFileTargets(
+      ctx,
+      nodeId,
+      rawPath,
+      rawCwd,
+      allowCrossNodeFallback,
+    );
+    if (!resolvedTargets.ok) {
       return c.json(
-        { error: "NODE_NOT_FOUND", message: `Unknown node: ${nodeId}` },
-        404,
-      );
-    }
-    const authz = validateAndAuthorizePath(ctx, node, rawPath, rawCwd);
-    if (!authz.ok) {
-      return c.json(
-        { error: authz.error, message: authz.message },
-        authz.status,
+        { error: resolvedTargets.error, message: resolvedTargets.message },
+        resolvedTargets.status,
       );
     }
 
-    try {
-      const res = await ctx.nodeBridge.callNodeRpc<NodeFilePreviewRpcResult>(
-        nodeId,
-        "fs.read_preview",
-        {
-          path: authz.path,
-          ...(authz.cwd ? { cwd: authz.cwd } : {}),
-          ...(authz.baseRoots ? { allowedBaseRoots: authz.baseRoots } : {}),
-          mode: "preview",
-        },
-        { priority: "normal", timeoutMs: 15_000 },
-      );
-      const rawUrl = `${rawUrlPrefix}?path=${encodeURIComponent(res.path)}`;
-      c.header("Cache-Control", "private, no-store");
-      return c.json(
-        {
-          nodeId,
-          ...res,
-          rawUrl,
-        },
-        200,
-      );
-    } catch (err) {
-      const mapped = mapFilePreviewRpcError(err);
-      if (mapped) {
-        return c.json(mapped.body, mapped.status);
+    const { targets } = resolvedTargets;
+    let lastNotFound: { status: 404; body: { error: string; message: string } } | null = null;
+    for (let i = 0; i < targets.length; i += 1) {
+      const target = targets[i]!;
+      try {
+        const res = await ctx.nodeBridge.callNodeRpc<NodeFilePreviewRpcResult>(
+          target.node.id,
+          "fs.read_preview",
+          {
+            path: target.authz.path,
+            ...(target.authz.cwd ? { cwd: target.authz.cwd } : {}),
+            ...(target.authz.baseRoots ? { allowedBaseRoots: target.authz.baseRoots } : {}),
+            mode: "preview",
+          },
+          { priority: "normal", timeoutMs: 15_000 },
+        );
+        const effectiveRawPrefix =
+          target.node.id === nodeId
+            ? rawUrlPrefix
+            : `/api/v1/nodes/${encodeURIComponent(target.node.id)}/files/raw`;
+        const rawUrl = `${effectiveRawPrefix}?path=${encodeURIComponent(res.path)}`;
+        c.header("Cache-Control", "private, no-store");
+        return c.json(
+          {
+            nodeId: target.node.id,
+            ...res,
+            rawUrl,
+          },
+          200,
+        );
+      } catch (err) {
+        const mapped = mapFilePreviewRpcError(err);
+        if (mapped) {
+          if (
+            mapped.status === 404 &&
+            mapped.body.error === "FILE_NOT_FOUND" &&
+            i < targets.length - 1
+          ) {
+            lastNotFound = { status: 404, body: mapped.body };
+            continue;
+          }
+          return c.json(mapped.body, mapped.status);
+        }
+        throw err;
       }
-      throw err;
     }
+
+    return c.json(
+      lastNotFound?.body ?? { error: "FILE_NOT_FOUND", message: `File not found: ${rawPath}` },
+      404,
+    );
   };
 
   const handleRaw = async (
@@ -337,64 +461,82 @@ export function registerFilesPreviewRoutes(app: Hono, ctx: HubContext): void {
     rawPath: string,
     rawCwd: string | undefined,
     forceDownload: boolean,
+    allowCrossNodeFallback: boolean,
   ): Promise<Response> => {
     c.header("X-Content-Type-Options", "nosniff");
-    const node = ctx.orchestrator.getNode(nodeId);
-    if (!node) {
+    const resolvedTargets = resolveAuthorizedFileTargets(
+      ctx,
+      nodeId,
+      rawPath,
+      rawCwd,
+      allowCrossNodeFallback,
+    );
+    if (!resolvedTargets.ok) {
       return c.json(
-        { error: "NODE_NOT_FOUND", message: `Unknown node: ${nodeId}` },
-        404,
-      );
-    }
-    const authz = validateAndAuthorizePath(ctx, node, rawPath, rawCwd);
-    if (!authz.ok) {
-      return c.json(
-        { error: authz.error, message: authz.message },
-        authz.status,
+        { error: resolvedTargets.error, message: resolvedTargets.message },
+        resolvedTargets.status,
       );
     }
 
-    try {
-      const res = await ctx.nodeBridge.callNodeRpc<NodeFilePreviewRpcResult>(
-        nodeId,
-        "fs.read_preview",
-        {
-          path: authz.path,
-          ...(authz.cwd ? { cwd: authz.cwd } : {}),
-          ...(authz.baseRoots ? { allowedBaseRoots: authz.baseRoots } : {}),
-          mode: "raw",
-        },
-        { priority: "normal", timeoutMs: 25_000 },
-      );
-      const bytes = Buffer.from(res.rawBase64 ?? "", "base64");
-      const baseMime = normalizeMimeBase(res.mimeType || "application/octet-stream");
-      const canInline = !forceDownload && SAFE_RAW_INLINE_MIMES.has(baseMime);
-      const safeName = sanitizeDownloadFilename(res.name, "file");
-      const contentType = canInline
-        ? baseMime === "text/plain" || baseMime === "text/markdown"
-          ? `${baseMime}; charset=utf-8`
-          : baseMime
-        : "application/octet-stream";
+    const { targets } = resolvedTargets;
+    let lastNotFound: { status: 404; body: { error: string; message: string } } | null = null;
+    for (let i = 0; i < targets.length; i += 1) {
+      const target = targets[i]!;
+      try {
+        const res = await ctx.nodeBridge.callNodeRpc<NodeFilePreviewRpcResult>(
+          target.node.id,
+          "fs.read_preview",
+          {
+            path: target.authz.path,
+            ...(target.authz.cwd ? { cwd: target.authz.cwd } : {}),
+            ...(target.authz.baseRoots ? { allowedBaseRoots: target.authz.baseRoots } : {}),
+            mode: "raw",
+          },
+          { priority: "normal", timeoutMs: 25_000 },
+        );
+        const bytes = Buffer.from(res.rawBase64 ?? "", "base64");
+        const baseMime = normalizeMimeBase(res.mimeType || "application/octet-stream");
+        const canInline = !forceDownload && SAFE_RAW_INLINE_MIMES.has(baseMime);
+        const safeName = sanitizeDownloadFilename(res.name, "file");
+        const contentType = canInline
+          ? baseMime === "text/plain" || baseMime === "text/markdown"
+            ? `${baseMime}; charset=utf-8`
+            : baseMime
+          : "application/octet-stream";
 
-      c.header("Content-Type", contentType);
-      c.header("Content-Length", String(bytes.byteLength));
-      c.header("Content-Security-Policy", "default-src 'none'; sandbox");
-      c.header("X-Content-Type-Options", "nosniff");
-      c.header("Cache-Control", "private, no-store");
-      c.header(
-        "Content-Disposition",
-        canInline
-          ? `inline; filename="${safeName}"`
-          : `attachment; filename="${safeName}"`,
-      );
-      return c.body(new Uint8Array(bytes), 200);
-    } catch (err) {
-      const mapped = mapFilePreviewRpcError(err);
-      if (mapped) {
-        return c.json(mapped.body, mapped.status);
+        c.header("Content-Type", contentType);
+        c.header("Content-Length", String(bytes.byteLength));
+        c.header("Content-Security-Policy", "default-src 'none'; sandbox");
+        c.header("X-Content-Type-Options", "nosniff");
+        c.header("Cache-Control", "private, no-store");
+        c.header(
+          "Content-Disposition",
+          canInline
+            ? `inline; filename="${safeName}"`
+            : `attachment; filename="${safeName}"`,
+        );
+        return c.body(new Uint8Array(bytes), 200);
+      } catch (err) {
+        const mapped = mapFilePreviewRpcError(err);
+        if (mapped) {
+          if (
+            mapped.status === 404 &&
+            mapped.body.error === "FILE_NOT_FOUND" &&
+            i < targets.length - 1
+          ) {
+            lastNotFound = { status: 404, body: mapped.body };
+            continue;
+          }
+          return c.json(mapped.body, mapped.status);
+        }
+        throw err;
       }
-      throw err;
     }
+
+    return c.json(
+      lastNotFound?.body ?? { error: "FILE_NOT_FOUND", message: `File not found: ${rawPath}` },
+      404,
+    );
   };
 
   const handleOpenExternal = async (
@@ -407,24 +549,24 @@ export function registerFilesPreviewRoutes(app: Hono, ctx: HubContext): void {
       line?: unknown;
       column?: unknown;
     },
+    allowCrossNodeFallback: boolean,
     fallbackCwd?: string,
   ): Promise<Response> => {
     c.header("X-Content-Type-Options", "nosniff");
-    const node = ctx.orchestrator.getNode(nodeId);
-    if (!node) {
-      return c.json(
-        { error: "NODE_NOT_FOUND", message: `Unknown node: ${nodeId}` },
-        404,
-      );
-    }
     const rawPath = typeof body.path === "string" ? body.path : "";
     const rawCwd =
       typeof body.cwd === "string" && body.cwd.trim() ? body.cwd.trim() : fallbackCwd;
-    const authz = validateAndAuthorizePath(ctx, node, rawPath, rawCwd);
-    if (!authz.ok) {
+    const resolvedTargets = resolveAuthorizedFileTargets(
+      ctx,
+      nodeId,
+      rawPath,
+      rawCwd,
+      allowCrossNodeFallback,
+    );
+    if (!resolvedTargets.ok) {
       return c.json(
-        { error: authz.error, message: authz.message },
-        authz.status,
+        { error: resolvedTargets.error, message: resolvedTargets.message },
+        resolvedTargets.status,
       );
     }
     const app = body.app === "vscode" ? "vscode" : "default";
@@ -437,31 +579,49 @@ export function registerFilesPreviewRoutes(app: Hono, ctx: HubContext): void {
         ? Math.trunc(body.column)
         : undefined;
 
-    try {
-      const res = await ctx.nodeBridge.callNodeRpc<NodeFileOpenExternalRpcResult>(
-        nodeId,
-        "fs.open_external",
-        {
-          path: authz.path,
-          ...(authz.cwd ? { cwd: authz.cwd } : {}),
-          ...(authz.baseRoots ? { allowedBaseRoots: authz.baseRoots } : {}),
-          app,
-          ...(line !== undefined ? { line } : {}),
-          ...(column !== undefined ? { column } : {}),
-        },
-        { priority: "control", timeoutMs: 10_000 },
-      );
-      return c.json(res, 200);
-    } catch (err) {
-      const mapped = mapFilePreviewRpcError(err);
-      if (mapped) {
-        return c.json(mapped.body, mapped.status);
+    const { targets } = resolvedTargets;
+    let lastNotFound: { status: 404; body: { error: string; message: string } } | null = null;
+    for (let i = 0; i < targets.length; i += 1) {
+      const target = targets[i]!;
+      try {
+        const res = await ctx.nodeBridge.callNodeRpc<NodeFileOpenExternalRpcResult>(
+          target.node.id,
+          "fs.open_external",
+          {
+            path: target.authz.path,
+            ...(target.authz.cwd ? { cwd: target.authz.cwd } : {}),
+            ...(target.authz.baseRoots ? { allowedBaseRoots: target.authz.baseRoots } : {}),
+            app,
+            ...(line !== undefined ? { line } : {}),
+            ...(column !== undefined ? { column } : {}),
+          },
+          { priority: "control", timeoutMs: 10_000 },
+        );
+        return c.json({ nodeId: target.node.id, ...res }, 200);
+      } catch (err) {
+        const mapped = mapFilePreviewRpcError(err);
+        if (mapped) {
+          if (
+            mapped.status === 404 &&
+            mapped.body.error === "FILE_NOT_FOUND" &&
+            i < targets.length - 1
+          ) {
+            lastNotFound = { status: 404, body: mapped.body };
+            continue;
+          }
+          return c.json(mapped.body, mapped.status);
+        }
+        throw err;
       }
-      throw err;
     }
+
+    return c.json(
+      lastNotFound?.body ?? { error: "FILE_NOT_FOUND", message: `File not found: ${rawPath}` },
+      404,
+    );
   };
 
-  // Node-scoped universal file preview routes
+  // Node-scoped universal file preview routes (strictly bound to :nodeId — no cross-node routing)
   app.get("/api/v1/nodes/:nodeId/files/preview", async (c) => {
     const nodeId = c.req.param("nodeId");
     const rawPath = c.req.query("path") ?? "";
@@ -472,6 +632,7 @@ export function registerFilesPreviewRoutes(app: Hono, ctx: HubContext): void {
       rawPath,
       rawCwd,
       `/api/v1/nodes/${encodeURIComponent(nodeId)}/files/raw`,
+      false,
     );
   });
 
@@ -480,7 +641,7 @@ export function registerFilesPreviewRoutes(app: Hono, ctx: HubContext): void {
     const rawPath = c.req.query("path") ?? "";
     const rawCwd = c.req.query("cwd") ?? undefined;
     const download = c.req.query("download") === "1" || c.req.query("download") === "true";
-    return await handleRaw(c, nodeId, rawPath, rawCwd, download);
+    return await handleRaw(c, nodeId, rawPath, rawCwd, download, false);
   });
 
   app.post("/api/v1/nodes/:nodeId/files/open", async (c) => {
@@ -499,10 +660,11 @@ export function registerFilesPreviewRoutes(app: Hono, ctx: HubContext): void {
         400,
       );
     }
-    return await handleOpenExternal(c, nodeId, validated.data);
+    return await handleOpenExternal(c, nodeId, validated.data, false);
   });
 
-  // Session-scoped universal file preview routes (works with or without a git worktree!)
+  // Session-scoped universal file preview routes (works with or without a git worktree,
+  // and auto-routes cross-node absolute paths to matching online nodes)
   app.get("/api/v1/sessions/:id/files/preview", async (c) => {
     const sessionId = c.req.param("id");
     const resolved = resolveSessionPreviewContext(ctx, sessionId, c.req.query("cwd") ?? undefined);
@@ -516,6 +678,7 @@ export function registerFilesPreviewRoutes(app: Hono, ctx: HubContext): void {
       rawPath,
       resolved.cwd,
       `/api/v1/sessions/${encodeURIComponent(sessionId)}/files/raw`,
+      true,
     );
   });
 
@@ -527,7 +690,7 @@ export function registerFilesPreviewRoutes(app: Hono, ctx: HubContext): void {
     }
     const rawPath = c.req.query("path") ?? "";
     const download = c.req.query("download") === "1" || c.req.query("download") === "true";
-    return await handleRaw(c, resolved.nodeId, rawPath, resolved.cwd, download);
+    return await handleRaw(c, resolved.nodeId, rawPath, resolved.cwd, download, true);
   });
 
   app.post("/api/v1/sessions/:id/files/open", async (c) => {
@@ -551,6 +714,6 @@ export function registerFilesPreviewRoutes(app: Hono, ctx: HubContext): void {
     if (!resolved) {
       return c.json({ error: "SESSION_NOT_FOUND", message: `Unknown session: ${sessionId}` }, 404);
     }
-    return await handleOpenExternal(c, resolved.nodeId, validated.data, resolved.cwd);
+    return await handleOpenExternal(c, resolved.nodeId, validated.data, true, resolved.cwd);
   });
 }

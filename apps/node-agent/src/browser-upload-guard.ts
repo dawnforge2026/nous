@@ -166,7 +166,7 @@ export function validateBrowserUploadFiles(
       );
     }
 
-    if (isSensitiveRepoFile(real)) {
+    if (isSensitiveRepoFile(real, { mode: "upload" })) {
       throw new Error(
         `UPLOAD_SENSITIVE_FILE: browser upload cannot access sensitive file "${basename(real)}"`,
       );
