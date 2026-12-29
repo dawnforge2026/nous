@@ -3,6 +3,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { HubServer } from "./hub-server.js";
+import { MCP_REGISTRARS } from "./mcp/index.js";
+import { ROUTE_REGISTRARS } from "./routes/index.js";
 
 describe("Hub Bounded State Memory (REST API, MCP Tools, L0 Hard-Block, Project Cross-Bot Sharing)", () => {
   const hubs: HubServer[] = [];
@@ -570,5 +572,147 @@ describe("Hub Bounded State Memory (REST API, MCP Tools, L0 Hard-Block, Project 
     expect(visibleKeys).toContain("global-note");
     expect(visibleKeys).not.toContain("beta-private");
     expect(visibleKeys).not.toContain("project-b-map");
+  });
+
+  it("exposes pathGlobs and stageTags on nous_memory_upsert MCP tool and REST PUT, round-trips, and matches ContextCompilerService immediately", async () => {
+    const { hub, projectA, botAlpha, botBeta, headers } = await createTestHub();
+
+    const sessAlpha = hub.orchestrator.createSession({
+      botId: botAlpha.id,
+      nodeId: "node-alpha",
+      projectId: projectA.id,
+    });
+    const sessBeta = hub.orchestrator.createSession({
+      botId: botBeta.id,
+      nodeId: "node-beta",
+      projectId: projectA.id,
+      stageTag: "qa",
+    });
+
+    // 1. Verify MCP tool schema exposes pathGlobs and stageTags
+    const upsertDef = hub.tools
+      .listToolsForSession(sessAlpha.id)
+      .find((t) => t.name === "nous_memory_upsert");
+    expect(upsertDef).toBeDefined();
+    const schemaProps = (upsertDef?.inputSchema as { properties?: Record<string, unknown> })
+      ?.properties;
+    expect(schemaProps).toHaveProperty("pathGlobs");
+    expect(schemaProps).toHaveProperty("stageTags");
+
+    // 2. Upsert card with pathGlobs & stageTags via nous_memory_upsert MCP tool
+    const mcpUpsert = await hub.tools.invokeTool(sessAlpha.id, "nous_memory_upsert", {
+      scope: "project",
+      category: "pitfall",
+      key: "hub-registry-order",
+      summary: "Preserve deterministic MCP and route registrar order",
+      content: "Keep spa-catch-all strictly last in ROUTE_REGISTRARS and preserve MCP order.",
+      pathGlobs: ["apps/hub/src/routes/**", "apps/hub/src/mcp/index.ts"],
+      stageTags: ["Dev", "QA"],
+    });
+    expect(mcpUpsert.ok).toBe(true);
+    const upsertedCard = (mcpUpsert.result as { card: Record<string, unknown> }).card;
+    expect(upsertedCard.pathGlobs).toEqual([
+      "apps/hub/src/routes/**",
+      "apps/hub/src/mcp/index.ts",
+    ]);
+    expect(upsertedCard.stageTags).toEqual(["dev", "qa"]);
+
+    // 3. Round-trip via nous_memory_read
+    const mcpRead = await hub.tools.invokeTool(sessBeta.id, "nous_memory_read", {
+      scope: "project",
+      category: "pitfall",
+      key: "hub-registry-order",
+    });
+    expect(mcpRead.ok).toBe(true);
+    const readCard = (mcpRead.result as { found: boolean; card: Record<string, unknown> }).card;
+    expect(readCard.pathGlobs).toEqual([
+      "apps/hub/src/routes/**",
+      "apps/hub/src/mcp/index.ts",
+    ]);
+    expect(readCard.stageTags).toEqual(["dev", "qa"]);
+
+    // 4. Reject unsafe path traversal globs via MCP and REST
+    const badMcp = await hub.tools.invokeTool(sessAlpha.id, "nous_memory_upsert", {
+      scope: "project",
+      category: "pitfall",
+      key: "bad-glob",
+      summary: "Invalid traversal glob",
+      content: "Should fail validation.",
+      pathGlobs: ["../secrets/**"],
+    });
+    expect(badMcp.ok).toBe(false);
+
+    const badRest = await hub.app.request("/api/v1/knowledge/memory/card", {
+      method: "PUT",
+      headers,
+      body: JSON.stringify({
+        scope: "project",
+        projectId: projectA.id,
+        category: "pitfall",
+        key: "bad-rest-glob",
+        summary: "Invalid traversal glob",
+        content: "Should fail validation.",
+        pathGlobs: ["../secrets/**"],
+      }),
+    });
+    expect(badRest.status).toBe(400);
+
+    // 5. REST PUT also round-trips pathGlobs and stageTags cleanly
+    const restPut = await hub.app.request("/api/v1/knowledge/memory/card", {
+      method: "PUT",
+      headers,
+      body: JSON.stringify({
+        scope: "bot",
+        botId: botBeta.id,
+        category: "map",
+        key: "qa-playbook",
+        summary: "QA stage verification checklist",
+        content: "Run black-box E2E tests for affected routes.",
+        stageTags: ["QA"],
+      }),
+    });
+    expect(restPut.status).toBe(200);
+    const restPutJson = (await restPut.json()) as { card: Record<string, unknown> };
+    expect(restPutJson.card.stageTags).toEqual(["qa"]);
+
+    // 6. Immediately matched and injected by ContextCompilerService
+    const pack = await hub.compilePreRunContextPack(sessBeta, {
+      prompt: "Verify modular registry edits in apps/hub/src/routes/index.ts",
+    });
+    expect(pack.matchedMemoryCards.map((m) => m.card.key)).toContain("hub-registry-order");
+    expect(pack.matchedMemoryCards[0]?.card.key).toBe("hub-registry-order");
+    expect(pack.matchedMemoryCards.map((m) => m.card.key)).toContain("qa-playbook");
+    expect(pack.xml).toContain("[project:pitfall/hub-registry-order]");
+    expect(pack.xml).toContain("[bot:map/qa-playbook]");
+  });
+
+  it("maintains deterministic, duplicate-free declarative MCP and HTTP route registrar registries", () => {
+    const mcpIds = MCP_REGISTRARS.map((entry) => entry.id);
+    expect(new Set(mcpIds).size).toBe(mcpIds.length);
+    expect(mcpIds).toEqual([
+      "knowledge-core",
+      "memory",
+      "delegation",
+      "race",
+      "recipes",
+      "workstream",
+      "worktree",
+      "channel-schedule-decision",
+      "browser-cua",
+      "desktop-cua",
+      "mobile-cua",
+      "lifecycle",
+    ]);
+
+    const routeIds = ROUTE_REGISTRARS.map((entry) => entry.id);
+    expect(new Set(routeIds).size).toBe(routeIds.length);
+    expect(routeIds.slice(0, 4)).toEqual([
+      "federation-callback",
+      "node-proxy-data",
+      "middleware-pre-auth",
+      "health-bootstrap",
+    ]);
+    expect(routeIds.at(-1)).toBe("spa-catch-all");
+    expect(ROUTE_REGISTRARS.at(-1)?.phase).toBe("fallback");
   });
 });

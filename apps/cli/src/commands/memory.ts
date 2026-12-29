@@ -1,6 +1,14 @@
 import { readFileSync } from "node:fs";
 import { parseBoundedIntOption, printOut, type CliContext } from "../cli-helpers.js";
 
+function parseCsvListOption(raw: unknown): string[] | undefined {
+  if (typeof raw !== "string") return undefined;
+  return raw
+    .split(",")
+    .map((item) => item.trim())
+    .filter((item) => item.length > 0);
+}
+
 export function registerMemoryCommands(ctx: CliContext): void {
   const { program, hubApi } = ctx;
 
@@ -50,6 +58,7 @@ export function registerMemoryCommands(ctx: CliContext): void {
 
   memoryCmd
     .command("set")
+    .alias("upsert")
     .description("Create or update a bounded memory card")
     .requiredOption("--scope <scope>", "Card scope: global|project|bot")
     .requiredOption("--category <category>", "Card category: preference|env|map|pitfall")
@@ -60,6 +69,14 @@ export function registerMemoryCommands(ctx: CliContext): void {
     .option("--bot <botId>", "Bot ID or slug (required when --scope bot)")
     .option("--project <projectId>", "Project ID or slug (required when --scope project)")
     .option("--ttl-days <n>", "Optional TTL in days (1..3650)")
+    .option(
+      "--path-globs <csv>",
+      "Optional comma-separated safe relative path globs (e.g. apps/hub/**,packages/protocol/**)",
+    )
+    .option(
+      "--stage-tags <csv>",
+      "Optional comma-separated stage tags (e.g. dev,qa,review)",
+    )
     .option("--source-session <sessionId>", "Optional source session ID for audit attribution")
     .option("--message <commitMsg>", "Optional Git commit message")
     .action(async (opts) => {
@@ -79,6 +96,8 @@ export function registerMemoryCommands(ctx: CliContext): void {
         opts.ttlDays !== undefined
           ? parseBoundedIntOption(String(opts.ttlDays), "--ttl-days", 1, 3650)
           : undefined;
+      const pathGlobs = parseCsvListOption(opts.pathGlobs);
+      const stageTags = parseCsvListOption(opts.stageTags);
       printOut(
         await hubApi("/api/v1/knowledge/memory/card", {
           method: "PUT",
@@ -91,6 +110,8 @@ export function registerMemoryCommands(ctx: CliContext): void {
             ...(opts.bot ? { botId: String(opts.bot).trim() } : {}),
             ...(opts.project ? { projectId: String(opts.project).trim() } : {}),
             ...(ttlDays !== undefined ? { ttlDays } : {}),
+            ...(pathGlobs !== undefined ? { pathGlobs } : {}),
+            ...(stageTags !== undefined ? { stageTags } : {}),
             ...(opts.sourceSession ? { sourceSession: String(opts.sourceSession).trim() } : {}),
             ...(opts.message ? { commitMessage: String(opts.message).trim() } : {}),
           }),

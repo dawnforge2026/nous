@@ -220,7 +220,7 @@ nous jobs dismiss-failed [--ids <jobId1,jobId2>] --json
 nous knowledge search "query" [--bot <botId>] [--project <projectId>] [--limit 20] --json
 nous memory list [--scope global|project|bot|all] [--category preference|env|map|pitfall] [--bot <id>] [--project <id>] [--include-expired] --json
 nous memory get --scope <scope> --category <cat> --key <key> [--bot <id>] [--project <id>] --json
-nous memory set --scope <scope> --category <cat> --key <key> --summary "<text>" (--content "<md>"|--file <path>) [--bot <id>] [--project <id>] [--ttl-days <n>] --json
+nous memory set|upsert --scope <scope> --category <cat> --key <key> --summary "<text>" (--content "<md>"|--file <path>) [--bot <id>] [--project <id>] [--ttl-days <n>] [--path-globs <csv>] [--stage-tags <csv>] --json
 nous memory delete --scope <scope> --category <cat> --key <key> [--bot <id>] [--project <id>] --json
 nous memory promote --from-scope <scope> --category <cat> --key <key> [--to-scope <scope>] [--target-kind skill|invariant] [--bot <id>] [--project <id>] --json
 nous memory consolidations [--limit 30] [--session <sessionId>] --json

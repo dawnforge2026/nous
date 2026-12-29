@@ -513,12 +513,12 @@ describe("@nous/cli Power-User Pack", () => {
       event: { type: "done", finalText: "Found PowerPackNeedle" },
     });
 
-    // 1. Bounded State Memory (set -> list -> get -> promote -> consolidations -> gc -> delete)
+    // 1. Bounded State Memory (set/upsert with pathGlobs & stageTags -> list -> get -> promote -> consolidations -> gc -> delete)
     const memSet = JSON.parse(
       await runCliCapture([
         ...common,
         "memory",
-        "set",
+        "upsert",
         "--scope",
         "global",
         "--category",
@@ -531,9 +531,18 @@ describe("@nous/cli Power-User Pack", () => {
         "Always run with Node.js >= 22.12.0 ESM.",
         "--ttl-days",
         "30",
+        "--path-globs",
+        "apps/hub/**, packages/protocol/src/knowledge.ts",
+        "--stage-tags",
+        "Dev, QA",
       ]),
-    ) as { card: { key: string; summary: string } };
+    ) as { card: { key: string; summary: string; pathGlobs?: string[]; stageTags?: string[] } };
     expect(memSet.card.key).toBe("node-runtime");
+    expect(memSet.card.pathGlobs).toEqual([
+      "apps/hub/**",
+      "packages/protocol/src/knowledge.ts",
+    ]);
+    expect(memSet.card.stageTags).toEqual(["dev", "qa"]);
 
     const memList = JSON.parse(
       await runCliCapture([...common, "memory", "list", "--scope", "global", "--category", "env"]),
@@ -552,8 +561,13 @@ describe("@nous/cli Power-User Pack", () => {
         "--key",
         "node-runtime",
       ]),
-    ) as { card: { key: string; content: string } };
+    ) as { card: { key: string; content: string; pathGlobs?: string[]; stageTags?: string[] } };
     expect(memGet.card.content).toContain("Node.js >= 22.12.0");
+    expect(memGet.card.pathGlobs).toEqual([
+      "apps/hub/**",
+      "packages/protocol/src/knowledge.ts",
+    ]);
+    expect(memGet.card.stageTags).toEqual(["dev", "qa"]);
 
     const memPromote = JSON.parse(
       await runCliCapture([

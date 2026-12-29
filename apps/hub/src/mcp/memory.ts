@@ -330,6 +330,18 @@ export function registerMemoryMcpTools(ctx: HubContext): void {
           content: { type: "string" },
           ttlDays: { type: ["number", "null"] },
           verifiedAt: { type: "string" },
+          pathGlobs: {
+            type: "array",
+            items: { type: "string" },
+            description:
+              "Optional safe relative path globs (up to 16, e.g. ['apps/hub/**', 'packages/protocol/src/knowledge.ts']) for Pre-Run Context Compiler auto-injection.",
+          },
+          stageTags: {
+            type: "array",
+            items: { type: "string" },
+            description:
+              "Optional stage tags (up to 8 lowercase labels, e.g. ['dev', 'qa', 'review']) for Pre-Run Context Compiler auto-injection.",
+          },
           commitMessage: { type: "string" },
         },
         required: ["scope", "category", "key", "summary", "content"],
@@ -362,6 +374,8 @@ export function registerMemoryMcpTools(ctx: HubContext): void {
         content: args.content,
         ttlDays: args.ttlDays === undefined ? undefined : (args.ttlDays as number | null),
         verifiedAt: typeof args.verifiedAt === "string" ? args.verifiedAt : undefined,
+        ...(args.pathGlobs !== undefined ? { pathGlobs: args.pathGlobs } : {}),
+        ...(args.stageTags !== undefined ? { stageTags: args.stageTags } : {}),
         sourceSession: toolCtx.sessionId,
         commitMessage: typeof args.commitMessage === "string" ? args.commitMessage : undefined,
       });

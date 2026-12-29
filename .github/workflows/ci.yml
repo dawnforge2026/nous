@@ -197,10 +197,10 @@ jobs:
 
           echo "Matrix decisions: run_macos=${run_macos} run_windows=${run_windows} run_tauri_rust=${run_tauri_rust} run_win_cua_rust=${run_win_cua_rust} run_linux_cua_rust=${run_linux_cua_rust} preview_macos_cua=${preview_macos_cua} preview_win_cua=${preview_win_cua}"
 
-  verify-ubuntu:
-    name: Verify (ubuntu-latest)
+  verify-ubuntu-packages:
+    name: Verify Ubuntu (Packages, CLI & Typecheck)
     needs: [changes]
-    timeout-minutes: 25
+    timeout-minutes: 20
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -221,8 +221,11 @@ jobs:
       - name: Typecheck all packages and apps
         run: pnpm typecheck
 
-      - name: Run unit & E2E tests
-        run: pnpm -r --workspace-concurrency=1 --if-present test --maxWorkers=2
+      - name: Run affected-graph verifier tests
+        run: node --test scripts/verify-affected.test.mjs
+
+      - name: Run unit & E2E tests (packages, CLI & desktop-tauri)
+        run: pnpm -r --filter "./packages/*" --filter "@nous/cli" --filter "@nous/desktop-tauri" --workspace-concurrency=2 --if-present test --maxWorkers=2
 
       - name: Install Linux Tauri v2 system libraries
         if: needs.changes.outputs.run_tauri_rust == 'true'
@@ -252,6 +255,30 @@ jobs:
       - name: Compile & test Linux native CUA helper (Linux Rust)
         if: needs.changes.outputs.run_linux_cua_rust == 'true'
         run: cargo test --manifest-path native/nous-cua-linux/Cargo.toml
+
+  verify-ubuntu-apps:
+    name: Verify Ubuntu (Hub, Node-Agent & Web)
+    needs: [changes]
+    timeout-minutes: 20
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: pnpm/action-setup@v6
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install workspace dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build all packages and apps
+        run: pnpm build
+
+      - name: Run unit & E2E tests (Hub, Node-Agent & Web)
+        run: pnpm -r --filter "./apps/*" --filter "!@nous/cli" --filter "!@nous/desktop-tauri" --workspace-concurrency=2 --if-present test --maxWorkers=2
 
   verify-macos:
     name: Verify (macos-15)
@@ -372,7 +399,7 @@ jobs:
 
   ci-gate:
     name: CI Gate
-    needs: [changes, verify-ubuntu, verify-macos, verify-windows]
+    needs: [changes, verify-ubuntu-packages, verify-ubuntu-apps, verify-macos, verify-windows]
     if: always()
     runs-on: ubuntu-latest
     steps:
@@ -380,17 +407,18 @@ jobs:
         shell: bash
         env:
           CHANGES_RESULT: ${{ needs.changes.result }}
-          UBUNTU_RESULT: ${{ needs.verify-ubuntu.result }}
+          UBUNTU_PACKAGES_RESULT: ${{ needs.verify-ubuntu-packages.result }}
+          UBUNTU_APPS_RESULT: ${{ needs.verify-ubuntu-apps.result }}
           MACOS_RESULT: ${{ needs.verify-macos.result }}
           WINDOWS_RESULT: ${{ needs.verify-windows.result }}
           RUN_MACOS: ${{ needs.changes.outputs.run_macos }}
           RUN_WINDOWS: ${{ needs.changes.outputs.run_windows }}
         run: |
           set -euo pipefail
-          echo "changes=${CHANGES_RESULT} verify-ubuntu=${UBUNTU_RESULT} verify-macos=${MACOS_RESULT} (expected=${RUN_MACOS}) verify-windows=${WINDOWS_RESULT} (expected=${RUN_WINDOWS})"
+          echo "changes=${CHANGES_RESULT} verify-ubuntu-packages=${UBUNTU_PACKAGES_RESULT} verify-ubuntu-apps=${UBUNTU_APPS_RESULT} verify-macos=${MACOS_RESULT} (expected=${RUN_MACOS}) verify-windows=${WINDOWS_RESULT} (expected=${RUN_WINDOWS})"
 
-          if [ "${CHANGES_RESULT}" != "success" ] || [ "${UBUNTU_RESULT}" != "success" ]; then
-            echo "::error::Core CI job failed (changes=${CHANGES_RESULT}, verify-ubuntu=${UBUNTU_RESULT})."
+          if [ "${CHANGES_RESULT}" != "success" ] || [ "${UBUNTU_PACKAGES_RESULT}" != "success" ] || [ "${UBUNTU_APPS_RESULT}" != "success" ]; then
+            echo "::error::Core CI job failed (changes=${CHANGES_RESULT}, verify-ubuntu-packages=${UBUNTU_PACKAGES_RESULT}, verify-ubuntu-apps=${UBUNTU_APPS_RESULT})."
             exit 1
           fi
 
