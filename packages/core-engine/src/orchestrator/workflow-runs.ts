@@ -1,0 +1,613 @@
+import { randomUUID } from "node:crypto";
+import {
+  WorkflowRecipeSchema,
+  WorkflowRunOriginSchema,
+  WorkflowRunStatusSchema,
+  WorkflowStageRunStatusSchema,
+  type WorkflowRecipe,
+  type WorkflowRun,
+  type WorkflowRunOrigin,
+  type WorkflowRunStatus,
+  type WorkflowStageRun,
+  type WorkflowStageRunStatus,
+} from "@nous/protocol";
+import type { OrchestratorContext } from "./context.js";
+import { GuardrailError } from "./types.js";
+
+export interface CreateWorkflowRunParams {
+  id?: string;
+  recipe: WorkflowRecipe;
+  workstreamId: string;
+  origin?: WorkflowRunOrigin;
+  triggerHookId?: string | null;
+  inputs?: Record<string, unknown>;
+  createdAt?: number;
+}
+
+export interface ListWorkflowRunsFilter {
+  recipeSlug?: string;
+  workstreamId?: string;
+  status?: WorkflowRunStatus | "all";
+  limit?: number;
+}
+
+export interface UpdateWorkflowStageRunPatch {
+  status?: WorkflowStageRunStatus;
+  sessionId?: string | null;
+  botId?: string | null;
+  decisionId?: string | null;
+  retryCount?: number;
+  summaryText?: string | null;
+  errorText?: string | null;
+  startedAt?: number | null;
+  finishedAt?: number | null;
+  runStatus?: WorkflowRunStatus;
+  currentStageId?: string | null;
+  runErrorText?: string | null;
+  now?: number;
+}
+
+export interface WorkflowRunWithSnapshot {
+  run: WorkflowRun;
+  recipe: WorkflowRecipe;
+}
+
+export interface WorkflowRunStageMatch {
+  run: WorkflowRun;
+  stage: WorkflowStageRun;
+  recipe: WorkflowRecipe;
+}
+
+export interface HookCooldownAcquireResult {
+  allowed: boolean;
+  lastTriggeredAt: number | null;
+  remainingMs: number;
+}
+
+interface RawWorkflowRunRow {
+  id: string;
+  recipe_slug: string;
+  recipe_name: string;
+  recipe_snapshot_json: string;
+  workstream_id: string;
+  status: WorkflowRunStatus;
+  origin: WorkflowRunOrigin;
+  trigger_hook_id: string | null;
+  inputs_json: string;
+  current_stage_id: string | null;
+  created_at: number;
+  updated_at: number;
+  finished_at: number | null;
+  error_text: string | null;
+}
+
+interface RawWorkflowStageRunRow {
+  run_id: string;
+  stage_id: string;
+  stage_name: string;
+  stage_index: number;
+  status: WorkflowStageRunStatus;
+  session_id: string | null;
+  bot_id: string | null;
+  decision_id: string | null;
+  approval_gate: number;
+  depends_on_json: string;
+  retry_count: number;
+  max_retries: number;
+  summary_text: string | null;
+  error_text: string | null;
+  started_at: number | null;
+  finished_at: number | null;
+}
+
+function parseJsonObject(raw: string | null | undefined): Record<string, unknown> {
+  if (!raw) return {};
+  try {
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>;
+    }
+  } catch {
+    // ignore malformed JSON
+  }
+  return {};
+}
+
+function parseStringArray(raw: string | null | undefined): string[] {
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed)) {
+      return parsed.filter((v): v is string => typeof v === "string");
+    }
+  } catch {
+    // ignore malformed JSON
+  }
+  return [];
+}
+
+function mapStageRow(row: RawWorkflowStageRunRow): WorkflowStageRun {
+  return {
+    stageId: row.stage_id,
+    stageName: row.stage_name,
+    stageIndex: Number(row.stage_index),
+    status: row.status,
+    sessionId: row.session_id ?? null,
+    botId: row.bot_id ?? null,
+    decisionId: row.decision_id ?? null,
+    approvalGate: Number(row.approval_gate) === 1,
+    dependsOn: parseStringArray(row.depends_on_json),
+    retryCount: Number(row.retry_count ?? 0),
+    maxRetries: Number(row.max_retries ?? 0),
+    summaryText: row.summary_text ?? null,
+    errorText: row.error_text ?? null,
+    startedAt: row.started_at !== null && row.started_at !== undefined ? Number(row.started_at) : null,
+    finishedAt:
+      row.finished_at !== null && row.finished_at !== undefined ? Number(row.finished_at) : null,
+  };
+}
+
+function mapRunRow(row: RawWorkflowRunRow, stages: WorkflowStageRun[]): WorkflowRun {
+  return {
+    id: row.id,
+    recipeSlug: row.recipe_slug,
+    recipeName: row.recipe_name,
+    workstreamId: row.workstream_id,
+    status: row.status,
+    origin: row.origin,
+    triggerHookId: row.trigger_hook_id ?? null,
+    inputs: parseJsonObject(row.inputs_json),
+    currentStageId: row.current_stage_id ?? null,
+    stages,
+    createdAt: Number(row.created_at),
+    updatedAt: Number(row.updated_at),
+    finishedAt:
+      row.finished_at !== null && row.finished_at !== undefined ? Number(row.finished_at) : null,
+    errorText: row.error_text ?? null,
+  };
+}
+
+function parseSnapshot(raw: string): WorkflowRecipe {
+  return WorkflowRecipeSchema.parse(JSON.parse(raw));
+}
+
+/**
+ * Persistence & state transition store for SQLite v35 `workflow_runs`, `workflow_stage_runs`,
+ * and `workflow_hook_cooldowns`. Zero OS/IM platform conditionals (Rule 3).
+ */
+export class WorkflowRunService {
+  constructor(private readonly ctx: OrchestratorContext) {}
+
+  private redactText(text: string | null | undefined): string | null {
+    if (!text) return null;
+    return this.ctx.options.redactSecrets ? this.ctx.options.redactSecrets(text) : text;
+  }
+
+  private getStageRows(runId: string): WorkflowStageRun[] {
+    const rows = this.ctx.coreDb.db
+      .prepare(
+        `SELECT run_id, stage_id, stage_name, stage_index, status, session_id, bot_id,
+                decision_id, approval_gate, depends_on_json, retry_count, max_retries,
+                summary_text, error_text, started_at, finished_at
+         FROM workflow_stage_runs
+         WHERE run_id = ?
+         ORDER BY stage_index ASC`,
+      )
+      .all(runId) as unknown as RawWorkflowStageRunRow[];
+    return rows.map(mapStageRow);
+  }
+
+  public createWorkflowRun(params: CreateWorkflowRunParams): WorkflowRun {
+    const validatedRecipe = WorkflowRecipeSchema.parse(params.recipe);
+    const id = params.id?.trim() || `wfrun_${randomUUID().replaceAll("-", "").slice(0, 14)}`;
+    const workstreamId = params.workstreamId.trim();
+    if (!workstreamId) {
+      throw new GuardrailError("INVALID_WORKFLOW_RUN", "workstreamId is required");
+    }
+    const origin = WorkflowRunOriginSchema.parse(params.origin ?? "manual");
+    const triggerHookId = params.triggerHookId?.trim() || null;
+    const now = params.createdAt ?? Date.now();
+    const inputsJson = JSON.stringify(params.inputs ?? {});
+    const snapshotJson = JSON.stringify(validatedRecipe);
+    const firstStageId = validatedRecipe.stages[0]?.id ?? null;
+
+    this.ctx.coreDb.transaction(() => {
+      this.ctx.coreDb.db
+        .prepare(
+          `INSERT INTO workflow_runs (
+             id, recipe_slug, recipe_name, recipe_snapshot_json, workstream_id,
+             status, origin, trigger_hook_id, inputs_json, current_stage_id,
+             created_at, updated_at, finished_at, error_text
+           ) VALUES (?, ?, ?, ?, ?, 'running', ?, ?, ?, ?, ?, ?, NULL, NULL)`,
+        )
+        .run(
+          id,
+          validatedRecipe.slug,
+          validatedRecipe.name,
+          snapshotJson,
+          workstreamId,
+          origin,
+          triggerHookId,
+          inputsJson,
+          firstStageId,
+          now,
+          now,
+        );
+
+      const insStage = this.ctx.coreDb.db.prepare(
+        `INSERT INTO workflow_stage_runs (
+           run_id, stage_id, stage_name, stage_index, status, session_id, bot_id,
+           decision_id, approval_gate, depends_on_json, retry_count, max_retries,
+           summary_text, error_text, started_at, finished_at
+         ) VALUES (?, ?, ?, ?, 'pending', NULL, NULL, NULL, ?, ?, 0, ?, NULL, NULL, NULL, NULL)`,
+      );
+
+      for (let idx = 0; idx < validatedRecipe.stages.length; idx += 1) {
+        const st = validatedRecipe.stages[idx]!;
+        insStage.run(
+          id,
+          st.id,
+          st.name,
+          idx,
+          st.approvalGate ? 1 : 0,
+          JSON.stringify(st.dependsOn ?? []),
+          st.maxRetries ?? 0,
+        );
+      }
+    });
+
+    const created = this.getWorkflowRun(id);
+    if (!created) {
+      throw new GuardrailError("WORKFLOW_RUN_NOT_FOUND", `Failed to load created workflow run ${id}`);
+    }
+    return created;
+  }
+
+  public getWorkflowRun(runId: string): WorkflowRun | null {
+    const row = this.ctx.coreDb.db
+      .prepare(
+        `SELECT id, recipe_slug, recipe_name, recipe_snapshot_json, workstream_id,
+                status, origin, trigger_hook_id, inputs_json, current_stage_id,
+                created_at, updated_at, finished_at, error_text
+         FROM workflow_runs
+         WHERE id = ?`,
+      )
+      .get(runId) as RawWorkflowRunRow | undefined;
+    if (!row) return null;
+    return mapRunRow(row, this.getStageRows(row.id));
+  }
+
+  public getWorkflowRunWithSnapshot(runId: string): WorkflowRunWithSnapshot | null {
+    const row = this.ctx.coreDb.db
+      .prepare(
+        `SELECT id, recipe_slug, recipe_name, recipe_snapshot_json, workstream_id,
+                status, origin, trigger_hook_id, inputs_json, current_stage_id,
+                created_at, updated_at, finished_at, error_text
+         FROM workflow_runs
+         WHERE id = ?`,
+      )
+      .get(runId) as RawWorkflowRunRow | undefined;
+    if (!row) return null;
+    return {
+      run: mapRunRow(row, this.getStageRows(row.id)),
+      recipe: parseSnapshot(row.recipe_snapshot_json),
+    };
+  }
+
+  public listWorkflowRuns(filter: ListWorkflowRunsFilter = {}): WorkflowRun[] {
+    const clauses: string[] = [];
+    const args: Array<string | number> = [];
+
+    if (filter.recipeSlug?.trim()) {
+      clauses.push("recipe_slug = ?");
+      args.push(filter.recipeSlug.trim());
+    }
+    if (filter.workstreamId?.trim()) {
+      clauses.push("workstream_id = ?");
+      args.push(filter.workstreamId.trim());
+    }
+    if (filter.status && filter.status !== "all") {
+      clauses.push("status = ?");
+      args.push(WorkflowRunStatusSchema.parse(filter.status));
+    }
+
+    const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+    const limit = Math.min(200, Math.max(1, Math.trunc(filter.limit ?? 50)));
+
+    const rows = this.ctx.coreDb.db
+      .prepare(
+        `SELECT id, recipe_slug, recipe_name, recipe_snapshot_json, workstream_id,
+                status, origin, trigger_hook_id, inputs_json, current_stage_id,
+                created_at, updated_at, finished_at, error_text
+         FROM workflow_runs
+         ${whereSql}
+         ORDER BY created_at DESC, rowid DESC
+         LIMIT ?`,
+      )
+      .all(...args, limit) as unknown as RawWorkflowRunRow[];
+
+    return rows.map((row) => mapRunRow(row, this.getStageRows(row.id)));
+  }
+
+  public findWorkflowRunBySessionId(sessionId: string): WorkflowRunStageMatch | null {
+    const stageRow = this.ctx.coreDb.db
+      .prepare(
+        `SELECT run_id, stage_id
+         FROM workflow_stage_runs
+         WHERE session_id = ?
+         ORDER BY rowid DESC
+         LIMIT 1`,
+      )
+      .get(sessionId) as { run_id: string; stage_id: string } | undefined;
+    if (!stageRow) return null;
+    const loaded = this.getWorkflowRunWithSnapshot(stageRow.run_id);
+    if (!loaded) return null;
+    const stage = loaded.run.stages.find((s) => s.stageId === stageRow.stage_id);
+    if (!stage) return null;
+    return { run: loaded.run, stage, recipe: loaded.recipe };
+  }
+
+  public findWorkflowRunByDecisionId(decisionId: string): WorkflowRunStageMatch | null {
+    const stageRow = this.ctx.coreDb.db
+      .prepare(
+        `SELECT run_id, stage_id
+         FROM workflow_stage_runs
+         WHERE decision_id = ?
+         ORDER BY rowid DESC
+         LIMIT 1`,
+      )
+      .get(decisionId) as { run_id: string; stage_id: string } | undefined;
+    if (!stageRow) return null;
+    const loaded = this.getWorkflowRunWithSnapshot(stageRow.run_id);
+    if (!loaded) return null;
+    const stage = loaded.run.stages.find((s) => s.stageId === stageRow.stage_id);
+    if (!stage) return null;
+    return { run: loaded.run, stage, recipe: loaded.recipe };
+  }
+
+  /**
+   * Checks whether a session or workstream originates from an observer `run_recipe` hook
+   * (`origin === "hook_recipe"`). Enforces the strict `maxDepth: 1` infinite-loop breaker.
+   */
+  public isHookRecipeOrigin(params: { sessionId?: string; workstreamId?: string }): boolean {
+    if (params.sessionId?.trim()) {
+      const sid = params.sessionId.trim();
+      const direct = this.ctx.coreDb.db
+        .prepare(
+          `SELECT 1 AS found
+           FROM workflow_stage_runs s
+           JOIN workflow_runs r ON r.id = s.run_id
+           WHERE s.session_id = ? AND r.origin = 'hook_recipe'
+           LIMIT 1`,
+        )
+        .get(sid) as { found?: number } | undefined;
+      if (direct?.found === 1) return true;
+
+      const bySessionWs = this.ctx.coreDb.db
+        .prepare(
+          `SELECT 1 AS found
+           FROM sessions sess
+           JOIN workflow_runs r ON r.workstream_id = sess.workstream_id
+           WHERE sess.id = ? AND r.origin = 'hook_recipe'
+           LIMIT 1`,
+        )
+        .get(sid) as { found?: number } | undefined;
+      if (bySessionWs?.found === 1) return true;
+    }
+
+    if (params.workstreamId?.trim()) {
+      const wid = params.workstreamId.trim();
+      const wsRow = this.ctx.coreDb.db
+        .prepare(
+          `SELECT 1 AS found
+           FROM workflow_runs
+           WHERE workstream_id = ? AND origin = 'hook_recipe'
+           LIMIT 1`,
+        )
+        .get(wid) as { found?: number } | undefined;
+      if (wsRow?.found === 1) return true;
+    }
+
+    return false;
+  }
+
+  public updateWorkflowStageRun(
+    runId: string,
+    stageId: string,
+    patch: UpdateWorkflowStageRunPatch,
+  ): WorkflowRun {
+    const now = patch.now ?? Date.now();
+    this.ctx.coreDb.transaction(() => {
+      const existing = this.ctx.coreDb.db
+        .prepare("SELECT status FROM workflow_stage_runs WHERE run_id = ? AND stage_id = ?")
+        .get(runId, stageId) as { status: WorkflowStageRunStatus } | undefined;
+      if (!existing) {
+        throw new GuardrailError(
+          "WORKFLOW_STAGE_NOT_FOUND",
+          `Unknown stage "${stageId}" on workflow run "${runId}"`,
+        );
+      }
+
+      const setClauses: string[] = [];
+      const args: Array<string | number | null> = [];
+
+      if (patch.status !== undefined) {
+        setClauses.push("status = ?");
+        args.push(WorkflowStageRunStatusSchema.parse(patch.status));
+      }
+      if (patch.sessionId !== undefined) {
+        setClauses.push("session_id = ?");
+        args.push(patch.sessionId);
+      }
+      if (patch.botId !== undefined) {
+        setClauses.push("bot_id = ?");
+        args.push(patch.botId);
+      }
+      if (patch.decisionId !== undefined) {
+        setClauses.push("decision_id = ?");
+        args.push(patch.decisionId);
+      }
+      if (patch.retryCount !== undefined) {
+        setClauses.push("retry_count = ?");
+        args.push(Math.max(0, Math.trunc(patch.retryCount)));
+      }
+      if (patch.summaryText !== undefined) {
+        setClauses.push("summary_text = ?");
+        args.push(this.redactText(patch.summaryText));
+      }
+      if (patch.errorText !== undefined) {
+        setClauses.push("error_text = ?");
+        args.push(this.redactText(patch.errorText));
+      }
+      if (patch.startedAt !== undefined) {
+        setClauses.push("started_at = ?");
+        args.push(patch.startedAt);
+      }
+      if (patch.finishedAt !== undefined) {
+        setClauses.push("finished_at = ?");
+        args.push(patch.finishedAt);
+      }
+
+      if (setClauses.length > 0) {
+        this.ctx.coreDb.db
+          .prepare(
+            `UPDATE workflow_stage_runs
+             SET ${setClauses.join(", ")}
+             WHERE run_id = ? AND stage_id = ?`,
+          )
+          .run(...args, runId, stageId);
+      }
+
+      const runClauses: string[] = ["updated_at = ?"];
+      const runArgs: Array<string | number | null> = [now];
+      if (patch.runStatus !== undefined) {
+        runClauses.push("status = ?");
+        runArgs.push(WorkflowRunStatusSchema.parse(patch.runStatus));
+      }
+      if (patch.currentStageId !== undefined) {
+        runClauses.push("current_stage_id = ?");
+        runArgs.push(patch.currentStageId);
+      }
+      if (patch.runErrorText !== undefined) {
+        runClauses.push("error_text = ?");
+        runArgs.push(this.redactText(patch.runErrorText));
+      }
+      this.ctx.coreDb.db
+        .prepare(`UPDATE workflow_runs SET ${runClauses.join(", ")} WHERE id = ?`)
+        .run(...runArgs, runId);
+    });
+
+    const updated = this.getWorkflowRun(runId);
+    if (!updated) {
+      throw new GuardrailError("WORKFLOW_RUN_NOT_FOUND", `Unknown workflow run: ${runId}`);
+    }
+    return updated;
+  }
+
+  public completeWorkflowRun(
+    runId: string,
+    opts?: { status?: "completed" | "failed"; errorText?: string | null; finishedAt?: number },
+  ): WorkflowRun {
+    const status = opts?.status ?? "completed";
+    const finishedAt = opts?.finishedAt ?? Date.now();
+    const errorText = opts?.errorText !== undefined ? this.redactText(opts.errorText) : null;
+
+    const info = this.ctx.coreDb.db
+      .prepare(
+        `UPDATE workflow_runs
+         SET status = ?, error_text = ?, updated_at = ?, finished_at = ?
+         WHERE id = ?`,
+      )
+      .run(status, errorText, finishedAt, finishedAt, runId);
+    if (Number(info.changes ?? 0) === 0) {
+      throw new GuardrailError("WORKFLOW_RUN_NOT_FOUND", `Unknown workflow run: ${runId}`);
+    }
+
+    const updated = this.getWorkflowRun(runId);
+    if (!updated) {
+      throw new GuardrailError("WORKFLOW_RUN_NOT_FOUND", `Unknown workflow run: ${runId}`);
+    }
+    return updated;
+  }
+
+  public cancelWorkflowRun(
+    runId: string,
+    opts?: { reason?: string; finishedAt?: number },
+  ): WorkflowRun {
+    const finishedAt = opts?.finishedAt ?? Date.now();
+    const reason = this.redactText(opts?.reason?.trim() || "Cancelled by owner");
+
+    this.ctx.coreDb.transaction(() => {
+      const existing = this.ctx.coreDb.db
+        .prepare("SELECT status FROM workflow_runs WHERE id = ?")
+        .get(runId) as { status: WorkflowRunStatus } | undefined;
+      if (!existing) {
+        throw new GuardrailError("WORKFLOW_RUN_NOT_FOUND", `Unknown workflow run: ${runId}`);
+      }
+
+      this.ctx.coreDb.db
+        .prepare(
+          `UPDATE workflow_stage_runs
+           SET status = 'cancelled',
+               finished_at = COALESCE(finished_at, ?),
+               error_text = COALESCE(error_text, ?)
+           WHERE run_id = ? AND status IN ('pending', 'running', 'waiting_gate')`,
+        )
+        .run(finishedAt, reason, runId);
+
+      this.ctx.coreDb.db
+        .prepare(
+          `UPDATE workflow_runs
+           SET status = 'cancelled', error_text = ?, updated_at = ?, finished_at = ?
+           WHERE id = ?`,
+        )
+        .run(reason, finishedAt, finishedAt, runId);
+    });
+
+    const updated = this.getWorkflowRun(runId);
+    if (!updated) {
+      throw new GuardrailError("WORKFLOW_RUN_NOT_FOUND", `Unknown workflow run: ${runId}`);
+    }
+    return updated;
+  }
+
+  /**
+   * Atomically checks and updates per-hook cooldown in SQLite `workflow_hook_cooldowns`.
+   */
+  public tryAcquireHookCooldown(
+    hookId: string,
+    cooldownMs: number,
+    now = Date.now(),
+  ): HookCooldownAcquireResult {
+    const cleanHookId = hookId.trim();
+    const safeCooldownMs = Math.max(0, Math.trunc(cooldownMs));
+    return this.ctx.coreDb.transaction(() => {
+      const row = this.ctx.coreDb.db
+        .prepare("SELECT last_triggered_at FROM workflow_hook_cooldowns WHERE hook_id = ?")
+        .get(cleanHookId) as { last_triggered_at: number } | undefined;
+      const lastTriggeredAt = row ? Number(row.last_triggered_at) : null;
+      if (lastTriggeredAt !== null) {
+        const elapsed = now - lastTriggeredAt;
+        if (elapsed < safeCooldownMs) {
+          return {
+            allowed: false,
+            lastTriggeredAt,
+            remainingMs: Math.max(1, safeCooldownMs - elapsed),
+          };
+        }
+      }
+      this.ctx.coreDb.db
+        .prepare(
+          `INSERT INTO workflow_hook_cooldowns (hook_id, last_triggered_at)
+           VALUES (?, ?)
+           ON CONFLICT(hook_id) DO UPDATE SET last_triggered_at = excluded.last_triggered_at`,
+        )
+        .run(cleanHookId, now);
+      return {
+        allowed: true,
+        lastTriggeredAt,
+        remainingMs: 0,
+      };
+    });
+  }
+}

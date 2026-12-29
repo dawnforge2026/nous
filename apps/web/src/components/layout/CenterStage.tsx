@@ -852,14 +852,20 @@ export function CenterStage({
         {route.kind === "workstreams" && (
           <Suspense fallback={<RouteViewSkeleton />}>
             <WorkstreamListView
+              hubUrl={hubUrl}
               workstreams={workstreams}
               sessions={sessions}
               bots={bots}
               pendingApprovals={inbox?.pendingApprovals}
+              eventTick={eventTick}
+              workstreamEventTick={workstreamEventTick}
               topBarLeftInset={centerTopBarLeftInset}
               isMacOverlay={isMacOverlay}
               onOpenWorkstream={(wid) =>
                 onNavigateAndCloseDrawer({ kind: "workstream", workstreamId: wid })
+              }
+              onOpenSession={(sid: string) =>
+                void onNavigateGuarded({ kind: "session", sessionId: sid }, { highlightTurnIndex: null })
               }
               onCreateWorkstream={() => onOpenCreateWorkstream(null)}
               onNavigateNeedsYou={() => onNavigateAndCloseDrawer({ kind: "inbox" })}

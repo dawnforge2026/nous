@@ -20,6 +20,7 @@ export * from "./sidechat.js";
 export * from "./anomaly.js";
 export * from "./terminal-attention.js";
 export * from "./hooks.js";
+export * from "./recipes.js";
 export * from "./cloud-port.js";
 export * from "./mobile.js";
 export * from "./cost-budget.js";

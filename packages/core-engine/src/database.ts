@@ -25,8 +25,9 @@ import { applyMigrationV34 } from "./migrations/v34-session-native-mode-config.j
 import { applyMigrationV35 } from "./migrations/v35-hot-composite-indexes.js";
 import { applyMigrationV36 } from "./migrations/v36-session-queue.js";
 import { applyMigrationV37 } from "./migrations/v37-tags-and-bookmarks.js";
+import { applyMigrationV38 } from "./migrations/v38-workflow-runs.js";
 
-export const SCHEMA_VERSION = 37;
+export const SCHEMA_VERSION = 38;
 
 export const CORE_SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -922,6 +923,8 @@ export class CoreDatabase {
     applyMigrationV36(this.db);
     // Idempotent v37 migration: sessions.tags_json + turn_bookmarks table
     applyMigrationV37(this.db);
+    // Idempotent v38 migration: workflow_runs, workflow_stage_runs, and workflow_hook_cooldowns
+    applyMigrationV38(this.db);
 
     this.db
       .prepare("INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('schema_version', ?)")

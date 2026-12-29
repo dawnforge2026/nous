@@ -267,6 +267,16 @@ nous relay status --json
 nous relay peers [--status all|active|revoked] --json
 nous relay revoke <peerId> --json
 nous relay server --port 9090 --host 127.0.0.1
+
+# Executable Multi-Step Workflow Recipes (Knowledge Git `recipes/<slug>.json`, DAG-validated, secret-guarded, approval gates)
+nous recipes list --json
+nous recipes show pr-audit-pipeline --json
+nous recipes save custom-audit --file ./custom-audit.json --json
+nous recipes delete custom-audit --json
+nous recipes run pr-audit-pipeline --input target="feat/my-pr" --input focus="security,tests" [--workstream <id>] --json
+nous recipes runs [--recipe pr-audit-pipeline] [--limit 20] --json
+nous recipes approve-gate <runId> [--note "LGTM"] --json
+nous recipes cancel <runId> [--reason "Superseded"] --json
 ```
 
 ## Workstreams (Multi-Bot Workflows, On-Demand Docs & Cold Archiving)

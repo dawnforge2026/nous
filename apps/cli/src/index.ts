@@ -32,6 +32,7 @@ import { registerMemoryCommands } from "./commands/memory.js";
 import { registerExecCommand, registerNodesCommand } from "./commands/nodes.js";
 import { registerProjectWorkstreamCommands } from "./commands/projects-workstreams.js";
 import { registerRaceCommands } from "./commands/races.js";
+import { registerRecipeCommands } from "./commands/recipes.js";
 import { registerRuntimeCommands } from "./commands/runtime.js";
 import { registerSessionCommands } from "./commands/sessions.js";
 import { registerSidechatCommands } from "./commands/sidechat.js";
@@ -332,6 +333,7 @@ export function buildCli(): Command {
   registerArtifactsCommands(ctx);
   registerInboxDecisionCommands(ctx);
   registerProjectWorkstreamCommands(ctx);
+  registerRecipeCommands(ctx);
   registerDraftsCommand(ctx);
   registerCronOpsCommands(ctx);
   registerBudgetCommands(ctx);

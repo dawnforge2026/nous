@@ -22,6 +22,7 @@ export * from "./migrations/v34-session-native-mode-config.js";
 export * from "./migrations/v35-hot-composite-indexes.js";
 export * from "./migrations/v36-session-queue.js";
 export * from "./migrations/v37-tags-and-bookmarks.js";
+export * from "./migrations/v38-workflow-runs.js";
 export * from "./event-bus.js";
 export * from "./artifact-store.js";
 export * from "./continuity.js";

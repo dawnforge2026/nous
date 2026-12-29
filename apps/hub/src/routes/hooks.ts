@@ -20,6 +20,14 @@ function normalizeHookDecisionAlias(raw: Record<string, unknown>): Record<string
       next.decision = next.action;
     }
   }
+  if (
+    next.recipeConfig === undefined &&
+    next.config &&
+    typeof next.config === "object" &&
+    !Array.isArray(next.config)
+  ) {
+    next.recipeConfig = next.config;
+  }
   return next;
 }
 
@@ -102,7 +110,8 @@ export function registerHookRoutes(app: Hono, ctx: HubContext): void {
           return c.json(
             {
               error: "INVALID_HOOK_HANDLER_TYPE",
-              message: 'Dry-run candidate hook only supports "declarative" or "webhook" handlerType',
+              message:
+                'Dry-run candidate hook only supports "declarative", "webhook", or "run_recipe" handlerType',
             },
             400,
           );
@@ -131,7 +140,7 @@ export function registerHookRoutes(app: Hono, ctx: HubContext): void {
         return c.json(
           {
             error: "INVALID_HOOK_HANDLER_TYPE",
-            message: 'HTTP API only supports "declarative" or "webhook" hooks',
+            message: 'HTTP API only supports "declarative", "webhook", or "run_recipe" hooks',
           },
           400,
         );
