@@ -379,6 +379,22 @@ public final class MacOSDriver: DesktopCuaDriver {
         cache.lookupElement(windowId: windowId, ref: ref, snapshotId: snapshotId)
     }
 
+    public func isFocusedElementSecure(windowId: String) -> Bool {
+        guard let win = lookupWindow(windowId: windowId),
+              let focusedEl = queryFocusedAXElement(pid: win.pid) else {
+            return false
+        }
+        return isAXElementSecure(focusedEl)
+    }
+
+    public func cachedPasswordRects(windowId: String) -> [Rect] {
+        cache.latestSnapshot(forWindow: windowId)?.passwordRects ?? []
+    }
+
+    public func lookupScreenshotSpace(screenshotId: String) -> ScreenshotCoordinateSpace? {
+        cache.screenshotSpace(byId: screenshotId)
+    }
+
     private func refreshWindowRecords() -> [WindowRecord] {
         let allRaw = CGWindowListCopyWindowInfo(
             [.optionAll, .excludeDesktopElements],
@@ -968,7 +984,7 @@ public final class MacOSDriver: DesktopCuaDriver {
         let semaphore = DispatchSemaphore(value: 0)
         let outcomeBox = LockedBox<Result<(CGImage, String), Error>?>(nil)
 
-        Task.detached(priority: .userInitiated) {
+        let captureTask = Task.detached(priority: .userInitiated) {
             do {
                 let result = try await MacOSDriver.captureWindowAsync(
                     cgWindowId: cgWindowId,
@@ -986,6 +1002,7 @@ public final class MacOSDriver: DesktopCuaDriver {
 
         let waitResult = semaphore.wait(timeout: .now() + .seconds(12))
         if waitResult == .timedOut {
+            captureTask.cancel()
             let message = isOnScreen
                 ? "ScreenCaptureKit capture timed out for window \(windowId)."
                 : "ScreenCaptureKit capture timed out for window \(windowId). \(Self.inactiveSpaceCaptureHint)"
@@ -1067,6 +1084,7 @@ public final class MacOSDriver: DesktopCuaDriver {
         isOnScreen: Bool
     ) async throws -> (CGImage, String) {
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
+        try Task.checkCancellation()
         guard let scWindow = content.windows.first(where: { $0.windowID == cgWindowId }) else {
             let message = isOnScreen
                 ? "Target window \(windowId) is not present in ScreenCaptureKit shareable content."
@@ -1112,41 +1130,51 @@ public final class MacOSDriver: DesktopCuaDriver {
         windowId: String
     ) async throws -> CGImage {
         let queue = DispatchQueue(label: "dev.nous.cua.scstream.singleframe")
+        let outputBox = LockedBox<SingleFrameSCStreamOutput?>(nil)
 
-        return try await withCheckedThrowingContinuation { continuation in
-            let output = SingleFrameSCStreamOutput(windowId: windowId) { result in
-                continuation.resume(with: result)
-            }
-            let stream = SCStream(filter: filter, configuration: configuration, delegate: output)
-            output.attach(stream: stream)
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                let output = SingleFrameSCStreamOutput(windowId: windowId) { result in
+                    continuation.resume(with: result)
+                }
+                outputBox.set(output)
+                if Task.isCancelled {
+                    output.finish(.failure(CancellationError()))
+                    return
+                }
+                let stream = SCStream(filter: filter, configuration: configuration, delegate: output)
+                output.attach(stream: stream)
 
-            do {
-                try stream.addStreamOutput(output, type: .screen, sampleHandlerQueue: queue)
-            } catch {
-                output.finish(.failure(error))
-                return
-            }
-
-            queue.asyncAfter(deadline: .now() + .seconds(5)) {
-                output.finish(
-                    .failure(
-                        DesktopCuaFailure(
-                            code: .helperUnavailable,
-                            message: "Timed out waiting for SCStream frame for window \(windowId).",
-                            retryable: true,
-                            windowId: windowId
-                        )
-                    )
-                )
-            }
-
-            Task.detached {
                 do {
-                    try await stream.startCapture()
+                    try stream.addStreamOutput(output, type: .screen, sampleHandlerQueue: queue)
                 } catch {
                     output.finish(.failure(error))
+                    return
+                }
+
+                queue.asyncAfter(deadline: .now() + .seconds(5)) {
+                    output.finish(
+                        .failure(
+                            DesktopCuaFailure(
+                                code: .helperUnavailable,
+                                message: "Timed out waiting for SCStream frame for window \(windowId).",
+                                retryable: true,
+                                windowId: windowId
+                            )
+                        )
+                    )
+                }
+
+                Task.detached {
+                    do {
+                        try await stream.startCapture()
+                    } catch {
+                        output.finish(.failure(error))
+                    }
                 }
             }
+        } onCancel: {
+            outputBox.get()?.finish(.failure(CancellationError()))
         }
     }
 
@@ -1304,21 +1332,23 @@ public final class MacOSDriver: DesktopCuaDriver {
             )
 
         case .setValue:
+            let focusPoint: CGPoint? = (params.target != nil || params.point != nil) ? resolvedPoint : nil
             return try executeSetValue(
                 window: win,
                 axElement: liveAXElement,
                 targetRef: params.target,
-                point: resolvedPoint,
+                point: focusPoint,
                 text: params.text ?? "",
                 focusPolicy: focusPolicy
             )
 
         case .typeText:
+            let focusPoint: CGPoint? = (params.target != nil || params.point != nil) ? resolvedPoint : nil
             return try executeTypeText(
                 window: win,
                 axElement: liveAXElement,
                 targetRef: params.target,
-                point: resolvedPoint,
+                point: focusPoint,
                 text: params.text ?? "",
                 focusPolicy: focusPolicy
             )
@@ -1590,12 +1620,21 @@ public final class MacOSDriver: DesktopCuaDriver {
         window: WindowInfo,
         axElement: AXUIElement?,
         targetRef: String?,
-        point: CGPoint,
+        point: CGPoint?,
         text: String,
         focusPolicy: DesktopCuaFocusPolicy
     ) throws -> ActionResult {
         // Tier 1: AXSetValue (true background, zero focus steal).
         if let el = axElement {
+            if isAXElementSecure(el) {
+                throw DesktopCuaFailure(
+                    code: .passwordFieldBlocked,
+                    message: "Typing into secure/password fields via desktop CUA is blocked.",
+                    retryable: false,
+                    windowId: window.windowId,
+                    target: targetRef
+                )
+            }
             var settable: DarwinBoolean = false
             let checkErr = AXUIElementIsAttributeSettable(el, kAXValueAttribute as CFString, &settable)
             if checkErr == .success && settable.boolValue {
@@ -1625,6 +1664,7 @@ public final class MacOSDriver: DesktopCuaDriver {
 
         try activateWindowAndVerify(window: window)
         focusTargetElementOrPoint(axElement: axElement, point: point)
+        try assertFocusedElementNotSecure(pid: window.pid, windowId: window.windowId, targetRef: targetRef)
         try postKeyCombo(keyCode: 0x00, flags: .maskCommand, pid: window.pid, foreground: true) // Cmd+A
         try pasteViaTransientPasteboard(text: text)
         return ActionResult(
@@ -1640,7 +1680,7 @@ public final class MacOSDriver: DesktopCuaDriver {
         window: WindowInfo,
         axElement: AXUIElement?,
         targetRef: String?,
-        point: CGPoint,
+        point: CGPoint?,
         text: String,
         focusPolicy: DesktopCuaFocusPolicy
     ) throws -> ActionResult {
@@ -1652,6 +1692,7 @@ public final class MacOSDriver: DesktopCuaDriver {
         if focusPolicy == .allowFocus && isLongOrCjk {
             try activateWindowAndVerify(window: window)
             focusTargetElementOrPoint(axElement: axElement, point: point)
+            try assertFocusedElementNotSecure(pid: window.pid, windowId: window.windowId, targetRef: targetRef)
             try pasteViaTransientPasteboard(text: text)
             return ActionResult(
                 ok: true,
@@ -1664,6 +1705,15 @@ public final class MacOSDriver: DesktopCuaDriver {
 
         // Tier 1: Background AX selectedText / value write when element supports it.
         if let el = axElement, focusPolicy == .backgroundOnly {
+            if isAXElementSecure(el) {
+                throw DesktopCuaFailure(
+                    code: .passwordFieldBlocked,
+                    message: "Typing into secure/password fields via desktop CUA is blocked.",
+                    retryable: false,
+                    windowId: window.windowId,
+                    target: targetRef
+                )
+            }
             var settable: DarwinBoolean = false
             if AXUIElementIsAttributeSettable(el, kAXSelectedTextAttribute as CFString, &settable) == .success,
                settable.boolValue,
@@ -1695,6 +1745,7 @@ public final class MacOSDriver: DesktopCuaDriver {
 
         // Tier 2: Chunked Unicode CGEventPostToPid (<= 8 UTF-16 code units per event).
         if focusPolicy == .backgroundOnly {
+            try assertFocusedElementNotSecure(pid: window.pid, windowId: window.windowId, targetRef: targetRef)
             let beforeValue = axElement.flatMap { axValueString($0) }
             try postChunkedUnicode(utf16Units, pid: window.pid, foreground: false)
 
@@ -1723,6 +1774,7 @@ public final class MacOSDriver: DesktopCuaDriver {
         // Tier 3: Explicit allow_focus for short ASCII text.
         try activateWindowAndVerify(window: window)
         focusTargetElementOrPoint(axElement: axElement, point: point)
+        try assertFocusedElementNotSecure(pid: window.pid, windowId: window.windowId, targetRef: targetRef)
         try postChunkedUnicode(utf16Units, pid: window.pid, foreground: true)
         return ActionResult(
             ok: true,
@@ -1881,12 +1933,22 @@ public final class MacOSDriver: DesktopCuaDriver {
 
         var origin = CGPoint(x: bounds.x, y: bounds.y)
         var size = CGSize(width: bounds.width, height: bounds.height)
-        if let posVal = AXValueCreate(.cgPoint, &origin) {
-            _ = AXUIElementSetAttributeValue(axWindow, kAXPositionAttribute as CFString, posVal)
+        guard let posVal = AXValueCreate(.cgPoint, &origin),
+              let sizeVal = AXValueCreate(.cgSize, &size) else {
+            throw DesktopCuaFailure(
+                code: .helperUnavailable,
+                message: "Failed to construct AXValue for move_resize on window \(window.windowId).",
+                retryable: true,
+                windowId: window.windowId
+            )
         }
-        if let sizeVal = AXValueCreate(.cgSize, &size) {
-            _ = AXUIElementSetAttributeValue(axWindow, kAXSizeAttribute as CFString, sizeVal)
-        }
+        let posErr = AXUIElementSetAttributeValue(axWindow, kAXPositionAttribute as CFString, posVal)
+        let sizeErr = AXUIElementSetAttributeValue(axWindow, kAXSizeAttribute as CFString, sizeVal)
+        try MoveResizeStatusGuard.validateMoveResize(
+            positionErrorRaw: posErr.rawValue,
+            sizeErrorRaw: sizeErr.rawValue,
+            windowId: window.windowId
+        )
 
         return ActionResult(
             ok: true,
@@ -2009,7 +2071,7 @@ public final class MacOSDriver: DesktopCuaDriver {
         )
     }
 
-    private func focusTargetElementOrPoint(axElement: AXUIElement?, point: CGPoint) {
+    private func focusTargetElementOrPoint(axElement: AXUIElement?, point: CGPoint?) {
         if let el = axElement {
             let err = AXUIElementSetAttributeValue(el, kAXFocusedAttribute as CFString, true as CFTypeRef)
             if err == .success {
@@ -2017,16 +2079,17 @@ public final class MacOSDriver: DesktopCuaDriver {
                 return
             }
         }
+        guard let pt = point else { return }
         if let down = CGEvent(
             mouseEventSource: nil,
             mouseType: .leftMouseDown,
-            mouseCursorPosition: point,
+            mouseCursorPosition: pt,
             mouseButton: .left
         ),
         let up = CGEvent(
             mouseEventSource: nil,
             mouseType: .leftMouseUp,
-            mouseCursorPosition: point,
+            mouseCursorPosition: pt,
             mouseButton: .left
         ) {
             down.post(tap: .cghidEventTap)
@@ -2087,23 +2150,35 @@ public final class MacOSDriver: DesktopCuaDriver {
 
     /// Pastes text into the foreground app using `NSPasteboard.general` marked with
     /// `org.nspasteboard.TransientType` and `org.nspasteboard.ConcealedType`, then restores
-    /// the prior clipboard contents.
+    /// the prior clipboard contents (capped at 4 MiB, skipping large binary/file-promise UTIs).
     private func pasteViaTransientPasteboard(text: String) throws {
         let pasteboard = NSPasteboard.general
-        var savedItems: [[(NSPasteboard.PasteboardType, Data)]] = []
+        var rawItems: [[PasteboardSnapshotFilter.Representation]] = []
+        var budgetRemaining = PasteboardSnapshotFilter.defaultMaxSavedBytes
         if let existing = pasteboard.pasteboardItems {
             for item in existing {
-                var representations: [(NSPasteboard.PasteboardType, Data)] = []
+                if budgetRemaining <= 0 { break }
+                var representations: [PasteboardSnapshotFilter.Representation] = []
                 for type in item.types {
-                    if let data = item.data(forType: type) {
-                        representations.append((type, data))
+                    if PasteboardSnapshotFilter.shouldSkipType(type.rawValue) {
+                        continue
+                    }
+                    if let data = item.data(forType: type), data.count <= budgetRemaining {
+                        representations.append(
+                            PasteboardSnapshotFilter.Representation(
+                                typeIdentifier: type.rawValue,
+                                data: data
+                            )
+                        )
+                        budgetRemaining -= data.count
                     }
                 }
                 if !representations.isEmpty {
-                    savedItems.append(representations)
+                    rawItems.append(representations)
                 }
             }
         }
+        let savedItems = PasteboardSnapshotFilter.filterItems(rawItems)
 
         let transientType = NSPasteboard.PasteboardType("org.nspasteboard.TransientType")
         let concealedType = NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType")
@@ -2123,8 +2198,8 @@ public final class MacOSDriver: DesktopCuaDriver {
                     var restored: [NSPasteboardItem] = []
                     for representations in savedItems {
                         let item = NSPasteboardItem()
-                        for (type, data) in representations {
-                            _ = item.setData(data, forType: type)
+                        for rep in representations {
+                            _ = item.setData(rep.data, forType: NSPasteboard.PasteboardType(rep.typeIdentifier))
                         }
                         restored.append(item)
                     }
@@ -2135,7 +2210,7 @@ public final class MacOSDriver: DesktopCuaDriver {
 
         // Virtual key 0x09 == 'v' on macOS ANSI keyboard layout.
         try postKeyCombo(keyCode: 0x09, flags: .maskCommand, pid: 0, foreground: true)
-        Thread.sleep(forTimeInterval: 0.08)
+        Thread.sleep(forTimeInterval: PasteboardSnapshotFilter.postPasteSettleInterval)
     }
 
     private func resolveTargetGlobalPoint(
@@ -2238,6 +2313,44 @@ public final class MacOSDriver: DesktopCuaDriver {
         return rawRole == "AXSecureTextField"
             || subrole == "AXSecureTextField"
             || subrole == kAXSecureTextFieldSubrole
+    }
+
+    private func queryFocusedAXElement(pid: pid_t) -> AXUIElement? {
+        let axApp = AXUIElementCreateApplication(pid)
+        _ = AXUIElementSetMessagingTimeout(axApp, 0.5)
+        var appFocusedRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(axApp, kAXFocusedUIElementAttribute as CFString, &appFocusedRef) == .success,
+           let unwrapped = appFocusedRef,
+           CFGetTypeID(unwrapped) == AXUIElementGetTypeID() {
+            return (unwrapped as! AXUIElement)
+        }
+
+        let systemWide = AXUIElementCreateSystemWide()
+        _ = AXUIElementSetMessagingTimeout(systemWide, 0.5)
+        var sysFocusedRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(systemWide, kAXFocusedUIElementAttribute as CFString, &sysFocusedRef) == .success,
+           let unwrapped = sysFocusedRef,
+           CFGetTypeID(unwrapped) == AXUIElementGetTypeID() {
+            return (unwrapped as! AXUIElement)
+        }
+        return nil
+    }
+
+    private func assertFocusedElementNotSecure(
+        pid: pid_t,
+        windowId: String,
+        targetRef: String? = nil
+    ) throws {
+        guard let focusedEl = queryFocusedAXElement(pid: pid) else { return }
+        let rawRole = axStringAttribute(focusedEl, kAXRoleAttribute)
+        let subrole = axStringAttribute(focusedEl, kAXSubroleAttribute)
+        let normalizedSubrole = (subrole == kAXSecureTextFieldSubrole) ? "AXSecureTextField" : subrole
+        try FocusedElementSecurityGuard.assertFocusedElementNotSecure(
+            role: rawRole,
+            subrole: normalizedSubrole,
+            windowId: windowId,
+            target: targetRef
+        )
     }
 
     private func focusedAXWindowHint(for pid: pid_t) -> FocusedAXWindowHint? {

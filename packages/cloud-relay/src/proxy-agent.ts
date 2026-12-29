@@ -7,12 +7,28 @@ import type { Duplex } from "node:stream";
 export interface HttpConnectProxyAgentOptions {
   /** Whether to verify TLS certificate when tunneling `wss://` (defaults to `true`). */
   rejectUnauthorized?: boolean;
+  /** Maximum milliseconds to complete proxy connect + HTTP CONNECT + upstream TLS handshake (default 15000; 0 disables). */
+  connectTimeoutMs?: number;
 }
+
+const DEFAULT_CONNECT_TIMEOUT_MS = 15_000;
 
 type ProxyConnectionOptions = http.ClientRequestArgs & {
   servername?: string;
   rejectUnauthorized?: boolean;
+  signal?: AbortSignal;
 };
+
+function createAbortError(reason?: unknown): Error {
+  if (reason instanceof Error) return reason;
+  const err = new Error(
+    typeof reason === "string" && reason.trim().length > 0
+      ? `PROXY_CONNECT_ABORTED: ${reason.trim()}`
+      : "PROXY_CONNECT_ABORTED",
+  );
+  err.name = "AbortError";
+  return err;
+}
 
 function extractTargetHost(options: ProxyConnectionOptions): string {
   if (typeof options.hostname === "string" && options.hostname.trim().length > 0) {
@@ -63,12 +79,16 @@ export function createHttpConnectProxyAgent(
   if (parsedProxy.protocol !== "http:" && parsedProxy.protocol !== "https:") {
     throw new Error(`Unsupported proxy protocol "${parsedProxy.protocol}" (expected http: or https:)`);
   }
-  const proxyHost = parsedProxy.hostname;
+  const proxyHost = parsedProxy.hostname.replace(/^\[|\]$/g, "");
   const proxyPort = parsedProxy.port
     ? Number.parseInt(parsedProxy.port, 10)
     : parsedProxy.protocol === "https:"
       ? 443
       : 80;
+  const connectTimeoutMs =
+    agentOpts.connectTimeoutMs !== undefined
+      ? Math.max(0, agentOpts.connectTimeoutMs)
+      : DEFAULT_CONNECT_TIMEOUT_MS;
   const proxyAuthHeader =
     parsedProxy.username || parsedProxy.password
       ? `Basic ${Buffer.from(
@@ -81,6 +101,13 @@ export function createHttpConnectProxyAgent(
     options: ProxyConnectionOptions,
     callback?: (err: Error | null, stream: Duplex) => void,
   ): Duplex | null | undefined => {
+    const signal = options.signal;
+    if (signal?.aborted) {
+      const abortErr = createAbortError(signal.reason);
+      queueMicrotask(() => callback?.(abortErr, undefined as unknown as Duplex));
+      return undefined;
+    }
+
     const targetHost = extractTargetHost(options);
     const targetPort = Number(options.port ?? (targetProtocol === "wss:" ? 443 : 80));
     const authority = targetHost.includes(":")
@@ -100,6 +127,35 @@ export function createHttpConnectProxyAgent(
     let settled = false;
     let headerBuf = Buffer.alloc(0);
     let tlsSocket: tls.TLSSocket | null = null;
+    let timeoutTimer: NodeJS.Timeout | null = null;
+    const connectEvent = parsedProxy.protocol === "https:" ? "secureConnect" : "connect";
+
+    const cleanupPendingGuards = () => {
+      if (timeoutTimer) {
+        clearTimeout(timeoutTimer);
+        timeoutTimer = null;
+      }
+      if (signal) {
+        signal.removeEventListener("abort", onAbort);
+      }
+    };
+
+    const onAbort = () => {
+      fail(createAbortError(signal?.reason));
+    };
+
+    const onConnect = () => {
+      if (settled) return;
+      const lines = [
+        `CONNECT ${authority} HTTP/1.1`,
+        `Host: ${authority}`,
+        ...(proxyAuthHeader ? [`Proxy-Authorization: ${proxyAuthHeader}`] : []),
+        "Connection: keep-alive",
+        "",
+        "",
+      ];
+      rawSocket.write(lines.join("\r\n"));
+    };
 
     const onRawError = (err: Error) => {
       fail(err);
@@ -120,6 +176,8 @@ export function createHttpConnectProxyAgent(
     const fail = (err: Error) => {
       if (settled) return;
       settled = true;
+      cleanupPendingGuards();
+      rawSocket.removeListener(connectEvent, onConnect);
       rawSocket.removeListener("data", onData);
       rawSocket.removeListener("close", onEarlyClose);
       // Keep a silent error sink attached BEFORE removing onRawError / calling destroy()
@@ -134,6 +192,16 @@ export function createHttpConnectProxyAgent(
       rawSocket.destroy();
       callback?.(err, undefined as unknown as Duplex);
     };
+
+    if (connectTimeoutMs > 0) {
+      timeoutTimer = setTimeout(() => {
+        fail(new Error("PROXY_CONNECT_TIMEOUT"));
+      }, connectTimeoutMs);
+      timeoutTimer.unref?.();
+    }
+    if (signal) {
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
 
     const onData = (chunk: Buffer) => {
       headerBuf = Buffer.concat([headerBuf, chunk]);
@@ -162,10 +230,11 @@ export function createHttpConnectProxyAgent(
       }
 
       if (targetProtocol === "wss:") {
-        const rawServername =
+        const rawServername = (
           typeof options.servername === "string" && options.servername.trim().length > 0
             ? options.servername.trim()
-            : targetHost;
+            : targetHost
+        ).replace(/^\[|\]$/g, "");
         const servername = net.isIP(rawServername) ? undefined : rawServername;
         const rejectUnauthorized =
           options.rejectUnauthorized ?? agentOpts.rejectUnauthorized ?? true;
@@ -182,6 +251,7 @@ export function createHttpConnectProxyAgent(
         upgraded.once("secureConnect", () => {
           if (settled) return;
           settled = true;
+          cleanupPendingGuards();
           upgraded.removeListener("close", onTlsEarlyClose);
           rawSocket.on("error", noopSocketError);
           rawSocket.removeListener("error", onRawError);
@@ -191,6 +261,7 @@ export function createHttpConnectProxyAgent(
         });
       } else {
         settled = true;
+        cleanupPendingGuards();
         callback?.(null, rawSocket);
         rawSocket.removeListener("error", onRawError);
         ensureErrorListener(rawSocket);
@@ -200,19 +271,7 @@ export function createHttpConnectProxyAgent(
     rawSocket.on("error", onRawError);
     rawSocket.on("close", onEarlyClose);
     rawSocket.on("data", onData);
-
-    const connectEvent = parsedProxy.protocol === "https:" ? "secureConnect" : "connect";
-    rawSocket.once(connectEvent, () => {
-      const lines = [
-        `CONNECT ${authority} HTTP/1.1`,
-        `Host: ${authority}`,
-        ...(proxyAuthHeader ? [`Proxy-Authorization: ${proxyAuthHeader}`] : []),
-        "Connection: keep-alive",
-        "",
-        "",
-      ];
-      rawSocket.write(lines.join("\r\n"));
-    });
+    rawSocket.once(connectEvent, onConnect);
 
     // Return undefined so Node's Agent waits for `callback(null, tunnelSocket)` after HTTP CONNECT completes
     return undefined;

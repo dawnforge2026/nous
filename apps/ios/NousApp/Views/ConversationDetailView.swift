@@ -108,9 +108,21 @@ struct ConversationDetailView: View {
     @State private var showSubagentsExpanded = false
 
     // Sheets, alerts & dialogs
+    private enum PendingSlashSheetAction {
+        case modelSwitcher
+        case newSession
+        case renameSession
+    }
+
     @State private var inspectedToolCall: PairedToolCall? = nil
     @State private var showModelSwitcher = false
+    @State private var showNewSessionSheet = false
+    @State private var showRenameSessionAlert = false
+    @State private var renameSessionDraft: String = ""
+    @State private var pendingSlashSheetAction: PendingSlashSheetAction? = nil
     @State private var showSessionInspector = false
+    @State private var showSideChatSheet = false
+    @State private var diffSheetSessionId: String? = nil
     @State private var showNativeSlashSheet = false
     @State private var showPromptTemplatePicker = false
     @State private var activeNativeCommand: ProviderSlashCommand? = nil
@@ -239,6 +251,10 @@ struct ConversationDetailView: View {
         store.compactingSessionIds.contains(sessionId)
     }
 
+    private var sessionPendingOfflineMutations: [OfflineQueuedMutation] {
+        store.pendingOfflineMutations(for: sessionId)
+    }
+
     private var hasDraftContent: Bool {
         !composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             || activeNativeCommand != nil
@@ -356,6 +372,14 @@ struct ConversationDetailView: View {
                                         }
                                     )
 
+                                    // Optimistic Offline Queued Mutation Bubbles (with clock icon, Cancel & 1-tap Retry)
+                                    if !sessionPendingOfflineMutations.isEmpty {
+                                        ForEach(sessionPendingOfflineMutations) { queued in
+                                            offlinePendingMutationBubble(queued)
+                                                .id("offline-queued-\(queued.id.uuidString)")
+                                        }
+                                    }
+
                                     // Invisible bottom scroll anchor
                                     Color.clear
                                         .frame(height: 1)
@@ -442,6 +466,19 @@ struct ConversationDetailView: View {
                         .onChange(of: isFindBarPresented) { _, _ in
                             rebuildFindMatchCache()
                         }
+                        .onChange(of: isComposerFocused) { _, focused in
+                            guard focused && isPinnedToBottom else { return }
+                            withAnimation(.easeOut(duration: 0.2)) {
+                                proxy.scrollTo("conversation-bottom-anchor", anchor: .bottom)
+                            }
+                            Task { @MainActor in
+                                try? await Task.sleep(for: .milliseconds(260))
+                                guard isComposerFocused && isPinnedToBottom else { return }
+                                withAnimation(.easeOut(duration: 0.18)) {
+                                    proxy.scrollTo("conversation-bottom-anchor", anchor: .bottom)
+                                }
+                            }
+                        }
                     }
                 }
 
@@ -484,6 +521,17 @@ struct ConversationDetailView: View {
             ToolbarItemGroup(placement: .topBarTrailing) {
                 Button {
                     Haptics.light()
+                    showSideChatSheet = true
+                } label: {
+                    Image(systemName: "bubble.left.and.text.bubble.right")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(NousTheme.inkPrimary)
+                }
+                .accessibilityLabel(L10n.t("Side Chat", "旁聊"))
+                .accessibilityIdentifier("conversation-sidechat-button")
+
+                Button {
+                    Haptics.light()
                     withAnimation(.easeInOut(duration: 0.2)) {
                         isFindBarPresented.toggle()
                     }
@@ -501,6 +549,7 @@ struct ConversationDetailView: View {
                 }
                 .accessibilityLabel(L10n.t("Find in Conversation", "搜索当前对话"))
                 .accessibilityIdentifier("conversation-find-button")
+                .keyboardShortcut("f", modifiers: .command)
 
                 Button {
                     Haptics.light()
@@ -512,6 +561,7 @@ struct ConversationDetailView: View {
                 }
                 .accessibilityLabel(L10n.t("Session Inspector", "会话详情"))
                 .accessibilityIdentifier("conversation-inspector-button")
+                .keyboardShortcut("i", modifiers: .command)
             }
         }
         .task(id: sessionId) {
@@ -529,6 +579,9 @@ struct ConversationDetailView: View {
             rebuildFindMatchCache()
         }
         .onChange(of: fetchedSubagentSummaries) { _, _ in
+            rebuildTimelineCache()
+        }
+        .onChange(of: store.activeSessionSubagentSummaries) { _, _ in
             rebuildTimelineCache()
         }
         .onChange(of: isComposerFocused) { _, focused in
@@ -590,9 +643,41 @@ struct ConversationDetailView: View {
             ToolCallDetailSheet(call: call)
         }
         .sheet(isPresented: $showSessionInspector) {
-            SessionInspectorSheetView(store: store, sessionId: sessionId)
+            SessionInspectorSheetView(
+                store: store,
+                sessionId: sessionId,
+                onQuoteToComposer: { quoted in
+                    appendQuotedTextToComposer(quoted)
+                }
+            )
         }
-        .sheet(isPresented: $showNativeSlashSheet) {
+        .sheet(isPresented: $showSideChatSheet) {
+            SideChatSheetView(
+                store: store,
+                parentSessionId: sessionId,
+                onInsertIntoMainComposer: { quoted in
+                    appendQuotedTextToComposer(quoted)
+                }
+            )
+        }
+        .sheet(isPresented: Binding(
+            get: { diffSheetSessionId != nil },
+            set: { if !$0 { diffSheetSessionId = nil } }
+        )) {
+            if let targetSid = diffSheetSessionId {
+                SessionDiffSheetView(
+                    store: store,
+                    sessionId: targetSid,
+                    worktreePath: session?.worktreePath,
+                    onQuoteToComposer: { quoted in
+                        appendQuotedTextToComposer(quoted)
+                    }
+                )
+            }
+        }
+        .sheet(isPresented: $showNativeSlashSheet, onDismiss: {
+            executePendingSlashSheetAction()
+        }) {
             if let caps = nativeCapabilities {
                 NativeSlashCommandsSheet(
                     capabilities: caps,
@@ -600,7 +685,7 @@ struct ConversationDetailView: View {
                     isCompacting: isCompacting,
                     onSelect: { cmd in
                         showNativeSlashSheet = false
-                        handleNativeSlashCommandSelection(cmd)
+                        handleNativeSlashCommandSelection(cmd, deferPresentation: true)
                     }
                 )
             }
@@ -620,6 +705,23 @@ struct ConversationDetailView: View {
         .sheet(isPresented: $showModelSwitcher) {
             if let s = session {
                 ModelSwitcherSheet(store: store, session: s)
+            }
+        }
+        .sheet(isPresented: $showNewSessionSheet) {
+            NewSessionSheetView(
+                store: store,
+                initialBotId: session?.botId,
+                initialProjectId: session?.projectId,
+                initialWorkstreamId: session?.workstreamId
+            )
+        }
+        .alert(L10n.t("Rename Session", "重命名会话"), isPresented: $showRenameSessionAlert) {
+            TextField(L10n.t("Session title", "会话标题"), text: $renameSessionDraft)
+            Button(L10n.t("Cancel", "取消"), role: .cancel) {}
+            Button(L10n.t("Save", "保存")) {
+                let clean = renameSessionDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !clean.isEmpty else { return }
+                Task { await store.updateSession(sessionId: sessionId, title: clean) }
             }
         }
         .sheet(item: $lightboxArtifact) { artifact in
@@ -657,6 +759,17 @@ struct ConversationDetailView: View {
     }
 
     // MARK: - Timeline Memoization & Find Cache
+
+    private func appendQuotedTextToComposer(_ quoted: String) {
+        let trimmed = quoted.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        if composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            composerText = trimmed
+        } else {
+            composerText = composerText.trimmingCharacters(in: .newlines) + "\n\n" + trimmed
+        }
+        isComposerFocused = true
+    }
 
     private func rebuildTimelineCache() {
         let events = store.activeSessionEvents
@@ -699,9 +812,22 @@ struct ConversationDetailView: View {
             }
         }
 
+        var mergedSummaryById: [String: SubagentSummaryRecord] = [:]
+        for item in store.activeSessionSubagentSummaries {
+            mergedSummaryById[item.subagentId] = item
+        }
+        for item in fetchedSubagentSummaries {
+            mergedSummaryById[item.subagentId] = item
+        }
+        let combinedSubagentSummaries = mergedSummaryById.values.sorted { lhs, rhs in
+            if lhs.turnIndex != rhs.turnIndex { return lhs.turnIndex < rhs.turnIndex }
+            if lhs.startedAt != rhs.startedAt { return lhs.startedAt < rhs.startedAt }
+            return lhs.subagentId < rhs.subagentId
+        }
+
         let mainItems = buildTimelineItems(
             from: events,
-            summaries: fetchedSubagentSummaries,
+            summaries: combinedSubagentSummaries,
             idPrefix: "",
             approvalResolutions: approvalResById,
             decisionResolutions: decisionResById
@@ -1432,6 +1558,10 @@ struct ConversationDetailView: View {
                                 approval: approval,
                                 bot: resolvedBot,
                                 requireFaceId: store.requireFaceIdForHardL2,
+                                store: store,
+                                onInspectDiff: {
+                                    diffSheetSessionId = approval.sessionId
+                                },
                                 onResolve: { decision in
                                     await store.resolveApproval(approval, decision: decision)
                                 }
@@ -1530,7 +1660,7 @@ struct ConversationDetailView: View {
                 Divider().overlay(NousTheme.hairline)
                 ScrollView {
                     VStack(alignment: .leading, spacing: 7) {
-                        ForEach(plan.entries) { entry in
+                        ForEach(Array(plan.entries.enumerated()), id: \.offset) { _, entry in
                             HStack(alignment: .top, spacing: 8) {
                                 Image(systemName: entry.status == "completed" ? "checkmark.circle.fill" : (entry.status == "in_progress" ? "arrow.circlepath" : "circle"))
                                     .font(.caption)
@@ -1814,7 +1944,7 @@ struct ConversationDetailView: View {
                         .padding(.horizontal, 7)
                         .padding(.vertical, 2)
                         .background(
-                            isActiveFindMatch ? NousTheme.accent : NousTheme.warn.opacity(0.15),
+                            isActiveFindMatch ? NousTheme.primaryButtonBg : NousTheme.warn.opacity(0.15),
                             in: Capsule()
                         )
                 }
@@ -2564,8 +2694,63 @@ struct ConversationDetailView: View {
         let uploading = isUploadingAttachment
         let caps = nativeCapabilities
         let hasSlashCommands = !(caps?.availableCommands.filter { $0.action != .blocked }.isEmpty ?? true)
+        let supportsPlanToggle = caps?.supportsPlanToggle == true
+        let inlineSuggestions = inlineSlashSuggestions
 
         return VStack(spacing: 6) {
+            // Compact Offline Mutation Outbox Strip above composer ("离线队列 · N 条待发")
+            if !sessionPendingOfflineMutations.isEmpty {
+                offlineOutboxStrip(count: sessionPendingOfflineMutations.count)
+            }
+
+            // Lightweight Inline `/` Slash Suggestion Bar when typing a slash command
+            if !inlineSuggestions.isEmpty {
+                VStack(spacing: 0) {
+                    ForEach(Array(inlineSuggestions.enumerated()), id: \.element.id) { index, cmd in
+                        let isCompactCmd = cmd.name.lowercased() == "compact" || cmd.semanticTags.contains("compact")
+                        let disabled = isCompactCmd && (isRunning || isCompacting)
+                        Button {
+                            guard !disabled else { return }
+                            composerText = ""
+                            handleNativeSlashCommandSelection(cmd, deferPresentation: false)
+                        } label: {
+                            HStack(spacing: 8) {
+                                Text("/\(cmd.name)")
+                                    .font(.caption.monospaced().weight(.semibold))
+                                    .foregroundStyle(disabled ? NousTheme.inkTertiary : NousTheme.accent)
+                                if !cmd.description.isEmpty {
+                                    Text(cmd.description)
+                                        .font(.caption2)
+                                        .foregroundStyle(NousTheme.inkSecondary)
+                                        .lineLimit(1)
+                                }
+                                Spacer(minLength: 4)
+                                if let hint = cmd.inputHint, !hint.isEmpty {
+                                    Text(hint)
+                                        .font(.caption2.monospaced())
+                                        .foregroundStyle(NousTheme.inkTertiary)
+                                        .lineLimit(1)
+                                }
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 8)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(disabled)
+                        .accessibilityIdentifier("conversation-inline-slash-\(cmd.name)")
+                        if index + 1 < inlineSuggestions.count {
+                            Divider().overlay(NousTheme.hairline).padding(.leading, 12)
+                        }
+                    }
+                }
+                .calmCard(cornerRadius: 12, fill: NousTheme.surfaceElevated, border: NousTheme.hairline)
+                .padding(.horizontal, 12)
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+                .accessibilityElement(children: .contain)
+                .accessibilityIdentifier("conversation-inline-slash-suggestions")
+            }
+
             // Slim Compaction / Plan Mode / Active Goal Status Banner above composer
             if isCompacting {
                 HStack(spacing: 8) {
@@ -2744,7 +2929,7 @@ struct ConversationDetailView: View {
                                 activeNativeCommand != nil ? NousTheme.accentSoft : NousTheme.surfaceSubtle,
                                 in: Circle()
                             )
-                            .frame(width: 36, height: 40)
+                            .frame(width: 34, height: 40)
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(CalmPressButtonStyle())
@@ -2767,6 +2952,43 @@ struct ConversationDetailView: View {
                 .buttonStyle(CalmPressButtonStyle())
                 .accessibilityLabel(L10n.t("Prompt templates", "提示词模板"))
                 .accessibilityIdentifier("conversation-templates-button")
+
+                if supportsPlanToggle {
+                    Button {
+                        togglePlanMode()
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "ruler")
+                                .font(.system(size: 11, weight: .semibold))
+                            Text(L10n.t("Plan", "Plan"))
+                                .font(.caption.weight(.semibold))
+                        }
+                        .foregroundStyle(isPlanMode ? NousTheme.accent : NousTheme.inkSecondary)
+                        .padding(.horizontal, 9)
+                        .frame(height: 30)
+                        .background(
+                            isPlanMode ? NousTheme.accentSoft : NousTheme.surfaceSubtle,
+                            in: Capsule()
+                        )
+                        .overlay(
+                            Capsule().strokeBorder(
+                                isPlanMode ? NousTheme.accent.opacity(0.55) : Color.clear,
+                                lineWidth: 1
+                            )
+                        )
+                        .frame(height: 40)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(CalmPressButtonStyle())
+                    .disabled(isSwitchingMode)
+                    .fixedSize()
+                    .accessibilityLabel(
+                        isPlanMode
+                            ? L10n.t("Exit Plan mode", "退出 Plan 模式")
+                            : L10n.t("Enable Plan mode", "开启 Plan 模式")
+                    )
+                    .accessibilityIdentifier("conversation-composer-plan-toggle")
+                }
 
                 TextField(
                     activeNativeCommand.map { cmd in
@@ -2811,6 +3033,7 @@ struct ConversationDetailView: View {
                     .buttonStyle(CalmPressButtonStyle())
                     .accessibilityLabel(L10n.t("Cancel Turn", "中止当前任务"))
                     .accessibilityIdentifier("conversation-cancel-button")
+                    .keyboardShortcut(".", modifiers: .command)
                 }
 
                 // Single morphing trailing 36x36pt (44x44pt hit area) slot:
@@ -2860,7 +3083,19 @@ struct ConversationDetailView: View {
                                     handleVoiceDragEnded()
                                 }
                         )
-                        .accessibilityLabel(L10n.t("Hold to speak", "按住说话"))
+                        .accessibilityLabel(
+                            isHoldingVoice
+                                ? L10n.t("Stop speaking", "结束语音输入")
+                                : L10n.t("Hold to speak", "按住说话")
+                        )
+                        .accessibilityHint(L10n.t(
+                            "Hold to speak, or activate with VoiceOver to toggle dictation",
+                            "按住说话，旁白用户可直接双击开始或结束语音输入"
+                        ))
+                        .accessibilityAddTraits(.isButton)
+                        .accessibilityAction {
+                            toggleVoiceHoldForAccessibility()
+                        }
                         .accessibilityIdentifier("conversation-voice-hold-button")
                 }
             }
@@ -2876,6 +3111,139 @@ struct ConversationDetailView: View {
             .fill(NousTheme.surfaceSubtle)
             .frame(width: 56, height: 56)
             .overlay(Image(systemName: "photo").foregroundStyle(NousTheme.inkSecondary))
+    }
+
+    // MARK: - Offline Outbox Status Strip & Optimistic Queued Bubbles
+
+    private func offlineOutboxStrip(count: Int) -> some View {
+        let isOnline = store.connectionStatus.badge != .offline && store.connectionStatus.badge != .connecting
+        let flushing = store.isFlushingOfflineOutbox
+        return HStack(spacing: 8) {
+            if flushing {
+                ProgressView()
+                    .controlSize(.mini)
+                    .tint(NousTheme.warn)
+            } else {
+                Image(systemName: "clock.arrow.circlepath")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(NousTheme.warn)
+            }
+            Text(
+                flushing
+                    ? L10n.t("Syncing offline queue…", "正在发送离线队列…")
+                    : L10n.t(
+                        "Offline Queue · \(count) pending",
+                        "离线队列 · \(count) 条待发"
+                    )
+            )
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(NousTheme.inkPrimary)
+            .lineLimit(1)
+
+            Spacer(minLength: 4)
+
+            Button {
+                Haptics.light()
+                Task { await store.retryOfflineOutboxNow() }
+            } label: {
+                Text(
+                    isOnline
+                        ? L10n.t("Retry Now", "立即重试")
+                        : L10n.t("Reconnect", "尝试重连")
+                )
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(NousTheme.inkPrimary)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 4)
+                .background(NousTheme.surfaceElevated, in: Capsule())
+                .overlay(Capsule().strokeBorder(NousTheme.hairline, lineWidth: 1))
+            }
+            .buttonStyle(CalmPressButtonStyle())
+            .disabled(flushing)
+            .accessibilityIdentifier("conversation-offline-outbox-retry-button")
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 7)
+        .background(NousTheme.warn.opacity(0.12))
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("conversation-offline-outbox-strip")
+    }
+
+    private func offlinePendingMutationBubble(_ mutation: OfflineQueuedMutation) -> some View {
+        let isOnline = store.connectionStatus.badge != .offline && store.connectionStatus.badge != .connecting
+        let labelText: String = {
+            switch mutation.kind {
+            case .sendTurn(_, let text):
+                return text
+            case .answerDecision(_, _, let optionIds, let customText):
+                let detail = (customText?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+                    ? customText!
+                    : optionIds.joined(separator: ", ")
+                return L10n.t("Decision reply: \(detail)", "决策回复：\(detail)")
+            case .resolveSoftApproval(_, _, let decision):
+                let decLabel = decision == .reject
+                    ? L10n.t("Denied", "拒绝")
+                    : L10n.t("Allowed Once", "单次允许")
+                return L10n.t("Approval action: \(decLabel)", "审批操作：\(decLabel)")
+            }
+        }()
+
+        return HStack(alignment: .bottom, spacing: 8) {
+            Spacer(minLength: 48)
+            VStack(alignment: .trailing, spacing: 6) {
+                Text(labelText)
+                    .font(.subheadline)
+                    .foregroundStyle(NousTheme.inkPrimary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.horizontal, 13)
+                    .padding(.vertical, 9)
+                    .background(NousTheme.surfaceElevated, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 16, style: .continuous)
+                            .strokeBorder(NousTheme.warn.opacity(0.45), style: StrokeStyle(lineWidth: 1, dash: [4, 3]))
+                    )
+
+                HStack(spacing: 8) {
+                    Label {
+                        Text(
+                            mutation.lastError != nil
+                                ? L10n.t("Retry queued", "待重试")
+                                : L10n.t("Queued offline", "离线待发")
+                        )
+                    } icon: {
+                        Image(systemName: "clock")
+                    }
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(NousTheme.inkSecondary)
+
+                    if isOnline && !store.isFlushingOfflineOutbox {
+                        Button {
+                            Haptics.light()
+                            Task { await store.retryOfflineOutboxNow() }
+                        } label: {
+                            Text(L10n.t("Retry Now", "立即重试"))
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(NousTheme.accent)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("offline-pending-retry-\(mutation.id.uuidString)")
+                    }
+
+                    Button(role: .destructive) {
+                        Haptics.light()
+                        Task { await store.cancelOfflineMutation(id: mutation.id) }
+                    } label: {
+                        Text(L10n.t("Cancel", "取消"))
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(NousTheme.danger)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("offline-pending-cancel-\(mutation.id.uuidString)")
+                }
+            }
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("offline-pending-bubble-\(mutation.id.uuidString)")
     }
 
     // MARK: - Composer Submission, Native Slash Commands & Voice Lifecycle Helpers
@@ -2903,7 +3271,41 @@ struct ConversationDetailView: View {
         }
     }
 
-    private func handleNativeSlashCommandSelection(_ cmd: ProviderSlashCommand) {
+    private var inlineSlashSuggestions: [ProviderSlashCommand] {
+        guard activeNativeCommand == nil,
+              composerText.hasPrefix("/"),
+              !composerText.contains(" "),
+              !composerText.contains("\n"),
+              let caps = nativeCapabilities else {
+            return []
+        }
+        let query = String(composerText.dropFirst())
+        let res = caps.filteredCommands(query: query)
+        return Array((res.primary + res.skills).prefix(6))
+    }
+
+    private func executePendingSlashSheetAction() {
+        guard let action = pendingSlashSheetAction else { return }
+        pendingSlashSheetAction = nil
+        presentSlashAction(action)
+    }
+
+    private func presentSlashAction(_ action: PendingSlashSheetAction) {
+        switch action {
+        case .modelSwitcher:
+            showModelSwitcher = true
+        case .newSession:
+            showNewSessionSheet = true
+        case .renameSession:
+            renameSessionDraft = session?.title ?? ""
+            showRenameSessionAlert = true
+        }
+    }
+
+    private func handleNativeSlashCommandSelection(
+        _ cmd: ProviderSlashCommand,
+        deferPresentation: Bool = false
+    ) {
         switch cmd.action {
         case .modeToggle:
             togglePlanMode(preferredTargetModeId: cmd.targetModeId)
@@ -2921,9 +3323,25 @@ struct ConversationDetailView: View {
                 }
             }
         case .nousRemap:
-            let target = (cmd.remapTarget ?? "").lowercased()
-            if target == "/model" || target == "/effort" {
-                showModelSwitcher = true
+            let target = (cmd.remapTarget ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let lowerName = cmd.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let action: PendingSlashSheetAction?
+            if target == "/model" || target == "/effort" || lowerName == "model" || lowerName == "effort" {
+                action = .modelSwitcher
+            } else if target == "/new" || target == "/clear" || lowerName == "new" || lowerName == "clear" {
+                action = .newSession
+            } else if target == "/rename" || lowerName == "rename" {
+                action = .renameSession
+            } else {
+                action = nil
+            }
+            if let action {
+                Haptics.selection()
+                if deferPresentation {
+                    pendingSlashSheetAction = action
+                } else {
+                    presentSlashAction(action)
+                }
             }
         case .promptPrefix:
             Haptics.selection()
@@ -3040,6 +3458,27 @@ struct ConversationDetailView: View {
             isCancellingVoiceDrag = false
             voiceHoldStartedAt = nil
             voiceDispatcher.cancel()
+        }
+    }
+
+    /// VoiceOver-accessible toggle fallback for the Hold-to-Speak mic button.
+    private func toggleVoiceHoldForAccessibility() {
+        if isHoldingVoice || voiceDispatcher.isListening {
+            isCancellingVoiceDrag = false
+            handleVoiceDragEnded()
+            return
+        }
+        voiceErrorToast = nil
+        Haptics.medium()
+        isHoldingVoice = true
+        isCancellingVoiceDrag = false
+        voiceHoldStartedAt = Date()
+        Task {
+            await voiceDispatcher.startListening(
+                bots: store.snapshot.bots,
+                projects: store.snapshot.projects,
+                preferredBot: bot
+            )
         }
     }
 
@@ -4085,6 +4524,7 @@ private struct IOS18ScrollGeometryModifier: ViewModifier {
     let onTriggerLoadMore: () -> Void
 
     @State private var scrollPosition = ScrollPosition()
+    @State private var isUserScrolling = false
     @State private var lastContentHeight: CGFloat = 0
     @State private var lastOffsetY: CGFloat = 0
     @State private var heightBeforePrepend: CGFloat? = nil
@@ -4100,6 +4540,9 @@ private struct IOS18ScrollGeometryModifier: ViewModifier {
     func body(content: Content) -> some View {
         content
             .scrollPosition($scrollPosition)
+            .onScrollPhaseChange { _, newPhase in
+                isUserScrolling = (newPhase == .interacting || newPhase == .decelerating)
+            }
             .onScrollGeometryChange(for: ScrollMetrics.self) { geo in
                 ScrollMetrics(
                     offsetY: geo.contentOffset.y + geo.contentInsets.top,
@@ -4113,13 +4556,16 @@ private struct IOS18ScrollGeometryModifier: ViewModifier {
                     isViewportShort = shortNow
                 }
 
-                // Hysteresis bottom-pin tracking (unpin > 180pt, repin < 40pt)
+                // Hysteresis bottom-pin tracking:
+                // Only unpin on genuine user upward scroll (NEVER on keyboard containerHeight shrink
+                // or >180pt streaming chunk contentHeight growth).
                 let maxY = new.offsetY + new.containerHeight
                 let distanceFromBottom = new.contentHeight - maxY
+                let isUserUpwardScroll = isUserScrolling && (new.offsetY < old.offsetY - 0.5)
                 if new.contentHeight <= new.containerHeight + 1 {
                     if !isPinnedToBottom { isPinnedToBottom = true }
                 } else if isPinnedToBottom {
-                    if distanceFromBottom > 180 {
+                    if isUserUpwardScroll && distanceFromBottom > 80 {
                         isPinnedToBottom = false
                     }
                 } else {

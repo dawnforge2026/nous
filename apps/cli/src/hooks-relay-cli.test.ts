@@ -31,7 +31,14 @@ describe("@nous/cli Wave 3B: `nous hooks` and `nous relay` commands", () => {
     const cli = buildCli();
     const hooksCmd = cli.commands.find((c) => c.name() === "hooks");
     expect(hooksCmd).toBeDefined();
-    expect(hooksCmd?.commands.map((c) => c.name())).toEqual(["list", "runs", "test"]);
+    expect(hooksCmd?.commands.map((c) => c.name())).toEqual([
+      "list",
+      "runs",
+      "test",
+      "add",
+      "update",
+      "delete",
+    ]);
 
     const relayCmd = cli.commands.find((c) => c.name() === "relay");
     expect(relayCmd).toBeDefined();

@@ -5,18 +5,20 @@ private enum RootModalSheet: Identifiable {
     case hubSwitcher
     case settings
     case qrScanner(initialInput: String?)
-    case voice(preferredBot: BotSummary?)
+    case voice(preferredBot: BotSummary?, initialBotQuery: String?)
     case sessionInspector(sessionId: String)
     case filePreview(ref: ClickableFileRef, target: FilePreviewTarget)
+    case raceArena(race: SessionRaceRecord)
 
     var id: String {
         switch self {
         case .hubSwitcher: return "hubSwitcher"
         case .settings: return "settings"
         case .qrScanner(let input): return "qrScanner:\(input ?? "")"
-        case .voice(let bot): return "voice:\(bot?.id ?? "any")"
+        case .voice(let bot, let query): return "voice:\(bot?.id ?? query ?? "any")"
         case .sessionInspector(let sid): return "sessionInspector:\(sid)"
         case .filePreview(let ref, _): return "filePreview:\(ref.formatted)"
+        case .raceArena(let race): return "raceArena:\(race.id)"
         }
     }
 }
@@ -44,14 +46,20 @@ struct RootCockpitView: View {
                     onOpenHubSwitcher: { activeSheet = .hubSwitcher },
                     onOpenSettings: { activeSheet = .settings },
                     onOpenVoice: { bot in
-                        activeSheet = .voice(preferredBot: bot)
+                        activeSheet = .voice(preferredBot: bot, initialBotQuery: nil)
                     }
                 )
+                .hubDrainRibbonInset(store: store) {
+                    presentSheetSafely(.settings)
+                }
             } else {
                 TabView(selection: $store.selectedTab) {
                     NavigationStack {
                         SessionsListView(store: store, startConversationAtTop: startConversationAtTop)
                             .toolbar { topCockpitToolbar }
+                            .hubDrainRibbonInset(store: store) {
+                                presentSheetSafely(.settings)
+                            }
                             .offlineReconnectInset(store: store)
                     }
                     .tabItem {
@@ -63,6 +71,9 @@ struct RootCockpitView: View {
                     NavigationStack {
                         NeedsYouView(store: store)
                             .toolbar { topCockpitToolbar }
+                            .hubDrainRibbonInset(store: store) {
+                                presentSheetSafely(.settings)
+                            }
                             .offlineReconnectInset(store: store)
                     }
                     .tabItem {
@@ -77,10 +88,13 @@ struct RootCockpitView: View {
                             store: store,
                             onOpenSettings: { activeSheet = .settings },
                             onVoiceForBot: { bot in
-                                activeSheet = .voice(preferredBot: bot)
+                                activeSheet = .voice(preferredBot: bot, initialBotQuery: nil)
                             }
                         )
                         .toolbar { topCockpitToolbar }
+                        .hubDrainRibbonInset(store: store) {
+                            presentSheetSafely(.settings)
+                        }
                         .offlineReconnectInset(store: store)
                     }
                     .tabItem {
@@ -120,6 +134,7 @@ struct RootCockpitView: View {
                     .transition(.move(edge: .top).combined(with: .opacity))
                 }
             }
+            .frame(maxWidth: horizontalSizeClass == .regular ? 460 : .infinity)
             .animation(.spring(response: 0.28, dampingFraction: 0.85), value: notificationManager.activeBanner?.id)
             .animation(.spring(response: 0.28, dampingFraction: 0.85), value: store.lastErrorMessage)
             .zIndex(60)
@@ -149,10 +164,11 @@ struct RootCockpitView: View {
                 SettingsSheetView(store: store, notificationManager: notificationManager)
             case .qrScanner(let initialInput):
                 QRScannerSheetView(store: store, initialInput: initialInput)
-            case .voice(let preferredBot):
+            case .voice(let preferredBot, let initialBotQuery):
                 VoiceDispatchOverlay(
                     store: store,
                     preferredBot: preferredBot,
+                    initialBotQuery: initialBotQuery,
                     autoStartListening: !store.isShowcaseMode,
                     onDismiss: { activeSheet = nil }
                 )
@@ -161,6 +177,8 @@ struct RootCockpitView: View {
                 SessionInspectorSheetView(store: store, sessionId: sid)
             case .filePreview(let ref, let target):
                 FilePreviewSheetView(store: store, initialRef: ref, target: target)
+            case .raceArena(let race):
+                RaceArenaSheetView(store: store, initialRace: race)
             }
         }
         .alert(
@@ -187,10 +205,14 @@ struct RootCockpitView: View {
             switch route {
             case "settings":
                 activeSheet = .settings
+            case "raceArena":
+                if let firstRace = store.races.first {
+                    activeSheet = .raceArena(race: firstRace)
+                }
             case "pairing":
                 activeSheet = .qrScanner(initialInput: store.pendingPairingUri)
             case "voice":
-                activeSheet = .voice(preferredBot: nil)
+                activeSheet = .voice(preferredBot: nil, initialBotQuery: nil)
             case "sessionInspector":
                 if let sid = store.selectedSessionId {
                     activeSheet = .sessionInspector(sessionId: sid)
@@ -242,8 +264,16 @@ struct RootCockpitView: View {
     private func consumePendingVoiceRequestIfNeeded() {
         guard let request = store.pendingVoiceSheetRequest else { return }
         store.pendingVoiceSheetRequest = nil
+        guard !store.hubs.isEmpty else {
+            Haptics.warning()
+            store.showError(L10n.t(
+                "Pair a Nous Hub first to use Voice Dispatch.",
+                "请先配对 Nous Hub 后再使用语音派单。"
+            ))
+            return
+        }
         let bot = store.resolveBot(matching: request.botQuery)
-        presentSheetSafely(.voice(preferredBot: bot))
+        presentSheetSafely(.voice(preferredBot: bot, initialBotQuery: request.botQuery))
     }
 
     private func consumePendingPairingUriIfNeeded() {
@@ -271,7 +301,7 @@ struct RootCockpitView: View {
         ToolbarItem(placement: .topBarTrailing) {
             Button {
                 Haptics.light()
-                activeSheet = .voice(preferredBot: nil)
+                activeSheet = .voice(preferredBot: nil, initialBotQuery: nil)
             } label: {
                 Image(systemName: "mic")
                     .font(.body.weight(.semibold))

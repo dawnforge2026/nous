@@ -110,85 +110,115 @@ struct MermaidDiagramCard: View {
     }
 
     private var headerBar: some View {
-        HStack(spacing: 6) {
-            HStack(spacing: 4) {
-                Image(systemName: "point.3.connected.trianglepath.dotted")
-                    .font(.system(size: 10.5, weight: .semibold))
-                Text(badgeTitle)
-                    .font(.caption2.weight(.semibold))
-                    .lineLimit(1)
-            }
-            .foregroundStyle(NousTheme.accent)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 3)
-            .background(NousTheme.accentSoft, in: Capsule())
+        let badgePill = HStack(spacing: 4) {
+            Image(systemName: "point.3.connected.trianglepath.dotted")
+                .font(.system(size: 10.5, weight: .semibold))
+            Text(badgeTitle)
+                .font(.caption2.weight(.semibold))
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+        }
+        .foregroundStyle(NousTheme.accent)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 3)
+        .background(NousTheme.accentSoft, in: Capsule())
 
-            if isStreamingPlaceholder {
-                HStack(spacing: 4) {
-                    ProgressView()
-                        .controlSize(.mini)
-                    Text(L10n.t("Generating…", "图表生成中…"))
-                        .font(.caption2.weight(.medium))
-                }
+        let modeToggle = HStack(spacing: 2) {
+            modeToggleButton(
+                title: L10n.t("Diagram", "图表"),
+                active: !showSource,
+                identifier: "mermaid-tab-diagram",
+                action: { showSource = false }
+            )
+            modeToggleButton(
+                title: L10n.t("Code", "源码"),
+                active: showSource,
+                identifier: "mermaid-tab-source",
+                action: { showSource = true }
+            )
+        }
+        .padding(2)
+        .background(NousTheme.cardBackground.opacity(0.9), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .strokeBorder(NousTheme.hairline, lineWidth: 1)
+        )
+
+        let fullscreenButton = Button {
+            Haptics.light()
+            isLightboxPresented = true
+        } label: {
+            Image(systemName: "arrow.up.left.and.arrow.down.right")
+                .font(.caption2.weight(.semibold))
                 .foregroundStyle(NousTheme.inkSecondary)
+                .frame(minWidth: 28, minHeight: 28)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(L10n.t("Fullscreen diagram", "全屏查看图表"))
+        .accessibilityIdentifier("mermaid-btn-fullscreen")
+
+        let copyButton = Button {
+            Haptics.light()
+            #if canImport(UIKit)
+            UIPasteboard.general.string = normalizedCode
+            #endif
+            copied = true
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { copied = false }
+        } label: {
+            Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(copied ? NousTheme.ok : NousTheme.inkSecondary)
+                .frame(minWidth: 28, minHeight: 28)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(copied ? L10n.t("Copied", "已复制") : L10n.t("Copy Mermaid source", "复制 Mermaid 源码"))
+        .accessibilityIdentifier("mermaid-btn-copy")
+
+        return ViewThatFits(in: .horizontal) {
+            HStack(spacing: 6) {
+                badgePill
+                if isStreamingPlaceholder {
+                    HStack(spacing: 4) {
+                        ProgressView()
+                            .controlSize(.mini)
+                        Text(L10n.t("Generating…", "图表生成中…"))
+                            .font(.caption2.weight(.medium))
+                            .fixedSize(horizontal: true, vertical: false)
+                    }
+                    .foregroundStyle(NousTheme.inkSecondary)
+                }
+                Spacer(minLength: 4)
+                if canShowDiagram {
+                    modeToggle
+                    fullscreenButton
+                }
+                copyButton
             }
 
-            Spacer(minLength: 4)
-
-            if canShowDiagram {
-                HStack(spacing: 2) {
-                    modeToggleButton(
-                        title: L10n.t("Diagram", "图表"),
-                        active: !showSource,
-                        identifier: "mermaid-tab-diagram",
-                        action: { showSource = false }
-                    )
-                    modeToggleButton(
-                        title: L10n.t("Code", "源码"),
-                        active: showSource,
-                        identifier: "mermaid-tab-source",
-                        action: { showSource = true }
-                    )
-                }
-                .padding(2)
-                .background(NousTheme.cardBackground.opacity(0.9), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 7, style: .continuous)
-                        .strokeBorder(NousTheme.hairline, lineWidth: 1)
-                )
-
-                Button {
-                    Haptics.light()
-                    isLightboxPresented = true
-                } label: {
-                    Image(systemName: "arrow.up.left.and.arrow.down.right")
-                        .font(.caption2.weight(.semibold))
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 6) {
+                    badgePill
+                    if isStreamingPlaceholder {
+                        HStack(spacing: 4) {
+                            ProgressView()
+                                .controlSize(.mini)
+                            Text(L10n.t("Generating…", "图表生成中…"))
+                                .font(.caption2.weight(.medium))
+                        }
                         .foregroundStyle(NousTheme.inkSecondary)
-                        .frame(minWidth: 28, minHeight: 28)
-                        .contentShape(Rectangle())
+                    }
+                    Spacer(minLength: 4)
+                    if canShowDiagram {
+                        fullscreenButton
+                    }
+                    copyButton
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel(L10n.t("Fullscreen diagram", "全屏查看图表"))
-                .accessibilityIdentifier("mermaid-btn-fullscreen")
+                if canShowDiagram {
+                    modeToggle
+                }
             }
-
-            Button {
-                Haptics.light()
-                #if canImport(UIKit)
-                UIPasteboard.general.string = normalizedCode
-                #endif
-                copied = true
-                DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { copied = false }
-            } label: {
-                Image(systemName: copied ? "checkmark" : "doc.on.doc")
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(copied ? NousTheme.ok : NousTheme.inkSecondary)
-                    .frame(minWidth: 28, minHeight: 28)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel(copied ? L10n.t("Copied", "已复制") : L10n.t("Copy Mermaid source", "复制 Mermaid 源码"))
-            .accessibilityIdentifier("mermaid-btn-copy")
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
@@ -208,6 +238,7 @@ struct MermaidDiagramCard: View {
             Text(title)
                 .font(.caption2.weight(active ? .semibold : .medium))
                 .foregroundStyle(active ? NousTheme.inkPrimary : NousTheme.inkSecondary)
+                .fixedSize(horizontal: true, vertical: false)
                 .padding(.horizontal, 7)
                 .padding(.vertical, 3)
                 .background(
@@ -439,80 +470,105 @@ struct MermaidDiagramLightboxSheet: View {
         min(5.0, max(1.0, committedScale * liveMagnification))
     }
 
-    private var effectiveOffset: CGSize {
-        CGSize(
-            width: committedOffset.width + liveDrag.width,
-            height: committedOffset.height + liveDrag.height
-        )
+    private func clampedOffset(_ proposed: CGSize, scale: CGFloat, in container: CGSize) -> CGSize {
+        LightboxZoomClamp.clamp(offset: proposed, scale: scale, containerSize: container)
     }
 
-    private var panGesture: some Gesture {
+    private func panGesture(in containerSize: CGSize) -> some Gesture {
         DragGesture()
             .onChanged { value in
                 liveDrag = value.translation
             }
             .onEnded { value in
-                committedOffset = CGSize(
+                let proposed = CGSize(
                     width: committedOffset.width + value.translation.width,
                     height: committedOffset.height + value.translation.height
                 )
+                committedOffset = clampedOffset(proposed, scale: committedScale, in: containerSize)
                 liveDrag = .zero
             }
     }
 
     var body: some View {
         NavigationStack {
-            ZStack {
-                (showSource ? NousTheme.codeBackground : canvasBackground)
-                    .ignoresSafeArea()
+            VStack(spacing: 0) {
+                // Dedicated top mode bar avoids toolbar crowding/clipping on 375pt iPhone SE
+                Picker("", selection: $showSource) {
+                    Text(L10n.t("Diagram", "图表")).tag(false)
+                    Text(L10n.t("Code", "源码")).tag(true)
+                }
+                .pickerStyle(.segmented)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 8)
+                .background(NousTheme.surface)
+                .overlay(alignment: .bottom) { Divider().overlay(NousTheme.hairline) }
 
-                if showSource {
-                    ScrollView([.vertical, .horizontal], showsIndicators: true) {
-                        Text(CodeHighlightCache.highlighted(code: code, language: "mermaid"))
-                            .textSelection(.enabled)
-                            .fixedSize(horizontal: true, vertical: true)
-                            .padding(16)
-                    }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                } else if let image = displayImage {
-                    Image(uiImage: image)
-                        .resizable()
-                        .interpolation(.high)
-                        .scaledToFit()
-                        .padding(16)
-                        .scaleEffect(effectiveScale)
-                        .offset(effectiveScale > 1.01 ? effectiveOffset : .zero)
-                        .gesture(
-                            MagnifyGesture()
-                                .onChanged { value in
-                                    liveMagnification = value.magnification
-                                }
-                                .onEnded { value in
-                                    committedScale = min(5.0, max(1.0, committedScale * value.magnification))
-                                    liveMagnification = 1.0
-                                    if committedScale <= 1.02 {
-                                        withAnimation(.spring(response: 0.25)) {
+                GeometryReader { proxy in
+                    ZStack {
+                        (showSource ? NousTheme.codeBackground : canvasBackground)
+                            .ignoresSafeArea()
+
+                        if showSource {
+                            ScrollView([.vertical, .horizontal], showsIndicators: true) {
+                                Text(CodeHighlightCache.highlighted(code: code, language: "mermaid"))
+                                    .textSelection(.enabled)
+                                    .fixedSize(horizontal: true, vertical: true)
+                                    .padding(16)
+                            }
+                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                        } else if let image = displayImage {
+                            let proposed = CGSize(
+                                width: committedOffset.width + liveDrag.width,
+                                height: committedOffset.height + liveDrag.height
+                            )
+                            let boundedOffset = clampedOffset(proposed, scale: effectiveScale, in: proxy.size)
+
+                            Image(uiImage: image)
+                                .resizable()
+                                .interpolation(.high)
+                                .scaledToFit()
+                                .padding(16)
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                .scaleEffect(effectiveScale)
+                                .offset(effectiveScale > 1.01 ? boundedOffset : .zero)
+                                .gesture(
+                                    MagnifyGesture()
+                                        .onChanged { value in
+                                            liveMagnification = value.magnification
+                                        }
+                                        .onEnded { value in
+                                            committedScale = min(5.0, max(1.0, committedScale * value.magnification))
+                                            liveMagnification = 1.0
+                                            if committedScale <= 1.02 {
+                                                withAnimation(.spring(response: 0.25)) {
+                                                    committedScale = 1.0
+                                                    committedOffset = .zero
+                                                }
+                                            } else {
+                                                withAnimation(.easeOut(duration: 0.16)) {
+                                                    committedOffset = clampedOffset(committedOffset, scale: committedScale, in: proxy.size)
+                                                }
+                                            }
+                                        }
+                                )
+                                // Only attach pan gesture when zoomed in (> 1.01x) so native swipe-down-to-dismiss works at 1x
+                                .gesture(panGesture(in: proxy.size), including: committedScale > 1.01 ? .all : .none)
+                                .onTapGesture(count: 2) {
+                                    Haptics.light()
+                                    withAnimation(.spring(response: 0.28, dampingFraction: 0.8)) {
+                                        if committedScale > 1.2 {
                                             committedScale = 1.0
                                             committedOffset = .zero
+                                        } else {
+                                            committedScale = 2.5
+                                            committedOffset = clampedOffset(committedOffset, scale: 2.5, in: proxy.size)
                                         }
                                     }
                                 }
-                        )
-                        // Only attach pan gesture when zoomed in (> 1.01x) so native swipe-down-to-dismiss works at 1x
-                        .gesture(panGesture, including: committedScale > 1.01 ? .all : .none)
-                        .onTapGesture(count: 2) {
-                            Haptics.light()
-                            withAnimation(.spring(response: 0.28, dampingFraction: 0.8)) {
-                                if committedScale > 1.2 {
-                                    committedScale = 1.0
-                                    committedOffset = .zero
-                                } else {
-                                    committedScale = 2.5
-                                }
-                            }
+                        } else {
+                            ProgressView()
                         }
-                } else {
-                    ProgressView()
+                    }
                 }
             }
             .navigationTitle(L10n.t(kind.englishBadgeTitle, kind.chineseBadgeTitle))
@@ -540,15 +596,6 @@ struct MermaidDiagramLightboxSheet: View {
                         Image(systemName: copied ? "checkmark" : "doc.on.doc")
                     }
                     .accessibilityLabel(L10n.t("Copy Mermaid source", "复制 Mermaid 源码"))
-                }
-
-                ToolbarItem(placement: .principal) {
-                    Picker("", selection: $showSource) {
-                        Text(L10n.t("Diagram", "图表")).tag(false)
-                        Text(L10n.t("Code", "源码")).tag(true)
-                    }
-                    .pickerStyle(.segmented)
-                    .frame(width: 140)
                 }
 
                 ToolbarItem(placement: .topBarTrailing) {

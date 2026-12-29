@@ -192,6 +192,7 @@ export const SessionUpdateInputSchema = z.object({
   baseRef: z.string().trim().min(1).max(200).nullable().optional(),
   canRun: z.boolean().optional(),
   closed: z.boolean().optional(),
+  tags: z.array(z.string().max(64)).max(64).optional(),
 });
 export type SessionUpdateInput = z.infer<typeof SessionUpdateInputSchema>;
 
@@ -802,6 +803,7 @@ export const SessionRecordSchema = z.object({
   extraConfigOptions: z.record(z.string(), z.string()).optional(),
   archived: z.boolean(),
   pinned: z.boolean(),
+  tags: z.array(z.string()).default([]),
   sidechatCanRun: z.boolean().optional(),
   sidechatClosed: z.boolean().optional(),
   firstUserPreview: z.string().nullable(),
@@ -811,6 +813,7 @@ export const SessionRecordSchema = z.object({
   updatedAt: z.number().int().positive(),
 });
 export const SessionSummarySchema = SessionRecordSchema;
+export const SessionSchema = SessionRecordSchema;
 export type SessionSummaryDto = z.infer<typeof SessionSummarySchema>;
 
 export const RollbackSkipReasonSchema = z.enum([

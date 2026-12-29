@@ -22,6 +22,8 @@ enum ShowcaseRoute: String {
     case settings
     case pairing
     case voice
+    case raceArena
+    case hubMaintenance
 }
 
 struct DebugLaunchConfig {
@@ -31,7 +33,7 @@ struct DebugLaunchConfig {
 
     var modalRoute: String? {
         switch route {
-        case .settings, .pairing, .voice, .sessionInspector, .filePreview, .filePreviewCode: return route.rawValue
+        case .settings, .pairing, .voice, .sessionInspector, .filePreview, .filePreviewCode, .raceArena: return route.rawValue
         default: return nil
         }
     }
@@ -940,7 +942,7 @@ enum DemoShowcaseFixtures {
         switch route {
         case .needsYou, .needsYouDecision, .settings, .pairing, .voice, .onboarding, .offline:
             targetTab = .needsYou
-        case .sessions:
+        case .sessions, .raceArena, .hubMaintenance:
             targetTab = .sessions
         case .conversation, .conversationTop, .conversationError, .mermaidShowcase, .visualsShowcase, .sessionInspector, .filePreview, .filePreviewCode:
             targetTab = .sessions
@@ -1560,6 +1562,158 @@ enum DemoShowcaseFixtures {
             selectedTab: targetTab,
             selectedSessionId: targetSessionId,
             selectedWorkstreamId: targetWorkstreamId
+        )
+
+        // Hydrate deterministic Multi-Lane Races, Active L2 Approval Grants & Hub Drain fixtures
+        let showcaseRaces: [SessionRaceRecord] = (route == .raceArena || route == .hubMaintenance)
+            ? [
+                SessionRaceRecord(
+                    id: "race_showcase_blind_01",
+                    title: "Optimize Relay FIFO Frame Scheduler",
+                    initialPrompt: "Compare two independent fixes for concurrent outbound E2EE sequence ordering and benchmark latency.",
+                    sourceSessionId: showcaseSessionId,
+                    parentSessionId: showcaseSessionId,
+                    workstreamId: "ws_ios_v2",
+                    projectId: "proj_nous",
+                    isolationMode: .newWorktree,
+                    blindMode: true,
+                    blindRevealedAt: nil,
+                    status: .running,
+                    createdAt: nowMs - 240_000,
+                    updatedAt: nowMs - 8_000,
+                    lanes: [
+                        SessionRaceLaneRecord(
+                            raceId: "race_showcase_blind_01",
+                            laneId: "lane_a",
+                            laneIndex: 0,
+                            label: "Architect · gpt-5.4",
+                            blindAlias: "Lane A",
+                            botId: "bot_architect",
+                            botName: "Architect",
+                            nodeId: "node_mac_studio",
+                            sessionId: showcaseSessionId,
+                            provider: "codex-acp",
+                            model: "gpt-5.4",
+                            effort: "high",
+                            branchName: "race/fifo-lane-a",
+                            status: .active,
+                            createdAt: nowMs - 240_000,
+                            sessionStatus: "idle",
+                            derivedState: "idle",
+                            turnCount: 2,
+                            stepCount: 9,
+                            elapsedMs: 42_600,
+                            totalInputTokens: 38_400,
+                            totalOutputTokens: 6_200,
+                            weightedCostUnits: 14,
+                            filesChanged: 3,
+                            additions: 118,
+                            deletions: 24,
+                            finalResponsePreview: "Serialized outbound frames through an actor-backed AsyncStream FIFO queue; 64 concurrent burst frames verified in strict monotonic order with 0.4ms overhead."
+                        ),
+                        SessionRaceLaneRecord(
+                            raceId: "race_showcase_blind_01",
+                            laneId: "lane_b",
+                            laneIndex: 1,
+                            label: "Verifier · claude-sonnet-4-5",
+                            blindAlias: "Lane B",
+                            botId: "bot_qa",
+                            botName: "Verifier",
+                            nodeId: "node_linux_ci",
+                            sessionId: "sess_qa_matrix",
+                            provider: "claude-acp",
+                            model: "claude-sonnet-4-5",
+                            effort: "medium",
+                            branchName: "race/fifo-lane-b",
+                            status: .active,
+                            createdAt: nowMs - 240_000,
+                            sessionStatus: "running",
+                            derivedState: "running",
+                            turnCount: 1,
+                            stepCount: 6,
+                            elapsedMs: 31_200,
+                            totalInputTokens: 29_100,
+                            totalOutputTokens: 4_850,
+                            weightedCostUnits: 9,
+                            filesChanged: 2,
+                            additions: 84,
+                            deletions: 19,
+                            latestStepPreview: "Running stress benchmark across 128 interleaved E2EE frames and checking disconnect drain semantics…"
+                        ),
+                    ]
+                ),
+            ]
+            : []
+
+        let showcaseGrants: [ApprovalGrantRecord] = [
+            ApprovalGrantRecord(
+                id: "grant_showcase_lane_01",
+                scopeKind: .lane,
+                scopeId: showcaseSessionId,
+                botId: "bot_architect",
+                matchedRule: "git_push_feature",
+                targetScope: "feat/ios-*",
+                grantedBy: "owner",
+                createdAt: nowMs - 600_000,
+                expiresAt: nowMs + 2_400_000,
+                usageCount: 3
+            ),
+            ApprovalGrantRecord(
+                id: "grant_showcase_tree_02",
+                scopeKind: .tree,
+                scopeId: showcaseSessionId,
+                botId: "bot_architect",
+                matchedRule: "pnpm_test_targeted",
+                targetScope: "apps/ios/**",
+                grantedBy: "owner",
+                createdAt: nowMs - 1_200_000,
+                expiresAt: nowMs + 5_400_000,
+                usageCount: 5
+            ),
+        ]
+
+        let showcaseDrainStatus: HubDrainStatus = (route == .hubMaintenance)
+            ? HubDrainStatus(
+                ok: true,
+                draining: true,
+                drained: false,
+                reason: "Scheduled Hub maintenance",
+                startedAt: nowMs - 90_000,
+                autoUndrainAt: nowMs + 510_000,
+                activeJobs: [
+                    HubDrainActiveJob(
+                        jobId: "job_drain_01",
+                        runId: "run_drain_01",
+                        sessionId: showcaseSessionId,
+                        botId: "bot_architect",
+                        nodeId: "node_mac_studio",
+                        state: "running",
+                        sessionTitle: "Calm Precision iOS Overhaul & E2EE Fixes"
+                    ),
+                ],
+                queuedTurns: 2
+            )
+            : HubDrainStatus(
+                ok: true,
+                draining: false,
+                drained: true,
+                activeJobs: [],
+                queuedTurns: 0
+            )
+
+        let showcaseLifecycleStatus = HubLifecycleStatusResponse(
+            ok: true,
+            profile: "home",
+            currentVersion: "0.9.4",
+            nodes: HubLifecycleNodesSummary(total: 3, online: 2, onlineIds: ["node_mac_studio", "node_linux_ci"]),
+            operations: []
+        )
+
+        store.loadArenaAndGovernanceShowcaseFixtures(
+            races: showcaseRaces,
+            approvalGrants: showcaseGrants,
+            hubDrainStatus: showcaseDrainStatus,
+            hubLifecycleStatus: showcaseLifecycleStatus
         )
     }
 }

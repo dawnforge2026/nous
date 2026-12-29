@@ -9,6 +9,7 @@ struct ConnectionBadgeCapsule: View {
     let hubName: String
     let status: ConnectionStatus
     var pendingCount: Int = 0
+    var inNativeToolbar: Bool = true
 
     private var tintColor: Color {
         switch status.badge {
@@ -34,16 +35,25 @@ struct ConnectionBadgeCapsule: View {
                     .foregroundStyle(NousTheme.inkSecondary)
                     .fixedSize()
             }
+            if pendingCount > 0 {
+                Text("\(pendingCount)")
+                    .font(.caption2.monospacedDigit().weight(.bold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1)
+                    .background(NousTheme.warnButtonBg, in: Capsule())
+                    .fixedSize()
+            }
             Image(systemName: "chevron.down")
                 .font(.system(size: 10, weight: .semibold))
                 .foregroundStyle(NousTheme.inkTertiary)
         }
-        .frame(maxWidth: 185)
+        .frame(maxWidth: 215)
     }
 
     @ViewBuilder
     var body: some View {
-        if #available(iOS 26.0, *) {
+        if inNativeToolbar, #available(iOS 26.0, *) {
             // Native Liquid Glass toolbar provides the pill chrome — omit inner material + stroke
             // so iOS 26 never renders a pill-inside-pill artifact.
             labelContent
@@ -66,11 +76,16 @@ struct PulsingStatusDot: View {
     let color: Color
     var isPulsing: Bool = false
     var size: CGFloat = 7
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var pulse = false
+
+    private var shouldAnimatePulse: Bool {
+        isPulsing && !reduceMotion
+    }
 
     var body: some View {
         ZStack {
-            if isPulsing {
+            if shouldAnimatePulse {
                 Circle()
                     .fill(color.opacity(0.32))
                     .frame(width: size * 1.9, height: size * 1.9)
@@ -90,7 +105,16 @@ struct PulsingStatusDot: View {
                 return
             }
             #endif
-            if isPulsing { pulse = true }
+            if shouldAnimatePulse { pulse = true }
+        }
+        .onChange(of: shouldAnimatePulse) { _, active in
+            #if DEBUG
+            if ProcessInfo.processInfo.arguments.contains("-nous-disable-animations") {
+                pulse = false
+                return
+            }
+            #endif
+            pulse = active
         }
     }
 }

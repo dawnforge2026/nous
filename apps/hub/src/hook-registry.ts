@@ -4,6 +4,7 @@ import { isIP } from "node:net";
 import { GuardrailError, type CoreOrchestrator } from "@nous/core-engine";
 import { redactUnknownPayload } from "@nous/knowledge";
 import {
+  DEFAULT_RECIPE_HOOK_COOLDOWN_MS,
   GuardHookDecisionSchema,
   HookDryRunRequestSchema,
   HubHookDefinitionSchema,
@@ -17,6 +18,7 @@ import {
   type HookDryRunResponse,
   type HookEventName,
   type HookRunOutcome,
+  type HookRunRecipeConfig,
   type HubHookDefinition,
   type HubHookDefinitionInput,
   type HubHookRunRecord,
@@ -24,6 +26,7 @@ import {
   type HubHookUpdateInput,
   type NetworkBoundary,
   type PermissionLevel,
+  type WorkflowRun,
 } from "@nous/protocol";
 import { assertSafeOutboundUrl, isAlwaysBlockedSsrfIp } from "./utils/outbound-url.js";
 
@@ -220,10 +223,17 @@ async function runWithTimeout<T>(
   }
 }
 
+export type HookRecipeTriggerFn = (params: {
+  hookId: string;
+  recipeConfig: HookRunRecipeConfig;
+  ctx: ObserverHookHandlerContext;
+}) => Promise<WorkflowRun>;
+
 export interface HubHookRegistryOptions {
   webhookFetch?: typeof fetch;
   networkBoundary?: NetworkBoundary;
   webhookDnsLookup?: (hostname: string) => Promise<Array<{ address: string; family?: number }>>;
+  onTriggerRecipe?: HookRecipeTriggerFn;
 }
 
 function describeMatchedPattern(def: HubHookDefinition): string {
@@ -268,6 +278,7 @@ export class HubHookRegistry {
     hostname: string,
   ) => Promise<Array<{ address: string; family?: number }>>;
   private readonly hasCustomWebhookFetch: boolean;
+  private recipeTriggerHandler?: HookRecipeTriggerFn;
   private disposed = false;
 
   constructor(
@@ -277,6 +288,7 @@ export class HubHookRegistry {
     this.hasCustomWebhookFetch = Boolean(opts?.webhookFetch);
     this.webhookFetch = opts?.webhookFetch ?? globalThis.fetch.bind(globalThis);
     this.networkBoundary = opts?.networkBoundary ?? "local_only";
+    this.recipeTriggerHandler = opts?.onTriggerRecipe;
     this.webhookDnsLookup =
       opts?.webhookDnsLookup ??
       (this.hasCustomWebhookFetch
@@ -286,6 +298,10 @@ export class HubHookRegistry {
             return res.map((r) => ({ address: r.address, family: r.family }));
           });
     this.hydratePersistedHooks();
+  }
+
+  public setRecipeTriggerHandler(handler: HookRecipeTriggerFn): void {
+    this.recipeTriggerHandler = handler;
   }
 
   private hydratePersistedHooks(): void {
@@ -440,6 +456,7 @@ export class HubHookRegistry {
     assignNullable("reason");
     assignNullable("webhookUrl");
     assignNullable("webhookHeaders");
+    assignNullable("recipeConfig");
     assignNullable("toolPattern");
     assignNullable("botId");
     assignNullable("inputPattern");
@@ -808,6 +825,7 @@ export class HubHookRegistry {
   ): Promise<void> {
     const { def } = entry;
     const startedAt = Date.now();
+    let customReason: string | undefined;
     try {
       await runWithTimeout(def.id, def.timeoutMs, async (signal) => {
         if (def.handlerType === "declarative") {
@@ -815,6 +833,43 @@ export class HubHookRegistry {
         }
         if (def.handlerType === "local" && entry.localObserver) {
           await entry.localObserver(ctx);
+          return;
+        }
+        if (def.handlerType === "run_recipe" && def.recipeConfig) {
+          const payloadWorkstreamId =
+            typeof ctx.payload?.workstreamId === "string" ? ctx.payload.workstreamId : undefined;
+          const payloadOrigin =
+            typeof ctx.payload?.origin === "string" ? ctx.payload.origin : undefined;
+
+          // Strict maxDepth: 1 infinite-loop breaker: events from `origin === "hook_recipe"`
+          // sessions or workstreams MUST NEVER recursively trigger `run_recipe` hooks.
+          if (
+            payloadOrigin === "hook_recipe" ||
+            this.orchestrator.isHookRecipeOrigin({
+              sessionId: ctx.sessionId,
+              workstreamId: payloadWorkstreamId,
+            })
+          ) {
+            customReason = `Blocked by maxDepth=1 loop breaker (origin=hook_recipe)`;
+            return;
+          }
+
+          const cooldownMs = def.recipeConfig.cooldownMs ?? DEFAULT_RECIPE_HOOK_COOLDOWN_MS;
+          const cooldown = this.orchestrator.tryAcquireWorkflowHookCooldown(def.id, cooldownMs);
+          if (!cooldown.allowed) {
+            customReason = `Skipped by cooldownMs (${cooldown.remainingMs}ms remaining)`;
+            return;
+          }
+
+          if (!this.recipeTriggerHandler) {
+            throw new Error("Recipe trigger handler is not configured on HubHookRegistry");
+          }
+          const run = await this.recipeTriggerHandler({
+            hookId: def.id,
+            recipeConfig: def.recipeConfig,
+            ctx,
+          });
+          customReason = `Triggered recipe "${def.recipeConfig.recipeSlug}" (run ${run.id})`;
           return;
         }
         if (def.handlerType === "webhook" && def.webhookUrl) {
@@ -853,7 +908,7 @@ export class HubHookRegistry {
         botId: ctx.botId,
         toolName: ctx.toolName,
         outcome: "observed",
-        reason: def.reason,
+        reason: customReason ?? def.reason,
         durationMs: Math.max(0, Date.now() - startedAt),
       });
     } catch (err) {
@@ -958,7 +1013,9 @@ export class HubHookRegistry {
         reason =
           def.handlerType === "webhook"
             ? "Webhook observer matched (network call skipped in dry-run mode)"
-            : (def.reason ?? `Matched observer hook "${def.id}"`);
+            : def.handlerType === "run_recipe"
+              ? `Recipe observer matched (recipe "${def.recipeConfig?.recipeSlug ?? "unknown"}" skipped in dry-run mode)`
+              : (def.reason ?? `Matched observer hook "${def.id}"`);
       }
 
       const durationMs = Math.max(0, Math.round((performance.now() - startedAt) * 100) / 100);

@@ -35,6 +35,8 @@ struct FleetView: View {
     @State private var cronFeedbackTask: Task<Void, Never>? = nil
     @State private var showObservatorySheet = false
     @State private var showMemoryCardsSheet = false
+    @State private var quotaGlance = FleetQuotaGlanceSnapshot()
+    @State private var isRefreshingQuota = false
 
     private var activeWorkstreams: [WorkstreamSummary] {
         store.snapshot.workstreams.filter { $0.status != "archived" }
@@ -90,6 +92,15 @@ struct FleetView: View {
                 Text(L10n.t("Bots (\(store.snapshot.bots.count))", "智能体 (\(store.snapshot.bots.count))"))
                     .font(.caption.weight(.semibold))
             }
+
+            // 1b. Provider Plan Quota, Cost Budgets & Outdated CLI Glance
+            FleetQuotaSectionView(
+                glance: quotaGlance,
+                isRefreshingQuota: isRefreshingQuota,
+                onRefreshQuota: {
+                    await refreshProviderQuotaNow()
+                }
+            )
 
             // 2. Workstreams Section (with Archived filter toggle)
             if !store.snapshot.workstreams.isEmpty {
@@ -318,8 +329,12 @@ struct FleetView: View {
             }
         }
         .animation(.easeInOut(duration: 0.2), value: cronFeedbackMessage)
+        .task(id: store.activeHubId ?? "showcase") {
+            quotaGlance = await store.fetchFleetQuotaGlance(refreshCli: false)
+        }
         .refreshable {
             await store.refreshActiveHub()
+            quotaGlance = await store.fetchFleetQuotaGlance(refreshCli: true)
         }
         .modifier(ConditionalWorkstreamNavigationDestination(
             enabled: useInlineWorkstreamNavigation,
@@ -613,7 +628,60 @@ struct FleetView: View {
             : NousTheme.inkTertiary
         let isRunningThisJob = runningCronJobId == job.id
 
-        return VStack(alignment: .leading, spacing: 8) {
+        let scheduleLabel: String = {
+            if job.scheduleMode == "once", let runAt = job.runAt {
+                return L10n.t("One-shot · ", "单次唤醒 · ")
+                    + Date(timeIntervalSince1970: TimeInterval(runAt) / 1000).formatted(date: .abbreviated, time: .shortened)
+            }
+            return "\(job.cronExpr)\(job.timezone.map { " · \($0)" } ?? "")"
+        }()
+
+        let toggleControl = Toggle(
+            isOn: Binding(
+                get: { job.enabled },
+                set: { _ in
+                    Haptics.selection()
+                    Task { await store.toggleCronJobEnabled(job) }
+                }
+            )
+        ) {
+            Text(job.enabled ? L10n.t("Pause schedule", "暂停定时任务") : L10n.t("Resume schedule", "恢复定时任务"))
+        }
+        .labelsHidden()
+        .tint(NousTheme.ok)
+        .accessibilityLabel(job.enabled ? L10n.t("Pause schedule", "暂停定时任务") : L10n.t("Resume schedule", "恢复定时任务"))
+        .accessibilityIdentifier("cron-toggle-\(job.id)")
+
+        let runControl = Button {
+            triggerCronJobNow(job)
+        } label: {
+            HStack(spacing: 4) {
+                if isRunningThisJob {
+                    ProgressView()
+                        .controlSize(.mini)
+                        .tint(NousTheme.accent)
+                } else {
+                    Image(systemName: "play.fill")
+                        .font(.caption2.weight(.semibold))
+                }
+                Text(L10n.t("Run", "执行"))
+                    .font(.caption.weight(.semibold))
+                    .fixedSize(horizontal: true, vertical: false)
+            }
+            .foregroundStyle(NousTheme.accent)
+            .padding(.horizontal, 11)
+            .frame(minWidth: 54, minHeight: 36)
+            .background(NousTheme.accentSoft, in: Capsule())
+            .overlay(Capsule().strokeBorder(NousTheme.accent.opacity(0.24), lineWidth: 0.75))
+            .contentShape(Capsule())
+        }
+        .buttonStyle(CalmPressButtonStyle())
+        .disabled(isRunningThisJob)
+        .accessibilityLabel(L10n.t("Run now", "立即执行"))
+        .accessibilityIdentifier("cron-run-\(job.id)")
+
+        return ViewThatFits(in: .horizontal) {
+            // Single-row layout when title + schedule + controls fit without clipping
             HStack(alignment: .center, spacing: 10) {
                 Button {
                     Haptics.light()
@@ -632,6 +700,7 @@ struct FleetView: View {
                                     .font(.subheadline.weight(.medium))
                                     .foregroundStyle(job.enabled ? NousTheme.inkPrimary : NousTheme.inkSecondary)
                                     .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
 
                                 if !job.enabled {
                                     Text(L10n.t("Paused", "已暂停"))
@@ -640,67 +709,70 @@ struct FleetView: View {
                                         .padding(.horizontal, 6)
                                         .padding(.vertical, 1)
                                         .background(NousTheme.warn.opacity(0.13), in: Capsule())
+                                        .fixedSize(horizontal: true, vertical: false)
                                 }
                             }
-                            if job.scheduleMode == "once", let runAt = job.runAt {
-                                Text(L10n.t("One-shot · ", "单次唤醒 · ") + Date(timeIntervalSince1970: TimeInterval(runAt) / 1000).formatted(date: .abbreviated, time: .shortened))
-                                    .font(.caption2)
-                                    .foregroundStyle(NousTheme.inkSecondary)
-                            } else {
-                                Text("\(job.cronExpr)\(job.timezone.map { " · \($0)" } ?? "")")
-                                    .font(.caption2.monospaced())
-                                    .foregroundStyle(NousTheme.inkSecondary)
-                                    .lineLimit(1)
-                            }
+                            Text(scheduleLabel)
+                                .font(job.scheduleMode == "once" ? .caption2 : .caption2.monospaced())
+                                .foregroundStyle(NousTheme.inkSecondary)
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
                         }
-                        Spacer(minLength: 4)
+                        Spacer(minLength: 8)
                     }
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
 
-                Toggle(
-                    isOn: Binding(
-                        get: { job.enabled },
-                        set: { _ in
-                            Haptics.selection()
-                            Task { await store.toggleCronJobEnabled(job) }
-                        }
-                    )
-                ) {
-                    Text(job.enabled ? L10n.t("Pause schedule", "暂停定时任务") : L10n.t("Resume schedule", "恢复定时任务"))
-                }
-                .labelsHidden()
-                .tint(NousTheme.ok)
-                .accessibilityLabel(job.enabled ? L10n.t("Pause schedule", "暂停定时任务") : L10n.t("Resume schedule", "恢复定时任务"))
-                .accessibilityIdentifier("cron-toggle-\(job.id)")
+                toggleControl
+                runControl
+            }
 
+            // Adaptive 2-row fallback for 375pt iPhone SE, long names, or large Dynamic Type
+            VStack(alignment: .leading, spacing: 8) {
                 Button {
-                    triggerCronJobNow(job)
+                    Haptics.light()
+                    cronSheetMode = .edit(job)
                 } label: {
-                    HStack(spacing: 4) {
-                        if isRunningThisJob {
-                            ProgressView()
-                                .controlSize(.mini)
-                                .tint(NousTheme.accent)
-                        } else {
-                            Image(systemName: "play.fill")
-                                .font(.caption2.weight(.semibold))
+                    HStack(alignment: .top, spacing: 10) {
+                        Image(systemName: job.scheduleMode == "once" ? "alarm" : "clock.arrow.2.circlepath")
+                            .font(.subheadline)
+                            .foregroundStyle(iconTint)
+                            .frame(width: 28, height: 28)
+                            .background(iconTint.opacity(0.13), in: RoundedRectangle(cornerRadius: 8))
+
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(job.name)
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(job.enabled ? NousTheme.inkPrimary : NousTheme.inkSecondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .multilineTextAlignment(.leading)
+
+                            Text(scheduleLabel)
+                                .font(job.scheduleMode == "once" ? .caption2 : .caption2.monospaced())
+                                .foregroundStyle(NousTheme.inkSecondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .multilineTextAlignment(.leading)
                         }
-                        Text(L10n.t("Run", "执行"))
-                            .font(.caption.weight(.semibold))
+                        Spacer(minLength: 0)
                     }
-                    .foregroundStyle(NousTheme.accent)
-                    .padding(.horizontal, 11)
-                    .frame(minWidth: 54, minHeight: 36)
-                    .background(NousTheme.accentSoft, in: Capsule())
-                    .overlay(Capsule().strokeBorder(NousTheme.accent.opacity(0.24), lineWidth: 0.75))
-                    .contentShape(Capsule())
+                    .contentShape(Rectangle())
                 }
-                .buttonStyle(CalmPressButtonStyle())
-                .disabled(isRunningThisJob)
-                .accessibilityLabel(L10n.t("Run now", "立即执行"))
-                .accessibilityIdentifier("cron-run-\(job.id)")
+                .buttonStyle(.plain)
+
+                HStack(spacing: 10) {
+                    if !job.enabled {
+                        Text(L10n.t("Paused", "已暂停"))
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(NousTheme.warn)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(NousTheme.warn.opacity(0.13), in: Capsule())
+                    }
+                    Spacer(minLength: 0)
+                    toggleControl
+                    runControl
+                }
             }
         }
         .padding(.vertical, 2)
@@ -754,6 +826,20 @@ struct FleetView: View {
         }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("fleet-cron-row-\(job.id)")
+    }
+
+    private func refreshProviderQuotaNow() async {
+        guard !isRefreshingQuota else { return }
+        isRefreshingQuota = true
+        if let updated = await store.refreshFleetProviderQuota() {
+            quotaGlance = FleetQuotaGlanceSnapshot(
+                quota: updated,
+                budgets: quotaGlance.budgets,
+                cliVersions: quotaGlance.cliVersions
+            )
+            Haptics.success()
+        }
+        isRefreshingQuota = false
     }
 
     private func triggerCronJobNow(_ job: CronJobRecord) {

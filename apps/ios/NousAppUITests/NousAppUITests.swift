@@ -633,7 +633,180 @@ final class NousAppUITests: XCTestCase {
         previewDone.tap()
     }
 
-    // MARK: - 11. Observatory & Anomaly Triage Sheet (Range, Scan, Filters, Triage, Jump to Session)
+    // MARK: - 11. iOS Power-User Parity Pack (Diff, Checkpoints, Side Chat & Fleet Quota)
+
+    func testPowerUserParityDiffSideChatAndFleetQuota() {
+        // 1. Conversation -> Side Chat Sheet & Session Inspector -> Changes / Diff & Checkpoints
+        let app = launchShowcase(route: "conversation")
+
+        let sideChatButton = app.buttons["conversation-sidechat-button"]
+        XCTAssertTrue(ensureExists(sideChatButton, timeout: 8), "Side Chat toolbar button should appear")
+        sideChatButton.tap()
+
+        let sideChatSheet = app.descendants(matching: .any)["sidechat-sheet"]
+        XCTAssertTrue(ensureExists(sideChatSheet, timeout: 5), "SideChatSheetView should present")
+        XCTAssertTrue(ensureExists(app.buttons["sidechat-new-tab"], timeout: 3), "New Side Chat tab should appear")
+
+        let insertBtn = app.buttons["sidechat-insert-main-button"].firstMatch
+        if ensureExists(insertBtn, timeout: 4) {
+            insertBtn.tap()
+        } else {
+            app.buttons["sidechat-done-button"].tap()
+        }
+        XCTAssertTrue(sideChatSheet.waitForNonExistence(timeout: 4), "SideChatSheetView should dismiss cleanly")
+
+        // Open Session Inspector -> Changes / Diff
+        let inspectorButton = app.buttons["conversation-inspector-button"]
+        XCTAssertTrue(ensureExists(inspectorButton, timeout: 4), "Session Inspector button should appear")
+        inspectorButton.tap()
+
+        let diffRowButton = app.buttons["inspector-changes-diff-button"]
+        for _ in 0..<4 where !diffRowButton.isHittable {
+            scrollDown(app)
+        }
+        XCTAssertTrue(ensureExists(diffRowButton, timeout: 4), "Changes / Diff row should appear in Session Inspector")
+        diffRowButton.tap()
+
+        let diffSheet = app.descendants(matching: .any)["session-diff-sheet"]
+        XCTAssertTrue(ensureExists(diffSheet, timeout: 5), "SessionDiffSheetView should present")
+
+        let diffPicker = app.segmentedControls["session-diff-mode-picker"]
+        XCTAssertTrue(ensureExists(diffPicker, timeout: 4), "Diff mode segmented picker should appear")
+        diffPicker.buttons.element(boundBy: 1).tap() // vs Base
+        XCTAssertTrue(ensureExists(app.descendants(matching: .any)["session-diff-summary-header"], timeout: 4), "vs Base diff summary should render")
+        diffPicker.buttons.element(boundBy: 2).tap() // Checkpoints
+        XCTAssertTrue(ensureExists(app.descendants(matching: .any)["session-diff-checkpoints-list"], timeout: 4), "Checkpoints timeline should render")
+
+        app.buttons["session-diff-done-button"].tap()
+        XCTAssertTrue(diffSheet.waitForNonExistence(timeout: 4), "SessionDiffSheetView should dismiss")
+
+        // 2. Fleet -> Provider Plan Quota (built-in + custom), Cost Budgets & Outdated CLI Glance
+        let fleetApp = launchShowcase(route: "fleet")
+        let fleetList = fleetApp.descendants(matching: .any)["fleet-list"]
+        XCTAssertTrue(ensureExists(fleetList, timeout: 8), "Fleet list should load")
+
+        let codexCard = fleetApp.descendants(matching: .any)["fleet-quota-card-codex"]
+        for _ in 0..<4 where !codexCard.exists {
+            scrollDown(fleetApp)
+        }
+        XCTAssertTrue(ensureExists(codexCard, timeout: 5), "Built-in Codex provider quota card should appear in Fleet")
+
+        let customCard = fleetApp.descendants(matching: .any)["fleet-quota-card-openrouter-team"]
+        for _ in 0..<2 where !customCard.exists {
+            scrollDown(fleetApp)
+        }
+        XCTAssertTrue(ensureExists(customCard, timeout: 4), "Custom quota provider card should appear in Fleet")
+
+        let budgetRow = fleetApp.descendants(matching: .any)["fleet-budget-row-budget_global_daily"]
+        for _ in 0..<3 where !budgetRow.exists {
+            scrollDown(fleetApp)
+        }
+        XCTAssertTrue(ensureExists(budgetRow, timeout: 4), "Cost budget row should appear in Fleet")
+    }
+
+    // MARK: - 12. Multi-Lane Race (Arena) Viewer, Blind-Mode Reveal & Winner Picker
+
+    func testRaceArenaBlindModeRevealAndWinnerPicker() {
+        let app = launchShowcase(route: "raceArena", theme: "light", locale: "zh-Hans")
+
+        let sheet = app.descendants(matching: .any)["race-arena-sheet"]
+        XCTAssertTrue(ensureExists(sheet, timeout: 8), "RaceArenaSheetView should present on raceArena showcase route")
+
+        // Blind Mode MUST anonymize lane titles as Lane A / Lane B before Reveal
+        let laneATitle = app.staticTexts["race-arena-lane-title-lane_a"]
+        XCTAssertTrue(ensureExists(laneATitle, timeout: 4), "Lane A title should appear")
+        XCTAssertEqual(laneATitle.label, "Lane A", "Blind Mode must display anonymized 'Lane A' before reveal")
+        XCTAssertFalse(
+            app.staticTexts["race-arena-lane-model-lane_a"].exists,
+            "Provider/model identity MUST remain hidden while Blind Mode is unrevealed"
+        )
+
+        // Tap Reveal Models button -> real model & label should appear
+        let revealButton = app.buttons["race-arena-reveal-button"]
+        XCTAssertTrue(ensureExists(revealButton, timeout: 4), "Reveal Models button should appear when blind & unrevealed")
+        revealButton.tap()
+
+        let revealedModel = app.staticTexts["race-arena-lane-model-lane_a"]
+        XCTAssertTrue(ensureExists(revealedModel, timeout: 4), "Revealing Blind Mode should display model/provider summary")
+        XCTAssertFalse(revealButton.exists, "Reveal button should disappear after models are revealed")
+
+        // Pick Winner confirmation dialog & Cancel Race button presence
+        let cancelButton = app.buttons["race-arena-cancel-button"]
+        XCTAssertTrue(cancelButton.exists, "Cancel Race button should be visible while race is running")
+
+        let pickWinnerButton = app.buttons["race-arena-pick-winner-button"]
+        XCTAssertTrue(pickWinnerButton.exists, "Pick Winner button should be visible for active lane")
+        pickWinnerButton.tap()
+
+        let confirmPick = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "选定")).firstMatch
+        XCTAssertTrue(ensureExists(confirmPick, timeout: 4), "Pick Winner confirmation dialog should appear")
+        confirmPick.tap()
+
+        let statusBanner = app.descendants(matching: .any)["race-arena-status-banner"]
+        XCTAssertTrue(ensureExists(statusBanner, timeout: 4), "Winner selected confirmation banner should appear")
+    }
+
+    // MARK: - 13. Active L2 Approval Grants Manager & Hub Drain Ribbon / Maintenance Controls
+
+    func testActiveApprovalGrantsAndHubDrainMaintenanceControls() {
+        // Part A: Hub Drain Ribbon on Root Cockpit -> Settings Hub Maintenance + 409 Active Sessions Blocking Card
+        let app = launchShowcase(route: "hubMaintenance", theme: "dark", locale: "zh-Hans")
+
+        let drainRibbon = app.buttons["hub-drain-mode-ribbon"]
+        XCTAssertTrue(ensureExists(drainRibbon, timeout: 8), "Global amber Hub Drain Mode Ribbon should appear when Hub is draining")
+        drainRibbon.tap()
+
+        let stateLabel = app.staticTexts["hub-maintenance-state-label"]
+        for _ in 0..<6 where !stateLabel.isHittable {
+            scrollDown(app)
+        }
+        XCTAssertTrue(ensureExists(stateLabel, timeout: 4), "Hub Maintenance section should appear in Settings")
+
+        // Trigger Safe Restart while active job is running -> verify HTTP 409 blocking card appears
+        let safeRestartButton = app.buttons["hub-maintenance-safe-restart-button"]
+        for _ in 0..<3 where !safeRestartButton.isHittable {
+            scrollDown(app)
+        }
+        XCTAssertTrue(ensureExists(safeRestartButton, timeout: 4), "Safe Restart Hub button should appear")
+        safeRestartButton.tap()
+
+        let confirmRestart = app.buttons["验证并安全重启"]
+        XCTAssertTrue(ensureExists(confirmRestart, timeout: 4), "Safe Restart confirmation dialog should appear")
+        confirmRestart.tap()
+
+        let blockingCard = app.descendants(matching: .any)["hub-maintenance-409-blocking-card"]
+        for _ in 0..<2 where !blockingCard.exists {
+            let start = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.30))
+            let end = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.72))
+            start.press(forDuration: 0.01, thenDragTo: end)
+        }
+        XCTAssertTrue(ensureExists(blockingCard, timeout: 4), "409 ACTIVE_SESSIONS_RUNNING blocking sessions card should render")
+
+        // Part B: Verify Active L2 Approval Grants inside Session Inspector & Revoke confirmation
+        app.terminate()
+        let inspectorApp = launchShowcase(route: "sessionInspector", theme: "light", locale: "en")
+
+        let grantRow = inspectorApp.descendants(matching: .any)["approval-grant-row-grant_showcase_lane_01"]
+        for _ in 0..<6 where !grantRow.exists || !grantRow.isHittable {
+            scrollDown(inspectorApp)
+        }
+        XCTAssertTrue(ensureExists(grantRow, timeout: 4), "Standing L2 Approval Grant should render inside Session Inspector")
+
+        let revokeButton = inspectorApp.buttons["approval-grant-revoke-grant_showcase_lane_01"]
+        XCTAssertTrue(ensureExists(revokeButton, timeout: 3), "1-tap Revoke button should appear on approval grant row")
+        revokeButton.tap()
+
+        let confirmRevoke = inspectorApp.buttons["Revoke Grant"]
+        XCTAssertTrue(ensureExists(confirmRevoke, timeout: 4), "Revoke confirmation dialog should appear")
+        confirmRevoke.tap()
+
+        XCTAssertTrue(
+            grantRow.waitForNonExistence(timeout: 4),
+            "Revoking an L2 approval grant should remove it from the active list"
+        )
+    }
+
+    // MARK: - 14. Observatory & Anomaly Triage Sheet (Range, Scan, Filters, Triage, Jump to Session)
 
     func testObservatoryAndAnomalyTriageFlow() {
         let app = launchShowcase(route: "fleet", theme: "light", locale: "en")
@@ -703,7 +876,7 @@ final class NousAppUITests: XCTestCase {
         XCTAssertTrue(ensureExists(composerInput, timeout: 6), "Jump to Session should navigate into the linked conversation")
     }
 
-    // MARK: - 12. Prompt Templates Picker with {{variable}} Fill-In & Composer Insertion
+    // MARK: - 15. Prompt Templates Picker with {{variable}} Fill-In & Composer Insertion
 
     func testPromptTemplatePickerVariableFillInAndComposerInsert() {
         let app = launchShowcase(route: "conversation", theme: "light", locale: "en")
@@ -751,7 +924,7 @@ final class NousAppUITests: XCTestCase {
         XCTAssertTrue(draftValue.contains("Dark Mode"), "Inserted prompt should preserve filled variable text, got: \(draftValue)")
     }
 
-    // MARK: - 13. L4 Memory Cards Browser, Markdown Detail, Quick Capture & Confirmed Delete
+    // MARK: - 16. L4 Memory Cards Browser, Markdown Detail, Quick Capture & Confirmed Delete
 
     func testMemoryCardsBrowserCaptureAndConfirmedDelete() {
         let app = launchShowcase(route: "fleet", theme: "dark", locale: "en")

@@ -82,10 +82,12 @@ public final class MultiHubStore: SyncEngineDelegate {
     public var selectedTab: CockpitTab = .sessions
     public var selectedSessionId: String?
     public var selectedWorkstreamId: String?
+    public var pendingHighlightTurnIndex: Int? = nil
 
     public private(set) var snapshot: CachedHubSnapshot = CachedHubSnapshot()
     public private(set) var connectionStatus: ConnectionStatus = ConnectionStatus(badge: .offline)
     public private(set) var activeSessionEvents: [SessionEvent] = []
+    public private(set) var activeSessionSubagentSummaries: [SubagentSummaryRecord] = []
     public private(set) var loadedSessionId: String? = nil
     public private(set) var earliestLoadedSeq: Int? = nil
     public private(set) var hasMoreSessionEvents: Bool = false
@@ -105,6 +107,11 @@ public final class MultiHubStore: SyncEngineDelegate {
     public private(set) var cronJobs: [CronJobRecord] = []
     public private(set) var providerCatalog: [ProviderCatalogEntry] = []
     public private(set) var pairedDevices: [ClientDeviceRecord] = []
+    public internal(set) var races: [SessionRaceRecord] = []
+    public internal(set) var activeApprovalGrants: [ApprovalGrantRecord] = []
+    public internal(set) var hubDrainStatus: HubDrainStatus? = nil
+    public internal(set) var hubLifecycleStatus: HubLifecycleStatusResponse? = nil
+    public internal(set) var isLifecycleUnsupported: Bool = false
     public private(set) var nativeCapabilitiesBySessionId: [String: ProviderNativeCapabilitiesSnapshot] = [:]
     public private(set) var nativeCapabilitiesByProviderKey: [String: ProviderNativeCapabilitiesSnapshot] = [:]
     public private(set) var compactingSessionIds: Set<String> = []
@@ -119,6 +126,10 @@ public final class MultiHubStore: SyncEngineDelegate {
     public internal(set) var anomaliesUnsupportedByHub: Bool = false
     public internal(set) var promptTemplatesUnsupportedByHub: Bool = false
     public internal(set) var memoryCardsUnsupportedByHub: Bool = false
+    /// Queued offline mutations for the active Hub awaiting FIFO replay with stable `Idempotency-Key`.
+    public private(set) var pendingOfflineMutations: [OfflineQueuedMutation] = []
+    /// True while `flushOfflineOutboxIfOnline()` is actively draining queued mutations.
+    public private(set) var isFlushingOfflineOutbox: Bool = false
     /// Reusable Bark push template stored securely in Keychain across Hubs.
     public private(set) var savedBarkTemplate: SavedBarkTemplate?
     /// Queued cold-launch deep link route replayed once `connectActiveHub()` finishes.
@@ -150,12 +161,16 @@ public final class MultiHubStore: SyncEngineDelegate {
 
     private let keychain: KeychainStore
     private let cacheStore: EncryptedCacheStore
+    private let offlineOutbox: EncryptedOfflineOutbox
     private let biometricGuard: BiometricGuard
     private let userDefaults: UserDefaults
+    private let syncEngineFactory: (@MainActor (HubProfile, String, NousIdentity?, any SyncEngineDelegate) -> SyncEngine)?
     internal var activeEngine: SyncEngine?
     private var connectTask: Task<Void, Never>?
     private var connectEpoch: Int = 0
     private var openSessionEpoch: Int = 0
+    private var outboxFlushTask: Task<Void, Never>?
+    private var lastOutboxFlushConnectEpoch: Int = -1
     private var backgroundEnteredAt: Date?
     private var alertTracker = MobileAlertTracker()
     private let artifactCache = NSCache<NSString, NSData>()
@@ -175,13 +190,17 @@ public final class MultiHubStore: SyncEngineDelegate {
     public init(
         keychain: KeychainStore = KeychainStore(),
         cacheStore: EncryptedCacheStore? = nil,
+        offlineOutbox: EncryptedOfflineOutbox? = nil,
         biometricGuard: BiometricGuard = BiometricGuard(),
-        userDefaults: UserDefaults = .standard
+        userDefaults: UserDefaults = .standard,
+        syncEngineFactory: (@MainActor (HubProfile, String, NousIdentity?, any SyncEngineDelegate) -> SyncEngine)? = nil
     ) {
         self.keychain = keychain
         self.cacheStore = cacheStore ?? EncryptedCacheStore(keychain: keychain)
+        self.offlineOutbox = offlineOutbox ?? EncryptedOfflineOutbox(keychain: keychain)
         self.biometricGuard = biometricGuard
         self.userDefaults = userDefaults
+        self.syncEngineFactory = syncEngineFactory
         self.voiceReleaseToSend = userDefaults.bool(forKey: Self.voiceReleaseToSendKey)
         self.requireFaceIdForHardL2 = userDefaults.object(forKey: Self.requireFaceIdKey) == nil
             ? true
@@ -198,6 +217,7 @@ public final class MultiHubStore: SyncEngineDelegate {
         fileRawCache.totalCostLimit = 32 * 1024 * 1024
         self.savedBarkTemplate = try? keychain.loadBarkTemplate()
         loadPersistedHubs()
+        Task { await self.reloadPendingOfflineMutations() }
     }
 
     public var activeHub: HubProfile? {
@@ -205,6 +225,23 @@ public final class MultiHubStore: SyncEngineDelegate {
         return hubs.first(where: { $0.id == id }) ?? hubs.first
     }
 
+    internal var currentActiveEngine: SyncEngine? { activeEngine }
+
+    internal var sharedEngine: SyncEngine? {
+        activeEngine
+    }
+
+    internal var sharedBiometricGuard: BiometricGuard {
+        biometricGuard
+    }
+
+    internal func setLastErrorMessage(_ message: String?) {
+        lastErrorMessage = message
+    }
+
+    public func showError(_ message: String) {
+        lastErrorMessage = message
+    }
     public func clearError() {
         lastErrorMessage = nil
     }
@@ -522,30 +559,46 @@ public final class MultiHubStore: SyncEngineDelegate {
 
     // MARK: - Hub Switching, Lifecycle & Policies
 
-    public func switchHub(to hubId: String) async {
-        guard hubs.contains(where: { $0.id == hubId }) else { return }
-        activeHubId = hubId
+    private func resetActiveHubRuntimeState(for nextHubId: String?) {
         selectedSessionId = nil
         loadedSessionId = nil
         earliestLoadedSeq = nil
         selectedWorkstreamId = nil
+        pendingHighlightTurnIndex = nil
         snapshot = CachedHubSnapshot()
         cronJobs = []
         providerCatalog = []
         pairedDevices = []
         resetOpsAndKnowledgeState()
         activeSessionEvents = []
+        activeSessionSubagentSummaries = []
         activeRolloverChain = nil
         priorChapters = []
         hasMoreSessionEvents = false
         streamingText = ""
         streamingThinking = ""
         activeTurnStartedAtMs = nil
-        alertTracker.reset(for: hubId)
+        pendingOfflineMutations = []
+        races = []
+        activeApprovalGrants = []
+        hubDrainStatus = nil
+        hubLifecycleStatus = nil
+        isLifecycleUnsupported = false
+        nativeCapabilitiesBySessionId = [:]
+        nativeCapabilitiesByProviderKey = [:]
+        compactingSessionIds = []
+        alertTracker.reset(for: nextHubId)
         artifactCache.removeAllObjects()
         fileRawCache.removeAllObjects()
+    }
+
+    public func switchHub(to hubId: String) async {
+        guard hubs.contains(where: { $0.id == hubId }) else { return }
+        activeHubId = hubId
+        resetActiveHubRuntimeState(for: hubId)
         savePersistedHubs()
         guard !isShowcaseMode else { return }
+        await reloadPendingOfflineMutations()
         await connectActiveHub(force: true)
     }
 
@@ -618,12 +671,14 @@ public final class MultiHubStore: SyncEngineDelegate {
 
         guard let hub = activeHub else {
             snapshot = CachedHubSnapshot()
+            pendingOfflineMutations = []
             connectionStatus = ConnectionStatus(badge: .offline)
             resetOpsAndKnowledgeState()
             onBadgeCountChanged?(0)
             return
         }
 
+        await reloadPendingOfflineMutations()
         isSyncing = true
         lastErrorMessage = nil
         revokedNotice = nil
@@ -636,25 +691,31 @@ public final class MultiHubStore: SyncEngineDelegate {
         let token = (try? keychain.loadDeviceToken(hubId: hub.id)) ?? ""
         let identity = try? keychain.loadIdentity(hubId: hub.id)
 
-        let router = SmartRouter(
-            hub: hub,
-            deviceToken: token,
-            identity: identity,
-            onStatusChanged: { [weak self] status in
-                Task { @MainActor in
-                    guard let self, self.connectEpoch == epoch else { return }
-                    self.connectionStatus = status
+        let engine: SyncEngine
+        if let factory = syncEngineFactory {
+            engine = factory(hub, token, identity, self)
+        } else {
+            let router = SmartRouter(
+                hub: hub,
+                deviceToken: token,
+                identity: identity,
+                onStatusChanged: { [weak self] status in
+                    Task { @MainActor in
+                        guard let self, self.connectEpoch == epoch else { return }
+                        self.applyConnectionStatus(status)
+                    }
                 }
-            }
-        )
+            )
 
-        let engine = SyncEngine(
-            hub: hub,
-            router: router,
-            cacheStore: cacheStore,
-            biometricGuard: biometricGuard,
-            delegate: self
-        )
+            engine = SyncEngine(
+                hub: hub,
+                router: router,
+                cacheStore: cacheStore,
+                offlineOutbox: offlineOutbox,
+                biometricGuard: biometricGuard,
+                delegate: self
+            )
+        }
         self.activeEngine = engine
 
         do {
@@ -665,6 +726,12 @@ public final class MultiHubStore: SyncEngineDelegate {
             }
             Task { await self.refreshAuxiliaryData() }
             await replayPendingDeepLinkIfNeeded()
+            if let existingFlush = outboxFlushTask {
+                await existingFlush.value
+            } else if lastOutboxFlushConnectEpoch != epoch {
+                lastOutboxFlushConnectEpoch = epoch
+                await flushOfflineOutboxIfOnline()
+            }
         } catch {
             guard connectEpoch == epoch else {
                 await engine.stop()
@@ -718,6 +785,7 @@ public final class MultiHubStore: SyncEngineDelegate {
         if let devices = try? await engine.fetchDevices() {
             self.pairedDevices = devices
         }
+        await refreshArenaAndGovernanceAuxiliary()
     }
 
     public func removeHub(_ hubId: String) async {
@@ -725,9 +793,11 @@ public final class MultiHubStore: SyncEngineDelegate {
             await disconnectActiveHub()
         }
         try? await cacheStore.selfDestruct(hubId: hubId)
+        try? await offlineOutbox.wipe(hubId: hubId)
         hubs.removeAll(where: { $0.id == hubId })
         if activeHubId == hubId {
             activeHubId = hubs.first?.id
+            pendingOfflineMutations = []
             alertTracker.reset(for: activeHubId)
         }
         savePersistedHubs()
@@ -740,6 +810,7 @@ public final class MultiHubStore: SyncEngineDelegate {
         savePersistedHubs()
         if policy == .memoryOnly {
             try? await cacheStore.clearCache(hubId: hubId)
+            try? await offlineOutbox.enforceMemoryOnly(hubId: hubId)
         }
         if activeHubId == hubId && !isShowcaseMode {
             await connectActiveHub(force: true)
@@ -794,13 +865,18 @@ public final class MultiHubStore: SyncEngineDelegate {
                 if elapsed > 300, activeHub?.storagePolicy == .memoryOnly {
                     if let hid = activeHubId {
                         await cacheStore.clearMemoryCache(hubId: hid)
+                        await offlineOutbox.clearMemory(hubId: hid)
                     }
                     self.snapshot = CachedHubSnapshot()
                     self.activeSessionEvents = []
+                    self.pendingOfflineMutations = []
                 }
                 if self.activeEngine == nil || self.connectionStatus.badge == .offline {
                     await self.connectActiveHub()
                 } else {
+                    if let engine = self.activeEngine {
+                        await engine.ensureRealtimeConnected()
+                    }
                     await self.refreshActiveHub()
                 }
                 if let sid = self.selectedSessionId {
@@ -873,7 +949,7 @@ public final class MultiHubStore: SyncEngineDelegate {
         }
     }
 
-    private func switchHubIfMatched(_ targetHub: String?) async {
+    public func switchHubIfMatched(_ targetHub: String?) async {
         guard let targetHub, !targetHub.isEmpty else { return }
         if let match = hubs.first(where: {
             $0.id == targetHub ||
@@ -913,6 +989,11 @@ public final class MultiHubStore: SyncEngineDelegate {
             prompt: cleanPrompt,
             bots: snapshot.bots
         )
+        if let unmatchedQuery = resolution.unmatchedBotQuery {
+            let message = "No Bot matching \"\(unmatchedQuery)\" was found on \(hub.name)."
+            lastErrorMessage = message
+            return .failed(hubName: hub.name, message: message)
+        }
         guard let bot = resolution.targetBot else {
             return .noBotAvailable(hubName: hub.name)
         }
@@ -1010,6 +1091,22 @@ public final class MultiHubStore: SyncEngineDelegate {
         return turns.count
     }
 
+    private static func mergeSubagentSummaries(
+        existing: [SubagentSummaryRecord],
+        incoming: [SubagentSummaryRecord]
+    ) -> [SubagentSummaryRecord] {
+        guard !incoming.isEmpty else { return existing }
+        var byId = Dictionary(existing.map { ($0.subagentId, $0) }, uniquingKeysWith: { _, newer in newer })
+        for item in incoming {
+            byId[item.subagentId] = item
+        }
+        return byId.values.sorted { lhs, rhs in
+            if lhs.turnIndex != rhs.turnIndex { return lhs.turnIndex < rhs.turnIndex }
+            if lhs.startedAt != rhs.startedAt { return lhs.startedAt < rhs.startedAt }
+            return lhs.subagentId < rhs.subagentId
+        }
+    }
+
     public func openSession(_ sessionId: String, forceFullReload: Bool = false) async {
         let isSwitchingSession = (loadedSessionId != sessionId)
         selectedSessionId = sessionId
@@ -1019,6 +1116,7 @@ public final class MultiHubStore: SyncEngineDelegate {
         if isSwitchingSession || forceFullReload {
             loadedSessionId = sessionId
             activeSessionEvents = []
+            activeSessionSubagentSummaries = []
             earliestLoadedSeq = nil
             activeRolloverChain = nil
             priorChapters = []
@@ -1079,6 +1177,12 @@ public final class MultiHubStore: SyncEngineDelegate {
                 earliestLoadedSeq = activeSessionEvents.filter { $0.seq > 0 }.map(\.seq).min()
                 hasMoreSessionEvents = res.hasMore
             }
+            if let incomingSummaries = res.subagentSummaries, !incomingSummaries.isEmpty {
+                activeSessionSubagentSummaries = Self.mergeSubagentSummaries(
+                    existing: afterSeq != nil ? activeSessionSubagentSummaries : [],
+                    incoming: incomingSummaries
+                )
+            }
             activeTurnStartedAtMs = res.activeTurnStartedAt ?? res.session?.activeTurnStartedAt
             if let live = res.liveText, !live.isEmpty {
                 streamingText = live
@@ -1105,6 +1209,12 @@ public final class MultiHubStore: SyncEngineDelegate {
                 guard openSessionEpoch == myEpoch && selectedSessionId == sessionId else { return }
                 let prevEarliest = earliestLoadedSeq
                 activeSessionEvents = Self.mergeSessionEvents(existing: activeSessionEvents, incoming: olderRes.events)
+                if let olderSummaries = olderRes.subagentSummaries, !olderSummaries.isEmpty {
+                    activeSessionSubagentSummaries = Self.mergeSubagentSummaries(
+                        existing: activeSessionSubagentSummaries,
+                        incoming: olderSummaries
+                    )
+                }
                 earliestLoadedSeq = activeSessionEvents.filter { $0.seq > 0 }.map(\.seq).min()
                 hasMoreSessionEvents = olderRes.hasMore
                 autoPages += 1
@@ -1146,6 +1256,12 @@ public final class MultiHubStore: SyncEngineDelegate {
                 earliestLoadedSeq = activeSessionEvents.filter { $0.seq > 0 }.map(\.seq).min()
                 hasMoreSessionEvents = res.hasMore
             }
+            if let incomingSummaries = res.subagentSummaries, !incomingSummaries.isEmpty {
+                activeSessionSubagentSummaries = Self.mergeSubagentSummaries(
+                    existing: afterSeq != nil ? activeSessionSubagentSummaries : [],
+                    incoming: incomingSummaries
+                )
+            }
             if let live = res.liveText, !live.isEmpty, streamingText.isEmpty {
                 streamingText = live
             }
@@ -1184,6 +1300,12 @@ public final class MultiHubStore: SyncEngineDelegate {
                 guard openSessionEpoch == myEpoch && selectedSessionId == sessionId else { return }
                 let prevEarliest = earliestLoadedSeq
                 activeSessionEvents = Self.mergeSessionEvents(existing: activeSessionEvents, incoming: res.events)
+                if let incomingSummaries = res.subagentSummaries, !incomingSummaries.isEmpty {
+                    activeSessionSubagentSummaries = Self.mergeSubagentSummaries(
+                        existing: activeSessionSubagentSummaries,
+                        incoming: incomingSummaries
+                    )
+                }
                 earliestLoadedSeq = activeSessionEvents.filter { $0.seq > 0 }.map(\.seq).min()
                 hasMoreSessionEvents = res.hasMore
                 pagesLoaded += 1
@@ -1358,6 +1480,18 @@ public final class MultiHubStore: SyncEngineDelegate {
                     title: title,
                     workstreamId: normalizedWorkstreamId
                 )
+                let requestedModel = model?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let requestedEffort = effort?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let hasModelOverride = (requestedModel != nil && !requestedModel!.isEmpty && requestedModel != created.model)
+                let hasEffortOverride = (requestedEffort != nil && !requestedEffort!.isEmpty && requestedEffort != created.effort)
+                if hasModelOverride || hasEffortOverride {
+                    _ = try? await engine.switchSessionModel(
+                        sessionId: created.id,
+                        provider: nil,
+                        model: (requestedModel?.isEmpty == false ? requestedModel! : created.model),
+                        effort: requestedEffort
+                    )
+                }
             } else {
                 created = try await engine.createSession(
                     botId: botId,
@@ -1520,6 +1654,22 @@ public final class MultiHubStore: SyncEngineDelegate {
             return true
         }
 
+        // Offline Outbox: when offline (or no engine yet) and no binary attachments,
+        // persist into EncryptedOfflineOutbox instead of dropping the user's message.
+        if artifacts.isEmpty,
+           let hub = activeHub,
+           (activeEngine == nil || connectionStatus.badge == .offline) {
+            activeSessionEvents.removeAll(where: { $0.eventId == optimisticId })
+            return await enqueueOfflineMutation(
+                OfflineQueuedMutation(
+                    hubId: hub.id,
+                    kind: .sendTurn(sessionId: sessionId, text: text),
+                    createdAtMs: nowMs
+                ),
+                for: hub
+            )
+        }
+
         guard let engine = activeEngine else {
             activeSessionEvents.removeAll(where: { $0.eventId == optimisticId })
             return false
@@ -1547,8 +1697,20 @@ public final class MultiHubStore: SyncEngineDelegate {
             lastErrorMessage = nil
             return true
         } catch {
-            // Roll back optimistic bubble on failure so composer can restore draft
+            // Roll back temporary optimistic bubble
             activeSessionEvents.removeAll(where: { $0.eventId == optimisticId })
+            if artifacts.isEmpty,
+               let hub = activeHub,
+               Self.isOfflineOrTransientNetworkError(error) {
+                return await enqueueOfflineMutation(
+                    OfflineQueuedMutation(
+                        hubId: hub.id,
+                        kind: .sendTurn(sessionId: sessionId, text: text),
+                        createdAtMs: nowMs
+                    ),
+                    for: hub
+                )
+            }
             lastErrorMessage = error.localizedDescription
             return false
         }
@@ -1617,31 +1779,366 @@ public final class MultiHubStore: SyncEngineDelegate {
     }
 
     public func answerDecision(_ decision: DecisionRequest, optionIds: [String], customText: String?) async {
-        if isShowcaseMode {
-            let remaining = snapshot.inbox.pendingDecisions.filter { $0.id != decision.id }
-            snapshot.inbox = InboxPayload(
-                generatedAt: snapshot.inbox.generatedAt,
-                pendingApprovals: snapshot.inbox.pendingApprovals,
-                pendingDecisions: remaining,
-                pendingDrafts: snapshot.inbox.pendingDrafts,
-                pendingTakeovers: snapshot.inbox.pendingTakeovers,
-                pendingTerminalAttention: snapshot.inbox.pendingTerminalAttention,
-                offlineNodes: snapshot.inbox.offlineNodes,
-                failedJobs: snapshot.inbox.failedJobs
-            )
-            return
+        _ = await answerDecisionById(
+            decisionId: decision.id,
+            sessionId: decision.sessionId,
+            optionIds: optionIds,
+            customText: customText
+        )
+    }
+
+    /// Resolves a Soft L2 approval directly by ID (used by Lock-Screen interactive notification actions).
+    /// Defensively refuses any Hard L2 or unknown-riskTier approval so Hard L2 ALWAYS requires foreground Face ID.
+    /// Automatically queues into `EncryptedOfflineOutbox` when offline or on transient network drop.
+    @discardableResult
+    public func resolveApprovalById(
+        approvalId: String,
+        sessionId: String? = nil,
+        decision: ApprovalDecision,
+        riskTier: String? = "soft_l2"
+    ) async -> Bool {
+        let cleanId = approvalId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanId.isEmpty else { return false }
+
+        // Fail-safe Hard L2 rejection: background resolve is strictly Soft L2 only!
+        let normalizedTier = riskTier?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard normalizedTier == "soft_l2" else {
+            return false
         }
-        guard let engine = activeEngine else { return }
+        let existing = snapshot.inbox.pendingApprovals.first(where: { $0.approvalId == cleanId })
+        if existing?.isHardL2 == true {
+            return false
+        }
+
+        let effectiveDecision: ApprovalDecision = (decision == .reject) ? .reject : .allowOnce
+        let effectiveSessionId = (sessionId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+            ? sessionId!.trimmingCharacters(in: .whitespacesAndNewlines)
+            : existing?.sessionId
+
+        func removeOptimisticallyAndSyncBadge() {
+            let remaining = snapshot.inbox.pendingApprovals.filter { $0.approvalId != cleanId }
+            if remaining.count != snapshot.inbox.pendingApprovals.count {
+                snapshot.inbox = InboxPayload(
+                    generatedAt: snapshot.inbox.generatedAt,
+                    pendingApprovals: remaining,
+                    pendingDecisions: snapshot.inbox.pendingDecisions,
+                    pendingDrafts: snapshot.inbox.pendingDrafts,
+                    pendingTakeovers: snapshot.inbox.pendingTakeovers,
+                    pendingTerminalAttention: snapshot.inbox.pendingTerminalAttention,
+                    offlineNodes: snapshot.inbox.offlineNodes,
+                    failedJobs: snapshot.inbox.failedJobs
+                )
+            }
+            onBadgeCountChanged?(snapshot.inbox.actionableCount)
+        }
+
+        if isShowcaseMode {
+            removeOptimisticallyAndSyncBadge()
+            return true
+        }
+
+        if let hub = activeHub, (activeEngine == nil || connectionStatus.badge == .offline) {
+            let queued = await enqueueOfflineMutation(
+                OfflineQueuedMutation(
+                    hubId: hub.id,
+                    kind: .resolveSoftApproval(
+                        approvalId: cleanId,
+                        sessionId: effectiveSessionId,
+                        decision: effectiveDecision
+                    )
+                ),
+                for: hub
+            )
+            if queued {
+                removeOptimisticallyAndSyncBadge()
+            }
+            return queued
+        }
+
+        guard let engine = activeEngine else { return false }
+        do {
+            try await engine.resolveSoftApprovalById(
+                approvalId: cleanId,
+                sessionId: effectiveSessionId,
+                decision: effectiveDecision
+            )
+            removeOptimisticallyAndSyncBadge()
+            lastErrorMessage = nil
+            return true
+        } catch {
+            if let hub = activeHub, Self.isOfflineOrTransientNetworkError(error) {
+                let queued = await enqueueOfflineMutation(
+                    OfflineQueuedMutation(
+                        hubId: hub.id,
+                        kind: .resolveSoftApproval(
+                            approvalId: cleanId,
+                            sessionId: effectiveSessionId,
+                            decision: effectiveDecision
+                        )
+                    ),
+                    for: hub
+                )
+                if queued {
+                    removeOptimisticallyAndSyncBadge()
+                }
+                return queued
+            }
+            lastErrorMessage = error.localizedDescription
+            return false
+        }
+    }
+
+    /// Answers a Decision Card by ID (used by in-app cards and Lock-Screen `QUICK_REPLY`).
+    /// Queues into `EncryptedOfflineOutbox` when offline or on transient network drop.
+    @discardableResult
+    public func answerDecisionById(
+        decisionId: String,
+        sessionId: String? = nil,
+        optionIds: [String] = [],
+        customText: String?
+    ) async -> Bool {
+        let cleanId = decisionId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanId.isEmpty else { return false }
+
+        let existing = snapshot.inbox.pendingDecisions.first(where: { $0.id == cleanId })
+        let effectiveSessionId = (sessionId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+            ? sessionId!.trimmingCharacters(in: .whitespacesAndNewlines)
+            : existing?.sessionId
+
+        func removeOptimisticallyAndSyncBadge() {
+            let remaining = snapshot.inbox.pendingDecisions.filter { $0.id != cleanId }
+            if remaining.count != snapshot.inbox.pendingDecisions.count {
+                snapshot.inbox = InboxPayload(
+                    generatedAt: snapshot.inbox.generatedAt,
+                    pendingApprovals: snapshot.inbox.pendingApprovals,
+                    pendingDecisions: remaining,
+                    pendingDrafts: snapshot.inbox.pendingDrafts,
+                    pendingTakeovers: snapshot.inbox.pendingTakeovers,
+                    pendingTerminalAttention: snapshot.inbox.pendingTerminalAttention,
+                    offlineNodes: snapshot.inbox.offlineNodes,
+                    failedJobs: snapshot.inbox.failedJobs
+                )
+            }
+            onBadgeCountChanged?(snapshot.inbox.actionableCount)
+        }
+
+        if isShowcaseMode {
+            removeOptimisticallyAndSyncBadge()
+            return true
+        }
+
+        if let hub = activeHub, (activeEngine == nil || connectionStatus.badge == .offline) {
+            let queued = await enqueueOfflineMutation(
+                OfflineQueuedMutation(
+                    hubId: hub.id,
+                    kind: .answerDecision(
+                        sessionId: effectiveSessionId,
+                        decisionId: cleanId,
+                        selectedOptionIds: optionIds,
+                        customText: customText
+                    )
+                ),
+                for: hub
+            )
+            if queued {
+                removeOptimisticallyAndSyncBadge()
+            }
+            return queued
+        }
+
+        guard let engine = activeEngine else { return false }
         do {
             try await engine.answerDecision(
-                decisionId: decision.id,
+                decisionId: cleanId,
                 selectedOptionIds: optionIds,
                 customText: customText
             )
+            removeOptimisticallyAndSyncBadge()
             lastErrorMessage = nil
+            return true
+        } catch {
+            if let hub = activeHub, Self.isOfflineOrTransientNetworkError(error) {
+                let queued = await enqueueOfflineMutation(
+                    OfflineQueuedMutation(
+                        hubId: hub.id,
+                        kind: .answerDecision(
+                            sessionId: effectiveSessionId,
+                            decisionId: cleanId,
+                            selectedOptionIds: optionIds,
+                            customText: customText
+                        )
+                    ),
+                    for: hub
+                )
+                if queued {
+                    removeOptimisticallyAndSyncBadge()
+                }
+                return queued
+            }
+            lastErrorMessage = error.localizedDescription
+            return false
+        }
+    }
+
+    // MARK: - Encrypted Offline Mutation Outbox
+
+    public func pendingOfflineMutations(for sessionId: String) -> [OfflineQueuedMutation] {
+        pendingOfflineMutations.filter { $0.sessionId == sessionId }
+    }
+
+    public func reloadPendingOfflineMutations() async {
+        guard !isShowcaseMode, let hub = activeHub else {
+            pendingOfflineMutations = []
+            return
+        }
+        pendingOfflineMutations = (try? await offlineOutbox.list(hubId: hub.id, policy: hub.storagePolicy)) ?? []
+    }
+
+    private func enqueueOfflineMutation(_ mutation: OfflineQueuedMutation, for hub: HubProfile) async -> Bool {
+        do {
+            let updated = try await offlineOutbox.enqueue(mutation, policy: hub.storagePolicy)
+            if activeHub?.id == hub.id {
+                pendingOfflineMutations = updated
+            }
+            lastErrorMessage = nil
+            return true
         } catch {
             lastErrorMessage = error.localizedDescription
+            return false
         }
+    }
+
+    /// Replays all queued offline mutations for the active Hub strictly FIFO using each item's
+    /// stable `Idempotency-Key` header via `SyncEngine`'s shared transport & revocation guard.
+    public func flushOfflineOutboxIfOnline() async {
+        guard !isShowcaseMode else { return }
+        guard !isFlushingOfflineOutbox else { return }
+        guard let hub = activeHub, let engine = activeEngine else { return }
+        guard connectionStatus.badge != .offline && connectionStatus.badge != .connecting else { return }
+
+        let queued = (try? await offlineOutbox.list(hubId: hub.id, policy: hub.storagePolicy)) ?? []
+        pendingOfflineMutations = queued
+        guard !queued.isEmpty else { return }
+
+        isFlushingOfflineOutbox = true
+        defer { isFlushingOfflineOutbox = false }
+
+        var touchedSessionIds = Set<String>()
+        for mutation in queued {
+            guard activeHub?.id == hub.id,
+                  connectionStatus.badge != .offline else {
+                break
+            }
+            do {
+                try await engine.replayOfflineMutation(mutation)
+                let remaining = (try? await offlineOutbox.remove(
+                    id: mutation.id,
+                    hubId: hub.id,
+                    policy: hub.storagePolicy
+                )) ?? []
+                if activeHub?.id == hub.id {
+                    pendingOfflineMutations = remaining
+                }
+                if let sid = mutation.sessionId {
+                    touchedSessionIds.insert(sid)
+                }
+                lastErrorMessage = nil
+            } catch let err as HubTransportError where err.triggersSelfDestruct {
+                // Self-destruct will wipe credentials, cache, and outbox immediately
+                break
+            } catch HubTransportError.httpError(let status, let body) where status == 404 || status == 409 || status == 403 {
+                // Non-retryable permanent rejection (e.g. approval already resolved/expired or Hard L2 blocked):
+                // remove so it does not block subsequent FIFO mutations.
+                let remaining = (try? await offlineOutbox.remove(
+                    id: mutation.id,
+                    hubId: hub.id,
+                    policy: hub.storagePolicy
+                )) ?? []
+                if activeHub?.id == hub.id {
+                    pendingOfflineMutations = remaining
+                }
+                lastErrorMessage = "Skipped queued action (HTTP \(status)): \(body.prefix(120))"
+            } catch {
+                let updated = (try? await offlineOutbox.recordFailure(
+                    id: mutation.id,
+                    hubId: hub.id,
+                    error: error.localizedDescription,
+                    policy: hub.storagePolicy
+                )) ?? pendingOfflineMutations
+                if activeHub?.id == hub.id {
+                    pendingOfflineMutations = updated
+                }
+                // Preserve strict FIFO ordering — stop draining on transient/offline failure
+                break
+            }
+        }
+
+        if let sid = selectedSessionId, touchedSessionIds.contains(sid) {
+            await refreshOpenSessionEvents(sid)
+        }
+    }
+
+    public func cancelOfflineMutation(id: UUID) async {
+        guard let hub = activeHub else { return }
+        if isShowcaseMode {
+            pendingOfflineMutations.removeAll(where: { $0.id == id })
+            return
+        }
+        let remaining = (try? await offlineOutbox.remove(id: id, hubId: hub.id, policy: hub.storagePolicy)) ?? []
+        if activeHub?.id == hub.id {
+            pendingOfflineMutations = remaining
+        }
+    }
+
+    public func retryOfflineOutboxNow() async {
+        guard !isShowcaseMode else { return }
+        if activeEngine == nil || connectionStatus.badge == .offline {
+            await reconnectActiveHub()
+        }
+        await flushOfflineOutboxIfOnline()
+    }
+
+    private func applyConnectionStatus(_ status: ConnectionStatus) {
+        let previousBadge = self.connectionStatus.badge
+        self.connectionStatus = status
+        let wasDisconnected = (previousBadge == .offline || previousBadge == .connecting)
+        let isNowOnline = (status.badge == .directLan || status.badge == .directVpn || status.badge == .e2eeRelay)
+        if wasDisconnected && isNowOnline && !isShowcaseMode && !isFlushingOfflineOutbox && outboxFlushTask == nil {
+            lastOutboxFlushConnectEpoch = connectEpoch
+            outboxFlushTask = Task { @MainActor [weak self] in
+                guard let self else { return }
+                defer { self.outboxFlushTask = nil }
+                await self.flushOfflineOutboxIfOnline()
+            }
+        }
+    }
+
+    internal static func isOfflineOrTransientNetworkError(_ error: Error) -> Bool {
+        if let transportErr = error as? HubTransportError {
+            switch transportErr {
+            case .disconnected, .timeout:
+                return true
+            case .unauthorized, .deviceRevoked, .relayForbiddenByBoundary,
+                 .relayInsecureTransport, .invalidUrl, .httpError, .handshakeFailed, .uploadFailed:
+                return false
+            }
+        }
+        if let urlErr = error as? URLError {
+            switch urlErr.code {
+            case .notConnectedToInternet,
+                 .networkConnectionLost,
+                 .timedOut,
+                 .cannotConnectToHost,
+                 .cannotFindHost,
+                 .dnsLookupFailed,
+                 .dataNotAllowed,
+                 .internationalRoamingOff:
+                return true
+            default:
+                return false
+            }
+        }
+        return false
     }
 
     public func dismissDecision(_ decision: DecisionRequest, reason: String? = nil) async {
@@ -2416,6 +2913,21 @@ public final class MultiHubStore: SyncEngineDelegate {
     // MARK: - SyncEngineDelegate
 
     public func syncEngineDidUpdateSnapshot(_ snapshot: CachedHubSnapshot) {
+        let previousById = Dictionary(self.snapshot.sessions.map { ($0.id, $0) }, uniquingKeysWith: { _, newer in newer })
+        let incomingById = Dictionary(snapshot.sessions.map { ($0.id, $0) }, uniquingKeysWith: { _, newer in newer })
+        if !compactingSessionIds.isEmpty {
+            for sid in Array(compactingSessionIds) {
+                guard let updated = incomingById[sid] else {
+                    compactingSessionIds.remove(sid)
+                    continue
+                }
+                let wasRunning = previousById[sid]?.isActiveTurn == true || previousById[sid]?.status == "running"
+                let isNowRunning = updated.isActiveTurn || updated.status == "running"
+                if wasRunning && !isNowRunning {
+                    compactingSessionIds.remove(sid)
+                }
+            }
+        }
         self.snapshot = snapshot
         if let sid = selectedSessionId,
            let s = snapshot.sessions.first(where: { $0.id == sid }) {
@@ -2437,7 +2949,7 @@ public final class MultiHubStore: SyncEngineDelegate {
     }
 
     public func syncEngineDidUpdateConnection(_ status: ConnectionStatus) {
-        self.connectionStatus = status
+        applyConnectionStatus(status)
     }
 
     public func syncEngineDidReceiveEphemeralDelta(_ delta: LiveStreamDelta) {
@@ -2480,6 +2992,14 @@ public final class MultiHubStore: SyncEngineDelegate {
                     snapshot.sessions[idx].lastTurnContextTokens = tokensAfter
                 }
             }
+        }
+
+        if event.kind == "assistant_final"
+            || event.kind == "error"
+            || event.kind == "cancelled"
+            || event.kind == "session_rolled_over"
+            || event.kind == "rollback" {
+            compactingSessionIds.remove(event.sessionId)
         }
 
         // Evaluate alerts across ALL sessions BEFORE filtering by `selectedSessionId`
@@ -2558,6 +3078,14 @@ public final class MultiHubStore: SyncEngineDelegate {
         Task { [weak self] in
             guard let self, let jobs = try? await engine.fetchCronJobs() else { return }
             self.cronJobs = jobs
+        }
+    }
+
+    public func syncEngineDidReceiveRaceUpdated() {
+        guard !isShowcaseMode else { return }
+        Task { [weak self] in
+            guard let self else { return }
+            _ = await self.fetchRaces()
         }
     }
 
@@ -2734,20 +3262,12 @@ public final class MultiHubStore: SyncEngineDelegate {
     }
 
     public func syncEngineDidSelfDestruct(hubId: String, reason: String) {
+        Task { try? await self.offlineOutbox.wipe(hubId: hubId) }
         hubs.removeAll(where: { $0.id == hubId })
         if activeHubId == hubId {
             activeHubId = hubs.first?.id
-            selectedSessionId = nil
-            loadedSessionId = nil
-            earliestLoadedSeq = nil
-            selectedWorkstreamId = nil
-            snapshot = CachedHubSnapshot()
-            activeSessionEvents = []
-            activeRolloverChain = nil
-            priorChapters = []
+            resetActiveHubRuntimeState(for: activeHubId)
             connectionStatus = ConnectionStatus(badge: .offline)
-            resetOpsAndKnowledgeState()
-            alertTracker.reset(for: activeHubId)
             onBadgeCountChanged?(0)
         }
         savePersistedHubs()

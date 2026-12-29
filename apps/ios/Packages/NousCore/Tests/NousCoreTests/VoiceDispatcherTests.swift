@@ -56,4 +56,111 @@ final class VoiceDispatcherTests: XCTestCase {
         XCTAssertFalse(r5.matchedPrefix)
         XCTAssertEqual(r5.targetBot?.id, "b2")
     }
+
+    @MainActor
+    func testRecognitionCallbackFencedByListenGeneration() {
+        let dispatcher = VoiceDispatcher()
+        let gen1 = dispatcher.beginSimulatedListeningForTesting(bots: bots, preferredBot: bots[0])
+        XCTAssertTrue(dispatcher.isListening)
+
+        // Active generation updates transcript and routes target Bot
+        dispatcher.handleRecognitionUpdate(
+            generation: gen1,
+            transcript: "Builder, check staging logs",
+            error: nil,
+            taskMatchesCurrent: true
+        )
+        XCTAssertEqual(dispatcher.partialTranscript, "Builder, check staging logs")
+        XCTAssertEqual(dispatcher.routedResult?.targetBot?.id, "b1")
+        XCTAssertEqual(dispatcher.routedResult?.prompt, "check staging logs")
+
+        // Simulate toggling 中文/EN or restarting voice input -> generation advances to gen2
+        let gen2 = dispatcher.beginSimulatedListeningForTesting(bots: bots, preferredBot: bots[1])
+        XCTAssertNotEqual(gen1, gen2)
+        XCTAssertTrue(dispatcher.isListening)
+        XCTAssertEqual(dispatcher.partialTranscript, "")
+
+        // Live gen2 receives fresh partial transcript
+        dispatcher.handleRecognitionUpdate(
+            generation: gen2,
+            transcript: "@qa run smoke suite",
+            error: nil,
+            taskMatchesCurrent: true
+        )
+        XCTAssertEqual(dispatcher.partialTranscript, "@qa run smoke suite")
+        XCTAssertEqual(dispatcher.routedResult?.targetBot?.id, "b2")
+
+        // Delayed stale callback from cancelled gen1 (both transcript AND error) MUST be ignored
+        let staleErr = NSError(domain: "kAFAssistantErrorDomain", code: 216, userInfo: [NSLocalizedDescriptionKey: "Request was canceled"])
+        dispatcher.handleRecognitionUpdate(
+            generation: gen1,
+            transcript: "stale text from previous locale",
+            error: staleErr,
+            taskMatchesCurrent: true
+        )
+        XCTAssertTrue(dispatcher.isListening, "Stale generation error must NEVER terminate the active session")
+        XCTAssertNil(dispatcher.errorMessage, "Stale generation error must NEVER surface as errorMessage")
+        XCTAssertEqual(dispatcher.partialTranscript, "@qa run smoke suite", "Stale transcript must NEVER overwrite active transcript")
+        XCTAssertEqual(dispatcher.routedResult?.targetBot?.id, "b2")
+
+        // Mismatched task identity on current generation must also be ignored
+        dispatcher.handleRecognitionUpdate(
+            generation: gen2,
+            transcript: "wrong task transcript",
+            error: staleErr,
+            taskMatchesCurrent: false
+        )
+        XCTAssertTrue(dispatcher.isListening)
+        XCTAssertEqual(dispatcher.partialTranscript, "@qa run smoke suite")
+    }
+
+    @MainActor
+    func testStopListeningAndFinalizeAcceptsTrailingWordsOnlyForFinalizingGeneration() async {
+        let dispatcher = VoiceDispatcher()
+        let gen1 = dispatcher.beginSimulatedListeningForTesting(bots: bots, preferredBot: bots[0])
+        dispatcher.handleRecognitionUpdate(
+            generation: gen1,
+            transcript: "Builder, check",
+            error: nil,
+            taskMatchesCurrent: true
+        )
+
+        // Start async finalization grace window (120ms) and feed trailing words mid-window
+        let finalizeTask = Task { @MainActor in
+            await dispatcher.stopListeningAndFinalize(finalizationGraceMs: 120)
+        }
+        try? await Task.sleep(nanoseconds: 25_000_000)
+
+        // Stale older generation must be rejected during finalization
+        dispatcher.handleRecognitionUpdate(
+            generation: gen1 &- 1,
+            transcript: "stale prior gen",
+            error: nil,
+            taskMatchesCurrent: true
+        )
+        XCTAssertEqual(dispatcher.partialTranscript, "Builder, check")
+
+        // Trailing words from finalizing gen1 ARE accepted, and cancellation errors during grace are ignored
+        let cancelErr = NSError(domain: "kAFAssistantErrorDomain", code: 216, userInfo: [NSLocalizedDescriptionKey: "Cancelled"])
+        dispatcher.handleRecognitionUpdate(
+            generation: gen1,
+            transcript: "Builder, check release build",
+            error: cancelErr,
+            taskMatchesCurrent: true
+        )
+
+        let finalized = await finalizeTask.value
+        XCTAssertEqual(finalized?.targetBot?.id, "b1")
+        XCTAssertEqual(finalized?.prompt, "check release build")
+        XCTAssertNil(dispatcher.errorMessage)
+
+        // Once finalization ends, late callbacks for gen1 are ignored
+        dispatcher.handleRecognitionUpdate(
+            generation: gen1,
+            transcript: "too late",
+            error: nil,
+            taskMatchesCurrent: true
+        )
+        XCTAssertEqual(dispatcher.partialTranscript, "Builder, check release build")
+    }
 }

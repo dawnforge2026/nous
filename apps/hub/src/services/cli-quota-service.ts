@@ -1,3 +1,6 @@
+import { existsSync, realpathSync, statSync } from "node:fs";
+import { homedir } from "node:os";
+import { basename, dirname, extname, isAbsolute, join, resolve, sep } from "node:path";
 import { redactSecrets } from "@nous/knowledge";
 import { probeCustomQuotaProvider } from "@nous/node-runtimes";
 import {
@@ -23,9 +26,10 @@ import {
   type ProviderQuotaResponse,
   type QuotaWindow,
 } from "@nous/protocol";
-import type { NodeRecord } from "@nous/core-engine";
+import { GuardrailError, type NodeRecord } from "@nous/core-engine";
 import type { HubContext } from "../context.js";
 import { NodeRpcError } from "../desktop-cua-helpers.js";
+import { assertSafeOutboundUrl } from "../utils/outbound-url.js";
 import { NodeNotConnectedError } from "../ws/node-bridge.js";
 
 export const RELEASE_CACHE_TTL_MS = 15 * 60_000;
@@ -49,6 +53,188 @@ const MAX_CUSTOM_QUOTA_PROVIDERS = 32;
 
 const SENSITIVE_HEADER_KEY_RE =
   /^(?:proxy-)?authorization$|^cookie$|^set-cookie$|token|api[-_]?key|secret|password|credential/i;
+
+const FORBIDDEN_TOKEN_PATH_SEGMENTS = new Set([
+  ".ssh",
+  ".gnupg",
+  ".aws",
+  ".kube",
+  ".docker",
+  ".git",
+]);
+
+const FORBIDDEN_TOKEN_BASENAMES = new Set([
+  "id_rsa",
+  "id_ed25519",
+  "id_ecdsa",
+  "id_dsa",
+  "authorized_keys",
+  "known_hosts",
+  "shadow",
+  "passwd",
+  "sudoers",
+  "master.passwd",
+  "credentials.env",
+  "profile.json",
+  "hub.sqlite",
+  "hub.sqlite-wal",
+  "hub.sqlite-shm",
+  "hub-relay-ed25519.pem",
+  "node-ed25519.pem",
+]);
+
+const FORBIDDEN_TOKEN_EXTENSIONS = new Set([
+  ".pem",
+  ".key",
+  ".p12",
+  ".pfx",
+  ".jks",
+  ".sqlite",
+  ".sqlite3",
+  ".sqlite-wal",
+  ".sqlite-shm",
+  ".db",
+  ".db-wal",
+  ".db-shm",
+]);
+
+const FORBIDDEN_POSIX_SYSTEM_ROOTS = [
+  "/etc",
+  "/private/etc",
+  "/proc",
+  "/sys",
+  "/dev",
+  "/boot",
+  "/root",
+  "/var/run",
+  "/run",
+  "/var/db",
+  "/private/var/db",
+  "/system",
+  "/usr",
+  "/bin",
+  "/sbin",
+];
+
+function canonicalizePathPreservingMissingTail(inputPath: string): string {
+  const abs = resolve(inputPath);
+  const tail: string[] = [];
+  let cursor = abs;
+  while (true) {
+    if (existsSync(cursor)) {
+      const realBase = realpathSync(cursor);
+      return tail.length > 0 ? join(realBase, ...tail.reverse()) : realBase;
+    }
+    const parent = dirname(cursor);
+    if (parent === cursor) {
+      return abs;
+    }
+    tail.push(basename(cursor));
+    cursor = parent;
+  }
+}
+
+function isUnderCanonicalDir(candidate: string, allowedDir: string): boolean {
+  const isWin = process.platform === "win32";
+  const normCand = isWin ? candidate.toLowerCase() : candidate;
+  const normDir = (isWin ? allowedDir.toLowerCase() : allowedDir).replace(/[\\/]+$/, "");
+  if (!normDir) return false;
+  return normCand.startsWith(`${normDir}${sep}`);
+}
+
+function isForbiddenSystemOrSensitivePath(rawOrCanonical: string): string | null {
+  const normalizedSlashes = rawOrCanonical.replace(/\\/g, "/");
+  const lowerPath = normalizedSlashes.toLowerCase();
+
+  for (const root of FORBIDDEN_POSIX_SYSTEM_ROOTS) {
+    if (lowerPath === root || lowerPath.startsWith(`${root}/`)) {
+      return `sensitive system directory "${root}"`;
+    }
+  }
+  if (/^[a-z]:\/(?:windows|program files(?: \(x86\))?)(?:\/|$)/i.test(lowerPath)) {
+    return "sensitive Windows system directory";
+  }
+
+  const segments = normalizedSlashes
+    .split("/")
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean);
+  for (const seg of segments) {
+    if (FORBIDDEN_TOKEN_PATH_SEGMENTS.has(seg)) {
+      return `sensitive directory segment "${seg}"`;
+    }
+  }
+  const base = segments[segments.length - 1] ?? "";
+  if (FORBIDDEN_TOKEN_BASENAMES.has(base)) {
+    return `sensitive file "${base}"`;
+  }
+  const ext = extname(base).toLowerCase();
+  if (ext && FORBIDDEN_TOKEN_EXTENSIONS.has(ext)) {
+    return `sensitive file extension "${ext}"`;
+  }
+  return null;
+}
+
+function isAllowedRemoteNodeTokenPath(rawPath: string): boolean {
+  const norm = rawPath.replace(/\\/g, "/");
+  // Allow ~/(.nous|.nous-profiles|.config|.local/share/nous|Library/Application Support/nous)/...
+  if (
+    /^~\/(?:\.nous|\.nous-profiles|\.config|\.local\/share\/nous|library\/application support\/nous)\/.+/i.test(
+      norm,
+    )
+  ) {
+    return true;
+  }
+  // Allow POSIX user config/profile directories: /home/<user>/... or /Users/<user>/...
+  if (
+    /^\/(?:home|users)\/[^/]+\/(?:\.nous|\.nous-profiles|\.config|\.local\/share\/nous|library\/application support\/nous)\/.+/i.test(
+      norm,
+    )
+  ) {
+    return true;
+  }
+  // Allow Windows user config/profile directories: C:/Users/<user>/(.nous|.nous-profiles|.config|AppData/(Roaming|Local)/nous)/...
+  if (
+    /^[a-z]:\/users\/[^/]+\/(?:\.nous|\.nous-profiles|\.config|appdata\/(?:roaming|local)\/nous)\/.+/i.test(
+      norm,
+    )
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function buildDefaultAllowedTokenDirs(): string[] {
+  const home = homedir();
+  const candidates: Array<string | undefined> = [
+    join(home, ".nous"),
+    join(home, ".nous-profiles"),
+    join(home, ".config"),
+    join(home, ".local", "share", "nous"),
+    join(home, "Library", "Application Support", "nous"),
+    join(home, "Library", "Application Support", "Nous"),
+    process.env.XDG_CONFIG_HOME?.trim() || undefined,
+    process.env.NOUS_PROFILES_DIR?.trim() || undefined,
+    process.env.NOUS_HOME?.trim() || undefined,
+    process.env.NOUS_CONFIG_DIR?.trim() || undefined,
+    process.env.APPDATA?.trim() ? join(process.env.APPDATA.trim(), "nous") : undefined,
+    process.env.LOCALAPPDATA?.trim() ? join(process.env.LOCALAPPDATA.trim(), "nous") : undefined,
+  ];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const dir of candidates) {
+    if (!dir || !isAbsolute(dir)) continue;
+    const canonical = canonicalizePathPreservingMissingTail(dir);
+    if (!canonical || canonical === "/" || /^[a-zA-Z]:\\?$/.test(canonical)) continue;
+    if (isForbiddenSystemOrSensitivePath(canonical)) continue;
+    const key = process.platform === "win32" ? canonical.toLowerCase() : canonical;
+    if (!seen.has(key)) {
+      seen.add(key);
+      out.push(canonical);
+    }
+  }
+  return out;
+}
 
 const HUB_QUOTA_NODE_STUB = {
   id: HUB_QUOTA_NODE_ID,
@@ -168,6 +354,8 @@ export interface HubCliQuotaServiceOptions {
   jitter?: () => number;
   initialPolicy?: Partial<ProviderQuotaPolicy>;
   backgroundRefreshIntervalMs?: number;
+  allowedTokenDirs?: string[];
+  hubInternalPaths?: string[];
 }
 
 function extractSemver(raw: string | null | undefined): string | null {
@@ -357,6 +545,8 @@ export class HubCliQuotaService {
   private policy: ProviderQuotaPolicy;
   private backgroundTimer: NodeJS.Timeout | null = null;
   private readonly backgroundIntervalMs: number;
+  private readonly extraAllowedTokenDirs: string[];
+  private readonly hubInternalPaths: string[];
 
   constructor(
     private readonly ctx: HubContext,
@@ -374,6 +564,153 @@ export class HubCliQuotaService {
             QUOTA_BACKGROUND_MIN_INTERVAL_MS,
             opts.backgroundRefreshIntervalMs ?? this.policy.backgroundRefreshMinIntervalMs,
           );
+    this.extraAllowedTokenDirs = (opts.allowedTokenDirs ?? [])
+      .filter((d) => typeof d === "string" && d.trim().length > 0 && isAbsolute(d.trim()))
+      .map((d) => canonicalizePathPreservingMissingTail(d.trim()))
+      .filter((d) => d !== "/" && !/^[a-zA-Z]:\\?$/.test(d) && !isForbiddenSystemOrSensitivePath(d));
+    this.hubInternalPaths = (opts.hubInternalPaths ?? [])
+      .filter((p) => typeof p === "string" && p.trim().length > 0)
+      .map((p) => canonicalizePathPreservingMissingTail(p.trim()));
+  }
+
+  private validateCustomProviderSecurity(cfg: CustomQuotaProviderConfig): void {
+    if (cfg.kind !== "http_json") return;
+    try {
+      assertSafeOutboundUrl(cfg.url, {
+        networkBoundary: this.ctx.networkBoundary,
+        label: "Custom quota provider URL",
+      });
+    } catch (err) {
+      if (err instanceof GuardrailError) {
+        throw new CliQuotaHttpError(400, err.code, err.message);
+      }
+      throw err;
+    }
+
+    const tokenPath = cfg.auth?.tokenFilePath;
+    if (tokenPath !== undefined && tokenPath.length > 0) {
+      this.validateTokenFilePath(tokenPath, cfg.scope);
+    }
+  }
+
+  private validateTokenFilePath(rawTokenPath: string, scope: "hub" | "node"): void {
+    const trimmed = rawTokenPath.trim();
+    if (!trimmed) {
+      throw new CliQuotaHttpError(400, "INVALID_TOKEN_FILE_PATH", "auth.tokenFilePath must not be empty");
+    }
+    if (trimmed.includes("\0") || /[\x00-\x1f\x7f]/.test(trimmed)) {
+      throw new CliQuotaHttpError(
+        400,
+        "INVALID_TOKEN_FILE_PATH",
+        "auth.tokenFilePath must not contain NUL bytes or control characters",
+      );
+    }
+    if (/(?:^|[\\/])\.\.(?:[\\/]|$)/.test(trimmed)) {
+      throw new CliQuotaHttpError(
+        400,
+        "INVALID_TOKEN_FILE_PATH",
+        "auth.tokenFilePath must not contain '..' path traversal segments",
+      );
+    }
+
+    const rawForbidden = isForbiddenSystemOrSensitivePath(trimmed);
+    if (rawForbidden) {
+      throw new CliQuotaHttpError(
+        400,
+        "INVALID_TOKEN_FILE_PATH",
+        `auth.tokenFilePath is blocked (${rawForbidden})`,
+      );
+    }
+
+    const allowedDirs = [...buildDefaultAllowedTokenDirs(), ...this.extraAllowedTokenDirs];
+
+    if (scope === "node") {
+      const isTilde = /^~[\\/]/.test(trimmed);
+      const isAbsAnyOs = trimmed.startsWith("/") || /^[a-zA-Z]:[\\/]/.test(trimmed);
+      if (!isTilde && !isAbsAnyOs) {
+        throw new CliQuotaHttpError(
+          400,
+          "INVALID_TOKEN_FILE_PATH",
+          "auth.tokenFilePath must be an absolute path or start with '~/'",
+        );
+      }
+      const matchesExplicitDir =
+        isAbsolute(trimmed) &&
+        allowedDirs.some((dir) =>
+          isUnderCanonicalDir(canonicalizePathPreservingMissingTail(trimmed), dir),
+        );
+      if (!isAllowedRemoteNodeTokenPath(trimmed) && !matchesExplicitDir) {
+        throw new CliQuotaHttpError(
+          400,
+          "INVALID_TOKEN_FILE_PATH",
+          "auth.tokenFilePath must reside under an allowed user config or Nous profile secrets directory",
+        );
+      }
+      return;
+    }
+
+    // Hub-scoped token file: expand ~/, canonicalize via realpathSync, verify containment and regular file type
+    const expanded = /^~[\\/]/.test(trimmed)
+      ? join(homedir(), trimmed.slice(2))
+      : trimmed;
+    if (!isAbsolute(expanded)) {
+      throw new CliQuotaHttpError(
+        400,
+        "INVALID_TOKEN_FILE_PATH",
+        "auth.tokenFilePath must be an absolute path or start with '~/'",
+      );
+    }
+
+    const canonical = canonicalizePathPreservingMissingTail(expanded);
+    const canonicalForbidden = isForbiddenSystemOrSensitivePath(canonical);
+    if (canonicalForbidden) {
+      throw new CliQuotaHttpError(
+        400,
+        "INVALID_TOKEN_FILE_PATH",
+        `auth.tokenFilePath resolves to a blocked location (${canonicalForbidden})`,
+      );
+    }
+
+    const isWin = process.platform === "win32";
+    const normCand = isWin ? canonical.toLowerCase() : canonical;
+    for (const internal of this.hubInternalPaths) {
+      const normInt = (isWin ? internal.toLowerCase() : internal).replace(/[\\/]+$/, "");
+      if (normCand === normInt || normCand.startsWith(`${normInt}${sep}`)) {
+        throw new CliQuotaHttpError(
+          400,
+          "INVALID_TOKEN_FILE_PATH",
+          "auth.tokenFilePath must not reference Hub internal database, artifact, knowledge, or key files",
+        );
+      }
+    }
+
+    if (!allowedDirs.some((dir) => isUnderCanonicalDir(canonical, dir))) {
+      throw new CliQuotaHttpError(
+        400,
+        "INVALID_TOKEN_FILE_PATH",
+        "auth.tokenFilePath must reside under an allowed user config or Nous profile secrets directory",
+      );
+    }
+
+    if (existsSync(canonical)) {
+      let st;
+      try {
+        st = statSync(canonical);
+      } catch {
+        throw new CliQuotaHttpError(
+          400,
+          "INVALID_TOKEN_FILE_PATH",
+          "Unable to stat auth.tokenFilePath",
+        );
+      }
+      if (!st.isFile()) {
+        throw new CliQuotaHttpError(
+          400,
+          "INVALID_TOKEN_FILE_PATH",
+          "auth.tokenFilePath must point to a regular file",
+        );
+      }
+    }
   }
 
   private loadPersistedCustomProviders(): CustomQuotaProviderConfig[] {
@@ -478,6 +815,7 @@ export class HubCliQuotaService {
     }
 
     const saved = validated.data;
+    this.validateCustomProviderSecurity(saved);
     if (existingIdx >= 0) {
       this.customProviders[existingIdx] = saved;
     } else {
@@ -529,6 +867,7 @@ export class HubCliQuotaService {
     }
 
     if (cfg.scope === "hub") {
+      this.validateCustomProviderSecurity(cfg);
       const rawReading = await probeCustomQuotaProvider(cfg, {
         nodeId: HUB_QUOTA_NODE_ID,
         fetchImpl: this.fetchImpl,
@@ -1303,6 +1642,7 @@ export class HubCliQuotaService {
         }
         const task = (async () => {
           try {
+            this.validateCustomProviderSecurity(cfg);
             const rawReading = await probeCustomQuotaProvider(cfg, {
               nodeId: HUB_QUOTA_NODE_ID,
               fetchImpl: this.fetchImpl,
