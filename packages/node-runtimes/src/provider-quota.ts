@@ -12,6 +12,7 @@ import {
   type CustomQuotaCommandProviderConfig,
   type CustomQuotaFieldMap,
   type CustomQuotaHttpProviderConfig,
+  type CustomQuotaNetworkBoundary,
   type CustomQuotaProviderConfig,
   type CustomQuotaScope,
   type NodeProviderQuotaReport,
@@ -65,8 +66,12 @@ export interface QuotaProbeContext {
   spawnProcess?: typeof spawn;
   fetchImpl?: typeof fetch;
   homeDir?: string;
-  /** Optional explicit opt-in to permit private/loopback/link-local targets in custom HTTP quota probes (default: false). */
+  /** Optional explicit opt-in to permit loopback targets (127.0.0.0/8, ::1, localhost) in custom HTTP quota probes (default: false). Cloud metadata & link-local remain always blocked. */
+  allowLoopback?: boolean;
+  /** Optional explicit opt-in to permit loopback & private LAN targets in custom HTTP quota probes (default: false). Cloud metadata & link-local remain always blocked. */
   allowPrivateNetwork?: boolean;
+  /** Optional Hub network boundary (`local_only` | `intranet_only` | `lan` | `lan_with_relay` | `public_only`) to derive consistent loopback/LAN/public SSRF policy while always blocking cloud metadata & link-local. */
+  networkBoundary?: CustomQuotaNetworkBoundary;
   /** Optional DNS lookup override for deterministic SSRF testing. */
   lookupDns?: (hostname: string) => Promise<string[]>;
   /** Optional active profile directory to confine `tokenFilePath` and block sibling `~/.nous-profiles/*` access. */
@@ -1598,94 +1603,330 @@ function isDisallowedTokenFilePath(
   return false;
 }
 
-function isPrivateOrBlockedIpAddress(rawIp: string): boolean {
+function parseQuotaIpv4Octets(ip: string): [number, number, number, number] | null {
+  const parts = ip.split(".");
+  if (parts.length !== 4) return null;
+  const nums: number[] = [];
+  for (const part of parts) {
+    if (!/^\d{1,3}$/.test(part)) return null;
+    const n = Number(part);
+    if (!Number.isInteger(n) || n < 0 || n > 255) return null;
+    nums.push(n);
+  }
+  return [nums[0]!, nums[1]!, nums[2]!, nums[3]!];
+}
+
+function parseQuotaIpv6Words(rawIp: string): number[] | null {
+  const noZone = rawIp.split("%")[0]?.trim().toLowerCase() ?? "";
+  if (!noZone) return null;
+  let normalized = noZone;
+  if (normalized.includes(".")) {
+    const lastColon = normalized.lastIndexOf(":");
+    if (lastColon < 0) return null;
+    const v4 = parseQuotaIpv4Octets(normalized.slice(lastColon + 1));
+    if (!v4) return null;
+    const hi = ((v4[0] << 8) | v4[1]).toString(16);
+    const lo = ((v4[2] << 8) | v4[3]).toString(16);
+    normalized = `${normalized.slice(0, lastColon + 1)}${hi}:${lo}`;
+  }
+  const halves = normalized.split("::");
+  if (halves.length > 2) return null;
+  let groups: string[];
+  if (halves.length === 2) {
+    const left = halves[0] ? halves[0].split(":") : [];
+    const right = halves[1] ? halves[1].split(":") : [];
+    const missing = 8 - left.length - right.length;
+    if (missing < 1) return null;
+    groups = [...left, ...Array<string>(missing).fill("0"), ...right];
+  } else {
+    groups = normalized.split(":");
+    if (groups.length !== 8) return null;
+  }
+  const words: number[] = [];
+  for (const g of groups) {
+    if (!/^[0-9a-f]{1,4}$/.test(g)) return null;
+    words.push(Number.parseInt(g, 16));
+  }
+  return words;
+}
+
+function extractQuotaEmbeddedIpv4(w: number[]): [number, number, number, number] | null {
+  const isV4Mapped = w.slice(0, 5).every((x) => x === 0) && w[5] === 0xffff;
+  const isV4Compat = w.slice(0, 6).every((x) => x === 0) && (w[6]! !== 0 || w[7]! > 1);
+  const isNat64 = w[0] === 0x0064 && w[1] === 0xff9b && w.slice(2, 6).every((x) => x === 0);
+  if (!isV4Mapped && !isV4Compat && !isNat64) return null;
+  return [
+    (w[6]! >> 8) & 0xff,
+    w[6]! & 0xff,
+    (w[7]! >> 8) & 0xff,
+    w[7]! & 0xff,
+  ];
+}
+
+function isAlwaysBlockedQuotaIpv4(a: number, b: number, c: number, d: number): boolean {
+  // 0.0.0.0/8 (unspecified), 169.254.0.0/16 (link-local & AWS/GCP/Azure IMDS),
+  // 100.100.100.200 (Alibaba Cloud IMDS), >= 224 (multicast / reserved)
+  return (
+    a === 0 ||
+    (a === 169 && b === 254) ||
+    (a === 100 && b === 100 && c === 100 && d === 200) ||
+    a >= 224
+  );
+}
+
+function isAlwaysBlockedQuotaMetadataHost(host: string): boolean {
+  return (
+    host === "metadata" ||
+    host === "metadata.google.internal" ||
+    host.endsWith(".metadata.google.internal") ||
+    host === "metadata.goog" ||
+    host.endsWith(".metadata.goog") ||
+    host === "metadata.azure.internal" ||
+    host === "instance-data" ||
+    host.startsWith("instance-data.") ||
+    host.endsWith(".instance-data")
+  );
+}
+
+export function isAlwaysBlockedQuotaIp(rawIp: string): boolean {
   const cleaned = rawIp.trim().toLowerCase().replace(/^\[|\]$/g, "").split("%")[0] ?? "";
   const ipVer = isIP(cleaned);
   if (ipVer === 4) {
-    const parts = cleaned.split(".").map((p) => Number.parseInt(p, 10));
-    if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
-      return true;
-    }
-    const [a, b] = parts as [number, number, number, number];
-    if (a === 0) return true; // 0.0.0.0/8
-    if (a === 10) return true; // 10.0.0.0/8 (RFC1918)
-    if (a === 127) return true; // 127.0.0.0/8 (loopback)
-    if (a === 169 && b === 254) return true; // 169.254.0.0/16 (link-local / cloud metadata)
-    if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12 (RFC1918)
-    if (a === 192 && b === 168) return true; // 192.168.0.0/16 (RFC1918)
-    if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 (CGNAT)
-    if (a >= 224) return true; // multicast / reserved
-    return false;
+    const octets = parseQuotaIpv4Octets(cleaned);
+    return !octets || isAlwaysBlockedQuotaIpv4(octets[0], octets[1], octets[2], octets[3]);
   }
   if (ipVer === 6) {
-    // Expand IPv4-mapped IPv6 addresses like `::ffff:127.0.0.1` or `::ffff:7f00:1`
-    const v4MappedDotted = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/i.exec(cleaned);
-    if (v4MappedDotted?.[1]) {
-      return isPrivateOrBlockedIpAddress(v4MappedDotted[1]);
-    }
-    const v4MappedHex = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i.exec(cleaned);
-    if (v4MappedHex?.[1] && v4MappedHex?.[2]) {
-      const hi = Number.parseInt(v4MappedHex[1], 16);
-      const lo = Number.parseInt(v4MappedHex[2], 16);
-      const v4 = `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
-      return isPrivateOrBlockedIpAddress(v4);
-    }
-    if (cleaned === "::" || cleaned === "::1" || cleaned === "0:0:0:0:0:0:0:0" || cleaned === "0:0:0:0:0:0:0:1") {
+    const w = parseQuotaIpv6Words(cleaned);
+    if (!w) return true;
+    if (w.every((x) => x === 0)) return true; // :: unspecified
+    if ((w[0]! & 0xffc0) === 0xfe80) return true; // fe80::/10 link-local
+    if ((w[0]! & 0xff00) === 0xff00) return true; // ff00::/8 multicast
+    // AWS EC2 IPv6 IMDS fd00:ec2::254
+    if (
+      w[0] === 0xfd00 &&
+      w[1] === 0x0ec2 &&
+      w[2] === 0 &&
+      w[3] === 0 &&
+      w[4] === 0 &&
+      w[5] === 0 &&
+      w[6] === 0 &&
+      w[7] === 0x0254
+    ) {
       return true;
     }
-    const firstHextetStr = cleaned.split(":")[0] || "0";
-    const firstHextet = Number.parseInt(firstHextetStr, 16);
-    if (!Number.isFinite(firstHextet)) return true;
-    // fc00::/7 (Unique Local Addresses, includes fd00:ec2::254 AWS IPv6 IMDS)
-    if ((firstHextet & 0xfe00) === 0xfc00) return true;
-    // fe80::/10 (Link-local)
-    if ((firstHextet & 0xffc0) === 0xfe80) return true;
-    // ff00::/8 (Multicast)
-    if ((firstHextet & 0xff00) === 0xff00) return true;
+    // Deprecated IPv4-translated SIIT prefix ::ffff:0:0:0/96
+    if (w.slice(0, 4).every((x) => x === 0) && w[4] === 0xffff && w[5] === 0) return true;
+    const embedded = extractQuotaEmbeddedIpv4(w);
+    if (embedded && isAlwaysBlockedQuotaIpv4(embedded[0], embedded[1], embedded[2], embedded[3])) {
+      return true;
+    }
     return false;
   }
   return false;
+}
+
+function isLoopbackQuotaIp(rawIp: string): boolean {
+  const cleaned = rawIp.trim().toLowerCase().replace(/^\[|\]$/g, "").split("%")[0] ?? "";
+  const ipVer = isIP(cleaned);
+  if (ipVer === 4) {
+    const octets = parseQuotaIpv4Octets(cleaned);
+    return Boolean(octets && octets[0] === 127);
+  }
+  if (ipVer === 6) {
+    const w = parseQuotaIpv6Words(cleaned);
+    if (!w) return false;
+    if (w.slice(0, 7).every((x) => x === 0) && w[7] === 1) return true;
+    const embedded = extractQuotaEmbeddedIpv4(w);
+    return Boolean(embedded && embedded[0] === 127);
+  }
+  return false;
+}
+
+function isPrivateLanQuotaIp(rawIp: string): boolean {
+  const cleaned = rawIp.trim().toLowerCase().replace(/^\[|\]$/g, "").split("%")[0] ?? "";
+  const ipVer = isIP(cleaned);
+  const checkPrivateV4 = (a: number, b: number): boolean =>
+    a === 10 ||
+    (a === 172 && b >= 16 && b <= 31) ||
+    (a === 192 && b === 168) ||
+    (a === 100 && b >= 64 && b <= 127);
+  if (ipVer === 4) {
+    const octets = parseQuotaIpv4Octets(cleaned);
+    return Boolean(octets && checkPrivateV4(octets[0], octets[1]));
+  }
+  if (ipVer === 6) {
+    const w = parseQuotaIpv6Words(cleaned);
+    if (!w) return false;
+    // fc00::/7 Unique Local Address (fd00:ec2::254 is already always-blocked above)
+    if ((w[0]! & 0xfe00) === 0xfc00) return true;
+    const embedded = extractQuotaEmbeddedIpv4(w);
+    return Boolean(embedded && checkPrivateV4(embedded[0], embedded[1]));
+  }
+  return false;
+}
+
+function isIntranetQuotaHostname(host: string): boolean {
+  if (host === "localhost" || host.endsWith(".localhost")) return true;
+  if (!host.includes(".")) return true;
+  return (
+    host.endsWith(".local") ||
+    host.endsWith(".internal") ||
+    host.endsWith(".intranet") ||
+    host.endsWith(".lan") ||
+    host.endsWith(".corp") ||
+    host.endsWith(".home.arpa")
+  );
+}
+
+interface ResolvedQuotaSsrfPolicy {
+  allowLoopback: boolean;
+  allowPrivateNetwork: boolean;
+  allowPublic: boolean;
+}
+
+export function resolveQuotaSsrfPolicy(
+  ctx: Pick<QuotaProbeContext, "networkBoundary" | "allowLoopback" | "allowPrivateNetwork">,
+): ResolvedQuotaSsrfPolicy {
+  switch (ctx.networkBoundary) {
+    case "local_only":
+      return { allowLoopback: true, allowPrivateNetwork: false, allowPublic: false };
+    case "intranet_only":
+      return { allowLoopback: true, allowPrivateNetwork: true, allowPublic: false };
+    case "lan":
+    case "lan_with_relay":
+      return { allowLoopback: true, allowPrivateNetwork: true, allowPublic: true };
+    case "public_only":
+      return { allowLoopback: false, allowPrivateNetwork: false, allowPublic: true };
+    default: {
+      const allowPrivate = ctx.allowPrivateNetwork === true;
+      const allowLoopback = ctx.allowLoopback === true || allowPrivate;
+      return { allowLoopback, allowPrivateNetwork: allowPrivate, allowPublic: true };
+    }
+  }
+}
+
+function evaluateQuotaIpAgainstPolicy(
+  ip: string,
+  policy: ResolvedQuotaSsrfPolicy,
+  viaDns: boolean,
+): { ok: true } | { ok: false; reason: string; message: string } {
+  if (isAlwaysBlockedQuotaIp(ip)) {
+    return {
+      ok: false,
+      reason: "ssrf_blocked",
+      message: viaDns
+        ? "Custom quota endpoint hostname resolved to a blocked cloud metadata, link-local, or unspecified IP address."
+        : "Custom quota endpoint targets a blocked cloud metadata, link-local, or unspecified IP address.",
+    };
+  }
+  if (isLoopbackQuotaIp(ip)) {
+    if (!policy.allowLoopback) {
+      return {
+        ok: false,
+        reason: "ssrf_blocked",
+        message: viaDns
+          ? "Custom quota endpoint hostname resolved to a blocked loopback IP address."
+          : "Custom quota endpoint targets a blocked loopback IP address.",
+      };
+    }
+    return { ok: true };
+  }
+  if (isPrivateLanQuotaIp(ip)) {
+    if (!policy.allowPrivateNetwork) {
+      return {
+        ok: false,
+        reason: "ssrf_blocked",
+        message: viaDns
+          ? "Custom quota endpoint hostname resolved to a blocked private network IP address."
+          : "Custom quota endpoint targets a blocked private network IP address.",
+      };
+    }
+    return { ok: true };
+  }
+  if (!policy.allowPublic) {
+    return {
+      ok: false,
+      reason: "ssrf_blocked",
+      message: viaDns
+        ? "Custom quota endpoint hostname resolved to a public IP address blocked by the active network boundary."
+        : "Custom quota endpoint targets a public IP address blocked by the active network boundary.",
+    };
+  }
+  return { ok: true };
 }
 
 async function checkQuotaUrlSsrf(
   parsedUrl: URL,
   ctx: QuotaProbeContext,
 ): Promise<{ ok: true } | { ok: false; reason: string; message: string }> {
-  if (ctx.allowPrivateNetwork === true) {
-    return { ok: true };
-  }
-
-  const rawHost = parsedUrl.hostname.trim().toLowerCase().replace(/\.$/, "");
+  const policy = resolveQuotaSsrfPolicy(ctx);
+  const rawHost = parsedUrl.hostname.trim().toLowerCase().replace(/\.+$/, "");
   const hostNoBrackets = rawHost.replace(/^\[|\]$/g, "");
   if (!hostNoBrackets) {
     return { ok: false, reason: "ssrf_blocked", message: "Custom quota URL hostname is empty." };
   }
 
-  if (
-    hostNoBrackets === "localhost" ||
-    hostNoBrackets.endsWith(".localhost") ||
-    hostNoBrackets === "metadata.google.internal" ||
-    hostNoBrackets === "metadata.goog"
-  ) {
+  // Always block cloud metadata hostnames regardless of loopback/private/boundary allowance
+  if (isAlwaysBlockedQuotaMetadataHost(hostNoBrackets)) {
     return {
       ok: false,
       reason: "ssrf_blocked",
-      message: "Custom quota endpoint targets a blocked local or metadata host.",
+      message: "Custom quota endpoint targets a blocked cloud metadata host.",
     };
   }
 
   if (isIP(hostNoBrackets) !== 0) {
-    if (isPrivateOrBlockedIpAddress(hostNoBrackets)) {
+    return evaluateQuotaIpAgainstPolicy(hostNoBrackets, policy, false);
+  }
+
+  const isLocalhostName =
+    hostNoBrackets === "localhost" || hostNoBrackets.endsWith(".localhost");
+  if (isLocalhostName) {
+    if (!policy.allowLoopback) {
       return {
         ok: false,
         reason: "ssrf_blocked",
-        message: "Custom quota endpoint targets a blocked private, loopback, or link-local IP address.",
+        message: "Custom quota endpoint targets a blocked loopback host.",
       };
+    }
+    if (ctx.lookupDns) {
+      let resolvedIps: string[];
+      try {
+        resolvedIps = await ctx.lookupDns(hostNoBrackets);
+      } catch {
+        return {
+          ok: false,
+          reason: "dns_error",
+          message: "Unable to resolve custom quota endpoint hostname.",
+        };
+      }
+      for (const ip of resolvedIps) {
+        const res = evaluateQuotaIpAgainstPolicy(ip, policy, true);
+        if (!res.ok) return res;
+      }
     }
     return { ok: true };
   }
 
-  // Resolve DNS when using real network fetch or when an explicit DNS resolver hook is supplied.
+  // Boundary host checks before/without DNS resolution (e.g. deterministic mocked fetch tests)
+  if (!policy.allowPublic && !policy.allowPrivateNetwork) {
+    // local_only permits loopback hostnames/IPs only
+    return {
+      ok: false,
+      reason: "ssrf_blocked",
+      message: "Custom quota endpoint host is blocked under local_only network boundary (loopback targets only).",
+    };
+  }
+  if (!policy.allowPublic && !isIntranetQuotaHostname(hostNoBrackets) && !ctx.lookupDns && ctx.fetchImpl) {
+    return {
+      ok: false,
+      reason: "ssrf_blocked",
+      message: "Custom quota endpoint host is blocked under intranet_only network boundary.",
+    };
+  }
+
+  // Always resolve DNS when using real network fetch or when an explicit DNS resolver hook is supplied,
+  // even when loopback/private LAN is permitted, so DNS rebinding to cloud IMDS/link-local is always caught.
   if (ctx.lookupDns || !ctx.fetchImpl) {
     let resolvedIps: string[];
     try {
@@ -1711,13 +1952,8 @@ async function checkQuotaUrlSsrf(
       };
     }
     for (const ip of resolvedIps) {
-      if (isPrivateOrBlockedIpAddress(ip)) {
-        return {
-          ok: false,
-          reason: "ssrf_blocked",
-          message: "Custom quota endpoint hostname resolved to a blocked private or loopback IP address.",
-        };
-      }
+      const res = evaluateQuotaIpAgainstPolicy(ip, policy, true);
+      if (!res.ok) return res;
     }
   }
 
@@ -2366,7 +2602,9 @@ export async function probeCustomQuotaProvider(
     spawnProcess: opts.spawnProcess,
     fetchImpl: opts.fetchImpl,
     homeDir: opts.homeDir,
+    allowLoopback: opts.allowLoopback,
     allowPrivateNetwork: opts.allowPrivateNetwork,
+    networkBoundary: opts.networkBoundary,
     lookupDns: opts.lookupDns,
     profileRoot: opts.profileRoot,
     allowedTokenFileRoots: opts.allowedTokenFileRoots,
@@ -2389,7 +2627,9 @@ export interface ProbeNodeProviderQuotaOptions {
   spawnProcess?: typeof spawn;
   fetchImpl?: typeof fetch;
   homeDir?: string;
+  allowLoopback?: boolean;
   allowPrivateNetwork?: boolean;
+  networkBoundary?: CustomQuotaNetworkBoundary;
   lookupDns?: (hostname: string) => Promise<string[]>;
   profileRoot?: string;
   allowedTokenFileRoots?: string[];
@@ -2437,7 +2677,9 @@ export async function probeNodeProviderQuota(
     spawnProcess: opts.spawnProcess,
     fetchImpl: opts.fetchImpl,
     homeDir: opts.homeDir,
+    allowLoopback: opts.allowLoopback,
     allowPrivateNetwork: opts.allowPrivateNetwork,
+    networkBoundary: opts.networkBoundary,
     lookupDns: opts.lookupDns,
     profileRoot: opts.profileRoot,
     allowedTokenFileRoots: opts.allowedTokenFileRoots,

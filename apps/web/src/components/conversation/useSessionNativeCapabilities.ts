@@ -51,6 +51,9 @@ export function formatProviderShortBadge(provider?: string | null): string {
   if (norm.includes("antigravity") || norm === "agy" || norm.startsWith("agy-") || norm.includes("gemini")) {
     return "AGY";
   }
+  if (norm === "pi" || norm === "pi-acp" || norm === "nous-pi-acp" || norm.startsWith("pi-")) {
+    return "Pi";
+  }
   if (norm.includes("claude")) {
     return "Claude";
   }
@@ -131,6 +134,18 @@ export function mergeLiveNativeSnapshot(
       upgradingFromFallback || incoming.extraConfigOptions.length > 0
         ? incoming.extraConfigOptions
         : prev.extraConfigOptions,
+    availableModels:
+      incoming.availableModels && incoming.availableModels.length > 0
+        ? incoming.availableModels
+        : upgradingFromFallback
+          ? incoming.availableModels
+          : prev.availableModels,
+    availableEfforts:
+      incoming.availableEfforts && incoming.availableEfforts.length > 0
+        ? incoming.availableEfforts
+        : upgradingFromFallback
+          ? incoming.availableEfforts
+          : prev.availableEfforts,
   };
 }
 
@@ -218,25 +233,71 @@ export function isActiveGoalState(goal?: SessionNativeGoalState | null): boolean
   );
 }
 
+export const STANDARD_EFFORT_LEVELS = ["low", "medium", "high", "xhigh"] as const;
+export const PI_EFFORT_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh"] as const;
 export const ALL_EFFORT_LEVELS = ["low", "medium", "high", "xhigh", "max"] as const;
 
 export function resolveEffortChoices(
   provider?: string | null,
   currentEffort?: string | null,
+  advertisedEfforts?: readonly string[] | null,
 ): readonly string[] {
   const norm = (provider ?? "").trim().toLowerCase();
   const cur = (currentEffort ?? "").trim().toLowerCase();
-  if (
-    cur === "max" ||
-    norm.includes("claude") ||
-    norm.includes("antigravity") ||
-    norm === "agy" ||
-    norm.startsWith("agy-") ||
-    norm.includes("codex")
-  ) {
-    return ALL_EFFORT_LEVELS;
+
+  if (Array.isArray(advertisedEfforts) && advertisedEfforts.length > 0) {
+    const out: string[] = [];
+    const seen = new Set<string>();
+    for (const item of advertisedEfforts) {
+      const val = String(item ?? "").trim().toLowerCase();
+      if (!val || seen.has(val)) continue;
+      seen.add(val);
+      out.push(val);
+    }
+    if (out.length > 0) {
+      if (cur && !seen.has(cur)) {
+        out.push(cur);
+      }
+      return out;
+    }
   }
-  return ["low", "medium", "high", "xhigh", "max"] as const;
+
+  const base: readonly string[] =
+    norm === "pi" || norm === "pi-acp" || norm === "nous-pi-acp" || norm.startsWith("pi-")
+      ? PI_EFFORT_LEVELS
+      : STANDARD_EFFORT_LEVELS;
+
+  if (cur && !base.includes(cur)) {
+    return [...base, cur];
+  }
+  return base;
+}
+
+/**
+ * Reconciles an existing effort value against a target provider's allowed effort choices
+ * when switching providers (e.g. clamping `"max"` -> `"xhigh"`, or `"off"`/`"minimal"` -> `"low"`).
+ */
+export function reconcileEffortForProvider(
+  currentEffort: string | null | undefined,
+  targetProvider: string,
+  targetAdvertisedEfforts?: readonly string[] | null,
+): string {
+  const choices = resolveEffortChoices(targetProvider, null, targetAdvertisedEfforts);
+  const cur = (currentEffort ?? "").trim().toLowerCase();
+  if (cur && choices.includes(cur)) {
+    return cur;
+  }
+  if (cur === "max") {
+    if (choices.includes("xhigh")) return "xhigh";
+    if (choices.includes("high")) return "high";
+  }
+  if (cur === "off" || cur === "minimal") {
+    if (choices.includes("low")) return "low";
+  }
+  if (cur === "xhigh" && !choices.includes("xhigh")) {
+    if (choices.includes("high")) return "high";
+  }
+  return choices.includes("medium") ? "medium" : (choices[0] ?? "medium");
 }
 
 export function shouldClearCompactingOnLifecycleChange(params: {
@@ -284,7 +345,7 @@ export function useSessionNativeCapabilities({
   const sessionRef = useRef(session);
   sessionRef.current = session;
 
-  // Initial + session/provider switch fetch
+  // Initial + session/provider/model switch fetch
   useEffect(() => {
     if (!hubUrl || !activeStreamSessionId) {
       setSnapshot(null);
@@ -305,7 +366,7 @@ export function useSessionNativeCapabilities({
       cancelled = true;
       ctrl.abort();
     };
-  }, [hubUrl, activeStreamSessionId, session.provider, session.nodeId]);
+  }, [hubUrl, activeStreamSessionId, session.provider, session.model, session.nodeId]);
 
   // Live /ws/ui `session_native_meta` & `compaction_update` subscriptions
   useEffect(() => {

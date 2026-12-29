@@ -634,7 +634,124 @@ await acp
       expect(missingAdapter.warmProcessCount).toBe(0);
     } finally {
       await unauthAdapter.dispose();
-      await missingAdapter.dispose();
+    }
+  });
+
+  it("extracts live availableModels and model-specific availableEfforts on session/new and session/set_config_option", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "nous-acp-live-model-efforts-"));
+    tempDirs.push(dir);
+    const req = createRequire(import.meta.url);
+    const sdkUrl = pathToFileURL(req.resolve("@agentclientprotocol/sdk")).href;
+    const agentScript = join(dir, "agy-model-efforts-mock.mjs");
+
+    writeFileSync(
+      agentScript,
+      `
+import * as acp from ${JSON.stringify(sdkUrl)};
+import { Readable, Writable } from "node:stream";
+
+const stream = acp.ndJsonStream(
+  Writable.toWeb(process.stdout),
+  Readable.toWeb(process.stdin),
+);
+
+let currentModel = "gemini-3-pro";
+let currentEffort = "high";
+
+const makeConfigOptions = () => [
+  {
+    id: "model",
+    name: "Model",
+    category: "model",
+    type: "select",
+    currentValue: currentModel,
+    options: [
+      { value: "gemini-3-pro", name: "Gemini 3 Pro" },
+      { value: "gemini-3-flash", name: "Gemini 3 Flash" },
+    ],
+  },
+  {
+    id: "thought_level",
+    name: "Thinking Effort",
+    category: "thought_level",
+    type: "select",
+    currentValue: currentEffort,
+    options:
+      currentModel === "gemini-3-flash"
+        ? [
+            { value: "low", name: "Low" },
+            { value: "medium", name: "Medium" },
+            { value: "high", name: "High" },
+          ]
+        : [
+            { value: "low", name: "Low" },
+            { value: "medium", name: "Medium" },
+            { value: "high", name: "High" },
+            { value: "xhigh", name: "Extra High" },
+          ],
+  },
+];
+
+await acp
+  .agent({ name: "agy-model-efforts-mock", version: "1.0.0" })
+  .onRequest(acp.methods.agent.initialize, async () => ({
+    protocolVersion: acp.PROTOCOL_VERSION,
+    agentCapabilities: {},
+    agentInfo: { name: "agy-model-efforts-mock", version: "1.0.0" },
+  }))
+  .onRequest(acp.methods.agent.session.new, async () => ({
+    sessionId: "sess-agy-1",
+    configOptions: makeConfigOptions(),
+  }))
+  .onRequest(acp.methods.agent.session.setConfigOption, async (ctx) => {
+    if (ctx.params.configId === "model") currentModel = ctx.params.value;
+    if (ctx.params.configId === "thought_level") currentEffort = ctx.params.value;
+    return { configOptions: makeConfigOptions() };
+  })
+  .onRequest(acp.methods.agent.session.prompt, async (ctx) => {
+    await ctx.client.notify(acp.methods.client.session.update, {
+      sessionId: ctx.params.sessionId,
+      update: {
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: "ok:" + currentModel },
+      },
+    });
+    return { stopReason: "end_turn" };
+  })
+  .connect(stream).closed;
+`,
+      "utf-8",
+    );
+
+    const adapter = new AcpProviderAdapter({
+      id: "agy-acp",
+      command: process.execPath,
+      args: [agentScript],
+      initializeTimeoutMs: 10_000,
+    });
+
+    try {
+      const probed = await adapter.probeNativeCapabilities({ cwd: dir });
+      expect(probed?.availableModels?.map((m) => m.id)).toEqual(["gemini-3-pro", "gemini-3-flash"]);
+      expect(probed?.availableEfforts).toEqual(["low", "medium", "high", "xhigh"]);
+
+      const turn = await adapter.runTurn({
+        cwd: dir,
+        prompt: "hello",
+        onEvent: () => undefined,
+      });
+      expect(turn.nativeCapabilities?.availableEfforts).toEqual(["low", "medium", "high", "xhigh"]);
+
+      // Switching model via setSessionConfigOption immediately refreshes that model's exact effort list!
+      const switched = await adapter.setSessionConfigOption({
+        nativeSessionRef: turn.sessionId,
+        configId: "model",
+        value: "gemini-3-flash",
+      });
+      expect(switched.applied).toBe(true);
+      expect(switched.snapshot?.availableEfforts).toEqual(["low", "medium", "high"]);
+    } finally {
+      await adapter.dispose();
     }
   });
 });

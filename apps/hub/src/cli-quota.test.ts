@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import WebSocket from "ws";
 import { generateEd25519KeyPair, signChallenge } from "./auth.js";
 import { HubServer } from "./hub-server.js";
+import { resolveLatestReleaseLookupSpec } from "./services/cli-quota-service.js";
 
 interface MockNodeConnection {
   ws: WebSocket;
@@ -998,5 +999,60 @@ describe("Hub CLI Version Audit & Account-Safe Provider Quota", () => {
       await fetch(`${hub.baseUrl}/api/v1/cli-quota/custom-providers`, { headers })
     ).json() as { providers: Array<{ id: string }> };
     expect(listAfterDel.providers.map((p) => p.id)).toEqual(["node-local-pool"]);
+  });
+
+  it("queries npm latest for @earendil-works/pi-coding-agent for embedded nous-pi-acp and standalone pi CLI entries", () => {
+    const embeddedSpec = resolveLatestReleaseLookupSpec(
+      {
+        id: "nous-pi-acp",
+        displayName: "Pi (Embedded SDK)",
+        category: "acp_adapter",
+        providerId: "pi-acp",
+        installed: true,
+        installedVersion: "1.12.0",
+        latestVersion: null,
+        status: "unknown",
+        installSource: "acp_package",
+        npmPackage: "@earendil-works/pi-coding-agent",
+        writable: false,
+        updatePlan: {
+          runnable: false,
+          command: "Upgrade Nous runtime",
+          execArgs: [],
+          note: "Embedded Pi SDK ships with Nous runtime.",
+        },
+        checkedAt: 1_700_000_000_000,
+      },
+      "linux",
+      "x64",
+    );
+    expect(embeddedSpec).toEqual({
+      url: "https://registry.npmjs.org/%40earendil-works%2Fpi-coding-agent/latest",
+      parser: "npm_latest",
+    });
+
+    const standaloneSpec = resolveLatestReleaseLookupSpec(
+      {
+        id: "pi",
+        displayName: "Pi CLI",
+        category: "agent_cli",
+        providerId: "pi-acp",
+        installed: true,
+        installedVersion: "1.12.0",
+        latestVersion: null,
+        status: "unknown",
+        installSource: "npm_global",
+        npmPackage: "@earendil-works/pi-coding-agent",
+        writable: true,
+        updatePlan: null,
+        checkedAt: 1_700_000_000_000,
+      },
+      "darwin",
+      "arm64",
+    );
+    expect(standaloneSpec).toEqual({
+      url: "https://registry.npmjs.org/%40earendil-works%2Fpi-coding-agent/latest",
+      parser: "npm_latest",
+    });
   });
 });

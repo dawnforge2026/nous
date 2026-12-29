@@ -1,5 +1,6 @@
 #!/usr/bin/env node
-import { realpathSync } from "node:fs";
+import { readFileSync, realpathSync } from "node:fs";
+import { createRequire } from "node:module";
 import { homedir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import { Readable, Writable } from "node:stream";
@@ -7,6 +8,20 @@ import { fileURLToPath } from "node:url";
 import type { PiMcpExposure } from "@nous/protocol";
 
 export const CLI_VERSION = "0.9.0";
+
+export function readEmbeddedPiSdkVersion(): string | null {
+  try {
+    const req = createRequire(import.meta.url);
+    const pkgPath = req.resolve("@earendil-works/pi-coding-agent/package.json");
+    const parsed = JSON.parse(readFileSync(pkgPath, "utf-8")) as { version?: unknown };
+    if (typeof parsed.version === "string" && parsed.version.trim()) {
+      return parsed.version.trim();
+    }
+  } catch {
+    // ignore
+  }
+  return null;
+}
 
 export interface ParsedPiAcpCliArgs {
   version: boolean;
@@ -119,7 +134,9 @@ async function main(): Promise<void> {
   const parsed = parsePiAcpCliArgs(process.argv.slice(2));
 
   if (parsed.version) {
-    process.stdout.write(`nous-pi-acp ${CLI_VERSION}\n`);
+    const piSdkVersion = readEmbeddedPiSdkVersion();
+    const suffix = piSdkVersion ? ` (@earendil-works/pi-coding-agent ${piSdkVersion})` : "";
+    process.stdout.write(`nous-pi-acp ${CLI_VERSION}${suffix}\n`);
     process.exit(0);
   }
 

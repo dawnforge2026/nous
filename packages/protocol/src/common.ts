@@ -86,7 +86,7 @@ export const ProviderCapabilitiesSchema = z.object({
 });
 export type ProviderCapabilities = z.infer<typeof ProviderCapabilitiesSchema>;
 
-export const EffortLevelSchema = z.enum(["low", "medium", "high", "xhigh", "max"]);
+export const EffortLevelSchema = z.enum(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
 export type EffortLevel = z.infer<typeof EffortLevelSchema>;
 
 export const SessionStatusSchema = z.enum([

@@ -12,6 +12,7 @@ import {
   ProviderFailoverEventPayloadSchema,
 } from "./failover.js";
 import {
+  ProviderCapabilityModelOptionSchema,
   ProviderExtraConfigOptionSchema,
   ProviderModeSchema,
   ProviderSlashCommandSchema,
@@ -60,6 +61,8 @@ export const NativeMetaEventSchema = z.object({
   availableModes: z.array(ProviderModeSchema).optional(),
   currentModeId: z.string().nullable().optional(),
   extraConfigOptions: z.array(ProviderExtraConfigOptionSchema).optional(),
+  availableModels: z.array(ProviderCapabilityModelOptionSchema).optional(),
+  availableEfforts: z.array(z.string().min(1)).optional(),
   supportsCompact: z.boolean().optional(),
   goalState: SessionNativeGoalStateSchema.nullable().optional(),
   updatedAt: z.number().int().nonnegative(),

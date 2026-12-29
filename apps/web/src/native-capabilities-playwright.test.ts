@@ -235,6 +235,7 @@ describe("@nous/web real-browser Playwright E2E: ACP Native Slash Picker, Pure P
           ],
         },
       ],
+      availableEfforts: ["low", "medium", "high", "xhigh", "max"],
       supportsCompact: true,
       updatedAt: Date.now(),
     };

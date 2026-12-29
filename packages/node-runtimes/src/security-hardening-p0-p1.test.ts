@@ -737,4 +737,104 @@ describe("@nous/node-runtimes P0/P1 security & reliability hardening", () => {
       expect(totalCalls).toBe(3);
     });
   });
+
+  describe("Custom Quota SSRF boundary policy: loopback/LAN vs always-blocked IMDS & DNS rebinding", () => {
+    it("permits loopback/LAN according to networkBoundary while always blocking cloud metadata, link-local, and DNS rebinding to IMDS", async () => {
+      const fetchSpy = vi.fn(async () =>
+        new Response(
+          JSON.stringify({
+            planType: "LocalPool",
+            windows: [{ id: "w1", label: "Local", remainingPercent: 88 }],
+          }),
+          { status: 200 },
+        ),
+      );
+      const makeCfg = (url: string) => ({
+        id: "loopback-pool",
+        displayName: "Loopback Pool",
+        enabled: true,
+        scope: "hub" as const,
+        kind: "http_json" as const,
+        url,
+        method: "GET" as const,
+        timeoutMs: 5_000,
+        responseFormat: "nous_v1" as const,
+      });
+
+      // 1. Loopback succeeds under local_only, intranet_only, and lan_with_relay; blocked under public_only
+      for (const boundary of ["local_only", "intranet_only", "lan_with_relay"] as const) {
+        const res = await probeCustomQuotaProvider(makeCfg("http://127.0.0.1:18790/v1/quota"), {
+          fetchImpl: fetchSpy as unknown as typeof fetch,
+          networkBoundary: boundary,
+          now: () => 1_700_000_000_000,
+        });
+        expect(res.status, `expected loopback ok under ${boundary}`).toBe("ok");
+      }
+
+      const pubBlocked = await probeCustomQuotaProvider(makeCfg("http://127.0.0.1:18790/v1/quota"), {
+        fetchImpl: fetchSpy as unknown as typeof fetch,
+        networkBoundary: "public_only",
+        now: () => 1_700_000_000_000,
+      });
+      expect(pubBlocked.status).toBe("error");
+      expect(pubBlocked.reason).toBe("ssrf_blocked");
+
+      // 2. Private LAN allowed under intranet_only & lan_with_relay, rejected under local_only
+      const lanUnderLocal = await probeCustomQuotaProvider(makeCfg("http://10.0.0.8:8080/v1/quota"), {
+        fetchImpl: fetchSpy as unknown as typeof fetch,
+        networkBoundary: "local_only",
+        now: () => 1_700_000_000_000,
+      });
+      expect(lanUnderLocal.status).toBe("error");
+      expect(lanUnderLocal.reason).toBe("ssrf_blocked");
+
+      const lanUnderIntranet = await probeCustomQuotaProvider(makeCfg("http://10.0.0.8:8080/v1/quota"), {
+        fetchImpl: fetchSpy as unknown as typeof fetch,
+        networkBoundary: "intranet_only",
+        now: () => 1_700_000_000_000,
+      });
+      expect(lanUnderIntranet.status).toBe("ok");
+
+      // 3. Always-blocked IMDS / link-local / unspecified targets stay hard-blocked EVEN under lan_with_relay & allowPrivateNetwork:true
+      fetchSpy.mockClear();
+      const alwaysBlockedUrls = [
+        "http://169.254.169.254/latest/meta-data/",
+        "http://100.100.100.200/latest/meta-data/",
+        "http://metadata.google.internal/computeMetadata/v1/",
+        "http://metadata.goog/computeMetadata/v1/",
+        "http://metadata.azure.internal/metadata/instance",
+        "http://[fd00:ec2::254]/latest/meta-data/",
+        "http://[fe80::1]/quota",
+        "http://[::ffff:169.254.169.254]/latest/meta-data/",
+        "http://0.0.0.0:8080/quota",
+      ];
+      for (const badUrl of alwaysBlockedUrls) {
+        for (const opts of [
+          { networkBoundary: "lan_with_relay" as const },
+          { allowPrivateNetwork: true },
+        ]) {
+          const res = await probeCustomQuotaProvider(makeCfg(badUrl), {
+            fetchImpl: fetchSpy as unknown as typeof fetch,
+            ...opts,
+            now: () => 1_700_000_000_000,
+          });
+          expect(res.status, `expected IMDS/link-local blocked for ${badUrl}`).toBe("error");
+          expect(res.reason, `expected ssrf_blocked for ${badUrl}`).toBe("ssrf_blocked");
+        }
+      }
+
+      // 4. DNS rebinding to IMDS remains hard-blocked even under lan_with_relay & allowPrivateNetwork:true
+      for (const rebindIp of ["169.254.169.254", "100.100.100.200", "fd00:ec2::254", "fe80::1"]) {
+        const res = await probeCustomQuotaProvider(makeCfg("https://gateway.internal.example/v1/quota"), {
+          fetchImpl: fetchSpy as unknown as typeof fetch,
+          networkBoundary: "lan_with_relay",
+          lookupDns: async () => ["10.0.0.5", rebindIp],
+          now: () => 1_700_000_000_000,
+        });
+        expect(res.status, `expected DNS rebind to ${rebindIp} blocked`).toBe("error");
+        expect(res.reason).toBe("ssrf_blocked");
+      }
+      expect(fetchSpy).not.toHaveBeenCalled();
+    });
+  });
 });

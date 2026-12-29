@@ -1010,4 +1010,97 @@ describe("@nous/hub PR-24: Auth, API Security, SSRF/Boundary & Input Validation 
     );
     expect(missingBlobRes.status).toBe(404);
   });
+
+  it("permits real loopback HTTP custom quota gateway on PUT + POST /test + refresh under local_only/intranet_only/lan_with_relay while still blocking IMDS", async () => {
+    const { createServer } = await import("node:http");
+    const quotaGateway = createServer((req, res) => {
+      if (req.url === "/v1/quota") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            planType: "LocalGateway",
+            windows: [{ id: "main", label: "Gateway Credits", remainingPercent: 77.5 }],
+          }),
+        );
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise<void>((resolve) => quotaGateway.listen(0, "127.0.0.1", () => resolve()));
+    cleanups.push(
+      () =>
+        new Promise<void>((resolve) => {
+          quotaGateway.close(() => resolve());
+          quotaGateway.closeAllConnections?.();
+        }),
+    );
+    const addr = quotaGateway.address();
+    const port = typeof addr === "object" && addr ? addr.port : 0;
+    const loopbackUrl = `http://127.0.0.1:${port}/v1/quota`;
+
+    for (const boundary of ["local_only", "intranet_only", "lan_with_relay"] as const) {
+      const { info, adminHeaders } = await startHub({ networkBoundary: boundary });
+      const putRes = await fetch(`${info.baseUrl}/api/v1/cli-quota/custom-providers`, {
+        method: "PUT",
+        headers: adminHeaders,
+        body: JSON.stringify({
+          id: "local-gw",
+          displayName: "Local Gateway",
+          enabled: true,
+          scope: "hub",
+          kind: "http_json",
+          url: loopbackUrl,
+          method: "GET",
+          responseFormat: "nous_v1",
+        }),
+      });
+      expect(putRes.status, `PUT failed under ${boundary}`).toBe(200);
+
+      const testRes = await fetch(
+        `${info.baseUrl}/api/v1/cli-quota/custom-providers/local-gw/test`,
+        { method: "POST", headers: adminHeaders },
+      );
+      expect(testRes.status, `POST /test failed under ${boundary}`).toBe(200);
+      const testJson = (await testRes.json()) as {
+        ok: boolean;
+        reading: { status: string; windows: Array<{ remainingPercent: number }> };
+      };
+      expect(testJson.ok, `probe ok expected under ${boundary}`).toBe(true);
+      expect(testJson.reading.status).toBe("ok");
+      expect(testJson.reading.windows[0]?.remainingPercent).toBe(77.5);
+
+      const refreshRes = await fetch(`${info.baseUrl}/api/v1/providers/quota/refresh`, {
+        method: "POST",
+        headers: adminHeaders,
+        body: JSON.stringify({ nodeId: "hub", provider: "local-gw", force: true }),
+      });
+      expect(refreshRes.status, `refresh failed under ${boundary}`).toBe(200);
+      const refreshJson = (await refreshRes.json()) as {
+        readings: Array<{ provider: string; status: string }>;
+      };
+      expect(refreshJson.readings.find((r) => r.provider === "local-gw")?.status).toBe("ok");
+
+      // Cloud IMDS MUST remain hard-blocked even under lan_with_relay
+      for (const imdsUrl of [
+        "http://169.254.169.254/latest/meta-data/",
+        "http://100.100.100.200/latest/meta-data/",
+        "http://metadata.google.internal/computeMetadata/v1/",
+      ]) {
+        const blocked = await fetch(`${info.baseUrl}/api/v1/cli-quota/custom-providers`, {
+          method: "PUT",
+          headers: adminHeaders,
+          body: JSON.stringify({
+            id: "imds-bad",
+            displayName: "IMDS",
+            scope: "hub",
+            kind: "http_json",
+            url: imdsUrl,
+          }),
+        });
+        expect(blocked.status).toBe(400);
+        expect(((await blocked.json()) as { error: string }).error).toBe("SSRF_URL_BLOCKED");
+      }
+    }
+  });
 });

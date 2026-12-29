@@ -6,6 +6,7 @@ import {
   getBuiltinProviderNativeCapabilitiesFallback,
   isPermissionShadowedModeSemantic,
   isWriteCapableModeId,
+  type ProviderCapabilityModelOption,
   type ProviderExtraConfigOption,
   type ProviderExtraConfigOptionItem,
   type ProviderMode,
@@ -225,6 +226,48 @@ export function extractModesFromAcp(input: {
 }
 
 /**
+ * Extracts live selectable models from an ACP `model` `SessionConfigOption`.
+ */
+export function extractAvailableModelsFromAcp(
+  configOptions: readonly acp.SessionConfigOption[] | null | undefined,
+): ProviderCapabilityModelOption[] {
+  if (!Array.isArray(configOptions) || configOptions.length === 0) return [];
+  const modelOpt = configOptions.find((opt) => opt && opt.type === "select" && isModelConfigOption(opt));
+  if (!modelOpt || modelOpt.type !== "select") return [];
+  const items = flattenSelectOptionItems(modelOpt.options);
+  return items
+    .filter((item) => item.value.trim().length > 0)
+    .map((item) => ({
+      id: item.value.trim(),
+      label: item.name.trim() || item.value.trim(),
+      ...(item.description ? { description: item.description } : {}),
+    }));
+}
+
+/**
+ * Extracts live selectable reasoning/effort levels from an ACP `thought_level` `SessionConfigOption`.
+ */
+export function extractAvailableEffortsFromAcp(
+  configOptions: readonly acp.SessionConfigOption[] | null | undefined,
+): string[] {
+  if (!Array.isArray(configOptions) || configOptions.length === 0) return [];
+  const effortOpt = configOptions.find(
+    (opt) => opt && opt.type === "select" && isEffortConfigOption(opt),
+  );
+  if (!effortOpt || effortOpt.type !== "select") return [];
+  const items = flattenSelectOptionItems(effortOpt.options);
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const item of items) {
+    const val = item.value.trim().toLowerCase();
+    if (!val || seen.has(val)) continue;
+    seen.add(val);
+    out.push(val);
+  }
+  return out;
+}
+
+/**
  * Extracts non-`model`, non-`thought_level`/effort, non-`mode` select `SessionConfigOption`s
  * (such as `fast`, `ultracode`, etc.) into canonical `ProviderExtraConfigOption[]`.
  */
@@ -309,6 +352,8 @@ export function buildNativeCapabilitiesSnapshot(params: {
   availableModes?: readonly ProviderMode[];
   currentModeId?: string | null;
   extraConfigOptions?: readonly ProviderExtraConfigOption[];
+  availableModels?: readonly ProviderCapabilityModelOption[];
+  availableEfforts?: readonly string[];
   goalState?: SessionNativeGoalState | null;
   updatedAt?: number;
 }): ProviderNativeCapabilitiesSnapshot {
@@ -317,6 +362,14 @@ export function buildNativeCapabilitiesSnapshot(params: {
     (cmd) =>
       cmd.name.toLowerCase() === "compact" || cmd.semanticTags.includes("compact"),
   );
+  const availableModels =
+    params.availableModels && params.availableModels.length > 0
+      ? [...params.availableModels]
+      : undefined;
+  const availableEfforts =
+    params.availableEfforts && params.availableEfforts.length > 0
+      ? [...params.availableEfforts]
+      : undefined;
   return {
     provider: params.provider,
     source: params.source ?? "live",
@@ -324,6 +377,8 @@ export function buildNativeCapabilitiesSnapshot(params: {
     availableModes: [...(params.availableModes ?? [])],
     currentModeId: params.currentModeId ?? null,
     extraConfigOptions: [...(params.extraConfigOptions ?? [])],
+    ...(availableModels ? { availableModels } : {}),
+    ...(availableEfforts ? { availableEfforts } : {}),
     supportsCompact,
     ...(params.goalState !== undefined ? { goalState: params.goalState } : {}),
     updatedAt: params.updatedAt ?? Date.now(),

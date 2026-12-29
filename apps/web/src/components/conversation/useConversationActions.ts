@@ -83,6 +83,14 @@ import {
   parseSidechatSlashCommand,
 } from "../inspector/sidechat-helpers.js";
 import {
+  formatProviderShortBadge,
+  reconcileEffortForProvider,
+} from "./useSessionNativeCapabilities.js";
+import type {
+  ModelGroupItem,
+  ProviderModelGroup,
+} from "./ConversationComposer.js";
+import {
   base64ToBlob,
   IMAGE_EXT_RE,
   PERMISSION_RANK,
@@ -258,6 +266,148 @@ export function resolveDirectTypedNativeSlashCommand(
   return null;
 }
 
+export function buildComposerModelGroups(params: {
+  providerCatalog: readonly ProviderCatalogEntry[];
+  sessionProvider: string;
+  sessionModel: string;
+  sessionNodeId?: string | null;
+  botDefaultProvider?: string | null;
+  botDefaultModel?: string | null;
+  liveAvailableModels?: ReadonlyArray<{
+    id: string;
+    label: string;
+    contextWindowTokens?: number;
+  }> | null;
+}): {
+  primary: ModelGroupItem[];
+  others: ModelGroupItem[];
+  byProvider: ProviderModelGroup[];
+} {
+  const normalizeProv = (id?: string | null): string => {
+    const t = (id ?? "").trim();
+    return t === "claude-code-acp" ? "claude-acp" : t;
+  };
+  const normSessionProv = normalizeProv(params.sessionProvider);
+  const normBotProv = normalizeProv(params.botDefaultProvider);
+
+  const nodeId = params.sessionNodeId?.trim() || null;
+  const hasAnyNodeMatch =
+    Boolean(nodeId) &&
+    params.providerCatalog.some((p) => p.availableOnNodes.includes(nodeId!));
+  const filteredCatalog = hasAnyNodeMatch
+    ? params.providerCatalog.filter((p) => p.availableOnNodes.includes(nodeId!))
+    : [...params.providerCatalog];
+
+  const matchingProvider =
+    filteredCatalog.find((p) => normalizeProv(p.id) === normSessionProv) ??
+    params.providerCatalog.find((p) => normalizeProv(p.id) === normSessionProv) ??
+    filteredCatalog.find((p) => normBotProv && normalizeProv(p.id) === normBotProv);
+
+  const currentProviderId = matchingProvider?.id ?? (params.sessionProvider || "default");
+  const currentProviderLabel =
+    matchingProvider?.label ?? formatProviderShortBadge(currentProviderId);
+
+  const primary: ModelGroupItem[] = [];
+  const primarySeen = new Set<string>();
+
+  const pushPrimary = (item: {
+    id: string;
+    label: string;
+    contextWindowTokens?: number;
+  }) => {
+    if (!item.id || primarySeen.has(item.id)) return;
+    primarySeen.add(item.id);
+    primary.push({
+      id: item.id,
+      label: item.label || item.id,
+      provider: currentProviderId,
+      providerLabel: currentProviderLabel,
+      ...(item.contextWindowTokens !== undefined
+        ? { contextWindowTokens: item.contextWindowTokens }
+        : {}),
+    });
+  };
+
+  if (params.liveAvailableModels && params.liveAvailableModels.length > 0) {
+    const ctxMap = new Map<string, number>();
+    for (const m of matchingProvider?.models ?? []) {
+      if (m.contextWindowTokens !== undefined) ctxMap.set(m.id, m.contextWindowTokens);
+    }
+    for (const m of params.liveAvailableModels) {
+      pushPrimary({
+        id: m.id,
+        label: m.label,
+        contextWindowTokens: m.contextWindowTokens ?? ctxMap.get(m.id),
+      });
+    }
+  } else if (matchingProvider) {
+    for (const m of matchingProvider.models) {
+      pushPrimary(m);
+    }
+  }
+
+  if (params.sessionModel && !primarySeen.has(params.sessionModel)) {
+    primarySeen.add(params.sessionModel);
+    primary.unshift({
+      id: params.sessionModel,
+      label: params.sessionModel,
+      provider: currentProviderId,
+      providerLabel: currentProviderLabel,
+    });
+  }
+  if (
+    params.botDefaultModel &&
+    (!normBotProv || normBotProv === normSessionProv) &&
+    !primarySeen.has(params.botDefaultModel)
+  ) {
+    pushPrimary({ id: params.botDefaultModel, label: params.botDefaultModel });
+  }
+
+  const byProvider: ProviderModelGroup[] = [
+    {
+      providerId: currentProviderId,
+      providerLabel: currentProviderLabel,
+      isCurrent: true,
+      models: primary,
+    },
+  ];
+
+  const others: ModelGroupItem[] = [];
+  for (const p of filteredCatalog) {
+    if (normalizeProv(p.id) === normalizeProv(currentProviderId)) continue;
+    const provModels: ModelGroupItem[] = [];
+    const seenInProv = new Set<string>();
+    for (const m of p.models) {
+      if (!m.id || seenInProv.has(m.id)) continue;
+      seenInProv.add(m.id);
+      const item: ModelGroupItem = {
+        id: m.id,
+        label: m.label || m.id,
+        provider: p.id,
+        providerLabel: p.label,
+        ...(m.contextWindowTokens !== undefined
+          ? { contextWindowTokens: m.contextWindowTokens }
+          : {}),
+      };
+      provModels.push(item);
+      others.push({
+        ...item,
+        label: `${item.label} (${p.label})`,
+      });
+    }
+    if (provModels.length > 0) {
+      byProvider.push({
+        providerId: p.id,
+        providerLabel: p.label,
+        isCurrent: false,
+        models: provModels,
+      });
+    }
+  }
+
+  return { primary, others, byProvider };
+}
+
 export interface UseConversationActionsParams {
   hubUrl: string;
   session: SessionSummary;
@@ -300,6 +450,11 @@ export interface UseConversationActionsParams {
   ) => Promise<{ dispatched?: boolean }>;
   /** Optional native provider capabilities & handlers for direct-typed slash commands. */
   nativeCommands?: readonly ProviderSlashCommand[];
+  liveAvailableModels?: ReadonlyArray<{
+    id: string;
+    label: string;
+    contextWindowTokens?: number;
+  }> | null;
   supportsCompact?: boolean;
   hasPlanMode?: boolean;
   onTriggerCompact?: () => void | Promise<void>;
@@ -336,6 +491,7 @@ export function useConversationActions({
   busySendMode = "queue",
   onEnqueueTurn,
   nativeCommands,
+  liveAvailableModels,
   supportsCompact = false,
   hasPlanMode = false,
   onTriggerCompact,
@@ -1032,49 +1188,27 @@ export function useConversationActions({
     };
   }, [hubUrl, activeStreamSessionId, node?.platform, activeStreamSessionIdRef, isFocusedPane]);
 
-  const modelGroups = useMemo(() => {
-    const primary: Array<{ id: string; label: string; contextWindowTokens?: number }> = [];
-    const others: Array<{ id: string; label: string; contextWindowTokens?: number }> = [];
-    const seen = new Set<string>();
-
-    const matchingProvider = providerCatalog.find(
-      (p) => p.id === session.provider || p.id === bot?.defaultProvider,
-    );
-    if (matchingProvider) {
-      for (const m of matchingProvider.models) {
-        if (!seen.has(m.id)) {
-          seen.add(m.id);
-          primary.push(m);
-        }
-      }
-    }
-    if (session.model && !seen.has(session.model)) {
-      seen.add(session.model);
-      primary.unshift({ id: session.model, label: session.model });
-    }
-    if (bot?.defaultModel && !seen.has(bot.defaultModel)) {
-      seen.add(bot.defaultModel);
-      primary.push({ id: bot.defaultModel, label: bot.defaultModel });
-    }
-
-    for (const p of providerCatalog) {
-      if (p.id === matchingProvider?.id) continue;
-      for (const m of p.models) {
-        if (!seen.has(m.id)) {
-          seen.add(m.id);
-          others.push({ id: m.id, label: `${m.label} (${p.label})`, contextWindowTokens: m.contextWindowTokens });
-        }
-      }
-    }
-    for (const b of bots) {
-      if (b.defaultModel && !seen.has(b.defaultModel)) {
-        seen.add(b.defaultModel);
-        others.push({ id: b.defaultModel, label: b.defaultModel });
-      }
-    }
-
-    return { primary, others };
-  }, [providerCatalog, session.provider, session.model, bot?.defaultProvider, bot?.defaultModel, bots]);
+  const modelGroups = useMemo(
+    () =>
+      buildComposerModelGroups({
+        providerCatalog,
+        sessionProvider: session.provider,
+        sessionModel: session.model,
+        sessionNodeId: session.nodeId,
+        botDefaultProvider: bot?.defaultProvider,
+        botDefaultModel: bot?.defaultModel,
+        liveAvailableModels,
+      }),
+    [
+      providerCatalog,
+      session.provider,
+      session.model,
+      session.nodeId,
+      bot?.defaultProvider,
+      bot?.defaultModel,
+      liveAvailableModels,
+    ],
+  );
 
   const startSingleFileUpload = useCallback(
     (
@@ -1356,15 +1490,33 @@ export function useConversationActions({
     }
   }
 
-  async function handleSwitchModel(nextModel: string, nextEffort?: string) {
+  async function handleSwitchModel(nextModel: string, nextEffort?: string, nextProvider?: string) {
     const m = nextModel.trim();
     if (!m) return;
+    const targetProvider = (nextProvider ?? session.provider).trim() || session.provider;
+    const providerChanged = targetProvider !== session.provider;
+    const targetEffort =
+      nextEffort !== undefined
+        ? nextEffort
+        : providerChanged
+          ? reconcileEffortForProvider(session.effort, targetProvider)
+          : session.effort;
     try {
       await hubFetch(hubUrl, `/api/v1/sessions/${encodeURIComponent(activeStreamSessionIdRef.current)}/switch-model`, {
         method: "POST",
-        body: JSON.stringify({ model: m, effort: nextEffort ?? session.effort }),
+        body: JSON.stringify({
+          provider: targetProvider,
+          model: m,
+          effort: targetEffort,
+        }),
       });
-      toast.success(`已切换模型为 ${m} (${nextEffort ?? session.effort})`);
+      if (providerChanged) {
+        toast.success(
+          `已切换至 ${formatProviderShortBadge(targetProvider)} · ${m} (${targetEffort})，下轮自动执行跨 Provider 上下文交接`,
+        );
+      } else {
+        toast.success(`已切换模型为 ${m} (${targetEffort})`);
+      }
       onRefresh();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "模型切换失败");

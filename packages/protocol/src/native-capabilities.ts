@@ -76,6 +76,14 @@ export type ProviderNativeCapabilitiesSource = z.infer<
   typeof ProviderNativeCapabilitiesSourceSchema
 >;
 
+export const ProviderCapabilityModelOptionSchema = z.object({
+  id: z.string().min(1),
+  label: z.string().min(1),
+  description: z.string().nullable().optional(),
+  contextWindowTokens: z.number().int().positive().optional(),
+});
+export type ProviderCapabilityModelOption = z.infer<typeof ProviderCapabilityModelOptionSchema>;
+
 export const ProviderNativeCapabilitiesSnapshotSchema = z.object({
   provider: z.string().min(1),
   source: ProviderNativeCapabilitiesSourceSchema.default("live"),
@@ -83,6 +91,8 @@ export const ProviderNativeCapabilitiesSnapshotSchema = z.object({
   availableModes: z.array(ProviderModeSchema).default([]),
   currentModeId: z.string().nullable().optional(),
   extraConfigOptions: z.array(ProviderExtraConfigOptionSchema).default([]),
+  availableModels: z.array(ProviderCapabilityModelOptionSchema).optional(),
+  availableEfforts: z.array(z.string().min(1)).optional(),
   supportsCompact: z.boolean().default(false),
   goalState: SessionNativeGoalStateSchema.nullable().optional(),
   updatedAt: z.number().int().nonnegative(),

@@ -14,6 +14,7 @@ import {
 } from "./components/MarkdownRenderer.js";
 import { ConversationStage } from "./components/ConversationStage.js";
 import { ConversationStreamList } from "./components/conversation/ConversationStreamList.js";
+import { computeAnchorCompensationScrollTop } from "./components/conversation/useConversationStream.js";
 import {
   areConversationTurnBlockPropsEqual,
   ConversationTurnBlock,
@@ -346,5 +347,49 @@ describe("@nous/web Scroll Stability, Zero Idle DOM Churn & Trackpad Pinch-Zoom 
       "utf8",
     );
     expect(gallerySrc).toContain('data-allow-pinch-zoom="true"');
+  });
+
+  it("computes horizontal-reflow & selection-anchor scroll compensation cleanly while preserving overflow-anchor: none", () => {
+    expect(
+      computeAnchorCompensationScrollTop({
+        currentTopRelativeToContainer: 440,
+        targetOffsetPx: 200,
+        containerClientHeight: 700,
+        currentScrollTop: 500,
+        maxScrollTop: 2000,
+        clampToComfortBand: false,
+      }),
+    ).toBe(740);
+
+    expect(
+      computeAnchorCompensationScrollTop({
+        currentTopRelativeToContainer: 620,
+        targetOffsetPx: 300,
+        containerClientHeight: 800,
+        currentScrollTop: 900,
+        maxScrollTop: 3000,
+        clampToComfortBand: true,
+      }),
+    ).toBe(1220);
+
+    expect(
+      computeAnchorCompensationScrollTop({
+        currentTopRelativeToContainer: 780,
+        targetOffsetPx: 760,
+        containerClientHeight: 800,
+        currentScrollTop: 1000,
+        maxScrollTop: 3000,
+        clampToComfortBand: true,
+      }),
+    ).toBe(1180);
+
+    const css = readFileSync(join(SRC_ROOT, "styles", "conversation-v2.css"), "utf8");
+    expect(css).toContain("overflow-anchor: none");
+
+    const sidechatSrc = readFileSync(
+      join(SRC_ROOT, "components", "inspector", "InspectorSidechatPane.tsx"),
+      "utf8",
+    );
+    expect(sidechatSrc).toContain("focus({ preventScroll: true })");
   });
 });

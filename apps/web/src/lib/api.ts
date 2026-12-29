@@ -6830,6 +6830,13 @@ export interface SessionNativeGoalState {
 
 export type ProviderNativeCapabilitiesSource = "live" | "fallback";
 
+export interface ProviderCapabilityModelOption {
+  id: string;
+  label: string;
+  description?: string | null;
+  contextWindowTokens?: number;
+}
+
 export interface ProviderNativeCapabilitiesSnapshot {
   provider: string;
   source?: ProviderNativeCapabilitiesSource;
@@ -6837,6 +6844,8 @@ export interface ProviderNativeCapabilitiesSnapshot {
   availableModes: ProviderMode[];
   currentModeId?: string | null;
   extraConfigOptions: ProviderExtraConfigOption[];
+  availableModels?: ProviderCapabilityModelOption[];
+  availableEfforts?: string[];
   supportsCompact: boolean;
   goalState?: SessionNativeGoalState | null;
   updatedAt: number;

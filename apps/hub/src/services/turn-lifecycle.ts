@@ -666,6 +666,12 @@ export class TurnLifecycleService implements TurnLifecycleServiceFacade {
   }
 
   public buildProviderModelCatalog(): ProviderCatalogEntry[] {
+    const normalizeCatalogProviderId = (rawId: string): string => {
+      const trimmed = rawId.trim();
+      if (trimmed === "claude-code-acp") return "claude-acp";
+      return trimmed;
+    };
+
     const builtin: ProviderCatalogEntry[] = [
       {
         id: "codex-acp",
@@ -680,7 +686,7 @@ export class TurnLifecycleService implements TurnLifecycleServiceFacade {
         availableOnNodes: [],
       },
       {
-        id: "claude-code-acp",
+        id: "claude-acp",
         label: "Claude Code (ACP)",
         defaultModel: "claude-sonnet-4-6",
         models: [
@@ -733,8 +739,10 @@ export class TurnLifecycleService implements TurnLifecycleServiceFacade {
     const byId = new Map<string, ProviderCatalogEntry>(
       builtin.map((p) => [p.id, { ...p, models: [...p.models], availableOnNodes: [] }]),
     );
+    const replacedPlaceholderModels = new Set<string>();
 
-    const ensureEntry = (providerId: string): ProviderCatalogEntry => {
+    const ensureEntry = (rawProviderId: string): ProviderCatalogEntry => {
+      const providerId = normalizeCatalogProviderId(rawProviderId);
       const existing = byId.get(providerId);
       if (existing) return existing;
       const created: ProviderCatalogEntry = {
@@ -748,7 +756,35 @@ export class TurnLifecycleService implements TurnLifecycleServiceFacade {
       return created;
     };
 
-    for (const node of this.ctx.orchestrator.listNodes()) {
+    const mergeLiveModelOption = (
+      entry: ProviderCatalogEntry,
+      modelOpt: { id: string; label: string; contextWindowTokens?: number },
+    ) => {
+      const existingIdx = entry.models.findIndex((m) => m.id === modelOpt.id);
+      if (existingIdx === -1) {
+        entry.models.push({
+          id: modelOpt.id,
+          label: modelOpt.label,
+          ...(modelOpt.contextWindowTokens !== undefined
+            ? { contextWindowTokens: modelOpt.contextWindowTokens }
+            : {}),
+        });
+      } else {
+        const prev = entry.models[existingIdx]!;
+        entry.models[existingIdx] = {
+          ...prev,
+          ...(modelOpt.label ? { label: modelOpt.label } : {}),
+          ...(prev.contextWindowTokens === undefined && modelOpt.contextWindowTokens !== undefined
+            ? { contextWindowTokens: modelOpt.contextWindowTokens }
+            : {}),
+        };
+      }
+    };
+
+    const nodes = this.ctx.orchestrator.listNodes();
+    const onlineNodeIds = new Set(nodes.filter((n) => n.status === "online").map((n) => n.id));
+
+    for (const node of nodes) {
       for (const providerId of node.capabilities.acpProviders ?? []) {
         const entry = ensureEntry(providerId);
         if (!entry.availableOnNodes.includes(node.id)) {
@@ -761,29 +797,60 @@ export class TurnLifecycleService implements TurnLifecycleServiceFacade {
         )) {
           const entry = ensureEntry(providerId);
           for (const modelOpt of discoveredModels) {
-            const existingIdx = entry.models.findIndex((m) => m.id === modelOpt.id);
-            if (existingIdx === -1) {
-              entry.models.push({
-                id: modelOpt.id,
-                label: modelOpt.label,
-                ...(modelOpt.contextWindowTokens !== undefined
-                  ? { contextWindowTokens: modelOpt.contextWindowTokens }
-                  : {}),
-              });
-            } else if (
-              entry.models[existingIdx]!.contextWindowTokens === undefined &&
-              modelOpt.contextWindowTokens !== undefined
-            ) {
-              entry.models[existingIdx] = {
-                ...entry.models[existingIdx]!,
-                contextWindowTokens: modelOpt.contextWindowTokens,
-              };
-            }
+            mergeLiveModelOption(entry, modelOpt);
           }
           if (entry.defaultModel === "default" && entry.models.length > 0) {
             entry.defaultModel = entry.models[0]!.id;
           }
         }
+      }
+    }
+
+    // Merge live ACP `configOptions` discovered models (e.g. from agy-acp / claude-acp / codex-acp)
+    // replacing stale hardcoded fallback placeholders whenever live models are reported.
+    const liveSnapshots = this.ctx.services.nativeCapabilities?.listLiveProviderSnapshots?.() ?? [];
+    for (const item of liveSnapshots) {
+      const liveModels = item.snapshot.availableModels;
+      if (!liveModels || liveModels.length === 0) continue;
+      if (onlineNodeIds.size > 0 && !onlineNodeIds.has(item.nodeId)) continue;
+      const entry = ensureEntry(item.provider);
+      if (!replacedPlaceholderModels.has(entry.id)) {
+        // Preserve any contextWindowTokens known from node.capabilities.providerModels or builtin
+        const knownContextById = new Map<string, number>();
+        for (const m of entry.models) {
+          if (m.contextWindowTokens !== undefined) {
+            knownContextById.set(m.id, m.contextWindowTokens);
+          }
+        }
+        // Only replace hardcoded defaults (keep pi-acp's rich node.capabilities.providerModels intact)
+        if (entry.id !== "pi-acp" || entry.models.length === 0) {
+          entry.models = [];
+          replacedPlaceholderModels.add(entry.id);
+        }
+        for (const lm of liveModels) {
+          const ctxWin = lm.contextWindowTokens ?? knownContextById.get(lm.id);
+          mergeLiveModelOption(entry, {
+            id: lm.id,
+            label: lm.label,
+            ...(ctxWin !== undefined ? { contextWindowTokens: ctxWin } : {}),
+          });
+        }
+      } else {
+        for (const lm of liveModels) {
+          mergeLiveModelOption(entry, {
+            id: lm.id,
+            label: lm.label,
+            ...(lm.contextWindowTokens !== undefined
+              ? { contextWindowTokens: lm.contextWindowTokens }
+              : {}),
+          });
+        }
+      }
+      if (
+        entry.models.length > 0 &&
+        (entry.defaultModel === "default" || !entry.models.some((m) => m.id === entry.defaultModel))
+      ) {
+        entry.defaultModel = entry.models[0]!.id;
       }
     }
 

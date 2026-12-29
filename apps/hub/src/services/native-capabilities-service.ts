@@ -33,6 +33,14 @@ function mergeSnapshots(
     (incoming.extraConfigOptions.length > 0 || !base?.extraConfigOptions.length)
       ? incoming.extraConfigOptions
       : (base?.extraConfigOptions ?? []);
+  const availableModels =
+    incoming.availableModels !== undefined && incoming.availableModels.length > 0
+      ? incoming.availableModels
+      : base?.availableModels;
+  const availableEfforts =
+    incoming.availableEfforts !== undefined && incoming.availableEfforts.length > 0
+      ? incoming.availableEfforts
+      : base?.availableEfforts;
   const currentModeId =
     incoming.currentModeId !== undefined ? incoming.currentModeId : (base?.currentModeId ?? null);
   const supportsCompact =
@@ -54,6 +62,8 @@ function mergeSnapshots(
     availableModes,
     currentModeId,
     extraConfigOptions,
+    ...(availableModels && availableModels.length > 0 ? { availableModels } : {}),
+    ...(availableEfforts && availableEfforts.length > 0 ? { availableEfforts } : {}),
     supportsCompact,
     ...(goalState !== undefined ? { goalState } : {}),
     updatedAt: incoming.updatedAt,
@@ -150,6 +160,8 @@ export class HubNativeCapabilitiesService {
         ...(evt.extraConfigOptions !== undefined
           ? { extraConfigOptions: evt.extraConfigOptions }
           : {}),
+        ...(evt.availableModels !== undefined ? { availableModels: evt.availableModels } : {}),
+        ...(evt.availableEfforts !== undefined ? { availableEfforts: evt.availableEfforts } : {}),
         ...(evt.supportsCompact !== undefined ? { supportsCompact: evt.supportsCompact } : {}),
         ...(evt.goalState !== undefined ? { goalState: evt.goalState } : {}),
         updatedAt: evt.updatedAt,
@@ -157,9 +169,36 @@ export class HubNativeCapabilitiesService {
     });
   }
 
+  public clearSessionSnapshot(sessionId: string): void {
+    this.sessionSnapshots.delete(sessionId);
+  }
+
+  public listLiveProviderSnapshots(): Array<{
+    nodeId: string;
+    provider: string;
+    snapshot: ProviderNativeCapabilitiesSnapshot;
+  }> {
+    const out: Array<{
+      nodeId: string;
+      provider: string;
+      snapshot: ProviderNativeCapabilitiesSnapshot;
+    }> = [];
+    for (const [key, snapshot] of this.providerSnapshots.entries()) {
+      const sepIdx = key.indexOf("\0");
+      if (sepIdx <= 0) continue;
+      out.push({
+        nodeId: key.slice(0, sepIdx),
+        provider: key.slice(sepIdx + 1),
+        snapshot,
+      });
+    }
+    return out;
+  }
+
   public getSessionSnapshot(sess: SessionRecord): ProviderNativeCapabilitiesSnapshot {
     const provSnap = this.providerSnapshots.get(providerCacheKey(sess.nodeId, sess.provider));
-    const sessSnap = this.sessionSnapshots.get(sess.id);
+    const rawSessSnap = this.sessionSnapshots.get(sess.id);
+    const sessSnap = rawSessSnap?.provider === sess.provider ? rawSessSnap : undefined;
     const hasLive = Boolean(provSnap || sessSnap);
 
     const applySessionOverrides = (

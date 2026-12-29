@@ -32,7 +32,10 @@ import {
   type QuotaExtraUsage,
 } from "../lib/api.js";
 import { copyTextToClipboard } from "../lib/platform.js";
-import { formatInstallSourceBadge } from "./NodeCliVersionsSection.js";
+import {
+  formatInstallSourceBadge,
+  isCopyableCliUpdateCommand,
+} from "./NodeCliVersionsSection.js";
 
 export const QUOTA_POPOVER_NODE_STORAGE_KEY = "nous.quotaPopover.selectedNodeId";
 
@@ -1208,6 +1211,7 @@ export function ProviderQuotaPopoverPanel({
                       const busyMsg = busyPrompts[itemKey];
                       const errMsg = updateErrors[itemKey];
                       const cmd = item.entry.updatePlan?.command ?? "";
+                      const hasCopyableCmd = isCopyableCliUpdateCommand(item.entry.updatePlan);
 
                       return (
                         <div
@@ -1307,7 +1311,7 @@ export function ProviderQuotaPopoverPanel({
                                   )}
                                   <span>{isUpdating ? "更新中..." : "更新"}</span>
                                 </button>
-                              ) : cmd ? (
+                              ) : hasCopyableCmd ? (
                                 <button
                                   type="button"
                                   className="ui-btn ui-btn-xs"
@@ -1496,6 +1500,7 @@ export function ProviderQuotaPopoverPanel({
                             {group.entries.map((entry) => (
                               <div
                                 key={`${group.nodeId}-${entry.id}`}
+                                data-testid={`quota-cli-uptodate-row-${group.nodeId}-${entry.id}`}
                                 style={{
                                   display: "flex",
                                   alignItems: "center",
