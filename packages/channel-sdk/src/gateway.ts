@@ -44,6 +44,11 @@ export interface ChannelGatewayHandlers {
    * or atomically records it and returns `false` if this is the first delivery.
    */
   claimIdempotency(channelId: string, idempotencyKey: string): boolean;
+  /**
+   * Optional rollback hook invoked when a retryable turn submission fails (e.g. `SESSION_BUSY`,
+   * budget limit, or transient error) so the same `idempotencyKey` is not permanently burned.
+   */
+  releaseIdempotency?(channelId: string, idempotencyKey: string): void | Promise<void>;
   resolveOrCreateSession(params: {
     channelId: string;
     externalKey: string;
@@ -94,6 +99,38 @@ export interface InboundHandlingOutcome {
 
 export function buildExternalSessionKey(conversationKey: string, threadKey?: string): string {
   return threadKey ? `${conversationKey}::${threadKey}` : conversationKey;
+}
+
+export function buildGuestExternalSessionKey(
+  conversationKey: string,
+  senderId: string,
+  threadKey?: string,
+): string {
+  return `${buildExternalSessionKey(conversationKey, threadKey)}::guest:${senderId}`;
+}
+
+function classifyTurnSubmissionFeedback(err: unknown): string | null {
+  const code =
+    err && typeof err === "object" && "code" in err && typeof (err as { code?: unknown }).code === "string"
+      ? (err as { code: string }).code
+      : "";
+  const message = err instanceof Error ? err.message : String(err ?? "");
+
+  if (
+    code === "SESSION_BUSY" ||
+    /\bSESSION_BUSY\b|already has an active run|session is busy/i.test(message)
+  ) {
+    return "This session is currently busy processing another request. Please wait a moment and try again, or send `/cancel` to stop the current run.";
+  }
+
+  if (
+    /BUDGET/i.test(code) ||
+    /\bBUDGET_EXCEEDED\b|budget.*exceeded|budget.*limit/i.test(message)
+  ) {
+    return "Unable to start this request because the configured budget limit has been exceeded.";
+  }
+
+  return null;
 }
 
 export function buildApprovalCard(
@@ -489,7 +526,7 @@ export class ChannelGateway {
   public async startAll(): Promise<void> {
     for (const adapter of this.adapters.values()) {
       await adapter.start(async (env) => {
-        await this.handleInbound(env);
+        return (await this.handleInbound(env)) as unknown as void;
       });
     }
   }
@@ -545,6 +582,27 @@ export class ChannelGateway {
         return { status: "non_owner_ignored" };
       }
       // nonOwnerMode === 'read_only_l0': strictly locked to L0 read-only context
+      // Isolate non-owner traffic into a dedicated guest binding key so group guests never
+      // share the owner's private session history or taint it with hasNonOwnerTraffic.
+      const guestExternalKey = buildGuestExternalSessionKey(
+        env.conversationKey,
+        env.sender.id,
+        env.threadKey,
+      );
+      return await this.submitTurnWithRecovery(env, guestExternalKey, "L0", true);
+    }
+
+    // 4. Owner message -> isolate per (conversationKey, threadKey) session at L1 default
+    return await this.submitTurnWithRecovery(env, externalKey, "L1", false);
+  }
+
+  private async submitTurnWithRecovery(
+    env: InboundEnvelope,
+    externalKey: string,
+    permissionLevel: PermissionLevel,
+    readOnlyNonOwner: boolean,
+  ): Promise<InboundHandlingOutcome> {
+    try {
       const { sessionId, cwd } = await this.handlers.resolveOrCreateSession({
         channelId: env.channelId,
         externalKey,
@@ -552,38 +610,33 @@ export class ChannelGateway {
         threadKey: env.threadKey,
         envelope: env,
       });
-      const prompt = this.formatInboundPrompt(env, true);
+
       await this.handlers.submitTurn({
         callerId: `channel:${env.channelId}`,
         requestId: env.idempotencyKey,
         sessionId,
         cwd,
-        userPrompt: prompt,
+        userPrompt: this.formatInboundPrompt(env, readOnlyNonOwner),
         attachments: env.attachments,
-        permissionLevel: "L0",
+        permissionLevel,
       });
-      return { status: "turn_submitted", sessionId, permissionLevel: "L0" };
+      return { status: "turn_submitted", sessionId, permissionLevel };
+    } catch (err) {
+      await Promise.resolve(
+        this.handlers.releaseIdempotency?.(env.channelId, env.idempotencyKey),
+      ).catch(() => undefined);
+
+      const feedback = classifyTurnSubmissionFeedback(err);
+      if (feedback && this.adapters.has(env.channelId)) {
+        await this.send(env.channelId, {
+          conversationKey: env.conversationKey,
+          threadKey: env.threadKey,
+          markdown: feedback,
+          ...(env.channelMeta ? { channelMeta: env.channelMeta } : {}),
+        }).catch(() => undefined);
+      }
+      throw err;
     }
-
-    // 4. Owner message -> isolate per (conversationKey, threadKey) session at L1 default
-    const { sessionId, cwd } = await this.handlers.resolveOrCreateSession({
-      channelId: env.channelId,
-      externalKey,
-      conversationKey: env.conversationKey,
-      threadKey: env.threadKey,
-      envelope: env,
-    });
-
-    await this.handlers.submitTurn({
-      callerId: `channel:${env.channelId}`,
-      requestId: env.idempotencyKey,
-      sessionId,
-      cwd,
-      userPrompt: this.formatInboundPrompt(env, false),
-      attachments: env.attachments,
-      permissionLevel: "L1",
-    });
-    return { status: "turn_submitted", sessionId, permissionLevel: "L1" };
   }
 
   /**
@@ -637,7 +690,9 @@ export class ChannelGateway {
   private parseTextSlashCommand(text: string): Record<string, unknown> | null {
     const trimmed = text.trim();
     const approveMatch =
-      /^\/approve\s+(\S+)(?:\s+(allow_once|allow_session|allow_tree))?(?:\s+(\S+))?$/i.exec(trimmed);
+      /^\/approve(?:@[A-Za-z0-9_]+)?\s+(\S+)(?:\s+(allow_once|allow_session|allow_tree))?(?:\s+(\S+))?$/i.exec(
+        trimmed,
+      );
     if (approveMatch) {
       return {
         kind: "approval",
@@ -646,7 +701,8 @@ export class ChannelGateway {
         sessionId: approveMatch[3],
       };
     }
-    const rejectMatch = /^\/reject\s+(\S+)(?:\s+(\S+))?$/i.exec(trimmed);
+    const rejectMatch =
+      /^\/reject(?:@[A-Za-z0-9_]+)?\s+(\S+)(?:\s+(\S+))?$/i.exec(trimmed);
     if (rejectMatch) {
       return {
         kind: "approval",
@@ -655,7 +711,8 @@ export class ChannelGateway {
         sessionId: rejectMatch[2],
       };
     }
-    const draftMatch = /^\/draft\s+(approve|reject)\s+(\S+)$/i.exec(trimmed);
+    const draftMatch =
+      /^\/draft(?:@[A-Za-z0-9_]+)?\s+(approve|reject)\s+(\S+)$/i.exec(trimmed);
     if (draftMatch) {
       return {
         kind: "skill_draft",
@@ -672,7 +729,7 @@ export class ChannelGateway {
         ...(takeoverCmd.note ? { note: takeoverCmd.note } : {}),
       };
     }
-    if (/^\/cancel\b/i.test(trimmed)) {
+    if (/^\/cancel(?:@[A-Za-z0-9_]+)?(?:\s|$)/i.test(trimmed)) {
       return { kind: "cancel" };
     }
     return null;
