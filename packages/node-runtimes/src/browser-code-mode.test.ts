@@ -9,6 +9,7 @@ import {
   findBrowserExecutable,
   resolveAgentBrowserBinary,
   resolveNativeAgentBrowserBinary,
+  runSandboxedBrowserScript,
 } from "./index.js";
 
 describe("@nous/node-runtimes Browser Efficiency PR-1 (Code-Mode, Extract, Native Binary, StateSummary)", () => {
@@ -173,6 +174,48 @@ describe("@nous/node-runtimes Browser Efficiency PR-1 (Code-Mode, Extract, Nativ
     expect(r.errCtorBlocked).toMatch(/^THREW:/);
     expect(r.rowsCtorBlocked).toMatch(/^THREW:/);
     expect(r.dynamicImportBlocked).toMatch(/^THREW:/);
+  });
+
+  it("never races worker exit(0) against MessagePort done delivery under concurrent script stress", async () => {
+    const host = {
+      isPaused: () => ({ paused: false }),
+      onPauseInterrupt: () => () => {},
+      redactText: (t: string) => t,
+      executeOp: async () => {
+        await new Promise((r) => setTimeout(r, 1));
+        return "https://example.com";
+      },
+    };
+
+    const scripts = [
+      "return typeof process;",
+      'return eval("1+1");',
+      'return new Function("return 1")();',
+      'await page.url(); return "done";',
+      'return await import("node:fs");',
+    ];
+
+    for (let batch = 0; batch < 10; batch++) {
+      const outcomes = await Promise.allSettled(
+        scripts.map((script) =>
+          runSandboxedBrowserScript(host, {
+            script,
+            maxOps: 10,
+            timeoutMs: 5_000,
+          }),
+        ),
+      );
+      for (const o of outcomes) {
+        if (o.status === "rejected") {
+          expect(String(o.reason?.message)).not.toContain("exited unexpectedly");
+        }
+      }
+      expect(outcomes[0]?.status).toBe("fulfilled");
+      expect(outcomes[3]?.status).toBe("fulfilled");
+      expect(outcomes[1]?.status).toBe("rejected");
+      expect(outcomes[2]?.status).toBe("rejected");
+      expect(outcomes[4]?.status).toBe("rejected");
+    }
   });
 
   it("terminates infinite loops within timeoutMs and aborts runaway op loops at maxOps", async () => {

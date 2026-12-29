@@ -245,11 +245,6 @@ function failAndClose(message) {
   } catch {
     // ignore post failure during shutdown
   }
-  try {
-    port.close();
-  } catch {
-    // ignore
-  }
 }
 
 try {
@@ -302,11 +297,8 @@ try {
         error: err instanceof Error ? err.message : String(err),
       });
     }
-    try {
-      port.close();
-    } catch {
-      // ignore
-    }
+    // Keep port open so the Worker does not exit(0) and race ahead of port1
+    // message delivery; the parent terminates the Worker cleanly once done settles.
   };
 
   const bridge = setup(sendOpJson, sendLogJson, sendDoneJson);
@@ -472,6 +464,7 @@ export async function runSandboxedBrowserScript(
   let logBytes = 0;
   let opsExecuted = 0;
   let settled = false;
+  let doneReceived = false;
   let worker: Worker | null = null;
   let timeoutHandle: ReturnType<typeof setTimeout> | null = null;
 
@@ -593,11 +586,13 @@ export async function runSandboxedBrowserScript(
     });
 
     worker.on("exit", (code) => {
-      if (!settled) {
+      if (settled || doneReceived) return;
+      setImmediate(() => {
+        if (settled || doneReceived) return;
         void finishError(
           new Error(`BROWSER_SCRIPT_ERROR: Browser script worker exited unexpectedly (code ${code})`),
         );
-      }
+      });
     });
 
     port1.on("message", (msg: unknown) => {
@@ -626,6 +621,7 @@ export async function runSandboxedBrowserScript(
       }
 
       if (record.type === "done") {
+        doneReceived = true;
         opQueue = opQueue.then(async () => {
           if (settled) return;
           if (record.ok) {
