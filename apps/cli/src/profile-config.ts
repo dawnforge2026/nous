@@ -11,21 +11,29 @@ import {
   type ProfileIsolationReport,
 } from "@nous/protocol";
 import {
+  clearCurrentProfileName,
+  currentProfileFilePath,
   defaultProfilesBaseDir,
   loadCredentialsEnvFile,
   normalizeRemotePathInput,
   parseCredentialsEnv,
   profileConfigPath,
+  readCurrentProfileName,
   stripUtf8Bom,
+  writeCurrentProfileName,
 } from "./profile-lite.js";
 
 export {
+  clearCurrentProfileName,
+  currentProfileFilePath,
   defaultProfilesBaseDir,
   loadCredentialsEnvFile,
   normalizeRemotePathInput,
   parseCredentialsEnv,
   profileConfigPath,
+  readCurrentProfileName,
   stripUtf8Bom,
+  writeCurrentProfileName,
 };
 
 export interface ProfileInitResult {

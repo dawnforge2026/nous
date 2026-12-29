@@ -10,6 +10,8 @@ import {
 } from "@nous/provider-acp";
 
 export {
+  clearCurrentProfileName,
+  currentProfileFilePath,
   defaultProfilesBaseDir,
   ensureProfileApiToken,
   ensureProfileHmacSecret,
@@ -21,6 +23,7 @@ export {
   parseDeployRole,
   parseDeployTargetOs,
   profileConfigPath,
+  readCurrentProfileName,
   renderDeploymentArtifact,
   resolveDefaultCliEntry,
   resolvePersistentNodeBin,
@@ -28,6 +31,7 @@ export {
   VALID_DEPLOY_ROLES,
   VALID_DEPLOY_TARGET_OSES,
   validateProfilesIsolation,
+  writeCurrentProfileName,
   type DeployRole,
   type DeployTargetOs,
   type ProfileInitResult,

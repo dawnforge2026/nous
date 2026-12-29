@@ -29,9 +29,19 @@ nous budget delete <budgetId> --json
 # Full-tree multi-Bot collaboration & FinOps traces (accepts any session in the task tree)
 nous traces get <rootSessionId> --json
 
-# Local node check & SHA-256 verified binary alignment against binary-manifest.json
+# Local node check, profile/Hub diagnostics & repair, and SHA-256 verified binary alignment
 nous doctor --json
+nous doctor --fix --profile <name> --check-hub --json
 nous doctor --sync --dry-run --json
+
+# Secret-redacted local log inspector (auto-detects newest .log or selects hub|node|all-in-one|lifecycle)
+nous logs [hub|node|all-in-one|lifecycle] [--profile <name>] [--operation <lcr_id>] [--lines 100] [--follow|-f] [--stderr] [--all] [--json]
+
+# Hub auth verification (NEVER prints token bytes)
+nous auth status --json
+
+# Real-time Needs You live event stream over /ws/ui
+nous watch [--kinds approvals,decisions,drafts,takeovers,failed_jobs,terminal_attention] [--json]
 
 # Remote Owner-only online node diagnostics & dependency sync (installs manifest-pinned agent-browser / binaries and refreshes capabilities live)
 nous nodes doctor --node <nodeId> --json
@@ -53,6 +63,8 @@ nous providers custom-quota delete <id> --json
 nous profile init --profile work --json
 nous profile init --profile home --json
 nous profile show --profile work --json
+nous profile use work --json            # Persist lowest-precedence default profile (<profilesRoot>/current-profile)
+nous profile use --clear --json         # Clear default profile pointer
 nous profile validate --profiles work,home --json
 
 # Start Hub / Node / All-in-One directly or render verified 3-OS daemon configs (Linux systemd --user, macOS LaunchAgent Aqua, Windows InteractiveToken)
@@ -131,11 +143,16 @@ nous bots mcp probe --bot dev --name docs-mcp --json
 nous bots mcp remove --bot dev --name docs-mcp --json
 nous bots delete <botId> --json
 
-nous session list --active --json
+nous session list --active [--bot <botId>] [--workstream <workstreamId>] [--include-sidechats] --json
 nous session get --session <sessionId> --json
+nous session retry <sessionId> [--cwd <absPath>] [--sandbox|--no-sandbox] --json
+nous session subagents <sessionId> [--subagent <subagentId>] [--turn <n>] [--only-errors] [--tail <n>] --json
 nous session rollover-chain <sessionId> --json
 nous session export <sessionId> [--format markdown|jsonl|trace_bundle|html_report] [--chain|--no-chain] [--out <file>] --json
 nous session events --session <sessionId> [--tail 300] [--before-seq <n>] --json
+nous session tail <sessionId> [--follow|-f] [--tail 20] [--show-thinking] [--json]
+nous artifacts upload <filePath> [--session <sessionId>] [--mime <type>] [--ttl-ms <ms>] --json
+nous artifacts sign <artifactId> [--ttl-ms <ms>] --json
 nous session update --session <sessionId> --title "Release readiness review" --pin --json
 nous session update --session <sessionId> --workstream <workstreamId|clear> [--include-subtree] --stage review --context-mode minimal --json
 nous session update --session <sessionId> --archive --json
@@ -176,7 +193,7 @@ nous sidechat create <parentSessionId> [--title "..."] [--provider <id>] [--mode
 nous sidechat update <sidechatId> [--title "..."] [--can-run|--read-only] [--close|--reopen] --json
 nous sidechat ask <parentSessionId> "<question>" [--sidechat <id>] [--model <id>] [--can-run] [--wait] --json
 nous session steer --session <sessionId> --text "Focus only on failing unit tests" [--artifact <artId>] --json
-nous search "query" [--bot <botId>] [--workstream <workstreamId>] [--no-archived] --json
+nous search "query" [--types all|sessions|messages|workstreams|docs] [--bot <botId>] [--workstream <workstreamId>] [--no-archived] [--limit <n>] --json
 
 nous inbox --json
 nous inbox answer <decisionId> --option <optionId> [--text "Proceed with staging first"] --json
@@ -190,8 +207,18 @@ nous approval-grants list [--session <sessionId>] [--bot <botId>] [--scope-kind 
 nous approval-grants revoke <grantId> --json
 nous bots approval-rules <botIdOrName> [--safe-clean-roots <csv>] [--protected-branches <csv>] [--rule-override rule=mode] --json
 nous bots simulate-policy <botIdOrSlug> --tool <name> [--command <cmd>] [--path <filePath>] [--input <json>] [--session <id>] --json
+nous jobs retry <jobId> --json
 nous jobs dismiss <jobId> --json
 nous jobs dismiss-failed [--ids <jobId1,jobId2>] --json
+nous knowledge search "query" [--bot <botId>] [--project <projectId>] [--limit 20] --json
+nous memory list [--scope global|project|bot|all] [--category preference|env|map|pitfall] [--bot <id>] [--project <id>] [--include-expired] --json
+nous memory get --scope <scope> --category <cat> --key <key> [--bot <id>] [--project <id>] --json
+nous memory set --scope <scope> --category <cat> --key <key> --summary "<text>" (--content "<md>"|--file <path>) [--bot <id>] [--project <id>] [--ttl-days <n>] --json
+nous memory delete --scope <scope> --category <cat> --key <key> [--bot <id>] [--project <id>] --json
+nous memory promote --from-scope <scope> --category <cat> --key <key> [--to-scope <scope>] [--target-kind skill|invariant] [--bot <id>] [--project <id>] --json
+nous memory consolidations [--limit 30] [--session <sessionId>] --json
+nous memory consolidate --session <sessionId> --json
+nous memory gc [--dry-run] --json
 nous knowledge context --json
 nous knowledge skill <name> [--bot <botId>] [--ref <relPath>] --json
 nous knowledge tree --bot <botId> --json
@@ -225,7 +252,10 @@ nous cron run <cronId> --json
 nous cron tick --json
 nous cron delete <cronId> --json
 nous hooks list --json
-nous hooks runs [--event before_tool_call] [--hook <hookId>] [--outcome deny] [--limit 50] --json
+nous hooks add --name block-rm --event before_tool_call --type declarative --tool run_command --config '{"decision":"deny","inputPattern":"rm -rf"}' --json
+nous hooks update <hookId> [--enabled|--disabled] [--name <name>] [--config '<json>'] --json
+nous hooks delete <hookId> --json
+nous hooks runs [--event before_tool_call] [--kind guard|observer] [--hook <hookId>] [--bot <botId>] [--tool <toolName>] [--outcome deny] [--limit 50] [--offset 0] --json
 nous hooks test --event before_tool_call --tool run_command --prompt "rm -rf /tmp/demo" --json
 nous relay status --json
 nous relay peers [--status all|active|revoked] --json
