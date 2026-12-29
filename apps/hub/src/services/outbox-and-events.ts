@@ -8,6 +8,7 @@ import {
 import {
   CONTROL_OUTBOX_MAX_ATTEMPTS,
   GuardrailError,
+  isPermanentCronTriggerError,
   isSilentNoReply,
   OUTBOX_MAX_BACKOFF_MS,
   type FederationCancelRemoteOutboxPayload,
@@ -33,6 +34,7 @@ import {
   type InvariantEntry,
   type McpServerConfig,
   type OutboundResponse,
+  type SessionQueueState,
 } from "@nous/protocol";
 import type {
   HubContext,
@@ -208,25 +210,25 @@ export function wireUiEventBridges(ctx: HubContext): () => void {
         evt.payload !== null &&
         !Array.isArray(evt.payload) &&
         (evt.payload as { state?: unknown }).state === "cancelled");
-    if (isWorkstreamRefreshKind) {
-      const wsId = ctx.orchestrator.getSession(evt.sessionId)?.workstreamId;
-      if (wsId) {
-        const payloadWithWs =
-          evt.payload && typeof evt.payload === "object" && !Array.isArray(evt.payload)
-            ? { ...(evt.payload as Record<string, unknown>), workstreamId: wsId }
-            : evt.payload;
-        ctx.broadcastUi({
-          scope: "durable",
-          event: {
-            ...evt,
-            workstreamId: wsId,
-            payload: payloadWithWs,
-          },
-        });
-        return;
-      }
+    const wsId = isWorkstreamRefreshKind
+      ? ctx.orchestrator.getSession(evt.sessionId)?.workstreamId
+      : undefined;
+    if (wsId) {
+      const payloadWithWs =
+        evt.payload && typeof evt.payload === "object" && !Array.isArray(evt.payload)
+          ? { ...(evt.payload as Record<string, unknown>), workstreamId: wsId }
+          : evt.payload;
+      ctx.broadcastUi({
+        scope: "durable",
+        event: {
+          ...evt,
+          workstreamId: wsId,
+          payload: payloadWithWs,
+        },
+      });
+    } else {
+      ctx.broadcastUi({ scope: "durable", event: evt });
     }
-    ctx.broadcastUi({ scope: "durable", event: evt });
     if (
       evt.kind === "assistant_final" ||
       evt.kind === "error" ||
@@ -441,6 +443,10 @@ export function createChannelGatewayHost(deps: {
       const res = ctx.orchestrator.cancelSessionTree(sessionId, reason);
       let takeoversChanged = openBefore.length > 0;
       for (const cancelledId of res.cancelledSessionIds) {
+        ctx.services.outboxAndEvents.pauseSessionQueueOnAbnormalExit(
+          cancelledId,
+          reason || "turn_cancelled",
+        );
         ctx.services.browser.reclaimSessionBrowserLeases(cancelledId);
         if (
           ctx.services.browser.cleanupSessionTakeoverRuntimeState(cancelledId, {
@@ -531,6 +537,7 @@ export class OutboxAndEventsService implements OutboxAndEventsServiceFacade {
   private readonly liveTextSnapshots = new Map<string, LiveTextSnapshot>();
   private readonly deferredWakeupsBySession = new Map<string, Set<string>>();
   private readonly wakeupDrainInFlight = new Set<string>();
+  private readonly queueDrainInFlight = new Set<string>();
 
   constructor(private readonly ctx: HubContext) {}
 
@@ -652,9 +659,20 @@ export class OutboxAndEventsService implements OutboxAndEventsServiceFacade {
           continue;
         }
 
-        const result = await this.executeCronJob(existing, new Date(nowMs));
-        if (result.sessionId && result.sessionId !== sessionId) {
-          this.transferDeferredWakeups(sessionId, result.sessionId);
+        try {
+          const result = await this.executeCronJob(existing, new Date(nowMs));
+          if (result.sessionId && result.sessionId !== sessionId) {
+            this.transferDeferredWakeups(sessionId, result.sessionId);
+          }
+        } catch (err) {
+          if (!isPermanentCronTriggerError(err)) {
+            // Restore claimed (including autoDelete-deleted) one-shot wakeup on transient failure
+            const targetSessionId = existing.sessionId ?? sessionId;
+            this.ctx.orchestrator.deferOneShotCronJob(existing, Date.now() + 15_000, {
+              sessionId: targetSessionId,
+            });
+            this.trackDeferredWakeup(targetSessionId, existing.id);
+          }
         }
         // Only dispatch one deferred wakeup per idle transition; subsequent wakeups run after this turn completes.
         break;
@@ -775,22 +793,193 @@ export class OutboxAndEventsService implements OutboxAndEventsServiceFacade {
     }
   }
 
-  private drainIdleFollowups(sessionId: string): void {
+  public broadcastSessionQueueUpdated(sessionId: string, queue?: SessionQueueState): void {
+    let resolvedQueue = queue;
+    if (!resolvedQueue) {
+      try {
+        resolvedQueue = this.ctx.orchestrator.listSessionQueue(sessionId);
+      } catch {
+        return;
+      }
+    }
+    this.ctx.broadcastUi({
+      scope: "durable",
+      event: {
+        kind: "session_queue_updated",
+        type: "session_queue_updated",
+        sessionId,
+        queue: resolvedQueue,
+        payload: {
+          type: "session_queue_updated",
+          sessionId,
+          queue: resolvedQueue,
+        },
+        createdAt: Date.now(),
+      },
+    });
+  }
+
+  public pauseSessionQueueOnAbnormalExit(
+    sessionId: string,
+    reason: string,
+  ): SessionQueueState | null {
+    try {
+      const paused = this.ctx.orchestrator.pauseSessionQueueIfNonEmpty(sessionId, reason);
+      if (paused) {
+        this.broadcastSessionQueueUpdated(sessionId, paused);
+      }
+      return paused;
+    } catch {
+      return null;
+    }
+  }
+
+  public async drainSessionQueueIfIdle(
+    sessionId: string,
+    opts?: { cwd?: string; callerId?: string },
+  ): Promise<{
+    dispatched: boolean;
+    receipt?: ReturnType<HubContext["orchestrator"]["submitTurn"]>;
+    queue?: SessionQueueState;
+  }> {
+    const target = this.resolveSteerRecoveryTargetSession(sessionId);
+    if (!target) return { dispatched: false };
+    const targetId = target.id;
+    if (this.queueDrainInFlight.has(targetId)) {
+      return { dispatched: false };
+    }
+    if (target.status !== "idle" || target.rolledOverTo !== null) {
+      return { dispatched: false };
+    }
+    if (this.ctx.orchestrator.isSessionBusy(targetId)) {
+      return { dispatched: false };
+    }
+    if (this.ctx.orchestrator.hasUnconsumedLifecycleReportForSession(targetId)) {
+      return { dispatched: false };
+    }
+    const hasPendingApproval = this.ctx.orchestrator
+      .listPendingApprovals(200)
+      .some((a) => a.sessionId === targetId);
+    if (hasPendingApproval) {
+      return { dispatched: false };
+    }
+    if (
+      this.ctx.orchestrator.listDecisionRequests({
+        sessionId: targetId,
+        status: "pending",
+        limit: 1,
+      }).length > 0
+    ) {
+      return { dispatched: false };
+    }
+    if (this.ctx.orchestrator.listPendingBrowserTakeovers({ sessionId: targetId }).length > 0) {
+      return { dispatched: false };
+    }
+
+    this.queueDrainInFlight.add(targetId);
+    try {
+      const currentQueue = this.ctx.orchestrator.listSessionQueue(targetId);
+      if (currentQueue.paused || currentQueue.items.length === 0) {
+        return { dispatched: false, queue: currentQueue };
+      }
+
+      const dequeued = this.ctx.orchestrator.dequeueNextTurnForDispatch(targetId);
+      if (!dequeued) {
+        return { dispatched: false };
+      }
+      this.broadcastSessionQueueUpdated(targetId, dequeued.queue);
+
+      const { item } = dequeued;
+      const resignedArtifacts = this.ctx.services.turnLifecycle.resolveTurnArtifacts(
+        item.artifacts,
+        undefined,
+        { skipUnknown: true },
+      );
+      const bot = this.ctx.orchestrator.getBot(target.botId);
+      const cwd =
+        (opts?.cwd?.trim() || undefined) ??
+        (item.cwd?.trim() || undefined) ??
+        this.ctx.sessionLastCwd.get(targetId) ??
+        (target.worktreePath?.trim() || undefined) ??
+        (bot?.homeDir?.trim() || undefined) ??
+        this.ctx.defaultCwd ??
+        process.cwd();
+
+      try {
+        const receipt = await this.ctx.services.turnLifecycle.submitTurnWithBriefRefreshAsync({
+          callerId: opts?.callerId ?? "hub:session_queue",
+          requestId: `qturn_${item.id}`,
+          sessionId: targetId,
+          cwd,
+          userPrompt: item.userPrompt,
+          ...(resignedArtifacts.length > 0 ? { artifacts: resignedArtifacts } : {}),
+          useSandbox: this.ctx.defaultUseSandbox,
+        });
+        if (receipt.rolledOverFrom && receipt.sessionId !== targetId) {
+          this.broadcastSessionQueueUpdated(targetId);
+          this.broadcastSessionQueueUpdated(receipt.sessionId);
+        }
+        const latestQueue = this.ctx.orchestrator.listSessionQueue(receipt.sessionId);
+        return { dispatched: true, receipt, queue: latestQueue };
+      } catch (err) {
+        const isBusyRace = err instanceof GuardrailError && err.code === "SESSION_BUSY";
+        const pauseReason = isBusyRace
+          ? undefined
+          : err instanceof GuardrailError
+            ? `${err.code}: ${err.message}`
+            : err instanceof Error
+              ? err.message
+              : "queue_dispatch_failed";
+        const restored = this.ctx.orchestrator.requeueTurnAtFront(
+          targetId,
+          item.id,
+          pauseReason ? { pauseReason } : undefined,
+        );
+        if (restored) {
+          this.broadcastSessionQueueUpdated(targetId, restored);
+        }
+        return { dispatched: false, queue: restored ?? undefined };
+      }
+    } finally {
+      this.queueDrainInFlight.delete(targetId);
+    }
+  }
+
+  private drainIdleFollowups(
+    sessionId: string,
+    opts?: { allowSessionQueue?: boolean },
+  ): void {
+    const allowQueue = opts?.allowSessionQueue !== false;
+    const continueAfterChildReports = () => {
+      if (this.ctx.services.delegation.flushQueuedChildReportsIfIdle(sessionId)) {
+        return;
+      }
+      if (allowQueue) {
+        void this.drainSessionQueueIfIdle(sessionId)
+          .then((res) => {
+            if (!res.dispatched) {
+              void this.drainDeferredWakeupsIfIdle(sessionId);
+            }
+          })
+          .catch(() => undefined);
+        return;
+      }
+      void this.drainDeferredWakeupsIfIdle(sessionId);
+    };
+
     const hasPendingSteers =
       this.ctx.orchestrator.listPendingSteerRecoveries(sessionId).length > 0;
     if (hasPendingSteers) {
       void this.drainPendingSteerRecoveriesIfIdle(sessionId)
         .then((dispatched) => {
           if (!dispatched) {
-            this.ctx.services.delegation.flushQueuedChildReportsIfIdle(sessionId);
-            void this.drainDeferredWakeupsIfIdle(sessionId);
+            continueAfterChildReports();
           }
         })
         .catch(() => undefined);
       return;
     }
-    this.ctx.services.delegation.flushQueuedChildReportsIfIdle(sessionId);
-    void this.drainDeferredWakeupsIfIdle(sessionId);
+    continueAfterChildReports();
   }
 
   public appendLiveThinkingDelta(params: {
@@ -1036,12 +1225,19 @@ export class OutboxAndEventsService implements OutboxAndEventsServiceFacade {
       if (evt.kind === "job_state") {
         const payload = evt.payload as { reason?: string; state?: string };
         if (payload.state === "cancelled") {
+          this.pauseSessionQueueOnAbnormalExit(evt.sessionId, payload.reason || "turn_cancelled");
           this.enqueueFederationTerminalCallback({
             sessionId: evt.sessionId,
             generation: evt.generation,
             status: "cancelled",
             rawSummary: payload.reason || "Session cancelled",
           });
+        }
+        if (payload.state === "interrupted_unknown") {
+          this.pauseSessionQueueOnAbnormalExit(
+            evt.sessionId,
+            payload.reason || "interrupted_unknown",
+          );
         }
         if (payload.reason === "checkpoint_failed_unlocked") {
           if (!this.ctx.services.decisions.handleSessionBecameIdleForTakeovers(evt.sessionId)) {
@@ -1066,6 +1262,15 @@ export class OutboxAndEventsService implements OutboxAndEventsServiceFacade {
         if (successorId) {
           this.transferDeferredWakeups(evt.sessionId, successorId);
           this.ctx.orchestrator.transferPendingSteerRecoveries(evt.sessionId, successorId);
+          try {
+            const migratedQueue = this.ctx.orchestrator.listSessionQueue(successorId);
+            if (migratedQueue.items.length > 0 || migratedQueue.paused) {
+              this.broadcastSessionQueueUpdated(evt.sessionId);
+              this.broadcastSessionQueueUpdated(successorId, migratedQueue);
+            }
+          } catch {
+            // ignore if session already removed
+          }
         }
         if (this.ctx.services.memoryConsolidator.isEnabled()) {
           const continuityBrief =
@@ -1083,6 +1288,7 @@ export class OutboxAndEventsService implements OutboxAndEventsServiceFacade {
 
       if (evt.kind === "cancelled") {
         const payload = evt.payload as { reason?: string } | undefined;
+        this.pauseSessionQueueOnAbnormalExit(evt.sessionId, payload?.reason || "turn_cancelled");
         this.enqueueFederationTerminalCallback({
           sessionId: evt.sessionId,
           generation: evt.generation,
@@ -1281,6 +1487,9 @@ export class OutboxAndEventsService implements OutboxAndEventsServiceFacade {
           });
         }
 
+        // Safety Guardrail: NEVER blindly cascade queued follow-up turns after a failed/budget-exceeded turn
+        this.pauseSessionQueueOnAbnormalExit(evt.sessionId, msg);
+
         // [BE-P0-1] CRITICAL RECURSION GUARD: never re-trigger child wakeup from a child_wakeup or budget error!
         if (!isSidechatErr && payload.source !== "child_wakeup") {
           this.ctx.services.delegation.handleChildSessionTerminalEvent(
@@ -1290,7 +1499,7 @@ export class OutboxAndEventsService implements OutboxAndEventsServiceFacade {
           );
         }
         if (payload.source !== "child_wakeup" && payload.code !== "ROOT_TOKEN_BUDGET_EXCEEDED") {
-          this.drainIdleFollowups(evt.sessionId);
+          this.drainIdleFollowups(evt.sessionId, { allowSessionQueue: false });
         }
         getAnomalyService(this.ctx).scheduleTargetedScan(evt.sessionId);
       }
@@ -1347,6 +1556,11 @@ export class OutboxAndEventsService implements OutboxAndEventsServiceFacade {
       }
 
       if (!sessionId) {
+        // When a one-shot wakeup targeted a specific session that was deleted/closed,
+        // do NOT spawn an orphan session on an unrelated listBots()[0] bot.
+        if (isOnce && job.sessionId) {
+          return {};
+        }
         const bot =
           (job.botId ? this.ctx.orchestrator.getBot(job.botId) : null) ??
           this.ctx.orchestrator.listBots()[0];

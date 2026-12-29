@@ -148,17 +148,25 @@ export class OutboxService {
             this.ctx.coreDb.db
               .prepare(
                 `UPDATE jobs SET state = 'failed', error_text = ?, finished_at = ?
-                 WHERE run_id = ? AND state IN ('queued', 'running', 'waiting_approval')`,
+                 WHERE run_id = ? AND state IN ('queued', 'running', 'waiting_approval', 'stalled')`,
               )
               .run(error, now, row.run_id);
           }
+
+          this.ctx.coreDb.db
+            .prepare(
+              `UPDATE approval_requests
+               SET status = 'superseded', resolved_at = COALESCE(resolved_at, ?)
+               WHERE session_id = ? AND status = 'pending'`,
+            )
+            .run(now, row.session_id);
 
           const sess = this.deps.getSession(row.session_id);
           if (sess && sess.status !== "closed" && sess.rolledOverTo === null) {
             const otherActive = this.ctx.coreDb.db
               .prepare(
                 `SELECT 1 FROM jobs
-                 WHERE session_id = ? AND state IN ('queued', 'running', 'waiting_approval', 'checkpointing')
+                 WHERE session_id = ? AND state IN ('queued', 'running', 'waiting_approval', 'stalled', 'checkpointing')
                  LIMIT 1`,
               )
               .get(sess.id);
@@ -254,6 +262,15 @@ export class OutboxService {
           "UPDATE outbox_effects SET status = 'pending', next_retry_at = ?, last_error = ?, updated_at = ? WHERE id = ?",
         )
         .run(now + backoffMs, error, now, effectId);
+      if (row.effect_type === "node.run_turn" && row.run_id) {
+        // Pre-send retryable dispatch failure: revert job back to 'queued' so reconnect
+        // reconciliation does not destroy this pre-dispatch turn as interrupted_unknown.
+        this.ctx.coreDb.db
+          .prepare(
+            "UPDATE jobs SET state = 'queued', last_activity_at = ? WHERE run_id = ? AND state IN ('running', 'stalled')",
+          )
+          .run(now, row.run_id);
+      }
     });
 
     for (const evt of published) {

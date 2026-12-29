@@ -874,11 +874,15 @@ export function ConversationHeader({
               onClick={() => {
                 const evt = new CustomEvent("nous:open-inspector-tab", {
                   cancelable: true,
-                  detail: { tab: "sidechat", toggle: true },
+                  detail: {
+                    tab: "sidechat",
+                    toggle: true,
+                    ctx: { sessionId: activeStreamSessionId },
+                  },
                 });
                 window.dispatchEvent(evt);
                 if (!evt.defaultPrevented) {
-                  onOpenInspector("sidechat");
+                  onOpenInspector("sidechat", { sessionId: activeStreamSessionId });
                 }
               }}
               style={{

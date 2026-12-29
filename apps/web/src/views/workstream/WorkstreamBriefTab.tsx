@@ -63,9 +63,19 @@ export const WorkstreamBriefTab = memo(function WorkstreamBriefTab({
   const tagIme = useImeCompositionGuard();
 
   const syncedWorkstreamIdRef = useRef<string>(workstream.id);
+  const workstreamIdRef = useRef<string>(workstream.id);
   const prevStatusRef = useRef(workstream.status);
   const prevForceResetSeqRef = useRef(forceResetSeq);
   const lastReportedDirtyRef = useRef<boolean>(false);
+  const editTitleRef = useRef(editTitle);
+  const editCoordinatorBotIdRef = useRef(editCoordinatorBotId);
+  const editTagsTextRef = useRef(editTagsText);
+  const editBriefMdRef = useRef(editBriefMd);
+  workstreamIdRef.current = workstream.id;
+  editTitleRef.current = editTitle;
+  editCoordinatorBotIdRef.current = editCoordinatorBotId;
+  editTagsTextRef.current = editTagsText;
+  editBriefMdRef.current = editBriefMd;
 
   const botById = useMemo(() => new Map(bots.map((b) => [b.id, b])), [bots]);
   const briefBytes = useMemo(() => utf8ByteLength(editBriefMd), [editBriefMd]);
@@ -101,13 +111,16 @@ export const WorkstreamBriefTab = memo(function WorkstreamBriefTab({
 
   const briefDirty = useMemo(() => {
     if (isArchived) return false;
-    return isBriefDraftDirty(syncedBaseline, {
-      title: editTitle,
-      coordinatorBotId: editCoordinatorBotId,
-      tagsText: editTagsText,
-      briefMd: editBriefMd,
-    });
-  }, [isArchived, syncedBaseline, editTitle, editCoordinatorBotId, editTagsText, editBriefMd]);
+    return (
+      Boolean(tagInputDraft.trim()) ||
+      isBriefDraftDirty(syncedBaseline, {
+        title: editTitle,
+        coordinatorBotId: editCoordinatorBotId,
+        tagsText: editTagsText,
+        briefMd: editBriefMd,
+      })
+    );
+  }, [isArchived, tagInputDraft, syncedBaseline, editTitle, editCoordinatorBotId, editTagsText, editBriefMd]);
 
   // Keep parent ref updated ONLY when boolean dirty state flips (zero parent re-renders while typing)
   useEffect(() => {
@@ -203,27 +216,42 @@ export const WorkstreamBriefTab = memo(function WorkstreamBriefTab({
         briefMd: editBriefMd,
       });
       if (!effectiveDirty) return;
+      const submittedWorkstreamId = workstream.id;
+      const submittedTitle = editTitle;
+      const submittedCoordinatorBotId = editCoordinatorBotId;
+      const submittedTagsText = nextTagsText;
+      const submittedBriefMd = editBriefMd;
       setSavingBrief(true);
       try {
         const res = await hubFetch<{ workstream: WorkstreamRecord }>(
           hubUrl,
-          `/api/v1/workstreams/${encodeURIComponent(workstream.id)}`,
+          `/api/v1/workstreams/${encodeURIComponent(submittedWorkstreamId)}`,
           {
             method: "PATCH",
             body: JSON.stringify({
-              title: editTitle.trim(),
-              coordinatorBotId: editCoordinatorBotId || null,
-              briefMd: editBriefMd,
+              title: submittedTitle.trim(),
+              coordinatorBotId: submittedCoordinatorBotId || null,
+              briefMd: submittedBriefMd,
               tags: finalTags,
             }),
           },
         );
         const savedFields = briefFieldsFromWorkstream(res.workstream);
-        setSyncedBaseline(savedFields);
-        setEditTitle(savedFields.title);
-        setEditCoordinatorBotId(savedFields.coordinatorBotId);
-        setEditTagsText(savedFields.tagsText);
-        setEditBriefMd(savedFields.briefMd);
+        if (workstreamIdRef.current === submittedWorkstreamId) {
+          setSyncedBaseline(savedFields);
+          if (editTitleRef.current === submittedTitle) {
+            setEditTitle(savedFields.title);
+          }
+          if (editCoordinatorBotIdRef.current === submittedCoordinatorBotId) {
+            setEditCoordinatorBotId(savedFields.coordinatorBotId);
+          }
+          if (editTagsTextRef.current === submittedTagsText) {
+            setEditTagsText(savedFields.tagsText);
+          }
+          if (editBriefMdRef.current === submittedBriefMd) {
+            setEditBriefMd(savedFields.briefMd);
+          }
+        }
         toast.success("已保存需求共享背景与约束");
         onWorkstreamSaved(res.workstream);
       } catch (err) {

@@ -52,6 +52,7 @@ export function HubDrainRibbon({ hubUrl, initialStatus }: HubDrainRibbonProps) {
   useEffect(() => {
     setUnsupported(false);
     if (initialStatus !== undefined) return;
+    setStatus(null);
     const ctrl = new AbortController();
     void pollStatus(ctrl.signal);
     return () => ctrl.abort();
@@ -112,7 +113,7 @@ export function HubDrainRibbon({ hubUrl, initialStatus }: HubDrainRibbonProps) {
 
   if (unsupported || !status?.draining) return null;
 
-  const activeCount = status.activeJobs.length;
+  const activeCount = Array.isArray(status.activeJobs) ? status.activeJobs.length : 0;
 
   return (
     <div

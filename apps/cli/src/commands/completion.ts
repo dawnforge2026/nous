@@ -1,5 +1,5 @@
 import type { Command, Option } from "commander";
-import { printOut, type CliContext } from "../cli-helpers.js";
+import { CliError, printOut, type CliContext } from "../cli-helpers.js";
 
 export const SUPPORTED_COMPLETION_SHELLS = ["bash", "zsh", "fish"] as const;
 export type CompletionShell = (typeof SUPPORTED_COMPLETION_SHELLS)[number];
@@ -9,6 +9,8 @@ export interface IntrospectedOption {
   short?: string;
   description: string;
   takesValue: boolean;
+  optionalValue: boolean;
+  choices: string[];
 }
 
 export interface IntrospectedCommand {
@@ -33,11 +35,14 @@ function extractOptions(cmd: Command): IntrospectedOption[] {
     const key = `${rawOpt.long ?? ""}|${rawOpt.short ?? ""}`;
     if (seen.has(key)) continue;
     seen.add(key);
+    const argChoices = (rawOpt as unknown as { argChoices?: readonly string[] }).argChoices;
     out.push({
       ...(rawOpt.long ? { long: rawOpt.long } : {}),
       ...(rawOpt.short ? { short: rawOpt.short } : {}),
       description: rawOpt.description || "",
       takesValue: Boolean(rawOpt.required || rawOpt.optional),
+      optionalValue: Boolean(rawOpt.optional),
+      choices: Array.isArray(argChoices) ? [...argChoices] : [],
     });
   }
 
@@ -47,6 +52,8 @@ function extractOptions(cmd: Command): IntrospectedOption[] {
       short: "-h",
       description: "Display help for command",
       takesValue: false,
+      optionalValue: false,
+      choices: [],
     });
   }
 
@@ -92,8 +99,9 @@ export function parseCompletionShell(raw: string): CompletionShell {
   if ((SUPPORTED_COMPLETION_SHELLS as readonly string[]).includes(normalized)) {
     return normalized as CompletionShell;
   }
-  throw new Error(
+  throw new CliError(
     `Unsupported shell "${raw}". Supported shells: ${SUPPORTED_COMPLETION_SHELLS.join(", ")}.`,
+    { code: "CLI_USAGE_ERROR", exitCode: 2 },
   );
 }
 
@@ -115,18 +123,6 @@ function flattenCommandTree(root: IntrospectedCommand): FlatCommandNode[] {
   return nodes;
 }
 
-function collectValueFlags(nodes: FlatCommandNode[]): string[] {
-  const flags = new Set<string>();
-  for (const { cmd } of nodes) {
-    for (const opt of cmd.options) {
-      if (!opt.takesValue) continue;
-      if (opt.long) flags.add(opt.long);
-      if (opt.short) flags.add(opt.short);
-    }
-  }
-  return [...flags].sort();
-}
-
 function collectOptionTokens(options: IntrospectedOption[]): string[] {
   const tokens: string[] = [];
   for (const opt of options) {
@@ -134,6 +130,63 @@ function collectOptionTokens(options: IntrospectedOption[]): string[] {
     if (opt.short) tokens.push(opt.short);
   }
   return tokens;
+}
+
+function collectScopedValueFlags(
+  nodes: FlatCommandNode[],
+  rootOptions: IntrospectedOption[],
+): {
+  globalRequired: string[];
+  globalOptional: string[];
+  scopedRequired: Map<string, string[]>;
+  scopedOptional: Map<string, string[]>;
+  optionChoices: Array<{ pathKey: string; flag: string; choices: string[] }>;
+} {
+  const globalReqSet = new Set<string>();
+  const globalOptSet = new Set<string>();
+  const optionChoices: Array<{ pathKey: string; flag: string; choices: string[] }> = [];
+
+  for (const opt of rootOptions) {
+    if (opt.takesValue) {
+      const target = opt.optionalValue ? globalOptSet : globalReqSet;
+      if (opt.long) target.add(opt.long);
+      if (opt.short) target.add(opt.short);
+    }
+    if (opt.choices.length > 0) {
+      if (opt.long) optionChoices.push({ pathKey: "*", flag: opt.long, choices: opt.choices });
+      if (opt.short) optionChoices.push({ pathKey: "*", flag: opt.short, choices: opt.choices });
+    }
+  }
+
+  const scopedRequired = new Map<string, string[]>();
+  const scopedOptional = new Map<string, string[]>();
+
+  for (const { pathKey, cmd } of nodes) {
+    if (!pathKey) continue;
+    const reqSet = new Set<string>();
+    const optSet = new Set<string>();
+    for (const opt of cmd.options) {
+      if (opt.takesValue) {
+        const target = opt.optionalValue ? optSet : reqSet;
+        if (opt.long) target.add(opt.long);
+        if (opt.short) target.add(opt.short);
+      }
+      if (opt.choices.length > 0) {
+        if (opt.long) optionChoices.push({ pathKey, flag: opt.long, choices: opt.choices });
+        if (opt.short) optionChoices.push({ pathKey, flag: opt.short, choices: opt.choices });
+      }
+    }
+    if (reqSet.size > 0) scopedRequired.set(pathKey, [...reqSet].sort());
+    if (optSet.size > 0) scopedOptional.set(pathKey, [...optSet].sort());
+  }
+
+  return {
+    globalRequired: [...globalReqSet].sort(),
+    globalOptional: [...globalOptSet].sort(),
+    scopedRequired,
+    scopedOptional,
+    optionChoices,
+  };
 }
 
 function uniqueSorted(items: string[]): string[] {
@@ -161,11 +214,17 @@ function escapeFishString(text: string): string {
     .trim();
 }
 
+function completionBinNames(primaryBin: string): string[] {
+  return primaryBin === "nous" ? ["nous", "agentos"] : [primaryBin];
+}
+
 export function generateBashCompletion(tree: IntrospectedCommand): string {
   const bin = tree.name || "nous";
+  const bins = completionBinNames(bin);
   const nodes = flattenCommandTree(tree);
   const globalFlags = collectOptionTokens(tree.options);
-  const valueFlags = collectValueFlags(nodes);
+  const { globalRequired, globalOptional, scopedRequired, scopedOptional, optionChoices } =
+    collectScopedValueFlags(nodes, tree.options);
 
   const lines: string[] = [
     `# ${bin} bash completion (auto-generated from live CLI command tree)`,
@@ -177,7 +236,7 @@ export function generateBashCompletion(tree: IntrospectedCommand): string {
     `#   echo 'eval "$(${bin} completion bash)"' >> ~/.bashrc`,
     "",
     `_${bin}_completions() {`,
-    "  local cur prev i word cmd_path next_path",
+    "  local cur prev i word next_word cmd_path next_path",
     `  cur="\${COMP_WORDS[COMP_CWORD]}"`,
     `  prev=""`,
     `  if [ "\${COMP_CWORD}" -gt 0 ]; then`,
@@ -187,27 +246,63 @@ export function generateBashCompletion(tree: IntrospectedCommand): string {
     "  local skip_next=0",
     `  for ((i = 1; i < COMP_CWORD; i++)); do`,
     `    word="\${COMP_WORDS[i]}"`,
-    "    if [ \"$skip_next\" -eq 1 ]; then",
+    '    if [ "$skip_next" -eq 1 ]; then',
     "      skip_next=0",
     "      continue",
     "    fi",
-    "    case \"$word\" in",
+    '    if [[ "$word" == -* ]]; then',
+    '      if [[ "$word" == *=* ]]; then',
+    "        continue",
+    "      fi",
+    '      case "${cmd_path}::${word}" in',
   ];
 
-  if (valueFlags.length > 0) {
-    lines.push(`      ${valueFlags.join("|")})`);
-    lines.push("        skip_next=1");
-    lines.push("        continue");
-    lines.push("        ;;");
+  for (const [pathKey, flags] of scopedRequired) {
+    const pattern = flags.map((f) => `"${pathKey}::${f}"`).join("|");
+    lines.push(`        ${pattern})`);
+    lines.push("          skip_next=1");
+    lines.push("          continue");
+    lines.push("          ;;");
   }
-  lines.push("      -*=*)");
-  lines.push("        continue");
-  lines.push("        ;;");
-  lines.push("      -*)");
-  lines.push("        continue");
-  lines.push("        ;;");
-  lines.push("    esac");
-  lines.push(`    next_path=""`);
+  for (const [pathKey, flags] of scopedOptional) {
+    const pattern = flags.map((f) => `"${pathKey}::${f}"`).join("|");
+    lines.push(`        ${pattern})`);
+    lines.push(`          if [ $((i + 1)) -lt "\${COMP_CWORD}" ]; then`);
+    lines.push(`            next_word="\${COMP_WORDS[i+1]}"`);
+    lines.push('            if [[ "$next_word" != -* ]]; then');
+    lines.push("              skip_next=1");
+    lines.push("            fi");
+    lines.push("          fi");
+    lines.push("          continue");
+    lines.push("          ;;");
+  }
+  lines.push("      esac");
+
+  if (globalRequired.length > 0 || globalOptional.length > 0) {
+    lines.push('      case "$word" in');
+    if (globalRequired.length > 0) {
+      lines.push(`        ${globalRequired.join("|")})`);
+      lines.push("          skip_next=1");
+      lines.push("          continue");
+      lines.push("          ;;");
+    }
+    if (globalOptional.length > 0) {
+      lines.push(`        ${globalOptional.join("|")})`);
+      lines.push(`          if [ $((i + 1)) -lt "\${COMP_CWORD}" ]; then`);
+      lines.push(`            next_word="\${COMP_WORDS[i+1]}"`);
+      lines.push('            if [[ "$next_word" != -* ]]; then');
+      lines.push("              skip_next=1");
+      lines.push("            fi");
+      lines.push("          fi");
+      lines.push("          continue");
+      lines.push("          ;;");
+    }
+    lines.push("      esac");
+  }
+
+  lines.push("      continue");
+  lines.push("    fi");
+  lines.push('    next_path=""');
   lines.push('    case "${cmd_path}::${word}" in');
 
   for (const { pathKey, cmd } of nodes) {
@@ -225,6 +320,32 @@ export function generateBashCompletion(tree: IntrospectedCommand): string {
   lines.push("    fi");
   lines.push("  done");
   lines.push("");
+
+  if (optionChoices.length > 0) {
+    lines.push('  local opt_choices=""');
+    lines.push('  case "${cmd_path}::${prev}" in');
+    for (const entry of optionChoices) {
+      if (entry.pathKey === "*") continue;
+      lines.push(`    "${entry.pathKey}::${entry.flag}") opt_choices="${uniqueSorted(entry.choices).join(" ")}" ;;`);
+    }
+    lines.push("  esac");
+    const globalChoices = optionChoices.filter((e) => e.pathKey === "*");
+    if (globalChoices.length > 0) {
+      lines.push('  if [ -z "$opt_choices" ]; then');
+      lines.push('    case "$prev" in');
+      for (const entry of globalChoices) {
+        lines.push(`      "${entry.flag}") opt_choices="${uniqueSorted(entry.choices).join(" ")}" ;;`);
+      }
+      lines.push("    esac");
+      lines.push("  fi");
+    }
+    lines.push('  if [ -n "$opt_choices" ]; then');
+    lines.push('    COMPREPLY=( $(compgen -W "$opt_choices" -- "$cur") )');
+    lines.push("    return 0");
+    lines.push("  fi");
+    lines.push("");
+  }
+
   lines.push('  local subcmds=""');
   lines.push('  local opts=""');
   lines.push('  local choices=""');
@@ -260,14 +381,18 @@ export function generateBashCompletion(tree: IntrospectedCommand): string {
   lines.push('  COMPREPLY=( $(compgen -W "$opts" -- "$cur") )');
   lines.push("}");
   lines.push("");
-  lines.push(`complete -o default -F _${bin}_completions ${bin}`);
+  for (const b of bins) {
+    lines.push(`complete -o default -F _${bin}_completions ${b}`);
+  }
   return `${lines.join("\n")}\n`;
 }
 
 export function generateZshCompletion(tree: IntrospectedCommand): string {
   const bin = tree.name || "nous";
+  const bins = completionBinNames(bin);
   const nodes = flattenCommandTree(tree);
-  const valueFlags = collectValueFlags(nodes);
+  const { globalRequired, globalOptional, scopedRequired, scopedOptional, optionChoices } =
+    collectScopedValueFlags(nodes, tree.options);
 
   const formatOptEntries = (options: IntrospectedOption[]): string[] => {
     const seen = new Set<string>();
@@ -287,7 +412,7 @@ export function generateZshCompletion(tree: IntrospectedCommand): string {
   };
 
   const lines: string[] = [
-    `#compdef ${bin}`,
+    `#compdef ${bins.join(" ")}`,
     `# ${bin} zsh completion (auto-generated from live CLI command tree)`,
     "#",
     "# Load in current shell:",
@@ -300,8 +425,12 @@ export function generateZshCompletion(tree: IntrospectedCommand): string {
     "#   autoload -Uz compinit && compinit",
     "",
     `_${bin}() {`,
-    "  local cur word cmd_path next_path skip_next i",
+    "  local cur prev word next_word cmd_path next_path skip_next i",
     `  cur="\${words[CURRENT]}"`,
+    '  prev=""',
+    "  if (( CURRENT > 2 )); then",
+    `    prev="\${words[CURRENT-1]}"`,
+    "  fi",
     `  cmd_path=""`,
     "  skip_next=0",
     "  for (( i = 2; i < CURRENT; i++ )); do",
@@ -310,19 +439,58 @@ export function generateZshCompletion(tree: IntrospectedCommand): string {
     "      skip_next=0",
     "      continue",
     "    fi",
-    '    case "$word" in',
+    '    if [[ "$word" == -* ]]; then',
+    '      if [[ "$word" == *=* ]]; then',
+    "        continue",
+    "      fi",
+    '      case "${cmd_path}::${word}" in',
   ];
 
-  if (valueFlags.length > 0) {
-    lines.push(`      ${valueFlags.join("|")})`);
-    lines.push("        skip_next=1");
-    lines.push("        continue");
-    lines.push("        ;;");
+  for (const [pathKey, flags] of scopedRequired) {
+    const pattern = flags.map((f) => `'${escapeSingleQuotes(`${pathKey}::${f}`)}'`).join("|");
+    lines.push(`        ${pattern})`);
+    lines.push("          skip_next=1");
+    lines.push("          continue");
+    lines.push("          ;;");
   }
-  lines.push("      -*=*|-*)");
-  lines.push("        continue");
-  lines.push("        ;;");
-  lines.push("    esac");
+  for (const [pathKey, flags] of scopedOptional) {
+    const pattern = flags.map((f) => `'${escapeSingleQuotes(`${pathKey}::${f}`)}'`).join("|");
+    lines.push(`        ${pattern})`);
+    lines.push("          if (( i + 1 < CURRENT )); then");
+    lines.push(`            next_word="\${words[i+1]}"`);
+    lines.push('            if [[ "$next_word" != -* ]]; then');
+    lines.push("              skip_next=1");
+    lines.push("            fi");
+    lines.push("          fi");
+    lines.push("          continue");
+    lines.push("          ;;");
+  }
+  lines.push("      esac");
+
+  if (globalRequired.length > 0 || globalOptional.length > 0) {
+    lines.push('      case "$word" in');
+    if (globalRequired.length > 0) {
+      lines.push(`        ${globalRequired.join("|")})`);
+      lines.push("          skip_next=1");
+      lines.push("          continue");
+      lines.push("          ;;");
+    }
+    if (globalOptional.length > 0) {
+      lines.push(`        ${globalOptional.join("|")})`);
+      lines.push("          if (( i + 1 < CURRENT )); then");
+      lines.push(`            next_word="\${words[i+1]}"`);
+      lines.push('            if [[ "$next_word" != -* ]]; then');
+      lines.push("              skip_next=1");
+      lines.push("            fi");
+      lines.push("          fi");
+      lines.push("          continue");
+      lines.push("          ;;");
+    }
+    lines.push("      esac");
+  }
+
+  lines.push("      continue");
+  lines.push("    fi");
   lines.push('    next_path=""');
   lines.push('    case "${cmd_path}::${word}" in');
 
@@ -341,6 +509,38 @@ export function generateZshCompletion(tree: IntrospectedCommand): string {
   lines.push("    fi");
   lines.push("  done");
   lines.push("");
+
+  if (optionChoices.length > 0) {
+    lines.push("  local -a opt_choices");
+    lines.push('  case "${cmd_path}::${prev}" in');
+    for (const entry of optionChoices) {
+      if (entry.pathKey === "*") continue;
+      const vals = uniqueSorted(entry.choices)
+        .map((ch) => `'${escapeZshDescribe(ch)}:${escapeZshDescribe(ch)}'`)
+        .join(" ");
+      lines.push(`    '${escapeSingleQuotes(`${entry.pathKey}::${entry.flag}`)}') opt_choices=(${vals}) ;;`);
+    }
+    lines.push("  esac");
+    const globalChoices = optionChoices.filter((e) => e.pathKey === "*");
+    if (globalChoices.length > 0) {
+      lines.push("  if (( ${#opt_choices[@]} == 0 )); then");
+      lines.push('    case "$prev" in');
+      for (const entry of globalChoices) {
+        const vals = uniqueSorted(entry.choices)
+          .map((ch) => `'${escapeZshDescribe(ch)}:${escapeZshDescribe(ch)}'`)
+          .join(" ");
+        lines.push(`      '${escapeSingleQuotes(entry.flag)}') opt_choices=(${vals}) ;;`);
+      }
+      lines.push("    esac");
+      lines.push("  fi");
+    }
+    lines.push("  if (( ${#opt_choices[@]} > 0 )); then");
+    lines.push(`    _describe -t values '${bin} option values' opt_choices`);
+    lines.push("    return 0");
+    lines.push("  fi");
+    lines.push("");
+  }
+
   lines.push("  local -a subcmds opts choices");
   lines.push('  case "$cmd_path" in');
 
@@ -389,15 +589,17 @@ export function generateZshCompletion(tree: IntrospectedCommand): string {
   lines.push(`if [ "\$funcstack[1]" = "_${bin}" ]; then`);
   lines.push(`  _${bin} "$@"`);
   lines.push("else");
-  lines.push(`  compdef _${bin} ${bin}`);
+  lines.push(`  compdef _${bin} ${bins.join(" ")}`);
   lines.push("fi");
   return `${lines.join("\n")}\n`;
 }
 
 export function generateFishCompletion(tree: IntrospectedCommand): string {
   const bin = tree.name || "nous";
+  const bins = completionBinNames(bin);
   const nodes = flattenCommandTree(tree);
-  const valueFlags = collectValueFlags(nodes);
+  const { globalRequired, globalOptional, scopedRequired, scopedOptional } =
+    collectScopedValueFlags(nodes, tree.options);
 
   const lines: string[] = [
     `# ${bin} fish completion (auto-generated from live CLI command tree)`,
@@ -415,21 +617,68 @@ export function generateFishCompletion(tree: IntrospectedCommand): string {
     "  set -e tokens[1]",
     "  set -l cmd_path ''",
     "  set -l skip_next 0",
-    "  for word in $tokens",
+    "  set -l idx 1",
+    "  set -l total (count $tokens)",
+    "  while test $idx -le $total",
+    "    set -l word $tokens[$idx]",
     "    if test $skip_next -eq 1",
     "      set skip_next 0",
+    "      set idx (math $idx + 1)",
     "      continue",
     "    end",
-    "    switch $word",
+    "    if string match -q -- '-*' $word",
+    "      if string match -q -- '*=*' $word",
+    "        set idx (math $idx + 1)",
+    "        continue",
+    "      end",
+    '      switch "$cmd_path::$word"',
   ];
 
-  if (valueFlags.length > 0) {
-    lines.push(`      case ${valueFlags.map((f) => `'${escapeFishString(f)}'`).join(" ")}`);
-    lines.push("        set skip_next 1");
-    lines.push("        continue");
+  for (const [pathKey, flags] of scopedRequired) {
+    const cases = flags.map((f) => `'${escapeFishString(`${pathKey}::${f}`)}'`).join(" ");
+    lines.push(`        case ${cases}`);
+    lines.push("          set skip_next 1");
+    lines.push("          set idx (math $idx + 1)");
+    lines.push("          continue");
   }
-  lines.push("      case '-*'");
-  lines.push("        continue");
+  for (const [pathKey, flags] of scopedOptional) {
+    const cases = flags.map((f) => `'${escapeFishString(`${pathKey}::${f}`)}'`).join(" ");
+    lines.push(`        case ${cases}`);
+    lines.push("          if test $idx -lt $total");
+    lines.push("            set -l next_idx (math $idx + 1)");
+    lines.push("            if not string match -q -- '-*' $tokens[$next_idx]");
+    lines.push("              set skip_next 1");
+    lines.push("            end");
+    lines.push("          end");
+    lines.push("          set idx (math $idx + 1)");
+    lines.push("          continue");
+  }
+  lines.push("      end");
+
+  if (globalRequired.length > 0 || globalOptional.length > 0) {
+    lines.push("      switch $word");
+    if (globalRequired.length > 0) {
+      lines.push(`        case ${globalRequired.map((f) => `'${escapeFishString(f)}'`).join(" ")}`);
+      lines.push("          set skip_next 1");
+      lines.push("          set idx (math $idx + 1)");
+      lines.push("          continue");
+    }
+    if (globalOptional.length > 0) {
+      lines.push(`        case ${globalOptional.map((f) => `'${escapeFishString(f)}'`).join(" ")}`);
+      lines.push("          if test $idx -lt $total");
+      lines.push("            set -l next_idx (math $idx + 1)");
+      lines.push("            if not string match -q -- '-*' $tokens[$next_idx]");
+      lines.push("              set skip_next 1");
+      lines.push("            end");
+      lines.push("          end");
+      lines.push("          set idx (math $idx + 1)");
+      lines.push("          continue");
+    }
+    lines.push("      end");
+  }
+
+  lines.push("      set idx (math $idx + 1)");
+  lines.push("      continue");
   lines.push("    end");
   lines.push("    set -l next_path ''");
   lines.push('    switch "$cmd_path::$word"');
@@ -445,9 +694,10 @@ export function generateFishCompletion(tree: IntrospectedCommand): string {
   }
 
   lines.push("    end");
-  lines.push("    if test -n \"$next_path\"");
+  lines.push('    if test -n "$next_path"');
   lines.push("      set cmd_path $next_path");
   lines.push("    end");
+  lines.push("    set idx (math $idx + 1)");
   lines.push("  end");
   lines.push("  echo $cmd_path");
   lines.push("end");
@@ -463,7 +713,10 @@ export function generateFishCompletion(tree: IntrospectedCommand): string {
     const parts = [`complete -c ${bin}`];
     if (opt.long) parts.push(`-l '${escapeFishString(opt.long.replace(/^--/, ""))}'`);
     if (opt.short) parts.push(`-s '${escapeFishString(opt.short.replace(/^-/, ""))}'`);
-    if (opt.takesValue) parts.push("-r");
+    if (opt.takesValue && !opt.optionalValue) parts.push("-r");
+    if (opt.choices.length > 0) {
+      parts.push(`-f -a '${opt.choices.map((ch) => escapeFishString(ch)).join(" ")}'`);
+    }
     if (opt.description) parts.push(`-d '${escapeFishString(opt.description)}'`);
     lines.push(parts.join(" "));
   }
@@ -492,11 +745,21 @@ export function generateFishCompletion(tree: IntrospectedCommand): string {
         const parts = [`complete -c ${bin} -n "${cond}"`];
         if (opt.long) parts.push(`-l '${escapeFishString(opt.long.replace(/^--/, ""))}'`);
         if (opt.short) parts.push(`-s '${escapeFishString(opt.short.replace(/^-/, ""))}'`);
-        if (opt.takesValue) parts.push("-r");
+        if (opt.takesValue && !opt.optionalValue) parts.push("-r");
+        if (opt.choices.length > 0) {
+          parts.push(`-f -a '${opt.choices.map((ch) => escapeFishString(ch)).join(" ")}'`);
+        }
         if (opt.description) parts.push(`-d '${escapeFishString(opt.description)}'`);
         lines.push(parts.join(" "));
       }
     }
+  }
+
+  for (const extraBin of bins) {
+    if (extraBin === bin) continue;
+    lines.push("");
+    lines.push(`complete -c ${extraBin} -e`);
+    lines.push(`complete -c ${extraBin} -w ${bin}`);
   }
 
   return `${lines.join("\n")}\n`;
@@ -520,10 +783,8 @@ export function registerCompletionCommand(ctx: CliContext): void {
   program
     .command("completion <shell>")
     .description("Generate auto-introspected shell completion script (bash | zsh | fish)")
-    .option("--json", "Output machine-readable JSON", false)
-    .action((rawShell: string, opts: { json?: boolean }) => {
-      const g = program.opts<{ json: boolean }>();
-      const asJson = Boolean(opts.json || g.json);
+    .action((rawShell: string) => {
+      const asJson = ctx.json();
       const shell = parseCompletionShell(rawShell);
       const script = generateCompletionScript(program, shell);
       if (asJson) {

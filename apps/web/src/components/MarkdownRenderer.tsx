@@ -544,6 +544,8 @@ function extractPlainText(node: ReactNode): string {
   return "";
 }
 
+const CodeBlockPreContext = createContext(false);
+
 function StandardCodeBlock({
   language,
   codeText,
@@ -580,7 +582,9 @@ function StandardCodeBlock({
           <span>{copied ? "已复制" : "复制"}</span>
         </button>
       </div>
-      <pre>{children}</pre>
+      <CodeBlockPreContext.Provider value={true}>
+        <pre>{children}</pre>
+      </CodeBlockPreContext.Provider>
     </div>
   );
 }
@@ -776,17 +780,23 @@ export function serializeTableToMarkdown(rows: readonly (readonly string[])[]): 
   return [header, sep, ...body].join("\n");
 }
 
+const CSV_FORMULA_TRIGGER_RE = /^[\s\x00-\x1f]*[=+\-@]|^[\t\r]/;
+
 /**
- * Serializes extracted table rows (`string[][]`) into RFC 4180 CSV.
+ * Serializes extracted table rows (`string[][]`) into RFC 4180 CSV with
+ * spreadsheet formula-injection neutralization (`=`, `+`, `-`, `@`, `\t`, `\r`,
+ * including leading whitespace/control-char bypasses).
  */
 export function serializeTableToCsv(rows: readonly (readonly string[])[]): string {
   if (rows.length === 0) return "";
   const escapeCsvCell = (raw: string) => {
-    const clean = raw.replace(/\r\n/g, "\n").trim();
-    if (/[,"\n\r]/.test(clean)) {
-      return `"${clean.replace(/"/g, '""')}"`;
+    const normalized = raw.replace(/\r\n/g, "\n");
+    const clean = /^[\t\r]/.test(normalized) ? normalized : normalized.trim();
+    const neutralized = CSV_FORMULA_TRIGGER_RE.test(clean) ? `'${clean}` : clean;
+    if (/[,"\n\r]/.test(neutralized)) {
+      return `"${neutralized.replace(/"/g, '""')}"`;
     }
-    return clean;
+    return neutralized;
   };
   return rows.map((row) => row.map(escapeCsvCell).join(",")).join("\n");
 }
@@ -831,24 +841,27 @@ function MarkdownTableWithToolbar({ children }: { children?: ReactNode }) {
   return (
     <div className="md-table-wrap" data-testid="md-table-wrap">
       <div className="nous-table-toolbar" data-testid="md-table-toolbar">
-        <button
-          type="button"
-          className="ui-btn ui-btn-ghost ui-btn-xs"
-          onClick={() => void handleCopyTable("md")}
-          title="复制为 Markdown 表格"
-        >
-          {copiedMode === "md" ? <Check size={11} /> : <Copy size={11} />}
-          <span>{copiedMode === "md" ? "已复制" : "Markdown"}</span>
-        </button>
-        <button
-          type="button"
-          className="ui-btn ui-btn-ghost ui-btn-xs"
-          onClick={() => void handleCopyTable("csv")}
-          title="复制为 CSV"
-        >
-          {copiedMode === "csv" ? <Check size={11} /> : <FileSpreadsheet size={11} />}
-          <span>{copiedMode === "csv" ? "已复制" : "CSV"}</span>
-        </button>
+        <span style={{ fontSize: 11, fontWeight: 500, color: "var(--text-muted)" }}>表格</span>
+        <div className="nous-table-toolbar-actions">
+          <button
+            type="button"
+            className="ui-btn ui-btn-ghost ui-btn-xs"
+            onClick={() => void handleCopyTable("md")}
+            title="复制为 Markdown 表格"
+          >
+            {copiedMode === "md" ? <Check size={11} /> : <Copy size={11} />}
+            <span>{copiedMode === "md" ? "已复制" : "Markdown"}</span>
+          </button>
+          <button
+            type="button"
+            className="ui-btn ui-btn-ghost ui-btn-xs"
+            onClick={() => void handleCopyTable("csv")}
+            title="复制为 CSV"
+          >
+            {copiedMode === "csv" ? <Check size={11} /> : <FileSpreadsheet size={11} />}
+            <span>{copiedMode === "csv" ? "已复制" : "CSV"}</span>
+          </button>
+        </div>
       </div>
       <div className="md-table-scroll">
         <table ref={tableRef}>{children}</table>
@@ -916,9 +929,16 @@ type MarkdownAnchorProps = ComponentPropsWithoutRef<"a"> & { node?: unknown };
 
 function MarkdownCodeElement({ className, children, node: _node, ...rest }: MarkdownCodeProps) {
   const { onFileClick } = useContext(MarkdownRenderContext);
-  // Fenced code blocks always have a language-* or hljs class (or live inside <pre>)
-  const isBlockCode = Boolean(className && /\b(?:language-|hljs)\b/.test(className));
-  if (!isBlockCode && onFileClick && typeof children === "string") {
+  const isInsidePre = useContext(CodeBlockPreContext);
+  // Fenced code blocks live inside <pre> (CodeBlockPreContext) or carry a language-*/hljs class
+  const isBlockCode =
+    isInsidePre || Boolean(className && /\b(?:language-|hljs)\b/.test(className));
+  if (
+    !isBlockCode &&
+    onFileClick &&
+    typeof children === "string" &&
+    !/[\r\n]/.test(children)
+  ) {
     const fileRef = parseClickableFileRef(children);
     if (fileRef) {
       const formattedRef = formatClickableFileRef(fileRef);
@@ -951,6 +971,40 @@ function MarkdownCodeElement({ className, children, node: _node, ...rest }: Mark
       {children}
     </code>
   );
+}
+
+/**
+ * Classifies fallback Markdown `<a href>` targets using an explicit safe-scheme allowlist
+ * (`http:`, `https:`, `mailto:`, `#` fragments, and relative paths without scheme),
+ * omitting `target="_blank"` for in-page `#` anchors and `mailto:` links.
+ */
+export function classifyFallbackMarkdownHref(rawHref: string | undefined): {
+  safeHref: string | undefined;
+  openInNewTab: boolean;
+} {
+  if (!rawHref) return { safeHref: undefined, openInNewTab: false };
+  const trimmed = rawHref.trim();
+  if (!trimmed || /[\x00-\x1f\x7f]/.test(trimmed)) {
+    return { safeHref: undefined, openInNewTab: false };
+  }
+  if (trimmed.startsWith("#")) {
+    return { safeHref: trimmed, openInNewTab: false };
+  }
+  if (/^mailto:/i.test(trimmed)) {
+    return { safeHref: trimmed, openInNewTab: false };
+  }
+  if (/^https?:\/\//i.test(trimmed)) {
+    const valid = isPreviewableHttpUrl(trimmed);
+    return valid
+      ? { safeHref: valid, openInNewTab: true }
+      : { safeHref: undefined, openInNewTab: false };
+  }
+  // Reject protocol-relative URLs and any non-allowlisted URI scheme (javascript:, data:, vbscript:, etc.)
+  if (trimmed.startsWith("//") || /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed)) {
+    return { safeHref: undefined, openInNewTab: false };
+  }
+  // Relative path without scheme
+  return { safeHref: trimmed, openInNewTab: false };
 }
 
 function MarkdownAnchorElement({ href, children }: MarkdownAnchorProps) {
@@ -1046,15 +1100,15 @@ function MarkdownAnchorElement({ href, children }: MarkdownAnchorProps) {
     );
   }
 
-  // Safe fallback for non-file, non-http links (reject dangerous schemes silently)
-  const isSafeHref = Boolean(href && !/^(?:javascript|data|vbscript):/i.test(href.trim()));
+  // Safe fallback for non-file, non-http links using explicit safe-scheme allowlist
+  const { safeHref, openInNewTab } = classifyFallbackMarkdownHref(href);
   return (
     <a
-      href={isSafeHref ? href : undefined}
-      target="_blank"
-      rel="noopener noreferrer"
+      href={safeHref}
+      target={openInNewTab ? "_blank" : undefined}
+      rel={openInNewTab ? "noopener noreferrer" : undefined}
       onClick={(e) => {
-        if (!isSafeHref) {
+        if (!safeHref) {
           e.preventDefault();
         }
       }}

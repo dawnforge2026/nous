@@ -128,7 +128,7 @@ export function SecurityGovernancePanel({
       try {
         const res = await fetchApprovalGrants(hubUrl, { signal });
         if (!signal?.aborted) {
-          setGrants(res.grants ?? []);
+          setGrants(Array.isArray(res?.grants) ? res.grants : []);
         }
       } catch {
         // Ignore transient errors
@@ -141,13 +141,16 @@ export function SecurityGovernancePanel({
 
   useEffect(() => {
     if (!hubUrl || initialGrants !== undefined) return;
+    setGrants([]);
+    setFetchedBots([]);
+    setSimResult(null);
     const ctrl = new AbortController();
     void loadGrants(ctrl.signal);
     if (!botsProp || botsProp.length === 0) {
       void hubFetch<{ bots: BotSummary[] }>(hubUrl, "/api/v1/bots", { signal: ctrl.signal })
         .then((res) => {
           if (!ctrl.signal.aborted) {
-            setFetchedBots(res.bots ?? []);
+            setFetchedBots(Array.isArray(res?.bots) ? res.bots : []);
           }
         })
         .catch(() => undefined);

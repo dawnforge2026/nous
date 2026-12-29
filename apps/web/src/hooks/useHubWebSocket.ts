@@ -44,7 +44,8 @@ import {
   dispatchCompactionUpdateEvent,
   dispatchSessionNativeMetaEvent,
 } from "../components/conversation/useSessionNativeCapabilities.js";
-import type { ProviderNativeCapabilitiesSnapshot } from "../lib/api.js";
+import { dispatchSessionQueueUpdatedEvent } from "../components/conversation/useSessionQueue.js";
+import type { ProviderNativeCapabilitiesSnapshot, SessionQueueState } from "../lib/api.js";
 import { isTauriDesktop, sendNativeNotification } from "../lib/tauri-bridge.js";
 import {
   createWsHeartbeatWatchdog,
@@ -304,6 +305,7 @@ export function useHubWebSocket({
   );
 
   const triggerSessionReload = useCallback((sessionId: string) => {
+    liveStreamStore.bumpDurableEventTick(sessionId);
     setLastEventSessionId(sessionId);
     setEventTick((t) => t + 1);
   }, []);
@@ -415,6 +417,11 @@ export function useHubWebSocket({
           : childHit
             ? activeInspectedChildId
             : latestEventSessionIdInBatch;
+        // Notify every session that received durable events in this batch independently
+        // so Split View & Race Arena panes never starve each other during concurrent activity.
+        if (pendingEventSessionIds.size > 0) {
+          liveStreamStore.bumpDurableEventTicks(pendingEventSessionIds);
+        }
         pendingEventSessionIds.clear();
         latestEventSessionIdInBatch = null;
         hasSessionEventTickInBatch = false;
@@ -775,6 +782,28 @@ export function useHubWebSocket({
               hasCronEventTickInBatch = true;
             }
 
+            if (kind === "session_queue_updated") {
+              const rawEvent = parsed.event as unknown as {
+                sessionId?: string;
+                queue?: SessionQueueState;
+                payload?: { sessionId?: string; queue?: SessionQueueState };
+              };
+              const targetSid =
+                sid ||
+                (typeof rawEvent?.sessionId === "string" ? rawEvent.sessionId : undefined) ||
+                (typeof rawEvent?.payload?.sessionId === "string"
+                  ? rawEvent.payload.sessionId
+                  : undefined);
+              const queueState = rawEvent?.queue ?? rawEvent?.payload?.queue;
+              if (targetSid && queueState) {
+                dispatchSessionQueueUpdatedEvent({
+                  sessionId: targetSid,
+                  queue: queueState,
+                });
+              }
+              return;
+            }
+
             if (kind === "session_native_meta") {
               const p = rawPayloadObj;
               const snap = p?.snapshot as ProviderNativeCapabilitiesSnapshot | undefined;
@@ -1008,7 +1037,16 @@ export function useHubWebSocket({
                 (parsed.event?.payload?.state === "failed" ||
                   parsed.event?.payload?.state === "interrupted_unknown"));
             const isTerminalCompletion =
-              kind === "turn_done" || kind === "assistant_final";
+              kind === "turn_done" || kind === "turn_completed" || kind === "assistant_final";
+
+            if (sid && (isTerminalCompletion || isTerminalError || isTerminalCancel)) {
+              // Unconditionally release any pending /compact spinner on terminal turn frames
+              // even if a fast provider finished before session.status polled "running".
+              dispatchCompactionUpdateEvent({
+                sessionId: sid,
+                status: "turn_terminated",
+              });
+            }
 
             if (sid && (isTerminalCompletion || isTerminalError)) {
               const outcome: "completed" | "error" = isTerminalError ? "error" : "completed";

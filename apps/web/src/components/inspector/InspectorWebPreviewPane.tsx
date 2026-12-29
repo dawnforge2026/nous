@@ -250,6 +250,7 @@ export function InspectorWebPreviewPane({
   nodes = [],
   isLocalNode = true,
 }: InspectorWebPreviewPaneProps) {
+  const [hydratedSessionId, setHydratedSessionId] = useState<string | null>(sessionId);
   const [history, setHistory] = useState<WebPreviewHistoryState>(() => {
     const saved = getInspectorPaneState(sessionId)?.webPreviewHistory;
     if (saved && Array.isArray(saved.entries) && saved.entries.length > 0) {
@@ -261,16 +262,35 @@ export function InspectorWebPreviewPane({
     return createWebPreviewHistory();
   });
   const [addressInput, setAddressInput] = useState(() => currentWebPreviewUrl(history) ?? "");
-
-  useEffect(() => {
-    if (history.entries.length > 0) {
-      patchInspectorPaneState(sessionId, { webPreviewHistory: history });
-    }
-  }, [sessionId, history]);
   const [validationError, setValidationError] = useState<string | null>(null);
   const [reloadNonce, setReloadNonce] = useState(0);
   const [loading, setLoading] = useState(false);
   const [iframeSrc, setIframeSrc] = useState<string | null>(null);
+
+  // Re-hydrate per-session WebPreview history when switching sessions before persisting
+  useEffect(() => {
+    if (hydratedSessionId === sessionId) return;
+    const saved = getInspectorPaneState(sessionId)?.webPreviewHistory;
+    const nextHistory: WebPreviewHistoryState =
+      saved && Array.isArray(saved.entries) && saved.entries.length > 0
+        ? {
+            entries: [...saved.entries],
+            index: Math.max(0, Math.min(saved.index, saved.entries.length - 1)),
+          }
+        : createWebPreviewHistory();
+    setHistory(nextHistory);
+    setAddressInput(currentWebPreviewUrl(nextHistory) ?? "");
+    setValidationError(null);
+    setIframeSrc(null);
+    setHydratedSessionId(sessionId);
+  }, [sessionId, hydratedSessionId]);
+
+  useEffect(() => {
+    if (hydratedSessionId !== sessionId) return;
+    if (history.entries.length > 0) {
+      patchInspectorPaneState(sessionId, { webPreviewHistory: history });
+    }
+  }, [sessionId, hydratedSessionId, history]);
   const [noticeDismissed, setNoticeDismissed] = useState(false);
   const [nativeSupported, setNativeSupported] = useState<boolean>(() => isTauriDesktop());
   const [nativeAttached, setNativeAttached] = useState(false);

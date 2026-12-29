@@ -200,7 +200,9 @@ struct SubagentOverviewCardView: View {
 
                     if isAlert && lane.errorCount > 0 {
                         let sample = lane.errorGroups.first?.sampleMessage
-                        let badgeText = sample.map { "⚠ \(lane.errorCount) 失败 · \($0)" } ?? "⚠ \(lane.errorCount) 次失败"
+                        let badgeText = sample.map {
+                            L10n.t("⚠ \(lane.errorCount) failed · \($0)", "⚠ \(lane.errorCount) 失败 · \($0)")
+                        } ?? L10n.t("⚠ \(lane.errorCount) failed", "⚠ \(lane.errorCount) 次失败")
                         Text(badgeText)
                             .font(.caption2.weight(.semibold))
                             .foregroundStyle(NousTheme.danger)

@@ -392,15 +392,19 @@ describe("Memory Cards budget, quota, expiry, search, and CJK IME safety helpers
 describe("MemoryCardsPanel SSR rendering & Promote-to-Draft UI", () => {
   it("renders scope tabs, category filters, quota bars, card metadata, byte budget, and Promote feedback banner", () => {
     const html = renderToStaticMarkup(
-      createElement(MemoryCardsPanel, {
-        hubUrl: "http://127.0.0.1:8787",
-        botId: "bot-coder",
-        theme: "light",
-        initialScope: "global",
-        initialData: sampleListData,
-        initialSelectedDetail: sampleDetail,
-        initialPromoteResult: samplePromotedDraft,
-      }),
+      createElement(
+        ConfirmProvider,
+        null,
+        createElement(MemoryCardsPanel, {
+          hubUrl: "http://127.0.0.1:8787",
+          botId: "bot-coder",
+          theme: "light",
+          initialScope: "global",
+          initialData: sampleListData,
+          initialSelectedDetail: sampleDetail,
+          initialPromoteResult: samplePromotedDraft,
+        }),
+      ),
     );
 
     expect(html).toContain('data-testid="memory-cards-panel"');
@@ -445,20 +449,24 @@ describe("MemoryCardsPanel SSR rendering & Promote-to-Draft UI", () => {
 
   it("renders graceful 404 unsupported Hub notice without crashing", () => {
     const html = renderToStaticMarkup(
-      createElement(MemoryCardsPanel, {
-        hubUrl: "http://127.0.0.1:8787",
-        botId: null,
-        theme: "dark",
-        initialData: {
-          cards: [],
-          quotas: {
-            global: { used: 0, limit: 20, pitfallUsed: 0, pitfallLimit: 5 },
-            projects: {},
-            bots: {},
+      createElement(
+        ConfirmProvider,
+        null,
+        createElement(MemoryCardsPanel, {
+          hubUrl: "http://127.0.0.1:8787",
+          botId: null,
+          theme: "dark",
+          initialData: {
+            cards: [],
+            quotas: {
+              global: { used: 0, limit: 20, pitfallUsed: 0, pitfallLimit: 5 },
+              projects: {},
+              bots: {},
+            },
+            unsupported: true,
           },
-          unsupported: true,
-        },
-      }),
+        }),
+      ),
     );
 
     expect(html).toContain('data-testid="memory-unsupported-banner"');

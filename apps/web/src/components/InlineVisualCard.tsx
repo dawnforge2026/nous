@@ -122,8 +122,10 @@ export function InlineVisualCard({ id, title, html, theme }: InlineVisualCardPro
   useEffect(() => {
     if (!lightboxOpen || typeof window === "undefined") return;
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return;
       if (e.key === "Escape") {
         e.preventDefault();
+        e.stopPropagation();
         setLightboxOpen(false);
       }
     };
@@ -256,6 +258,7 @@ export function InlineVisualCard({ id, title, html, theme }: InlineVisualCardPro
             className="nous-mermaid-lightbox-backdrop"
             role="dialog"
             aria-modal="true"
+            data-state="open"
             aria-label={`${title} 全屏沙箱预览`}
             data-testid="inline-visual-lightbox"
             data-theme={effectiveTheme}

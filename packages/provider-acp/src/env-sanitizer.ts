@@ -34,7 +34,16 @@ export function sanitizeAgentEnv(
   }
 
   if (opts.extraEnv) {
-    Object.assign(clean, opts.extraEnv);
+    for (const [k, v] of Object.entries(opts.extraEnv)) {
+      if (v === undefined) continue;
+      if (isNonAllowlistableNousEnvKey(k)) {
+        continue;
+      }
+      if (!allow.has(k) && isSensitiveEnvKey(k)) {
+        continue;
+      }
+      clean[k] = v;
+    }
   }
   return clean;
 }

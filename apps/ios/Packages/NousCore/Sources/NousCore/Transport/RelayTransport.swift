@@ -118,7 +118,9 @@ public actor RelayTransport: HubTransport {
     private var wsTask: URLSessionWebSocketTask?
     private var receiveTask: Task<Void, Never>?
     private var keepaliveTask: Task<Void, Never>?
-    private var connectTask: Task<String, Error>?
+    private var connectTask: Task<Void, Never>?
+    private var connectWaiters: [UUID: CheckedContinuation<String, Error>] = [:]
+    private var cancelledConnectWaiterIds: Set<UUID> = []
     private let outboundQueue = OutboundTextSendQueue()
     private var cipher: E2eeTunnelCipher?
     private var pendingHandshake: LocalHandshakeState?
@@ -210,34 +212,80 @@ public actor RelayTransport: HubTransport {
         if let existing = cipher {
             return existing.sessionId
         }
-        if let inFlight = connectTask {
-            return try await withTaskCancellationHandler {
-                try await inFlight.value
-            } onCancel: {
-                inFlight.cancel()
-            }
-        }
+        try Task.checkCancellation()
 
-        let task = Task<String, Error> { [weak self] in
-            guard let self else {
-                throw HubTransportError.disconnected("RELAY_TRANSPORT_DEALLOCATED")
+        let waiterId = UUID()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { cont in
+                if let existing = cipher {
+                    cont.resume(returning: existing.sessionId)
+                    return
+                }
+                if cancelledConnectWaiterIds.remove(waiterId) != nil || Task.isCancelled {
+                    cont.resume(throwing: CancellationError())
+                    return
+                }
+                connectWaiters[waiterId] = cont
+                if connectTask == nil {
+                    connectTask = Task { [weak self] in
+                        guard let self else { return }
+                        await self.runSharedConnect(timeoutSeconds: timeoutSeconds)
+                    }
+                }
             }
-            return try await self.performConnect(timeoutSeconds: timeoutSeconds)
+        } onCancel: {
+            Task { await self.cancelConnectWaiter(id: waiterId) }
         }
-        self.connectTask = task
+    }
+
+    private func runSharedConnect(timeoutSeconds: TimeInterval) async {
         do {
-            let sid = try await withTaskCancellationHandler {
-                try await task.value
-            } onCancel: {
-                task.cancel()
-                Task { await self.failHandshakeIfPending(CancellationError()) }
+            let sid = try await performConnect(timeoutSeconds: timeoutSeconds)
+            let waiters = connectWaiters
+            connectWaiters.removeAll()
+            cancelledConnectWaiterIds.removeAll()
+            connectTask = nil
+            for (_, cont) in waiters {
+                cont.resume(returning: sid)
             }
-            self.connectTask = nil
-            return sid
         } catch {
-            self.connectTask = nil
-            throw error
+            let waiters = connectWaiters
+            connectWaiters.removeAll()
+            cancelledConnectWaiterIds.removeAll()
+            connectTask = nil
+            for (_, cont) in waiters {
+                cont.resume(throwing: error)
+            }
         }
+    }
+
+    private func cancelConnectWaiter(id: UUID) {
+        if let cont = connectWaiters.removeValue(forKey: id) {
+            cont.resume(throwing: CancellationError())
+            if connectWaiters.isEmpty {
+                connectTask?.cancel()
+                connectTask = nil
+                failHandshakeIfPending(CancellationError())
+            }
+        } else {
+            cancelledConnectWaiterIds.insert(id)
+        }
+    }
+
+    /// Test hook allowing unit tests to inspect established tunnel state.
+    internal var isEstablishedForTesting: Bool {
+        cipher != nil
+    }
+
+    /// Test hook allowing unit tests to establish a synthetic cipher state without live network sockets.
+    internal func installCipherForTesting(_ testCipher: E2eeTunnelCipher) {
+        self.cipher?.destroy()
+        self.cipher = testCipher
+    }
+
+    /// Test hook allowing unit tests to inject raw relay JSON frames deterministically.
+    internal func injectRawRelayTextForTesting(_ text: String) async {
+        await handleRawRelayText(text)
     }
 
     private func cleanupConnectionResources() {
@@ -337,6 +385,7 @@ public actor RelayTransport: HubTransport {
                     await handleRawRelayText(text)
                 }
             } catch {
+                guard !Task.isCancelled else { break }
                 await handleDisconnect(reason: error.localizedDescription, revoked: false)
                 break
             }
@@ -420,7 +469,11 @@ public actor RelayTransport: HubTransport {
 
         if type == "undeliverable" {
             let reason = (msg["reason"] as? String) ?? "TARGET_OFFLINE"
-            failHandshakeIfPending(HubTransportError.handshakeFailed("RELAY_UNDELIVERABLE:\(reason)"))
+            if handshakeContinuation != nil {
+                failHandshakeIfPending(HubTransportError.handshakeFailed("RELAY_UNDELIVERABLE:\(reason)"))
+            } else if cipher != nil {
+                await handleDisconnect(reason: "RELAY_UNDELIVERABLE:\(reason)", revoked: false)
+            }
             return
         }
 
@@ -453,11 +506,18 @@ public actor RelayTransport: HubTransport {
 
         if innerType == "handshake_reject" {
             let reason = (innerObj["reason"] as? String) ?? "UNKNOWN"
-            if reason == "PEER_REVOKED" || reason == "DEVICE_REVOKED" {
+            let isRevoked = (reason == "PEER_REVOKED" || reason == "DEVICE_REVOKED")
+            if handshakeContinuation != nil {
+                if isRevoked {
+                    onRevoked?(reason)
+                    failHandshakeIfPending(HubTransportError.deviceRevoked(code: 4001, reason: reason))
+                } else {
+                    failHandshakeIfPending(HubTransportError.handshakeFailed("HANDSHAKE_REJECTED:\(reason)"))
+                }
+            } else if cipher != nil {
+                await handleDisconnect(reason: isRevoked ? reason : "HANDSHAKE_REJECTED:\(reason)", revoked: isRevoked)
+            } else if isRevoked {
                 onRevoked?(reason)
-                failHandshakeIfPending(HubTransportError.deviceRevoked(code: 4001, reason: reason))
-            } else {
-                failHandshakeIfPending(HubTransportError.handshakeFailed("HANDSHAKE_REJECTED:\(reason)"))
             }
             return
         }
@@ -654,6 +714,12 @@ public actor RelayTransport: HubTransport {
         handshakeTimeoutTask = nil
         keepaliveTask?.cancel()
         keepaliveTask = nil
+        receiveTask?.cancel()
+        receiveTask = nil
+        wsTask?.cancel(with: .goingAway, reason: Data(reason.prefix(120).utf8))
+        wsTask = nil
+        urlSession?.invalidateAndCancel()
+        urlSession = nil
         outboundQueue.reset()
         cipher?.destroy()
         cipher = nil

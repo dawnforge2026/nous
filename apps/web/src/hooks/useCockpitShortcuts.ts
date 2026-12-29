@@ -221,7 +221,7 @@ export function useCockpitShortcuts({
 
   // Native menu bar & tray action handler (`nous:native-action`, P1-03, PR-A-P0-7, PR-2)
   useEffect(() => {
-    return subscribeNativeAction((action) => {
+    return subscribeNativeAction((action, meta) => {
       if (shouldBypassNativeMenuActionForBrowserTakeover(action, document.activeElement)) {
         return;
       }
@@ -238,7 +238,9 @@ export function useCockpitShortcuts({
       } else if (action === "toggle-inspector") {
         toggleInspectorSmart();
       } else if (action === "new-session") {
-        if (isEditableOrTerminalElement(document.activeElement)) return;
+        if (meta?.source !== "command-palette" && isEditableOrTerminalElement(document.activeElement)) {
+          return;
+        }
         const targetBotId = activeBot?.id ?? bots[0]?.id;
         if (targetBotId) {
           void handleCreateSessionForBot(targetBotId);
@@ -319,7 +321,7 @@ export function useCockpitShortcuts({
       );
       const hasOtherDomDialogOpen = Array.from(
         document.querySelectorAll(
-          '[role="dialog"][data-state="open"], [role="alertdialog"][data-state="open"], .radix-content',
+          '[role="dialog"][aria-modal="true"], [role="dialog"][data-state="open"], [role="alertdialog"][data-state="open"], .radix-content',
         ),
       ).some((el) => el.getAttribute("data-testid") !== "shortcut-cheatsheet-modal");
       const hasOtherModalOpen =

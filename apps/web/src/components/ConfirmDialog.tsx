@@ -135,10 +135,10 @@ export function ConfirmProvider({ children }: { children: ReactNode }) {
         }}
       >
         <Dialog.Portal>
-          <Dialog.Overlay className="radix-overlay" style={{ zIndex: 90 }} />
+          <Dialog.Overlay className="radix-overlay radix-overlay-confirm" />
           <Dialog.Content
-            className="radix-content"
-            style={{ zIndex: 91, width: "min(440px, calc(100vw - 24px))", padding: 20 }}
+            className="radix-content radix-content-confirm"
+            style={{ width: "min(440px, calc(100vw - 24px))", padding: 20 }}
             aria-describedby={active?.options.description ? "nous-confirm-desc" : undefined}
             onOpenAutoFocus={(e) => {
               e.preventDefault();
@@ -249,6 +249,14 @@ export function ConfirmProvider({ children }: { children: ReactNode }) {
       </Dialog.Root>
     </ConfirmContext.Provider>
   );
+}
+
+/**
+ * Returns the global Radix Dialog confirmation function (`Promise<boolean>`), or `null`
+ * when rendered in an isolated unit test without `<ConfirmProvider>`.
+ */
+export function useOptionalConfirm(): ConfirmFn | null {
+  return useContext(ConfirmContext);
 }
 
 /**

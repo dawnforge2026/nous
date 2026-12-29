@@ -184,6 +184,7 @@ export interface CenterStageProps {
   onOpenCreateBot: () => void;
   onOpenCreateWorkstream: (promoteSession?: SessionSummary | null) => void;
   onOpenInspector: (tab: InspectorTab, ctx?: InspectorOpenContext) => void;
+  onToggleInspector?: (sessionId?: string, opts?: { defaultTab?: InspectorTab }) => void;
   onOpenInspectorFile: (filePath: string, sessionId?: string) => void;
   onOpenSessionWithTrace: (sessionId: string) => void;
   onConsumeLiveRollover: () => void;
@@ -285,6 +286,7 @@ export function CenterStage({
   onOpenCreateBot,
   onOpenCreateWorkstream,
   onOpenInspector,
+  onToggleInspector,
   onOpenInspectorFile,
   onOpenSessionWithTrace,
   onConsumeLiveRollover,
@@ -608,6 +610,7 @@ export function CenterStage({
     onRefreshInbox,
     onCreateSessionForBot,
     onOpenInspector,
+    onToggleInspector,
     onOpenInspectorFile,
     onConsumeLiveRollover,
   });
@@ -622,6 +625,7 @@ export function CenterStage({
     onRefreshInbox,
     onCreateSessionForBot,
     onOpenInspector,
+    onToggleInspector,
     onOpenInspectorFile,
     onConsumeLiveRollover,
   };
@@ -674,6 +678,15 @@ export function CenterStage({
       }),
     [],
   );
+  const handleStageToggleInspector = useCallback(() => {
+    latestStageHandlersRef.current.onToggleInspector?.(
+      primarySessionIdRef.current ?? undefined,
+      { defaultTab: "info" },
+    );
+  }, []);
+  const handleSplitToggleInspector = useCallback((sessionId?: string) => {
+    latestStageHandlersRef.current.onToggleInspector?.(sessionId, { defaultTab: "info" });
+  }, []);
   const handleStageOpenFile = useCallback(
     (filePath: string) =>
       latestStageHandlersRef.current.onOpenInspectorFile(
@@ -1039,6 +1052,7 @@ export function CenterStage({
                           onOpenBrowserTakeover={handleStageOpenBrowserTakeover}
                           onRefresh={handleStageRefresh}
                           onOpenInspector={handleStageOpenInspector}
+                          onToggleInspector={onToggleInspector ? handleStageToggleInspector : undefined}
                           onCreateNewSessionForBot={handleStageCreateNewSessionForBot}
                           raceContext={primaryRaceContext}
                           compactRacePane={Boolean(primaryRaceContext)}
@@ -1092,6 +1106,7 @@ export function CenterStage({
                             onPromoteToWorkstream={handleStagePromoteToWorkstream}
                             onOpenBrowserTakeover={handleStageOpenBrowserTakeover}
                             onOpenInspector={handleSplitOpenInspector}
+                            onToggleInspector={onToggleInspector ? handleSplitToggleInspector : undefined}
                             onCreateNewSessionForBot={handleStageCreateNewSessionForBot}
                             onRefresh={handleStageRefresh}
                             onConsumeLiveRollover={handleStageConsumeLiveRollover}
@@ -1147,6 +1162,7 @@ export function CenterStage({
         {route.kind === "bot" && activeBot && (
           <Suspense fallback={<RouteViewSkeleton />}>
             <BotHubView
+              key={activeBot.id}
               hubUrl={hubUrl}
               bot={activeBot}
               nodes={nodes}

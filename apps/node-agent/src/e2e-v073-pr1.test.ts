@@ -492,7 +492,11 @@ describe("v0.7.3 PR-1 Multi-Component E2E: Non-Worktree Rollback + Web CUA Secur
           });
           return { stdout: "waited", stderr: "" };
         }
-        if (cmdArgs[0] === "fill" && cmdArgs.includes("TopSecretPass999!")) {
+        if (
+          cmdArgs[0] === "batch" &&
+          !cmdArgs.includes("TopSecretPass999!") &&
+          runOpts?.stdin?.includes("TopSecretPass999!")
+        ) {
           throw new Error(
             "CLI fill failed with value TopSecretPass999! and Cookie: sid=LEAK_COOKIE_XYZ",
           );

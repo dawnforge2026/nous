@@ -6767,5 +6767,143 @@ export async function triggerSessionCompact(
   );
 }
 
+// ---------- Session Follow-Up Prompt Queue ----------
+
+export type QueuedTurnStatus = "queued" | "dispatched" | "cancelled";
+
+export interface QueuedTurnItem {
+  id: string;
+  sessionId: string;
+  position: number;
+  userPrompt: string;
+  artifacts: UploadedArtifactRef[];
+  cwd?: string | null;
+  status: QueuedTurnStatus;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface SessionQueueState {
+  sessionId: string;
+  paused: boolean;
+  pauseReason: string | null;
+  items: QueuedTurnItem[];
+}
+
+export async function fetchSessionQueue(
+  hubUrl: string,
+  sessionId: string,
+  signal?: AbortSignal,
+): Promise<{ queue: SessionQueueState }> {
+  return await hubFetch<{ queue: SessionQueueState }>(
+    hubUrl,
+    `/api/v1/sessions/${encodeURIComponent(sessionId)}/queue`,
+    signal ? { signal } : undefined,
+  );
+}
+
+export async function enqueueSessionTurn(
+  hubUrl: string,
+  sessionId: string,
+  payload: {
+    userPrompt: string;
+    artifacts?: UploadedArtifactRef[];
+    cwd?: string;
+    dispatchIfIdle?: boolean;
+  },
+): Promise<{ item: QueuedTurnItem; queue: SessionQueueState; dispatched?: boolean }> {
+  return await hubFetch<{ item: QueuedTurnItem; queue: SessionQueueState; dispatched?: boolean }>(
+    hubUrl,
+    `/api/v1/sessions/${encodeURIComponent(sessionId)}/queue`,
+    {
+      method: "POST",
+      headers: { "x-caller-id": "nous-cockpit" },
+      body: JSON.stringify(payload),
+    },
+  );
+}
+
+export async function updateQueuedTurn(
+  hubUrl: string,
+  sessionId: string,
+  itemId: string,
+  payload: { userPrompt?: string; position?: number },
+): Promise<{ item: QueuedTurnItem; queue: SessionQueueState }> {
+  return await hubFetch<{ item: QueuedTurnItem; queue: SessionQueueState }>(
+    hubUrl,
+    `/api/v1/sessions/${encodeURIComponent(sessionId)}/queue/${encodeURIComponent(itemId)}`,
+    {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    },
+  );
+}
+
+export async function deleteQueuedTurn(
+  hubUrl: string,
+  sessionId: string,
+  itemId: string,
+): Promise<{ ok: true; removed: boolean; queue: SessionQueueState }> {
+  return await hubFetch<{ ok: true; removed: boolean; queue: SessionQueueState }>(
+    hubUrl,
+    `/api/v1/sessions/${encodeURIComponent(sessionId)}/queue/${encodeURIComponent(itemId)}`,
+    { method: "DELETE" },
+  );
+}
+
+export async function clearSessionQueue(
+  hubUrl: string,
+  sessionId: string,
+): Promise<{ ok: true; clearedCount: number; queue: SessionQueueState }> {
+  return await hubFetch<{ ok: true; clearedCount: number; queue: SessionQueueState }>(
+    hubUrl,
+    `/api/v1/sessions/${encodeURIComponent(sessionId)}/queue`,
+    { method: "DELETE" },
+  );
+}
+
+export async function resumeSessionQueue(
+  hubUrl: string,
+  sessionId: string,
+  payload?: { cwd?: string },
+): Promise<{ ok: true; dispatched: boolean; queue: SessionQueueState }> {
+  return await hubFetch<{ ok: true; dispatched: boolean; queue: SessionQueueState }>(
+    hubUrl,
+    `/api/v1/sessions/${encodeURIComponent(sessionId)}/queue/resume`,
+    {
+      method: "POST",
+      headers: { "x-caller-id": "nous-cockpit" },
+      body: JSON.stringify(payload ?? {}),
+    },
+  );
+}
+
+export async function promoteQueuedTurnToSteer(
+  hubUrl: string,
+  sessionId: string,
+  itemId: string,
+): Promise<{
+  ok: boolean;
+  delivered: boolean;
+  runId?: string;
+  steerId?: string;
+  mode?: string;
+  queue: SessionQueueState;
+}> {
+  return await hubFetch<{
+    ok: boolean;
+    delivered: boolean;
+    runId?: string;
+    steerId?: string;
+    mode?: string;
+    queue: SessionQueueState;
+  }>(
+    hubUrl,
+    `/api/v1/sessions/${encodeURIComponent(sessionId)}/queue/${encodeURIComponent(itemId)}/promote-steer`,
+    { method: "POST" },
+  );
+}
+
+
 
 

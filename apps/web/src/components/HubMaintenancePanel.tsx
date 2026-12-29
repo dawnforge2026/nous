@@ -105,10 +105,20 @@ export function HubMaintenancePanel({
           fetchLifecycleStatus(hubUrl, { limit: 10, signal }),
         ]);
         if (!signal?.aborted) {
+          const normalizedDrain: LifecycleDrainStatusResponse = {
+            ok: true,
+            draining: Boolean(drainRes?.draining),
+            drained: Boolean(drainRes?.drained),
+            reason: drainRes?.reason ?? null,
+            startedAt: drainRes?.startedAt ?? null,
+            autoUndrainAt: drainRes?.autoUndrainAt ?? null,
+            activeJobs: Array.isArray(drainRes?.activeJobs) ? drainRes.activeJobs : [],
+            queuedTurns: typeof drainRes?.queuedTurns === "number" ? drainRes.queuedTurns : 0,
+          };
           setUnsupported(false);
-          setDrainStatus(drainRes);
-          setLifecycleStatus(statusRes);
-          dispatchHubDrainChanged(drainRes);
+          setDrainStatus(normalizedDrain);
+          setLifecycleStatus(statusRes ?? null);
+          dispatchHubDrainChanged(normalizedDrain);
         }
       } catch (err) {
         if (signal?.aborted) return;
@@ -125,6 +135,12 @@ export function HubMaintenancePanel({
   useEffect(() => {
     setUnsupported(false);
     if (initialDrainStatus !== undefined || initialLifecycleStatus !== undefined) return;
+    setDrainStatus(null);
+    setLifecycleStatus(null);
+    setConflict(null);
+    setTrackedOpId(null);
+    setTrackedOpPhase(null);
+    setReconnectingHub(false);
     const ctrl = new AbortController();
     void refreshAll(ctrl.signal);
     return () => ctrl.abort();
@@ -592,12 +608,12 @@ export function HubMaintenancePanel({
           />
         )}
 
-        {drainStatus && (drainStatus.activeJobs.length > 0 || drainStatus.queuedTurns > 0) && (
+        {drainStatus && ((drainStatus.activeJobs?.length ?? 0) > 0 || (drainStatus.queuedTurns ?? 0) > 0) && (
           <div style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 11.5 }}>
             <div style={{ color: "var(--text-secondary)" }}>
-              在途运行作业：{drainStatus.activeJobs.length} · 排队回合：{drainStatus.queuedTurns}
+              在途运行作业：{drainStatus.activeJobs?.length ?? 0} · 排队回合：{drainStatus.queuedTurns ?? 0}
             </div>
-            {drainStatus.activeJobs.map((job) => (
+            {(drainStatus.activeJobs ?? []).map((job) => (
               <div
                 key={job.jobId}
                 data-testid={`drain-active-job-${job.sessionId}`}

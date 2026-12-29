@@ -1,6 +1,6 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
-import { AlertTriangle, Bot, Eye, FilePlus2, FileText, Pencil, Save, Trash2, User, X } from "lucide-react";
+import { AlertTriangle, Bot, Eye, FilePlus2, FileText, Pencil, RefreshCw, Save, Trash2, User, X } from "lucide-react";
 import {
   formatByteSize,
   formatRelativeTime,
@@ -56,6 +56,7 @@ export const WorkstreamDocsPanel = memo(function WorkstreamDocsPanel({
   const [selectedDocSlug, setSelectedDocSlug] = useState<string | null>(null);
   const [creatingNewDoc, setCreatingNewDoc] = useState(false);
   const [loadingDoc, setLoadingDoc] = useState(false);
+  const [loadDocError, setLoadDocError] = useState<string | null>(null);
   const [docSlugInput, setDocSlugInput] = useState("");
   const [docTitleInput, setDocTitleInput] = useState("");
   const [docContentInput, setDocContentInput] = useState("");
@@ -66,6 +67,14 @@ export const WorkstreamDocsPanel = memo(function WorkstreamDocsPanel({
 
   const docReqSeqRef = useRef(0);
   const lastReportedDirtyRef = useRef(false);
+  const selectedDocSlugRef = useRef<string | null>(selectedDocSlug);
+  const creatingNewDocRef = useRef(creatingNewDoc);
+  const docTitleInputRef = useRef(docTitleInput);
+  const docContentInputRef = useRef(docContentInput);
+  selectedDocSlugRef.current = selectedDocSlug;
+  creatingNewDocRef.current = creatingNewDoc;
+  docTitleInputRef.current = docTitleInput;
+  docContentInputRef.current = docContentInput;
 
   const botById = useMemo(() => new Map(bots.map((b) => [b.id, b])), [bots]);
   const docBytes = useMemo(() => utf8ByteLength(docContentInput), [docContentInput]);
@@ -123,6 +132,7 @@ export const WorkstreamDocsPanel = memo(function WorkstreamDocsPanel({
     setSelectedDocSlug(null);
     setCreatingNewDoc(false);
     setLoadingDoc(false);
+    setLoadDocError(null);
     setDocSlugInput("");
     setDocTitleInput("");
     setDocContentInput("");
@@ -146,7 +156,12 @@ export const WorkstreamDocsPanel = memo(function WorkstreamDocsPanel({
   }
 
   async function handleOpenDoc(docSummary: WorkstreamDocSummary) {
-    if (!creatingNewDoc && selectedDocSlug === docSummary.slug) {
+    if (
+      !creatingNewDoc &&
+      selectedDocSlug === docSummary.slug &&
+      loadDocError === null &&
+      (loadingDoc || loadedDocBaseline?.slug === docSummary.slug)
+    ) {
       return;
     }
     const ok = await confirmDiscardDocChanges(`切换到文档「${docSummary.title}」`);
@@ -159,6 +174,7 @@ export const WorkstreamDocsPanel = memo(function WorkstreamDocsPanel({
     setDocTitleInput(docSummary.title);
     setDocContentInput("");
     setLoadedDocBaseline(null);
+    setLoadDocError(null);
     setDocPreviewMode(isArchived);
     setLoadingDoc(true);
     try {
@@ -170,6 +186,7 @@ export const WorkstreamDocsPanel = memo(function WorkstreamDocsPanel({
       setDocSlugInput(res.doc.slug);
       setDocTitleInput(res.doc.title);
       setDocContentInput(res.doc.contentMd);
+      setLoadDocError(null);
       setLoadedDocBaseline({
         slug: res.doc.slug,
         title: res.doc.title,
@@ -178,7 +195,9 @@ export const WorkstreamDocsPanel = memo(function WorkstreamDocsPanel({
       });
     } catch (err) {
       if (seq !== docReqSeqRef.current) return;
-      toast.error(err instanceof Error ? err.message : "读取文档失败");
+      const msg = err instanceof Error ? err.message : "读取文档失败";
+      setLoadDocError(msg);
+      toast.error(msg);
     } finally {
       if (seq === docReqSeqRef.current) {
         setLoadingDoc(false);
@@ -193,6 +212,7 @@ export const WorkstreamDocsPanel = memo(function WorkstreamDocsPanel({
 
     docReqSeqRef.current += 1;
     setLoadingDoc(false);
+    setLoadDocError(null);
     setSelectedDocSlug(null);
     setCreatingNewDoc(true);
     setDocSlugInput("");
@@ -208,6 +228,7 @@ export const WorkstreamDocsPanel = memo(function WorkstreamDocsPanel({
 
     docReqSeqRef.current += 1;
     setLoadingDoc(false);
+    setLoadDocError(null);
     setCreatingNewDoc(false);
     setSelectedDocSlug(null);
     setDocSlugInput("");
@@ -238,6 +259,11 @@ export const WorkstreamDocsPanel = memo(function WorkstreamDocsPanel({
         return;
       }
 
+      const saveSeq = docReqSeqRef.current;
+      const wasCreatingNew = creatingNewDoc;
+      const submittedTitle = docTitleInput;
+      const submittedContent = docContentInput;
+
       setSavingDoc(true);
       try {
         const res = await hubFetch<{ doc: WorkstreamDoc }>(
@@ -247,22 +273,34 @@ export const WorkstreamDocsPanel = memo(function WorkstreamDocsPanel({
             method: "PUT",
             body: JSON.stringify({
               title,
-              contentMd: docContentInput,
+              contentMd: submittedContent,
             }),
           },
         );
         toast.success(`已保存文档「${res.doc.title}」`);
-        setCreatingNewDoc(false);
-        setSelectedDocSlug(res.doc.slug);
-        setDocSlugInput(res.doc.slug);
-        setDocTitleInput(res.doc.title);
-        setDocContentInput(res.doc.contentMd);
-        setLoadedDocBaseline({
-          slug: res.doc.slug,
-          title: res.doc.title,
-          contentMd: res.doc.contentMd,
-          authorBotId: res.doc.authorBotId ?? null,
-        });
+        const stillOnSavedDoc =
+          saveSeq === docReqSeqRef.current &&
+          (wasCreatingNew
+            ? creatingNewDocRef.current
+            : selectedDocSlugRef.current === slug);
+        if (stillOnSavedDoc) {
+          setCreatingNewDoc(false);
+          setSelectedDocSlug(res.doc.slug);
+          setDocSlugInput(res.doc.slug);
+          setLoadDocError(null);
+          setLoadedDocBaseline({
+            slug: res.doc.slug,
+            title: res.doc.title,
+            contentMd: res.doc.contentMd,
+            authorBotId: res.doc.authorBotId ?? null,
+          });
+          if (docTitleInputRef.current === submittedTitle) {
+            setDocTitleInput(res.doc.title);
+          }
+          if (docContentInputRef.current === submittedContent) {
+            setDocContentInput(res.doc.contentMd);
+          }
+        }
         onDocSaved(res.doc);
       } catch (err) {
         toast.error(err instanceof Error ? err.message : "保存文档失败");
@@ -312,6 +350,7 @@ export const WorkstreamDocsPanel = memo(function WorkstreamDocsPanel({
       if (selectedDocSlug === docSummary.slug) {
         docReqSeqRef.current += 1;
         setLoadingDoc(false);
+        setLoadDocError(null);
         setSelectedDocSlug(null);
         setCreatingNewDoc(false);
         setDocSlugInput("");
@@ -523,6 +562,48 @@ export const WorkstreamDocsPanel = memo(function WorkstreamDocsPanel({
 
           {loadingDoc ? (
             <div className="nous-skeleton" style={{ height: 220 }} />
+          ) : !creatingNewDoc && loadDocError ? (
+            <div
+              data-testid="workstream-doc-load-error"
+              role="alert"
+              style={{
+                padding: "20px 14px",
+                borderRadius: "var(--radius-sm, 6px)",
+                border: "1px solid var(--status-danger)",
+                background: "var(--status-danger-bg)",
+                color: "var(--status-danger)",
+                display: "flex",
+                flexDirection: "column",
+                alignItems: "center",
+                gap: 8,
+                textAlign: "center",
+                fontSize: 12.5,
+              }}
+            >
+              <AlertTriangle size={18} />
+              <div style={{ fontWeight: 600 }}>加载按需文档失败</div>
+              <div style={{ color: "var(--text-secondary)", fontSize: 12 }}>{loadDocError}</div>
+              <button
+                type="button"
+                data-testid="workstream-doc-retry-btn"
+                className="ui-btn ui-btn-sm"
+                onClick={() => {
+                  if (!selectedDocSlug) return;
+                  const fallbackSummary: WorkstreamDocSummary = selectedDocSummary ?? {
+                    id: selectedDocSlug,
+                    workstreamId,
+                    slug: selectedDocSlug,
+                    title: docTitleInput || selectedDocSlug,
+                    byteSize: 0,
+                    updatedAt: Date.now(),
+                  };
+                  void handleOpenDoc(fallbackSummary);
+                }}
+              >
+                <RefreshCw size={12} />
+                <span>重试</span>
+              </button>
+            </div>
           ) : (
             <>
               <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 160px), 1fr))", gap: 8 }}>

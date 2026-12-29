@@ -1679,14 +1679,16 @@ export function subscribeDesktopNavigateRoute(
 /**
  * Subscribes to native application menu bar actions (`nous:native-action`).
  */
-export function subscribeNativeAction(onAction: (action: NativeMenuAction) => void): () => void {
+export function subscribeNativeAction(
+  onAction: (action: NativeMenuAction, meta?: { source?: string }) => void,
+): () => void {
   if (typeof window === "undefined") return () => undefined;
   const handler = (evt: Event) => {
-    const detail = (evt as CustomEvent<{ action?: string }>).detail;
+    const detail = (evt as CustomEvent<{ action?: string; source?: string }>).detail;
     if (typeof detail?.action === "string") {
       const normalized = normalizeNativeMenuAction(detail.action);
       if (normalized) {
-        onAction(normalized);
+        onAction(normalized, { source: detail.source });
       }
     }
   };

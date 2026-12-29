@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 import { useImeCompositionGuard } from "../lib/ime.js";
 import {
@@ -44,6 +44,7 @@ import {
   getSessionDisplayTitle,
   HubApiError,
   hubFetch,
+  refreshArtifactDownloadUrl,
   replyTerminalAttention,
   retryFailedJob,
   type ApprovalDecision,
@@ -198,7 +199,17 @@ function NeedsYouTakeoverThumbnail({
   item: BrowserTakeoverRecord;
 }) {
   const [failed, setFailed] = useState(false);
-  const src = resolveTakeoverThumbnailUrl(hubUrl, item.screenshotArtifactId, item.screenshotUrl);
+  const [refreshedSrc, setRefreshedSrc] = useState<string | null>(null);
+  const refreshAttemptedRef = useRef<string | null>(null);
+  const baseSrc = resolveTakeoverThumbnailUrl(hubUrl, item.screenshotArtifactId, item.screenshotUrl);
+  const src = refreshedSrc ?? baseSrc;
+
+  useEffect(() => {
+    setFailed(false);
+    setRefreshedSrc(null);
+    refreshAttemptedRef.current = null;
+  }, [baseSrc, item.screenshotArtifactId]);
+
   if (!src || failed) return null;
   return (
     <div
@@ -214,7 +225,21 @@ function NeedsYouTakeoverThumbnail({
         src={src}
         alt="待接管浏览器页面缩略图"
         loading="lazy"
-        onError={() => setFailed(true)}
+        onError={() => {
+          const artId = item.screenshotArtifactId;
+          if (artId && hubUrl && refreshAttemptedRef.current !== artId) {
+            refreshAttemptedRef.current = artId;
+            void refreshArtifactDownloadUrl(hubUrl, artId).then((fresh) => {
+              if (fresh) {
+                setRefreshedSrc(fresh);
+              } else {
+                setFailed(true);
+              }
+            });
+            return;
+          }
+          setFailed(true);
+        }}
         style={{
           display: "block",
           width: "100%",
