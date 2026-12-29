@@ -1297,6 +1297,10 @@ export class CoreOrchestrator {
     return this.turns.ingestTurnEvent(params);
   }
 
+  public getActiveJobRunId(sessionId: string): string | null {
+    return this.turns.getActiveJobRunId(sessionId);
+  }
+
   public recordApprovalRequest(req: ApprovalRequest): boolean {
     return this.turns.recordApprovalRequest(req);
   }
@@ -1538,6 +1542,14 @@ export class CoreOrchestrator {
     opts?: { includeSuperseded?: boolean; excludeSubagentDetails?: boolean },
   ): number {
     return this.historySearch.countSessionEventsBefore(sessionId, beforeSeq, opts);
+  }
+
+  public countSessionEventsAfter(
+    sessionId: string,
+    afterSeq: number,
+    opts?: { includeSuperseded?: boolean; excludeSubagentDetails?: boolean },
+  ): number {
+    return this.historySearch.countSessionEventsAfter(sessionId, afterSeq, opts);
   }
 
   public listSubagentSummaries(
@@ -2519,21 +2531,25 @@ export class CoreOrchestrator {
     outboxMaxAgeMs?: number;
     receiptsMaxAgeMs?: number;
     hookRunsMaxAgeMs?: number;
+    anomaliesMaxAgeMs?: number;
   }): {
     prunedOutbox: number;
     prunedReceipts: number;
     prunedHookRuns: number;
     prunedSyncChangelog: number;
+    prunedAnomalies: number;
   } {
     const now = opts?.now ?? Date.now();
     const outboxCutoff = now - (opts?.outboxMaxAgeMs ?? 7 * 24 * 60 * 60 * 1000);
     const receiptsCutoff = now - (opts?.receiptsMaxAgeMs ?? 7 * 24 * 60 * 60 * 1000);
     const hookRunsCutoff = now - (opts?.hookRunsMaxAgeMs ?? 30 * 24 * 60 * 60 * 1000);
+    const anomaliesCutoff = now - (opts?.anomaliesMaxAgeMs ?? 30 * 24 * 60 * 60 * 1000);
 
     let prunedOutbox = 0;
     let prunedReceipts = 0;
     let prunedHookRuns = 0;
     let prunedSyncChangelog = 0;
+    let prunedAnomalies = 0;
 
     this.ctx.coreDb.transaction(() => {
       prunedOutbox = Number(
@@ -2555,6 +2571,14 @@ export class CoreOrchestrator {
           .run(hookRunsCutoff).changes ?? 0,
       );
       prunedSyncChangelog = this.ctx.pruneSyncChangelogInTx({ now });
+      prunedAnomalies = Number(
+        this.ctx.coreDb.db
+          .prepare(
+            `DELETE FROM agent_anomalies
+             WHERE status IN ('resolved', 'dismissed') AND COALESCE(resolved_at, last_seen_at) < ?`,
+          )
+          .run(anomaliesCutoff).changes ?? 0,
+      );
     });
 
     if (this.ctx.coreDb.dbPath !== ":memory:") {
@@ -2570,6 +2594,7 @@ export class CoreOrchestrator {
       prunedReceipts,
       prunedHookRuns,
       prunedSyncChangelog,
+      prunedAnomalies,
     };
   }
 

@@ -1164,8 +1164,11 @@ describe("PR #19 (v0.7.1) Hub backend hardening (BE-P0-1/3/4/5, BE-P1-1/2/4/5, P
     });
     const reconChildId = (reconBatch.data as { tasks: Array<{ childSessionId: string }> }).tasks[0]!.childSessionId;
     const reconRun = hub.orchestrator.getActiveRun(reconChildId)!;
-    // Mark job as 'running' (in-flight on node)
+    // Mark job as 'running' and outbox as 'inflight' (already dispatched to node before crash)
     hub.coreDb.db.prepare("UPDATE jobs SET state = 'running' WHERE run_id = ?").run(reconRun.runId);
+    hub.coreDb.db
+      .prepare("UPDATE outbox_effects SET status = 'inflight' WHERE run_id = ? AND effect_type = 'node.run_turn'")
+      .run(reconRun.runId);
 
     await nodeConn.close();
     await connectMockNode({
@@ -2092,13 +2095,12 @@ describe("PR #19 (v0.7.1) Hub backend hardening (BE-P0-1/3/4/5, BE-P1-1/2/4/5, P
       permissionLevel: "L0",
     });
 
-    // 1. L0 is hard-blocked on nous_worktree_list (never reaches node RPC!)
+    // 1. L0 is hard-blocked on nous_worktree_list (level L1: blocked at ControlledToolGateway & never reaches node RPC!)
     const l0WtList = await callMcpTool(info.baseUrl, hub, l0GuestSess.id, "nous_worktree_list", {
       repoPath: join(dir, "repo"),
     });
     expect(l0WtList.isError).toBe(true);
-    expect(l0WtList.text).toContain("FORBIDDEN");
-    expect(l0WtList.text).toContain("L0_SCOPE_RESTRICTED");
+    expect(l0WtList.text).toContain("FORBIDDEN_BY_L0_POLICY");
     expect(worktreeListRpcCount).toBe(0);
 
     // L1 owner CAN still call nous_worktree_list
