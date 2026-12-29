@@ -7,8 +7,13 @@ import {
   ProviderQuotaPolicyPatchSchema,
   ProviderQuotaRefreshRequestSchema,
 } from "@nous/protocol";
-import type { HubContext } from "../context.js";
+import type { ControlAuthResult, HubContext } from "../context.js";
 import { CliQuotaHttpError } from "../services/cli-quota-service.js";
+import {
+  INTERNAL_RELAY_DEVICE_HEADER,
+  INTERNAL_RELAY_PEER_HEADER,
+  INTERNAL_RELAY_SECRET_HEADER,
+} from "../services/relay-tunnel.js";
 
 /**
  * Registers Multi-Node Agent CLI Version Audit, Owner-Only Safe CLI Update,
@@ -161,12 +166,37 @@ export function registerCliQuotaRoutes(app: Hono, ctx: HubContext): void {
     return c.json({ ok: true, policy });
   });
 
+  const ensureAdminScope = (c: Context): Response | null => {
+    const existing = c.get("controlAuth" as never) as ControlAuthResult | undefined;
+    const auth =
+      existing ??
+      ctx.resolveControlAuth({
+        authorization: c.req.header("authorization"),
+        cookie: c.req.header("cookie"),
+        internalRelaySecret: c.req.header(INTERNAL_RELAY_SECRET_HEADER),
+        internalRelayPeerId: c.req.header(INTERNAL_RELAY_PEER_HEADER),
+        internalRelayDeviceId: c.req.header(INTERNAL_RELAY_DEVICE_HEADER),
+      });
+    if (!auth.authorized || (auth.kind !== "admin" && !auth.scopes.includes("admin"))) {
+      return c.json(
+        {
+          error: "FORBIDDEN_SCOPE",
+          message: `Admin scope is required for ${c.req.method.toUpperCase()} ${c.req.path}`,
+        },
+        403,
+      );
+    }
+    return null;
+  };
+
   // Generic Custom Quota Providers CRUD & Live Probe Test (redacted views only — zero plaintext secret exposure)
   app.get("/api/v1/cli-quota/custom-providers", (c) => {
     return c.json({ providers: ctx.services.cliQuota.listCustomProviders() });
   });
 
   const handleUpsertCustomProvider = async (c: Context, paramId?: string) => {
+    const denied = ensureAdminScope(c);
+    if (denied) return denied;
     let rawBody: unknown = {};
     try {
       rawBody = await parseOptionalJsonBody(c.req);
@@ -204,6 +234,8 @@ export function registerCliQuotaRoutes(app: Hono, ctx: HubContext): void {
   );
 
   app.delete("/api/v1/cli-quota/custom-providers/:id", (c) => {
+    const denied = ensureAdminScope(c);
+    if (denied) return denied;
     const id = c.req.param("id");
     try {
       const result = ctx.services.cliQuota.deleteCustomProvider(id);
@@ -217,6 +249,8 @@ export function registerCliQuotaRoutes(app: Hono, ctx: HubContext): void {
   });
 
   app.post("/api/v1/cli-quota/custom-providers/:id/test", async (c) => {
+    const denied = ensureAdminScope(c);
+    if (denied) return denied;
     const id = c.req.param("id");
     try {
       const result = await ctx.services.cliQuota.testCustomProvider(id);

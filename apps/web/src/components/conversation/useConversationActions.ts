@@ -123,6 +123,7 @@ export interface AutoFocusComposerGuardParams {
   isMobileViewport: boolean;
   isFocusedPane: boolean;
   isViewingOlderSegment?: boolean;
+  targetSessionId?: string | null;
   doc?: Pick<Document, "querySelector" | "activeElement" | "body" | "documentElement"> | null;
   win?: Pick<Window, "getSelection"> | null;
 }
@@ -131,7 +132,7 @@ export interface AutoFocusComposerGuardParams {
  * Pure guard controlling desktop auto-focus of `ConversationComposer` on session switch/creation:
  * - Never fires on mobile viewports, unfocused Split View panes, or read-only older rollover segments.
  * - Never steals focus if a modal/dialog/command palette is open, if the user is editing a title/input/search,
- *   or if the user has an active non-collapsed text selection.
+ *   if focus is in another Split View pane's composer, or if the user has an active non-collapsed text selection.
  */
 export function shouldAutoFocusComposer(params: AutoFocusComposerGuardParams): boolean {
   if (params.isMobileViewport) return false;
@@ -160,7 +161,19 @@ export function shouldAutoFocusComposer(params: AutoFocusComposerGuardParams): b
       tag === "select" ||
       Boolean(activeEl.isContentEditable)
     ) {
-      if (activeEl.id !== "turn-prompt-input") {
+      const activeComposerSessionId =
+        typeof activeEl.getAttribute === "function"
+          ? activeEl.getAttribute("data-composer-session-id")
+          : null;
+      const isSameTargetComposer =
+        Boolean(params.targetSessionId) && activeComposerSessionId === params.targetSessionId;
+      const isLegacyPrimaryComposer =
+        !params.targetSessionId && activeEl.id === "turn-prompt-input";
+      const isUnscopedPrimaryComposer =
+        Boolean(params.targetSessionId) &&
+        !activeComposerSessionId &&
+        activeEl.id === "turn-prompt-input";
+      if (!isSameTargetComposer && !isLegacyPrimaryComposer && !isUnscopedPrimaryComposer) {
         return false;
       }
     }
@@ -172,6 +185,77 @@ export function shouldAutoFocusComposer(params: AutoFocusComposerGuardParams): b
   }
 
   return true;
+}
+
+export type DirectTypedSlashAction =
+  | { kind: "compact" }
+  | { kind: "toggle_plan"; targetModeId?: string }
+  | { kind: "set_mode"; modeId: string }
+  | { kind: "new_session" }
+  | { kind: "open_model_menu" }
+  | { kind: "open_rename" }
+  | { kind: "nous_slash"; command: string }
+  | { kind: "send_immediate"; command: string };
+
+/**
+ * Resolves single-token direct-typed/pasted native slash commands (`/compact`, `/plan`,
+ * `/clear`, `/model`, `/effort`, `/rename`, or provider-advertised immediate/remap/mode commands)
+ * so dismissing the autocomplete popup or pasting a command still executes the native action
+ * instead of sending literal slash text as a chat turn.
+ */
+export function resolveDirectTypedNativeSlashCommand(
+  rawText: string,
+  opts: {
+    nativeCommands?: readonly ProviderSlashCommand[];
+    supportsCompact?: boolean;
+    hasPlanMode?: boolean;
+  } = {},
+): DirectTypedSlashAction | null {
+  const trimmed = rawText.trim();
+  if (!/^\/[a-z0-9_-]+$/i.test(trimmed)) return null;
+  const cmdName = trimmed.slice(1).toLowerCase();
+  const matched = opts.nativeCommands?.find(
+    (c) => c.name.trim().replace(/^\//, "").toLowerCase() === cmdName,
+  );
+
+  if (matched) {
+    if (matched.action === "mode_toggle") {
+      return {
+        kind: "toggle_plan",
+        ...(matched.targetModeId ? { targetModeId: matched.targetModeId } : {}),
+      };
+    }
+    if (matched.action === "immediate") {
+      if (cmdName === "compact" || matched.semanticTags.includes("compact")) {
+        return { kind: "compact" };
+      }
+      return { kind: "send_immediate", command: `/${matched.name.trim().replace(/^\//, "")}` };
+    }
+    if (matched.action === "nous_remap") {
+      const target = (matched.remapTarget ?? "").trim().toLowerCase();
+      if (target === "/model" || target === "/effort") return { kind: "open_model_menu" };
+      if (target === "/rename") return { kind: "open_rename" };
+      if (target === "/new") return { kind: "new_session" };
+      if (target) return { kind: "nous_slash", command: target };
+    }
+  }
+
+  if (cmdName === "compact") {
+    return opts.supportsCompact === false ? null : { kind: "compact" };
+  }
+  if (cmdName === "plan") {
+    return opts.hasPlanMode ? { kind: "toggle_plan" } : null;
+  }
+  if (cmdName === "clear") {
+    return { kind: "new_session" };
+  }
+  if (cmdName === "model" || cmdName === "effort") {
+    return { kind: "open_model_menu" };
+  }
+  if (cmdName === "rename") {
+    return { kind: "open_rename" };
+  }
+  return null;
 }
 
 export interface UseConversationActionsParams {
@@ -214,6 +298,13 @@ export interface UseConversationActionsParams {
     userPrompt: string,
     artifacts?: UploadedArtifactRef[],
   ) => Promise<{ dispatched?: boolean }>;
+  /** Optional native provider capabilities & handlers for direct-typed slash commands. */
+  nativeCommands?: readonly ProviderSlashCommand[];
+  supportsCompact?: boolean;
+  hasPlanMode?: boolean;
+  onTriggerCompact?: () => void | Promise<void>;
+  onTogglePlanMode?: (preferredTargetModeId?: string | null) => void | Promise<void>;
+  onSetMode?: (modeId: string) => void | Promise<void>;
 }
 
 export function useConversationActions({
@@ -244,6 +335,12 @@ export function useConversationActions({
   onCreateNewSessionForBot,
   busySendMode = "queue",
   onEnqueueTurn,
+  nativeCommands,
+  supportsCompact = false,
+  hasPlanMode = false,
+  onTriggerCompact,
+  onTogglePlanMode,
+  onSetMode,
 }: UseConversationActionsParams) {
   const confirm = useConfirm();
   const [cancellingTakeoverId, setCancellingTakeoverId] = useState<string | null>(null);
@@ -347,6 +444,7 @@ export function useConversationActions({
   const [activeNativeCommand, setActiveNativeCommand] = useState<ProviderSlashCommand | null>(null);
   const activeNativeCommandRef = useRef<ProviderSlashCommand | null>(null);
   activeNativeCommandRef.current = activeNativeCommand;
+  const [modelMenuOpenNonce, setModelMenuOpenNonce] = useState(0);
 
   // Workstream attachment dialog state (controlled Radix Dialog working cleanly on desktop & 390x844 mobile — FE-P1-2)
   const [workstreamModalOpen, setWorkstreamModalOpen] = useState(false);
@@ -536,6 +634,7 @@ export function useConversationActions({
           isMobileViewport: resolvedIsMobileViewport,
           isFocusedPane: isFocusedPaneRef.current,
           isViewingOlderSegment,
+          targetSessionId: activeStreamSessionId,
         })
       ) {
         return;
@@ -1401,7 +1500,55 @@ export function useConversationActions({
     let currentAttachments = attachmentsRef.current;
 
     if (!effectivePromptText && currentAttachments.length === 0) return;
-    if (!pendingNativeCmd && executeSlashCommand(rawText)) return;
+    if (!pendingNativeCmd && currentAttachments.length === 0) {
+      if (executeSlashCommand(rawText)) return;
+      const directNative = resolveDirectTypedNativeSlashCommand(rawText, {
+        nativeCommands,
+        supportsCompact,
+        hasPlanMode,
+      });
+      if (directNative) {
+        setPromptProgrammatically("");
+        if (directNative.kind === "compact") {
+          if (onTriggerCompact) {
+            void onTriggerCompact();
+            return;
+          }
+        } else if (directNative.kind === "toggle_plan") {
+          if (onTogglePlanMode) {
+            void onTogglePlanMode(directNative.targetModeId);
+            return;
+          }
+          if (directNative.targetModeId && onSetMode) {
+            void onSetMode(directNative.targetModeId);
+            return;
+          }
+        } else if (directNative.kind === "set_mode") {
+          if (onSetMode) {
+            void onSetMode(directNative.modeId);
+            return;
+          }
+        } else if (directNative.kind === "new_session") {
+          if (bot) {
+            onCreateNewSessionForBot(bot.id);
+            return;
+          }
+        } else if (directNative.kind === "open_model_menu") {
+          setModelMenuOpenNonce((n) => n + 1);
+          return;
+        } else if (directNative.kind === "open_rename") {
+          setEditingTitle(true);
+          return;
+        } else if (directNative.kind === "nous_slash") {
+          if (executeSlashCommand(directNative.command)) return;
+        } else if (directNative.kind === "send_immediate") {
+          void handleSendImmediateCommand(directNative.command);
+          return;
+        }
+        // Fallback if handler was unavailable: restore prompt text and continue normally
+        setPromptProgrammatically(rawText);
+      }
+    }
 
     // Seamlessly await any in-flight optimistic attachment uploads before submitting the turn
     const uploadingIds = currentAttachments
@@ -1456,6 +1603,8 @@ export function useConversationActions({
       return;
     }
 
+    const snapshotAttachments = [...currentAttachments];
+    let clearedOptimistically = false;
     setSending(true);
     try {
       if (isRunning && busySendMode === "queue" && onEnqueueTurn) {
@@ -1509,15 +1658,27 @@ export function useConversationActions({
         }
       }
 
+      clearedOptimistically = true;
       setPromptProgrammatically("");
       setActiveNativeCommand(null);
-      clearAllAttachments({ revokeUrls: true });
-      clearSessionComposerDraft(targetSessionId, { revokeUrls: true });
+      // Defer blob: URL revocation until sendTurnPrompt succeeds so failure can restore previews cleanly
+      clearAllAttachments({ revokeUrls: false });
+      clearSessionComposerDraft(targetSessionId, { revokeUrls: false });
       await sendTurnPrompt(composedText, artifactRefs);
+      revokeUnusedAttachmentUrls(snapshotAttachments);
     } catch (err) {
       setOptimisticMsg(null);
-      setPromptProgrammatically(rawText);
-      if (pendingNativeCmd) setActiveNativeCommand(pendingNativeCmd);
+      if (clearedOptimistically) {
+        setPromptProgrammatically(rawText);
+        if (pendingNativeCmd) setActiveNativeCommand(pendingNativeCmd);
+        if (snapshotAttachments.length > 0) {
+          setAttachments(snapshotAttachments);
+        }
+        setSessionComposerDraft(targetSessionId, {
+          text: rawText,
+          attachments: snapshotAttachments,
+        });
+      }
       toast.error(err instanceof Error ? err.message : "发送失败");
     } finally {
       setSending(false);
@@ -2119,6 +2280,7 @@ export function useConversationActions({
     handleSendOrSteer,
     activeNativeCommand,
     setActiveNativeCommand,
+    modelMenuOpenNonce,
     handleCancel,
     handleResolveApproval: stableTurnActions.handleResolveApproval,
     handleCancelTakeover: stableTurnActions.handleCancelTakeover,

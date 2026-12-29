@@ -94,6 +94,14 @@ public enum NetworkBoundary: String, Codable, Sendable, Equatable {
     case lan = "lan"
     case lanWithRelay = "lan_with_relay"
 
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = (try? container.decode(String.self))?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased() ?? ""
+        self = NetworkBoundary(rawValue: raw) ?? .localOnly
+    }
+
     public var allowsRelay: Bool {
         self != .intranetOnly
     }
@@ -449,6 +457,14 @@ public enum DevicePushProvider: String, Codable, Sendable, CaseIterable {
     case bark
     case webhook
     case apns
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = (try? container.decode(String.self))?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased() ?? ""
+        self = DevicePushProvider(rawValue: raw) ?? .webhook
+    }
 }
 
 public enum MobilePushEventKind: String, Codable, Sendable, CaseIterable, Identifiable {
@@ -872,7 +888,7 @@ public struct ProjectSummary: Codable, Sendable, Equatable, Identifiable {
 }
 
 public struct PlanEntry: Codable, Sendable, Equatable, Identifiable {
-    public var id: String { "\(status)-\(content)" }
+    public var id: String { "\(status)-\(priority ?? "")-\(activeForm ?? "")-\(content)" }
     public let content: String
     public let status: String // pending | in_progress | completed
     public let priority: String?
@@ -932,6 +948,14 @@ public enum SessionDerivedState: String, Codable, Sendable, Equatable {
     case idle
     case error
     case closed
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = (try? container.decode(String.self))?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased() ?? ""
+        self = SessionDerivedState(rawValue: raw) ?? .idle
+    }
 }
 
 public struct SessionSummary: Codable, Sendable, Equatable, Identifiable {
@@ -1227,6 +1251,7 @@ public struct SessionEventsResponse: Codable, Sendable, Equatable {
     public let liveText: String?
     public let liveThinking: String?
     public let activeTurnStartedAt: Int64?
+    public let subagentSummaries: [SubagentSummaryRecord]?
 
     public init(
         session: SessionSummary? = nil,
@@ -1234,7 +1259,8 @@ public struct SessionEventsResponse: Codable, Sendable, Equatable {
         hasMore: Bool = false,
         liveText: String? = nil,
         liveThinking: String? = nil,
-        activeTurnStartedAt: Int64? = nil
+        activeTurnStartedAt: Int64? = nil,
+        subagentSummaries: [SubagentSummaryRecord]? = nil
     ) {
         self.session = session
         self.events = events
@@ -1242,6 +1268,7 @@ public struct SessionEventsResponse: Codable, Sendable, Equatable {
         self.liveText = liveText
         self.liveThinking = liveThinking
         self.activeTurnStartedAt = activeTurnStartedAt
+        self.subagentSummaries = subagentSummaries
     }
 }
 
@@ -1401,7 +1428,11 @@ public enum SearchSnippetParser {
 }
 
 public struct SessionSearchHit: Codable, Sendable, Equatable, Identifiable {
-    public var id: String { "\(sessionId)-\(turnIndex)-\(role)" }
+    public var id: String {
+        let seqPart = seq.map(String.init) ?? "n"
+        let digest = Self.stableFNV1aHex("\(snippet)\u{0}\(content)")
+        return "\(sessionId)-\(turnIndex)-\(role)-\(seqPart)-\(digest)"
+    }
     public let sessionId: String
     public let botId: String
     public let sessionTitle: String?
@@ -1409,6 +1440,36 @@ public struct SessionSearchHit: Codable, Sendable, Equatable, Identifiable {
     public let role: String
     public let snippet: String
     public let content: String
+    public let seq: Int?
+
+    public init(
+        sessionId: String,
+        botId: String,
+        sessionTitle: String? = nil,
+        turnIndex: Int,
+        role: String,
+        snippet: String,
+        content: String,
+        seq: Int? = nil
+    ) {
+        self.sessionId = sessionId
+        self.botId = botId
+        self.sessionTitle = sessionTitle
+        self.turnIndex = turnIndex
+        self.role = role
+        self.snippet = snippet
+        self.content = content
+        self.seq = seq
+    }
+
+    private static func stableFNV1aHex(_ value: String) -> String {
+        var hash: UInt64 = 14695981039346656037
+        for byte in value.utf8 {
+            hash ^= UInt64(byte)
+            hash &*= 1099511628211
+        }
+        return String(hash, radix: 16)
+    }
 }
 
 public struct SessionSearchResponse: Codable, Sendable, Equatable {
@@ -1420,6 +1481,14 @@ public struct SessionSearchResponse: Codable, Sendable, Equatable {
 public enum ApprovalRiskTier: String, Codable, Sendable, Equatable {
     case hardL2 = "hard_l2"
     case softL2 = "soft_l2"
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = (try? container.decode(String.self))?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased() ?? ""
+        self = ApprovalRiskTier(rawValue: raw) ?? .hardL2
+    }
 }
 
 public enum ApprovalDecision: String, Codable, Sendable, Equatable {

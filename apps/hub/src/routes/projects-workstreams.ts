@@ -1,4 +1,5 @@
 import type { Hono } from "hono";
+import { z } from "zod";
 import { GuardrailError, type AffectedBatchParent } from "@nous/core-engine";
 import { assertNoSecrets, KnowledgeGuardError } from "@nous/knowledge";
 import {
@@ -14,17 +15,31 @@ import {
   type ProjectRecord,
   type WorkstreamArchivePreview,
 } from "@nous/protocol";
-import type { HubContext } from "../context.js";
+import type { ControlAuthResult, HubContext } from "../context.js";
 import {
   getWorkstreamBlueprint,
   listWorkstreamBlueprints,
 } from "../services/workstream-blueprints.js";
 import {
+  parseJsonObjectBody,
   parseWorkstreamStatusFilter,
   WorkstreamBindSessionBodySchema,
 } from "../utils/http-helpers.js";
-import { isUnderRemoteRoot } from "../utils/path-git.js";
+import {
+  isAbsoluteRemotePath,
+  isFilesystemRootPath,
+  isPathPlatformCompatible,
+  isUnderRemoteRoot,
+} from "../utils/path-git.js";
 import { enrichTaskTraceWithRemoteSubTraces } from "./observatory.js";
+
+const WorkstreamClosureSummaryBodySchema = z.object({
+  mode: z.enum(["deterministic", "bot"]).optional(),
+});
+
+const WorkstreamReopenBodySchema = z.object({
+  restoreSessions: z.boolean().optional(),
+});
 
 function mapWorkstreamRouteError(err: unknown) {
   if (err instanceof KnowledgeGuardError) {
@@ -75,14 +90,44 @@ export function registerProjectsAndWorkstreamsRoutes(app: Hono, ctx: HubContext)
       if (!node) {
         return c.json({ error: "NODE_NOT_FOUND", message: `Unknown node: ${parsed.nodeId}` }, 404);
       }
-      if (!isUnderRemoteRoot(node.platform, parsed.repoPath, node.allowedRoots)) {
+      if (
+        parsed.repoPath.includes("\0") ||
+        !isPathPlatformCompatible(node.platform, parsed.repoPath) ||
+        !isAbsoluteRemotePath(node.platform, parsed.repoPath) ||
+        isFilesystemRootPath(node.platform, parsed.repoPath)
+      ) {
         return c.json(
           {
-            error: "PATH_OUTSIDE_ALLOWED_ROOTS",
-            message: `Repository path "${parsed.repoPath}" is outside allowedRoots for node "${node.id}".`,
+            error: "INVALID_PATH",
+            message: `Repository path "${parsed.repoPath}" must be a non-root absolute path for platform "${node.platform}".`,
           },
           400,
         );
+      }
+      if (node.allowedRoots.length > 0) {
+        if (!isUnderRemoteRoot(node.platform, parsed.repoPath, node.allowedRoots)) {
+          return c.json(
+            {
+              error: "PATH_OUTSIDE_ALLOWED_ROOTS",
+              message: `Repository path "${parsed.repoPath}" is outside allowedRoots for node "${node.id}".`,
+            },
+            400,
+          );
+        }
+      } else if (!ctx.nodeBridge.isNodeConnected(node.id)) {
+        const controlAuth = c.get("controlAuth" as never) as ControlAuthResult | undefined;
+        const isAdmin =
+          Boolean(controlAuth?.authorized) &&
+          (controlAuth?.kind === "admin" || controlAuth?.scopes.includes("admin"));
+        if (!isAdmin) {
+          return c.json(
+            {
+              error: "FORBIDDEN_SCOPE",
+              message: `Admin scope is required to register a project on offline node "${node.id}" with no configured allowedRoots.`,
+            },
+            403,
+          );
+        }
       }
       if (ctx.nodeBridge.isNodeConnected(node.id)) {
         try {
@@ -656,8 +701,21 @@ export function registerProjectsAndWorkstreamsRoutes(app: Hono, ctx: HubContext)
     if (!workstream) {
       return c.json({ error: "WORKSTREAM_NOT_FOUND", message: `Unknown workstream: ${id}` }, 404);
     }
-    const body = (await c.req.json().catch(() => ({}))) as { mode?: string };
-    const mode = body.mode === "bot" ? "bot" : "deterministic";
+    const parsedObj = await parseJsonObjectBody(c, { allowEmpty: true });
+    if (!parsedObj.ok) return parsedObj.response;
+    const validated = WorkstreamClosureSummaryBodySchema.safeParse(parsedObj.value);
+    if (!validated.success) {
+      return c.json(
+        {
+          error: "VALIDATION_ERROR",
+          message: validated.error.issues
+            .map((i) => `${i.path.join(".") || "body"}: ${i.message}`)
+            .join("; "),
+        },
+        400,
+      );
+    }
+    const mode = validated.data.mode ?? "deterministic";
     const report = ctx.services.workstream.buildWorkstreamClosureReport(workstream);
     if (mode === "deterministic") {
       return c.json({
@@ -940,9 +998,22 @@ export function registerProjectsAndWorkstreamsRoutes(app: Hono, ctx: HubContext)
   app.post("/api/v1/workstreams/:id/reopen", async (c) => {
     try {
       const id = c.req.param("id");
-      const body = (await c.req.json().catch(() => ({}))) as { restoreSessions?: boolean };
+      const parsedObj = await parseJsonObjectBody(c, { allowEmpty: true });
+      if (!parsedObj.ok) return parsedObj.response;
+      const validated = WorkstreamReopenBodySchema.safeParse(parsedObj.value);
+      if (!validated.success) {
+        return c.json(
+          {
+            error: "VALIDATION_ERROR",
+            message: validated.error.issues
+              .map((i) => `${i.path.join(".") || "body"}: ${i.message}`)
+              .join("; "),
+          },
+          400,
+        );
+      }
       const reopened = ctx.orchestrator.reopenWorkstream(id, {
-        restoreSessions: Boolean(body.restoreSessions),
+        restoreSessions: validated.data.restoreSessions ?? false,
       });
       if (!reopened) {
         return c.json({ error: "WORKSTREAM_NOT_FOUND", message: `Unknown workstream: ${id}` }, 404);

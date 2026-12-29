@@ -8,6 +8,7 @@ import {
 import {
   CONTROL_OUTBOX_MAX_ATTEMPTS,
   GuardrailError,
+  isPermanentCronTriggerError,
   isSilentNoReply,
   OUTBOX_MAX_BACKOFF_MS,
   type FederationCancelRemoteOutboxPayload,
@@ -209,25 +210,25 @@ export function wireUiEventBridges(ctx: HubContext): () => void {
         evt.payload !== null &&
         !Array.isArray(evt.payload) &&
         (evt.payload as { state?: unknown }).state === "cancelled");
-    if (isWorkstreamRefreshKind) {
-      const wsId = ctx.orchestrator.getSession(evt.sessionId)?.workstreamId;
-      if (wsId) {
-        const payloadWithWs =
-          evt.payload && typeof evt.payload === "object" && !Array.isArray(evt.payload)
-            ? { ...(evt.payload as Record<string, unknown>), workstreamId: wsId }
-            : evt.payload;
-        ctx.broadcastUi({
-          scope: "durable",
-          event: {
-            ...evt,
-            workstreamId: wsId,
-            payload: payloadWithWs,
-          },
-        });
-        return;
-      }
+    const wsId = isWorkstreamRefreshKind
+      ? ctx.orchestrator.getSession(evt.sessionId)?.workstreamId
+      : undefined;
+    if (wsId) {
+      const payloadWithWs =
+        evt.payload && typeof evt.payload === "object" && !Array.isArray(evt.payload)
+          ? { ...(evt.payload as Record<string, unknown>), workstreamId: wsId }
+          : evt.payload;
+      ctx.broadcastUi({
+        scope: "durable",
+        event: {
+          ...evt,
+          workstreamId: wsId,
+          payload: payloadWithWs,
+        },
+      });
+    } else {
+      ctx.broadcastUi({ scope: "durable", event: evt });
     }
-    ctx.broadcastUi({ scope: "durable", event: evt });
     if (
       evt.kind === "assistant_final" ||
       evt.kind === "error" ||
@@ -658,9 +659,20 @@ export class OutboxAndEventsService implements OutboxAndEventsServiceFacade {
           continue;
         }
 
-        const result = await this.executeCronJob(existing, new Date(nowMs));
-        if (result.sessionId && result.sessionId !== sessionId) {
-          this.transferDeferredWakeups(sessionId, result.sessionId);
+        try {
+          const result = await this.executeCronJob(existing, new Date(nowMs));
+          if (result.sessionId && result.sessionId !== sessionId) {
+            this.transferDeferredWakeups(sessionId, result.sessionId);
+          }
+        } catch (err) {
+          if (!isPermanentCronTriggerError(err)) {
+            // Restore claimed (including autoDelete-deleted) one-shot wakeup on transient failure
+            const targetSessionId = existing.sessionId ?? sessionId;
+            this.ctx.orchestrator.deferOneShotCronJob(existing, Date.now() + 15_000, {
+              sessionId: targetSessionId,
+            });
+            this.trackDeferredWakeup(targetSessionId, existing.id);
+          }
         }
         // Only dispatch one deferred wakeup per idle transition; subsequent wakeups run after this turn completes.
         break;
@@ -1544,6 +1556,11 @@ export class OutboxAndEventsService implements OutboxAndEventsServiceFacade {
       }
 
       if (!sessionId) {
+        // When a one-shot wakeup targeted a specific session that was deleted/closed,
+        // do NOT spawn an orphan session on an unrelated listBots()[0] bot.
+        if (isOnce && job.sessionId) {
+          return {};
+        }
         const bot =
           (job.botId ? this.ctx.orchestrator.getBot(job.botId) : null) ??
           this.ctx.orchestrator.listBots()[0];

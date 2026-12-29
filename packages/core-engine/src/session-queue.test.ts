@@ -48,7 +48,7 @@ function setupOrchestrator(dbPath = ":memory:") {
   return { coreDb, eventBus, orch };
 }
 
-describe("CoreOrchestrator Session Follow-Up Prompt Queue (v35)", () => {
+describe("CoreOrchestrator Session Follow-Up Prompt Queue (v36)", () => {
   const tempDirs: string[] = [];
 
   afterEach(() => {
@@ -60,7 +60,7 @@ describe("CoreOrchestrator Session Follow-Up Prompt Queue (v35)", () => {
   it("supports FIFO enqueue, edit, reorder, remove, dequeue, and clear", () => {
     const { coreDb, orch } = setupOrchestrator();
     try {
-      expect(SCHEMA_VERSION).toBeGreaterThanOrEqual(35);
+      expect(SCHEMA_VERSION).toBeGreaterThanOrEqual(36);
       const sess = orch.createSession({ botId: "bot-1", title: "Queue test" });
 
       expect(orch.listSessionQueue(sess.id)).toEqual({

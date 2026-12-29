@@ -412,6 +412,13 @@ export class RolloverService {
          WHERE parent_session_id = ? AND status IN ('open', 'flushed')`,
       )
       .run(nextSessionId, now, initialSess.id);
+    // Migrate active cross-Hub external delegations owned by this rolled-over parent session
+    this.ctx.coreDb.db
+      .prepare(
+        `UPDATE external_delegations SET parent_session_id = ?, updated_at = ?
+         WHERE parent_session_id = ? AND status IN ('pending', 'running')`,
+      )
+      .run(nextSessionId, now, initialSess.id);
 
     // Rewrite pending expected session IDs in any open/flushed delegation batch if this rolled-over
     // session is still an UNCOMPLETED batch child; skip any batch where initialSess.id already completed

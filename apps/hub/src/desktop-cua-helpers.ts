@@ -235,22 +235,20 @@ export function inspectNodeUpgradeTransport(
   const socketEncrypted = Boolean(
     (req.socket as { encrypted?: boolean } | undefined)?.encrypted,
   );
-  const rawUrl = (req.url ?? "").trim().toLowerCase();
-  const urlIndicatesTls = rawUrl.startsWith("wss://") || rawUrl.startsWith("https://");
+  const socketIsLoopback = isLoopbackRemoteAddress(socketRemote);
 
   const xfProto = headerFirstValue(req.headers["x-forwarded-proto"])?.toLowerCase();
   const forwardedHeader = headerFirstValue(req.headers["forwarded"]);
   const forwardedProto = extractForwardedProto(forwardedHeader);
   const proto = xfProto || forwardedProto;
-  const headerIndicatesTls = proto === "https" || proto === "wss";
+  // Only trust X-Forwarded-Proto / Forwarded TLS headers when the TCP peer is a trusted loopback reverse proxy.
+  const headerIndicatesTls = socketIsLoopback && (proto === "https" || proto === "wss");
 
   const xfFor = headerFirstValue(req.headers["x-forwarded-for"]) ?? extractForwardedFor(forwardedHeader);
-  const effectiveRemote =
-    isLoopbackRemoteAddress(socketRemote) && xfFor ? xfFor : socketRemote;
+  const effectiveRemote = socketIsLoopback && xfFor ? xfFor : socketRemote;
 
   const isSecureTransport =
     socketEncrypted ||
-    urlIndicatesTls ||
     headerIndicatesTls ||
     (isLoopbackRemoteAddress(effectiveRemote) && proto !== "http" && proto !== "ws");
 

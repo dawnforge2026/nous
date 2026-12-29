@@ -1,13 +1,13 @@
 import type { DatabaseSync } from "node:sqlite";
 
 /**
- * Standalone, 100% idempotent SQLite migration v35:
+ * Standalone, 100% idempotent SQLite migration v36:
  * - Creates `session_queued_turns` table + composite FIFO lookup index for non-interrupting
  *   multi-turn follow-up staging across Hub restarts and session rollovers.
  * - Adds `queue_paused` and `queue_pause_reason` columns to `sessions` so error/cancel/budget
  *   safety pauses persist cleanly across restarts.
  */
-export function applyMigrationV35(db: DatabaseSync): void {
+export function applyMigrationV36(db: DatabaseSync): void {
   db.exec(`
     CREATE TABLE IF NOT EXISTS session_queued_turns (
       id             TEXT PRIMARY KEY,

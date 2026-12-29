@@ -397,12 +397,20 @@ export function registerKnowledgeCoreMcpTools(ctx: HubContext): void {
       },
     },
     async (args, toolCtx) => {
+      const rawKind = typeof args.kind === "string" ? args.kind.trim() : "";
+      if (rawKind !== "skill" && rawKind !== "invariant" && rawKind !== "bot_blueprint") {
+        throw new Error(
+          `INVALID_DRAFT_KIND: kind must be one of "skill", "invariant", or "bot_blueprint" (got "${rawKind}")`,
+        );
+      }
+      const title = String(args.title ?? "untitled").trim() || "untitled";
       const contentMd = String(args.contentMd ?? "");
+      assertNoSecrets(title);
       assertNoSecrets(contentMd);
       const draft = ctx.orchestrator.createSkillDraft({
-        kind: (args.kind as SkillDraft["kind"]) ?? "skill",
+        kind: rawKind,
         sourceSession: toolCtx.sessionId,
-        title: String(args.title ?? "untitled"),
+        title,
         contentMd,
       });
       ctx.services.knowledge.pushDraftCardToBoundChannels(toolCtx.sessionId, draft);
