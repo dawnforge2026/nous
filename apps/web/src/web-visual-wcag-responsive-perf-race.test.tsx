@@ -393,29 +393,36 @@ describe("@nous/web Visual Design, WCAG Contrast, Windows Titlebar, Responsive, 
       }
     });
     const { createServer: createViteServer } = await import("vite");
+    const { default: reactPlugin } = await import("@vitejs/plugin-react");
     const viteServer = await createViteServer({
       root: WEB_ROOT,
       mode: "development",
-      configFile: join(WEB_ROOT, "vite.config.ts"),
+      configFile: false,
       cacheDir: profilerCacheDir,
       define: { "process.env.NODE_ENV": '"development"' },
       optimizeDeps: {
-        force: true,
+        holdUntilCrawlEnd: true,
         esbuildOptions: {
           define: { "process.env.NODE_ENV": '"development"' },
         },
       },
       server: { port: 0, host: "127.0.0.1", strictPort: false },
-      logLevel: "silent",
+      logLevel: "error",
       plugins: [
         {
           name: "nous-profiler-test-harness",
           enforce: "pre" as const,
           configureServer(server) {
-            server.middlewares.use((req, res, next) => {
+            server.middlewares.use(async (req, res, next) => {
               if (req.url === "/__profiler-harness.html") {
-                res.setHeader("Content-Type", "text/html; charset=utf-8");
-                res.end(`<!doctype html><html><body><div id="root"></div><script type="module" src="/__profiler-harness.tsx"></script></body></html>`);
+                try {
+                  const rawHtml = `<!doctype html><html><body><div id="root"></div><script type="module" src="/__profiler-harness.tsx"></script></body></html>`;
+                  const html = await server.transformIndexHtml(req.url, rawHtml);
+                  res.setHeader("Content-Type", "text/html; charset=utf-8");
+                  res.end(html);
+                } catch (err) {
+                  next(err);
+                }
                 return;
               }
               next();
@@ -433,12 +440,8 @@ describe("@nous/web Visual Design, WCAG Contrast, Windows Titlebar, Responsive, 
                   'import { Profiler, memo, useCallback, useMemo, useRef, useState } from "react";',
                 )
                 .replace(
-                  "function ConversationStageInner({",
-                  "function ConversationStageInner(props: ConversationStageProps) { (window as any).__stageInnerRenders = ((window as any).__stageInnerRenders ?? 0) + 1; const {",
-                )
-                .replace(
-                  "}: ConversationStageProps) {",
-                  "} = props;",
+                  "const effectiveCwd = session.worktreePath",
+                  "(window as any).__stageInnerRenders = ((window as any).__stageInnerRenders ?? 0) + 1;\n  const effectiveCwd = session.worktreePath",
                 )
                 .replace(
                   "<MemoConversationHeader",
@@ -458,12 +461,17 @@ describe("@nous/web Visual Design, WCAG Contrast, Windows Titlebar, Responsive, 
                 );
             }
             if (id.endsWith("components/conversation/ActiveLiveTurnSlot.tsx")) {
-              return code.replace(
-                "export const ActiveLiveTurnSlot = memo(function ActiveLiveTurnSlot({",
-                "export const ActiveLiveTurnSlot = memo(function ActiveLiveTurnSlot(props: ActiveLiveTurnSlotProps) { (window as any).__leafRenders = ((window as any).__leafRenders ?? 0) + 1; const {",
-              ).replace(
-                "}: ActiveLiveTurnSlotProps) {",
-                "} = props;",
+              const fnIdx = code.indexOf("function ActiveLiveTurnSlot(");
+              const hookCall =
+                "const { effectiveLiveText, effectiveLiveThinking } = useActiveLiveLeaf({";
+              const hookIdx = fnIdx >= 0 ? code.indexOf(hookCall, fnIdx) : -1;
+              if (hookIdx < 0) {
+                throw new Error("Profiler harness failed to locate ActiveLiveTurnSlot body");
+              }
+              return (
+                code.slice(0, hookIdx) +
+                "(window as any).__leafRenders = ((window as any).__leafRenders ?? 0) + 1;\n  " +
+                code.slice(hookIdx)
               );
             }
             return null;
@@ -575,28 +583,49 @@ describe("@nous/web Visual Design, WCAG Contrast, Windows Titlebar, Responsive, 
             `;
           },
         },
+        reactPlugin(),
       ],
     });
     await viteServer.listen();
     cleanups.push(() => viteServer.close());
+    // Pre-transform the virtual harness entry so Vite completes dependency pre-bundling
+    // before Chromium fetches `/__profiler-harness.tsx` (prevents 504 Outdated Optimize Dep on CI).
+    await viteServer.transformRequest("/__profiler-harness.tsx");
     const addr = viteServer.httpServer?.address();
     const port = typeof addr === "object" && addr ? addr.port : 5173;
 
     const page = await browser.newPage();
     cleanups.push(() => page.close());
     const pageErrors: string[] = [];
+    const consoleErrors: string[] = [];
+    const badResponses: string[] = [];
     page.on("pageerror", (err) => pageErrors.push(String(err)));
+    page.on("console", (msg) => {
+      if (msg.type() === "error") consoleErrors.push(msg.text());
+    });
+    page.on("response", (res) => {
+      if (res.status() >= 400 && !res.url().endsWith("/favicon.ico")) {
+        badResponses.push(`${res.status()} ${res.url()}`);
+      }
+    });
 
     await page.goto(`http://127.0.0.1:${port}/__profiler-harness.html`, {
       waitUntil: "domcontentloaded",
+      timeout: 30_000,
     });
-    await page.waitForFunction(
-      () => (window as unknown as { __harnessReady?: boolean }).__harnessReady === true,
-      null,
-      { timeout: 15_000 },
-    );
+    try {
+      await page.waitForFunction(
+        () => (window as unknown as { __harnessReady?: boolean }).__harnessReady === true,
+        null,
+        { timeout: 60_000 },
+      );
+    } catch (err) {
+      throw new Error(
+        `Profiler harness did not become ready: ${err instanceof Error ? err.message : String(err)} | pageErrors=${JSON.stringify(pageErrors)} | consoleErrors=${JSON.stringify(consoleErrors)} | badResponses=${JSON.stringify(badResponses)}`,
+      );
+    }
     expect(pageErrors).toEqual([]);
-    await page.waitForSelector('[data-testid="single-live-stopwatch"]', { timeout: 10_000 });
+    await page.waitForSelector('[data-testid="single-live-stopwatch"]', { timeout: 20_000 });
     // Wait for initial async effects (events/rollover fetch) to settle
     await page.waitForTimeout(300);
 
@@ -654,5 +683,5 @@ describe("@nous/web Visual Design, WCAG Contrast, Windows Titlebar, Responsive, 
     // 60 streaming frames + 250ms stopwatch ticks must cause <= 2 commits on ConversationStage chrome!
     expect(result.stageInnerRenders).toBeLessThanOrEqual(2);
     expect(result.chromeProfilerCommits).toBeLessThanOrEqual(2);
-  }, 30_000);
+  }, 90_000);
 });

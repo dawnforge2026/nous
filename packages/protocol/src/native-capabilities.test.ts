@@ -298,6 +298,16 @@ describe("@nous/protocol native ACP slash commands, modes, and config options", 
     );
 
     // Aliases resolve cleanly; unknown custom provider returns null
+    const pi = getBuiltinProviderNativeCapabilitiesFallback("pi-acp", 1_700_000_000_000);
+    expect(pi).not.toBeNull();
+    expect(pi!.source).toBe("fallback");
+    expect(pi!.supportsCompact).toBe(true);
+    expect(pi!.currentModeId).toBe("default");
+    expect(pi!.availableModes.map((m) => m.id)).toEqual(["default", "plan"]);
+    expect(pi!.availableCommands.map((c) => c.name)).toEqual(["plan", "compact", "context", "mcp"]);
+    expect(pi!.availableCommands.find((c) => c.name === "plan")?.action).toBe("mode_toggle");
+    expect(pi!.availableCommands.find((c) => c.name === "compact")?.action).toBe("immediate");
+    expect(getBuiltinProviderNativeCapabilitiesFallback("pi")?.source).toBe("fallback");
     expect(getBuiltinProviderNativeCapabilitiesFallback("claude")?.source).toBe("fallback");
     expect(getBuiltinProviderNativeCapabilitiesFallback("codex")?.source).toBe("fallback");
     expect(getBuiltinProviderNativeCapabilitiesFallback("agy")?.source).toBe("fallback");
