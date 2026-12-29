@@ -813,6 +813,80 @@ export function registerBotsCommands(ctx: CliContext): void {
     });
 
   botsCmd
+    .command("simulate-policy <idOrName>")
+    .description("Pure read-only dry-run evaluation of Bot permission policy, INVARIANTS guards, Lifecycle Hooks, approval rules & active grants")
+    .requiredOption("--tool <name>", "Tool name to evaluate (e.g. run_command, write_file, nous_channel_send)")
+    .option("--command <cmd>", "Optional shell command string")
+    .option("--path <filePath>", "Optional target file path")
+    .option("--input <json>", "Optional raw JSON object input for the tool")
+    .option("--session <sessionId>", "Optional Session ID to include session permission & active lane/tree grants")
+    .option("--permission-level <level>", "Optional what-if permission level override (L0|L1|L2)")
+    .action(async (idOrName: string, opts) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      let parsedInput: Record<string, unknown> | undefined;
+      if (opts.input !== undefined) {
+        let rawParsed: unknown;
+        try {
+          rawParsed = JSON.parse(String(opts.input));
+        } catch (err) {
+          throw new Error(
+            `Invalid --input JSON: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+        if (!rawParsed || typeof rawParsed !== "object" || Array.isArray(rawParsed)) {
+          throw new Error("--input must be a JSON object");
+        }
+        parsedInput = rawParsed as Record<string, unknown>;
+      }
+      const body: Record<string, unknown> = {
+        toolName: String(opts.tool).trim(),
+        ...(parsedInput ? { input: parsedInput } : {}),
+        ...(opts.command !== undefined ? { command: String(opts.command) } : {}),
+        ...(opts.path !== undefined ? { filePath: String(opts.path) } : {}),
+        ...(opts.session !== undefined ? { sessionId: String(opts.session).trim() } : {}),
+        ...(opts.permissionLevel !== undefined
+          ? { permissionLevel: String(opts.permissionLevel).trim().toUpperCase() }
+          : {}),
+      };
+      const res = (await hubApi(
+        `/api/v1/bots/${encodeURIComponent(idOrName)}/policy/simulate`,
+        {
+          method: "POST",
+          body: JSON.stringify(body),
+        },
+      )) as {
+        botName?: string;
+        toolName?: string;
+        verdict: string;
+        effectiveLevel: string;
+        winningLayer: string;
+        reason: string;
+        matchedGrant?: { id: string; scopeKind: string; matchedRule: string; targetScope: string };
+        matchedRules?: Array<{ layer: string; ruleId: string; action: string; detail: string }>;
+      };
+      if (g.json) {
+        printOut(res, true);
+        return;
+      }
+      const lines = [
+        `[${res.verdict.toUpperCase()}] bot=${res.botName ?? idOrName} tool=${res.toolName ?? opts.tool} level=${res.effectiveLevel} layer=${res.winningLayer}`,
+        `Reason: ${res.reason}`,
+      ];
+      if (res.matchedGrant) {
+        lines.push(
+          `Matched Grant: ${res.matchedGrant.id} (${res.matchedGrant.scopeKind}, rule=${res.matchedGrant.matchedRule}, scope=${res.matchedGrant.targetScope})`,
+        );
+      }
+      if (Array.isArray(res.matchedRules) && res.matchedRules.length > 0) {
+        lines.push("Matched Rules:");
+        for (const r of res.matchedRules) {
+          lines.push(`  - [${r.layer}/${r.action}] ${r.ruleId}: ${r.detail}`);
+        }
+      }
+      printOut(lines.join("\n"), false);
+    });
+
+  botsCmd
     .command("delete <idOrName>")
     .description("Delete a Bot and clean up its sessions/bindings")
     .action(async (idOrName: string) => {

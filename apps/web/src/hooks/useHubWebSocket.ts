@@ -189,9 +189,10 @@ export function dispatchPrimaryNativeNotification(
   isSecondaryWindow: boolean | undefined,
   title: string,
   body: string,
+  hashRoute?: string,
 ): boolean {
   if (isSecondaryWindow) return false;
-  void sendNativeNotification(title, body);
+  void sendNativeNotification(title, body, hashRoute);
   return true;
 }
 
@@ -1123,6 +1124,7 @@ export function useHubWebSocket({
                     isSecondaryWindowRef.current,
                     `Nous · ${decision.toastTitle}`,
                     sessionTitle.slice(0, 120),
+                    `#/session/${sid}`,
                   );
                 }
               }
@@ -1207,6 +1209,7 @@ export function useHubWebSocket({
                   isSecondaryWindowRef.current,
                   "Nous · 待你审批 (L2)",
                   String(summary).slice(0, 120),
+                  sid ? `#/session/${sid}` : "#/inbox",
                 );
               }
             } else if (kind === "decision_requested") {
@@ -1228,6 +1231,7 @@ export function useHubWebSocket({
                   isSecondaryWindowRef.current,
                   "Nous · 待你决策",
                   questionText.slice(0, 120),
+                  sid ? `#/session/${sid}` : "#/inbox",
                 );
               }
             } else if (kind === "browser_takeover_req") {
@@ -1268,6 +1272,7 @@ export function useHubWebSocket({
                     isSecondaryWindowRef.current,
                     "Nous · 浏览器待你接管",
                     `${targetProfileId ? `[${targetProfileId}] ` : ""}${reasonText}`.slice(0, 120),
+                    "#/inbox",
                   );
                 }
               }

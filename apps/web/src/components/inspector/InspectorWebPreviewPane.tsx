@@ -21,6 +21,7 @@ import {
 } from "../../lib/link-policy.js";
 import {
   allowWebPreviewUrl,
+  clearWebPreviewAllowlist,
   isTauriDesktop,
   openExternalUrl,
   subscribeWebPreviewNav,
@@ -403,6 +404,21 @@ export function InspectorWebPreviewPane({
       void webPreviewClose();
     };
   }, [useNativeWebview]);
+
+  // Clear Tauri's in-memory Web Preview origin allowlist when switching away from Web Preview or unmounting
+  const wasActiveRef = useRef(active);
+  useEffect(() => {
+    if (wasActiveRef.current && !active) {
+      void clearWebPreviewAllowlist();
+    }
+    wasActiveRef.current = active;
+  }, [active]);
+
+  useEffect(() => {
+    return () => {
+      void clearWebPreviewAllowlist();
+    };
+  }, []);
 
   // Listen for child webview redirect / in-page navigation events to keep address bar synced
   useEffect(() => {

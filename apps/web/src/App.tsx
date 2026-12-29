@@ -32,6 +32,7 @@ import { isTauriDesktop, shouldSuppressPrimaryDesktopEffects } from "./lib/tauri
 import { readSavedSidebarHidden, saveSidebarHidden } from "./lib/ui-prefs.js";
 import { ConfirmProvider } from "./components/ConfirmDialog.js";
 import { ConnectHubScreen } from "./components/ConnectHubScreen.js";
+import { FindInPageBar } from "./components/FindInPageBar.js";
 import { RightInspector } from "./components/RightInspector.js";
 import { CenterStage } from "./components/layout/CenterStage.js";
 import { CockpitModals } from "./components/layout/CockpitModals.js";
@@ -687,6 +688,8 @@ function AppShell() {
         onRefreshBots={conn.refreshBots} onRefreshProjects={conn.refreshProjects}
         onRefreshSessions={conn.refreshSessions} onRefreshWorkstreams={conn.refreshWorkstreams}
       />
+
+      <FindInPageBar routeKind={nav.route.kind} />
     </DesktopChromeFrame>
   );
 }

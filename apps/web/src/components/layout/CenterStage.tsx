@@ -50,6 +50,7 @@ import type { BotHubSubTab } from "../../views/BotHubView.js";
 import { NeedsYouView } from "../../views/NeedsYouView.js";
 import { ConversationStage, type InspectorOpenContext } from "../ConversationStage.js";
 import type { InspectorTab } from "../RightInspector.js";
+import { HubDrainRibbon } from "../HubDrainRibbon.js";
 import { UpdateBanner } from "../UpdateBanner.js";
 import { RaceBroadcastComposer, type RaceComposerMode } from "../race/RaceBroadcastComposer.js";
 import { RaceOverviewDiffView } from "../race/RaceOverviewDiffView.js";
@@ -778,6 +779,9 @@ export function CenterStage({
         leftInset={0}
       />
 
+      {/* Global Hub Drain Mode Ribbon (amber top bar while Hub is draining for maintenance) */}
+      <HubDrainRibbon hubUrl={hubUrl} />
+
       {/* Slim WS Reconnect Banner when disconnected > 3000ms (PR-A-P0-8) */}
       {showWsReconnectBanner && (
         <div
@@ -1362,6 +1366,7 @@ export function CenterStage({
               localProfiles={localProfiles}
               savedHubs={savedHubs}
               nodes={nodes}
+              bots={bots}
               onRefreshNodes={onRefreshNodes}
               onChangeThemePreference={onChangeThemePreference}
               onUpdateHubUrl={onUpdateHubUrl}

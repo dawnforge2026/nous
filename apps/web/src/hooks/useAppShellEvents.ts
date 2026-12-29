@@ -1,8 +1,9 @@
-import { useEffect, type Dispatch, type MutableRefObject, type SetStateAction } from "react";
+import { useEffect, useRef, type Dispatch, type MutableRefObject, type SetStateAction } from "react";
 import { hashToRoute, type MainRoute, type SidebarSection } from "../lib/app-routing.js";
 import {
   isValidPopoutHashRoute,
   subscribeDesktopNavigateRoute,
+  takePendingDesktopDeepLink,
 } from "../lib/tauri-bridge.js";
 import type { InspectorOpenContext } from "../components/ConversationStage.js";
 import type { InspectorTab } from "../components/RightInspector.js";
@@ -167,6 +168,29 @@ export function useAppShellEvents({
   activeSessionNodeId: _activeSessionNodeId,
   setNeedsYouDrawerOpen,
 }: UseAppShellEventsParams): void {
+  const coldStartDeepLinkCheckedRef = useRef(false);
+
+  // Consume any cold-start `nous://` deep link queued by Tauri before React mounted (once per mount)
+  useEffect(() => {
+    if (coldStartDeepLinkCheckedRef.current) return;
+    coldStartDeepLinkCheckedRef.current = true;
+    void takePendingDesktopDeepLink().then((hashRoute) => {
+      if (!hashRoute) return;
+      const action = resolveDesktopNavigateRouteAction(hashRoute);
+      if (!action) return;
+      if (action.type === "open_inbox") {
+        if (routeRef.current.kind === "inbox") {
+          setNeedsYouDrawerOpen(false);
+          return;
+        }
+        setNeedsYouDrawerOpen(true);
+        return;
+      }
+      setNeedsYouDrawerOpen(false);
+      void navigateGuardedRef?.current(action.route, { highlightTurnIndex: null });
+    });
+  }, [routeRef, navigateGuardedRef, setNeedsYouDrawerOpen]);
+
   useEffect(() => {
     if (typeof window === "undefined") return undefined;
 

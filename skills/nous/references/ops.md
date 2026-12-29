@@ -189,6 +189,7 @@ nous approve --approval <approvalId> --session <sessionId> --decision allow_once
 nous approval-grants list [--session <sessionId>] [--bot <botId>] [--scope-kind lane|tree|bot] --json
 nous approval-grants revoke <grantId> --json
 nous bots approval-rules <botIdOrName> [--safe-clean-roots <csv>] [--protected-branches <csv>] [--rule-override rule=mode] --json
+nous bots simulate-policy <botIdOrSlug> --tool <name> [--command <cmd>] [--path <filePath>] [--input <json>] [--session <id>] --json
 nous jobs dismiss <jobId> --json
 nous jobs dismiss-failed [--ids <jobId1,jobId2>] --json
 nous knowledge context --json

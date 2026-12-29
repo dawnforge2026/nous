@@ -14,6 +14,7 @@ import {
   Loader2,
   Lock,
   LogOut,
+  Minus,
   Monitor,
   Moon,
   Palette,
@@ -33,6 +34,7 @@ import {
   Wifi,
   Wrench,
   X,
+  ZoomIn,
 } from "lucide-react";
 import "../styles/views-v2.css";
 import {
@@ -50,6 +52,7 @@ import {
   revokeClientDevice,
   revokeRelayPeer,
   updateProviderQuotaPolicy,
+  type BotSummary,
   type ClientDeviceRecord,
   type HubHookRecord,
   type HubHookRunRecord,
@@ -74,14 +77,23 @@ import {
   macDragRegionProps,
 } from "../lib/platform.js";
 import {
+  collectDesktopDiagnostics,
   getAutostartEnabled,
   getConfiguredUpdaterEndpoint,
   getWebBundleStatus,
+  loadUiZoomFactor,
   resetWebBundleToBuiltin,
   setAutostartEnabled,
   setConfiguredUpdaterEndpoint,
+  setDesktopWebviewZoom,
   setWebBundleFollowHub,
+  stepUiZoomFactor,
+  subscribeDesktopZoomChanged,
   syncHubWebBundle,
+  UI_ZOOM_DEFAULT,
+  UI_ZOOM_MAX,
+  UI_ZOOM_MIN,
+  UI_ZOOM_STEP,
   type LocalProfileSummary,
   type WebBundleStatus,
 } from "../lib/tauri-bridge.js";
@@ -89,10 +101,12 @@ import { useConfirm } from "../components/ConfirmDialog.js";
 import { dispatchOpenTemplateManager } from "../lib/prompt-templates.js";
 import { FederationDashboardPanel } from "../components/FederationDashboardPanel.js";
 import { CustomQuotaProvidersSection } from "../components/CustomQuotaProvidersSection.js";
+import { HubMaintenancePanel } from "../components/HubMaintenancePanel.js";
 import { LifecycleHooksStudio } from "../components/LifecycleHooksStudio.js";
 import { LinkAndPreviewPrefsCard } from "../components/LinkAndPreviewPrefsCard.js";
 import { MacOsCuaPermissionPanel } from "../components/MacOsCuaPermissionPanel.js";
 import { QrCodeSvg } from "../components/QrCodeSvg.js";
+import { SecurityGovernancePanel } from "../components/SecurityGovernancePanel.js";
 import { WEB_APP_VERSION } from "../components/UpdateBanner.js";
 
 const LazyBotKnowledgeEditor = lazy(() =>
@@ -164,6 +178,7 @@ export interface SettingsViewProps {
   localProfiles: LocalProfileSummary[];
   savedHubs: SavedHubBookmark[];
   nodes?: NodeSummary[];
+  bots?: BotSummary[];
   onRefreshNodes?: () => void;
   onChangeThemePreference: (pref: ThemePreference) => void;
   onUpdateHubUrl?: (url: string) => void | boolean | Promise<void | boolean>;
@@ -209,6 +224,7 @@ export function SettingsView({
   localProfiles,
   savedHubs,
   nodes = [],
+  bots = [],
   onRefreshNodes,
   onChangeThemePreference,
   onUpdateHubUrl,
@@ -249,6 +265,8 @@ export function SettingsView({
     loadComposerSendShortcut(),
   );
   const [uiDensity, setUiDensity] = useState<UiDensityPreference>(() => loadUiDensity());
+  const [uiZoomFactor, setUiZoomFactor] = useState<number>(() => loadUiZoomFactor());
+  const [diagnosticsBusy, setDiagnosticsBusy] = useState(false);
 
   const [urlDraft, setUrlDraft] = useState(hubUrl);
   const [probingHubUrl, setProbingHubUrl] = useState(false);
@@ -399,6 +417,9 @@ export function SettingsView({
 
   useEffect(() => {
     if (typeof window === "undefined") return;
+    const unsubZoom = subscribeDesktopZoomChanged((factor) => {
+      setUiZoomFactor(factor);
+    });
     const onShortcutChanged = (evt: Event) => {
       const detail = (evt as CustomEvent<ComposerSendShortcut>).detail;
       if (detail === "enter" || detail === "mod_enter") {
@@ -408,7 +429,10 @@ export function SettingsView({
       }
     };
     window.addEventListener("nous:send-shortcut-changed", onShortcutChanged);
-    return () => window.removeEventListener("nous:send-shortcut-changed", onShortcutChanged);
+    return () => {
+      unsubZoom();
+      window.removeEventListener("nous:send-shortcut-changed", onShortcutChanged);
+    };
   }, []);
 
   useEffect(() => {
@@ -729,6 +753,48 @@ export function SettingsView({
     setUiDensity(next);
     saveUiDensity(next);
     toast.success(next === "compact" ? "界面密度已切换为紧凑模式" : "界面密度已切换为舒适模式");
+  }
+
+  async function handleChangeUiZoom(nextFactor: number) {
+    const applied = await setDesktopWebviewZoom(nextFactor);
+    setUiZoomFactor(applied);
+  }
+
+  async function handleCopyDesktopDiagnostics() {
+    if (diagnosticsBusy) return;
+    setDiagnosticsBusy(true);
+    try {
+      const nativeSnap = await collectDesktopDiagnostics();
+      let safeHubHost: string | null = null;
+      try {
+        const parsed = new URL(hubUrl);
+        safeHubHost = `${parsed.protocol}//${parsed.host}`;
+      } catch {
+        safeHubHost = null;
+      }
+      const payload = nativeSnap ?? {
+        kind: "web_fallback",
+        appVersion: WEB_APP_VERSION,
+        activeProfile,
+        hubHost: safeHubHost,
+        isDesktop,
+        userAgent: typeof navigator !== "undefined" ? navigator.userAgent : null,
+        uiDensity,
+        uiZoomFactor,
+        webBundleSource: bundleStatus?.source ?? "builtin",
+        onlineNodesCount: nodes.filter((n) => n.status === "online").length,
+        totalNodesCount: nodes.length,
+        capturedAt: new Date().toISOString(),
+      };
+      const ok = await copyTextToClipboard(JSON.stringify(payload, null, 2));
+      if (ok) {
+        toast.success("已复制脱敏桌面诊断快照 (JSON) 到剪贴板");
+      } else {
+        toast.error("复制到剪贴板失败，请检查系统剪贴板权限");
+      }
+    } finally {
+      setDiagnosticsBusy(false);
+    }
   }
 
   async function handleSelectSection(next: SettingsSectionId) {
@@ -1208,6 +1274,58 @@ export function SettingsView({
                       onClick={() => handleChangeUiDensity("compact")}
                     >
                       紧凑
+                    </button>
+                  </div>
+                </div>
+
+                {/* UI Zoom Control (0.75..=1.75, Cmd/Ctrl + = / - / 0) */}
+                <div className="v2-settings-row" data-testid="settings-zoom-row">
+                  <div>
+                    <div className="v2-settings-row-title" style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                      <ZoomIn size={14} color="var(--accent-primary)" />
+                      <span>界面缩放比例</span>
+                    </div>
+                    <div className="v2-settings-row-desc">
+                      支持 75% – 175% 缩放（快捷键 <code className="mono">{runningOnMac ? "⌘" : "Ctrl"}+=</code> / <code className="mono">-</code> / <code className="mono">0</code>），自动持久化保存。
+                    </div>
+                  </div>
+                  <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                    <button
+                      type="button"
+                      data-testid="settings-zoom-out-btn"
+                      className="ui-btn ui-btn-xs"
+                      aria-label="缩小界面"
+                      disabled={uiZoomFactor <= UI_ZOOM_MIN + 0.001}
+                      onClick={() => void handleChangeUiZoom(stepUiZoomFactor(uiZoomFactor, -UI_ZOOM_STEP))}
+                    >
+                      <Minus size={12} />
+                    </button>
+                    <span
+                      data-testid="settings-zoom-value"
+                      className="ui-badge mono"
+                      style={{ minWidth: 52, justifyContent: "center" }}
+                    >
+                      {Math.round(uiZoomFactor * 100)}%
+                    </span>
+                    <button
+                      type="button"
+                      data-testid="settings-zoom-in-btn"
+                      className="ui-btn ui-btn-xs"
+                      aria-label="放大界面"
+                      disabled={uiZoomFactor >= UI_ZOOM_MAX - 0.001}
+                      onClick={() => void handleChangeUiZoom(stepUiZoomFactor(uiZoomFactor, UI_ZOOM_STEP))}
+                    >
+                      <Plus size={12} />
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="settings-zoom-reset-btn"
+                      className="ui-btn ui-btn-ghost ui-btn-xs"
+                      disabled={Math.abs(uiZoomFactor - UI_ZOOM_DEFAULT) < 0.001}
+                      onClick={() => void handleChangeUiZoom(UI_ZOOM_DEFAULT)}
+                    >
+                      <RotateCcw size={11} />
+                      <span>重置</span>
                     </button>
                   </div>
                 </div>
@@ -1699,6 +1817,9 @@ export function SettingsView({
                 )}
               </section>
 
+              {/* Hub Maintenance & Live Drain Mode Deck */}
+              <HubMaintenancePanel hubUrl={hubUrl} onOpenSession={onOpenSession} />
+
               {/* Cross-Hub Federation Observability Dashboard */}
               <FederationDashboardPanel
                 hubUrl={hubUrl}
@@ -1734,6 +1855,26 @@ export function SettingsView({
                       <span>刷新节点</span>
                     </button>
                   )}
+                </div>
+
+                {/* Redacted Desktop Diagnostics Export (secret-free JSON snapshot) */}
+                <div className="v2-settings-row" data-testid="settings-desktop-diagnostics-row">
+                  <div>
+                    <div className="v2-settings-row-title">桌面诊断快照（已脱敏）</div>
+                    <div className="v2-settings-row-desc">
+                      一键复制不含任何 Token、密钥或凭据路径的系统版本、热载前端与显示器诊断 JSON，便于排查问题。
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    data-testid="copy-desktop-diagnostics-btn"
+                    className="ui-btn ui-btn-xs"
+                    disabled={diagnosticsBusy}
+                    onClick={() => void handleCopyDesktopDiagnostics()}
+                  >
+                    {diagnosticsBusy ? <Loader2 size={12} className="animate-spin" /> : <Copy size={12} />}
+                    <span>复制桌面诊断快照</span>
+                  </button>
                 </div>
               </section>
 
@@ -2049,6 +2190,9 @@ export function SettingsView({
                   </div>
                 </section>
               )}
+
+              {/* L2 Security Center: Global Active Approval Grants Manager & Live Policy Simulator */}
+              <SecurityGovernancePanel hubUrl={hubUrl} bots={bots} />
 
               {/* Hub Lifecycle Hooks Studio (Create/Edit/Delete + Dry-Run Tester + Filterable Audit Explorer) */}
               <LifecycleHooksStudio
