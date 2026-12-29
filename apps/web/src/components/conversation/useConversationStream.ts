@@ -2125,9 +2125,9 @@ export function useConversationStream({
 
   const toggleBookmark = useCallback(
     (turnIndex: number) => {
-      toggleTurnBookmark(activeStreamSessionId, turnIndex);
+      toggleTurnBookmark(activeStreamSessionId, turnIndex, undefined, { hubUrl });
     },
-    [activeStreamSessionId],
+    [activeStreamSessionId, hubUrl],
   );
 
   const jumpToTurn = useCallback(

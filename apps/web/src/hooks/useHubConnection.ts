@@ -2,6 +2,10 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import type { Dispatch, MutableRefObject, SetStateAction } from "react";
 import { toast } from "sonner";
 import {
+  configureTurnBookmarksHub,
+  syncTurnBookmarksFromHub,
+} from "../lib/turn-bookmarks.js";
+import {
   authenticateHubSession,
   defaultHubBaseUrl,
   deriveHubDisplayName,
@@ -1159,6 +1163,16 @@ export function useHubConnection({
     setConnState("auth_required");
     setConnError("已主动断开连接，可切换 Hub 地址或重新登录。");
   }
+
+  // Sync server-backed turn bookmarks with Hub on connect (seamless 1-time localStorage migration & 404 fallback)
+  useEffect(() => {
+    if (connState === "connected" && hubUrl) {
+      configureTurnBookmarksHub(hubUrl);
+      void syncTurnBookmarksFromHub(hubUrl);
+    } else {
+      configureTurnBookmarksHub(null);
+    }
+  }, [connState, hubUrl]);
 
   return {
     hubUrl,

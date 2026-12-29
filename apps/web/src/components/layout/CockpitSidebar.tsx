@@ -1,9 +1,11 @@
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import * as Dialog from "@radix-ui/react-dialog";
 import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
 import {
   Activity,
   AlertTriangle,
   Archive,
+  CheckSquare,
   ChevronDown,
   ChevronRight,
   Columns2,
@@ -21,11 +23,14 @@ import {
   Server,
   Settings,
   Sun,
+  Tag,
   X,
 } from "lucide-react";
+import { toast } from "sonner";
 import {
   formatPlatformShort,
   getSessionDisplayTitle,
+  updateSessionApi,
   type BotSummary,
   type NodeSummary,
   type ProjectSummary,
@@ -34,6 +39,7 @@ import {
   type SessionSummary,
   type WorkstreamSummary,
 } from "../../lib/api.js";
+import { useImeCompositionGuard } from "../../lib/ime.js";
 import type { MainRoute, SidebarSection } from "../../lib/app-routing.js";
 import {
   classifyHubNetwork,
@@ -75,6 +81,7 @@ import type { BotHubSubTab } from "../../views/BotHubView.js";
 import { HubSwitcherPopover } from "./HubSwitcherPopover.js";
 import { ProviderQuotaPopover } from "../ProviderQuotaPopover.js";
 import { PlanMiniBadge, SidebarAttentionBadge, SidebarSessionRow } from "./SidebarSessionRow.js";
+import { SessionBulkActionBar } from "./SessionBulkActionBar.js";
 import { dispatchOpenBroadcastModal } from "../MultiBotBroadcastModal.js";
 import { SidebarRaceGroup } from "../race/SidebarRaceGroup.js";
 import { useRacesById } from "../race/race-events.js";
@@ -271,6 +278,7 @@ export interface CockpitSidebarProps {
   onConnectLocalProfile: (profile: LocalProfileSummary) => Promise<void>;
   onConnectSavedHub: (bookmark: SavedHubBookmark) => Promise<void>;
   onDisconnect: () => Promise<void>;
+  onRefreshSessions?: () => Promise<void>;
   /** Optional override for initial segmented tab (useful for deterministic rendering & tests). */
   initialTab?: SidebarTabId;
 }
@@ -334,6 +342,7 @@ function CockpitSidebarInner({
   onConnectLocalProfile,
   onConnectSavedHub,
   onDisconnect,
+  onRefreshSessions,
   initialTab,
 }: CockpitSidebarProps) {
   const [activeTab, setActiveTab] = useState<SidebarTabId>(
@@ -357,6 +366,14 @@ function CockpitSidebarInner({
     readSavedExpandedProjectIds(),
   );
   const [httpWarningDismissedFor, setHttpWarningDismissedFor] = useState<string | null>(null);
+  const [selectedTagFilter, setSelectedTagFilter] = useState<string | null>(null);
+  const [bulkMode, setBulkMode] = useState(false);
+  const [bulkSelectedIds, setBulkSelectedIds] = useState<Set<string>>(() => new Set());
+  const [editingTagsSession, setEditingTagsSession] = useState<SessionSummary | null>(null);
+  const [editingTagsList, setEditingTagsList] = useState<string[]>([]);
+  const [tagDraftInput, setTagDraftInput] = useState("");
+  const [savingTags, setSavingTags] = useState(false);
+  const tagEditorIme = useImeCompositionGuard();
   const sidebarScrollRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -455,15 +472,44 @@ function CockpitSidebarInner({
     return resolveChainAttention(allBotSessionIds, attentionBySessionId);
   }, [foldedNonArchivedChains, attentionBySessionId]);
 
+  // Collect all unique session tags across active sessions for the tag filter pill strip
+  const allSessionTags = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const s of nonArchivedSessions) {
+      for (const rawTag of s.tags ?? []) {
+        const clean = rawTag.trim();
+        if (!clean) continue;
+        counts.set(clean, (counts.get(clean) ?? 0) + 1);
+      }
+    }
+    return [...counts.entries()]
+      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+      .map(([tag, count]) => ({ tag, count }));
+  }, [nonArchivedSessions]);
+
+  // Clear tag filter automatically if the selected tag no longer exists on any session
+  useEffect(() => {
+    if (selectedTagFilter && !allSessionTags.some((t) => t.tag === selectedTagFilter)) {
+      setSelectedTagFilter(null);
+    }
+  }, [selectedTagFilter, allSessionTags]);
+
+  const matchesTagFilter = (sess: SessionSummary): boolean => {
+    if (!selectedTagFilter) return true;
+    return Array.isArray(sess.tags) && sess.tags.includes(selectedTagFilter);
+  };
+
   // Precompute folded chains per active workstream for zero-duplication calculation
   const workstreamChainsById = useMemo(() => {
     const map = new Map<string, FoldedSessionChain<SessionSummary>[]>();
     for (const ws of activeWorkstreams) {
-      const wsRawSessions = nonArchivedSessions.filter((s) => s.workstreamId === ws.id);
+      const wsRawSessions = nonArchivedSessions.filter(
+        (s) => s.workstreamId === ws.id && matchesTagFilter(s),
+      );
       map.set(ws.id, filterActiveFoldedChains(foldRolloverChains(wsRawSessions)));
     }
     return map;
-  }, [activeWorkstreams, nonArchivedSessions]);
+  }, [activeWorkstreams, nonArchivedSessions, selectedTagFilter]);
 
   const expandedWorkstreamLaneIds = useMemo(() => {
     const set = new Set<string>();
@@ -488,20 +534,105 @@ function CockpitSidebarInner({
     workstreamChainsById,
   ]);
 
-  const recentChains = useMemo(
-    () =>
-      computeRecentSidebarChains({
-        foldedNonArchivedChains,
-        tempSessionChains,
-        excludedLogicalLaneIds: expandedWorkstreamLaneIds,
-      }),
-    [foldedNonArchivedChains, tempSessionChains, expandedWorkstreamLaneIds],
-  );
+  const recentChains = useMemo(() => {
+    const all = computeRecentSidebarChains({
+      foldedNonArchivedChains,
+      tempSessionChains,
+      excludedLogicalLaneIds: expandedWorkstreamLaneIds,
+    });
+    if (!selectedTagFilter) return all;
+    return all.filter((c) => matchesTagFilter(c.latest));
+  }, [foldedNonArchivedChains, tempSessionChains, expandedWorkstreamLaneIds, selectedTagFilter]);
 
   const visibleRecentChains = useMemo(
     () => sliceChainsRevealingActive(recentChains, 12, showAllRecentSessions, activeRouteSessionId),
     [recentChains, showAllRecentSessions, activeRouteSessionId],
   );
+
+  // Prune bulk selection if sessions were archived/deleted externally
+  const selectableSessionIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const c of foldedNonArchivedChains) {
+      if (matchesTagFilter(c.latest)) ids.add(c.latest.id);
+    }
+    for (const c of tempSessionChains) {
+      if (matchesTagFilter(c.latest)) ids.add(c.latest.id);
+    }
+    return [...ids];
+  }, [foldedNonArchivedChains, tempSessionChains, selectedTagFilter]);
+
+  useEffect(() => {
+    if (bulkSelectedIds.size === 0) return;
+    const valid = new Set(selectableSessionIds);
+    let changed = false;
+    const next = new Set<string>();
+    for (const id of bulkSelectedIds) {
+      if (valid.has(id)) next.add(id);
+      else changed = true;
+    }
+    if (changed) setBulkSelectedIds(next);
+  }, [selectableSessionIds, bulkSelectedIds]);
+
+  const handleToggleBulkSelect = (sessionId: string) => {
+    setBulkSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(sessionId)) next.delete(sessionId);
+      else next.add(sessionId);
+      return next;
+    });
+  };
+
+  const handleOpenEditTags = (sess: SessionSummary) => {
+    setEditingTagsSession(sess);
+    setEditingTagsList([...(sess.tags ?? [])]);
+    setTagDraftInput("");
+  };
+
+  const handleAddDraftTagsToList = (rawText: string) => {
+    const parts = rawText
+      .split(/[,，\n]+/)
+      .map((s) => s.trim().replace(/\s+/g, "-").toLowerCase().slice(0, 32))
+      .filter(Boolean);
+    if (parts.length === 0) return;
+    setEditingTagsList((prev) => {
+      const seen = new Set(prev);
+      const next = [...prev];
+      for (const p of parts) {
+        if (!seen.has(p) && next.length < 16) {
+          seen.add(p);
+          next.push(p);
+        }
+      }
+      return next;
+    });
+    setTagDraftInput("");
+  };
+
+  const handleSaveSessionTags = async () => {
+    if (!editingTagsSession || savingTags) return;
+    const finalTags = [...editingTagsList];
+    const extraParts = tagDraftInput
+      .split(/[,，\n]+/)
+      .map((s) => s.trim().replace(/\s+/g, "-").toLowerCase().slice(0, 32))
+      .filter(Boolean);
+    for (const p of extraParts) {
+      if (!finalTags.includes(p) && finalTags.length < 16) {
+        finalTags.push(p);
+      }
+    }
+    setSavingTags(true);
+    try {
+      await updateSessionApi(hubUrl, editingTagsSession.id, { tags: finalTags });
+      toast.success("已更新会话标签");
+      setEditingTagsSession(null);
+      setTagDraftInput("");
+      await onRefreshSessions?.();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "更新会话标签失败");
+    } finally {
+      setSavingTags(false);
+    }
+  };
   const workstreamBadgeCount = totalWorkstreamAttention ?? totalWorkstreamPendingApprovals;
 
   const renderWorkstreamItem = (ws: WorkstreamSummary) => {
@@ -1067,33 +1198,60 @@ function CockpitSidebarInner({
           )}
         </div>
 
-        {/* 待你处理 (Needs You Unified Inbox) */}
-        <button
-          id="nav-inbox"
-          type="button"
-          className="sidebar-nav-item"
-          data-active={route.kind === "inbox" || Boolean(needsYouDrawerOpen)}
-          style={{ padding: "6px 9px" }}
-          onClick={() =>
-            resolveSidebarInboxClick({
-              routeKind: route.kind,
-              isMobileViewport,
-              onOpenNeedsYouDrawer,
-              onCloseMobileDrawer,
-              onNavigate,
-            })
-          }
-        >
-          <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
-            <Inbox size={14} style={{ color: "var(--text-muted)" }} />
-            <span>待你处理</span>
-          </span>
-          {inboxBadgeCount > 0 && (
-            <span className="ui-badge ui-badge-danger" style={{ fontVariantNumeric: "tabular-nums" }}>
-              {inboxBadgeCount}
+        {/* 待你处理 (Needs You Unified Inbox) + 多选管理 (Bulk Manage) */}
+        <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
+          <button
+            id="nav-inbox"
+            type="button"
+            className="sidebar-nav-item"
+            data-active={route.kind === "inbox" || Boolean(needsYouDrawerOpen)}
+            style={{ flex: 1, minWidth: 0, padding: "6px 9px" }}
+            onClick={() =>
+              resolveSidebarInboxClick({
+                routeKind: route.kind,
+                isMobileViewport,
+                onOpenNeedsYouDrawer,
+                onCloseMobileDrawer,
+                onNavigate,
+              })
+            }
+          >
+            <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+              <Inbox size={14} style={{ color: "var(--text-muted)" }} />
+              <span>待你处理</span>
             </span>
-          )}
-        </button>
+            {inboxBadgeCount > 0 && (
+              <span className="ui-badge ui-badge-danger" style={{ fontVariantNumeric: "tabular-nums" }}>
+                {inboxBadgeCount}
+              </span>
+            )}
+          </button>
+          <button
+            type="button"
+            data-testid="sidebar-bulk-manage-btn"
+            data-active={bulkMode ? "true" : "false"}
+            className={`ui-btn ui-btn-xs ${bulkMode ? "ui-btn-primary" : "ui-btn-ghost"}`}
+            style={{
+              height: 30,
+              padding: "0 8px",
+              flexShrink: 0,
+              fontSize: 11.5,
+              gap: 4,
+              border: bulkMode ? undefined : "1px solid var(--border-hairline)",
+              whiteSpace: "nowrap",
+            }}
+            onClick={() => {
+              setBulkMode((prev) => {
+                if (prev) setBulkSelectedIds(new Set());
+                return !prev;
+              });
+            }}
+            title={bulkMode ? "退出多选管理模式" : "多选批量管理会话（加标签 / 归档 / 删除）"}
+          >
+            <CheckSquare size={12.5} />
+            <span>{bulkMode ? "完成" : "多选管理"}</span>
+          </button>
+        </div>
 
         {/* 4-Tab Segmented View Switcher: 最近 | 需求 | 军团 | 项目 */}
         <div
@@ -1137,6 +1295,58 @@ function CockpitSidebarInner({
             );
           })}
         </div>
+
+        {/* Compact Tag Filter Pill Strip (only shown when any session has tags) */}
+        {allSessionTags.length > 0 && (
+          <div
+            data-testid="sidebar-tag-filter-strip"
+            style={{
+              display: "flex",
+              alignItems: "center",
+              gap: 4,
+              flexWrap: "wrap",
+              paddingTop: 2,
+            }}
+          >
+            <button
+              type="button"
+              data-testid="sidebar-tag-pill-all"
+              className={`ui-btn ui-btn-xs ${selectedTagFilter === null ? "ui-btn-primary" : "ui-btn-ghost"}`}
+              style={{ height: 21, padding: "0 7px", fontSize: 10.5, borderRadius: 999 }}
+              onClick={() => setSelectedTagFilter(null)}
+            >
+              全部
+            </button>
+            {allSessionTags.map(({ tag, count }) => {
+              const activeTag = selectedTagFilter === tag;
+              return (
+                <button
+                  key={tag}
+                  type="button"
+                  data-testid="sidebar-tag-pill"
+                  data-tag={tag}
+                  data-active={activeTag ? "true" : "false"}
+                  className={`ui-btn ui-btn-xs ${activeTag ? "ui-btn-primary" : "ui-btn-ghost"}`}
+                  style={{
+                    height: 21,
+                    padding: "0 7px",
+                    fontSize: 10.5,
+                    borderRadius: 999,
+                    gap: 3,
+                    border: activeTag ? undefined : "1px solid var(--border-hairline)",
+                  }}
+                  onClick={() => setSelectedTagFilter((prev) => (prev === tag ? null : tag))}
+                >
+                  <Tag size={9.5} />
+                  <span>{tag}</span>
+                  <span className="mono" style={{ fontSize: 9.5, opacity: 0.75 }}>
+                    {count}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        )}
       </div>
 
       {/* Scrollable Tab Content Area */}
@@ -1314,6 +1524,10 @@ function CockpitSidebarInner({
                                   onTogglePin={onTogglePinSession}
                                   onArchive={onArchiveSession}
                                   onDelete={onDeleteSession}
+                                  bulkMode={bulkMode}
+                                  bulkSelected={bulkSelectedIds.has(ms.id)}
+                                  onToggleBulkSelect={handleToggleBulkSelect}
+                                  onEditTags={handleOpenEditTags}
                                 />
                               );
                             })}
@@ -1344,6 +1558,10 @@ function CockpitSidebarInner({
                           onTogglePin={onTogglePinSession}
                           onArchive={onArchiveSession}
                           onDelete={onDeleteSession}
+                          bulkMode={bulkMode}
+                          bulkSelected={bulkSelectedIds.has(sess.id)}
+                          onToggleBulkSelect={handleToggleBulkSelect}
+                          onEditTags={handleOpenEditTags}
                         />
                       );
                     });
@@ -1502,7 +1720,9 @@ function CockpitSidebarInner({
         {/* TAB 3: 军团 (Bots List + Quick New Chat + Expandable Bot Sessions) */}
         {activeTab === "bots" && (() => {
           const botEntries = bots.map((bot) => {
-            const botChains = foldedNonArchivedChains.filter((c) => c.latest.botId === bot.id);
+            const botChains = foldedNonArchivedChains.filter(
+              (c) => c.latest.botId === bot.id && matchesTagFilter(c.latest),
+            );
             const runningCount = botChains.filter(
               (c) => c.latest.status === "running" || c.latest.status === "checkpointing",
             ).length;
@@ -1754,6 +1974,10 @@ function CockpitSidebarInner({
                               onTogglePin={onTogglePinSession}
                               onArchive={onArchiveSession}
                               onDelete={onDeleteSession}
+                              bulkMode={bulkMode}
+                              bulkSelected={bulkSelectedIds.has(sess.id)}
+                              onToggleBulkSelect={handleToggleBulkSelect}
+                              onEditTags={handleOpenEditTags}
                             />
                           );
                         })}
@@ -2165,6 +2389,173 @@ function CockpitSidebarInner({
           )}
         </div>
       )}
+
+      {/* Floating Bottom Bulk Operations Bar when Bulk Manage mode is active */}
+      {bulkMode && (
+        <SessionBulkActionBar
+          hubUrl={hubUrl}
+          selectedIds={[...bulkSelectedIds]}
+          totalSelectableCount={selectableSessionIds.length}
+          onSelectAll={() => setBulkSelectedIds(new Set(selectableSessionIds))}
+          onClearSelection={() => setBulkSelectedIds(new Set())}
+          onExitBulkMode={() => {
+            setBulkMode(false);
+            setBulkSelectedIds(new Set());
+          }}
+          onCompleted={async (res) => {
+            if (res.action === "archive" || res.action === "delete") {
+              setBulkSelectedIds((prev) => {
+                const next = new Set(prev);
+                for (const id of res.succeededIds) next.delete(id);
+                return next;
+              });
+              if (
+                route.kind === "session" &&
+                res.succeededIds.includes(route.sessionId)
+              ) {
+                onNavigate({ kind: "inbox" });
+              }
+            }
+            await onRefreshSessions?.();
+          }}
+        />
+      )}
+
+      {/* Session Tags Editor Dialog */}
+      <Dialog.Root
+        open={Boolean(editingTagsSession)}
+        onOpenChange={(open) => {
+          if (!open) {
+            setEditingTagsSession(null);
+            setTagDraftInput("");
+          }
+        }}
+      >
+        <Dialog.Portal>
+          <Dialog.Overlay className="radix-dialog-overlay" />
+          <Dialog.Content
+            className="radix-dialog-content"
+            data-testid="session-tags-editor-dialog"
+            style={{ maxWidth: 400, padding: 18 }}
+          >
+            <Dialog.Title style={{ fontSize: 15, fontWeight: 600, marginBottom: 4 }}>
+              编辑会话标签
+            </Dialog.Title>
+            <Dialog.Description style={{ fontSize: 12, color: "var(--text-muted)", marginBottom: 12 }}>
+              {editingTagsSession
+                ? getSessionDisplayTitle(editingTagsSession, botById.get(editingTagsSession.botId)?.name)
+                : ""}
+            </Dialog.Description>
+
+            <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginBottom: 10 }}>
+              {editingTagsList.length === 0 ? (
+                <span style={{ fontSize: 12, color: "var(--text-faint)" }}>暂无标签</span>
+              ) : (
+                editingTagsList.map((tag) => (
+                  <span
+                    key={tag}
+                    className="ui-badge ui-badge-accent"
+                    style={{ display: "inline-flex", alignItems: "center", gap: 4, padding: "2px 7px" }}
+                  >
+                    <span>#{tag}</span>
+                    <button
+                      type="button"
+                      data-testid="session-tag-chip-remove"
+                      aria-label={`移除标签 ${tag}`}
+                      onClick={() =>
+                        setEditingTagsList((prev) => prev.filter((t) => t !== tag))
+                      }
+                      style={{
+                        border: "none",
+                        background: "transparent",
+                        color: "inherit",
+                        padding: 0,
+                        cursor: "pointer",
+                        display: "inline-flex",
+                      }}
+                    >
+                      <X size={11} />
+                    </button>
+                  </span>
+                ))
+              )}
+            </div>
+
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                if (tagEditorIme.isRecentlyComposing()) return;
+                handleAddDraftTagsToList(tagDraftInput);
+              }}
+              style={{ display: "flex", gap: 6, marginBottom: 10 }}
+            >
+              <input
+                type="text"
+                autoFocus
+                data-testid="session-tags-input"
+                className="ui-input"
+                placeholder="输入标签后按回车（支持逗号分隔，最多 16 个）"
+                value={tagDraftInput}
+                onChange={(e) => setTagDraftInput(e.target.value)}
+                {...tagEditorIme.compositionProps}
+                onKeyDown={(e) => {
+                  if (tagEditorIme.blockPostCompositionFormEnter(e)) return;
+                }}
+                style={{ flex: 1, height: 32, fontSize: 12.5 }}
+              />
+              <button
+                type="submit"
+                data-testid="session-tags-add-btn"
+                className="ui-btn ui-btn-ghost ui-btn-sm"
+                disabled={!tagDraftInput.trim()}
+              >
+                添加
+              </button>
+            </form>
+
+            {allSessionTags.length > 0 && (
+              <div style={{ display: "flex", flexWrap: "wrap", gap: 4, marginBottom: 12 }}>
+                {allSessionTags
+                  .filter((t) => !editingTagsList.includes(t.tag))
+                  .slice(0, 8)
+                  .map(({ tag }) => (
+                    <button
+                      key={tag}
+                      type="button"
+                      className="ui-btn ui-btn-ghost ui-btn-xs"
+                      style={{ borderRadius: 999, border: "1px solid var(--border-hairline)" }}
+                      onClick={() => handleAddDraftTagsToList(tag)}
+                    >
+                      + {tag}
+                    </button>
+                  ))}
+              </div>
+            )}
+
+            <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+              <button
+                type="button"
+                className="ui-btn ui-btn-ghost ui-btn-sm"
+                onClick={() => {
+                  setEditingTagsSession(null);
+                  setTagDraftInput("");
+                }}
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                data-testid="session-tags-save-btn"
+                className="ui-btn ui-btn-primary ui-btn-sm"
+                disabled={savingTags}
+                onClick={() => void handleSaveSessionTags()}
+              >
+                {savingTags ? "保存中..." : "保存标签"}
+              </button>
+            </div>
+          </Dialog.Content>
+        </Dialog.Portal>
+      </Dialog.Root>
 
       {/* Ultra-Clean Single-Row 36px Footer: [● 3/3 节点] + [观测] + [设置] */}
       <div

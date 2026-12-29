@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import {
   McpToolGroupSchema,
+  normalizeSessionTags,
   SessionPlanSnapshotSchema,
   type EffortLevel,
   type McpToolGroup,
@@ -351,6 +352,17 @@ export class OrchestratorContext {
         extraConfigOptions = {};
       }
     }
+    let tags: string[] = [];
+    if (typeof row.tags_json === "string" && row.tags_json.trim().length > 0) {
+      try {
+        const parsed = JSON.parse(row.tags_json) as unknown;
+        if (Array.isArray(parsed)) {
+          tags = normalizeSessionTags(parsed.filter((item): item is string => typeof item === "string"));
+        }
+      } catch {
+        tags = [];
+      }
+    }
     return {
       id: String(row.id),
       botId: String(row.bot_id),
@@ -412,6 +424,7 @@ export class OrchestratorContext {
       extraConfigOptions,
       archived: Boolean(row.archived),
       pinned: Boolean(row.pinned),
+      tags,
       sidechatCanRun: Boolean(row.sidechat_can_run),
       sidechatClosed: Boolean(row.sidechat_closed),
       firstUserPreview: (row.first_user_preview as string | null) ?? null,
