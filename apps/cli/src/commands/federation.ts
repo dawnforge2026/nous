@@ -1,4 +1,4 @@
-import { printOut, type CliContext } from "../cli-helpers.js";
+import { parseBoundedIntOption, printOut, type CliContext } from "../cli-helpers.js";
 
 export function registerFederationCommands(ctx: CliContext): void {
   const { program, hubApi } = ctx;
@@ -24,7 +24,9 @@ export function registerFederationCommands(ctx: CliContext): void {
       const g = program.opts<{ hub: string; json: boolean }>();
       const params = new URLSearchParams();
       if (opts.status) params.set("status", String(opts.status));
-      if (opts.limit !== undefined) params.set("limit", String(Number(opts.limit)));
+      if (opts.limit !== undefined) {
+        params.set("limit", String(parseBoundedIntOption(opts.limit, "--limit", 1, 200)));
+      }
       const qs = params.toString() ? `?${params.toString()}` : "";
       printOut(await hubApi(`/api/v1/federation/delegations${qs}`), g.json);
     });
@@ -36,7 +38,9 @@ export function registerFederationCommands(ctx: CliContext): void {
     .action(async (opts) => {
       const g = program.opts<{ hub: string; json: boolean }>();
       const params = new URLSearchParams();
-      if (opts.limit !== undefined) params.set("limit", String(Number(opts.limit)));
+      if (opts.limit !== undefined) {
+        params.set("limit", String(parseBoundedIntOption(opts.limit, "--limit", 1, 200)));
+      }
       const qs = params.toString() ? `?${params.toString()}` : "";
       printOut(await hubApi(`/api/v1/federation/overview${qs}`), g.json);
     });

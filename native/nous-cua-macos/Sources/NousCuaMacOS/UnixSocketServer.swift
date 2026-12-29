@@ -142,43 +142,68 @@ final class UnixSocketServer {
         return 0
     }
 
+    private static let authReceiveTimeoutSeconds = 5
+    private static let idleReceiveTimeoutSeconds = 60
+
+    private func setReceiveTimeout(fd: Int32, seconds: Int) {
+        var tv = timeval(tv_sec: seconds, tv_usec: 0)
+        _ = withUnsafePointer(to: &tv) { ptr in
+            Darwin.setsockopt(
+                fd,
+                SOL_SOCKET,
+                SO_RCVTIMEO,
+                ptr,
+                socklen_t(MemoryLayout<timeval>.size)
+            )
+        }
+    }
+
     private func handleClient(clientFd: Int32) -> Bool {
         // Fresh Router per connection so every client MUST authenticate with `auth` frame first.
         let router = Router(driver: driver, requiredAuthToken: expectedToken)
-        var readBuffer = Data()
+        setReceiveTimeout(fd: clientFd, seconds: Self.authReceiveTimeoutSeconds)
+
+        var frameBuffer = NdjsonFrameBuffer(maxBufferBytes: NdjsonFrameBuffer.defaultMaxBufferBytes)
         var chunk = [UInt8](repeating: 0, count: 4096)
 
         while true {
-            while let newlineIndex = readBuffer.firstIndex(of: 0x0A) {
-                let lineData = Data(readBuffer[readBuffer.startIndex..<newlineIndex])
-                readBuffer.removeSubrange(readBuffer.startIndex...newlineIndex)
-
-                guard let rawLine = String(data: lineData, encoding: .utf8) else {
-                    return false
-                }
-                let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
-                if trimmed.isEmpty { continue }
-
-                let wasAuthenticated = router.isAuthenticated
-                let (responseLine, shouldExit) = router.handleLine(trimmed)
-                let outData = Data((responseLine + "\n").utf8)
-                if !writeAll(fd: clientFd, data: outData) {
-                    return shouldExit
-                }
-
-                // Close connection immediately if the initial auth frame failed.
-                if !wasAuthenticated && !router.isAuthenticated {
-                    return false
-                }
-
-                if shouldExit {
-                    return true
-                }
-            }
-
             let bytesRead = Darwin.read(clientFd, &chunk, chunk.count)
             if bytesRead > 0 {
-                readBuffer.append(contentsOf: chunk[0..<bytesRead])
+                let lines: [String]
+                do {
+                    lines = try frameBuffer.append(chunk[0..<bytesRead])
+                } catch NdjsonFrameBuffer.FrameBufferError.frameTooLarge(let maxBytes) {
+                    logStderr("Closing socket client after NDJSON frame exceeded \(maxBytes) bytes")
+                    return false
+                } catch {
+                    return false
+                }
+
+                for rawLine in lines {
+                    let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if trimmed.isEmpty { continue }
+
+                    let wasAuthenticated = router.isAuthenticated
+                    let (responseLine, shouldExit) = router.handleLine(trimmed)
+                    let outData = Data((responseLine + "\n").utf8)
+                    if !writeAll(fd: clientFd, data: outData) {
+                        return shouldExit
+                    }
+
+                    // Close connection immediately if the initial auth frame failed.
+                    if !wasAuthenticated && !router.isAuthenticated {
+                        return false
+                    }
+
+                    // Upgrade socket receive timeout from short auth timeout to standard idle timeout.
+                    if !wasAuthenticated && router.isAuthenticated {
+                        setReceiveTimeout(fd: clientFd, seconds: Self.idleReceiveTimeoutSeconds)
+                    }
+
+                    if shouldExit {
+                        return true
+                    }
+                }
             } else if bytesRead == 0 {
                 return false
             } else if errno == EINTR {

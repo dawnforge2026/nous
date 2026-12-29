@@ -60,7 +60,6 @@ export interface HubAnomalyScanResponse {
  * Keeps `HubContext` untouched for zero-conflict parallel integration via WeakMap singleton lookup.
  */
 export class AnomalyService {
-  private readonly alertedCriticalKeys = new Set<string>();
   private readonly scheduledSessionScans = new Set<string>();
   private stopped = false;
 
@@ -71,27 +70,16 @@ export class AnomalyService {
     this.scheduledSessionScans.clear();
   }
 
-  private anomalyAlertKey(sessionId: string, kind: string): string {
-    return `${sessionId}::${kind}`;
-  }
-
   private notifyCriticalAnomalies(
     candidates: EnrichedAgentAnomaly[],
-    autoResolved: EnrichedAgentAnomaly[],
+    _autoResolved: EnrichedAgentAnomaly[],
   ): void {
-    for (const res of autoResolved) {
-      this.alertedCriticalKeys.delete(this.anomalyAlertKey(res.sessionId, res.kind));
-    }
-
     const now = Date.now();
     for (const anom of candidates) {
       if (anom.status !== "open" || anom.severity !== "critical") continue;
       if (anom.alertedAt !== null && anom.alertedAt !== undefined) continue;
-      const key = this.anomalyAlertKey(anom.sessionId, anom.kind);
-      if (this.alertedCriticalKeys.has(key)) continue;
       // Durable cross-restart gate: atomically claim alerted_at in SQLite before emitting
       if (!this.ctx.orchestrator.claimAgentAnomalyAlert(anom.id, now)) continue;
-      this.alertedCriticalKeys.add(key);
 
       const safeTitle = redactSecrets(anom.title);
       const safeSummary = redactSecrets(anom.summary);
@@ -186,9 +174,6 @@ export class AnomalyService {
   ): EnrichedAgentAnomaly | null {
     const updated = this.ctx.orchestrator.updateAgentAnomalyStatus(anomalyId, status);
     if (!updated) return null;
-    if (status === "resolved" || status === "dismissed") {
-      this.alertedCriticalKeys.delete(this.anomalyAlertKey(updated.sessionId, updated.kind));
-    }
     const enriched = this.enrichAnomaly(updated);
     this.ctx.broadcastUi({
       scope: "durable",

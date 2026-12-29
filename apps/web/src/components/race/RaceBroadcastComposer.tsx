@@ -1,9 +1,13 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { toast } from "sonner";
 import { Columns2, Loader2, Radio, Send } from "lucide-react";
 import { followupRace, type SessionRaceRecord } from "../../lib/api.js";
-import { useImeCompositionGuard } from "../../lib/ime.js";
-import { isMacOS } from "../../lib/platform.js";
+import {
+  formatSendShortcutLabels,
+  shouldTriggerComposerSend,
+  useComposerSendShortcut,
+  useImeCompositionGuard,
+} from "../../lib/ime.js";
 
 export type RaceComposerMode = "broadcast" | "per_pane";
 
@@ -35,7 +39,8 @@ export function RaceBroadcastComposer({
   const [prompt, setPrompt] = useState("");
   const [sending, setSending] = useState(false);
   const ime = useImeCompositionGuard();
-  const modKey = isMacOS() ? "⌘" : "Ctrl";
+  const sendShortcut = useComposerSendShortcut();
+  const sendShortcutLabels = useMemo(() => formatSendShortcutLabels(sendShortcut), [sendShortcut]);
 
   const activeLanes = race.lanes.filter((l) => l.status !== "eliminated");
   const isBroadcastMode = mode === "broadcast";
@@ -130,15 +135,16 @@ export function RaceBroadcastComposer({
         <div style={{ display: "flex", alignItems: "flex-end", gap: 8 }}>
           <textarea
             data-testid="race-broadcast-input"
+            data-send-shortcut={sendShortcut}
             className="ui-textarea"
             rows={2}
-            placeholder={`向全部 ${activeLanes.length} 条未淘汰赛道同步广播追问（${modKey}+Enter 发送）...`}
+            placeholder={`向全部 ${activeLanes.length} 条未淘汰赛道同步广播追问（${sendShortcutLabels.sendComboLabel} 发送）...`}
             value={prompt}
             onChange={(e) => setPrompt(e.target.value)}
             {...ime.compositionProps}
             onKeyDown={(e) => {
               if (ime.isImeEnterOrComposing(e)) return;
-              if (e.key === "Enter" && (e.metaKey || e.ctrlKey) && !e.altKey) {
+              if (shouldTriggerComposerSend(e, sendShortcut)) {
                 e.preventDefault();
                 void handleSend();
               }

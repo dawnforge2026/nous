@@ -1,27 +1,54 @@
-import {
-  ApprovalRuleOverrideSchema,
-  DEFAULT_FAILOVER_POLICY,
-  DEFAULT_PROTECTED_BRANCH_PATTERNS,
-  FailoverErrorClassSchema,
-  FallbackProviderTargetSchema,
-  isReservedMcpServerName,
-  McpServerConfigSchema,
-  resolveToolGroupsInput,
-  type ApprovalRuleOverride,
-  type EffortLevel,
-  type FailoverErrorClass,
-  type FallbackProviderTarget,
-  type McpHttpHeader,
-  type McpServerConfig,
-  type McpServerProbeResult,
+import type {
+  ApprovalRuleOverride,
+  EffortLevel,
+  FailoverErrorClass,
+  FallbackProviderTarget,
+  McpHttpHeader,
+  McpServerConfig,
+  McpServerProbeResult,
 } from "@nous/protocol";
 import {
+  parseBoundedIntOption,
   parseTokenBudgetOption,
   printOut,
   splitCsv,
   type CliContext,
 } from "../cli-helpers.js";
-import { normalizeRemotePathInput } from "../profiles.js";
+import { normalizeRemotePathInput } from "../profile-lite.js";
+
+const VALID_FALLBACK_EFFORTS = new Set<EffortLevel>(["low", "medium", "high", "xhigh", "max"]);
+
+function validateFallbackProviderTarget(raw: unknown, fallbackPriority: number): FallbackProviderTarget {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new Error("Invalid fallback provider entry: expected object with provider and model");
+  }
+  const obj = raw as Record<string, unknown>;
+  const provider = typeof obj.provider === "string" ? obj.provider.trim() : "";
+  const model = typeof obj.model === "string" ? obj.model.trim() : "";
+  if (!provider || !model) {
+    throw new Error("Invalid fallback provider entry: provider and model are required");
+  }
+  let effort: EffortLevel | undefined;
+  if (obj.effort !== undefined) {
+    const rawEffort = String(obj.effort).trim();
+    if (!VALID_FALLBACK_EFFORTS.has(rawEffort as EffortLevel)) {
+      throw new Error(
+        `Invalid effort "${rawEffort}": expected low|medium|high|xhigh|max`,
+      );
+    }
+    effort = rawEffort as EffortLevel;
+  }
+  const priority =
+    typeof obj.priority === "number" && Number.isInteger(obj.priority) && obj.priority >= 1 && obj.priority <= 100
+      ? obj.priority
+      : fallbackPriority;
+  return {
+    provider,
+    model,
+    ...(effort ? { effort } : {}),
+    priority,
+  };
+}
 
 /**
  * Parses `--fallback-providers` input accepting either a JSON array of
@@ -35,7 +62,7 @@ export function parseFallbackProvidersOption(raw: string): FallbackProviderTarge
     if (!Array.isArray(parsed)) {
       throw new Error("--fallback-providers JSON must be an array");
     }
-    return parsed.map((item) => FallbackProviderTargetSchema.parse(item));
+    return parsed.map((item, idx) => validateFallbackProviderTarget(item, idx + 1));
   }
   const items = trimmed
     .split(",")
@@ -49,12 +76,15 @@ export function parseFallbackProvidersOption(raw: string): FallbackProviderTarge
       );
     }
     const [provider, model, rawEffort] = parts;
-    return FallbackProviderTargetSchema.parse({
-      provider,
-      model,
-      ...(rawEffort ? { effort: rawEffort as EffortLevel } : {}),
-      priority: idx + 1,
-    });
+    return validateFallbackProviderTarget(
+      {
+        provider,
+        model,
+        ...(rawEffort ? { effort: rawEffort } : {}),
+        priority: idx + 1,
+      },
+      idx + 1,
+    );
   });
 }
 
@@ -177,7 +207,7 @@ export function registerBotsCommands(ctx: CliContext): void {
       "--tool-groups <csv>",
       "Comma-separated MCP tool groups or presets (all|coordinator|coder|ops-cua|readonly; core,delegation,workstream,git,browser,computer,channel,scheduling,decisions)",
     )
-    .option("--effort <effort>", "low|medium|high|xhigh", "medium")
+    .option("--effort <effort>", "low|medium|high|xhigh|max", "medium")
     .option("--policy <level>", "L0|L1 (Plan B: L0 read-only; L1 read/write with L2 approval; legacy L2 maps to L1)", "L1")
     .option("--acp-policy <policy>", "auto_l1|strict_ask|bypass (local ACP only; never overrides L0 or Hub L2)")
     .option(
@@ -198,7 +228,7 @@ export function registerBotsCommands(ctx: CliContext): void {
         opts.tokenBudget !== undefined ? parseTokenBudgetOption(String(opts.tokenBudget)) : undefined;
       const toolGroups =
         opts.toolGroups !== undefined && String(opts.toolGroups).trim() && String(opts.toolGroups).trim() !== "clear"
-          ? resolveToolGroupsInput(splitCsv(String(opts.toolGroups)) ?? [])
+          ? (await import("@nous/protocol")).resolveToolGroupsInput(splitCsv(String(opts.toolGroups)) ?? [])
           : undefined;
       const fallbackProviders =
         opts.fallbackProviders !== undefined
@@ -213,13 +243,34 @@ export function registerBotsCommands(ctx: CliContext): void {
         ? {
             enabled: Boolean(opts.failoverEnabled),
             ...(opts.failoverMaxAttempts !== undefined
-              ? { maxFailoversPerTurn: Number(opts.failoverMaxAttempts) }
+              ? {
+                  maxFailoversPerTurn: parseBoundedIntOption(
+                    opts.failoverMaxAttempts,
+                    "--failover-max-attempts",
+                    0,
+                    4,
+                  ),
+                }
               : {}),
             ...(opts.failoverCooldownMs !== undefined
-              ? { cooldownMs: Number(opts.failoverCooldownMs) }
+              ? {
+                  cooldownMs: parseBoundedIntOption(
+                    opts.failoverCooldownMs,
+                    "--failover-cooldown-ms",
+                    5_000,
+                    3_600_000,
+                  ),
+                }
               : {}),
             ...(opts.failoverThreshold !== undefined
-              ? { failureThreshold: Number(opts.failoverThreshold) }
+              ? {
+                  failureThreshold: parseBoundedIntOption(
+                    opts.failoverThreshold,
+                    "--failover-threshold",
+                    1,
+                    10,
+                  ),
+                }
               : {}),
           }
         : undefined;
@@ -264,7 +315,7 @@ export function registerBotsCommands(ctx: CliContext): void {
     .option("--node <nodeId>")
     .option("--provider <provider>")
     .option("--model <model>")
-    .option("--effort <effort>", "low|medium|high|xhigh")
+    .option("--effort <effort>", "low|medium|high|xhigh|max")
     .option("--policy <level>", "L0|L1 (Plan B: L0 read-only; L1 read/write with L2 approval; legacy L2 maps to L1)")
     .option("--acp-policy <policy>", "auto_l1|strict_ask|bypass|clear (local ACP only; never overrides L0 or Hub L2)")
     .option("--home <dir>")
@@ -317,10 +368,15 @@ export function registerBotsCommands(ctx: CliContext): void {
         patch.toolGroups =
           rawTg === "" || rawTg.toLowerCase() === "clear"
             ? null
-            : resolveToolGroupsInput(splitCsv(rawTg) ?? []);
+            : (await import("@nous/protocol")).resolveToolGroupsInput(splitCsv(rawTg) ?? []);
       }
       if (opts.maxDelegationDepth !== undefined) {
-        patch.maxDelegationDepth = Number(opts.maxDelegationDepth);
+        patch.maxDelegationDepth = parseBoundedIntOption(
+          opts.maxDelegationDepth,
+          "--max-delegation-depth",
+          0,
+          20,
+        );
       }
       if (opts.tokenBudget !== undefined) {
         patch.tokenBudgetPerRoot = parseTokenBudgetOption(String(opts.tokenBudget));
@@ -332,13 +388,28 @@ export function registerBotsCommands(ctx: CliContext): void {
       if (opts.failoverEnabled) policyPatch.enabled = true;
       if (opts.failoverDisabled) policyPatch.enabled = false;
       if (opts.failoverMaxAttempts !== undefined) {
-        policyPatch.maxFailoversPerTurn = Number(opts.failoverMaxAttempts);
+        policyPatch.maxFailoversPerTurn = parseBoundedIntOption(
+          opts.failoverMaxAttempts,
+          "--failover-max-attempts",
+          0,
+          4,
+        );
       }
       if (opts.failoverCooldownMs !== undefined) {
-        policyPatch.cooldownMs = Number(opts.failoverCooldownMs);
+        policyPatch.cooldownMs = parseBoundedIntOption(
+          opts.failoverCooldownMs,
+          "--failover-cooldown-ms",
+          5_000,
+          3_600_000,
+        );
       }
       if (opts.failoverThreshold !== undefined) {
-        policyPatch.failureThreshold = Number(opts.failoverThreshold);
+        policyPatch.failureThreshold = parseBoundedIntOption(
+          opts.failoverThreshold,
+          "--failover-threshold",
+          1,
+          10,
+        );
       }
       if (Object.keys(policyPatch).length > 0) {
         patch.failoverPolicy = policyPatch;
@@ -375,12 +446,32 @@ export function registerBotsCommands(ctx: CliContext): void {
       const policyPatch: Record<string, unknown> = {};
       if (opts.enable) policyPatch.enabled = true;
       if (opts.disable) policyPatch.enabled = false;
-      if (opts.maxAttempts !== undefined) policyPatch.maxFailoversPerTurn = Number(opts.maxAttempts);
-      if (opts.cooldownMs !== undefined) policyPatch.cooldownMs = Number(opts.cooldownMs);
+      if (opts.maxAttempts !== undefined) {
+        policyPatch.maxFailoversPerTurn = parseBoundedIntOption(
+          opts.maxAttempts,
+          "--max-attempts",
+          0,
+          4,
+        );
+      }
+      if (opts.cooldownMs !== undefined) {
+        policyPatch.cooldownMs = parseBoundedIntOption(
+          opts.cooldownMs,
+          "--cooldown-ms",
+          5_000,
+          3_600_000,
+        );
+      }
       if (opts.failureThreshold !== undefined) {
-        policyPatch.failureThreshold = Number(opts.failureThreshold);
+        policyPatch.failureThreshold = parseBoundedIntOption(
+          opts.failureThreshold,
+          "--failure-threshold",
+          1,
+          10,
+        );
       }
       if (opts.retryableClasses !== undefined) {
+        const { FailoverErrorClassSchema } = await import("@nous/protocol");
         const classes = (splitCsv(String(opts.retryableClasses)) ?? []).map(
           (c) => FailoverErrorClassSchema.parse(c) as FailoverErrorClass,
         );
@@ -391,6 +482,7 @@ export function registerBotsCommands(ctx: CliContext): void {
       }
 
       if (Object.keys(patch).length === 0) {
+        const { DEFAULT_FAILOVER_POLICY } = await import("@nous/protocol");
         const res = (await hubApi("/api/v1/bots")) as {
           bots: Array<{
             id: string;
@@ -456,6 +548,9 @@ export function registerBotsCommands(ctx: CliContext): void {
         );
         return;
       }
+      const { ApprovalRuleOverrideSchema, DEFAULT_PROTECTED_BRANCH_PATTERNS } = await import(
+        "@nous/protocol"
+      );
       const existing = (await hubApi(
         `/api/v1/bots/${encodeURIComponent(idOrName)}/approval-rules`,
       )) as {
@@ -538,6 +633,7 @@ export function registerBotsCommands(ctx: CliContext): void {
     .option("--probe", "Immediately probe the MCP server after saving", false)
     .action(async (opts) => {
       const g = program.opts<{ json: boolean }>();
+      const { isReservedMcpServerName, McpServerConfigSchema } = await import("@nous/protocol");
       const cleanName = String(opts.name).trim();
       if (isReservedMcpServerName(cleanName)) {
         throw new Error(
@@ -661,6 +757,7 @@ export function registerBotsCommands(ctx: CliContext): void {
       const bot = await resolveBotByRef(hubApi, String(opts.bot));
       let body: Record<string, unknown>;
       if (opts.type) {
+        const { isReservedMcpServerName, McpServerConfigSchema } = await import("@nous/protocol");
         const transport = String(opts.type).trim().toLowerCase();
         const serverName = String(opts.name ?? "probe-check").trim();
         if (isReservedMcpServerName(serverName)) {

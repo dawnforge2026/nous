@@ -202,7 +202,7 @@ export function NodeDoctorReportBody({
               fontSize: 13,
             }}
           >
-            <Loader2 size={16} className="spin" />
+            <Loader2 size={16} className="nous-spin" />
             <span>正在远程执行节点诊断 (Doctor)...</span>
           </div>
         )}
@@ -580,12 +580,11 @@ export function NodeDoctorModal({
   return (
     <Dialog.Root open={open} onOpenChange={onOpenChange}>
       <Dialog.Portal>
-        <Dialog.Overlay className="radix-overlay" style={{ zIndex: 70 }} />
+        <Dialog.Overlay className="radix-overlay" />
         <Dialog.Content
           className="radix-content"
           data-testid="node-doctor-modal"
           style={{
-            zIndex: 71,
             width: "min(680px, calc(100vw - 24px))",
             maxHeight: "calc(100vh - 36px)",
             padding: 20,
@@ -695,7 +694,7 @@ export function NodeDoctorModal({
                 disabled={!node || loading || isSyncingCurrentNode}
                 onClick={() => node && void runCheck(node)}
               >
-                <RefreshCw size={13} className={loading ? "spin" : undefined} />
+                <RefreshCw size={13} className={loading ? "nous-spin" : undefined} />
                 <span>{loading ? "检测中..." : "重新检测"}</span>
               </button>
               <button
@@ -705,7 +704,7 @@ export function NodeDoctorModal({
                 disabled={!node || loading || isSyncingCurrentNode}
                 onClick={() => void handleSyncDependencies()}
               >
-                {isSyncingCurrentNode ? <Loader2 size={13} className="spin" /> : <Download size={13} />}
+                {isSyncingCurrentNode ? <Loader2 size={13} className="nous-spin" /> : <Download size={13} />}
                 <span>{isSyncingCurrentNode ? "同步中..." : "同步缺失依赖 (Doctor Sync)"}</span>
               </button>
             </div>

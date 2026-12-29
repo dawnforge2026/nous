@@ -210,11 +210,17 @@ export function RaceSwimlaneCard({ race, onOpenSession, onOpenArena }: RaceSwiml
           );
 
           return (
-            <div
+            <button
               key={lane.laneId}
+              type="button"
               data-testid={`race-card-lane-${lane.laneId}`}
+              disabled={!onOpenSession}
               onClick={() => onOpenSession?.(lane.sessionId)}
               style={{
+                width: "100%",
+                textAlign: "left",
+                color: "inherit",
+                fontFamily: "inherit",
                 display: "flex",
                 alignItems: "center",
                 justifyContent: "space-between",
@@ -315,7 +321,7 @@ export function RaceSwimlaneCard({ race, onOpenSession, onOpenArena }: RaceSwiml
                 <span>{formatRaceElapsed(lane.elapsedMs)}</span>
                 {totalTokens > 0 && <span>{formatRaceCompactTokens(totalTokens)} tok</span>}
               </div>
-            </div>
+            </button>
           );
         })}
       </div>

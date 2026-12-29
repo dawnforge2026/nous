@@ -217,6 +217,20 @@ export function ArtifactGallery({
   const [refreshedUrls, setRefreshedUrls] = useState<Record<string, string>>({});
   const refreshAttemptedRef = useRef<Set<string>>(new Set());
   const [lightbox, setLightbox] = useState<LightboxState>(INITIAL_LIGHTBOX_STATE);
+  const lightboxRef = useRef<HTMLDivElement | null>(null);
+  const lightboxOpenerRef = useRef<HTMLElement | null>(null);
+  const wasLightboxOpenRef = useRef(false);
+
+  const openLightbox = useCallback(
+    (index: number) => {
+      lightboxOpenerRef.current =
+        typeof document !== "undefined" && document.activeElement instanceof HTMLElement
+          ? document.activeElement
+          : null;
+      setLightbox((prev) => lightboxReducer(prev, { type: "open", index, total: images.length }));
+    },
+    [images.length],
+  );
 
   const tryRefreshMediaUrl = useCallback(
     (artifactId: string, onStillFailed: () => void) => {
@@ -254,31 +268,92 @@ export function ArtifactGallery({
     setLightbox((prev) => lightboxReducer(prev, { type: "next", total: imageCount }));
   }, [imageCount]);
 
+  // Focus management for Lightbox: pull focus inside dialog on open and restore opener focus on close
+  useEffect(() => {
+    const isOpen = lightbox.openIndex !== null;
+    if (isOpen && !wasLightboxOpenRef.current) {
+      wasLightboxOpenRef.current = true;
+      const rafId = window.requestAnimationFrame(() => {
+        const dialog = lightboxRef.current;
+        if (!dialog) return;
+        const closeBtn = dialog.querySelector<HTMLElement>('[data-testid="artifact-lightbox-close"]');
+        if (closeBtn) {
+          closeBtn.focus();
+        } else {
+          dialog.focus();
+        }
+      });
+      return () => window.cancelAnimationFrame(rafId);
+    }
+    if (!isOpen && wasLightboxOpenRef.current) {
+      wasLightboxOpenRef.current = false;
+      const opener = lightboxOpenerRef.current;
+      lightboxOpenerRef.current = null;
+      if (opener && opener.isConnected) {
+        window.requestAnimationFrame(() => {
+          if (opener.isConnected) opener.focus();
+        });
+      }
+    }
+    return undefined;
+  }, [lightbox.openIndex]);
+
   useEffect(() => {
     if (lightbox.openIndex === null) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         e.preventDefault();
+        e.stopPropagation();
         closeLightbox();
+      } else if (e.key === "Tab" && lightboxRef.current) {
+        const focusables = Array.from(
+          lightboxRef.current.querySelectorAll<HTMLElement>(
+            'button:not([disabled]), a[href], input:not([disabled]), [tabindex]:not([tabindex="-1"])',
+          ),
+        );
+        if (focusables.length === 0) {
+          e.preventDefault();
+          lightboxRef.current.focus();
+          return;
+        }
+        const first = focusables[0]!;
+        const last = focusables[focusables.length - 1]!;
+        const active = document.activeElement;
+        if (e.shiftKey) {
+          if (active === first || !lightboxRef.current.contains(active)) {
+            e.preventDefault();
+            e.stopPropagation();
+            last.focus();
+          }
+        } else if (active === last || !lightboxRef.current.contains(active)) {
+          e.preventDefault();
+          e.stopPropagation();
+          first.focus();
+        }
       } else if (e.key === "ArrowLeft" && imageCount > 1) {
         e.preventDefault();
+        e.stopPropagation();
         showPrev();
       } else if (e.key === "ArrowRight" && imageCount > 1) {
         e.preventDefault();
+        e.stopPropagation();
         showNext();
       } else if (e.key === "+" || e.key === "=") {
         e.preventDefault();
+        e.stopPropagation();
         setLightbox((prev) => lightboxReducer(prev, { type: "zoomIn" }));
       } else if (e.key === "-") {
         e.preventDefault();
+        e.stopPropagation();
         setLightbox((prev) => lightboxReducer(prev, { type: "zoomOut" }));
       } else if (e.key === "0") {
         e.preventDefault();
+        e.stopPropagation();
         setLightbox((prev) => lightboxReducer(prev, { type: "resetZoom" }));
       }
     };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
   }, [lightbox.openIndex, imageCount, closeLightbox, showPrev, showNext]);
 
   // Keep lightbox index valid if artifacts array shrinks
@@ -294,15 +369,23 @@ export function ArtifactGallery({
   const activeImageUrl = activeImage
     ? (refreshedUrls[activeImage.artifactId] ?? resolveArtifactDownloadUrl(activeImage, hubUrl))
     : null;
+  const activeImageFailed = activeImage ? Boolean(failedIds[activeImage.artifactId]) : false;
   const activeImageLabel = activeImage?.filename || activeImage?.artifactId || "image";
+  const activeImageDownloadUrl =
+    activeImage && activeImageUrl
+      ? appendDownloadQueryParam(activeImageUrl, activeImage.filename || activeImage.artifactId)
+      : null;
   const activeSizeLabel = activeImage ? formatArtifactByteSize(activeImage.byteSize) : "";
 
   const lightboxModal =
     activeImage && typeof document !== "undefined"
       ? createPortal(
           <div
+            ref={lightboxRef}
+            tabIndex={-1}
             role="dialog"
             aria-modal="true"
+            data-state="open"
             aria-label={`图片预览：${activeImageLabel}`}
             data-testid="artifact-lightbox"
             data-allow-pinch-zoom="true"
@@ -320,6 +403,7 @@ export function ArtifactGallery({
               display: "flex",
               flexDirection: "column",
               color: "#f8fafc",
+              outline: "none",
             }}
           >
             {/* Top Toolbar */}
@@ -407,9 +491,9 @@ export function ArtifactGallery({
                 >
                   <ZoomIn size={15} />
                 </button>
-                {activeImageUrl && (
+                {activeImageDownloadUrl && (
                   <a
-                    href={activeImageUrl}
+                    href={activeImageDownloadUrl}
                     download={activeImageLabel}
                     target="_blank"
                     rel="noopener noreferrer"
@@ -445,8 +529,6 @@ export function ArtifactGallery({
                 minHeight: 0,
                 position: "relative",
                 display: "flex",
-                alignItems: "center",
-                justifyContent: "center",
                 overflow: "auto",
                 padding: "12px 56px 24px",
               }}
@@ -463,6 +545,7 @@ export function ArtifactGallery({
                   title="上一张 (←)"
                   style={{
                     ...lightboxNavBtnStyle,
+                    position: "fixed",
                     left: 16,
                   }}
                 >
@@ -470,29 +553,38 @@ export function ArtifactGallery({
                 </button>
               )}
 
-              {activeImageUrl ? (
+              {activeImageUrl && !activeImageFailed ? (
                 <img
                   src={activeImageUrl}
                   alt={activeImageLabel}
+                  onError={() => {
+                    tryRefreshMediaUrl(activeImage.artifactId, () =>
+                      setFailedIds((prev) => ({ ...prev, [activeImage.artifactId]: true })),
+                    );
+                  }}
                   onClick={(e) => {
                     e.stopPropagation();
                     setLightbox((prev) => lightboxReducer(prev, { type: "toggleZoom" }));
                   }}
                   style={{
+                    margin: "auto",
+                    flexShrink: 0,
+                    display: "block",
+                    width: lightbox.zoom > 1 ? `${Math.round(lightbox.zoom * 100)}%` : "auto",
                     maxWidth: lightbox.zoom > 1 ? "none" : "100%",
                     maxHeight: lightbox.zoom > 1 ? "none" : "calc(100vh - 110px)",
+                    height: "auto",
                     objectFit: "contain",
                     borderRadius: 8,
                     boxShadow: "0 18px 48px rgba(0, 0, 0, 0.55)",
-                    transform: `scale(${lightbox.zoom})`,
-                    transformOrigin: "center center",
-                    transition: "transform 160ms ease",
                     cursor: lightbox.zoom > 1 ? "zoom-out" : "zoom-in",
                   }}
                 />
               ) : (
                 <div
+                  data-testid="artifact-lightbox-error"
                   style={{
+                    margin: "auto",
                     display: "flex",
                     flexDirection: "column",
                     alignItems: "center",
@@ -518,6 +610,7 @@ export function ArtifactGallery({
                   title="下一张 (→)"
                   style={{
                     ...lightboxNavBtnStyle,
+                    position: "fixed",
                     right: 16,
                   }}
                 >
@@ -617,11 +710,7 @@ export function ArtifactGallery({
                 type="button"
                 className="nous-gallery-thumb"
                 data-testid="artifact-image-thumb"
-                onClick={() =>
-                  setLightbox((prev) =>
-                    lightboxReducer(prev, { type: "open", index: idx, total: imageCount }),
-                  )
-                }
+                onClick={() => openLightbox(idx)}
                 title={`点击放大预览：${label}`}
                 style={{
                   position: "relative",
@@ -899,7 +988,10 @@ export function ArtifactGallery({
           }}
         >
           {files.map((art) => {
-            const url = resolveArtifactDownloadUrl(art, hubUrl);
+            const rawUrl = resolveArtifactDownloadUrl(art, hubUrl);
+            const url = rawUrl
+              ? appendDownloadQueryParam(rawUrl, art.filename || art.artifactId)
+              : null;
             const label = art.filename || art.mime || art.artifactId;
             const sizeText = formatArtifactByteSize(art.byteSize);
             if (url) {

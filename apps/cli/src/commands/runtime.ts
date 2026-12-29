@@ -1,6 +1,5 @@
-import type { CliContext } from "../cli-helpers.js";
-import { defaultProfilesBaseDir } from "../profiles.js";
-import { startAllInOneRuntime, startHubRuntime, startNodeRuntime } from "../runtime.js";
+import { parseBoundedIntOption, type CliContext } from "../cli-helpers.js";
+import { defaultProfilesBaseDir } from "../profile-lite.js";
 
 export function registerRuntimeCommands(ctx: CliContext): void {
   const { program } = ctx;
@@ -20,12 +19,16 @@ export function registerRuntimeCommands(ctx: CliContext): void {
     .option("--db <path>", "SQLite WAL database path")
     .option("--web-dist <dir>", "Optional built Web PWA dist directory to serve statically")
     .action(async (opts) => {
-      const g = program.opts<{ token?: string }>();
+      const g = program.opts<{ token?: string; profile?: string }>();
+      const resolvedProfile = opts.profile ?? g.profile;
+      const port =
+        opts.port !== undefined ? parseBoundedIntOption(opts.port, "--port", 0, 65535) : undefined;
+      const { startHubRuntime } = await import("../runtime.js");
       const started = await startHubRuntime({
-        profile: opts.profile,
+        profile: resolvedProfile,
         profilesRoot: opts.profilesRoot,
         host: opts.host,
-        port: opts.port ? Number(opts.port) : undefined,
+        port,
         publicBaseUrl: opts.publicBaseUrl,
         allowInsecureDesktopCuaTransport: opts.allowInsecureDesktopCuaTransport ? true : undefined,
         dbPath: opts.db,
@@ -56,8 +59,11 @@ export function registerRuntimeCommands(ctx: CliContext): void {
     .option("--node-id <id>", "Execution node ID")
     .option("--enroll-token <token>", "Enrollment token for first-time pairing to a non-loopback Hub")
     .action(async (opts) => {
+      const g = program.opts<{ profile?: string }>();
+      const resolvedProfile = opts.profile ?? g.profile;
+      const { startNodeRuntime } = await import("../runtime.js");
       const started = await startNodeRuntime({
-        profile: opts.profile,
+        profile: resolvedProfile,
         profilesRoot: opts.profilesRoot,
         hubWsUrl: opts.hubWs,
         nodeId: opts.nodeId,
@@ -93,12 +99,16 @@ export function registerRuntimeCommands(ctx: CliContext): void {
     .option("--db <path>", "SQLite WAL database path")
     .option("--web-dist <dir>", "Optional built Web PWA dist directory to serve statically")
     .action(async (opts) => {
-      const g = program.opts<{ token?: string }>();
+      const g = program.opts<{ token?: string; profile?: string }>();
+      const resolvedProfile = opts.profile ?? g.profile;
+      const port =
+        opts.port !== undefined ? parseBoundedIntOption(opts.port, "--port", 0, 65535) : undefined;
+      const { startAllInOneRuntime } = await import("../runtime.js");
       const started = await startAllInOneRuntime({
-        profile: opts.profile,
+        profile: resolvedProfile,
         profilesRoot: opts.profilesRoot,
         host: opts.host,
-        port: opts.port ? Number(opts.port) : undefined,
+        port,
         publicBaseUrl: opts.publicBaseUrl,
         allowInsecureDesktopCuaTransport: opts.allowInsecureDesktopCuaTransport ? true : undefined,
         nodeId: opts.nodeId,

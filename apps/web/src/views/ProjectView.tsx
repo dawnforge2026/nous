@@ -130,6 +130,7 @@ export function ProjectView({
   const [liveWorktrees, setLiveWorktrees] = useState<LiveWorktreeEntry[]>([]);
   const [worktreeStatuses, setWorktreeStatuses] = useState<Record<string, WorktreeStatus>>({});
   const [loadingWt, setLoadingWt] = useState(true);
+  const [worktreesError, setWorktreesError] = useState<string | null>(null);
   const [attachingWtPath, setAttachingWtPath] = useState<string | null>(null);
   const [removingWtPath, setRemovingWtPath] = useState<string | null>(null);
 
@@ -258,10 +259,12 @@ export function ProjectView({
     if (!node || node.status !== "online") {
       setLiveWorktrees([]);
       setWorktreeStatuses({});
+      setWorktreesError(null);
       setLoadingWt(false);
       return;
     }
     setLoadingWt(true);
+    setWorktreesError(null);
     try {
       const res = await hubFetch<{ worktrees: LiveWorktreeEntry[] }>(
         hubUrl,
@@ -298,9 +301,10 @@ export function ProjectView({
           return next;
         });
       }
-    } catch {
+    } catch (err) {
       if (seq !== wtReqSeqRef.current) return;
       setLiveWorktrees([]);
+      setWorktreesError(err instanceof Error ? err.message : "加载节点 Git Worktree 列表失败");
       setLoadingWt(false);
     }
   }, [hubUrl, project.nodeId, project.repoPath, node?.status]);
@@ -700,6 +704,32 @@ export function ProjectView({
                 <div className="nous-skeleton" style={{ height: 48, borderRadius: "var(--radius-md)" }} />
                 <div className="nous-skeleton" style={{ height: 48, borderRadius: "var(--radius-md)" }} />
               </div>
+            ) : worktreesError ? (
+              <div
+                role="alert"
+                data-testid="project-worktrees-error"
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 10,
+                  padding: "10px 12px",
+                  borderRadius: "var(--radius-sm)",
+                  background: "var(--status-danger-bg)",
+                  color: "var(--status-danger)",
+                  fontSize: 12,
+                }}
+              >
+                <span>加载节点 Worktree 失败：{worktreesError}</span>
+                <button
+                  type="button"
+                  data-testid="project-worktrees-retry-btn"
+                  className="ui-btn ui-btn-xs"
+                  onClick={() => void refreshWorktrees()}
+                >
+                  重试
+                </button>
+              </div>
             ) : liveWorktrees.length === 0 ? (
               <div style={{ fontSize: 12.5, color: "var(--text-muted)" }}>
                 {node?.status === "online" ? "暂无检测到 Worktree" : "目标节点当前离线，无法实时枚举 Worktree"}
@@ -910,6 +940,7 @@ export function ProjectView({
                     onClick={() => void loadWorktreeLiveDiff(selectedDiffPath, liveDiffMode)}
                     disabled={liveDiffLoading || node?.status !== "online"}
                     title="刷新实时 Diff"
+                    aria-label="刷新实时 Diff"
                   >
                     <RefreshCw size={12} className={liveDiffLoading ? "animate-spin" : ""} />
                   </button>
@@ -927,6 +958,7 @@ export function ProjectView({
                       })
                     }
                     title="在右侧抽屉打开 Diff"
+                    aria-label="在右侧抽屉打开 Diff"
                   >
                     <ExternalLink size={12} />
                   </button>

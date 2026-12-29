@@ -637,8 +637,54 @@ export function NodesView({
             );
           })()}
 
-          {/* Equal-height balanced responsive Node Cards Grid */}
-          <div className="v2-nodes-grid" data-testid="nodes-grid">
+          {/* Equal-height balanced responsive Node Cards Grid or Empty State */}
+          {nodes.length === 0 ? (
+            <div
+              className="nous-card"
+              data-testid="nodes-empty-state"
+              style={{
+                padding: "36px 24px",
+                display: "flex",
+                flexDirection: "column",
+                alignItems: "center",
+                textAlign: "center",
+                gap: 10,
+              }}
+            >
+              <div
+                style={{
+                  width: 44,
+                  height: 44,
+                  borderRadius: "var(--radius-md)",
+                  background: "var(--accent-soft)",
+                  color: "var(--accent-primary)",
+                  display: "inline-flex",
+                  alignItems: "center",
+                  justifyContent: "center",
+                }}
+              >
+                <Server size={20} />
+              </div>
+              <div style={{ fontSize: 14.5, fontWeight: 650, color: "var(--text-primary)" }}>
+                尚未接入任何执行节点
+              </div>
+              <div style={{ fontSize: 12.5, color: "var(--text-muted)", maxWidth: 460, lineHeight: 1.6 }}>
+                在任意 macOS、Linux 或 Windows 主机上运行一次性配对命令，即可将该机器注册为 Nous 执行节点，用于代码执行、Worktree 隔离与浏览器接管。
+              </div>
+              <button
+                type="button"
+                className="ui-btn ui-btn-primary ui-btn-sm"
+                data-testid="nodes-empty-enroll-btn"
+                disabled={minting}
+                onClick={() => void handleMintEnrollToken()}
+                style={{ marginTop: 4 }}
+              >
+                <KeyRound size={14} />
+                <span>{minting ? "生成中..." : "生成新节点配对 Token"}</span>
+              </button>
+            </div>
+          ) : (
+            <div className="v2-nodes-grid" data-testid="nodes-grid">
             {nodes.map((node) => {
               const nodeProjects = projects.filter((p) => p.nodeId === node.id);
               const activeNodeSessions = selectActiveNodeSessions(sessions, node.id);
@@ -1002,7 +1048,8 @@ export function NodesView({
                 </div>
               );
             })}
-          </div>
+            </div>
+          )}
         </div>
       </div>
 

@@ -762,7 +762,7 @@ export function CustomQuotaProvidersSection({
             padding: 12,
             borderRadius: "var(--radius-sm)",
             background: "var(--bg-subtle)",
-            border: "1px solid var(--border-subtle)",
+            border: "1px solid var(--border-hairline)",
             display: "flex",
             flexDirection: "column",
             gap: 10,
@@ -775,6 +775,7 @@ export function CustomQuotaProvidersSection({
             <button
               type="button"
               className="ui-btn ui-btn-ghost ui-btn-xs"
+              aria-label="关闭自定义配额源表单"
               onClick={() => setFormOpen(false)}
             >
               <X size={12} />
@@ -808,7 +809,7 @@ export function CustomQuotaProvidersSection({
             <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 11.5 }}>
               <span>适配器类型</span>
               <select
-                className="ui-input"
+                className="ui-select"
                 data-testid="custom-quota-select-kind"
                 value={draft.kind}
                 onChange={(e) =>
@@ -825,7 +826,7 @@ export function CustomQuotaProvidersSection({
             <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 11.5 }}>
               <span>执行作用域</span>
               <select
-                className="ui-input"
+                className="ui-select"
                 data-testid="custom-quota-select-scope"
                 value={draft.scope}
                 onChange={(e) =>
@@ -843,7 +844,7 @@ export function CustomQuotaProvidersSection({
               <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 11.5 }}>
                 <span>目标节点</span>
                 <select
-                  className="ui-input"
+                  className="ui-select"
                   data-testid="custom-quota-select-node"
                   value={draft.nodeId}
                   onChange={(e) => setDraft((d) => ({ ...d, nodeId: e.target.value }))}
@@ -877,7 +878,7 @@ export function CustomQuotaProvidersSection({
                 <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 11.5 }}>
                   <span>Method</span>
                   <select
-                    className="ui-input mono"
+                    className="ui-select mono"
                     value={draft.method}
                     onChange={(e) =>
                       setDraft((d) => ({
@@ -907,7 +908,7 @@ export function CustomQuotaProvidersSection({
                 <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 11.5 }}>
                   <span>认证方式</span>
                   <select
-                    className="ui-input"
+                    className="ui-select"
                     data-testid="custom-quota-select-auth-type"
                     value={draft.authType}
                     onChange={(e) =>
@@ -958,7 +959,7 @@ export function CustomQuotaProvidersSection({
                 <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 11.5 }}>
                   <span>响应解析格式</span>
                   <select
-                    className="ui-input"
+                    className="ui-select"
                     data-testid="custom-quota-select-format"
                     value={draft.responseFormat}
                     onChange={(e) =>

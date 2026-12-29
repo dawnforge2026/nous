@@ -623,25 +623,15 @@ export function KnowledgeHistoryAndDoctorPanel({
       {tab === "history" ? (
         <div
           data-testid="knowledge-history-view"
-          style={{
-            flex: 1,
-            minHeight: 0,
-            display: "flex",
-            overflow: "hidden",
-          }}
+          className="nous-split-pane"
         >
           {/* Left Commit Timeline */}
           <div
             data-testid="knowledge-history-list"
+            className="nous-split-pane-sidebar nous-split-pane-sidebar--wide"
             style={{
-              width: 310,
-              maxWidth: "42%",
-              flexShrink: 0,
-              borderRight: "1px solid var(--border-hairline)",
               overflowY: "auto",
               padding: 10,
-              display: "flex",
-              flexDirection: "column",
               gap: 6,
               background: "var(--bg-canvas)",
             }}
@@ -829,13 +819,8 @@ export function KnowledgeHistoryAndDoctorPanel({
           {/* Right Commit Diff Viewer */}
           <div
             data-testid="knowledge-commit-diff-pane"
+            className="nous-split-pane-main"
             style={{
-              flex: 1,
-              minWidth: 0,
-              minHeight: 0,
-              display: "flex",
-              flexDirection: "column",
-              overflow: "hidden",
               background: "var(--bg-surface)",
             }}
           >
