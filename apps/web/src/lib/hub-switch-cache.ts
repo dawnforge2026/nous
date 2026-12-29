@@ -20,7 +20,8 @@ export type SwitchableRoute =
   | { kind: "nodes" }
   | { kind: "browser" }
   | { kind: "observatory" }
-  | { kind: "settings" };
+  | { kind: "settings" }
+  | { kind: "spotlight" };
 
 export interface HubSnapshotCacheEntry<TRoute extends SwitchableRoute = SwitchableRoute> {
   hubUrl: string;

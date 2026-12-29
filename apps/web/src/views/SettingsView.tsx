@@ -28,6 +28,7 @@ import {
   Shield,
   SlidersHorizontal,
   Smartphone,
+  Sparkles,
   Sun,
   Trash2,
   Wifi,
@@ -76,12 +77,16 @@ import {
 import {
   getAutostartEnabled,
   getConfiguredUpdaterEndpoint,
+  getDesktopGlobalShortcut,
   getWebBundleStatus,
   resetWebBundleToBuiltin,
   setAutostartEnabled,
   setConfiguredUpdaterEndpoint,
+  setDesktopGlobalShortcut,
   setWebBundleFollowHub,
   syncHubWebBundle,
+  toggleDesktopSpotlightHud,
+  type GlobalShortcutStatus,
   type LocalProfileSummary,
   type WebBundleStatus,
 } from "../lib/tauri-bridge.js";
@@ -149,6 +154,71 @@ export function detectNewlyPairedDevice(
     }
   }
   return null;
+}
+
+const SPOTLIGHT_SHORTCUT_PRESETS: readonly string[] = [
+  "CmdOrCtrl+Shift+Space",
+  "Alt+Space",
+];
+
+/**
+ * Formats a DOM keyboard event into a canonical Tauri global shortcut accelerator string
+ * (e.g. `"CmdOrCtrl+Shift+Space"`, `"Alt+K"`), returning `null` if no modifier or valid key is pressed.
+ */
+export function formatKeyboardEventToShortcutSpec(e: {
+  key: string;
+  code?: string;
+  metaKey?: boolean;
+  ctrlKey?: boolean;
+  altKey?: boolean;
+  shiftKey?: boolean;
+}): string | null {
+  const mods: string[] = [];
+  if (e.metaKey || e.ctrlKey) mods.push("CmdOrCtrl");
+  if (e.altKey) mods.push("Alt");
+  if (e.shiftKey) mods.push("Shift");
+  if (mods.length === 0) return null;
+
+  const rawKey = e.key;
+  if (
+    rawKey === "Control" ||
+    rawKey === "Meta" ||
+    rawKey === "Alt" ||
+    rawKey === "Shift" ||
+    rawKey === "Dead" ||
+    rawKey === "Process"
+  ) {
+    return null;
+  }
+
+  let mainKey: string | null = null;
+  if (e.code === "Space" || rawKey === " ") {
+    mainKey = "Space";
+  } else if (e.code && /^Key([A-Z])$/.test(e.code)) {
+    mainKey = e.code.slice(3);
+  } else if (e.code && /^Digit([0-9])$/.test(e.code)) {
+    mainKey = e.code.slice(5);
+  } else if (/^[a-zA-Z]$/.test(rawKey)) {
+    mainKey = rawKey.toUpperCase();
+  } else if (/^[0-9]$/.test(rawKey)) {
+    mainKey = rawKey;
+  } else if (/^F([1-9]|1[0-9]|2[0-4])$/i.test(rawKey)) {
+    mainKey = rawKey.toUpperCase();
+  }
+
+  if (!mainKey) return null;
+  return `${mods.join("+")}+${mainKey}`;
+}
+
+export function formatGlobalShortcutLabel(spec: string | null, mac = isMacOS()): string {
+  if (!spec) return "已禁用";
+  if (!mac) return spec.replace(/CmdOrCtrl/g, "Ctrl");
+  return spec
+    .replace(/CmdOrCtrl/g, "⌘")
+    .replace(/Shift/g, "⇧")
+    .replace(/Alt/g, "⌥")
+    .replace(/Ctrl/g, "⌃")
+    .replace(/\+/g, "");
 }
 
 export interface SettingsViewProps {
@@ -267,6 +337,15 @@ export function SettingsView({
   const [autostart, setAutostart] = useState<boolean | null>(null);
   const [autostartBusy, setAutostartBusy] = useState(false);
 
+  // Desktop Global Spotlight HUD Shortcut state
+  const [globalShortcutStatus, setGlobalShortcutStatus] = useState<GlobalShortcutStatus>({
+    shortcut: null,
+    active: false,
+    error: null,
+  });
+  const [globalShortcutBusy, setGlobalShortcutBusy] = useState(false);
+  const [recordingGlobalShortcut, setRecordingGlobalShortcut] = useState(false);
+
   // Desktop Web-Bundle hot-reload state (only shown inside Tauri desktop shell)
   const [bundleStatus, setBundleStatus] = useState<WebBundleStatus | null>(
     () => webBundleStatusProp ?? null,
@@ -352,6 +431,13 @@ export function SettingsView({
       .catch(() => {
         if (!cancelled) setAutostart(false);
       });
+    void getDesktopGlobalShortcut()
+      .then((status) => {
+        if (!cancelled && status) {
+          setGlobalShortcutStatus(status);
+        }
+      })
+      .catch(() => undefined);
     void getWebBundleStatus()
       .then((status) => {
         if (!cancelled && status) {
@@ -760,6 +846,66 @@ export function SettingsView({
     }
   }
 
+  async function handleApplyGlobalShortcut(nextShortcut: string | null) {
+    setRecordingGlobalShortcut(false);
+    if (!isDesktop) {
+      setGlobalShortcutStatus({
+        shortcut: nextShortcut,
+        active: false,
+        error: null,
+      });
+      toast.info("全局系统级快捷键仅在 Nous 桌面端生效，可点击下方按钮预览 Spotlight HUD");
+      return;
+    }
+    setGlobalShortcutBusy(true);
+    try {
+      const res = await setDesktopGlobalShortcut(nextShortcut);
+      if (res) {
+        setGlobalShortcutStatus(res);
+        if (res.error) {
+          toast.error(res.error);
+        } else if (res.shortcut) {
+          toast.success(`已启用全局快捷键 ${formatGlobalShortcutLabel(res.shortcut)}`);
+        } else {
+          toast.success("已禁用全局 Spotlight 快捷键");
+        }
+      }
+    } finally {
+      setGlobalShortcutBusy(false);
+    }
+  }
+
+  useEffect(() => {
+    if (!recordingGlobalShortcut) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (e.key === "Escape" && !e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey) {
+        setRecordingGlobalShortcut(false);
+        return;
+      }
+      const spec = formatKeyboardEventToShortcutSpec(e);
+      if (spec) {
+        void handleApplyGlobalShortcut(spec);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [recordingGlobalShortcut, isDesktop]);
+
+  async function handlePreviewSpotlightHud() {
+    if (isDesktop) {
+      const opened = await toggleDesktopSpotlightHud();
+      if (!opened) {
+        toast.info("已切换 Spotlight 悬浮派单窗口");
+      }
+      return;
+    }
+    if (typeof window !== "undefined") {
+      window.location.hash = "#/spotlight";
+    }
+  }
+
   async function handleToggleWebBundleFollow() {
     if (bundleFollowBusy) return;
     setBundleFollowBusy(true);
@@ -1074,6 +1220,127 @@ export function SettingsView({
                         <span aria-hidden="true" className="v2-settings-toggle-knob" />
                       </button>
                     </div>
+                  </div>
+                )}
+              </section>
+
+              {/* Global Spotlight Quick-Dispatch HUD Card */}
+              <section className="v2-settings-card" data-testid="settings-spotlight-card">
+                <div className="v2-settings-row">
+                  <div style={{ flex: "1 1 260px" }}>
+                    <div
+                      className="v2-settings-row-title"
+                      style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}
+                    >
+                      <Sparkles size={14} color="var(--accent-primary)" />
+                      <span>全局快捷派单 (Spotlight HUD)</span>
+                      <span
+                        data-testid="settings-spotlight-status-badge"
+                        className={`ui-badge ${
+                          globalShortcutStatus.error
+                            ? "ui-badge-danger"
+                            : globalShortcutStatus.active
+                              ? "ui-badge-ok"
+                              : ""
+                        }`}
+                        style={{ fontSize: 11 }}
+                      >
+                        {globalShortcutStatus.error
+                          ? "快捷键冲突"
+                          : globalShortcutStatus.active && globalShortcutStatus.shortcut
+                            ? `已激活 · ${formatGlobalShortcutLabel(globalShortcutStatus.shortcut)}`
+                            : globalShortcutStatus.shortcut
+                              ? formatGlobalShortcutLabel(globalShortcutStatus.shortcut)
+                              : "未启用"}
+                      </span>
+                    </div>
+                    <div className="v2-settings-row-desc">
+                      在任意桌面应用中一键唤出悬浮输入栏，支持 @bot 极速派单、/template 模板与 Soft L2 一键放行（高危 Hard L2 仍需主窗口审查）。
+                    </div>
+                  </div>
+                  <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                    <button
+                      type="button"
+                      data-testid="settings-spotlight-preview-btn"
+                      className="ui-btn ui-btn-ghost ui-btn-sm"
+                      onClick={() => void handlePreviewSpotlightHud()}
+                    >
+                      <Sparkles size={13} />
+                      <span>{isDesktop ? "唤出测试" : "预览 Spotlight HUD"}</span>
+                    </button>
+                  </div>
+                </div>
+
+                <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                  <div className="nous-segmented" role="radiogroup" aria-label="全局 Spotlight 快捷键">
+                    {SPOTLIGHT_SHORTCUT_PRESETS.map((preset) => {
+                      const selected = globalShortcutStatus.shortcut === preset;
+                      return (
+                        <button
+                          key={preset}
+                          type="button"
+                          role="radio"
+                          aria-checked={selected}
+                          data-active={selected}
+                          data-testid={`settings-spotlight-preset-${preset}`}
+                          className="nous-segmented-item"
+                          disabled={globalShortcutBusy}
+                          onClick={() => void handleApplyGlobalShortcut(preset)}
+                        >
+                          {formatGlobalShortcutLabel(preset)}
+                        </button>
+                      );
+                    })}
+                    <button
+                      type="button"
+                      role="radio"
+                      aria-checked={!globalShortcutStatus.shortcut}
+                      data-active={!globalShortcutStatus.shortcut}
+                      data-testid="settings-spotlight-disable-btn"
+                      className="nous-segmented-item"
+                      disabled={globalShortcutBusy}
+                      onClick={() => void handleApplyGlobalShortcut(null)}
+                    >
+                      禁用
+                    </button>
+                  </div>
+
+                  <button
+                    type="button"
+                    data-testid="settings-spotlight-record-btn"
+                    className={`ui-btn ui-btn-sm ${recordingGlobalShortcut ? "ui-btn-primary" : "ui-btn-ghost"}`}
+                    disabled={globalShortcutBusy}
+                    onClick={() => setRecordingGlobalShortcut((v) => !v)}
+                  >
+                    <Keyboard size={13} />
+                    <span>{recordingGlobalShortcut ? "请按下组合键… (Esc 取消)" : "录制自定义快捷键"}</span>
+                  </button>
+                </div>
+
+                {globalShortcutStatus.error && (
+                  <div
+                    data-testid="settings-spotlight-conflict"
+                    role="alert"
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      gap: 8,
+                      padding: "8px 12px",
+                      borderRadius: "var(--radius-sm)",
+                      border: "1px solid var(--status-danger)",
+                      background: "var(--status-danger-bg)",
+                      color: "var(--status-danger)",
+                      fontSize: 12.5,
+                    }}
+                  >
+                    <AlertTriangle size={14} style={{ flexShrink: 0 }} />
+                    <span>{globalShortcutStatus.error}</span>
+                  </div>
+                )}
+
+                {!isDesktop && (
+                  <div style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
+                    当前为浏览器模式；系统级全局热键仅在 Nous 桌面客户端生效，你仍可点击「预览 Spotlight HUD」直接体验界面。
                   </div>
                 )}
               </section>

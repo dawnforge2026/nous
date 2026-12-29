@@ -14,7 +14,7 @@ const SAFE_DESKTOP_ROUTE_ID_RE = /^[A-Za-z0-9_-][A-Za-z0-9._-]{0,127}$/;
 
 export type DesktopNavigateRouteAction =
   | { type: "open_inbox" }
-  | { type: "navigate"; route: Extract<MainRoute, { kind: "session" | "workstream" }> };
+  | { type: "navigate"; route: Extract<MainRoute, { kind: "session" | "workstream" | "browser" | "settings" }> };
 
 /**
  * Strictly validates and maps a Tauri `"nous:navigate-route"` hash route string into
@@ -40,6 +40,9 @@ export function resolveDesktopNavigateRouteAction(
     if (!SAFE_DESKTOP_ROUTE_ID_RE.test(parsed.workstreamId) || parsed.workstreamId.includes("..")) {
       return null;
     }
+    return { type: "navigate", route: parsed };
+  }
+  if (parsed.kind === "browser" || parsed.kind === "settings") {
     return { type: "navigate", route: parsed };
   }
   return null;

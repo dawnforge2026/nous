@@ -483,4 +483,34 @@ describe("@nous/desktop-tauri Tauri v2 configuration & packaging invariants", ()
     expect(libRs).toContain("pub struct UpdateProgressThrottle");
     expect(libRs).toContain("pub struct FullscreenResizeProbeState");
   });
+
+  it("registers global shortcut plugin, nous-spotlight capability/denylist, quick-dispatch tray item, and click-to-jump notifications", () => {
+    const cargoToml = readFileSync(join(TAURI_DIR, "Cargo.toml"), "utf-8");
+    expect(cargoToml).toContain('tauri-plugin-global-shortcut = "2"');
+
+    const caps = JSON.parse(readFileSync(join(TAURI_DIR, "capabilities", "default.json"), "utf-8")) as {
+      windows: string[];
+    };
+    expect(caps.windows).toContain("main");
+    expect(caps.windows).toContain("nous-popout-*");
+    expect(caps.windows).toContain("nous-spotlight");
+    expect(caps.windows.some((w) => w.startsWith("web-preview"))).toBe(false);
+
+    const libRs = readFileSync(join(TAURI_DIR, "src", "lib.rs"), "utf-8");
+    for (const sym of [
+      "tauri_plugin_global_shortcut::Builder::new().build()",
+      "with_denylist(&[SPOTLIGHT_WINDOW_LABEL])",
+      "快速派单 (Quick Dispatch)",
+      "validate_global_shortcut_spec",
+      "get_global_shortcut",
+      "set_global_shortcut",
+      "toggle_spotlight_hud",
+      "hide_spotlight_hud",
+      "focus_main_with_route",
+      "open_last_notification_route",
+      "validate_notification_hash_route",
+    ]) {
+      expect(libRs).toContain(sym);
+    }
+  });
 });

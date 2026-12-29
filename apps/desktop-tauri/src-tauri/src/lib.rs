@@ -5,12 +5,14 @@ use std::fs;
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use base64::Engine as _;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tauri::{
     image::Image,
@@ -24,6 +26,8 @@ use tauri::{
 };
 use tauri_plugin_autostart::{MacosLauncher, ManagerExt as AutostartManagerExt};
 use tauri_plugin_clipboard_manager::ClipboardExt;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 use tauri_plugin_notification::NotificationExt;
 use tauri_plugin_opener::OpenerExt;
 use tauri_plugin_updater::UpdaterExt;
@@ -52,6 +56,13 @@ pub const POPOUT_DEFAULT_HEIGHT: f64 = 780.0;
 pub const POPOUT_MIN_WIDTH: f64 = 760.0;
 pub const POPOUT_MIN_HEIGHT: f64 = 520.0;
 pub const MAX_POPOUT_HASH_ROUTE_LEN: usize = 2048;
+pub const SPOTLIGHT_WINDOW_LABEL: &str = "nous-spotlight";
+pub const SPOTLIGHT_WINDOW_WIDTH: f64 = 640.0;
+pub const SPOTLIGHT_WINDOW_HEIGHT: f64 = 420.0;
+pub const SPOTLIGHT_OPENED_EVENT: &str = "nous:spotlight-opened";
+pub const GLOBAL_SHORTCUT_CONFIG_FILE: &str = "global_shortcut.json";
+pub const DEFAULT_GLOBAL_SHORTCUT_SPEC: &str = "CmdOrCtrl+Shift+Space";
+pub const MAX_GLOBAL_SHORTCUT_SPEC_LEN: usize = 64;
 const WORK_AREA_MARGIN: f64 = 32.0;
 const MAX_REASONABLE_CHROME_W: f64 = 120.0;
 const MAX_REASONABLE_CHROME_H: f64 = 160.0;
@@ -154,10 +165,11 @@ pub fn build_macos_sidebar_effects() -> tauri::utils::config::WindowEffectsConfi
         .build()
 }
 
-/// Returns true only for trusted Nous cockpit webviews (`"main"` and `"nous-popout-*"`),
-/// explicitly excluding untrusted embedded webviews such as `"web-preview"` and `"web-preview-*"`.
+/// Returns true only for trusted Nous cockpit webviews (`"main"`, `"nous-spotlight"`, and
+/// `"nous-popout-*"`), explicitly excluding untrusted embedded webviews such as `"web-preview"`
+/// and `"web-preview-*"`.
 pub fn is_trusted_cockpit_webview_label(label: &str) -> bool {
-    if label == "main" {
+    if label == "main" || label == SPOTLIGHT_WINDOW_LABEL {
         return true;
     }
     label.strip_prefix(POPOUT_WINDOW_LABEL_PREFIX).is_some_and(|suffix| {
@@ -172,6 +184,227 @@ pub fn is_trusted_cockpit_webview_label(label: &str) -> bool {
 /// (system tray status/tooltip, dock/taskbar badge count, and OS notifications).
 pub fn is_primary_window_label(label: &str) -> bool {
     label == "main"
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct GlobalShortcutConfig {
+    pub shortcut: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct GlobalShortcutStatus {
+    pub shortcut: Option<String>,
+    pub active: bool,
+    pub error: Option<String>,
+}
+
+/// Strictly validates and canonicalizes a global hotkey accelerator string (e.g.
+/// `"CmdOrCtrl+Shift+Space"`, `"Alt+Space"`). Requires at least one modifier plus one main key,
+/// rejects duplicate modifiers, whitespace, control characters, or unsupported keys.
+pub fn validate_global_shortcut_spec(raw: &str) -> Result<String, String> {
+    if raw.chars().any(|c| c.is_control()) {
+        return Err("Global shortcut cannot contain control characters".to_string());
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Global shortcut cannot be empty".to_string());
+    }
+    if trimmed.len() > MAX_GLOBAL_SHORTCUT_SPEC_LEN {
+        return Err(format!(
+            "Global shortcut exceeds maximum length of {} bytes",
+            MAX_GLOBAL_SHORTCUT_SPEC_LEN
+        ));
+    }
+    if trimmed
+        .chars()
+        .any(|c| c.is_control() || c.is_whitespace() || !c.is_ascii())
+    {
+        return Err("Global shortcut must use ASCII accelerator syntax without whitespace".to_string());
+    }
+
+    let parts: Vec<&str> = trimmed.split('+').collect();
+    if parts.len() < 2 || parts.len() > 5 {
+        return Err("Global shortcut must include at least one modifier and one key (e.g. CmdOrCtrl+Shift+Space)".to_string());
+    }
+    if parts.iter().any(|p| p.is_empty()) {
+        return Err("Global shortcut contains empty modifier or key segment".to_string());
+    }
+
+    let mut modifiers: Vec<&'static str> = Vec::new();
+    for &part in &parts[..parts.len() - 1] {
+        let canonical = match part.to_ascii_lowercase().as_str() {
+            "cmdorctrl" | "commandorcontrol" => "CmdOrCtrl",
+            "cmd" | "command" => "Cmd",
+            "ctrl" | "control" => "Ctrl",
+            "alt" | "option" => "Alt",
+            "shift" => "Shift",
+            "super" | "meta" => "Super",
+            other => {
+                return Err(format!(
+                    "Unsupported global shortcut modifier '{}'",
+                    other
+                ));
+            }
+        };
+        if modifiers.contains(&canonical) {
+            return Err(format!("Duplicate modifier '{}' in global shortcut", canonical));
+        }
+        modifiers.push(canonical);
+    }
+
+    let raw_key = parts[parts.len() - 1];
+    let key_lower = raw_key.to_ascii_lowercase();
+    let canonical_key: String = if raw_key.len() == 1 && raw_key.as_bytes()[0].is_ascii_alphabetic() {
+        raw_key.to_ascii_uppercase()
+    } else if raw_key.len() == 1 && raw_key.as_bytes()[0].is_ascii_digit() {
+        raw_key.to_string()
+    } else if let Some(rest) = key_lower.strip_prefix("key") {
+        if rest.len() == 1 && rest.as_bytes()[0].is_ascii_alphabetic() {
+            rest.to_ascii_uppercase()
+        } else {
+            return Err(format!("Unsupported global shortcut key '{}'", raw_key));
+        }
+    } else if let Some(rest) = key_lower.strip_prefix("digit") {
+        if rest.len() == 1 && rest.as_bytes()[0].is_ascii_digit() {
+            rest.to_string()
+        } else {
+            return Err(format!("Unsupported global shortcut key '{}'", raw_key));
+        }
+    } else if let Some(rest) = key_lower.strip_prefix('f') {
+        if let Ok(num) = rest.parse::<u8>() {
+            if (1..=24).contains(&num) {
+                format!("F{}", num)
+            } else {
+                return Err(format!("Unsupported function key '{}'", raw_key));
+            }
+        } else {
+            return Err(format!("Unsupported global shortcut key '{}'", raw_key));
+        }
+    } else {
+        match key_lower.as_str() {
+            "space" => "Space".to_string(),
+            "enter" | "return" => "Enter".to_string(),
+            "tab" => "Tab".to_string(),
+            "backspace" => "Backspace".to_string(),
+            "escape" | "esc" => "Escape".to_string(),
+            "up" | "arrowup" => "ArrowUp".to_string(),
+            "down" | "arrowdown" => "ArrowDown".to_string(),
+            "left" | "arrowleft" => "ArrowLeft".to_string(),
+            "right" | "arrowright" => "ArrowRight".to_string(),
+            "home" => "Home".to_string(),
+            "end" => "End".to_string(),
+            "pageup" => "PageUp".to_string(),
+            "pagedown" => "PageDown".to_string(),
+            "minus" => "Minus".to_string(),
+            "equal" => "Equal".to_string(),
+            "bracketleft" => "BracketLeft".to_string(),
+            "bracketright" => "BracketRight".to_string(),
+            "backslash" => "Backslash".to_string(),
+            "semicolon" => "Semicolon".to_string(),
+            "quote" => "Quote".to_string(),
+            "backquote" => "Backquote".to_string(),
+            "comma" => "Comma".to_string(),
+            "period" => "Period".to_string(),
+            "slash" => "Slash".to_string(),
+            _ => {
+                return Err(format!("Unsupported global shortcut key '{}'", raw_key));
+            }
+        }
+    };
+
+    let canonical = format!("{}+{}", modifiers.join("+"), canonical_key);
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        Shortcut::from_str(&canonical)
+            .map_err(|e| format!("Invalid OS shortcut '{}': {}", canonical, e))?;
+    }
+    Ok(canonical)
+}
+
+/// Returns true only when registering an OS-level global shortcut is permitted.
+/// Always returns `false` when `NOUS_TEST_INSTANCE=1` so automated tests never collide with
+/// a running production desktop app.
+pub fn should_register_global_shortcut(test_instance: bool, shortcut: Option<&str>) -> bool {
+    if test_instance {
+        return false;
+    }
+    shortcut.is_some_and(|s| !s.trim().is_empty())
+}
+
+/// Validates an optional click-to-jump OS notification `hash_route` via `validate_popout_hash_route`.
+pub fn validate_notification_hash_route(raw: Option<&str>) -> Result<Option<String>, String> {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        None => Ok(None),
+        Some(route) => validate_popout_hash_route(route).map(Some),
+    }
+}
+
+/// Resolves the storage path for persisted global shortcut settings, preferring `NOUS_TEST_DATA_DIR`
+/// in isolated test-instance mode.
+pub fn resolve_global_shortcut_config_path(
+    app_data_dir: Option<&Path>,
+    test_data_dir: Option<&Path>,
+) -> Option<PathBuf> {
+    test_data_dir
+        .or(app_data_dir)
+        .map(|base| base.join(GLOBAL_SHORTCUT_CONFIG_FILE))
+}
+
+pub fn load_global_shortcut_config_from(path: &Path) -> Option<GlobalShortcutConfig> {
+    let raw = fs::read_to_string(path).ok()?;
+    let parsed: GlobalShortcutConfig = serde_json::from_str(&raw).ok()?;
+    let shortcut = match parsed.shortcut {
+        Some(spec) => validate_global_shortcut_spec(&spec).ok(),
+        None => None,
+    };
+    Some(GlobalShortcutConfig { shortcut })
+}
+
+pub fn save_global_shortcut_config_to(
+    path: &Path,
+    config: &GlobalShortcutConfig,
+) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed to create global shortcut config directory: {}", e))?;
+    }
+    let body = serde_json::to_string_pretty(config)
+        .map_err(|e| format!("Failed to serialize global shortcut config: {}", e))?;
+    fs::write(path, body)
+        .map_err(|e| format!("Failed to persist global shortcut config: {}", e))
+}
+
+/// Centers the Spotlight HUD horizontally in the active monitor's work area and places it
+/// in the upper third (~22% from top), clamped safely inside the work area.
+pub fn compute_spotlight_upper_third_position(
+    work_x: i32,
+    work_y: i32,
+    work_w: u32,
+    work_h: u32,
+    win_w: u32,
+    win_h: u32,
+) -> (i32, i32) {
+    let x_offset = ((work_w as i32) - (win_w as i32)) / 2;
+    let x = work_x + x_offset.max(0);
+    let desired_y_offset = ((work_h as f64) * 0.22).round() as i32;
+    let max_y_offset = ((work_h as i32) - (win_h as i32)).max(0);
+    let y = work_y + desired_y_offset.clamp(0, max_y_offset);
+    (x, y)
+}
+
+pub fn build_spotlight_opened_dispatch_js() -> String {
+    format!(
+        "window.dispatchEvent(new CustomEvent('{}'));",
+        SPOTLIGHT_OPENED_EVENT
+    )
+}
+
+/// Returns true when a focus-loss (`WindowEvent::Focused(false)`) event should auto-hide the
+/// `"nous-spotlight"` HUD window (suppressed if pinned or busy).
+pub fn should_hide_spotlight_on_blur(label: &str, pinned_or_busy: bool) -> bool {
+    label == SPOTLIGHT_WINDOW_LABEL && !pinned_or_busy
 }
 
 /// Enforces that a privileged cockpit IPC command is invoked only by `"main"` or a trusted
@@ -1568,6 +1801,10 @@ pub struct DesktopState {
     tray_pending_item: Mutex<Option<MenuItem<tauri::Wry>>>,
     launch_binary: Option<LaunchBinaryFingerprint>,
     pending_update: Mutex<Option<PendingUpdate>>,
+    global_shortcut: Mutex<GlobalShortcutStatus>,
+    global_shortcut_config_path: Mutex<Option<PathBuf>>,
+    spotlight_pinned_or_busy: AtomicBool,
+    last_notification_route: Mutex<Option<String>>,
     test_instance: bool,
     test_data_dir: Option<PathBuf>,
     test_credentials: InMemoryCredentialStore,
@@ -3142,6 +3379,11 @@ fn window_toggle_maximize(window: Window) -> Result<bool, String> {
 
 #[tauri::command]
 fn window_close(app: AppHandle, window: Window) -> Result<(), String> {
+    // Spotlight HUD hides instead of destroying so subsequent summons stay < 50ms.
+    if window.label() == SPOTLIGHT_WINDOW_LABEL {
+        let _ = window.hide();
+        return Ok(());
+    }
     // Secondary pop-out windows always close cleanly without hiding to tray or quitting the app.
     if window.label() != "main" {
         close_web_preview_webview_for_host(&app, window.label());
@@ -3328,6 +3570,314 @@ fn open_route_window(
     }
 
     Ok(label)
+}
+
+fn position_spotlight_window(app: &AppHandle, win: &tauri::WebviewWindow) {
+    let monitor = app
+        .get_window("main")
+        .and_then(|m| m.current_monitor().ok().flatten())
+        .or_else(|| win.current_monitor().ok().flatten())
+        .or_else(|| win.primary_monitor().ok().flatten());
+    let Some(monitor) = monitor else {
+        return;
+    };
+    let scale = monitor.scale_factor().max(0.5);
+    let work = monitor.work_area();
+    let win_phys = win
+        .outer_size()
+        .map(|s| (s.width, s.height))
+        .unwrap_or((
+            (SPOTLIGHT_WINDOW_WIDTH * scale).round() as u32,
+            (SPOTLIGHT_WINDOW_HEIGHT * scale).round() as u32,
+        ));
+    let (x, y) = compute_spotlight_upper_third_position(
+        work.position.x,
+        work.position.y,
+        work.size.width,
+        work.size.height,
+        win_phys.0,
+        win_phys.1,
+    );
+    let _ = win.set_position(PhysicalPosition::new(x, y));
+}
+
+fn ensure_spotlight_window(app: &AppHandle) -> Result<tauri::WebviewWindow, String> {
+    if let Some(existing) = app.get_webview_window(SPOTLIGHT_WINDOW_LABEL) {
+        return Ok(existing);
+    }
+
+    let use_hot_reloaded_bundle = app
+        .try_state::<Arc<WebBundleStore>>()
+        .and_then(|store| {
+            store
+                .active_bundle_dir()
+                .and_then(|_| store.active_bundle_id())
+        })
+        .is_some();
+    let webview_url = resolve_popout_webview_url(use_hot_reloaded_bundle, "#/spotlight")?;
+
+    let (test_instance, test_data_dir) = app
+        .try_state::<DesktopState>()
+        .map(|s| (s.test_instance, s.test_data_dir.clone()))
+        .unwrap_or((false, None));
+
+    let app_for_new_win = app.clone();
+    let app_for_nav = app.clone();
+
+    let mut builder = WebviewWindowBuilder::new(app, SPOTLIGHT_WINDOW_LABEL, webview_url)
+        .title("Nous Spotlight")
+        .inner_size(SPOTLIGHT_WINDOW_WIDTH, SPOTLIGHT_WINDOW_HEIGHT)
+        .decorations(false)
+        .always_on_top(true)
+        .skip_taskbar(true)
+        .resizable(false)
+        .visible(false)
+        .zoom_hotkeys_enabled(false);
+
+    if !test_instance {
+        builder = builder.transparent(true);
+    }
+    #[cfg(target_os = "windows")]
+    {
+        builder = builder.shadow(true);
+    }
+    if let Some(ref test_dir) = test_data_dir {
+        let webview_data_dir = test_dir.join("webview-data");
+        let _ = fs::create_dir_all(&webview_data_dir);
+        builder = builder.data_directory(webview_data_dir);
+    }
+
+    let win = builder
+        .on_new_window(move |url, _features| handle_cockpit_new_window(&app_for_new_win, &url))
+        .on_navigation(move |url| handle_cockpit_navigation(&app_for_nav, url))
+        .build()
+        .map_err(|e| format!("Failed to create Spotlight HUD window: {}", e))?;
+
+    Ok(win)
+}
+
+fn show_spotlight_hud_impl(app: &AppHandle) -> Result<bool, String> {
+    let win = ensure_spotlight_window(app)?;
+    position_spotlight_window(app, &win);
+    let _ = win.unminimize();
+    let _ = win.show();
+    let _ = win.set_focus();
+    let _ = app.emit_to(
+        tauri::EventTarget::webview(SPOTLIGHT_WINDOW_LABEL),
+        SPOTLIGHT_OPENED_EVENT,
+        serde_json::json!({}),
+    );
+    if let Some(webview) = app.get_webview(SPOTLIGHT_WINDOW_LABEL) {
+        let _ = webview.set_focus();
+        let _ = webview.eval(&build_spotlight_opened_dispatch_js());
+    }
+    Ok(true)
+}
+
+fn hide_spotlight_hud_impl(app: &AppHandle) -> Result<bool, String> {
+    if let Some(win) = app.get_webview_window(SPOTLIGHT_WINDOW_LABEL) {
+        let _ = win.hide();
+    }
+    Ok(false)
+}
+
+fn toggle_spotlight_hud_impl(app: &AppHandle) -> Result<bool, String> {
+    if let Some(win) = app.get_webview_window(SPOTLIGHT_WINDOW_LABEL) {
+        let visible = win.is_visible().unwrap_or(false);
+        let focused = win.is_focused().unwrap_or(false);
+        if visible && focused {
+            let _ = win.hide();
+            return Ok(false);
+        }
+    }
+    show_spotlight_hud_impl(app)
+}
+
+fn apply_global_shortcut_impl(
+    app: &AppHandle,
+    state: &DesktopState,
+    shortcut: Option<String>,
+    persist: bool,
+) -> Result<GlobalShortcutStatus, String> {
+    let normalized = match shortcut.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => Some(validate_global_shortcut_spec(raw)?),
+        None => None,
+    };
+
+    let config_path = state
+        .global_shortcut_config_path
+        .lock()
+        .ok()
+        .and_then(|g| g.clone());
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    if !state.test_instance {
+        let _ = app.global_shortcut().unregister_all();
+    }
+
+    let next_status = if let Some(ref clean_spec) = normalized {
+        if !should_register_global_shortcut(state.test_instance, Some(clean_spec.as_str())) {
+            if persist {
+                if let Some(ref path) = config_path {
+                    save_global_shortcut_config_to(
+                        path,
+                        &GlobalShortcutConfig {
+                            shortcut: Some(clean_spec.clone()),
+                        },
+                    )?;
+                }
+            }
+            GlobalShortcutStatus {
+                shortcut: Some(clean_spec.clone()),
+                active: false,
+                error: None,
+            }
+        } else {
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            {
+                let parsed = Shortcut::from_str(clean_spec)
+                    .map_err(|e| format!("Invalid OS shortcut '{}': {}", clean_spec, e))?;
+                match app
+                    .global_shortcut()
+                    .on_shortcut(parsed, |app_handle, _shortcut, event| {
+                        if event.state == ShortcutState::Pressed {
+                            let _ = toggle_spotlight_hud_impl(app_handle);
+                        }
+                    }) {
+                    Ok(()) => {
+                        if persist {
+                            if let Some(ref path) = config_path {
+                                save_global_shortcut_config_to(
+                                    path,
+                                    &GlobalShortcutConfig {
+                                        shortcut: Some(clean_spec.clone()),
+                                    },
+                                )?;
+                            }
+                        }
+                        GlobalShortcutStatus {
+                            shortcut: Some(clean_spec.clone()),
+                            active: true,
+                            error: None,
+                        }
+                    }
+                    Err(err) => {
+                        if persist {
+                            if let Some(ref path) = config_path {
+                                let _ = save_global_shortcut_config_to(
+                                    path,
+                                    &GlobalShortcutConfig { shortcut: None },
+                                );
+                            }
+                        }
+                        GlobalShortcutStatus {
+                            shortcut: Some(clean_spec.clone()),
+                            active: false,
+                            error: Some(format!(
+                                "全局快捷键 {} 注册失败（可能被其他应用占用）：{}",
+                                clean_spec, err
+                            )),
+                        }
+                    }
+                }
+            }
+            #[cfg(any(target_os = "android", target_os = "ios"))]
+            {
+                let _ = app;
+                GlobalShortcutStatus {
+                    shortcut: Some(clean_spec.clone()),
+                    active: false,
+                    error: Some("Global shortcuts are only supported on desktop platforms".to_string()),
+                }
+            }
+        }
+    } else {
+        if persist {
+            if let Some(ref path) = config_path {
+                save_global_shortcut_config_to(path, &GlobalShortcutConfig { shortcut: None })?;
+            }
+        }
+        GlobalShortcutStatus {
+            shortcut: None,
+            active: false,
+            error: None,
+        }
+    };
+
+    if let Ok(mut guard) = state.global_shortcut.lock() {
+        *guard = next_status.clone();
+    }
+    Ok(next_status)
+}
+
+#[tauri::command]
+fn get_global_shortcut(
+    caller: Webview,
+    state: State<'_, DesktopState>,
+) -> Result<GlobalShortcutStatus, String> {
+    ensure_trusted_cockpit_caller(caller.label(), "get_global_shortcut")?;
+    let status = state
+        .global_shortcut
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    Ok(status)
+}
+
+#[tauri::command]
+fn set_global_shortcut(
+    app: AppHandle,
+    caller: Webview,
+    state: State<'_, DesktopState>,
+    shortcut: Option<String>,
+) -> Result<GlobalShortcutStatus, String> {
+    ensure_trusted_cockpit_caller(caller.label(), "set_global_shortcut")?;
+    apply_global_shortcut_impl(&app, &state, shortcut, true)
+}
+
+#[tauri::command]
+fn toggle_spotlight_hud(app: AppHandle, caller: Webview) -> Result<bool, String> {
+    ensure_trusted_cockpit_caller(caller.label(), "toggle_spotlight_hud")?;
+    toggle_spotlight_hud_impl(&app)
+}
+
+#[tauri::command]
+fn hide_spotlight_hud(app: AppHandle, caller: Webview) -> Result<bool, String> {
+    ensure_trusted_cockpit_caller(caller.label(), "hide_spotlight_hud")?;
+    hide_spotlight_hud_impl(&app)
+}
+
+#[tauri::command]
+fn focus_main_with_route(
+    app: AppHandle,
+    caller: Webview,
+    hash_route: String,
+) -> Result<bool, String> {
+    ensure_trusted_cockpit_caller(caller.label(), "focus_main_with_route")?;
+    let clean_route = validate_popout_hash_route(&hash_route)?;
+    let _ = hide_spotlight_hud_impl(&app);
+    Ok(dispatch_validated_hash_route(&app, &clean_route))
+}
+
+#[tauri::command]
+fn open_last_notification_route(
+    app: AppHandle,
+    caller: Webview,
+    state: State<'_, DesktopState>,
+) -> Result<Option<String>, String> {
+    ensure_trusted_cockpit_caller(caller.label(), "open_last_notification_route")?;
+    let stored = state
+        .last_notification_route
+        .lock()
+        .ok()
+        .and_then(|g| g.clone());
+    let Some(raw) = stored else {
+        focus_main_window(&app);
+        return Ok(None);
+    };
+    let clean = validate_popout_hash_route(&raw)?;
+    let _ = dispatch_validated_hash_route(&app, &clean);
+    Ok(Some(clean))
 }
 
 #[tauri::command]
@@ -3819,11 +4369,13 @@ fn set_badge_count(app: AppHandle, caller: Webview, count: Option<i64>) -> Resul
 fn send_native_notification(
     app: AppHandle,
     caller: Webview,
+    state: State<'_, DesktopState>,
     title: String,
     body: String,
+    hash_route: Option<String>,
 ) -> Result<bool, String> {
     // Only the primary `"main"` window owns OS notification leadership to prevent duplicate alerts
-    // when secondary pop-out windows are open.
+    // when secondary pop-out or Spotlight windows are open.
     if !is_primary_window_label(caller.label()) {
         return Ok(false);
     }
@@ -3831,12 +4383,21 @@ fn send_native_notification(
     if clean_title.is_empty() {
         return Ok(false);
     }
-    let result = app
+    let validated_route = validate_notification_hash_route(hash_route.as_deref())?;
+    if let Some(ref clean_route) = validated_route {
+        if let Ok(mut slot) = state.last_notification_route.lock() {
+            *slot = Some(clean_route.clone());
+        }
+    }
+    let mut builder = app
         .notification()
         .builder()
         .title(clean_title)
-        .body(body.trim())
-        .show();
+        .body(body.trim());
+    if let Some(ref clean_route) = validated_route {
+        builder = builder.extra("hashRoute", clean_route);
+    }
+    let result = builder.show();
     Ok(result.is_ok())
 }
 
@@ -4704,6 +5265,13 @@ fn build_tray_menu(
 ) -> tauri::Result<(Menu<tauri::Wry>, MenuItem<tauri::Wry>)> {
     let menu = Menu::new(app)?;
     let show_item = MenuItem::with_id(app, "tray:show", "显示主窗口", true, None::<&str>)?;
+    let spotlight_item = MenuItem::with_id(
+        app,
+        "tray:spotlight",
+        "快速派单 (Quick Dispatch)",
+        true,
+        None::<&str>,
+    )?;
     let inbox_item = MenuItem::with_id(
         app,
         "tray:inbox",
@@ -4712,6 +5280,7 @@ fn build_tray_menu(
         None::<&str>,
     )?;
     menu.append(&show_item)?;
+    menu.append(&spotlight_item)?;
     menu.append(&inbox_item)?;
 
     if !discovered_profiles.is_empty() {
@@ -4936,6 +5505,9 @@ fn dispatch_tray_menu_event(app: &AppHandle, id: &str) {
     }
     match id {
         "tray:show" => focus_main_window(app),
+        "tray:spotlight" => {
+            let _ = show_spotlight_hud_impl(app);
+        }
         "tray:new_session" => emit_native_action(app, "new-session"),
         "tray:settings" => emit_native_action(app, "open-settings"),
         "tray:check_updates" => trigger_update_check(app),
@@ -4999,12 +5571,19 @@ pub fn run() {
             )
         });
 
-    // Persist window size, position, and maximized state (exclude VISIBLE so tray-hidden apps reopen visibly).
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        builder = builder.plugin(tauri_plugin_global_shortcut::Builder::new().build());
+    }
+
+    // Persist window size, position, and maximized state (exclude VISIBLE so tray-hidden apps reopen visibly,
+    // and exclude `"nous-spotlight"` so the transient Spotlight HUD never pollutes `.window-state.json`).
     // Skipped in `NOUS_TEST_INSTANCE=1` mode so user `.window-state.json` is never modified.
     if !test_instance {
         builder = builder.plugin(
             tauri_plugin_window_state::Builder::default()
                 .with_state_flags(StateFlags::all() & !StateFlags::VISIBLE)
+                .with_denylist(&[SPOTLIGHT_WINDOW_LABEL])
                 .build(),
         );
     }
@@ -5035,6 +5614,10 @@ pub fn run() {
             tray_pending_item: Mutex::new(None),
             launch_binary: capture_current_binary_fingerprint(),
             pending_update: Mutex::new(None),
+            global_shortcut: Mutex::new(GlobalShortcutStatus::default()),
+            global_shortcut_config_path: Mutex::new(None),
+            spotlight_pinned_or_busy: AtomicBool::new(false),
+            last_notification_route: Mutex::new(None),
             test_instance,
             test_data_dir,
             test_credentials: InMemoryCredentialStore::new(),
@@ -5051,6 +5634,12 @@ pub fn run() {
             set_window_always_on_top,
             get_window_always_on_top,
             open_route_window,
+            get_global_shortcut,
+            set_global_shortcut,
+            toggle_spotlight_hud,
+            hide_spotlight_hud,
+            focus_main_with_route,
+            open_last_notification_route,
             list_local_profiles,
             get_local_profile_credentials,
             set_tray_status,
@@ -5210,6 +5799,49 @@ pub fn run() {
                 app.set_menu(app_menu)?;
             }
 
+            // Initialize global shortcut config path & restore persisted global shortcut (skipped in test_instance mode).
+            let shortcut_cfg_path = resolve_global_shortcut_config_path(
+                app.path().app_data_dir().ok().as_deref(),
+                test_data_dir_for_setup.as_deref(),
+            );
+            if let Some(state) = app.try_state::<DesktopState>() {
+                if let Ok(mut slot) = state.global_shortcut_config_path.lock() {
+                    *slot = shortcut_cfg_path.clone();
+                }
+                if let Some(ref path) = shortcut_cfg_path {
+                    if let Some(saved) = load_global_shortcut_config_from(path) {
+                        if let Some(spec) = saved.shortcut {
+                            let _ = apply_global_shortcut_impl(app.handle(), &state, Some(spec), false);
+                        }
+                    }
+                }
+            }
+
+            // Wire OS notification click-to-jump handler (bringing `"main"` to foreground and
+            // dispatching `nous:navigate-route` for the notification's validated hash route).
+            if !test_instance {
+                let app_for_notif = app.handle().clone();
+                let _ = app.notification().on_action(move |action| {
+                    let from_extra = action
+                        .notification()
+                        .and_then(|n| n.extra().get("hashRoute"))
+                        .and_then(|v| v.as_str())
+                        .map(ToOwned::to_owned);
+                    let route_candidate = from_extra.or_else(|| {
+                        app_for_notif
+                            .try_state::<DesktopState>()
+                            .and_then(|s| s.last_notification_route.lock().ok().and_then(|g| g.clone()))
+                    });
+                    if let Some(raw_route) = route_candidate {
+                        if let Ok(clean_route) = validate_popout_hash_route(&raw_route) {
+                            let _ = dispatch_validated_hash_route(&app_for_notif, &clean_route);
+                            return;
+                        }
+                    }
+                    focus_main_window(&app_for_notif);
+                });
+            }
+
             // Build localized Chinese system tray menu listing ONLY actually discovered local profiles.
             // Skipped in `NOUS_TEST_INSTANCE=1` mode so test instances never leave lingering tray
             // icons or collide with headless environments lacking a StatusNotifier daemon.
@@ -5300,6 +5932,16 @@ pub fn run() {
                     state.drag_hover_by_window.remove(window.label());
                 }
             }
+            // Auto-hide transient Spotlight HUD when it loses focus (unless pinned/busy).
+            WindowEvent::Focused(false) => {
+                let app = window.app_handle();
+                let pinned_or_busy = app
+                    .try_state::<DesktopState>()
+                    .is_some_and(|s| s.spotlight_pinned_or_busy.load(Ordering::SeqCst));
+                if should_hide_spotlight_on_blur(window.label(), pinned_or_busy) {
+                    let _ = window.hide();
+                }
+            }
             // Sync keyboard focus directly into WebView2 when the Windows window becomes active
             // so global shortcuts (`Ctrl+K`, `Ctrl+B`, `Ctrl+,`) fire on the first keypress.
             #[cfg(target_os = "windows")]
@@ -5357,9 +5999,20 @@ pub fn run() {
                 }
             }
             // Hide to tray on close unless confirmed quit, NOUS_QUIT_ON_CLOSE=1, or NOUS_TEST_INSTANCE=1
+            // Spotlight HUD prevents close and hides so subsequent summons stay < 50ms.
             // Secondary pop-out windows always close and destroy cleanly (along with any child preview).
             WindowEvent::CloseRequested { api, .. } => {
                 let app = window.app_handle();
+                if window.label() == SPOTLIGHT_WINDOW_LABEL {
+                    let quitting = app
+                        .try_state::<DesktopState>()
+                        .is_some_and(|s| s.is_quitting.load(Ordering::SeqCst));
+                    if !quitting {
+                        api.prevent_close();
+                        let _ = window.hide();
+                    }
+                    return;
+                }
                 if window.label() != "main" {
                     close_web_preview_webview_for_host(app, window.label());
                     return;
@@ -7479,6 +8132,167 @@ mod tests {
 
         for non_route_id in ["tray:show", "tray:new_session", "tray:quit", "tray:unknown", ""] {
             assert_eq!(tray_menu_route_for_id(non_route_id), None);
+        }
+    }
+
+    #[test]
+    fn validates_global_shortcut_spec_and_persistence() {
+        // Valid shortcuts canonicalize cleanly
+        assert_eq!(
+            validate_global_shortcut_spec("CmdOrCtrl+Shift+Space").unwrap(),
+            "CmdOrCtrl+Shift+Space"
+        );
+        assert_eq!(
+            validate_global_shortcut_spec("commandorcontrol+shift+space").unwrap(),
+            "CmdOrCtrl+Shift+Space"
+        );
+        assert_eq!(
+            validate_global_shortcut_spec("Alt+Space").unwrap(),
+            "Alt+Space"
+        );
+        assert_eq!(
+            validate_global_shortcut_spec("Option+k").unwrap(),
+            "Alt+K"
+        );
+        assert_eq!(
+            validate_global_shortcut_spec("Ctrl+Alt+F12").unwrap(),
+            "Ctrl+Alt+F12"
+        );
+        assert_eq!(
+            validate_global_shortcut_spec("Super+KeyP").unwrap(),
+            "Super+P"
+        );
+
+        // Invalid shortcuts are strictly rejected
+        for bad in [
+            "",
+            "   ",
+            "Space",
+            "A",
+            "Shift",
+            "CmdOrCtrl+",
+            "+Space",
+            "Shift+Shift+Space",
+            "CmdOrCtrl + Space",
+            "UnknownMod+Space",
+            "CmdOrCtrl+InvalidKey",
+            "CmdOrCtrl+F25",
+            "CmdOrCtrl+Space\n",
+            "CmdOrCtrl+<script>",
+        ] {
+            assert!(
+                validate_global_shortcut_spec(bad).is_err(),
+                "expected invalid shortcut to be rejected: {:?}",
+                bad
+            );
+        }
+
+        // Persistence round-trip & test_instance bypass
+        assert!(!should_register_global_shortcut(true, Some("CmdOrCtrl+Shift+Space")));
+        assert!(!should_register_global_shortcut(false, None));
+        assert!(!should_register_global_shortcut(false, Some("   ")));
+        assert!(should_register_global_shortcut(false, Some("CmdOrCtrl+Shift+Space")));
+
+        let tmp = make_temp_dir("global-shortcut-cfg");
+        let cfg_path = resolve_global_shortcut_config_path(Some(&tmp), None).unwrap();
+        assert!(cfg_path.ends_with(GLOBAL_SHORTCUT_CONFIG_FILE));
+        save_global_shortcut_config_to(
+            &cfg_path,
+            &GlobalShortcutConfig {
+                shortcut: Some("Alt+Space".to_string()),
+            },
+        )
+        .unwrap();
+        let loaded = load_global_shortcut_config_from(&cfg_path).unwrap();
+        assert_eq!(loaded.shortcut.as_deref(), Some("Alt+Space"));
+
+        // Corrupt/invalid shortcut in JSON degrades safely to None
+        fs::write(&cfg_path, r#"{"shortcut":"not-a-valid-shortcut"}"#).unwrap();
+        let sanitized = load_global_shortcut_config_from(&cfg_path).unwrap();
+        assert_eq!(sanitized.shortcut, None);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn enforces_spotlight_trust_boundary_leadership_and_geometry() {
+        // Spotlight is trusted for cockpit commands, but NEVER primary for tray/badge/notifications
+        assert!(is_trusted_cockpit_webview_label(SPOTLIGHT_WINDOW_LABEL));
+        assert!(!is_primary_window_label(SPOTLIGHT_WINDOW_LABEL));
+        assert!(is_primary_window_label("main"));
+
+        // Untrusted web-preview webviews are rejected on ALL new Spotlight & shortcut commands
+        for cmd in [
+            "get_global_shortcut",
+            "set_global_shortcut",
+            "toggle_spotlight_hud",
+            "hide_spotlight_hud",
+            "focus_main_with_route",
+            "open_last_notification_route",
+        ] {
+            assert!(ensure_trusted_cockpit_caller("main", cmd).is_ok());
+            assert!(ensure_trusted_cockpit_caller(SPOTLIGHT_WINDOW_LABEL, cmd).is_ok());
+            assert!(ensure_trusted_cockpit_caller("nous-popout-abcd1234", cmd).is_ok());
+
+            for untrusted in [
+                WEB_PREVIEW_WEBVIEW_LABEL,
+                &web_preview_child_label_for_host("main"),
+                &web_preview_child_label_for_host(SPOTLIGHT_WINDOW_LABEL),
+                "nous-spotlight-evil",
+                "",
+                "external",
+            ] {
+                assert!(
+                    ensure_trusted_cockpit_caller(untrusted, cmd).is_err(),
+                    "untrusted '{}' must be rejected for {}",
+                    untrusted,
+                    cmd
+                );
+            }
+        }
+
+        // Upper-third positioning & blur hide policy
+        let (x, y) = compute_spotlight_upper_third_position(0, 0, 1920, 1080, 640, 420);
+        assert_eq!(x, 640);
+        assert!(y > 150 && y < 300);
+        assert!(should_hide_spotlight_on_blur(SPOTLIGHT_WINDOW_LABEL, false));
+        assert!(!should_hide_spotlight_on_blur(SPOTLIGHT_WINDOW_LABEL, true));
+        assert!(!should_hide_spotlight_on_blur("main", false));
+        assert!(build_spotlight_opened_dispatch_js().contains(SPOTLIGHT_OPENED_EVENT));
+    }
+
+    #[test]
+    fn validates_notification_hash_routes_strictly() {
+        assert_eq!(validate_notification_hash_route(None).unwrap(), None);
+        assert_eq!(validate_notification_hash_route(Some("  ")).unwrap(), None);
+        assert_eq!(
+            validate_notification_hash_route(Some("#/session/sess_123")).unwrap().as_deref(),
+            Some("#/session/sess_123")
+        );
+        assert_eq!(
+            validate_notification_hash_route(Some("#/inbox")).unwrap().as_deref(),
+            Some("#/inbox")
+        );
+        assert_eq!(
+            validate_notification_hash_route(Some("#/browser?node=n1&mode=interactive"))
+                .unwrap()
+                .as_deref(),
+            Some("#/browser?node=n1&mode=interactive")
+        );
+
+        for bad in [
+            "javascript:alert(1)",
+            "#/javascript:alert(1)",
+            "#//evil.com/phish",
+            "#/session/<script>alert(1)</script>",
+            "https://example.com/#/inbox",
+            "#/session/bad\\slash",
+            "#/session/bad\nline",
+        ] {
+            assert!(
+                validate_notification_hash_route(Some(bad)).is_err(),
+                "expected invalid notification route rejected: {:?}",
+                bad
+            );
         }
     }
 }
