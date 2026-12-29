@@ -1,7 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   Archive,
+  Bookmark,
+  BookOpen,
   Bot,
+  Brain,
   Clock,
   FileText,
   Layers,
@@ -12,10 +15,11 @@ import {
   X,
 } from "lucide-react";
 import {
+  fetchGlobalSearchUnified,
   formatRelativeTime,
   getSessionDisplayTitle,
-  hubFetch,
   type BotSummary,
+  type GlobalSearchHitUnified,
   type SessionSearchHit,
   type SessionSummary,
   type WorkstreamSearchHit,
@@ -28,13 +32,21 @@ import {
   parseHighlightedSnippetSegments,
 } from "./CommandPalette.js";
 
-export type GlobalSearchCategory = "all" | "messages" | "workstreams" | "docs";
+export type GlobalSearchCategory =
+  | "all"
+  | "messages"
+  | "workstreams"
+  | "docs"
+  | "knowledge_memory"
+  | "bookmarks";
 
 export const GLOBAL_SEARCH_TABS: ReadonlyArray<{ id: GlobalSearchCategory; label: string }> = [
   { id: "all", label: "全部" },
   { id: "messages", label: "会话与消息" },
   { id: "workstreams", label: "需求" },
   { id: "docs", label: "文档" },
+  { id: "knowledge_memory", label: "知识与记忆" },
+  { id: "bookmarks", label: "书签" },
 ];
 
 export const RECENT_GLOBAL_SEARCHES_KEY = "nous.globalSearch.recentQueries";
@@ -85,7 +97,15 @@ export function clearRecentGlobalSearches(): void {
 export interface GlobalSearchResultItem {
   id: string;
   category: Exclude<GlobalSearchCategory, "all">;
-  kind: "session_hit" | "session_local" | "bot_local" | "workstream" | "doc";
+  kind:
+    | "session_hit"
+    | "session_local"
+    | "bot_local"
+    | "workstream"
+    | "doc"
+    | "knowledge"
+    | "memory"
+    | "bookmark";
   title: string;
   snippet: string;
   subtitle?: string;
@@ -97,6 +117,11 @@ export interface GlobalSearchResultItem {
   docSlug?: string;
   botId?: string;
   archived?: boolean;
+  path?: string;
+  knowledgeKind?: "skill" | "invariant" | "soul";
+  memoryCategory?: string;
+  memoryKey?: string;
+  scope?: string;
 }
 
 /**
@@ -171,13 +196,15 @@ export function buildLocalGlobalSearchItems(params: {
 }
 
 /**
- * Merges instant local matches with remote `/api/v1/search` and `/api/v1/workstreams/search`
- * FTS5 hits, deduplicating by entity and filtering cleanly by selected category tab.
+ * Merges instant local matches with unified `/api/v1/search/global` hits (plus legacy
+ * sessionHits / workstreamHits for backward-compatible callers/tests), deduplicating by
+ * entity and filtering cleanly by selected category tab.
  */
 export function mergeGlobalSearchItems(params: {
   localItems: readonly GlobalSearchResultItem[];
-  sessionHits: readonly SessionSearchHit[];
-  workstreamHits: readonly WorkstreamSearchHit[];
+  unifiedHits?: readonly GlobalSearchHitUnified[];
+  sessionHits?: readonly SessionSearchHit[];
+  workstreamHits?: readonly WorkstreamSearchHit[];
   category: GlobalSearchCategory;
   sessions: readonly SessionSummary[];
   bots: readonly BotSummary[];
@@ -187,15 +214,154 @@ export function mergeGlobalSearchItems(params: {
 
   const merged: GlobalSearchResultItem[] = [];
   const seenSessionKeys = new Set<string>();
+  const seenRemoteSessionIds = new Set<string>();
   const seenWorkstreamIds = new Set<string>();
   const seenDocKeys = new Set<string>();
+  const seenKnowledgeIds = new Set<string>();
+  const seenBookmarkKeys = new Set<string>();
 
-  // 1. Remote message FTS5 hits (richer turnIndex & <mark> snippets take priority over local session matches)
-  for (const hit of params.sessionHits) {
+  // 0. Unified cross-corpus hits from GET /api/v1/search/global
+  for (const hit of params.unifiedHits ?? []) {
+    if (hit.type === "message" || hit.type === "session") {
+      const sid = hit.sessionId || hit.id;
+      if (!sid) continue;
+      const key = `${sid}:${hit.turnIndex ?? -1}`;
+      if (seenSessionKeys.has(key)) continue;
+      seenSessionKeys.add(key);
+      seenRemoteSessionIds.add(sid);
+      const matchedSess = sessionById.get(sid);
+      const botName = hit.botId
+        ? botNameById.get(hit.botId)
+        : matchedSess
+          ? botNameById.get(matchedSess.botId)
+          : undefined;
+      const title =
+        hit.title || (matchedSess ? getSessionDisplayTitle(matchedSess, botName) : sid);
+      merged.push({
+        id: `unified_${hit.type}:${hit.id}`,
+        category: "messages",
+        kind: "session_hit",
+        title,
+        snippet: hit.snippet,
+        subtitle: botName,
+        badge:
+          hit.type === "message" && typeof hit.turnIndex === "number" && hit.turnIndex >= 0
+            ? `Turn #${hit.turnIndex}`
+            : matchedSess?.archived
+              ? "已归档"
+              : "会话",
+        updatedAt: hit.updatedAt || matchedSess?.updatedAt,
+        sessionId: sid,
+        turnIndex: hit.turnIndex,
+        archived: Boolean(matchedSess?.archived),
+      });
+    } else if (hit.type === "workstream") {
+      const wid = hit.workstreamId || hit.id;
+      if (!wid || seenWorkstreamIds.has(wid)) continue;
+      seenWorkstreamIds.add(wid);
+      merged.push({
+        id: `unified_ws:${wid}`,
+        category: "workstreams",
+        kind: "workstream",
+        title: hit.title,
+        snippet: hit.snippet,
+        badge: "需求",
+        updatedAt: hit.updatedAt,
+        workstreamId: wid,
+      });
+    } else if (hit.type === "doc") {
+      const wid = hit.workstreamId;
+      const docKey = `${wid ?? ""}:${hit.slug ?? hit.id}`;
+      if (seenDocKeys.has(docKey)) continue;
+      seenDocKeys.add(docKey);
+      merged.push({
+        id: `unified_doc:${docKey}`,
+        category: "docs",
+        kind: "doc",
+        title: hit.title,
+        snippet: hit.snippet,
+        badge: hit.slug ? `文档 · ${hit.slug}` : "文档",
+        updatedAt: hit.updatedAt,
+        workstreamId: wid,
+        docSlug: hit.slug,
+      });
+    } else if (hit.type === "knowledge") {
+      if (seenKnowledgeIds.has(hit.id)) continue;
+      seenKnowledgeIds.add(hit.id);
+      const botName = hit.botId ? botNameById.get(hit.botId) : undefined;
+      const kindBadge =
+        hit.knowledgeKind === "invariant"
+          ? "硬约束"
+          : hit.knowledgeKind === "soul"
+            ? "SOUL"
+            : "Skill";
+      merged.push({
+        id: `unified_k:${hit.id}`,
+        category: "knowledge_memory",
+        kind: "knowledge",
+        title: hit.title,
+        snippet: hit.snippet,
+        subtitle: botName ?? (hit.source === "global" ? "全局知识" : undefined),
+        badge: kindBadge,
+        updatedAt: hit.updatedAt,
+        botId: hit.botId,
+        path: hit.path,
+        knowledgeKind: hit.knowledgeKind,
+        scope: hit.source,
+      });
+    } else if (hit.type === "memory") {
+      if (seenKnowledgeIds.has(hit.id)) continue;
+      seenKnowledgeIds.add(hit.id);
+      const botName = hit.botId ? botNameById.get(hit.botId) : undefined;
+      merged.push({
+        id: `unified_m:${hit.id}`,
+        category: "knowledge_memory",
+        kind: "memory",
+        title: hit.title,
+        snippet: hit.snippet,
+        subtitle: botName ?? (hit.scope === "global" ? "全局记忆" : hit.scope),
+        badge: hit.category ? `记忆 · ${hit.category}` : "记忆卡片",
+        updatedAt: hit.updatedAt,
+        botId: hit.botId,
+        path: hit.path,
+        memoryCategory: hit.category,
+        memoryKey: hit.memoryKey,
+        scope: hit.scope,
+      });
+    } else if (hit.type === "bookmark") {
+      const sid = hit.sessionId;
+      const bKey = `${sid ?? hit.id}:${hit.turnIndex ?? 0}`;
+      if (seenBookmarkKeys.has(bKey)) continue;
+      seenBookmarkKeys.add(bKey);
+      const matchedSess = sid ? sessionById.get(sid) : undefined;
+      const botName = hit.botId
+        ? botNameById.get(hit.botId)
+        : matchedSess
+          ? botNameById.get(matchedSess.botId)
+          : undefined;
+      merged.push({
+        id: `unified_bmk:${bKey}`,
+        category: "bookmarks",
+        kind: "bookmark",
+        title: hit.title,
+        snippet: hit.snippet || hit.note || "",
+        subtitle: botName,
+        badge: typeof hit.turnIndex === "number" ? `书签 · Turn #${hit.turnIndex}` : "书签",
+        updatedAt: hit.updatedAt,
+        sessionId: sid,
+        turnIndex: hit.turnIndex,
+        botId: hit.botId,
+      });
+    }
+  }
+
+  // 1. Legacy remote message FTS5 hits (backward compatibility for callers/tests)
+  for (const hit of params.sessionHits ?? []) {
     if (!hit.sessionId) continue;
     const key = `${hit.sessionId}:${hit.turnIndex ?? 0}`;
     if (seenSessionKeys.has(key)) continue;
     seenSessionKeys.add(key);
+    seenRemoteSessionIds.add(hit.sessionId);
     const matchedSess = sessionById.get(hit.sessionId);
     const botName = hit.botId
       ? botNameById.get(hit.botId)
@@ -220,8 +386,8 @@ export function mergeGlobalSearchItems(params: {
     });
   }
 
-  // 2. Remote workstream + workstream-doc FTS5 hits
-  for (const hit of params.workstreamHits) {
+  // 2. Legacy remote workstream + workstream-doc FTS5 hits
+  for (const hit of params.workstreamHits ?? []) {
     if (!hit.workstreamId) continue;
     const isDoc = hit.matchSource === "doc";
     if (isDoc) {
@@ -259,9 +425,8 @@ export function mergeGlobalSearchItems(params: {
   }
 
   // 3. Append instant local fuzzy hits not already covered by remote hits
-  const remoteSessionIds = new Set(params.sessionHits.map((h) => h.sessionId));
   for (const item of params.localItems) {
-    if (item.kind === "session_local" && item.sessionId && remoteSessionIds.has(item.sessionId)) {
+    if (item.kind === "session_local" && item.sessionId && seenRemoteSessionIds.has(item.sessionId)) {
       continue;
     }
     if (item.kind === "workstream" && item.workstreamId && seenWorkstreamIds.has(item.workstreamId)) {
@@ -309,9 +474,18 @@ export interface GlobalSearchModalProps {
   onSelectSession: (sessionId: string, turnIndex?: number) => void;
   onSelectWorkstream: (workstreamId: string) => void;
   onSelectBot?: (botId: string) => void;
+  onSelectKnowledgeOrMemory?: (item: {
+    kind: "knowledge" | "memory";
+    botId?: string;
+    path?: string;
+    category?: string;
+    memoryKey?: string;
+    scope?: string;
+  }) => void;
   /** Optional initial query / category / hits for deterministic tests. */
   initialQuery?: string;
   initialCategory?: GlobalSearchCategory;
+  initialUnifiedHits?: GlobalSearchHitUnified[];
   initialSessionHits?: SessionSearchHit[];
   initialWorkstreamHits?: WorkstreamSearchHit[];
 }
@@ -326,13 +500,18 @@ export function GlobalSearchModal({
   onSelectSession,
   onSelectWorkstream,
   onSelectBot,
+  onSelectKnowledgeOrMemory,
   initialQuery = "",
   initialCategory = "all",
+  initialUnifiedHits,
   initialSessionHits,
   initialWorkstreamHits,
 }: GlobalSearchModalProps) {
   const [query, setQuery] = useState(initialQuery);
   const [category, setCategory] = useState<GlobalSearchCategory>(initialCategory);
+  const [unifiedHits, setUnifiedHits] = useState<GlobalSearchHitUnified[]>(
+    initialUnifiedHits ?? [],
+  );
   const [sessionHits, setSessionHits] = useState<SessionSearchHit[]>(initialSessionHits ?? []);
   const [workstreamHits, setWorkstreamHits] = useState<WorkstreamSearchHit[]>(
     initialWorkstreamHits ?? [],
@@ -386,10 +565,11 @@ export function GlobalSearchModal({
     return undefined;
   }, [open, onOpenChange]);
 
-  // 250ms debounced remote parallel search across `/api/v1/search` and `/api/v1/workstreams/search`
+  // 250ms debounced unified cross-corpus search via GET /api/v1/search/global
   useEffect(() => {
     const trimmed = query.trim();
     if (!open || trimmed.length < 1 || !hubUrl) {
+      if (!initialUnifiedHits) setUnifiedHits([]);
       if (!initialSessionHits) setSessionHits([]);
       if (!initialWorkstreamHits) setWorkstreamHits([]);
       setSearchError(null);
@@ -402,40 +582,23 @@ export function GlobalSearchModal({
     setSearchError(null);
 
     const timer = window.setTimeout(() => {
-      void Promise.allSettled([
-        hubFetch<{ hits?: SessionSearchHit[] }>(
-          hubUrl,
-          `/api/v1/search?q=${encodeURIComponent(trimmed)}&limit=20`,
-          { signal: controller.signal },
-        ),
-        hubFetch<{ hits?: WorkstreamSearchHit[] }>(
-          hubUrl,
-          `/api/v1/workstreams/search?q=${encodeURIComponent(trimmed)}&limit=20&status=all`,
-          { signal: controller.signal },
-        ),
-      ])
-        .then(([sessOutcome, wsOutcome]) => {
+      void fetchGlobalSearchUnified(hubUrl, {
+        q: trimmed,
+        limit: 40,
+        signal: controller.signal,
+      })
+        .then((res) => {
           if (controller.signal.aborted) return;
-          const errors: string[] = [];
-          if (sessOutcome.status === "fulfilled") {
-            setSessionHits(sessOutcome.value.hits ?? []);
-          } else {
-            setSessionHits([]);
-            const reason = sessOutcome.reason;
-            if (!(reason instanceof DOMException && reason.name === "AbortError")) {
-              errors.push(reason instanceof Error ? reason.message : "会话全文搜索失败");
+          setUnifiedHits(res.hits ?? []);
+          setSearchError(null);
+        })
+        .catch((err: unknown) => {
+          if (!controller.signal.aborted) {
+            setUnifiedHits([]);
+            if (!(err instanceof DOMException && err.name === "AbortError")) {
+              setSearchError(err instanceof Error ? err.message : "全局搜索失败");
             }
           }
-          if (wsOutcome.status === "fulfilled") {
-            setWorkstreamHits(wsOutcome.value.hits ?? []);
-          } else {
-            setWorkstreamHits([]);
-            const reason = wsOutcome.reason;
-            if (!(reason instanceof DOMException && reason.name === "AbortError")) {
-              errors.push(reason instanceof Error ? reason.message : "需求全文搜索失败");
-            }
-          }
-          setSearchError(errors.length > 0 ? errors[0]! : null);
         })
         .finally(() => {
           if (!controller.signal.aborted) setSearching(false);
@@ -446,7 +609,7 @@ export function GlobalSearchModal({
       window.clearTimeout(timer);
       controller.abort();
     };
-  }, [open, query, hubUrl, initialSessionHits, initialWorkstreamHits, searchRetrySeq]);
+  }, [open, query, hubUrl, initialUnifiedHits, initialSessionHits, initialWorkstreamHits, searchRetrySeq]);
 
   const localItems = useMemo(
     () => buildLocalGlobalSearchItems({ query, sessions, bots, workstreams }),
@@ -457,13 +620,14 @@ export function GlobalSearchModal({
     () =>
       mergeGlobalSearchItems({
         localItems,
+        unifiedHits,
         sessionHits,
         workstreamHits,
         category: "all",
         sessions,
         bots,
       }),
-    [localItems, sessionHits, workstreamHits, sessions, bots],
+    [localItems, unifiedHits, sessionHits, workstreamHits, sessions, bots],
   );
 
   const visibleItems = useMemo(
@@ -480,6 +644,8 @@ export function GlobalSearchModal({
       messages: 0,
       workstreams: 0,
       docs: 0,
+      knowledge_memory: 0,
+      bookmarks: 0,
     };
     for (const item of allCategoryItems) {
       counts[item.category] += 1;
@@ -511,6 +677,21 @@ export function GlobalSearchModal({
       }
       closedBySelectionRef.current = true;
       onOpenChange(false);
+      if (item.kind === "knowledge" || item.kind === "memory") {
+        if (onSelectKnowledgeOrMemory) {
+          onSelectKnowledgeOrMemory({
+            kind: item.kind,
+            botId: item.botId,
+            path: item.path,
+            category: item.memoryCategory,
+            memoryKey: item.memoryKey,
+            scope: item.scope,
+          });
+        } else if (item.botId && onSelectBot) {
+          onSelectBot(item.botId);
+        }
+        return;
+      }
       if (item.sessionId) {
         onSelectSession(item.sessionId, item.turnIndex);
       } else if (item.workstreamId) {
@@ -519,7 +700,7 @@ export function GlobalSearchModal({
         onSelectBot(item.botId);
       }
     },
-    [query, onOpenChange, onSelectSession, onSelectWorkstream, onSelectBot],
+    [query, onOpenChange, onSelectKnowledgeOrMemory, onSelectSession, onSelectWorkstream, onSelectBot],
   );
 
   const handleDialogKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
@@ -584,7 +765,7 @@ export function GlobalSearchModal({
             data-testid="global-search-input"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder="全局搜索会话消息、需求、文档与 Bot..."
+            placeholder="全局搜索会话消息、知识、记忆、书签、需求与文档..."
             aria-label="全局搜索关键词"
             {...ime.compositionProps}
             onKeyDown={(e) => {
@@ -770,7 +951,7 @@ export function GlobalSearchModal({
                   color: "var(--text-muted)",
                 }}
               >
-                输入关键词立即检索所有历史消息、需求契约与工作流文档
+                输入关键词立即检索所有历史消息、知识约束、记忆卡片、回合书签与需求文档
               </div>
             </div>
           ) : visibleItems.length === 0 ? (
@@ -830,6 +1011,12 @@ export function GlobalSearchModal({
                       >
                         {item.kind === "doc" ? (
                           <FileText size={13.5} style={{ flexShrink: 0, color: "var(--accent-teal)" }} />
+                        ) : item.kind === "knowledge" ? (
+                          <BookOpen size={13.5} style={{ flexShrink: 0, color: "var(--accent-primary)" }} />
+                        ) : item.kind === "memory" ? (
+                          <Brain size={13.5} style={{ flexShrink: 0, color: "var(--accent-teal)" }} />
+                        ) : item.kind === "bookmark" ? (
+                          <Bookmark size={13.5} style={{ flexShrink: 0, color: "var(--status-warn)" }} />
                         ) : item.kind === "workstream" ? (
                           item.archived ? (
                             <Archive size={13.5} style={{ flexShrink: 0, color: "var(--text-muted)" }} />
@@ -902,7 +1089,7 @@ export function GlobalSearchModal({
         {/* Footer */}
         <div className="cmdk-footer">
           <span style={{ fontSize: 11, color: "var(--text-muted)" }}>
-            支持会话消息、需求契约与工作流文档全文检索
+            支持会话消息、知识约束、记忆卡片、回合书签与需求文档全文检索
           </span>
           <span className="mono" style={{ fontSize: 11, color: "var(--text-muted)" }}>
             ↑↓ 导航 · ↵ 跳转 · Esc 关闭

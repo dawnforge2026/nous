@@ -14,6 +14,7 @@ import {
   ShieldAlert,
   Sparkles,
   Swords,
+  Tag,
   Terminal,
   Trash2,
 } from "lucide-react";
@@ -185,6 +186,10 @@ export interface SidebarSessionRowProps {
   onTogglePin: (sess: SessionSummary) => Promise<void>;
   onArchive: (sess: SessionSummary, chainAllIds?: readonly string[]) => Promise<void>;
   onDelete: (sess: SessionSummary, chainAllIds?: readonly string[]) => Promise<void>;
+  bulkMode?: boolean;
+  bulkSelected?: boolean;
+  onToggleBulkSelect?: (sessionId: string) => void;
+  onEditTags?: (sess: SessionSummary) => void;
 }
 
 /**
@@ -219,6 +224,10 @@ export function SidebarSessionRow({
   onTogglePin,
   onArchive,
   onDelete,
+  bulkMode = false,
+  bulkSelected = false,
+  onToggleBulkSelect,
+  onEditTags,
 }: SidebarSessionRowProps) {
   const [menuOpen, setMenuOpen] = useState(false);
   const renameIme = useImeCompositionGuard();
@@ -364,9 +373,37 @@ export function SidebarSessionRow({
         </form>
       ) : (
         <>
+          {bulkMode && (
+            <label
+              style={{
+                display: "inline-flex",
+                alignItems: "center",
+                justifyContent: "center",
+                paddingLeft: 8,
+                cursor: "pointer",
+                flexShrink: 0,
+              }}
+              onClick={(e) => e.stopPropagation()}
+            >
+              <input
+                type="checkbox"
+                data-testid="sidebar-session-checkbox"
+                data-session-id={sess.id}
+                checked={bulkSelected}
+                aria-label={`选择会话 ${title}`}
+                onChange={() => onToggleBulkSelect?.(sess.id)}
+                style={{ cursor: "pointer", accentColor: "var(--accent-primary)" }}
+              />
+            </label>
+          )}
           <button
             type="button"
             onClick={(e) => {
+              if (bulkMode) {
+                e.preventDefault();
+                onToggleBulkSelect?.(sess.id);
+                return;
+              }
               const wantsSplit = e.metaKey || e.ctrlKey || e.altKey;
               if (wantsSplit && isSessionRoute && activePrimarySessionId) {
                 e.preventDefault();
@@ -510,6 +547,44 @@ export function SidebarSessionRow({
             )}
 
             {/* Line 2: Muted metadata on left + compact status/plan/rollover micro-chips on right */}
+            {Array.isArray(sess.tags) && sess.tags.length > 0 && (
+              <div
+                data-testid="sidebar-session-tags-row"
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  flexWrap: "wrap",
+                  gap: 4,
+                  paddingLeft: 13,
+                  minWidth: 0,
+                }}
+              >
+                {sess.tags.slice(0, 3).map((tag) => (
+                  <span
+                    key={tag}
+                    data-testid="sidebar-session-tag-badge"
+                    data-tag={tag}
+                    className="ui-badge"
+                    style={{
+                      padding: "0 5px",
+                      fontSize: 10,
+                      lineHeight: "15px",
+                      color: "var(--accent-primary)",
+                      background: "color-mix(in srgb, var(--accent-primary) 9%, var(--bg-subtle))",
+                      borderColor: "transparent",
+                    }}
+                  >
+                    #{tag}
+                  </span>
+                ))}
+                {sess.tags.length > 3 && (
+                  <span style={{ fontSize: 10, color: "var(--text-faint)" }}>
+                    +{sess.tags.length - 3}
+                  </span>
+                )}
+              </div>
+            )}
+
             <div
               data-testid="sidebar-session-row-meta"
               style={{
@@ -697,6 +772,18 @@ export function SidebarSessionRow({
                       <span>重命名</span>
                     </span>
                   </DropdownMenu.Item>
+                  {onEditTags && (
+                    <DropdownMenu.Item
+                      data-testid="sidebar-row-edit-tags"
+                      className="radix-menu-item"
+                      onSelect={() => onEditTags(sess)}
+                    >
+                      <span style={{ display: "inline-flex", alignItems: "center", gap: 7 }}>
+                        <Tag size={13} />
+                        <span>编辑标签</span>
+                      </span>
+                    </DropdownMenu.Item>
+                  )}
                   <DropdownMenu.Item
                     className="radix-menu-item"
                     onSelect={() => void onArchive(sess, chain.allIds)}

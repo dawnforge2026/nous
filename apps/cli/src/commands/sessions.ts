@@ -207,6 +207,7 @@ export function registerSessionCommands(ctx: CliContext): void {
     .option("--include-subtree", "When changing --workstream, bind/unbind the entire rootSessionId subtree", false)
     .option("--stage <tag>", "Stage tag within the workstream (or `clear` to unset)")
     .option("--context-mode <mode>", "Workstream context injection mode: standard|minimal")
+    .option("--tags <csv>", "Replace session tags with comma-separated list (empty string clears)")
     .action(async (sessionId: string | undefined, opts) => {
       const g = program.opts<{ json: boolean }>();
       const resolvedId = resolveSessionIdArg(sessionId, opts.session, "update");
@@ -216,6 +217,9 @@ export function registerSessionCommands(ctx: CliContext): void {
       if (opts.unarchive) patch.archived = false;
       if (opts.pin) patch.pinned = true;
       if (opts.unpin) patch.pinned = false;
+      if (opts.tags !== undefined) {
+        patch.tags = splitCsv(opts.tags) ?? [];
+      }
       if (opts.workstream !== undefined) {
         patch.workstreamId = opts.workstream === "clear" || opts.workstream === "" ? null : opts.workstream;
         if (opts.includeSubtree) patch.includeSubtree = true;
@@ -1000,6 +1004,176 @@ export function registerSessionCommands(ctx: CliContext): void {
       }
       process.stdout.write(text);
     });
+  sessCmd
+    .command("tag <sessionId>")
+    .description("Add, remove, or set normalized tags on a session")
+    .option("--add <tag>", "Add a tag (repeatable or comma-separated)", collectRepeatableOption, [] as string[])
+    .option("--remove <tag>", "Remove a tag (repeatable or comma-separated)", collectRepeatableOption, [] as string[])
+    .option("--set <csv>", "Replace all tags with a comma-separated list (empty clears)")
+    .action(
+      async (
+        sessionId: string,
+        opts: { add?: string[]; remove?: string[]; set?: string },
+      ) => {
+        const g = program.opts<{ json: boolean }>();
+        const sid = sessionId.trim();
+        const addList = (opts.add ?? []).flatMap((v) => splitCsv(v) ?? []);
+        const removeList = (opts.remove ?? []).flatMap((v) => splitCsv(v) ?? []);
+        let nextTags: string[];
+
+        if (opts.set !== undefined) {
+          nextTags = splitCsv(opts.set) ?? [];
+        } else {
+          if (addList.length === 0 && removeList.length === 0) {
+            throw new Error("Provide at least one of --add <tag>, --remove <tag>, or --set <csv>.");
+          }
+          const current = (await hubApi(`/api/v1/sessions/${encodeURIComponent(sid)}`)) as {
+            session?: { tags?: string[] };
+          };
+          const removeSet = new Set(
+            removeList.map((t) => t.trim().replace(/\s+/g, "-").toLowerCase()).filter(Boolean),
+          );
+          const merged = [
+            ...(Array.isArray(current.session?.tags) ? current.session!.tags : []),
+            ...addList,
+          ];
+          nextTags = merged.filter((t) => {
+            const norm = t.trim().replace(/\s+/g, "-").toLowerCase();
+            return norm.length > 0 && !removeSet.has(norm);
+          });
+        }
+
+        const updated = (await hubApi(`/api/v1/sessions/${encodeURIComponent(sid)}`, {
+          method: "PATCH",
+          body: JSON.stringify({ tags: nextTags }),
+        })) as { session?: { tags?: string[] } };
+        printOut(
+          {
+            ...updated,
+            tags: updated.session?.tags ?? nextTags,
+          },
+          g.json,
+        );
+      },
+    );
+
+  sessCmd
+    .command("bulk")
+    .description("Perform safe bulk operations on up to 100 sessions with partial-skip reporting")
+    .requiredOption("--action <action>", "archive|unarchive|delete|add_tag|remove_tag")
+    .requiredOption("--ids <csv>", "Comma-separated session IDs (1..100)")
+    .option("--tag <tag>", "Tag name (required for add_tag / remove_tag)")
+    .option("--cancel-pending-wakeups", "Cancel pending wakeups when archiving", false)
+    .action(
+      async (opts: {
+        action: string;
+        ids: string;
+        tag?: string;
+        cancelPendingWakeups?: boolean;
+      }) => {
+        const g = program.opts<{ json: boolean }>();
+        const sessionIds = splitCsv(opts.ids) ?? [];
+        if (sessionIds.length === 0) {
+          throw new Error("--ids must contain at least one session ID");
+        }
+        const action = String(opts.action).trim();
+        printOut(
+          await hubApi("/api/v1/sessions/bulk", {
+            method: "POST",
+            body: JSON.stringify({
+              sessionIds,
+              action,
+              ...(opts.tag ? { tag: String(opts.tag).trim() } : {}),
+              ...(opts.cancelPendingWakeups ? { cancelPendingWakeups: true } : {}),
+            }),
+          }),
+          g.json,
+        );
+      },
+    );
+
+  const bookmarksCmd = program
+    .command("bookmarks")
+    .alias("bookmark")
+    .description("Manage server-synced per-turn bookmarks");
+  bookmarksCmd
+    .command("list")
+    .description("List turn bookmarks (optionally filtered by session or query)")
+    .option("--session <sessionId>", "Filter bookmarks by session ID")
+    .option("-q, --query <q>", "Filter bookmarks by note or session title")
+    .option("--limit <n>", "Maximum bookmarks to return", "200")
+    .action(async (opts: { session?: string; query?: string; limit?: string }) => {
+      const g = program.opts<{ json: boolean }>();
+      const qs = new URLSearchParams();
+      if (opts.session) qs.set("sessionId", String(opts.session).trim());
+      if (opts.query) qs.set("q", String(opts.query).trim());
+      if (opts.limit !== undefined) {
+        qs.set("limit", String(parseBoundedIntOption(opts.limit, "--limit", 1, 500)));
+      }
+      const suffix = qs.toString() ? `?${qs.toString()}` : "";
+      printOut(await hubApi(`/api/v1/bookmarks${suffix}`), g.json);
+    });
+  bookmarksCmd
+    .command("add [sessionId] [turnIndex]")
+    .description("Add or update a server-synced turn bookmark")
+    .option("--session <sessionId>", "Target session ID")
+    .option("--turn <n>", "Turn index (non-negative integer)")
+    .option("--note <text>", "Optional bookmark note")
+    .action(
+      async (
+        sessionIdArg: string | undefined,
+        turnIndexArg: string | undefined,
+        opts: { session?: string; turn?: string; note?: string },
+      ) => {
+        const g = program.opts<{ json: boolean }>();
+        const sid = (opts.session ?? sessionIdArg ?? "").trim();
+        const rawTurn = opts.turn ?? turnIndexArg;
+        if (!sid) throw new Error("sessionId is required (`--session <sessionId>` or positional)");
+        if (rawTurn === undefined) {
+          throw new Error("turnIndex is required (`--turn <n>` or positional)");
+        }
+        const turnIndex = parseNonNegativeIntOption(String(rawTurn), "--turn");
+        printOut(
+          await hubApi(`/api/v1/sessions/${encodeURIComponent(sid)}/bookmarks`, {
+            method: "POST",
+            body: JSON.stringify({
+              turnIndex,
+              ...(opts.note !== undefined ? { note: String(opts.note) } : {}),
+            }),
+          }),
+          g.json,
+        );
+      },
+    );
+  bookmarksCmd
+    .command("remove [sessionId] [turnIndex]")
+    .description("Remove a server-synced turn bookmark")
+    .option("--session <sessionId>", "Target session ID")
+    .option("--turn <n>", "Turn index (non-negative integer)")
+    .action(
+      async (
+        sessionIdArg: string | undefined,
+        turnIndexArg: string | undefined,
+        opts: { session?: string; turn?: string },
+      ) => {
+        const g = program.opts<{ json: boolean }>();
+        const sid = (opts.session ?? sessionIdArg ?? "").trim();
+        const rawTurn = opts.turn ?? turnIndexArg;
+        if (!sid) throw new Error("sessionId is required (`--session <sessionId>` or positional)");
+        if (rawTurn === undefined) {
+          throw new Error("turnIndex is required (`--turn <n>` or positional)");
+        }
+        const turnIndex = parseNonNegativeIntOption(String(rawTurn), "--turn");
+        printOut(
+          await hubApi(
+            `/api/v1/sessions/${encodeURIComponent(sid)}/bookmarks/${encodeURIComponent(String(turnIndex))}`,
+            { method: "DELETE" },
+          ),
+          g.json,
+        );
+      },
+    );
+
   const approvalsCmd = program.command("approvals").description("Inspect pending L2 approval requests");
   approvalsCmd
     .command("list")

@@ -378,6 +378,7 @@ export interface SessionSummary {
   title?: string | null;
   archived?: boolean;
   pinned?: boolean;
+  tags?: string[];
   sidechatCanRun?: boolean;
   sidechatClosed?: boolean;
   firstUserPreview?: string | null;
@@ -6897,6 +6898,190 @@ export async function setSessionNativeConfigOption(
     {
       method: "POST",
       body: JSON.stringify({ configId, value }),
+    },
+  );
+}
+
+export type GlobalSearchEntityType =
+  | "sessions"
+  | "messages"
+  | "workstreams"
+  | "docs"
+  | "knowledge"
+  | "memory"
+  | "bookmarks";
+
+export type GlobalSearchHitType =
+  | "session"
+  | "message"
+  | "workstream"
+  | "doc"
+  | "knowledge"
+  | "memory"
+  | "bookmark";
+
+export interface GlobalSearchHitUnified {
+  type: GlobalSearchHitType;
+  id: string;
+  title: string;
+  snippet: string;
+  score: number;
+  updatedAt: number;
+  sessionId?: string;
+  workstreamId?: string;
+  slug?: string;
+  botId?: string;
+  turnIndex?: number;
+  role?: string;
+  tags?: string[];
+  knowledgeKind?: "skill" | "invariant" | "soul";
+  path?: string;
+  source?: string;
+  category?: string;
+  memoryKey?: string;
+  scope?: string;
+  note?: string;
+}
+
+export interface TurnBookmarkDto {
+  id: string;
+  sessionId: string;
+  turnIndex: number;
+  note: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export type BulkSessionsAction = "archive" | "unarchive" | "delete" | "add_tag" | "remove_tag";
+
+export type BulkSessionSkipReason = "ACTIVE_RUN" | "PENDING_APPROVAL" | "NOT_FOUND";
+
+export interface BulkSessionsRequestDto {
+  sessionIds: string[];
+  action: BulkSessionsAction;
+  tag?: string;
+  cancelPendingWakeups?: boolean;
+}
+
+export interface BulkSessionsResultDto {
+  action: BulkSessionsAction;
+  succeededIds: string[];
+  skipped: Array<{
+    sessionId: string;
+    reason: BulkSessionSkipReason;
+  }>;
+}
+
+export interface UpdateSessionPatchDto {
+  title?: string | null;
+  archived?: boolean;
+  pinned?: boolean;
+  tags?: string[];
+  workstreamId?: string | null;
+  stageTag?: string | null;
+  contextMode?: SessionContextMode;
+  cancelPendingWakeups?: boolean;
+  includeSubtree?: boolean;
+}
+
+export async function fetchGlobalSearchUnified(
+  hubUrl: string,
+  params: {
+    q: string;
+    types?: readonly GlobalSearchEntityType[];
+    limit?: number;
+    botId?: string;
+    workstreamId?: string;
+    tag?: string;
+    includeArchived?: boolean;
+    signal?: AbortSignal;
+  },
+): Promise<{ hits: GlobalSearchHitUnified[] }> {
+  const qs = new URLSearchParams();
+  qs.set("q", params.q);
+  if (params.types && params.types.length > 0) qs.set("types", params.types.join(","));
+  if (typeof params.limit === "number") qs.set("limit", String(params.limit));
+  if (params.botId) qs.set("botId", params.botId);
+  if (params.workstreamId) qs.set("workstreamId", params.workstreamId);
+  if (params.tag) qs.set("tag", params.tag);
+  if (params.includeArchived !== undefined) qs.set("includeArchived", String(params.includeArchived));
+  return await hubFetch<{ hits: GlobalSearchHitUnified[] }>(
+    hubUrl,
+    `/api/v1/search/global?${qs.toString()}`,
+    params.signal ? { signal: params.signal } : undefined,
+  );
+}
+
+export async function fetchBookmarks(
+  hubUrl: string,
+  opts?: { sessionId?: string; q?: string; limit?: number; signal?: AbortSignal },
+): Promise<{ bookmarks: TurnBookmarkDto[] }> {
+  const qs = new URLSearchParams();
+  if (opts?.sessionId) qs.set("sessionId", opts.sessionId);
+  if (opts?.q) qs.set("q", opts.q);
+  if (typeof opts?.limit === "number") qs.set("limit", String(opts.limit));
+  const queryStr = qs.toString();
+  return await hubFetch<{ bookmarks: TurnBookmarkDto[] }>(
+    hubUrl,
+    `/api/v1/bookmarks${queryStr ? `?${queryStr}` : ""}`,
+    opts?.signal ? { signal: opts.signal } : undefined,
+  );
+}
+
+export async function upsertBookmarkApi(
+  hubUrl: string,
+  sessionId: string,
+  turnIndex: number,
+  note?: string,
+): Promise<{ bookmark: TurnBookmarkDto }> {
+  return await hubFetch<{ bookmark: TurnBookmarkDto }>(
+    hubUrl,
+    `/api/v1/sessions/${encodeURIComponent(sessionId)}/bookmarks`,
+    {
+      method: "POST",
+      body: JSON.stringify({
+        turnIndex,
+        ...(note !== undefined ? { note } : {}),
+      }),
+    },
+  );
+}
+
+export async function deleteBookmarkApi(
+  hubUrl: string,
+  sessionId: string,
+  turnIndex: number,
+): Promise<{ ok: true; deleted: boolean }> {
+  return await hubFetch<{ ok: true; deleted: boolean }>(
+    hubUrl,
+    `/api/v1/sessions/${encodeURIComponent(sessionId)}/bookmarks/${encodeURIComponent(String(turnIndex))}`,
+    {
+      method: "DELETE",
+    },
+  );
+}
+
+export async function bulkSessionsApi(
+  hubUrl: string,
+  req: BulkSessionsRequestDto,
+): Promise<BulkSessionsResultDto> {
+  return await hubFetch<BulkSessionsResultDto>(hubUrl, "/api/v1/sessions/bulk", {
+    method: "POST",
+    body: JSON.stringify(req),
+  });
+}
+
+export async function updateSessionApi(
+  hubUrl: string,
+  sessionId: string,
+  patch: UpdateSessionPatchDto,
+): Promise<{ session: SessionSummary }> {
+  return await hubFetch<{ session: SessionSummary }>(
+    hubUrl,
+    `/api/v1/sessions/${encodeURIComponent(sessionId)}`,
+    {
+      method: "PATCH",
+      body: JSON.stringify(patch),
     },
   );
 }

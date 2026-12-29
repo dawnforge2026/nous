@@ -13,6 +13,7 @@ import type {
   BrowserProfileMeta,
   BrowserProfileMetaUpsert,
   BrowserTakeoverRecord,
+  BulkSessionsResult,
   CanonicalTurnEvent,
   ChildReportMeta,
   ClientDeviceRecord,
@@ -78,6 +79,7 @@ import type {
   TaskTraceResponse,
   TerminalAttentionRecord,
   TerminalStatusEntry,
+  TurnBookmark,
   UpsertDevicePushChannelInput,
   WorkstreamCreateInput,
   WorkstreamDoc,
@@ -103,6 +105,13 @@ import {
   type ListApprovalGrantsFilter,
   type UpsertApprovalGrantParams,
 } from "./orchestrator/approval-grants.js";
+import {
+  BookmarksTagsService,
+  type BulkOperateSessionsParams,
+  type DeleteTurnBookmarkParams,
+  type ListTurnBookmarksOptions,
+  type UpsertTurnBookmarkParams,
+} from "./orchestrator/bookmarks-tags.js";
 import { BotProjectService } from "./orchestrator/bots-projects.js";
 import { BrowserTakeoverService } from "./orchestrator/browser-takeovers.js";
 import {
@@ -435,6 +444,7 @@ export class CoreOrchestrator {
   private readonly mobileDevicesSync: MobileDevicesSyncService;
   private readonly costBudgets: CostBudgetService;
   private readonly memoryStats: MemoryStatsService;
+  private readonly bookmarksTags: BookmarksTagsService;
   private readonly sessionLifecycleListeners = new Set<(evt: SessionLifecycleEvent) => void>();
 
   private get liveStepUsageBySession() {
@@ -606,6 +616,13 @@ export class CoreOrchestrator {
       getWorkstream: (id) => this.workstreams.getWorkstream(id),
     });
     this.memoryStats = new MemoryStatsService(this.ctx);
+    this.bookmarksTags = new BookmarksTagsService(this.ctx, {
+      getSession: (sessionId) => this.sessions.getSession(sessionId),
+      updateSession: (sessionId, patch) => this.updateSession(sessionId, patch),
+      deleteSession: (sessionId) => this.deleteSession(sessionId),
+      cancelPendingWakeupsForSessions: (sessionIds) =>
+        this.channelsCronDrafts.cancelPendingWakeupsForSessions(sessionIds),
+    });
     this.backfillAutoSessionTitles();
   }
 
@@ -1055,6 +1072,7 @@ export class CoreOrchestrator {
       baseRef?: string | null;
       currentModeId?: string | null;
       extraConfigOptions?: Record<string, string> | null;
+      tags?: string[];
     },
   ): SessionRecord | null {
     const prev = patch.archived === true ? this.sessions.getSession(sessionId) : null;
@@ -1117,6 +1135,22 @@ export class CoreOrchestrator {
       }
     }
     return res;
+  }
+
+  public listTurnBookmarks(opts?: ListTurnBookmarksOptions): TurnBookmark[] {
+    return this.bookmarksTags.listTurnBookmarks(opts);
+  }
+
+  public upsertTurnBookmark(params: UpsertTurnBookmarkParams): TurnBookmark {
+    return this.bookmarksTags.upsertTurnBookmark(params);
+  }
+
+  public deleteTurnBookmark(params: DeleteTurnBookmarkParams): { deleted: boolean } {
+    return this.bookmarksTags.deleteTurnBookmark(params);
+  }
+
+  public bulkOperateSessions(params: BulkOperateSessionsParams): BulkSessionsResult {
+    return this.bookmarksTags.bulkOperateSessions(params);
   }
 
   public backfillAutoSessionTitles(): number { return this.sessions.backfillAutoSessionTitles(); }

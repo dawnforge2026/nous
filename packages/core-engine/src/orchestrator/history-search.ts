@@ -1,5 +1,9 @@
 import {
+  normalizeSessionTag,
+  normalizeSessionTags,
   normalizeSubagentErrorToolName,
+  type GlobalSearchEntityType,
+  type GlobalSearchHitDto,
   type SubagentErrorGroup,
   type SubagentStatus,
   type SubagentSummaryRecord,
@@ -127,29 +131,17 @@ function parseErrorGroupsArray(raw: unknown): SubagentErrorGroup[] | undefined {
   return out.length > 0 ? out : undefined;
 }
 
-export type GlobalSearchEntityType = "sessions" | "messages" | "workstreams" | "docs";
+export type { GlobalSearchEntityType };
 
-export interface GlobalSearchHit {
-  type: "session" | "message" | "workstream" | "doc";
-  id: string;
-  title: string;
-  snippet: string;
-  score: number;
-  updatedAt: number;
-  sessionId?: string;
-  workstreamId?: string;
-  slug?: string;
-  botId?: string;
-  turnIndex?: number;
-  role?: string;
-}
+export type GlobalSearchHit = GlobalSearchHitDto;
 
 export interface GlobalSearchOptions {
   types?: GlobalSearchEntityType[];
   limit?: number;
+  includeArchived?: boolean;
   botId?: string;
   workstreamId?: string;
-  includeArchived?: boolean;
+  tag?: string;
 }
 
 export class HistorySearchService {
@@ -1182,14 +1174,26 @@ export class HistorySearchService {
     const types = new Set<GlobalSearchEntityType>(
       opts.types && opts.types.length > 0
         ? opts.types
-        : ["sessions", "messages", "workstreams", "docs"],
+        : ["sessions", "messages", "workstreams", "docs", "bookmarks"],
     );
     const includeArchived = opts.includeArchived !== false;
-    const botIdFilter = opts.botId?.trim() || undefined;
-    const workstreamIdFilter = opts.workstreamId?.trim() || undefined;
+    const filterBotId = opts.botId?.trim() || undefined;
+    const filterWorkstreamId = opts.workstreamId?.trim() || undefined;
+    const filterTag = opts.tag ? normalizeSessionTag(opts.tag) : null;
     const lowerQuery = trimmed.toLowerCase();
     const snippetTokens = [trimmed, ...tokens].slice(0, 16);
     const hits: GlobalSearchHit[] = [];
+
+    const parseTagsJson = (raw: unknown): string[] => {
+      if (typeof raw !== "string" || !raw.trim()) return [];
+      try {
+        const parsed = JSON.parse(raw) as unknown;
+        if (!Array.isArray(parsed)) return [];
+        return normalizeSessionTags(parsed.filter((v): v is string => typeof v === "string"));
+      } catch {
+        return [];
+      }
+    };
 
     const scoreTitleAndBody = (title: string, body: string, baseScore: number): number => {
       const lowerTitle = title.toLowerCase();
@@ -1205,33 +1209,33 @@ export class HistorySearchService {
     if (types.has("sessions")) {
       const clauses = tokens.map(
         () =>
-          "(COALESCE(title, '') LIKE ? ESCAPE '\\' OR COALESCE(continuity_brief, '') LIKE ? ESCAPE '\\' OR COALESCE(first_user_preview, '') LIKE ? ESCAPE '\\' OR COALESCE(last_message_preview, '') LIKE ? ESCAPE '\\')",
+          "(COALESCE(title, '') LIKE ? ESCAPE '\\' OR COALESCE(continuity_brief, '') LIKE ? ESCAPE '\\' OR COALESCE(first_user_preview, '') LIKE ? ESCAPE '\\' OR COALESCE(last_message_preview, '') LIKE ? ESCAPE '\\' OR COALESCE(tags_json, '[]') LIKE ? ESCAPE '\\')",
       );
       const args: Array<string | number> = [];
       for (const tok of tokens) {
         const pat = `%${escapeSqlLike(tok)}%`;
-        args.push(pat, pat, pat, pat);
+        args.push(pat, pat, pat, pat, pat);
       }
       if (!includeArchived) {
         clauses.push("archived = 0");
       }
-      if (botIdFilter) {
+      if (filterBotId) {
         clauses.push("bot_id = ?");
-        args.push(botIdFilter);
+        args.push(filterBotId);
       }
-      if (workstreamIdFilter) {
+      if (filterWorkstreamId) {
         clauses.push("workstream_id = ?");
-        args.push(workstreamIdFilter);
+        args.push(filterWorkstreamId);
       }
       const sessRows = this.ctx.coreDb.db
         .prepare(
-          `SELECT id, bot_id, workstream_id, title, continuity_brief, first_user_preview, last_message_preview, updated_at
+          `SELECT id, bot_id, workstream_id, title, continuity_brief, first_user_preview, last_message_preview, tags_json, updated_at
            FROM sessions
            WHERE ${clauses.join(" AND ")}
            ORDER BY updated_at DESC
            LIMIT ?`,
         )
-        .all(...args, safeLimit * 2) as Array<{
+        .all(...args, safeLimit * 3) as Array<{
         id: string;
         bot_id: string;
         workstream_id: string | null;
@@ -1239,12 +1243,21 @@ export class HistorySearchService {
         continuity_brief: string | null;
         first_user_preview: string | null;
         last_message_preview: string | null;
+        tags_json: string | null;
         updated_at: number;
       }>;
 
       for (const s of sessRows) {
+        const tags = parseTagsJson(s.tags_json);
+        if (filterTag && !tags.includes(filterTag)) continue;
         const title = s.title?.trim() || s.id;
-        const body = [s.title ?? "", s.continuity_brief ?? "", s.first_user_preview ?? "", s.last_message_preview ?? ""]
+        const body = [
+          s.title ?? "",
+          tags.join(" "),
+          s.continuity_brief ?? "",
+          s.first_user_preview ?? "",
+          s.last_message_preview ?? "",
+        ]
           .filter(Boolean)
           .join(" ");
         hits.push({
@@ -1253,6 +1266,7 @@ export class HistorySearchService {
           sessionId: s.id,
           botId: s.bot_id,
           ...(s.workstream_id ? { workstreamId: s.workstream_id } : {}),
+          ...(tags.length > 0 ? { tags } : {}),
           title,
           snippet: buildBoundaryAwareSnippet(body, snippetTokens),
           score: scoreTitleAndBody(title, body, 50),
@@ -1264,19 +1278,26 @@ export class HistorySearchService {
     if (types.has("messages")) {
       const msgHits = this.searchHistory(trimmed, safeLimit * 2, {
         includeArchived,
-        ...(botIdFilter ? { botId: botIdFilter } : {}),
-        ...(workstreamIdFilter ? { workstreamId: workstreamIdFilter } : {}),
+        ...(filterBotId ? { botId: filterBotId } : {}),
+        ...(filterWorkstreamId ? { workstreamId: filterWorkstreamId } : {}),
       });
-      const updatedMap = new Map<string, number>();
+      const sessMetaMap = new Map<string, { updatedAt: number; tags: string[] }>();
       if (msgHits.length > 0) {
         const ids = [...new Set(msgHits.map((m) => m.sessionId))];
         const placeholders = ids.map(() => "?").join(", ");
         const uRows = this.ctx.coreDb.db
-          .prepare(`SELECT id, updated_at FROM sessions WHERE id IN (${placeholders})`)
-          .all(...ids) as Array<{ id: string; updated_at: number }>;
-        for (const u of uRows) updatedMap.set(u.id, Number(u.updated_at));
+          .prepare(`SELECT id, updated_at, tags_json FROM sessions WHERE id IN (${placeholders})`)
+          .all(...ids) as Array<{ id: string; updated_at: number; tags_json: string | null }>;
+        for (const u of uRows) {
+          sessMetaMap.set(u.id, {
+            updatedAt: Number(u.updated_at),
+            tags: parseTagsJson(u.tags_json),
+          });
+        }
       }
       for (const m of msgHits) {
+        const meta = sessMetaMap.get(m.sessionId);
+        if (filterTag && !(meta?.tags.includes(filterTag))) continue;
         const title = m.sessionTitle?.trim() || m.sessionId;
         hits.push({
           type: "message",
@@ -1285,15 +1306,94 @@ export class HistorySearchService {
           botId: m.botId,
           turnIndex: m.turnIndex,
           role: m.role,
+          ...(meta && meta.tags.length > 0 ? { tags: meta.tags } : {}),
           title,
           snippet: m.snippet,
           score: scoreTitleAndBody(title, m.content, 40),
-          updatedAt: updatedMap.get(m.sessionId) ?? 0,
+          updatedAt: meta?.updatedAt ?? 0,
         });
       }
     }
 
-    if (types.has("workstreams")) {
+    if (types.has("bookmarks")) {
+      const bClauses: string[] = [];
+      const bArgs: Array<string | number> = [];
+      if (!includeArchived) {
+        bClauses.push("COALESCE(s.archived, 0) = 0");
+      }
+      if (filterBotId) {
+        bClauses.push("s.bot_id = ?");
+        bArgs.push(filterBotId);
+      }
+      if (filterWorkstreamId) {
+        bClauses.push("s.workstream_id = ?");
+        bArgs.push(filterWorkstreamId);
+      }
+      const bWhere = bClauses.length > 0 ? `WHERE ${bClauses.join(" AND ")}` : "";
+      const bookmarkRows = this.ctx.coreDb.db
+        .prepare(
+          `SELECT b.id, b.session_id, b.turn_index, b.note, b.updated_at,
+                  s.bot_id, s.workstream_id, s.title AS session_title, s.tags_json
+           FROM turn_bookmarks b
+           JOIN sessions s ON s.id = b.session_id
+           ${bWhere}
+           ORDER BY b.updated_at DESC
+           LIMIT 300`,
+        )
+        .all(...bArgs) as Array<{
+        id: string;
+        session_id: string;
+        turn_index: number;
+        note: string;
+        updated_at: number;
+        bot_id: string;
+        workstream_id: string | null;
+        session_title: string | null;
+        tags_json: string | null;
+      }>;
+
+      const findTurnSnippet = this.ctx.coreDb.db.prepare(
+        `SELECT content FROM session_fts
+         WHERE session_id = ? AND turn_index = ?
+         LIMIT 4`,
+      );
+
+      for (const b of bookmarkRows) {
+        const tags = parseTagsJson(b.tags_json);
+        if (filterTag && !tags.includes(filterTag)) continue;
+        const sessionTitle = b.session_title?.trim() || b.session_id;
+        const turnTexts = (
+          findTurnSnippet.all(b.session_id, b.turn_index) as Array<{ content: string }>
+        )
+          .map((r) => r.content)
+          .join(" ");
+        const combined = [b.note, sessionTitle, tags.join(" "), turnTexts].filter(Boolean).join(" ");
+        const lowerCombined = combined.toLowerCase();
+        if (!tokens.every((t) => lowerCombined.includes(t.toLowerCase()))) {
+          continue;
+        }
+        const title = b.note.trim()
+          ? `${sessionTitle} · Turn #${b.turn_index}`
+          : `${sessionTitle} · Turn #${b.turn_index}`;
+        const snippetSource = b.note.trim() ? `${b.note.trim()} — ${turnTexts || sessionTitle}` : (turnTexts || sessionTitle);
+        hits.push({
+          type: "bookmark",
+          id: b.id,
+          sessionId: b.session_id,
+          botId: b.bot_id,
+          ...(b.workstream_id ? { workstreamId: b.workstream_id } : {}),
+          ...(tags.length > 0 ? { tags } : {}),
+          turnIndex: Number(b.turn_index),
+          ...(b.note.trim() ? { note: b.note.trim() } : {}),
+          title,
+          snippet: buildBoundaryAwareSnippet(snippetSource, snippetTokens),
+          score: scoreTitleAndBody(b.note || sessionTitle, combined, 58),
+          updatedAt: Number(b.updated_at),
+        });
+      }
+    }
+
+    if (types.has("workstreams") && !filterTag) {
       const clauses = tokens.map(
         () =>
           "(title LIKE ? ESCAPE '\\' OR brief_md LIKE ? ESCAPE '\\' OR COALESCE(closure_summary, '') LIKE ? ESCAPE '\\')",
@@ -1306,15 +1406,15 @@ export class HistorySearchService {
       if (!includeArchived) {
         clauses.push("status = 'active'");
       }
-      if (workstreamIdFilter) {
+      if (filterWorkstreamId) {
         clauses.push("id = ?");
-        args.push(workstreamIdFilter);
+        args.push(filterWorkstreamId);
       }
-      if (botIdFilter) {
+      if (filterBotId) {
         clauses.push(
           "EXISTS (SELECT 1 FROM sessions s WHERE s.workstream_id = workstreams.id AND s.bot_id = ?)",
         );
-        args.push(botIdFilter);
+        args.push(filterBotId);
       }
       const wsRows = this.ctx.coreDb.db
         .prepare(
@@ -1345,7 +1445,7 @@ export class HistorySearchService {
       }
     }
 
-    if (types.has("docs")) {
+    if (types.has("docs") && !filterTag) {
       const clauses = tokens.map(
         () => "(d.slug LIKE ? ESCAPE '\\' OR d.title LIKE ? ESCAPE '\\' OR d.content_md LIKE ? ESCAPE '\\')",
       );
@@ -1357,15 +1457,15 @@ export class HistorySearchService {
       if (!includeArchived) {
         clauses.push("w.status = 'active'");
       }
-      if (workstreamIdFilter) {
+      if (filterWorkstreamId) {
         clauses.push("d.workstream_id = ?");
-        args.push(workstreamIdFilter);
+        args.push(filterWorkstreamId);
       }
-      if (botIdFilter) {
+      if (filterBotId) {
         clauses.push(
           "EXISTS (SELECT 1 FROM sessions s WHERE s.workstream_id = d.workstream_id AND s.bot_id = ?)",
         );
-        args.push(botIdFilter);
+        args.push(filterBotId);
       }
       const docRows = this.ctx.coreDb.db
         .prepare(

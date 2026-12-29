@@ -157,6 +157,12 @@ nous session update --session <sessionId> --title "Release readiness review" --p
 nous session update --session <sessionId> --workstream <workstreamId|clear> [--include-subtree] --stage review --context-mode minimal --json
 nous session update --session <sessionId> --archive --json
 nous session delete --session <sessionId> --json
+# Session Tags, Safe Bulk Operations & Server-Synced Turn Bookmarks
+nous session tag <sessionId> [--add <tag>...] [--remove <tag>...] [--set <csv>] --json   # alias: nous sessions tag
+nous session bulk --action archive|unarchive|delete|add_tag|remove_tag --ids <id1,id2,...> [--tag <tag>] [--cancel-pending-wakeups] --json   # alias: nous sessions bulk
+nous bookmarks list [--session <sessionId>] [--query <q>] [--limit <n>] --json
+nous bookmarks add --session <sessionId> --turn <n> [--note "<text>"] --json
+nous bookmarks remove --session <sessionId> --turn <n> --json
 # Unified ACP Native Slash Commands, Modes, Extra ConfigOptions & Compact–Rollover Synergy
 nous session commands <sessionId> --json                          # GET /api/v1/sessions/:id/native-capabilities
 nous session mode <sessionId> <modeId> --json                     # POST /api/v1/sessions/:id/mode (403 on L0 write modes)

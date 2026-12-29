@@ -341,6 +341,7 @@ function AppShell() {
       onConnectLocalProfile={conn.handleConnectLocalProfile}
       onConnectSavedHub={conn.handleConnectSavedHub}
       onDisconnect={conn.handleDisconnect}
+      onRefreshSessions={conn.refreshSessions}
     />
   );
 

@@ -1,6 +1,13 @@
 import { useCallback, useSyncExternalStore } from "react";
+import {
+  deleteBookmarkApi,
+  fetchBookmarks,
+  upsertBookmarkApi,
+  type TurnBookmarkDto,
+} from "./api.js";
 
 export const TURN_BOOKMARKS_STORAGE_KEY = "nous.turn.bookmarks.v1";
+export const TURN_BOOKMARKS_MIGRATED_PREFIX = "nous.turn.bookmarks.migrated.v1:";
 export const TURN_BOOKMARKS_EVENT = "nous:turn-bookmarks-changed";
 export const TURN_BOOKMARKS_MAX_SESSIONS = 100;
 export const TURN_BOOKMARKS_MAX_PER_SESSION = 200;
@@ -21,8 +28,22 @@ type PersistedBookmarkStore = Record<string, SessionTurnBookmarksRecord>;
 export interface TurnBookmarksChangeDetail {
   sessionId: string;
   turnIndex?: number;
-  action: "add" | "remove" | "clear";
+  action: "add" | "remove" | "clear" | "sync";
 }
+
+export interface TurnBookmarksSyncAdapter {
+  fetchBookmarks: (hubUrl: string, opts?: { sessionId?: string }) => Promise<{ bookmarks: TurnBookmarkDto[] }>;
+  upsertBookmark: (hubUrl: string, sessionId: string, turnIndex: number, note?: string) => Promise<{ bookmark: TurnBookmarkDto }>;
+  deleteBookmark: (hubUrl: string, sessionId: string, turnIndex: number) => Promise<{ ok: true; deleted: boolean }>;
+}
+
+const defaultSyncAdapter: TurnBookmarksSyncAdapter = {
+  fetchBookmarks: (hubUrl, opts) => fetchBookmarks(hubUrl, opts),
+  upsertBookmark: (hubUrl, sessionId, turnIndex, note) =>
+    upsertBookmarkApi(hubUrl, sessionId, turnIndex, note),
+  deleteBookmark: (hubUrl, sessionId, turnIndex) =>
+    deleteBookmarkApi(hubUrl, sessionId, turnIndex),
+};
 
 const listeners = new Set<() => void>();
 const EMPTY_SET: ReadonlySet<number> = new Set<number>();
@@ -34,6 +55,13 @@ let storeVersion = 0;
 let snapshotCacheVersion = -1;
 const sessionSetCache = new Map<string, Set<number>>();
 let windowListenersAttached = false;
+
+// Hub sync state
+let activeHubUrl: string | null = null;
+const unsupportedHubUrls = new Set<string>();
+const migratedHubUrls = new Set<string>();
+const inFlightSyncByHub = new Map<string, Promise<void>>();
+let syncAdapter: TurnBookmarksSyncAdapter = defaultSyncAdapter;
 
 function getSafeStorage(): Storage | null {
   try {
@@ -55,6 +83,40 @@ function normalizeSessionId(sessionId: string): string {
 
 function isValidTurnIndex(turnIndex: number): boolean {
   return typeof turnIndex === "number" && Number.isInteger(turnIndex) && turnIndex >= 0;
+}
+
+function isHttp404Error(err: unknown): boolean {
+  if (!(err instanceof Error)) return false;
+  const msg = err.message;
+  return /\b404\b/.test(msg) || /not\s+found/i.test(msg);
+}
+
+function normalizeHubKey(hubUrl: string | null | undefined): string | null {
+  if (typeof hubUrl !== "string") return null;
+  const clean = hubUrl.trim().replace(/\/+$/, "");
+  return clean.length > 0 ? clean : null;
+}
+
+function hasHubMigrated(hubKey: string): boolean {
+  if (migratedHubUrls.has(hubKey)) return true;
+  const storage = getSafeStorage();
+  if (!storage) return false;
+  try {
+    return storage.getItem(`${TURN_BOOKMARKS_MIGRATED_PREFIX}${hubKey}`) === "1";
+  } catch {
+    return false;
+  }
+}
+
+function markHubMigrated(hubKey: string): void {
+  migratedHubUrls.add(hubKey);
+  const storage = getSafeStorage();
+  if (!storage) return;
+  try {
+    storage.setItem(`${TURN_BOOKMARKS_MIGRATED_PREFIX}${hubKey}`, "1");
+  } catch {
+    // ignore storage quota errors
+  }
 }
 
 function parsePersistedStore(raw: string): Map<string, SessionTurnBookmarksRecord> {
@@ -237,6 +299,143 @@ function ensureWindowSyncListeners(): void {
 }
 
 /**
+ * Configures the active Hub URL used for optimistic server-synced bookmark writes.
+ */
+export function configureTurnBookmarksHub(hubUrl: string | null): void {
+  activeHubUrl = normalizeHubKey(hubUrl);
+}
+
+/**
+ * Syncs turn bookmarks with Hub `/api/v1/bookmarks`, performing a seamless one-time migration
+ * of any pre-existing `localStorage` bookmarks to Hub on first connect, while gracefully
+ * falling back to local-only mode if the connected Hub returns 404.
+ */
+export async function syncTurnBookmarksFromHub(
+  hubUrl: string,
+  opts?: { sessionId?: string },
+): Promise<{ synced: boolean; migratedCount: number; unsupported?: boolean }> {
+  const hubKey = normalizeHubKey(hubUrl);
+  if (!hubKey) return { synced: false, migratedCount: 0 };
+  activeHubUrl = hubKey;
+
+  if (unsupportedHubUrls.has(hubKey)) {
+    return { synced: false, migratedCount: 0, unsupported: true };
+  }
+
+  const dedupKey = opts?.sessionId ? `${hubKey}::${opts.sessionId}` : hubKey;
+  let migratedCount = 0;
+
+  const runSync = async (): Promise<void> => {
+    syncFromStorageIfChanged();
+    let remoteRes: { bookmarks: TurnBookmarkDto[] };
+    try {
+      remoteRes = await syncAdapter.fetchBookmarks(hubKey, opts?.sessionId ? { sessionId: opts.sessionId } : undefined);
+    } catch (err) {
+      if (isHttp404Error(err)) {
+        unsupportedHubUrls.add(hubKey);
+      }
+      return;
+    }
+
+    const remoteBookmarks = Array.isArray(remoteRes.bookmarks) ? remoteRes.bookmarks : [];
+    const remoteKeys = new Set(remoteBookmarks.map((b) => `${b.sessionId}:${b.turnIndex}`));
+
+    // Seamless one-time migration of pre-existing localStorage bookmarks to Hub on full sync
+    if (!opts?.sessionId && !hasHubMigrated(hubKey)) {
+      const localItems: Array<{ sessionId: string; entry: TurnBookmarkEntry }> = [];
+      for (const [sid, rec] of memoryStore.entries()) {
+        for (const entry of Object.values(rec.entries)) {
+          if (!remoteKeys.has(`${sid}:${entry.turnIndex}`)) {
+            localItems.push({ sessionId: sid, entry });
+          }
+        }
+      }
+      for (const item of localItems) {
+        try {
+          const res = await syncAdapter.upsertBookmark(
+            hubKey,
+            item.sessionId,
+            item.entry.turnIndex,
+            item.entry.note,
+          );
+          remoteBookmarks.push(res.bookmark);
+          remoteKeys.add(`${res.bookmark.sessionId}:${res.bookmark.turnIndex}`);
+          migratedCount += 1;
+        } catch (err) {
+          if (isHttp404Error(err)) {
+            // Session may have been deleted on Hub or older Hub — skip gracefully
+            continue;
+          }
+        }
+      }
+      markHubMigrated(hubKey);
+    }
+
+    // Reconcile remote bookmarks into local mirror
+    if (opts?.sessionId) {
+      const sid = normalizeSessionId(opts.sessionId);
+      if (sid) {
+        const entries: Record<string, TurnBookmarkEntry> = {};
+        let maxUpdated = 0;
+        for (const b of remoteBookmarks) {
+          if (b.sessionId !== sid || !isValidTurnIndex(b.turnIndex)) continue;
+          const note = b.note?.trim() || undefined;
+          entries[String(b.turnIndex)] = {
+            turnIndex: b.turnIndex,
+            ...(note ? { note } : {}),
+            createdAt: b.createdAt,
+          };
+          maxUpdated = Math.max(maxUpdated, b.updatedAt || b.createdAt);
+        }
+        memoryStore.delete(sid);
+        if (Object.keys(entries).length > 0) {
+          memoryStore.set(sid, { entries, updatedAt: maxUpdated || Date.now() });
+        }
+        persistStore({ sessionId: sid, action: "sync" });
+      }
+    } else {
+      const bySession = new Map<string, SessionTurnBookmarksRecord>();
+      for (const b of remoteBookmarks) {
+        const sid = normalizeSessionId(b.sessionId);
+        if (!sid || !isValidTurnIndex(b.turnIndex)) continue;
+        const existing = bySession.get(sid) ?? { entries: {}, updatedAt: 0 };
+        const note = b.note?.trim() || undefined;
+        existing.entries[String(b.turnIndex)] = {
+          turnIndex: b.turnIndex,
+          ...(note ? { note } : {}),
+          createdAt: b.createdAt,
+        };
+        existing.updatedAt = Math.max(existing.updatedAt, b.updatedAt || b.createdAt);
+        bySession.set(sid, existing);
+      }
+      // Replace local mirror with server truth (retaining LRU order oldest -> newest)
+      const sortedSessions = [...bySession.entries()].sort(
+        (a, b) => a[1].updatedAt - b[1].updatedAt,
+      );
+      memoryStore = new Map(sortedSessions);
+      persistStore({ sessionId: "*", action: "sync" });
+    }
+  };
+
+  const existingPromise = inFlightSyncByHub.get(dedupKey);
+  if (existingPromise) {
+    await existingPromise;
+    return { synced: !unsupportedHubUrls.has(hubKey), migratedCount };
+  }
+
+  const p = runSync().finally(() => {
+    inFlightSyncByHub.delete(dedupKey);
+  });
+  inFlightSyncByHub.set(dedupKey, p);
+  await p;
+  return {
+    synced: !unsupportedHubUrls.has(hubKey),
+    migratedCount,
+    ...(unsupportedHubUrls.has(hubKey) ? { unsupported: true } : {}),
+  };
+}
+
+/**
  * Returns a fresh `Set<number>` of bookmarked turn indices for `sessionId`.
  */
 export function getSessionBookmarks(sessionId: string): Set<number> {
@@ -279,12 +478,14 @@ export function isTurnBookmarked(sessionId: string, turnIndex: number): boolean 
 
 /**
  * Toggles a per-turn bookmark in `sessionId`.
+ * Optimistically updates the local mirror and syncs in background with Hub when connected.
  * Returns `true` if the turn is now bookmarked, `false` if it was removed.
  */
 export function toggleTurnBookmark(
   sessionId: string,
   turnIndex: number,
   note?: string,
+  opts?: { hubUrl?: string },
 ): boolean {
   const sid = normalizeSessionId(sessionId);
   if (!sid || !isValidTurnIndex(turnIndex)) return false;
@@ -296,11 +497,11 @@ export function toggleTurnBookmark(
   const entries: Record<string, TurnBookmarkEntry> = existing ? { ...existing.entries } : {};
 
   let added: boolean;
+  const cleanNote = typeof note === "string" && note.trim() ? note.trim() : undefined;
   if (entries[key]) {
     delete entries[key];
     added = false;
   } else {
-    const cleanNote = typeof note === "string" && note.trim() ? note.trim() : undefined;
     entries[key] = {
       turnIndex,
       ...(cleanNote ? { note: cleanNote } : {}),
@@ -322,6 +523,22 @@ export function toggleTurnBookmark(
     turnIndex,
     action: added ? "add" : "remove",
   });
+
+  const targetHub = normalizeHubKey(opts?.hubUrl) ?? activeHubUrl;
+  if (targetHub && !unsupportedHubUrls.has(targetHub)) {
+    const op = added
+      ? syncAdapter.upsertBookmark(targetHub, sid, turnIndex, cleanNote)
+      : syncAdapter.deleteBookmark(targetHub, sid, turnIndex);
+    void op.catch((err) => {
+      if (isHttp404Error(err)) {
+        // Older Hub without bookmark endpoints — gracefully keep local mirror
+        if (err instanceof Error && /\/bookmarks/.test(err.message)) {
+          unsupportedHubUrls.add(targetHub);
+        }
+      }
+    });
+  }
+
   return added;
 }
 
@@ -332,12 +549,20 @@ export function clearSessionBookmarks(sessionId: string): void {
   const sid = normalizeSessionId(sessionId);
   if (!sid) return;
   syncFromStorageIfChanged();
-  if (!memoryStore.has(sid)) return;
+  const existing = memoryStore.get(sid);
+  if (!existing) return;
+  const turnIndices = Object.values(existing.entries).map((e) => e.turnIndex);
   memoryStore.delete(sid);
   persistStore({
     sessionId: sid,
     action: "clear",
   });
+  if (activeHubUrl && !unsupportedHubUrls.has(activeHubUrl)) {
+    const hub = activeHubUrl;
+    for (const ti of turnIndices) {
+      void syncAdapter.deleteBookmark(hub, sid, ti).catch(() => {});
+    }
+  }
 }
 
 /**
@@ -369,7 +594,7 @@ function getCachedSessionBookmarkSet(sessionId: string): ReadonlySet<number> {
 
 /**
  * React hook subscribed to persistent per-turn bookmarks for `sessionId`.
- * Automatically syncs across Split View panes and browser tabs.
+ * Automatically syncs across Split View panes, browser tabs, and Hub server state.
  */
 export function useSessionBookmarks(sessionId: string): ReadonlySet<number> {
   const getSnapshot = useCallback(
@@ -380,7 +605,14 @@ export function useSessionBookmarks(sessionId: string): ReadonlySet<number> {
 }
 
 /**
- * Resets internal memory cache (for isolated unit tests).
+ * Overrides the Hub sync adapter (for isolated unit tests).
+ */
+export function setTurnBookmarksSyncAdapterForTest(adapter?: TurnBookmarksSyncAdapter): void {
+  syncAdapter = adapter ?? defaultSyncAdapter;
+}
+
+/**
+ * Resets internal memory cache and Hub sync flags (for isolated unit tests).
  */
 export function resetTurnBookmarksMemoryForTest(): void {
   memoryStore = new Map();
@@ -388,4 +620,9 @@ export function resetTurnBookmarksMemoryForTest(): void {
   storeVersion += 1;
   snapshotCacheVersion = -1;
   sessionSetCache.clear();
+  activeHubUrl = null;
+  unsupportedHubUrls.clear();
+  migratedHubUrls.clear();
+  inFlightSyncByHub.clear();
+  syncAdapter = defaultSyncAdapter;
 }

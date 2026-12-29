@@ -25,4 +25,5 @@ export * from "./mobile.js";
 export * from "./cost-budget.js";
 export * from "./cli-quota.js";
 export * from "./native-capabilities.js";
+export * from "./bookmarks-tags.js";
 export * from "./rpc.js";

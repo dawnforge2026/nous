@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import {
   deriveSidechatTitle,
+  normalizeSessionTags,
   SessionContextModeSchema,
   type EffortLevel,
   type McpToolGroup,
@@ -403,6 +404,7 @@ export class SessionService {
       baseRef?: string | null;
       currentModeId?: string | null;
       extraConfigOptions?: Record<string, string> | null;
+      tags?: string[];
     },
   ): SessionRecord | null {
     const existing = this.getSession(sessionId);
@@ -464,6 +466,9 @@ export class SessionService {
       Object.keys(nextExtraConfigOptions).length > 0
         ? JSON.stringify(nextExtraConfigOptions)
         : null;
+    const nextTags =
+      patch.tags === undefined ? existing.tags : normalizeSessionTags(patch.tags);
+    const nextTagsJson = JSON.stringify(nextTags);
 
     const hasWorkspacePatch =
       patch.projectId !== undefined ||
@@ -584,7 +589,7 @@ export class SessionService {
           `UPDATE sessions
            SET title = ?, archived = ?, pinned = ?, workstream_id = ?, stage_tag = ?, context_mode = ?,
                project_id = ?, worktree_id = ?, worktree_path = ?, branch_name = ?,
-               current_mode_id = ?, extra_config_options_json = ?, updated_at = ?
+               current_mode_id = ?, extra_config_options_json = ?, tags_json = ?, updated_at = ?
            WHERE id = ?`,
         )
         .run(
@@ -600,6 +605,7 @@ export class SessionService {
           nextBranchName,
           nextCurrentModeId,
           nextExtraConfigOptionsJson,
+          nextTagsJson,
           now,
           sessionId,
         );
@@ -913,6 +919,9 @@ export class SessionService {
     const delRaceLanes = this.ctx.coreDb.db.prepare(
       "DELETE FROM session_race_lanes WHERE session_id = ?",
     );
+    const delBookmarks = this.ctx.coreDb.db.prepare(
+      "DELETE FROM turn_bookmarks WHERE session_id = ?",
+    );
     const clearRaceWinner = this.ctx.coreDb.db.prepare(
       "UPDATE session_races SET winner_session_id = NULL WHERE winner_session_id = ?",
     );
@@ -937,6 +946,7 @@ export class SessionService {
       clearRolledOverTo.run(id);
       clearForkedFrom.run(id);
       delRaceLanes.run(id);
+      delBookmarks.run(id);
       clearRaceWinner.run(id);
     }
     for (const id of sessionIds) {
