@@ -80,6 +80,15 @@ import {
   SubagentTranscriptReader,
   unwrapJsonQuotedString,
 } from "./subagent-transcript.js";
+import {
+  AcpWarmPool,
+  NEUTRAL_WARM_POOL_CWD_KEY,
+  computeCwdHashOrNeutral,
+  computeEnvFingerprint,
+  type AcpWarmPoolKey,
+  type WarmAcpClientRouter,
+  type WarmAcpHandle,
+} from "./acp-warm-pool.js";
 
 export interface AcpServerLaunchConfig {
   id: string;
@@ -117,6 +126,8 @@ export interface AcpServerLaunchConfig {
   idleTimeoutMs?: number;
   /** Maximum simultaneous warm processes per adapter (default 8). */
   maxWarmProcesses?: number;
+  /** Optional external pre-initialized Warm ACP Process Pool to eliminate cold-start `initialize` latency. */
+  warmPool?: AcpWarmPool;
 }
 
 export interface AcpApprovalPrompt {
@@ -305,6 +316,7 @@ interface WarmProcessEntry {
   childClosed: Promise<void>;
   cleanupSandbox: () => void;
   conn: acp.ClientConnection;
+  warmHandle?: WarmAcpHandle;
   capabilities: ProviderCapabilities;
   supportsNativeSystemPrompt: boolean;
   supportsAgyMetaSystemPrompt: boolean;
@@ -3126,11 +3138,22 @@ function collectOpenBlockingBackgroundCommands(
   return openBgCommands;
 }
 
-class AcpSetupTimeoutError extends Error {
+export class AcpSetupTimeoutError extends Error {
   public readonly isSetupTimeout = true;
-  constructor(message: string) {
+  public readonly operation: string;
+  public readonly timeoutMs: number;
+  public readonly elapsedMs: number;
+  public readonly providerId: string;
+  constructor(
+    message: string,
+    meta?: { operation?: string; timeoutMs?: number; elapsedMs?: number; providerId?: string },
+  ) {
     super(message);
     this.name = "AcpSetupTimeoutError";
+    this.operation = meta?.operation ?? "setup";
+    this.timeoutMs = meta?.timeoutMs ?? 0;
+    this.elapsedMs = meta?.elapsedMs ?? this.timeoutMs;
+    this.providerId = meta?.providerId ?? "";
   }
 }
 
@@ -3143,6 +3166,7 @@ export class AcpProviderAdapter {
   private readonly backgroundTaskHeartbeatProbeMs: number;
   private readonly idleTimeoutMs: number;
   private readonly maxWarmProcesses: number;
+  private readonly warmPool?: AcpWarmPool;
   private readonly pool = new Map<string, WarmProcessEntry>();
   private readonly drainingEntries = new Set<WarmProcessEntry>();
   private readonly pendingSpawns = new Map<
@@ -3169,7 +3193,11 @@ export class AcpProviderAdapter {
   }) => void;
   private latestProviderSnapshot: ProviderNativeCapabilitiesSnapshot | null = null;
 
-  constructor(private readonly config: AcpServerLaunchConfig) {
+  constructor(
+    private readonly config: AcpServerLaunchConfig,
+    opts?: { warmPool?: AcpWarmPool },
+  ) {
+    this.warmPool = opts?.warmPool ?? config.warmPool;
     this.initTimeoutMs = config.initializeTimeoutMs ?? 35_000;
     this.setupRpcTimeoutMs = config.setupRpcTimeoutMs ?? DEFAULT_SETUP_RPC_TIMEOUT_MS;
     const rawColdStartRetries = config.setupRpcColdStartRetries;
@@ -3209,6 +3237,99 @@ export class AcpProviderAdapter {
 
   public get warmProcessCount(): number {
     return this.pool.size;
+  }
+
+  /**
+   * Computes the deterministic `AcpWarmPoolKey` for this adapter and execution context.
+   */
+  public buildWarmPoolKey(opts: {
+    cwd?: string;
+    neutralCwd?: boolean;
+    sandbox?: SandboxSpec | null;
+    permissionLevel?: PermissionLevel;
+    acpPermissionPolicy?: AcpPermissionPolicy;
+    additionalReadDirs?: readonly string[];
+    suppressCliBypass?: boolean;
+  }): AcpWarmPoolKey {
+    const effectiveAcpPolicy: AcpPermissionPolicy =
+      opts.acpPermissionPolicy ?? this.config.acpPermissionPolicy ?? "auto_l1";
+    const suppressCliBypass = opts.suppressCliBypass === true;
+    const spawnArgs = resolveEffectiveSpawnArgs(
+      this.config,
+      opts.permissionLevel,
+      effectiveAcpPolicy,
+      opts.additionalReadDirs,
+      { ignoreMissingReadDirs: true, suppressCliBypass },
+    );
+    const cleanEnv = sanitizeAgentEnv(process.env, {
+      allowlistKeys: this.config.allowlistEnvKeys,
+      extraEnv: { NO_BROWSER: "1", ...this.config.extraEnv },
+    });
+    const envFingerprint = computeEnvFingerprint({
+      command: this.config.command,
+      args: spawnArgs,
+      env: cleanEnv,
+      sandbox: opts.sandbox,
+      permissionLevel: opts.permissionLevel,
+      acpPermissionPolicy: effectiveAcpPolicy,
+      suppressCliBypass,
+    });
+    const cwdHashOrNeutral = opts.neutralCwd
+      ? NEUTRAL_WARM_POOL_CWD_KEY
+      : computeCwdHashOrNeutral(opts.cwd);
+    return {
+      providerId: this.config.id,
+      cwdHashOrNeutral,
+      envFingerprint,
+    };
+  }
+
+  /**
+   * Pre-warms an already-`initialize`d ACP handle in the configured `warmPool` without blocking callers.
+   * Returns `false` if no `warmPool` is configured or the pool is disabled.
+   */
+  public prewarm(opts: {
+    cwd: string;
+    neutralCwd?: boolean;
+    sandbox?: SandboxSpec | null;
+    permissionLevel?: PermissionLevel;
+    acpPermissionPolicy?: AcpPermissionPolicy;
+    additionalReadDirs?: readonly string[];
+    suppressCliBypass?: boolean;
+    allowAdditional?: boolean;
+    signal?: AbortSignal;
+  }): Promise<boolean> {
+    if (!this.warmPool?.isEnabled) {
+      return Promise.resolve(false);
+    }
+    const effectiveAcpPolicy: AcpPermissionPolicy =
+      opts.acpPermissionPolicy ?? this.config.acpPermissionPolicy ?? "auto_l1";
+    const suppressCliBypass = opts.suppressCliBypass === true;
+    const spawnArgs = resolveEffectiveSpawnArgs(
+      this.config,
+      opts.permissionLevel,
+      effectiveAcpPolicy,
+      opts.additionalReadDirs,
+      { ignoreMissingReadDirs: true, suppressCliBypass },
+    );
+    const key = this.buildWarmPoolKey(opts);
+    return this.warmPool.prewarm(
+      key,
+      {
+        providerId: this.config.id,
+        command: this.config.command,
+        args: spawnArgs,
+        cwd: opts.cwd,
+        allowlistEnvKeys: this.config.allowlistEnvKeys,
+        extraEnv: this.config.extraEnv,
+        sandbox: opts.sandbox,
+        initializeTimeoutMs: this.initTimeoutMs,
+      },
+      {
+        allowAdditional: opts.allowAdditional,
+        signal: opts.signal,
+      },
+    );
   }
 
   public setNativeMetaListener(
@@ -4035,7 +4156,10 @@ export class AcpProviderAdapter {
         matching.push([key, entry]);
       }
     }
-    await Promise.allSettled(matching.map(([key, entry]) => this.evictProcess(key, entry)));
+    await Promise.allSettled([
+      ...matching.map(([key, entry]) => this.evictProcess(key, entry)),
+      ...(this.warmPool ? [this.warmPool.evictForPath(targetPath)] : []),
+    ]);
   }
 
   public async runTurn(opts: AcpRunTurnOptions): Promise<AcpTurnResult> {
@@ -4111,7 +4235,9 @@ export class AcpProviderAdapter {
 
         let acquired: WarmProcessEntry;
         try {
-          acquired = await this.acquireWarmProcess(poolKey, opts, spawnArgs);
+          acquired = await this.acquireWarmProcess(poolKey, opts, spawnArgs, {
+            skipWarmPool: attempt > 0,
+          });
         } catch (err) {
           if (err instanceof AcpTurnError) throw err;
           const classified = classifyProviderError(err, {
@@ -4912,6 +5038,7 @@ export class AcpProviderAdapter {
     poolKey: string,
     opts: AcpRunTurnOptions,
     spawnArgs: string[],
+    acquireOpts?: { skipWarmPool?: boolean },
   ): Promise<WarmProcessEntry> {
     const existing = this.pool.get(poolKey);
     if (
@@ -4952,6 +5079,13 @@ export class AcpProviderAdapter {
         opts.sandbox,
         spawnArgs,
         abortController.signal,
+        {
+          permissionLevel: opts.permissionLevel,
+          acpPermissionPolicy:
+            opts.acpPermissionPolicy ?? this.config.acpPermissionPolicy ?? "auto_l1",
+          suppressCliBypass: opts.suppressCliBypass === true,
+          skipWarmPool: acquireOpts?.skipWarmPool === true,
+        },
       ).finally(() => {
         if (this.pendingSpawns.get(poolKey) === record) {
           this.pendingSpawns.delete(poolKey);
@@ -5001,12 +5135,41 @@ export class AcpProviderAdapter {
     }
   }
 
+  private applyInitializeResponseToEntry(
+    entry: WarmProcessEntry,
+    init: acp.InitializeResponse,
+  ): void {
+    const caps = init.agentCapabilities as Record<string, unknown> | undefined;
+    const meta = (init as Record<string, unknown>)._meta as Record<string, unknown> | undefined;
+    const steeringMeta = meta?.steering as { supported?: boolean } | undefined;
+    const capsMeta = caps?._meta as Record<string, unknown> | undefined;
+    const agyMeta = capsMeta?.antigravity as Record<string, unknown> | undefined;
+    const agySysPrompt = agyMeta?.systemPrompt as Record<string, unknown> | undefined;
+    const sessCaps = caps?.sessionCapabilities as Record<string, unknown> | undefined;
+    const promptCaps = caps?.promptCapabilities as Record<string, unknown> | undefined;
+    entry.capabilities = extractHonestCapabilities(init);
+    entry.supportsNativeSystemPrompt = Boolean(sessCaps?.systemPrompt);
+    entry.supportsAgyMetaSystemPrompt = agySysPrompt?.append === true;
+    entry.supportsSessionResumeMethod = Boolean(sessCaps?.resume);
+    entry.supportsSessionLoadMethod = Boolean(caps?.loadSession);
+    entry.supportsSessionForkMethod = Boolean(sessCaps?.fork);
+    entry.supportsImagePrompt = Boolean(promptCaps?.image);
+    entry.supportsMetaSteeringRequest = Boolean(steeringMeta?.supported);
+    entry.supportsSessionSteerNotification = Boolean(sessCaps?.steer);
+  }
+
   private async spawnWarmProcess(
     poolKey: string,
     cwd: string,
     sandbox: SandboxSpec | null | undefined,
     spawnArgs: string[],
     spawnAbortSignal: AbortSignal,
+    warmOpts?: {
+      permissionLevel?: PermissionLevel;
+      acpPermissionPolicy?: AcpPermissionPolicy;
+      suppressCliBypass?: boolean;
+      skipWarmPool?: boolean;
+    },
   ): Promise<WarmProcessEntry> {
     // Enforce max warm pool size by evicting oldest idle entry
     if (this.pool.size >= this.maxWarmProcesses) {
@@ -5028,6 +5191,88 @@ export class AcpProviderAdapter {
       allowlistKeys: this.config.allowlistEnvKeys,
       extraEnv: { NO_BROWSER: "1", ...this.config.extraEnv },
     });
+
+    // Fast path: reuse an already-`initialize`d live handle from the optional AcpWarmPool
+    // (skipping external CLI cold spawn + `initialize` handshake completely).
+    if (this.warmPool?.isEnabled && !warmOpts?.skipWarmPool && !spawnAbortSignal.aborted) {
+      const envFingerprint = computeEnvFingerprint({
+        command: this.config.command,
+        args: spawnArgs,
+        env: cleanEnv,
+        sandbox,
+        permissionLevel: warmOpts?.permissionLevel,
+        acpPermissionPolicy: warmOpts?.acpPermissionPolicy,
+        suppressCliBypass: warmOpts?.suppressCliBypass,
+      });
+      const exactKey: AcpWarmPoolKey = {
+        providerId: this.config.id,
+        cwdHashOrNeutral: computeCwdHashOrNeutral(cwd),
+        envFingerprint,
+      };
+      let warmHandle = this.warmPool.acquire(exactKey);
+      if (!warmHandle && !sandbox) {
+        warmHandle = this.warmPool.acquire({
+          providerId: this.config.id,
+          cwdHashOrNeutral: NEUTRAL_WARM_POOL_CWD_KEY,
+          envFingerprint,
+        });
+      }
+      if (warmHandle) {
+        const warmEntry: WarmProcessEntry = {
+          key: poolKey,
+          cwd: warmHandle.cwd,
+          child: warmHandle.child,
+          pid: warmHandle.pid,
+          childClosed: warmHandle.childClosed,
+          cleanupSandbox: warmHandle.cleanupSandbox,
+          conn: warmHandle.conn,
+          warmHandle,
+          capabilities: { ...DEFAULT_CAPABILITIES },
+          supportsNativeSystemPrompt: false,
+          supportsAgyMetaSystemPrompt: false,
+          supportsSessionResumeMethod: false,
+          supportsSessionLoadMethod: false,
+          supportsSessionForkMethod: false,
+          supportsImagePrompt: false,
+          supportsMetaSteeringRequest: false,
+          supportsSessionSteerNotification: false,
+          stderrBuf: warmHandle.getStderrBuf(),
+          knownSessions: new Set(),
+          sessionHubMcpUrls: new Map(),
+          sessionConfigOptions: new Map(),
+          sessionModes: new Map(),
+          sessionAvailableCommands: new Map(),
+          sessionGoalState: new Map(),
+          appliedOptions: new Map(),
+          appliedModes: new Map(),
+          appliedExtraConfigOptions: new Map(),
+          systemPromptAppliedSessions: new Set(),
+          activeTurnsBySession: new Map(),
+          inFlightCount: 0,
+          idleTimer: null,
+          lastUsedAt: Date.now(),
+          alive: true,
+          draining: false,
+        };
+        warmHandle.child.stderr.on("data", (d: Buffer) => {
+          warmEntry.stderrBuf = (warmEntry.stderrBuf + d.toString("utf-8")).slice(-2000);
+        });
+        warmHandle.attachRouter(this.createClientRouterForEntry(warmEntry));
+        warmHandle.child.once("exit", () => {
+          warmEntry.alive = false;
+          if (this.pool.get(poolKey) === warmEntry) {
+            this.pool.delete(poolKey);
+          }
+          this.drainingEntries.delete(warmEntry);
+        });
+        void warmHandle.conn.closed.finally(() => {
+          warmEntry.alive = false;
+        });
+        this.applyInitializeResponseToEntry(warmEntry, warmHandle.initResponse);
+        this.pool.set(poolKey, warmEntry);
+        return warmEntry;
+      }
+    }
 
     const prepared = sandbox
       ? prepareSandboxedCommand(this.config.command, spawnArgs, sandbox)
@@ -5163,6 +5408,104 @@ export class AcpProviderAdapter {
       Readable.toWeb(child.stdout) as ReadableStream<Uint8Array>,
     );
 
+    const router = this.createClientRouterForEntry(entry);
+    const clientApp = acp
+      .client({ name: "nous-node-agent" })
+      .onRequest(acp.methods.client.session.requestPermission, async (ctx) =>
+        router.onRequestPermission
+          ? await router.onRequestPermission(ctx)
+          : { outcome: { outcome: "cancelled" as const } },
+      )
+      .onNotification(acp.methods.client.session.update, async (ctx) => {
+        await router.onSessionUpdate?.(ctx);
+      })
+      .onNotification(acp.methods.client.auth.statusUpdate, async (ctx) => {
+        await router.onAuthStatusUpdate?.(ctx);
+      })
+      .onNotification(
+        "quota/status_update",
+        (raw: unknown) => raw,
+        async (ctx) => {
+          await router.onQuotaStatusUpdate?.(ctx);
+        },
+      )
+      .onNotification("*", async (ctx) => {
+        await router.onWildcardNotification?.(ctx);
+      });
+
+    const conn = clientApp.connect(stream);
+    entry.conn = conn;
+
+    child.once("exit", () => {
+      entry.alive = false;
+      if (this.pool.get(poolKey) === entry) {
+        this.pool.delete(poolKey);
+      }
+      this.drainingEntries.delete(entry);
+    });
+    void conn.closed.finally(() => {
+      entry.alive = false;
+    });
+
+    if (spawnError) {
+      await this.evictProcess(poolKey, entry);
+      throw spawnError;
+    }
+
+    let initTimer: ReturnType<typeof setTimeout> | undefined;
+    let onInitAbort: (() => void) | undefined;
+    const initRequest = conn.agent.request(acp.methods.agent.initialize, {
+      protocolVersion: acp.PROTOCOL_VERSION,
+      // Honest capability advertisement: agent CLI executes file/shell tools inside its own sandbox.
+      clientCapabilities: {
+        fs: { readTextFile: false, writeTextFile: false },
+        terminal: false,
+        plan: {},
+      },
+      clientInfo: { name: "nous-node-agent", version: "0.9.0" },
+    });
+    // Prevent unhandled rejection when spawnErrorPromise, abort, or timeout settles Promise.race first
+    initRequest.catch(() => undefined);
+    try {
+      const init = await Promise.race([
+        initRequest,
+        spawnErrorPromise,
+        new Promise<never>((_, reject) => {
+          initTimer = setTimeout(
+            () =>
+              reject(
+                new Error(
+                  `ACP initialize timeout (${this.initTimeoutMs}ms) for ${this.config.id}: ${entry.stderrBuf}`,
+                ),
+              ),
+            this.initTimeoutMs,
+          );
+          onInitAbort = () => {
+            reject(new Error(`ACP turn aborted during initialize for ${this.config.id}`));
+          };
+          if (spawnAbortSignal.aborted) {
+            onInitAbort();
+          } else {
+            spawnAbortSignal.addEventListener("abort", onInitAbort, { once: true });
+          }
+        }),
+      ]).finally(() => {
+        if (initTimer) clearTimeout(initTimer);
+        if (onInitAbort) spawnAbortSignal.removeEventListener("abort", onInitAbort);
+      });
+
+      this.applyInitializeResponseToEntry(entry, init);
+
+      initialized = true;
+      this.pool.set(poolKey, entry);
+      return entry;
+    } catch (err) {
+      await this.evictProcess(poolKey, entry);
+      throw spawnError ?? err;
+    }
+  }
+
+  private createClientRouterForEntry(entry: WarmProcessEntry): WarmAcpClientRouter {
     const emitExtensionToTurns = (
       sessionIdHint: string | undefined,
       payload: AcpExtensionEventPayload,
@@ -5180,9 +5523,8 @@ export class AcpProviderAdapter {
       }
     };
 
-    const clientApp = acp
-      .client({ name: "nous-node-agent" })
-      .onRequest(acp.methods.client.session.requestPermission, async (ctx) => {
+    return {
+      onRequestPermission: async (ctx) => {
         const p = ctx.params;
         const turn = entry.activeTurnsBySession.get(p.sessionId);
         turn?.genTimer.pauseForExternalWait(Date.now());
@@ -5217,8 +5559,8 @@ export class AcpProviderAdapter {
           p.options.map((o) => ({ optionId: o.optionId, name: o.name, kind: o.kind })),
         );
         return { outcome: { outcome: "selected", optionId } };
-      })
-      .onNotification(acp.methods.client.session.update, async (ctx) => {
+      },
+      onSessionUpdate: async (ctx) => {
         const { sessionId, update: u } = ctx.params;
         const activeTurn = entry.activeTurnsBySession.get(sessionId);
         activeTurn?.onActivity?.();
@@ -6250,8 +6592,8 @@ export class AcpProviderAdapter {
             break;
           }
         }
-      })
-      .onNotification(acp.methods.client.auth.statusUpdate, async (ctx) => {
+      },
+      onAuthStatusUpdate: async (ctx) => {
         const extracted = extractAcpExtensionNotification(
           acp.methods.client.auth.statusUpdate,
           ctx.params,
@@ -6260,22 +6602,18 @@ export class AcpProviderAdapter {
         if (extracted) {
           emitExtensionToTurns(extracted.sessionId, extracted.payload);
         }
-      })
-      .onNotification(
-        "quota/status_update",
-        (raw: unknown) => raw,
-        async (ctx) => {
-          const extracted = extractAcpExtensionNotification(
-            "quota/status_update",
-            ctx.params,
-            this.config.id,
-          );
-          if (extracted) {
-            emitExtensionToTurns(extracted.sessionId, extracted.payload);
-          }
-        },
-      )
-      .onNotification("*", async (ctx) => {
+      },
+      onQuotaStatusUpdate: async (ctx) => {
+        const extracted = extractAcpExtensionNotification(
+          "quota/status_update",
+          ctx.params,
+          this.config.id,
+        );
+        if (extracted) {
+          emitExtensionToTurns(extracted.sessionId, extracted.payload);
+        }
+      },
+      onWildcardNotification: async (ctx) => {
         const rawParams = ctx.params as Record<string, unknown> | undefined;
         const goalState = extractGoalStateFromUpdate({ method: ctx.method, ...(rawParams ?? {}) });
         if (goalState) {
@@ -6291,94 +6629,8 @@ export class AcpProviderAdapter {
         if (extracted) {
           emitExtensionToTurns(extracted.sessionId, extracted.payload);
         }
-      });
-
-    const conn = clientApp.connect(stream);
-    entry.conn = conn;
-
-    child.once("exit", () => {
-      entry.alive = false;
-      if (this.pool.get(poolKey) === entry) {
-        this.pool.delete(poolKey);
-      }
-      this.drainingEntries.delete(entry);
-    });
-    void conn.closed.finally(() => {
-      entry.alive = false;
-    });
-
-    if (spawnError) {
-      await this.evictProcess(poolKey, entry);
-      throw spawnError;
-    }
-
-    let initTimer: ReturnType<typeof setTimeout> | undefined;
-    let onInitAbort: (() => void) | undefined;
-    const initRequest = conn.agent.request(acp.methods.agent.initialize, {
-      protocolVersion: acp.PROTOCOL_VERSION,
-      // Honest capability advertisement: agent CLI executes file/shell tools inside its own sandbox.
-      clientCapabilities: {
-        fs: { readTextFile: false, writeTextFile: false },
-        terminal: false,
-        plan: {},
       },
-      clientInfo: { name: "nous-node-agent", version: "0.9.0" },
-    });
-    // Prevent unhandled rejection when spawnErrorPromise, abort, or timeout settles Promise.race first
-    initRequest.catch(() => undefined);
-    try {
-      const init = await Promise.race([
-        initRequest,
-        spawnErrorPromise,
-        new Promise<never>((_, reject) => {
-          initTimer = setTimeout(
-            () =>
-              reject(
-                new Error(
-                  `ACP initialize timeout (${this.initTimeoutMs}ms) for ${this.config.id}: ${entry.stderrBuf}`,
-                ),
-              ),
-            this.initTimeoutMs,
-          );
-          onInitAbort = () => {
-            reject(new Error(`ACP turn aborted during initialize for ${this.config.id}`));
-          };
-          if (spawnAbortSignal.aborted) {
-            onInitAbort();
-          } else {
-            spawnAbortSignal.addEventListener("abort", onInitAbort, { once: true });
-          }
-        }),
-      ]).finally(() => {
-        if (initTimer) clearTimeout(initTimer);
-        if (onInitAbort) spawnAbortSignal.removeEventListener("abort", onInitAbort);
-      });
-
-      const caps = init.agentCapabilities as Record<string, unknown> | undefined;
-      const meta = (init as Record<string, unknown>)._meta as Record<string, unknown> | undefined;
-      const steeringMeta = meta?.steering as { supported?: boolean } | undefined;
-      const capsMeta = caps?._meta as Record<string, unknown> | undefined;
-      const agyMeta = capsMeta?.antigravity as Record<string, unknown> | undefined;
-      const agySysPrompt = agyMeta?.systemPrompt as Record<string, unknown> | undefined;
-      const sessCaps = caps?.sessionCapabilities as Record<string, unknown> | undefined;
-      const promptCaps = caps?.promptCapabilities as Record<string, unknown> | undefined;
-      entry.capabilities = extractHonestCapabilities(init);
-      entry.supportsNativeSystemPrompt = Boolean(sessCaps?.systemPrompt);
-      entry.supportsAgyMetaSystemPrompt = agySysPrompt?.append === true;
-      entry.supportsSessionResumeMethod = Boolean(sessCaps?.resume);
-      entry.supportsSessionLoadMethod = Boolean(caps?.loadSession);
-      entry.supportsSessionForkMethod = Boolean(sessCaps?.fork);
-      entry.supportsImagePrompt = Boolean(promptCaps?.image);
-      entry.supportsMetaSteeringRequest = Boolean(steeringMeta?.supported);
-      entry.supportsSessionSteerNotification = Boolean(sessCaps?.steer);
-
-      initialized = true;
-      this.pool.set(poolKey, entry);
-      return entry;
-    } catch (err) {
-      await this.evictProcess(poolKey, entry);
-      throw spawnError ?? err;
-    }
+    };
   }
 
   private buildSessionNativeSnapshot(
@@ -6767,6 +7019,7 @@ export class AcpProviderAdapter {
     opts: { label: string; timeoutMs?: number; signal?: AbortSignal },
   ): Promise<T> {
     const timeoutMs = opts.timeoutMs ?? this.setupRpcTimeoutMs;
+    const startedAt = Date.now();
     reqPromise.catch(() => undefined);
 
     if (opts.signal?.aborted) {
@@ -6787,6 +7040,12 @@ export class AcpProviderAdapter {
               reject(
                 new AcpSetupTimeoutError(
                   `ACP ${opts.label} timeout (${timeoutMs}ms) for ${this.config.id}`,
+                  {
+                    operation: opts.label,
+                    timeoutMs,
+                    elapsedMs: Math.max(timeoutMs, Date.now() - startedAt),
+                    providerId: this.config.id,
+                  },
                 ),
               );
             }, timeoutMs);
@@ -7114,6 +7373,10 @@ export class AcpProviderAdapter {
     this.drainingEntries.delete(entry);
     if (this.pool.get(poolKey) === entry) {
       this.pool.delete(poolKey);
+    }
+    if (entry.warmHandle) {
+      await entry.warmHandle.dispose();
+      return;
     }
     try {
       entry.conn?.close();
