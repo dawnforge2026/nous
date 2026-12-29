@@ -89,6 +89,7 @@ describe("@nous/cli", () => {
     expect(nousSkill?.references).toEqual([
       "references/browser.md",
       "references/computer.md",
+      "references/mobile.md",
       "references/ops.md",
       "references/pty.md",
       "references/timemachine.md",

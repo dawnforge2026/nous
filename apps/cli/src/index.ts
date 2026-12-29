@@ -29,6 +29,7 @@ import { registerInboxDecisionCommands } from "./commands/inbox-decisions.js";
 import { registerDraftsCommand, registerKnowledgeCommands } from "./commands/knowledge.js";
 import { registerLogsCommand } from "./commands/logs.js";
 import { registerMemoryCommands } from "./commands/memory.js";
+import { registerMobileCommands } from "./commands/mobile.js";
 import { registerExecCommand, registerNodesCommand } from "./commands/nodes.js";
 import { registerProjectWorkstreamCommands } from "./commands/projects-workstreams.js";
 import { registerRaceCommands } from "./commands/races.js";
@@ -340,6 +341,7 @@ export function buildCli(): Command {
   registerGitPtyCommands(ctx);
   registerBrowserCommands(ctx);
   registerComputerCommands(ctx);
+  registerMobileCommands(ctx);
   registerChannelsCommands(ctx);
   registerDevicesCommands(ctx);
   registerFederationCommands(ctx);

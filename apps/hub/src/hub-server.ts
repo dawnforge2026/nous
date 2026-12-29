@@ -88,6 +88,7 @@ import {
   type DesktopCuaMaterializedScreenshot,
   type NodeTransportSecurityInfo,
 } from "./desktop-cua-helpers.js";
+import { MobileCuaPreflightCache } from "./mobile-cua-helpers.js";
 import {
   HubHookRegistry,
   type GuardEvaluationResult,
@@ -211,6 +212,7 @@ import {
   NodeWsBridge,
   type DesktopCuaRpcMethod,
   type EphemeralRunResolver,
+  type MobileCuaRpcMethod,
   type NodeTransportBridge,
 } from "./ws/node-bridge.js";
 import { PtyWsProxy } from "./ws/pty-proxy.js";
@@ -368,6 +370,7 @@ export class HubServer {
   private runtimeDefaultBotId?: string;
   private readonly defaultUseSandbox: boolean;
   private readonly allowInsecureDesktopCuaTransport: boolean;
+  private readonly allowInsecureMobileCuaTransport: boolean;
   private readonly staleInflightTurnTtlMs: number;
   private readonly artifactPruneIntervalMs: number;
   private readonly browserLeaseSweepIntervalMs: number;
@@ -394,6 +397,7 @@ export class HubServer {
   private readonly pausedLeases = new Map<string, PausedBrowserLeaseEntry>();
   private readonly ephemeralRunResolvers = new Map<string, EphemeralRunResolver>();
   public readonly desktopCuaPreflightCache = new DesktopCuaPreflightCache();
+  public readonly mobileCuaPreflightCache = new MobileCuaPreflightCache();
 
   private readonly uiSockets: UiSocketHub;
   private readonly rawNodeBridge: NodeTransportBridge;
@@ -441,6 +445,10 @@ export class HubServer {
     this.allowInsecureDesktopCuaTransport =
       opts.allowInsecureDesktopCuaTransport ??
       parseEnvBoolean(process.env.NOUS_ALLOW_INSECURE_DESKTOP_CUA_TRANSPORT) ??
+      false;
+    this.allowInsecureMobileCuaTransport =
+      opts.allowInsecureMobileCuaTransport ??
+      parseEnvBoolean(process.env.NOUS_ALLOW_INSECURE_MOBILE_CUA_TRANSPORT) ??
       false;
     this.defaultUseSandbox =
       opts.defaultUseSandbox ?? parseEnvBoolean(process.env.NOUS_DEFAULT_USE_SANDBOX) ?? false;
@@ -712,6 +720,7 @@ export class HubServer {
       allowAutoEnroll,
       requireNodeEnrollToken,
       allowInsecureDesktopCuaTransport: this.allowInsecureDesktopCuaTransport,
+      allowInsecureMobileCuaTransport: this.allowInsecureMobileCuaTransport,
       nodePingIntervalMs,
       nodeMaxMissedPongs,
       nodeHeartbeatTimeoutMs,
@@ -744,10 +753,12 @@ export class HubServer {
           this.browserStream.closeBrowserViewersForNode(nodeId, reason),
         onNodeConnected: (nodeId) => {
           this.desktopCuaPreflightCache.invalidateNode(nodeId);
+          this.mobileCuaPreflightCache.invalidateNode(nodeId);
         },
         onNodeDisconnected: (nodeId, reason) => {
           this.ptyProxy.closeForNode(nodeId, reason);
           this.desktopCuaPreflightCache.invalidateNode(nodeId);
+          this.mobileCuaPreflightCache.invalidateNode(nodeId);
         },
         onPtyOutput: (nodeId, name, data) => this.ptyProxy.deliverOutput(nodeId, name, data),
         onPtyExit: (nodeId, name, exitCode) => this.ptyProxy.deliverExit(nodeId, name, exitCode),
@@ -826,6 +837,19 @@ export class HubServer {
       ) => {
         if (method !== "computer.capabilities") {
           this.rawNodeBridge.assertDesktopCuaTransportAllowed(nodeId);
+        }
+        return this.callNodeRpc<T>(nodeId, method, params, rpcOpts);
+      },
+      assertMobileCuaTransportAllowed: (nodeId) =>
+        this.rawNodeBridge.assertMobileCuaTransportAllowed(nodeId),
+      callMobileCuaRpc: <T = unknown>(
+        nodeId: string,
+        method: MobileCuaRpcMethod,
+        params: unknown,
+        rpcOpts?: { priority?: WirePriority; timeoutMs?: number },
+      ) => {
+        if (method !== "mobile.capabilities") {
+          this.rawNodeBridge.assertMobileCuaTransportAllowed(nodeId);
         }
         return this.callNodeRpc<T>(nodeId, method, params, rpcOpts);
       },
@@ -909,6 +933,7 @@ export class HubServer {
       browserLeaseIdleTtlMs,
       lifecycleResumeDelayMs,
       allowInsecureDesktopCuaTransport: this.allowInsecureDesktopCuaTransport,
+      allowInsecureMobileCuaTransport: this.allowInsecureMobileCuaTransport,
       staticMcpServers,
       lifecycleLauncher: opts.lifecycleLauncher,
       generateWorkstreamClosureSummary: opts.generateWorkstreamClosureSummary,
@@ -945,6 +970,7 @@ export class HubServer {
       pausedLeases: this.pausedLeases,
       ephemeralRunResolvers: this.ephemeralRunResolvers,
       desktopCuaPreflightCache: this.desktopCuaPreflightCache,
+      mobileCuaPreflightCache: this.mobileCuaPreflightCache,
       services,
     };
 
@@ -1173,6 +1199,11 @@ export class HubServer {
   /** Whether non-loopback cleartext ws:// Desktop CUA RPCs are explicitly permitted (`false` by default). */
   public get allowInsecureDesktopCuaTransportEnabled(): boolean {
     return this.allowInsecureDesktopCuaTransport;
+  }
+
+  /** Whether non-loopback cleartext ws:// Mobile CUA RPCs are explicitly permitted (`false` by default). */
+  public get allowInsecureMobileCuaTransportEnabled(): boolean {
+    return this.allowInsecureMobileCuaTransport;
   }
 
   public resolveRequestBaseUrl(headers?: {

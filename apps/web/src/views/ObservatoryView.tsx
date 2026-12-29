@@ -523,6 +523,7 @@ export const OBSERVATORY_CATEGORY_META: Record<
   subagent: { code: "subagent", label: "原生子代理" },
   browser: { code: "browser", label: "浏览器操控" },
   computer: { code: "computer", label: "桌面操控" },
+  mobile: { code: "mobile", label: "移动设备操控" },
   approval_wait: { code: "approval_wait", label: "L2 审批等待", isWait: true },
   other: { code: "other", label: "其他协议工具" },
 };

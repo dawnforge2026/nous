@@ -6,6 +6,7 @@ import { registerDesktopCuaMcpTools } from "./desktop-cua.js";
 import { registerKnowledgeCoreMcpTools } from "./knowledge-core.js";
 import { registerLifecycleMcpTools } from "./lifecycle.js";
 import { registerMemoryMcpTools } from "./memory.js";
+import { registerMobileCuaMcpTools } from "./mobile-cua.js";
 import { registerRaceMcpTools } from "./race.js";
 import { registerWorkstreamMcpTools } from "./workstream.js";
 import { registerWorktreeMcpTools } from "./worktree.js";
@@ -25,5 +26,6 @@ export function registerAllBuiltinMcpTools(ctx: HubContext): void {
   registerChannelScheduleDecisionMcpTools(ctx); // channel (1) + scheduling (3) + decisions (1) = 5
   registerBrowserCuaMcpTools(ctx); // browser (6)
   registerDesktopCuaMcpTools(ctx); // computer (14)
+  registerMobileCuaMcpTools(ctx); // mobile (6)
   registerLifecycleMcpTools(ctx); // lifecycle opt-in (1)
 }

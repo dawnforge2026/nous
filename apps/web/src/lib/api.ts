@@ -44,6 +44,16 @@ export interface NodeSummary {
     osSandbox: string;
     cow: string;
     desktopCua?: DesktopCuaCapabilitiesSummary;
+    mobileCua?: {
+      available: boolean;
+      androidAvailable: boolean;
+      iosAvailable: boolean;
+      adbWireAvailable: boolean;
+      simctlAvailable: boolean;
+      devicectlAvailable: boolean;
+      idbAvailable: boolean;
+      unavailableReason?: string;
+    };
   };
 }
 
@@ -56,6 +66,7 @@ export type McpToolGroup =
   | "git"
   | "browser"
   | "computer"
+  | "mobile"
   | "channel"
   | "scheduling"
   | "decisions"
@@ -68,6 +79,7 @@ export const MCP_TOOL_GROUPS: readonly McpToolGroup[] = [
   "git",
   "browser",
   "computer",
+  "mobile",
   "channel",
   "scheduling",
   "decisions",
@@ -81,6 +93,7 @@ export const DEFAULT_MCP_TOOL_GROUPS: readonly McpToolGroup[] = [
   "git",
   "browser",
   "computer",
+  "mobile",
   "channel",
   "scheduling",
   "decisions",
@@ -93,6 +106,7 @@ export const MCP_TOOL_GROUP_META: Record<McpToolGroup, { label: string; descript
   git: { label: "Git", description: "Worktree 列表、创建与清理" },
   browser: { label: "Browser", description: "远端浏览器操控与人工接管" },
   computer: { label: "Computer", description: "原生桌面 CUA 操控（需集群节点可用）" },
+  mobile: { label: "Mobile", description: "移动设备 CUA 操控（Android / iOS 模拟器与真机）" },
   channel: { label: "Channel", description: "IM 外部通道消息外发（L2 审批）" },
   scheduling: { label: "Scheduling", description: "一次性延迟自唤醒定时器" },
   decisions: { label: "Decisions", description: "结构化人工决策卡片 (nous_ask_decision)" },
@@ -117,7 +131,7 @@ export const MCP_TOOL_GROUP_PRESETS: Record<
   },
   "ops-cua": {
     label: "Ops / CUA",
-    groups: ["core", "browser", "computer", "channel", "scheduling", "decisions"],
+    groups: ["core", "browser", "computer", "mobile", "channel", "scheduling", "decisions"],
   },
   readonly: { label: "Read-only", groups: ["core"] },
 };
@@ -1671,6 +1685,7 @@ export type ToolCategory =
   | "subagent"
   | "browser"
   | "computer"
+  | "mobile"
   | "other";
 
 export type ObservatoryLatencyCategory = ToolCategory | "approval_wait";

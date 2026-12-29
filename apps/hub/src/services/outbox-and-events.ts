@@ -43,6 +43,7 @@ import type {
   OutboxAndEventsServiceFacade,
 } from "../context.js";
 import { sanitizeDesktopCuaToolInput } from "../desktop-cua-helpers.js";
+import { sanitizeMobileCuaToolInput } from "../mobile-cua-helpers.js";
 import { broadcastExternalDelegationUpdated } from "../routes/federation.js";
 import { getAnomalyService } from "./anomaly-service.js";
 import { extractFirstSafePullRequestUrl } from "./federation.js";
@@ -479,7 +480,12 @@ export function createChannelGatewayHost(deps: {
 export function sanitizeApprovalRequestForPersistence(req: ApprovalRequest): ApprovalRequest {
   const sanitizedRawInput =
     req.rawInput !== undefined
-      ? redactUnknownPayload(sanitizeDesktopCuaToolInput(req.toolName, req.rawInput))
+      ? redactUnknownPayload(
+          sanitizeMobileCuaToolInput(
+            req.toolName,
+            sanitizeDesktopCuaToolInput(req.toolName, req.rawInput),
+          ),
+        )
       : undefined;
   return {
     ...req,

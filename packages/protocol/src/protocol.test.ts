@@ -981,6 +981,7 @@ describe("@nous/protocol schemas", () => {
       "subagent",
       "browser",
       "computer",
+      "mobile",
       "other",
     ]);
     expect(ObservatoryLatencyCategorySchema.options).toEqual([
@@ -992,6 +993,7 @@ describe("@nous/protocol schemas", () => {
       "subagent",
       "browser",
       "computer",
+      "mobile",
       "approval_wait",
       "other",
     ]);
@@ -2980,8 +2982,8 @@ describe("@nous/protocol schemas", () => {
 
   it("v0.8.0 Wave 1: validates one-shot wakeups, Decision Cards, and MCP toolGroups presets", () => {
     // 1. MCP toolGroups & presets (lifecycle is privileged opt-in, excluded from default/all preset)
-    expect(MCP_TOOL_GROUPS).toHaveLength(10);
-    expect(DEFAULT_MCP_TOOL_GROUPS).toHaveLength(9);
+    expect(MCP_TOOL_GROUPS).toHaveLength(11);
+    expect(DEFAULT_MCP_TOOL_GROUPS).toHaveLength(10);
     expect(OPT_IN_MCP_TOOL_GROUPS).toEqual(["lifecycle"]);
     expect(isOptInMcpToolGroup("lifecycle")).toBe(true);
     expect(isOptInMcpToolGroup("core")).toBe(false);

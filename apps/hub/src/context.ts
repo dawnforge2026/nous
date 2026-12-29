@@ -92,6 +92,7 @@ import type {
   DesktopCuaMaterializedScreenshot,
   DesktopCuaPreflightCache,
 } from "./desktop-cua-helpers.js";
+import type { MobileCuaPreflightCache } from "./mobile-cua-helpers.js";
 import type { HubHookRegistry } from "./hook-registry.js";
 import type { NodeHttp2ApnsProviderConfig } from "./services/apns-provider.js";
 import type { HubCliQuotaService } from "./services/cli-quota-service.js";
@@ -292,6 +293,8 @@ export interface HubServerOptions {
   interactiveProfileLockTtlMs?: number;
   /** Explicitly allow Desktop CUA (`computer.*`) RPCs over non-loopback cleartext `ws://` connections. Default false. */
   allowInsecureDesktopCuaTransport?: boolean;
+  /** Explicitly allow Mobile CUA (`mobile.*`) RPCs over non-loopback cleartext `ws://` connections. Default false. */
+  allowInsecureMobileCuaTransport?: boolean;
   /** Optional profile name for lifecycle status/reports (defaults to NOUS_PROFILE or "default"). */
   profileName?: string;
   /** Optional friendly Hub display name shown in mobile pairing & bootstrap metadata. */
@@ -1097,6 +1100,7 @@ export interface HubContext {
   readonly browserLeaseIdleTtlMs: number;
   readonly lifecycleResumeDelayMs: number;
   readonly allowInsecureDesktopCuaTransport: boolean;
+  readonly allowInsecureMobileCuaTransport: boolean;
   readonly staticMcpServers: McpServerConfig[];
   readonly lifecycleLauncher?: HubLifecycleLauncher;
   readonly generateWorkstreamClosureSummary?: HubServerOptions["generateWorkstreamClosureSummary"];
@@ -1157,6 +1161,7 @@ export interface HubContext {
   readonly pausedLeases: Map<string, PausedBrowserLeaseEntry>;
   readonly ephemeralRunResolvers: Map<string, EphemeralRunResolver>;
   readonly desktopCuaPreflightCache: DesktopCuaPreflightCache;
+  readonly mobileCuaPreflightCache: MobileCuaPreflightCache;
 
   // Bound domain services
   readonly services: HubServices;

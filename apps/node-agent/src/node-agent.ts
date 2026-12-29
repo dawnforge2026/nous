@@ -42,6 +42,8 @@ import {
   HerdrStatusWatcher,
   hostExec,
   InteractivePtyManager,
+  MobileCuaBridge,
+  MobileCuaError,
   normalizeHerdrTerminalState,
   probeBrowserCapabilities,
   probeLocalCliVersions,
@@ -54,6 +56,8 @@ import {
   type DesktopCuaPolicyInput,
   type HerdrStatusWatcherOptions,
   type InteractivePtyManagerOptions,
+  type MobileCuaDriverBackend,
+  type MobileCuaPolicyInput,
   type ProbeLocalCliVersionsOptions,
   type ProbeNodeProviderQuotaOptions,
   type RunLocalCliUpdateOptions,
@@ -95,6 +99,14 @@ import {
   HostExecParamsSchema,
   isToolCallMutating,
   mergeApprovalRulesConfig,
+  MOBILE_CUA_JSONRPC_ERROR_CODES,
+  MobileCuaActionParamsSchema,
+  MobileCuaCapabilitiesParamsSchema,
+  MobileCuaDevicesParamsSchema,
+  MobileCuaPreflightParamsSchema,
+  MobileCuaScreenshotParamsSchema,
+  MobileCuaScriptParamsSchema,
+  MobileCuaSnapshotParamsSchema,
   NodeCliUpdateParamsSchema,
   NodeCliVersionsParamsSchema,
   NodeDoctorParamsSchema,
@@ -210,6 +222,12 @@ export interface NodeAgentOptions {
   desktopCuaBridge?: DesktopCuaBridge;
   /** Optional explicit path to the native Desktop CUA helper binary (pass `null` to disable auto-discovery). */
   desktopCuaHelperPath?: string | null;
+  /** Optional local Mobile CUA policy (defaults to `{ enabled: false }`). */
+  mobileCuaPolicy?: MobileCuaPolicyInput;
+  /** Optional pre-configured MobileCuaBridge instance (overrides mobileCuaPolicy/mobileCuaBackend). */
+  mobileCuaBridge?: MobileCuaBridge;
+  /** Optional injectable Mobile CUA driver backend (for deterministic testing / benchmarks). */
+  mobileCuaBackend?: MobileCuaDriverBackend;
   /** Optional profile root directory for isolated per-profile Desktop CUA helper socket/state paths. */
   profileRootDir?: string;
   herdrRuntime?: HerdrPtyRuntime;
@@ -443,6 +461,33 @@ function formatDesktopCuaRpcError(
   };
 }
 
+function formatMobileCuaRpcError(
+  err: unknown,
+  sensitiveText?: string,
+): { code: number; message: string; data?: Record<string, unknown> } {
+  if (err instanceof MobileCuaError) {
+    const strippedPrefix = err.message.startsWith(`${err.code}:`)
+      ? err.message.slice(err.code.length + 1).trim()
+      : err.message;
+    const safeDetail = sanitizeBrowserRpcError(strippedPrefix || err.code, sensitiveText);
+    const safeDetails = err.details
+      ? sanitizeDesktopCuaErrorDetails(err.details, sensitiveText)
+      : undefined;
+    return {
+      code: MOBILE_CUA_JSONRPC_ERROR_CODES[err.code] ?? -32113,
+      message: `[${err.code}] ${safeDetail}`,
+      data: {
+        ...(safeDetails ?? {}),
+        errorCode: err.code,
+      },
+    };
+  }
+  return {
+    code: -32000,
+    message: sanitizeBrowserRpcError(err, sensitiveText),
+  };
+}
+
 /**
  * Lightweight Node Agent daemon:
  * - Opens outbound reverse WS connection to Hub (zero inbound ports required).
@@ -505,6 +550,7 @@ export class NodeAgent {
   public readonly identity: NodeIdentity;
   public readonly browser: BrowserBridge;
   public readonly desktopCua: DesktopCuaBridge;
+  public readonly mobileCua: MobileCuaBridge;
   private readonly browserProfilesDir: string;
   private readonly browserExtraBinDirs: string[];
   private readonly browserExplicitlyConfigured: boolean;
@@ -626,6 +672,12 @@ export class NodeAgent {
         policy: opts.desktopCuaPolicy,
         helperPath: opts.desktopCuaHelperPath,
         profileRootDir: opts.profileRootDir,
+      });
+    this.mobileCua =
+      opts.mobileCuaBridge ??
+      new MobileCuaBridge({
+        policy: opts.mobileCuaPolicy,
+        backend: opts.mobileCuaBackend,
       });
     this.browserProfilesDir = resolveBridgeProfilesDir(this.browser, opts.browserOptions);
     this.browserExtraBinDirs = [...(opts.browserOptions?.extraBinDirs ?? [])];
@@ -1016,6 +1068,7 @@ export class NodeAgent {
     this.inflightRegisterApprovalIds.clear();
     await this.browser.dispose().catch(() => undefined);
     await this.desktopCua.dispose().catch(() => undefined);
+    await this.mobileCua.dispose().catch(() => undefined);
     await this.interactivePty.dispose().catch(() => undefined);
     if (this.ws) {
       const closing = this.ws;
@@ -1240,7 +1293,7 @@ export class NodeAgent {
   }
 
   private async buildLiveCapabilities(opts?: { refreshDesktopCua?: boolean }): Promise<NodeCapabilities> {
-    const [probe, desktopCuaCaps] = await Promise.all([
+    const [probe, desktopCuaCaps, mobileCuaCaps] = await Promise.all([
       probeBrowserCapabilities({
         ...(this.browserExtraBinDirs.length > 0 ? { extraBinDirs: this.browserExtraBinDirs } : {}),
       }).catch(() => null),
@@ -1259,6 +1312,18 @@ export class NodeAgent {
         backgroundInput: false,
         unavailableReason: "HELPER_UNAVAILABLE" as const,
       })),
+      this.mobileCua
+        .capabilities(opts?.refreshDesktopCua ? { refresh: true } : undefined)
+        .catch(() => ({
+          available: false,
+          androidAvailable: false,
+          iosAvailable: false,
+          adbWireAvailable: false,
+          simctlAvailable: false,
+          devicectlAvailable: false,
+          idbAvailable: false,
+          unavailableReason: "DRIVER_UNAVAILABLE" as const,
+        })),
     ]);
     const agentBrowserAvailable = this.browserExplicitlyConfigured
       ? this.browser.isAvailable
@@ -1282,6 +1347,7 @@ export class NodeAgent {
       osSandbox: detectOsSandboxKind(),
       cow: process.platform === "darwin" ? "apfs" : "none",
       desktopCua: desktopCuaCaps,
+      mobileCua: mobileCuaCaps,
       ...this.capabilitiesOverride,
       ...(mergedProviderModels ? { providerModels: mergedProviderModels } : {}),
     };
@@ -3658,6 +3724,119 @@ export class NodeAgent {
             replyOk(result);
           } catch (err) {
             const formatted = formatDesktopCuaRpcError(err);
+            replyErr(formatted.message, formatted.code, formatted.data);
+          }
+          return;
+        }
+
+        // ---------- Mobile CUA (mobile.*) RPCs ----------
+
+        case "mobile.capabilities": {
+          try {
+            const parsed = MobileCuaCapabilitiesParamsSchema.parse(params ?? {});
+            const result = await this.mobileCua.capabilities(parsed, {
+              signal: this.shutdownAbort.signal,
+            });
+            replyOk(result);
+          } catch (err) {
+            const formatted = formatMobileCuaRpcError(err);
+            replyErr(formatted.message, formatted.code, formatted.data);
+          }
+          return;
+        }
+
+        case "mobile.devices": {
+          try {
+            const parsed = MobileCuaDevicesParamsSchema.parse(params ?? {});
+            const result = await this.mobileCua.devices(parsed, {
+              signal: this.shutdownAbort.signal,
+            });
+            replyOk(result);
+          } catch (err) {
+            const formatted = formatMobileCuaRpcError(err);
+            replyErr(formatted.message, formatted.code, formatted.data);
+          }
+          return;
+        }
+
+        case "mobile.preflight": {
+          try {
+            const parsed = MobileCuaPreflightParamsSchema.parse(params);
+            const result = await this.mobileCua.preflight(parsed, {
+              signal: this.shutdownAbort.signal,
+            });
+            replyOk(result);
+          } catch (err) {
+            const formatted = formatMobileCuaRpcError(err);
+            replyErr(formatted.message, formatted.code, formatted.data);
+          }
+          return;
+        }
+
+        case "mobile.snapshot": {
+          try {
+            const parsed = MobileCuaSnapshotParamsSchema.parse(params);
+            const result = await this.mobileCua.snapshot(parsed, {
+              signal: this.shutdownAbort.signal,
+            });
+            replyOk(result);
+          } catch (err) {
+            const formatted = formatMobileCuaRpcError(err);
+            replyErr(formatted.message, formatted.code, formatted.data);
+          }
+          return;
+        }
+
+        case "mobile.screenshot": {
+          try {
+            const parsed = MobileCuaScreenshotParamsSchema.parse(params);
+            const result = await this.mobileCua.screenshot(parsed, {
+              signal: this.shutdownAbort.signal,
+            });
+            replyOk(result);
+          } catch (err) {
+            const formatted = formatMobileCuaRpcError(err);
+            replyErr(formatted.message, formatted.code, formatted.data);
+          }
+          return;
+        }
+
+        case "mobile.action": {
+          const rawSensitiveText =
+            params &&
+            typeof params === "object" &&
+            typeof (params as { text?: unknown }).text === "string"
+              ? (params as { text: string }).text
+              : undefined;
+          try {
+            const parsed = MobileCuaActionParamsSchema.parse(params);
+            const sensitiveText =
+              parsed.action === "type_text" ? (parsed.text ?? rawSensitiveText) : undefined;
+            try {
+              const result = await this.mobileCua.action(parsed, {
+                signal: this.shutdownAbort.signal,
+              });
+              replyOk(result);
+            } catch (err) {
+              const formatted = formatMobileCuaRpcError(err, sensitiveText);
+              replyErr(formatted.message, formatted.code, formatted.data);
+            }
+          } catch (err) {
+            const formatted = formatMobileCuaRpcError(err, rawSensitiveText);
+            replyErr(formatted.message, formatted.code, formatted.data);
+          }
+          return;
+        }
+
+        case "mobile.script": {
+          try {
+            const parsed = MobileCuaScriptParamsSchema.parse(params);
+            const result = await this.mobileCua.script(parsed, {
+              signal: this.shutdownAbort.signal,
+            });
+            replyOk(result);
+          } catch (err) {
+            const formatted = formatMobileCuaRpcError(err);
             replyErr(formatted.message, formatted.code, formatted.data);
           }
           return;

@@ -374,6 +374,7 @@ export const MCP_TOOL_GROUPS = [
   "git",
   "browser",
   "computer",
+  "mobile",
   "channel",
   "scheduling",
   "decisions",
@@ -400,6 +401,7 @@ export const DEFAULT_MCP_TOOL_GROUPS = [
   "git",
   "browser",
   "computer",
+  "mobile",
   "channel",
   "scheduling",
   "decisions",
@@ -413,7 +415,7 @@ export const MCP_TOOL_GROUP_PRESETS = {
   all: [...DEFAULT_MCP_TOOL_GROUPS],
   coordinator: ["core", "delegation", "workstream", "channel", "scheduling", "decisions"],
   coder: ["core", "workstream", "git", "scheduling", "decisions"],
-  "ops-cua": ["core", "browser", "computer", "channel", "scheduling", "decisions"],
+  "ops-cua": ["core", "browser", "computer", "mobile", "channel", "scheduling", "decisions"],
   readonly: ["core"],
 } as const satisfies Record<string, readonly McpToolGroup[]>;
 

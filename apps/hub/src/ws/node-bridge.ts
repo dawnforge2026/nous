@@ -43,6 +43,7 @@ import {
   NodeRpcError,
   type NodeTransportSecurityInfo,
 } from "../desktop-cua-helpers.js";
+import { MobileCuaHubError } from "../mobile-cua-helpers.js";
 
 /**
  * Deterministic pre-dispatch connection error thrown when a target node is not connected.
@@ -109,6 +110,15 @@ export type DesktopCuaRpcMethod =
   | "computer.flow_run"
   | "computer.flow_compile";
 
+export type MobileCuaRpcMethod =
+  | "mobile.capabilities"
+  | "mobile.devices"
+  | "mobile.preflight"
+  | "mobile.snapshot"
+  | "mobile.screenshot"
+  | "mobile.action"
+  | "mobile.script";
+
 export interface EphemeralRunResolver {
   resolve: (text: string) => void;
   reject: (err: Error) => void;
@@ -136,6 +146,13 @@ export interface NodeTransportBridge {
   callDesktopCuaRpc<T = unknown>(
     nodeId: string,
     method: DesktopCuaRpcMethod,
+    params: unknown,
+    opts?: { priority?: WirePriority; timeoutMs?: number },
+  ): Promise<T>;
+  assertMobileCuaTransportAllowed(nodeId: string): void;
+  callMobileCuaRpc<T = unknown>(
+    nodeId: string,
+    method: MobileCuaRpcMethod,
     params: unknown,
     opts?: { priority?: WirePriority; timeoutMs?: number },
   ): Promise<T>;
@@ -215,6 +232,7 @@ export interface NodeWsBridgeOptions {
   allowAutoEnroll: boolean;
   requireNodeEnrollToken: boolean;
   allowInsecureDesktopCuaTransport: boolean;
+  allowInsecureMobileCuaTransport: boolean;
   nodePingIntervalMs: number;
   nodeMaxMissedPongs: number;
   nodeHeartbeatTimeoutMs: number;
@@ -319,6 +337,31 @@ export class NodeWsBridge implements NodeTransportBridge {
   ): Promise<T> {
     if (method !== "computer.capabilities") {
       this.assertDesktopCuaTransportAllowed(nodeId);
+    }
+    return this.callNodeRpc<T>(nodeId, method, params, opts);
+  }
+
+  public assertMobileCuaTransportAllowed(nodeId: string): void {
+    const conn = this.nodes.get(nodeId);
+    if (!conn || conn.ws.readyState !== conn.ws.OPEN) {
+      throw new NodeNotConnectedError(nodeId);
+    }
+    if (!conn.isSecureTransport && !this.opts.allowInsecureMobileCuaTransport) {
+      throw new MobileCuaHubError(
+        "INSECURE_TRANSPORT_BLOCKED",
+        `Refusing Mobile CUA RPC on non-loopback cleartext WebSocket for node "${nodeId}" (remote=${conn.remoteAddress ?? "unknown"}); connect via wss:// / TLS or explicitly enable allowInsecureMobileCuaTransport (profile hub.allowInsecureMobileCuaTransport or NOUS_ALLOW_INSECURE_MOBILE_CUA_TRANSPORT=1)`,
+      );
+    }
+  }
+
+  public async callMobileCuaRpc<T = unknown>(
+    nodeId: string,
+    method: MobileCuaRpcMethod,
+    params: unknown,
+    opts: { priority?: WirePriority; timeoutMs?: number } = {},
+  ): Promise<T> {
+    if (method !== "mobile.capabilities") {
+      this.assertMobileCuaTransportAllowed(nodeId);
     }
     return this.callNodeRpc<T>(nodeId, method, params, opts);
   }
