@@ -423,6 +423,15 @@ export class TurnLifecycleService implements TurnLifecycleServiceFacade {
       this.ctx.toolCallCategoriesBySession.delete(sessionId);
       this.toolCallNamesBySession.delete(sessionId);
     }
+    if (event.type === "error") {
+      const redactedMessage = redactSecrets(event.message);
+      if (redactedMessage !== event.message) {
+        return {
+          ...event,
+          message: redactedMessage,
+        };
+      }
+    }
     return event;
   }
 
