@@ -113,6 +113,23 @@ function canonicalizePath(p: string): string {
     const real = realpathSync(abs);
     return process.platform === "win32" ? real.toLowerCase() : real;
   } catch {
+    // Walk up to the deepest existing ancestor so non-existent leaf paths under symlinked
+    // roots (e.g. macOS `/var -> /private/var`) resolve to the same canonical prefix.
+    const tail: string[] = [];
+    let cursor = abs;
+    while (true) {
+      const parent = dirname(cursor);
+      if (parent === cursor) break;
+      tail.unshift(basename(cursor));
+      cursor = parent;
+      try {
+        const realAncestor = realpathSync(cursor);
+        const joined = join(realAncestor, ...tail);
+        return process.platform === "win32" ? joined.toLowerCase() : joined;
+      } catch {
+        // continue walking up
+      }
+    }
     return process.platform === "win32" ? abs.toLowerCase() : abs;
   }
 }
@@ -738,7 +755,23 @@ async function createDetachedSlotWorktree(params: {
   includePaths?: string[];
 }): Promise<WorktreePoolSlot> {
   const realPoolRoot = realpathSync(params.poolRoot);
-  if (!isPathStrictlyInside(realPoolRoot, params.slotPath)) {
+  const relSlotFromPool = relative(resolve(params.poolRoot), resolve(params.slotPath));
+  if (
+    !relSlotFromPool ||
+    relSlotFromPool === "." ||
+    relSlotFromPool.startsWith("..") ||
+    isAbsolute(relSlotFromPool)
+  ) {
+    throw new WorktreePoolError(
+      "WORKTREE_POOL_INVALID_PATH",
+      `Slot path escapes poolRoot: ${params.slotPath}`,
+    );
+  }
+  const canonicalSlotPath = resolve(realPoolRoot, relSlotFromPool);
+  if (
+    !isPathStrictlyInside(realPoolRoot, canonicalSlotPath) ||
+    !isPathContainedWithoutSymlinks(realPoolRoot, canonicalSlotPath)
+  ) {
     throw new WorktreePoolError(
       "WORKTREE_POOL_INVALID_PATH",
       `Slot path escapes poolRoot: ${params.slotPath}`,

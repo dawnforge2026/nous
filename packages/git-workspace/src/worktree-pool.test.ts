@@ -1,4 +1,12 @@
-import { existsSync, mkdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
 import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -285,5 +293,58 @@ describe("@nous/git-workspace pre-warmed worktree pool", () => {
     await expect(
       acquirePooledWorktree({ repoPath, poolRoot, branch: "--detach" }),
     ).rejects.toThrow(/Invalid branch/);
+  });
+
+  it("handles symlinked parent directories cleanly (macOS /var -> /private/var equivalence)", async () => {
+    const { root, repoPath } = await initSampleRepo();
+    const linkParent = join(
+      tmpdir(),
+      `nous-wt-pool-symlink-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+    );
+    symlinkSync(root, linkParent, process.platform === "win32" ? "junction" : "dir");
+    dirs.push(linkParent);
+
+    const symlinkRepoPath = join(linkParent, "repo");
+    const symlinkPoolRoot = join(linkParent, "pool-via-symlink");
+
+    const warmed = await warmupWorktreePool({
+      repoPath: symlinkRepoPath,
+      poolRoot: symlinkPoolRoot,
+      slots: 2,
+      baseRef: "main",
+    });
+    expect(warmed.totalSlots).toBe(2);
+    expect(warmed.idleSlots).toBe(2);
+
+    const acquired = await acquirePooledWorktree({
+      repoPath: symlinkRepoPath,
+      poolRoot: symlinkPoolRoot,
+      branch: "feat/symlink-parent",
+      baseRef: "main",
+    });
+    expect(acquired.branch).toBe("feat/symlink-parent");
+    expect(acquired.preservedNodeModules).toBe(true);
+    expect(existsSync(join(acquired.worktreePath, "node_modules", "sample-pkg", "index.js"))).toBe(
+      true,
+    );
+
+    const released = await releasePooledWorktree({
+      repoPath: symlinkRepoPath,
+      poolRoot: symlinkPoolRoot,
+      slotIdOrPath: acquired.worktreePath,
+      baseRef: "main",
+      deleteBranch: true,
+    });
+    expect(released.released).toBe(true);
+    expect(released.preservedNodeModules).toBe(true);
+
+    const status = await getWorktreePoolStatus({
+      repoPath: symlinkRepoPath,
+      poolRoot: symlinkPoolRoot,
+    });
+    expect(status.idleSlots).toBe(2);
+    expect(status.brokenSlots).toBe(0);
+    // Keep original repoPath referenced cleanly
+    expect(existsSync(repoPath)).toBe(true);
   });
 });
