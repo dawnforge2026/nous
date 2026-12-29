@@ -1044,6 +1044,7 @@ export function useConversationStream({
   const eventsFetchAbortRef = useRef<AbortController | null>(null);
   const lastFetchedTargetRef = useRef<{ hubUrl: string; sessionId: string } | null>(null);
   const lastSeenEventTickRef = useRef<number>(eventTick);
+  const lastSeenSessionDurableTickRef = useRef<number>(storeMeta.durableEventTick);
   const lastSeenReconnectTickRef = useRef<number | undefined>(reconnectTick);
 
   useEffect(() => {
@@ -1061,16 +1062,20 @@ export function useConversationStream({
       prevTarget.hubUrl !== hubUrl ||
       prevTarget.sessionId !== activeStreamSessionId;
     const eventTickChanged = lastSeenEventTickRef.current !== eventTick;
+    const sessionEventTickChanged =
+      !targetChanged && lastSeenSessionDurableTickRef.current !== storeMeta.durableEventTick;
     const reconnectTickChanged =
       reconnectTick !== undefined && lastSeenReconnectTickRef.current !== reconnectTick;
 
     lastSeenEventTickRef.current = eventTick;
+    lastSeenSessionDurableTickRef.current = storeMeta.durableEventTick;
     lastSeenReconnectTickRef.current = reconnectTick;
 
     if (
       !shouldReloadConversationEvents({
         targetChanged,
         eventTickChanged,
+        sessionEventTickChanged,
         reconnectTickChanged,
         activeStreamSessionId,
         lastEventSessionId,
@@ -1165,7 +1170,7 @@ export function useConversationStream({
           setLoadingEvents(false);
         }
       });
-  }, [hubUrl, activeStreamSessionId, eventTick, lastEventSessionId, reconnectTick]);
+  }, [hubUrl, activeStreamSessionId, eventTick, storeMeta.durableEventTick, lastEventSessionId, reconnectTick]);
 
   // Upward lazy-loading of the next contiguous prior generation (Gen#K) with exact scroll preservation (§4.2 #1)
   const handleLoadPriorGeneration = useCallback(

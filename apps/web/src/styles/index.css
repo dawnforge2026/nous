@@ -337,6 +337,13 @@ a:focus-visible,
     color-mix(in srgb, var(--bg-sidebar) 88%, var(--text-primary)) 40%
   );
 }
+@media (hover: none), (pointer: coarse) {
+  .sidebar-session-row .sidebar-row-actions,
+  .sidebar-row-menu-float {
+    opacity: 1;
+    pointer-events: auto;
+  }
+}
 
 /* Reusable Calm Precision 2.0 surface & control primitives */
 .nous-card {

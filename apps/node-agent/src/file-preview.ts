@@ -9,11 +9,11 @@ import {
   realpathSync,
   statSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
-import { basename, extname, isAbsolute, join, resolve } from "node:path";
+import { homedir, tmpdir } from "node:os";
+import { basename, extname, isAbsolute, join, posix, resolve, win32 } from "node:path";
 import { isSensitiveRepoFile } from "@nous/git-workspace";
 import { findExecutableOnPath } from "@nous/node-runtimes";
-import { assertPathWithinAllowedRoots } from "./allowed-roots.js";
+import { assertPathWithinAllowedRoots, resolveCanonicalPath } from "./allowed-roots.js";
 
 export const MAX_TEXT_PREVIEW_BYTES = 2 * 1024 * 1024; // 2 MiB
 export const MAX_RAW_PREVIEW_BYTES = 10 * 1024 * 1024; // 10 MiB
@@ -89,6 +89,8 @@ export interface FileOpenExternalResult {
 
 export interface FilePreviewRuntimeOptions {
   allowedRoots: string[];
+  browserProfilesDir?: string;
+  homeDir?: string;
   platform?: NodeJS.Platform;
   env?: NodeJS.ProcessEnv;
   exists?: (p: string) => boolean;
@@ -334,12 +336,120 @@ export function parseFileOpenExternalParams(raw: unknown): FileOpenExternalParam
   };
 }
 
+const FORBIDDEN_PREVIEW_DIR_SEGMENTS = new Set([
+  ".git",
+  ".ssh",
+  ".aws",
+  ".gnupg",
+  ".kube",
+  ".docker",
+]);
+
+const FORBIDDEN_PREVIEW_CREDENTIAL_FILENAMES = new Set([
+  ".npmrc",
+  ".netrc",
+  ".pypirc",
+]);
+
+const DISALLOWED_EXTERNAL_DEFAULT_EXTENSIONS = new Set([
+  ".exe",
+  ".bat",
+  ".cmd",
+  ".ps1",
+  ".vbs",
+  ".hta",
+  ".msi",
+  ".lnk",
+  ".command",
+  ".app",
+  ".desktop",
+  ".sh",
+]);
+
+function isPathInsideDirStrict(
+  targetPath: string,
+  dirPath: string,
+  platform: NodeJS.Platform,
+): boolean {
+  const useWin =
+    platform === "win32" ||
+    /^[a-zA-Z]:[\\/]/.test(targetPath) ||
+    /^[a-zA-Z]:[\\/]/.test(dirPath);
+  const pathMod = useWin ? win32 : posix;
+  const cmpDir = useWin ? dirPath.toLowerCase() : dirPath;
+  const cmpTarget = useWin ? targetPath.toLowerCase() : targetPath;
+  const rel = pathMod.relative(cmpDir, cmpTarget);
+  return (
+    rel === "" ||
+    (rel !== ".." &&
+      !rel.startsWith(`..${pathMod.sep}`) &&
+      !rel.startsWith("../") &&
+      !rel.startsWith("..\\") &&
+      !pathMod.isAbsolute(rel) &&
+      !/^[a-zA-Z]:/.test(rel))
+  );
+}
+
+function findBlockedSensitivePreviewPath(
+  pathToCheck: string,
+  opts: {
+    browserProfilesDir?: string;
+    homeDir?: string;
+    platform?: NodeJS.Platform;
+  },
+): string | null {
+  const platform = opts.platform ?? process.platform;
+  const segments = pathToCheck.split(/[\\/]+/).filter(Boolean);
+  const lowerSegments = segments.map((s) => s.toLowerCase());
+
+  for (let i = 0; i < lowerSegments.length; i++) {
+    const seg = lowerSegments[i]!;
+    if (FORBIDDEN_PREVIEW_DIR_SEGMENTS.has(seg)) {
+      return seg;
+    }
+    if (seg.startsWith(".nous")) {
+      return seg;
+    }
+    // Block `.claude/.credentials.json` and `.codex/auth.json`
+    if (seg === ".claude" && lowerSegments[i + 1] === ".credentials.json") {
+      return ".claude/.credentials.json";
+    }
+    if (seg === ".codex" && lowerSegments[i + 1] === "auth.json") {
+      return ".codex/auth.json";
+    }
+  }
+
+  const fileName = lowerSegments[lowerSegments.length - 1] ?? "";
+  if (FORBIDDEN_PREVIEW_CREDENTIAL_FILENAMES.has(fileName)) {
+    return fileName;
+  }
+
+  const rawHome = opts.homeDir ?? homedir();
+  const rawProfilesDir = opts.browserProfilesDir ?? join(rawHome, ".nous", "browser-profiles");
+  const canonicalProfilesDir = resolveCanonicalPath(rawProfilesDir, { platform });
+  if (isPathInsideDirStrict(pathToCheck, canonicalProfilesDir, platform)) {
+    return "browserProfilesDir";
+  }
+
+  return null;
+}
+
 function enforceAllowedRootsStrict(
   candidatePath: string,
   nodeAllowedRoots: string[],
   allowedBaseRoots: string[] | undefined,
 ): void {
   const cleanNodeRoots = nodeAllowedRoots.map((r) => r.trim()).filter(Boolean);
+  const cleanBaseRoots = allowedBaseRoots?.map((r) => r.trim()).filter(Boolean);
+
+  // Fail closed when neither nodeAllowedRoots nor allowedBaseRoots provides any root
+  if (cleanNodeRoots.length === 0 && (!cleanBaseRoots || cleanBaseRoots.length === 0)) {
+    throw new FilePreviewError(
+      "PATH_OUTSIDE_ALLOWED_ROOTS",
+      `Path "${candidatePath}" denied because allowedRoots is empty (fail-closed)`,
+    );
+  }
+
   if (cleanNodeRoots.length > 0) {
     try {
       assertPathWithinAllowedRoots(candidatePath, cleanNodeRoots);
@@ -351,8 +461,7 @@ function enforceAllowedRootsStrict(
     }
   }
   if (allowedBaseRoots !== undefined) {
-    const cleanBaseRoots = allowedBaseRoots.map((r) => r.trim()).filter(Boolean);
-    if (cleanBaseRoots.length === 0) {
+    if (!cleanBaseRoots || cleanBaseRoots.length === 0) {
       throw new FilePreviewError(
         "PATH_OUTSIDE_ALLOWED_ROOTS",
         `Path "${candidatePath}" is outside allowedRoots`,
@@ -374,6 +483,11 @@ function resolveSafePreviewTarget(
   cwd: string | undefined,
   nodeAllowedRoots: string[],
   allowedBaseRoots: string[] | undefined,
+  sensitiveOpts: {
+    browserProfilesDir?: string;
+    homeDir?: string;
+    platform?: NodeJS.Platform;
+  } = {},
 ): { realPath: string; size: number; mtimeMs: number } {
   const trimmedPath = rawPath.trim();
   if (!trimmedPath || trimmedPath.includes("\0")) {
@@ -435,6 +549,15 @@ function resolveSafePreviewTarget(
     throw new FilePreviewError(
       "SENSITIVE_FILE_BLOCKED",
       `Access to ".git" internal metadata is not allowed: "${trimmedPath}"`,
+    );
+  }
+  const blockedDirOrCred =
+    findBlockedSensitivePreviewPath(candidate, sensitiveOpts) ??
+    findBlockedSensitivePreviewPath(realPath, sensitiveOpts);
+  if (blockedDirOrCred) {
+    throw new FilePreviewError(
+      "SENSITIVE_FILE_BLOCKED",
+      `Access to protected credential/config path "${blockedDirOrCred}" is not allowed`,
     );
   }
   if (isSensitiveRepoFile(candidate) || isSensitiveRepoFile(realPath)) {
@@ -518,7 +641,7 @@ export function detectFilePreviewKind(
  */
 export function readFilePreview(
   rawParams: FilePreviewReadParams | unknown,
-  opts: Pick<FilePreviewRuntimeOptions, "allowedRoots">,
+  opts: Pick<FilePreviewRuntimeOptions, "allowedRoots" | "browserProfilesDir" | "homeDir" | "platform">,
 ): FilePreviewResult {
   const params = parseFilePreviewReadParams(rawParams);
   const { realPath, size, mtimeMs } = resolveSafePreviewTarget(
@@ -526,6 +649,11 @@ export function readFilePreview(
     params.cwd,
     opts.allowedRoots,
     params.allowedBaseRoots,
+    {
+      browserProfilesDir: opts.browserProfilesDir,
+      homeDir: opts.homeDir,
+      platform: opts.platform,
+    },
   );
 
   const mode = params.mode ?? "preview";
@@ -740,9 +868,23 @@ export async function openFileExternally(
     params.cwd,
     opts.allowedRoots,
     params.allowedBaseRoots,
+    {
+      browserProfilesDir: opts.browserProfilesDir,
+      homeDir: opts.homeDir,
+      platform: opts.platform,
+    },
   );
 
   const app = params.app ?? "default";
+  if (app === "default") {
+    const ext = extname(realPath).toLowerCase();
+    if (DISALLOWED_EXTERNAL_DEFAULT_EXTENSIONS.has(ext)) {
+      throw new FilePreviewError(
+        "SENSITIVE_FILE_BLOCKED",
+        `Refusing to launch executable/launcher file "${basename(realPath)}" (${ext}) with OS default handler`,
+      );
+    }
+  }
   const platform = opts.platform ?? process.platform;
   const env = opts.env ?? process.env;
   const exists = opts.exists ?? existsSync;

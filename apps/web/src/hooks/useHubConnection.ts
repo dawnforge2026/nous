@@ -133,8 +133,18 @@ export function useHubConnection({
   const switchGuardRef = useRef<SwitchSequenceGuard>(new SwitchSequenceGuard());
   const connStateRef = useRef(connState);
   connStateRef.current = connState;
+  const updateConnState = useCallback((next: ConnectionState) => {
+    connStateRef.current = next;
+    setConnState(next);
+  }, []);
   const hubUrlRef = useRef(hubUrl);
   hubUrlRef.current = hubUrl;
+  const isScopedRefreshStillValid = useCallback((seqAtStart: number, base: string): boolean => {
+    if (!switchGuardRef.current.isCurrent(seqAtStart)) return false;
+    if (normalizeHubCacheKey(hubUrlRef.current) !== base) return false;
+    if (connStateRef.current !== "connected") return false;
+    return true;
+  }, []);
   const stateSnapshotRef = useRef<HubStateSnapshot>({
     nodes,
     bots,
@@ -195,9 +205,12 @@ export function useHubConnection({
       targetUrl?: string,
       opts?: { reloadOnAnyActiveSessionChange?: boolean },
     ) => {
-      const base = (targetUrl ?? hubUrl).replace(/\/$/, "");
+      const seqAtStart = switchGuardRef.current.currentSeq();
+      const base = normalizeHubCacheKey(targetUrl ?? hubUrlRef.current);
+      if (!base || connStateRef.current !== "connected") return;
       try {
         const res = await hubFetch<{ sessions: SessionSummary[] }>(base, "/api/v1/sessions");
+        if (!isScopedRefreshStillValid(seqAtStart, base)) return;
         reconcileFreshSessions(res.sessions, {
           reloadOnAnyActiveSessionChange: opts?.reloadOnAnyActiveSessionChange,
         });
@@ -205,86 +218,104 @@ export function useHubConnection({
         // ignore transient refresh failure
       }
     },
-    [hubUrl, reconcileFreshSessions],
+    [isScopedRefreshStillValid, reconcileFreshSessions],
   );
 
   const refreshInbox = useCallback(
     async (targetUrl?: string) => {
-      const base = (targetUrl ?? hubUrl).replace(/\/$/, "");
+      const seqAtStart = switchGuardRef.current.currentSeq();
+      const base = normalizeHubCacheKey(targetUrl ?? hubUrlRef.current);
+      if (!base || connStateRef.current !== "connected") return;
       try {
         const res = await hubFetch<InboxPayload>(base, "/api/v1/inbox");
+        if (!isScopedRefreshStillValid(seqAtStart, base)) return;
         setInbox(res);
       } catch {
         // ignore
       }
     },
-    [hubUrl],
+    [isScopedRefreshStillValid],
   );
 
   const refreshNodes = useCallback(
     async (targetUrl?: string) => {
-      const base = (targetUrl ?? hubUrl).replace(/\/$/, "");
+      const seqAtStart = switchGuardRef.current.currentSeq();
+      const base = normalizeHubCacheKey(targetUrl ?? hubUrlRef.current);
+      if (!base || connStateRef.current !== "connected") return;
       try {
         const res = await hubFetch<{ nodes: NodeSummary[] }>(base, "/api/v1/nodes");
+        if (!isScopedRefreshStillValid(seqAtStart, base)) return;
         setNodes(res.nodes);
       } catch {
         // ignore
       }
     },
-    [hubUrl],
+    [isScopedRefreshStillValid],
   );
 
   const refreshBots = useCallback(
     async (targetUrl?: string) => {
-      const base = (targetUrl ?? hubUrl).replace(/\/$/, "");
+      const seqAtStart = switchGuardRef.current.currentSeq();
+      const base = normalizeHubCacheKey(targetUrl ?? hubUrlRef.current);
+      if (!base || connStateRef.current !== "connected") return;
       try {
         const res = await hubFetch<{ bots: BotSummary[] }>(base, "/api/v1/bots");
+        if (!isScopedRefreshStillValid(seqAtStart, base)) return;
         setBots(res.bots);
       } catch {
         // ignore
       }
     },
-    [hubUrl],
+    [isScopedRefreshStillValid],
   );
 
   const refreshProjects = useCallback(
     async (targetUrl?: string) => {
-      const base = (targetUrl ?? hubUrl).replace(/\/$/, "");
+      const seqAtStart = switchGuardRef.current.currentSeq();
+      const base = normalizeHubCacheKey(targetUrl ?? hubUrlRef.current);
+      if (!base || connStateRef.current !== "connected") return;
       try {
         const res = await hubFetch<{ projects: ProjectSummary[] }>(base, "/api/v1/projects");
+        if (!isScopedRefreshStillValid(seqAtStart, base)) return;
         setProjects(res.projects);
       } catch {
         // ignore
       }
     },
-    [hubUrl],
+    [isScopedRefreshStillValid],
   );
 
   const refreshWorkstreams = useCallback(
     async (targetUrl?: string) => {
-      const base = (targetUrl ?? hubUrl).replace(/\/$/, "");
+      const seqAtStart = switchGuardRef.current.currentSeq();
+      const base = normalizeHubCacheKey(targetUrl ?? hubUrlRef.current);
+      if (!base || connStateRef.current !== "connected") return;
       try {
         const res = await hubFetch<{ workstreams: WorkstreamSummary[] }>(
           base,
           "/api/v1/workstreams?status=all",
         );
+        if (!isScopedRefreshStillValid(seqAtStart, base)) return;
         setWorkstreams(res.workstreams ?? []);
       } catch {
         // ignore transient refresh failure or older Hub without workstreams
       }
     },
-    [hubUrl],
+    [isScopedRefreshStillValid],
   );
 
   const refreshObservatory = useCallback(
     async (targetUrl?: string) => {
-      const base = (targetUrl ?? hubUrl).replace(/\/$/, "");
+      const seqAtStart = switchGuardRef.current.currentSeq();
+      const base = normalizeHubCacheKey(targetUrl ?? hubUrlRef.current);
+      if (!base || connStateRef.current !== "connected") return;
       try {
         const [oRes, dRes, cRes] = await Promise.all([
           hubFetch<ObservatoryOverview>(base, "/api/v1/observatory"),
           hubFetch<{ drafts: SkillDraftRecord[] }>(base, "/api/v1/drafts"),
           hubFetch<{ jobs: CronJobRecord[] }>(base, "/api/v1/cron"),
         ]);
+        if (!isScopedRefreshStillValid(seqAtStart, base)) return;
         setOverview(oRes);
         setDrafts(dRes.drafts);
         setCronJobs(cRes.jobs);
@@ -292,7 +323,7 @@ export function useHubConnection({
         // ignore
       }
     },
-    [hubUrl],
+    [isScopedRefreshStillValid],
   );
 
   const saveCurrentHubToCache = useCallback(() => {
@@ -333,26 +364,26 @@ export function useHubConnection({
         switchSeq?: number;
       },
     ) => {
+      const seqAtStart = opts?.switchSeq ?? switchGuardRef.current.currentSeq();
+      const normalizedBase = normalizeHubCacheKey(base);
+      if (!normalizedBase) return;
       const fetchInit: HubFetchInit = {
         ...(opts && "explicitToken" in opts ? { explicitToken: opts.explicitToken } : {}),
         ...(opts?.signal ? { signal: opts.signal } : {}),
       };
       try {
         const [oRes, dRes, cRes] = await Promise.all([
-          hubFetch<ObservatoryOverview>(base, "/api/v1/observatory", fetchInit),
-          hubFetch<{ drafts: SkillDraftRecord[] }>(base, "/api/v1/drafts", fetchInit),
-          hubFetch<{ jobs: CronJobRecord[] }>(base, "/api/v1/cron", fetchInit),
+          hubFetch<ObservatoryOverview>(normalizedBase, "/api/v1/observatory", fetchInit),
+          hubFetch<{ drafts: SkillDraftRecord[] }>(normalizedBase, "/api/v1/drafts", fetchInit),
+          hubFetch<{ jobs: CronJobRecord[] }>(normalizedBase, "/api/v1/cron", fetchInit),
         ]);
-        if (opts?.switchSeq !== undefined && !switchGuardRef.current.isCurrent(opts.switchSeq)) {
-          return;
-        }
-        if (normalizeHubCacheKey(hubUrlRef.current) !== normalizeHubCacheKey(base)) {
+        if (opts?.signal?.aborted || !isScopedRefreshStillValid(seqAtStart, normalizedBase)) {
           return;
         }
         setOverview(oRes);
         setDrafts(dRes.drafts);
         setCronJobs(cRes.jobs);
-        hubCacheRef.current.updateSecondary(base, {
+        hubCacheRef.current.updateSecondary(normalizedBase, {
           overview: oRes,
           drafts: dRes.drafts,
           cronJobs: cRes.jobs,
@@ -361,7 +392,7 @@ export function useHubConnection({
         // Non-blocking secondary refresh errors must never disrupt primary Hub state
       }
     },
-    [],
+    [isScopedRefreshStillValid],
   );
 
   const checkHubWebBundleUpdate = useCallback(
@@ -448,7 +479,14 @@ export function useHubConnection({
         webBundleTrigger?: WebBundleCheckTrigger;
       },
     ): Promise<"connected" | "auth_required" | "connection_error" | "aborted"> => {
+      const seqAtStart = opts?.switchSeq ?? switchGuardRef.current.currentSeq();
       const base = normalizeHubCacheKey(targetUrl ?? hubUrlRef.current);
+      if (!base) {
+        return "aborted";
+      }
+      const connStateAtStart = connStateRef.current;
+      const isIntentionalSwitch =
+        opts?.switchSeq !== undefined && Boolean(opts?.onSuccessBeforeCommit);
       const commitStateOnError = opts?.commitStateOnError ?? true;
       const fetchInit: HubFetchInit | undefined =
         opts && ("explicitToken" in opts || opts.signal)
@@ -460,14 +498,25 @@ export function useHubConnection({
       try {
         const bootRes = await fetchHubBootstrap(base, fetchInit);
 
-        if (opts?.switchSeq !== undefined && !switchGuardRef.current.isCurrent(opts.switchSeq)) {
-          return "aborted";
-        }
-        if (opts?.signal?.aborted) {
+        if (
+          opts?.signal?.aborted ||
+          !switchGuardRef.current.isCurrent(seqAtStart) ||
+          (!isIntentionalSwitch && normalizeHubCacheKey(hubUrlRef.current) !== base) ||
+          (opts?.switchSeq === undefined &&
+            connStateAtStart === "connected" &&
+            connStateRef.current !== "connected")
+        ) {
           return "aborted";
         }
 
         opts?.onSuccessBeforeCommit?.();
+        if (
+          opts?.signal?.aborted ||
+          !switchGuardRef.current.isCurrent(seqAtStart) ||
+          normalizeHubCacheKey(hubUrlRef.current) !== base
+        ) {
+          return "aborted";
+        }
         const prevCached = hubCacheRef.current.get(base);
         const nextNodes = bootRes.nodes ?? [];
         const nextBots = bootRes.bots ?? [];
@@ -484,7 +533,7 @@ export function useHubConnection({
         setProjects(nextProjects);
         setWorkstreams(nextWorkstreams);
         setInbox(nextInbox);
-        setConnState("connected");
+        updateConnState("connected");
         setConnError(null);
         setIsFirstTimeSetup(false);
 
@@ -564,7 +613,7 @@ export function useHubConnection({
         void refreshSecondaryAsync(base, {
           ...(opts && "explicitToken" in opts ? { explicitToken: opts.explicitToken } : {}),
           ...(opts?.signal ? { signal: opts.signal } : {}),
-          ...(opts?.switchSeq !== undefined ? { switchSeq: opts.switchSeq } : {}),
+          switchSeq: seqAtStart,
         });
 
         return "connected";
@@ -572,13 +621,17 @@ export function useHubConnection({
         if (
           isAbortError(err) ||
           opts?.signal?.aborted ||
-          (opts?.switchSeq !== undefined && !switchGuardRef.current.isCurrent(opts.switchSeq))
+          !switchGuardRef.current.isCurrent(seqAtStart) ||
+          (!isIntentionalSwitch && normalizeHubCacheKey(hubUrlRef.current) !== base) ||
+          (opts?.switchSeq === undefined &&
+            connStateAtStart === "connected" &&
+            connStateRef.current !== "connected")
         ) {
           return "aborted";
         }
         if (err instanceof HubApiError && err.status === 401) {
           if (commitStateOnError) {
-            setConnState("auth_required");
+            updateConnState("auth_required");
             setConnError(err.message);
           }
           return "auth_required";
@@ -590,7 +643,7 @@ export function useHubConnection({
               ? `${err.message}（目标地址：${base}）`
               : `无法连接到 ${base}`;
         if (commitStateOnError) {
-          setConnState("connection_error");
+          updateConnState("connection_error");
           setConnError(detail);
         }
         return "connection_error";
@@ -603,6 +656,7 @@ export function useHubConnection({
       refreshSecondaryAsync,
       routeRef,
       setRoute,
+      updateConnState,
     ],
   );
 
@@ -632,14 +686,20 @@ export function useHubConnection({
     }): Promise<boolean> => {
       const targetUrl = normalizeHubCacheKey(params.targetUrl);
       if (!targetUrl) return false;
+      if (!(await confirmLeaveUnsavedDrafts())) {
+        return false;
+      }
       if (params.closeSwitcher !== false) {
         setHubSwitcherOpen(false);
       }
 
       const wasConnected = connStateRef.current === "connected";
-      const isSameHub = targetUrl === normalizeHubCacheKey(hubUrlRef.current);
+      const prevHubUrl = normalizeHubCacheKey(hubUrlRef.current);
+      const isSameHub = targetUrl === prevHubUrl;
 
       saveCurrentHubToCache();
+      const prevSnapshot =
+        wasConnected && prevHubUrl ? hubCacheRef.current.get(prevHubUrl) : null;
 
       const { seq, signal } = switchGuardRef.current.begin();
       const cached = hubCacheRef.current.get(targetUrl);
@@ -672,7 +732,7 @@ export function useHubConnection({
         onClearLiveOnHubSwitchRef.current();
         setRoute(restoredRoute);
         hasInitialRoutedRef.current = true;
-        setConnState("connected");
+        updateConnState("connected");
         setConnError(null);
         setIsFirstTimeSetup(false);
         setAuthEpoch((n) => n + 1);
@@ -714,9 +774,37 @@ export function useHubConnection({
           }
           if (status === "auth_required") {
             hubCacheRef.current.delete(targetUrl);
-            setConnState("auth_required");
-            setConnError(params.authRequiredToast);
-            toast.error(params.authRequiredToast);
+            if (wasConnected && prevSnapshot && prevHubUrl && prevHubUrl !== targetUrl) {
+              setHubApiToken(prevSnapshot.cachedToken);
+              if (prevSnapshot.profile) {
+                setActiveProfile(prevSnapshot.profile);
+              }
+              savePersistedHubUrl(prevHubUrl);
+              setHubUrl(prevHubUrl);
+              hubUrlRef.current = prevHubUrl;
+              setNodes(prevSnapshot.nodes);
+              setBots(prevSnapshot.bots);
+              setSessions(prevSnapshot.sessions);
+              setProjects(prevSnapshot.projects);
+              setWorkstreams(prevSnapshot.workstreams);
+              setInbox(prevSnapshot.inbox);
+              setOverview(prevSnapshot.overview);
+              setDrafts(prevSnapshot.drafts);
+              setCronJobs(prevSnapshot.cronJobs);
+              onClearLiveOnHubSwitchRef.current();
+              if (prevSnapshot.lastRoute) {
+                setRoute(prevSnapshot.lastRoute);
+              }
+              updateConnState("connected");
+              setConnError(null);
+              setAuthEpoch((n) => n + 1);
+              toast.error(params.authRequiredToast);
+              return false;
+            }
+            const reauthMessage = `目标 Hub (${targetUrl}) 需要重新认证，请输入新的 API Token`;
+            updateConnState("auth_required");
+            setConnError(reauthMessage);
+            toast.error(reauthMessage);
             return false;
           }
           toast.warning(`已显示缓存视图，但刷新 ${targetUrl} 失败（目标 Hub 可能离线）`);
@@ -795,6 +883,7 @@ export function useHubConnection({
       }
     },
     [
+      confirmLeaveUnsavedDrafts,
       hasInitialRoutedRef,
       onClearLiveOnHubSwitchRef,
       refreshAll,
@@ -803,6 +892,7 @@ export function useHubConnection({
       saveCurrentHubToCache,
       setHubSwitcherOpen,
       setRoute,
+      updateConnState,
     ],
   );
 
@@ -838,8 +928,9 @@ export function useHubConnection({
   useEffect(() => {
     let cancelled = false;
     async function boot() {
+      const bootSeq = switchGuardRef.current.currentSeq();
       const info = await getDesktopRuntimeInfo();
-      if (cancelled) return;
+      if (cancelled || !switchGuardRef.current.isCurrent(bootSeq)) return;
 
       if (info) {
         setDesktopInfo(info);
@@ -850,7 +941,7 @@ export function useHubConnection({
         const savedCustomUrl = loadPersistedHubUrl();
         const existingBookmarks = loadSavedHubs();
         const resolvedUrl = normalizeHubCacheKey(savedCustomUrl || info.hubUrl);
-        if (resolvedUrl && resolvedUrl !== normalizeHubCacheKey(hubUrl)) {
+        if (resolvedUrl && resolvedUrl !== normalizeHubCacheKey(hubUrlRef.current)) {
           setHubUrl(resolvedUrl);
           hubUrlRef.current = resolvedUrl;
         }
@@ -861,22 +952,22 @@ export function useHubConnection({
         let bootToken: string | null = getHubApiToken();
         if (!bootToken && isCrossOriginHub(resolvedUrl)) {
           const keychainToken = await loadHubCredential(resolvedUrl);
-          if (!cancelled && keychainToken) {
+          if (!cancelled && switchGuardRef.current.isCurrent(bootSeq) && keychainToken) {
             bootToken = keychainToken;
-          } else if (!cancelled) {
+          } else if (!cancelled && switchGuardRef.current.isCurrent(bootSeq)) {
             const matchingProf =
               discovered.find((p) => normalizeHubCacheKey(p.hubUrl) === resolvedUrl && p.hasToken) ??
               discovered.find((p) => p.profile === info.profile && p.hasToken) ??
               discovered.find((p) => p.hasToken);
             if (matchingProf) {
               const creds = await getLocalProfileCredentials(matchingProf.profile);
-              if (!cancelled && creds?.apiToken) {
+              if (!cancelled && switchGuardRef.current.isCurrent(bootSeq) && creds?.apiToken) {
                 bootToken = creds.apiToken;
               }
             }
           }
         }
-        if (cancelled) return;
+        if (cancelled || !switchGuardRef.current.isCurrent(bootSeq)) return;
 
         const firstStatus = await refreshAll(resolvedUrl, {
           ...(bootToken ? { explicitToken: bootToken, tokenToCache: bootToken } : {}),
@@ -888,7 +979,14 @@ export function useHubConnection({
               }
             : undefined,
         });
-        if (cancelled || firstStatus === "connected") return;
+        if (
+          cancelled ||
+          !switchGuardRef.current.isCurrent(bootSeq) ||
+          firstStatus === "connected" ||
+          firstStatus === "aborted"
+        ) {
+          return;
+        }
 
         if (firstStatus === "connection_error" && firstRun) {
           setIsFirstTimeSetup(true);
@@ -897,9 +995,15 @@ export function useHubConnection({
 
         if (firstStatus === "auth_required") {
           const keychainToken = await loadHubCredential(resolvedUrl);
-          if (!cancelled && keychainToken && keychainToken !== bootToken) {
+          if (
+            !cancelled &&
+            switchGuardRef.current.isCurrent(bootSeq) &&
+            keychainToken &&
+            keychainToken !== bootToken
+          ) {
             try {
               const resolvedTok = await resolveHubSwitchToken(resolvedUrl, keychainToken);
+              if (cancelled || !switchGuardRef.current.isCurrent(bootSeq)) return;
               const afterKeychain = await refreshAll(resolvedUrl, {
                 explicitToken: resolvedTok,
                 tokenToCache: resolvedTok,
@@ -909,7 +1013,7 @@ export function useHubConnection({
                   setAuthEpoch((n) => n + 1);
                 },
               });
-              if (afterKeychain === "connected") return;
+              if (afterKeychain === "connected" || afterKeychain === "aborted") return;
             } catch {
               // Saved credential may be stale; fall through cleanly
             }
@@ -921,9 +1025,15 @@ export function useHubConnection({
             discovered.find((p) => p.hasToken);
           if (matchingProf) {
             const creds = await getLocalProfileCredentials(matchingProf.profile);
-            if (!cancelled && creds?.apiToken && creds.apiToken !== bootToken) {
+            if (
+              !cancelled &&
+              switchGuardRef.current.isCurrent(bootSeq) &&
+              creds?.apiToken &&
+              creds.apiToken !== bootToken
+            ) {
               try {
                 const resolvedTok = await resolveHubSwitchToken(resolvedUrl, creds.apiToken);
+                if (cancelled || !switchGuardRef.current.isCurrent(bootSeq)) return;
                 await refreshAll(resolvedUrl, {
                   explicitToken: resolvedTok,
                   tokenToCache: resolvedTok,
@@ -1036,22 +1146,43 @@ export function useHubConnection({
     token: string,
     opts: { rememberCredential: boolean; label?: string },
   ) {
+    const normalizedTarget = normalizeHubCacheKey(targetUrl);
+    if (!normalizedTarget) return;
+    const prevHub = normalizeHubCacheKey(hubUrlRef.current);
+    const { seq, signal } = switchGuardRef.current.begin();
     setConnecting(true);
     setConnError(null);
     try {
-      await authenticateHubSession(targetUrl, token);
-      const status = await refreshAll(targetUrl);
+      const resolvedToken = await authenticateHubSession(normalizedTarget, token, {
+        persistToken: false,
+      });
+      if (!switchGuardRef.current.isCurrent(seq)) return;
+      const status = await refreshAll(normalizedTarget, {
+        explicitToken: resolvedToken,
+        tokenToCache: resolvedToken,
+        signal,
+        switchSeq: seq,
+        restoreRouteForHub: normalizedTarget !== prevHub,
+        onSuccessBeforeCommit: () => {
+          setHubApiToken(resolvedToken);
+          savePersistedHubUrl(normalizedTarget);
+          setHubUrl(normalizedTarget);
+          hubUrlRef.current = normalizedTarget;
+          if (normalizedTarget !== prevHub) {
+            onClearLiveOnHubSwitchRef.current();
+          }
+          setAuthEpoch((n) => n + 1);
+        },
+      });
+      if (status === "aborted" || !switchGuardRef.current.isCurrent(seq)) return;
       if (status === "connected") {
-        savePersistedHubUrl(targetUrl);
-        setHubUrl(targetUrl);
-        setAuthEpoch((n) => n + 1);
         const updated = saveSavedHub({
-          name: opts.label || deriveHubDisplayName(targetUrl),
-          hubUrl: targetUrl,
+          name: opts.label || deriveHubDisplayName(normalizedTarget),
+          hubUrl: normalizedTarget,
         });
         setSavedHubs(updated);
         if (isTauriDesktop() && opts.rememberCredential) {
-          const credRes = await saveHubCredential(targetUrl, token);
+          const credRes = await saveHubCredential(normalizedTarget, token);
           if (!credRes.ok) {
             const storeName = credentialStoreName();
             toast.error(
@@ -1061,23 +1192,31 @@ export function useHubConnection({
         }
       }
     } catch (err) {
+      if (isAbortError(err) || !switchGuardRef.current.isCurrent(seq)) return;
       setConnError(err instanceof Error ? err.message : "认证失败");
     } finally {
-      setConnecting(false);
+      if (switchGuardRef.current.isCurrent(seq)) {
+        setConnecting(false);
+      }
     }
   }
 
   async function handleRetryConnection(targetUrl: string, opts?: { label?: string }) {
+    const normalizedTarget = normalizeHubCacheKey(targetUrl);
+    if (!normalizedTarget) return;
+    const prevHub = normalizeHubCacheKey(hubUrlRef.current);
+    const { seq, signal } = switchGuardRef.current.begin();
     setConnecting(true);
     setConnError(null);
     setIsFirstTimeSetup(false);
     try {
       let candidateToken: string | null = null;
       if (isTauriDesktop()) {
-        const savedToken = await loadHubCredential(targetUrl);
+        const savedToken = await loadHubCredential(normalizedTarget);
+        if (!switchGuardRef.current.isCurrent(seq)) return;
         if (savedToken) {
           try {
-            candidateToken = await authenticateHubSession(targetUrl, savedToken, {
+            candidateToken = await authenticateHubSession(normalizedTarget, savedToken, {
               persistToken: false,
             });
           } catch {
@@ -1085,25 +1224,37 @@ export function useHubConnection({
           }
         }
       }
-      const status = await refreshAll(targetUrl, {
+      if (!switchGuardRef.current.isCurrent(seq)) return;
+      const status = await refreshAll(normalizedTarget, {
         explicitToken: candidateToken,
+        tokenToCache: candidateToken,
+        signal,
+        switchSeq: seq,
+        restoreRouteForHub: normalizedTarget !== prevHub,
         commitStateOnError: true,
         onSuccessBeforeCommit: () => {
           setHubApiToken(candidateToken);
-          savePersistedHubUrl(targetUrl);
-          setHubUrl(targetUrl);
+          savePersistedHubUrl(normalizedTarget);
+          setHubUrl(normalizedTarget);
+          hubUrlRef.current = normalizedTarget;
+          if (normalizedTarget !== prevHub) {
+            onClearLiveOnHubSwitchRef.current();
+          }
           setAuthEpoch((n) => n + 1);
         },
       });
+      if (status === "aborted" || !switchGuardRef.current.isCurrent(seq)) return;
       if (status === "connected") {
         const updated = saveSavedHub({
-          name: opts?.label || deriveHubDisplayName(targetUrl),
-          hubUrl: targetUrl,
+          name: opts?.label || deriveHubDisplayName(normalizedTarget),
+          hubUrl: normalizedTarget,
         });
         setSavedHubs(updated);
       }
     } finally {
-      setConnecting(false);
+      if (switchGuardRef.current.isCurrent(seq)) {
+        setConnecting(false);
+      }
     }
   }
 
@@ -1152,12 +1303,13 @@ export function useHubConnection({
     setHubSwitcherOpen(false);
     const ok = await confirmLeaveUnsavedDrafts();
     if (!ok) return;
+    const activeUrl = hubUrlRef.current;
     switchGuardRef.current.cancel();
-    hubCacheRef.current.delete(hubUrl);
+    hubCacheRef.current.delete(activeUrl);
     setSwitchingHub(false);
-    await logoutHubSession(hubUrl);
-    setConnState("auth_required");
+    updateConnState("auth_required");
     setConnError("已主动断开连接，可切换 Hub 地址或重新登录。");
+    await logoutHubSession(activeUrl);
   }
 
   return {

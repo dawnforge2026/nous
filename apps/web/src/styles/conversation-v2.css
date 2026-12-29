@@ -159,6 +159,13 @@
   gap: 2px;
 }
 
+@media (hover: none), (pointer: coarse) {
+  .nous-table-toolbar {
+    opacity: 1;
+    pointer-events: auto;
+  }
+}
+
 /* Unified reading rail on wide external monitors (>= 1180px stage width):
  * headings, prose, tables, code blocks, system cards, plan bar, and composer all align
  * flush on ONE clean vertical rail with zero jagged left/right breakout. */
@@ -935,6 +942,13 @@
 .nous-composer-thumb-card[data-upload-status="uploading"] .nous-composer-thumb-remove,
 .nous-composer-thumb-card[data-upload-status="error"] .nous-composer-thumb-remove {
   opacity: 1;
+}
+
+@media (hover: none), (pointer: coarse) {
+  .nous-composer-thumb-remove {
+    opacity: 1;
+    pointer-events: auto;
+  }
 }
 
 .nous-composer-thumb-remove:hover {

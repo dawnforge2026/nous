@@ -331,13 +331,13 @@ describe("@nous/core-engine Wave 2C: SQLite v16 Migration & Native AgentOps Anom
     // Clean multi-read session must NOT have any anomaly
     expect(first.created.some((a) => a.sessionId === sCleanMulti.id)).toBe(false);
 
-    // Second scan 5s later: deduplicates cleanly (0 created, updates occurrence_count to 2 & lastSeenAt)
+    // Second scan 5s later: idempotent no-op when no new events arrived (does NOT inflate occurrenceCount or rewrite lastSeenAt)
     const second = orch.scanAgentAnomalies({ now: now + 5_000 });
     expect(second.created).toHaveLength(0);
-    expect(second.updated.length).toBe(first.created.length);
-    for (const u of second.updated) {
-      expect(u.occurrenceCount).toBe(2);
-      expect(u.lastSeenAt).toBe(now + 5_000);
+    expect(second.updated).toHaveLength(0);
+    for (const a of second.anomalies) {
+      expect(a.occurrenceCount).toBe(1);
+      expect(a.lastSeenAt).toBeLessThanOrEqual(now);
     }
 
     // Status lifecycle updates + summary check

@@ -3,7 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -16,6 +16,7 @@ pub const WEB_BUNDLE_MAX_CACHED_VERSIONS: usize = 3;
 pub const WEB_BUNDLE_BOOT_TIMEOUT_MS: u64 = 10_000;
 pub const WEB_BUNDLE_DOWNLOAD_CONCURRENCY: usize = 6;
 pub const WEB_PREFS_MAX_VALUE_BYTES: usize = 64 * 1024; // 64 KiB per key
+pub const WEB_PREFS_BRIDGE_TTL_SECS: u64 = 15;
 pub const NOUS_APP_DEFAULT_CSP: &str = "default-src 'self'; connect-src 'self' http: https: ws: wss:; img-src 'self' http: https: data: blob:; media-src 'self' http: https: blob: data:; style-src 'self' 'unsafe-inline'; script-src 'self'; frame-src 'self' data: about: blob: http: https: nous-visual: http://nous-visual.localhost https://nous-visual.localhost; object-src 'self' blob:;";
 
 /// Strict allowlist of non-secret frontend `localStorage` preference keys bridged across
@@ -34,6 +35,19 @@ pub const ALLOWED_WEB_PREFS_KEYS: &[&str] = &[
     "nous.savedHubs",
     "nous.panelSize",
     "nous.theme",
+    // Sidebar, Inspector & Workstream layout preferences
+    "nous.sidebar.activeTab",
+    "nous.sidebar.hidden",
+    "nous.sidebar.workstreamsExpanded",
+    "nous.sidebar.expandedWorkstreams",
+    "nous.sidebar.expandedBots",
+    "nous.sidebar.expandedProjects",
+    "nous.inspector.open",
+    "nous.inspector.tab",
+    "nous.workstream.lastSubTab",
+    // UI density & zoom preferences
+    "nous.ui.density",
+    "nous.ui.zoomFactor",
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -445,23 +459,50 @@ fn atomic_replace_file(src_tmp: &Path, dst: &Path) -> Result<(), String> {
     }
 }
 
-fn atomic_replace_dir(staging_dir: &Path, target_dir: &Path) -> Result<(), String> {
+pub(crate) fn atomic_replace_dir(staging_dir: &Path, target_dir: &Path) -> Result<(), String> {
+    let mut backup_dir: Option<PathBuf> = None;
     if target_dir.exists() {
-        fs::remove_dir_all(target_dir).map_err(|e| {
+        let parent = target_dir.parent().ok_or_else(|| {
             format!(
-                "Failed to remove existing target bundle directory {}: {}",
+                "Target bundle directory has no parent directory: {}",
+                target_dir.display()
+            )
+        })?;
+        let name = target_dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("bundle");
+        let bak = parent.join(format!("{}.{}.bak", name, uuid::Uuid::new_v4().simple()));
+        fs::rename(target_dir, &bak).map_err(|e| {
+            format!(
+                "Failed to move existing target bundle directory {} to backup {}: {}",
                 target_dir.display(),
+                bak.display(),
                 e
             )
         })?;
+        backup_dir = Some(bak);
     }
-    fs::rename(staging_dir, target_dir).map_err(|e| {
-        format!(
-            "Failed to atomically move staged bundle into {}: {}",
-            target_dir.display(),
-            e
-        )
-    })
+
+    match fs::rename(staging_dir, target_dir) {
+        Ok(()) => {
+            if let Some(bak) = backup_dir {
+                let _ = fs::remove_dir_all(&bak);
+            }
+            Ok(())
+        }
+        Err(rename_err) => {
+            // Roll back backup into target_dir so an active bundle is never left deleted mid-flight.
+            if let Some(bak) = backup_dir {
+                let _ = fs::rename(&bak, target_dir);
+            }
+            Err(format!(
+                "Failed to atomically move staged bundle into {}: {}",
+                target_dir.display(),
+                rename_err
+            ))
+        }
+    }
 }
 
 /// Thread-safe, generation-fenced boot watchdog state machine.
@@ -541,16 +582,39 @@ impl BootWatchdogState {
     }
 }
 
-/// Thread-safe one-shot bridge preserving allowlisted non-secret frontend `localStorage` preferences
-/// across `tauri://localhost` <-> `nous-app://localhost` origin transitions.
+/// Thread-safe TTL-windowed bridge preserving allowlisted non-secret frontend `localStorage`
+/// preferences across `tauri://localhost` <-> `nous-app://localhost` origin transitions.
+/// Multiple cockpit windows (e.g. `"main"` and `"nous-popout-*"`) reloading simultaneously can
+/// all read the bridged preferences within the short TTL window (`WEB_PREFS_BRIDGE_TTL_SECS`),
+/// until `"main"` clears the bridge upon `confirm_web_bundle_boot` or the TTL expires.
 #[derive(Debug, Default)]
+struct WebPrefsBridgeInner {
+    entries: HashMap<String, String>,
+    saved_at: Option<Instant>,
+}
+
+#[derive(Debug)]
 pub struct WebPrefsBridge {
-    pending: Mutex<HashMap<String, String>>,
+    ttl: Duration,
+    inner: Mutex<WebPrefsBridgeInner>,
+}
+
+impl Default for WebPrefsBridge {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl WebPrefsBridge {
     pub fn new() -> Self {
-        Self::default()
+        Self::with_ttl(Duration::from_secs(WEB_PREFS_BRIDGE_TTL_SECS))
+    }
+
+    pub fn with_ttl(ttl: Duration) -> Self {
+        Self {
+            ttl,
+            inner: Mutex::new(WebPrefsBridgeInner::default()),
+        }
     }
 
     pub fn is_allowed_key(key: &str) -> bool {
@@ -558,6 +622,10 @@ impl WebPrefsBridge {
     }
 
     pub fn save(&self, entries: HashMap<String, String>) -> Result<usize, String> {
+        self.save_at(entries, Instant::now())
+    }
+
+    pub fn save_at(&self, entries: HashMap<String, String>, now: Instant) -> Result<usize, String> {
         let mut filtered = HashMap::new();
         for (k, v) in entries {
             if !Self::is_allowed_key(&k) {
@@ -573,19 +641,41 @@ impl WebPrefsBridge {
         }
         let count = filtered.len();
         let mut guard = self
-            .pending
+            .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        *guard = filtered;
+        guard.entries = filtered;
+        guard.saved_at = if count > 0 { Some(now) } else { None };
         Ok(count)
     }
 
     pub fn take(&self) -> HashMap<String, String> {
+        self.take_at(Instant::now())
+    }
+
+    pub fn take_at(&self, now: Instant) -> HashMap<String, String> {
         let mut guard = self
-            .pending
+            .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        std::mem::take(&mut *guard)
+        let Some(saved_at) = guard.saved_at else {
+            return HashMap::new();
+        };
+        if now.saturating_duration_since(saved_at) > self.ttl {
+            guard.entries.clear();
+            guard.saved_at = None;
+            return HashMap::new();
+        }
+        guard.entries.clone()
+    }
+
+    pub fn clear(&self) {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.entries.clear();
+        guard.saved_at = None;
     }
 }
 
@@ -619,6 +709,7 @@ pub struct WebBundleStore {
     root_dir: PathBuf,
     builtin_version: String,
     state: Mutex<WebBundlePersistedState>,
+    pub sync_lock: tauri::async_runtime::Mutex<()>,
     pub watchdog: BootWatchdogState,
     pub prefs_bridge: WebPrefsBridge,
 }
@@ -632,6 +723,14 @@ impl WebBundleStore {
         if let Ok(entries) = fs::read_dir(root_dir.join("staging")) {
             for entry in entries.flatten() {
                 let _ = fs::remove_dir_all(entry.path());
+            }
+        }
+        // Clean up any leftover `.bak` directories from an interrupted atomic replace
+        if let Ok(entries) = fs::read_dir(root_dir.join("bundles")) {
+            for entry in entries.flatten() {
+                if entry.file_name().to_string_lossy().ends_with(".bak") {
+                    let _ = fs::remove_dir_all(entry.path());
+                }
             }
         }
 
@@ -659,6 +758,7 @@ impl WebBundleStore {
             root_dir,
             builtin_version,
             state: Mutex::new(persisted),
+            sync_lock: tauri::async_runtime::Mutex::new(()),
             watchdog: BootWatchdogState::new(),
             prefs_bridge: WebPrefsBridge::new(),
         }
@@ -1848,29 +1948,145 @@ mod tests {
     }
 
     #[test]
-    fn prefs_bridge_filters_allowlist_blocks_secrets_and_consumes_once() {
-        let bridge = WebPrefsBridge::new();
+    fn prefs_bridge_filters_allowlist_blocks_secrets_supports_multi_window_ttl_and_explicit_clear() {
+        let bridge = WebPrefsBridge::with_ttl(Duration::from_secs(15));
+        let t0 = Instant::now();
         let mut input = HashMap::new();
         input.insert("nous_hub_base_url".to_string(), "http://127.0.0.1:8787".to_string());
         input.insert("nous_cockpit_theme".to_string(), "dark".to_string());
         input.insert("nous.updaterEndpoint".to_string(), "http://mirror.local/latest.json".to_string());
         input.insert("nous.hubUrl".to_string(), "http://127.0.0.1:8787".to_string());
+        input.insert("nous.sidebar.activeTab".to_string(), "workstreams".to_string());
+        input.insert("nous.inspector.open".to_string(), "true".to_string());
+        input.insert("nous.ui.density".to_string(), "compact".to_string());
+        input.insert("nous.ui.zoomFactor".to_string(), "1.1".to_string());
         // Secrets / unknown keys MUST be stripped
         input.insert("nous_hub_api_token".to_string(), "secret_token_never_bridge".to_string());
         input.insert("arbitrary_key".to_string(), "ignored".to_string());
 
-        let saved = bridge.save(input).unwrap();
-        assert_eq!(saved, 4);
+        let saved = bridge.save_at(input, t0).unwrap();
+        assert_eq!(saved, 8);
 
-        let taken = bridge.take();
-        assert_eq!(taken.len(), 4);
-        assert_eq!(taken.get("nous_hub_base_url").map(String::as_str), Some("http://127.0.0.1:8787"));
-        assert_eq!(taken.get("nous_cockpit_theme").map(String::as_str), Some("dark"));
-        assert!(!taken.contains_key("nous_hub_api_token"));
-        assert!(!taken.contains_key("arbitrary_key"));
+        // Pop-out window reads first within TTL without stealing prefs from main
+        let popout_read = bridge.take_at(t0 + Duration::from_secs(1));
+        assert_eq!(popout_read.len(), 8);
+        assert_eq!(
+            popout_read.get("nous_hub_base_url").map(String::as_str),
+            Some("http://127.0.0.1:8787")
+        );
+        assert_eq!(
+            popout_read.get("nous.sidebar.activeTab").map(String::as_str),
+            Some("workstreams")
+        );
+        assert_eq!(
+            popout_read.get("nous.ui.density").map(String::as_str),
+            Some("compact")
+        );
+        assert_eq!(
+            popout_read.get("nous.ui.zoomFactor").map(String::as_str),
+            Some("1.1")
+        );
+        assert!(!popout_read.contains_key("nous_hub_api_token"));
+        assert!(!popout_read.contains_key("arbitrary_key"));
 
-        // Second take is empty (one-shot consumption)
-        assert!(bridge.take().is_empty());
+        // Main window reads shortly after within TTL and still gets the full prefs snapshot
+        let main_read = bridge.take_at(t0 + Duration::from_secs(3));
+        assert_eq!(main_read, popout_read);
+
+        // Clearing on confirm_web_bundle_boot from "main" empties the bridge immediately
+        bridge.clear();
+        assert!(bridge.take_at(t0 + Duration::from_secs(4)).is_empty());
+
+        // TTL expiration automatically evicts unconfirmed prefs
+        let mut input2 = HashMap::new();
+        input2.insert("nous.ui.zoomFactor".to_string(), "1.25".to_string());
+        assert_eq!(bridge.save_at(input2, t0).unwrap(), 1);
+        assert_eq!(
+            bridge
+                .take_at(t0 + Duration::from_secs(15))
+                .get("nous.ui.zoomFactor")
+                .map(String::as_str),
+            Some("1.25")
+        );
+        assert!(bridge.take_at(t0 + Duration::from_secs(16)).is_empty());
+        // Once expired and cleared, subsequent reads stay empty
+        assert!(bridge.take_at(t0 + Duration::from_secs(17)).is_empty());
+    }
+
+    #[test]
+    fn atomic_replace_dir_swaps_cleanly_and_restores_backup_on_rename_failure() {
+        let root = make_temp_bundle_root("atomic-replace");
+        let target = root.join("target-bundle");
+        let staging = root.join("staging-bundle");
+        fs::create_dir_all(&target).unwrap();
+        fs::create_dir_all(&staging).unwrap();
+        fs::write(target.join("index.html"), b"<html>v1</html>").unwrap();
+        fs::write(staging.join("index.html"), b"<html>v2</html>").unwrap();
+
+        // 1. Successful swap replaces target with staging and cleans up `.bak`
+        atomic_replace_dir(&staging, &target).expect("swap should succeed");
+        assert_eq!(fs::read(target.join("index.html")).unwrap(), b"<html>v2</html>");
+        assert!(!staging.exists());
+        let leftover_bak = fs::read_dir(&root)
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().ends_with(".bak"));
+        assert!(!leftover_bak, "backup dir must be cleaned up on success");
+
+        // 2. Failed swap (missing staging dir) restores original target from `.bak`
+        let missing_staging = root.join("does-not-exist");
+        let err = atomic_replace_dir(&missing_staging, &target)
+            .expect_err("missing staging dir must fail");
+        assert!(err.contains("Failed to atomically move staged bundle"));
+        assert_eq!(
+            fs::read(target.join("index.html")).unwrap(),
+            b"<html>v2</html>",
+            "original bundle must be restored intact on failure"
+        );
+        let leftover_bak_after_fail = fs::read_dir(&root)
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().ends_with(".bak"));
+        assert!(
+            !leftover_bak_after_fail,
+            "backup dir must be moved back into target on failure"
+        );
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn sync_lock_serializes_concurrent_bundle_sync_tasks() {
+        let root = make_temp_bundle_root("sync-lock");
+        let store = Arc::new(WebBundleStore::new(root.clone(), "0.9.0".to_string()));
+        let active_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let max_observed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        tauri::async_runtime::block_on(async {
+            let mut handles = Vec::new();
+            for _ in 0..4 {
+                let s = Arc::clone(&store);
+                let active = Arc::clone(&active_count);
+                let max_obs = Arc::clone(&max_observed);
+                handles.push(tauri::async_runtime::spawn(async move {
+                    let _guard = s.sync_lock.lock().await;
+                    let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
+                    max_obs.fetch_max(cur, Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(15));
+                    active.fetch_sub(1, Ordering::SeqCst);
+                }));
+            }
+            for h in handles {
+                h.await.unwrap();
+            }
+        });
+
+        assert_eq!(
+            max_observed.load(Ordering::SeqCst),
+            1,
+            "single-flight sync_lock must serialize concurrent sync callers"
+        );
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
