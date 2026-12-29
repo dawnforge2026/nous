@@ -12,10 +12,16 @@ import {
   confirmAppQuit,
   confirmQuitAck,
   isTauriDesktop,
+  loadUiZoomFactor,
+  setDesktopWebviewZoom,
+  stepUiZoomFactor,
   subscribeNativeAction,
+  UI_ZOOM_DEFAULT,
+  UI_ZOOM_STEP,
 } from "../lib/tauri-bridge.js";
 import type { WebBundleCheckTrigger } from "../lib/web-bundle-sync.js";
 import { useConfirm } from "../components/ConfirmDialog.js";
+import { OPEN_FIND_IN_PAGE_EVENT } from "../components/FindInPageBar.js";
 import { TOGGLE_SHORTCUT_CHEATSHEET_EVENT } from "../components/ui/ShortcutCheatSheetModal.js";
 
 export type CockpitShortcutIntent =
@@ -32,6 +38,9 @@ export type CockpitShortcutIntent =
   | "history_back"
   | "history_forward"
   | "toggle_shortcut_cheatsheet"
+  | "zoom_in"
+  | "zoom_out"
+  | "zoom_reset"
   | null;
 
 export interface ClassifyShortcutInput {
@@ -125,6 +134,17 @@ export function classifyCockpitShortcut(
     return "reload_data";
   }
 
+  // UI Zoom shortcuts: Cmd/Ctrl + = / + / - / 0
+  if (e.key === "=" || e.key === "+" || e.code === "Equal" || e.code === "NumpadAdd") {
+    return "zoom_in";
+  }
+  if ((e.key === "-" || e.code === "Minus" || e.code === "NumpadSubtract") && !e.shiftKey) {
+    return "zoom_out";
+  }
+  if ((e.key === "0" || e.code === "Digit0" || e.code === "Numpad0") && !e.shiftKey) {
+    return "zoom_reset";
+  }
+
   return null;
 }
 
@@ -201,7 +221,7 @@ export function useCockpitShortcuts({
 
   // Native menu bar & tray action handler (`nous:native-action`, P1-03, PR-A-P0-7, PR-2)
   useEffect(() => {
-    return subscribeNativeAction((action) => {
+    return subscribeNativeAction((action, meta) => {
       if (shouldBypassNativeMenuActionForBrowserTakeover(action, document.activeElement)) {
         return;
       }
@@ -218,7 +238,9 @@ export function useCockpitShortcuts({
       } else if (action === "toggle-inspector") {
         toggleInspectorSmart();
       } else if (action === "new-session") {
-        if (isEditableOrTerminalElement(document.activeElement)) return;
+        if (meta?.source !== "command-palette" && isEditableOrTerminalElement(document.activeElement)) {
+          return;
+        }
         const targetBotId = activeBot?.id ?? bots[0]?.id;
         if (targetBotId) {
           void handleCreateSessionForBot(targetBotId);
@@ -234,6 +256,8 @@ export function useCockpitShortcuts({
         }).then((st) => {
           if (st === "connected") toast.success("已同步最新数据");
         });
+      } else if (action === "find") {
+        window.dispatchEvent(new CustomEvent(OPEN_FIND_IN_PAGE_EVENT));
       } else if (action === "quit-requested") {
         // Immediately ACK receipt so Rust's 1500ms fail-safe watchdog stands down while user decides (DESKTOP-P1-1)
         void confirmQuitAck();
@@ -297,7 +321,7 @@ export function useCockpitShortcuts({
       );
       const hasOtherDomDialogOpen = Array.from(
         document.querySelectorAll(
-          '[role="dialog"][data-state="open"], [role="alertdialog"][data-state="open"], .radix-content',
+          '[role="dialog"][aria-modal="true"], [role="dialog"][data-state="open"], [role="alertdialog"][data-state="open"], .radix-content',
         ),
       ).some((el) => el.getAttribute("data-testid") !== "shortcut-cheatsheet-modal");
       const hasOtherModalOpen =
@@ -378,6 +402,12 @@ export function useCockpitShortcuts({
         }).then((st) => {
           if (st === "connected") toast.success("已同步最新数据");
         });
+      } else if (intent === "zoom_in") {
+        void setDesktopWebviewZoom(stepUiZoomFactor(loadUiZoomFactor(), UI_ZOOM_STEP));
+      } else if (intent === "zoom_out") {
+        void setDesktopWebviewZoom(stepUiZoomFactor(loadUiZoomFactor(), -UI_ZOOM_STEP));
+      } else if (intent === "zoom_reset") {
+        void setDesktopWebviewZoom(UI_ZOOM_DEFAULT);
       }
     };
     window.addEventListener("keydown", onKeyDown);

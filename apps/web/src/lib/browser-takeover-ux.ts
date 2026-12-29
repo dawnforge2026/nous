@@ -91,6 +91,7 @@ const BYPASSED_NATIVE_MENU_ACTIONS = new Set([
   "toggle-inspector",
   "new-session",
   "open-settings",
+  "find",
 ]);
 
 /**

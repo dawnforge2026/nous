@@ -1,23 +1,12 @@
 import { memo, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import {
-  AlertTriangle,
-  Clock,
-  FolderOpen,
-  GitCompare,
-  Globe,
-  Info,
-  Maximize2,
-  MessagesSquare,
-  Minimize2,
-  RefreshCw,
-  Sparkles,
-  X,
+  AlertTriangle, Clock, FolderOpen, GitCompare, Globe, Info,
+  Maximize2, MessagesSquare, Minimize2, Package, RefreshCw, Sparkles, X,
 } from "lucide-react";
 import "../styles/views-v2.css";
 import "../styles/split-view-v2.css";
 import { useResolvedLinkContext } from "../lib/link-policy.js";
 import { macDragRegionProps } from "../lib/platform.js";
-import { getInspectorPaneState, patchInspectorPaneState } from "../lib/ui-prefs.js";
 import { ErrorBoundary } from "./ErrorBoundary.js";
 import { decodeWebPreviewDispatch } from "./MarkdownRenderer.js";
 import {
@@ -30,6 +19,7 @@ import {
   type TraceAbortRecoveryInput,
   type TraceAbortRecoveryResult,
 } from "./inspector/helpers.js";
+import { useSessionDeliverables } from "./inspector/deliverables-extractor.js";
 import { InspectorInfoPane } from "./inspector/InspectorInfoPane.js";
 import { InspectorSchedulePane } from "./inspector/InspectorSchedulePane.js";
 import { InspectorWebPreviewPane } from "./inspector/InspectorWebPreviewPane.js";
@@ -37,12 +27,14 @@ import {
   InspectorLazySkeleton,
   InspectorSplitPanePill,
   LazyInspectorCollaborationPanel,
+  LazyInspectorDeliverablesPane,
   LazyInspectorDiffPane,
   LazyInspectorFilesPane,
   LazyInspectorSidechatPane,
 } from "./inspector/lazy-panes.js";
 import { useSidechatTabSummary } from "./inspector/sidechat-helpers.js";
 import { useInspectorCollaboration } from "./inspector/useInspectorCollaboration.js";
+import { useRightInspectorPanePrefs } from "./inspector/useRightInspectorPanePrefs.js";
 
 export {
   extractDelegatedChildIdsFromEvents,
@@ -55,8 +47,7 @@ export {
   type TraceAbortRecoveryResult,
 };
 
-type PrimaryInspectorTab = "sidechat" | "diff" | "child" | "preview" | "schedule";
-type PreviewSubTab = "files" | "web";
+type PrimaryInspectorTab = "sidechat" | "deliverables" | "diff" | "child" | "preview" | "schedule";
 
 function normalizeInspectorTab(tab: InspectorTab): Exclude<InspectorTab, "terminal"> {
   return tab === "terminal" ? "info" : tab;
@@ -122,20 +113,7 @@ function RightInspectorInner({
   }
   const activeTab: Exclude<InspectorTab, "terminal"> =
     tabSync.propTab === normalizedPropTab ? tabSync.localTab : normalizedPropTab;
-  const savedPaneState = getInspectorPaneState(session?.id);
-  const [lastPreviewSubTab, setLastPreviewSubTab] = useState<PreviewSubTab>(() =>
-    normalizedPropTab === "web" ? "web" : (savedPaneState?.lastPreviewSubTab ?? "files"),
-  );
-
-  const handleSelectTab = useCallback(
-    (nextTab: InspectorTab) => {
-      const safeTab = normalizeInspectorTab(nextTab);
-      if (safeTab === "files" || safeTab === "web") setLastPreviewSubTab(safeTab);
-      setTabSync({ propTab: normalizedPropTab, localTab: safeTab });
-      onChangeTab(safeTab);
-    },
-    [normalizedPropTab, onChangeTab],
-  );
+  const currentSessionId = session?.id ?? null;
 
   const [pendingOpenFilePath, setPendingOpenFilePath] = useState<string | null>(null);
   const [pendingWebPreviewUrl, setPendingWebPreviewUrl] = useState<string | null>(null);
@@ -144,23 +122,26 @@ function RightInspectorInner({
   const incomingWebDispatch = decodeWebPreviewDispatch(initialFilePath);
   const effectiveActiveTab: InspectorTab = incomingWebDispatch ? "web" : activeTab;
 
-  const [visitedDiff, setVisitedDiff] = useState(() => effectiveActiveTab === "diff" || Boolean(savedPaneState?.visitedDiff));
-  const [visitedFiles, setVisitedFiles] = useState(() => effectiveActiveTab === "files" || Boolean(savedPaneState?.visitedFiles));
-  const [visitedSidechat, setVisitedSidechat] = useState(() => effectiveActiveTab === "sidechat" || Boolean(savedPaneState?.visitedSidechat));
-  const sidechatMeta = useSidechatTabSummary(session?.id);
+  const {
+    lastPreviewSubTab,
+    setLastPreviewSubTab,
+    visitedDiff,
+    visitedFiles,
+    visitedSidechat,
+    visitedDeliverables,
+  } = useRightInspectorPanePrefs(currentSessionId, normalizedPropTab, effectiveActiveTab);
+  const sidechatMeta = useSidechatTabSummary(currentSessionId);
+  const deliverablesCount = useSessionDeliverables(currentSessionId, hubUrl).length;
 
-  useEffect(() => {
-    if (effectiveActiveTab === "diff") setVisitedDiff(true);
-    if (effectiveActiveTab === "sidechat") setVisitedSidechat(true);
-    if (effectiveActiveTab === "files" || effectiveActiveTab === "web") {
-      setLastPreviewSubTab(effectiveActiveTab);
-      if (effectiveActiveTab === "files") setVisitedFiles(true);
-    }
-  }, [effectiveActiveTab]);
-
-  useEffect(() => {
-    patchInspectorPaneState(session?.id, { lastPreviewSubTab, visitedDiff, visitedFiles, visitedSidechat });
-  }, [session?.id, lastPreviewSubTab, visitedDiff, visitedFiles, visitedSidechat]);
+  const handleSelectTab = useCallback(
+    (nextTab: InspectorTab) => {
+      const safeTab = normalizeInspectorTab(nextTab);
+      if (safeTab === "files" || safeTab === "web") setLastPreviewSubTab(safeTab);
+      setTabSync({ propTab: normalizedPropTab, localTab: safeTab });
+      onChangeTab(safeTab);
+    },
+    [normalizedPropTab, onChangeTab, setLastPreviewSubTab],
+  );
 
   useEffect(() => {
     const raw = initialFilePath?.trim() ?? "";
@@ -253,15 +234,11 @@ function RightInspectorInner({
       : 0;
 
   const primaryTabs: Array<{
-    id: PrimaryInspectorTab;
-    label: string;
-    icon: typeof GitCompare;
-    active: boolean;
-    badgeCount?: number;
-    hasDot?: boolean;
-    onClick: () => void;
+    id: PrimaryInspectorTab; label: string; icon: typeof GitCompare;
+    active: boolean; badgeCount?: number; hasDot?: boolean; onClick: () => void;
   }> = [
     { id: "sidechat", label: "旁聊", icon: MessagesSquare, active: effectiveActiveTab === "sidechat", badgeCount: sidechatMeta.openCount > 0 ? sidechatMeta.openCount : undefined, hasDot: sidechatMeta.streamingCount > 0, onClick: () => handleSelectTab("sidechat") },
+    { id: "deliverables", label: "产物", icon: Package, active: effectiveActiveTab === "deliverables", badgeCount: deliverablesCount > 0 ? deliverablesCount : undefined, onClick: () => handleSelectTab("deliverables") },
     { id: "diff", label: "变更", icon: GitCompare, active: effectiveActiveTab === "diff", onClick: () => handleSelectTab("diff") },
     { id: "child", label: "协作", icon: Sparkles, active: effectiveActiveTab === "child", badgeCount: compactCollabCount > 0 ? compactCollabCount : undefined, onClick: () => handleSelectTab("child") },
     { id: "preview", label: "预览", icon: effectiveActiveTab === "web" ? Globe : FolderOpen, active: isPreviewActive, onClick: () => handleSelectTab(lastPreviewSubTab) },
@@ -350,6 +327,15 @@ function RightInspectorInner({
               active={activeTab === "sidechat"} hubUrl={hubUrl} theme={theme} session={session}
               bot={bot} node={resolvedNode} bots={_bots} linkContext={inspectorLinkContext}
               onOpenFile={handleOpenFileFromMarkdown} onOpenWebPreview={handleOpenWebPreview} onRefresh={onRefresh}
+            />
+          </Suspense>
+        )}
+
+        {(visitedDeliverables || activeTab === "deliverables") && (
+          <Suspense fallback={<InspectorLazySkeleton />}>
+            <LazyInspectorDeliverablesPane
+              active={activeTab === "deliverables"} hubUrl={hubUrl} theme={theme} session={session}
+              workstreams={workstreams} onOpenFile={handleOpenFileFromMarkdown} onRefresh={onRefresh}
             />
           </Suspense>
         )}

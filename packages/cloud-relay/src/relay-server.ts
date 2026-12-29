@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { createServer as createHttpsServer } from "node:https";
-import type { AddressInfo } from "node:net";
+import { isIP, type AddressInfo } from "node:net";
 import { WebSocket, WebSocketServer } from "ws";
 import { verifyRelayRegistration } from "./crypto.js";
 
@@ -21,14 +21,22 @@ export interface BlindRelayServerOptions {
   maxFrameBytes?: number;
   /** Idle connection timeout in milliseconds (default 5 minutes; 0 disables). */
   idleTimeoutMs?: number;
-  /** Maximum registered peers allowed per room (default 64). */
+  /** Maximum registered `peer` clients allowed per room (default 64; Hub slot is always reserved). */
   maxPeersPerRoom?: number;
+  /** Maximum registered `peer` clients from a single IP per room (default 8; 0 disables). */
+  maxPeersPerIpPerRoom?: number;
+  /** Maximum concurrent rooms on this relay (default 4096; 0 disables). */
+  maxRooms?: number;
   /** Maximum concurrent WebSocket connections per client IP (default 64; 0 disables). */
   maxConnectionsPerIp?: number;
   /** Maximum upgrade attempts per minute per IP (default 600; 0 disables). */
   rateLimitPerMinute?: number;
+  /** Maximum tracked client IPs in the upgrade rate-limiter map (default 10000). */
+  maxRateLimitEntries?: number;
   /** Trust `X-Forwarded-For` header for client IP extraction (default `false` to prevent spoofing). */
   trustProxy?: boolean;
+  /** Number of trusted reverse-proxy hops appending to `X-Forwarded-For` from the right (default 1). */
+  trustedProxyHops?: number;
   /** Maximum buffered bytes on target WebSocket before dropping forwarded frames (default 4 MiB; 0 disables). */
   maxTargetBufferedBytes?: number;
   /** Optional TLS credentials to serve `wss://` / `https://` directly. */
@@ -70,16 +78,47 @@ interface PendingChallenge {
 const DEFAULT_MAX_FRAME_BYTES = 1_048_576; // 1 MiB
 const DEFAULT_IDLE_TIMEOUT_MS = 300_000; // 5 minutes
 const DEFAULT_MAX_PEERS_PER_ROOM = 64;
+const DEFAULT_MAX_PEERS_PER_IP_PER_ROOM = 8;
+const DEFAULT_MAX_ROOMS = 4_096;
 const DEFAULT_MAX_CONNECTIONS_PER_IP = 64;
 const DEFAULT_RATE_LIMIT_PER_MINUTE = 600;
+const DEFAULT_MAX_RATE_LIMIT_ENTRIES = 10_000;
+const DEFAULT_TRUSTED_PROXY_HOPS = 1;
 const DEFAULT_MAX_TARGET_BUFFERED_BYTES = 4 * 1024 * 1024; // 4 MiB
 const SAFE_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$/;
 
-function extractClientIp(req: IncomingMessage, trustProxy: boolean): string {
+function normalizeIpCandidate(raw: string): string | null {
+  let candidate = raw.trim();
+  if (!candidate) return null;
+  if (candidate.startsWith("[")) {
+    const endBracket = candidate.indexOf("]");
+    if (endBracket > 1) {
+      candidate = candidate.slice(1, endBracket);
+    }
+  }
+  return isIP(candidate) ? candidate : null;
+}
+
+function extractClientIp(
+  req: IncomingMessage,
+  trustProxy: boolean,
+  trustedProxyHops: number,
+): string {
   if (trustProxy) {
     const xff = req.headers["x-forwarded-for"];
-    if (typeof xff === "string" && xff.trim()) {
-      return xff.split(",")[0]!.trim();
+    const rawHeader = Array.isArray(xff) ? xff.join(",") : xff;
+    if (typeof rawHeader === "string" && rawHeader.trim()) {
+      const parts = rawHeader
+        .split(",")
+        .map((part) => part.trim())
+        .filter(Boolean);
+      if (parts.length > 0) {
+        const hopIndex = Math.max(0, parts.length - trustedProxyHops);
+        const candidate = normalizeIpCandidate(parts[hopIndex]!);
+        if (candidate) {
+          return candidate;
+        }
+      }
     }
   }
   return req.socket.remoteAddress ?? "unknown";
@@ -101,10 +140,23 @@ export function createBlindRelayServer(
   const requestedPort = opts.port ?? 0;
   const maxFrameBytes = Math.max(1024, opts.maxFrameBytes ?? DEFAULT_MAX_FRAME_BYTES);
   const idleTimeoutMs = opts.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS;
-  const maxPeersPerRoom = Math.max(2, opts.maxPeersPerRoom ?? DEFAULT_MAX_PEERS_PER_ROOM);
+  const maxPeersPerRoom = Math.max(1, opts.maxPeersPerRoom ?? DEFAULT_MAX_PEERS_PER_ROOM);
+  const maxPeersPerIpPerRoom = Math.max(
+    0,
+    opts.maxPeersPerIpPerRoom ?? DEFAULT_MAX_PEERS_PER_IP_PER_ROOM,
+  );
+  const maxRooms = Math.max(0, opts.maxRooms ?? DEFAULT_MAX_ROOMS);
   const maxConnectionsPerIp = Math.max(0, opts.maxConnectionsPerIp ?? DEFAULT_MAX_CONNECTIONS_PER_IP);
   const rateLimitPerMinute = Math.max(0, opts.rateLimitPerMinute ?? DEFAULT_RATE_LIMIT_PER_MINUTE);
+  const maxRateLimitEntries = Math.max(
+    1,
+    opts.maxRateLimitEntries ?? DEFAULT_MAX_RATE_LIMIT_ENTRIES,
+  );
   const trustProxy = opts.trustProxy === true;
+  const trustedProxyHops = Math.max(
+    1,
+    Math.floor(opts.trustedProxyHops ?? DEFAULT_TRUSTED_PROXY_HOPS),
+  );
   const maxTargetBufferedBytes = Math.max(
     0,
     opts.maxTargetBufferedBytes ?? DEFAULT_MAX_TARGET_BUFFERED_BYTES,
@@ -143,8 +195,18 @@ export function createBlindRelayServer(
   function checkAndRecordRateLimit(ip: string, now: number): boolean {
     if (rateLimitPerMinute <= 0) return true;
     const cutoff = now - 60_000;
-    const list = upgradeHitsByIp.get(ip) ?? [];
-    const pruned = list.filter((ts) => ts > cutoff);
+    const existing = upgradeHitsByIp.get(ip);
+    const pruned = existing ? existing.filter((ts) => ts > cutoff) : [];
+    if (existing) {
+      // Refresh LRU insertion order
+      upgradeHitsByIp.delete(ip);
+    } else {
+      while (upgradeHitsByIp.size >= maxRateLimitEntries) {
+        const oldestKey = upgradeHitsByIp.keys().next().value;
+        if (oldestKey === undefined) break;
+        upgradeHitsByIp.delete(oldestKey);
+      }
+    }
     if (pruned.length >= rateLimitPerMinute) {
       upgradeHitsByIp.set(ip, pruned);
       return false;
@@ -152,6 +214,31 @@ export function createBlindRelayServer(
     pruned.push(now);
     upgradeHitsByIp.set(ip, pruned);
     return true;
+  }
+
+  function evictOldestHublessRoom(): boolean {
+    for (const [candidateRoomId, members] of rooms.entries()) {
+      let hasHub = false;
+      for (const member of members.values()) {
+        if (member.role === "hub") {
+          hasHub = true;
+          break;
+        }
+      }
+      if (!hasHub) {
+        for (const member of [...members.values()]) {
+          unregister(member.ws);
+          try {
+            member.ws.close(1008, "ROOM_EVICTED");
+          } catch {
+            // Best effort
+          }
+        }
+        rooms.delete(candidateRoomId);
+        return true;
+      }
+    }
+    return false;
   }
 
   function unregister(ws: WebSocket): void {
@@ -254,7 +341,7 @@ export function createBlindRelayServer(
         : createServer(requestHandler);
 
       httpServer.on("upgrade", (req, socket, head) => {
-        const ip = extractClientIp(req, trustProxy);
+        const ip = extractClientIp(req, trustProxy, trustedProxyHops);
         const now = Date.now();
         if (!checkAndRecordRateLimit(ip, now)) {
           droppedFrames += 1;
@@ -382,16 +469,42 @@ export function createBlindRelayServer(
             }
 
             let room = rooms.get(roomId);
+            if (!room && maxRooms > 0 && rooms.size >= maxRooms) {
+              const freed = role === "hub" ? evictOldestHublessRoom() : false;
+              if (!freed) {
+                droppedFrames += 1;
+                safeSend(ws, { type: "error", code: "MAX_ROOMS_EXCEEDED" });
+                return;
+              }
+            }
+
+            const prev = room?.get(clientId);
+            if (role === "peer" && !prev && room) {
+              let peerCount = 0;
+              let ipPeerCount = 0;
+              for (const existingClient of room.values()) {
+                if (existingClient.role === "peer") {
+                  peerCount += 1;
+                  if (existingClient.ip === ip) {
+                    ipPeerCount += 1;
+                  }
+                }
+              }
+              if (peerCount >= maxPeersPerRoom) {
+                droppedFrames += 1;
+                safeSend(ws, { type: "error", code: "ROOM_FULL" });
+                return;
+              }
+              if (maxPeersPerIpPerRoom > 0 && ipPeerCount >= maxPeersPerIpPerRoom) {
+                droppedFrames += 1;
+                safeSend(ws, { type: "error", code: "ROOM_IP_LIMIT_EXCEEDED" });
+                return;
+              }
+            }
+
             if (!room) {
               room = new Map();
               rooms.set(roomId, room);
-            }
-
-            const prev = room.get(clientId);
-            if (!prev && room.size >= maxPeersPerRoom) {
-              droppedFrames += 1;
-              safeSend(ws, { type: "error", code: "ROOM_FULL" });
-              return;
             }
 
             // Consume single-use challenge once verified

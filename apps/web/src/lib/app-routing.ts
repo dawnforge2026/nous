@@ -463,7 +463,8 @@ export function classifyDurableWsEvent(event: {
   if (
     kind === "provider_health_updated" ||
     kind === "session_metrics_updated" ||
-    kind === "session_native_meta"
+    kind === "session_native_meta" ||
+    kind === "session_queue_updated"
   ) {
     return {
       scopes: [],

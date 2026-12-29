@@ -73,7 +73,7 @@ describe("CLI `nous channels` commands & Rule 6 docs sync", () => {
         herdrCore: true,
         agentBrowser: false,
         osSandbox: "none",
-        cow: "copy",
+        cow: "none",
       },
     });
 

@@ -1,7 +1,12 @@
-import { NodeDoctorSyncParamsSchema, NodeDoctorSyncScopeSchema } from "@nous/protocol";
 import { Command } from "commander";
-import { printOut, type CliContext } from "../cli-helpers.js";
-import { normalizeRemotePathInput } from "../profiles.js";
+import {
+  CliError,
+  parseBoundedIntOption,
+  printOut,
+  resolveOnlineNodeId,
+  type CliContext,
+} from "../cli-helpers.js";
+import { normalizeRemotePathInput } from "../profile-lite.js";
 
 export function registerNodesCommand(ctx: CliContext): void {
   const { program, hubApi } = ctx;
@@ -23,8 +28,8 @@ export function registerNodesCommand(ctx: CliContext): void {
         await hubApi("/api/v1/nodes/enroll-token", {
           method: "POST",
           body: JSON.stringify({
-            ttlSeconds: Number(opts.ttl),
-            maxUses: Number(opts.maxUses),
+            ttlSeconds: parseBoundedIntOption(opts.ttl, "--ttl", 1, 86_400),
+            maxUses: parseBoundedIntOption(opts.maxUses, "--max-uses", 1, 1000),
             note: opts.note,
           }),
         }),
@@ -38,8 +43,9 @@ export function registerNodesCommand(ctx: CliContext): void {
     .option("--depth <n>", "Max directory scan depth (0-4)", "2")
     .action(async (opts) => {
       const g = program.opts<{ json: boolean }>();
+      const depth = parseBoundedIntOption(opts.depth, "--depth", 0, 4);
       printOut(
-        await hubApi(`/api/v1/nodes/${encodeURIComponent(opts.node)}/git-repos?maxDepth=${Number(opts.depth)}`),
+        await hubApi(`/api/v1/nodes/${encodeURIComponent(opts.node)}/git-repos?maxDepth=${depth}`),
         g.json,
       );
     });
@@ -78,7 +84,9 @@ export function registerNodesCommand(ctx: CliContext): void {
       const g = program.opts<{ json: boolean }>();
       const qs = new URLSearchParams({ cwd: normalizeRemotePathInput(opts.cwd) });
       if (opts.path) qs.set("path", String(opts.path));
-      if (opts.maxEntries !== undefined) qs.set("maxEntries", String(Number(opts.maxEntries)));
+      if (opts.maxEntries !== undefined) {
+        qs.set("maxEntries", String(parseBoundedIntOption(opts.maxEntries, "--max-entries", 1, 50_000)));
+      }
       printOut(
         await hubApi(`/api/v1/nodes/${encodeURIComponent(opts.node)}/files/tree?${qs.toString()}`),
         g.json,
@@ -97,7 +105,9 @@ export function registerNodesCommand(ctx: CliContext): void {
         cwd: normalizeRemotePathInput(opts.cwd),
         path: String(opts.path),
       });
-      if (opts.maxBytes !== undefined) qs.set("maxBytes", String(Number(opts.maxBytes)));
+      if (opts.maxBytes !== undefined) {
+        qs.set("maxBytes", String(parseBoundedIntOption(opts.maxBytes, "--max-bytes", 1, 10_485_760)));
+      }
       printOut(
         await hubApi(`/api/v1/nodes/${encodeURIComponent(opts.node)}/files/content?${qs.toString()}`),
         g.json,
@@ -120,10 +130,11 @@ export function registerNodesCommand(ctx: CliContext): void {
     .command("doctor-sync")
     .description("Run Owner-only remote dependency sync (agent-browser / manifest binaries) on a connected node")
     .requiredOption("--node <nodeId>", "Target online node ID")
-    .option("--scope <scope>", `Sync scope: ${NodeDoctorSyncScopeSchema.options.join("|")}`, "browser")
+    .option("--scope <scope>", "Sync scope: browser|all", "browser")
     .option("--dry-run", "Preview planned sync actions without mutating disk on the remote node", false)
     .action(async (opts) => {
       const g = program.opts<{ json: boolean }>();
+      const { NodeDoctorSyncParamsSchema } = await import("@nous/protocol");
       const parsed = NodeDoctorSyncParamsSchema.safeParse({
         scope: opts.scope,
         dryRun: Boolean(opts.dryRun),
@@ -164,22 +175,38 @@ export function registerExecCommand(ctx: CliContext): void {
   program
     .command("exec")
     .description("Run non-interactive host.exec on any connected node")
-    .requiredOption("--node <nodeId>")
+    .option("--node <nodeId>", "Target node ID (auto-selected when a single online node is connected)")
     .requiredOption("--cwd <dir>")
     .requiredOption("--cmd <command>")
     .option("--args <args...>", "Command arguments")
     .option("--sandbox", "Enable OS sandbox for this command")
     .option("--no-sandbox", "Disable OS sandbox for this command")
     .action(async (opts, cmd: Command) => {
-      const g = program.opts<{ hub: string; json: boolean }>();
+      const g = program.opts<{ json: boolean }>();
+      const rawCmd = String(opts.cmd ?? "").trim();
+      const argsList: string[] = Array.isArray(opts.args) ? opts.args : [];
+      if (
+        /\s/.test(rawCmd) &&
+        argsList.length === 0 &&
+        !/^[a-zA-Z]:[\\/].*\.(?:exe|cmd|bat|com|ps1)$/i.test(rawCmd)
+      ) {
+        const tokens = rawCmd.split(/\s+/);
+        const exampleBin = tokens[0] ?? "bash";
+        const exampleArgs = tokens.slice(1).join(" ");
+        throw new CliError(
+          `Invalid --cmd "${rawCmd}": --cmd expects a single executable without shell arguments. Pass executable in --cmd and arguments in --args, e.g. --cmd ${exampleBin} --args ${exampleArgs} (or --cmd bash --args -lc "${rawCmd}").`,
+          { code: "CLI_USAGE_ERROR", exitCode: 2 },
+        );
+      }
+      const nodeId = await resolveOnlineNodeId(hubApi, opts.node);
       const explicitSandbox =
         cmd.getOptionValueSource("sandbox") === "cli" ? Boolean(opts.sandbox) : undefined;
       printOut(
-        await hubApi(`/api/v1/nodes/${encodeURIComponent(opts.node)}/exec`, {
+        await hubApi(`/api/v1/nodes/${encodeURIComponent(nodeId)}/exec`, {
           method: "POST",
           body: JSON.stringify({
-            command: opts.cmd,
-            args: opts.args ?? [],
+            command: rawCmd,
+            args: argsList,
             cwd: normalizeRemotePathInput(opts.cwd),
             ...(explicitSandbox !== undefined ? { useSandbox: explicitSandbox } : {}),
           }),

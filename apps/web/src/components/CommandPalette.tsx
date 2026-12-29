@@ -342,6 +342,7 @@ export function CommandPalette({
   const [ftsHits, setFtsHits] = useState<SessionSearchHit[]>([]);
   const [wsHits, setWsHits] = useState<WorkstreamSearchHit[]>([]);
   const [searching, setSearching] = useState(false);
+  const [searchError, setSearchError] = useState<string | null>(null);
   const [isComposing, setIsComposing] = useState(false);
 
   const dialogRef = useRef<HTMLDivElement | null>(null);
@@ -368,14 +369,18 @@ export function CommandPalette({
 
       const onKeyDown = (e: KeyboardEvent) => {
         if (e.key === "Escape") {
+          if (e.isComposing || e.keyCode === 229 || paletteIme.isComposingRef.current) {
+            return;
+          }
           e.preventDefault();
+          e.stopPropagation();
           onOpenChange(false);
         }
       };
-      window.addEventListener("keydown", onKeyDown);
+      window.addEventListener("keydown", onKeyDown, true);
       return () => {
         window.cancelAnimationFrame(rafId);
-        window.removeEventListener("keydown", onKeyDown);
+        window.removeEventListener("keydown", onKeyDown, true);
       };
     }
 
@@ -384,6 +389,7 @@ export function CommandPalette({
     setFtsHits([]);
     setWsHits([]);
     setSearching(false);
+    setSearchError(null);
     setIsComposing(false);
     userNavigatedRef.current = false;
     if (!closedBySelectionRef.current && previousFocusRef.current) {
@@ -409,6 +415,7 @@ export function CommandPalette({
       setFtsHits([]);
       setWsHits([]);
       setSearching(false);
+      setSearchError(null);
       return;
     }
     if (isComposing) {
@@ -418,22 +425,37 @@ export function CommandPalette({
 
     const controller = new AbortController();
     setSearching(true);
+    setSearchError(null);
 
     const timer = window.setTimeout(() => {
+      const errors: string[] = [];
+      const captureErr = (err: unknown) => {
+        if (controller.signal.aborted) return;
+        if (err instanceof DOMException && err.name === "AbortError") return;
+        const msg = err instanceof Error ? err.message : String(err);
+        if (msg) errors.push(msg);
+      };
+
       void Promise.all([
         shouldFetchSessions
           ? hubFetch<{ hits: SessionSearchHit[] }>(
               hubUrl,
               `/api/v1/search?q=${encodeURIComponent(trimmed)}&limit=12`,
               { signal: controller.signal },
-            ).catch(() => ({ hits: [] as SessionSearchHit[] }))
+            ).catch((err) => {
+              captureErr(err);
+              return { hits: [] as SessionSearchHit[] };
+            })
           : Promise.resolve({ hits: [] as SessionSearchHit[] }),
         shouldFetchWorkstreams
           ? hubFetch<{ hits: WorkstreamSearchHit[] }>(
               hubUrl,
               `/api/v1/workstreams/search?q=${encodeURIComponent(trimmed)}&limit=8&status=all`,
               { signal: controller.signal },
-            ).catch(() => ({ hits: [] as WorkstreamSearchHit[] }))
+            ).catch((err) => {
+              captureErr(err);
+              return { hits: [] as WorkstreamSearchHit[] };
+            })
           : Promise.resolve({ hits: [] as WorkstreamSearchHit[] }),
       ])
         .then(([sessRes, wsRes]) => {
@@ -457,6 +479,7 @@ export function CommandPalette({
 
           setWsHits(dedupedWs);
           setFtsHits(dedupedSess);
+          setSearchError(errors[0] ?? null);
         })
         .finally(() => {
           if (!controller.signal.aborted) setSearching(false);
@@ -545,6 +568,7 @@ export function CommandPalette({
 
   const closeAfter = (fn: () => void) => {
     closedBySelectionRef.current = true;
+    inputRef.current?.blur();
     onOpenChange(false);
     fn();
   };
@@ -625,6 +649,7 @@ export function CommandPalette({
             ref={dialogRef}
             role="dialog"
             aria-modal="true"
+            data-state="open"
             aria-label="全局命令与检索"
             onKeyDown={handleDialogKeyDown}
             style={{ width: "100%", maxWidth: 620 }}
@@ -701,6 +726,23 @@ export function CommandPalette({
               </div>
 
               <Command.List className="cmdk-list">
+                {searchError && ftsQueryEligible && (
+                  <div
+                    role="alert"
+                    data-testid="cmdk-search-error"
+                    style={{
+                      margin: "6px 10px 4px",
+                      padding: "6px 10px",
+                      borderRadius: "var(--radius-sm)",
+                      background: "var(--status-danger-bg)",
+                      color: "var(--status-danger)",
+                      fontSize: 11.5,
+                      lineHeight: 1.45,
+                    }}
+                  >
+                    全文检索请求失败：{searchError}（仍可从本地列表中选择匹配项）
+                  </div>
+                )}
                 <Command.Empty>
                   {searching ? "正在检索需求与历史会话..." : "未找到匹配项"}
                 </Command.Empty>
@@ -1028,7 +1070,9 @@ export function CommandPalette({
                       onSelect={() =>
                         closeAfter(() => {
                           window.dispatchEvent(
-                            new CustomEvent("nous:native-action", { detail: { action: "new-session" } }),
+                            new CustomEvent("nous:native-action", {
+                              detail: { action: "new-session", source: "command-palette" },
+                            }),
                           );
                         })
                       }

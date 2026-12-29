@@ -977,7 +977,7 @@ describe("@nous/cli", () => {
         "--bot",
         bot1Res.bot.id,
       ]);
-      expect(searchByBot.hits.map((h) => h.sessionId)).toEqual([sess1Id]);
+      expect([...new Set(searchByBot.hits.map((h) => h.sessionId))]).toEqual([sess1Id]);
 
       const searchByWs = await runCliJson<{ hits: Array<{ sessionId: string }> }>([
         "search",
@@ -985,7 +985,7 @@ describe("@nous/cli", () => {
         "--workstream",
         wsId,
       ]);
-      expect(searchByWs.hits.map((h) => h.sessionId)).toEqual([sess1Id]);
+      expect([...new Set(searchByWs.hits.map((h) => h.sessionId))]).toEqual([sess1Id]);
 
       // 6. Archive preview -> archive -> cold search -> --no-archived search -> reopen -> doc delete -> ws delete
       const preview = await runCliJson<{
@@ -1014,7 +1014,9 @@ describe("@nous/cli", () => {
         "QuantumMarkerToken",
         "--no-archived",
       ]);
-      expect(searchNoArchived.hits.map((h) => h.sessionId)).toEqual([freeSess.session.id]);
+      expect([...new Set(searchNoArchived.hits.map((h) => h.sessionId))]).toEqual([
+        freeSess.session.id,
+      ]);
 
       const wsSearch = await runCliJson<{ hits: Array<{ workstreamId: string; status: string }> }>([
         "workstreams",

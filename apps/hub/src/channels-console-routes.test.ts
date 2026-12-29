@@ -79,7 +79,7 @@ describe("Hub IM Channel Bridge Management Console API (/api/v1/channels*)", () 
         herdrCore: true,
         agentBrowser: false,
         osSandbox: "none",
-        cow: "copy",
+        cow: "none",
       },
     });
 
