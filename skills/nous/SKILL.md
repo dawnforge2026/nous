@@ -25,17 +25,17 @@ nous status --json
 nous nodes list --json
 nous bots list --json
 
-# Create an isolated session & submit an idempotent turn (optional --title / --artifact)
+# Create an isolated session & submit an idempotent turn (optional --cwd / --wait / --stream)
 nous session create --bot <botId> [--title "<title>"] --json
-nous session send --session <sessionId> --cwd <absPath> --prompt "<task>" [--artifact <artId>] --request-id req_001 --json
+nous session send <sessionId> [--cwd <absPath>] --prompt "<task>" [--wait|--stream] --request-id req_001 --json
 
 # Inspect latest events (--tail / --after-seq), hot-switch model, resolve L2 approval, or cancel
-nous session events --session <sessionId> --tail 50 --json
-nous session switch-model --session <sessionId> --model <model> --effort high --json
-nous approve --approval <approvalId> --session <sessionId> --decision allow_once|allow_session|reject --json
-nous session cancel --session <sessionId> --json
+nous session events <sessionId> --tail 50 --json
+nous session switch-model <sessionId> --model <model> --effort high --json
+nous approve --approval <approvalId> --session <sessionId> --decision allow_once|allow_session|allow_tree|reject --json
+nous session cancel <sessionId> --json
 
 # One-shot finite remote command (use references/pty.md for long-lived servers!) & bilingual FTS5 search
-nous exec --node <nodeId> --cwd <absPath> --cmd git --args status --json
+nous exec [--node <nodeId>] --cwd <absPath> --cmd git --args status --json
 nous search "工作区检查点" --json
 ```

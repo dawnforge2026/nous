@@ -17,7 +17,6 @@ import {
   writeFileSync,
 } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
-import * as nodeSqlite from "node:sqlite";
 import { promisify } from "node:util";
 import {
   HubHealthResponseSchema,
@@ -924,12 +923,13 @@ export function createNativeServiceController(
 export async function backupSqliteOnline(dbPath: string, destPath: string): Promise<void> {
   mkdirSync(dirname(destPath), { recursive: true });
   rmSync(destPath, { force: true });
+  const nodeSqlite = await import("node:sqlite");
   const db = new nodeSqlite.DatabaseSync(dbPath);
   try {
     db.exec("PRAGMA busy_timeout = 5000;");
     const backupFn = (
       nodeSqlite as unknown as {
-        backup?: (source: nodeSqlite.DatabaseSync, path: string) => Promise<number>;
+        backup?: (source: InstanceType<typeof nodeSqlite.DatabaseSync>, path: string) => Promise<number>;
       }
     ).backup;
     if (typeof backupFn === "function") {
