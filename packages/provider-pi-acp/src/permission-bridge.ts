@@ -1,5 +1,7 @@
 import * as acp from "@agentclientprotocol/sdk";
-import { resolve } from "node:path";
+import { homedir } from "node:os";
+import { posix, win32 } from "node:path";
+import { fileURLToPath } from "node:url";
 
 export type AcpToolKind =
   | "read"
@@ -134,6 +136,225 @@ export function extractEditPairs(
   return out;
 }
 
+export interface ResolvePiToolPathOptions {
+  platform?: NodeJS.Platform;
+  homeDir?: string;
+}
+
+const FILE_TOOL_NAMES = new Set(["read", "edit", "write", "grep", "find", "ls"]);
+
+export function isPiFileToolName(toolName: string): boolean {
+  return FILE_TOOL_NAMES.has(toolName.toLowerCase());
+}
+
+/**
+ * Converts Git-Bash, MSYS, Cygwin, and WSL drive paths (`/c/...`, `/mnt/c/...`, `/cygdrive/c/...`)
+ * into native Windows paths (`C:\...`), matching Pi 1.12 SDK's `normalizeWindowsShellPath`.
+ */
+export function normalizeWindowsShellPath(filePath: string): string {
+  if (!filePath.startsWith("/") || filePath.startsWith("//") || filePath.includes("\\")) {
+    return filePath;
+  }
+  const match = filePath.match(/^\/(?:mnt\/|cygdrive\/)?([a-z])(?:\/(.*))?$/i);
+  if (!match?.[1]) {
+    return filePath;
+  }
+  const suffix = match[2]?.replaceAll("/", "\\");
+  return `${match[1].toUpperCase()}:\\${suffix ?? ""}`;
+}
+
+function normalizePiPathSegment(
+  input: string,
+  platform: NodeJS.Platform,
+  home: string,
+): string {
+  if (input.includes("\0")) {
+    throw new Error("Path contains NUL byte");
+  }
+  let normalized = input;
+  const pathApi = platform === "win32" ? win32 : posix;
+
+  if (platform === "win32") {
+    normalized = normalizeWindowsShellPath(normalized);
+  }
+
+  if (normalized === "~") {
+    return home;
+  }
+  if (normalized.startsWith("~/") || (platform === "win32" && normalized.startsWith("~\\"))) {
+    return pathApi.join(home, normalized.slice(2));
+  }
+
+  if (/^file:\/\//i.test(normalized)) {
+    try {
+      const decoded = fileURLToPath(normalized, { windows: platform === "win32" });
+      if (decoded.includes("\0")) {
+        throw new Error("Decoded file:// path contains NUL byte");
+      }
+      return decoded;
+    } catch (err) {
+      throw new Error(
+        `Malformed file:// URL "${normalized}": ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
+
+  return normalized;
+}
+
+/**
+ * Cross-platform path resolver matching Pi 1.12 SDK's `resolvePath()` normalization:
+ * - Decodes `file://` URLs via `fileURLToPath` (failing closed on malformed URLs)
+ * - Expands `~`, `~/...`, and on Windows `~\...` via `homedir()`
+ * - On Windows, normalizes Git-Bash/MSYS/Cygwin/WSL `/c/...`, `/mnt/c/...`, `/cygdrive/c/...`
+ *   drive paths to `C:\...`
+ * - Resolves relative paths against `cwd`
+ */
+export function resolvePiToolPath(
+  rawPath: string,
+  cwd: string,
+  opts?: ResolvePiToolPathOptions,
+): string {
+  const platform = opts?.platform ?? process.platform;
+  const home = opts?.homeDir ?? homedir();
+  const pathApi = platform === "win32" ? win32 : posix;
+
+  const normalizedTarget = normalizePiPathSegment(rawPath, platform, home);
+  const normalizedBase = normalizePiPathSegment(cwd, platform, home);
+
+  return pathApi.isAbsolute(normalizedTarget)
+    ? pathApi.resolve(normalizedTarget)
+    : pathApi.resolve(normalizedBase, normalizedTarget);
+}
+
+const PLAN_SHELL_FORBIDDEN_META_RE = /[;&|<>`$\r\n(){}\\]/;
+const PLAN_READONLY_VERBS = new Set([
+  "pwd",
+  "ls",
+  "dir",
+  "cat",
+  "head",
+  "tail",
+  "wc",
+  "stat",
+  "file",
+  "which",
+  "where",
+  "whoami",
+  "uname",
+  "date",
+  "rg",
+  "grep",
+  "egrep",
+  "fgrep",
+  "fd",
+  "tree",
+  "diff",
+  "echo",
+  "find",
+]);
+const PLAN_GIT_READONLY_SUBCMDS = new Set([
+  "status",
+  "log",
+  "diff",
+  "show",
+  "rev-parse",
+  "ls-files",
+  "ls-tree",
+  "describe",
+  "shortlog",
+  "blame",
+  "grep",
+  "cat-file",
+]);
+const PLAN_GIT_BRANCH_MUTATING_FLAGS = new Set([
+  "-d",
+  "-D",
+  "-m",
+  "-M",
+  "-c",
+  "-C",
+  "-f",
+  "--delete",
+  "--move",
+  "--copy",
+  "--force",
+  "--set-upstream-to",
+  "--unset-upstream",
+  "--edit-description",
+]);
+const PLAN_FIND_MUTATING_FLAGS = new Set([
+  "-exec",
+  "-execdir",
+  "-ok",
+  "-okdir",
+  "-delete",
+  "-fprint",
+  "-fprint0",
+  "-fprintf",
+  "-fls",
+]);
+
+/**
+ * Strict fail-closed check for shell commands permitted during Plan mode (`currentModeId === "plan"`).
+ * Rejects any shell metacharacters, redirections, pipes, expansions, or mutating commands;
+ * permits only plain read-only inspection commands (e.g. `git status`, `git diff`, `ls`, `cat`, `rg`).
+ */
+export function isReadOnlyPlanShellCommand(command: string): boolean {
+  const trimmed = command.trim();
+  if (!trimmed) return false;
+  if (PLAN_SHELL_FORBIDDEN_META_RE.test(trimmed)) return false;
+
+  const tokens = trimmed.split(/\s+/).filter(Boolean);
+  if (tokens.length === 0) return false;
+
+  const firstRaw = tokens[0]!.replace(/^['"]|['"]$/g, "");
+  const verb = (firstRaw.split("/").pop() ?? firstRaw).toLowerCase();
+
+  if (verb === "git") {
+    let i = 1;
+    while (i < tokens.length) {
+      const tok = tokens[i]!;
+      if (tok === "-C" || tok === "-c" || tok === "--git-dir" || tok === "--work-tree") {
+        i += 2;
+        continue;
+      }
+      if (tok.startsWith("-")) {
+        i += 1;
+        continue;
+      }
+      break;
+    }
+    const subcmd = tokens[i]?.toLowerCase();
+    if (!subcmd) return false;
+    if (PLAN_GIT_READONLY_SUBCMDS.has(subcmd)) return true;
+    if (subcmd === "branch") {
+      const rest = tokens.slice(i + 1);
+      if (rest.length === 0) return true;
+      for (const arg of rest) {
+        if (PLAN_GIT_BRANCH_MUTATING_FLAGS.has(arg)) return false;
+        if (!arg.startsWith("-")) return false;
+      }
+      return true;
+    }
+    return false;
+  }
+
+  if (!PLAN_READONLY_VERBS.has(verb)) {
+    return false;
+  }
+
+  if (verb === "find") {
+    for (const tok of tokens.slice(1)) {
+      if (PLAN_FIND_MUTATING_FLAGS.has(tok.toLowerCase())) {
+        return false;
+      }
+    }
+  }
+
+  return true;
+}
+
 /**
  * Normalizes Pi tool invocations into exact structured ACP `kind`, `title`,
  * `locations`, and `rawInput` payloads for both `session/request_permission`
@@ -143,6 +364,7 @@ export function buildStructuredToolMeta(
   toolName: string,
   rawInputValue: unknown,
   cwd: string,
+  pathOpts?: ResolvePiToolPathOptions,
 ): StructuredToolMeta {
   const input = asRecord(rawInputValue);
   const lower = toolName.toLowerCase();
@@ -162,14 +384,14 @@ export function buildStructuredToolMeta(
 
   if (lower === "edit") {
     const rawPath = typeof input.path === "string" ? input.path : "";
-    const absPath = rawPath ? resolve(cwd, rawPath) : "";
+    const absPath = rawPath ? resolvePiToolPath(rawPath, cwd, pathOpts) : "";
     const edits = extractEditPairs(input);
     const first = edits[0];
     return {
       kind: "edit",
       title: rawPath ? `edit ${rawPath}` : "edit",
       rawInput: {
-        path: rawPath,
+        path: absPath || rawPath,
         oldText: first?.oldText ?? (typeof input.oldText === "string" ? input.oldText : ""),
         newText: first?.newText ?? (typeof input.newText === "string" ? input.newText : ""),
         ...(edits.length > 0 ? { edits } : {}),
@@ -180,13 +402,13 @@ export function buildStructuredToolMeta(
 
   if (lower === "write") {
     const rawPath = typeof input.path === "string" ? input.path : "";
-    const absPath = rawPath ? resolve(cwd, rawPath) : "";
+    const absPath = rawPath ? resolvePiToolPath(rawPath, cwd, pathOpts) : "";
     const content = typeof input.content === "string" ? input.content : "";
     return {
       kind: "edit",
       title: rawPath ? `write ${rawPath}` : "write",
       rawInput: {
-        path: rawPath,
+        path: absPath || rawPath,
         content,
       },
       ...(absPath ? { locations: [{ path: absPath }] } : {}),
@@ -195,12 +417,12 @@ export function buildStructuredToolMeta(
 
   if (lower === "read") {
     const rawPath = typeof input.path === "string" ? input.path : "";
-    const absPath = rawPath ? resolve(cwd, rawPath) : "";
+    const absPath = rawPath ? resolvePiToolPath(rawPath, cwd, pathOpts) : "";
     return {
       kind: "read",
       title: rawPath ? `read ${rawPath}` : "read",
       rawInput: {
-        path: rawPath,
+        path: absPath || rawPath,
         ...(typeof input.offset === "number" ? { offset: input.offset } : {}),
         ...(typeof input.limit === "number" ? { limit: input.limit } : {}),
       },
@@ -217,14 +439,22 @@ export function buildStructuredToolMeta(
     };
   }
 
-  if (lower === "grep" || lower === "find" || lower === "ls" || lower === "tool_search") {
+  if (lower === "grep" || lower === "find" || lower === "ls") {
     const rawPath = typeof input.path === "string" ? input.path : "";
-    const absPath = rawPath ? resolve(cwd, rawPath) : "";
+    const absPath = rawPath ? resolvePiToolPath(rawPath, cwd, pathOpts) : "";
     return {
       kind: "search",
       title: rawPath ? `${toolName} ${rawPath}` : toolName,
-      rawInput: input,
+      rawInput: absPath ? { ...input, path: absPath } : input,
       ...(absPath ? { locations: [{ path: absPath }] } : {}),
+    };
+  }
+
+  if (lower === "tool_search") {
+    return {
+      kind: "search",
+      title: toolName,
+      rawInput: input,
     };
   }
 
@@ -263,10 +493,9 @@ export async function requestAcpToolPermission(params: {
     return { allowed: false, reason: "Turn aborted before tool permission was granted" };
   }
 
-  const meta = buildStructuredToolMeta(params.toolName, params.input, params.cwd);
-
   let onAbort: (() => void) | undefined;
   try {
+    const meta = buildStructuredToolMeta(params.toolName, params.input, params.cwd);
     const reqPromise: Promise<acp.RequestPermissionResponse> = params.client.request(
       acp.methods.client.session.requestPermission,
       {

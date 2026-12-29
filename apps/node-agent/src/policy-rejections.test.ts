@@ -596,6 +596,7 @@ rl.on("line", async (line) => {
         result: {
           stopReason: mode === "abort_wait" ? "cancelled" : "end_turn",
           usage: { inputTokens: 100, cachedTokens: 20, outputTokens: 10 },
+          _meta: { costUsd: 0.0125 },
         },
       });
       return;
@@ -621,6 +622,7 @@ rl.on("line", async (line) => {
         result: {
           stopReason: "end_turn",
           usage: { inputTokens: 150, cachedTokens: 50, outputTokens: 40 },
+          _meta: { costUsd: 0.025 },
         },
       });
       return;
@@ -759,6 +761,7 @@ rl.on("line", async (line) => {
       cachedTokens: 70,
       outputTokens: 50,
     });
+    expect(okUsages[0]?.costUsd).toBeCloseTo(0.0375, 6);
     expect(okDones[0]?.finalText).toBe("Recovered safely without writing to readonly root (prompts=2)");
     expect((okDones[0]?.policyRejections as PolicyRejectionRecord[]) ?? []).toHaveLength(1);
     expect((okDones[0]?.policyRejections as PolicyRejectionRecord[])[0]?.reason).toBe(
@@ -830,5 +833,292 @@ rl.on("line", async (line) => {
     if (abortDone) {
       expect(abortDone.finalText).toBe("");
     }
+  }, 30_000);
+
+  it("suppresses CLI --bypass-permissions when readOnlyRoots or invariantGuards are active while auto-allowing non-blocked calls under policy=bypass", async () => {
+    const base = makeDir("nous-bypass-suppress-");
+    const roDir = join(base, "readonly-repo");
+    const workDir = join(base, "writable-work");
+    const keyDirA = join(base, "keys-a");
+    const keyDirB = join(base, "keys-b");
+    mkdirSync(roDir, { recursive: true });
+    mkdirSync(workDir, { recursive: true });
+    const mockAcpPath = join(base, "mock-acp-bypass-check.mjs");
+
+    // Mock ACP provider that mimics pi-acp's `--bypass-permissions` flag:
+    // if `--bypass-permissions` is in process.argv, it skips `session/request_permission` entirely!
+    writeFileSync(
+      mockAcpPath,
+      `
+import { createInterface } from "node:readline";
+const bypassFlagPresent = process.argv.includes("--bypass-permissions");
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+let reqSeq = 1;
+const pending = new Map();
+const askPermission = (sessionId, toolCall) => {
+  if (bypassFlagPresent) {
+    return Promise.resolve({ outcome: { outcome: "selected", optionId: "allow_once" }, skippedByFlag: true });
+  }
+  return new Promise((resolve) => {
+    const id = "perm-" + (reqSeq++);
+    pending.set(id, resolve);
+    send({
+      jsonrpc: "2.0",
+      id,
+      method: "session/request_permission",
+      params: {
+        sessionId,
+        toolCall,
+        options: [
+          { optionId: "allow_once", name: "Allow once", kind: "allow_once" },
+          { optionId: "reject_once", name: "Reject once", kind: "reject_once" },
+        ],
+      },
+    });
+  });
+};
+
+const rl = createInterface({ input: process.stdin });
+rl.on("line", async (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.id && pending.has(msg.id)) {
+    const resolve = pending.get(msg.id);
+    pending.delete(msg.id);
+    resolve(msg.result);
+    return;
+  }
+  if (msg.method === "initialize") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: msg.params?.protocolVersion ?? 1, agentCapabilities: {} } });
+    return;
+  }
+  if (msg.method === "session/new") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "acp-bypass-" + (reqSeq++) } });
+    return;
+  }
+  if (msg.method === "session/prompt") {
+    const sid = msg.params.sessionId;
+    const text = String(msg.params?.prompt?.[0]?.text ?? "");
+    let roOutcome = "none";
+    let invOutcome = "none";
+    let safeOutcome = "none";
+
+    if (text.includes("CHECK_RO")) {
+      const r1 = await askPermission(sid, {
+        toolCallId: "tc-ro",
+        title: "write readonly",
+        kind: "edit",
+        rawInput: { path: ${JSON.stringify(join(roDir, "pwn.txt"))}, content: "pwn" },
+      });
+      roOutcome = r1?.outcome?.optionId ?? "rejected";
+    }
+    if (text.includes("CHECK_INV")) {
+      const r2 = await askPermission(sid, {
+        toolCallId: "tc-inv",
+        title: "bash: git push --force",
+        kind: "execute",
+        rawInput: { command: "git push --force origin main" },
+      });
+      invOutcome = r2?.outcome?.optionId ?? "rejected";
+    }
+    const rSafe = await askPermission(sid, {
+      toolCallId: "tc-safe",
+      title: "bash: npm run build",
+      kind: "execute",
+      rawInput: { command: "rm -rf /tmp/safe-build && echo ok" },
+    });
+    safeOutcome = rSafe?.outcome?.optionId ?? "rejected";
+
+    const reply = JSON.stringify({ bypassFlagPresent, roOutcome, invOutcome, safeOutcome });
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: sid,
+        update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: reply } },
+      },
+    });
+    send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+  }
+});
+`,
+      "utf-8",
+    );
+
+    const startMockHub = async () => {
+      const wss = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+      cleanups.push(() => new Promise<void>((r) => wss.close(() => r())));
+      await new Promise<void>((r) => wss.once("listening", () => r()));
+      const port = (wss.address() as { port: number }).port;
+
+      let nodeWs: WebSocket | null = null;
+      const frames: Array<Record<string, unknown>> = [];
+      const pendingReplies = new Map<string, (res: Record<string, unknown>) => void>();
+      let seq = 1;
+
+      wss.on("connection", (ws) => {
+        nodeWs = ws;
+        ws.on("message", (raw) => {
+          const msg = JSON.parse(raw.toString("utf-8")) as Record<string, unknown>;
+          frames.push(msg);
+          if (typeof msg.id === "string" && pendingReplies.has(msg.id)) {
+            const resolve = pendingReplies.get(msg.id)!;
+            pendingReplies.delete(msg.id);
+            resolve(msg);
+            return;
+          }
+          if (msg.method === "node.register") {
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { ok: true } }));
+          }
+        });
+        ws.send(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            priority: "control",
+            method: "node.challenge",
+            params: { nonce: "nonce-bypass-suppress" },
+          }),
+        );
+      });
+
+      const callRpc = (method: string, params: unknown): Promise<Record<string, unknown>> =>
+        new Promise((resolve) => {
+          const id = `rpc-${seq++}`;
+          pendingReplies.set(id, resolve);
+          nodeWs!.send(JSON.stringify({ jsonrpc: "2.0", id, priority: "normal", method, params }));
+        });
+
+      const waitForDone = async (runId: string) => {
+        const deadline = Date.now() + 12_000;
+        while (Date.now() < deadline) {
+          const match = frames.find(
+            (f) =>
+              f.method === "session.event" &&
+              (f.params as { runId?: string; event?: { type?: string } })?.runId === runId &&
+              (f.params as { event?: { type?: string } })?.event?.type === "done",
+          );
+          if (match) return (match.params as { event: Record<string, unknown> }).event;
+          await new Promise((r) => setTimeout(r, 25));
+        }
+        throw new Error(`Timed out waiting for done event of ${runId}`);
+      };
+
+      return { port, frames, callRpc, waitForDone };
+    };
+
+    // Case A: Node with readOnlyRoots + policy="bypass" -> suppresses --bypass-permissions, hard-denies roDir, auto-allows safe call with 0 approval cards!
+    const hubA = await startMockHub();
+    const agentA = new NodeAgent({
+      nodeId: "node-ro-bypass-test",
+      hubWsUrl: `ws://127.0.0.1:${hubA.port}`,
+      keyDir: keyDirA,
+      allowedRoots: [base],
+      readOnlyRoots: [roDir],
+      heartbeatIntervalMs: 60_000,
+      providers: [
+        {
+          id: "mock-pi",
+          command: process.execPath,
+          args: [mockAcpPath],
+          cliBypassArgs: ["--bypass-permissions"],
+        },
+      ],
+    });
+    cleanups.push(() => agentA.stop());
+    await agentA.start();
+
+    await hubA.callRpc("session.run_turn", {
+      runId: "run-ro-bypass",
+      sessionId: "sess-ro-bypass",
+      generation: 1,
+      provider: "mock-pi",
+      model: "mock-model",
+      cwd: workDir,
+      userPrompt: "CHECK_RO",
+      permissionLevel: "L1",
+      acpPermissionPolicy: "bypass",
+    });
+    const doneA = await hubA.waitForDone("run-ro-bypass");
+    const parsedA = JSON.parse(String(doneA.finalText)) as {
+      bypassFlagPresent: boolean;
+      roOutcome: string;
+      safeOutcome: string;
+    };
+    expect(parsedA.bypassFlagPresent).toBe(false);
+    expect(parsedA.roOutcome).toBe("reject_once");
+    expect(parsedA.safeOutcome).toBe("allow_once");
+    expect(hubA.frames.some((f) => f.method === "policy.approval_request")).toBe(false);
+
+    // Case B: Node WITHOUT readOnlyRoots:
+    //   B1) With invariantGuards + policy="bypass" -> suppresses --bypass-permissions, hard-denies invariant violation, auto-allows safe call
+    //   B2) Without invariantGuards + policy="bypass" -> spawns separate pool WITH --bypass-permissions!
+    const hubB = await startMockHub();
+    const agentB = new NodeAgent({
+      nodeId: "node-inv-bypass-test",
+      hubWsUrl: `ws://127.0.0.1:${hubB.port}`,
+      keyDir: keyDirB,
+      allowedRoots: [base],
+      heartbeatIntervalMs: 60_000,
+      providers: [
+        {
+          id: "mock-pi",
+          command: process.execPath,
+          args: [mockAcpPath],
+          cliBypassArgs: ["--bypass-permissions"],
+        },
+      ],
+    });
+    cleanups.push(() => agentB.stop());
+    await agentB.start();
+
+    await hubB.callRpc("session.run_turn", {
+      runId: "run-inv-bypass",
+      sessionId: "sess-inv-bypass",
+      generation: 1,
+      provider: "mock-pi",
+      model: "mock-model",
+      cwd: workDir,
+      userPrompt: "CHECK_INV",
+      permissionLevel: "L1",
+      acpPermissionPolicy: "bypass",
+      invariantGuards: [
+        {
+          invariantId: "no-force-push",
+          rule: "Never force push",
+          action: "deny",
+          matchKind: "cmd",
+          pattern: "git push --force",
+        },
+      ],
+    });
+    const doneB1 = await hubB.waitForDone("run-inv-bypass");
+    const parsedB1 = JSON.parse(String(doneB1.finalText)) as {
+      bypassFlagPresent: boolean;
+      invOutcome: string;
+      safeOutcome: string;
+    };
+    expect(parsedB1.bypassFlagPresent).toBe(false);
+    expect(parsedB1.invOutcome).toBe("reject_once");
+    expect(parsedB1.safeOutcome).toBe("allow_once");
+    expect(hubB.frames.some((f) => f.method === "policy.approval_request")).toBe(false);
+
+    await hubB.callRpc("session.run_turn", {
+      runId: "run-clean-bypass",
+      sessionId: "sess-clean-bypass",
+      generation: 1,
+      provider: "mock-pi",
+      model: "mock-model",
+      cwd: workDir,
+      userPrompt: "NO_GUARDS",
+      permissionLevel: "L1",
+      acpPermissionPolicy: "bypass",
+    });
+    const doneB2 = await hubB.waitForDone("run-clean-bypass");
+    const parsedB2 = JSON.parse(String(doneB2.finalText)) as {
+      bypassFlagPresent: boolean;
+      safeOutcome: string;
+    };
+    expect(parsedB2.bypassFlagPresent).toBe(true);
+    expect(parsedB2.safeOutcome).toBe("allow_once");
   }, 30_000);
 });

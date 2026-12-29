@@ -536,7 +536,7 @@ function buildFallbackCommandList(
 
 /**
  * Returns a concise, honest static fallback capabilities catalog (`source: "fallback"`)
- * for standard ACP providers (`agy-acp`, `claude-acp`, `codex-acp`) before live probe or
+ * for standard ACP providers (`agy-acp`, `claude-acp`, `codex-acp`, `pi-acp`) before live probe or
  * Turn 1 capabilities have arrived. Returns `null` for unknown custom providers.
  */
 export function getBuiltinProviderNativeCapabilitiesFallback(
@@ -545,6 +545,28 @@ export function getBuiltinProviderNativeCapabilitiesFallback(
 ): ProviderNativeCapabilitiesSnapshot | null {
   const normalized = provider.trim().toLowerCase();
   if (!normalized) return null;
+
+  if (normalized === "pi-acp" || normalized === "pi" || normalized === "nous-pi-acp") {
+    return {
+      provider: provider.trim(),
+      source: "fallback",
+      availableCommands: buildFallbackCommandList([
+        { name: "plan", description: "Switch to read-only planning mode" },
+        {
+          name: "compact",
+          description: "Compact conversation history to free context window",
+          inputHint: "[instructions]",
+        },
+        { name: "context", description: "Inspect current context window usage breakdown" },
+        { name: "mcp", description: "List connected MCP servers and tools" },
+      ]),
+      availableModes: DEFAULT_FALLBACK_MODES.map((m) => ({ ...m })),
+      currentModeId: "default",
+      extraConfigOptions: [],
+      supportsCompact: true,
+      updatedAt: now,
+    };
+  }
 
   if (normalized === "agy-acp" || normalized === "agy" || normalized === "antigravity") {
     return {

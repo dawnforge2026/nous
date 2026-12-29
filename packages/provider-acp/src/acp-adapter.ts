@@ -137,6 +137,12 @@ export interface AcpRunTurnOptions {
   permissionLevel?: PermissionLevel;
   /** Optional per-turn ACP permission policy override (`auto_l1` | `strict_ask` | `bypass`). */
   acpPermissionPolicy?: AcpPermissionPolicy;
+  /**
+   * When true, suppresses CLI-level bypass flags (e.g. `--bypass-permissions`, `--dangerously-skip-permissions`)
+   * even when `acpPermissionPolicy === "bypass"` and isolates the warm pool accordingly, so Tier 1 Hard Denies
+   * (`readOnlyRoots`, `invariantGuards`) remain enforced via `session/request_permission`.
+   */
+  suppressCliBypass?: boolean;
   /** Optional extra read-only workspace directories mounted via `--add-dir` for AGY ACP sandboxes. */
   additionalReadDirs?: string[];
   artifacts?: ArtifactRef[];
@@ -593,6 +599,7 @@ export function computePoolKey(
   permissionLevel?: PermissionLevel,
   acpPermissionPolicy: AcpPermissionPolicy = "auto_l1",
   additionalReadDirs?: readonly string[],
+  suppressCliBypass = false,
 ): string {
   const normCwd = resolve(cwd);
   const permBucket = permissionLevel ?? "unspecified";
@@ -601,6 +608,7 @@ export function computePoolKey(
     (permBucket === "L0" || permBucket === "unspecified") && acpPermissionPolicy === "bypass"
       ? "strict_ask"
       : acpPermissionPolicy;
+  const cliBypassSuppressed = suppressCliBypass && effectivePolicy === "bypass";
   const sandboxSig = sandbox
     ? JSON.stringify({
         allowWriteDirs: [...sandbox.allowWriteDirs].map((d) => resolve(d)).sort(),
@@ -612,8 +620,11 @@ export function computePoolKey(
   const normAddDirs = normalizeAdditionalReadDirsForSpawn(additionalReadDirs);
   const addDirsSuffix =
     normAddDirs.length > 0 ? `\0addDirs:${[...normAddDirs].sort().join("\0")}` : "";
+  const noCliBypassSuffix = cliBypassSuppressed ? "\0noCliBypass" : "";
   const digest = createHash("sha256")
-    .update(`${providerId}\0${normCwd}\0${sandboxSig}\0${permBucket}\0${effectivePolicy}${addDirsSuffix}`)
+    .update(
+      `${providerId}\0${normCwd}\0${sandboxSig}\0${permBucket}\0${effectivePolicy}${addDirsSuffix}${noCliBypassSuffix}`,
+    )
     .digest("hex")
     .slice(0, 16);
   return `${providerId}:${digest}`;
@@ -623,8 +634,8 @@ export function computePoolKey(
  * Resolves the exact CLI args used to spawn an ACP worker for `(permissionLevel, effectiveAcpPolicy)`.
  * Hard-enforces:
  * - Any CLI bypass flags present in `config.args` are ALWAYS stripped first (single, `=value`, and paired forms).
- * - CLI bypass flags are ONLY appended when `permissionLevel` is explicitly non-`L0` (`"L1"` or `"L2"`)
- *   AND `effectiveAcpPolicy === "bypass"`.
+ * - CLI bypass flags are ONLY appended when `permissionLevel` is explicitly non-`L0` (`"L1"` or `"L2"`),
+ *   `effectiveAcpPolicy === "bypass"`, AND `opts?.suppressCliBypass !== true`.
  * - For `agy-acp`, merges & deduplicates repeatable `--add-dir <dir>` args (skipping non-existent paths when
  *   `opts.ignoreMissingReadDirs` is true so startup never crashes).
  */
@@ -633,7 +644,7 @@ export function resolveEffectiveSpawnArgs(
   permissionLevel: PermissionLevel | undefined,
   effectiveAcpPolicy: AcpPermissionPolicy,
   extraAdditionalReadDirs?: readonly string[],
-  opts?: { ignoreMissingReadDirs?: boolean },
+  opts?: { ignoreMissingReadDirs?: boolean; suppressCliBypass?: boolean },
 ): string[] {
   const { cleanArgs: strippedArgs, extractedBypassArgs } = stripCliBypassFlags(config.args ?? []);
   let baseArgs = strippedArgs;
@@ -651,6 +662,7 @@ export function resolveEffectiveSpawnArgs(
     }
   }
   const allowCliBypass =
+    opts?.suppressCliBypass !== true &&
     permissionLevel !== undefined &&
     permissionLevel !== "L0" &&
     effectiveAcpPolicy === "bypass";
@@ -3632,6 +3644,7 @@ export class AcpProviderAdapter {
           { ignoreMissing: true },
         )
       : [];
+    const suppressCliBypass = opts.suppressCliBypass === true;
     const poolKey = computePoolKey(
       this.config.id,
       opts.cwd,
@@ -3639,13 +3652,14 @@ export class AcpProviderAdapter {
       opts.permissionLevel,
       effectiveAcpPolicy,
       effectiveAdditionalReadDirs,
+      suppressCliBypass,
     );
     const spawnArgs = resolveEffectiveSpawnArgs(
       this.config,
       opts.permissionLevel,
       effectiveAcpPolicy,
       opts.additionalReadDirs,
-      { ignoreMissingReadDirs: true },
+      { ignoreMissingReadDirs: true, suppressCliBypass },
     );
 
     let entry: WarmProcessEntry;
@@ -3805,6 +3819,7 @@ export class AcpProviderAdapter {
           { ignoreMissing: true },
         )
       : [];
+    const suppressCliBypass = opts.suppressCliBypass === true;
     const poolKey = computePoolKey(
       this.config.id,
       opts.cwd,
@@ -3812,13 +3827,14 @@ export class AcpProviderAdapter {
       opts.permissionLevel,
       effectiveAcpPolicy,
       effectiveAdditionalReadDirs,
+      suppressCliBypass,
     );
     const spawnArgs = resolveEffectiveSpawnArgs(
       this.config,
       opts.permissionLevel,
       effectiveAcpPolicy,
       opts.additionalReadDirs,
-      { ignoreMissingReadDirs: true },
+      { ignoreMissingReadDirs: true, suppressCliBypass },
     );
     const runId = opts.runId ?? `run_${randomUUID().slice(0, 12)}`;
     const mcpServers = toAcpMcpServers(opts.mcpServers);

@@ -17,6 +17,8 @@ export interface AcpForkSessionOptions {
   systemPrompt?: string;
   permissionLevel?: PermissionLevel;
   acpPermissionPolicy?: AcpPermissionPolicy;
+  /** When true, suppresses CLI-level permission bypass flags even when `acpPermissionPolicy === "bypass"`. */
+  suppressCliBypass?: boolean;
   additionalReadDirs?: string[];
   sandbox?: SandboxSpec | null;
   mcpServers?: McpServerConfig[];
