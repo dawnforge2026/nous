@@ -17,6 +17,7 @@ export type NativeMenuAction =
   | "toggle-inspector"
   | "open-command-palette"
   | "reload-data"
+  | "find"
   | "quit-requested";
 
 export const UPDATER_ENDPOINT_STORAGE_KEY = "nous.updaterEndpoint";
@@ -923,29 +924,288 @@ export async function setBadgeCount(count: number | null): Promise<void> {
   }
 }
 
+export type DesktopNotificationPermissionState =
+  | "granted"
+  | "denied"
+  | "prompt"
+  | "unsupported";
+
 /**
- * Sends a native OS desktop notification (graceful no-op returning `false` on Web or if denied/unsupported).
- * When a validated internal SPA `hashRoute` (e.g. `#/session/<id>` or `#/inbox`) is supplied,
- * Tauri stores & attaches it for click-to-jump navigation back into `"main"`.
+ * Checks/requests desktop OS (or browser) notification permission cleanly.
+ * Gracefully degrades to `"unsupported"` on older Tauri binaries without `ensure_notification_permission`.
+ */
+export async function ensureDesktopNotificationPermission(): Promise<DesktopNotificationPermissionState> {
+  const internals = getTauriInternals();
+  if (internals?.invoke) {
+    try {
+      const raw = await internals.invoke<string>("ensure_notification_permission");
+      const norm = String(raw ?? "").toLowerCase();
+      if (norm === "granted") return "granted";
+      if (norm === "denied") return "denied";
+      if (norm.startsWith("prompt")) return "prompt";
+      return "unsupported";
+    } catch {
+      return "unsupported";
+    }
+  }
+  if (typeof window !== "undefined" && typeof Notification !== "undefined") {
+    try {
+      if (Notification.permission === "granted") return "granted";
+      if (Notification.permission === "denied") return "denied";
+      if (typeof Notification.requestPermission === "function") {
+        const res = await Notification.requestPermission();
+        if (res === "granted") return "granted";
+        if (res === "denied") return "denied";
+        return "prompt";
+      }
+      return "prompt";
+    } catch {
+      return "unsupported";
+    }
+  }
+  return "unsupported";
+}
+
+/**
+ * Sends a native OS desktop notification with an optional validated internal `#/...` `hashRoute`.
+ * On Tauri desktop, forwards `hashRoute` to `send_native_notification` (falling back seamlessly
+ * to the 2-arg call on older binaries). On standard Web browsers with granted Notification permission,
+ * creates a Web `Notification` whose `onclick` focuses the tab and jumps to `hashRoute`.
  */
 export async function sendNativeNotification(
   title: string,
   body: string,
   hashRoute?: string,
 ): Promise<boolean> {
-  const internals = getTauriInternals();
-  if (!internals?.invoke) return false;
-  const trimmedRoute = hashRoute?.trim();
+  const cleanTitle = title.trim();
+  if (!cleanTitle) return false;
   const validRoute =
-    trimmedRoute && isValidPopoutHashRoute(trimmedRoute) ? trimmedRoute : undefined;
+    hashRoute && isValidPopoutHashRoute(hashRoute.trim()) ? hashRoute.trim() : undefined;
+
+  const internals = getTauriInternals();
+  if (internals?.invoke) {
+    try {
+      return await internals.invoke<boolean>("send_native_notification", {
+        title: cleanTitle,
+        body,
+        ...(validRoute ? { hashRoute: validRoute } : {}),
+      });
+    } catch {
+      if (validRoute) {
+        try {
+          return await internals.invoke<boolean>("send_native_notification", {
+            title: cleanTitle,
+            body,
+          });
+        } catch {
+          return false;
+        }
+      }
+      return false;
+    }
+  }
+
+  if (
+    typeof window !== "undefined" &&
+    typeof Notification !== "undefined" &&
+    Notification.permission === "granted"
+  ) {
+    try {
+      const notif = new Notification(cleanTitle, { body });
+      notif.onclick = () => {
+        try {
+          window.focus?.();
+        } catch {
+          // Ignore focus errors
+        }
+        if (validRoute) {
+          window.location.hash = validRoute;
+          try {
+            window.dispatchEvent?.(
+              new CustomEvent(DESKTOP_NAVIGATE_ROUTE_EVENT, {
+                detail: { hashRoute: validRoute },
+              }),
+            );
+          } catch {
+            // Ignore CustomEvent / dispatchEvent absence in minimal test mocks
+          }
+        }
+        try {
+          notif.close?.();
+        } catch {
+          // Ignore close errors
+        }
+      };
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+// ---------------------------------------------------------------------------
+// Desktop UI Zoom, Redacted Diagnostics & Cold-Start Deep Link Consumption
+// ---------------------------------------------------------------------------
+
+export const UI_ZOOM_STORAGE_KEY = "nous.ui.zoomFactor";
+export const UI_ZOOM_MIN = 0.75;
+export const UI_ZOOM_MAX = 1.75;
+export const UI_ZOOM_DEFAULT = 1.0;
+export const UI_ZOOM_STEP = 0.1;
+export const ZOOM_CHANGED_EVENT = "nous:zoom-changed";
+
+export function clampUiZoomFactor(factor: number): number {
+  if (!Number.isFinite(factor)) return UI_ZOOM_DEFAULT;
+  const clamped = Math.min(UI_ZOOM_MAX, Math.max(UI_ZOOM_MIN, factor));
+  return Math.round(clamped * 100) / 100;
+}
+
+export function stepUiZoomFactor(current: number, delta: number): number {
+  const base = Number.isFinite(current) ? current : UI_ZOOM_DEFAULT;
+  return clampUiZoomFactor(base + delta);
+}
+
+export function loadUiZoomFactor(storage?: Pick<Storage, "getItem"> | null): number {
   try {
-    return await internals.invoke<boolean>("send_native_notification", {
-      title,
-      body,
-      ...(validRoute ? { hashRoute: validRoute } : {}),
-    });
+    const store = storage ?? (typeof window !== "undefined" ? window.localStorage : null);
+    if (!store) return UI_ZOOM_DEFAULT;
+    const raw = store.getItem(UI_ZOOM_STORAGE_KEY);
+    if (!raw) return UI_ZOOM_DEFAULT;
+    const parsed = Number(raw);
+    return Number.isFinite(parsed) ? clampUiZoomFactor(parsed) : UI_ZOOM_DEFAULT;
   } catch {
-    return false;
+    return UI_ZOOM_DEFAULT;
+  }
+}
+
+export function saveUiZoomFactor(
+  factor: number,
+  storage?: Pick<Storage, "setItem"> | null,
+): number {
+  const clamped = clampUiZoomFactor(factor);
+  try {
+    const store = storage ?? (typeof window !== "undefined" ? window.localStorage : null);
+    store?.setItem(UI_ZOOM_STORAGE_KEY, String(clamped));
+  } catch {
+    // Ignore storage restrictions
+  }
+  return clamped;
+}
+
+function applyFallbackCssZoom(factor: number): void {
+  if (typeof document === "undefined" || !document.documentElement) return;
+  const root = document.documentElement;
+  if (Math.abs(factor - 1) < 0.001) {
+    root.style.removeProperty("zoom");
+  } else {
+    root.style.setProperty("zoom", String(factor));
+  }
+}
+
+/**
+ * Sets desktop webview zoom factor (`0.75..=1.75`), persists `nous.ui.zoomFactor` in `localStorage`,
+ * and dispatches `nous:zoom-changed`. Falls back to CSS root `zoom` on standard Web browsers or
+ * older Tauri binaries that do not expose `set_webview_zoom`.
+ */
+export async function setDesktopWebviewZoom(
+  factor: number,
+  opts?: { dispatch?: boolean },
+): Promise<number> {
+  const clamped = saveUiZoomFactor(factor);
+  const internals = getTauriInternals();
+  let appliedNative = false;
+  if (internals?.invoke) {
+    try {
+      await internals.invoke("set_webview_zoom", { factor: clamped });
+      appliedNative = true;
+      // Clear any leftover CSS zoom if native zoom succeeded
+      applyFallbackCssZoom(1);
+    } catch {
+      // Gracefully degrade on older Tauri binaries without `set_webview_zoom`
+    }
+  }
+  if (!appliedNative) {
+    applyFallbackCssZoom(clamped);
+  }
+  if (opts?.dispatch !== false && typeof window !== "undefined") {
+    window.dispatchEvent(new CustomEvent(ZOOM_CHANGED_EVENT, { detail: { factor: clamped } }));
+  }
+  return clamped;
+}
+
+/**
+ * Subscribes to `"nous:zoom-changed"` events emitted by the native desktop View menu or Settings UI,
+ * persisting the updated zoom factor to `localStorage` and invoking `onZoom(factor)`.
+ */
+export function subscribeDesktopZoomChanged(onZoom: (factor: number) => void): () => void {
+  if (typeof window === "undefined") return () => undefined;
+  const handler = (evt: Event) => {
+    const detail = (evt as CustomEvent<{ factor?: unknown } | number | undefined>).detail;
+    const raw =
+      typeof detail === "number"
+        ? detail
+        : detail && typeof detail === "object"
+          ? Number(detail.factor)
+          : NaN;
+    if (!Number.isFinite(raw)) return;
+    const clamped = saveUiZoomFactor(raw);
+    onZoom(clamped);
+  };
+  window.addEventListener(ZOOM_CHANGED_EVENT, handler);
+  return () => window.removeEventListener(ZOOM_CHANGED_EVENT, handler);
+}
+
+export interface DiagnosticMonitorInfo {
+  name?: string | null;
+  scaleFactor: number;
+  workAreaX: number;
+  workAreaY: number;
+  workAreaWidth: number;
+  workAreaHeight: number;
+}
+
+export interface DesktopDiagnosticsSnapshot {
+  os: string;
+  arch: string;
+  appVersion: string;
+  activeProfile: string;
+  webBundle: WebBundleStatus;
+  updaterHost?: string | null;
+  monitors: DiagnosticMonitorInfo[];
+  localProfileNames: string[];
+  cuaHelperPresent: boolean;
+}
+
+/**
+ * Collects a strictly secret-free desktop diagnostics snapshot via Tauri `collect_desktop_diagnostics`.
+ * Returns `null` gracefully on Web browsers or older Tauri binaries that do not expose the command.
+ */
+export async function collectDesktopDiagnostics(): Promise<DesktopDiagnosticsSnapshot | null> {
+  const internals = getTauriInternals();
+  if (!internals?.invoke) return null;
+  try {
+    const snap = await internals.invoke<DesktopDiagnosticsSnapshot>("collect_desktop_diagnostics");
+    return snap && typeof snap === "object" ? snap : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Consumes any cold-start `nous://` deep-link route queued by Tauri before the frontend mounted.
+ * Returns a validated `#/...` hash route string, or `null` on Web / older Tauri binaries / empty queue.
+ */
+export async function takePendingDesktopDeepLink(): Promise<string | null> {
+  const internals = getTauriInternals();
+  if (!internals?.invoke) return null;
+  try {
+    const raw = await internals.invoke<string | null>("take_pending_deep_link");
+    if (typeof raw !== "string") return null;
+    const trimmed = raw.trim();
+    return isValidPopoutHashRoute(trimmed) ? trimmed : null;
+  } catch {
+    return null;
   }
 }
 
@@ -1490,8 +1750,19 @@ const VALID_NATIVE_ACTIONS = new Set<NativeMenuAction>([
   "toggle-inspector",
   "open-command-palette",
   "reload-data",
+  "find",
   "quit-requested",
 ]);
+
+function normalizeNativeMenuAction(raw: string): NativeMenuAction | null {
+  const trimmed = raw.trim();
+  if (trimmed === "find-in-page" || trimmed === "find_in_page" || trimmed === "app:find_in_page") {
+    return "find";
+  }
+  return VALID_NATIVE_ACTIONS.has(trimmed as NativeMenuAction)
+    ? (trimmed as NativeMenuAction)
+    : null;
+}
 
 export const DESKTOP_NAVIGATE_ROUTE_EVENT = "nous:navigate-route";
 
@@ -1538,12 +1809,17 @@ export function subscribeDesktopNavigateRoute(
 /**
  * Subscribes to native application menu bar actions (`nous:native-action`).
  */
-export function subscribeNativeAction(onAction: (action: NativeMenuAction) => void): () => void {
+export function subscribeNativeAction(
+  onAction: (action: NativeMenuAction, meta?: { source?: string }) => void,
+): () => void {
   if (typeof window === "undefined") return () => undefined;
   const handler = (evt: Event) => {
-    const detail = (evt as CustomEvent<{ action?: string }>).detail;
-    if (detail?.action && VALID_NATIVE_ACTIONS.has(detail.action as NativeMenuAction)) {
-      onAction(detail.action as NativeMenuAction);
+    const detail = (evt as CustomEvent<{ action?: string; source?: string }>).detail;
+    if (typeof detail?.action === "string") {
+      const normalized = normalizeNativeMenuAction(detail.action);
+      if (normalized) {
+        onAction(normalized, { source: detail.source });
+      }
     }
   };
   window.addEventListener("nous:native-action", handler);
@@ -1604,6 +1880,8 @@ export const WEB_PREFS_BRIDGE_KEYS: readonly string[] = [
   "nous.inspector.open",
   "nous.inspector.tab",
   "nous.workstream.lastSubTab",
+  "nous.ui.density",
+  "nous.ui.zoomFactor",
 ];
 
 const WEB_PREFS_ALIAS_TO_PRIMARY: Readonly<Record<string, string>> = {

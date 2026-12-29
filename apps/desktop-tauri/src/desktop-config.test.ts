@@ -455,15 +455,18 @@ describe("@nous/desktop-tauri Tauri v2 configuration & packaging invariants", ()
     expect(libRs).not.toContain(".zoom_hotkeys_enabled(true)");
 
     const caps = JSON.parse(readFileSync(join(TAURI_DIR, "capabilities", "default.json"), "utf-8")) as {
-      windows: string[];
+      windows?: string[];
+      webviews?: string[];
       permissions: Array<string | { identifier: string }>;
     };
-    expect(caps.windows).toContain("main");
-    expect(caps.windows).toContain("nous-popout-*");
+    expect(caps.windows).toBeUndefined();
+    expect(caps.webviews).toContain("main");
+    expect(caps.webviews).toContain("nous-popout-*");
+    expect(caps.webviews?.some((w) => w.includes("web-preview"))).toBe(false);
     expect(caps.permissions).toContain("core:window:allow-toggle-maximize");
   });
 
-  it("registers nous:// URL scheme in Info.plist & NSIS hooks and wires multi-window IPC isolation", () => {
+  it("registers nous:// URL scheme in Info.plist, NSIS hooks & Linux desktop template, and enforces IPC & prefs parity", () => {
     const infoPlist = readFileSync(join(TAURI_DIR, "Info.plist"), "utf-8");
     expect(infoPlist).toContain("<key>CFBundleURLTypes</key>");
     expect(infoPlist).toContain("<string>dev.nous.cockpit</string>");
@@ -474,6 +477,23 @@ describe("@nous/desktop-tauri Tauri v2 configuration & packaging invariants", ()
     expect(hooksNsh).toContain('Software\\Classes\\nous');
     expect(hooksNsh).toContain("!macro NSIS_HOOK_POSTUNINSTALL");
 
+    // Linux x-scheme-handler/nous desktop template wiring
+    const conf = JSON.parse(readFileSync(join(TAURI_DIR, "tauri.conf.json"), "utf-8")) as {
+      bundle: {
+        linux?: {
+          deb?: { desktopTemplate?: string };
+          rpm?: { desktopTemplate?: string };
+        };
+      };
+    };
+    expect(conf.bundle.linux?.deb?.desktopTemplate).toBe("./linux/nous.desktop");
+    expect(conf.bundle.linux?.rpm?.desktopTemplate).toBe("./linux/nous.desktop");
+    const linuxDesktopPath = resolve(TAURI_DIR, conf.bundle.linux?.deb?.desktopTemplate ?? "");
+    expect(existsSync(linuxDesktopPath)).toBe(true);
+    const linuxDesktop = readFileSync(linuxDesktopPath, "utf-8");
+    expect(linuxDesktop).toContain("MimeType=x-scheme-handler/nous;");
+    expect(linuxDesktop).toContain("Exec={{exec}} %U");
+
     const libRs = readFileSync(join(TAURI_DIR, "src", "lib.rs"), "utf-8");
     expect(libRs).toContain("pub is_secondary_window: bool");
     expect(libRs).toContain("pub fn web_preview_child_label_for_host(");
@@ -482,24 +502,61 @@ describe("@nous/desktop-tauri Tauri v2 configuration & packaging invariants", ()
     expect(libRs).toContain("nous:navigate-route");
     expect(libRs).toContain("pub struct UpdateProgressThrottle");
     expect(libRs).toContain("pub struct FullscreenResizeProbeState");
+    expect(libRs).toContain("take_pending_deep_link");
+    expect(libRs).toContain("set_webview_zoom");
+    expect(libRs).toContain("collect_desktop_diagnostics");
+    expect(libRs).toContain("ensure_notification_permission");
+    expect(libRs).toContain(".with_filter(|label| should_persist_window_state_for_label(label))");
+    const prodLibRs = libRs.split("#[cfg(test)]")[0] ?? libRs;
+    expect(prodLibRs).not.toContain("ensure_trusted_cockpit_caller(window.label()");
+
+    // Verify ALLOWED_WEB_PREFS_KEYS in web_bundle.rs is a superset of WEB_PREFS_BRIDGE_KEYS in apps/web
+    const webBridgeSrc = readFileSync(
+      join(REPO_ROOT, "apps", "web", "src", "lib", "tauri-bridge.ts"),
+      "utf-8",
+    );
+    const webKeysMatch = webBridgeSrc.match(
+      /export const WEB_PREFS_BRIDGE_KEYS[^=]*=\s*\[([\s\S]*?)\];/,
+    );
+    expect(webKeysMatch).toBeTruthy();
+    const webKeys = Array.from(webKeysMatch![1].matchAll(/"([^"]+)"/g), (m) => m[1]);
+    expect(webKeys.length).toBeGreaterThanOrEqual(18);
+
+    const webBundleRs = readFileSync(join(TAURI_DIR, "src", "web_bundle.rs"), "utf-8");
+    const rustKeysMatch = webBundleRs.match(
+      /pub const ALLOWED_WEB_PREFS_KEYS:\s*&\[&str\]\s*=\s*&\[([\s\S]*?)\];/,
+    );
+    expect(rustKeysMatch).toBeTruthy();
+    const rustKeys = Array.from(rustKeysMatch![1].matchAll(/"([^"]+)"/g), (m) => m[1]);
+
+    for (const key of webKeys) {
+      expect(rustKeys, `ALLOWED_WEB_PREFS_KEYS missing web key '${key}'`).toContain(key);
+    }
+    expect(rustKeys).toContain("nous.ui.density");
+    expect(rustKeys).toContain("nous.ui.zoomFactor");
+    for (const key of rustKeys) {
+      expect(key.toLowerCase()).not.toMatch(/token|secret|password|cookie|api_key/);
+    }
   });
 
-  it("registers global shortcut plugin, nous-spotlight capability/denylist, quick-dispatch tray item, and click-to-jump notifications", () => {
+  it("registers global shortcut plugin, nous-spotlight capability/filter, quick-dispatch tray item, and click-to-jump notifications", () => {
     const cargoToml = readFileSync(join(TAURI_DIR, "Cargo.toml"), "utf-8");
     expect(cargoToml).toContain('tauri-plugin-global-shortcut = "2"');
 
     const caps = JSON.parse(readFileSync(join(TAURI_DIR, "capabilities", "default.json"), "utf-8")) as {
-      windows: string[];
+      windows?: string[];
+      webviews: string[];
     };
-    expect(caps.windows).toContain("main");
-    expect(caps.windows).toContain("nous-popout-*");
-    expect(caps.windows).toContain("nous-spotlight");
-    expect(caps.windows.some((w) => w.startsWith("web-preview"))).toBe(false);
+    expect(caps.windows).toBeUndefined();
+    expect(caps.webviews).toContain("main");
+    expect(caps.webviews).toContain("nous-popout-*");
+    expect(caps.webviews).toContain("nous-spotlight");
+    expect(caps.webviews.some((w) => w.startsWith("web-preview"))).toBe(false);
 
     const libRs = readFileSync(join(TAURI_DIR, "src", "lib.rs"), "utf-8");
     for (const sym of [
       "tauri_plugin_global_shortcut::Builder::new().build()",
-      "with_denylist(&[SPOTLIGHT_WINDOW_LABEL])",
+      "with_filter(|label| should_persist_window_state_for_label(label))",
       "快速派单 (Quick Dispatch)",
       "validate_global_shortcut_spec",
       "get_global_shortcut",

@@ -73,6 +73,7 @@ export function InspectorTerminalPane({
   const nameDirtyRef = useRef(false);
   const prevDefaultCwdRef = useRef(defaultCwd);
   const listReqSeqRef = useRef(0);
+  const reconnectAttemptRef = useRef(0);
   const pendingAutoAttachRef = useRef<string | null>(initialTerminalName?.trim() || null);
 
   const selectedNode = nodes.find((n) => n.id === nodeId) ?? null;
@@ -114,18 +115,28 @@ export function InspectorTerminalPane({
     }
   }, [defaultCwd, defaultNodeCwd]);
 
-  // Reset per-node transient state when nodeId changes
+  // Reset per-node transient state when nodeId changes (including stale defaultNodeCwd)
   useEffect(() => {
     if (!pendingAutoAttachRef.current) {
       setActiveName("");
     }
+    reconnectAttemptRef.current = 0;
     setTerminals([]);
     setAvailable(null);
     setBackend(null);
     setHerdrAvailable(null);
+    setDefaultNodeCwd("");
+    if (!cwdDirtyRef.current && !defaultCwd) {
+      setNewCwd("");
+    }
     setNotice(null);
     setWsConnected(false);
-  }, [nodeId]);
+  }, [nodeId, defaultCwd]);
+
+  // Reset reconnect attempt counter when switching target terminal
+  useEffect(() => {
+    reconnectAttemptRef.current = 0;
+  }, [activeName]);
 
   // Auto-attach requested terminal once target nodeId is active
   useEffect(() => {
@@ -256,6 +267,8 @@ export function InspectorTerminalPane({
   const cwdForWsRef = useRef("");
   cwdForWsRef.current = newCwd.trim() || defaultCwd || "";
 
+  const unavailable = available === false;
+
   // Effect 2: Bidirectional interactive WebSocket PTY stream (/ws/pty/:nodeId/:name)
   useEffect(() => {
     if (wsRef.current) {
@@ -263,7 +276,7 @@ export function InspectorTerminalPane({
       wsRef.current = null;
     }
     setWsConnected(false);
-    if (!activeName || !nodeId || available === false) return;
+    if (!activeName || !nodeId || unavailable) return;
 
     const term = xtermRef.current;
     const cols = term?.cols || 80;
@@ -288,9 +301,12 @@ export function InspectorTerminalPane({
     wsRef.current = ws;
 
     let pingTimer: number | null = null;
+    let reconnectTimer: number | null = null;
     let closedByCleanup = false;
+    let exitedNormally = false;
 
     ws.onmessage = (evt) => {
+      if (closedByCleanup || wsRef.current !== ws) return;
       let msg: {
         type?: string;
         data?: string;
@@ -306,6 +322,7 @@ export function InspectorTerminalPane({
       }
 
       if (msg.type === "ready") {
+        reconnectAttemptRef.current = 0;
         setWsConnected(true);
         setNotice(null);
         if (msg.backend) setBackend(msg.backend);
@@ -331,6 +348,7 @@ export function InspectorTerminalPane({
       } else if (msg.type === "output" && typeof msg.data === "string") {
         xtermRef.current?.write(msg.data);
       } else if (msg.type === "exit") {
+        exitedNormally = true;
         setWsConnected(false);
         xtermRef.current?.writeln(
           `\r\n\x1b[90m[终端进程已退出 · exitCode=${msg.exitCode ?? 0}]\x1b[0m`,
@@ -343,6 +361,7 @@ export function InspectorTerminalPane({
     };
 
     ws.onopen = () => {
+      if (closedByCleanup || wsRef.current !== ws) return;
       pingTimer = window.setInterval(() => {
         if (ws.readyState === WebSocket.OPEN) {
           ws.send(JSON.stringify({ type: "ping" }));
@@ -351,7 +370,7 @@ export function InspectorTerminalPane({
     };
 
     ws.onerror = () => {
-      if (!closedByCleanup) {
+      if (!closedByCleanup && wsRef.current === ws) {
         setWsConnected(false);
       }
     };
@@ -361,20 +380,43 @@ export function InspectorTerminalPane({
         window.clearInterval(pingTimer);
         pingTimer = null;
       }
-      if (!closedByCleanup) {
-        setWsConnected(false);
+      if (closedByCleanup || wsRef.current !== ws) return;
+      setWsConnected(false);
+      if (!exitedNormally) {
+        const attempt = reconnectAttemptRef.current;
+        const maxAttempts = 4;
+        if (attempt < maxAttempts) {
+          const delayMs = Math.min(8000, 1000 * 2 ** attempt);
+          reconnectAttemptRef.current = attempt + 1;
+          setNotice(`连接已断开，正在重连 (${attempt + 1}/${maxAttempts})...`);
+          xtermRef.current?.writeln(
+            `\r\n\x1b[33m[连接已断开，正在重连 (${attempt + 1}/${maxAttempts})...]\x1b[0m`,
+          );
+          reconnectTimer = window.setTimeout(() => {
+            reconnectTimer = null;
+            if (!closedByCleanup) {
+              setReconnectNonce((n) => n + 1);
+            }
+          }, delayMs);
+        } else {
+          setNotice("连接已断开，请点击右上角「重连」恢复终端连接。");
+          xtermRef.current?.writeln(
+            "\r\n\x1b[31m[连接已断开，自动重连失败，请点击右上角「重连」]\x1b[0m",
+          );
+        }
       }
     };
 
     return () => {
       closedByCleanup = true;
       if (pingTimer !== null) window.clearInterval(pingTimer);
+      if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
       if (wsRef.current === ws) {
         wsRef.current = null;
       }
       ws.close();
     };
-  }, [hubUrl, nodeId, activeName, available, reconnectNonce]);
+  }, [hubUrl, nodeId, activeName, unavailable, reconnectNonce]);
 
   async function handleSpawn() {
     if (!nodeId || available === false || spawning) return;
@@ -881,7 +923,10 @@ export function InspectorTerminalPane({
           <button
             type="button"
             className="ui-btn ui-btn-ghost ui-btn-xs"
-            onClick={() => setReconnectNonce((n) => n + 1)}
+            onClick={() => {
+              reconnectAttemptRef.current = 0;
+              setReconnectNonce((n) => n + 1);
+            }}
             title="重新连接终端流"
           >
             <RotateCw size={12} />

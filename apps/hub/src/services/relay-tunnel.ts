@@ -13,7 +13,10 @@ import {
 import type { HubContext } from "../context.js";
 
 export const RELAY_TUNNEL_HTTP_CHUNK_BYTES = 256 * 1024; // 256 KiB
+export const RELAY_TUNNEL_HTTP_BACKPRESSURE_BYTES = 1 * 1024 * 1024; // 1 MiB
 export const MAX_VIRTUAL_WS_PER_PEER = 4;
+export const MAX_PENDING_BLOBS_PER_PEER = 4;
+export const MAX_PENDING_BLOBS_TOTAL_BYTES = 128 * 1024 * 1024; // 128 MiB
 export const PENDING_BLOB_TTL_MS = 5 * 60_000;
 export const PENDING_BLOB_SWEEP_INTERVAL_MS = 60_000;
 export const INTERNAL_RELAY_SECRET_HEADER = "x-nous-internal-relay-secret";
@@ -334,6 +337,10 @@ export class RelayTunnelService {
     });
 
     for (let seq = 0; seq < totalChunks; seq += 1) {
+      if (this.ctx.cloudPort.getBufferedAmount() > RELAY_TUNNEL_HTTP_BACKPRESSURE_BYTES) {
+        const drained = await this.waitForBackpressureDrain();
+        if (!drained) break;
+      }
       const start = seq * RELAY_TUNNEL_HTTP_CHUNK_BYTES;
       const slice = resBuf.subarray(start, Math.min(resBuf.byteLength, start + RELAY_TUNNEL_HTTP_CHUNK_BYTES));
       const sent = await this.ctx.cloudPort.sendToPeer(identity.peerId, {
@@ -348,6 +355,17 @@ export class RelayTunnelService {
       });
       if (!sent) break;
     }
+  }
+
+  private async waitForBackpressureDrain(maxWaitMs = 10_000): Promise<boolean> {
+    const deadline = Date.now() + maxWaitMs;
+    while (this.ctx.cloudPort.getBufferedAmount() > RELAY_TUNNEL_HTTP_BACKPRESSURE_BYTES) {
+      if (!this.ctx.cloudPort.isEnabled() || Date.now() >= deadline) {
+        return false;
+      }
+      await new Promise((resolveDelay) => setTimeout(resolveDelay, 15));
+    }
+    return true;
   }
 
   private async handleVirtualWsOpen(
@@ -513,7 +531,44 @@ export class RelayTunnelService {
       return;
     }
 
+    this.sweepAbandonedBlobs();
     const key = `${identity.peerId}:${uploadId}`;
+    let peerPendingCount = 0;
+    let totalPendingBytes = 0;
+    for (const [existingKey, existing] of this.pendingBlobsByKey.entries()) {
+      if (existingKey === key) continue;
+      if (existing.peerId === identity.peerId) {
+        peerPendingCount += 1;
+      }
+      totalPendingBytes += existing.totalBytes;
+    }
+    if (peerPendingCount >= MAX_PENDING_BLOBS_PER_PEER) {
+      await this.ctx.cloudPort.sendToPeer(identity.peerId, {
+        type: "blob_error",
+        id: uploadId,
+        payload: {
+          uploadId,
+          error: "TOO_MANY_PENDING_UPLOADS",
+          message: `Peer exceeded maximum concurrent pending blob uploads (${MAX_PENDING_BLOBS_PER_PEER})`,
+        },
+        timestamp: Date.now(),
+      });
+      return;
+    }
+    if (totalPendingBytes + parsed.data.totalBytes > MAX_PENDING_BLOBS_TOTAL_BYTES) {
+      await this.ctx.cloudPort.sendToPeer(identity.peerId, {
+        type: "blob_error",
+        id: uploadId,
+        payload: {
+          uploadId,
+          error: "PENDING_BLOB_MEMORY_LIMIT",
+          message: `Hub pending blob upload memory budget (${MAX_PENDING_BLOBS_TOTAL_BYTES} bytes) exceeded`,
+        },
+        timestamp: Date.now(),
+      });
+      return;
+    }
+
     this.pendingBlobsByKey.set(key, {
       peerId: identity.peerId,
       uploadId,
@@ -555,15 +610,25 @@ export class RelayTunnelService {
     const buf = Buffer.from(dataB64, "base64");
     const prevChunk = state.chunks.get(seq);
     const nextBytes = state.receivedBytes - (prevChunk?.byteLength ?? 0) + buf.byteLength;
-    if (nextBytes > this.ctx.maxArtifactUploadBytes) {
+    let globalBufferedBytes = 0;
+    for (const [existingKey, existing] of this.pendingBlobsByKey.entries()) {
+      globalBufferedBytes += existingKey === key ? nextBytes : existing.receivedBytes;
+    }
+    if (nextBytes > this.ctx.maxArtifactUploadBytes || globalBufferedBytes > MAX_PENDING_BLOBS_TOTAL_BYTES) {
       this.pendingBlobsByKey.delete(key);
       await this.ctx.cloudPort.sendToPeer(identity.peerId, {
         type: "blob_error",
         id: uploadId,
         payload: {
           uploadId,
-          error: "PAYLOAD_TOO_LARGE",
-          message: `Artifact upload exceeds maximum allowed size of ${this.ctx.maxArtifactUploadBytes} bytes`,
+          error:
+            nextBytes > this.ctx.maxArtifactUploadBytes
+              ? "PAYLOAD_TOO_LARGE"
+              : "PENDING_BLOB_MEMORY_LIMIT",
+          message:
+            nextBytes > this.ctx.maxArtifactUploadBytes
+              ? `Artifact upload exceeds maximum allowed size of ${this.ctx.maxArtifactUploadBytes} bytes`
+              : `Hub pending blob upload memory budget (${MAX_PENDING_BLOBS_TOTAL_BYTES} bytes) exceeded`,
         },
         timestamp: Date.now(),
       });

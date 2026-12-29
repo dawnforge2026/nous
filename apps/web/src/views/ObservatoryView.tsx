@@ -82,6 +82,7 @@ import {
   sanitizeSessionTitle,
 } from "../lib/rollover-chains.js";
 import "../styles/views-v2.css";
+import { useConfirm } from "../components/ConfirmDialog.js";
 import { CronStudioPanel } from "../components/CronStudioPanel.js";
 import { FederationDashboardPanel } from "../components/FederationDashboardPanel.js";
 import { MarkdownRenderer } from "../components/MarkdownRenderer.js";
@@ -194,11 +195,60 @@ export function formatEstimatedUsd(usd: number): string {
 }
 
 /**
- * Pure RFC 4180 CSV field escaper with spreadsheet formula-injection neutralization (`=`, `+`, `-`, `@`).
+ * Returns `n` when finite and `> 0`, otherwise `0`. Prevents `NaN`/`Infinity` from
+ * poisoning charts, progress bars, or currency readouts.
+ */
+export function safeNonNegFinite(n: unknown): number {
+  const num = typeof n === "number" ? n : Number(n);
+  return Number.isFinite(num) && num > 0 ? num : 0;
+}
+
+/**
+ * Validates optional soft/hard USD budget inputs:
+ * - At least one input must be provided.
+ * - Any provided input must be a finite number strictly `> 0`.
+ * - When both are provided, `softWarnUsd <= hardLimitUsd`.
+ */
+export function validateBudgetUsdInputs(
+  softRaw: string,
+  hardRaw: string,
+):
+  | { ok: true; softWarnUsd: number | null; hardLimitUsd: number | null }
+  | { ok: false; error: string } {
+  const softTrimmed = softRaw.trim();
+  const hardTrimmed = hardRaw.trim();
+  if (!softTrimmed && !hardTrimmed) {
+    return { ok: false, error: "请至少填写一个有效的软预警或硬上限金额（USD）" };
+  }
+  let soft: number | null = null;
+  if (softTrimmed !== "") {
+    const parsed = Number(softTrimmed);
+    if (!Number.isFinite(parsed) || parsed <= 0) {
+      return { ok: false, error: "软预警金额必须为大于 0 的有效数字（USD）" };
+    }
+    soft = parsed;
+  }
+  let hard: number | null = null;
+  if (hardTrimmed !== "") {
+    const parsed = Number(hardTrimmed);
+    if (!Number.isFinite(parsed) || parsed <= 0) {
+      return { ok: false, error: "硬上限金额必须为大于 0 的有效数字（USD）" };
+    }
+    hard = parsed;
+  }
+  if (soft !== null && hard !== null && soft > hard) {
+    return { ok: false, error: "软预警金额不能大于硬上限金额（USD）" };
+  }
+  return { ok: true, softWarnUsd: soft, hardLimitUsd: hard };
+}
+
+/**
+ * Pure RFC 4180 CSV field escaper with spreadsheet formula-injection neutralization
+ * (`=`, `+`, `-`, `@`, `\t`, `\r`, including leading whitespace/control-char bypasses).
  */
 export function escapeCsvField(raw: string | number | null | undefined): string {
   const str = raw === null || raw === undefined ? "" : String(raw);
-  const neutralized = /^[=+\-@\t\r]/.test(str) ? `'${str}` : str;
+  const neutralized = /^[\s\x00-\x1f]*[=+\-@]|^[\t\r]/.test(str) ? `'${str}` : str;
   if (/[,"\r\n]/.test(neutralized)) {
     return `"${neutralized.replace(/"/g, '""')}"`;
   }
@@ -234,9 +284,9 @@ export function buildObservatoryUsageCsv(params: {
   );
 
   for (const d of params.dailyUsage) {
-    const uncached = Math.max(0, d.uncachedInput);
-    const cached = Math.max(0, d.cachedInput);
-    const output = Math.max(0, d.output);
+    const uncached = safeNonNegFinite(d.uncachedInput);
+    const cached = safeNonNegFinite(d.cachedInput);
+    const output = safeNonNegFinite(d.output);
     const cachePct = computeCacheHitPercent(uncached + cached, cached);
     const estUsd = estimateObservatoryUsdSpend({ uncachedInput: uncached, cachedInput: cached, output }, rates);
     rows.push(
@@ -244,8 +294,8 @@ export function buildObservatoryUsageCsv(params: {
         "daily",
         params.range,
         d.date,
-        d.sessions,
-        d.steps,
+        safeNonNegFinite(d.sessions),
+        safeNonNegFinite(d.steps),
         uncached,
         cached,
         output,
@@ -258,17 +308,17 @@ export function buildObservatoryUsageCsv(params: {
   }
 
   for (const b of params.byBot) {
-    const uncached = Math.max(0, b.uncachedInput);
-    const cached = Math.max(0, b.cachedInput);
-    const output = Math.max(0, b.output);
-    const cachePct = formatRatioPercent(b.cacheHitRatio, b.grossInput, b.cachedInput);
+    const uncached = safeNonNegFinite(b.uncachedInput);
+    const cached = safeNonNegFinite(b.cachedInput);
+    const output = safeNonNegFinite(b.output);
+    const cachePct = formatRatioPercent(b.cacheHitRatio, safeNonNegFinite(b.grossInput), cached);
     const estUsd = estimateObservatoryUsdSpend({ uncachedInput: uncached, cachedInput: cached, output }, rates);
     rows.push(
       [
         "bot",
         params.range,
         b.name,
-        b.sessionCount,
+        safeNonNegFinite(b.sessionCount),
         "",
         uncached,
         cached,
@@ -679,6 +729,7 @@ export function ObservatoryView({
   initialSubTab = "usage",
   onRefresh,
 }: ObservatoryViewProps) {
+  const confirm = useConfirm();
   const dragProps = macDragRegionProps(Boolean(isMacOverlay));
 
   const [subTab, setSubTab] = useState<ObservatorySubTab>(initialSubTab);
@@ -688,7 +739,10 @@ export function ObservatoryView({
   const [selectedBotId, setSelectedBotId] = useState<string>("");
   const [runFilter, setRunFilter] = useState<ObservatoryRecentRunFilter>("all");
 
-  const [windowedOverview, setWindowedOverview] = useState<ObservatoryOverview | null>(null);
+  const [windowedOverviewState, setWindowedOverviewState] = useState<{
+    range: ObservatoryWindowRange;
+    data: ObservatoryOverview;
+  } | null>(null);
   const [loadingWindow, setLoadingWindow] = useState(false);
   const [pricingRates, setPricingRates] = useState<ObservatoryPricingRates>(() =>
     loadObservatoryPricingRates(),
@@ -703,6 +757,16 @@ export function ObservatoryView({
   });
   const overviewHydratedRef = useRef<boolean>(overview !== null);
   overviewHydratedRef.current = overview !== null;
+  const prevOverviewPropRef = useRef<ObservatoryOverview | null>(overview);
+
+  const overviewAbortRef = useRef<AbortController | null>(null);
+  const overviewSeqRef = useRef(0);
+  const anomaliesAbortRef = useRef<AbortController | null>(null);
+  const anomaliesSeqRef = useRef(0);
+  const budgetsAbortRef = useRef<AbortController | null>(null);
+  const budgetsSeqRef = useRef(0);
+  const consolidationsAbortRef = useRef<AbortController | null>(null);
+  const consolidationsSeqRef = useRef(0);
 
   const [compacting, setCompacting] = useState(false);
   const [busyDraftId, setBusyDraftId] = useState<string | null>(null);
@@ -713,34 +777,51 @@ export function ObservatoryView({
     useState<MemoryConsolidationSummary | null>(null);
   const [consolidationUnsupported, setConsolidationUnsupported] = useState(false);
   const [loadingConsolidations, setLoadingConsolidations] = useState(false);
+  const [consolidationsError, setConsolidationsError] = useState<string | null>(null);
   const [runningMemoryGc, setRunningMemoryGc] = useState(false);
   const [lastMemoryGcResult, setLastMemoryGcResult] = useState<MemoryGcResponse | null>(null);
   const [revertingCommitSha, setRevertingCommitSha] = useState<string | null>(null);
   const [confirmRevertSha, setConfirmRevertSha] = useState<string | null>(null);
 
-  const loadConsolidations = useCallback(
-    async (signal?: AbortSignal) => {
-      setLoadingConsolidations(true);
-      try {
-        const res = await fetchMemoryConsolidations(hubUrl, { limit: 20, signal });
-        if (!signal?.aborted) {
-          setConsolidationRuns(res.runs);
-          setConsolidationSummary(res.summary);
-          setConsolidationUnsupported(Boolean(res.unsupported));
-        }
-      } catch {
-        // Non-fatal on older Hubs or aborted requests
-      } finally {
-        if (!signal?.aborted) setLoadingConsolidations(false);
+  const loadConsolidations = useCallback(async () => {
+    consolidationsAbortRef.current?.abort();
+    const ac = new AbortController();
+    consolidationsAbortRef.current = ac;
+    const seq = ++consolidationsSeqRef.current;
+    setLoadingConsolidations(true);
+    setConsolidationsError(null);
+    try {
+      const res = await fetchMemoryConsolidations(hubUrl, { limit: 20, signal: ac.signal });
+      if (ac.signal.aborted || seq !== consolidationsSeqRef.current) return;
+      setConsolidationRuns(res.runs);
+      setConsolidationSummary(res.summary);
+      setConsolidationUnsupported(Boolean(res.unsupported));
+    } catch (err) {
+      if (
+        ac.signal.aborted ||
+        seq !== consolidationsSeqRef.current ||
+        (err instanceof DOMException && err.name === "AbortError")
+      ) {
+        return;
       }
-    },
-    [hubUrl],
-  );
+      const msg = err instanceof Error ? err.message : "加载记忆整合记录失败";
+      if (!/\b404\b/.test(msg)) {
+        setConsolidationsError(msg);
+      }
+    } finally {
+      if (!ac.signal.aborted && seq === consolidationsSeqRef.current) {
+        setLoadingConsolidations(false);
+      }
+    }
+  }, [hubUrl]);
 
   useEffect(() => {
-    const ctrl = new AbortController();
-    void loadConsolidations(ctrl.signal);
-    return () => ctrl.abort();
+    void loadConsolidations();
+    return () => {
+      consolidationsAbortRef.current?.abort();
+      consolidationsAbortRef.current = null;
+      consolidationsSeqRef.current += 1;
+    };
   }, [loadConsolidations]);
 
   const handleRunMemoryGc = async (dryRun = false) => {
@@ -798,6 +879,7 @@ export function ObservatoryView({
   // USD Cost Budgets state
   const [budgetStatus, setBudgetStatus] = useState<CostBudgetStatusResponse | null>(null);
   const [loadingBudgets, setLoadingBudgets] = useState(false);
+  const [budgetsError, setBudgetsError] = useState<string | null>(null);
   const [showNewBudgetForm, setShowNewBudgetForm] = useState(false);
   const [newBudgetScope, setNewBudgetScope] = useState<CostBudgetScopeType>("global");
   const [newBudgetScopeId, setNewBudgetScopeId] = useState("");
@@ -806,34 +888,52 @@ export function ObservatoryView({
   const [newBudgetHardUsd, setNewBudgetHardUsd] = useState("20");
   const [newBudgetAction, setNewBudgetAction] = useState<CostBudgetAction>("warn");
   const [savingBudget, setSavingBudget] = useState(false);
-  const [busyBudgetId, setBusyBudgetId] = useState<string | null>(null);
+  const [busyBudgetIds, setBusyBudgetIds] = useState<Set<string>>(() => new Set());
+  const busyBudgetIdsRef = useRef<Set<string>>(new Set());
 
-  const loadBudgets = useCallback(
-    async (signal?: AbortSignal) => {
-      setLoadingBudgets(true);
-      try {
-        const res = await fetchCostBudgetsStatus(hubUrl, { signal });
-        if (!signal?.aborted) setBudgetStatus(res);
-      } catch {
-        // Non-fatal on older Hubs or aborted requests
-      } finally {
-        if (!signal?.aborted) setLoadingBudgets(false);
+  const loadBudgets = useCallback(async () => {
+    budgetsAbortRef.current?.abort();
+    const ac = new AbortController();
+    budgetsAbortRef.current = ac;
+    const seq = ++budgetsSeqRef.current;
+    setLoadingBudgets(true);
+    setBudgetsError(null);
+    try {
+      const res = await fetchCostBudgetsStatus(hubUrl, { signal: ac.signal });
+      if (ac.signal.aborted || seq !== budgetsSeqRef.current) return;
+      setBudgetStatus(res);
+    } catch (err) {
+      if (
+        ac.signal.aborted ||
+        seq !== budgetsSeqRef.current ||
+        (err instanceof DOMException && err.name === "AbortError")
+      ) {
+        return;
       }
-    },
-    [hubUrl],
-  );
+      const msg = err instanceof Error ? err.message : "加载费用预算状态失败";
+      if (!/\b404\b/.test(msg)) {
+        setBudgetsError(msg);
+      }
+    } finally {
+      if (!ac.signal.aborted && seq === budgetsSeqRef.current) {
+        setLoadingBudgets(false);
+      }
+    }
+  }, [hubUrl]);
 
   useEffect(() => {
-    const ctrl = new AbortController();
-    void loadBudgets(ctrl.signal);
-    return () => ctrl.abort();
+    void loadBudgets();
+    return () => {
+      budgetsAbortRef.current?.abort();
+      budgetsAbortRef.current = null;
+      budgetsSeqRef.current += 1;
+    };
   }, [loadBudgets]);
 
   const handleCreateBudget = async () => {
-    const soft = newBudgetSoftUsd.trim() ? Number(newBudgetSoftUsd) : null;
-    const hard = newBudgetHardUsd.trim() ? Number(newBudgetHardUsd) : null;
-    if ((soft === null || !Number.isFinite(soft)) && (hard === null || !Number.isFinite(hard))) {
-      toast.error("请至少填写一个有效的软预警或硬上限金额（USD）");
+    const validated = validateBudgetUsdInputs(newBudgetSoftUsd, newBudgetHardUsd);
+    if (!validated.ok) {
+      toast.error(validated.error);
       return;
     }
     if (newBudgetScope !== "global" && !newBudgetScopeId.trim()) {
@@ -846,8 +946,8 @@ export function ObservatoryView({
         scopeType: newBudgetScope,
         ...(newBudgetScope !== "global" ? { scopeId: newBudgetScopeId.trim() } : {}),
         window: newBudgetWindow,
-        ...(soft !== null && Number.isFinite(soft) ? { softWarnUsd: soft } : {}),
-        ...(hard !== null && Number.isFinite(hard) ? { hardLimitUsd: hard } : {}),
+        ...(validated.softWarnUsd !== null ? { softWarnUsd: validated.softWarnUsd } : {}),
+        ...(validated.hardLimitUsd !== null ? { hardLimitUsd: validated.hardLimitUsd } : {}),
         action: newBudgetAction,
         enabled: true,
       });
@@ -861,96 +961,125 @@ export function ObservatoryView({
     }
   };
 
-  const handleToggleBudget = async (budgetId: string, enabled: boolean) => {
-    setBusyBudgetId(budgetId);
+  const runWithBudgetLock = async (budgetId: string, fn: () => Promise<void>) => {
+    if (busyBudgetIdsRef.current.has(budgetId)) return;
+    busyBudgetIdsRef.current.add(budgetId);
+    setBusyBudgetIds(new Set(busyBudgetIdsRef.current));
     try {
-      await updateCostBudget(hubUrl, budgetId, { enabled });
-      await loadBudgets();
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : "更新预算状态失败");
+      await fn();
     } finally {
-      setBusyBudgetId(null);
+      busyBudgetIdsRef.current.delete(budgetId);
+      setBusyBudgetIds(new Set(busyBudgetIdsRef.current));
     }
   };
 
-  const handleDeleteBudget = async (budgetId: string) => {
-    setBusyBudgetId(budgetId);
-    try {
-      await deleteCostBudget(hubUrl, budgetId);
-      toast.success("已删除预算规则");
-      await loadBudgets();
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : "删除预算失败");
-    } finally {
-      setBusyBudgetId(null);
-    }
+  const handleToggleBudget = async (budgetId: string, enabled: boolean) => {
+    await runWithBudgetLock(budgetId, async () => {
+      try {
+        await updateCostBudget(hubUrl, budgetId, { enabled });
+        await loadBudgets();
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : "更新预算状态失败");
+      }
+    });
+  };
+
+  const handleDeleteBudget = async (budgetId: string, label?: string) => {
+    await runWithBudgetLock(budgetId, async () => {
+      const ok = await confirm({
+        title: `删除费用预算规则${label ? `「${label}」` : ""}？`,
+        description: "删除后将不再对该作用域执行软预警或硬上限拦截，此操作不可撤销。",
+        confirmLabel: "确认删除",
+        variant: "danger",
+      });
+      if (!ok) return;
+      try {
+        await deleteCostBudget(hubUrl, budgetId);
+        toast.success("已删除预算规则");
+        await loadBudgets();
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : "删除预算失败");
+      }
+    });
   };
 
   const botById = useMemo(() => new Map(bots.map((b) => [b.id, b])), [bots]);
 
-  const loadAnomalies = useCallback(
-    async (signal?: AbortSignal) => {
-      setLoadingAnomalies(true);
-      try {
-        const res = await fetchObservatoryAnomalies(hubUrl, {
-          status: anomalyStatusFilter,
-          ...(anomalySeverityFilter !== "all" ? { severity: anomalySeverityFilter } : {}),
-          ...(anomalyKindFilter !== "all" ? { kind: anomalyKindFilter } : {}),
-          ...(selectedBotId ? { botId: selectedBotId } : {}),
-          windowHours: resolveWindowHoursForRange(range),
-          limit: 100,
-          signal,
-        });
-        if (!signal?.aborted) {
-          setAnomalies(res.anomalies);
-          setAnomalySummary(res.summary);
-        }
-      } catch (err) {
-        if (!signal?.aborted) {
-          toast.error(err instanceof Error ? err.message : "加载 AgentOps 异常诊断失败");
-        }
-      } finally {
-        if (!signal?.aborted) {
-          setLoadingAnomalies(false);
-        }
+  const loadAnomalies = useCallback(async () => {
+    anomaliesAbortRef.current?.abort();
+    const ac = new AbortController();
+    anomaliesAbortRef.current = ac;
+    const seq = ++anomaliesSeqRef.current;
+    setLoadingAnomalies(true);
+    try {
+      const res = await fetchObservatoryAnomalies(hubUrl, {
+        status: anomalyStatusFilter,
+        ...(anomalySeverityFilter !== "all" ? { severity: anomalySeverityFilter } : {}),
+        ...(anomalyKindFilter !== "all" ? { kind: anomalyKindFilter } : {}),
+        ...(selectedBotId ? { botId: selectedBotId } : {}),
+        windowHours: resolveWindowHoursForRange(range),
+        limit: 100,
+        signal: ac.signal,
+      });
+      if (ac.signal.aborted || seq !== anomaliesSeqRef.current) return;
+      setAnomalies(res.anomalies);
+      setAnomalySummary(res.summary);
+    } catch (err) {
+      if (ac.signal.aborted || seq !== anomaliesSeqRef.current) return;
+      toast.error(err instanceof Error ? err.message : "加载 AgentOps 异常诊断失败");
+    } finally {
+      if (!ac.signal.aborted && seq === anomaliesSeqRef.current) {
+        setLoadingAnomalies(false);
       }
-    },
-    [hubUrl, range, selectedBotId, anomalyStatusFilter, anomalySeverityFilter, anomalyKindFilter],
-  );
+    }
+  }, [hubUrl, range, selectedBotId, anomalyStatusFilter, anomalySeverityFilter, anomalyKindFilter]);
 
   useEffect(() => {
     if (subTab !== "anomalies") return;
-    const ctrl = new AbortController();
-    void loadAnomalies(ctrl.signal);
-    return () => ctrl.abort();
+    void loadAnomalies();
+    return () => {
+      anomaliesAbortRef.current?.abort();
+      anomaliesAbortRef.current = null;
+      anomaliesSeqRef.current += 1;
+    };
   }, [subTab, loadAnomalies]);
 
-  const loadWindowedOverview = useCallback(
-    async (signal?: AbortSignal) => {
-      fetchedForHubRef.current = { hubUrl, fetched: true };
-      setLoadingWindow(true);
-      try {
-        const res = await fetchObservatory(hubUrl, { range, signal });
-        if (!signal?.aborted) {
-          setWindowedOverview(res);
-        }
-      } catch (err) {
-        if (!signal?.aborted) {
-          toast.error(err instanceof Error ? err.message : "加载观测遥测数据失败");
-        }
-      } finally {
-        if (!signal?.aborted) {
-          setLoadingWindow(false);
-        }
+  const loadWindowedOverview = useCallback(async () => {
+    overviewAbortRef.current?.abort();
+    const ac = new AbortController();
+    overviewAbortRef.current = ac;
+    const seq = ++overviewSeqRef.current;
+    const targetRange = range;
+    fetchedForHubRef.current = { hubUrl, fetched: true };
+    setLoadingWindow(true);
+    try {
+      const res = await fetchObservatory(hubUrl, { range: targetRange, signal: ac.signal });
+      if (ac.signal.aborted || seq !== overviewSeqRef.current) return;
+      setWindowedOverviewState({ range: targetRange, data: res });
+    } catch (err) {
+      if (ac.signal.aborted || seq !== overviewSeqRef.current) return;
+      toast.error(err instanceof Error ? err.message : "加载观测遥测数据失败");
+    } finally {
+      if (!ac.signal.aborted && seq === overviewSeqRef.current) {
+        setLoadingWindow(false);
       }
-    },
-    [hubUrl, range],
-  );
+    }
+  }, [hubUrl, range]);
+
+  // Keep parent `7d` overview prop updates fresh instead of permanently shadowed by stale windowedOverview
+  useEffect(() => {
+    if (prevOverviewPropRef.current !== overview) {
+      prevOverviewPropRef.current = overview;
+      if (overview && range === "7d") {
+        setWindowedOverviewState((cur) => (cur && cur.range === "7d" ? null : cur));
+      }
+    }
+  }, [overview, range]);
 
   useEffect(() => {
     if (fetchedForHubRef.current.hubUrl !== hubUrl) {
       fetchedForHubRef.current = { hubUrl, fetched: false };
-      setWindowedOverview(null);
+      setWindowedOverviewState(null);
     }
     setHoveredDay(null);
     if (
@@ -962,12 +1091,20 @@ export function ObservatoryView({
     ) {
       return;
     }
-    const ctrl = new AbortController();
-    void loadWindowedOverview(ctrl.signal);
-    return () => ctrl.abort();
+    void loadWindowedOverview();
+    return () => {
+      overviewAbortRef.current?.abort();
+      overviewAbortRef.current = null;
+      overviewSeqRef.current += 1;
+    };
   }, [hubUrl, range, loadWindowedOverview]);
 
-  const activeOverview = windowedOverview ?? overview;
+  const activeOverview =
+    windowedOverviewState && windowedOverviewState.range === range
+      ? windowedOverviewState.data
+      : range === "7d"
+        ? overview
+        : (windowedOverviewState?.data ?? overview);
 
   async function handleManualRefresh() {
     onRefresh();
@@ -1135,21 +1272,21 @@ export function ObservatoryView({
   const maxDayTotal = useMemo(() => {
     let maxVal = 0;
     for (const d of dailyUsage) {
-      const val =
-        dailyMode === "net"
-          ? Math.max(0, d.uncachedInput) + Math.max(0, d.output)
-          : Math.max(0, d.cachedInput) + Math.max(0, d.uncachedInput) + Math.max(0, d.output);
+      const uncached = safeNonNegFinite(d.uncachedInput);
+      const cached = safeNonNegFinite(d.cachedInput);
+      const output = safeNonNegFinite(d.output);
+      const val = dailyMode === "net" ? uncached + output : cached + uncached + output;
       if (val > maxVal) maxVal = val;
     }
     return Math.max(1, maxVal);
   }, [dailyUsage, dailyMode]);
 
   const totalBotUncached = useMemo(
-    () => byBot.reduce((acc, b) => acc + Math.max(0, b.uncachedInput), 0),
+    () => byBot.reduce((acc, b) => acc + safeNonNegFinite(b.uncachedInput), 0),
     [byBot],
   );
   const maxBotUncached = useMemo(
-    () => Math.max(1, ...byBot.map((b) => Math.max(0, b.uncachedInput))),
+    () => Math.max(1, ...byBot.map((b) => safeNonNegFinite(b.uncachedInput))),
     [byBot],
   );
 
@@ -1448,7 +1585,7 @@ export function ObservatoryView({
                     </div>
                   </div>
 
-                  {/* Crisp Headline Metrics Row */}
+                  {/* Crisp Headline Metrics Row (Balanced 4-column KPI strip) */}
                   <div className="v2-obs-kpi-strip">
                     {[
                       {
@@ -1466,14 +1603,6 @@ export function ObservatoryView({
                         value: `${safeCacheHitPct}%`,
                         accent: "var(--text-primary)",
                       },
-                      {
-                        label: "预估费用 (USD)",
-                        value:
-                          typeof activeOverview?.tokens.estimatedCostUsd === "number"
-                            ? `$${activeOverview.tokens.estimatedCostUsd.toFixed(4)}`
-                            : "--",
-                        accent: "var(--text-secondary)",
-                      },
                     ].map((metric) => (
                       <div key={metric.label} style={{ minWidth: 0 }}>
                         <div className="v2-obs-kpi-label">{metric.label}</div>
@@ -1487,7 +1616,12 @@ export function ObservatoryView({
                         className="v2-obs-kpi-label"
                         style={{ display: "inline-flex", alignItems: "center", gap: 4 }}
                       >
-                        <span>参考估算花费</span>
+                        <span>
+                          {typeof activeOverview?.tokens.estimatedCostUsd === "number" &&
+                          Number.isFinite(activeOverview.tokens.estimatedCostUsd)
+                            ? "预估费用 (USD)"
+                            : "参考估算花费"}
+                        </span>
                         <Popover.Root
                           open={ratePopoverOpen}
                           onOpenChange={(nextOpen) => {
@@ -1511,14 +1645,11 @@ export function ObservatoryView({
                             <Popover.Content
                               align="end"
                               sideOffset={6}
+                              collisionPadding={{ top: 42, right: 12, bottom: 12, left: 12 }}
+                              className="radix-menu nous-popover"
                               style={{
-                                zIndex: 1200,
                                 width: 256,
                                 padding: 12,
-                                borderRadius: "var(--radius-md)",
-                                background: "var(--bg-surface)",
-                                border: "1px solid var(--border-strong)",
-                                boxShadow: "var(--shadow-md)",
                                 display: "flex",
                                 flexDirection: "column",
                                 gap: 8,
@@ -1616,9 +1747,17 @@ export function ObservatoryView({
                       <div
                         className="v2-obs-kpi-value mono"
                         style={{ color: "var(--text-primary)" }}
-                        title={`客户端参考估算：净增 $${pricingRates.uncachedInputPerMillionUsd}/1M · 缓存 $${pricingRates.cachedInputPerMillionUsd}/1M · 输出 $${pricingRates.outputPerMillionUsd}/1M`}
+                        title={
+                          typeof activeOverview?.tokens.estimatedCostUsd === "number" &&
+                          Number.isFinite(activeOverview.tokens.estimatedCostUsd)
+                            ? `Hub 预估 $${Math.max(0, activeOverview.tokens.estimatedCostUsd).toFixed(4)} · 前端参考估算 ${formatEstimatedUsd(estimatedUsdSpend)}（净增 $${pricingRates.uncachedInputPerMillionUsd}/1M · 缓存 $${pricingRates.cachedInputPerMillionUsd}/1M · 输出 $${pricingRates.outputPerMillionUsd}/1M）`
+                            : `客户端参考估算：净增 $${pricingRates.uncachedInputPerMillionUsd}/1M · 缓存 $${pricingRates.cachedInputPerMillionUsd}/1M · 输出 $${pricingRates.outputPerMillionUsd}/1M`
+                        }
                       >
-                        {formatEstimatedUsd(estimatedUsdSpend)}
+                        {typeof activeOverview?.tokens.estimatedCostUsd === "number" &&
+                        Number.isFinite(activeOverview.tokens.estimatedCostUsd)
+                          ? `$${Math.max(0, activeOverview.tokens.estimatedCostUsd).toFixed(4)}`
+                          : formatEstimatedUsd(estimatedUsdSpend)}
                       </div>
                     </div>
                   </div>
@@ -1666,16 +1805,16 @@ export function ObservatoryView({
 
                           <div className="v2-obs-daily-bars">
                             {dailyUsage.map((d) => {
-                              const uncached = Math.max(0, d.uncachedInput);
-                              const cached = Math.max(0, d.cachedInput);
-                              const output = Math.max(0, d.output);
+                              const uncached = safeNonNegFinite(d.uncachedInput);
+                              const cached = safeNonNegFinite(d.cachedInput);
+                              const output = safeNonNegFinite(d.output);
                               const dayCachePct = computeCacheHitPercent(uncached + cached, cached);
                               const dayTotal =
                                 dailyMode === "net"
                                   ? uncached + output
                                   : cached + uncached + output;
                               const totalPct =
-                                dayTotal > 0 ? Math.max(4, Math.round((dayTotal / maxDayTotal) * 100)) : 0;
+                                dayTotal > 0 ? Math.max(4, Math.min(100, Math.round((dayTotal / maxDayTotal) * 100))) : 0;
                               const outputFlex = output;
                               const uncachedFlex = uncached;
                               const cachedFlex = dailyMode === "gross" ? cached : 0;
@@ -1739,18 +1878,19 @@ export function ObservatoryView({
                         {hoveredDay && (
                           <div className="v2-obs-chart-tooltip mono" data-testid="observatory-chart-tooltip">
                             <div style={{ fontWeight: 650, color: "var(--text-primary)" }}>
-                              {hoveredDay.date} · {hoveredDay.steps} 步
+                              {hoveredDay.date} · {safeNonNegFinite(hoveredDay.steps)} 步
                             </div>
-                            <div>净增输入：{formatTokenCompact(hoveredDay.uncachedInput)}</div>
+                            <div>净增输入：{formatTokenCompact(safeNonNegFinite(hoveredDay.uncachedInput))}</div>
                             <div>
-                              缓存读取：{formatTokenCompact(hoveredDay.cachedInput)} (
+                              缓存读取：{formatTokenCompact(safeNonNegFinite(hoveredDay.cachedInput))} (
                               {computeCacheHitPercent(
-                                hoveredDay.uncachedInput + hoveredDay.cachedInput,
-                                hoveredDay.cachedInput,
+                                safeNonNegFinite(hoveredDay.uncachedInput) +
+                                  safeNonNegFinite(hoveredDay.cachedInput),
+                                safeNonNegFinite(hoveredDay.cachedInput),
                               )}
                               %)
                             </div>
-                            <div>模型输出：{formatTokenCompact(hoveredDay.output)}</div>
+                            <div>模型输出：{formatTokenCompact(safeNonNegFinite(hoveredDay.output))}</div>
                           </div>
                         )}
                       </div>
@@ -1839,18 +1979,25 @@ export function ObservatoryView({
                         <tbody>
                           {byBot.map((b) => {
                             const isSelected = selectedBotId === b.botId;
-                            const barPct = Math.max(
-                              b.uncachedInput > 0 ? 4 : 0,
-                              Math.round((Math.max(0, b.uncachedInput) / maxBotUncached) * 100),
+                            const safeUncached = safeNonNegFinite(b.uncachedInput);
+                            const safeOutput = safeNonNegFinite(b.output);
+                            const safeCached = safeNonNegFinite(b.cachedInput);
+                            const safeGross = safeNonNegFinite(b.grossInput);
+                            const barPct = Math.min(
+                              100,
+                              Math.max(
+                                safeUncached > 0 ? 4 : 0,
+                                Math.round((safeUncached / maxBotUncached) * 100),
+                              ),
                             );
                             const sharePct =
                               totalBotUncached > 0
-                                ? Math.round((Math.max(0, b.uncachedInput) / totalBotUncached) * 100)
+                                ? Math.min(100, Math.round((safeUncached / totalBotUncached) * 100))
                                 : 0;
                             const cachePct = formatRatioPercent(
                               b.cacheHitRatio,
-                              b.grossInput,
-                              b.cachedInput,
+                              safeGross,
+                              safeCached,
                             );
 
                             return (
@@ -1895,7 +2042,7 @@ export function ObservatoryView({
                                   <div style={{ display: "flex", flexDirection: "column", gap: 3 }}>
                                     <div style={{ display: "flex", alignItems: "baseline", justifyContent: "space-between", gap: 6 }}>
                                       <span className="mono" style={{ fontWeight: 600 }}>
-                                        {formatTokenCompact(b.uncachedInput)}
+                                        {formatTokenCompact(safeUncached)}
                                       </span>
                                       <span className="mono" style={{ fontSize: 10.5, color: "var(--text-muted)" }}>
                                         {sharePct}%
@@ -1907,7 +2054,7 @@ export function ObservatoryView({
                                   </div>
                                 </td>
                                 <td className="mono" style={{ padding: "7px 6px", textAlign: "right", color: "var(--text-secondary)" }}>
-                                  {formatTokenCompact(b.output)}
+                                  {formatTokenCompact(safeOutput)}
                                 </td>
                                 <td className="mono" style={{ padding: "7px 4px 7px 6px", textAlign: "right", color: "var(--text-secondary)" }}>
                                   {cachePct}%
@@ -1934,7 +2081,7 @@ export function ObservatoryView({
                     <h2 className="v2-obs-card-title">预算与费用守卫 (Cost Budgets)</h2>
                     {budgetStatus && (
                       <span className="ui-badge mono" style={{ fontSize: 11 }}>
-                        今日 ${budgetStatus.totalDailySpendUsd.toFixed(4)} · 本月 ${budgetStatus.totalMonthlySpendUsd.toFixed(4)}
+                        今日 ${safeNonNegFinite(budgetStatus.totalDailySpendUsd).toFixed(4)} · 本月 ${safeNonNegFinite(budgetStatus.totalMonthlySpendUsd).toFixed(4)}
                       </span>
                     )}
                   </div>
@@ -1945,6 +2092,7 @@ export function ObservatoryView({
                       onClick={() => void loadBudgets()}
                       disabled={loadingBudgets}
                       title="刷新费用预算状态"
+                      aria-label="刷新费用预算状态"
                     >
                       <RefreshCw size={12} className={loadingBudgets ? "animate-spin" : undefined} />
                     </button>
@@ -1960,12 +2108,39 @@ export function ObservatoryView({
                   </div>
                 </div>
 
+                {budgetsError && (
+                  <div
+                    role="alert"
+                    data-testid="observatory-budgets-error"
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 8,
+                      padding: "8px 10px",
+                      borderRadius: "var(--radius-sm)",
+                      background: "var(--status-danger-bg)",
+                      color: "var(--status-danger)",
+                      fontSize: 12,
+                    }}
+                  >
+                    <span>加载费用预算状态失败：{budgetsError}</span>
+                    <button
+                      type="button"
+                      className="ui-btn ui-btn-xs"
+                      onClick={() => void loadBudgets()}
+                    >
+                      重试
+                    </button>
+                  </div>
+                )}
+
                 {showNewBudgetForm && (
                   <div
                     data-testid="observatory-budget-create-form"
                     style={{
                       display: "grid",
-                      gridTemplateColumns: "repeat(auto-fit, minmax(120px, 1fr))",
+                      gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 130px), 1fr))",
                       gap: 8,
                       padding: 10,
                       borderRadius: "var(--radius-sm)",
@@ -1977,8 +2152,7 @@ export function ObservatoryView({
                     <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 11, color: "var(--text-muted)" }}>
                       <span>作用范围</span>
                       <select
-                        className="ui-input"
-                        style={{ height: 28, fontSize: 12 }}
+                        className="ui-select ui-select-sm"
                         value={newBudgetScope}
                         onChange={(e) => {
                           setNewBudgetScope(e.target.value as CostBudgetScopeType);
@@ -1995,8 +2169,7 @@ export function ObservatoryView({
                         <span>{newBudgetScope === "bot" ? "目标 Bot" : "Workstream ID"}</span>
                         {newBudgetScope === "bot" ? (
                           <select
-                            className="ui-input"
-                            style={{ height: 28, fontSize: 12 }}
+                            className="ui-select ui-select-sm"
                             value={newBudgetScopeId}
                             onChange={(e) => setNewBudgetScopeId(e.target.value)}
                           >
@@ -2019,8 +2192,7 @@ export function ObservatoryView({
                     <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 11, color: "var(--text-muted)" }}>
                       <span>周期 (UTC)</span>
                       <select
-                        className="ui-input"
-                        style={{ height: 28, fontSize: 12 }}
+                        className="ui-select ui-select-sm"
                         value={newBudgetWindow}
                         onChange={(e) => setNewBudgetWindow(e.target.value as CostBudgetWindow)}
                       >
@@ -2055,8 +2227,7 @@ export function ObservatoryView({
                     <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 11, color: "var(--text-muted)" }}>
                       <span>超限动作</span>
                       <select
-                        className="ui-input"
-                        style={{ height: 28, fontSize: 12 }}
+                        className="ui-select ui-select-sm"
                         value={newBudgetAction}
                         onChange={(e) => setNewBudgetAction(e.target.value as CostBudgetAction)}
                       >
@@ -2092,10 +2263,28 @@ export function ObservatoryView({
                     尚未配置 USD 费用预算守卫。点击「新增预算」为全局、单个 Bot 或需求设置日/月预算上限。
                   </div>
                 ) : (
-                  <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(260px, 1fr))", gap: 8 }}>
+                  <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(min(100%, 240px), 1fr))", gap: 8 }}>
                     {budgetStatus.budgets.map((b) => {
-                      const cap = b.hardLimitUsd ?? b.softWarnUsd ?? 0;
-                      const pct = Math.min(100, Math.max(0, b.utilizationPct ?? (cap > 0 ? (b.currentSpendUsd / cap) * 100 : 0)));
+                      const safeSpend = safeNonNegFinite(b.currentSpendUsd);
+                      const safeSoft =
+                        b.softWarnUsd !== null && Number.isFinite(b.softWarnUsd) && b.softWarnUsd > 0
+                          ? b.softWarnUsd
+                          : null;
+                      const safeHard =
+                        b.hardLimitUsd !== null && Number.isFinite(b.hardLimitUsd) && b.hardLimitUsd > 0
+                          ? b.hardLimitUsd
+                          : null;
+                      const cap = safeHard ?? safeSoft ?? 0;
+                      const safeUtilPct =
+                        b.utilizationPct !== null && Number.isFinite(b.utilizationPct)
+                          ? safeNonNegFinite(b.utilizationPct)
+                          : cap > 0
+                            ? safeNonNegFinite((safeSpend / cap) * 100)
+                            : null;
+                      const pct = Math.min(100, safeNonNegFinite(safeUtilPct ?? 0));
+                      const scopeDisplay =
+                        b.scopeType === "global" ? "全局" : `${b.scopeType}: ${b.scopeLabel ?? b.scopeId}`;
+                      const isBudgetBusy = busyBudgetIds.has(b.id);
                       const barColor = b.hardLimitReached
                         ? "var(--status-danger)"
                         : b.softWarnReached
@@ -2122,7 +2311,7 @@ export function ObservatoryView({
                             <div style={{ display: "inline-flex", alignItems: "center", gap: 5, minWidth: 0 }}>
                               {b.hardLimitReached && <ShieldAlert size={13} color="var(--status-danger)" />}
                               <span style={{ fontSize: 12.5, fontWeight: 600, color: "var(--text-primary)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                                {b.scopeType === "global" ? "全局" : `${b.scopeType}: ${b.scopeLabel ?? b.scopeId}`}
+                                {scopeDisplay}
                               </span>
                               <span className="ui-badge" style={{ fontSize: 10 }}>
                                 {b.window === "daily" ? "每日" : "每月"} · {actionLabel}
@@ -2132,18 +2321,20 @@ export function ObservatoryView({
                               <button
                                 type="button"
                                 className="ui-btn ui-btn-ghost ui-btn-xs"
-                                disabled={busyBudgetId === b.id}
+                                disabled={isBudgetBusy}
                                 onClick={() => void handleToggleBudget(b.id, !b.enabled)}
                                 title={b.enabled ? "暂停该预算规则" : "启用该预算规则"}
+                                aria-label={b.enabled ? "暂停该预算规则" : "启用该预算规则"}
                               >
                                 {b.enabled ? <Pause size={11} /> : <Play size={11} />}
                               </button>
                               <button
                                 type="button"
                                 className="ui-btn ui-btn-ghost ui-btn-xs"
-                                disabled={busyBudgetId === b.id}
-                                onClick={() => void handleDeleteBudget(b.id)}
+                                disabled={isBudgetBusy}
+                                onClick={() => void handleDeleteBudget(b.id, scopeDisplay)}
                                 title="删除预算规则"
+                                aria-label="删除预算规则"
                               >
                                 <Trash2 size={11} />
                               </button>
@@ -2152,13 +2343,13 @@ export function ObservatoryView({
 
                           <div style={{ display: "flex", alignItems: "baseline", justifyContent: "space-between", fontSize: 11.5 }}>
                             <span className="mono" style={{ fontWeight: 650, color: barColor }}>
-                              ${b.currentSpendUsd.toFixed(4)}
+                              ${safeSpend.toFixed(4)}
                             </span>
                             <span className="mono" style={{ color: "var(--text-muted)" }}>
-                              {b.softWarnUsd !== null ? `软 $${b.softWarnUsd}` : ""}
-                              {b.softWarnUsd !== null && b.hardLimitUsd !== null ? " / " : ""}
-                              {b.hardLimitUsd !== null ? `硬 $${b.hardLimitUsd}` : ""}
-                              {b.utilizationPct !== null ? ` (${b.utilizationPct.toFixed(0)}%)` : ""}
+                              {safeSoft !== null ? `软 $${safeSoft}` : ""}
+                              {safeSoft !== null && safeHard !== null ? " / " : ""}
+                              {safeHard !== null ? `硬 $${safeHard}` : ""}
+                              {safeUtilPct !== null ? ` (${safeUtilPct.toFixed(0)}%)` : ""}
                             </span>
                           </div>
 
@@ -2762,6 +2953,32 @@ export function ObservatoryView({
                     )}
 
                     {/* Recent Consolidation Runs Table */}
+                    {consolidationsError && (
+                      <div
+                        role="alert"
+                        data-testid="observatory-consolidations-error"
+                        style={{
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                          gap: 8,
+                          padding: "8px 10px",
+                          borderRadius: "var(--radius-sm)",
+                          background: "var(--status-danger-bg)",
+                          color: "var(--status-danger)",
+                          fontSize: 12,
+                        }}
+                      >
+                        <span>加载记忆整合记录失败：{consolidationsError}</span>
+                        <button
+                          type="button"
+                          className="ui-btn ui-btn-xs"
+                          onClick={() => void loadConsolidations()}
+                        >
+                          重试
+                        </button>
+                      </div>
+                    )}
                     {loadingConsolidations && consolidationRuns.length === 0 ? (
                       <div style={{ fontSize: 12.5, color: "var(--text-muted)", padding: "8px 2px" }}>
                         正在加载记忆整合记录...
@@ -2949,38 +3166,42 @@ export function ObservatoryView({
                   flexWrap: "wrap",
                 }}
               >
-                <div className="nous-segmented" role="tablist" aria-label="异常状态筛选">
-                  {(
-                    [
-                      { id: "open", label: `待处理 (${anomalySummary?.byStatus?.open ?? 0})` },
-                      {
-                        id: "acknowledged",
-                        label: `已确认 (${anomalySummary?.byStatus?.acknowledged ?? 0})`,
-                      },
-                      { id: "resolved", label: `已解决 (${anomalySummary?.byStatus?.resolved ?? 0})` },
-                      { id: "dismissed", label: `已忽略 (${anomalySummary?.byStatus?.dismissed ?? 0})` },
-                      { id: "all", label: `全部 (${anomalySummary?.total ?? 0})` },
-                    ] as const
-                  ).map((st) => (
-                    <button
-                      key={st.id}
-                      type="button"
-                      role="tab"
-                      aria-selected={anomalyStatusFilter === st.id}
-                      className="nous-segmented-item"
-                      data-active={anomalyStatusFilter === st.id}
-                      onClick={() => setAnomalyStatusFilter(st.id)}
-                    >
-                      {st.label}
-                    </button>
-                  ))}
+                <div className="nous-scroll-tabs-wrap" style={{ maxWidth: "100%" }}>
+                  <div className="nous-scroll-tabs">
+                    <div className="nous-segmented" role="tablist" aria-label="异常状态筛选">
+                      {(
+                        [
+                          { id: "open", label: `待处理 (${anomalySummary?.byStatus?.open ?? 0})` },
+                          {
+                            id: "acknowledged",
+                            label: `已确认 (${anomalySummary?.byStatus?.acknowledged ?? 0})`,
+                          },
+                          { id: "resolved", label: `已解决 (${anomalySummary?.byStatus?.resolved ?? 0})` },
+                          { id: "dismissed", label: `已忽略 (${anomalySummary?.byStatus?.dismissed ?? 0})` },
+                          { id: "all", label: `全部 (${anomalySummary?.total ?? 0})` },
+                        ] as const
+                      ).map((st) => (
+                        <button
+                          key={st.id}
+                          type="button"
+                          role="tab"
+                          aria-selected={anomalyStatusFilter === st.id}
+                          className="nous-segmented-item"
+                          data-active={anomalyStatusFilter === st.id}
+                          onClick={() => setAnomalyStatusFilter(st.id)}
+                        >
+                          {st.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
                 </div>
 
                 <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                   <select
                     aria-label="严重级别筛选"
-                    className="ui-input"
-                    style={{ height: 30, fontSize: 12, padding: "0 8px", width: "auto" }}
+                    className="ui-select ui-select-sm"
+                    style={{ height: 30, minHeight: 30, width: "auto" }}
                     value={anomalySeverityFilter}
                     onChange={(e) =>
                       setAnomalySeverityFilter(e.target.value as AgentAnomalySeverity | "all")
@@ -2994,8 +3215,8 @@ export function ObservatoryView({
 
                   <select
                     aria-label="异常类型筛选"
-                    className="ui-input"
-                    style={{ height: 30, fontSize: 12, padding: "0 8px", width: "auto" }}
+                    className="ui-select ui-select-sm"
+                    style={{ height: 30, minHeight: 30, width: "auto" }}
                     value={anomalyKindFilter}
                     onChange={(e) =>
                       setAnomalyKindFilter(e.target.value as AgentAnomalyKind | "all")

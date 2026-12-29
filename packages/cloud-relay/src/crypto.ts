@@ -62,6 +62,32 @@ const AES_KEY_BYTES = 32;
 const NONCE_PREFIX_BYTES = 4;
 const GCM_AUTH_TAG_BYTES = 16;
 const MAX_SAFE_SEQ = 0xffff_ffff; // 2^32 - 1 frames per ephemeral session before rekey
+const X25519_SPKI_DER_PREFIX = Buffer.from(X25519_SPKI_DER_PREFIX_HEX, "hex");
+const X25519_RAW_KEY_BYTES = 32;
+
+/**
+ * RFC 7748 Curve25519 low-order u-coordinates (with bit 255 cleared), covering all
+ * small-order points (orders 1, 2, 4, 8 on Curve25519 and its twist) plus non-canonical
+ * encodings p and p + 1. Clearing bit 255 before lookup rejects all MSB-set variants too.
+ */
+const LOW_ORDER_X25519_U_HEX = new Set<string>([
+  "0000000000000000000000000000000000000000000000000000000000000000", // 0
+  "0100000000000000000000000000000000000000000000000000000000000000", // 1
+  "e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800", // order-8 point A
+  "5f9c95bca3508c24b1d0b1559c83ef5b04445cc4581c8e86d8224eddd09f1157", // order-8 point B
+  "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f", // p - 1
+  "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f", // p (0 mod p)
+  "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f", // p + 1 (1 mod p)
+]);
+
+export function isLowOrderX25519PublicKey(rawKey: Buffer): boolean {
+  if (!Buffer.isBuffer(rawKey) || rawKey.byteLength !== X25519_RAW_KEY_BYTES) {
+    return true;
+  }
+  const normalized = Buffer.from(rawKey);
+  normalized[31] = normalized[31]! & 0x7f;
+  return LOW_ORDER_X25519_U_HEX.has(normalized.toString("hex"));
+}
 
 /**
  * Generates a fresh Ed25519 long-term identity keypair with canonical SHA-256 SPKI fingerprint.
@@ -164,6 +190,17 @@ export function verifyRelayRegistration(params: {
   publicKeyPem: string;
   signatureB64: string;
 }): { ok: true; fingerprint: string } | { ok: false; reason: string } {
+  if (
+    !params ||
+    (params.role !== "hub" && params.role !== "peer") ||
+    typeof params.roomId !== "string" ||
+    typeof params.clientId !== "string" ||
+    typeof params.nonceB64 !== "string" ||
+    typeof params.publicKeyPem !== "string" ||
+    typeof params.signatureB64 !== "string"
+  ) {
+    return { ok: false, reason: "INVALID_REGISTRATION_FIELDS" };
+  }
   let fingerprint: string;
   let pubKey: KeyObject;
   try {
@@ -193,7 +230,12 @@ export function verifyRelayRegistration(params: {
   if (sigBuf.byteLength !== 64) {
     return { ok: false, reason: "INVALID_SIGNATURE_LENGTH" };
   }
-  const valid = cryptoVerify(null, transcript, pubKey, sigBuf);
+  let valid = false;
+  try {
+    valid = cryptoVerify(null, transcript, pubKey, sigBuf);
+  } catch {
+    return { ok: false, reason: "INVALID_REGISTRATION_SIGNATURE" };
+  }
   if (!valid) {
     return { ok: false, reason: "INVALID_REGISTRATION_SIGNATURE" };
   }
@@ -235,6 +277,16 @@ export function verifyDevicePairing(params: {
   publicKeyPem: string;
   signatureB64: string;
 }): { ok: true; fingerprint: string } | { ok: false; reason: string } {
+  if (
+    !params ||
+    typeof params.ticket !== "string" ||
+    typeof params.label !== "string" ||
+    typeof params.platform !== "string" ||
+    typeof params.publicKeyPem !== "string" ||
+    typeof params.signatureB64 !== "string"
+  ) {
+    return { ok: false, reason: "INVALID_PAIRING_FIELDS" };
+  }
   let fingerprint: string;
   let pubKey: KeyObject;
   try {
@@ -249,11 +301,21 @@ export function verifyDevicePairing(params: {
     label: params.label,
     platform: params.platform,
   });
-  const sigBuf = Buffer.from(params.signatureB64, "base64");
+  let sigBuf: Buffer;
+  try {
+    sigBuf = Buffer.from(params.signatureB64, "base64");
+  } catch {
+    return { ok: false, reason: "INVALID_SIGNATURE_ENCODING" };
+  }
   if (sigBuf.byteLength !== 64) {
     return { ok: false, reason: "INVALID_SIGNATURE_LENGTH" };
   }
-  const valid = cryptoVerify(null, transcript, pubKey, sigBuf);
+  let valid = false;
+  try {
+    valid = cryptoVerify(null, transcript, pubKey, sigBuf);
+  } catch {
+    return { ok: false, reason: "INVALID_PAIRING_SIGNATURE" };
+  }
   if (!valid) {
     return { ok: false, reason: "INVALID_PAIRING_SIGNATURE" };
   }
@@ -371,7 +433,22 @@ export function verifySignedHandshakeHello(params: {
     return { ok: false, reason: "SENDER_FINGERPRINT_MISMATCH" };
   }
 
-  const nonceBuf = Buffer.from(hello.nonceB64, "base64");
+  if (typeof hello.nonceB64 !== "string") {
+    return { ok: false, reason: "INVALID_NONCE_TYPE" };
+  }
+  if (typeof hello.ephemeralPublicKeyB64 !== "string") {
+    return { ok: false, reason: "INVALID_EPHEMERAL_PUBLIC_KEY" };
+  }
+  if (typeof hello.signatureB64 !== "string") {
+    return { ok: false, reason: "INVALID_SIGNATURE_TYPE" };
+  }
+
+  let nonceBuf: Buffer;
+  try {
+    nonceBuf = Buffer.from(hello.nonceB64, "base64");
+  } catch {
+    return { ok: false, reason: "INVALID_NONCE_ENCODING" };
+  }
   if (nonceBuf.byteLength < 16 || nonceBuf.byteLength > 64) {
     return { ok: false, reason: "INVALID_NONCE_LENGTH" };
   }
@@ -388,6 +465,19 @@ export function verifySignedHandshakeHello(params: {
     if (remoteEphemeralPublicKey.asymmetricKeyType !== "x25519") {
       return { ok: false, reason: "EPHEMERAL_KEY_NOT_X25519" };
     }
+    const canonicalSpkiDer = Buffer.from(
+      remoteEphemeralPublicKey.export({ type: "spki", format: "der" }),
+    );
+    if (
+      canonicalSpkiDer.byteLength !== X25519_SPKI_DER_PREFIX.byteLength + X25519_RAW_KEY_BYTES ||
+      !canonicalSpkiDer.subarray(0, X25519_SPKI_DER_PREFIX.byteLength).equals(X25519_SPKI_DER_PREFIX)
+    ) {
+      return { ok: false, reason: "INVALID_EPHEMERAL_PUBLIC_KEY" };
+    }
+    const rawX25519Key = canonicalSpkiDer.subarray(X25519_SPKI_DER_PREFIX.byteLength);
+    if (isLowOrderX25519PublicKey(rawX25519Key)) {
+      return { ok: false, reason: "LOW_ORDER_EPHEMERAL_PUBLIC_KEY" };
+    }
   } catch {
     return { ok: false, reason: "INVALID_EPHEMERAL_PUBLIC_KEY" };
   }
@@ -400,8 +490,21 @@ export function verifySignedHandshakeHello(params: {
     ephemeralPublicKeyB64: hello.ephemeralPublicKeyB64,
     nonceB64: hello.nonceB64,
   });
-  const sigBuf = Buffer.from(hello.signatureB64, "base64");
-  const valid = cryptoVerify(null, transcript, remoteIdentityKey, sigBuf);
+  let sigBuf: Buffer;
+  try {
+    sigBuf = Buffer.from(hello.signatureB64, "base64");
+  } catch {
+    return { ok: false, reason: "INVALID_SIGNATURE_ENCODING" };
+  }
+  if (sigBuf.byteLength !== 64) {
+    return { ok: false, reason: "INVALID_SIGNATURE_LENGTH" };
+  }
+  let valid = false;
+  try {
+    valid = cryptoVerify(null, transcript, remoteIdentityKey, sigBuf);
+  } catch {
+    return { ok: false, reason: "INVALID_ED25519_SIGNATURE" };
+  }
   if (!valid) {
     return { ok: false, reason: "INVALID_ED25519_SIGNATURE" };
   }
@@ -434,10 +537,21 @@ export function deriveSessionKeys(params: {
   localEphemeralPrivateKey: KeyObject;
   remoteEphemeralPublicKey: KeyObject;
 }): DerivedSessionKeys {
-  const sharedSecret = diffieHellman({
-    privateKey: params.localEphemeralPrivateKey,
-    publicKey: params.remoteEphemeralPublicKey,
-  });
+  let sharedSecret: Buffer;
+  try {
+    sharedSecret = diffieHellman({
+      privateKey: params.localEphemeralPrivateKey,
+      publicKey: params.remoteEphemeralPublicKey,
+    });
+  } catch (err) {
+    throw new Error(
+      `E2EE_KEY_DERIVATION_FAILED: X25519 ECDH failed (${err instanceof Error ? err.message : String(err)})`,
+    );
+  }
+  if (sharedSecret.byteLength !== X25519_RAW_KEY_BYTES || sharedSecret.every((b) => b === 0)) {
+    sharedSecret.fill(0);
+    throw new Error("E2EE_KEY_DERIVATION_FAILED: low-order X25519 peer key produced all-zero shared secret");
+  }
 
   try {
     const salt = createHash("sha256")
@@ -620,6 +734,10 @@ export class E2eeSessionCipher {
       throw new Error(
         `E2EE_REPLAY_OR_OUT_OF_ORDER: seq=${frame.seq} <= lastReceivedSeq=${this.lastReceivedSeq}`,
       );
+    }
+
+    if (typeof frame.authTagB64 !== "string" || typeof frame.ciphertextB64 !== "string") {
+      throw new Error("E2EE_INVALID_FRAME_ENCODING");
     }
 
     const authTag = Buffer.from(frame.authTagB64, "base64");

@@ -15,6 +15,7 @@ export * from "./failover.js";
 export * from "./session-fork.js";
 export * from "./session-race.js";
 export * from "./session-broadcast.js";
+export * from "./session-queue.js";
 export * from "./sidechat.js";
 export * from "./anomaly.js";
 export * from "./terminal-attention.js";

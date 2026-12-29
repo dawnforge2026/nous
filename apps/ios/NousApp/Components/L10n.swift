@@ -115,7 +115,8 @@ enum L10n {
         case "low": return t("Low", "低")
         case "medium": return t("Medium", "中")
         case "high": return t("High", "高")
-        case "xhigh", "max": return t("Max", "极高")
+        case "xhigh": return t("Extra High", "超高")
+        case "max": return t("Max", "极高")
         default: return raw
         }
     }

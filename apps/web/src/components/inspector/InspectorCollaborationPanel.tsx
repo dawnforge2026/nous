@@ -737,8 +737,8 @@ export function InspectorCollaborationPanel({
               display: "inline-flex",
               alignItems: "center",
               gap: 4,
-              border: "1px dashed #d97706",
-              color: "#b45309",
+              border: "1px dashed var(--status-warn)",
+              color: "var(--status-warn)",
             }}
           >
             <Globe size={10} />
@@ -982,7 +982,7 @@ export function InspectorCollaborationPanel({
       >
         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
           <div style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0, flexWrap: "wrap" }}>
-            <Globe size={12} color="#b45309" />
+            <Globe size={12} color="var(--status-warn)" />
             <span style={{ fontSize: 12.5, fontWeight: 650, color: "var(--text-primary)" }}>
               {`${group.targetHubLabel} / ${group.targetBotName}`}
             </span>

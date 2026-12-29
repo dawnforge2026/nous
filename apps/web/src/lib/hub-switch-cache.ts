@@ -18,6 +18,7 @@ export type SwitchableRoute =
   | { kind: "bot"; botId: string; subTab?: string }
   | { kind: "project"; projectId: string }
   | { kind: "nodes" }
+  | { kind: "cua"; nodeId?: string }
   | { kind: "browser" }
   | { kind: "observatory" }
   | { kind: "settings" }

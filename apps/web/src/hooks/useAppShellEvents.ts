@@ -1,8 +1,9 @@
-import { useEffect, type Dispatch, type MutableRefObject, type SetStateAction } from "react";
+import { useEffect, useRef, type Dispatch, type MutableRefObject, type SetStateAction } from "react";
 import { hashToRoute, type MainRoute, type SidebarSection } from "../lib/app-routing.js";
 import {
   isValidPopoutHashRoute,
   subscribeDesktopNavigateRoute,
+  takePendingDesktopDeepLink,
 } from "../lib/tauri-bridge.js";
 import type { InspectorOpenContext } from "../components/ConversationStage.js";
 import type { InspectorTab } from "../components/RightInspector.js";
@@ -50,6 +51,7 @@ export function resolveDesktopNavigateRouteAction(
 
 const VALID_INSPECTOR_TABS: ReadonlySet<InspectorTab> = new Set([
   "sidechat",
+  "deliverables",
   "diff",
   "child",
   "files",
@@ -93,6 +95,7 @@ export function parseOpenInspectorTabDetail(detail: unknown): ParsedOpenInspecto
   if (typeof obj.worktreePath === "string" && obj.worktreePath) inlineCtx.worktreePath = obj.worktreePath;
   if (typeof obj.childSessionId === "string" && obj.childSessionId) inlineCtx.childSessionId = obj.childSessionId;
   if (typeof obj.focusBotId === "string" && obj.focusBotId) inlineCtx.focusBotId = obj.focusBotId;
+  if (typeof obj.sessionId === "string" && obj.sessionId) inlineCtx.sessionId = obj.sessionId;
   const mergedCtx: InspectorOpenContext = { ...inlineCtx, ...rawCtx };
   const hasCtx = Object.keys(mergedCtx).length > 0;
   return {
@@ -104,23 +107,42 @@ export function parseOpenInspectorTabDetail(detail: unknown): ParsedOpenInspecto
 
 /**
  * Decides whether `"nous:open-inspector-tab"` should open/focus the requested tab
- * or toggle the inspector closed (when already open on that exact tab with `toggle: true`).
+ * or toggle the inspector closed (when already open on that exact tab & session with `toggle: true`).
  */
 export function resolveOpenInspectorTabAction(params: {
   inspectorOpen: boolean;
   currentTab: InspectorTab;
+  currentInspectedSessionId?: string | null;
   parsed: ParsedOpenInspectorTabDetail;
 }): "open" | "close" {
-  const { inspectorOpen, currentTab, parsed } = params;
-  if (parsed.toggle && inspectorOpen && currentTab === parsed.tab && !parsed.ctx) {
+  const { inspectorOpen, currentTab, currentInspectedSessionId, parsed } = params;
+  if (!parsed.toggle || !inspectorOpen || currentTab !== parsed.tab) {
+    return "open";
+  }
+  const ctx = parsed.ctx;
+  if (!ctx) {
     return "close";
   }
-  return "open";
+  const hasNonSessionCtx = Object.entries(ctx).some(
+    ([key, val]) => key !== "sessionId" && val !== undefined,
+  );
+  if (hasNonSessionCtx) {
+    return "open";
+  }
+  if (
+    ctx.sessionId &&
+    currentInspectedSessionId &&
+    ctx.sessionId !== currentInspectedSessionId
+  ) {
+    return "open";
+  }
+  return "close";
 }
 
 export interface UseAppShellEventsParams {
   inspectorOpen: boolean;
   inspectorTab: InspectorTab;
+  inspectedSessionId?: string | null;
   openInspector: (tab: InspectorTab, ctx?: InspectorOpenContext) => void;
   closeInspectorPanel: () => void;
   routeRef: MutableRefObject<MainRoute>;
@@ -142,6 +164,7 @@ export interface UseAppShellEventsParams {
 export function useAppShellEvents({
   inspectorOpen,
   inspectorTab,
+  inspectedSessionId = null,
   openInspector,
   closeInspectorPanel,
   routeRef,
@@ -149,6 +172,29 @@ export function useAppShellEvents({
   activeSessionNodeId: _activeSessionNodeId,
   setNeedsYouDrawerOpen,
 }: UseAppShellEventsParams): void {
+  const coldStartDeepLinkCheckedRef = useRef(false);
+
+  // Consume any cold-start `nous://` deep link queued by Tauri before React mounted (once per mount)
+  useEffect(() => {
+    if (coldStartDeepLinkCheckedRef.current) return;
+    coldStartDeepLinkCheckedRef.current = true;
+    void takePendingDesktopDeepLink().then((hashRoute) => {
+      if (!hashRoute) return;
+      const action = resolveDesktopNavigateRouteAction(hashRoute);
+      if (!action) return;
+      if (action.type === "open_inbox") {
+        if (routeRef.current.kind === "inbox") {
+          setNeedsYouDrawerOpen(false);
+          return;
+        }
+        setNeedsYouDrawerOpen(true);
+        return;
+      }
+      setNeedsYouDrawerOpen(false);
+      void navigateGuardedRef?.current(action.route, { highlightTurnIndex: null });
+    });
+  }, [routeRef, navigateGuardedRef, setNeedsYouDrawerOpen]);
+
   useEffect(() => {
     if (typeof window === "undefined") return undefined;
 
@@ -159,6 +205,7 @@ export function useAppShellEvents({
       const action = resolveOpenInspectorTabAction({
         inspectorOpen,
         currentTab: inspectorTab,
+        currentInspectedSessionId: inspectedSessionId,
         parsed,
       });
       if (action === "close") {
@@ -202,6 +249,7 @@ export function useAppShellEvents({
   }, [
     inspectorOpen,
     inspectorTab,
+    inspectedSessionId,
     openInspector,
     closeInspectorPanel,
     routeRef,

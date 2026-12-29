@@ -50,6 +50,7 @@ import type { BotHubSubTab } from "../../views/BotHubView.js";
 import { NeedsYouView } from "../../views/NeedsYouView.js";
 import { ConversationStage, type InspectorOpenContext } from "../ConversationStage.js";
 import type { InspectorTab } from "../RightInspector.js";
+import { HubDrainRibbon } from "../HubDrainRibbon.js";
 import { UpdateBanner } from "../UpdateBanner.js";
 import { RaceBroadcastComposer, type RaceComposerMode } from "../race/RaceBroadcastComposer.js";
 import { RaceOverviewDiffView } from "../race/RaceOverviewDiffView.js";
@@ -67,6 +68,9 @@ const BotHubView = lazy(() =>
 );
 const BrowserTakeoverView = lazy(() =>
   import("../../views/BrowserTakeoverView.js").then((m) => ({ default: m.BrowserTakeoverView })),
+);
+const DesktopCuaView = lazy(() =>
+  import("../../views/DesktopCuaView.js").then((m) => ({ default: m.DesktopCuaView })),
 );
 const NodesView = lazy(() =>
   import("../../views/NodesView.js").then((m) => ({ default: m.NodesView })),
@@ -183,6 +187,7 @@ export interface CenterStageProps {
   onOpenCreateBot: () => void;
   onOpenCreateWorkstream: (promoteSession?: SessionSummary | null) => void;
   onOpenInspector: (tab: InspectorTab, ctx?: InspectorOpenContext) => void;
+  onToggleInspector?: (sessionId?: string, opts?: { defaultTab?: InspectorTab }) => void;
   onOpenInspectorFile: (filePath: string, sessionId?: string) => void;
   onOpenSessionWithTrace: (sessionId: string) => void;
   onConsumeLiveRollover: () => void;
@@ -284,6 +289,7 @@ export function CenterStage({
   onOpenCreateBot,
   onOpenCreateWorkstream,
   onOpenInspector,
+  onToggleInspector,
   onOpenInspectorFile,
   onOpenSessionWithTrace,
   onConsumeLiveRollover,
@@ -607,6 +613,7 @@ export function CenterStage({
     onRefreshInbox,
     onCreateSessionForBot,
     onOpenInspector,
+    onToggleInspector,
     onOpenInspectorFile,
     onConsumeLiveRollover,
   });
@@ -621,6 +628,7 @@ export function CenterStage({
     onRefreshInbox,
     onCreateSessionForBot,
     onOpenInspector,
+    onToggleInspector,
     onOpenInspectorFile,
     onConsumeLiveRollover,
   };
@@ -673,6 +681,15 @@ export function CenterStage({
       }),
     [],
   );
+  const handleStageToggleInspector = useCallback(() => {
+    latestStageHandlersRef.current.onToggleInspector?.(
+      primarySessionIdRef.current ?? undefined,
+      { defaultTab: "info" },
+    );
+  }, []);
+  const handleSplitToggleInspector = useCallback((sessionId?: string) => {
+    latestStageHandlersRef.current.onToggleInspector?.(sessionId, { defaultTab: "info" });
+  }, []);
   const handleStageOpenFile = useCallback(
     (filePath: string) =>
       latestStageHandlersRef.current.onOpenInspectorFile(
@@ -764,6 +781,9 @@ export function CenterStage({
         updaterEndpoint={desktopInfo?.updaterEndpoint}
         leftInset={0}
       />
+
+      {/* Global Hub Drain Mode Ribbon (amber top bar while Hub is draining for maintenance) */}
+      <HubDrainRibbon hubUrl={hubUrl} />
 
       {/* Slim WS Reconnect Banner when disconnected > 3000ms (PR-A-P0-8) */}
       {showWsReconnectBanner && (
@@ -1035,6 +1055,7 @@ export function CenterStage({
                           onOpenBrowserTakeover={handleStageOpenBrowserTakeover}
                           onRefresh={handleStageRefresh}
                           onOpenInspector={handleStageOpenInspector}
+                          onToggleInspector={onToggleInspector ? handleStageToggleInspector : undefined}
                           onCreateNewSessionForBot={handleStageCreateNewSessionForBot}
                           raceContext={primaryRaceContext}
                           compactRacePane={Boolean(primaryRaceContext)}
@@ -1088,6 +1109,7 @@ export function CenterStage({
                             onPromoteToWorkstream={handleStagePromoteToWorkstream}
                             onOpenBrowserTakeover={handleStageOpenBrowserTakeover}
                             onOpenInspector={handleSplitOpenInspector}
+                            onToggleInspector={onToggleInspector ? handleSplitToggleInspector : undefined}
                             onCreateNewSessionForBot={handleStageCreateNewSessionForBot}
                             onRefresh={handleStageRefresh}
                             onConsumeLiveRollover={handleStageConsumeLiveRollover}
@@ -1143,6 +1165,7 @@ export function CenterStage({
         {route.kind === "bot" && activeBot && (
           <Suspense fallback={<RouteViewSkeleton />}>
             <BotHubView
+              key={activeBot.id}
               hubUrl={hubUrl}
               bot={activeBot}
               nodes={nodes}
@@ -1265,10 +1288,30 @@ export function CenterStage({
               sessions={sessions}
               isMacOverlay={isMacOverlay}
               topBarLeftInset={centerTopBarLeftInset}
+              onOpenCuaForNode={(nodeId) => onNavigateAndCloseDrawer({ kind: "cua", nodeId })}
               onOpenProject={(pid) => onNavigateAndCloseDrawer({ kind: "project", projectId: pid })}
               onOpenSession={(sid) =>
                 void onNavigateGuarded({ kind: "session", sessionId: sid }, { highlightTurnIndex: null })
               }
+              onRefreshNodes={onRefreshNodes}
+            />
+          </Suspense>
+        )}
+
+        {route.kind === "cua" && (
+          <Suspense fallback={<RouteViewSkeleton />}>
+            <DesktopCuaView
+              hubUrl={hubUrl}
+              nodes={nodes}
+              initialNodeId={route.nodeId}
+              isMacOverlay={isMacOverlay}
+              topBarLeftInset={centerTopBarLeftInset}
+              onSelectNode={(nodeId) =>
+                setRoute((prev) =>
+                  prev.kind === "cua" && prev.nodeId === nodeId ? prev : { kind: "cua", nodeId },
+                )
+              }
+              onBackToNodes={() => onNavigateAndCloseDrawer({ kind: "nodes" })}
               onRefreshNodes={onRefreshNodes}
             />
           </Suspense>
@@ -1346,6 +1389,7 @@ export function CenterStage({
               localProfiles={localProfiles}
               savedHubs={savedHubs}
               nodes={nodes}
+              bots={bots}
               onRefreshNodes={onRefreshNodes}
               onChangeThemePreference={onChangeThemePreference}
               onUpdateHubUrl={onUpdateHubUrl}

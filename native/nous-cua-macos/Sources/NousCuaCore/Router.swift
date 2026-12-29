@@ -1,4 +1,5 @@
 import Foundation
+import CoreGraphics
 
 /// Driver abstraction implemented by `MacOSDriver` (live macOS APIs) and mock drivers in unit tests.
 public protocol DesktopCuaDriver: AnyObject {
@@ -10,7 +11,24 @@ public protocol DesktopCuaDriver: AnyObject {
     func action(params: ActionParams) throws -> ActionResult
     func lookupWindow(windowId: String) -> WindowInfo?
     func lookupCachedElement(windowId: String, ref: String, snapshotId: String?) -> CachedElementEntry?
+    func isFocusedElementSecure(windowId: String) -> Bool
+    func cachedPasswordRects(windowId: String) -> [Rect]
+    func lookupScreenshotSpace(screenshotId: String) -> ScreenshotCoordinateSpace?
     func shutdown()
+}
+
+public extension DesktopCuaDriver {
+    func isFocusedElementSecure(windowId: String) -> Bool {
+        false
+    }
+
+    func cachedPasswordRects(windowId: String) -> [Rect] {
+        []
+    }
+
+    func lookupScreenshotSpace(screenshotId: String) -> ScreenshotCoordinateSpace? {
+        nil
+    }
 }
 
 public struct RouteResult: Sendable {
@@ -312,23 +330,88 @@ public final class Router {
         if let wid = params.windowId {
             try assertWindowNotDenylisted(windowId: wid)
 
-            // Block typing or setting value into password / secure fields before reaching driver.
-            if (params.action == .typeText || params.action == .setValue),
-               let target = params.target,
-               let cached = driver.lookupCachedElement(
-                   windowId: wid,
-                   ref: target,
-                   snapshotId: params.snapshotId
-               ),
-               PasswordRedactor.isPasswordNode(cached.node) {
-                throw DesktopCuaFailure(
-                    code: .passwordFieldBlocked,
-                    message: "Typing into secure/password fields via desktop CUA is blocked.",
-                    retryable: false,
-                    windowId: wid,
-                    target: target
-                )
+            // Block typing or setting value into password / secure fields before reaching driver,
+            // covering ref-targeted, point-only, and targetless invocations.
+            if params.action == .typeText || params.action == .setValue {
+                if let target = params.target {
+                    if let cached = driver.lookupCachedElement(
+                        windowId: wid,
+                        ref: target,
+                        snapshotId: params.snapshotId
+                    ),
+                    PasswordRedactor.isPasswordNode(cached.node) {
+                        throw DesktopCuaFailure(
+                            code: .passwordFieldBlocked,
+                            message: "Typing into secure/password fields via desktop CUA is blocked.",
+                            retryable: false,
+                            windowId: wid,
+                            target: target
+                        )
+                    }
+                } else if let pt = params.point {
+                    if isPointInsideCachedPasswordRect(windowId: wid, point: pt) {
+                        throw DesktopCuaFailure(
+                            code: .passwordFieldBlocked,
+                            message: "Typing into secure/password fields via desktop CUA is blocked.",
+                            retryable: false,
+                            windowId: wid
+                        )
+                    }
+                    // In background_only mode, point clicks do not move focus so typing targets
+                    // the currently focused element directly.
+                    if (params.focusPolicy ?? .backgroundOnly) == .backgroundOnly,
+                       driver.isFocusedElementSecure(windowId: wid) {
+                        throw DesktopCuaFailure(
+                            code: .passwordFieldBlocked,
+                            message: "Typing into secure/password fields via desktop CUA is blocked.",
+                            retryable: false,
+                            windowId: wid
+                        )
+                    }
+                } else if driver.isFocusedElementSecure(windowId: wid) {
+                    // Targetless type_text / set_value targets the currently focused element.
+                    throw DesktopCuaFailure(
+                        code: .passwordFieldBlocked,
+                        message: "Typing into secure/password fields via desktop CUA is blocked.",
+                        retryable: false,
+                        windowId: wid
+                    )
+                }
             }
+        }
+    }
+
+    private func isPointInsideCachedPasswordRect(windowId: String, point: Point) -> Bool {
+        let passwordRects = driver.cachedPasswordRects(windowId: windowId)
+        guard !passwordRects.isEmpty else { return false }
+
+        let space: ScreenshotCoordinateSpace
+        if let shotId = point.screenshotId, let recorded = driver.lookupScreenshotSpace(screenshotId: shotId) {
+            space = recorded
+        } else if let win = driver.lookupWindow(windowId: windowId) {
+            let fallbackImgW = max(1, Int((win.bounds.width * win.dpiScale).rounded()))
+            let fallbackImgH = max(1, Int((win.bounds.height * win.dpiScale).rounded()))
+            space = ScreenshotCoordinateSpace(
+                screenshotId: point.screenshotId ?? "fallback",
+                windowId: windowId,
+                windowBoundsLogical: win.bounds,
+                imageSizePx: ImageSize(width: fallbackImgW, height: fallbackImgH),
+                dpiScale: win.dpiScale
+            )
+        } else {
+            return false
+        }
+
+        guard let globalPt = try? Geometry.mapPointToGlobalLogical(point: point, space: space) else {
+            return false
+        }
+        let relX = Double(globalPt.x) - space.windowBoundsLogical.x
+        let relY = Double(globalPt.y) - space.windowBoundsLogical.y
+        return passwordRects.contains { rect in
+            relX >= rect.x
+                && relX <= rect.x + rect.width
+                && relY >= rect.y
+                && relY <= rect.y + rect.height
         }
     }
 

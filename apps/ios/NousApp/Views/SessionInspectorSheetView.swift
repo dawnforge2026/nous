@@ -501,7 +501,9 @@ struct SessionInspectorSheetView: View {
                             .font(.caption2)
                             .foregroundStyle(NousTheme.inkSecondary)
                     }
-                    Picker(
+                    let useSegmented = option.options.count <= 3
+                        && option.options.allSatisfy { $0.name.count <= 10 }
+                    let pickerView = Picker(
                         option.name,
                         selection: Binding(
                             get: { option.currentValue },
@@ -524,9 +526,16 @@ struct SessionInspectorSheetView: View {
                             Text(choice.name).tag(choice.value)
                         }
                     }
-                    .pickerStyle(.segmented)
                     .disabled(switchingConfigId == option.id)
                     .accessibilityIdentifier("inspector-config-option-\(option.id)")
+
+                    if useSegmented {
+                        pickerView
+                            .pickerStyle(.segmented)
+                    } else {
+                        pickerView
+                            .pickerStyle(.menu)
+                    }
                 }
                 .padding(.vertical, 3)
                 .listRowBackground(NousTheme.cardBackground)
