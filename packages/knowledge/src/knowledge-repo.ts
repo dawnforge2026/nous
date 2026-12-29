@@ -22,6 +22,8 @@ import {
   type BrowserFlowRecord,
   type DesktopCuaFlowInput,
   type DesktopCuaFlowRecord,
+  type MobileCuaFlowInput,
+  type MobileCuaFlowRecord,
   type EffortLevel,
   type InvariantEntry,
   type InvariantGuardRule,
@@ -111,6 +113,11 @@ import {
   parseDesktopFlowJson,
   serializeDesktopFlowJson,
 } from "./desktop-flows.js";
+import {
+  assertValidMobileFlowSlug,
+  parseMobileFlowJson,
+  serializeMobileFlowJson,
+} from "./mobile-flows.js";
 import {
   MemoryStore,
   toProjectSlug,
@@ -3587,6 +3594,184 @@ export class KnowledgeRegistry {
             "commit",
             "-m",
             `knowledge(desktop-flow): delete ${relPath}`,
+            "--",
+            relPath,
+          ]);
+        }
+        const commitOid = (await this.runKnowledgeGit(["rev-parse", "HEAD"])).stdout.trim();
+        return { slug: safeSlug, path: relPath, commitOid, deleted: true };
+      }
+
+      return { slug: safeSlug, path: relPath, commitOid: "0000000", deleted: true };
+    });
+  }
+
+  // ---------- Git-Versioned Compiled Mobile CUA Flows (`mobile-flows/<slug>.json`) ----------
+
+  /**
+   * Lists compiled Mobile CUA flows stored under `mobile-flows/<slug>.json` inside the
+   * private Knowledge Git repository, sorted deterministically by slug.
+   */
+  public listMobileFlows(): MobileCuaFlowRecord[] {
+    const flowsDir = join(this.rootDir, "mobile-flows");
+    const dirStat = safeLstat(flowsDir);
+    if (!dirStat || !dirStat.isDirectory()) {
+      return [];
+    }
+
+    const flows: MobileCuaFlowRecord[] = [];
+    for (const entry of readdirSync(flowsDir, { withFileTypes: true })) {
+      if (!entry.isFile() || !entry.name.endsWith(".json")) continue;
+      const slugFromFile = entry.name.slice(0, -5);
+      const relPath = `mobile-flows/${entry.name}`;
+      const absPath = join(flowsDir, entry.name);
+      try {
+        assertValidMobileFlowSlug(slugFromFile);
+        this.assertRealPathContained(absPath, relPath);
+        const raw = readFileSync(absPath, "utf-8");
+        const parsed = parseMobileFlowJson(raw, {
+          fallbackSlug: slugFromFile,
+          path: relPath,
+        });
+        flows.push(parsed);
+      } catch {
+        // Skip malformed or uncontained files without breaking list
+      }
+    }
+
+    return flows.sort((a, b) => a.slug.localeCompare(b.slug));
+  }
+
+  /**
+   * Reads a single compiled Mobile CUA flow from `mobile-flows/<slug>.json`, or returns `null`
+   * when absent. Validates slug strictly against `MOBILE_CUA_FLOW_SLUG_REGEX`.
+   */
+  public getMobileFlow(slug: string): MobileCuaFlowRecord | null {
+    const safeSlug = assertValidMobileFlowSlug(slug);
+    const relPath = `mobile-flows/${safeSlug}.json`;
+    const absPath = join(this.rootDir, "mobile-flows", `${safeSlug}.json`);
+    const fileStat = safeLstat(absPath);
+    if (!fileStat || !fileStat.isFile()) {
+      return null;
+    }
+    this.assertRealPathContained(absPath, relPath);
+    return parseMobileFlowJson(readFileSync(absPath, "utf-8"), {
+      fallbackSlug: safeSlug,
+      path: relPath,
+    });
+  }
+
+  /**
+   * Validates schema (including zero `@mN` refs) + `assertNoSecrets(...)`, checks optional
+   * optimistic concurrency `expectedVersion`, persists `mobile-flows/<slug>.json`, and commits
+   * cleanly under `withGitRepoLock`.
+   */
+  public async saveMobileFlow(
+    flow: MobileCuaFlowInput,
+    opts?: { expectedVersion?: number; commitMessage?: string },
+  ): Promise<{
+    flow: MobileCuaFlowRecord;
+    path: string;
+    commitOid: string;
+    changed: boolean;
+  }> {
+    return withGitRepoLock(this.rootDir, async () => {
+      const safeSlug = assertValidMobileFlowSlug(flow.slug);
+      const relPath = `mobile-flows/${safeSlug}.json`;
+      const absPath = join(this.rootDir, "mobile-flows", `${safeSlug}.json`);
+
+      this.assertRealPathContained(absPath, relPath);
+      if (opts?.commitMessage) {
+        assertNoSecrets(opts.commitMessage);
+      }
+
+      if (opts?.expectedVersion !== undefined) {
+        const existingStat = safeLstat(absPath);
+        if (!existingStat || !existingStat.isFile()) {
+          throw new KnowledgeGuardError(
+            "MOBILE_FLOW_VERSION_CONFLICT",
+            `Mobile flow "${safeSlug}" does not exist (expected version ${opts.expectedVersion}).`,
+          );
+        }
+        const existing = parseMobileFlowJson(readFileSync(absPath, "utf-8"), {
+          fallbackSlug: safeSlug,
+          path: relPath,
+        });
+        if (existing.version !== opts.expectedVersion) {
+          throw new KnowledgeGuardError(
+            "MOBILE_FLOW_VERSION_CONFLICT",
+            `Mobile flow "${safeSlug}" version conflict: expected v${opts.expectedVersion}, found v${existing.version}.`,
+          );
+        }
+      }
+
+      const serialized = serializeMobileFlowJson({
+        ...flow,
+        slug: safeSlug,
+      });
+      assertNoSecrets(serialized);
+
+      mkdirSync(dirname(absPath), { recursive: true });
+      this.assertRealPathContained(absPath, relPath);
+      writeFileSync(absPath, serialized, "utf-8");
+
+      if (!this.hasManagedGitDir()) {
+        await this.initUnlocked();
+      }
+
+      await this.runKnowledgeGit(["add", "--", relPath]);
+      const status = (
+        await this.runKnowledgeGit(["status", "--porcelain", "--", relPath])
+      ).stdout.trim();
+      const changed = status.length > 0;
+      if (changed) {
+        const msg = opts?.commitMessage?.trim() || `knowledge(mobile-flow): save ${relPath}`;
+        await this.runKnowledgeGit(["commit", "-m", msg, "--", relPath]);
+      }
+
+      const commitOid = (await this.runKnowledgeGit(["rev-parse", "HEAD"])).stdout.trim();
+      const saved = parseMobileFlowJson(serialized, {
+        fallbackSlug: safeSlug,
+        path: relPath,
+      });
+
+      return { flow: saved, path: relPath, commitOid, changed };
+    });
+  }
+
+  /**
+   * Deletes a compiled Mobile CUA flow under `mobile-flows/<slug>.json` and commits the removal
+   * under `withGitRepoLock`.
+   */
+  public async deleteMobileFlow(
+    slug: string,
+  ): Promise<{ slug: string; path: string; commitOid: string; deleted: true }> {
+    return withGitRepoLock(this.rootDir, async () => {
+      const safeSlug = assertValidMobileFlowSlug(slug);
+      const relPath = `mobile-flows/${safeSlug}.json`;
+      const absPath = join(this.rootDir, "mobile-flows", `${safeSlug}.json`);
+
+      this.assertRealPathContained(absPath, relPath);
+      const fileStat = safeLstat(absPath);
+      if (!fileStat || !fileStat.isFile()) {
+        throw new KnowledgeGuardError(
+          "MOBILE_FLOW_NOT_FOUND",
+          `Mobile flow "${safeSlug}" not found.`,
+        );
+      }
+
+      rmSync(absPath, { force: true });
+
+      if (this.hasManagedGitDir()) {
+        await this.runKnowledgeGit(["add", "-A", "--", relPath]);
+        const status = (
+          await this.runKnowledgeGit(["status", "--porcelain", "--", relPath])
+        ).stdout.trim();
+        if (status) {
+          await this.runKnowledgeGit([
+            "commit",
+            "-m",
+            `knowledge(mobile-flow): delete ${relPath}`,
             "--",
             relPath,
           ]);

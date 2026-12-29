@@ -1,13 +1,15 @@
 #!/usr/bin/env node
 /**
- * Offline deterministic benchmark for Mobile CUA PR-1:
+ * Offline deterministic 5-scenario benchmark for Mobile CUA (PR-1 + PR-2):
  *   1. Legacy atomic MCP calls (uncached preflight: 10 steps = 10 LLM turns, 20 Hub<->Node RPCs)
  *   2. Atomic MCP calls with Hub allow_l1 preflight cache (10 steps = 10 LLM turns, 11 Hub<->Node RPCs)
- *   3. PR-1 Code-Mode `nous_mobile_script` over zero-spawn loopback ADB wire protocol
- *      (10 steps = 1 LLM turn, 1 Hub<->Node RPC with warm preflight, 0 CLI spawns,
- *       returning `delta_snapshot` + `stateSummary`)
- *   4. Loopback iOS WDA HTTP hot driver (`ios_wda_http`) Code-Mode `nous_mobile_script`
- *      (10 steps = 1 LLM turn, 1 Hub<->Node RPC, 0 CLI spawns, session reused)
+ *   3. PR-1 Code-Mode `nous_mobile_script` over zero-spawn loopback ADB wire & loopback iOS WDA HTTP
+ *      (10 steps = 1 LLM turn, 1 Hub<->Node RPC with warm preflight, 0 CLI spawns)
+ *   4. PR-2 0-LLM Compiled Mobile Flow `nous_mobile_flow` over both `adb_wire` and `ios_wda_http`
+ *      (10 steps = 0 LLM turns, 0 Worker spawns, 1 Hub<->Node RPC, deterministic assertions verified)
+ *   5. PR-2 UI-Drift Single-Point Self-Healing (`mobile_flow_drift_heal_replay`):
+ *      Simulated UI drift -> `needs_heal` with redacted recovery snapshot ->
+ *      single-point `heal(v1 -> v2, replayRemaining: true)` -> `completed` PASS!
  *
  * Uses a real loopback HubServer + NodeAgent + real loopback TCP mock ADB server + real loopback WDA HTTP server.
  * Cleans up all servers and temporary directories cleanly on exit.
@@ -30,19 +32,20 @@ function encodeAdbLenPrefixed(str) {
 function startMockAdbServer() {
   let queryVal = "";
   let statusVal = "Idle";
+  let submitResId = "com.example.mobilebench:id/btn_submit";
+  let submitText = "Submit";
   let shellOps = 0;
 
   const buildXml = () => `<?xml version='1.0' encoding='UTF-8' standalone='yes' ?>
 <hierarchy rotation="0">
   <node index="0" text="Search" resource-id="com.example.mobilebench:id/btn_search" class="android.widget.Button" clickable="true" enabled="true" bounds="[20,100][300,200]" />
   <node index="1" text="${queryVal}" resource-id="com.example.mobilebench:id/input_query" class="android.widget.EditText" clickable="true" enabled="true" bounds="[20,220][900,320]" />
-  <node index="2" text="Submit" resource-id="com.example.mobilebench:id/btn_submit" class="android.widget.Button" clickable="true" enabled="true" bounds="[20,340][300,440]" />
+  <node index="2" text="${submitText}" resource-id="${submitResId}" class="android.widget.Button" clickable="true" enabled="true" bounds="[20,340][300,440]" />
   <node index="3" text="${statusVal}" resource-id="com.example.mobilebench:id/txt_status" class="android.widget.TextView" clickable="false" enabled="true" bounds="[20,460][900,540]" />
 </hierarchy>`;
 
   const server = createTcpServer((socket) => {
     let buf = Buffer.alloc(0);
-    let selectedSerial = null;
 
     socket.on("data", (chunk) => {
       buf = Buffer.concat([buf, chunk]);
@@ -59,13 +62,13 @@ function startMockAdbServer() {
           return;
         }
         if (cmd === "host:devices-l") {
-          const listing = "emulator-5554 device product:sdk_gphone model:Pixel_8_Bench device:emu64 transport_id:1\n";
+          const listing =
+            "emulator-5554 device product:sdk_gphone model:Pixel_8_Bench device:emu64 transport_id:1\n";
           socket.write(Buffer.concat([Buffer.from("OKAY"), encodeAdbLenPrefixed(listing)]));
           socket.end();
           return;
         }
         if (cmd.startsWith("host:transport:")) {
-          selectedSerial = cmd.slice("host:transport:".length);
           socket.write(Buffer.from("OKAY"));
           continue;
         }
@@ -79,7 +82,10 @@ function startMockAdbServer() {
             socket.end(Buffer.from("Physical size: 1080x2400\n", "utf8"));
           } else if (shellCmd.includes("dumpsys")) {
             socket.end(
-              Buffer.from("mCurrentFocus=Window{abc u0 com.example.mobilebench/com.example.MainActivity}\n", "utf8"),
+              Buffer.from(
+                "mCurrentFocus=Window{abc u0 com.example.mobilebench/com.example.MainActivity}\n",
+                "utf8",
+              ),
             );
           } else if (shellCmd.startsWith("input text ")) {
             queryVal = shellCmd.slice("input text ".length).replace(/'/g, "").replace(/%s/g, " ");
@@ -93,7 +99,6 @@ function startMockAdbServer() {
           return;
         }
         if (cmd.startsWith("exec:screencap")) {
-          // 1x1 PNG binary
           const png1x1 = Buffer.from(
             "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
             "base64",
@@ -116,8 +121,13 @@ function startMockAdbServer() {
         server,
         port: addr.port,
         getShellOps: () => shellOps,
-        resetOps: () => {
-          shellOps = 0;
+        resetState: () => {
+          queryVal = "";
+          statusVal = "Idle";
+        },
+        setSubmitDrift: (newResId, newText) => {
+          submitResId = newResId;
+          submitText = newText;
         },
         close: () => new Promise((r) => server.close(() => r())),
       });
@@ -152,13 +162,18 @@ function startMockWdaServer() {
         res.end(JSON.stringify(obj));
       };
       if (url === "/status") {
-        return sendJson({ value: { ready: true, os: { version: "18.2" }, device: "iPhone 16 Bench" }, sessionId: "wda-bench-1" });
+        return sendJson({
+          value: { ready: true, os: { version: "18.2" }, device: "iPhone 16 Bench" },
+          sessionId: "wda-bench-1",
+        });
       }
       if (url === "/session" && req.method === "POST") {
         return sendJson({ sessionId: "wda-bench-1", value: { sessionId: "wda-bench-1" } });
       }
       if (url === "/wda/activeAppInfo") {
-        return sendJson({ value: { bundleId: "com.example.iosbench", name: "BenchIOS", pid: 9001 } });
+        return sendJson({
+          value: { bundleId: "com.example.iosbench", name: "BenchIOS", pid: 9001 },
+        });
       }
       if (url.endsWith("/window/size")) {
         return sendJson({ value: { width: 390, height: 844 } });
@@ -193,6 +208,10 @@ function startMockWdaServer() {
         server,
         url: `http://127.0.0.1:${addr.port}`,
         getWdaOps: () => wdaOps,
+        resetState: () => {
+          queryVal = "";
+          statusVal = "Idle";
+        },
         close: () => new Promise((r) => server.close(() => r())),
       });
     });
@@ -227,12 +246,21 @@ async function callMcpTool(hub, baseUrl, sessionId, toolName, args) {
 async function runAtomic10StepWorkflow(hub, baseUrl, sessionId, opts) {
   const steps = [
     ["nous_mobile_act", { deviceId: "emulator-5554", action: "tap", target: "@m1" }],
-    ["nous_mobile_act", { deviceId: "emulator-5554", action: "type_text", target: "@m2", text: "mobile-query" }],
+    [
+      "nous_mobile_act",
+      { deviceId: "emulator-5554", action: "type_text", target: "@m2", text: "mobile-query" },
+    ],
     ["nous_mobile_act", { deviceId: "emulator-5554", action: "press_key", key: "tab" }],
     ["nous_mobile_act", { deviceId: "emulator-5554", action: "tap", target: "@m3" }],
-    ["nous_mobile_act", { deviceId: "emulator-5554", action: "swipe", direction: "up", durationMs: 200 }],
+    [
+      "nous_mobile_act",
+      { deviceId: "emulator-5554", action: "swipe", direction: "up", durationMs: 200 },
+    ],
     ["nous_mobile_act", { deviceId: "emulator-5554", action: "tap", target: "@m1" }],
-    ["nous_mobile_act", { deviceId: "emulator-5554", action: "type_text", target: "@m2", text: "mobile-query-2" }],
+    [
+      "nous_mobile_act",
+      { deviceId: "emulator-5554", action: "type_text", target: "@m2", text: "mobile-query-2" },
+    ],
     ["nous_mobile_act", { deviceId: "emulator-5554", action: "press_key", key: "enter" }],
     ["nous_mobile_act", { deviceId: "emulator-5554", action: "double_tap", target: "@m3" }],
     ["nous_mobile_act", { deviceId: "emulator-5554", action: "back" }],
@@ -258,6 +286,158 @@ await dev.doubleTap({ target: "@m3" });
 await dev.back();
 return { completed: 10 };
 `.trim();
+
+function build10StepAndroidCompiledFlow(slug) {
+  return {
+    slug,
+    version: 1,
+    title: "10-Step Android Compiled Mobile Flow",
+    platform: "android",
+    appId: "com.example.mobilebench",
+    inputs: [{ key: "query", type: "string", required: true }],
+    steps: [
+      {
+        id: "s1_tap_search",
+        op: "tap",
+        locators: [
+          { strategy: "resource_id", resourceId: "com.example.mobilebench:id/btn_search" },
+          { strategy: "role_text", role: "button", text: "Search" },
+        ],
+      },
+      {
+        id: "s2_type_query",
+        op: "type_text",
+        locators: [
+          { strategy: "resource_id", resourceId: "com.example.mobilebench:id/input_query" },
+        ],
+        value: "{{inputs.query}}",
+      },
+      { id: "s3_press_tab", op: "press_key", key: "tab" },
+      {
+        id: "s4_tap_submit",
+        op: "tap",
+        locators: [
+          { strategy: "resource_id", resourceId: "com.example.mobilebench:id/btn_submit" },
+          { strategy: "role_text", role: "button", text: "Submit" },
+        ],
+        timeoutMs: 180,
+      },
+      { id: "s5_swipe_up", op: "swipe", direction: "up", durationMs: 200 },
+      {
+        id: "s6_tap_search_2",
+        op: "tap",
+        locators: [
+          { strategy: "resource_id", resourceId: "com.example.mobilebench:id/btn_search" },
+        ],
+      },
+      {
+        id: "s7_type_query_2",
+        op: "type_text",
+        locators: [
+          { strategy: "resource_id", resourceId: "com.example.mobilebench:id/input_query" },
+        ],
+        value: "{{inputs.query}}",
+      },
+      { id: "s8_press_enter", op: "press_key", key: "enter" },
+      {
+        id: "s9_double_tap_submit",
+        op: "double_tap",
+        locators: [
+          { strategy: "resource_id", resourceId: "com.example.mobilebench:id/btn_submit" },
+        ],
+        timeoutMs: 180,
+      },
+      {
+        id: "s10_read_status",
+        op: "read_value",
+        locators: [
+          { strategy: "resource_id", resourceId: "com.example.mobilebench:id/txt_status" },
+        ],
+        saveAs: "status",
+      },
+    ],
+    assertions: [
+      { kind: "foreground_app_equals", expected: "com.example.mobilebench" },
+      {
+        kind: "element_text_contains",
+        locators: [
+          { strategy: "resource_id", resourceId: "com.example.mobilebench:id/txt_status" },
+        ],
+        expected: "Done:",
+      },
+      { kind: "output_non_empty", outputKey: "status" },
+    ],
+  };
+}
+
+function build10StepIosCompiledFlow(slug) {
+  return {
+    slug,
+    version: 1,
+    title: "10-Step iOS WDA Compiled Mobile Flow",
+    platform: "ios",
+    appId: "com.example.iosbench",
+    inputs: [{ key: "query", type: "string", required: true }],
+    steps: [
+      {
+        id: "s1_tap_search",
+        op: "tap",
+        locators: [
+          { strategy: "accessibility_id", accessibilityId: "btn_search" },
+          { strategy: "role_text", role: "button", text: "Search" },
+        ],
+      },
+      {
+        id: "s2_type_query",
+        op: "type_text",
+        locators: [{ strategy: "accessibility_id", accessibilityId: "input_query" }],
+        value: "{{inputs.query}}",
+      },
+      { id: "s3_press_tab", op: "press_key", key: "tab" },
+      {
+        id: "s4_tap_submit",
+        op: "tap",
+        locators: [
+          { strategy: "accessibility_id", accessibilityId: "btn_submit" },
+          { strategy: "role_text", role: "button", text: "Submit" },
+        ],
+      },
+      { id: "s5_swipe_up", op: "swipe", direction: "up", durationMs: 200 },
+      {
+        id: "s6_tap_search_2",
+        op: "tap",
+        locators: [{ strategy: "accessibility_id", accessibilityId: "btn_search" }],
+      },
+      {
+        id: "s7_type_query_2",
+        op: "type_text",
+        locators: [{ strategy: "accessibility_id", accessibilityId: "input_query" }],
+        value: "{{inputs.query}}",
+      },
+      { id: "s8_press_enter", op: "press_key", key: "enter" },
+      {
+        id: "s9_double_tap_submit",
+        op: "double_tap",
+        locators: [{ strategy: "accessibility_id", accessibilityId: "btn_submit" }],
+      },
+      {
+        id: "s10_read_status",
+        op: "read_value",
+        locators: [{ strategy: "accessibility_id", accessibilityId: "txt_status" }],
+        saveAs: "status",
+      },
+    ],
+    assertions: [
+      { kind: "foreground_app_equals", expected: "com.example.iosbench" },
+      {
+        kind: "element_text_contains",
+        locators: [{ strategy: "accessibility_id", accessibilityId: "txt_status" }],
+        expected: "Done:",
+      },
+      { kind: "output_non_empty", outputKey: "status" },
+    ],
+  };
+}
 
 async function main() {
   const workRoot = realpathSync(mkdtempSync(join(tmpdir(), "nous-bench-mobile-cua-")));
@@ -332,7 +512,7 @@ async function main() {
 
     const ITERATIONS = 3;
 
-    // 1. Legacy atomic MCP calls (uncached preflight: 10 LLM turns, 20 Hub<->Node RPCs)
+    // Scenario 1: Legacy atomic MCP calls (uncached preflight: 10 LLM turns, 20 Hub<->Node RPCs)
     let legacyTotalMs = 0;
     let legacyRpcPerRun = 0;
     for (let i = 0; i < ITERATIONS; i++) {
@@ -343,7 +523,7 @@ async function main() {
       legacyRpcPerRun = rpcCounter;
     }
 
-    // 2. Atomic MCP calls with Hub allow_l1 preflight cache (10 LLM turns, 11 Hub<->Node RPCs)
+    // Scenario 2: Atomic MCP calls with Hub allow_l1 preflight cache (10 LLM turns, 11 Hub<->Node RPCs)
     let cachedTotalMs = 0;
     let cachedRpcPerRun = 0;
     for (let i = 0; i < ITERATIONS; i++) {
@@ -355,7 +535,7 @@ async function main() {
       cachedRpcPerRun = rpcCounter;
     }
 
-    // 3. PR-1 Code-Mode nous_mobile_script over zero-spawn ADB wire (1 LLM turn, 1 RPC warm, 0 CLI spawns)
+    // Scenario 3a: PR-1 Code-Mode nous_mobile_script over zero-spawn ADB wire (1 LLM turn, 1 RPC warm)
     hub.mobileCuaPreflightCache.clear();
     rpcCounter = 0;
     await callMcpTool(hub, baseUrl, session.id, "nous_mobile_script", {
@@ -381,7 +561,7 @@ async function main() {
       codeModeDriverCalls = res.stateSummary?.driverCalls ?? 0;
     }
 
-    // 4. PR-1 Code-Mode nous_mobile_script over loopback iOS WDA HTTP hot driver
+    // Scenario 3b: PR-1 Code-Mode nous_mobile_script over loopback iOS WDA HTTP hot driver
     hub.mobileCuaPreflightCache.clear();
     await callMcpTool(hub, baseUrl, session.id, "nous_mobile_script", {
       deviceId: "ios-sim-bench-1",
@@ -404,19 +584,198 @@ async function main() {
       wdaDriverCalls = res.stateSummary?.driverCalls ?? 0;
     }
 
+    // Scenario 4a: PR-2 0-LLM Compiled Mobile Flow (`compiled_0llm_mobile_flow`) on `adb_wire`
+    await callMcpTool(hub, baseUrl, session.id, "nous_mobile_flow", {
+      action: "save",
+      slug: "bench-android-flow",
+      flow: build10StepAndroidCompiledFlow("bench-android-flow"),
+    });
+    // Warm preflight once for steady-state 1-RPC measurement
+    await callMcpTool(hub, baseUrl, session.id, "nous_mobile_flow", {
+      action: "run",
+      slug: "bench-android-flow",
+      deviceId: "emulator-5554",
+      inputs: { query: "warmup" },
+      finalObserve: "delta_snapshot",
+    });
+
+    let flowAdbTotalMs = 0;
+    let flowAdbRpcPerRun = 0;
+    let flowAdbAssertions = 0;
+    for (let i = 0; i < ITERATIONS; i++) {
+      mockAdb.resetState();
+      rpcCounter = 0;
+      const t0 = performance.now();
+      const res = await callMcpTool(hub, baseUrl, session.id, "nous_mobile_flow", {
+        action: "run",
+        slug: "bench-android-flow",
+        deviceId: "emulator-5554",
+        inputs: { query: `flow-q-${i}` },
+        finalObserve: "delta_snapshot",
+      });
+      if (res.status !== "completed" || res.assertionsPassed !== 3) {
+        throw new Error(`Android compiled flow failed: ${JSON.stringify(res)}`);
+      }
+      flowAdbTotalMs += performance.now() - t0;
+      flowAdbRpcPerRun = rpcCounter;
+      flowAdbAssertions = res.assertionsPassed;
+    }
+
+    // Scenario 4b: PR-2 0-LLM Compiled Mobile Flow (`compiled_0llm_mobile_flow`) on `ios_wda_http`
+    await callMcpTool(hub, baseUrl, session.id, "nous_mobile_flow", {
+      action: "save",
+      slug: "bench-ios-flow",
+      flow: build10StepIosCompiledFlow("bench-ios-flow"),
+    });
+    await callMcpTool(hub, baseUrl, session.id, "nous_mobile_flow", {
+      action: "run",
+      slug: "bench-ios-flow",
+      deviceId: "ios-sim-bench-1",
+      inputs: { query: "warmup" },
+      finalObserve: "delta_snapshot",
+    });
+
+    let flowIosTotalMs = 0;
+    let flowIosRpcPerRun = 0;
+    let flowIosAssertions = 0;
+    for (let i = 0; i < ITERATIONS; i++) {
+      mockWda.resetState();
+      rpcCounter = 0;
+      const t0 = performance.now();
+      const res = await callMcpTool(hub, baseUrl, session.id, "nous_mobile_flow", {
+        action: "run",
+        slug: "bench-ios-flow",
+        deviceId: "ios-sim-bench-1",
+        inputs: { query: `ios-q-${i}` },
+        finalObserve: "delta_snapshot",
+      });
+      if (res.status !== "completed" || res.assertionsPassed !== 3) {
+        throw new Error(`iOS compiled flow failed: ${JSON.stringify(res)}`);
+      }
+      flowIosTotalMs += performance.now() - t0;
+      flowIosRpcPerRun = rpcCounter;
+      flowIosAssertions = res.assertionsPassed;
+    }
+
+    // Scenario 5: PR-2 UI-Drift Single-Point Self-Healing (`mobile_flow_drift_heal_replay`)
+    const driftFlow = {
+      slug: "bench-drift-heal-flow",
+      version: 1,
+      title: "Drift & Single-Point Self-Heal Flow",
+      platform: "android",
+      appId: "com.example.mobilebench",
+      inputs: [{ key: "query", type: "string", required: true }],
+      steps: [
+        {
+          id: "s1_tap_search",
+          op: "tap",
+          locators: [
+            { strategy: "resource_id", resourceId: "com.example.mobilebench:id/btn_search" },
+          ],
+        },
+        {
+          id: "s2_type_query",
+          op: "type_text",
+          locators: [
+            { strategy: "resource_id", resourceId: "com.example.mobilebench:id/input_query" },
+          ],
+          value: "{{inputs.query}}",
+        },
+        {
+          id: "s3_tap_submit",
+          op: "tap",
+          locators: [
+            { strategy: "resource_id", resourceId: "com.example.mobilebench:id/btn_submit" },
+            { strategy: "role_text", role: "button", text: "Submit" },
+          ],
+          timeoutMs: 150,
+        },
+        {
+          id: "s4_read_status",
+          op: "read_value",
+          locators: [
+            { strategy: "resource_id", resourceId: "com.example.mobilebench:id/txt_status" },
+          ],
+          saveAs: "status",
+        },
+      ],
+      assertions: [
+        { kind: "foreground_app_equals", expected: "com.example.mobilebench" },
+        {
+          kind: "element_text_contains",
+          locators: [
+            { strategy: "resource_id", resourceId: "com.example.mobilebench:id/txt_status" },
+          ],
+          expected: "Done:",
+        },
+        { kind: "output_non_empty", outputKey: "status" },
+      ],
+    };
+    await callMcpTool(hub, baseUrl, session.id, "nous_mobile_flow", {
+      action: "save",
+      slug: "bench-drift-heal-flow",
+      flow: driftFlow,
+    });
+    mockAdb.resetState();
+    mockAdb.setSubmitDrift("com.example.mobilebench:id/btn_confirm_v2", "Confirm");
+
+    const driftStart = performance.now();
+    rpcCounter = 0;
+    const driftRun = await callMcpTool(hub, baseUrl, session.id, "nous_mobile_flow", {
+      action: "run",
+      slug: "bench-drift-heal-flow",
+      deviceId: "emulator-5554",
+      inputs: { query: "drift-recovery-item" },
+    });
+    if (
+      driftRun.status !== "needs_heal" ||
+      driftRun.healContext?.failedStepId !== "s3_tap_submit" ||
+      !driftRun.healContext?.recoverySnapshot
+    ) {
+      throw new Error(`Expected needs_heal on drifted step, got: ${JSON.stringify(driftRun)}`);
+    }
+
+    const healRes = await callMcpTool(hub, baseUrl, session.id, "nous_mobile_flow", {
+      action: "heal",
+      slug: "bench-drift-heal-flow",
+      stepId: driftRun.healContext.failedStepId,
+      locators: [
+        { strategy: "resource_id", resourceId: "com.example.mobilebench:id/btn_confirm_v2" },
+      ],
+      expectedVersion: 1,
+      replayRemaining: true,
+      deviceId: "emulator-5554",
+      inputs: { query: "drift-recovery-item" },
+      finalObserve: "delta_snapshot",
+    });
+    const driftHealMs = performance.now() - driftStart;
+    const driftHealRpcs = rpcCounter;
+    if (
+      healRes.flow?.version !== 2 ||
+      healRes.replayed !== true ||
+      healRes.runResult?.status !== "completed" ||
+      healRes.runResult?.assertionsPassed !== 3
+    ) {
+      throw new Error(`Expected healed replay completed, got: ${JSON.stringify(healRes)}`);
+    }
+
     const legacyAvgMs = legacyTotalMs / ITERATIONS;
     const cachedAvgMs = cachedTotalMs / ITERATIONS;
     const codeModeAvgMs = codeModeTotalMs / ITERATIONS;
     const wdaAvgMs = wdaTotalMs / ITERATIONS;
+    const flowAdbAvgMs = flowAdbTotalMs / ITERATIONS;
+    const flowIosAvgMs = flowIosTotalMs / ITERATIONS;
 
     const report = {
       stepsPerWorkflow: 10,
       iterations: ITERATIONS,
       modes: [
         {
+          scenario: 1,
           mode: "legacy_atomic_uncached_preflight_adb_wire",
           driver: "adb_wire",
           llmTurns: 10,
+          workerSpawns: 0,
           cliSpawns: 0,
           rpcCount: legacyRpcPerRun,
           totalMs: Number(legacyAvgMs.toFixed(2)),
@@ -424,9 +783,11 @@ async function main() {
           speedupFactor: 1.0,
         },
         {
+          scenario: 2,
           mode: "atomic_with_allow_l1_preflight_cache_adb_wire",
           driver: "adb_wire",
           llmTurns: 10,
+          workerSpawns: 0,
           cliSpawns: 0,
           rpcCount: cachedRpcPerRun,
           totalMs: Number(cachedAvgMs.toFixed(2)),
@@ -435,9 +796,11 @@ async function main() {
           speedupFactor: Number((legacyAvgMs / Math.max(0.01, cachedAvgMs)).toFixed(2)),
         },
         {
+          scenario: 3,
           mode: "code_mode_nous_mobile_script_adb_wire",
           driver: "adb_wire",
           llmTurns: 1,
+          workerSpawns: 1,
           cliSpawns: 0,
           rpcCount: codeModeRpcPerRun,
           coldPreflightRpcCount: codeModeColdRpcs,
@@ -449,9 +812,11 @@ async function main() {
           speedupFactor: Number((legacyAvgMs / Math.max(0.01, codeModeAvgMs)).toFixed(2)),
         },
         {
+          scenario: 3,
           mode: "code_mode_nous_mobile_script_ios_wda_http",
           driver: "ios_wda_http",
           llmTurns: 1,
+          workerSpawns: 1,
           cliSpawns: 0,
           rpcCount: wdaRpcPerRun,
           driverCalls: wdaDriverCalls,
@@ -459,6 +824,47 @@ async function main() {
           msPerOp: Number((wdaAvgMs / 10).toFixed(2)),
           rpcReductionFactor: Number((legacyRpcPerRun / Math.max(1, wdaRpcPerRun)).toFixed(2)),
           llmTurnReductionFactor: 10,
+        },
+        {
+          scenario: 4,
+          mode: "compiled_0llm_mobile_flow_adb_wire",
+          driver: "adb_wire",
+          llmTurns: 0,
+          workerSpawns: 0,
+          cliSpawns: 0,
+          rpcCount: flowAdbRpcPerRun,
+          assertionsPassed: flowAdbAssertions,
+          totalMs: Number(flowAdbAvgMs.toFixed(2)),
+          msPerOp: Number((flowAdbAvgMs / 10).toFixed(2)),
+          rpcReductionFactor: Number((legacyRpcPerRun / Math.max(1, flowAdbRpcPerRun)).toFixed(2)),
+          speedupFactor: Number((legacyAvgMs / Math.max(0.01, flowAdbAvgMs)).toFixed(2)),
+        },
+        {
+          scenario: 4,
+          mode: "compiled_0llm_mobile_flow_ios_wda_http",
+          driver: "ios_wda_http",
+          llmTurns: 0,
+          workerSpawns: 0,
+          cliSpawns: 0,
+          rpcCount: flowIosRpcPerRun,
+          assertionsPassed: flowIosAssertions,
+          totalMs: Number(flowIosAvgMs.toFixed(2)),
+          msPerOp: Number((flowIosAvgMs / 10).toFixed(2)),
+          rpcReductionFactor: Number((legacyRpcPerRun / Math.max(1, flowIosRpcPerRun)).toFixed(2)),
+        },
+        {
+          scenario: 5,
+          mode: "mobile_flow_drift_heal_replay",
+          driver: "adb_wire",
+          llmTurns: 1,
+          workerSpawns: 0,
+          cliSpawns: 0,
+          rpcCount: driftHealRpcs,
+          healedFromVersion: 1,
+          healedToVersion: healRes.flow.version,
+          assertionsPassed: healRes.runResult.assertionsPassed,
+          status: healRes.runResult.status,
+          totalMs: Number(driftHealMs.toFixed(2)),
         },
       ],
     };

@@ -50,6 +50,18 @@ export interface WsUpgradeRouterDeps {
       takeoverId?: string;
     },
   ) => Promise<void>;
+  handleMobileProxySocket?: (
+    ws: WebSocket,
+    nodeId: string,
+    deviceId: string,
+    opts: {
+      maxFps: number;
+      quality: number;
+      maxWidth: number;
+      format: "jpeg" | "png";
+      authDeviceId?: string;
+    },
+  ) => Promise<void>;
   handlePtyProxySocket: (
     ws: WebSocket,
     nodeId: string,
@@ -189,6 +201,42 @@ export function attachWsUpgradeRouter(
             ...(authRes.deviceId ? { deviceId: authRes.deviceId } : {}),
             ...(leaseId ? { leaseId } : {}),
             ...(takeoverId ? { takeoverId } : {}),
+          });
+        });
+        return;
+      }
+
+      const mobileMatch = /^\/ws\/mobile\/([^/]+)\/([^/]+)$/.exec(urlPath);
+      if (mobileMatch && deps.handleMobileProxySocket) {
+        const authRes = resolveUpgradeAuth();
+        if (!authRes.authorized) {
+          rejectUpgrade(socket, 401, "UNAUTHORIZED");
+          return;
+        }
+        const nodeId = decodeURIComponent(mobileMatch[1]!);
+        const deviceId = decodeURIComponent(mobileMatch[2]!);
+        const rawMaxFps = Number(fullUrl.searchParams.get("maxFps") ?? 5);
+        const maxFps = Number.isFinite(rawMaxFps)
+          ? Math.max(1, Math.min(15, Math.trunc(rawMaxFps)))
+          : 5;
+        const rawQuality = Number(fullUrl.searchParams.get("quality") ?? 70);
+        const quality = Number.isFinite(rawQuality)
+          ? Math.max(30, Math.min(90, Math.trunc(rawQuality)))
+          : 70;
+        const rawMaxWidth = Number(fullUrl.searchParams.get("maxWidth") ?? 720);
+        const maxWidth = Number.isFinite(rawMaxWidth)
+          ? Math.max(320, Math.min(1280, Math.trunc(rawMaxWidth)))
+          : 720;
+        const rawFormat = fullUrl.searchParams.get("format")?.trim().toLowerCase();
+        const format: "jpeg" | "png" = rawFormat === "png" ? "png" : "jpeg";
+        const handler = deps.handleMobileProxySocket;
+        wss.handleUpgrade(req, socket, head, (ws) => {
+          void handler(ws, nodeId, deviceId, {
+            maxFps,
+            quality,
+            maxWidth,
+            format,
+            ...(authRes.deviceId ? { authDeviceId: authRes.deviceId } : {}),
           });
         });
         return;

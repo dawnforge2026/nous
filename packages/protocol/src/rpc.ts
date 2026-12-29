@@ -46,10 +46,15 @@ import {
   MobileCuaActionParamsSchema,
   MobileCuaCapabilitiesParamsSchema,
   MobileCuaDevicesParamsSchema,
+  MobileCuaFlowCompileParamsSchema,
+  MobileCuaFlowRunParamsSchema,
   MobileCuaPreflightParamsSchema,
   MobileCuaScreenshotParamsSchema,
   MobileCuaScriptParamsSchema,
   MobileCuaSnapshotParamsSchema,
+  MobileCuaStreamAckParamsSchema,
+  MobileCuaStreamStartParamsSchema,
+  MobileCuaStreamStopParamsSchema,
 } from "./mobile-cua.js";
 import { McpServerConfigSchema } from "./knowledge.js";
 import {
@@ -642,6 +647,11 @@ export const RpcMethodSchemas = {
   "mobile.screenshot": MobileCuaScreenshotParamsSchema,
   "mobile.action": MobileCuaActionParamsSchema,
   "mobile.script": MobileCuaScriptParamsSchema,
+  "mobile.flow_run": MobileCuaFlowRunParamsSchema,
+  "mobile.flow_compile": MobileCuaFlowCompileParamsSchema,
+  "mobile.stream_start": MobileCuaStreamStartParamsSchema,
+  "mobile.stream_ack": MobileCuaStreamAckParamsSchema,
+  "mobile.stream_stop": MobileCuaStreamStopParamsSchema,
 } as const;
 
 export type RpcMethodName = keyof typeof RpcMethodSchemas;

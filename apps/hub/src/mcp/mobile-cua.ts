@@ -1,4 +1,6 @@
+import { KnowledgeGuardError } from "@nous/knowledge";
 import {
+  MOBILE_CUA_FLOW_SLUG_REGEX,
   MobileCuaActionNameSchema,
   MobileCuaActionParamsSchema,
   MobileCuaActionResultSchema,
@@ -6,6 +8,12 @@ import {
   MobileCuaCapabilitiesSchema,
   MobileCuaDevicesParamsSchema,
   MobileCuaDevicesResultSchema,
+  MobileCuaFinalObserveSchema,
+  MobileCuaFlowCompileParamsSchema,
+  MobileCuaFlowHealParamsSchema,
+  MobileCuaFlowRunParamsSchema,
+  MobileCuaFlowRunResultSchema,
+  MobileCuaFlowSchema,
   MobileCuaPlatformSchema,
   MobileCuaPointSpaceSchema,
   MobileCuaPreflightParamsSchema,
@@ -28,20 +36,23 @@ import {
 import type { HubContext } from "../context.js";
 import type { ControlledToolLevelDecision } from "../controlled-tools.js";
 import {
+  applyMobileCuaFlowHealPatch,
   buildMobileCuaApprovalSummary,
   extractMobileCuaErrorCode,
   formatRedactedMobileCuaScript,
   formatRedactedMobileCuaText,
   materializeMobileCuaScreenshot,
   MobileCuaHubError,
+  scrubMobileFlowInputsFromErrorMessage,
   scrubRawMobileTextFromErrorMessage,
+  summarizeMobileCuaFlow,
 } from "../mobile-cua-helpers.js";
 import type { MobileCuaRpcMethod } from "../ws/node-bridge.js";
 
 /**
- * Registers the 6 `mobile` (Mobile CUA) MCP tools with shared L0 zero-RPC ceiling,
- * short-TTL `allow_l1`-only preflight cache, per-device L2 scoping, and 15m TTL
- * `ArtifactStore` screenshots (zero raw `base64`).
+ * Registers the 7 `mobile` (Mobile CUA) MCP tools with shared L0 zero-RPC ceiling,
+ * short-TTL `allow_l1`-only preflight cache, per-device L2 scoping, 15m TTL
+ * `ArtifactStore` screenshots (zero raw `base64`), and 0-LLM compiled mobile flows.
  */
 export function registerMobileCuaMcpTools(ctx: HubContext): void {
   const resolveMobileNodeId = (args: Record<string, unknown>, sessionId: string): string => {
@@ -582,6 +593,504 @@ export function registerMobileCuaMcpTools(ctx: HubContext): void {
             }
           },
         });
+      },
+    },
+  );
+
+  // 7. L1 / per-device L2: 0-LLM Compiled Mobile Flows (`list|get|save|delete|compile|run|heal`)
+  ctx.tools.registerTool(
+    {
+      name: "nous_mobile_flow",
+      description:
+        "Manage, compile, execute (0-LLM, 0-Worker, 1-RPC), and single-point self-heal parameterized Mobile CUA flows stored in private Knowledge Git (`mobile-flows/<slug>.json`). Supports actions: `list`, `get`, `save`, `delete`, `compile`, `run`, `heal`. Enforces secret guards, `@mN` rejection, input redaction, deterministic assertions, and 15m TTL `ArtifactRef` screenshots.",
+      level: "L1",
+      group: "mobile",
+      inputSchema: {
+        type: "object",
+        properties: {
+          action: {
+            type: "string",
+            enum: ["list", "get", "save", "delete", "compile", "run", "heal"],
+            description: "Mobile flow operation to perform",
+          },
+          nodeId: {
+            type: "string",
+            description:
+              "Optional target Node ID for compile/run/heal+replay (defaults to caller session's Node)",
+          },
+          deviceId: {
+            type: "string",
+            description:
+              "Target mobile deviceId (required for compile, run, and heal with replayRemaining=true)",
+          },
+          slug: {
+            type: "string",
+            description: "Flow slug matching ^[a-z0-9][a-z0-9_-]{0,63}$",
+          },
+          flow: {
+            type: "object",
+            description: "Full MobileCuaFlow JSON object for `save`",
+          },
+          save: {
+            type: "boolean",
+            description: "For `compile`: persist compiled flow immediately into KnowledgeRepo",
+          },
+          title: { type: "string", description: "Optional flow title for `compile`" },
+          description: { type: "string", description: "Optional flow description for `compile`" },
+          appId: { type: "string", description: "Optional foreground appId pin for `compile`" },
+          inputs: {
+            type: "object",
+            description:
+              "Runtime input key/value map for `run` or `heal` (values are redacted in summaries and logs)",
+          },
+          inputFields: {
+            type: "array",
+            description: "Optional declared MobileCuaFlowInputField[] for `compile`",
+          },
+          assertions: {
+            type: "array",
+            description: "Optional MobileCuaFlowAssertion[] for `compile`",
+          },
+          maxTrajectoryEntries: {
+            type: "integer",
+            minimum: 1,
+            maximum: 64,
+            description: "For `compile`: maximum recent recorded actions to include (1..64)",
+          },
+          startStepIndex: {
+            type: "integer",
+            minimum: 0,
+            description: "For `run`: 0-based step index to resume from",
+          },
+          timeoutMs: {
+            type: "integer",
+            minimum: 1_000,
+            maximum: 60_000,
+            description: "For `run`: hard wall-clock flow timeout in ms (1000..60000)",
+          },
+          finalObserve: {
+            type: "string",
+            enum: [...MobileCuaFinalObserveSchema.unwrap().options],
+          },
+          snapshotMaxDepth: { type: "integer", minimum: 1, maximum: 24 },
+          snapshotInteractiveOnly: { type: "boolean" },
+          screenshotFormat: { type: "string", enum: ["jpeg", "png"] },
+          screenshotQuality: { type: "integer", minimum: 30, maximum: 95 },
+          screenshotMaxWidth: { type: "integer", minimum: 320, maximum: 1920 },
+          stepId: { type: "string", description: "For `heal`: target step id to patch" },
+          stepIndex: {
+            type: "integer",
+            minimum: 0,
+            description: "For `heal`: 0-based step index to patch",
+          },
+          locators: {
+            type: "array",
+            description:
+              "For `heal`: replacement ranked stable MobileCuaFlowLocator[] (1..6 items, zero @mN refs)",
+          },
+          expectedVersion: {
+            type: "integer",
+            minimum: 1,
+            description: "Optional optimistic concurrency version check for `save` or `heal`",
+          },
+          replayRemaining: {
+            type: "boolean",
+            description:
+              "For `heal`: immediately resume remaining steps from healed step on `deviceId`",
+          },
+        },
+        required: ["action"],
+      },
+    },
+    async (args, toolCtx) => {
+      const action = typeof args.action === "string" ? args.action.trim() : "";
+
+      const materializeRunResult = (rawResult: unknown, nodeId: string) => {
+        const parsed = MobileCuaFlowRunResultSchema.parse(rawResult);
+        if (parsed.finalScreenshot) {
+          const materializedScreenshot = materializeMobileCuaScreenshot(
+            ctx.artifacts,
+            ctx.getBaseUrl(),
+            parsed.finalScreenshot,
+            {
+              nodeId,
+              sessionId: toolCtx.sessionId,
+            },
+          );
+          const { finalScreenshot: _rawShot, ...rest } = parsed;
+          return {
+            nodeId,
+            ...rest,
+            finalScreenshot: materializedScreenshot,
+          };
+        }
+        return { nodeId, ...parsed };
+      };
+
+      switch (action) {
+        case "list": {
+          const flows = ctx.knowledge.listMobileFlows();
+          return {
+            flows: flows.map(summarizeMobileCuaFlow),
+          };
+        }
+
+        case "get": {
+          const slug = typeof args.slug === "string" ? args.slug.trim() : "";
+          if (!slug) {
+            throw new Error('INVALID_ARGUMENT: `slug` is required for action "get"');
+          }
+          const flow = ctx.knowledge.getMobileFlow(slug);
+          if (!flow) {
+            throw new KnowledgeGuardError(
+              "MOBILE_FLOW_NOT_FOUND",
+              `Mobile flow "${slug}" not found.`,
+            );
+          }
+          return { flow };
+        }
+
+        case "save": {
+          if (!args.flow || typeof args.flow !== "object" || Array.isArray(args.flow)) {
+            throw new Error('INVALID_ARGUMENT: `flow` object is required for action "save"');
+          }
+          const candidate = {
+            ...(args.flow as Record<string, unknown>),
+            ...(typeof args.slug === "string" && args.slug.trim().length > 0
+              ? { slug: args.slug.trim() }
+              : {}),
+          };
+          const validated = MobileCuaFlowSchema.parse(candidate);
+          const expectedVersion =
+            typeof args.expectedVersion === "number" && Number.isInteger(args.expectedVersion)
+              ? args.expectedVersion
+              : undefined;
+          return await ctx.knowledge.saveMobileFlow(validated, {
+            ...(expectedVersion !== undefined ? { expectedVersion } : {}),
+          });
+        }
+
+        case "delete": {
+          const slug = typeof args.slug === "string" ? args.slug.trim() : "";
+          if (!slug) {
+            throw new Error('INVALID_ARGUMENT: `slug` is required for action "delete"');
+          }
+          return await ctx.knowledge.deleteMobileFlow(slug);
+        }
+
+        case "compile": {
+          const targetNodeId = resolveMobileNodeId(args, toolCtx.sessionId);
+          const compileParams = MobileCuaFlowCompileParamsSchema.parse({
+            deviceId: args.deviceId,
+            slug: args.slug,
+            ...(args.title !== undefined ? { title: args.title } : {}),
+            ...(args.description !== undefined ? { description: args.description } : {}),
+            ...(typeof args.appId === "string" && args.appId.trim().length > 0
+              ? { appId: args.appId.trim() }
+              : {}),
+            ...(Array.isArray(args.inputFields)
+              ? { inputs: args.inputFields }
+              : Array.isArray(args.inputs)
+                ? { inputs: args.inputs }
+                : {}),
+            ...(args.maxTrajectoryEntries !== undefined
+              ? { maxTrajectoryEntries: args.maxTrajectoryEntries }
+              : {}),
+            ...(args.assertions !== undefined ? { assertions: args.assertions } : {}),
+          });
+          const rawCompiled = await callMobileCuaRpcChecked<unknown>(
+            targetNodeId,
+            "mobile.flow_compile",
+            compileParams,
+            { timeoutMs: 25_000, deviceId: compileParams.deviceId },
+          );
+          const compiled = MobileCuaFlowSchema.parse(rawCompiled);
+          if (args.save === true) {
+            const saved = await ctx.knowledge.saveMobileFlow(compiled);
+            return {
+              nodeId: targetNodeId,
+              flow: saved.flow,
+              saved: true,
+              path: saved.path,
+              commitOid: saved.commitOid,
+            };
+          }
+          return {
+            nodeId: targetNodeId,
+            flow: compiled,
+            saved: false,
+          };
+        }
+
+        case "run": {
+          const targetNodeId = resolveMobileNodeId(args, toolCtx.sessionId);
+          const slug = typeof args.slug === "string" ? args.slug.trim() : "";
+          if (!slug) {
+            throw new Error('INVALID_ARGUMENT: `slug` is required for action "run"');
+          }
+          const storedFlow = ctx.knowledge.getMobileFlow(slug);
+          if (!storedFlow) {
+            throw new KnowledgeGuardError(
+              "MOBILE_FLOW_NOT_FOUND",
+              `Mobile flow "${slug}" not found.`,
+            );
+          }
+          const rawInputs =
+            args.inputs && typeof args.inputs === "object" && !Array.isArray(args.inputs)
+              ? (args.inputs as Record<string, unknown>)
+              : undefined;
+          const runParams = MobileCuaFlowRunParamsSchema.parse({
+            deviceId: args.deviceId,
+            flow: storedFlow,
+            ...(rawInputs ? { inputs: rawInputs } : {}),
+            ...(args.startStepIndex !== undefined ? { startStepIndex: args.startStepIndex } : {}),
+            ...(args.timeoutMs !== undefined ? { timeoutMs: args.timeoutMs } : {}),
+            ...(args.finalObserve !== undefined ? { finalObserve: args.finalObserve } : {}),
+            ...(args.snapshotMaxDepth !== undefined
+              ? { snapshotMaxDepth: args.snapshotMaxDepth }
+              : {}),
+            ...(args.snapshotInteractiveOnly !== undefined
+              ? { snapshotInteractiveOnly: args.snapshotInteractiveOnly }
+              : {}),
+            ...(args.screenshotFormat !== undefined
+              ? { screenshotFormat: args.screenshotFormat }
+              : {}),
+            ...(args.screenshotQuality !== undefined
+              ? { screenshotQuality: args.screenshotQuality }
+              : {}),
+            ...(args.screenshotMaxWidth !== undefined
+              ? { screenshotMaxWidth: args.screenshotMaxWidth }
+              : {}),
+          });
+          const rpcTimeoutMs = Math.min(
+            Math.max((runParams.timeoutMs ?? 45_000) + 10_000, 35_000),
+            75_000,
+          );
+          try {
+            const raw = await callMobileCuaRpcChecked<unknown>(
+              targetNodeId,
+              "mobile.flow_run",
+              runParams,
+              { timeoutMs: rpcTimeoutMs, deviceId: runParams.deviceId },
+            );
+            return materializeRunResult(raw, targetNodeId);
+          } catch (err) {
+            const rawMsg = err instanceof Error ? err.message : String(err);
+            const safeMsg = scrubMobileFlowInputsFromErrorMessage(rawMsg, rawInputs);
+            if (safeMsg !== rawMsg) {
+              const cuaCode = extractMobileCuaErrorCode(err);
+              if (cuaCode) throw new MobileCuaHubError(cuaCode, safeMsg);
+              throw new Error(safeMsg);
+            }
+            throw err;
+          }
+        }
+
+        case "heal": {
+          const healParams = MobileCuaFlowHealParamsSchema.parse({
+            slug: args.slug,
+            ...(args.stepId !== undefined ? { stepId: args.stepId } : {}),
+            ...(args.stepIndex !== undefined ? { stepIndex: args.stepIndex } : {}),
+            locators: args.locators,
+            ...(args.expectedVersion !== undefined
+              ? { expectedVersion: args.expectedVersion }
+              : {}),
+            ...(args.replayRemaining !== undefined
+              ? { replayRemaining: args.replayRemaining }
+              : {}),
+            ...(args.deviceId !== undefined ? { deviceId: args.deviceId } : {}),
+            ...(args.inputs !== undefined ? { inputs: args.inputs } : {}),
+            ...(args.finalObserve !== undefined ? { finalObserve: args.finalObserve } : {}),
+          });
+          if (healParams.replayRemaining && !healParams.deviceId) {
+            throw new Error(
+              "INVALID_ARGUMENT: `deviceId` is required when `replayRemaining` is true",
+            );
+          }
+
+          const existing = ctx.knowledge.getMobileFlow(healParams.slug);
+          if (!existing) {
+            throw new KnowledgeGuardError(
+              "MOBILE_FLOW_NOT_FOUND",
+              `Mobile flow "${healParams.slug}" not found.`,
+            );
+          }
+          if (
+            healParams.expectedVersion !== undefined &&
+            existing.version !== healParams.expectedVersion
+          ) {
+            throw new KnowledgeGuardError(
+              "MOBILE_FLOW_VERSION_CONFLICT",
+              `Mobile flow "${healParams.slug}" version conflict: expected v${healParams.expectedVersion}, found v${existing.version}.`,
+            );
+          }
+
+          const { updatedFlow, healedStepIndex, healedStepId } = applyMobileCuaFlowHealPatch(
+            existing,
+            {
+              stepId: healParams.stepId,
+              stepIndex: healParams.stepIndex,
+              locators: healParams.locators,
+            },
+          );
+
+          const saved = await ctx.knowledge.saveMobileFlow(updatedFlow, {
+            expectedVersion: existing.version,
+            commitMessage: `knowledge(mobile-flow): heal ${existing.slug} step ${healedStepId} (v${existing.version} -> v${updatedFlow.version})`,
+          });
+
+          if (!healParams.replayRemaining) {
+            return {
+              flow: saved.flow,
+              healedStepIndex,
+              healedStepId,
+              path: saved.path,
+              commitOid: saved.commitOid,
+              replayed: false,
+            };
+          }
+
+          const targetNodeId = resolveMobileNodeId(args, toolCtx.sessionId);
+          const rawInputs = healParams.inputs as Record<string, unknown> | undefined;
+          const runParams = MobileCuaFlowRunParamsSchema.parse({
+            deviceId: healParams.deviceId!,
+            flow: saved.flow,
+            startStepIndex: healedStepIndex,
+            ...(rawInputs ? { inputs: rawInputs } : {}),
+            ...(healParams.finalObserve !== undefined
+              ? { finalObserve: healParams.finalObserve }
+              : {}),
+            ...(args.timeoutMs !== undefined ? { timeoutMs: args.timeoutMs } : {}),
+            ...(args.snapshotMaxDepth !== undefined
+              ? { snapshotMaxDepth: args.snapshotMaxDepth }
+              : {}),
+            ...(args.snapshotInteractiveOnly !== undefined
+              ? { snapshotInteractiveOnly: args.snapshotInteractiveOnly }
+              : {}),
+            ...(args.screenshotFormat !== undefined
+              ? { screenshotFormat: args.screenshotFormat }
+              : {}),
+            ...(args.screenshotQuality !== undefined
+              ? { screenshotQuality: args.screenshotQuality }
+              : {}),
+            ...(args.screenshotMaxWidth !== undefined
+              ? { screenshotMaxWidth: args.screenshotMaxWidth }
+              : {}),
+          });
+          const rpcTimeoutMs = Math.min(
+            Math.max((runParams.timeoutMs ?? 45_000) + 10_000, 35_000),
+            75_000,
+          );
+          try {
+            const raw = await callMobileCuaRpcChecked<unknown>(
+              targetNodeId,
+              "mobile.flow_run",
+              runParams,
+              { timeoutMs: rpcTimeoutMs, deviceId: runParams.deviceId },
+            );
+            const runResult = materializeRunResult(raw, targetNodeId);
+            return {
+              nodeId: targetNodeId,
+              flow: saved.flow,
+              healedStepIndex,
+              healedStepId,
+              path: saved.path,
+              commitOid: saved.commitOid,
+              replayed: true,
+              runResult,
+            };
+          } catch (err) {
+            const rawMsg = err instanceof Error ? err.message : String(err);
+            const safeMsg = scrubMobileFlowInputsFromErrorMessage(rawMsg, rawInputs);
+            if (safeMsg !== rawMsg) {
+              const cuaCode = extractMobileCuaErrorCode(err);
+              if (cuaCode) throw new MobileCuaHubError(cuaCode, safeMsg);
+              throw new Error(safeMsg);
+            }
+            throw err;
+          }
+        }
+
+        default:
+          throw new Error(
+            `INVALID_ARGUMENT: \`action\` must be one of list|get|save|delete|compile|run|heal (got "${action}")`,
+          );
+      }
+    },
+    (args) => {
+      const action = typeof args.action === "string" ? args.action.trim() : "unknown";
+      const slug = typeof args.slug === "string" ? args.slug.trim() : "";
+      const inputKeys =
+        args.inputs && typeof args.inputs === "object" && !Array.isArray(args.inputs)
+          ? Object.keys(args.inputs as Record<string, unknown>)
+          : [];
+      const inputsSummary =
+        inputKeys.length > 0 ? `, inputs=[${inputKeys.join(",")} (redacted)]` : "";
+      return {
+        summary: `Mobile CUA flow ${action}${slug ? ` "${slug}"` : ""}${args.deviceId ? ` on device "${String(args.deviceId)}"` : ""}`,
+        commandPreview: `nous_mobile_flow(action=${action}${slug ? `, slug=${slug}` : ""}${args.deviceId ? `, deviceId=${String(args.deviceId)}` : ""}${inputsSummary})`,
+        matchedSnippet: `flow:${action}${slug ? `:${slug}` : ""}`,
+      };
+    },
+    {
+      resolveLevel: async (args, toolCtx) => {
+        // Hard L0 ceiling must never trigger node preflight RPCs
+        if (toolCtx.isReadOnlyL0) {
+          return { level: "L1" };
+        }
+        const action = typeof args.action === "string" ? args.action.trim() : "";
+        if (action === "list" || action === "get" || action === "save" || action === "delete") {
+          return { level: "L1" };
+        }
+        if (action === "compile") {
+          return resolveMobileCuaLevel(args, toolCtx, "read", {
+            detail: `flow compile "${typeof args.slug === "string" ? args.slug.trim() : ""}"`,
+            validateArgs: () => {
+              const slug = typeof args.slug === "string" ? args.slug.trim() : "";
+              if (!MOBILE_CUA_FLOW_SLUG_REGEX.test(slug)) {
+                throw new Error(
+                  `INVALID_ARGUMENT: \`slug\` must match ${MOBILE_CUA_FLOW_SLUG_REGEX.source}`,
+                );
+              }
+            },
+          });
+        }
+        if (action === "run") {
+          const slug = typeof args.slug === "string" ? args.slug.trim() : "";
+          const inputCount =
+            args.inputs && typeof args.inputs === "object" && !Array.isArray(args.inputs)
+              ? Object.keys(args.inputs as Record<string, unknown>).length
+              : 0;
+          return resolveMobileCuaLevel(args, toolCtx, "write", {
+            detail: `flow run "${slug}" (${inputCount} redacted input${inputCount === 1 ? "" : "s"})`,
+            validateArgs: () => {
+              if (!MOBILE_CUA_FLOW_SLUG_REGEX.test(slug)) {
+                throw new Error(
+                  `INVALID_ARGUMENT: \`slug\` must match ${MOBILE_CUA_FLOW_SLUG_REGEX.source}`,
+                );
+              }
+            },
+          });
+        }
+        if (action === "heal") {
+          if (args.replayRemaining === true) {
+            const slug = typeof args.slug === "string" ? args.slug.trim() : "";
+            return resolveMobileCuaLevel(args, toolCtx, "write", {
+              detail: `flow heal+replay "${slug}"`,
+              validateArgs: () => {
+                if (!MOBILE_CUA_FLOW_SLUG_REGEX.test(slug)) {
+                  throw new Error(
+                    `INVALID_ARGUMENT: \`slug\` must match ${MOBILE_CUA_FLOW_SLUG_REGEX.source}`,
+                  );
+                }
+              },
+            });
+          }
+          return { level: "L1" };
+        }
+        throw new Error(
+          `INVALID_ARGUMENT: \`action\` must be one of list|get|save|delete|compile|run|heal (got "${action}")`,
+        );
       },
     },
   );

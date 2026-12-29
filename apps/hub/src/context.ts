@@ -110,6 +110,7 @@ import type { BrowserLeaseRegistry } from "./utils/browser-lease-registry.js";
 import type { UpdaterManifestService } from "./utils/updates.js";
 import type { WebBundleRegistry } from "./web-bundle.js";
 import type { BrowserStreamProxy } from "./ws/browser-stream.js";
+import type { MobileStreamProxy } from "./ws/mobile-stream.js";
 import type { EphemeralRunResolver, NodeTransportBridge } from "./ws/node-bridge.js";
 import type { PtyWsProxy } from "./ws/pty-proxy.js";
 import type { UiSocketHub } from "./ws/ui-socket.js";
@@ -1073,6 +1074,7 @@ export interface HubContext {
   readonly nodeBridge: NodeTransportBridge;
   readonly uiSockets: UiSocketHub;
   readonly browserStream: BrowserStreamProxy;
+  readonly mobileStream: MobileStreamProxy;
   readonly ptyProxy: PtyWsProxy;
 
   // Runtime config & URL/auth resolvers

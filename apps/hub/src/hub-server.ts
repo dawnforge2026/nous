@@ -207,6 +207,7 @@ import {
 } from "./utils/updates.js";
 import { WebBundleRegistry } from "./web-bundle.js";
 import { BrowserStreamProxy } from "./ws/browser-stream.js";
+import { MobileStreamProxy } from "./ws/mobile-stream.js";
 import {
   NodeNotConnectedError,
   NodeWsBridge,
@@ -403,6 +404,7 @@ export class HubServer {
   private readonly rawNodeBridge: NodeTransportBridge;
   private readonly nodeBridge: NodeTransportBridge;
   private readonly browserStream: BrowserStreamProxy;
+  private readonly mobileStream: MobileStreamProxy;
   private readonly ptyProxy: PtyWsProxy;
   private readonly updater: UpdaterManifestService;
   private readonly webBundles: WebBundleRegistry;
@@ -751,6 +753,12 @@ export class HubServer {
           this.browserStream.handleStreamClosed(nodeId, params),
         closeBrowserViewersForNode: (nodeId, reason) =>
           this.browserStream.closeBrowserViewersForNode(nodeId, reason),
+        onMobileStreamFrame: (nodeId, frame) =>
+          this.mobileStream.handleStreamFrame(nodeId, frame),
+        onMobileStreamClosed: (nodeId, evt) =>
+          this.mobileStream.handleStreamClosed(nodeId, evt),
+        closeMobileViewersForNode: (nodeId, reason) =>
+          this.mobileStream.closeMobileViewersForNode(nodeId, reason),
         onNodeConnected: (nodeId) => {
           this.desktopCuaPreflightCache.invalidateNode(nodeId);
           this.mobileCuaPreflightCache.invalidateNode(nodeId);
@@ -881,6 +889,10 @@ export class HubServer {
       },
     });
 
+    this.mobileStream = new MobileStreamProxy({
+      nodeBridge: this.nodeBridge,
+    });
+
     this.ptyProxy = new PtyWsProxy(this.nodeBridge);
 
     // Shared HubContext passed to services, routes, and MCP registrars
@@ -903,6 +915,7 @@ export class HubServer {
       nodeBridge: this.nodeBridge,
       uiSockets: this.uiSockets,
       browserStream: this.browserStream,
+      mobileStream: this.mobileStream,
       ptyProxy: this.ptyProxy,
       apiToken: this.apiToken,
       cookieSecret: this.cookieSecret,
@@ -1471,6 +1484,8 @@ export class HubServer {
         this.uiSockets.handleUiSocket(ws, this.nodeBridge.listConnectedNodeIds(), uiOpts),
       handleBrowserProxySocket: (ws, nodeId, profileId, opts) =>
         this.browserStream.handleBrowserProxySocket(ws, nodeId, profileId, opts),
+      handleMobileProxySocket: (ws, nodeId, deviceId, opts) =>
+        this.mobileStream.handleMobileProxySocket(ws, nodeId, deviceId, opts),
       handlePtyProxySocket: (ws, nodeId, name, opts) =>
         this.ptyProxy.handlePtyProxySocket(ws, nodeId, name, opts),
     });
@@ -1508,6 +1523,7 @@ export class HubServer {
     this.nodeBridge.startHealthMonitor();
     this.uiSockets.startHeartbeat();
     this.browserStream.startHeartbeat();
+    this.mobileStream.startHeartbeat();
     this.ptyProxy.startHeartbeat();
     this.ctx.services.cliQuota.startBackgroundRefresh();
 
@@ -1618,6 +1634,7 @@ export class HubServer {
 
     this.uiSockets.closeAll();
     this.browserStream.closeAll();
+    this.mobileStream.closeAll();
     this.ptyProxy.closeAll();
 
     this.interactiveProfileLocks.clear();

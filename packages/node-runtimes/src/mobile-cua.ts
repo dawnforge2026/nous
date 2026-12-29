@@ -6,6 +6,8 @@ import {
   MobileCuaCapabilitiesSchema,
   MobileCuaDevicesParamsSchema,
   MobileCuaDevicesResultSchema,
+  MobileCuaFlowCompileParamsSchema,
+  MobileCuaFlowRunParamsSchema,
   MobileCuaPolicySchema,
   MobileCuaPreflightParamsSchema,
   MobileCuaPreflightResultSchema,
@@ -15,6 +17,9 @@ import {
   MobileCuaScriptResultSchema,
   MobileCuaSnapshotParamsSchema,
   MobileCuaSnapshotResultSchema,
+  MobileCuaStreamClosedEventSchema,
+  MobileCuaStreamFrameEventSchema,
+  MobileCuaStreamStartParamsSchema,
   normalizeMobileCuaAppId,
   normalizeMobileCuaDeviceId,
   type MobileCuaActionParams,
@@ -29,6 +34,10 @@ import {
   type MobileCuaDriverKind,
   type MobileCuaElementNode,
   type MobileCuaErrorCode,
+  type MobileCuaFlow,
+  type MobileCuaFlowCompileInput,
+  type MobileCuaFlowRunInput,
+  type MobileCuaFlowRunResult,
   type MobileCuaImageSize,
   type MobileCuaOperation,
   type MobileCuaPoint,
@@ -44,11 +53,21 @@ import {
   type MobileCuaSensitiveCategory,
   type MobileCuaSnapshotParams,
   type MobileCuaSnapshotResult,
+  type MobileCuaStreamClosedEvent,
+  type MobileCuaStreamFrameEvent,
+  type MobileCuaStreamStartInput,
+  type MobileCuaStreamStartParams,
 } from "@nous/protocol";
 import { redactBrowserText } from "./browser-bridge.js";
 import { sleepAbortable } from "./desktop-cua-script-runner.js";
 import { AdbWireClient } from "./mobile-adb-wire.js";
-import { MobileCuaError } from "./mobile-cua-error.js";
+import { extractMobileCuaErrorCodeFromUnknown, MobileCuaError } from "./mobile-cua-error.js";
+import {
+  compileMobileCuaFlow,
+  MobileCuaTrajectoryStore,
+  type MobileCuaTrajectoryEntry,
+} from "./mobile-cua-flow-compiler.js";
+import { executeMobileCuaFlow } from "./mobile-cua-flow-runner.js";
 import {
   runSandboxedMobileCuaScript,
   type MobileCuaScriptOpName,
@@ -1209,10 +1228,32 @@ function scrubSensitiveString(text: string, typedSecrets: readonly string[]): st
   return out;
 }
 
+export interface MobileCuaStreamCallbacks {
+  onFrame: (frame: MobileCuaStreamFrameEvent) => void;
+  onClosed: (event: MobileCuaStreamClosedEvent) => void;
+}
+
+interface ActiveMobileStream {
+  streamId: string;
+  deviceId: string;
+  params: MobileCuaStreamStartParams;
+  callbacks: MobileCuaStreamCallbacks;
+  minFrameIntervalMs: number;
+  lastSentSeq: number;
+  lastAckedSeq: number;
+  lastFrameSentAt: number;
+  inFlight: boolean;
+  stopped: boolean;
+  pendingTimer: NodeJS.Timeout | null;
+  abortController: AbortController;
+  cleanupExternalAbort?: () => void;
+}
+
 /**
  * Node-side Mobile CUA Bridge managing device discovery, policy enforcement,
  * per-device non-reentrant locking, `@mN` snapshot freshness, password redaction,
- * and sandboxed Code-Mode `script(...)` execution.
+ * sandboxed Code-Mode `script(...)` execution, 0-LLM compiled flows, and strict
+ * real-`ack` live screen streaming.
  */
 export class MobileCuaBridge {
   private policy: MobileCuaPolicy;
@@ -1221,6 +1262,8 @@ export class MobileCuaBridge {
   private readonly snapshotsByDevice = new Map<string, StoredSnapshotRecord[]>();
   private readonly screenshotsByDevice = new Map<string, StoredScreenshotRecord[]>();
   private readonly deviceCache = new Map<string, MobileCuaDeviceInfo>();
+  private readonly trajectoryStore = new MobileCuaTrajectoryStore();
+  private readonly activeStreams = new Map<string, ActiveMobileStream>();
 
   constructor(opts: MobileCuaBridgeOptions = {}) {
     this.policy = MobileCuaPolicySchema.parse(opts.policy ?? {});
@@ -1539,6 +1582,19 @@ export class MobileCuaBridge {
       ? computeMobileCuaTreeDiff(prevRecord.snapshotId, prevRecord.tree, parsed.tree)
       : undefined;
 
+    const fullSnapshotForIndex: MobileCuaSnapshotResult = {
+      snapshotId,
+      deviceId: device.deviceId,
+      platform: device.platform,
+      ...(liveFg ? { foregroundApp: liveFg } : {}),
+      ...(screenSize ? { screenSize } : {}),
+      driverUsed: captured.driverUsed,
+      tree: parsed.tree,
+      redactedPasswordCount: parsed.redactedPasswordCount,
+      nodeCount: parsed.nodeCount,
+    };
+    this.trajectoryStore.recordSnapshot(fullSnapshotForIndex);
+
     return MobileCuaSnapshotResultSchema.parse({
       snapshotId,
       deviceId: device.deviceId,
@@ -1710,6 +1766,7 @@ export class MobileCuaBridge {
       device?: MobileCuaDeviceInfo;
       onDriverCall?: () => void;
       onTypedText?: (text: string) => void;
+      recordTrajectory?: boolean;
     },
   ): Promise<MobileCuaActionResult> {
     const device = opts?.device ?? (await this.resolveDevice(params.deviceId, { signal: opts?.signal }));
@@ -1828,6 +1885,10 @@ export class MobileCuaBridge {
       },
       { signal: opts?.signal },
     );
+
+    if (opts?.recordTrajectory !== false) {
+      this.trajectoryStore.recordAction(params);
+    }
 
     let finalSnapshot: MobileCuaSnapshotResult | undefined;
     let finalScreenshot: MobileCuaScreenshotResult | undefined;
@@ -2214,7 +2275,360 @@ export class MobileCuaBridge {
     });
   }
 
+  /**
+   * Returns recent secret-free recorded mobile actions for a device.
+   */
+  public getTrajectory(deviceId: string, maxEntries?: number): MobileCuaTrajectoryEntry[] {
+    return this.trajectoryStore.getTrajectory(deviceId, maxEntries);
+  }
+
+  /**
+   * Compiles the recent secret-free trajectory for a device into a parameterized, validated
+   * `MobileCuaFlow` with ranked stable locators and zero `@mN` references.
+   */
+  public async compileFlow(
+    rawParams: MobileCuaFlowCompileInput,
+    opts?: { signal?: AbortSignal },
+  ): Promise<MobileCuaFlow> {
+    const params = MobileCuaFlowCompileParamsSchema.parse(rawParams);
+    return this.withDeviceLock(params.deviceId, async () => {
+      const device = await this.resolveDevice(params.deviceId, { signal: opts?.signal });
+      this.assertOperationAllowed(device, "read");
+      const trajectory = this.trajectoryStore.getTrajectory(
+        device.deviceId,
+        params.maxTrajectoryEntries,
+      );
+      return compileMobileCuaFlow(params, {
+        platform: device.platform,
+        foregroundApp: device.foregroundApp,
+        trajectory,
+      });
+    });
+  }
+
+  /**
+   * Executes a compiled `MobileCuaFlow` with 0 LLM turns and 0 Worker spawns inside ONE
+   * outer `withDeviceLock(deviceId)` (zero re-entrant deadlock).
+   */
+  public async runFlow(
+    rawParams: MobileCuaFlowRunInput,
+    opts?: { signal?: AbortSignal },
+  ): Promise<MobileCuaFlowRunResult> {
+    const params = MobileCuaFlowRunParamsSchema.parse(rawParams);
+    return this.withDeviceLock(params.deviceId, async () => {
+      const device = await this.resolveDevice(params.deviceId, { signal: opts?.signal });
+      this.assertOperationAllowed(device, "write");
+
+      let driverCalls = 0;
+      let lastDriverUsed: MobileCuaDriverKind = device.driver;
+
+      const redactWithSecrets = (text: string, extraSecrets: ReadonlySet<string>): string =>
+        scrubSensitiveString(text, [...extraSecrets]);
+
+      const scrubFlowError = (err: unknown, extraSecrets: ReadonlySet<string>): Error => {
+        if (err instanceof MobileCuaError) {
+          const safeMsg = redactWithSecrets(err.message, extraSecrets);
+          return safeMsg === err.message ? err : new MobileCuaError(err.code, safeMsg, err.details);
+        }
+        if (err instanceof Error) {
+          const safeMsg = redactWithSecrets(err.message, extraSecrets);
+          if (safeMsg === err.message) return err;
+          const wrapped = new Error(safeMsg);
+          wrapped.name = err.name;
+          return wrapped;
+        }
+        return new Error(redactWithSecrets(String(err), extraSecrets));
+      };
+
+      return executeMobileCuaFlow(
+        params,
+        device,
+        {
+          takeSnapshot: async (snapParams) => {
+            const snap = await this.snapshotUnlocked(snapParams, {
+              signal: opts?.signal,
+              device,
+              onDriverCall: () => {
+                driverCalls += 1;
+              },
+            });
+            lastDriverUsed = snap.driverUsed;
+            return snap;
+          },
+          takeScreenshot: async (shotParams) => {
+            const shot = await this.screenshotUnlocked(shotParams, {
+              signal: opts?.signal,
+              device,
+              onDriverCall: () => {
+                driverCalls += 1;
+              },
+            });
+            lastDriverUsed = shot.driverUsed;
+            return shot;
+          },
+          executeAction: async (actParams) => {
+            const res = await this.actionUnlocked(actParams, {
+              signal: opts?.signal,
+              device,
+              recordTrajectory: false,
+              onDriverCall: () => {
+                driverCalls += 1;
+              },
+            });
+            lastDriverUsed = res.driverUsed;
+            return res;
+          },
+          getForegroundApp: async () => {
+            if (!this.backend.getForegroundApp) {
+              return device.foregroundApp;
+            }
+            driverCalls += 1;
+            const fg = await this.backend
+              .getForegroundApp(device, { signal: opts?.signal })
+              .catch(() => device.foregroundApp);
+            if (fg) {
+              this.assertOperationAllowed({ ...device, foregroundApp: fg }, "write");
+            }
+            return fg;
+          },
+          getDriverCallCount: () => driverCalls,
+          getLastDriverUsed: () => lastDriverUsed,
+          redactText: redactWithSecrets,
+          scrubError: scrubFlowError,
+          extractErrorCode: extractMobileCuaErrorCodeFromUnknown,
+        },
+        { signal: opts?.signal },
+      );
+    });
+  }
+
+  // ---------- Strict Real-`ack` Live Mobile Screen Streaming ----------
+
+  /**
+   * Starts a strict real-`ack` paced live screen stream for a single viewer (`streamId`).
+   * Emits frame `seq = 1` immediately upon start, then STRICTLY WAITS for matching real
+   * `ackStream(streamId, seq)` before capturing and emitting `seq + 1` (ZERO synthetic acks!).
+   */
+  public async startStream(
+    rawParams: MobileCuaStreamStartInput,
+    callbacks: MobileCuaStreamCallbacks,
+    opts?: { signal?: AbortSignal },
+  ): Promise<{ streamId: string; deviceId: string; maxFps: number; format: "jpeg" | "png" }> {
+    const params = MobileCuaStreamStartParamsSchema.parse(rawParams);
+    if (this.activeStreams.has(params.streamId)) {
+      this.stopStream(params.streamId, "replaced");
+    }
+
+    const device = await this.resolveDevice(params.deviceId, { signal: opts?.signal });
+    this.assertOperationAllowed(device, "screenshot");
+
+    const abortController = new AbortController();
+    let cleanupExternalAbort: (() => void) | undefined;
+    if (opts?.signal) {
+      const onExternalAbort = () => {
+        this.stopStream(params.streamId, "aborted");
+      };
+      if (opts.signal.aborted) {
+        abortController.abort();
+        throw new Error("Mobile stream start aborted");
+      }
+      opts.signal.addEventListener("abort", onExternalAbort, { once: true });
+      cleanupExternalAbort = () => opts.signal?.removeEventListener("abort", onExternalAbort);
+    }
+
+    const stream: ActiveMobileStream = {
+      streamId: params.streamId,
+      deviceId: device.deviceId,
+      params,
+      callbacks,
+      minFrameIntervalMs: Math.max(1, Math.floor(1000 / params.maxFps)),
+      lastSentSeq: 0,
+      lastAckedSeq: 0,
+      lastFrameSentAt: 0,
+      inFlight: false,
+      stopped: false,
+      pendingTimer: null,
+      abortController,
+      cleanupExternalAbort,
+    };
+    this.activeStreams.set(params.streamId, stream);
+
+    // Emit frame seq=1 immediately; subsequent frames ONLY fire after real ackStream(streamId, seq).
+    await this.captureAndEmitStreamFrame(stream);
+
+    return {
+      streamId: params.streamId,
+      deviceId: device.deviceId,
+      maxFps: params.maxFps,
+      format: params.format,
+    };
+  }
+
+  /**
+   * Delivers a genuine client `ack` for `seq`. ONLY when `seq === stream.lastSentSeq` (and not
+   * previously acked) schedules capture of frame `seq + 1` respecting `1000 / maxFps`.
+   */
+  public ackStream(streamId: string, seq: number): boolean {
+    const stream = this.activeStreams.get(streamId);
+    if (!stream || stream.stopped) return false;
+    if (!Number.isInteger(seq) || seq < 1) return false;
+    if (seq !== stream.lastSentSeq || stream.lastAckedSeq >= seq) {
+      return false;
+    }
+    stream.lastAckedSeq = seq;
+    if (stream.pendingTimer || stream.inFlight) {
+      return true;
+    }
+
+    const elapsed = Date.now() - stream.lastFrameSentAt;
+    const delayMs = Math.max(0, stream.minFrameIntervalMs - elapsed);
+    if (delayMs === 0) {
+      queueMicrotask(() => {
+        void this.captureAndEmitStreamFrame(stream);
+      });
+    } else {
+      stream.pendingTimer = setTimeout(() => {
+        stream.pendingTimer = null;
+        void this.captureAndEmitStreamFrame(stream);
+      }, delayMs);
+      stream.pendingTimer.unref?.();
+    }
+    return true;
+  }
+
+  public stopStream(streamId: string, reason = "stopped"): boolean {
+    const stream = this.activeStreams.get(streamId);
+    if (!stream) return false;
+    return this.terminateStream(stream, reason, true);
+  }
+
+  public hasActiveStream(streamId: string): boolean {
+    const stream = this.activeStreams.get(streamId);
+    return Boolean(stream && !stream.stopped);
+  }
+
+  public stopAllStreams(reason = "stopped"): void {
+    for (const stream of [...this.activeStreams.values()]) {
+      this.terminateStream(stream, reason, true);
+    }
+  }
+
+  private terminateStream(
+    stream: ActiveMobileStream,
+    reason: string,
+    emitClosed: boolean,
+  ): boolean {
+    if (stream.stopped) return false;
+    stream.stopped = true;
+    this.activeStreams.delete(stream.streamId);
+    if (stream.pendingTimer) {
+      clearTimeout(stream.pendingTimer);
+      stream.pendingTimer = null;
+    }
+    stream.cleanupExternalAbort?.();
+    stream.cleanupExternalAbort = undefined;
+    try {
+      stream.abortController.abort();
+    } catch {
+      // ignore
+    }
+    if (emitClosed) {
+      try {
+        stream.callbacks.onClosed(
+          MobileCuaStreamClosedEventSchema.parse({
+            streamId: stream.streamId,
+            deviceId: stream.deviceId,
+            reason,
+          }),
+        );
+      } catch {
+        // ignore callback errors
+      }
+    }
+    return true;
+  }
+
+  private async captureAndEmitStreamFrame(stream: ActiveMobileStream): Promise<void> {
+    if (stream.stopped || stream.inFlight) return;
+    stream.inFlight = true;
+    try {
+      await this.withDeviceLock(stream.deviceId, async () => {
+        if (stream.stopped) return;
+        const device = await this.resolveDevice(stream.deviceId, {
+          signal: stream.abortController.signal,
+        });
+        if (stream.stopped) return;
+
+        // Fail-closed foreground password-manager / authenticator & policy cutoff before every frame!
+        const evalRes = evaluateMobileCuaPolicy(this.policy, { device }, "screenshot");
+        if (!evalRes.allowed) {
+          const closeReason =
+            evalRes.reason === "APP_DENYLISTED"
+              ? "app_denylisted"
+              : (evalRes.reason ?? "policy_denied").toLowerCase();
+          this.terminateStream(stream, closeReason, true);
+          return;
+        }
+
+        const shot = await this.screenshotUnlocked(
+          MobileCuaScreenshotParamsSchema.parse({
+            deviceId: device.deviceId,
+            format: stream.params.format,
+            quality: stream.params.quality,
+            maxWidth: stream.params.maxWidth,
+          }),
+          {
+            signal: stream.abortController.signal,
+            device,
+          },
+        );
+        if (stream.stopped) return;
+
+        // Double-check foregroundApp returned by driver alongside the frame
+        if (shot.foregroundApp && isHardDenylistedMobileApp(shot.foregroundApp)) {
+          this.terminateStream(stream, "app_denylisted", true);
+          return;
+        }
+
+        stream.lastSentSeq += 1;
+        stream.lastFrameSentAt = Date.now();
+        const width = shot.imageSizePx?.width ?? shot.screenSize?.width ?? stream.params.maxWidth;
+        const height =
+          shot.imageSizePx?.height ??
+          shot.screenSize?.height ??
+          Math.max(1, Math.round((width * 16) / 9));
+
+        const frameEvent = MobileCuaStreamFrameEventSchema.parse({
+          streamId: stream.streamId,
+          deviceId: shot.deviceId,
+          seq: stream.lastSentSeq,
+          mimeType: shot.mimeType,
+          dataBase64: shot.base64,
+          width,
+          height,
+          timestampMs: stream.lastFrameSentAt,
+        });
+        stream.callbacks.onFrame(frameEvent);
+      });
+    } catch (err) {
+      if (!stream.stopped) {
+        const code = extractMobileCuaErrorCodeFromUnknown(err);
+        const closeReason =
+          code === "APP_DENYLISTED"
+            ? "app_denylisted"
+            : code
+              ? code.toLowerCase()
+              : "capture_error";
+        this.terminateStream(stream, closeReason, true);
+      }
+    } finally {
+      stream.inFlight = false;
+    }
+  }
+
   public async dispose(): Promise<void> {
+    this.stopAllStreams("bridge_disposed");
+    this.trajectoryStore.clearAll();
     this.snapshotsByDevice.clear();
     this.screenshotsByDevice.clear();
     this.deviceCache.clear();

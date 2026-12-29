@@ -556,6 +556,11 @@ export function registerDevicesAndSyncRoutes(app: Hono, ctx: HubContext): void {
       4001,
       "DEVICE_REVOKED",
     );
+    const closedMobileSockets = ctx.mobileStream.disconnectDevice(
+      deviceId,
+      4001,
+      "DEVICE_REVOKED",
+    );
     const closedPtySockets = ctx.ptyProxy.disconnectDevice(deviceId, 4001, "DEVICE_REVOKED");
 
     return c.json({
@@ -563,6 +568,7 @@ export function registerDevicesAndSyncRoutes(app: Hono, ctx: HubContext): void {
       device: revoked,
       closedUiSockets,
       closedBrowserSockets,
+      closedMobileSockets,
       closedPtySockets,
       relayPeerRevoked: Boolean(matchingPeer),
     });

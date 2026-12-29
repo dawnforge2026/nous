@@ -512,3 +512,461 @@ export const MobileCuaPreflightResultSchema = z.object({
   sensitiveCategory: MobileCuaSensitiveCategorySchema.optional(),
 });
 export type MobileCuaPreflightResult = z.infer<typeof MobileCuaPreflightResultSchema>;
+
+// ---------- 0-LLM Compiled Mobile CUA Flows (PR-2) ----------
+
+export const MOBILE_CUA_FLOW_SLUG_REGEX = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+export const MOBILE_CUA_EPHEMERAL_REF_REGEX = /^@m\d+$/i;
+export const MOBILE_CUA_FLOW_INPUT_KEY_REGEX = /^[a-zA-Z_][a-zA-Z0-9_-]{0,63}$/;
+export const MOBILE_CUA_FLOW_SAVE_AS_REGEX = /^[a-zA-Z_][a-zA-Z0-9_-]{0,63}$/;
+
+export const MobileCuaFlowNormPointSchema = z.object({
+  x: z.number().min(0).max(1),
+  y: z.number().min(0).max(1),
+});
+export type MobileCuaFlowNormPoint = z.infer<typeof MobileCuaFlowNormPointSchema>;
+
+export const MobileCuaFlowLocatorStrategySchema = z.enum([
+  "resource_id",
+  "accessibility_id",
+  "role_text",
+  "role_text_contains",
+  "role_desc",
+  "path_roles",
+  "screen_norm_point",
+]);
+export type MobileCuaFlowLocatorStrategy = z.infer<typeof MobileCuaFlowLocatorStrategySchema>;
+
+export const MobileCuaFlowLocatorSchema = z
+  .object({
+    strategy: MobileCuaFlowLocatorStrategySchema,
+    resourceId: z.string().trim().min(1).max(256).optional(),
+    accessibilityId: z.string().trim().min(1).max(256).optional(),
+    role: z.string().trim().min(1).max(128).optional(),
+    text: z.string().trim().min(1).max(256).optional(),
+    textContains: z.string().trim().min(1).max(256).optional(),
+    contentDescContains: z.string().trim().min(1).max(256).optional(),
+    rolePath: z.array(z.string().trim().min(1).max(128)).min(1).max(24).optional(),
+    index: z.number().int().min(0).max(100).optional(),
+    pointNorm: MobileCuaFlowNormPointSchema.optional(),
+  })
+  .superRefine((loc, ctx) => {
+    const rejectEphemeralRef = (val: string | undefined, path: (string | number)[]): void => {
+      if (val !== undefined && MOBILE_CUA_EPHEMERAL_REF_REGEX.test(val.trim())) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path,
+          message: `Ephemeral element ref "${val}" is not allowed in stable Mobile CUA flow locators`,
+        });
+      }
+    };
+
+    rejectEphemeralRef(loc.resourceId, ["resourceId"]);
+    rejectEphemeralRef(loc.accessibilityId, ["accessibilityId"]);
+    rejectEphemeralRef(loc.role, ["role"]);
+    rejectEphemeralRef(loc.text, ["text"]);
+    rejectEphemeralRef(loc.textContains, ["textContains"]);
+    rejectEphemeralRef(loc.contentDescContains, ["contentDescContains"]);
+    if (loc.rolePath) {
+      loc.rolePath.forEach((segment, idx) => rejectEphemeralRef(segment, ["rolePath", idx]));
+    }
+
+    if (loc.pointNorm !== undefined && loc.strategy !== "screen_norm_point") {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["pointNorm"],
+        message: 'pointNorm is only allowed when strategy is "screen_norm_point"',
+      });
+    }
+
+    switch (loc.strategy) {
+      case "resource_id":
+        if (!loc.resourceId) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: ["resourceId"],
+            message: 'Locator strategy "resource_id" requires resourceId',
+          });
+        }
+        break;
+      case "accessibility_id":
+        if (!loc.accessibilityId) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: ["accessibilityId"],
+            message: 'Locator strategy "accessibility_id" requires accessibilityId',
+          });
+        }
+        break;
+      case "role_text":
+        if (!loc.role) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: ["role"],
+            message: 'Locator strategy "role_text" requires role',
+          });
+        }
+        if (!loc.text) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: ["text"],
+            message: 'Locator strategy "role_text" requires text',
+          });
+        }
+        break;
+      case "role_text_contains":
+        if (!loc.role) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: ["role"],
+            message: 'Locator strategy "role_text_contains" requires role',
+          });
+        }
+        if (!loc.textContains) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: ["textContains"],
+            message: 'Locator strategy "role_text_contains" requires textContains',
+          });
+        }
+        break;
+      case "role_desc":
+        if (!loc.role) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: ["role"],
+            message: 'Locator strategy "role_desc" requires role',
+          });
+        }
+        if (!loc.contentDescContains) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: ["contentDescContains"],
+            message: 'Locator strategy "role_desc" requires contentDescContains',
+          });
+        }
+        break;
+      case "path_roles":
+        if (!loc.rolePath || loc.rolePath.length === 0) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: ["rolePath"],
+            message: 'Locator strategy "path_roles" requires rolePath',
+          });
+        }
+        break;
+      case "screen_norm_point":
+        if (!loc.pointNorm) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: ["pointNorm"],
+            message: 'Locator strategy "screen_norm_point" requires pointNorm',
+          });
+        }
+        break;
+    }
+  });
+export type MobileCuaFlowLocator = z.infer<typeof MobileCuaFlowLocatorSchema>;
+
+/**
+ * Strictly allowlisted compiled Mobile CUA flow step operations
+ * (explicitly excludes `launch_app`, `stop_app`, `open_url`, and `script`).
+ */
+export const MobileCuaFlowStepOpSchema = z.enum([
+  "tap",
+  "double_tap",
+  "long_press",
+  "swipe",
+  "type_text",
+  "press_key",
+  "back",
+  "home",
+  "wait_for",
+  "read_value",
+  "sleep",
+]);
+export type MobileCuaFlowStepOp = z.infer<typeof MobileCuaFlowStepOpSchema>;
+
+export const MobileCuaFlowInputValueSchema = z.union([z.string(), z.number(), z.boolean()]);
+export type MobileCuaFlowInputValue = z.infer<typeof MobileCuaFlowInputValueSchema>;
+
+export const MobileCuaFlowInputFieldSchema = z.object({
+  key: z.string().regex(MOBILE_CUA_FLOW_INPUT_KEY_REGEX),
+  label: z.string().trim().min(1).max(120).optional(),
+  type: z.enum(["string", "number", "boolean", "select"]).default("string"),
+  required: z.boolean().default(true),
+  defaultValue: MobileCuaFlowInputValueSchema.optional(),
+  options: z.array(z.string().min(1)).max(64).optional(),
+  sensitive: z.boolean().optional(),
+});
+export type MobileCuaFlowInputField = z.infer<typeof MobileCuaFlowInputFieldSchema>;
+
+export const MobileCuaFlowStepSchema = z
+  .object({
+    id: z.string().trim().min(1).max(64),
+    op: MobileCuaFlowStepOpSchema,
+    locators: z.array(MobileCuaFlowLocatorSchema).min(1).max(6).optional(),
+    value: z.string().optional(),
+    key: z.string().trim().min(1).max(64).optional(),
+    direction: MobileCuaSwipeDirectionSchema.optional(),
+    endPointNorm: MobileCuaFlowNormPointSchema.optional(),
+    durationMs: z.number().int().min(50).max(5_000).optional(),
+    gone: z.boolean().optional(),
+    saveAs: z.string().regex(MOBILE_CUA_FLOW_SAVE_AS_REGEX).optional(),
+    optional: z.boolean().default(false),
+    timeoutMs: z.number().int().min(50).max(15_000).optional(),
+    sleepMs: z.number().int().min(0).max(5_000).optional(),
+  })
+  .superRefine((step, ctx) => {
+    if (
+      (step.op === "tap" ||
+        step.op === "double_tap" ||
+        step.op === "long_press" ||
+        step.op === "wait_for" ||
+        step.op === "read_value") &&
+      (!step.locators || step.locators.length === 0)
+    ) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["locators"],
+        message: `Step op "${step.op}" requires at least one stable locator`,
+      });
+    }
+    if (step.op === "type_text" && step.value === undefined) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["value"],
+        message: 'Step op "type_text" requires value',
+      });
+    }
+    if (step.op === "press_key" && !step.key) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["key"],
+        message: 'Step op "press_key" requires key',
+      });
+    }
+    if (step.op === "swipe" && !step.direction && (!step.locators || !step.endPointNorm)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["direction"],
+        message: 'Step op "swipe" requires direction or both locators and endPointNorm',
+      });
+    }
+    if (step.op === "read_value" && !step.saveAs) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["saveAs"],
+        message: 'Step op "read_value" requires saveAs',
+      });
+    }
+  });
+export type MobileCuaFlowStep = z.infer<typeof MobileCuaFlowStepSchema>;
+export type MobileCuaFlowStepInput = z.input<typeof MobileCuaFlowStepSchema>;
+
+export const MobileCuaFlowAssertionKindSchema = z.enum([
+  "foreground_app_equals",
+  "element_visible",
+  "element_hidden",
+  "element_text_contains",
+  "output_non_empty",
+]);
+export type MobileCuaFlowAssertionKind = z.infer<typeof MobileCuaFlowAssertionKindSchema>;
+
+export const MobileCuaFlowAssertionSchema = z
+  .object({
+    kind: MobileCuaFlowAssertionKindSchema,
+    locators: z.array(MobileCuaFlowLocatorSchema).min(1).max(6).optional(),
+    expected: z.string().optional(),
+    outputKey: z.string().trim().min(1).max(64).optional(),
+    timeoutMs: z.number().int().min(50).max(15_000).optional(),
+  })
+  .superRefine((assertion, ctx) => {
+    if (
+      (assertion.kind === "element_visible" ||
+        assertion.kind === "element_hidden" ||
+        assertion.kind === "element_text_contains") &&
+      (!assertion.locators || assertion.locators.length === 0)
+    ) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["locators"],
+        message: `Assertion "${assertion.kind}" requires at least one stable locator`,
+      });
+    }
+    if (
+      (assertion.kind === "foreground_app_equals" ||
+        assertion.kind === "element_text_contains") &&
+      (assertion.expected === undefined || assertion.expected.length === 0)
+    ) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["expected"],
+        message: `Assertion "${assertion.kind}" requires non-empty expected string`,
+      });
+    }
+    if (assertion.kind === "output_non_empty" && !assertion.outputKey) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["outputKey"],
+        message: 'Assertion "output_non_empty" requires outputKey',
+      });
+    }
+  });
+export type MobileCuaFlowAssertion = z.infer<typeof MobileCuaFlowAssertionSchema>;
+
+export const MobileCuaFlowMetadataSchema = z.object({
+  compiledFromTrajectory: z.boolean().optional(),
+  createdAt: z.number().int().nonnegative().optional(),
+  updatedAt: z.number().int().nonnegative().optional(),
+  healCount: z.number().int().nonnegative().optional(),
+  lastHealedStepId: z.string().min(1).max(64).optional(),
+});
+export type MobileCuaFlowMetadata = z.infer<typeof MobileCuaFlowMetadataSchema>;
+
+export const MobileCuaFlowPlatformSchema = z.enum(["android", "ios", "any"]);
+export type MobileCuaFlowPlatform = z.infer<typeof MobileCuaFlowPlatformSchema>;
+
+export const MobileCuaFlowSchema = z.object({
+  slug: z.string().regex(MOBILE_CUA_FLOW_SLUG_REGEX),
+  version: z.number().int().min(1).default(1),
+  title: z.string().trim().min(1).max(200),
+  description: z.string().max(2000).optional(),
+  platform: MobileCuaFlowPlatformSchema.default("any"),
+  appId: z.string().trim().min(1).max(256).optional(),
+  inputs: z.array(MobileCuaFlowInputFieldSchema).max(32).default([]),
+  steps: z.array(MobileCuaFlowStepSchema).min(1).max(80),
+  assertions: z.array(MobileCuaFlowAssertionSchema).max(20).default([]),
+  metadata: MobileCuaFlowMetadataSchema.optional(),
+});
+export type MobileCuaFlow = z.infer<typeof MobileCuaFlowSchema>;
+export type MobileCuaFlowInput = z.input<typeof MobileCuaFlowSchema>;
+
+export const MobileCuaFlowRecordSchema = MobileCuaFlowSchema.extend({
+  path: z.string().min(1).optional(),
+});
+export type MobileCuaFlowRecord = z.infer<typeof MobileCuaFlowRecordSchema>;
+
+export const MobileCuaFlowRunParamsSchema = z.object({
+  deviceId: z.string().trim().min(1),
+  flow: MobileCuaFlowSchema,
+  inputs: z.record(z.string(), MobileCuaFlowInputValueSchema).optional(),
+  startStepIndex: z.number().int().min(0).default(0),
+  timeoutMs: z.number().int().min(1_000).max(60_000).default(45_000),
+  finalObserve: MobileCuaFinalObserveSchema.default("delta_snapshot"),
+  snapshotMaxDepth: z.number().int().min(1).max(24).optional(),
+  snapshotInteractiveOnly: z.boolean().optional(),
+  screenshotFormat: z.enum(["jpeg", "png"]).optional(),
+  screenshotQuality: z.number().int().min(30).max(95).optional(),
+  screenshotMaxWidth: z.number().int().min(320).max(1920).optional(),
+});
+export type MobileCuaFlowRunParams = z.infer<typeof MobileCuaFlowRunParamsSchema>;
+export type MobileCuaFlowRunInput = z.input<typeof MobileCuaFlowRunParamsSchema>;
+
+export const MobileCuaFlowHealContextSchema = z.object({
+  failedStepIndex: z.number().int().min(0),
+  failedStepId: z.string().min(1).max(64).optional(),
+  op: z.string().min(1),
+  error: z.string().min(1),
+  triedLocators: z.array(z.string()),
+  recoverySnapshot: MobileCuaSnapshotResultSchema.optional(),
+});
+export type MobileCuaFlowHealContext = z.infer<typeof MobileCuaFlowHealContextSchema>;
+
+export const MobileCuaFlowRunResultSchema = z.object({
+  status: z.enum(["completed", "needs_heal"]),
+  slug: z.string().regex(MOBILE_CUA_FLOW_SLUG_REGEX),
+  version: z.number().int().min(1),
+  deviceId: z.string().min(1),
+  platform: MobileCuaPlatformSchema,
+  kind: MobileCuaDeviceKindSchema,
+  foregroundApp: z.string().optional(),
+  stepsExecuted: z.number().int().nonnegative(),
+  totalSteps: z.number().int().positive(),
+  assertionsPassed: z.number().int().nonnegative(),
+  totalAssertions: z.number().int().nonnegative(),
+  driverCalls: z.number().int().nonnegative(),
+  durationMs: z.number().int().nonnegative(),
+  outputs: z.record(z.string(), z.unknown()).default({}),
+  stateSummary: MobileCuaStateSummarySchema,
+  finalSnapshot: MobileCuaSnapshotResultSchema.optional(),
+  finalScreenshot: MobileCuaScreenshotResultSchema.optional(),
+  healContext: MobileCuaFlowHealContextSchema.optional(),
+});
+export type MobileCuaFlowRunResult = z.infer<typeof MobileCuaFlowRunResultSchema>;
+
+export const MobileCuaFlowCompileParamsSchema = z.object({
+  deviceId: z.string().trim().min(1),
+  slug: z.string().regex(MOBILE_CUA_FLOW_SLUG_REGEX),
+  title: z.string().trim().min(1).max(200).optional(),
+  description: z.string().max(2000).optional(),
+  appId: z.string().trim().min(1).max(256).optional(),
+  inputs: z.array(MobileCuaFlowInputFieldSchema).max(32).optional(),
+  maxTrajectoryEntries: z.number().int().min(1).max(64).default(64),
+  assertions: z.array(MobileCuaFlowAssertionSchema).max(20).optional(),
+});
+export type MobileCuaFlowCompileParams = z.infer<typeof MobileCuaFlowCompileParamsSchema>;
+export type MobileCuaFlowCompileInput = z.input<typeof MobileCuaFlowCompileParamsSchema>;
+
+export const MobileCuaFlowHealParamsSchema = z.object({
+  slug: z.string().regex(MOBILE_CUA_FLOW_SLUG_REGEX),
+  stepId: z.string().trim().min(1).max(64).optional(),
+  stepIndex: z.number().int().min(0).optional(),
+  locators: z.array(MobileCuaFlowLocatorSchema).min(1).max(6),
+  expectedVersion: z.number().int().min(1).optional(),
+  replayRemaining: z.boolean().default(false),
+  deviceId: z.string().trim().min(1).optional(),
+  inputs: z.record(z.string(), MobileCuaFlowInputValueSchema).optional(),
+  finalObserve: MobileCuaFinalObserveSchema.optional(),
+});
+export type MobileCuaFlowHealParams = z.infer<typeof MobileCuaFlowHealParamsSchema>;
+export type MobileCuaFlowHealInput = z.input<typeof MobileCuaFlowHealParamsSchema>;
+
+// ---------- Strict Real-`ack` Live Mobile Screen Streaming (PR-2) ----------
+
+export const MobileCuaStreamStartParamsSchema = z.object({
+  streamId: z.string().trim().min(1).max(128),
+  deviceId: z.string().trim().min(1),
+  maxFps: z.number().int().min(1).max(15).default(5),
+  quality: z.number().int().min(30).max(90).default(70),
+  maxWidth: z.number().int().min(320).max(1280).default(720),
+  format: z.enum(["jpeg", "png"]).default("jpeg"),
+});
+export type MobileCuaStreamStartParams = z.infer<typeof MobileCuaStreamStartParamsSchema>;
+export type MobileCuaStreamStartInput = z.input<typeof MobileCuaStreamStartParamsSchema>;
+
+export const MobileCuaStreamAckParamsSchema = z.object({
+  streamId: z.string().trim().min(1).max(128),
+  seq: z.number().int().min(1),
+});
+export type MobileCuaStreamAckParams = z.infer<typeof MobileCuaStreamAckParamsSchema>;
+
+export const MobileCuaStreamStopParamsSchema = z.object({
+  streamId: z.string().trim().min(1).max(128),
+});
+export type MobileCuaStreamStopParams = z.infer<typeof MobileCuaStreamStopParamsSchema>;
+
+export const MobileCuaStreamFrameEventSchema = z.object({
+  streamId: z.string().min(1),
+  deviceId: z.string().min(1),
+  seq: z.number().int().min(1),
+  mimeType: z.enum(["image/jpeg", "image/png"]),
+  dataBase64: z.string().min(1),
+  width: z.number().int().positive(),
+  height: z.number().int().positive(),
+  timestampMs: z.number().int().nonnegative(),
+});
+export type MobileCuaStreamFrameEvent = z.infer<typeof MobileCuaStreamFrameEventSchema>;
+
+export const MobileCuaStreamClosedEventSchema = z.object({
+  streamId: z.string().min(1),
+  deviceId: z.string().min(1),
+  reason: z.string().min(1),
+});
+export type MobileCuaStreamClosedEvent = z.infer<typeof MobileCuaStreamClosedEventSchema>;
+
+export const MobileCuaStreamClientControlSchema = z.object({
+  type: z.literal("ack"),
+  seq: z.number().int().min(1),
+});
+export type MobileCuaStreamClientControl = z.infer<typeof MobileCuaStreamClientControlSchema>;
