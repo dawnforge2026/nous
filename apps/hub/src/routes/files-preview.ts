@@ -1,15 +1,30 @@
 import type { Context, Hono } from "hono";
+import { z } from "zod";
 import type { NodeRecord } from "@nous/core-engine";
 import type { HubContext } from "../context.js";
-import { normalizeMimeBase, sanitizeDownloadFilename } from "../utils/http-helpers.js";
+import {
+  normalizeMimeBase,
+  parseJsonObjectBody,
+  sanitizeDownloadFilename,
+} from "../utils/http-helpers.js";
 import {
   hasGitPathSegment,
+  isAbsoluteRemotePath,
+  isFilesystemRootPath,
   isPathPlatformCompatible,
   isUnderRemoteRoot,
   joinRemotePath,
   normalizeRemotePath,
 } from "../utils/path-git.js";
 import { NodeNotConnectedError } from "../ws/node-bridge.js";
+
+const FileOpenExternalBodySchema = z.object({
+  path: z.string().optional(),
+  cwd: z.string().optional(),
+  app: z.enum(["vscode", "default"]).optional(),
+  line: z.number().finite().min(1).optional(),
+  column: z.number().finite().min(1).optional(),
+});
 
 export type FilePreviewKind = "markdown" | "text" | "image" | "pdf" | "binary";
 
@@ -45,20 +60,15 @@ const SAFE_RAW_INLINE_MIMES = new Set([
   "image/jpeg",
   "image/webp",
   "image/gif",
-  "image/svg+xml",
   "image/bmp",
   "image/x-icon",
   "image/avif",
-  "application/pdf",
   "text/plain",
   "text/markdown",
 ]);
 
 function isAbsoluteForPlatform(platform: string, rawPath: string): boolean {
-  if (platform === "win32") {
-    return /^[a-zA-Z]:[\\/]/.test(rawPath) || rawPath.startsWith("\\\\");
-  }
-  return rawPath.startsWith("/");
+  return isAbsoluteRemotePath(platform, rawPath);
 }
 
 function resolvePreviewAllowedRoots(
@@ -75,30 +85,34 @@ function resolvePreviewAllowedRoots(
 
   // Fail-closed when node.allowedRoots is empty: allow only registered projects, worktrees,
   // active session worktrees/cwds, or registered bot homeDirs belonging to this node.
+  // Never promote a filesystem root (`/`, `C:\`, UNC share root) into knownRoots.
   const knownRoots: string[] = [];
+  const pushSafeKnownRoot = (rawRoot: string | null | undefined) => {
+    const trimmed = rawRoot?.trim();
+    if (!trimmed) return;
+    if (!isPathPlatformCompatible(node.platform, trimmed)) return;
+    if (!isAbsoluteForPlatform(node.platform, trimmed)) return;
+    if (isFilesystemRootPath(node.platform, trimmed)) return;
+    knownRoots.push(trimmed);
+  };
   for (const project of ctx.orchestrator.listProjects()) {
-    if (project.nodeId === node.id && project.repoPath.trim()) {
-      knownRoots.push(project.repoPath);
+    if (project.nodeId === node.id) {
+      pushSafeKnownRoot(project.repoPath);
     }
   }
   for (const wt of ctx.orchestrator.listWorktrees()) {
-    if (wt.nodeId === node.id && wt.status !== "cleaned" && wt.worktreePath.trim()) {
-      knownRoots.push(wt.worktreePath);
+    if (wt.nodeId === node.id && wt.status !== "cleaned") {
+      pushSafeKnownRoot(wt.worktreePath);
     }
   }
   for (const sess of ctx.orchestrator.listSessions()) {
     if (sess.nodeId !== node.id || sess.archived || sess.status === "closed") continue;
-    if (sess.worktreePath?.trim()) {
-      knownRoots.push(sess.worktreePath);
-    }
-    const lastCwd = ctx.sessionLastCwd.get(sess.id);
-    if (lastCwd?.trim()) {
-      knownRoots.push(lastCwd);
-    }
+    pushSafeKnownRoot(sess.worktreePath);
+    pushSafeKnownRoot(ctx.sessionLastCwd.get(sess.id));
   }
   for (const bot of ctx.orchestrator.listBots()) {
-    if (bot.defaultNodeId === node.id && bot.homeDir?.trim()) {
-      knownRoots.push(bot.homeDir);
+    if (bot.defaultNodeId === node.id) {
+      pushSafeKnownRoot(bot.homeDir);
     }
   }
 
@@ -172,6 +186,14 @@ function validateAndAuthorizePath(
         status: 400,
         error: "MISSING_CWD",
         message: "Relative file path requires cwd or a session with a working directory",
+      };
+    }
+    if (!isAbsoluteForPlatform(node.platform, cwd)) {
+      return {
+        ok: false,
+        status: 400,
+        error: "INVALID_PATH",
+        message: `cwd "${cwd}" must be an absolute path for platform "${node.platform}"`,
       };
     }
     candidate = normalizeRemotePath(node.platform, joinRemotePath(node.platform, cwd, path));
@@ -463,8 +485,21 @@ export function registerFilesPreviewRoutes(app: Hono, ctx: HubContext): void {
 
   app.post("/api/v1/nodes/:nodeId/files/open", async (c) => {
     const nodeId = c.req.param("nodeId");
-    const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
-    return await handleOpenExternal(c, nodeId, body);
+    const parsedObj = await parseJsonObjectBody(c);
+    if (!parsedObj.ok) return parsedObj.response;
+    const validated = FileOpenExternalBodySchema.safeParse(parsedObj.value);
+    if (!validated.success) {
+      return c.json(
+        {
+          error: "VALIDATION_ERROR",
+          message: validated.error.issues
+            .map((i) => `${i.path.join(".") || "body"}: ${i.message}`)
+            .join("; "),
+        },
+        400,
+      );
+    }
+    return await handleOpenExternal(c, nodeId, validated.data);
   });
 
   // Session-scoped universal file preview routes (works with or without a git worktree!)
@@ -497,12 +532,25 @@ export function registerFilesPreviewRoutes(app: Hono, ctx: HubContext): void {
 
   app.post("/api/v1/sessions/:id/files/open", async (c) => {
     const sessionId = c.req.param("id");
-    const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
-    const explicitCwd = typeof body.cwd === "string" ? body.cwd : undefined;
+    const parsedObj = await parseJsonObjectBody(c);
+    if (!parsedObj.ok) return parsedObj.response;
+    const validated = FileOpenExternalBodySchema.safeParse(parsedObj.value);
+    if (!validated.success) {
+      return c.json(
+        {
+          error: "VALIDATION_ERROR",
+          message: validated.error.issues
+            .map((i) => `${i.path.join(".") || "body"}: ${i.message}`)
+            .join("; "),
+        },
+        400,
+      );
+    }
+    const explicitCwd = typeof validated.data.cwd === "string" ? validated.data.cwd : undefined;
     const resolved = resolveSessionPreviewContext(ctx, sessionId, explicitCwd);
     if (!resolved) {
       return c.json({ error: "SESSION_NOT_FOUND", message: `Unknown session: ${sessionId}` }, 404);
     }
-    return await handleOpenExternal(c, resolved.nodeId, body, resolved.cwd);
+    return await handleOpenExternal(c, resolved.nodeId, validated.data, resolved.cwd);
   });
 }

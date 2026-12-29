@@ -120,6 +120,7 @@ export class TurnService {
     string,
     { running: boolean; lastDbWriteAt: number }
   >();
+  private readonly inFlightContinuityBriefs = new Map<string, Promise<string | undefined>>();
 
   constructor(
     private readonly ctx: OrchestratorContext,
@@ -159,6 +160,23 @@ export class TurnService {
     return this.isSessionRecordBusy(sess);
   }
 
+  private prepareContinuityBriefDeduped(
+    sessionId: string,
+    opts: { reason?: string },
+  ): Promise<string | undefined> {
+    const existing = this.inFlightContinuityBriefs.get(sessionId);
+    if (existing) {
+      return existing;
+    }
+    const promise = this.deps.prepareContinuityBrief(sessionId, opts).finally(() => {
+      if (this.inFlightContinuityBriefs.get(sessionId) === promise) {
+        this.inFlightContinuityBriefs.delete(sessionId);
+      }
+    });
+    this.inFlightContinuityBriefs.set(sessionId, promise);
+    return promise;
+  }
+
   /**
    * Async wrapper around `submitTurn` that invokes the optional Fast-Tier `generateContinuityBrief`
    * hook outside the SQLite transaction whenever a rollover is about to occur.
@@ -179,13 +197,13 @@ export class TurnService {
           bot && bot.tokenBudgetPerRoot > 0 ? this.deps.getRootTreeTokenUsage(initialSess.rootSessionId) : 0;
         const budgetExceeded = Boolean(bot && bot.tokenBudgetPerRoot > 0 && rootTokens >= bot.tokenBudgetPerRoot);
         if (budgetExceeded && params.allowNewRootOnBudgetExceeded === true) {
-          precomputedContinuityBrief = await this.deps.prepareContinuityBrief(initialSess.id, {
+          precomputedContinuityBrief = await this.prepareContinuityBriefDeduped(initialSess.id, {
             reason: "budget_new_root",
           });
         } else if (!budgetExceeded && !isNativeCompactTurn) {
           const rollover = this.deps.assessRollover(initialSess.id);
           if (rollover.level === "hard_rollover") {
-            precomputedContinuityBrief = await this.deps.prepareContinuityBrief(initialSess.id, {
+            precomputedContinuityBrief = await this.prepareContinuityBriefDeduped(initialSess.id, {
               reason: rollover.reason ?? "hard_rollover",
             });
           }
@@ -1519,6 +1537,13 @@ export class TurnService {
           this.ctx.coreDb.db
             .prepare("UPDATE outbox_effects SET status = 'done', updated_at = ? WHERE run_id = ? AND effect_type = 'node.run_turn'")
             .run(now, params.runId);
+          this.ctx.coreDb.db
+            .prepare(
+              `UPDATE approval_requests
+               SET status = 'superseded', resolved_at = COALESCE(resolved_at, ?)
+               WHERE session_id = ? AND status = 'pending'`,
+            )
+            .run(now, locked.id);
           this.ctx.mutatingToolCallsByRun.delete(params.runId);
           this.deps.recordProviderSuccess?.(
             { nodeId: locked.nodeId, provider: locked.provider, model: locked.model },
@@ -1628,6 +1653,13 @@ export class TurnService {
           this.ctx.coreDb.db
             .prepare("UPDATE outbox_effects SET status = 'dead', last_error = ?, updated_at = ? WHERE run_id = ? AND effect_type = 'node.run_turn'")
             .run(ev.message, now, params.runId);
+          this.ctx.coreDb.db
+            .prepare(
+              `UPDATE approval_requests
+               SET status = 'superseded', resolved_at = COALESCE(resolved_at, ?)
+               WHERE session_id = ? AND status = 'pending'`,
+            )
+            .run(now, locked.id);
           let persistedErrorEvent = ev;
           if (typeof ev.partialText === "string") {
             let safePartial = redactContinuitySecrets(ev.partialText);
@@ -1725,6 +1757,18 @@ export class TurnService {
     return { hasReq, hasRes };
   }
 
+  public getActiveJobRunId(sessionId: string): string | null {
+    const row = this.ctx.coreDb.db
+      .prepare(
+        `SELECT run_id FROM jobs
+         WHERE session_id = ? AND state IN ('running', 'waiting_approval', 'stalled', 'queued')
+         ORDER BY created_at DESC, rowid DESC
+         LIMIT 1`,
+      )
+      .get(sessionId) as { run_id: string } | undefined;
+    return row ? String(row.run_id) : null;
+  }
+
   public recordApprovalRequest(req: ApprovalRequest): boolean {
     const sess = this.deps.getSession(req.sessionId);
     if (!sess || req.generation < sess.generation || sess.status === "closed" || sess.rolledOverTo !== null) {
@@ -1754,9 +1798,22 @@ export class TurnService {
           "UPDATE sessions SET status = 'awaiting_approval', updated_at = ? WHERE id = ? AND status != 'closed' AND rolled_over_to IS NULL",
         )
         .run(now, locked.id);
-      this.ctx.coreDb.db
+      const jobUpd = this.ctx.coreDb.db
         .prepare("UPDATE jobs SET state = 'waiting_approval', last_activity_at = ? WHERE run_id = ?")
         .run(now, req.runId);
+      if (Number(jobUpd.changes) === 0) {
+        this.ctx.coreDb.db
+          .prepare(
+            `UPDATE jobs SET state = 'waiting_approval', last_activity_at = ?
+             WHERE id = (
+               SELECT id FROM jobs
+               WHERE session_id = ? AND state IN ('running', 'stalled', 'queued')
+               ORDER BY created_at DESC, rowid DESC
+               LIMIT 1
+             )`,
+          )
+          .run(now, locked.id);
+      }
       this.ctx.coreDb.db
         .prepare(
           `INSERT INTO approval_requests (approval_id, session_id, run_id, generation, status, payload_json, resolved_at, created_at)

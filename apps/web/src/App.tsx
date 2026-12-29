@@ -32,6 +32,7 @@ import { isTauriDesktop, shouldSuppressPrimaryDesktopEffects } from "./lib/tauri
 import { readSavedSidebarHidden, saveSidebarHidden } from "./lib/ui-prefs.js";
 import { ConfirmProvider } from "./components/ConfirmDialog.js";
 import { ConnectHubScreen } from "./components/ConnectHubScreen.js";
+import { FindInPageBar } from "./components/FindInPageBar.js";
 import { RightInspector } from "./components/RightInspector.js";
 import { CenterStage } from "./components/layout/CenterStage.js";
 import { CockpitModals } from "./components/layout/CockpitModals.js";
@@ -215,7 +216,7 @@ function AppShell() {
     workstreamDirtyRef: nav.workstreamDirtyRef,
   });
 
-  useAppShellEvents({ inspectorOpen: nav.inspectorOpen, inspectorTab: nav.inspectorTab, openInspector: nav.openInspector, closeInspectorPanel: nav.closeInspectorPanel, routeRef: nav.routeRef, navigateGuardedRef: nav.navigateGuardedRef, activeSessionNodeId: cockpit.activeSession?.nodeId, setNeedsYouDrawerOpen });
+  useAppShellEvents({ inspectorOpen: nav.inspectorOpen, inspectorTab: nav.inspectorTab, inspectedSessionId: cockpit.inspectedSession?.id ?? nav.inspectedSessionId, openInspector: nav.openInspector, closeInspectorPanel: nav.closeInspectorPanel, routeRef: nav.routeRef, navigateGuardedRef: nav.navigateGuardedRef, activeSessionNodeId: cockpit.activeSession?.nodeId, setNeedsYouDrawerOpen });
 
   const isMacOverlay = Boolean(conn.desktopInfo?.overlayTitlebar);
   const isMacFullscreen = useMacFullscreen(isMacOverlay, conn.desktopInfo?.isFullscreen);
@@ -407,6 +408,7 @@ function AppShell() {
         setCreateWorkstreamOpen(true);
       }}
       onOpenInspector={nav.openInspector}
+      onToggleInspector={cockpit.toggleInspectorSmart}
       onOpenInspectorFile={nav.handleOpenInspectorFile}
       onOpenSessionWithTrace={(sessionId) => {
         void nav
@@ -665,6 +667,7 @@ function AppShell() {
         hubUrl={conn.hubUrl} inbox={conn.inbox} bots={conn.bots} nodes={conn.nodes} theme={resolvedTheme}
         onOpenSession={(sid) => { setNeedsYouDrawerOpen(false); void nav.navigateGuarded({ kind: "session", sessionId: sid }, { highlightTurnIndex: null }); }}
         onOpenBrowserTakeover={(params) => { setNeedsYouDrawerOpen(false); nav.navigateAndCloseDrawer({ kind: "browser", ...params }); }}
+        onOpenTerminal={(target) => { setNeedsYouDrawerOpen(false); nav.openInspector("info", { nodeId: target.nodeId, terminalName: target.terminalName, worktreePath: target.cwd ?? undefined }); }}
         onOpenNodes={() => { setNeedsYouDrawerOpen(false); void nav.navigateGuarded({ kind: "nodes" }); }}
         onRefresh={() => { void conn.refreshInbox(); void conn.refreshSessions(); }}
       />
@@ -685,6 +688,8 @@ function AppShell() {
         onRefreshBots={conn.refreshBots} onRefreshProjects={conn.refreshProjects}
         onRefreshSessions={conn.refreshSessions} onRefreshWorkstreams={conn.refreshWorkstreams}
       />
+
+      <FindInPageBar routeKind={nav.route.kind} />
     </DesktopChromeFrame>
   );
 }

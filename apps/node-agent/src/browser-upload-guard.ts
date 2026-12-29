@@ -29,7 +29,9 @@ function isPathInsideDir(targetPath: string, dirPath: string, platform: NodeJS.P
   return (
     rel === "" ||
     (rel !== ".." &&
-      !rel.startsWith("..") &&
+      !rel.startsWith(`..${pathMod.sep}`) &&
+      !rel.startsWith("../") &&
+      !rel.startsWith("..\\") &&
       !pathMod.isAbsolute(rel) &&
       !/^[a-zA-Z]:/.test(rel))
   );

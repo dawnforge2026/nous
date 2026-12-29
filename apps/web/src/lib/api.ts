@@ -2314,6 +2314,7 @@ export class HubApiError extends Error {
     public readonly status: number,
     message: string,
     public readonly code?: string,
+    public readonly body?: Record<string, unknown>,
   ) {
     super(message);
     this.name = "HubApiError";
@@ -2735,11 +2736,18 @@ export async function hubFetch<T>(
     json = { raw: text };
   }
   if (!res.ok) {
-    const errObj = json as { message?: string; error?: string };
+    const errObj = (json && typeof json === "object" && !Array.isArray(json)
+      ? json
+      : {}) as Record<string, unknown> & { message?: string; error?: string };
     throw new HubApiError(
       res.status,
-      errObj.message ?? errObj.error ?? `HTTP ${res.status}`,
-      errObj.error,
+      typeof errObj.message === "string"
+        ? errObj.message
+        : typeof errObj.error === "string"
+          ? errObj.error
+          : `HTTP ${res.status}`,
+      typeof errObj.error === "string" ? errObj.error : undefined,
+      errObj,
     );
   }
   return json as T;
@@ -5209,6 +5217,295 @@ export async function updateBotApprovalRules(
   });
 }
 
+// ---------- L2 Policy Simulator & Hub Maintenance / Drain Lifecycle ----------
+
+export interface PolicySimulationRequest {
+  toolName: string;
+  input?: Record<string, unknown>;
+  command?: string;
+  filePath?: string;
+  sessionId?: string;
+  permissionLevel?: "L0" | "L1" | "L2";
+}
+
+export interface PolicySimulationMatchedRule {
+  layer:
+    | "permission_policy"
+    | "tool_group"
+    | "invariant_guard"
+    | "lifecycle_hook"
+    | "approval_grant"
+    | "approval_rules"
+    | "acp_policy"
+    | "hub_controlled_tool";
+  ruleId: string;
+  action: "allow" | "ask_l2" | "deny" | "observe";
+  detail: string;
+  riskTier?: ApprovalRiskTier;
+}
+
+export interface PolicySimulationResult {
+  ok: true;
+  botId: string;
+  botName: string;
+  toolName: string;
+  verdict: "allow" | "ask_l2" | "deny";
+  effectiveLevel: "L0" | "L1" | "L2";
+  winningLayer: PolicySimulationMatchedRule["layer"];
+  reason: string;
+  matchedGrant?: ApprovalGrantRecord;
+  matchedRules: PolicySimulationMatchedRule[];
+}
+
+export async function simulateBotPolicy(
+  hubUrl: string,
+  botId: string,
+  req: PolicySimulationRequest,
+  signal?: AbortSignal,
+): Promise<PolicySimulationResult> {
+  return await hubFetch<PolicySimulationResult>(
+    hubUrl,
+    `/api/v1/bots/${encodeURIComponent(botId)}/policy/simulate`,
+    {
+      method: "POST",
+      body: JSON.stringify(req),
+      ...(signal ? { signal } : {}),
+    },
+  );
+}
+
+export interface LifecycleDrainActiveJob {
+  jobId: string;
+  runId: string;
+  sessionId: string;
+  botId: string;
+  nodeId: string;
+  state: string;
+  sessionTitle: string | null;
+}
+
+export interface LifecycleDrainStatusResponse {
+  ok: true;
+  draining: boolean;
+  drained: boolean;
+  reason: string | null;
+  startedAt: number | null;
+  autoUndrainAt: number | null;
+  activeJobs: LifecycleDrainActiveJob[];
+  queuedTurns: number;
+  waitedMs?: number;
+}
+
+export interface LifecycleUndrainResponse {
+  ok: true;
+  draining: false;
+  resumedQueuedTurns: number;
+}
+
+export interface LifecyclePendingReport {
+  id: string;
+  action: "restart" | "upgrade";
+  profile: string;
+  sourceKind: "release" | "local_dist" | "restart_only";
+  fromVersion: string;
+  targetRef: string;
+  originSessionId: string | null;
+  originBotId: string | null;
+  status: "pending" | "succeeded" | "rolled_back" | "failed" | "consumed";
+  summaryMd: string | null;
+  logPath: string | null;
+  createdAt: number;
+  completedAt: number | null;
+  consumedAt: number | null;
+}
+
+export interface LifecycleStatusFileSnapshot {
+  operationId: string;
+  action: "restart" | "upgrade";
+  profile: string;
+  target: "hub" | "node" | "all";
+  sourceKind: "release" | "local_dist" | "restart_only";
+  fromVersion: string;
+  targetRef: string;
+  currentVersion?: string;
+  phase:
+    | "preparing"
+    | "backing_up"
+    | "installing"
+    | "restarting"
+    | "verifying"
+    | "succeeded"
+    | "rolled_back"
+    | "failed";
+  runnerPid?: number;
+  detached: boolean;
+  strategy?: string;
+  rolledBack?: boolean;
+  rollbackReason?: string;
+  summaryMd?: string;
+  error?: string;
+  startedAt: number;
+  updatedAt: number;
+  completedAt?: number;
+}
+
+export interface LifecycleOperationEntry {
+  operationId: string;
+  report: LifecyclePendingReport | null;
+  statusFile: LifecycleStatusFileSnapshot | null;
+}
+
+export interface LifecycleStatusResponse {
+  ok: true;
+  profile: string;
+  currentVersion: string;
+  nodes: { total: number; online: number; onlineIds: string[] };
+  operation?: LifecyclePendingReport | null;
+  statusFile?: LifecycleStatusFileSnapshot | null;
+  operations?: LifecycleOperationEntry[];
+}
+
+export interface LifecycleActionReceipt {
+  ok: true;
+  operationId: string;
+  action: "restart" | "upgrade";
+  profile: string;
+  target: "hub" | "node" | "all";
+  detached: boolean;
+  phase?: string;
+  status?: string;
+  message?: string;
+}
+
+export interface ActiveBlockingSessionInfo {
+  id: string;
+  botId: string;
+  title: string | null;
+  status: string;
+}
+
+export function extractActiveSessionsConflict(
+  err: unknown,
+): { message: string; activeSessions: ActiveBlockingSessionInfo[] } | null {
+  if (!(err instanceof HubApiError)) return null;
+  if (err.status !== 409 && err.code !== "ACTIVE_SESSIONS_RUNNING") return null;
+  if (err.code !== "ACTIVE_SESSIONS_RUNNING") return null;
+  const rawList = Array.isArray(err.body?.activeSessions) ? err.body.activeSessions : [];
+  const activeSessions: ActiveBlockingSessionInfo[] = rawList
+    .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === "object"))
+    .map((item) => ({
+      id: String(item.id ?? ""),
+      botId: String(item.botId ?? ""),
+      title: typeof item.title === "string" ? item.title : null,
+      status: String(item.status ?? "running"),
+    }))
+    .filter((item) => item.id.length > 0);
+  return {
+    message: err.message,
+    activeSessions,
+  };
+}
+
+export async function fetchLifecycleStatus(
+  hubUrl: string,
+  opts?: { operationId?: string; limit?: number; signal?: AbortSignal },
+): Promise<LifecycleStatusResponse> {
+  const qs = new URLSearchParams();
+  if (opts?.operationId) qs.set("operationId", opts.operationId);
+  if (opts?.limit !== undefined) qs.set("limit", String(opts.limit));
+  const suffix = qs.toString() ? `?${qs.toString()}` : "";
+  return await hubFetch<LifecycleStatusResponse>(
+    hubUrl,
+    `/api/v1/lifecycle/status${suffix}`,
+    opts?.signal ? { signal: opts.signal } : undefined,
+  );
+}
+
+export async function fetchHubDrainStatus(
+  hubUrl: string,
+  opts?: { excludeSessionId?: string; signal?: AbortSignal },
+): Promise<LifecycleDrainStatusResponse> {
+  const qs = new URLSearchParams();
+  if (opts?.excludeSessionId) qs.set("excludeSessionId", opts.excludeSessionId);
+  const suffix = qs.toString() ? `?${qs.toString()}` : "";
+  return await hubFetch<LifecycleDrainStatusResponse>(
+    hubUrl,
+    `/api/v1/lifecycle/drain${suffix}`,
+    opts?.signal ? { signal: opts.signal } : undefined,
+  );
+}
+
+export async function enterHubDrainMode(
+  hubUrl: string,
+  opts?: {
+    reason?: string;
+    waitMs?: number;
+    autoUndrainMs?: number;
+    excludeSessionId?: string;
+  },
+): Promise<LifecycleDrainStatusResponse> {
+  return await hubFetch<LifecycleDrainStatusResponse>(hubUrl, "/api/v1/lifecycle/drain", {
+    method: "POST",
+    body: JSON.stringify(opts ?? {}),
+  });
+}
+
+export async function exitHubDrainMode(hubUrl: string): Promise<LifecycleUndrainResponse> {
+  return await hubFetch<LifecycleUndrainResponse>(hubUrl, "/api/v1/lifecycle/undrain", {
+    method: "POST",
+  });
+}
+
+export async function triggerHubRestart(
+  hubUrl: string,
+  opts?: {
+    target?: "hub" | "node" | "all";
+    detached?: boolean;
+    force?: boolean;
+    drainWaitMs?: number;
+    healthTimeoutSec?: number;
+  },
+): Promise<LifecycleActionReceipt> {
+  return await hubFetch<LifecycleActionReceipt>(hubUrl, "/api/v1/lifecycle/restart", {
+    method: "POST",
+    body: JSON.stringify({
+      target: opts?.target ?? "all",
+      detached: opts?.detached ?? true,
+      force: Boolean(opts?.force),
+      ...(opts?.drainWaitMs !== undefined ? { drainWaitMs: opts.drainWaitMs } : {}),
+      ...(opts?.healthTimeoutSec !== undefined ? { healthTimeoutSec: opts.healthTimeoutSec } : {}),
+    }),
+  });
+}
+
+export async function triggerHubUpgrade(
+  hubUrl: string,
+  opts: {
+    fromRelease?: string;
+    fromLocal?: string;
+    target?: "hub" | "node" | "all";
+    detached?: boolean;
+    noRollback?: boolean;
+    force?: boolean;
+    drainWaitMs?: number;
+    healthTimeoutSec?: number;
+  },
+): Promise<LifecycleActionReceipt> {
+  return await hubFetch<LifecycleActionReceipt>(hubUrl, "/api/v1/lifecycle/upgrade", {
+    method: "POST",
+    body: JSON.stringify({
+      ...(opts.fromRelease ? { fromRelease: opts.fromRelease } : {}),
+      ...(opts.fromLocal ? { fromLocal: opts.fromLocal } : {}),
+      target: opts.target ?? "all",
+      detached: opts.detached ?? true,
+      noRollback: Boolean(opts.noRollback),
+      force: Boolean(opts.force),
+      ...(opts.drainWaitMs !== undefined ? { drainWaitMs: opts.drainWaitMs } : {}),
+      ...(opts.healthTimeoutSec !== undefined ? { healthTimeoutSec: opts.healthTimeoutSec } : {}),
+    }),
+  });
+}
+
 // ---------- Wave A3: Session Archive Preview, Auto-Title, Scoped Wakeups & Workstream Upgrade ----------
 
 export async function fetchSessionArchivePreview(
@@ -6476,6 +6773,144 @@ export async function triggerSessionCompact(
     },
   );
 }
+
+// ---------- Session Follow-Up Prompt Queue ----------
+
+export type QueuedTurnStatus = "queued" | "dispatched" | "cancelled";
+
+export interface QueuedTurnItem {
+  id: string;
+  sessionId: string;
+  position: number;
+  userPrompt: string;
+  artifacts: UploadedArtifactRef[];
+  cwd?: string | null;
+  status: QueuedTurnStatus;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface SessionQueueState {
+  sessionId: string;
+  paused: boolean;
+  pauseReason: string | null;
+  items: QueuedTurnItem[];
+}
+
+export async function fetchSessionQueue(
+  hubUrl: string,
+  sessionId: string,
+  signal?: AbortSignal,
+): Promise<{ queue: SessionQueueState }> {
+  return await hubFetch<{ queue: SessionQueueState }>(
+    hubUrl,
+    `/api/v1/sessions/${encodeURIComponent(sessionId)}/queue`,
+    signal ? { signal } : undefined,
+  );
+}
+
+export async function enqueueSessionTurn(
+  hubUrl: string,
+  sessionId: string,
+  payload: {
+    userPrompt: string;
+    artifacts?: UploadedArtifactRef[];
+    cwd?: string;
+    dispatchIfIdle?: boolean;
+  },
+): Promise<{ item: QueuedTurnItem; queue: SessionQueueState; dispatched?: boolean }> {
+  return await hubFetch<{ item: QueuedTurnItem; queue: SessionQueueState; dispatched?: boolean }>(
+    hubUrl,
+    `/api/v1/sessions/${encodeURIComponent(sessionId)}/queue`,
+    {
+      method: "POST",
+      headers: { "x-caller-id": "nous-cockpit" },
+      body: JSON.stringify(payload),
+    },
+  );
+}
+
+export async function updateQueuedTurn(
+  hubUrl: string,
+  sessionId: string,
+  itemId: string,
+  payload: { userPrompt?: string; position?: number },
+): Promise<{ item: QueuedTurnItem; queue: SessionQueueState }> {
+  return await hubFetch<{ item: QueuedTurnItem; queue: SessionQueueState }>(
+    hubUrl,
+    `/api/v1/sessions/${encodeURIComponent(sessionId)}/queue/${encodeURIComponent(itemId)}`,
+    {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    },
+  );
+}
+
+export async function deleteQueuedTurn(
+  hubUrl: string,
+  sessionId: string,
+  itemId: string,
+): Promise<{ ok: true; removed: boolean; queue: SessionQueueState }> {
+  return await hubFetch<{ ok: true; removed: boolean; queue: SessionQueueState }>(
+    hubUrl,
+    `/api/v1/sessions/${encodeURIComponent(sessionId)}/queue/${encodeURIComponent(itemId)}`,
+    { method: "DELETE" },
+  );
+}
+
+export async function clearSessionQueue(
+  hubUrl: string,
+  sessionId: string,
+): Promise<{ ok: true; clearedCount: number; queue: SessionQueueState }> {
+  return await hubFetch<{ ok: true; clearedCount: number; queue: SessionQueueState }>(
+    hubUrl,
+    `/api/v1/sessions/${encodeURIComponent(sessionId)}/queue`,
+    { method: "DELETE" },
+  );
+}
+
+export async function resumeSessionQueue(
+  hubUrl: string,
+  sessionId: string,
+  payload?: { cwd?: string },
+): Promise<{ ok: true; dispatched: boolean; queue: SessionQueueState }> {
+  return await hubFetch<{ ok: true; dispatched: boolean; queue: SessionQueueState }>(
+    hubUrl,
+    `/api/v1/sessions/${encodeURIComponent(sessionId)}/queue/resume`,
+    {
+      method: "POST",
+      headers: { "x-caller-id": "nous-cockpit" },
+      body: JSON.stringify(payload ?? {}),
+    },
+  );
+}
+
+export async function promoteQueuedTurnToSteer(
+  hubUrl: string,
+  sessionId: string,
+  itemId: string,
+): Promise<{
+  ok: boolean;
+  delivered: boolean;
+  runId?: string;
+  steerId?: string;
+  mode?: string;
+  queue: SessionQueueState;
+}> {
+  return await hubFetch<{
+    ok: boolean;
+    delivered: boolean;
+    runId?: string;
+    steerId?: string;
+    mode?: string;
+    queue: SessionQueueState;
+  }>(
+    hubUrl,
+    `/api/v1/sessions/${encodeURIComponent(sessionId)}/queue/${encodeURIComponent(itemId)}/promote-steer`,
+    { method: "POST" },
+  );
+}
+
 
 
 

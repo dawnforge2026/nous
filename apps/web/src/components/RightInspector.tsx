@@ -7,7 +7,6 @@ import "../styles/views-v2.css";
 import "../styles/split-view-v2.css";
 import { useResolvedLinkContext } from "../lib/link-policy.js";
 import { macDragRegionProps } from "../lib/platform.js";
-import { getInspectorPaneState, patchInspectorPaneState } from "../lib/ui-prefs.js";
 import { ErrorBoundary } from "./ErrorBoundary.js";
 import { decodeWebPreviewDispatch } from "./MarkdownRenderer.js";
 import {
@@ -35,6 +34,7 @@ import {
 } from "./inspector/lazy-panes.js";
 import { useSidechatTabSummary } from "./inspector/sidechat-helpers.js";
 import { useInspectorCollaboration } from "./inspector/useInspectorCollaboration.js";
+import { useRightInspectorPanePrefs } from "./inspector/useRightInspectorPanePrefs.js";
 
 export {
   extractDelegatedChildIdsFromEvents,
@@ -48,7 +48,6 @@ export {
 };
 
 type PrimaryInspectorTab = "sidechat" | "deliverables" | "diff" | "child" | "preview" | "schedule";
-type PreviewSubTab = "files" | "web";
 
 function normalizeInspectorTab(tab: InspectorTab): Exclude<InspectorTab, "terminal"> {
   return tab === "terminal" ? "info" : tab;
@@ -114,20 +113,7 @@ function RightInspectorInner({
   }
   const activeTab: Exclude<InspectorTab, "terminal"> =
     tabSync.propTab === normalizedPropTab ? tabSync.localTab : normalizedPropTab;
-  const savedPaneState = getInspectorPaneState(session?.id);
-  const [lastPreviewSubTab, setLastPreviewSubTab] = useState<PreviewSubTab>(() =>
-    normalizedPropTab === "web" ? "web" : (savedPaneState?.lastPreviewSubTab ?? "files"),
-  );
-
-  const handleSelectTab = useCallback(
-    (nextTab: InspectorTab) => {
-      const safeTab = normalizeInspectorTab(nextTab);
-      if (safeTab === "files" || safeTab === "web") setLastPreviewSubTab(safeTab);
-      setTabSync({ propTab: normalizedPropTab, localTab: safeTab });
-      onChangeTab(safeTab);
-    },
-    [normalizedPropTab, onChangeTab],
-  );
+  const currentSessionId = session?.id ?? null;
 
   const [pendingOpenFilePath, setPendingOpenFilePath] = useState<string | null>(null);
   const [pendingWebPreviewUrl, setPendingWebPreviewUrl] = useState<string | null>(null);
@@ -136,26 +122,26 @@ function RightInspectorInner({
   const incomingWebDispatch = decodeWebPreviewDispatch(initialFilePath);
   const effectiveActiveTab: InspectorTab = incomingWebDispatch ? "web" : activeTab;
 
-  const [visitedDiff, setVisitedDiff] = useState(() => effectiveActiveTab === "diff" || Boolean(savedPaneState?.visitedDiff));
-  const [visitedFiles, setVisitedFiles] = useState(() => effectiveActiveTab === "files" || Boolean(savedPaneState?.visitedFiles));
-  const [visitedSidechat, setVisitedSidechat] = useState(() => effectiveActiveTab === "sidechat" || Boolean(savedPaneState?.visitedSidechat));
-  const [visitedDeliverables, setVisitedDeliverables] = useState(() => effectiveActiveTab === "deliverables" || Boolean(savedPaneState?.visitedDeliverables));
-  const sidechatMeta = useSidechatTabSummary(session?.id);
-  const deliverablesCount = useSessionDeliverables(session?.id, hubUrl).length;
+  const {
+    lastPreviewSubTab,
+    setLastPreviewSubTab,
+    visitedDiff,
+    visitedFiles,
+    visitedSidechat,
+    visitedDeliverables,
+  } = useRightInspectorPanePrefs(currentSessionId, normalizedPropTab, effectiveActiveTab);
+  const sidechatMeta = useSidechatTabSummary(currentSessionId);
+  const deliverablesCount = useSessionDeliverables(currentSessionId, hubUrl).length;
 
-  useEffect(() => {
-    if (effectiveActiveTab === "diff") setVisitedDiff(true);
-    if (effectiveActiveTab === "sidechat") setVisitedSidechat(true);
-    if (effectiveActiveTab === "deliverables") setVisitedDeliverables(true);
-    if (effectiveActiveTab === "files" || effectiveActiveTab === "web") {
-      setLastPreviewSubTab(effectiveActiveTab);
-      if (effectiveActiveTab === "files") setVisitedFiles(true);
-    }
-  }, [effectiveActiveTab]);
-
-  useEffect(() => {
-    patchInspectorPaneState(session?.id, { lastPreviewSubTab, visitedDiff, visitedFiles, visitedSidechat, visitedDeliverables });
-  }, [session?.id, lastPreviewSubTab, visitedDiff, visitedFiles, visitedSidechat, visitedDeliverables]);
+  const handleSelectTab = useCallback(
+    (nextTab: InspectorTab) => {
+      const safeTab = normalizeInspectorTab(nextTab);
+      if (safeTab === "files" || safeTab === "web") setLastPreviewSubTab(safeTab);
+      setTabSync({ propTab: normalizedPropTab, localTab: safeTab });
+      onChangeTab(safeTab);
+    },
+    [normalizedPropTab, onChangeTab, setLastPreviewSubTab],
+  );
 
   useEffect(() => {
     const raw = initialFilePath?.trim() ?? "";

@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import type { PromptTemplate, PromptTemplateRenderResult, PromptTemplateVariable } from "@nous/protocol";
-import { printOut, type CliContext } from "../cli-helpers.js";
+import { CliError, parseBoundedIntOption, printOut, type CliContext } from "../cli-helpers.js";
 
 const CLI_TEMPLATE_PLACEHOLDER_RE = /\{\{\s*([A-Za-z_][A-Za-z0-9_-]{0,63})\s*\}\}/g;
 
@@ -86,7 +86,9 @@ export function registerKnowledgeCommands(ctx: CliContext): void {
       if (opts.bot) params.set("botId", opts.bot);
       if (opts.workstream) params.set("workstreamId", opts.workstream);
       if (opts.archived === false) params.set("includeArchived", "false");
-      if (opts.limit !== undefined) params.set("limit", String(Number(opts.limit)));
+      if (opts.limit !== undefined) {
+        params.set("limit", String(parseBoundedIntOption(opts.limit, "--limit", 1, 200)));
+      }
       printOut(await hubApi(`/api/v1/search?${params.toString()}`), g.json);
     });
   const knowledgeCmd = program.command("knowledge").description("Inspect three-layer knowledge registry");
@@ -137,10 +139,17 @@ export function registerKnowledgeCommands(ctx: CliContext): void {
     .requiredOption("--path <relPath>", "Relative markdown path")
     .option("--content <markdown>", "Inline markdown content")
     .option("--file <absPath>", "Read markdown content from a local file")
+    .option("--allow-empty", "Explicitly allow writing an empty file when neither --content nor --file is passed", false)
     .option("--message <commitMsg>", "Optional Git commit message")
     .option("--confirm-global", "Explicitly confirm editing a global knowledge file", false)
     .action(async (opts) => {
       const g = program.opts<{ hub: string; json: boolean }>();
+      if (opts.file === undefined && opts.content === undefined && !opts.allowEmpty) {
+        throw new CliError(
+          "Either --content <markdown> or --file <absPath> is required (or pass --allow-empty to intentionally write an empty file).",
+          { code: "CLI_USAGE_ERROR", exitCode: 2 },
+        );
+      }
       const content =
         typeof opts.file === "string" ? readFileSync(opts.file, "utf-8") : String(opts.content ?? "");
       const base = opts.bot
@@ -183,8 +192,11 @@ export function registerKnowledgeCommands(ctx: CliContext): void {
     .action(async (opts) => {
       const g = program.opts<{ hub: string; json: boolean }>();
       const params = new URLSearchParams();
-      if (opts.limit !== undefined) params.set("limit", String(Number(opts.limit)));
-      else params.set("limit", "20");
+      if (opts.limit !== undefined) {
+        params.set("limit", String(parseBoundedIntOption(opts.limit, "--limit", 1, 500)));
+      } else {
+        params.set("limit", "20");
+      }
       if (opts.path) params.set("path", String(opts.path));
       printOut(await hubApi(`/api/v1/knowledge/history?${params.toString()}`), g.json);
     });
@@ -222,7 +234,9 @@ export function registerKnowledgeCommands(ctx: CliContext): void {
       const g = program.opts<{ hub: string; json: boolean }>();
       const params = new URLSearchParams();
       if (opts.bot) params.set("botId", String(opts.bot).trim());
-      if (opts.staleDays !== undefined) params.set("staleDays", String(Number(opts.staleDays)));
+      if (opts.staleDays !== undefined) {
+        params.set("staleDays", String(parseBoundedIntOption(opts.staleDays, "--stale-days", 1, 3650)));
+      }
       const qs = params.toString() ? `?${params.toString()}` : "";
       printOut(await hubApi(`/api/v1/knowledge/diagnostics${qs}`), g.json);
     });
@@ -255,7 +269,9 @@ export function registerKnowledgeCommands(ctx: CliContext): void {
       const g = program.opts<{ hub: string; json: boolean }>();
       const body: Record<string, unknown> = {
         ...(opts.anomalyId ? { anomalyId: String(opts.anomalyId) } : {}),
-        ...(opts.maxDrafts !== undefined ? { maxDrafts: Number(opts.maxDrafts) } : {}),
+        ...(opts.maxDrafts !== undefined
+          ? { maxDrafts: parseBoundedIntOption(opts.maxDrafts, "--max-drafts", 1, 10) }
+          : {}),
       };
       printOut(
         await hubApi(`/api/v1/sessions/${encodeURIComponent(sessionId)}/distill-trajectory`, {

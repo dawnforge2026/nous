@@ -56,10 +56,47 @@ public extension HubTransport {
     }
 }
 
-// MARK: - MultiHubStore Convenience Helpers (Zero Edits to MultiHubStore.swift)
+// MARK: - SyncEngine Subagent Helpers
+
+public extension SyncEngine {
+    /// Fetches turn-scoped or session-wide subagent summaries via the shared active transport.
+    func fetchSessionSubagents(
+        sessionId: String,
+        turnIndex: Int? = nil
+    ) async throws -> SessionSubagentsResponse {
+        try await withTransportRetry { transport in
+            try await transport.fetchSessionSubagents(sessionId: sessionId, turnIndex: turnIndex)
+        }
+    }
+
+    /// Lazy-loads subagent internal execution trace events via the shared active transport.
+    func fetchSubagentEvents(
+        sessionId: String,
+        subagentId: String,
+        onlyErrors: Bool = false,
+        limit: Int? = 120,
+        beforeSeq: Int? = nil,
+        afterSeq: Int? = nil,
+        tail: Int? = nil
+    ) async throws -> SubagentEventsResponse {
+        try await withTransportRetry { transport in
+            try await transport.fetchSubagentEvents(
+                sessionId: sessionId,
+                subagentId: subagentId,
+                onlyErrors: onlyErrors,
+                limit: limit,
+                beforeSeq: beforeSeq,
+                afterSeq: afterSeq,
+                tail: tail
+            )
+        }
+    }
+}
+
+// MARK: - MultiHubStore Convenience Helpers (Reusing Shared Active Transport)
 
 public extension MultiHubStore {
-    /// Resolves a short-lived transport for the active Hub to query subagent summaries without touching `MultiHubStore` internals.
+    /// Queries subagent summaries via `activeEngine` reusing the shared active transport.
     func fetchSessionSubagents(
         sessionId: String,
         turnIndex: Int? = nil
@@ -67,12 +104,13 @@ public extension MultiHubStore {
         if isShowcaseMode {
             return SessionSubagentsResponse(sessionId: sessionId, subagents: [])
         }
-        let transport = try await resolveSubagentTransport()
-        defer { Task { await transport.close() } }
-        return try await transport.fetchSessionSubagents(sessionId: sessionId, turnIndex: turnIndex)
+        guard let engine = activeEngine else {
+            throw HubTransportError.disconnected("Hub is offline")
+        }
+        return try await engine.fetchSessionSubagents(sessionId: sessionId, turnIndex: turnIndex)
     }
 
-    /// Resolves a short-lived transport for the active Hub to lazy-load subagent trace events.
+    /// Lazy-loads subagent trace events via `activeEngine` reusing the shared active transport.
     func fetchSubagentEvents(
         sessionId: String,
         subagentId: String,
@@ -93,9 +131,10 @@ public extension MultiHubStore {
                 errorCount: 0
             )
         }
-        let transport = try await resolveSubagentTransport()
-        defer { Task { await transport.close() } }
-        return try await transport.fetchSubagentEvents(
+        guard let engine = activeEngine else {
+            throw HubTransportError.disconnected("Hub is offline")
+        }
+        return try await engine.fetchSubagentEvents(
             sessionId: sessionId,
             subagentId: subagentId,
             onlyErrors: onlyErrors,
@@ -104,16 +143,5 @@ public extension MultiHubStore {
             afterSeq: afterSeq,
             tail: tail
         )
-    }
-
-    private func resolveSubagentTransport() async throws -> any HubTransport {
-        guard let hub = activeHub else {
-            throw HubTransportError.disconnected("No active Hub configured")
-        }
-        let keychain = KeychainStore()
-        let token = (try? keychain.loadDeviceToken(hubId: hub.id)) ?? ""
-        let identity = try? keychain.loadIdentity(hubId: hub.id)
-        let router = SmartRouter(hub: hub, deviceToken: token, identity: identity)
-        return try await router.resolveTransport()
     }
 }

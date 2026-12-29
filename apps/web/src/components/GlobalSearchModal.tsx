@@ -338,11 +338,14 @@ export function GlobalSearchModal({
     initialWorkstreamHits ?? [],
   );
   const [searching, setSearching] = useState(false);
+  const [searchError, setSearchError] = useState<string | null>(null);
+  const [searchRetrySeq, setSearchRetrySeq] = useState(0);
   const [activeIdx, setActiveIdx] = useState(0);
   const [recentQueries, setRecentQueries] = useState<string[]>(() => readRecentGlobalSearches());
 
   const dialogRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const resultsListRef = useRef<HTMLDivElement | null>(null);
   const previousFocusRef = useRef<HTMLElement | null>(null);
   const closedBySelectionRef = useRef(false);
   const ime = useImeCompositionGuard();
@@ -389,30 +392,50 @@ export function GlobalSearchModal({
     if (!open || trimmed.length < 1 || !hubUrl) {
       if (!initialSessionHits) setSessionHits([]);
       if (!initialWorkstreamHits) setWorkstreamHits([]);
+      setSearchError(null);
       setSearching(false);
       return;
     }
 
     const controller = new AbortController();
     setSearching(true);
+    setSearchError(null);
 
     const timer = window.setTimeout(() => {
-      void Promise.all([
+      void Promise.allSettled([
         hubFetch<{ hits?: SessionSearchHit[] }>(
           hubUrl,
           `/api/v1/search?q=${encodeURIComponent(trimmed)}&limit=20`,
           { signal: controller.signal },
-        ).catch(() => ({ hits: [] as SessionSearchHit[] })),
+        ),
         hubFetch<{ hits?: WorkstreamSearchHit[] }>(
           hubUrl,
           `/api/v1/workstreams/search?q=${encodeURIComponent(trimmed)}&limit=20&status=all`,
           { signal: controller.signal },
-        ).catch(() => ({ hits: [] as WorkstreamSearchHit[] })),
+        ),
       ])
-        .then(([sessRes, wsRes]) => {
+        .then(([sessOutcome, wsOutcome]) => {
           if (controller.signal.aborted) return;
-          setSessionHits(sessRes.hits ?? []);
-          setWorkstreamHits(wsRes.hits ?? []);
+          const errors: string[] = [];
+          if (sessOutcome.status === "fulfilled") {
+            setSessionHits(sessOutcome.value.hits ?? []);
+          } else {
+            setSessionHits([]);
+            const reason = sessOutcome.reason;
+            if (!(reason instanceof DOMException && reason.name === "AbortError")) {
+              errors.push(reason instanceof Error ? reason.message : "会话全文搜索失败");
+            }
+          }
+          if (wsOutcome.status === "fulfilled") {
+            setWorkstreamHits(wsOutcome.value.hits ?? []);
+          } else {
+            setWorkstreamHits([]);
+            const reason = wsOutcome.reason;
+            if (!(reason instanceof DOMException && reason.name === "AbortError")) {
+              errors.push(reason instanceof Error ? reason.message : "需求全文搜索失败");
+            }
+          }
+          setSearchError(errors.length > 0 ? errors[0]! : null);
         })
         .finally(() => {
           if (!controller.signal.aborted) setSearching(false);
@@ -423,7 +446,7 @@ export function GlobalSearchModal({
       window.clearTimeout(timer);
       controller.abort();
     };
-  }, [open, query, hubUrl, initialSessionHits, initialWorkstreamHits]);
+  }, [open, query, hubUrl, initialSessionHits, initialWorkstreamHits, searchRetrySeq]);
 
   const localItems = useMemo(
     () => buildLocalGlobalSearchItems({ query, sessions, bots, workstreams }),
@@ -467,6 +490,18 @@ export function GlobalSearchModal({
   useEffect(() => {
     setActiveIdx(0);
   }, [query, category, visibleItems.length]);
+
+  useEffect(() => {
+    if (!open || visibleItems.length === 0) return;
+    const container = resultsListRef.current;
+    if (!container) return;
+    const selectedEl = container.querySelector<HTMLElement>(
+      '[data-testid="global-search-result-item"][aria-selected="true"]',
+    );
+    if (selectedEl && typeof selectedEl.scrollIntoView === "function") {
+      selectedEl.scrollIntoView({ block: "nearest" });
+    }
+  }, [activeIdx, open, visibleItems.length]);
 
   const handleActivateItem = useCallback(
     (item: GlobalSearchResultItem) => {
@@ -638,11 +673,42 @@ export function GlobalSearchModal({
 
         {/* Results / Recent Searches Area */}
         <div
+          ref={resultsListRef}
           className="cmdk-list"
           role="listbox"
           aria-label="搜索结果"
           style={{ maxHeight: 420, overflowY: "auto", padding: 8 }}
         >
+          {searchError && query.trim().length > 0 && (
+            <div
+              role="alert"
+              data-testid="global-search-error"
+              style={{
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 8,
+                padding: "8px 10px",
+                marginBottom: 8,
+                borderRadius: "var(--radius-sm)",
+                background: "var(--status-danger-bg)",
+                color: "var(--status-danger)",
+                fontSize: 12,
+              }}
+            >
+              <span style={{ minWidth: 0, overflow: "hidden", textOverflow: "ellipsis" }}>
+                远程全文检索异常：{searchError}
+              </span>
+              <button
+                type="button"
+                data-testid="global-search-retry-btn"
+                className="ui-btn ui-btn-xs"
+                onClick={() => setSearchRetrySeq((n) => n + 1)}
+              >
+                重试
+              </button>
+            </div>
+          )}
           {!query.trim() ? (
             <div style={{ padding: "12px 8px", display: "flex", flexDirection: "column", gap: 12 }}>
               {recentQueries.length > 0 ? (
@@ -717,7 +783,11 @@ export function GlobalSearchModal({
                 color: "var(--text-muted)",
               }}
             >
-              {searching ? "正在检索中..." : `在「${GLOBAL_SEARCH_TABS.find((t) => t.id === category)?.label}」下未找到「${query.trim()}」相关结果`}
+              {searching
+                ? "正在检索中..."
+                : searchError
+                  ? "远程全文检索暂不可用，请点击上方「重试」或调整搜索词"
+                  : `在「${GLOBAL_SEARCH_TABS.find((t) => t.id === category)?.label}」下未找到「${query.trim()}」相关结果`}
             </div>
           ) : (
             <div style={{ display: "flex", flexDirection: "column", gap: 3 }}>

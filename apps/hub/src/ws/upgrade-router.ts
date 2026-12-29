@@ -5,6 +5,7 @@ import type { WebSocket, WebSocketServer } from "ws";
 import type { BrowserStreamMode, ClientDeviceScope } from "@nous/protocol";
 import {
   inspectNodeUpgradeTransport,
+  isLoopbackRemoteAddress,
   type NodeTransportSecurityInfo,
 } from "../desktop-cua-helpers.js";
 
@@ -17,7 +18,11 @@ export interface WsUpgradeAuthResult {
 
 export interface WsUpgradeRouterDeps {
   getBoundPort: () => number;
-  isOriginAllowed: (origin: string, requestHost?: string) => boolean;
+  isOriginAllowed: (
+    origin: string,
+    requestHost?: string,
+    requestScheme?: "http:" | "https:",
+  ) => boolean;
   isControlRequestAuthorized: (
     headers: { authorization?: string; cookie?: string },
     queryToken?: string | null,
@@ -61,13 +66,39 @@ function isReadOnlyDeviceAuth(auth: WsUpgradeAuthResult): boolean {
   return !scopes.includes("full") && !scopes.includes("admin");
 }
 
-function rejectUpgrade(socket: Duplex, status: 401 | 403, error: string): void {
-  const statusText = status === 401 ? "Unauthorized" : "Forbidden";
+function rejectUpgrade(socket: Duplex, status: 400 | 401 | 403, error: string): void {
+  const statusText =
+    status === 400 ? "Bad Request" : status === 401 ? "Unauthorized" : "Forbidden";
   const body = JSON.stringify({ error });
-  socket.write(
-    `HTTP/1.1 ${status} ${statusText}\r\nContent-Type: application/json\r\nContent-Length: ${Buffer.byteLength(body)}\r\nConnection: close\r\n\r\n${body}`,
+  try {
+    if (!socket.destroyed) {
+      socket.write(
+        `HTTP/1.1 ${status} ${statusText}\r\nContent-Type: application/json\r\nContent-Length: ${Buffer.byteLength(body)}\r\nConnection: close\r\n\r\n${body}`,
+      );
+    }
+  } catch {
+    // Ignore write errors on closing sockets
+  } finally {
+    if (!socket.destroyed) {
+      socket.destroy();
+    }
+  }
+}
+
+function resolveUpgradeRequestScheme(req: IncomingMessage): "http:" | "https:" {
+  const socketEncrypted = Boolean(
+    (req.socket as { encrypted?: boolean } | undefined)?.encrypted,
   );
-  socket.destroy();
+  if (socketEncrypted) return "https:";
+  const xfProtoRaw = req.headers["x-forwarded-proto"];
+  const xfProtoFirst = (Array.isArray(xfProtoRaw) ? xfProtoRaw[0] : xfProtoRaw)
+    ?.split(",")[0]
+    ?.trim()
+    .toLowerCase();
+  if (xfProtoFirst === "https" && isLoopbackRemoteAddress(req.socket?.remoteAddress)) {
+    return "https:";
+  }
+  return "http:";
 }
 
 /**
@@ -80,119 +111,124 @@ export function attachWsUpgradeRouter(
   deps: WsUpgradeRouterDeps,
 ): void {
   server.on("upgrade", (req: IncomingMessage, socket, head) => {
-    const reqHost = typeof req.headers.host === "string" ? req.headers.host : undefined;
-    const fullUrl = new URL(req.url ?? "/", `http://${reqHost ?? `127.0.0.1:${deps.getBoundPort()}`}`);
-    const urlPath = fullUrl.pathname;
+    try {
+      const reqHost = typeof req.headers.host === "string" ? req.headers.host : undefined;
+      const reqScheme = resolveUpgradeRequestScheme(req);
+      const fullUrl = new URL(req.url ?? "/", `http://${reqHost ?? `127.0.0.1:${deps.getBoundPort()}`}`);
+      const urlPath = fullUrl.pathname;
 
-    if (urlPath === "/ws/node") {
-      const upgradeAuth =
-        typeof req.headers.authorization === "string" ? req.headers.authorization : undefined;
-      const transportInfo = inspectNodeUpgradeTransport(req);
-      const targetNodeWss = deps.nodeWss ?? wss;
-      targetNodeWss.handleUpgrade(req, socket, head, (ws) => {
-        deps.handleNodeSocket(ws, upgradeAuth, transportInfo);
-      });
-      return;
-    }
+      if (urlPath === "/ws/node") {
+        const upgradeAuth =
+          typeof req.headers.authorization === "string" ? req.headers.authorization : undefined;
+        const transportInfo = inspectNodeUpgradeTransport(req);
+        const targetNodeWss = deps.nodeWss ?? wss;
+        targetNodeWss.handleUpgrade(req, socket, head, (ws) => {
+          deps.handleNodeSocket(ws, upgradeAuth, transportInfo);
+        });
+        return;
+      }
 
-    const origin = typeof req.headers.origin === "string" ? req.headers.origin : undefined;
-    if (origin && !deps.isOriginAllowed(origin, reqHost)) {
-      rejectUpgrade(socket, 403, "CORS_ORIGIN_DENIED");
-      return;
-    }
+      const origin = typeof req.headers.origin === "string" ? req.headers.origin : undefined;
+      if (origin && !deps.isOriginAllowed(origin, reqHost, reqScheme)) {
+        rejectUpgrade(socket, 403, "CORS_ORIGIN_DENIED");
+        return;
+      }
 
-    const resolveUpgradeAuth = (): WsUpgradeAuthResult => {
-      const authHeaders = {
-        authorization:
-          typeof req.headers.authorization === "string" ? req.headers.authorization : undefined,
-        cookie: typeof req.headers.cookie === "string" ? req.headers.cookie : undefined,
+      const resolveUpgradeAuth = (): WsUpgradeAuthResult => {
+        const authHeaders = {
+          authorization:
+            typeof req.headers.authorization === "string" ? req.headers.authorization : undefined,
+          cookie: typeof req.headers.cookie === "string" ? req.headers.cookie : undefined,
+        };
+        const queryToken = fullUrl.searchParams.get("token");
+        return deps.resolveControlAuth
+          ? deps.resolveControlAuth(authHeaders, queryToken)
+          : { authorized: deps.isControlRequestAuthorized(authHeaders, queryToken) };
       };
-      const queryToken = fullUrl.searchParams.get("token");
-      return deps.resolveControlAuth
-        ? deps.resolveControlAuth(authHeaders, queryToken)
-        : { authorized: deps.isControlRequestAuthorized(authHeaders, queryToken) };
-    };
 
-    if (urlPath === "/ws/ui") {
-      const authRes = resolveUpgradeAuth();
-      if (!authRes.authorized) {
-        rejectUpgrade(socket, 401, "UNAUTHORIZED");
-        return;
-      }
-      wss.handleUpgrade(req, socket, head, (ws) => {
-        deps.handleUiSocket(ws, authRes.deviceId ? { deviceId: authRes.deviceId } : undefined);
-      });
-      return;
-    }
-
-    const browserMatch = /^\/ws\/browser\/([^/]+)\/([^/]+)$/.exec(urlPath);
-    if (browserMatch) {
-      const authRes = resolveUpgradeAuth();
-      if (!authRes.authorized) {
-        rejectUpgrade(socket, 401, "UNAUTHORIZED");
-        return;
-      }
-      const forceSpectate = isReadOnlyDeviceAuth(authRes);
-      const nodeId = decodeURIComponent(browserMatch[1]!);
-      const profileId = decodeURIComponent(browserMatch[2]!);
-      const rawMaxFps = Number(fullUrl.searchParams.get("maxFps") ?? 15);
-      const maxFps = Number.isFinite(rawMaxFps) ? Math.max(1, Math.min(30, Math.trunc(rawMaxFps))) : 15;
-      const rawMode = fullUrl.searchParams.get("mode")?.trim().toLowerCase();
-      const mode: BrowserStreamMode =
-        forceSpectate || rawMode === "spectate" ? "spectate" : "interactive";
-      const leaseId =
-        fullUrl.searchParams.get("lease")?.trim() ||
-        fullUrl.searchParams.get("leaseId")?.trim() ||
-        undefined;
-      const takeoverId =
-        fullUrl.searchParams.get("takeover")?.trim() ||
-        fullUrl.searchParams.get("takeoverId")?.trim() ||
-        undefined;
-      wss.handleUpgrade(req, socket, head, (ws) => {
-        void deps.handleBrowserProxySocket(ws, nodeId, profileId, {
-          maxFps,
-          mode,
-          ...(forceSpectate ? { forceSpectate: true } : {}),
-          ...(authRes.deviceId ? { deviceId: authRes.deviceId } : {}),
-          ...(leaseId ? { leaseId } : {}),
-          ...(takeoverId ? { takeoverId } : {}),
+      if (urlPath === "/ws/ui") {
+        const authRes = resolveUpgradeAuth();
+        if (!authRes.authorized) {
+          rejectUpgrade(socket, 401, "UNAUTHORIZED");
+          return;
+        }
+        wss.handleUpgrade(req, socket, head, (ws) => {
+          deps.handleUiSocket(ws, authRes.deviceId ? { deviceId: authRes.deviceId } : undefined);
         });
-      });
-      return;
-    }
+        return;
+      }
 
-    const ptyMatch = /^\/ws\/pty\/([^/]+)\/([^/]+)$/.exec(urlPath);
-    if (ptyMatch) {
-      const authRes = resolveUpgradeAuth();
-      if (!authRes.authorized) {
-        rejectUpgrade(socket, 401, "UNAUTHORIZED");
-        return;
-      }
-      if (isReadOnlyDeviceAuth(authRes)) {
-        rejectUpgrade(socket, 403, "FORBIDDEN_SCOPE");
-        return;
-      }
-      const nodeId = decodeURIComponent(ptyMatch[1]!);
-      const name = decodeURIComponent(ptyMatch[2]!);
-      const colsRaw = fullUrl.searchParams.get("cols");
-      const rowsRaw = fullUrl.searchParams.get("rows");
-      const cwdParam = fullUrl.searchParams.get("cwd") ?? undefined;
-      const autoStartRaw = fullUrl.searchParams.get("autoStart");
-      const cols = colsRaw !== null && Number.isFinite(Number(colsRaw)) ? Number(colsRaw) : undefined;
-      const rows = rowsRaw !== null && Number.isFinite(Number(rowsRaw)) ? Number(rowsRaw) : undefined;
-      const autoStart = autoStartRaw === "1" || autoStartRaw === "true";
-      wss.handleUpgrade(req, socket, head, (ws) => {
-        void deps.handlePtyProxySocket(ws, nodeId, name, {
-          cols,
-          rows,
-          cwd: cwdParam,
-          autoStart,
-          ...(authRes.deviceId ? { deviceId: authRes.deviceId } : {}),
+      const browserMatch = /^\/ws\/browser\/([^/]+)\/([^/]+)$/.exec(urlPath);
+      if (browserMatch) {
+        const authRes = resolveUpgradeAuth();
+        if (!authRes.authorized) {
+          rejectUpgrade(socket, 401, "UNAUTHORIZED");
+          return;
+        }
+        const forceSpectate = isReadOnlyDeviceAuth(authRes);
+        const nodeId = decodeURIComponent(browserMatch[1]!);
+        const profileId = decodeURIComponent(browserMatch[2]!);
+        const rawMaxFps = Number(fullUrl.searchParams.get("maxFps") ?? 15);
+        const maxFps = Number.isFinite(rawMaxFps) ? Math.max(1, Math.min(30, Math.trunc(rawMaxFps))) : 15;
+        const rawMode = fullUrl.searchParams.get("mode")?.trim().toLowerCase();
+        const mode: BrowserStreamMode =
+          forceSpectate || rawMode === "spectate" ? "spectate" : "interactive";
+        const leaseId =
+          fullUrl.searchParams.get("lease")?.trim() ||
+          fullUrl.searchParams.get("leaseId")?.trim() ||
+          undefined;
+        const takeoverId =
+          fullUrl.searchParams.get("takeover")?.trim() ||
+          fullUrl.searchParams.get("takeoverId")?.trim() ||
+          undefined;
+        wss.handleUpgrade(req, socket, head, (ws) => {
+          void deps.handleBrowserProxySocket(ws, nodeId, profileId, {
+            maxFps,
+            mode,
+            ...(forceSpectate ? { forceSpectate: true } : {}),
+            ...(authRes.deviceId ? { deviceId: authRes.deviceId } : {}),
+            ...(leaseId ? { leaseId } : {}),
+            ...(takeoverId ? { takeoverId } : {}),
+          });
         });
-      });
-      return;
-    }
+        return;
+      }
 
-    socket.destroy();
+      const ptyMatch = /^\/ws\/pty\/([^/]+)\/([^/]+)$/.exec(urlPath);
+      if (ptyMatch) {
+        const authRes = resolveUpgradeAuth();
+        if (!authRes.authorized) {
+          rejectUpgrade(socket, 401, "UNAUTHORIZED");
+          return;
+        }
+        if (isReadOnlyDeviceAuth(authRes)) {
+          rejectUpgrade(socket, 403, "FORBIDDEN_SCOPE");
+          return;
+        }
+        const nodeId = decodeURIComponent(ptyMatch[1]!);
+        const name = decodeURIComponent(ptyMatch[2]!);
+        const colsRaw = fullUrl.searchParams.get("cols");
+        const rowsRaw = fullUrl.searchParams.get("rows");
+        const cwdParam = fullUrl.searchParams.get("cwd") ?? undefined;
+        const autoStartRaw = fullUrl.searchParams.get("autoStart");
+        const cols = colsRaw !== null && Number.isFinite(Number(colsRaw)) ? Number(colsRaw) : undefined;
+        const rows = rowsRaw !== null && Number.isFinite(Number(rowsRaw)) ? Number(rowsRaw) : undefined;
+        const autoStart = autoStartRaw === "1" || autoStartRaw === "true";
+        wss.handleUpgrade(req, socket, head, (ws) => {
+          void deps.handlePtyProxySocket(ws, nodeId, name, {
+            cols,
+            rows,
+            cwd: cwdParam,
+            autoStart,
+            ...(authRes.deviceId ? { deviceId: authRes.deviceId } : {}),
+          });
+        });
+        return;
+      }
+
+      socket.destroy();
+    } catch {
+      rejectUpgrade(socket, 400, "BAD_REQUEST");
+    }
   });
 }

@@ -12,7 +12,9 @@ const MODULE_DIR = dirname(fileURLToPath(import.meta.url));
 const PACKAGE_ROOT_DIR = resolve(MODULE_DIR, "..", "..");
 const REPO_ROOT_DIR = resolve(PACKAGE_ROOT_DIR, "..", "..");
 
-let cachedLinuxBwrapProbe: { ok: boolean; reason?: string } | null = null;
+const SANDBOX_FAILURE_CACHE_TTL_MS = 60_000;
+let cachedLinuxBwrapProbe: { ok: boolean; reason?: string; checkedAt: number } | null = null;
+let cachedMacOsSeatbeltProbe: { ok: boolean; checkedAt: number } | null = null;
 
 function sleep(ms: number): Promise<void> {
   return new Promise((r) => setTimeout(r, ms));
@@ -31,6 +33,29 @@ export function isProcessAlive(pid: number): boolean {
   try {
     process.kill(pid, 0);
     return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException)?.code === "EPERM";
+  }
+}
+
+function isProcessGroupAlive(pgid: number): boolean {
+  if (!Number.isInteger(pgid) || pgid <= 0) return false;
+  try {
+    process.kill(-pgid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException)?.code === "EPERM";
+  }
+}
+
+function isLinuxZombieProcess(pid: number): boolean {
+  if (process.platform !== "linux" || !Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    const stat = readFileSync(`/proc/${pid}/stat`, "utf-8");
+    const closeIdx = stat.lastIndexOf(")");
+    if (closeIdx < 0) return false;
+    const state = stat.slice(closeIdx + 1).trimStart()[0];
+    return state === "Z" || state === "X";
   } catch {
     return false;
   }
@@ -38,20 +63,27 @@ export function isProcessAlive(pid: number): boolean {
 
 /**
  * Cross-platform atomic process-tree termination:
- * - Unix (macOS/Linux): signals the negative process group (-pgid) with SIGTERM -> grace -> SIGKILL.
- * - Windows: invokes `taskkill /PID <pid> /T /F` to terminate the entire child tree.
+ * - Unix (macOS/Linux): signals the negative process group (-pgid) with SIGTERM -> grace -> SIGKILL,
+ *   monitoring the whole process group (`kill(-pid, 0)`) so surviving PGID grandchildren are always
+ *   cleaned up even after the group leader exits, while avoiding full grace busy-waits on Linux zombies.
+ * - Windows: invokes `taskkill /PID <pid> /T /F` with timeout and `windowsHide: true`.
  */
 export async function killProcessTree(pid: number, graceMs = 3000): Promise<void> {
   if (!Number.isInteger(pid) || pid <= 0) return;
 
   if (process.platform === "win32") {
-    await execFileAsync("taskkill", ["/PID", String(pid), "/T", "/F"]).catch(() => undefined);
+    await execFileAsync("taskkill", ["/PID", String(pid), "/T", "/F"], {
+      timeout: Math.max(graceMs, 5000),
+      windowsHide: true,
+    }).catch(() => undefined);
     return;
   }
 
+  let signaledGroup = true;
   try {
     process.kill(-pid, "SIGTERM");
   } catch {
+    signaledGroup = false;
     try {
       process.kill(pid, "SIGTERM");
     } catch {
@@ -60,19 +92,41 @@ export async function killProcessTree(pid: number, graceMs = 3000): Promise<void
   }
 
   const deadline = Date.now() + graceMs;
-  while (Date.now() < deadline && isProcessAlive(pid)) {
+  while (Date.now() < deadline) {
+    if (signaledGroup) {
+      if (!isProcessGroupAlive(pid)) {
+        return;
+      }
+      if (isLinuxZombieProcess(pid)) {
+        // Leader is already defunct (`Z`): avoid waiting the full grace window while still
+        // escalating to SIGKILL on `-pid` below to clean up any surviving PGID grandchildren.
+        break;
+      }
+    } else {
+      if (!isProcessAlive(pid) || isLinuxZombieProcess(pid)) {
+        return;
+      }
+    }
     await sleep(50);
   }
 
-  if (isProcessAlive(pid)) {
-    try {
-      process.kill(-pid, "SIGKILL");
-    } catch {
+  if (signaledGroup) {
+    if (isProcessGroupAlive(pid)) {
       try {
-        process.kill(pid, "SIGKILL");
+        process.kill(-pid, "SIGKILL");
       } catch {
-        // already exited
+        try {
+          process.kill(pid, "SIGKILL");
+        } catch {
+          // already exited
+        }
       }
+    }
+  } else if (isProcessAlive(pid) && !isLinuxZombieProcess(pid)) {
+    try {
+      process.kill(pid, "SIGKILL");
+    } catch {
+      // already exited
     }
   }
 }
@@ -402,21 +456,40 @@ export function currentArch(): "x64" | "arm64" {
 
 /**
  * Verifies that Linux bubblewrap + socat are installed AND that unprivileged user/net
- * namespaces are actually permitted by the kernel/AppArmor (cached per process).
+ * namespaces are actually permitted by the kernel/AppArmor.
+ * Successful probes are cached per process; failed probes expire after 60s so transient
+ * host changes (e.g. installing bwrap/socat or relaxing AppArmor) recover automatically.
  */
 export function probeLinuxBwrapSandbox(): { ok: boolean; reason?: string } {
-  if (cachedLinuxBwrapProbe) return cachedLinuxBwrapProbe;
+  const now = Date.now();
+  if (
+    cachedLinuxBwrapProbe &&
+    (cachedLinuxBwrapProbe.ok || now - cachedLinuxBwrapProbe.checkedAt < SANDBOX_FAILURE_CACHE_TTL_MS)
+  ) {
+    return {
+      ok: cachedLinuxBwrapProbe.ok,
+      ...(cachedLinuxBwrapProbe.reason ? { reason: cachedLinuxBwrapProbe.reason } : {}),
+    };
+  }
 
   const bwrap = findExecutableOnPath("bwrap");
   if (!bwrap) {
-    cachedLinuxBwrapProbe = { ok: false, reason: "bubblewrap (bwrap) not installed" };
-    return cachedLinuxBwrapProbe;
+    cachedLinuxBwrapProbe = {
+      ok: false,
+      reason: "bubblewrap (bwrap) not installed",
+      checkedAt: now,
+    };
+    return { ok: false, reason: cachedLinuxBwrapProbe.reason };
   }
 
   const socat = findExecutableOnPath("socat");
   if (!socat) {
-    cachedLinuxBwrapProbe = { ok: false, reason: "socat not installed (required by srt on Linux)" };
-    return cachedLinuxBwrapProbe;
+    cachedLinuxBwrapProbe = {
+      ok: false,
+      reason: "socat not installed (required by srt on Linux)",
+      checkedAt: now,
+    };
+    return { ok: false, reason: cachedLinuxBwrapProbe.reason };
   }
 
   const probe = spawnSync(
@@ -430,12 +503,36 @@ export function probeLinuxBwrapSandbox(): { ok: boolean; reason?: string } {
       ok: false,
       reason:
         "bwrap unprivileged user namespaces blocked by kernel/AppArmor (e.g. Ubuntu 24.04 restrict_unprivileged_userns)",
+      checkedAt: now,
     };
-    return cachedLinuxBwrapProbe;
+    return { ok: false, reason: cachedLinuxBwrapProbe.reason };
   }
 
-  cachedLinuxBwrapProbe = { ok: true };
-  return cachedLinuxBwrapProbe;
+  cachedLinuxBwrapProbe = { ok: true, checkedAt: now };
+  return { ok: true };
+}
+
+function probeMacOsSeatbeltSandbox(): boolean {
+  const now = Date.now();
+  if (
+    cachedMacOsSeatbeltProbe &&
+    (cachedMacOsSeatbeltProbe.ok ||
+      now - cachedMacOsSeatbeltProbe.checkedAt < SANDBOX_FAILURE_CACHE_TTL_MS)
+  ) {
+    return cachedMacOsSeatbeltProbe.ok;
+  }
+  if (!existsSync("/usr/bin/sandbox-exec")) {
+    cachedMacOsSeatbeltProbe = { ok: false, checkedAt: now };
+    return false;
+  }
+  const probe = spawnSync(
+    "/usr/bin/sandbox-exec",
+    ["-p", "(version 1)(allow default)", "/usr/bin/true"],
+    { timeout: 3000, stdio: "ignore" },
+  );
+  const ok = probe.status === 0;
+  cachedMacOsSeatbeltProbe = { ok, checkedAt: now };
+  return ok;
 }
 
 /**
@@ -443,7 +540,7 @@ export function probeLinuxBwrapSandbox(): { ok: boolean; reason?: string } {
  */
 export function detectOsSandboxKind(): OsSandboxKind {
   if (process.platform === "darwin") {
-    return existsSync("/usr/bin/sandbox-exec") ? "seatbelt" : "none";
+    return probeMacOsSeatbeltSandbox() ? "seatbelt" : "none";
   }
   if (process.platform === "linux") {
     return probeLinuxBwrapSandbox().ok ? "bwrap" : "none";

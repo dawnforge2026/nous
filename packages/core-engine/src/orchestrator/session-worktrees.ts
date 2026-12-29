@@ -56,14 +56,21 @@ export interface SessionWorktreeServiceDeps {
   }): WorktreeRecord[];
 }
 
-function normalizePathKey(rawPath: string, isWin32: boolean): string {
+/**
+ * Platform-agnostic canonical path key normalizer (zero OS conditionals in core-engine).
+ * Normalizes separators and trailing slashes; folds ASCII case for drive-letter / backslash-style paths.
+ */
+function normalizeWorktreePathKey(rawPath: string): string {
   const trimmed = rawPath.trim();
   if (!trimmed) return "";
-  if (isWin32) {
-    const slashed = trimmed.replaceAll("/", "\\").replace(/\\+$/, "");
-    return (slashed || "\\").toLowerCase();
+  const hasDriveOrBackslash = /^[A-Za-z]:[\\/]/.test(trimmed) || trimmed.includes("\\");
+  const forward = trimmed.replaceAll("\\", "/");
+  if (hasDriveOrBackslash) {
+    const stripped = forward.replace(/\/+$/, "");
+    const canonical = /^[A-Za-z]:$/.test(stripped) ? `${stripped}/` : stripped || "/";
+    return canonical.toLowerCase();
   }
-  const stripped = trimmed.replace(/\/+$/, "");
+  const stripped = forward.replace(/\/+$/, "");
   return stripped || "/";
 }
 
@@ -105,14 +112,13 @@ export class SessionWorktreeService {
       const byId = this.deps.getWorktree(worktreeId);
       if (byId) return byId;
     }
-    const isWin32 = this.deps.getNode(nodeId)?.platform === "win32";
-    const targetKey = normalizePathKey(worktreePath, isWin32);
+    const targetKey = normalizeWorktreePathKey(worktreePath);
     const list = this.deps.listWorktrees({ nodeId, status: "all" });
     return (
       list.find(
-        (w) => w.status === "active" && normalizePathKey(w.worktreePath, isWin32) === targetKey,
+        (w) => w.status === "active" && normalizeWorktreePathKey(w.worktreePath) === targetKey,
       ) ??
-      list.find((w) => normalizePathKey(w.worktreePath, isWin32) === targetKey) ??
+      list.find((w) => normalizeWorktreePathKey(w.worktreePath) === targetKey) ??
       null
     );
   }
@@ -126,13 +132,12 @@ export class SessionWorktreeService {
       const byId = this.deps.getProject(projectId);
       if (byId) return byId;
     }
-    const isWin32 = this.deps.getNode(nodeId)?.platform === "win32";
-    const repoKey = normalizePathKey(repoPath, isWin32);
+    const repoKey = normalizeWorktreePathKey(repoPath);
     if (!repoKey) return null;
     return (
       this.deps
         .listProjects()
-        .find((p) => p.nodeId === nodeId && normalizePathKey(p.repoPath, isWin32) === repoKey) ??
+        .find((p) => p.nodeId === nodeId && normalizeWorktreePathKey(p.repoPath) === repoKey) ??
       null
     );
   }
@@ -188,14 +193,19 @@ export class SessionWorktreeService {
       params.isPrimary === true ||
       (params.setPrimaryIfUnbound === true && !cleanOptionalText(session.worktreePath));
 
-    const existingRow = this.ctx.coreDb.db
-      .prepare("SELECT * FROM session_worktrees WHERE session_id = ? AND worktree_path = ?")
-      .get(session.id, worktreePath) as Record<string, unknown> | undefined;
+    const targetPathKey = normalizeWorktreePathKey(worktreePath);
+    const sessionRows = this.ctx.coreDb.db
+      .prepare("SELECT * FROM session_worktrees WHERE session_id = ?")
+      .all(session.id) as Array<Record<string, unknown>>;
+    const existingRow = sessionRows.find(
+      (r) => normalizeWorktreePathKey(String(r.worktree_path ?? "")) === targetPathKey,
+    );
+    const storedWorktreePath = existingRow ? String(existingRow.worktree_path) : worktreePath;
 
     if (shouldBePrimary) {
       this.ctx.coreDb.db
         .prepare("UPDATE session_worktrees SET is_primary = 0 WHERE session_id = ? AND worktree_path != ?")
-        .run(session.id, worktreePath);
+        .run(session.id, storedWorktreePath);
     }
 
     if (existingRow) {
@@ -240,7 +250,7 @@ export class SessionWorktreeService {
           nextSource,
           now,
           session.id,
-          worktreePath,
+          storedWorktreePath,
         );
     } else {
       this.ctx.coreDb.db
@@ -266,7 +276,7 @@ export class SessionWorktreeService {
         );
     }
 
-    const updatedRecord = this.getSessionWorktree(session.id, worktreePath)!;
+    const updatedRecord = this.getSessionWorktree(session.id, storedWorktreePath)!;
 
     if (shouldBePrimary) {
       if (params.replaceSessionFields) {
@@ -432,10 +442,8 @@ export class SessionWorktreeService {
     }
 
     const dedup = new Map<string, RelatedSessionWorkspaceCandidate>();
-    const makeKey = (nodeId: string, worktreePath: string): string => {
-      const isWin32 = this.deps.getNode(nodeId)?.platform === "win32";
-      return `${nodeId}::${normalizePathKey(worktreePath, isWin32)}`;
-    };
+    const makeKey = (nodeId: string, worktreePath: string): string =>
+      `${nodeId}::${normalizeWorktreePathKey(worktreePath)}`;
 
     const addCandidate = (candidate: RelatedSessionWorkspaceCandidate) => {
       const key = makeKey(candidate.record.nodeId, candidate.record.worktreePath);
@@ -543,10 +551,7 @@ export class SessionWorktreeService {
       const candidates = this.collectRelatedSessionWorktrees(sess.id, { includeRelated: true });
       const matched = candidates.find((c) => {
         if (params.nodeId && c.record.nodeId !== params.nodeId) return false;
-        const isWin32 = this.deps.getNode(c.record.nodeId)?.platform === "win32";
-        return (
-          normalizePathKey(c.record.worktreePath, isWin32) === normalizePathKey(wtPath, isWin32)
-        );
+        return normalizeWorktreePathKey(c.record.worktreePath) === normalizeWorktreePathKey(wtPath);
       });
       if (matched) {
         return {

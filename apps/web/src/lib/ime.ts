@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useRef, type KeyboardEvent as ReactKeyboardEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import { isMacOS } from "./platform.js";
 
 /**
@@ -9,9 +9,52 @@ import { isMacOS } from "./platform.js";
 export type ComposerSendShortcut = "enter" | "mod_enter";
 
 export const COMPOSER_SEND_SHORTCUT_STORAGE_KEY = "nous.composer.sendShortcut";
+export const COMPOSER_SEND_SHORTCUT_CHANGED_EVENT = "nous:send-shortcut-changed";
 
 export function normalizeComposerSendShortcut(raw: unknown): ComposerSendShortcut {
   return raw === "mod_enter" ? "mod_enter" : "enter";
+}
+
+export function resolveComposerSendShortcutFromEvent(evt: Event): ComposerSendShortcut {
+  if ("detail" in evt) {
+    const detail = (evt as CustomEvent<unknown>).detail;
+    if (typeof detail === "string") {
+      return normalizeComposerSendShortcut(detail);
+    }
+    if (detail && typeof detail === "object") {
+      const obj = detail as { sendShortcut?: unknown; mode?: unknown };
+      if (obj.sendShortcut !== undefined) {
+        return normalizeComposerSendShortcut(obj.sendShortcut);
+      }
+      if (obj.mode !== undefined) {
+        return normalizeComposerSendShortcut(obj.mode);
+      }
+    }
+  }
+  return loadComposerSendShortcut();
+}
+
+/**
+ * Shared React hook that subscribes to the user's persisted send-shortcut preference
+ * (`"enter"` vs `"mod_enter"`), staying live-synced with `SettingsView` and other tabs.
+ */
+export function useComposerSendShortcut(): ComposerSendShortcut {
+  const [shortcut, setShortcut] = useState<ComposerSendShortcut>(() => loadComposerSendShortcut());
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const onSync = (evt: Event) => {
+      setShortcut(resolveComposerSendShortcutFromEvent(evt));
+    };
+    window.addEventListener(COMPOSER_SEND_SHORTCUT_CHANGED_EVENT, onSync);
+    window.addEventListener("storage", onSync);
+    return () => {
+      window.removeEventListener(COMPOSER_SEND_SHORTCUT_CHANGED_EVENT, onSync);
+      window.removeEventListener("storage", onSync);
+    };
+  }, []);
+
+  return shortcut;
 }
 
 export function loadComposerSendShortcut(
@@ -264,6 +307,7 @@ export function useImeCompositionGuard(guardMs: number = IME_POST_COMPOSITION_EN
 
   return {
     compositionProps,
+    isComposingRef: composingRef,
     isImeEnterOrComposing,
     isRecentlyComposing,
     blockPostCompositionFormEnter,
