@@ -81,18 +81,18 @@ public extension SyncEngine {
     func fetchSessionNativeCapabilities(
         sessionId: String
     ) async throws -> ProviderNativeCapabilitiesSnapshot {
-        let transport = try await resolveNativeCapabilitiesTransport()
-        defer { Task { await transport.close() } }
-        return try await transport.fetchSessionNativeCapabilities(sessionId: sessionId)
+        try await withTransportRetry { transport in
+            try await transport.fetchSessionNativeCapabilities(sessionId: sessionId)
+        }
     }
 
     func setSessionMode(
         sessionId: String,
         modeId: String
     ) async throws -> SessionSetModeResponse {
-        let transport = try await resolveNativeCapabilitiesTransport()
-        defer { Task { await transport.close() } }
-        return try await transport.setSessionMode(sessionId: sessionId, modeId: modeId)
+        try await executeWithRevocationGuard { transport in
+            try await transport.setSessionMode(sessionId: sessionId, modeId: modeId)
+        }
     }
 
     func setSessionConfigOption(
@@ -100,28 +100,20 @@ public extension SyncEngine {
         configId: String,
         value: String
     ) async throws -> SessionSetConfigOptionResponse {
-        let transport = try await resolveNativeCapabilitiesTransport()
-        defer { Task { await transport.close() } }
-        return try await transport.setSessionConfigOption(
-            sessionId: sessionId,
-            configId: configId,
-            value: value
-        )
+        try await executeWithRevocationGuard { transport in
+            try await transport.setSessionConfigOption(
+                sessionId: sessionId,
+                configId: configId,
+                value: value
+            )
+        }
     }
 
     func triggerSessionCompact(
         sessionId: String
     ) async throws -> SessionCompactResponse {
-        let transport = try await resolveNativeCapabilitiesTransport()
-        defer { Task { await transport.close() } }
-        return try await transport.triggerSessionCompact(sessionId: sessionId)
-    }
-
-    private func resolveNativeCapabilitiesTransport() async throws -> any HubTransport {
-        let keychain = KeychainStore()
-        let token = (try? keychain.loadDeviceToken(hubId: hub.id)) ?? ""
-        let identity = try? keychain.loadIdentity(hubId: hub.id)
-        let r = SmartRouter(hub: hub, deviceToken: token, identity: identity)
-        return try await r.resolveTransport()
+        try await executeWithRevocationGuard { transport in
+            try await transport.triggerSessionCompact(sessionId: sessionId)
+        }
     }
 }

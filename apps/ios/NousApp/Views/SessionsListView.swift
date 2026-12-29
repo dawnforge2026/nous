@@ -285,7 +285,7 @@ struct SessionsListView: View {
         ) {
             if let target = archivingSession {
                 Button(L10n.t("Archive Anyway", "确认归档"), role: .destructive) {
-                    Task { await store.updateSession(sessionId: target.id, archived: true) }
+                    Task { await store.archiveSession(sessionId: target.id, cancelPendingWakeups: true) }
                     archivingSession = nil
                     archivePreview = nil
                 }
@@ -902,6 +902,9 @@ struct SessionsListView: View {
 
 struct NewSessionSheetView: View {
     @Bindable var store: MultiHubStore
+    var initialBotId: String? = nil
+    var initialProjectId: String? = nil
+    var initialWorkstreamId: String? = nil
     @Environment(\.dismiss) private var dismiss
 
     @State private var selectedBotId: String = ""
@@ -914,7 +917,7 @@ struct NewSessionSheetView: View {
     @State private var isCreating = false
     @State private var createErrorMessage: String? = nil
 
-    private let efforts = ["", "low", "medium", "high", "xhigh"]
+    private let efforts = ["", "low", "medium", "high", "xhigh", "max"]
 
     private var selectedBot: BotSummary? {
         store.snapshot.bots.first(where: { $0.id == selectedBotId }) ?? store.snapshot.bots.first
@@ -1076,11 +1079,19 @@ struct NewSessionSheetView: View {
                 }
             }
             .onAppear {
-                if let first = store.snapshot.bots.first {
-                    selectedBotId = first.id
-                    selectedModel = first.defaultModel
-                    selectedEffort = first.defaultEffort ?? ""
-                    selectedProjectId = first.defaultProjectId ?? ""
+                let preferredBot = initialBotId.flatMap { bid in
+                    store.snapshot.bots.first(where: { $0.id == bid })
+                } ?? store.snapshot.bots.first
+                if let bot = preferredBot {
+                    selectedBotId = bot.id
+                    selectedModel = bot.defaultModel
+                    selectedEffort = bot.defaultEffort ?? ""
+                    selectedProjectId = initialProjectId ?? bot.defaultProjectId ?? ""
+                } else if let initialProjectId {
+                    selectedProjectId = initialProjectId
+                }
+                if let initialWorkstreamId {
+                    selectedWorkstreamId = initialWorkstreamId
                 }
             }
         }

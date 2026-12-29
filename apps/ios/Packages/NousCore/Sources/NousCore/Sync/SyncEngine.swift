@@ -165,16 +165,53 @@ public actor SyncEngine {
             }
         }
 
-        // 2. Resolve best transport via Happy Eyeballs & Layer 5 guard
-        let transport = try await resolveWithRevocationGuard()
-        let connStatus = await router.status
-        await notifyConnection(connStatus)
+        do {
+            // 2. Resolve best transport via Happy Eyeballs & Layer 5 guard
+            let transport = try await resolveWithRevocationGuard()
+            let connStatus = await router.status
+            await notifyConnection(connStatus)
 
-        // 3. Synchronize state
-        try await syncDeltaOrBootstrap(via: transport, forceBootstrap: needsFullOnlineHydration)
+            // 3. Synchronize state
+            try await syncDeltaOrBootstrap(via: transport, forceBootstrap: needsFullOnlineHydration)
 
-        // 4. Open `/ws/ui` with `active_only` ephemeral filtering & strict FIFO consumer
-        try await openRealtimeStream(via: transport)
+            // 4. Open `/ws/ui` with `active_only` ephemeral filtering & strict FIFO consumer
+            try await openRealtimeStream(via: transport)
+        } catch let err as HubTransportError where err.triggersSelfDestruct {
+            throw err
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            await notifyConnection(ConnectionStatus(badge: .offline))
+            scheduleReconnect()
+            throw error
+        }
+    }
+
+    /// Re-verifies transport liveness and reopens the `/ws/ui` realtime stream (e.g. after iOS background suspension).
+    public func ensureRealtimeConnected() async {
+        guard !isStopped, !revokedTriggered else { return }
+        do {
+            let transport: any HubTransport
+            if let existing = await router.currentTransport(),
+               (try? await existing.ping(timeoutSeconds: 3)) != nil {
+                transport = existing
+            } else {
+                transport = try await resolveWithRevocationGuard(forceReconnect: true)
+            }
+            let connStatus = await router.status
+            await notifyConnection(connStatus)
+            try await openRealtimeStream(via: transport)
+            reconnectTask?.cancel()
+            reconnectTask = nil
+            reconnectAttempt = 0
+        } catch let err as HubTransportError where err.triggersSelfDestruct {
+            await handlePotentialRevocation(err)
+        } catch is CancellationError {
+            return
+        } catch {
+            await notifyConnection(ConnectionStatus(badge: .offline))
+            scheduleReconnect()
+        }
     }
 
     public func stop() async {
@@ -1412,7 +1449,7 @@ public actor SyncEngine {
         }
     }
 
-    private func executeWithRevocationGuard<T: Sendable>(
+    internal func executeWithRevocationGuard<T: Sendable>(
         _ operation: (any HubTransport) async throws -> T
     ) async throws -> T {
         let transport = try await resolveWithRevocationGuard()
@@ -1424,7 +1461,7 @@ public actor SyncEngine {
         }
     }
 
-    private func withTransportRetry<T: Sendable>(
+    internal func withTransportRetry<T: Sendable>(
         initialTransport: (any HubTransport)? = nil,
         _ operation: (any HubTransport) async throws -> T
     ) async throws -> T {
@@ -1769,6 +1806,13 @@ public actor SyncEngine {
                        let modeId = parsedSnap.currentModeId,
                        let idx = snapshot.sessions.firstIndex(where: { $0.id == targetSid }) {
                         snapshot.sessions[idx].currentModeId = modeId
+                    }
+                    if let seq = frame.syncSeq, seq > snapshot.latestSyncSeq {
+                        if seq == snapshot.latestSyncSeq + 1 {
+                            snapshot.latestSyncSeq = seq
+                        } else {
+                            scheduleDebouncedDeltaRefresh()
+                        }
                     }
                     let del = delegate
                     await MainActor.run { del?.syncEngineDidReceiveNativeMeta(update) }

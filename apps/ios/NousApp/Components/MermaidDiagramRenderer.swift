@@ -55,7 +55,7 @@ final class MermaidDiagramRenderer: NSObject, WKNavigationDelegate {
     private var hostContainerView: UIView?
     private var idleDetachTask: Task<Void, Never>?
     private var isHostLoaded = false
-    private var hostLoadContinuations: [CheckedContinuation<Void, Error>] = []
+    private var hostLoadContinuations: [UUID: CheckedContinuation<Void, Error>] = [:]
     private var renderSequence = 0
     private var isProcessingQueue = false
     private var queuedTasks: [() async -> Void] = []
@@ -401,6 +401,32 @@ final class MermaidDiagramRenderer: NSObject, WKNavigationDelegate {
         hostContainerView?.removeFromSuperview()
     }
 
+    private func resetHostWebView(error: Error? = nil) {
+        idleDetachTask?.cancel()
+        idleDetachTask = nil
+        isHostLoaded = false
+        if let existing = webView {
+            existing.navigationDelegate = nil
+            existing.stopLoading()
+            existing.removeFromSuperview()
+            webView = nil
+        }
+        hostContainerView?.removeFromSuperview()
+        hostContainerView = nil
+
+        let waiters = hostLoadContinuations
+        hostLoadContinuations.removeAll()
+        let failure = error ?? RenderError.hostNotReady
+        for (_, waiter) in waiters {
+            waiter.resume(throwing: failure)
+        }
+    }
+
+    private func timeoutHostLoad(waiterId: UUID) {
+        guard hostLoadContinuations[waiterId] != nil else { return }
+        resetHostWebView(error: RenderError.hostNotReady)
+    }
+
     private func ensureHostLoaded() async throws -> WKWebView {
         if let webView, isHostLoaded {
             attachWebViewToActiveWindowIfNeeded(webView)
@@ -449,8 +475,20 @@ final class MermaidDiagramRenderer: NSObject, WKNavigationDelegate {
             return webView
         }
 
+        let waiterId = UUID()
+        let timeoutTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(6))
+            guard !Task.isCancelled else { return }
+            self?.timeoutHostLoad(waiterId: waiterId)
+        }
+        defer { timeoutTask.cancel() }
+
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            hostLoadContinuations.append(continuation)
+            if isHostLoaded {
+                continuation.resume(returning: ())
+                return
+            }
+            hostLoadContinuations[waiterId] = continuation
         }
 
         guard let webView, isHostLoaded else {
@@ -615,28 +653,28 @@ final class MermaidDiagramRenderer: NSObject, WKNavigationDelegate {
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        guard webView === self.webView else { return }
         isHostLoaded = true
         let waiters = hostLoadContinuations
         hostLoadContinuations.removeAll()
-        for waiter in waiters {
+        for (_, waiter) in waiters {
             waiter.resume(returning: ())
         }
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
-        let waiters = hostLoadContinuations
-        hostLoadContinuations.removeAll()
-        for waiter in waiters {
-            waiter.resume(throwing: error)
-        }
+        guard webView === self.webView else { return }
+        resetHostWebView(error: error)
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
-        let waiters = hostLoadContinuations
-        hostLoadContinuations.removeAll()
-        for waiter in waiters {
-            waiter.resume(throwing: error)
-        }
+        guard webView === self.webView else { return }
+        resetHostWebView(error: error)
+    }
+
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        guard webView === self.webView else { return }
+        resetHostWebView(error: RenderError.hostNotReady)
     }
 
     /// Reuses `MermaidDiagramHelper.buildRenderHostHTML` with the `<script src>` tag omitted
