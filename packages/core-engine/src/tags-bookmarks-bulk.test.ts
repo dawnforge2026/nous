@@ -4,14 +4,14 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it } from "vitest";
 import {
-  applyMigrationV35,
+  applyMigrationV37,
   CoreDatabase,
   CoreEventBus,
   CoreOrchestrator,
   SCHEMA_VERSION,
 } from "./index.js";
 
-describe("v35 migration, session tags, turn bookmarks, and safe bulk session operations", () => {
+describe("v37 migration, session tags, turn bookmarks, and safe bulk session operations", () => {
   const dirs: string[] = [];
 
   afterEach(() => {
@@ -62,8 +62,8 @@ describe("v35 migration, session tags, turn bookmarks, and safe bulk session ope
     return { bot };
   }
 
-  it("applies v35 migration standalone and idempotently and sets SCHEMA_VERSION >= 35", () => {
-    const dbPath = createTempDbPath("nous-v35-mig");
+  it("applies v37 migration standalone and idempotently and sets SCHEMA_VERSION >= 37", () => {
+    const dbPath = createTempDbPath("nous-v37-mig");
     const rawDb = new DatabaseSync(dbPath);
     rawDb.exec(`
       CREATE TABLE sessions (
@@ -71,8 +71,8 @@ describe("v35 migration, session tags, turn bookmarks, and safe bulk session ope
         title TEXT
       );
     `);
-    applyMigrationV35(rawDb);
-    applyMigrationV35(rawDb);
+    applyMigrationV37(rawDb);
+    applyMigrationV37(rawDb);
 
     const cols = rawDb.prepare("PRAGMA table_info(sessions)").all() as Array<{ name: string }>;
     expect(cols.some((c) => c.name === "tags_json")).toBe(true);
@@ -82,9 +82,9 @@ describe("v35 migration, session tags, turn bookmarks, and safe bulk session ope
     expect(tables).toHaveLength(1);
     rawDb.close();
 
-    const fullPath = createTempDbPath("nous-v35-full");
+    const fullPath = createTempDbPath("nous-v37-full");
     const coreDb = new CoreDatabase(fullPath);
-    expect(SCHEMA_VERSION).toBeGreaterThanOrEqual(35);
+    expect(SCHEMA_VERSION).toBeGreaterThanOrEqual(37);
     const ver = coreDb.db
       .prepare("SELECT value FROM schema_meta WHERE key = 'schema_version'")
       .get() as { value: string };

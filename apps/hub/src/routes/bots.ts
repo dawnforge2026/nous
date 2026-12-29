@@ -1,9 +1,28 @@
+import { posix } from "node:path";
 import type { Hono } from "hono";
+import { z } from "zod";
 import { CoreOrchestrator, GuardrailError } from "@nous/core-engine";
 import {
+  extractInvariantGuards,
+  redactSecrets,
+  validateInvariantGuardRegex,
+} from "@nous/knowledge";
+import {
   ApprovalRulesConfigSchema,
+  DEFAULT_PROTECTED_BRANCH_PATTERNS,
+  inspectApprovalRuleOverrides,
+  isHardL2Rule,
+  isOptInMcpToolGroup,
   McpServerConfigSchema,
   McpServerProbeRequestSchema,
+  mergeApprovalRulesConfig,
+  PermissionLevelSchema,
+  type ApprovalGrantRecord,
+  type ApprovalRiskTier,
+  type ApprovalRuleOverride,
+  type InvariantGuardRule,
+  type McpToolGroup,
+  type PermissionLevel,
 } from "@nous/protocol";
 import type { HubContext } from "../context.js";
 import {
@@ -12,6 +31,345 @@ import {
   probeMcpServer,
   sanitizeBotForApiResponse,
 } from "../utils/mcp-servers.js";
+
+const PolicySimulateRequestSchema = z.object({
+  toolName: z.string().trim().min(1).max(200),
+  input: z.record(z.string(), z.unknown()).optional(),
+  command: z.string().max(16_384).optional(),
+  filePath: z.string().max(4096).optional(),
+  sessionId: z.string().trim().min(1).max(200).optional(),
+  permissionLevel: PermissionLevelSchema.optional(),
+});
+
+interface PolicySimulationMatchedRule {
+  layer:
+    | "permission_policy"
+    | "tool_group"
+    | "invariant_guard"
+    | "lifecycle_hook"
+    | "approval_grant"
+    | "approval_rules"
+    | "acp_policy"
+    | "hub_controlled_tool";
+  ruleId: string;
+  action: "allow" | "ask_l2" | "deny" | "observe";
+  detail: string;
+  riskTier?: ApprovalRiskTier;
+}
+
+const READ_ONLY_TOOL_RE =
+  /^(?:read|view|list|find|search|grep|glob|inspect|get_file|read_file|list_dir|grep_search|find_by_name|view_file|view_code_item|ls|cat|stat|head|tail)\b/i;
+const WRITE_OR_EXEC_TOOL_RE =
+  /\b(write|edit|delete|remove|exec|execute|run_command|run\s+shell|bash|powershell|cmd|push|patch|create|update|modify|install|kill)\b/i;
+
+const SIM_PATH_KEYS = [
+  "path",
+  "filePath",
+  "file_path",
+  "targetFile",
+  "TargetFile",
+  "absolutePath",
+  "AbsolutePath",
+  "destination",
+  "dest",
+  "target",
+  "targetPath",
+  "newPath",
+  "oldPath",
+  "file",
+  "dir",
+  "directory",
+] as const;
+
+const HARD_L2_COMMAND_RULES: ReadonlyArray<{ id: string; regex: RegExp; desc: string }> = [
+  {
+    id: "privilege_escalation",
+    regex: /(?:^|[;&|]\s*)(?:(?:\/[a-z0-9._-]+)+\/)?(?:sudo|doas)\s+/i,
+    desc: "Privilege escalation via sudo/doas",
+  },
+  {
+    id: "git_reset_hard",
+    regex: /\bgit(?:\s+-\S+(?:\s+\S+)?)*\s+reset(?:\s+-\S+)*\s+--hard\b/i,
+    desc: "Destructive git reset --hard",
+  },
+  {
+    id: "git_clean_force",
+    regex: /\bgit(?:\s+-\S+(?:\s+\S+)?)*\s+clean(?:\s+-\S+)*\s+(?:-[a-zA-Z]*f|--force\b)/i,
+    desc: "Destructive git clean -f/--force",
+  },
+  {
+    id: "remote_script_pipe_shell",
+    regex: /\b(?:curl|wget)\b[^;\r\n]*\|\s*(?:ba|z|da|k)?sh\b/i,
+    desc: "Piping remote script directly into shell",
+  },
+  {
+    id: "system_destructive_cmd",
+    regex:
+      /(?:^|[;&|]\s*)(?:mkfs(?:\.[a-z0-9]+)?(?=$|[\s;&|])|dd\b[^\r\n;&|]*\bif=|(?:shutdown|reboot|halt|poweroff)(?=$|[\s;&|]))/i,
+    desc: "System-level destructive command",
+  },
+  {
+    id: "chmod_recursive_777",
+    regex: /(?:^|[;&|]\s*)chmod\s+-[a-zA-Z]*R[a-zA-Z]*\s+777\b/i,
+    desc: "Recursive world-writable chmod -R 777",
+  },
+  {
+    id: "sql_destructive_ddl",
+    regex: /\b(?:drop\s+(?:table|database)|truncate\s+table)\b/i,
+    desc: "Destructive SQL DDL (DROP/TRUNCATE)",
+  },
+];
+
+function normalizeSimPath(raw: string): string {
+  const replaced = raw.trim().replaceAll("\\", "/").replace(/\/{2,}/g, "/");
+  const withoutDot = replaced.replace(/^(?:\.\/)+/, "");
+  return withoutDot || replaced;
+}
+
+function matchesSimGuardPath(candidate: string, pattern: string): boolean {
+  const normPat = normalizeSimPath(pattern);
+  const cleanPat = normPat === "/" ? "/" : normPat.replace(/\/+$/, "");
+  if (!cleanPat) return false;
+  const normCand = normalizeSimPath(candidate);
+  const cleanCand = normCand === "/" ? "/" : normCand.replace(/\/+$/, "");
+  if (!cleanCand) return false;
+  const hasDrive = /^[a-zA-Z]:(?:\/|$)/.test(cleanPat) || /^[a-zA-Z]:(?:\/|$)/.test(cleanCand);
+  const cmpPat = hasDrive ? cleanPat.toLowerCase() : cleanPat;
+  const cmpCand = hasDrive ? cleanCand.toLowerCase() : cleanCand;
+  const anchored = cmpPat.startsWith("/") || /^[a-zA-Z]:(?:\/|$)/.test(cmpPat);
+  if (cmpPat === "/") return cmpCand.startsWith("/");
+  if (anchored) {
+    return cmpCand === cmpPat || cmpCand.startsWith(`${cmpPat}/`);
+  }
+  return (
+    cmpCand === cmpPat ||
+    cmpCand.startsWith(`${cmpPat}/`) ||
+    cmpCand.endsWith(`/${cmpPat}`) ||
+    cmpCand.includes(`/${cmpPat}/`)
+  );
+}
+
+function matchesBranchGlob(branch: string, pattern: string): boolean {
+  const escaped = pattern
+    .trim()
+    .replace(/[.+?^${}()|[\]\\]/g, "\\$&")
+    .replaceAll("*", ".*");
+  if (!escaped) return false;
+  return new RegExp(`^${escaped}$`, "i").test(branch.trim());
+}
+
+function isUnderSafeCleanRoot(targetPath: string, safeCleanRoots: readonly string[]): boolean {
+  if (safeCleanRoots.length === 0) return false;
+  const cleanTarget = posix.normalize(normalizeSimPath(targetPath)).replace(/\/+$/, "");
+  if (!cleanTarget || cleanTarget === "/" || cleanTarget.includes("..")) return false;
+  if (/[\s"'`$(){}[\]*?~!<>\0#]/.test(targetPath)) return false;
+  for (const rawRoot of safeCleanRoots) {
+    const cleanRoot = posix.normalize(normalizeSimPath(rawRoot)).replace(/\/+$/, "");
+    if (!cleanRoot || cleanRoot === "/") continue;
+    if (cleanTarget.startsWith(`${cleanRoot}/`) && cleanTarget !== cleanRoot) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function collectSimPaths(
+  filePath: string | undefined,
+  input: Record<string, unknown>,
+  commandText: string | undefined,
+): string[] {
+  const out: string[] = [];
+  const push = (val: unknown) => {
+    if (typeof val === "string" && val.trim()) out.push(val.trim());
+  };
+  push(filePath);
+  for (const key of SIM_PATH_KEYS) {
+    push(input[key]);
+  }
+  if (commandText) {
+    for (const token of commandText.split(/\s+/)) {
+      const stripped = token.replace(/^["']|["']$/g, "");
+      if (stripped && !stripped.startsWith("-") && (stripped.includes("/") || stripped.includes("\\"))) {
+        out.push(stripped);
+      }
+    }
+  }
+  return [...new Set(out)];
+}
+
+function evaluateSimCommandRisk(
+  commandText: string,
+  opts: {
+    safeCleanRoots: readonly string[];
+    protectedBranchPatterns: readonly string[];
+  },
+): {
+  matchedRule: string;
+  riskTier: ApprovalRiskTier;
+  denyAllowSession: boolean;
+  targetScope: string;
+  detail: string;
+} | null {
+  for (const rule of HARD_L2_COMMAND_RULES) {
+    if (rule.regex.test(commandText)) {
+      return {
+        matchedRule: rule.id,
+        riskTier: "hard_l2",
+        denyAllowSession: true,
+        targetScope: "*",
+        detail: rule.desc,
+      };
+    }
+  }
+
+  // Classify `git push` -> Hard L2 (`git_push_dangerous`) vs Soft L2 (`git_push_feature`)
+  const gitPushMatch = /\bgit(?:\s+-\S+(?:\s+\S+)?)*\s+push\b([^\r\n;&|]*)/i.exec(commandText);
+  if (gitPushMatch) {
+    const rest = gitPushMatch[1] ?? "";
+    const isForceOrDelete =
+      /(?:^|\s)(?:-[a-zA-Z]*f[a-zA-Z]*|--force(?:-with-lease|-if-includes)?|--delete|--mirror|--all|--tags)\b/i.test(
+        rest,
+      );
+    const positional = rest
+      .trim()
+      .split(/\s+/)
+      .filter((t) => t && !t.startsWith("-"));
+    const rawRefspec = positional.length >= 2 ? positional[1]! : positional[0] ?? "";
+    const targetBranch = rawRefspec.includes(":")
+      ? rawRefspec.split(":").pop()!.trim()
+      : rawRefspec.trim();
+    const isProtected =
+      targetBranch.length > 0 &&
+      opts.protectedBranchPatterns.some((pat) => matchesBranchGlob(targetBranch, pat));
+
+    if (isForceOrDelete || isProtected) {
+      return {
+        matchedRule: "git_push_dangerous",
+        riskTier: "hard_l2",
+        denyAllowSession: true,
+        targetScope: targetBranch || "*",
+        detail: isForceOrDelete
+          ? "Force/destructive git push requires Hard L2 approval"
+          : `Pushing to protected branch "${targetBranch}" requires Hard L2 approval`,
+      };
+    }
+    return {
+      matchedRule: "git_push_feature",
+      riskTier: "soft_l2",
+      denyAllowSession: false,
+      targetScope: targetBranch || "*",
+      detail: `Feature branch git push${targetBranch ? ` (${targetBranch})` : ""} triggers Soft L2 approval`,
+    };
+  }
+
+  // Classify `rm -rf` -> Auto L1 if every target lives strictly inside `safeCleanRoots`, else Soft L2
+  const rmMatch =
+    /\brm\s+(?:-[a-zA-Z]*r[a-zA-Z]*f|-[a-zA-Z]*f[a-zA-Z]*r|-r\s+-f|-f\s+-r|--recursive\s+--force|--force\s+--recursive)\b([^\r\n;&|]*)/i.exec(
+      commandText,
+    );
+  if (rmMatch) {
+    const rest = (rmMatch[1] ?? "").trim();
+    const targets = rest
+      .split(/\s+/)
+      .filter((t) => t && !t.startsWith("-"));
+    const allSafe =
+      targets.length > 0 &&
+      targets.every((t) => isUnderSafeCleanRoot(t, opts.safeCleanRoots));
+    if (!allSafe) {
+      return {
+        matchedRule: "rm_recursive_force",
+        riskTier: "soft_l2",
+        denyAllowSession: false,
+        targetScope: "*",
+        detail: "Recursive forced deletion (rm -rf) outside safeCleanRoots triggers Soft L2 approval",
+      };
+    }
+  }
+
+  if (/\bRemove-Item\b[^\r\n;&|]*(?:-Recurse\b[^\r\n;&|]*-Force\b|-Force\b[^\r\n;&|]*-Recurse\b)/i.test(commandText)) {
+    return {
+      matchedRule: "powershell_remove_item_force",
+      riskTier: "soft_l2",
+      denyAllowSession: false,
+      targetScope: "*",
+      detail: "PowerShell Remove-Item -Recurse -Force triggers Soft L2 approval",
+    };
+  }
+
+  if (/\b(?:rmdir|rd)\b[^\r\n;&|]*\/s\b/i.test(commandText)) {
+    return {
+      matchedRule: "windows_rmdir_s",
+      riskTier: "soft_l2",
+      denyAllowSession: false,
+      targetScope: "*",
+      detail: "Windows rmdir /s triggers Soft L2 approval",
+    };
+  }
+
+  return null;
+}
+
+function findMatchingGrant(
+  grants: readonly ApprovalGrantRecord[],
+  candidateRules: readonly string[],
+  targetScope: string,
+): ApprovalGrantRecord | undefined {
+  const normTarget = targetScope.trim() || "*";
+  for (const grant of grants) {
+    if (isHardL2Rule(grant.matchedRule)) continue;
+    if (!candidateRules.includes(grant.matchedRule)) continue;
+    if (grant.targetScope === "*" || grant.targetScope === normTarget) {
+      return grant;
+    }
+  }
+  return undefined;
+}
+
+function evaluateSimInvariantGuards(
+  guards: readonly InvariantGuardRule[],
+  commandText: string | undefined,
+  candidatePaths: readonly string[],
+): {
+  winningGuard: InvariantGuardRule | null;
+  matchedRules: PolicySimulationMatchedRule[];
+} {
+  const matchedRules: PolicySimulationMatchedRule[] = [];
+  let firstDeny: InvariantGuardRule | null = null;
+  let firstEscalate: InvariantGuardRule | null = null;
+
+  for (const guard of guards) {
+    let matched = false;
+    if (guard.matchKind === "cmd" && commandText) {
+      matched = commandText.toLowerCase().includes(guard.pattern.trim().toLowerCase());
+    } else if (guard.matchKind === "cmd_regex" && commandText) {
+      const compiled = validateInvariantGuardRegex(guard.pattern);
+      if (compiled.ok) {
+        matched = compiled.regex.test(commandText);
+      }
+    } else if (guard.matchKind === "path" && candidatePaths.length > 0) {
+      matched = candidatePaths.some((p) => matchesSimGuardPath(p, guard.pattern));
+    }
+    if (!matched) continue;
+
+    matchedRules.push({
+      layer: "invariant_guard",
+      ruleId: `invariant_guard:${guard.invariantId}`,
+      action: guard.action === "deny" ? "deny" : "ask_l2",
+      detail: `[${guard.invariantId}] ${guard.rule} (${guard.matchKind}=${guard.pattern})`,
+      ...(guard.action === "escalate_l2" ? { riskTier: "hard_l2" as const } : {}),
+    });
+    if (guard.action === "deny" && !firstDeny) {
+      firstDeny = guard;
+    } else if (guard.action === "escalate_l2" && !firstEscalate) {
+      firstEscalate = guard;
+    }
+  }
+
+  return {
+    winningGuard: firstDeny ?? firstEscalate,
+    matchedRules,
+  };
+}
 
 export function registerBotRoutes(app: Hono, ctx: HubContext): void {
   app.get("/api/v1/bots", (c) =>
@@ -145,6 +503,587 @@ export function registerBotRoutes(app: Hono, ctx: HubContext): void {
         botId: bot.id,
         approvalRules: bot.approvalRules ?? ApprovalRulesConfigSchema.parse({}),
         bot: sanitizeBotForApiResponse(bot),
+      });
+    } catch (err) {
+      if (err instanceof GuardrailError) {
+        return c.json({ error: err.code, message: err.message }, 400);
+      }
+      if ((err instanceof Error && err.name === "ZodError") || err instanceof SyntaxError) {
+        return c.json({ error: "VALIDATION_ERROR", message: err.message }, 400);
+      }
+      throw err;
+    }
+  });
+
+  app.post("/api/v1/bots/:id/policy/simulate", async (c) => {
+    try {
+      const botRef = c.req.param("id");
+      const bot = ctx.orchestrator.getBotByNameOrId(botRef);
+      if (!bot) {
+        return c.json({ error: "BOT_NOT_FOUND", message: `Unknown bot: ${botRef}` }, 404);
+      }
+
+      const raw = (await c.req.json()) as unknown;
+      const parsed = PolicySimulateRequestSchema.parse(raw);
+
+      const session = parsed.sessionId
+        ? ctx.orchestrator.getSession(parsed.sessionId)
+        : null;
+      if (parsed.sessionId && !session) {
+        return c.json(
+          { error: "SESSION_NOT_FOUND", message: `Unknown session: ${parsed.sessionId}` },
+          404,
+        );
+      }
+
+      const simulatedLevel: PermissionLevel =
+        parsed.permissionLevel ??
+        (session
+          ? ctx.orchestrator.getSessionEffectivePermission(session.id)
+          : bot.permissionPolicy);
+
+      const toolName = parsed.toolName;
+      const inputObj: Record<string, unknown> = {
+        ...(parsed.input ?? {}),
+        ...(parsed.command !== undefined ? { command: parsed.command } : {}),
+        ...(parsed.filePath !== undefined
+          ? { filePath: parsed.filePath, path: parsed.filePath }
+          : {}),
+      };
+
+      const commandText =
+        parsed.command?.trim() ||
+        (typeof inputObj.command === "string" && inputObj.command.trim()
+          ? inputObj.command.trim()
+          : typeof inputObj.cmd === "string" && inputObj.cmd.trim()
+            ? inputObj.cmd.trim()
+            : typeof inputObj.CommandLine === "string" && inputObj.CommandLine.trim()
+              ? inputObj.CommandLine.trim()
+              : undefined);
+      const candidatePaths = collectSimPaths(parsed.filePath, inputObj, commandText);
+
+      const matchedRules: PolicySimulationMatchedRule[] = [];
+
+      // 1. Check whether toolName is a Hub-controlled MCP tool
+      const hubToolSpec = ctx.tools.listTools().find((t) => t.name === toolName) ?? null;
+      let hubToolEffectiveLevel: PermissionLevel | null = hubToolSpec ? hubToolSpec.level : null;
+      let hubToolDenyAllowSession = false;
+      let hubToolMatchedRule: string | null = null;
+      let hubToolTargetScope = "*";
+
+      if (hubToolSpec) {
+        const toolGroup: McpToolGroup = hubToolSpec.group ?? "core";
+        const effectiveGroups = session ? session.effectiveToolGroups : (bot.toolGroups ?? null);
+        const groupBlocked = isOptInMcpToolGroup(toolGroup)
+          ? effectiveGroups === null || !effectiveGroups.includes(toolGroup)
+          : effectiveGroups !== null && !effectiveGroups.includes(toolGroup);
+
+        if (groupBlocked) {
+          matchedRules.push({
+            layer: "tool_group",
+            ruleId: `tool_group:${toolGroup}`,
+            action: "deny",
+            detail: `Tool "${toolName}" belongs to disabled group "${toolGroup}"`,
+          });
+          return c.json({
+            ok: true,
+            botId: bot.id,
+            botName: bot.name,
+            toolName,
+            verdict: "deny" as const,
+            effectiveLevel: simulatedLevel,
+            winningLayer: "tool_group" as const,
+            reason: redactSecrets(
+              `Tool "${toolName}" (group "${toolGroup}") is not enabled for Bot "${bot.name}"`,
+            ),
+            matchedRules,
+          });
+        }
+
+        // Dynamic L2 escalations on known Hub controlled tools (read-only simulation)
+        if (toolName === "nous_browser_act" && inputObj.action === "upload") {
+          hubToolEffectiveLevel = "L2";
+          hubToolMatchedRule = "hub_tool:nous_browser_act:upload";
+        } else if (
+          toolName === "nous_lifecycle_manage" &&
+          (inputObj.action === "restart" || inputObj.action === "upgrade")
+        ) {
+          hubToolEffectiveLevel = "L2";
+          hubToolMatchedRule = "hub_tool:nous_lifecycle_manage";
+        } else if (toolName === "nous_channel_send") {
+          hubToolEffectiveLevel = "L2";
+          hubToolMatchedRule = "hub_tool:nous_channel_send";
+          hubToolDenyAllowSession = true;
+        } else if (toolName === "nous_worktree_remove") {
+          hubToolEffectiveLevel = "L2";
+          hubToolMatchedRule = "hub_tool:nous_worktree_remove";
+        } else if (toolName === "nous_computer_launch_app") {
+          hubToolEffectiveLevel = "L2";
+          hubToolMatchedRule = "hub_tool:nous_computer_launch_app";
+          if (typeof inputObj.appId === "string" && inputObj.appId.trim()) {
+            hubToolTargetScope = inputObj.appId.trim();
+          }
+        } else if (hubToolEffectiveLevel === "L2") {
+          hubToolMatchedRule = `hub_tool:${toolName}`;
+        }
+
+        if (hubToolMatchedRule && isHardL2Rule(hubToolMatchedRule)) {
+          hubToolDenyAllowSession = true;
+        }
+      }
+
+      // 2. Hard L0 read-only ceiling (overrides bypass and grants)
+      if (simulatedLevel === "L0") {
+        const l0Blocked = hubToolSpec
+          ? hubToolEffectiveLevel !== "L0"
+          : Boolean(commandText) ||
+            WRITE_OR_EXEC_TOOL_RE.test(toolName) ||
+            !READ_ONLY_TOOL_RE.test(toolName);
+        if (l0Blocked) {
+          matchedRules.push({
+            layer: "permission_policy",
+            ruleId: "permission_policy:L0_readonly",
+            action: "deny",
+            detail: `L0 read-only ceiling blocks write/exec tool "${toolName}"`,
+          });
+          return c.json({
+            ok: true,
+            botId: bot.id,
+            botName: bot.name,
+            toolName,
+            verdict: "deny" as const,
+            effectiveLevel: "L0" as const,
+            winningLayer: "permission_policy" as const,
+            reason: redactSecrets(
+              `Bot "${bot.name}" is constrained to L0 read-only policy; "${toolName}" is blocked.`,
+            ),
+            matchedRules,
+          });
+        }
+      }
+
+      // 3. Declarative L2 Invariant guardrails (`INVARIANTS.md` global + bot) — evaluated BEFORE bypass & grants!
+      let invariantGuards: InvariantGuardRule[] = [];
+      try {
+        const botTarget = ctx.services.knowledge.botKnowledgeTarget(bot);
+        const inv = ctx.knowledge.readInvariants(botTarget);
+        invariantGuards = extractInvariantGuards(inv.entries, {
+          scope: bot.slug ? `bot:${bot.slug}` : bot.id,
+        }).guards;
+      } catch {
+        invariantGuards = [];
+      }
+      const invEval = evaluateSimInvariantGuards(invariantGuards, commandText, candidatePaths);
+      matchedRules.push(...invEval.matchedRules);
+
+      if (invEval.winningGuard?.action === "deny") {
+        return c.json({
+          ok: true,
+          botId: bot.id,
+          botName: bot.name,
+          toolName,
+          verdict: "deny" as const,
+          effectiveLevel: simulatedLevel,
+          winningLayer: "invariant_guard" as const,
+          reason: redactSecrets(
+            `Blocked by INVARIANTS.md guard [${invEval.winningGuard.invariantId}]: ${invEval.winningGuard.rule}`,
+          ),
+          matchedRules,
+        });
+      }
+
+      // 4. Hub Lifecycle Hooks pure dry-run (`before_tool_call`) — zero side effects, zero network calls
+      const hookDryRun = ctx.hooks.dryRun({
+        event: "before_tool_call",
+        botId: bot.id,
+        toolName,
+        args: inputObj,
+        ...(commandText ? { userPrompt: commandText } : {}),
+      });
+      for (const h of hookDryRun.matchedHooks) {
+        const mappedAction =
+          h.action === "deny"
+            ? ("deny" as const)
+            : h.action === "require_l2"
+              ? ("ask_l2" as const)
+              : h.action === "allow"
+                ? ("allow" as const)
+                : ("observe" as const);
+        matchedRules.push({
+          layer: "lifecycle_hook",
+          ruleId: `hub_hook:${h.id}`,
+          action: mappedAction,
+          detail: redactSecrets(h.reason ?? `Hook "${h.name}" (${h.action})`),
+          ...(mappedAction === "ask_l2" ? { riskTier: "hard_l2" as const } : {}),
+        });
+      }
+
+      if (hookDryRun.effectiveDecision === "deny") {
+        const denyingHook = hookDryRun.matchedHooks.find((h) => h.action === "deny");
+        return c.json({
+          ok: true,
+          botId: bot.id,
+          botName: bot.name,
+          toolName,
+          verdict: "deny" as const,
+          effectiveLevel: simulatedLevel,
+          winningLayer: "lifecycle_hook" as const,
+          reason: redactSecrets(
+            denyingHook?.reason ??
+              `Denied by guard hook "${denyingHook?.id ?? "unknown"}"`,
+          ),
+          matchedRules,
+        });
+      }
+
+      // Hard L2 escalations from Invariant Guard or Lifecycle Hook cannot be bypassed by `bypass` or grants
+      if (invEval.winningGuard?.action === "escalate_l2") {
+        return c.json({
+          ok: true,
+          botId: bot.id,
+          botName: bot.name,
+          toolName,
+          verdict: "ask_l2" as const,
+          effectiveLevel: "L2" as const,
+          winningLayer: "invariant_guard" as const,
+          reason: redactSecrets(
+            `Escalated to Hard L2 by INVARIANTS.md guard [${invEval.winningGuard.invariantId}]: ${invEval.winningGuard.rule}`,
+          ),
+          matchedRules,
+        });
+      }
+
+      if (hookDryRun.effectiveDecision === "require_l2") {
+        const escHook = hookDryRun.matchedHooks.find((h) => h.action === "require_l2");
+        return c.json({
+          ok: true,
+          botId: bot.id,
+          botName: bot.name,
+          toolName,
+          verdict: "ask_l2" as const,
+          effectiveLevel: "L2" as const,
+          winningLayer: "lifecycle_hook" as const,
+          reason: redactSecrets(
+            escHook?.reason ??
+              `Escalated to Hard L2 by guard hook "${escHook?.id ?? "unknown"}"`,
+          ),
+          matchedRules,
+        });
+      }
+
+      // Active standing grants (session lane/tree/bot if sessionId given, else bot-scoped grants)
+      const activeGrants = session
+        ? ctx.orchestrator.listApprovalGrants({ sessionId: session.id })
+        : ctx.orchestrator.listApprovalGrants({ botId: bot.id, scopeKind: "bot" });
+      const mergedRules = mergeApprovalRulesConfig(undefined, bot.approvalRules);
+      const { sanitized: ruleOverrides } = inspectApprovalRuleOverrides(mergedRules.ruleOverrides);
+
+      // 5a. Hub-controlled MCP tool evaluation
+      if (hubToolSpec) {
+        if (hubToolEffectiveLevel === "L2") {
+          const ruleId = hubToolMatchedRule ?? `hub_tool:${toolName}`;
+          const baseToolRule = `hub_tool:${toolName}`;
+          let effectiveDenyAllowSession =
+            hubToolDenyAllowSession || isHardL2Rule(ruleId) || isHardL2Rule(baseToolRule);
+          let overrideAllowsL1 = false;
+          let riskTier: ApprovalRiskTier = effectiveDenyAllowSession ? "hard_l2" : "soft_l2";
+
+          if (!effectiveDenyAllowSession) {
+            for (const key of [ruleId, baseToolRule, toolName]) {
+              if (Object.prototype.hasOwnProperty.call(ruleOverrides, key)) {
+                const mode: ApprovalRuleOverride | undefined = ruleOverrides[key];
+                if (mode === "allow_l1") {
+                  overrideAllowsL1 = true;
+                  matchedRules.push({
+                    layer: "approval_rules",
+                    ruleId: `override:${key}=allow_l1`,
+                    action: "allow",
+                    detail: `Bot approvalRules override downgrades Soft L2 "${key}" to L1`,
+                  });
+                } else if (mode === "hard_l2" || mode === "ask_once") {
+                  effectiveDenyAllowSession = true;
+                  riskTier = mode === "hard_l2" ? "hard_l2" : "soft_l2";
+                }
+                break;
+              }
+            }
+          }
+
+          if (overrideAllowsL1) {
+            return c.json({
+              ok: true,
+              botId: bot.id,
+              botName: bot.name,
+              toolName,
+              verdict: "allow" as const,
+              effectiveLevel: "L1" as const,
+              winningLayer: "approval_rules" as const,
+              reason: redactSecrets(
+                `Hub tool "${toolName}" allowed as L1 via Bot approvalRules override.`,
+              ),
+              matchedRules,
+            });
+          }
+
+          if (!effectiveDenyAllowSession) {
+            const matchedGrant = findMatchingGrant(
+              activeGrants,
+              [ruleId, baseToolRule, toolName],
+              hubToolTargetScope,
+            );
+            if (matchedGrant) {
+              matchedRules.push({
+                layer: "approval_grant",
+                ruleId: matchedGrant.id,
+                action: "allow",
+                detail: `Covered by standing ${matchedGrant.scopeKind} grant (${matchedGrant.matchedRule}, scope=${matchedGrant.targetScope})`,
+              });
+              return c.json({
+                ok: true,
+                botId: bot.id,
+                botName: bot.name,
+                toolName,
+                verdict: "allow" as const,
+                effectiveLevel: "L1" as const,
+                winningLayer: "approval_grant" as const,
+                reason: redactSecrets(
+                  `Allowed by standing ${matchedGrant.scopeKind} approval grant "${matchedGrant.id}" for "${matchedGrant.matchedRule}".`,
+                ),
+                matchedGrant,
+                matchedRules,
+              });
+            }
+          }
+
+          matchedRules.push({
+            layer: "hub_controlled_tool",
+            ruleId,
+            action: "ask_l2",
+            detail: effectiveDenyAllowSession
+              ? `Hub tool "${toolName}" requires per-call Hard L2 Owner approval`
+              : `Hub tool "${toolName}" requires Soft L2 Owner approval`,
+            riskTier,
+          });
+          return c.json({
+            ok: true,
+            botId: bot.id,
+            botName: bot.name,
+            toolName,
+            verdict: "ask_l2" as const,
+            effectiveLevel: "L2" as const,
+            winningLayer: "hub_controlled_tool" as const,
+            reason: redactSecrets(
+              effectiveDenyAllowSession
+                ? `Hub tool "${toolName}" (${ruleId}) is Hard L2 and requires explicit Owner approval every time.`
+                : `Hub tool "${toolName}" (${ruleId}) requires Soft L2 Owner approval (no matching active grant).`,
+            ),
+            matchedRules,
+          });
+        }
+
+        return c.json({
+          ok: true,
+          botId: bot.id,
+          botName: bot.name,
+          toolName,
+          verdict: "allow" as const,
+          effectiveLevel: hubToolEffectiveLevel ?? simulatedLevel,
+          winningLayer: "hub_controlled_tool" as const,
+          reason: redactSecrets(
+            `Hub tool "${toolName}" (${hubToolEffectiveLevel ?? "L1"}) is permitted under ${simulatedLevel}.`,
+          ),
+          matchedRules,
+        });
+      }
+
+      // 5b. Local ACP tool / shell command evaluation
+      const acpPolicy = bot.acpPermissionPolicy ?? "auto_l1";
+      if (acpPolicy === "bypass") {
+        matchedRules.push({
+          layer: "acp_policy",
+          ruleId: "acp_policy:bypass",
+          action: "allow",
+          detail: "Bot local ACP policy is set to bypass (subject to L0, INVARIANTS & Hub Hooks)",
+        });
+        return c.json({
+          ok: true,
+          botId: bot.id,
+          botName: bot.name,
+          toolName,
+          verdict: "allow" as const,
+          effectiveLevel: simulatedLevel,
+          winningLayer: "acp_policy" as const,
+          reason: redactSecrets(
+            `Allowed by Bot local ACP policy "bypass" (passed L0, INVARIANTS guards, and Lifecycle Hooks).`,
+          ),
+          matchedRules,
+        });
+      }
+
+      const cmdRisk = commandText
+        ? evaluateSimCommandRisk(commandText, {
+            safeCleanRoots: mergedRules.safeCleanRoots,
+            protectedBranchPatterns:
+              mergedRules.protectedBranchPatterns.length > 0
+                ? mergedRules.protectedBranchPatterns
+                : DEFAULT_PROTECTED_BRANCH_PATTERNS,
+          })
+        : null;
+
+      if (cmdRisk) {
+        let effectiveDenyAllowSession =
+          cmdRisk.denyAllowSession || isHardL2Rule(cmdRisk.matchedRule);
+        let riskTier: ApprovalRiskTier = effectiveDenyAllowSession ? "hard_l2" : cmdRisk.riskTier;
+        let overrideAllowsL1 = false;
+
+        if (!effectiveDenyAllowSession && Object.prototype.hasOwnProperty.call(ruleOverrides, cmdRisk.matchedRule)) {
+          const mode = ruleOverrides[cmdRisk.matchedRule];
+          if (mode === "allow_l1") {
+            overrideAllowsL1 = true;
+            matchedRules.push({
+              layer: "approval_rules",
+              ruleId: `override:${cmdRisk.matchedRule}=allow_l1`,
+              action: "allow",
+              detail: `Bot approvalRules override downgrades "${cmdRisk.matchedRule}" to L1`,
+            });
+          } else if (mode === "hard_l2" || mode === "ask_once") {
+            effectiveDenyAllowSession = true;
+            riskTier = mode === "hard_l2" ? "hard_l2" : "soft_l2";
+          }
+        }
+
+        if (overrideAllowsL1 && acpPolicy !== "strict_ask") {
+          return c.json({
+            ok: true,
+            botId: bot.id,
+            botName: bot.name,
+            toolName,
+            verdict: "allow" as const,
+            effectiveLevel: "L1" as const,
+            winningLayer: "approval_rules" as const,
+            reason: redactSecrets(
+              `Command matched "${cmdRisk.matchedRule}", downgraded to L1 by Bot approvalRules.`,
+            ),
+            matchedRules,
+          });
+        }
+
+        if (!effectiveDenyAllowSession) {
+          const matchedGrant = findMatchingGrant(
+            activeGrants,
+            [cmdRisk.matchedRule],
+            cmdRisk.targetScope,
+          );
+          if (matchedGrant) {
+            matchedRules.push({
+              layer: "approval_grant",
+              ruleId: matchedGrant.id,
+              action: "allow",
+              detail: `Covered by standing ${matchedGrant.scopeKind} grant (${matchedGrant.matchedRule}, scope=${matchedGrant.targetScope})`,
+            });
+            return c.json({
+              ok: true,
+              botId: bot.id,
+              botName: bot.name,
+              toolName,
+              verdict: "allow" as const,
+              effectiveLevel: "L1" as const,
+              winningLayer: "approval_grant" as const,
+              reason: redactSecrets(
+                `Soft L2 rule "${cmdRisk.matchedRule}" is covered by active ${matchedGrant.scopeKind} grant "${matchedGrant.id}".`,
+              ),
+              matchedGrant,
+              matchedRules,
+            });
+          }
+        }
+
+        matchedRules.push({
+          layer: "approval_rules",
+          ruleId: cmdRisk.matchedRule,
+          action: "ask_l2",
+          detail: cmdRisk.detail,
+          riskTier,
+        });
+        return c.json({
+          ok: true,
+          botId: bot.id,
+          botName: bot.name,
+          toolName,
+          verdict: "ask_l2" as const,
+          effectiveLevel: "L2" as const,
+          winningLayer: "approval_rules" as const,
+          reason: redactSecrets(
+            `${cmdRisk.detail} (rule=${cmdRisk.matchedRule}, tier=${riskTier}).`,
+          ),
+          matchedRules,
+        });
+      }
+
+      if (acpPolicy === "strict_ask") {
+        const matchedGrant = findMatchingGrant(activeGrants, ["policy_strict_ask"], "*");
+        if (matchedGrant) {
+          matchedRules.push({
+            layer: "approval_grant",
+            ruleId: matchedGrant.id,
+            action: "allow",
+            detail: `Covered by standing ${matchedGrant.scopeKind} grant for policy_strict_ask`,
+          });
+          return c.json({
+            ok: true,
+            botId: bot.id,
+            botName: bot.name,
+            toolName,
+            verdict: "allow" as const,
+            effectiveLevel: "L1" as const,
+            winningLayer: "approval_grant" as const,
+            reason: redactSecrets(
+              `Strict-ask escalation covered by standing ${matchedGrant.scopeKind} grant "${matchedGrant.id}".`,
+            ),
+            matchedGrant,
+            matchedRules,
+          });
+        }
+        matchedRules.push({
+          layer: "acp_policy",
+          ruleId: "policy_strict_ask",
+          action: "ask_l2",
+          detail: 'Bot ACP policy "strict_ask" requires approval for non-exempt tool calls',
+          riskTier: "soft_l2",
+        });
+        return c.json({
+          ok: true,
+          botId: bot.id,
+          botName: bot.name,
+          toolName,
+          verdict: "ask_l2" as const,
+          effectiveLevel: "L2" as const,
+          winningLayer: "acp_policy" as const,
+          reason: redactSecrets(
+            `Bot "${bot.name}" uses ACP policy "strict_ask"; "${toolName}" requires Owner approval.`,
+          ),
+          matchedRules,
+        });
+      }
+
+      matchedRules.push({
+        layer: "acp_policy",
+        ruleId: "acp_policy:auto_l1",
+        action: "allow",
+        detail: `Permitted automatically under ${simulatedLevel} / auto_l1`,
+      });
+      return c.json({
+        ok: true,
+        botId: bot.id,
+        botName: bot.name,
+        toolName,
+        verdict: "allow" as const,
+        effectiveLevel: simulatedLevel,
+        winningLayer: "acp_policy" as const,
+        reason: redactSecrets(
+          `Tool "${toolName}" is permitted automatically under ${simulatedLevel} (${acpPolicy}).`,
+        ),
+        matchedRules,
       });
     } catch (err) {
       if (err instanceof GuardrailError) {

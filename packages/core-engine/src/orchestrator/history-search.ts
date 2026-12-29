@@ -207,19 +207,21 @@ export class HistorySearchService {
         hasBefore
           ? this.ctx.coreDb.db
               .prepare(
-                `SELECT DISTINCT turn_index
+                `SELECT turn_index
                  FROM session_events
                  WHERE session_id = ? AND seq < ?${extraFilters}
-                 ORDER BY turn_index DESC
+                 GROUP BY turn_index
+                 ORDER BY MAX(seq) DESC
                  LIMIT ?`,
               )
               .all(sessionId, beforeSeqVal, clampedTurns)
           : this.ctx.coreDb.db
               .prepare(
-                `SELECT DISTINCT turn_index
+                `SELECT turn_index
                  FROM session_events
                  WHERE session_id = ?${extraFilters}
-                 ORDER BY turn_index DESC
+                 GROUP BY turn_index
+                 ORDER BY MAX(seq) DESC
                  LIMIT ?`,
               )
               .all(sessionId, clampedTurns)
@@ -332,6 +334,23 @@ export class HistorySearchService {
          WHERE session_id = ? AND seq < ?${supersededFilter}${subagentFilter}`,
       )
       .get(sessionId, Math.trunc(beforeSeq)) as { cnt: number } | undefined;
+    return Number(row?.cnt ?? 0);
+  }
+
+  public countSessionEventsAfter(
+    sessionId: string,
+    afterSeq: number,
+    opts?: { includeSuperseded?: boolean; excludeSubagentDetails?: boolean },
+  ): number {
+    if (!Number.isFinite(afterSeq)) return 0;
+    const supersededFilter = opts?.includeSuperseded ? "" : " AND superseded = 0";
+    const subagentFilter = opts?.excludeSubagentDetails ? " AND subagent_id IS NULL" : "";
+    const row = this.ctx.coreDb.db
+      .prepare(
+        `SELECT COUNT(*) AS cnt FROM session_events
+         WHERE session_id = ? AND seq > ?${supersededFilter}${subagentFilter}`,
+      )
+      .get(sessionId, Math.trunc(afterSeq)) as { cnt: number } | undefined;
     return Number(row?.cnt ?? 0);
   }
 
@@ -1374,7 +1393,7 @@ export class HistorySearchService {
       }
     }
 
-    if (types.has("workstreams") && !filterBotId && !filterTag) {
+    if (types.has("workstreams") && !filterTag) {
       const clauses = tokens.map(
         () =>
           "(title LIKE ? ESCAPE '\\' OR brief_md LIKE ? ESCAPE '\\' OR COALESCE(closure_summary, '') LIKE ? ESCAPE '\\')",
@@ -1390,6 +1409,12 @@ export class HistorySearchService {
       if (filterWorkstreamId) {
         clauses.push("id = ?");
         args.push(filterWorkstreamId);
+      }
+      if (filterBotId) {
+        clauses.push(
+          "EXISTS (SELECT 1 FROM sessions s WHERE s.workstream_id = workstreams.id AND s.bot_id = ?)",
+        );
+        args.push(filterBotId);
       }
       const wsRows = this.ctx.coreDb.db
         .prepare(
@@ -1420,7 +1445,7 @@ export class HistorySearchService {
       }
     }
 
-    if (types.has("docs") && !filterBotId && !filterTag) {
+    if (types.has("docs") && !filterTag) {
       const clauses = tokens.map(
         () => "(d.slug LIKE ? ESCAPE '\\' OR d.title LIKE ? ESCAPE '\\' OR d.content_md LIKE ? ESCAPE '\\')",
       );
@@ -1435,6 +1460,12 @@ export class HistorySearchService {
       if (filterWorkstreamId) {
         clauses.push("d.workstream_id = ?");
         args.push(filterWorkstreamId);
+      }
+      if (filterBotId) {
+        clauses.push(
+          "EXISTS (SELECT 1 FROM sessions s WHERE s.workstream_id = d.workstream_id AND s.bot_id = ?)",
+        );
+        args.push(filterBotId);
       }
       const docRows = this.ctx.coreDb.db
         .prepare(
@@ -1476,6 +1507,7 @@ export class HistorySearchService {
    * 30-day cold compaction: shrinks oversized tool_result payloads on closed sessions to keep SQLite compact.
    */
   public compactColdToolResults(olderThanMs = 30 * 24 * 60 * 60 * 1000, now = Date.now()): number {
+    if (!Number.isFinite(olderThanMs) || olderThanMs <= 0) return 0;
     const cutoff = now - olderThanMs;
     const rows = this.ctx.coreDb.db
       .prepare(
@@ -1483,16 +1515,24 @@ export class HistorySearchService {
          FROM session_events e
          JOIN sessions s ON s.id = e.session_id
          WHERE s.status = 'closed' AND e.kind = 'tool_result' AND e.created_at < ?
-           AND length(e.payload_json) > 512`,
+           AND length(e.payload_json) > 512
+           AND COALESCE(json_extract(e.payload_json, '$.compacted'), 0) != 1`,
       )
       .all(cutoff) as Array<{ seq: number; payload_json: string }>;
 
     if (rows.length === 0) return 0;
 
+    let compactedCount = 0;
     this.ctx.coreDb.transaction(() => {
       const upd = this.ctx.coreDb.db.prepare("UPDATE session_events SET payload_json = ? WHERE seq = ?");
       for (const r of rows) {
-        const parsed = JSON.parse(r.payload_json) as Record<string, unknown>;
+        let parsed: Record<string, unknown>;
+        try {
+          parsed = JSON.parse(r.payload_json) as Record<string, unknown>;
+        } catch {
+          continue;
+        }
+        if (parsed.compacted === true) continue;
         const outputStr = typeof parsed.output === "string" ? parsed.output : "";
         upd.run(
           JSON.stringify({
@@ -1502,9 +1542,10 @@ export class HistorySearchService {
           }),
           r.seq,
         );
+        compactedCount += 1;
       }
     });
 
-    return rows.length;
+    return compactedCount;
   }
 }

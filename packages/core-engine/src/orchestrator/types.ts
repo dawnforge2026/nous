@@ -406,6 +406,8 @@ export interface SessionRecord {
   tags: string[];
   sidechatCanRun: boolean;
   sidechatClosed: boolean;
+  queuePaused?: boolean;
+  queuePauseReason?: string | null;
   firstUserPreview: string | null;
   lastMessagePreview: string | null;
   createdAt: number;

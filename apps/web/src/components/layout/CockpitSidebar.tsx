@@ -9,6 +9,7 @@ import {
   ChevronDown,
   ChevronRight,
   Columns2,
+  FileSearch,
   FolderGit2,
   GitBranch,
   Globe,
@@ -1174,10 +1175,11 @@ function CockpitSidebarInner({
               data-testid="sidebar-global-search-btn"
               onClick={onOpenGlobalSearch}
               title={`全局全文搜索 (${formatShortcut("F", { shift: true })})`}
-              aria-label="打开全局全文搜索"
+              aria-label={`打开全局全文搜索 (${formatShortcut("F", { shift: true })})`}
               style={{
+                width: 30,
                 height: 30,
-                padding: "0 7px",
+                padding: 0,
                 borderRadius: "var(--radius-sm)",
                 border: "1px solid var(--border-hairline)",
                 background: "var(--bg-subtle)",
@@ -1185,15 +1187,11 @@ function CockpitSidebarInner({
                 display: "inline-flex",
                 alignItems: "center",
                 justifyContent: "center",
-                gap: 4,
-                fontSize: "var(--font-size-xs)",
                 cursor: "pointer",
                 flexShrink: 0,
               }}
             >
-              <kbd className="nous-kbd" style={{ border: "none", background: "transparent", padding: 0 }}>
-                {formatShortcut("F", { shift: true })}
-              </kbd>
+              <FileSearch size={13.5} />
             </button>
           )}
         </div>
@@ -2812,7 +2810,7 @@ export function CollapsedSidebarRail({
                 padding: "0 3px",
                 borderRadius: 999,
                 background: "var(--status-warn)",
-                color: "#ffffff",
+                color: "var(--status-warn-fg)",
                 fontSize: 9.5,
                 fontWeight: 700,
                 lineHeight: "14px",

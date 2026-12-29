@@ -1,6 +1,6 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Globe } from "lucide-react";
-import type { BrowserTakeoverRecord } from "../../lib/api.js";
+import { refreshArtifactDownloadUrl, type BrowserTakeoverRecord } from "../../lib/api.js";
 import {
   getTakeoverStatusMeta,
   resolveTakeoverThumbnailUrl,
@@ -30,13 +30,22 @@ export function BrowserTakeoverCard({
   onCancel: (takeoverId: string) => void;
 }) {
   const [thumbFailed, setThumbFailed] = useState(false);
+  const [refreshedThumbUrl, setRefreshedThumbUrl] = useState<string | null>(null);
+  const refreshAttemptedRef = useRef<string | null>(null);
   const effectiveStatus = liveOverrideStatus ?? takeover.status;
   const statusMeta = getTakeoverStatusMeta(effectiveStatus);
-  const thumbUrl = resolveTakeoverThumbnailUrl(
+  const baseThumbUrl = resolveTakeoverThumbnailUrl(
     hubUrl,
     takeover.screenshotArtifactId,
     takeover.screenshotUrl,
   );
+  const thumbUrl = refreshedThumbUrl ?? baseThumbUrl;
+
+  useEffect(() => {
+    setThumbFailed(false);
+    setRefreshedThumbUrl(null);
+    refreshAttemptedRef.current = null;
+  }, [baseThumbUrl, takeover.screenshotArtifactId]);
 
   return (
     <div
@@ -137,7 +146,21 @@ export function BrowserTakeoverCard({
             src={thumbUrl}
             alt="待接管浏览器页面缩略图"
             loading="lazy"
-            onError={() => setThumbFailed(true)}
+            onError={() => {
+              const artId = takeover.screenshotArtifactId;
+              if (artId && hubUrl && refreshAttemptedRef.current !== artId) {
+                refreshAttemptedRef.current = artId;
+                void refreshArtifactDownloadUrl(hubUrl, artId).then((fresh) => {
+                  if (fresh) {
+                    setRefreshedThumbUrl(fresh);
+                  } else {
+                    setThumbFailed(true);
+                  }
+                });
+                return;
+              }
+              setThumbFailed(true);
+            }}
             style={{
               display: "block",
               width: "100%",
@@ -180,6 +203,7 @@ export function BrowserTakeoverCard({
           <button
             type="button"
             className="ui-btn ui-btn-primary ui-btn-sm"
+            disabled={!onTakeover}
             onClick={() =>
               onTakeover?.({
                 nodeId: takeover.nodeId || undefined,

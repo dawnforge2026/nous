@@ -183,7 +183,7 @@ describe("CoreEngine: Compact-Rollover Synergy & SQLite Migration v34", () => {
     });
     rawDb.close();
 
-    // Verify full CoreDatabase sets schema_version = 34 and persists mode/config options
+    // Verify full CoreDatabase sets schema_version >= 34 and persists mode/config options
     const { db, orch, bot } = setupEngine();
     expect(SCHEMA_VERSION).toBeGreaterThanOrEqual(34);
     const sess = orch.createSession({ botId: bot.id });

@@ -1,15 +1,4 @@
-import {
-  BrowserActionNameSchema,
-  BrowserActionParamsSchema,
-  BrowserCloseTabParamsSchema,
-  BrowserFocusTabParamsSchema,
-  BrowserNavigateActionSchema,
-  BrowserNavigateParamsSchema,
-  BrowserTakeoverCancelInputSchema,
-  BrowserTakeoverCompleteInputSchema,
-  BrowserTakeoverStatusSchema,
-  type BrowserLeaseRequest,
-} from "@nous/protocol";
+import type { BrowserLeaseRequest } from "@nous/protocol";
 import {
   assertHttpOrHttpsUrl,
   collectBrowserFiles,
@@ -19,6 +8,21 @@ import {
   type CliContext,
 } from "../cli-helpers.js";
 
+const BROWSER_TAKEOVER_STATUS_FILTERS = [
+  "open",
+  "all",
+  "waiting_human",
+  "in_progress",
+  "completed",
+  "cancelled",
+  "expired",
+  "superseded",
+] as const;
+
+const BROWSER_NAVIGATE_ACTIONS_DESC = "open|back|forward|reload";
+const BROWSER_ACTION_NAMES_DESC =
+  "open|back|forward|reload|get_url|snapshot|get_text|screenshot|errors|console|network|click|dblclick|hover|fill|insert_text|press|select|scroll|upload|wait|frame|dialog";
+
 export function registerBrowserCommands(ctx: CliContext): void {
   const { program, hubApi } = ctx;
   const resolveBrowserNodeId = (explicitNodeId?: string) =>
@@ -27,11 +31,7 @@ export function registerBrowserCommands(ctx: CliContext): void {
   const browserCmd = program
     .command("browser")
     .description("Drive remote agent-browser profiles, tabs, takeovers, tab leases, 23 structured actions, and SSO probes");
-  const browserTakeoverStatusFilters = [
-    "open",
-    "all",
-    ...BrowserTakeoverStatusSchema.options,
-  ] as const;
+  const browserTakeoverStatusFilters = BROWSER_TAKEOVER_STATUS_FILTERS;
   const browserTakeoversCmd = browserCmd
     .command("takeovers")
     .alias("takeover")
@@ -77,6 +77,7 @@ export function registerBrowserCommands(ctx: CliContext): void {
         ...(opts.loginPattern !== undefined ? { loginUrlPattern: String(opts.loginPattern) } : {}),
         ...(opts.note !== undefined ? { note: String(opts.note) } : {}),
       };
+      const { BrowserTakeoverCompleteInputSchema } = await import("@nous/protocol");
       const parsed = BrowserTakeoverCompleteInputSchema.safeParse(rawPayload);
       if (!parsed.success) {
         const issue = parsed.error.issues[0];
@@ -105,6 +106,7 @@ export function registerBrowserCommands(ctx: CliContext): void {
       const rawPayload: Record<string, unknown> = {
         ...(opts.reason !== undefined ? { reason: String(opts.reason) } : {}),
       };
+      const { BrowserTakeoverCancelInputSchema } = await import("@nous/protocol");
       const parsed = BrowserTakeoverCancelInputSchema.safeParse(rawPayload);
       if (!parsed.success) {
         const issue = parsed.error.issues[0];
@@ -182,6 +184,7 @@ export function registerBrowserCommands(ctx: CliContext): void {
       if (!profileId) {
         throw new Error("Missing required option '--profile <profileId>'.");
       }
+      const { BrowserFocusTabParamsSchema } = await import("@nous/protocol");
       const parsed = BrowserFocusTabParamsSchema.safeParse({
         profileId,
         target: String(opts.target).trim(),
@@ -215,6 +218,7 @@ export function registerBrowserCommands(ctx: CliContext): void {
       if (!profileId) {
         throw new Error("Missing required option '--profile <profileId>'.");
       }
+      const { BrowserCloseTabParamsSchema } = await import("@nous/protocol");
       const parsed = BrowserCloseTabParamsSchema.safeParse({
         profileId,
         target: String(opts.target).trim(),
@@ -240,7 +244,7 @@ export function registerBrowserCommands(ctx: CliContext): void {
     .description("Navigate the active or leased tab in a browser profile (open|back|forward|reload)")
     .option("--node <nodeId>", "Target node ID (auto-selected when a single online node is connected)")
     .requiredOption("--profile <profileId>", "Browser profile ID")
-    .requiredOption("--action <action>", BrowserNavigateActionSchema.options.join("|"))
+    .requiredOption("--action <action>", BROWSER_NAVIGATE_ACTIONS_DESC)
     .option("--url <url>", "Target http(s) URL (required when --action open)")
     .option("--lease <leaseId>", "Optional active lease ID to navigate")
     .action(async (opts) => {
@@ -251,6 +255,7 @@ export function registerBrowserCommands(ctx: CliContext): void {
         ...(opts.url !== undefined ? { url: String(opts.url).trim() } : {}),
         ...(opts.lease !== undefined ? { leaseId: String(opts.lease).trim() } : {}),
       };
+      const { BrowserNavigateParamsSchema } = await import("@nous/protocol");
       const parsed = BrowserNavigateParamsSchema.safeParse(rawPayload);
       if (!parsed.success) {
         const issue = parsed.error.issues[0];
@@ -312,7 +317,7 @@ export function registerBrowserCommands(ctx: CliContext): void {
     .description("Execute one of the 23 structured browser actions on an active tab lease")
     .requiredOption("--node <nodeId>")
     .requiredOption("--lease <leaseId>")
-    .requiredOption("--action <action>", BrowserActionNameSchema.options.join("|"))
+    .requiredOption("--action <action>", BROWSER_ACTION_NAMES_DESC)
     .option("--target <target>", "URL, @ref, CSS selector, key name, frame target, or wait target")
     .option("--value <value>", "Text value for fill, insert_text, select, press, dialog, or wait")
     .option("--selector <selector>", "Optional CSS selector scope (for snapshot -s or scroll --selector)")
@@ -363,6 +368,7 @@ export function registerBrowserCommands(ctx: CliContext): void {
         ...(opts.fullPage ? { fullPage: true } : {}),
         ...(opts.annotate ? { annotate: true } : {}),
       };
+      const { BrowserActionParamsSchema } = await import("@nous/protocol");
       const parsed = BrowserActionParamsSchema.safeParse(rawPayload);
       if (!parsed.success) {
         const issue = parsed.error.issues[0];

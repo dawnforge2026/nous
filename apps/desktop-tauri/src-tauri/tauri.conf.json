@@ -53,6 +53,14 @@
     "macOS": {
       "minimumSystemVersion": "13.3"
     },
+    "linux": {
+      "deb": {
+        "desktopTemplate": "./linux/nous.desktop"
+      },
+      "rpm": {
+        "desktopTemplate": "./linux/nous.desktop"
+      }
+    },
     "windows": {
       "nsis": {
         "languages": ["SimpChinese", "English"],

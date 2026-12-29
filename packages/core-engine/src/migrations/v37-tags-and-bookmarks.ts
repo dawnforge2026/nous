@@ -1,11 +1,11 @@
 import type { DatabaseSync } from "node:sqlite";
 
 /**
- * Standalone, 100% idempotent SQLite migration v35:
+ * Standalone, 100% idempotent SQLite migration v37:
  * - Adds `tags_json TEXT NOT NULL DEFAULT '[]'` column to `sessions` for user-managed session tags.
  * - Creates `turn_bookmarks` table & composite index for server-synced per-turn bookmarks.
  */
-export function applyMigrationV35(db: DatabaseSync): void {
+export function applyMigrationV37(db: DatabaseSync): void {
   const sessionColumns = db
     .prepare("PRAGMA table_info(sessions)")
     .all() as Array<{ name: string }>;

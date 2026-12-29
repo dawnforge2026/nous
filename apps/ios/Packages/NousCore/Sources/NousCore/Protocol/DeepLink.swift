@@ -190,11 +190,19 @@ public struct IntentBotResolution: Sendable, Equatable {
     public let targetBot: BotSummary?
     public let effectivePrompt: String
     public let matchedExplicitBot: Bool
+    /// Non-nil when the caller explicitly requested a non-empty `botName` that matched no Bot on the Hub.
+    public let unmatchedBotQuery: String?
 
-    public init(targetBot: BotSummary?, effectivePrompt: String, matchedExplicitBot: Bool) {
+    public init(
+        targetBot: BotSummary?,
+        effectivePrompt: String,
+        matchedExplicitBot: Bool,
+        unmatchedBotQuery: String? = nil
+    ) {
         self.targetBot = targetBot
         self.effectivePrompt = effectivePrompt
         self.matchedExplicitBot = matchedExplicitBot
+        self.unmatchedBotQuery = unmatchedBotQuery
     }
 }
 
@@ -237,11 +245,20 @@ public enum NousIntentBotResolver {
     ) -> IntentBotResolution {
         let cleanPrompt = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
 
-        if let explicitBot = matchBot(query: botName, in: bots) {
+        if let rawBotQuery = botName?.trimmingCharacters(in: .whitespacesAndNewlines), !rawBotQuery.isEmpty {
+            if let explicitBot = matchBot(query: rawBotQuery, in: bots) {
+                return IntentBotResolution(
+                    targetBot: explicitBot,
+                    effectivePrompt: cleanPrompt,
+                    matchedExplicitBot: true,
+                    unmatchedBotQuery: nil
+                )
+            }
             return IntentBotResolution(
-                targetBot: explicitBot,
+                targetBot: nil,
                 effectivePrompt: cleanPrompt,
-                matchedExplicitBot: true
+                matchedExplicitBot: false,
+                unmatchedBotQuery: rawBotQuery
             )
         }
 
@@ -254,7 +271,8 @@ public enum NousIntentBotResolver {
         return IntentBotResolution(
             targetBot: routed.targetBot ?? defaultBot ?? bots.first,
             effectivePrompt: finalPrompt,
-            matchedExplicitBot: routed.matchedPrefix
+            matchedExplicitBot: routed.matchedPrefix,
+            unmatchedBotQuery: nil
         )
     }
 }

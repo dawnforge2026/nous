@@ -70,6 +70,25 @@ function normalizePathTail(p: string): string {
 }
 
 /**
+ * Resolves the active Bot selection for a Project without clobbering a valid
+ * user-selected Bot when `bots` refreshes or project defaults are updated.
+ */
+export function resolveProjectFallbackBotId(
+  currentBotId: string,
+  defaultBotId: string | null | undefined,
+  nodeId: string,
+  bots: readonly Pick<BotSummary, "id" | "defaultNodeId">[],
+): string {
+  if (currentBotId && bots.some((b) => b.id === currentBotId)) {
+    return currentBotId;
+  }
+  if (defaultBotId && (bots.length === 0 || bots.some((b) => b.id === defaultBotId))) {
+    return defaultBotId;
+  }
+  return bots.find((b) => b.defaultNodeId === nodeId)?.id || bots[0]?.id || "";
+}
+
+/**
  * Computes the deduplicated dirty file count (matching `working_tree` live diff which
  * includes tracked edits + untracked non-ignored files without double-counting `MM` files).
  */
@@ -111,6 +130,7 @@ export function ProjectView({
   const [liveWorktrees, setLiveWorktrees] = useState<LiveWorktreeEntry[]>([]);
   const [worktreeStatuses, setWorktreeStatuses] = useState<Record<string, WorktreeStatus>>({});
   const [loadingWt, setLoadingWt] = useState(true);
+  const [worktreesError, setWorktreesError] = useState<string | null>(null);
   const [attachingWtPath, setAttachingWtPath] = useState<string | null>(null);
   const [removingWtPath, setRemovingWtPath] = useState<string | null>(null);
 
@@ -131,6 +151,11 @@ export function ProjectView({
   const wtReqSeqRef = useRef(0);
   const diffReqSeqRef = useRef(0);
   const diffSectionRef = useRef<HTMLElement | null>(null);
+  const botsRef = useRef(bots);
+  botsRef.current = bots;
+  const defaultBotIdRef = useRef(project.defaultBotId);
+  defaultBotIdRef.current = project.defaultBotId;
+  const prevProjectIdentityRef = useRef<string>(`${project.id}\0${project.repoPath}\0${project.nodeId}`);
 
   const node = nodes.find((n) => n.id === project.nodeId) ?? null;
   const botById = useMemo(() => new Map(bots.map((b) => [b.id, b])), [bots]);
@@ -160,13 +185,13 @@ export function ProjectView({
     [bots, project.nodeId],
   );
 
-  // Reset state immediately when switching projects (zero stale cross-project flash — P1-12)
+  // 1. Project identity reset: only wipe worktrees, open diff, and workstream when switching project identity
   useEffect(() => {
-    setEditBranch(project.defaultBranch);
-    setEditDefaultBot(project.defaultBotId ?? "");
-    setBotId(
-      project.defaultBotId || bots.find((b) => b.defaultNodeId === project.nodeId)?.id || bots[0]?.id || "",
-    );
+    const nextIdentity = `${project.id}\0${project.repoPath}\0${project.nodeId}`;
+    if (prevProjectIdentityRef.current === nextIdentity) return;
+    prevProjectIdentityRef.current = nextIdentity;
+    wtReqSeqRef.current += 1;
+    diffReqSeqRef.current += 1;
     setWorkstreamId("");
     setLiveWorktrees([]);
     setWorktreeStatuses({});
@@ -175,7 +200,19 @@ export function ProjectView({
     setLiveDiffMergeBaseOid(null);
     setLiveDiffError(null);
     setDiffPanelOpen(false);
-  }, [project.id, project.repoPath, project.defaultBranch, project.defaultBotId, project.nodeId, bots]);
+    setBotId(resolveProjectFallbackBotId("", defaultBotIdRef.current, project.nodeId, botsRef.current));
+  }, [project.id, project.repoPath, project.nodeId]);
+
+  // 2. Project metadata sync: update editable default fields without wiping loaded worktrees or open Diff
+  useEffect(() => {
+    setEditBranch(project.defaultBranch);
+    setEditDefaultBot(project.defaultBotId ?? "");
+  }, [project.id, project.defaultBranch, project.defaultBotId]);
+
+  // 3. Fallback botId sync: only re-pick default botId when current selection is empty or missing from bots
+  useEffect(() => {
+    setBotId((prev) => resolveProjectFallbackBotId(prev, project.defaultBotId, project.nodeId, bots));
+  }, [project.id, project.defaultBotId, project.nodeId, bots]);
 
   const loadWorktreeLiveDiff = useCallback(
     async (targetPath: string, diffMode: LiveDiffMode) => {
@@ -222,10 +259,12 @@ export function ProjectView({
     if (!node || node.status !== "online") {
       setLiveWorktrees([]);
       setWorktreeStatuses({});
+      setWorktreesError(null);
       setLoadingWt(false);
       return;
     }
     setLoadingWt(true);
+    setWorktreesError(null);
     try {
       const res = await hubFetch<{ worktrees: LiveWorktreeEntry[] }>(
         hubUrl,
@@ -262,9 +301,10 @@ export function ProjectView({
           return next;
         });
       }
-    } catch {
+    } catch (err) {
       if (seq !== wtReqSeqRef.current) return;
       setLiveWorktrees([]);
+      setWorktreesError(err instanceof Error ? err.message : "加载节点 Git Worktree 列表失败");
       setLoadingWt(false);
     }
   }, [hubUrl, project.nodeId, project.repoPath, node?.status]);
@@ -664,6 +704,32 @@ export function ProjectView({
                 <div className="nous-skeleton" style={{ height: 48, borderRadius: "var(--radius-md)" }} />
                 <div className="nous-skeleton" style={{ height: 48, borderRadius: "var(--radius-md)" }} />
               </div>
+            ) : worktreesError ? (
+              <div
+                role="alert"
+                data-testid="project-worktrees-error"
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 10,
+                  padding: "10px 12px",
+                  borderRadius: "var(--radius-sm)",
+                  background: "var(--status-danger-bg)",
+                  color: "var(--status-danger)",
+                  fontSize: 12,
+                }}
+              >
+                <span>加载节点 Worktree 失败：{worktreesError}</span>
+                <button
+                  type="button"
+                  data-testid="project-worktrees-retry-btn"
+                  className="ui-btn ui-btn-xs"
+                  onClick={() => void refreshWorktrees()}
+                >
+                  重试
+                </button>
+              </div>
             ) : liveWorktrees.length === 0 ? (
               <div style={{ fontSize: 12.5, color: "var(--text-muted)" }}>
                 {node?.status === "online" ? "暂无检测到 Worktree" : "目标节点当前离线，无法实时枚举 Worktree"}
@@ -874,6 +940,7 @@ export function ProjectView({
                     onClick={() => void loadWorktreeLiveDiff(selectedDiffPath, liveDiffMode)}
                     disabled={liveDiffLoading || node?.status !== "online"}
                     title="刷新实时 Diff"
+                    aria-label="刷新实时 Diff"
                   >
                     <RefreshCw size={12} className={liveDiffLoading ? "animate-spin" : ""} />
                   </button>
@@ -891,6 +958,7 @@ export function ProjectView({
                       })
                     }
                     title="在右侧抽屉打开 Diff"
+                    aria-label="在右侧抽屉打开 Diff"
                   >
                     <ExternalLink size={12} />
                   </button>

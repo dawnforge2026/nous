@@ -427,6 +427,8 @@ export class OrchestratorContext {
       tags,
       sidechatCanRun: Boolean(row.sidechat_can_run),
       sidechatClosed: Boolean(row.sidechat_closed),
+      queuePaused: Boolean(row.queue_paused),
+      queuePauseReason: (row.queue_pause_reason as string | null) ?? null,
       firstUserPreview: (row.first_user_preview as string | null) ?? null,
       lastMessagePreview:
         (row.last_message_preview as string | null) ??

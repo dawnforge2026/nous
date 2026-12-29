@@ -256,6 +256,10 @@ public struct ProviderNativeCapabilitiesSnapshot: Codable, Sendable, Equatable {
         availableModes.contains(where: { $0.semantic == .plan || $0.id.lowercased() == "plan" })
     }
 
+    public var supportsPlanToggle: Bool {
+        hasPlanMode && togglePlanTargetModeId != nil
+    }
+
     /// Only orthogonal non-permission, non-plan workflow modes (`semantic == .custom`).
     public var customWorkflowModes: [ProviderMode] {
         availableModes.filter { !$0.semantic.isPermissionShadowed && $0.semantic == .custom }

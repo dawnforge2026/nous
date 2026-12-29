@@ -1,4 +1,5 @@
 import { useState } from "react";
+import * as Popover from "@radix-ui/react-popover";
 import { toast } from "sonner";
 import {
   AlertTriangle,
@@ -12,6 +13,7 @@ import {
   ShieldCheck,
   Swords,
 } from "lucide-react";
+import { useOptionalConfirm } from "../ConfirmDialog.js";
 import {
   eliminateRaceLane,
   revealRaceBlindMode,
@@ -55,6 +57,7 @@ export function RaceStageBar({
   onRefreshSessions,
   topBarLeftInset = 0,
 }: RaceStageBarProps) {
+  const confirm = useOptionalConfirm();
   const blindHidden = isRaceBlindHidden(race);
   const cleanTitle = stripLegacyRaceTitlePrefix(race.title) || "多路赛马";
   const [busyLaneId, setBusyLaneId] = useState<string | null>(null);
@@ -68,7 +71,17 @@ export function RaceStageBar({
   const activeLanes = race.lanes.filter((l) => l.status !== "eliminated");
   const totalApprovals = race.lanes.reduce((acc, l) => acc + (l.pendingApprovalsCount ?? 0), 0);
 
-  async function handleEliminate(laneId: string) {
+  async function handleEliminate(laneId: string, laneDisplayName: string) {
+    if (confirm) {
+      const confirmed = await confirm({
+        title: "淘汰并中止赛道？",
+        description: `确定要淘汰「${laneDisplayName}」吗？该赛道正在运行的回合将被中止，且后续多路广播将自动跳过此赛道。`,
+        confirmLabel: "确认淘汰",
+        cancelLabel: "取消",
+        variant: "danger",
+      });
+      if (!confirmed) return;
+    }
     setBusyLaneId(laneId);
     try {
       await eliminateRaceLane(hubUrl, race.id, laneId, {
@@ -263,23 +276,103 @@ export function RaceStageBar({
             </span>
           )}
 
-          <button
-            type="button"
-            data-testid="race-select-winner-btn"
-            className="ui-btn ui-btn-primary ui-btn-xs"
-            onClick={() => {
-              const defaultId =
-                race.winnerLaneId ??
-                race.lanes.find((l) => l.sessionId === primarySessionId)?.laneId ??
-                activeLanes[0]?.laneId ??
-                "";
-              setWinnerLaneIdDraft(defaultId);
-              setWinnerPopoverOpen((v) => !v);
+          <Popover.Root
+            open={winnerPopoverOpen}
+            onOpenChange={(nextOpen) => {
+              if (nextOpen) {
+                const defaultId =
+                  race.winnerLaneId ??
+                  race.lanes.find((l) => l.sessionId === primarySessionId)?.laneId ??
+                  activeLanes[0]?.laneId ??
+                  "";
+                setWinnerLaneIdDraft(defaultId);
+              }
+              setWinnerPopoverOpen(nextOpen);
             }}
           >
-            <Crown size={11} />
-            <span>{race.winnerLaneId ? "变更胜者" : "选定胜者"}</span>
-          </button>
+            <Popover.Trigger asChild>
+              <button
+                type="button"
+                data-testid="race-select-winner-btn"
+                className="ui-btn ui-btn-primary ui-btn-xs"
+              >
+                <Crown size={11} />
+                <span>{race.winnerLaneId ? "变更胜者" : "选定胜者"}</span>
+              </button>
+            </Popover.Trigger>
+            <Popover.Portal>
+              <Popover.Content
+                data-testid="race-winner-popover"
+                className="radix-menu nous-popover"
+                align="end"
+                sideOffset={6}
+                collisionPadding={{ top: 42, right: 12, bottom: 12, left: 12 }}
+                style={{
+                  width: "min(320px, calc(100vw - 24px))",
+                  padding: 12,
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 10,
+                }}
+              >
+                <div style={{ fontSize: 13, fontWeight: 650, display: "flex", alignItems: "center", gap: 6 }}>
+                  <Crown size={14} color="var(--status-ok)" />
+                  <span>确认选定胜出方案</span>
+                </div>
+                <select
+                  className="ui-select"
+                  aria-label="选择胜出赛道"
+                  data-testid="race-winner-lane-select"
+                  value={winnerLaneIdDraft}
+                  onChange={(e) => setWinnerLaneIdDraft(e.target.value)}
+                >
+                  {race.lanes.map((l) => (
+                    <option key={l.laneId} value={l.laneId}>
+                      {getRaceLaneDisplayName(race, l)}
+                      {l.status === "eliminated" ? " (已淘汰)" : ""}
+                    </option>
+                  ))}
+                </select>
+                <label style={{ display: "flex", alignItems: "center", gap: 7, fontSize: 12, cursor: "pointer" }}>
+                  <input
+                    type="checkbox"
+                    data-testid="race-winner-archive-losers"
+                    checked={archiveLosers}
+                    onChange={(e) => setArchiveLosers(e.target.checked)}
+                  />
+                  <span>自动归档其余落选赛道会话</span>
+                </label>
+                <label style={{ display: "flex", alignItems: "center", gap: 7, fontSize: 12, cursor: "pointer" }}>
+                  <input
+                    type="checkbox"
+                    data-testid="race-winner-cleanup-worktrees"
+                    checked={cleanupLoserWorktrees}
+                    onChange={(e) => setCleanupLoserWorktrees(e.target.checked)}
+                  />
+                  <span>自动清理落选赛道的临时 Worktree</span>
+                </label>
+                <div style={{ display: "flex", justifyContent: "flex-end", gap: 6 }}>
+                  <button
+                    type="button"
+                    className="ui-btn ui-btn-ghost ui-btn-xs"
+                    onClick={() => setWinnerPopoverOpen(false)}
+                  >
+                    取消
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="race-winner-confirm-btn"
+                    className="ui-btn ui-btn-primary ui-btn-xs"
+                    disabled={pickingWinner || !winnerLaneIdDraft}
+                    onClick={() => void handleConfirmWinner()}
+                  >
+                    {pickingWinner ? <Loader2 size={11} className="nous-spin" /> : <Crown size={11} />}
+                    <span>确认胜者</span>
+                  </button>
+                </div>
+              </Popover.Content>
+            </Popover.Portal>
+          </Popover.Root>
         </div>
       </div>
 
@@ -393,131 +486,71 @@ export function RaceStageBar({
               </span>
 
               {/* L / R Quick Pane Buttons */}
-              <button
-                type="button"
-                data-testid={`race-lane-set-left-${lane.laneId}`}
-                className={`ui-btn ui-btn-xs ${isLeft ? "ui-btn-primary" : "ui-btn-ghost"}`}
-                style={{ height: 18, padding: "0 4px", fontSize: 10 }}
-                onClick={() => {
-                  onSelectPrimarySession(lane.sessionId);
-                  if (viewMode === "overview") onChangeViewMode("live");
-                }}
-                title="放入左栏 (L)"
-              >
-                L
-              </button>
-              <button
-                type="button"
-                data-testid={`race-lane-set-right-${lane.laneId}`}
-                className={`ui-btn ui-btn-xs ${isRight ? "ui-btn-primary" : "ui-btn-ghost"}`}
-                style={{ height: 18, padding: "0 4px", fontSize: 10 }}
-                onClick={() => {
-                  onSelectSplitSession(lane.sessionId);
-                  if (viewMode === "overview") onChangeViewMode("live");
-                }}
-                title="放入右栏分屏 (R)"
-              >
-                R
-              </button>
-
-              {!isEliminated && !isWinner && (
+              <div style={{ display: "inline-flex", alignItems: "center", gap: 3 }}>
                 <button
                   type="button"
-                  data-testid={`race-eliminate-lane-${lane.laneId}`}
-                  className="ui-btn ui-btn-ghost ui-btn-xs"
-                  disabled={busyLaneId === lane.laneId}
-                  style={{ height: 18, padding: "0 4px", color: "var(--status-danger)" }}
-                  onClick={() => void handleEliminate(lane.laneId)}
-                  title="淘汰并中止此赛道（后续广播将自动跳过）"
+                  data-testid={`race-lane-set-left-${lane.laneId}`}
+                  className={`ui-btn ui-btn-xs ${isLeft ? "ui-btn-primary" : "ui-btn-ghost"}`}
+                  style={{ minWidth: 24, height: 24, padding: "0 5px", fontSize: 10.5 }}
+                  onClick={() => {
+                    onSelectPrimarySession(lane.sessionId);
+                    if (viewMode === "overview") onChangeViewMode("live");
+                  }}
+                  title="放入左栏 (L)"
+                  aria-label={`将 ${displayName} 放入左栏`}
                 >
-                  {busyLaneId === lane.laneId ? (
-                    <Loader2 size={10} className="animate-spin" />
-                  ) : (
-                    <Ban size={10} />
-                  )}
+                  L
                 </button>
+                <button
+                  type="button"
+                  data-testid={`race-lane-set-right-${lane.laneId}`}
+                  className={`ui-btn ui-btn-xs ${isRight ? "ui-btn-primary" : "ui-btn-ghost"}`}
+                  style={{ minWidth: 24, height: 24, padding: "0 5px", fontSize: 10.5 }}
+                  onClick={() => {
+                    onSelectSplitSession(lane.sessionId);
+                    if (viewMode === "overview") onChangeViewMode("live");
+                  }}
+                  title="放入右栏分屏 (R)"
+                  aria-label={`将 ${displayName} 放入右栏分屏`}
+                >
+                  R
+                </button>
+              </div>
+
+              {!isEliminated && !isWinner && (
+                <>
+                  <span
+                    aria-hidden="true"
+                    style={{
+                      width: 1,
+                      height: 14,
+                      background: "var(--border-hairline)",
+                      margin: "0 2px",
+                      flexShrink: 0,
+                    }}
+                  />
+                  <button
+                    type="button"
+                    data-testid={`race-eliminate-lane-${lane.laneId}`}
+                    className="ui-btn ui-btn-danger-ghost ui-btn-xs"
+                    disabled={busyLaneId === lane.laneId}
+                    style={{ minWidth: 24, height: 24, padding: "0 5px", color: "var(--status-danger)" }}
+                    onClick={() => void handleEliminate(lane.laneId, displayName)}
+                    title="淘汰并中止此赛道（后续广播将自动跳过）"
+                    aria-label={`淘汰并中止赛道 ${displayName}`}
+                  >
+                    {busyLaneId === lane.laneId ? (
+                      <Loader2 size={11} className="nous-spin" />
+                    ) : (
+                      <Ban size={11} />
+                    )}
+                  </button>
+                </>
               )}
             </div>
           );
         })}
       </div>
-
-      {/* Winner Confirmation Popover */}
-      {winnerPopoverOpen && (
-        <div
-          data-testid="race-winner-popover"
-          style={{
-            position: "absolute",
-            right: 12,
-            top: 42,
-            zIndex: 40,
-            width: 320,
-            padding: 12,
-            borderRadius: "var(--radius-md)",
-            border: "1px solid var(--border-strong)",
-            background: "var(--bg-surface)",
-            boxShadow: "0 10px 28px rgba(0,0,0,0.22)",
-            display: "flex",
-            flexDirection: "column",
-            gap: 10,
-          }}
-        >
-          <div style={{ fontSize: 13, fontWeight: 650, display: "flex", alignItems: "center", gap: 6 }}>
-            <Crown size={14} color="var(--status-ok)" />
-            <span>确认选定胜出方案</span>
-          </div>
-          <select
-            className="ui-select"
-            data-testid="race-winner-lane-select"
-            value={winnerLaneIdDraft}
-            onChange={(e) => setWinnerLaneIdDraft(e.target.value)}
-          >
-            {race.lanes.map((l) => (
-              <option key={l.laneId} value={l.laneId}>
-                {getRaceLaneDisplayName(race, l)}
-                {l.status === "eliminated" ? " (已淘汰)" : ""}
-              </option>
-            ))}
-          </select>
-          <label style={{ display: "flex", alignItems: "center", gap: 7, fontSize: 12, cursor: "pointer" }}>
-            <input
-              type="checkbox"
-              data-testid="race-winner-archive-losers"
-              checked={archiveLosers}
-              onChange={(e) => setArchiveLosers(e.target.checked)}
-            />
-            <span>自动归档其余落选赛道会话</span>
-          </label>
-          <label style={{ display: "flex", alignItems: "center", gap: 7, fontSize: 12, cursor: "pointer" }}>
-            <input
-              type="checkbox"
-              data-testid="race-winner-cleanup-worktrees"
-              checked={cleanupLoserWorktrees}
-              onChange={(e) => setCleanupLoserWorktrees(e.target.checked)}
-            />
-            <span>自动清理落选赛道的临时 Worktree</span>
-          </label>
-          <div style={{ display: "flex", justifyContent: "flex-end", gap: 6 }}>
-            <button
-              type="button"
-              className="ui-btn ui-btn-ghost ui-btn-xs"
-              onClick={() => setWinnerPopoverOpen(false)}
-            >
-              取消
-            </button>
-            <button
-              type="button"
-              data-testid="race-winner-confirm-btn"
-              className="ui-btn ui-btn-primary ui-btn-xs"
-              disabled={pickingWinner || !winnerLaneIdDraft}
-              onClick={() => void handleConfirmWinner()}
-            >
-              {pickingWinner ? <Loader2 size={11} className="animate-spin" /> : <Crown size={11} />}
-              <span>确认胜者</span>
-            </button>
-          </div>
-        </div>
-      )}
     </div>
   );
 }
