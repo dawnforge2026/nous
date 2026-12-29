@@ -1878,10 +1878,16 @@ describe("@nous/cli", () => {
         allowedDomains: [],
       });
 
-      // 9. `browser action` supports ALL 23 protocol actions
-      expect(BrowserActionNameSchema.options).toHaveLength(23);
+      // 9. `browser action` supports ALL 25 protocol actions
+      expect(BrowserActionNameSchema.options).toHaveLength(25);
       for (const actionName of BrowserActionNameSchema.options) {
         requests.length = 0;
+        const extraArgs =
+          actionName === "script"
+            ? ["--script", "return await page.url();"]
+            : actionName === "extract"
+              ? ["--extract-selector", "li.item"]
+              : [];
         await runCliAgainstStub([
           "browser",
           "action",
@@ -1891,6 +1897,7 @@ describe("@nous/cli", () => {
           "lease-1",
           "--action",
           actionName,
+          ...extraArgs,
         ]);
         expect(requests).toHaveLength(1);
         expect(requests[0]?.url).toBe("/api/v1/nodes/node-auto/browser/action");

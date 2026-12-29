@@ -8,8 +8,8 @@ Agents running inside Nous sessions receive 6 native Hub-controlled MCP tools vi
 
 | MCP Tool | Purpose | Security & Lifecycle |
 | :--- | :--- | :--- |
-| `nous_browser_open` | Open a URL in a session-bound tab lease (`nodeId?`, `profileId`, `url`, `allowedDomains?`, `ephemeral?`) and return initial `snapshot -i` | Base **`L1`** (Owner only; **`L0` blocked**). Auto-reuses matching session lease; max 5 active leases per session. |
-| `nous_browser_act` | Execute any of the 23 structured actions on `leaseId` (defaults to session's most recent lease) | Base **`L1`**. Enforces `lease.sessionId === ctx.sessionId`. **`action: "upload"` escalates to `L2` Owner approval** with fail-closed `allowedRoots` + `realpath` + sensitive-file blocking (`.env*`, `Cookies`, `Login Data`, `Local State`, `*.sqlite`, `*.db`, `*.kdbx`, `id_rsa*`, `*.pem`, `~/.nous*`, `.git/`; max 10 files, `<= 50 MiB` each). Fast-fails if lease is paused or profile is locked by human takeover (`PROFILE_IN_HUMAN_TAKEOVER`). |
+| `nous_browser_open` | Open a URL in a session-bound tab lease (`nodeId?`, `profileId`, `url`, `allowedDomains?`, `ephemeral?`) and return initial `snapshot -i` + `stateSummary` in 1 Node RPC (`includeInitialSnapshot: true`) | Base **`L1`** (Owner only; **`L0` blocked**). Auto-reuses matching session lease; max 5 active leases per session. |
+| `nous_browser_act` | Execute any of the 25 structured actions on `leaseId` (defaults to session's most recent lease), including sandboxed Code-Mode `action: "script"` and read-only `action: "extract"`, returning compact `stateSummary` | Base **`L1`**. Enforces `lease.sessionId === ctx.sessionId`. **`action: "upload"` escalates to `L2` Owner approval** (never exposed inside `script`) with fail-closed `allowedRoots` + `realpath` + sensitive-file blocking (`.env*`, `Cookies`, `Login Data`, `Local State`, `*.sqlite`, `*.db`, `*.kdbx`, `id_rsa*`, `*.pem`, `~/.nous*`, `.git/`; max 10 files, `<= 50 MiB` each). Fast-fails if lease is paused or profile is locked by human takeover (`PROFILE_IN_HUMAN_TAKEOVER`). |
 | `nous_browser_inspect` | Read-only inspection (`kind`: `snapshot` \| `screenshot` \| `errors` \| `console` \| `network` \| `url`) | Base **`L1`**. `screenshot` persists JPEG (`q=75`, `<= 4 MiB`, 24h TTL) in Hub `ArtifactStore` and returns compact **`ArtifactRef`** (never raw base64). `network` returns safe summaries only (zero headers/cookies/body, URLs redacted). |
 | `nous_browser_sso_probe` | Check SSO cookie health (`healthy` \| `expired` \| `error`) for a profile | Base **`L1`**. Redacts sensitive URL query parameters before returning and persists health metadata in `browser_profiles_meta`. |
 | `nous_browser_close` | Release a specific `leaseId` or `closeAll: true` for the caller session | Base **`L1`**. Ownership-checked; keeps shared Chrome daemon alive for sibling tabs. |
@@ -45,8 +45,8 @@ nous browser takeovers cancel <takeoverId> [--reason "No longer needed"] --json
 # 0d. Owner-only remote dependency sync when a node reports agentBrowser=false (refreshes capabilities live without restart)
 nous nodes doctor-sync --node <nodeId> [--scope browser|all] [--dry-run] --json
 
-# 1. Acquire a persistent profile tab lease (shares 1 Chrome safely; no SingletonLock crash)
-nous browser lease --node <nodeId> --profile work-sso --session <sessionId> --url https://example.com --json
+# 1. Acquire a persistent profile tab lease (shares 1 Chrome safely; --include-initial-snapshot merges snapshot -i into 1 RPC)
+nous browser lease --node <nodeId> --profile work-sso --session <sessionId> --url https://example.com --include-initial-snapshot --json
 
 # 1b. Or acquire a stateless ephemeral lease with strict native --allowed-domains containment
 nous browser lease --node <nodeId> --profile scratch --session <sessionId> \
@@ -55,6 +55,23 @@ nous browser lease --node <nodeId> --profile scratch --session <sessionId> \
 # 2. Compact accessibility snapshots (--delta minimizes tokens; --selector scopes to a subtree)
 nous browser action --node <nodeId> --lease <leaseId> --action snapshot --json
 nous browser action --node <nodeId> --lease <leaseId> --action snapshot --delta --selector "#main" --json
+
+# 2b. Sandboxed Code-Mode multi-step workflow (combine conditional modal dismiss + fill + click + wait + extract + delta_snapshot in 1 turn!)
+cat <<'EOF' | nous browser action --node <nodeId> --lease <leaseId> --action script --script-stdin --max-ops 40 --final-observe delta_snapshot --json
+if (await page.exists("#cookie-accept", 1000)) {
+  await page.click("#cookie-accept");
+}
+await page.fill("#search", "nous");
+await page.click("#submit");
+await page.waitFor({ selector: "table tbody tr", timeoutMs: 8000 });
+const rows = await page.extract({ selector: "table tbody tr", fields: ["text", "href"], limit: 20 });
+log("rows", rows.length);
+return { count: rows.length, rows };
+EOF
+
+# 2c. Controlled read-only structured extraction (redacts password inputs & sensitive URLs/tokens)
+nous browser action --node <nodeId> --lease <leaseId> --action extract \
+  --extract-selector "table tbody tr" --extract-fields text,href --extract-limit 30 --json
 
 # 3. Interact, inject Chinese / OTP text via native CDP Input.insertText, wait, upload, or capture ArtifactRef screenshots
 nous browser action --node <nodeId> --lease <leaseId> --action click --target @e3 --json
@@ -75,15 +92,18 @@ nous browser sso-probe --node <nodeId> --profile work-sso --url https://app.exam
 nous browser release --node <nodeId> --lease <leaseId> --json
 ```
 
-## Full 23 Structured Browser Actions
+## Full 25 Structured Browser Actions
+
+> **Efficiency Tip (Code-Mode)**: When a flow has predictable multi-step UI interactions (e.g., dismiss optional cookie/modal banner via `if (await page.exists(...))`, fill fields, click submit, `waitFor`, and `extract` structured rows), combine them into a single `action: "script"` round with `finalObserve: "delta_snapshot"` instead of spending 8–15 separate LLM turns. Check `stateSummary` (`currentUrl`, `refsInvalidated`, `newPopups`, `dialogOpen`, `paused`, `opsExecuted`, `durationMs`) on every response before reusing `@eN` refs.
 
 | Category | Action | Key Parameters / CLI Flags |
 | :--- | :--- | :--- |
 | **Navigation (5)** | `open` | `--target <url>` (`http:`/`https:` only) |
 | | `back`, `forward`, `reload` | `--no-observe` (optional) |
 | | `get_url` | Returns current redacted URL |
-| **Observation (6)** | `snapshot` | `--delta`, `--selector <css>` |
+| **Observation (7)** | `snapshot` | `--delta`, `--selector <css>` |
 | | `get_text` | `--target <@ref\|css>` |
+| | `extract` | `--extract-selector <css>`, `--extract-fields text,href,value,ariaLabel,title,role`, `--extract-limit <1..100>`, `--extract-max-field-chars <16..2000>` (strictly read-only; redacts `input[type="password"]` as `[REDACTED]` and sanitizes URLs/tokens) |
 | | `screenshot` | `--full-page`, `--annotate` -> returns Hub **`ArtifactRef`** (24h TTL JPEG, no raw base64) |
 | | `errors`, `console` | `--clear` |
 | | `network` | `--filter <pattern>`, `--limit <1..50>`, `--clear` (safe redacted summaries only) |
@@ -93,10 +113,11 @@ nous browser release --node <nodeId> --lease <leaseId> --json
 | | `press` | `--target <key>` or `--value <key>` (e.g. `Enter`, `Escape`, `Control+a`) |
 | | `select` | `--target <@ref\|css>`, `--value <val>`, `--by value\|label` |
 | | `scroll` | `--direction up\|down\|left\|right --amount <1..20000> [--selector <css>]` (or `--target <@ref\|css>` for `scrollintoview`) |
-| | `upload` | `--target <@ref\|css>`, `--files <p1,p2>` (or repeatable `--files`; max 10, fail-closed `allowedRoots`, `L2` in MCP) |
+| | `upload` | `--target <@ref\|css>`, `--files <p1,p2>` (or repeatable `--files`; max 10, fail-closed `allowedRoots`, `L2` in MCP; never allowed inside `script`) |
 | | `wait` | `--wait-mode selector\|text\|url\|load`, `--target`/`--value`, `--wait-state visible\|hidden\|attached\|detached`, `--load-state domcontentloaded\|load\|networkidle`, `--timeout-ms <1..30000>` (`wait --fn` is forbidden) |
 | **Context (2)** | `frame` | `--target <main\|iframeSelector>` |
 | | `dialog` | `--dialog-action status\|accept\|dismiss`, optional `--value <promptText>` |
+| **Code-Mode (1)** | `script` | `--script <code\|@file>` or `--script-stdin`, `--max-ops <1..80>` (default `40`), `--timeout-ms <1..60000>` (default `25000`), `--final-observe delta_snapshot\|snapshot\|url\|none` (default `delta_snapshot`). Runs in an isolated `worker_threads` + `vm.Context` (`codeGeneration: { strings: false, wasm: false }`, empty `env: {}`, zero host APIs) exposing only frozen `page.*` (`open`, `back`, `forward`, `reload`, `url`, `click`, `dblclick`, `hover`, `fill`, `insertText`, `press`, `select`, `scroll`, `waitFor`, `exists`, `frame`, `dialog`, `snapshot`, `text`, `extract`, `sleep`) and bounded `log(...)`. Enforces per-op domain/scheme containment, zero-argv `fill`/`insertText`, and immediate Hard-Stop on human takeover pause (terminates Worker and discards buffered logs). |
 
 ## Human Takeover, Deep Profiling & Windows Node Onboarding
 - **Browser Takeover Center (`#/browser?node=&profile=&lease=&takeover=`)**: If `sso-probe` returns `expired` or a Bot calls `nous_browser_request_takeover`, users open the deep link from Cockpit, Needs You, or IM cards (strict per-viewer real-`ack` pacing, `spectate` vs `interactive` mode switching, CJK IME / `onPaste` / password masking, never leaking secrets to `argv` or logs), complete login/2FA, and hand back so Hub auto-resumes the Bot.

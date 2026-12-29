@@ -211,6 +211,15 @@ export function classifyBrowserRpcError(
     if (/\bBROWSER_SCHEME_BLOCKED\b/.test(msg)) {
       return { status: 400, body: { error: "BROWSER_SCHEME_BLOCKED", message: safeMsg } };
     }
+    if (/\bBROWSER_SCRIPT_OP_FORBIDDEN\b/.test(msg)) {
+      return { status: 403, body: { error: "BROWSER_SCRIPT_OP_FORBIDDEN", message: safeMsg } };
+    }
+    if (/\bBROWSER_SCRIPT_MAX_OPS_EXCEEDED\b/.test(msg)) {
+      return { status: 422, body: { error: "BROWSER_SCRIPT_MAX_OPS_EXCEEDED", message: safeMsg } };
+    }
+    if (/\bBROWSER_SCRIPT_ERROR\b/.test(msg)) {
+      return { status: 422, body: { error: "BROWSER_SCRIPT_ERROR", message: safeMsg } };
+    }
     if (/\bUPLOAD_REQUIRES_ALLOWED_ROOTS\b/.test(msg)) {
       return { status: 403, body: { error: "UPLOAD_REQUIRES_ALLOWED_ROOTS", message: safeMsg } };
     }

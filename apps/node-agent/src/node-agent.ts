@@ -3255,8 +3255,13 @@ export class NodeAgent {
 
         case "browser.acquire": {
           const parsed = BrowserLeaseRequestSchema.parse(params);
-          const lease = await this.browser.acquireTabLease(parsed);
-          replyOk({ lease });
+          if (parsed.includeInitialSnapshot) {
+            const acquired = await this.browser.acquireTabLeaseWithSnapshot(parsed);
+            replyOk(acquired);
+          } else {
+            const lease = await this.browser.acquireTabLease(parsed);
+            replyOk({ lease });
+          }
           return;
         }
 

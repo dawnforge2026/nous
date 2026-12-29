@@ -6,6 +6,7 @@ export * from "./herdr-pty.js";
 export * from "./herdr-status.js";
 export * from "./interactive-pty.js";
 export * from "./browser-bridge.js";
+export * from "./browser-script-runner.js";
 export * from "./desktop-cua.js";
 export * from "./doctor.js";
 export * from "./cli-versions.js";

@@ -837,8 +837,35 @@ export class BrowserService implements BrowserServiceFacade {
     }
     const raw = result as Record<string, unknown>;
     const safeBase: Record<string, unknown> = { ...raw };
+    const redactDeep = (value: unknown, depth = 0): unknown => {
+      if (depth > 12) return value;
+      if (typeof value === "string") return redactSecrets(value);
+      if (Array.isArray(value)) return value.map((item) => redactDeep(item, depth + 1));
+      if (value && typeof value === "object") {
+        const out: Record<string, unknown> = {};
+        for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+          out[k] = redactDeep(v, depth + 1);
+        }
+        return out;
+      }
+      return value;
+    };
     if (typeof safeBase.output === "string") {
       safeBase.output = redactSecrets(safeBase.output);
+    }
+    if (Array.isArray(safeBase.logs)) {
+      safeBase.logs = safeBase.logs.map((entry) =>
+        typeof entry === "string" ? redactSecrets(entry) : redactSecrets(String(entry ?? "")),
+      );
+    }
+    if (Array.isArray(safeBase.extracted)) {
+      safeBase.extracted = redactDeep(safeBase.extracted);
+    }
+    if (safeBase.result !== undefined) {
+      safeBase.result = redactDeep(safeBase.result);
+    }
+    if (safeBase.stateSummary && typeof safeBase.stateSummary === "object") {
+      safeBase.stateSummary = redactDeep(safeBase.stateSummary);
     }
     const shotRaw = raw.screenshot;
     if (

@@ -526,23 +526,246 @@ export function findExtractedFiles(dir: string, rootReal?: string): string[] {
   return out;
 }
 
+export interface NativeAgentBrowserResolveOptions {
+  platform?: NodeJS.Platform;
+  arch?: string;
+  libc?: "glibc" | "musl" | null;
+}
+
+function detectHostLinuxLibc(arch: string): "glibc" | "musl" {
+  try {
+    const report = process.report?.getReport?.() as
+      | { header?: { glibcVersionRuntime?: string }; sharedObjects?: string[] }
+      | undefined;
+    if (report?.header?.glibcVersionRuntime) return "glibc";
+    if (
+      Array.isArray(report?.sharedObjects) &&
+      report.sharedObjects.some((p) => /(?:^|\/)ld-musl-|libc\.musl-/.test(p))
+    ) {
+      return "musl";
+    }
+  } catch {
+    // ignore report failure
+  }
+  const loaderArch = arch === "arm64" || arch === "aarch64" ? "aarch64" : "x86_64";
+  return existsSync(`/lib/ld-musl-${loaderArch}.so.1`) ? "musl" : "glibc";
+}
+
+function getAgentBrowserNativeSpec(opts: NativeAgentBrowserResolveOptions = {}): {
+  packageNames: string[];
+  packageBinFile: string;
+  localBinNames: string[];
+  targetPlatform: NodeJS.Platform;
+} | null {
+  const targetPlatform = opts.platform ?? process.platform;
+  const rawArch = opts.arch ?? process.arch;
+  const archKey =
+    rawArch === "arm64" || rawArch === "aarch64"
+      ? "arm64"
+      : rawArch === "x64" || rawArch === "x86_64"
+        ? "x64"
+        : null;
+  if (!archKey) return null;
+
+  if (targetPlatform === "darwin") {
+    return {
+      packageNames: [`@agent-browser/cli-darwin-${archKey}`],
+      packageBinFile: "agent-browser",
+      localBinNames: [`agent-browser-darwin-${archKey}`],
+      targetPlatform,
+    };
+  }
+  if (targetPlatform === "linux") {
+    const libc = opts.libc ?? (process.platform === "linux" ? detectHostLinuxLibc(archKey) : "glibc");
+    const primarySuffix = libc === "musl" ? "musl" : "gnu";
+    const localPrimary = `agent-browser-linux-${libc === "musl" ? "musl-" : ""}${archKey}`;
+    return {
+      packageNames: [`@agent-browser/cli-linux-${archKey}-${primarySuffix}`],
+      packageBinFile: "agent-browser",
+      localBinNames: [localPrimary],
+      targetPlatform,
+    };
+  }
+  if (targetPlatform === "win32") {
+    return {
+      packageNames:
+        archKey === "arm64"
+          ? ["@agent-browser/cli-win32-arm64-msvc", "@agent-browser/cli-win32-x64-msvc"]
+          : ["@agent-browser/cli-win32-x64-msvc"],
+      packageBinFile: "agent-browser.exe",
+      localBinNames:
+        archKey === "arm64"
+          ? ["agent-browser-win32-arm64.exe", "agent-browser-win32-x64.exe"]
+          : ["agent-browser-win32-x64.exe"],
+      targetPlatform,
+    };
+  }
+  return null;
+}
+
+function isUsableNativeBinary(candidatePath: string, targetPlatform: NodeJS.Platform): boolean {
+  try {
+    const st = statSync(candidatePath);
+    if (!st.isFile() || st.size <= 0) return false;
+    if (targetPlatform !== "win32" && process.platform !== "win32") {
+      return (st.mode & 0o111) !== 0;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function resolveAgentBrowserPackageRootFromCandidate(
+  candidatePath: string,
+  targetPlatform: NodeJS.Platform,
+): string | null {
+  let effective = candidatePath;
+  try {
+    effective = realpathSync(candidatePath);
+  } catch {
+    // keep candidatePath
+  }
+
+  // Unwrap Windows .cmd / .bat shims pointing to agent-browser/bin/agent-browser.js
+  if (/\.(?:cmd|bat)$/i.test(effective)) {
+    try {
+      const unwrapped = unwrapWindowsCommandShim(effective, {
+        platform: targetPlatform === "win32" ? "win32" : process.platform,
+      });
+      if (unwrapped.argsPrefix[0]) {
+        effective = unwrapped.argsPrefix[0];
+      } else if (/\.exe$/i.test(unwrapped.command)) {
+        return null;
+      }
+    } catch {
+      // ignore shim parse errors
+    }
+  }
+
+  // Inspect small POSIX shell shims in node_modules/.bin/agent-browser
+  if (!/\.(?:js|mjs|cjs)$/i.test(effective)) {
+    try {
+      const st = statSync(effective);
+      if (st.isFile() && st.size > 0 && st.size <= 16_384) {
+        const text = readFileSync(effective, "utf-8");
+        if (text.startsWith("#!")) {
+          const jsRef =
+            /(?:\$basedir|dirname\s+"\$0")\/([^\s"'`]+agent-browser\.js)/i.exec(text) ??
+            /["']([^"'\r\n]+agent-browser\/bin\/agent-browser\.js)["']/i.exec(text);
+          if (jsRef?.[1]) {
+            const resolvedJs = resolve(dirname(effective), jsRef[1]);
+            if (existsSync(resolvedJs)) {
+              effective = resolvedJs;
+            }
+          } else {
+            const siblingPkgJs = resolve(dirname(effective), "..", "agent-browser", "bin", "agent-browser.js");
+            if (existsSync(siblingPkgJs)) {
+              effective = siblingPkgJs;
+            }
+          }
+        }
+      }
+    } catch {
+      // ignore non-UTF8 binary read errors
+    }
+  }
+
+  if (/\.(?:js|mjs|cjs)$/i.test(effective)) {
+    const binDir = dirname(effective);
+    if (basename(binDir) === "bin") {
+      return dirname(binDir);
+    }
+    return binDir;
+  }
+
+  return null;
+}
+
+/**
+ * Given a resolved `agent-browser` launcher path (`.js`, `.cmd`, or `.bin` shim),
+ * prefers the platform-native Rust binary from `@agent-browser/cli-<platform>-<arch>*`
+ * or `bin/agent-browser-<platform>-<arch>[.exe]` to avoid the ~40–60ms Node launcher hop.
+ * Falls back cleanly to `candidatePath` when no native binary is present.
+ */
+export function resolveNativeAgentBrowserBinary(
+  candidatePath: string,
+  opts: NativeAgentBrowserResolveOptions = {},
+): string {
+  const spec = getAgentBrowserNativeSpec(opts);
+  if (!spec) return candidatePath;
+
+  const pkgRoot = resolveAgentBrowserPackageRootFromCandidate(candidatePath, spec.targetPlatform);
+  if (!pkgRoot) return candidatePath;
+
+  // 1. Prefer sibling platform-native binary inside `<agent-browser>/bin/` (matches agent-browser launcher order)
+  for (const binName of spec.localBinNames) {
+    const localNative = join(pkgRoot, "bin", binName);
+    if (isUsableNativeBinary(localNative, spec.targetPlatform)) {
+      return localNative;
+    }
+  }
+
+  // 2. Check optional dependency package `@agent-browser/cli-<platform>-<arch>*`
+  const pkgParentDir = dirname(pkgRoot);
+  for (const pkgName of spec.packageNames) {
+    const pkgParts = pkgName.split("/");
+    const directCandidates = [
+      join(pkgParentDir, ...pkgParts, "bin", spec.packageBinFile),
+      join(pkgRoot, "node_modules", ...pkgParts, "bin", spec.packageBinFile),
+    ];
+    for (const candidate of directCandidates) {
+      if (isUsableNativeBinary(candidate, spec.targetPlatform)) {
+        return candidate;
+      }
+    }
+    const pkgJson = join(pkgRoot, "package.json");
+    if (existsSync(pkgJson)) {
+      try {
+        const req = createRequire(pkgJson);
+        const optPkgJson = req.resolve(`${pkgName}/package.json`);
+        const optNative = join(dirname(optPkgJson), "bin", spec.packageBinFile);
+        if (isUsableNativeBinary(optNative, spec.targetPlatform)) {
+          return optNative;
+        }
+      } catch {
+        // optional platform package not installed
+      }
+    }
+  }
+
+  return candidatePath;
+}
+
 /**
  * Single source of truth for locating the `agent-browser` CLI across:
  * 1. Caller-supplied `extraDirs`
  * 2. Bundled/managed tool dirs (`packages/node-runtimes/node_modules/.bin`, repo root, `~/.nous/tools/node_modules/.bin`, `~/.nous/bin`, `~/.local/bin`)
  * 3. Direct npm package `bin` resolution via `createRequire(import.meta.url)`
  * 4. System `PATH`
+ *
+ * Automatically prefers the platform-native Rust binary over the `.js` launcher wrapper
+ * when installed alongside `agent-browser` or via `@agent-browser/cli-<platform>-<arch>*`.
  */
-export function resolveAgentBrowserBinary(extraDirs: string[] = []): string | null {
+export function resolveAgentBrowserBinary(
+  extraDirs: string[] = [],
+  opts?: NativeAgentBrowserResolveOptions,
+): string | null {
+  const targetPlatform = opts?.platform ?? process.platform;
   if (extraDirs.length > 0) {
-    const fromExtra = findExecutableInDirs("agent-browser", extraDirs);
-    if (fromExtra) return fromExtra;
+    const fromExtra = findExecutableInDirs("agent-browser", extraDirs, targetPlatform);
+    if (fromExtra) return resolveNativeAgentBrowserBinary(fromExtra, opts);
   }
-  const fromBundledDirs = findExecutableInDirs("agent-browser", resolveBundledToolBinDirs());
-  if (fromBundledDirs) return fromBundledDirs;
+  const fromBundledDirs = findExecutableInDirs(
+    "agent-browser",
+    resolveBundledToolBinDirs(),
+    targetPlatform,
+  );
+  if (fromBundledDirs) return resolveNativeAgentBrowserBinary(fromBundledDirs, opts);
   const fromPackage = resolveNpmPackageBin("agent-browser", "agent-browser");
-  if (fromPackage) return fromPackage;
-  return findExecutableOnPath("agent-browser");
+  if (fromPackage) return resolveNativeAgentBrowserBinary(fromPackage, opts);
+  const fromPath = findExecutableOnPath("agent-browser");
+  return fromPath ? resolveNativeAgentBrowserBinary(fromPath, opts) : null;
 }
 
 /**

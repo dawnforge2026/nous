@@ -107,6 +107,7 @@ export function registerBrowserCuaMcpTools(ctx: HubContext): void {
         initialUrl: rawUrl,
         allowedDomains,
         ...(ephemeral ? { ephemeral: true } : {}),
+        includeInitialSnapshot: true,
       });
       const targetNodeId = resolveBrowserNodeId(args, toolCtx.sessionId);
 
@@ -142,6 +143,8 @@ export function registerBrowserCuaMcpTools(ctx: HubContext): void {
       }
 
       let reused = false;
+      let mergedInitialSnapshot: string | undefined;
+      let stateSummary: Record<string, unknown> | undefined;
 
       if (activeLease) {
         try {
@@ -151,9 +154,14 @@ export function registerBrowserCuaMcpTools(ctx: HubContext): void {
             target: rawUrl,
             observe: false,
           });
-          await ctx.nodeBridge.callNodeRpc(targetNodeId, "browser.action", openParams, {
+          const openRaw = await ctx.nodeBridge.callNodeRpc<{
+            stateSummary?: Record<string, unknown>;
+          }>(targetNodeId, "browser.action", openParams, {
             timeoutMs: 45_000,
           });
+          if (openRaw?.stateSummary && typeof openRaw.stateSummary === "object") {
+            stateSummary = openRaw.stateSummary;
+          }
           ctx.browserLeases.touch(activeLease.leaseId, { url: rawUrl });
           reused = true;
         } catch (err) {
@@ -186,6 +194,18 @@ export function registerBrowserCuaMcpTools(ctx: HubContext): void {
             "BROWSER_ACQUIRE_INVALID_RESPONSE: Node returned browser.acquire response without leaseId",
           );
         }
+        if (acquiredRaw && typeof acquiredRaw === "object" && !Array.isArray(acquiredRaw)) {
+          const rec = acquiredRaw as {
+            initialSnapshot?: unknown;
+            stateSummary?: unknown;
+          };
+          if (typeof rec.initialSnapshot === "string") {
+            mergedInitialSnapshot = rec.initialSnapshot;
+          }
+          if (rec.stateSummary && typeof rec.stateSummary === "object" && !Array.isArray(rec.stateSummary)) {
+            stateSummary = rec.stateSummary as Record<string, unknown>;
+          }
+        }
         activeLease = ctx.browserLeases.register({
           leaseId: acquired.leaseId,
           nodeId: targetNodeId,
@@ -201,18 +221,26 @@ export function registerBrowserCuaMcpTools(ctx: HubContext): void {
         });
       }
 
-      const snapParams = BrowserActionParamsSchema.parse({
-        leaseId: activeLease.leaseId,
-        action: "snapshot",
-        delta: false,
-      });
-      const snapRaw = await ctx.nodeBridge.callNodeRpc<{ output?: string }>(
-        targetNodeId,
-        "browser.action",
-        snapParams,
-        { timeoutMs: 45_000 },
-      );
-      ctx.browserLeases.touch(activeLease.leaseId);
+      let snapshot: string;
+      if (mergedInitialSnapshot !== undefined) {
+        snapshot = redactSecrets(mergedInitialSnapshot);
+        ctx.browserLeases.touch(activeLease.leaseId);
+      } else {
+        const snapParams = BrowserActionParamsSchema.parse({
+          leaseId: activeLease.leaseId,
+          action: "snapshot",
+          delta: false,
+        });
+        const snapRaw = await ctx.nodeBridge.callNodeRpc<{
+          output?: string;
+          stateSummary?: Record<string, unknown>;
+        }>(targetNodeId, "browser.action", snapParams, { timeoutMs: 45_000 });
+        if (!stateSummary && snapRaw?.stateSummary && typeof snapRaw.stateSummary === "object") {
+          stateSummary = snapRaw.stateSummary;
+        }
+        ctx.browserLeases.touch(activeLease.leaseId);
+        snapshot = typeof snapRaw?.output === "string" ? redactSecrets(snapRaw.output) : "";
+      }
 
       return {
         leaseId: activeLease.leaseId,
@@ -220,7 +248,8 @@ export function registerBrowserCuaMcpTools(ctx: HubContext): void {
         profileId: activeLease.profileId,
         url: activeLease.url ?? rawUrl,
         reused,
-        snapshot: typeof snapRaw?.output === "string" ? redactSecrets(snapRaw.output) : "",
+        snapshot,
+        ...(stateSummary ? { stateSummary } : {}),
       };
     },
   );
@@ -230,7 +259,7 @@ export function registerBrowserCuaMcpTools(ctx: HubContext): void {
     {
       name: "nous_browser_act",
       description:
-        "Execute a structured browser action on a session-owned browser lease (defaults to the caller session's most recently used active lease). Local file upload (`action: 'upload'`) escalates to Owner L2 approval.",
+        "Execute a structured browser action on a session-owned browser lease (defaults to the caller session's most recently used active lease), including sandboxed multi-step Code-Mode `action: 'script'` and controlled read-only `action: 'extract'`. Local file upload (`action: 'upload'`) escalates to Owner L2 approval.",
       level: "L1",
       group: "browser",
       inputSchema: {
@@ -253,13 +282,55 @@ export function registerBrowserCuaMcpTools(ctx: HubContext): void {
           waitMode: { type: "string", enum: ["selector", "text", "url", "load"] },
           waitState: { type: "string", enum: ["visible", "hidden", "attached", "detached"] },
           loadState: { type: "string", enum: ["domcontentloaded", "load", "networkidle"] },
-          timeoutMs: { type: "integer", minimum: 1, maximum: 30_000 },
+          timeoutMs: {
+            type: "integer",
+            minimum: 1,
+            maximum: 60_000,
+            description: "Timeout in ms (max 30000 for wait; max 60000 for script)",
+          },
           dialogAction: { type: "string", enum: ["status", "accept", "dismiss"] },
           filter: { type: "string" },
           limit: { type: "integer", minimum: 1, maximum: 50 },
           clear: { type: "boolean" },
           fullPage: { type: "boolean" },
           annotate: { type: "boolean" },
+          script: {
+            type: "string",
+            minLength: 1,
+            maxLength: 16_384,
+            description:
+              "Sandboxed JS async script body for action='script' using capability-only `page` and `log`",
+          },
+          maxOps: {
+            type: "integer",
+            minimum: 1,
+            maximum: 80,
+            description: "Maximum page.* operations for action='script' (default 40, max 80)",
+          },
+          finalObserve: {
+            type: "string",
+            enum: ["delta_snapshot", "snapshot", "url", "none"],
+            description: "Observation appended after action='script' completes (default 'delta_snapshot')",
+          },
+          extract: {
+            type: "object",
+            description: "Read-only structured extraction spec for action='extract'",
+            properties: {
+              selector: { type: "string", minLength: 1, maxLength: 512 },
+              fields: {
+                type: "array",
+                items: {
+                  type: "string",
+                  enum: ["text", "href", "value", "ariaLabel", "title", "role"],
+                },
+                minItems: 1,
+                maxItems: 6,
+              },
+              limit: { type: "integer", minimum: 1, maximum: 100 },
+              maxFieldChars: { type: "integer", minimum: 16, maximum: 2000 },
+            },
+            required: ["selector"],
+          },
         },
         required: ["action"],
       },
@@ -316,6 +387,10 @@ export function registerBrowserCuaMcpTools(ctx: HubContext): void {
         "clear",
         "fullPage",
         "annotate",
+        "script",
+        "maxOps",
+        "finalObserve",
+        "extract",
       ];
       for (const field of optionalFields) {
         if (args[field] !== undefined) {
@@ -335,13 +410,33 @@ export function registerBrowserCuaMcpTools(ctx: HubContext): void {
           "INVALID_ARGUMENT: `nous_browser_act` with action 'upload' requires non-empty `files`",
         );
       }
+      if (params.action === "script" && (!params.script || params.script.trim().length === 0)) {
+        throw new Error(
+          "INVALID_ARGUMENT: `nous_browser_act` with action 'script' requires non-empty `script`",
+        );
+      }
+      if (params.action === "extract" && !params.extract?.selector) {
+        throw new Error(
+          "INVALID_ARGUMENT: `nous_browser_act` with action 'extract' requires `extract.selector`",
+        );
+      }
 
+      const rpcTimeoutMs =
+        params.action === "script"
+          ? Math.max(45_000, (params.timeoutMs ?? 25_000) + 15_000)
+          : 45_000;
       const rawRes = await ctx.nodeBridge.callNodeRpc<Record<string, unknown>>(
         lease.nodeId,
         "browser.action",
         params,
-        { timeoutMs: 45_000 },
+        { timeoutMs: rpcTimeoutMs },
       );
+      const summaryUrl =
+        rawRes?.stateSummary &&
+        typeof rawRes.stateSummary === "object" &&
+        typeof (rawRes.stateSummary as { currentUrl?: unknown }).currentUrl === "string"
+          ? ((rawRes.stateSummary as { currentUrl: string }).currentUrl)
+          : undefined;
       const navigatedUrl =
         params.action === "open"
           ? typeof params.target === "string"
@@ -349,7 +444,7 @@ export function registerBrowserCuaMcpTools(ctx: HubContext): void {
             : typeof params.value === "string"
               ? params.value
               : undefined
-          : undefined;
+          : summaryUrl;
       ctx.browserLeases.touch(
         lease.leaseId,
         navigatedUrl !== undefined ? { url: navigatedUrl } : undefined,

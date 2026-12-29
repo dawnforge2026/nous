@@ -6,8 +6,13 @@ import { join, resolve } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import WebSocket from "ws";
 import {
+  BrowserExtractSpecSchema,
   BrowserNetworkRequestSummarySchema,
+  type BrowserAcquireResult,
   type BrowserActionParams,
+  type BrowserExtractField,
+  type BrowserExtractSpec,
+  type BrowserFinalObserve,
   type BrowserInputEvent,
   type BrowserLeaseRequest,
   type BrowserListProfilesResult,
@@ -15,9 +20,11 @@ import {
   type BrowserNavigateAction,
   type BrowserNavigateParams,
   type BrowserNetworkRequestSummary,
+  type BrowserPopupDescriptor,
   type BrowserProfileSummary,
   type BrowserSsoHealth,
   type BrowserSsoProbeParams,
+  type BrowserStateSummary,
   type BrowserStreamEvent,
   type BrowserStreamFrame,
   type BrowserStreamTabInfo,
@@ -25,6 +32,13 @@ import {
   type BrowserTabLease,
   type BrowserTabOwner,
 } from "@nous/protocol";
+import {
+  DEFAULT_BROWSER_SCRIPT_MAX_OPS,
+  DEFAULT_BROWSER_SCRIPT_TIMEOUT_MS,
+  MAX_BROWSER_SCRIPT_TIMEOUT_MS,
+  runSandboxedBrowserScript,
+  type BrowserScriptOpName,
+} from "./browser-script-runner.js";
 import { resolveAgentBrowserBinary } from "./doctor.js";
 import {
   killProcessTree,
@@ -76,6 +90,7 @@ const NAVIGATION_CAPABLE_ACTIONS = new Set<BrowserActionParams["action"]>([
 const OBSERVATION_DOMAIN_CHECK_ACTIONS = new Set<BrowserActionParams["action"]>([
   "snapshot",
   "get_text",
+  "extract",
   "network",
   "screenshot",
   "errors",
@@ -137,6 +152,12 @@ export interface BrowserActionResult {
   output: string;
   screenshot?: BrowserScreenshotPayload;
   networkRequests?: BrowserNetworkRequestSummary[];
+  extracted?: Array<Record<string, string | null>>;
+  logs?: string[];
+  result?: unknown;
+  paused?: boolean;
+  takeoverId?: string;
+  stateSummary?: BrowserStateSummary;
 }
 
 export interface BrowserStreamStartOptions {
@@ -317,6 +338,132 @@ function tryParseJson(raw: string): unknown {
   } catch {
     return null;
   }
+}
+
+interface AgentBrowserBatchRow {
+  index?: number;
+  success?: boolean;
+  error?: string | null;
+  result?: unknown;
+}
+
+function parseBatchRows(stdout: string): AgentBrowserBatchRow[] | null {
+  const parsed = tryParseJson(stdout);
+  if (Array.isArray(parsed)) {
+    return parsed.filter((r): r is AgentBrowserBatchRow => Boolean(r && typeof r === "object"));
+  }
+  if (parsed && typeof parsed === "object" && Array.isArray((parsed as { data?: unknown }).data)) {
+    return ((parsed as { data: unknown[] }).data).filter((r): r is AgentBrowserBatchRow =>
+      Boolean(r && typeof r === "object"),
+    );
+  }
+  return null;
+}
+
+/**
+ * Fixed, strictly read-only DOM extraction helper for `action: "extract"`.
+ * NEVER accepts user-supplied JS; only parameterized by schema-validated
+ * `{ selector, fields, limit, maxFieldChars }` and strictly redacts password inputs.
+ */
+function buildControlledExtractExpression(spec: BrowserExtractSpec): string {
+  const cfgJson = JSON.stringify({
+    selector: spec.selector,
+    fields: spec.fields,
+    limit: spec.limit,
+    maxFieldChars: spec.maxFieldChars,
+  });
+  return `(() => {
+    const cfg = ${cfgJson};
+    const nodes = Array.from(document.querySelectorAll(cfg.selector)).slice(0, cfg.limit);
+    return nodes.map((el) => {
+      const row = {};
+      for (const f of cfg.fields) {
+        let val = null;
+        if (f === "text") {
+          const raw = (el.innerText ?? el.textContent ?? "").replace(/\\s+/g, " ").trim();
+          val = raw;
+        } else if (f === "href") {
+          const a = typeof el.href === "string" ? el.href : (el.getAttribute && el.getAttribute("href"));
+          val = typeof a === "string" ? a : null;
+        } else if (f === "value") {
+          const tag = (el.tagName || "").toLowerCase();
+          const type = ((el.getAttribute && el.getAttribute("type")) || el.type || "").toLowerCase();
+          const autoComplete = ((el.getAttribute && el.getAttribute("autocomplete")) || "").toLowerCase();
+          if (type === "password" || autoComplete.includes("password")) {
+            val = "[REDACTED]";
+          } else if (tag === "input" || tag === "textarea" || tag === "select") {
+            val = typeof el.value === "string" ? el.value : null;
+          } else {
+            const attr = el.getAttribute && el.getAttribute("value");
+            val = typeof attr === "string" ? attr : null;
+          }
+        } else if (f === "ariaLabel") {
+          val = (el.getAttribute && el.getAttribute("aria-label")) ?? null;
+        } else if (f === "title") {
+          val = (el.getAttribute && el.getAttribute("title")) ?? (typeof el.title === "string" && el.title ? el.title : null);
+        } else if (f === "role") {
+          val = (el.getAttribute && el.getAttribute("role")) ?? null;
+        }
+        if (typeof val === "string" && val.length > cfg.maxFieldChars) {
+          val = val.slice(0, cfg.maxFieldChars);
+        }
+        row[f] = val;
+      }
+      return row;
+    });
+  })()`;
+}
+
+function sanitizeExtractedRows(
+  rawStdout: string,
+  spec: BrowserExtractSpec,
+): Array<Record<string, string | null>> {
+  const parsed = tryParseJson(rawStdout);
+  let rawRows: unknown = null;
+  if (Array.isArray(parsed)) {
+    rawRows = parsed;
+  } else if (parsed && typeof parsed === "object") {
+    const obj = parsed as { data?: unknown; result?: unknown };
+    if (Array.isArray(obj.result)) {
+      rawRows = obj.result;
+    } else if (Array.isArray(obj.data)) {
+      rawRows = obj.data;
+    } else if (obj.data && typeof obj.data === "object") {
+      const inner = obj.data as { result?: unknown };
+      if (Array.isArray(inner.result)) {
+        rawRows = inner.result;
+      }
+    }
+  }
+  if (!Array.isArray(rawRows)) {
+    return [];
+  }
+
+  const allowedFields = new Set<BrowserExtractField>(spec.fields);
+  const out: Array<Record<string, string | null>> = [];
+  for (const item of rawRows.slice(0, spec.limit)) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const rec = item as Record<string, unknown>;
+    const row: Record<string, string | null> = {};
+    for (const field of allowedFields) {
+      const rawVal = rec[field];
+      if (rawVal === null || rawVal === undefined) {
+        row[field] = null;
+        continue;
+      }
+      const strVal = typeof rawVal === "string" ? rawVal : String(rawVal);
+      const redacted =
+        field === "href"
+          ? redactBrowserText(redactBrowserUrl(strVal))
+          : redactBrowserText(strVal);
+      row[field] =
+        redacted.length > spec.maxFieldChars
+          ? redacted.slice(0, spec.maxFieldChars)
+          : redacted;
+    }
+    out.push(row);
+  }
+  return out;
 }
 
 const SENSITIVE_QUERY_PARAM_RE =
@@ -641,6 +788,7 @@ export class BrowserBridge {
   private readonly profilesDir: string;
   private readonly instanceHash: string;
   private readonly executor: BrowserCliExecutor;
+  private readonly isCustomExecutor: boolean;
   private readonly createStreamSocket: (url: string) => WebSocket;
 
   private readonly leases = new Map<string, InternalLease>();
@@ -653,6 +801,7 @@ export class BrowserBridge {
   private readonly insertTextQueues = new Map<string, Promise<void>>();
   private readonly streams = new Map<string, ActiveStream>();
   private readonly pausedLeases = new Map<string, { takeoverId?: string; pausedAt: number }>();
+  private readonly activeLeasePauseListeners = new Map<string, Set<(takeoverId?: string) => void>>();
   private readonly lastSsoHealth = new Map<string, BrowserSsoHealth>();
   private readonly activeSessionAborts = new Map<string, Set<AbortController>>();
   /** Tracks the currently focused tab label per daemon session to avoid redundant `tab <label>` calls that wipe `@eN` refs. */
@@ -670,6 +819,7 @@ export class BrowserBridge {
     this.profilesDir = resolve(opts.profilesDir ?? join(homedir(), ".nous", "browser-profiles"));
     this.instanceHash = createHash("sha256").update(this.profilesDir).digest("hex").slice(0, 8);
     this.createStreamSocket = opts.createStreamSocket ?? ((url) => new WebSocket(url));
+    this.isCustomExecutor = Boolean(opts.executor);
 
     if (opts.executor) {
       this.executor = opts.executor;
@@ -726,6 +876,16 @@ export class BrowserBridge {
       ...(cleanTakeoverId ? { takeoverId: cleanTakeoverId } : {}),
       pausedAt: Date.now(),
     });
+    const listeners = this.activeLeasePauseListeners.get(leaseId);
+    if (listeners) {
+      for (const listener of [...listeners]) {
+        try {
+          listener(cleanTakeoverId);
+        } catch {
+          // ignore listener errors
+        }
+      }
+    }
     return {
       leaseId,
       paused: true,
@@ -1040,6 +1200,79 @@ export class BrowserBridge {
   public async acquireTabLease(
     req: Omit<BrowserLeaseRequest, "allowedDomains"> & { allowedDomains?: string[] },
   ): Promise<BrowserTabLease> {
+    const acquired = await this.acquireTabLeaseInternal({
+      ...req,
+      includeInitialSnapshot: false,
+    });
+    return acquired.lease;
+  }
+
+  /**
+   * Acquires a tab lease and optionally captures the initial interactive snapshot (`snapshot -i`)
+   * in a single Node RPC (`includeInitialSnapshot: true`), returning `{ lease, initialSnapshot, stateSummary }`.
+   */
+  public async acquireTabLeaseWithSnapshot(
+    req: Omit<BrowserLeaseRequest, "allowedDomains"> & { allowedDomains?: string[] },
+  ): Promise<BrowserAcquireResult> {
+    return this.acquireTabLeaseInternal(req);
+  }
+
+  private async runAcquireBatch(
+    runner: (
+      args: string[],
+      runOpts?: BrowserCliRunOptions,
+    ) => Promise<{ stdout: string; stderr: string }>,
+    commands: string[][],
+    timeoutMs?: number,
+  ): Promise<AgentBrowserBatchRow[] | null> {
+    const { stdout } = await runner(["batch", "--json", "--omit-command"], {
+      stdin: JSON.stringify(commands),
+      ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+    });
+    return parseBatchRows(stdout);
+  }
+
+  private extractBatchTabs(row: AgentBrowserBatchRow | undefined): RawAgentBrowserTab[] | null {
+    if (!row || row.success === false || !row.result || typeof row.result !== "object") return null;
+    const raw = (row.result as { tabs?: unknown }).tabs;
+    if (!Array.isArray(raw)) return null;
+    return raw.filter((t): t is RawAgentBrowserTab => Boolean(t && typeof t === "object"));
+  }
+
+  private extractBatchUrl(row: AgentBrowserBatchRow | undefined): string {
+    if (!row || row.success === false) return "";
+    if (typeof row.result === "string") return row.result.trim();
+    if (row.result && typeof row.result === "object") {
+      const url = (row.result as { url?: unknown }).url;
+      if (typeof url === "string") return url.trim();
+    }
+    return "";
+  }
+
+  private extractBatchReadyState(row: AgentBrowserBatchRow | undefined): string {
+    if (!row || row.success === false) return "";
+    if (typeof row.result === "string") return row.result.trim();
+    if (row.result && typeof row.result === "object") {
+      const val = (row.result as { result?: unknown }).result;
+      if (typeof val === "string") return val.trim();
+    }
+    return "";
+  }
+
+  private extractBatchSnapshot(row: AgentBrowserBatchRow | undefined): string | undefined {
+    if (!row || row.success === false) return undefined;
+    if (typeof row.result === "string") return row.result;
+    if (row.result && typeof row.result === "object") {
+      const snap = (row.result as { snapshot?: unknown }).snapshot;
+      if (typeof snap === "string") return snap;
+    }
+    return undefined;
+  }
+
+  private async acquireTabLeaseInternal(
+    req: Omit<BrowserLeaseRequest, "allowedDomains"> & { allowedDomains?: string[] },
+  ): Promise<BrowserAcquireResult> {
+    const startedAt = Date.now();
     const profileKey = sanitizeSessionToken(req.profileId);
     const startUrl =
       req.initialUrl === undefined || req.initialUrl === "about:blank"
@@ -1051,6 +1284,7 @@ export class BrowserBridge {
     }
 
     const ephemeral = req.ephemeral === true;
+    const includeInitialSnapshot = req.includeInitialSnapshot === true;
     const leaseId = `lease_${randomUUID().replaceAll("-", "").slice(0, 12)}`;
     const lockKey = ephemeral ? leaseId : profileKey;
 
@@ -1062,95 +1296,148 @@ export class BrowserBridge {
       const now = Date.now();
 
       let targetId: string | undefined;
+      let tabCount: number | undefined;
+      let resolvedUrl = startUrl;
+      let initialSnapshot: string | undefined;
       let sessionName: string;
+
+      const runRealBatchedAcquire = async (
+        runner: (
+          args: string[],
+          runOpts?: BrowserCliRunOptions,
+        ) => Promise<{ stdout: string; stderr: string }>,
+        blankTabHandle: string | null,
+      ): Promise<boolean> => {
+        const cmds: string[][] = [["tab", "new", "--label", label, "--", startUrl]];
+        if (blankTabHandle) {
+          cmds.push(["tab", "close", blankTabHandle]);
+        }
+        const focusIdx = cmds.length;
+        cmds.push(["tab", label]);
+        const urlIdx = cmds.length;
+        cmds.push(["get", "url"]);
+        const readyIdx = cmds.length;
+        cmds.push(["eval", "document.readyState"]);
+        const tabsIdx = cmds.length;
+        cmds.push(["tab", "list", "--json"]);
+        const snapIdx = includeInitialSnapshot ? cmds.length : -1;
+        if (includeInitialSnapshot) {
+          cmds.push(["snapshot", "-i"]);
+        }
+
+        const rows = await this.runAcquireBatch(runner, cmds);
+        if (!rows || rows.length < focusIdx + 1) {
+          // Graceful fallback when running against a non-batch shim binary or custom mock script
+          return false;
+        }
+        if (rows[0]?.success === false) {
+          throw new Error(rows[0].error || "agent-browser tab new failed");
+        }
+        if (rows[focusIdx]?.success === false) {
+          throw new Error(rows[focusIdx].error || `agent-browser tab ${label} failed`);
+        }
+        this.activeTabBySession.set(sessionName, label);
+
+        let currentUrl = this.extractBatchUrl(rows[urlIdx]);
+        const readyState = this.extractBatchReadyState(rows[readyIdx]);
+        let postTabs = this.extractBatchTabs(rows[tabsIdx]);
+        let batchSnap = snapIdx >= 0 ? this.extractBatchSnapshot(rows[snapIdx]) : undefined;
+
+        const needsUrlWait = startUrl !== "about:blank" && /^about:blank$/i.test(currentUrl);
+        const needsLoadWait =
+          startUrl !== "about:blank" &&
+          (needsUrlWait || /^\s*["']?loading["']?\s*$/im.test(readyState));
+
+        if (needsLoadWait) {
+          const waitCmds: string[][] = [];
+          if (needsUrlWait) {
+            waitCmds.push([
+              "wait",
+              "--url",
+              "**://**",
+              "--timeout",
+              String(INITIAL_TAB_NAV_WAIT_TIMEOUT_MS),
+            ]);
+          }
+          waitCmds.push([
+            "wait",
+            "--load",
+            "domcontentloaded",
+            "--timeout",
+            String(INITIAL_TAB_NAV_WAIT_TIMEOUT_MS),
+          ]);
+          const postWaitUrlIdx = waitCmds.length;
+          waitCmds.push(["get", "url"]);
+          const postWaitTabsIdx = waitCmds.length;
+          waitCmds.push(["tab", "list", "--json"]);
+          const postWaitSnapIdx = includeInitialSnapshot ? waitCmds.length : -1;
+          if (includeInitialSnapshot) {
+            waitCmds.push(["snapshot", "-i"]);
+          }
+          const waitRows = await this.runAcquireBatch(
+            runner,
+            waitCmds,
+            Math.max(DEFAULT_CLI_TIMEOUT_MS, INITIAL_TAB_NAV_WAIT_TIMEOUT_MS * 2 + 5_000),
+          ).catch(() => null);
+          if (waitRows) {
+            const refreshedUrl = this.extractBatchUrl(waitRows[postWaitUrlIdx]);
+            if (refreshedUrl) currentUrl = refreshedUrl;
+            const refreshedTabs = this.extractBatchTabs(waitRows[postWaitTabsIdx]);
+            if (refreshedTabs) postTabs = refreshedTabs;
+            if (postWaitSnapIdx >= 0) {
+              const refreshedSnap = this.extractBatchSnapshot(waitRows[postWaitSnapIdx]);
+              if (refreshedSnap !== undefined) batchSnap = refreshedSnap;
+            }
+          }
+        }
+
+        if (currentUrl && looksLikeBrowserUrl(currentUrl)) {
+          resolvedUrl = currentUrl;
+        }
+        if (postTabs) {
+          targetId = postTabs.find((t) => t.label === label)?.targetId;
+          tabCount = postTabs.length;
+        }
+        if (includeInitialSnapshot) {
+          if (batchSnap !== undefined) {
+            initialSnapshot = redactBrowserText(batchSnap);
+          } else {
+            const snapRes = await runner(["snapshot", "-i"]).catch(() => ({ stdout: "", stderr: "" }));
+            initialSnapshot = redactBrowserText(snapRes.stdout);
+          }
+        }
+        return true;
+      };
 
       if (ephemeral) {
         sessionName = `nous_${this.instanceHash}_eph_${leaseId.replace(/^lease_/, "")}`;
         this.activeTabBySession.delete(sessionName);
-        await this.runForEphemeral(sessionName, allowedDomains, ["open", "--", "about:blank"]);
-        const initialTabs = await this.tryListRawTabsEphemeral(sessionName, allowedDomains);
-        const blankTab = initialTabs?.find((t) => t.url === "about:blank") ?? initialTabs?.[0];
-        const blankTabHandle = blankTab?.targetId || blankTab?.tabId || null;
 
-        await this.runForEphemeral(sessionName, allowedDomains, [
-          "tab",
-          "new",
-          "--label",
-          label,
-          "--",
-          startUrl,
-        ]);
-        if (blankTabHandle) {
-          await this.runForEphemeral(sessionName, allowedDomains, [
-            "tab",
-            "close",
-            blankTabHandle,
-          ]).catch(() => undefined);
-        }
-        await this.runForEphemeral(sessionName, allowedDomains, ["tab", label]);
-        this.activeTabBySession.set(sessionName, label);
-        if (startUrl !== "about:blank") {
-          await this.waitForInitialTabNavigation(
-            () =>
-              this.runForEphemeral(sessionName, allowedDomains, ["get", "url"], {
-                timeoutMs: INITIAL_TAB_NAV_WAIT_TIMEOUT_MS,
-              }),
-            () =>
-              this.runForEphemeral(sessionName, allowedDomains, ["eval", "--", "document.readyState"], {
-                timeoutMs: INITIAL_TAB_NAV_WAIT_TIMEOUT_MS,
-              }),
-            () =>
-              this.runForEphemeral(
-                sessionName,
-                allowedDomains,
-                ["wait", "--url", "**://**"],
-                { timeoutMs: INITIAL_TAB_NAV_WAIT_TIMEOUT_MS },
-              ),
-            () =>
-              this.runForEphemeral(
-                sessionName,
-                allowedDomains,
-                ["wait", "--load", "domcontentloaded"],
-                { timeoutMs: INITIAL_TAB_NAV_WAIT_TIMEOUT_MS },
-              ),
-          );
-        }
-
-        const postTabs = await this.tryListRawTabsEphemeral(sessionName, allowedDomains);
-        targetId = postTabs?.find((t) => t.label === label)?.targetId;
-
-        if (allowedDomains.length > 0 && startUrl !== "about:blank") {
-          const currentUrlRes = await this.runForEphemeral(sessionName, allowedDomains, [
-            "get",
-            "url",
-          ]).catch(() => null);
-          const actualUrl = currentUrlRes?.stdout.trim();
-          if (actualUrl && looksLikeBrowserUrl(actualUrl) && !isUrlAllowedByDomains(actualUrl, allowedDomains)) {
-            this.activeTabBySession.delete(sessionName);
-            await this.runForEphemeral(sessionName, allowedDomains, ["close"]).catch(() => undefined);
-            throw new BrowserGuardError(
-              "BROWSER_DOMAIN_BLOCKED",
-              `Initial navigation redirected to "${redactBrowserUrl(actualUrl)}" outside allowedDomains [${allowedDomains.join(", ")}]`,
-            );
+        let batchedDone = false;
+        if (!this.isCustomExecutor) {
+          const ephRunner = (args: string[], runOpts?: BrowserCliRunOptions) =>
+            this.runForEphemeral(sessionName, allowedDomains, args, runOpts);
+          const initRows = await this.runAcquireBatch(ephRunner, [
+            ["open", "--", "about:blank"],
+            ["tab", "list", "--json"],
+          ]);
+          if (initRows && initRows.length >= 2) {
+            if (initRows[0]?.success === false) {
+              throw new Error(initRows[0].error || "agent-browser open about:blank failed");
+            }
+            const initialTabs = this.extractBatchTabs(initRows[1]);
+            const blankTab = initialTabs?.find((t) => t.url === "about:blank") ?? initialTabs?.[0];
+            const blankTabHandle = blankTab?.targetId || blankTab?.tabId || null;
+            batchedDone = await runRealBatchedAcquire(ephRunner, blankTabHandle);
           }
         }
-      } else {
-        sessionName = this.getSessionName(profileKey);
-        this.activeTabBySession.delete(sessionName);
-        const profileDir = join(this.profilesDir, profileKey);
-        mkdirSync(profileDir, { recursive: true });
-
-        const daemonState = await this.probeDaemonState(profileKey, profileDir);
-        if (daemonState !== "running") {
-          if (daemonState === "stopped") {
-            this.evictProfileLeases(profileKey, true);
-          }
-          await this.runForProfile(profileKey, profileDir, ["open", "--", "about:blank"]);
-          const initialTabs = await this.tryListRawTabs(profileKey, profileDir);
+        if (!batchedDone) {
+          await this.runForEphemeral(sessionName, allowedDomains, ["open", "--", "about:blank"]);
+          const initialTabs = await this.tryListRawTabsEphemeral(sessionName, allowedDomains);
           const blankTab = initialTabs?.find((t) => t.url === "about:blank") ?? initialTabs?.[0];
           const blankTabHandle = blankTab?.targetId || blankTab?.tabId || null;
 
-          await this.runForProfile(profileKey, profileDir, [
+          await this.runForEphemeral(sessionName, allowedDomains, [
             "tab",
             "new",
             "--label",
@@ -1159,79 +1446,231 @@ export class BrowserBridge {
             startUrl,
           ]);
           if (blankTabHandle) {
-            await this.runForProfile(profileKey, profileDir, [
+            await this.runForEphemeral(sessionName, allowedDomains, [
               "tab",
               "close",
               blankTabHandle,
             ]).catch(() => undefined);
           }
-          await this.runForProfile(profileKey, profileDir, ["tab", label]);
+          await this.runForEphemeral(sessionName, allowedDomains, ["tab", label]);
           this.activeTabBySession.set(sessionName, label);
-        } else {
-          await this.runForProfile(profileKey, profileDir, [
-            "tab",
-            "new",
-            "--label",
-            label,
-            "--",
-            startUrl,
-          ]);
-          await this.runForProfile(profileKey, profileDir, ["tab", label]);
-          this.activeTabBySession.set(sessionName, label);
-        }
-
-        if (startUrl !== "about:blank") {
-          await this.waitForInitialTabNavigation(
-            () =>
-              this.runForProfile(profileKey, profileDir, ["get", "url"], undefined, {
-                timeoutMs: INITIAL_TAB_NAV_WAIT_TIMEOUT_MS,
-              }),
-            () =>
-              this.runForProfile(
-                profileKey,
-                profileDir,
-                ["eval", "--", "document.readyState"],
-                undefined,
-                { timeoutMs: INITIAL_TAB_NAV_WAIT_TIMEOUT_MS },
-              ),
-            () =>
-              this.runForProfile(
-                profileKey,
-                profileDir,
-                ["wait", "--url", "**://**"],
-                undefined,
-                { timeoutMs: INITIAL_TAB_NAV_WAIT_TIMEOUT_MS },
-              ),
-            () =>
-              this.runForProfile(
-                profileKey,
-                profileDir,
-                ["wait", "--load", "domcontentloaded"],
-                undefined,
-                { timeoutMs: INITIAL_TAB_NAV_WAIT_TIMEOUT_MS },
-              ),
-          );
-        }
-
-        const postTabs = await this.tryListRawTabs(profileKey, profileDir);
-        targetId = postTabs?.find((t) => t.label === label)?.targetId;
-
-        if (allowedDomains.length > 0 && startUrl !== "about:blank") {
-          const currentUrlRes = await this.runForProfile(profileKey, profileDir, [
-            "get",
-            "url",
-          ]).catch(() => null);
-          const actualUrl = currentUrlRes?.stdout.trim();
-          if (actualUrl && looksLikeBrowserUrl(actualUrl) && !isUrlAllowedByDomains(actualUrl, allowedDomains)) {
-            this.activeTabBySession.delete(sessionName);
-            await this.runForProfile(profileKey, profileDir, ["tab", "close", label]).catch(
-              () => undefined,
-            );
-            throw new BrowserGuardError(
-              "BROWSER_DOMAIN_BLOCKED",
-              `Initial navigation redirected to "${redactBrowserUrl(actualUrl)}" outside allowedDomains [${allowedDomains.join(", ")}]`,
+          let observedUrl: string | null = null;
+          if (startUrl !== "about:blank") {
+            observedUrl = await this.waitForInitialTabNavigation(
+              () =>
+                this.runForEphemeral(sessionName, allowedDomains, ["get", "url"], {
+                  timeoutMs: INITIAL_TAB_NAV_WAIT_TIMEOUT_MS,
+                }),
+              () =>
+                this.runForEphemeral(
+                  sessionName,
+                  allowedDomains,
+                  ["eval", "--", "document.readyState"],
+                  { timeoutMs: INITIAL_TAB_NAV_WAIT_TIMEOUT_MS },
+                ),
+              () =>
+                this.runForEphemeral(
+                  sessionName,
+                  allowedDomains,
+                  ["wait", "--url", "**://**"],
+                  { timeoutMs: INITIAL_TAB_NAV_WAIT_TIMEOUT_MS },
+                ),
+              () =>
+                this.runForEphemeral(
+                  sessionName,
+                  allowedDomains,
+                  ["wait", "--load", "domcontentloaded"],
+                  { timeoutMs: INITIAL_TAB_NAV_WAIT_TIMEOUT_MS },
+                ),
             );
           }
+
+          const postTabs = await this.tryListRawTabsEphemeral(sessionName, allowedDomains);
+          targetId = postTabs?.find((t) => t.label === label)?.targetId;
+          tabCount = postTabs?.length;
+
+          if (observedUrl && looksLikeBrowserUrl(observedUrl)) {
+            resolvedUrl = observedUrl;
+          } else if (allowedDomains.length > 0 && startUrl !== "about:blank") {
+            const currentUrlRes = await this.runForEphemeral(sessionName, allowedDomains, [
+              "get",
+              "url",
+            ]).catch(() => null);
+            const fetchedUrl = currentUrlRes?.stdout.trim();
+            if (fetchedUrl && looksLikeBrowserUrl(fetchedUrl)) {
+              resolvedUrl = fetchedUrl;
+            }
+          }
+
+          if (includeInitialSnapshot) {
+            const snapRes = await this.runForEphemeral(sessionName, allowedDomains, [
+              "snapshot",
+              "-i",
+            ]);
+            initialSnapshot = redactBrowserText(snapRes.stdout);
+          }
+        }
+
+        if (
+          allowedDomains.length > 0 &&
+          startUrl !== "about:blank" &&
+          looksLikeBrowserUrl(resolvedUrl) &&
+          !isUrlAllowedByDomains(resolvedUrl, allowedDomains)
+        ) {
+          this.activeTabBySession.delete(sessionName);
+          await this.runForEphemeral(sessionName, allowedDomains, ["close"]).catch(() => undefined);
+          throw new BrowserGuardError(
+            "BROWSER_DOMAIN_BLOCKED",
+            `Initial navigation redirected to "${redactBrowserUrl(resolvedUrl)}" outside allowedDomains [${allowedDomains.join(", ")}]`,
+          );
+        }
+      } else {
+        sessionName = this.getSessionName(profileKey);
+        this.activeTabBySession.delete(sessionName);
+        const profileDir = join(this.profilesDir, profileKey);
+        mkdirSync(profileDir, { recursive: true });
+
+        const daemonState = await this.probeDaemonState(profileKey, profileDir);
+        let batchedDone = false;
+        if (!this.isCustomExecutor) {
+          const profRunner = (args: string[], runOpts?: BrowserCliRunOptions) =>
+            this.runForProfile(profileKey, profileDir, args, undefined, runOpts);
+          let blankTabHandle: string | null = null;
+          let initSupported = true;
+          if (daemonState !== "running") {
+            if (daemonState === "stopped") {
+              this.evictProfileLeases(profileKey, true);
+            }
+            const initRows = await this.runAcquireBatch(profRunner, [
+              ["open", "--", "about:blank"],
+              ["tab", "list", "--json"],
+            ]);
+            if (initRows && initRows.length >= 2) {
+              if (initRows[0]?.success === false) {
+                throw new Error(initRows[0].error || "agent-browser open about:blank failed");
+              }
+              const initialTabs = this.extractBatchTabs(initRows[1]);
+              const blankTab = initialTabs?.find((t) => t.url === "about:blank") ?? initialTabs?.[0];
+              blankTabHandle = blankTab?.targetId || blankTab?.tabId || null;
+            } else {
+              initSupported = false;
+            }
+          }
+          if (initSupported) {
+            batchedDone = await runRealBatchedAcquire(profRunner, blankTabHandle);
+          }
+        }
+        if (!batchedDone) {
+          if (daemonState !== "running") {
+            if (daemonState === "stopped") {
+              this.evictProfileLeases(profileKey, true);
+            }
+            await this.runForProfile(profileKey, profileDir, ["open", "--", "about:blank"]);
+            const initialTabs = await this.tryListRawTabs(profileKey, profileDir);
+            const blankTab = initialTabs?.find((t) => t.url === "about:blank") ?? initialTabs?.[0];
+            const blankTabHandle = blankTab?.targetId || blankTab?.tabId || null;
+
+            await this.runForProfile(profileKey, profileDir, [
+              "tab",
+              "new",
+              "--label",
+              label,
+              "--",
+              startUrl,
+            ]);
+            if (blankTabHandle) {
+              await this.runForProfile(profileKey, profileDir, [
+                "tab",
+                "close",
+                blankTabHandle,
+              ]).catch(() => undefined);
+            }
+            await this.runForProfile(profileKey, profileDir, ["tab", label]);
+            this.activeTabBySession.set(sessionName, label);
+          } else {
+            await this.runForProfile(profileKey, profileDir, [
+              "tab",
+              "new",
+              "--label",
+              label,
+              "--",
+              startUrl,
+            ]);
+            await this.runForProfile(profileKey, profileDir, ["tab", label]);
+            this.activeTabBySession.set(sessionName, label);
+          }
+
+          let observedUrl: string | null = null;
+          if (startUrl !== "about:blank") {
+            observedUrl = await this.waitForInitialTabNavigation(
+              () =>
+                this.runForProfile(profileKey, profileDir, ["get", "url"], undefined, {
+                  timeoutMs: INITIAL_TAB_NAV_WAIT_TIMEOUT_MS,
+                }),
+              () =>
+                this.runForProfile(
+                  profileKey,
+                  profileDir,
+                  ["eval", "--", "document.readyState"],
+                  undefined,
+                  { timeoutMs: INITIAL_TAB_NAV_WAIT_TIMEOUT_MS },
+                ),
+              () =>
+                this.runForProfile(
+                  profileKey,
+                  profileDir,
+                  ["wait", "--url", "**://**"],
+                  undefined,
+                  { timeoutMs: INITIAL_TAB_NAV_WAIT_TIMEOUT_MS },
+                ),
+              () =>
+                this.runForProfile(
+                  profileKey,
+                  profileDir,
+                  ["wait", "--load", "domcontentloaded"],
+                  undefined,
+                  { timeoutMs: INITIAL_TAB_NAV_WAIT_TIMEOUT_MS },
+                ),
+            );
+          }
+
+          const postTabs = await this.tryListRawTabs(profileKey, profileDir);
+          targetId = postTabs?.find((t) => t.label === label)?.targetId;
+          tabCount = postTabs?.length;
+
+          if (observedUrl && looksLikeBrowserUrl(observedUrl)) {
+            resolvedUrl = observedUrl;
+          } else if (allowedDomains.length > 0 && startUrl !== "about:blank") {
+            const currentUrlRes = await this.runForProfile(profileKey, profileDir, [
+              "get",
+              "url",
+            ]).catch(() => null);
+            const fetchedUrl = currentUrlRes?.stdout.trim();
+            if (fetchedUrl && looksLikeBrowserUrl(fetchedUrl)) {
+              resolvedUrl = fetchedUrl;
+            }
+          }
+
+          if (includeInitialSnapshot) {
+            const snapRes = await this.runForProfile(profileKey, profileDir, ["snapshot", "-i"]);
+            initialSnapshot = redactBrowserText(snapRes.stdout);
+          }
+        }
+
+        if (
+          allowedDomains.length > 0 &&
+          startUrl !== "about:blank" &&
+          looksLikeBrowserUrl(resolvedUrl) &&
+          !isUrlAllowedByDomains(resolvedUrl, allowedDomains)
+        ) {
+          this.activeTabBySession.delete(sessionName);
+          await this.runForProfile(profileKey, profileDir, ["tab", "close", label]).catch(
+            () => undefined,
+          );
+          throw new BrowserGuardError(
+            "BROWSER_DOMAIN_BLOCKED",
+            `Initial navigation redirected to "${redactBrowserUrl(resolvedUrl)}" outside allowedDomains [${allowedDomains.join(", ")}]`,
+          );
         }
       }
 
@@ -1240,7 +1679,7 @@ export class BrowserBridge {
         profileId: profileKey,
         sessionId: req.sessionId,
         tabIndex,
-        url: startUrl,
+        url: resolvedUrl,
         createdAt: now,
         lastUsedAt: now,
         ...(targetId ? { targetId } : {}),
@@ -1257,18 +1696,32 @@ export class BrowserBridge {
         this.profileLeases.set(profileKey, existingSet);
       }
 
-      return this.toPublicLease(lease);
+      const stateSummary: BrowserStateSummary = {
+        currentUrl: redactBrowserUrl(resolvedUrl),
+        ...(tabCount !== undefined ? { tabCount } : {}),
+        refsInvalidated: false,
+        paused: false,
+        durationMs: Math.max(0, Date.now() - startedAt),
+      };
+
+      return {
+        lease: this.toPublicLease(lease),
+        ...(initialSnapshot !== undefined ? { initialSnapshot } : {}),
+        stateSummary,
+      };
     });
   }
 
   /**
-   * Executes one of the 23 structured `agent-browser` actions strictly on the leased tab,
-   * with AbortSignal propagation, scheme/domain containment, and secret redaction.
+   * Executes one of the 25 structured `agent-browser` actions (including sandboxed `script`
+   * and read-only `extract`) strictly on the leased tab, with AbortSignal propagation,
+   * scheme/domain containment, secret redaction, and compact `stateSummary`.
    */
   public async executeAction(
     params: Omit<BrowserActionParams, "observe" | "delta"> & { observe?: boolean; delta?: boolean },
     opts: { signal?: AbortSignal } = {},
   ): Promise<BrowserActionResult> {
+    const actionStartedAt = Date.now();
     const observe = params.observe ?? true;
     const delta = params.delta ?? false;
     const lease = this.leases.get(params.leaseId);
@@ -1323,8 +1776,9 @@ export class BrowserBridge {
         // Focus this lease's dedicated tab ONLY when switching away from another tab
         // (or when focus state is unknown). Redundant `tab <label>` calls on an already-focused
         // tab wipe agent-browser's `@eN` document ref map!
+        let refsInvalidated = false;
         try {
-          await this.ensureLeaseTabFocused(lease, runOpts);
+          refsInvalidated = await this.ensureLeaseTabFocused(lease, runOpts);
         } catch (err) {
           if (this.isDaemonOrTabGoneError(err)) {
             if (!lease.ephemeral) {
@@ -1344,6 +1798,44 @@ export class BrowserBridge {
             );
           }
           throw err;
+        }
+
+        // Sandboxed multi-step Code-Mode script action
+        if (params.action === "script") {
+          return this.executeScriptOnLease(lease, params, {
+            signal: controller.signal,
+            refsInvalidated,
+            startedAt: actionStartedAt,
+          });
+        }
+
+        // Controlled read-only structured extraction action
+        if (params.action === "extract") {
+          if (!params.extract) {
+            throw new Error("browser.action extract requires `extract` spec with `selector`");
+          }
+          const spec = BrowserExtractSpecSchema.parse(params.extract);
+          const extracted = await this.executeExtractOnLease(lease, spec, runOpts);
+          let tabCount: number | undefined;
+          if (lease.allowedDomains.length > 0) {
+            const containment = await this.enforcePostActionDomainContainment(lease, null, runOpts);
+            tabCount = containment.tabCount;
+          }
+          const stateSummary: BrowserStateSummary = {
+            ...(lease.url ? { currentUrl: redactBrowserUrl(lease.url) } : {}),
+            ...(tabCount !== undefined ? { tabCount } : {}),
+            refsInvalidated,
+            paused: this.pausedLeases.has(lease.leaseId),
+            opsExecuted: 1,
+            durationMs: Math.max(0, Date.now() - actionStartedAt),
+          };
+          return {
+            leaseId: lease.leaseId,
+            action: "extract",
+            output: JSON.stringify(extracted),
+            extracted,
+            stateSummary,
+          };
         }
 
         const isNavOrInteractiveDomainCheck =
@@ -1609,8 +2101,7 @@ export class BrowserBridge {
           }
 
           default: {
-            const _exhaustive: never = params.action;
-            throw new Error(`Unsupported browser action: ${String(_exhaustive)}`);
+            throw new Error(`Unsupported browser action: ${String(params.action)}`);
           }
         }
 
@@ -1628,9 +2119,27 @@ export class BrowserBridge {
             lease.url = pendingUrlUpdate;
           }
 
+          let containmentInfo: { newPopups: BrowserPopupDescriptor[]; tabCount?: number } | undefined;
           if (needsDomainContainment) {
-            await this.enforcePostActionDomainContainment(lease, preActionTabs, runOpts);
+            containmentInfo = await this.enforcePostActionDomainContainment(
+              lease,
+              preActionTabs,
+              runOpts,
+            );
           }
+
+          const buildStateSummary = (extra?: Partial<BrowserStateSummary>): BrowserStateSummary => ({
+            ...(lease.url ? { currentUrl: redactBrowserUrl(lease.url) } : {}),
+            ...(containmentInfo?.tabCount !== undefined ? { tabCount: containmentInfo.tabCount } : {}),
+            ...(containmentInfo && containmentInfo.newPopups.length > 0
+              ? { newPopups: containmentInfo.newPopups }
+              : {}),
+            refsInvalidated,
+            paused: this.pausedLeases.has(lease.leaseId),
+            opsExecuted: 1,
+            durationMs: Math.max(0, Date.now() - actionStartedAt),
+            ...(extra ?? {}),
+          });
 
           if (params.action === "screenshot" && screenshotTmpPath) {
             const parsedShot = tryParseJson(stdout);
@@ -1668,6 +2177,7 @@ export class BrowserBridge {
               action: params.action,
               output: summaryOutput,
               screenshot,
+              stateSummary: buildStateSummary(),
             };
           }
 
@@ -1681,6 +2191,7 @@ export class BrowserBridge {
                 cleared ? { cleared: true, requests: projected } : { requests: projected },
               ),
               networkRequests: projected,
+              stateSummary: buildStateSummary(),
             };
           }
 
@@ -1693,13 +2204,35 @@ export class BrowserBridge {
               leaseId: lease.leaseId,
               action: params.action,
               output: redactBrowserUrl(rawUrl),
+              stateSummary: buildStateSummary({
+                ...(rawUrl ? { currentUrl: redactBrowserUrl(rawUrl) } : {}),
+              }),
             };
+          }
+
+          let dialogOpen: boolean | undefined;
+          if (params.action === "dialog" && (params.dialogAction ?? "status") === "status") {
+            const parsedDialog = tryParseJson(stdout);
+            if (parsedDialog && typeof parsedDialog === "object") {
+              const obj = parsedDialog as {
+                open?: unknown;
+                hasDialog?: unknown;
+                data?: { open?: unknown; hasDialog?: unknown };
+              };
+              const flag = obj.data?.open ?? obj.data?.hasDialog ?? obj.open ?? obj.hasDialog;
+              if (typeof flag === "boolean") {
+                dialogOpen = flag;
+              }
+            }
           }
 
           return {
             leaseId: lease.leaseId,
             action: params.action,
             output: redactBrowserText(stdout),
+            stateSummary: buildStateSummary({
+              ...(dialogOpen !== undefined ? { dialogOpen } : {}),
+            }),
           };
         } catch (err) {
           if (isSessionResetError(err)) {
@@ -3010,12 +3543,558 @@ export class BrowserBridge {
     return (await this.probeDaemonState(profileKey, profileDir, runOpts)) === "running";
   }
 
+  private async executeExtractOnLease(
+    lease: InternalLease,
+    spec: BrowserExtractSpec,
+    runOpts?: BrowserCliRunOptions,
+  ): Promise<Array<Record<string, string | null>>> {
+    const expr = buildControlledExtractExpression(spec);
+    const { stdout } = await this.runForLease(lease, ["eval", "--stdin", "--json"], {
+      ...runOpts,
+      stdin: expr,
+    });
+    return sanitizeExtractedRows(stdout, spec);
+  }
+
+  private async executeScriptOnLease(
+    lease: InternalLease,
+    params: Omit<BrowserActionParams, "observe" | "delta"> & { observe?: boolean; delta?: boolean },
+    ctx: { signal: AbortSignal; refsInvalidated: boolean; startedAt: number },
+  ): Promise<BrowserActionResult> {
+    if (!params.script || params.script.trim().length === 0) {
+      throw new Error("browser.action script requires non-empty `script`");
+    }
+    const maxOps = params.maxOps ?? DEFAULT_BROWSER_SCRIPT_MAX_OPS;
+    const timeoutMs = Math.max(
+      1,
+      Math.min(MAX_BROWSER_SCRIPT_TIMEOUT_MS, Math.trunc(params.timeoutMs ?? DEFAULT_BROWSER_SCRIPT_TIMEOUT_MS)),
+    );
+    const finalObserve: BrowserFinalObserve = params.finalObserve ?? "delta_snapshot";
+
+    const buildPausedResult = (takeoverId: string | undefined, opsExecuted: number): BrowserActionResult => ({
+      leaseId: lease.leaseId,
+      action: "script",
+      output: "Browser script paused for human takeover.",
+      paused: true,
+      ...(takeoverId ? { takeoverId } : {}),
+      stateSummary: {
+        ...(lease.url ? { currentUrl: redactBrowserUrl(lease.url) } : {}),
+        refsInvalidated: ctx.refsInvalidated,
+        paused: true,
+        opsExecuted,
+        durationMs: Math.max(0, Date.now() - ctx.startedAt),
+      },
+    });
+
+    const initialPause = this.pausedLeases.get(lease.leaseId);
+    if (initialPause) {
+      return buildPausedResult(initialPause.takeoverId, 0);
+    }
+
+    const preScriptTabs =
+      lease.allowedDomains.length > 0
+        ? await this.tryListRawTabsForLease(lease, { signal: ctx.signal })
+        : null;
+    const observedPopups: BrowserPopupDescriptor[] = [];
+    const seenPopupKeys = new Set<string>();
+    let latestDialogOpen: boolean | undefined;
+    let latestTabCount: number | undefined;
+
+    const recordPopups = (popups: BrowserPopupDescriptor[]): void => {
+      for (const p of popups) {
+        const key = `${p.targetId ?? ""}|${p.label ?? ""}|${p.url}`;
+        if (!seenPopupKeys.has(key)) {
+          seenPopupKeys.add(key);
+          observedPopups.push(p);
+        }
+      }
+    };
+
+    const runRes = await runSandboxedBrowserScript(
+      {
+        isPaused: () => {
+          const entry = this.pausedLeases.get(lease.leaseId);
+          return entry
+            ? { paused: true, ...(entry.takeoverId ? { takeoverId: entry.takeoverId } : {}) }
+            : { paused: false };
+        },
+        onPauseInterrupt: (listener) => {
+          let set = this.activeLeasePauseListeners.get(lease.leaseId);
+          if (!set) {
+            set = new Set();
+            this.activeLeasePauseListeners.set(lease.leaseId, set);
+          }
+          set.add(listener);
+          return () => {
+            const current = this.activeLeasePauseListeners.get(lease.leaseId);
+            current?.delete(listener);
+            if (current && current.size === 0) {
+              this.activeLeasePauseListeners.delete(lease.leaseId);
+            }
+          };
+        },
+        executeOp: async (op, args, opCtx) =>
+          this.executeScriptOpOnLease(lease, op, args, {
+            signal: opCtx.signal,
+            remainingMs: opCtx.remainingMs,
+            onContainment: (info) => {
+              if (info.tabCount !== undefined) latestTabCount = info.tabCount;
+              recordPopups(info.newPopups);
+            },
+            onDialogOpen: (open) => {
+              latestDialogOpen = open;
+            },
+          }),
+        redactText: (text) => redactBrowserText(text),
+      },
+      {
+        script: params.script,
+        maxOps,
+        timeoutMs,
+        signal: ctx.signal,
+      },
+    );
+
+    if (runRes.status === "paused") {
+      return buildPausedResult(runRes.takeoverId, runRes.opsExecuted);
+    }
+
+    // Post-script domain containment verification
+    if (lease.allowedDomains.length > 0) {
+      const postContainment = await this.enforcePostActionDomainContainment(lease, preScriptTabs, {
+        signal: ctx.signal,
+      });
+      if (postContainment.tabCount !== undefined) latestTabCount = postContainment.tabCount;
+      recordPopups(postContainment.newPopups);
+    }
+
+    // Re-check pause before finalObserve
+    const preFinalPause = this.pausedLeases.get(lease.leaseId);
+    if (preFinalPause) {
+      return buildPausedResult(preFinalPause.takeoverId, runRes.opsExecuted);
+    }
+
+    let output = "";
+    const finalRunOpts: BrowserCliRunOptions = { signal: ctx.signal };
+    if (finalObserve === "delta_snapshot") {
+      const { stdout } = await this.runForLease(lease, ["snapshot", "-i", "--delta"], finalRunOpts);
+      output = redactBrowserText(stdout);
+    } else if (finalObserve === "snapshot") {
+      const { stdout } = await this.runForLease(lease, ["snapshot", "-i"], finalRunOpts);
+      output = redactBrowserText(stdout);
+    } else if (finalObserve === "url") {
+      const { stdout } = await this.runForLease(lease, ["get", "url"], finalRunOpts);
+      const rawUrl = stdout.trim();
+      if (rawUrl && looksLikeBrowserUrl(rawUrl)) {
+        lease.url = rawUrl;
+      }
+      output = redactBrowserUrl(rawUrl);
+    }
+
+    const postFinalPause = this.pausedLeases.get(lease.leaseId);
+    if (postFinalPause) {
+      return buildPausedResult(postFinalPause.takeoverId, runRes.opsExecuted);
+    }
+
+    const stateSummary: BrowserStateSummary = {
+      ...(lease.url ? { currentUrl: redactBrowserUrl(lease.url) } : {}),
+      ...(latestTabCount !== undefined ? { tabCount: latestTabCount } : {}),
+      ...(observedPopups.length > 0 ? { newPopups: observedPopups } : {}),
+      ...(latestDialogOpen !== undefined ? { dialogOpen: latestDialogOpen } : {}),
+      refsInvalidated: ctx.refsInvalidated,
+      paused: false,
+      opsExecuted: runRes.opsExecuted,
+      durationMs: Math.max(0, Date.now() - ctx.startedAt),
+    };
+
+    return {
+      leaseId: lease.leaseId,
+      action: "script",
+      output,
+      ...(runRes.logs.length > 0 ? { logs: runRes.logs } : {}),
+      ...(runRes.result !== undefined ? { result: runRes.result } : {}),
+      stateSummary,
+    };
+  }
+
+  private async executeScriptOpOnLease(
+    lease: InternalLease,
+    op: BrowserScriptOpName,
+    args: unknown[],
+    ctx: {
+      signal: AbortSignal;
+      remainingMs: number;
+      onContainment: (info: { newPopups: BrowserPopupDescriptor[]; tabCount?: number }) => void;
+      onDialogOpen: (open: boolean) => void;
+    },
+  ): Promise<unknown> {
+    const runOpts: BrowserCliRunOptions = {
+      signal: ctx.signal,
+      timeoutMs: Math.min(DEFAULT_CLI_TIMEOUT_MS, Math.max(1_000, ctx.remainingMs)),
+    };
+
+    const runInteractiveWithContainment = async (
+      cliArgs: string[],
+      extraOpts?: BrowserCliRunOptions,
+    ): Promise<string> => {
+      const preTabs =
+        lease.allowedDomains.length > 0 ? await this.tryListRawTabsForLease(lease, runOpts) : null;
+      const { stdout } = await this.runForLease(lease, cliArgs, { ...runOpts, ...extraOpts });
+      if (lease.allowedDomains.length > 0) {
+        const info = await this.enforcePostActionDomainContainment(lease, preTabs, runOpts);
+        ctx.onContainment(info);
+      }
+      return redactBrowserText(stdout);
+    };
+
+    switch (op) {
+      case "open": {
+        const url = typeof args[0] === "string" ? args[0] : "";
+        if (!url) throw new Error("page.open(url) requires a non-empty URL string");
+        const safeUrl = assertSafeBrowserUrl("page.open URL", url);
+        assertAllowedDomain(safeUrl, lease.allowedDomains);
+        const preTabs =
+          lease.allowedDomains.length > 0 ? await this.tryListRawTabsForLease(lease, runOpts) : null;
+        await this.runForLease(lease, ["open", "--", safeUrl], runOpts);
+        lease.url = safeUrl;
+        if (lease.allowedDomains.length > 0) {
+          const info = await this.enforcePostActionDomainContainment(lease, preTabs, runOpts);
+          ctx.onContainment(info);
+        }
+        return redactBrowserUrl(lease.url ?? safeUrl);
+      }
+      case "back":
+        return runInteractiveWithContainment(["back"]);
+      case "forward":
+        return runInteractiveWithContainment(["forward"]);
+      case "reload":
+        return runInteractiveWithContainment(["reload"]);
+      case "url": {
+        const { stdout } = await this.runForLease(lease, ["get", "url"], runOpts);
+        const rawUrl = stdout.trim();
+        if (rawUrl && looksLikeBrowserUrl(rawUrl)) {
+          if (lease.allowedDomains.length > 0 && !isUrlAllowedByDomains(rawUrl, lease.allowedDomains)) {
+            await this.runForLease(lease, ["open", "--", "about:blank"], runOpts).catch(() => undefined);
+            lease.url = "about:blank";
+            throw new BrowserGuardError(
+              "BROWSER_DOMAIN_BLOCKED",
+              `Navigation to "${redactBrowserUrl(rawUrl)}" blocked (outside allowedDomains [${lease.allowedDomains.join(", ")}])`,
+            );
+          }
+          lease.url = rawUrl;
+        }
+        return redactBrowserUrl(rawUrl);
+      }
+      case "click": {
+        const target = typeof args[0] === "string" ? args[0] : "";
+        if (!target) throw new Error("page.click(target) requires target ref/selector");
+        return runInteractiveWithContainment(["click", "--", assertNonFlagArg("click target", target)]);
+      }
+      case "dblclick": {
+        const target = typeof args[0] === "string" ? args[0] : "";
+        if (!target) throw new Error("page.dblclick(target) requires target ref/selector");
+        return runInteractiveWithContainment([
+          "dblclick",
+          "--",
+          assertNonFlagArg("dblclick target", target),
+        ]);
+      }
+      case "hover": {
+        const target = typeof args[0] === "string" ? args[0] : "";
+        if (!target) throw new Error("page.hover(target) requires target ref/selector");
+        return runInteractiveWithContainment(["hover", "--", assertNonFlagArg("hover target", target)]);
+      }
+      case "fill": {
+        const target = typeof args[0] === "string" ? args[0] : "";
+        const value = args[1] === undefined || args[1] === null ? "" : String(args[1]);
+        if (!target) throw new Error("page.fill(target, value) requires target ref/selector");
+        const safeTarget = assertNonFlagArg("fill target", target);
+        const preTabs =
+          lease.allowedDomains.length > 0 ? await this.tryListRawTabsForLease(lease, runOpts) : null;
+        try {
+          const { stdout } = await this.runForLease(lease, ["batch", "--json", "--omit-command"], {
+            ...runOpts,
+            stdin: JSON.stringify([["fill", safeTarget, "--", value]]),
+          });
+          if (this.hasBatchFailure(stdout)) {
+            throw new Error("Browser fill action failed");
+          }
+        } catch (err) {
+          if (err instanceof BrowserGuardError) throw err;
+          throw sanitizeInsertTextError(err, value);
+        }
+        if (lease.allowedDomains.length > 0) {
+          const info = await this.enforcePostActionDomainContainment(lease, preTabs, runOpts);
+          ctx.onContainment(info);
+        }
+        return true;
+      }
+      case "insertText": {
+        const value = args[0] === undefined || args[0] === null ? "" : String(args[0]);
+        const preTabs =
+          lease.allowedDomains.length > 0 ? await this.tryListRawTabsForLease(lease, runOpts) : null;
+        try {
+          const { stdout } = await this.runForLease(lease, ["batch", "--json", "--omit-command"], {
+            ...runOpts,
+            stdin: JSON.stringify([["keyboard", "inserttext", "--", value]]),
+          });
+          if (this.hasBatchFailure(stdout)) {
+            throw new Error("Browser text input failed");
+          }
+        } catch (err) {
+          if (err instanceof BrowserGuardError) throw err;
+          throw sanitizeInsertTextError(err, value);
+        }
+        if (lease.allowedDomains.length > 0) {
+          const info = await this.enforcePostActionDomainContainment(lease, preTabs, runOpts);
+          ctx.onContainment(info);
+        }
+        return true;
+      }
+      case "press": {
+        const key = typeof args[0] === "string" ? args[0] : "";
+        if (!key) throw new Error("page.press(key) requires a key name");
+        return runInteractiveWithContainment(["press", "--", assertNonFlagArg("press key", key)]);
+      }
+      case "select": {
+        const target = typeof args[0] === "string" ? args[0] : "";
+        const value = args[1] === undefined || args[1] === null ? undefined : String(args[1]);
+        const opts =
+          args[2] && typeof args[2] === "object" ? (args[2] as { by?: unknown }) : undefined;
+        if (!target || value === undefined) {
+          throw new Error("page.select(target, value, opts?) requires target and value");
+        }
+        const safeTarget = assertNonFlagArg("select target", target);
+        const by = opts?.by === "label" ? "label" : "value";
+        return runInteractiveWithContainment(["select", safeTarget, "--by", by, "--", value]);
+      }
+      case "scroll": {
+        const opts =
+          args[0] && typeof args[0] === "object"
+            ? (args[0] as {
+                direction?: unknown;
+                amount?: unknown;
+                selector?: unknown;
+                target?: unknown;
+              })
+            : undefined;
+        if (!opts) throw new Error("page.scroll(opts) requires an options object");
+        const dir =
+          opts.direction === "up" ||
+          opts.direction === "down" ||
+          opts.direction === "left" ||
+          opts.direction === "right"
+            ? opts.direction
+            : undefined;
+        if (dir) {
+          const rawAmt = typeof opts.amount === "number" && Number.isFinite(opts.amount) ? opts.amount : 500;
+          const amount = Math.max(1, Math.min(20_000, Math.trunc(rawAmt)));
+          const cliArgs = ["scroll", dir, String(amount)];
+          const sel =
+            typeof opts.selector === "string"
+              ? opts.selector
+              : typeof opts.target === "string"
+                ? opts.target
+                : undefined;
+          if (sel) {
+            cliArgs.push("--selector", assertNonFlagArg("scroll selector", sel));
+          }
+          return runInteractiveWithContainment(cliArgs);
+        }
+        const target =
+          typeof opts.target === "string"
+            ? opts.target
+            : typeof opts.selector === "string"
+              ? opts.selector
+              : "";
+        if (!target) {
+          throw new Error("page.scroll(opts) requires either direction or target/selector");
+        }
+        return runInteractiveWithContainment([
+          "scrollintoview",
+          "--",
+          assertNonFlagArg("scroll target", target),
+        ]);
+      }
+      case "waitFor": {
+        const opts =
+          args[0] && typeof args[0] === "object"
+            ? (args[0] as {
+                selector?: unknown;
+                text?: unknown;
+                url?: unknown;
+                load?: unknown;
+                state?: unknown;
+                timeoutMs?: unknown;
+                fn?: unknown;
+              })
+            : undefined;
+        if (!opts) throw new Error("page.waitFor(opts) requires an options object");
+        if (opts.fn !== undefined) {
+          throw new Error("BROWSER_SCRIPT_OP_FORBIDDEN: page.waitFor does not allow arbitrary fn evaluation");
+        }
+        const requestedTimeout =
+          typeof opts.timeoutMs === "number" && Number.isFinite(opts.timeoutMs)
+            ? Math.max(1, Math.min(30_000, Math.trunc(opts.timeoutMs)))
+            : 10_000;
+        const effectiveTimeout = Math.max(1, Math.min(requestedTimeout, ctx.remainingMs));
+        let cliArgs: string[];
+        if (typeof opts.selector === "string" && opts.selector.trim()) {
+          cliArgs = ["wait", assertNonFlagArg("wait selector", opts.selector)];
+          if (
+            opts.state === "visible" ||
+            opts.state === "hidden" ||
+            opts.state === "attached" ||
+            opts.state === "detached"
+          ) {
+            cliArgs.push("--state", opts.state);
+          }
+          cliArgs.push("--timeout", String(effectiveTimeout));
+        } else if (typeof opts.text === "string" && opts.text.trim()) {
+          cliArgs = [
+            "wait",
+            "--text",
+            assertNonFlagArg("wait text", opts.text),
+            "--timeout",
+            String(effectiveTimeout),
+          ];
+        } else if (typeof opts.url === "string" && opts.url.trim()) {
+          cliArgs = [
+            "wait",
+            "--url",
+            assertNonFlagArg("wait url pattern", opts.url),
+            "--timeout",
+            String(effectiveTimeout),
+          ];
+        } else if (
+          opts.load === "domcontentloaded" ||
+          opts.load === "load" ||
+          opts.load === "networkidle"
+        ) {
+          cliArgs = ["wait", "--load", opts.load, "--timeout", String(effectiveTimeout)];
+        } else {
+          throw new Error("page.waitFor(opts) requires one of selector, text, url, or load");
+        }
+        return runInteractiveWithContainment(cliArgs, {
+          timeoutMs: Math.max(DEFAULT_CLI_TIMEOUT_MS, effectiveTimeout + 5_000),
+        });
+      }
+      case "exists": {
+        const selector = typeof args[0] === "string" ? args[0].trim() : "";
+        if (!selector) throw new Error("page.exists(selector, timeoutMs?) requires a selector");
+        const safeSel = assertNonFlagArg("exists selector", selector);
+        const requestedTimeout =
+          typeof args[1] === "number" && Number.isFinite(args[1])
+            ? Math.max(1, Math.min(10_000, Math.trunc(args[1])))
+            : 400;
+        const effectiveTimeout = Math.max(1, Math.min(requestedTimeout, ctx.remainingMs));
+        try {
+          await this.runForLease(
+            lease,
+            ["wait", safeSel, "--state", "visible", "--timeout", String(effectiveTimeout)],
+            {
+              signal: ctx.signal,
+              timeoutMs: Math.max(5_000, effectiveTimeout + 3_000),
+            },
+          );
+          return true;
+        } catch (err) {
+          if (
+            err instanceof BrowserGuardError ||
+            (err instanceof Error && err.name === "AbortError") ||
+            this.pausedLeases.has(lease.leaseId) ||
+            this.isDaemonOrTabGoneError(err)
+          ) {
+            throw err;
+          }
+          return false;
+        }
+      }
+      case "frame": {
+        const target = typeof args[0] === "string" && args[0].trim() ? args[0].trim() : "main";
+        const cliArgs =
+          target === "main" ? ["frame", "main"] : ["frame", assertNonFlagArg("frame target", target)];
+        return runInteractiveWithContainment(cliArgs);
+      }
+      case "dialog": {
+        const dialogAction =
+          args[0] === "accept" || args[0] === "dismiss" || args[0] === "status"
+            ? args[0]
+            : "status";
+        if (dialogAction === "status") {
+          const { stdout } = await this.runForLease(lease, ["dialog", "status", "--json"], runOpts);
+          const parsed = tryParseJson(stdout);
+          if (parsed && typeof parsed === "object") {
+            const obj = parsed as {
+              open?: unknown;
+              hasDialog?: unknown;
+              data?: { open?: unknown; hasDialog?: unknown };
+            };
+            const flag = obj.data?.open ?? obj.data?.hasDialog ?? obj.open ?? obj.hasDialog;
+            if (typeof flag === "boolean") {
+              ctx.onDialogOpen(flag);
+            }
+          }
+          return redactBrowserText(stdout);
+        }
+        const cliArgs = ["dialog", dialogAction];
+        if (dialogAction === "accept" && args[1] !== undefined && args[1] !== null) {
+          cliArgs.push(assertNonFlagArg("dialog prompt value", String(args[1])));
+        }
+        return runInteractiveWithContainment(cliArgs);
+      }
+      case "snapshot": {
+        const opts =
+          args[0] && typeof args[0] === "object"
+            ? (args[0] as { delta?: unknown; selector?: unknown })
+            : undefined;
+        const cliArgs = ["snapshot", "-i"];
+        if (opts?.delta === true) cliArgs.push("--delta");
+        if (typeof opts?.selector === "string" && opts.selector.trim()) {
+          cliArgs.push("-s", assertNonFlagArg("snapshot selector", opts.selector));
+        }
+        const { stdout } = await this.runForLease(lease, cliArgs, runOpts);
+        if (lease.allowedDomains.length > 0) {
+          const info = await this.enforcePostActionDomainContainment(lease, null, runOpts);
+          ctx.onContainment(info);
+        }
+        return redactBrowserText(stdout);
+      }
+      case "text": {
+        const target = typeof args[0] === "string" ? args[0] : "";
+        if (!target) throw new Error("page.text(target) requires target selector/ref");
+        const { stdout } = await this.runForLease(
+          lease,
+          ["get", "text", assertNonFlagArg("get_text target", target)],
+          runOpts,
+        );
+        if (lease.allowedDomains.length > 0) {
+          const info = await this.enforcePostActionDomainContainment(lease, null, runOpts);
+          ctx.onContainment(info);
+        }
+        return redactBrowserText(stdout);
+      }
+      case "extract": {
+        const rawSpec = args[0];
+        const spec = BrowserExtractSpecSchema.parse(rawSpec);
+        const rows = await this.executeExtractOnLease(lease, spec, runOpts);
+        if (lease.allowedDomains.length > 0) {
+          const info = await this.enforcePostActionDomainContainment(lease, null, runOpts);
+          ctx.onContainment(info);
+        }
+        return rows;
+      }
+      case "sleep":
+        return undefined;
+    }
+  }
+
   private async waitForInitialTabNavigation(
     getUrl: () => Promise<{ stdout: string; stderr: string }>,
     getReadyState: () => Promise<{ stdout: string; stderr: string }>,
     waitUrl: () => Promise<unknown>,
     waitDomReady: () => Promise<unknown>,
-  ): Promise<void> {
+  ): Promise<string | null> {
     // `agent-browser tab new -- <url>` is fire-and-forget (CDP Target.createTarget) and can
     // return while the new tab is still on `about:blank` or mid-load (especially on busy
     // Windows CI runners or slower servers). Only invoke `wait` when the tab is still on
@@ -3026,26 +4105,32 @@ export class BrowserBridge {
     if (/^about:blank$/i.test(currentUrl)) {
       await waitUrl().catch(() => undefined);
       await waitDomReady().catch(() => undefined);
-      return;
+      const afterRes = await getUrl().catch(() => null);
+      const afterUrl = afterRes?.stdout.trim() ?? "";
+      return afterUrl && looksLikeBrowserUrl(afterUrl) ? afterUrl : null;
     }
     if (looksLikeBrowserUrl(currentUrl)) {
       const stateRes = await getReadyState().catch(() => null);
       if (/^\s*["']?loading["']?\s*$/im.test(stateRes?.stdout ?? "")) {
         await waitDomReady().catch(() => undefined);
       }
+      return currentUrl;
     }
+    return null;
   }
 
   private async ensureLeaseTabFocused(
     lease: InternalLease,
     runOpts?: BrowserCliRunOptions,
-  ): Promise<void> {
-    if (this.activeTabBySession.get(lease.sessionName) === lease.label) {
-      return;
+  ): Promise<boolean> {
+    const prevActive = this.activeTabBySession.get(lease.sessionName);
+    if (prevActive === lease.label) {
+      return false;
     }
     this.activeTabBySession.delete(lease.sessionName);
     await this.runForLease(lease, ["tab", lease.label], runOpts);
     this.activeTabBySession.set(lease.sessionName, lease.label);
+    return true;
   }
 
   private syncActiveTabFromRawTabs(profileKey: string, rawTabs: RawAgentBrowserTab[]): void {
@@ -3132,7 +4217,10 @@ export class BrowserBridge {
     lease: InternalLease,
     preActionTabs: RawAgentBrowserTab[] | null,
     runOpts?: BrowserCliRunOptions,
-  ): Promise<void> {
+  ): Promise<{ newPopups: BrowserPopupDescriptor[]; tabCount?: number }> {
+    const newPopups: BrowserPopupDescriptor[] = [];
+    let tabCount: number | undefined;
+
     // 1. Check the leased tab's current URL after navigation/interaction
     const urlRes = await this.runForLease(lease, ["get", "url"], runOpts).catch(() => null);
     const currentUrl = urlRes?.stdout.trim();
@@ -3162,6 +4250,7 @@ export class BrowserBridge {
       );
 
       const postActionTabs = (await this.tryListRawTabsForLease(lease, runOpts)) ?? [];
+      tabCount = postActionTabs.length;
       for (const tab of postActionTabs) {
         const isKnown =
           (tab.targetId && knownTabKeys.has(tab.targetId)) ||
@@ -3190,8 +4279,19 @@ export class BrowserBridge {
             `Popup tab "${redactBrowserUrl(tabUrl || "about:blank")}" blocked (outside allowedDomains [${lease.allowedDomains.join(", ")}])`,
           );
         }
+
+        newPopups.push({
+          ...(tab.targetId ? { targetId: tab.targetId } : {}),
+          ...(tab.label ? { label: tab.label } : {}),
+          url: redactBrowserUrl(tabUrl),
+        });
       }
     }
+
+    return {
+      newPopups,
+      ...(tabCount !== undefined ? { tabCount } : {}),
+    };
   }
 
   private projectNetworkRequests(

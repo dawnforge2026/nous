@@ -30,8 +30,68 @@ export const BrowserLeaseRequestSchema = z.object({
   initialUrl: z.string().url().optional(),
   allowedDomains: z.array(z.string()).default([]),
   ephemeral: z.boolean().optional(),
+  includeInitialSnapshot: z.boolean().optional(),
 });
 export type BrowserLeaseRequest = z.infer<typeof BrowserLeaseRequestSchema>;
+
+export const BrowserExtractFieldSchema = z.enum([
+  "text",
+  "href",
+  "value",
+  "ariaLabel",
+  "title",
+  "role",
+]);
+export type BrowserExtractField = z.infer<typeof BrowserExtractFieldSchema>;
+
+export const BrowserExtractSpecSchema = z.object({
+  selector: z
+    .string()
+    .trim()
+    .min(1)
+    .max(512)
+    .refine((value) => !value.startsWith("-"), {
+      message: 'selector must not start with "-"',
+    }),
+  fields: z.array(BrowserExtractFieldSchema).min(1).max(6).default(["text"]),
+  limit: z.number().int().min(1).max(100).default(30),
+  maxFieldChars: z.number().int().min(16).max(2000).default(300),
+});
+export type BrowserExtractSpec = z.infer<typeof BrowserExtractSpecSchema>;
+
+export const BrowserFinalObserveSchema = z.enum([
+  "delta_snapshot",
+  "snapshot",
+  "url",
+  "none",
+]);
+export type BrowserFinalObserve = z.infer<typeof BrowserFinalObserveSchema>;
+
+export const BrowserPopupDescriptorSchema = z.object({
+  targetId: z.string().min(1).optional(),
+  label: z.string().min(1).optional(),
+  url: z.string(),
+});
+export type BrowserPopupDescriptor = z.infer<typeof BrowserPopupDescriptorSchema>;
+
+export const BrowserStateSummarySchema = z.object({
+  currentUrl: z.string().optional(),
+  tabCount: z.number().int().nonnegative().optional(),
+  newPopups: z.array(BrowserPopupDescriptorSchema).optional(),
+  dialogOpen: z.boolean().optional(),
+  refsInvalidated: z.boolean().optional(),
+  paused: z.boolean().optional(),
+  opsExecuted: z.number().int().nonnegative().optional(),
+  durationMs: z.number().int().nonnegative().optional(),
+});
+export type BrowserStateSummary = z.infer<typeof BrowserStateSummarySchema>;
+
+export const BrowserAcquireResultSchema = z.object({
+  lease: BrowserTabLeaseSchema,
+  initialSnapshot: z.string().optional(),
+  stateSummary: BrowserStateSummarySchema.optional(),
+});
+export type BrowserAcquireResult = z.infer<typeof BrowserAcquireResultSchema>;
 
 export const BrowserActionNameSchema = z.enum([
   "open",
@@ -57,32 +117,48 @@ export const BrowserActionNameSchema = z.enum([
   "wait",
   "frame",
   "dialog",
+  "script",
+  "extract",
 ]);
 export type BrowserActionName = z.infer<typeof BrowserActionNameSchema>;
 
-export const BrowserActionParamsSchema = z.object({
-  leaseId: z.string().min(1),
-  action: BrowserActionNameSchema,
-  target: z.string().optional(),
-  value: z.string().optional(),
-  observe: z.boolean().default(true),
-  delta: z.boolean().default(false),
-  selector: z.string().optional(),
-  direction: z.enum(["up", "down", "left", "right"]).optional(),
-  amount: z.number().int().min(1).max(20_000).optional(),
-  by: z.enum(["value", "label"]).optional(),
-  files: z.array(z.string().min(1)).min(1).max(10).optional(),
-  waitMode: z.enum(["selector", "text", "url", "load"]).optional(),
-  waitState: z.enum(["visible", "hidden", "attached", "detached"]).optional(),
-  loadState: z.enum(["domcontentloaded", "load", "networkidle"]).optional(),
-  timeoutMs: z.number().int().min(1).max(30_000).optional(),
-  dialogAction: z.enum(["status", "accept", "dismiss"]).optional(),
-  filter: z.string().optional(),
-  limit: z.number().int().min(1).max(50).optional(),
-  clear: z.boolean().optional(),
-  fullPage: z.boolean().optional(),
-  annotate: z.boolean().optional(),
-});
+export const BrowserActionParamsSchema = z
+  .object({
+    leaseId: z.string().min(1),
+    action: BrowserActionNameSchema,
+    target: z.string().optional(),
+    value: z.string().optional(),
+    observe: z.boolean().default(true),
+    delta: z.boolean().default(false),
+    selector: z.string().optional(),
+    direction: z.enum(["up", "down", "left", "right"]).optional(),
+    amount: z.number().int().min(1).max(20_000).optional(),
+    by: z.enum(["value", "label"]).optional(),
+    files: z.array(z.string().min(1)).min(1).max(10).optional(),
+    waitMode: z.enum(["selector", "text", "url", "load"]).optional(),
+    waitState: z.enum(["visible", "hidden", "attached", "detached"]).optional(),
+    loadState: z.enum(["domcontentloaded", "load", "networkidle"]).optional(),
+    timeoutMs: z.number().int().min(1).max(60_000).optional(),
+    dialogAction: z.enum(["status", "accept", "dismiss"]).optional(),
+    filter: z.string().optional(),
+    limit: z.number().int().min(1).max(50).optional(),
+    clear: z.boolean().optional(),
+    fullPage: z.boolean().optional(),
+    annotate: z.boolean().optional(),
+    script: z.string().min(1).max(16_384).optional(),
+    maxOps: z.number().int().min(1).max(80).optional(),
+    finalObserve: BrowserFinalObserveSchema.optional(),
+    extract: BrowserExtractSpecSchema.optional(),
+  })
+  .superRefine((val, ctx) => {
+    if (val.timeoutMs !== undefined && val.action !== "script" && val.timeoutMs > 30_000) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["timeoutMs"],
+        message: "timeoutMs must be <= 30000 for non-script actions",
+      });
+    }
+  });
 export type BrowserActionParams = z.infer<typeof BrowserActionParamsSchema>;
 
 export const BrowserSsoStatusSchema = z.enum(["healthy", "expired", "error"]);

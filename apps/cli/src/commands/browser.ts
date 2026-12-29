@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import type { BrowserLeaseRequest } from "@nous/protocol";
 import {
   assertHttpOrHttpsUrl,
@@ -7,6 +8,14 @@ import {
   resolveOnlineNodeId,
   type CliContext,
 } from "../cli-helpers.js";
+
+async function readUtf8Stdin(): Promise<string> {
+  const chunks: Buffer[] = [];
+  for await (const chunk of process.stdin) {
+    chunks.push(typeof chunk === "string" ? Buffer.from(chunk, "utf-8") : chunk);
+  }
+  return Buffer.concat(chunks).toString("utf-8");
+}
 
 const BROWSER_TAKEOVER_STATUS_FILTERS = [
   "open",
@@ -21,7 +30,7 @@ const BROWSER_TAKEOVER_STATUS_FILTERS = [
 
 const BROWSER_NAVIGATE_ACTIONS_DESC = "open|back|forward|reload";
 const BROWSER_ACTION_NAMES_DESC =
-  "open|back|forward|reload|get_url|snapshot|get_text|screenshot|errors|console|network|click|dblclick|hover|fill|insert_text|press|select|scroll|upload|wait|frame|dialog";
+  "open|back|forward|reload|get_url|snapshot|get_text|screenshot|errors|console|network|click|dblclick|hover|fill|insert_text|press|select|scroll|upload|wait|frame|dialog|script|extract";
 
 export function registerBrowserCommands(ctx: CliContext): void {
   const { program, hubApi } = ctx;
@@ -30,7 +39,7 @@ export function registerBrowserCommands(ctx: CliContext): void {
 
   const browserCmd = program
     .command("browser")
-    .description("Drive remote agent-browser profiles, tabs, takeovers, tab leases, 23 structured actions, and SSO probes");
+    .description("Drive remote agent-browser profiles, tabs, takeovers, tab leases, 25 structured actions, and SSO probes");
   const browserTakeoverStatusFilters = BROWSER_TAKEOVER_STATUS_FILTERS;
   const browserTakeoversCmd = browserCmd
     .command("takeovers")
@@ -289,6 +298,11 @@ export function registerBrowserCommands(ctx: CliContext): void {
       "Launch a stateless ephemeral browser session (enables strict native --allowed-domains containment without --profile)",
       false,
     )
+    .option(
+      "--include-initial-snapshot",
+      "Return initial interactive accessibility snapshot (`snapshot -i`) alongside the lease in 1 RPC",
+      false,
+    )
     .action(async (opts) => {
       const g = program.opts<{ hub: string; json: boolean }>();
       const allowedDomains = Array.isArray(opts.allowedDomains)
@@ -303,6 +317,7 @@ export function registerBrowserCommands(ctx: CliContext): void {
         ...(opts.url ? { initialUrl: opts.url } : {}),
         allowedDomains,
         ...(opts.ephemeral ? { ephemeral: true } : {}),
+        ...(opts.includeInitialSnapshot ? { includeInitialSnapshot: true } : {}),
       };
       printOut(
         await hubApi(`/api/v1/nodes/${encodeURIComponent(opts.node)}/browser/lease`, {
@@ -314,7 +329,7 @@ export function registerBrowserCommands(ctx: CliContext): void {
     });
   browserCmd
     .command("action")
-    .description("Execute one of the 23 structured browser actions on an active tab lease")
+    .description("Execute one of the 25 structured browser actions (including sandboxed script and read-only extract) on an active tab lease")
     .requiredOption("--node <nodeId>")
     .requiredOption("--lease <leaseId>")
     .requiredOption("--action <action>", BROWSER_ACTION_NAMES_DESC)
@@ -328,7 +343,7 @@ export function registerBrowserCommands(ctx: CliContext): void {
     .option("--wait-mode <mode>", "Wait mode: selector|text|url|load")
     .option("--wait-state <state>", "Wait selector state: visible|hidden|attached|detached")
     .option("--load-state <state>", "Wait load state: domcontentloaded|load|networkidle")
-    .option("--timeout-ms <ms>", "Wait timeout in milliseconds (1..30000)")
+    .option("--timeout-ms <ms>", "Timeout in milliseconds (1..30000 for wait; 1..60000 for script)")
     .option("--dialog-action <action>", "Dialog action: status|accept|dismiss")
     .option("--filter <pattern>", "URL substring filter for network requests")
     .option("--limit <n>", "Maximum entries to return for network requests (1..50)")
@@ -337,8 +352,71 @@ export function registerBrowserCommands(ctx: CliContext): void {
     .option("--annotate", "Annotate interactive elements on screenshot", false)
     .option("--delta", "Return delta snapshot diff", false)
     .option("--no-observe", "Disable --observe error collection")
+    .option("--script <codeOrAtFile>", "Sandboxed JS script code (or @path/to/script.js) for --action script")
+    .option("--script-stdin", "Read sandboxed JS script from stdin for --action script", false)
+    .option("--max-ops <n>", "Maximum page.* operations for --action script (1..80)")
+    .option("--final-observe <mode>", "Observation appended after --action script: delta_snapshot|snapshot|url|none")
+    .option("--extract-selector <css>", "CSS selector for --action extract")
+    .option("--extract-fields <csv>", "Comma-separated fields for --action extract: text,href,value,ariaLabel,title,role")
+    .option("--extract-limit <n>", "Maximum rows to extract for --action extract (1..100)")
+    .option("--extract-max-field-chars <n>", "Maximum chars per extracted field (16..2000)")
     .action(async (opts) => {
       const g = program.opts<{ hub: string; json: boolean }>();
+      let scriptSource: string | undefined;
+      if (opts.scriptStdin && opts.script !== undefined) {
+        throw new Error("Cannot combine --script and --script-stdin; pass only one.");
+      }
+      if (opts.scriptStdin) {
+        scriptSource = await readUtf8Stdin();
+      } else if (opts.script !== undefined) {
+        const rawScript = String(opts.script);
+        if (rawScript.startsWith("@") && rawScript.length > 1) {
+          scriptSource = readFileSync(rawScript.slice(1), "utf-8");
+        } else {
+          scriptSource = rawScript;
+        }
+      }
+
+      let extractSpec: Record<string, unknown> | undefined;
+      const extractSelector =
+        opts.extractSelector !== undefined
+          ? String(opts.extractSelector)
+          : opts.action === "extract" && opts.selector !== undefined
+            ? String(opts.selector)
+            : undefined;
+      if (
+        extractSelector !== undefined ||
+        opts.extractFields !== undefined ||
+        opts.extractLimit !== undefined ||
+        opts.extractMaxFieldChars !== undefined
+      ) {
+        const fields =
+          opts.extractFields !== undefined
+            ? String(opts.extractFields)
+                .split(",")
+                .map((f) => f.trim())
+                .filter(Boolean)
+            : undefined;
+        extractSpec = {
+          ...(extractSelector !== undefined ? { selector: extractSelector } : {}),
+          ...(fields !== undefined ? { fields } : {}),
+          ...(opts.extractLimit !== undefined
+            ? { limit: parseBoundedIntOption(opts.extractLimit, "--extract-limit", 1, 100) }
+            : {}),
+          ...(opts.extractMaxFieldChars !== undefined
+            ? {
+                maxFieldChars: parseBoundedIntOption(
+                  opts.extractMaxFieldChars,
+                  "--extract-max-field-chars",
+                  16,
+                  2000,
+                ),
+              }
+            : {}),
+        };
+      }
+
+      const maxTimeout = opts.action === "script" ? 60_000 : 30_000;
       const rawPayload: Record<string, unknown> = {
         leaseId: opts.lease,
         action: opts.action,
@@ -357,7 +435,7 @@ export function registerBrowserCommands(ctx: CliContext): void {
         ...(opts.waitState !== undefined ? { waitState: opts.waitState } : {}),
         ...(opts.loadState !== undefined ? { loadState: opts.loadState } : {}),
         ...(opts.timeoutMs !== undefined
-          ? { timeoutMs: parseBoundedIntOption(opts.timeoutMs, "--timeout-ms", 1, 30_000) }
+          ? { timeoutMs: parseBoundedIntOption(opts.timeoutMs, "--timeout-ms", 1, maxTimeout) }
           : {}),
         ...(opts.dialogAction !== undefined ? { dialogAction: opts.dialogAction } : {}),
         ...(opts.filter !== undefined ? { filter: opts.filter } : {}),
@@ -367,6 +445,12 @@ export function registerBrowserCommands(ctx: CliContext): void {
         ...(opts.clear ? { clear: true } : {}),
         ...(opts.fullPage ? { fullPage: true } : {}),
         ...(opts.annotate ? { annotate: true } : {}),
+        ...(scriptSource !== undefined ? { script: scriptSource } : {}),
+        ...(opts.maxOps !== undefined
+          ? { maxOps: parseBoundedIntOption(opts.maxOps, "--max-ops", 1, 80) }
+          : {}),
+        ...(opts.finalObserve !== undefined ? { finalObserve: opts.finalObserve } : {}),
+        ...(extractSpec !== undefined ? { extract: extractSpec } : {}),
       };
       const { BrowserActionParamsSchema } = await import("@nous/protocol");
       const parsed = BrowserActionParamsSchema.safeParse(rawPayload);
@@ -377,10 +461,21 @@ export function registerBrowserCommands(ctx: CliContext): void {
           `Invalid browser action options: ${path}${issue?.message ?? parsed.error.message}`,
         );
       }
+      if (parsed.data.action === "script" && (!parsed.data.script || !parsed.data.script.trim())) {
+        throw new Error(
+          "Invalid browser action options: --action script requires --script <code|@file> or --script-stdin",
+        );
+      }
+      if (parsed.data.action === "extract" && !parsed.data.extract?.selector) {
+        throw new Error(
+          "Invalid browser action options: --action extract requires --extract-selector <css>",
+        );
+      }
       printOut(
         await hubApi(`/api/v1/nodes/${encodeURIComponent(opts.node)}/browser/action`, {
           method: "POST",
           body: JSON.stringify(parsed.data),
+          ...(parsed.data.action === "script" ? { signal: AbortSignal.timeout(90_000) } : {}),
         }),
         g.json,
       );

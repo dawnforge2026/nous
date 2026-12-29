@@ -678,12 +678,40 @@ export function registerBrowserCuaRoutes(app: Hono, ctx: HubContext): void {
         );
       }
       const body = parsed.data;
+      if (body.action === "script" && (!body.script || body.script.trim().length === 0)) {
+        return c.json(
+          {
+            error: "INVALID_REQUEST",
+            message: "browser.action with action 'script' requires non-empty `script`",
+          },
+          400,
+        );
+      }
+      if (body.action === "extract" && !body.extract?.selector) {
+        return c.json(
+          {
+            error: "INVALID_REQUEST",
+            message: "browser.action with action 'extract' requires `extract.selector`",
+          },
+          400,
+        );
+      }
+      const rpcTimeoutMs =
+        body.action === "script"
+          ? Math.max(45_000, (body.timeoutMs ?? 25_000) + 15_000)
+          : 45_000;
       const rawRes = await ctx.nodeBridge.callNodeRpc<Record<string, unknown>>(
         nodeId,
         "browser.action",
         body,
-        { timeoutMs: 45_000 },
+        { timeoutMs: rpcTimeoutMs },
       );
+      const summaryUrl =
+        rawRes?.stateSummary &&
+        typeof rawRes.stateSummary === "object" &&
+        typeof (rawRes.stateSummary as { currentUrl?: unknown }).currentUrl === "string"
+          ? (rawRes.stateSummary as { currentUrl: string }).currentUrl
+          : undefined;
       const navigatedUrl =
         body.action === "open"
           ? typeof body.target === "string"
@@ -691,7 +719,7 @@ export function registerBrowserCuaRoutes(app: Hono, ctx: HubContext): void {
             : typeof body.value === "string"
               ? body.value
               : undefined
-          : undefined;
+          : summaryUrl;
       const tracked = ctx.browserLeases.touch(
         body.leaseId,
         navigatedUrl !== undefined ? { url: navigatedUrl } : undefined,
