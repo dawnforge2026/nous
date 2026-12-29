@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { HubServer } from "@nous/hub";
+import { resolveAuthorizedSymlinkRoots } from "./allowed-roots.js";
 import {
   FilePreviewError,
   openFileExternally,
@@ -440,5 +441,193 @@ describe("@nous/node-agent Wave B1: file-preview & open_external security and ki
     );
     expect(envRes.status).toBe(403);
     expect(((await envRes.json()) as { error: string }).error).toBe("SENSITIVE_FILE_BLOCKED");
+  });
+
+  it("allows non-secret documents inside .nous* profiles and normal repo history/.env.development while strictly blocking .nous* secrets/creds/DBs", () => {
+    const fakeHome = makeDir("nous-granular");
+    const profileDir = join(fakeHome, ".nous-profiles", "work");
+    const repoDir = join(fakeHome, "repo");
+
+    const allowedFiles = [
+      join(profileDir, "knowledge", "global", "INVARIANTS.md"),
+      join(profileDir, "memory", "2026-12-30.md"),
+      join(profileDir, "skills", "demo", "SKILL.md"),
+      join(profileDir, "bots", "main", "SOUL.md"),
+      join(profileDir, "artifacts", "report.md"),
+      join(profileDir, "logs", "run.log"),
+      join(profileDir, ".env.example"),
+      join(repoDir, "history"),
+      join(repoDir, "local state"),
+      join(repoDir, "web data"),
+      join(repoDir, ".env.development"),
+      join(repoDir, ".env.test"),
+      join(repoDir, ".env.schema"),
+    ];
+
+    for (const f of allowedFiles) {
+      mkdirSync(join(f, ".."), { recursive: true });
+      writeFileSync(f, `content for ${f}\n`, "utf-8");
+    }
+
+    const blockedFiles = [
+      join(profileDir, "secrets", "credentials.env"),
+      join(profileDir, "keys", "signing.key"),
+      join(profileDir, "profile.json"),
+      join(profileDir, "providers", "codex", "auth.json"),
+      join(profileDir, "providers", "gemini", "oauth_creds.json"),
+      join(profileDir, "providers", "claude", ".credentials.json"),
+      join(profileDir, "token.json"),
+      join(profileDir, "tokens.json"),
+      join(profileDir, "browser-profiles", "default", "Cookies"),
+      join(profileDir, "data", "hub.sqlite"),
+      join(profileDir, "data", "hub.sqlite-wal"),
+      join(profileDir, "data", "state.db"),
+      join(fakeHome, ".nous-profiles", "client.env"),
+      join(fakeHome, ".nous-profiles", "oss-client.env"),
+      join(profileDir, "hub.env"),
+      join(fakeHome, ".ssh", "id_rsa"),
+      join(fakeHome, ".claude", ".credentials.json"),
+      join(fakeHome, ".codex", "auth.json"),
+      join(fakeHome, ".npmrc"),
+      join(fakeHome, ".netrc"),
+      join(fakeHome, ".pypirc"),
+      join(repoDir, ".env"),
+      join(repoDir, ".env.local"),
+      join(repoDir, ".env.development.local"),
+      join(repoDir, ".env.production"),
+      join(repoDir, ".env.secret"),
+    ];
+
+    for (const f of blockedFiles) {
+      mkdirSync(join(f, ".."), { recursive: true });
+      writeFileSync(f, "SENSITIVE_DATA\n", "utf-8");
+    }
+
+    const runtimeOpts = {
+      allowedRoots: [fakeHome],
+      homeDir: fakeHome,
+      browserProfilesDir: join(profileDir, "browser-profiles"),
+    };
+
+    for (const f of allowedFiles) {
+      const preview = readFilePreview({ path: f }, runtimeOpts);
+      expect(preview.content, `expected readable preview for ${f}`).toContain("content for");
+    }
+
+    for (const f of blockedFiles) {
+      expect(() => readFilePreview({ path: f }, runtimeOpts), `expected SENSITIVE_FILE_BLOCKED for ${f}`).toThrow(
+        /SENSITIVE_FILE_BLOCKED/,
+      );
+    }
+  });
+
+  it("computes authorized symlink roots cleanly and wires repo.list_files / repo.read_file symlinks within allowedRoots", async () => {
+    // Unit-check resolveAuthorizedSymlinkRoots across POSIX & Windows paths
+    expect(resolveAuthorizedSymlinkRoots(["/workspace"], undefined, { platform: "linux", exists: () => false })).toEqual([
+      "/workspace",
+    ]);
+    expect(resolveAuthorizedSymlinkRoots([], undefined, { platform: "linux", exists: () => false })).toBeUndefined();
+    expect(
+      resolveAuthorizedSymlinkRoots(["/workspace"], [], { platform: "linux", exists: () => false }),
+    ).toBeUndefined();
+    expect(
+      resolveAuthorizedSymlinkRoots(["/workspace"], ["/workspace/project-a"], {
+        platform: "linux",
+        exists: () => false,
+      }),
+    ).toEqual(["/workspace/project-a"]);
+    expect(
+      resolveAuthorizedSymlinkRoots(["/workspace/project-a"], ["/workspace"], {
+        platform: "linux",
+        exists: () => false,
+      }),
+    ).toEqual(["/workspace/project-a"]);
+    expect(
+      resolveAuthorizedSymlinkRoots(["D:\\Work"], ["d:\\work\\repo-a"], {
+        platform: "win32",
+        exists: () => false,
+      }),
+    ).toEqual(["d:\\work\\repo-a"]);
+
+    // Live HubServer <-> NodeAgent test for repo.list_files & repo.read_file symlink support
+    const base = makeDir("repo-symlink-e2e");
+    const allowed = join(base, "allowed");
+    const repoDir = join(allowed, "repo");
+    const sharedDir = join(allowed, "shared");
+    const outsideDir = join(base, "outside");
+    const keyDir = join(base, "keys");
+    mkdirSync(repoDir, { recursive: true });
+    mkdirSync(sharedDir, { recursive: true });
+    mkdirSync(outsideDir, { recursive: true });
+
+    writeFileSync(join(repoDir, "README.md"), "# Repo\n", "utf-8");
+    writeFileSync(join(sharedDir, "spec.md"), "# Shared Spec\n", "utf-8");
+    writeFileSync(join(outsideDir, "secret.txt"), "OUTSIDE\n", "utf-8");
+
+    const dirLinkType = process.platform === "win32" ? "junction" : "dir";
+    symlinkSync(sharedDir, join(repoDir, "shared-link"), dirLinkType);
+    symlinkSync(outsideDir, join(repoDir, "escape-link"), dirLinkType);
+
+    const apiToken = "live-repo-symlink-token";
+    const hub = new HubServer({
+      host: "127.0.0.1",
+      port: 0,
+      dbPath: join(base, "hub.sqlite"),
+      artifactDir: join(base, "artifacts"),
+      knowledgeDir: join(base, "knowledge"),
+      apiToken,
+      allowAutoEnroll: true,
+      requireNodeEnrollToken: false,
+      outboxPollMs: 50,
+      cronTickMs: 60_000,
+      nodePingIntervalMs: 0,
+      uiPingIntervalMs: 0,
+      artifactPruneIntervalMs: 0,
+      browserLeaseSweepIntervalMs: 0,
+      lifecycleResumeDelayMs: 0,
+    });
+    const hubInfo = await hub.start();
+    asyncCleanups.push(() => hub.stop());
+
+    const node = new NodeAgent({
+      nodeId: "node-repo-symlink",
+      hubWsUrl: hubInfo.wsNodeUrl,
+      keyDir,
+      allowedRoots: [allowed],
+      herdrStatusWatcherOptions: { enabled: false },
+      pingIntervalMs: 0,
+      heartbeatIntervalMs: 60_000,
+    });
+    await node.start(10_000);
+    asyncCleanups.push(() => node.stop());
+
+    const authHeaders = { authorization: `Bearer ${apiToken}` };
+
+    const listRes = await fetch(
+      `${hubInfo.baseUrl}/api/v1/nodes/node-repo-symlink/files/tree?cwd=${encodeURIComponent(repoDir)}`,
+      { headers: authHeaders },
+    );
+    expect(listRes.status).toBe(200);
+    const listing = (await listRes.json()) as { entries: Array<{ name: string; kind: string }> };
+    const names = listing.entries.map((e) => e.name);
+    expect(names).toContain("README.md");
+    expect(names).toContain("shared-link");
+    expect(names).not.toContain("escape-link");
+
+    const readSharedRes = await fetch(
+      `${hubInfo.baseUrl}/api/v1/nodes/node-repo-symlink/files/content?cwd=${encodeURIComponent(repoDir)}&path=${encodeURIComponent("shared-link/spec.md")}`,
+      { headers: authHeaders },
+    );
+    expect(readSharedRes.status).toBe(200);
+    expect(await readSharedRes.json()).toMatchObject({
+      path: "shared-link/spec.md",
+      content: "# Shared Spec\n",
+    });
+
+    const readEscapeRes = await fetch(
+      `${hubInfo.baseUrl}/api/v1/nodes/node-repo-symlink/files/content?cwd=${encodeURIComponent(repoDir)}&path=${encodeURIComponent("escape-link/secret.txt")}`,
+      { headers: authHeaders },
+    );
+    expect(readEscapeRes.status).toBe(400);
   });
 });

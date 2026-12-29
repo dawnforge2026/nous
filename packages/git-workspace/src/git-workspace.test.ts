@@ -21,6 +21,7 @@ import {
   discoverGitRepos,
   getWorktreeLiveDiff,
   getWorktreeStatus,
+  findBlockedSensitivePath,
   isSensitiveRepoFile,
   listCheckpoints,
   listRepoDirectory,
@@ -1233,16 +1234,9 @@ describe("@nous/git-workspace", () => {
     }
   });
 
-  it("v0.7.3: isSensitiveRepoFile blocks browser profile DBs, SQLite/KeePass/Docker/PyPI/credentials secrets case-insensitively across POSIX and Windows paths", () => {
-    const blockedPaths = [
-      // Chrome / Chromium profile credential & history databases (macOS, Linux, Windows, mixed case)
-      "Cookies",
-      "Cookies-journal",
-      "Login Data",
-      "Login Data-journal",
-      "Local State",
-      "Web Data",
-      "History",
+  it("v0.7.3: isSensitiveRepoFile separates read vs upload sensitivity rules across POSIX and Windows paths", () => {
+    const blockedInReadMode = [
+      // Chrome / Chromium / Edge / Brave / Firefox / Nous browser profile DBs inside browser directories
       "/Users/alice/Library/Application Support/Google/Chrome/Default/Cookies",
       "C:\\Users\\Alice\\AppData\\Local\\Google\\Chrome\\User Data\\Default\\Network\\Cookies",
       "C:\\Users\\Alice\\AppData\\Local\\Google\\Chrome\\User Data\\Default\\COOKIES-JOURNAL",
@@ -1251,10 +1245,14 @@ describe("@nous/git-workspace", () => {
       "C:\\Users\\Alice\\AppData\\Local\\Google\\Chrome\\User Data\\Local State",
       "/home/alice/.config/chromium/Default/Web Data",
       "/home/alice/.config/chromium/Default/History",
+      "/home/alice/.nous-profiles/work/browser-profiles/default/Cookies",
+      "C:\\Users\\Alice\\AppData\\Local\\Microsoft\\Edge\\User Data\\Default\\History",
+      "/home/alice/.config/BraveSoftware/Brave-Browser/Default/Login Data",
       // SQLite & KeePass databases
       "data/app.sqlite",
       "C:\\workspace\\Store.SQLITE3",
       "var/state/nous.db",
+      "var/state/nous.db-wal",
       "/Users/alice/Vault/passwords.kdbx",
       "C:\\Users\\Alice\\Secrets\\Personal.KDBX",
       // Docker, PyPI, netrc, credentials, SSH keys, keystores
@@ -1280,19 +1278,36 @@ describe("@nous/git-workspace", () => {
       "certs/private.KEY",
       "certs/bundle.p12",
       "certs/windows.PFX",
+      // Secret .env files
       ".env",
+      ".env.local",
+      ".env.development.local",
+      ".env.test.local",
+      ".env.production",
+      ".env.prod",
+      ".env.staging",
+      ".env.secret",
       "C:\\repo\\.ENV.PRODUCTION",
     ];
 
-    for (const p of blockedPaths) {
-      expect(isSensitiveRepoFile(p), `expected sensitive match for ${p}`).toBe(true);
+    for (const p of blockedInReadMode) {
+      expect(isSensitiveRepoFile(p), `expected sensitive read match for ${p}`).toBe(true);
+      expect(isSensitiveRepoFile(p, { mode: "upload" }), `expected sensitive upload match for ${p}`).toBe(true);
     }
 
-    const allowedPaths = [
+    // Normal repo files and non-secret dev/test .env files allowed in read mode
+    const allowedInReadMode = [
       "",
       "README.md",
       "HISTORY.md",
       "docs/cookies.md",
+      "history",
+      "docs/history",
+      "local state",
+      "src/local state",
+      "web data",
+      "fixtures/web data",
+      "fixtures/cookies",
       "config.json",
       "src/config.json",
       "docker/config.json",
@@ -1303,25 +1318,70 @@ describe("@nous/git-workspace", () => {
       ".env.example",
       ".env.sample",
       ".env.template",
+      ".env.development",
+      ".env.dev",
+      ".env.test",
+      ".env.testing",
+      ".env.schema",
+      ".env.defaults",
       "deploy/.env.example",
       "C:\\repo\\.ENV.TEMPLATE",
+      "C:\\repo\\.ENV.DEVELOPMENT",
     ];
 
-    for (const p of allowedPaths) {
-      expect(isSensitiveRepoFile(p), `expected safe non-sensitive path for ${p}`).toBe(false);
+    for (const p of allowedInReadMode) {
+      expect(isSensitiveRepoFile(p), `expected safe read path for ${p}`).toBe(false);
     }
 
-    // Verify readRepoFile also enforces the expanded blocklist
+    // Upload mode remains maximally conservative: blocks bare browser DB basenames and non-template .env.*
+    const blockedInUploadOnly = [
+      "Cookies",
+      "Cookies-journal",
+      "Login Data",
+      "Login Data-journal",
+      "Local State",
+      "Web Data",
+      "Web Data-journal",
+      "History",
+      "History-journal",
+      "docs/history",
+      "src/local state",
+      ".env.development",
+      ".env.dev",
+      ".env.test",
+      ".env.testing",
+      ".env.schema",
+      ".env.defaults",
+    ];
+    for (const p of blockedInUploadOnly) {
+      expect(isSensitiveRepoFile(p, { mode: "upload" }), `expected upload block for ${p}`).toBe(true);
+    }
+    for (const tpl of [".env.example", ".env.sample", ".env.template"]) {
+      expect(isSensitiveRepoFile(tpl, { mode: "upload" }), `expected upload allow for ${tpl}`).toBe(false);
+    }
+
+    // Verify readRepoFile allows non-secret repo history/.env.development while blocking browser profile DBs & secrets
     const repo = join(tmpdir(), `nous-gw-v073-sens-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`);
     mkdirSync(join(repo, ".docker"), { recursive: true });
+    mkdirSync(join(repo, "browser-profiles", "default"), { recursive: true });
     dirs.push(repo);
     writeFileSync(join(repo, ".docker", "config.json"), '{"auths":{}}\n');
     writeFileSync(join(repo, "credentials.json"), '{"secret":"x"}\n');
-    writeFileSync(join(repo, "Cookies"), "sqlite-cookies\n");
+    writeFileSync(join(repo, "browser-profiles", "default", "Cookies"), "sqlite-cookies\n");
     writeFileSync(join(repo, "store.sqlite"), "sqlite-bytes\n");
+    writeFileSync(join(repo, ".env.development.local"), "SECRET=local\n");
+    writeFileSync(join(repo, "history"), "v1.0 initial release\n");
+    writeFileSync(join(repo, "local state"), "non-browser state\n");
+    writeFileSync(join(repo, ".env.development"), "VITE_API_BASE=http://localhost:3000\n");
     writeFileSync(join(repo, "config.json"), '{"safe":true}\n');
 
-    for (const rel of [".docker/config.json", "credentials.json", "Cookies", "store.sqlite"]) {
+    for (const rel of [
+      ".docker/config.json",
+      "credentials.json",
+      "browser-profiles/default/Cookies",
+      "store.sqlite",
+      ".env.development.local",
+    ]) {
       let caught: unknown;
       try {
         readRepoFile(repo, rel);
@@ -1332,5 +1392,181 @@ describe("@nous/git-workspace", () => {
       expect((caught as RepoFileError).code).toBe("SENSITIVE_FILE_BLOCKED");
     }
     expect(readRepoFile(repo, "config.json").content).toBe('{"safe":true}\n');
+    expect(readRepoFile(repo, "history").content).toBe("v1.0 initial release\n");
+    expect(readRepoFile(repo, "local state").content).toBe("non-browser state\n");
+    expect(readRepoFile(repo, ".env.development").content).toBe("VITE_API_BASE=http://localhost:3000\n");
+  });
+
+  it("findBlockedSensitivePath applies granular .nous* protection while preserving credential directory blocks", () => {
+    const allowedNousPaths = [
+      "/home/alice/.nous-profiles/work/knowledge/global/INVARIANTS.md",
+      "/home/alice/.nous-profiles/work/memory/2026-12-30.md",
+      "/home/alice/.nous-profiles/work/skills/demo/SKILL.md",
+      "/home/alice/.nous-profiles/work/bots/main/SOUL.md",
+      "/home/alice/.nous-profiles/work/artifacts/report.md",
+      "/home/alice/.nous-profiles/work/logs/run.log",
+      "/home/alice/.nous-profiles/work/.env.example",
+      "C:\\Users\\Alice\\.nous-profiles\\work\\knowledge\\global\\INVARIANTS.md",
+    ];
+    for (const p of allowedNousPaths) {
+      expect(findBlockedSensitivePath(p), `expected allowed path: ${p}`).toBeNull();
+    }
+
+    const blockedPaths = [
+      "/home/alice/.nous-profiles/work/secrets/credentials.env",
+      "/home/alice/.nous-profiles/work/keys/signing.key",
+      "/home/alice/.nous-profiles/work/browser-profiles/default/Cookies",
+      "/home/alice/.nous-profiles/work/profile.json",
+      "/home/alice/.nous-profiles/work/providers/codex/auth.json",
+      "/home/alice/.nous-profiles/work/providers/gemini/oauth_creds.json",
+      "/home/alice/.nous-profiles/work/providers/claude/.credentials.json",
+      "/home/alice/.nous-profiles/work/credentials.json",
+      "/home/alice/.nous-profiles/work/token.json",
+      "/home/alice/.nous-profiles/work/tokens.json",
+      "/home/alice/.nous-profiles/client.env",
+      "/home/alice/.nous-profiles/oss-client.env",
+      "/home/alice/.nous-profiles/work/hub.env",
+      "/home/alice/.nous-profiles/work/data/hub.sqlite",
+      "/home/alice/.nous-profiles/work/data/hub.sqlite-wal",
+      "/home/alice/.nous-profiles/work/data/state.db",
+      "C:\\Users\\Alice\\.nous-profiles\\work\\secrets\\hub.env",
+      "/home/alice/.ssh/id_rsa",
+      "/home/alice/.aws/config",
+      "/home/alice/.gnupg/pubring.kbx",
+      "/home/alice/.kube/config",
+      "/home/alice/.docker/config.json",
+      "/home/alice/.claude/.credentials.json",
+      "/home/alice/.codex/auth.json",
+      "/home/alice/.npmrc",
+      "/home/alice/.netrc",
+      "/home/alice/.pypirc",
+    ];
+    for (const p of blockedPaths) {
+      expect(findBlockedSensitivePath(p), `expected blocked path: ${p}`).not.toBeNull();
+    }
+  });
+
+  it("listRepoDirectory and readRepoFile honor symlinkAllowedRoots while blocking escapes, .git, and sensitive targets", () => {
+    const baseDir = join(
+      tmpdir(),
+      `nous-gw-symlink-roots-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    );
+    const allowedParent = join(baseDir, "allowed");
+    const repo = join(allowedParent, "repo");
+    const sharedDir = join(allowedParent, "shared-docs");
+    const fakeSsh = join(allowedParent, ".ssh");
+    const nousSecrets = join(allowedParent, ".nous-profiles", "work", "secrets");
+    const nousKnowledge = join(allowedParent, ".nous-profiles", "work", "knowledge");
+    const externalGit = join(allowedParent, "other-repo", ".git");
+    const outsideDir = join(baseDir, "outside");
+
+    mkdirSync(repo, { recursive: true });
+    mkdirSync(sharedDir, { recursive: true });
+    mkdirSync(fakeSsh, { recursive: true });
+    mkdirSync(nousSecrets, { recursive: true });
+    mkdirSync(nousKnowledge, { recursive: true });
+    mkdirSync(externalGit, { recursive: true });
+    mkdirSync(outsideDir, { recursive: true });
+    dirs.push(baseDir);
+
+    writeFileSync(join(repo, "README.md"), "# Repo\n");
+    writeFileSync(join(sharedDir, "guide.md"), "# Shared Guide\n");
+    writeFileSync(join(sharedDir, ".env"), "SECRET=1\n");
+    writeFileSync(join(fakeSsh, "id_rsa"), "PRIVATE KEY\n");
+    writeFileSync(join(fakeSsh, "known_hosts"), "host key\n");
+    writeFileSync(join(nousSecrets, "credentials.env"), "TOKEN=secret\n");
+    writeFileSync(join(nousKnowledge, "INVARIANTS.md"), "# Safe Invariants\n");
+    writeFileSync(join(allowedParent, ".nous-profiles", "work", "profile.json"), '{"secret":true}\n');
+    writeFileSync(join(externalGit, "config"), "[core]\n");
+    writeFileSync(join(outsideDir, "secret.txt"), "OUTSIDE\n");
+
+    const dirLinkType = process.platform === "win32" ? "junction" : "dir";
+    symlinkSync(sharedDir, join(repo, "shared-link"), dirLinkType);
+    symlinkSync(nousKnowledge, join(repo, "knowledge-link"), dirLinkType);
+    symlinkSync(fakeSsh, join(repo, "ssh-link"), dirLinkType);
+    symlinkSync(nousSecrets, join(repo, "nous-secrets-link"), dirLinkType);
+    symlinkSync(externalGit, join(repo, "git-link"), dirLinkType);
+    symlinkSync(outsideDir, join(repo, "outside-link"), dirLinkType);
+
+    let createdFileSymlink = false;
+    try {
+      symlinkSync(join(sharedDir, "guide.md"), join(repo, "guide-link.md"), "file");
+      symlinkSync(
+        join(allowedParent, ".nous-profiles", "work", "profile.json"),
+        join(repo, "profile-link.json"),
+        "file",
+      );
+      symlinkSync(join(outsideDir, "secret.txt"), join(repo, "outside-file-link.txt"), "file");
+      createdFileSymlink = true;
+    } catch (err) {
+      if (process.platform !== "win32" || (err as NodeJS.ErrnoException).code !== "EPERM") {
+        throw err;
+      }
+    }
+
+    // 1. Default behavior (symlinkAllowedRoots omitted or empty): strict realRoot-only containment
+    const defaultListing = listRepoDirectory(repo);
+    expect(defaultListing.entries.map((e) => e.name)).toEqual(["README.md"]);
+    expect(() => readRepoFile(repo, "shared-link/guide.md")).toThrow(/escapes repository root/i);
+    expect(listRepoDirectory(repo, "", { symlinkAllowedRoots: [] }).entries.map((e) => e.name)).toEqual([
+      "README.md",
+    ]);
+
+    // 2. With symlinkAllowedRoots: safe links inside allowedParent are listed and readable,
+    //    while escaping, .git, and sensitive credential symlinks remain omitted/blocked
+    const allowedOpts = { symlinkAllowedRoots: [allowedParent] };
+    const expandedListing = listRepoDirectory(repo, "", allowedOpts);
+    const expandedNames = expandedListing.entries.map((e) => e.name);
+    expect(expandedNames).toContain("README.md");
+    expect(expandedNames).toContain("shared-link");
+    expect(expandedNames).toContain("knowledge-link");
+    if (createdFileSymlink) {
+      expect(expandedNames).toContain("guide-link.md");
+      expect(expandedNames).not.toContain("profile-link.json");
+      expect(expandedNames).not.toContain("outside-file-link.txt");
+    }
+    expect(expandedNames).not.toContain("ssh-link");
+    expect(expandedNames).not.toContain("nous-secrets-link");
+    expect(expandedNames).not.toContain("git-link");
+    expect(expandedNames).not.toContain("outside-link");
+
+    // Listing & reading through permitted external symlinks succeeds
+    const sharedSubListing = listRepoDirectory(repo, "shared-link", allowedOpts);
+    expect(sharedSubListing.entries.map((e) => e.name)).toContain("guide.md");
+    expect(readRepoFile(repo, "shared-link/guide.md", allowedOpts).content).toBe("# Shared Guide\n");
+    expect(readRepoFile(repo, "knowledge-link/INVARIANTS.md", allowedOpts).content).toBe(
+      "# Safe Invariants\n",
+    );
+    if (createdFileSymlink) {
+      expect(readRepoFile(repo, "guide-link.md", allowedOpts).content).toBe("# Shared Guide\n");
+    }
+
+    // Escaping & .git symlinks still rejected
+    expect(() => readRepoFile(repo, "outside-link/secret.txt", allowedOpts)).toThrow(
+      /escapes repository root/i,
+    );
+    expect(() => readRepoFile(repo, "git-link/config", allowedOpts)).toThrow(
+      /escapes repository root/i,
+    );
+
+    // Sensitive targets reached via external symlinks are strictly blocked with SENSITIVE_FILE_BLOCKED
+    for (const badRel of [
+      "shared-link/.env",
+      "ssh-link/known_hosts",
+      "ssh-link/id_rsa",
+      "nous-secrets-link/credentials.env",
+      ...(createdFileSymlink ? ["profile-link.json"] : []),
+    ]) {
+      let caught: unknown;
+      try {
+        readRepoFile(repo, badRel, allowedOpts);
+      } catch (err) {
+        caught = err;
+      }
+      expect(caught, `expected SENSITIVE_FILE_BLOCKED for ${badRel}`).toBeInstanceOf(RepoFileError);
+      expect((caught as RepoFileError).code).toBe("SENSITIVE_FILE_BLOCKED");
+    }
+    expect(() => listRepoDirectory(repo, "ssh-link", allowedOpts)).toThrow(RepoFileError);
+    expect(() => listRepoDirectory(repo, "nous-secrets-link", allowedOpts)).toThrow(RepoFileError);
   });
 });

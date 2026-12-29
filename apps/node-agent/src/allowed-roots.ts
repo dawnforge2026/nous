@@ -50,6 +50,81 @@ export function resolveCanonicalPath(
   }
 }
 
+function isCanonicalPathEqualOrInside(
+  candidate: string,
+  root: string,
+  platform: NodeJS.Platform,
+): boolean {
+  const useWin = isWindowsPathStyle(candidate, platform) || isWindowsPathStyle(root, platform);
+  const pathMod = useWin ? win32 : posix;
+  const cmpRoot = useWin ? root.toLowerCase() : root;
+  const cmpTarget = useWin ? candidate.toLowerCase() : candidate;
+  const rel = pathMod.relative(cmpRoot, cmpTarget);
+  return (
+    rel === "" ||
+    (rel !== ".." &&
+      !rel.startsWith(`..${pathMod.sep}`) &&
+      !rel.startsWith("../") &&
+      !rel.startsWith("..\\") &&
+      !pathMod.isAbsolute(rel) &&
+      !/^[a-zA-Z]:/.test(rel))
+  );
+}
+
+/**
+ * Computes the effective authorized symlink roots for `repo.list_files` / `repo.read_file` by
+ * intersecting `nodeAllowedRoots` with `allowedBaseRoots` (when provided).
+ *
+ * - Returns `undefined` (fail closed to `repoRoot`-only symlinks) when `allowedBaseRoots` is
+ *   explicitly empty (`[]`) or when neither list authorizes any root.
+ * - When `allowedBaseRoots` is omitted, returns non-empty `nodeAllowedRoots`.
+ * - When both are non-empty, returns canonical directory intersections so symlinks can never
+ *   exceed either boundary.
+ */
+export function resolveAuthorizedSymlinkRoots(
+  nodeAllowedRoots: string[],
+  allowedBaseRoots?: string[],
+  opts: AllowedRootsCheckOptions = {},
+): string[] | undefined {
+  const cleanNode = nodeAllowedRoots.map((r) => r.trim()).filter(Boolean);
+  if (allowedBaseRoots === undefined) {
+    return cleanNode.length > 0 ? cleanNode : undefined;
+  }
+  const cleanBase = allowedBaseRoots.map((r) => r.trim()).filter(Boolean);
+  if (cleanBase.length === 0) {
+    return undefined;
+  }
+  if (cleanNode.length === 0) {
+    return cleanBase;
+  }
+
+  const platform = opts.platform ?? process.platform;
+  const normNode = cleanNode.map((r) => resolveCanonicalPath(r, opts));
+  const normBase = cleanBase.map((r) => resolveCanonicalPath(r, opts));
+  const intersected: string[] = [];
+  const seen = new Set<string>();
+  const pushUnique = (dir: string) => {
+    const useWin = isWindowsPathStyle(dir, platform);
+    const key = useWin ? dir.toLowerCase() : dir;
+    if (!seen.has(key)) {
+      seen.add(key);
+      intersected.push(dir);
+    }
+  };
+
+  for (const baseRoot of normBase) {
+    for (const nodeRoot of normNode) {
+      if (isCanonicalPathEqualOrInside(baseRoot, nodeRoot, platform)) {
+        pushUnique(baseRoot);
+      } else if (isCanonicalPathEqualOrInside(nodeRoot, baseRoot, platform)) {
+        pushUnique(nodeRoot);
+      }
+    }
+  }
+
+  return intersected.length > 0 ? intersected : undefined;
+}
+
 /**
  * Enforces that `targetPath` lies within at least one directory in `allowedRoots`.
  * - No-op when `allowedRoots` is empty (unrestricted mode).
@@ -69,26 +144,10 @@ export function assertPathWithinAllowedRoots(
 
   const platform = opts.platform ?? process.platform;
   const normTarget = resolveCanonicalPath(targetPath, opts);
-  const targetIsWin = isWindowsPathStyle(normTarget, platform);
 
   for (const root of cleanRoots) {
     const normRoot = resolveCanonicalPath(root, opts);
-    const useWin = targetIsWin || isWindowsPathStyle(normRoot, platform);
-    const pathMod = useWin ? win32 : posix;
-
-    const cmpRoot = useWin ? normRoot.toLowerCase() : normRoot;
-    const cmpTarget = useWin ? normTarget.toLowerCase() : normTarget;
-    const rel = pathMod.relative(cmpRoot, cmpTarget);
-
-    if (
-      rel === "" ||
-      (rel !== ".." &&
-        !rel.startsWith(`..${pathMod.sep}`) &&
-        !rel.startsWith("../") &&
-        !rel.startsWith("..\\") &&
-        !pathMod.isAbsolute(rel) &&
-        !/^[a-zA-Z]:/.test(rel))
-    ) {
+    if (isCanonicalPathEqualOrInside(normTarget, normRoot, platform)) {
       return normTarget;
     }
   }

@@ -11,7 +11,7 @@ import {
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, extname, isAbsolute, join, posix, resolve, win32 } from "node:path";
-import { isSensitiveRepoFile } from "@nous/git-workspace";
+import { findBlockedSensitivePath, isSensitiveRepoFile } from "@nous/git-workspace";
 import { findExecutableOnPath } from "@nous/node-runtimes";
 import { assertPathWithinAllowedRoots, resolveCanonicalPath } from "./allowed-roots.js";
 
@@ -336,21 +336,6 @@ export function parseFileOpenExternalParams(raw: unknown): FileOpenExternalParam
   };
 }
 
-const FORBIDDEN_PREVIEW_DIR_SEGMENTS = new Set([
-  ".git",
-  ".ssh",
-  ".aws",
-  ".gnupg",
-  ".kube",
-  ".docker",
-]);
-
-const FORBIDDEN_PREVIEW_CREDENTIAL_FILENAMES = new Set([
-  ".npmrc",
-  ".netrc",
-  ".pypirc",
-]);
-
 const DISALLOWED_EXTERNAL_DEFAULT_EXTENSIONS = new Set([
   ".exe",
   ".bat",
@@ -398,32 +383,12 @@ function findBlockedSensitivePreviewPath(
     platform?: NodeJS.Platform;
   },
 ): string | null {
+  const blocked = findBlockedSensitivePath(pathToCheck);
+  if (blocked) {
+    return blocked;
+  }
+
   const platform = opts.platform ?? process.platform;
-  const segments = pathToCheck.split(/[\\/]+/).filter(Boolean);
-  const lowerSegments = segments.map((s) => s.toLowerCase());
-
-  for (let i = 0; i < lowerSegments.length; i++) {
-    const seg = lowerSegments[i]!;
-    if (FORBIDDEN_PREVIEW_DIR_SEGMENTS.has(seg)) {
-      return seg;
-    }
-    if (seg.startsWith(".nous")) {
-      return seg;
-    }
-    // Block `.claude/.credentials.json` and `.codex/auth.json`
-    if (seg === ".claude" && lowerSegments[i + 1] === ".credentials.json") {
-      return ".claude/.credentials.json";
-    }
-    if (seg === ".codex" && lowerSegments[i + 1] === "auth.json") {
-      return ".codex/auth.json";
-    }
-  }
-
-  const fileName = lowerSegments[lowerSegments.length - 1] ?? "";
-  if (FORBIDDEN_PREVIEW_CREDENTIAL_FILENAMES.has(fileName)) {
-    return fileName;
-  }
-
   const rawHome = opts.homeDir ?? homedir();
   const rawProfilesDir = opts.browserProfilesDir ?? join(rawHome, ".nous", "browser-profiles");
   const canonicalProfilesDir = resolveCanonicalPath(rawProfilesDir, { platform });
@@ -560,7 +525,10 @@ function resolveSafePreviewTarget(
       `Access to protected credential/config path "${blockedDirOrCred}" is not allowed`,
     );
   }
-  if (isSensitiveRepoFile(candidate) || isSensitiveRepoFile(realPath)) {
+  if (
+    isSensitiveRepoFile(candidate, { mode: "read" }) ||
+    isSensitiveRepoFile(realPath, { mode: "read" })
+  ) {
     throw new FilePreviewError(
       "SENSITIVE_FILE_BLOCKED",
       `Reading sensitive credential or database file is not allowed: "${basename(realPath)}"`,

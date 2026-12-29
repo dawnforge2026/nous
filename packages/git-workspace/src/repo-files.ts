@@ -42,6 +42,11 @@ export interface ListRepoDirectoryOptions {
    * registered project/worktree directories even when node `allowedRoots` is empty).
    */
   allowedBaseRoots?: string[];
+  /**
+   * Optional list of additional directories within which symlinks inside `repoRoot` are permitted
+   * to resolve. When omitted or empty, symlinks must remain strictly inside `repoRoot`.
+   */
+  symlinkAllowedRoots?: string[];
 }
 
 export interface RepoFileContent {
@@ -62,6 +67,11 @@ export interface ReadRepoFileOptions {
    * MUST equal or lie strictly inside at least one resolved base root.
    */
   allowedBaseRoots?: string[];
+  /**
+   * Optional list of additional directories within which symlinks inside `repoRoot` are permitted
+   * to resolve. When omitted or empty, symlinks must remain strictly inside `repoRoot`.
+   */
+  symlinkAllowedRoots?: string[];
 }
 
 export class RepoFileError extends Error {
@@ -74,10 +84,35 @@ export class RepoFileError extends Error {
   }
 }
 
-const ALLOWED_ENV_TEMPLATE_NAMES = new Set([
+export type SensitiveRepoFileMode = "read" | "upload";
+
+export interface IsSensitiveRepoFileOptions {
+  /**
+   * Context for sensitivity classification:
+   * - `"read"` (default): local owner repo-read / file-preview. Allows non-secret `.env.*`
+   *   templates/dev files and only blocks browser profile DB basenames inside browser data dirs.
+   * - `"upload"`: outbound agent browser file uploads. Maximally conservative — blocks browser
+   *   profile DB basenames unconditionally and only permits `.env.{example,sample,template}`.
+   */
+  mode?: SensitiveRepoFileMode;
+}
+
+const ALLOWED_ENV_UPLOAD_NAMES = new Set([
   ".env.example",
   ".env.sample",
   ".env.template",
+]);
+
+const ALLOWED_ENV_READ_NAMES = new Set([
+  ".env.example",
+  ".env.sample",
+  ".env.template",
+  ".env.development",
+  ".env.dev",
+  ".env.test",
+  ".env.testing",
+  ".env.schema",
+  ".env.defaults",
 ]);
 
 const SENSITIVE_EXACT_BASENAMES = new Set([
@@ -88,6 +123,9 @@ const SENSITIVE_EXACT_BASENAMES = new Set([
   ".htpasswd",
   "credentials",
   "credentials.env",
+]);
+
+const BROWSER_PROFILE_DB_BASENAMES = new Set([
   // Chrome / Chromium profile credential & history databases
   "cookies",
   "cookies-journal",
@@ -98,6 +136,30 @@ const SENSITIVE_EXACT_BASENAMES = new Set([
   "web data-journal",
   "history",
   "history-journal",
+]);
+
+const BROWSER_PROFILE_DIR_INDICATORS = new Set([
+  "browser-profiles",
+  "chrome",
+  "chromium",
+  "chromium-browser",
+  "google-chrome",
+  "google-chrome-beta",
+  "google-chrome-unstable",
+  "microsoft edge",
+  "microsoft-edge",
+  "edge",
+  "brave",
+  "brave-browser",
+  "bravesoftware",
+  "vivaldi",
+  "opera",
+  "arc",
+  "firefox",
+  "mozilla",
+  "safari",
+  "webkit",
+  "user data",
 ]);
 
 const SENSITIVE_EXTENSIONS = [
@@ -115,9 +177,13 @@ const SENSITIVE_EXTENSIONS = [
   ".sqlite3-shm",
   ".sqlite3-journal",
   ".db",
+  ".db3",
   ".db-wal",
   ".db-shm",
   ".db-journal",
+  ".db3-wal",
+  ".db3-shm",
+  ".db3-journal",
   ".kdbx",
 ] as const;
 
@@ -125,20 +191,133 @@ const SENSITIVE_PREFIXES = ["id_rsa", "id_ed25519", "id_ecdsa", "credentials."] 
 
 const SENSITIVE_PATH_SUFFIXES: ReadonlyArray<readonly string[]> = [[".docker", "config.json"]];
 
+const FORBIDDEN_CREDENTIAL_DIR_SEGMENTS = new Set([
+  ".git",
+  ".ssh",
+  ".aws",
+  ".gnupg",
+  ".kube",
+  ".docker",
+]);
+
+const FORBIDDEN_CREDENTIAL_FILENAMES = new Set([
+  ".npmrc",
+  ".netrc",
+  ".pypirc",
+]);
+
+const NOUS_FORBIDDEN_SUBDIRS = new Set([
+  "secrets",
+  "keys",
+  "browser-profiles",
+]);
+
+const NOUS_FORBIDDEN_FILENAMES = new Set([
+  "profile.json",
+  "auth.json",
+  "oauth_creds.json",
+  ".credentials.json",
+  "credentials.json",
+  "token.json",
+  "tokens.json",
+]);
+
+const NOUS_SENSITIVE_DB_RE =
+  /\.(?:sqlite\d*|db\d*)(?:-[a-z0-9._-]+|\.(?:bak|tmp|old|wal|shm|journal))?$/;
+
+function hasBrowserProfileDirIndicator(dirSegments: string[]): boolean {
+  return dirSegments.some(
+    (seg) => BROWSER_PROFILE_DIR_INDICATORS.has(seg) || seg.startsWith("google-chrome"),
+  );
+}
+
+/**
+ * Checks whether a path targets a protected credential directory/file or a sensitive sub-path
+ * inside a `.nous*` profile directory (while allowing non-secret documents such as knowledge,
+ * memory, skills, bots, artifacts, and logs inside `.nous*`).
+ *
+ * Returns a short human-readable matched rule token when blocked, or `null` when allowed.
+ */
+export function findBlockedSensitivePath(filePath: string): string | null {
+  const segments = filePath.split(/[\\/]+/).filter(Boolean);
+  const lowerSegments = segments.map((s) => s.toLowerCase());
+  if (lowerSegments.length === 0) return null;
+
+  for (let i = 0; i < lowerSegments.length; i++) {
+    const seg = lowerSegments[i]!;
+    if (FORBIDDEN_CREDENTIAL_DIR_SEGMENTS.has(seg)) {
+      return seg;
+    }
+    if (seg === ".claude" && lowerSegments[i + 1] === ".credentials.json") {
+      return ".claude/.credentials.json";
+    }
+    if (seg === ".codex" && lowerSegments[i + 1] === "auth.json") {
+      return ".codex/auth.json";
+    }
+  }
+
+  const fileName = lowerSegments[lowerSegments.length - 1] ?? "";
+  if (FORBIDDEN_CREDENTIAL_FILENAMES.has(fileName)) {
+    return fileName;
+  }
+
+  // Granular protection for paths inside `.nous*` directories
+  const nousIdx = lowerSegments.slice(0, -1).findIndex((seg) => seg.startsWith(".nous"));
+  if (nousIdx !== -1) {
+    const nousSeg = lowerSegments[nousIdx]!;
+    const subSegments = lowerSegments.slice(nousIdx + 1);
+    for (const sub of subSegments) {
+      if (NOUS_FORBIDDEN_SUBDIRS.has(sub)) {
+        return `${nousSeg}/${sub}`;
+      }
+    }
+    if (NOUS_FORBIDDEN_FILENAMES.has(fileName)) {
+      return `${nousSeg}/${fileName}`;
+    }
+    if (
+      (fileName === ".env" || fileName.endsWith(".env") || fileName.startsWith(".env.")) &&
+      !ALLOWED_ENV_UPLOAD_NAMES.has(fileName)
+    ) {
+      return `${nousSeg}/${fileName}`;
+    }
+    if (
+      NOUS_SENSITIVE_DB_RE.test(fileName) ||
+      SENSITIVE_EXTENSIONS.some((ext) => fileName.endsWith(ext)) ||
+      SENSITIVE_PREFIXES.some((prefix) => fileName.startsWith(prefix))
+    ) {
+      return `${nousSeg}/${fileName}`;
+    }
+  }
+
+  return null;
+}
+
 /**
  * Checks whether the file path (case-insensitive, path-separator-agnostic) matches a high-risk
- * credential, browser profile database, keystore, or SQLite secret file that must be blocked from
- * arbitrary repository reads and browser file uploads by default.
+ * credential, browser profile database, keystore, or SQLite secret file.
+ *
+ * Defaults to `mode: "read"` for local repository reading/previewing; pass `{ mode: "upload" }`
+ * for outbound agent browser file uploads where browser DB basenames and non-template `.env.*`
+ * files must remain unconditionally blocked.
  */
-export function isSensitiveRepoFile(filePath: string): boolean {
+export function isSensitiveRepoFile(
+  filePath: string,
+  options?: IsSensitiveRepoFileOptions,
+): boolean {
+  const mode: SensitiveRepoFileMode = options?.mode ?? "read";
   const segments = filePath
     .split(/[\\/]+/)
     .filter(Boolean)
     .map((seg) => seg.toLowerCase());
   const name = segments[segments.length - 1] ?? "";
   if (!name) return false;
-  if (ALLOWED_ENV_TEMPLATE_NAMES.has(name)) return false;
+  const allowedEnvNames = mode === "upload" ? ALLOWED_ENV_UPLOAD_NAMES : ALLOWED_ENV_READ_NAMES;
+  if (allowedEnvNames.has(name)) return false;
   if (SENSITIVE_EXACT_BASENAMES.has(name)) return true;
+  if (BROWSER_PROFILE_DB_BASENAMES.has(name)) {
+    if (mode === "upload") return true;
+    if (hasBrowserProfileDirIndicator(segments.slice(0, -1))) return true;
+  }
   if (name.startsWith(".env.")) return true;
   if (SENSITIVE_EXTENSIONS.some((ext) => name.endsWith(ext))) return true;
   if (SENSITIVE_PREFIXES.some((prefix) => name.startsWith(prefix))) return true;
@@ -169,19 +348,65 @@ function safeLstat(p: string): Stats | null {
   }
 }
 
+function isRelativeEscaping(rel: string): boolean {
+  return (
+    rel === ".." ||
+    rel.startsWith("../") ||
+    rel.startsWith("..\\") ||
+    isAbsolute(rel) ||
+    /^[a-zA-Z]:/.test(rel)
+  );
+}
+
 function isPathStrictlyInside(realRoot: string, candidatePath: string): boolean {
-  const rel = relative(realRoot, candidatePath);
-  return rel !== "" && rel !== "." && !rel.startsWith("..") && !isAbsolute(rel);
+  const cmpRoot = process.platform === "win32" ? realRoot.toLowerCase() : realRoot;
+  const cmpCand = process.platform === "win32" ? candidatePath.toLowerCase() : candidatePath;
+  const rel = relative(cmpRoot, cmpCand);
+  return rel !== "" && rel !== "." && !isRelativeEscaping(rel);
 }
 
 function isPathEqualOrInside(realBase: string, candidateReal: string): boolean {
   const cmpBase = process.platform === "win32" ? realBase.toLowerCase() : realBase;
   const cmpCand = process.platform === "win32" ? candidateReal.toLowerCase() : candidateReal;
   const rel = relative(cmpBase, cmpCand);
+  return rel === "" || rel === "." || !isRelativeEscaping(rel);
+}
+
+function canonicalizeSymlinkAllowedRoots(symlinkAllowedRoots?: string[]): string[] {
+  if (!symlinkAllowedRoots || symlinkAllowedRoots.length === 0) return [];
+  const resolved: string[] = [];
+  const seen = new Set<string>();
+  for (const rawRoot of symlinkAllowedRoots) {
+    if (typeof rawRoot !== "string" || !rawRoot.trim() || rawRoot.includes("\0")) {
+      continue;
+    }
+    const absRoot = resolve(rawRoot);
+    let realDir: string;
+    try {
+      realDir = realpathSync(absRoot);
+    } catch {
+      continue;
+    }
+    const st = safeLstat(realDir);
+    if (!st || !st.isDirectory()) {
+      continue;
+    }
+    const key = process.platform === "win32" ? realDir.toLowerCase() : realDir;
+    if (!seen.has(key)) {
+      seen.add(key);
+      resolved.push(realDir);
+    }
+  }
+  return resolved;
+}
+
+function isWithinCanonicalSymlinkRoots(
+  realTarget: string,
+  canonicalSymlinkRoots: string[],
+): boolean {
   return (
-    rel === "" ||
-    rel === "." ||
-    (!rel.startsWith("..") && !isAbsolute(rel) && !/^[a-zA-Z]:/.test(rel))
+    canonicalSymlinkRoots.length > 0 &&
+    canonicalSymlinkRoots.some((root) => isPathEqualOrInside(root, realTarget))
   );
 }
 
@@ -317,8 +542,17 @@ function resolveContainedRepoTarget(
   rawRelPath: string | undefined,
   allowEmpty: boolean,
   allowedBaseRoots?: string[],
-): { realRoot: string; normalizedRel: string; realTarget: string; targetStat: Stats } {
+  symlinkAllowedRoots?: string[],
+): {
+  realRoot: string;
+  normalizedRel: string;
+  realTarget: string;
+  targetStat: Stats;
+  canonicalSymlinkRoots: string[];
+  followedExternalSymlink: boolean;
+} {
   const realRoot = resolveRealRepoRoot(repoRoot, allowedBaseRoots);
+  const canonicalSymlinkRoots = canonicalizeSymlinkAllowedRoots(symlinkAllowedRoots);
   const { normalizedRel, segments } = normalizeRelativeRepoPath(rawRelPath, allowEmpty);
 
   if (segments.length === 0) {
@@ -326,10 +560,18 @@ function resolveContainedRepoTarget(
     if (!rootStat || !rootStat.isDirectory()) {
       throw new Error(`Repository root is not a directory: "${repoRoot}"`);
     }
-    return { realRoot, normalizedRel: "", realTarget: realRoot, targetStat: rootStat };
+    return {
+      realRoot,
+      normalizedRel: "",
+      realTarget: realRoot,
+      targetStat: rootStat,
+      canonicalSymlinkRoots,
+      followedExternalSymlink: false,
+    };
   }
 
   let cursor = realRoot;
+  let traversedExternalSymlink = false;
   for (const seg of segments) {
     cursor = join(cursor, seg);
     const st = safeLstat(cursor);
@@ -343,9 +585,18 @@ function resolveContainedRepoTarget(
       } catch {
         throw new Error(`Broken or unreadable symbolic link: "${normalizedRel}"`);
       }
-      if (!isPathStrictlyInside(realRoot, realSeg) || isGitMetadataTarget(realRoot, realSeg)) {
+      if (hasGitSegment(realSeg) || isGitMetadataTarget(realRoot, realSeg)) {
         throw new Error(`Path "${normalizedRel}" escapes repository root via symbolic link`);
       }
+      const insideRepo = isPathStrictlyInside(realRoot, realSeg);
+      const insideAllowed = isWithinCanonicalSymlinkRoots(realSeg, canonicalSymlinkRoots);
+      if (!insideRepo && !insideAllowed) {
+        throw new Error(`Path "${normalizedRel}" escapes repository root via symbolic link`);
+      }
+      if (!insideRepo) {
+        traversedExternalSymlink = true;
+      }
+      cursor = realSeg;
     }
   }
 
@@ -360,15 +611,28 @@ function resolveContainedRepoTarget(
   } catch {
     throw new Error(`Path "${normalizedRel}" cannot be resolved`);
   }
-  if (!isPathStrictlyInside(realRoot, realTarget) || isGitMetadataTarget(realRoot, realTarget)) {
+  if (hasGitSegment(realTarget) || isGitMetadataTarget(realRoot, realTarget)) {
     throw new Error(`Path "${normalizedRel}" escapes repository root`);
   }
+  const targetInsideRepo = isPathStrictlyInside(realRoot, realTarget);
+  const targetInsideAllowed = isWithinCanonicalSymlinkRoots(realTarget, canonicalSymlinkRoots);
+  if (!targetInsideRepo && !targetInsideAllowed) {
+    throw new Error(`Path "${normalizedRel}" escapes repository root`);
+  }
+  const followedExternalSymlink = traversedExternalSymlink || !targetInsideRepo;
 
   const targetStat = safeLstat(realTarget);
   if (!targetStat) {
     throw new Error(`Path not found: "${normalizedRel}"`);
   }
-  return { realRoot, normalizedRel, realTarget, targetStat };
+  return {
+    realRoot,
+    normalizedRel,
+    realTarget,
+    targetStat,
+    canonicalSymlinkRoots,
+    followedExternalSymlink,
+  };
 }
 
 function compareEntryNames(a: RepoDirEntry, b: RepoDirEntry): number {
@@ -408,12 +672,29 @@ export function listRepoDirectory(
   relPath?: string,
   opts?: ListRepoDirectoryOptions,
 ): RepoDirListing {
-  const { realRoot, normalizedRel, realTarget, targetStat } = resolveContainedRepoTarget(
+  const {
+    realRoot,
+    normalizedRel,
+    realTarget,
+    targetStat,
+    canonicalSymlinkRoots,
+    followedExternalSymlink,
+  } = resolveContainedRepoTarget(
     repoRoot,
     relPath,
     true,
     opts?.allowedBaseRoots,
+    opts?.symlinkAllowedRoots,
   );
+  if (followedExternalSymlink) {
+    const blockedDir = findBlockedSensitivePath(realTarget);
+    if (blockedDir) {
+      throw new RepoFileError(
+        "SENSITIVE_FILE_BLOCKED",
+        `SENSITIVE_FILE_BLOCKED: Listing protected credential directory "${blockedDir}" via symbolic link is not allowed`,
+      );
+    }
+  }
   if (!targetStat.isDirectory()) {
     throw new Error(`Path "${normalizedRel || "."}" is not a directory`);
   }
@@ -453,8 +734,16 @@ export function listRepoDirectory(
       } catch {
         continue; // Dangling or unreadable symlink — skip safely
       }
-      if (!isPathStrictlyInside(realRoot, realChild) || isGitMetadataTarget(realRoot, realChild)) {
-        continue; // Escapes repo root or targets .git — skip safely
+      if (hasGitSegment(realChild) || isGitMetadataTarget(realRoot, realChild)) {
+        continue; // Targets .git — skip safely
+      }
+      const insideRepo = isPathStrictlyInside(realRoot, realChild);
+      const insideAllowed = isWithinCanonicalSymlinkRoots(realChild, canonicalSymlinkRoots);
+      if (!insideRepo && !insideAllowed) {
+        continue; // Escapes repo root and allowed symlink roots — skip safely
+      }
+      if (!insideRepo && findBlockedSensitivePath(realChild)) {
+        continue; // External symlink targeting protected credential/config path — skip safely
       }
       let resolvedStat: Stats | null;
       try {
@@ -468,6 +757,10 @@ export function listRepoDirectory(
       } else if (resolvedStat.isFile()) {
         collected.push({ name: ent.name, path: childRel, kind: "file", size: resolvedStat.size });
       }
+      continue;
+    }
+
+    if (followedExternalSymlink && findBlockedSensitivePath(childAbs)) {
       continue;
     }
 
@@ -499,13 +792,27 @@ export function readRepoFile(
   relPath: string,
   opts?: ReadRepoFileOptions,
 ): RepoFileContent {
-  const { normalizedRel, realTarget, targetStat } = resolveContainedRepoTarget(
-    repoRoot,
-    relPath,
-    false,
-    opts?.allowedBaseRoots,
-  );
-  if (isSensitiveRepoFile(normalizedRel) || isSensitiveRepoFile(realTarget)) {
+  const { normalizedRel, realTarget, targetStat, followedExternalSymlink } =
+    resolveContainedRepoTarget(
+      repoRoot,
+      relPath,
+      false,
+      opts?.allowedBaseRoots,
+      opts?.symlinkAllowedRoots,
+    );
+  if (followedExternalSymlink) {
+    const blockedPath = findBlockedSensitivePath(realTarget);
+    if (blockedPath) {
+      throw new RepoFileError(
+        "SENSITIVE_FILE_BLOCKED",
+        `SENSITIVE_FILE_BLOCKED: Reading protected credential/config path "${blockedPath}" via symbolic link is not allowed`,
+      );
+    }
+  }
+  if (
+    isSensitiveRepoFile(normalizedRel, { mode: "read" }) ||
+    isSensitiveRepoFile(realTarget, { mode: "read" })
+  ) {
     throw new RepoFileError(
       "SENSITIVE_FILE_BLOCKED",
       `SENSITIVE_FILE_BLOCKED: Reading sensitive credential file "${normalizedRel}" is not allowed`,

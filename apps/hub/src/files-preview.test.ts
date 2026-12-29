@@ -61,6 +61,7 @@ describe("@nous/hub Wave B1: authenticated /files/preview, /files/raw, /files/op
   async function connectMockNode(opts: {
     wsUrl: string;
     nodeId: string;
+    platform?: "darwin" | "linux" | "win32";
     allowedRoots: string[];
     onRpc: (method: string, params: Record<string, unknown>) => unknown | Promise<unknown>;
   }) {
@@ -95,7 +96,7 @@ describe("@nous/hub Wave B1: authenticated /files/preview, /files/raw, /files/op
               params: {
                 nodeId: opts.nodeId,
                 name: opts.nodeId,
-                platform: HOST_PLATFORM,
+                platform: opts.platform ?? HOST_PLATFORM,
                 arch: "x64",
                 publicKey: keyPair.publicKeyPem,
                 challengeSignature: sig,
@@ -456,5 +457,302 @@ describe("@nous/hub Wave B1: authenticated /files/preview, /files/raw, /files/op
       body: JSON.stringify({ path: mdPath, app: "vscode" }),
     });
     expect(evilOpen.headers.get("access-control-allow-origin")).toBeNull();
+  });
+
+  it("auto-routes cross-node and cross-platform absolute paths in session-scoped /files/{preview,raw,open} while keeping /nodes/:nodeId strictly bound", async () => {
+    const { info, headers } = await startHub();
+
+    const linuxNode = await connectMockNode({
+      wsUrl: info.wsNodeUrl,
+      nodeId: "node-linux",
+      platform: "linux",
+      allowedRoots: ["/data00/work"],
+      onRpc: (method, params) => {
+        if (method === "fs.read_preview") {
+          return {
+            path: String(params.path ?? ""),
+            name: "linux.md",
+            ext: ".md",
+            kind: "markdown",
+            mimeType: "text/markdown; charset=utf-8",
+            size: 10,
+            mtimeMs: Date.now(),
+            truncated: false,
+            tooLarge: false,
+            maxBytes: 2 * 1024 * 1024,
+            content: "from-linux",
+          };
+        }
+        throw new Error(`Unexpected RPC ${method}`);
+      },
+    });
+
+    const macBroadCalls: Array<{ method: string; params: Record<string, unknown> }> = [];
+    await connectMockNode({
+      wsUrl: info.wsNodeUrl,
+      nodeId: "node-mac-broad",
+      platform: "darwin",
+      allowedRoots: ["/Users/alice"],
+      onRpc: (method, params) => {
+        macBroadCalls.push({ method, params });
+        const p = String(params.path ?? "");
+        if (p === "/Users/alice/projects/only-on-broad.md") {
+          if (method === "fs.open_external") {
+            return { ok: true, opened: true, path: p, app: "vscode" };
+          }
+          const rawBytes = Buffer.from("from-mac-broad", "utf-8");
+          return {
+            path: p,
+            name: "only-on-broad.md",
+            ext: ".md",
+            kind: "markdown",
+            mimeType: "text/markdown; charset=utf-8",
+            size: rawBytes.byteLength,
+            mtimeMs: Date.now(),
+            truncated: false,
+            tooLarge: false,
+            maxBytes: 2 * 1024 * 1024,
+            content: "from-mac-broad",
+            ...(params.mode === "raw" ? { rawBase64: rawBytes.toString("base64") } : {}),
+          };
+        }
+        throw new Error(`FILE_NOT_FOUND: ${p}`);
+      },
+    });
+
+    const macSpecCalls: Array<{ method: string; params: Record<string, unknown> }> = [];
+    await connectMockNode({
+      wsUrl: info.wsNodeUrl,
+      nodeId: "node-mac-spec",
+      platform: "darwin",
+      allowedRoots: ["/Users/alice/projects"],
+      onRpc: (method, params) => {
+        macSpecCalls.push({ method, params });
+        const p = String(params.path ?? "");
+        if (p === "/Users/alice/projects/readme.md") {
+          const rawBytes = Buffer.from("from-mac-spec", "utf-8");
+          return {
+            path: p,
+            name: "readme.md",
+            ext: ".md",
+            kind: "markdown",
+            mimeType: "text/markdown; charset=utf-8",
+            size: rawBytes.byteLength,
+            mtimeMs: Date.now(),
+            truncated: false,
+            tooLarge: false,
+            maxBytes: 2 * 1024 * 1024,
+            content: "from-mac-spec",
+            ...(params.mode === "raw" ? { rawBase64: rawBytes.toString("base64") } : {}),
+          };
+        }
+        throw new Error(`FILE_NOT_FOUND: ${p}`);
+      },
+    });
+
+    const winCalls: Array<{ method: string; params: Record<string, unknown> }> = [];
+    await connectMockNode({
+      wsUrl: info.wsNodeUrl,
+      nodeId: "node-win",
+      platform: "win32",
+      allowedRoots: ["D:\\Projects"],
+      onRpc: (method, params) => {
+        winCalls.push({ method, params });
+        const p = String(params.path ?? "");
+        if (method === "fs.open_external") {
+          return { ok: true, opened: true, path: p, app: "default" };
+        }
+        const rawBytes = Buffer.from("from-win-node", "utf-8");
+        return {
+          path: p,
+          name: "spec.md",
+          ext: ".md",
+          kind: "markdown",
+          mimeType: "text/markdown; charset=utf-8",
+          size: rawBytes.byteLength,
+          mtimeMs: Date.now(),
+          truncated: false,
+          tooLarge: false,
+          maxBytes: 2 * 1024 * 1024,
+          content: "from-win-node",
+          ...(params.mode === "raw" ? { rawBase64: rawBytes.toString("base64") } : {}),
+        };
+      },
+    });
+
+    // Register an offline node whose root matches /Users/offline — must NEVER be chosen once disconnected
+    const offlineConn = await connectMockNode({
+      wsUrl: info.wsNodeUrl,
+      nodeId: "node-mac-offline",
+      platform: "darwin",
+      allowedRoots: ["/Users/offline"],
+      onRpc: () => {
+        throw new Error("Should not be called while offline");
+      },
+    });
+    offlineConn.ws.close();
+    await new Promise((r) => setTimeout(r, 80));
+
+    // Create bot & session on node-linux
+    const botRes = await fetch(`${info.baseUrl}/api/v1/bots`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        name: "cross-node-bot",
+        defaultNodeId: "node-linux",
+        defaultProvider: "codex-acp",
+        defaultModel: "gpt-5.4",
+        homeDir: "/data00/work",
+      }),
+    });
+    expect(botRes.status).toBe(201);
+    const botId = ((await botRes.json()) as { bot: { id: string } }).bot.id;
+
+    const sessRes = await fetch(`${info.baseUrl}/api/v1/sessions`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        botId,
+        nodeId: "node-linux",
+        title: "Cross-Node Preview Session",
+      }),
+    });
+    expect(sessRes.status).toBe(201);
+    const sessionId = ((await sessRes.json()) as { session: { id: string } }).session.id;
+
+    // 1. Longest matching normalized root prefix wins (/Users/alice/projects > /Users/alice)
+    const macPreviewRes = await fetch(
+      `${info.baseUrl}/api/v1/sessions/${encodeURIComponent(sessionId)}/files/preview?path=${encodeURIComponent("/Users/alice/projects/readme.md")}`,
+      { headers },
+    );
+    expect(macPreviewRes.status).toBe(200);
+    const macPreview = (await macPreviewRes.json()) as { nodeId: string; content: string; rawUrl: string };
+    expect(macPreview.nodeId).toBe("node-mac-spec");
+    expect(macPreview.content).toBe("from-mac-spec");
+    expect(macPreview.rawUrl).toContain("/api/v1/nodes/node-mac-spec/files/raw?path=");
+    expect(macSpecCalls.length).toBe(1);
+    expect(macBroadCalls.length).toBe(0);
+
+    // Follow returned rawUrl seamlessly
+    const macRawFollowRes = await fetch(`${info.baseUrl}${macPreview.rawUrl}`, { headers });
+    expect(macRawFollowRes.status).toBe(200);
+    expect(await macRawFollowRes.text()).toBe("from-mac-spec");
+
+    // 2. Cross-platform Windows path on Linux session auto-routes to node-win for preview, raw, and open
+    const winPath = "D:\\Projects\\app\\spec.md";
+    const winPreviewRes = await fetch(
+      `${info.baseUrl}/api/v1/sessions/${encodeURIComponent(sessionId)}/files/preview?path=${encodeURIComponent(winPath)}`,
+      { headers },
+    );
+    expect(winPreviewRes.status).toBe(200);
+    expect(await winPreviewRes.json()).toMatchObject({
+      nodeId: "node-win",
+      content: "from-win-node",
+    });
+
+    const winRawRes = await fetch(
+      `${info.baseUrl}/api/v1/sessions/${encodeURIComponent(sessionId)}/files/raw?path=${encodeURIComponent(winPath)}`,
+      { headers },
+    );
+    expect(winRawRes.status).toBe(200);
+    expect(await winRawRes.text()).toBe("from-win-node");
+
+    const winOpenRes = await fetch(
+      `${info.baseUrl}/api/v1/sessions/${encodeURIComponent(sessionId)}/files/open`,
+      {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ path: winPath, app: "default" }),
+      },
+    );
+    expect(winOpenRes.status).toBe(200);
+    expect(await winOpenRes.json()).toMatchObject({ nodeId: "node-win", ok: true, opened: true });
+    expect(winCalls.some((c) => c.method === "fs.open_external")).toBe(true);
+
+    // 3. Fallback on FILE_NOT_FOUND: node-mac-spec misses -> falls back to node-mac-broad
+    const fallbackPath = "/Users/alice/projects/only-on-broad.md";
+    const fallbackPreviewRes = await fetch(
+      `${info.baseUrl}/api/v1/sessions/${encodeURIComponent(sessionId)}/files/preview?path=${encodeURIComponent(fallbackPath)}`,
+      { headers },
+    );
+    expect(fallbackPreviewRes.status).toBe(200);
+    expect(await fallbackPreviewRes.json()).toMatchObject({
+      nodeId: "node-mac-broad",
+      content: "from-mac-broad",
+    });
+
+    const fallbackRawRes = await fetch(
+      `${info.baseUrl}/api/v1/sessions/${encodeURIComponent(sessionId)}/files/raw?path=${encodeURIComponent(fallbackPath)}`,
+      { headers },
+    );
+    expect(fallbackRawRes.status).toBe(200);
+    expect(await fallbackRawRes.text()).toBe("from-mac-broad");
+
+    const fallbackOpenRes = await fetch(
+      `${info.baseUrl}/api/v1/sessions/${encodeURIComponent(sessionId)}/files/open`,
+      {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ path: fallbackPath, app: "vscode" }),
+      },
+    );
+    expect(fallbackOpenRes.status).toBe(200);
+    expect(await fallbackOpenRes.json()).toMatchObject({ nodeId: "node-mac-broad", ok: true });
+
+    // 4. All matching candidates return FILE_NOT_FOUND -> 404 FILE_NOT_FOUND
+    const missingRes = await fetch(
+      `${info.baseUrl}/api/v1/sessions/${encodeURIComponent(sessionId)}/files/preview?path=${encodeURIComponent("/Users/alice/projects/nope.md")}`,
+      { headers },
+    );
+    expect(missingRes.status).toBe(404);
+    expect(((await missingRes.json()) as { error: string }).error).toBe("FILE_NOT_FOUND");
+
+    // 5. No online node authorizes path (including offline-only root) -> 403 PATH_OUTSIDE_ALLOWED_ROOTS
+    for (const deniedPath of ["/etc/passwd", "/Users/offline/secret.md"]) {
+      const deniedRes = await fetch(
+        `${info.baseUrl}/api/v1/sessions/${encodeURIComponent(sessionId)}/files/preview?path=${encodeURIComponent(deniedPath)}`,
+        { headers },
+      );
+      expect(deniedRes.status).toBe(403);
+      expect(((await deniedRes.json()) as { error: string }).error).toBe("PATH_OUTSIDE_ALLOWED_ROOTS");
+    }
+
+    // 6. .git segment on cross-platform path is immediately blocked (403 SENSITIVE_FILE_BLOCKED)
+    const gitCrossRes = await fetch(
+      `${info.baseUrl}/api/v1/sessions/${encodeURIComponent(sessionId)}/files/preview?path=${encodeURIComponent("D:\\Projects\\app\\.git\\config")}`,
+      { headers },
+    );
+    expect(gitCrossRes.status).toBe(403);
+    expect(((await gitCrossRes.json()) as { error: string }).error).toBe("SENSITIVE_FILE_BLOCKED");
+
+    // 7. Relative traversal path never cross-node redirects
+    const relEscapeRes = await fetch(
+      `${info.baseUrl}/api/v1/sessions/${encodeURIComponent(sessionId)}/files/preview?path=${encodeURIComponent("../../etc/passwd")}`,
+      { headers },
+    );
+    expect(relEscapeRes.status).toBe(403);
+    expect(((await relEscapeRes.json()) as { error: string }).error).toBe("PATH_OUTSIDE_ALLOWED_ROOTS");
+
+    // 8. Explicit node-scoped /api/v1/nodes/:nodeId/files/* NEVER redirects cross-node
+    const nodeScopedMacRes = await fetch(
+      `${info.baseUrl}/api/v1/nodes/node-linux/files/preview?path=${encodeURIComponent("/Users/alice/projects/readme.md")}`,
+      { headers },
+    );
+    expect(nodeScopedMacRes.status).toBe(403);
+    expect(((await nodeScopedMacRes.json()) as { error: string }).error).toBe("PATH_OUTSIDE_ALLOWED_ROOTS");
+
+    const nodeScopedWinRaw = await fetch(
+      `${info.baseUrl}/api/v1/nodes/node-linux/files/raw?path=${encodeURIComponent(winPath)}`,
+      { headers },
+    );
+    expect(nodeScopedWinRaw.status).toBe(403);
+
+    const nodeScopedWinOpen = await fetch(`${info.baseUrl}/api/v1/nodes/node-linux/files/open`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ path: winPath, app: "default" }),
+    });
+    expect(nodeScopedWinOpen.status).toBe(403);
+    expect(linuxNode.calls).toHaveLength(0);
   });
 });

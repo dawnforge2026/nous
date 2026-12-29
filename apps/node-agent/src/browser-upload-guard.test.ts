@@ -131,6 +131,7 @@ describe("validateBrowserUploadFiles (fail-closed browser upload security guard)
     const protectedRelPaths = [
       join(fakeHome, ".nous", "state.json"),
       join(fakeHome, ".nous-work", "config.json"),
+      join(fakeHome, ".nous-profiles", "work", "knowledge", "global", "INVARIANTS.md"),
       join(allowed, ".nous-custom", "token.txt"),
       join(allowed, ".git", "config"),
       join(allowed, ".ssh", "config"),
@@ -144,15 +145,21 @@ describe("validateBrowserUploadFiles (fail-closed browser upload security guard)
       expect(() => validateBrowserUploadFiles([p], opts)).toThrow(/UPLOAD_SENSITIVE_PATH/);
     }
 
-    // Sensitive filenames via isSensitiveRepoFile
+    // Sensitive filenames via isSensitiveRepoFile (strict upload mode!)
     const sensitiveNames = [
       ".env",
       ".env.local",
+      ".env.development",
+      ".env.test",
+      ".env.schema",
       "id_rsa",
       "id_ed25519",
       "Cookies",
+      "History",
+      "History-journal",
       "Login Data",
       "Local State",
+      "Web Data",
       "data.sqlite",
       "store.db",
       "vault.kdbx",
