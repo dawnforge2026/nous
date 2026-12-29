@@ -8,6 +8,7 @@ import type { CanonicalTurnEvent } from "@nous/protocol";
 import {
   AcpProviderAdapter,
   buildPiAcpLaunchConfig,
+  computePoolKey,
   discoverInstalledAcpProviders,
   discoverPiModelsFromDir,
   resolveEffectiveSpawnArgs,
@@ -131,9 +132,17 @@ describe("buildPiAcpLaunchConfig & discoverInstalledAcpProviders (pi-acp)", () =
     // Verify L0 NEVER receives --bypass-permissions even under bypass policy
     const l0Args = resolveEffectiveSpawnArgs(cfg, "L0", "bypass");
     expect(l0Args).not.toContain("--bypass-permissions");
-    // Verify L1 + bypass receives --bypass-permissions
+    // Verify L1 + bypass receives --bypass-permissions when CLI bypass is NOT suppressed
     const l1BypassArgs = resolveEffectiveSpawnArgs(cfg, "L1", "bypass");
     expect(l1BypassArgs).toContain("--bypass-permissions");
+    // Verify L1 + bypass with suppressCliBypass: true strips --bypass-permissions and isolates poolKey
+    const l1SuppressedArgs = resolveEffectiveSpawnArgs(cfg, "L1", "bypass", undefined, {
+      suppressCliBypass: true,
+    });
+    expect(l1SuppressedArgs).not.toContain("--bypass-permissions");
+    const poolWithBypass = computePoolKey("pi-acp", piDir, null, "L1", "bypass", undefined, false);
+    const poolSuppressed = computePoolKey("pi-acp", piDir, null, "L1", "bypass", undefined, true);
+    expect(poolSuppressed).not.toBe(poolWithBypass);
     // Verify L1 + auto_l1 NEVER receives --bypass-permissions
     const l1AutoArgs = resolveEffectiveSpawnArgs(cfg, "L1", "auto_l1");
     expect(l1AutoArgs).not.toContain("--bypass-permissions");

@@ -25,9 +25,12 @@ import {
   extractEditPairs,
   isHubControlledMcpTool,
   isInternalDiscoveryTool,
+  isPiFileToolName,
+  isReadOnlyPlanShellCommand,
   isVerifiedHubMcpServer,
   normalizeMcpServerNamespace,
   requestAcpToolPermission,
+  resolvePiToolPath,
 } from "./permission-bridge.js";
 
 type PiThinkingLevel = Parameters<AgentSession["setThinkingLevel"]>[0];
@@ -64,6 +67,85 @@ const VALID_THINKING_LEVELS: readonly PiThinkingLevel[] = [
 const MAX_WRITE_DIFF_SNAPSHOT_BYTES = 512 * 1024;
 const MCP_CONNECT_WAIT_TIMEOUT_MS = 15_000;
 
+export type PiSessionModeId = "default" | "plan";
+
+export const PI_ACP_AVAILABLE_MODES: readonly acp.SessionMode[] = [
+  {
+    id: "default",
+    name: "Default",
+    description: "Standard interactive mode with full tool access",
+  },
+  {
+    id: "plan",
+    name: "Plan",
+    description: "Read-only planning and design mode before making edits",
+  },
+];
+
+export const PI_ACP_AVAILABLE_COMMANDS: readonly acp.AvailableCommand[] = [
+  {
+    name: "plan",
+    description: "Switch to read-only planning mode",
+  },
+  {
+    name: "compact",
+    description: "Compact conversation history to free context window",
+    input: { hint: "[instructions]" },
+  },
+  {
+    name: "context",
+    description: "Inspect current context window usage breakdown",
+  },
+  {
+    name: "mcp",
+    description: "List connected MCP servers and tools",
+  },
+];
+
+function buildSessionModes(currentModeId: PiSessionModeId): acp.SessionModeState {
+  return {
+    availableModes: PI_ACP_AVAILABLE_MODES.map((m) => ({ ...m })),
+    currentModeId,
+  };
+}
+
+function scheduleAvailableCommandsUpdate(client: acp.AgentContext, sessionId: string): void {
+  queueMicrotask(() => {
+    void client
+      .notify(acp.methods.client.session.update, {
+        sessionId,
+        update: {
+          sessionUpdate: "available_commands_update",
+          availableCommands: PI_ACP_AVAILABLE_COMMANDS.map((c) => ({
+            ...c,
+            ...(c.input ? { input: { ...c.input } } : {}),
+          })),
+        },
+      })
+      .catch(() => undefined);
+  });
+}
+
+function parseLeadingNativeSlashCommand(
+  blocks: readonly acp.ContentBlock[] | undefined,
+): { command: "compact" | "context" | "mcp"; args: string } | null {
+  for (const block of blocks ?? []) {
+    if (!block || typeof block !== "object") continue;
+    const rec = block as unknown as Record<string, unknown>;
+    if (rec.type === "text" && typeof rec.text === "string") {
+      // Strictly inspect only the first text block (Two-Block Slash Protection Invariant)
+      const trimmed = rec.text.trim();
+      const match = /^\/(compact|context|mcp)(?:\s+([\s\S]*))?$/i.exec(trimmed);
+      if (!match?.[1]) return null;
+      return {
+        command: match[1].toLowerCase() as "compact" | "context" | "mcp",
+        args: (match[2] ?? "").trim(),
+      };
+    }
+  }
+  return null;
+}
+
 export interface PiAcpServerOptions {
   /** Isolated Pi agent directory (`models.json`, `auth.json`, `settings.json`, `sessions/`). */
   agentDir: string;
@@ -80,11 +162,14 @@ export interface PiAcpServerOptions {
   bypassPermissions?: boolean;
   /** Optional MCP connection readiness timeout in ms (defaults to 15000ms). */
   mcpConnectTimeoutMs?: number;
+  /** Optional per-tool timeout in seconds for provenance-verified Hub MCP servers (defaults to 1800s). */
+  hubMcpTimeoutSeconds?: number;
 }
 
 interface ManagedPiSession {
   sessionId: string;
   cwd: string;
+  currentModeId: PiSessionModeId;
   session: AgentSession;
   sessionManager: SessionManager;
   modelRuntime: ModelRuntime;
@@ -396,7 +481,7 @@ function extractSteerInput(rawParams: unknown): {
   return { sessionId, text, images: [] };
 }
 
-function formatToolResultText(result: unknown): string {
+export function formatToolResultText(result: unknown): string {
   if (typeof result === "string") return result;
   if (!result || typeof result !== "object") return "";
   const rec = result as Record<string, unknown>;
@@ -408,9 +493,25 @@ function formatToolResultText(result: unknown): string {
       )
       .map((b) => (typeof b.text === "string" ? b.text : ""))
       .filter(Boolean);
-    // Always return unwrapped text for Pi's `{ content: [...], structuredContent?, details? }`
-    // envelope (including `""` on empty output) — never fall through to `JSON.stringify(result)`.
-    return texts.join("\n");
+    if (texts.length > 0) {
+      return texts.join("\n");
+    }
+    const imagePlaceholders = rec.content
+      .filter(
+        (b): b is { type?: string; mimeType?: unknown } =>
+          Boolean(b && typeof b === "object" && (b as { type?: unknown }).type === "image"),
+      )
+      .map((b) => {
+        const mime =
+          typeof b.mimeType === "string" && b.mimeType.trim().length > 0
+            ? b.mimeType.trim()
+            : "unknown";
+        return `[image: ${mime}]`;
+      });
+    // Always return unwrapped text (or compact image placeholder) for Pi's
+    // `{ content: [...], structuredContent?, details? }` envelope — never dump raw base64
+    // or fall through to `JSON.stringify(result)`.
+    return imagePlaceholders.join("\n");
   }
   if (typeof rec.message === "string") return rec.message;
   try {
@@ -447,7 +548,12 @@ function buildToolCallDiffBlocks(
   if (lower === "edit") {
     const rawPath = typeof args.path === "string" ? args.path : "";
     if (!rawPath) return [];
-    const absPath = resolve(cwd, rawPath);
+    let absPath: string;
+    try {
+      absPath = resolvePiToolPath(rawPath, cwd);
+    } catch {
+      return [];
+    }
     const pairs = extractEditPairs(args);
     return pairs.map((p) => ({
       type: "diff" as const,
@@ -459,7 +565,12 @@ function buildToolCallDiffBlocks(
   if (lower === "write") {
     const rawPath = typeof args.path === "string" ? args.path : "";
     if (!rawPath) return [];
-    const absPath = resolve(cwd, rawPath);
+    let absPath: string;
+    try {
+      absPath = resolvePiToolPath(rawPath, cwd);
+    } catch {
+      return [];
+    }
     const newText = typeof args.content === "string" ? args.content : "";
     return [
       {
@@ -471,6 +582,22 @@ function buildToolCallDiffBlocks(
     ];
   }
   return [];
+}
+
+function buildStructuredToolMetaSafe(
+  toolName: string,
+  args: Record<string, unknown>,
+  cwd: string,
+) {
+  try {
+    return buildStructuredToolMeta(toolName, args, cwd);
+  } catch {
+    return {
+      kind: "other" as const,
+      title: toolName,
+      rawInput: args,
+    };
+  }
 }
 
 /**
@@ -491,6 +618,7 @@ export function createPiAcpServer(options: PiAcpServerOptions): {
     options.mcpConnectTimeoutMs > 0
       ? Math.trunc(options.mcpConnectTimeoutMs)
       : MCP_CONNECT_WAIT_TIMEOUT_MS;
+  const hubMcpTimeoutSeconds = options.hubMcpTimeoutSeconds;
 
   // Hard isolation invariant: ensure Pi's internal `getAgentDir()` ALWAYS points to our
   // isolated profile directory and NEVER falls back to `~/.pi/agent`.
@@ -512,6 +640,7 @@ export function createPiAcpServer(options: PiAcpServerOptions): {
         convertAcpMcpServerToPiConfig(srv, {
           mcpExposure,
           directMcpTools,
+          ...(hubMcpTimeoutSeconds !== undefined ? { hubMcpTimeoutSeconds } : {}),
         }),
       )
       .filter((x): x is NonNullable<typeof x> => x !== null);
@@ -632,6 +761,7 @@ export function createPiAcpServer(options: PiAcpServerOptions): {
     systemPrompt?: { mode: "append" | "replace"; text: string } | null;
     initialModel?: PiModel;
     initialThinkingLevel?: PiThinkingLevel;
+    initialModeId?: PiSessionModeId;
   }): Promise<ManagedPiSession> {
     const cwd = resolve(params.cwd);
     const modelRuntime = await ModelRuntime.create({
@@ -661,14 +791,55 @@ export function createPiAcpServer(options: PiAcpServerOptions): {
             ? (event.input as Record<string, unknown>)
             : {};
 
-        // Capture pre-write file snapshot for structured diff output on `write`
-        if (event.toolName === "write" && typeof inputObj.path === "string" && inputObj.path) {
-          const absTarget = resolve(managed.cwd, inputObj.path);
+        // Fail closed on malformed `file://` URLs for all file-targeting Pi tools
+        let resolvedFileTarget: string | undefined;
+        if (
+          isPiFileToolName(event.toolName) &&
+          typeof inputObj.path === "string" &&
+          inputObj.path.length > 0
+        ) {
           try {
-            if (existsSync(absTarget)) {
-              const st = statSync(absTarget);
+            resolvedFileTarget = resolvePiToolPath(inputObj.path, managed.cwd);
+          } catch (err) {
+            return {
+              block: true,
+              reason: `Invalid path for ${event.toolName}: ${
+                err instanceof Error ? err.message : String(err)
+              }`,
+            };
+          }
+        }
+
+        // Enforce Plan mode read-only planning ceiling (even when bypassPermissions is enabled)
+        if (managed.currentModeId === "plan") {
+          const lowerTool = event.toolName.toLowerCase();
+          if (lowerTool === "edit" || lowerTool === "write") {
+            return {
+              block: true,
+              reason: `Plan mode is read-only: "${event.toolName}" is blocked until switched back to "default" mode.`,
+            };
+          }
+          if (lowerTool === "bash" || lowerTool === "powershell") {
+            const cmd = typeof inputObj.command === "string" ? inputObj.command : "";
+            if (!isReadOnlyPlanShellCommand(cmd)) {
+              return {
+                block: true,
+                reason: `Plan mode is read-only: mutating shell command via "${event.toolName}" is blocked until switched back to "default" mode.`,
+              };
+            }
+          }
+        }
+
+        // Capture pre-write file snapshot for structured diff output on `write`
+        if (event.toolName === "write" && resolvedFileTarget) {
+          try {
+            if (existsSync(resolvedFileTarget)) {
+              const st = statSync(resolvedFileTarget);
               if (st.isFile() && st.size <= MAX_WRITE_DIFF_SNAPSHOT_BYTES) {
-                managed.preWriteSnapshots.set(event.toolCallId, readFileSync(absTarget, "utf-8"));
+                managed.preWriteSnapshots.set(
+                  event.toolCallId,
+                  readFileSync(resolvedFileTarget, "utf-8"),
+                );
               } else {
                 managed.preWriteSnapshots.set(event.toolCallId, null);
               }
@@ -796,6 +967,7 @@ export function createPiAcpServer(options: PiAcpServerOptions): {
     const managed: ManagedPiSession = {
       sessionId: params.sessionManager.getSessionId(),
       cwd,
+      currentModeId: params.initialModeId ?? "default",
       session,
       sessionManager: params.sessionManager,
       modelRuntime,
@@ -884,6 +1056,7 @@ export function createPiAcpServer(options: PiAcpServerOptions): {
   ): Promise<ManagedPiSession> {
     const inheritedModel = existing.session.model;
     const inheritedThinking = existing.session.thinkingLevel;
+    const inheritedModeId = existing.currentModeId;
     const sessionFile = existing.sessionManager.getSessionFile();
     const reusableSm =
       sessionFile && existsSync(sessionFile)
@@ -899,6 +1072,7 @@ export function createPiAcpServer(options: PiAcpServerOptions): {
       systemPrompt: incomingSp,
       ...(inheritedModel ? { initialModel: inheritedModel } : {}),
       ...(inheritedThinking ? { initialThinkingLevel: inheritedThinking } : {}),
+      initialModeId: inheritedModeId,
     });
   }
 
@@ -949,6 +1123,7 @@ export function createPiAcpServer(options: PiAcpServerOptions): {
           sessionCapabilities: {
             fork: {},
             resume: {},
+            close: {},
             systemPrompt: {},
           } as acp.SessionCapabilities,
         },
@@ -975,9 +1150,11 @@ export function createPiAcpServer(options: PiAcpServerOptions): {
         mcpServers: ctx.params.mcpServers,
         systemPrompt: sp,
       });
+      scheduleAvailableCommandsUpdate(ctx.client, managed.sessionId);
       return {
         sessionId: managed.sessionId,
         configOptions: buildConfigOptions(managed.session, managed.modelRuntime, agentDir),
+        modes: buildSessionModes(managed.currentModeId),
       };
     })
     .onRequest(acp.methods.agent.session.load, async (ctx) => {
@@ -996,8 +1173,10 @@ export function createPiAcpServer(options: PiAcpServerOptions): {
         mcpServers: ctx.params.mcpServers,
         systemPrompt: sp,
       });
+      scheduleAvailableCommandsUpdate(ctx.client, managed.sessionId);
       return {
         configOptions: buildConfigOptions(managed.session, managed.modelRuntime, agentDir),
+        modes: buildSessionModes(managed.currentModeId),
       };
     })
     .onRequest(acp.methods.agent.session.resume, async (ctx) => {
@@ -1016,8 +1195,10 @@ export function createPiAcpServer(options: PiAcpServerOptions): {
         mcpServers: ctx.params.mcpServers,
         systemPrompt: sp,
       });
+      scheduleAvailableCommandsUpdate(ctx.client, managed.sessionId);
       return {
         configOptions: buildConfigOptions(managed.session, managed.modelRuntime, agentDir),
+        modes: buildSessionModes(managed.currentModeId),
       };
     })
     .onRequest(
@@ -1082,14 +1263,41 @@ export function createPiAcpServer(options: PiAcpServerOptions): {
           ...(activeSource?.session.thinkingLevel
             ? { initialThinkingLevel: activeSource.session.thinkingLevel }
             : {}),
+          initialModeId: activeSource?.currentModeId ?? "default",
         });
 
+        scheduleAvailableCommandsUpdate(ctx.client, managed.sessionId);
         return {
           sessionId: managed.sessionId,
           configOptions: buildConfigOptions(managed.session, managed.modelRuntime, agentDir),
+          modes: buildSessionModes(managed.currentModeId),
         };
       },
     )
+    .onRequest(acp.methods.agent.session.setMode, async (ctx) => {
+      const managed = sessions.get(ctx.params.sessionId);
+      if (!managed) {
+        throw acp.RequestError.resourceNotFound(ctx.params.sessionId);
+      }
+      const rawModeId = String(ctx.params.modeId ?? "").trim().toLowerCase();
+      if (rawModeId !== "default" && rawModeId !== "plan") {
+        throw acp.RequestError.invalidParams(
+          { modeId: ctx.params.modeId },
+          `Unsupported Pi session mode "${ctx.params.modeId}" (expected "default" or "plan")`,
+        );
+      }
+      managed.currentModeId = rawModeId;
+      await ctx.client
+        .notify(acp.methods.client.session.update, {
+          sessionId: managed.sessionId,
+          update: {
+            sessionUpdate: "current_mode_update",
+            currentModeId: managed.currentModeId,
+          },
+        })
+        .catch(() => undefined);
+      return {};
+    })
     .onRequest(acp.methods.agent.session.setConfigOption, async (ctx) => {
       const managed = sessions.get(ctx.params.sessionId);
       if (!managed) {
@@ -1156,6 +1364,192 @@ export function createPiAcpServer(options: PiAcpServerOptions): {
       managed.activeTurnToken = myTurnToken;
       managed.cancelRequested = false;
       managed.activeClient = ctx.client;
+
+      const nativeSlash = parseLeadingNativeSlashCommand(ctx.params.prompt);
+      if (nativeSlash) {
+        const pendingSlashNotifies: Promise<void>[] = [];
+        const sendSlashUpdate = (update: acp.SessionUpdate) => {
+          pendingSlashNotifies.push(
+            ctx.client
+              .notify(acp.methods.client.session.update, {
+                sessionId: managed.sessionId,
+                update,
+              })
+              .catch(() => undefined),
+          );
+        };
+        const onSlashAbort = () => {
+          if (managed.activeTurnToken !== myTurnToken) return;
+          managed.cancelRequested = true;
+          managed.session.abortCompaction();
+          void managed.session.abort();
+        };
+        ctx.signal.addEventListener("abort", onSlashAbort, { once: true });
+
+        try {
+          if (nativeSlash.command === "compact") {
+            try {
+              const compaction = await managed.session.compact(
+                nativeSlash.args.length > 0 ? nativeSlash.args : undefined,
+              );
+              const contextWindow = managed.session.model?.contextWindow ?? 200_000;
+              const u = compaction.usage;
+              let compactInput = 0;
+              let compactCacheRead = 0;
+              let compactCacheWrite = 0;
+              let compactOutput = 0;
+              let compactCostUsd = 0;
+
+              if (u) {
+                const uncached = Math.max(0, Math.trunc(u.input ?? 0));
+                compactCacheRead = Math.max(0, Math.trunc(u.cacheRead ?? 0));
+                compactCacheWrite = Math.max(0, Math.trunc(u.cacheWrite ?? 0));
+                compactOutput = Math.max(0, Math.trunc(u.output ?? 0));
+                compactInput = uncached + compactCacheRead + compactCacheWrite;
+                compactCostUsd =
+                  typeof u.cost?.total === "number" && Number.isFinite(u.cost.total)
+                    ? u.cost.total
+                    : 0;
+              }
+
+              const ctxAfter = managed.session.getContextUsage();
+              const estimatedUsed =
+                compaction.estimatedTokensAfter ?? ctxAfter?.tokens ?? (compactInput > 0 ? compactInput : undefined);
+              if (estimatedUsed !== undefined || compactInput > 0 || compactOutput > 0) {
+                const usedVal = Math.max(0, Math.trunc(estimatedUsed ?? 0));
+                sendSlashUpdate({
+                  sessionUpdate: "usage_update",
+                  used: usedVal,
+                  size: ctxAfter?.contextWindow ?? contextWindow,
+                  ...(compactCostUsd > 0 ? { cost: { amount: compactCostUsd, currency: "USD" } } : {}),
+                  ...(compactInput > 0 || compactOutput > 0
+                    ? {
+                        _meta: {
+                          inputTokens: compactInput,
+                          uncachedInputTokens: Math.max(
+                            0,
+                            compactInput - compactCacheRead - compactCacheWrite,
+                          ),
+                          cachedReadTokens: compactCacheRead,
+                          cachedWriteTokens: compactCacheWrite,
+                          outputTokens: compactOutput,
+                          totalTokens: compactInput + compactOutput,
+                          peakContextTokens: usedVal,
+                          costUsd: compactCostUsd,
+                        },
+                      }
+                    : {}),
+                } as acp.SessionUpdate);
+              }
+
+              const afterFragment =
+                typeof compaction.estimatedTokensAfter === "number"
+                  ? `, after: ~${compaction.estimatedTokensAfter} tokens`
+                  : "";
+              const summaryBody = compaction.summary.trim();
+              const msg = summaryBody
+                ? `Compacted conversation context (before: ${compaction.tokensBefore} tokens${afterFragment}).\n\n${summaryBody}`
+                : `Compacted conversation context (before: ${compaction.tokensBefore} tokens${afterFragment}).`;
+              sendSlashUpdate({
+                sessionUpdate: "agent_message_chunk",
+                content: { type: "text", text: msg },
+              });
+
+              const compactTotal = compactInput + compactOutput;
+              return {
+                stopReason: "end_turn" as const,
+                ...(compactTotal > 0
+                  ? {
+                      usage: {
+                        inputTokens: compactInput,
+                        cachedReadTokens: compactCacheRead,
+                        cachedWriteTokens: compactCacheWrite,
+                        outputTokens: compactOutput,
+                        totalTokens: compactTotal,
+                      },
+                    }
+                  : {}),
+                ...(compactCostUsd > 0 ? { _meta: { costUsd: compactCostUsd } } : {}),
+              };
+            } catch (err) {
+              if (managed.cancelRequested || ctx.signal.aborted) {
+                return { stopReason: "cancelled" as const };
+              }
+              const errMsg = err instanceof Error ? err.message : String(err);
+              if (/(?:nothing|already)\s+to\s+compact|already\s+compacted/i.test(errMsg)) {
+                sendSlashUpdate({
+                  sessionUpdate: "agent_message_chunk",
+                  content: { type: "text", text: `Context compaction skipped: ${errMsg}` },
+                });
+                return { stopReason: "end_turn" as const };
+              }
+              throw err;
+            }
+          }
+
+          if (nativeSlash.command === "context") {
+            const ctxUsage = managed.session.getContextUsage();
+            const stats = managed.session.getSessionStats();
+            const activeModel = managed.session.model;
+            const modelLabel = activeModel ? `${activeModel.provider}/${activeModel.id}` : "unset";
+            const windowSize = ctxUsage?.contextWindow ?? activeModel?.contextWindow ?? 0;
+            const usageLine =
+              ctxUsage && ctxUsage.tokens !== null
+                ? `${ctxUsage.tokens.toLocaleString()} / ${windowSize.toLocaleString()} tokens${
+                    ctxUsage.percent !== null ? ` (${ctxUsage.percent.toFixed(1)}%)` : ""
+                  }`
+                : `unknown / ${windowSize.toLocaleString()} tokens`;
+            const lines = [
+              "**Context Usage**",
+              `- Model: \`${modelLabel}\``,
+              `- Mode: \`${managed.currentModeId}\``,
+              `- Context Window: ${usageLine}`,
+              `- Messages: ${stats.totalMessages} (user: ${stats.userMessages}, assistant: ${stats.assistantMessages})`,
+              `- Session Tokens: input ${stats.tokens.input.toLocaleString()}, output ${stats.tokens.output.toLocaleString()}, cacheRead ${stats.tokens.cacheRead.toLocaleString()}`,
+            ];
+            sendSlashUpdate({
+              sessionUpdate: "agent_message_chunk",
+              content: { type: "text", text: lines.join("\n") },
+            });
+            return { stopReason: "end_turn" as const };
+          }
+
+          // `/mcp`: read-only inventory of registered MCP servers (never exposing headers/env secrets)
+          const registeredServers = managed.mcpExtensionApi?.getMcpServers() ?? [];
+          const lines =
+            registeredServers.length === 0
+              ? ["**MCP Servers**", "- No MCP servers registered for this session."]
+              : [
+                  "**MCP Servers**",
+                  ...registeredServers.map((s) => {
+                    const cfg = s.config as { type?: string; exposure?: string; timeout?: number };
+                    const kind = cfg.type ?? "unknown";
+                    const exp = cfg.exposure ?? mcpExposure;
+                    const timeoutSuffix =
+                      typeof cfg.timeout === "number" ? `, timeout=${cfg.timeout}s` : "";
+                    const hubTag = managed.verifiedHubMcpServerNames.has(
+                      normalizeMcpServerNamespace(s.name),
+                    )
+                      ? " [nous-hub]"
+                      : "";
+                    return `- \`${s.name}\` (${kind}, exposure=${exp}${timeoutSuffix})${hubTag}`;
+                  }),
+                ];
+          sendSlashUpdate({
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: lines.join("\n") },
+          });
+          return { stopReason: "end_turn" as const };
+        } finally {
+          ctx.signal.removeEventListener("abort", onSlashAbort);
+          await Promise.allSettled(pendingSlashNotifies);
+          if (managed.activeTurnToken === myTurnToken) {
+            managed.isPrompting = false;
+            managed.activeTurnToken = null;
+            managed.activeClient = null;
+          }
+        }
+      }
 
       const { text, images } = extractPromptInput(ctx.params.prompt);
       const activeModel = managed.session.model;
@@ -1243,7 +1637,7 @@ export function createPiAcpServer(options: PiAcpServerOptions): {
             toolName: event.toolName,
             args: argsObj,
           });
-          const meta = buildStructuredToolMeta(event.toolName, argsObj, managed.cwd);
+          const meta = buildStructuredToolMetaSafe(event.toolName, argsObj, managed.cwd);
           enqueueUpdate({
             sessionUpdate: "tool_call",
             toolCallId: event.toolCallId,
@@ -1264,7 +1658,7 @@ export function createPiAcpServer(options: PiAcpServerOptions): {
           managed.preWriteSnapshots.delete(event.toolCallId);
 
           const argsObj = tracked?.args ?? {};
-          const meta = buildStructuredToolMeta(event.toolName, argsObj, managed.cwd);
+          const meta = buildStructuredToolMetaSafe(event.toolName, argsObj, managed.cwd);
           const resultText = formatToolResultText(event.result);
           const diffBlocks = event.isError
             ? []

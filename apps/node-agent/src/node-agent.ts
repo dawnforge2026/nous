@@ -1783,6 +1783,11 @@ export class NodeAgent {
           const isManagedWorktree = Boolean(parsed.worktreeId) && existsSync(join(parsed.cwd, ".git"));
           const effectiveAcpPolicy: AcpPermissionPolicy =
             parsed.acpPermissionPolicy ?? adapter.acpPermissionPolicy ?? this.acpPermissionPolicy;
+          // Suppress CLI-level permission bypass whenever Tier 1 Hard Denies (`readOnlyRoots` or
+          // `invariantGuards`) are active so every tool call is still evaluated via `session/request_permission`
+          // while `policy: "bypass"` continues to auto-allow all non-blocked L1/L2 actions.
+          const suppressCliBypass =
+            this.readOnlyRoots.length > 0 || (parsed.invariantGuards?.length ?? 0) > 0;
           const mergedApprovalRules = mergeApprovalRulesConfig(
             this.approvalRules,
             parsed.approvalRules,
@@ -1930,6 +1935,18 @@ export class NodeAgent {
                 ? (first.generationMs ?? 0) + (second.generationMs ?? 0)
                 : undefined;
             const ttftMs = first.ttftMs ?? second.ttftMs;
+            const firstCost =
+              typeof first.costUsd === "number" && Number.isFinite(first.costUsd)
+                ? first.costUsd
+                : undefined;
+            const secondCost =
+              typeof second.costUsd === "number" && Number.isFinite(second.costUsd)
+                ? second.costUsd
+                : undefined;
+            const costUsd =
+              firstCost !== undefined || secondCost !== undefined
+                ? (firstCost ?? 0) + (secondCost ?? 0)
+                : undefined;
             return {
               type: "usage",
               inputTokens,
@@ -1939,6 +1956,7 @@ export class NodeAgent {
               ...(peakContextTokens !== undefined ? { peakContextTokens } : {}),
               ...(generationMs !== undefined ? { generationMs } : {}),
               ...(ttftMs !== undefined ? { ttftMs } : {}),
+              ...(costUsd !== undefined ? { costUsd } : {}),
             };
           };
 
@@ -2127,6 +2145,7 @@ export class NodeAgent {
               nativeSessionRef: parsed.nativeSessionRef,
               permissionLevel: parsed.permissionLevel,
               acpPermissionPolicy: effectiveAcpPolicy,
+              suppressCliBypass,
               ...(parsed.additionalReadDirs && parsed.additionalReadDirs.length > 0
                 ? { additionalReadDirs: parsed.additionalReadDirs }
                 : {}),
@@ -2225,6 +2244,7 @@ export class NodeAgent {
                     nativeSessionRef: nextNativeSessionRef,
                     permissionLevel: parsed.permissionLevel,
                     acpPermissionPolicy: effectiveAcpPolicy,
+                    suppressCliBypass,
                     ...(parsed.additionalReadDirs && parsed.additionalReadDirs.length > 0
                       ? { additionalReadDirs: parsed.additionalReadDirs }
                       : {}),
@@ -2463,6 +2483,7 @@ export class NodeAgent {
             systemPrompt: parsed.systemPrompt,
             permissionLevel: parsed.permissionLevel,
             acpPermissionPolicy: effectiveAcpPolicy,
+            suppressCliBypass: this.readOnlyRoots.length > 0,
             sandbox: parsed.useSandbox
               ? buildTurnSandboxSpec({
                   cwd: parsed.cwd,

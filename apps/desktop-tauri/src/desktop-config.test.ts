@@ -320,7 +320,7 @@ describe("@nous/desktop-tauri Tauri v2 configuration & packaging invariants", ()
       const steps = ciDoc.jobs?.[jobId]?.steps ?? [];
       expect(
         steps.some((s) =>
-          s.run?.includes("pnpm -r --workspace-concurrency=2 --if-present test --maxWorkers=2"),
+          s.run?.includes("pnpm -r --workspace-concurrency=1 --if-present test --maxWorkers=2"),
         ),
       ).toBe(true);
       const hasTypecheck = steps.some((s) => s.run?.includes("pnpm typecheck"));

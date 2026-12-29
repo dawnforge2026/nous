@@ -1460,11 +1460,12 @@ export class BrowserBridge {
           case "fill": {
             if (!params.target) throw new Error("browser.action fill requires `target` ref/selector");
             const safeTarget = assertNonFlagArg("fill target", params.target);
-            // Zero-argv secret handling: pass value via stdin `batch --json --omit-command`
-            const fillCmd = observe
-              ? ["--observe", "fill", safeTarget, "--", params.value ?? ""]
-              : ["fill", safeTarget, "--", params.value ?? ""];
-            args = ["batch", "--json", "--omit-command"];
+            // Zero-argv secret handling: pass value via stdin `batch --json --omit-command`,
+            // keeping global `--observe` on the outer `batch` invocation (never inside a batch item).
+            const fillCmd = ["fill", safeTarget, "--", params.value ?? ""];
+            args = observe
+              ? ["--observe", "batch", "--json", "--omit-command"]
+              : ["batch", "--json", "--omit-command"];
             runOpts.stdin = JSON.stringify([fillCmd]);
             break;
           }

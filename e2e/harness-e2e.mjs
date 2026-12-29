@@ -80,7 +80,7 @@ async function verifyWorkflowsYamlAndStructure() {
     const testStep = steps.find((s) => typeof s.run === "string" && s.run.includes("test"));
     assert(testStep, `ci.yml job '${jobId}' must have a test step`);
     assert(
-      testStep.run.includes("pnpm -r --workspace-concurrency=2 --if-present test --maxWorkers=2"),
+      testStep.run.includes("pnpm -r --workspace-concurrency=1 --if-present test --maxWorkers=2"),
       `ci.yml job '${jobId}' must bound workspace concurrency & vitest workers`,
     );
     const hasTypecheck = steps.some((s) => typeof s.run === "string" && s.run.includes("pnpm typecheck"));

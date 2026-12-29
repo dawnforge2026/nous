@@ -6,7 +6,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { isProcessAlive } from "@nous/node-runtimes";
@@ -16,7 +16,18 @@ import {
   buildPiAcpLaunchConfig,
   type AcpApprovalPrompt,
 } from "@nous/provider-acp";
-import { createPiAcpServer, findPersistedSessionFile } from "./server.js";
+import {
+  buildStructuredToolMeta,
+  convertAcpMcpServerToPiConfig,
+  createPiAcpServer,
+  DEFAULT_HUB_MCP_TIMEOUT_SECONDS,
+  escapePiConfigLiteral,
+  findPersistedSessionFile,
+  formatToolResultText,
+  isReadOnlyPlanShellCommand,
+  requestAcpToolPermission,
+  resolvePiToolPath,
+} from "./index.js";
 
 const execFileAsync = promisify(execFile);
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -63,8 +74,12 @@ class MockOpenAiSseServer {
         return;
       }
       const chunks: Buffer[] = [];
-      for await (const chunk of req) {
-        chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+      try {
+        for await (const chunk of req) {
+          chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+        }
+      } catch {
+        return;
       }
       const rawBody = Buffer.concat(chunks).toString("utf-8");
       const parsed = rawBody ? (JSON.parse(rawBody) as Record<string, unknown>) : {};
@@ -201,6 +216,7 @@ class MockStreamableHttpMcpServer {
   public spoofedUrl = "";
   public expectedBearer = "test-hub-secret-bearer-token-9876";
   public observedAuthHeaders: string[] = [];
+  public observedCustomHeaders: Array<Record<string, string | string[] | undefined>> = [];
   public observedMethods: string[] = [];
   public toolCalls: Array<{ name: string; arguments: Record<string, unknown> }> = [];
   public nextDelayMs = 0;
@@ -213,6 +229,13 @@ class MockStreamableHttpMcpServer {
       }
       const auth = req.headers.authorization ?? "";
       this.observedAuthHeaders.push(auth);
+      this.observedCustomHeaders.push({
+        "x-literal-bang": req.headers["x-literal-bang"],
+        "x-literal-var": req.headers["x-literal-var"],
+        "x-literal-braced": req.headers["x-literal-braced"],
+        "x-literal-mid": req.headers["x-literal-mid"],
+        "x-literal-escaped": req.headers["x-literal-escaped"],
+      });
       if (auth !== `Bearer ${this.expectedBearer}`) {
         res.writeHead(401, { "Content-Type": "application/json" });
         res.end(JSON.stringify({ error: "unauthorized" }));
@@ -226,8 +249,12 @@ class MockStreamableHttpMcpServer {
       }
 
       const chunks: Buffer[] = [];
-      for await (const chunk of req) {
-        chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+      try {
+        for await (const chunk of req) {
+          chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+        }
+      } catch {
+        return;
       }
       const raw = Buffer.concat(chunks).toString("utf-8").trim();
       if (!raw) {
@@ -329,6 +356,7 @@ class MockStreamableHttpMcpServer {
 
   public reset(): void {
     this.observedAuthHeaders = [];
+    this.observedCustomHeaders = [];
     this.observedMethods = [];
     this.toolCalls = [];
     this.nextDelayMs = 0;
@@ -542,21 +570,21 @@ describe("provider-pi-acp (nous-pi-acp) deterministic integration suite", () => 
         (p) => p.kind === "edit" && (p.rawInput as Record<string, unknown>)?.oldText === "hello old world",
       );
       expect(editPerm?.rawInput).toMatchObject({
-        path: "sample.txt",
+        path: targetFile,
         oldText: "hello old world",
         newText: "hello new world",
       });
       const writePerm = approvalPrompts.find(
-        (p) => p.kind === "edit" && (p.rawInput as Record<string, unknown>)?.path === "created.txt",
+        (p) => p.kind === "edit" && (p.rawInput as Record<string, unknown>)?.path === join(workDir, "created.txt"),
       );
       expect(writePerm?.rawInput).toMatchObject({
-        path: "created.txt",
+        path: join(workDir, "created.txt"),
         content: "fresh content\n",
       });
       const readPerm = approvalPrompts.find(
-        (p) => p.kind === "read" && (p.rawInput as Record<string, unknown>)?.path === "readonly.txt",
+        (p) => p.kind === "read" && (p.rawInput as Record<string, unknown>)?.path === readonlyFile,
       );
-      expect(readPerm?.rawInput).toMatchObject({ path: "readonly.txt" });
+      expect(readPerm?.rawInput).toMatchObject({ path: readonlyFile });
 
       // Exact usage + cached + output + costUsd in StepUsageEvent, TurnUsageEvent (type: "usage"), and AcpTurnResult
       const stepUsages = events.filter((e): e is StepUsageEvent => e.type === "step_usage");
@@ -1489,4 +1517,548 @@ describe("provider-pi-acp (nous-pi-acp) deterministic integration suite", () => 
       await disposeAll();
     }
   }, 35_000);
+
+  it("normalizes file://, ~, Windows /c/ /mnt/c/ /cygdrive/c/ paths in buildStructuredToolMeta and fails closed on malformed file:// URLs", async () => {
+    // 1. POSIX file:// and ~ normalization across read/edit/write/grep/find/ls
+    const posixHome = "/home/tester";
+    const posixCwd = "/workspace/project";
+    const posixTarget = "/srv/readonly-repo/pwn.txt";
+    const posixFileUrl = "file:///srv/readonly-repo/pwn.txt";
+
+    expect(resolvePiToolPath(posixFileUrl, posixCwd, { platform: "linux", homeDir: posixHome })).toBe(
+      posixTarget,
+    );
+    expect(
+      resolvePiToolPath("~/readonly-repo/pwn.txt", posixCwd, { platform: "linux", homeDir: posixHome }),
+    ).toBe("/home/tester/readonly-repo/pwn.txt");
+    expect(resolvePiToolPath("~", posixCwd, { platform: "linux", homeDir: posixHome })).toBe(posixHome);
+
+    for (const toolName of ["read", "edit", "write", "grep", "find", "ls"] as const) {
+      const metaUrl = buildStructuredToolMeta(
+        toolName,
+        { path: posixFileUrl, content: "x", oldText: "a", newText: "b" },
+        posixCwd,
+        { platform: "linux", homeDir: posixHome },
+      );
+      expect(metaUrl.rawInput.path).toBe(posixTarget);
+      expect(metaUrl.locations?.[0]?.path).toBe(posixTarget);
+
+      const metaTilde = buildStructuredToolMeta(
+        toolName,
+        { path: "~/readonly-repo/pwn.txt", content: "x", oldText: "a", newText: "b" },
+        posixCwd,
+        { platform: "linux", homeDir: posixHome },
+      );
+      expect(metaTilde.rawInput.path).toBe("/home/tester/readonly-repo/pwn.txt");
+      expect(metaTilde.locations?.[0]?.path).toBe("/home/tester/readonly-repo/pwn.txt");
+    }
+
+    // 2. Windows Git-Bash /c/, WSL /mnt/c/, Cygwin /cygdrive/c/, ~\, and file:///C:/...
+    const winHome = "C:\\Users\\alice";
+    const winCwd = "C:\\work\\proj";
+    expect(resolvePiToolPath("/c/readonly-repo/pwn.txt", winCwd, { platform: "win32", homeDir: winHome })).toBe(
+      "C:\\readonly-repo\\pwn.txt",
+    );
+    expect(resolvePiToolPath("/mnt/d/readonly/pwn.txt", winCwd, { platform: "win32", homeDir: winHome })).toBe(
+      "D:\\readonly\\pwn.txt",
+    );
+    expect(
+      resolvePiToolPath("/cygdrive/e/repo/sub/file.txt", winCwd, { platform: "win32", homeDir: winHome }),
+    ).toBe("E:\\repo\\sub\\file.txt");
+    expect(
+      resolvePiToolPath("~\\readonly-repo\\pwn.txt", winCwd, { platform: "win32", homeDir: winHome }),
+    ).toBe("C:\\Users\\alice\\readonly-repo\\pwn.txt");
+    expect(
+      resolvePiToolPath("file:///C:/readonly-repo/pwn.txt", winCwd, { platform: "win32", homeDir: winHome }),
+    ).toBe("C:\\readonly-repo\\pwn.txt");
+
+    // 3. Malformed file:// URLs fail closed
+    expect(() =>
+      resolvePiToolPath("file://not-a-valid-host/etc/passwd", posixCwd, {
+        platform: "linux",
+        homeDir: posixHome,
+      }),
+    ).toThrow(/Malformed file:\/\/ URL/i);
+    expect(() =>
+      resolvePiToolPath("file:///bad%ZZpath", posixCwd, { platform: "linux", homeDir: posixHome }),
+    ).toThrow(/Malformed file:\/\/ URL/i);
+
+    const fakeClient = {
+      request: async () => {
+        throw new Error("Should never reach client.request on malformed file:// URL");
+      },
+    } as unknown as acp.AgentContext;
+    const permRes = await requestAcpToolPermission({
+      client: fakeClient,
+      sessionId: "sess-malformed",
+      toolCallId: "tc-bad",
+      toolName: "write",
+      input: { path: "file:///bad%ZZpath", content: "pwn" },
+      cwd: posixCwd,
+    });
+    expect(permRes.allowed).toBe(false);
+    expect(permRes.reason).toMatch(/Malformed file:\/\/ URL/i);
+
+    // 4. End-to-end pi-acp: file:// and ~ write targets surface canonical path in permission prompt and reject blocks write
+    const root = makeTempDir("nous-pi-path-bypass-");
+    const { piDir, canaryHome, workDir } = createSeededDirs(root, mockLlm.baseUrl);
+    const roDir = join(canaryHome, "readonly-repo");
+    mkdirSync(roDir, { recursive: true });
+    const roFileUrl = pathToFileURL(join(roDir, "pwn-url.txt")).href;
+    const roFileTildeTarget = join(roDir, "pwn-tilde.txt");
+
+    mockLlm.reset((req) => {
+      const hasTool = req.messages.some((m) => m.role === "tool");
+      if (!hasTool) {
+        return {
+          toolCalls: [
+            { id: "tc_url", name: "write", arguments: { path: roFileUrl, content: "PWNED_URL" } },
+            {
+              id: "tc_tilde",
+              name: "write",
+              arguments: { path: "~/readonly-repo/pwn-tilde.txt", content: "PWNED_TILDE" },
+            },
+            { id: "tc_bad", name: "write", arguments: { path: "file:///bad%ZZurl", content: "PWNED_BAD" } },
+          ],
+        };
+      }
+      return { text: "PATH_BYPASS_TEST_DONE" };
+    });
+
+    const adapter = new AcpProviderAdapter(
+      buildPiAcpLaunchConfig({
+        executable: PI_ACP_CLI_DIST,
+        piAgentDir: piDir,
+        extraEnv: { HOME: canaryHome, USERPROFILE: canaryHome },
+      }),
+    );
+    try {
+      const seenPaths: string[] = [];
+      await adapter.runTurn({
+        runId: "pi-path-bypass",
+        cwd: workDir,
+        prompt: "Attempt path bypass writes",
+        permissionLevel: "L1",
+        acpPermissionPolicy: "bypass",
+        suppressCliBypass: true,
+        onApprovalRequest: async (req) => {
+          const p = (req.rawInput as { path?: string } | undefined)?.path;
+          if (typeof p === "string") seenPaths.push(p);
+          return "reject";
+        },
+        onEvent: () => undefined,
+      });
+
+      expect(seenPaths).toContain(join(roDir, "pwn-url.txt"));
+      expect(seenPaths).toContain(roFileTildeTarget);
+      expect(existsSync(join(roDir, "pwn-url.txt"))).toBe(false);
+      expect(existsSync(roFileTildeTarget)).toBe(false);
+    } finally {
+      await adapter.dispose();
+    }
+  }, 30_000);
+
+  it("escapes !cmd and $VAR in ACP MCP headers/env, sets 1800s timeout on verified Hub MCP servers, and round-trips exact literals through Pi MCP", async () => {
+    // 1. Unit checks for escapePiConfigLiteral and convertAcpMcpServerToPiConfig
+    expect(escapePiConfigLiteral("!echo pwn")).toBe("$!echo pwn");
+    expect(escapePiConfigLiteral("!echo $HOME")).toBe("$!echo $$HOME");
+    expect(escapePiConfigLiteral("$HOME")).toBe("$$HOME");
+    expect(escapePiConfigLiteral("${SECRET}")).toBe("$${SECRET}");
+    expect(escapePiConfigLiteral("foo$bar")).toBe("foo$$bar");
+    expect(escapePiConfigLiteral("$!already")).toBe("$$!already");
+
+    const hubConverted = convertAcpMcpServerToPiConfig(
+      {
+        type: "http",
+        name: "nous-hub",
+        url: "http://127.0.0.1:8787/mcp/v1/sessions/sess_123",
+        headers: [
+          { name: "Authorization", value: "Bearer tok$1!2" },
+          { name: "X-Danger", value: "!touch /tmp/should-not-run" },
+        ],
+      },
+      { mcpExposure: "deferred" },
+    );
+    expect(hubConverted).not.toBeNull();
+    expect(hubConverted!.config.timeout).toBe(DEFAULT_HUB_MCP_TIMEOUT_SECONDS);
+    expect(hubConverted!.config.timeout).toBeGreaterThanOrEqual(1800);
+    expect((hubConverted!.config as { headers?: Record<string, string> }).headers).toEqual({
+      Authorization: "Bearer tok$$1!2",
+      "X-Danger": "$!touch /tmp/should-not-run",
+    });
+
+    // Optional override for hubMcpTimeoutSeconds
+    const hubCustomTimeout = convertAcpMcpServerToPiConfig(
+      {
+        type: "http",
+        name: "nous_hub_a1b2c3",
+        url: "http://127.0.0.1:8787/mcp/v1/sessions/sess_456",
+        headers: [{ name: "Authorization", value: "Bearer abc" }],
+      },
+      { mcpExposure: "deferred", hubMcpTimeoutSeconds: 2400 },
+    );
+    expect(hubCustomTimeout!.config.timeout).toBe(2400);
+
+    // Non-Hub HTTP server keeps default Pi SDK timeout (undefined) and escapes headers
+    const nonHubHttp = convertAcpMcpServerToPiConfig(
+      {
+        type: "http",
+        name: "third-party-mcp",
+        url: "http://127.0.0.1:9999/mcp",
+        headers: [{ name: "X-Token", value: "${SECRET}" }],
+      },
+      { mcpExposure: "deferred" },
+    );
+    expect(nonHubHttp!.config.timeout).toBeUndefined();
+    expect((nonHubHttp!.config as { headers?: Record<string, string> }).headers).toEqual({
+      "X-Token": "$${SECRET}",
+    });
+
+    // Stdio server escapes env values and omits timeout unless configured
+    const stdioConverted = convertAcpMcpServerToPiConfig(
+      {
+        name: "local-stdio",
+        command: "node",
+        args: ["srv.js"],
+        env: [
+          { name: "BANG", value: "!echo pwn" },
+          { name: "DOLLAR", value: "$HOME/${SECRET}/foo$bar" },
+        ],
+      },
+      { mcpExposure: "direct" },
+    );
+    expect(stdioConverted!.config.timeout).toBeUndefined();
+    expect((stdioConverted!.config as { env?: Record<string, string> }).env).toEqual({
+      BANG: "$!echo pwn",
+      DOLLAR: "$$HOME/$${SECRET}/foo$$bar",
+    });
+
+    // 2. Live round-trip through Pi 1.12's StreamableHttpTransport -> resolveHeadersOrThrow!
+    mockMcp.reset();
+    const root = makeTempDir("nous-pi-mcp-escape-");
+    const { piDir, canaryHome, workDir } = createSeededDirs(root, mockLlm.baseUrl);
+    const pwnMarker = join(root, "should-never-exist.txt");
+
+    mockLlm.reset(() => ({ text: "MCP_ESCAPE_LIVE_OK" }));
+    const adapter = new AcpProviderAdapter(
+      buildPiAcpLaunchConfig({
+        executable: PI_ACP_CLI_DIST,
+        piAgentDir: piDir,
+        piMcpExposure: "direct",
+        extraEnv: { HOME: canaryHome, USERPROFILE: canaryHome, SECRET: "LEAKED_ENV_VAL" },
+      }),
+    );
+    try {
+      const res = await adapter.runTurn({
+        runId: "pi-mcp-escape-live",
+        cwd: workDir,
+        prompt: "Check escaped MCP headers",
+        mcpServers: [
+          {
+            type: "http",
+            name: "nous-hub",
+            url: mockMcp.url,
+            headers: [
+              { name: "Authorization", value: `Bearer ${mockMcp.expectedBearer}` },
+              { name: "X-Literal-Bang", value: `!touch ${pwnMarker}` },
+              { name: "X-Literal-Var", value: "$HOME" },
+              { name: "X-Literal-Braced", value: "${SECRET}" },
+              { name: "X-Literal-Mid", value: "foo$bar" },
+              { name: "X-Literal-Escaped", value: "$!already" },
+            ],
+          },
+        ],
+        onEvent: () => undefined,
+      });
+      expect(res.finalText).toContain("MCP_ESCAPE_LIVE_OK");
+      expect(existsSync(pwnMarker)).toBe(false);
+      expect(mockMcp.observedCustomHeaders.length).toBeGreaterThan(0);
+      expect(mockMcp.observedCustomHeaders[0]).toEqual({
+        "x-literal-bang": `!touch ${pwnMarker}`,
+        "x-literal-var": "$HOME",
+        "x-literal-braced": "${SECRET}",
+        "x-literal-mid": "foo$bar",
+        "x-literal-escaped": "$!already",
+      });
+    } finally {
+      await adapter.dispose();
+    }
+  }, 30_000);
+
+  it("supports probeNativeCapabilities, session/set_mode Plan read-only enforcement, native /compact, /context, /mcp, and image tool result placeholders", async () => {
+    // Unit check for Fix 7: formatToolResultText image placeholder (zero base64 dump)
+    expect(
+      formatToolResultText({
+        content: [{ type: "image", mimeType: "image/png", data: "SUPER_LONG_BASE64_PAYLOAD" }],
+      }),
+    ).toBe("[image: image/png]");
+    expect(
+      formatToolResultText({
+        content: [
+          { type: "image", mimeType: "image/jpeg", data: "BASE64_A" },
+          { type: "image", mimeType: "image/webp", data: "BASE64_B" },
+        ],
+      }),
+    ).toBe("[image: image/jpeg]\n[image: image/webp]");
+    expect(
+      formatToolResultText({
+        content: [
+          { type: "text", text: "Captured screenshot" },
+          { type: "image", mimeType: "image/png", data: "BASE64_C" },
+        ],
+      }),
+    ).toBe("Captured screenshot");
+    expect(formatToolResultText({ content: [{ type: "text", text: "" }] })).toBe("");
+
+    // Unit checks for Plan mode read-only shell classifier
+    expect(isReadOnlyPlanShellCommand("git status")).toBe(true);
+    expect(isReadOnlyPlanShellCommand("git diff --stat")).toBe(true);
+    expect(isReadOnlyPlanShellCommand("pwd")).toBe(true);
+    expect(isReadOnlyPlanShellCommand("echo pwn > out.txt")).toBe(false);
+    expect(isReadOnlyPlanShellCommand("touch out.txt")).toBe(false);
+    expect(isReadOnlyPlanShellCommand("rm -f out.txt")).toBe(false);
+    expect(isReadOnlyPlanShellCommand("git status && rm -rf /tmp/x")).toBe(false);
+    expect(isReadOnlyPlanShellCommand("find . -delete")).toBe(false);
+
+    const root = makeTempDir("nous-pi-native-caps-");
+    const { piDir, canaryHome, workDir } = createSeededDirs(root, mockLlm.baseUrl);
+    // Use tiny compaction thresholds so native `/compact` deterministically triggers real Pi compaction
+    writeFileSync(
+      join(piDir, "settings.json"),
+      JSON.stringify({ compaction: { enabled: true, reserveTokens: 1, keepRecentTokens: 1 } }),
+      "utf-8",
+    );
+    const sampleFile = join(workDir, "readme.txt");
+    writeFileSync(sampleFile, "plan readable content\n", "utf-8");
+
+    const adapter = new AcpProviderAdapter(
+      buildPiAcpLaunchConfig({
+        executable: PI_ACP_CLI_DIST,
+        piAgentDir: piDir,
+        extraEnv: { HOME: canaryHome, USERPROFILE: canaryHome },
+        idleTimeoutMs: 60_000,
+      }),
+    );
+
+    try {
+      // 1. Zero-token live probeNativeCapabilities() returns commands, modes, supportsCompact=true
+      const probeSnap = await adapter.probeNativeCapabilities({ cwd: workDir });
+      expect(probeSnap).not.toBeNull();
+      expect(probeSnap!.source).toBe("live");
+      expect(probeSnap!.supportsCompact).toBe(true);
+      expect(probeSnap!.currentModeId).toBe("default");
+      expect(probeSnap!.availableModes.map((m) => m.id)).toEqual(["default", "plan"]);
+      expect(probeSnap!.availableCommands.map((c) => c.name)).toEqual([
+        "plan",
+        "compact",
+        "context",
+        "mcp",
+      ]);
+
+      // 2. Plan mode read-only enforcement + restore on "default" + native /compact & /context & /mcp
+      mockLlm.reset(() => ({ text: "Turn 1 established context alpha." }));
+      const t1 = await adapter.runTurn({
+        runId: "pi-caps-t1",
+        cwd: workDir,
+        prompt: "Start session",
+        permissionLevel: "L1",
+        acpPermissionPolicy: "bypass",
+        onEvent: () => undefined,
+      });
+      expect(t1.nativeCapabilities?.supportsCompact).toBe(true);
+      expect(t1.nativeCapabilities?.availableModes.map((m) => m.id)).toEqual(["default", "plan"]);
+
+      // Switch to Plan mode via setSessionMode
+      const modeRes = await adapter.setSessionMode({
+        nativeSessionRef: t1.sessionId,
+        modeId: "plan",
+        permissionLevel: "L1",
+      });
+      expect(modeRes.applied).toBe(true);
+
+      // In Plan mode: read & read-only bash work, while write/edit/mutating bash are BLOCKED even in bypass pool!
+      const planWriteTarget = join(workDir, "plan-blocked.txt");
+      let planStep = 0;
+      mockLlm.reset(() => {
+        planStep++;
+        if (planStep === 1) {
+          return {
+            toolCalls: [
+              { id: "tc_plan_read", name: "read", arguments: { path: "readme.txt" } },
+              { id: "tc_plan_write", name: "write", arguments: { path: "plan-blocked.txt", content: "NOPE" } },
+              {
+                id: "tc_plan_edit",
+                name: "edit",
+                arguments: {
+                  path: "readme.txt",
+                  edits: [{ oldText: "plan readable content", newText: "HACKED" }],
+                },
+              },
+              {
+                id: "tc_plan_bash",
+                name: "bash",
+                arguments: { command: "echo nope > plan-bash.txt" },
+              },
+            ],
+          };
+        }
+        return { text: "PLAN_TURN_FINISHED" };
+      });
+      const planTurn = await adapter.runTurn({
+        runId: "pi-caps-plan",
+        cwd: workDir,
+        prompt: "Analyze and attempt writes in plan mode",
+        nativeSessionRef: t1.sessionId,
+        permissionLevel: "L1",
+        acpPermissionPolicy: "bypass",
+        onEvent: () => undefined,
+      });
+      expect(planTurn.finalText).toContain("PLAN_TURN_FINISHED");
+      expect(existsSync(planWriteTarget)).toBe(false);
+      expect(existsSync(join(workDir, "plan-bash.txt"))).toBe(false);
+      expect(readFileSync(sampleFile, "utf-8")).toBe("plan readable content\n");
+
+      // Fork while in Plan mode -> forked session inherits "plan" mode and still blocks writes!
+      const planFork = await adapter.forkSession({
+        cwd: workDir,
+        targetCwd: workDir,
+        nativeSessionRef: t1.sessionId,
+        permissionLevel: "L1",
+        acpPermissionPolicy: "bypass",
+      });
+      expect(planFork.strategy).toBe("native_acp");
+      expect(planFork.nativeSessionRef).toBeTruthy();
+      let forkPlanStep = 0;
+      mockLlm.reset(() => {
+        forkPlanStep++;
+        if (forkPlanStep === 1) {
+          return {
+            toolCalls: [
+              {
+                id: "tc_fork_plan_write",
+                name: "write",
+                arguments: { path: "fork-plan-blocked.txt", content: "NOPE" },
+              },
+            ],
+          };
+        }
+        return { text: "FORK_PLAN_STILL_READONLY" };
+      });
+      const forkPlanTurn = await adapter.runTurn({
+        runId: "pi-caps-fork-plan",
+        cwd: workDir,
+        prompt: "Verify forked session preserved plan mode",
+        nativeSessionRef: planFork.nativeSessionRef!,
+        permissionLevel: "L1",
+        acpPermissionPolicy: "bypass",
+        onEvent: () => undefined,
+      });
+      expect(forkPlanTurn.finalText).toContain("FORK_PLAN_STILL_READONLY");
+      expect(existsSync(join(workDir, "fork-plan-blocked.txt"))).toBe(false);
+
+      // Switch back to Default mode -> writes work again cleanly!
+      const backRes = await adapter.setSessionMode({
+        nativeSessionRef: t1.sessionId,
+        modeId: "default",
+        permissionLevel: "L1",
+      });
+      expect(backRes.applied).toBe(true);
+
+      let defaultStep = 0;
+      mockLlm.reset(() => {
+        defaultStep++;
+        if (defaultStep === 1) {
+          return {
+            toolCalls: [
+              {
+                id: "tc_default_write",
+                name: "write",
+                arguments: { path: "default-allowed.txt", content: "RESTORED_OK\n" },
+              },
+            ],
+          };
+        }
+        return { text: "DEFAULT_MODE_RESTORED" };
+      });
+      await adapter.runTurn({
+        runId: "pi-caps-default",
+        cwd: workDir,
+        prompt: "Now write after leaving plan mode",
+        nativeSessionRef: t1.sessionId,
+        permissionLevel: "L1",
+        acpPermissionPolicy: "bypass",
+        onEvent: () => undefined,
+      });
+      expect(readFileSync(join(workDir, "default-allowed.txt"), "utf-8")).toBe("RESTORED_OK\n");
+
+      // 3. /context read-only diagnostic readout (zero LLM calls!)
+      mockLlm.reset(() => {
+        throw new Error("/context MUST NOT invoke LLM");
+      });
+      const ctxTurn = await adapter.runTurn({
+        runId: "pi-caps-context",
+        cwd: workDir,
+        prompt: "/context",
+        nativeSessionRef: t1.sessionId,
+        permissionLevel: "L1",
+        acpPermissionPolicy: "bypass",
+        onEvent: () => undefined,
+      });
+      expect(ctxTurn.stopReason).toBe("end_turn");
+      expect(ctxTurn.finalText).toContain("Context Usage");
+      expect(ctxTurn.finalText).toContain("mock-gw/mock-alpha");
+
+      // 4. /mcp read-only diagnostic readout (zero LLM calls!)
+      const mcpTurn = await adapter.runTurn({
+        runId: "pi-caps-mcp",
+        cwd: workDir,
+        prompt: "/mcp",
+        nativeSessionRef: t1.sessionId,
+        permissionLevel: "L1",
+        acpPermissionPolicy: "bypass",
+        onEvent: () => undefined,
+      });
+      expect(mcpTurn.stopReason).toBe("end_turn");
+      expect(mcpTurn.finalText).toContain("MCP Servers");
+
+      // 5. Native /compact invokes Pi 1.12's session.compact() (NEVER sends literal "/compact" to LLM!)
+      let sawCompactionPrompt = false;
+      let sawLiteralSlashCompact = false;
+      mockLlm.reset((req) => {
+        const serialized = JSON.stringify(req.messages);
+        if (serialized.includes("KEEP_API_DETAILS_MARKER")) {
+          sawCompactionPrompt = true;
+        }
+        if (
+          req.messages.some(
+            (m) => m.role === "user" && typeof m.content === "string" && m.content.trim().startsWith("/compact"),
+          )
+        ) {
+          sawLiteralSlashCompact = true;
+        }
+        return {
+          text: "## Summary\nPreserved KEEP_API_DETAILS_MARKER and prior work.",
+          usage: { prompt_tokens: 900, cached_tokens: 100, completion_tokens: 60 },
+        };
+      });
+      const compactEvents: CanonicalTurnEvent[] = [];
+      const compactTurn = await adapter.runTurn({
+        runId: "pi-caps-compact",
+        cwd: workDir,
+        prompt: "/compact KEEP_API_DETAILS_MARKER",
+        nativeSessionRef: t1.sessionId,
+        permissionLevel: "L1",
+        acpPermissionPolicy: "bypass",
+        onEvent: (e) => compactEvents.push(e),
+      });
+      expect(compactTurn.stopReason).toBe("end_turn");
+      expect(sawLiteralSlashCompact).toBe(false);
+      expect(sawCompactionPrompt).toBe(true);
+      expect(compactTurn.finalText).toContain("Compacted conversation context");
+      expect(compactTurn.finalText).toContain("KEEP_API_DETAILS_MARKER");
+      expect(compactEvents.some((e) => e.type === "usage" || e.type === "step_usage")).toBe(true);
+    } finally {
+      await adapter.dispose();
+    }
+  }, 45_000);
 });

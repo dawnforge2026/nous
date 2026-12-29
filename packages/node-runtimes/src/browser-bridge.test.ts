@@ -779,8 +779,21 @@ describe("@nous/node-runtimes BrowserBridge (agent-browser)", () => {
     expect(lastCmd()).toEqual(["hover", "--", "@e3"]);
 
     await bridge.executeAction({ leaseId: lease.leaseId, action: "fill", target: "#q", value: "hello", observe: true });
+    expect(lastCmd()).toEqual(["--observe", "batch", "--json", "--omit-command"]);
+    expect(lastStdin()).toBe(JSON.stringify([["fill", "#q", "--", "hello"]]));
+
+    // Default observe (omitted -> true) MUST pass --observe on outer batch argv and NEVER inside batch item
+    await bridge.executeAction({ leaseId: lease.leaseId, action: "fill", target: "#pw", value: "s3cr3t-val" });
+    expect(lastCmd()).toEqual(["--observe", "batch", "--json", "--omit-command"]);
+    expect(lastCmd().join(" ")).not.toContain("s3cr3t-val");
+    const defaultFillBatch = JSON.parse(lastStdin() ?? "[]") as string[][];
+    expect(defaultFillBatch).toEqual([["fill", "#pw", "--", "s3cr3t-val"]]);
+    expect(defaultFillBatch[0]).not.toContain("--observe");
+
+    // observe: false omits --observe from both outer argv and batch item
+    await bridge.executeAction({ leaseId: lease.leaseId, action: "fill", target: "#q", value: "plain", observe: false });
     expect(lastCmd()).toEqual(["batch", "--json", "--omit-command"]);
-    expect(lastStdin()).toBe(JSON.stringify([["--observe", "fill", "#q", "--", "hello"]]));
+    expect(lastStdin()).toBe(JSON.stringify([["fill", "#q", "--", "plain"]]));
 
     await bridge.executeAction({ leaseId: lease.leaseId, action: "insert_text", value: "你好" });
     expect(lastCmd()).toEqual(["batch", "--json", "--omit-command"]);
