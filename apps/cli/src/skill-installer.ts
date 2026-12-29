@@ -5,7 +5,25 @@ import { fileURLToPath } from "node:url";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
-export type SkillInstallTarget = "claude" | "codex" | "antigravity" | "cursor" | "agents" | "all";
+export const SKILL_INSTALL_TARGETS = [
+  "claude",
+  "codex",
+  "antigravity",
+  "cursor",
+  "agents",
+  "all",
+] as const;
+export type SkillInstallTarget = (typeof SKILL_INSTALL_TARGETS)[number];
+
+export function parseSkillInstallTarget(raw: string): SkillInstallTarget {
+  const normalized = String(raw ?? "").trim().toLowerCase();
+  if ((SKILL_INSTALL_TARGETS as readonly string[]).includes(normalized)) {
+    return normalized as SkillInstallTarget;
+  }
+  throw new Error(
+    `Invalid --target "${raw}": expected ${SKILL_INSTALL_TARGETS.join("|")}.`,
+  );
+}
 
 /** Internal Nous platform meta-skills (excluded from external AI installs unless `--include-meta`). */
 const INTERNAL_META_SKILLS = new Set(["bot-architect", "skill-distiller"]);
@@ -140,6 +158,7 @@ export function resolveTargetSkillDirs(opts: {
   projectDir?: string;
   customDir?: string;
 }): string[] {
+  const validatedTarget = parseSkillInstallTarget(opts.target);
   if (opts.customDir) {
     return [resolve(opts.customDir)];
   }
@@ -154,10 +173,10 @@ export function resolveTargetSkillDirs(opts: {
     agents: join(project, ".agents", "skills"),
   };
 
-  if (opts.target === "all") {
+  if (validatedTarget === "all") {
     return [map.claude, map.codex, map.antigravity, map.cursor, map.agents];
   }
-  return [map[opts.target]];
+  return [map[validatedTarget]];
 }
 
 function copyDirRecursive(srcDir: string, dstDir: string, force: boolean): number {
@@ -194,12 +213,13 @@ export function installBundledSkills(opts: {
   customDir?: string;
   force?: boolean;
 }): SkillInstallResult {
+  const target = parseSkillInstallTarget(opts.target);
   const includeMeta = opts.includeMeta ?? false;
   const skills = listBundledSkills(opts.skillsDir).filter(
     (s) => includeMeta || s.scope === "external_cli",
   );
   const destRoots = resolveTargetSkillDirs({
-    target: opts.target,
+    target,
     homeDir: opts.homeDir,
     projectDir: opts.projectDir,
     customDir: opts.customDir,
@@ -216,7 +236,7 @@ export function installBundledSkills(opts: {
   }
 
   return {
-    target: opts.target,
+    target,
     includeMeta,
     installedDirs: destRoots,
     skills: skills.map((s) => s.name),

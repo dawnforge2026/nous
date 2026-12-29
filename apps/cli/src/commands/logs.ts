@@ -1,7 +1,7 @@
 import { existsSync, openSync, readdirSync, readFileSync, readSync, closeSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { parseBoundedIntOption, printOut, type CliContext } from "../cli-helpers.js";
-import { defaultProfilesBaseDir, loadProfile, readCurrentProfileName } from "../profiles.js";
+import { defaultProfilesBaseDir, readCurrentProfileName } from "../profile-lite.js";
 
 const LOG_SECRET_RULES: ReadonlyArray<{ regex: RegExp; replacement: string }> = [
   // Full PEM private key blocks and single-line PEM headers
@@ -305,6 +305,7 @@ export function registerLogsCommand(ctx: CliContext): void {
             "default",
         ).trim() || "default";
 
+      const { loadProfile } = await import("../profile-config.js");
       const cfg = loadProfile(resolvedProfileName, profilesRoot);
       const files = listProfileLogFiles(cfg.paths.logsDir);
 

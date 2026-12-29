@@ -84,6 +84,19 @@ const SEVERITY_RANK: Record<AgentAnomalySeverity, number> = {
   critical: 2,
 };
 
+const NON_TRANSIENT_ANOMALY_TTL_MS: Record<AgentAnomalySeverity, number> = {
+  info: 24 * 60 * 60_000,
+  warning: 24 * 60 * 60_000,
+  critical: 72 * 60 * 60_000,
+};
+
+function isCrossSessionFingerprint(fingerprint: string): boolean {
+  return (
+    fingerprint.startsWith("failover_storm:bot:") ||
+    fingerprint.startsWith("high_rollover:")
+  );
+}
+
 const RETRY_FAILOVER_TEXT_RE =
   /failover|retry|rate[\s_-]?limit|too many requests|timeout|timed out|overloaded|service unavailable|bad gateway|gateway timeout|\b(?:429|502|503|504)\b|upstream/i;
 
@@ -487,7 +500,7 @@ export class AgentAnomalyEngine {
       const sessionIds = sessions.map((s) => s.id);
       const placeholders = sessionIds.map(() => "?").join(", ");
 
-      // Batch load relevant non-superseded session events for scanned sessions
+      // Batch load relevant non-superseded session events scoped to the scan window
       const eventRows = this.ctx.coreDb.db
         .prepare(
           `SELECT seq, session_id, turn_index, kind,
@@ -496,12 +509,26 @@ export class AgentAnomalyEngine {
                   duration_ms, created_at
            FROM session_events
            WHERE session_id IN (${placeholders}) AND superseded = 0
+             AND (created_at >= ? OR kind IN ('approval_req', 'approval_res'))
            ORDER BY seq ASC`,
         )
-        .all(...sessionIds) as SessionEventRow[];
+        .all(...sessionIds, sinceMs) as SessionEventRow[];
 
       const eventsBySession = new Map<string, SessionEventRow[]>();
       const lastEventAtBySession = new Map<string, number>();
+      const maxTsRows = this.ctx.coreDb.db
+        .prepare(
+          `SELECT session_id, MAX(created_at) AS max_ts
+           FROM session_events
+           WHERE session_id IN (${placeholders}) AND superseded = 0
+           GROUP BY session_id`,
+        )
+        .all(...sessionIds) as Array<{ session_id: string; max_ts: number | null }>;
+      for (const row of maxTsRows) {
+        if (row.max_ts !== null && row.max_ts !== undefined) {
+          lastEventAtBySession.set(row.session_id, Number(row.max_ts));
+        }
+      }
       for (const ev of eventRows) {
         const list = eventsBySession.get(ev.session_id) ?? [];
         list.push(ev);
@@ -512,9 +539,46 @@ export class AgentAnomalyEngine {
         }
       }
 
+      // Preload non-open (resolved/dismissed/acknowledged) watermarks so resolved loops/storms
+      // only count genuinely fresh events occurring strictly AFTER the watermark.
+      const sessionWatermarks = new Map<string, number>();
+      const wmRows = this.ctx.coreDb.db
+        .prepare(
+          `SELECT session_id, kind, fingerprint, MAX(MAX(COALESCE(resolved_at, 0), last_seen_at)) AS wm
+           FROM agent_anomalies
+           WHERE session_id IN (${placeholders}) AND status != 'open'
+           GROUP BY session_id, kind, fingerprint`,
+        )
+        .all(...sessionIds) as Array<{
+        session_id: string;
+        kind: string;
+        fingerprint: string;
+        wm: number;
+      }>;
+      for (const r of wmRows) {
+        sessionWatermarks.set(`${r.session_id}::${r.kind}::${r.fingerprint}`, Number(r.wm ?? 0));
+      }
+
       // Precompute 7-day per-bot turn burn baselines for TOKEN_BURN_SPIKE
       const uniqueBotIds = [...new Set(sessions.map((s) => s.botId))];
       const botBurnBaseline = this.computeBot7dBurnMedians(uniqueBotIds, now);
+
+      const crossSessionWatermarks = new Map<string, number>();
+      if (uniqueBotIds.length > 0) {
+        const botPlaceholders = uniqueBotIds.map(() => "?").join(", ");
+        const crossWmRows = this.ctx.coreDb.db
+          .prepare(
+            `SELECT kind, fingerprint, MAX(MAX(COALESCE(resolved_at, 0), last_seen_at)) AS wm
+             FROM agent_anomalies
+             WHERE bot_id IN (${botPlaceholders}) AND status != 'open'
+               AND (fingerprint LIKE 'failover_storm:bot:%' OR fingerprint LIKE 'high_rollover:%')
+             GROUP BY kind, fingerprint`,
+          )
+          .all(...uniqueBotIds) as Array<{ kind: string; fingerprint: string; wm: number }>;
+        for (const r of crossWmRows) {
+          crossSessionWatermarks.set(`${r.kind}::${r.fingerprint}`, Number(r.wm ?? 0));
+        }
+      }
 
       // Load pending structured decisions for scanned sessions
       const pendingDecisionRows = this.ctx.coreDb.db
@@ -546,7 +610,15 @@ export class AgentAnomalyEngine {
         const sessEvents = eventsBySession.get(sess.id) ?? [];
 
         // Detectors 1, 2, 7: Tool trajectories (TOOL_ERROR_LOOP, TOOL_THRASHING, LONG_TOOL_RUN)
-        this.detectToolAnomalies(sess, sessEvents, thresholds, now, candidates, activeTransientKeys);
+        this.detectToolAnomalies(
+          sess,
+          sessEvents,
+          thresholds,
+          now,
+          sessionWatermarks,
+          candidates,
+          activeTransientKeys,
+        );
 
         // Detectors 3 & 4: Token & KV cache efficiency (CACHE_COLLAPSE, TOKEN_BURN_SPIKE)
         this.detectUsageAnomalies(
@@ -554,11 +626,12 @@ export class AgentAnomalyEngine {
           sessEvents,
           botBurnBaseline.get(sess.botId) ?? { median: 0, sampleCount: 0 },
           thresholds,
+          sinceMs,
           candidates,
         );
 
         // Detector 5 (session-level): FAILOVER_STORM
-        if (this.detectSessionFailoverStorm(sess, sessEvents, thresholds, candidates)) {
+        if (this.detectSessionFailoverStorm(sess, sessEvents, thresholds, sessionWatermarks, candidates)) {
           sessionTriggeredFailoverStorm.add(sess.id);
         }
 
@@ -609,6 +682,7 @@ export class AgentAnomalyEngine {
         now,
         thresholds,
         sessionTriggeredFailoverStorm,
+        crossSessionWatermarks,
         candidates,
       );
 
@@ -616,7 +690,7 @@ export class AgentAnomalyEngine {
       this.detectHighRollovers(sessions, thresholds, candidates);
     }
 
-    // 2. Deduplicated Upsert + Auto-Resolve transient wait/stall anomalies in one WAL transaction
+    // 2. Deduplicated Upsert + Auto-Resolve transient & lifecycle-expired anomalies in one WAL transaction
     const created: AgentAnomaly[] = [];
     const updated: AgentAnomaly[] = [];
     const escalatedToCritical: AgentAnomaly[] = [];
@@ -624,23 +698,63 @@ export class AgentAnomalyEngine {
 
     this.ctx.coreDb.transaction(() => {
       for (const c of candidates) {
-        const openRow = this.ctx.coreDb.db
-          .prepare(
-            `SELECT * FROM agent_anomalies
-             WHERE session_id = ? AND kind = ? AND fingerprint = ? AND status = 'open'
-             LIMIT 1`,
-          )
-          .get(c.sessionId, c.kind, c.fingerprint) as Record<string, unknown> | undefined;
+        const isTransient =
+          c.kind === "L2_APPROVAL_WAIT" ||
+          c.kind === "STALLED_RUN" ||
+          (c.kind === "LONG_TOOL_RUN" && c.evidence.inFlight === true);
+        if (!isTransient) {
+          const targetSess = this.deps.getSession(c.sessionId);
+          if (
+            !targetSess ||
+            targetSess.status === "closed" ||
+            targetSess.archived ||
+            targetSess.rolledOverTo !== null
+          ) {
+            continue;
+          }
+        }
+
+        const crossSession = isCrossSessionFingerprint(c.fingerprint);
+        const openRow = (
+          crossSession
+            ? this.ctx.coreDb.db
+                .prepare(
+                  `SELECT * FROM agent_anomalies
+                   WHERE kind = ? AND fingerprint = ? AND status = 'open'
+                   ORDER BY last_seen_at DESC
+                   LIMIT 1`,
+                )
+                .get(c.kind, c.fingerprint)
+            : this.ctx.coreDb.db
+                .prepare(
+                  `SELECT * FROM agent_anomalies
+                   WHERE session_id = ? AND kind = ? AND fingerprint = ? AND status = 'open'
+                   LIMIT 1`,
+                )
+                .get(c.sessionId, c.kind, c.fingerprint)
+        ) as Record<string, unknown> | undefined;
+
+        const effectiveEventAt = c.latestEventAt > 0 ? Math.min(now, c.latestEventAt) : now;
 
         if (openRow) {
           const prev = this.mapAnomalyRow(openRow);
           const mergedSeverity: AgentAnomalySeverity =
             SEVERITY_RANK[c.severity] >= SEVERITY_RANK[prev.severity] ? c.severity : prev.severity;
-          const nextCount = prev.occurrenceCount + 1;
+          const hasNewEvent = effectiveEventAt > prev.lastSeenAt;
+          const severityEscalated = SEVERITY_RANK[mergedSeverity] > SEVERITY_RANK[prev.severity];
+          if (!hasNewEvent && !severityEscalated) {
+            // Idempotent periodic sweep: unchanged historical events must NOT inflate
+            // occurrence_count or rewrite last_seen_at = now.
+            continue;
+          }
+          const nextCount = hasNewEvent ? prev.occurrenceCount + 1 : prev.occurrenceCount;
+          const nextLastSeenAt = hasNewEvent ? effectiveEventAt : prev.lastSeenAt;
+          const nextSessionId = crossSession ? c.sessionId : prev.sessionId;
           this.ctx.coreDb.db
             .prepare(
               `UPDATE agent_anomalies
-               SET severity = ?,
+               SET session_id = ?,
+                   severity = ?,
                    title = ?,
                    summary = ?,
                    evidence_json = ?,
@@ -649,12 +763,13 @@ export class AgentAnomalyEngine {
                WHERE id = ?`,
             )
             .run(
+              nextSessionId,
               mergedSeverity,
               c.title,
               c.summary,
               JSON.stringify(c.evidence),
               nextCount,
-              now,
+              nextLastSeenAt,
               prev.id,
             );
           const refreshed = this.getAgentAnomaly(prev.id);
@@ -668,14 +783,25 @@ export class AgentAnomalyEngine {
         }
 
         // Prevent re-opening already acknowledged/dismissed/resolved anomaly for identical historical events
-        const latestNonOpen = this.ctx.coreDb.db
-          .prepare(
-            `SELECT status, last_seen_at, resolved_at FROM agent_anomalies
-             WHERE session_id = ? AND kind = ? AND fingerprint = ? AND status != 'open'
-             ORDER BY last_seen_at DESC
-             LIMIT 1`,
-          )
-          .get(c.sessionId, c.kind, c.fingerprint) as
+        const latestNonOpen = (
+          crossSession
+            ? this.ctx.coreDb.db
+                .prepare(
+                  `SELECT status, last_seen_at, resolved_at FROM agent_anomalies
+                   WHERE kind = ? AND fingerprint = ? AND status != 'open'
+                   ORDER BY last_seen_at DESC
+                   LIMIT 1`,
+                )
+                .get(c.kind, c.fingerprint)
+            : this.ctx.coreDb.db
+                .prepare(
+                  `SELECT status, last_seen_at, resolved_at FROM agent_anomalies
+                   WHERE session_id = ? AND kind = ? AND fingerprint = ? AND status != 'open'
+                   ORDER BY last_seen_at DESC
+                   LIMIT 1`,
+                )
+                .get(c.sessionId, c.kind, c.fingerprint)
+        ) as
           | { status: string; last_seen_at: number; resolved_at: number | null }
           | undefined;
 
@@ -684,7 +810,7 @@ export class AgentAnomalyEngine {
             Number(latestNonOpen.last_seen_at ?? 0),
             Number(latestNonOpen.resolved_at ?? 0),
           );
-          if (c.latestEventAt <= watermark) {
+          if (effectiveEventAt <= watermark) {
             continue;
           }
         }
@@ -710,43 +836,55 @@ export class AgentAnomalyEngine {
             c.title,
             c.summary,
             JSON.stringify(c.evidence),
-            now,
-            now,
+            effectiveEventAt,
+            effectiveEventAt,
           );
         const inserted = this.getAgentAnomaly(id);
         if (inserted) created.push(inserted);
       }
 
       // Auto-resolve transient wait/stall/in-flight tool anomalies (`L2_APPROVAL_WAIT`, `STALLED_RUN`,
-      // and `LONG_TOOL_RUN` where `evidence.inFlight === true`) once recovered.
-      const openTransientConditions = [
-        "status = 'open'",
-        "kind IN ('L2_APPROVAL_WAIT', 'STALLED_RUN', 'LONG_TOOL_RUN')",
-      ];
-      const openTransientArgs: Array<string | number> = [];
+      // and `LONG_TOOL_RUN` where `evidence.inFlight === true`) once recovered, AND lifecycle/TTL
+      // auto-resolve non-transient anomalies when their session is closed/archived/rolled-over
+      // or idle past TTL (24h warning/info, 72h critical).
+      const openConditions = ["status = 'open'"];
+      const openArgs: Array<string | number> = [];
       if (opts.sessionId?.trim()) {
-        openTransientConditions.push("session_id = ?");
-        openTransientArgs.push(opts.sessionId.trim());
+        openConditions.push("session_id = ?");
+        openArgs.push(opts.sessionId.trim());
       } else if (botIdFilter) {
-        openTransientConditions.push("bot_id = ?");
-        openTransientArgs.push(botIdFilter);
+        openConditions.push("bot_id = ?");
+        openArgs.push(botIdFilter);
       }
-      const openTransientRows = this.ctx.coreDb.db
+      const openRows = this.ctx.coreDb.db
         .prepare(
           `SELECT * FROM agent_anomalies
-           WHERE ${openTransientConditions.join(" AND ")}`,
+           WHERE ${openConditions.join(" AND ")}`,
         )
-        .all(...openTransientArgs) as Array<Record<string, unknown>>;
+        .all(...openArgs) as Array<Record<string, unknown>>;
 
-      for (const row of openTransientRows) {
+      for (const row of openRows) {
         const anom = this.mapAnomalyRow(row);
-        if (anom.kind === "LONG_TOOL_RUN" && anom.evidence.inFlight !== true) {
+        const isTransient =
+          anom.kind === "L2_APPROVAL_WAIT" ||
+          anom.kind === "STALLED_RUN" ||
+          (anom.kind === "LONG_TOOL_RUN" && anom.evidence.inFlight === true);
+
+        if (isTransient) {
+          const key = `${anom.sessionId}::${anom.kind}::${anom.fingerprint}`;
+          if (activeTransientKeys.has(key)) continue;
+
+          if (this.shouldAutoResolveTransientAnomaly(anom, thresholds, now)) {
+            this.ctx.coreDb.db
+              .prepare("UPDATE agent_anomalies SET status = 'resolved', resolved_at = ? WHERE id = ?")
+              .run(now, anom.id);
+            const resolved = this.getAgentAnomaly(anom.id);
+            if (resolved) autoResolved.push(resolved);
+          }
           continue;
         }
-        const key = `${anom.sessionId}::${anom.kind}::${anom.fingerprint}`;
-        if (activeTransientKeys.has(key)) continue;
 
-        if (this.shouldAutoResolveTransientAnomaly(anom, thresholds, now)) {
+        if (this.shouldAutoResolveLifecycleAnomaly(anom, now)) {
           this.ctx.coreDb.db
             .prepare("UPDATE agent_anomalies SET status = 'resolved', resolved_at = ? WHERE id = ?")
             .run(now, anom.id);
@@ -779,6 +917,25 @@ export class AgentAnomalyEngine {
       anomalies,
       summary,
     };
+  }
+
+  private shouldAutoResolveLifecycleAnomaly(anom: AgentAnomaly, now: number): boolean {
+    const sess = this.deps.getSession(anom.sessionId);
+    if (!sess) return true;
+    if (sess.status === "closed" || sess.archived || sess.rolledOverTo !== null) {
+      return true;
+    }
+    const isSessionActive =
+      sess.status === "running" ||
+      sess.status === "checkpointing" ||
+      sess.status === "awaiting_approval";
+    if (!isSessionActive) {
+      const ttlMs = NON_TRANSIENT_ANOMALY_TTL_MS[anom.severity] ?? 24 * 60 * 60_000;
+      if (now - anom.lastSeenAt >= ttlMs) {
+        return true;
+      }
+    }
+    return false;
   }
 
   private shouldAutoResolveTransientAnomaly(
@@ -844,9 +1001,11 @@ export class AgentAnomalyEngine {
       const callId =
         typeof anom.evidence.callId === "string" && anom.evidence.callId.trim().length > 0
           ? anom.evidence.callId.trim()
-          : anom.fingerprint.startsWith("long_tool_run:")
-            ? anom.fingerprint.slice("long_tool_run:".length)
-            : "";
+          : anom.fingerprint.startsWith("long_tool_run:inflight:")
+            ? anom.fingerprint.slice("long_tool_run:inflight:".length)
+            : anom.fingerprint.startsWith("long_tool_run:")
+              ? anom.fingerprint.slice("long_tool_run:".length)
+              : "";
 
       if (callId) {
         const resultRows = this.ctx.coreDb.db
@@ -975,6 +1134,7 @@ export class AgentAnomalyEngine {
     events: SessionEventRow[],
     thresholds: AgentAnomalyThresholds,
     now: number,
+    sessionWatermarks: Map<string, number>,
     out: DetectedCandidate[],
     activeTransientKeys: Set<string>,
   ): void {
@@ -1109,7 +1269,7 @@ export class AgentAnomalyEngine {
         if (call.completed || call.turnIndex !== latestTurnIndex) continue;
         const elapsedMs = Math.max(0, Math.round(now - call.createdAt));
         if (elapsedMs >= thresholds.longToolRunMs) {
-          const fp = `long_tool_run:${callId}`;
+          const fp = `long_tool_run:inflight:${callId}`;
           activeTransientKeys.add(`${sess.id}::LONG_TOOL_RUN::${fp}`);
           out.push({
             kind: "LONG_TOOL_RUN",
@@ -1151,6 +1311,11 @@ export class AgentAnomalyEngine {
 
     for (let i = 0; i < results.length; i++) {
       const r = results[i]!;
+      const toolFp = `tool_error_loop:${r.normalizedName.toLowerCase()}`;
+      const toolWatermark = sessionWatermarks.get(`${sess.id}::TOOL_ERROR_LOOP::${toolFp}`) ?? 0;
+      if (r.createdAt <= toolWatermark) {
+        continue;
+      }
       let stat = perToolStats.get(r.normalizedName);
       if (!stat) {
         stat = {
@@ -1176,11 +1341,12 @@ export class AgentAnomalyEngine {
         stat.latestTurnIndex = r.turnIndex;
         if (r.sampleError) stat.sampleError = r.sampleError;
 
-        // Sliding window of `toolErrorLoopWindowCalls` tool results ending at i
+        // Sliding window of `toolErrorLoopWindowCalls` tool results ending at i (strictly post-watermark)
         const winStart = Math.max(0, i - thresholds.toolErrorLoopWindowCalls + 1);
         let winErrors = 0;
         for (let j = winStart; j <= i; j++) {
           const item = results[j]!;
+          if (item.createdAt <= toolWatermark) continue;
           if (item.normalizedName === r.normalizedName && item.isError) {
             winErrors += 1;
           }
@@ -1285,10 +1451,20 @@ export class AgentAnomalyEngine {
     events: SessionEventRow[],
     botBaseline: { median: number; sampleCount: number },
     thresholds: AgentAnomalyThresholds,
+    sinceMs: number,
     out: DetectedCandidate[],
   ): void {
-    const usageEvents = events.filter((e) => e.kind === "usage");
+    const usageEvents = events.filter((e) => e.kind === "usage" && Number(e.created_at) >= sinceMs);
     if (usageEvents.length === 0) return;
+
+    // Count tool calls per turn so multi-step cumulative turn usage is normalized by LLM step count
+    const toolCallsByTurn = new Map<number, number>();
+    for (const ev of events) {
+      if (ev.kind === "tool_call") {
+        const turnIdx = Number(ev.turn_index);
+        toolCallsByTurn.set(turnIdx, (toolCallsByTurn.get(turnIdx) ?? 0) + 1);
+      }
+    }
 
     // Detector 3: CACHE_COLLAPSE
     let consecutiveLow = 0;
@@ -1301,6 +1477,25 @@ export class AgentAnomalyEngine {
     let collapseGrossInput = 0;
     let collapseLatestAt = 0;
     const priorBaselineRatios: number[] = [];
+
+    // Detector 4: TOKEN_BURN_SPIKE (coalesced at session scope `token_burn_spike:${sess.id}`)
+    let spikeTurnCount = 0;
+    let spikeSeverity: AgentAnomalySeverity = "warning";
+    let spikeLatestAt = 0;
+    let worstSpike: {
+      turnIndex: number;
+      uncachedEquivalent: number;
+      perStepUncachedEquivalent: number;
+      stepCount: number;
+      grossInput: number;
+      cachedInput: number;
+      uncachedInput: number;
+      output: number;
+      ratioToMedian: number | null;
+      exceedsAbsolute: boolean;
+      exceedsMedian: boolean;
+      hasValidBaseline: boolean;
+    } | null = null;
 
     for (const ev of usageEvents) {
       const p = safeParseObject(ev.payload_json);
@@ -1345,48 +1540,83 @@ export class AgentAnomalyEngine {
         priorBaselineRatios.push(ratio);
       }
 
-      // Detector 4: TOKEN_BURN_SPIKE
+      // Detector 4: TOKEN_BURN_SPIKE (step-normalized to prevent multi-step cached-turn floods)
       const uncachedEquivalent = q.uncachedInput + Math.round(q.cachedInput * 0.1) + q.output;
-      const exceedsAbsolute = uncachedEquivalent >= thresholds.tokenBurnSpikeAbsoluteUncached;
+      const toolCallsInTurn = toolCallsByTurn.get(Number(ev.turn_index)) ?? 0;
+      const stepCount = Math.max(1, toolCallsInTurn + 1);
+      const perStepUncachedEquivalent = Math.round(uncachedEquivalent / stepCount);
+      const exceedsAbsolute = perStepUncachedEquivalent >= thresholds.tokenBurnSpikeAbsoluteUncached;
       const hasValidBaseline = botBaseline.sampleCount >= 3 && botBaseline.median >= 5_000;
       const exceedsMedian =
-        hasValidBaseline && uncachedEquivalent >= botBaseline.median * thresholds.tokenBurnSpikeMultiplier;
+        hasValidBaseline &&
+        perStepUncachedEquivalent >= botBaseline.median * thresholds.tokenBurnSpikeMultiplier;
 
       if (exceedsAbsolute || exceedsMedian) {
+        spikeTurnCount += 1;
+        spikeLatestAt = Math.max(spikeLatestAt, Number(ev.created_at));
         const ratioToMedian =
           hasValidBaseline && botBaseline.median > 0
-            ? Number((uncachedEquivalent / botBaseline.median).toFixed(2))
+            ? Number((perStepUncachedEquivalent / botBaseline.median).toFixed(2))
             : null;
         const isCritical =
-          uncachedEquivalent >= thresholds.tokenBurnSpikeAbsoluteUncached * 2 ||
+          perStepUncachedEquivalent >= thresholds.tokenBurnSpikeAbsoluteUncached * 2 ||
           (ratioToMedian !== null && ratioToMedian >= 4);
-        out.push({
-          kind: "TOKEN_BURN_SPIKE",
-          severity: isCritical ? "critical" : "warning",
-          sessionId: sess.id,
-          botId: sess.botId,
-          rootSessionId: sess.rootSessionId,
-          fingerprint: `token_burn_spike:turn_${ev.turn_index}`,
-          title: `Token burn spike on turn ${ev.turn_index} (${uncachedEquivalent.toLocaleString("en-US")} eq tokens)`,
-          summary: ratioToMedian
-            ? `Turn ${ev.turn_index} burned ${uncachedEquivalent.toLocaleString("en-US")} uncached-equivalent tokens (${ratioToMedian}x bot 7d median ${botBaseline.median.toLocaleString("en-US")}).`
-            : `Turn ${ev.turn_index} burned ${uncachedEquivalent.toLocaleString("en-US")} uncached-equivalent tokens (threshold ${thresholds.tokenBurnSpikeAbsoluteUncached.toLocaleString("en-US")}).`,
-          evidence: {
+        if (isCritical) spikeSeverity = "critical";
+        if (
+          !worstSpike ||
+          perStepUncachedEquivalent >= worstSpike.perStepUncachedEquivalent
+        ) {
+          worstSpike = {
             turnIndex: Number(ev.turn_index),
-            uncachedEquivalentTokens: uncachedEquivalent,
+            uncachedEquivalent,
+            perStepUncachedEquivalent,
+            stepCount,
             grossInput: q.grossInput,
             cachedInput: q.cachedInput,
             uncachedInput: q.uncachedInput,
             output: q.output,
-            bot7dMedian: hasValidBaseline ? botBaseline.median : null,
-            bot7dSampleCount: botBaseline.sampleCount,
             ratioToMedian,
             exceedsAbsolute,
             exceedsMedian,
-          },
-          latestEventAt: Number(ev.created_at),
-        });
+            hasValidBaseline,
+          };
+        }
       }
+    }
+
+    if (worstSpike) {
+      out.push({
+        kind: "TOKEN_BURN_SPIKE",
+        severity: spikeSeverity,
+        sessionId: sess.id,
+        botId: sess.botId,
+        rootSessionId: sess.rootSessionId,
+        fingerprint: `token_burn_spike:${sess.id}`,
+        title:
+          spikeTurnCount > 1
+            ? `Token burn spike across ${spikeTurnCount} turns (peak ${worstSpike.perStepUncachedEquivalent.toLocaleString("en-US")} eq tokens/step)`
+            : `Token burn spike on turn ${worstSpike.turnIndex} (${worstSpike.perStepUncachedEquivalent.toLocaleString("en-US")} eq tokens)`,
+        summary: worstSpike.ratioToMedian
+          ? `Turn ${worstSpike.turnIndex} burned ${worstSpike.perStepUncachedEquivalent.toLocaleString("en-US")} per-step uncached-equivalent tokens (${worstSpike.ratioToMedian}x bot 7d median ${botBaseline.median.toLocaleString("en-US")}).`
+          : `Turn ${worstSpike.turnIndex} burned ${worstSpike.perStepUncachedEquivalent.toLocaleString("en-US")} per-step uncached-equivalent tokens (threshold ${thresholds.tokenBurnSpikeAbsoluteUncached.toLocaleString("en-US")}).`,
+        evidence: {
+          turnIndex: worstSpike.turnIndex,
+          spikeTurnCount,
+          uncachedEquivalentTokens: worstSpike.uncachedEquivalent,
+          perStepUncachedEquivalentTokens: worstSpike.perStepUncachedEquivalent,
+          stepCount: worstSpike.stepCount,
+          grossInput: worstSpike.grossInput,
+          cachedInput: worstSpike.cachedInput,
+          uncachedInput: worstSpike.uncachedInput,
+          output: worstSpike.output,
+          bot7dMedian: worstSpike.hasValidBaseline ? botBaseline.median : null,
+          bot7dSampleCount: botBaseline.sampleCount,
+          ratioToMedian: worstSpike.ratioToMedian,
+          exceedsAbsolute: worstSpike.exceedsAbsolute,
+          exceedsMedian: worstSpike.exceedsMedian,
+        },
+        latestEventAt: spikeLatestAt,
+      });
     }
 
     if (collapseTrigger) {
@@ -1433,10 +1663,14 @@ export class AgentAnomalyEngine {
     sess: SessionRecord,
     events: SessionEventRow[],
     thresholds: AgentAnomalyThresholds,
+    sessionWatermarks: Map<string, number>,
     out: DetectedCandidate[],
   ): boolean {
+    const fp = `failover_storm:session:${sess.id}`;
+    const watermark = sessionWatermarks.get(`${sess.id}::FAILOVER_STORM::${fp}`) ?? 0;
     const qualifying: Array<{ createdAt: number; kind: string }> = [];
     for (const ev of events) {
+      if (Number(ev.created_at) <= watermark) continue;
       if (
         ev.kind !== "provider_failover" &&
         ev.kind !== "turn_error" &&
@@ -1464,7 +1698,7 @@ export class AgentAnomalyEngine {
       sessionId: sess.id,
       botId: sess.botId,
       rootSessionId: sess.rootSessionId,
-      fingerprint: `failover_storm:session:${sess.id}`,
+      fingerprint: fp,
       title: `Provider failover/retry storm (${win.count} events in ${Math.round(thresholds.failoverStormWindowMs / 60_000)}m)`,
       summary: `Session ${sess.id} hit ${win.count} failover/retry events within ${Math.round(thresholds.failoverStormWindowMs / 60_000)} minutes.`,
       evidence: {
@@ -1486,6 +1720,7 @@ export class AgentAnomalyEngine {
     now: number,
     thresholds: AgentAnomalyThresholds,
     alreadyFlaggedSessionIds: Set<string>,
+    crossSessionWatermarks: Map<string, number>,
     out: DetectedCandidate[],
   ): void {
     if (botIds.length === 0) return;
@@ -1528,7 +1763,10 @@ export class AgentAnomalyEngine {
       byBot.set(r.bot_id, list);
     }
 
-    for (const [botId, items] of byBot) {
+    for (const [botId, rawItems] of byBot) {
+      const botFp = `failover_storm:bot:${botId}`;
+      const botWatermark = crossSessionWatermarks.get(`FAILOVER_STORM::${botFp}`) ?? 0;
+      const items = botWatermark > 0 ? rawItems.filter((x) => x.createdAt > botWatermark) : rawItems;
       if (items.length < thresholds.failoverStormMinEvents) continue;
       const win = maxSlidingWindowCount(
         items.map((x) => x.createdAt),

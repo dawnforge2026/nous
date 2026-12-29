@@ -5,19 +5,24 @@ import { join, resolve } from "node:path";
 import WebSocket from "ws";
 import {
   captureCheckpoint,
+  checkoutBranch,
   cloneWorktreeCow,
+  commitWorktree,
   copyCheckpoints,
   createWorktree,
   diffCheckpoints,
+  discardWorktreeFiles,
   discoverGitRepos,
   getWorktreeCommitDiff,
   getWorktreeCommitLog,
   getWorktreeLiveDiff,
+  getWorktreePrStatus,
   getWorktreeStatus,
   listCheckpoints,
   listRepoDirectory,
   listWorktrees,
   pruneCheckpointsAfter,
+  pushWorktree,
   readRepoFile,
   removeWorktree,
   restoreCheckpoint,
@@ -107,16 +112,21 @@ import {
   SessionSetConfigOptionParamsSchema,
   SessionSetModeParamsSchema,
   SessionSteerParamsSchema,
+  WorktreeCheckoutParamsSchema,
   WorktreeCheckpointParamsSchema,
   WorktreeCheckpointsListParamsSchema,
   WorktreeCloneCowParamsSchema,
   WorktreeCommitDiffParamsSchema,
   WorktreeCommitLogParamsSchema,
+  WorktreeCommitParamsSchema,
   WorktreeCopyCheckpointsParamsSchema,
   WorktreeCreateParamsSchema,
   WorktreeDiffParamsSchema,
+  WorktreeDiscardParamsSchema,
   WorktreeListParamsSchema,
   WorktreeLiveDiffParamsSchema,
+  WorktreePrStatusParamsSchema,
+  WorktreePushParamsSchema,
   WorktreeRemoveParamsSchema,
   WorktreeRestoreParamsSchema,
   WorktreeStageParamsSchema,
@@ -147,7 +157,10 @@ import { validateBrowserUploadFiles } from "./browser-upload-guard.js";
 import { openFileExternally, readFilePreview } from "./file-preview.js";
 import { executeLocalHttpProxy } from "./http-proxy.js";
 import { loadOrCreateNodeIdentity, signNodeChallenge, type NodeIdentity } from "./identity.js";
-import { assertPathNotInReadOnlyRoots } from "./readonly-guard.js";
+import {
+  assertPathNotInReadOnlyRoots,
+  evaluateReadOnlyRootsForAcpRequest,
+} from "./readonly-guard.js";
 import { ThinkingTimer } from "./thinking-timer.js";
 
 /** Current NodeAgent package/runtime version reported on `node.register` and `node.heartbeat`. */
@@ -538,6 +551,8 @@ export class NodeAgent {
   private readonly offlineBufferTtlMs: number;
 
   private ws: WebSocket | null = null;
+  private registerTimer: NodeJS.Timeout | null = null;
+  private shutdownAbort = new AbortController();
   private heartbeatTimer: NodeJS.Timeout | null = null;
   private lastCpuSample: CpuTimesSnapshot | null = readCpuTimesSnapshot();
   private pingTimer: NodeJS.Timeout | null = null;
@@ -851,6 +866,9 @@ export class NodeAgent {
 
   public async start(waitForConnectedMs = 10_000): Promise<void> {
     this.stopped = false;
+    if (this.shutdownAbort.signal.aborted) {
+      this.shutdownAbort = new AbortController();
+    }
     this.browser.startIdleReaper();
     this.connectSocket();
     await this.waitUntilConnected(waitForConnectedMs);
@@ -916,6 +934,7 @@ export class NodeAgent {
 
   public async stop(): Promise<void> {
     this.stopped = true;
+    this.shutdownAbort.abort();
     this.probeAbortController?.abort();
     for (const waiter of this.readyWaiters.splice(0)) {
       waiter.reject(new Error(`NodeAgent ${this.identity.nodeId} stopped before connecting`));
@@ -961,7 +980,15 @@ export class NodeAgent {
     await Promise.allSettled([...this.adapters.values()].map((adapter) => adapter.dispose()));
   }
 
+  private clearRegisterTimer(): void {
+    if (this.registerTimer) {
+      clearTimeout(this.registerTimer);
+      this.registerTimer = null;
+    }
+  }
+
   private stopHeartbeatAndPing(): void {
+    this.clearRegisterTimer();
     if (this.heartbeatTimer) {
       clearInterval(this.heartbeatTimer);
       this.heartbeatTimer = null;
@@ -975,6 +1002,7 @@ export class NodeAgent {
 
   private connectSocket(): void {
     if (this.stopped) return;
+    this.clearRegisterTimer();
     const ws = new WebSocket(this.hubWsUrl, {
       handshakeTimeout: this.handshakeTimeoutMs,
       ...(this.enrollToken
@@ -984,6 +1012,16 @@ export class NodeAgent {
     this.ws = ws;
     this.registered = false;
     this.missedPongs = 0;
+
+    ws.on("open", () => {
+      if (this.ws !== ws || this.registered) return;
+      this.clearRegisterTimer();
+      this.registerTimer = setTimeout(() => {
+        if (this.ws === ws && !this.registered) {
+          ws.terminate();
+        }
+      }, this.handshakeTimeoutMs);
+    });
 
     ws.on("pong", () => {
       if (this.ws === ws) {
@@ -1001,8 +1039,26 @@ export class NodeAgent {
         return;
       }
 
+      // Registration error from Hub -> fail handshake cleanly and tear down socket for reconnect
+      if (msg.id === "register-handshake" && "error" in msg) {
+        this.clearRegisterTimer();
+        const errObj = msg.error as { message?: unknown } | undefined;
+        const errMsg =
+          typeof errObj?.message === "string" && errObj.message.trim()
+            ? errObj.message.trim()
+            : "Node registration handshake rejected by Hub";
+        if (this.readyWaiters.length > 0 && /4003|auth|enroll|forbidden|unauthorized/i.test(errMsg)) {
+          for (const waiter of this.readyWaiters.splice(0)) {
+            waiter.reject(new Error(`NodeAgent ${this.identity.nodeId} registration error: ${errMsg}`));
+          }
+        }
+        ws.close(1011, "register-handshake error");
+        return;
+      }
+
       // Registration ACK
       if (msg.id === "register-handshake" && "result" in msg) {
+        this.clearRegisterTimer();
         this.registered = true;
         this.reconnectAttempt = 0;
         for (const adapter of this.adapters.values()) {
@@ -1085,7 +1141,11 @@ export class NodeAgent {
       if (method === "node.challenge") {
         const nonce = (msg.params as { nonce?: string } | undefined)?.nonce;
         if (!nonce) return;
-        void this.handleNodeChallenge(ws, nonce);
+        void this.handleNodeChallenge(ws, nonce).catch(() => {
+          if (this.ws === ws) {
+            ws.terminate();
+          }
+        });
         return;
       }
 
@@ -1611,6 +1671,10 @@ export class NodeAgent {
           const adapter = this.adapters.get(parsed.provider);
           if (!adapter) {
             replyErr(`Provider not configured on node ${this.identity.nodeId}: ${parsed.provider}`);
+            return;
+          }
+          if (this.activeRuns.has(parsed.runId)) {
+            replyErr(`Duplicate active runId on node ${this.identity.nodeId}: ${parsed.runId}`);
             return;
           }
 
@@ -2295,11 +2359,33 @@ export class NodeAgent {
         case "host.exec": {
           const parsed = HostExecParamsSchema.parse(params);
           assertPathWithinAllowedRoots(parsed.cwd, this.allowedRoots);
+          if (this.readOnlyRoots.length > 0) {
+            const quoteForGuard = (tok: string) =>
+              /[\s"'`$\\;|&<>()]/.test(tok) ? `'${tok.replace(/'/g, `'\\''`)}'` : tok;
+            const syntheticCmd = [parsed.command, ...(parsed.args ?? [])]
+              .map(quoteForGuard)
+              .join(" ");
+            const roVerdict = evaluateReadOnlyRootsForAcpRequest({
+              cwd: parsed.cwd,
+              readOnlyRoots: this.readOnlyRoots,
+              req: {
+                title: "host.exec",
+                kind: "execute",
+                rawInput: { command: syntheticCmd },
+              },
+            });
+            if (roVerdict.blocked) {
+              throw new Error(
+                `READONLY_ROOT_FORBIDDEN: host.exec blocked by readOnlyRoots ("${roVerdict.matchedRoot}"): ${roVerdict.detail}`,
+              );
+            }
+          }
           const res = await hostExec({
             command: parsed.command,
             args: parsed.args,
             cwd: parsed.cwd,
             timeoutMs: parsed.timeoutMs,
+            signal: this.shutdownAbort.signal,
             sandbox: parsed.useSandbox ? { allowWriteDirs: [parsed.cwd] } : null,
           });
           replyOk(res);
@@ -2466,6 +2552,90 @@ export class NodeAgent {
           return;
         }
 
+        case "worktree.commit": {
+          const parsed = WorktreeCommitParamsSchema.parse(params);
+          assertPathWithinAllowedRoots(parsed.worktreePath, this.allowedRoots);
+          try {
+            assertPathNotInReadOnlyRoots(parsed.worktreePath, this.readOnlyRoots);
+          } catch (err) {
+            const detail = err instanceof Error ? err.message : String(err);
+            throw new Error(`READ_ONLY_ROOT: ${detail}`);
+          }
+          const result = await commitWorktree({
+            worktreePath: parsed.worktreePath,
+            message: parsed.message,
+            stageAll: parsed.stageAll,
+          });
+          replyOk(result);
+          return;
+        }
+
+        case "worktree.discard": {
+          const parsed = WorktreeDiscardParamsSchema.parse(params);
+          assertPathWithinAllowedRoots(parsed.worktreePath, this.allowedRoots);
+          try {
+            assertPathNotInReadOnlyRoots(parsed.worktreePath, this.readOnlyRoots);
+          } catch (err) {
+            const detail = err instanceof Error ? err.message : String(err);
+            throw new Error(`READ_ONLY_ROOT: ${detail}`);
+          }
+          const result = await discardWorktreeFiles({
+            worktreePath: parsed.worktreePath,
+            paths: parsed.paths,
+            includeUntracked: parsed.includeUntracked,
+          });
+          replyOk(result);
+          return;
+        }
+
+        case "worktree.checkout": {
+          const parsed = WorktreeCheckoutParamsSchema.parse(params);
+          assertPathWithinAllowedRoots(parsed.worktreePath, this.allowedRoots);
+          try {
+            assertPathNotInReadOnlyRoots(parsed.worktreePath, this.readOnlyRoots);
+          } catch (err) {
+            const detail = err instanceof Error ? err.message : String(err);
+            throw new Error(`READ_ONLY_ROOT: ${detail}`);
+          }
+          const result = await checkoutBranch({
+            worktreePath: parsed.worktreePath,
+            branch: parsed.branch,
+            create: parsed.create,
+            baseRef: parsed.baseRef,
+          });
+          replyOk(result);
+          return;
+        }
+
+        case "worktree.push": {
+          const parsed = WorktreePushParamsSchema.parse(params);
+          assertPathWithinAllowedRoots(parsed.worktreePath, this.allowedRoots);
+          try {
+            assertPathNotInReadOnlyRoots(parsed.worktreePath, this.readOnlyRoots);
+          } catch (err) {
+            const detail = err instanceof Error ? err.message : String(err);
+            throw new Error(`READ_ONLY_ROOT: ${detail}`);
+          }
+          const result = await pushWorktree({
+            worktreePath: parsed.worktreePath,
+            remote: parsed.remote,
+            branch: parsed.branch,
+            setUpstream: parsed.setUpstream,
+          });
+          replyOk(result);
+          return;
+        }
+
+        case "worktree.pr_status": {
+          const parsed = WorktreePrStatusParamsSchema.parse(params);
+          assertPathWithinAllowedRoots(parsed.worktreePath, this.allowedRoots);
+          const result = await getWorktreePrStatus({
+            worktreePath: parsed.worktreePath,
+          });
+          replyOk(result);
+          return;
+        }
+
         case "git.discover_repos": {
           const parsed = GitDiscoverReposParamsSchema.parse(params ?? {});
           const repos = await discoverGitRepos(this.allowedRoots, parsed.maxDepth);
@@ -2502,6 +2672,7 @@ export class NodeAgent {
         case "fs.read_preview": {
           const preview = readFilePreview(params, {
             allowedRoots: this.allowedRoots,
+            browserProfilesDir: this.browserProfilesDir,
           });
           replyOk(preview);
           return;
@@ -2510,6 +2681,7 @@ export class NodeAgent {
         case "fs.open_external": {
           const opened = await openFileExternally(params, {
             allowedRoots: this.allowedRoots,
+            browserProfilesDir: this.browserProfilesDir,
           });
           replyOk(opened);
           return;

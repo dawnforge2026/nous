@@ -97,14 +97,16 @@ struct NousApp: App {
                     }
 
                 // Privacy Shield: restrict strictly to `.background` so Face ID Hard L2 prompts,
-                // system permission sheets, and Control Center (`.inactive`) are NEVER obscured!
+                // system permission sheets, and Control Center (`.inactive`) are NEVER obscured.
+                // Cover instantaneously (zero-duration) on `.background` so the iOS App Switcher
+                // snapshot never captures translucent or partially faded sensitive content.
                 Group {
                     if scenePhase == .background {
                         PrivacyShieldView()
                             .transition(.opacity)
                     }
                 }
-                .animation(.easeInOut(duration: 0.16), value: scenePhase == .background)
+                .animation(scenePhase == .background ? nil : .easeOut(duration: 0.16), value: scenePhase == .background)
             }
             .preferredColorScheme(effectiveColorScheme)
             .onChange(of: scenePhase) { _, nextPhase in
@@ -124,8 +126,7 @@ struct NousApp: App {
 private struct PrivacyShieldView: View {
     var body: some View {
         ZStack {
-            Rectangle()
-                .fill(.ultraThinMaterial)
+            NousTheme.canvas
                 .ignoresSafeArea()
             VStack(spacing: 14) {
                 PrismFacetMark(size: 72, showTileBackground: true)

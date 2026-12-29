@@ -8,6 +8,8 @@ Nous captures a Hidden Git Ref (`refs/agentos/checkpoints/<sessionId>/turn/<n>`)
 nous nodes repos --node <nodeId> --json
 nous projects add --name my-repo --node <nodeId> --repo <absRepoPath> --branch main --bot <botId> --json
 nous projects list --json
+nous projects update <projectId> [--name <name>] [--branch <branch>] [--bot <botId>] --json
+nous projects delete <projectId> --json
 
 # Create an isolated worktree or attach an existing worktree to a bound session
 nous projects session <projectId> --mode new_worktree --branch feat/fix --title "Fix regression" --json
@@ -18,13 +20,20 @@ nous projects session <projectId> --mode existing_worktree --worktree <absWorktr
 ```bash
 # Create, list, inspect live status/diff, and remove Git worktrees on a target node
 nous worktree create --node <nodeId> --repo <absRepoPath> --worktree <absWorktreePath> --branch <branch> [--base <ref>] --json
+nous worktree clone-cow --node <nodeId> --source <absWorktreePath> --branch <newBranch> [--target <absTargetPath>] --json
 nous worktree list --node <nodeId> --repo <absRepoPath> --json
 nous worktree status --node <nodeId> --worktree <absWorktreePath> --json
 nous worktree diff --node <nodeId> --worktree <absWorktreePath> --mode working_tree --json
 nous worktree commits --node <nodeId> --worktree <absWorktreePath> [--base <ref>] [--limit 30] --json
 nous worktree commit-diff --node <nodeId> --worktree <absWorktreePath> --sha <commitSha> --json
 nous worktree stage --node <nodeId> --worktree <absWorktreePath> --paths <file1,file2> [--unstage] --json
+nous worktree commit [--node <nodeId>] --worktree <absWorktreePath> -m "<message>" [--stage-all] --json
+nous worktree discard [--node <nodeId>] --worktree <absWorktreePath> --paths <file1,file2> [--include-untracked] --json
+nous worktree checkout [--node <nodeId>] --worktree <absWorktreePath> --branch <branch> [--create] [--base <ref>] --json
+nous worktree push [--node <nodeId>] --worktree <absWorktreePath> [--remote origin] [--branch <branch>] [--set-upstream] --json
+nous worktree pr-status [--node <nodeId>] --worktree <absWorktreePath> --json
 nous worktree remove --node <nodeId> --repo <absRepoPath> --worktree <absWorktreePath> [--force] --json
+nous worktree gc --repo <absRepoPath> [--dry-run] [--force] [--prune-checkpoints] --json
 ```
 
 ## Time Machine Commands
@@ -61,11 +70,14 @@ nous timemachine rollback --session <sessionId> --turn 1 --chat-only --json
   - `no_checkpoint_for_turn` — Session has a worktree, `--ref` was omitted, and no non-superseded `refs/agentos/checkpoints/<sessionId>/turn/<n>` ref exists for that turn (gracefully falls back to chat-only rollback).
 - If a worktree-bound rollback fails because the worktree path is missing/invalid or the node is offline, Hub returns `400` / `503` instead of silently downgrading — retry with `--chat-only` if you only want to roll back conversation history.
 
+## Session Fork & Fork-to-Race
+```bash
 # Non-destructive session fork & Fork-to-Race (CoW worktree cloning per lane, zero mutation to source session/worktree)
-nous session fork <sessionId> [--at-turn <n>] [--clone-worktree] [--branch <name>] [--provider <id>] [--model <id>] [--effort low|medium|high|xhigh] --json
-nous session fork-race --session <sessionId> [--at-turn <n>] --target <bot>[:<provider>[:<model>[:<effort>]]] ... [--prompt "<text>"] [--isolation auto_isolated|cow_clone|new_worktree|shared_readonly] [--blind] --json
+nous session fork <sessionId> [--at-turn <n>] [--clone-worktree] [--branch <name>] [--provider <id>] [--model <id>] [--effort low|medium|high|xhigh|max] --json
+nous session fork-race <sessionId> [--at-turn <n>] --target <bot>[:<provider>[:<model>[:<effort>]]] ... [--prompt "<text>"] [--isolation auto_isolated|cow_clone|new_worktree|shared_readonly] [--blind] --json
 nous races diffs <raceId> [--base-ref <ref>] [--mode working_tree|staged|vs_base] --json
 nous races winner <raceId> <laneId> --json
+```
 
 ## Safety Rules
 - Always inspect `nous timemachine diff` or `nous worktree diff` before rolling back workspace files.

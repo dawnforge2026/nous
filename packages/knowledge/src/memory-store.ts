@@ -32,6 +32,7 @@ import {
   type MemoryQuotasConfig,
   type MemoryQuotasSnapshot,
 } from "@nous/protocol";
+import { withGitRepoLock } from "./git-repo-lock.js";
 import { parseAndValidateInvariants } from "./invariants.js";
 import { assertNoSecrets, KnowledgeGuardError, redactSecrets } from "./secret-guard.js";
 import { parseAndValidateSkillMarkdown } from "./skills-loader.js";
@@ -988,6 +989,10 @@ export class MemoryStore {
    * Enforces hard quotas, 2048B body cap, secret scanning, symlink containment, and isolated Git commit.
    */
   public async upsertCard(params: MemoryCardUpsertParams): Promise<MemoryUpsertResult> {
+    return withGitRepoLock(this.rootDir, () => this.upsertCardUnlocked(params));
+  }
+
+  private async upsertCardUnlocked(params: MemoryCardUpsertParams): Promise<MemoryUpsertResult> {
     const resolved = this.resolveCardPath(params);
     const today = formatIsoUtcDay(params.now ?? new Date());
     const updatedAt = params.updatedAt ?? today;
@@ -1081,6 +1086,10 @@ export class MemoryStore {
   }
 
   public async deleteCard(params: MemoryCardDeleteParams): Promise<MemoryDeleteResult> {
+    return withGitRepoLock(this.rootDir, () => this.deleteCardUnlocked(params));
+  }
+
+  private async deleteCardUnlocked(params: MemoryCardDeleteParams): Promise<MemoryDeleteResult> {
     const resolved = this.resolveCardPath(params);
     const st = safeLstat(resolved.absPath);
     if (!st) {

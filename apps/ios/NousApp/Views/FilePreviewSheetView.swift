@@ -49,7 +49,9 @@ private struct ShareableFileItem: Identifiable {
     let id = UUID()
     let subject: String
     let tempFileURL: URL?
+    let tempDirURL: URL?
     let fallbackText: String?
+    let fallbackData: Data?
 }
 
 // MARK: - Root File Preview Sheet
@@ -164,6 +166,7 @@ private struct FilePreviewDocumentScreen: View {
     @State private var copiedContent = false
     @State private var externalOpenMessage: String? = nil
     @State private var shareItem: ShareableFileItem? = nil
+    @State private var createdShareTempDirs: [URL] = []
 
     // SVG file preview state (Preview / Source + backdrop switcher)
     @State private var svgSourceText: String? = nil
@@ -447,8 +450,17 @@ private struct FilePreviewDocumentScreen: View {
                 pendingScrollHeadingId = selected.id
             }
         }
-        .sheet(item: $shareItem) { item in
-            FilePreviewActivityShareSheet(item: item)
+        .sheet(item: $shareItem, onDismiss: {
+            cleanupAllShareTempDirs()
+        }) { item in
+            FilePreviewActivityShareSheet(item: item) {
+                if let dir = item.tempDirURL {
+                    cleanupShareTempDir(dir)
+                }
+            }
+        }
+        .onDisappear {
+            cleanupAllShareTempDirs()
         }
         .task(id: "\(resolvedPath)|\(reloadToken)") {
             await loadPreview()
@@ -607,7 +619,8 @@ private struct FilePreviewDocumentScreen: View {
 
             Divider()
 
-            if let content = preview?.content, !content.isEmpty {
+            if let content = (isSvgPreview ? (svgSourceText ?? preview?.content) : preview?.content),
+               !content.isEmpty {
                 Button {
                     copyText(content)
                     copiedContent = true
@@ -979,7 +992,10 @@ private struct FilePreviewDocumentScreen: View {
                 .accessibilityIdentifier("file-preview-wrap-toggle")
 
                 Button {
-                    copyText(preview.content ?? "")
+                    let copySource = isSvgPreview
+                        ? (svgSourceText ?? preview.content ?? "")
+                        : (preview.content ?? "")
+                    copyText(copySource)
                     copiedContent = true
                     DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) {
                         copiedContent = false
@@ -1692,6 +1708,7 @@ private struct FilePreviewDocumentScreen: View {
     }
 
     private var canShareCurrentFile: Bool {
+        if isSvgPreview, let svgText = svgSourceText, !svgText.isEmpty { return true }
         if let content = preview?.content, !content.isEmpty { return true }
         if rawBinaryData != nil { return true }
         return false
@@ -1702,27 +1719,80 @@ private struct FilePreviewDocumentScreen: View {
             .replacingOccurrences(of: "/", with: "_")
             .replacingOccurrences(of: "\\", with: "_")
         let finalName = safeName.isEmpty ? "document.txt" : safeName
+        let isMemoryOnly = (store?.activeHub?.storagePolicy == .memoryOnly)
 
         if let data = rawBinaryData {
-            let url = writeTempShareFile(data: data, filename: finalName)
-            shareItem = ShareableFileItem(subject: finalName, tempFileURL: url, fallbackText: nil)
-        } else if let content = preview?.content {
-            let data = Data(content.utf8)
-            let url = writeTempShareFile(data: data, filename: finalName)
-            shareItem = ShareableFileItem(subject: finalName, tempFileURL: url, fallbackText: content)
+            if isMemoryOnly {
+                shareItem = ShareableFileItem(
+                    subject: finalName,
+                    tempFileURL: nil,
+                    tempDirURL: nil,
+                    fallbackText: isSvgPreview ? svgSourceText : nil,
+                    fallbackData: data
+                )
+            } else {
+                let created = writeTempShareFile(data: data, filename: finalName)
+                if let dir = created?.dir {
+                    createdShareTempDirs.append(dir)
+                }
+                shareItem = ShareableFileItem(
+                    subject: finalName,
+                    tempFileURL: created?.file,
+                    tempDirURL: created?.dir,
+                    fallbackText: nil,
+                    fallbackData: data
+                )
+            }
+        } else if let content = (isSvgPreview ? (svgSourceText ?? preview?.content) : preview?.content) {
+            if isMemoryOnly {
+                shareItem = ShareableFileItem(
+                    subject: finalName,
+                    tempFileURL: nil,
+                    tempDirURL: nil,
+                    fallbackText: content,
+                    fallbackData: nil
+                )
+            } else {
+                let data = Data(content.utf8)
+                let created = writeTempShareFile(data: data, filename: finalName)
+                if let dir = created?.dir {
+                    createdShareTempDirs.append(dir)
+                }
+                shareItem = ShareableFileItem(
+                    subject: finalName,
+                    tempFileURL: created?.file,
+                    tempDirURL: created?.dir,
+                    fallbackText: content,
+                    fallbackData: nil
+                )
+            }
         }
     }
 
-    private func writeTempShareFile(data: Data, filename: String) -> URL? {
+    private func writeTempShareFile(data: Data, filename: String) -> (dir: URL, file: URL)? {
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("nous-share-\(UUID().uuidString.prefix(8))", isDirectory: true)
         do {
             try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
             let fileURL = dir.appendingPathComponent(filename)
             try data.write(to: fileURL, options: .atomic)
-            return fileURL
+            return (dir, fileURL)
         } catch {
+            try? FileManager.default.removeItem(at: dir)
             return nil
+        }
+    }
+
+    private func cleanupShareTempDir(_ dir: URL) {
+        try? FileManager.default.removeItem(at: dir)
+        createdShareTempDirs.removeAll(where: { $0 == dir })
+    }
+
+    private func cleanupAllShareTempDirs() {
+        let dirs = createdShareTempDirs
+        createdShareTempDirs.removeAll()
+        for dir in dirs {
+            try? FileManager.default.removeItem(at: dir)
         }
     }
 
@@ -2020,6 +2090,14 @@ private struct ZoomablePreviewImageCanvas: View {
 private struct PDFKitDocumentRepresentable: UIViewRepresentable {
     let data: Data
 
+    final class Coordinator {
+        var lastData: Data?
+    }
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator()
+    }
+
     func makeUIView(context: Context) -> PDFView {
         let view = PDFView()
         view.autoScales = true
@@ -2028,12 +2106,14 @@ private struct PDFKitDocumentRepresentable: UIViewRepresentable {
         view.displaysPageBreaks = true
         view.backgroundColor = UIColor.systemGroupedBackground
         view.document = PDFDocument(data: data)
+        context.coordinator.lastData = data
         return view
     }
 
     func updateUIView(_ uiView: PDFView, context: Context) {
-        if uiView.document == nil {
+        if context.coordinator.lastData != data || uiView.document == nil {
             uiView.document = PDFDocument(data: data)
+            context.coordinator.lastData = data
         }
     }
 }
@@ -2044,6 +2124,7 @@ private struct PDFKitDocumentRepresentable: UIViewRepresentable {
 #if canImport(UIKit)
 private struct FilePreviewActivityShareSheet: UIViewControllerRepresentable {
     let item: ShareableFileItem
+    var onComplete: (() -> Void)? = nil
 
     func makeUIViewController(context: Context) -> UIActivityViewController {
         var activityItems: [Any] = []
@@ -2051,9 +2132,15 @@ private struct FilePreviewActivityShareSheet: UIViewControllerRepresentable {
             activityItems.append(url)
         } else if let text = item.fallbackText {
             activityItems.append(text)
+        } else if let data = item.fallbackData {
+            activityItems.append(data)
         }
         let vc = UIActivityViewController(activityItems: activityItems, applicationActivities: nil)
         vc.setValue(item.subject, forKey: "subject")
+        let completion = onComplete
+        vc.completionWithItemsHandler = { _, _, _, _ in
+            completion?()
+        }
         return vc
     }
 
@@ -2062,6 +2149,7 @@ private struct FilePreviewActivityShareSheet: UIViewControllerRepresentable {
 #else
 private struct FilePreviewActivityShareSheet: View {
     let item: ShareableFileItem
+    var onComplete: (() -> Void)? = nil
     var body: some View {
         Text(item.fallbackText ?? item.subject)
     }

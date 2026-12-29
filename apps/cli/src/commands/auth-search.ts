@@ -13,7 +13,7 @@ import {
   profileConfigPath,
   readCurrentProfileName,
   writeCurrentProfileName,
-} from "../profiles.js";
+} from "../profile-lite.js";
 
 interface GlobalSearchHitLike {
   type?: string;

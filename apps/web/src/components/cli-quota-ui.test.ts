@@ -626,35 +626,39 @@ describe("ProviderQuotaPopover helpers", () => {
 
     // Settings CustomQuotaProvidersSection renders masked secret path & redacted headers only
     const settingsHtml = renderToStaticMarkup(
-      createElement(CustomQuotaProvidersSection, {
-        hubUrl: "http://127.0.0.1:8787",
-        nodes: [],
-        initialProviders: [
-          {
-            id: "gateway-pool",
-            displayName: "Gateway Credit Pool",
-            enabled: true,
-            scope: "hub",
-            kind: "http_json",
-            url: "https://router.example.com/api/v1/credits",
-            method: "GET",
-            headers: { Authorization: "[REDACTED]" },
-            redactedHeaderNames: ["Authorization"],
-            auth: {
-              type: "bearer_file",
-              hasTokenFile: true,
-              tokenFilePathMasked: ".../router-key.txt",
+      createElement(
+        ConfirmProvider,
+        null,
+        createElement(CustomQuotaProvidersSection, {
+          hubUrl: "http://127.0.0.1:8787",
+          nodes: [],
+          initialProviders: [
+            {
+              id: "gateway-pool",
+              displayName: "Gateway Credit Pool",
+              enabled: true,
+              scope: "hub",
+              kind: "http_json",
+              url: "https://router.example.com/api/v1/credits",
+              method: "GET",
+              headers: { Authorization: "[REDACTED]" },
+              redactedHeaderNames: ["Authorization"],
+              auth: {
+                type: "bearer_file",
+                hasTokenFile: true,
+                tokenFilePathMasked: ".../router-key.txt",
+              },
+              timeoutMs: 15_000,
+              responseFormat: "mapped",
+              fieldMap: {
+                limitAmount: "data.total_credits",
+                usedAmount: "data.total_usage",
+                defaultCurrency: "USD",
+              },
             },
-            timeoutMs: 15_000,
-            responseFormat: "mapped",
-            fieldMap: {
-              limitAmount: "data.total_credits",
-              usedAmount: "data.total_usage",
-              defaultCurrency: "USD",
-            },
-          },
-        ],
-      }),
+          ],
+        }),
+      ),
     );
     expect(settingsHtml).toContain("settings-custom-quota-providers-card");
     expect(settingsHtml).toContain("custom-quota-item-gateway-pool");

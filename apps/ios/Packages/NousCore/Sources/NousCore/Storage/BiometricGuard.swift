@@ -25,6 +25,30 @@ public final class BiometricGuard: Sendable {
         self.customEvaluator = evaluator
     }
 
+    /// Selects the preferred `LAPolicy`, prioritizing `.deviceOwnerAuthentication` so iOS
+    /// prompts Face ID / Touch ID first and seamlessly allows device passcode fallback
+    /// (instead of failing on `LAError.userFallback` or biometric lockout).
+    public static func selectPolicy(canEvaluate: (LAPolicy) -> Bool) -> LAPolicy? {
+        if canEvaluate(.deviceOwnerAuthentication) {
+            return .deviceOwnerAuthentication
+        }
+        if canEvaluate(.deviceOwnerAuthenticationWithBiometrics) {
+            return .deviceOwnerAuthenticationWithBiometrics
+        }
+        return nil
+    }
+
+    /// Maps `LocalAuthentication` errors cleanly into `.cancelled` vs `.failed(detail)`.
+    public static func classifyError(_ error: Error) -> BiometricAuthResult {
+        if let laError = error as? LAError {
+            if laError.code == .userCancel || laError.code == .appCancel || laError.code == .systemCancel {
+                return .cancelled
+            }
+            return .failed(laError.localizedDescription)
+        }
+        return .failed(error.localizedDescription)
+    }
+
     public func authorizeHardL2Approval(reason: String) async -> BiometricAuthResult {
         if let customEvaluator {
             return await customEvaluator(reason)
@@ -33,26 +57,18 @@ public final class BiometricGuard: Sendable {
         return .unavailableFallbackAllowed
         #else
         let context = LAContext()
-        var authError: NSError?
-        let policy: LAPolicy
-        if context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &authError) {
-            policy = .deviceOwnerAuthenticationWithBiometrics
-        } else if context.canEvaluatePolicy(.deviceOwnerAuthentication, error: &authError) {
-            policy = .deviceOwnerAuthentication
-        } else {
+        guard let policy = Self.selectPolicy(canEvaluate: { candidate in
+            var authError: NSError?
+            return context.canEvaluatePolicy(candidate, error: &authError)
+        }) else {
             return .unavailableFallbackAllowed
         }
 
         do {
             let ok = try await context.evaluatePolicy(policy, localizedReason: reason)
             return ok ? .authenticated : .failed("Biometric verification rejected")
-        } catch let error as LAError {
-            if error.code == .userCancel || error.code == .appCancel || error.code == .systemCancel {
-                return .cancelled
-            }
-            return .failed(error.localizedDescription)
         } catch {
-            return .failed(error.localizedDescription)
+            return Self.classifyError(error)
         }
         #endif
     }

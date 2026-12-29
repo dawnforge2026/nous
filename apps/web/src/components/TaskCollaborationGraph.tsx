@@ -1,4 +1,5 @@
-import { useEffect, useId, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { ExternalLink, GitBranch, GitFork, Globe, Server, X } from "lucide-react";
 import type {
   ExternalDelegationRecord,
@@ -286,6 +287,36 @@ export const COLLAB_EXPANDED_MIN_WIDTH = 520;
 export const COLLAB_EXPANDED_MIN_LAYER_GAP_X = 76;
 export const COLLAB_EXPANDED_LAYER_GAP_X = 84;
 export const COLLAB_COMPACT_LAYER_GAP_Y = 54;
+
+/**
+ * Computes viewport-clamped `position: fixed` coordinates for the floating edge round-detail
+ * popover so it never clips on compact 1-row graphs or scrolls out of sync with horizontal overflow.
+ */
+export function computeClampedEdgePopoverPosition(params: {
+  anchorRect: { left: number; right: number; top: number; bottom: number; width: number; height: number };
+  viewportWidth: number;
+  viewportHeight: number;
+  popoverWidth?: number;
+  popoverHeight?: number;
+  margin?: number;
+}): { left: number; top: number } {
+  const margin = params.margin ?? 8;
+  const popW = Math.min(params.popoverWidth ?? 300, Math.max(160, params.viewportWidth - margin * 2));
+  const popH = Math.min(params.popoverHeight ?? 210, Math.max(100, params.viewportHeight - margin * 2));
+  const anchorCenterX = params.anchorRect.left + params.anchorRect.width / 2;
+  const maxLeft = Math.max(margin, params.viewportWidth - popW - margin);
+  const left = Math.round(Math.max(margin, Math.min(anchorCenterX - popW / 2, maxLeft)));
+
+  const spaceBelow = params.viewportHeight - params.anchorRect.bottom - margin;
+  const spaceAbove = params.anchorRect.top - margin;
+  const rawTop =
+    spaceBelow >= popH + 8 || spaceBelow >= spaceAbove
+      ? params.anchorRect.bottom + 8
+      : params.anchorRect.top - popH - 8;
+  const maxTop = Math.max(margin, params.viewportHeight - popH - margin);
+  const top = Math.round(Math.max(margin, Math.min(rawTop, maxTop)));
+  return { left, top };
+}
 
 interface RawGraphNode {
   id: string;
@@ -702,11 +733,16 @@ export function computeCollaborationGraphLayout(
   // 5. Compute smooth Bezier edges & non-colliding badges
   const edges = computeLayeredEdgeLayouts(rawEdges, nodes, effectiveMode, layoutHeight);
 
-  // Expand canvas bottom/top slightly if a skip-layer arc arched outside bounds
+  // Expand canvas bounds to accommodate skip-layer arcs and rightmost-column self-loops
   let maxArcY = layoutHeight;
+  let maxArcX = layoutWidth;
   for (const e of edges) {
     if (e.badgeY + 18 > maxArcY) maxArcY = Math.ceil(e.badgeY + 18);
+    if (e.fromNodeId === e.toNodeId && e.badgeX + 28 > maxArcX) {
+      maxArcX = Math.ceil(e.badgeX + 28);
+    }
   }
+  layoutWidth = Math.max(layoutWidth, maxArcX);
   layoutHeight = Math.max(layoutHeight, maxArcY);
 
   return {
@@ -1078,10 +1114,13 @@ export function TaskCollaborationGraph({
   const amberArrowId = `nous-arrow-amber-${uid}`;
 
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const popoverRef = useRef<HTMLDivElement | null>(null);
+  const badgeRefs = useRef<Record<string, HTMLButtonElement | null>>({});
   const [measuredWidth, setMeasuredWidth] = useState<number | undefined>(undefined);
   const [hoveredNodeId, setHoveredNodeId] = useState<string | null>(null);
   const [hoveredEdgeId, setHoveredEdgeId] = useState<string | null>(null);
   const [pinnedEdgeId, setPinnedEdgeId] = useState<string | null>(null);
+  const [popoverPos, setPopoverPos] = useState<{ left: number; top: number } | null>(null);
 
   useEffect(() => {
     const el = containerRef.current;
@@ -1136,6 +1175,88 @@ export function TaskCollaborationGraph({
   const openEdgeLayout = openEdgeId
     ? layout.edges.find((item) => item.id === openEdgeId) ?? null
     : null;
+
+  const updateEdgePopoverPosition = useCallback(() => {
+    if (!openEdgeLayout || typeof window === "undefined") {
+      setPopoverPos(null);
+      return;
+    }
+    const badgeEl = badgeRefs.current[openEdgeLayout.id];
+    const containerEl = containerRef.current;
+    let anchorRect: { left: number; right: number; top: number; bottom: number; width: number; height: number } | null =
+      null;
+    if (badgeEl) {
+      const r = badgeEl.getBoundingClientRect();
+      anchorRect = {
+        left: r.left,
+        right: r.right,
+        top: r.top,
+        bottom: r.bottom,
+        width: r.width,
+        height: r.height,
+      };
+    } else if (containerEl) {
+      const cr = containerEl.getBoundingClientRect();
+      const x = cr.left + openEdgeLayout.badgeX - containerEl.scrollLeft;
+      const y = cr.top + openEdgeLayout.badgeY;
+      anchorRect = { left: x - 14, right: x + 14, top: y - 10, bottom: y + 10, width: 28, height: 20 };
+    }
+    if (!anchorRect) {
+      setPopoverPos(null);
+      return;
+    }
+    setPopoverPos(
+      computeClampedEdgePopoverPosition({
+        anchorRect,
+        viewportWidth: window.innerWidth,
+        viewportHeight: window.innerHeight,
+      }),
+    );
+  }, [openEdgeLayout]);
+
+  useEffect(() => {
+    updateEdgePopoverPosition();
+  }, [updateEdgePopoverPosition]);
+
+  // Dismiss edge popover cleanly on Escape, outside pointerdown, or scroll; reposition on resize
+  useEffect(() => {
+    if (!openEdgeLayout || typeof window === "undefined") return;
+    const dismiss = () => {
+      setPinnedEdgeId(null);
+      setHoveredEdgeId(null);
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") dismiss();
+    };
+    const onPointerDown = (e: PointerEvent) => {
+      const target = e.target;
+      if (!(target instanceof Node)) {
+        dismiss();
+        return;
+      }
+      if (popoverRef.current?.contains(target)) return;
+      const badgeEl = badgeRefs.current[openEdgeLayout.id];
+      if (badgeEl?.contains(target)) return;
+      dismiss();
+    };
+    const onScroll = (e: Event) => {
+      // Ignore scrolling inside the popover's own scrollable rounds list
+      if (popoverRef.current && e.target instanceof Node && popoverRef.current.contains(e.target)) {
+        return;
+      }
+      dismiss();
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    window.addEventListener("pointerdown", onPointerDown, true);
+    window.addEventListener("scroll", onScroll, true);
+    window.addEventListener("resize", updateEdgePopoverPosition);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown, true);
+      window.removeEventListener("pointerdown", onPointerDown, true);
+      window.removeEventListener("scroll", onScroll, true);
+      window.removeEventListener("resize", updateEdgePopoverPosition);
+    };
+  }, [openEdgeLayout, updateEdgePopoverPosition]);
 
   const metricLabel = TOKEN_METRIC_LABELS[metric];
   const hasRemoteNodes = layout.nodes.some((n) => n.isRemote);
@@ -1413,8 +1534,10 @@ export function TaskCollaborationGraph({
                 const l2Seconds = Math.round(bot.approvalWaitMs / 1000);
                 const metricVal = getTokenMetricValue(bot.tokens, metric);
                 const cacheHitPct =
-                  bot.tokens.grossInput > 0
-                    ? Math.round((bot.tokens.cachedInput / bot.tokens.grossInput) * 100)
+                  Number.isFinite(bot.tokens.grossInput) &&
+                  bot.tokens.grossInput > 0 &&
+                  Number.isFinite(bot.tokens.cachedInput)
+                    ? Math.min(100, Math.max(0, Math.round((bot.tokens.cachedInput / bot.tokens.grossInput) * 100)))
                     : null;
                 const hasLive = bot.sessions.some((s) => s.hasLiveUsage);
 
@@ -1641,8 +1764,11 @@ export function TaskCollaborationGraph({
                 const isSelectedFed = resolvedSelectedFedKey === group.groupKey;
                 const metricVal = group.tokens ? getTokenMetricValue(group.tokens, metric) : null;
                 const cacheHitPct =
-                  group.tokens && group.tokens.grossInput > 0
-                    ? Math.round((group.tokens.cachedInput / group.tokens.grossInput) * 100)
+                  group.tokens &&
+                  Number.isFinite(group.tokens.grossInput) &&
+                  group.tokens.grossInput > 0 &&
+                  Number.isFinite(group.tokens.cachedInput)
+                    ? Math.min(100, Math.max(0, Math.round((group.tokens.cachedInput / group.tokens.grossInput) * 100)))
                     : null;
 
                 const handleSelectFederated = () => {
@@ -1763,8 +1889,8 @@ export function TaskCollaborationGraph({
                           padding: "1px 6px",
                           borderRadius: 999,
                           background: "color-mix(in srgb, #f59e0b 12%, var(--bg-surface))",
-                          border: "1px dashed color-mix(in srgb, #d97706 65%, var(--border-strong))",
-                          color: "#b45309",
+                          border: "1px dashed color-mix(in srgb, var(--status-warn) 65%, var(--border-strong))",
+                          color: "var(--status-warn)",
                           fontSize: 10,
                           fontWeight: 600,
                           maxWidth: "100%",
@@ -1852,8 +1978,10 @@ export function TaskCollaborationGraph({
                 const isSelectedParentGroup = resolvedSelectedFedKey === hop.groupKey;
                 const metricVal = getTokenMetricValue(hop.tokens, metric);
                 const cacheHitPct =
-                  hop.tokens.grossInput > 0
-                    ? Math.round((hop.tokens.cachedInput / hop.tokens.grossInput) * 100)
+                  Number.isFinite(hop.tokens.grossInput) &&
+                  hop.tokens.grossInput > 0 &&
+                  Number.isFinite(hop.tokens.cachedInput)
+                    ? Math.min(100, Math.max(0, Math.round((hop.tokens.cachedInput / hop.tokens.grossInput) * 100)))
                     : null;
                 const isRunning = hop.status === "running" || hop.status === "checkpointing";
 
@@ -1975,8 +2103,8 @@ export function TaskCollaborationGraph({
                           padding: "1px 6px",
                           borderRadius: 999,
                           background: "color-mix(in srgb, #f59e0b 10%, var(--bg-surface))",
-                          border: "1px dashed color-mix(in srgb, #d97706 55%, var(--border-strong))",
-                          color: "#b45309",
+                          border: "1px dashed color-mix(in srgb, var(--status-warn) 55%, var(--border-strong))",
+                          color: "var(--status-warn)",
                           fontSize: 10,
                           fontWeight: 550,
                           maxWidth: "100%",
@@ -2049,6 +2177,9 @@ export function TaskCollaborationGraph({
               return (
                 <button
                   key={`badge:${item.id}`}
+                  ref={(el) => {
+                    badgeRefs.current[item.id] = el;
+                  }}
                   type="button"
                   className="nous-trace-edge-badge"
                   data-edge-kind={item.edgeKind}
@@ -2059,17 +2190,17 @@ export function TaskCollaborationGraph({
                     opacity: isOnCausalPath ? 1 : 0.4,
                     ...(isForkEdge
                       ? {
-                          borderColor: "#8b5cf6",
-                          color: "#7c3aed",
+                          borderColor: "var(--accent-delegation)",
+                          color: "var(--accent-delegation)",
                           display: "inline-flex",
                           alignItems: "center",
                           gap: 3,
                         }
                       : isFedEdge
                         ? {
-                            borderColor: "#d97706",
+                            borderColor: "var(--status-warn)",
                             borderStyle: item.edgeKind === "federation" ? "dashed" : "solid",
-                            color: "#b45309",
+                            color: "var(--status-warn)",
                             display: "inline-flex",
                             alignItems: "center",
                             gap: 3,
@@ -2109,207 +2240,224 @@ export function TaskCollaborationGraph({
           </div>
         </div>
 
-        {/* Floating round-detail popover for hovered/clicked `×N` badge */}
-        {openEdgeLayout && (
-          <div
-            className="nous-trace-edge-popover"
-            style={{
-              left: Math.max(
-                8,
-                Math.min(
-                  openEdgeLayout.badgeX - (containerRef.current?.scrollLeft ?? 0) - 130,
-                  Math.max(8, (measuredWidth ?? layout.width) - 304),
-                ),
-              ),
-              top:
-                openEdgeLayout.badgeY > layout.height * 0.55
-                  ? Math.max(6, openEdgeLayout.badgeY - 130)
-                  : Math.min(layout.height - 24, openEdgeLayout.badgeY + 14),
-            }}
-            onMouseEnter={() => setHoveredEdgeId(openEdgeLayout.id)}
-            onMouseLeave={() => setHoveredEdgeId(null)}
-          >
-            <div
-              style={{
-                display: "flex",
-                alignItems: "center",
-                justifyContent: "space-between",
-                gap: 6,
-                borderBottom: "1px solid var(--border-hairline)",
-                paddingBottom: 5,
-              }}
-            >
-              <span style={{ fontWeight: 600, color: "var(--text-primary)" }}>
-                {openEdgeLayout.edgeKind === "fork"
-                  ? `${openEdgeLayout.fromBotName} ⑂ ${openEdgeLayout.toBotName} · 分叉 ${openEdgeLayout.roundCount} 次`
-                  : openEdgeLayout.edgeKind === "federation"
-                    ? `${openEdgeLayout.fromBotName} ⇢ ${openEdgeLayout.toBotName} · 跨 Hub ${openEdgeLayout.roundCount} 轮`
-                    : `${openEdgeLayout.fromBotName} → ${openEdgeLayout.toBotName} · 共 ${openEdgeLayout.roundCount} 轮${
-                        openEdgeLayout.reportCount > 0
-                          ? ` · 回传 ${openEdgeLayout.reportCount} 次`
-                          : ""
-                      }`}
-              </span>
-              {pinnedEdgeId === openEdgeLayout.id && (
-                <button
-                  type="button"
-                  className="ui-btn ui-btn-ghost ui-btn-xs"
-                  style={{ height: 18, width: 18, padding: 0 }}
-                  onClick={() => setPinnedEdgeId(null)}
-                  aria-label="关闭委派轮次详情"
+        {/* Floating viewport-clamped round-detail popover for hovered/clicked `×N` badge */}
+        {openEdgeLayout &&
+          (() => {
+            const popoverNode = (
+              <div
+                ref={popoverRef}
+                data-testid="collab-edge-popover"
+                className="nous-trace-edge-popover"
+                style={
+                  popoverPos
+                    ? {
+                        position: "fixed",
+                        left: popoverPos.left,
+                        top: popoverPos.top,
+                        zIndex: 1200,
+                      }
+                    : {
+                        left: Math.max(
+                          8,
+                          Math.min(
+                            openEdgeLayout.badgeX - 130,
+                            Math.max(8, (measuredWidth ?? layout.width) - 304),
+                          ),
+                        ),
+                        top:
+                          openEdgeLayout.badgeY > layout.height * 0.55
+                            ? Math.max(6, openEdgeLayout.badgeY - 130)
+                            : Math.min(layout.height - 24, openEdgeLayout.badgeY + 14),
+                      }
+                }
+                onMouseEnter={() => setHoveredEdgeId(openEdgeLayout.id)}
+                onMouseLeave={() => setHoveredEdgeId(null)}
+              >
+                <div
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 6,
+                    borderBottom: "1px solid var(--border-hairline)",
+                    paddingBottom: 5,
+                  }}
                 >
-                  <X size={11} />
-                </button>
-              )}
-            </div>
-            <div
-              style={{
-                display: "flex",
-                flexDirection: "column",
-                gap: 4,
-                maxHeight: 164,
-                overflowY: "auto",
-              }}
-            >
-              {openEdgeLayout.edgeKind === "federation" ? (
-                (openEdgeLayout.federatedDelegations ?? []).map((d) => {
-                  const st = getExternalDelegationStatusMeta(d.status);
-                  const safePr = d.prUrl && isSafeExternalHttpUrl(d.prUrl) ? d.prUrl : null;
-                  const remoteUrl = resolveRemoteSessionOpenUrl(d);
-                  return (
-                    <div
-                      key={d.id}
-                      style={{
-                        display: "flex",
-                        alignItems: "center",
-                        justifyContent: "space-between",
-                        gap: 6,
-                        lineHeight: 1.4,
-                      }}
+                  <span style={{ fontWeight: 600, color: "var(--text-primary)" }}>
+                    {openEdgeLayout.edgeKind === "fork"
+                      ? `${openEdgeLayout.fromBotName} ⑂ ${openEdgeLayout.toBotName} · 分叉 ${openEdgeLayout.roundCount} 次`
+                      : openEdgeLayout.edgeKind === "federation"
+                        ? `${openEdgeLayout.fromBotName} ⇢ ${openEdgeLayout.toBotName} · 跨 Hub ${openEdgeLayout.roundCount} 轮`
+                        : `${openEdgeLayout.fromBotName} → ${openEdgeLayout.toBotName} · 共 ${openEdgeLayout.roundCount} 轮${
+                            openEdgeLayout.reportCount > 0
+                              ? ` · 回传 ${openEdgeLayout.reportCount} 次`
+                              : ""
+                          }`}
+                  </span>
+                  {pinnedEdgeId === openEdgeLayout.id && (
+                    <button
+                      type="button"
+                      className="ui-btn ui-btn-ghost ui-btn-xs"
+                      style={{ height: 18, width: 18, padding: 0 }}
+                      onClick={() => setPinnedEdgeId(null)}
+                      aria-label="关闭委派轮次详情"
                     >
-                      <span
-                        style={{
-                          display: "inline-flex",
-                          alignItems: "center",
-                          gap: 5,
-                          minWidth: 0,
-                          flex: 1,
-                        }}
-                      >
-                        <span
-                          className={`ui-badge ${st.badgeClass}`.trim()}
-                          style={{ padding: "0 4px", fontSize: 10, flexShrink: 0 }}
-                        >
-                          {st.label}
-                        </span>
-                        <span
+                      <X size={11} />
+                    </button>
+                  )}
+                </div>
+                <div
+                  style={{
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 4,
+                    maxHeight: 164,
+                    overflowY: "auto",
+                  }}
+                >
+                  {openEdgeLayout.edgeKind === "federation" ? (
+                    (openEdgeLayout.federatedDelegations ?? []).map((d) => {
+                      const st = getExternalDelegationStatusMeta(d.status);
+                      const safePr = d.prUrl && isSafeExternalHttpUrl(d.prUrl) ? d.prUrl : null;
+                      const remoteUrl = resolveRemoteSessionOpenUrl(d);
+                      return (
+                        <div
+                          key={d.id}
                           style={{
-                            color: "var(--text-primary)",
-                            overflow: "hidden",
-                            textOverflow: "ellipsis",
-                            whiteSpace: "nowrap",
+                            display: "flex",
+                            alignItems: "center",
+                            justifyContent: "space-between",
+                            gap: 6,
+                            lineHeight: 1.4,
                           }}
                         >
-                          {sanitizeSessionTitle(d.title, 42) || d.remoteSessionId.slice(0, 12)}
-                        </span>
-                      </span>
-                      <span style={{ display: "inline-flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
-                        {safePr && (
-                          <a
-                            href={safePr}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="ui-badge ui-badge-accent mono"
-                            style={{ fontSize: 9.5, padding: "0 4px", textDecoration: "none" }}
+                          <span
+                            style={{
+                              display: "inline-flex",
+                              alignItems: "center",
+                              gap: 5,
+                              minWidth: 0,
+                              flex: 1,
+                            }}
                           >
-                            {formatExternalPrChipLabel(safePr)}
-                          </a>
-                        )}
-                        {remoteUrl && (
-                          <a
-                            href={remoteUrl}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            title="打开远端会话"
-                            style={{ color: "var(--text-muted)", display: "inline-flex" }}
+                            <span
+                              className={`ui-badge ${st.badgeClass}`.trim()}
+                              style={{ padding: "0 4px", fontSize: 10, flexShrink: 0 }}
+                            >
+                              {st.label}
+                            </span>
+                            <span
+                              style={{
+                                color: "var(--text-primary)",
+                                overflow: "hidden",
+                                textOverflow: "ellipsis",
+                                whiteSpace: "nowrap",
+                              }}
+                            >
+                              {sanitizeSessionTitle(d.title, 42) || d.remoteSessionId.slice(0, 12)}
+                            </span>
+                          </span>
+                          <span style={{ display: "inline-flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
+                            {safePr && (
+                              <a
+                                href={safePr}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="ui-badge ui-badge-accent mono"
+                                style={{ fontSize: 9.5, padding: "0 4px", textDecoration: "none" }}
+                              >
+                                {formatExternalPrChipLabel(safePr)}
+                              </a>
+                            )}
+                            {remoteUrl && (
+                              <a
+                                href={remoteUrl}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                title="打开远端会话"
+                                style={{ color: "var(--text-muted)", display: "inline-flex" }}
+                              >
+                                <ExternalLink size={10} />
+                              </a>
+                            )}
+                          </span>
+                        </div>
+                      );
+                    })
+                  ) : (openEdgeLayout.edge?.rounds.length ?? 0) === 0 ? (
+                    <span style={{ color: "var(--text-muted)" }}>
+                      {openEdgeLayout.isRemote
+                        ? `远端 Hub 委派 ${openEdgeLayout.roundCount} 轮${openEdgeLayout.reportCount > 0 ? ` · 回传 ${openEdgeLayout.reportCount} 次` : ""}`
+                        : "无详细轮次记录"}
+                    </span>
+                  ) : (
+                    openEdgeLayout.edge!.rounds.map((r) => {
+                      const summary =
+                        sanitizeSessionTitle(r.title ?? "", 46) || r.sessionId.slice(0, 12);
+                      return (
+                        <div
+                          key={`${r.sessionId}:${r.roundIndex}`}
+                          style={{
+                            display: "flex",
+                            alignItems: "flex-start",
+                            gap: 6,
+                            lineHeight: 1.4,
+                          }}
+                        >
+                          <span className="mono" style={{ color: "var(--text-muted)", flexShrink: 0 }}>
+                            {formatRoundClock(r.createdAt)}
+                          </span>
+                          <span
+                            className={`ui-badge ${
+                              openEdgeLayout.edgeKind === "fork"
+                                ? "ui-badge-accent"
+                                : r.isContinuation
+                                  ? "ui-badge-warn"
+                                  : "ui-badge-accent"
+                            }`}
+                            style={{
+                              padding: "0 5px",
+                              fontSize: 10,
+                              flexShrink: 0,
+                              ...(openEdgeLayout.edgeKind === "fork"
+                                ? {
+                                    background: "color-mix(in srgb, var(--accent-delegation) 15%, transparent)",
+                                    color: "var(--accent-delegation)",
+                                  }
+                                : {}),
+                            }}
                           >
-                            <ExternalLink size={10} />
-                          </a>
-                        )}
-                      </span>
-                    </div>
-                  );
-                })
-              ) : (openEdgeLayout.edge?.rounds.length ?? 0) === 0 ? (
-                <span style={{ color: "var(--text-muted)" }}>
-                  {openEdgeLayout.isRemote
-                    ? `远端 Hub 委派 ${openEdgeLayout.roundCount} 轮${openEdgeLayout.reportCount > 0 ? ` · 回传 ${openEdgeLayout.reportCount} 次` : ""}`
-                    : "无详细轮次记录"}
-                </span>
-              ) : (
-                openEdgeLayout.edge!.rounds.map((r) => {
-                  const summary =
-                    sanitizeSessionTitle(r.title ?? "", 46) || r.sessionId.slice(0, 12);
-                  return (
-                    <div
-                      key={`${r.sessionId}:${r.roundIndex}`}
-                      style={{
-                        display: "flex",
-                        alignItems: "flex-start",
-                        gap: 6,
-                        lineHeight: 1.4,
-                      }}
-                    >
-                      <span className="mono" style={{ color: "var(--text-muted)", flexShrink: 0 }}>
-                        {formatRoundClock(r.createdAt)}
-                      </span>
-                      <span
-                        className={`ui-badge ${
-                          openEdgeLayout.edgeKind === "fork"
-                            ? "ui-badge-accent"
-                            : r.isContinuation
-                              ? "ui-badge-warn"
-                              : "ui-badge-accent"
-                        }`}
-                        style={{
-                          padding: "0 5px",
-                          fontSize: 10,
-                          flexShrink: 0,
-                          ...(openEdgeLayout.edgeKind === "fork"
-                            ? {
-                                background: "color-mix(in srgb, #8b5cf6 15%, transparent)",
-                                color: "#7c3aed",
-                              }
-                            : {}),
-                        }}
-                      >
-                        {openEdgeLayout.edgeKind === "fork"
-                          ? typeof r.forkedAtTurn === "number"
-                            ? `Fork @ T${r.forkedAtTurn}`
-                            : "Fork"
-                          : r.isContinuation
-                            ? "续派"
-                            : "新建"}
-                      </span>
-                      <span
-                        style={{
-                          color: "var(--text-primary)",
-                          overflow: "hidden",
-                          textOverflow: "ellipsis",
-                          display: "-webkit-box",
-                          WebkitLineClamp: 2,
-                          WebkitBoxOrient: "vertical",
-                        }}
-                      >
-                        {summary}
-                      </span>
-                    </div>
-                  );
-                })
-              )}
-            </div>
-          </div>
-        )}
+                            {openEdgeLayout.edgeKind === "fork"
+                              ? typeof r.forkedAtTurn === "number"
+                                ? `Fork @ T${r.forkedAtTurn}`
+                                : "Fork"
+                              : r.isContinuation
+                                ? "续派"
+                                : "新建"}
+                          </span>
+                          <span
+                            style={{
+                              color: "var(--text-primary)",
+                              overflow: "hidden",
+                              textOverflow: "ellipsis",
+                              display: "-webkit-box",
+                              WebkitLineClamp: 2,
+                              WebkitBoxOrient: "vertical",
+                            }}
+                          >
+                            {summary}
+                          </span>
+                        </div>
+                      );
+                    })
+                  )}
+                </div>
+              </div>
+            );
+            return typeof document !== "undefined"
+              ? createPortal(popoverNode, document.body)
+              : popoverNode;
+          })()}
       </div>
     </div>
   );

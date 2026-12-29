@@ -335,11 +335,11 @@ describe("Nous v0.7.2 Wave 2 Web Core Utilities & Shared Components", () => {
       hunks: ["@@ -1 +1 @@"],
     });
 
-    // 25 small files -> large diff: ONLY index 0 (<500 lines) expanded
+    // 25 small files -> large diff: ONLY index 0 (<500 lines) expanded (stable file key)
     const manyFiles = Array.from({ length: 25 }, (_, i) => makeFile(`src/f${i}.ts`, 10, 5));
     expect(isLargeDiff(manyFiles)).toBe(true);
     const expandedMany = computeDefaultExpandedFileKeys(manyFiles);
-    expect([...expandedMany]).toEqual(["src/f0.ts_0"]);
+    expect([...expandedMany]).toEqual(["src/f0.ts"]);
 
     // 2 huge files (>1500 lines total, first file >= 500 lines) -> ALL collapsed
     const hugeFiles = [makeFile("src/big1.ts", 900, 200), makeFile("src/big2.ts", 600, 100)];

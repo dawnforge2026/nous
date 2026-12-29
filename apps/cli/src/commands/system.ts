@@ -1,9 +1,9 @@
 import { chmodSync, existsSync, readdirSync, readFileSync, statSync } from "node:fs";
-import { join, resolve } from "node:path";
-import { createBlindRelayServer } from "@nous/cloud-relay";
-import { resolveBundledToolBinDirs, runDoctor, syncManifestDependencies } from "@nous/node-runtimes";
-import { LifecycleTargetSchema, NousProfileConfigSchema, RpcMethodSchemas, type NousProfileConfig } from "@nous/protocol";
+import { resolve } from "node:path";
+import type { Command } from "commander";
+import type { NousProfileConfig } from "@nous/protocol";
 import {
+  CliError,
   defaultHubUrl,
   parseBoundedIntOption,
   parseNonNegativeIntOption,
@@ -12,26 +12,50 @@ import {
   splitCsv,
   type CliContext,
 } from "../cli-helpers.js";
-import { runLifecycleCommand, runLifecycleStatusCommand } from "../lifecycle.js";
 import {
   defaultProfilesBaseDir,
-  initProfile,
-  loadProfile,
   profileConfigPath,
   readCurrentProfileName,
-  renderDeploymentArtifact,
   stripUtf8Bom,
-  validateProfilesIsolation,
-  type DeployRole,
-  type DeployTargetOs,
-} from "../profiles.js";
+} from "../profile-lite.js";
 import {
   installBundledSkills,
   listBundledSkills,
+  parseSkillInstallTarget,
   readBundledSkill,
-  type SkillInstallTarget,
 } from "../skill-installer.js";
 import { CLI_SKILLS_MANUAL, CLI_VERSION } from "../skills-doc.js";
+import { introspectCommandTree } from "./completion.js";
+
+function requireProfileOption(
+  localProfile: string | undefined,
+  rootProfile: string | undefined,
+): string {
+  const resolved = (localProfile ?? rootProfile ?? "").trim();
+  if (!resolved) {
+    throw new CliError("Missing required option '--profile <name>'.", {
+      code: "CLI_USAGE_ERROR",
+      exitCode: 2,
+    });
+  }
+  return resolved;
+}
+
+function findSchemaTargetCommand(program: Command, query: string): Command | undefined {
+  const parts = query
+    .trim()
+    .split(/[\s:]+/)
+    .map((p) => p.trim())
+    .filter(Boolean);
+  if (parts.length === 0) return program;
+  let current: Command = program;
+  for (const part of parts) {
+    const next = current.commands.find((c) => c.name() === part || c.aliases().includes(part));
+    if (!next) return undefined;
+    current = next;
+  }
+  return current;
+}
 
 interface DoctorProfileCheckResult {
   checked: boolean;
@@ -73,10 +97,10 @@ interface DoctorFixAction {
   detail?: string;
 }
 
-function inspectProfileForDoctor(
+async function inspectProfileForDoctor(
   profileName: string | null,
   profilesRoot: string,
-): DoctorProfileCheckResult {
+): Promise<DoctorProfileCheckResult> {
   if (!profileName) {
     return {
       checked: false,
@@ -101,6 +125,7 @@ function inspectProfileForDoctor(
     issues.push(`Profile config not found: ${cfgPath}`);
   } else {
     try {
+      const { NousProfileConfigSchema } = await import("@nous/protocol");
       parsedConfig = NousProfileConfigSchema.parse(
         JSON.parse(stripUtf8Bom(readFileSync(cfgPath, "utf-8"))),
       );
@@ -155,7 +180,7 @@ function inspectProfileForDoctor(
   };
 }
 
-function inspectMultiProfileIsolation(profilesRoot: string): DoctorIsolationCheckResult {
+async function inspectMultiProfileIsolation(profilesRoot: string): Promise<DoctorIsolationCheckResult> {
   if (!existsSync(profilesRoot)) {
     return { checked: false, profiles: [], isolated: true, violations: [], warnings: [] };
   }
@@ -177,6 +202,7 @@ function inspectMultiProfileIsolation(profilesRoot: string): DoctorIsolationChec
     };
   }
   try {
+    const { validateProfilesIsolation } = await import("../profile-config.js");
     const report = validateProfilesIsolation(profileNames, profilesRoot);
     return {
       checked: true,
@@ -282,6 +308,9 @@ export function registerSystemCommands(ctx: CliContext): void {
         token?: string;
         json: boolean;
       }>();
+      const { resolveBundledToolBinDirs, runDoctor, syncManifestDependencies } = await import(
+        "@nous/node-runtimes"
+      );
       const extraBinDirs = resolveBundledToolBinDirs({
         extraDirs: opts.binDir ? [resolve(opts.binDir)] : undefined,
       });
@@ -353,8 +382,8 @@ export function registerSystemCommands(ctx: CliContext): void {
           manifestPath: opts.manifest,
           extraBinDirs,
         });
-        const profileRaw = inspectProfileForDoctor(resolvedProfileName, profilesRoot);
-        const isolation = inspectMultiProfileIsolation(profilesRoot);
+        const profileRaw = await inspectProfileForDoctor(resolvedProfileName, profilesRoot);
+        const isolation = await inspectMultiProfileIsolation(profilesRoot);
         const hubUrl = resolveDoctorHubUrl(profileRaw.parsedConfig);
         const token = resolveDoctorToken(profileRaw.parsedConfig);
         const hub = await probeHubForDoctor(hubUrl, token);
@@ -466,20 +495,24 @@ export function registerSystemCommands(ctx: CliContext): void {
   const profileCmd = program.command("profile").description("Manage physically isolated dual-instance profiles (work / home)");
   profileCmd
     .command("init")
-    .requiredOption("--profile <name>", "Profile name (e.g. work, home)")
+    .option("--profile <name>", "Profile name (e.g. work, home)")
     .option("--profiles-root <dir>", "Base directory for isolated profiles", defaultProfilesBaseDir())
     .option("--host <host>", "Hub bind host")
     .option("--port <port>", "Hub bind port")
     .option("--node-id <id>", "Local Node ID")
     .option("--web-dist <dir>", "Optional built Web PWA dist directory")
     .option("--force", "Overwrite existing profile.json", false)
-    .action((opts) => {
-      const g = program.opts<{ json: boolean }>();
+    .action(async (opts) => {
+      const g = program.opts<{ json: boolean; profile?: string }>();
+      const profileName = requireProfileOption(opts.profile, g.profile);
+      const port =
+        opts.port !== undefined ? parseBoundedIntOption(opts.port, "--port", 1, 65535) : undefined;
+      const { initProfile } = await import("../profile-config.js");
       const res = initProfile({
-        profile: opts.profile,
+        profile: profileName,
         baseDir: opts.profilesRoot,
         host: opts.host,
-        port: opts.port ? Number(opts.port) : undefined,
+        port,
         nodeId: opts.nodeId,
         webDistDir: opts.webDist,
         force: Boolean(opts.force),
@@ -488,23 +521,26 @@ export function registerSystemCommands(ctx: CliContext): void {
     });
   profileCmd
     .command("show")
-    .requiredOption("--profile <name>", "Profile name")
+    .option("--profile <name>", "Profile name")
     .option("--profiles-root <dir>", "Base directory for isolated profiles", defaultProfilesBaseDir())
-    .action((opts) => {
-      const g = program.opts<{ json: boolean }>();
-      printOut(loadProfile(opts.profile, opts.profilesRoot), g.json);
+    .action(async (opts) => {
+      const g = program.opts<{ json: boolean; profile?: string }>();
+      const profileName = requireProfileOption(opts.profile, g.profile);
+      const { loadProfile } = await import("../profile-config.js");
+      printOut(loadProfile(profileName, opts.profilesRoot), g.json);
     });
   profileCmd
     .command("validate")
     .description("Verify 100% physical isolation across multiple profiles (zero shared DB/secrets/ports)")
     .requiredOption("--profiles <list>", "Comma-separated profile names (e.g. work,home)")
     .option("--profiles-root <dir>", "Base directory for isolated profiles", defaultProfilesBaseDir())
-    .action((opts) => {
+    .action(async (opts) => {
       const g = program.opts<{ json: boolean }>();
       const names = String(opts.profiles)
         .split(",")
         .map((s) => s.trim())
         .filter(Boolean);
+      const { validateProfilesIsolation } = await import("../profile-config.js");
       const report = validateProfilesIsolation(names, opts.profilesRoot);
       printOut(report, g.json);
       if (!report.isolated) process.exitCode = 1;
@@ -512,19 +548,24 @@ export function registerSystemCommands(ctx: CliContext): void {
   const deployCmd = program.command("deploy").description("Render 3-OS daemon templates (systemd --user / LaunchAgent / Task Scheduler InteractiveToken)");
   deployCmd
     .command("render")
-    .requiredOption("--profile <name>", "Isolated profile name (e.g. work, home)")
+    .option("--profile <name>", "Isolated profile name (e.g. work, home)")
     .requiredOption("--os <os>", "Target OS: linux | macos | windows")
     .option("--role <role>", "Daemon role: hub | node | all-in-one", "all-in-one")
     .option("--profiles-root <dir>", "Base directory for isolated profiles", defaultProfilesBaseDir())
     .option("--cli-entry <path>", "Explicit absolute path to Nous CLI entrypoint (defaults to installed dist/index.js)")
     .option("--node-bin <path>", "Explicit persistent path to the node executable")
-    .action((opts) => {
-      const g = program.opts<{ json: boolean }>();
-      const cfg = loadProfile(opts.profile, opts.profilesRoot);
+    .action(async (opts) => {
+      const g = program.opts<{ json: boolean; profile?: string }>();
+      const profileName = requireProfileOption(opts.profile, g.profile);
+      const { loadProfile, parseDeployRole, parseDeployTargetOs, renderDeploymentArtifact } =
+        await import("../profile-config.js");
+      const os = parseDeployTargetOs(opts.os);
+      const role = parseDeployRole(opts.role);
+      const cfg = loadProfile(profileName, opts.profilesRoot);
       const artifact = renderDeploymentArtifact({
         profile: cfg,
-        os: opts.os as DeployTargetOs,
-        role: opts.role as DeployRole,
+        os,
+        role,
         cliEntry: opts.cliEntry,
         nodeBin: opts.nodeBin,
       });
@@ -551,7 +592,9 @@ export function registerSystemCommands(ctx: CliContext): void {
     .option("--health-timeout-sec <sec>", "Health check watchdog timeout in seconds (1..600)", "30")
     .option("--hub-health-url <url>", "Override Hub base URL polled for /api/v1/health")
     .action(async (opts) => {
-      const g = program.opts<{ json: boolean; token?: string }>();
+      const g = program.opts<{ json: boolean; token?: string; profile?: string }>();
+      const resolvedProfile = opts.profile ?? g.profile;
+      const { LifecycleTargetSchema } = await import("@nous/protocol");
       const target = LifecycleTargetSchema.parse(String(opts.target).trim());
       const healthTimeoutSec = parseBoundedIntOption(
         opts.healthTimeoutSec,
@@ -559,10 +602,11 @@ export function registerSystemCommands(ctx: CliContext): void {
         1,
         600,
       );
+      const { runLifecycleCommand } = await import("../lifecycle.js");
       const res = await runLifecycleCommand({
         operationId: opts.operationId,
         action: "restart",
-        profile: opts.profile,
+        profile: resolvedProfile,
         profilesRoot: opts.profilesRoot,
         target,
         detached: Boolean(opts.detached),
@@ -593,7 +637,9 @@ export function registerSystemCommands(ctx: CliContext): void {
     .option("--no-rollback", "Disable automatic anti-brick rollback on health check failure")
     .option("--hub-health-url <url>", "Override Hub base URL polled for /api/v1/health")
     .action(async (opts) => {
-      const g = program.opts<{ json: boolean; token?: string }>();
+      const g = program.opts<{ json: boolean; token?: string; profile?: string }>();
+      const resolvedProfile = opts.profile ?? g.profile;
+      const { LifecycleTargetSchema } = await import("@nous/protocol");
       const target = LifecycleTargetSchema.parse(String(opts.target).trim());
       const healthTimeoutSec = parseBoundedIntOption(
         opts.healthTimeoutSec,
@@ -601,10 +647,11 @@ export function registerSystemCommands(ctx: CliContext): void {
         1,
         600,
       );
+      const { runLifecycleCommand } = await import("../lifecycle.js");
       const res = await runLifecycleCommand({
         operationId: opts.operationId,
         action: "upgrade",
-        profile: opts.profile,
+        profile: resolvedProfile,
         profilesRoot: opts.profilesRoot,
         target,
         fromRelease: opts.fromRelease,
@@ -630,15 +677,17 @@ export function registerSystemCommands(ctx: CliContext): void {
     .option("--local", "Read directly from local profile status JSON files and SQLite without calling Hub", false)
     .option("--limit <n>", "Maximum operations to list", "20")
     .action(async (operationId: string | undefined, opts) => {
-      const g = program.opts<{ json: boolean }>();
+      const g = program.opts<{ json: boolean; profile?: string }>();
+      const resolvedProfile = opts.profile ?? g.profile;
       const limit = parseBoundedIntOption(opts.limit, "--limit", 1, 100);
+      const { runLifecycleStatusCommand } = await import("../lifecycle.js");
       const res = await runLifecycleStatusCommand({
         operationId,
-        profile: opts.profile,
+        profile: resolvedProfile,
         profilesRoot: opts.profilesRoot,
         localOnly: Boolean(opts.local),
         limit,
-        fetchFromHub: (path) => hubApi(path),
+        fetchFromHub: (path) => hubApi(path, undefined, { profile: resolvedProfile }),
       });
       printOut(res, g.json);
     });
@@ -749,8 +798,9 @@ export function registerSystemCommands(ctx: CliContext): void {
     .option("--no-force", "Skip overwriting existing SKILL.md files")
     .action((opts) => {
       const globalOpts = program.opts<{ json: boolean }>();
+      const target = parseSkillInstallTarget(opts.target);
       const res = installBundledSkills({
-        target: opts.target as SkillInstallTarget,
+        target,
         includeMeta: Boolean(opts.includeMeta),
         customDir: opts.dir,
         projectDir: opts.project,
@@ -1021,6 +1071,7 @@ export function registerSystemCommands(ctx: CliContext): void {
         0,
         86_400_000,
       );
+      const { createBlindRelayServer } = await import("@nous/cloud-relay");
       const server = createBlindRelayServer({
         host: String(opts.host).trim() || "127.0.0.1",
         port,
@@ -1042,13 +1093,33 @@ export function registerSystemCommands(ctx: CliContext): void {
     });
 
   program
-    .command("schema")
-    .description("Print supported RPC methods, CLI commands, and version metadata")
-    .action(() => {
+    .command("schema [command]")
+    .description("Print supported RPC methods, full CLI command tree, and version metadata")
+    .action(async (commandQuery: string | undefined) => {
+      if (commandQuery && commandQuery.trim()) {
+        const target = findSchemaTargetCommand(program, commandQuery);
+        if (!target) {
+          throw new CliError(
+            `Unknown command "${commandQuery}". Run \`nous schema\` to list all available commands.`,
+            { code: "CLI_USAGE_ERROR", exitCode: 2 },
+          );
+        }
+        printOut(
+          {
+            version: CLI_VERSION,
+            command: target.name(),
+            commandTree: introspectCommandTree(target),
+          },
+          true,
+        );
+        return;
+      }
+      const { RpcMethodSchemas } = await import("@nous/protocol");
       printOut(
         {
           version: CLI_VERSION,
           commands: program.commands.map((c) => c.name()),
+          commandTree: introspectCommandTree(program),
           bundledSkills: listBundledSkills().map((s) => s.name),
           rpcMethods: Object.keys(RpcMethodSchemas),
         },

@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { promisify } from "node:util";
 import { gzip } from "node:zlib";
+import type { Context } from "hono";
 import { z } from "zod";
 import { GuardrailError } from "@nous/core-engine";
 import { redactSecrets } from "@nous/knowledge";
@@ -12,6 +13,7 @@ import {
   SessionCompletionCallbackInputSchema,
   type ObservatoryRange,
 } from "@nous/protocol";
+import { isLoopbackRemoteAddress } from "../desktop-cua-helpers.js";
 
 export const STATIC_MIME: Record<string, string> = {
   ".html": "text/html; charset=utf-8",
@@ -367,4 +369,188 @@ export function extractBindingChannelMeta(
   return meta.channelMeta && typeof meta.channelMeta === "object" && !Array.isArray(meta.channelMeta)
     ? (meta.channelMeta as Record<string, unknown>)
     : undefined;
+}
+
+/**
+ * Strictly parses an HTTP JSON request body as a plain JSON object (`Record<string, unknown>`).
+ * Rejects malformed JSON, `null`, arrays, and primitives with HTTP 400 `VALIDATION_ERROR`.
+ */
+export async function parseJsonObjectBody(
+  c: Context,
+  opts?: { allowEmpty?: boolean },
+): Promise<
+  | { ok: true; value: Record<string, unknown> }
+  | { ok: false; response: Response }
+> {
+  const rawText = await c.req.text();
+  if (!rawText.trim()) {
+    if (opts?.allowEmpty) {
+      return { ok: true, value: {} };
+    }
+    return {
+      ok: false,
+      response: c.json(
+        { error: "VALIDATION_ERROR", message: "JSON object request body is required" },
+        400,
+      ),
+    };
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch (err) {
+    return {
+      ok: false,
+      response: c.json(
+        {
+          error: "VALIDATION_ERROR",
+          message: err instanceof Error ? err.message : "Request body must be valid JSON",
+        },
+        400,
+      ),
+    };
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return {
+      ok: false,
+      response: c.json(
+        { error: "VALIDATION_ERROR", message: "Request body must be a JSON object" },
+        400,
+      ),
+    };
+  }
+  return { ok: true, value: parsed as Record<string, unknown> };
+}
+
+/**
+ * Validates an HTTP `Host` header value as a bare `host[:port]` (IPv4, IPv6 `[::1]`, or hostname)
+ * with zero path, userinfo, query, fragment, whitespace, or control characters.
+ */
+export function parseSafeRequestHost(rawHost: string | undefined): string | null {
+  const trimmed = rawHost?.trim() ?? "";
+  if (!trimmed || trimmed.length > 255) return null;
+  if (/[\s\x00-\x1f\x7f\\/@?#]/.test(trimmed)) return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(`http://${trimmed}`);
+  } catch {
+    return null;
+  }
+  if (
+    parsed.pathname !== "/" ||
+    parsed.username !== "" ||
+    parsed.password !== "" ||
+    parsed.search !== "" ||
+    parsed.hash !== ""
+  ) {
+    return null;
+  }
+  const expectedHost =
+    parsed.port === "" && trimmed.toLowerCase().endsWith(":80")
+      ? `${parsed.hostname}:80`
+      : parsed.host;
+  if (expectedHost.toLowerCase() !== trimmed.toLowerCase()) {
+    return null;
+  }
+  return trimmed;
+}
+
+interface NodeIncomingSocketLike {
+  remoteAddress?: string;
+  encrypted?: boolean;
+}
+
+function getRequestNodeSocket(c: Context): NodeIncomingSocketLike | undefined {
+  const env = c.env as { incoming?: { socket?: NodeIncomingSocketLike } } | undefined;
+  return env?.incoming?.socket;
+}
+
+/**
+ * Unified HTTPS detection for HTTP routes (cookies, CORS scheme matching):
+ * - Direct TLS socket (`socket.encrypted`) or `https://` request URL
+ * - `X-Forwarded-Proto: https` ONLY when the TCP peer is a trusted loopback reverse proxy
+ */
+export function isRequestHttps(c: Context): boolean {
+  const socket = getRequestNodeSocket(c);
+  if (socket?.encrypted) return true;
+  if (c.req.url.trim().toLowerCase().startsWith("https://")) return true;
+  const xfProto = c.req.header("x-forwarded-proto")?.split(",")[0]?.trim().toLowerCase();
+  if (xfProto === "https" && isLoopbackRemoteAddress(socket?.remoteAddress)) {
+    return true;
+  }
+  return false;
+}
+
+export function getRequestScheme(c: Context): "http:" | "https:" {
+  return isRequestHttps(c) ? "https:" : "http:";
+}
+
+export function getRequestClientIp(c: Context): string {
+  const socket = getRequestNodeSocket(c);
+  const remote = socket?.remoteAddress?.trim() || "";
+  if (isLoopbackRemoteAddress(remote)) {
+    const xff = c.req.header("x-forwarded-for")?.split(",")[0]?.trim();
+    if (xff) return xff;
+  }
+  return remote || "unknown";
+}
+
+/**
+ * Bounded per-key sliding-window rate limiter for pre-auth endpoints.
+ */
+export class SlidingWindowRateLimiter {
+  private readonly buckets = new Map<string, number[]>();
+  private readonly windowMs: number;
+  private readonly maxAttempts: number;
+  private readonly maxKeys: number;
+
+  constructor(opts?: { windowMs?: number; maxAttempts?: number; maxKeys?: number }) {
+    this.windowMs = Math.max(1_000, opts?.windowMs ?? 60_000);
+    this.maxAttempts = Math.max(1, opts?.maxAttempts ?? 15);
+    this.maxKeys = Math.max(16, opts?.maxKeys ?? 4096);
+  }
+
+  private pruneKey(key: string, now: number): number[] {
+    const existing = this.buckets.get(key);
+    if (!existing || existing.length === 0) return [];
+    const cutoff = now - this.windowMs;
+    const kept = existing.filter((ts) => ts > cutoff);
+    if (kept.length === 0) {
+      this.buckets.delete(key);
+    } else if (kept.length !== existing.length) {
+      this.buckets.set(key, kept);
+    }
+    return kept;
+  }
+
+  public check(key: string, now = Date.now()): { allowed: boolean; retryAfterSec: number } {
+    const kept = this.pruneKey(key, now);
+    if (kept.length >= this.maxAttempts) {
+      const oldest = kept[0]!;
+      const retryAfterMs = Math.max(1_000, oldest + this.windowMs - now);
+      return { allowed: false, retryAfterSec: Math.ceil(retryAfterMs / 1000) };
+    }
+    return { allowed: true, retryAfterSec: 0 };
+  }
+
+  public record(key: string, now = Date.now()): void {
+    const kept = this.pruneKey(key, now);
+    if (!this.buckets.has(key) && this.buckets.size >= this.maxKeys) {
+      // Prune expired buckets first, then evict oldest key
+      const cutoff = now - this.windowMs;
+      for (const [k, stamps] of this.buckets.entries()) {
+        if (stamps.every((ts) => ts <= cutoff)) {
+          this.buckets.delete(k);
+        }
+      }
+      if (this.buckets.size >= this.maxKeys) {
+        const oldestKey = this.buckets.keys().next().value;
+        if (oldestKey !== undefined) {
+          this.buckets.delete(oldestKey);
+        }
+      }
+    }
+    kept.push(now);
+    this.buckets.set(key, kept);
+  }
 }

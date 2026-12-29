@@ -1,14 +1,53 @@
 import { Command } from "commander";
 import {
   loadCredentialsEnvFile,
-  loadProfile,
   normalizeRemotePathInput,
   readCurrentProfileName,
-} from "./profiles.js";
+  readProfileConnectionInfo,
+} from "./profile-lite.js";
+
+export class CliError extends Error {
+  public readonly code: string;
+  public readonly exitCode: number;
+  public readonly status?: number;
+  public readonly hubUrl?: string;
+  public readonly hint?: string;
+  public readonly details?: unknown;
+
+  constructor(
+    message: string,
+    opts?: {
+      code?: string;
+      exitCode?: number;
+      status?: number;
+      hubUrl?: string;
+      hint?: string;
+      details?: unknown;
+      cause?: unknown;
+    },
+  ) {
+    super(message, opts?.cause !== undefined ? { cause: opts.cause } : undefined);
+    this.name = "CliError";
+    this.code = opts?.code ?? "CLI_ERROR";
+    this.exitCode = opts?.exitCode ?? 1;
+    this.status = opts?.status;
+    this.hubUrl = opts?.hubUrl;
+    this.hint = opts?.hint;
+    this.details = opts?.details;
+  }
+}
+
+export interface HubCallOptions {
+  profile?: string;
+  timeoutMs?: number;
+}
 
 export interface CliContext {
   program: Command;
-  hubApi: (path: string, init?: RequestInit) => Promise<unknown>;
+  resolveHubUrl: (explicitProfile?: string) => string;
+  resolveTimeoutMs: () => number;
+  hubApi: (path: string, init?: RequestInit, opts?: HubCallOptions) => Promise<unknown>;
+  hubFetchRaw: (path: string, init?: RequestInit, opts?: HubCallOptions) => Promise<Response>;
   json: () => boolean;
 }
 
@@ -31,18 +70,18 @@ export function defaultHubUrl(profileName?: string): string {
     explicitProfile || process.env.NOUS_PROFILE?.trim() || readCurrentProfileName() || undefined;
   if (resolvedProfile) {
     try {
-      const cfg = loadProfile(resolvedProfile);
-      const rawHost = cfg.hub.host.trim();
+      const conn = readProfileConnectionInfo(resolvedProfile);
+      const rawHost = conn.host.trim();
       const connectHost =
         !rawHost || rawHost === "0.0.0.0" || rawHost === "::" || rawHost === "[::]"
           ? "127.0.0.1"
           : rawHost;
-      return `http://${connectHost}:${cfg.hub.port}`;
+      return `http://${connectHost}:${conn.port}`;
     } catch {
       // Fall back below if profile config cannot be read
     }
   }
-  if (process.env.NOUS_HUB_URL?.trim()) {
+  if (!explicitProfile && process.env.NOUS_HUB_URL?.trim()) {
     return process.env.NOUS_HUB_URL.trim();
   }
   return "http://127.0.0.1:8787";
@@ -58,15 +97,22 @@ export function resolveCliTokenWithSource(
   }
   const profileArg = explicitProfile?.trim();
   if (profileArg) {
+    // Strict dual-instance isolation: when an explicit profile is requested,
+    // NEVER silently fall back to ambient NOUS_API_TOKEN or another NOUS_PROFILE!
     try {
-      const cfg = loadProfile(profileArg);
-      const creds = loadCredentialsEnvFile(cfg.paths.credentialsFile);
-      if (creds.NOUS_API_TOKEN) {
-        return { token: creds.NOUS_API_TOKEN, source: "profile_credentials", profile: profileArg };
+      const conn = readProfileConnectionInfo(profileArg);
+      const creds = loadCredentialsEnvFile(conn.credentialsFile);
+      if (creds.NOUS_API_TOKEN?.trim()) {
+        return {
+          token: creds.NOUS_API_TOKEN.trim(),
+          source: "profile_credentials",
+          profile: profileArg,
+        };
       }
     } catch {
-      // Fall back to ambient env
+      return { source: "none", profile: profileArg };
     }
+    return { source: "none", profile: profileArg };
   }
   if (process.env.NOUS_API_TOKEN?.trim()) {
     return { token: process.env.NOUS_API_TOKEN.trim(), source: "env", profile: activeProfile };
@@ -74,11 +120,11 @@ export function resolveCliTokenWithSource(
   const fallbackProfile = process.env.NOUS_PROFILE?.trim() || readCurrentProfileName() || undefined;
   if (fallbackProfile) {
     try {
-      const cfg = loadProfile(fallbackProfile);
-      const creds = loadCredentialsEnvFile(cfg.paths.credentialsFile);
-      if (creds.NOUS_API_TOKEN) {
+      const conn = readProfileConnectionInfo(fallbackProfile);
+      const creds = loadCredentialsEnvFile(conn.credentialsFile);
+      if (creds.NOUS_API_TOKEN?.trim()) {
         return {
-          token: creds.NOUS_API_TOKEN,
+          token: creds.NOUS_API_TOKEN.trim(),
           source: "profile_credentials",
           profile: fallbackProfile,
         };
@@ -94,6 +140,128 @@ export function resolveCliToken(explicitToken?: string, explicitProfile?: string
   return resolveCliTokenWithSource(explicitToken, explicitProfile).token;
 }
 
+function extractNetworkErrorDetail(err: unknown): string {
+  if (!(err instanceof Error)) return String(err);
+  const cause = (err as Error & { cause?: unknown }).cause;
+  if (cause && typeof cause === "object") {
+    const c = cause as { code?: unknown; message?: unknown };
+    if (typeof c.code === "string" && c.code.trim()) {
+      return c.code.trim();
+    }
+    if (typeof c.message === "string" && c.message.trim()) {
+      return c.message.trim();
+    }
+  }
+  return err.message || err.name;
+}
+
+function buildHttpError(
+  status: number,
+  statusText: string,
+  rawText: string,
+  hubUrl: string,
+  parsedData?: unknown,
+): CliError {
+  let data = parsedData;
+  if (data === undefined && rawText.trim()) {
+    try {
+      data = JSON.parse(rawText);
+    } catch {
+      data = undefined;
+    }
+  }
+  const errObj =
+    data && typeof data === "object" && !Array.isArray(data)
+      ? (data as Record<string, unknown>)
+      : undefined;
+  const serverCode = typeof errObj?.error === "string" && errObj.error.trim()
+    ? errObj.error.trim()
+    : undefined;
+  const serverMsg = typeof errObj?.message === "string" && errObj.message.trim()
+    ? errObj.message.trim()
+    : undefined;
+  const detail =
+    serverCode && serverMsg
+      ? `${serverCode}: ${serverMsg}`
+      : serverMsg || serverCode || (rawText.trim() ? rawText.trim().slice(0, 500) : statusText || "Request failed");
+  const hint =
+    status === 401 || status === 403
+      ? "Pass --token <token>, set NOUS_API_TOKEN, or specify --profile <name>."
+      : undefined;
+  return new CliError(`HTTP ${status}: ${detail}`, {
+    code:
+      serverCode ||
+      (status === 401 || status === 403 ? "HUB_UNAUTHORIZED" : "HUB_HTTP_ERROR"),
+    status,
+    hubUrl,
+    hint,
+    details: data ?? (rawText ? { raw: rawText } : undefined),
+  });
+}
+
+export async function apiFetchRaw(
+  hubUrl: string,
+  path: string,
+  init?: RequestInit,
+  token?: string,
+  opts?: { profile?: string; timeoutMs?: number; defaultJsonContentType?: boolean },
+): Promise<Response> {
+  const cleanHubUrl = hubUrl.replace(/\/$/, "");
+  const bearer = resolveCliToken(token, opts?.profile);
+  const timeoutMs = opts?.timeoutMs ?? 30_000;
+  const signal =
+    init?.signal ?? (timeoutMs > 0 ? AbortSignal.timeout(timeoutMs) : undefined);
+
+  const headers: Record<string, string> = {};
+  if (opts?.defaultJsonContentType) {
+    headers["content-type"] = "application/json";
+  }
+  if (bearer) {
+    headers.authorization = `Bearer ${bearer}`;
+  }
+  if (init?.headers) {
+    const incoming = new Headers(init.headers);
+    incoming.forEach((value, key) => {
+      headers[key] = value;
+    });
+  }
+
+  let res: Response;
+  try {
+    res = await fetch(`${cleanHubUrl}${path}`, {
+      ...init,
+      ...(signal ? { signal } : {}),
+      headers,
+    });
+  } catch (err) {
+    const errName = err instanceof Error ? err.name : "";
+    const detail = extractNetworkErrorDetail(err);
+    if (errName === "TimeoutError" || errName === "AbortError") {
+      throw new CliError(
+        `Request to ${cleanHubUrl}${path} timed out after ${timeoutMs}ms (${detail}).`,
+        {
+          code: "HUB_TIMEOUT",
+          hubUrl: cleanHubUrl,
+          hint: "Retry with a larger --timeout-ms <ms> or inspect Hub health with `nous status`.",
+          cause: err,
+        },
+      );
+    }
+    throw new CliError(`Unable to reach Nous Hub at ${cleanHubUrl} (${detail}).`, {
+      code: "HUB_UNREACHABLE",
+      hubUrl: cleanHubUrl,
+      hint: `Ensure the Hub is running (e.g. \`nous all-in-one\`) or pass --hub <url> / --profile <name>.`,
+      cause: err,
+    });
+  }
+
+  if (!res.ok) {
+    const text = await res.text();
+    throw buildHttpError(res.status, res.statusText, text, cleanHubUrl);
+  }
+  return res;
+}
+
 export async function apiJson(
   hubUrl: string,
   path: string,
@@ -101,19 +269,44 @@ export async function apiJson(
   token?: string,
   opts?: { profile?: string; timeoutMs?: number },
 ): Promise<unknown> {
+  const cleanHubUrl = hubUrl.replace(/\/$/, "");
   const bearer = resolveCliToken(token, opts?.profile);
   const timeoutMs = opts?.timeoutMs ?? 30_000;
   const signal =
     init?.signal ?? (timeoutMs > 0 ? AbortSignal.timeout(timeoutMs) : undefined);
-  const res = await fetch(`${hubUrl.replace(/\/$/, "")}${path}`, {
-    ...init,
-    ...(signal ? { signal } : {}),
-    headers: {
-      "content-type": "application/json",
-      ...(bearer ? { authorization: `Bearer ${bearer}` } : {}),
-      ...(init?.headers ?? {}),
-    },
-  });
+  let res: Response;
+  try {
+    res = await fetch(`${cleanHubUrl}${path}`, {
+      ...init,
+      ...(signal ? { signal } : {}),
+      headers: {
+        "content-type": "application/json",
+        ...(bearer ? { authorization: `Bearer ${bearer}` } : {}),
+        ...(init?.headers ?? {}),
+      },
+    });
+  } catch (err) {
+    const errName = err instanceof Error ? err.name : "";
+    const detail = extractNetworkErrorDetail(err);
+    if (errName === "TimeoutError" || errName === "AbortError") {
+      throw new CliError(
+        `Request to ${cleanHubUrl}${path} timed out after ${timeoutMs}ms (${detail}).`,
+        {
+          code: "HUB_TIMEOUT",
+          hubUrl: cleanHubUrl,
+          hint: "Retry with a larger --timeout-ms <ms> or inspect Hub health with `nous status`.",
+          cause: err,
+        },
+      );
+    }
+    throw new CliError(`Unable to reach Nous Hub at ${cleanHubUrl} (${detail}).`, {
+      code: "HUB_UNREACHABLE",
+      hubUrl: cleanHubUrl,
+      hint: `Ensure the Hub is running (e.g. \`nous all-in-one\`) or pass --hub <url> / --profile <name>.`,
+      cause: err,
+    });
+  }
+
   const text = await res.text();
   let data: unknown;
   try {
@@ -122,7 +315,7 @@ export async function apiJson(
     data = { raw: text };
   }
   if (!res.ok) {
-    throw new Error(`HTTP ${res.status}: ${JSON.stringify(data)}`);
+    throw buildHttpError(res.status, res.statusText, text, cleanHubUrl, data);
   }
   return data;
 }
@@ -130,11 +323,17 @@ export async function apiJson(
 export function parseNonNegativeIntOption(raw: string, flagName: string): number {
   const trimmed = String(raw).trim();
   if (!/^\d+$/.test(trimmed)) {
-    throw new Error(`Invalid ${flagName} "${raw}": must be a non-negative integer.`);
+    throw new CliError(`Invalid ${flagName} "${raw}": must be a non-negative integer.`, {
+      code: "CLI_USAGE_ERROR",
+      exitCode: 2,
+    });
   }
   const value = Number(trimmed);
   if (!Number.isSafeInteger(value) || value < 0) {
-    throw new Error(`Invalid ${flagName} "${raw}": must be a non-negative integer.`);
+    throw new CliError(`Invalid ${flagName} "${raw}": must be a non-negative integer.`, {
+      code: "CLI_USAGE_ERROR",
+      exitCode: 2,
+    });
   }
   return value;
 }
@@ -147,11 +346,17 @@ export function parseBoundedIntOption(
 ): number {
   const trimmed = String(raw).trim();
   if (!/^\d+$/.test(trimmed)) {
-    throw new Error(`Invalid ${flagName} "${raw}": must be an integer between ${min} and ${max}.`);
+    throw new CliError(
+      `Invalid ${flagName} "${raw}": must be an integer between ${min} and ${max}.`,
+      { code: "CLI_USAGE_ERROR", exitCode: 2 },
+    );
   }
   const value = Number(trimmed);
   if (!Number.isSafeInteger(value) || value < min || value > max) {
-    throw new Error(`Invalid ${flagName} "${raw}": must be an integer between ${min} and ${max}.`);
+    throw new CliError(
+      `Invalid ${flagName} "${raw}": must be an integer between ${min} and ${max}.`,
+      { code: "CLI_USAGE_ERROR", exitCode: 2 },
+    );
   }
   return value;
 }
@@ -159,11 +364,17 @@ export function parseBoundedIntOption(
 export function parseFiniteNumberOption(raw: string, flagName: string): number {
   const trimmed = String(raw).trim();
   if (!trimmed) {
-    throw new Error(`Invalid ${flagName} "${raw}": must be a finite number.`);
+    throw new CliError(`Invalid ${flagName} "${raw}": must be a finite number.`, {
+      code: "CLI_USAGE_ERROR",
+      exitCode: 2,
+    });
   }
   const value = Number(trimmed);
   if (!Number.isFinite(value)) {
-    throw new Error(`Invalid ${flagName} "${raw}": must be a finite number.`);
+    throw new CliError(`Invalid ${flagName} "${raw}": must be a finite number.`, {
+      code: "CLI_USAGE_ERROR",
+      exitCode: 2,
+    });
   }
   return value;
 }
@@ -178,20 +389,23 @@ export function parseDesktopCuaBoundsOption(raw: string): {
     .split(",")
     .map((entry) => entry.trim());
   if (parts.length !== 4 || parts.some((entry) => entry.length === 0)) {
-    throw new Error(
+    throw new CliError(
       `Invalid --bounds "${raw}": expected 4 comma-separated numbers "x,y,width,height".`,
+      { code: "CLI_USAGE_ERROR", exitCode: 2 },
     );
   }
   const nums = parts.map((entry) => Number(entry));
   if (nums.some((n) => !Number.isFinite(n))) {
-    throw new Error(
+    throw new CliError(
       `Invalid --bounds "${raw}": expected 4 finite numbers "x,y,width,height".`,
+      { code: "CLI_USAGE_ERROR", exitCode: 2 },
     );
   }
   const [x, y, width, height] = nums as [number, number, number, number];
   if (width < 0 || height < 0) {
-    throw new Error(
+    throw new CliError(
       `Invalid --bounds "${raw}": width and height must be non-negative.`,
+      { code: "CLI_USAGE_ERROR", exitCode: 2 },
     );
   }
   return { x, y, width, height };
@@ -208,6 +422,43 @@ export function collectBrowserFiles(raw: string, previous?: string[]): string[] 
 
 function padCol(val: string, width: number): string {
   return val.length >= width ? `${val.slice(0, Math.max(1, width - 1))} ` : val.padEnd(width, " ");
+}
+
+function formatInboxSections(
+  header: string,
+  sections: Array<[string, unknown]>,
+): string {
+  const lines = [header];
+  let anyItems = false;
+  for (const [label, list] of sections) {
+    if (!Array.isArray(list) || list.length === 0) continue;
+    anyItems = true;
+    lines.push(`  ${label} (${list.length}):`);
+    for (const item of list as Array<Record<string, unknown>>) {
+      const id = String(
+        item.approvalId ?? item.decisionId ?? item.jobId ?? item.id ?? item.nodeId ?? "",
+      );
+      const rawDesc =
+        item.title ??
+        item.summary ??
+        item.question ??
+        item.toolTitle ??
+        item.commandPreview ??
+        item.reason ??
+        item.snippet ??
+        item.errorText ??
+        item.error ??
+        item.name ??
+        item.toolName ??
+        "";
+      const desc = String(rawDesc).replace(/\s+/g, " ").trim().slice(0, 90);
+      lines.push(`    - ${id}${desc ? `: ${desc}` : ""}`);
+    }
+  }
+  if (!anyItems) {
+    lines.push("  All clear — no pending items.");
+  }
+  return lines.join("\n");
 }
 
 function formatHumanReadableOutput(data: unknown): string | null {
@@ -284,7 +535,56 @@ function formatHumanReadableOutput(data: unknown): string | null {
     return lines.join("\n");
   }
 
-  // 5. `nous inbox`
+  // 5a. `nous inbox` (real Hub `/api/v1/inbox` payload shape)
+  if (
+    typeof obj.totalCount === "number" &&
+    ("pendingApprovals" in obj ||
+      "pendingDecisions" in obj ||
+      "pendingDrafts" in obj ||
+      "pendingTakeovers" in obj ||
+      "pendingTerminalAttention" in obj ||
+      "offlineNodes" in obj ||
+      "failedJobs" in obj)
+  ) {
+    const actionable =
+      typeof obj.actionableCount === "number" ? obj.actionableCount : obj.totalCount;
+    const summaryParts = [
+      `total=${obj.totalCount}`,
+      `actionable=${actionable}`,
+      Array.isArray(obj.pendingDecisions) && obj.pendingDecisions.length > 0
+        ? `decisions=${obj.pendingDecisions.length}`
+        : "",
+      Array.isArray(obj.pendingApprovals) && obj.pendingApprovals.length > 0
+        ? `approvals=${obj.pendingApprovals.length}`
+        : "",
+      Array.isArray(obj.pendingTakeovers) && obj.pendingTakeovers.length > 0
+        ? `takeovers=${obj.pendingTakeovers.length}`
+        : "",
+      Array.isArray(obj.pendingTerminalAttention) && obj.pendingTerminalAttention.length > 0
+        ? `terminal=${obj.pendingTerminalAttention.length}`
+        : "",
+      Array.isArray(obj.pendingDrafts) && obj.pendingDrafts.length > 0
+        ? `drafts=${obj.pendingDrafts.length}`
+        : "",
+      Array.isArray(obj.offlineNodes) && obj.offlineNodes.length > 0
+        ? `offlineNodes=${obj.offlineNodes.length}`
+        : "",
+      Array.isArray(obj.failedJobs) && obj.failedJobs.length > 0
+        ? `failedJobs=${obj.failedJobs.length}`
+        : "",
+    ].filter(Boolean);
+    return formatInboxSections(`Needs You Inbox (${summaryParts.join(", ")}):`, [
+      ["Decisions", obj.pendingDecisions],
+      ["Approvals", obj.pendingApprovals],
+      ["Browser Takeovers", obj.pendingTakeovers],
+      ["Terminal Attention", obj.pendingTerminalAttention],
+      ["Skill Drafts", obj.pendingDrafts],
+      ["Offline Nodes", obj.offlineNodes],
+      ["Failed Jobs", obj.failedJobs],
+    ]);
+  }
+
+  // 5b. `nous inbox` (legacy/mock `{ counts, approvals, ... }` shape)
   if (
     typeof obj.counts === "object" &&
     obj.counts !== null &&
@@ -294,8 +594,7 @@ function formatHumanReadableOutput(data: unknown): string | null {
     const summaryPairs = Object.entries(counts)
       .map(([k, v]) => `${k}=${String(v)}`)
       .join(", ");
-    const lines = [`Needs You Inbox (${summaryPairs || "empty"}):`];
-    const sections: Array<[string, unknown]> = [
+    return formatInboxSections(`Needs You Inbox (${summaryPairs || "empty"}):`, [
       ["Decisions", obj.decisions],
       ["Approvals", obj.approvals],
       ["Browser Takeovers", obj.takeovers ?? obj.browserTakeovers],
@@ -303,22 +602,7 @@ function formatHumanReadableOutput(data: unknown): string | null {
       ["Skill Drafts", obj.drafts],
       ["Offline Nodes", obj.offlineNodes],
       ["Failed Jobs", obj.failedJobs],
-    ];
-    let anyItems = false;
-    for (const [label, list] of sections) {
-      if (!Array.isArray(list) || list.length === 0) continue;
-      anyItems = true;
-      lines.push(`  ${label} (${list.length}):`);
-      for (const item of list as Array<Record<string, unknown>>) {
-        const id = String(item.id ?? item.approvalId ?? item.decisionId ?? item.nodeId ?? "");
-        const desc = String(item.title ?? item.summary ?? item.question ?? item.toolTitle ?? item.error ?? "").slice(0, 90);
-        lines.push(`    - ${id}${desc ? `: ${desc}` : ""}`);
-      }
-    }
-    if (!anyItems) {
-      lines.push("  All clear — no pending items.");
-    }
-    return lines.join("\n");
+    ]);
   }
 
   // 5b. `nous doctor --fix` / extended doctor report
@@ -573,11 +857,17 @@ export const splitCsv = (val?: string) =>
 export const parseTokenBudgetOption = (raw: string): number => {
   const trimmed = String(raw).trim();
   if (!trimmed) {
-    throw new Error(`Invalid --token-budget "${raw}": must be a non-negative integer (0 = unlimited).`);
+    throw new CliError(
+      `Invalid --token-budget "${raw}": must be a non-negative integer (0 = unlimited).`,
+      { code: "CLI_USAGE_ERROR", exitCode: 2 },
+    );
   }
   const value = Number(trimmed);
   if (!Number.isFinite(value) || !Number.isInteger(value) || value < 0) {
-    throw new Error(`Invalid --token-budget "${raw}": must be a non-negative integer (0 = unlimited).`);
+    throw new CliError(
+      `Invalid --token-budget "${raw}": must be a non-negative integer (0 = unlimited).`,
+      { code: "CLI_USAGE_ERROR", exitCode: 2 },
+    );
   }
   return value;
 };
@@ -598,8 +888,9 @@ export const parseDelayDurationSeconds = (raw: string): number => {
   const trimmed = raw.trim().toLowerCase();
   const match = /^(\d+(?:\.\d+)?)\s*(s|sec|secs|m|min|mins|h|hr|hrs|d|day|days)?$/.exec(trimmed);
   if (!match) {
-    throw new Error(
+    throw new CliError(
       `Invalid duration "${raw}". Use formats like 30s, 5m, 2h, 1d, or plain seconds (e.g. 120).`,
+      { code: "CLI_USAGE_ERROR", exitCode: 2 },
     );
   }
   const num = Number(match[1]);
@@ -613,7 +904,10 @@ export const parseDelayDurationSeconds = (raw: string): number => {
         : 1;
   const seconds = Math.round(num * multiplier);
   if (!Number.isFinite(seconds) || seconds < 1 || seconds > 604_800) {
-    throw new Error(`Duration "${raw}" resolves to ${seconds}s; must be between 1s and 7d (604800s).`);
+    throw new CliError(
+      `Duration "${raw}" resolves to ${seconds}s; must be between 1s and 7d (604800s).`,
+      { code: "CLI_USAGE_ERROR", exitCode: 2 },
+    );
   }
   return seconds;
 };
@@ -621,8 +915,9 @@ export const parseDelayDurationSeconds = (raw: string): number => {
 export const assertHttpOrHttpsUrl = (rawUrl: string, contextLabel: string): void => {
   const parsedUrl = new URL(rawUrl);
   if (parsedUrl.protocol !== "http:" && parsedUrl.protocol !== "https:") {
-    throw new Error(
+    throw new CliError(
       `Invalid ${contextLabel}: scheme "${parsedUrl.protocol}" is not allowed; only http:// and https:// URLs are permitted.`,
+      { code: "CLI_USAGE_ERROR", exitCode: 2 },
     );
   }
 };
@@ -659,9 +954,13 @@ export async function resolveOnlineNodeId(
         return capable[0]!.id;
       }
     }
-    throw new Error(
+    throw new CliError(
       `Multiple online nodes available (${online.map((n) => n.id).join(", ")}). Pass --node <nodeId>.`,
+      { code: "CLI_USAGE_ERROR", exitCode: 2 },
     );
   }
-  throw new Error("No online nodes found on Hub. Start a node or pass --node <nodeId>.");
+  throw new CliError("No online nodes found on Hub. Start a node or pass --node <nodeId>.", {
+    code: "NO_ONLINE_NODES",
+    exitCode: 1,
+  });
 }

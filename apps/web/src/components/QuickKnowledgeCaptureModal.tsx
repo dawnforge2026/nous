@@ -436,16 +436,9 @@ export function QuickKnowledgeCaptureModal({
       }}
     >
       <Dialog.Portal>
-        <Dialog.Overlay
-          style={{
-            position: "fixed",
-            inset: 0,
-            background: "rgba(15, 23, 42, 0.48)",
-            backdropFilter: "blur(2px)",
-            zIndex: 120,
-          }}
-        />
+        <Dialog.Overlay className="radix-overlay" />
         <Dialog.Content
+          className="radix-content"
           data-testid="quick-knowledge-capture-modal"
           onEscapeKeyDown={(e) => {
             if (ime.isRecentlyComposing() || submitting) {
@@ -454,19 +447,9 @@ export function QuickKnowledgeCaptureModal({
           }}
           onKeyDown={handleShortcutKeyDown}
           style={{
-            position: "fixed",
-            top: "50%",
-            left: "50%",
-            transform: "translate(-50%, -50%)",
             width: "min(560px, calc(100vw - 28px))",
             maxHeight: "min(86vh, 720px)",
-            overflowY: "auto",
-            background: "var(--bg-surface)",
-            border: "1px solid var(--border-hairline)",
-            borderRadius: 14,
-            boxShadow: "0 20px 60px rgba(15, 23, 42, 0.25)",
             padding: 18,
-            zIndex: 121,
             display: "flex",
             flexDirection: "column",
             gap: 14,
@@ -544,12 +527,12 @@ export function QuickKnowledgeCaptureModal({
 
           {form.tab === "memory" ? (
             <div style={{ display: "flex", flexDirection: "column", gap: 11 }}>
-              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
+              <div className="nous-form-grid-2">
                 <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12 }}>
                   <span style={{ color: "var(--text-secondary)", fontWeight: 550 }}>作用域 (Scope)</span>
                   <select
                     data-testid="quick-capture-memory-scope"
-                    className="ui-input"
+                    className="ui-select"
                     value={form.scope}
                     onChange={(e) =>
                       setForm((f) => ({ ...f, scope: e.target.value as MemoryCardScope }))
@@ -569,7 +552,7 @@ export function QuickKnowledgeCaptureModal({
                   <span style={{ color: "var(--text-secondary)", fontWeight: 550 }}>分类 (Category)</span>
                   <select
                     data-testid="quick-capture-memory-category"
-                    className="ui-input"
+                    className="ui-select"
                     value={form.category}
                     onChange={(e) =>
                       setForm((f) => ({ ...f, category: e.target.value as MemoryCardCategory }))
@@ -589,7 +572,7 @@ export function QuickKnowledgeCaptureModal({
                   <span style={{ color: "var(--text-secondary)", fontWeight: 550 }}>目标 Bot</span>
                   <select
                     data-testid="quick-capture-memory-bot"
-                    className="ui-input"
+                    className="ui-select"
                     value={form.botId}
                     onChange={(e) => setForm((f) => ({ ...f, botId: e.target.value }))}
                   >
@@ -602,7 +585,7 @@ export function QuickKnowledgeCaptureModal({
                 </label>
               )}
 
-              <div style={{ display: "grid", gridTemplateColumns: "2fr 1fr", gap: 10 }}>
+              <div className="nous-form-grid-2">
                 <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12 }}>
                   <span style={{ color: "var(--text-secondary)", fontWeight: 550 }}>
                     ASCII 标识 Key
@@ -728,7 +711,7 @@ export function QuickKnowledgeCaptureModal({
             </div>
           ) : (
             <div style={{ display: "flex", flexDirection: "column", gap: 11 }}>
-              <div style={{ display: "grid", gridTemplateColumns: "2fr 1fr", gap: 10 }}>
+              <div className="nous-form-grid-2">
                 <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12 }}>
                   <span style={{ color: "var(--text-secondary)", fontWeight: 550 }}>红线 ID</span>
                   <input
@@ -777,14 +760,14 @@ export function QuickKnowledgeCaptureModal({
                 />
               </label>
 
-              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
+              <div className="nous-form-grid-2">
                 <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12 }}>
                   <span style={{ color: "var(--text-secondary)", fontWeight: 550 }}>
                     运行时硬护栏 (可选)
                   </span>
                   <select
                     data-testid="quick-capture-guard-preset"
-                    className="ui-input"
+                    className="ui-select"
                     value={form.guardPreset}
                     onChange={(e) =>
                       setForm((f) => ({
