@@ -1,11 +1,12 @@
 import { appendFileSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { homedir, tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import type { CanonicalTurnEvent } from "@nous/protocol";
 import { AcpProviderAdapter, classifySubagentErrorGroup } from "./acp-adapter.js";
 import {
+  deriveAgySessionTasksDir,
   deriveAgySubagentLogUri,
   readSubagentInitialPromptFromTranscript,
   resolveSubagentTranscriptPath,
@@ -652,5 +653,76 @@ rl.on("line", (line) => {
       role: "Stress Prober",
       model: "gemini-2.5-flash",
     });
+  });
+
+  it("derives AGY session tasks directories safely and rejects non-AGY configs and path traversal", () => {
+    const dir = join(tmpdir(), `nous-agy-tasks-dir-${Date.now()}`);
+    const geminiDir = join(dir, "gemini-root");
+    const absAppDataDir = join(dir, "abs-app-data");
+    const sessionUuid = "d7a7df6e-2e28-4e30-bf45-d853b3c9ffc7";
+
+    // Relative --app-data-dir resolved under --gemini-dir
+    const agyRelCfg = {
+      id: "agy-acp",
+      command: "/usr/local/bin/agy",
+      args: ["acp", "--gemini-dir", geminiDir, "--app-data-dir", "nous-work-agy"],
+    };
+    expect(deriveAgySessionTasksDir(agyRelCfg, sessionUuid)).toBe(
+      resolve(geminiDir, "nous-work-agy", "brain", sessionUuid, ".system_generated", "tasks"),
+    );
+    expect(deriveAgySessionTasksDir(agyRelCfg, "sess_12345_1")).toBe(
+      resolve(geminiDir, "nous-work-agy", "brain", "sess_12345_1", ".system_generated", "tasks"),
+    );
+
+    // Equals-form flags with absolute --app-data-dir
+    const agyAbsCfg = {
+      id: "custom-agy",
+      command: "/usr/local/bin/agy",
+      args: ["acp", `--gemini-dir=${geminiDir}`, `--app-data-dir=${absAppDataDir}`],
+    };
+    expect(deriveAgySessionTasksDir(agyAbsCfg, sessionUuid)).toBe(
+      resolve(absAppDataDir, "brain", sessionUuid, ".system_generated", "tasks"),
+    );
+
+    // Default AGY roots when flags omitted
+    const agyDefaultCfg = {
+      id: "agy-acp",
+      command: "agy",
+      args: ["acp"],
+    };
+    expect(deriveAgySessionTasksDir(agyDefaultCfg, sessionUuid)).toBe(
+      resolve(homedir(), ".gemini", "antigravity-cli", "brain", sessionUuid, ".system_generated", "tasks"),
+    );
+
+    // Rejects non-AGY launch configs
+    expect(
+      deriveAgySessionTasksDir({ id: "codex-acp", command: "codex-acp", args: [] }, sessionUuid),
+    ).toBeUndefined();
+    expect(
+      deriveAgySessionTasksDir(
+        { id: "claude-acp", command: "claude-agent-acp", args: [] },
+        sessionUuid,
+      ),
+    ).toBeUndefined();
+    expect(
+      deriveAgySessionTasksDir({ id: "custom-tool", command: process.execPath, args: ["server.mjs"] }, sessionUuid),
+    ).toBeUndefined();
+
+    // Blocks path traversal, slashes, dots, null bytes, and empty strings
+    for (const badId of [
+      "",
+      "   ",
+      ".",
+      "..",
+      "../etc/passwd",
+      "..\\windows\\system32",
+      "foo/bar",
+      "foo\\bar",
+      "sess..id",
+      `${sessionUuid}\0suffix`,
+      "sess with spaces",
+    ]) {
+      expect(deriveAgySessionTasksDir(agyRelCfg, badId)).toBeUndefined();
+    }
   });
 });

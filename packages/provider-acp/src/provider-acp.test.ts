@@ -14,6 +14,7 @@ import {
   buildCodexAcpLaunchConfig,
   buildGeminiAcpLaunchConfig,
   buildOpenCodeAcpLaunchConfig,
+  buildPiAcpLaunchConfig,
   buildCrossProviderHandoffPrompt,
   buildLiveStepUsageEvent,
   computePoolKey,
@@ -237,37 +238,79 @@ describe("@nous/provider-acp", () => {
     expect(discoveredGemini.args).toEqual(["--acp", "--custom"]);
     expect(discovered.find((p) => p.id === "opencode")).toBeUndefined();
 
-    // Setup RPC timeout & cold-start retry propagation across all builders + normalizeCustomProvider
+    // Setup RPC timeout, cold-start retry, turnInactivityTimeoutMs & backgroundTaskHeartbeatMaxMs propagation
     expect(agy.setupRpcTimeoutMs).toBeUndefined();
     expect(agy.setupRpcColdStartRetries).toBeUndefined();
+    expect(agy.turnInactivityTimeoutMs).toBeUndefined();
+    expect(agy.backgroundTaskHeartbeatMaxMs).toBeUndefined();
     expect(codex.setupRpcTimeoutMs).toBeUndefined();
     expect(codex.setupRpcColdStartRetries).toBeUndefined();
+    expect(codex.turnInactivityTimeoutMs).toBeUndefined();
+    expect(codex.backgroundTaskHeartbeatMaxMs).toBeUndefined();
     expect(claude.setupRpcTimeoutMs).toBeUndefined();
     expect(claude.setupRpcColdStartRetries).toBeUndefined();
+    expect(claude.turnInactivityTimeoutMs).toBeUndefined();
+    expect(claude.backgroundTaskHeartbeatMaxMs).toBeUndefined();
 
     const agyTuned = buildAgyAcpLaunchConfig({
       executable: "/usr/local/bin/agy",
       setupRpcTimeoutMs: 90_000,
       setupRpcColdStartRetries: 2,
+      turnInactivityTimeoutMs: 600_000,
+      backgroundTaskHeartbeatMaxMs: 2_400_000,
     });
     expect(agyTuned.setupRpcTimeoutMs).toBe(90_000);
     expect(agyTuned.setupRpcColdStartRetries).toBe(2);
+    expect(agyTuned.turnInactivityTimeoutMs).toBe(600_000);
+    expect(agyTuned.backgroundTaskHeartbeatMaxMs).toBe(2_400_000);
 
     const codexTuned = buildCodexAcpLaunchConfig({
       executable: "/usr/local/bin/codex-acp",
       setupRpcTimeoutMs: 60_000,
       setupRpcColdStartRetries: 0,
+      turnInactivityTimeoutMs: 450_000,
+      backgroundTaskHeartbeatMaxMs: 0,
     });
     expect(codexTuned.setupRpcTimeoutMs).toBe(60_000);
     expect(codexTuned.setupRpcColdStartRetries).toBe(0);
+    expect(codexTuned.turnInactivityTimeoutMs).toBe(450_000);
+    expect(codexTuned.backgroundTaskHeartbeatMaxMs).toBe(0);
 
     const claudeTuned = buildClaudeAcpLaunchConfig({
       executable: "/usr/local/bin/claude-agent-acp",
       setupRpcTimeoutMs: 45_000,
       setupRpcColdStartRetries: 1,
+      turnInactivityTimeoutMs: 0,
+      backgroundTaskHeartbeatMaxMs: 900_000,
     });
     expect(claudeTuned.setupRpcTimeoutMs).toBe(45_000);
     expect(claudeTuned.setupRpcColdStartRetries).toBe(1);
+    expect(claudeTuned.turnInactivityTimeoutMs).toBe(0);
+    expect(claudeTuned.backgroundTaskHeartbeatMaxMs).toBe(900_000);
+
+    const geminiTuned = buildGeminiAcpLaunchConfig({
+      executable: "/usr/local/bin/gemini",
+      turnInactivityTimeoutMs: 540_000,
+      backgroundTaskHeartbeatMaxMs: 0,
+    });
+    expect(geminiTuned.turnInactivityTimeoutMs).toBe(540_000);
+    expect(geminiTuned.backgroundTaskHeartbeatMaxMs).toBe(0);
+
+    const openCodeTuned = buildOpenCodeAcpLaunchConfig({
+      executable: "/usr/local/bin/opencode",
+      turnInactivityTimeoutMs: 420_000,
+      backgroundTaskHeartbeatMaxMs: 1_500_000,
+    });
+    expect(openCodeTuned.turnInactivityTimeoutMs).toBe(420_000);
+    expect(openCodeTuned.backgroundTaskHeartbeatMaxMs).toBe(1_500_000);
+
+    const piTuned = buildPiAcpLaunchConfig({
+      executable: "/usr/local/bin/nous-pi-acp",
+      turnInactivityTimeoutMs: 480_000,
+      backgroundTaskHeartbeatMaxMs: 1_200_000,
+    });
+    expect(piTuned.turnInactivityTimeoutMs).toBe(480_000);
+    expect(piTuned.backgroundTaskHeartbeatMaxMs).toBe(1_200_000);
 
     const customDiscovered = discoverInstalledAcpProviders({
       lookupExecutable: () => null,
@@ -280,6 +323,17 @@ describe("@nous/provider-acp", () => {
           extraEnv: {},
           setupRpcTimeoutMs: 75_000,
           setupRpcColdStartRetries: 0,
+          turnInactivityTimeoutMs: 600_000,
+          backgroundTaskHeartbeatMaxMs: 1_200_000,
+        },
+        {
+          id: "profile-disabled-watchdog-acp",
+          command: process.execPath,
+          args: ["-v"],
+          allowlistEnvKeys: [],
+          extraEnv: {},
+          turnInactivityTimeoutMs: 0,
+          backgroundTaskHeartbeatMaxMs: 0,
         },
         {
           id: "profile-default-acp",
@@ -293,9 +347,18 @@ describe("@nous/provider-acp", () => {
     const tunedCustom = customDiscovered.find((p) => p.id === "profile-tuned-acp");
     expect(tunedCustom?.setupRpcTimeoutMs).toBe(75_000);
     expect(tunedCustom?.setupRpcColdStartRetries).toBe(0);
+    expect(tunedCustom?.turnInactivityTimeoutMs).toBe(600_000);
+    expect(tunedCustom?.backgroundTaskHeartbeatMaxMs).toBe(1_200_000);
+    const disabledWatchdogCustom = customDiscovered.find(
+      (p) => p.id === "profile-disabled-watchdog-acp",
+    );
+    expect(disabledWatchdogCustom?.turnInactivityTimeoutMs).toBe(0);
+    expect(disabledWatchdogCustom?.backgroundTaskHeartbeatMaxMs).toBe(0);
     const defaultCustom = customDiscovered.find((p) => p.id === "profile-default-acp");
     expect(defaultCustom?.setupRpcTimeoutMs).toBeUndefined();
     expect(defaultCustom?.setupRpcColdStartRetries).toBeUndefined();
+    expect(defaultCustom?.turnInactivityTimeoutMs).toBeUndefined();
+    expect(defaultCustom?.backgroundTaskHeartbeatMaxMs).toBeUndefined();
   });
 
   it("drives a real stdio ACP turn with streaming events, L2 synchronous approve/reject, and abort cancel", async () => {

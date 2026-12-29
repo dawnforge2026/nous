@@ -57,6 +57,10 @@ export const ProfileProviderConfigSchema = z.object({
   initializeTimeoutMs: z.number().int().positive().optional(),
   setupRpcTimeoutMs: z.number().int().positive().optional(),
   setupRpcColdStartRetries: z.number().int().min(0).max(2).optional(),
+  /** Resettable inactivity watchdog timeout during `session/prompt` (default 300_000 ms; 0 disables). */
+  turnInactivityTimeoutMs: z.number().int().min(0).optional(),
+  /** Bounded hard ceiling (ms) for extending `turnInactivityTimeoutMs` via local AGY background task-log heartbeats (default 1_800_000 ms; 0 disables). */
+  backgroundTaskHeartbeatMaxMs: z.number().int().min(0).optional(),
   idleTimeoutMs: z.number().int().positive().optional(),
   /** Optional isolated data directories (used by agy-acp launcher). */
   appDataDir: z.string().min(1).optional(),

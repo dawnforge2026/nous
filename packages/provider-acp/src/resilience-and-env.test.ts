@@ -7,6 +7,7 @@ import { buildNousHubMcpServerName, type CanonicalTurnEvent } from "@nous/protoc
 import {
   AcpProviderAdapter,
   AcpTurnError,
+  deriveAgySessionTasksDir,
   detectBlockingBackgroundCommandToolCall,
   detectClientNativeScheduleToolCall,
   sanitizeAgentEnv,
@@ -1482,5 +1483,494 @@ describe("provider-acp P0 env sanitization & resilience", () => {
     }
     expect(silentErr).toBeInstanceOf(AcpTurnError);
     expect((silentErr as AcpTurnError).partialText).toBeUndefined();
+  });
+
+  it("keeps healthy AGY background commands alive via bounded task-log heartbeats, still times out on silent stalls or ceiling, and cleans up timers", async () => {
+    const dir = join(tmpdir(), `nous-acp-bg-heartbeat-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`);
+    const geminiDir = join(dir, "gemini-home");
+    const appDataDir = "nous-test-agy";
+    mkdirSync(geminiDir, { recursive: true });
+    tempDirs.push(dir);
+
+    const mockScript = join(dir, "mock-agy-bg-heartbeat.mjs");
+    writeFileSync(
+      mockScript,
+      `import { appendFileSync, mkdirSync, utimesSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import readline from "node:readline";
+
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+let sessCounter = 0;
+const activeTimers = new Set();
+
+function send(msg) {
+  process.stdout.write(JSON.stringify(msg) + "\\n");
+}
+
+function clearAllTimers() {
+  for (const t of activeTimers) {
+    clearInterval(t);
+    clearTimeout(t);
+  }
+  activeTimers.clear();
+}
+
+const geminiDir = process.env.MOCK_GEMINI_DIR;
+const appDataDir = process.env.MOCK_APP_DATA_DIR;
+
+function tasksDirFor(sid) {
+  return join(geminiDir, appDataDir, "brain", sid, ".system_generated", "tasks");
+}
+
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+
+  if (msg.method === "initialize") {
+    send({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: {
+        protocolVersion: msg.params?.protocolVersion ?? 1,
+        agentCapabilities: { loadSession: true },
+      },
+    });
+    return;
+  }
+
+  if (msg.method === "session/new") {
+    sessCounter += 1;
+    send({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: { sessionId: "agy_hb_sess_" + process.pid + "_" + sessCounter },
+    });
+    return;
+  }
+
+  if (msg.method === "session/cancel") {
+    clearAllTimers();
+    return;
+  }
+
+  if (msg.method === "session/prompt") {
+    const sid = msg.params.sessionId;
+    const text = (msg.params.prompt || []).map((b) => b.text || "").join(" ");
+    const tDir = tasksDirFor(sid);
+
+    if (text.includes("ACTIVE_LONG_RUN")) {
+      mkdirSync(tDir, { recursive: true });
+      const logFile = join(tDir, "task-1.log");
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: sid,
+          update: {
+            sessionUpdate: "tool_call",
+            toolCallId: "tc_active_1",
+            name: "run_command",
+            title: "Run workspace test suite",
+            rawInput: {
+              CommandLine: "pnpm build && pnpm test",
+              WaitMsBeforeAsync: 500,
+              IsDaemon: false,
+            },
+          },
+        },
+      });
+
+      let writes = 0;
+      const writer = setInterval(() => {
+        writes += 1;
+        appendFileSync(logFile, "test progress line " + writes + "\\n", "utf-8");
+      }, 30);
+      activeTimers.add(writer);
+
+      // Complete cleanly well past turnInactivityTimeoutMs (240ms) -> 620ms total
+      const finisher = setTimeout(() => {
+        clearInterval(writer);
+        activeTimers.delete(writer);
+        activeTimers.delete(finisher);
+        send({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: {
+            sessionId: sid,
+            update: {
+              sessionUpdate: "tool_call_update",
+              toolCallId: "tc_active_1",
+              status: "completed",
+              rawOutput: "all tests passed",
+            },
+          },
+        });
+        send({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: {
+            sessionId: sid,
+            update: {
+              sessionUpdate: "agent_message_chunk",
+              content: { type: "text", text: "Suite finished cleanly after " + writes + " chunks." },
+            },
+          },
+        });
+        send({
+          jsonrpc: "2.0",
+          id: msg.id,
+          result: { stopReason: "end_turn" },
+        });
+      }, 620);
+      activeTimers.add(finisher);
+      return;
+    }
+
+    if (text.includes("STALE_AND_SILENT_STALL")) {
+      mkdirSync(tDir, { recursive: true });
+      // Seed an old pre-command stale task-0.log (mtime 60s in the past)
+      const staleFile = join(tDir, "task-0.log");
+      writeFileSync(staleFile, "old turn output\\n", "utf-8");
+      const pastDate = new Date(Date.now() - 60_000);
+      utimesSync(staleFile, pastDate, pastDate);
+
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: sid,
+          update: {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: "Starting interactive command..." },
+          },
+        },
+      });
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: sid,
+          update: {
+            sessionUpdate: "tool_call",
+            toolCallId: "tc_silent_1",
+            name: "run_command",
+            title: "Run hanging interactive prompt",
+            rawInput: {
+              CommandLine: "node wait-stdin.js",
+              WaitMsBeforeAsync: 500,
+              IsDaemon: false,
+            },
+          },
+        },
+      });
+      // Write one line right away and then go completely silent forever
+      writeFileSync(join(tDir, "task-1.log"), "Enter password: ", "utf-8");
+      return;
+    }
+
+    if (text.includes("MISSING_TASKS_DIR_STALL")) {
+      // Do NOT create tasksDir -> probe must ignore ENOENT gracefully and time out normally
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: sid,
+          update: {
+            sessionUpdate: "tool_call",
+            toolCallId: "tc_missing_dir_1",
+            name: "run_command",
+            title: "Run silent cmd",
+            rawInput: {
+              CommandLine: "sleep 300",
+              WaitMsBeforeAsync: 500,
+            },
+          },
+        },
+      });
+      return;
+    }
+
+    if (text.includes("INFINITE_SPAM_CEILING")) {
+      mkdirSync(tDir, { recursive: true });
+      const logFile = join(tDir, "task-9.log");
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: sid,
+          update: {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: "Streaming build logs..." },
+          },
+        },
+      });
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: sid,
+          update: {
+            sessionUpdate: "tool_call",
+            toolCallId: "tc_spam_1",
+            name: "run_command",
+            title: "Run noisy loop",
+            rawInput: {
+              CommandLine: "yes noisy-output",
+              WaitMsBeforeAsync: 500,
+              IsDaemon: false,
+            },
+          },
+        },
+      });
+      let seq = 0;
+      const spammer = setInterval(() => {
+        seq += 1;
+        appendFileSync(logFile, "spam " + seq + "\\n", "utf-8");
+      }, 20);
+      activeTimers.add(spammer);
+      return;
+    }
+
+    if (text.includes("ABORT_DURING_BG")) {
+      mkdirSync(tDir, { recursive: true });
+      const logFile = join(tDir, "task-3.log");
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: sid,
+          update: {
+            sessionUpdate: "tool_call",
+            toolCallId: "tc_abort_1",
+            name: "run_command",
+            title: "Run abortable cmd",
+            rawInput: {
+              CommandLine: "pnpm test",
+              WaitMsBeforeAsync: 500,
+            },
+          },
+        },
+      });
+      const writer = setInterval(() => {
+        appendFileSync(logFile, "tick\\n", "utf-8");
+      }, 25);
+      activeTimers.add(writer);
+      // Respond to cancel cleanly when aborted
+      rl.once("line", (nextLine) => {
+        try {
+          const m = JSON.parse(nextLine);
+          if (m.method === "session/cancel") {
+            clearAllTimers();
+            send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "cancelled" } });
+          }
+        } catch {}
+      });
+      return;
+    }
+  }
+});
+`,
+      "utf-8",
+    );
+
+    const baseArgs = [mockScript, "--gemini-dir", geminiDir, "--app-data-dir", appDataDir];
+    const baseExtraEnv = {
+      MOCK_GEMINI_DIR: geminiDir,
+      MOCK_APP_DATA_DIR: appDataDir,
+    };
+
+    // 1. Active output keeps turn alive well past turnInactivityTimeoutMs (240ms) and resolves cleanly
+    const activeAdapter = new AcpProviderAdapter({
+      id: "agy-acp",
+      command: process.execPath,
+      args: baseArgs,
+      extraEnv: baseExtraEnv,
+      turnInactivityTimeoutMs: 240,
+      backgroundTaskHeartbeatMaxMs: 2_500,
+      backgroundTaskHeartbeatProbeMs: 30,
+    });
+    adapters.push(activeAdapter);
+
+    const activeStart = Date.now();
+    const activeRes = await activeAdapter.runTurn({
+      cwd: dir,
+      prompt: "ACTIVE_LONG_RUN",
+      onEvent: () => undefined,
+    });
+    const activeElapsed = Date.now() - activeStart;
+    expect(activeRes.stopReason).toBe("end_turn");
+    expect(activeRes.finalText).toContain("Suite finished cleanly");
+    expect(activeElapsed).toBeGreaterThanOrEqual(550);
+    expect(deriveAgySessionTasksDir({ id: "agy-acp", args: baseArgs }, activeRes.sessionId)).toBe(
+      join(geminiDir, appDataDir, "brain", activeRes.sessionId, ".system_generated", "tasks"),
+    );
+    const activeInternal = activeAdapter as unknown as { activeRuns: Map<string, unknown> };
+    expect(activeInternal.activeRuns.size).toBe(0);
+
+    // 2. Silent stall with stale pre-command task-0.log + static task-1.log still times out with PR #86 diagnosis + partialText
+    const stallAdapter = new AcpProviderAdapter({
+      id: "agy-acp",
+      command: process.execPath,
+      args: baseArgs,
+      extraEnv: baseExtraEnv,
+      turnInactivityTimeoutMs: 240,
+      backgroundTaskHeartbeatMaxMs: 2_000,
+      backgroundTaskHeartbeatProbeMs: 30,
+    });
+    adapters.push(stallAdapter);
+
+    let stallErr: unknown;
+    const stallStart = Date.now();
+    try {
+      await stallAdapter.runTurn({
+        cwd: dir,
+        prompt: "STALE_AND_SILENT_STALL",
+        onEvent: () => undefined,
+      });
+    } catch (err) {
+      stallErr = err;
+    }
+    const stallElapsed = Date.now() - stallStart;
+    expect(stallErr).toBeInstanceOf(AcpTurnError);
+    const stallTurnErr = stallErr as AcpTurnError;
+    expect(stallTurnErr.message).toContain("blocked by unresolved non-daemon background command");
+    expect(stallTurnErr.message).toContain("node wait-stdin.js");
+    expect(stallTurnErr.message).toContain("Assistant text was already streamed");
+    expect(stallTurnErr.partialText).toBe("Starting interactive command...");
+    expect(stallElapsed).toBeLessThan(1_200);
+    const stallInternal = stallAdapter as unknown as { activeRuns: Map<string, unknown> };
+    expect(stallInternal.activeRuns.size).toBe(0);
+
+    // 3. Missing tasksDir (ENOENT) is ignored gracefully and still times out normally
+    const missingDirAdapter = new AcpProviderAdapter({
+      id: "agy-acp",
+      command: process.execPath,
+      args: baseArgs,
+      extraEnv: baseExtraEnv,
+      turnInactivityTimeoutMs: 220,
+      backgroundTaskHeartbeatMaxMs: 2_000,
+      backgroundTaskHeartbeatProbeMs: 30,
+    });
+    adapters.push(missingDirAdapter);
+
+    let missingDirErr: unknown;
+    try {
+      await missingDirAdapter.runTurn({
+        cwd: dir,
+        prompt: "MISSING_TASKS_DIR_STALL",
+        onEvent: () => undefined,
+      });
+    } catch (err) {
+      missingDirErr = err;
+    }
+    expect(missingDirErr).toBeInstanceOf(AcpTurnError);
+    expect((missingDirErr as AcpTurnError).message).toContain(
+      "blocked by unresolved non-daemon background command",
+    );
+
+    // 4. Hard safety ceiling enforced even when task-9.log keeps growing forever
+    const ceilingAdapter = new AcpProviderAdapter({
+      id: "agy-acp",
+      command: process.execPath,
+      args: baseArgs,
+      extraEnv: baseExtraEnv,
+      turnInactivityTimeoutMs: 200,
+      backgroundTaskHeartbeatMaxMs: 480,
+      backgroundTaskHeartbeatProbeMs: 25,
+    });
+    adapters.push(ceilingAdapter);
+
+    let ceilingErr: unknown;
+    const ceilingStart = Date.now();
+    try {
+      await ceilingAdapter.runTurn({
+        cwd: dir,
+        prompt: "INFINITE_SPAM_CEILING",
+        onEvent: () => undefined,
+      });
+    } catch (err) {
+      ceilingErr = err;
+    }
+    const ceilingElapsed = Date.now() - ceilingStart;
+    expect(ceilingErr).toBeInstanceOf(AcpTurnError);
+    const ceilingTurnErr = ceilingErr as AcpTurnError;
+    expect(ceilingTurnErr.message).toContain("blocked by unresolved non-daemon background command");
+    expect(ceilingTurnErr.message).toContain("yes noisy-output");
+    expect(ceilingTurnErr.message).toContain("background task-log heartbeat ceiling 480ms reached");
+    expect(ceilingTurnErr.partialText).toBe("Streaming build logs...");
+    expect(ceilingElapsed).toBeGreaterThanOrEqual(420);
+    expect(ceilingElapsed).toBeLessThan(1_400);
+    const ceilingInternal = ceilingAdapter as unknown as { activeRuns: Map<string, unknown> };
+    expect(ceilingInternal.activeRuns.size).toBe(0);
+
+    // 5. backgroundTaskHeartbeatMaxMs: 0 explicitly disables task-log heartbeat extensions
+    const disabledHbAdapter = new AcpProviderAdapter({
+      id: "agy-acp",
+      command: process.execPath,
+      args: baseArgs,
+      extraEnv: baseExtraEnv,
+      turnInactivityTimeoutMs: 200,
+      backgroundTaskHeartbeatMaxMs: 0,
+      backgroundTaskHeartbeatProbeMs: 25,
+    });
+    adapters.push(disabledHbAdapter);
+
+    let disabledHbErr: unknown;
+    const disabledHbStart = Date.now();
+    try {
+      await disabledHbAdapter.runTurn({
+        cwd: dir,
+        prompt: "INFINITE_SPAM_CEILING",
+        onEvent: () => undefined,
+      });
+    } catch (err) {
+      disabledHbErr = err;
+    }
+    const disabledHbElapsed = Date.now() - disabledHbStart;
+    expect(disabledHbErr).toBeInstanceOf(AcpTurnError);
+    expect((disabledHbErr as AcpTurnError).message).toContain(
+      "blocked by unresolved non-daemon background command",
+    );
+    expect((disabledHbErr as AcpTurnError).message).not.toContain("heartbeat ceiling");
+    expect(disabledHbElapsed).toBeLessThan(650);
+
+    // 6. Abort during active background heartbeat cleans up bgHeartbeatTimer with zero leaks
+    const abortAdapter = new AcpProviderAdapter({
+      id: "agy-acp",
+      command: process.execPath,
+      args: baseArgs,
+      extraEnv: baseExtraEnv,
+      turnInactivityTimeoutMs: 250,
+      backgroundTaskHeartbeatMaxMs: 2_500,
+      backgroundTaskHeartbeatProbeMs: 25,
+    });
+    adapters.push(abortAdapter);
+
+    const ac = new AbortController();
+    let capturedTurnCtx: { bgHeartbeatTimer: ReturnType<typeof setInterval> | null } | undefined;
+    const abortTurnPromise = abortAdapter.runTurn({
+      cwd: dir,
+      prompt: "ABORT_DURING_BG",
+      signal: ac.signal,
+      onEvent: (ev) => {
+        if (ev.type === "tool_start") {
+          const internal = abortAdapter as unknown as {
+            activeRuns: Map<
+              string,
+              { turn: { bgHeartbeatTimer: ReturnType<typeof setInterval> | null } }
+            >;
+          };
+          const active = [...internal.activeRuns.values()][0];
+          capturedTurnCtx = active?.turn;
+          setTimeout(() => ac.abort(), 90);
+        }
+      },
+    });
+    const abortRes = await abortTurnPromise;
+    expect(abortRes.stopReason).toBe("cancelled");
+    expect(capturedTurnCtx).toBeDefined();
+    expect(capturedTurnCtx?.bgHeartbeatTimer).toBeNull();
+    const abortInternal = abortAdapter as unknown as { activeRuns: Map<string, unknown> };
+    expect(abortInternal.activeRuns.size).toBe(0);
   });
 });

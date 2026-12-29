@@ -35,6 +35,8 @@ export interface AgyAcpLauncherOptions {
   initializeTimeoutMs?: number;
   setupRpcTimeoutMs?: number;
   setupRpcColdStartRetries?: number;
+  turnInactivityTimeoutMs?: number;
+  backgroundTaskHeartbeatMaxMs?: number;
   idleTimeoutMs?: number;
 }
 
@@ -48,6 +50,8 @@ export interface StandardAcpLauncherOptions {
   initializeTimeoutMs?: number;
   setupRpcTimeoutMs?: number;
   setupRpcColdStartRetries?: number;
+  turnInactivityTimeoutMs?: number;
+  backgroundTaskHeartbeatMaxMs?: number;
   idleTimeoutMs?: number;
 }
 
@@ -273,6 +277,12 @@ export function buildAgyAcpLaunchConfig(opts: AgyAcpLauncherOptions = {}): AcpSe
     ...(opts.setupRpcColdStartRetries !== undefined
       ? { setupRpcColdStartRetries: opts.setupRpcColdStartRetries }
       : {}),
+    ...(opts.turnInactivityTimeoutMs !== undefined
+      ? { turnInactivityTimeoutMs: opts.turnInactivityTimeoutMs }
+      : {}),
+    ...(opts.backgroundTaskHeartbeatMaxMs !== undefined
+      ? { backgroundTaskHeartbeatMaxMs: opts.backgroundTaskHeartbeatMaxMs }
+      : {}),
     idleTimeoutMs: opts.idleTimeoutMs,
   };
 }
@@ -307,6 +317,12 @@ export function buildCodexAcpLaunchConfig(
     ...(opts.setupRpcColdStartRetries !== undefined
       ? { setupRpcColdStartRetries: opts.setupRpcColdStartRetries }
       : {}),
+    ...(opts.turnInactivityTimeoutMs !== undefined
+      ? { turnInactivityTimeoutMs: opts.turnInactivityTimeoutMs }
+      : {}),
+    ...(opts.backgroundTaskHeartbeatMaxMs !== undefined
+      ? { backgroundTaskHeartbeatMaxMs: opts.backgroundTaskHeartbeatMaxMs }
+      : {}),
     idleTimeoutMs: opts.idleTimeoutMs,
   };
 }
@@ -337,6 +353,12 @@ export function buildClaudeAcpLaunchConfig(
     ...(opts.setupRpcTimeoutMs !== undefined ? { setupRpcTimeoutMs: opts.setupRpcTimeoutMs } : {}),
     ...(opts.setupRpcColdStartRetries !== undefined
       ? { setupRpcColdStartRetries: opts.setupRpcColdStartRetries }
+      : {}),
+    ...(opts.turnInactivityTimeoutMs !== undefined
+      ? { turnInactivityTimeoutMs: opts.turnInactivityTimeoutMs }
+      : {}),
+    ...(opts.backgroundTaskHeartbeatMaxMs !== undefined
+      ? { backgroundTaskHeartbeatMaxMs: opts.backgroundTaskHeartbeatMaxMs }
       : {}),
     idleTimeoutMs: opts.idleTimeoutMs,
   };
@@ -371,6 +393,12 @@ export function buildGeminiAcpLaunchConfig(
     ...(opts.setupRpcTimeoutMs !== undefined ? { setupRpcTimeoutMs: opts.setupRpcTimeoutMs } : {}),
     ...(opts.setupRpcColdStartRetries !== undefined
       ? { setupRpcColdStartRetries: opts.setupRpcColdStartRetries }
+      : {}),
+    ...(opts.turnInactivityTimeoutMs !== undefined
+      ? { turnInactivityTimeoutMs: opts.turnInactivityTimeoutMs }
+      : {}),
+    ...(opts.backgroundTaskHeartbeatMaxMs !== undefined
+      ? { backgroundTaskHeartbeatMaxMs: opts.backgroundTaskHeartbeatMaxMs }
       : {}),
     idleTimeoutMs: opts.idleTimeoutMs,
   };
@@ -410,6 +438,12 @@ export function buildOpenCodeAcpLaunchConfig(
     ...(opts.setupRpcTimeoutMs !== undefined ? { setupRpcTimeoutMs: opts.setupRpcTimeoutMs } : {}),
     ...(opts.setupRpcColdStartRetries !== undefined
       ? { setupRpcColdStartRetries: opts.setupRpcColdStartRetries }
+      : {}),
+    ...(opts.turnInactivityTimeoutMs !== undefined
+      ? { turnInactivityTimeoutMs: opts.turnInactivityTimeoutMs }
+      : {}),
+    ...(opts.backgroundTaskHeartbeatMaxMs !== undefined
+      ? { backgroundTaskHeartbeatMaxMs: opts.backgroundTaskHeartbeatMaxMs }
       : {}),
     idleTimeoutMs: opts.idleTimeoutMs,
   };
@@ -466,6 +500,12 @@ export function buildPiAcpLaunchConfig(
     ...(opts.setupRpcTimeoutMs !== undefined ? { setupRpcTimeoutMs: opts.setupRpcTimeoutMs } : {}),
     ...(opts.setupRpcColdStartRetries !== undefined
       ? { setupRpcColdStartRetries: opts.setupRpcColdStartRetries }
+      : {}),
+    ...(opts.turnInactivityTimeoutMs !== undefined
+      ? { turnInactivityTimeoutMs: opts.turnInactivityTimeoutMs }
+      : {}),
+    ...(opts.backgroundTaskHeartbeatMaxMs !== undefined
+      ? { backgroundTaskHeartbeatMaxMs: opts.backgroundTaskHeartbeatMaxMs }
       : {}),
     idleTimeoutMs: opts.idleTimeoutMs,
   };
@@ -640,6 +680,15 @@ function normalizeCustomProvider(
     ...(cfg.setupRpcTimeoutMs !== undefined ? { setupRpcTimeoutMs: cfg.setupRpcTimeoutMs } : {}),
     ...(cfg.setupRpcColdStartRetries !== undefined
       ? { setupRpcColdStartRetries: cfg.setupRpcColdStartRetries }
+      : {}),
+    ...(cfg.turnInactivityTimeoutMs !== undefined
+      ? { turnInactivityTimeoutMs: cfg.turnInactivityTimeoutMs }
+      : {}),
+    ...(cfg.backgroundTaskHeartbeatMaxMs !== undefined
+      ? { backgroundTaskHeartbeatMaxMs: cfg.backgroundTaskHeartbeatMaxMs }
+      : {}),
+    ...((cfg as AcpServerLaunchConfig).backgroundTaskHeartbeatProbeMs !== undefined
+      ? { backgroundTaskHeartbeatProbeMs: (cfg as AcpServerLaunchConfig).backgroundTaskHeartbeatProbeMs }
       : {}),
     idleTimeoutMs: cfg.idleTimeoutMs,
   };

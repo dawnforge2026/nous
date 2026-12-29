@@ -495,6 +495,31 @@ describe("@nous/cli", () => {
     expect(providers[0]?.acpPermissionPolicy).toBe("bypass");
     expect(providers[0]?.cliBypassArgs).toContain("--dangerously-skip-permissions");
 
+    // 2b. profile.node.providers turnInactivityTimeoutMs & backgroundTaskHeartbeatMaxMs propagate via resolveNodeProviders
+    const tunedTimeoutProfile = {
+      ...work.profile,
+      node: {
+        ...work.profile.node,
+        providers: [
+          {
+            id: "agy-acp",
+            command: "/opt/bin/agy",
+            args: ["acp"],
+            allowlistEnvKeys: [],
+            extraEnv: {},
+            turnInactivityTimeoutMs: 600_000,
+            backgroundTaskHeartbeatMaxMs: 2_400_000,
+          },
+        ],
+      },
+    };
+    const tunedProviders = resolveNodeProviders(tunedTimeoutProfile, {
+      lookupExecutable: () => null,
+    });
+    expect(tunedProviders[0]?.id).toBe("agy-acp");
+    expect(tunedProviders[0]?.turnInactivityTimeoutMs).toBe(600_000);
+    expect(tunedProviders[0]?.backgroundTaskHeartbeatMaxMs).toBe(2_400_000);
+
     // 3. P1-1/P1-3/P2-1/P2-3: verify new subcommands and flags are registered in CLI + skills manual
     const cli = buildCli();
     const botsSub = cli.commands.find((c) => c.name() === "bots")?.commands.map((c) => c.name()) ?? [];
