@@ -5,6 +5,7 @@ import {
   ObservatoryRangeSchema,
   PlatformSchema,
 } from "./common.js";
+import { RecipeInputFieldSchema } from "./recipes.js";
 
 export const BrowserTabOwnerSchema = z.enum(["bot", "human", "unmanaged"]);
 export type BrowserTabOwner = z.infer<typeof BrowserTabOwnerSchema>;
@@ -30,8 +31,70 @@ export const BrowserLeaseRequestSchema = z.object({
   initialUrl: z.string().url().optional(),
   allowedDomains: z.array(z.string()).default([]),
   ephemeral: z.boolean().optional(),
+  includeInitialSnapshot: z.boolean().optional(),
 });
 export type BrowserLeaseRequest = z.infer<typeof BrowserLeaseRequestSchema>;
+
+export const BrowserExtractFieldSchema = z.enum([
+  "text",
+  "href",
+  "value",
+  "ariaLabel",
+  "title",
+  "role",
+]);
+export type BrowserExtractField = z.infer<typeof BrowserExtractFieldSchema>;
+
+export const BrowserExtractSpecSchema = z.object({
+  selector: z
+    .string()
+    .trim()
+    .min(1)
+    .max(512)
+    .refine((value) => !value.startsWith("-"), {
+      message: 'selector must not start with "-"',
+    }),
+  fields: z.array(BrowserExtractFieldSchema).min(1).max(6).default(["text"]),
+  limit: z.number().int().min(1).max(100).default(30),
+  maxFieldChars: z.number().int().min(16).max(2000).default(300),
+});
+export type BrowserExtractSpec = z.infer<typeof BrowserExtractSpecSchema>;
+
+export const BrowserFinalObserveSchema = z.enum([
+  "delta_snapshot",
+  "snapshot",
+  "url",
+  "none",
+]);
+export type BrowserFinalObserve = z.infer<typeof BrowserFinalObserveSchema>;
+
+export const BrowserPopupDescriptorSchema = z.object({
+  targetId: z.string().min(1).optional(),
+  label: z.string().min(1).optional(),
+  url: z.string(),
+});
+export type BrowserPopupDescriptor = z.infer<typeof BrowserPopupDescriptorSchema>;
+
+export const BrowserStateSummarySchema = z.object({
+  currentUrl: z.string().optional(),
+  tabCount: z.number().int().nonnegative().optional(),
+  newPopups: z.array(BrowserPopupDescriptorSchema).optional(),
+  dialogOpen: z.boolean().optional(),
+  refsInvalidated: z.boolean().optional(),
+  paused: z.boolean().optional(),
+  opsExecuted: z.number().int().nonnegative().optional(),
+  hotChannelOps: z.number().int().nonnegative().optional(),
+  cliFallbackOps: z.number().int().nonnegative().optional(),
+  durationMs: z.number().int().nonnegative().optional(),
+});
+export type BrowserStateSummary = z.infer<typeof BrowserStateSummarySchema>;
+
+export const BrowserAcquireResultSchema = z.object({
+  lease: BrowserTabLeaseSchema,
+  initialSnapshot: z.string().optional(),
+  stateSummary: BrowserStateSummarySchema.optional(),
+});
+export type BrowserAcquireResult = z.infer<typeof BrowserAcquireResultSchema>;
 
 export const BrowserActionNameSchema = z.enum([
   "open",
@@ -57,32 +120,48 @@ export const BrowserActionNameSchema = z.enum([
   "wait",
   "frame",
   "dialog",
+  "script",
+  "extract",
 ]);
 export type BrowserActionName = z.infer<typeof BrowserActionNameSchema>;
 
-export const BrowserActionParamsSchema = z.object({
-  leaseId: z.string().min(1),
-  action: BrowserActionNameSchema,
-  target: z.string().optional(),
-  value: z.string().optional(),
-  observe: z.boolean().default(true),
-  delta: z.boolean().default(false),
-  selector: z.string().optional(),
-  direction: z.enum(["up", "down", "left", "right"]).optional(),
-  amount: z.number().int().min(1).max(20_000).optional(),
-  by: z.enum(["value", "label"]).optional(),
-  files: z.array(z.string().min(1)).min(1).max(10).optional(),
-  waitMode: z.enum(["selector", "text", "url", "load"]).optional(),
-  waitState: z.enum(["visible", "hidden", "attached", "detached"]).optional(),
-  loadState: z.enum(["domcontentloaded", "load", "networkidle"]).optional(),
-  timeoutMs: z.number().int().min(1).max(30_000).optional(),
-  dialogAction: z.enum(["status", "accept", "dismiss"]).optional(),
-  filter: z.string().optional(),
-  limit: z.number().int().min(1).max(50).optional(),
-  clear: z.boolean().optional(),
-  fullPage: z.boolean().optional(),
-  annotate: z.boolean().optional(),
-});
+export const BrowserActionParamsSchema = z
+  .object({
+    leaseId: z.string().min(1),
+    action: BrowserActionNameSchema,
+    target: z.string().optional(),
+    value: z.string().optional(),
+    observe: z.boolean().default(true),
+    delta: z.boolean().default(false),
+    selector: z.string().optional(),
+    direction: z.enum(["up", "down", "left", "right"]).optional(),
+    amount: z.number().int().min(1).max(20_000).optional(),
+    by: z.enum(["value", "label"]).optional(),
+    files: z.array(z.string().min(1)).min(1).max(10).optional(),
+    waitMode: z.enum(["selector", "text", "url", "load"]).optional(),
+    waitState: z.enum(["visible", "hidden", "attached", "detached"]).optional(),
+    loadState: z.enum(["domcontentloaded", "load", "networkidle"]).optional(),
+    timeoutMs: z.number().int().min(1).max(60_000).optional(),
+    dialogAction: z.enum(["status", "accept", "dismiss"]).optional(),
+    filter: z.string().optional(),
+    limit: z.number().int().min(1).max(50).optional(),
+    clear: z.boolean().optional(),
+    fullPage: z.boolean().optional(),
+    annotate: z.boolean().optional(),
+    script: z.string().min(1).max(16_384).optional(),
+    maxOps: z.number().int().min(1).max(80).optional(),
+    finalObserve: BrowserFinalObserveSchema.optional(),
+    extract: BrowserExtractSpecSchema.optional(),
+  })
+  .superRefine((val, ctx) => {
+    if (val.timeoutMs !== undefined && val.action !== "script" && val.timeoutMs > 30_000) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["timeoutMs"],
+        message: "timeoutMs must be <= 30000 for non-script actions",
+      });
+    }
+  });
 export type BrowserActionParams = z.infer<typeof BrowserActionParamsSchema>;
 
 export const BrowserSsoStatusSchema = z.enum(["healthy", "expired", "error"]);
@@ -170,6 +249,10 @@ export const BrowserTakeoverRecordSchema = z.object({
   createdAt: z.number().int().positive(),
   updatedAt: z.number().int().positive(),
   expiresAt: z.number().int().positive().nullable().optional(),
+  parentSessionId: z.string().min(1).nullable().optional(),
+  rootSessionId: z.string().min(1).nullable().optional(),
+  workstreamId: z.string().min(1).nullable().optional(),
+  delegatedFromBotName: z.string().min(1).nullable().optional(),
 });
 export type BrowserTakeoverRecord = z.infer<typeof BrowserTakeoverRecordSchema>;
 
@@ -484,6 +567,369 @@ export const BrowserNavigateParamsSchema = z
     path: ["url"],
   });
 export type BrowserNavigateParams = z.infer<typeof BrowserNavigateParamsSchema>;
+
+// ---------- Browser Automation PR-3: Compiled 0-LLM Deterministic Browser Flows ----------
+
+export const BROWSER_FLOW_SLUG_REGEX = /^[a-z0-9][a-z0-9-]{0,62}$/;
+export const BROWSER_FLOW_SAVE_AS_REGEX = /^[a-zA-Z_][a-zA-Z0-9_-]{0,63}$/;
+export const BROWSER_FLOW_EPHEMERAL_REF_REGEX = /^@e\d+$/i;
+
+export const BrowserFlowLocatorSchema = z
+  .string()
+  .trim()
+  .min(1, "Locator must be a non-empty string")
+  .max(512, "Locator must be at most 512 characters")
+  .refine((value) => !value.startsWith("-"), {
+    message: 'Locator must not start with "-"',
+  })
+  .refine((value) => {
+    const stripped = value.replace(/^css=/i, "").trim();
+    return !BROWSER_FLOW_EPHEMERAL_REF_REGEX.test(value) && !BROWSER_FLOW_EPHEMERAL_REF_REGEX.test(stripped);
+  }, {
+    message:
+      "Ephemeral @eN snapshot refs cannot be persisted in a BrowserFlow; use stable locators (CSS, css=..., role=..., or text=...)",
+  });
+export type BrowserFlowLocator = z.infer<typeof BrowserFlowLocatorSchema>;
+
+export const BrowserFlowStepOpSchema = z.enum([
+  "open",
+  "click",
+  "dblclick",
+  "hover",
+  "fill",
+  "insert_text",
+  "press",
+  "select",
+  "scroll",
+  "wait",
+  "extract",
+  "text",
+  "url",
+  "dialog",
+  "dismiss_if_present",
+  "sleep",
+]);
+export type BrowserFlowStepOp = z.infer<typeof BrowserFlowStepOpSchema>;
+
+export const BrowserFlowStepSchema = z
+  .object({
+    id: z.string().trim().min(1).max(64).optional(),
+    op: BrowserFlowStepOpSchema,
+    url: z.string().trim().min(1).max(4096).optional(),
+    locators: z.array(BrowserFlowLocatorSchema).min(1).max(8).optional(),
+    value: z.string().max(8192).optional(),
+    by: z.enum(["value", "label"]).optional(),
+    direction: z.enum(["up", "down", "left", "right"]).optional(),
+    amount: z.number().int().min(1).max(20_000).optional(),
+    waitMode: z.enum(["selector", "text", "url", "load"]).optional(),
+    waitState: z.enum(["visible", "hidden", "attached", "detached"]).optional(),
+    loadState: z.enum(["domcontentloaded", "load", "networkidle"]).optional(),
+    extract: BrowserExtractSpecSchema.optional(),
+    dialogAction: z.enum(["status", "accept", "dismiss"]).optional(),
+    optional: z.boolean().optional(),
+    timeoutMs: z.number().int().min(1).max(30_000).optional(),
+    saveAs: z
+      .string()
+      .regex(
+        BROWSER_FLOW_SAVE_AS_REGEX,
+        "saveAs must start with a letter or underscore and contain only letters, digits, _, or - (max 64 chars)",
+      )
+      .optional(),
+  })
+  .superRefine((step, ctx) => {
+    const hasLocators = Boolean(step.locators && step.locators.length > 0);
+
+    if (step.extract && BROWSER_FLOW_EPHEMERAL_REF_REGEX.test(step.extract.selector.trim())) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["extract", "selector"],
+        message: "Ephemeral @eN snapshot refs cannot be persisted in extract.selector",
+      });
+    }
+
+    switch (step.op) {
+      case "open":
+        if (!step.url) {
+          ctx.addIssue({
+            code: "custom",
+            path: ["url"],
+            message: 'Flow step op "open" requires `url`',
+          });
+        }
+        break;
+      case "click":
+      case "dblclick":
+      case "hover":
+      case "dismiss_if_present":
+      case "text":
+        if (!hasLocators) {
+          ctx.addIssue({
+            code: "custom",
+            path: ["locators"],
+            message: `Flow step op "${step.op}" requires at least one stable locator in \`locators\``,
+          });
+        }
+        break;
+      case "fill":
+      case "select":
+        if (!hasLocators) {
+          ctx.addIssue({
+            code: "custom",
+            path: ["locators"],
+            message: `Flow step op "${step.op}" requires at least one stable locator in \`locators\``,
+          });
+        }
+        if (step.value === undefined) {
+          ctx.addIssue({
+            code: "custom",
+            path: ["value"],
+            message: `Flow step op "${step.op}" requires \`value\``,
+          });
+        }
+        break;
+      case "insert_text":
+        if (step.value === undefined) {
+          ctx.addIssue({
+            code: "custom",
+            path: ["value"],
+            message: 'Flow step op "insert_text" requires `value`',
+          });
+        }
+        break;
+      case "press":
+        if (!step.value || step.value.trim().length === 0) {
+          ctx.addIssue({
+            code: "custom",
+            path: ["value"],
+            message: 'Flow step op "press" requires non-empty `value` key name',
+          });
+        }
+        break;
+      case "extract":
+        if (!step.extract) {
+          ctx.addIssue({
+            code: "custom",
+            path: ["extract"],
+            message: 'Flow step op "extract" requires `extract` spec',
+          });
+        }
+        break;
+      case "scroll":
+        if (!step.direction && !hasLocators) {
+          ctx.addIssue({
+            code: "custom",
+            path: ["direction"],
+            message: 'Flow step op "scroll" requires `direction` or `locators`',
+          });
+        }
+        break;
+      case "wait": {
+        const mode =
+          step.waitMode ??
+          (step.loadState ? "load" : hasLocators ? "selector" : step.url ? "url" : step.value ? "text" : undefined);
+        if (!mode) {
+          ctx.addIssue({
+            code: "custom",
+            path: ["waitMode"],
+            message: 'Flow step op "wait" requires `waitMode` (selector|text|url|load)',
+          });
+        } else if (mode === "selector" && !hasLocators) {
+          ctx.addIssue({
+            code: "custom",
+            path: ["locators"],
+            message: 'Flow step op "wait" with waitMode="selector" requires `locators`',
+          });
+        } else if (mode === "text" && (!step.value || step.value.trim().length === 0)) {
+          ctx.addIssue({
+            code: "custom",
+            path: ["value"],
+            message: 'Flow step op "wait" with waitMode="text" requires `value`',
+          });
+        } else if (
+          mode === "url" &&
+          (!step.value || step.value.trim().length === 0) &&
+          (!step.url || step.url.trim().length === 0)
+        ) {
+          ctx.addIssue({
+            code: "custom",
+            path: ["value"],
+            message: 'Flow step op "wait" with waitMode="url" requires `value` or `url` pattern',
+          });
+        }
+        break;
+      }
+      default:
+        break;
+    }
+  });
+export type BrowserFlowStep = z.infer<typeof BrowserFlowStepSchema>;
+
+export const BrowserFlowAssertionSchema = z.discriminatedUnion("type", [
+  z.object({
+    type: z.literal("url_contains"),
+    value: z.string().min(1).max(2048),
+  }),
+  z.object({
+    type: z.literal("selector_visible"),
+    locators: z.array(BrowserFlowLocatorSchema).min(1).max(8),
+    timeoutMs: z.number().int().min(1).max(30_000).optional(),
+  }),
+  z.object({
+    type: z.literal("selector_hidden"),
+    locators: z.array(BrowserFlowLocatorSchema).min(1).max(8),
+    timeoutMs: z.number().int().min(1).max(30_000).optional(),
+  }),
+  z.object({
+    type: z.literal("text_contains"),
+    value: z.string().min(1).max(2048),
+    locators: z.array(BrowserFlowLocatorSchema).min(1).max(8).optional(),
+  }),
+  z.object({
+    type: z.literal("extracted_min_rows"),
+    key: z.string().regex(BROWSER_FLOW_SAVE_AS_REGEX),
+    min: z.number().int().min(0).max(10_000),
+  }),
+]);
+export type BrowserFlowAssertion = z.infer<typeof BrowserFlowAssertionSchema>;
+
+export const BrowserFlowSchema = z
+  .object({
+    slug: z
+      .string()
+      .min(1)
+      .max(63)
+      .regex(
+        BROWSER_FLOW_SLUG_REGEX,
+        "Browser flow slug must be lowercase alphanumeric with hyphens (1-63 chars, starting with [a-z0-9])",
+      ),
+    name: z.string().trim().min(1).max(160),
+    description: z.string().max(1_000).default(""),
+    version: z.number().int().min(1).default(1),
+    allowedDomains: z.array(z.string().trim().min(1).max(255)).max(64).default([]),
+    inputs: z.array(RecipeInputFieldSchema).max(32).default([]),
+    steps: z.array(BrowserFlowStepSchema).min(1).max(60),
+    assertions: z.array(BrowserFlowAssertionSchema).max(16).default([]),
+    tags: z.array(z.string().trim().min(1).max(64)).max(16).default([]),
+    selfHealCount: z.number().int().min(0).default(0),
+    lastVerifiedAt: z.number().int().positive().optional(),
+  })
+  .superRefine((flow, ctx) => {
+    const seenInputKeys = new Set<string>();
+    for (let i = 0; i < flow.inputs.length; i += 1) {
+      const key = flow.inputs[i]!.key;
+      if (seenInputKeys.has(key)) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["inputs", i, "key"],
+          message: `Duplicate browser flow input key "${key}"`,
+        });
+      }
+      seenInputKeys.add(key);
+    }
+
+    const seenStepIds = new Set<string>();
+    for (let i = 0; i < flow.steps.length; i += 1) {
+      const stepId = flow.steps[i]!.id;
+      if (!stepId) continue;
+      if (seenStepIds.has(stepId)) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["steps", i, "id"],
+          message: `Duplicate browser flow step id "${stepId}"`,
+        });
+      }
+      seenStepIds.add(stepId);
+    }
+  });
+export type BrowserFlow = z.infer<typeof BrowserFlowSchema>;
+export type BrowserFlowInput = z.input<typeof BrowserFlowSchema>;
+
+export const BrowserFlowRecordSchema = BrowserFlowSchema.and(
+  z.object({
+    path: z.string().optional(),
+  }),
+);
+export type BrowserFlowRecord = BrowserFlow & {
+  path?: string;
+};
+
+export const BrowserFlowInputValueSchema = z.union([z.string(), z.number(), z.boolean()]);
+export type BrowserFlowInputValue = z.infer<typeof BrowserFlowInputValueSchema>;
+
+export const BrowserFlowRunParamsSchema = z.object({
+  leaseId: z.string().min(1),
+  flow: BrowserFlowSchema,
+  inputs: z.record(z.string(), BrowserFlowInputValueSchema).optional(),
+  startStepIndex: z.number().int().min(0).max(59).default(0),
+  timeoutMs: z.number().int().min(1).max(120_000).default(45_000),
+  finalObserve: BrowserFinalObserveSchema.default("none"),
+});
+export type BrowserFlowRunParams = z.infer<typeof BrowserFlowRunParamsSchema>;
+export type BrowserFlowRunParamsInput = z.input<typeof BrowserFlowRunParamsSchema>;
+
+export const BrowserFlowRunStatusSchema = z.enum(["completed", "needs_heal", "paused"]);
+export type BrowserFlowRunStatus = z.infer<typeof BrowserFlowRunStatusSchema>;
+
+export const BrowserFlowRunResultSchema = z.object({
+  status: BrowserFlowRunStatusSchema,
+  slug: z.string().min(1),
+  version: z.number().int().min(1),
+  stepsExecuted: z.number().int().nonnegative(),
+  outputs: z.record(z.string(), z.unknown()),
+  assertionsPassed: z.number().int().nonnegative().optional(),
+  failedStepIndex: z.number().int().nonnegative().optional(),
+  failedStep: BrowserFlowStepSchema.optional(),
+  triedLocators: z.array(z.string()).optional(),
+  error: z.string().optional(),
+  snapshot: z.string().optional(),
+  finalOutput: z.string().optional(),
+  takeoverId: z.string().min(1).optional(),
+  stateSummary: BrowserStateSummarySchema,
+});
+export type BrowserFlowRunResult = z.infer<typeof BrowserFlowRunResultSchema>;
+
+export const BrowserFlowCompileParamsSchema = z.object({
+  leaseId: z.string().min(1),
+  slug: z
+    .string()
+    .min(1)
+    .max(63)
+    .regex(
+      BROWSER_FLOW_SLUG_REGEX,
+      "Browser flow slug must be lowercase alphanumeric with hyphens (1-63 chars, starting with [a-z0-9])",
+    ),
+  name: z.string().trim().min(1).max(160),
+  description: z.string().max(1_000).optional(),
+  allowedDomains: z.array(z.string().trim().min(1).max(255)).max(64).optional(),
+  inputs: z.array(RecipeInputFieldSchema).max(32).optional(),
+  assertions: z.array(BrowserFlowAssertionSchema).max(16).optional(),
+  tags: z.array(z.string().trim().min(1).max(64)).max(16).optional(),
+  draftSteps: z.array(BrowserFlowStepSchema).min(1).max(60).optional(),
+  maxSteps: z.number().int().min(1).max(60).optional(),
+});
+export type BrowserFlowCompileParams = z.infer<typeof BrowserFlowCompileParamsSchema>;
+
+export const BrowserFlowHealParamsSchema = z.object({
+  slug: z
+    .string()
+    .min(1)
+    .max(63)
+    .regex(
+      BROWSER_FLOW_SLUG_REGEX,
+      "Browser flow slug must be lowercase alphanumeric with hyphens (1-63 chars, starting with [a-z0-9])",
+    ),
+  stepIndex: z.number().int().min(0).max(59),
+  newLocators: z.array(BrowserFlowLocatorSchema).min(1).max(8),
+  replayRemaining: z.boolean().default(false),
+  leaseId: z.string().min(1).optional(),
+  nodeId: z.string().min(1).optional(),
+  profileId: z.string().min(1).optional(),
+  inputs: z.record(z.string(), BrowserFlowInputValueSchema).optional(),
+  timeoutMs: z.number().int().min(1).max(120_000).optional(),
+  finalObserve: BrowserFinalObserveSchema.optional(),
+  commitMessage: z.string().max(240).optional(),
+});
+export type BrowserFlowHealParams = z.infer<typeof BrowserFlowHealParamsSchema>;
 
 export const NodeDoctorParamsSchema = z.object({}).default({});
 export type NodeDoctorParams = z.infer<typeof NodeDoctorParamsSchema>;

@@ -255,6 +255,10 @@ export class BrowserService implements BrowserServiceFacade {
   public enrichBrowserTakeover(rec: BrowserTakeoverRecord): EnrichedBrowserTakeover {
     const bot = rec.botId ? this.ctx.orchestrator.getBot(rec.botId) : null;
     const sess = this.ctx.orchestrator.getSession(rec.sessionId);
+    const parentSess = sess?.parentSessionId
+      ? this.ctx.orchestrator.getSession(sess.parentSessionId)
+      : null;
+    const parentBot = parentSess?.botId ? this.ctx.orchestrator.getBot(parentSess.botId) : null;
     const node = this.ctx.orchestrator.getNode(rec.nodeId);
     const screenshotUrl = this.signTakeoverScreenshotUrl(rec.screenshotArtifactId);
     return {
@@ -263,6 +267,10 @@ export class BrowserService implements BrowserServiceFacade {
       ...(sess?.title ? { sessionTitle: sess.title } : {}),
       ...(node?.name ? { nodeName: node.name } : {}),
       ...(screenshotUrl ? { screenshotUrl } : {}),
+      ...(sess ? { parentSessionId: sess.parentSessionId } : {}),
+      ...(sess?.rootSessionId ? { rootSessionId: sess.rootSessionId } : {}),
+      ...(sess ? { workstreamId: sess.workstreamId } : {}),
+      ...(parentBot?.name ? { delegatedFromBotName: parentBot.name } : {}),
     };
   }
 
@@ -366,10 +374,64 @@ export class BrowserService implements BrowserServiceFacade {
 
   public pushBrowserTakeoverCardToBoundChannels(takeover: BrowserTakeoverRecord): void {
     const sess = this.ctx.orchestrator.getSession(takeover.sessionId);
-    const generation = sess?.generation ?? takeover.requestedGeneration;
     const botName = takeover.botId ? this.ctx.orchestrator.getBot(takeover.botId)?.name : undefined;
     const takeoverUrl = buildTakeoverDeepLinkUrl(this.ctx.getBaseUrl(), takeover);
-    const bindings = this.ctx.orchestrator.listChannelBindingsBySession(takeover.sessionId);
+
+    let targetSessionId = takeover.sessionId;
+    let generation = sess?.generation ?? takeover.requestedGeneration;
+    let bindings = this.ctx.orchestrator.listChannelBindingsBySession(takeover.sessionId);
+    let isSubagentPassthrough = false;
+
+    // Subagent takeover passthrough: when a delegated browser subagent has no direct IM channel
+    // bindings, walk up `parentSessionId` (with cycle guard + max depth 8, falling back to
+    // `rootSessionId`) to deliver the takeover card to the nearest bound ancestor channel.
+    if (bindings.length === 0 && sess) {
+      const MAX_ANCESTOR_DEPTH = 8;
+      const visited = new Set<string>([takeover.sessionId]);
+      let cursorParentId = sess.parentSessionId;
+      let depth = 0;
+
+      while (cursorParentId && depth < MAX_ANCESTOR_DEPTH) {
+        if (visited.has(cursorParentId)) break;
+        visited.add(cursorParentId);
+        depth += 1;
+        const ancestor = this.ctx.orchestrator.getSession(cursorParentId);
+        if (!ancestor) break;
+        const ancestorBindings = this.ctx.orchestrator.listChannelBindingsBySession(ancestor.id);
+        if (ancestorBindings.length > 0) {
+          bindings = ancestorBindings;
+          targetSessionId = ancestor.id;
+          generation = ancestor.generation;
+          isSubagentPassthrough = true;
+          break;
+        }
+        cursorParentId = ancestor.parentSessionId;
+      }
+
+      if (bindings.length === 0 && sess.rootSessionId && !visited.has(sess.rootSessionId)) {
+        visited.add(sess.rootSessionId);
+        const rootSess = this.ctx.orchestrator.getSession(sess.rootSessionId);
+        if (rootSess) {
+          const rootBindings = this.ctx.orchestrator.listChannelBindingsBySession(rootSess.id);
+          if (rootBindings.length > 0) {
+            bindings = rootBindings;
+            targetSessionId = rootSess.id;
+            generation = rootSess.generation;
+            isSubagentPassthrough = true;
+          }
+        }
+      }
+    }
+
+    const cardBotName = isSubagentPassthrough
+      ? botName
+        ? `${botName} (subagent)`
+        : "Browser (subagent)"
+      : botName;
+    const safeReason = redactSecrets(takeover.reason);
+    const cardReason = isSubagentPassthrough
+      ? `[Subagent ${takeover.sessionId}] ${safeReason}`
+      : safeReason;
 
     for (const b of bindings) {
       if (!this.ctx.channels.getAdapter(b.channelId)) continue;
@@ -380,10 +442,10 @@ export class BrowserService implements BrowserServiceFacade {
         convKey,
         {
           id: takeover.id,
-          reason: takeover.reason,
+          reason: cardReason,
           nodeId: takeover.nodeId,
           profileId: takeover.profileId,
-          ...(botName ? { botName } : {}),
+          ...(cardBotName ? { botName: cardBotName } : {}),
           ...(takeover.hintUrl ? { hintUrl: takeover.hintUrl } : {}),
         },
         {
@@ -393,7 +455,7 @@ export class BrowserService implements BrowserServiceFacade {
           ...(channelMeta ? { channelMeta } : {}),
         },
       );
-      this.ctx.orchestrator.enqueueChannelOutbound(takeover.sessionId, b.channelId, generation, card);
+      this.ctx.orchestrator.enqueueChannelOutbound(targetSessionId, b.channelId, generation, card);
     }
   }
 
@@ -837,8 +899,35 @@ export class BrowserService implements BrowserServiceFacade {
     }
     const raw = result as Record<string, unknown>;
     const safeBase: Record<string, unknown> = { ...raw };
+    const redactDeep = (value: unknown, depth = 0): unknown => {
+      if (depth > 12) return value;
+      if (typeof value === "string") return redactSecrets(value);
+      if (Array.isArray(value)) return value.map((item) => redactDeep(item, depth + 1));
+      if (value && typeof value === "object") {
+        const out: Record<string, unknown> = {};
+        for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+          out[k] = redactDeep(v, depth + 1);
+        }
+        return out;
+      }
+      return value;
+    };
     if (typeof safeBase.output === "string") {
       safeBase.output = redactSecrets(safeBase.output);
+    }
+    if (Array.isArray(safeBase.logs)) {
+      safeBase.logs = safeBase.logs.map((entry) =>
+        typeof entry === "string" ? redactSecrets(entry) : redactSecrets(String(entry ?? "")),
+      );
+    }
+    if (Array.isArray(safeBase.extracted)) {
+      safeBase.extracted = redactDeep(safeBase.extracted);
+    }
+    if (safeBase.result !== undefined) {
+      safeBase.result = redactDeep(safeBase.result);
+    }
+    if (safeBase.stateSummary && typeof safeBase.stateSummary === "object") {
+      safeBase.stateSummary = redactDeep(safeBase.stateSummary);
     }
     const shotRaw = raw.screenshot;
     if (

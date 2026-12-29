@@ -1,13 +1,19 @@
 import { sanitizeTakeoverUrl } from "@nous/channel-sdk";
-import { redactSecrets } from "@nous/knowledge";
+import { assertNoSecrets, redactSecrets, redactUnknownPayload } from "@nous/knowledge";
 import {
   BrowserActionNameSchema,
   BrowserActionParamsSchema,
+  BrowserFlowCompileParamsSchema,
+  BrowserFlowHealParamsSchema,
+  BrowserFlowRunParamsSchema,
+  BrowserFlowSchema,
   BrowserLeaseRequestSchema,
   BrowserSsoProbeParamsSchema,
   BrowserTakeoverRequestInputSchema,
   type ArtifactRef,
   type BrowserActionParams,
+  type BrowserFlow,
+  type BrowserFlowRunResult,
 } from "@nous/protocol";
 import {
   BROWSER_TAKEOVER_PAUSED_INSTRUCTION,
@@ -24,13 +30,14 @@ import {
 } from "../utils/browser-lease-registry.js";
 
 /**
- * Registers the 6 `browser` MCP tools:
+ * Registers the 7 `browser` MCP tools:
  * - `nous_browser_open`
  * - `nous_browser_act`
  * - `nous_browser_inspect`
  * - `nous_browser_sso_probe`
  * - `nous_browser_close`
  * - `nous_browser_request_takeover`
+ * - `nous_browser_flow`
  */
 export function registerBrowserCuaMcpTools(ctx: HubContext): void {
   const resolveBrowserNodeId = (args: Record<string, unknown>, sessionId: string): string => {
@@ -107,6 +114,7 @@ export function registerBrowserCuaMcpTools(ctx: HubContext): void {
         initialUrl: rawUrl,
         allowedDomains,
         ...(ephemeral ? { ephemeral: true } : {}),
+        includeInitialSnapshot: true,
       });
       const targetNodeId = resolveBrowserNodeId(args, toolCtx.sessionId);
 
@@ -142,6 +150,8 @@ export function registerBrowserCuaMcpTools(ctx: HubContext): void {
       }
 
       let reused = false;
+      let mergedInitialSnapshot: string | undefined;
+      let stateSummary: Record<string, unknown> | undefined;
 
       if (activeLease) {
         try {
@@ -151,9 +161,14 @@ export function registerBrowserCuaMcpTools(ctx: HubContext): void {
             target: rawUrl,
             observe: false,
           });
-          await ctx.nodeBridge.callNodeRpc(targetNodeId, "browser.action", openParams, {
+          const openRaw = await ctx.nodeBridge.callNodeRpc<{
+            stateSummary?: Record<string, unknown>;
+          }>(targetNodeId, "browser.action", openParams, {
             timeoutMs: 45_000,
           });
+          if (openRaw?.stateSummary && typeof openRaw.stateSummary === "object") {
+            stateSummary = openRaw.stateSummary;
+          }
           ctx.browserLeases.touch(activeLease.leaseId, { url: rawUrl });
           reused = true;
         } catch (err) {
@@ -186,6 +201,18 @@ export function registerBrowserCuaMcpTools(ctx: HubContext): void {
             "BROWSER_ACQUIRE_INVALID_RESPONSE: Node returned browser.acquire response without leaseId",
           );
         }
+        if (acquiredRaw && typeof acquiredRaw === "object" && !Array.isArray(acquiredRaw)) {
+          const rec = acquiredRaw as {
+            initialSnapshot?: unknown;
+            stateSummary?: unknown;
+          };
+          if (typeof rec.initialSnapshot === "string") {
+            mergedInitialSnapshot = rec.initialSnapshot;
+          }
+          if (rec.stateSummary && typeof rec.stateSummary === "object" && !Array.isArray(rec.stateSummary)) {
+            stateSummary = rec.stateSummary as Record<string, unknown>;
+          }
+        }
         activeLease = ctx.browserLeases.register({
           leaseId: acquired.leaseId,
           nodeId: targetNodeId,
@@ -201,18 +228,26 @@ export function registerBrowserCuaMcpTools(ctx: HubContext): void {
         });
       }
 
-      const snapParams = BrowserActionParamsSchema.parse({
-        leaseId: activeLease.leaseId,
-        action: "snapshot",
-        delta: false,
-      });
-      const snapRaw = await ctx.nodeBridge.callNodeRpc<{ output?: string }>(
-        targetNodeId,
-        "browser.action",
-        snapParams,
-        { timeoutMs: 45_000 },
-      );
-      ctx.browserLeases.touch(activeLease.leaseId);
+      let snapshot: string;
+      if (mergedInitialSnapshot !== undefined) {
+        snapshot = redactSecrets(mergedInitialSnapshot);
+        ctx.browserLeases.touch(activeLease.leaseId);
+      } else {
+        const snapParams = BrowserActionParamsSchema.parse({
+          leaseId: activeLease.leaseId,
+          action: "snapshot",
+          delta: false,
+        });
+        const snapRaw = await ctx.nodeBridge.callNodeRpc<{
+          output?: string;
+          stateSummary?: Record<string, unknown>;
+        }>(targetNodeId, "browser.action", snapParams, { timeoutMs: 45_000 });
+        if (!stateSummary && snapRaw?.stateSummary && typeof snapRaw.stateSummary === "object") {
+          stateSummary = snapRaw.stateSummary;
+        }
+        ctx.browserLeases.touch(activeLease.leaseId);
+        snapshot = typeof snapRaw?.output === "string" ? redactSecrets(snapRaw.output) : "";
+      }
 
       return {
         leaseId: activeLease.leaseId,
@@ -220,7 +255,8 @@ export function registerBrowserCuaMcpTools(ctx: HubContext): void {
         profileId: activeLease.profileId,
         url: activeLease.url ?? rawUrl,
         reused,
-        snapshot: typeof snapRaw?.output === "string" ? redactSecrets(snapRaw.output) : "",
+        snapshot,
+        ...(stateSummary ? { stateSummary } : {}),
       };
     },
   );
@@ -230,7 +266,7 @@ export function registerBrowserCuaMcpTools(ctx: HubContext): void {
     {
       name: "nous_browser_act",
       description:
-        "Execute a structured browser action on a session-owned browser lease (defaults to the caller session's most recently used active lease). Local file upload (`action: 'upload'`) escalates to Owner L2 approval.",
+        "Execute a structured browser action on a session-owned browser lease (defaults to the caller session's most recently used active lease), including sandboxed multi-step Code-Mode `action: 'script'` and controlled read-only `action: 'extract'`. Local file upload (`action: 'upload'`) escalates to Owner L2 approval.",
       level: "L1",
       group: "browser",
       inputSchema: {
@@ -253,13 +289,55 @@ export function registerBrowserCuaMcpTools(ctx: HubContext): void {
           waitMode: { type: "string", enum: ["selector", "text", "url", "load"] },
           waitState: { type: "string", enum: ["visible", "hidden", "attached", "detached"] },
           loadState: { type: "string", enum: ["domcontentloaded", "load", "networkidle"] },
-          timeoutMs: { type: "integer", minimum: 1, maximum: 30_000 },
+          timeoutMs: {
+            type: "integer",
+            minimum: 1,
+            maximum: 60_000,
+            description: "Timeout in ms (max 30000 for wait; max 60000 for script)",
+          },
           dialogAction: { type: "string", enum: ["status", "accept", "dismiss"] },
           filter: { type: "string" },
           limit: { type: "integer", minimum: 1, maximum: 50 },
           clear: { type: "boolean" },
           fullPage: { type: "boolean" },
           annotate: { type: "boolean" },
+          script: {
+            type: "string",
+            minLength: 1,
+            maxLength: 16_384,
+            description:
+              "Sandboxed JS async script body for action='script' using capability-only `page` and `log`",
+          },
+          maxOps: {
+            type: "integer",
+            minimum: 1,
+            maximum: 80,
+            description: "Maximum page.* operations for action='script' (default 40, max 80)",
+          },
+          finalObserve: {
+            type: "string",
+            enum: ["delta_snapshot", "snapshot", "url", "none"],
+            description: "Observation appended after action='script' completes (default 'delta_snapshot')",
+          },
+          extract: {
+            type: "object",
+            description: "Read-only structured extraction spec for action='extract'",
+            properties: {
+              selector: { type: "string", minLength: 1, maxLength: 512 },
+              fields: {
+                type: "array",
+                items: {
+                  type: "string",
+                  enum: ["text", "href", "value", "ariaLabel", "title", "role"],
+                },
+                minItems: 1,
+                maxItems: 6,
+              },
+              limit: { type: "integer", minimum: 1, maximum: 100 },
+              maxFieldChars: { type: "integer", minimum: 16, maximum: 2000 },
+            },
+            required: ["selector"],
+          },
         },
         required: ["action"],
       },
@@ -316,6 +394,10 @@ export function registerBrowserCuaMcpTools(ctx: HubContext): void {
         "clear",
         "fullPage",
         "annotate",
+        "script",
+        "maxOps",
+        "finalObserve",
+        "extract",
       ];
       for (const field of optionalFields) {
         if (args[field] !== undefined) {
@@ -335,13 +417,33 @@ export function registerBrowserCuaMcpTools(ctx: HubContext): void {
           "INVALID_ARGUMENT: `nous_browser_act` with action 'upload' requires non-empty `files`",
         );
       }
+      if (params.action === "script" && (!params.script || params.script.trim().length === 0)) {
+        throw new Error(
+          "INVALID_ARGUMENT: `nous_browser_act` with action 'script' requires non-empty `script`",
+        );
+      }
+      if (params.action === "extract" && !params.extract?.selector) {
+        throw new Error(
+          "INVALID_ARGUMENT: `nous_browser_act` with action 'extract' requires `extract.selector`",
+        );
+      }
 
+      const rpcTimeoutMs =
+        params.action === "script"
+          ? Math.max(45_000, (params.timeoutMs ?? 25_000) + 15_000)
+          : 45_000;
       const rawRes = await ctx.nodeBridge.callNodeRpc<Record<string, unknown>>(
         lease.nodeId,
         "browser.action",
         params,
-        { timeoutMs: 45_000 },
+        { timeoutMs: rpcTimeoutMs },
       );
+      const summaryUrl =
+        rawRes?.stateSummary &&
+        typeof rawRes.stateSummary === "object" &&
+        typeof (rawRes.stateSummary as { currentUrl?: unknown }).currentUrl === "string"
+          ? ((rawRes.stateSummary as { currentUrl: string }).currentUrl)
+          : undefined;
       const navigatedUrl =
         params.action === "open"
           ? typeof params.target === "string"
@@ -349,7 +451,7 @@ export function registerBrowserCuaMcpTools(ctx: HubContext): void {
             : typeof params.value === "string"
               ? params.value
               : undefined
-          : undefined;
+          : summaryUrl;
       ctx.browserLeases.touch(
         lease.leaseId,
         navigatedUrl !== undefined ? { url: navigatedUrl } : undefined,
@@ -821,6 +923,506 @@ export function registerBrowserCuaMcpTools(ctx: HubContext): void {
           : {}),
         instruction: BROWSER_TAKEOVER_REQUEST_INSTRUCTION,
       };
+    },
+  );
+
+  // 7. L1: Unified 0-LLM Compiled Browser Flow lifecycle tool (list|get|save|compile|run|heal|delete)
+  ctx.tools.registerTool(
+    {
+      name: "nous_browser_flow",
+      description:
+        "Manage and run compiled 0-LLM deterministic BrowserFlows stored in the user's private Knowledge repo (`browser-flows/<slug>.json`). Supports list, get, save, compile (from a lease's recorded trajectory or draftSteps), run (0-LLM deterministic replay over the loopback CDP hot channel), heal (single-step locator patch + version bump + optional replayRemaining), and delete.",
+      level: "L1",
+      group: "browser",
+      inputSchema: {
+        type: "object",
+        properties: {
+          operation: {
+            type: "string",
+            enum: ["list", "get", "save", "compile", "run", "heal", "delete"],
+            description: "BrowserFlow operation to perform",
+          },
+          slug: {
+            type: "string",
+            description: "BrowserFlow slug (lowercase alphanumeric + hyphens)",
+          },
+          name: { type: "string", description: "Display name (for compile)" },
+          description: { type: "string", description: "Optional description (for compile)" },
+          flow: {
+            type: "object",
+            description: "Full BrowserFlow definition (for save)",
+          },
+          leaseId: {
+            type: "string",
+            description: "Optional session-owned browser lease ID (for compile, run, or heal)",
+          },
+          nodeId: {
+            type: "string",
+            description: "Optional target Node ID when acquiring a lease for run/heal",
+          },
+          profileId: {
+            type: "string",
+            description: "Optional browser profile ID to reuse or acquire a lease for run/heal",
+          },
+          ephemeral: {
+            type: "boolean",
+            description: "Use an isolated ephemeral browser session when acquiring a new lease",
+          },
+          allowedDomains: {
+            type: "array",
+            items: { type: "string" },
+            description: "Optional domain allowlist (for compile)",
+          },
+          inputs: {
+            description:
+              "Input parameter definitions array (for compile) or runtime input values map (for run/heal)",
+          },
+          assertions: {
+            type: "array",
+            description: "Optional assertions array (for compile)",
+          },
+          tags: {
+            type: "array",
+            items: { type: "string" },
+            description: "Optional tags (for compile)",
+          },
+          draftSteps: {
+            type: "array",
+            description: "Optional explicit draft steps (for compile)",
+          },
+          maxSteps: {
+            type: "integer",
+            minimum: 1,
+            maximum: 60,
+            description: "Maximum steps to include when compiling trajectory",
+          },
+          save: {
+            type: "boolean",
+            description: "When true on compile, immediately persist the compiled flow to KnowledgeRepo",
+          },
+          startStepIndex: {
+            type: "integer",
+            minimum: 0,
+            maximum: 59,
+            description: "Optional step index to start/resume replay from (default 0)",
+          },
+          timeoutMs: {
+            type: "integer",
+            minimum: 1,
+            maximum: 120_000,
+            description: "Total flow timeout in milliseconds (default 45000)",
+          },
+          finalObserve: {
+            type: "string",
+            enum: ["delta_snapshot", "snapshot", "url", "none"],
+            description: "Optional observation appended after flow completion (default 'none')",
+          },
+          stepIndex: {
+            type: "integer",
+            minimum: 0,
+            maximum: 59,
+            description: "0-based step index to patch (for heal)",
+          },
+          newLocators: {
+            type: "array",
+            items: { type: "string" },
+            minItems: 1,
+            maxItems: 8,
+            description: "Replacement stable locators (for heal; @eN refs forbidden)",
+          },
+          replayRemaining: {
+            type: "boolean",
+            description: "When true on heal, immediately resume flow replay from stepIndex",
+          },
+          commitMessage: {
+            type: "string",
+            description: "Optional Knowledge Git commit message (for save/heal)",
+          },
+        },
+        required: ["operation"],
+      },
+    },
+    async (args, toolCtx) => {
+      const operation = typeof args.operation === "string" ? args.operation.trim() : "";
+
+      const resolveOrAcquireFlowLease = async (
+        flow: BrowserFlow,
+        opts: {
+          leaseId?: string;
+          nodeId?: string;
+          profileId?: string;
+          ephemeral?: boolean;
+        },
+      ): Promise<
+        | { paused: true; response: Record<string, unknown> }
+        | { paused: false; lease: TrackedBrowserLease }
+      > => {
+        const explicitLeaseId = opts.leaseId?.trim() || undefined;
+        let lease: TrackedBrowserLease | undefined;
+
+        if (explicitLeaseId) {
+          lease = ctx.browserLeases.resolveForSession(toolCtx.sessionId, explicitLeaseId);
+        } else if (opts.profileId?.trim()) {
+          const profileId = opts.profileId.trim();
+          const targetNodeId = resolveBrowserNodeId(
+            opts.nodeId ? { nodeId: opts.nodeId } : {},
+            toolCtx.sessionId,
+          );
+          const allowedDomains = normalizeBrowserAllowedDomains(flow.allowedDomains);
+          const ephemeral = opts.ephemeral === true;
+
+          lease = ctx.browserLeases.findReusable({
+            sessionId: toolCtx.sessionId,
+            nodeId: targetNodeId,
+            profileId,
+            allowedDomains,
+            ephemeral,
+          });
+
+          if (!lease) {
+            if (
+              !ephemeral &&
+              ctx.services.browser.getActiveInteractiveProfileLock(targetNodeId, profileId)
+            ) {
+              throw new Error(
+                `PROFILE_IN_HUMAN_TAKEOVER: Browser profile "${profileId}" on node "${targetNodeId}" is currently locked for interactive human takeover. Retry after human takeover finishes.`,
+              );
+            }
+            if (ctx.browserLeases.countBySession(toolCtx.sessionId) >= MAX_LEASES_PER_SESSION) {
+              throw new Error(
+                `BROWSER_LEASE_LIMIT_EXCEEDED: Session "${toolCtx.sessionId}" already holds ${MAX_LEASES_PER_SESSION} active browser leases (max ${MAX_LEASES_PER_SESSION}).`,
+              );
+            }
+            const leaseReq = BrowserLeaseRequestSchema.parse({
+              profileId,
+              sessionId: toolCtx.sessionId,
+              allowedDomains,
+              ...(ephemeral ? { ephemeral: true } : {}),
+            });
+            const acquiredRaw = await ctx.nodeBridge.callNodeRpc<unknown>(
+              targetNodeId,
+              "browser.acquire",
+              leaseReq,
+              { timeoutMs: 45_000 },
+            );
+            const acquired = unwrapAcquiredBrowserLease(acquiredRaw);
+            if (!acquired) {
+              throw new Error(
+                "BROWSER_ACQUIRE_INVALID_RESPONSE: Node returned browser.acquire response without leaseId",
+              );
+            }
+            lease = ctx.browserLeases.register({
+              leaseId: acquired.leaseId,
+              nodeId: targetNodeId,
+              profileId: acquired.profileId ?? profileId,
+              sessionId: toolCtx.sessionId,
+              allowedDomains,
+              ephemeral,
+              lastUsedAt: Date.now(),
+              source: "mcp",
+              tabIndex: acquired.tabIndex,
+              targetId: acquired.targetId,
+              url: acquired.url,
+            });
+          }
+        } else {
+          lease = ctx.browserLeases.resolveForSession(toolCtx.sessionId);
+        }
+
+        const pausedEntry = ctx.pausedLeases.get(lease.leaseId);
+        if (pausedEntry) {
+          return {
+            paused: true,
+            response: {
+              status: "paused",
+              paused: true,
+              slug: flow.slug,
+              version: flow.version,
+              stepsExecuted: 0,
+              outputs: {},
+              takeoverId: pausedEntry.takeoverId,
+              leaseId: lease.leaseId,
+              nodeId: lease.nodeId,
+              profileId: lease.profileId,
+              mode: "async_handoff",
+              instruction: BROWSER_TAKEOVER_PAUSED_INSTRUCTION,
+            },
+          };
+        }
+        if (
+          !lease.ephemeral &&
+          ctx.services.browser.getActiveInteractiveProfileLock(lease.nodeId, lease.profileId)
+        ) {
+          throw new Error(
+            `PROFILE_IN_HUMAN_TAKEOVER: Browser profile "${lease.profileId}" on node "${lease.nodeId}" is currently locked for interactive human takeover. Retry after human takeover finishes.`,
+          );
+        }
+        return { paused: false, lease };
+      };
+
+      const executeFlowOnLease = async (
+        lease: TrackedBrowserLease,
+        flow: BrowserFlow,
+        runOpts: {
+          inputs?: Record<string, string | number | boolean>;
+          startStepIndex?: number;
+          timeoutMs?: number;
+          finalObserve?: "delta_snapshot" | "snapshot" | "url" | "none";
+        },
+      ) => {
+        const rpcParams = BrowserFlowRunParamsSchema.parse({
+          leaseId: lease.leaseId,
+          flow,
+          ...(runOpts.inputs !== undefined ? { inputs: runOpts.inputs } : {}),
+          ...(runOpts.startStepIndex !== undefined ? { startStepIndex: runOpts.startStepIndex } : {}),
+          ...(runOpts.timeoutMs !== undefined ? { timeoutMs: runOpts.timeoutMs } : {}),
+          ...(runOpts.finalObserve !== undefined ? { finalObserve: runOpts.finalObserve } : {}),
+        });
+        const rpcTimeoutMs = Math.max(45_000, rpcParams.timeoutMs + 15_000);
+        const rawRes = await ctx.nodeBridge.callNodeRpc<BrowserFlowRunResult>(
+          lease.nodeId,
+          "browser.flow_run",
+          rpcParams,
+          { timeoutMs: rpcTimeoutMs },
+        );
+        const currentUrl =
+          rawRes?.stateSummary && typeof rawRes.stateSummary.currentUrl === "string"
+            ? rawRes.stateSummary.currentUrl
+            : undefined;
+        ctx.browserLeases.touch(lease.leaseId, currentUrl ? { url: currentUrl } : undefined);
+        const redacted = redactUnknownPayload(rawRes) as Record<string, unknown>;
+        return {
+          ...redacted,
+          leaseId: lease.leaseId,
+          nodeId: lease.nodeId,
+          profileId: lease.profileId,
+        };
+      };
+
+      switch (operation) {
+        case "list": {
+          return { flows: ctx.knowledge.listBrowserFlows() };
+        }
+
+        case "get": {
+          const slug = typeof args.slug === "string" ? args.slug.trim() : "";
+          if (!slug) throw new Error("INVALID_ARGUMENT: `slug` is required for operation 'get'");
+          const flow = ctx.knowledge.getBrowserFlow(slug);
+          if (!flow) {
+            throw new Error(`BROWSER_FLOW_NOT_FOUND: Unknown browser flow "${slug}"`);
+          }
+          return { flow };
+        }
+
+        case "save": {
+          if (!args.flow || typeof args.flow !== "object" || Array.isArray(args.flow)) {
+            throw new Error("INVALID_ARGUMENT: `flow` object is required for operation 'save'");
+          }
+          const validated = BrowserFlowSchema.parse(args.flow);
+          const commitMessage =
+            typeof args.commitMessage === "string" ? args.commitMessage.trim() : undefined;
+          return ctx.knowledge.saveBrowserFlow(validated, {
+            ...(commitMessage ? { commitMessage } : {}),
+          });
+        }
+
+        case "delete": {
+          const slug = typeof args.slug === "string" ? args.slug.trim() : "";
+          if (!slug) throw new Error("INVALID_ARGUMENT: `slug` is required for operation 'delete'");
+          const res = await ctx.knowledge.deleteBrowserFlow(slug);
+          return { ok: true, ...res };
+        }
+
+        case "compile": {
+          const explicitLeaseId =
+            typeof args.leaseId === "string" && args.leaseId.trim().length > 0
+              ? args.leaseId.trim()
+              : undefined;
+          const lease = ctx.browserLeases.resolveForSession(toolCtx.sessionId, explicitLeaseId);
+          const pausedEntry = ctx.pausedLeases.get(lease.leaseId);
+          if (pausedEntry) {
+            return {
+              paused: true,
+              takeoverId: pausedEntry.takeoverId,
+              leaseId: lease.leaseId,
+              nodeId: lease.nodeId,
+              profileId: lease.profileId,
+              mode: "async_handoff",
+              instruction: BROWSER_TAKEOVER_PAUSED_INSTRUCTION,
+            };
+          }
+          if (
+            !lease.ephemeral &&
+            ctx.services.browser.getActiveInteractiveProfileLock(lease.nodeId, lease.profileId)
+          ) {
+            throw new Error(
+              `PROFILE_IN_HUMAN_TAKEOVER: Browser profile "${lease.profileId}" on node "${lease.nodeId}" is currently locked for interactive human takeover.`,
+            );
+          }
+          const compileParams = BrowserFlowCompileParamsSchema.parse({
+            leaseId: lease.leaseId,
+            slug: args.slug,
+            name: args.name,
+            ...(args.description !== undefined ? { description: args.description } : {}),
+            ...(args.allowedDomains !== undefined ? { allowedDomains: args.allowedDomains } : {}),
+            ...(Array.isArray(args.inputs) ? { inputs: args.inputs } : {}),
+            ...(args.assertions !== undefined ? { assertions: args.assertions } : {}),
+            ...(args.tags !== undefined ? { tags: args.tags } : {}),
+            ...(args.draftSteps !== undefined ? { draftSteps: args.draftSteps } : {}),
+            ...(args.maxSteps !== undefined ? { maxSteps: args.maxSteps } : {}),
+          });
+          const compiled = await ctx.nodeBridge.callNodeRpc<{
+            flow: BrowserFlow;
+            recordedEntryCount: number;
+            compiledStepCount: number;
+            skippedUnstableSteps: number;
+            parameterizedInputs?: string[];
+          }>(lease.nodeId, "browser.flow_compile", compileParams, { timeoutMs: 30_000 });
+          const validatedFlow = BrowserFlowSchema.parse(compiled.flow);
+          assertNoSecrets(JSON.stringify(validatedFlow));
+
+          if (args.save === true) {
+            const commitMessage =
+              typeof args.commitMessage === "string" ? args.commitMessage.trim() : undefined;
+            const saved = await ctx.knowledge.saveBrowserFlow(validatedFlow, {
+              ...(commitMessage ? { commitMessage } : {}),
+            });
+            return {
+              ...compiled,
+              flow: saved.flow,
+              saved: true,
+              path: saved.path,
+              commitOid: saved.commitOid,
+              changed: saved.changed,
+            };
+          }
+          return {
+            ...compiled,
+            flow: validatedFlow,
+            saved: false,
+          };
+        }
+
+        case "run": {
+          const slug = typeof args.slug === "string" ? args.slug.trim() : "";
+          if (!slug) throw new Error("INVALID_ARGUMENT: `slug` is required for operation 'run'");
+          const flow = ctx.knowledge.getBrowserFlow(slug);
+          if (!flow) {
+            throw new Error(`BROWSER_FLOW_NOT_FOUND: Unknown browser flow "${slug}"`);
+          }
+          const resolved = await resolveOrAcquireFlowLease(flow, {
+            leaseId: typeof args.leaseId === "string" ? args.leaseId : undefined,
+            nodeId: typeof args.nodeId === "string" ? args.nodeId : undefined,
+            profileId: typeof args.profileId === "string" ? args.profileId : undefined,
+            ephemeral: args.ephemeral === true,
+          });
+          if (resolved.paused) return resolved.response;
+
+          return executeFlowOnLease(resolved.lease, flow, {
+            inputs:
+              args.inputs && typeof args.inputs === "object" && !Array.isArray(args.inputs)
+                ? (args.inputs as Record<string, string | number | boolean>)
+                : undefined,
+            startStepIndex:
+              typeof args.startStepIndex === "number" ? args.startStepIndex : undefined,
+            timeoutMs: typeof args.timeoutMs === "number" ? args.timeoutMs : undefined,
+            finalObserve:
+              typeof args.finalObserve === "string"
+                ? (args.finalObserve as "delta_snapshot" | "snapshot" | "url" | "none")
+                : undefined,
+          });
+        }
+
+        case "heal": {
+          const parsed = BrowserFlowHealParamsSchema.parse(args);
+          const existing = ctx.knowledge.getBrowserFlow(parsed.slug);
+          if (!existing) {
+            throw new Error(`BROWSER_FLOW_NOT_FOUND: Unknown browser flow "${parsed.slug}"`);
+          }
+          if (parsed.stepIndex >= existing.steps.length) {
+            throw new Error(
+              `INVALID_ARGUMENT: stepIndex ${parsed.stepIndex} out of range for flow "${parsed.slug}" (${existing.steps.length} steps)`,
+            );
+          }
+          assertNoSecrets(JSON.stringify(parsed.newLocators));
+
+          const patchedSteps = existing.steps.map((step, idx) => {
+            if (idx !== parsed.stepIndex) return step;
+            if (step.op === "extract" && step.extract) {
+              return {
+                ...step,
+                extract: {
+                  ...step.extract,
+                  selector: parsed.newLocators[0]!,
+                },
+              };
+            }
+            return {
+              ...step,
+              locators: [...parsed.newLocators],
+            };
+          });
+
+          const nextVersion = existing.version + 1;
+          const patchedFlow = BrowserFlowSchema.parse({
+            ...existing,
+            version: nextVersion,
+            selfHealCount: existing.selfHealCount + 1,
+            lastVerifiedAt: Date.now(),
+            steps: patchedSteps,
+          });
+
+          const saved = await ctx.knowledge.saveBrowserFlow(patchedFlow, {
+            commitMessage:
+              parsed.commitMessage?.trim() ||
+              `knowledge(browser-flow): heal ${parsed.slug} step #${parsed.stepIndex} (v${nextVersion})`,
+          });
+
+          if (!parsed.replayRemaining) {
+            return {
+              healed: true,
+              flow: saved.flow,
+              path: saved.path,
+              commitOid: saved.commitOid,
+              changed: saved.changed,
+            };
+          }
+
+          const resolved = await resolveOrAcquireFlowLease(saved.flow, {
+            leaseId: parsed.leaseId,
+            nodeId: parsed.nodeId,
+            profileId: parsed.profileId,
+          });
+          if (resolved.paused) {
+            return {
+              healed: true,
+              flow: saved.flow,
+              path: saved.path,
+              commitOid: saved.commitOid,
+              replay: resolved.response,
+            };
+          }
+
+          const replay = await executeFlowOnLease(resolved.lease, saved.flow, {
+            inputs: parsed.inputs,
+            startStepIndex: parsed.stepIndex,
+            timeoutMs: parsed.timeoutMs,
+            finalObserve: parsed.finalObserve,
+          });
+          return {
+            healed: true,
+            flow: saved.flow,
+            path: saved.path,
+            commitOid: saved.commitOid,
+            replay,
+          };
+        }
+
+        default:
+          throw new Error(
+            `INVALID_ARGUMENT: \`operation\` must be one of list, get, save, compile, run, heal, delete (got "${operation}")`,
+          );
+      }
     },
   );
 }

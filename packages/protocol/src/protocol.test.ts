@@ -1512,8 +1512,8 @@ describe("@nous/protocol schemas", () => {
     expect(richCaps.chromiumAvailable).toBe(true);
     expect(richCaps.agentBrowserVersion).toBe("0.45.1");
 
-    // 3. All 23 BrowserActionNameSchema actions & typed BrowserActionParamsSchema fields
-    expect(BrowserActionNameSchema.options).toHaveLength(23);
+    // 3. All 25 BrowserActionNameSchema actions & typed BrowserActionParamsSchema fields
+    expect(BrowserActionNameSchema.options).toHaveLength(25);
     expect(BrowserActionNameSchema.options).toEqual([
       "open",
       "back",
@@ -1538,6 +1538,8 @@ describe("@nous/protocol schemas", () => {
       "wait",
       "frame",
       "dialog",
+      "script",
+      "extract",
     ]);
 
     for (const action of BrowserActionNameSchema.options) {

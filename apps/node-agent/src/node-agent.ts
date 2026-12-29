@@ -63,6 +63,8 @@ import {
   type CanonicalTurnEvent,
   BrowserActionParamsSchema,
   BrowserCloseTabParamsSchema,
+  BrowserFlowCompileParamsSchema,
+  BrowserFlowRunParamsSchema,
   BrowserFocusTabParamsSchema,
   BrowserLeaseRequestSchema,
   BrowserListProfilesParamsSchema,
@@ -3255,8 +3257,13 @@ export class NodeAgent {
 
         case "browser.acquire": {
           const parsed = BrowserLeaseRequestSchema.parse(params);
-          const lease = await this.browser.acquireTabLease(parsed);
-          replyOk({ lease });
+          if (parsed.includeInitialSnapshot) {
+            const acquired = await this.browser.acquireTabLeaseWithSnapshot(parsed);
+            replyOk(acquired);
+          } else {
+            const lease = await this.browser.acquireTabLease(parsed);
+            replyOk({ lease });
+          }
           return;
         }
 
@@ -3279,6 +3286,28 @@ export class NodeAgent {
             replyOk(result);
           } catch (err) {
             replyErr(sanitizeBrowserRpcError(err, sensitiveText));
+          }
+          return;
+        }
+
+        case "browser.flow_run": {
+          const parsed = BrowserFlowRunParamsSchema.parse(params);
+          try {
+            const result = await this.browser.runFlow(parsed);
+            replyOk(result);
+          } catch (err) {
+            replyErr(sanitizeBrowserRpcError(err));
+          }
+          return;
+        }
+
+        case "browser.flow_compile": {
+          const parsed = BrowserFlowCompileParamsSchema.parse(params);
+          try {
+            const result = await this.browser.compileRecordedTrajectory(parsed);
+            replyOk(result);
+          } catch (err) {
+            replyErr(sanitizeBrowserRpcError(err));
           }
           return;
         }

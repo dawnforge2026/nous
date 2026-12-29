@@ -11,6 +11,8 @@ import {
 import {
   BrowserActionParamsSchema,
   BrowserCloseTabParamsSchema,
+  BrowserFlowCompileParamsSchema,
+  BrowserFlowRunParamsSchema,
   BrowserFocusTabParamsSchema,
   BrowserInputEventSchema,
   BrowserLeaseRequestSchema,
@@ -595,6 +597,8 @@ export const RpcMethodSchemas = {
   "pty.status_snapshot": PtyStatusSnapshotParamsSchema,
   "browser.acquire": BrowserLeaseRequestSchema,
   "browser.action": BrowserActionParamsSchema,
+  "browser.flow_run": BrowserFlowRunParamsSchema,
+  "browser.flow_compile": BrowserFlowCompileParamsSchema,
   "browser.release": BrowserReleaseParamsSchema,
   "browser.pause_lease": BrowserPauseLeaseParamsSchema,
   "browser.resume_lease": BrowserResumeLeaseParamsSchema,

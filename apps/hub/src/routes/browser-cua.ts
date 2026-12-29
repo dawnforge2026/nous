@@ -1,10 +1,19 @@
 import type { Hono } from "hono";
 import { sanitizeTakeoverUrl } from "@nous/channel-sdk";
 import { GuardrailError } from "@nous/core-engine";
-import { redactSecrets } from "@nous/knowledge";
+import {
+  assertNoSecrets,
+  KnowledgeGuardError,
+  redactSecrets,
+  redactUnknownPayload,
+} from "@nous/knowledge";
 import {
   BrowserActionParamsSchema,
   BrowserCloseTabParamsSchema,
+  BrowserFlowCompileParamsSchema,
+  BrowserFlowHealParamsSchema,
+  BrowserFlowRunParamsSchema,
+  BrowserFlowSchema,
   BrowserFocusTabParamsSchema,
   BrowserLeaseRequestSchema,
   BrowserListProfilesParamsSchema,
@@ -14,6 +23,8 @@ import {
   BrowserSsoProbeParamsSchema,
   BrowserTakeoverCancelInputSchema,
   BrowserTakeoverCompleteInputSchema,
+  type BrowserFlow,
+  type BrowserFlowRunResult,
   type BrowserListProfilesResult,
   type BrowserListTabsResult,
   type BrowserTakeoverRecord,
@@ -678,12 +689,40 @@ export function registerBrowserCuaRoutes(app: Hono, ctx: HubContext): void {
         );
       }
       const body = parsed.data;
+      if (body.action === "script" && (!body.script || body.script.trim().length === 0)) {
+        return c.json(
+          {
+            error: "INVALID_REQUEST",
+            message: "browser.action with action 'script' requires non-empty `script`",
+          },
+          400,
+        );
+      }
+      if (body.action === "extract" && !body.extract?.selector) {
+        return c.json(
+          {
+            error: "INVALID_REQUEST",
+            message: "browser.action with action 'extract' requires `extract.selector`",
+          },
+          400,
+        );
+      }
+      const rpcTimeoutMs =
+        body.action === "script"
+          ? Math.max(45_000, (body.timeoutMs ?? 25_000) + 15_000)
+          : 45_000;
       const rawRes = await ctx.nodeBridge.callNodeRpc<Record<string, unknown>>(
         nodeId,
         "browser.action",
         body,
-        { timeoutMs: 45_000 },
+        { timeoutMs: rpcTimeoutMs },
       );
+      const summaryUrl =
+        rawRes?.stateSummary &&
+        typeof rawRes.stateSummary === "object" &&
+        typeof (rawRes.stateSummary as { currentUrl?: unknown }).currentUrl === "string"
+          ? (rawRes.stateSummary as { currentUrl: string }).currentUrl
+          : undefined;
       const navigatedUrl =
         body.action === "open"
           ? typeof body.target === "string"
@@ -691,7 +730,7 @@ export function registerBrowserCuaRoutes(app: Hono, ctx: HubContext): void {
             : typeof body.value === "string"
               ? body.value
               : undefined
-          : undefined;
+          : summaryUrl;
       const tracked = ctx.browserLeases.touch(
         body.leaseId,
         navigatedUrl !== undefined ? { url: navigatedUrl } : undefined,
@@ -768,6 +807,503 @@ export function registerBrowserCuaRoutes(app: Hono, ctx: HubContext): void {
       });
       return c.json(res);
     } catch (err) {
+      const mapped = classifyBrowserRpcError(err);
+      if (mapped) return c.json(mapped.body, mapped.status);
+      throw err;
+    }
+  });
+
+  // ---------- Browser Automation PR-3: Compiled 0-LLM BrowserFlow REST Endpoints ----------
+
+  const resolveRestFlowExecutionLease = async (
+    flow: BrowserFlow,
+    body: {
+      leaseId?: string;
+      nodeId?: string;
+      profileId?: string;
+      sessionId?: string;
+      ephemeral?: boolean;
+    },
+  ): Promise<
+    | { paused: true; response: Record<string, unknown> }
+    | { paused: false; leaseId: string; nodeId: string; profileId: string }
+  > => {
+    const explicitLeaseId = typeof body.leaseId === "string" ? body.leaseId.trim() : "";
+    let nodeId = typeof body.nodeId === "string" ? body.nodeId.trim() : "";
+    let profileId = typeof body.profileId === "string" ? body.profileId.trim() : "";
+    let leaseId = explicitLeaseId;
+    let ephemeral = body.ephemeral === true;
+
+    if (leaseId) {
+      const tracked = ctx.browserLeases.get(leaseId);
+      if (tracked) {
+        nodeId = nodeId || tracked.nodeId;
+        profileId = profileId || tracked.profileId;
+        ephemeral = tracked.ephemeral;
+      }
+      if (!nodeId) {
+        throw new GuardrailError(
+          "NODE_REQUIRED",
+          `Unable to resolve nodeId for lease "${leaseId}"; pass nodeId explicitly`,
+        );
+      }
+    } else {
+      if (!nodeId || !profileId) {
+        throw new GuardrailError(
+          "INVALID_REQUEST",
+          "Either `leaseId` or both `nodeId` and `profileId` are required to run a browser flow",
+        );
+      }
+      if (!ephemeral && ctx.services.browser.getActiveInteractiveProfileLock(nodeId, profileId)) {
+        throw new Error(
+          `PROFILE_IN_HUMAN_TAKEOVER: Browser profile "${profileId}" on node "${nodeId}" is currently locked for interactive human takeover.`,
+        );
+      }
+      const allowedDomains = normalizeBrowserAllowedDomains(flow.allowedDomains);
+      const sessionId =
+        typeof body.sessionId === "string" && body.sessionId.trim().length > 0
+          ? body.sessionId.trim()
+          : `flow-rest-${flow.slug}`;
+      const leaseReq = BrowserLeaseRequestSchema.parse({
+        profileId,
+        sessionId,
+        allowedDomains,
+        ...(ephemeral ? { ephemeral: true } : {}),
+      });
+      const acquiredRaw = await ctx.nodeBridge.callNodeRpc<unknown>(
+        nodeId,
+        "browser.acquire",
+        leaseReq,
+        { timeoutMs: 45_000 },
+      );
+      const acquired = unwrapAcquiredBrowserLease(acquiredRaw);
+      if (!acquired) {
+        throw new Error("Node returned browser.acquire response without leaseId");
+      }
+      leaseId = acquired.leaseId;
+      profileId = acquired.profileId ?? profileId;
+      ctx.browserLeases.register({
+        leaseId,
+        nodeId,
+        profileId,
+        sessionId: acquired.sessionId ?? sessionId,
+        allowedDomains,
+        ephemeral,
+        lastUsedAt: Date.now(),
+        source: "api",
+        tabIndex: acquired.tabIndex,
+        targetId: acquired.targetId,
+        url: acquired.url,
+      });
+    }
+
+    const pausedEntry = ctx.pausedLeases.get(leaseId);
+    if (pausedEntry) {
+      return {
+        paused: true,
+        response: {
+          status: "paused",
+          paused: true,
+          slug: flow.slug,
+          version: flow.version,
+          stepsExecuted: 0,
+          outputs: {},
+          takeoverId: pausedEntry.takeoverId,
+          leaseId,
+          nodeId,
+          profileId,
+        },
+      };
+    }
+    if (
+      !ephemeral &&
+      profileId &&
+      ctx.services.browser.getActiveInteractiveProfileLock(nodeId, profileId)
+    ) {
+      throw new Error(
+        `PROFILE_IN_HUMAN_TAKEOVER: Browser profile "${profileId}" on node "${nodeId}" is currently locked for interactive human takeover.`,
+      );
+    }
+
+    return { paused: false, leaseId, nodeId, profileId };
+  };
+
+  app.get("/api/v1/browser/flows", (c) => {
+    return c.json({ flows: ctx.knowledge.listBrowserFlows() });
+  });
+
+  app.post("/api/v1/browser/flows/compile", async (c) => {
+    try {
+      let rawBody: unknown;
+      try {
+        rawBody = await c.req.json();
+      } catch (parseErr) {
+        return c.json(
+          {
+            error: "INVALID_REQUEST",
+            message: parseErr instanceof Error ? parseErr.message : "Invalid JSON request body",
+          },
+          400,
+        );
+      }
+      if (!rawBody || typeof rawBody !== "object" || Array.isArray(rawBody)) {
+        return c.json(
+          { error: "INVALID_REQUEST", message: "Request body must be a JSON object" },
+          400,
+        );
+      }
+      const body = rawBody as Record<string, unknown>;
+      const compileParams = BrowserFlowCompileParamsSchema.parse(body);
+      const tracked = ctx.browserLeases.get(compileParams.leaseId);
+      const nodeId =
+        typeof body.nodeId === "string" && body.nodeId.trim().length > 0
+          ? body.nodeId.trim()
+          : tracked?.nodeId ?? "";
+      if (!nodeId) {
+        return c.json(
+          {
+            error: "NODE_REQUIRED",
+            message: `Unable to determine nodeId for lease "${compileParams.leaseId}"; pass nodeId`,
+          },
+          400,
+        );
+      }
+
+      const compiled = await ctx.nodeBridge.callNodeRpc<{
+        flow: BrowserFlow;
+        recordedEntryCount: number;
+        compiledStepCount: number;
+        skippedUnstableSteps: number;
+        parameterizedInputs?: string[];
+      }>(nodeId, "browser.flow_compile", compileParams, { timeoutMs: 30_000 });
+
+      const validatedFlow = BrowserFlowSchema.parse(compiled.flow);
+      assertNoSecrets(JSON.stringify(validatedFlow));
+
+      if (body.save === true) {
+        const commitMessage =
+          typeof body.commitMessage === "string" ? body.commitMessage.trim() : undefined;
+        const saved = await ctx.knowledge.saveBrowserFlow(validatedFlow, {
+          ...(commitMessage ? { commitMessage } : {}),
+        });
+        return c.json({
+          ...compiled,
+          flow: saved.flow,
+          saved: true,
+          path: saved.path,
+          commitOid: saved.commitOid,
+          changed: saved.changed,
+        });
+      }
+
+      return c.json({
+        ...compiled,
+        flow: validatedFlow,
+        saved: false,
+      });
+    } catch (err) {
+      if (err instanceof KnowledgeGuardError) {
+        return c.json({ error: err.code, message: err.message }, 400);
+      }
+      const mapped = classifyBrowserRpcError(err);
+      if (mapped) return c.json(mapped.body, mapped.status);
+      throw err;
+    }
+  });
+
+  app.get("/api/v1/browser/flows/:slug", (c) => {
+    try {
+      const slug = c.req.param("slug");
+      const flow = ctx.knowledge.getBrowserFlow(slug);
+      if (!flow) {
+        return c.json(
+          { error: "BROWSER_FLOW_NOT_FOUND", message: `Unknown browser flow: ${slug}` },
+          404,
+        );
+      }
+      return c.json({ flow });
+    } catch (err) {
+      if (err instanceof KnowledgeGuardError) {
+        return c.json({ error: err.code, message: err.message }, 400);
+      }
+      throw err;
+    }
+  });
+
+  app.post("/api/v1/browser/flows", async (c) => {
+    try {
+      let rawBody: unknown;
+      try {
+        rawBody = await c.req.json();
+      } catch (parseErr) {
+        return c.json(
+          {
+            error: "INVALID_REQUEST",
+            message: parseErr instanceof Error ? parseErr.message : "Invalid JSON request body",
+          },
+          400,
+        );
+      }
+      if (!rawBody || typeof rawBody !== "object" || Array.isArray(rawBody)) {
+        return c.json(
+          { error: "INVALID_REQUEST", message: "Request body must be a JSON object" },
+          400,
+        );
+      }
+      const body = rawBody as Record<string, unknown>;
+      const commitMessage =
+        typeof body.commitMessage === "string" ? body.commitMessage.trim() : undefined;
+      const flowCandidate =
+        body.flow && typeof body.flow === "object" && !Array.isArray(body.flow) ? body.flow : body;
+      const validated = BrowserFlowSchema.parse(flowCandidate);
+      const saved = await ctx.knowledge.saveBrowserFlow(validated, {
+        ...(commitMessage ? { commitMessage } : {}),
+      });
+      return c.json(saved);
+    } catch (err) {
+      if (err instanceof KnowledgeGuardError) {
+        return c.json({ error: err.code, message: err.message }, 400);
+      }
+      if ((err instanceof Error && err.name === "ZodError") || err instanceof SyntaxError) {
+        return c.json({ error: "INVALID_REQUEST", message: redactSecrets(err.message) }, 400);
+      }
+      throw err;
+    }
+  });
+
+  app.delete("/api/v1/browser/flows/:slug", async (c) => {
+    try {
+      const slug = c.req.param("slug");
+      const res = await ctx.knowledge.deleteBrowserFlow(slug);
+      return c.json({ ok: true, ...res });
+    } catch (err) {
+      if (err instanceof KnowledgeGuardError) {
+        const status = err.code === "BROWSER_FLOW_NOT_FOUND" ? 404 : 400;
+        return c.json({ error: err.code, message: err.message }, status);
+      }
+      throw err;
+    }
+  });
+
+  app.post("/api/v1/browser/flows/:slug/run", async (c) => {
+    try {
+      const slug = c.req.param("slug");
+      const flow = ctx.knowledge.getBrowserFlow(slug);
+      if (!flow) {
+        return c.json(
+          { error: "BROWSER_FLOW_NOT_FOUND", message: `Unknown browser flow: ${slug}` },
+          404,
+        );
+      }
+      const rawText = await c.req.text();
+      let rawBody: Record<string, unknown> = {};
+      if (rawText.trim().length > 0) {
+        try {
+          const parsed = JSON.parse(rawText);
+          if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+            return c.json(
+              { error: "INVALID_REQUEST", message: "Request body must be a JSON object" },
+              400,
+            );
+          }
+          rawBody = parsed as Record<string, unknown>;
+        } catch (parseErr) {
+          return c.json(
+            {
+              error: "INVALID_REQUEST",
+              message: parseErr instanceof Error ? parseErr.message : "Invalid JSON request body",
+            },
+            400,
+          );
+        }
+      }
+
+      const resolved = await resolveRestFlowExecutionLease(flow, {
+        leaseId: typeof rawBody.leaseId === "string" ? rawBody.leaseId : undefined,
+        nodeId: typeof rawBody.nodeId === "string" ? rawBody.nodeId : undefined,
+        profileId: typeof rawBody.profileId === "string" ? rawBody.profileId : undefined,
+        sessionId: typeof rawBody.sessionId === "string" ? rawBody.sessionId : undefined,
+        ephemeral: rawBody.ephemeral === true,
+      });
+      if (resolved.paused) {
+        return c.json(resolved.response);
+      }
+
+      const rpcParams = BrowserFlowRunParamsSchema.parse({
+        leaseId: resolved.leaseId,
+        flow,
+        ...(rawBody.inputs !== undefined ? { inputs: rawBody.inputs } : {}),
+        ...(rawBody.startStepIndex !== undefined ? { startStepIndex: rawBody.startStepIndex } : {}),
+        ...(rawBody.timeoutMs !== undefined ? { timeoutMs: rawBody.timeoutMs } : {}),
+        ...(rawBody.finalObserve !== undefined ? { finalObserve: rawBody.finalObserve } : {}),
+      });
+      const rpcTimeoutMs = Math.max(45_000, rpcParams.timeoutMs + 15_000);
+      const rawRes = await ctx.nodeBridge.callNodeRpc<BrowserFlowRunResult>(
+        resolved.nodeId,
+        "browser.flow_run",
+        rpcParams,
+        { timeoutMs: rpcTimeoutMs },
+      );
+      const currentUrl =
+        rawRes?.stateSummary && typeof rawRes.stateSummary.currentUrl === "string"
+          ? rawRes.stateSummary.currentUrl
+          : undefined;
+      ctx.browserLeases.touch(resolved.leaseId, currentUrl ? { url: currentUrl } : undefined);
+      const redacted = redactUnknownPayload(rawRes) as Record<string, unknown>;
+      return c.json({
+        ...redacted,
+        leaseId: resolved.leaseId,
+        nodeId: resolved.nodeId,
+        profileId: resolved.profileId,
+      });
+    } catch (err) {
+      if (err instanceof KnowledgeGuardError) {
+        return c.json({ error: err.code, message: err.message }, 400);
+      }
+      const mapped = classifyBrowserRpcError(err);
+      if (mapped) return c.json(mapped.body, mapped.status);
+      throw err;
+    }
+  });
+
+  app.post("/api/v1/browser/flows/:slug/heal", async (c) => {
+    try {
+      const slug = c.req.param("slug");
+      let rawBody: unknown;
+      try {
+        rawBody = await c.req.json();
+      } catch (parseErr) {
+        return c.json(
+          {
+            error: "INVALID_REQUEST",
+            message: parseErr instanceof Error ? parseErr.message : "Invalid JSON request body",
+          },
+          400,
+        );
+      }
+      if (!rawBody || typeof rawBody !== "object" || Array.isArray(rawBody)) {
+        return c.json(
+          { error: "INVALID_REQUEST", message: "Request body must be a JSON object" },
+          400,
+        );
+      }
+      const parsed = BrowserFlowHealParamsSchema.parse({
+        ...(rawBody as Record<string, unknown>),
+        slug,
+      });
+
+      const existing = ctx.knowledge.getBrowserFlow(parsed.slug);
+      if (!existing) {
+        return c.json(
+          { error: "BROWSER_FLOW_NOT_FOUND", message: `Unknown browser flow: ${parsed.slug}` },
+          404,
+        );
+      }
+      if (parsed.stepIndex >= existing.steps.length) {
+        return c.json(
+          {
+            error: "INVALID_REQUEST",
+            message: `stepIndex ${parsed.stepIndex} out of range for flow "${parsed.slug}" (${existing.steps.length} steps)`,
+          },
+          400,
+        );
+      }
+      assertNoSecrets(JSON.stringify(parsed.newLocators));
+
+      const patchedSteps = existing.steps.map((step, idx) => {
+        if (idx !== parsed.stepIndex) return step;
+        if (step.op === "extract" && step.extract) {
+          return {
+            ...step,
+            extract: {
+              ...step.extract,
+              selector: parsed.newLocators[0]!,
+            },
+          };
+        }
+        return {
+          ...step,
+          locators: [...parsed.newLocators],
+        };
+      });
+
+      const nextVersion = existing.version + 1;
+      const patchedFlow = BrowserFlowSchema.parse({
+        ...existing,
+        version: nextVersion,
+        selfHealCount: existing.selfHealCount + 1,
+        lastVerifiedAt: Date.now(),
+        steps: patchedSteps,
+      });
+
+      const saved = await ctx.knowledge.saveBrowserFlow(patchedFlow, {
+        commitMessage:
+          parsed.commitMessage?.trim() ||
+          `knowledge(browser-flow): heal ${parsed.slug} step #${parsed.stepIndex} (v${nextVersion})`,
+      });
+
+      if (!parsed.replayRemaining) {
+        return c.json({
+          healed: true,
+          flow: saved.flow,
+          path: saved.path,
+          commitOid: saved.commitOid,
+          changed: saved.changed,
+        });
+      }
+
+      const resolved = await resolveRestFlowExecutionLease(saved.flow, {
+        leaseId: parsed.leaseId,
+        nodeId: parsed.nodeId,
+        profileId: parsed.profileId,
+      });
+      if (resolved.paused) {
+        return c.json({
+          healed: true,
+          flow: saved.flow,
+          path: saved.path,
+          commitOid: saved.commitOid,
+          replay: resolved.response,
+        });
+      }
+
+      const rpcParams = BrowserFlowRunParamsSchema.parse({
+        leaseId: resolved.leaseId,
+        flow: saved.flow,
+        ...(parsed.inputs !== undefined ? { inputs: parsed.inputs } : {}),
+        startStepIndex: parsed.stepIndex,
+        ...(parsed.timeoutMs !== undefined ? { timeoutMs: parsed.timeoutMs } : {}),
+        ...(parsed.finalObserve !== undefined ? { finalObserve: parsed.finalObserve } : {}),
+      });
+      const rpcTimeoutMs = Math.max(45_000, rpcParams.timeoutMs + 15_000);
+      const rawRes = await ctx.nodeBridge.callNodeRpc<BrowserFlowRunResult>(
+        resolved.nodeId,
+        "browser.flow_run",
+        rpcParams,
+        { timeoutMs: rpcTimeoutMs },
+      );
+      const currentUrl =
+        rawRes?.stateSummary && typeof rawRes.stateSummary.currentUrl === "string"
+          ? rawRes.stateSummary.currentUrl
+          : undefined;
+      ctx.browserLeases.touch(resolved.leaseId, currentUrl ? { url: currentUrl } : undefined);
+      const redactedReplay = redactUnknownPayload(rawRes) as Record<string, unknown>;
+      return c.json({
+        healed: true,
+        flow: saved.flow,
+        path: saved.path,
+        commitOid: saved.commitOid,
+        replay: {
+          ...redactedReplay,
+          leaseId: resolved.leaseId,
+          nodeId: resolved.nodeId,
+          profileId: resolved.profileId,
+        },
+      });
+    } catch (err) {
+      if (err instanceof KnowledgeGuardError) {
+        return c.json({ error: err.code, message: err.message }, 400);
+      }
       const mapped = classifyBrowserRpcError(err);
       if (mapped) return c.json(mapped.body, mapped.status);
       throw err;

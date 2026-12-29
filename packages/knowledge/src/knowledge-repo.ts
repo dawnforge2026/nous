@@ -18,6 +18,8 @@ import { withGitRepoLock } from "./git-repo-lock.js";
 import {
   KNOWLEDGE_COMMIT_SHA_REGEX,
   SKILL_SLUG_REGEX,
+  type BrowserFlowInput,
+  type BrowserFlowRecord,
   type EffortLevel,
   type InvariantEntry,
   type InvariantGuardRule,
@@ -97,6 +99,11 @@ import {
   parseWorkflowRecipeJson,
   serializeWorkflowRecipeJson,
 } from "./recipes.js";
+import {
+  assertValidBrowserFlowSlug,
+  parseBrowserFlowJson,
+  serializeBrowserFlowJson,
+} from "./browser-flows.js";
 import {
   MemoryStore,
   toProjectSlug,
@@ -3231,6 +3238,171 @@ export class KnowledgeRegistry {
           "commit",
           "-m",
           `knowledge(recipe): delete ${relPath}`,
+          "--",
+          relPath,
+        ]);
+      }
+      const commitOid = (await this.runKnowledgeGit(["rev-parse", "HEAD"])).stdout.trim();
+      return { slug: safeSlug, path: relPath, commitOid, deleted: true };
+    }
+
+    return { slug: safeSlug, path: relPath, commitOid: "0000000", deleted: true };
+  }
+
+  // ---------- Git-Versioned Deterministic Browser Flows (`browser-flows/<slug>.json`) ----------
+
+  /**
+   * Lists user-owned compiled browser flows stored under `browser-flows/<slug>.json`
+   * in the isolated private Knowledge Git repository. Zero company/site flows are bundled.
+   */
+  public listBrowserFlows(): BrowserFlowRecord[] {
+    const flowsDir = join(this.rootDir, "browser-flows");
+    const dirStat = safeLstat(flowsDir);
+    if (!dirStat || dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+      return [];
+    }
+
+    const bySlug = new Map<string, BrowserFlowRecord>();
+    for (const entry of readdirSync(flowsDir, { withFileTypes: true })) {
+      if (!entry.isFile() || !entry.name.endsWith(".json")) continue;
+      const slugFromFile = entry.name.slice(0, -5);
+      const relPath = `browser-flows/${entry.name}`;
+      const absPath = join(flowsDir, entry.name);
+      try {
+        this.assertRealPathContained(absPath, relPath);
+        const raw = readFileSync(absPath, "utf-8");
+        const parsed = parseBrowserFlowJson(raw, {
+          fallbackSlug: slugFromFile,
+          path: relPath,
+        });
+        bySlug.set(parsed.slug, parsed);
+      } catch {
+        // Skip malformed or uncontained flow files without breaking list
+      }
+    }
+
+    return [...bySlug.values()].sort((a, b) => a.slug.localeCompare(b.slug));
+  }
+
+  public getBrowserFlow(slug: string): BrowserFlowRecord | null {
+    const safeSlug = assertValidBrowserFlowSlug(slug);
+    const relPath = `browser-flows/${safeSlug}.json`;
+    const absPath = join(this.rootDir, "browser-flows", `${safeSlug}.json`);
+    const fileStat = safeLstat(absPath);
+    if (!fileStat || !fileStat.isFile()) {
+      return null;
+    }
+    this.assertRealPathContained(absPath, relPath);
+    return parseBrowserFlowJson(readFileSync(absPath, "utf-8"), {
+      fallbackSlug: safeSlug,
+      path: relPath,
+    });
+  }
+
+  /**
+   * Validates schema + stable locators + `assertNoSecrets(...)`, writes `browser-flows/<slug>.json`,
+   * and commits cleanly to the Knowledge Git repository under `withGitRepoLock`.
+   */
+  public async saveBrowserFlow(
+    input: BrowserFlowInput,
+    opts?: { commitMessage?: string },
+  ): Promise<{
+    flow: BrowserFlowRecord;
+    path: string;
+    commitOid: string;
+    changed: boolean;
+  }> {
+    return withGitRepoLock(this.rootDir, () => this.saveBrowserFlowUnlocked(input, opts));
+  }
+
+  private async saveBrowserFlowUnlocked(
+    input: BrowserFlowInput,
+    opts?: { commitMessage?: string },
+  ): Promise<{
+    flow: BrowserFlowRecord;
+    path: string;
+    commitOid: string;
+    changed: boolean;
+  }> {
+    const safeSlug = assertValidBrowserFlowSlug(input.slug);
+    const relPath = `browser-flows/${safeSlug}.json`;
+    const absPath = join(this.rootDir, "browser-flows", `${safeSlug}.json`);
+
+    this.assertRealPathContained(absPath, relPath);
+    if (opts?.commitMessage) {
+      assertNoSecrets(opts.commitMessage);
+    }
+
+    const serialized = serializeBrowserFlowJson({
+      ...input,
+      slug: safeSlug,
+    });
+    assertNoSecrets(serialized);
+
+    mkdirSync(dirname(absPath), { recursive: true });
+    this.assertRealPathContained(absPath, relPath);
+    writeFileSync(absPath, serialized, "utf-8");
+
+    if (!this.hasManagedGitDir()) {
+      await this.initUnlocked();
+    }
+
+    await this.runKnowledgeGit(["add", "--", relPath]);
+    const status = (
+      await this.runKnowledgeGit(["status", "--porcelain", "--", relPath])
+    ).stdout.trim();
+    const changed = status.length > 0;
+    if (changed) {
+      const msg = opts?.commitMessage?.trim() || `knowledge(browser-flow): save ${relPath}`;
+      await this.runKnowledgeGit(["commit", "-m", msg, "--", relPath]);
+    }
+
+    const commitOid = (await this.runKnowledgeGit(["rev-parse", "HEAD"])).stdout.trim();
+    const flow = parseBrowserFlowJson(serialized, {
+      fallbackSlug: safeSlug,
+      path: relPath,
+    });
+
+    return { flow, path: relPath, commitOid, changed };
+  }
+
+  /**
+   * Deletes a compiled browser flow under `browser-flows/<slug>.json`.
+   */
+  public async deleteBrowserFlow(
+    slug: string,
+  ): Promise<{ slug: string; path: string; commitOid: string; deleted: true }> {
+    return withGitRepoLock(this.rootDir, () => this.deleteBrowserFlowUnlocked(slug));
+  }
+
+  private async deleteBrowserFlowUnlocked(
+    slug: string,
+  ): Promise<{ slug: string; path: string; commitOid: string; deleted: true }> {
+    const safeSlug = assertValidBrowserFlowSlug(slug);
+    const relPath = `browser-flows/${safeSlug}.json`;
+    const absPath = join(this.rootDir, "browser-flows", `${safeSlug}.json`);
+
+    this.assertRealPathContained(absPath, relPath);
+    const fileStat = safeLstat(absPath);
+    if (!fileStat || !fileStat.isFile()) {
+      throw new KnowledgeGuardError(
+        "BROWSER_FLOW_NOT_FOUND",
+        `Browser flow "${safeSlug}" not found.`,
+      );
+    }
+
+    rmSync(absPath, { force: true });
+
+    if (this.hasManagedGitDir()) {
+      await this.runKnowledgeGit(["add", "-A", "--", relPath]);
+      const status = (
+        await this.runKnowledgeGit(["status", "--porcelain", "--", relPath])
+      ).stdout.trim();
+      if (status) {
+        await this.runKnowledgeGit([
+          "commit",
+          "-m",
+          `knowledge(browser-flow): delete ${relPath}`,
           "--",
           relPath,
         ]);

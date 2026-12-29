@@ -657,11 +657,12 @@ describe("v0.7.3 Shared Security Infra + Part B4 Browser MCP, Lease Registry & R
       permissionLevel: "L0",
     });
 
-    // 1. Verify exact 6 PR-1 + PR-2 browser MCP tools (all L1)
+    // 1. Verify exact 7 browser MCP tools (all L1)
     const browserSpecs = hub.tools.listTools().filter((t) => t.name.startsWith("nous_browser_"));
     expect(browserSpecs.map((t) => t.name).sort()).toEqual([
       "nous_browser_act",
       "nous_browser_close",
+      "nous_browser_flow",
       "nous_browser_inspect",
       "nous_browser_open",
       "nous_browser_request_takeover",
@@ -671,7 +672,7 @@ describe("v0.7.3 Shared Security Infra + Part B4 Browser MCP, Lease Registry & R
       expect(spec.level).toBe("L1");
     }
 
-    // 2. L0 read-only session is blocked on ALL 6 browser tools
+    // 2. L0 read-only session is blocked on ALL 7 browser tools
     const l0Calls = [
       ["nous_browser_open", { profileId: "work-sso", url: "https://app.example.com" }],
       ["nous_browser_act", { action: "click", target: "@e1" }],
@@ -679,6 +680,7 @@ describe("v0.7.3 Shared Security Infra + Part B4 Browser MCP, Lease Registry & R
       ["nous_browser_sso_probe", { profileId: "work-sso", checkUrl: "https://app.example.com" }],
       ["nous_browser_close", { closeAll: true }],
       ["nous_browser_request_takeover", { profileId: "work-sso", reason: "Need login" }],
+      ["nous_browser_flow", { operation: "list" }],
     ] as const;
     for (const [toolName, toolArgs] of l0Calls) {
       const res = await callMcpTool(info.baseUrl, hub, sessL0.id, toolName, { ...toolArgs });
