@@ -461,7 +461,7 @@ jobs:
           pnpm install --frozen-lockfile
           pnpm build
           pnpm typecheck
-          pnpm -r --workspace-concurrency=2 --if-present test --maxWorkers=2
+          pnpm -r --workspace-concurrency=1 --if-present test --maxWorkers=2
 
       - name: Package cross-platform Runtime + Web PWA + CLI tarball & AI Skill Pack
         shell: bash
