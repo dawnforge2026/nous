@@ -25,6 +25,8 @@ import {
   extractEditPairs,
   isHubControlledMcpTool,
   isInternalDiscoveryTool,
+  isVerifiedHubMcpServer,
+  normalizeMcpServerNamespace,
   requestAcpToolPermission,
 } from "./permission-bridge.js";
 
@@ -76,6 +78,8 @@ export interface PiAcpServerOptions {
    * NEVER enabled by default — strictly reserved for Nous isolated non-L0 `bypass` worker pools.
    */
   bypassPermissions?: boolean;
+  /** Optional MCP connection readiness timeout in ms (defaults to 15000ms). */
+  mcpConnectTimeoutMs?: number;
 }
 
 interface ManagedPiSession {
@@ -86,7 +90,9 @@ interface ManagedPiSession {
   modelRuntime: ModelRuntime;
   mcpExtensionApi: ExtensionAPI | null;
   registeredMcpSignature: string;
+  verifiedHubMcpServerNames: Set<string>;
   isPrompting: boolean;
+  activeTurnToken: symbol | null;
   cancelRequested: boolean;
   activeClient: acp.AgentContext | null;
   preWriteSnapshots: Map<string, string | null>;
@@ -258,27 +264,44 @@ function buildConfigOptions(
   ];
 }
 
+function hasExactSessionHeader(filePath: string, sessionId: string): boolean {
+  try {
+    const firstLine = readFileSync(filePath, "utf-8").split("\n", 1)[0];
+    if (!firstLine) return false;
+    const header = JSON.parse(firstLine) as { type?: string; id?: string };
+    return header.type === "session" && header.id === sessionId;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Finds an existing persisted Pi session JSONL file inside `sessionDir` by exact session ID.
- * Searches both `SessionManager.findById` and a bounded scan of `sessionDir` (in case cwd changed).
+ * Searches both `SessionManager.findById` and a bounded scan of `sessionDir` (in case cwd changed),
+ * ALWAYS verifying the JSONL header `header.type === "session" && header.id === sessionId`.
  */
-function findPersistedSessionFile(
+export function findPersistedSessionFile(
   sessionDir: string,
   cwd: string,
   sessionId: string,
 ): string | undefined {
   const direct = SessionManager.findById(cwd, sessionId, sessionDir);
-  if (direct && existsSync(direct)) return direct;
+  if (direct && existsSync(direct) && hasExactSessionHeader(direct, sessionId)) {
+    return direct;
+  }
 
   if (!existsSync(sessionDir)) return undefined;
 
-  const visit = (dir: string, depth: number): string | undefined => {
-    if (depth > 2) return undefined;
+  const matchingNameCandidates: string[] = [];
+  const otherCandidates: string[] = [];
+
+  const collect = (dir: string, depth: number): void => {
+    if (depth > 2) return;
     let entries: string[];
     try {
       entries = readdirSync(dir);
     } catch {
-      return undefined;
+      return;
     }
     for (const name of entries) {
       const full = join(dir, name);
@@ -289,27 +312,26 @@ function findPersistedSessionFile(
         continue;
       }
       if (st.isDirectory()) {
-        const hit = visit(full, depth + 1);
-        if (hit) return hit;
+        collect(full, depth + 1);
       } else if (st.isFile() && name.endsWith(".jsonl")) {
-        if (name.includes(sessionId)) return full;
-        try {
-          const firstLine = readFileSync(full, "utf-8").split("\n", 1)[0];
-          if (firstLine) {
-            const header = JSON.parse(firstLine) as { type?: string; id?: string };
-            if (header.type === "session" && header.id === sessionId) {
-              return full;
-            }
-          }
-        } catch {
-          // ignore malformed file
+        if (name.includes(sessionId)) {
+          matchingNameCandidates.push(full);
+        } else {
+          otherCandidates.push(full);
         }
       }
     }
-    return undefined;
   };
 
-  return visit(sessionDir, 0);
+  collect(sessionDir, 0);
+
+  for (const candidate of matchingNameCandidates) {
+    if (hasExactSessionHeader(candidate, sessionId)) return candidate;
+  }
+  for (const candidate of otherCandidates) {
+    if (hasExactSessionHeader(candidate, sessionId)) return candidate;
+  }
+  return undefined;
 }
 
 function extractPromptInput(
@@ -463,6 +485,12 @@ export function createPiAcpServer(options: PiAcpServerOptions): {
   const mcpExposure: PiMcpExposure = options.mcpExposure ?? "deferred";
   const directMcpTools = options.directMcpTools ?? [];
   const bypassPermissions = options.bypassPermissions === true;
+  const mcpConnectTimeoutMs =
+    typeof options.mcpConnectTimeoutMs === "number" &&
+    Number.isFinite(options.mcpConnectTimeoutMs) &&
+    options.mcpConnectTimeoutMs > 0
+      ? Math.trunc(options.mcpConnectTimeoutMs)
+      : MCP_CONNECT_WAIT_TIMEOUT_MS;
 
   // Hard isolation invariant: ensure Pi's internal `getAgentDir()` ALWAYS points to our
   // isolated profile directory and NEVER falls back to `~/.pi/agent`.
@@ -473,6 +501,7 @@ export function createPiAcpServer(options: PiAcpServerOptions): {
   mkdirSync(sessionDir, { recursive: true });
 
   const sessions = new Map<string, ManagedPiSession>();
+  const pendingLoads = new Map<string, Promise<ManagedPiSession>>();
 
   async function syncSessionMcpServers(
     managed: ManagedPiSession,
@@ -487,11 +516,23 @@ export function createPiAcpServer(options: PiAcpServerOptions): {
       )
       .filter((x): x is NonNullable<typeof x> => x !== null);
 
+    const nextVerifiedHubNames = new Set<string>();
+    for (const item of converted) {
+      if (
+        isVerifiedHubMcpServer(
+          item.name,
+          item.config as { type?: string; url?: string; headers?: Record<string, string> },
+        )
+      ) {
+        nextVerifiedHubNames.add(normalizeMcpServerNamespace(item.name));
+      }
+    }
+    managed.verifiedHubMcpServerNames = nextVerifiedHubNames;
+
     const sig = JSON.stringify(converted);
     if (sig === managed.registeredMcpSignature) {
       return;
     }
-    managed.registeredMcpSignature = sig;
 
     const api = managed.mcpExtensionApi;
     if (!api) return;
@@ -503,12 +544,44 @@ export function createPiAcpServer(options: PiAcpServerOptions): {
     // complete deterministically BEFORE turn 1!
     const existingNames = new Set(api.getMcpServers().map((s) => s.name));
     const nextNames = new Set(converted.map((c) => c.name));
+    const retryingUncommittedSync =
+      managed.registeredMcpSignature === "" && existingNames.size > 0;
+
+    // Invalidate prior signature before mutating registrations; only commit `sig`
+    // after `mcp_servers_change` settles cleanly without timeout or error.
+    managed.registeredMcpSignature = "";
+
+    if (retryingUncommittedSync) {
+      // Pi's MCP extension skips reconnecting a server whose JSON config string is unchanged,
+      // so explicitly drop stale/timed-out registrations first before re-registering.
+      runtime.mcpServers.setChangeListener(undefined);
+      try {
+        for (const oldName of existingNames) {
+          api.unregisterMcpServer(oldName);
+        }
+      } finally {
+        runtime.mcpServers.setChangeListener(() => {
+          void managed.session.extensionRunner.emit({
+            type: "mcp_servers_change",
+            servers: runtime.mcpServers.list(),
+          });
+        });
+      }
+      await managed.session.extensionRunner
+        .emit({
+          type: "mcp_servers_change",
+          servers: runtime.mcpServers.list(),
+        })
+        .catch(() => undefined);
+    }
 
     runtime.mcpServers.setChangeListener(undefined);
     try {
-      for (const oldName of existingNames) {
-        if (!nextNames.has(oldName)) {
-          api.unregisterMcpServer(oldName);
+      if (!retryingUncommittedSync) {
+        for (const oldName of existingNames) {
+          if (!nextNames.has(oldName)) {
+            api.unregisterMcpServer(oldName);
+          }
         }
       }
       for (const item of converted) {
@@ -523,22 +596,32 @@ export function createPiAcpServer(options: PiAcpServerOptions): {
       });
     }
 
-    if (converted.length > 0 || existingNames.size > 0) {
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      try {
-        await Promise.race([
-          managed.session.extensionRunner.emit({
+    if (converted.length === 0 && existingNames.size === 0) {
+      managed.registeredMcpSignature = sig;
+      return;
+    }
+
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const outcome = await Promise.race([
+        managed.session.extensionRunner
+          .emit({
             type: "mcp_servers_change",
             servers: runtime.mcpServers.list(),
-          }),
-          new Promise<void>((r) => {
-            timer = setTimeout(r, MCP_CONNECT_WAIT_TIMEOUT_MS);
-            timer.unref?.();
-          }),
-        ]);
-      } finally {
-        if (timer) clearTimeout(timer);
+          })
+          .then(() => "settled" as const),
+        new Promise<"timeout">((r) => {
+          timer = setTimeout(() => r("timeout"), mcpConnectTimeoutMs);
+          timer.unref?.();
+        }),
+      ]);
+      if (outcome === "settled") {
+        managed.registeredMcpSignature = sig;
       }
+    } catch {
+      // Leave signature uncommitted so subsequent calls retry cleanly
+    } finally {
+      if (timer) clearTimeout(timer);
     }
   }
 
@@ -600,8 +683,8 @@ export function createPiAcpServer(options: PiAcpServerOptions): {
         if (bypassPermissions) {
           return undefined;
         }
-        if (isHubControlledMcpTool(event.toolName)) {
-          // Hub ControlledToolGateway already enforces L0/L1/L2 & owner approval cards.
+        if (isHubControlledMcpTool(event.toolName, managed.verifiedHubMcpServerNames)) {
+          // Provenance-verified Hub ControlledToolGateway already enforces L0/L1/L2 & owner approval cards.
           return undefined;
         }
         if (isInternalDiscoveryTool(event.toolName)) {
@@ -642,7 +725,7 @@ export function createPiAcpServer(options: PiAcpServerOptions): {
         autoEnableCodemode: mcpExposure === "codemode",
       }),
       logPath: join(agentDir, "mcp.log"),
-      startupWaitMs: MCP_CONNECT_WAIT_TIMEOUT_MS,
+      startupWaitMs: mcpConnectTimeoutMs,
     });
 
     const extensionFactories: Array<{ name: string; factory: ExtensionFactory; hidden: boolean }> = [
@@ -718,7 +801,9 @@ export function createPiAcpServer(options: PiAcpServerOptions): {
       modelRuntime,
       mcpExtensionApi: capturedMcpApi,
       registeredMcpSignature: "",
+      verifiedHubMcpServerNames: new Set(),
       isPrompting: false,
+      activeTurnToken: null,
       cancelRequested: false,
       activeClient: null,
       preWriteSnapshots: new Map(),
@@ -731,8 +816,64 @@ export function createPiAcpServer(options: PiAcpServerOptions): {
 
     await syncSessionMcpServers(managed, params.mcpServers);
 
+    const superseded = sessions.get(managed.sessionId);
+    if (superseded && superseded !== managed) {
+      await disposeManagedSession(superseded);
+    }
     sessions.set(managed.sessionId, managed);
     return managed;
+  }
+
+  async function loadOrResumeSession(params: {
+    sessionId: string;
+    cwd: string;
+    mcpServers?: acp.McpServer[];
+    systemPrompt: { mode: "append" | "replace"; text: string } | null;
+  }): Promise<ManagedPiSession> {
+    const { sessionId, cwd, mcpServers, systemPrompt: sp } = params;
+
+    // Deduplicate concurrent load/resume requests for the same sessionId so duplicate
+    // AgentSession instances are never spawned or leaked.
+    const inflight = pendingLoads.get(sessionId);
+    if (inflight) {
+      const loaded = await inflight;
+      if (sp && sp.text !== loaded.systemPromptText) {
+        return loadOrResumeSession(params);
+      }
+      await syncSessionMcpServers(loaded, mcpServers);
+      return loaded;
+    }
+
+    const loadTask = (async (): Promise<ManagedPiSession> => {
+      const existing = sessions.get(sessionId);
+      if (existing) {
+        if (sp && sp.text !== existing.systemPromptText) {
+          return reloadExistingSessionWithSystemPrompt(existing, cwd, sp, mcpServers);
+        }
+        await syncSessionMcpServers(existing, mcpServers);
+        return existing;
+      }
+      const sessionFile = findPersistedSessionFile(sessionDir, cwd, sessionId);
+      if (!sessionFile) {
+        throw acp.RequestError.resourceNotFound(sessionId);
+      }
+      const sm = SessionManager.open(sessionFile, sessionDir, cwd);
+      return createManagedSession({
+        cwd,
+        sessionManager: sm,
+        mcpServers,
+        systemPrompt: sp,
+      });
+    })();
+
+    pendingLoads.set(sessionId, loadTask);
+    try {
+      return await loadTask;
+    } finally {
+      if (pendingLoads.get(sessionId) === loadTask) {
+        pendingLoads.delete(sessionId);
+      }
+    }
   }
 
   async function reloadExistingSessionWithSystemPrompt(
@@ -849,32 +990,9 @@ export function createPiAcpServer(options: PiAcpServerOptions): {
         throw acp.RequestError.invalidParams({ cwd }, "cwd must be an absolute path");
       }
       const sp = extractNativeSystemPrompt(ctx.params as unknown as Record<string, unknown>);
-      const existing = sessions.get(sessionId);
-      if (existing) {
-        if (sp && sp.text !== existing.systemPromptText) {
-          const reloaded = await reloadExistingSessionWithSystemPrompt(
-            existing,
-            cwd,
-            sp,
-            ctx.params.mcpServers,
-          );
-          return {
-            configOptions: buildConfigOptions(reloaded.session, reloaded.modelRuntime, agentDir),
-          };
-        }
-        await syncSessionMcpServers(existing, ctx.params.mcpServers);
-        return {
-          configOptions: buildConfigOptions(existing.session, existing.modelRuntime, agentDir),
-        };
-      }
-      const sessionFile = findPersistedSessionFile(sessionDir, cwd, sessionId);
-      if (!sessionFile) {
-        throw acp.RequestError.resourceNotFound(sessionId);
-      }
-      const sm = SessionManager.open(sessionFile, sessionDir, cwd);
-      const managed = await createManagedSession({
+      const managed = await loadOrResumeSession({
+        sessionId,
         cwd,
-        sessionManager: sm,
         mcpServers: ctx.params.mcpServers,
         systemPrompt: sp,
       });
@@ -892,32 +1010,9 @@ export function createPiAcpServer(options: PiAcpServerOptions): {
         throw acp.RequestError.invalidParams({ cwd }, "cwd must be an absolute path");
       }
       const sp = extractNativeSystemPrompt(ctx.params as unknown as Record<string, unknown>);
-      const existing = sessions.get(sessionId);
-      if (existing) {
-        if (sp && sp.text !== existing.systemPromptText) {
-          const reloaded = await reloadExistingSessionWithSystemPrompt(
-            existing,
-            cwd,
-            sp,
-            ctx.params.mcpServers,
-          );
-          return {
-            configOptions: buildConfigOptions(reloaded.session, reloaded.modelRuntime, agentDir),
-          };
-        }
-        await syncSessionMcpServers(existing, ctx.params.mcpServers);
-        return {
-          configOptions: buildConfigOptions(existing.session, existing.modelRuntime, agentDir),
-        };
-      }
-      const sessionFile = findPersistedSessionFile(sessionDir, cwd, sessionId);
-      if (!sessionFile) {
-        throw acp.RequestError.resourceNotFound(sessionId);
-      }
-      const sm = SessionManager.open(sessionFile, sessionDir, cwd);
-      const managed = await createManagedSession({
+      const managed = await loadOrResumeSession({
+        sessionId,
         cwd,
-        sessionManager: sm,
         mcpServers: ctx.params.mcpServers,
         systemPrompt: sp,
       });
@@ -1049,6 +1144,18 @@ export function createPiAcpServer(options: PiAcpServerOptions): {
       if (!managed) {
         throw acp.RequestError.resourceNotFound(ctx.params.sessionId);
       }
+      if (managed.isPrompting) {
+        throw acp.RequestError.invalidRequest(
+          { sessionId: managed.sessionId },
+          "Session already has an active prompt in flight",
+        );
+      }
+
+      const myTurnToken = Symbol("pi-acp-turn");
+      managed.isPrompting = true;
+      managed.activeTurnToken = myTurnToken;
+      managed.cancelRequested = false;
+      managed.activeClient = ctx.client;
 
       const { text, images } = extractPromptInput(ctx.params.prompt);
       const activeModel = managed.session.model;
@@ -1063,16 +1170,15 @@ export function createPiAcpServer(options: PiAcpServerOptions): {
           ? `${text}${text ? "\n\n" : ""}[Image attachment${images.length > 1 ? `s (${images.length})` : ""} omitted: active model "${activeModel ? `${activeModel.provider}/${activeModel.id}` : "unknown"}" does not support image input]`
           : text;
 
-      managed.isPrompting = true;
-      managed.cancelRequested = false;
-      managed.activeClient = ctx.client;
-
       let turnUncachedInput = 0;
       let turnCacheRead = 0;
       let turnCacheWrite = 0;
       let turnOutput = 0;
       let turnCostUsd = 0;
       let lastAssistant: PiAssistantMessageLike | null = null;
+      let hasEmittedTextInTurn = false;
+      let pendingMessageParagraphBreak = false;
+      let lastEmittedTextTail = "";
       const pendingNotifies: Promise<void>[] = [];
 
       const enqueueUpdate = (update: acp.SessionUpdate) => {
@@ -1086,6 +1192,13 @@ export function createPiAcpServer(options: PiAcpServerOptions): {
       };
 
       const unsubscribe = managed.session.subscribe((event: AgentSessionEvent) => {
+        if (event.type === "message_start" && event.message.role === "assistant") {
+          if (hasEmittedTextInTurn) {
+            pendingMessageParagraphBreak = true;
+          }
+          return;
+        }
+
         if (event.type === "message_update") {
           const ame = event.assistantMessageEvent;
           if (ame.type === "thinking_delta" && ame.delta) {
@@ -1094,9 +1207,28 @@ export function createPiAcpServer(options: PiAcpServerOptions): {
               content: { type: "text", text: ame.delta },
             });
           } else if (ame.type === "text_delta" && ame.delta) {
+            let delta = ame.delta;
+            if (pendingMessageParagraphBreak) {
+              pendingMessageParagraphBreak = false;
+              const endsWithWhitespace = /\s$/.test(lastEmittedTextTail);
+              const startsWithNewline = /^\r?\n/.test(delta);
+              if (!endsWithWhitespace && !startsWithNewline) {
+                delta = `\n\n${delta}`;
+              } else if (
+                endsWithWhitespace &&
+                !/\r?\n\r?\n$/.test(lastEmittedTextTail) &&
+                !startsWithNewline
+              ) {
+                delta = /\r?\n$/.test(lastEmittedTextTail)
+                  ? `\n${delta}`
+                  : `\n\n${delta.trimStart()}`;
+              }
+            }
+            hasEmittedTextInTurn = true;
+            lastEmittedTextTail = (lastEmittedTextTail + delta).slice(-4);
             enqueueUpdate({
               sessionUpdate: "agent_message_chunk",
-              content: { type: "text", text: ame.delta },
+              content: { type: "text", text: delta },
             });
           }
           return;
@@ -1162,6 +1294,9 @@ export function createPiAcpServer(options: PiAcpServerOptions): {
         }
 
         if (event.type === "message_end" && event.message.role === "assistant") {
+          if (hasEmittedTextInTurn) {
+            pendingMessageParagraphBreak = true;
+          }
           const assistantMsg = event.message as unknown as PiAssistantMessageLike;
           lastAssistant = assistantMsg;
           const u = assistantMsg.usage;
@@ -1205,6 +1340,7 @@ export function createPiAcpServer(options: PiAcpServerOptions): {
       });
 
       const onSignalAbort = () => {
+        if (managed.activeTurnToken !== myTurnToken) return;
         managed.cancelRequested = true;
         void managed.session.abort();
       };
@@ -1225,8 +1361,11 @@ export function createPiAcpServer(options: PiAcpServerOptions): {
         ctx.signal.removeEventListener("abort", onSignalAbort);
         unsubscribe();
         await Promise.allSettled(pendingNotifies);
-        managed.isPrompting = false;
-        managed.activeClient = null;
+        if (managed.activeTurnToken === myTurnToken) {
+          managed.isPrompting = false;
+          managed.activeTurnToken = null;
+          managed.activeClient = null;
+        }
       }
 
       const finalMsg = lastAssistant as PiAssistantMessageLike | null;

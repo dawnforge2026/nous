@@ -9,8 +9,11 @@ export {
 export {
   buildStructuredToolMeta,
   extractEditPairs,
+  extractMcpToolServerNamespace,
   isHubControlledMcpTool,
   isInternalDiscoveryTool,
+  isVerifiedHubMcpServer,
+  normalizeMcpServerNamespace,
   requestAcpToolPermission,
   type AcpToolKind,
   type PermissionRequestResult,
@@ -18,6 +21,7 @@ export {
 } from "./permission-bridge.js";
 export {
   createPiAcpServer,
+  findPersistedSessionFile,
   PI_ACP_SERVER_VERSION,
   PI_SDK_VERSION,
   resolvePiModelById,

@@ -89,14 +89,21 @@ export function isPathPlatformCompatible(platform: string, candidate: string): b
   return true;
 }
 
-export function slugifyBranchSegment(input: string): string {
-  const clean = input
+export function slugifyBranchSegment(input: string, maxLen = 48): string {
+  const limit = Math.max(1, Math.trunc(maxLen));
+  let clean = input
     .trim()
     .toLowerCase()
     .replace(/[^a-z0-9._-]+/g, "-")
-    .replace(/^-+|-+$/g, "")
-    .slice(0, 48);
-  return clean || `wt-${Date.now().toString(36)}`;
+    .replace(/\.{2,}/g, ".")
+    .replace(/-{2,}/g, "-")
+    .replace(/^[._-]+|[._-]+$/g, "")
+    .slice(0, limit)
+    .replace(/^[._-]+|[._-]+$/g, "");
+  while (clean.endsWith(".lock")) {
+    clean = clean.slice(0, -".lock".length).replace(/^[._-]+|[._-]+$/g, "");
+  }
+  return clean || `wt-${Date.now().toString(36).slice(-Math.min(limit, 8))}`;
 }
 
 export function assertSafeGitRef(ref: string, label = "git ref"): string {
@@ -119,6 +126,7 @@ export function assertSafeGitRef(ref: string, label = "git ref"): string {
       `Invalid ${label} "${trimmed}": must not start with "-"`,
     );
   }
+  const segments = trimmed.split("/");
   if (
     trimmed.includes("..") ||
     trimmed.includes(":") ||
@@ -127,7 +135,9 @@ export function assertSafeGitRef(ref: string, label = "git ref"): string {
     trimmed.includes("//") ||
     trimmed.startsWith("/") ||
     trimmed.endsWith("/") ||
-    trimmed.endsWith(".lock")
+    trimmed.endsWith(".") ||
+    trimmed.endsWith(".lock") ||
+    segments.some((seg) => seg.startsWith(".") || seg.endsWith(".") || seg.endsWith(".lock"))
   ) {
     throw new GuardrailError(
       "INVALID_GIT_REF",

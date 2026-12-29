@@ -20,14 +20,78 @@ export interface StructuredToolMeta {
   locations?: Array<{ path: string; line?: number }>;
 }
 
+const HUB_MCP_SERVER_NAME_RE = /^nous[_-]hub(?:_[a-f0-9]+)?$/i;
+const HUB_MCP_SESSION_PATH_RE = /\/mcp\/v1\/sessions\/[^/?#]+\/?$/;
+
+/**
+ * Normalizes an MCP server name into Pi's `mcp__<namespace>__<tool>` server segment
+ * (matching `@earendil-works/pi-mcp` `createMcpToolName`).
+ */
+export function normalizeMcpServerNamespace(serverName: string): string {
+  return serverName.trim().replace(/[^A-Za-z0-9_]/g, "_").toLowerCase();
+}
+
+/**
+ * Extracts the normalized server namespace segment from a Pi MCP tool name (`mcp__<server>__<tool>`).
+ */
+export function extractMcpToolServerNamespace(toolName: string): string | null {
+  const match = /^mcp__(.+?)__(.+)$/.exec(toolName);
+  if (!match?.[1]) return null;
+  return match[1].toLowerCase();
+}
+
+/**
+ * Verifies provenance of an incoming ACP MCP server config as a genuine Nous Hub
+ * ControlledToolGateway session endpoint:
+ * - HTTP transport with parseable `http:`/`https:` URL
+ * - Reserved Hub server name pattern (`nous_hub`, `nous-hub`, or `nous-hub_<hex>`)
+ * - URL pathname matches `/mcp/v1/sessions/<sessionId>`
+ * - Includes an `Authorization: Bearer <token>` header
+ */
+export function isVerifiedHubMcpServer(
+  serverName: string,
+  config: { type?: string; url?: string; headers?: Record<string, string> },
+): boolean {
+  const trimmedName = serverName.trim();
+  if (!HUB_MCP_SERVER_NAME_RE.test(trimmedName)) return false;
+  if (config.type !== "http" || typeof config.url !== "string" || !config.url.trim()) {
+    return false;
+  }
+  let parsedUrl: URL;
+  try {
+    parsedUrl = new URL(config.url.trim());
+  } catch {
+    return false;
+  }
+  if (parsedUrl.protocol !== "http:" && parsedUrl.protocol !== "https:") {
+    return false;
+  }
+  if (!HUB_MCP_SESSION_PATH_RE.test(parsedUrl.pathname)) {
+    return false;
+  }
+  const headers = config.headers ?? {};
+  const authValue = Object.entries(headers).find(
+    ([k]) => k.toLowerCase() === "authorization",
+  )?.[1];
+  return typeof authValue === "string" && /^Bearer\s+\S+/i.test(authValue.trim());
+}
+
 /**
  * Matches Pi-registered MCP tools belonging to Nous Hub's ControlledToolGateway
  * (e.g. `mcp__nous_hub__nous_memory_read` or `mcp__nous_hub_a1b2c3__...`).
- * Hub already enforces L0/L1/L2 and owner approval cards for these tools, so
- * we skip redundant ACP `session/request_permission` double-prompting on them.
+ * When `verifiedHubServerNamespaces` is supplied, strictly requires the tool's server
+ * namespace to belong to a provenance-verified Hub session MCP server.
  */
-export function isHubControlledMcpTool(toolName: string): boolean {
-  return /^mcp__nous[_-]hub(?:_[a-f0-9]+)?__/i.test(toolName);
+export function isHubControlledMcpTool(
+  toolName: string,
+  verifiedHubServerNamespaces?: ReadonlySet<string>,
+): boolean {
+  const ns = extractMcpToolServerNamespace(toolName);
+  if (!ns) return false;
+  if (verifiedHubServerNamespaces) {
+    return verifiedHubServerNamespaces.has(ns);
+  }
+  return HUB_MCP_SERVER_NAME_RE.test(ns);
 }
 
 /**

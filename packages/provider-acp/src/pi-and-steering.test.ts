@@ -1,7 +1,7 @@
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import type { CanonicalTurnEvent } from "@nous/protocol";
@@ -181,6 +181,41 @@ describe("buildPiAcpLaunchConfig & discoverInstalledAcpProviders (pi-acp)", () =
     expect(pi.extraEnv?.PI_SKIP_VERSION_CHECK).toBe("1");
     expect(pi.sandboxAllowWriteDirs).toContain(profilePiDir);
     expect(pi.cliBypassArgs).toEqual(["--bypass-permissions"]);
+  });
+
+  it("gives explicit piAgentDir strict precedence over conflicting --agent-dir flags and PI_CODING_AGENT_DIR", () => {
+    const dirA = resolve(join(tmpdir(), "nous-pi-explicit-a"));
+    const dirB = resolve(join(tmpdir(), "nous-pi-conflicting-b"));
+    const dirC = resolve(join(tmpdir(), "nous-pi-conflicting-c"));
+    const fakeBin = join(tmpdir(), "nous-pi-acp");
+
+    const providers = discoverInstalledAcpProviders({
+      lookupExecutable: () => null,
+      customProviders: [
+        {
+          id: "pi-acp",
+          command: fakeBin,
+          args: ["--agent-dir", dirB, `--agent-dir=${dirC}`, "--mcp-exposure", "direct"],
+          extraEnv: { PI_CODING_AGENT_DIR: dirB, CUSTOM_KEEP: "yes" },
+          piAgentDir: dirA,
+        },
+      ],
+    });
+    expect(providers).toHaveLength(1);
+    const pi = providers[0]!;
+    const args = pi.args ?? [];
+    const agentDirFlagCount = args.filter((a) => a === "--agent-dir" || a.startsWith("--agent-dir=")).length;
+    expect(agentDirFlagCount).toBe(1);
+    expect(args).toContain("--agent-dir");
+    expect(args).toContain(dirA);
+    expect(args).not.toContain(dirB);
+    expect(args).not.toContain(dirC);
+    expect(args).not.toContain(`--agent-dir=${dirC}`);
+    expect(args).toContain("--mcp-exposure");
+    expect(args).toContain("direct");
+    expect(pi.extraEnv?.PI_CODING_AGENT_DIR).toBe(dirA);
+    expect(pi.extraEnv?.CUSTOM_KEEP).toBe("yes");
+    expect(pi.sandboxAllowWriteDirs).toContain(dirA);
   });
 });
 

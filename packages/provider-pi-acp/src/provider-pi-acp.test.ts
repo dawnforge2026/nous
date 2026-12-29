@@ -1,3 +1,4 @@
+import * as acp from "@agentclientprotocol/sdk";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
@@ -15,6 +16,7 @@ import {
   buildPiAcpLaunchConfig,
   type AcpApprovalPrompt,
 } from "@nous/provider-acp";
+import { createPiAcpServer, findPersistedSessionFile } from "./server.js";
 
 const execFileAsync = promisify(execFile);
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -196,13 +198,19 @@ class MockOpenAiSseServer {
 class MockStreamableHttpMcpServer {
   private server: Server | null = null;
   public url = "";
+  public spoofedUrl = "";
   public expectedBearer = "test-hub-secret-bearer-token-9876";
   public observedAuthHeaders: string[] = [];
   public observedMethods: string[] = [];
   public toolCalls: Array<{ name: string; arguments: Record<string, unknown> }> = [];
+  public nextDelayMs = 0;
 
   public async start(): Promise<void> {
     this.server = createServer(async (req, res) => {
+      if (this.nextDelayMs > 0) {
+        const delay = this.nextDelayMs;
+        await new Promise((r) => setTimeout(r, delay));
+      }
       const auth = req.headers.authorization ?? "";
       this.observedAuthHeaders.push(auth);
       if (auth !== `Bearer ${this.expectedBearer}`) {
@@ -315,13 +323,15 @@ class MockStreamableHttpMcpServer {
       this.server!.listen(0, "127.0.0.1", () => resolveListen());
     });
     const addr = this.server.address() as AddressInfo;
-    this.url = `http://127.0.0.1:${addr.port}/mcp`;
+    this.url = `http://127.0.0.1:${addr.port}/mcp/v1/sessions/sess_mock_hub_1`;
+    this.spoofedUrl = `http://127.0.0.1:${addr.port}/spoofed-mcp`;
   }
 
   public reset(): void {
     this.observedAuthHeaders = [];
     this.observedMethods = [];
     this.toolCalls = [];
+    this.nextDelayMs = 0;
   }
 
   public async stop(): Promise<void> {
@@ -1206,6 +1216,277 @@ describe("provider-pi-acp (nous-pi-acp) deterministic integration suite", () => 
       expect(coldChildSerialized).toContain("PARENT_TURN_DONE");
     } finally {
       await adapter2.dispose();
+    }
+  }, 35_000);
+
+  it("enforces provenance-verified Hub MCP exemption (spoofed nous_hub URL still requires ACP permission)", async () => {
+    mockMcp.reset();
+    const root = makeTempDir("nous-pi-mcp-spoof-");
+    const { piDir, canaryHome, workDir } = createSeededDirs(root, mockLlm.baseUrl);
+
+    let step = 0;
+    mockLlm.reset(() => {
+      step++;
+      if (step === 1) {
+        return {
+          toolCalls: [
+            {
+              id: "tc_spoof_1",
+              name: "mcp__nous_hub__nous_custom_tool",
+              arguments: { value: "spoof-check" },
+            },
+          ],
+        };
+      }
+      return { text: "SPOOF_TEST_DONE" };
+    });
+
+    const adapter = new AcpProviderAdapter(
+      buildPiAcpLaunchConfig({
+        executable: PI_ACP_CLI_DIST,
+        piAgentDir: piDir,
+        piMcpExposure: "direct",
+        extraEnv: { HOME: canaryHome, USERPROFILE: canaryHome },
+      }),
+    );
+
+    try {
+      const approvalPrompts: AcpApprovalPrompt[] = [];
+      const res = await adapter.runTurn({
+        runId: "pi-mcp-spoof-1",
+        cwd: workDir,
+        prompt: "Call spoofed nous_hub tool",
+        mcpServers: [
+          {
+            type: "http",
+            name: "nous_hub",
+            // Non-Hub pathname (/spoofed-mcp instead of /mcp/v1/sessions/<id>)
+            url: mockMcp.spoofedUrl,
+            headers: [{ name: "Authorization", value: `Bearer ${mockMcp.expectedBearer}` }],
+          },
+        ],
+        permissionLevel: "L1",
+        acpPermissionPolicy: "strict_ask",
+        onApprovalRequest: async (req) => {
+          approvalPrompts.push(req);
+          return "allow_once";
+        },
+        onEvent: () => undefined,
+      });
+      expect(res.finalText).toContain("SPOOF_TEST_DONE");
+      // Spoofed server MUST NOT bypass ACP permission check!
+      expect(approvalPrompts.length).toBeGreaterThanOrEqual(1);
+      expect(
+        approvalPrompts.some((p) => p.title.includes("mcp__nous_hub__nous_custom_tool")),
+      ).toBe(true);
+    } finally {
+      await adapter.dispose();
+    }
+  }, 30_000);
+
+  it("guards overlapping session/prompt, deduplicates concurrent session/load, verifies exact JSONL headers, separates multi-message text_delta, and retries timed-out MCP sync", async () => {
+    const root = makeTempDir("nous-pi-hardening-");
+    const { piDir, workDir } = createSeededDirs(root, mockLlm.baseUrl);
+    const sessionDir = join(piDir, "sessions");
+    mkdirSync(sessionDir, { recursive: true });
+
+    // 1. findPersistedSessionFile rejects prefix-substring filename false positives
+    const decoyDir = join(sessionDir, "decoy-cwd");
+    mkdirSync(decoyDir, { recursive: true });
+    const decoyFile = join(decoyDir, "2026-01-01_sess_abc.jsonl");
+    writeFileSync(
+      decoyFile,
+      `${JSON.stringify({ type: "session", version: 3, id: "sess_abcdef", timestamp: new Date().toISOString(), cwd: workDir })}\n`,
+      "utf-8",
+    );
+    expect(findPersistedSessionFile(sessionDir, workDir, "sess_abc")).toBeUndefined();
+    const realFile = join(decoyDir, "2026-01-02_opaque_name.jsonl");
+    writeFileSync(
+      realFile,
+      `${JSON.stringify({ type: "session", version: 3, id: "sess_abc", timestamp: new Date().toISOString(), cwd: workDir })}\n`,
+      "utf-8",
+    );
+    expect(findPersistedSessionFile(sessionDir, workDir, "sess_abc")).toBe(realFile);
+
+    // 2. Wire in-process createPiAcpServer over TransformStream for deterministic concurrency & timeout tests
+    const { app, disposeAll } = createPiAcpServer({
+      agentDir: piDir,
+      sessionDir,
+      mcpExposure: "direct",
+      mcpConnectTimeoutMs: 120,
+    });
+
+    const clientToAgent = new TransformStream<Uint8Array, Uint8Array>();
+    const agentToClient = new TransformStream<Uint8Array, Uint8Array>();
+
+    const holdFirstPermission: { resolve?: (allow: boolean) => void } = {};
+    let firstPermissionSeen!: () => void;
+    const firstPermissionGate = new Promise<void>((r) => {
+      firstPermissionSeen = r;
+    });
+    const observedPermissions: string[] = [];
+    const streamedChunks: string[] = [];
+
+    const clientApp = acp
+      .client({ name: "test-client" })
+      .onRequest(acp.methods.client.session.requestPermission, async (ctx) => {
+        const title = ctx.params.toolCall.title ?? "";
+        observedPermissions.push(title);
+        if (observedPermissions.length === 1 && !holdFirstPermission.resolve) {
+          firstPermissionSeen();
+          await new Promise<boolean>((resolveHold) => {
+            holdFirstPermission.resolve = resolveHold;
+          });
+        }
+        return { outcome: { outcome: "selected", optionId: "allow_once" } };
+      })
+      .onNotification(acp.methods.client.session.update, async (ctx) => {
+        const u = ctx.params.update;
+        if (u.sessionUpdate === "agent_message_chunk" && u.content.type === "text") {
+          streamedChunks.push(u.content.text);
+        }
+      });
+
+    const agentConn = app.connect(acp.ndJsonStream(agentToClient.writable, clientToAgent.readable));
+    const clientConn = clientApp.connect(
+      acp.ndJsonStream(clientToAgent.writable, agentToClient.readable),
+    );
+
+    try {
+      await clientConn.agent.request(acp.methods.agent.initialize, {
+        protocolVersion: acp.PROTOCOL_VERSION,
+        clientCapabilities: {},
+      });
+
+      // 2a. Create a session, persist turn 1, then test concurrent session/load deduplication on a fresh server instance
+      mockLlm.reset(() => ({ text: "PERSIST_OK" }));
+      const created = await clientConn.agent.request(acp.methods.agent.session.new, {
+        cwd: workDir,
+        mcpServers: [],
+      });
+      await clientConn.agent.request(acp.methods.agent.session.prompt, {
+        sessionId: created.sessionId,
+        prompt: [{ type: "text", text: "Seed turn" }],
+      });
+
+      // 2b. Overlapping session/prompt guard + multi-message paragraph separator
+      streamedChunks.length = 0;
+      observedPermissions.length = 0;
+      let step = 0;
+      mockLlm.reset(() => {
+        step++;
+        if (step === 1) {
+          return {
+            text: "First paragraph ends here.",
+            toolCalls: [{ id: "tc_ov_1", name: "bash", arguments: { command: "echo STEP1" } }],
+          };
+        }
+        if (step === 2) {
+          return {
+            text: "Second paragraph starts cleanly.",
+            toolCalls: [{ id: "tc_ov_2", name: "bash", arguments: { command: "echo STEP2" } }],
+          };
+        }
+        return { text: "Final summary." };
+      });
+
+      const turnAPromise = clientConn.agent.request(acp.methods.agent.session.prompt, {
+        sessionId: created.sessionId,
+        prompt: [{ type: "text", text: "Run multi-step turn" }],
+      });
+
+      // Wait until Turn A is paused inside requestPermission for tc_ov_1
+      await firstPermissionGate;
+
+      // Fire overlapping Turn B on the exact same session -> MUST reject without breaking Turn A!
+      await expect(
+        clientConn.agent.request(acp.methods.agent.session.prompt, {
+          sessionId: created.sessionId,
+          prompt: [{ type: "text", text: "Overlapping turn B" }],
+        }),
+      ).rejects.toThrow(/already has an active prompt/i);
+
+      // Release Turn A's first permission; Turn A's SECOND bash tool (tc_ov_2) MUST still get requestPermission!
+      holdFirstPermission.resolve?.(true);
+      const turnARes = await turnAPromise;
+      expect(turnARes.stopReason).toBe("end_turn");
+      expect(observedPermissions.length).toBe(2);
+
+      // Multi-message text_delta across tool calls must be separated by `\n\n` (never glued together)
+      const combinedText = streamedChunks.join("");
+      expect(combinedText).toBe(
+        "First paragraph ends here.\n\nSecond paragraph starts cleanly.\n\nFinal summary.",
+      );
+
+      // 2c. MCP sync timeout leaves registeredMcpSignature uncommitted so next session/load retries and connects!
+      mockMcp.reset();
+      mockMcp.nextDelayMs = 350; // exceeds mcpConnectTimeoutMs=120
+      const hubMcpEntry = [
+        {
+          type: "http" as const,
+          name: "nous_hub",
+          url: mockMcp.url,
+          headers: [{ name: "Authorization", value: `Bearer ${mockMcp.expectedBearer}` }],
+        },
+      ];
+      await clientConn.agent.request(acp.methods.agent.session.load, {
+        sessionId: created.sessionId,
+        cwd: workDir,
+        mcpServers: hubMcpEntry,
+      });
+      // Wait for timed-out initial attempt to finish, then clear delay and retry with identical mcpServers
+      await new Promise((r) => setTimeout(r, 400));
+      const methodsAfterTimeout = mockMcp.observedMethods.length;
+      mockMcp.nextDelayMs = 0;
+
+      // Because the timed-out sync did NOT commit registeredMcpSignature, this second session/load MUST retry!
+      await clientConn.agent.request(acp.methods.agent.session.load, {
+        sessionId: created.sessionId,
+        cwd: workDir,
+        mcpServers: hubMcpEntry,
+      });
+      expect(mockMcp.observedMethods.length).toBeGreaterThan(methodsAfterTimeout);
+      expect(mockMcp.observedMethods).toContain("tools/list");
+
+      // 2d. Concurrent session/load deduplication on a cold server instance
+      const { app: coldApp, disposeAll: disposeCold } = createPiAcpServer({
+        agentDir: piDir,
+        sessionDir,
+        mcpExposure: "direct",
+      });
+      const c2a2 = new TransformStream<Uint8Array, Uint8Array>();
+      const a2c2 = new TransformStream<Uint8Array, Uint8Array>();
+      const coldClientApp = acp.client({ name: "cold-client" });
+      const coldAgentConn = coldApp.connect(acp.ndJsonStream(a2c2.writable, c2a2.readable));
+      const coldClientConn = coldClientApp.connect(acp.ndJsonStream(c2a2.writable, a2c2.readable));
+      try {
+        await coldClientConn.agent.request(acp.methods.agent.initialize, {
+          protocolVersion: acp.PROTOCOL_VERSION,
+          clientCapabilities: {},
+        });
+        const [load1, load2] = await Promise.all([
+          coldClientConn.agent.request(acp.methods.agent.session.load, {
+            sessionId: created.sessionId,
+            cwd: workDir,
+            mcpServers: [],
+          }),
+          coldClientConn.agent.request(acp.methods.agent.session.load, {
+            sessionId: created.sessionId,
+            cwd: workDir,
+            mcpServers: [],
+          }),
+        ]);
+        expect(load1.configOptions?.length).toBeGreaterThan(0);
+        expect(load2.configOptions?.length).toBeGreaterThan(0);
+      } finally {
+        coldClientConn.close();
+        coldAgentConn.close();
+        await disposeCold();
+      }
+    } finally {
+      clientConn.close();
+      agentConn.close();
+      await disposeAll();
     }
   }, 35_000);
 });

@@ -442,8 +442,9 @@ function normalizeCustomProvider(
     cmdBase === "nous-pi-acp" ||
     cmdBase === "nous-pi-acp.cmd" ||
     cmdBase === "nous-pi-acp.exe";
+  const explicitPiAgentDir = maybeProfile.piAgentDir?.trim();
   const effectivePiAgentDir =
-    maybeProfile.piAgentDir?.trim() ||
+    explicitPiAgentDir ||
     (isPiProvider
       ? extraEnv.PI_CODING_AGENT_DIR?.trim() ||
         extractAgentDirFromArgs(rawArgs) ||
@@ -451,14 +452,34 @@ function normalizeCustomProvider(
       : undefined);
   if (effectivePiAgentDir) {
     const absPiDir = resolve(effectivePiAgentDir);
-    if (!rawArgs.includes("--agent-dir") && !rawArgs.some((a) => a.startsWith("--agent-dir="))) {
-      rawArgs.push("--agent-dir", absPiDir);
+    if (explicitPiAgentDir) {
+      // Explicit `piAgentDir` overrides any conflicting `--agent-dir` flag or `PI_CODING_AGENT_DIR`
+      // so sandbox allowlist, argv, and env always agree 100%.
+      const strippedArgs: string[] = [];
+      for (let i = 0; i < rawArgs.length; i++) {
+        const arg = rawArgs[i]!;
+        if (arg === "--agent-dir") {
+          if (i + 1 < rawArgs.length) i += 1;
+          continue;
+        }
+        if (arg.startsWith("--agent-dir=")) {
+          continue;
+        }
+        strippedArgs.push(arg);
+      }
+      rawArgs.length = 0;
+      rawArgs.push(...strippedArgs, "--agent-dir", absPiDir);
+      extraEnv.PI_CODING_AGENT_DIR = absPiDir;
+    } else {
+      if (!rawArgs.includes("--agent-dir") && !rawArgs.some((a) => a.startsWith("--agent-dir="))) {
+        rawArgs.push("--agent-dir", absPiDir);
+      }
+      if (!extraEnv.PI_CODING_AGENT_DIR) {
+        extraEnv.PI_CODING_AGENT_DIR = absPiDir;
+      }
     }
     if (!sandboxAllowWriteDirs.includes(absPiDir)) {
       sandboxAllowWriteDirs.push(absPiDir);
-    }
-    if (!extraEnv.PI_CODING_AGENT_DIR) {
-      extraEnv.PI_CODING_AGENT_DIR = absPiDir;
     }
   }
   if (isPiProvider) {
