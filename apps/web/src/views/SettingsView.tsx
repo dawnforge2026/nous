@@ -311,9 +311,84 @@ export function SettingsView({
   const clientDevicesRef = useRef<ClientDeviceRecord[]>(clientDevices);
   clientDevicesRef.current = clientDevices;
 
+  // Cross-Hub isolation & per-section AbortController + monotonic sequence fencing
+  const hubUrlRef = useRef(hubUrl);
+  hubUrlRef.current = hubUrl;
+  const prevHubUrlRef = useRef(hubUrl);
+  const hooksCtrlRef = useRef<AbortController | null>(null);
+  const hooksSeqRef = useRef(0);
+  const relayCtrlRef = useRef<AbortController | null>(null);
+  const relaySeqRef = useRef(0);
+  const devicesCtrlRef = useRef<AbortController | null>(null);
+  const devicesSeqRef = useRef(0);
+  const quotaPolicyCtrlRef = useRef<AbortController | null>(null);
+  const quotaPolicySeqRef = useRef(0);
+  const pairingTicketSeqRef = useRef(0);
+
   useEffect(() => {
     setUrlDraft(hubUrl);
   }, [hubUrl]);
+
+  // Immediately wipe all Hub-scoped state & abort in-flight requests when switching Hub URLs
+  // (prevents Layer-4 E2EE relay leaks and cross-Hub mobile pairing QR / baseline toast bugs).
+  useEffect(() => {
+    if (prevHubUrlRef.current === hubUrl) return;
+    prevHubUrlRef.current = hubUrl;
+
+    hooksCtrlRef.current?.abort();
+    hooksCtrlRef.current = null;
+    hooksSeqRef.current += 1;
+
+    relayCtrlRef.current?.abort();
+    relayCtrlRef.current = null;
+    relaySeqRef.current += 1;
+
+    devicesCtrlRef.current?.abort();
+    devicesCtrlRef.current = null;
+    devicesSeqRef.current += 1;
+
+    quotaPolicyCtrlRef.current?.abort();
+    quotaPolicyCtrlRef.current = null;
+    quotaPolicySeqRef.current += 1;
+
+    pairingTicketSeqRef.current += 1;
+
+    setPairingTicket(null);
+    setPairingSecondsLeft(0);
+    setPairingUriCopied(false);
+    setPairingTicketBusy(false);
+    pairingBaselineDeviceIdsRef.current = new Set();
+
+    setClientDevices([]);
+    setDevicesLoading(false);
+    setDeviceRevokingId(null);
+
+    setHooksList([]);
+    setHookRuns([]);
+    setHooksLoading(false);
+
+    setRelayStatus(null);
+    setRelayPeers([]);
+    setRelayLoading(false);
+    setRelayRevokingId(null);
+    setShowPairPeerForm(false);
+    setPairLabelDraft("");
+    setPairKeyDraft("");
+
+    setClaudeOAuthManualCheckEnabled(false);
+    setQuotaPolicyLoading(false);
+    setQuotaPolicySaving(false);
+  }, [hubUrl]);
+
+  // Abort any in-flight manual or section fetches on unmount
+  useEffect(() => {
+    return () => {
+      hooksCtrlRef.current?.abort();
+      relayCtrlRef.current?.abort();
+      devicesCtrlRef.current?.abort();
+      quotaPolicyCtrlRef.current?.abort();
+    };
+  }, []);
 
   // Apply persisted UI density on mount & keep send-shortcut synced with composer pill
   useEffect(() => {
@@ -365,66 +440,119 @@ export function SettingsView({
     };
   }, [isDesktop, onWebBundleStatusChange]);
 
-  async function refreshHooksAndAudit(signal?: AbortSignal) {
-    if (!hubUrl) return;
+  async function refreshHooksAndAudit(externalSignal?: AbortSignal) {
+    const targetHubUrl = hubUrl;
+    if (!targetHubUrl) return;
+    hooksCtrlRef.current?.abort();
+    const ctrl = new AbortController();
+    hooksCtrlRef.current = ctrl;
+    const onExternalAbort = () => ctrl.abort();
+    if (externalSignal) {
+      if (externalSignal.aborted) {
+        ctrl.abort();
+        return;
+      }
+      externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+    }
+    const seq = ++hooksSeqRef.current;
     setHooksLoading(true);
     try {
       const [hooksRes, runsRes] = await Promise.all([
-        fetchHubHooks(hubUrl, signal),
-        fetchHubHookRuns(hubUrl, { limit: 50, signal }),
+        fetchHubHooks(targetHubUrl, ctrl.signal),
+        fetchHubHookRuns(targetHubUrl, { limit: 50, signal: ctrl.signal }),
       ]);
-      if (signal?.aborted) return;
+      if (ctrl.signal.aborted || seq !== hooksSeqRef.current || hubUrlRef.current !== targetHubUrl) {
+        return;
+      }
       setHooksList(hooksRes.hooks ?? []);
       setHookRuns(runsRes.runs ?? []);
     } catch {
       // Ignore transient fetch errors during hub switch
     } finally {
-      if (!signal?.aborted) setHooksLoading(false);
+      externalSignal?.removeEventListener("abort", onExternalAbort);
+      if (!ctrl.signal.aborted && seq === hooksSeqRef.current && hubUrlRef.current === targetHubUrl) {
+        setHooksLoading(false);
+      }
     }
   }
 
-  async function refreshRelayState(signal?: AbortSignal) {
-    if (!hubUrl) return;
+  async function refreshRelayState(externalSignal?: AbortSignal) {
+    const targetHubUrl = hubUrl;
+    if (!targetHubUrl) return;
+    relayCtrlRef.current?.abort();
+    const ctrl = new AbortController();
+    relayCtrlRef.current = ctrl;
+    const onExternalAbort = () => ctrl.abort();
+    if (externalSignal) {
+      if (externalSignal.aborted) {
+        ctrl.abort();
+        return;
+      }
+      externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+    }
+    const seq = ++relaySeqRef.current;
     setRelayLoading(true);
     try {
-      const status = await fetchRelayStatus(hubUrl, signal);
-      if (signal?.aborted) return;
+      const status = await fetchRelayStatus(targetHubUrl, ctrl.signal);
+      if (ctrl.signal.aborted || seq !== relaySeqRef.current || hubUrlRef.current !== targetHubUrl) {
+        return;
+      }
       setRelayStatus(status);
       if (status.allowed === true) {
-        const peersRes = await fetchRelayPeers(hubUrl, signal);
-        if (!signal?.aborted) {
+        const peersRes = await fetchRelayPeers(targetHubUrl, ctrl.signal);
+        if (!ctrl.signal.aborted && seq === relaySeqRef.current && hubUrlRef.current === targetHubUrl) {
           setRelayPeers(peersRes.peers ?? []);
         }
       } else {
         setRelayPeers([]);
       }
     } catch {
-      if (!signal?.aborted) {
+      if (!ctrl.signal.aborted && seq === relaySeqRef.current && hubUrlRef.current === targetHubUrl) {
         setRelayStatus(null);
         setRelayPeers([]);
       }
     } finally {
-      if (!signal?.aborted) setRelayLoading(false);
+      externalSignal?.removeEventListener("abort", onExternalAbort);
+      if (!ctrl.signal.aborted && seq === relaySeqRef.current && hubUrlRef.current === targetHubUrl) {
+        setRelayLoading(false);
+      }
     }
   }
 
-  async function refreshClientDevices(signal?: AbortSignal) {
-    if (!hubUrl) return;
+  async function refreshClientDevices(externalSignal?: AbortSignal) {
+    const targetHubUrl = hubUrl;
+    if (!targetHubUrl) return;
+    devicesCtrlRef.current?.abort();
+    const ctrl = new AbortController();
+    devicesCtrlRef.current = ctrl;
+    const onExternalAbort = () => ctrl.abort();
+    if (externalSignal) {
+      if (externalSignal.aborted) {
+        ctrl.abort();
+        return;
+      }
+      externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+    }
+    const seq = ++devicesSeqRef.current;
     setDevicesLoading(true);
     try {
-      const res = await fetchClientDevices(hubUrl, signal);
-      if (!signal?.aborted) {
+      const res = await fetchClientDevices(targetHubUrl, ctrl.signal);
+      if (!ctrl.signal.aborted && seq === devicesSeqRef.current && hubUrlRef.current === targetHubUrl) {
         setClientDevices(res.devices ?? []);
       }
     } catch {
       // Ignore transient fetch errors during hub switch
     } finally {
-      if (!signal?.aborted) setDevicesLoading(false);
+      externalSignal?.removeEventListener("abort", onExternalAbort);
+      if (!ctrl.signal.aborted && seq === devicesSeqRef.current && hubUrlRef.current === targetHubUrl) {
+        setDevicesLoading(false);
+      }
     }
   }
 
   useEffect(() => {
-    if (!hubUrl) return;
+    const targetHubUrl = hubUrl;
+    if (!targetHubUrl) return;
     const policy = shouldFetchSettingsSectionData(activeSection);
     if (!policy.fetchClientDevices && !policy.fetchHooksAndRelay) {
       return;
@@ -436,10 +564,19 @@ export function SettingsView({
     if (policy.fetchHooksAndRelay) {
       void refreshHooksAndAudit(ctrl.signal);
       void refreshRelayState(ctrl.signal);
+      quotaPolicyCtrlRef.current?.abort();
+      const quotaCtrl = new AbortController();
+      quotaPolicyCtrlRef.current = quotaCtrl;
+      const quotaSeq = ++quotaPolicySeqRef.current;
+      ctrl.signal.addEventListener("abort", () => quotaCtrl.abort(), { once: true });
       setQuotaPolicyLoading(true);
-      void fetchProviderQuotaPolicy(hubUrl, ctrl.signal)
+      void fetchProviderQuotaPolicy(targetHubUrl, quotaCtrl.signal)
         .then((res) => {
-          if (!ctrl.signal.aborted) {
+          if (
+            !quotaCtrl.signal.aborted &&
+            quotaSeq === quotaPolicySeqRef.current &&
+            hubUrlRef.current === targetHubUrl
+          ) {
             setClaudeOAuthManualCheckEnabled(Boolean(res.policy.claudeOAuthManualCheckEnabled));
           }
         })
@@ -447,7 +584,13 @@ export function SettingsView({
           // Non-blocking fallback
         })
         .finally(() => {
-          if (!ctrl.signal.aborted) setQuotaPolicyLoading(false);
+          if (
+            !quotaCtrl.signal.aborted &&
+            quotaSeq === quotaPolicySeqRef.current &&
+            hubUrlRef.current === targetHubUrl
+          ) {
+            setQuotaPolicyLoading(false);
+          }
         });
     }
     return () => {
@@ -473,19 +616,20 @@ export function SettingsView({
 
   // Poll paired devices every 2s while an unexpired pairing QR is visible; auto-close on match!
   useEffect(() => {
-    if (!hubUrl || !pairingTicket || pairingSecondsLeft <= 0 || activeSection !== "hub") {
+    const targetHubUrl = hubUrl;
+    if (!targetHubUrl || !pairingTicket || pairingSecondsLeft <= 0 || activeSection !== "hub") {
       return;
     }
     let cancelled = false;
     let activeCtrl: AbortController | null = null;
     const poll = async () => {
-      if (cancelled || Date.now() >= pairingTicket.expiresAt) return;
+      if (cancelled || Date.now() >= pairingTicket.expiresAt || hubUrlRef.current !== targetHubUrl) return;
       activeCtrl?.abort();
       const ctrl = new AbortController();
       activeCtrl = ctrl;
       try {
-        const res = await fetchClientDevices(hubUrl, ctrl.signal);
-        if (cancelled || ctrl.signal.aborted) return;
+        const res = await fetchClientDevices(targetHubUrl, ctrl.signal);
+        if (cancelled || ctrl.signal.aborted || hubUrlRef.current !== targetHubUrl) return;
         const nextList = res.devices ?? [];
         setClientDevices(nextList);
         const newlyPaired = detectNewlyPairedDevice(pairingBaselineDeviceIdsRef.current, nextList);
@@ -508,21 +652,28 @@ export function SettingsView({
   }, [hubUrl, pairingTicket, pairingSecondsLeft > 0, activeSection]);
 
   async function handleGeneratePairingTicket() {
-    if (!hubUrl) return;
+    const targetHubUrl = hubUrl;
+    if (!targetHubUrl) return;
+    const seq = ++pairingTicketSeqRef.current;
     setPairingTicketBusy(true);
     setPairingUriCopied(false);
     try {
-      pairingBaselineDeviceIdsRef.current = new Set(
+      const baseline = new Set(
         clientDevicesRef.current.filter((d) => d.status === "active").map((d) => d.deviceId),
       );
-      const ticketRes = await createDevicePairingTicket(hubUrl, {
+      const ticketRes = await createDevicePairingTicket(targetHubUrl, {
         ttlSec: 60,
       });
+      if (seq !== pairingTicketSeqRef.current || hubUrlRef.current !== targetHubUrl) return;
+      pairingBaselineDeviceIdsRef.current = baseline;
       setPairingTicket(ticketRes);
     } catch (err) {
+      if (seq !== pairingTicketSeqRef.current || hubUrlRef.current !== targetHubUrl) return;
       toast.error(err instanceof Error ? err.message : "生成移动端配对二维码失败");
     } finally {
-      setPairingTicketBusy(false);
+      if (seq === pairingTicketSeqRef.current && hubUrlRef.current === targetHubUrl) {
+        setPairingTicketBusy(false);
+      }
     }
   }
 
@@ -538,6 +689,7 @@ export function SettingsView({
   }
 
   async function handleRevokeClientDevice(device: ClientDeviceRecord) {
+    const targetHubUrl = hubUrl;
     const ok = await confirm({
       title: `吊销移动端设备「${device.label}」？`,
       description:
@@ -546,16 +698,20 @@ export function SettingsView({
       confirmLabel: "确认吊销设备",
       variant: "danger",
     });
-    if (!ok) return;
+    if (!ok || hubUrlRef.current !== targetHubUrl) return;
     setDeviceRevokingId(device.deviceId);
     try {
-      await revokeClientDevice(hubUrl, device.deviceId);
+      await revokeClientDevice(targetHubUrl, device.deviceId);
+      if (hubUrlRef.current !== targetHubUrl) return;
       toast.success(`已吊销设备「${device.label}」`);
       await Promise.all([refreshClientDevices(), refreshRelayState()]);
     } catch (err) {
+      if (hubUrlRef.current !== targetHubUrl) return;
       toast.error(err instanceof Error ? err.message : "吊销移动端设备失败");
     } finally {
-      setDeviceRevokingId(null);
+      if (hubUrlRef.current === targetHubUrl) {
+        setDeviceRevokingId(null);
+      }
     }
   }
 
@@ -599,6 +755,7 @@ export function SettingsView({
 
   async function handlePairRelayPeer(e: React.FormEvent) {
     e.preventDefault();
+    const targetHubUrl = hubUrl;
     const label = pairLabelDraft.trim();
     const publicKeyPem = pairKeyDraft.trim();
     if (!label || !publicKeyPem) {
@@ -607,20 +764,25 @@ export function SettingsView({
     }
     setPairingPeer(true);
     try {
-      const res = await pairRelayPeer(hubUrl, { label, publicKeyPem });
+      const res = await pairRelayPeer(targetHubUrl, { label, publicKeyPem });
+      if (hubUrlRef.current !== targetHubUrl) return;
       toast.success(`已配对远端设备 "${res.peer.label}" (${res.fingerprint.slice(0, 12)}…)`);
       setPairLabelDraft("");
       setPairKeyDraft("");
       setShowPairPeerForm(false);
       await refreshRelayState();
     } catch (err) {
+      if (hubUrlRef.current !== targetHubUrl) return;
       toast.error(err instanceof Error ? err.message : "配对远端设备失败");
     } finally {
-      setPairingPeer(false);
+      if (hubUrlRef.current === targetHubUrl) {
+        setPairingPeer(false);
+      }
     }
   }
 
   async function handleRevokeRelayPeer(peer: RelayPeerRecord) {
+    const targetHubUrl = hubUrl;
     const ok = await confirm({
       title: `吊销远端设备「${peer.label}」？`,
       description: "吊销后将立即断开其加密隧道并拒绝后续重连。",
@@ -628,16 +790,20 @@ export function SettingsView({
       confirmLabel: "确认吊销 (Revoke)",
       variant: "danger",
     });
-    if (!ok) return;
+    if (!ok || hubUrlRef.current !== targetHubUrl) return;
     setRelayRevokingId(peer.peerId);
     try {
-      await revokeRelayPeer(hubUrl, peer.peerId);
+      await revokeRelayPeer(targetHubUrl, peer.peerId);
+      if (hubUrlRef.current !== targetHubUrl) return;
       toast.success(`已吊销设备 "${peer.label}"`);
       await refreshRelayState();
     } catch (err) {
+      if (hubUrlRef.current !== targetHubUrl) return;
       toast.error(err instanceof Error ? err.message : "吊销设备失败");
     } finally {
-      setRelayRevokingId(null);
+      if (hubUrlRef.current === targetHubUrl) {
+        setRelayRevokingId(null);
+      }
     }
   }
 
@@ -1703,12 +1869,17 @@ export function SettingsView({
                     className="v2-settings-toggle"
                     data-checked={claudeOAuthManualCheckEnabled ? "true" : "false"}
                     onClick={async () => {
+                      const targetHubUrl = hubUrl;
                       const nextValue = !claudeOAuthManualCheckEnabled;
+                      const seq = ++quotaPolicySeqRef.current;
                       setQuotaPolicySaving(true);
                       try {
-                        const res = await updateProviderQuotaPolicy(hubUrl, {
+                        const res = await updateProviderQuotaPolicy(targetHubUrl, {
                           claudeOAuthManualCheckEnabled: nextValue,
                         });
+                        if (seq !== quotaPolicySeqRef.current || hubUrlRef.current !== targetHubUrl) {
+                          return;
+                        }
                         setClaudeOAuthManualCheckEnabled(Boolean(res.policy.claudeOAuthManualCheckEnabled));
                         toast.success(
                           nextValue
@@ -1716,9 +1887,14 @@ export function SettingsView({
                             : "已关闭 Claude 手动 OAuth 配额查询，恢复纯被动会话模式",
                         );
                       } catch (err) {
+                        if (seq !== quotaPolicySeqRef.current || hubUrlRef.current !== targetHubUrl) {
+                          return;
+                        }
                         toast.error(err instanceof Error ? err.message : "保存配额安全策略失败");
                       } finally {
-                        setQuotaPolicySaving(false);
+                        if (seq === quotaPolicySeqRef.current && hubUrlRef.current === targetHubUrl) {
+                          setQuotaPolicySaving(false);
+                        }
                       }
                     }}
                   >

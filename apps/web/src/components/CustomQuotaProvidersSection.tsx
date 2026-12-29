@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import {
   AlertTriangle,
@@ -26,6 +26,7 @@ import {
   type NodeSummary,
   type ProviderQuotaReading,
 } from "../lib/api.js";
+import { useConfirm } from "./ConfirmDialog.js";
 import {
   formatQuotaExtraUsage,
   formatQuotaMonetaryRange,
@@ -290,6 +291,7 @@ export function CustomQuotaProvidersSection({
   nodes,
   initialProviders,
 }: CustomQuotaProvidersSectionProps) {
+  const confirm = useConfirm();
   const [providers, setProviders] = useState<CustomQuotaProviderView[]>(initialProviders ?? []);
   const [loading, setLoading] = useState(!initialProviders);
   const [saving, setSaving] = useState(false);
@@ -297,23 +299,50 @@ export function CustomQuotaProvidersSection({
   const [draft, setDraft] = useState<CustomQuotaDraft>(() => createEmptyDraft(nodes[0]?.id ?? ""));
   const [testingId, setTestingId] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
+  const [togglingIds, setTogglingIds] = useState<Set<string>>(() => new Set());
   const [testResults, setTestResults] = useState<
     Record<string, { ok: boolean; reading: ProviderQuotaReading }>
   >({});
 
+  const hubUrlRef = useRef(hubUrl);
+  hubUrlRef.current = hubUrl;
+  const prevHubUrlRef = useRef(hubUrl);
+  const loadSeqRef = useRef(0);
+  const draftRef = useRef(draft);
+  draftRef.current = draft;
+
+  // Clear Hub-scoped providers, test results, and open edit form immediately on hubUrl change
+  useEffect(() => {
+    if (prevHubUrlRef.current === hubUrl) return;
+    prevHubUrlRef.current = hubUrl;
+    loadSeqRef.current += 1;
+    setProviders(initialProviders ?? []);
+    setTestResults({});
+    setFormOpen(false);
+    setDraft(createEmptyDraft(nodes[0]?.id ?? ""));
+    setTestingId(null);
+    setDeletingId(null);
+    setTogglingIds(new Set());
+    setSaving(false);
+  }, [hubUrl, initialProviders]);
+
   const loadProviders = useCallback(
     async (signal?: AbortSignal) => {
-      if (!hubUrl) return;
+      const targetHubUrl = hubUrl;
+      if (!targetHubUrl) return;
+      const seq = ++loadSeqRef.current;
       setLoading(true);
       try {
-        const res = await fetchCustomQuotaProviders(hubUrl, signal);
-        if (!signal?.aborted) {
+        const res = await fetchCustomQuotaProviders(targetHubUrl, signal);
+        if (!signal?.aborted && seq === loadSeqRef.current && hubUrlRef.current === targetHubUrl) {
           setProviders(res.providers ?? []);
         }
       } catch {
         // Non-blocking fallback
       } finally {
-        if (!signal?.aborted) setLoading(false);
+        if (!signal?.aborted && seq === loadSeqRef.current && hubUrlRef.current === targetHubUrl) {
+          setLoading(false);
+        }
       }
     },
     [hubUrl],
@@ -340,6 +369,7 @@ export function CustomQuotaProvidersSection({
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
+    const targetHubUrl = hubUrl;
     let payload: CustomQuotaProviderUpsertInput;
     try {
       payload = buildUpsertPayload(draft);
@@ -350,7 +380,8 @@ export function CustomQuotaProvidersSection({
 
     setSaving(true);
     try {
-      const res = await upsertCustomQuotaProvider(hubUrl, payload);
+      const res = await upsertCustomQuotaProvider(targetHubUrl, payload);
+      if (hubUrlRef.current !== targetHubUrl) return;
       setProviders((prev) => {
         const idx = prev.findIndex((p) => p.id === res.provider.id);
         if (idx >= 0) {
@@ -363,33 +394,55 @@ export function CustomQuotaProvidersSection({
       setFormOpen(false);
       toast.success(`已保存自定义配额源「${res.provider.displayName}」`);
     } catch (err) {
+      if (hubUrlRef.current !== targetHubUrl) return;
       toast.error(err instanceof Error ? err.message : "保存自定义配额源失败");
     } finally {
-      setSaving(false);
+      if (hubUrlRef.current === targetHubUrl) {
+        setSaving(false);
+      }
     }
   };
 
   const handleDelete = async (view: CustomQuotaProviderView) => {
+    const targetHubUrl = hubUrl;
+    const ok = await confirm({
+      title: `删除自定义配额源「${view.displayName}」？`,
+      description: "删除后将永久移除服务端保存的脱敏认证配置与字段映射，无法撤销。",
+      detail: `${view.id} · ${view.kind === "http_json" ? `${view.method} ${view.url}` : view.command}`,
+      confirmLabel: "确认删除",
+      variant: "danger",
+    });
+    if (!ok || hubUrlRef.current !== targetHubUrl) return;
+
     setDeletingId(view.id);
     try {
-      await deleteCustomQuotaProvider(hubUrl, view.id);
+      await deleteCustomQuotaProvider(targetHubUrl, view.id);
+      if (hubUrlRef.current !== targetHubUrl) return;
       setProviders((prev) => prev.filter((p) => p.id !== view.id));
       setTestResults((prev) => {
         const { [view.id]: _, ...rest } = prev;
         return rest;
       });
+      if (draftRef.current.editingExisting && draftRef.current.id === view.id) {
+        setFormOpen(false);
+      }
       toast.success(`已删除自定义配额源「${view.displayName}」`);
     } catch (err) {
+      if (hubUrlRef.current !== targetHubUrl) return;
       toast.error(err instanceof Error ? err.message : "删除失败");
     } finally {
-      setDeletingId(null);
+      if (hubUrlRef.current === targetHubUrl) {
+        setDeletingId((prev) => (prev === view.id ? null : prev));
+      }
     }
   };
 
   const handleTest = async (view: CustomQuotaProviderView) => {
+    const targetHubUrl = hubUrl;
     setTestingId(view.id);
     try {
-      const res = await testCustomQuotaProvider(hubUrl, view.id);
+      const res = await testCustomQuotaProvider(targetHubUrl, view.id);
+      if (hubUrlRef.current !== targetHubUrl) return;
       setTestResults((prev) => ({ ...prev, [view.id]: res }));
       if (res.ok) {
         toast.success(`测试成功：${summarizeTestReading(res.reading)}`);
@@ -397,13 +450,18 @@ export function CustomQuotaProvidersSection({
         toast.warning(`探测返回 ${res.reading.status}：${res.reading.lastError || res.reading.reason || "无数据"}`);
       }
     } catch (err) {
+      if (hubUrlRef.current !== targetHubUrl) return;
       toast.error(err instanceof Error ? err.message : "测试探测失败");
     } finally {
-      setTestingId(null);
+      if (hubUrlRef.current === targetHubUrl) {
+        setTestingId((prev) => (prev === view.id ? null : prev));
+      }
     }
   };
 
   const handleToggleEnabled = async (view: CustomQuotaProviderView) => {
+    if (togglingIds.has(view.id)) return;
+    const targetHubUrl = hubUrl;
     const nextEnabled = !view.enabled;
     const payload: CustomQuotaProviderUpsertInput =
       view.kind === "http_json"
@@ -442,12 +500,28 @@ export function CustomQuotaProvidersSection({
             timeoutMs: view.timeoutMs,
           };
 
+    setTogglingIds((prev) => {
+      const next = new Set(prev);
+      next.add(view.id);
+      return next;
+    });
     try {
-      const res = await upsertCustomQuotaProvider(hubUrl, payload);
+      const res = await upsertCustomQuotaProvider(targetHubUrl, payload);
+      if (hubUrlRef.current !== targetHubUrl) return;
       setProviders((prev) => prev.map((p) => (p.id === res.provider.id ? res.provider : p)));
       toast.success(nextEnabled ? `已启用「${view.displayName}」` : `已停用「${view.displayName}」`);
     } catch (err) {
+      if (hubUrlRef.current !== targetHubUrl) return;
       toast.error(err instanceof Error ? err.message : "切换启用状态失败");
+    } finally {
+      if (hubUrlRef.current === targetHubUrl) {
+        setTogglingIds((prev) => {
+          if (!prev.has(view.id)) return prev;
+          const next = new Set(prev);
+          next.delete(view.id);
+          return next;
+        });
+      }
     }
   };
 
@@ -580,9 +654,13 @@ export function CustomQuotaProvidersSection({
                       type="button"
                       className="ui-btn ui-btn-xs"
                       data-testid={`custom-quota-toggle-btn-${p.id}`}
+                      disabled={togglingIds.has(p.id) || deletingId === p.id}
                       onClick={() => void handleToggleEnabled(p)}
                     >
-                      {p.enabled ? "停用" : "启用"}
+                      {togglingIds.has(p.id) ? (
+                        <Loader2 size={11} className="nous-spin" />
+                      ) : null}
+                      <span>{p.enabled ? "停用" : "启用"}</span>
                     </button>
                     <button
                       type="button"

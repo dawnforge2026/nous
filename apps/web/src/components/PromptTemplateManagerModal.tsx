@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import * as Dialog from "@radix-ui/react-dialog";
 import { toast } from "sonner";
 import {
@@ -52,6 +52,7 @@ interface TemplateFormState {
   category: PromptTemplateCategory;
   scope: PromptTemplateScope;
   botId: string;
+  ownerBotId: string;
   body: string;
   isEditingExisting: boolean;
   originalSource: PromptTemplateRecord["source"] | null;
@@ -65,10 +66,67 @@ function emptyForm(activeBotId?: string | null): TemplateFormState {
     category: "engineering",
     scope: "global",
     botId: activeBotId ?? "",
+    ownerBotId: "",
     body: "",
     isEditingExisting: false,
     originalSource: null,
   };
+}
+
+/**
+ * Resolves which `botId` should be reloaded after saving a prompt template so a newly
+ * saved `scope="bot"` template stays visible and selected instead of vanishing or re-binding
+ * to a different Bot's same-slug template.
+ */
+export function resolvePromptTemplateReloadBotId(
+  savedScope: PromptTemplateScope,
+  savedBotId: string,
+  contextBotId: string,
+  activeBotId: string | null | undefined,
+): string | undefined {
+  if (savedScope === "bot" && savedBotId.trim()) {
+    return savedBotId.trim();
+  }
+  return contextBotId.trim() || activeBotId?.trim() || undefined;
+}
+
+/**
+ * Resolves the owning `botId` when deleting a `scope="bot"` template.
+ * Always prioritizes the template's owning/form botId over ambient context so deleting
+ * Bot B's template can never accidentally target Bot A.
+ */
+export function resolvePromptTemplateDeleteBotId(
+  ownerBotId: string,
+  formBotId: string,
+  contextBotId: string,
+  activeBotId: string | null | undefined,
+): string | undefined {
+  return ownerBotId.trim() || formBotId.trim() || contextBotId.trim() || activeBotId?.trim() || undefined;
+}
+
+/**
+ * Pure dirty-state comparator for PromptTemplateManagerModal unsaved-edit protection.
+ */
+export function isPromptTemplateFormDirty(
+  form: Pick<TemplateFormState, "name" | "title" | "description" | "category" | "scope" | "botId" | "body">,
+  baseline: Pick<TemplateFormState, "name" | "title" | "description" | "category" | "scope" | "botId" | "body"> | null,
+  isPureBuiltin: boolean,
+): boolean {
+  if (isPureBuiltin || !baseline) return false;
+  if (
+    form.name !== baseline.name ||
+    form.title !== baseline.title ||
+    form.description !== baseline.description ||
+    form.category !== baseline.category ||
+    form.scope !== baseline.scope ||
+    form.body !== baseline.body
+  ) {
+    return true;
+  }
+  if (form.scope === "bot" && form.botId !== baseline.botId) {
+    return true;
+  }
+  return false;
 }
 
 export function PromptTemplateManagerModal({
@@ -102,26 +160,77 @@ export function PromptTemplateManagerModal({
   const [creatingNew, setCreatingNew] = useState(false);
   const [contextBotId, setContextBotId] = useState<string>(activeBotId ?? "");
   const [form, setForm] = useState<TemplateFormState>(() => emptyForm(activeBotId));
+  const [baselineForm, setBaselineForm] = useState<TemplateFormState | null>(null);
   const [showPreview, setShowPreview] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
 
+  const loadCtrlRef = useRef<AbortController | null>(null);
+  const loadSeqRef = useRef(0);
+  const confirmingDiscardRef = useRef(false);
+  const skipNextContextReloadRef = useRef<string | null>(null);
+  const hubUrlRef = useRef(hubUrl);
+  hubUrlRef.current = hubUrl;
+  const prevHubUrlRef = useRef(hubUrl);
+
+  useEffect(() => {
+    if (prevHubUrlRef.current === hubUrl) return;
+    prevHubUrlRef.current = hubUrl;
+    loadCtrlRef.current?.abort();
+    loadCtrlRef.current = null;
+    loadSeqRef.current += 1;
+    skipNextContextReloadRef.current = null;
+    setTemplates([]);
+    setSelectedSlug(null);
+    setCreatingNew(false);
+    setBaselineForm(null);
+    setFormError(null);
+  }, [hubUrl]);
+
   const loadTemplates = useCallback(
     async (botRef?: string) => {
-      if (!hubUrl) return;
+      const targetHubUrl = hubUrl;
+      if (!targetHubUrl) return;
+      loadCtrlRef.current?.abort();
+      const ctrl = new AbortController();
+      loadCtrlRef.current = ctrl;
+      const seq = ++loadSeqRef.current;
       setLoading(true);
       try {
-        const list = await fetchPromptTemplates(hubUrl, {
+        const list = await fetchPromptTemplates(targetHubUrl, {
           ...(botRef ? { botId: botRef } : {}),
+          signal: ctrl.signal,
         });
+        if (ctrl.signal.aborted || seq !== loadSeqRef.current || hubUrlRef.current !== targetHubUrl) {
+          return;
+        }
         setTemplates(list);
       } catch (err) {
+        if (ctrl.signal.aborted || seq !== loadSeqRef.current || hubUrlRef.current !== targetHubUrl) {
+          return;
+        }
         toast.error(err instanceof Error ? err.message : "加载提示词模板失败");
       } finally {
-        setLoading(false);
+        if (!ctrl.signal.aborted && seq === loadSeqRef.current && hubUrlRef.current === targetHubUrl) {
+          setLoading(false);
+        }
       }
     },
     [hubUrl],
   );
+
+  // Abort any in-flight load on unmount or when modal closes
+  useEffect(() => {
+    if (!open) {
+      loadCtrlRef.current?.abort();
+      loadCtrlRef.current = null;
+      loadSeqRef.current += 1;
+      skipNextContextReloadRef.current = null;
+      setLoading(false);
+    }
+    return () => {
+      loadCtrlRef.current?.abort();
+    };
+  }, [open]);
 
   // Listen to global `nous:open-template-manager` trigger from Composer, TurnBlock, BotHubView, SettingsView, CommandPalette
   useEffect(() => {
@@ -134,19 +243,22 @@ export function PromptTemplateManagerModal({
       setShowPreview(false);
       if (detail?.mode === "create" || detail?.prefillBody) {
         const title = detail?.prefillTitle?.trim() || "";
-        setCreatingNew(true);
-        setSelectedSlug(null);
-        setForm({
+        const nextForm: TemplateFormState = {
           name: title ? slugifyTemplateTitle(title) : "",
           title,
           description: "",
           category: "custom",
           scope: "global",
           botId: resolvedBotId || bots[0]?.id || "",
+          ownerBotId: "",
           body: detail?.prefillBody ?? "",
           isEditingExisting: false,
           originalSource: null,
-        });
+        };
+        setCreatingNew(true);
+        setSelectedSlug(null);
+        setForm(nextForm);
+        setBaselineForm(nextForm);
       } else {
         setCreatingNew(false);
       }
@@ -158,7 +270,13 @@ export function PromptTemplateManagerModal({
 
   useEffect(() => {
     if (!open) return;
-    void loadTemplates(contextBotId || activeBotId || undefined);
+    const effectiveBotId = contextBotId || activeBotId || undefined;
+    if (skipNextContextReloadRef.current && skipNextContextReloadRef.current === effectiveBotId) {
+      skipNextContextReloadRef.current = null;
+      return;
+    }
+    skipNextContextReloadRef.current = null;
+    void loadTemplates(effectiveBotId);
   }, [open, contextBotId, activeBotId, loadTemplates]);
 
   const filteredTemplates = useMemo(
@@ -171,68 +289,133 @@ export function PromptTemplateManagerModal({
     [templates, selectedSlug],
   );
 
+  const isViewingPureBuiltin = !creatingNew && selectedTemplate?.source === "builtin";
+  const isDirty = useMemo(
+    () => isPromptTemplateFormDirty(form, baselineForm, isViewingPureBuiltin),
+    [form, baselineForm, isViewingPureBuiltin],
+  );
+
+  const confirmDiscardIfDirty = useCallback(
+    async (actionLabel: string): Promise<boolean> => {
+      if (!isDirty) return true;
+      if (confirmingDiscardRef.current) return false;
+      confirmingDiscardRef.current = true;
+      try {
+        return await confirm({
+          title: "放弃未保存的模板修改？",
+          description: `当前提示词模板仍有未保存的编辑内容，${actionLabel}后这些修改将会丢失。`,
+          confirmLabel: "放弃修改",
+          cancelLabel: "继续编辑",
+          variant: "danger",
+        });
+      } finally {
+        confirmingDiscardRef.current = false;
+      }
+    },
+    [confirm, isDirty],
+  );
+
+  const handleRequestOpenChange = useCallback(
+    (nextOpen: boolean) => {
+      if (nextOpen) {
+        setOpen(true);
+        return;
+      }
+      if (!isDirty) {
+        setOpen(false);
+        return;
+      }
+      void confirmDiscardIfDirty("关闭弹窗").then((ok) => {
+        if (ok) {
+          setBaselineForm(null);
+          setOpen(false);
+        }
+      });
+    },
+    [confirmDiscardIfDirty, isDirty, setOpen],
+  );
+
   // Auto-select first template when list opens in browse mode
   useEffect(() => {
     if (!open || creatingNew) return;
     if (!selectedSlug && templates.length > 0) {
       const first = templates[0]!;
-      setSelectedSlug(first.name);
-      setForm({
+      const resolvedOwnerBotId =
+        first.source === "bot" ? (contextBotId || activeBotId || bots[0]?.id || "") : "";
+      const nextForm: TemplateFormState = {
         name: first.name,
         title: first.title,
         description: first.description,
         category: first.category,
         scope: first.source === "bot" ? "bot" : "global",
-        botId: contextBotId || activeBotId || bots[0]?.id || "",
+        botId: resolvedOwnerBotId || contextBotId || activeBotId || bots[0]?.id || "",
+        ownerBotId: resolvedOwnerBotId,
         body: first.body,
         isEditingExisting: true,
         originalSource: first.source,
-      });
+      };
+      setSelectedSlug(first.name);
+      setForm(nextForm);
+      setBaselineForm(nextForm);
     }
   }, [open, creatingNew, selectedSlug, templates, contextBotId, activeBotId, bots]);
 
-  const selectTemplateForView = (tpl: PromptTemplateRecord) => {
-    setCreatingNew(false);
-    setSelectedSlug(tpl.name);
-    setFormError(null);
-    setShowPreview(false);
-    setForm({
+  const selectTemplateForView = async (tpl: PromptTemplateRecord) => {
+    if (!creatingNew && selectedSlug === tpl.name) return;
+    if (!(await confirmDiscardIfDirty("切换模板"))) return;
+    const resolvedOwnerBotId =
+      tpl.source === "bot" ? (contextBotId || activeBotId || bots[0]?.id || "") : "";
+    const nextForm: TemplateFormState = {
       name: tpl.name,
       title: tpl.title,
       description: tpl.description,
       category: tpl.category,
       scope: tpl.source === "bot" ? "bot" : "global",
-      botId: contextBotId || activeBotId || bots[0]?.id || "",
+      botId: resolvedOwnerBotId || contextBotId || activeBotId || bots[0]?.id || "",
+      ownerBotId: resolvedOwnerBotId,
       body: tpl.body,
       isEditingExisting: true,
       originalSource: tpl.source,
-    });
+    };
+    setCreatingNew(false);
+    setSelectedSlug(tpl.name);
+    setFormError(null);
+    setShowPreview(false);
+    setForm(nextForm);
+    setBaselineForm(nextForm);
   };
 
-  const handleStartNew = () => {
+  const handleStartNew = async () => {
+    if (!(await confirmDiscardIfDirty("新建模板"))) return;
+    const nextForm = emptyForm(contextBotId || activeBotId || bots[0]?.id || "");
     setCreatingNew(true);
     setSelectedSlug(null);
     setFormError(null);
     setShowPreview(false);
-    setForm(emptyForm(contextBotId || activeBotId || bots[0]?.id || ""));
+    setForm(nextForm);
+    setBaselineForm(nextForm);
   };
 
-  const handleCustomizeBuiltin = (tpl: PromptTemplateRecord) => {
-    setCreatingNew(true);
-    setSelectedSlug(null);
-    setFormError(null);
-    setShowPreview(false);
-    setForm({
+  const handleCustomizeBuiltin = async (tpl: PromptTemplateRecord) => {
+    if (!(await confirmDiscardIfDirty("复制内置模板"))) return;
+    const nextForm: TemplateFormState = {
       name: tpl.name,
       title: `${tpl.title} (自定义)`,
       description: tpl.description,
       category: tpl.category,
       scope: "global",
       botId: contextBotId || activeBotId || bots[0]?.id || "",
+      ownerBotId: "",
       body: tpl.body,
       isEditingExisting: false,
       originalSource: null,
-    });
+    };
+    setCreatingNew(true);
+    setSelectedSlug(null);
+    setFormError(null);
+    setShowPreview(false);
+    setForm(nextForm);
+    setBaselineForm(nextForm);
   };
 
   const detectedVars = useMemo(() => extractTemplateVariables(form.body), [form.body]);
@@ -244,8 +427,6 @@ export function PromptTemplateManagerModal({
       ),
     [form.body, detectedVars],
   );
-
-  const isViewingPureBuiltin = !creatingNew && selectedTemplate?.source === "builtin";
 
   const handleSave = async () => {
     setFormError(null);
@@ -269,33 +450,53 @@ export function PromptTemplateManagerModal({
       return;
     }
 
+    const savedScope = form.scope;
+    const savedBotId = savedScope === "bot" ? form.botId : "";
+    const targetHubUrl = hubUrl;
     setSaving(true);
     try {
-      const saved = await savePromptTemplate(hubUrl, {
+      const saved = await savePromptTemplate(targetHubUrl, {
         name: cleanName,
         title: cleanTitle,
         description: form.description.trim(),
         category: form.category,
-        scope: form.scope,
-        ...(form.scope === "bot" ? { botId: form.botId } : {}),
+        scope: savedScope,
+        ...(savedScope === "bot" ? { botId: savedBotId } : {}),
         body: form.body,
       });
+      if (hubUrlRef.current !== targetHubUrl) return;
       toast.success(`已保存模板 /${saved.template.name}（已提交至 Knowledge Git）`);
       dispatchPromptTemplatesChanged();
-      await loadTemplates(contextBotId || activeBotId || undefined);
-      setCreatingNew(false);
-      setSelectedSlug(saved.template.name);
-      setForm({
+      const reloadBotId = resolvePromptTemplateReloadBotId(
+        savedScope,
+        savedBotId,
+        contextBotId,
+        activeBotId,
+      );
+      const shouldSyncContextBot =
+        savedScope === "bot" && Boolean(savedBotId) && savedBotId !== contextBotId;
+      await loadTemplates(reloadBotId);
+      if (hubUrlRef.current !== targetHubUrl) return;
+      if (shouldSyncContextBot) {
+        skipNextContextReloadRef.current = savedBotId;
+        setContextBotId(savedBotId);
+      }
+      const nextForm: TemplateFormState = {
         name: saved.template.name,
         title: saved.template.title,
         description: saved.template.description,
         category: saved.template.category,
         scope: saved.template.source === "bot" ? "bot" : "global",
-        botId: form.botId,
+        botId: savedBotId || form.botId,
+        ownerBotId: saved.template.source === "bot" ? savedBotId : "",
         body: saved.template.body,
         isEditingExisting: true,
         originalSource: saved.template.source,
-      });
+      };
+      setCreatingNew(false);
+      setSelectedSlug(saved.template.name);
+      setForm(nextForm);
+      setBaselineForm(nextForm);
     } catch (err) {
       const msg = err instanceof Error ? err.message : "保存模板失败";
       setFormError(msg);
@@ -318,17 +519,26 @@ export function PromptTemplateManagerModal({
     });
     if (!ok) return;
 
+    const targetHubUrl = hubUrl;
     setDeleting(true);
     try {
       const scope: PromptTemplateScope = selectedTemplate.source === "bot" ? "bot" : "global";
-      await deletePromptTemplate(hubUrl, selectedTemplate.name, {
+      const deleteBotId =
+        scope === "bot"
+          ? resolvePromptTemplateDeleteBotId(form.ownerBotId, form.botId, contextBotId, activeBotId)
+          : undefined;
+      await deletePromptTemplate(targetHubUrl, selectedTemplate.name, {
         scope,
-        ...(scope === "bot" ? { botId: contextBotId || activeBotId || form.botId } : {}),
+        ...(scope === "bot" && deleteBotId ? { botId: deleteBotId } : {}),
       });
+      if (hubUrlRef.current !== targetHubUrl) return;
       toast.success(`已删除模板 /${selectedTemplate.name}`);
       dispatchPromptTemplatesChanged();
       setSelectedSlug(null);
-      await loadTemplates(contextBotId || activeBotId || undefined);
+      setBaselineForm(null);
+      await loadTemplates(
+        scope === "bot" && deleteBotId ? deleteBotId : contextBotId || activeBotId || undefined,
+      );
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "删除模板失败");
     } finally {
@@ -337,7 +547,7 @@ export function PromptTemplateManagerModal({
   };
 
   return (
-    <Dialog.Root open={open} onOpenChange={setOpen}>
+    <Dialog.Root open={open} onOpenChange={handleRequestOpenChange}>
       <Dialog.Portal>
         <Dialog.Overlay className="radix-overlay" />
         <Dialog.Content
@@ -377,7 +587,7 @@ export function PromptTemplateManagerModal({
                 type="button"
                 data-testid="template-manager-new-btn"
                 className="ui-btn ui-btn-primary ui-btn-xs"
-                onClick={handleStartNew}
+                onClick={() => void handleStartNew()}
               >
                 <Plus size={12.5} />
                 <span>新建模板</span>
@@ -475,7 +685,7 @@ export function PromptTemplateManagerModal({
                           alignItems: "stretch",
                           gap: 3,
                         }}
-                        onClick={() => selectTemplateForView(tpl)}
+                        onClick={() => void selectTemplateForView(tpl)}
                       >
                         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 5 }}>
                           <span className="mono" style={{ fontSize: 12, fontWeight: 650, overflow: "hidden", textOverflow: "ellipsis" }}>
@@ -523,7 +733,7 @@ export function PromptTemplateManagerModal({
                       data-testid="template-customize-builtin-btn"
                       className="ui-btn ui-btn-primary ui-btn-xs"
                       style={{ flexShrink: 0 }}
-                      onClick={() => handleCustomizeBuiltin(selectedTemplate)}
+                      onClick={() => void handleCustomizeBuiltin(selectedTemplate)}
                     >
                       <Copy size={12} />
                       <span>复制并自定义</span>
@@ -629,6 +839,7 @@ export function PromptTemplateManagerModal({
                       {form.scope === "bot" && bots.length > 0 && (
                         <select
                           className="ui-select"
+                          data-testid="template-form-bot-select"
                           disabled={isViewingPureBuiltin}
                           value={form.botId}
                           onChange={(e) => setForm((f) => ({ ...f, botId: e.target.value }))}

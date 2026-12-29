@@ -372,6 +372,27 @@ export function NodeDoctorReportBody({
   );
 }
 
+/**
+ * Pure sequence + node-identity fence verifying whether an asynchronous Doctor / Doctor-Sync
+ * response still belongs to the currently open modal target.
+ */
+export function shouldApplyNodeDoctorResponse(params: {
+  requestSeq: number;
+  currentSeq: number;
+  modalOpen: boolean;
+  targetNodeId: string;
+  currentNodeId: string | null;
+  targetHubUrl: string;
+  currentHubUrl: string;
+}): boolean {
+  return (
+    params.modalOpen &&
+    params.requestSeq === params.currentSeq &&
+    params.currentNodeId === params.targetNodeId &&
+    params.currentHubUrl === params.targetHubUrl
+  );
+}
+
 export function NodeDoctorModal({
   open,
   onOpenChange,
@@ -381,28 +402,74 @@ export function NodeDoctorModal({
 }: NodeDoctorModalProps) {
   const confirm = useConfirm();
   const [loading, setLoading] = useState(false);
-  const [syncing, setSyncing] = useState(false);
+  const [syncingNodeId, setSyncingNodeId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [report, setReport] = useState<NodeDoctorReport | null>(null);
   const [syncResult, setSyncResult] = useState<NodeDoctorSyncResult | null>(null);
   const [syncScope, setSyncScope] = useState<"all" | "browser">("all");
   const requestSeqRef = useRef(0);
+  const openRef = useRef(open);
+  openRef.current = open;
+  const currentNodeIdRef = useRef<string | null>(node?.id ?? null);
+  currentNodeIdRef.current = node?.id ?? null;
+  const hubUrlRef = useRef(hubUrl);
+  hubUrlRef.current = hubUrl;
+  const reportRef = useRef<NodeDoctorReport | null>(report);
+  reportRef.current = report;
+
+  const isSyncingCurrentNode = Boolean(node && syncingNodeId === node.id);
 
   const runCheck = useCallback(
     async (targetNode: NodeSummary) => {
+      const targetHubUrl = hubUrl;
+      const targetNodeId = targetNode.id;
       const seq = ++requestSeqRef.current;
       setLoading(true);
       setError(null);
       try {
-        const res = await runNodeDoctor(hubUrl, targetNode.id);
-        if (requestSeqRef.current !== seq) return;
+        const res = await runNodeDoctor(targetHubUrl, targetNodeId);
+        if (
+          !shouldApplyNodeDoctorResponse({
+            requestSeq: seq,
+            currentSeq: requestSeqRef.current,
+            modalOpen: openRef.current,
+            targetNodeId,
+            currentNodeId: currentNodeIdRef.current,
+            targetHubUrl,
+            currentHubUrl: hubUrlRef.current,
+          })
+        ) {
+          return;
+        }
         setReport(res.report);
         onRefreshNodes?.();
       } catch (err) {
-        if (requestSeqRef.current !== seq) return;
+        if (
+          !shouldApplyNodeDoctorResponse({
+            requestSeq: seq,
+            currentSeq: requestSeqRef.current,
+            modalOpen: openRef.current,
+            targetNodeId,
+            currentNodeId: currentNodeIdRef.current,
+            targetHubUrl,
+            currentHubUrl: hubUrlRef.current,
+          })
+        ) {
+          return;
+        }
         setError(err instanceof Error ? err.message : "远程节点体检失败");
       } finally {
-        if (requestSeqRef.current === seq) {
+        if (
+          shouldApplyNodeDoctorResponse({
+            requestSeq: seq,
+            currentSeq: requestSeqRef.current,
+            modalOpen: openRef.current,
+            targetNodeId,
+            currentNodeId: currentNodeIdRef.current,
+            targetHubUrl,
+            currentHubUrl: hubUrlRef.current,
+          })
+        ) {
           setLoading(false);
         }
       }
@@ -411,7 +478,11 @@ export function NodeDoctorModal({
   );
 
   useEffect(() => {
-    if (!open || !node) return;
+    if (!open || !node) {
+      requestSeqRef.current += 1;
+      setLoading(false);
+      return;
+    }
     setReport(null);
     setSyncResult(null);
     setError(null);
@@ -422,46 +493,87 @@ export function NodeDoctorModal({
   }, [open, node?.id, runCheck]);
 
   async function handleSyncDependencies() {
-    if (!node || syncing) return;
+    if (!node || syncingNodeId === node.id) return;
+    const targetNode = node;
+    const targetNodeId = node.id;
+    const targetHubUrl = hubUrl;
     const scopeLabel = syncScope === "all" ? "全部清单依赖 (all)" : "仅浏览器依赖 (browser)";
     const ok = await confirm({
-      title: `同步节点「${formatNodeDisplay(node)}」缺失依赖？`,
+      title: `同步节点「${formatNodeDisplay(targetNode)}」缺失依赖？`,
       description:
         `将在远程节点上执行 SHA-256 校验安装与版本对齐（范围：${scopeLabel}），并实时刷新节点能力，无需重启 node-agent。`,
-      detail: `POST /api/v1/nodes/${node.id}/doctor/sync { "scope": "${syncScope}", "dryRun": false }`,
+      detail: `POST /api/v1/nodes/${targetNodeId}/doctor/sync { "scope": "${syncScope}", "dryRun": false }`,
       confirmLabel: "确认同步依赖",
       variant: "default",
     });
-    if (!ok) return;
+    if (
+      !ok ||
+      !openRef.current ||
+      currentNodeIdRef.current !== targetNodeId ||
+      hubUrlRef.current !== targetHubUrl
+    ) {
+      return;
+    }
 
-    setSyncing(true);
+    const seq = ++requestSeqRef.current;
+    setSyncingNodeId(targetNodeId);
     setError(null);
     try {
-      const res = await syncNodeDoctor(hubUrl, node.id, { scope: syncScope, dryRun: false });
+      const res = await syncNodeDoctor(targetHubUrl, targetNodeId, {
+        scope: syncScope,
+        dryRun: false,
+      });
+      if (
+        !shouldApplyNodeDoctorResponse({
+          requestSeq: seq,
+          currentSeq: requestSeqRef.current,
+          modalOpen: openRef.current,
+          targetNodeId,
+          currentNodeId: currentNodeIdRef.current,
+          targetHubUrl,
+          currentHubUrl: hubUrlRef.current,
+        })
+      ) {
+        return;
+      }
       setSyncResult(res.report);
       if (res.report.doctor && Array.isArray(res.report.doctor.checks)) {
+        const latestReport = reportRef.current;
         setReport({
           platform: res.report.doctor.platform ?? res.report.platform,
           arch: res.report.doctor.arch ?? res.report.arch,
-          nodeVersion: res.report.doctor.nodeVersion ?? report?.nodeVersion ?? "-",
-          osSandbox: res.report.doctor.osSandbox ?? report?.osSandbox ?? "-",
+          nodeVersion: res.report.doctor.nodeVersion ?? latestReport?.nodeVersion ?? "-",
+          osSandbox: res.report.doctor.osSandbox ?? latestReport?.osSandbox ?? "-",
           checks: res.report.doctor.checks,
           capabilities: res.capabilities ?? res.report.capabilities ?? res.report.doctor.capabilities,
           healthy: res.report.doctor.healthy,
         });
       }
       if (res.report.allSynced) {
-        toast.success(`节点 ${formatNodeDisplay(node)} 依赖同步完成`);
+        toast.success(`节点 ${formatNodeDisplay(targetNode)} 依赖同步完成`);
       } else {
         toast.warning("部分依赖同步未成功，请查看下方详情");
       }
       onRefreshNodes?.();
     } catch (err) {
+      if (
+        !shouldApplyNodeDoctorResponse({
+          requestSeq: seq,
+          currentSeq: requestSeqRef.current,
+          modalOpen: openRef.current,
+          targetNodeId,
+          currentNodeId: currentNodeIdRef.current,
+          targetHubUrl,
+          currentHubUrl: hubUrlRef.current,
+        })
+      ) {
+        return;
+      }
       const msg = err instanceof Error ? err.message : "同步缺失依赖失败";
       setError(msg);
       toast.error(msg);
     } finally {
-      setSyncing(false);
+      setSyncingNodeId((prev) => (prev === targetNodeId ? null : prev));
     }
   }
 
@@ -557,7 +669,7 @@ export function NodeDoctorModal({
                 aria-label="依赖同步范围"
                 data-testid="node-doctor-sync-scope"
                 value={syncScope}
-                disabled={syncing}
+                disabled={isSyncingCurrentNode}
                 onChange={(e) => setSyncScope(e.target.value === "browser" ? "browser" : "all")}
                 style={{
                   height: 28,
@@ -579,7 +691,7 @@ export function NodeDoctorModal({
                 type="button"
                 className="ui-btn ui-btn-sm"
                 data-testid="node-doctor-rerun-btn"
-                disabled={!node || loading || syncing}
+                disabled={!node || loading || isSyncingCurrentNode}
                 onClick={() => node && void runCheck(node)}
               >
                 <RefreshCw size={13} className={loading ? "nous-spin" : undefined} />
@@ -589,11 +701,11 @@ export function NodeDoctorModal({
                 type="button"
                 className="ui-btn ui-btn-primary ui-btn-sm"
                 data-testid="node-doctor-sync-btn"
-                disabled={!node || loading || syncing}
+                disabled={!node || loading || isSyncingCurrentNode}
                 onClick={() => void handleSyncDependencies()}
               >
-                {syncing ? <Loader2 size={13} className="nous-spin" /> : <Download size={13} />}
-                <span>{syncing ? "同步中..." : "同步缺失依赖 (Doctor Sync)"}</span>
+                {isSyncingCurrentNode ? <Loader2 size={13} className="nous-spin" /> : <Download size={13} />}
+                <span>{isSyncingCurrentNode ? "同步中..." : "同步缺失依赖 (Doctor Sync)"}</span>
               </button>
             </div>
           </div>

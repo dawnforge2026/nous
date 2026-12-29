@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import * as Dialog from "@radix-ui/react-dialog";
 import { toast } from "sonner";
 import {
@@ -391,7 +391,7 @@ export function LifecycleHooksStudio({
 
   // Per-hook busy states
   const [togglingId, setTogglingId] = useState<string | null>(null);
-  const [deletingId, setDeletingId] = useState<string | null>(null);
+  const [deletingIds, setDeletingIds] = useState<Set<string>>(() => new Set());
 
   // Dry-Run Tester state
   const [dryRunExpanded, setDryRunExpanded] = useState(true);
@@ -410,27 +410,85 @@ export function LifecycleHooksStudio({
   const [auditSearch, setAuditSearch] = useState("");
   const [expandedRunId, setExpandedRunId] = useState<string | null>(null);
 
+  // Cross-Hub isolation & stale prop suppression until parent supplies new Hub data
+  const hubUrlRef = useRef(hubUrl);
+  hubUrlRef.current = hubUrl;
+  const prevHubUrlRef = useRef(hubUrl);
+  const prevHooksRef = useRef(hooks);
+  const prevRunsRef = useRef(runs);
+  const staleHooksRef = useRef<HubHookRecord[] | null>(null);
+  const staleRunsRef = useRef<HubHookRunRecord[] | null>(null);
+  const dryRunSeqRef = useRef(0);
+
+  if (prevHubUrlRef.current !== hubUrl) {
+    if (hooks === prevHooksRef.current && hooks.length > 0) {
+      staleHooksRef.current = hooks;
+    } else {
+      staleHooksRef.current = null;
+    }
+    if (runs === prevRunsRef.current && runs.length > 0) {
+      staleRunsRef.current = runs;
+    } else {
+      staleRunsRef.current = null;
+    }
+  } else {
+    if (staleHooksRef.current && hooks !== staleHooksRef.current) {
+      staleHooksRef.current = null;
+    }
+    if (staleRunsRef.current && runs !== staleRunsRef.current) {
+      staleRunsRef.current = null;
+    }
+  }
+  prevHooksRef.current = hooks;
+  prevRunsRef.current = runs;
+
+  const effectiveHooks = staleHooksRef.current === hooks ? [] : hooks;
+  const effectiveRuns = staleRunsRef.current === runs ? [] : runs;
+
+  useEffect(() => {
+    if (prevHubUrlRef.current === hubUrl) return;
+    prevHubUrlRef.current = hubUrl;
+    dryRunSeqRef.current += 1;
+    setModalOpen(false);
+    setEditingHook(null);
+    setFormError(null);
+    setFormSubmitting(false);
+    setDryRunResult(null);
+    setDryRunError(null);
+    setDryRunBusy(false);
+    setDryRunHookId("");
+    setTogglingId(null);
+    setDeletingIds(new Set());
+    setExpandedRunId(null);
+  }, [hubUrl]);
+
+  const clearDryRunState = () => {
+    dryRunSeqRef.current += 1;
+    setDryRunResult(null);
+    setDryRunError(null);
+  };
+
   const hooksById = useMemo(() => {
     const map = new Map<string, HubHookRecord>();
-    for (const h of hooks) map.set(h.id, h);
+    for (const h of effectiveHooks) map.set(h.id, h);
     return map;
-  }, [hooks]);
+  }, [effectiveHooks]);
 
   const auditCounts = useMemo(() => {
     let blocked = 0;
     let error = 0;
     let allow = 0;
-    for (const r of runs) {
+    for (const r of effectiveRuns) {
       if (r.outcome === "deny" || r.outcome === "escalate_l2") blocked += 1;
       else if (r.outcome === "error" || r.outcome === "timeout") error += 1;
       else allow += 1;
     }
-    return { all: runs.length, blocked, error, allow };
-  }, [runs]);
+    return { all: effectiveRuns.length, blocked, error, allow };
+  }, [effectiveRuns]);
 
   const filteredRuns = useMemo(
-    () => filterHookAuditRuns(runs, hooksById, auditFilter, auditSearch),
-    [runs, hooksById, auditFilter, auditSearch],
+    () => filterHookAuditRuns(effectiveRuns, hooksById, auditFilter, auditSearch),
+    [effectiveRuns, hooksById, auditFilter, auditSearch],
   );
 
   function resetCreateForm() {
@@ -574,6 +632,7 @@ export function LifecycleHooksStudio({
       webhookHeaders = parsedHeaders.headers;
     }
 
+    const targetHubUrl = hubUrl;
     setFormSubmitting(true);
     try {
       if (editingHook) {
@@ -597,7 +656,8 @@ export function LifecycleHooksStudio({
               }
             : {}),
         };
-        await updateHubHook(hubUrl, editingHook.id, patch);
+        await updateHubHook(targetHubUrl, editingHook.id, patch);
+        if (hubUrlRef.current !== targetHubUrl) return;
         toast.success(`已更新 Hook "${formName.trim() || editingHook.id}"`);
       } else {
         const payload: HubHookCreateInput = {
@@ -622,36 +682,49 @@ export function LifecycleHooksStudio({
           failPolicy: formFailPolicy,
           enabled: true,
         };
-        await createHubHook(hubUrl, payload);
+        await createHubHook(targetHubUrl, payload);
+        if (hubUrlRef.current !== targetHubUrl) return;
         toast.success(`已创建 Hook "${payload.name || payload.id}"`);
       }
       setModalOpen(false);
+      clearDryRunState();
       await onHooksMutated();
     } catch (err) {
+      if (hubUrlRef.current !== targetHubUrl) return;
       const msg = err instanceof Error ? err.message : "保存 Hook 失败";
       setFormError(msg);
       toast.error(msg);
     } finally {
-      setFormSubmitting(false);
+      if (hubUrlRef.current === targetHubUrl) {
+        setFormSubmitting(false);
+      }
     }
   }
 
   async function handleToggleHookEnabled(hook: HubHookRecord) {
-    if (!hubUrl || togglingId) return;
+    const targetHubUrl = hubUrl;
+    if (!targetHubUrl || togglingId) return;
     setTogglingId(hook.id);
     try {
       const next = !hook.enabled;
-      await updateHubHook(hubUrl, hook.id, { enabled: next });
+      await updateHubHook(targetHubUrl, hook.id, { enabled: next });
+      if (hubUrlRef.current !== targetHubUrl) return;
+      clearDryRunState();
       toast.success(next ? `已启用 Hook "${hook.name || hook.id}"` : `已停用 Hook "${hook.name || hook.id}"`);
       await onHooksMutated();
     } catch (err) {
+      if (hubUrlRef.current !== targetHubUrl) return;
       toast.error(err instanceof Error ? err.message : "切换 Hook 状态失败");
     } finally {
-      setTogglingId(null);
+      if (hubUrlRef.current === targetHubUrl) {
+        setTogglingId((prev) => (prev === hook.id ? null : prev));
+      }
     }
   }
 
   async function handleDeleteHook(hook: HubHookRecord) {
+    if (deletingIds.has(hook.id)) return;
+    const targetHubUrl = hubUrl;
     const ok = await confirm({
       title: `删除 Hook「${hook.name || hook.id}」？`,
       description: "删除后将立即停止拦截或观测后续事件（历史审计记录仍保留在 hub_hook_runs 中）。",
@@ -659,17 +732,31 @@ export function LifecycleHooksStudio({
       confirmLabel: "确认删除",
       variant: "danger",
     });
-    if (!ok) return;
-    setDeletingId(hook.id);
+    if (!ok || hubUrlRef.current !== targetHubUrl) return;
+    setDeletingIds((prev) => {
+      const next = new Set(prev);
+      next.add(hook.id);
+      return next;
+    });
     try {
-      await deleteHubHook(hubUrl, hook.id);
+      await deleteHubHook(targetHubUrl, hook.id);
+      if (hubUrlRef.current !== targetHubUrl) return;
       toast.success(`已删除 Hook "${hook.name || hook.id}"`);
       if (dryRunHookId === hook.id) setDryRunHookId("");
+      clearDryRunState();
       await onHooksMutated();
     } catch (err) {
+      if (hubUrlRef.current !== targetHubUrl) return;
       toast.error(err instanceof Error ? err.message : "删除 Hook 失败");
     } finally {
-      setDeletingId(null);
+      if (hubUrlRef.current === targetHubUrl) {
+        setDeletingIds((prev) => {
+          if (!prev.has(hook.id)) return prev;
+          const next = new Set(prev);
+          next.delete(hook.id);
+          return next;
+        });
+      }
     }
   }
 
@@ -685,7 +772,8 @@ export function LifecycleHooksStudio({
 
   async function handleRunDryRun(e: React.FormEvent) {
     e.preventDefault();
-    if (!hubUrl) return;
+    const targetHubUrl = hubUrl;
+    if (!targetHubUrl) return;
     setDryRunError(null);
 
     let parsedArgs: Record<string, unknown> | undefined;
@@ -704,9 +792,10 @@ export function LifecycleHooksStudio({
       }
     }
 
+    const seq = ++dryRunSeqRef.current;
     setDryRunBusy(true);
     try {
-      const res = await dryRunHubHooks(hubUrl, {
+      const res = await dryRunHubHooks(targetHubUrl, {
         event: dryRunEvent,
         ...(dryRunToolName.trim() ? { toolName: dryRunToolName.trim() } : {}),
         ...(dryRunPrompt.trim() ? { userPrompt: dryRunPrompt.trim() } : {}),
@@ -714,13 +803,17 @@ export function LifecycleHooksStudio({
         ...(dryRunBotId.trim() ? { botId: dryRunBotId.trim() } : {}),
         ...(dryRunHookId ? { hookId: dryRunHookId } : {}),
       });
+      if (seq !== dryRunSeqRef.current || hubUrlRef.current !== targetHubUrl) return;
       setDryRunResult(res);
     } catch (err) {
+      if (seq !== dryRunSeqRef.current || hubUrlRef.current !== targetHubUrl) return;
       const msg = err instanceof Error ? err.message : "模拟评估失败";
       setDryRunError(msg);
       toast.error(msg);
     } finally {
-      setDryRunBusy(false);
+      if (seq === dryRunSeqRef.current && hubUrlRef.current === targetHubUrl) {
+        setDryRunBusy(false);
+      }
     }
   }
 
@@ -759,8 +852,8 @@ export function LifecycleHooksStudio({
           <div style={{ display: "flex", alignItems: "center", gap: 8, fontWeight: 650, fontSize: 14, flexWrap: "wrap" }}>
             <Activity size={15} color="var(--accent-primary)" />
             <span>Hub Lifecycle Hooks</span>
-            <span className="ui-badge mono">{hooks.length} hooks</span>
-            <span className="ui-badge mono">{runs.length} recent runs</span>
+            <span className="ui-badge mono">{effectiveHooks.length} hooks</span>
+            <span className="ui-badge mono">{effectiveRuns.length} recent runs</span>
           </div>
           <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
             <button
@@ -801,7 +894,7 @@ export function LifecycleHooksStudio({
 
         {/* Active Hooks List */}
         <div data-testid="hook-list" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-          {hooks.length === 0 ? (
+          {effectiveHooks.length === 0 ? (
             <div
               style={{
                 fontSize: 12,
@@ -830,7 +923,7 @@ export function LifecycleHooksStudio({
               </button>
             </div>
           ) : (
-            hooks.map((hook) => {
+            effectiveHooks.map((hook) => {
               const isGuard = hook.kind === "guard";
               const isLocal = hook.handlerType === "local";
               return (
@@ -933,12 +1026,12 @@ export function LifecycleHooksStudio({
                         type="button"
                         data-testid={`hook-delete-${hook.id}`}
                         className="ui-btn ui-btn-xs"
-                        disabled={!hubUrl || deletingId === hook.id}
+                        disabled={!hubUrl || deletingIds.has(hook.id)}
                         title="删除 Hook"
                         onClick={() => void handleDeleteHook(hook)}
                         style={{ color: "var(--status-danger)" }}
                       >
-                        {deletingId === hook.id ? (
+                        {deletingIds.has(hook.id) ? (
                           <Loader2 size={11} className="nous-spin" />
                         ) : (
                           <Trash2 size={11} />
@@ -1035,7 +1128,7 @@ export function LifecycleHooksStudio({
                     onChange={(e) => setDryRunHookId(e.target.value)}
                   >
                     <option value="">全部已启用 Hooks</option>
-                    {hooks.map((h) => (
+                    {effectiveHooks.map((h) => (
                       <option key={h.id} value={h.id}>
                         {h.name ? `${h.name} (${h.id})` : h.id}
                       </option>
@@ -1282,7 +1375,7 @@ export function LifecycleHooksStudio({
                 border: "1px dashed var(--border-hairline)",
               }}
             >
-              {runs.length === 0
+              {effectiveRuns.length === 0
                 ? "暂无执行审计记录（触发真实 Guard 或 Observer Hook 后将记录于此）。"
                 : "当前筛选条件下无匹配的审计记录。"}
             </div>
