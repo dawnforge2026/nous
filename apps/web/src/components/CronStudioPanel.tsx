@@ -223,7 +223,8 @@ export function CronStudioPanel({
   const exprInputRef = useRef<HTMLInputElement | null>(null);
 
   const [scopeFilter, setScopeFilter] = useState<CronStudioScopeFilter>(initialScope);
-  const [runningCronId, setRunningCronId] = useState<string | null>(null);
+  const [runningCronIds, setRunningCronIds] = useState<Record<string, boolean>>({});
+  const [togglingCronIds, setTogglingCronIds] = useState<Record<string, boolean>>({});
   const [expandedPrompts, setExpandedPrompts] = useState<Record<string, boolean>>({});
 
   // Run history drawer state
@@ -251,9 +252,16 @@ export function CronStudioPanel({
   }));
   const [savingCron, setSavingCron] = useState(false);
 
-  // Live next-5 preview state
+  // Live next-5 preview state (tracks exact expr|timezone key so stale previews never bypass validation)
   const [preview, setPreview] = useState<CronSchedulePreview | null>(initialPreview);
+  const [previewForKey, setPreviewForKey] = useState<string>(() =>
+    initialPreview ? `${form.cronExpr.trim()}|${form.timezone}` : "",
+  );
   const [previewLoading, setPreviewLoading] = useState(false);
+
+  const currentPreviewKey = `${form.cronExpr.trim()}|${form.timezone}`;
+  const previewIsFresh = previewForKey === currentPreviewKey;
+  const previewReady = Boolean(preview && preview.valid && previewIsFresh && !previewLoading);
 
   const botById = useMemo(() => new Map(bots.map((b) => [b.id, b])), [bots]);
   const sessionById = useMemo(() => new Map((sessions ?? []).map((s) => [s.id, s])), [sessions]);
@@ -278,6 +286,7 @@ export function CronStudioPanel({
   useEffect(() => {
     if (!editorOpen) return;
     const expr = form.cronExpr.trim();
+    const reqKey = `${expr}|${form.timezone}`;
     if (!expr) {
       setPreview({
         valid: false,
@@ -286,11 +295,13 @@ export function CronStudioPanel({
         nextRunAtMs: [],
         nextRunIso: [],
       });
+      setPreviewForKey(reqKey);
       setPreviewLoading(false);
       return;
     }
 
     const ctrl = new AbortController();
+    setPreview((prev) => (previewForKey === reqKey ? prev : null));
     setPreviewLoading(true);
     const timer = setTimeout(() => {
       void previewCronScheduleApi(hubUrl, {
@@ -302,6 +313,7 @@ export function CronStudioPanel({
         .then((res) => {
           if (!ctrl.signal.aborted) {
             setPreview(res);
+            setPreviewForKey(reqKey);
             setPreviewLoading(false);
           }
         })
@@ -314,6 +326,7 @@ export function CronStudioPanel({
               nextRunAtMs: [],
               nextRunIso: [],
             });
+            setPreviewForKey(reqKey);
             setPreviewLoading(false);
           }
         });
@@ -323,6 +336,7 @@ export function CronStudioPanel({
       clearTimeout(timer);
       ctrl.abort();
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [editorOpen, form.cronExpr, form.timezone, hubUrl]);
 
   const loadCronRuns = useCallback(
@@ -350,6 +364,8 @@ export function CronStudioPanel({
 
   function openCreateModal() {
     setEditingCronId(null);
+    setPreview(null);
+    setPreviewForKey("");
     setForm({
       name: "",
       botId: bots[0]?.id ?? "",
@@ -363,9 +379,11 @@ export function CronStudioPanel({
 
   function openEditModal(job: CronJobRecord) {
     setEditingCronId(job.id);
+    setPreview(null);
+    setPreviewForKey("");
     setForm({
       name: job.name,
-      botId: job.botId ?? bots[0]?.id ?? "",
+      botId: job.botId ?? "",
       cronExpr: job.cronExpr,
       timezone: job.timezone || "UTC",
       prompt: job.prompt ?? "",
@@ -375,6 +393,7 @@ export function CronStudioPanel({
   }
 
   async function handleSaveCron() {
+    if (savingCron) return;
     if (!form.name.trim()) {
       toast.error("请输入定时任务名称");
       return;
@@ -383,8 +402,12 @@ export function CronStudioPanel({
       toast.error("请输入 5 位 Cron 表达式");
       return;
     }
-    if (preview && !preview.valid) {
-      toast.error(preview.error || "Cron 表达式无效");
+    if (previewLoading || !previewIsFresh) {
+      toast.error("正在校验 Cron 表达式，请稍候");
+      return;
+    }
+    if (!preview || !preview.valid) {
+      toast.error(preview?.error || "Cron 表达式无效");
       return;
     }
     if (!form.prompt.trim()) {
@@ -419,6 +442,8 @@ export function CronStudioPanel({
   }
 
   async function handleToggleCron(job: CronJobRecord) {
+    if (togglingCronIds[job.id]) return;
+    setTogglingCronIds((prev) => ({ ...prev, [job.id]: true }));
     try {
       await hubFetch(hubUrl, `/api/v1/cron/${encodeURIComponent(job.id)}`, {
         method: "PATCH",
@@ -428,11 +453,18 @@ export function CronStudioPanel({
       onRefresh();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "切换失败");
+    } finally {
+      setTogglingCronIds((prev) => {
+        const next = { ...prev };
+        delete next[job.id];
+        return next;
+      });
     }
   }
 
   async function handleRunCronNow(job: CronJobRecord) {
-    setRunningCronId(job.id);
+    if (runningCronIds[job.id]) return;
+    setRunningCronIds((prev) => ({ ...prev, [job.id]: true }));
     try {
       const res = await hubFetch<{ ok?: boolean; sessionId?: string }>(
         hubUrl,
@@ -450,7 +482,11 @@ export function CronStudioPanel({
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "手动触发失败");
     } finally {
-      setRunningCronId(null);
+      setRunningCronIds((prev) => {
+        const next = { ...prev };
+        delete next[job.id];
+        return next;
+      });
     }
   }
 
@@ -761,13 +797,13 @@ export function CronStudioPanel({
                   <button
                     type="button"
                     className="ui-btn ui-btn-xs"
-                    disabled={runningCronId === job.id}
+                    disabled={Boolean(runningCronIds[job.id])}
                     onClick={() => void handleRunCronNow(job)}
                     title={display.isOnce ? "立即唤醒目标会话" : "立即试跑此定时任务并自动进入会话"}
                   >
                     <Rocket size={11} />
                     <span>
-                      {runningCronId === job.id
+                      {runningCronIds[job.id]
                         ? "触发中..."
                         : display.isOnce
                           ? "立即触发"
@@ -778,6 +814,7 @@ export function CronStudioPanel({
                     <button
                       type="button"
                       className="ui-btn ui-btn-xs"
+                      disabled={Boolean(togglingCronIds[job.id])}
                       onClick={() => void handleToggleCron(job)}
                     >
                       {job.enabled ? <Pause size={11} /> : <Play size={11} />}
@@ -996,7 +1033,13 @@ export function CronStudioPanel({
       )}
 
       {/* Visual Cron Schedule Studio Create / Edit Modal */}
-      <Dialog.Root open={editorOpen} onOpenChange={setEditorOpen}>
+      <Dialog.Root
+        open={editorOpen}
+        onOpenChange={(next) => {
+          if (!next && savingCron) return;
+          setEditorOpen(next);
+        }}
+      >
         <Dialog.Portal>
           <Dialog.Overlay className="radix-overlay" />
           <Dialog.Content
@@ -1031,7 +1074,12 @@ export function CronStudioPanel({
                 </Dialog.Description>
               </div>
               <Dialog.Close asChild>
-                <button type="button" className="ui-btn ui-btn-ghost ui-btn-xs" aria-label="关闭">
+                <button
+                  type="button"
+                  className="ui-btn ui-btn-ghost ui-btn-xs"
+                  aria-label="关闭"
+                  disabled={savingCron}
+                >
                   <X size={14} />
                 </button>
               </Dialog.Close>
@@ -1098,7 +1146,14 @@ export function CronStudioPanel({
                   value={form.botId}
                   onChange={(e) => setForm((prev) => ({ ...prev, botId: e.target.value }))}
                 >
-                  {bots.length === 0 && <option value="">（无可用 Bot）</option>}
+                  {bots.length === 0 ? (
+                    <option value="">（无可用 Bot）</option>
+                  ) : !form.botId ? (
+                    <option value="">（未指定 Bot）</option>
+                  ) : null}
+                  {form.botId && !bots.some((b) => b.id === form.botId) && (
+                    <option value={form.botId}>已删除 Bot ({form.botId})</option>
+                  )}
                   {bots.map((b) => (
                     <option key={b.id} value={b.id}>
                       {b.name}
@@ -1291,10 +1346,11 @@ export function CronStudioPanel({
                   data-testid="cron-editor-save-btn"
                   disabled={
                     savingCron ||
+                    previewLoading ||
+                    !previewReady ||
                     !form.name.trim() ||
                     !form.prompt.trim() ||
-                    !form.cronExpr.trim() ||
-                    Boolean(preview && !preview.valid)
+                    !form.cronExpr.trim()
                   }
                   onClick={() => void handleSaveCron()}
                 >

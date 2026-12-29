@@ -3328,7 +3328,10 @@ describe("@nous/web cockpit utilities", () => {
 
     expect(appSrc).toContain("shouldBypassNativeMenuActionForBrowserTakeover(action, document.activeElement)");
     expect(appSrc).toContain("shouldBypassGlobalShortcutForBrowserTakeover(document.activeElement)");
-    expect(browserSrc).toContain('data-browser-takeover-input="true"');
+    expect(browserSrc).toContain("data-browser-takeover-input={");
+    expect(browserSrc).toContain('streaming && streamMode === "interactive" ? "true" : undefined');
+    expect(browserSrc).toContain("tabIndex={-1}");
+    expect(browserSrc).toContain('disabled={!streaming || streamMode !== "interactive"}');
     expect(browserSrc).toContain("onPaste=");
     expect(browserSrc).toContain("onTouchStart=");
     expect(browserSrc).toContain("if (wsRef.current !== ws) return;");

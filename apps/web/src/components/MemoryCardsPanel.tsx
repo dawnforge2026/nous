@@ -49,6 +49,7 @@ import {
   type ImeKeyEventLike,
 } from "../lib/ime.js";
 import { formatShortcut } from "../lib/platform.js";
+import { useConfirm } from "./ConfirmDialog.js";
 import { MarkdownRenderer } from "./MarkdownRenderer.js";
 
 export const MEMORY_CARD_MAX_BYTES = 2048;
@@ -418,9 +419,11 @@ export function MemoryCardsPanel({
   onMutated,
   onNavigateToNeedsYou,
 }: MemoryCardsPanelProps) {
+  const confirm = useConfirm();
   const rootRef = useRef<HTMLDivElement | null>(null);
   const listSeqRef = useRef(0);
   const detailSeqRef = useRef(0);
+  const isDirtyRef = useRef(false);
   const onDirtyChangeRef = useRef(onDirtyChange);
   onDirtyChangeRef.current = onDirtyChange;
   const ime = useImeCompositionGuard();
@@ -555,6 +558,14 @@ export function MemoryCardsPanel({
     };
   }, [hubUrl, botId, defaultProjectId, initialProjects, initialBots]);
 
+  // Keep bot selectors & create form bound to current botId prop when switched in place
+  useEffect(() => {
+    if (botId) {
+      setSelectedBotId(botId);
+      setFormBotId(botId);
+    }
+  }, [botId]);
+
   // Apply external focus target (e.g., clicked from Doctor diagnostics)
   useEffect(() => {
     if (!initialFocusCard) return;
@@ -675,21 +686,72 @@ export function MemoryCardsPanel({
     [hubUrl, hydrateFormFromDetail],
   );
 
+  const confirmDiscardIfDirty = useCallback(
+    async (description: string): Promise<boolean> => {
+      if (!isDirtyRef.current) return true;
+      return confirm({
+        title: "放弃未保存的现态记忆修改？",
+        description,
+        confirmLabel: "放弃修改并继续",
+        cancelLabel: "留在当前编辑",
+        variant: "danger",
+      });
+    },
+    [confirm],
+  );
+
   const handleSelectCard = useCallback(
-    (card: MemoryCardRecord) => {
+    async (card: MemoryCardRecord) => {
+      const id = buildCardIdentity(card);
+      if (mode === "inspect" && selectedId === id) {
+        return;
+      }
+      const ok = await confirmDiscardIfDirty("当前现态记忆卡仍有未提交的修改，切换记忆卡后这些编辑将被清空。");
+      if (!ok) return;
       setMode("inspect");
       setPreviewMarkdown(false);
       setPromotedDraft(null);
-      const id = buildCardIdentity(card);
       setSelectedId(id);
       if (initialSelectedDetail && buildCardIdentity(initialSelectedDetail) === id) {
+        detailSeqRef.current += 1;
+        setDetailLoading(false);
         setSelectedDetail(initialSelectedDetail);
         hydrateFormFromDetail(initialSelectedDetail);
         return;
       }
       void loadCardDetail(card);
     },
-    [initialSelectedDetail, hydrateFormFromDetail, loadCardDetail],
+    [mode, selectedId, confirmDiscardIfDirty, initialSelectedDetail, hydrateFormFromDetail, loadCardDetail],
+  );
+
+  const handleChangeScopeFilter = useCallback(
+    async (nextScope: MemoryScopeFilter) => {
+      if (nextScope === scopeFilter) return;
+      const ok = await confirmDiscardIfDirty("当前现态记忆卡仍有未提交的修改，切换作用域后这些编辑将被清空。");
+      if (!ok) return;
+      setScopeFilter(nextScope);
+    },
+    [scopeFilter, confirmDiscardIfDirty],
+  );
+
+  const handleChangeSelectedProjectId = useCallback(
+    async (nextProjectId: string) => {
+      if (nextProjectId === selectedProjectId) return;
+      const ok = await confirmDiscardIfDirty("当前现态记忆卡仍有未提交的修改，切换项目作用域后这些编辑将被清空。");
+      if (!ok) return;
+      setSelectedProjectId(nextProjectId);
+    },
+    [selectedProjectId, confirmDiscardIfDirty],
+  );
+
+  const handleChangeSelectedBotId = useCallback(
+    async (nextBotId: string) => {
+      if (nextBotId === selectedBotId) return;
+      const ok = await confirmDiscardIfDirty("当前现态记忆卡仍有未提交的修改，切换 Bot 作用域后这些编辑将被清空。");
+      if (!ok) return;
+      setSelectedBotId(nextBotId);
+    },
+    [selectedBotId, confirmDiscardIfDirty],
   );
 
   useEffect(() => {
@@ -722,6 +784,20 @@ export function MemoryCardsPanel({
         });
         return;
       }
+      // Cross-scope switch left selectedId outside current allCards: re-select first visible card or clear stale inspector
+      if (!listLoading && listData !== null) {
+        if (visibleCards.length > 0) {
+          const first = visibleCards[0]!;
+          setSelectedId(buildCardIdentity(first));
+          void loadCardDetail(first);
+        } else {
+          detailSeqRef.current += 1;
+          setDetailLoading(false);
+          setSelectedId("");
+          setSelectedDetail(null);
+        }
+        return;
+      }
     }
     if (visibleCards.length > 0 && !selectedDetail) {
       const first = visibleCards[0]!;
@@ -734,12 +810,18 @@ export function MemoryCardsPanel({
     allCards,
     visibleCards,
     selectedDetail,
+    listLoading,
+    listData,
     initialSelectedDetail,
     initialFocusCard,
     loadCardDetail,
   ]);
 
-  const startCreateCard = useCallback(() => {
+  const startCreateCard = useCallback(async () => {
+    const ok = await confirmDiscardIfDirty("当前现态记忆卡仍有未提交的修改，新建现态卡将清空这些编辑。");
+    if (!ok) return;
+    detailSeqRef.current += 1;
+    setDetailLoading(false);
     setMode("create");
     setPreviewMarkdown(false);
     setDetailError(null);
@@ -759,7 +841,7 @@ export function MemoryCardsPanel({
     setFormContent("");
     setFormTtlDays("");
     setFormCommitMessage("");
-  }, [scopeFilter, botId, selectedProjectId, projects, selectedBotId, bots, categoryFilter]);
+  }, [confirmDiscardIfDirty, scopeFilter, botId, selectedProjectId, projects, selectedBotId, bots, categoryFilter]);
 
   // Validation & dirty tracking
   const byteBudget = useMemo(() => evaluateMemoryByteBudget(formContent), [formContent]);
@@ -778,10 +860,28 @@ export function MemoryCardsPanel({
     return { valid: true, value: n };
   }, [formTtlDays]);
 
+  const resolvedFormBotId = botId || formBotId.trim();
+
   const scopeTargetValid =
     formScope === "global" ||
     (formScope === "project" && Boolean(formProjectId.trim())) ||
-    (formScope === "bot" && Boolean(formBotId.trim()));
+    (formScope === "bot" && Boolean(resolvedFormBotId));
+
+  const duplicateExistingCard = useMemo(() => {
+    if (mode !== "create" || !trimmedKey || !keyValid) return null;
+    const candidateId = buildCardIdentity({
+      scope: formScope,
+      scopeId:
+        formScope === "project"
+          ? formProjectId.trim() || null
+          : formScope === "bot"
+            ? resolvedFormBotId || null
+            : null,
+      category: formCategory,
+      key: trimmedKey,
+    });
+    return allCards.find((c) => buildCardIdentity(c) === candidateId) ?? null;
+  }, [mode, trimmedKey, keyValid, formScope, formProjectId, resolvedFormBotId, formCategory, allCards]);
 
   const isDirty = useMemo(() => {
     if (mode === "create") {
@@ -796,6 +896,7 @@ export function MemoryCardsPanel({
       formCommitMessage.trim().length > 0
     );
   }, [mode, selectedDetail, formKey, formSummary, formContent, formTtlDays, formCommitMessage]);
+  isDirtyRef.current = isDirty;
 
   useEffect(() => {
     onDirtyChangeRef.current?.(isDirty);
@@ -823,13 +924,26 @@ export function MemoryCardsPanel({
 
   const handleSave = useCallback(async () => {
     if (!canSave) return;
+    if (mode === "create" && duplicateExistingCard) {
+      const ok = await confirm({
+        title: "覆盖已存在的现态记忆卡？",
+        description: `相同作用域与分类下已存在键名 "${trimmedKey}" 的现态记忆卡，继续保存将直接覆盖原内容。`,
+        detail: duplicateExistingCard.summary || duplicateExistingCard.key,
+        confirmLabel: "确认覆盖",
+        cancelLabel: "取消",
+        variant: "danger",
+      });
+      if (!ok) return;
+    }
+    detailSeqRef.current += 1;
+    setDetailLoading(false);
     setSaving(true);
     setDetailError(null);
     try {
       const res = await upsertMemoryCard(hubUrl, {
         scope: formScope,
         projectId: formScope === "project" ? formProjectId.trim() : undefined,
-        botId: formScope === "bot" ? formBotId.trim() : undefined,
+        botId: formScope === "bot" ? resolvedFormBotId : undefined,
         category: formCategory,
         key: trimmedKey,
         summary: formSummary.trim(),
@@ -837,6 +951,8 @@ export function MemoryCardsPanel({
         ttlDays: parsedTtl.value,
         commitMessage: formCommitMessage.trim() || undefined,
       });
+      detailSeqRef.current += 1;
+      setDetailLoading(false);
       setMode("inspect");
       setSelectedDetail(res.card);
       setSelectedId(buildCardIdentity(res.card));
@@ -860,10 +976,13 @@ export function MemoryCardsPanel({
     }
   }, [
     canSave,
+    mode,
+    duplicateExistingCard,
+    confirm,
     hubUrl,
     formScope,
     formProjectId,
-    formBotId,
+    resolvedFormBotId,
     formCategory,
     trimmedKey,
     formSummary,
@@ -875,9 +994,10 @@ export function MemoryCardsPanel({
     loadCards,
   ]);
 
-  // Global Cmd/Ctrl+S inside Memory panel with CJK IME composition safety
+  // Global Cmd/Ctrl+S inside Memory panel with CJK IME composition & modal isolation safety
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (deleteOpen || promoteOpen) return;
       if (
         shouldHandleMemoryShortcut(e, "save") &&
         !ime.isImeEnterOrComposing(e)
@@ -890,7 +1010,7 @@ export function MemoryCardsPanel({
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [canSave, handleSave, ime]);
+  }, [canSave, handleSave, ime, deleteOpen, promoteOpen]);
 
   const handleConfirmDelete = useCallback(async () => {
     if (!selectedDetail || deleting) return;
@@ -905,6 +1025,8 @@ export function MemoryCardsPanel({
         botId: selectedDetail.scope === "bot" ? selectedDetail.scopeId : undefined,
         reason: deleteReason.trim() || undefined,
       });
+      detailSeqRef.current += 1;
+      setDetailLoading(false);
       setDeleteOpen(false);
       setDeleteReason("");
       setSelectedDetail(null);
@@ -1052,7 +1174,7 @@ export function MemoryCardsPanel({
                   data-active={scopeFilter === tab.id}
                   data-testid={`memory-scope-${tab.id}`}
                   className="nous-segmented-item"
-                  onClick={() => setScopeFilter(tab.id)}
+                  onClick={() => void handleChangeScopeFilter(tab.id)}
                 >
                   {tab.label}
                 </button>
@@ -1067,7 +1189,7 @@ export function MemoryCardsPanel({
                 className="ui-select"
                 style={{ height: 28, fontSize: 12, padding: "2px 24px 2px 8px", maxWidth: 200 }}
                 value={selectedProjectId}
-                onChange={(e) => setSelectedProjectId(e.target.value)}
+                onChange={(e) => void handleChangeSelectedProjectId(e.target.value)}
               >
                 <option value="">全部项目</option>
                 {projects.map((p) => (
@@ -1086,7 +1208,7 @@ export function MemoryCardsPanel({
                 className="ui-select"
                 style={{ height: 28, fontSize: 12, padding: "2px 24px 2px 8px", maxWidth: 200 }}
                 value={selectedBotId}
-                onChange={(e) => setSelectedBotId(e.target.value)}
+                onChange={(e) => void handleChangeSelectedBotId(e.target.value)}
               >
                 <option value="">全部 Bot</option>
                 {bots.map((b) => (
@@ -1115,7 +1237,7 @@ export function MemoryCardsPanel({
               className="ui-btn ui-btn-primary ui-btn-xs"
               data-testid="memory-new-card-btn"
               disabled={Boolean(listData?.unsupported)}
-              onClick={startCreateCard}
+              onClick={() => void startCreateCard()}
             >
               <Plus size={12} />
               <span>新建现态卡</span>
@@ -1515,7 +1637,7 @@ export function MemoryCardsPanel({
                 <button
                   type="button"
                   className="ui-btn ui-btn-xs"
-                  onClick={startCreateCard}
+                  onClick={() => void startCreateCard()}
                 >
                   <Plus size={12} />
                   <span>创建第一张现态卡</span>
@@ -1544,7 +1666,7 @@ export function MemoryCardsPanel({
                   data-card-scope={card.scope}
                   data-card-category={card.category}
                   data-selected={selected ? "true" : "false"}
-                  onClick={() => handleSelectCard(card)}
+                  onClick={() => void handleSelectCard(card)}
                   style={{
                     width: "100%",
                     textAlign: "left",
@@ -1929,7 +2051,7 @@ export function MemoryCardsPanel({
                         <input
                           aria-label="目标 Bot"
                           className="ui-input mono"
-                          value={formBotId}
+                          value={resolvedFormBotId}
                           readOnly
                           disabled
                         />
@@ -1998,6 +2120,15 @@ export function MemoryCardsPanel({
                     {trimmedKey.length > 0 && !keyValid && (
                       <div style={{ fontSize: 11, color: "var(--status-danger)", marginTop: 3 }}>
                         仅支持小写字母、数字、点(.)、下划线(_)与连字符(-)
+                      </div>
+                    )}
+                    {duplicateExistingCard && (
+                      <div
+                        data-testid="memory-duplicate-warning"
+                        role="alert"
+                        style={{ fontSize: 11, color: "var(--status-warn)", marginTop: 3 }}
+                      >
+                        已存在同键名现态卡 ({duplicateExistingCard.key})，保存前将提示确认是否覆盖
                       </div>
                     )}
                   </div>
