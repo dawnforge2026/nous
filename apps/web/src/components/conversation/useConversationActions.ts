@@ -85,10 +85,12 @@ import {
 import {
   formatProviderShortBadge,
   reconcileEffortForProvider,
+  useProviderModelCatalog,
 } from "./useSessionNativeCapabilities.js";
 import type {
   ModelGroupItem,
   ProviderModelGroup,
+  UninstalledProviderItem,
 } from "./ConversationComposer.js";
 import {
   base64ToBlob,
@@ -277,11 +279,16 @@ export function buildComposerModelGroups(params: {
     id: string;
     label: string;
     contextWindowTokens?: number;
+    supportedEfforts?: readonly string[];
+    supportsEffort?: boolean;
   }> | null;
+  liveAvailableEfforts?: readonly string[] | null;
+  liveSupportsEffort?: boolean;
 }): {
   primary: ModelGroupItem[];
   others: ModelGroupItem[];
   byProvider: ProviderModelGroup[];
+  uninstalledProviders: UninstalledProviderItem[];
 } {
   const normalizeProv = (id?: string | null): string => {
     const t = (id ?? "").trim();
@@ -314,6 +321,8 @@ export function buildComposerModelGroups(params: {
     id: string;
     label: string;
     contextWindowTokens?: number;
+    supportedEfforts?: readonly string[];
+    supportsEffort?: boolean;
   }) => {
     if (!item.id || primarySeen.has(item.id)) return;
     primarySeen.add(item.id);
@@ -325,19 +334,39 @@ export function buildComposerModelGroups(params: {
       ...(item.contextWindowTokens !== undefined
         ? { contextWindowTokens: item.contextWindowTokens }
         : {}),
+      ...(item.supportedEfforts !== undefined
+        ? { supportedEfforts: [...item.supportedEfforts] }
+        : {}),
+      ...(item.supportsEffort !== undefined ? { supportsEffort: item.supportsEffort } : {}),
     });
   };
 
   if (params.liveAvailableModels && params.liveAvailableModels.length > 0) {
-    const ctxMap = new Map<string, number>();
+    const metaMap = new Map<
+      string,
+      {
+        contextWindowTokens?: number;
+        supportedEfforts?: readonly string[];
+        supportsEffort?: boolean;
+      }
+    >();
     for (const m of matchingProvider?.models ?? []) {
-      if (m.contextWindowTokens !== undefined) ctxMap.set(m.id, m.contextWindowTokens);
+      metaMap.set(m.id, {
+        ...(m.contextWindowTokens !== undefined ? { contextWindowTokens: m.contextWindowTokens } : {}),
+        ...(m.supportedEfforts !== undefined ? { supportedEfforts: m.supportedEfforts } : {}),
+        ...(m.supportsEffort !== undefined ? { supportsEffort: m.supportsEffort } : {}),
+      });
     }
     for (const m of params.liveAvailableModels) {
+      const catMeta = metaMap.get(m.id);
       pushPrimary({
         id: m.id,
         label: m.label,
-        contextWindowTokens: m.contextWindowTokens ?? ctxMap.get(m.id),
+        contextWindowTokens: m.contextWindowTokens ?? catMeta?.contextWindowTokens,
+        supportedEfforts:
+          m.supportedEfforts !== undefined ? m.supportedEfforts : catMeta?.supportedEfforts,
+        supportsEffort:
+          m.supportsEffort !== undefined ? m.supportsEffort : catMeta?.supportsEffort,
       });
     }
   } else if (matchingProvider) {
@@ -363,12 +392,29 @@ export function buildComposerModelGroups(params: {
     pushPrimary({ id: params.botDefaultModel, label: params.botDefaultModel });
   }
 
+  const currentProviderSupportsEffort =
+    params.liveSupportsEffort !== undefined
+      ? params.liveSupportsEffort
+      : matchingProvider?.supportsEffort;
+  const currentProviderEfforts =
+    currentProviderSupportsEffort === false
+      ? undefined
+      : params.liveAvailableEfforts && params.liveAvailableEfforts.length > 0
+        ? [...params.liveAvailableEfforts]
+        : matchingProvider?.availableEfforts && matchingProvider.availableEfforts.length > 0
+          ? [...matchingProvider.availableEfforts]
+          : undefined;
+
   const byProvider: ProviderModelGroup[] = [
     {
       providerId: currentProviderId,
       providerLabel: currentProviderLabel,
       isCurrent: true,
       models: primary,
+      ...(currentProviderEfforts ? { availableEfforts: currentProviderEfforts } : {}),
+      ...(currentProviderSupportsEffort !== undefined
+        ? { supportsEffort: currentProviderSupportsEffort }
+        : {}),
     },
   ];
 
@@ -388,6 +434,10 @@ export function buildComposerModelGroups(params: {
         ...(m.contextWindowTokens !== undefined
           ? { contextWindowTokens: m.contextWindowTokens }
           : {}),
+        ...(m.supportedEfforts !== undefined
+          ? { supportedEfforts: [...m.supportedEfforts] }
+          : {}),
+        ...(m.supportsEffort !== undefined ? { supportsEffort: m.supportsEffort } : {}),
       };
       provModels.push(item);
       others.push({
@@ -401,11 +451,32 @@ export function buildComposerModelGroups(params: {
         providerLabel: p.label,
         isCurrent: false,
         models: provModels,
+        ...(p.availableEfforts && p.availableEfforts.length > 0
+          ? { availableEfforts: [...p.availableEfforts] }
+          : {}),
+        ...(p.supportsEffort !== undefined ? { supportsEffort: p.supportsEffort } : {}),
       });
     }
   }
 
-  return { primary, others, byProvider };
+  const uninstalledProviders: UninstalledProviderItem[] = [];
+  if (hasAnyNodeMatch && nodeId) {
+    const seenUninstalled = new Set<string>();
+    for (const p of params.providerCatalog) {
+      const normId = normalizeProv(p.id);
+      if (normId === normalizeProv(currentProviderId)) continue;
+      if (p.availableOnNodes.includes(nodeId)) continue;
+      if (seenUninstalled.has(normId)) continue;
+      seenUninstalled.add(normId);
+      uninstalledProviders.push({
+        providerId: p.id,
+        providerLabel: p.label,
+        shortBadge: formatProviderShortBadge(p.id),
+      });
+    }
+  }
+
+  return { primary, others, byProvider, uninstalledProviders };
 }
 
 export interface UseConversationActionsParams {
@@ -454,7 +525,12 @@ export interface UseConversationActionsParams {
     id: string;
     label: string;
     contextWindowTokens?: number;
+    supportedEfforts?: readonly string[];
+    supportsEffort?: boolean;
   }> | null;
+  liveAvailableEfforts?: readonly string[] | null;
+  liveSupportsEffort?: boolean;
+  reconnectTick?: number;
   supportsCompact?: boolean;
   hasPlanMode?: boolean;
   onTriggerCompact?: () => void | Promise<void>;
@@ -492,6 +568,9 @@ export function useConversationActions({
   onEnqueueTurn,
   nativeCommands,
   liveAvailableModels,
+  liveAvailableEfforts,
+  liveSupportsEffort,
+  reconnectTick = 0,
   supportsCompact = false,
   hasPlanMode = false,
   onTriggerCompact,
@@ -592,7 +671,9 @@ export function useConversationActions({
   const [sessionWakeups, setSessionWakeups] = useState<CronJobRecord[]>([]);
   const [wakeupActionBusy, setWakeupActionBusy] = useState(false);
   const [customModelInput, setCustomModelInput] = useState(session.model);
-  const [providerCatalog, setProviderCatalog] = useState<ProviderCatalogEntry[]>([]);
+  const { providerCatalog, refreshProviderCatalog } = useProviderModelCatalog(hubUrl, {
+    reconnectTick,
+  });
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [rollingBackTurn, setRollingBackTurn] = useState<number | null>(null);
   const [dragHoverActive, setDragHoverActive] = useState(false);
@@ -891,19 +972,6 @@ export function useConversationActions({
     });
   }, []);
 
-  // Load provider model catalog for real model preset selector (P1-08)
-  useEffect(() => {
-    let cancelled = false;
-    void hubFetch<{ providers: ProviderCatalogEntry[] }>(hubUrl, "/api/v1/providers/models")
-      .then((res) => {
-        if (!cancelled) setProviderCatalog(res.providers ?? []);
-      })
-      .catch(() => undefined);
-    return () => {
-      cancelled = true;
-    };
-  }, [hubUrl]);
-
   useEffect(() => {
     setTitleDraft(session.title ?? "");
     setCustomModelInput(session.model);
@@ -1198,6 +1266,8 @@ export function useConversationActions({
         botDefaultProvider: bot?.defaultProvider,
         botDefaultModel: bot?.defaultModel,
         liveAvailableModels,
+        liveAvailableEfforts,
+        liveSupportsEffort,
       }),
     [
       providerCatalog,
@@ -1207,6 +1277,8 @@ export function useConversationActions({
       bot?.defaultProvider,
       bot?.defaultModel,
       liveAvailableModels,
+      liveAvailableEfforts,
+      liveSupportsEffort,
     ],
   );
 
@@ -1494,13 +1566,36 @@ export function useConversationActions({
     const m = nextModel.trim();
     if (!m) return;
     const targetProvider = (nextProvider ?? session.provider).trim() || session.provider;
-    const providerChanged = targetProvider !== session.provider;
+    const normProv = (id: string) => (id === "claude-code-acp" ? "claude-acp" : id);
+    const providerChanged = normProv(targetProvider) !== normProv(session.provider);
+    const modelChanged = m !== session.model;
+
+    // Look up target model's discovered supportedEfforts -> target provider's availableEfforts
+    const targetGroup = modelGroups.byProvider.find(
+      (g) => normProv(g.providerId) === normProv(targetProvider),
+    );
+    const targetModelMeta = targetGroup?.models.find((item) => item.id === m);
+    const targetCatalogEntry = providerCatalog.find(
+      (p) => normProv(p.id) === normProv(targetProvider),
+    );
+    const targetAdvertisedEfforts =
+      targetModelMeta?.supportedEfforts !== undefined
+        ? targetModelMeta.supportedEfforts
+        : targetGroup?.availableEfforts ?? targetCatalogEntry?.availableEfforts;
+
+    const requestedEffort = nextEffort ?? session.effort;
     const targetEffort =
-      nextEffort !== undefined
-        ? nextEffort
-        : providerChanged
-          ? reconcileEffortForProvider(session.effort, targetProvider)
+      providerChanged || modelChanged
+        ? reconcileEffortForProvider(requestedEffort, targetProvider, targetAdvertisedEfforts)
+        : nextEffort !== undefined
+          ? nextEffort
           : session.effort;
+    const targetSupportsEffort =
+      targetModelMeta?.supportsEffort !== undefined
+        ? targetModelMeta.supportsEffort
+        : targetModelMeta?.supportedEfforts !== undefined
+          ? targetModelMeta.supportedEfforts.length > 0
+          : (targetGroup?.supportsEffort ?? targetCatalogEntry?.supportsEffort) !== false;
     try {
       await hubFetch(hubUrl, `/api/v1/sessions/${encodeURIComponent(activeStreamSessionIdRef.current)}/switch-model`, {
         method: "POST",
@@ -1510,12 +1605,13 @@ export function useConversationActions({
           effort: targetEffort,
         }),
       });
+      const effortSuffix = targetSupportsEffort ? ` (${targetEffort})` : "";
       if (providerChanged) {
         toast.success(
-          `已切换至 ${formatProviderShortBadge(targetProvider)} · ${m} (${targetEffort})，下轮自动执行跨 Provider 上下文交接`,
+          `已切换至 ${formatProviderShortBadge(targetProvider)} · ${m}${effortSuffix}，下轮自动执行跨 Provider 上下文交接`,
         );
       } else {
-        toast.success(`已切换模型为 ${m} (${targetEffort})`);
+        toast.success(`已切换模型为 ${m}${effortSuffix}`);
       }
       onRefresh();
     } catch (err) {
@@ -2356,6 +2452,7 @@ export function useConversationActions({
     wakeupActionBusy,
     customModelInput,
     setCustomModelInput,
+    refreshProviderCatalog,
     copiedKey,
     rollingBackTurn,
     dragHoverActive,

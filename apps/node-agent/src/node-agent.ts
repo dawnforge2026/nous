@@ -761,7 +761,8 @@ export class NodeAgent {
             existingCached.availableModes.length > 0 ||
             existingCached.extraConfigOptions.length > 0 ||
             (existingCached.availableModels?.length ?? 0) > 0 ||
-            (existingCached.availableEfforts?.length ?? 0) > 0)
+            (existingCached.availableEfforts?.length ?? 0) > 0 ||
+            existingCached.supportsEffort === false)
         ) {
           this.probedNativeProviders.add(providerId);
           continue;
@@ -784,7 +785,8 @@ export class NodeAgent {
               snapshot.availableModes.length > 0 ||
               snapshot.extraConfigOptions.length > 0 ||
               (snapshot.availableModels?.length ?? 0) > 0 ||
-              (snapshot.availableEfforts?.length ?? 0) > 0)
+              (snapshot.availableEfforts?.length ?? 0) > 0 ||
+              snapshot.supportsEffort === false)
           ) {
             this.probedNativeProviders.add(providerId);
             if (this.isConnected && !this.stopped && !probeAc.signal.aborted) {

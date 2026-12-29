@@ -543,7 +543,20 @@ describe("Hub REST & WS: Native ACP Capabilities, Modes, L0 Guard, Tier 4 Slash 
       "content-type": "application/json",
     };
 
-    // Push live agy-acp capabilities with real discovered models & efforts
+    // Verify default catalog before any custom provider is advertised contains ONLY the 4 first-class providers
+    const defaultCatalogRes = await fetch(`${hub.baseUrl}/api/v1/providers/models`, { headers });
+    expect(defaultCatalogRes.status).toBe(200);
+    const defaultCatalog = (await defaultCatalogRes.json()) as {
+      providers: Array<{ id: string }>;
+    };
+    expect(defaultCatalog.providers.map((p) => p.id).sort()).toEqual([
+      "agy-acp",
+      "claude-acp",
+      "codex-acp",
+      "pi-acp",
+    ]);
+
+    // Push live agy-acp capabilities with real discovered models & per-model efforts
     node.sendNotification("session.native_meta", {
       nodeId: "node-live-models",
       sessionId: sess.id,
@@ -558,11 +571,69 @@ describe("Hub REST & WS: Native ACP Capabilities, Modes, L0 Guard, Tier 4 Slash 
         currentModeId: "default",
         extraConfigOptions: [],
         availableModels: [
-          { id: "gemini-3-pro", label: "Gemini 3 Pro" },
-          { id: "gemini-3-flash", label: "Gemini 3 Flash" },
+          {
+            id: "gemini-3-pro",
+            label: "Gemini 3 Pro",
+            supportedEfforts: ["low", "medium", "high", "xhigh"],
+            supportsEffort: true,
+          },
+          {
+            id: "gemini-3-flash",
+            label: "Gemini 3 Flash",
+            supportedEfforts: ["low", "medium", "high"],
+            supportsEffort: true,
+          },
         ],
         availableEfforts: ["low", "medium", "high", "xhigh"],
+        supportsEffort: true,
         supportsCompact: true,
+        updatedAt: Date.now(),
+      },
+    });
+    // Push live claude-acp (with `max` on Opus, unsupported on Haiku) & codex-acp (supportsEffort: false)
+    node.sendNotification("session.native_meta", {
+      nodeId: "node-live-models",
+      snapshot: {
+        provider: "claude-acp",
+        source: "live",
+        availableCommands: [],
+        availableModes: [],
+        currentModeId: null,
+        extraConfigOptions: [],
+        availableModels: [
+          {
+            id: "claude-opus-4-6",
+            label: "Claude Opus 4.6",
+            supportedEfforts: ["low", "medium", "high", "max"],
+            supportsEffort: true,
+          },
+          {
+            id: "claude-haiku-4-5",
+            label: "Claude Haiku 4.5",
+            supportedEfforts: [],
+            supportsEffort: false,
+          },
+        ],
+        availableEfforts: ["low", "medium", "high", "max"],
+        supportsEffort: true,
+        supportsCompact: true,
+        updatedAt: Date.now(),
+      },
+    });
+    node.sendNotification("session.native_meta", {
+      nodeId: "node-live-models",
+      snapshot: {
+        provider: "codex-acp",
+        source: "live",
+        availableCommands: [],
+        availableModes: [],
+        currentModeId: null,
+        extraConfigOptions: [],
+        availableModels: [
+          { id: "gpt-5.4", label: "GPT-5.4", supportedEfforts: [], supportsEffort: false },
+        ],
+        supportsEffort: false,
+        supportsCompact: false,
         updatedAt: Date.now(),
       },
     });
@@ -571,19 +642,50 @@ describe("Hub REST & WS: Native ACP Capabilities, Modes, L0 Guard, Tier 4 Slash 
     const catalogRes = await fetch(`${hub.baseUrl}/api/v1/providers/models`, { headers });
     expect(catalogRes.status).toBe(200);
     const catalog = (await catalogRes.json()) as {
-      providers: Array<{ id: string; availableOnNodes: string[]; models: Array<{ id: string }> }>;
+      providers: Array<{
+        id: string;
+        availableOnNodes: string[];
+        availableEfforts?: string[];
+        supportsEffort?: boolean;
+        models: Array<{ id: string; supportedEfforts?: string[]; supportsEffort?: boolean }>;
+      }>;
     };
 
-    // 1. agy-acp now shows live discovered models instead of stale hardcoded placeholders
+    // 1. agy-acp now shows live discovered models + provider & per-model efforts
     const agyEntry = catalog.providers.find((p) => p.id === "agy-acp");
     expect(agyEntry?.models.map((m) => m.id)).toEqual(["gemini-3-pro", "gemini-3-flash"]);
+    expect(agyEntry?.availableEfforts).toEqual(["low", "medium", "high", "xhigh"]);
+    expect(agyEntry?.supportsEffort).toBe(true);
+    expect(agyEntry?.models.find((m) => m.id === "gemini-3-flash")?.supportedEfforts).toEqual([
+      "low",
+      "medium",
+      "high",
+    ]);
     // 2. pi-acp retains live providerModels discovery
     const piEntry = catalog.providers.find((p) => p.id === "pi-acp");
     expect(piEntry?.models.map((m) => m.id)).toContain("anthropic/claude-sonnet-4");
-    // 3. claude-code-acp is normalized cleanly to claude-acp
+    // 3. claude-code-acp is normalized cleanly to claude-acp and preserves Opus max + Haiku supportsEffort:false
     const claudeEntry = catalog.providers.find((p) => p.id === "claude-acp");
     expect(claudeEntry?.availableOnNodes).toContain("node-live-models");
+    expect(claudeEntry?.availableEfforts).toEqual(["low", "medium", "high", "max"]);
+    expect(claudeEntry?.supportsEffort).toBe(true);
+    expect(claudeEntry?.models.find((m) => m.id === "claude-opus-4-6")?.supportedEfforts).toEqual([
+      "low",
+      "medium",
+      "high",
+      "max",
+    ]);
+    expect(claudeEntry?.models.find((m) => m.id === "claude-haiku-4-5")).toMatchObject({
+      supportedEfforts: [],
+      supportsEffort: false,
+    });
     expect(catalog.providers.some((p) => p.id === "claude-code-acp")).toBe(false);
+    expect(catalog.providers.some((p) => p.id === "gemini-cli")).toBe(false);
+    expect(catalog.providers.some((p) => p.id === "opencode")).toBe(false);
+    // 4. codex-acp explicitly propagates supportsEffort: false and omits fake availableEfforts
+    const codexEntry = catalog.providers.find((p) => p.id === "codex-acp");
+    expect(codexEntry?.supportsEffort).toBe(false);
+    expect(codexEntry?.availableEfforts).toBeUndefined();
 
     // 4. Cross-provider switch clears stale agy-acp session snapshot so native-capabilities reflects pi-acp
     const swRes = await fetch(`${hub.baseUrl}/api/v1/sessions/${sess.id}/switch-model`, {
@@ -606,5 +708,109 @@ describe("Hub REST & WS: Native ACP Capabilities, Modes, L0 Guard, Tier 4 Slash 
     ).json()) as ProviderNativeCapabilitiesSnapshot;
     expect(capsAfter.provider).toBe("pi-acp");
     expect(capsAfter.availableEfforts).toBeUndefined();
+
+    // 5. Server-side effort clamping on switch-model & sidechat create when live pi-acp catalog only supports off..high (NO xhigh)
+    node.sendNotification("session.native_meta", {
+      nodeId: "node-live-models",
+      snapshot: {
+        provider: "pi-acp",
+        source: "live",
+        availableCommands: [],
+        availableModes: [],
+        currentModeId: null,
+        extraConfigOptions: [],
+        availableModels: [
+          {
+            id: "anthropic/claude-sonnet-4",
+            label: "Claude Sonnet 4 (Pi)",
+            supportedEfforts: ["off", "minimal", "low", "medium", "high"],
+            supportsEffort: true,
+          },
+          {
+            id: "custom/no-reasoning",
+            label: "No Reasoning Model",
+            supportedEfforts: [],
+            supportsEffort: false,
+          },
+        ],
+        availableEfforts: ["off", "minimal", "low", "medium", "high"],
+        supportsEffort: true,
+        supportsCompact: true,
+        updatedAt: Date.now(),
+      },
+    });
+    await new Promise((r) => setTimeout(r, 100));
+
+    // 5a. Explicit effort: "xhigh" -> clamped to "high" and persisted in SQLite
+    const clampExplicitRes = await fetch(`${hub.baseUrl}/api/v1/sessions/${sess.id}/switch-model`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        provider: "pi-acp",
+        model: "anthropic/claude-sonnet-4",
+        effort: "xhigh",
+      }),
+    });
+    expect(clampExplicitRes.status).toBe(200);
+    const clampExplicitJson = (await clampExplicitRes.json()) as {
+      session: { provider: string; model: string; effort: string };
+    };
+    expect(clampExplicitJson.session.effort).toBe("high");
+    expect(hub.orchestrator.getSession(sess.id)?.effort).toBe("high");
+
+    // 5b. Switch back to agy-acp with effort: "xhigh", then switch to pi-acp OMITTING effort -> still clamps xhigh -> high
+    await fetch(`${hub.baseUrl}/api/v1/sessions/${sess.id}/switch-model`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        provider: "agy-acp",
+        model: "gemini-3-pro",
+        effort: "xhigh",
+      }),
+    });
+    expect(hub.orchestrator.getSession(sess.id)?.effort).toBe("xhigh");
+
+    const clampOmittedRes = await fetch(`${hub.baseUrl}/api/v1/sessions/${sess.id}/switch-model`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        provider: "pi-acp",
+        model: "anthropic/claude-sonnet-4",
+      }),
+    });
+    expect(clampOmittedRes.status).toBe(200);
+    const clampOmittedJson = (await clampOmittedRes.json()) as {
+      session: { provider: string; model: string; effort: string };
+    };
+    expect(clampOmittedJson.session.effort).toBe("high");
+    expect(hub.orchestrator.getSession(sess.id)?.effort).toBe("high");
+
+    // 5c. Sidechat create with explicit/inherited xhigh targeting pi-acp off..high model -> clamped to high
+    const sidechatRes = await fetch(`${hub.baseUrl}/api/v1/sessions/${sess.id}/sidechats`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        provider: "pi-acp",
+        model: "anthropic/claude-sonnet-4",
+        effort: "xhigh",
+      }),
+    });
+    expect(sidechatRes.status).toBe(201);
+    const sidechatJson = (await sidechatRes.json()) as { sidechat: { effort: string } };
+    expect(sidechatJson.sidechat.effort).toBe("high");
+
+    // 5d. Non-effort model (supportsEffort: false / supportedEfforts: []) preserves incoming effort cleanly
+    const noEffRes = await fetch(`${hub.baseUrl}/api/v1/sessions/${sess.id}/switch-model`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        provider: "pi-acp",
+        model: "custom/no-reasoning",
+        effort: "medium",
+      }),
+    });
+    expect(noEffRes.status).toBe(200);
+    const noEffJson = (await noEffRes.json()) as { session: { effort: string } };
+    expect(noEffJson.session.effort).toBe("medium");
   });
 });

@@ -10,6 +10,7 @@ import {
 } from "react";
 import * as Dialog from "@radix-ui/react-dialog";
 import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
+import * as Popover from "@radix-ui/react-popover";
 import {
   AlertTriangle,
   ArrowUp,
@@ -35,8 +36,10 @@ import {
   Play,
   Plus,
   RotateCcw,
+  Search,
   Server,
   Shield,
+  Terminal,
   X,
   Zap,
   ZoomIn,
@@ -60,8 +63,9 @@ import {
   formatProviderShortBadge,
   getCustomWorkflowModes,
   hasActiveExtraConfigOption,
+  reconcileEffortForProvider,
   resolveCurrentProviderMode,
-  resolveEffortChoices,
+  resolveModelEffortState,
 } from "./useSessionNativeCapabilities.js";
 import type { ConversationTurn } from "../../lib/chat-stream.js";
 import {
@@ -124,6 +128,8 @@ export interface ModelGroupItem {
   provider?: string;
   providerLabel?: string;
   contextWindowTokens?: number;
+  supportedEfforts?: string[];
+  supportsEffort?: boolean;
 }
 
 export interface ProviderModelGroup {
@@ -131,6 +137,80 @@ export interface ProviderModelGroup {
   providerLabel: string;
   isCurrent: boolean;
   models: ModelGroupItem[];
+  availableEfforts?: string[];
+  supportsEffort?: boolean;
+}
+
+export interface UninstalledProviderItem {
+  providerId: string;
+  providerLabel: string;
+  shortBadge: string;
+}
+
+function normalizeProviderKey(id?: string | null): string {
+  const t = (id ?? "").trim();
+  return t === "claude-code-acp" ? "claude-acp" : t;
+}
+
+/**
+ * Formats a context window token count into a compact human-readable badge (e.g. `1M`, `272K`, `200K`).
+ */
+export function formatContextWindowBadge(tokens?: number | null): string | null {
+  if (typeof tokens !== "number" || !Number.isFinite(tokens) || tokens <= 0) return null;
+  if (tokens >= 1_000_000) {
+    const m = tokens / 1_000_000;
+    return Number.isInteger(m) ? `${m}M` : `${m.toFixed(1).replace(/\.0$/, "")}M`;
+  }
+  if (tokens >= 1_000) {
+    return `${Math.round(tokens / 1_000)}K`;
+  }
+  return `${Math.round(tokens)}`;
+}
+
+/**
+ * Resolves the human-friendly model display label from `modelGroups`, falling back to `modelId`.
+ */
+export function resolveFriendlyModelLabel(
+  modelGroups: {
+    primary: readonly ModelGroupItem[];
+    others?: readonly ModelGroupItem[];
+    byProvider?: readonly ProviderModelGroup[];
+  },
+  provider: string | null | undefined,
+  modelId: string,
+): string {
+  const cleanId = (modelId ?? "").trim();
+  if (!cleanId) return "";
+  const normProv = normalizeProviderKey(provider);
+
+  if (modelGroups.byProvider && modelGroups.byProvider.length > 0) {
+    const matchingGroup = modelGroups.byProvider.find(
+      (g) => normalizeProviderKey(g.providerId) === normProv,
+    );
+    const inMatching = matchingGroup?.models.find((m) => m.id === cleanId);
+    if (inMatching?.label?.trim()) return inMatching.label.trim();
+  }
+
+  const inPrimary = modelGroups.primary.find((m) => m.id === cleanId);
+  if (inPrimary?.label?.trim()) return inPrimary.label.trim();
+
+  if (modelGroups.byProvider) {
+    for (const g of modelGroups.byProvider) {
+      const hit = g.models.find((m) => m.id === cleanId);
+      if (hit?.label?.trim()) return hit.label.trim();
+    }
+  }
+
+  return cleanId;
+}
+
+/**
+ * Returns true when a model's raw ID differs meaningfully from its display label and should appear as a subtle subtitle.
+ */
+export function shouldShowModelIdSubtitle(modelId: string, label: string): boolean {
+  const idClean = modelId.trim().toLowerCase();
+  const labelClean = label.trim().toLowerCase();
+  return Boolean(idClean && labelClean && idClean !== labelClean);
 }
 
 export interface ComposerMentionItem {
@@ -374,10 +454,13 @@ export interface ConversationComposerProps {
     primary: ModelGroupItem[];
     others: ModelGroupItem[];
     byProvider?: ProviderModelGroup[];
+    uninstalledProviders?: UninstalledProviderItem[];
   };
   customModelInput: string;
   setCustomModelInput: (val: string) => void;
   onSwitchModel: (nextModel: string, nextEffort?: string, nextProvider?: string) => Promise<void>;
+  /** Optional callback triggered when the model/provider/effort popover opens to refresh live catalog capabilities. */
+  onModelMenuOpen?: () => void;
   permissionLevel: PermissionCapability;
   setPermissionLevel: (val: PermissionCapability) => void;
   botPermissionCeiling: number;
@@ -471,6 +554,7 @@ export function ConversationComposer({
   customModelInput,
   setCustomModelInput,
   onSwitchModel,
+  onModelMenuOpen,
   permissionLevel,
   setPermissionLevel,
   botPermissionCeiling,
@@ -518,6 +602,12 @@ export function ConversationComposer({
   const [localActiveNativeCommand, setLocalActiveNativeCommand] =
     useState<ProviderSlashCommand | null>(null);
   const [modelMenuOpen, setModelMenuOpen] = useState<boolean>(false);
+  const [selectedProviderTab, setSelectedProviderTab] = useState<string>(session.provider);
+  const [modelSearchQuery, setModelSearchQuery] = useState<string>("");
+  const [pendingEffortByProvider, setPendingEffortByProvider] = useState<Record<string, string>>({});
+  const [customModelOpen, setCustomModelOpen] = useState<boolean>(false);
+  const [uninstalledExpanded, setUninstalledExpanded] = useState<boolean>(false);
+  const customModelInputRef = useRef<HTMLInputElement | null>(null);
   const lastModelMenuNonceRef = useRef<number>(modelMenuOpenNonce);
   useEffect(() => {
     if (modelMenuOpenNonce !== lastModelMenuNonceRef.current) {
@@ -525,6 +615,21 @@ export function ConversationComposer({
       setModelMenuOpen(true);
     }
   }, [modelMenuOpenNonce]);
+  useEffect(() => {
+    if (modelMenuOpen) {
+      setSelectedProviderTab(session.provider);
+      setModelSearchQuery("");
+      setPendingEffortByProvider({});
+      setCustomModelOpen(false);
+      setUninstalledExpanded(false);
+      onModelMenuOpen?.();
+    }
+  }, [modelMenuOpen, session.provider, onModelMenuOpen]);
+  useEffect(() => {
+    if (customModelOpen) {
+      window.requestAnimationFrame(() => customModelInputRef.current?.focus());
+    }
+  }, [customModelOpen]);
   const resolvedActiveNativeCommand =
     activeNativeCommand !== undefined ? activeNativeCommand : localActiveNativeCommand;
   const setResolvedActiveNativeCommand = (cmd: ProviderSlashCommand | null) => {
@@ -570,19 +675,200 @@ export function ConversationComposer({
     () => hasActiveExtraConfigOption(extraConfigOptions),
     [extraConfigOptions],
   );
-  const effortChoices = useMemo(
-    () =>
-      resolveEffortChoices(
-        session.provider,
-        session.effort,
-        nativeCapabilities?.availableEfforts,
-      ),
-    [session.provider, session.effort, nativeCapabilities?.availableEfforts],
-  );
   const providerShortBadge = useMemo(
     () => formatProviderShortBadge(session.provider || nativeCapabilities?.provider),
     [session.provider, nativeCapabilities?.provider],
   );
+  const friendlyModelLabel = useMemo(
+    () => resolveFriendlyModelLabel(modelGroups, session.provider, session.model),
+    [modelGroups, session.provider, session.model],
+  );
+  const effectiveProviderGroups = useMemo<ProviderModelGroup[]>(() => {
+    if (modelGroups.byProvider && modelGroups.byProvider.length > 0) {
+      return modelGroups.byProvider;
+    }
+    const currentProvId = session.provider || "default";
+    const groups: ProviderModelGroup[] = [
+      {
+        providerId: currentProvId,
+        providerLabel: formatProviderShortBadge(currentProvId),
+        isCurrent: true,
+        models: modelGroups.primary,
+      },
+    ];
+    if (modelGroups.others.length > 0) {
+      const othersByProv = new Map<string, ProviderModelGroup>();
+      for (const m of modelGroups.others) {
+        const pid = m.provider ?? "other";
+        let g = othersByProv.get(pid);
+        if (!g) {
+          g = {
+            providerId: pid,
+            providerLabel: m.providerLabel ?? formatProviderShortBadge(pid),
+            isCurrent: false,
+            models: [],
+          };
+          othersByProv.set(pid, g);
+        }
+        g.models.push(m);
+      }
+      groups.push(...othersByProv.values());
+    }
+    return groups;
+  }, [modelGroups, session.provider]);
+
+  const currentProviderGroup = useMemo<ProviderModelGroup | undefined>(
+    () =>
+      effectiveProviderGroups.find(
+        (g) => normalizeProviderKey(g.providerId) === normalizeProviderKey(session.provider),
+      ) ?? effectiveProviderGroups.find((g) => g.isCurrent),
+    [effectiveProviderGroups, session.provider],
+  );
+
+  const activeSessionModelMeta = useMemo<ModelGroupItem | undefined>(() => {
+    const inGroup = currentProviderGroup?.models.find((m) => m.id === session.model);
+    if (inGroup) return inGroup;
+    return modelGroups.primary.find((m) => m.id === session.model);
+  }, [currentProviderGroup, modelGroups.primary, session.model]);
+
+  const activeSessionEffortState = useMemo(() => {
+    const capMatchesProvider =
+      nativeCapabilities &&
+      normalizeProviderKey(nativeCapabilities.provider) === normalizeProviderKey(session.provider);
+    return resolveModelEffortState({
+      provider: session.provider,
+      currentEffort: session.effort,
+      modelSupportedEfforts: activeSessionModelMeta?.supportedEfforts,
+      modelSupportsEffort: activeSessionModelMeta?.supportsEffort,
+      sessionAvailableEfforts: capMatchesProvider ? nativeCapabilities?.availableEfforts : undefined,
+      sessionSupportsEffort: capMatchesProvider ? nativeCapabilities?.supportsEffort : undefined,
+      providerAvailableEfforts: currentProviderGroup?.availableEfforts,
+      providerSupportsEffort: currentProviderGroup?.supportsEffort,
+      includeCurrentEffort: false,
+    });
+  }, [
+    session.provider,
+    session.effort,
+    activeSessionModelMeta?.supportedEfforts,
+    activeSessionModelMeta?.supportsEffort,
+    nativeCapabilities,
+    currentProviderGroup?.availableEfforts,
+    currentProviderGroup?.supportsEffort,
+  ]);
+
+  const displayedSessionEffort = useMemo(() => {
+    if (!activeSessionEffortState.supportsEffort || activeSessionEffortState.choices.length === 0) {
+      return session.effort;
+    }
+    return reconcileEffortForProvider(
+      session.effort,
+      session.provider,
+      activeSessionEffortState.choices,
+    );
+  }, [
+    activeSessionEffortState.supportsEffort,
+    activeSessionEffortState.choices,
+    session.effort,
+    session.provider,
+  ]);
+
+  const activeTabGroup = useMemo<ProviderModelGroup | undefined>(() => {
+    const normSelected = normalizeProviderKey(selectedProviderTab);
+    return (
+      effectiveProviderGroups.find((g) => normalizeProviderKey(g.providerId) === normSelected) ??
+      effectiveProviderGroups.find((g) => g.isCurrent) ??
+      effectiveProviderGroups[0]
+    );
+  }, [effectiveProviderGroups, selectedProviderTab]);
+
+  const activeTabProviderId = activeTabGroup?.providerId ?? session.provider;
+  const isCrossProviderPreview =
+    normalizeProviderKey(activeTabProviderId) !== normalizeProviderKey(session.provider);
+
+  const activeTabEffortState = useMemo(() => {
+    if (!isCrossProviderPreview) return activeSessionEffortState;
+    const allModelsExplicitlyUnsupported =
+      Boolean(activeTabGroup?.models.length) &&
+      activeTabGroup!.models.every(
+        (m) =>
+          m.supportsEffort === false ||
+          (Array.isArray(m.supportedEfforts) && m.supportedEfforts.length === 0),
+      );
+    return resolveModelEffortState({
+      provider: activeTabProviderId,
+      currentEffort: pendingEffortByProvider[activeTabProviderId] ?? null,
+      providerAvailableEfforts: activeTabGroup?.availableEfforts,
+      providerSupportsEffort:
+        activeTabGroup?.supportsEffort !== undefined
+          ? activeTabGroup.supportsEffort
+          : allModelsExplicitlyUnsupported
+            ? false
+            : undefined,
+      includeCurrentEffort: false,
+    });
+  }, [
+    isCrossProviderPreview,
+    activeSessionEffortState,
+    activeTabGroup,
+    activeTabProviderId,
+    pendingEffortByProvider,
+  ]);
+
+  const activeTabEffortChoices = activeTabEffortState.choices;
+
+  const activeTabEffortValue = useMemo(() => {
+    if (!isCrossProviderPreview) return displayedSessionEffort;
+    return (
+      pendingEffortByProvider[activeTabProviderId] ??
+      reconcileEffortForProvider(
+        displayedSessionEffort,
+        activeTabProviderId,
+        activeTabEffortState.supportsEffort ? activeTabEffortChoices : [],
+      )
+    );
+  }, [
+    isCrossProviderPreview,
+    displayedSessionEffort,
+    pendingEffortByProvider,
+    activeTabProviderId,
+    activeTabEffortState.supportsEffort,
+    activeTabEffortChoices,
+  ]);
+
+  const visibleModelGroups = useMemo<ProviderModelGroup[]>(() => {
+    const q = modelSearchQuery.trim().toLowerCase();
+    if (!q) {
+      return activeTabGroup ? [activeTabGroup] : [];
+    }
+    const matched: ProviderModelGroup[] = [];
+    for (const group of effectiveProviderGroups) {
+      const badge = formatProviderShortBadge(group.providerId).toLowerCase();
+      const provLabel = group.providerLabel.toLowerCase();
+      const provMatches = badge.includes(q) || provLabel.includes(q) || group.providerId.toLowerCase().includes(q);
+      const models = provMatches
+        ? group.models
+        : group.models.filter(
+            (m) => m.label.toLowerCase().includes(q) || m.id.toLowerCase().includes(q),
+          );
+      if (models.length > 0) {
+        matched.push({ ...group, models });
+      }
+    }
+    return matched;
+  }, [modelSearchQuery, activeTabGroup, effectiveProviderGroups]);
+
+  const uninstalledProviders = modelGroups.uninstalledProviders ?? [];
+
+  const handleSubmitCustomModel = () => {
+    const nextModel = customModelInput.trim();
+    if (!nextModel) return;
+    const nextEffort =
+      isCrossProviderPreview && activeTabEffortState.supportsEffort
+        ? activeTabEffortValue
+        : undefined;
+    setModelMenuOpen(false);
+    void onSwitchModel(nextModel, nextEffort, activeTabProviderId);
+  };
   const activeSendShortcut = sendShortcut ?? localSendShortcut;
   const activeSendShortcutRef = useRef<ComposerSendShortcut>(activeSendShortcut);
   activeSendShortcutRef.current = activeSendShortcut;
@@ -1930,7 +2216,7 @@ export function ConversationComposer({
           {/* Decluttered 3-Group Bottom Toolbar: Left controls | Middle context chip | Right send/stop */}
           <div className="nous-composer-toolbar">
             <div className="nous-composer-left">
-              {/* Group 1a: + Attachment Button */}
+              {/* Group 1a: Left Utility Icon Group (+, Template, Voice) */}
               <input
                 ref={fileInputRef}
                 type="file"
@@ -1946,19 +2232,11 @@ export function ConversationComposer({
               <button
                 type="button"
                 data-testid="composer-attach-btn"
-                className="ui-btn ui-btn-ghost ui-btn-xs nous-touch-target"
+                className="nous-composer-icon-btn nous-touch-target"
                 disabled={isViewingOlderSegment}
                 onClick={() => fileInputRef.current?.click()}
                 title={`添加文件或截图（支持 ${pasteShortcutLabel} 直接粘贴与拖拽）`}
                 aria-label="添加附件"
-                style={{
-                  flexShrink: 0,
-                  width: 26,
-                  height: 26,
-                  padding: 0,
-                  borderRadius: 999,
-                  border: "1px solid var(--border-hairline)",
-                }}
               >
                 <Plus size={14} />
               </button>
@@ -1967,7 +2245,7 @@ export function ConversationComposer({
               <button
                 type="button"
                 data-testid="composer-template-button"
-                className="ui-btn ui-btn-ghost ui-btn-xs nous-touch-target"
+                className="nous-composer-icon-btn nous-touch-target"
                 data-active={templatePopoverOpen ? "true" : "false"}
                 disabled={isViewingOlderSegment}
                 onClick={() => {
@@ -1976,17 +2254,8 @@ export function ConversationComposer({
                 }}
                 title="插入提示词模板（或在空输入框键入 / 唤起）"
                 aria-label="插入提示词模板"
-                style={{
-                  flexShrink: 0,
-                  width: 26,
-                  height: 26,
-                  padding: 0,
-                  borderRadius: 999,
-                  border: "1px solid var(--border-hairline)",
-                  color: templatePopoverOpen ? "var(--accent-primary)" : undefined,
-                }}
               >
-                <Bookmark size={12.5} />
+                <Bookmark size={13} />
               </button>
 
               {/* Group 1a-3: Push-to-Talk Voice Dictation Mic Button (Alt+V) */}
@@ -1995,7 +2264,7 @@ export function ConversationComposer({
                 data-testid="composer-voice-btn"
                 data-listening={voice.isListening ? "true" : "false"}
                 data-supported={voice.isSupported ? "true" : "false"}
-                className="ui-btn ui-btn-ghost ui-btn-xs nous-touch-target"
+                className="nous-composer-icon-btn nous-touch-target"
                 disabled={isViewingOlderSegment}
                 onClick={() => voice.toggle()}
                 title={
@@ -2015,334 +2284,452 @@ export function ConversationComposer({
                       : "开始语音听写"
                 }
                 aria-pressed={voice.isListening}
-                style={{
-                  flexShrink: 0,
-                  width: 26,
-                  height: 26,
-                  padding: 0,
-                  borderRadius: 999,
-                  border: voice.isListening
-                    ? "1px solid var(--accent-primary)"
-                    : "1px solid var(--border-hairline)",
-                  background: voice.isListening
-                    ? "color-mix(in srgb, var(--accent-primary) 14%, transparent)"
-                    : undefined,
-                  color: voice.isListening
-                    ? "var(--accent-primary)"
-                    : !voice.isSupported
-                      ? "var(--text-faint)"
-                      : undefined,
-                }}
+                style={
+                  !voice.isSupported && !voice.isListening
+                    ? { color: "var(--text-faint)" }
+                    : undefined
+                }
               >
-                {voice.isListening ? <Mic size={13} /> : voice.isSupported ? <Mic size={13} /> : <MicOff size={12.5} />}
+                {voice.isListening ? <Mic size={13.5} /> : voice.isSupported ? <Mic size={13.5} /> : <MicOff size={13} />}
               </button>
 
-              {/* Group 1b: Merged `Model · Effort` Compact Pill (strictly masked during unrevealed Blind Mode) */}
+              {/* Subtle Hairline Divider between Utility Icons & Session Control Pills */}
+              <span className="nous-composer-toolbar-divider" aria-hidden="true" />
+
+              {/* Group 1b: Merged `Provider · Model · Effort` Pill (strictly masked during unrevealed Blind Mode) */}
               {blindRaceAlias ? (
                 <span
                   data-testid="composer-blind-locked-badge"
-                  className="ui-badge mono"
+                  className="nous-composer-pill nous-composer-blind-pill"
                   title="盲测模式下已锁定并隐藏模型与推理强度，揭晓后可查看"
-                  style={{
-                    display: "inline-flex",
-                    alignItems: "center",
-                    gap: 4,
-                    fontSize: 11,
-                    padding: "2px 8px",
-                    background: "color-mix(in srgb, var(--status-warn) 12%, var(--bg-subtle))",
-                    color: "var(--status-warn)",
-                    borderColor: "transparent",
-                    flexShrink: 0,
-                  }}
                 >
-                  <EyeOff size={11} />
+                  <EyeOff size={13} />
                   <span>盲测中 · {blindRaceAlias}</span>
                 </span>
               ) : (
-              <DropdownMenu.Root open={modelMenuOpen} onOpenChange={setModelMenuOpen}>
-                <DropdownMenu.Trigger asChild>
-                  <button
-                    type="button"
-                    data-testid="composer-model-effort-trigger"
-                    data-provider={session.provider}
-                    className="ui-btn ui-btn-ghost ui-btn-xs mono"
-                    title={`热切换 Provider、模型与推理强度 (${session.provider} · ${session.model} · ${session.effort})`}
-                    style={{ minWidth: 0, maxWidth: 268, gap: 4 }}
-                  >
-                    <span
-                      data-testid="composer-provider-badge"
-                      style={{
-                        color: "var(--accent-primary)",
-                        fontWeight: 600,
-                        flexShrink: 0,
-                        fontSize: 10.5,
-                      }}
+                <Popover.Root open={modelMenuOpen} onOpenChange={setModelMenuOpen}>
+                  <Popover.Trigger asChild>
+                    <button
+                      type="button"
+                      data-testid="composer-model-effort-trigger"
+                      data-provider={session.provider}
+                      data-model={session.model}
+                      data-supports-effort={activeSessionEffortState.supportsEffort ? "true" : "false"}
+                      data-open={modelMenuOpen ? "true" : "false"}
+                      className="nous-composer-pill nous-composer-model-pill"
+                      aria-label={
+                        activeSessionEffortState.supportsEffort
+                          ? `切换 Provider、模型与推理强度 (${providerShortBadge} · ${friendlyModelLabel} · ${displayedSessionEffort})`
+                          : `切换 Provider 与模型 (${providerShortBadge} · ${friendlyModelLabel})`
+                      }
                     >
-                      {providerShortBadge}
-                    </span>
-                    <span style={{ color: "var(--text-faint)", flexShrink: 0 }}>·</span>
-                    <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                      {session.model}
-                    </span>
-                    <span style={{ color: "var(--text-faint)", flexShrink: 0 }}>·</span>
-                    <span style={{ color: "var(--text-muted)", flexShrink: 0 }}>{session.effort}</span>
-                    {activeExtraConfigBadge && (
                       <span
-                        data-testid="composer-extra-config-active-badge"
-                        title="已开启 Provider 扩展配置项"
-                        style={{ color: "var(--accent-primary)", flexShrink: 0, fontSize: 10.5 }}
+                        data-testid="composer-provider-badge"
+                        className="nous-composer-provider-badge"
                       >
-                        ⚡
+                        {providerShortBadge}
                       </span>
-                    )}
-                    <ChevronDown size={11} style={{ flexShrink: 0 }} />
-                  </button>
-                </DropdownMenu.Trigger>
-                <DropdownMenu.Portal>
-                  <DropdownMenu.Content
-                    className="radix-menu"
-                    data-testid="composer-model-effort-menu"
-                    side="top"
-                    align="start"
-                    sideOffset={6}
-                    style={{ maxHeight: 420, overflowY: "auto", minWidth: 296 }}
-                  >
-                    <div style={{ padding: "4px 8px 2px", fontSize: 10.5, fontWeight: 600, color: "var(--text-muted)" }}>
-                      推理强度 (Effort)
-                    </div>
-                    <div className="nous-composer-effort-grid">
-                      {effortChoices.map((eff) => (
-                        <button
-                          key={eff}
-                          type="button"
-                          data-testid={`composer-effort-btn-${eff}`}
-                          className="nous-composer-effort-btn"
-                          data-active={eff === session.effort ? "true" : "false"}
-                          onClick={() => void onSwitchModel(session.model, eff, session.provider)}
+                      <span className="nous-composer-pill-sep" aria-hidden="true">·</span>
+                      <span className="nous-composer-model-label">
+                        {friendlyModelLabel}
+                      </span>
+                      {activeSessionEffortState.supportsEffort && (
+                        <>
+                          <span className="nous-composer-pill-sep" aria-hidden="true">·</span>
+                          <span className="nous-composer-effort-label">{displayedSessionEffort}</span>
+                        </>
+                      )}
+                      {activeExtraConfigBadge && (
+                        <span
+                          data-testid="composer-extra-config-active-badge"
+                          aria-label="已开启 Provider 扩展配置项"
+                          className="nous-composer-extra-badge"
                         >
-                          {eff}
-                        </button>
-                      ))}
-                    </div>
-
-                    {extraConfigOptions.length > 0 && (
-                      <div
-                        data-testid="composer-extra-config-section"
-                        style={{
-                          paddingTop: 4,
-                          borderTop: "1px solid var(--border-hairline)",
-                        }}
-                      >
-                        {extraConfigOptions.map((opt) => (
-                          <div key={opt.id} data-testid={`composer-extra-config-row-${opt.id}`}>
-                            <div
-                              style={{
-                                padding: "4px 8px 2px",
-                                fontSize: 10.5,
-                                fontWeight: 600,
-                                color: "var(--text-muted)",
-                                display: "flex",
-                                alignItems: "center",
-                                justifyContent: "space-between",
-                                gap: 6,
-                              }}
-                              title={opt.description ?? undefined}
-                            >
-                              <span>{opt.name}</span>
-                              {opt.description && (
-                                <span
-                                  style={{
-                                    fontSize: 10,
-                                    fontWeight: 400,
-                                    color: "var(--text-faint)",
-                                    overflow: "hidden",
-                                    textOverflow: "ellipsis",
-                                    whiteSpace: "nowrap",
-                                    maxWidth: 160,
+                          ⚡
+                        </span>
+                      )}
+                      <ChevronDown size={12} className="nous-composer-pill-chevron" />
+                    </button>
+                  </Popover.Trigger>
+                  <Popover.Portal>
+                    <Popover.Content
+                      className="nous-model-popover"
+                      data-testid="composer-model-effort-menu"
+                      side="top"
+                      align="start"
+                      sideOffset={8}
+                      collisionPadding={12}
+                      onOpenAutoFocus={(e) => e.preventDefault()}
+                    >
+                      {/* Zone 1: Pinned Top Header (Provider Switcher Tabs + Cross-CLI Hint + Search) */}
+                      <div className="nous-model-popover-header">
+                        {effectiveProviderGroups.length > 1 ? (
+                          <div
+                            className="nous-provider-tab-bar"
+                            data-testid="composer-provider-tabs"
+                            role="tablist"
+                            aria-label="切换 Provider"
+                          >
+                            {effectiveProviderGroups.map((group) => {
+                              const isTabSelected =
+                                normalizeProviderKey(group.providerId) ===
+                                normalizeProviderKey(activeTabProviderId);
+                              return (
+                                <button
+                                  key={group.providerId}
+                                  type="button"
+                                  role="tab"
+                                  aria-selected={isTabSelected}
+                                  data-testid={`composer-provider-tab-${group.providerId}`}
+                                  data-active={isTabSelected ? "true" : "false"}
+                                  data-current-provider={group.isCurrent ? "true" : "false"}
+                                  className="nous-provider-tab-pill"
+                                  onClick={() => {
+                                    setSelectedProviderTab(group.providerId);
+                                    setModelSearchQuery("");
                                   }}
                                 >
-                                  {opt.description}
-                                </span>
-                              )}
-                            </div>
-                            <div className="nous-composer-extra-config-grid">
-                              {opt.options.map((choice) => {
-                                const isActive = choice.value === opt.currentValue;
+                                  {group.isCurrent && (
+                                    <span className="nous-provider-tab-dot" aria-hidden="true" />
+                                  )}
+                                  <span>{formatProviderShortBadge(group.providerId)}</span>
+                                </button>
+                              );
+                            })}
+                          </div>
+                        ) : (
+                          <div className="nous-model-popover-single-head">
+                            <span className="nous-provider-tab-dot" aria-hidden="true" />
+                            <span>{activeTabGroup?.providerLabel ?? providerShortBadge}</span>
+                          </div>
+                        )}
+
+                        {isCrossProviderPreview && !modelSearchQuery.trim() && (
+                          <div
+                            className="nous-cross-cli-banner"
+                            data-testid="composer-cross-cli-hint"
+                          >
+                            <Zap size={11.5} style={{ flexShrink: 0 }} />
+                            <span>跨 CLI 交接 · 下轮自动交接上下文</span>
+                          </div>
+                        )}
+
+                        <div className="nous-model-search-wrap">
+                          <Search size={12.5} className="nous-model-search-icon" />
+                          <input
+                            type="text"
+                            data-testid="composer-model-search-input"
+                            className="nous-model-search-input"
+                            value={modelSearchQuery}
+                            onChange={(e) => setModelSearchQuery(e.target.value)}
+                            placeholder="搜索模型名称或 ID..."
+                            aria-label="搜索模型名称或 ID"
+                          />
+                          {modelSearchQuery && (
+                            <button
+                              type="button"
+                              className="nous-model-search-clear"
+                              aria-label="清空搜索"
+                              onClick={() => setModelSearchQuery("")}
+                            >
+                              <X size={11} />
+                            </button>
+                          )}
+                        </div>
+                      </div>
+
+                      {/* Zone 2: Dedicated Scrollable Middle Model List */}
+                      <div
+                        className="nous-model-popover-list"
+                        data-testid="composer-model-list"
+                        role="listbox"
+                        aria-label="可用模型列表"
+                      >
+                        {visibleModelGroups.length === 0 ? (
+                          <div className="nous-model-empty-state" data-testid="composer-model-empty">
+                            <span>未找到匹配「{modelSearchQuery.trim()}」的模型</span>
+                          </div>
+                        ) : (
+                          visibleModelGroups.map((group) => {
+                            const showGroupHeader =
+                              Boolean(modelSearchQuery.trim()) || visibleModelGroups.length > 1;
+                            return (
+                              <div
+                                key={group.providerId}
+                                data-testid={`composer-provider-group-${group.providerId}`}
+                                className="nous-model-provider-group"
+                              >
+                                {showGroupHeader && (
+                                  <div className="nous-model-group-heading">
+                                    <span>
+                                      {group.isCurrent
+                                        ? `当前 · ${formatProviderShortBadge(group.providerId)}`
+                                        : group.providerLabel}
+                                    </span>
+                                    {!group.isCurrent && (
+                                      <span className="nous-model-group-tag">跨 CLI 交接</span>
+                                    )}
+                                  </div>
+                                )}
+                                {group.models.map((m) => {
+                                  const targetProv = m.provider ?? group.providerId;
+                                  const isSelected =
+                                    normalizeProviderKey(targetProv) ===
+                                      normalizeProviderKey(session.provider) &&
+                                    m.id === session.model;
+                                  const ctxBadge = formatContextWindowBadge(m.contextWindowTokens);
+                                  const showSubtitle = shouldShowModelIdSubtitle(m.id, m.label);
+                                  const isCrossClick =
+                                    normalizeProviderKey(targetProv) !==
+                                    normalizeProviderKey(session.provider);
+                                  return (
+                                    <button
+                                      key={`${targetProv}:${m.id}`}
+                                      type="button"
+                                      role="option"
+                                      aria-selected={isSelected}
+                                      data-testid={`composer-model-option-${targetProv}:${m.id}`}
+                                      data-selected={isSelected ? "true" : "false"}
+                                      className="nous-model-option"
+                                      onClick={() => {
+                                        const pendingEff = isCrossClick
+                                          ? pendingEffortByProvider[targetProv]
+                                          : undefined;
+                                        const targetAdvertised =
+                                          m.supportedEfforts !== undefined
+                                            ? m.supportedEfforts
+                                            : group.availableEfforts;
+                                        const reconciledEff = pendingEff
+                                          ? reconcileEffortForProvider(
+                                              pendingEff,
+                                              targetProv,
+                                              targetAdvertised,
+                                            )
+                                          : undefined;
+                                        setModelMenuOpen(false);
+                                        void onSwitchModel(m.id, reconciledEff, targetProv);
+                                      }}
+                                    >
+                                      <span className="nous-model-option-main">
+                                        <span className="nous-model-option-label">{m.label}</span>
+                                        {showSubtitle && (
+                                          <span className="nous-model-option-id mono">{m.id}</span>
+                                        )}
+                                      </span>
+                                      <span className="nous-model-option-meta">
+                                        {ctxBadge && (
+                                          <span className="nous-model-ctx-badge">{ctxBadge}</span>
+                                        )}
+                                        {isSelected && (
+                                          <Check
+                                            size={13}
+                                            color="var(--accent-primary)"
+                                            style={{ flexShrink: 0 }}
+                                          />
+                                        )}
+                                      </span>
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            );
+                          })
+                        )}
+                      </div>
+
+                      {/* Zone 3: Pinned Bottom Footer (Adaptive Effort Bar + Extra Config + Custom Model + Uninstalled Hint) */}
+                      <div className="nous-model-popover-footer">
+                        <div className="nous-model-effort-section">
+                          <div className="nous-model-effort-head">
+                            <span>推理强度 (Effort)</span>
+                            {isCrossProviderPreview && activeTabEffortState.supportsEffort && (
+                              <span className="nous-model-effort-target-tag">
+                                {formatProviderShortBadge(activeTabProviderId)} · 选模型后生效
+                              </span>
+                            )}
+                          </div>
+                          {activeTabEffortState.supportsEffort && activeTabEffortChoices.length > 0 ? (
+                            <div
+                              className="nous-composer-effort-grid"
+                              data-testid="composer-effort-bar"
+                              role="radiogroup"
+                              aria-label="推理强度"
+                            >
+                              {activeTabEffortChoices.map((eff) => {
+                                const isEffActive = eff === activeTabEffortValue;
                                 return (
                                   <button
-                                    key={choice.value}
+                                    key={eff}
                                     type="button"
-                                    disabled={switchingConfigId === opt.id}
-                                    data-testid={`composer-extra-config-${opt.id}-${choice.value}`}
-                                    data-active={isActive ? "true" : "false"}
-                                    className="nous-composer-extra-config-btn"
-                                    title={choice.description ?? choice.name}
-                                    onClick={() => void onSetConfigOption?.(opt.id, choice.value)}
+                                    role="radio"
+                                    aria-checked={isEffActive}
+                                    data-testid={`composer-effort-btn-${eff}`}
+                                    className="nous-composer-effort-btn"
+                                    data-active={isEffActive ? "true" : "false"}
+                                    onClick={() => {
+                                      if (isCrossProviderPreview) {
+                                        setPendingEffortByProvider((prev) => ({
+                                          ...prev,
+                                          [activeTabProviderId]: eff,
+                                        }));
+                                      } else {
+                                        void onSwitchModel(session.model, eff, session.provider);
+                                      }
+                                    }}
                                   >
-                                    {choice.name}
+                                    {eff}
                                   </button>
                                 );
                               })}
                             </div>
-                          </div>
-                        ))}
-                      </div>
-                    )}
-
-                    {modelGroups.byProvider && modelGroups.byProvider.length > 0 ? (
-                      modelGroups.byProvider.map((group) => (
-                        <div
-                          key={group.providerId}
-                          data-testid={`composer-provider-group-${group.providerId}`}
-                        >
-                          <div
-                            style={{
-                              padding: "6px 8px 4px",
-                              marginTop: group.isCurrent ? 0 : 4,
-                              borderTop: "1px solid var(--border-hairline)",
-                              fontSize: 10.5,
-                              fontWeight: 600,
-                              color: "var(--text-muted)",
-                              display: "flex",
-                              alignItems: "center",
-                              justifyContent: "space-between",
-                              gap: 6,
-                            }}
-                          >
-                            <span>
-                              {group.isCurrent
-                                ? `当前 · ${group.providerLabel}`
-                                : group.providerLabel}
-                            </span>
-                            {!group.isCurrent && (
-                              <span
-                                style={{
-                                  fontSize: 9.5,
-                                  fontWeight: 500,
-                                  color: "var(--text-faint)",
-                                }}
-                              >
-                                跨 CLI 交接
-                              </span>
-                            )}
-                          </div>
-                          {group.models.map((m) => {
-                            const targetProv = m.provider ?? group.providerId;
-                            const isSelected =
-                              targetProv === session.provider && m.id === session.model;
-                            return (
-                              <DropdownMenu.Item
-                                key={`${targetProv}:${m.id}`}
-                                data-testid={`composer-model-option-${targetProv}:${m.id}`}
-                                className="radix-menu-item mono"
-                                onSelect={() => void onSwitchModel(m.id, undefined, targetProv)}
-                              >
-                                <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>
-                                  {m.label}
-                                </span>
-                                {isSelected && <Check size={12} color="var(--accent-primary)" />}
-                              </DropdownMenu.Item>
-                            );
-                          })}
-                        </div>
-                      ))
-                    ) : (
-                      <>
-                        <div
-                          style={{
-                            padding: "6px 8px 4px",
-                            borderTop: "1px solid var(--border-hairline)",
-                            fontSize: 10.5,
-                            fontWeight: 600,
-                            color: "var(--text-muted)",
-                          }}
-                        >
-                          当前 Provider ({session.provider}) 推荐模型
-                        </div>
-                        {modelGroups.primary.map((m) => (
-                          <DropdownMenu.Item
-                            key={`${m.provider ?? session.provider}:${m.id}`}
-                            data-testid={`composer-model-option-${m.provider ?? session.provider}:${m.id}`}
-                            className="radix-menu-item mono"
-                            onSelect={() =>
-                              void onSwitchModel(m.id, undefined, m.provider ?? session.provider)
-                            }
-                          >
-                            <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>
-                              {m.label}
-                            </span>
-                            {m.id === session.model &&
-                              (m.provider ?? session.provider) === session.provider && (
-                                <Check size={12} color="var(--accent-primary)" />
-                              )}
-                          </DropdownMenu.Item>
-                        ))}
-
-                        {modelGroups.others.length > 0 && (
-                          <>
+                          ) : (
                             <div
-                              style={{
-                                padding: "6px 8px 4px",
-                                marginTop: 4,
-                                borderTop: "1px solid var(--border-hairline)",
-                                fontSize: 10.5,
-                                fontWeight: 600,
-                                color: "var(--text-muted)",
+                              className="nous-composer-effort-unsupported"
+                              data-testid="composer-effort-unsupported"
+                            >
+                              {activeTabEffortState.unsupportedReason === "model"
+                                ? "当前模型不支持调节推理深度"
+                                : "该 CLI 暂不支持调节推理深度"}
+                            </div>
+                          )}
+                        </div>
+
+                        {!isCrossProviderPreview && extraConfigOptions.length > 0 && (
+                          <div
+                            data-testid="composer-extra-config-section"
+                            className="nous-model-extra-section"
+                          >
+                            {extraConfigOptions.map((opt) => (
+                              <div key={opt.id} data-testid={`composer-extra-config-row-${opt.id}`}>
+                                <div
+                                  className="nous-model-effort-head"
+                                  title={opt.description ?? undefined}
+                                >
+                                  <span>{opt.name}</span>
+                                  {opt.description && (
+                                    <span className="nous-model-extra-desc">{opt.description}</span>
+                                  )}
+                                </div>
+                                <div className="nous-composer-extra-config-grid">
+                                  {opt.options.map((choice) => {
+                                    const isActive = choice.value === opt.currentValue;
+                                    return (
+                                      <button
+                                        key={choice.value}
+                                        type="button"
+                                        disabled={switchingConfigId === opt.id}
+                                        data-testid={`composer-extra-config-${opt.id}-${choice.value}`}
+                                        data-active={isActive ? "true" : "false"}
+                                        className="nous-composer-extra-config-btn"
+                                        title={choice.description ?? choice.name}
+                                        onClick={() => void onSetConfigOption?.(opt.id, choice.value)}
+                                      >
+                                        {choice.name}
+                                      </button>
+                                    );
+                                  })}
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+
+                        <div className="nous-model-custom-section">
+                          {!customModelOpen ? (
+                            <button
+                              type="button"
+                              data-testid="composer-custom-model-toggle"
+                              className="nous-model-footer-link"
+                              onClick={() => {
+                                setCustomModelInput("");
+                                setCustomModelOpen(true);
                               }}
                             >
-                              其他可用模型
-                            </div>
-                            {modelGroups.others.slice(0, 12).map((m) => (
-                              <DropdownMenu.Item
-                                key={`${m.provider ?? "other"}:${m.id}`}
-                                data-testid={`composer-model-option-${m.provider ?? "other"}:${m.id}`}
-                                className="radix-menu-item mono"
-                                onSelect={() =>
-                                  void onSwitchModel(m.id, undefined, m.provider ?? session.provider)
-                                }
+                              <Plus size={12} />
+                              <span>
+                                自定义 {formatProviderShortBadge(activeTabProviderId)} 模型 ID…
+                              </span>
+                            </button>
+                          ) : (
+                            <div className="nous-model-custom-row">
+                              <input
+                                ref={customModelInputRef}
+                                data-testid="composer-custom-model-input"
+                                className="ui-input mono nous-model-custom-input"
+                                value={customModelInput}
+                                onChange={(e) => setCustomModelInput(e.target.value)}
+                                onKeyDown={(e) => {
+                                  if (e.key === "Enter") {
+                                    e.preventDefault();
+                                    handleSubmitCustomModel();
+                                  } else if (e.key === "Escape") {
+                                    e.stopPropagation();
+                                    setCustomModelOpen(false);
+                                  }
+                                }}
+                                placeholder={`输入 ${formatProviderShortBadge(activeTabProviderId)} 模型 ID，回车切换`}
+                              />
+                              <button
+                                type="button"
+                                data-testid="composer-custom-model-submit"
+                                className="ui-btn ui-btn-primary ui-btn-xs"
+                                disabled={!customModelInput.trim()}
+                                onClick={handleSubmitCustomModel}
                               >
-                                <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>
-                                  {m.label}
-                                </span>
-                                {m.id === session.model &&
-                                  (m.provider ?? session.provider) === session.provider && (
-                                    <Check size={12} color="var(--accent-primary)" />
-                                  )}
-                              </DropdownMenu.Item>
-                            ))}
-                          </>
-                        )}
-                      </>
-                    )}
+                                切换
+                              </button>
+                            </div>
+                          )}
+                        </div>
 
-                    <div
-                      style={{
-                        padding: "6px 6px 4px",
-                        marginTop: 4,
-                        borderTop: "1px solid var(--border-hairline)",
-                        display: "flex",
-                        gap: 4,
-                      }}
-                      onKeyDown={(e) => e.stopPropagation()}
-                    >
-                      <input
-                        className="ui-input mono"
-                        style={{ height: 26, fontSize: 11.5, padding: "2px 7px" }}
-                        value={customModelInput}
-                        onChange={(e) => setCustomModelInput(e.target.value)}
-                        placeholder="自定义模型名..."
-                      />
-                      <button
-                        type="button"
-                        className="ui-btn ui-btn-primary ui-btn-xs"
-                        onClick={() => void onSwitchModel(customModelInput, undefined, session.provider)}
-                      >
-                        切换
-                      </button>
-                    </div>
-                  </DropdownMenu.Content>
-                </DropdownMenu.Portal>
-              </DropdownMenu.Root>
+                        {uninstalledProviders.length > 0 && (
+                          <div className="nous-model-uninstalled-section">
+                            <button
+                              type="button"
+                              data-testid="composer-uninstalled-providers-toggle"
+                              aria-expanded={uninstalledExpanded}
+                              className="nous-model-uninstalled-toggle"
+                              onClick={() => setUninstalledExpanded((v) => !v)}
+                            >
+                              <span>还有 {uninstalledProviders.length} 个 CLI 未安装适配器</span>
+                              <ChevronDown
+                                size={11.5}
+                                style={{
+                                  transform: uninstalledExpanded ? "rotate(180deg)" : undefined,
+                                  transition: "transform 140ms ease",
+                                }}
+                              />
+                            </button>
+                            {uninstalledExpanded && (
+                              <div
+                                className="nous-model-uninstalled-body"
+                                data-testid="composer-uninstalled-providers-list"
+                              >
+                                <div className="nous-model-uninstalled-pills">
+                                  {uninstalledProviders.map((item) => (
+                                    <span
+                                      key={item.providerId}
+                                      className="nous-model-uninstalled-chip"
+                                      title={item.providerLabel}
+                                    >
+                                      {item.shortBadge}
+                                    </span>
+                                  ))}
+                                </div>
+                                <div className="nous-model-uninstalled-cmd">
+                                  <Terminal size={11} style={{ flexShrink: 0 }} />
+                                  <span>
+                                    运行 <code className="mono">nous doctor --sync</code> 安装或检测适配器
+                                  </span>
+                                </div>
+                              </div>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    </Popover.Content>
+                  </Popover.Portal>
+                </Popover.Root>
               )}
 
               {/* Group 1b-2: Pure Plan Workflow Toggle Pill (permission-shadowed CLI modes never shown alongside L0/L1/L2) */}
@@ -2353,22 +2740,11 @@ export function ConversationComposer({
                   data-active={isPlanMode ? "true" : "false"}
                   aria-pressed={isPlanMode}
                   disabled={switchingMode || isViewingOlderSegment}
-                  className="ui-btn ui-btn-ghost ui-btn-xs"
+                  className="nous-composer-pill"
                   title="规划模式：先出方案不直接改文件 (Shift+Tab)"
                   onClick={() => void onTogglePlanMode?.()}
-                  style={{
-                    flexShrink: 0,
-                    gap: 4,
-                    ...(isPlanMode
-                      ? {
-                          color: "var(--accent-primary)",
-                          background: "color-mix(in srgb, var(--accent-primary) 12%, var(--bg-subtle))",
-                          borderColor: "color-mix(in srgb, var(--accent-primary) 42%, transparent)",
-                        }
-                      : {}),
-                  }}
                 >
-                  <Compass size={12} style={{ flexShrink: 0 }} />
+                  <Compass size={13} style={{ flexShrink: 0 }} />
                   <span>{isPlanMode ? "Plan 已开" : "Plan"}</span>
                 </button>
               )}
@@ -2381,21 +2757,17 @@ export function ConversationComposer({
                       type="button"
                       data-testid="composer-custom-mode-trigger"
                       data-mode-id={activeCustomMode?.id ?? ""}
+                      data-active={activeCustomMode ? "true" : "false"}
                       disabled={switchingMode || isViewingOlderSegment}
-                      className="ui-btn ui-btn-ghost ui-btn-xs"
+                      className="nous-composer-pill"
                       title={
                         activeCustomMode
                           ? `自定义工作流模式：${activeCustomMode.name}`
                           : `切换 ${providerShortBadge} 自定义工作流模式`
                       }
-                      style={{
-                        flexShrink: 0,
-                        gap: 4,
-                        ...(activeCustomMode ? { color: "var(--accent-primary)" } : {}),
-                      }}
                     >
                       <span>{activeCustomMode?.name ?? "工作流"}</span>
-                      <ChevronDown size={11} />
+                      <ChevronDown size={12} className="nous-composer-pill-chevron" />
                     </button>
                   </DropdownMenu.Trigger>
                   <DropdownMenu.Portal>
@@ -2475,12 +2847,11 @@ export function ConversationComposer({
                   <button
                     type="button"
                     data-testid="composer-permission-trigger"
-                    className="ui-btn ui-btn-ghost ui-btn-xs"
+                    className="nous-composer-pill"
                     title={permissionTooltip}
-                    style={{ flexShrink: 0, gap: 4 }}
                   >
                     <Shield
-                      size={12}
+                      size={13}
                       color={
                         session.status === "awaiting_approval"
                           ? "var(--status-warn)"
@@ -2488,9 +2859,10 @@ export function ConversationComposer({
                             ? "var(--text-muted)"
                             : "var(--accent-teal)"
                       }
+                      style={{ flexShrink: 0 }}
                     />
                     <span>{permissionShortLabel}</span>
-                    <ChevronDown size={11} />
+                    <ChevronDown size={12} className="nous-composer-pill-chevron" />
                   </button>
                 </DropdownMenu.Trigger>
                 <DropdownMenu.Portal>
@@ -2584,12 +2956,12 @@ export function ConversationComposer({
               {isRunning && (
                 <button
                   type="button"
-                  className="ui-btn ui-btn-danger ui-btn-sm nous-touch-target"
+                  data-testid="composer-stop-btn"
+                  className="ui-btn ui-btn-danger ui-btn-sm nous-touch-target nous-composer-stop-btn"
                   onClick={() => void onCancel()}
                   title="原子中止当前会话及子任务"
-                  style={{ whiteSpace: "nowrap", borderRadius: 999 }}
                 >
-                  <OctagonX size={14} />
+                  <OctagonX size={13.5} />
                   <span>停止</span>
                 </button>
               )}

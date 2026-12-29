@@ -1055,4 +1055,172 @@ describe("Hub CLI Version Audit & Account-Safe Provider Quota", () => {
       parser: "npm_latest",
     });
   });
+
+  it("flags unchanged outdated version after node.cli_update (ok: false) and refreshes cached CLI state on genuine upgrade", async () => {
+    const now = 1_700_000_000_000;
+    let currentCodexVersion = "0.126.0";
+    let shouldActuallyUpgrade = false;
+    let cliVersionsProbeCalls = 0;
+
+    const mockFetch = vi.fn(async (input: string | URL | Request) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.includes("registry.npmjs.org/%40openai%2Fcodex/latest")) {
+        return new Response(JSON.stringify({ version: "0.128.0" }), { status: 200 });
+      }
+      return new Response("Not Found", { status: 404 });
+    });
+
+    const hub = new HubServer({
+      dbPath: ":memory:",
+      port: 0,
+      apiToken: "test-token",
+      allowAutoEnroll: true,
+      cliQuotaFetch: mockFetch as unknown as typeof fetch,
+      cliQuotaNow: () => now,
+      quotaBackgroundRefreshIntervalMs: 0,
+    });
+    await hub.start();
+    cleanupList.push(() => hub.stop());
+
+    const probedBinaryPath = "/home/dev/.nous/tools/node_modules/.bin/codex";
+    const node = await connectMockNode({
+      wsUrl: hub.localWsNodeUrl,
+      nodeId: "node-managed-npm",
+      platform: "linux",
+      arch: "x64",
+      onRpc: (method) => {
+        if (method === "node.cli_versions") {
+          cliVersionsProbeCalls += 1;
+          return {
+            platform: "linux",
+            arch: "x64",
+            status: "ok",
+            checkedAt: now,
+            cached: false,
+            outdatedCount: 0,
+            entries: [
+              {
+                id: "codex",
+                displayName: "Codex CLI",
+                category: "agent_cli",
+                providerId: "codex-acp",
+                installed: true,
+                installedVersion: currentCodexVersion,
+                latestVersion: null,
+                status: "unknown",
+                installSource: "npm_global",
+                npmPackage: "@openai/codex",
+                binaryPath: probedBinaryPath,
+                realPath: "/home/dev/.nous/tools/node_modules/@openai/codex/bin/codex.js",
+                writable: true,
+                updatePlan: {
+                  runnable: true,
+                  command: "npm install --prefix /home/dev/.nous/tools --save @openai/codex@latest",
+                  execCommand: "/usr/bin/npm",
+                  execArgs: [
+                    "install",
+                    "--prefix",
+                    "/home/dev/.nous/tools",
+                    "--save",
+                    "@openai/codex@latest",
+                  ],
+                },
+                checkedAt: now,
+              },
+            ],
+          };
+        }
+        if (method === "node.cli_update") {
+          const prev = currentCodexVersion;
+          if (shouldActuallyUpgrade) {
+            currentCodexVersion = "0.128.0";
+          }
+          return {
+            ok: true,
+            cli: "codex",
+            previousVersion: prev,
+            newVersion: currentCodexVersion,
+            verified: true,
+            stdout: "changed 1 package",
+            stderr: "",
+            exitCode: 0,
+            updatedAt: now,
+          };
+        }
+        return {};
+      },
+    });
+    cleanupList.push(() => node.close());
+
+    const headers = {
+      Authorization: "Bearer test-token",
+      "Content-Type": "application/json",
+    };
+
+    // Initial fleet check populates Hub's cached entry & latestVersion = 0.128.0
+    const beforeFleet = (await (
+      await fetch(`${hub.baseUrl}/api/v1/fleet/cli-versions`, { headers })
+    ).json()) as {
+      totalOutdated: number;
+      nodes: Array<{ entries: Array<{ id: string; status: string; latestVersion: string | null }> }>;
+    };
+    expect(beforeFleet.totalOutdated).toBe(1);
+    expect(beforeFleet.nodes[0]?.entries[0]?.status).toBe("outdated");
+    expect(beforeFleet.nodes[0]?.entries[0]?.latestVersion).toBe("0.128.0");
+    const probesBeforeUpdate = cliVersionsProbeCalls;
+
+    // 1. Silent wrong-prefix no-op: exitCode 0 but version stays 0.126.0 (< 0.128.0) -> Hub flags ok: false (HTTP 422)
+    const noopRes = await fetch(`${hub.baseUrl}/api/v1/nodes/node-managed-npm/cli-versions/update`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ cli: "codex" }),
+    });
+    expect(noopRes.status).toBe(422);
+    const noopBody = (await noopRes.json()) as {
+      ok: boolean;
+      verified: boolean;
+      previousVersion: string | null;
+      newVersion: string | null;
+      error: string | null;
+    };
+    expect(noopBody.ok).toBe(false);
+    expect(noopBody.verified).toBe(false);
+    expect(noopBody.previousVersion).toBe("0.126.0");
+    expect(noopBody.newVersion).toBe("0.126.0");
+    expect(noopBody.error).toContain(probedBinaryPath);
+    expect(noopBody.error).toContain("v0.126.0");
+    expect(noopBody.error).toContain("v0.128.0");
+    expect(cliVersionsProbeCalls).toBeGreaterThan(probesBeforeUpdate);
+
+    // 2. Genuine upgrade (0.126.0 -> 0.128.0) -> ok: true, refreshes node CLI cache, fleet immediately reports up_to_date
+    shouldActuallyUpgrade = true;
+    const upgradeRes = await fetch(`${hub.baseUrl}/api/v1/nodes/node-managed-npm/cli-versions/update`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ cli: "codex" }),
+    });
+    expect(upgradeRes.status).toBe(200);
+    const upgradeBody = (await upgradeRes.json()) as {
+      ok: boolean;
+      verified: boolean;
+      previousVersion: string | null;
+      newVersion: string | null;
+      error: string | null;
+    };
+    expect(upgradeBody.ok).toBe(true);
+    expect(upgradeBody.verified).toBe(true);
+    expect(upgradeBody.previousVersion).toBe("0.126.0");
+    expect(upgradeBody.newVersion).toBe("0.128.0");
+    expect(upgradeBody.error).toBeNull();
+
+    const afterFleet = (await (
+      await fetch(`${hub.baseUrl}/api/v1/fleet/cli-versions`, { headers })
+    ).json()) as {
+      totalOutdated: number;
+      nodes: Array<{ entries: Array<{ id: string; status: string; installedVersion: string | null }> }>;
+    };
+    expect(afterFleet.totalOutdated).toBe(0);
+    expect(afterFleet.nodes[0]?.entries[0]?.status).toBe("up_to_date");
+    expect(afterFleet.nodes[0]?.entries[0]?.installedVersion).toBe("0.128.0");
+  });
 });

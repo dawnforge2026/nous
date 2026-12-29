@@ -2061,4 +2061,92 @@ describe("provider-pi-acp (nous-pi-acp) deterministic integration suite", () => 
       await adapter.dispose();
     }
   }, 45_000);
+
+  it("exposes model-aware getAvailableThinkingLevels() and omits thought_level for reasoning: false models", async () => {
+    const root = makeTempDir("nous-pi-thinking-levels-");
+    const { piDir, canaryHome, workDir } = createSeededDirs(root, mockLlm.baseUrl);
+    // Replace models.json with one reasoning: true model and one reasoning: false model
+    writeFileSync(
+      join(piDir, "models.json"),
+      JSON.stringify(
+        {
+          providers: {
+            "mock-gw": {
+              baseUrl: mockLlm.baseUrl,
+              apiKey: "sk-mock-gateway-key",
+              api: "openai-completions",
+              models: [
+                {
+                  id: "reasoner-model",
+                  name: "Reasoner Model",
+                  reasoning: true,
+                  input: ["text"],
+                  contextWindow: 128_000,
+                  maxTokens: 4096,
+                },
+                {
+                  id: "plain-chat-model",
+                  name: "Plain Chat Model",
+                  reasoning: false,
+                  input: ["text"],
+                  contextWindow: 64_000,
+                  maxTokens: 4096,
+                },
+              ],
+            },
+          },
+        },
+        null,
+        2,
+      ),
+      "utf-8",
+    );
+
+    const adapter = new AcpProviderAdapter(
+      buildPiAcpLaunchConfig({
+        executable: PI_ACP_CLI_DIST,
+        piAgentDir: piDir,
+        extraEnv: { HOME: canaryHome, USERPROFILE: canaryHome },
+        idleTimeoutMs: 60_000,
+      }),
+    );
+
+    try {
+      const probe = await adapter.probeNativeCapabilities({ cwd: workDir, waitForCommandsMs: 300 });
+      expect(probe).not.toBeNull();
+      expect(probe?.supportsEffort).toBe(true);
+      const reasoner = probe?.availableModels?.find((m) => m.id === "mock-gw/reasoner-model");
+      const plain = probe?.availableModels?.find((m) => m.id === "mock-gw/plain-chat-model");
+      expect(reasoner?.supportsEffort).toBe(true);
+      expect(reasoner?.supportedEfforts?.length).toBeGreaterThan(0);
+      expect(plain?.supportsEffort).toBe(false);
+      expect(plain?.supportedEfforts).toEqual([]);
+
+      // Also verify live model switch on an active session removes thought_level for plain-chat-model
+      mockLlm.reset(() => ({ text: "THINK_LEVEL_OK" }));
+      const t1 = await adapter.runTurn({
+        runId: "pi-think-t1",
+        cwd: workDir,
+        model: "mock-gw/reasoner-model",
+        effort: "high",
+        prompt: "hi",
+        permissionLevel: "L1",
+        acpPermissionPolicy: "bypass",
+        onEvent: () => undefined,
+      });
+      expect(t1.nativeCapabilities?.supportsEffort).toBe(true);
+      expect((t1.nativeCapabilities?.availableEfforts?.length ?? 0) > 0).toBe(true);
+
+      const switchedPlain = await adapter.setSessionConfigOption({
+        nativeSessionRef: t1.sessionId,
+        configId: "model",
+        value: "mock-gw/plain-chat-model",
+      });
+      expect(switchedPlain.applied).toBe(true);
+      expect(switchedPlain.snapshot?.supportsEffort).toBe(false);
+      expect(switchedPlain.snapshot?.availableEfforts).toBeUndefined();
+    } finally {
+      await adapter.dispose();
+    }
+  }, 45_000);
 });

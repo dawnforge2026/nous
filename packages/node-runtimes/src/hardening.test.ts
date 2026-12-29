@@ -1,4 +1,4 @@
-import { chmodSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -145,6 +145,159 @@ describe("@nous/node-runtimes P0/P1 hardening", () => {
     if (process.platform !== "win32") {
       expect(docReport.checks.some((c) => c.name === "python3")).toBe(true);
     }
+  }, 20_000);
+
+  it("syncManifestDependencies reconciles package.json and uses --save (not --no-save), and readInstalledNpmPackageVersion falls back to global POSIX & Windows npm dirs", async () => {
+    const dir = join(tmpdir(), `nous-doctor-save-global-${Date.now()}`);
+    const toolsDir = join(dir, "tools");
+    const siblingDir = join(toolsDir, "node_modules", "@agentclientprotocol", "claude-agent-acp");
+    const fakeBinDir = join(dir, "fake-bin");
+    const argLogFile = join(dir, "npm-args.log");
+    const pkgSeenFile = join(dir, "pkg-seen.json");
+    mkdirSync(siblingDir, { recursive: true });
+    mkdirSync(fakeBinDir, { recursive: true });
+    tempDirs.push(dir);
+
+    // Pre-existing managed sibling package WITHOUT package.json
+    writeFileSync(
+      join(siblingDir, "package.json"),
+      JSON.stringify({ name: "@agentclientprotocol/claude-agent-acp", version: "0.21.0" }),
+      "utf-8",
+    );
+
+    // Mock npm executable that records argv and snapshots <toolsDir>/package.json at invocation time
+    const fakeNpmPath = join(fakeBinDir, process.platform === "win32" ? "npm.cmd" : "npm");
+    if (process.platform !== "win32") {
+      writeFileSync(
+        fakeNpmPath,
+        `#!/usr/bin/env node
+const fs = require("node:fs");
+const path = require("node:path");
+const args = process.argv.slice(2);
+if (args[0] === "--version") {
+  console.log("10.9.0");
+  process.exit(0);
+}
+if (args[0] === "install") {
+  fs.writeFileSync(${JSON.stringify(argLogFile)}, JSON.stringify(args));
+  const pkgPath = path.join(${JSON.stringify(toolsDir)}, "package.json");
+  if (fs.existsSync(pkgPath)) {
+    fs.writeFileSync(${JSON.stringify(pkgSeenFile)}, fs.readFileSync(pkgPath, "utf-8"));
+  }
+}
+`,
+        "utf-8",
+      );
+      chmodSync(fakeNpmPath, 0o755);
+    }
+
+    const customManifest = join(dir, "binary-manifest.json");
+    writeFileSync(
+      customManifest,
+      JSON.stringify({
+        schemaVersion: 1,
+        updatedAt: "2026-12-29",
+        standaloneBinaries: {},
+        npmPackages: {
+          "@agentclientprotocol/codex-acp": {
+            version: "0.10.0",
+            license: "Apache-2.0",
+            role: "Codex ACP adapter",
+          },
+        },
+      }),
+      "utf-8",
+    );
+
+    // 1. Dry-run command MUST use --save (never --no-save)
+    const dryReport = await syncManifestDependencies({
+      manifestPath: customManifest,
+      npmToolsDir: toolsDir,
+      extraBinDirs: [fakeBinDir],
+      dryRun: true,
+      installNpmPackages: true,
+    });
+    const dryAction = dryReport.actions.find((a) => a.name === "@agentclientprotocol/codex-acp");
+    expect(dryAction?.status).toBe("planned");
+    expect(dryAction?.command).toContain("--save");
+    expect(dryAction?.command).not.toContain("--no-save");
+
+    // 2. Real install reconciles package.json BEFORE invoking npm --prefix <toolsDir> --save
+    if (process.platform !== "win32") {
+      const syncReport = await syncManifestDependencies({
+        manifestPath: customManifest,
+        npmToolsDir: toolsDir,
+        extraBinDirs: [fakeBinDir],
+        dryRun: false,
+        installNpmPackages: true,
+      });
+      const installAction = syncReport.actions.find(
+        (a) => a.name === "@agentclientprotocol/codex-acp",
+      );
+      expect(installAction?.status).toBe("installed");
+      expect(installAction?.command).toContain("--save");
+      expect(installAction?.command).not.toContain("--no-save");
+
+      const capturedArgs = JSON.parse(readFileSync(argLogFile, "utf-8")) as string[];
+      expect(capturedArgs).toEqual([
+        "install",
+        "--prefix",
+        toolsDir,
+        "--save",
+        "@agentclientprotocol/codex-acp@0.10.0",
+      ]);
+      expect(existsSync(pkgSeenFile)).toBe(true);
+      const manifestAtInvoke = JSON.parse(readFileSync(pkgSeenFile, "utf-8")) as {
+        dependencies: Record<string, string>;
+      };
+      expect(manifestAtInvoke.dependencies["@agentclientprotocol/claude-agent-acp"]).toBe("0.21.0");
+    }
+
+    // 3. readInstalledNpmPackageVersion resolves global POSIX <binDir>/../lib/node_modules & Windows <binDir>/node_modules fallbacks
+    const posixPrefix = join(dir, "posix-global");
+    const posixBin = join(posixPrefix, "bin");
+    const posixPkg = join(posixPrefix, "lib", "node_modules", "@agentclientprotocol", "codex-acp");
+    mkdirSync(posixBin, { recursive: true });
+    mkdirSync(posixPkg, { recursive: true });
+    writeFileSync(
+      join(posixPkg, "package.json"),
+      JSON.stringify({ name: "@agentclientprotocol/codex-acp", version: "0.9.5" }),
+      "utf-8",
+    );
+
+    const posixHit = readInstalledNpmPackageVersion("@agentclientprotocol/codex-acp", {
+      npmToolsDir: join(dir, "empty-tools"),
+      extraBinDirs: [posixBin],
+      pathEnv: "",
+      execPath: join(dir, "no-node", "node"),
+    });
+    expect(posixHit).toEqual({ version: "0.9.5", path: posixPkg });
+
+    const winGlobalDir = join(dir, "win-roaming-npm");
+    const winPkg = join(winGlobalDir, "node_modules", "@agentclientprotocol", "claude-agent-acp");
+    mkdirSync(winPkg, { recursive: true });
+    writeFileSync(
+      join(winPkg, "package.json"),
+      JSON.stringify({ name: "@agentclientprotocol/claude-agent-acp", version: "0.20.4" }),
+      "utf-8",
+    );
+
+    const winHit = readInstalledNpmPackageVersion("@agentclientprotocol/claude-agent-acp", {
+      npmToolsDir: join(dir, "empty-tools"),
+      extraBinDirs: [winGlobalDir],
+      pathEnv: "",
+      execPath: join(dir, "no-node", "node"),
+    });
+    expect(winHit).toEqual({ version: "0.20.4", path: winPkg });
+
+    // Managed npmToolsDir still takes priority over global fallback when both exist
+    const priorityHit = readInstalledNpmPackageVersion("@agentclientprotocol/claude-agent-acp", {
+      npmToolsDir: toolsDir,
+      extraBinDirs: [winGlobalDir],
+      pathEnv: "",
+      execPath: join(dir, "no-node", "node"),
+    });
+    expect(priorityHit).toEqual({ version: "0.21.0", path: siblingDir });
   }, 20_000);
 
   it("DesktopCuaBridge recycles wedged daemon on RPC timeout (preserving crash backoff) so next call spawns fresh PID", async () => {

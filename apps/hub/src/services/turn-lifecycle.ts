@@ -10,10 +10,13 @@ import {
   ArtifactRefSchema,
   buildNousHubMcpServerName,
   classifyToolCategory,
+  EffortLevelSchema,
   isGenuineDelegationToolName,
   parseSubagentCallId,
+  reconcileEffortAgainstChoices,
   type ArtifactRef,
   type CanonicalTurnEvent,
+  type EffortLevel,
   type McpServerConfig,
   type ProviderCatalogEntry,
   type RolloverChainResponse,
@@ -697,16 +700,6 @@ export class TurnLifecycleService implements TurnLifecycleServiceFacade {
         availableOnNodes: [],
       },
       {
-        id: "gemini-cli",
-        label: "Gemini CLI (ACP)",
-        defaultModel: "gemini-2.5-pro",
-        models: [
-          { id: "gemini-2.5-pro", label: "Gemini 2.5 Pro", contextWindowTokens: 1_000_000 },
-          { id: "gemini-2.5-flash", label: "Gemini 2.5 Flash", contextWindowTokens: 1_000_000 },
-        ],
-        availableOnNodes: [],
-      },
-      {
         id: "agy-acp",
         label: "Antigravity (ACP)",
         defaultModel: "gemini-2.5-pro",
@@ -722,16 +715,6 @@ export class TurnLifecycleService implements TurnLifecycleServiceFacade {
         label: "Pi (ACP)",
         defaultModel: "default",
         models: [],
-        availableOnNodes: [],
-      },
-      {
-        id: "opencode",
-        label: "OpenCode (ACP)",
-        defaultModel: "claude-sonnet-4-6",
-        models: [
-          { id: "claude-sonnet-4-6", label: "Claude Sonnet 4.6", contextWindowTokens: 200_000 },
-          { id: "gpt-5.4", label: "GPT-5.4", contextWindowTokens: 272_000 },
-        ],
         availableOnNodes: [],
       },
     ];
@@ -756,10 +739,41 @@ export class TurnLifecycleService implements TurnLifecycleServiceFacade {
       return created;
     };
 
+    const CANONICAL_EFFORT_ORDER: readonly EffortLevel[] = [
+      "off",
+      "minimal",
+      "low",
+      "medium",
+      "high",
+      "xhigh",
+      "max",
+    ];
+    const normalizeCatalogEfforts = (raw?: readonly string[] | null): EffortLevel[] => {
+      if (!Array.isArray(raw) || raw.length === 0) return [];
+      const seen = new Set<EffortLevel>();
+      for (const item of raw) {
+        const lower = String(item ?? "").trim().toLowerCase();
+        const mapped = lower === "none" ? "off" : lower;
+        const parsed = EffortLevelSchema.safeParse(mapped);
+        if (parsed.success) seen.add(parsed.data);
+      }
+      return CANONICAL_EFFORT_ORDER.filter((lvl) => seen.has(lvl));
+    };
+
     const mergeLiveModelOption = (
       entry: ProviderCatalogEntry,
-      modelOpt: { id: string; label: string; contextWindowTokens?: number },
+      modelOpt: {
+        id: string;
+        label: string;
+        contextWindowTokens?: number;
+        supportedEfforts?: readonly string[];
+        supportsEffort?: boolean;
+      },
     ) => {
+      const normalizedEfforts =
+        modelOpt.supportedEfforts !== undefined
+          ? normalizeCatalogEfforts(modelOpt.supportedEfforts)
+          : undefined;
       const existingIdx = entry.models.findIndex((m) => m.id === modelOpt.id);
       if (existingIdx === -1) {
         entry.models.push({
@@ -768,15 +782,31 @@ export class TurnLifecycleService implements TurnLifecycleServiceFacade {
           ...(modelOpt.contextWindowTokens !== undefined
             ? { contextWindowTokens: modelOpt.contextWindowTokens }
             : {}),
+          ...(normalizedEfforts !== undefined ? { supportedEfforts: normalizedEfforts } : {}),
+          ...(modelOpt.supportsEffort !== undefined
+            ? { supportsEffort: modelOpt.supportsEffort }
+            : normalizedEfforts !== undefined
+              ? { supportsEffort: normalizedEfforts.length > 0 }
+              : {}),
         });
       } else {
         const prev = entry.models[existingIdx]!;
+        const nextSupportedEfforts =
+          normalizedEfforts !== undefined ? normalizedEfforts : prev.supportedEfforts;
+        const nextSupportsEffort =
+          modelOpt.supportsEffort !== undefined
+            ? modelOpt.supportsEffort
+            : normalizedEfforts !== undefined
+              ? normalizedEfforts.length > 0
+              : prev.supportsEffort;
         entry.models[existingIdx] = {
           ...prev,
           ...(modelOpt.label ? { label: modelOpt.label } : {}),
           ...(prev.contextWindowTokens === undefined && modelOpt.contextWindowTokens !== undefined
             ? { contextWindowTokens: modelOpt.contextWindowTokens }
             : {}),
+          ...(nextSupportedEfforts !== undefined ? { supportedEfforts: nextSupportedEfforts } : {}),
+          ...(nextSupportsEffort !== undefined ? { supportsEffort: nextSupportsEffort } : {}),
         };
       }
     };
@@ -806,21 +836,47 @@ export class TurnLifecycleService implements TurnLifecycleServiceFacade {
       }
     }
 
-    // Merge live ACP `configOptions` discovered models (e.g. from agy-acp / claude-acp / codex-acp)
+    // Merge live ACP `configOptions` discovered models & efforts (e.g. from agy-acp / claude-acp / codex-acp / pi-acp)
     // replacing stale hardcoded fallback placeholders whenever live models are reported.
     const liveSnapshots = this.ctx.services.nativeCapabilities?.listLiveProviderSnapshots?.() ?? [];
     for (const item of liveSnapshots) {
-      const liveModels = item.snapshot.availableModels;
-      if (!liveModels || liveModels.length === 0) continue;
       if (onlineNodeIds.size > 0 && !onlineNodeIds.has(item.nodeId)) continue;
       const entry = ensureEntry(item.provider);
+
+      // Propagate provider-level live `availableEfforts` and `supportsEffort`
+      const liveEfforts = normalizeCatalogEfforts(item.snapshot.availableEfforts);
+      if (liveEfforts.length > 0) {
+        const mergedEfforts = normalizeCatalogEfforts([
+          ...(entry.availableEfforts ?? []),
+          ...liveEfforts,
+        ]);
+        entry.availableEfforts = mergedEfforts;
+        entry.supportsEffort = true;
+      } else if (item.snapshot.supportsEffort === false && entry.supportsEffort !== true) {
+        entry.supportsEffort = false;
+      }
+
+      const liveModels = item.snapshot.availableModels;
+      if (!liveModels || liveModels.length === 0) continue;
+
       if (!replacedPlaceholderModels.has(entry.id)) {
-        // Preserve any contextWindowTokens known from node.capabilities.providerModels or builtin
-        const knownContextById = new Map<string, number>();
-        for (const m of entry.models) {
-          if (m.contextWindowTokens !== undefined) {
-            knownContextById.set(m.id, m.contextWindowTokens);
+        // Preserve any contextWindowTokens & per-model effort metadata known from node.capabilities.providerModels or builtin
+        const knownMetaById = new Map<
+          string,
+          {
+            contextWindowTokens?: number;
+            supportedEfforts?: EffortLevel[];
+            supportsEffort?: boolean;
           }
+        >();
+        for (const m of entry.models) {
+          knownMetaById.set(m.id, {
+            ...(m.contextWindowTokens !== undefined
+              ? { contextWindowTokens: m.contextWindowTokens }
+              : {}),
+            ...(m.supportedEfforts !== undefined ? { supportedEfforts: m.supportedEfforts } : {}),
+            ...(m.supportsEffort !== undefined ? { supportsEffort: m.supportsEffort } : {}),
+          });
         }
         // Only replace hardcoded defaults (keep pi-acp's rich node.capabilities.providerModels intact)
         if (entry.id !== "pi-acp" || entry.models.length === 0) {
@@ -828,11 +884,18 @@ export class TurnLifecycleService implements TurnLifecycleServiceFacade {
           replacedPlaceholderModels.add(entry.id);
         }
         for (const lm of liveModels) {
-          const ctxWin = lm.contextWindowTokens ?? knownContextById.get(lm.id);
+          const prevMeta = knownMetaById.get(lm.id);
+          const ctxWin = lm.contextWindowTokens ?? prevMeta?.contextWindowTokens;
+          const supEfforts =
+            lm.supportedEfforts !== undefined ? lm.supportedEfforts : prevMeta?.supportedEfforts;
+          const supFlag =
+            lm.supportsEffort !== undefined ? lm.supportsEffort : prevMeta?.supportsEffort;
           mergeLiveModelOption(entry, {
             id: lm.id,
             label: lm.label,
             ...(ctxWin !== undefined ? { contextWindowTokens: ctxWin } : {}),
+            ...(supEfforts !== undefined ? { supportedEfforts: supEfforts } : {}),
+            ...(supFlag !== undefined ? { supportsEffort: supFlag } : {}),
           });
         }
       } else {
@@ -843,6 +906,8 @@ export class TurnLifecycleService implements TurnLifecycleServiceFacade {
             ...(lm.contextWindowTokens !== undefined
               ? { contextWindowTokens: lm.contextWindowTokens }
               : {}),
+            ...(lm.supportedEfforts !== undefined ? { supportedEfforts: lm.supportedEfforts } : {}),
+            ...(lm.supportsEffort !== undefined ? { supportsEffort: lm.supportsEffort } : {}),
           });
         }
       }
@@ -874,5 +939,107 @@ export class TurnLifecycleService implements TurnLifecycleServiceFacade {
     return [...byId.values()].sort(
       (a, b) => b.availableOnNodes.length - a.availableOnNodes.length || a.id.localeCompare(b.id),
     );
+  }
+
+  /**
+   * Clamps an incoming effort level against the Hub's live discovered effort choices for the
+   * target `(nodeId, provider, model)`. Preserves the incoming effort untouched when the model
+   * has `supportsEffort: false` (`supportedEfforts: []`) or when no live effort data is known yet.
+   */
+  public clampEffortForModel(params: {
+    nodeId?: string | null;
+    provider: string;
+    model: string;
+    effort: EffortLevel;
+  }): EffortLevel {
+    const normProv = (id: string) => {
+      const t = id.trim();
+      return t === "claude-code-acp" ? "claude-acp" : t;
+    };
+    const CANONICAL_ORDER: readonly EffortLevel[] = [
+      "off",
+      "minimal",
+      "low",
+      "medium",
+      "high",
+      "xhigh",
+      "max",
+    ];
+    const normalizeList = (raw?: readonly string[] | null): EffortLevel[] => {
+      if (!Array.isArray(raw) || raw.length === 0) return [];
+      const seen = new Set<EffortLevel>();
+      for (const item of raw) {
+        const lower = String(item ?? "").trim().toLowerCase();
+        const mapped = lower === "none" ? "off" : lower;
+        const parsed = EffortLevelSchema.safeParse(mapped);
+        if (parsed.success) seen.add(parsed.data);
+      }
+      return CANONICAL_ORDER.filter((lvl) => seen.has(lvl));
+    };
+
+    const targetProv = normProv(params.provider);
+    const targetModel = params.model.trim();
+    const targetNodeId = params.nodeId?.trim() || null;
+
+    // 1. Prefer live snapshot scoped to the exact `(nodeId, provider)` when available
+    const liveSnapshots = this.ctx.services.nativeCapabilities?.listLiveProviderSnapshots?.() ?? [];
+    const nodeSnap = targetNodeId
+      ? liveSnapshots.find(
+          (item) => item.nodeId === targetNodeId && normProv(item.provider) === targetProv,
+        )?.snapshot
+      : undefined;
+    if (nodeSnap) {
+      const snapModel = nodeSnap.availableModels?.find((m) => m.id === targetModel);
+      if (snapModel) {
+        if (
+          snapModel.supportsEffort === false ||
+          (Array.isArray(snapModel.supportedEfforts) && snapModel.supportedEfforts.length === 0)
+        ) {
+          return params.effort;
+        }
+        const modelEfforts = normalizeList(snapModel.supportedEfforts);
+        if (modelEfforts.length > 0) {
+          return reconcileEffortAgainstChoices(params.effort, modelEfforts);
+        }
+      }
+      if (nodeSnap.supportsEffort === false) {
+        return params.effort;
+      }
+      const provEfforts = normalizeList(nodeSnap.availableEfforts);
+      if (provEfforts.length > 0) {
+        return reconcileEffortAgainstChoices(params.effort, provEfforts);
+      }
+    }
+
+    // 2. Fallback to aggregated Hub catalog (covers node.capabilities.providerModels metadata)
+    const catalog = this.buildProviderModelCatalog();
+    const entry = catalog.find(
+      (p) =>
+        normProv(p.id) === targetProv &&
+        (!targetNodeId ||
+          p.availableOnNodes.length === 0 ||
+          p.availableOnNodes.includes(targetNodeId)),
+    );
+    if (!entry) return params.effort;
+
+    const modelEntry = entry.models.find((m) => m.id === targetModel);
+    if (modelEntry) {
+      if (
+        modelEntry.supportsEffort === false ||
+        (Array.isArray(modelEntry.supportedEfforts) && modelEntry.supportedEfforts.length === 0)
+      ) {
+        return params.effort;
+      }
+      if (modelEntry.supportedEfforts && modelEntry.supportedEfforts.length > 0) {
+        return reconcileEffortAgainstChoices(params.effort, modelEntry.supportedEfforts);
+      }
+    }
+    if (entry.supportsEffort === false) {
+      return params.effort;
+    }
+    if (entry.availableEfforts && entry.availableEfforts.length > 0) {
+      return reconcileEffortAgainstChoices(params.effort, entry.availableEfforts);
+    }
+    return params.effort;
   }
 }

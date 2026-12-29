@@ -9,8 +9,11 @@ import {
   AcpProviderAdapter,
   assemblePromptTextBlocks,
   extractAvailableCommandsFromAcp,
+  extractAvailableEffortsFromAcp,
+  extractAvailableModelsFromAcp,
   extractExtraConfigOptionsFromAcp,
   extractModesFromAcp,
+  extractSupportsEffortFromAcp,
 } from "./index.js";
 
 describe("@nous/provider-acp native slash commands, AGY systemPrompt, modes, and extra configOptions", () => {
@@ -734,6 +737,18 @@ await acp
       const probed = await adapter.probeNativeCapabilities({ cwd: dir });
       expect(probed?.availableModels?.map((m) => m.id)).toEqual(["gemini-3-pro", "gemini-3-flash"]);
       expect(probed?.availableEfforts).toEqual(["low", "medium", "high", "xhigh"]);
+      expect(probed?.supportsEffort).toBe(true);
+      expect(probed?.availableModels?.find((m) => m.id === "gemini-3-pro")?.supportedEfforts).toEqual([
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+      ]);
+      expect(probed?.availableModels?.find((m) => m.id === "gemini-3-flash")?.supportedEfforts).toEqual([
+        "low",
+        "medium",
+        "high",
+      ]);
 
       const turn = await adapter.runTurn({
         cwd: dir,
@@ -752,6 +767,237 @@ await acp
       expect(switched.snapshot?.availableEfforts).toEqual(["low", "medium", "high"]);
     } finally {
       await adapter.dispose();
+    }
+  });
+
+  it("extractAvailableEffortsFromAcp drops 'default', maps 'none'->'off', preserves 'max', detects supportsEffort:false, and probes heterogeneous per-model efforts within bounded budgets", async () => {
+    // 1. Canonical normalization & sentinel filtering
+    const normalized = extractAvailableEffortsFromAcp([
+      {
+        id: "thought_level",
+        name: "Effort",
+        category: "thought_level",
+        type: "select",
+        currentValue: "default",
+        options: [
+          { value: "default", name: "Default" },
+          { value: "none", name: "None" },
+          { value: "low", name: "Low" },
+          { value: "medium", name: "Medium" },
+          { value: "high", name: "High" },
+          { value: "max", name: "Max" },
+        ],
+      },
+    ]);
+    expect(normalized).toEqual(["off", "low", "medium", "high", "max"]);
+    expect(normalized).not.toContain("default");
+
+    // 2. Absent thought_level option => supportsEffort: false (e.g. gemini-cli)
+    const noEffortOpts = [
+      {
+        id: "model",
+        name: "Model",
+        category: "model",
+        type: "select" as const,
+        currentValue: "gemini-2.5-pro",
+        options: [{ value: "gemini-2.5-pro", name: "Gemini 2.5 Pro" }],
+      },
+    ];
+    expect(extractAvailableEffortsFromAcp(noEffortOpts)).toEqual([]);
+    expect(extractSupportsEffortFromAcp(noEffortOpts)).toBe(false);
+    expect(extractSupportsEffortFromAcp([])).toBeUndefined();
+
+    // 3. Opportunistic _meta.jetbrains.air.reasoningEfforts extraction without spoofing initialize
+    const airModels = extractAvailableModelsFromAcp([
+      {
+        id: "model",
+        name: "Model",
+        category: "model",
+        type: "select",
+        currentValue: "claude-opus-4-6",
+        options: [
+          {
+            value: "claude-opus-4-6",
+            name: "Claude Opus 4.6",
+            _meta: {
+              jetbrains: {
+                air: { reasoningEfforts: { values: ["low", "medium", "high", "max", "default"] } },
+              },
+            },
+          } as unknown as { value: string; name: string },
+          {
+            value: "claude-haiku-4-5",
+            name: "Claude Haiku 4.5",
+            _meta: { jetbrains: { air: { reasoningEfforts: { values: [] } } } },
+          } as unknown as { value: string; name: string },
+        ],
+      },
+    ]);
+    expect(airModels[0]).toMatchObject({
+      id: "claude-opus-4-6",
+      supportedEfforts: ["low", "medium", "high", "max"],
+      supportsEffort: true,
+    });
+    expect(airModels[1]).toMatchObject({
+      id: "claude-haiku-4-5",
+      supportedEfforts: [],
+      supportsEffort: false,
+    });
+
+    // 4. End-to-end bounded per-model probe: Opus (with 'max' + 'default' sentinel), Haiku (no thought_level), and non-effort Gemini CLI
+    const dir = mkdtempSync(join(tmpdir(), "nous-per-model-effort-probe-"));
+    tempDirs.push(dir);
+    const req = createRequire(import.meta.url);
+    const sdkUrl = pathToFileURL(req.resolve("@agentclientprotocol/sdk")).href;
+
+    const claudeMock = join(dir, "mock-claude-heterogeneous.mjs");
+    writeFileSync(
+      claudeMock,
+      `
+import { Readable, Writable } from "node:stream";
+import * as acp from ${JSON.stringify(sdkUrl)};
+
+const stream = acp.ndJsonStream(Writable.toWeb(process.stdout), Readable.toWeb(process.stdin));
+let currentModel = "claude-sonnet-4-6";
+const makeOpts = () => {
+  const base = [
+    {
+      id: "model",
+      name: "Model",
+      category: "model",
+      type: "select",
+      currentValue: currentModel,
+      options: [
+        { value: "claude-sonnet-4-6", name: "Claude Sonnet 4.6" },
+        { value: "claude-opus-4-6", name: "Claude Opus 4.6" },
+        { value: "claude-haiku-4-5", name: "Claude Haiku 4.5" },
+      ],
+    },
+  ];
+  if (currentModel === "claude-haiku-4-5") {
+    return base;
+  }
+  base.push({
+    id: "thought_level",
+    name: "Effort",
+    category: "thought_level",
+    type: "select",
+    currentValue: "default",
+    options:
+      currentModel === "claude-opus-4-6"
+        ? [
+            { value: "default", name: "Default" },
+            { value: "low", name: "Low" },
+            { value: "medium", name: "Medium" },
+            { value: "high", name: "High" },
+            { value: "max", name: "Max" },
+          ]
+        : [
+            { value: "default", name: "Default" },
+            { value: "low", name: "Low" },
+            { value: "medium", name: "Medium" },
+            { value: "high", name: "High" },
+          ],
+  });
+  return base;
+};
+
+await acp
+  .agent({ name: "claude-heterogeneous-mock", version: "1.0.0" })
+  .onRequest(acp.methods.agent.initialize, async () => ({
+    protocolVersion: acp.PROTOCOL_VERSION,
+    agentCapabilities: { sessionCapabilities: { close: {} } },
+    agentInfo: { name: "claude-heterogeneous-mock", version: "1.0.0" },
+  }))
+  .onRequest(acp.methods.agent.session.new, async () => ({
+    sessionId: "sess-claude-probe",
+    configOptions: makeOpts(),
+  }))
+  .onRequest(acp.methods.agent.session.setConfigOption, async (ctx) => {
+    if (ctx.params.configId === "model") currentModel = ctx.params.value;
+    return { configOptions: makeOpts() };
+  })
+  .onRequest(acp.methods.agent.session.close, async () => ({}))
+  .connect(stream).closed;
+`,
+      "utf-8",
+    );
+
+    const geminiMock = join(dir, "mock-gemini-no-effort.mjs");
+    writeFileSync(
+      geminiMock,
+      `
+import { Readable, Writable } from "node:stream";
+import * as acp from ${JSON.stringify(sdkUrl)};
+
+const stream = acp.ndJsonStream(Writable.toWeb(process.stdout), Readable.toWeb(process.stdin));
+await acp
+  .agent({ name: "gemini-no-effort-mock", version: "1.0.0" })
+  .onRequest(acp.methods.agent.initialize, async () => ({
+    protocolVersion: acp.PROTOCOL_VERSION,
+    agentCapabilities: { sessionCapabilities: { close: {} } },
+    agentInfo: { name: "gemini-no-effort-mock", version: "1.0.0" },
+  }))
+  .onRequest(acp.methods.agent.session.new, async () => ({
+    sessionId: "sess-gemini-probe",
+    configOptions: [
+      {
+        id: "model",
+        name: "Model",
+        category: "model",
+        type: "select",
+        currentValue: "gemini-2.5-pro",
+        options: [{ value: "gemini-2.5-pro", name: "Gemini 2.5 Pro" }],
+      },
+    ],
+  }))
+  .onRequest(acp.methods.agent.session.close, async () => ({}))
+  .connect(stream).closed;
+`,
+      "utf-8",
+    );
+
+    const claudeAdapter = new AcpProviderAdapter({
+      id: "claude-acp",
+      command: process.execPath,
+      args: [claudeMock],
+      initializeTimeoutMs: 10_000,
+    });
+    const geminiAdapter = new AcpProviderAdapter({
+      id: "gemini-cli",
+      command: process.execPath,
+      args: [geminiMock],
+      initializeTimeoutMs: 10_000,
+    });
+
+    try {
+      const claudeSnap = await claudeAdapter.probeNativeCapabilities({ cwd: dir, waitForCommandsMs: 100 });
+      expect(claudeSnap?.supportsEffort).toBe(true);
+      expect(claudeSnap?.availableEfforts).toEqual(["low", "medium", "high", "max"]);
+      expect(claudeSnap?.availableModels?.find((m) => m.id === "claude-sonnet-4-6")).toMatchObject({
+        supportedEfforts: ["low", "medium", "high"],
+        supportsEffort: true,
+      });
+      expect(claudeSnap?.availableModels?.find((m) => m.id === "claude-opus-4-6")).toMatchObject({
+        supportedEfforts: ["low", "medium", "high", "max"],
+        supportsEffort: true,
+      });
+      expect(claudeSnap?.availableModels?.find((m) => m.id === "claude-haiku-4-5")).toMatchObject({
+        supportedEfforts: [],
+        supportsEffort: false,
+      });
+
+      const geminiSnap = await geminiAdapter.probeNativeCapabilities({ cwd: dir, waitForCommandsMs: 100 });
+      expect(geminiSnap?.supportsEffort).toBe(false);
+      expect(geminiSnap?.availableEfforts).toBeUndefined();
+      expect(geminiSnap?.availableModels?.[0]).toMatchObject({
+        id: "gemini-2.5-pro",
+        supportedEfforts: [],
+        supportsEffort: false,
+      });
+    } finally {
+      await claudeAdapter.dispose();
+      await geminiAdapter.dispose();
     }
   });
 });

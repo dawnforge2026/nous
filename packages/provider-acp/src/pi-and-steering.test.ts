@@ -96,13 +96,45 @@ describe("discoverPiModelsFromDir (pure-metadata, zero-secret invariant)", () =>
     expect(serialized).not.toContain("11434");
   });
 
-  it("fails safe to [] on missing or malformed models.json", () => {
+  it("fails safe to [] on missing or malformed models.json and propagates reasoning: false as supportsEffort: false", () => {
     const emptyDir = makeTempDir("nous-pi-empty-");
     expect(discoverPiModelsFromDir(emptyDir)).toEqual([]);
     expect(discoverPiModelsFromDir(join(emptyDir, "does-not-exist"))).toEqual([]);
 
     writeFileSync(join(emptyDir, "models.json"), "{ invalid json !!!", "utf-8");
     expect(discoverPiModelsFromDir(emptyDir)).toEqual([]);
+
+    const reasoningDir = makeTempDir("nous-pi-reasoning-");
+    writeFileSync(
+      join(reasoningDir, "models.json"),
+      JSON.stringify({
+        providers: {
+          "custom-llm": {
+            models: [
+              { id: "fast-chat", name: "Fast Chat", reasoning: false, contextWindow: 128_000 },
+              { id: "deep-think", name: "Deep Think", reasoning: true, contextWindow: 200_000 },
+            ],
+          },
+        },
+      }),
+      "utf-8",
+    );
+    const parsed = discoverPiModelsFromDir(reasoningDir);
+    expect(parsed).toEqual([
+      {
+        id: "custom-llm/fast-chat",
+        label: "Fast Chat (custom-llm)",
+        contextWindowTokens: 128_000,
+        supportsEffort: false,
+        supportedEfforts: [],
+      },
+      {
+        id: "custom-llm/deep-think",
+        label: "Deep Think (custom-llm)",
+        contextWindowTokens: 200_000,
+        supportsEffort: true,
+      },
+    ]);
   });
 });
 

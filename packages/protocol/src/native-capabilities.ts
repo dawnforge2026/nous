@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { EffortLevelSchema } from "./common.js";
 
 export const NativeSlashCommandTierSchema = z.enum(["workflow", "info", "skill", "blocked"]);
 export type NativeSlashCommandTier = z.infer<typeof NativeSlashCommandTierSchema>;
@@ -81,6 +82,8 @@ export const ProviderCapabilityModelOptionSchema = z.object({
   label: z.string().min(1),
   description: z.string().nullable().optional(),
   contextWindowTokens: z.number().int().positive().optional(),
+  supportedEfforts: z.array(EffortLevelSchema).optional(),
+  supportsEffort: z.boolean().optional(),
 });
 export type ProviderCapabilityModelOption = z.infer<typeof ProviderCapabilityModelOptionSchema>;
 
@@ -93,6 +96,7 @@ export const ProviderNativeCapabilitiesSnapshotSchema = z.object({
   extraConfigOptions: z.array(ProviderExtraConfigOptionSchema).default([]),
   availableModels: z.array(ProviderCapabilityModelOptionSchema).optional(),
   availableEfforts: z.array(z.string().min(1)).optional(),
+  supportsEffort: z.boolean().optional(),
   supportsCompact: z.boolean().default(false),
   goalState: SessionNativeGoalStateSchema.nullable().optional(),
   updatedAt: z.number().int().nonnegative(),

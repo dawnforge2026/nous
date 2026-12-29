@@ -2068,7 +2068,7 @@ export function useConversationStream({
             }
           }
         } else if (container.scrollHeight > container.clientHeight) {
-          programmaticScrollGuardUntilRef.current = Date.now() + PROGRAMMATIC_SCROLL_GUARD_MS;
+          anchorCompensatingUntilRef.current = Date.now() + 80;
           container.scrollTop = container.scrollHeight;
           setShowScrollBottomBtn(false);
         }

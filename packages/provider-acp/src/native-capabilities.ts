@@ -6,6 +6,7 @@ import {
   getBuiltinProviderNativeCapabilitiesFallback,
   isPermissionShadowedModeSemantic,
   isWriteCapableModeId,
+  type EffortLevel,
   type ProviderCapabilityModelOption,
   type ProviderExtraConfigOption,
   type ProviderExtraConfigOptionItem,
@@ -225,8 +226,91 @@ export function extractModesFromAcp(input: {
   };
 }
 
+export const CANONICAL_EFFORT_ORDER: readonly EffortLevel[] = [
+  "off",
+  "minimal",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+];
+
+const CANONICAL_EFFORT_SET: ReadonlySet<string> = new Set<string>(CANONICAL_EFFORT_ORDER);
+
 /**
- * Extracts live selectable models from an ACP `model` `SessionConfigOption`.
+ * Normalizes a raw ACP effort/thought-level option value into a valid canonical `EffortLevel`.
+ * - Maps `"none"` -> `"off"`.
+ * - Drops synthetic sentinel values (e.g. `"default"`, `"auto"`) so `switch-model` never sends an invalid effort.
+ */
+export function normalizeCanonicalEffortLevel(raw: unknown): EffortLevel | null {
+  if (typeof raw !== "string") return null;
+  const lower = raw.trim().toLowerCase();
+  if (!lower) return null;
+  if (lower === "none") return "off";
+  if (CANONICAL_EFFORT_SET.has(lower)) {
+    return lower as EffortLevel;
+  }
+  return null;
+}
+
+/**
+ * Normalizes and deduplicates an array of raw effort values into canonical `EffortLevel[]`,
+ * preserving canonical ordering (`off -> minimal -> low -> medium -> high -> xhigh -> max`).
+ */
+export function normalizeCanonicalEffortList(rawValues: readonly unknown[]): EffortLevel[] {
+  const seen = new Set<EffortLevel>();
+  for (const item of rawValues) {
+    const normalized = normalizeCanonicalEffortLevel(item);
+    if (normalized) seen.add(normalized);
+  }
+  return CANONICAL_EFFORT_ORDER.filter((lvl) => seen.has(lvl));
+}
+
+function flattenRawSelectOptionEntries(rawOptions: unknown): Array<Record<string, unknown>> {
+  if (!Array.isArray(rawOptions)) return [];
+  const flat: Array<Record<string, unknown>> = [];
+  const seen = new Set<string>();
+  const pushRec = (rec: Record<string, unknown>) => {
+    if (typeof rec.value !== "string" || seen.has(rec.value)) return;
+    seen.add(rec.value);
+    flat.push(rec);
+  };
+  for (const entry of rawOptions) {
+    const rec = asRecord(entry);
+    if (!rec) continue;
+    if (typeof rec.value === "string") {
+      pushRec(rec);
+    } else if (Array.isArray(rec.options)) {
+      for (const nested of rec.options) {
+        const nestedRec = asRecord(nested);
+        if (nestedRec) pushRec(nestedRec);
+      }
+    }
+  }
+  return flat;
+}
+
+function extractOpportunisticAirModelEfforts(
+  optionRec: Record<string, unknown>,
+): { supportedEfforts?: EffortLevel[]; supportsEffort?: boolean } {
+  const meta = asRecord(optionRec._meta);
+  const jetbrains = asRecord(meta?.jetbrains);
+  const air = asRecord(jetbrains?.air);
+  const reasoningEfforts = asRecord(air?.reasoningEfforts);
+  if (!reasoningEfforts || !Array.isArray(reasoningEfforts.values)) {
+    return {};
+  }
+  const normalized = normalizeCanonicalEffortList(reasoningEfforts.values);
+  return {
+    supportedEfforts: normalized,
+    supportsEffort: normalized.length > 0,
+  };
+}
+
+/**
+ * Extracts live selectable models from an ACP `model` `SessionConfigOption`,
+ * opportunistically reading `_meta.jetbrains.air.reasoningEfforts.values` when already present.
  */
 export function extractAvailableModelsFromAcp(
   configOptions: readonly acp.SessionConfigOption[] | null | undefined,
@@ -234,37 +318,70 @@ export function extractAvailableModelsFromAcp(
   if (!Array.isArray(configOptions) || configOptions.length === 0) return [];
   const modelOpt = configOptions.find((opt) => opt && opt.type === "select" && isModelConfigOption(opt));
   if (!modelOpt || modelOpt.type !== "select") return [];
-  const items = flattenSelectOptionItems(modelOpt.options);
-  return items
-    .filter((item) => item.value.trim().length > 0)
-    .map((item) => ({
-      id: item.value.trim(),
-      label: item.name.trim() || item.value.trim(),
-      ...(item.description ? { description: item.description } : {}),
-    }));
+  const entries = flattenRawSelectOptionEntries(modelOpt.options);
+  const out: ProviderCapabilityModelOption[] = [];
+  for (const rec of entries) {
+    const id = typeof rec.value === "string" ? rec.value.trim() : "";
+    if (!id) continue;
+    const label =
+      typeof rec.name === "string" && rec.name.trim() ? rec.name.trim() : id;
+    const description =
+      typeof rec.description === "string" && rec.description.trim()
+        ? rec.description.trim()
+        : undefined;
+    const airEfforts = extractOpportunisticAirModelEfforts(rec);
+    out.push({
+      id,
+      label,
+      ...(description ? { description } : {}),
+      ...(airEfforts.supportedEfforts !== undefined
+        ? { supportedEfforts: airEfforts.supportedEfforts }
+        : {}),
+      ...(airEfforts.supportsEffort !== undefined
+        ? { supportsEffort: airEfforts.supportsEffort }
+        : {}),
+    });
+  }
+  return out;
 }
 
 /**
- * Extracts live selectable reasoning/effort levels from an ACP `thought_level` `SessionConfigOption`.
+ * Extracts canonical selectable reasoning/effort levels from an ACP `thought_level` `SessionConfigOption`.
+ * - Normalizes `"none"` -> `"off"`.
+ * - Filters strictly to valid canonical `EffortLevel` values (dropping sentinels like `"default"`).
  */
 export function extractAvailableEffortsFromAcp(
   configOptions: readonly acp.SessionConfigOption[] | null | undefined,
-): string[] {
+): EffortLevel[] {
   if (!Array.isArray(configOptions) || configOptions.length === 0) return [];
   const effortOpt = configOptions.find(
     (opt) => opt && opt.type === "select" && isEffortConfigOption(opt),
   );
   if (!effortOpt || effortOpt.type !== "select") return [];
   const items = flattenSelectOptionItems(effortOpt.options);
-  const out: string[] = [];
-  const seen = new Set<string>();
+  const out: EffortLevel[] = [];
+  const seen = new Set<EffortLevel>();
   for (const item of items) {
-    const val = item.value.trim().toLowerCase();
-    if (!val || seen.has(val)) continue;
-    seen.add(val);
-    out.push(val);
+    const normalized = normalizeCanonicalEffortLevel(item.value);
+    if (!normalized || seen.has(normalized)) continue;
+    seen.add(normalized);
+    out.push(normalized);
   }
   return out;
+}
+
+/**
+ * Distinguishes between:
+ * - `true`: live `configOptions` includes a `thought_level`/effort select option with >=1 valid canonical effort level.
+ * - `false`: live `configOptions` arrived (non-empty) and contains NO valid `thought_level`/effort select option.
+ * - `undefined`: no live `configOptions` observed yet (unknown).
+ */
+export function extractSupportsEffortFromAcp(
+  configOptions: readonly acp.SessionConfigOption[] | null | undefined,
+): boolean | undefined {
+  if (!Array.isArray(configOptions) || configOptions.length === 0) return undefined;
+  const efforts = extractAvailableEffortsFromAcp(configOptions);
+  return efforts.length > 0;
 }
 
 /**
@@ -354,6 +471,7 @@ export function buildNativeCapabilitiesSnapshot(params: {
   extraConfigOptions?: readonly ProviderExtraConfigOption[];
   availableModels?: readonly ProviderCapabilityModelOption[];
   availableEfforts?: readonly string[];
+  supportsEffort?: boolean;
   goalState?: SessionNativeGoalState | null;
   updatedAt?: number;
 }): ProviderNativeCapabilitiesSnapshot {
@@ -370,6 +488,12 @@ export function buildNativeCapabilitiesSnapshot(params: {
     params.availableEfforts && params.availableEfforts.length > 0
       ? [...params.availableEfforts]
       : undefined;
+  const supportsEffort =
+    params.supportsEffort !== undefined
+      ? params.supportsEffort
+      : availableEfforts && availableEfforts.length > 0
+        ? true
+        : undefined;
   return {
     provider: params.provider,
     source: params.source ?? "live",
@@ -378,7 +502,8 @@ export function buildNativeCapabilitiesSnapshot(params: {
     currentModeId: params.currentModeId ?? null,
     extraConfigOptions: [...(params.extraConfigOptions ?? [])],
     ...(availableModels ? { availableModels } : {}),
-    ...(availableEfforts ? { availableEfforts } : {}),
+    ...(availableEfforts && supportsEffort !== false ? { availableEfforts } : {}),
+    ...(supportsEffort !== undefined ? { supportsEffort } : {}),
     supportsCompact,
     ...(params.goalState !== undefined ? { goalState: params.goalState } : {}),
     updatedAt: params.updatedAt ?? Date.now(),

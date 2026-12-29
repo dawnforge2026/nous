@@ -184,7 +184,7 @@ describe("@nous/web real-browser Playwright E2E: SideChat Selection Scroll Ancho
                 readOnlyRoots: [],
                 activeRuns: [],
                 capabilities: {
-                  acpProviders: ["agy-acp", "pi-acp"],
+                  acpProviders: ["agy-acp", "pi-acp", "claude-acp", "codex-acp"],
                   providerModels: {
                     "pi-acp": [
                       {
@@ -192,6 +192,18 @@ describe("@nous/web real-browser Playwright E2E: SideChat Selection Scroll Ancho
                         label: "Claude Sonnet 4 (Pi)",
                         contextWindowTokens: 200_000,
                       },
+                      {
+                        id: "pi-catalog/fast-non-reasoning",
+                        label: "Pi Fast Non-Reasoning",
+                        contextWindowTokens: 128_000,
+                        supportedEfforts: [],
+                        supportsEffort: false,
+                      },
+                      ...Array.from({ length: 12 }, (_, idx) => ({
+                        id: `pi-catalog/model-${idx + 1}`,
+                        label: `Pi Model ${idx + 1}`,
+                        contextWindowTokens: idx % 2 === 0 ? 272_000 : 1_000_000,
+                      })),
                     ],
                   },
                   osSandbox: "none",
@@ -249,11 +261,101 @@ describe("@nous/web real-browser Playwright E2E: SideChat Selection Scroll Ancho
             currentModeId: "default",
             extraConfigOptions: [],
             availableModels: [
-              { id: "gemini-3-pro", label: "Gemini 3 Pro" },
-              { id: "gemini-3-flash", label: "Gemini 3 Flash" },
+              {
+                id: "gemini-3-pro",
+                label: "Gemini 3 Pro",
+                supportedEfforts: ["low", "medium", "high", "xhigh"],
+                supportsEffort: true,
+              },
+              {
+                id: "gemini-3-flash",
+                label: "Gemini 3 Flash",
+                supportedEfforts: ["low", "medium", "high"],
+                supportsEffort: true,
+              },
+              ...Array.from({ length: 14 }, (_, idx) => ({
+                id: `agy-catalog-model-${idx + 1}`,
+                label: `AGY Model ${idx + 1}`,
+              })),
             ],
             availableEfforts: ["low", "medium", "high", "xhigh"],
+            supportsEffort: true,
             supportsCompact: true,
+            updatedAt: Date.now(),
+          },
+        },
+      }),
+    );
+
+    // Push live claude-acp (Opus has `max`, Sonnet has `low/medium/high`, Haiku has `supportsEffort: false`)
+    nodeWs.send(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        priority: "normal",
+        method: "session.native_meta",
+        params: {
+          nodeId: "node-e2e-anchor",
+          snapshot: {
+            provider: "claude-acp",
+            source: "live",
+            availableCommands: [],
+            availableModes: [],
+            currentModeId: null,
+            extraConfigOptions: [],
+            availableModels: [
+              {
+                id: "claude-opus-4-6",
+                label: "Claude Opus 4.6",
+                supportedEfforts: ["low", "medium", "high", "max"],
+                supportsEffort: true,
+              },
+              {
+                id: "claude-sonnet-4-6",
+                label: "Claude Sonnet 4.6",
+                supportedEfforts: ["low", "medium", "high"],
+                supportsEffort: true,
+              },
+              {
+                id: "claude-haiku-4-5",
+                label: "Claude Haiku 4.5",
+                supportedEfforts: [],
+                supportsEffort: false,
+              },
+            ],
+            availableEfforts: ["low", "medium", "high", "max"],
+            supportsEffort: true,
+            supportsCompact: true,
+            updatedAt: Date.now(),
+          },
+        },
+      }),
+    );
+
+    // Push live codex-acp with explicit `supportsEffort: false` (verifying provider-level unsupported effort notice)
+    nodeWs.send(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        priority: "normal",
+        method: "session.native_meta",
+        params: {
+          nodeId: "node-e2e-anchor",
+          snapshot: {
+            provider: "codex-acp",
+            source: "live",
+            availableCommands: [],
+            availableModes: [],
+            currentModeId: null,
+            extraConfigOptions: [],
+            availableModels: [
+              {
+                id: "gpt-5.4",
+                label: "GPT-5.4",
+                supportedEfforts: [],
+                supportsEffort: false,
+              },
+            ],
+            supportsEffort: false,
+            supportsCompact: false,
             updatedAt: Date.now(),
           },
         },
@@ -420,40 +522,576 @@ describe("@nous/web real-browser Playwright E2E: SideChat Selection Scroll Ancho
     // Transient highlight applied on the cited block
     expect(afterMetrics.hasCitedHighlight).toBe(true);
 
-    // 4. Verify live ACP models, honest effort tiers (NO fake `max`), and true cross-CLI switching (agy-acp -> pi-acp)
+    // 4. Verify Composer Toolbar pixel-perfect alignment (unified 28px height, centered baseline, friendly label, no title tooltip)
     const modelTrigger = page.getByTestId("composer-model-effort-trigger");
     await modelTrigger.waitFor({ state: "visible", timeout: 5_000 });
     expect((await page.getByTestId("composer-provider-badge").textContent())?.trim()).toBe("AGY");
+    // Friendly label shown on trigger (NOT raw `gemini-3-pro`) and NO obstructive native `title` attribute
+    expect((await modelTrigger.textContent()) ?? "").toContain("Gemini 3 Pro");
+    expect((await modelTrigger.textContent()) ?? "").not.toContain("gemini-3-pro");
+    expect(await modelTrigger.getAttribute("title")).toBeNull();
+    expect(await modelTrigger.getAttribute("aria-label")).toContain("Gemini 3 Pro");
+
+    const toolbarMetrics = await page.evaluate(() => {
+      const selectors = [
+        '[data-testid="composer-attach-btn"]',
+        '[data-testid="composer-template-button"]',
+        '[data-testid="composer-voice-btn"]',
+        '[data-testid="composer-model-effort-trigger"]',
+        '[data-testid="composer-plan-toggle"]',
+        '[data-testid="composer-permission-trigger"]',
+        "#send-turn-btn",
+      ];
+      const items = selectors.map((sel) => {
+        const el = document.querySelector<HTMLElement>(sel);
+        if (!el) throw new Error(`Missing toolbar control: ${sel}`);
+        const r = el.getBoundingClientRect();
+        const cs = window.getComputedStyle(el);
+        return {
+          sel,
+          height: r.height,
+          centerY: r.top + r.height / 2,
+          fontFamily: cs.fontFamily,
+          borderRadius: cs.borderRadius,
+        };
+      });
+      const triggerEl = document.querySelector<HTMLElement>('[data-testid="composer-model-effort-trigger"]')!;
+      const planEl = document.querySelector<HTMLElement>('[data-testid="composer-plan-toggle"]')!;
+      const dividerEl = document.querySelector<HTMLElement>(".nous-composer-toolbar-divider");
+      return {
+        items,
+        triggerFontMatchesPlan:
+          window.getComputedStyle(triggerEl).fontFamily ===
+          window.getComputedStyle(planEl).fontFamily,
+        hasDivider: Boolean(dividerEl && dividerEl.getBoundingClientRect().height >= 12),
+      };
+    });
+    expect(toolbarMetrics.hasDivider).toBe(true);
+    expect(toolbarMetrics.triggerFontMatchesPlan).toBe(true);
+    const baselineHeight = toolbarMetrics.items[0]!.height;
+    const baselineCenterY = toolbarMetrics.items[0]!.centerY;
+    for (const item of toolbarMetrics.items) {
+      expect(Math.abs(item.height - 28)).toBeLessThanOrEqual(1);
+      expect(Math.abs(item.height - baselineHeight)).toBeLessThanOrEqual(1);
+      expect(Math.abs(item.centerY - baselineCenterY)).toBeLessThanOrEqual(1.5);
+    }
+
+    // 5. Verify 3-zone non-clipping Popover with 20+ models across multiple providers, adaptive Effort bars, search, custom model target, uninstalled hint & cross-CLI switch
+    const checkPopoverAndSidechatInTheme = async (themeMode: "light" | "dark") => {
+      await page.evaluate((mode: "light" | "dark") => {
+        document.documentElement.setAttribute("data-theme", mode);
+      }, themeMode);
+
+      await modelTrigger.click();
+      const menu = page.getByTestId("composer-model-effort-menu");
+      await menu.waitFor({ state: "visible" });
+
+      // Top Provider tabs & bottom Effort bar remain completely unclipped while middle list scrolls!
+      const popoverLayout = await page.evaluate(() => {
+        const menuEl = document.querySelector<HTMLElement>('[data-testid="composer-model-effort-menu"]')!;
+        const tabsEl = document.querySelector<HTMLElement>('[data-testid="composer-provider-tabs"]')!;
+        const searchEl = document.querySelector<HTMLElement>('[data-testid="composer-model-search-input"]')!;
+        const listEl = document.querySelector<HTMLElement>('[data-testid="composer-model-list"]')!;
+        const effortBarEl = document.querySelector<HTMLElement>('[data-testid="composer-effort-bar"]')!;
+        const effortBtns = Array.from(effortBarEl.querySelectorAll<HTMLElement>(".nous-composer-effort-btn"));
+        const menuRect = menuEl.getBoundingClientRect();
+        const tabsRect = tabsEl.getBoundingClientRect();
+        const searchRect = searchEl.getBoundingClientRect();
+        const effortRect = effortBarEl.getBoundingClientRect();
+        const btnRects = effortBtns.map((b) => b.getBoundingClientRect());
+        return {
+          menuTop: menuRect.top,
+          menuBottom: menuRect.bottom,
+          tabsTop: tabsRect.top,
+          searchTop: searchRect.top,
+          effortTop: effortRect.top,
+          effortBottom: effortRect.bottom,
+          effortRight: effortRect.right,
+          listScrollable: listEl.scrollHeight > listEl.clientHeight,
+          effortCount: effortBtns.length,
+          effortMinTop: Math.min(...btnRects.map((r) => r.top)),
+          effortMaxTop: Math.max(...btnRects.map((r) => r.top)),
+          effortMinWidth: Math.min(...btnRects.map((r) => r.width)),
+          effortMaxWidth: Math.max(...btnRects.map((r) => r.width)),
+          effortLastRight: btnRects[btnRects.length - 1]!.right,
+        };
+      });
+      expect(popoverLayout.tabsTop).toBeGreaterThanOrEqual(popoverLayout.menuTop);
+      expect(popoverLayout.searchTop).toBeGreaterThanOrEqual(popoverLayout.menuTop);
+      expect(popoverLayout.effortBottom).toBeLessThanOrEqual(popoverLayout.menuBottom + 1);
+      expect(popoverLayout.listScrollable).toBe(true);
+      // 4-effort bar (low/medium/high/xhigh): single row, equal widths, zero trailing column gap
+      expect(popoverLayout.effortCount).toBe(4);
+      expect(popoverLayout.effortMaxTop - popoverLayout.effortMinTop).toBeLessThanOrEqual(1);
+      expect(popoverLayout.effortMaxWidth - popoverLayout.effortMinWidth).toBeLessThanOrEqual(2);
+      expect(popoverLayout.effortRight - popoverLayout.effortLastRight).toBeLessThanOrEqual(6);
+
+      // Honest effort tiers for agy-acp: NO fake `max`
+      expect(await page.getByTestId("composer-effort-btn-max").count()).toBe(0);
+      await page.getByTestId("composer-model-option-agy-acp:gemini-3-pro").waitFor({ state: "visible" });
+      await page.getByTestId("composer-model-option-agy-acp:gemini-3-flash").waitFor({ state: "visible" });
+
+      // Default catalog has ONLY the 4 first-class providers (NO gemini-cli or opencode tabs)
+      expect(await page.getByTestId("composer-provider-tab-gemini-cli").count()).toBe(0);
+      expect(await page.getByTestId("composer-provider-tab-opencode").count()).toBe(0);
+
+      // When all 4 first-class supported providers are installed on the node, NO uninstalled-CLI footer appears
+      expect(await page.getByTestId("composer-uninstalled-providers-toggle").count()).toBe(0);
+
+      // Search filters across all available providers
+      const searchInput = page.getByTestId("composer-model-search-input");
+      await searchInput.fill("Claude Sonnet 4");
+      await page.getByTestId("composer-model-option-pi-acp:anthropic/claude-sonnet-4").waitFor({ state: "visible" });
+      await searchInput.fill("");
+
+      // Switch to Pi provider tab -> shows cross-CLI hint & conservative 5-effort single-row segmented bar (NO xhigh without live data!)
+      await page.getByTestId("composer-provider-tab-pi-acp").click();
+      await page.getByTestId("composer-cross-cli-hint").waitFor({ state: "visible" });
+      expect((await page.getByTestId("composer-cross-cli-hint").textContent()) ?? "").toContain(
+        "跨 CLI 交接",
+      );
+
+      const piEffortMetrics = await page.evaluate(() => {
+        const effortBarEl = document.querySelector<HTMLElement>('[data-testid="composer-effort-bar"]')!;
+        const effortBtns = Array.from(effortBarEl.querySelectorAll<HTMLElement>(".nous-composer-effort-btn"));
+        const btnRects = effortBtns.map((b) => b.getBoundingClientRect());
+        return {
+          count: effortBtns.length,
+          minTop: Math.min(...btnRects.map((r) => r.top)),
+          maxTop: Math.max(...btnRects.map((r) => r.top)),
+          barRight: effortBarEl.getBoundingClientRect().right,
+          lastRight: btnRects[btnRects.length - 1]!.right,
+        };
+      });
+      expect(piEffortMetrics.count).toBe(5);
+      expect(await page.getByTestId("composer-effort-btn-xhigh").count()).toBe(0);
+      expect(piEffortMetrics.maxTop - piEffortMetrics.minTop).toBeLessThanOrEqual(1);
+      expect(piEffortMetrics.barRight - piEffortMetrics.lastRight).toBeLessThanOrEqual(6);
+
+      await page.keyboard.press("Escape");
+      await menu.waitFor({ state: "hidden" });
+
+      // SideChat Model Picker alignment & non-clipping verification
+      const scPicker = page.getByTestId("sidechat-model-picker");
+      await scPicker.waitFor({ state: "visible" });
+      expect((await scPicker.textContent()) ?? "").toContain("Gemini 3 Pro");
+      await scPicker.click();
+      const scPopover = page.getByTestId("sidechat-model-popover");
+      await scPopover.waitFor({ state: "visible" });
+      const scLayout = await page.evaluate(() => {
+        const pop = document.querySelector<HTMLElement>('[data-testid="sidechat-model-popover"]')!;
+        const bar = document.querySelector<HTMLElement>('[data-testid="sidechat-effort-bar"]')!;
+        const btns = Array.from(bar.querySelectorAll<HTMLElement>(".sidechat-effort-btn"));
+        const popRect = pop.getBoundingClientRect();
+        const barRect = bar.getBoundingClientRect();
+        const btnRects = btns.map((b) => b.getBoundingClientRect());
+        return {
+          barInsidePop: barRect.bottom <= popRect.bottom + 1 && barRect.top >= popRect.top,
+          singleRow: Math.max(...btnRects.map((r) => r.top)) - Math.min(...btnRects.map((r) => r.top)) <= 1,
+          count: btns.length,
+        };
+      });
+      expect(scLayout.barInsidePop).toBe(true);
+      expect(scLayout.singleRow).toBe(true);
+      expect(scLayout.count).toBe(4);
+      await page.keyboard.press("Escape");
+      await scPopover.waitFor({ state: "hidden" });
+    };
+
+    await checkPopoverAndSidechatInTheme("light");
+    await checkPopoverAndSidechatInTheme("dark");
+
+    // 6. Verify custom model submits to the ACTIVE TAB's provider (`pi-acp`), NOT hardcoded `session.provider` (`agy-acp`)
+    const switchRequests: Array<{ provider?: string; model?: string; effort?: string }> = [];
+    page.on("request", (req) => {
+      if (req.method() === "POST" && req.url().includes("/switch-model")) {
+        try {
+          switchRequests.push(JSON.parse(req.postData() || "{}"));
+        } catch {
+          // ignore
+        }
+      }
+    });
 
     await modelTrigger.click();
     await page.getByTestId("composer-model-effort-menu").waitFor({ state: "visible" });
-    // Honest effort tiers for agy-acp: low/medium/high/xhigh, NO fake `max`
-    await page.getByTestId("composer-effort-btn-xhigh").waitFor({ state: "visible" });
-    expect(await page.getByTestId("composer-effort-btn-max").count()).toBe(0);
-    // Live agy-acp models shown; uninstalled codex-acp hidden
-    await page.getByTestId("composer-model-option-agy-acp:gemini-3-pro").waitFor({ state: "visible" });
-    await page.getByTestId("composer-model-option-agy-acp:gemini-3-flash").waitFor({ state: "visible" });
-    expect(await page.getByTestId("composer-provider-group-codex-acp").count()).toBe(0);
-
-    // Switch across CLI providers from agy-acp -> pi-acp!
-    const piModelOption = page.getByTestId("composer-model-option-pi-acp:anthropic/claude-sonnet-4");
-    await piModelOption.waitFor({ state: "visible" });
-    await piModelOption.click();
+    await page.getByTestId("composer-provider-tab-pi-acp").click();
+    await page.getByTestId("composer-effort-btn-minimal").click();
+    await page.getByTestId("composer-custom-model-toggle").click();
+    const customInput = page.getByTestId("composer-custom-model-input");
+    await customInput.fill("pi-custom/my-model");
+    await customInput.press("Enter");
 
     await page.waitForFunction(
       () => document.querySelector('[data-testid="composer-provider-badge"]')?.textContent?.trim() === "Pi",
       undefined,
       { timeout: 8_000 },
     );
+    expect(switchRequests[switchRequests.length - 1]).toMatchObject({
+      provider: "pi-acp",
+      model: "pi-custom/my-model",
+      effort: "minimal",
+    });
 
-    // Open menu again: Pi exposes off/minimal/low/medium/high/xhigh and still NO bogus `max`
+    // 7. Reproduce & verify stale-catalog race fix:
+    //    - Set agy-acp session to `xhigh` first
+    //    - Push delayed live `pi-acp` probe snapshot (simulating post-restart probe completion) with ONLY off..high (NO xhigh!)
+    //    - Open popover -> live-refreshes `/api/v1/providers/models` -> Pi tab shows ONLY 5 levels (NO xhigh!)
+    //    - Switch from agy-acp (`xhigh`) to pi-acp (`anthropic/claude-sonnet-4`) -> lands on `high`, NEVER resurrects `xhigh`!
     await modelTrigger.click();
+    await page.getByTestId("composer-provider-tab-agy-acp").click();
+    await page.getByTestId("composer-effort-btn-xhigh").click();
+    await page.getByTestId("composer-model-option-agy-acp:gemini-3-pro").click();
+    await page.waitForFunction(
+      () =>
+        document.querySelector('[data-testid="composer-provider-badge"]')?.textContent?.trim() === "AGY" &&
+        (document.querySelector('[data-testid="composer-model-effort-trigger"]')?.textContent?.includes("xhigh") ?? false),
+      undefined,
+      { timeout: 8_000 },
+    );
+
+    let catalogRefetches = 0;
+    page.on("request", (req) => {
+      if (req.method() === "GET" && req.url().includes("/api/v1/providers/models")) {
+        catalogRefetches += 1;
+      }
+    });
+
+    // Delayed node probe finishes for pi-acp AFTER initial page load!
+    nodeWs.send(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        priority: "normal",
+        method: "session.native_meta",
+        params: {
+          nodeId: "node-e2e-anchor",
+          snapshot: {
+            provider: "pi-acp",
+            source: "live",
+            availableCommands: [],
+            availableModes: [],
+            currentModeId: null,
+            extraConfigOptions: [],
+            availableModels: [
+              {
+                id: "anthropic/claude-sonnet-4",
+                label: "Claude Sonnet 4 (Pi)",
+                supportedEfforts: ["off", "minimal", "low", "medium", "high"],
+                supportsEffort: true,
+              },
+              {
+                id: "pi-catalog/fast-non-reasoning",
+                label: "Pi Fast Non-Reasoning",
+                supportedEfforts: [],
+                supportsEffort: false,
+              },
+            ],
+            availableEfforts: ["off", "minimal", "low", "medium", "high"],
+            supportsEffort: true,
+            supportsCompact: true,
+            updatedAt: Date.now(),
+          },
+        },
+      }),
+    );
+
+    // Wait briefly for Hub to ingest delayed snapshot, then open popover to trigger live catalog refresh
+    await page.waitForTimeout(250);
+    await modelTrigger.click();
+    await page.getByTestId("composer-model-effort-menu").waitFor({ state: "visible" });
+    expect(catalogRefetches).toBeGreaterThanOrEqual(1);
+
+    await page.getByTestId("composer-provider-tab-pi-acp").click();
     await page.getByTestId("composer-effort-btn-off").waitFor({ state: "visible" });
     await page.getByTestId("composer-effort-btn-minimal").waitFor({ state: "visible" });
-    await page.getByTestId("composer-effort-btn-xhigh").waitFor({ state: "visible" });
+    await page.getByTestId("composer-effort-btn-high").waitFor({ state: "visible" });
+    expect(await page.getByTestId("composer-effort-btn-xhigh").count()).toBe(0);
     expect(await page.getByTestId("composer-effort-btn-max").count()).toBe(0);
+
+    // Switch directly from agy-acp (`xhigh`) -> pi-acp (`anthropic/claude-sonnet-4`): MUST clamp to `high`!
+    await page.getByTestId("composer-model-option-pi-acp:anthropic/claude-sonnet-4").click();
+    await page.waitForFunction(
+      () =>
+        (document
+          .querySelector('[data-testid="composer-model-effort-trigger"]')
+          ?.textContent?.includes("Claude Sonnet 4 (Pi)") ?? false) &&
+        (document
+          .querySelector('[data-testid="composer-model-effort-trigger"]')
+          ?.textContent?.includes("high") ?? false) &&
+        !(document
+          .querySelector('[data-testid="composer-model-effort-trigger"]')
+          ?.textContent?.includes("xhigh") ?? false),
+      undefined,
+      { timeout: 8_000 },
+    );
+    expect(switchRequests[switchRequests.length - 1]).toMatchObject({
+      provider: "pi-acp",
+      model: "anthropic/claude-sonnet-4",
+      effort: "high",
+    });
+
+    // Reopen on Pi: STILL only 5 buttons (off..high), ZERO `xhigh` button!
+    await modelTrigger.click();
+    await page.getByTestId("composer-effort-btn-high").waitFor({ state: "visible" });
+    expect(await page.getByTestId("composer-effort-btn-xhigh").count()).toBe(0);
+    await page.keyboard.press("Escape");
+
+    // 8. Verify real per-provider & per-model efforts across tabs:
+    //    - Claude tab shows real `max` level (NOT hardcoded 4 levels!)
+    //    - Gemini CLI tab shows muted unsupported notice (ZERO fake effort buttons!)
+    //    - Switching to Claude Opus (max) -> Claude Sonnet (low/medium/high) clamps `max -> high` automatically
+    //    - Switching to non-reasoning Pi model hides trigger effort label & shows model-level unsupported notice
+    await modelTrigger.click();
+    await page.getByTestId("composer-model-effort-menu").waitFor({ state: "visible" });
+
+    // 8a. Codex tab with supportsEffort === false => muted notice, 0 effort buttons
+    await page.getByTestId("composer-provider-tab-codex-acp").click();
+    const codexNotice = page.getByTestId("composer-effort-unsupported");
+    await codexNotice.waitFor({ state: "visible" });
+    expect((await codexNotice.textContent()) ?? "").toContain("暂不支持调节推理深度");
+    expect(await page.getByTestId("composer-effort-bar").count()).toBe(0);
+
+    // 8b. Claude tab: shows real `max` level & switching to Opus with `max` -> then Sonnet clamps `max -> high`
+    await page.getByTestId("composer-provider-tab-claude-acp").click();
+    await page.getByTestId("composer-effort-btn-max").waitFor({ state: "visible" });
+    await page.getByTestId("composer-effort-btn-max").click();
+    await page.getByTestId("composer-model-option-claude-acp:claude-opus-4-6").click();
+    await page.waitForFunction(
+      () =>
+        document.querySelector('[data-testid="composer-provider-badge"]')?.textContent?.trim() === "Claude" &&
+        (document.querySelector('[data-testid="composer-model-effort-trigger"]')?.textContent?.includes("max") ?? false),
+      undefined,
+      { timeout: 8_000 },
+    );
+
+    // Switch same-provider from Claude Opus (`max`) -> Claude Sonnet (`["low","medium","high"]`): MUST clamp `max -> high`!
+    await modelTrigger.click();
+    await page.getByTestId("composer-model-option-claude-acp:claude-sonnet-4-6").click();
+    await page.waitForFunction(
+      () =>
+        (document.querySelector('[data-testid="composer-model-effort-trigger"]')?.textContent?.includes("Claude Sonnet 4.6") ?? false) &&
+        (document.querySelector('[data-testid="composer-model-effort-trigger"]')?.textContent?.includes("high") ?? false),
+      undefined,
+      { timeout: 8_000 },
+    );
+    expect(switchRequests[switchRequests.length - 1]).toMatchObject({
+      provider: "claude-acp",
+      model: "claude-sonnet-4-6",
+      effort: "high",
+    });
+
+    // 8c. Switch to non-reasoning Pi model -> trigger omits effort label & popover shows model-level unsupported notice
+    await modelTrigger.click();
+    await page.getByTestId("composer-provider-tab-pi-acp").click();
+    await page.getByTestId("composer-model-option-pi-acp:pi-catalog/fast-non-reasoning").click();
+    await page.waitForFunction(
+      () =>
+        document
+          .querySelector('[data-testid="composer-model-effort-trigger"]')
+          ?.getAttribute("data-supports-effort") === "false",
+      undefined,
+      { timeout: 8_000 },
+    );
+    expect(await page.locator('[data-testid="composer-model-effort-trigger"] .nous-composer-effort-label').count()).toBe(0);
+    await modelTrigger.click();
+    const modelUnsupportedNotice = page.getByTestId("composer-effort-unsupported");
+    await modelUnsupportedNotice.waitFor({ state: "visible" });
+    expect((await modelUnsupportedNotice.textContent()) ?? "").toContain("当前模型不支持调节推理深度");
+    await page.keyboard.press("Escape");
+
+    // 8d. SideChat popover also live-refreshes catalog & respects real per-provider/per-model efforts:
+    //     - Inherits non-reasoning Pi model -> shows model-level unsupported notice
+    //     - Switching SideChat to reasoning Pi model (`anthropic/claude-sonnet-4`) -> shows 5 levels (NO `xhigh`)
+    //     - Claude tab shows `max`, Gemini CLI tab shows provider-level unsupported notice
+    await page.getByTestId("sidechat-model-picker").click();
+    await page.getByTestId("sidechat-effort-unsupported").waitFor({ state: "visible" });
+    await page.getByTestId("sidechat-model-option-pi-acp:anthropic/claude-sonnet-4").click();
+    await page.getByTestId("sidechat-model-picker").click();
+    await page.getByTestId("sidechat-effort-high").waitFor({ state: "visible" });
+    expect(await page.getByTestId("sidechat-effort-xhigh").count()).toBe(0);
+    await page.getByTestId("sidechat-provider-tab-claude-acp").click();
+    await page.getByTestId("sidechat-effort-max").waitFor({ state: "visible" });
+    await page.getByTestId("sidechat-provider-tab-codex-acp").click();
+    await page.getByTestId("sidechat-effort-unsupported").waitFor({ state: "visible" });
+    expect(await page.getByTestId("sidechat-effort-bar").count()).toBe(0);
+    await page.keyboard.press("Escape");
+
+    // 9. Verify ProviderQuotaPopover outdated-CLI banner + node switcher remain unclipped when 5+ quota cards overflow vertically
+    const fulfillCrossOriginJson = async (
+      route: { request: () => { method: () => string; headers: () => Record<string, string> }; fulfill: (opts: Record<string, unknown>) => Promise<void> },
+      payload: unknown,
+    ) => {
+      const origin = route.request().headers()["origin"] ?? crossOriginWebUrl;
+      const corsHeaders = {
+        "access-control-allow-origin": origin,
+        "access-control-allow-credentials": "true",
+        "access-control-allow-methods": "GET, POST, OPTIONS",
+        "access-control-allow-headers": "authorization, content-type",
+      };
+      if (route.request().method() === "OPTIONS") {
+        await route.fulfill({ status: 204, headers: corsHeaders });
+        return;
+      }
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        headers: corsHeaders,
+        body: JSON.stringify(payload),
+      });
+    };
+    await page.route("**/api/v1/providers/quota*", async (route) => {
+      await fulfillCrossOriginJson(route, {
+        generatedAt: Date.now(),
+        policy: {
+          claudeOAuthManualCheckEnabled: false,
+          backgroundRefreshMinIntervalMs: 15 * 60_000,
+          freshnessTtlMs: 5 * 60_000,
+        },
+        nodeStatuses: [
+          { nodeId: "node-alpha", nodeName: "Alpha Workstation", status: "ok" },
+          { nodeId: "node-beta", nodeName: "Beta Mac Studio", status: "ok" },
+        ],
+        readings: [
+          ...["antigravity", "codex", "claude", "custom-pool-1", "custom-pool-2"].map((prov, idx) => ({
+            nodeId: "node-alpha",
+            nodeName: "Alpha Workstation",
+            provider: prov,
+            displayName: `Provider ${idx + 1} (${prov})`,
+            status: "ok",
+            source: "official_cli",
+            planType: "Pro",
+            windows: [
+              { id: `${prov}-5h`, label: "5 小时", remainingPercent: 85 - idx * 10, exhausted: false },
+              { id: `${prov}-7d`, label: "7 天", remainingPercent: 72 - idx * 5, exhausted: false },
+            ],
+            buckets: [],
+            fetchedAt: Date.now(),
+            stale: false,
+          })),
+          {
+            nodeId: "node-beta",
+            nodeName: "Beta Mac Studio",
+            provider: "codex",
+            displayName: "Codex (Beta)",
+            status: "ok",
+            source: "official_rpc",
+            windows: [{ id: "beta-5h", label: "5 小时", remainingPercent: 95, exhausted: false }],
+            buckets: [],
+            fetchedAt: Date.now(),
+            stale: false,
+          },
+        ],
+      });
+    });
+    await page.route("**/api/v1/fleet/cli-versions*", async (route) => {
+      await fulfillCrossOriginJson(route, {
+        generatedAt: Date.now(),
+        totalOutdated: 3,
+        nodes: [
+          {
+            nodeId: "node-alpha",
+            nodeName: "Alpha Workstation",
+            platform: "linux",
+            arch: "x64",
+            status: "ok",
+            checkedAt: Date.now(),
+            cached: false,
+            outdatedCount: 3,
+            entries: [
+              {
+                id: "codex",
+                displayName: "Codex CLI",
+                category: "agent_cli",
+                installed: true,
+                installedVersion: "0.125.0",
+                latestVersion: "0.128.0",
+                status: "outdated",
+                installSource: "npm_global",
+                writable: true,
+                updatePlan: {
+                  runnable: true,
+                  command: "npm install --prefix /home/dev/.nous/tools --save @openai/codex@latest",
+                  execArgs: [],
+                },
+                checkedAt: Date.now(),
+              },
+              {
+                id: "codex-acp",
+                displayName: "Codex ACP",
+                category: "acp_adapter",
+                installed: true,
+                installedVersion: "0.10.0",
+                latestVersion: "0.11.0",
+                status: "outdated",
+                installSource: "acp_package",
+                writable: true,
+                updatePlan: {
+                  runnable: true,
+                  command: "npm install --prefix /home/dev/.nous/tools --save @agentclientprotocol/codex-acp@latest",
+                  execArgs: [],
+                },
+                checkedAt: Date.now(),
+              },
+              {
+                id: "claude-agent-acp",
+                displayName: "Claude Agent ACP",
+                category: "acp_adapter",
+                installed: true,
+                installedVersion: "0.21.0",
+                latestVersion: "0.22.0",
+                status: "outdated",
+                installSource: "acp_package",
+                writable: true,
+                updatePlan: {
+                  runnable: true,
+                  command: "npm install --prefix /home/dev/.nous/tools --save @agentclientprotocol/claude-agent-acp@latest",
+                  execArgs: [],
+                },
+                checkedAt: Date.now(),
+              },
+            ],
+          },
+        ],
+      });
+    });
+
+    await page.getByTestId("quota-popover-trigger").click();
+    await page.getByTestId("quota-popover-content").waitFor({ state: "visible" });
+    await page.getByTestId("quota-outdated-cli-banner").waitFor({ state: "visible" });
+    await page.getByTestId("quota-node-switcher").waitFor({ state: "visible" });
+
+    const quotaLayout = await page.evaluate(() => {
+      const scrollBody = document.querySelector<HTMLElement>('[data-testid="quota-popover-scroll-body"]')!;
+      const banner = document.querySelector<HTMLElement>('[data-testid="quota-outdated-cli-banner"]')!;
+      const switcher = document.querySelector<HTMLElement>('[data-testid="quota-node-switcher"]')!;
+      const bRect = banner.getBoundingClientRect();
+      const sRect = switcher.getBoundingClientRect();
+      return {
+        bannerY: bRect.y,
+        bannerHeight: bRect.height,
+        switcherY: sRect.y,
+        switcherHeight: sRect.height,
+        bodyOverflows: scrollBody.scrollHeight > scrollBody.clientHeight,
+      };
+    });
+    expect(quotaLayout.bodyOverflows).toBe(true);
+    expect(quotaLayout.bannerHeight).toBeGreaterThanOrEqual(26);
+    expect(quotaLayout.switcherHeight).toBeGreaterThanOrEqual(26);
+    expect(quotaLayout.switcherY).toBeGreaterThanOrEqual(quotaLayout.bannerY + quotaLayout.bannerHeight - 0.5);
+
+    // Node tabs remain clickable and switch readings cleanly
+    await page.getByTestId("quota-node-tab-node-beta").click();
+    await page.getByTestId("quota-reading-node-beta-codex").waitFor({ state: "visible" });
+
+    // Switching to CLI tab via outdated banner renders unclipped CLI rows
+    await page.getByTestId("quota-outdated-cli-banner").click();
+    await page.getByTestId("quota-cli-tab-panel").waitFor({ state: "visible" });
+    const cliRowHeight = await page
+      .getByTestId("quota-cli-outdated-row-node-alpha-codex")
+      .evaluate((el) => el.getBoundingClientRect().height);
+    expect(cliRowHeight).toBeGreaterThanOrEqual(40);
     await page.keyboard.press("Escape");
 
     expect(pageErrors).toEqual([]);
-  }, 45_000);
+  }, 60_000);
 });

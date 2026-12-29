@@ -48,7 +48,6 @@ import {
   type BotSummary,
   type DurableEventRecord,
   type NodeSummary,
-  type ProviderCatalogEntry,
   type SessionSummary,
   type SidechatSummary,
 } from "../../lib/api.js";
@@ -68,10 +67,16 @@ import type { ActiveLinkContext } from "../../lib/link-policy.js";
 import { useSessionLiveStream } from "../../lib/live-stream-store.js";
 import { isSessionTurnActive } from "../../lib/rollback-ux.js";
 import { getInspectorPaneState, patchInspectorPaneState } from "../../lib/ui-prefs.js";
-import { dispatchInsertComposerRef } from "../conversation/ConversationComposer.js";
 import {
+  dispatchInsertComposerRef,
+  formatContextWindowBadge,
+  shouldShowModelIdSubtitle,
+} from "../conversation/ConversationComposer.js";
+import {
+  formatProviderShortBadge,
   reconcileEffortForProvider,
-  resolveEffortChoices,
+  resolveModelEffortState,
+  useProviderModelCatalog,
 } from "../conversation/useSessionNativeCapabilities.js";
 import {
   PROGRAMMATIC_SCROLL_GUARD_MS,
@@ -121,6 +126,7 @@ export interface InspectorSidechatPaneProps {
   bot: BotSummary | null;
   node: NodeSummary | null;
   bots: BotSummary[];
+  reconnectTick?: number;
   linkContext?: ActiveLinkContext;
   onOpenFile?: (filePath: string) => void;
   onOpenWebPreview?: (url: string) => void;
@@ -548,6 +554,7 @@ function InspectorSidechatPaneInner({
   bot,
   node,
   bots,
+  reconnectTick = 0,
   linkContext,
   onOpenFile,
   onOpenWebPreview,
@@ -598,8 +605,17 @@ function InspectorSidechatPaneInner({
   // Popovers & Modals
   const [historyOpen, setHistoryOpen] = useState(false);
   const [modelPopoverOpen, setModelPopoverOpen] = useState(false);
+  const [sidechatProviderTab, setSidechatProviderTab] = useState<string>(
+    session?.provider ?? bot?.defaultProvider ?? "",
+  );
+  const [sidechatPendingEffortByProvider, setSidechatPendingEffortByProvider] = useState<
+    Record<string, string>
+  >({});
   const [bringBackMenuOpen, setBringBackMenuOpen] = useState(false);
-  const [providerCatalog, setProviderCatalog] = useState<ProviderCatalogEntry[]>([]);
+  const { providerCatalog, refreshProviderCatalog } = useProviderModelCatalog(hubUrl, {
+    active,
+    reconnectTick,
+  });
   const [capturePrefill, setCapturePrefill] = useState<QuickKnowledgeCapturePrefill | null>(null);
   const [captureModalOpen, setCaptureModalOpen] = useState(false);
 
@@ -680,24 +696,6 @@ function InspectorSidechatPaneInner({
       setHydratedParentSessionId(parentSessionId);
     }
   }, [parentSessionId, session?.provider, session?.model, session?.effort, bot?.defaultProvider, bot?.defaultModel, bot?.defaultEffort]);
-
-  // Fetch provider catalog once when active
-  useEffect(() => {
-    if (!active || !hubUrl || providerCatalog.length > 0) return;
-    let cancelled = false;
-    void hubFetch<{ providers?: ProviderCatalogEntry[] }>(hubUrl, "/api/v1/providers/models")
-      .then((res) => {
-        if (!cancelled && Array.isArray(res.providers)) {
-          setProviderCatalog(res.providers);
-        }
-      })
-      .catch(() => {
-        // Fallback to parent's model
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [active, hubUrl, providerCatalog.length]);
 
   const loadSidechats = useCallback(
     async (opts?: { selectLatestOpen?: boolean }) => {
@@ -1255,12 +1253,27 @@ function InspectorSidechatPaneInner({
   }, [activeSidechat, hubUrl, loadSidechats, parentIsReadOnly, togglingCanRun]);
 
   const handleSwitchSidechatModel = useCallback(
-    async (nextProvider: string, nextModel: string, nextEffort?: string) => {
+    async (
+      nextProvider: string,
+      nextModel: string,
+      nextEffort?: string,
+      targetAdvertisedEfforts?: readonly string[] | null,
+    ) => {
       const baseEffort = nextEffort ?? (activeSidechat?.effort || draftEffort || "medium");
-      const resolvedEffort =
-        nextEffort !== undefined
-          ? nextEffort
-          : reconcileEffortForProvider(baseEffort, nextProvider);
+      const normP = (p?: string | null) => ((p ?? "").trim() === "claude-code-acp" ? "claude-acp" : (p ?? "").trim());
+      const resolvedProvEntry = providerCatalog.find((p) => normP(p.id) === normP(nextProvider));
+      const resolvedModelMeta = resolvedProvEntry?.models.find((m) => m.id === nextModel);
+      const effectiveAdvertised =
+        targetAdvertisedEfforts !== undefined
+          ? targetAdvertisedEfforts
+          : resolvedModelMeta?.supportedEfforts !== undefined
+            ? resolvedModelMeta.supportedEfforts
+            : resolvedProvEntry?.availableEfforts;
+      const resolvedEffort = reconcileEffortForProvider(
+        baseEffort,
+        nextProvider,
+        effectiveAdvertised,
+      );
       if (!activeSidechat) {
         setDraftProvider(nextProvider);
         setDraftModel(nextModel);
@@ -1294,7 +1307,7 @@ function InspectorSidechatPaneInner({
         toast.error(err instanceof Error ? err.message : "切换旁聊模型失败");
       }
     },
-    [activeSidechat, draftEffort, hubUrl],
+    [activeSidechat, draftEffort, hubUrl, providerCatalog],
   );
 
   const handleStopGeneration = useCallback(async () => {
@@ -1444,13 +1457,138 @@ function InspectorSidechatPaneInner({
   const currentProvider = activeSidechat?.provider ?? draftProvider;
   const currentModel = activeSidechat?.model ?? draftModel;
   const currentEffort = activeSidechat?.effort ?? draftEffort;
+
+  useEffect(() => {
+    if (modelPopoverOpen) {
+      setSidechatProviderTab(currentProvider);
+      setSidechatPendingEffortByProvider({});
+      refreshProviderCatalog();
+    }
+  }, [modelPopoverOpen, currentProvider, refreshProviderCatalog]);
+
+  const normSidechatProv = (p?: string | null) => {
+    const t = (p ?? "").trim();
+    return t === "claude-code-acp" ? "claude-acp" : t;
+  };
+
+  const currentModelLabel = useMemo(() => {
+    const provMatch = availableProviders.find(
+      (p) => normSidechatProv(p.id) === normSidechatProv(currentProvider),
+    );
+    const found =
+      provMatch?.models.find((m) => m.id === currentModel) ??
+      availableProviders.flatMap((p) => p.models).find((m) => m.id === currentModel);
+    return found?.label?.trim() || currentModel || "默认模型";
+  }, [availableProviders, currentProvider, currentModel]);
+
+  const activeSidechatProviderEntry = useMemo(() => {
+    return (
+      availableProviders.find(
+        (p) => normSidechatProv(p.id) === normSidechatProv(sidechatProviderTab),
+      ) ??
+      availableProviders.find(
+        (p) => normSidechatProv(p.id) === normSidechatProv(currentProvider),
+      ) ??
+      availableProviders[0] ??
+      null
+    );
+  }, [availableProviders, sidechatProviderTab, currentProvider]);
+
+  const activeSidechatTabProviderId = activeSidechatProviderEntry?.id ?? currentProvider;
+  const isSidechatCrossProviderTab =
+    normSidechatProv(activeSidechatTabProviderId) !== normSidechatProv(currentProvider);
+
+  const activeSidechatModelMeta = useMemo(() => {
+    const provMatch = availableProviders.find(
+      (p) => normSidechatProv(p.id) === normSidechatProv(currentProvider),
+    );
+    return provMatch?.models.find((m) => m.id === currentModel);
+  }, [availableProviders, currentProvider, currentModel]);
+
+  const activeSidechatEffortState = useMemo(() => {
+    if (!isSidechatCrossProviderTab) {
+      return resolveModelEffortState({
+        provider: currentProvider,
+        currentEffort,
+        modelSupportedEfforts: activeSidechatModelMeta?.supportedEfforts,
+        modelSupportsEffort: activeSidechatModelMeta?.supportsEffort,
+        providerAvailableEfforts: activeSidechatProviderEntry?.availableEfforts,
+        providerSupportsEffort: activeSidechatProviderEntry?.supportsEffort,
+        includeCurrentEffort: false,
+      });
+    }
+    const allModelsUnsupported =
+      Boolean(activeSidechatProviderEntry?.models.length) &&
+      activeSidechatProviderEntry!.models.every(
+        (m) =>
+          m.supportsEffort === false ||
+          (Array.isArray(m.supportedEfforts) && m.supportedEfforts.length === 0),
+      );
+    return resolveModelEffortState({
+      provider: activeSidechatTabProviderId,
+      currentEffort: sidechatPendingEffortByProvider[activeSidechatTabProviderId] ?? null,
+      providerAvailableEfforts: activeSidechatProviderEntry?.availableEfforts,
+      providerSupportsEffort:
+        activeSidechatProviderEntry?.supportsEffort !== undefined
+          ? activeSidechatProviderEntry.supportsEffort
+          : allModelsUnsupported
+            ? false
+            : undefined,
+      includeCurrentEffort: false,
+    });
+  }, [
+    isSidechatCrossProviderTab,
+    currentProvider,
+    currentEffort,
+    activeSidechatModelMeta?.supportedEfforts,
+    activeSidechatModelMeta?.supportsEffort,
+    activeSidechatProviderEntry,
+    activeSidechatTabProviderId,
+    sidechatPendingEffortByProvider,
+  ]);
+
+  const displayedSidechatEffort = useMemo(() => {
+    if (!activeSidechatEffortState.supportsEffort || activeSidechatEffortState.choices.length === 0) {
+      return currentEffort;
+    }
+    return reconcileEffortForProvider(
+      currentEffort,
+      currentProvider,
+      activeSidechatEffortState.choices,
+    );
+  }, [
+    activeSidechatEffortState.supportsEffort,
+    activeSidechatEffortState.choices,
+    currentEffort,
+    currentProvider,
+  ]);
+
+  const sidechatActiveEffortValue = useMemo(() => {
+    if (!isSidechatCrossProviderTab) return displayedSidechatEffort;
+    return (
+      sidechatPendingEffortByProvider[activeSidechatTabProviderId] ??
+      reconcileEffortForProvider(
+        displayedSidechatEffort,
+        activeSidechatTabProviderId,
+        activeSidechatEffortState.supportsEffort ? activeSidechatEffortState.choices : [],
+      )
+    );
+  }, [
+    isSidechatCrossProviderTab,
+    displayedSidechatEffort,
+    sidechatPendingEffortByProvider,
+    activeSidechatTabProviderId,
+    activeSidechatEffortState.supportsEffort,
+    activeSidechatEffortState.choices,
+  ]);
+
   const sidechatEffortChoices = useMemo(
     () =>
-      resolveEffortChoices(currentProvider, currentEffort).map((id) => ({
+      activeSidechatEffortState.choices.map((id) => ({
         id,
         label: EFFORT_LABELS[id] ?? id,
       })),
-    [currentProvider, currentEffort],
+    [activeSidechatEffortState.choices],
   );
   const currentCanRun = activeSidechat ? activeSidechat.canRun : draftCanRun;
   const isCrossModel = Boolean(
@@ -1720,9 +1858,9 @@ function InspectorSidechatPaneInner({
             </span>
           )}
           {isCrossModel && (
-            <span className="sidechat-meta-pill" title={`独立模型：${currentModel}（主会话为 ${session.model}）`}>
+            <span className="sidechat-meta-pill" title={`独立模型：${currentModelLabel} (${currentModel})（主会话为 ${session.model}）`}>
               <Sparkles size={10} style={{ color: "var(--accent-primary)", flexShrink: 0 }} />
-              <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>跨模型 · {currentModel}</span>
+              <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>跨模型 · {currentModelLabel}</span>
             </span>
           )}
         </div>
@@ -2143,104 +2281,207 @@ function InspectorSidechatPaneInner({
                 <button
                   type="button"
                   data-testid="sidechat-model-picker"
+                  data-provider={currentProvider}
+                  data-model={currentModel}
                   className="sidechat-model-picker-btn"
-                  title={`独立切换旁聊模型 (${currentProvider} / ${currentModel} · 思考强度: ${currentEffort})`}
+                  aria-label={
+                    activeSidechatEffortState.supportsEffort
+                      ? `独立切换旁聊模型 (${formatProviderShortBadge(currentProvider)} · ${currentModelLabel} · ${displayedSidechatEffort})`
+                      : `独立切换旁聊模型 (${formatProviderShortBadge(currentProvider)} · ${currentModelLabel})`
+                  }
                 >
-                  <Cpu size={11} style={{ flexShrink: 0 }} />
+                  <Cpu size={12} style={{ flexShrink: 0, color: "var(--accent-primary)" }} />
+                  {currentProvider && (
+                    <>
+                      <span className="sidechat-model-picker-provider">
+                        {formatProviderShortBadge(currentProvider)}
+                      </span>
+                      <span className="sidechat-model-picker-sep" aria-hidden="true">·</span>
+                    </>
+                  )}
                   <span className="sidechat-model-picker-label">
-                    {currentModel || "默认模型"}
+                    {currentModelLabel}
                   </span>
-                  <ChevronDown size={11} style={{ flexShrink: 0, opacity: 0.7 }} />
+                  <ChevronDown size={11.5} style={{ flexShrink: 0, opacity: 0.72 }} />
                 </button>
               </Popover.Trigger>
               <Popover.Portal>
                 <Popover.Content
                   data-testid="sidechat-model-popover"
-                  className="sidechat-popover"
+                  className="sidechat-popover sidechat-model-popover"
                   align="start"
                   side="top"
-                  sideOffset={6}
+                  sideOffset={8}
+                  collisionPadding={12}
+                  onOpenAutoFocus={(e) => e.preventDefault()}
                 >
-                  <div
-                    style={{
-                      padding: "4px 6px 6px",
-                      fontSize: 11,
-                      fontWeight: 600,
-                      color: "var(--text-muted)",
-                      borderBottom: "1px solid var(--border-hairline)",
-                    }}
-                  >
-                    独立选择旁聊模型（不影响主会话）
+                  {/* Zone 1: Pinned Header */}
+                  <div className="sidechat-model-popover-header">
+                    <div className="sidechat-model-popover-title">
+                      独立选择旁聊模型（不影响主会话）
+                    </div>
+                    {availableProviders.length > 1 && (
+                      <div
+                        className="sidechat-provider-tab-bar"
+                        data-testid="sidechat-provider-tabs"
+                        role="tablist"
+                        aria-label="旁聊 Provider"
+                      >
+                        {availableProviders.map((prov) => {
+                          const isTabActive =
+                            normSidechatProv(prov.id) ===
+                            normSidechatProv(activeSidechatTabProviderId);
+                          const isCurrentProv =
+                            normSidechatProv(prov.id) === normSidechatProv(currentProvider);
+                          return (
+                            <button
+                              key={prov.id}
+                              type="button"
+                              role="tab"
+                              aria-selected={isTabActive}
+                              data-testid={`sidechat-provider-tab-${prov.id}`}
+                              data-active={isTabActive ? "true" : "false"}
+                              className="sidechat-provider-tab-pill"
+                              onClick={() => setSidechatProviderTab(prov.id)}
+                            >
+                              {isCurrentProv && (
+                                <span className="sidechat-provider-tab-dot" aria-hidden="true" />
+                              )}
+                              <span>{formatProviderShortBadge(prov.id)}</span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
                   </div>
 
-                  {/* Effort selector */}
-                  <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: 4, padding: "4px 4px 6px" }}>
-                    <span style={{ fontSize: 11, color: "var(--text-muted)", marginRight: 4 }}>强度:</span>
-                    {sidechatEffortChoices.map((eff) => (
-                      <button
-                        key={eff.id}
-                        type="button"
-                        data-testid={`sidechat-effort-${eff.id}`}
-                        className="ui-btn ui-btn-xs"
-                        style={{
-                          padding: "1px 7px",
-                          fontSize: 10.5,
-                          background: currentEffort === eff.id ? "var(--accent-soft)" : undefined,
-                          color: currentEffort === eff.id ? "var(--accent-primary)" : undefined,
-                          borderColor: currentEffort === eff.id ? "var(--accent-primary)" : undefined,
-                        }}
-                        onClick={() =>
-                          void handleSwitchSidechatModel(currentProvider, currentModel, eff.id)
-                        }
-                      >
-                        {eff.label}
-                      </button>
+                  {/* Zone 2: Dedicated Scrollable Model List */}
+                  <div
+                    className="sidechat-model-popover-list"
+                    data-testid="sidechat-model-list"
+                    role="listbox"
+                    aria-label="旁聊可用模型"
+                  >
+                    {(activeSidechatProviderEntry ? [activeSidechatProviderEntry] : availableProviders).map((prov) => (
+                      <div key={prov.id} className="sidechat-model-group">
+                        {availableProviders.length <= 1 && (
+                          <div className="sidechat-model-group-label">{prov.label}</div>
+                        )}
+                        {prov.models.map((m) => {
+                          const isPicked =
+                            normSidechatProv(currentProvider) === normSidechatProv(prov.id) &&
+                            currentModel === m.id;
+                          const ctxBadge = formatContextWindowBadge(m.contextWindowTokens);
+                          const showSubId = shouldShowModelIdSubtitle(m.id, m.label);
+                          const isCrossProv =
+                            normSidechatProv(prov.id) !== normSidechatProv(currentProvider);
+                          return (
+                            <button
+                              key={`${prov.id}:${m.id}`}
+                              type="button"
+                              role="option"
+                              aria-selected={isPicked}
+                              data-testid={`sidechat-model-option-${prov.id}:${m.id}`}
+                              data-model-id={m.id}
+                              data-selected={isPicked ? "true" : "false"}
+                              className="sidechat-model-option"
+                              onClick={() =>
+                                void handleSwitchSidechatModel(
+                                  prov.id,
+                                  m.id,
+                                  isCrossProv
+                                    ? sidechatPendingEffortByProvider[prov.id]
+                                    : currentEffort,
+                                  m.supportedEfforts !== undefined
+                                    ? m.supportedEfforts
+                                    : prov.availableEfforts,
+                                )
+                              }
+                            >
+                              <span className="sidechat-model-option-main">
+                                <span className="sidechat-model-option-label">{m.label}</span>
+                                {showSubId && (
+                                  <span className="sidechat-model-option-id mono">{m.id}</span>
+                                )}
+                              </span>
+                              <span className="sidechat-model-option-meta">
+                                {ctxBadge && (
+                                  <span className="sidechat-model-ctx-badge">{ctxBadge}</span>
+                                )}
+                                {isPicked && (
+                                  <Check
+                                    size={12.5}
+                                    color="var(--accent-primary)"
+                                    style={{ flexShrink: 0 }}
+                                  />
+                                )}
+                              </span>
+                            </button>
+                          );
+                        })}
+                      </div>
                     ))}
                   </div>
 
-                  {availableProviders.map((prov) => (
-                    <div key={prov.id} style={{ display: "flex", flexDirection: "column", gap: 2 }}>
-                      <div
-                        style={{
-                          padding: "4px 6px 2px",
-                          fontSize: 10.5,
-                          fontWeight: 600,
-                          color: "var(--text-muted)",
-                        }}
-                      >
-                        {prov.label}
-                      </div>
-                      {prov.models.map((m) => {
-                        const isPicked = currentProvider === prov.id && currentModel === m.id;
-                        return (
-                          <button
-                            key={`${prov.id}:${m.id}`}
-                            type="button"
-                            data-testid={`sidechat-model-option-${prov.id}:${m.id}`}
-                            data-model-id={m.id}
-                            className="sidechat-history-item"
-                            style={{
-                              border: "none",
-                              background: isPicked ? "var(--accent-soft)" : "transparent",
-                              color: isPicked ? "var(--accent-primary)" : "var(--text-primary)",
-                              fontSize: 11.5,
-                              fontWeight: isPicked ? 600 : 500,
-                              textAlign: "left",
-                              width: "100%",
-                            }}
-                            onClick={() =>
-                              void handleSwitchSidechatModel(prov.id, m.id, currentEffort)
-                            }
-                          >
-                            <span>{m.label}</span>
-                            <span className="mono" style={{ fontSize: 10, color: "var(--text-muted)" }}>
-                              {m.id}
-                            </span>
-                          </button>
-                        );
-                      })}
+                  {/* Zone 3: Pinned Bottom Footer (Dynamic Non-Wrapping Effort Segmented Bar) */}
+                  <div className="sidechat-model-popover-footer">
+                    <div className="sidechat-effort-head">
+                      <span>推理强度 (Effort)</span>
+                      {isSidechatCrossProviderTab && activeSidechatEffortState.supportsEffort && (
+                        <span className="sidechat-effort-target-tag">
+                          {formatProviderShortBadge(activeSidechatTabProviderId)} · 选模型后生效
+                        </span>
+                      )}
                     </div>
-                  ))}
+                    {activeSidechatEffortState.supportsEffort && sidechatEffortChoices.length > 0 ? (
+                      <div
+                        className="sidechat-effort-bar"
+                        data-testid="sidechat-effort-bar"
+                        role="radiogroup"
+                        aria-label="旁聊推理强度"
+                      >
+                        {sidechatEffortChoices.map((eff) => {
+                          const isEffActive = sidechatActiveEffortValue === eff.id;
+                          return (
+                            <button
+                              key={eff.id}
+                              type="button"
+                              role="radio"
+                              aria-checked={isEffActive}
+                              data-testid={`sidechat-effort-${eff.id}`}
+                              data-active={isEffActive ? "true" : "false"}
+                              className="sidechat-effort-btn"
+                              onClick={() => {
+                                if (isSidechatCrossProviderTab) {
+                                  setSidechatPendingEffortByProvider((prev) => ({
+                                    ...prev,
+                                    [activeSidechatTabProviderId]: eff.id,
+                                  }));
+                                } else {
+                                  void handleSwitchSidechatModel(
+                                    currentProvider,
+                                    currentModel,
+                                    eff.id,
+                                  );
+                                }
+                              }}
+                            >
+                              {eff.label}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    ) : (
+                      <div
+                        className="sidechat-effort-unsupported"
+                        data-testid="sidechat-effort-unsupported"
+                      >
+                        {activeSidechatEffortState.unsupportedReason === "model"
+                          ? "当前模型不支持调节推理深度"
+                          : "该 CLI 暂不支持调节推理深度"}
+                      </div>
+                    )}
+                  </div>
                 </Popover.Content>
               </Popover.Portal>
             </Popover.Root>

@@ -977,6 +977,7 @@ export class HubServer {
       resolveTurnArtifacts: (a, b, o) => rawTurnLifecycle.resolveTurnArtifacts(a, b, o),
       cleanupDeletedSessionMemory: (sid, opts) => rawTurnLifecycle.cleanupDeletedSessionMemory(sid, opts),
       buildProviderModelCatalog: () => rawTurnLifecycle.buildProviderModelCatalog(),
+      clampEffortForModel: (p) => rawTurnLifecycle.clampEffortForModel(p),
     };
     services.failover = new HubFailoverService(this.ctx);
     services.delegation = new DelegationService(this.ctx);

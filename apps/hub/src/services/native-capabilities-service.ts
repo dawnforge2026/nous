@@ -11,6 +11,38 @@ function providerCacheKey(nodeId: string, provider: string): string {
   return `${nodeId.trim()}\0${provider.trim()}`;
 }
 
+function mergeCapabilityModels(
+  baseModels: ProviderNativeCapabilitiesSnapshot["availableModels"],
+  incomingModels: ProviderNativeCapabilitiesSnapshot["availableModels"],
+): ProviderNativeCapabilitiesSnapshot["availableModels"] {
+  if (!incomingModels || incomingModels.length === 0) return baseModels;
+  if (!baseModels || baseModels.length === 0) return incomingModels;
+  const baseById = new Map(baseModels.map((m) => [m.id, m]));
+  return incomingModels.map((m) => {
+    const prev = baseById.get(m.id);
+    if (!prev) return m;
+    return {
+      ...prev,
+      ...m,
+      ...(m.contextWindowTokens !== undefined
+        ? { contextWindowTokens: m.contextWindowTokens }
+        : prev.contextWindowTokens !== undefined
+          ? { contextWindowTokens: prev.contextWindowTokens }
+          : {}),
+      ...(m.supportedEfforts !== undefined
+        ? { supportedEfforts: m.supportedEfforts }
+        : prev.supportedEfforts !== undefined
+          ? { supportedEfforts: prev.supportedEfforts }
+          : {}),
+      ...(m.supportsEffort !== undefined
+        ? { supportsEffort: m.supportsEffort }
+        : prev.supportsEffort !== undefined
+          ? { supportsEffort: prev.supportsEffort }
+          : {}),
+    };
+  });
+}
+
 function mergeSnapshots(
   base: ProviderNativeCapabilitiesSnapshot | undefined,
   incoming: Partial<ProviderNativeCapabilitiesSnapshot> & {
@@ -33,14 +65,19 @@ function mergeSnapshots(
     (incoming.extraConfigOptions.length > 0 || !base?.extraConfigOptions.length)
       ? incoming.extraConfigOptions
       : (base?.extraConfigOptions ?? []);
-  const availableModels =
-    incoming.availableModels !== undefined && incoming.availableModels.length > 0
-      ? incoming.availableModels
-      : base?.availableModels;
+  const availableModels = mergeCapabilityModels(base?.availableModels, incoming.availableModels);
+  const supportsEffort =
+    incoming.supportsEffort !== undefined
+      ? incoming.supportsEffort
+      : incoming.availableEfforts !== undefined && incoming.availableEfforts.length > 0
+        ? true
+        : base?.supportsEffort;
   const availableEfforts =
-    incoming.availableEfforts !== undefined && incoming.availableEfforts.length > 0
-      ? incoming.availableEfforts
-      : base?.availableEfforts;
+    supportsEffort === false
+      ? undefined
+      : incoming.availableEfforts !== undefined && incoming.availableEfforts.length > 0
+        ? incoming.availableEfforts
+        : base?.availableEfforts;
   const currentModeId =
     incoming.currentModeId !== undefined ? incoming.currentModeId : (base?.currentModeId ?? null);
   const supportsCompact =
@@ -64,6 +101,7 @@ function mergeSnapshots(
     extraConfigOptions,
     ...(availableModels && availableModels.length > 0 ? { availableModels } : {}),
     ...(availableEfforts && availableEfforts.length > 0 ? { availableEfforts } : {}),
+    ...(supportsEffort !== undefined ? { supportsEffort } : {}),
     supportsCompact,
     ...(goalState !== undefined ? { goalState } : {}),
     updatedAt: incoming.updatedAt,
@@ -162,6 +200,7 @@ export class HubNativeCapabilitiesService {
           : {}),
         ...(evt.availableModels !== undefined ? { availableModels: evt.availableModels } : {}),
         ...(evt.availableEfforts !== undefined ? { availableEfforts: evt.availableEfforts } : {}),
+        ...(evt.supportsEffort !== undefined ? { supportsEffort: evt.supportsEffort } : {}),
         ...(evt.supportsCompact !== undefined ? { supportsCompact: evt.supportsCompact } : {}),
         ...(evt.goalState !== undefined ? { goalState: evt.goalState } : {}),
         updatedAt: evt.updatedAt,

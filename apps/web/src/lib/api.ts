@@ -758,6 +758,8 @@ export interface ProviderModelEntry {
   id: string;
   label: string;
   contextWindowTokens?: number;
+  supportedEfforts?: string[];
+  supportsEffort?: boolean;
 }
 
 export interface ProviderCatalogEntry {
@@ -766,6 +768,8 @@ export interface ProviderCatalogEntry {
   defaultModel: string;
   models: ProviderModelEntry[];
   availableOnNodes: string[];
+  availableEfforts?: string[];
+  supportsEffort?: boolean;
 }
 
 export interface LatestUpdateFeedResponse {
@@ -6835,6 +6839,8 @@ export interface ProviderCapabilityModelOption {
   label: string;
   description?: string | null;
   contextWindowTokens?: number;
+  supportedEfforts?: string[];
+  supportsEffort?: boolean;
 }
 
 export interface ProviderNativeCapabilitiesSnapshot {
@@ -6846,6 +6852,7 @@ export interface ProviderNativeCapabilitiesSnapshot {
   extraConfigOptions: ProviderExtraConfigOption[];
   availableModels?: ProviderCapabilityModelOption[];
   availableEfforts?: string[];
+  supportsEffort?: boolean;
   supportsCompact: boolean;
   goalState?: SessionNativeGoalState | null;
   updatedAt: number;

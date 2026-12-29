@@ -1,6 +1,7 @@
 import { execFile } from "node:child_process";
 import { accessSync, constants, existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { createRequire } from "node:module";
+import { homedir } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
@@ -12,7 +13,7 @@ import type {
   NodeCliVersionsReport,
   Platform,
 } from "@nous/protocol";
-import { readInstalledNpmPackageVersion } from "./doctor.js";
+import { ensureManagedNpmToolsManifest, readInstalledNpmPackageVersion } from "./doctor.js";
 import {
   currentArch,
   currentPlatform,
@@ -328,12 +329,115 @@ function resolveNpmCandidateDirs(binaryPath?: string | null, realPath?: string |
   return dirs;
 }
 
+function normalizePathForPrefixCompare(p: string): string {
+  const slashes = p.trim().replace(/\\/g, "/");
+  if (/^[a-zA-Z]:\/$/.test(slashes) || slashes === "/") return slashes;
+  return slashes.replace(/\/+$/, "");
+}
+
+function isWindowsStylePath(p: string): boolean {
+  return /^[a-zA-Z]:[\\/]/.test(p) || p.includes("\\");
+}
+
+function extractNodeModulesPrefix(rawPath: string): string | null {
+  const norm = normalizePathForPrefixCompare(rawPath);
+  const lower = norm.toLowerCase();
+  const marker = "/node_modules/";
+  const idx = lower.indexOf(marker);
+  if (idx <= 0) return null;
+  const rawPrefix = rawPath.trim().slice(0, idx);
+  return rawPrefix.replace(/[\\/]+$/, "") || null;
+}
+
+function isGlobalNpmPrefix(prefixNorm: string): boolean {
+  const lower = prefixNorm.toLowerCase();
+  if (lower === "/lib" || lower.endsWith("/lib")) return true;
+  if (lower.endsWith("/appdata/roaming/npm")) return true;
+  if (
+    lower.endsWith("/program files/nodejs") ||
+    lower.endsWith("/program files (x86)/nodejs")
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Detects whether a probed npm-installed CLI or ACP adapter resides inside a managed local
+ * npm prefix (e.g. `~/.nous/tools` or caller-provided `npmToolsDir`) rather than a global
+ * npm directory (`.../lib/node_modules`, `AppData\Roaming\npm\node_modules`).
+ *
+ * Returns the exact `<prefixDir>` for `npm install --prefix <prefixDir> --save`, or `null`
+ * when the package should be updated globally (`npm install -g`).
+ */
+export function detectManagedNpmPrefix(input: {
+  binaryPath?: string | null;
+  realPath?: string | null;
+  npmToolsDir?: string | null;
+  homeDir?: string;
+}): string | null {
+  const candidates = [input.realPath, input.binaryPath].filter(
+    (p): p is string => typeof p === "string" && p.trim().length > 0,
+  );
+  if (candidates.length === 0) return null;
+
+  const explicitToolsDir = input.npmToolsDir?.trim()
+    ? input.npmToolsDir.trim().replace(/[\\/]+$/, "")
+    : null;
+  const explicitToolsNorm = explicitToolsDir
+    ? normalizePathForPrefixCompare(explicitToolsDir)
+    : null;
+
+  const defaultToolsDir = join(input.homeDir ?? homedir(), ".nous", "tools");
+  const defaultToolsNorm = normalizePathForPrefixCompare(defaultToolsDir);
+
+  for (const candidate of candidates) {
+    const candNorm = normalizePathForPrefixCompare(candidate);
+    const candLower = candNorm.toLowerCase();
+
+    if (explicitToolsDir && explicitToolsNorm) {
+      const caseInsensitive =
+        isWindowsStylePath(candidate) || isWindowsStylePath(explicitToolsDir);
+      const matchCand = caseInsensitive ? candLower : candNorm;
+      const matchDir = caseInsensitive ? explicitToolsNorm.toLowerCase() : explicitToolsNorm;
+      if (
+        matchCand === matchDir ||
+        matchCand.startsWith(`${matchDir}/node_modules/`) ||
+        matchCand === `${matchDir}/node_modules`
+      ) {
+        return explicitToolsDir;
+      }
+    }
+
+    const prefix = extractNodeModulesPrefix(candidate);
+    if (!prefix) continue;
+    const prefixNorm = normalizePathForPrefixCompare(prefix);
+    if (isGlobalNpmPrefix(prefixNorm)) continue;
+
+    const prefixLower = prefixNorm.toLowerCase();
+    const caseInsensitive = isWindowsStylePath(candidate) || process.platform === "win32";
+    const matchesDefault = caseInsensitive
+      ? prefixLower === defaultToolsNorm.toLowerCase()
+      : prefixNorm === defaultToolsNorm;
+    const matchesNousToolsPattern =
+      prefixLower.endsWith("/.nous/tools") ||
+      /\/\.nous-profiles\/[^/]+\/tools$/.test(prefixLower);
+
+    if (matchesDefault || matchesNousToolsPattern) {
+      return prefix;
+    }
+  }
+
+  return null;
+}
+
 export interface BuildCliUpdatePlanInput {
   cliId: string;
   installSource: CliInstallSource;
   installedVersion: string | null;
   binaryPath?: string | null;
   realPath?: string | null;
+  npmToolsDir?: string | null;
   writable?: boolean;
   caskName?: string;
   npmPackage?: string;
@@ -413,7 +517,19 @@ export function buildCliUpdatePlan(input: BuildCliUpdatePlanInput): CliUpdatePla
   const buildNpmPlan = (): CliUpdatePlan | null => {
     const safePkg = ALLOWED_NPM_PACKAGES[cliId];
     if (!safePkg) return null;
-    const command = `npm install -g ${safePkg}@latest`;
+    const managedPrefix = detectManagedNpmPrefix({
+      binaryPath,
+      realPath,
+      npmToolsDir: input.npmToolsDir,
+    });
+    const displayPrefix = managedPrefix
+      ? /\s/.test(managedPrefix)
+        ? `"${managedPrefix}"`
+        : managedPrefix
+      : null;
+    const command = managedPrefix
+      ? `npm install --prefix ${displayPrefix} --save ${safePkg}@latest`
+      : `npm install -g ${safePkg}@latest`;
     if (!writable) {
       return { runnable: false, command, execArgs: [], note: nonWritableNote };
     }
@@ -428,7 +544,9 @@ export function buildCliUpdatePlan(input: BuildCliUpdatePlanInput): CliUpdatePla
       };
     }
     let execCommand = npmPath;
-    let execArgs = ["install", "-g", `${safePkg}@latest`];
+    let execArgs = managedPrefix
+      ? ["install", "--prefix", managedPrefix, "--save", `${safePkg}@latest`]
+      : ["install", "-g", `${safePkg}@latest`];
     if (platform === "win32" && /\.(cmd|bat)$/i.test(npmPath) && existsFn(npmPath)) {
       try {
         const unwrapped = unwrapWindowsCommandShim(npmPath, {
@@ -920,7 +1038,11 @@ export async function probeLocalCliVersions(
   const arch = opts.arch ?? currentArch();
   const libc = opts.libc ?? (platform === "linux" ? detectLinuxLibc() : undefined);
   const cache = opts.cache ?? defaultProbeCache;
-  const searchDirs = resolveBundledToolBinDirs({ extraDirs: opts.extraBinDirs });
+  const effectiveExtraDirs = [
+    ...(opts.npmToolsDir ? [join(resolve(opts.npmToolsDir), "node_modules", ".bin")] : []),
+    ...(opts.extraBinDirs ?? []),
+  ];
+  const searchDirs = resolveBundledToolBinDirs({ extraDirs: effectiveExtraDirs });
   const lookup = opts.lookupExecutable ?? findExecutableOnPath;
   const resolveReal =
     opts.resolveRealPath ??
@@ -1036,6 +1158,7 @@ export async function probeLocalCliVersions(
         installedVersion,
         binaryPath,
         realPath: effectiveRealPath,
+        npmToolsDir: opts.npmToolsDir,
         writable,
         caskName: detected.caskName,
         npmPackage: detected.npmPackage,
@@ -1123,6 +1246,7 @@ export async function probeLocalCliVersions(
           installedVersion: pkg.version,
           binaryPath: pkg.path,
           realPath: pkg.path,
+          npmToolsDir: opts.npmToolsDir,
           writable,
           npmPackage: spec.pkgName,
           platform,
@@ -1239,6 +1363,7 @@ export async function probeLocalCliVersions(
             installedVersion,
             binaryPath: standalonePiBin,
             realPath: piRealPath,
+            npmToolsDir: opts.npmToolsDir,
             writable: piWritable,
             npmPackage: piDetected.npmPackage,
             platform,
@@ -1334,6 +1459,17 @@ export async function runLocalCliUpdate(
       error: `Install directory for "${cliId}" is not writable by the current node user.`,
       updatedAt: nowFn(),
     };
+  }
+
+  const managedPrefix = entry.updatePlan.execArgs.includes("--prefix")
+    ? detectManagedNpmPrefix({
+        binaryPath: entry.binaryPath,
+        realPath: entry.realPath,
+        npmToolsDir: opts.npmToolsDir,
+      })
+    : null;
+  if (managedPrefix) {
+    ensureManagedNpmToolsManifest(managedPrefix);
   }
 
   const execDir = dirname(entry.updatePlan.execCommand);

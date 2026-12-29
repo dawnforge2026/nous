@@ -2,9 +2,11 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 import {
   fetchSessionNativeCapabilities,
+  hubFetch,
   setSessionNativeConfigOption,
   setSessionNativeMode,
   triggerSessionCompact,
+  type ProviderCatalogEntry,
   type ProviderExtraConfigOption,
   type ProviderMode,
   type ProviderModeSemantic,
@@ -48,8 +50,11 @@ export function dispatchCompactionUpdateEvent(detail: CompactionUpdateEventDetai
 export function formatProviderShortBadge(provider?: string | null): string {
   const norm = (provider ?? "").trim().toLowerCase();
   if (!norm) return "ACP";
-  if (norm.includes("antigravity") || norm === "agy" || norm.startsWith("agy-") || norm.includes("gemini")) {
+  if (norm.includes("antigravity") || norm === "agy" || norm.startsWith("agy-")) {
     return "AGY";
+  }
+  if (norm.includes("gemini")) {
+    return "Gemini";
   }
   if (norm === "pi" || norm === "pi-acp" || norm === "nous-pi-acp" || norm.startsWith("pi-")) {
     return "Pi";
@@ -118,6 +123,51 @@ export function mergeLiveNativeSnapshot(
     return { ...incoming, source: incomingSource };
   }
   const upgradingFromFallback = prev.source === "fallback" && incomingSource === "live";
+  const mergedSupportsEffort =
+    incoming.supportsEffort !== undefined
+      ? incoming.supportsEffort
+      : incoming.availableEfforts && incoming.availableEfforts.length > 0
+        ? true
+        : upgradingFromFallback
+          ? incoming.supportsEffort
+          : prev.supportsEffort;
+  const mergedAvailableEfforts =
+    mergedSupportsEffort === false
+      ? undefined
+      : incoming.availableEfforts && incoming.availableEfforts.length > 0
+        ? incoming.availableEfforts
+        : upgradingFromFallback
+          ? incoming.availableEfforts
+          : prev.availableEfforts;
+  const mergedAvailableModels = (() => {
+    const incomingModels = incoming.availableModels;
+    const prevModels = prev.availableModels;
+    if (!incomingModels || incomingModels.length === 0) {
+      return upgradingFromFallback ? incomingModels : prevModels;
+    }
+    if (!prevModels || prevModels.length === 0 || upgradingFromFallback) {
+      return incomingModels;
+    }
+    const prevById = new Map(prevModels.map((m) => [m.id, m]));
+    return incomingModels.map((m) => {
+      const old = prevById.get(m.id);
+      if (!old) return m;
+      return {
+        ...old,
+        ...m,
+        ...(m.supportedEfforts !== undefined
+          ? { supportedEfforts: m.supportedEfforts }
+          : old.supportedEfforts !== undefined
+            ? { supportedEfforts: old.supportedEfforts }
+            : {}),
+        ...(m.supportsEffort !== undefined
+          ? { supportsEffort: m.supportsEffort }
+          : old.supportsEffort !== undefined
+            ? { supportsEffort: old.supportsEffort }
+            : {}),
+      };
+    });
+  })();
   return {
     ...prev,
     ...incoming,
@@ -134,18 +184,9 @@ export function mergeLiveNativeSnapshot(
       upgradingFromFallback || incoming.extraConfigOptions.length > 0
         ? incoming.extraConfigOptions
         : prev.extraConfigOptions,
-    availableModels:
-      incoming.availableModels && incoming.availableModels.length > 0
-        ? incoming.availableModels
-        : upgradingFromFallback
-          ? incoming.availableModels
-          : prev.availableModels,
-    availableEfforts:
-      incoming.availableEfforts && incoming.availableEfforts.length > 0
-        ? incoming.availableEfforts
-        : upgradingFromFallback
-          ? incoming.availableEfforts
-          : prev.availableEfforts,
+    availableModels: mergedAvailableModels,
+    availableEfforts: mergedAvailableEfforts,
+    ...(mergedSupportsEffort !== undefined ? { supportsEffort: mergedSupportsEffort } : {}),
   };
 }
 
@@ -233,9 +274,39 @@ export function isActiveGoalState(goal?: SessionNativeGoalState | null): boolean
   );
 }
 
+export const CANONICAL_EFFORT_LEVELS = [
+  "off",
+  "minimal",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+] as const;
+const CANONICAL_EFFORT_SET: ReadonlySet<string> = new Set<string>(CANONICAL_EFFORT_LEVELS);
 export const STANDARD_EFFORT_LEVELS = ["low", "medium", "high", "xhigh"] as const;
-export const PI_EFFORT_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh"] as const;
+export const PI_EFFORT_LEVELS = ["off", "minimal", "low", "medium", "high"] as const;
 export const ALL_EFFORT_LEVELS = ["low", "medium", "high", "xhigh", "max"] as const;
+
+export function normalizeCanonicalEffort(raw?: string | null): string | null {
+  const lower = (raw ?? "").trim().toLowerCase();
+  if (!lower) return null;
+  if (lower === "none") return "off";
+  return CANONICAL_EFFORT_SET.has(lower) ? lower : null;
+}
+
+export function sanitizeAdvertisedEfforts(raw?: readonly string[] | null): string[] {
+  if (!Array.isArray(raw) || raw.length === 0) return [];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    const val = normalizeCanonicalEffort(String(item ?? ""));
+    if (!val || seen.has(val)) continue;
+    seen.add(val);
+    out.push(val);
+  }
+  return out;
+}
 
 export function resolveEffortChoices(
   provider?: string | null,
@@ -243,19 +314,12 @@ export function resolveEffortChoices(
   advertisedEfforts?: readonly string[] | null,
 ): readonly string[] {
   const norm = (provider ?? "").trim().toLowerCase();
-  const cur = (currentEffort ?? "").trim().toLowerCase();
+  const cur = normalizeCanonicalEffort(currentEffort);
 
   if (Array.isArray(advertisedEfforts) && advertisedEfforts.length > 0) {
-    const out: string[] = [];
-    const seen = new Set<string>();
-    for (const item of advertisedEfforts) {
-      const val = String(item ?? "").trim().toLowerCase();
-      if (!val || seen.has(val)) continue;
-      seen.add(val);
-      out.push(val);
-    }
+    const out = sanitizeAdvertisedEfforts(advertisedEfforts);
     if (out.length > 0) {
-      if (cur && !seen.has(cur)) {
+      if (cur && !out.includes(cur)) {
         out.push(cur);
       }
       return out;
@@ -273,17 +337,188 @@ export function resolveEffortChoices(
   return base;
 }
 
+export interface ResolvedModelEffortState {
+  choices: readonly string[];
+  supportsEffort: boolean;
+  unsupportedReason?: "model" | "provider";
+}
+
 /**
- * Reconciles an existing effort value against a target provider's allowed effort choices
- * when switching providers (e.g. clamping `"max"` -> `"xhigh"`, or `"off"`/`"minimal"` -> `"low"`).
+ * Resolves the real reasoning/effort state for a `(provider, model)` pair using strict priority:
+ * 1. Target model's discovered `supportedEfforts` / `supportsEffort`
+ * 2. Live session `nativeCapabilities.availableEfforts` / `supportsEffort` (when on active session)
+ * 3. Provider catalog's live `availableEfforts` / `supportsEffort`
+ * 4. Honest static fallback (only when `supportsEffort !== false` and no live data exists yet)
+ */
+export function resolveModelEffortState(params: {
+  provider?: string | null;
+  currentEffort?: string | null;
+  modelSupportedEfforts?: readonly string[] | null;
+  modelSupportsEffort?: boolean;
+  sessionAvailableEfforts?: readonly string[] | null;
+  sessionSupportsEffort?: boolean;
+  providerAvailableEfforts?: readonly string[] | null;
+  providerSupportsEffort?: boolean;
+  includeCurrentEffort?: boolean;
+}): ResolvedModelEffortState {
+  const cur = params.includeCurrentEffort ? normalizeCanonicalEffort(params.currentEffort) : null;
+  const appendCur = (list: string[]): string[] => {
+    if (cur && !list.includes(cur)) return [...list, cur];
+    return list;
+  };
+
+  // 1. Model-level explicit unsupported or empty supportedEfforts
+  if (
+    params.modelSupportsEffort === false ||
+    (Array.isArray(params.modelSupportedEfforts) && params.modelSupportedEfforts.length === 0)
+  ) {
+    return { choices: [], supportsEffort: false, unsupportedReason: "model" };
+  }
+  const modelEfforts = sanitizeAdvertisedEfforts(params.modelSupportedEfforts);
+  if (modelEfforts.length > 0) {
+    // Real live per-model efforts are authoritative — NEVER resurrect an unsupported currentEffort
+    return { choices: modelEfforts, supportsEffort: true };
+  }
+
+  // 2. Active session-level live capabilities
+  if (params.sessionSupportsEffort === false) {
+    return { choices: [], supportsEffort: false, unsupportedReason: "provider" };
+  }
+  const sessionEfforts = sanitizeAdvertisedEfforts(params.sessionAvailableEfforts);
+  if (sessionEfforts.length > 0) {
+    // Real live session efforts are authoritative — NEVER resurrect an unsupported currentEffort
+    return { choices: sessionEfforts, supportsEffort: true };
+  }
+
+  // 3. Provider-catalog live capabilities
+  if (params.providerSupportsEffort === false) {
+    return { choices: [], supportsEffort: false, unsupportedReason: "provider" };
+  }
+  const providerEfforts = sanitizeAdvertisedEfforts(params.providerAvailableEfforts);
+  if (providerEfforts.length > 0) {
+    // Real live provider catalog efforts are authoritative — NEVER resurrect an unsupported currentEffort
+    return { choices: providerEfforts, supportsEffort: true };
+  }
+
+  // 4. Honest static fallback (only when no live capability says unsupported)
+  return {
+    choices: resolveEffortChoices(params.provider, cur),
+    supportsEffort: true,
+  };
+}
+
+export interface UseProviderModelCatalogOptions {
+  /** When false, pauses background fetches until active becomes true (default: true). */
+  active?: boolean;
+  /** WebSocket reconnect counter; increments trigger a fresh catalog fetch post-restart. */
+  reconnectTick?: number;
+  /** Debounce window (ms) for coalescing bursts of `SESSION_NATIVE_META_EVENT` notifications (default: 180ms). */
+  nativeMetaDebounceMs?: number;
+}
+
+/**
+ * Live-refreshed `/api/v1/providers/models` catalog hook shared by Main Composer and SideChat.
+ * Automatically refreshes on mount/hub switch, WS `reconnectTick`, debounced `SESSION_NATIVE_META_EVENT`,
+ * and imperative `refreshProviderCatalog()` (e.g. when the model picker popover opens), while cancelling
+ * superseded/unmounted fetches cleanly via `AbortController`.
+ */
+export function useProviderModelCatalog(
+  hubUrl: string,
+  opts: UseProviderModelCatalogOptions = {},
+): {
+  providerCatalog: ProviderCatalogEntry[];
+  refreshProviderCatalog: () => void;
+} {
+  const { active = true, reconnectTick = 0, nativeMetaDebounceMs = 180 } = opts;
+  const [providerCatalog, setProviderCatalog] = useState<ProviderCatalogEntry[]>([]);
+  const abortCtrlRef = useRef<AbortController | null>(null);
+  const debounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const hubUrlRef = useRef(hubUrl);
+  hubUrlRef.current = hubUrl;
+
+  const refreshProviderCatalog = useCallback(() => {
+    const url = hubUrlRef.current;
+    if (!url) return;
+    if (abortCtrlRef.current) {
+      abortCtrlRef.current.abort();
+    }
+    const ctrl = new AbortController();
+    abortCtrlRef.current = ctrl;
+    void hubFetch<{ providers?: ProviderCatalogEntry[] }>(url, "/api/v1/providers/models", {
+      signal: ctrl.signal,
+    })
+      .then((res) => {
+        if (ctrl.signal.aborted) return;
+        if (Array.isArray(res.providers)) {
+          setProviderCatalog(res.providers);
+        }
+      })
+      .catch(() => {
+        // Ignore aborted or transient offline errors; next trigger retries cleanly
+      });
+  }, []);
+
+  // Fetch on initial mount, hubUrl change, becoming active, or WS reconnectTick
+  useEffect(() => {
+    if (!active || !hubUrl) return;
+    refreshProviderCatalog();
+  }, [active, hubUrl, reconnectTick, refreshProviderCatalog]);
+
+  // Coalesce bursts of `SESSION_NATIVE_META_EVENT` into a single catalog refresh
+  useEffect(() => {
+    if (typeof window === "undefined" || !active || !hubUrl) return;
+    const onNativeMeta = () => {
+      if (debounceTimerRef.current !== null) {
+        clearTimeout(debounceTimerRef.current);
+      }
+      debounceTimerRef.current = setTimeout(() => {
+        debounceTimerRef.current = null;
+        refreshProviderCatalog();
+      }, Math.max(0, nativeMetaDebounceMs));
+    };
+    window.addEventListener(SESSION_NATIVE_META_EVENT, onNativeMeta);
+    return () => {
+      window.removeEventListener(SESSION_NATIVE_META_EVENT, onNativeMeta);
+      if (debounceTimerRef.current !== null) {
+        clearTimeout(debounceTimerRef.current);
+        debounceTimerRef.current = null;
+      }
+    };
+  }, [active, hubUrl, nativeMetaDebounceMs, refreshProviderCatalog]);
+
+  // Cancel any in-flight request on unmount
+  useEffect(() => {
+    return () => {
+      if (abortCtrlRef.current) {
+        abortCtrlRef.current.abort();
+        abortCtrlRef.current = null;
+      }
+      if (debounceTimerRef.current !== null) {
+        clearTimeout(debounceTimerRef.current);
+        debounceTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  return { providerCatalog, refreshProviderCatalog };
+}
+
+/**
+ * Reconciles an existing effort value against a target model/provider's allowed effort choices
+ * when switching models or providers (e.g. clamping `"max"` -> `"xhigh"`/`"high"`, `"xhigh"` -> `"high"`,
+ * or `"off"`/`"minimal"` -> `"low"`).
  */
 export function reconcileEffortForProvider(
   currentEffort: string | null | undefined,
   targetProvider: string,
   targetAdvertisedEfforts?: readonly string[] | null,
 ): string {
+  const cur = normalizeCanonicalEffort(currentEffort);
+  // Explicit empty list means target model does not use effort; keep a valid schema effort value
+  if (Array.isArray(targetAdvertisedEfforts) && targetAdvertisedEfforts.length === 0) {
+    return cur ?? "medium";
+  }
   const choices = resolveEffortChoices(targetProvider, null, targetAdvertisedEfforts);
-  const cur = (currentEffort ?? "").trim().toLowerCase();
   if (cur && choices.includes(cur)) {
     return cur;
   }
@@ -291,11 +526,12 @@ export function reconcileEffortForProvider(
     if (choices.includes("xhigh")) return "xhigh";
     if (choices.includes("high")) return "high";
   }
+  if (cur === "xhigh") {
+    if (choices.includes("high")) return "high";
+    if (choices.includes("max")) return "max";
+  }
   if (cur === "off" || cur === "minimal") {
     if (choices.includes("low")) return "low";
-  }
-  if (cur === "xhigh" && !choices.includes("xhigh")) {
-    if (choices.includes("high")) return "high";
   }
   return choices.includes("medium") ? "medium" : (choices[0] ?? "medium");
 }

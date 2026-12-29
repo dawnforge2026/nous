@@ -406,6 +406,12 @@ export interface TurnLifecycleServiceFacade {
     opts?: { preserveLaneGrants?: boolean },
   ): void;
   buildProviderModelCatalog(): ProviderCatalogEntry[];
+  clampEffortForModel(params: {
+    nodeId?: string | null;
+    provider: string;
+    model: string;
+    effort: EffortLevel;
+  }): EffortLevel;
 }
 
 export interface DelegationServiceFacade {
