@@ -107,6 +107,11 @@ public final class MultiHubStore: SyncEngineDelegate {
     public private(set) var cronJobs: [CronJobRecord] = []
     public private(set) var providerCatalog: [ProviderCatalogEntry] = []
     public private(set) var pairedDevices: [ClientDeviceRecord] = []
+    public internal(set) var races: [SessionRaceRecord] = []
+    public internal(set) var activeApprovalGrants: [ApprovalGrantRecord] = []
+    public internal(set) var hubDrainStatus: HubDrainStatus? = nil
+    public internal(set) var hubLifecycleStatus: HubLifecycleStatusResponse? = nil
+    public internal(set) var isLifecycleUnsupported: Bool = false
     public private(set) var nativeCapabilitiesBySessionId: [String: ProviderNativeCapabilitiesSnapshot] = [:]
     public private(set) var nativeCapabilitiesByProviderKey: [String: ProviderNativeCapabilitiesSnapshot] = [:]
     public private(set) var compactingSessionIds: Set<String> = []
@@ -203,6 +208,8 @@ public final class MultiHubStore: SyncEngineDelegate {
         return hubs.first(where: { $0.id == id }) ?? hubs.first
     }
 
+    internal var currentActiveEngine: SyncEngine? { activeEngine }
+
     internal var sharedEngine: SyncEngine? {
         activeEngine
     }
@@ -218,7 +225,6 @@ public final class MultiHubStore: SyncEngineDelegate {
     public func showError(_ message: String) {
         lastErrorMessage = message
     }
-
     public func clearError() {
         lastErrorMessage = nil
     }
@@ -534,6 +540,11 @@ public final class MultiHubStore: SyncEngineDelegate {
         streamingThinking = ""
         activeTurnStartedAtMs = nil
         pendingOfflineMutations = []
+        races = []
+        activeApprovalGrants = []
+        hubDrainStatus = nil
+        hubLifecycleStatus = nil
+        isLifecycleUnsupported = false
         nativeCapabilitiesBySessionId = [:]
         nativeCapabilitiesByProviderKey = [:]
         compactingSessionIds = []
@@ -734,6 +745,7 @@ public final class MultiHubStore: SyncEngineDelegate {
         if let devices = try? await engine.fetchDevices() {
             self.pairedDevices = devices
         }
+        await refreshArenaAndGovernanceAuxiliary()
     }
 
     public func removeHub(_ hubId: String) async {
@@ -3026,6 +3038,14 @@ public final class MultiHubStore: SyncEngineDelegate {
         Task { [weak self] in
             guard let self, let jobs = try? await engine.fetchCronJobs() else { return }
             self.cronJobs = jobs
+        }
+    }
+
+    public func syncEngineDidReceiveRaceUpdated() {
+        guard !isShowcaseMode else { return }
+        Task { [weak self] in
+            guard let self else { return }
+            _ = await self.fetchRaces()
         }
     }
 

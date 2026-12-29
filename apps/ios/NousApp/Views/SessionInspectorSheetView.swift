@@ -163,6 +163,7 @@ struct SessionInspectorSheetView: View {
                         }
                         provenanceSection(session: s)
                         quickActionsSection(session: s)
+                        ActiveApprovalGrantsSectionView(store: store, sessionId: s.id, botId: s.botId)
                     }
                     .listStyle(.insetGrouped)
                     .scrollContentBackground(.hidden)

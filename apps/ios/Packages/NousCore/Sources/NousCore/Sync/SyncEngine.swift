@@ -32,12 +32,14 @@ public protocol SyncEngineDelegate: AnyObject, Sendable {
     @MainActor func syncEngineDidReceiveHubMetadata(_ metadata: HubBootstrapMetadata)
     @MainActor func syncEngineDidReceiveCronUpdated()
     @MainActor func syncEngineDidReceiveNativeMeta(_ update: SessionNativeMetaUpdate)
+    @MainActor func syncEngineDidReceiveRaceUpdated()
 }
 
 public extension SyncEngineDelegate {
     @MainActor func syncEngineDidReceiveHubMetadata(_ metadata: HubBootstrapMetadata) {}
     @MainActor func syncEngineDidReceiveCronUpdated() {}
     @MainActor func syncEngineDidReceiveNativeMeta(_ update: SessionNativeMetaUpdate) {}
+    @MainActor func syncEngineDidReceiveRaceUpdated() {}
 }
 
 /// Coordinates 0ms encrypted cache hydration, monotonic `/api/v1/sync/delta` (with bounded pagination),
@@ -1885,6 +1887,11 @@ public actor SyncEngine {
                 if kind == "cron_updated" {
                     let del = delegate
                     await MainActor.run { del?.syncEngineDidReceiveCronUpdated() }
+                }
+
+                if kind == "race_updated" {
+                    let del = delegate
+                    await MainActor.run { del?.syncEngineDidReceiveRaceUpdated() }
                 }
 
                 if kind == "session_native_meta",

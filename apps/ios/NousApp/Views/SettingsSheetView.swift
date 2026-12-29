@@ -255,6 +255,9 @@ struct SettingsSheetView: View {
                 Section(L10n.t("Voice & Biometric Security", "语音与生物识别安全")) {
                     Toggle(L10n.t("Voice Release-to-Send (Skip Confirm Bar)", "语音松手直发（跳过确认条）"), isOn: $store.voiceReleaseToSend)
                     Toggle(L10n.t("Require Face ID for Hard L2 Approvals", "高危 L2 审批要求面容 ID 验证"), isOn: $store.requireFaceIdForHardL2)
+                    if store.activeHub != nil {
+                        SettingsApprovalGrantsLinkRow(store: store)
+                    }
                 }
 
                 // 6. Paired Devices on Active Hub
@@ -272,6 +275,11 @@ struct SettingsSheetView: View {
                                 .foregroundStyle(deviceActionIsError ? NousTheme.danger : NousTheme.ok)
                         }
                     }
+                }
+
+                // 6b. Hub Drain Mode & Face-ID-Gated Maintenance Controls
+                if store.activeHub != nil {
+                    HubMaintenanceSectionView(store: store)
                 }
 
                 // 7. Live Connection Diagnostics + Reconnect Now + Copy Diagnostics
