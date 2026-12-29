@@ -12,6 +12,8 @@ public struct MobileAlertItem: Sendable, Equatable, Identifiable {
     public let isUrgent: Bool
     public let deepLinkUrl: String
     public let timestampMs: Int64
+    public let entityId: String?
+    public let isHardL2: Bool
 
     public init(
         id: String = UUID().uuidString,
@@ -23,7 +25,9 @@ public struct MobileAlertItem: Sendable, Equatable, Identifiable {
         body: String,
         isUrgent: Bool,
         deepLinkUrl: String,
-        timestampMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)
+        timestampMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000),
+        entityId: String? = nil,
+        isHardL2: Bool = false
     ) {
         self.id = id
         self.dedupeKey = dedupeKey
@@ -35,6 +39,8 @@ public struct MobileAlertItem: Sendable, Equatable, Identifiable {
         self.isUrgent = isUrgent
         self.deepLinkUrl = deepLinkUrl
         self.timestampMs = timestampMs
+        self.entityId = entityId
+        self.isHardL2 = isHardL2
     }
 
     public var prefersNeedsYouTab: Bool {
@@ -136,7 +142,9 @@ public struct MobileAlertTracker: Sendable {
                 body: body,
                 isUrgent: true,
                 deepLinkUrl: MobileAlertItem.buildDeepLink(hubId: hubId, sessionId: appr.sessionId, kind: .approvalReq),
-                timestampMs: appr.createdAt
+                timestampMs: appr.createdAt,
+                entityId: appr.approvalId,
+                isHardL2: appr.isHardL2
             ))
         }
 
@@ -155,7 +163,9 @@ public struct MobileAlertTracker: Sendable {
                 body: body,
                 isUrgent: true,
                 deepLinkUrl: MobileAlertItem.buildDeepLink(hubId: hubId, sessionId: dec.sessionId, kind: .decisionRequested),
-                timestampMs: dec.createdAt
+                timestampMs: dec.createdAt,
+                entityId: dec.id,
+                isHardL2: false
             ))
         }
 
@@ -243,8 +253,9 @@ public struct MobileAlertTracker: Sendable {
             guard markSeen(key) else { return nil }
             let tool = event.payload["toolName"]?.stringValue ?? "Tool"
             let rawSummary = event.payload["summary"]?.stringValue ?? "Approval required for \(tool)"
-            let isHardL2 = (event.payload["riskTier"]?.stringValue == "hard_l2")
-                || (event.payload["denyAllowSession"]?.boolValue == true)
+            let riskTierRaw = event.payload["riskTier"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let isExplicitSoftL2 = riskTierRaw == "soft_l2" && event.payload["denyAllowSession"]?.boolValue != true
+            let isHardL2 = !isExplicitSoftL2
             return MobileAlertItem(
                 dedupeKey: key,
                 kind: .approvalReq,
@@ -254,7 +265,9 @@ public struct MobileAlertTracker: Sendable {
                 body: sanitizePreview(rawSummary),
                 isUrgent: true,
                 deepLinkUrl: MobileAlertItem.buildDeepLink(hubId: hubId, sessionId: event.sessionId, kind: .approvalReq),
-                timestampMs: event.createdAt
+                timestampMs: event.createdAt,
+                entityId: approvalId,
+                isHardL2: isHardL2
             )
 
         case "decision_requested":
@@ -272,7 +285,9 @@ public struct MobileAlertTracker: Sendable {
                 body: sanitizePreview(rawQuestion),
                 isUrgent: true,
                 deepLinkUrl: MobileAlertItem.buildDeepLink(hubId: hubId, sessionId: event.sessionId, kind: .decisionRequested),
-                timestampMs: event.createdAt
+                timestampMs: event.createdAt,
+                entityId: decisionId,
+                isHardL2: false
             )
 
         case "assistant_final":

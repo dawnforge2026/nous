@@ -53,6 +53,7 @@ public actor SyncEngine {
     public let hub: HubProfile
     private let router: SmartRouter
     private let cacheStore: EncryptedCacheStore
+    private let offlineOutbox: EncryptedOfflineOutbox?
     private let biometricGuard: BiometricGuard
     private let reconnectBackoffSeconds: [TimeInterval]
     private let deltaDebounceMs: UInt64
@@ -86,6 +87,7 @@ public actor SyncEngine {
         hub: HubProfile,
         router: SmartRouter,
         cacheStore: EncryptedCacheStore,
+        offlineOutbox: EncryptedOfflineOutbox? = nil,
         biometricGuard: BiometricGuard = BiometricGuard(),
         reconnectBackoffSeconds: [TimeInterval] = SyncEngine.defaultReconnectBackoffSeconds,
         deltaDebounceMs: UInt64 = 120,
@@ -95,6 +97,7 @@ public actor SyncEngine {
         self.hub = hub
         self.router = router
         self.cacheStore = cacheStore
+        self.offlineOutbox = offlineOutbox
         self.biometricGuard = biometricGuard
         self.reconnectBackoffSeconds = reconnectBackoffSeconds.isEmpty ? Self.defaultReconnectBackoffSeconds : reconnectBackoffSeconds
         self.deltaDebounceMs = deltaDebounceMs
@@ -468,18 +471,20 @@ public actor SyncEngine {
     public func submitTurn(
         sessionId: String,
         prompt: String,
-        artifacts: [ArtifactRef] = []
+        artifacts: [ArtifactRef] = [],
+        idempotencyKey: String? = nil
     ) async throws -> SubmitTurnResponse {
         struct Body: Encodable {
             let userPrompt: String
             let artifacts: [ArtifactRef]?
         }
-        let res = try await executeWithRevocationGuard { transport in
+        let stableKey = idempotencyKey ?? UUID().uuidString
+        let res = try await withTransportRetry { transport in
             try await transport.requestJSON(
                 method: "POST",
                 path: "/api/v1/sessions/\(urlEscape(sessionId))/turns",
                 body: Body(userPrompt: prompt, artifacts: artifacts.isEmpty ? nil : artifacts),
-                idempotencyKey: UUID().uuidString,
+                idempotencyKey: stableKey,
                 as: SubmitTurnResponse.self
             )
         }
@@ -509,19 +514,21 @@ public actor SyncEngine {
     public func steerSession(
         sessionId: String,
         text: String,
-        artifacts: [ArtifactRef] = []
+        artifacts: [ArtifactRef] = [],
+        idempotencyKey: String? = nil
     ) async throws {
         struct Body: Encodable {
             let text: String
             let artifacts: [ArtifactRef]?
         }
         struct OkRes: Decodable { let ok: Bool? }
+        let stableKey = idempotencyKey ?? UUID().uuidString
         _ = try await executeWithRevocationGuard { transport in
             try await transport.requestJSON(
                 method: "POST",
                 path: "/api/v1/sessions/\(urlEscape(sessionId))/steer",
                 body: Body(text: text, artifacts: artifacts.isEmpty ? nil : artifacts),
-                idempotencyKey: UUID().uuidString,
+                idempotencyKey: stableKey,
                 as: OkRes.self
             )
         }
@@ -616,7 +623,8 @@ public actor SyncEngine {
         approval: ApprovalRequest,
         decision: ApprovalDecision,
         reason: String? = nil,
-        requireBiometricsForHardL2: Bool = true
+        requireBiometricsForHardL2: Bool = true,
+        idempotencyKey: String? = nil
     ) async throws {
         var effectiveDecision = decision
         if approval.isHardL2 && (decision == .allowSession || decision == .allowTree) {
@@ -647,6 +655,7 @@ public actor SyncEngine {
             let reason: String?
         }
         struct OkRes: Decodable { let ok: Bool }
+        let stableKey = idempotencyKey ?? UUID().uuidString
 
         try await executeWithRevocationGuard { transport in
             _ = try await transport.requestJSON(
@@ -658,7 +667,55 @@ public actor SyncEngine {
                     resolvedBy: "ios:\(hub.deviceId)",
                     reason: reason
                 ),
-                idempotencyKey: UUID().uuidString,
+                idempotencyKey: stableKey,
+                as: OkRes.self
+            )
+            try? await syncDeltaOrBootstrap(via: transport)
+        }
+    }
+
+    /// Resolves a Soft L2 approval directly by `approvalId` (used by lock-screen quick actions and offline outbox replay).
+    /// Strictly refuses if the cached snapshot marks this approval as Hard L2, and always attaches `Idempotency-Key`.
+    public func resolveSoftApprovalById(
+        approvalId: String,
+        sessionId: String? = nil,
+        decision: ApprovalDecision,
+        reason: String? = nil,
+        idempotencyKey: String? = nil
+    ) async throws {
+        let existing = snapshot.inbox.pendingApprovals.first(where: { $0.approvalId == approvalId })
+        if existing?.isHardL2 == true {
+            throw HubTransportError.httpError(
+                status: 403,
+                body: "HARD_L2_BACKGROUND_FORBIDDEN: Hard L2 approvals require foreground inspection and Face ID."
+            )
+        }
+        // Soft L2 background/outbox actions strictly use allow_once or reject
+        let effectiveDecision: ApprovalDecision = (decision == .reject) ? .reject : .allowOnce
+        let effectiveSessionId = (sessionId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+            ? sessionId!.trimmingCharacters(in: .whitespacesAndNewlines)
+            : (existing?.sessionId ?? "")
+        let stableKey = idempotencyKey ?? UUID().uuidString
+
+        struct Body: Encodable {
+            let sessionId: String
+            let decision: String
+            let resolvedBy: String
+            let reason: String?
+        }
+        struct OkRes: Decodable { let ok: Bool }
+
+        try await withTransportRetry { transport in
+            _ = try await transport.requestJSON(
+                method: "POST",
+                path: "/api/v1/approvals/\(urlEscape(approvalId))/resolve",
+                body: Body(
+                    sessionId: effectiveSessionId,
+                    decision: effectiveDecision.rawValue,
+                    resolvedBy: "ios:\(hub.deviceId)",
+                    reason: reason
+                ),
+                idempotencyKey: stableKey,
                 as: OkRes.self
             )
             try? await syncDeltaOrBootstrap(via: transport)
@@ -668,7 +725,8 @@ public actor SyncEngine {
     public func answerDecision(
         decisionId: String,
         selectedOptionIds: [String],
-        customText: String?
+        customText: String?,
+        idempotencyKey: String? = nil
     ) async throws {
         struct Body: Encodable {
             let selectedOptionIds: [String]?
@@ -677,7 +735,8 @@ public actor SyncEngine {
         }
         struct OkRes: Decodable { let ok: Bool }
         let cleanedText = customText?.trimmingCharacters(in: .whitespacesAndNewlines)
-        try await executeWithRevocationGuard { transport in
+        let stableKey = idempotencyKey ?? UUID().uuidString
+        try await withTransportRetry { transport in
             _ = try await transport.requestJSON(
                 method: "POST",
                 path: "/api/v1/decisions/\(urlEscape(decisionId))/answer",
@@ -686,10 +745,41 @@ public actor SyncEngine {
                     customText: (cleanedText?.isEmpty == false) ? cleanedText : nil,
                     answeredBy: "ios:\(hub.deviceId)"
                 ),
-                idempotencyKey: UUID().uuidString,
+                idempotencyKey: stableKey,
                 as: OkRes.self
             )
             try? await syncDeltaOrBootstrap(via: transport)
+        }
+    }
+
+    /// Replays a queued `OfflineQueuedMutation` through this engine's shared transport & revocation guard
+    /// with its stable `Idempotency-Key` header so flaky networks never double-execute mutations.
+    public func replayOfflineMutation(_ mutation: OfflineQueuedMutation) async throws {
+        switch mutation.kind {
+        case .sendTurn(let sessionId, let text):
+            _ = try await submitTurn(
+                sessionId: sessionId,
+                prompt: text,
+                artifacts: [],
+                idempotencyKey: mutation.idempotencyKey
+            )
+            try? await refreshDelta()
+
+        case .answerDecision(_, let decisionId, let selectedOptionIds, let customText):
+            try await answerDecision(
+                decisionId: decisionId,
+                selectedOptionIds: selectedOptionIds,
+                customText: customText,
+                idempotencyKey: mutation.idempotencyKey
+            )
+
+        case .resolveSoftApproval(let approvalId, let sessionId, let decision):
+            try await resolveSoftApprovalById(
+                approvalId: approvalId,
+                sessionId: sessionId,
+                decision: decision,
+                idempotencyKey: mutation.idempotencyKey
+            )
         }
     }
 
@@ -1966,6 +2056,7 @@ public actor SyncEngine {
         await router.setOnRevoked(nil)
         await router.stop()
         try? await cacheStore.selfDestruct(hubId: hub.id)
+        try? await offlineOutbox?.wipe(hubId: hub.id)
         let del = delegate
         let hubId = hub.id
         await MainActor.run {

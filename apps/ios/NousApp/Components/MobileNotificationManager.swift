@@ -6,18 +6,18 @@ import UserNotifications
 
 private final class NotificationCenterDelegateBridge: NSObject, UNUserNotificationCenterDelegate, @unchecked Sendable {
     private let lock = NSLock()
-    private var _onDeepLink: (@Sendable (URL) -> Void)?
+    private var _onAction: (@Sendable (NousNotificationParsedAction) async -> Void)?
 
-    var onDeepLink: (@Sendable (URL) -> Void)? {
+    var onAction: (@Sendable (NousNotificationParsedAction) async -> Void)? {
         get {
             lock.lock()
             defer { lock.unlock() }
-            return _onDeepLink
+            return _onAction
         }
         set {
             lock.lock()
             defer { lock.unlock() }
-            _onDeepLink = newValue
+            _onAction = newValue
         }
     }
 
@@ -33,15 +33,23 @@ private final class NotificationCenterDelegateBridge: NSObject, UNUserNotificati
         _ center: UNUserNotificationCenter,
         didReceive response: UNNotificationResponse
     ) async {
-        let userInfo = response.notification.request.content.userInfo
-        if let rawLink = userInfo["deepLink"] as? String, let url = URL(string: rawLink) {
-            onDeepLink?(url)
+        let content = response.notification.request.content
+        let userText = (response as? UNTextInputNotificationResponse)?.userText
+        let parsedAction = NousNotificationProtocol.parseAction(
+            actionIdentifier: response.actionIdentifier,
+            categoryIdentifier: content.categoryIdentifier,
+            userInfo: content.userInfo,
+            userText: userText
+        )
+        if let handler = onAction {
+            await handler(parsedAction)
         }
     }
 }
 
-/// Manages local `UNUserNotificationCenter` permissions, App Icon badge syncing,
-/// background local alert delivery, and foreground floating alert banners.
+/// Manages local `UNUserNotificationCenter` permissions, interactive lock-screen notification
+/// categories (`NOUS_APPROVAL_SOFT_L2`, `NOUS_APPROVAL_HARD_L2`, `NOUS_DECISION_PROMPT`),
+/// App Icon badge syncing, background local alert delivery, and foreground floating alert banners.
 @MainActor
 @Observable
 final class MobileNotificationManager {
@@ -55,9 +63,109 @@ final class MobileNotificationManager {
 
     init() {
         UNUserNotificationCenter.current().delegate = delegateBridge
-        delegateBridge.onDeepLink = { url in
-            Task { @MainActor in
+        registerInteractiveCategories()
+        delegateBridge.onAction = { [weak self] action in
+            await self?.handleNotificationAction(action)
+        }
+    }
+
+    /// Registers all 3 lock-screen interactive `UNNotificationCategory` definitions from `NousNotificationProtocol`.
+    /// Security invariant: `NOUS_APPROVAL_HARD_L2` exposes ONLY foreground `REVIEW_IN_APP`
+    /// (`.authenticationRequired` + `.foreground`) and ZERO background approve actions.
+    func registerInteractiveCategories() {
+        let isChinese = L10n.isChinese
+        let categories: [UNNotificationCategory] = NousNotificationProtocol.categorySpecs.map { spec in
+            let actions: [UNNotificationAction] = spec.actions.map { actionSpec in
+                var options: UNNotificationActionOptions = []
+                if actionSpec.options.contains(.authenticationRequired) {
+                    options.insert(.authenticationRequired)
+                }
+                if actionSpec.options.contains(.destructive) {
+                    options.insert(.destructive)
+                }
+                if actionSpec.options.contains(.foreground) {
+                    options.insert(.foreground)
+                }
+                let title = isChinese ? actionSpec.titleZh : actionSpec.titleEn
+                if actionSpec.isTextInput {
+                    let buttonTitle = isChinese
+                        ? (actionSpec.textInputButtonTitleZh ?? "发送")
+                        : (actionSpec.textInputButtonTitleEn ?? "Send")
+                    let placeholder = isChinese
+                        ? (actionSpec.textInputPlaceholderZh ?? "输入回复…")
+                        : (actionSpec.textInputPlaceholderEn ?? "Type reply…")
+                    return UNTextInputNotificationAction(
+                        identifier: actionSpec.identifier,
+                        title: title,
+                        options: options,
+                        textInputButtonTitle: buttonTitle,
+                        textInputPlaceholder: placeholder
+                    )
+                }
+                return UNNotificationAction(
+                    identifier: actionSpec.identifier,
+                    title: title,
+                    options: options
+                )
+            }
+            return UNNotificationCategory(
+                identifier: spec.identifier,
+                actions: actions,
+                intentIdentifiers: [],
+                options: []
+            )
+        }
+        UNUserNotificationCenter.current().setNotificationCategories(Set(categories))
+    }
+
+    func handleNotificationAction(_ action: NousNotificationParsedAction) async {
+        switch action {
+        case .ignored:
+            return
+
+        case .resolveSoftApproval(let hubId, let sessionId, let approvalId, let decision):
+            let updatedBadge: Int? = await NousAppCoordinator.shared.withStore { store in
+                await store.switchHubIfMatched(hubId)
+                let ok = await store.resolveApprovalById(
+                    approvalId: approvalId,
+                    sessionId: sessionId,
+                    decision: decision,
+                    riskTier: "soft_l2"
+                )
+                return ok ? store.snapshot.inbox.actionableCount : nil
+            }
+            if let badge = updatedBadge {
+                await syncBadgeCount(badge)
+            }
+
+        case .quickReplyDecision(let hubId, let sessionId, let decisionId, let text):
+            let updatedBadge: Int? = await NousAppCoordinator.shared.withStore { store in
+                await store.switchHubIfMatched(hubId)
+                let ok = await store.answerDecisionById(
+                    decisionId: decisionId,
+                    sessionId: sessionId,
+                    optionIds: [],
+                    customText: text
+                )
+                return ok ? store.snapshot.inbox.actionableCount : nil
+            }
+            if let badge = updatedBadge {
+                await syncBadgeCount(badge)
+            }
+
+        case .openForeground(let hubId, let sessionId, let deepLinkUrl, let prefersNeedsYouTab):
+            if let url = deepLinkUrl {
                 await NousAppCoordinator.shared.openDeepLink(url)
+            } else {
+                await NousAppCoordinator.shared.withStore { store in
+                    await store.switchHubIfMatched(hubId)
+                    if prefersNeedsYouTab {
+                        store.selectedTab = .needsYou
+                    } else if let sid = sessionId, !sid.isEmpty {
+                        store.selectedTab = .sessions
+                        await store.openSession(sid)
+                    }
+                }
             }
         }
     }
@@ -178,12 +286,25 @@ final class MobileNotificationManager {
         content.badge = NSNumber(value: max(0, badgeCount))
         content.interruptionLevel = alert.isUrgent ? .timeSensitive : .active
         content.threadIdentifier = alert.sessionId.isEmpty ? "nous-alerts" : alert.sessionId
-        content.userInfo = [
+        if let categoryId = NousNotificationProtocol.categoryIdentifier(for: alert) {
+            content.categoryIdentifier = categoryId
+        }
+        var userInfo: [String: Any] = [
             "deepLink": alert.deepLinkUrl,
             "sessionId": alert.sessionId,
             "hubId": alert.hubId,
             "kind": alert.kind.rawValue,
         ]
+        if let entityId = alert.entityId, !entityId.isEmpty {
+            userInfo["entityId"] = entityId
+            if alert.kind == .approvalReq {
+                userInfo["approvalId"] = entityId
+                userInfo["riskTier"] = alert.isHardL2 ? "hard_l2" : "soft_l2"
+            } else if alert.kind == .decisionRequested {
+                userInfo["decisionId"] = entityId
+            }
+        }
+        content.userInfo = userInfo
         let req = UNNotificationRequest(
             identifier: "nous-alert-\(alert.dedupeKey)",
             content: content,
