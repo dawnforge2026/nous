@@ -124,10 +124,9 @@ function ConversationStageInner({
     onConsumeLiveRollover, onOpenSession, onRefresh, onOpenInspector, onCreateNewSessionForBot,
     busySendMode: sessionQueue.busySendMode, onEnqueueTurn: sessionQueue.handleEnqueueTurn,
     nativeCommands: nativeCaps.capabilities?.availableCommands,
-    liveAvailableModels:
-      nativeCaps.capabilities?.provider === session.provider
-        ? nativeCaps.capabilities?.availableModels
-        : undefined,
+    liveAvailableModels: nativeCaps.capabilities?.provider === session.provider ? nativeCaps.capabilities?.availableModels : undefined,
+    liveAvailableEfforts: nativeCaps.capabilities?.provider === session.provider ? nativeCaps.capabilities?.availableEfforts : undefined,
+    liveSupportsEffort: nativeCaps.capabilities?.provider === session.provider ? nativeCaps.capabilities?.supportsEffort : undefined,
     supportsCompact: nativeCaps.supportsCompact,
     hasPlanMode: nativeCaps.hasPlanMode, onTriggerCompact: nativeCaps.handleTriggerCompact,
     onTogglePlanMode: nativeCaps.handleTogglePlanMode, onSetMode: nativeCaps.handleSetMode,

@@ -76,11 +76,18 @@ export function discoverPiModelsFromDir(agentDir: string | null | undefined): Pr
             : `${rawName} (${providerId})`
           : qualifiedId;
         const contextWindowTokens = readPositiveInt(m.contextWindow);
+        const reasoningExplicitFalse = m.reasoning === false;
+        const reasoningExplicitTrue = m.reasoning === true;
 
         out.push({
           id: qualifiedId,
           label,
           ...(contextWindowTokens !== undefined ? { contextWindowTokens } : {}),
+          ...(reasoningExplicitFalse
+            ? { supportsEffort: false, supportedEfforts: [] }
+            : reasoningExplicitTrue
+              ? { supportsEffort: true }
+              : {}),
         });
       }
     }
@@ -107,11 +114,18 @@ export function discoverPiModelsFromDir(agentDir: string | null | undefined): Pr
             : `${rawName} (${providerId})`
           : qualifiedId;
         const contextWindowTokens = readPositiveInt(ov.contextWindow);
+        const reasoningExplicitFalse = ov.reasoning === false;
+        const reasoningExplicitTrue = ov.reasoning === true;
 
         out.push({
           id: qualifiedId,
           label,
           ...(contextWindowTokens !== undefined ? { contextWindowTokens } : {}),
+          ...(reasoningExplicitFalse
+            ? { supportsEffort: false, supportedEfforts: [] }
+            : reasoningExplicitTrue
+              ? { supportsEffort: true }
+              : {}),
         });
       }
     }

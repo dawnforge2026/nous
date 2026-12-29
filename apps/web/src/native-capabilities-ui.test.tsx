@@ -35,6 +35,7 @@ import {
   mergeLiveNativeSnapshot,
   reconcileEffortForProvider,
   resolveEffortChoices,
+  resolveModelEffortState,
   resolveTogglePlanModeId,
 } from "./components/conversation/useSessionNativeCapabilities.js";
 import { buildComposerModelGroups } from "./components/conversation/useConversationActions.js";
@@ -733,5 +734,117 @@ describe("PR 2 Web ACP Native Slash Picker, Mode Capsule, Extra ConfigOptions & 
     expect(triggerHtml).not.toContain('class="ui-btn ui-btn-ghost ui-btn-xs mono"');
     expect(triggerHtml).not.toContain(" title=");
     expect(triggerHtml).toContain("aria-label=");
+
+    // Per-provider & per-model effort resolution + target-model clamping + unsupported trigger omission
+    expect(
+      resolveModelEffortState({
+        provider: "claude-acp",
+        modelSupportedEfforts: ["low", "medium", "high", "max"],
+        providerAvailableEfforts: ["low", "medium", "high"],
+      }),
+    ).toEqual({ choices: ["low", "medium", "high", "max"], supportsEffort: true });
+
+    expect(
+      resolveModelEffortState({
+        provider: "claude-acp",
+        modelSupportedEfforts: [],
+        modelSupportsEffort: false,
+        providerAvailableEfforts: ["low", "medium", "high", "max"],
+      }),
+    ).toEqual({ choices: [], supportsEffort: false, unsupportedReason: "model" });
+
+    expect(
+      resolveModelEffortState({
+        provider: "gemini-cli",
+        providerSupportsEffort: false,
+      }),
+    ).toEqual({ choices: [], supportsEffort: false, unsupportedReason: "provider" });
+
+    expect(reconcileEffortForProvider("max", "claude-acp", ["low", "medium", "high"])).toBe("high");
+    expect(reconcileEffortForProvider("xhigh", "agy-acp", ["low", "medium", "high"])).toBe("high");
+    expect(reconcileEffortForProvider("off", "codex-acp", ["low", "medium", "high", "xhigh"])).toBe("low");
+    expect(reconcileEffortForProvider("high", "gemini-cli", [])).toBe("high");
+
+    const enrichedGroups = buildComposerModelGroups({
+      providerCatalog: [
+        {
+          id: "gemini-cli",
+          label: "Gemini CLI (ACP)",
+          defaultModel: "gemini-2.5-pro",
+          models: [
+            { id: "gemini-2.5-pro", label: "Gemini 2.5 Pro", supportedEfforts: [], supportsEffort: false },
+          ],
+          availableOnNodes: ["node-1"],
+          supportsEffort: false,
+        },
+        {
+          id: "claude-acp",
+          label: "Claude Code (ACP)",
+          defaultModel: "claude-opus-4-6",
+          models: [
+            {
+              id: "claude-opus-4-6",
+              label: "Claude Opus 4.6",
+              supportedEfforts: ["low", "medium", "high", "max"],
+              supportsEffort: true,
+            },
+          ],
+          availableOnNodes: ["node-1"],
+          availableEfforts: ["low", "medium", "high", "max"],
+          supportsEffort: true,
+        },
+      ],
+      sessionProvider: "gemini-cli",
+      sessionModel: "gemini-2.5-pro",
+      sessionNodeId: "node-1",
+    });
+    expect(enrichedGroups.byProvider[0]?.supportsEffort).toBe(false);
+    expect(enrichedGroups.byProvider[1]?.availableEfforts).toEqual(["low", "medium", "high", "max"]);
+
+    // When active model/provider has supportsEffort === false, trigger omits the effort segment cleanly
+    const noEffortComposerHtml = renderToStaticMarkup(
+      createElement(ConversationComposer, {
+        session: makeSession({
+          provider: "gemini-cli",
+          model: "gemini-2.5-pro",
+          effort: "high",
+        }),
+        isRunning: false,
+        sending: false,
+        isViewingOlderSegment: false,
+        prompt: "",
+        setPromptState: () => undefined,
+        setPromptProgrammatically: () => undefined,
+        syncTextareaHeight: () => undefined,
+        textareaRef: createRef<HTMLTextAreaElement>(),
+        fileInputRef: createRef<HTMLInputElement>(),
+        attachments: [],
+        onRemoveAttachment: () => undefined,
+        onUploadFiles: async () => undefined,
+        onPaste: () => undefined,
+        matchedSlashCommands: [],
+        showSlashHints: false,
+        slashActiveIdx: 0,
+        setSlashActiveIdx: () => undefined,
+        executeSlashCommand: () => false,
+        modelGroups: enrichedGroups,
+        customModelInput: "",
+        setCustomModelInput: () => undefined,
+        onSwitchModel: async () => undefined,
+        permissionLevel: "L1",
+        setPermissionLevel: () => undefined,
+        botPermissionCeiling: 1,
+        botPermissionBadgeShortLabel: "L1",
+        pasteShortcutLabel: "⌘V",
+        onCancel: async () => undefined,
+        onSendOrSteer: async () => undefined,
+      }),
+    );
+    const noEffTrigger = /<button[^>]*data-testid="composer-model-effort-trigger"[^>]*>[\s\S]*?<\/button>/.exec(
+      noEffortComposerHtml,
+    )?.[0] ?? "";
+    expect(noEffTrigger).toContain('data-supports-effort="false"');
+    expect(noEffTrigger).toContain("Gemini 2.5 Pro");
+    expect(noEffTrigger).not.toContain("nous-composer-effort-label");
   });
 });

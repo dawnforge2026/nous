@@ -189,6 +189,7 @@ interface ManagedPiSession {
 function normalizeThinkingLevel(raw: string | undefined): PiThinkingLevel | null {
   if (!raw) return null;
   const lower = raw.trim().toLowerCase();
+  if (lower === "none") return "off";
   if (lower === "max") return "xhigh";
   if ((VALID_THINKING_LEVELS as readonly string[]).includes(lower)) {
     return lower as PiThinkingLevel;
@@ -324,9 +325,7 @@ function buildConfigOptions(
     });
   }
 
-  const currentEffort = session.thinkingLevel ?? "medium";
-
-  return [
+  const options: acp.SessionConfigOption[] = [
     {
       id: "model",
       name: "Model",
@@ -335,18 +334,41 @@ function buildConfigOptions(
       currentValue: currentModelValue,
       options: modelOptions,
     },
-    {
-      id: "effort",
-      name: "Thinking Level",
-      category: "thought_level",
-      type: "select",
-      currentValue: currentEffort,
-      options: VALID_THINKING_LEVELS.map((lvl) => ({
-        value: lvl,
-        name: lvl,
-      })),
-    },
   ];
+
+  // Expose model-aware thinking levels from Pi SDK; omit `thought_level` completely
+  // when the active model does not support reasoning (`supportsThinking() === false`).
+  const supportsThinking = currentModel ? Boolean(session.supportsThinking()) : true;
+  if (supportsThinking) {
+    const rawLevels =
+      typeof session.getAvailableThinkingLevels === "function"
+        ? session.getAvailableThinkingLevels()
+        : [...VALID_THINKING_LEVELS];
+    const availableLevels = rawLevels.filter((lvl) =>
+      (VALID_THINKING_LEVELS as readonly string[]).includes(String(lvl)),
+    );
+    if (availableLevels.length > 0) {
+      const currentThinking = session.thinkingLevel ?? "medium";
+      const effectiveEffort = availableLevels.includes(currentThinking)
+        ? currentThinking
+        : availableLevels.includes("medium")
+          ? "medium"
+          : availableLevels[0]!;
+      options.push({
+        id: "effort",
+        name: "Thinking Level",
+        category: "thought_level",
+        type: "select",
+        currentValue: effectiveEffort,
+        options: availableLevels.map((lvl) => ({
+          value: lvl,
+          name: lvl,
+        })),
+      });
+    }
+  }
+
+  return options;
 }
 
 function hasExactSessionHeader(filePath: string, sessionId: string): boolean {
@@ -1315,6 +1337,15 @@ export function createPiAcpServer(options: PiAcpServerOptions): {
           );
         }
         await managed.session.setModel(resolved);
+        if (managed.session.supportsThinking()) {
+          const availableLevels = managed.session.getAvailableThinkingLevels();
+          if (
+            availableLevels.length > 0 &&
+            !availableLevels.includes(managed.session.thinkingLevel)
+          ) {
+            managed.session.setThinkingLevel(managed.session.thinkingLevel);
+          }
+        }
       } else if (
         configId === "effort" ||
         configId === "thought_level" ||
@@ -1328,7 +1359,9 @@ export function createPiAcpServer(options: PiAcpServerOptions): {
             `Unsupported thinking level "${rawValue}"`,
           );
         }
-        managed.session.setThinkingLevel(level);
+        if (!managed.session.model || managed.session.supportsThinking()) {
+          managed.session.setThinkingLevel(level);
+        }
       } else {
         throw acp.RequestError.invalidParams(
           { configId: ctx.params.configId },

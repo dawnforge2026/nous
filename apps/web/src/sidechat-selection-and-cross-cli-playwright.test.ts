@@ -184,13 +184,20 @@ describe("@nous/web real-browser Playwright E2E: SideChat Selection Scroll Ancho
                 readOnlyRoots: [],
                 activeRuns: [],
                 capabilities: {
-                  acpProviders: ["agy-acp", "pi-acp"],
+                  acpProviders: ["agy-acp", "pi-acp", "claude-acp", "gemini-cli"],
                   providerModels: {
                     "pi-acp": [
                       {
                         id: "anthropic/claude-sonnet-4",
                         label: "Claude Sonnet 4 (Pi)",
                         contextWindowTokens: 200_000,
+                      },
+                      {
+                        id: "pi-catalog/fast-non-reasoning",
+                        label: "Pi Fast Non-Reasoning",
+                        contextWindowTokens: 128_000,
+                        supportedEfforts: [],
+                        supportsEffort: false,
                       },
                       ...Array.from({ length: 12 }, (_, idx) => ({
                         id: `pi-catalog/model-${idx + 1}`,
@@ -254,15 +261,101 @@ describe("@nous/web real-browser Playwright E2E: SideChat Selection Scroll Ancho
             currentModeId: "default",
             extraConfigOptions: [],
             availableModels: [
-              { id: "gemini-3-pro", label: "Gemini 3 Pro" },
-              { id: "gemini-3-flash", label: "Gemini 3 Flash" },
+              {
+                id: "gemini-3-pro",
+                label: "Gemini 3 Pro",
+                supportedEfforts: ["low", "medium", "high", "xhigh"],
+                supportsEffort: true,
+              },
+              {
+                id: "gemini-3-flash",
+                label: "Gemini 3 Flash",
+                supportedEfforts: ["low", "medium", "high"],
+                supportsEffort: true,
+              },
               ...Array.from({ length: 14 }, (_, idx) => ({
                 id: `agy-catalog-model-${idx + 1}`,
                 label: `AGY Model ${idx + 1}`,
               })),
             ],
             availableEfforts: ["low", "medium", "high", "xhigh"],
+            supportsEffort: true,
             supportsCompact: true,
+            updatedAt: Date.now(),
+          },
+        },
+      }),
+    );
+
+    // Push live claude-acp (Opus has `max`, Sonnet has `low/medium/high`, Haiku has `supportsEffort: false`)
+    nodeWs.send(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        priority: "normal",
+        method: "session.native_meta",
+        params: {
+          nodeId: "node-e2e-anchor",
+          snapshot: {
+            provider: "claude-acp",
+            source: "live",
+            availableCommands: [],
+            availableModes: [],
+            currentModeId: null,
+            extraConfigOptions: [],
+            availableModels: [
+              {
+                id: "claude-opus-4-6",
+                label: "Claude Opus 4.6",
+                supportedEfforts: ["low", "medium", "high", "max"],
+                supportsEffort: true,
+              },
+              {
+                id: "claude-sonnet-4-6",
+                label: "Claude Sonnet 4.6",
+                supportedEfforts: ["low", "medium", "high"],
+                supportsEffort: true,
+              },
+              {
+                id: "claude-haiku-4-5",
+                label: "Claude Haiku 4.5",
+                supportedEfforts: [],
+                supportsEffort: false,
+              },
+            ],
+            availableEfforts: ["low", "medium", "high", "max"],
+            supportsEffort: true,
+            supportsCompact: true,
+            updatedAt: Date.now(),
+          },
+        },
+      }),
+    );
+
+    // Push live gemini-cli with explicit `supportsEffort: false` (no thought_level option)
+    nodeWs.send(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        priority: "normal",
+        method: "session.native_meta",
+        params: {
+          nodeId: "node-e2e-anchor",
+          snapshot: {
+            provider: "gemini-cli",
+            source: "live",
+            availableCommands: [],
+            availableModes: [],
+            currentModeId: null,
+            extraConfigOptions: [],
+            availableModels: [
+              {
+                id: "gemini-2.5-pro",
+                label: "Gemini 2.5 Pro",
+                supportedEfforts: [],
+                supportsEffort: false,
+              },
+            ],
+            supportsEffort: false,
+            supportsCompact: false,
             updatedAt: Date.now(),
           },
         },
@@ -658,6 +751,78 @@ describe("@nous/web real-browser Playwright E2E: SideChat Selection Scroll Ancho
       undefined,
       { timeout: 8_000 },
     );
+
+    // 8. Verify real per-provider & per-model efforts across tabs:
+    //    - Claude tab shows real `max` level (NOT hardcoded 4 levels!)
+    //    - Gemini CLI tab shows muted unsupported notice (ZERO fake effort buttons!)
+    //    - Switching to Claude Opus (max) -> Claude Sonnet (low/medium/high) clamps `max -> high` automatically
+    //    - Switching to non-reasoning Pi model hides trigger effort label & shows model-level unsupported notice
+    await modelTrigger.click();
+    await page.getByTestId("composer-model-effort-menu").waitFor({ state: "visible" });
+
+    // 8a. Gemini CLI tab: supportsEffort === false => muted notice, 0 effort buttons
+    await page.getByTestId("composer-provider-tab-gemini-cli").click();
+    const geminiNotice = page.getByTestId("composer-effort-unsupported");
+    await geminiNotice.waitFor({ state: "visible" });
+    expect((await geminiNotice.textContent()) ?? "").toContain("暂不支持调节推理深度");
+    expect(await page.getByTestId("composer-effort-bar").count()).toBe(0);
+
+    // 8b. Claude tab: shows real `max` level & switching to Opus with `max` -> then Sonnet clamps `max -> high`
+    await page.getByTestId("composer-provider-tab-claude-acp").click();
+    await page.getByTestId("composer-effort-btn-max").waitFor({ state: "visible" });
+    await page.getByTestId("composer-effort-btn-max").click();
+    await page.getByTestId("composer-model-option-claude-acp:claude-opus-4-6").click();
+    await page.waitForFunction(
+      () =>
+        document.querySelector('[data-testid="composer-provider-badge"]')?.textContent?.trim() === "Claude" &&
+        (document.querySelector('[data-testid="composer-model-effort-trigger"]')?.textContent?.includes("max") ?? false),
+      undefined,
+      { timeout: 8_000 },
+    );
+
+    // Switch same-provider from Claude Opus (`max`) -> Claude Sonnet (`["low","medium","high"]`): MUST clamp `max -> high`!
+    await modelTrigger.click();
+    await page.getByTestId("composer-model-option-claude-acp:claude-sonnet-4-6").click();
+    await page.waitForFunction(
+      () =>
+        (document.querySelector('[data-testid="composer-model-effort-trigger"]')?.textContent?.includes("Claude Sonnet 4.6") ?? false) &&
+        (document.querySelector('[data-testid="composer-model-effort-trigger"]')?.textContent?.includes("high") ?? false),
+      undefined,
+      { timeout: 8_000 },
+    );
+    expect(switchRequests[switchRequests.length - 1]).toMatchObject({
+      provider: "claude-acp",
+      model: "claude-sonnet-4-6",
+      effort: "high",
+    });
+
+    // 8c. Switch to non-reasoning Pi model -> trigger omits effort label & popover shows model-level unsupported notice
+    await modelTrigger.click();
+    await page.getByTestId("composer-provider-tab-pi-acp").click();
+    await page.getByTestId("composer-model-option-pi-acp:pi-catalog/fast-non-reasoning").click();
+    await page.waitForFunction(
+      () =>
+        document
+          .querySelector('[data-testid="composer-model-effort-trigger"]')
+          ?.getAttribute("data-supports-effort") === "false",
+      undefined,
+      { timeout: 8_000 },
+    );
+    expect(await page.locator('[data-testid="composer-model-effort-trigger"] .nous-composer-effort-label').count()).toBe(0);
+    await modelTrigger.click();
+    const modelUnsupportedNotice = page.getByTestId("composer-effort-unsupported");
+    await modelUnsupportedNotice.waitFor({ state: "visible" });
+    expect((await modelUnsupportedNotice.textContent()) ?? "").toContain("当前模型不支持调节推理深度");
+    await page.keyboard.press("Escape");
+
+    // 8d. SideChat popover also respects real per-provider efforts (Claude `max` & Gemini CLI unsupported notice)
+    await page.getByTestId("sidechat-model-picker").click();
+    await page.getByTestId("sidechat-provider-tab-claude-acp").click();
+    await page.getByTestId("sidechat-effort-max").waitFor({ state: "visible" });
+    await page.getByTestId("sidechat-provider-tab-gemini-cli").click();
+    await page.getByTestId("sidechat-effort-unsupported").waitFor({ state: "visible" });
+    expect(await page.getByTestId("sidechat-effort-bar").count()).toBe(0);
+    await page.keyboard.press("Escape");
 
     expect(pageErrors).toEqual([]);
   }, 60_000);

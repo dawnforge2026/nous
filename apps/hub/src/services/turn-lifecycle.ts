@@ -10,10 +10,12 @@ import {
   ArtifactRefSchema,
   buildNousHubMcpServerName,
   classifyToolCategory,
+  EffortLevelSchema,
   isGenuineDelegationToolName,
   parseSubagentCallId,
   type ArtifactRef,
   type CanonicalTurnEvent,
+  type EffortLevel,
   type McpServerConfig,
   type ProviderCatalogEntry,
   type RolloverChainResponse,
@@ -756,10 +758,41 @@ export class TurnLifecycleService implements TurnLifecycleServiceFacade {
       return created;
     };
 
+    const CANONICAL_EFFORT_ORDER: readonly EffortLevel[] = [
+      "off",
+      "minimal",
+      "low",
+      "medium",
+      "high",
+      "xhigh",
+      "max",
+    ];
+    const normalizeCatalogEfforts = (raw?: readonly string[] | null): EffortLevel[] => {
+      if (!Array.isArray(raw) || raw.length === 0) return [];
+      const seen = new Set<EffortLevel>();
+      for (const item of raw) {
+        const lower = String(item ?? "").trim().toLowerCase();
+        const mapped = lower === "none" ? "off" : lower;
+        const parsed = EffortLevelSchema.safeParse(mapped);
+        if (parsed.success) seen.add(parsed.data);
+      }
+      return CANONICAL_EFFORT_ORDER.filter((lvl) => seen.has(lvl));
+    };
+
     const mergeLiveModelOption = (
       entry: ProviderCatalogEntry,
-      modelOpt: { id: string; label: string; contextWindowTokens?: number },
+      modelOpt: {
+        id: string;
+        label: string;
+        contextWindowTokens?: number;
+        supportedEfforts?: readonly string[];
+        supportsEffort?: boolean;
+      },
     ) => {
+      const normalizedEfforts =
+        modelOpt.supportedEfforts !== undefined
+          ? normalizeCatalogEfforts(modelOpt.supportedEfforts)
+          : undefined;
       const existingIdx = entry.models.findIndex((m) => m.id === modelOpt.id);
       if (existingIdx === -1) {
         entry.models.push({
@@ -768,15 +801,31 @@ export class TurnLifecycleService implements TurnLifecycleServiceFacade {
           ...(modelOpt.contextWindowTokens !== undefined
             ? { contextWindowTokens: modelOpt.contextWindowTokens }
             : {}),
+          ...(normalizedEfforts !== undefined ? { supportedEfforts: normalizedEfforts } : {}),
+          ...(modelOpt.supportsEffort !== undefined
+            ? { supportsEffort: modelOpt.supportsEffort }
+            : normalizedEfforts !== undefined
+              ? { supportsEffort: normalizedEfforts.length > 0 }
+              : {}),
         });
       } else {
         const prev = entry.models[existingIdx]!;
+        const nextSupportedEfforts =
+          normalizedEfforts !== undefined ? normalizedEfforts : prev.supportedEfforts;
+        const nextSupportsEffort =
+          modelOpt.supportsEffort !== undefined
+            ? modelOpt.supportsEffort
+            : normalizedEfforts !== undefined
+              ? normalizedEfforts.length > 0
+              : prev.supportsEffort;
         entry.models[existingIdx] = {
           ...prev,
           ...(modelOpt.label ? { label: modelOpt.label } : {}),
           ...(prev.contextWindowTokens === undefined && modelOpt.contextWindowTokens !== undefined
             ? { contextWindowTokens: modelOpt.contextWindowTokens }
             : {}),
+          ...(nextSupportedEfforts !== undefined ? { supportedEfforts: nextSupportedEfforts } : {}),
+          ...(nextSupportsEffort !== undefined ? { supportsEffort: nextSupportsEffort } : {}),
         };
       }
     };
@@ -806,21 +855,47 @@ export class TurnLifecycleService implements TurnLifecycleServiceFacade {
       }
     }
 
-    // Merge live ACP `configOptions` discovered models (e.g. from agy-acp / claude-acp / codex-acp)
+    // Merge live ACP `configOptions` discovered models & efforts (e.g. from agy-acp / claude-acp / codex-acp / gemini-cli / pi-acp)
     // replacing stale hardcoded fallback placeholders whenever live models are reported.
     const liveSnapshots = this.ctx.services.nativeCapabilities?.listLiveProviderSnapshots?.() ?? [];
     for (const item of liveSnapshots) {
-      const liveModels = item.snapshot.availableModels;
-      if (!liveModels || liveModels.length === 0) continue;
       if (onlineNodeIds.size > 0 && !onlineNodeIds.has(item.nodeId)) continue;
       const entry = ensureEntry(item.provider);
+
+      // Propagate provider-level live `availableEfforts` and `supportsEffort`
+      const liveEfforts = normalizeCatalogEfforts(item.snapshot.availableEfforts);
+      if (liveEfforts.length > 0) {
+        const mergedEfforts = normalizeCatalogEfforts([
+          ...(entry.availableEfforts ?? []),
+          ...liveEfforts,
+        ]);
+        entry.availableEfforts = mergedEfforts;
+        entry.supportsEffort = true;
+      } else if (item.snapshot.supportsEffort === false && entry.supportsEffort !== true) {
+        entry.supportsEffort = false;
+      }
+
+      const liveModels = item.snapshot.availableModels;
+      if (!liveModels || liveModels.length === 0) continue;
+
       if (!replacedPlaceholderModels.has(entry.id)) {
-        // Preserve any contextWindowTokens known from node.capabilities.providerModels or builtin
-        const knownContextById = new Map<string, number>();
-        for (const m of entry.models) {
-          if (m.contextWindowTokens !== undefined) {
-            knownContextById.set(m.id, m.contextWindowTokens);
+        // Preserve any contextWindowTokens & per-model effort metadata known from node.capabilities.providerModels or builtin
+        const knownMetaById = new Map<
+          string,
+          {
+            contextWindowTokens?: number;
+            supportedEfforts?: EffortLevel[];
+            supportsEffort?: boolean;
           }
+        >();
+        for (const m of entry.models) {
+          knownMetaById.set(m.id, {
+            ...(m.contextWindowTokens !== undefined
+              ? { contextWindowTokens: m.contextWindowTokens }
+              : {}),
+            ...(m.supportedEfforts !== undefined ? { supportedEfforts: m.supportedEfforts } : {}),
+            ...(m.supportsEffort !== undefined ? { supportsEffort: m.supportsEffort } : {}),
+          });
         }
         // Only replace hardcoded defaults (keep pi-acp's rich node.capabilities.providerModels intact)
         if (entry.id !== "pi-acp" || entry.models.length === 0) {
@@ -828,11 +903,18 @@ export class TurnLifecycleService implements TurnLifecycleServiceFacade {
           replacedPlaceholderModels.add(entry.id);
         }
         for (const lm of liveModels) {
-          const ctxWin = lm.contextWindowTokens ?? knownContextById.get(lm.id);
+          const prevMeta = knownMetaById.get(lm.id);
+          const ctxWin = lm.contextWindowTokens ?? prevMeta?.contextWindowTokens;
+          const supEfforts =
+            lm.supportedEfforts !== undefined ? lm.supportedEfforts : prevMeta?.supportedEfforts;
+          const supFlag =
+            lm.supportsEffort !== undefined ? lm.supportsEffort : prevMeta?.supportsEffort;
           mergeLiveModelOption(entry, {
             id: lm.id,
             label: lm.label,
             ...(ctxWin !== undefined ? { contextWindowTokens: ctxWin } : {}),
+            ...(supEfforts !== undefined ? { supportedEfforts: supEfforts } : {}),
+            ...(supFlag !== undefined ? { supportsEffort: supFlag } : {}),
           });
         }
       } else {
@@ -843,6 +925,8 @@ export class TurnLifecycleService implements TurnLifecycleServiceFacade {
             ...(lm.contextWindowTokens !== undefined
               ? { contextWindowTokens: lm.contextWindowTokens }
               : {}),
+            ...(lm.supportedEfforts !== undefined ? { supportedEfforts: lm.supportedEfforts } : {}),
+            ...(lm.supportsEffort !== undefined ? { supportsEffort: lm.supportsEffort } : {}),
           });
         }
       }

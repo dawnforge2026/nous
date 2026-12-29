@@ -543,7 +543,7 @@ describe("Hub REST & WS: Native ACP Capabilities, Modes, L0 Guard, Tier 4 Slash 
       "content-type": "application/json",
     };
 
-    // Push live agy-acp capabilities with real discovered models & efforts
+    // Push live agy-acp capabilities with real discovered models & per-model efforts
     node.sendNotification("session.native_meta", {
       nodeId: "node-live-models",
       sessionId: sess.id,
@@ -558,11 +558,69 @@ describe("Hub REST & WS: Native ACP Capabilities, Modes, L0 Guard, Tier 4 Slash 
         currentModeId: "default",
         extraConfigOptions: [],
         availableModels: [
-          { id: "gemini-3-pro", label: "Gemini 3 Pro" },
-          { id: "gemini-3-flash", label: "Gemini 3 Flash" },
+          {
+            id: "gemini-3-pro",
+            label: "Gemini 3 Pro",
+            supportedEfforts: ["low", "medium", "high", "xhigh"],
+            supportsEffort: true,
+          },
+          {
+            id: "gemini-3-flash",
+            label: "Gemini 3 Flash",
+            supportedEfforts: ["low", "medium", "high"],
+            supportsEffort: true,
+          },
         ],
         availableEfforts: ["low", "medium", "high", "xhigh"],
+        supportsEffort: true,
         supportsCompact: true,
+        updatedAt: Date.now(),
+      },
+    });
+    // Push live claude-acp (with `max` on Opus, unsupported on Haiku) & gemini-cli (supportsEffort: false)
+    node.sendNotification("session.native_meta", {
+      nodeId: "node-live-models",
+      snapshot: {
+        provider: "claude-acp",
+        source: "live",
+        availableCommands: [],
+        availableModes: [],
+        currentModeId: null,
+        extraConfigOptions: [],
+        availableModels: [
+          {
+            id: "claude-opus-4-6",
+            label: "Claude Opus 4.6",
+            supportedEfforts: ["low", "medium", "high", "max"],
+            supportsEffort: true,
+          },
+          {
+            id: "claude-haiku-4-5",
+            label: "Claude Haiku 4.5",
+            supportedEfforts: [],
+            supportsEffort: false,
+          },
+        ],
+        availableEfforts: ["low", "medium", "high", "max"],
+        supportsEffort: true,
+        supportsCompact: true,
+        updatedAt: Date.now(),
+      },
+    });
+    node.sendNotification("session.native_meta", {
+      nodeId: "node-live-models",
+      snapshot: {
+        provider: "gemini-cli",
+        source: "live",
+        availableCommands: [],
+        availableModes: [],
+        currentModeId: null,
+        extraConfigOptions: [],
+        availableModels: [
+          { id: "gemini-2.5-pro", label: "Gemini 2.5 Pro", supportedEfforts: [], supportsEffort: false },
+        ],
+        supportsEffort: false,
+        supportsCompact: false,
         updatedAt: Date.now(),
       },
     });
@@ -571,19 +629,48 @@ describe("Hub REST & WS: Native ACP Capabilities, Modes, L0 Guard, Tier 4 Slash 
     const catalogRes = await fetch(`${hub.baseUrl}/api/v1/providers/models`, { headers });
     expect(catalogRes.status).toBe(200);
     const catalog = (await catalogRes.json()) as {
-      providers: Array<{ id: string; availableOnNodes: string[]; models: Array<{ id: string }> }>;
+      providers: Array<{
+        id: string;
+        availableOnNodes: string[];
+        availableEfforts?: string[];
+        supportsEffort?: boolean;
+        models: Array<{ id: string; supportedEfforts?: string[]; supportsEffort?: boolean }>;
+      }>;
     };
 
-    // 1. agy-acp now shows live discovered models instead of stale hardcoded placeholders
+    // 1. agy-acp now shows live discovered models + provider & per-model efforts
     const agyEntry = catalog.providers.find((p) => p.id === "agy-acp");
     expect(agyEntry?.models.map((m) => m.id)).toEqual(["gemini-3-pro", "gemini-3-flash"]);
+    expect(agyEntry?.availableEfforts).toEqual(["low", "medium", "high", "xhigh"]);
+    expect(agyEntry?.supportsEffort).toBe(true);
+    expect(agyEntry?.models.find((m) => m.id === "gemini-3-flash")?.supportedEfforts).toEqual([
+      "low",
+      "medium",
+      "high",
+    ]);
     // 2. pi-acp retains live providerModels discovery
     const piEntry = catalog.providers.find((p) => p.id === "pi-acp");
     expect(piEntry?.models.map((m) => m.id)).toContain("anthropic/claude-sonnet-4");
-    // 3. claude-code-acp is normalized cleanly to claude-acp
+    // 3. claude-code-acp is normalized cleanly to claude-acp and preserves Opus max + Haiku supportsEffort:false
     const claudeEntry = catalog.providers.find((p) => p.id === "claude-acp");
     expect(claudeEntry?.availableOnNodes).toContain("node-live-models");
+    expect(claudeEntry?.availableEfforts).toEqual(["low", "medium", "high", "max"]);
+    expect(claudeEntry?.supportsEffort).toBe(true);
+    expect(claudeEntry?.models.find((m) => m.id === "claude-opus-4-6")?.supportedEfforts).toEqual([
+      "low",
+      "medium",
+      "high",
+      "max",
+    ]);
+    expect(claudeEntry?.models.find((m) => m.id === "claude-haiku-4-5")).toMatchObject({
+      supportedEfforts: [],
+      supportsEffort: false,
+    });
     expect(catalog.providers.some((p) => p.id === "claude-code-acp")).toBe(false);
+    // 4. gemini-cli explicitly propagates supportsEffort: false and omits fake availableEfforts
+    const geminiEntry = catalog.providers.find((p) => p.id === "gemini-cli");
+    expect(geminiEntry?.supportsEffort).toBe(false);
+    expect(geminiEntry?.availableEfforts).toBeUndefined();
 
     // 4. Cross-provider switch clears stale agy-acp session snapshot so native-capabilities reflects pi-acp
     const swRes = await fetch(`${hub.baseUrl}/api/v1/sessions/${sess.id}/switch-model`, {

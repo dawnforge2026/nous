@@ -76,7 +76,7 @@ import {
 import {
   formatProviderShortBadge,
   reconcileEffortForProvider,
-  resolveEffortChoices,
+  resolveModelEffortState,
 } from "../conversation/useSessionNativeCapabilities.js";
 import {
   PROGRAMMATIC_SCROLL_GUARD_MS,
@@ -1266,12 +1266,27 @@ function InspectorSidechatPaneInner({
   }, [activeSidechat, hubUrl, loadSidechats, parentIsReadOnly, togglingCanRun]);
 
   const handleSwitchSidechatModel = useCallback(
-    async (nextProvider: string, nextModel: string, nextEffort?: string) => {
+    async (
+      nextProvider: string,
+      nextModel: string,
+      nextEffort?: string,
+      targetAdvertisedEfforts?: readonly string[] | null,
+    ) => {
       const baseEffort = nextEffort ?? (activeSidechat?.effort || draftEffort || "medium");
-      const resolvedEffort =
-        nextEffort !== undefined
-          ? nextEffort
-          : reconcileEffortForProvider(baseEffort, nextProvider);
+      const normP = (p?: string | null) => ((p ?? "").trim() === "claude-code-acp" ? "claude-acp" : (p ?? "").trim());
+      const resolvedProvEntry = providerCatalog.find((p) => normP(p.id) === normP(nextProvider));
+      const resolvedModelMeta = resolvedProvEntry?.models.find((m) => m.id === nextModel);
+      const effectiveAdvertised =
+        targetAdvertisedEfforts !== undefined
+          ? targetAdvertisedEfforts
+          : resolvedModelMeta?.supportedEfforts !== undefined
+            ? resolvedModelMeta.supportedEfforts
+            : resolvedProvEntry?.availableEfforts;
+      const resolvedEffort = reconcileEffortForProvider(
+        baseEffort,
+        nextProvider,
+        effectiveAdvertised,
+      );
       if (!activeSidechat) {
         setDraftProvider(nextProvider);
         setDraftModel(nextModel);
@@ -1305,7 +1320,7 @@ function InspectorSidechatPaneInner({
         toast.error(err instanceof Error ? err.message : "切换旁聊模型失败");
       }
     },
-    [activeSidechat, draftEffort, hubUrl],
+    [activeSidechat, draftEffort, hubUrl, providerCatalog],
   );
 
   const handleStopGeneration = useCallback(async () => {
@@ -1495,29 +1510,81 @@ function InspectorSidechatPaneInner({
   const isSidechatCrossProviderTab =
     normSidechatProv(activeSidechatTabProviderId) !== normSidechatProv(currentProvider);
 
+  const activeSidechatModelMeta = useMemo(() => {
+    const provMatch = availableProviders.find(
+      (p) => normSidechatProv(p.id) === normSidechatProv(currentProvider),
+    );
+    return provMatch?.models.find((m) => m.id === currentModel);
+  }, [availableProviders, currentProvider, currentModel]);
+
+  const activeSidechatEffortState = useMemo(() => {
+    if (!isSidechatCrossProviderTab) {
+      return resolveModelEffortState({
+        provider: currentProvider,
+        currentEffort,
+        modelSupportedEfforts: activeSidechatModelMeta?.supportedEfforts,
+        modelSupportsEffort: activeSidechatModelMeta?.supportsEffort,
+        providerAvailableEfforts: activeSidechatProviderEntry?.availableEfforts,
+        providerSupportsEffort: activeSidechatProviderEntry?.supportsEffort,
+        includeCurrentEffort: true,
+      });
+    }
+    const allModelsUnsupported =
+      Boolean(activeSidechatProviderEntry?.models.length) &&
+      activeSidechatProviderEntry!.models.every(
+        (m) =>
+          m.supportsEffort === false ||
+          (Array.isArray(m.supportedEfforts) && m.supportedEfforts.length === 0),
+      );
+    return resolveModelEffortState({
+      provider: activeSidechatTabProviderId,
+      currentEffort: sidechatPendingEffortByProvider[activeSidechatTabProviderId] ?? null,
+      providerAvailableEfforts: activeSidechatProviderEntry?.availableEfforts,
+      providerSupportsEffort:
+        activeSidechatProviderEntry?.supportsEffort !== undefined
+          ? activeSidechatProviderEntry.supportsEffort
+          : allModelsUnsupported
+            ? false
+            : undefined,
+      includeCurrentEffort: false,
+    });
+  }, [
+    isSidechatCrossProviderTab,
+    currentProvider,
+    currentEffort,
+    activeSidechatModelMeta?.supportedEfforts,
+    activeSidechatModelMeta?.supportsEffort,
+    activeSidechatProviderEntry,
+    activeSidechatTabProviderId,
+    sidechatPendingEffortByProvider,
+  ]);
+
   const sidechatActiveEffortValue = useMemo(() => {
     if (!isSidechatCrossProviderTab) return currentEffort;
     return (
       sidechatPendingEffortByProvider[activeSidechatTabProviderId] ??
-      reconcileEffortForProvider(currentEffort, activeSidechatTabProviderId)
+      reconcileEffortForProvider(
+        currentEffort,
+        activeSidechatTabProviderId,
+        activeSidechatEffortState.supportsEffort ? activeSidechatEffortState.choices : [],
+      )
     );
   }, [
     isSidechatCrossProviderTab,
     currentEffort,
     sidechatPendingEffortByProvider,
     activeSidechatTabProviderId,
+    activeSidechatEffortState.supportsEffort,
+    activeSidechatEffortState.choices,
   ]);
 
   const sidechatEffortChoices = useMemo(
     () =>
-      resolveEffortChoices(
-        activeSidechatTabProviderId,
-        isSidechatCrossProviderTab ? sidechatActiveEffortValue : currentEffort,
-      ).map((id) => ({
+      activeSidechatEffortState.choices.map((id) => ({
         id,
         label: EFFORT_LABELS[id] ?? id,
       })),
-    [activeSidechatTabProviderId, isSidechatCrossProviderTab, sidechatActiveEffortValue, currentEffort],
+    [activeSidechatEffortState.choices],
   );
   const currentCanRun = activeSidechat ? activeSidechat.canRun : draftCanRun;
   const isCrossModel = Boolean(
@@ -2317,6 +2384,9 @@ function InspectorSidechatPaneInner({
                                   isCrossProv
                                     ? sidechatPendingEffortByProvider[prov.id]
                                     : currentEffort,
+                                  m.supportedEfforts !== undefined
+                                    ? m.supportedEfforts
+                                    : prov.availableEfforts,
                                 )
                               }
                             >
@@ -2349,49 +2419,60 @@ function InspectorSidechatPaneInner({
                   <div className="sidechat-model-popover-footer">
                     <div className="sidechat-effort-head">
                       <span>推理强度 (Effort)</span>
-                      {isSidechatCrossProviderTab && (
+                      {isSidechatCrossProviderTab && activeSidechatEffortState.supportsEffort && (
                         <span className="sidechat-effort-target-tag">
                           {formatProviderShortBadge(activeSidechatTabProviderId)} · 选模型后生效
                         </span>
                       )}
                     </div>
-                    <div
-                      className="sidechat-effort-bar"
-                      data-testid="sidechat-effort-bar"
-                      role="radiogroup"
-                      aria-label="旁聊推理强度"
-                    >
-                      {sidechatEffortChoices.map((eff) => {
-                        const isEffActive = sidechatActiveEffortValue === eff.id;
-                        return (
-                          <button
-                            key={eff.id}
-                            type="button"
-                            role="radio"
-                            aria-checked={isEffActive}
-                            data-testid={`sidechat-effort-${eff.id}`}
-                            data-active={isEffActive ? "true" : "false"}
-                            className="sidechat-effort-btn"
-                            onClick={() => {
-                              if (isSidechatCrossProviderTab) {
-                                setSidechatPendingEffortByProvider((prev) => ({
-                                  ...prev,
-                                  [activeSidechatTabProviderId]: eff.id,
-                                }));
-                              } else {
-                                void handleSwitchSidechatModel(
-                                  currentProvider,
-                                  currentModel,
-                                  eff.id,
-                                );
-                              }
-                            }}
-                          >
-                            {eff.label}
-                          </button>
-                        );
-                      })}
-                    </div>
+                    {activeSidechatEffortState.supportsEffort && sidechatEffortChoices.length > 0 ? (
+                      <div
+                        className="sidechat-effort-bar"
+                        data-testid="sidechat-effort-bar"
+                        role="radiogroup"
+                        aria-label="旁聊推理强度"
+                      >
+                        {sidechatEffortChoices.map((eff) => {
+                          const isEffActive = sidechatActiveEffortValue === eff.id;
+                          return (
+                            <button
+                              key={eff.id}
+                              type="button"
+                              role="radio"
+                              aria-checked={isEffActive}
+                              data-testid={`sidechat-effort-${eff.id}`}
+                              data-active={isEffActive ? "true" : "false"}
+                              className="sidechat-effort-btn"
+                              onClick={() => {
+                                if (isSidechatCrossProviderTab) {
+                                  setSidechatPendingEffortByProvider((prev) => ({
+                                    ...prev,
+                                    [activeSidechatTabProviderId]: eff.id,
+                                  }));
+                                } else {
+                                  void handleSwitchSidechatModel(
+                                    currentProvider,
+                                    currentModel,
+                                    eff.id,
+                                  );
+                                }
+                              }}
+                            >
+                              {eff.label}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    ) : (
+                      <div
+                        className="sidechat-effort-unsupported"
+                        data-testid="sidechat-effort-unsupported"
+                      >
+                        {activeSidechatEffortState.unsupportedReason === "model"
+                          ? "当前模型不支持调节推理深度"
+                          : "该 CLI 暂不支持调节推理深度"}
+                      </div>
+                    )}
                   </div>
                 </Popover.Content>
               </Popover.Portal>

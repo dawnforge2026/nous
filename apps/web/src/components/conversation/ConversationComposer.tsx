@@ -65,7 +65,7 @@ import {
   hasActiveExtraConfigOption,
   reconcileEffortForProvider,
   resolveCurrentProviderMode,
-  resolveEffortChoices,
+  resolveModelEffortState,
 } from "./useSessionNativeCapabilities.js";
 import type { ConversationTurn } from "../../lib/chat-stream.js";
 import {
@@ -128,6 +128,8 @@ export interface ModelGroupItem {
   provider?: string;
   providerLabel?: string;
   contextWindowTokens?: number;
+  supportedEfforts?: string[];
+  supportsEffort?: boolean;
 }
 
 export interface ProviderModelGroup {
@@ -135,6 +137,8 @@ export interface ProviderModelGroup {
   providerLabel: string;
   isCurrent: boolean;
   models: ModelGroupItem[];
+  availableEfforts?: string[];
+  supportsEffort?: boolean;
 }
 
 export interface UninstalledProviderItem {
@@ -667,15 +671,6 @@ export function ConversationComposer({
     () => hasActiveExtraConfigOption(extraConfigOptions),
     [extraConfigOptions],
   );
-  const effortChoices = useMemo(
-    () =>
-      resolveEffortChoices(
-        session.provider,
-        session.effort,
-        nativeCapabilities?.availableEfforts,
-      ),
-    [session.provider, session.effort, nativeCapabilities?.availableEfforts],
-  );
   const providerShortBadge = useMemo(
     () => formatProviderShortBadge(session.provider || nativeCapabilities?.provider),
     [session.provider, nativeCapabilities?.provider],
@@ -718,6 +713,45 @@ export function ConversationComposer({
     return groups;
   }, [modelGroups, session.provider]);
 
+  const currentProviderGroup = useMemo<ProviderModelGroup | undefined>(
+    () =>
+      effectiveProviderGroups.find(
+        (g) => normalizeProviderKey(g.providerId) === normalizeProviderKey(session.provider),
+      ) ?? effectiveProviderGroups.find((g) => g.isCurrent),
+    [effectiveProviderGroups, session.provider],
+  );
+
+  const activeSessionModelMeta = useMemo<ModelGroupItem | undefined>(() => {
+    const inGroup = currentProviderGroup?.models.find((m) => m.id === session.model);
+    if (inGroup) return inGroup;
+    return modelGroups.primary.find((m) => m.id === session.model);
+  }, [currentProviderGroup, modelGroups.primary, session.model]);
+
+  const activeSessionEffortState = useMemo(() => {
+    const capMatchesProvider =
+      nativeCapabilities &&
+      normalizeProviderKey(nativeCapabilities.provider) === normalizeProviderKey(session.provider);
+    return resolveModelEffortState({
+      provider: session.provider,
+      currentEffort: session.effort,
+      modelSupportedEfforts: activeSessionModelMeta?.supportedEfforts,
+      modelSupportsEffort: activeSessionModelMeta?.supportsEffort,
+      sessionAvailableEfforts: capMatchesProvider ? nativeCapabilities?.availableEfforts : undefined,
+      sessionSupportsEffort: capMatchesProvider ? nativeCapabilities?.supportsEffort : undefined,
+      providerAvailableEfforts: currentProviderGroup?.availableEfforts,
+      providerSupportsEffort: currentProviderGroup?.supportsEffort,
+      includeCurrentEffort: true,
+    });
+  }, [
+    session.provider,
+    session.effort,
+    activeSessionModelMeta?.supportedEfforts,
+    activeSessionModelMeta?.supportsEffort,
+    nativeCapabilities,
+    currentProviderGroup?.availableEfforts,
+    currentProviderGroup?.supportsEffort,
+  ]);
+
   const activeTabGroup = useMemo<ProviderModelGroup | undefined>(() => {
     const normSelected = normalizeProviderKey(selectedProviderTab);
     return (
@@ -731,21 +765,55 @@ export function ConversationComposer({
   const isCrossProviderPreview =
     normalizeProviderKey(activeTabProviderId) !== normalizeProviderKey(session.provider);
 
-  const activeTabEffortChoices = useMemo(() => {
-    if (!isCrossProviderPreview) return effortChoices;
-    return resolveEffortChoices(
-      activeTabProviderId,
-      pendingEffortByProvider[activeTabProviderId] ?? null,
-    );
-  }, [isCrossProviderPreview, effortChoices, activeTabProviderId, pendingEffortByProvider]);
+  const activeTabEffortState = useMemo(() => {
+    if (!isCrossProviderPreview) return activeSessionEffortState;
+    const allModelsExplicitlyUnsupported =
+      Boolean(activeTabGroup?.models.length) &&
+      activeTabGroup!.models.every(
+        (m) =>
+          m.supportsEffort === false ||
+          (Array.isArray(m.supportedEfforts) && m.supportedEfforts.length === 0),
+      );
+    return resolveModelEffortState({
+      provider: activeTabProviderId,
+      currentEffort: pendingEffortByProvider[activeTabProviderId] ?? null,
+      providerAvailableEfforts: activeTabGroup?.availableEfforts,
+      providerSupportsEffort:
+        activeTabGroup?.supportsEffort !== undefined
+          ? activeTabGroup.supportsEffort
+          : allModelsExplicitlyUnsupported
+            ? false
+            : undefined,
+      includeCurrentEffort: false,
+    });
+  }, [
+    isCrossProviderPreview,
+    activeSessionEffortState,
+    activeTabGroup,
+    activeTabProviderId,
+    pendingEffortByProvider,
+  ]);
+
+  const activeTabEffortChoices = activeTabEffortState.choices;
 
   const activeTabEffortValue = useMemo(() => {
     if (!isCrossProviderPreview) return session.effort;
     return (
       pendingEffortByProvider[activeTabProviderId] ??
-      reconcileEffortForProvider(session.effort, activeTabProviderId)
+      reconcileEffortForProvider(
+        session.effort,
+        activeTabProviderId,
+        activeTabEffortState.supportsEffort ? activeTabEffortChoices : [],
+      )
     );
-  }, [isCrossProviderPreview, session.effort, pendingEffortByProvider, activeTabProviderId]);
+  }, [
+    isCrossProviderPreview,
+    session.effort,
+    pendingEffortByProvider,
+    activeTabProviderId,
+    activeTabEffortState.supportsEffort,
+    activeTabEffortChoices,
+  ]);
 
   const visibleModelGroups = useMemo<ProviderModelGroup[]>(() => {
     const q = modelSearchQuery.trim().toLowerCase();
@@ -774,7 +842,10 @@ export function ConversationComposer({
   const handleSubmitCustomModel = () => {
     const nextModel = customModelInput.trim();
     if (!nextModel) return;
-    const nextEffort = isCrossProviderPreview ? activeTabEffortValue : undefined;
+    const nextEffort =
+      isCrossProviderPreview && activeTabEffortState.supportsEffort
+        ? activeTabEffortValue
+        : undefined;
     setModelMenuOpen(false);
     void onSwitchModel(nextModel, nextEffort, activeTabProviderId);
   };
@@ -2223,9 +2294,14 @@ export function ConversationComposer({
                       data-testid="composer-model-effort-trigger"
                       data-provider={session.provider}
                       data-model={session.model}
+                      data-supports-effort={activeSessionEffortState.supportsEffort ? "true" : "false"}
                       data-open={modelMenuOpen ? "true" : "false"}
                       className="nous-composer-pill nous-composer-model-pill"
-                      aria-label={`切换 Provider、模型与推理强度 (${providerShortBadge} · ${friendlyModelLabel} · ${session.effort})`}
+                      aria-label={
+                        activeSessionEffortState.supportsEffort
+                          ? `切换 Provider、模型与推理强度 (${providerShortBadge} · ${friendlyModelLabel} · ${session.effort})`
+                          : `切换 Provider 与模型 (${providerShortBadge} · ${friendlyModelLabel})`
+                      }
                     >
                       <span
                         data-testid="composer-provider-badge"
@@ -2237,8 +2313,12 @@ export function ConversationComposer({
                       <span className="nous-composer-model-label">
                         {friendlyModelLabel}
                       </span>
-                      <span className="nous-composer-pill-sep" aria-hidden="true">·</span>
-                      <span className="nous-composer-effort-label">{session.effort}</span>
+                      {activeSessionEffortState.supportsEffort && (
+                        <>
+                          <span className="nous-composer-pill-sep" aria-hidden="true">·</span>
+                          <span className="nous-composer-effort-label">{session.effort}</span>
+                        </>
+                      )}
                       {activeExtraConfigBadge && (
                         <span
                           data-testid="composer-extra-config-active-badge"
@@ -2392,11 +2472,22 @@ export function ConversationComposer({
                                       data-selected={isSelected ? "true" : "false"}
                                       className="nous-model-option"
                                       onClick={() => {
-                                        const targetEff = isCrossClick
+                                        const pendingEff = isCrossClick
                                           ? pendingEffortByProvider[targetProv]
                                           : undefined;
+                                        const targetAdvertised =
+                                          m.supportedEfforts !== undefined
+                                            ? m.supportedEfforts
+                                            : group.availableEfforts;
+                                        const reconciledEff = pendingEff
+                                          ? reconcileEffortForProvider(
+                                              pendingEff,
+                                              targetProv,
+                                              targetAdvertised,
+                                            )
+                                          : undefined;
                                         setModelMenuOpen(false);
-                                        void onSwitchModel(m.id, targetEff, targetProv);
+                                        void onSwitchModel(m.id, reconciledEff, targetProv);
                                       }}
                                     >
                                       <span className="nous-model-option-main">
@@ -2431,45 +2522,56 @@ export function ConversationComposer({
                         <div className="nous-model-effort-section">
                           <div className="nous-model-effort-head">
                             <span>推理强度 (Effort)</span>
-                            {isCrossProviderPreview && (
+                            {isCrossProviderPreview && activeTabEffortState.supportsEffort && (
                               <span className="nous-model-effort-target-tag">
                                 {formatProviderShortBadge(activeTabProviderId)} · 选模型后生效
                               </span>
                             )}
                           </div>
-                          <div
-                            className="nous-composer-effort-grid"
-                            data-testid="composer-effort-bar"
-                            role="radiogroup"
-                            aria-label="推理强度"
-                          >
-                            {activeTabEffortChoices.map((eff) => {
-                              const isEffActive = eff === activeTabEffortValue;
-                              return (
-                                <button
-                                  key={eff}
-                                  type="button"
-                                  role="radio"
-                                  aria-checked={isEffActive}
-                                  data-testid={`composer-effort-btn-${eff}`}
-                                  className="nous-composer-effort-btn"
-                                  data-active={isEffActive ? "true" : "false"}
-                                  onClick={() => {
-                                    if (isCrossProviderPreview) {
-                                      setPendingEffortByProvider((prev) => ({
-                                        ...prev,
-                                        [activeTabProviderId]: eff,
-                                      }));
-                                    } else {
-                                      void onSwitchModel(session.model, eff, session.provider);
-                                    }
-                                  }}
-                                >
-                                  {eff}
-                                </button>
-                              );
-                            })}
-                          </div>
+                          {activeTabEffortState.supportsEffort && activeTabEffortChoices.length > 0 ? (
+                            <div
+                              className="nous-composer-effort-grid"
+                              data-testid="composer-effort-bar"
+                              role="radiogroup"
+                              aria-label="推理强度"
+                            >
+                              {activeTabEffortChoices.map((eff) => {
+                                const isEffActive = eff === activeTabEffortValue;
+                                return (
+                                  <button
+                                    key={eff}
+                                    type="button"
+                                    role="radio"
+                                    aria-checked={isEffActive}
+                                    data-testid={`composer-effort-btn-${eff}`}
+                                    className="nous-composer-effort-btn"
+                                    data-active={isEffActive ? "true" : "false"}
+                                    onClick={() => {
+                                      if (isCrossProviderPreview) {
+                                        setPendingEffortByProvider((prev) => ({
+                                          ...prev,
+                                          [activeTabProviderId]: eff,
+                                        }));
+                                      } else {
+                                        void onSwitchModel(session.model, eff, session.provider);
+                                      }
+                                    }}
+                                  >
+                                    {eff}
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          ) : (
+                            <div
+                              className="nous-composer-effort-unsupported"
+                              data-testid="composer-effort-unsupported"
+                            >
+                              {activeTabEffortState.unsupportedReason === "model"
+                                ? "当前模型不支持调节推理深度"
+                                : "该 CLI 暂不支持调节推理深度"}
+                            </div>
+                          )}
                         </div>
 
                         {!isCrossProviderPreview && extraConfigOptions.length > 0 && (

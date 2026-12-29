@@ -63,6 +63,7 @@ export const NativeMetaEventSchema = z.object({
   extraConfigOptions: z.array(ProviderExtraConfigOptionSchema).optional(),
   availableModels: z.array(ProviderCapabilityModelOptionSchema).optional(),
   availableEfforts: z.array(z.string().min(1)).optional(),
+  supportsEffort: z.boolean().optional(),
   supportsCompact: z.boolean().optional(),
   goalState: SessionNativeGoalStateSchema.nullable().optional(),
   updatedAt: z.number().int().nonnegative(),

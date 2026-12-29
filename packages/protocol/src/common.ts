@@ -54,10 +54,15 @@ export type OsSandboxKind = z.infer<typeof OsSandboxKindSchema>;
 export const CowStrategySchema = z.enum(["apfs", "reflink", "none"]);
 export type CowStrategy = z.infer<typeof CowStrategySchema>;
 
+export const EffortLevelSchema = z.enum(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
+export type EffortLevel = z.infer<typeof EffortLevelSchema>;
+
 export const ProviderModelOptionSchema = z.object({
   id: z.string().min(1),
   label: z.string().min(1),
   contextWindowTokens: z.number().int().positive().optional(),
+  supportedEfforts: z.array(EffortLevelSchema).optional(),
+  supportsEffort: z.boolean().optional(),
 });
 export type ProviderModelOption = z.infer<typeof ProviderModelOptionSchema>;
 
@@ -85,9 +90,6 @@ export const ProviderCapabilitiesSchema = z.object({
   supportsNativeFork: z.boolean().optional(),
 });
 export type ProviderCapabilities = z.infer<typeof ProviderCapabilitiesSchema>;
-
-export const EffortLevelSchema = z.enum(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
-export type EffortLevel = z.infer<typeof EffortLevelSchema>;
 
 export const SessionStatusSchema = z.enum([
   "idle",
@@ -871,5 +873,7 @@ export const ProviderCatalogEntrySchema = z.object({
   defaultModel: z.string().min(1),
   models: z.array(ProviderModelOptionSchema),
   availableOnNodes: z.array(z.string()).default([]),
+  availableEfforts: z.array(EffortLevelSchema).optional(),
+  supportsEffort: z.boolean().optional(),
 });
 export type ProviderCatalogEntry = z.infer<typeof ProviderCatalogEntrySchema>;

@@ -56,7 +56,10 @@ import {
   extractExtraConfigOptionsFromAcp,
   extractGoalStateFromUpdate,
   extractModesFromAcp,
+  extractSupportsEffortFromAcp,
   isModeConfigOption,
+  isModelConfigOption,
+  normalizeCanonicalEffortList,
 } from "./native-capabilities.js";
 import {
   canUseNativeAcpFork,
@@ -3060,6 +3063,10 @@ export class AcpProviderAdapter {
     { entry: WarmProcessEntry; sessionId: string; turn: ActiveTurnContext }
   >();
   private readonly activeProbes = new Set<AbortController>();
+  private readonly discoveredModelEfforts = new Map<
+    string,
+    { supportedEfforts: EffortLevel[]; supportsEffort: boolean }
+  >();
   private nativeMetaListener?: (info: {
     provider: string;
     nativeSessionRef: string;
@@ -3132,6 +3139,9 @@ export class AcpProviderAdapter {
   public async probeNativeCapabilities(opts?: {
     cwd?: string;
     waitForCommandsMs?: number;
+    maxModelProbes?: number;
+    perModelProbeTimeoutMs?: number;
+    totalModelProbeBudgetMs?: number;
     signal?: AbortSignal;
   }): Promise<ProviderNativeCapabilitiesSnapshot | null> {
     if (opts?.signal?.aborted) return null;
@@ -3341,6 +3351,94 @@ export class AcpProviderAdapter {
 
       if (probeAc.signal.aborted) return null;
 
+      const extraConfigOptions = extractExtraConfigOptionsFromAcp(capturedConfigOptions);
+      const initialModels = extractAvailableModelsFromAcp(capturedConfigOptions);
+      const initialEfforts = extractAvailableEffortsFromAcp(capturedConfigOptions);
+      const initialSupportsEffort = extractSupportsEffortFromAcp(capturedConfigOptions);
+      const modelOpt = capturedConfigOptions.find(
+        (opt) => opt && opt.type === "select" && isModelConfigOption(opt),
+      );
+      const initialModelId =
+        modelOpt && modelOpt.type === "select" && typeof modelOpt.currentValue === "string"
+          ? modelOpt.currentValue.trim()
+          : "";
+
+      const perModelEfforts = new Map<
+        string,
+        { supportedEfforts: EffortLevel[]; supportsEffort: boolean }
+      >();
+      for (const m of initialModels) {
+        if (m.supportedEfforts !== undefined) {
+          perModelEfforts.set(m.id, {
+            supportedEfforts: [...m.supportedEfforts],
+            supportsEffort: m.supportsEffort ?? m.supportedEfforts.length > 0,
+          });
+        }
+      }
+      if (initialModelId && initialSupportsEffort !== undefined && !perModelEfforts.has(initialModelId)) {
+        perModelEfforts.set(initialModelId, {
+          supportedEfforts: [...initialEfforts],
+          supportsEffort: initialSupportsEffort,
+        });
+      }
+
+      // Bounded zero-token per-model effort discovery via standard `session/set_config_option(model)`
+      const maxModelProbes = Math.max(0, Math.min(24, Math.trunc(opts?.maxModelProbes ?? 12)));
+      const perModelProbeTimeoutMs = Math.max(
+        200,
+        Math.min(10_000, Math.trunc(opts?.perModelProbeTimeoutMs ?? 2_000)),
+      );
+      const totalModelProbeBudgetMs = Math.max(
+        500,
+        Math.min(20_000, Math.trunc(opts?.totalModelProbeBudgetMs ?? 6_000)),
+      );
+
+      if (
+        probeSessionId &&
+        !probeAc.signal.aborted &&
+        modelOpt &&
+        modelOpt.type === "select" &&
+        initialModels.length > 1 &&
+        maxModelProbes > 0
+      ) {
+        const probeCandidates = initialModels
+          .filter((m) => m.id !== initialModelId && !perModelEfforts.has(m.id))
+          .slice(0, maxModelProbes);
+        const probeDeadline = Date.now() + totalModelProbeBudgetMs;
+        for (const candidate of probeCandidates) {
+          if (probeAc.signal.aborted) break;
+          const remainingBudget = probeDeadline - Date.now();
+          if (remainingBudget <= 50) break;
+          try {
+            const setRes = await this.requestWithTimeoutAndAbort(
+              conn.agent.request(acp.methods.agent.session.setConfigOption, {
+                sessionId: probeSessionId,
+                configId: String(modelOpt.id),
+                value: candidate.id,
+              }),
+              {
+                label: "probe/session/setConfigOption",
+                timeoutMs: Math.min(perModelProbeTimeoutMs, remainingBudget),
+                signal: probeAc.signal,
+              },
+            );
+            const resRec = setRes as unknown as Record<string, unknown> | null | undefined;
+            const nextOpts = Array.isArray(resRec?.configOptions)
+              ? (resRec.configOptions as acp.SessionConfigOption[])
+              : capturedConfigOptions;
+            const mEfforts = extractAvailableEffortsFromAcp(nextOpts);
+            const mSupports = extractSupportsEffortFromAcp(nextOpts) ?? (mEfforts.length > 0);
+            perModelEfforts.set(candidate.id, {
+              supportedEfforts: mEfforts,
+              supportsEffort: mSupports,
+            });
+          } catch {
+            // Agent does not support live model switching or timed out; stop gracefully and keep provider-level efforts
+            break;
+          }
+        }
+      }
+
       if (supportsSessionClose && probeSessionId) {
         try {
           await this.requestWithTimeoutAndAbort(
@@ -3354,9 +3452,32 @@ export class AcpProviderAdapter {
         }
       }
 
-      const extraConfigOptions = extractExtraConfigOptionsFromAcp(capturedConfigOptions);
-      const availableModels = extractAvailableModelsFromAcp(capturedConfigOptions);
-      const availableEfforts = extractAvailableEffortsFromAcp(capturedConfigOptions);
+      for (const [modelId, meta] of perModelEfforts.entries()) {
+        this.discoveredModelEfforts.set(modelId, meta);
+      }
+
+      const availableModels = initialModels.map((m) => {
+        const discovered = perModelEfforts.get(m.id);
+        if (!discovered) return m;
+        return {
+          ...m,
+          supportedEfforts: [...discovered.supportedEfforts],
+          supportsEffort: discovered.supportsEffort,
+        };
+      });
+
+      const allDiscoveredEfforts: string[] = [...initialEfforts];
+      for (const meta of perModelEfforts.values()) {
+        allDiscoveredEfforts.push(...meta.supportedEfforts);
+      }
+      const aggregatedEfforts = normalizeCanonicalEffortList(allDiscoveredEfforts);
+      const providerSupportsEffort: boolean | undefined =
+        aggregatedEfforts.length > 0
+          ? true
+          : initialSupportsEffort === false || perModelEfforts.size > 0
+            ? false
+            : undefined;
+
       const snapshot = buildNativeCapabilitiesSnapshot({
         provider: this.config.id,
         source: "live",
@@ -3365,7 +3486,8 @@ export class AcpProviderAdapter {
         currentModeId: capturedCurrentModeId,
         extraConfigOptions,
         availableModels,
-        availableEfforts,
+        availableEfforts: aggregatedEfforts,
+        ...(providerSupportsEffort !== undefined ? { supportsEffort: providerSupportsEffort } : {}),
         ...(capturedGoalState !== undefined ? { goalState: capturedGoalState } : {}),
       });
 
@@ -3374,7 +3496,8 @@ export class AcpProviderAdapter {
         snapshot.availableModes.length > 0 ||
         snapshot.extraConfigOptions.length > 0 ||
         (snapshot.availableModels?.length ?? 0) > 0 ||
-        (snapshot.availableEfforts?.length ?? 0) > 0
+        (snapshot.availableEfforts?.length ?? 0) > 0 ||
+        snapshot.supportsEffort === false
       ) {
         this.latestProviderSnapshot = snapshot;
       }
@@ -6033,8 +6156,18 @@ export class AcpProviderAdapter {
     const modesState = entry.sessionModes.get(sessionId);
     const configOptions = entry.sessionConfigOptions.get(sessionId);
     const extraConfigOptions = extractExtraConfigOptionsFromAcp(configOptions);
-    const availableModels = extractAvailableModelsFromAcp(configOptions);
+    const rawModels = extractAvailableModelsFromAcp(configOptions);
+    const availableModels = rawModels.map((m) => {
+      const known = this.discoveredModelEfforts.get(m.id);
+      if (!known || m.supportedEfforts !== undefined) return m;
+      return {
+        ...m,
+        supportedEfforts: [...known.supportedEfforts],
+        supportsEffort: known.supportsEffort,
+      };
+    });
     const availableEfforts = extractAvailableEffortsFromAcp(configOptions);
+    const supportsEffort = extractSupportsEffortFromAcp(configOptions);
     const goalState = entry.sessionGoalState.get(sessionId);
     return buildNativeCapabilitiesSnapshot({
       provider: this.config.id,
@@ -6044,6 +6177,7 @@ export class AcpProviderAdapter {
       extraConfigOptions,
       availableModels,
       availableEfforts,
+      ...(supportsEffort !== undefined ? { supportsEffort } : {}),
       ...(goalState !== undefined ? { goalState } : {}),
     });
   }
@@ -6066,6 +6200,7 @@ export class AcpProviderAdapter {
       ...(snapshot.availableEfforts && snapshot.availableEfforts.length > 0
         ? { availableEfforts: snapshot.availableEfforts }
         : {}),
+      ...(snapshot.supportsEffort !== undefined ? { supportsEffort: snapshot.supportsEffort } : {}),
       supportsCompact: snapshot.supportsCompact,
       ...(snapshot.goalState !== undefined ? { goalState: snapshot.goalState } : {}),
       updatedAt: snapshot.updatedAt,
@@ -6179,6 +6314,33 @@ export class AcpProviderAdapter {
   ): void {
     if (!configOptions || configOptions.length === 0) return;
     entry.sessionConfigOptions.set(sessionId, configOptions);
+
+    const extractedModels = extractAvailableModelsFromAcp(configOptions);
+    for (const m of extractedModels) {
+      if (m.supportedEfforts !== undefined) {
+        this.discoveredModelEfforts.set(m.id, {
+          supportedEfforts: [...m.supportedEfforts],
+          supportsEffort: m.supportsEffort ?? m.supportedEfforts.length > 0,
+        });
+      }
+    }
+    const activeModelOpt = configOptions.find(
+      (o) => o && o.type === "select" && isModelConfigOption(o),
+    );
+    const activeModelId =
+      activeModelOpt &&
+      activeModelOpt.type === "select" &&
+      typeof activeModelOpt.currentValue === "string"
+        ? activeModelOpt.currentValue.trim()
+        : "";
+    const activeSupportsEffort = extractSupportsEffortFromAcp(configOptions);
+    if (activeModelId && activeSupportsEffort !== undefined) {
+      const activeEfforts = extractAvailableEffortsFromAcp(configOptions);
+      this.discoveredModelEfforts.set(activeModelId, {
+        supportedEfforts: activeEfforts,
+        supportsEffort: activeSupportsEffort,
+      });
+    }
 
     const hasEffortOption = configOptions.some((o) => {
       const id = String(o.id ?? "");
@@ -6342,6 +6504,15 @@ export class AcpProviderAdapter {
       (v) => v.value.toLowerCase() === lower || v.name?.toLowerCase() === lower,
     );
     if (ci) return ci.value;
+    // Map off <-> none when agent uses alternate naming
+    if (lower === "off") {
+      const noneAlias = flatValues.find((v) => v.value.toLowerCase() === "none");
+      if (noneAlias) return noneAlias.value;
+    }
+    if (lower === "none") {
+      const offAlias = flatValues.find((v) => v.value.toLowerCase() === "off");
+      if (offAlias) return offAlias.value;
+    }
     // Map xhigh / max when agent uses alternate naming
     if (lower === "xhigh") {
       const xhighAlias = flatValues.find((v) =>
