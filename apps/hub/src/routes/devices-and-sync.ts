@@ -2,7 +2,7 @@ import { randomBytes } from "node:crypto";
 import { networkInterfaces, type NetworkInterfaceInfo } from "node:os";
 import type { Context, Hono } from "hono";
 import { verifyDevicePairing } from "@nous/cloud-relay";
-import { GuardrailError, hashClientDeviceToken } from "@nous/core-engine";
+import { GuardrailError, hashClientDeviceToken, type SessionRecord } from "@nous/core-engine";
 import {
   CreatePairingTicketInputSchema,
   isLoopbackHostname,
@@ -705,7 +705,10 @@ export function registerDevicesAndSyncRoutes(app: Hono, ctx: HubContext): void {
 
     const bots: ReturnType<typeof ctx.orchestrator.listBots> = [];
     const nodes: ReturnType<typeof ctx.orchestrator.listNodes> = [];
-    const sessions: ReturnType<typeof ctx.orchestrator.listSessions> = [];
+    const rawUpsertedSessions: SessionRecord[] = [];
+    const sessions: Array<
+      (SessionRecord & { activeTurnStartedAt?: number }) | ReturnType<typeof trimSessionForMobile>
+    > = [];
     const workstreams: ReturnType<typeof ctx.orchestrator.listWorkstreams> = [];
     const deletes: Array<{ entityType: SyncEntityType; entityId: string }> = [];
 
@@ -738,8 +741,7 @@ export function registerDevicesAndSyncRoutes(app: Hono, ctx: HubContext): void {
       } else if (item.entityType === "session") {
         const sess = ctx.orchestrator.getSession(item.entityId);
         if (sess) {
-          const merged = ctx.services.turnLifecycle.mergeLiveSessionUsage(sess);
-          sessions.push(mobileView ? trimSessionForMobile(merged) : merged);
+          rawUpsertedSessions.push(sess);
         } else {
           deletes.push({ entityType: "session", entityId: item.entityId });
         }
@@ -751,6 +753,26 @@ export function registerDevicesAndSyncRoutes(app: Hono, ctx: HubContext): void {
         } else {
           deletes.push({ entityType: "workstream", entityId: item.entityId });
         }
+      }
+    }
+
+    if (rawUpsertedSessions.length > 0) {
+      const enrichedSessions = ctx.orchestrator.attachSessionDerivedStates(rawUpsertedSessions);
+      const activeIds = enrichedSessions
+        .filter(
+          (s) =>
+            s.status === "running" ||
+            s.status === "awaiting_approval" ||
+            s.status === "checkpointing",
+        )
+        .map((s) => s.id);
+      const activeStarts = ctx.orchestrator.getActiveTurnStartedAtMap(activeIds);
+      for (const sess of enrichedSessions) {
+        const merged = ctx.services.turnLifecycle.mergeLiveSessionUsage(sess);
+        const startedAt = activeStarts.get(sess.id);
+        const hydrated =
+          startedAt !== undefined ? { ...merged, activeTurnStartedAt: startedAt } : merged;
+        sessions.push(mobileView ? trimSessionForMobile(hydrated) : hydrated);
       }
     }
 

@@ -67,6 +67,7 @@ function ConversationStageInner({
   eventTick,
   lastEventSessionId,
   reconnectTick,
+  cronEventTick = 0,
   highlightTurnIndex = null,
   topBarLeftInset = 0,
   isMacOverlay = false,
@@ -125,7 +126,7 @@ function ConversationStageInner({
     liveAvailableModels: nativeCaps.capabilities?.provider === session.provider ? nativeCaps.capabilities?.availableModels : undefined,
     liveAvailableEfforts: nativeCaps.capabilities?.provider === session.provider ? nativeCaps.capabilities?.availableEfforts : undefined,
     liveSupportsEffort: nativeCaps.capabilities?.provider === session.provider ? nativeCaps.capabilities?.supportsEffort : undefined,
-    reconnectTick, supportsCompact: nativeCaps.supportsCompact,
+    reconnectTick, cronEventTick, supportsCompact: nativeCaps.supportsCompact,
     hasPlanMode: nativeCaps.hasPlanMode, onTriggerCompact: nativeCaps.handleTriggerCompact,
     onTogglePlanMode: nativeCaps.handleTogglePlanMode, onSetMode: nativeCaps.handleSetMode,
   });

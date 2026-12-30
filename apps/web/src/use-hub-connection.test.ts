@@ -150,6 +150,7 @@ const apiMocks = vi.hoisted(() => {
       activeToken = null;
       persistedUrl = null;
       this.fetchHubBootstrap.mockReset();
+      this.fetchSyncDelta.mockReset();
       this.hubFetch.mockReset();
       this.authenticateHubSession.mockReset();
       this.logoutHubSession.mockReset();
@@ -160,6 +161,7 @@ const apiMocks = vi.hoisted(() => {
     defaultHubBaseUrl: vi.fn(() => "http://hub-a.test"),
     deriveHubDisplayName: vi.fn((url: string) => url.replace(/^https?:\/\//, "")),
     fetchHubBootstrap: vi.fn(),
+    fetchSyncDelta: vi.fn(),
     getHubApiToken: vi.fn(() => activeToken),
     setHubApiToken: vi.fn((tok: string | null) => {
       activeToken = tok;
@@ -183,6 +185,7 @@ vi.mock("./lib/api.js", () => ({
   defaultHubBaseUrl: apiMocks.defaultHubBaseUrl,
   deriveHubDisplayName: apiMocks.deriveHubDisplayName,
   fetchHubBootstrap: apiMocks.fetchHubBootstrap,
+  fetchSyncDelta: apiMocks.fetchSyncDelta,
   getHubApiToken: apiMocks.getHubApiToken,
   hubFetch: apiMocks.hubFetch,
   isCrossOriginHub: apiMocks.isCrossOriginHub,
@@ -207,6 +210,7 @@ vi.mock("./lib/tauri-bridge.js", () => ({
 }));
 
 import { useHubConnection } from "./hooks/useHubConnection.js";
+import { resolveActiveSessionWakeup } from "./components/conversation/helpers.js";
 
 interface Deferred<T> {
   promise: Promise<T>;
@@ -257,9 +261,10 @@ function makeSession(id: string, title: string): SessionSummary {
   };
 }
 
-function makeBootstrap(hubLabel: string): HubBootstrapResponse {
+function makeBootstrap(hubLabel: string, latestSyncSeq?: number): HubBootstrapResponse {
   return {
     authenticated: true,
+    ...(latestSyncSeq !== undefined ? { latestSyncSeq } : {}),
     nodes: [{ id: `node_${hubLabel}`, name: `Node ${hubLabel}` } as unknown as NodeSummary],
     bots: [{ id: `bot_${hubLabel}`, name: `Bot ${hubLabel}` } as unknown as BotSummary],
     sessions: [makeSession(`sess_${hubLabel}`, `Session ${hubLabel}`)],
@@ -559,5 +564,146 @@ describe("useHubConnection: Cross-Hub Isolation, Unsaved Draft Guard, Auth & War
     expect(harness.state.nodes.map((n) => n.id)).toEqual(["node_A"]);
     expect(toastSpies.error).toHaveBeenCalledTimes(1);
     expect(String(toastSpies.error.mock.calls[0]?.[0])).toContain("已保留当前在线连接");
+  });
+
+  it("seeds appliedSyncSeq from bootstrap.latestSyncSeq and NEVER lets noteSyncSeq pre-advance fetchSyncDelta cursor", async () => {
+    const waitingSession: SessionSummary = {
+      ...makeSession("sess_wakeup", "Wakeup Session"),
+      derivedState: "waiting_wakeup",
+      pendingWakeupsCount: 1,
+      nextWakeupAt: Date.now() + 60_000,
+    };
+    const clearedSession: SessionSummary = {
+      ...makeSession("sess_wakeup", "Wakeup Session"),
+      derivedState: "idle",
+      pendingWakeupsCount: 0,
+      nextWakeupAt: null,
+    };
+
+    const bootA: HubBootstrapResponse = {
+      ...makeBootstrap("A", 10),
+      sessions: [waitingSession],
+    };
+    apiMocks.fetchHubBootstrap.mockResolvedValue(bootA);
+    stubDefaultSecondaryResponses();
+
+    apiMocks.fetchSyncDelta.mockImplementation(async (_base: string, afterSyncSeq: number) => {
+      if (afterSyncSeq === 10) {
+        return {
+          reset: false,
+          latestSyncSeq: 12,
+          hasMore: false,
+          upserts: {
+            bots: [],
+            nodes: [],
+            sessions: [clearedSession],
+            workstreams: [],
+          },
+          deletes: [],
+          inbox: null,
+        };
+      }
+      return {
+        reset: false,
+        latestSyncSeq: afterSyncSeq,
+        hasMore: false,
+        upserts: {
+          bots: [],
+          nodes: [],
+          sessions: [],
+          workstreams: [],
+        },
+        deletes: [],
+        inbox: null,
+      };
+    });
+
+    const harness = mountUseHubConnection();
+    await harness.flush();
+    expect(harness.state.connState).toBe("connected");
+    expect(harness.state.sessions[0]?.derivedState).toBe("waiting_wakeup");
+    expect(harness.state.sessions[0]?.pendingWakeupsCount).toBe(1);
+
+    // Simulate incoming `/ws/ui` hello & durable frames reporting post-mutation syncSeq = 12 BEFORE delta fetch!
+    harness.state.noteSyncSeq(11);
+    harness.state.noteSyncSeq(12);
+
+    let appliedSummary: { sessionUpsertCount: number; sessionDeleteCount: number } | null = null;
+    const outcome = await harness.state.applySyncDelta(undefined, {
+      onAppliedSummary: (summary) => {
+        appliedSummary = summary;
+      },
+    });
+    await harness.flush();
+
+    expect(outcome).toBe("applied");
+    // CRITICAL INVARIANT: fetchSyncDelta MUST have been called with seeded applied cursor 10, NOT 12!
+    expect(apiMocks.fetchSyncDelta).toHaveBeenCalledTimes(1);
+    expect(apiMocks.fetchSyncDelta).toHaveBeenCalledWith("http://hub-a.test", 10, { limit: 200 });
+    expect(appliedSummary).toEqual({ sessionUpsertCount: 1, sessionDeleteCount: 0 });
+    // Session derivedState transitioned cleanly from waiting_wakeup -> idle
+    expect(harness.state.sessions[0]?.derivedState).toBe("idle");
+    expect(harness.state.sessions[0]?.pendingWakeupsCount).toBe(0);
+    expect(harness.state.sessions[0]?.nextWakeupAt).toBeNull();
+
+    // Next applySyncDelta MUST start from 12 (advanced only after previous HTTP delta merged)
+    apiMocks.fetchSyncDelta.mockClear();
+    harness.state.noteSyncSeq(15);
+    const secondOutcome = await harness.state.applySyncDelta(undefined, {
+      onAppliedSummary: (summary) => {
+        appliedSummary = summary;
+      },
+    });
+    expect(secondOutcome).toBe("applied");
+    expect(apiMocks.fetchSyncDelta).toHaveBeenCalledWith("http://hub-a.test", 12, { limit: 200 });
+    expect(appliedSummary).toEqual({ sessionUpsertCount: 0, sessionDeleteCount: 0 });
+
+    // refreshAll() with a stale lower latestSyncSeq MUST NEVER regress appliedSyncSeq backward
+    apiMocks.fetchHubBootstrap.mockResolvedValueOnce({
+      ...makeBootstrap("A", 8),
+      sessions: [clearedSession],
+    });
+    await harness.state.refreshAll();
+    await harness.flush();
+    apiMocks.fetchSyncDelta.mockClear();
+    await harness.state.applySyncDelta();
+    expect(apiMocks.fetchSyncDelta).toHaveBeenCalledWith("http://hub-a.test", 12, { limit: 200 });
+  });
+
+  it("clears activeSessionWakeup immediately when pendingWakeupsCount === 0 and derivedState !== waiting_wakeup", () => {
+    const staleJob: CronJobRecord = {
+      id: "cj_stale",
+      name: "Stale wakeup",
+      scheduleMode: "once",
+      cronExpr: "",
+      kind: "turn",
+      sessionId: "s1",
+      enabled: true,
+      runAt: Date.now() + 60_000,
+      firedAt: null,
+      createdAt: Date.now() - 10_000,
+    };
+    expect(
+      resolveActiveSessionWakeup({
+        sessionWakeups: [staleJob],
+        pendingWakeupsCount: 0,
+        nextWakeupAt: staleJob.runAt,
+        derivedState: "idle",
+      }),
+    ).toBeNull();
+
+    expect(
+      resolveActiveSessionWakeup({
+        sessionWakeups: [staleJob],
+        pendingWakeupsCount: 1,
+        nextWakeupAt: staleJob.runAt,
+        derivedState: "waiting_wakeup",
+      }),
+    ).toEqual({
+      id: "cj_stale",
+      name: "Stale wakeup",
+      runAt: staleJob.runAt,
+      count: 1,
+    });
   });
 });

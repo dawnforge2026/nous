@@ -76,6 +76,7 @@ export interface SplitSessionPaneProps {
   eventTick: number;
   lastEventSessionId: string | null;
   reconnectTick: number;
+  cronEventTick?: number;
   onFocusPane: () => void;
   onSwapPanes: () => void;
   onPromoteToPrimary: () => void;
@@ -119,6 +120,7 @@ function SplitSessionPaneInner({
   eventTick,
   lastEventSessionId,
   reconnectTick,
+  cronEventTick = 0,
   onFocusPane,
   onSwapPanes,
   onPromoteToPrimary,
@@ -317,6 +319,7 @@ function SplitSessionPaneInner({
             eventTick={eventTick}
             lastEventSessionId={lastEventSessionId}
             reconnectTick={reconnectTick}
+            cronEventTick={cronEventTick}
             highlightTurnIndex={null}
             topBarLeftInset={0}
             isMacOverlay={false}

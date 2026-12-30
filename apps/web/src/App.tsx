@@ -380,7 +380,7 @@ function AppShell() {
       lastEventSessionId={ws.lastEventSessionId}
       workstreamEventTick={ws.workstreamEventTick}
       lastEventWorkstreamId={ws.lastEventWorkstreamId}
-      reconnectTick={ws.reconnectTick}
+      reconnectTick={ws.reconnectTick} cronEventTick={ws.cronEventTick}
       knowledgeDirtyRef={nav.knowledgeDirtyRef}
       workstreamDirtyRef={nav.workstreamDirtyRef}
       onOpenMobileDrawer={() => setMobileDrawerOpen(true)}

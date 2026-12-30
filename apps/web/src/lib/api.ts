@@ -3643,6 +3643,7 @@ export async function deleteNode(
 export interface HubBootstrapPayload {
   authenticated: boolean;
   webBundleId?: string | null;
+  latestSyncSeq?: number;
   nodes: NodeSummary[];
   bots: BotSummary[];
   sessions: SessionSummary[];
