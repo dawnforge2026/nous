@@ -24,6 +24,11 @@ const ReviewDraftBodySchema = z.object({
   removeInvariantIds: z.array(z.string().min(1)).optional(),
 });
 
+const ReflectionRunBodySchema = z.object({
+  dryRun: z.boolean().optional(),
+  lookbackDays: z.number().int().min(1).max(30).optional(),
+});
+
 function handleKnowledgeError(err: unknown) {
   if (err instanceof KnowledgeGuardError) {
     const status =
@@ -303,16 +308,95 @@ export function registerKnowledgeRoutes(app: Hono, ctx: HubContext): void {
         }
         staleInvariantDays = Math.floor(parsed);
       }
-      const baseDiagnostics = ctx.knowledge.diagnose({ staleInvariantDays });
+      const { baseDiagnostics, memoryDiagnostics, health } =
+        ctx.services.sleepReflection.computeHealthReport({ staleInvariantDays });
+      const honestHealthy =
+        health.score >= 60 && baseDiagnostics.invalidSkills.length === 0;
       return c.json({
         ...baseDiagnostics,
-        memoryDiagnostics: ctx.services.memory.buildMemoryDiagnostics(),
+        healthy: honestHealthy,
+        ok: honestHealthy,
+        memoryDiagnostics,
+        healthScore: health.score,
+        healthGrade: health.grade,
+        healthKpis: health.kpis,
+        healthWarnings: health.warnings,
       });
     } catch (err) {
       const mapped = handleKnowledgeError(err);
       if (mapped) return c.json(mapped.body, mapped.status);
       throw err;
     }
+  });
+
+  app.get("/api/v1/knowledge/health", (c) => {
+    try {
+      const rawStaleDays = c.req.query("staleDays");
+      let staleInvariantDays = 90;
+      if (rawStaleDays !== undefined && rawStaleDays !== "") {
+        const parsed = Number(rawStaleDays);
+        if (!Number.isFinite(parsed) || parsed < 1) {
+          return c.json(
+            { error: "VALIDATION_ERROR", message: `Invalid staleDays: "${rawStaleDays}"` },
+            400,
+          );
+        }
+        staleInvariantDays = Math.floor(parsed);
+      }
+      const { baseDiagnostics, memoryDiagnostics, health } =
+        ctx.services.sleepReflection.computeHealthReport({ staleInvariantDays });
+      const healthy = health.score >= 60 && baseDiagnostics.invalidSkills.length === 0;
+      return c.json({
+        healthy,
+        ...health,
+        diagnostics: {
+          ...baseDiagnostics,
+          healthy,
+          memoryDiagnostics,
+        },
+      });
+    } catch (err) {
+      const mapped = handleKnowledgeError(err);
+      if (mapped) return c.json(mapped.body, mapped.status);
+      throw err;
+    }
+  });
+
+  app.post("/api/v1/knowledge/reflection/run", async (c) => {
+    try {
+      const rawBody = await c.req.json().catch(() => ({}));
+      const parsed = ReflectionRunBodySchema.parse(rawBody ?? {});
+      const result = await ctx.services.sleepReflection.runReflection({
+        dryRun: parsed.dryRun,
+        lookbackDays: parsed.lookbackDays,
+        triggerReason: parsed.dryRun ? "manual_dry_run" : "manual",
+      });
+      return c.json(result);
+    } catch (err) {
+      const mapped = handleKnowledgeError(err);
+      if (mapped) return c.json(mapped.body, mapped.status);
+      throw err;
+    }
+  });
+
+  app.get("/api/v1/knowledge/reflection/runs", (c) => {
+    const rawLimit = c.req.query("limit");
+    let limit = 20;
+    if (rawLimit !== undefined && rawLimit !== "") {
+      const parsed = Number(rawLimit);
+      if (!Number.isFinite(parsed) || parsed < 1) {
+        return c.json(
+          { error: "VALIDATION_ERROR", message: `Invalid limit: "${rawLimit}"` },
+          400,
+        );
+      }
+      limit = Math.min(200, Math.floor(parsed));
+    }
+    const runs = ctx.orchestrator.listKnowledgeReflectionRuns(limit);
+    return c.json({
+      config: ctx.services.sleepReflection.getConfig(),
+      runs,
+    });
   });
 
   app.post("/api/v1/knowledge/invariants/verify", async (c) => {

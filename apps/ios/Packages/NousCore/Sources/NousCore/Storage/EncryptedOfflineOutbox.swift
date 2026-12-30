@@ -141,10 +141,14 @@ public actor EncryptedOfflineOutbox {
         }
 
         queue.append(mutation)
-        queue.sort { lhs, rhs in
-            if lhs.createdAtMs != rhs.createdAtMs { return lhs.createdAtMs < rhs.createdAtMs }
-            return lhs.id.uuidString < rhs.id.uuidString
-        }
+        queue = queue.enumerated()
+            .sorted { lhs, rhs in
+                if lhs.element.createdAtMs != rhs.element.createdAtMs {
+                    return lhs.element.createdAtMs < rhs.element.createdAtMs
+                }
+                return lhs.offset < rhs.offset
+            }
+            .map(\.element)
         if queue.count > Self.maxPendingPerHub {
             queue = Array(queue.suffix(Self.maxPendingPerHub))
         }

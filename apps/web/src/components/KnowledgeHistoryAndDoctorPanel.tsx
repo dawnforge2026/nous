@@ -21,17 +21,22 @@ import {
 } from "lucide-react";
 import {
   deleteMemoryCard,
+  fetchKnowledgeReflectionRuns,
+  fetchLiveStateBoards,
   hubFetch,
   HubApiError,
+  triggerKnowledgeReflectionRun,
   type KnowledgeCommitDiff,
   type KnowledgeDiagnosticsResult,
   type KnowledgeHistoryEntry,
   type KnowledgeHistoryResponse,
   type KnowledgeMemoryExpiredDiagnostic,
   type KnowledgeMemoryStaleDiagnostic,
+  type KnowledgeReflectionRunRecord,
   type KnowledgeRevertResult,
   type KnowledgeStaleInvariantDiagnostic,
   type KnowledgeVerifyInvariantResult,
+  type LiveStateBoardRecord,
   type MemoryCardCategory,
   type MemoryCardScope,
 } from "../lib/api.js";
@@ -206,6 +211,9 @@ export function KnowledgeHistoryAndDoctorPanel({
   const [doctorError, setDoctorError] = useState<string | null>(null);
   const [verifyingKey, setVerifyingKey] = useState<string | null>(null);
   const [deletingMemoryKey, setDeletingMemoryKey] = useState<string | null>(null);
+  const [stateBoards, setStateBoards] = useState<LiveStateBoardRecord[]>([]);
+  const [reflectionRuns, setReflectionRuns] = useState<KnowledgeReflectionRunRecord[]>([]);
+  const [reflectionRunning, setReflectionRunning] = useState<boolean>(false);
 
   const effectiveFilterPath =
     filterByActiveFile && activeFilePath && !activeFilePath.startsWith("external/")
@@ -268,15 +276,23 @@ export function KnowledgeHistoryAndDoctorPanel({
     setDoctorLoading(true);
     setDoctorError(null);
     try {
-      const res = await hubFetch<KnowledgeDiagnosticsResult>(
-        targetHubUrl,
-        "/api/v1/knowledge/diagnostics?staleDays=90",
-        { signal: ctrl.signal },
-      );
+      const [res, boardsRes, runsRes] = await Promise.all([
+        hubFetch<KnowledgeDiagnosticsResult>(
+          targetHubUrl,
+          "/api/v1/knowledge/diagnostics?staleDays=90",
+          { signal: ctrl.signal },
+        ),
+        fetchLiveStateBoards(targetHubUrl, { signal: ctrl.signal }).catch(() => [] as LiveStateBoardRecord[]),
+        fetchKnowledgeReflectionRuns(targetHubUrl, { limit: 10, signal: ctrl.signal }).catch(
+          () => ({ runs: [] as KnowledgeReflectionRunRecord[] }),
+        ),
+      ]);
       if (ctrl.signal.aborted || seq !== doctorSeqRef.current || hubUrlRef.current !== targetHubUrl) {
         return;
       }
       setDiagnostics(res);
+      setStateBoards(boardsRes);
+      setReflectionRuns(runsRes.runs ?? []);
     } catch (err) {
       if (ctrl.signal.aborted || seq !== doctorSeqRef.current || hubUrlRef.current !== targetHubUrl) {
         return;
@@ -478,6 +494,36 @@ export function KnowledgeHistoryAndDoctorPanel({
       }
     },
     [hubUrl, deletingMemoryKey, confirm, onMutated, loadDiagnostics, loadHistory],
+  );
+
+  const handleTriggerReflection = useCallback(
+    async (dryRun: boolean) => {
+      if (reflectionRunning) return;
+      setReflectionRunning(true);
+      setDoctorError(null);
+      try {
+        const res = await triggerKnowledgeReflectionRun(hubUrl, { dryRun });
+        toast.success(
+          dryRun
+            ? `睡眠反思 Dry-Run 完成：发现 ${res.run.clustersFound} 个聚类`
+            : `睡眠反思完成：提案 ${res.run.draftsProposed} · 自动补丁 ${res.run.patchesAutoApplied} · 门禁拦截 ${res.run.draftsRejectedByGate}`,
+        );
+        onMutated?.();
+        await Promise.all([loadDiagnostics(), loadHistory()]);
+      } catch (err) {
+        const msg =
+          err instanceof HubApiError
+            ? err.message
+            : err instanceof Error
+              ? err.message
+              : "触发睡眠反思失败";
+        setDoctorError(msg);
+        toast.error(msg);
+      } finally {
+        setReflectionRunning(false);
+      }
+    },
+    [hubUrl, reflectionRunning, onMutated, loadDiagnostics, loadHistory],
   );
 
   const totalIssues = countDiagnosticsIssues(diagnostics);
@@ -1123,6 +1169,335 @@ export function KnowledgeHistoryAndDoctorPanel({
                       </span>
                     )}
                   </div>
+                </section>
+
+                {/* Honest 0-100 Knowledge Health Score & 6-KPI Strip */}
+                <section
+                  data-testid="knowledge-health-score"
+                  style={{
+                    border: "1px solid var(--border-hairline)",
+                    borderRadius: "var(--radius-md)",
+                    background: "var(--bg-surface)",
+                    padding: "13px 15px",
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 10,
+                  }}
+                >
+                  <div
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 10,
+                      flexWrap: "wrap",
+                    }}
+                  >
+                    <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                      <Sliders size={15} color="var(--accent-primary)" />
+                      <strong style={{ fontSize: 13.5 }}>知识健康度评分 (Health Score)</strong>
+                    </div>
+                    <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                      <span
+                        data-testid="knowledge-health-score-value"
+                        className={`ui-badge mono ${
+                          (diagnostics.healthScore ?? 100) >= 75
+                            ? "ui-badge-ok"
+                            : (diagnostics.healthScore ?? 100) >= 60
+                              ? "ui-badge-warn"
+                              : "ui-badge-danger"
+                        }`}
+                        style={{ fontSize: 12, fontWeight: 700 }}
+                      >
+                        {diagnostics.healthScore ?? (diagnostics.healthy ? 100 : 50)} / 100 · Grade{" "}
+                        {diagnostics.healthGrade ?? (diagnostics.healthy ? "A" : "D")}
+                      </span>
+                    </div>
+                  </div>
+
+                  {diagnostics.healthKpis && (
+                    <div
+                      style={{
+                        display: "grid",
+                        gridTemplateColumns: "repeat(auto-fit, minmax(130px, 1fr))",
+                        gap: 8,
+                      }}
+                    >
+                      <div
+                        style={{
+                          padding: "8px 10px",
+                          borderRadius: "var(--radius-sm)",
+                          background: "var(--bg-canvas)",
+                          border: "1px solid var(--border-hairline)",
+                        }}
+                      >
+                        <div style={{ fontSize: 11, color: "var(--text-muted)" }}>提案采纳率</div>
+                        <div className="mono" style={{ fontSize: 13, fontWeight: 650, marginTop: 2 }}>
+                          {diagnostics.healthKpis.draftApprovalYield === null
+                            ? "N/A"
+                            : `${Math.round(diagnostics.healthKpis.draftApprovalYield * 100)}%`}
+                        </div>
+                      </div>
+                      <div
+                        style={{
+                          padding: "8px 10px",
+                          borderRadius: "var(--radius-sm)",
+                          background: "var(--bg-canvas)",
+                          border: "1px solid var(--border-hairline)",
+                        }}
+                      >
+                        <div style={{ fontSize: 11, color: "var(--text-muted)" }}>14d 记忆活跃率</div>
+                        <div className="mono" style={{ fontSize: 13, fontWeight: 650, marginTop: 2 }}>
+                          {Math.round(diagnostics.healthKpis.memoryActiveUtilizationRate * 100)}%
+                        </div>
+                      </div>
+                      <div
+                        style={{
+                          padding: "8px 10px",
+                          borderRadius: "var(--radius-sm)",
+                          background: "var(--bg-canvas)",
+                          border: "1px solid var(--border-hairline)",
+                        }}
+                      >
+                        <div style={{ fontSize: 11, color: "var(--text-muted)" }}>14d Skill 命中率</div>
+                        <div className="mono" style={{ fontSize: 13, fontWeight: 650, marginTop: 2 }}>
+                          {Math.round(diagnostics.healthKpis.skillTriggerCoverageRate * 100)}%
+                        </div>
+                      </div>
+                      <div
+                        style={{
+                          padding: "8px 10px",
+                          borderRadius: "var(--radius-sm)",
+                          background: "var(--bg-canvas)",
+                          border: "1px solid var(--border-hairline)",
+                        }}
+                      >
+                        <div style={{ fontSize: 11, color: "var(--text-muted)" }}>整合有效信号率</div>
+                        <div className="mono" style={{ fontSize: 13, fontWeight: 650, marginTop: 2 }}>
+                          {diagnostics.healthKpis.consolidatorSignalRate === null
+                            ? "N/A"
+                            : `${Math.round(diagnostics.healthKpis.consolidatorSignalRate * 100)}%`}
+                        </div>
+                      </div>
+                      <div
+                        style={{
+                          padding: "8px 10px",
+                          borderRadius: "var(--radius-sm)",
+                          background: "var(--bg-canvas)",
+                          border: "1px solid var(--border-hairline)",
+                        }}
+                      >
+                        <div style={{ fontSize: 11, color: "var(--text-muted)" }}>L4 截断 Bot</div>
+                        <div className="mono" style={{ fontSize: 13, fontWeight: 650, marginTop: 2 }}>
+                          {diagnostics.healthKpis.l4TruncationBots}
+                        </div>
+                      </div>
+                      <div
+                        style={{
+                          padding: "8px 10px",
+                          borderRadius: "var(--radius-sm)",
+                          background: "var(--bg-canvas)",
+                          border: "1px solid var(--border-hairline)",
+                        }}
+                      >
+                        <div style={{ fontSize: 11, color: "var(--text-muted)" }}>臃肿 Skill (&gt;6KB)</div>
+                        <div className="mono" style={{ fontSize: 13, fontWeight: 650, marginTop: 2 }}>
+                          {diagnostics.healthKpis.bloatedSkills}
+                        </div>
+                      </div>
+                    </div>
+                  )}
+
+                  {diagnostics.healthWarnings && diagnostics.healthWarnings.length > 0 && (
+                    <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                      {diagnostics.healthWarnings.map((w, idx) => (
+                        <div
+                          key={idx}
+                          style={{
+                            fontSize: 12,
+                            color: "var(--status-warn)",
+                            display: "flex",
+                            alignItems: "center",
+                            gap: 6,
+                          }}
+                        >
+                          <AlertTriangle size={12} style={{ flexShrink: 0 }} />
+                          <span>{w}</span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </section>
+
+                {/* Live State Boards (Volatile SQLite TTL Boards) */}
+                <section
+                  data-testid="knowledge-state-boards"
+                  style={{
+                    border: "1px solid var(--border-hairline)",
+                    borderRadius: "var(--radius-md)",
+                    background: "var(--bg-surface)",
+                    padding: "13px 15px",
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 8,
+                  }}
+                >
+                  <div
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 8,
+                    }}
+                  >
+                    <div style={{ display: "flex", alignItems: "center", gap: 7, fontWeight: 650, fontSize: 13.5 }}>
+                      <Layers size={15} color="var(--accent-primary)" />
+                      <span>活跃状态看板 (Live State Boards · {stateBoards.length})</span>
+                    </div>
+                    {diagnostics.healthKpis && (
+                      <span className="ui-badge mono">
+                        Open Seeds: {diagnostics.healthKpis.openSkillSeeds}
+                      </span>
+                    )}
+                  </div>
+                  {stateBoards.length === 0 ? (
+                    <div style={{ fontSize: 12, color: "var(--text-muted)" }}>
+                      暂无活跃 TTL 状态看板（易变任务进度不会污染 Git 记忆库）。
+                    </div>
+                  ) : (
+                    <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                      {stateBoards.map((board) => (
+                        <div
+                          key={board.id}
+                          data-testid="knowledge-state-board-item"
+                          style={{
+                            padding: "8px 10px",
+                            borderRadius: "var(--radius-sm)",
+                            border: "1px solid var(--border-hairline)",
+                            background: "var(--bg-canvas)",
+                            display: "flex",
+                            alignItems: "center",
+                            justifyContent: "space-between",
+                            gap: 8,
+                            flexWrap: "wrap",
+                          }}
+                        >
+                          <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                            <span className="ui-badge">
+                              {formatScopeLabel(board.scope)}
+                              {board.scopeId ? ` · ${board.scopeId}` : ""}
+                            </span>
+                            <code className="mono" style={{ fontSize: 12, fontWeight: 650 }}>
+                              {board.key}
+                            </code>
+                            <span style={{ fontSize: 12, color: "var(--text-secondary)" }}>
+                              {board.summary}
+                            </span>
+                          </div>
+                          <span className="ui-badge mono" style={{ fontSize: 10.5 }}>
+                            TTL {board.ttlDays}d
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </section>
+
+                {/* Nightly Sleep Reflection & Skill Crystallizer */}
+                <section
+                  data-testid="knowledge-reflection-panel"
+                  style={{
+                    border: "1px solid var(--border-hairline)",
+                    borderRadius: "var(--radius-md)",
+                    background: "var(--bg-surface)",
+                    padding: "13px 15px",
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 10,
+                  }}
+                >
+                  <div
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 10,
+                      flexWrap: "wrap",
+                    }}
+                  >
+                    <div style={{ display: "flex", alignItems: "center", gap: 7, fontWeight: 650, fontSize: 13.5 }}>
+                      <Brain size={15} color="var(--accent-primary)" />
+                      <span>夜间睡眠反思与技能结晶 (Sleep Reflection)</span>
+                    </div>
+                    <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                      <button
+                        type="button"
+                        className="ui-btn ui-btn-xs"
+                        data-testid="knowledge-reflection-dryrun-btn"
+                        disabled={reflectionRunning}
+                        onClick={() => void handleTriggerReflection(true)}
+                      >
+                        <span>{reflectionRunning ? "运行中..." : "Dry-Run 预览"}</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="ui-btn ui-btn-primary ui-btn-xs"
+                        data-testid="knowledge-reflection-run-btn"
+                        disabled={reflectionRunning}
+                        onClick={() => void handleTriggerReflection(false)}
+                      >
+                        <span>{reflectionRunning ? "运行中..." : "立即反思"}</span>
+                      </button>
+                    </div>
+                  </div>
+                  {reflectionRuns.length === 0 ? (
+                    <div style={{ fontSize: 12, color: "var(--text-muted)" }}>
+                      暂无反思运行记录。点击「Dry-Run 预览」或「立即反思」执行跨会话模式聚类与 6 道质量门禁验证。
+                    </div>
+                  ) : (
+                    <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                      {reflectionRuns.slice(0, 8).map((run) => (
+                        <div
+                          key={run.id}
+                          data-testid="knowledge-reflection-run-item"
+                          style={{
+                            padding: "8px 10px",
+                            borderRadius: "var(--radius-sm)",
+                            border: "1px solid var(--border-hairline)",
+                            background: "var(--bg-canvas)",
+                            display: "flex",
+                            alignItems: "center",
+                            justifyContent: "space-between",
+                            gap: 8,
+                            flexWrap: "wrap",
+                            fontSize: 12,
+                          }}
+                        >
+                          <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                            <span
+                              className={`ui-badge ${
+                                run.status === "succeeded"
+                                  ? "ui-badge-ok"
+                                  : run.status === "failed"
+                                    ? "ui-badge-danger"
+                                    : ""
+                              }`}
+                            >
+                              {run.status}
+                            </span>
+                            <span className="mono">{run.triggerReason}</span>
+                            <span className="ui-badge mono">聚类 {run.clustersFound}</span>
+                            <span className="ui-badge mono">提案 {run.draftsProposed}</span>
+                            <span className="ui-badge mono">补丁 {run.patchesAutoApplied}</span>
+                            <span className="ui-badge mono">门禁拦截 {run.draftsRejectedByGate}</span>
+                          </div>
+                          <span style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                            {run.durationMs}ms · {formatRelativeCommitTime(run.createdAt)}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
                 </section>
 
                 {isHealthyOverall && (

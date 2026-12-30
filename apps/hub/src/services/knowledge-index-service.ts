@@ -18,6 +18,7 @@ import {
   redactSecrets,
   searchKnowledgeIndex,
   toBotSlug,
+  tokenizeBilingualText,
   toProjectSlug,
   type BotKnowledgeTarget,
   type KnowledgeEmbeddingClient,
@@ -33,6 +34,10 @@ import {
   type SkillIndexEntry,
 } from "@nous/protocol";
 import type { HubContext } from "../context.js";
+import {
+  GENERIC_SKILL_REF_TOKENS,
+  MEGA_SKILL_REFERENCE_THRESHOLD,
+} from "./context-compiler.js";
 
 const MAX_SKILL_SECTIONS_PER_SKILL = 24;
 const MAX_SKILL_SECTION_CHARS = 2048;
@@ -910,10 +915,27 @@ export class KnowledgeIndexService {
     const statsByCardKey = new Map(
       this.ctx.orchestrator.listMemoryCardStats().map((s) => [s.cardKey, s]),
     );
+    const utilityByKindKey = new Map<string, { utilityScore: number; totalInjections: number; userCorrected: number }>();
+    try {
+      for (const u of this.ctx.orchestrator.getKnowledgeItemUtilities()) {
+        utilityByKindKey.set(`${u.itemKind}:${u.itemKey}`, {
+          utilityScore: u.utilityScore,
+          totalInjections: u.totalInjections,
+          userCorrected: u.userCorrected,
+        });
+      }
+    } catch {
+      // Utility attribution lookup is best-effort
+    }
 
     // Expand query using configured + built-in technical alias groups
     const expanded = expandQueryWithAliases(trimmedQuery, this.searchConfig.aliasGroups);
     const queryLower = trimmedQuery.toLowerCase();
+    const specificQueryTokens = new Set(
+      tokenizeBilingualText(trimmedQuery).tokens.filter(
+        (t) => t.length >= 2 && !GENERIC_SKILL_REF_TOKENS.has(t),
+      ),
+    );
 
     // ---- Signal 1: Lexical BM25 (SQLite FTS5 trigram + Calibrated Bilingual BM25) ----
     const ftsMatches = this.ctx.orchestrator.searchKnowledgeChunksFts(expanded.expandedTokens, {
@@ -1129,6 +1151,39 @@ export class KnowledgeIndexService {
       if ((ch.docKind === "skill" || ch.docKind === "skill_ref") && refCount > 10) {
         const dilution = 1 / (1 + 0.35 * Math.log2(refCount / 8));
         rrfScore = Math.round(rrfScore * dilution * 1000) / 1000;
+      }
+
+      // Mega-skill `skill_ref` noise guard: suppress generic single-token ref matches
+      if (ch.docKind === "skill_ref" && refCount > MEGA_SKILL_REFERENCE_THRESHOLD) {
+        const refToks = new Set(
+          tokenizeBilingualText(`${ch.refPath.replace(/\.md$/i, "")} ${ch.sectionTitle}`).tokens.filter(
+            (t) => t.length >= 2 && !GENERIC_SKILL_REF_TOKENS.has(t),
+          ),
+        );
+        let specificOverlap = 0;
+        for (const qt of specificQueryTokens) {
+          if (refToks.has(qt)) specificOverlap += 1;
+        }
+        if (specificOverlap < 2) {
+          continue;
+        }
+      }
+
+      // Closed-loop Utility Attribution ranking multiplier (bounded 0.80..1.35)
+      const attrLookupKey =
+        ch.docKind === "memory" && memCard
+          ? `memory:${buildMemoryCardStatKey(memCard.scope, memCard.scopeId, memCard.category, memCard.key)}`
+          : ch.docKind === "skill" || ch.docKind === "skill_ref"
+            ? `skill:${ch.name}`
+            : null;
+      if (attrLookupKey) {
+        const util = utilityByKindKey.get(attrLookupKey);
+        if (util && util.totalInjections > 0) {
+          // Neutral at ~0.35 utilityScore; penalizes high user_corrected down to 0.80, boosts high helped/prevented up to 1.35
+          const clampedUtil = Math.max(0, Math.min(2.0, util.utilityScore));
+          const multiplier = Math.max(0.8, Math.min(1.35, 0.8 + 0.275 * clampedUtil));
+          rrfScore = Math.round(rrfScore * multiplier * 1000) / 1000;
+        }
       }
 
       // Bonus for exact memory card key/name match against query

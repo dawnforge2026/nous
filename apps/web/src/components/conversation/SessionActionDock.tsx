@@ -1350,6 +1350,62 @@ export const SessionActionDock = memo(function SessionActionDock({
                   </span>
                 </div>
 
+                {(activeItem.draft.qualityReport || activeItem.draft.draftMode === "patch") && (
+                  <div
+                    data-testid="draft-quality-report"
+                    style={{
+                      padding: "6px 9px",
+                      borderRadius: "var(--radius-sm)",
+                      background: "var(--bg-canvas)",
+                      border: "1px solid var(--border-hairline)",
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: 5,
+                      fontSize: 11.5,
+                    }}
+                  >
+                    <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                      {activeItem.draft.qualityReport && (
+                        <span
+                          className={`ui-badge ${
+                            activeItem.draft.qualityReport.passed ? "ui-badge-ok" : "ui-badge-danger"
+                          }`}
+                        >
+                          {activeItem.draft.qualityReport.passed ? "6-Gate Passed" : "Gate Rejected"}
+                        </span>
+                      )}
+                      {activeItem.draft.draftMode === "patch" && (
+                        <span className="ui-badge ui-badge-warn">
+                          Patch{activeItem.draft.targetSkillName ? `: ${activeItem.draft.targetSkillName}` : ""}
+                        </span>
+                      )}
+                      {activeItem.draft.qualityReport?.shadowReplay && (
+                        <span className="ui-badge mono">
+                          TP {Math.round(activeItem.draft.qualityReport.shadowReplay.tpRecall * 100)}% · FP{" "}
+                          {Math.round(activeItem.draft.qualityReport.shadowReplay.fpRate * 100)}%
+                        </span>
+                      )}
+                    </div>
+                    {activeItem.draft.qualityReport?.unifiedDiff && (
+                      <pre
+                        className="mono"
+                        style={{
+                          margin: 0,
+                          maxHeight: 100,
+                          overflow: "auto",
+                          fontSize: 11,
+                          padding: 6,
+                          borderRadius: "var(--radius-sm)",
+                          background: "var(--bg-subtle)",
+                          whiteSpace: "pre-wrap",
+                        }}
+                      >
+                        {activeItem.draft.qualityReport.unifiedDiff}
+                      </pre>
+                    )}
+                  </div>
+                )}
+
                 <div
                   style={{
                     maxHeight: 160,

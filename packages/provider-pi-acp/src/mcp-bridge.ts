@@ -84,6 +84,10 @@ function buildToolExposureMap(
   return map;
 }
 
+export type PiMcpServerConfig =
+  | McpServerConfig
+  | (Omit<Extract<McpServerConfig, { url: string }>, "type"> & { type: "sse" });
+
 /**
  * Converts an ACP `McpServer` entry into a Pi 1.12 in-memory `McpServerConfig`.
  *
@@ -94,11 +98,12 @@ function buildToolExposureMap(
  *   in ACP-provided values can never execute commands or expand environment variables.
  * - Provenance-verified Nous Hub HTTP MCP servers receive a generous timeout (`>= 1800s` default)
  *   so human L2 approvals and `nous_ask_decision` waits do not time out at Pi's 60s default.
+ * - Preserves `type: "sse"` when incoming ACP `McpServer` explicitly specifies `type === "sse"`.
  */
 export function convertAcpMcpServerToPiConfig(
   srv: acp.McpServer,
   opts: PiMcpBridgeOptions,
-): { name: string; config: McpServerConfig } | null {
+): { name: string; config: PiMcpServerConfig } | null {
   const raw = srv as unknown as Record<string, unknown>;
   const name = typeof raw.name === "string" ? raw.name.trim() : "";
   if (!name) return null;
@@ -109,6 +114,8 @@ export function convertAcpMcpServerToPiConfig(
 
   if (typeof raw.url === "string" && raw.url.trim().length > 0) {
     const url = raw.url.trim();
+    const transportType: "http" | "sse" =
+      typeof raw.type === "string" && raw.type.trim().toLowerCase() === "sse" ? "sse" : "http";
     const rawHeaders: Record<string, string> = {};
     const escapedHeaders: Record<string, string> = {};
     if (Array.isArray(raw.headers)) {
@@ -137,7 +144,7 @@ export function convertAcpMcpServerToPiConfig(
     }
 
     const isVerifiedHub = isVerifiedHubMcpServer(name, {
-      type: "http",
+      type: transportType,
       url,
       headers: rawHeaders,
     });
@@ -147,8 +154,8 @@ export function convertAcpMcpServerToPiConfig(
         DEFAULT_HUB_MCP_TIMEOUT_SECONDS)
       : (explicitRawTimeout ?? resolvePositiveTimeoutSeconds(opts.defaultMcpTimeoutSeconds));
 
-    const config: McpServerConfig = {
-      type: "http",
+    const config: PiMcpServerConfig = {
+      type: transportType,
       url,
       enabled: true,
       exposure,

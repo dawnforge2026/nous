@@ -168,6 +168,7 @@ import {
   type AcpWarmPoolDiagnostics,
   type ActiveRunReport,
   type ApprovalDecision,
+  type ProviderNativeCapabilitiesSnapshot,
   type ApprovalRequest,
   type ApprovalRiskTier,
   type ApprovalRulesConfig,
@@ -289,12 +290,19 @@ export interface NodeAgentOptions {
   providerQuotaOptions?: Partial<ProbeNodeProviderQuotaOptions>;
   /** Enable zero-token background native capabilities probing after Hub registration (default true). */
   probeProvidersOnStartup?: boolean;
-  /** Per-provider timeout in ms for background native capabilities probing (default 12_000). */
+  /** Per-provider timeout in ms for background native capabilities probing (default 30_000). */
   providerProbeTimeoutMs?: number;
+  /** Max concurrent background native capability probes on startup (default 4, clamped 1..8). */
+  providerProbeConcurrency?: number;
+  /** Delay in ms before the single bounded retry for a timed-out startup probe (default 2_000). */
+  providerProbeRetryDelayMs?: number;
   /** Max same-turn `[SYSTEM_POLICY_RECOVERY]` attempts for distinct policy rejections (default 2, clamped to 0..3). */
   maxPolicyRecoveriesPerTurn?: number;
 }
 
+export const DEFAULT_PROVIDER_PROBE_TIMEOUT_MS = 30_000;
+const DEFAULT_PROVIDER_PROBE_CONCURRENCY = 4;
+const DEFAULT_PROVIDER_PROBE_RETRY_DELAY_MS = 2_000;
 const DEFAULT_APPROVAL_TIMEOUT_MS = 310_000;
 const MAX_FENCED_GENERATIONS = 1024;
 const DEFAULT_OFFLINE_BUFFER_TTL_MS = 10 * 60_000;
@@ -627,10 +635,21 @@ export class NodeAgent {
   private readonly nativeRefToSessionId = new Map<string, string>();
   /** Tracks last known permission level per Hub session ID so `session.set_config_option` enforces L0 fail-closed. */
   private readonly sessionPermissionLevels = new Map<string, PermissionLevel>();
+  /** Tracks per-nativeSessionRef poolKey parameters (`additionalReadDirs`, `suppressCliBypass`) so `session.fork` reuses the exact warm worker pool. */
+  private readonly nativeRefPoolContext = new Map<
+    string,
+    { additionalReadDirs?: string[]; suppressCliBypass: boolean }
+  >();
   /** Providers that have already reported live native capabilities in this NodeAgent lifetime. */
   private readonly probedNativeProviders = new Set<string>();
+  /** Providers that have already had their single bounded timeout retry scheduled. */
+  private readonly retriedProbeProviders = new Set<string>();
+  private readonly probeRetryTimers = new Set<NodeJS.Timeout>();
+  private readonly probeRetryPromises = new Set<Promise<void>>();
   private readonly probeProvidersOnStartup: boolean;
   private readonly providerProbeTimeoutMs: number;
+  private readonly providerProbeConcurrency: number;
+  private readonly providerProbeRetryDelayMs: number;
   private readonly prewarmProvidersOnStartup: boolean;
   private bootPrewarmTriggered = false;
   private bootPrewarmPromise: Promise<void> | null = null;
@@ -724,8 +743,16 @@ export class NodeAgent {
     this.probeProvidersOnStartup = opts.probeProvidersOnStartup ?? true;
     this.prewarmProvidersOnStartup = opts.prewarmProvidersOnStartup ?? true;
     this.providerProbeTimeoutMs = Math.max(
-      500,
-      Math.trunc(opts.providerProbeTimeoutMs ?? 12_000),
+      50,
+      Math.trunc(opts.providerProbeTimeoutMs ?? DEFAULT_PROVIDER_PROBE_TIMEOUT_MS),
+    );
+    this.providerProbeConcurrency = Math.max(
+      1,
+      Math.min(8, Math.trunc(opts.providerProbeConcurrency ?? DEFAULT_PROVIDER_PROBE_CONCURRENCY)),
+    );
+    this.providerProbeRetryDelayMs = Math.max(
+      0,
+      Math.trunc(opts.providerProbeRetryDelayMs ?? DEFAULT_PROVIDER_PROBE_RETRY_DELAY_MS),
     );
     if (opts.acpWarmPool instanceof AcpWarmPool) {
       this.acpWarmPool = opts.acpWarmPool;
@@ -989,9 +1016,89 @@ export class NodeAgent {
     this.adapters.set(cfg.id, adapter);
   }
 
+  private hasUsefulNativeCapabilities(
+    snapshot: ProviderNativeCapabilitiesSnapshot | null | undefined,
+  ): snapshot is ProviderNativeCapabilitiesSnapshot {
+    return Boolean(
+      snapshot &&
+        (snapshot.availableCommands.length > 0 ||
+          snapshot.availableModes.length > 0 ||
+          snapshot.extraConfigOptions.length > 0 ||
+          (snapshot.availableModels?.length ?? 0) > 0 ||
+          (snapshot.availableEfforts?.length ?? 0) > 0 ||
+          snapshot.supportsEffort === false),
+    );
+  }
+
+  private async probeSingleProviderNativeCapabilities(
+    providerId: string,
+    adapter: AcpProviderAdapter,
+    probeCwd: string,
+    parentSignal: AbortSignal,
+  ): Promise<"ok" | "timeout" | "failed" | "skipped"> {
+    if (this.stopped || parentSignal.aborted || !this.isConnected) {
+      return "skipped";
+    }
+    if (this.probedNativeProviders.has(providerId)) {
+      return "skipped";
+    }
+    if (typeof adapter.probeNativeCapabilities !== "function") {
+      return "skipped";
+    }
+    const existingCached =
+      typeof adapter.getCachedNativeCapabilities === "function"
+        ? adapter.getCachedNativeCapabilities()
+        : null;
+    if (this.hasUsefulNativeCapabilities(existingCached)) {
+      this.probedNativeProviders.add(providerId);
+      return "ok";
+    }
+
+    const providerAc = new AbortController();
+    let timedOut = false;
+    const onParentAbort = () => providerAc.abort();
+    parentSignal.addEventListener("abort", onParentAbort, { once: true });
+    const timeoutTimer = setTimeout(() => {
+      timedOut = true;
+      providerAc.abort();
+    }, this.providerProbeTimeoutMs);
+    timeoutTimer.unref?.();
+
+    try {
+      const snapshot = await adapter.probeNativeCapabilities({
+        cwd: probeCwd,
+        signal: providerAc.signal,
+      });
+      if (this.hasUsefulNativeCapabilities(snapshot)) {
+        this.probedNativeProviders.add(providerId);
+        if (this.isConnected && !this.stopped && !parentSignal.aborted) {
+          this.sendJson({
+            jsonrpc: "2.0",
+            priority: "normal",
+            method: "session.native_meta",
+            params: {
+              nodeId: this.identity.nodeId,
+              snapshot,
+            },
+          });
+        }
+        return "ok";
+      }
+      return timedOut ? "timeout" : "failed";
+    } catch {
+      // Non-fatal: unauthenticated or unavailable CLIs fall back cleanly
+      return timedOut ? "timeout" : "failed";
+    } finally {
+      clearTimeout(timeoutTimer);
+      parentSignal.removeEventListener("abort", onParentAbort);
+    }
+  }
+
   /**
    * Non-blocking zero-token background probe of registered ACP providers after Hub registration.
-   * Skips providers already probed successfully in this NodeAgent lifetime and aborts cleanly on `stop()`.
+   * Probes providers concurrently with bounded parallelism so one slow/broken CLI never stalls
+   * sibling providers, schedules one bounded retry for timed-out providers, skips already-probed
+   * providers, and aborts cleanly on `stop()`.
    */
   public probeProvidersNativeCapabilitiesInBackground(): Promise<void> {
     if (this.probeInFlight || this.stopped || !this.isConnected) {
@@ -1003,73 +1110,67 @@ export class NodeAgent {
 
     const run = (async () => {
       const probeCwd = this.allowedRoots[0] ?? process.cwd();
-      for (const [providerId, adapter] of [...this.adapters.entries()]) {
-        if (this.stopped || probeAc.signal.aborted || !this.isConnected) {
-          break;
-        }
-        if (this.probedNativeProviders.has(providerId)) {
-          continue;
-        }
-        if (typeof adapter.probeNativeCapabilities !== "function") {
-          continue;
-        }
-        const existingCached =
-          typeof adapter.getCachedNativeCapabilities === "function"
-            ? adapter.getCachedNativeCapabilities()
-            : null;
-        if (
-          existingCached &&
-          (existingCached.availableCommands.length > 0 ||
-            existingCached.availableModes.length > 0 ||
-            existingCached.extraConfigOptions.length > 0 ||
-            (existingCached.availableModels?.length ?? 0) > 0 ||
-            (existingCached.availableEfforts?.length ?? 0) > 0 ||
-            existingCached.supportsEffort === false)
-        ) {
-          this.probedNativeProviders.add(providerId);
-          continue;
-        }
+      const entries = [...this.adapters.entries()];
+      if (entries.length === 0) return;
 
-        const providerAc = new AbortController();
-        const onParentAbort = () => providerAc.abort();
-        probeAc.signal.addEventListener("abort", onParentAbort, { once: true });
-        const timeoutTimer = setTimeout(() => providerAc.abort(), this.providerProbeTimeoutMs);
-        timeoutTimer.unref?.();
+      const concurrency = Math.min(this.providerProbeConcurrency, entries.length);
+      let nextIdx = 0;
 
-        try {
-          const snapshot = await adapter.probeNativeCapabilities({
-            cwd: probeCwd,
-            signal: providerAc.signal,
-          });
-          if (
-            snapshot &&
-            (snapshot.availableCommands.length > 0 ||
-              snapshot.availableModes.length > 0 ||
-              snapshot.extraConfigOptions.length > 0 ||
-              (snapshot.availableModels?.length ?? 0) > 0 ||
-              (snapshot.availableEfforts?.length ?? 0) > 0 ||
-              snapshot.supportsEffort === false)
-          ) {
-            this.probedNativeProviders.add(providerId);
-            if (this.isConnected && !this.stopped && !probeAc.signal.aborted) {
-              this.sendJson({
-                jsonrpc: "2.0",
-                priority: "normal",
-                method: "session.native_meta",
-                params: {
-                  nodeId: this.identity.nodeId,
-                  snapshot,
-                },
-              });
-            }
+      const worker = async (): Promise<void> => {
+        while (nextIdx < entries.length) {
+          if (this.stopped || probeAc.signal.aborted || !this.isConnected) {
+            return;
           }
-        } catch {
-          // Non-fatal: unauthenticated or unavailable CLIs fall back cleanly
-        } finally {
-          clearTimeout(timeoutTimer);
-          probeAc.signal.removeEventListener("abort", onParentAbort);
+          const currentIdx = nextIdx;
+          nextIdx += 1;
+          const [providerId, adapter] = entries[currentIdx]!;
+          const outcome = await this.probeSingleProviderNativeCapabilities(
+            providerId,
+            adapter,
+            probeCwd,
+            probeAc.signal,
+          );
+          if (
+            outcome === "timeout" &&
+            !this.stopped &&
+            !probeAc.signal.aborted &&
+            this.isConnected &&
+            !this.probedNativeProviders.has(providerId) &&
+            !this.retriedProbeProviders.has(providerId)
+          ) {
+            this.retriedProbeProviders.add(providerId);
+            const retryTimer = setTimeout(() => {
+              this.probeRetryTimers.delete(retryTimer);
+              if (
+                this.stopped ||
+                this.shutdownAbort.signal.aborted ||
+                !this.isConnected ||
+                this.probedNativeProviders.has(providerId)
+              ) {
+                return;
+              }
+              const latestAdapter = this.adapters.get(providerId);
+              if (!latestAdapter) return;
+              const retryPromise = this.probeSingleProviderNativeCapabilities(
+                providerId,
+                latestAdapter,
+                probeCwd,
+                this.shutdownAbort.signal,
+              )
+                .then(() => undefined)
+                .catch(() => undefined)
+                .finally(() => {
+                  this.probeRetryPromises.delete(retryPromise);
+                });
+              this.probeRetryPromises.add(retryPromise);
+            }, this.providerProbeRetryDelayMs);
+            retryTimer.unref?.();
+            this.probeRetryTimers.add(retryTimer);
+          }
         }
-      }
+      };
+
+      await Promise.all(Array.from({ length: concurrency }, () => worker()));
     })().finally(() => {
       this.probeInFlight = false;
       if (this.probeAbortController === probeAc) {
@@ -1309,6 +1410,10 @@ export class NodeAgent {
     this.stopped = true;
     this.shutdownAbort.abort();
     this.probeAbortController?.abort();
+    for (const timer of this.probeRetryTimers) {
+      clearTimeout(timer);
+    }
+    this.probeRetryTimers.clear();
     for (const waiter of this.readyWaiters.splice(0)) {
       waiter.reject(new Error(`NodeAgent ${this.identity.nodeId} stopped before connecting`));
     }
@@ -1344,6 +1449,12 @@ export class NodeAgent {
     this.registered = false;
     if (this.probePromise) {
       await Promise.race([this.probePromise, new Promise((r) => setTimeout(r, 3000))]);
+    }
+    if (this.probeRetryPromises.size > 0) {
+      await Promise.race([
+        Promise.allSettled([...this.probeRetryPromises]),
+        new Promise((r) => setTimeout(r, 3000)),
+      ]);
     }
     if (this.bootPrewarmPromise) {
       await Promise.race([this.bootPrewarmPromise, new Promise((r) => setTimeout(r, 3000))]);
@@ -1482,12 +1593,18 @@ export class NodeAgent {
             | undefined
         )?.reconcile;
         if (reconcile) {
+          const staleRunIds = new Set<string>(
+            reconcile.staleRunsToCancel?.map((s) => s.runId) ?? [],
+          );
           const deadRuns = new Set<string>([
             ...(reconcile.retiredRunIds ?? []),
-            ...(reconcile.staleRunsToCancel?.map((s) => s.runId) ?? []),
+            ...staleRunIds,
           ]);
           if (deadRuns.size > 0) {
             this.rejectPendingApprovals((entry) => deadRuns.has(entry.runId));
+            for (const deadRunId of staleRunIds) {
+              this.activeRuns.get(deadRunId)?.abort.abort();
+            }
             for (const deadRunId of deadRuns) {
               this.bufferedRuns.delete(deadRunId);
             }
@@ -2485,15 +2602,33 @@ export class NodeAgent {
             });
           };
 
+          const turnPoolContext = {
+            ...(parsed.additionalReadDirs && parsed.additionalReadDirs.length > 0
+              ? { additionalReadDirs: [...parsed.additionalReadDirs] }
+              : {}),
+            suppressCliBypass,
+          };
+          const recordNativeRefContext = (ref: string | undefined) => {
+            if (!ref || !ref.trim()) return;
+            this.nativeRefToSessionId.set(ref, parsed.sessionId);
+            this.nativeRefPoolContext.set(ref, turnPoolContext);
+          };
+
           if (parsed.nativeSessionRef) {
-            this.nativeRefToSessionId.set(parsed.nativeSessionRef, parsed.sessionId);
+            recordNativeRefContext(parsed.nativeSessionRef);
           }
           this.sessionPermissionLevels.set(parsed.sessionId, parsed.permissionLevel);
           let accumulatedUsage: UsageEvent | null = null;
           let heldDoneEvent: DoneEvent | null = null;
+          let terminalEventEmitted = false;
+          const emitFinalDone = (event: DoneEvent, fallbackRef?: string) => {
+            if (terminalEventEmitted) return;
+            terminalEventEmitted = true;
+            forwardTurnEvent(buildFinalDoneEvent(event, fallbackRef));
+          };
 
           runState.completion = (async () => {
-            await adapter.runTurn({
+            const turnResult = await adapter.runTurn({
               runId: parsed.runId,
               cwd: parsed.cwd,
               prompt: parsed.userPrompt,
@@ -2517,7 +2652,7 @@ export class NodeAgent {
               signal: abort.signal,
               onEvent: (event) => {
                 if (event.type === "native_meta" && event.nativeSessionRef) {
-                  this.nativeRefToSessionId.set(event.nativeSessionRef, parsed.sessionId);
+                  recordNativeRefContext(event.nativeSessionRef);
                 } else if (event.type === "tool_start") {
                   thinkingTimer.closeSegment();
                   if (isToolCallMutating({ name: event.name, toolCategory: event.toolCategory })) {
@@ -2532,7 +2667,7 @@ export class NodeAgent {
                   return;
                 } else if (event.type === "done") {
                   if (event.nativeSessionRef) {
-                    this.nativeRefToSessionId.set(event.nativeSessionRef, parsed.sessionId);
+                    recordNativeRefContext(event.nativeSessionRef);
                   }
                   const shouldAttemptRecovery =
                     this.maxPolicyRecoveriesPerTurn > 0 &&
@@ -2549,8 +2684,10 @@ export class NodeAgent {
                     forwardTurnEvent(accumulatedUsage);
                     accumulatedUsage = null;
                   }
-                  forwardTurnEvent(buildFinalDoneEvent(event));
+                  emitFinalDone(event);
                   return;
+                } else if (event.type === "error") {
+                  terminalEventEmitted = true;
                 }
                 forwardTurnEvent(event);
               },
@@ -2603,6 +2740,10 @@ export class NodeAgent {
                     prompt: recoveryPrompt,
                     model: parsed.model,
                     effort: parsed.effort,
+                    ...(parsed.modeId ? { modeId: parsed.modeId } : {}),
+                    ...(parsed.extraConfigOptions
+                      ? { extraConfigOptions: parsed.extraConfigOptions }
+                      : {}),
                     nativeSessionRef: nextNativeSessionRef,
                     permissionLevel: parsed.permissionLevel,
                     acpPermissionPolicy: effectiveAcpPolicy,
@@ -2615,7 +2756,7 @@ export class NodeAgent {
                     signal: abort.signal,
                     onEvent: (event) => {
                       if (event.type === "native_meta" && event.nativeSessionRef) {
-                        this.nativeRefToSessionId.set(event.nativeSessionRef, parsed.sessionId);
+                        recordNativeRefContext(event.nativeSessionRef);
                       } else if (event.type === "tool_start") {
                         thinkingTimer.closeSegment();
                         if (
@@ -2635,7 +2776,7 @@ export class NodeAgent {
                         return;
                       } else if (event.type === "done") {
                         if (event.nativeSessionRef) {
-                          this.nativeRefToSessionId.set(event.nativeSessionRef, parsed.sessionId);
+                          recordNativeRefContext(event.nativeSessionRef);
                         }
                         recoveryDoneEvent = event;
                         return;
@@ -2690,7 +2831,20 @@ export class NodeAgent {
                 forwardTurnEvent(accumulatedUsage);
                 accumulatedUsage = null;
               }
-              forwardTurnEvent(buildFinalDoneEvent(latestDone, fallbackNativeSessionRef));
+              emitFinalDone(latestDone, fallbackNativeSessionRef);
+            } else if (!terminalEventEmitted) {
+              if (accumulatedUsage) {
+                forwardTurnEvent(accumulatedUsage);
+                accumulatedUsage = null;
+              }
+              emitFinalDone(
+                {
+                  type: "done",
+                  finalText: turnResult?.finalText ?? "",
+                  ...(turnResult?.sessionId ? { nativeSessionRef: turnResult.sessionId } : {}),
+                },
+                parsed.nativeSessionRef,
+              );
             }
 
             // Non-blocking, single-flight background prewarm for external ACP providers so the
@@ -2862,6 +3016,30 @@ export class NodeAgent {
           const effectiveAcpPolicy: AcpPermissionPolicy =
             parsed.acpPermissionPolicy ?? adapter.acpPermissionPolicy ?? this.acpPermissionPolicy;
           const mergedMcpServers = mergeMcpServers(this.staticMcpServers, parsed.mcpServers);
+          const rawForkParams =
+            params && typeof params === "object" && !Array.isArray(params)
+              ? (params as Record<string, unknown>)
+              : null;
+          const trackedPoolCtx = parsed.nativeSessionRef
+            ? this.nativeRefPoolContext.get(parsed.nativeSessionRef)
+            : undefined;
+          const rawAdditionalReadDirs = Array.isArray(rawForkParams?.additionalReadDirs)
+            ? rawForkParams.additionalReadDirs.filter(
+                (d): d is string => typeof d === "string" && d.trim().length > 0,
+              )
+            : undefined;
+          const effectiveAdditionalReadDirs =
+            rawAdditionalReadDirs && rawAdditionalReadDirs.length > 0
+              ? rawAdditionalReadDirs
+              : trackedPoolCtx?.additionalReadDirs;
+          const hasRawInvariantGuards =
+            Array.isArray(rawForkParams?.invariantGuards) &&
+            rawForkParams.invariantGuards.length > 0;
+          const effectiveSuppressCliBypass =
+            this.readOnlyRoots.length > 0 ||
+            hasRawInvariantGuards ||
+            rawForkParams?.suppressCliBypass === true ||
+            trackedPoolCtx?.suppressCliBypass === true;
           const forked = await adapter.forkSession({
             cwd: parsed.cwd,
             targetCwd: parsed.targetCwd,
@@ -2871,19 +3049,31 @@ export class NodeAgent {
             systemPrompt: parsed.systemPrompt,
             permissionLevel: parsed.permissionLevel,
             acpPermissionPolicy: effectiveAcpPolicy,
-            suppressCliBypass: this.readOnlyRoots.length > 0,
+            suppressCliBypass: effectiveSuppressCliBypass,
+            ...(effectiveAdditionalReadDirs && effectiveAdditionalReadDirs.length > 0
+              ? { additionalReadDirs: effectiveAdditionalReadDirs }
+              : {}),
             sandbox: parsed.useSandbox
               ? buildTurnSandboxSpec({
                   cwd: parsed.cwd,
                   requestedAllowedDomains: parsed.allowedDomains,
                   providerAllowWriteDirs: adapter.sandboxAllowWriteDirs,
                   providerAllowReadDirs: adapter.sandboxAllowReadDirs,
+                  additionalReadDirs: effectiveAdditionalReadDirs,
                   profileRootDir: this.profileRootDir,
                   nodeSandbox: this.sandboxPolicy,
                 })
               : null,
             mcpServers: mergedMcpServers,
           });
+          if (forked.strategy === "native_acp" && forked.nativeSessionRef) {
+            this.nativeRefPoolContext.set(forked.nativeSessionRef, {
+              ...(effectiveAdditionalReadDirs && effectiveAdditionalReadDirs.length > 0
+                ? { additionalReadDirs: [...effectiveAdditionalReadDirs] }
+                : {}),
+              suppressCliBypass: effectiveSuppressCliBypass,
+            });
+          }
           replyOk(forked);
           return;
         }
@@ -4424,17 +4614,17 @@ export class NodeAgent {
             replyErr(`CLI_UPDATE_IN_PROGRESS: Update for "${cliKey}" is already running on this node`);
             return;
           }
+          const matchingProviders =
+            cliKey === "agy"
+              ? new Set(["agy", "agy-acp", "antigravity"])
+              : cliKey === "claude" || cliKey === "claude-agent-acp" || cliKey === "claude-code-acp"
+                ? new Set(["claude", "claude-acp", "claude-code", "claude-agent-acp", "claude-code-acp"])
+                : cliKey === "codex" || cliKey === "codex-acp"
+                  ? new Set(["codex", "codex-acp"])
+                  : cliKey === "pi" || cliKey === "pi-acp" || cliKey === "nous-pi-acp"
+                    ? new Set(["pi", "pi-acp", "nous-pi-acp"])
+                    : new Set([cliKey]);
           if (!parsed.forceIfBusy) {
-            const matchingProviders =
-              cliKey === "agy"
-                ? new Set(["agy", "agy-acp", "antigravity"])
-                : cliKey === "claude" || cliKey === "claude-agent-acp"
-                  ? new Set(["claude", "claude-acp", "claude-code", "claude-agent-acp"])
-                  : cliKey === "codex" || cliKey === "codex-acp"
-                    ? new Set(["codex", "codex-acp"])
-                    : cliKey === "pi" || cliKey === "pi-acp" || cliKey === "nous-pi-acp"
-                      ? new Set(["pi", "pi-acp", "nous-pi-acp"])
-                      : new Set([cliKey]);
             const busyRun = [...this.activeRuns.values()].find((r) =>
               matchingProviders.has(r.provider.trim().toLowerCase()),
             );
@@ -4445,8 +4635,24 @@ export class NodeAgent {
               return;
             }
           }
+          const evictUpdatedProviderWarmWorkers = async (): Promise<void> => {
+            const tasks: Promise<unknown>[] = [];
+            for (const [providerId, adapter] of this.adapters.entries()) {
+              if (!matchingProviders.has(providerId.trim().toLowerCase())) continue;
+              if (typeof adapter.evictIdleWorkers === "function") {
+                tasks.push(adapter.evictIdleWorkers());
+              }
+              tasks.push(this.acpWarmPool.evictForProvider(providerId));
+            }
+            for (const matchedId of matchingProviders) {
+              tasks.push(this.acpWarmPool.evictForProvider(matchedId));
+            }
+            await Promise.allSettled(tasks);
+          };
           this.cliUpdatesInFlight.add(cliKey);
+          let postUpdateEvicted = false;
           try {
+            await evictUpdatedProviderWarmWorkers();
             const result = await runLocalCliUpdate({
               cli: cliKey,
               ...(this.browserExtraBinDirs.length > 0
@@ -4455,11 +4661,16 @@ export class NodeAgent {
               ...this.cliVersionsOptions,
               ...this.cliUpdateOptions,
             });
+            await evictUpdatedProviderWarmWorkers();
+            postUpdateEvicted = true;
             replyOk({
               ...result,
               nodeId: this.identity.nodeId,
             });
           } finally {
+            if (!postUpdateEvicted) {
+              await evictUpdatedProviderWarmWorkers();
+            }
             this.cliUpdatesInFlight.delete(cliKey);
           }
           return;

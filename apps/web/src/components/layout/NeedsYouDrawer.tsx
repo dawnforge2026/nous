@@ -1343,6 +1343,67 @@ function NeedsYouDrawerInner({
                       </div>
                     </div>
 
+                    {(draft.qualityReport || draft.draftMode === "patch") && (
+                      <div
+                        data-testid="draft-quality-report"
+                        style={{
+                          padding: "7px 9px",
+                          borderRadius: "var(--radius-sm)",
+                          background: "var(--bg-canvas)",
+                          border: "1px solid var(--border-hairline)",
+                          display: "flex",
+                          flexDirection: "column",
+                          gap: 6,
+                          fontSize: 11.5,
+                        }}
+                      >
+                        <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                          {draft.qualityReport && (
+                            <span
+                              className={`ui-badge ${
+                                draft.qualityReport.passed ? "ui-badge-ok" : "ui-badge-danger"
+                              }`}
+                            >
+                              {draft.qualityReport.passed ? "6-Gate Passed" : "Gate Rejected"}
+                            </span>
+                          )}
+                          {draft.draftMode === "patch" && (
+                            <span className="ui-badge ui-badge-warn">
+                              Patch{draft.targetSkillName ? `: ${draft.targetSkillName}` : ""}
+                            </span>
+                          )}
+                          {draft.qualityReport?.shadowReplay && (
+                            <span className="ui-badge mono">
+                              TP {Math.round(draft.qualityReport.shadowReplay.tpRecall * 100)}% · FP{" "}
+                              {Math.round(draft.qualityReport.shadowReplay.fpRate * 100)}%
+                            </span>
+                          )}
+                          {draft.qualityReport?.sourceSessions && draft.qualityReport.sourceSessions.length > 0 && (
+                            <span className="ui-badge mono">
+                              {draft.qualityReport.sourceSessions.length} sessions
+                            </span>
+                          )}
+                        </div>
+                        {draft.qualityReport?.unifiedDiff && (
+                          <pre
+                            className="mono"
+                            style={{
+                              margin: 0,
+                              maxHeight: 110,
+                              overflow: "auto",
+                              fontSize: 11,
+                              padding: 6,
+                              borderRadius: "var(--radius-sm)",
+                              background: "var(--bg-subtle)",
+                              whiteSpace: "pre-wrap",
+                            }}
+                          >
+                            {draft.qualityReport.unifiedDiff}
+                          </pre>
+                        )}
+                      </div>
+                    )}
+
                     <div
                       style={{
                         maxHeight: 160,

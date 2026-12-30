@@ -47,6 +47,7 @@ import { sanitizeMobileCuaToolInput } from "../mobile-cua-helpers.js";
 import { broadcastExternalDelegationUpdated } from "../routes/federation.js";
 import { getAnomalyService } from "./anomaly-service.js";
 import { extractFirstSafePullRequestUrl } from "./federation.js";
+import { matchesUserMemoryOrCorrectionCue } from "./memory-consolidator.js";
 import {
   buildSidechatParentContext,
   buildSidechatSystemInstructions,
@@ -1356,12 +1357,87 @@ export class OutboxAndEventsService implements OutboxAndEventsServiceFacade {
         return;
       }
 
+      if (evt.kind === "rollback") {
+        const rbPayload = evt.payload as { targetTurnIndex?: number; turnIndex?: number } | undefined;
+        const targetTurn =
+          typeof rbPayload?.targetTurnIndex === "number"
+            ? rbPayload.targetTurnIndex
+            : evt.turnIndex;
+        try {
+          this.ctx.orchestrator.updateTurnAttributionOutcome({
+            sessionId: evt.sessionId,
+            turnIndex: targetTurn,
+            userCorrected: true,
+          });
+          if (targetTurn > 0) {
+            this.ctx.orchestrator.updateTurnAttributionOutcome({
+              sessionId: evt.sessionId,
+              turnIndex: targetTurn - 1,
+              userCorrected: true,
+            });
+          }
+        } catch {
+          // Best-effort attribution update on rollback
+        }
+        return;
+      }
+
       if (evt.kind === "assistant_final") {
         const payload = evt.payload as { finalText?: string };
         const finalText = payload.finalText ?? "";
         const completedSess = this.ctx.orchestrator.getSession(evt.sessionId);
         const isSidechatSession = completedSess?.edgeKind === "sidechat";
         const bindings = this.ctx.orchestrator.listChannelBindingsBySession(evt.sessionId);
+
+        // 0. Closed-Loop Utility Attribution outcome update for completed turn
+        try {
+          const turnWindowEvents = this.ctx.orchestrator
+            .listSessionEvents(evt.sessionId, { tail: 200 })
+            .filter((e) => e.turnIndex === evt.turnIndex);
+          let actionableToolErrors = 0;
+          let userPromptText = "";
+          for (const te of turnWindowEvents) {
+            const p =
+              te.payload && typeof te.payload === "object" && !Array.isArray(te.payload)
+                ? (te.payload as Record<string, unknown>)
+                : {};
+            if (te.kind === "user_msg") {
+              if (typeof p.text === "string") userPromptText = p.text;
+              else if (typeof p.userPrompt === "string") userPromptText = p.userPrompt;
+            } else if (te.kind === "tool_result" || te.kind === "tool_end") {
+              if (p.isError === true) {
+                const rawOut = typeof p.output === "string" ? p.output : "";
+                if (!isIntentionalCancellationError(rawOut, p)) {
+                  actionableToolErrors += 1;
+                }
+              }
+            }
+          }
+          if (actionableToolErrors < 3) {
+            this.ctx.orchestrator.updateTurnAttributionOutcome({
+              sessionId: evt.sessionId,
+              turnIndex: evt.turnIndex,
+              helped: true,
+            });
+          }
+          if (actionableToolErrors === 0) {
+            this.ctx.orchestrator.updateTurnAttributionOutcome({
+              sessionId: evt.sessionId,
+              turnIndex: evt.turnIndex,
+              itemKind: "pitfall_hint",
+              errorPrevented: true,
+            });
+          }
+          if (evt.turnIndex > 1 && userPromptText && matchesUserMemoryOrCorrectionCue(userPromptText)) {
+            this.ctx.orchestrator.updateTurnAttributionOutcome({
+              sessionId: evt.sessionId,
+              turnIndex: evt.turnIndex - 1,
+              userCorrected: true,
+            });
+          }
+        } catch {
+          // Best-effort utility attribution must never disrupt turn completion
+        }
 
         // 1. Deliver final assistant reply back to bound IM channels (STRICT NO_REPLY sentinel filter!)
         if (!isSidechatSession && finalText.trim() && !isSilentNoReply(finalText)) {
@@ -1396,6 +1472,7 @@ export class OutboxAndEventsService implements OutboxAndEventsServiceFacade {
         const effPerm = this.ctx.orchestrator.getSessionEffectivePermission(evt.sessionId);
         const isReadOnlyOrNonOwner = this.ctx.orchestrator.isReadOnlyOrNonOwnerSession(evt.sessionId);
         const memoryConsolidatorEnabled = this.ctx.services.memoryConsolidator.isEnabled();
+        const sleepReflectionEnabled = Boolean(this.ctx.services.sleepReflection?.isEnabled());
         if (!isSidechatSession && effPerm !== "L0" && !isReadOnlyOrNonOwner && hasExplicitFrictionHeading(finalText)) {
           const frictions = extractFrictionEntries(finalText, evt.sessionId);
           const target = this.ctx.services.knowledge.resolveSessionBotTarget(evt.sessionId);
@@ -1416,6 +1493,7 @@ export class OutboxAndEventsService implements OutboxAndEventsServiceFacade {
         } else if (
           !isSidechatSession &&
           !memoryConsolidatorEnabled &&
+          !sleepReflectionEnabled &&
           effPerm !== "L0" &&
           !isReadOnlyOrNonOwner &&
           finalText.trim().length > 0 &&
@@ -1822,11 +1900,30 @@ export class OutboxAndEventsService implements OutboxAndEventsServiceFacade {
           ephemeralParts.push(payload.ephemeralContext.trim());
         }
 
+        const dispatchTurnIndex =
+          typeof payload.turnIndex === "number" && Number.isFinite(payload.turnIndex)
+            ? Math.max(0, Math.trunc(payload.turnIndex))
+            : Math.max(1, sess.turnCount);
+
         try {
           const drained = this.ctx.services.contextCompiler.drainPendingPitfallHintsXml(sess.id);
           drainedPitfallHints = drained.drainedHints;
           if (drained.xml) {
             ephemeralParts.push(drained.xml);
+          }
+          for (const cardKey of drained.drainedCardKeys ?? []) {
+            try {
+              this.ctx.orchestrator.recordKnowledgeAttributionEvent({
+                sessionId: sess.id,
+                turnIndex: dispatchTurnIndex,
+                botId: sess.botId,
+                itemKind: "pitfall_hint",
+                itemKey: cardKey,
+                injectionMode: "pitfall_hint",
+              });
+            } catch {
+              // Best-effort attribution recording
+            }
           }
         } catch {
           // Best-effort pitfall hint drain
@@ -1855,6 +1952,32 @@ export class OutboxAndEventsService implements OutboxAndEventsServiceFacade {
                 prevUpdatedAt: map.get(entry.cardKey),
               });
               map.set(entry.cardKey, entry.updatedAt);
+              try {
+                this.ctx.orchestrator.recordKnowledgeAttributionEvent({
+                  sessionId: sess.id,
+                  turnIndex: dispatchTurnIndex,
+                  botId: sess.botId,
+                  itemKind: "memory",
+                  itemKey: entry.cardKey,
+                  injectionMode: "jit_recall",
+                });
+              } catch {
+                // Best-effort attribution recording
+              }
+            }
+          }
+          for (const skill of turnRecall.recommendedSkills) {
+            try {
+              this.ctx.orchestrator.recordKnowledgeAttributionEvent({
+                sessionId: sess.id,
+                turnIndex: dispatchTurnIndex,
+                botId: sess.botId,
+                itemKind: "skill",
+                itemKey: skill.name,
+                injectionMode: "skill_route",
+              });
+            } catch {
+              // Best-effort attribution recording
             }
           }
         } catch {

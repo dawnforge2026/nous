@@ -260,20 +260,32 @@ struct MarkdownContentView: View, Equatable {
     @ViewBuilder
     private func renderBlocks(_ blocks: [MarkdownBlock], inQuote: Bool, attachTopLevelAnchors: Bool = false) -> some View {
         ForEach(blocks) { block in
-            blockView(block, inQuote: inQuote)
-                .modifier(OptionalAnchorIdModifier(anchorId: anchorId(for: block, isTopLevel: attachTopLevelAnchors)))
+            let headingAnchor = headingAnchorId(for: block, isTopLevel: attachTopLevelAnchors)
+            let blockAnchor = blockAnchorId(for: block, isTopLevel: attachTopLevelAnchors)
+            if let headingAnchor, let blockAnchor {
+                VStack(alignment: .leading, spacing: 0) {
+                    blockView(block, inQuote: inQuote)
+                        .id(headingAnchor)
+                }
+                .id(blockAnchor)
+            } else {
+                blockView(block, inQuote: inQuote)
+                    .modifier(OptionalAnchorIdModifier(anchorId: headingAnchor ?? blockAnchor))
+            }
         }
     }
 
-    private func anchorId(for block: MarkdownBlock, isTopLevel: Bool) -> String? {
+    private func headingAnchorId(for block: MarkdownBlock, isTopLevel: Bool) -> String? {
         guard isTopLevel else { return nil }
         if case .heading = block.kind, let prefix = headingAnchorPrefix {
             return "\(prefix)\(block.id)"
         }
-        if let bPrefix = blockAnchorPrefix {
-            return "\(bPrefix)\(block.id)"
-        }
         return nil
+    }
+
+    private func blockAnchorId(for block: MarkdownBlock, isTopLevel: Bool) -> String? {
+        guard isTopLevel, let prefix = blockAnchorPrefix else { return nil }
+        return "\(prefix)\(block.id)"
     }
 
     @ViewBuilder

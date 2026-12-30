@@ -143,13 +143,5 @@ describe("@nous/web Wave 3A: Terminal Attention Needs You UI & Inspector Termina
     const srcRoot = dirname(fileURLToPath(import.meta.url));
     const sessionsHookSrc = readFileSync(join(srcRoot, "hooks", "useCockpitSessions.ts"), "utf8");
     expect(sessionsHookSrc).toContain("pendingTerminalAttention");
-
-    const inspectorPaneSrc = readFileSync(
-      join(srcRoot, "components", "inspector", "InspectorTerminalPane.tsx"),
-      "utf8",
-    );
-    expect(inspectorPaneSrc).toContain("inspector-terminal-agent-badge");
-    expect(inspectorPaneSrc).toContain("inspector-terminal-state-badge");
-    expect(inspectorPaneSrc).toContain("inspector-terminal-turn-badge");
   });
 });

@@ -13,8 +13,42 @@ export const SkillDraftSourceKindSchema = z.enum([
   "explicit_friction",
   "trajectory_distill",
   "memory_promote",
+  "sleep_reflection",
 ]);
 export type SkillDraftSourceKind = z.infer<typeof SkillDraftSourceKindSchema>;
+
+export const SkillDraftModeSchema = z.enum(["new", "patch"]);
+export type SkillDraftMode = z.infer<typeof SkillDraftModeSchema>;
+
+export const SkillDraftCriticScoresSchema = z.object({
+  generalizability: z.number().min(1).max(5),
+  actionability: z.number().min(1).max(5),
+  nonRedundancy: z.number().min(1).max(5),
+});
+export type SkillDraftCriticScores = z.infer<typeof SkillDraftCriticScoresSchema>;
+
+export const SkillDraftShadowReplaySchema = z.object({
+  sourceMatches: z.number().int().nonnegative(),
+  sourceTotal: z.number().int().nonnegative(),
+  tpRecall: z.number().min(0).max(1),
+  unrelatedChecked: z.number().int().nonnegative(),
+  fpCount: z.number().int().nonnegative(),
+  fpRate: z.number().min(0).max(1),
+});
+export type SkillDraftShadowReplay = z.infer<typeof SkillDraftShadowReplaySchema>;
+
+export const SkillDraftQualityReportSchema = z.object({
+  passed: z.boolean(),
+  hygienePassed: z.boolean(),
+  budgetPassed: z.boolean(),
+  dedupPassed: z.boolean(),
+  criticScores: SkillDraftCriticScoresSchema.optional(),
+  shadowReplay: SkillDraftShadowReplaySchema.optional(),
+  sourceSessions: z.array(z.string().min(1)).default([]),
+  unifiedDiff: z.string().optional(),
+  rejectionReasons: z.array(z.string()).default([]),
+});
+export type SkillDraftQualityReport = z.infer<typeof SkillDraftQualityReportSchema>;
 
 export const SkillDraftSchema = z.object({
   id: z.string().min(1),
@@ -25,6 +59,9 @@ export const SkillDraftSchema = z.object({
   status: SkillDraftStatusSchema,
   sourceKind: SkillDraftSourceKindSchema.optional(),
   anomalyId: z.string().min(1).nullable().optional(),
+  draftMode: SkillDraftModeSchema.optional(),
+  targetSkillName: z.string().min(1).nullable().optional(),
+  qualityReport: SkillDraftQualityReportSchema.nullable().optional(),
   createdAt: z.number().int().positive(),
   reviewedAt: z.number().int().positive().nullable().optional(),
 });
@@ -942,6 +979,29 @@ export type KnowledgeMalformedGuardDiagnostic = z.infer<
   typeof KnowledgeMalformedGuardDiagnosticSchema
 >;
 
+export const KnowledgeHealthGradeSchema = z.enum(["A", "B", "C", "D", "F"]);
+export type KnowledgeHealthGrade = z.infer<typeof KnowledgeHealthGradeSchema>;
+
+export const KnowledgeHealthKpisSchema = z.object({
+  draftApprovalYield: z.number().min(0).max(1).nullable(),
+  memoryActiveUtilizationRate: z.number().min(0).max(1),
+  skillTriggerCoverageRate: z.number().min(0).max(1),
+  consolidatorSignalRate: z.number().min(0).max(1).nullable(),
+  l4TruncationBots: z.number().int().nonnegative(),
+  bloatedSkills: z.number().int().nonnegative(),
+  openSkillSeeds: z.number().int().nonnegative(),
+  activeStateBoards: z.number().int().nonnegative(),
+});
+export type KnowledgeHealthKpis = z.infer<typeof KnowledgeHealthKpisSchema>;
+
+export const KnowledgeHealthReportSchema = z.object({
+  score: z.number().int().min(0).max(100),
+  grade: KnowledgeHealthGradeSchema,
+  kpis: KnowledgeHealthKpisSchema,
+  warnings: z.array(z.string()),
+});
+export type KnowledgeHealthReport = z.infer<typeof KnowledgeHealthReportSchema>;
+
 export const KnowledgeDiagnosticsResultSchema = z.object({
   invalidSkills: z.array(KnowledgeInvalidSkillDiagnosticSchema),
   shadowedSkills: z.array(KnowledgeShadowedSkillDiagnosticSchema),
@@ -963,6 +1023,10 @@ export const KnowledgeDiagnosticsResultSchema = z.object({
   memoryDiagnostics: KnowledgeMemoryDiagnosticsSchema.optional(),
   combinedInvariantsWarnings: z.array(KnowledgeCombinedInvariantsWarningSchema).optional(),
   malformedInvariantGuards: z.array(KnowledgeMalformedGuardDiagnosticSchema).optional(),
+  healthScore: z.number().int().min(0).max(100).optional(),
+  healthGrade: KnowledgeHealthGradeSchema.optional(),
+  healthKpis: KnowledgeHealthKpisSchema.optional(),
+  healthWarnings: z.array(z.string()).optional(),
 });
 export type KnowledgeDiagnosticsResult = z.infer<typeof KnowledgeDiagnosticsResultSchema>;
 export const KnowledgeDiagnosticsResponseSchema = KnowledgeDiagnosticsResultSchema;
@@ -1430,5 +1494,122 @@ export const MemoryConsolidationRunSchema = z.object({
   createdAt: z.number().int().positive(),
 });
 export type MemoryConsolidationRun = z.infer<typeof MemoryConsolidationRunSchema>;
+
+// ============================================================================
+// Knowledge & Memory OS v2 — Phase 3: Sleep Reflection & Utility Attribution
+// ============================================================================
+
+export const DEFAULT_KNOWLEDGE_REFLECTION_CONFIG = {
+  enabled: false,
+  cron: "30 3 * * *",
+  lookbackDays: 7,
+  minClusterSessions: 2,
+  maxDraftsPerRun: 3,
+  autoApplySafeSkillPatches: false,
+  timeoutMs: 90_000,
+} as const;
+
+export const KnowledgeReflectionConfigSchema = z.object({
+  enabled: z.boolean().default(DEFAULT_KNOWLEDGE_REFLECTION_CONFIG.enabled),
+  cron: z.string().trim().min(1).default(DEFAULT_KNOWLEDGE_REFLECTION_CONFIG.cron),
+  lookbackDays: z
+    .number()
+    .int()
+    .min(1)
+    .max(30)
+    .default(DEFAULT_KNOWLEDGE_REFLECTION_CONFIG.lookbackDays),
+  minClusterSessions: z
+    .number()
+    .int()
+    .min(2)
+    .max(20)
+    .default(DEFAULT_KNOWLEDGE_REFLECTION_CONFIG.minClusterSessions),
+  maxDraftsPerRun: z
+    .number()
+    .int()
+    .min(1)
+    .max(10)
+    .default(DEFAULT_KNOWLEDGE_REFLECTION_CONFIG.maxDraftsPerRun),
+  autoApplySafeSkillPatches: z
+    .boolean()
+    .default(DEFAULT_KNOWLEDGE_REFLECTION_CONFIG.autoApplySafeSkillPatches),
+  provider: z.string().trim().min(1).optional(),
+  model: z.string().trim().min(1).optional(),
+  nodeId: z.string().trim().min(1).optional(),
+  timeoutMs: z
+    .number()
+    .int()
+    .min(5000)
+    .max(300_000)
+    .default(DEFAULT_KNOWLEDGE_REFLECTION_CONFIG.timeoutMs),
+});
+export type KnowledgeReflectionConfig = z.infer<typeof KnowledgeReflectionConfigSchema>;
+
+export const KnowledgeReflectionRunStatusSchema = z.enum([
+  "succeeded",
+  "noop",
+  "failed",
+  "skipped",
+]);
+export type KnowledgeReflectionRunStatus = z.infer<typeof KnowledgeReflectionRunStatusSchema>;
+
+export const KnowledgeReflectionRunSchema = z.object({
+  id: z.string().min(1),
+  triggerReason: z.string().min(1),
+  windowStart: z.number().int().nonnegative(),
+  windowEnd: z.number().int().nonnegative(),
+  status: KnowledgeReflectionRunStatusSchema,
+  clustersFound: z.number().int().nonnegative().default(0),
+  draftsProposed: z.number().int().nonnegative().default(0),
+  draftsRejectedByGate: z.number().int().nonnegative().default(0),
+  patchesAutoApplied: z.number().int().nonnegative().default(0),
+  memoryPruned: z.number().int().nonnegative().default(0),
+  summary: z.record(z.string(), z.unknown()).default({}),
+  errorMessage: z.string().nullable().optional(),
+  durationMs: z.number().int().nonnegative().default(0),
+  createdAt: z.number().int().positive(),
+});
+export type KnowledgeReflectionRun = z.infer<typeof KnowledgeReflectionRunSchema>;
+
+export const KnowledgeAttributionItemKindSchema = z.enum(["memory", "skill", "pitfall_hint"]);
+export type KnowledgeAttributionItemKind = z.infer<typeof KnowledgeAttributionItemKindSchema>;
+
+export const KnowledgeAttributionInjectionModeSchema = z.enum([
+  "jit_recall",
+  "mcp_read",
+  "skill_route",
+  "skill_load",
+  "pitfall_hint",
+]);
+export type KnowledgeAttributionInjectionMode = z.infer<
+  typeof KnowledgeAttributionInjectionModeSchema
+>;
+
+export const KnowledgeAttributionEventSchema = z.object({
+  id: z.string().min(1),
+  sessionId: z.string().min(1),
+  turnIndex: z.number().int().nonnegative(),
+  botId: z.string().nullable().optional(),
+  itemKind: KnowledgeAttributionItemKindSchema,
+  itemKey: z.string().min(1),
+  injectionMode: KnowledgeAttributionInjectionModeSchema,
+  helped: z.boolean().default(false),
+  errorPrevented: z.boolean().default(false),
+  userCorrected: z.boolean().default(false),
+  createdAt: z.number().int().positive(),
+});
+export type KnowledgeAttributionEvent = z.infer<typeof KnowledgeAttributionEventSchema>;
+
+export const KnowledgeItemUtilitySchema = z.object({
+  itemKind: KnowledgeAttributionItemKindSchema,
+  itemKey: z.string().min(1),
+  totalInjections: z.number().int().nonnegative(),
+  helped: z.number().int().nonnegative(),
+  errorPrevented: z.number().int().nonnegative(),
+  userCorrected: z.number().int().nonnegative(),
+  utilityScore: z.number().nonnegative(),
+  lastUsedAt: z.number().int().nonnegative().nullable(),
+});
+export type KnowledgeItemUtility = z.infer<typeof KnowledgeItemUtilitySchema>;
 
 

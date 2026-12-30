@@ -1,12 +1,15 @@
 import { randomUUID } from "node:crypto";
 import {
   CronScheduleModeSchema,
+  SkillDraftQualityReportSchema,
   WAKEUP_CANCELLED_EVENT_KIND,
   type CronJob,
   type CronScheduleMode,
   type OutboundResponse,
   type SkillDraft,
   type SkillDraftKind,
+  type SkillDraftMode,
+  type SkillDraftQualityReport,
   type SkillDraftSourceKind,
   type SkillDraftStatus,
   type WakeupCancelledEventPayload,
@@ -169,15 +172,26 @@ export class ChannelCronDraftService {
     contentMd: string;
     sourceKind?: SkillDraftSourceKind;
     anomalyId?: string | null;
+    draftMode?: SkillDraftMode;
+    targetSkillName?: string | null;
+    qualityReport?: SkillDraftQualityReport | null;
   }): SkillDraft {
     const id = params.id ?? `draft_${randomUUID().replaceAll("-", "").slice(0, 10)}`;
     const now = Date.now();
     const sourceKind: SkillDraftSourceKind = params.sourceKind ?? "manual";
     const anomalyId = params.anomalyId?.trim() || null;
+    const draftMode: SkillDraftMode = params.draftMode === "patch" ? "patch" : "new";
+    const targetSkillName = params.targetSkillName?.trim() || null;
+    const qualityReport = params.qualityReport
+      ? SkillDraftQualityReportSchema.parse(params.qualityReport)
+      : null;
+    const qualityReportJson = qualityReport ? JSON.stringify(qualityReport) : null;
     this.ctx.coreDb.db
       .prepare(
-        `INSERT INTO skill_drafts (id, kind, source_session, title, content_md, status, source_kind, anomaly_id, created_at)
-         VALUES (?, ?, ?, ?, ?, 'proposed', ?, ?, ?)`,
+        `INSERT INTO skill_drafts (
+          id, kind, source_session, title, content_md, status, source_kind, anomaly_id,
+          draft_mode, target_skill_name, quality_report_json, created_at
+        ) VALUES (?, ?, ?, ?, ?, 'proposed', ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         id,
@@ -187,6 +201,9 @@ export class ChannelCronDraftService {
         params.contentMd,
         sourceKind,
         anomalyId,
+        draftMode,
+        targetSkillName,
+        qualityReportJson,
         now,
       );
     return {
@@ -198,6 +215,9 @@ export class ChannelCronDraftService {
       status: "proposed",
       sourceKind,
       anomalyId,
+      draftMode,
+      targetSkillName,
+      qualityReport,
       createdAt: now,
       reviewedAt: null,
     };
@@ -234,9 +254,26 @@ export class ChannelCronDraftService {
     const sourceKind: SkillDraftSourceKind =
       rawSourceKind === "explicit_friction" ||
       rawSourceKind === "trajectory_distill" ||
-      rawSourceKind === "memory_promote"
+      rawSourceKind === "memory_promote" ||
+      rawSourceKind === "sleep_reflection"
         ? rawSourceKind
         : "manual";
+    const draftMode: SkillDraftMode = row.draft_mode === "patch" ? "patch" : "new";
+    const targetSkillName =
+      typeof row.target_skill_name === "string" && row.target_skill_name.trim().length > 0
+        ? row.target_skill_name.trim()
+        : null;
+    let qualityReport: SkillDraftQualityReport | null = null;
+    if (typeof row.quality_report_json === "string" && row.quality_report_json.trim().length > 0) {
+      try {
+        const parsed = SkillDraftQualityReportSchema.safeParse(JSON.parse(row.quality_report_json));
+        if (parsed.success) {
+          qualityReport = parsed.data;
+        }
+      } catch {
+        qualityReport = null;
+      }
+    }
     return {
       id: String(row.id),
       kind: row.kind as SkillDraftKind,
@@ -249,6 +286,9 @@ export class ChannelCronDraftService {
         typeof row.anomaly_id === "string" && row.anomaly_id.trim().length > 0
           ? row.anomaly_id
           : null,
+      draftMode,
+      targetSkillName,
+      qualityReport,
       createdAt: Number(row.created_at),
       reviewedAt: (row.reviewed_at as number | null) ?? null,
     };

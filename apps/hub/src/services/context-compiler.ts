@@ -1,3 +1,5 @@
+import { statSync } from "node:fs";
+import { join } from "node:path";
 import {
   buildMemoryCardStatKey,
   redactContinuitySecrets,
@@ -36,6 +38,135 @@ export const PER_TURN_STATE_BOARDS_MAX_BYTES = 512;
 export const PER_TURN_SKILL_INLINE_MAX_BYTES = 1200;
 export const PITFALL_HINTS_MAX_BYTES = 1024;
 export const PITFALL_HINTS_MAX_PENDING = 5;
+export const MEGA_SKILL_REFERENCE_THRESHOLD = 50;
+
+/**
+ * Generic filename / boilerplate tokens that MUST NOT alone trigger a mega-skill (>50 references)
+ * via `skill_ref` path matching when neither the skill's name, description, nor triggers matched.
+ */
+export const GENERIC_SKILL_REF_TOKENS = new Set([
+  "profile",
+  "profiles",
+  "config",
+  "configs",
+  "configuration",
+  "default",
+  "defaults",
+  "index",
+  "readme",
+  "test",
+  "tests",
+  "testing",
+  "status",
+  "update",
+  "updates",
+  "common",
+  "shared",
+  "hub",
+  "init",
+  "setup",
+  "util",
+  "utils",
+  "helper",
+  "helpers",
+  "type",
+  "types",
+  "schema",
+  "schemas",
+  "doc",
+  "docs",
+  "guide",
+  "overview",
+  "main",
+  "base",
+  "core",
+  "cli",
+  "api",
+  "run",
+  "start",
+  "build",
+  "check",
+  "list",
+  "get",
+  "set",
+  "add",
+  "delete",
+  "remove",
+  "create",
+  "edit",
+  "view",
+  "read",
+  "write",
+  "file",
+  "files",
+  "data",
+  "info",
+  "misc",
+  "other",
+  "general",
+  "sub",
+  "ref",
+  "refs",
+  "reference",
+  "references",
+  "md",
+]);
+
+function hasSpecificMegaSkillReferenceMatch(
+  queryTokens: ReadonlySet<string>,
+  references: readonly string[],
+): string | null {
+  const specificQueryTokens = [...queryTokens].filter(
+    (tok) => tok.length >= 2 && !GENERIC_SKILL_REF_TOKENS.has(tok),
+  );
+  if (specificQueryTokens.length < 2) return null;
+
+  for (const refPath of references) {
+    const refToks = new Set(
+      tokenizeBilingualText(refPath.replace(/\.md$/i, ""))
+        .tokens.filter((t) => t.length >= 2 && !GENERIC_SKILL_REF_TOKENS.has(t)),
+    );
+    if (refToks.size < 2) continue;
+    let distinctMatches = 0;
+    for (const qt of specificQueryTokens) {
+      if (refToks.has(qt)) {
+        distinctMatches += 1;
+        if (distinctMatches >= 2) {
+          return refPath;
+        }
+      }
+    }
+  }
+  return null;
+}
+
+function hasDirectMegaSkillHeaderMatch(
+  entry: SkillIndexEntry,
+  queryLower: string,
+  queryTokens: ReadonlySet<string>,
+): boolean {
+  const nameLower = entry.name.toLowerCase();
+  if (nameLower.length >= 3 && queryLower.includes(nameLower)) {
+    return true;
+  }
+  const nameToks = tokenizeBilingualText(entry.name).tokens.filter(
+    (t) => t.length >= 2 && !GENERIC_SKILL_REF_TOKENS.has(t),
+  );
+  if (nameToks.length > 0 && nameToks.every((t) => queryTokens.has(t))) {
+    return true;
+  }
+  const descToks = tokenizeBilingualText(entry.description).tokens.filter(
+    (t) => t.length >= 2 && !GENERIC_SKILL_REF_TOKENS.has(t),
+  );
+  let descMatches = 0;
+  for (const dt of new Set(descToks)) {
+    if (queryTokens.has(dt)) {
+      descMatches += 1;
+      if (descMatches >= 2) return true;
+    }
+  }
+  return false;
+}
 
 const CONTEXT_PACK_OPEN = "<context_pack>\n";
 const CONTEXT_PACK_CLOSE = "\n</context_pack>";
@@ -189,6 +320,23 @@ function clipTextBlock(text: string, maxBytes: number): string {
 export class ContextCompilerService {
   private pitfallHintsQueuedCount = 0;
   private pitfallHintsDrainedCount = 0;
+  private readonly pitfallCardKeyByHintLine = new Map<string, string>();
+  private readonly pitfallCardsCache = new Map<
+    string,
+    { mtimeSig: string; cards: MemoryCardDetail[] }
+  >();
+
+  private computeKnowledgeRepoMtimeSig(): string {
+    const probe = (rel: string): string => {
+      try {
+        const st = statSync(join(this.ctx.knowledge.rootDir, rel));
+        return `${st.mtimeMs}:${st.size}`;
+      } catch {
+        return "0";
+      }
+    };
+    return `${probe(".git/index")}|${probe(".git/logs/HEAD")}`;
+  }
 
   constructor(private readonly ctx: HubContext) {}
 
@@ -757,6 +905,58 @@ export class ContextCompilerService {
     category?: MemoryCardCategory,
   ): MemoryCardDetail[] {
     const { botSlug, projectSlug, packSlugs } = this.resolveSessionMemoryVisibility(session);
+    if (category === "pitfall") {
+      const cacheKey = `${botSlug ?? ""}|${projectSlug ?? ""}|${packSlugs.join(",")}`;
+      const mtimeSig = this.computeKnowledgeRepoMtimeSig();
+      const cached = this.pitfallCardsCache.get(cacheKey);
+      if (cached && cached.mtimeSig === mtimeSig) {
+        return cached.cards;
+      }
+      const cards: MemoryCardDetail[] = [];
+      if (botSlug) {
+        cards.push(
+          ...this.ctx.knowledge.memory.listCards({
+            scope: "bot",
+            botSlug,
+            category: "pitfall",
+            includeExpired: false,
+          }),
+        );
+      }
+      if (projectSlug) {
+        cards.push(
+          ...this.ctx.knowledge.memory.listCards({
+            scope: "project",
+            projectSlug,
+            category: "pitfall",
+            includeExpired: false,
+          }),
+        );
+      }
+      if (packSlugs.length > 0) {
+        cards.push(
+          ...this.ctx.knowledge.memory.listCards({
+            scope: "pack",
+            packSlugs,
+            category: "pitfall",
+            includeExpired: false,
+          }),
+        );
+      }
+      cards.push(
+        ...this.ctx.knowledge.memory.listCards({
+          scope: "global",
+          category: "pitfall",
+          includeExpired: false,
+        }),
+      );
+      if (this.pitfallCardsCache.size > 64) {
+        this.pitfallCardsCache.clear();
+      }
+      this.pitfallCardsCache.set(cacheKey, { mtimeSig, cards });
+      return cards;
+    }
+
     const cards: MemoryCardDetail[] = [];
 
     if (botSlug) {
@@ -1259,6 +1459,8 @@ export class ContextCompilerService {
 
         const bm25Hit = bm25BySkill.get(entry.name);
         const hybridSkillHit = hybridSkillHitByName.get(entry.name);
+        const refCount = entry.referenceCount ?? entry.references?.length ?? 0;
+        const isMegaSkill = refCount > MEGA_SKILL_REFERENCE_THRESHOLD;
         let score = Math.max(
           bm25Hit?.score ?? 0,
           hybridSkillHit ? Math.min(7.5, hybridSkillHit.score * 0.4) : 0,
@@ -1322,6 +1524,33 @@ export class ContextCompilerService {
           }
         }
 
+        // Mega-skill false-positive guard (refCount > 50):
+        // Never allow generic reference filename tokens (e.g. `profile`, `defaults`, `config`, `update`)
+        // to hijack `<recommended_skills>` when neither name/description/triggers matched NOR >= 2
+        // distinct non-generic query tokens matched the same reference path.
+        let verifiedMatchedRef = bm25Hit?.matchedReferences?.[0];
+        if (isMegaSkill && !hasExplicitTrigger) {
+          const directHeaderMatch = hasDirectMegaSkillHeaderMatch(entry, queryLower, queryTokens);
+          const candidateRefs = [
+            ...(bm25Hit?.matchedReferences ?? []),
+            ...(hybridSkillHit?.matchedReferences ?? []),
+            ...(entry.references ?? []),
+          ];
+          const specificRef = hasSpecificMegaSkillReferenceMatch(queryTokens, candidateRefs);
+          if (!directHeaderMatch && !specificRef) {
+            continue;
+          }
+          if (specificRef) {
+            verifiedMatchedRef = specificRef;
+            if (score < 5.0) {
+              score = 5.2;
+            }
+            if (reasonParts.length === 0) {
+              reasonParts.push(`matched specific reference "${specificRef}"`);
+            }
+          }
+        }
+
         if (reasonParts.length === 0 && bm25Hit && bm25Hit.score >= 4.5) {
           const descPreview =
             entry.description.length > 96
@@ -1337,9 +1566,7 @@ export class ContextCompilerService {
             injectMode,
             score: Math.round(score * 1000) / 1000,
             reason: reasonParts.join("; "),
-            ...(bm25Hit?.matchedReferences?.[0]
-              ? { matchedReference: bm25Hit.matchedReferences[0] }
-              : {}),
+            ...(verifiedMatchedRef ? { matchedReference: verifiedMatchedRef } : {}),
             hasExplicitTrigger,
           });
         }
@@ -1560,9 +1787,11 @@ export class ContextCompilerService {
       this.ctx.pendingPitfallHints.set(sessionId, pending);
     }
     if (pending.length >= PITFALL_HINTS_MAX_PENDING) {
-      pending.shift();
+      const removed = pending.shift();
+      if (removed) this.pitfallCardKeyByHintLine.delete(removed);
     }
     pending.push(hintLine);
+    this.pitfallCardKeyByHintLine.set(hintLine, cardKey);
     this.pitfallHintsQueuedCount += 1;
 
     try {
@@ -1605,12 +1834,19 @@ export class ContextCompilerService {
   public drainPendingPitfallHintsXml(sessionId: string): {
     xml: string;
     drainedHints: string[];
+    drainedCardKeys: string[];
   } {
     const pending = this.ctx.pendingPitfallHints.get(sessionId);
     if (!pending || pending.length === 0) {
-      return { xml: "", drainedHints: [] };
+      return { xml: "", drainedHints: [], drainedCardKeys: [] };
     }
     const drainedHints = [...pending];
+    const drainedCardKeys = drainedHints
+      .map((h) => this.pitfallCardKeyByHintLine.get(h))
+      .filter((k): k is string => Boolean(k));
+    for (const h of drainedHints) {
+      this.pitfallCardKeyByHintLine.delete(h);
+    }
     this.ctx.pendingPitfallHints.delete(sessionId);
     this.pitfallHintsDrainedCount += drainedHints.length;
 
@@ -1621,11 +1857,12 @@ export class ContextCompilerService {
       innerBudget,
     );
     if (!body) {
-      return { xml: "", drainedHints };
+      return { xml: "", drainedHints, drainedCardKeys };
     }
     return {
       xml: `${PITFALL_HINTS_OPEN}${body}${PITFALL_HINTS_CLOSE}`,
       drainedHints,
+      drainedCardKeys,
     };
   }
 }

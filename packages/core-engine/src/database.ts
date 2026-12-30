@@ -30,8 +30,9 @@ import { applyMigrationV39 } from "./migrations/v39-workflow-v2.js";
 import { applyMigrationV40 } from "./migrations/v40-project-worktree-pool.js";
 import { applyMigrationV41 } from "./migrations/v41-memory-pack-scope.js";
 import { applyMigrationV42 } from "./migrations/v42-knowledge-v2-index-boards-seeds.js";
+import { applyMigrationV43 } from "./migrations/v43-knowledge-v2-reflection-attribution.js";
 
-export const SCHEMA_VERSION = 42;
+export const SCHEMA_VERSION = 43;
 
 export const CORE_SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -240,16 +241,19 @@ CREATE TABLE IF NOT EXISTS artifacts (
 
 -- 11. Agent 自沉淀提案队列
 CREATE TABLE IF NOT EXISTS skill_drafts (
-  id              TEXT PRIMARY KEY,
-  kind            TEXT NOT NULL CHECK(kind IN ('skill', 'invariant', 'bot_blueprint')),
-  source_session  TEXT NOT NULL,
-  title           TEXT NOT NULL,
-  content_md      TEXT NOT NULL,
-  status          TEXT NOT NULL DEFAULT 'proposed' CHECK(status IN ('proposed', 'approved', 'rejected', 'applied')),
-  source_kind     TEXT NOT NULL DEFAULT 'manual' CHECK(source_kind IN ('manual', 'explicit_friction', 'trajectory_distill', 'memory_promote')),
-  anomaly_id      TEXT,
-  created_at      INTEGER NOT NULL,
-  reviewed_at     INTEGER
+  id                  TEXT PRIMARY KEY,
+  kind                TEXT NOT NULL CHECK(kind IN ('skill', 'invariant', 'bot_blueprint')),
+  source_session      TEXT NOT NULL,
+  title               TEXT NOT NULL,
+  content_md          TEXT NOT NULL,
+  status              TEXT NOT NULL DEFAULT 'proposed' CHECK(status IN ('proposed', 'approved', 'rejected', 'applied')),
+  source_kind         TEXT NOT NULL DEFAULT 'manual' CHECK(source_kind IN ('manual', 'explicit_friction', 'trajectory_distill', 'memory_promote', 'sleep_reflection')),
+  anomaly_id          TEXT,
+  draft_mode          TEXT NOT NULL DEFAULT 'new',
+  target_skill_name   TEXT,
+  quality_report_json TEXT,
+  created_at          INTEGER NOT NULL,
+  reviewed_at         INTEGER
 );
 
 -- 12. 历史情景全文检索虚拟表（trigram 分词器支持中文、英文与代码符号）
@@ -939,6 +943,8 @@ export class CoreDatabase {
     applyMigrationV41(this.db);
     // Idempotent v42 migration: Knowledge & Memory OS v2 Phase 2 (hybrid index, embeddings, live state boards, skill seeds, decision category)
     applyMigrationV42(this.db);
+    // Idempotent v43 migration: Knowledge & Memory OS v2 Phase 3 (sleep reflection runs, utility attribution events, draft quality metadata)
+    applyMigrationV43(this.db);
 
     this.db
       .prepare("INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('schema_version', ?)")

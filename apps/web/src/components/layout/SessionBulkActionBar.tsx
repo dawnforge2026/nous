@@ -148,13 +148,13 @@ export function SessionBulkActionBar({
       data-testid="session-bulk-action-bar"
       style={{
         flexShrink: 0,
-        borderTop: "1px solid var(--border-subtle)",
+        borderTop: "1px solid var(--border-hairline)",
         background: "var(--bg-surface)",
         padding: "8px 10px",
         display: "flex",
         flexDirection: "column",
         gap: 6,
-        boxShadow: "0 -4px 12px color-mix(in srgb, var(--shadow-color, #000) 8%, transparent)",
+        boxShadow: "var(--shadow-md)",
       }}
     >
       {/* Top row: Selected count + Select All / Clear + Exit */}

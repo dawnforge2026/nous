@@ -1293,12 +1293,12 @@ pub fn hex_to_win32_colorref(hex: &str) -> Option<u32> {
     Some(rgb_to_win32_colorref(r, g, b))
 }
 
-/// Returns the Nous Win32 caption `COLORREF` for dark (`#0d1117`) or light (`#f8fafc`) chrome.
+/// Returns the Nous Win32 caption `COLORREF` for dark Obsidian (`#0e0f12`) or light Warm (`#ffffff`) chrome.
 pub const fn nous_caption_colorref(dark: bool) -> u32 {
     if dark {
-        rgb_to_win32_colorref(0x0d, 0x11, 0x17) // 0x0017110D
+        rgb_to_win32_colorref(0x0e, 0x0f, 0x12) // 0x00120F0E
     } else {
-        rgb_to_win32_colorref(0xf8, 0xfa, 0xfc) // 0x00FCFAF8
+        rgb_to_win32_colorref(0xff, 0xff, 0xff) // 0x00FFFFFF
     }
 }
 
@@ -7531,13 +7531,13 @@ mod tests {
 
     #[test]
     fn converts_theme_hex_colors_to_win32_colorref() {
-        assert_eq!(hex_to_win32_colorref("#0d1117"), Some(0x0017110D));
-        assert_eq!(hex_to_win32_colorref("#f8fafc"), Some(0x00FCFAF8));
-        assert_eq!(hex_to_win32_colorref("0D1117"), Some(0x0017110D));
-        assert_eq!(nous_caption_colorref(true), 0x0017110D);
-        assert_eq!(nous_caption_colorref(false), 0x00FCFAF8);
-        assert_eq!(rgb_to_win32_colorref(0x0d, 0x11, 0x17), 0x0017110D);
-        assert_eq!(rgb_to_win32_colorref(0xf8, 0xfa, 0xfc), 0x00FCFAF8);
+        assert_eq!(hex_to_win32_colorref("#0e0f12"), Some(0x00120F0E));
+        assert_eq!(hex_to_win32_colorref("#ffffff"), Some(0x00FFFFFF));
+        assert_eq!(hex_to_win32_colorref("0E0F12"), Some(0x00120F0E));
+        assert_eq!(nous_caption_colorref(true), 0x00120F0E);
+        assert_eq!(nous_caption_colorref(false), 0x00FFFFFF);
+        assert_eq!(rgb_to_win32_colorref(0x0e, 0x0f, 0x12), 0x00120F0E);
+        assert_eq!(rgb_to_win32_colorref(0xff, 0xff, 0xff), 0x00FFFFFF);
 
         assert_eq!(hex_to_win32_colorref("#fff"), None);
         assert_eq!(hex_to_win32_colorref("#zzzzzz"), None);

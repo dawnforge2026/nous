@@ -2430,9 +2430,9 @@ function CockpitSidebarInner({
         }}
       >
         <Dialog.Portal>
-          <Dialog.Overlay className="radix-dialog-overlay" />
+          <Dialog.Overlay className="radix-overlay" />
           <Dialog.Content
-            className="radix-dialog-content"
+            className="radix-content"
             data-testid="session-tags-editor-dialog"
             style={{ maxWidth: 400, padding: 18 }}
           >

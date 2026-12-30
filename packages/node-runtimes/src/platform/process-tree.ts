@@ -256,14 +256,39 @@ export function findExecutableOnPath(name: string, extraDirs: string[] = []): st
 export interface UnwrappedCommand {
   command: string;
   argsPrefix: string[];
+  extraEnv?: Record<string, string>;
+}
+
+function parseWindowsCmdStaticArgs(rawRemainder: string, baseDir: string): string[] {
+  const args: string[] = [];
+  const tokenRe = /"([^"\r\n]*)"|([^\s]+)/g;
+  let m: RegExpExecArray | null;
+  while ((m = tokenRe.exec(rawRemainder)) !== null) {
+    const token = (m[1] ?? m[2] ?? "").trim();
+    if (!token) continue;
+    // Stop at batch forwarding args (`%*`, `%1`, etc.) or redirection / command chaining
+    if (token === "%*" || /^%(?:~?[0-9]|~?\*)$/.test(token) || /^[&|><]/.test(token)) {
+      break;
+    }
+    const dpMatch = /^%(?:~?dp0%|~dp0)[\\/]*(.+)$/i.exec(token);
+    if (dpMatch?.[1]) {
+      const rel = dpMatch[1].replaceAll("\\", "/");
+      args.push(resolve(baseDir, rel));
+    } else {
+      args.push(token);
+    }
+  }
+  return args;
 }
 
 /**
  * Unwraps Windows npm/pnpm `.cmd` / `.bat` shims AND direct `.js`/`.mjs`/`.cjs` script entrypoints
- * into `{ command: nodeExecPath, argsPrefix: [scriptPath] }` — or `{ command: exePath, argsPrefix: [] }`
- * when a Windows `.cmd`/`.bat` shim directly invokes an existing `%dp0%`/`%~dp0` native `.exe` binary —
- * so callers can ALWAYS run `execFile`/`spawn` with `shell: false` (eliminating `cmd.exe` `&` URL
- * truncation, injection, and Windows `ENOEXEC` errors when executing `.js` bins directly).
+ * into `{ command: nodeExecPath, argsPrefix: [scriptPath] }` — or `{ command: exePath, argsPrefix: [...] }`
+ * when a Windows `.cmd`/`.bat` shim directly invokes an existing `%dp0%`/`%~dp0` native `.exe` binary
+ * (including Electron-style `.cmd` shims that invoke an Electron `.exe` with `cli.js`, without
+ * mistakenly unwrapping Electron's `cli.js` to plain system `node`) — so callers can ALWAYS run
+ * `execFile`/`spawn` with `shell: false` (eliminating `cmd.exe` `&` URL truncation, injection, and
+ * Windows `ENOEXEC` errors when executing `.js` bins directly).
  *
  * When `rejectUnwrappedBatch` is true, refuses to execute any `.cmd`/`.bat` file that
  * cannot be unwrapped to a concrete JS entrypoint or native `.exe` binary rather than
@@ -290,6 +315,7 @@ export function unwrapWindowsCommandShim(
   if (platform === "win32" && /\.(cmd|bat)$/i.test(binPath)) {
     if (existsSync(binPath)) {
       const content = readFileSync(binPath, "utf-8");
+      const binDir = dirname(binPath);
 
       // Official Node.js Windows `npm.cmd` pattern sets `NPM_CLI_JS=%~dp0\node_modules\npm\bin\npm-cli.js`
       // after `NPM_PREFIX_JS`; match `NPM_CLI_JS` explicitly first so we never unwrap to `npm-prefix.js`.
@@ -297,7 +323,7 @@ export function unwrapWindowsCommandShim(
         /^\s*SET\s+"?NPM_CLI_JS=%(?:~?dp0%|~dp0)[\\/]*([^"\r\n]+\.(?:mjs|cjs|js))"?/im.exec(content);
       if (npmCliMatch?.[1]) {
         const relScript = npmCliMatch[1].replaceAll("\\", "/");
-        const scriptPath = resolve(dirname(binPath), relScript);
+        const scriptPath = resolve(binDir, relScript);
         if (isExistingFile(scriptPath)) {
           return {
             command: nodeExecPath,
@@ -306,41 +332,70 @@ export function unwrapWindowsCommandShim(
         }
       }
 
-      // Standard npm/pnpm/yarn Windows JS shim patterns:
-      // - npm:  "%_prog%" "%dp0%\node_modules\...\bin.js" %*
-      // - pnpm: "%_prog%" "%~dp0\..\pkg\bin\cli.js" %*
-      const match =
-        /"%(?:~?dp0%|~dp0)[\\/]*([^"\r\n]+\.(?:mjs|cjs|js))"/i.exec(content) ??
-        /%(?:~?dp0%|~dp0)[\\/]*([^\s"\r\n]+\.(?:mjs|cjs|js))/i.exec(content);
-      if (match?.[1]) {
-        const relScript = match[1].replaceAll("\\", "/");
-        const scriptPath = resolve(dirname(binPath), relScript);
-        if (isExistingFile(scriptPath)) {
-          return {
-            command: nodeExecPath,
-            argsPrefix: [scriptPath],
-          };
-        }
-      }
+      // Detect Electron-style environment flags (e.g. `SET ELECTRON_RUN_AS_NODE=1` in VS Code / AGY `.cmd` shims).
+      const electronRunAsNodeMatch = /^\s*SET\s+"?ELECTRON_RUN_AS_NODE=([^"\r\n]*)"?/im.exec(content);
+      const hasElectronRunAsNode = Boolean(electronRunAsNodeMatch);
+      const electronEnvVal = electronRunAsNodeMatch?.[1]?.trim();
 
-      // Windows npm/pnpm native binary `.cmd` shim pattern:
-      // e.g. `"%dp0%\node_modules\@anthropic-ai\claude-code\bin\claude.exe"   %*`
-      // Only inspect direct execution lines (skip `SET`, `IF`, `FOR`, `REM`, `::`, `ECHO`, labels).
+      // Inspect direct execution lines for native `.exe` binaries FIRST (before generic JS regex),
+      // so Electron-style `.cmd` shims (`"%~dp0..\App.exe" "%~dp0..\resources\app\out\cli.js" %*`)
+      // and native binary npm shims (`"%dp0%\...\claude.exe" %*`) are never mistakenly unwrapped
+      // to plain system `node`.
+      let sawNonNodeExeInvocation = false;
       for (const rawLine of content.split(/\r?\n/)) {
-        const line = rawLine.trim();
-        if (!line || /^(?:@?echo\b|rem\b|::|set\b|setlocal\b|endlocal\b|if\b|for\b|goto\b|call\b|exit\b|:)/i.test(line)) {
+        const trimmedLine = rawLine.trim();
+        if (
+          !trimmedLine ||
+          /^(?:@?echo\b|rem\b|::|set\b|setlocal\b|endlocal\b|if\b|for\b|goto\b|exit\b|:)/i.test(trimmedLine)
+        ) {
           continue;
         }
+        // Allow `call "%~dp0..\App.exe" ...` while skipping internal batch label calls (`call :find_dp0`)
+        const line = /^call\s+(?!:)/i.test(trimmedLine)
+          ? trimmedLine.replace(/^call\s+/i, "").trim()
+          : /^call\b/i.test(trimmedLine)
+            ? ""
+            : trimmedLine;
+        if (!line) continue;
+
         const exeMatch =
-          /^"%(?:~?dp0%|~dp0)[\\/]*([^"\r\n]+\.exe)"(?:\s|$)/i.exec(line) ??
-          /^%(?:~?dp0%|~dp0)[\\/]*([^\s"\r\n]+\.exe)(?:\s|$)/i.exec(line);
+          /^"%(?:~?dp0%|~dp0)[\\/]*([^"\r\n]+\.exe)"(?:\s+(.*))?$/i.exec(line) ??
+          /^%(?:~?dp0%|~dp0)[\\/]*([^\s"\r\n]+\.exe)(?:\s+(.*))?$/i.exec(line);
         if (exeMatch?.[1]) {
           const relExe = exeMatch[1].replaceAll("\\", "/");
-          const exePath = resolve(dirname(binPath), relExe);
-          if (isExistingFile(exePath)) {
+          const exePath = resolve(binDir, relExe);
+          const exeBase = (relExe.split("/").pop() ?? "").toLowerCase();
+          if (exeBase !== "node.exe") {
+            sawNonNodeExeInvocation = true;
+            if (isExistingFile(exePath)) {
+              const remainder = exeMatch[2] ?? "";
+              const staticArgs = parseWindowsCmdStaticArgs(remainder, binDir);
+              return {
+                command: exePath,
+                argsPrefix: staticArgs,
+                ...(hasElectronRunAsNode && electronEnvVal
+                  ? { extraEnv: { ELECTRON_RUN_AS_NODE: electronEnvVal } }
+                  : {}),
+              };
+            }
+          }
+        }
+      }
+
+      // Standard npm/pnpm/yarn Windows JS shim patterns (ONLY when not an Electron / non-Node `.exe` shim):
+      // - npm:  "%_prog%" "%dp0%\node_modules\...\bin.js" %*
+      // - pnpm: "%_prog%" "%~dp0\..\pkg\bin\cli.js" %*
+      if (!hasElectronRunAsNode && !sawNonNodeExeInvocation) {
+        const match =
+          /"%(?:~?dp0%|~dp0)[\\/]*([^"\r\n]+\.(?:mjs|cjs|js))"/i.exec(content) ??
+          /%(?:~?dp0%|~dp0)[\\/]*([^\s"\r\n]+\.(?:mjs|cjs|js))/i.exec(content);
+        if (match?.[1]) {
+          const relScript = match[1].replaceAll("\\", "/");
+          const scriptPath = resolve(binDir, relScript);
+          if (isExistingFile(scriptPath)) {
             return {
-              command: exePath,
-              argsPrefix: [],
+              command: nodeExecPath,
+              argsPrefix: [scriptPath],
             };
           }
         }

@@ -5,6 +5,7 @@ import {
   type AgentAnomalyScanResult,
 } from "@nous/core-engine";
 import {
+  checkDraftHygiene,
   distillTrajectoryFriction,
   redactSecrets,
   TrajectoryDistillError,
@@ -213,7 +214,8 @@ export class AnomalyService {
         }
       | undefined;
 
-    if (autoDistill) {
+    const sleepReflectionEnabled = Boolean(this.ctx.services.sleepReflection?.isEnabled());
+    if (autoDistill && !sleepReflectionEnabled) {
       const createdDrafts: EnrichedSkillDraft[] = [];
       const skipped: Array<
         TrajectoryDistillSkippedItem & { sessionId: string; anomalyId?: string | null }
@@ -348,7 +350,34 @@ export class AnomalyService {
     });
 
     const createdDrafts: EnrichedSkillDraft[] = [];
+    const hygieneRejectedSkipped: TrajectoryDistillSkippedItem[] = [];
     for (const proposal of distilled.proposals) {
+      // Gate 1 hygiene check: NEVER emit raw /home/..., /Users/..., /tmp/..., brain/<uuid>,
+      // recover-scratch-* / recover-python3-*, or leaked sess_* inside actionable instructions/title.
+      // (Strip only the distiller's own provenance metadata lines referencing this sessionId.)
+      const contentWithoutProvenance = proposal.contentMd
+        .replace(
+          /^_(?:Distilled automatically|Proposed update to existing skill)[^\n]*_$/gm,
+          "",
+        )
+        .replace(/^- Source session:\s*`[^`]+`$/gm, "");
+      const hygiene = checkDraftHygiene({
+        kind: proposal.draftKind,
+        title: proposal.title,
+        contentMd: contentWithoutProvenance,
+      });
+      const blockingReasons = hygiene.reasons.filter(
+        (r) => !r.startsWith("hygiene_hardcoded_tmp_path:"),
+      );
+      if (blockingReasons.length > 0) {
+        hygieneRejectedSkipped.push({
+          reason: "no_recovery_arc",
+          matchedName: proposal.title,
+          detail: `Filtered by Gate 1 hygiene guard: ${blockingReasons.join("; ")}`,
+        });
+        continue;
+      }
+
       // Owner Approval Mandatory: ALWAYS persisted with status = 'proposed' (NEVER auto-committed to Git)
       const draft = this.ctx.orchestrator.createSkillDraft({
         kind: proposal.draftKind,
@@ -391,7 +420,7 @@ export class AnomalyService {
         ...(p.updateTargetSkill ? { updateTargetSkill: p.updateTargetSkill } : {}),
         ...(p.dedupSimilarity !== undefined ? { dedupSimilarity: p.dedupSimilarity } : {}),
       })),
-      skipped: distilled.skipped,
+      skipped: [...distilled.skipped, ...hygieneRejectedSkipped],
     };
   }
 }

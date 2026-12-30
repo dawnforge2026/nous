@@ -647,6 +647,67 @@ describe("@nous/node-runtimes", () => {
     expect(() =>
       unwrapWindowsCommandShim(rawBat, { platform: "win32", rejectUnwrappedBatch: true }),
     ).toThrow(/Refusing to execute non-Node Windows batch shim/);
+
+    // Electron-style Windows .cmd shim (e.g. Antigravity / VS Code invoking Electron .exe with cli.js)
+    // MUST NOT mistakenly unwrap cli.js to plain system node.
+    const electronRoot = join(work, "electron-app");
+    const electronBinDir = join(electronRoot, "bin");
+    const electronCliDir = join(electronRoot, "resources", "app", "out");
+    mkdirSync(electronBinDir, { recursive: true });
+    mkdirSync(electronCliDir, { recursive: true });
+    const electronExe = join(electronRoot, "Antigravity.exe");
+    const electronCliJs = join(electronCliDir, "cli.js");
+    writeFileSync(electronExe, "MZ");
+    writeFileSync(electronCliJs, "console.log('electron-cli');\n");
+    const electronCmd = join(electronBinDir, "agy.cmd");
+    writeFileSync(
+      electronCmd,
+      [
+        "@echo off",
+        "setlocal",
+        "set VSCODE_DEV=",
+        "set ELECTRON_RUN_AS_NODE=1",
+        '"%~dp0..\\Antigravity.exe" "%~dp0..\\resources\\app\\out\\cli.js" %*',
+        "endlocal",
+      ].join("\r\n"),
+    );
+    expect(
+      unwrapWindowsCommandShim(electronCmd, {
+        platform: "win32",
+        nodeExecPath: process.execPath,
+        rejectUnwrappedBatch: true,
+      }),
+    ).toEqual({
+      command: electronExe,
+      argsPrefix: [electronCliJs],
+      extraEnv: { ELECTRON_RUN_AS_NODE: "1" },
+    });
+
+    // Electron-style shim with dynamic/missing exe variable MUST NOT fall back to plain node on cli.js
+    const dynamicElectronCmd = join(electronBinDir, "agy-dynamic.cmd");
+    writeFileSync(
+      dynamicElectronCmd,
+      [
+        "@echo off",
+        "setlocal",
+        "set ELECTRON_RUN_AS_NODE=1",
+        '"%ELECTRON_EXE%" "%~dp0..\\resources\\app\\out\\cli.js" %*',
+        "endlocal",
+      ].join("\r\n"),
+    );
+    expect(() =>
+      unwrapWindowsCommandShim(dynamicElectronCmd, {
+        platform: "win32",
+        nodeExecPath: process.execPath,
+        rejectUnwrappedBatch: true,
+      }),
+    ).toThrow(/Refusing to execute non-Node Windows batch shim/);
+    expect(
+      unwrapWindowsCommandShim(dynamicElectronCmd, {
+        platform: "win32",
+        nodeExecPath: process.execPath,
+      }),
+    ).toEqual({ command: dynamicElectronCmd, argsPrefix: [] });
   });
 
   it("v0.7.3: sanitizeSubprocessEnv strips union of Nous, IM, Git, LLM, Cloud, and generic secret keys while preserving runtime and proxy vars", () => {

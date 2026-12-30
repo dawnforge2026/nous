@@ -26,15 +26,15 @@ describe("Knowledge & Memory OS v2 — Phase 2 Core Engine & Migration v42", () 
     }
   });
 
-  it("fresh CoreDatabase initializes SCHEMA_VERSION = 42 with all v42 tables and decision category support", () => {
+  it("fresh CoreDatabase initializes SCHEMA_VERSION >= 42 with all v42 tables and decision category support", () => {
     const dbPath = makeTempDbPath();
     const coreDb = new CoreDatabase(dbPath);
     try {
-      expect(SCHEMA_VERSION).toBe(42);
+      expect(SCHEMA_VERSION).toBeGreaterThanOrEqual(42);
       const verRow = coreDb.db
         .prepare("SELECT value FROM schema_meta WHERE key = 'schema_version'")
         .get() as { value: string };
-      expect(verRow.value).toBe("42");
+      expect(Number(verRow.value)).toBe(SCHEMA_VERSION);
 
       const tables = (
         coreDb.db

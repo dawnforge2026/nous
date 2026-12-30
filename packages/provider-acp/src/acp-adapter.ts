@@ -814,7 +814,12 @@ export function normalizeAcpUsage(raw: unknown, providerId?: string): AcpUsageMe
   const totalInput = inputIsExclusive
     ? input + cachedRead + cachedWrite
     : Math.max(input, cachedRead);
-  const uncachedInput = inputIsExclusive ? input : Math.max(0, totalInput - cachedRead);
+  const uncachedInput =
+    explicitUncached !== null
+      ? Math.max(0, Math.trunc(explicitUncached))
+      : inputIsExclusive
+        ? input
+        : Math.max(0, totalInput - cachedRead - cachedWrite);
 
   return {
     inputTokens: totalInput,
@@ -1137,18 +1142,41 @@ export function resolveTurnUsageMetrics(opts: {
     peakContextTokens = Math.max(uncachedEstimate, perStepFloor);
   }
 
-  const summedUpdateCost = usageUpdates.reduce(
-    (acc, u) => (typeof u.costUsd === "number" && Number.isFinite(u.costUsd) ? acc + u.costUsd : acc),
-    0,
+  const lastUpdateForCost =
+    usageUpdates.length > 0 ? usageUpdates[usageUpdates.length - 1]! : undefined;
+  const sumInputsForCost = usageUpdates.reduce((acc, u) => acc + u.inputTokens, 0);
+  const inferredPerStepWithPrompt =
+    Boolean(promptUsage) &&
+    !opts.explicitCumulative &&
+    (!isMonotonic ||
+      (usageUpdates.length >= 2 &&
+        lastUpdateForCost !== undefined &&
+        sumInputsForCost > lastUpdateForCost.inputTokens &&
+        Math.abs(promptUsage!.inputTokens - sumInputsForCost) <
+          Math.abs(promptUsage!.inputTokens - lastUpdateForCost.inputTokens)));
+  const updatesAreCumulative = Boolean(
+    looksCumulativeWithoutPrompt ||
+      opts.explicitCumulative ||
+      (promptUsage && usageUpdates.length >= 2 && isMonotonic && !inferredPerStepWithPrompt),
   );
-  const hasUpdateCost = usageUpdates.some(
-    (u) => typeof u.costUsd === "number" && Number.isFinite(u.costUsd),
-  );
+
+  let latestUpdateCost: number | undefined;
+  let summedUpdateCost = 0;
+  let hasUpdateCost = false;
+  for (const u of usageUpdates) {
+    if (typeof u.costUsd === "number" && Number.isFinite(u.costUsd) && u.costUsd >= 0) {
+      hasUpdateCost = true;
+      summedUpdateCost += u.costUsd;
+      latestUpdateCost = u.costUsd;
+    }
+  }
   const resolvedCostUsd =
     totals.costUsd !== undefined
       ? totals.costUsd
       : hasUpdateCost
-        ? summedUpdateCost
+        ? updatesAreCumulative
+          ? latestUpdateCost
+          : summedUpdateCost
         : undefined;
 
   return {
@@ -1777,9 +1805,21 @@ export function extractSubagentSpawnInputMeta(
   const candidates = [name, title]
     .filter((v): v is string => typeof v === "string" && v.trim().length > 0)
     .map((v) => v.trim());
-  const isAsyncLauncher = candidates.some((c) =>
-    /(?:^|[:/__\s])(?:invoke_subagent|spawn_subagent|launch_subagent|swarm)$/i.test(c),
+  const runInBackground =
+    rec?.run_in_background === true ||
+    rec?.runInBackground === true ||
+    (typeof rec?.run_in_background === "string" &&
+      rec.run_in_background.trim().toLowerCase() === "true") ||
+    (typeof rec?.runInBackground === "string" &&
+      rec.runInBackground.trim().toLowerCase() === "true");
+  const isClaudeAgentOrTaskTool = candidates.some((c) =>
+    /(?:^|[:/__\s])(?:agent|task|claude_agent|agent_task)$/i.test(c),
   );
+  const isAsyncLauncher =
+    candidates.some((c) =>
+      /(?:^|[:/__\s])(?:invoke_subagent|spawn_subagent|launch_subagent|swarm)$/i.test(c),
+    ) ||
+    (runInBackground && isClaudeAgentOrTaskTool);
 
   return {
     ...(role ? { role } : {}),
@@ -1806,6 +1846,8 @@ export function extractSubagentIdFromOutput(rawOutput: unknown): string | undefi
     "conversation_id",
     "agentId",
     "agent_id",
+    "taskId",
+    "task_id",
     "workerId",
     "worker_id",
   ]);
@@ -3985,27 +4027,35 @@ export class AcpProviderAdapter {
       } catch (err) {
         const errCode = (err as { code?: unknown } | undefined)?.code;
         if (errCode === -32601 && active.entry.supportsSessionSteerNotification) {
-          await active.entry.conn.agent.notify("session/steer", steerParams);
-          active.turn.onEvent({
-            type: "steer_consumed",
-            ...(opts?.steerId ? { steerId: opts.steerId } : {}),
-            mode: "native_steer",
-            consumedAt: Date.now(),
-          });
-          return { delivered: true, mode: "native_steer" };
+          try {
+            await active.entry.conn.agent.notify("session/steer", steerParams);
+            active.turn.onEvent({
+              type: "steer_consumed",
+              ...(opts?.steerId ? { steerId: opts.steerId } : {}),
+              mode: "native_steer",
+              consumedAt: Date.now(),
+            });
+            return { delivered: true, mode: "native_steer" };
+          } catch {
+            return { delivered: false, mode: "native_steer" };
+          }
         }
         return { delivered: false, mode: "native_steer" };
       }
     }
     if (active.entry.supportsSessionSteerNotification) {
-      await active.entry.conn.agent.notify("session/steer", steerParams);
-      active.turn.onEvent({
-        type: "steer_consumed",
-        ...(opts?.steerId ? { steerId: opts.steerId } : {}),
-        mode: "native_steer",
-        consumedAt: Date.now(),
-      });
-      return { delivered: true, mode: "native_steer" };
+      try {
+        await active.entry.conn.agent.notify("session/steer", steerParams);
+        active.turn.onEvent({
+          type: "steer_consumed",
+          ...(opts?.steerId ? { steerId: opts.steerId } : {}),
+          mode: "native_steer",
+          consumedAt: Date.now(),
+        });
+        return { delivered: true, mode: "native_steer" };
+      } catch {
+        return { delivered: false, mode: "native_steer" };
+      }
     }
     active.turn.queuedSteers.push({
       ...(opts?.steerId ? { steerId: opts.steerId } : {}),
@@ -4115,17 +4165,31 @@ export class AcpProviderAdapter {
         mcpServers,
         systemPrompt: opts.systemPrompt,
         supportsNativeSystemPrompt: entry.supportsNativeSystemPrompt,
+        supportsAgyMetaSystemPrompt: entry.supportsAgyMetaSystemPrompt,
         signal: opts.signal,
       });
 
       if (res.strategy === "native_acp" && res.nativeSessionRef) {
-        if (targetCwd === entry.cwd) {
+        const isNeutralWarmHandle = Boolean(
+          entry.warmHandle && entry.warmHandle.key.cwdHashOrNeutral === NEUTRAL_WARM_POOL_CWD_KEY,
+        );
+        if (targetCwd === resolve(opts.cwd) || targetCwd === resolve(entry.cwd) || isNeutralWarmHandle) {
           entry.knownSessions.add(res.nativeSessionRef);
+        }
+        const forkHubMcpUrl = (opts.mcpServers ?? []).find(
+          (srv): srv is Extract<McpServerConfig, { type: "http" }> =>
+            srv.type === "http" && isNousHubMcpServerName(srv.name),
+        )?.url;
+        if (forkHubMcpUrl) {
+          entry.sessionHubMcpUrls.set(res.nativeSessionRef, forkHubMcpUrl);
         }
         if (res.configOptions) {
           this.recordSessionConfigOptions(entry, res.nativeSessionRef, res.configOptions);
         }
-        if (entry.supportsNativeSystemPrompt && opts.systemPrompt?.trim()) {
+        if (
+          (entry.supportsNativeSystemPrompt || entry.supportsAgyMetaSystemPrompt) &&
+          opts.systemPrompt?.trim()
+        ) {
           entry.systemPromptAppliedSessions.add(res.nativeSessionRef);
         }
       }
@@ -4181,6 +4245,23 @@ export class AcpProviderAdapter {
   }
 
   /**
+   * Evict all idle warm ACP processes owned by this adapter (both its local pool and the shared
+   * `AcpWarmPool` for `this.config.id`). Used before and after `node.cli_update` so Windows avoids
+   * `EBUSY` binary file locks and upgraded CLI binaries take effect immediately.
+   */
+  public async evictIdleWorkers(): Promise<void> {
+    const idleEntries: Array<[string, WarmProcessEntry]> = [];
+    for (const [key, entry] of this.pool.entries()) {
+      if (entry.inFlightCount > 0) continue;
+      idleEntries.push([key, entry]);
+    }
+    await Promise.allSettled([
+      ...idleEntries.map(([key, entry]) => this.evictProcess(key, entry)),
+      ...(this.warmPool ? [this.warmPool.evictForProvider(this.config.id)] : []),
+    ]);
+  }
+
+  /**
    * Evict idle warm ACP processes whose cwd lies within `targetPath` (critical on Windows
    * so `git worktree remove` does not fail with EBUSY due to an open cwd handle).
    */
@@ -4202,7 +4283,16 @@ export class AcpProviderAdapter {
   }
 
   public async runTurn(opts: AcpRunTurnOptions): Promise<AcpTurnResult> {
+    const emitCancelledDone = (finalText = "", ref?: string): void => {
+      opts.onEvent({
+        type: "done",
+        finalText,
+        ...(ref && ref.trim().length > 0 ? { nativeSessionRef: ref } : {}),
+      });
+    };
+
     if (opts.signal?.aborted) {
+      emitCancelledDone("", opts.nativeSessionRef);
       return {
         stopReason: "cancelled",
         finalText: "",
@@ -4263,6 +4353,7 @@ export class AcpProviderAdapter {
       // strictly before any prompt or tool call is sent (`mutatingToolCalls === 0`).
       for (let attempt = 0; ; attempt++) {
         if (opts.signal?.aborted) {
+          emitCancelledDone("", opts.nativeSessionRef);
           return {
             stopReason: "cancelled",
             finalText: "",
@@ -4288,6 +4379,7 @@ export class AcpProviderAdapter {
 
         if (opts.signal?.aborted) {
           armIdleTimerIfUnused(acquired);
+          emitCancelledDone("", opts.nativeSessionRef);
           return {
             stopReason: "cancelled",
             finalText: "",
@@ -4315,6 +4407,7 @@ export class AcpProviderAdapter {
           resumed = resolved.resumed;
 
           if (opts.signal?.aborted) {
+            emitCancelledDone("", sessionId);
             return {
               stopReason: "cancelled",
               finalText: "",
@@ -4339,6 +4432,7 @@ export class AcpProviderAdapter {
           }
 
           if (opts.signal?.aborted) {
+            emitCancelledDone("", sessionId);
             return {
               stopReason: "cancelled",
               finalText: "",
@@ -4364,6 +4458,7 @@ export class AcpProviderAdapter {
           );
 
           if (opts.signal?.aborted) {
+            emitCancelledDone("", sessionId);
             return {
               stopReason: "cancelled",
               finalText: "",
@@ -4378,6 +4473,7 @@ export class AcpProviderAdapter {
         } catch (err) {
           if (err instanceof AcpSetupTimeoutError && opts.signal?.aborted) {
             turnFailedTransport = true;
+            emitCancelledDone("", sessionId || opts.nativeSessionRef);
             return {
               stopReason: "cancelled",
               finalText: "",
@@ -4403,6 +4499,7 @@ export class AcpProviderAdapter {
           await this.releaseTimedOutSetupEntry(poolKey, timedOutEntry);
 
           if (opts.signal?.aborted) {
+            emitCancelledDone("", opts.nativeSessionRef);
             return {
               stopReason: "cancelled",
               finalText: "",
@@ -4799,6 +4896,7 @@ export class AcpProviderAdapter {
           turnCtx.lastUsageUpdate = null;
           turnCtx.peakContextTokens = null;
           turnCtx.roundToolCallIds.clear();
+          turnCtx.closedToolCallIds.clear();
           turnCtx.openClientScheduleTimers.clear();
           turnCtx.explicitCumulative = Boolean(this.config.explicitCumulative);
 
@@ -4915,9 +5013,22 @@ export class AcpProviderAdapter {
           nativeCapabilities: this.buildSessionNativeSnapshot(activeEntry, sessionId),
         };
       } catch (err) {
+        stopSubagentTranscriptPoller(turnCtx);
+        const abortSettleNow = Date.now();
+        const openSubagentStatus: "cancelled" | "error" = opts.signal?.aborted
+          ? "cancelled"
+          : "error";
+        for (const sub of turnCtx.subagentsById.values()) {
+          if (sub.doneEmitted) continue;
+          emitSubagentDoneEvent(turnCtx, sub, {
+            status: openSubagentStatus,
+            completedAt: abortSettleNow,
+          });
+        }
         closeDanglingToolCalls(turnCtx, true);
         if (opts.signal?.aborted && turnFailedTransport) {
           const finalText = turnCtx.textChunks.join("");
+          emitCancelledDone(finalText, sessionId);
           return {
             stopReason: "cancelled",
             finalText,
@@ -4972,6 +5083,7 @@ export class AcpProviderAdapter {
       }
     } catch (err) {
       if (opts.signal?.aborted && err instanceof Error && err.name === "AbortError") {
+        emitCancelledDone("", sessionId || opts.nativeSessionRef);
         return {
           stopReason: "cancelled",
           finalText: "",
@@ -6343,6 +6455,37 @@ export class AcpProviderAdapter {
             const isSubagentTool = Boolean(trackedChildMeta?.isSubagentTool);
             if (!isSubagentTool) {
               turn.roundToolCallIds.add(u.toolCallId);
+              const existingSpawnMeta = turn.subagentSpawnByParentCallId.get(u.toolCallId);
+              if (existingSpawnMeta && u.rawInput !== undefined) {
+                const updatedSpawn = extractSubagentSpawnInputMeta(effName, effTitle, effRawInput);
+                if (updatedSpawn.isAsyncLauncher && !existingSpawnMeta.isAsyncLauncher) {
+                  existingSpawnMeta.isAsyncLauncher = true;
+                  if (
+                    !existingSpawnMeta.subagentId &&
+                    !turn.unlinkedPendingSpawns.some((item) => item.callId === u.toolCallId)
+                  ) {
+                    turn.unlinkedPendingSpawns.push({
+                      callId: u.toolCallId,
+                      meta: existingSpawnMeta,
+                    });
+                  }
+                }
+                if (!existingSpawnMeta.role && updatedSpawn.role) {
+                  existingSpawnMeta.role = updatedSpawn.role;
+                }
+                if (!existingSpawnMeta.agentType && updatedSpawn.agentType) {
+                  existingSpawnMeta.agentType = updatedSpawn.agentType;
+                }
+                if (!existingSpawnMeta.model && updatedSpawn.model) {
+                  existingSpawnMeta.model = updatedSpawn.model;
+                }
+                if (!existingSpawnMeta.promptPreview && updatedSpawn.promptPreview) {
+                  existingSpawnMeta.promptPreview = updatedSpawn.promptPreview;
+                }
+                if (!existingSpawnMeta.prompt && updatedSpawn.prompt) {
+                  existingSpawnMeta.prompt = updatedSpawn.prompt;
+                }
+              }
             }
 
             const updateToolKind =
@@ -7307,15 +7450,15 @@ export class AcpProviderAdapter {
     )?.url;
 
     // 1. Already live in this warm ACP process -> direct reuse ONLY if Hub MCP session URL matches
-    //    AND (when native systemPrompt is supported & supplied) systemPrompt has already been applied.
+    //    AND (when native/AGY systemPrompt is supported & supplied) systemPrompt has already been applied.
     if (opts.nativeSessionRef && entry.knownSessions.has(opts.nativeSessionRef)) {
       const boundHubUrl = entry.sessionHubMcpUrls.get(opts.nativeSessionRef);
       const needsNativeSystemPrompt =
-        Boolean(nativeSystemPrompt) &&
+        Boolean(nativeSystemPrompt || agySystemPromptMeta) &&
         !entry.systemPromptAppliedSessions.has(opts.nativeSessionRef);
       if (
         !needsNativeSystemPrompt &&
-        (!requestedHubMcpUrl || !boundHubUrl || boundHubUrl === requestedHubMcpUrl)
+        (!requestedHubMcpUrl || boundHubUrl === requestedHubMcpUrl)
       ) {
         return { sessionId: opts.nativeSessionRef, resumed: true, attachedMcpInThisProcess: false };
       }
@@ -7585,6 +7728,7 @@ export class AcpProviderAdapter {
           );
           this.recordSessionConfigOptions(entry, sessionId, resp?.configOptions);
           applied.model = model;
+          delete applied.effort;
         } catch (err) {
           if (err instanceof AcpSetupTimeoutError) {
             throw err;
@@ -7608,7 +7752,11 @@ export class AcpProviderAdapter {
           /(effort|reasoning|thought)/i.test(name)
         );
       });
-      const configId = effortOpt?.id ?? (allowFallbackIds ? "effort" : null);
+      // Do not spam failing fallback `setConfigOption("effort")` calls when the provider
+      // already advertised non-empty `configOptions` with no effort option.
+      const configId =
+        effortOpt?.id ??
+        (latestOptions.length === 0 && entry.capabilities.supportsEffort ? "effort" : null);
       if (configId) {
         const mappedEffort = this.resolveSelectOptionValue(effortOpt, effort);
         try {

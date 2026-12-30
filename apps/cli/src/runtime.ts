@@ -102,6 +102,7 @@ export async function startHubRuntime(opts: StartHubRuntimeOptions = {}) {
     memoryEnabled: profileCfg?.knowledge.memory?.enabled,
     memoryConsolidator: profileCfg?.knowledge.memory?.consolidator,
     knowledgeSearch: profileCfg?.knowledge.search,
+    knowledgeReflection: profileCfg?.knowledge.reflection,
     knowledgeEmbeddingCredentials: credentials,
     nonOwnerMode: profileCfg?.channels.nonOwnerMode,
     channelRoutes: profileCfg?.channels.routes,
