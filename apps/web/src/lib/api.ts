@@ -2078,7 +2078,9 @@ export interface FederationPeerSummary {
   id: string;
   label: string;
   targetProfile?: string | null;
-  hubUrl: string;
+  transport?: "http" | "relay";
+  hubUrl?: string | null;
+  relayUrl?: string | null;
   allowedBots: string[];
   allowedCallerBots: string[];
   dlpEnabled: boolean;

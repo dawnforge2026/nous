@@ -16,6 +16,7 @@ import {
   generateIdentityKeyPair,
   loadOrCreateIdentityKeyPair,
   NullCloudPort,
+  type IdentityKeyPair,
 } from "@nous/cloud-relay";
 import {
   ArtifactStore,
@@ -695,6 +696,15 @@ export class HubServer {
       networkBoundary: this.networkBoundary,
     });
 
+    let hubRelayIdentity: IdentityKeyPair | undefined;
+    const defaultRelayIdentityKeyPath = parsedRelay?.hubIdentityKeyPath
+      ? resolve(parsedRelay.hubIdentityKeyPath)
+      : opts.keysDir
+        ? join(resolve(opts.keysDir), "hub-relay-ed25519.pem")
+        : opts.dbPath === ":memory:"
+          ? undefined
+          : `${opts.dbPath}.relay-ed25519.pem`;
+
     if (!this.cloudPortAllowed) {
       // Layer 2 Hard Isolation: unconditionally bind NullCloudPort on `work` / `intranet_only`
       this.cloudPort = new NullCloudPort({
@@ -702,13 +712,10 @@ export class HubServer {
         reason: CLOUD_PORT_FORBIDDEN_BY_BOUNDARY,
       });
     } else if (parsedRelay?.enabled === true && parsedRelay.relayUrl) {
-      const identity = parsedRelay.hubIdentityKeyPath
-        ? loadOrCreateIdentityKeyPair(resolve(parsedRelay.hubIdentityKeyPath))
-        : opts.keysDir
-          ? loadOrCreateIdentityKeyPair(join(resolve(opts.keysDir), "hub-relay-ed25519.pem"))
-          : opts.dbPath === ":memory:"
-            ? generateIdentityKeyPair()
-            : loadOrCreateIdentityKeyPair(`${opts.dbPath}.relay-ed25519.pem`);
+      const identity = defaultRelayIdentityKeyPath
+        ? loadOrCreateIdentityKeyPair(defaultRelayIdentityKeyPath)
+        : generateIdentityKeyPair();
+      hubRelayIdentity = identity;
       this.cloudPort = new E2eeRelayCloudPort({
         relayUrl: parsedRelay.relayUrl,
         allowLocalInsecureWs: parsedRelay.allowLocalInsecureWs,
@@ -1149,6 +1156,9 @@ export class HubServer {
       progressCallbackIntervalMs: opts.federationProgressCallbackIntervalMs,
       livenessIntervalMs: opts.federationLivenessIntervalMs,
       staleThresholdMs: opts.federationStaleThresholdMs,
+      relayPollIntervalMs: opts.federationRelayPollIntervalMs,
+      relayIdentity: hubRelayIdentity,
+      defaultRelayIdentityKeyPath,
     });
     services.workstream = new WorkstreamService(this.ctx);
     services.browser = new BrowserService(this.ctx);
@@ -1741,7 +1751,7 @@ export class HubServer {
     }
     getAnomalyService(this.ctx).stop();
     this.ctx.services.lifecycle.stopTimers();
-    this.ctx.services.federation.stopLivenessReconciler();
+    await this.ctx.services.federation.dispose();
     this.ctx.services.memoryConsolidator.stopGcScheduler();
     this.ctx.services.sleepReflection.stopScheduler();
     this.ctx.services.knowledgeIndex.dispose();

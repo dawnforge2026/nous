@@ -82,8 +82,25 @@ function normalizeHubUrlBase(rawUrl: string | null | undefined): string {
 function resolvePeerAccessForDelegation(
   ctx: HubContext,
   delegation: ExternalDelegationRecord,
-): { peer: FederationPeerConfig; token: string; fetchImpl?: typeof fetch } | null {
-  const internal = ctx.services.federation as unknown as RuntimeFederationServiceInternal | undefined;
+): {
+  peer: FederationPeerConfig;
+  token: string | null;
+  fetchImpl?: typeof fetch;
+  requestPeerHttp?: (
+    peer: FederationPeerConfig,
+    peerToken: string | null,
+    path: string,
+    opts: { method: "GET" | "POST"; headers?: Record<string, string>; body?: string; timeoutMs?: number },
+  ) => Promise<{ ok: boolean; status: number; json(): Promise<unknown> }>;
+} | null {
+  const internal = ctx.services.federation as unknown as RuntimeFederationServiceInternal & {
+    requestPeerHttp?: (
+      peer: FederationPeerConfig,
+      peerToken: string | null,
+      path: string,
+      opts: { method: "GET" | "POST"; headers?: Record<string, string>; body?: string; timeoutMs?: number },
+    ) => Promise<{ ok: boolean; status: number; json(): Promise<unknown> }>;
+  } | undefined;
   if (!internal?.peersById || !(internal.peersById instanceof Map) || internal.peersById.size === 0) {
     return null;
   }
@@ -95,7 +112,7 @@ function resolvePeerAccessForDelegation(
   let matchedPeer: FederationPeerConfig | null = null;
   if (wantedUrl) {
     for (const entry of internal.peersById.values()) {
-      if (normalizeHubUrlBase(entry.config.hubUrl) === wantedUrl) {
+      if (entry.config.hubUrl && normalizeHubUrlBase(entry.config.hubUrl) === wantedUrl) {
         matchedPeer = entry.config;
         break;
       }
@@ -119,12 +136,16 @@ function resolvePeerAccessForDelegation(
     typeof internal.resolvePeerToken === "function"
       ? internal.resolvePeerToken(matchedPeer)
       : null;
-  if (!token || !token.trim()) return null;
+  if (!matchedPeer.relay && (!token || !token.trim())) return null;
 
   return {
     peer: matchedPeer,
-    token: token.trim(),
+    token: token?.trim() || null,
     fetchImpl: internal.fetchImpl,
+    requestPeerHttp:
+      typeof internal.requestPeerHttp === "function"
+        ? internal.requestPeerHttp.bind(internal)
+        : undefined,
   };
 }
 
@@ -273,16 +294,22 @@ function projectRemoteSubTrace(
 async function fetchRemoteSubTrace(params: {
   ctx: HubContext;
   peer: FederationPeerConfig;
-  token: string;
+  token: string | null;
   fetchImpl?: typeof fetch;
+  requestPeerHttp?: (
+    peer: FederationPeerConfig,
+    peerToken: string | null,
+    path: string,
+    opts: { method: "GET" | "POST"; headers?: Record<string, string>; body?: string; timeoutMs?: number },
+  ) => Promise<{ ok: boolean; status: number; json(): Promise<unknown> }>;
   remoteSessionId: string;
   targetBotName: string;
   timeoutMs: number;
   cacheTtlMs: number;
 }): Promise<RemoteSubTrace | null> {
-  const { ctx, peer, token, fetchImpl, remoteSessionId, targetBotName, timeoutMs, cacheTtlMs } = params;
-  const baseUrl = peer.hubUrl.replace(/\/+$/, "");
-  const cacheKey = `${normalizeHubUrlBase(baseUrl)}::${remoteSessionId}`;
+  const { ctx, peer, token, fetchImpl, requestPeerHttp, remoteSessionId, targetBotName, timeoutMs, cacheTtlMs } = params;
+  const baseUrl = peer.hubUrl ? peer.hubUrl.replace(/\/+$/, "") : "";
+  const cacheKey = `${baseUrl ? normalizeHubUrlBase(baseUrl) : `relay:${peer.id}`}::${remoteSessionId}`;
   const cache = getRemoteTraceCache(ctx);
   const now = Date.now();
 
@@ -300,27 +327,34 @@ async function fetchRemoteSubTrace(params: {
   const task = (async (): Promise<RemoteSubTrace | null> => {
     const startedAt = Date.now();
     const encodedId = encodeURIComponent(remoteSessionId);
-    const primaryUrl = `${baseUrl}/api/v1/traces/${encodedId}`;
-    const fallbackUrl = `${baseUrl}/api/v1/sessions/${encodedId}/trace`;
-    const headers = { authorization: `Bearer ${token}` };
+    const primaryPath = `/api/v1/traces/${encodedId}`;
+    const fallbackPath = `/api/v1/sessions/${encodedId}/trace`;
 
-    try {
-      let res = await federationHttpRequest(
-        primaryUrl,
-        { method: "GET", headers, timeoutMs },
+    const doGet = async (path: string, reqTimeoutMs: number) => {
+      if (requestPeerHttp) {
+        return requestPeerHttp(peer, token, path, { method: "GET", timeoutMs: reqTimeoutMs });
+      }
+      if (!baseUrl) return null;
+      return federationHttpRequest(
+        `${baseUrl}${path}`,
+        {
+          method: "GET",
+          headers: token ? { authorization: `Bearer ${token}` } : {},
+          timeoutMs: reqTimeoutMs,
+        },
         fetchImpl,
       );
-      if (res.status === 404) {
+    };
+
+    try {
+      let res = await doGet(primaryPath, timeoutMs);
+      if (res && res.status === 404) {
         const remainingMs = timeoutMs - (Date.now() - startedAt);
         if (remainingMs >= 250) {
-          res = await federationHttpRequest(
-            fallbackUrl,
-            { method: "GET", headers, timeoutMs: remainingMs },
-            fetchImpl,
-          );
+          res = await doGet(fallbackPath, remainingMs);
         }
       }
-      if (!res.ok) {
+      if (!res || !res.ok) {
         return null;
       }
       const raw = await res.json();
@@ -370,8 +404,14 @@ export async function enrichTaskTraceWithRemoteSubTraces(
   type UniqueFetchSpec = {
     dedupeKey: string;
     peer: FederationPeerConfig;
-    token: string;
+    token: string | null;
     fetchImpl?: typeof fetch;
+    requestPeerHttp?: (
+      peer: FederationPeerConfig,
+      peerToken: string | null,
+      path: string,
+      opts: { method: "GET" | "POST"; headers?: Record<string, string>; body?: string; timeoutMs?: number },
+    ) => Promise<{ ok: boolean; status: number; json(): Promise<unknown> }>;
     remoteSessionId: string;
     targetBotName: string;
   };
@@ -385,7 +425,8 @@ export async function enrichTaskTraceWithRemoteSubTraces(
     if (!remoteSessionId) continue;
     const access = resolvePeerAccessForDelegation(ctx, d);
     if (!access) continue;
-    const dedupeKey = `${normalizeHubUrlBase(access.peer.hubUrl)}::${remoteSessionId}`;
+    const peerKey = access.peer.hubUrl ? normalizeHubUrlBase(access.peer.hubUrl) : `relay:${access.peer.id}`;
+    const dedupeKey = `${peerKey}::${remoteSessionId}`;
     delegationToKey.set(d.id, dedupeKey);
     if (!uniqueSpecs.has(dedupeKey) && uniqueSpecs.size < REMOTE_TRACE_MAX_UNIQUE_FETCHES) {
       uniqueSpecs.set(dedupeKey, {
@@ -393,6 +434,7 @@ export async function enrichTaskTraceWithRemoteSubTraces(
         peer: access.peer,
         token: access.token,
         fetchImpl: access.fetchImpl,
+        requestPeerHttp: access.requestPeerHttp,
         remoteSessionId,
         targetBotName: d.targetBotName,
       });
@@ -407,6 +449,7 @@ export async function enrichTaskTraceWithRemoteSubTraces(
         peer: spec.peer,
         token: spec.token,
         fetchImpl: spec.fetchImpl,
+        requestPeerHttp: spec.requestPeerHttp,
         remoteSessionId: spec.remoteSessionId,
         targetBotName: spec.targetBotName,
         timeoutMs,

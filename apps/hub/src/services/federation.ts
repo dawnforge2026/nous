@@ -5,6 +5,12 @@ import https from "node:https";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import {
+  E2eeRelayPeerClient,
+  generateIdentityKeyPair,
+  loadOrCreateIdentityKeyPair,
+  type IdentityKeyPair,
+} from "@nous/cloud-relay";
+import {
   DEFAULT_FEDERATION_PROGRESS_INTERVAL_MS,
   GuardrailError,
   type FederationCancelRemoteOutboxPayload,
@@ -15,12 +21,14 @@ import {
 } from "@nous/core-engine";
 import { redactSecrets } from "@nous/knowledge";
 import {
+  CLOUD_PORT_FORBIDDEN_BY_BOUNDARY,
   EXTERNAL_DELEGATION_SUMMARY_MAX_CHARS,
   EXTERNAL_DELEGATION_TITLE_MAX_CHARS,
   FederationDelegateBatchInputSchema,
   FederationDelegateInputSchema,
   FederationPeerConfigSchema,
   isExternalDelegationTerminalStatus,
+  isLoopbackHostname,
   isSafeFederationHttpUrl,
   type ExternalDelegationStatus,
   type FederationDelegateBatchInputRaw,
@@ -48,6 +56,7 @@ import {
 const DEFAULT_FEDERATION_HTTP_TIMEOUT_MS = 15_000;
 export const DEFAULT_FEDERATION_LIVENESS_INTERVAL_MS = 60_000;
 export const DEFAULT_FEDERATION_STALE_THRESHOLD_MS = 10 * 60_000;
+export const DEFAULT_FEDERATION_RELAY_POLL_INTERVAL_MS = 3_000;
 const MAX_REMOTE_ROLLOVER_HOPS = 5;
 const BATCH_DISPATCH_CONCURRENCY = 4;
 
@@ -476,6 +485,27 @@ export interface FederationServiceOptions {
   livenessIntervalMs?: number;
   /** Inactivity threshold (ms) after which a `running` external delegation is probed on its Peer Hub. Default 10 minutes. */
   staleThresholdMs?: number;
+  /** Poll interval (ms) for active relay-backed delegations when no inbound callback path is reachable. Default 3_000ms (0 disables). */
+  relayPollIntervalMs?: number;
+  /** Pre-loaded Hub Ed25519 relay identity keypair reused when dialing relay-backed federation peers. */
+  relayIdentity?: IdentityKeyPair;
+  /** Default path for lazily loading/creating the caller Hub's Ed25519 relay identity keypair (`0600`). */
+  defaultRelayIdentityKeyPath?: string;
+}
+
+interface CachedRelayPeerConnection {
+  client: E2eeRelayPeerClient;
+  connectPromise: Promise<void> | null;
+  connected: boolean;
+}
+
+function isCallbackUrlLoopback(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    return isLoopbackHostname(parsed.hostname);
+  } catch {
+    return true;
+  }
 }
 
 function normalizeHubUrlForMatch(rawUrl: string | null | undefined): string {
@@ -511,11 +541,17 @@ export class FederationService implements FederationServiceFacade {
   private readonly explicitTokensByPeerId = new Map<string, string>();
   private readonly peerCredentials: Record<string, string>;
   private readonly fetchImpl?: typeof fetch;
+  private readonly defaultRelayIdentityKeyPath?: string;
+  private defaultRelayIdentity?: IdentityKeyPair;
+  private readonly relayClientsByPeerId = new Map<string, CachedRelayPeerConnection>();
   public readonly progressCallbackIntervalMs: number;
   public readonly livenessIntervalMs: number;
   public readonly staleThresholdMs: number;
+  public readonly relayPollIntervalMs: number;
   private livenessTimer: NodeJS.Timeout | null = null;
+  private relayPollTimer: NodeJS.Timeout | null = null;
   private livenessSweepInFlight = false;
+  private disposed = false;
 
   constructor(
     private readonly ctx: HubContext,
@@ -523,6 +559,8 @@ export class FederationService implements FederationServiceFacade {
   ) {
     this.peerCredentials = { ...(opts.peerCredentials ?? {}) };
     this.fetchImpl = opts.fetchImpl;
+    this.defaultRelayIdentity = opts.relayIdentity;
+    this.defaultRelayIdentityKeyPath = opts.defaultRelayIdentityKeyPath;
     this.progressCallbackIntervalMs =
       typeof opts.progressCallbackIntervalMs === "number" &&
       Number.isFinite(opts.progressCallbackIntervalMs)
@@ -536,10 +574,20 @@ export class FederationService implements FederationServiceFacade {
       typeof opts.staleThresholdMs === "number" && Number.isFinite(opts.staleThresholdMs)
         ? Math.max(0, Math.trunc(opts.staleThresholdMs))
         : DEFAULT_FEDERATION_STALE_THRESHOLD_MS;
+    this.relayPollIntervalMs =
+      typeof opts.relayPollIntervalMs === "number" && Number.isFinite(opts.relayPollIntervalMs)
+        ? Math.max(0, Math.trunc(opts.relayPollIntervalMs))
+        : DEFAULT_FEDERATION_RELAY_POLL_INTERVAL_MS;
 
     for (const rawPeer of opts.peers ?? []) {
       const { resolvedToken, ...schemaInput } = rawPeer;
       const parsed = FederationPeerConfigSchema.parse(schemaInput);
+      if (parsed.relay && !this.ctx.cloudPortAllowed) {
+        throw new GuardrailError(
+          CLOUD_PORT_FORBIDDEN_BY_BOUNDARY,
+          `${CLOUD_PORT_FORBIDDEN_BY_BOUNDARY}: Relay-backed federation peer "${parsed.id}" is strictly forbidden on profile "${this.ctx.profileName}" (networkBoundary="${this.ctx.networkBoundary}")`,
+        );
+      }
       if (this.peersById.has(parsed.id)) {
         throw new GuardrailError(
           "DUPLICATE_FEDERATION_PEER",
@@ -559,20 +607,34 @@ export class FederationService implements FederationServiceFacade {
 
   /**
    * Returns strictly sanitized read-only metadata for all configured federation peers.
-   * Never exposes tokens, `tokenEnv`, `tokenFile`, or `dlp.blockPatterns`.
+   * Never exposes tokens, `tokenEnv`, `tokenFile`, relay key paths/PEMs/proxies, or `dlp.blockPatterns`.
    */
   public listSanitizedPeers(): FederationPeerSummary[] {
     const out: FederationPeerSummary[] = [];
     for (const { config } of this.peersById.values()) {
-      out.push({
-        id: config.id,
-        label: config.label,
-        targetProfile: config.targetProfile ?? null,
-        hubUrl: config.hubUrl,
-        allowedBots: [...config.allowedBots],
-        allowedCallerBots: [...config.allowedCallerBots],
-        dlpEnabled: config.dlp?.enabled !== false,
-      });
+      if (config.relay) {
+        out.push({
+          id: config.id,
+          label: config.label,
+          targetProfile: config.targetProfile ?? null,
+          transport: "relay",
+          hubUrl: config.hubUrl ?? null,
+          relayUrl: config.relay.relayUrl,
+          allowedBots: [...config.allowedBots],
+          allowedCallerBots: [...config.allowedCallerBots],
+          dlpEnabled: config.dlp?.enabled !== false,
+        });
+      } else {
+        out.push({
+          id: config.id,
+          label: config.label,
+          targetProfile: config.targetProfile ?? null,
+          hubUrl: config.hubUrl ?? null,
+          allowedBots: [...config.allowedBots],
+          allowedCallerBots: [...config.allowedCallerBots],
+          dlpEnabled: config.dlp?.enabled !== false,
+        });
+      }
     }
     return out;
   }
@@ -618,9 +680,208 @@ export class FederationService implements FederationServiceFacade {
     return null;
   }
 
+  private resolvePeerRelayPublicKeyPem(peer: FederationPeerConfig): string {
+    const relayCfg = peer.relay;
+    if (!relayCfg) {
+      throw new Error(`Federation peer "${peer.id}" is not configured for relay transport`);
+    }
+    if (relayCfg.hubPublicKeyPem?.trim()) {
+      return relayCfg.hubPublicKeyPem.trim();
+    }
+    if (relayCfg.hubPublicKeyFile?.trim()) {
+      const filePath = resolveTokenFilePath(relayCfg.hubPublicKeyFile.trim());
+      if (!existsSync(filePath)) {
+        throw new Error(
+          `Federation peer "${peer.id}" relay hubPublicKeyFile not found: ${filePath}`,
+        );
+      }
+      const pem = readFileSync(filePath, "utf8").trim();
+      if (!pem) {
+        throw new Error(
+          `Federation peer "${peer.id}" relay hubPublicKeyFile is empty: ${filePath}`,
+        );
+      }
+      return pem;
+    }
+    throw new Error(
+      `Federation peer "${peer.id}" relay transport requires hubPublicKeyPem or hubPublicKeyFile`,
+    );
+  }
+
+  private resolveCallerRelayIdentity(peer: FederationPeerConfig): IdentityKeyPair {
+    const explicitPath = peer.relay?.peerIdentityKeyPath?.trim();
+    if (explicitPath) {
+      return loadOrCreateIdentityKeyPair(resolveTokenFilePath(explicitPath));
+    }
+    if (!this.defaultRelayIdentity) {
+      this.defaultRelayIdentity = this.defaultRelayIdentityKeyPath
+        ? loadOrCreateIdentityKeyPair(this.defaultRelayIdentityKeyPath)
+        : generateIdentityKeyPair();
+    }
+    return this.defaultRelayIdentity;
+  }
+
+  private async getOrConnectRelayClient(peer: FederationPeerConfig): Promise<E2eeRelayPeerClient> {
+    if (this.disposed) {
+      throw new Error("FederationService is disposed");
+    }
+    const relayCfg = peer.relay;
+    if (!relayCfg) {
+      throw new Error(`Federation peer "${peer.id}" has no relay configuration`);
+    }
+    if (!this.ctx.cloudPortAllowed) {
+      throw new GuardrailError(
+        CLOUD_PORT_FORBIDDEN_BY_BOUNDARY,
+        `${CLOUD_PORT_FORBIDDEN_BY_BOUNDARY}: Relay-backed federation peer "${peer.id}" is forbidden on profile "${this.ctx.profileName}"`,
+      );
+    }
+
+    const existing = this.relayClientsByPeerId.get(peer.id);
+    if (existing) {
+      if (existing.connected) {
+        return existing.client;
+      }
+      if (existing.connectPromise) {
+        await existing.connectPromise;
+        return existing.client;
+      }
+    }
+
+    const hubPublicKeyPem = this.resolvePeerRelayPublicKeyPem(peer);
+    const peerIdentity = this.resolveCallerRelayIdentity(peer);
+    const client = new E2eeRelayPeerClient({
+      relayUrl: relayCfg.relayUrl,
+      peerIdentity,
+      hubPublicKeyPem,
+      roomId: relayCfg.roomId,
+      allowLocalInsecureWs: relayCfg.allowLocalInsecureWs,
+      proxyUrl: relayCfg.proxyUrl,
+      handshakeTimeoutMs: relayCfg.handshakeTimeoutMs ?? 10_000,
+      ...(relayCfg.keepaliveIntervalMs !== undefined
+        ? { keepaliveIntervalMs: relayCfg.keepaliveIntervalMs }
+        : {}),
+    });
+
+    const entry: CachedRelayPeerConnection = {
+      client,
+      connectPromise: null,
+      connected: false,
+    };
+    this.relayClientsByPeerId.set(peer.id, entry);
+
+    client.onDisconnected(() => {
+      entry.connected = false;
+      if (this.relayClientsByPeerId.get(peer.id) === entry) {
+        this.relayClientsByPeerId.delete(peer.id);
+      }
+    });
+
+    entry.connectPromise = client
+      .connect()
+      .then(() => {
+        entry.connected = true;
+        entry.connectPromise = null;
+      })
+      .catch((err) => {
+        entry.connected = false;
+        entry.connectPromise = null;
+        if (this.relayClientsByPeerId.get(peer.id) === entry) {
+          this.relayClientsByPeerId.delete(peer.id);
+        }
+        try {
+          client.close();
+        } catch {
+          // ignore
+        }
+        throw err;
+      });
+
+    await entry.connectPromise;
+    return client;
+  }
+
+  private evictRelayClient(peerId: string): void {
+    const existing = this.relayClientsByPeerId.get(peerId);
+    if (!existing) return;
+    this.relayClientsByPeerId.delete(peerId);
+    existing.connected = false;
+    try {
+      existing.client.close();
+    } catch {
+      // ignore
+    }
+  }
+
+  /**
+   * Unified outbound peer HTTP transport supporting both direct `http(s)://` (`peer.hubUrl`)
+   * and zero-inbound-port E2EE Blind Relay tunneling (`peer.relay` via `E2eeRelayPeerClient`).
+   */
+  public async requestPeerHttp(
+    peer: FederationPeerConfig,
+    peerToken: string | null,
+    path: string,
+    opts: {
+      method: "GET" | "POST";
+      headers?: Record<string, string>;
+      body?: string;
+      timeoutMs?: number;
+    },
+  ): Promise<FederationHttpResponse> {
+    const timeoutMs = opts.timeoutMs ?? DEFAULT_FEDERATION_HTTP_TIMEOUT_MS;
+    if (peer.relay) {
+      const headers: Record<string, string> = { ...(opts.headers ?? {}) };
+      // Static API token never crosses the blind relay; RelayTunnelService authenticates via Ed25519 peer identity.
+      delete headers.authorization;
+      delete headers.Authorization;
+
+      const attemptOnce = async (): Promise<FederationHttpResponse> => {
+        const client = await this.getOrConnectRelayClient(peer);
+        const relayRes = await client.requestHttp(opts.method, path, {
+          headers,
+          ...(opts.body !== undefined ? { body: opts.body } : {}),
+          timeoutMs,
+        });
+        const rawText = relayRes.text();
+        return {
+          ok: relayRes.status >= 200 && relayRes.status < 300,
+          status: relayRes.status,
+          text: async () => rawText,
+          json: async () => JSON.parse(rawText) as unknown,
+        };
+      };
+
+      try {
+        return await attemptOnce();
+      } catch (firstErr) {
+        if (this.disposed) throw firstErr;
+        // One clean reconnect retry in case a cached idle relay socket dropped mid-flight
+        this.evictRelayClient(peer.id);
+        return await attemptOnce();
+      }
+    }
+
+    if (!peer.hubUrl) {
+      throw new Error(`Federation peer "${peer.id}" has neither hubUrl nor relay configured`);
+    }
+    const headers: Record<string, string> = {
+      ...(peerToken ? { authorization: `Bearer ${peerToken}` } : {}),
+      ...(opts.headers ?? {}),
+    };
+    return federationHttpRequest(
+      `${peer.hubUrl}${path}`,
+      {
+        method: opts.method,
+        headers,
+        ...(opts.body !== undefined ? { body: opts.body } : {}),
+        timeoutMs,
+      },
+      this.fetchImpl,
+    );
+  }
+
   private async peerJsonRequest<T>(
     peer: FederationPeerConfig,
-    peerToken: string,
+    peerToken: string | null,
     path: string,
     opts: {
       method: "GET" | "POST";
@@ -628,21 +889,15 @@ export class FederationService implements FederationServiceFacade {
       extraHeaders?: Record<string, string>;
     },
   ): Promise<T> {
-    const url = `${peer.hubUrl}${path}`;
     const headers: Record<string, string> = {
-      authorization: `Bearer ${peerToken}`,
       ...(opts.body !== undefined ? { "content-type": "application/json" } : {}),
       ...(opts.extraHeaders ?? {}),
     };
-    const res = await federationHttpRequest(
-      url,
-      {
-        method: opts.method,
-        headers,
-        ...(opts.body !== undefined ? { body: JSON.stringify(opts.body) } : {}),
-      },
-      this.fetchImpl,
-    );
+    const res = await this.requestPeerHttp(peer, peerToken, path, {
+      method: opts.method,
+      headers,
+      ...(opts.body !== undefined ? { body: JSON.stringify(opts.body) } : {}),
+    });
     const rawText = await res.text();
     if (!res.ok) {
       let detail = `HTTP ${res.status}`;
@@ -747,7 +1002,7 @@ export class FederationService implements FederationServiceFacade {
 
   private async fetchRemoteBots(
     peer: FederationPeerConfig,
-    peerToken: string,
+    peerToken: string | null,
   ): Promise<RemoteBotInfo[]> {
     try {
       const botsResp = await this.peerJsonRequest<{ bots?: RemoteBotInfo[] }>(
@@ -769,7 +1024,7 @@ export class FederationService implements FederationServiceFacade {
   private async dispatchSingleTaskToPeer(params: {
     callerSess: SessionRecord;
     peerEntry: CompiledPeerEntry;
-    peerToken: string;
+    peerToken: string | null;
     remoteBots: RemoteBotInfo[];
     input: FederationDelegateInput;
     rawTitle: string;
@@ -831,7 +1086,7 @@ export class FederationService implements FederationServiceFacade {
             ? `${primaryRemoteBot.name} (Race ×${resolvedRaceTargets.length})`
             : primaryRemoteBot.name,
         remoteSessionId: `pending_race_${Date.now()}`,
-        remoteHubUrl: peer.hubUrl,
+        remoteHubUrl: peer.hubUrl ?? null,
         title: sanitizedTitle,
         branchName: input.branchName ?? null,
         status: "running",
@@ -847,6 +1102,7 @@ export class FederationService implements FederationServiceFacade {
         created.record.id,
         params.requestHeaders,
       );
+      const sendCompletionCallback = !(peer.relay && isCallbackUrlLoopback(callbackUrl));
 
       try {
         const raceResp = await this.peerJsonRequest<{
@@ -869,10 +1125,14 @@ export class FederationService implements FederationServiceFacade {
             ...(input.race.projectId ? { projectId: input.race.projectId } : {}),
             ...(input.race.wakePolicy ? { wakePolicy: input.race.wakePolicy } : {}),
             ...(typeof input.useSandbox === "boolean" ? { useSandbox: input.useSandbox } : {}),
-            completionCallback: {
-              url: callbackUrl,
-              token: created.callbackToken,
-            },
+            ...(sendCompletionCallback
+              ? {
+                  completionCallback: {
+                    url: callbackUrl,
+                    token: created.callbackToken,
+                  },
+                }
+              : {}),
           },
         });
 
@@ -901,6 +1161,9 @@ export class FederationService implements FederationServiceFacade {
         const refreshedRecord =
           this.ctx.orchestrator.getExternalDelegation(created.record.id) ?? created.record;
         broadcastExternalDelegationUpdated(this.ctx, refreshedRecord, "created");
+        if (peer.relay) {
+          this.ensureRelayFastWatcher();
+        }
 
         return {
           toolCategory: "delegate",
@@ -978,7 +1241,7 @@ export class FederationService implements FederationServiceFacade {
       targetProfile: peer.targetProfile ?? null,
       targetBotName: remoteBot.name,
       remoteSessionId,
-      remoteHubUrl: peer.hubUrl,
+      remoteHubUrl: peer.hubUrl ?? null,
       title: sanitizedTitle,
       branchName: input.branchName ?? null,
       status: "running",
@@ -994,6 +1257,7 @@ export class FederationService implements FederationServiceFacade {
       created.record.id,
       params.requestHeaders,
     );
+    const sendCompletionCallback = !(peer.relay && isCallbackUrlLoopback(callbackUrl));
 
     // Broadcast immediately so caller Hub UI renders the cross-Hub node live
     broadcastExternalDelegationUpdated(this.ctx, created.record, "created");
@@ -1016,10 +1280,14 @@ export class FederationService implements FederationServiceFacade {
           userPrompt: input.prompt,
           ...(effectiveCwd ? { cwd: effectiveCwd } : {}),
           ...(typeof input.useSandbox === "boolean" ? { useSandbox: input.useSandbox } : {}),
-          completionCallback: {
-            url: callbackUrl,
-            token: created.callbackToken,
-          },
+          ...(sendCompletionCallback
+            ? {
+                completionCallback: {
+                  url: callbackUrl,
+                  token: created.callbackToken,
+                },
+              }
+            : {}),
         },
       });
 
@@ -1030,6 +1298,9 @@ export class FederationService implements FederationServiceFacade {
             "UPDATE external_delegations SET remote_session_id = ?, updated_at = ? WHERE id = ?",
           )
           .run(effectiveRemoteSessionId, Date.now(), created.record.id);
+      }
+      if (peer.relay) {
+        this.ensureRelayFastWatcher();
       }
       const latestRecord =
         this.ctx.orchestrator.getExternalDelegation(created.record.id) ?? created.record;
@@ -1079,7 +1350,7 @@ export class FederationService implements FederationServiceFacade {
     const { rawTitle } = this.preValidateOutboundTask(peerEntry, input);
 
     const peerToken = this.resolvePeerToken(peer);
-    if (!peerToken) {
+    if (!peer.relay && !peerToken) {
       throw new GuardrailError(
         "FEDERATION_PEER_TOKEN_MISSING",
         `FEDERATION_PEER_TOKEN_MISSING: Unable to resolve API token for federation peer "${peer.id}" (configure tokenEnv or tokenFile)`,
@@ -1131,7 +1402,7 @@ export class FederationService implements FederationServiceFacade {
     }
 
     const peerToken = this.resolvePeerToken(peer);
-    if (!peerToken) {
+    if (!peer.relay && !peerToken) {
       throw new GuardrailError(
         "FEDERATION_PEER_TOKEN_MISSING",
         `FEDERATION_PEER_TOKEN_MISSING: Unable to resolve API token for federation peer "${peer.id}" (configure tokenEnv or tokenFile)`,
@@ -1380,21 +1651,21 @@ export class FederationService implements FederationServiceFacade {
     }
     const peer = peerEntry.config;
     const peerToken = this.resolvePeerToken(peer);
-    if (!peerToken) {
+    if (!peer.relay && !peerToken) {
       return;
     }
 
     let firstErr: FederationCallbackDeliveryError | null = null;
     for (const remoteSessionId of targetSessionIds) {
-      const url = `${peer.hubUrl}/api/v1/sessions/${encodeURIComponent(remoteSessionId)}/cancel`;
       let res: FederationHttpResponse;
       try {
-        res = await federationHttpRequest(
-          url,
+        res = await this.requestPeerHttp(
+          peer,
+          peerToken,
+          `/api/v1/sessions/${encodeURIComponent(remoteSessionId)}/cancel`,
           {
             method: "POST",
             headers: {
-              authorization: `Bearer ${peerToken}`,
               "content-type": "application/json",
             },
             body: JSON.stringify({
@@ -1402,7 +1673,6 @@ export class FederationService implements FederationServiceFacade {
             }),
             timeoutMs: DEFAULT_FEDERATION_HTTP_TIMEOUT_MS,
           },
-          this.fetchImpl,
         );
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
@@ -1485,12 +1755,54 @@ export class FederationService implements FederationServiceFacade {
     }
   }
 
+  private hasConfiguredRelayPeers(): boolean {
+    for (const entry of this.peersById.values()) {
+      if (entry.config.relay) return true;
+    }
+    return false;
+  }
+
+  private hasActiveRelayDelegations(): boolean {
+    if (!this.hasConfiguredRelayPeers()) return false;
+    const running = this.ctx.orchestrator.listStaleRunningExternalDelegations(0, Date.now());
+    return running.some((d) => Boolean(this.findPeerForExternalDelegation(d)?.config.relay));
+  }
+
+  private ensureRelayFastWatcher(): void {
+    if (this.disposed || this.relayPollTimer || this.relayPollIntervalMs <= 0) return;
+    if (!this.hasConfiguredRelayPeers()) return;
+    this.relayPollTimer = setInterval(() => {
+      void this.reconcileStaleExternalDelegations({
+        staleThresholdMs: 0,
+        relayOnly: true,
+      })
+        .then(() => {
+          if (!this.hasActiveRelayDelegations()) {
+            this.stopRelayFastWatcher();
+          }
+        })
+        .catch(() => undefined);
+    }, this.relayPollIntervalMs);
+    this.relayPollTimer.unref?.();
+  }
+
+  private stopRelayFastWatcher(): void {
+    if (this.relayPollTimer) {
+      clearInterval(this.relayPollTimer);
+      this.relayPollTimer = null;
+    }
+  }
+
   public startLivenessReconciler(): void {
-    if (this.livenessTimer || this.livenessIntervalMs <= 0) return;
-    this.livenessTimer = setInterval(() => {
-      void this.reconcileStaleExternalDelegations().catch(() => undefined);
-    }, this.livenessIntervalMs);
-    this.livenessTimer.unref?.();
+    if (!this.livenessTimer && this.livenessIntervalMs > 0) {
+      this.livenessTimer = setInterval(() => {
+        void this.reconcileStaleExternalDelegations().catch(() => undefined);
+      }, this.livenessIntervalMs);
+      this.livenessTimer.unref?.();
+    }
+    if (this.hasActiveRelayDelegations()) {
+      this.ensureRelayFastWatcher();
+    }
   }
 
   public stopLivenessReconciler(): void {
@@ -1498,22 +1810,31 @@ export class FederationService implements FederationServiceFacade {
       clearInterval(this.livenessTimer);
       this.livenessTimer = null;
     }
+    this.stopRelayFastWatcher();
+  }
+
+  public async dispose(): Promise<void> {
+    this.disposed = true;
+    this.stopLivenessReconciler();
+    for (const [peerId] of [...this.relayClientsByPeerId.entries()]) {
+      this.evictRelayClient(peerId);
+    }
   }
 
   private async fetchRemoteSessionEventsBestEffort(
     peer: FederationPeerConfig,
-    peerToken: string,
+    peerToken: string | null,
     remoteSessionId: string,
   ): Promise<Array<{ kind?: string; payload?: Record<string, unknown> }> | null> {
     try {
-      const res = await federationHttpRequest(
-        `${peer.hubUrl}/api/v1/sessions/${encodeURIComponent(remoteSessionId)}/events?tail=10`,
+      const res = await this.requestPeerHttp(
+        peer,
+        peerToken,
+        `/api/v1/sessions/${encodeURIComponent(remoteSessionId)}/events?tail=10`,
         {
           method: "GET",
-          headers: { authorization: `Bearer ${peerToken}` },
           timeoutMs: DEFAULT_FEDERATION_HTTP_TIMEOUT_MS,
         },
-        this.fetchImpl,
       );
       if (!res.ok) return null;
       const body = (await res.json()) as { events?: unknown };
@@ -1537,6 +1858,7 @@ export class FederationService implements FederationServiceFacade {
   public async reconcileStaleExternalDelegations(opts?: {
     staleThresholdMs?: number;
     now?: number;
+    relayOnly?: boolean;
   }): Promise<FederationLivenessReconcileSummary> {
     const summary: FederationLivenessReconcileSummary = {
       checked: 0,
@@ -1561,8 +1883,9 @@ export class FederationService implements FederationServiceFacade {
         const peerEntry = this.findPeerForExternalDelegation(delegation);
         if (!peerEntry) continue;
         const peer = peerEntry.config;
+        if (opts?.relayOnly && !peer.relay) continue;
         const peerToken = this.resolvePeerToken(peer);
-        if (!peerToken) continue;
+        if (!peer.relay && !peerToken) continue;
 
         summary.checked += 1;
 
@@ -1590,14 +1913,14 @@ export class FederationService implements FederationServiceFacade {
 
             let res: FederationHttpResponse;
             try {
-              res = await federationHttpRequest(
-                `${peer.hubUrl}/api/v1/sessions/${encodeURIComponent(effectiveRemoteId)}`,
+              res = await this.requestPeerHttp(
+                peer,
+                peerToken,
+                `/api/v1/sessions/${encodeURIComponent(effectiveRemoteId)}`,
                 {
                   method: "GET",
-                  headers: { authorization: `Bearer ${peerToken}` },
                   timeoutMs: DEFAULT_FEDERATION_HTTP_TIMEOUT_MS,
                 },
-                this.fetchImpl,
               );
             } catch {
               probeError = true;

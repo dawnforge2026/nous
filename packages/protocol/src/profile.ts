@@ -5,6 +5,7 @@ import {
   CLOUD_PORT_FORBIDDEN_BY_BOUNDARY,
   HubRelayConfigSchema,
   isCloudPortAllowedForBoundary,
+  isLoopbackHostname,
 } from "./cloud-port.js";
 import { DesktopCuaPolicySchema, normalizeDesktopCuaAppId } from "./desktop-cua.js";
 import {
@@ -159,24 +160,125 @@ export const FederationPeerDlpConfigSchema = z
 export type FederationPeerDlpConfig = z.infer<typeof FederationPeerDlpConfigSchema>;
 export type FederationPeerDlpConfigInput = z.input<typeof FederationPeerDlpConfigSchema>;
 
-export const FederationPeerConfigSchema = z.object({
-  id: FederationPeerIdSchema,
-  label: z.string().trim().min(1, "Federation peer label must be non-empty").max(120),
-  hubUrl: FederationHttpUrlSchema.transform((u) => u.replace(/\/+$/, "")),
-  targetProfile: z.string().trim().min(1).max(120).optional(),
-  /** Environment variable name holding the peer API token (resolved from 0600 credentials.env / process env; never plaintext token in profile.json). */
-  tokenEnv: z.string().trim().min(1).optional(),
-  /** Optional path to a 0600 .env file containing NOUS_API_TOKEN (or matching tokenEnv). */
-  tokenFile: z.string().trim().min(1).optional(),
-  /** Allowlist of target bot IDs/names/slugs on the peer Hub (empty = unrestricted on that peer). */
-  allowedBots: z.array(z.string().trim().min(1)).default([]),
-  /** Allowlist of local caller bot IDs/names/slugs permitted to invoke this peer (empty = any local bot with delegation tool group). */
-  allowedCallerBots: z.array(z.string().trim().min(1)).default([]),
-  /** Optional default remote working directory used when caller does not specify cwd. */
-  defaultCwd: z.string().trim().min(1).optional(),
-  /** Optional outbound DLP boundary gate configuration (defaults to enabled=true). */
-  dlp: FederationPeerDlpConfigSchema.optional(),
-});
+export const FederationPeerRelayConfigSchema = z
+  .object({
+    /** Self-hosted blind relay WebSocket URL (`wss://` required; loopback `ws://127.0.0.1` permitted only when `allowLocalInsecureWs: true`). */
+    relayUrl: z.string().url(),
+    /** Pinned Ed25519 public key PEM of the target remote Hub (optional if `hubPublicKeyFile` is specified). */
+    hubPublicKeyPem: z.string().trim().min(1).optional(),
+    /** Optional path to a PEM file holding the target remote Hub's Ed25519 public key. */
+    hubPublicKeyFile: z.string().trim().min(1).optional(),
+    /** Optional room ID on the blind relay (defaults to the target Hub public key SHA-256 fingerprint). */
+    roomId: z.string().trim().min(1).max(128).optional(),
+    /** Optional path to the caller Hub's Ed25519 private identity key PEM (`0600`). Defaults to `<keysDir>/hub-relay-ed25519.pem`. */
+    peerIdentityKeyPath: z.string().trim().min(1).optional(),
+    /** Optional outbound HTTP CONNECT proxy URL (e.g. `http://127.0.0.1:7897`) for dialing the blind relay. */
+    proxyUrl: z.string().url().optional(),
+    /** Explicitly allow cleartext `ws://` ONLY for loopback (`127.0.0.1` / `localhost` / `::1`) local tests. Defaults to `false`. */
+    allowLocalInsecureWs: z.boolean().default(false),
+    /** Handshake timeout in milliseconds (default 10_000). */
+    handshakeTimeoutMs: z.number().int().min(500).max(60_000).optional(),
+    /** Periodic relay keepalive ping interval in milliseconds (default 60_000; 0 disables). */
+    keepaliveIntervalMs: z.number().int().min(0).max(300_000).optional(),
+  })
+  .superRefine((val, ctx) => {
+    if (!val.hubPublicKeyPem && !val.hubPublicKeyFile) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["hubPublicKeyPem"],
+        message: "Federation peer relay requires either hubPublicKeyPem or hubPublicKeyFile",
+      });
+    }
+    if (val.proxyUrl) {
+      let parsedProxy: URL;
+      try {
+        parsedProxy = new URL(val.proxyUrl);
+      } catch {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ["proxyUrl"],
+          message: "proxyUrl must be a valid http:// or https:// proxy URL",
+        });
+        return;
+      }
+      if (parsedProxy.protocol !== "http:" && parsedProxy.protocol !== "https:") {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ["proxyUrl"],
+          message: `proxyUrl must use http:// or https://; got "${parsedProxy.protocol}"`,
+        });
+      }
+    }
+    let parsed: URL;
+    try {
+      parsed = new URL(val.relayUrl);
+    } catch {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["relayUrl"],
+        message: "relayUrl must be a valid wss:// or ws:// WebSocket URL",
+      });
+      return;
+    }
+    if (parsed.protocol !== "wss:" && parsed.protocol !== "ws:") {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["relayUrl"],
+        message: `relayUrl must use wss:// (or loopback ws:// with allowLocalInsecureWs=true); got "${parsed.protocol}"`,
+      });
+      return;
+    }
+    if (parsed.protocol === "ws:") {
+      if (!isLoopbackHostname(parsed.hostname)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ["relayUrl"],
+          message: `Cleartext ws:// relayUrl is forbidden for non-loopback host "${parsed.hostname}"; use wss://`,
+        });
+      } else if (!val.allowLocalInsecureWs) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ["relayUrl"],
+          message:
+            "Loopback ws:// relayUrl requires allowLocalInsecureWs=true; otherwise use wss://",
+        });
+      }
+    }
+  });
+export type FederationPeerRelayConfig = z.infer<typeof FederationPeerRelayConfigSchema>;
+export type FederationPeerRelayConfigInput = z.input<typeof FederationPeerRelayConfigSchema>;
+
+export const FederationPeerConfigSchema = z
+  .object({
+    id: FederationPeerIdSchema,
+    label: z.string().trim().min(1, "Federation peer label must be non-empty").max(120),
+    /** Direct peer Hub HTTP(S) URL. Required when `relay` is not configured; optional display/jump URL when `relay` is set. */
+    hubUrl: FederationHttpUrlSchema.transform((u) => u.replace(/\/+$/, "")).optional(),
+    /** Optional E2EE blind-relay transport for reaching NAT/intranet peer Hubs with zero inbound ports. */
+    relay: FederationPeerRelayConfigSchema.optional(),
+    targetProfile: z.string().trim().min(1).max(120).optional(),
+    /** Environment variable name holding the peer API token (resolved from 0600 credentials.env / process env; never plaintext token in profile.json). */
+    tokenEnv: z.string().trim().min(1).optional(),
+    /** Optional path to a 0600 .env file containing NOUS_API_TOKEN (or matching tokenEnv). */
+    tokenFile: z.string().trim().min(1).optional(),
+    /** Allowlist of target bot IDs/names/slugs on the peer Hub (empty = unrestricted on that peer). */
+    allowedBots: z.array(z.string().trim().min(1)).default([]),
+    /** Allowlist of local caller bot IDs/names/slugs permitted to invoke this peer (empty = any local bot with delegation tool group). */
+    allowedCallerBots: z.array(z.string().trim().min(1)).default([]),
+    /** Optional default remote working directory used when caller does not specify cwd. */
+    defaultCwd: z.string().trim().min(1).optional(),
+    /** Optional outbound DLP boundary gate configuration (defaults to enabled=true). */
+    dlp: FederationPeerDlpConfigSchema.optional(),
+  })
+  .superRefine((peer, ctx) => {
+    if (!peer.hubUrl && !peer.relay) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["hubUrl"],
+        message: "Federation peer requires either hubUrl or relay transport configuration",
+      });
+    }
+  });
 export type FederationPeerConfig = z.infer<typeof FederationPeerConfigSchema>;
 export type FederationPeerConfigInput = z.input<typeof FederationPeerConfigSchema>;
 
@@ -936,14 +1038,53 @@ export function assertProfilesPhysicallyIsolated(
         seenIds.add(peer.id);
       }
 
-      if (!isSafeFederationHttpUrl(peer.hubUrl)) {
+      if (!peer.hubUrl && !peer.relay) {
         violations.push(
-          `[${prof.profile}] hub.federationPeers["${peer.id}"].hubUrl must be a safe http(s):// URL without embedded credentials`,
+          `[${prof.profile}] hub.federationPeers["${peer.id}"] must configure either hubUrl or relay`,
         );
-      } else if (isUrlMatchingProfileHub(peer.hubUrl, prof)) {
-        violations.push(
-          `[${prof.profile}] hub.federationPeers["${peer.id}"].hubUrl "${peer.hubUrl}" self-loops to profile "${prof.profile}"'s own Hub endpoint`,
-        );
+      }
+
+      if (peer.hubUrl !== undefined) {
+        if (!isSafeFederationHttpUrl(peer.hubUrl)) {
+          violations.push(
+            `[${prof.profile}] hub.federationPeers["${peer.id}"].hubUrl must be a safe http(s):// URL without embedded credentials`,
+          );
+        } else if (isUrlMatchingProfileHub(peer.hubUrl, prof)) {
+          violations.push(
+            `[${prof.profile}] hub.federationPeers["${peer.id}"].hubUrl "${peer.hubUrl}" self-loops to profile "${prof.profile}"'s own Hub endpoint`,
+          );
+        }
+      }
+
+      if (peer.relay) {
+        if (
+          !isCloudPortAllowedForBoundary(prof.profile, prof.networkBoundary, {
+            allowManagedProfileRelay: prof.hub.relay?.allowManagedProfileRelay === true,
+          })
+        ) {
+          violations.push(
+            `[${prof.profile}] ${CLOUD_PORT_FORBIDDEN_BY_BOUNDARY}: hub.federationPeers["${peer.id}"].relay is forbidden on profile "${prof.profile}" (networkBoundary="${prof.networkBoundary}")`,
+          );
+        }
+        const ownRelayUrl = prof.hub.relay?.relayUrl?.trim().replace(/\/+$/, "").toLowerCase();
+        const peerRelayUrl = peer.relay.relayUrl.trim().replace(/\/+$/, "").toLowerCase();
+        const ownRoom = prof.hub.relay?.roomId?.trim();
+        const peerRoom = peer.relay.roomId?.trim();
+        if (ownRelayUrl && ownRoom && peerRelayUrl === ownRelayUrl && peerRoom === ownRoom) {
+          violations.push(
+            `[${prof.profile}] hub.federationPeers["${peer.id}"].relay self-loops to profile "${prof.profile}"'s own relay room "${ownRoom}"`,
+          );
+        }
+        if (peer.relay.peerIdentityKeyPath) {
+          for (const other of profiles) {
+            if (other.profile === prof.profile) continue;
+            if (pathsOverlap(peer.relay.peerIdentityKeyPath, other.paths.rootDir)) {
+              violations.push(
+                `[${prof.profile} <-> ${other.profile}] hub.federationPeers["${peer.id}"].relay.peerIdentityKeyPath crosses into "${other.profile}"'s rootDir`,
+              );
+            }
+          }
+        }
       }
 
       for (const pattern of peer.dlp?.blockPatterns ?? []) {
@@ -959,8 +1100,19 @@ export function assertProfilesPhysicallyIsolated(
   }
 
   const profileFederatesTo = (src: NousProfileConfig, dst: NousProfileConfig): boolean => {
+    const dstRelayUrl = dst.hub.relay?.relayUrl?.trim().replace(/\/+$/, "").toLowerCase();
+    const dstRelayRoom = dst.hub.relay?.roomId?.trim();
     return (src.hub.federationPeers ?? []).some((peer) => {
-      if (isUrlMatchingProfileHub(peer.hubUrl, dst)) return true;
+      if (peer.hubUrl && isUrlMatchingProfileHub(peer.hubUrl, dst)) return true;
+      if (
+        peer.relay &&
+        dstRelayUrl &&
+        dstRelayRoom &&
+        peer.relay.relayUrl.trim().replace(/\/+$/, "").toLowerCase() === dstRelayUrl &&
+        peer.relay.roomId?.trim() === dstRelayRoom
+      ) {
+        return true;
+      }
       if (
         peer.targetProfile &&
         peer.targetProfile.trim().toLowerCase() === dst.profile.toLowerCase()

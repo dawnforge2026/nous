@@ -380,6 +380,8 @@ export interface HubServerOptions {
   federationLivenessIntervalMs?: number;
   /** Optional inactivity threshold (ms) before probing a `running` external delegation on its Peer Hub. Default 10 minutes. */
   federationStaleThresholdMs?: number;
+  /** Optional poll interval (ms) for active relay-backed external delegations when no inbound callback path exists. Default 3_000ms (0 disables). */
+  federationRelayPollIntervalMs?: number;
   /** Optional profile logs directory for reading detached runner status JSON files (`lifecycle-<id>.status.json`). */
   profileLogsDir?: string;
   /** Override reported Hub version (defaults to HUB_VERSION; useful for deterministic lifecycle tests). */
@@ -1219,9 +1221,11 @@ export interface FederationServiceFacade {
   reconcileStaleExternalDelegations(opts?: {
     staleThresholdMs?: number;
     now?: number;
+    relayOnly?: boolean;
   }): Promise<FederationLivenessReconcileSummary>;
   startLivenessReconciler(): void;
   stopLivenessReconciler(): void;
+  dispose(): Promise<void>;
 }
 
 export interface ControlAuthHeaders {

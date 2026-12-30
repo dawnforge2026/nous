@@ -1020,7 +1020,7 @@ export function registerSystemCommands(ctx: CliContext): void {
 
   const relayCmd = program
     .command("relay")
-    .description("Manage home-only optional self-hosted E2EE Blind Relay (CloudPort)");
+    .description("Manage optional self-hosted E2EE Blind Relay (CloudPort & Relay Federation)");
   relayCmd
     .command("status")
     .description("Inspect Hub CloudPort / E2EE relay status and boundary allowance")
@@ -1028,6 +1028,48 @@ export function registerSystemCommands(ctx: CliContext): void {
       const g = program.opts<{ json: boolean }>();
       const res = await hubApi("/api/v1/relay/status");
       printOut(res, g.json);
+    });
+  relayCmd
+    .command("identity")
+    .description(
+      "Load or initialize the local persistent Ed25519 relay identity keypair (outputs public key & fingerprint only; never prints private key)",
+    )
+    .option("--profile <name>", "Isolated profile name (defaults to active profile)")
+    .option("--profiles-root <dir>", "Base directory for isolated profiles", defaultProfilesBaseDir())
+    .option("--key-path <path>", "Explicit 0600 Ed25519 identity private key PEM path")
+    .action(async (opts) => {
+      const g = program.opts<{ json: boolean; profile?: string }>();
+      const { join } = await import("node:path");
+      const { loadOrCreateIdentityKeyPair } = await import("@nous/cloud-relay");
+      const { loadProfile } = await import("../profiles.js");
+      let resolvedProfile: string | null = null;
+      let keyPath: string;
+      if (opts.keyPath && String(opts.keyPath).trim()) {
+        keyPath = resolve(String(opts.keyPath).trim());
+      } else {
+        const profileName = (opts.profile ?? g.profile ?? readCurrentProfileName(opts.profilesRoot) ?? "").trim();
+        if (!profileName) {
+          throw new CliError(
+            "Provide --key-path <path> or --profile <name> (or set a default profile with `nous profile use <name>`).",
+            { code: "CLI_USAGE_ERROR", exitCode: 2 },
+          );
+        }
+        const cfg = loadProfile(profileName, opts.profilesRoot);
+        resolvedProfile = cfg.profile;
+        keyPath = cfg.hub.relay?.hubIdentityKeyPath
+          ? resolve(cfg.hub.relay.hubIdentityKeyPath)
+          : join(resolve(cfg.paths.keysDir), "hub-relay-ed25519.pem");
+      }
+      const identity = loadOrCreateIdentityKeyPair(keyPath);
+      printOut(
+        {
+          profile: resolvedProfile,
+          keyPath,
+          publicKeyPem: identity.publicKeyPem,
+          fingerprint: identity.fingerprint,
+        },
+        g.json,
+      );
     });
   relayCmd
     .command("peers")
@@ -1041,6 +1083,46 @@ export function registerSystemCommands(ctx: CliContext): void {
       printOut(res, g.json);
     });
   relayCmd
+    .command("pair-peer")
+    .description(
+      "Pair a remote Ed25519 peer public key (another Hub or relay client) on this Hub for E2EE tunnel access",
+    )
+    .requiredOption("--label <label>", "Human-readable peer label (e.g. home-hub, remote-cli)")
+    .option("--peer-id <id>", "Optional stable peer ID")
+    .option("--pubkey-pem <pem>", "Inline Ed25519 public key PEM")
+    .option("--pubkey-file <path>", "Path to file containing Ed25519 public key PEM")
+    .action(async (opts) => {
+      const g = program.opts<{ json: boolean }>();
+      let publicKeyPem = typeof opts.pubkeyPem === "string" ? opts.pubkeyPem.trim() : "";
+      if (!publicKeyPem && typeof opts.pubkeyFile === "string" && opts.pubkeyFile.trim()) {
+        const filePath = resolve(opts.pubkeyFile.trim());
+        if (!existsSync(filePath)) {
+          throw new CliError(`Public key file not found: ${filePath}`, {
+            code: "CLI_USAGE_ERROR",
+            exitCode: 2,
+          });
+        }
+        publicKeyPem = readFileSync(filePath, "utf-8").trim();
+      }
+      if (!publicKeyPem) {
+        throw new CliError("Provide either --pubkey-pem <pem> or --pubkey-file <path>.", {
+          code: "CLI_USAGE_ERROR",
+          exitCode: 2,
+        });
+      }
+      const body: Record<string, unknown> = {
+        label: String(opts.label).trim(),
+        publicKeyPem,
+        ...(opts.peerId ? { peerId: String(opts.peerId).trim() } : {}),
+      };
+      const res = await hubApi("/api/v1/relay/peers", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      printOut(res, g.json);
+    });
+  relayCmd
     .command("revoke <peerId>")
     .description("Revoke a paired E2EE relay peer and immediately disconnect its tunnel")
     .action(async (peerId: string) => {
@@ -1049,6 +1131,206 @@ export function registerSystemCommands(ctx: CliContext): void {
         method: "POST",
       });
       printOut(res, g.json);
+    });
+  relayCmd
+    .command("proxy")
+    .description(
+      "Start a local loopback HTTP bridge forwarding requests to a remote NAT/intranet Hub over an E2EE Blind Relay",
+    )
+    .requiredOption("--relay-url <url>", "Blind relay WebSocket URL (wss://... or loopback ws:// with --allow-local-insecure-ws)")
+    .option("--hub-pubkey-pem <pem>", "Pinned remote Hub Ed25519 public key PEM")
+    .option("--hub-pubkey-file <path>", "Path to file containing remote Hub Ed25519 public key PEM")
+    .option("--room-id <id>", "Optional relay room ID (defaults to remote Hub public key fingerprint)")
+    .option("--profile <name>", "Local profile whose relay identity keypair is used (defaults to active profile)")
+    .option("--profiles-root <dir>", "Base directory for isolated profiles", defaultProfilesBaseDir())
+    .option("--key-path <path>", "Explicit 0600 Ed25519 caller identity private key PEM path")
+    .option("--proxy-url <url>", "Optional outbound HTTP CONNECT proxy URL for dialing the relay")
+    .option("--host <host>", "Local HTTP listen host (loopback recommended)", "127.0.0.1")
+    .option("--port <port>", "Local HTTP listen port (0 for ephemeral)", "18787")
+    .option("--timeout-ms <ms>", "Per-request tunnel HTTP timeout in ms", "30000")
+    .option(
+      "--allow-local-insecure-ws",
+      "Allow cleartext ws:// ONLY for loopback relay URLs in local tests",
+      false,
+    )
+    .action(async (opts) => {
+      const g = program.opts<{ profile?: string }>();
+      const http = await import("node:http");
+      const { join } = await import("node:path");
+      const { E2eeRelayPeerClient, loadOrCreateIdentityKeyPair } = await import("@nous/cloud-relay");
+      const { loadProfile } = await import("../profiles.js");
+
+      const port = parseBoundedIntOption(opts.port, "--port", 0, 65535);
+      const timeoutMs = parseBoundedIntOption(opts.timeoutMs, "--timeout-ms", 1000, 300_000);
+      let hubPublicKeyPem = typeof opts.hubPubkeyPem === "string" ? opts.hubPubkeyPem.trim() : "";
+      if (!hubPublicKeyPem && typeof opts.hubPubkeyFile === "string" && opts.hubPubkeyFile.trim()) {
+        const pubPath = resolve(opts.hubPubkeyFile.trim());
+        if (!existsSync(pubPath)) {
+          throw new CliError(`Remote Hub public key file not found: ${pubPath}`, {
+            code: "CLI_USAGE_ERROR",
+            exitCode: 2,
+          });
+        }
+        hubPublicKeyPem = readFileSync(pubPath, "utf-8").trim();
+      }
+      if (!hubPublicKeyPem) {
+        throw new CliError(
+          "Provide either --hub-pubkey-pem <pem> or --hub-pubkey-file <path>.",
+          { code: "CLI_USAGE_ERROR", exitCode: 2 },
+        );
+      }
+
+      let keyPath: string;
+      if (opts.keyPath && String(opts.keyPath).trim()) {
+        keyPath = resolve(String(opts.keyPath).trim());
+      } else {
+        const profileName = (opts.profile ?? g.profile ?? readCurrentProfileName(opts.profilesRoot) ?? "").trim();
+        if (!profileName) {
+          throw new CliError(
+            "Provide --key-path <path> or --profile <name> for caller Ed25519 identity.",
+            { code: "CLI_USAGE_ERROR", exitCode: 2 },
+          );
+        }
+        const cfg = loadProfile(profileName, opts.profilesRoot);
+        keyPath = cfg.hub.relay?.hubIdentityKeyPath
+          ? resolve(cfg.hub.relay.hubIdentityKeyPath)
+          : join(resolve(cfg.paths.keysDir), "hub-relay-ed25519.pem");
+      }
+
+      const peerIdentity = loadOrCreateIdentityKeyPair(keyPath);
+      const createClient = () =>
+        new E2eeRelayPeerClient({
+          relayUrl: String(opts.relayUrl).trim(),
+          peerIdentity,
+          hubPublicKeyPem,
+          ...(opts.roomId ? { roomId: String(opts.roomId).trim() } : {}),
+          ...(opts.proxyUrl ? { proxyUrl: String(opts.proxyUrl).trim() } : {}),
+          allowLocalInsecureWs: Boolean(opts.allowLocalInsecureWs),
+        });
+
+      let activeClient: InstanceType<typeof E2eeRelayPeerClient> | null = null;
+      let connectPromise: Promise<InstanceType<typeof E2eeRelayPeerClient>> | null = null;
+      const getConnectedClient = async () => {
+        if (activeClient) return activeClient;
+        if (connectPromise) return connectPromise;
+        connectPromise = (async () => {
+          const client = createClient();
+          client.onDisconnected(() => {
+            if (activeClient === client) activeClient = null;
+          });
+          await client.connect();
+          activeClient = client;
+          return client;
+        })().finally(() => {
+          connectPromise = null;
+        });
+        return connectPromise;
+      };
+
+      // Verify initial E2EE handshake before advertising proxy readiness
+      await getConnectedClient();
+
+      const server = http.createServer(async (req, res) => {
+        try {
+          const chunks: Buffer[] = [];
+          for await (const chunk of req) {
+            chunks.push(typeof chunk === "string" ? Buffer.from(chunk, "utf-8") : chunk);
+          }
+          const bodyBuf = chunks.length > 0 ? Buffer.concat(chunks) : undefined;
+          const reqHeaders: Record<string, string> = {};
+          for (const [k, v] of Object.entries(req.headers)) {
+            const lower = k.toLowerCase();
+            if (
+              lower === "host" ||
+              lower === "connection" ||
+              lower === "content-length" ||
+              lower === "authorization" ||
+              lower.startsWith("x-nous-internal-")
+            ) {
+              continue;
+            }
+            if (typeof v === "string") reqHeaders[lower] = v;
+            else if (Array.isArray(v)) reqHeaders[lower] = v.join(", ");
+          }
+
+          const method = (req.method ?? "GET").toUpperCase();
+          const path = req.url && req.url.startsWith("/") ? req.url : "/";
+          const runReq = async () => {
+            const client = await getConnectedClient();
+            return client.requestHttp(method, path, {
+              headers: reqHeaders,
+              ...(bodyBuf ? { body: bodyBuf } : {}),
+              timeoutMs,
+            });
+          };
+
+          let relayRes;
+          try {
+            relayRes = await runReq();
+          } catch {
+            if (activeClient) {
+              try {
+                activeClient.close();
+              } catch {
+                // ignore
+              }
+              activeClient = null;
+            }
+            relayRes = await runReq();
+          }
+
+          const resHeaders: Record<string, string> = {};
+          for (const [k, v] of Object.entries(relayRes.headers)) {
+            const lower = k.toLowerCase();
+            if (lower === "transfer-encoding" || lower === "connection") continue;
+            resHeaders[k] = v;
+          }
+          resHeaders["content-length"] = String(relayRes.body.byteLength);
+          res.writeHead(relayRes.status, resHeaders);
+          res.end(relayRes.body);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          const payload = JSON.stringify({ error: "RELAY_PROXY_ERROR", message: msg });
+          res.writeHead(502, {
+            "content-type": "application/json",
+            "content-length": String(Buffer.byteLength(payload, "utf-8")),
+          });
+          res.end(payload);
+        }
+      });
+
+      const listenHost = String(opts.host).trim() || "127.0.0.1";
+      await new Promise<void>((resolveListen, rejectListen) => {
+        server.once("error", rejectListen);
+        server.listen(port, listenHost, () => {
+          server.off("error", rejectListen);
+          resolveListen();
+        });
+      });
+      const addr = server.address();
+      const boundPort = typeof addr === "object" && addr ? addr.port : port;
+      console.log(
+        JSON.stringify({
+          status: "relay_proxy_started",
+          listenUrl: `http://${listenHost}:${boundPort}`,
+          relayUrl: String(opts.relayUrl).trim(),
+          peerFingerprint: peerIdentity.fingerprint,
+        }),
+      );
+
+      const shutdown = () => {
+        if (activeClient) {
+          try {
+            activeClient.close();
+          } catch {
+            // ignore
+          }
+          activeClient = null;
+        }
+        server.close(() => process.exit(0));
+      };
+      process.once("SIGINT", shutdown);
+      process.once("SIGTERM", shutdown);
     });
   relayCmd
     .command("server")

@@ -1,3 +1,6 @@
+import { existsSync, mkdirSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { generateIdentityKeyPair } from "@nous/cloud-relay";
 import { HubServer } from "@nous/hub";
@@ -5,10 +8,14 @@ import { CLOUD_PORT_FORBIDDEN_BY_BOUNDARY } from "@nous/protocol";
 import { buildCli } from "./index.js";
 
 const activeHubs: HubServer[] = [];
+const tempDirs: string[] = [];
 
 afterEach(async () => {
   for (const hub of activeHubs.splice(0)) {
     await hub.stop();
+  }
+  for (const dir of tempDirs.splice(0)) {
+    rmSync(dir, { recursive: true, force: true });
   }
 });
 
@@ -44,8 +51,11 @@ describe("@nous/cli Wave 3B: `nous hooks` and `nous relay` commands", () => {
     expect(relayCmd).toBeDefined();
     expect(relayCmd?.commands.map((c) => c.name())).toEqual([
       "status",
+      "identity",
       "peers",
+      "pair-peer",
       "revoke",
+      "proxy",
       "server",
     ]);
   });
@@ -158,7 +168,40 @@ describe("@nous/cli Wave 3B: `nous hooks` and `nous relay` commands", () => {
     expect(revoked.ok).toBe(true);
     expect(revoked.peer.status).toBe("revoked");
 
-    // Work Hub returns allowed=false on status and HTTP 403 CLOUD_PORT_FORBIDDEN_BY_BOUNDARY on peers
+    // `nous relay identity` creates/loads a 0600 keypair and prints ONLY publicKeyPem + fingerprint (never private key)
+    const idDir = join(tmpdir(), `nous-cli-relay-id-${Date.now()}`);
+    mkdirSync(idDir, { recursive: true });
+    tempDirs.push(idDir);
+    const keyPath = join(idDir, "hub-relay-ed25519.pem");
+    const identityRaw = await runCliCapture(["--json", "relay", "identity", "--key-path", keyPath]);
+    expect(identityRaw).not.toContain("PRIVATE KEY");
+    const identity = JSON.parse(identityRaw) as {
+      keyPath: string;
+      publicKeyPem: string;
+      fingerprint: string;
+    };
+    expect(existsSync(keyPath)).toBe(true);
+    expect(identity.publicKeyPem).toContain("BEGIN PUBLIC KEY");
+    expect(identity.fingerprint).toMatch(/^[a-f0-9]{64}$/);
+
+    // `nous relay pair-peer` pairs the public key on Home Hub cleanly
+    const pairRaw = await runCliCapture([
+      ...commonArgs,
+      "relay",
+      "pair-peer",
+      "--label",
+      "Paired Hub Peer",
+      "--peer-id",
+      "peer_paired_cli",
+      "--pubkey-pem",
+      identity.publicKeyPem,
+    ]);
+    const paired = JSON.parse(pairRaw) as { peer: { peerId: string; status: string }; fingerprint: string };
+    expect(paired.peer.peerId).toBe("peer_paired_cli");
+    expect(paired.peer.status).toBe("active");
+    expect(paired.fingerprint).toBe(identity.fingerprint);
+
+    // Work Hub returns allowed=false on status and HTTP 403 CLOUD_PORT_FORBIDDEN_BY_BOUNDARY on peers & pair-peer
     const workHub = new HubServer({
       host: "127.0.0.1",
       port: 0,
