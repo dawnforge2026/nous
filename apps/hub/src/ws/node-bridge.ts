@@ -16,12 +16,14 @@ import {
   MobileCuaStreamClosedEventSchema,
   MobileCuaStreamFrameEventSchema,
   NodeCapabilitiesUpdateParamsSchema,
+  NodeEnterDrainHandoverResultSchema,
   NodeHeartbeatParamsSchema,
   NodeRegisterParamsSchema,
   PtyStatusSnapshotParamsSchema,
   RpcFrameSchema,
   SessionEventPushSchema,
   SessionNativeMetaPushSchema,
+  type ActiveRunReport,
   type ApprovalRequest,
   type ApprovalRulesConfig,
   type BrowserStreamEventRpc,
@@ -31,6 +33,8 @@ import {
   type MobileCuaStreamClosedEvent,
   type MobileCuaStreamFrameEvent,
   type NodeCapabilities,
+  type NodeEnterDrainHandoverParams,
+  type NodeHandoverStatus,
   type SessionEventPush,
   type SessionNativeMetaPush,
   type WirePriority,
@@ -68,9 +72,31 @@ export class NodeNotConnectedError extends Error implements OutboxRetryableError
   }
 }
 
+/**
+ * Deterministic pre-dispatch error thrown when a node rejects `session.run_turn` because it
+ * is draining for a dual-generation handover. Tagged `outboxRetryable = true` so `OutboxWorker`
+ * quickly retries once the new `primary` generation completes `node.register`.
+ */
+export class NodeDrainingForHandoverError extends Error implements OutboxRetryableError {
+  public readonly outboxRetryable = true;
+
+  constructor(
+    public readonly nodeId: string,
+    public readonly outboxMaxAttempts = 10,
+    public readonly outboxMaxBackoffMs = 2_000,
+  ) {
+    super(`Node ${nodeId} is draining for handover`);
+    this.name = "NodeDrainingForHandoverError";
+  }
+}
+
 export const NODE_WS_STREAM_BACKPRESSURE_BYTES = 256 * 1024; // 256 KiB
 export const NODE_WS_DRAIN_POLL_MS = 16;
 export const NODE_WS_AUTH_HANDSHAKE_TIMEOUT_MS = 10_000;
+
+export interface TrackedActiveRun extends ActiveRunReport {
+  trackedAt: number;
+}
 
 export interface ConnectedNode {
   nodeId: string;
@@ -78,6 +104,8 @@ export interface ConnectedNode {
   ws: WebSocket;
   remoteAddress?: string;
   isSecureTransport: boolean;
+  draining: boolean;
+  activeRuns: Map<string, TrackedActiveRun>;
   controlQueue: string[];
   normalQueue: string[];
   streamQueue: string[];
@@ -90,9 +118,18 @@ export interface ConnectedNode {
 
 export interface PendingRpc {
   nodeId: string;
+  conn: ConnectedNode;
   resolve: (result: unknown) => void;
   reject: (err: Error) => void;
   timer: NodeJS.Timeout;
+}
+
+export interface NodeHandoverDrainResponse {
+  ok: true;
+  nodeId: string;
+  draining: true;
+  activeRunCount: number;
+  activeRunIds: string[];
 }
 
 export interface NodeEnrollTokenRecord {
@@ -136,9 +173,15 @@ export interface EphemeralRunResolver {
 
 export interface NodeTransportBridge {
   isNodeConnected(nodeId: string): boolean;
+  hasControlRouteForNode?(nodeId: string): boolean;
   getNodeConnectionGeneration?(nodeId: string): number | undefined;
   listConnectedNodeIds(): string[];
   getNodeApprovalRules?(nodeId: string): ApprovalRulesConfig | undefined;
+  getNodeHandoverStatus?(nodeId: string): NodeHandoverStatus;
+  initiateHandoverDrain?(
+    nodeId: string,
+    params?: NodeEnterDrainHandoverParams,
+  ): Promise<NodeHandoverDrainResponse>;
   callNodeRpc<T = unknown>(
     nodeId: string,
     method: string,
@@ -261,6 +304,9 @@ export interface NodeWsBridgeOptions {
  */
 export class NodeWsBridge implements NodeTransportBridge {
   private readonly nodes = new Map<string, ConnectedNode>();
+  private readonly drainingNodes = new Map<string, Set<ConnectedNode>>();
+  private readonly runOwnerConn = new Map<string, ConnectedNode>();
+  private readonly approvalOwnerConn = new Map<string, { conn: ConnectedNode; runId: string }>();
   private nextConnectionGen = 0;
   private readonly nodeApprovalRules = new Map<string, ApprovalRulesConfig>();
   private readonly pendingRpcs = new Map<string, PendingRpc>();
@@ -278,12 +324,259 @@ export class NodeWsBridge implements NodeTransportBridge {
     return this.nodes.has(nodeId);
   }
 
+  public hasControlRouteForNode(nodeId: string): boolean {
+    const primary = this.nodes.get(nodeId);
+    if (primary && primary.ws.readyState === primary.ws.OPEN) return true;
+    const drainingSet = this.drainingNodes.get(nodeId);
+    if (!drainingSet) return false;
+    for (const conn of drainingSet) {
+      if (conn.ws.readyState === conn.ws.OPEN) return true;
+    }
+    return false;
+  }
+
   public getNodeConnectionGeneration(nodeId: string): number | undefined {
     return this.nodes.get(nodeId)?.connectionGen;
   }
 
   public listConnectedNodeIds(): string[] {
     return [...this.nodes.keys()];
+  }
+
+  public getNodeHandoverStatus(nodeId: string): NodeHandoverStatus {
+    const primary = this.nodes.get(nodeId);
+    const primaryOpen = Boolean(primary && primary.ws.readyState === primary.ws.OPEN);
+    const primaryConnected = Boolean(primaryOpen && !primary!.draining);
+    const primaryActiveRunCount = primaryConnected ? primary!.activeRuns.size : 0;
+
+    let drainingConnections = 0;
+    let drainingActiveRunCount = 0;
+    if (primaryOpen && primary!.draining) {
+      drainingConnections += 1;
+      drainingActiveRunCount += primary!.activeRuns.size;
+    }
+    const drainingSet = this.drainingNodes.get(nodeId);
+    if (drainingSet) {
+      for (const conn of drainingSet) {
+        if (conn.ws.readyState !== conn.ws.OPEN) continue;
+        drainingConnections += 1;
+        drainingActiveRunCount += conn.activeRuns.size;
+      }
+    }
+
+    return {
+      nodeId,
+      primaryConnected,
+      drainingConnections,
+      drainingActiveRunCount,
+      primaryActiveRunCount,
+    };
+  }
+
+  public async initiateHandoverDrain(
+    nodeId: string,
+    params: NodeEnterDrainHandoverParams = {},
+  ): Promise<NodeHandoverDrainResponse> {
+    const conn = this.nodes.get(nodeId);
+    if (!conn || conn.ws.readyState !== conn.ws.OPEN) {
+      throw new NodeNotConnectedError(nodeId);
+    }
+    conn.draining = true;
+    const raw = await this.callConnRpc<unknown>(conn, "node.enter_drain_handover", params, {
+      priority: "control",
+      timeoutMs: 15_000,
+    });
+    const parsed = NodeEnterDrainHandoverResultSchema.parse(raw);
+    const reportedSet = new Set(parsed.activeRunIds);
+    for (const [runId] of [...conn.activeRuns.entries()]) {
+      if (!reportedSet.has(runId)) {
+        conn.activeRuns.delete(runId);
+        if (this.runOwnerConn.get(runId) === conn) {
+          this.runOwnerConn.delete(runId);
+        }
+      }
+    }
+    const now = Date.now();
+    for (const runId of parsed.activeRunIds) {
+      if (!conn.activeRuns.has(runId)) {
+        conn.activeRuns.set(runId, {
+          runId,
+          sessionId: "",
+          generation: 1,
+          lastEventSeq: 0,
+          trackedAt: now,
+        });
+      }
+      this.runOwnerConn.set(runId, conn);
+    }
+    return {
+      ok: true,
+      nodeId,
+      draining: true,
+      activeRunCount: parsed.activeRunCount,
+      activeRunIds: parsed.activeRunIds,
+    };
+  }
+
+  private addDrainingConn(nodeId: string, conn: ConnectedNode): void {
+    let set = this.drainingNodes.get(nodeId);
+    if (!set) {
+      set = new Set();
+      this.drainingNodes.set(nodeId, set);
+    }
+    set.add(conn);
+  }
+
+  private removeDrainingConn(nodeId: string, conn: ConnectedNode): void {
+    const set = this.drainingNodes.get(nodeId);
+    if (!set) return;
+    set.delete(conn);
+    if (set.size === 0) {
+      this.drainingNodes.delete(nodeId);
+    }
+  }
+
+  private trackConnActiveRun(
+    conn: ConnectedNode,
+    run: ActiveRunReport,
+    now = Date.now(),
+  ): void {
+    const prev = conn.activeRuns.get(run.runId);
+    conn.activeRuns.set(run.runId, {
+      runId: run.runId,
+      sessionId: run.sessionId || prev?.sessionId || "",
+      generation: run.generation || prev?.generation || 1,
+      lastEventSeq: Math.max(prev?.lastEventSeq ?? 0, run.lastEventSeq),
+      trackedAt: prev?.trackedAt ?? now,
+    });
+    this.runOwnerConn.set(run.runId, conn);
+  }
+
+  private untrackConnActiveRun(conn: ConnectedNode, runId: string): void {
+    conn.activeRuns.delete(runId);
+    if (this.runOwnerConn.get(runId) === conn) {
+      this.runOwnerConn.delete(runId);
+    }
+    for (const [approvalId, entry] of [...this.approvalOwnerConn.entries()]) {
+      if (entry.conn === conn && entry.runId === runId) {
+        this.approvalOwnerConn.delete(approvalId);
+      }
+    }
+  }
+
+  private releaseConnOwnership(conn: ConnectedNode): void {
+    for (const runId of conn.activeRuns.keys()) {
+      if (this.runOwnerConn.get(runId) === conn) {
+        this.runOwnerConn.delete(runId);
+      }
+    }
+    conn.activeRuns.clear();
+    for (const [runId, owner] of [...this.runOwnerConn.entries()]) {
+      if (owner === conn) {
+        this.runOwnerConn.delete(runId);
+      }
+    }
+    for (const [approvalId, entry] of [...this.approvalOwnerConn.entries()]) {
+      if (entry.conn === conn) {
+        this.approvalOwnerConn.delete(approvalId);
+      }
+    }
+  }
+
+  private collectUnifiedActiveRuns(nodeId: string): ActiveRunReport[] {
+    const merged = new Map<string, ActiveRunReport>();
+    const absorb = (conn: ConnectedNode | undefined) => {
+      if (!conn || conn.ws.readyState !== conn.ws.OPEN) return;
+      for (const run of conn.activeRuns.values()) {
+        if (!run.sessionId) continue;
+        const prev = merged.get(run.runId);
+        if (!prev || run.lastEventSeq > prev.lastEventSeq) {
+          merged.set(run.runId, {
+            runId: run.runId,
+            sessionId: run.sessionId,
+            generation: run.generation,
+            lastEventSeq: run.lastEventSeq,
+          });
+        }
+      }
+    };
+    const drainingSet = this.drainingNodes.get(nodeId);
+    if (drainingSet) {
+      for (const dConn of drainingSet) {
+        absorb(dConn);
+      }
+    }
+    absorb(this.nodes.get(nodeId));
+    return [...merged.values()];
+  }
+
+  private resolveControlTargetConn(
+    nodeId: string,
+    method: string,
+    params: unknown,
+  ): ConnectedNode | undefined {
+    const p =
+      params && typeof params === "object" && !Array.isArray(params)
+        ? (params as Record<string, unknown>)
+        : undefined;
+
+    const runId = typeof p?.runId === "string" && p.runId ? p.runId : undefined;
+    if (runId) {
+      const owner = this.runOwnerConn.get(runId);
+      if (owner && owner.nodeId === nodeId && owner.ws.readyState === owner.ws.OPEN) {
+        return owner;
+      }
+    }
+
+    if (method === "policy.approval_resolve") {
+      const approvalId =
+        typeof p?.approvalId === "string" && p.approvalId ? p.approvalId : undefined;
+      if (approvalId) {
+        const entry = this.approvalOwnerConn.get(approvalId);
+        if (entry && entry.conn.nodeId === nodeId && entry.conn.ws.readyState === entry.conn.ws.OPEN) {
+          return entry.conn;
+        }
+      }
+    }
+
+    const sessionId = typeof p?.sessionId === "string" && p.sessionId ? p.sessionId : undefined;
+    if (sessionId) {
+      const generation = typeof p?.generation === "number" ? p.generation : undefined;
+      const newGeneration = typeof p?.newGeneration === "number" ? p.newGeneration : undefined;
+      const candidates: ConnectedNode[] = [];
+      const drainingSet = this.drainingNodes.get(nodeId);
+      if (drainingSet) {
+        for (const dConn of drainingSet) {
+          if (dConn.ws.readyState === dConn.ws.OPEN) candidates.push(dConn);
+        }
+      }
+      const primary = this.nodes.get(nodeId);
+      if (primary && primary.ws.readyState === primary.ws.OPEN) {
+        candidates.push(primary);
+      }
+
+      // First pass: exact session + generation match
+      for (const candidate of candidates) {
+        for (const run of candidate.activeRuns.values()) {
+          if (run.sessionId !== sessionId) continue;
+          if (method === "session.cancel" && newGeneration !== undefined) {
+            if (run.generation < newGeneration) return candidate;
+          } else if (generation !== undefined) {
+            if (run.generation === generation) return candidate;
+          } else {
+            return candidate;
+          }
+        }
+      }
+      // Second pass: session match regardless of generation
+      for (const candidate of candidates) {
+        for (const run of candidate.activeRuns.values()) {
+          if (run.sessionId === sessionId) return candidate;
+        }
+      }
+    }
+
+    return this.nodes.get(nodeId);
   }
 
   /**
@@ -378,15 +671,14 @@ export class NodeWsBridge implements NodeTransportBridge {
     return this.callNodeRpc<T>(nodeId, method, params, opts);
   }
 
-  public async callNodeRpc<T = unknown>(
-    nodeId: string,
+  private callConnRpc<T = unknown>(
+    conn: ConnectedNode,
     method: string,
     params: unknown,
     opts: { priority?: WirePriority; timeoutMs?: number } = {},
   ): Promise<T> {
-    const conn = this.nodes.get(nodeId);
-    if (!conn || conn.ws.readyState !== conn.ws.OPEN) {
-      throw new NodeNotConnectedError(nodeId);
+    if (conn.ws.readyState !== conn.ws.OPEN) {
+      return Promise.reject(new NodeNotConnectedError(conn.nodeId));
     }
 
     const id = `rpc_${randomUUID().slice(0, 12)}`;
@@ -395,11 +687,12 @@ export class NodeWsBridge implements NodeTransportBridge {
     return new Promise<T>((resolveRpc, rejectRpc) => {
       const timer = setTimeout(() => {
         this.pendingRpcs.delete(id);
-        rejectRpc(new Error(`RPC timeout (${timeoutMs}ms) calling ${method} on ${nodeId}`));
+        rejectRpc(new Error(`RPC timeout (${timeoutMs}ms) calling ${method} on ${conn.nodeId}`));
       }, timeoutMs);
 
       this.pendingRpcs.set(id, {
-        nodeId,
+        nodeId: conn.nodeId,
+        conn,
         resolve: (v) => resolveRpc(v as T),
         reject: rejectRpc,
         timer,
@@ -419,14 +712,76 @@ export class NodeWsBridge implements NodeTransportBridge {
     });
   }
 
+  public async callNodeRpc<T = unknown>(
+    nodeId: string,
+    method: string,
+    params: unknown,
+    opts: { priority?: WirePriority; timeoutMs?: number } = {},
+  ): Promise<T> {
+    const isScopedControl =
+      method === "policy.approval_resolve" ||
+      method === "session.cancel" ||
+      method === "session.steer";
+    const conn = isScopedControl
+      ? this.resolveControlTargetConn(nodeId, method, params)
+      : this.nodes.get(nodeId);
+    if (!conn || conn.ws.readyState !== conn.ws.OPEN) {
+      throw new NodeNotConnectedError(nodeId);
+    }
+
+    let trackedRunId: string | null = null;
+    if (method === "session.run_turn" && params && typeof params === "object") {
+      const p = params as { runId?: unknown; sessionId?: unknown; generation?: unknown };
+      if (
+        typeof p.runId === "string" &&
+        p.runId &&
+        typeof p.sessionId === "string" &&
+        p.sessionId &&
+        typeof p.generation === "number"
+      ) {
+        trackedRunId = p.runId;
+        this.trackConnActiveRun(conn, {
+          runId: p.runId,
+          sessionId: p.sessionId,
+          generation: p.generation,
+          lastEventSeq: 0,
+        });
+      }
+    }
+
+    try {
+      const result = await this.callConnRpc<T>(conn, method, params, opts);
+      if (
+        trackedRunId &&
+        result &&
+        typeof result === "object" &&
+        (result as { accepted?: unknown }).accepted === false
+      ) {
+        this.untrackConnActiveRun(conn, trackedRunId);
+      }
+      return result;
+    } catch (err) {
+      if (trackedRunId) {
+        this.untrackConnActiveRun(conn, trackedRunId);
+      }
+      throw err;
+    }
+  }
+
   public sendNodeNotification(
     nodeId: string,
     method: string,
     params: unknown,
     priority: WirePriority = "normal",
   ): boolean {
-    const conn = this.nodes.get(nodeId);
-    if (!conn) return false;
+    const isScopedControl =
+      method === "policy.approval_resolve" ||
+      method === "session.cancel" ||
+      method === "session.steer";
+    const conn = isScopedControl
+      ? this.resolveControlTargetConn(nodeId, method, params)
+      : this.nodes.get(nodeId);
+    if (!conn || conn.ws.readyState !== conn.ws.OPEN) return false;
     this.enqueueFrame(
       conn,
       priority,
@@ -477,6 +832,38 @@ export class NodeWsBridge implements NodeTransportBridge {
           }
         }
       }
+      for (const [nodeId, drainingSet] of [...this.drainingNodes.entries()]) {
+        for (const conn of [...drainingSet]) {
+          if (conn.ws.readyState !== conn.ws.OPEN) {
+            this.evictDeadDrainingConn(nodeId, conn, `Draining node ${nodeId} socket closed`);
+            continue;
+          }
+          const idleMs = now - conn.lastSeenAt;
+          if (
+            (this.opts.nodePingIntervalMs > 0 && conn.missedPongs >= this.opts.nodeMaxMissedPongs) ||
+            idleMs > this.opts.nodeHeartbeatTimeoutMs
+          ) {
+            this.evictDeadDrainingConn(
+              nodeId,
+              conn,
+              `Draining node ${nodeId} unresponsive (missedPongs=${conn.missedPongs}, idleMs=${idleMs})`,
+            );
+            continue;
+          }
+          if (
+            this.opts.nodePingIntervalMs > 0 &&
+            now - conn.lastPingSentAt >= Math.floor(this.opts.nodePingIntervalMs * 0.9)
+          ) {
+            conn.missedPongs += 1;
+            conn.lastPingSentAt = now;
+            try {
+              conn.ws.ping();
+            } catch {
+              this.evictDeadDrainingConn(nodeId, conn, `Draining node ${nodeId} ping send failed`);
+            }
+          }
+        }
+      }
       this.opts.orchestrator.expireStaleOnlineNodes(
         this.opts.nodeHeartbeatTimeoutMs,
         now,
@@ -509,6 +896,19 @@ export class NodeWsBridge implements NodeTransportBridge {
       conn.ws.close();
     }
     this.nodes.clear();
+
+    for (const drainingSet of this.drainingNodes.values()) {
+      for (const conn of drainingSet) {
+        if (conn.drainTimer) {
+          clearTimeout(conn.drainTimer);
+          conn.drainTimer = null;
+        }
+        conn.ws.close();
+      }
+    }
+    this.drainingNodes.clear();
+    this.runOwnerConn.clear();
+    this.approvalOwnerConn.clear();
   }
 
   private dispatchIncomingSessionEvent(push: SessionEventPush, worktreePath?: string): void {
@@ -578,6 +978,7 @@ export class NodeWsBridge implements NodeTransportBridge {
   ): void {
     const nonce = createChallengeNonce();
     let authedNodeId: string | null = null;
+    let currentConn: ConnectedNode | null = null;
     const upgradeBearer = extractBearerToken(upgradeAuthHeader);
 
     const authTimer = setTimeout(() => {
@@ -611,12 +1012,11 @@ export class NodeWsBridge implements NodeTransportBridge {
     }
 
     ws.on("pong", () => {
-      if (!authedNodeId) return;
-      const conn = this.nodes.get(authedNodeId);
-      if (conn && conn.ws === ws) {
-        const now = Date.now();
-        conn.missedPongs = 0;
-        conn.lastSeenAt = now;
+      if (!authedNodeId || !currentConn || currentConn.ws !== ws) return;
+      const now = Date.now();
+      currentConn.missedPongs = 0;
+      currentConn.lastSeenAt = now;
+      if (!currentConn.draining && this.nodes.get(authedNodeId) === currentConn) {
         this.opts.orchestrator.touchNodeHeartbeat(authedNodeId, now);
       }
     });
@@ -626,12 +1026,9 @@ export class NodeWsBridge implements NodeTransportBridge {
     });
 
     ws.on("message", (raw) => {
-      if (authedNodeId) {
-        const activeConn = this.nodes.get(authedNodeId);
-        if (activeConn && activeConn.ws === ws) {
-          activeConn.lastSeenAt = Date.now();
-          activeConn.missedPongs = 0;
-        }
+      if (currentConn && currentConn.ws === ws) {
+        currentConn.lastSeenAt = Date.now();
+        currentConn.missedPongs = 0;
       }
 
       let msg: Record<string, unknown>;
@@ -712,6 +1109,131 @@ export class NodeWsBridge implements NodeTransportBridge {
 
         authedNodeId = reg.data.nodeId;
         clearTimeout(authTimer);
+        const now = Date.now();
+        const isDrainingRegister = reg.data.handoverRole === "draining";
+
+        if (isDrainingRegister) {
+          if (!existingNode) {
+            this.opts.orchestrator.upsertNode({
+              id: reg.data.nodeId,
+              name: reg.data.name,
+              platform: reg.data.platform,
+              arch: reg.data.arch,
+              publicKey: expectedPubKey,
+              capabilities: reg.data.capabilities,
+              allowedRoots: reg.data.allowedRoots,
+              readOnlyRoots: reg.data.readOnlyRoots,
+              status: this.nodes.has(authedNodeId) ? "online" : "offline",
+              ...(reg.data.memoryTotalMb !== undefined
+                ? { memoryTotalMb: reg.data.memoryTotalMb }
+                : {}),
+              ...(reg.data.agentVersion ? { agentVersion: reg.data.agentVersion } : {}),
+            });
+          }
+
+          const drainingConn: ConnectedNode = {
+            nodeId: authedNodeId,
+            connectionGen: ++this.nextConnectionGen,
+            ws,
+            ...(transportInfo.remoteAddress ? { remoteAddress: transportInfo.remoteAddress } : {}),
+            isSecureTransport: transportInfo.isSecureTransport,
+            draining: true,
+            activeRuns: new Map(),
+            controlQueue: [],
+            normalQueue: [],
+            streamQueue: [],
+            flushing: false,
+            drainTimer: null,
+            missedPongs: 0,
+            lastSeenAt: now,
+            lastPingSentAt: now,
+          };
+          currentConn = drainingConn;
+          this.addDrainingConn(authedNodeId, drainingConn);
+          for (const run of reg.data.activeRuns) {
+            this.trackConnActiveRun(drainingConn, run, now);
+          }
+
+          if (reg.data.bufferedEvents.length > 0) {
+            for (const buffered of reg.data.bufferedEvents) {
+              if (buffered.event.type === "done" || buffered.event.type === "error") {
+                this.untrackConnActiveRun(drainingConn, buffered.runId);
+              }
+              this.dispatchIncomingSessionEvent(buffered, buffered.worktreePath);
+            }
+          }
+
+          // Reconcile reported runs safely WITHOUT retiring runs belonging to `primary`
+          // (or another draining connection) that are absent from this draining connection's list.
+          const reconcile = this.opts.orchestrator.reconcileNodeRuns(
+            reg.data.nodeId,
+            reg.data.activeRuns,
+            {
+              retireMissingRuns: false,
+              markNodeOnline: this.nodes.has(authedNodeId),
+              ...(this.opts.callbacks.getLivePartialTextForReconcile
+                ? { getPartialText: this.opts.callbacks.getLivePartialTextForReconcile }
+                : {}),
+            },
+          );
+
+          if (reg.data.pendingApprovals.length > 0) {
+            const reattachedSet = new Set(reconcile.reattachedRunIds);
+            const deadRunSet = new Set<string>([
+              ...reconcile.retiredRunIds,
+              ...reconcile.staleRunsToCancel.map((s) => s.runId),
+            ]);
+            for (const pendingApproval of reg.data.pendingApprovals) {
+              if (
+                !reattachedSet.has(pendingApproval.runId) ||
+                deadRunSet.has(pendingApproval.runId)
+              ) {
+                continue;
+              }
+              this.approvalOwnerConn.set(pendingApproval.approvalId, {
+                conn: drainingConn,
+                runId: pendingApproval.runId,
+              });
+              this.opts.orchestrator.recordApprovalRequest(
+                this.opts.callbacks.sanitizeApprovalRequestForPersistence(pendingApproval),
+              );
+            }
+          }
+
+          if (frame.id !== undefined) {
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id: frame.id, result: { ok: true, reconcile } }));
+          }
+
+          for (const stale of reconcile.staleRunsToCancel) {
+            this.untrackConnActiveRun(drainingConn, stale.runId);
+            void this.callConnRpc(
+              drainingConn,
+              "session.cancel",
+              {
+                sessionId: stale.sessionId,
+                runId: stale.runId,
+                newGeneration: stale.generation,
+                reason: "reconcile_stale_run",
+              },
+              { priority: "control", timeoutMs: 10_000 },
+            ).catch(() => undefined);
+          }
+
+          this.opts.orchestrator.reviveRecentDeadControlEffects(
+            authedNodeId,
+            DEFAULT_CONTROL_REVIVAL_WINDOW_MS,
+            now,
+          );
+          this.opts.coreDb.db
+            .prepare(
+              `UPDATE outbox_effects SET next_retry_at = 0, updated_at = ?
+               WHERE target = ? AND lane = 'control' AND status = 'pending'`,
+            )
+            .run(now, authedNodeId);
+          void this.opts.outbox.drainLane("control");
+          return;
+        }
+
         const registeredNode = this.opts.orchestrator.upsertNode({
           id: reg.data.nodeId,
           name: reg.data.name,
@@ -730,24 +1252,41 @@ export class NodeWsBridge implements NodeTransportBridge {
 
         const prevConn = this.nodes.get(authedNodeId);
         if (prevConn && prevConn.ws !== ws) {
-          if (prevConn.drainTimer) {
-            clearTimeout(prevConn.drainTimer);
-            prevConn.drainTimer = null;
+          const shouldDemotePrev =
+            reg.data.handoverTakeover === true || prevConn.draining === true;
+          if (shouldDemotePrev) {
+            prevConn.draining = true;
+            this.addDrainingConn(authedNodeId, prevConn);
+            // Fire non-blocking drain RPC so the demoted generation stops accepting new turns,
+            // frees idle warm slots, and exits cleanly once its active runs finish.
+            void this.callConnRpc(
+              prevConn,
+              "node.enter_drain_handover",
+              { reason: "handover_takeover" },
+              { priority: "control", timeoutMs: 10_000 },
+            ).catch(() => undefined);
+          } else {
+            if (prevConn.drainTimer) {
+              clearTimeout(prevConn.drainTimer);
+              prevConn.drainTimer = null;
+            }
+            this.releaseConnOwnership(prevConn);
+            prevConn.ws.close(4000, "Superseded by newer node connection");
           }
-          prevConn.ws.close(4000, "Superseded by newer node connection");
         }
-        const now = Date.now();
         if (reg.data.approvalRules) {
           this.nodeApprovalRules.set(authedNodeId, reg.data.approvalRules);
         } else {
           this.nodeApprovalRules.delete(authedNodeId);
         }
-        this.nodes.set(authedNodeId, {
+        const primaryConn: ConnectedNode = {
           nodeId: authedNodeId,
           connectionGen: ++this.nextConnectionGen,
           ws,
           ...(transportInfo.remoteAddress ? { remoteAddress: transportInfo.remoteAddress } : {}),
           isSecureTransport: transportInfo.isSecureTransport,
+          draining: false,
+          activeRuns: new Map(),
           controlQueue: [],
           normalQueue: [],
           streamQueue: [],
@@ -756,7 +1295,12 @@ export class NodeWsBridge implements NodeTransportBridge {
           missedPongs: 0,
           lastSeenAt: now,
           lastPingSentAt: now,
-        });
+        };
+        currentConn = primaryConn;
+        this.nodes.set(authedNodeId, primaryConn);
+        for (const run of reg.data.activeRuns) {
+          this.trackConnActiveRun(primaryConn, run, now);
+        }
         this.opts.callbacks.onNodeConnected?.(authedNodeId);
 
         // Replay any buffered durable session events emitted while WS was offline BEFORE
@@ -764,13 +1308,19 @@ export class NodeWsBridge implements NodeTransportBridge {
         // instead of being falsely retired to `interrupted_unknown`.
         if (reg.data.bufferedEvents.length > 0) {
           for (const buffered of reg.data.bufferedEvents) {
+            if (buffered.event.type === "done" || buffered.event.type === "error") {
+              this.untrackConnActiveRun(primaryConn, buffered.runId);
+            }
             this.dispatchIncomingSessionEvent(buffered, buffered.worktreePath);
           }
         }
 
+        // Union active runs across `primary` AND all live `drainingNodes` so Hub never falsely
+        // retires an in-flight run still safely executing on a draining old-generation NodeAgent.
+        const unifiedActiveRuns = this.collectUnifiedActiveRuns(authedNodeId);
         const reconcile = this.opts.orchestrator.reconcileNodeRuns(
           reg.data.nodeId,
-          reg.data.activeRuns,
+          unifiedActiveRuns,
           this.opts.callbacks.getLivePartialTextForReconcile
             ? { getPartialText: this.opts.callbacks.getLivePartialTextForReconcile }
             : undefined,
@@ -791,6 +1341,10 @@ export class NodeWsBridge implements NodeTransportBridge {
             ) {
               continue;
             }
+            this.approvalOwnerConn.set(pendingApproval.approvalId, {
+              conn: primaryConn,
+              runId: pendingApproval.runId,
+            });
             this.opts.orchestrator.recordApprovalRequest(
               this.opts.callbacks.sanitizeApprovalRequestForPersistence(pendingApproval),
             );
@@ -836,14 +1390,15 @@ export class NodeWsBridge implements NodeTransportBridge {
           now,
         );
 
-        // Immediately release backoff on queued control-lane outbox effects (node.cancel, policy.approval_resolve) for this node
+        // Immediately release backoff on queued control-lane & turn-lane outbox effects for this node
         this.opts.coreDb.db
           .prepare(
             `UPDATE outbox_effects SET next_retry_at = 0, updated_at = ?
-             WHERE target = ? AND lane = 'control' AND status = 'pending'`,
+             WHERE target = ? AND lane IN ('control', 'turn') AND status = 'pending'`,
           )
           .run(now, authedNodeId);
         void this.opts.outbox.drainLane("control");
+        void this.opts.outbox.drainLane("turn");
 
         // [BE-P1-1] Wake any parent delegation batches awaiting children retired to interrupted_unknown
         this.opts.callbacks.wakeAffectedBatchParents(reconcile.affectedBatchParents);
@@ -854,12 +1409,27 @@ export class NodeWsBridge implements NodeTransportBridge {
       }
 
       // 3. Authenticated Node notifications
+      const isDrainingConn = Boolean(currentConn?.draining);
       switch (frame.method) {
         case "node.heartbeat": {
           const hb = NodeHeartbeatParamsSchema.safeParse(frame.params);
           if (hb.success) {
-            // Always record Hub-side monotonic wall clock so cross-machine clock skew never expires healthy nodes
             const now = Date.now();
+            if (currentConn) {
+              const reportedRunIds = new Set<string>();
+              for (const run of hb.data.activeRuns) {
+                reportedRunIds.add(run.runId);
+                this.trackConnActiveRun(currentConn, run, now);
+              }
+              for (const [runId, tracked] of [...currentConn.activeRuns.entries()]) {
+                if (!reportedRunIds.has(runId) && now - tracked.trackedAt > 2_000) {
+                  this.untrackConnActiveRun(currentConn, runId);
+                }
+              }
+            }
+            // Ignore heartbeat telemetry overwrites from draining connections
+            if (isDrainingConn) break;
+            // Always record Hub-side monotonic wall clock so cross-machine clock skew never expires healthy nodes
             this.opts.orchestrator.touchNodeHeartbeat(authedNodeId, now, {
               ...(hb.data.cpuLoadPct !== undefined ? { cpuLoadPct: hb.data.cpuLoadPct } : {}),
               ...(hb.data.memoryUsedMb !== undefined ? { memoryUsedMb: hb.data.memoryUsedMb } : {}),
@@ -882,6 +1452,8 @@ export class NodeWsBridge implements NodeTransportBridge {
           break;
         }
         case "node.capabilities_update": {
+          // Ignore capability overwrites from draining connections
+          if (isDrainingConn) break;
           const parsed = NodeCapabilitiesUpdateParamsSchema.safeParse(frame.params);
           if (parsed.success) {
             this.opts.callbacks.applyNodeCapabilitiesUpdate(
@@ -895,6 +1467,18 @@ export class NodeWsBridge implements NodeTransportBridge {
         case "session.event": {
           const push = SessionEventPushSchema.safeParse(frame.params);
           if (push.success) {
+            if (currentConn) {
+              if (push.data.event.type === "done" || push.data.event.type === "error") {
+                this.untrackConnActiveRun(currentConn, push.data.runId);
+              } else {
+                this.trackConnActiveRun(currentConn, {
+                  runId: push.data.runId,
+                  sessionId: push.data.sessionId,
+                  generation: push.data.generation,
+                  lastEventSeq: push.data.seq,
+                });
+              }
+            }
             const worktreePath =
               push.data.worktreePath ??
               (frame.params as { worktreePath?: string } | undefined)?.worktreePath;
@@ -912,6 +1496,18 @@ export class NodeWsBridge implements NodeTransportBridge {
         case "policy.approval_request": {
           const req = ApprovalRequestSchema.safeParse(frame.params);
           if (req.success) {
+            if (currentConn) {
+              this.trackConnActiveRun(currentConn, {
+                runId: req.data.runId,
+                sessionId: req.data.sessionId,
+                generation: req.data.generation,
+                lastEventSeq: 0,
+              });
+              this.approvalOwnerConn.set(req.data.approvalId, {
+                conn: currentConn,
+                runId: req.data.runId,
+              });
+            }
             this.opts.orchestrator.recordApprovalRequest(
               this.opts.callbacks.sanitizeApprovalRequestForPersistence(req.data),
             );
@@ -974,6 +1570,7 @@ export class NodeWsBridge implements NodeTransportBridge {
           break;
         }
         case "pty.status_snapshot": {
+          if (isDrainingConn) break;
           const parsed = PtyStatusSnapshotParamsSchema.safeParse(frame.params);
           if (parsed.success) {
             const now = Date.now();
@@ -1018,29 +1615,49 @@ export class NodeWsBridge implements NodeTransportBridge {
 
     ws.on("close", () => {
       clearTimeout(authTimer);
-      const current = authedNodeId ? this.nodes.get(authedNodeId) : undefined;
-      if (authedNodeId && current?.ws === ws) {
-        if (current.drainTimer) {
-          clearTimeout(current.drainTimer);
-          current.drainTimer = null;
-        }
+      if (!authedNodeId || !currentConn || currentConn.ws !== ws) return;
+      if (currentConn.drainTimer) {
+        clearTimeout(currentConn.drainTimer);
+        currentConn.drainTimer = null;
+      }
+      this.releaseConnOwnership(currentConn);
+      this.rejectPendingRpcsForConn(currentConn, `Node ${authedNodeId} disconnected`);
+
+      if (this.nodes.get(authedNodeId) === currentConn) {
         this.nodes.delete(authedNodeId);
         this.opts.orchestrator.markNodeOffline(authedNodeId);
         this.opts.callbacks.broadcastNodeStatus(authedNodeId, "offline");
-        this.rejectPendingRpcsForNode(authedNodeId, `Node ${authedNodeId} disconnected`);
         this.opts.callbacks.closeBrowserViewersForNode(authedNodeId, "node_disconnected");
         this.opts.callbacks.closeMobileViewersForNode?.(authedNodeId, "node_disconnected");
         this.opts.callbacks.onNodeDisconnected?.(authedNodeId, "node_disconnected");
+      } else {
+        // Draining connection closed: remove from drainingNodes and NEVER mark node offline while primary remains connected!
+        this.removeDrainingConn(authedNodeId, currentConn);
       }
     });
   }
 
-  private rejectPendingRpcsForNode(nodeId: string, reason: string): void {
+  private rejectPendingRpcsForConn(conn: ConnectedNode, reason: string): void {
     for (const [rpcId, pending] of [...this.pendingRpcs.entries()]) {
-      if (pending.nodeId !== nodeId) continue;
+      if (pending.conn !== conn) continue;
       this.pendingRpcs.delete(rpcId);
       clearTimeout(pending.timer);
       pending.reject(new Error(reason));
+    }
+  }
+
+  private evictDeadDrainingConn(nodeId: string, conn: ConnectedNode, reason: string): void {
+    if (conn.drainTimer) {
+      clearTimeout(conn.drainTimer);
+      conn.drainTimer = null;
+    }
+    this.removeDrainingConn(nodeId, conn);
+    this.releaseConnOwnership(conn);
+    this.rejectPendingRpcsForConn(conn, reason);
+    try {
+      conn.ws.terminate();
+    } catch {
+      // Ignore socket termination errors
     }
   }
 
@@ -1049,15 +1666,18 @@ export class NodeWsBridge implements NodeTransportBridge {
       clearTimeout(conn.drainTimer);
       conn.drainTimer = null;
     }
+    this.releaseConnOwnership(conn);
+    this.rejectPendingRpcsForConn(conn, reason);
     if (this.nodes.get(nodeId) === conn) {
       this.nodes.delete(nodeId);
+      this.opts.orchestrator.markNodeOffline(nodeId);
+      this.opts.callbacks.broadcastNodeStatus(nodeId, "offline");
+      this.opts.callbacks.closeBrowserViewersForNode(nodeId, "node_disconnected");
+      this.opts.callbacks.closeMobileViewersForNode?.(nodeId, "node_disconnected");
+      this.opts.callbacks.onNodeDisconnected?.(nodeId, reason);
+    } else {
+      this.removeDrainingConn(nodeId, conn);
     }
-    this.opts.orchestrator.markNodeOffline(nodeId);
-    this.opts.callbacks.broadcastNodeStatus(nodeId, "offline");
-    this.rejectPendingRpcsForNode(nodeId, reason);
-    this.opts.callbacks.closeBrowserViewersForNode(nodeId, "node_disconnected");
-    this.opts.callbacks.closeMobileViewersForNode?.(nodeId, "node_disconnected");
-    this.opts.callbacks.onNodeDisconnected?.(nodeId, reason);
     try {
       conn.ws.terminate();
     } catch {

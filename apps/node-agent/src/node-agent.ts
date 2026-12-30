@@ -123,6 +123,7 @@ import {
   NodeCliVersionsParamsSchema,
   NodeDoctorParamsSchema,
   NodeDoctorSyncParamsSchema,
+  NodeEnterDrainHandoverParamsSchema,
   NodeProviderQuotaParamsSchema,
   parseApprovalTargetScope,
   PtyAttachParamsSchema,
@@ -175,6 +176,7 @@ import {
   type McpServerConfig,
   type NodeAcpWarmPoolConfigInput,
   type NodeCapabilities,
+  type NodeEnterDrainHandoverResult,
   type PermissionLevel,
   type PolicyRejectionRecord,
   type ProviderModelOption,
@@ -298,6 +300,10 @@ export interface NodeAgentOptions {
   providerProbeRetryDelayMs?: number;
   /** Max same-turn `[SYSTEM_POLICY_RECOVERY]` attempts for distinct policy rejections (default 2, clamped to 0..3). */
   maxPolicyRecoveriesPerTurn?: number;
+  /** Send `handoverTakeover: true` on the initial `node.register` handshake so Hub demotes an existing primary connection into draining mode instead of aborting its active runs. */
+  handoverTakeover?: boolean;
+  /** Optional callback invoked after `stop()` finishes when a graceful handover drain completes. */
+  onHandoverDrainComplete?: () => void | Promise<void>;
 }
 
 export const DEFAULT_PROVIDER_PROBE_TIMEOUT_MS = 30_000;
@@ -687,6 +693,11 @@ export class NodeAgent {
   private readonly approvalTimeoutMs: number;
   private readonly offlineBufferTtlMs: number;
   private readonly maxPolicyRecoveriesPerTurn: number;
+  private readonly onHandoverDrainComplete?: () => void | Promise<void>;
+  private pendingHandoverTakeover: boolean;
+  private drainingForHandover = false;
+  private handoverDrainCompleting = false;
+  private handoverDrainTimer: NodeJS.Timeout | null = null;
 
   private ws: WebSocket | null = null;
   private registerTimer: NodeJS.Timeout | null = null;
@@ -737,6 +748,8 @@ export class NodeAgent {
       typeof rawMaxPolicyRecoveries === "number" && Number.isFinite(rawMaxPolicyRecoveries)
         ? Math.max(0, Math.min(3, Math.trunc(rawMaxPolicyRecoveries)))
         : 2;
+    this.pendingHandoverTakeover = Boolean(opts.handoverTakeover);
+    this.onHandoverDrainComplete = opts.onHandoverDrainComplete;
     this.cliVersionsOptions = opts.cliVersionsOptions;
     this.cliUpdateOptions = opts.cliUpdateOptions;
     this.providerQuotaOptions = opts.providerQuotaOptions;
@@ -904,6 +917,7 @@ export class NodeAgent {
     if (
       this.bootPrewarmTriggered ||
       !this.prewarmProvidersOnStartup ||
+      this.drainingForHandover ||
       this.stopped ||
       this.shutdownAbort.signal.aborted ||
       !this.acpWarmPool.isEnabled ||
@@ -1406,8 +1420,129 @@ export class NodeAgent {
     }
   }
 
+  public isDrainingForHandover(): boolean {
+    return this.drainingForHandover;
+  }
+
+  /**
+   * Transitions this NodeAgent into graceful handover drain mode (idempotent):
+   * - Rejects new `session.run_turn` RPCs with retryable `NODE_DRAINING_FOR_HANDOVER`
+   * - Disables new `acpWarmPool` prewarming and disposes idle warm slots without aborting active runs
+   * - Uses `handoverRole: "draining"` on any WS reconnect while draining
+   * - Cleanly closes WS (`1000`, `"handover_drain_complete"`), calls `stop()`, and invokes
+   *   `onHandoverDrainComplete` as soon as `activeRuns` reaches 0 and terminal events are flushed.
+   */
+  public enterDrainHandover(
+    opts: { reason?: string; drainTimeoutMs?: number } = {},
+    internalOpts: { deferCompleteUntilAfterReply?: boolean } = {},
+  ): NodeEnterDrainHandoverResult {
+    this.drainingForHandover = true;
+    this.pendingHandoverTakeover = false;
+
+    // Immediately dispose idle warm pool & adapter workers without disturbing active runs
+    void this.acpWarmPool.drain().catch(() => undefined);
+    for (const adapter of this.adapters.values()) {
+      if (typeof adapter.evictIdleWorkers === "function") {
+        void adapter.evictIdleWorkers().catch(() => undefined);
+      }
+    }
+
+    const activeRunIds = [...this.activeRuns.keys()];
+    if (
+      typeof opts.drainTimeoutMs === "number" &&
+      Number.isFinite(opts.drainTimeoutMs) &&
+      opts.drainTimeoutMs > 0 &&
+      !this.handoverDrainTimer
+    ) {
+      this.handoverDrainTimer = setTimeout(() => {
+        this.handoverDrainTimer = null;
+        void this.completeHandoverDrain();
+      }, opts.drainTimeoutMs);
+    }
+
+    if (
+      !internalOpts.deferCompleteUntilAfterReply &&
+      activeRunIds.length === 0 &&
+      this.bufferedRuns.size === 0
+    ) {
+      this.scheduleHandoverDrainCompletion();
+    }
+
+    return {
+      ok: true,
+      draining: true,
+      activeRunCount: activeRunIds.length,
+      activeRunIds,
+    };
+  }
+
+  private scheduleHandoverDrainCompletion(): void {
+    if (this.handoverDrainCompleting || this.stopped) return;
+    setTimeout(() => {
+      void this.completeHandoverDrain();
+    }, 15);
+  }
+
+  private maybeCompleteHandoverDrain(): void {
+    if (!this.drainingForHandover || this.handoverDrainCompleting || this.stopped) return;
+    if (this.activeRuns.size > 0) return;
+    // If durable terminal events are still buffered offline awaiting Hub reconnect, wait until flushed
+    if (this.bufferedRuns.size > 0) return;
+    this.scheduleHandoverDrainCompletion();
+  }
+
+  private async completeHandoverDrain(): Promise<void> {
+    if (this.handoverDrainCompleting || this.stopped) return;
+    this.handoverDrainCompleting = true;
+    if (this.handoverDrainTimer) {
+      clearTimeout(this.handoverDrainTimer);
+      this.handoverDrainTimer = null;
+    }
+
+    // Briefly wait for any queued WS frames (e.g. terminal `done`/`error` event) to flush
+    const currentWs = this.ws;
+    if (currentWs && currentWs.readyState === WebSocket.OPEN) {
+      const flushDeadline = Date.now() + 200;
+      while (
+        currentWs.readyState === WebSocket.OPEN &&
+        currentWs.bufferedAmount > 0 &&
+        Date.now() < flushDeadline
+      ) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      if (this.ws === currentWs && currentWs.readyState === WebSocket.OPEN) {
+        this.ws = null;
+        await new Promise<void>((resolveClose) => {
+          const closeTimer = setTimeout(resolveClose, 250);
+          closeTimer.unref?.();
+          currentWs.once("close", () => {
+            clearTimeout(closeTimer);
+            resolveClose();
+          });
+          try {
+            currentWs.close(1000, "handover_drain_complete");
+          } catch {
+            clearTimeout(closeTimer);
+            resolveClose();
+          }
+        });
+      }
+    }
+
+    await this.stop();
+    try {
+      await this.onHandoverDrainComplete?.();
+    } catch {
+      // ignore callback error on clean drain exit
+    }
+  }
+
   public async stop(): Promise<void> {
     this.stopped = true;
+    if (this.handoverDrainTimer) {
+      clearTimeout(this.handoverDrainTimer);
+      this.handoverDrainTimer = null;
+    }
     this.shutdownAbort.abort();
     this.probeAbortController?.abort();
     for (const timer of this.probeRetryTimers) {
@@ -1550,6 +1685,8 @@ export class NodeAgent {
         this.clearRegisterTimer();
         this.registered = true;
         this.reconnectAttempt = 0;
+        // Reset initial handover takeover flag after the first successful register handshake
+        this.pendingHandoverTakeover = false;
         for (const adapter of this.adapters.values()) {
           const cached =
             typeof adapter.getCachedNativeCapabilities === "function"
@@ -1567,11 +1704,12 @@ export class NodeAgent {
             });
           }
         }
-        if (this.probeProvidersOnStartup) {
+        if (this.probeProvidersOnStartup && !this.drainingForHandover) {
           void this.probeProvidersNativeCapabilitiesInBackground();
         }
         if (
           this.prewarmProvidersOnStartup &&
+          !this.drainingForHandover &&
           this.acpWarmPool.isEnabled &&
           this.warmPoolEligibleProviders.size > 0
         ) {
@@ -1634,6 +1772,8 @@ export class NodeAgent {
         for (const waiter of this.readyWaiters.splice(0)) {
           waiter.resolve();
         }
+        // If we reconnected in draining mode to flush final buffered events and no active runs remain, complete drain now.
+        this.maybeCompleteHandoverDrain();
         return;
       }
 
@@ -1675,8 +1815,10 @@ export class NodeAgent {
           }
         }
       }
-      if (this.stopped) {
+      if (this.stopped || this.handoverDrainCompleting) {
         this.rejectPendingApprovals();
+      } else if (this.drainingForHandover && this.activeRuns.size === 0 && this.bufferedRuns.size === 0) {
+        void this.completeHandoverDrain();
       } else {
         this.scheduleReconnect();
       }
@@ -1806,6 +1948,11 @@ export class NodeAgent {
         agentVersion: this.agentVersion,
         ...(memoryTotalMb !== undefined ? { memoryTotalMb } : {}),
         ...(this.enrollToken ? { enrollToken: this.enrollToken } : {}),
+        ...(this.drainingForHandover
+          ? { handoverRole: "draining" as const }
+          : this.pendingHandoverTakeover
+            ? { handoverTakeover: true }
+            : {}),
       },
     });
   }
@@ -2222,7 +2369,27 @@ export class NodeAgent {
 
     try {
       switch (method) {
+        case "node.enter_drain_handover": {
+          const parsed = NodeEnterDrainHandoverParamsSchema.parse(params ?? {});
+          const result = this.enterDrainHandover(parsed, {
+            deferCompleteUntilAfterReply: true,
+          });
+          replyOk(result);
+          if (result.activeRunCount === 0 && this.bufferedRuns.size === 0) {
+            this.scheduleHandoverDrainCompletion();
+          }
+          return;
+        }
+
         case "session.run_turn": {
+          if (this.drainingForHandover) {
+            replyErr(
+              `Node ${this.identity.nodeId} is draining for handover and cannot accept new turns`,
+              -32098,
+              { errorCode: "NODE_DRAINING_FOR_HANDOVER", retryable: true },
+            );
+            return;
+          }
           const parsed = RunTurnParamsSchema.parse(params);
           assertPathWithinAllowedRoots(parsed.cwd, this.allowedRoots);
           const fencedGen = this.fencedGenerations.get(parsed.sessionId) ?? 0;
@@ -2852,6 +3019,7 @@ export class NodeAgent {
             if (
               !abort.signal.aborted &&
               !this.stopped &&
+              !this.drainingForHandover &&
               !this.shutdownAbort.signal.aborted &&
               this.acpWarmPool.isEnabled &&
               this.warmPoolEligibleProviders.has(parsed.provider)
@@ -2921,6 +3089,7 @@ export class NodeAgent {
               if (buffered) {
                 buffered.completedAt = Date.now();
               }
+              this.maybeCompleteHandoverDrain();
             });
           return;
         }

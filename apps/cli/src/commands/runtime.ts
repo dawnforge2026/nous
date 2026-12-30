@@ -58,6 +58,11 @@ export function registerRuntimeCommands(ctx: CliContext): void {
     .option("--hub-ws <url>", "Hub WebSocket URL (ws://.../ws/node)")
     .option("--node-id <id>", "Execution node ID")
     .option("--enroll-token <token>", "Enrollment token for first-time pairing to a non-loopback Hub")
+    .option(
+      "--handover-takeover",
+      "Take over as primary generation while preserving an existing draining NodeAgent connection (also honors NOUS_HANDOVER_TAKEOVER=1)",
+      false,
+    )
     .action(async (opts) => {
       const g = program.opts<{ profile?: string }>();
       const resolvedProfile = opts.profile ?? g.profile;
@@ -68,6 +73,10 @@ export function registerRuntimeCommands(ctx: CliContext): void {
         hubWsUrl: opts.hubWs,
         nodeId: opts.nodeId,
         enrollToken: opts.enrollToken,
+        handoverTakeover: opts.handoverTakeover ? true : undefined,
+        onHandoverDrainComplete: () => {
+          process.exit(0);
+        },
       });
       console.log(
         JSON.stringify({
@@ -82,6 +91,11 @@ export function registerRuntimeCommands(ctx: CliContext): void {
       };
       process.once("SIGINT", shutdown);
       process.once("SIGTERM", shutdown);
+      if (process.platform !== "win32") {
+        process.once("SIGUSR2", () => {
+          started.agent.enterDrainHandover({ reason: "sigusr2" });
+        });
+      }
     });
   program
     .command("all-in-one")

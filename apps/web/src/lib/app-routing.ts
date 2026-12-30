@@ -318,6 +318,14 @@ export function classifyDurableWsEvent(event: {
   const isTerminalCancel =
     kind === "cancelled" || (kind === "job_state" && event.payload?.state === "cancelled");
 
+  if (kind === "web_bundle_updated") {
+    return {
+      scopes: [],
+      incrementEventTick: false,
+      incrementWorkstreamEventTick: false,
+      workstreamId: null,
+    };
+  }
   if (kind === "node_status" || kind === "node_heartbeat") {
     return {
       scopes: ["nodes"],

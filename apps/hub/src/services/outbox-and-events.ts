@@ -42,7 +42,7 @@ import type {
   LiveThinkingSnapshot,
   OutboxAndEventsServiceFacade,
 } from "../context.js";
-import { sanitizeDesktopCuaToolInput } from "../desktop-cua-helpers.js";
+import { NodeRpcError, sanitizeDesktopCuaToolInput } from "../desktop-cua-helpers.js";
 import { sanitizeMobileCuaToolInput } from "../mobile-cua-helpers.js";
 import { broadcastExternalDelegationUpdated } from "../routes/federation.js";
 import { getAnomalyService } from "./anomaly-service.js";
@@ -57,7 +57,7 @@ import {
   isWildcardBindHost,
   truncateToUtf8Bytes,
 } from "../utils/http-helpers.js";
-import { NodeNotConnectedError } from "../ws/node-bridge.js";
+import { NodeDrainingForHandoverError, NodeNotConnectedError } from "../ws/node-bridge.js";
 
 export const MAX_LIVE_THINKING_SNAPSHOT_BYTES = 16 * 1024;
 export const MAX_LIVE_TEXT_SNAPSHOT_BYTES = 64 * 1024;
@@ -2106,6 +2106,12 @@ export class OutboxAndEventsService implements OutboxAndEventsServiceFacade {
             }
           }
         }
+        if (
+          err instanceof NodeRpcError &&
+          err.rpcData?.errorCode === "NODE_DRAINING_FOR_HANDOVER"
+        ) {
+          throw new NodeDrainingForHandoverError(effect.target);
+        }
         throw err;
       }
       // Long-running turn completes when Node sends `session.event` with `done`/`error`
@@ -2114,7 +2120,10 @@ export class OutboxAndEventsService implements OutboxAndEventsServiceFacade {
 
     this.ctx.outbox.register("node.cancel", async (effect) => {
       // [BE-P1-2 / BE-NEW-P1-4] Throw NodeNotConnectedError with >=300s control-lane retry budget
-      if (!this.ctx.nodeBridge.isNodeConnected(effect.target)) {
+      const hasRoute =
+        this.ctx.nodeBridge.hasControlRouteForNode?.(effect.target) ??
+        this.ctx.nodeBridge.isNodeConnected(effect.target);
+      if (!hasRoute) {
         throw new NodeNotConnectedError(
           effect.target,
           CONTROL_OUTBOX_MAX_ATTEMPTS,
@@ -2141,7 +2150,10 @@ export class OutboxAndEventsService implements OutboxAndEventsServiceFacade {
 
     this.ctx.outbox.register("policy.approval_resolve", async (effect) => {
       // [BE-P1-2 / BE-NEW-P1-4] Throw NodeNotConnectedError with >=300s control-lane retry budget
-      if (!this.ctx.nodeBridge.isNodeConnected(effect.target)) {
+      const hasRoute =
+        this.ctx.nodeBridge.hasControlRouteForNode?.(effect.target) ??
+        this.ctx.nodeBridge.isNodeConnected(effect.target);
+      if (!hasRoute) {
         throw new NodeNotConnectedError(
           effect.target,
           CONTROL_OUTBOX_MAX_ATTEMPTS,

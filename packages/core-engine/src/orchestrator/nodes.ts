@@ -504,10 +504,15 @@ export class NodeService {
     const published: DurableEventBroadcast[] = [];
     const now = Date.now();
 
+    const retireMissingRuns = options?.retireMissingRuns !== false;
+    const markNodeOnline = options?.markNodeOnline !== false;
+
     this.ctx.coreDb.transaction(() => {
-      this.ctx.coreDb.db
-        .prepare("UPDATE nodes SET status = 'online', last_heartbeat = ? WHERE id = ?")
-        .run(now, nodeId);
+      if (markNodeOnline) {
+        this.ctx.coreDb.db
+          .prepare("UPDATE nodes SET status = 'online', last_heartbeat = ? WHERE id = ?")
+          .run(now, nodeId);
+      }
 
       const inflightJobs = this.ctx.coreDb.db
         .prepare(
@@ -545,6 +550,9 @@ export class NodeService {
               .run(now, job.id);
           }
         } else {
+          if (!retireMissingRuns) {
+            continue;
+          }
           // Pre-dispatch retryable turns have `jobs.state = 'queued'` and a pending `node.run_turn`
           // outbox effect — never retire them as `interrupted_unknown` on node reconnect.
           if (job.state === "queued") {

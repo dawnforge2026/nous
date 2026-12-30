@@ -93,6 +93,7 @@ export interface UseHubWebSocketParams {
   refreshNodes: () => Promise<void>;
   refreshProjects: () => Promise<void>;
   refreshObservatory: () => Promise<void>;
+  onWebBundleUpdated?: (payload: { bundleId: string | null; updatedAt: number }) => void;
 }
 
 export const HYDRATABLE_TERMINAL_DURABLE_KINDS = new Set([
@@ -225,6 +226,7 @@ export function useHubWebSocket({
   refreshNodes,
   refreshProjects,
   refreshObservatory,
+  onWebBundleUpdated,
 }: UseHubWebSocketParams) {
   const [wsConnected, setWsConnected] = useState(false);
   const [wsDisconnectedSince, setWsDisconnectedSince] = useState<number | null>(null);
@@ -248,6 +250,8 @@ export function useHubWebSocket({
   wsConnectedRef.current = wsConnected;
   const isSecondaryWindowRef = useRef(isSecondaryWindow);
   isSecondaryWindowRef.current = isSecondaryWindow;
+  const onWebBundleUpdatedRef = useRef(onWebBundleUpdated);
+  onWebBundleUpdatedRef.current = onWebBundleUpdated;
   const lastSessionWsFrameAtRef = useRef<Map<string, number>>(new Map());
   const hiddenSinceRef = useRef<number | null>(null);
   const lastFocusCatchUpAtRef = useRef<number | null>(null);
@@ -728,6 +732,18 @@ export function useHubWebSocket({
               parsed.event?.payload && typeof parsed.event.payload === "object"
                 ? (parsed.event.payload as Record<string, unknown>)
                 : null;
+            if (kind === "web_bundle_updated") {
+              const bundleId =
+                typeof rawPayloadObj?.bundleId === "string" && rawPayloadObj.bundleId.trim().length > 0
+                  ? rawPayloadObj.bundleId.trim()
+                  : null;
+              const updatedAt =
+                typeof rawPayloadObj?.updatedAt === "number" && Number.isFinite(rawPayloadObj.updatedAt)
+                  ? rawPayloadObj.updatedAt
+                  : Date.now();
+              onWebBundleUpdatedRef.current?.({ bundleId, updatedAt });
+              return;
+            }
             if (kind === "sidechat_updated") {
               dispatchSidechatWsEvent({
                 kind,

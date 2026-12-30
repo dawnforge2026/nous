@@ -2,7 +2,11 @@ import { randomUUID } from "node:crypto";
 import type { Hono } from "hono";
 import { GuardrailError } from "@nous/core-engine";
 import { redactSecrets } from "@nous/knowledge";
-import { HostExecParamsSchema, NodeDoctorSyncParamsSchema } from "@nous/protocol";
+import {
+  HostExecParamsSchema,
+  NodeDoctorSyncParamsSchema,
+  NodeEnterDrainHandoverParamsSchema,
+} from "@nous/protocol";
 import {
   extractDoctorReportResponse,
   extractDoctorSyncResponse,
@@ -135,6 +139,73 @@ export function registerNodeRoutes(app: Hono, ctx: HubContext): void {
         const status =
           err.code === "NODE_ONLINE" ? 409 : err.code === "NODE_NOT_FOUND" ? 404 : 400;
         return c.json({ error: err.code, message: err.message }, status);
+      }
+      throw err;
+    }
+  });
+
+  app.get("/api/v1/nodes/:id/handover-status", (c) => {
+    const nodeId = c.req.param("id");
+    const status = ctx.nodeBridge.getNodeHandoverStatus?.(nodeId) ?? {
+      nodeId,
+      primaryConnected: ctx.nodeBridge.isNodeConnected(nodeId),
+      drainingConnections: 0,
+      drainingActiveRunCount: 0,
+      primaryActiveRunCount: 0,
+    };
+    return c.json(status);
+  });
+
+  app.post("/api/v1/nodes/:id/handover-drain", async (c) => {
+    const nodeId = c.req.param("id");
+    const rawText = await c.req.text();
+    let rawBody: unknown = {};
+    if (rawText.trim().length > 0) {
+      try {
+        rawBody = JSON.parse(rawText);
+      } catch (parseErr) {
+        return c.json(
+          {
+            error: "INVALID_REQUEST",
+            message: parseErr instanceof Error ? parseErr.message : "Invalid JSON request body",
+          },
+          400,
+        );
+      }
+    }
+    const parsed = NodeEnterDrainHandoverParamsSchema.safeParse(rawBody);
+    if (!parsed.success) {
+      return c.json(
+        {
+          error: "INVALID_REQUEST",
+          message: parsed.error.issues
+            .map((issue) => `${issue.path.join(".") || "body"}: ${issue.message}`)
+            .join("; "),
+        },
+        400,
+      );
+    }
+    if (!ctx.nodeBridge.isNodeConnected(nodeId)) {
+      return c.json({ error: "NODE_OFFLINE", message: `Node "${nodeId}" is offline` }, 503);
+    }
+    if (!ctx.nodeBridge.initiateHandoverDrain) {
+      return c.json(
+        { error: "NOT_SUPPORTED", message: "Node bridge does not support handover drain" },
+        501,
+      );
+    }
+    try {
+      const result = await ctx.nodeBridge.initiateHandoverDrain(nodeId, parsed.data);
+      return c.json(result);
+    } catch (err) {
+      if (err instanceof NodeNotConnectedError) {
+        return c.json({ error: "NODE_OFFLINE", message: redactSecrets(err.message) }, 503);
+      }
+      if (err instanceof Error && BROWSER_TIMEOUT_RE.test(err.message)) {
+        return c.json({ error: "HANDOVER_DRAIN_TIMEOUT", message: redactSecrets(err.message) }, 504);
+      }
+      if (err instanceof NodeRpcError) {
+        return c.json({ error: "HANDOVER_DRAIN_FAILED", message: redactSecrets(err.message) }, 502);
       }
       throw err;
     }

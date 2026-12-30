@@ -155,6 +155,40 @@ export function registerHealthBootstrapRoutes(app: Hono, ctx: HubContext): void 
     }
   });
 
+  app.post("/api/v1/web-bundle/refresh", (c) => {
+    try {
+      const manifest = ctx.webBundles.refreshManifest();
+      const updatedAt = Date.now();
+      const bundleId = manifest.available ? manifest.bundleId : null;
+      ctx.broadcastUi({
+        scope: "durable",
+        event: {
+          kind: "web_bundle_updated",
+          payload: {
+            bundleId,
+            updatedAt,
+          },
+          createdAt: updatedAt,
+        },
+      });
+      c.header("Cache-Control", "no-store");
+      return c.json(
+        {
+          ok: true,
+          available: manifest.available,
+          bundleId,
+          updatedAt,
+        },
+        200,
+      );
+    } catch (err) {
+      if (err instanceof WebBundleLimitError) {
+        return c.json({ error: "WEB_BUNDLE_LIMIT_EXCEEDED", message: err.message }, 500);
+      }
+      throw err;
+    }
+  });
+
   app.get("/api/v1/web-bundle/file", (c) => {
     const relPath = c.req.query("path");
     const result = ctx.webBundles.readFile(relPath);

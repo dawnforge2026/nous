@@ -884,9 +884,14 @@ export class HubServer {
     // Delegate bridge calls through HubServer public methods so external spies/stubs on HubServer stay honored
     this.nodeBridge = {
       isNodeConnected: (nodeId) => this.isNodeConnected(nodeId),
+      hasControlRouteForNode: (nodeId) =>
+        this.rawNodeBridge.hasControlRouteForNode?.(nodeId) ?? this.isNodeConnected(nodeId),
       getNodeConnectionGeneration: (nodeId) =>
         this.rawNodeBridge.getNodeConnectionGeneration?.(nodeId),
       listConnectedNodeIds: () => this.rawNodeBridge.listConnectedNodeIds(),
+      getNodeHandoverStatus: (nodeId) => this.getNodeHandoverStatus(nodeId),
+      initiateHandoverDrain: (nodeId, drainParams) =>
+        this.initiateHandoverDrain(nodeId, drainParams),
       callNodeRpc: <T = unknown>(
         nodeId: string,
         method: string,
@@ -1778,6 +1783,28 @@ export class HubServer {
 
   public isNodeConnected(nodeId: string): boolean {
     return this.rawNodeBridge.isNodeConnected(nodeId);
+  }
+
+  public getNodeHandoverStatus(nodeId: string) {
+    return (
+      this.rawNodeBridge.getNodeHandoverStatus?.(nodeId) ?? {
+        nodeId,
+        primaryConnected: this.isNodeConnected(nodeId),
+        drainingConnections: 0,
+        drainingActiveRunCount: 0,
+        primaryActiveRunCount: 0,
+      }
+    );
+  }
+
+  public initiateHandoverDrain(
+    nodeId: string,
+    params?: { reason?: string; drainTimeoutMs?: number },
+  ) {
+    if (!this.rawNodeBridge.initiateHandoverDrain) {
+      return Promise.reject(new Error("Node bridge does not support handover drain"));
+    }
+    return this.rawNodeBridge.initiateHandoverDrain(nodeId, params);
   }
 
   public callNodeRpc<T = unknown>(
