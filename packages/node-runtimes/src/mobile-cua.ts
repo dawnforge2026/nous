@@ -77,6 +77,7 @@ import {
 import {
   applyMobileCuaSnapshotFilter,
   computeMobileCuaTreeDiff,
+  extractIosLogicalScreenSizeFromTree,
   findMobileCuaElements,
   flattenMobileCuaTree,
   normalizeMobileElementNodes,
@@ -91,6 +92,8 @@ import {
   AndroidHotHttpClient,
   assertLoopbackMobileDriverUrl,
   assertSafeMobileOpenUrl,
+  inferIosLogicalScreenSizeFromPhysicalPixels,
+  inspectMobileImageDimensions,
   IOS_IDB_HID_KEYCODES,
   IosCliAdapter,
   WdaHttpClient,
@@ -530,13 +533,23 @@ export interface MobileCuaDriverBackend {
     device: MobileCuaDeviceInfo,
     opts?: { signal?: AbortSignal },
   ): Promise<string | undefined>;
+  getScreenSize?(
+    device: MobileCuaDeviceInfo,
+    opts?: { signal?: AbortSignal },
+  ): Promise<MobileCuaScreenSize | undefined>;
   captureTree(
     device: MobileCuaDeviceInfo,
     opts?: { signal?: AbortSignal },
   ): Promise<MobileCuaBackendSnapshotPayload>;
   captureScreenshot(
     device: MobileCuaDeviceInfo,
-    opts: { format: "jpeg" | "png"; quality?: number; maxWidth?: number; signal?: AbortSignal },
+    opts: {
+      format: "jpeg" | "png";
+      quality?: number;
+      maxWidth?: number;
+      inlineImage?: boolean;
+      signal?: AbortSignal;
+    },
   ): Promise<MobileCuaBackendScreenshotPayload>;
   executeAction(
     payload: MobileCuaBackendActionPayload,
@@ -600,45 +613,6 @@ function parseAndroidWmSize(output: string): MobileCuaScreenSize | undefined {
   return { width, height };
 }
 
-function inspectImageDimensions(
-  data: Buffer,
-  mimeType: "image/png" | "image/jpeg",
-): MobileCuaImageSize | undefined {
-  if (mimeType === "image/png") {
-    // PNG signature (8 bytes) + IHDR length (4) + "IHDR" (4) + width (4 BE) + height (4 BE)
-    if (
-      data.byteLength >= 24 &&
-      data[0] === 0x89 &&
-      data[1] === 0x50 &&
-      data[2] === 0x4e &&
-      data[3] === 0x47
-    ) {
-      const width = data.readUInt32BE(16);
-      const height = data.readUInt32BE(20);
-      if (width > 0 && height > 0) return { width, height };
-    }
-    return undefined;
-  }
-  // Minimal JPEG SOF0/SOF2 marker scan
-  if (data.byteLength >= 4 && data[0] === 0xff && data[1] === 0xd8) {
-    let offset = 2;
-    while (offset + 9 < data.byteLength) {
-      if (data[offset] !== 0xff) break;
-      const marker = data[offset + 1]!;
-      if (marker === 0xd9 || marker === 0xda) break;
-      const segLen = data.readUInt16BE(offset + 2);
-      if (segLen < 2) break;
-      if (marker === 0xc0 || marker === 0xc2) {
-        const height = data.readUInt16BE(offset + 5);
-        const width = data.readUInt16BE(offset + 7);
-        if (width > 0 && height > 0) return { width, height };
-      }
-      offset += 2 + segLen;
-    }
-  }
-  return undefined;
-}
-
 function shouldSkipIosDeviceOverwrite(
   existing: MobileCuaDeviceInfo,
   incoming: MobileCuaDeviceInfo,
@@ -673,6 +647,7 @@ export class DefaultMobileCuaDriverBackend implements MobileCuaDriverBackend {
   private readonly harmonyHdc: HarmonyHdcAdapter;
   private readonly wdaClients = new Map<string, WdaHttpClient>();
   private readonly androidHotClients = new Map<string, AndroidHotHttpClient>();
+  private readonly iosLogicalScreenSizeCache = new Map<string, MobileCuaScreenSize>();
   private readonly fetchImpl?: typeof fetch;
 
   constructor(
@@ -908,6 +883,118 @@ export class DefaultMobileCuaDriverBackend implements MobileCuaDriverBackend {
     return [...devicesById.values()];
   }
 
+  private cacheIosLogicalScreenSize(
+    deviceId: string,
+    logical: MobileCuaScreenSize,
+    rawPhysicalSize?: MobileCuaImageSize,
+  ): MobileCuaScreenSize {
+    const key = normalizeMobileCuaDeviceId(deviceId);
+    const existing = this.iosLogicalScreenSizeCache.get(key);
+    let density = logical.density ?? existing?.density;
+    if (!density && rawPhysicalSize && logical.width > 0 && rawPhysicalSize.width >= logical.width) {
+      const ratio = rawPhysicalSize.width / logical.width;
+      const rounded = Math.round(ratio);
+      if (rounded >= 1 && rounded <= 4 && Math.abs(ratio - rounded) <= 0.15) {
+        density = rounded;
+      }
+    }
+    const merged: MobileCuaScreenSize = {
+      width: logical.width,
+      height: logical.height,
+      ...(density ? { density } : {}),
+    };
+    this.iosLogicalScreenSizeCache.set(key, merged);
+    return merged;
+  }
+
+  private async resolveIosSimulatorLogicalScreenSize(
+    device: MobileCuaDeviceInfo,
+    opts?: { rawPhysicalSize?: MobileCuaImageSize; signal?: AbortSignal },
+  ): Promise<MobileCuaScreenSize | undefined> {
+    const key = normalizeMobileCuaDeviceId(device.deviceId);
+    const cached = this.iosLogicalScreenSizeCache.get(key);
+    const rawPhys = opts?.rawPhysicalSize;
+
+    if (cached) {
+      const orientationFlipped =
+        rawPhys !== undefined &&
+        cached.width !== cached.height &&
+        rawPhys.width !== rawPhys.height &&
+        (cached.width > cached.height) !== (rawPhys.width > rawPhys.height);
+      if (!orientationFlipped) {
+        return rawPhys ? this.cacheIosLogicalScreenSize(device.deviceId, cached, rawPhys) : cached;
+      }
+      // Device rotated between portrait and landscape: refresh via idb or transpose cached logical size
+      if (this.iosCli.hasIdb()) {
+        try {
+          const idbRaw = await this.iosCli.idbDescribeAll(device.deviceId, {
+            timeoutMs: 5_000,
+            signal: opts?.signal,
+          });
+          const extracted = extractIosLogicalScreenSizeFromTree(idbRaw);
+          if (extracted) {
+            return this.cacheIosLogicalScreenSize(device.deviceId, extracted, rawPhys);
+          }
+        } catch {
+          // Fall through to transposed logical dimensions
+        }
+      }
+      return this.cacheIosLogicalScreenSize(
+        device.deviceId,
+        {
+          width: cached.height,
+          height: cached.width,
+          ...(cached.density ? { density: cached.density } : {}),
+        },
+        rawPhys,
+      );
+    }
+
+    if (this.iosCli.hasIdb()) {
+      try {
+        const idbRaw = await this.iosCli.idbDescribeAll(device.deviceId, {
+          timeoutMs: 5_000,
+          signal: opts?.signal,
+        });
+        const extracted = extractIosLogicalScreenSizeFromTree(idbRaw);
+        if (extracted) {
+          return this.cacheIosLogicalScreenSize(device.deviceId, extracted, rawPhys);
+        }
+      } catch {
+        // Fall through to pixel-ratio inference when available
+      }
+    }
+
+    if (rawPhys) {
+      const inferred = inferIosLogicalScreenSizeFromPhysicalPixels(rawPhys, device.name);
+      return this.cacheIosLogicalScreenSize(device.deviceId, inferred, rawPhys);
+    }
+
+    return device.screenSize;
+  }
+
+  public async getScreenSize(
+    device: MobileCuaDeviceInfo,
+    opts?: { signal?: AbortSignal },
+  ): Promise<MobileCuaScreenSize | undefined> {
+    if (device.screenSize) return device.screenSize;
+    if (device.platform === "ios") {
+      const hotUrl = this.getHotDriverUrl(device.deviceId);
+      if (hotUrl) {
+        const wda = this.getWdaClient(device.deviceId, hotUrl);
+        const size = await wda.windowSize({ signal: opts?.signal });
+        if (size) {
+          return this.cacheIosLogicalScreenSize(device.deviceId, size);
+        }
+        return undefined;
+      }
+      if (device.kind === "simulator") {
+        return this.resolveIosSimulatorLogicalScreenSize(device, { signal: opts?.signal });
+      }
+    }
+    return undefined;
+  }
+
   public async getForegroundApp(
     device: MobileCuaDeviceInfo,
     opts?: { signal?: AbortSignal },
@@ -981,8 +1068,13 @@ export class DefaultMobileCuaDriverBackend implements MobileCuaDriverBackend {
         };
       }
       const idbRaw = await this.iosCli.idbDescribeAll(device.deviceId, { signal: opts?.signal });
+      const extractedLogicalSize = extractIosLogicalScreenSizeFromTree(idbRaw);
+      const cachedLogicalSize = extractedLogicalSize
+        ? this.cacheIosLogicalScreenSize(device.deviceId, extractedLogicalSize)
+        : this.iosLogicalScreenSizeCache.get(normalizeMobileCuaDeviceId(device.deviceId));
       return {
         driverUsed: "ios_idb",
+        ...(cachedLogicalSize ? { screenSize: cachedLogicalSize } : {}),
         iosTreeRaw: idbRaw,
       };
     }
@@ -1015,7 +1107,13 @@ export class DefaultMobileCuaDriverBackend implements MobileCuaDriverBackend {
 
   public async captureScreenshot(
     device: MobileCuaDeviceInfo,
-    opts: { format: "jpeg" | "png"; quality?: number; maxWidth?: number; signal?: AbortSignal },
+    opts: {
+      format: "jpeg" | "png";
+      quality?: number;
+      maxWidth?: number;
+      inlineImage?: boolean;
+      signal?: AbortSignal;
+    },
   ): Promise<MobileCuaBackendScreenshotPayload> {
     const hotUrl = this.getHotDriverUrl(device.deviceId);
     if (device.platform === "harmony") {
@@ -1052,13 +1150,22 @@ export class DefaultMobileCuaDriverBackend implements MobileCuaDriverBackend {
         };
       }
       if (device.kind === "simulator") {
-        const data = await this.iosCli.simctlScreenshotPng(device.deviceId, {
+        const shot = await this.iosCli.simctlScreenshot(device.deviceId, {
+          format: opts.format,
+          quality: opts.quality,
+          maxWidth: opts.maxWidth,
+          inlineImage: opts.inlineImage,
+          signal: opts.signal,
+        });
+        const screenSize = await this.resolveIosSimulatorLogicalScreenSize(device, {
+          rawPhysicalSize: shot.rawImageSizePx,
           signal: opts.signal,
         });
         return {
           driverUsed: "ios_simctl",
-          mimeType: "image/png",
-          data,
+          mimeType: shot.mimeType,
+          data: shot.data,
+          ...(screenSize ? { screenSize } : {}),
         };
       }
       throw new MobileCuaError(
@@ -1821,6 +1928,7 @@ export class MobileCuaBridge {
       format: params.format,
       quality: params.quality,
       maxWidth: params.maxWidth ?? this.policy.maxScreenshotWidth,
+      inlineImage: params.inlineImage,
       signal: opts?.signal,
     });
     const liveFg = captured.foregroundApp ?? device.foregroundApp;
@@ -1838,8 +1946,10 @@ export class MobileCuaBridge {
     }
 
     const screenshotId = `mshot_${randomUUID().replaceAll("-", "").slice(0, 12)}`;
-    const imageSizePx = inspectImageDimensions(captured.data, captured.mimeType);
-    const screenSize = captured.screenSize ?? device.screenSize ?? imageSizePx;
+    const imageSizePx = inspectMobileImageDimensions(captured.data, captured.mimeType);
+    const latestSnap = this.findSnapshotRecord(device.deviceId);
+    const screenSize =
+      captured.screenSize ?? device.screenSize ?? latestSnap?.screenSize ?? imageSizePx;
     this.recordScreenshot(device.deviceId, {
       screenshotId,
       imageSizePx,
@@ -1892,16 +2002,37 @@ export class MobileCuaBridge {
     return { node, snapshot: snap };
   }
 
+  private async ensureScreenSizeForDevice(
+    device: MobileCuaDeviceInfo,
+    opts?: { screenshotId?: string; signal?: AbortSignal },
+  ): Promise<MobileCuaScreenSize | undefined> {
+    const snap = this.findSnapshotRecord(device.deviceId);
+    const shot = this.findScreenshotRecord(device.deviceId, opts?.screenshotId);
+    const existing = device.screenSize ?? snap?.screenSize ?? shot?.screenSize;
+    if (existing) return existing;
+    if (this.backend.getScreenSize) {
+      try {
+        return await this.backend.getScreenSize(device, { signal: opts?.signal });
+      } catch {
+        return undefined;
+      }
+    }
+    return undefined;
+  }
+
   private resolvePointToDeviceCoords(
     device: MobileCuaDeviceInfo,
     point: MobileCuaPoint,
+    resolvedScreenSize?: MobileCuaScreenSize,
   ): { x: number; y: number } {
     const shot = this.findScreenshotRecord(device.deviceId, point.screenshotId);
     const snap = this.findSnapshotRecord(device.deviceId);
-    const screen = device.screenSize ?? shot?.screenSize ?? snap?.screenSize ?? {
-      width: 1080,
-      height: 1920,
-    };
+    const screen =
+      device.screenSize ??
+      snap?.screenSize ??
+      shot?.screenSize ??
+      resolvedScreenSize ??
+      (device.platform === "ios" ? { width: 390, height: 844 } : { width: 1080, height: 1920 });
 
     if (point.space === "screen_norm") {
       return {
@@ -1910,7 +2041,7 @@ export class MobileCuaBridge {
       };
     }
 
-    // image_px -> map proportionally to screenSize if screenshot was downscaled
+    // image_px -> map proportionally to logical screenSize (handles Retina & resized screenshots)
     if (shot?.imageSizePx && shot.imageSizePx.width > 0 && shot.imageSizePx.height > 0) {
       return {
         x: Math.round((point.x / shot.imageSizePx.width) * screen.width),
@@ -1923,13 +2054,20 @@ export class MobileCuaBridge {
   private resolveSwipeVector(
     device: MobileCuaDeviceInfo,
     params: MobileCuaActionParams,
+    resolvedScreenSize?: MobileCuaScreenSize,
   ): { x: number; y: number; endX: number; endY: number } {
     const snap = this.findSnapshotRecord(device.deviceId);
-    const screen = device.screenSize ?? snap?.screenSize ?? { width: 1080, height: 1920 };
+    const shot = this.findScreenshotRecord(device.deviceId);
+    const screen =
+      device.screenSize ??
+      snap?.screenSize ??
+      shot?.screenSize ??
+      resolvedScreenSize ??
+      (device.platform === "ios" ? { width: 390, height: 844 } : { width: 1080, height: 1920 });
 
     if (params.point && params.endPoint) {
-      const start = this.resolvePointToDeviceCoords(device, params.point);
-      const end = this.resolvePointToDeviceCoords(device, params.endPoint);
+      const start = this.resolvePointToDeviceCoords(device, params.point, screen);
+      const end = this.resolvePointToDeviceCoords(device, params.endPoint, screen);
       return { x: start.x, y: start.y, endX: end.x, endY: end.y };
     }
 
@@ -1993,6 +2131,8 @@ export class MobileCuaBridge {
       }
     }
 
+    let effectiveScreenSize: MobileCuaScreenSize | undefined;
+
     if (params.action === "type_text") {
       if (params.text === undefined) {
         throw new MobileCuaError("UNSUPPORTED_ACTION", "type_text requires `text`");
@@ -2031,7 +2171,16 @@ export class MobileCuaBridge {
       params.action === "long_press"
     ) {
       if (params.point) {
-        const pt = this.resolvePointToDeviceCoords(device, params.point);
+        const needsScreenSize =
+          params.point.space === "screen_norm" ||
+          Boolean(this.findScreenshotRecord(device.deviceId, params.point.screenshotId)?.imageSizePx);
+        if (needsScreenSize) {
+          effectiveScreenSize = await this.ensureScreenSizeForDevice(device, {
+            screenshotId: params.point.screenshotId,
+            signal: opts?.signal,
+          });
+        }
+        const pt = this.resolvePointToDeviceCoords(device, params.point, effectiveScreenSize);
         x = pt.x;
         y = pt.y;
       }
@@ -2042,11 +2191,17 @@ export class MobileCuaBridge {
         );
       }
     } else if (params.action === "swipe") {
-      const vec = this.resolveSwipeVector(device, params);
+      effectiveScreenSize = await this.ensureScreenSizeForDevice(device, {
+        screenshotId: params.point?.screenshotId ?? params.endPoint?.screenshotId,
+        signal: opts?.signal,
+      });
+      const vec = this.resolveSwipeVector(device, params, effectiveScreenSize);
       x = vec.x;
       y = vec.y;
       endX = vec.endX;
       endY = vec.endY;
+    } else if (params.action === "back" && device.platform === "ios") {
+      effectiveScreenSize = await this.ensureScreenSizeForDevice(device, { signal: opts?.signal });
     } else if (params.action === "press_key") {
       if (!params.key) {
         throw new MobileCuaError("UNSUPPORTED_ACTION", "press_key requires `key`");
@@ -2063,10 +2218,15 @@ export class MobileCuaBridge {
       assertSafeMobileOpenUrl(params.url);
     }
 
+    const actionDevice: MobileCuaDeviceInfo =
+      effectiveScreenSize && !device.screenSize
+        ? { ...device, screenSize: effectiveScreenSize }
+        : device;
+
     opts?.onDriverCall?.();
     const res = await this.backend.executeAction(
       {
-        device,
+        device: actionDevice,
         action: params.action,
         ...(x !== undefined ? { x } : {}),
         ...(y !== undefined ? { y } : {}),
@@ -2096,12 +2256,15 @@ export class MobileCuaBridge {
           deviceId: device.deviceId,
           delta: params.finalObserve === "delta_snapshot",
         }),
-        { signal: opts?.signal, device, onDriverCall: opts?.onDriverCall },
+        { signal: opts?.signal, device: actionDevice, onDriverCall: opts?.onDriverCall },
       );
     } else if (params.finalObserve === "screenshot") {
       finalScreenshot = await this.screenshotUnlocked(
-        MobileCuaScreenshotParamsSchema.parse({ deviceId: device.deviceId }),
-        { signal: opts?.signal, device, onDriverCall: opts?.onDriverCall },
+        MobileCuaScreenshotParamsSchema.parse({
+          deviceId: device.deviceId,
+          ...(params.inlineImage !== undefined ? { inlineImage: params.inlineImage } : {}),
+        }),
+        { signal: opts?.signal, device: actionDevice, onDriverCall: opts?.onDriverCall },
       );
     }
 
@@ -2435,6 +2598,7 @@ export class MobileCuaBridge {
             ...(params.screenshotMaxWidth !== undefined
               ? { maxWidth: params.screenshotMaxWidth }
               : {}),
+            ...(params.inlineImage !== undefined ? { inlineImage: params.inlineImage } : {}),
           }),
           {
             signal: opts?.signal,

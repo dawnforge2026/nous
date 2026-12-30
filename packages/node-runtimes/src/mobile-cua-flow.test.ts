@@ -506,4 +506,114 @@ describe("Mobile CUA PR-2: Trajectory Compiler, 0-LLM Flow Runner, Self-Healing 
 
     await bridge.dispose();
   });
+
+  it("keeps iOS logical-point coordinate normalization consistent when running swipe flows from located node bounds", async () => {
+    const actionsLog: MobileCuaBackendActionPayload[] = [];
+    const iosBackend: MobileCuaDriverBackend = {
+      async probeCapabilities() {
+        return {
+          available: true,
+          androidAvailable: false,
+          iosAvailable: true,
+          adbWireAvailable: false,
+          simctlAvailable: true,
+          devicectlAvailable: false,
+          idbAvailable: true,
+        };
+      },
+      async listDevices() {
+        return [
+          {
+            deviceId: "IPHONE-17-FLOW",
+            name: "iPhone 17",
+            platform: "ios",
+            kind: "simulator",
+            state: "booted",
+            driver: "ios_simctl",
+          },
+        ];
+      },
+      async getForegroundApp() {
+        return "com.example.iosapp";
+      },
+      async captureTree() {
+        return {
+          driverUsed: "ios_idb",
+          foregroundApp: "com.example.iosapp",
+          screenSize: { width: 402, height: 874, density: 3 },
+          iosTreeRaw: [
+            {
+              type: "Application",
+              frame: { x: 0, y: 0, width: 402, height: 874 },
+              enabled: true,
+            },
+            {
+              type: "Cell",
+              AXUniqueId: "feed_card_1",
+              AXLabel: "Card One",
+              frame: { x: 100, y: 600, width: 202, height: 80 },
+              enabled: true,
+            },
+          ],
+        };
+      },
+      async captureScreenshot() {
+        return {
+          driverUsed: "ios_simctl",
+          foregroundApp: "com.example.iosapp",
+          mimeType: "image/jpeg",
+          data: PNG_1X1,
+          screenSize: { width: 402, height: 874, density: 3 },
+        };
+      },
+      async executeAction(payload) {
+        actionsLog.push(payload);
+        return { driverUsed: "ios_idb" };
+      },
+    };
+
+    const bridge = new MobileCuaBridge({
+      policy: {
+        enabled: true,
+        mode: "allowlist_only",
+        allowlistDevices: [
+          { deviceId: "IPHONE-17-FLOW", platform: "ios", kind: "simulator", allowWrite: true },
+        ],
+      },
+      backend: iosBackend,
+    });
+
+    const flow: MobileCuaFlowInput = {
+      slug: "ios-logical-swipe",
+      version: 1,
+      title: "iOS Logical Swipe",
+      platform: "ios",
+      appId: "com.example.iosapp",
+      inputs: [],
+      steps: [
+        {
+          id: "swipe_card",
+          op: "swipe",
+          locators: [{ strategy: "accessibility_id", accessibilityId: "feed_card_1" }],
+          endPointNorm: { x: 0.5, y: 0.25 },
+          durationMs: 300,
+        },
+      ],
+      assertions: [],
+    };
+
+    const res = await bridge.runFlow({ deviceId: "IPHONE-17-FLOW", flow });
+    expect(res.status).toBe("completed");
+    expect(actionsLog).toHaveLength(1);
+    // Start point center of { x: 100, y: 600, w: 202, h: 80 } is (201, 640); endPointNorm (0.5, 0.25) on 402x874 is (201, 219)
+    expect(actionsLog[0]).toMatchObject({
+      action: "swipe",
+      x: 201,
+      y: 640,
+      endX: 201,
+      endY: 219,
+    });
+
+    await bridge.dispose();
+  });
 });

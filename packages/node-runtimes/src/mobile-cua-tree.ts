@@ -2,6 +2,7 @@ import {
   MOBILE_CUA_PASSWORD_REDACTED,
   type MobileCuaElementNode,
   type MobileCuaRect,
+  type MobileCuaScreenSize,
   type MobileCuaSnapshotFilter,
   type MobileCuaTreeDiff,
   type MobileCuaTreeDiffChange,
@@ -130,6 +131,7 @@ function normalizeIosRole(rawType?: string): string {
   if (lower === "searchfield") return "search_field";
   if (lower === "statictext") return "text";
   if (lower === "button") return "button";
+  if (lower === "popupbutton" || lower === "pop_up_button") return "pop_up_button";
   if (lower === "switch" || lower === "toggle") return "switch";
   if (lower === "checkbox") return "checkbox";
   if (lower === "cell") return "cell";
@@ -330,6 +332,7 @@ function isInteractiveNode(node: RawParsedNode): boolean {
   if (node.clickable || node.editable || node.scrollable || node.isPassword) return true;
   if (
     node.role === "button" ||
+    node.role === "pop_up_button" ||
     node.role === "image_button" ||
     node.role === "text_field" ||
     node.role === "secure_text_field" ||
@@ -573,7 +576,12 @@ function parseIosXmlToRawNodes(xml: string): RawParsedNode[] {
         ? true
         : undefined;
     const clickable =
-      role === "button" || role === "link" || role === "cell" || role === "switch" || role === "checkbox"
+      role === "button" ||
+      role === "pop_up_button" ||
+      role === "link" ||
+      role === "cell" ||
+      role === "switch" ||
+      role === "checkbox"
         ? true
         : parseBoolAttr(attrs["accessible"]);
     const scrollable = role === "scroll_view" ? true : undefined;
@@ -667,6 +675,7 @@ function parseGenericJsonNode(raw: unknown): RawParsedNode | null {
   const rawLabel =
     (typeof rec.AXLabel === "string" && rec.AXLabel.trim()) ||
     (typeof rec.label === "string" && rec.label.trim()) ||
+    (typeof rec.title === "string" && rec.title.trim()) ||
     undefined;
   const rawVal =
     typeof rec.text === "string" && rec.text.length > 0
@@ -692,7 +701,12 @@ function parseGenericJsonNode(raw: unknown): RawParsedNode | null {
       : undefined);
   const clickable =
     parseBoolAttr(rec.clickable) ??
-    (role === "button" || role === "link" || role === "cell" || role === "switch" || role === "checkbox"
+    (role === "button" ||
+    role === "pop_up_button" ||
+    role === "link" ||
+    role === "cell" ||
+    role === "switch" ||
+    role === "checkbox"
       ? true
       : undefined);
   const scrollable = parseBoolAttr(rec.scrollable) ?? (role === "scroll_view" ? true : undefined);
@@ -757,6 +771,144 @@ export function parseIosWdaOrIdbTree(
     if (parsed) roots.push(parsed);
   }
   return finalizeTree(roots, opts);
+}
+
+function parseAxFrameString(raw: unknown): MobileCuaRect | undefined {
+  if (typeof raw !== "string") return undefined;
+  const m =
+    /^\{\{\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*\}\s*,\s*\{\s*(\d+(?:\.\d+)?)\s*,\s*(\d+(?:\.\d+)?)\s*\}\}$/.exec(
+      raw.trim(),
+    );
+  if (!m) return undefined;
+  const x = Number(m[1]);
+  const y = Number(m[2]);
+  const width = Number(m[3]);
+  const height = Number(m[4]);
+  if (
+    !Number.isFinite(x) ||
+    !Number.isFinite(y) ||
+    !Number.isFinite(width) ||
+    !Number.isFinite(height) ||
+    width <= 0 ||
+    height <= 0
+  ) {
+    return undefined;
+  }
+  return { x, y, width, height };
+}
+
+function extractRectFromIosJsonNode(rec: Record<string, unknown>): MobileCuaRect | undefined {
+  const rectObj =
+    rec.frame && typeof rec.frame === "object" && !Array.isArray(rec.frame)
+      ? (rec.frame as Record<string, unknown>)
+      : rec.bounds && typeof rec.bounds === "object" && !Array.isArray(rec.bounds)
+        ? (rec.bounds as Record<string, unknown>)
+        : rec.rect && typeof rec.rect === "object" && !Array.isArray(rec.rect)
+          ? (rec.rect as Record<string, unknown>)
+          : null;
+  if (rectObj) {
+    const x = Number(rectObj.x ?? 0);
+    const y = Number(rectObj.y ?? 0);
+    const width = Number(rectObj.width);
+    const height = Number(rectObj.height);
+    if (
+      Number.isFinite(x) &&
+      Number.isFinite(y) &&
+      Number.isFinite(width) &&
+      Number.isFinite(height) &&
+      width > 0 &&
+      height > 0
+    ) {
+      return { x, y, width, height };
+    }
+  }
+  return parseAxFrameString(rec.AXFrame);
+}
+
+/**
+ * Extracts the iOS logical-point screen size from an `idb ui describe-all --json` payload
+ * or WDA XML/JSON hierarchy, preferring the root `Application` frame and falling back to
+ * the largest positive `Window` frame.
+ */
+export function extractIosLogicalScreenSizeFromTree(
+  raw: string | unknown,
+): MobileCuaScreenSize | undefined {
+  let payload: unknown = raw;
+  if (typeof payload === "string") {
+    const trimmed = payload.trim();
+    if (!trimmed) return undefined;
+    if (trimmed.startsWith("<")) {
+      const roots = parseIosXmlToRawNodes(trimmed);
+      let bestApp: MobileCuaScreenSize | undefined;
+      let bestWin: MobileCuaScreenSize | undefined;
+      const walkRaw = (nodes: readonly RawParsedNode[]): void => {
+        for (const n of nodes) {
+          if (n.bounds && n.bounds.width > 0 && n.bounds.height > 0) {
+            const candidate = {
+              width: Math.round(n.bounds.width),
+              height: Math.round(n.bounds.height),
+            };
+            if (candidate.width > 0 && candidate.height > 0) {
+              const area = candidate.width * candidate.height;
+              if (n.role === "application") {
+                if (!bestApp || area > bestApp.width * bestApp.height) bestApp = candidate;
+              } else if (n.role === "window") {
+                if (!bestWin || area > bestWin.width * bestWin.height) bestWin = candidate;
+              }
+            }
+          }
+          if (n.children.length > 0) walkRaw(n.children);
+        }
+      };
+      walkRaw(roots);
+      return bestApp ?? bestWin;
+    }
+    try {
+      payload = JSON.parse(trimmed) as unknown;
+    } catch {
+      return undefined;
+    }
+  }
+
+  let bestApp: MobileCuaScreenSize | undefined;
+  let bestWin: MobileCuaScreenSize | undefined;
+
+  const visit = (item: unknown): void => {
+    if (!item || typeof item !== "object") return;
+    if (Array.isArray(item)) {
+      for (const el of item) visit(el);
+      return;
+    }
+    const rec = item as Record<string, unknown>;
+    const rawType =
+      (typeof rec.type === "string" && rec.type) ||
+      (typeof rec.role === "string" && rec.role) ||
+      "";
+    const role = normalizeIosRole(rawType);
+    if (role === "application" || role === "window") {
+      const rect = extractRectFromIosJsonNode(rec);
+      if (rect) {
+        const candidate = {
+          width: Math.round(rect.width),
+          height: Math.round(rect.height),
+        };
+        if (candidate.width > 0 && candidate.height > 0) {
+          const area = candidate.width * candidate.height;
+          if (role === "application") {
+            if (!bestApp || area > bestApp.width * bestApp.height) bestApp = candidate;
+          } else if (!bestWin || area > bestWin.width * bestWin.height) {
+            bestWin = candidate;
+          }
+        }
+      }
+    }
+    if (Array.isArray(rec.children)) {
+      for (const child of rec.children) visit(child);
+    }
+  };
+
+  visit(payload);
+  return bestApp ?? bestWin;
 }
 
 /**
