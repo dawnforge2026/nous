@@ -66,8 +66,15 @@ const DAILY_GC_CHECK_INTERVAL_MS = 25_000;
 const FALLBACK_DAILY_GC_INTERVAL_MS = 24 * 60 * 60 * 1000;
 const UPDATE_REASON_PREFIX = "[update]";
 
-const USER_MEMORY_CORRECTION_CUE_ZH_RE =
-  /记住|记一下|记下来|以后|别再|不要再|不对|错了|默认|统一|更新记忆|写进记忆|写入记忆|存到记忆|下次记得|下次注意/;
+const SYNTHETIC_PROMPT_PREFIX_RE =
+  /^\s*\[(?:SCHEDULED_WAKEUP|EXTERNAL_DELEGATION_UPDATE|SYSTEM_CONTEXT_UPDATE|POST_DEPLOY_VERIFY)\b/i;
+
+const EXPLICIT_USER_CORRECTION_CUE_ZH_RE =
+  /记住|记一下|记下来|以后别|以后不要|以后默认|以后统一|以后请|以后都|别再|不要再|不对|错了|搞错了|不是这样|不要这样|下次记得|下次注意|下次别|更新记忆|写进记忆|写入记忆|存到记忆|默认改为|统一改为/;
+const EXPLICIT_USER_CORRECTION_CUE_EN_RE =
+  /\b(?:that(?:'s| is)\s+wrong|you(?:'re| are)\s+wrong|not like that|stop asking|stop doing|from now on|remember(?:\s*:|\s+to|\s+that)?|update memory|save (?:this )?(?:to|in) memory|keep in mind|next time(?:,|\s+please|\s+remember|\s+use|\s+don'?t|\s+do not))\b|\b(?:don'?t|do not)\b[^\r\n]{0,48}\banymore\b/i;
+
+const USER_MEMORY_CORRECTION_CUE_ZH_RE = EXPLICIT_USER_CORRECTION_CUE_ZH_RE;
 const USER_MEMORY_CORRECTION_CUE_EN_RE =
   /\b(?:wrong|not like that|stop asking|from now on|always|never|remember|update memory|save (?:this )?(?:to|in) memory|keep in mind)\b|\b(?:don'?t|do not)\b[^\r\n]{0,48}\banymore\b/i;
 
@@ -317,9 +324,30 @@ export function deriveConsolidationDetailStatus(
   return run.errorMessage?.startsWith("timeout:") ? "timeout" : "error";
 }
 
-export function matchesUserMemoryOrCorrectionCue(promptText: string): boolean {
+export function isSyntheticOrAutomatedPrompt(promptText: string): boolean {
   const trimmed = promptText.trim();
   if (!trimmed) return false;
+  return SYNTHETIC_PROMPT_PREFIX_RE.test(trimmed) || trimmed.includes("<turn_recall>");
+}
+
+/**
+ * Strict human correction / explicit preference cue matcher used by Sleep Reflection
+ * `repeated_correction` mining and `userCorrected` attribution.
+ * Excludes synthetic/system/scheduled prompts and avoids false positives on ordinary
+ * task specifications containing standalone words like `默认` / `统一` / `always` / `never`.
+ */
+export function matchesExplicitUserCorrectionCue(promptText: string): boolean {
+  const trimmed = promptText.trim();
+  if (!trimmed || isSyntheticOrAutomatedPrompt(trimmed)) return false;
+  return (
+    EXPLICIT_USER_CORRECTION_CUE_ZH_RE.test(trimmed) ||
+    EXPLICIT_USER_CORRECTION_CUE_EN_RE.test(trimmed)
+  );
+}
+
+export function matchesUserMemoryOrCorrectionCue(promptText: string): boolean {
+  const trimmed = promptText.trim();
+  if (!trimmed || isSyntheticOrAutomatedPrompt(trimmed)) return false;
   return (
     USER_MEMORY_CORRECTION_CUE_ZH_RE.test(trimmed) ||
     USER_MEMORY_CORRECTION_CUE_EN_RE.test(trimmed)

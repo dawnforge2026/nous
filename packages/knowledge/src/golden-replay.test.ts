@@ -176,7 +176,7 @@ describe("Knowledge & Memory OS v2 — Phase 3 Pure Engines (Miner, 6-Gate Quali
           totalInjections: 4,
           helped: 3,
           errorPrevented: 1,
-          userCorrected: 0,
+          userCorrected: 2,
           lastUsedAt: nowMs - 1000,
         },
         {

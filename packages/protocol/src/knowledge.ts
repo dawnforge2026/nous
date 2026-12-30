@@ -47,6 +47,8 @@ export const SkillDraftQualityReportSchema = z.object({
   sourceSessions: z.array(z.string().min(1)).default([]),
   unifiedDiff: z.string().optional(),
   rejectionReasons: z.array(z.string()).default([]),
+  clusterFingerprint: z.string().min(1).optional(),
+  sourceMemoryCardKey: z.string().min(1).optional(),
 });
 export type SkillDraftQualityReport = z.infer<typeof SkillDraftQualityReportSchema>;
 

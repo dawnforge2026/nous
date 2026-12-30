@@ -143,6 +143,8 @@ export interface UpdateTurnAttributionOutcomeParams {
   turnIndex: number;
   itemKind?: KnowledgeAttributionItemKind;
   itemKey?: string;
+  injectionModes?: readonly KnowledgeAttributionInjectionMode[];
+  itemKeys?: readonly string[];
   helped?: boolean;
   errorPrevented?: boolean;
   userCorrected?: boolean;
@@ -165,6 +167,8 @@ export interface GetKnowledgeItemUtilitiesFilter {
 export interface RecentSessionEventSnippet {
   sessionId: string;
   botId: string;
+  parentSessionId?: string | null;
+  edgeKind?: string | null;
   turnIndex: number;
   kind: string;
   payload: Record<string, unknown>;
@@ -764,6 +768,22 @@ export class KnowledgeV2StoreService {
       conditions.push("item_key = ?");
       args.push(params.itemKey.trim());
     }
+    if (params.injectionModes !== undefined) {
+      const modes = [
+        ...new Set(
+          params.injectionModes.map((m) => KnowledgeAttributionInjectionModeSchema.parse(m)),
+        ),
+      ];
+      if (modes.length === 0) return 0;
+      conditions.push(`injection_mode IN (${modes.map(() => "?").join(", ")})`);
+      args.push(...modes);
+    }
+    if (params.itemKeys !== undefined) {
+      const keys = [...new Set(params.itemKeys.map((k) => k.trim()).filter(Boolean))];
+      if (keys.length === 0) return 0;
+      conditions.push(`item_key IN (${keys.map(() => "?").join(", ")})`);
+      args.push(...keys);
+    }
 
     const info = this.ctx.coreDb.db
       .prepare(
@@ -871,6 +891,44 @@ export class KnowledgeV2StoreService {
     });
   }
 
+  public listKnowledgeAttributionSessionIdsByItemKey(
+    filter: GetKnowledgeItemUtilitiesFilter = {},
+  ): Map<string, string[]> {
+    const conditions: string[] = [];
+    const args: Array<string | number> = [];
+    if (filter.itemKind) {
+      conditions.push("item_kind = ?");
+      args.push(KnowledgeAttributionItemKindSchema.parse(filter.itemKind));
+    }
+    if (typeof filter.sinceMs === "number" && Number.isFinite(filter.sinceMs)) {
+      conditions.push("created_at >= ?");
+      args.push(Math.trunc(filter.sinceMs));
+    }
+    const where = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
+    const rows = this.ctx.coreDb.db
+      .prepare(
+        `SELECT DISTINCT item_key, session_id
+         FROM knowledge_attribution_events
+         ${where}
+         ORDER BY item_key ASC, session_id ASC`,
+      )
+      .all(...args) as Array<{ item_key: string; session_id: string }>;
+
+    const byKey = new Map<string, string[]>();
+    for (const r of rows) {
+      const key = String(r.item_key ?? "").trim();
+      const sid = String(r.session_id ?? "").trim();
+      if (!key || !sid) continue;
+      let list = byKey.get(key);
+      if (!list) {
+        list = [];
+        byKey.set(key, list);
+      }
+      list.push(sid);
+    }
+    return byKey;
+  }
+
   public listRecentSessionEventsByKinds(params: {
     kinds: readonly string[];
     sinceMs: number;
@@ -891,7 +949,7 @@ export class KnowledgeV2StoreService {
     const limit = Math.max(1, Math.min(2000, Math.trunc(params.limit ?? 500)));
     const rows = this.ctx.coreDb.db
       .prepare(
-        `SELECT e.session_id, s.bot_id, e.turn_index, e.kind, e.payload_json, e.created_at
+        `SELECT e.session_id, s.bot_id, s.parent_session_id, s.edge_kind, e.turn_index, e.kind, e.payload_json, e.created_at
          FROM session_events e
          JOIN sessions s ON s.id = e.session_id
          WHERE ${conditions.join(" AND ")}
@@ -901,6 +959,8 @@ export class KnowledgeV2StoreService {
       .all(...args, limit) as Array<{
       session_id: string;
       bot_id: string;
+      parent_session_id: string | null;
+      edge_kind: string | null;
       turn_index: number;
       kind: string;
       payload_json: string;
@@ -921,6 +981,11 @@ export class KnowledgeV2StoreService {
       out.push({
         sessionId: String(r.session_id),
         botId: String(r.bot_id),
+        parentSessionId:
+          typeof r.parent_session_id === "string" && r.parent_session_id.trim()
+            ? r.parent_session_id
+            : null,
+        edgeKind: typeof r.edge_kind === "string" && r.edge_kind.trim() ? r.edge_kind : null,
         turnIndex: Number(r.turn_index ?? 0),
         kind: String(r.kind),
         payload,
