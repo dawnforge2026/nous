@@ -37,6 +37,9 @@ import type {
   FallbackProviderTarget,
   HubHookRunRecord,
   HubHookSummaryStats,
+  KnowledgeAttributionEvent,
+  KnowledgeItemUtility,
+  KnowledgeReflectionRun,
   LifecycleAction,
   LifecycleDrainActiveJob,
   LifecycleReportStatus,
@@ -72,6 +75,8 @@ import type {
   SessionWorktreeRecord,
   SkillDraft,
   SkillDraftKind,
+  SkillDraftMode,
+  SkillDraftQualityReport,
   SkillDraftSourceKind,
   SkillDraftStatus,
   SkillSeed,
@@ -302,14 +307,20 @@ import {
 } from "./orchestrator/memory-stats.js";
 import {
   KnowledgeV2StoreService,
+  type GetKnowledgeItemUtilitiesFilter,
   type KnowledgeChunkDocKind,
   type KnowledgeChunkFtsMatch,
   type KnowledgeChunkRecord,
   type KnowledgeChunkUpsertInput,
   type KnowledgeEmbeddingRecord,
   type KnowledgeEmbeddingUpsertInput,
+  type ListKnowledgeAttributionFilter,
   type ListLiveStateBoardsFilter,
   type ListSkillSeedsFilter,
+  type RecentSessionEventSnippet,
+  type RecordKnowledgeAttributionEventParams,
+  type RecordKnowledgeReflectionRunParams,
+  type UpdateTurnAttributionOutcomeParams,
   type UpsertLiveStateBoardParams,
 } from "./orchestrator/knowledge-v2.js";
 import { WorkstreamService } from "./orchestrator/workstreams.js";
@@ -1767,6 +1778,9 @@ export class CoreOrchestrator {
     contentMd: string;
     sourceKind?: SkillDraftSourceKind;
     anomalyId?: string | null;
+    draftMode?: SkillDraftMode;
+    targetSkillName?: string | null;
+    qualityReport?: SkillDraftQualityReport | null;
   }): SkillDraft {
     return this.channelsCronDrafts.createSkillDraft(params);
   }
@@ -2887,6 +2901,51 @@ export class CoreOrchestrator {
     now?: number,
   ): SkillSeed | null {
     return this.knowledgeV2.updateSkillSeedStatus(id, status, clusterId, now);
+  }
+
+  public recordKnowledgeReflectionRun(
+    params: RecordKnowledgeReflectionRunParams,
+  ): KnowledgeReflectionRun {
+    return this.knowledgeV2.recordKnowledgeReflectionRun(params);
+  }
+
+  public getKnowledgeReflectionRun(id: string): KnowledgeReflectionRun | null {
+    return this.knowledgeV2.getKnowledgeReflectionRun(id);
+  }
+
+  public listKnowledgeReflectionRuns(limit?: number): KnowledgeReflectionRun[] {
+    return this.knowledgeV2.listKnowledgeReflectionRuns(limit);
+  }
+
+  public recordKnowledgeAttributionEvent(
+    params: RecordKnowledgeAttributionEventParams,
+  ): KnowledgeAttributionEvent {
+    return this.knowledgeV2.recordKnowledgeAttributionEvent(params);
+  }
+
+  public updateTurnAttributionOutcome(params: UpdateTurnAttributionOutcomeParams): number {
+    return this.knowledgeV2.updateTurnAttributionOutcome(params);
+  }
+
+  public listKnowledgeAttributionEvents(
+    filter?: ListKnowledgeAttributionFilter,
+  ): KnowledgeAttributionEvent[] {
+    return this.knowledgeV2.listKnowledgeAttributionEvents(filter);
+  }
+
+  public getKnowledgeItemUtilities(
+    filter?: GetKnowledgeItemUtilitiesFilter,
+  ): KnowledgeItemUtility[] {
+    return this.knowledgeV2.getKnowledgeItemUtilities(filter);
+  }
+
+  public listRecentSessionEventsByKinds(params: {
+    kinds: readonly string[];
+    sinceMs: number;
+    untilMs?: number;
+    limit?: number;
+  }): RecentSessionEventSnippet[] {
+    return this.knowledgeV2.listRecentSessionEventsByKinds(params);
   }
 
   // ---------- Multi-Lane Session Races (v33) ----------

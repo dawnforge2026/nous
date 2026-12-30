@@ -70,6 +70,7 @@ import {
   type ExtractedInvariantGuards,
 } from "./invariants.js";
 import { assertNoSecrets, KnowledgeGuardError, redactSecrets } from "./secret-guard.js";
+import { isSafeAutoApplicableSkillPatch } from "./draft-quality-gate.js";
 import {
   extractMarkdownHeadings,
   searchKnowledgeIndex as runBilingualKnowledgeSearch,
@@ -1668,14 +1669,63 @@ export class KnowledgeRegistry {
       filesToStage.push(relativePath);
     } else if (draft.kind === "skill") {
       const parsed = parseAndValidateSkillMarkdown(draft.contentMd);
-      if (opts.targetBotSlug) {
+      const patchTargetName =
+        draft.draftMode === "patch" && draft.targetSkillName?.trim()
+          ? draft.targetSkillName.trim()
+          : null;
+      const effectiveSkillName = patchTargetName ?? parsed.name;
+      if (patchTargetName && parsed.name !== patchTargetName) {
+        throw new KnowledgeGuardError(
+          "INVALID_SKILL_PATCH",
+          `Skill patch frontmatter name "${parsed.name}" does not match targetSkillName "${patchTargetName}".`,
+        );
+      }
+
+      if (patchTargetName) {
+        // Locate existing managed skill in-place (preferring bot scope when targetBotSlug has it,
+        // otherwise global scope if it exists there, avoiding duplicate skill creation).
+        let resolvedRel: string | null = null;
+        let resolvedAbs: string | null = null;
+        if (opts.targetBotSlug) {
+          const safeSlug = assertSafeBotSlug(opts.targetBotSlug);
+          const botDir = this.resolveSafeBotDir(safeSlug);
+          const botSkillAbs = join(botDir, "skills", effectiveSkillName, "SKILL.md");
+          if (safeLstat(botSkillAbs)?.isFile()) {
+            resolvedRel = `bots/${safeSlug}/skills/${effectiveSkillName}/SKILL.md`;
+            resolvedAbs = botSkillAbs;
+          }
+        }
+        if (!resolvedAbs) {
+          const globalSkillAbs = join(this.rootDir, "global", "skills", effectiveSkillName, "SKILL.md");
+          const legacyGlobalAbs = join(this.rootDir, "skills", effectiveSkillName, "SKILL.md");
+          if (safeLstat(globalSkillAbs)?.isFile()) {
+            resolvedRel = `global/skills/${effectiveSkillName}/SKILL.md`;
+            resolvedAbs = globalSkillAbs;
+          } else if (safeLstat(legacyGlobalAbs)?.isFile()) {
+            resolvedRel = `skills/${effectiveSkillName}/SKILL.md`;
+            resolvedAbs = legacyGlobalAbs;
+          }
+        }
+        if (resolvedRel && resolvedAbs) {
+          relativePath = resolvedRel;
+          filePath = resolvedAbs;
+        } else if (opts.targetBotSlug) {
+          const safeSlug = assertSafeBotSlug(opts.targetBotSlug);
+          const botDir = this.resolveSafeBotDir(safeSlug);
+          relativePath = `bots/${safeSlug}/skills/${effectiveSkillName}/SKILL.md`;
+          filePath = join(botDir, "skills", effectiveSkillName, "SKILL.md");
+        } else {
+          relativePath = `global/skills/${effectiveSkillName}/SKILL.md`;
+          filePath = join(this.rootDir, "global", "skills", effectiveSkillName, "SKILL.md");
+        }
+      } else if (opts.targetBotSlug) {
         const safeSlug = assertSafeBotSlug(opts.targetBotSlug);
         const botDir = this.resolveSafeBotDir(safeSlug);
-        relativePath = `bots/${safeSlug}/skills/${parsed.name}/SKILL.md`;
-        filePath = join(botDir, "skills", parsed.name, "SKILL.md");
+        relativePath = `bots/${safeSlug}/skills/${effectiveSkillName}/SKILL.md`;
+        filePath = join(botDir, "skills", effectiveSkillName, "SKILL.md");
       } else {
-        relativePath = `global/skills/${parsed.name}/SKILL.md`;
-        filePath = join(this.rootDir, "global", "skills", parsed.name, "SKILL.md");
+        relativePath = `global/skills/${effectiveSkillName}/SKILL.md`;
+        filePath = join(this.rootDir, "global", "skills", effectiveSkillName, "SKILL.md");
       }
       this.assertRealPathContained(filePath, relativePath);
       mkdirSync(dirname(filePath), { recursive: true });
@@ -1724,6 +1774,92 @@ export class KnowledgeRegistry {
 
     const commitOid = (await this.runKnowledgeGit(["rev-parse", "HEAD"])).stdout.trim();
     return { filePath, relativePath, commitOid, ...(botBlueprint ? { botBlueprint } : {}) };
+  }
+
+  /**
+   * Atomically applies an opt-in L1 safe additive skill patch (Gate 6 verified) to an existing
+   * managed skill with an isolated Git commit (`skill(reflection-patch): ...`) so it is 1-click revertible.
+   */
+  public async applySafeReflectionSkillPatch(params: {
+    targetSkillName: string;
+    patchedSkillMd: string;
+    targetBotSlug?: string;
+    commitMessage?: string;
+  }): Promise<{
+    filePath: string;
+    relativePath: string;
+    commitOid: string;
+    changed: boolean;
+  }> {
+    return withGitRepoLock(this.rootDir, async () => {
+      const skillName = params.targetSkillName.trim();
+      assertNoSecrets(params.patchedSkillMd);
+
+      let relativePath: string | null = null;
+      let filePath: string | null = null;
+      if (params.targetBotSlug) {
+        const safeSlug = assertSafeBotSlug(params.targetBotSlug);
+        const botDir = this.resolveSafeBotDir(safeSlug);
+        const candidate = join(botDir, "skills", skillName, "SKILL.md");
+        if (safeLstat(candidate)?.isFile()) {
+          relativePath = `bots/${safeSlug}/skills/${skillName}/SKILL.md`;
+          filePath = candidate;
+        }
+      }
+      if (!filePath) {
+        const globalCandidate = join(this.rootDir, "global", "skills", skillName, "SKILL.md");
+        const legacyCandidate = join(this.rootDir, "skills", skillName, "SKILL.md");
+        if (safeLstat(globalCandidate)?.isFile()) {
+          relativePath = `global/skills/${skillName}/SKILL.md`;
+          filePath = globalCandidate;
+        } else if (safeLstat(legacyCandidate)?.isFile()) {
+          relativePath = `skills/${skillName}/SKILL.md`;
+          filePath = legacyCandidate;
+        }
+      }
+
+      if (!filePath || !relativePath) {
+        throw new KnowledgeGuardError(
+          "KNOWLEDGE_FILE_NOT_FOUND",
+          `Target managed skill "${skillName}" does not exist for safe reflection patch.`,
+        );
+      }
+
+      this.assertRealPathContained(filePath, relativePath);
+      const existingMd = readFileSync(filePath, "utf-8");
+      const safety = isSafeAutoApplicableSkillPatch({
+        existingSkillMd: existingMd,
+        patchedSkillMd: params.patchedSkillMd,
+        draftMode: "patch",
+        targetSkillName: skillName,
+      });
+      if (!safety.safe) {
+        throw new KnowledgeGuardError(
+          "UNSAFE_SKILL_PATCH",
+          `Refused to auto-apply unsafe skill patch to "${skillName}": ${safety.reason ?? "failed Gate 6"}`,
+        );
+      }
+
+      const normalized = params.patchedSkillMd.endsWith("\n")
+        ? params.patchedSkillMd
+        : `${params.patchedSkillMd}\n`;
+      if (normalized === existingMd) {
+        const headOid = (await this.runKnowledgeGit(["rev-parse", "HEAD"])).stdout.trim();
+        return { filePath, relativePath, commitOid: headOid, changed: false };
+      }
+
+      writeFileSync(filePath, normalized, "utf-8");
+      await this.runKnowledgeGit(["add", "--", relativePath]);
+      const status = (await this.runKnowledgeGit(["status", "--porcelain"])).stdout.trim();
+      if (status) {
+        const msg =
+          params.commitMessage?.trim() ||
+          `skill(reflection-patch): add safe trigger/pitfall update to ${skillName}`;
+        await this.runKnowledgeGit(["commit", "-m", msg]);
+      }
+      const commitOid = (await this.runKnowledgeGit(["rev-parse", "HEAD"])).stdout.trim();
+      return { filePath, relativePath, commitOid, changed: Boolean(status) };
+    });
   }
 
   private assertValidCommitSha(sha: string): string {

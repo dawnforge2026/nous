@@ -1,3 +1,4 @@
+import { buildMemoryCardStatKey } from "@nous/core-engine";
 import { toBotSlug } from "@nous/knowledge";
 import {
   LIVE_STATE_BOARD_DEFAULT_TTL_DAYS,
@@ -227,13 +228,33 @@ export function registerMemoryMcpTools(ctx: HubContext): void {
         enforceL0ScopeGuard(params.scope, params.projectId, params.botId, params.packId);
         if (params.scope === "pack") {
           if (params.packId) {
-            return ctx.services.memory.readCard({
+            const matched = ctx.services.memory.readCard({
               scope: "pack",
               category: params.category,
               key: params.key,
               packId: params.packId,
               recordHit: true,
             });
+            if (matched) {
+              try {
+                ctx.orchestrator.recordKnowledgeAttributionEvent({
+                  sessionId: toolCtx.sessionId,
+                  turnIndex: Math.max(1, callerSess.turnCount),
+                  botId: callerSess.botId,
+                  itemKind: "memory",
+                  itemKey: buildMemoryCardStatKey(
+                    matched.scope,
+                    matched.scopeId,
+                    matched.category,
+                    matched.key,
+                  ),
+                  injectionMode: "mcp_read",
+                });
+              } catch {
+                // Best-effort attribution
+              }
+            }
+            return matched;
           }
           for (const slug of callerPackSlugs) {
             const matched = ctx.services.memory.readCard({
@@ -243,7 +264,26 @@ export function registerMemoryMcpTools(ctx: HubContext): void {
               packId: slug,
               recordHit: true,
             });
-            if (matched) return matched;
+            if (matched) {
+              try {
+                ctx.orchestrator.recordKnowledgeAttributionEvent({
+                  sessionId: toolCtx.sessionId,
+                  turnIndex: Math.max(1, callerSess.turnCount),
+                  botId: callerSess.botId,
+                  itemKind: "memory",
+                  itemKey: buildMemoryCardStatKey(
+                    matched.scope,
+                    matched.scopeId,
+                    matched.category,
+                    matched.key,
+                  ),
+                  injectionMode: "mcp_read",
+                });
+              } catch {
+                // Best-effort attribution
+              }
+              return matched;
+            }
           }
           return null;
         }
@@ -253,7 +293,7 @@ export function registerMemoryMcpTools(ctx: HubContext): void {
             : undefined;
         const effectiveBotId =
           params.scope === "bot" ? (params.botId ?? callerSess.botId) : undefined;
-        return ctx.services.memory.readCard({
+        const matched = ctx.services.memory.readCard({
           scope: params.scope,
           category: params.category,
           key: params.key,
@@ -261,6 +301,26 @@ export function registerMemoryMcpTools(ctx: HubContext): void {
           botId: effectiveBotId,
           recordHit: true,
         });
+        if (matched) {
+          try {
+            ctx.orchestrator.recordKnowledgeAttributionEvent({
+              sessionId: toolCtx.sessionId,
+              turnIndex: Math.max(1, callerSess.turnCount),
+              botId: callerSess.botId,
+              itemKind: "memory",
+              itemKey: buildMemoryCardStatKey(
+                matched.scope,
+                matched.scopeId,
+                matched.category,
+                matched.key,
+              ),
+              injectionMode: "mcp_read",
+            });
+          } catch {
+            // Best-effort attribution
+          }
+        }
+        return matched;
       };
 
       enforceL0ScopeGuard(

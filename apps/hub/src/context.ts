@@ -46,6 +46,7 @@ import type {
   FederationPeerSummary,
   HubRelayConfigInput,
   KnowledgeMemoryDiagnostics,
+  KnowledgeReflectionConfig,
   KnowledgeSearchConfig,
   LifecycleAction,
   LifecycleDrainRequest,
@@ -117,6 +118,10 @@ import type {
   PitfallInterceptorStats,
 } from "./services/context-compiler.js";
 import type { KnowledgeIndexService } from "./services/knowledge-index-service.js";
+import type {
+  ReflectionCandidateSynthesizer,
+  SleepReflectionService,
+} from "./services/sleep-reflection-service.js";
 import type { StateBoardService } from "./services/state-board-service.js";
 import type { HubNativeCapabilitiesService } from "./services/native-capabilities-service.js";
 import type {
@@ -259,6 +264,12 @@ export interface HubServerOptions {
   memoryGcTickMs?: number;
   /** Optional Knowledge & Memory OS v2 hybrid search & pluggable embedding config. */
   knowledgeSearch?: Partial<KnowledgeSearchConfig>;
+  /** Optional Nightly Sleep Reflection & LLM Skill Crystallizer configuration. */
+  knowledgeReflection?: Partial<KnowledgeReflectionConfig>;
+  /** Optional scheduler tick interval (ms) for Sleep Reflection cron checks (0 disables timer in tests). */
+  knowledgeReflectionTickMs?: number;
+  /** Optional candidate synthesizer override for deterministic Sleep Reflection testing. */
+  knowledgeReflectionSynthesizer?: ReflectionCandidateSynthesizer;
   /** Optional fetch implementation for pluggable knowledge embedding requests (for tests). */
   knowledgeEmbeddingFetch?: typeof fetch;
   /** Optional in-memory credentials map used to resolve embedding `apiKeyEnv`. */
@@ -836,6 +847,7 @@ export interface ContextCompilerServiceFacade {
   drainPendingPitfallHintsXml(sessionId: string): {
     xml: string;
     drainedHints: string[];
+    drainedCardKeys?: string[];
   };
   getPitfallInterceptorStats(): PitfallInterceptorStats;
 }
@@ -1235,6 +1247,7 @@ export interface HubServices {
   memory: MemoryServiceFacade;
   contextCompiler: ContextCompilerServiceFacade;
   memoryConsolidator: MemoryConsolidatorServiceFacade;
+  sleepReflection: SleepReflectionService;
   lifecycle: LifecycleServiceFacade;
   outboxAndEvents: OutboxAndEventsServiceFacade;
   sessionFork: SessionForkServiceFacade;

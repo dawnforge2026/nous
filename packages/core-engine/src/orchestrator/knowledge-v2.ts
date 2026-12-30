@@ -1,5 +1,8 @@
 import { randomUUID } from "node:crypto";
 import {
+  KnowledgeAttributionInjectionModeSchema,
+  KnowledgeAttributionItemKindSchema,
+  KnowledgeReflectionRunStatusSchema,
   LIVE_STATE_BOARD_DEFAULT_TTL_DAYS,
   LIVE_STATE_BOARD_MAX_CONTENT_BYTES,
   LIVE_STATE_BOARD_MAX_SUMMARY_CHARS,
@@ -7,6 +10,12 @@ import {
   MemoryCardScopeSchema,
   SkillSeedCreateInputSchema,
   SkillSeedStatusSchema,
+  type KnowledgeAttributionEvent,
+  type KnowledgeAttributionInjectionMode,
+  type KnowledgeAttributionItemKind,
+  type KnowledgeItemUtility,
+  type KnowledgeReflectionRun,
+  type KnowledgeReflectionRunStatus,
   type LiveStateBoard,
   type MemoryCardScope,
   type SkillSeed,
@@ -96,6 +105,70 @@ export interface ListSkillSeedsFilter {
   projectId?: string;
   sinceMs?: number;
   limit?: number;
+}
+
+export interface RecordKnowledgeReflectionRunParams {
+  id?: string;
+  triggerReason: string;
+  windowStart: number;
+  windowEnd: number;
+  status: KnowledgeReflectionRunStatus;
+  clustersFound?: number;
+  draftsProposed?: number;
+  draftsRejectedByGate?: number;
+  patchesAutoApplied?: number;
+  memoryPruned?: number;
+  summary?: Record<string, unknown>;
+  errorMessage?: string | null;
+  durationMs?: number;
+  createdAt?: number;
+}
+
+export interface RecordKnowledgeAttributionEventParams {
+  id?: string;
+  sessionId: string;
+  turnIndex: number;
+  botId?: string | null;
+  itemKind: KnowledgeAttributionItemKind;
+  itemKey: string;
+  injectionMode: KnowledgeAttributionInjectionMode;
+  helped?: boolean;
+  errorPrevented?: boolean;
+  userCorrected?: boolean;
+  createdAt?: number;
+}
+
+export interface UpdateTurnAttributionOutcomeParams {
+  sessionId: string;
+  turnIndex: number;
+  itemKind?: KnowledgeAttributionItemKind;
+  itemKey?: string;
+  helped?: boolean;
+  errorPrevented?: boolean;
+  userCorrected?: boolean;
+}
+
+export interface ListKnowledgeAttributionFilter {
+  sessionId?: string;
+  turnIndex?: number;
+  itemKind?: KnowledgeAttributionItemKind;
+  itemKey?: string;
+  sinceMs?: number;
+  limit?: number;
+}
+
+export interface GetKnowledgeItemUtilitiesFilter {
+  itemKind?: KnowledgeAttributionItemKind;
+  sinceMs?: number;
+}
+
+export interface RecentSessionEventSnippet {
+  sessionId: string;
+  botId: string;
+  turnIndex: number;
+  kind: string;
+  payload: Record<string, unknown>;
+  createdAt: number;
 }
 
 function escapeFtsPhrase(term: string): string {
@@ -559,6 +632,304 @@ export class KnowledgeV2StoreService {
     return this.getSkillSeed(id);
   }
 
+  // ---------- Sleep Reflection Runs (v43) ----------
+
+  public recordKnowledgeReflectionRun(
+    params: RecordKnowledgeReflectionRunParams,
+  ): KnowledgeReflectionRun {
+    const id = params.id ?? `refl_${randomUUID().replaceAll("-", "").slice(0, 12)}`;
+    const status = KnowledgeReflectionRunStatusSchema.parse(params.status);
+    const now = params.createdAt ?? Date.now();
+    const summaryJson = JSON.stringify(params.summary ?? {});
+
+    this.ctx.coreDb.db
+      .prepare(
+        `INSERT INTO knowledge_reflection_runs (
+          id, trigger_reason, window_start, window_end, status,
+          clusters_found, drafts_proposed, drafts_rejected_by_gate,
+          patches_auto_applied, memory_pruned, summary_json,
+          error_message, duration_ms, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        id,
+        params.triggerReason.trim() || "manual",
+        Math.trunc(params.windowStart),
+        Math.trunc(params.windowEnd),
+        status,
+        Math.max(0, Math.trunc(params.clustersFound ?? 0)),
+        Math.max(0, Math.trunc(params.draftsProposed ?? 0)),
+        Math.max(0, Math.trunc(params.draftsRejectedByGate ?? 0)),
+        Math.max(0, Math.trunc(params.patchesAutoApplied ?? 0)),
+        Math.max(0, Math.trunc(params.memoryPruned ?? 0)),
+        summaryJson,
+        params.errorMessage?.trim() || null,
+        Math.max(0, Math.trunc(params.durationMs ?? 0)),
+        now,
+      );
+
+    return this.getKnowledgeReflectionRun(id)!;
+  }
+
+  public getKnowledgeReflectionRun(id: string): KnowledgeReflectionRun | null {
+    const row = this.ctx.coreDb.db
+      .prepare("SELECT * FROM knowledge_reflection_runs WHERE id = ?")
+      .get(id.trim()) as Record<string, unknown> | undefined;
+    return row ? this.mapReflectionRunRow(row) : null;
+  }
+
+  public listKnowledgeReflectionRuns(limit = 20): KnowledgeReflectionRun[] {
+    const safeLimit = Math.max(1, Math.min(200, Math.trunc(limit)));
+    const rows = this.ctx.coreDb.db
+      .prepare("SELECT * FROM knowledge_reflection_runs ORDER BY created_at DESC, id DESC LIMIT ?")
+      .all(safeLimit) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapReflectionRunRow(r));
+  }
+
+  // ---------- Closed-Loop Utility Attribution Events (v43) ----------
+
+  public recordKnowledgeAttributionEvent(
+    params: RecordKnowledgeAttributionEventParams,
+  ): KnowledgeAttributionEvent {
+    const id = params.id ?? `attr_${randomUUID().replaceAll("-", "").slice(0, 12)}`;
+    const itemKind = KnowledgeAttributionItemKindSchema.parse(params.itemKind);
+    const injectionMode = KnowledgeAttributionInjectionModeSchema.parse(params.injectionMode);
+    const now = params.createdAt ?? Date.now();
+    const sessionId = params.sessionId.trim();
+    const itemKey = params.itemKey.trim();
+    const turnIndex = Math.max(0, Math.trunc(params.turnIndex));
+    const botId = params.botId?.trim() || null;
+
+    this.ctx.coreDb.db
+      .prepare(
+        `INSERT INTO knowledge_attribution_events (
+          id, session_id, turn_index, bot_id, item_kind, item_key,
+          injection_mode, helped, error_prevented, user_corrected, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        id,
+        sessionId,
+        turnIndex,
+        botId,
+        itemKind,
+        itemKey,
+        injectionMode,
+        params.helped ? 1 : 0,
+        params.errorPrevented ? 1 : 0,
+        params.userCorrected ? 1 : 0,
+        now,
+      );
+
+    return {
+      id,
+      sessionId,
+      turnIndex,
+      botId,
+      itemKind,
+      itemKey,
+      injectionMode,
+      helped: Boolean(params.helped),
+      errorPrevented: Boolean(params.errorPrevented),
+      userCorrected: Boolean(params.userCorrected),
+      createdAt: now,
+    };
+  }
+
+  public updateTurnAttributionOutcome(params: UpdateTurnAttributionOutcomeParams): number {
+    const sets: string[] = [];
+    const args: Array<string | number> = [];
+
+    if (params.helped !== undefined) {
+      sets.push("helped = ?");
+      args.push(params.helped ? 1 : 0);
+    }
+    if (params.errorPrevented !== undefined) {
+      sets.push("error_prevented = ?");
+      args.push(params.errorPrevented ? 1 : 0);
+    }
+    if (params.userCorrected !== undefined) {
+      sets.push("user_corrected = ?");
+      args.push(params.userCorrected ? 1 : 0);
+    }
+    if (sets.length === 0) return 0;
+
+    const conditions = ["session_id = ?", "turn_index = ?"];
+    args.push(params.sessionId.trim(), Math.max(0, Math.trunc(params.turnIndex)));
+    if (params.itemKind) {
+      conditions.push("item_kind = ?");
+      args.push(KnowledgeAttributionItemKindSchema.parse(params.itemKind));
+    }
+    if (params.itemKey?.trim()) {
+      conditions.push("item_key = ?");
+      args.push(params.itemKey.trim());
+    }
+
+    const info = this.ctx.coreDb.db
+      .prepare(
+        `UPDATE knowledge_attribution_events
+         SET ${sets.join(", ")}
+         WHERE ${conditions.join(" AND ")}`,
+      )
+      .run(...args);
+    return Number(info.changes);
+  }
+
+  public listKnowledgeAttributionEvents(
+    filter: ListKnowledgeAttributionFilter = {},
+  ): KnowledgeAttributionEvent[] {
+    const conditions: string[] = [];
+    const args: Array<string | number> = [];
+    if (filter.sessionId?.trim()) {
+      conditions.push("session_id = ?");
+      args.push(filter.sessionId.trim());
+    }
+    if (filter.turnIndex !== undefined) {
+      conditions.push("turn_index = ?");
+      args.push(Math.max(0, Math.trunc(filter.turnIndex)));
+    }
+    if (filter.itemKind) {
+      conditions.push("item_kind = ?");
+      args.push(KnowledgeAttributionItemKindSchema.parse(filter.itemKind));
+    }
+    if (filter.itemKey?.trim()) {
+      conditions.push("item_key = ?");
+      args.push(filter.itemKey.trim());
+    }
+    if (typeof filter.sinceMs === "number" && Number.isFinite(filter.sinceMs)) {
+      conditions.push("created_at >= ?");
+      args.push(Math.trunc(filter.sinceMs));
+    }
+    const where = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
+    const limit = Math.max(1, Math.min(500, Math.trunc(filter.limit ?? 100)));
+    const rows = this.ctx.coreDb.db
+      .prepare(
+        `SELECT * FROM knowledge_attribution_events ${where} ORDER BY created_at DESC, id DESC LIMIT ?`,
+      )
+      .all(...args, limit) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapAttributionRow(r));
+  }
+
+  public getKnowledgeItemUtilities(
+    filter: GetKnowledgeItemUtilitiesFilter = {},
+  ): KnowledgeItemUtility[] {
+    const conditions: string[] = [];
+    const args: Array<string | number> = [];
+    if (filter.itemKind) {
+      conditions.push("item_kind = ?");
+      args.push(KnowledgeAttributionItemKindSchema.parse(filter.itemKind));
+    }
+    if (typeof filter.sinceMs === "number" && Number.isFinite(filter.sinceMs)) {
+      conditions.push("created_at >= ?");
+      args.push(Math.trunc(filter.sinceMs));
+    }
+    const where = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
+    const rows = this.ctx.coreDb.db
+      .prepare(
+        `SELECT
+           item_kind,
+           item_key,
+           COUNT(*) AS total_injections,
+           SUM(helped) AS helped_sum,
+           SUM(error_prevented) AS error_prevented_sum,
+           SUM(user_corrected) AS user_corrected_sum,
+           MAX(created_at) AS last_used_at
+         FROM knowledge_attribution_events
+         ${where}
+         GROUP BY item_kind, item_key
+         ORDER BY total_injections DESC, item_key ASC`,
+      )
+      .all(...args) as Array<{
+      item_kind: string;
+      item_key: string;
+      total_injections: number;
+      helped_sum: number | null;
+      error_prevented_sum: number | null;
+      user_corrected_sum: number | null;
+      last_used_at: number | null;
+    }>;
+
+    return rows.map((r) => {
+      const totalInjections = Number(r.total_injections ?? 0);
+      const helped = Number(r.helped_sum ?? 0);
+      const errorPrevented = Number(r.error_prevented_sum ?? 0);
+      const userCorrected = Number(r.user_corrected_sum ?? 0);
+      const utilityScore =
+        Math.round(
+          ((helped + 2 * errorPrevented) / Math.max(1, totalInjections + userCorrected)) * 1000,
+        ) / 1000;
+      return {
+        itemKind: r.item_kind as KnowledgeAttributionItemKind,
+        itemKey: String(r.item_key),
+        totalInjections,
+        helped,
+        errorPrevented,
+        userCorrected,
+        utilityScore,
+        lastUsedAt: r.last_used_at !== null && r.last_used_at !== undefined ? Number(r.last_used_at) : null,
+      };
+    });
+  }
+
+  public listRecentSessionEventsByKinds(params: {
+    kinds: readonly string[];
+    sinceMs: number;
+    untilMs?: number;
+    limit?: number;
+  }): RecentSessionEventSnippet[] {
+    if (params.kinds.length === 0) return [];
+    const conditions: string[] = [
+      `e.kind IN (${params.kinds.map(() => "?").join(", ")})`,
+      "e.created_at >= ?",
+      "e.superseded = 0",
+    ];
+    const args: Array<string | number> = [...params.kinds, Math.trunc(params.sinceMs)];
+    if (typeof params.untilMs === "number" && Number.isFinite(params.untilMs)) {
+      conditions.push("e.created_at <= ?");
+      args.push(Math.trunc(params.untilMs));
+    }
+    const limit = Math.max(1, Math.min(2000, Math.trunc(params.limit ?? 500)));
+    const rows = this.ctx.coreDb.db
+      .prepare(
+        `SELECT e.session_id, s.bot_id, e.turn_index, e.kind, e.payload_json, e.created_at
+         FROM session_events e
+         JOIN sessions s ON s.id = e.session_id
+         WHERE ${conditions.join(" AND ")}
+         ORDER BY e.created_at DESC, e.seq DESC
+         LIMIT ?`,
+      )
+      .all(...args, limit) as Array<{
+      session_id: string;
+      bot_id: string;
+      turn_index: number;
+      kind: string;
+      payload_json: string;
+      created_at: number;
+    }>;
+
+    const out: RecentSessionEventSnippet[] = [];
+    for (const r of rows) {
+      let payload: Record<string, unknown> = {};
+      try {
+        const parsed = JSON.parse(String(r.payload_json ?? "{}"));
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          payload = parsed as Record<string, unknown>;
+        }
+      } catch {
+        payload = {};
+      }
+      out.push({
+        sessionId: String(r.session_id),
+        botId: String(r.bot_id),
+        turnIndex: Number(r.turn_index ?? 0),
+        kind: String(r.kind),
+        payload,
+        createdAt: Number(r.created_at),
+      });
+    }
+    return out;
+  }
+
   // ---------- Row Mappers ----------
 
   private mapChunkRow(row: Record<string, unknown>): KnowledgeChunkRecord {
@@ -629,6 +1000,52 @@ export class KnowledgeV2StoreService {
       clusterId: typeof row.cluster_id === "string" ? row.cluster_id : null,
       createdAt: Number(row.created_at),
       updatedAt: Number(row.updated_at),
+    };
+  }
+
+  private mapReflectionRunRow(row: Record<string, unknown>): KnowledgeReflectionRun {
+    let summary: Record<string, unknown> = {};
+    if (typeof row.summary_json === "string" && row.summary_json.trim()) {
+      try {
+        const parsed = JSON.parse(row.summary_json);
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          summary = parsed as Record<string, unknown>;
+        }
+      } catch {
+        summary = {};
+      }
+    }
+    return {
+      id: String(row.id),
+      triggerReason: String(row.trigger_reason),
+      windowStart: Number(row.window_start),
+      windowEnd: Number(row.window_end),
+      status: row.status as KnowledgeReflectionRunStatus,
+      clustersFound: Number(row.clusters_found ?? 0),
+      draftsProposed: Number(row.drafts_proposed ?? 0),
+      draftsRejectedByGate: Number(row.drafts_rejected_by_gate ?? 0),
+      patchesAutoApplied: Number(row.patches_auto_applied ?? 0),
+      memoryPruned: Number(row.memory_pruned ?? 0),
+      summary,
+      errorMessage: typeof row.error_message === "string" ? row.error_message : null,
+      durationMs: Number(row.duration_ms ?? 0),
+      createdAt: Number(row.created_at),
+    };
+  }
+
+  private mapAttributionRow(row: Record<string, unknown>): KnowledgeAttributionEvent {
+    return {
+      id: String(row.id),
+      sessionId: String(row.session_id),
+      turnIndex: Number(row.turn_index ?? 0),
+      botId: typeof row.bot_id === "string" ? row.bot_id : null,
+      itemKind: row.item_kind as KnowledgeAttributionItemKind,
+      itemKey: String(row.item_key),
+      injectionMode: row.injection_mode as KnowledgeAttributionInjectionMode,
+      helped: Number(row.helped ?? 0) === 1,
+      errorPrevented: Number(row.error_prevented ?? 0) === 1,
+      userCorrected: Number(row.user_corrected ?? 0) === 1,
+      createdAt: Number(row.created_at),
     };
   }
 }

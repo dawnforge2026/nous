@@ -936,6 +936,31 @@ export interface SessionEventsResponse {
   activeTurnStartedAt?: number | null;
 }
 
+export type SkillDraftMode = "new" | "patch";
+
+export interface SkillDraftQualityReport {
+  passed: boolean;
+  hygienePassed: boolean;
+  budgetPassed: boolean;
+  dedupPassed: boolean;
+  criticScores?: {
+    generalizability: number;
+    actionability: number;
+    nonRedundancy: number;
+  };
+  shadowReplay?: {
+    sourceMatches: number;
+    sourceTotal: number;
+    tpRecall: number;
+    unrelatedChecked: number;
+    fpCount: number;
+    fpRate: number;
+  };
+  sourceSessions: string[];
+  unifiedDiff?: string;
+  rejectionReasons: string[];
+}
+
 export interface SkillDraftRecord {
   id: string;
   kind: "skill" | "invariant" | "bot_blueprint";
@@ -948,6 +973,9 @@ export interface SkillDraftRecord {
   status: "proposed" | "approved" | "rejected" | "applied";
   sourceKind?: SkillDraftSourceKind;
   anomalyId?: string | null;
+  draftMode?: SkillDraftMode;
+  targetSkillName?: string | null;
+  qualityReport?: SkillDraftQualityReport | null;
   createdAt: number;
   reviewedAt?: number | null;
 }
@@ -1455,6 +1483,19 @@ export interface KnowledgeCombinedInvariantsWarning {
   maxCount: number;
 }
 
+export type KnowledgeHealthGrade = "A" | "B" | "C" | "D" | "F";
+
+export interface KnowledgeHealthKpis {
+  draftApprovalYield: number | null;
+  memoryActiveUtilizationRate: number;
+  skillTriggerCoverageRate: number;
+  consolidatorSignalRate: number | null;
+  l4TruncationBots: number;
+  bloatedSkills: number;
+  openSkillSeeds: number;
+  activeStateBoards: number;
+}
+
 export interface KnowledgeDiagnosticsResult {
   invalidSkills: KnowledgeInvalidSkillDiagnostic[];
   shadowedSkills: KnowledgeShadowedSkillDiagnostic[];
@@ -1465,6 +1506,112 @@ export interface KnowledgeDiagnosticsResult {
   staleInvariantDays?: number;
   memoryDiagnostics?: KnowledgeMemoryDiagnostics;
   combinedInvariantsWarnings?: KnowledgeCombinedInvariantsWarning[];
+  healthScore?: number;
+  healthGrade?: KnowledgeHealthGrade;
+  healthKpis?: KnowledgeHealthKpis;
+  healthWarnings?: string[];
+}
+
+export interface LiveStateBoardRecord {
+  id: string;
+  scope: MemoryCardScope;
+  scopeId: string;
+  key: string;
+  summary: string;
+  content: string;
+  ttlDays: number;
+  expiresAt: number;
+  sourceSession?: string | null;
+  updatedAt: number;
+}
+
+export interface KnowledgeReflectionRunRecord {
+  id: string;
+  triggerReason: string;
+  windowStart: number;
+  windowEnd: number;
+  status: "succeeded" | "noop" | "failed" | "skipped";
+  clustersFound: number;
+  draftsProposed: number;
+  draftsRejectedByGate: number;
+  patchesAutoApplied: number;
+  memoryPruned: number;
+  summary: Record<string, unknown>;
+  errorMessage?: string | null;
+  durationMs: number;
+  createdAt: number;
+}
+
+export interface KnowledgeReflectionRunsResponse {
+  config?: {
+    enabled: boolean;
+    cron: string;
+    lookbackDays: number;
+    minClusterSessions: number;
+    maxDraftsPerRun: number;
+    autoApplySafeSkillPatches: boolean;
+  };
+  runs: KnowledgeReflectionRunRecord[];
+}
+
+export interface KnowledgeReflectionTriggerResponse {
+  run: KnowledgeReflectionRunRecord;
+  dryRun: boolean;
+  clusters: Array<{ id: string; kind: string; title: string; summary: string; sessionIds: string[] }>;
+  createdDrafts: SkillDraftRecord[];
+  autoAppliedPatches: Array<{
+    clusterId: string;
+    targetSkillName: string;
+    relativePath: string;
+    commitOid: string;
+    undoHint: string;
+  }>;
+  rejectedCandidates: Array<{
+    clusterId: string;
+    title: string;
+    rejectionReasons: string[];
+  }>;
+}
+
+export async function fetchLiveStateBoards(
+  hubUrl: string,
+  opts?: { signal?: AbortSignal },
+): Promise<LiveStateBoardRecord[]> {
+  const res = await hubFetch<{ boards: LiveStateBoardRecord[] }>(
+    hubUrl,
+    "/api/v1/knowledge/state-boards",
+    { signal: opts?.signal },
+  );
+  return res.boards ?? [];
+}
+
+export async function fetchKnowledgeReflectionRuns(
+  hubUrl: string,
+  opts?: { limit?: number; signal?: AbortSignal },
+): Promise<KnowledgeReflectionRunsResponse> {
+  const limit = opts?.limit ?? 15;
+  return hubFetch<KnowledgeReflectionRunsResponse>(
+    hubUrl,
+    `/api/v1/knowledge/reflection/runs?limit=${encodeURIComponent(String(limit))}`,
+    { signal: opts?.signal },
+  );
+}
+
+export async function triggerKnowledgeReflectionRun(
+  hubUrl: string,
+  opts?: { dryRun?: boolean; lookbackDays?: number },
+): Promise<KnowledgeReflectionTriggerResponse> {
+  return hubFetch<KnowledgeReflectionTriggerResponse>(
+    hubUrl,
+    "/api/v1/knowledge/reflection/run",
+    {
+      method: "POST",
+      body: JSON.stringify({
+        ...(opts?.dryRun !== undefined ? { dryRun: opts.dryRun } : {}),
+        ...(opts?.lookbackDays !== undefined ? { lookbackDays: opts.lookbackDays } : {}),
+      }),
+    },
+  );
 }
 
 export type MemoryCardScope = "global" | "project" | "pack" | "bot";
@@ -4692,7 +4839,12 @@ export async function fetchWorktreePrStatusApi(
 // v0.9.0 Wave 2C: Native AgentOps Anomalies & Trajectory Friction Distillation
 // ============================================================================
 
-export type SkillDraftSourceKind = "manual" | "explicit_friction" | "trajectory_distill";
+export type SkillDraftSourceKind =
+  | "manual"
+  | "explicit_friction"
+  | "trajectory_distill"
+  | "memory_promote"
+  | "sleep_reflection";
 
 export type AgentAnomalyKind =
   | "TOOL_ERROR_LOOP"

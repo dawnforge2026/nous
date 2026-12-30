@@ -13,4 +13,7 @@ export * from "./browser-flows.js";
 export * from "./desktop-flows.js";
 export * from "./mobile-flows.js";
 export * from "./memory-store.js";
+export * from "./reflection-miner.js";
+export * from "./draft-quality-gate.js";
+export * from "./health-score.js";
 export * from "./knowledge-repo.js";
