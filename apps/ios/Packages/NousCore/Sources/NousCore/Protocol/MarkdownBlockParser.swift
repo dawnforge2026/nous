@@ -1200,6 +1200,38 @@ public enum CodeSyntaxTokenizer {
         return norm == "diff"
     }
 
+    /// Tokenizes a whole code document once and splits the token stream into per-line arrays,
+    /// preserving multi-line constructs (`/* ... */` block comments, `<!-- ... -->` HTML comments,
+    /// and multi-line JS/TS template strings) across line boundaries without per-line cache thrashing.
+    public static func tokenizeLines(code: String, language: String) -> [[CodeToken]] {
+        let normalized = code
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+        guard !normalized.isEmpty else { return [[]] }
+
+        let flatTokens = tokenize(code: normalized, language: language)
+        var lines: [[CodeToken]] = [[]]
+
+        for token in flatTokens {
+            if !token.text.contains("\n") {
+                if !token.text.isEmpty {
+                    lines[lines.count - 1].append(token)
+                }
+                continue
+            }
+            let parts = token.text.split(separator: "\n", omittingEmptySubsequences: false)
+            for (idx, part) in parts.enumerated() {
+                if idx > 0 {
+                    lines.append([])
+                }
+                if !part.isEmpty {
+                    lines[lines.count - 1].append(CodeToken(kind: token.kind, text: String(part)))
+                }
+            }
+        }
+        return lines
+    }
+
     public static func tokenize(code: String, language: String) -> [CodeToken] {
         let lang = normalizeLanguage(language)
         switch lang {

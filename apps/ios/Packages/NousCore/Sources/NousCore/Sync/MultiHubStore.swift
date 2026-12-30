@@ -104,6 +104,12 @@ public final class MultiHubStore: SyncEngineDelegate {
     public var pendingHighlightTurnIndex: Int? = nil
 
     public private(set) var snapshot: CachedHubSnapshot = CachedHubSnapshot()
+    /// Monotonic revision incremented ONLY when `snapshot` is replaced/mutated by authoritative sync/state transitions.
+    /// High-frequency ephemeral deltas NEVER mutate `snapshot` or increment `snapshotRevision`.
+    public private(set) var snapshotRevision: Int = 0
+    /// Dedicated fine-grained `@Observable` store for 20Hz ephemeral streaming text, thinking,
+    /// step count deltas, and live context token readings.
+    public let liveStream = StreamingActivityStore()
     public private(set) var connectionStatus: ConnectionStatus = ConnectionStatus(badge: .offline)
     public private(set) var activeSessionEvents: [SessionEvent] = []
     public private(set) var activeSessionSubagentSummaries: [SubagentSummaryRecord] = []
@@ -115,8 +121,9 @@ public final class MultiHubStore: SyncEngineDelegate {
     public private(set) var priorChapters: [LoadedRolloverChapter] = []
     public private(set) var isLoadingPreviousChapter: Bool = false
     public private(set) var isLoadingEarlierChapterEvents: Bool = false
-    public private(set) var streamingText: String = ""
-    public private(set) var streamingThinking: String = ""
+    /// Backward-compatible forwarding accessors backed by `liveStream`.
+    public var streamingText: String { liveStream.streamingText }
+    public var streamingThinking: String { liveStream.streamingThinking }
     public private(set) var activeTurnStartedAtMs: Int64?
     public internal(set) var lastErrorMessage: String?
     public private(set) var revokedNotice: String?
@@ -384,6 +391,8 @@ public final class MultiHubStore: SyncEngineDelegate {
         self.activeHubId = activeHubId ?? hubs.first?.id
         self.connectionStatus = connectionStatus
         self.snapshot = snapshot
+        self.snapshotRevision &+= 1
+        self.liveStream.resetAll()
         self.showcaseEventsBySessionId = eventsBySessionId
         self.showcaseWorkstreamDetailsById = workstreamDetailsById
         self.showcaseWorkstreamDocsByKey = workstreamDocsByKey
@@ -427,8 +436,7 @@ public final class MultiHubStore: SyncEngineDelegate {
         }
         self.activeRolloverChain = nil
         self.priorChapters = []
-        self.streamingText = streamingText
-        self.streamingThinking = streamingThinking
+        self.liveStream.setActiveStream(sessionId: selectedSessionId, text: streamingText, thinking: streamingThinking)
         self.hasMoreSessionEvents = selectedSessionId != nil
         self.lastErrorMessage = nil
         self.revokedNotice = nil
@@ -719,6 +727,7 @@ public final class MultiHubStore: SyncEngineDelegate {
         selectedWorkstreamId = nil
         pendingHighlightTurnIndex = nil
         snapshot = CachedHubSnapshot()
+        snapshotRevision &+= 1
         cronJobs = []
         providerCatalog = []
         pairedDevices = []
@@ -728,8 +737,7 @@ public final class MultiHubStore: SyncEngineDelegate {
         activeRolloverChain = nil
         priorChapters = []
         hasMoreSessionEvents = false
-        streamingText = ""
-        streamingThinking = ""
+        liveStream.resetAll()
         activeTurnStartedAtMs = nil
         pendingOfflineMutations = []
         races = []
@@ -1276,8 +1284,7 @@ public final class MultiHubStore: SyncEngineDelegate {
             earliestLoadedSeq = nil
             activeRolloverChain = nil
             priorChapters = []
-            streamingText = ""
-            streamingThinking = ""
+            liveStream.clearStream(for: sessionId, selectedSessionId: selectedSessionId)
             hasMoreSessionEvents = false
         }
 
@@ -1340,11 +1347,10 @@ public final class MultiHubStore: SyncEngineDelegate {
                 )
             }
             activeTurnStartedAtMs = res.activeTurnStartedAt ?? res.session?.activeTurnStartedAt
-            if let live = res.liveText, !live.isEmpty {
-                streamingText = live
-            }
-            if let thinking = res.liveThinking, !thinking.isEmpty {
-                streamingThinking = thinking
+            let hydratedText = (res.liveText?.isEmpty == false) ? (res.liveText ?? "") : liveStream.streamingText
+            let hydratedThinking = (res.liveThinking?.isEmpty == false) ? (res.liveThinking ?? "") : liveStream.streamingThinking
+            if (res.liveText?.isEmpty == false) || (res.liveThinking?.isEmpty == false) {
+                liveStream.setActiveStream(sessionId: sessionId, text: hydratedText, thinking: hydratedThinking)
             }
 
             // Backfill earlier turns when cached/initial visible turns < 8 & hasMore (bounded to 6 pages)
@@ -1418,11 +1424,10 @@ public final class MultiHubStore: SyncEngineDelegate {
                     incoming: incomingSummaries
                 )
             }
-            if let live = res.liveText, !live.isEmpty, streamingText.isEmpty {
-                streamingText = live
-            }
-            if let thinking = res.liveThinking, !thinking.isEmpty, streamingThinking.isEmpty {
-                streamingThinking = thinking
+            let nextText = (res.liveText?.isEmpty == false && streamingText.isEmpty) ? (res.liveText ?? "") : streamingText
+            let nextThinking = (res.liveThinking?.isEmpty == false && streamingThinking.isEmpty) ? (res.liveThinking ?? "") : streamingThinking
+            if nextText != streamingText || nextThinking != streamingThinking {
+                liveStream.setActiveStream(sessionId: sessionId, text: nextText, thinking: nextThinking)
             }
         }
     }
@@ -1839,14 +1844,12 @@ public final class MultiHubStore: SyncEngineDelegate {
                 } catch HubTransportError.httpError(let status, let body)
                     where status == 409 && body.localizedCaseInsensitiveContains("not_running") {
                     // Turn completed just before steer arrived -> seamlessly fall back to submitTurn
-                    streamingText = ""
-                    streamingThinking = ""
+                    liveStream.clearStream(for: sessionId, selectedSessionId: selectedSessionId)
                     activeTurnStartedAtMs = nowMs
                     _ = try await engine.submitTurn(sessionId: sessionId, prompt: text, artifacts: artifacts)
                 }
             } else {
-                streamingText = ""
-                streamingThinking = ""
+                liveStream.clearStream(for: sessionId, selectedSessionId: selectedSessionId)
                 activeTurnStartedAtMs = nowMs
                 _ = try await engine.submitTurn(sessionId: sessionId, prompt: text, artifacts: artifacts)
             }
@@ -1876,14 +1879,16 @@ public final class MultiHubStore: SyncEngineDelegate {
 
     public func cancelSession(_ sessionId: String) async {
         if isShowcaseMode {
-            streamingText = ""
-            streamingThinking = ""
-            activeTurnStartedAtMs = nil
+            liveStream.clearStream(for: sessionId, selectedSessionId: selectedSessionId)
+            if sessionId == selectedSessionId {
+                activeTurnStartedAtMs = nil
+            }
             return
         }
         guard let engine = activeEngine else { return }
         do {
             try await engine.cancelSession(sessionId: sessionId)
+            liveStream.clearStream(for: sessionId, selectedSessionId: selectedSessionId)
             await refreshActiveHub()
         } catch {
             lastErrorMessage = error.localizedDescription
@@ -1894,8 +1899,7 @@ public final class MultiHubStore: SyncEngineDelegate {
         if isShowcaseMode {
             activeSessionEvents.removeAll(where: { $0.turnIndex > targetTurnIndex })
             showcaseEventsBySessionId[sessionId] = activeSessionEvents
-            streamingText = ""
-            streamingThinking = ""
+            liveStream.clearStream(for: sessionId, selectedSessionId: selectedSessionId)
             activeTurnStartedAtMs = nil
             return
         }
@@ -2361,8 +2365,7 @@ public final class MultiHubStore: SyncEngineDelegate {
 
         if !isShowcaseMode, let engine = activeEngine {
             do {
-                streamingText = ""
-                streamingThinking = ""
+                liveStream.clearStream(for: sessionId, selectedSessionId: selectedSessionId)
                 activeTurnStartedAtMs = Int64(Date().timeIntervalSince1970 * 1000)
                 _ = try await engine.retrySessionTurn(sessionId: sessionId)
                 try? await engine.refreshDelta()
@@ -3087,6 +3090,8 @@ public final class MultiHubStore: SyncEngineDelegate {
             }
         }
         self.snapshot = snapshot
+        self.snapshotRevision &+= 1
+        self.liveStream.reconcileWithAuthoritativeSnapshot(snapshot)
         restorePendingSessionIfEligible(from: snapshot)
         if let sid = selectedSessionId,
            let s = snapshot.sessions.first(where: { $0.id == sid }) {
@@ -3111,29 +3116,44 @@ public final class MultiHubStore: SyncEngineDelegate {
         applyConnectionStatus(status)
     }
 
-    public func syncEngineDidReceiveEphemeralDelta(_ delta: LiveStreamDelta) {
-        if delta.stepCountDelta > 0 || delta.currentContextTokens != nil {
-            if let idx = snapshot.sessions.firstIndex(where: { $0.id == delta.sessionId }) {
-                if delta.stepCountDelta > 0 {
-                    snapshot.sessions[idx].stepCount += delta.stepCountDelta
-                }
-                if let ctxTokens = delta.currentContextTokens, ctxTokens > 0 {
-                    snapshot.sessions[idx].lastTurnContextTokens = ctxTokens
-                    snapshot.sessions[idx].peakContextTokens = max(
-                        snapshot.sessions[idx].peakContextTokens ?? 0,
-                        ctxTokens
-                    )
-                }
-            }
-        }
+    /// Effective step count combining authoritative snapshot count with live ephemeral deltas.
+    public func effectiveStepCount(for session: SessionSummary) -> Int {
+        liveStream.effectiveStepCount(for: session)
+    }
 
-        guard delta.sessionId == selectedSessionId else { return }
-        if let text = delta.textDelta {
-            streamingText += text
-        }
-        if let thinking = delta.thinkingDelta {
-            streamingThinking += thinking
-        }
+    /// Effective current context token usage incorporating live ephemeral deltas.
+    public func effectiveContextTokens(for session: SessionSummary) -> Int? {
+        liveStream.effectiveContextTokens(for: session)
+    }
+
+    /// Effective peak context token usage incorporating live ephemeral deltas.
+    public func effectivePeakContextTokens(for session: SessionSummary) -> Int? {
+        liveStream.effectivePeakContextTokens(for: session)
+    }
+
+    /// Builds `SessionUsageMetrics` blending authoritative `SessionSummary` with live `StreamingActivityStore` readings.
+    public func effectiveSessionMetrics(
+        for session: SessionSummary,
+        catalogContextWindowTokens: Int? = nil
+    ) -> SessionUsageMetrics {
+        let current = liveStream.effectiveContextTokens(for: session)
+            ?? session.lastTurnInputTokens
+            ?? liveStream.effectivePeakContextTokens(for: session)
+            ?? 0
+        let peak = max(liveStream.effectivePeakContextTokens(for: session) ?? 0, current)
+        let window = session.contextWindowTokens ?? catalogContextWindowTokens
+        return SessionUsageMetrics(
+            currentContextTokens: current,
+            peakContextTokens: peak,
+            contextWindowTokens: window,
+            totalInputTokens: session.totalInputTokens,
+            totalCachedTokens: session.totalCachedTokens,
+            totalOutputTokens: session.totalOutputTokens
+        )
+    }
+
+    public func syncEngineDidReceiveEphemeralDelta(_ delta: LiveStreamDelta) {
+        liveStream.applyDelta(delta, selectedSessionId: selectedSessionId)
     }
 
     public func syncEngineDidReceiveDurableEvent(_ event: SessionEvent) {
@@ -3174,14 +3194,11 @@ public final class MultiHubStore: SyncEngineDelegate {
             }
         }
 
+        // Always notify fine-grained StreamingActivityStore (enables live Side Chat tracking too)
+        liveStream.recordDurableEvent(event, selectedSessionId: selectedSessionId)
+
         guard event.sessionId == selectedSessionId else { return }
-        if event.kind == "assistant_final"
-            || event.kind == "error"
-            || event.kind == "cancelled"
-            || event.isInterruptedUnknownJobState
-            || event.kind == "rollback" {
-            streamingText = ""
-            streamingThinking = ""
+        if StreamingActivityStore.isTerminalTurnEvent(event) {
             activeTurnStartedAtMs = nil
         }
         if event.kind == "rollback" {
