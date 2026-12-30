@@ -31,6 +31,7 @@ import { macDragRegionProps } from "./lib/platform.js";
 import { isTauriDesktop, shouldSuppressPrimaryDesktopEffects } from "./lib/tauri-bridge.js";
 import { readSavedSidebarHidden, saveSidebarHidden } from "./lib/ui-prefs.js";
 import { ConfirmProvider } from "./components/ConfirmDialog.js";
+import { NousTooltipProvider } from "./components/ui/Tooltip.js";
 import { FindInPageBar } from "./components/FindInPageBar.js";
 import { CenterStage } from "./components/layout/CenterStage.js";
 import { CockpitModals } from "./components/layout/CockpitModals.js";
@@ -60,9 +61,11 @@ export {
 
 export function App() {
   return (
-    <ConfirmProvider>
-      <AppShell />
-    </ConfirmProvider>
+    <NousTooltipProvider delayDuration={220}>
+      <ConfirmProvider>
+        <AppShell />
+      </ConfirmProvider>
+    </NousTooltipProvider>
   );
 }
 

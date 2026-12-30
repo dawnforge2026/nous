@@ -69,6 +69,7 @@ import {
 export const TRACE_METRIC_ORDER: readonly TokenMetricMode[] = ["gross", "uncached", "weighted"];
 export const TRACE_REFRESH_THROTTLE_MS = 1800;
 export type CollabStatusFilter = "all" | "running" | "abnormal";
+export type CollabNarrowSubTab = "stream" | "topology" | "cost";
 
 function isSessionRunningStatus(status: string): boolean {
   return status === "running" || status === "checkpointing" || status === "pending";
@@ -395,6 +396,8 @@ export function InspectorChildSessionStream({
   onOpenFile: (filePath: string) => void;
   onOpenWebPreview?: (url: string) => void;
   linkContext?: ActiveLinkContext;
+  /** Optional initial narrow-mode sub-tab (defaults to `"stream"`). */
+  defaultNarrowSubTab?: CollabNarrowSubTab;
 }) {
   if (loading && turns.length === 0) {
     return (
@@ -505,6 +508,8 @@ export interface InspectorCollaborationPanelProps {
   onOpenFile: (filePath: string) => void;
   onOpenWebPreview?: (url: string) => void;
   linkContext?: ActiveLinkContext;
+  /** Optional initial narrow-mode sub-tab (defaults to `"stream"`). */
+  defaultNarrowSubTab?: CollabNarrowSubTab;
 }
 
 export function InspectorCollaborationPanel({
@@ -533,6 +538,7 @@ export function InspectorCollaborationPanel({
   onOpenFile,
   onOpenWebPreview,
   linkContext,
+  defaultNarrowSubTab = "stream",
 }: InspectorCollaborationPanelProps) {
   const [copiedRoot, setCopiedRoot] = useState(false);
   const [selectedExternalId, setSelectedExternalId] = useState<string | null>(null);
@@ -540,6 +546,7 @@ export function InspectorCollaborationPanel({
   const [groupStatusFilter, setGroupStatusFilter] = useState<"all" | "running" | "completed" | "failed">("all");
   const [groupCompletedExpanded, setGroupCompletedExpanded] = useState(false);
   const [statusFilter, setStatusFilter] = useState<CollabStatusFilter>("all");
+  const [narrowSubTab, setNarrowSubTab] = useState<CollabNarrowSubTab>(defaultNarrowSubTab);
 
   const externalDelegations = trace.externalDelegations ?? [];
   const runningExternalCount = useMemo(
@@ -680,6 +687,17 @@ export function InspectorCollaborationPanel({
   );
   const rolloverBadgeText = formatRolloverBadge(trace.summary.rolloverCount);
 
+  const rootSessionTitle = useMemo(() => {
+    for (const bot of trace.bots) {
+      const matched = bot.sessions.find((s) => s.sessionId === trace.rootSessionId);
+      if (matched) {
+        const cleaned = sanitizeSessionTitle(matched.title ?? "", 20);
+        if (cleaned) return cleaned;
+      }
+    }
+    return "主任务";
+  }, [trace.bots, trace.rootSessionId]);
+
   const handleCopyRootId = async () => {
     const ok = await copyTextToClipboard(trace.rootSessionId);
     if (ok) {
@@ -689,40 +707,43 @@ export function InspectorCollaborationPanel({
     }
   };
 
-  // Shared sticky header strip: rootSessionId pill + 3-metric switcher + refresh
+  // Shared sticky header strip: concise root task title pill + 3-metric switcher + refresh
   const headerStrip = (
     <div
       style={{
-        padding: "8px 12px",
+        padding: "6px var(--inspector-bar-pad-x, 10px)",
         borderBottom: "1px solid var(--border-hairline)",
-        background: "var(--bg-sidebar)",
+        background: "var(--bg-surface)",
         display: "flex",
         alignItems: "center",
         justifyContent: "space-between",
-        gap: 8,
+        gap: 6,
         flexWrap: "wrap",
         flexShrink: 0,
       }}
     >
-      <div style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0, flexWrap: "wrap" }}>
+      <div style={{ display: "inline-flex", alignItems: "center", gap: 5, minWidth: 0, flexWrap: "wrap" }}>
         <button
           type="button"
-          className="ui-badge mono"
+          className="ui-badge"
           onClick={() => void handleCopyRootId()}
-          title={`任务树根会话：${trace.rootSessionId}（点击复制）`}
+          title={`根会话：${trace.rootSessionId}（点击复制 ID）`}
           style={{
             cursor: "pointer",
             display: "inline-flex",
             alignItems: "center",
             gap: 4,
+            maxWidth: 165,
             border: "1px solid var(--border-hairline)",
           }}
         >
-          <span>root:{trace.rootSessionId.slice(0, 10)}</span>
-          {copiedRoot ? <Check size={10} color="var(--status-ok)" /> : <Copy size={10} />}
+          <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", fontWeight: 600 }}>
+            {rootSessionTitle}
+          </span>
+          {copiedRoot ? <Check size={10} color="var(--status-ok)" style={{ flexShrink: 0 }} /> : <Copy size={10} style={{ flexShrink: 0, opacity: 0.7 }} />}
         </button>
-        <span className="ui-badge mono" title="参与协作的 Bot 数 · 物理 Session 总数">
-          {trace.summary.botCount}·{trace.summary.sessionCount}
+        <span className="ui-badge mono" title="参与协作的 Bot 数 · 会话总数">
+          {trace.summary.botCount} Bot · {trace.summary.sessionCount} 会话
         </span>
         {rolloverBadgeText && (
           <span className="ui-badge mono" title={`整棵任务树累计滚新 ${trace.summary.rolloverCount} 次`}>
@@ -1703,12 +1724,78 @@ export function InspectorCollaborationPanel({
   }
 
   // =========================================================================
-  // Narrow Mode (~400px Right Drawer Split View)
+  // Narrow Mode (~320-480px Right Drawer Split View):
+  // Clean 3-subtab view (`执行流 | 拓扑 | 成本`) defaulting to readable Execution Stream!
   // =========================================================================
   return (
     <div style={{ flex: 1, minHeight: 0, display: "flex", flexDirection: "column", overflow: "hidden" }}>
       {headerStrip}
-      {collabStatusFilterStrip}
+
+      {/* Compact Narrow Sub-Tabs (Execution Stream | Topology | Cost) */}
+      <div
+        data-testid="collab-narrow-subtabs"
+        style={{
+          padding: "5px var(--inspector-bar-pad-x, 10px)",
+          borderBottom: "1px solid var(--border-hairline)",
+          background: "var(--bg-subtle)",
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "space-between",
+          gap: 6,
+          flexShrink: 0,
+        }}
+      >
+        <div
+          className="nous-segmented"
+          role="tablist"
+          aria-label="协作检视子视图"
+          style={{ display: "inline-flex", gap: 2, padding: 2 }}
+        >
+          {(
+            [
+              { id: "stream", label: "执行流" },
+              { id: "topology", label: "拓扑" },
+              { id: "cost", label: "成本" },
+            ] as Array<{ id: CollabNarrowSubTab; label: string }>
+          ).map((sub) => (
+            <button
+              key={sub.id}
+              type="button"
+              role="tab"
+              aria-selected={narrowSubTab === sub.id}
+              data-testid={`collab-subtab-${sub.id}`}
+              data-active={narrowSubTab === sub.id ? "true" : "false"}
+              className="nous-segmented-item"
+              style={{ height: 22, fontSize: 11.5, padding: "0 9px" }}
+              onClick={() => setNarrowSubTab(sub.id)}
+            >
+              {sub.label}
+            </button>
+          ))}
+        </div>
+
+        {selectedBot && narrowSubTab === "stream" && (
+          <div style={{ display: "inline-flex", alignItems: "center", gap: 4, minWidth: 0 }}>
+            {trace.bots.length > 1 && (
+              <select
+                aria-label="切换协作 Bot"
+                className="ui-select"
+                value={selectedBot.botId}
+                onChange={(e) => onSelectBot(e.target.value)}
+                style={{ height: 24, minHeight: 24, fontSize: 11, padding: "0 22px 0 7px", width: "auto", maxWidth: 130 }}
+              >
+                {trace.bots.map((b) => (
+                  <option key={b.botId} value={b.botId}>
+                    {b.name}
+                  </option>
+                ))}
+              </select>
+            )}
+          </div>
+        )}
+      </div>
+
+      {narrowSubTab === "topology" && collabStatusFilterStrip}
 
       <div
         style={{
@@ -1719,55 +1806,128 @@ export function InspectorCollaborationPanel({
           flexDirection: "column",
         }}
       >
-        {/* Upper: Compact Cross-Host Topology + Stacked FinOps Bar & Bot Chips */}
-        <div
-          style={{
-            padding: "10px 12px 12px",
-            borderBottom: "1px solid var(--border-hairline)",
-            background: "var(--bg-sidebar)",
-            display: "flex",
-            flexDirection: "column",
-            gap: 10,
-            flexShrink: 0,
-          }}
-        >
-          <TaskCollaborationGraph
-            trace={filteredTrace}
-            activeSessionId={activeSessionId}
-            selectedBotId={selectedBot?.botId ?? null}
-            selectedExternalDelegationId={selectedExternalId}
-            selectedFederatedGroupKey={selectedFederatedGroupKey}
-            metric={metric}
-            mode="compact"
-            onSelectBot={(botId) => {
-              setSelectedFederatedGroupKey(null);
-              setSelectedExternalId(null);
-              onSelectBot(botId);
+        {narrowSubTab === "topology" && (
+          <div
+            data-testid="collab-panel-topology"
+            style={{
+              padding: "10px 12px 14px",
+              display: "flex",
+              flexDirection: "column",
+              gap: 10,
+              flexShrink: 0,
             }}
-            onSelectExternalDelegation={(id) =>
-              setSelectedExternalId((prev) => (prev === id ? null : id))
-            }
-            onSelectFederatedGroup={(groupKey) => {
-              setSelectedExternalId(null);
-              setGroupStatusFilter("all");
-              setGroupCompletedExpanded(false);
-              setSelectedFederatedGroupKey((prev) => (prev === groupKey ? null : groupKey));
-            }}
-          />
-          {selectedExternalDetailCard}
-          {delegationBatchesSection}
-          <TokenFinOpsSankey
-            trace={trace}
-            metric={metric}
-            mode="compact"
-            selectedBotId={selectedBot?.botId ?? null}
-            onSelectBot={onSelectBot}
-          />
-        </div>
+          >
+            <TaskCollaborationGraph
+              trace={filteredTrace}
+              activeSessionId={activeSessionId}
+              selectedBotId={selectedBot?.botId ?? null}
+              selectedExternalDelegationId={selectedExternalId}
+              selectedFederatedGroupKey={selectedFederatedGroupKey}
+              metric={metric}
+              mode="compact"
+              onSelectBot={(botId) => {
+                setSelectedFederatedGroupKey(null);
+                setSelectedExternalId(null);
+                onSelectBot(botId);
+              }}
+              onSelectExternalDelegation={(id) =>
+                setSelectedExternalId((prev) => (prev === id ? null : id))
+              }
+              onSelectFederatedGroup={(groupKey) => {
+                setSelectedExternalId(null);
+                setGroupStatusFilter("all");
+                setGroupCompletedExpanded(false);
+                setSelectedFederatedGroupKey((prev) => (prev === groupKey ? null : groupKey));
+              }}
+            />
+            {selectedExternalDetailCard}
+            {delegationBatchesSection}
+          </div>
+        )}
 
-        {/* Lower: Selected Bot Drill-Down + Generation Pills + 3-Card Summary + Full Stream */}
-        {selectedBot && (
-          <div style={{ padding: 12, display: "flex", flexDirection: "column", gap: 10 }}>
+        {narrowSubTab === "cost" && (
+          <div
+            data-testid="collab-panel-cost"
+            style={{
+              padding: "10px 12px 14px",
+              display: "flex",
+              flexDirection: "column",
+              gap: 10,
+            }}
+          >
+            <TokenFinOpsSankey
+              trace={trace}
+              metric={metric}
+              mode="compact"
+              selectedBotId={selectedBot?.botId ?? null}
+              onSelectBot={onSelectBot}
+            />
+
+            {selectedBot && (
+              <>
+                <div style={{ display: "grid", gridTemplateColumns: "repeat(3, minmax(0, 1fr))", gap: 6 }}>
+                  <div
+                    style={{
+                      padding: "7px 8px",
+                      borderRadius: "var(--radius-sm)",
+                      background: "var(--bg-subtle)",
+                      border: "1px solid var(--border-hairline)",
+                      minWidth: 0,
+                    }}
+                  >
+                    <div style={{ fontSize: 10.5, color: "var(--text-muted)" }}>毛输入</div>
+                    <div className="mono" style={{ fontSize: 13, fontWeight: 700, marginTop: 2 }}>
+                      {formatTokenCompact(activeTokens.grossInput)}
+                    </div>
+                    <div className="mono" style={{ fontSize: 10, color: "var(--text-muted)", marginTop: 1 }}>
+                      缓存 {formatTokenCompact(activeTokens.cachedInput)}
+                    </div>
+                  </div>
+
+                  <div
+                    style={{
+                      padding: "7px 8px",
+                      borderRadius: "var(--radius-sm)",
+                      background: "var(--bg-subtle)",
+                      border: "1px solid var(--border-hairline)",
+                      minWidth: 0,
+                    }}
+                  >
+                    <div style={{ fontSize: 10.5, color: "var(--text-muted)" }}>净新增 · 缓存率</div>
+                    <div className="mono" style={{ fontSize: 13, fontWeight: 700, marginTop: 2 }}>
+                      {formatTokenCompact(activeTokens.uncachedInput)}
+                    </div>
+                    <div className="mono" style={{ fontSize: 10, color: "var(--text-muted)", marginTop: 1 }}>
+                      命中 {activeCacheHitPct}%
+                    </div>
+                  </div>
+
+                  <div
+                    style={{
+                      padding: "7px 8px",
+                      borderRadius: "var(--radius-sm)",
+                      background: "var(--bg-subtle)",
+                      border: "1px solid var(--border-hairline)",
+                      minWidth: 0,
+                    }}
+                  >
+                    <div style={{ fontSize: 10.5, color: "var(--text-muted)" }}>输出 · 步数</div>
+                    <div className="mono" style={{ fontSize: 13, fontWeight: 700, marginTop: 2 }}>
+                      {formatTokenCompact(activeTokens.output)}
+                    </div>
+                    <div className="mono" style={{ fontSize: 10, color: "var(--text-muted)", marginTop: 1 }}>
+                      {(selectedSession?.stepCount ?? selectedBot.stepCount)} 步 · {(selectedSession?.turnCount ?? 0)} 轮
+                    </div>
+                  </div>
+                </div>
+                {anomalyBadgesRow}
+              </>
+            )}
+          </div>
+        )}
+
+        {narrowSubTab === "stream" && selectedBot && (
+          <div data-testid="collab-panel-stream" style={{ padding: "10px 12px 14px", display: "flex", flexDirection: "column", gap: 10 }}>
             {/* Selected Bot Header + 「↗ 在中间打开」 */}
             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
               <div style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0 }}>
@@ -1837,9 +1997,8 @@ export function InspectorCollaborationPanel({
                       }}
                     >
                       <span className={`status-dot ${sMeta.dotClass}`} style={{ width: 6, height: 6, flexShrink: 0 }} />
-                      <span className="mono" style={{ flexShrink: 0 }}>Gen#{s.generationIndex}</span>
-                      <span style={{ opacity: 0.7 }}>·</span>
-                      <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", maxWidth: 120 }}>
+                      <span className="mono" style={{ flexShrink: 0 }}>#{s.generationIndex}</span>
+                      <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", maxWidth: 130 }}>
                         {formatTraceSessionPillTitle(s)}
                       </span>
                       {isMain && (
@@ -1853,63 +2012,7 @@ export function InspectorCollaborationPanel({
               </div>
             )}
 
-            {/* 3-Card Compact Token Summary: 毛输入 / 净新增+缓存率 / 输出+步数 */}
-            <div style={{ display: "grid", gridTemplateColumns: "repeat(3, minmax(0, 1fr))", gap: 6 }}>
-              <div
-                style={{
-                  padding: "7px 8px",
-                  borderRadius: "var(--radius-sm)",
-                  background: "var(--bg-subtle)",
-                  border: "1px solid var(--border-hairline)",
-                  minWidth: 0,
-                }}
-              >
-                <div style={{ fontSize: 10.5, color: "var(--text-muted)" }}>毛输入</div>
-                <div className="mono" style={{ fontSize: 13, fontWeight: 700, marginTop: 2 }}>
-                  {formatTokenCompact(activeTokens.grossInput)}
-                </div>
-                <div className="mono" style={{ fontSize: 10, color: "var(--text-muted)", marginTop: 1 }}>
-                  缓存 {formatTokenCompact(activeTokens.cachedInput)}
-                </div>
-              </div>
-
-              <div
-                style={{
-                  padding: "7px 8px",
-                  borderRadius: "var(--radius-sm)",
-                  background: "var(--bg-subtle)",
-                  border: "1px solid var(--border-hairline)",
-                  minWidth: 0,
-                }}
-              >
-                <div style={{ fontSize: 10.5, color: "var(--text-muted)" }}>净新增 · 缓存率</div>
-                <div className="mono" style={{ fontSize: 13, fontWeight: 700, marginTop: 2 }}>
-                  {formatTokenCompact(activeTokens.uncachedInput)}
-                </div>
-                <div className="mono" style={{ fontSize: 10, color: "var(--text-muted)", marginTop: 1 }}>
-                  命中 {activeCacheHitPct}%
-                </div>
-              </div>
-
-              <div
-                style={{
-                  padding: "7px 8px",
-                  borderRadius: "var(--radius-sm)",
-                  background: "var(--bg-subtle)",
-                  border: "1px solid var(--border-hairline)",
-                  minWidth: 0,
-                }}
-              >
-                <div style={{ fontSize: 10.5, color: "var(--text-muted)" }}>输出 · 步数</div>
-                <div className="mono" style={{ fontSize: 13, fontWeight: 700, marginTop: 2 }}>
-                  {formatTokenCompact(activeTokens.output)}
-                </div>
-                <div className="mono" style={{ fontSize: 10, color: "var(--text-muted)", marginTop: 1 }}>
-                  {(selectedSession?.stepCount ?? selectedBot.stepCount)} 步 · {(selectedSession?.turnCount ?? 0)} 轮
-                </div>
-              </div>
-            </div>
-
+            {delegationBatchesSection}
             {anomalyBadgesRow}
 
             {/* Native Provider Subagents surfaced alongside cross-bot delegations */}
@@ -1947,11 +2050,6 @@ export function InspectorCollaborationPanel({
                 <span style={{ fontSize: 11.5, fontWeight: 600, color: "var(--text-muted)", display: "inline-flex", alignItems: "center", gap: 5 }}>
                   <Clock size={11} />
                   <span>会话执行流</span>
-                  {selectedSession && (
-                    <span className="mono" style={{ fontWeight: 400 }}>
-                      ({selectedSession.sessionId.slice(0, 10)})
-                    </span>
-                  )}
                 </span>
                 <button
                   type="button"

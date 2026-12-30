@@ -408,12 +408,13 @@ describe("@nous/web UI v2 Wave 2: Dual-Pane Split View, Multi-Window & Visual Po
 
     expect(html).toContain("v2-inspector-tablist-fit");
     expect(html).toContain("v2-inspector-tab-fit");
+    expect(html).toContain(">文件<");
+    expect(html).toContain(">网页<");
     expect(html).toContain(">变更<");
-    expect(html).toContain(">协作<");
-    expect(html).toContain(">13<");
-    expect(html).toContain(">预览<");
+    expect(html).toContain(">旁聊<");
+    expect(html).toContain(">产物<");
+    expect(html).toContain('data-testid="inspector-more-tabs-trigger" data-active="true"');
     expect(html).not.toContain(">终端<");
-    expect(html).toContain(">定时<");
 
     const css = readFileSync(join(SRC_ROOT, "styles", "split-view-v2.css"), "utf8");
     expect(css).toMatch(/\.v2-inspector-tab\.v2-inspector-tab-fit\s*\{[^}]*flex:\s*0 0 auto/s);

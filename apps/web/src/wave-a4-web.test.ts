@@ -1,3 +1,6 @@
+import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
@@ -441,7 +444,12 @@ describe("@nous/web Wave A4: ArtifactGallery Lightbox & InspectorDiffPane Multi-
     );
     expect(boundHtml).toContain('data-testid="diff-workspace-switcher"');
     expect(boundHtml).toContain('data-testid="diff-live-branch-pill"');
-    expect(boundHtml).toContain('data-testid="diff-base-ref-selector"');
     expect(boundHtml).toContain("origin/release/v22.3.0");
+    // Compare base-ref selector lives cleanly inside the unified [Repo · Branch ▾] popover
+    const diffPaneSrc = readFileSync(
+      join(dirname(fileURLToPath(import.meta.url)), "components", "inspector", "InspectorDiffPane.tsx"),
+      "utf8",
+    );
+    expect(diffPaneSrc).toContain('data-testid="diff-base-ref-selector"');
   });
 });

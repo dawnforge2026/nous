@@ -1,20 +1,15 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import * as Popover from "@radix-ui/react-popover";
 import { toast } from "sonner";
 import {
-  Check,
   ChevronDown,
-  ChevronRight,
-  GitBranch,
+  ChevronUp,
   GitCommitHorizontal,
   GitPullRequest,
   Loader2,
-  Plus,
   Sparkles,
   Upload,
 } from "lucide-react";
 import {
-  checkoutWorktreeBranchApi,
   commitWorktreeApi,
   dispatchWorktreeGitChanged,
   fetchWorktreePrStatusApi,
@@ -40,6 +35,8 @@ export interface InspectorGitShipBarProps {
   worktreeStatus: WorktreeStatus | null;
   availableBranches?: readonly string[];
   recentCommits?: readonly WorktreeCommitEntry[];
+  /** Optional initial expanded state (defaults to `false` for compact sticky bottom dock). */
+  defaultExpanded?: boolean;
   onGitMutated: () => void;
 }
 
@@ -84,24 +81,21 @@ export function InspectorGitShipBar({
   branchName,
   baseRef,
   worktreeStatus,
-  availableBranches,
+  availableBranches: _availableBranches,
   recentCommits,
+  defaultExpanded = false,
   onGitMutated,
 }: InspectorGitShipBarProps) {
   const confirm = useConfirm();
-  const [expanded, setExpanded] = useState(true);
+  const [expanded, setExpanded] = useState(defaultExpanded);
   const [commitMessage, setCommitMessage] = useState("");
   const [stageAll, setStageAll] = useState(false);
   const [committing, setCommitting] = useState(false);
   const [pushing, setPushing] = useState(false);
-  const [branchPopoverOpen, setBranchPopoverOpen] = useState(false);
-  const [newBranchDraft, setNewBranchDraft] = useState("");
-  const [switchingBranch, setSwitchingBranch] = useState(false);
   const [prStatus, setPrStatus] = useState<WorktreePrStatusResult | null>(null);
   const prReqSeqRef = useRef(0);
 
   const commitIme = useImeCompositionGuard();
-  const newBranchIme = useImeCompositionGuard();
 
   const currentBranch = worktreeStatus?.branch || branchName || "HEAD";
   const stagedCount = worktreeStatus?.stagedCount ?? 0;
@@ -114,15 +108,6 @@ export function InspectorGitShipBar({
     : 0;
   const ahead = worktreeStatus?.ahead ?? 0;
   const hasUpstream = Boolean(worktreeStatus?.upstream);
-
-  const localBranches = useMemo(
-    () =>
-      extractLocalBranchCandidates(
-        availableBranches?.length ? availableBranches : worktreeStatus?.availableBaseRefs,
-        currentBranch,
-      ),
-    [availableBranches, worktreeStatus?.availableBaseRefs, currentBranch],
-  );
 
   const fileLists = useMemo(() => {
     const stagedFiles: string[] = [];
@@ -213,37 +198,6 @@ export function InspectorGitShipBar({
     }
   };
 
-  const handleCheckout = async (targetBranch: string, create: boolean) => {
-    const clean = targetBranch.trim();
-    if (!clean || switchingBranch) return;
-    if (!create && clean === currentBranch) {
-      setBranchPopoverOpen(false);
-      return;
-    }
-    setSwitchingBranch(true);
-    try {
-      const res = await checkoutWorktreeBranchApi(hubUrl, nodeId, {
-        worktreePath,
-        branch: clean,
-        create,
-      });
-      toast.success(
-        res.created
-          ? `已创建并切换到新分支 ${res.branch}`
-          : `已切换到分支 ${res.branch}`,
-      );
-      setNewBranchDraft("");
-      setBranchPopoverOpen(false);
-      dispatchWorktreeGitChanged({ nodeId, worktreePath });
-      onGitMutated();
-      void loadPrStatus();
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : "切换分支失败");
-    } finally {
-      setSwitchingBranch(false);
-    }
-  };
-
   const handleBotDraftCommit = () => {
     const promptText = buildBotDiffPrepPrompt({
       kind: "commit",
@@ -272,237 +226,27 @@ export function InspectorGitShipBar({
   return (
     <div
       data-testid="git-ship-bar"
+      data-expanded={expanded ? "true" : "false"}
       style={{
-        borderBottom: "1px solid var(--border-hairline)",
+        borderTop: "1px solid var(--border-hairline)",
         background: "var(--bg-surface)",
         display: "flex",
         flexDirection: "column",
         flexShrink: 0,
+        boxShadow: expanded ? "0 -6px 20px rgba(15, 23, 42, 0.08)" : "none",
       }}
     >
-      {/* Compact Header Row */}
-      <div
-        style={{
-          padding: "5px 12px",
-          display: "flex",
-          alignItems: "center",
-          justifyContent: "space-between",
-          gap: 6,
-          flexWrap: "wrap",
-          background: "var(--bg-subtle)",
-        }}
-      >
-        <button
-          type="button"
-          data-testid="git-ship-bar-toggle"
-          onClick={() => setExpanded((v) => !v)}
-          style={{
-            border: "none",
-            background: "transparent",
-            padding: 0,
-            cursor: "pointer",
-            display: "inline-flex",
-            alignItems: "center",
-            gap: 5,
-            fontSize: 11.5,
-            fontWeight: 600,
-            color: "var(--text-primary)",
-          }}
-        >
-          {expanded ? (
-            <ChevronDown size={12} color="var(--text-muted)" />
-          ) : (
-            <ChevronRight size={12} color="var(--text-muted)" />
-          )}
-          <GitCommitHorizontal size={12.5} color="var(--accent-primary)" />
-          <span>Ship Studio</span>
-          <span
-            className="mono"
-            style={{ fontSize: 10.5, fontWeight: 500, color: "var(--text-muted)" }}
-          >
-            · 暂存 {stagedCount} / 变更 {dirtyCount}
-          </span>
-        </button>
-
-        <div style={{ display: "inline-flex", alignItems: "center", gap: 5, flexWrap: "wrap" }}>
-          {/* PR Status Pill */}
-          {prMeta && (
-            <a
-              href={prMeta.url}
-              target="_blank"
-              rel="noopener noreferrer"
-              data-testid="git-ship-pr-pill"
-              className="mono"
-              title={prMeta.title}
-              style={{
-                display: "inline-flex",
-                alignItems: "center",
-                gap: 3,
-                height: 22,
-                padding: "0 7px",
-                borderRadius: 999,
-                fontSize: 10.5,
-                fontWeight: 600,
-                textDecoration: "none",
-                color: prMeta.color,
-                background: prMeta.background,
-                border: "1px solid var(--border-hairline)",
-              }}
-            >
-              <GitPullRequest size={11} />
-              <span>{prMeta.label}</span>
-            </a>
-          )}
-
-          {/* Branch Quick-Switch & Create Popover */}
-          <Popover.Root open={branchPopoverOpen} onOpenChange={setBranchPopoverOpen}>
-            <Popover.Trigger asChild>
-              <button
-                type="button"
-                data-testid="git-ship-branch-btn"
-                className="ui-btn ui-btn-xs mono"
-                disabled={switchingBranch}
-                title={`切换或新建分支（当前: ${currentBranch}）`}
-                style={{ maxWidth: 165 }}
-              >
-                {switchingBranch ? (
-                  <Loader2 size={11} className="animate-spin" />
-                ) : (
-                  <GitBranch size={11} color="var(--accent-primary)" />
-                )}
-                <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                  {currentBranch}
-                </span>
-                <ChevronDown size={10} color="var(--text-muted)" />
-              </button>
-            </Popover.Trigger>
-            <Popover.Portal>
-              <Popover.Content
-                className="radix-menu"
-                data-testid="git-ship-branch-popover"
-                sideOffset={5}
-                align="end"
-                style={{
-                  width: 280,
-                  maxWidth: "calc(100vw - 24px)",
-                  padding: 8,
-                  display: "flex",
-                  flexDirection: "column",
-                  gap: 6,
-                  zIndex: 85,
-                }}
-              >
-                <div
-                  style={{
-                    fontSize: 11.5,
-                    fontWeight: 600,
-                    color: "var(--text-secondary)",
-                    padding: "0 2px 4px",
-                    borderBottom: "1px solid var(--border-hairline)",
-                  }}
-                >
-                  切换或新建分支
-                </div>
-
-                {localBranches.length > 0 && (
-                  <div
-                    style={{
-                      maxHeight: 160,
-                      overflowY: "auto",
-                      display: "flex",
-                      flexDirection: "column",
-                      gap: 2,
-                    }}
-                  >
-                    {localBranches.map((br) => {
-                      const isCurrent = br === currentBranch;
-                      return (
-                        <button
-                          key={br}
-                          type="button"
-                          data-testid="git-ship-branch-option"
-                          data-branch-name={br}
-                          disabled={switchingBranch}
-                          onClick={() => void handleCheckout(br, false)}
-                          className="mono"
-                          style={{
-                            border: "none",
-                            borderRadius: "var(--radius-sm)",
-                            padding: "5px 7px",
-                            fontSize: 11.5,
-                            textAlign: "left",
-                            cursor: "pointer",
-                            background: isCurrent ? "var(--accent-soft)" : "transparent",
-                            color: isCurrent ? "var(--accent-primary)" : "var(--text-primary)",
-                            display: "flex",
-                            alignItems: "center",
-                            justifyContent: "space-between",
-                            gap: 6,
-                          }}
-                        >
-                          <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                            {br}
-                          </span>
-                          {isCurrent && <Check size={12} style={{ flexShrink: 0 }} />}
-                        </button>
-                      );
-                    })}
-                  </div>
-                )}
-
-                <div
-                  style={{
-                    borderTop: "1px solid var(--border-hairline)",
-                    paddingTop: 6,
-                    display: "flex",
-                    alignItems: "center",
-                    gap: 5,
-                  }}
-                >
-                  <input
-                    type="text"
-                    data-testid="git-ship-new-branch-input"
-                    className="ui-input mono"
-                    style={{ fontSize: 11.5, padding: "4px 7px", height: 26, flex: 1 }}
-                    placeholder="新建分支名 (如 feat/foo)"
-                    value={newBranchDraft}
-                    onChange={(e) => setNewBranchDraft(e.target.value)}
-                    {...newBranchIme.compositionProps}
-                    onKeyDown={(e) => {
-                      if (newBranchIme.isImeEnterOrComposing(e)) return;
-                      if (e.key === "Enter" && newBranchDraft.trim()) {
-                        e.preventDefault();
-                        void handleCheckout(newBranchDraft, true);
-                      }
-                    }}
-                  />
-                  <button
-                    type="button"
-                    data-testid="git-ship-create-branch-btn"
-                    className="ui-btn ui-btn-primary ui-btn-xs"
-                    disabled={!newBranchDraft.trim() || switchingBranch}
-                    onClick={() => void handleCheckout(newBranchDraft, true)}
-                  >
-                    <Plus size={11} />
-                    <span>新建</span>
-                  </button>
-                </div>
-              </Popover.Content>
-            </Popover.Portal>
-          </Popover.Root>
-        </div>
-      </div>
-
-      {/* Collapsible Commit & Push Controls */}
+      {/* Expanded Commit & Push Drawer (grows upward cleanly above the sticky dock header) */}
       {expanded && (
         <div
           data-testid="git-ship-bar-body"
           style={{
-            padding: "8px 12px",
+            padding: "8px 10px",
             display: "flex",
             flexDirection: "column",
             gap: 6,
-            borderTop: "1px solid var(--border-hairline)",
+            borderBottom: "1px solid var(--border-hairline)",
+            background: "var(--bg-surface)",
           }}
         >
           <textarea
@@ -525,7 +269,7 @@ export function InspectorGitShipBar({
               lineHeight: 1.45,
               padding: "6px 8px",
               resize: "vertical",
-              minHeight: 48,
+              minHeight: 46,
             }}
           />
 
@@ -619,6 +363,89 @@ export function InspectorGitShipBar({
           </div>
         </div>
       )}
+
+      {/* Compact 36px Sticky Bottom Dock Bar */}
+      <div
+        style={{
+          height: 36,
+          minHeight: 36,
+          padding: "0 var(--inspector-bar-pad-x, 10px)",
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "space-between",
+          gap: 8,
+          background: "var(--bg-subtle)",
+          flexWrap: "nowrap",
+          overflow: "hidden",
+        }}
+      >
+        <div
+          style={{
+            display: "inline-flex",
+            alignItems: "center",
+            gap: 6,
+            minWidth: 0,
+            overflow: "hidden",
+            whiteSpace: "nowrap",
+            fontSize: 11.5,
+          }}
+        >
+          <GitCommitHorizontal size={12.5} color="var(--accent-primary)" style={{ flexShrink: 0 }} />
+          <span style={{ fontWeight: 600, color: "var(--text-primary)", flexShrink: 0 }}>
+            Git 交付
+          </span>
+          <span
+            className="mono"
+            style={{
+              fontSize: 11,
+              color: "var(--text-muted)",
+              overflow: "hidden",
+              textOverflow: "ellipsis",
+            }}
+          >
+            · 已暂存 {stagedCount} / 变更 {dirtyCount}
+          </span>
+          {prMeta && (
+            <a
+              href={prMeta.url}
+              target="_blank"
+              rel="noopener noreferrer"
+              data-testid="git-ship-pr-pill"
+              className="mono"
+              title={prMeta.title}
+              style={{
+                display: "inline-flex",
+                alignItems: "center",
+                gap: 3,
+                height: 20,
+                padding: "0 6px",
+                borderRadius: 999,
+                fontSize: 10,
+                fontWeight: 600,
+                textDecoration: "none",
+                color: prMeta.color,
+                background: prMeta.background,
+                border: "1px solid var(--border-hairline)",
+                flexShrink: 0,
+              }}
+            >
+              <GitPullRequest size={10} />
+              <span>{prMeta.label}</span>
+            </a>
+          )}
+        </div>
+
+        <button
+          type="button"
+          data-testid="git-ship-bar-toggle"
+          className={`ui-btn ui-btn-xs ${expanded ? "ui-btn-selected" : "ui-btn-ghost"}`}
+          onClick={() => setExpanded((v) => !v)}
+          style={{ flexShrink: 0, gap: 4, whiteSpace: "nowrap" }}
+        >
+          <span>{expanded ? "收起交付面板" : "展开 Commit / Push"}</span>
+          {expanded ? <ChevronDown size={12} /> : <ChevronUp size={12} />}
+        </button>
+      </div>
     </div>
   );
 }

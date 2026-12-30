@@ -458,7 +458,8 @@ describe("Web UI Side Chat (helpers, shortcuts, SSR contract & L0 ceiling)", () 
     expect(paneHtml).toContain('data-testid="sidechat-model-picker"');
     expect(paneHtml).toContain('data-testid="sidechat-composer-input"');
     expect(paneHtml).toContain('data-testid="sidechat-send-btn"');
-    expect(paneHtml).toContain("只读 L0");
+    expect(paneHtml).toContain("允许执行");
+    expect(paneHtml).not.toContain("只读 L0");
 
     // L0 parent disables sidechat-can-run-switch
     const l0PaneHtml = renderToStaticMarkup(

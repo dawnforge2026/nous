@@ -103,18 +103,19 @@ describe("Wave 0A: Web & Desktop Tauri P0 Bug, Layout, Z-Index, IME & Hot-Reload
   it("fixes InspectorFilesPane recent-file chip inner ellipsis span, soft active style, and zoomed image margin:auto scrolling", () => {
     const filesSrc = readSrc("components", "inspector", "InspectorFilesPane.tsx");
 
-    // Recent files chip: inner block ellipsis span + soft accent active style (no harsh ui-btn-primary)
+    // Recent files chip inside Popover: block-truncated text + soft .ui-btn-selected active primitive (zero harsh ui-btn-primary)
     const recentBlockStart = filesSrc.indexOf('data-testid="recent-preview-files"');
     expect(recentBlockStart).toBeGreaterThan(-1);
     const recentBlock = filesSrc.slice(recentBlockStart, recentBlockStart + 2600);
     expect(recentBlock).toContain('data-testid="recent-preview-file-chip"');
     expect(recentBlock).not.toContain("ui-btn-primary");
-    expect(recentBlock).toContain('background: "var(--accent-soft)"');
-    expect(recentBlock).toContain('color: "var(--accent-primary)"');
+    expect(recentBlock).toContain("ui-btn-selected");
     expect(recentBlock).toContain('display: "block"');
     expect(recentBlock).toContain('textOverflow: "ellipsis"');
     expect(recentBlock).toContain('whiteSpace: "nowrap"');
-    expect(recentBlock).toContain("minWidth: 0");
+
+    const indexCss = readSrc("styles", "index.css");
+    expect(indexCss).toMatch(/\.ui-btn-selected\s*\{[^}]*background:\s*var\(--accent-soft\)[^}]*color:\s*var\(--accent-primary\)/s);
 
     // Zoomed image container: flex-start alignment + margin: auto on <img>
     const imgContainerStart = filesSrc.indexOf('data-testid="file-preview-image-container"');
