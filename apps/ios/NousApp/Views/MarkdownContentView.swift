@@ -21,6 +21,10 @@ private struct NousOpenFilePreviewKey: EnvironmentKey {
     static let defaultValue: (@MainActor @Sendable (ClickableFileRef) -> Void)? = nil
 }
 
+private struct NousOnAsyncContentHeightChangeKey: EnvironmentKey {
+    static let defaultValue: (@MainActor () -> Void)? = nil
+}
+
 extension EnvironmentValues {
     var nousFilePreviewContext: FilePreviewTarget? {
         get { self[NousFilePreviewContextKey.self] }
@@ -30,6 +34,11 @@ extension EnvironmentValues {
     var nousOpenFilePreview: (@MainActor @Sendable (ClickableFileRef) -> Void)? {
         get { self[NousOpenFilePreviewKey.self] }
         set { self[NousOpenFilePreviewKey.self] = newValue }
+    }
+
+    var nousOnAsyncContentHeightChange: (@MainActor () -> Void)? {
+        get { self[NousOnAsyncContentHeightChangeKey.self] }
+        set { self[NousOnAsyncContentHeightChangeKey.self] = newValue }
     }
 }
 
@@ -1075,12 +1084,20 @@ private final class InlineAttributedCacheBox: NSObject {
 }
 
 private enum MarkdownInlineRenderer {
-    /// Stronger Light Mode inline-code pill contrast so pills stay clearly legible on pure white surfaces.
+    /// Crisp adaptive inline-code pill fill for short non-wrapping tokens.
     private static let inlineCodeBg = NousTheme.adaptive(
-        light: 0xE5E7EB,
-        dark: 0x262A34,
-        lightAlpha: 0.78,
-        darkAlpha: 0.92
+        light: 0xE2E8F0,
+        dark: 0x262B36,
+        lightAlpha: 0.68,
+        darkAlpha: 0.88
+    )
+    /// High-contrast monospaced ink for long/multi-word inline code spans rendered without
+    /// background fills (prevents SwiftUI/CoreText soft-wrap trailing bar artifacts).
+    private static let longInlineCodeInk = NousTheme.adaptive(
+        light: 0x0F5288,
+        dark: 0x7DD3FC,
+        lightAlpha: 1.0,
+        darkAlpha: 1.0
     )
     private static let markHighlightBg = NousTheme.adaptive(
         light: 0xFEF08A,
@@ -1177,9 +1194,11 @@ private enum MarkdownInlineRenderer {
 
             if isCode {
                 attributed[run.range].font = style.codeFont(bold: isBold, italic: isItalic)
+                let rawRunText = String(attributed[run.range].characters)
+                let cleanCode = rawRunText.replacingOccurrences(of: "\u{200B}", with: "")
+                let useBgPill = MarkdownInlineCodeStylePolicy.shouldUseBackgroundPill(cleanCode)
+
                 if run.link == nil {
-                    let cleanCode = String(attributed[run.range].characters)
-                        .replacingOccurrences(of: "\u{200B}", with: "")
                     if let fileRef = ClickableFileRefParser.parse(
                         cleanCode,
                         allowBareKnownFiles: true,
@@ -1188,19 +1207,33 @@ private enum MarkdownInlineRenderer {
                        let dispatchUrl = ClickableFileRefParser.encodeDispatchURL(for: fileRef) {
                         attributed[run.range].link = dispatchUrl
                         attributed[run.range].foregroundColor = muted ? NousTheme.inkMuted : NousTheme.accent
-                        attributed[run.range].backgroundColor = muted
-                            ? inlineCodeBg.opacity(0.55)
-                            : NousTheme.accentSoft
+                        if useBgPill {
+                            attributed[run.range].backgroundColor = muted
+                                ? inlineCodeBg.opacity(0.55)
+                                : NousTheme.accentSoft
+                        } else {
+                            attributed[run.range].underlineStyle = .single
+                        }
                         continue
                     }
                 }
-                attributed[run.range].backgroundColor = muted
-                    ? inlineCodeBg.opacity(0.55)
-                    : inlineCodeBg
-                if run.link != nil {
-                    attributed[run.range].foregroundColor = muted ? NousTheme.inkMuted : NousTheme.accent
-                } else if muted {
-                    attributed[run.range].foregroundColor = NousTheme.inkMuted
+                if useBgPill {
+                    attributed[run.range].backgroundColor = muted
+                        ? inlineCodeBg.opacity(0.55)
+                        : inlineCodeBg
+                    if run.link != nil {
+                        attributed[run.range].foregroundColor = muted ? NousTheme.inkMuted : NousTheme.accent
+                    } else if muted {
+                        attributed[run.range].foregroundColor = NousTheme.inkMuted
+                    }
+                } else {
+                    // Omit backgroundColor on multi-word/long wrappable inline code so CoreText never
+                    // stretches a gray/blue trailing bar to the right edge after soft line wraps.
+                    if run.link != nil {
+                        attributed[run.range].foregroundColor = muted ? NousTheme.inkMuted : NousTheme.accent
+                    } else {
+                        attributed[run.range].foregroundColor = muted ? NousTheme.inkMuted : longInlineCodeInk
+                    }
                 }
             } else {
                 var runFont = style.baseFont
@@ -1395,21 +1428,44 @@ private struct MarkdownDetailsDisclosure<Content: View>: View {
     @State private var isExpanded = false
 
     var body: some View {
-        DisclosureGroup(isExpanded: $isExpanded) {
-            content()
-                .padding(.top, 8)
-                .frame(maxWidth: .infinity, alignment: .leading)
-        } label: {
-            Text(summary)
-                .font(.subheadline.weight(.medium))
-                .foregroundStyle(NousTheme.inkPrimary)
-                .multilineTextAlignment(.leading)
+        VStack(alignment: .leading, spacing: 0) {
+            Button {
+                Haptics.selection()
+                withAnimation(.easeInOut(duration: 0.18)) {
+                    isExpanded.toggle()
+                }
+            } label: {
+                HStack(spacing: 8) {
+                    Text(summary)
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(NousTheme.inkPrimary)
+                        .multilineTextAlignment(.leading)
+                    Spacer(minLength: 8)
+                    Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(NousTheme.inkTertiary)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 10)
+                .frame(minHeight: 40, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if isExpanded {
+                Divider().overlay(NousTheme.hairline)
+                content()
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .transition(.opacity)
+            }
         }
-        .tint(NousTheme.accent)
-        .padding(.horizontal, 12)
-        .padding(.vertical, 9)
+        .clipped()
         .frame(maxWidth: .infinity, alignment: .leading)
         .calmCard(cornerRadius: 12, fill: NousTheme.surface, border: NousTheme.hairline)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("markdown-details-disclosure")
     }
 }
 
@@ -1560,7 +1616,7 @@ private struct MarkdownTableCard: View {
             .background(NousTheme.codeHeaderBackground)
 
             ScrollView(.horizontal, showsIndicators: true) {
-                Grid(alignment: .leading, horizontalSpacing: 0, verticalSpacing: 0) {
+                Grid(alignment: .topLeading, horizontalSpacing: 0, verticalSpacing: 0) {
                     GridRow {
                         ForEach(Array(headers.enumerated()), id: \.offset) { colIdx, title in
                             MarkdownInlineRenderer.render(title, style: .tableHeader(), highlightQuery: highlightQuery)
@@ -1569,12 +1625,21 @@ private struct MarkdownTableCard: View {
                                 .frame(minWidth: 84, maxWidth: 230, alignment: frameAlignment(for: colIdx))
                                 .padding(.horizontal, 10)
                                 .padding(.vertical, 8)
+                                .frame(maxHeight: .infinity, alignment: .top)
+                                .background(NousTheme.surfaceElevated)
+                                .overlay(alignment: .trailing) {
+                                    if colIdx < headers.count - 1 {
+                                        Rectangle()
+                                            .fill(NousTheme.hairline.opacity(0.75))
+                                            .frame(width: 0.5)
+                                    }
+                                }
                                 .textSelection(.enabled)
                         }
                     }
-                    .background(NousTheme.surfaceElevated)
 
                     ForEach(Array(rows.enumerated()), id: \.offset) { rowIdx, row in
+                        let rowFill = rowIdx % 2 == 1 ? NousTheme.surface.opacity(0.72) : NousTheme.cardBackground
                         Divider().overlay(NousTheme.hairline)
                         GridRow {
                             ForEach(Array(row.enumerated()), id: \.offset) { colIdx, cell in
@@ -1584,21 +1649,37 @@ private struct MarkdownTableCard: View {
                                     .frame(minWidth: 84, maxWidth: 230, alignment: frameAlignment(for: colIdx))
                                     .padding(.horizontal, 10)
                                     .padding(.vertical, 7)
+                                    .frame(maxHeight: .infinity, alignment: .top)
+                                    .background(rowFill)
+                                    .overlay(alignment: .trailing) {
+                                        if colIdx < row.count - 1 {
+                                            Rectangle()
+                                                .fill(NousTheme.hairline.opacity(0.55))
+                                                .frame(width: 0.5)
+                                        }
+                                    }
                                     .textSelection(.enabled)
                             }
                         }
-                        .background(rowIdx % 2 == 1 ? NousTheme.surface.opacity(0.65) : NousTheme.cardBackground)
                     }
                 }
                 .padding(.trailing, 14)
             }
             .overlay(alignment: .trailing) {
-                LinearGradient(
-                    colors: [NousTheme.cardBackground.opacity(0), NousTheme.cardBackground.opacity(0.9)],
-                    startPoint: .leading,
-                    endPoint: .trailing
-                )
-                .frame(width: 20)
+                ZStack(alignment: .trailing) {
+                    LinearGradient(
+                        colors: [NousTheme.cardBackground.opacity(0), NousTheme.cardBackground.opacity(0.92)],
+                        startPoint: .leading,
+                        endPoint: .trailing
+                    )
+                    .frame(width: 24)
+                    if headers.count >= 3 {
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 9, weight: .semibold))
+                            .foregroundStyle(NousTheme.inkTertiary.opacity(0.75))
+                            .padding(.trailing, 3)
+                    }
+                }
                 .allowsHitTesting(false)
             }
         }
@@ -1610,11 +1691,11 @@ private struct MarkdownTableCard: View {
     }
 
     private func frameAlignment(for col: Int) -> Alignment {
-        guard col < alignments.count else { return .leading }
+        guard col < alignments.count else { return .topLeading }
         switch alignments[col] {
-        case .leading: return .leading
-        case .center: return .center
-        case .trailing: return .trailing
+        case .leading: return .topLeading
+        case .center: return .top
+        case .trailing: return .topTrailing
         }
     }
 
@@ -1640,6 +1721,7 @@ struct SyntaxCodeBlockCard: View {
     @State private var wrapLines = false
     @State private var copied = false
     @State private var isExpanded = false
+    @State private var showFullscreenSheet = false
 
     private var allLines: [String] {
         code.components(separatedBy: "\n")
@@ -1654,17 +1736,23 @@ struct SyntaxCodeBlockCard: View {
         return allLines.prefix(Self.collapsedPreviewLines).joined(separator: "\n")
     }
 
+    /// Tab-normalized text strictly for rendering (prevents 8-space Tab overflow and false blank
+    /// wrapped lines in Go/Swift/Makefile snippets); clipboard copy always preserves raw `code`.
+    private var displayVisibleCode: String {
+        CodeBlockDisplayHelper.normalizeTabsForDisplay(visibleCode)
+    }
+
     private var isDiff: Bool {
         CodeSyntaxTokenizer.isDiffLanguage(language)
     }
 
     private var highlightedCode: AttributedString {
-        CodeHighlightCache.highlighted(code: visibleCode, language: language)
+        CodeHighlightCache.highlighted(code: displayVisibleCode, language: language)
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 8) {
+            HStack(spacing: 4) {
                 if language.lowercased() == "mermaid" {
                     HStack(spacing: 4) {
                         Image(systemName: "point.3.connected.trianglepath.dotted")
@@ -1691,21 +1779,35 @@ struct SyntaxCodeBlockCard: View {
                         .foregroundStyle(NousTheme.inkTertiary)
                 }
 
-                Spacer()
+                Spacer(minLength: 4)
 
                 Button {
                     Haptics.selection()
                     wrapLines.toggle()
                 } label: {
                     Image(systemName: wrapLines ? "text.alignleft" : "arrow.left.and.right")
-                        .font(.caption2.weight(.medium))
+                        .font(.caption2.weight(.semibold))
                         .foregroundStyle(wrapLines ? NousTheme.accent : NousTheme.inkSecondary)
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 5)
+                        .frame(minWidth: 44, minHeight: 44)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(L10n.t("Toggle line wrap", "切换自动换行"))
+                .accessibilityIdentifier("code-block-wrap-button")
+
+                Button {
+                    Haptics.light()
+                    showFullscreenSheet = true
+                } label: {
+                    Image(systemName: "arrow.up.left.and.arrow.down.right")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(NousTheme.inkSecondary)
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(L10n.t("View code full screen", "全屏查看代码"))
+                .accessibilityIdentifier("code-block-fullscreen-button")
 
                 Button {
                     Haptics.light()
@@ -1715,20 +1817,23 @@ struct SyntaxCodeBlockCard: View {
                     copied = true
                     DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { copied = false }
                 } label: {
-                    Label(
-                        copied ? L10n.t("Copied", "已复制") : L10n.t("Copy", "复制"),
-                        systemImage: copied ? "checkmark" : "doc.on.doc"
-                    )
-                    .font(.caption2.weight(.medium))
+                    HStack(spacing: 4) {
+                        Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                            .font(.caption2.weight(.semibold))
+                        Text(copied ? L10n.t("Copied", "已复制") : L10n.t("Copy", "复制"))
+                            .font(.caption2.weight(.medium))
+                    }
                     .foregroundStyle(copied ? NousTheme.ok : NousTheme.inkSecondary)
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 5)
+                    .padding(.horizontal, 6)
+                    .frame(minWidth: 44, minHeight: 44)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityIdentifier("code-block-copy-button")
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 5)
+            .padding(.leading, 10)
+            .padding(.trailing, 4)
+            .frame(minHeight: 38)
             .background(NousTheme.codeHeaderBackground)
 
             if isDiff {
@@ -1796,11 +1901,14 @@ struct SyntaxCodeBlockCard: View {
             RoundedRectangle(cornerRadius: 12, style: .continuous)
                 .strokeBorder(NousTheme.hairline, lineWidth: 1)
         )
+        .sheet(isPresented: $showFullscreenSheet) {
+            CodeBlockFullscreenSheet(language: language, code: code)
+        }
     }
 
     @ViewBuilder
     private var diffBodyView: some View {
-        let lines = visibleCode.components(separatedBy: "\n")
+        let lines = displayVisibleCode.components(separatedBy: "\n")
         let content = VStack(alignment: .leading, spacing: 0) {
             ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
                 let style = diffLineStyle(for: line)
@@ -1850,6 +1958,78 @@ struct SyntaxCodeBlockCard: View {
             return (NousTheme.danger, NousTheme.danger.opacity(0.12))
         }
         return (NousTheme.inkPrimary, Color.clear)
+    }
+}
+
+private struct CodeBlockFullscreenSheet: View {
+    let language: String
+    let code: String
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var wrapLines = false
+    @State private var copied = false
+
+    private var displayCode: String {
+        CodeBlockDisplayHelper.normalizeTabsForDisplay(code)
+    }
+
+    private var highlighted: AttributedString {
+        CodeHighlightCache.highlighted(code: displayCode, language: language)
+    }
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                if wrapLines {
+                    ScrollView(.vertical, showsIndicators: true) {
+                        Text(highlighted)
+                            .textSelection(.enabled)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(16)
+                    }
+                } else {
+                    ScrollView([.vertical, .horizontal], showsIndicators: true) {
+                        Text(highlighted)
+                            .textSelection(.enabled)
+                            .fixedSize(horizontal: true, vertical: true)
+                            .padding(16)
+                    }
+                }
+            }
+            .background(NousTheme.codeBackground)
+            .navigationTitle(language.isEmpty ? L10n.t("Code", "代码") : language.uppercased())
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItemGroup(placement: .topBarLeading) {
+                    Button {
+                        Haptics.selection()
+                        wrapLines.toggle()
+                    } label: {
+                        Image(systemName: wrapLines ? "text.alignleft" : "arrow.left.and.right")
+                            .foregroundStyle(wrapLines ? NousTheme.accent : NousTheme.inkPrimary)
+                    }
+                    .accessibilityLabel(L10n.t("Toggle line wrap", "切换自动换行"))
+
+                    Button {
+                        Haptics.light()
+                        #if canImport(UIKit)
+                        UIPasteboard.general.string = code
+                        #endif
+                        copied = true
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { copied = false }
+                    } label: {
+                        Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                            .foregroundStyle(copied ? NousTheme.ok : NousTheme.inkPrimary)
+                    }
+                    .accessibilityLabel(L10n.t("Copy code", "复制代码"))
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button(L10n.t("Done", "完成")) { dismiss() }
+                        .accessibilityIdentifier("code-block-fullscreen-done")
+                }
+            }
+        }
     }
 }
 

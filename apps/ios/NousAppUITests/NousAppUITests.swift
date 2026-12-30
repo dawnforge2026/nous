@@ -1170,6 +1170,24 @@ final class NousAppUITests: XCTestCase {
             ensureExists(beginningCap, timeout: 5) || ensureExists(page2Marker, timeout: 3),
             "Consecutive upward scroll pagination should load all earlier pages cleanly without deadlocking"
         )
+
+        // 5. After loading 2+ history pages, grow the composer across multiple lines (container height change)
+        //    to verify 0 main-thread CPU hang, then tap ↓ to verify deterministic scroll-to-bottom with 0 blank screen.
+        let composer = app.descendants(matching: .any)["conversation-composer-input"]
+        XCTAssertTrue(ensureExists(composer, timeout: 4), "Composer input must remain interactive after loading history")
+        composer.tap()
+        composer.typeText("Line 1\nLine 2\nLine 3\nLine 4")
+        XCTAssertTrue(
+            ensureExists(scrollView, timeout: 4),
+            "Multi-line composer growth after multi-page history must never hang the main thread"
+        )
+        if scrollBottomBtn.exists && scrollBottomBtn.isHittable {
+            scrollBottomBtn.tap()
+            XCTAssertTrue(
+                ensureExists(finalMarker, timeout: 6),
+                "Tapping ↓ after multi-page history + multi-line composer must show latest message with zero blank screen"
+            )
+        }
     }
 
     // MARK: - 19. Native Partial Text Selection Sheet (`UITextView`) & Compact Message Footer Action Row

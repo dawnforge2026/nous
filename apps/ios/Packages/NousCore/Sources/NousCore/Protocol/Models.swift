@@ -1119,6 +1119,51 @@ public struct SessionSummary: Codable, Sendable, Equatable, Identifiable {
         return SessionTitleSanitizer.formatFallbackTitle(sessionId: id)
     }
 
+    /// True for contextual sidechat threads (`side_*` ID or `edgeKind == "sidechat"`) that must stay
+    /// isolated from the main Sessions list.
+    public var isSidechatSession: Bool {
+        let lowerId = id.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if lowerId.hasPrefix("side_") { return true }
+        let lowerEdge = edgeKind?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return lowerEdge == "sidechat"
+    }
+
+    /// Sanitized single-line preview for session lists, stripping raw system envelopes
+    /// (`[EXTERNAL_DELEGATION_UPDATE]`, `[SCHEDULED_WAKEUP]`, `[TIER:*]`, etc.).
+    public var displayPreview: String? {
+        for raw in [lastMessagePreview, firstUserPreview] {
+            guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+                continue
+            }
+            let clean = SessionTitleSanitizer.sanitize(trimmed, maxChars: 140)
+            if !clean.isEmpty {
+                return clean
+            }
+        }
+        return nil
+    }
+
+    /// Returns the session plan to display in the bottom floating tray, hiding both stale incomplete
+    /// plans and already-completed (`done == total`) plans on idle/closed sessions.
+    public var activeTrayPlan: SessionPlanSnapshot? {
+        guard let plan = latestPlan, !plan.entries.isEmpty else {
+            return nil
+        }
+        let isIdleOrClosed = status == "idle" || status == "closed"
+        let derived = effectiveDerivedState
+        let isProtectedDerived = derived == .waitingDelegation || derived == .waitingWakeup || derived == .error
+        let done = plan.entries.filter { $0.status == "completed" }.count
+        if isIdleOrClosed && !isProtectedDerived {
+            if done == plan.entries.count {
+                return nil
+            }
+            if turnCount - plan.turnIndex >= 2 {
+                return nil
+            }
+        }
+        return plan
+    }
+
     public var isActiveTurn: Bool {
         status == "running" || status == "awaiting_approval" || status == "checkpointing"
     }

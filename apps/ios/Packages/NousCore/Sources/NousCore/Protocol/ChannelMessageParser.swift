@@ -296,6 +296,14 @@ public enum ChannelMessageParser {
         if lowerSessionSrc.contains("webhook") {
             return .channel(label: "Webhook", sender: senderInfo, chatType: "webhook")
         }
+        // Explicit interactive human/UI origins must never be misclassified as bot delegations
+        // even inside a delegated child session.
+        let humanInteractiveSources: Set<String> = [
+            "human", "user", "web", "ios", "mobile", "cli", "desktop", "ui", "sidechat", "steer", "voice"
+        ]
+        if humanInteractiveSources.contains(lowerSessionSrc) {
+            return .human
+        }
         if isDelegationSession
             || lowerSessionSrc == "delegation"
             || lowerSessionSrc == "bot_delegation"

@@ -180,6 +180,174 @@ public enum ConversationSearchMatcher {
             return ev.id
         }
     }
+
+    /// Returns the first top-level `MarkdownBlock.id` inside `markdown` whose text matches `query`
+    /// (case/diacritic insensitive), enabling block-level scroll targeting inside long assistant replies.
+    public static func firstMatchingBlockId(query: String, inMarkdown markdown: String) -> Int? {
+        let needle = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !needle.isEmpty, !markdown.isEmpty else { return nil }
+        let blocks = MarkdownBlockParser.parse(markdown)
+        for block in blocks {
+            if blockMatches(block, needle: needle) {
+                return block.id
+            }
+        }
+        return nil
+    }
+
+    private static func containsNeedle(_ text: String?, needle: String) -> Bool {
+        guard let text, !text.isEmpty else { return false }
+        return text.range(of: needle, options: [.caseInsensitive, .diacriticInsensitive]) != nil
+    }
+
+    private static func blockMatches(_ block: MarkdownBlock, needle: String) -> Bool {
+        switch block.kind {
+        case .heading(_, let text), .paragraph(let text), .blockquote(let text):
+            return containsNeedle(text, needle: needle)
+        case .blockquoteBlocks(let children), .callout(_, let children):
+            return children.contains { blockMatches($0, needle: needle) }
+        case .details(let summary, let children):
+            return containsNeedle(summary, needle: needle)
+                || children.contains { blockMatches($0, needle: needle) }
+        case .list(let items):
+            return items.contains { item in
+                containsNeedle(item.text, needle: needle)
+                    || item.nestedBlocks.contains { blockMatches($0, needle: needle) }
+            }
+        case .table(let headers, _, let rows):
+            if headers.contains(where: { containsNeedle($0, needle: needle) }) { return true }
+            return rows.contains { row in
+                row.contains { containsNeedle($0, needle: needle) }
+            }
+        case .codeBlock(_, let code):
+            return containsNeedle(code, needle: needle)
+        case .inlineVisual(let title, let html):
+            return containsNeedle(title, needle: needle) || containsNeedle(html, needle: needle)
+        case .outboundDraft(let draft):
+            return containsNeedle(draft.subject, needle: needle)
+                || containsNeedle(draft.body, needle: needle)
+                || containsNeedle(draft.recipient, needle: needle)
+        case .thematicBreak:
+            return false
+        }
+    }
+}
+
+// MARK: - Code Block, Inline Code & Tool Call Display Helpers
+
+public enum CodeBlockDisplayHelper {
+    /// Normalizes hard tabs (`\t`) into spaces strictly for visual rendering so Tab-indented languages
+    /// (Go, Swift, Makefiles) never overflow right margins or produce false blank lines under word-wrap.
+    /// Original raw code should still be preserved for clipboard copy.
+    public static func normalizeTabsForDisplay(_ code: String, tabWidth: Int = 2) -> String {
+        guard code.contains("\t") else { return code }
+        let spaces = String(repeating: " ", count: max(1, tabWidth))
+        return code.replacingOccurrences(of: "\t", with: spaces)
+    }
+}
+
+public enum MarkdownInlineCodeStylePolicy {
+    /// Returns `true` only for short, single-token inline code spans that cannot soft-wrap across lines.
+    /// Long paths or multi-word inline code spans omit `AttributedString.backgroundColor` so CoreText /
+    /// SwiftUI `Text` never paints a solid trailing background bar to the right margin on line wrap.
+    public static func shouldUseBackgroundPill(_ rawCode: String) -> Bool {
+        let cleaned = rawCode.replacingOccurrences(of: "\u{200B}", with: "")
+        guard !cleaned.isEmpty else { return false }
+        if cleaned.count > 22 { return false }
+        if cleaned.contains(where: { $0.isWhitespace || $0.isNewline }) { return false }
+        return true
+    }
+}
+
+public struct ToolCallFilePresentation: Sendable, Equatable {
+    public let primaryTitle: String
+    public let subtitle: String?
+    public let isFilePath: Bool
+
+    public init(primaryTitle: String, subtitle: String?, isFilePath: Bool) {
+        self.primaryTitle = primaryTitle
+        self.subtitle = subtitle
+        self.isFilePath = isFilePath
+    }
+}
+
+public enum ToolCallDisplayHelper {
+    private static let fileToolNames: Set<String> = [
+        "file", "read", "read_file", "view_file", "write", "write_file",
+        "edit", "edit_file", "multiedit", "multi_edit", "patch", "apply_patch",
+        "create_file", "delete_file", "replace_file_content", "list_dir"
+    ]
+
+    /// Unified duration formatting across tool group headers, rows, and inspector sheets:
+    /// `< 1000ms` -> `420ms`, `>= 1000ms` -> `45.5s` / `121.9s`.
+    public static func formatDuration(ms: Int) -> String {
+        guard ms > 0 else { return "" }
+        if ms >= 1000 {
+            return String(format: "%.1fs", Double(ms) / 1000.0)
+        }
+        return "\(ms)ms"
+    }
+
+    /// Formats a tool call row so file operations prominently show the file's basename as primary title
+    /// and its parent directory as middle-truncatable subtitle instead of `File ../../../../../...`.
+    public static func formatRow(name: String, summary: String?) -> ToolCallFilePresentation {
+        let trimmedSummary = summary?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !trimmedSummary.isEmpty else {
+            return ToolCallFilePresentation(primaryTitle: name, subtitle: nil, isFilePath: false)
+        }
+
+        let lowerName = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let isFileNamedTool = fileToolNames.contains(lowerName)
+            || lowerName.hasSuffix("_file")
+            || lowerName.hasPrefix("file_")
+
+        // Extract a candidate path if the tool is file-related OR summary looks like a clean file path
+        let candidatePath = extractPath(from: trimmedSummary, requireFileTool: !isFileNamedTool)
+        if let path = candidatePath {
+            let normalized = path.replacingOccurrences(of: "\\", with: "/")
+            let parts = normalized.split(separator: "/", omittingEmptySubsequences: true)
+            if let last = parts.last, !last.isEmpty, last != "." && last != ".." {
+                let basename = String(last)
+                let parentParts = parts.dropLast()
+                let parentPath: String? = {
+                    guard !parentParts.isEmpty else { return nil }
+                    let joined = parentParts.joined(separator: "/")
+                    return normalized.hasPrefix("/") ? "/\(joined)" : joined
+                }()
+                let subtitle: String? = {
+                    if let parentPath, !parentPath.isEmpty {
+                        return "\(name) · \(parentPath)"
+                    }
+                    return name
+                }()
+                return ToolCallFilePresentation(primaryTitle: basename, subtitle: subtitle, isFilePath: true)
+            }
+        }
+
+        return ToolCallFilePresentation(primaryTitle: name, subtitle: trimmedSummary, isFilePath: false)
+    }
+
+    private static func extractPath(from summary: String, requireFileTool: Bool) -> String? {
+        // Strip optional leading verb like "Read " or "Edit "
+        var candidate = summary
+        if !requireFileTool {
+            let prefixes = ["read ", "edit ", "write ", "view ", "file ", "open ", "create ", "delete "]
+            let lower = candidate.lowercased()
+            for p in prefixes where lower.hasPrefix(p) {
+                candidate = String(candidate.dropFirst(p.count)).trimmingCharacters(in: .whitespaces)
+                break
+            }
+        }
+        // Reject multi-word shell commands or URLs
+        if candidate.contains(" ") || candidate.contains("\n") { return nil }
+        if candidate.hasPrefix("http://") || candidate.hasPrefix("https://") { return nil }
+        guard candidate.contains("/") || candidate.contains("\\") else { return nil }
+        // Strip optional :line suffix
+        if let colonRange = candidate.range(of: #":\d+(?:-\d+)?$"#, options: .regularExpression) {
+            candidate = String(candidate[..<colonRange.lowerBound])
+        }
+        return candidate.isEmpty ? nil : candidate
+    }
 }
 
 // MARK: - Deterministic Markdown Transcript Exporter & Secret Redactor
