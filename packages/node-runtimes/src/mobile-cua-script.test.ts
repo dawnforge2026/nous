@@ -749,6 +749,27 @@ describe("Mobile CUA Sandboxed Code-Mode Script Runner & Bridge Security", () =>
     expect(bridge.getReplPoolSize()).toBe(1);
     await new Promise((r) => setTimeout(r, 220));
     expect(bridge.getReplPoolSize()).toBe(0);
+
+    // Top-level function declarations followed by same-line statements, object default params, or next-line IIFE parse cleanly and persist across turns
+    const fnSingleLine = await bridge.script({
+      deviceId: "emulator-5554",
+      replSessionId: "sess-fn",
+      script: `const counter = 41; function inc(n) { return n + 1; } return inc(counter);`,
+      finalObserve: "none",
+    });
+    expect(fnSingleLine.ok).toBe(true);
+    expect(fnSingleLine.result).toBe(42);
+
+    const fnNextLineIife = await bridge.script({
+      deviceId: "emulator-5554",
+      replSessionId: "sess-fn",
+      script: `let iifeVal = 0;\nfunction addOpt(opts = { a: 2 }) { if (opts.a) { return inc(opts.a); } return 0; }\n(async () => { iifeVal = addOpt(); })()\nreturn iifeVal;`,
+      finalObserve: "none",
+    });
+    expect(fnNextLineIife.ok).toBe(true);
+    expect(fnNextLineIife.replReused).toBe(true);
+    expect(fnNextLineIife.result).toBe(3);
+
     await bridge.dispose();
   });
 });

@@ -138,6 +138,8 @@ export function rewriteTopLevelBindingsForRepl(script: string): string {
   let parenDepth = 0;
   let bracketDepth = 0;
   let atStmtStart = true;
+  let inRewrittenFnDecl = false;
+  let seenFnBodyOpenBrace = false;
 
   const isIdentStart = (ch: string): boolean => /[A-Za-z_$]/.test(ch);
   const isIdentPart = (ch: string): boolean => /[A-Za-z0-9_$]/.test(ch);
@@ -307,6 +309,8 @@ export function rewriteTopLevelBindingsForRepl(script: string): string {
           out += `globalThis.${fnName} = ${asyncPart}function ${fnName}(`;
           i += fnMatch[0].length;
           parenDepth += 1;
+          inRewrittenFnDecl = true;
+          seenFnBodyOpenBrace = false;
           atStmtStart = false;
           continue;
         }
@@ -315,10 +319,23 @@ export function rewriteTopLevelBindingsForRepl(script: string): string {
 
     out += ch;
     if (ch === "{") {
+      if (inRewrittenFnDecl && !seenFnBodyOpenBrace && parenDepth === 0 && braceDepth === 0) {
+        seenFnBodyOpenBrace = true;
+      }
       braceDepth += 1;
       atStmtStart = false;
     } else if (ch === "}") {
       braceDepth = Math.max(0, braceDepth - 1);
+      if (inRewrittenFnDecl && seenFnBodyOpenBrace && parenDepth === 0 && braceDepth === 0) {
+        inRewrittenFnDecl = false;
+        seenFnBodyOpenBrace = false;
+        // Terminate rewritten function expression so same-line statements and next-line `(`/`[` parse cleanly
+        let peek = i + 1;
+        while (peek < len && (script[peek] === " " || script[peek] === "\t")) peek += 1;
+        if (script[peek] !== ";") {
+          out += ";";
+        }
+      }
       atStmtStart = braceDepth === 0 && parenDepth === 0 && bracketDepth === 0;
     } else if (ch === "(") {
       parenDepth += 1;

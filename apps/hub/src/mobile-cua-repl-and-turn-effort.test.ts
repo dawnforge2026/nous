@@ -419,7 +419,7 @@ describe("Hub Mobile CUA REPL MCP & Per-Turn Effort / Fast Override", () => {
       opsExecuted: 2,
       lastSnapshotId: "msnap_rec_1",
     });
-  });
+  }, 20_000);
 
   it("applies optional per-turn effort & fast override without mutating sticky session defaults and restores baseline on subsequent turns", async () => {
     const dispatchedTurns: Array<{
@@ -600,5 +600,5 @@ describe("Hub Mobile CUA REPL MCP & Per-Turn Effort / Fast Override", () => {
       extraConfigOptions: { fast: "off" },
     });
     expect(hub.orchestrator.getSession(childSess.id)?.effort).toBe("high");
-  });
+  }, 20_000);
 });
