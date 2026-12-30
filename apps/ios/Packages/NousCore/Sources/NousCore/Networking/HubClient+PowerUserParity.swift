@@ -99,6 +99,64 @@ public extension SyncEngine {
         return result
     }
 
+    /// Commits changes in a Git worktree on the specified node (non-force, respects Git hooks).
+    func commitWorktree(
+        nodeId: String,
+        worktreePath: String,
+        message: String,
+        stageAll: Bool = true
+    ) async throws -> WorktreeCommitResult {
+        let trimmedMsg = message.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedMsg.isEmpty else {
+            throw WorktreeShipError.emptyCommitMessage
+        }
+        let escapedNode = Self.escapePathSegment(nodeId)
+        return try await executeWithRevocationGuard { transport in
+            try await transport.requestJSON(
+                method: "POST",
+                path: "/api/v1/nodes/\(escapedNode)/worktrees/commit",
+                body: WorktreeCommitRequest(
+                    worktreePath: worktreePath,
+                    message: trimmedMsg,
+                    stageAll: stageAll
+                ),
+                idempotencyKey: UUID().uuidString,
+                as: WorktreeCommitResult.self,
+                timeoutSeconds: 60
+            )
+        }
+    }
+
+    /// Pushes commits from a Git worktree to remote (strictly non-force).
+    func pushWorktree(
+        nodeId: String,
+        worktreePath: String,
+        remote: String = "origin",
+        branch: String? = nil,
+        setUpstream: Bool = true
+    ) async throws -> WorktreePushResult {
+        if let branch = branch?.trimmingCharacters(in: .whitespacesAndNewlines), branch.hasPrefix("+") {
+            throw WorktreeShipError.forcePushForbidden
+        }
+        let escapedNode = Self.escapePathSegment(nodeId)
+        let cleanBranch = branch?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return try await executeWithRevocationGuard { transport in
+            try await transport.requestJSON(
+                method: "POST",
+                path: "/api/v1/nodes/\(escapedNode)/worktrees/push",
+                body: WorktreePushRequest(
+                    worktreePath: worktreePath,
+                    remote: remote,
+                    branch: (cleanBranch?.isEmpty == false ? cleanBranch : nil),
+                    setUpstream: setUpstream
+                ),
+                idempotencyKey: UUID().uuidString,
+                as: WorktreePushResult.self,
+                timeoutSeconds: 60
+            )
+        }
+    }
+
     // MARK: 2. Fleet Provider Quota, Cost Budgets & CLI Versions
 
     func fetchProviderQuota(
@@ -420,6 +478,78 @@ public extension MultiHubStore {
             setLastErrorMessage(error.localizedDescription)
             return false
         }
+    }
+
+    /// Face-ID-gated (when biometric guard enabled) 1-tap Commit & Non-Force Push from mobile Diff view.
+    func commitAndPushWorktree(
+        nodeId: String,
+        worktreePath: String,
+        message: String,
+        branch: String? = nil,
+        remote: String = "origin"
+    ) async throws -> WorktreeCommitAndPushResult {
+        let trimmedPath = worktreePath.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedNode = nodeId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedNode.isEmpty, !trimmedPath.isEmpty else {
+            throw WorktreeShipError.missingNodeOrWorktree
+        }
+        let trimmedMsg = message.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedMsg.isEmpty else {
+            throw WorktreeShipError.emptyCommitMessage
+        }
+        if let b = branch?.trimmingCharacters(in: .whitespacesAndNewlines), b.hasPrefix("+") {
+            throw WorktreeShipError.forcePushForbidden
+        }
+
+        if requireFaceIdForHardL2 {
+            let auth = await sharedBiometricGuard.authorizeHardL2Approval(
+                reason: "Authorize committing and pushing changes on \(branch ?? "current branch")"
+            )
+            switch auth {
+            case .authenticated, .unavailableFallbackAllowed:
+                break
+            case .cancelled:
+                throw WorktreeShipError.biometricCancelled("Biometric authentication cancelled.")
+            case .failed(let detail):
+                throw WorktreeShipError.biometricCancelled(detail)
+            }
+        }
+
+        if isShowcaseMode {
+            let targetBranch = (branch?.isEmpty == false ? branch! : "feat/ios-wave3b2-overhaul")
+            return WorktreeCommitAndPushResult(
+                commit: WorktreeCommitResult(
+                    commitSha: "a1b2c3d4e5f678901234567890abcdef12345678",
+                    shortSha: "a1b2c3d",
+                    branch: targetBranch,
+                    summary: "[\(targetBranch) a1b2c3d] \(trimmedMsg)"
+                ),
+                push: WorktreePushResult(
+                    remote: remote,
+                    branch: targetBranch,
+                    summary: "Pushed \(targetBranch) to \(remote)"
+                )
+            )
+        }
+
+        guard let engine = sharedEngine else {
+            throw HubTransportError.disconnected("Hub is not connected")
+        }
+        let commitRes = try await engine.commitWorktree(
+            nodeId: trimmedNode,
+            worktreePath: trimmedPath,
+            message: trimmedMsg,
+            stageAll: true
+        )
+        let pushBranch = (branch?.isEmpty == false ? branch : (commitRes.branch.isEmpty ? nil : commitRes.branch))
+        let pushRes = try await engine.pushWorktree(
+            nodeId: trimmedNode,
+            worktreePath: trimmedPath,
+            remote: remote,
+            branch: pushBranch,
+            setUpstream: true
+        )
+        return WorktreeCommitAndPushResult(commit: commitRes, push: pushRes)
     }
 
     // MARK: 2. Fleet Provider Quota, Cost Budgets & CLI Versions

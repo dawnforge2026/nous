@@ -1,9 +1,143 @@
 import NousCore
 import SwiftUI
 
+/// Compact entry row in `FleetView`'s Overview Strip leading to the consolidated
+/// `FleetObservatorySpendView` (Provider Plan Quota, Cost Budgets & CLI Updates).
+struct FleetSpendAndQuotaDrilldownRow: View {
+    let glance: FleetQuotaGlanceSnapshot
+
+    private var quotaCount: Int {
+        glance.quota?.readings.count ?? 0
+    }
+
+    private var dailySpend: Double {
+        glance.budgets?.totalDailySpendUsd ?? 0
+    }
+
+    private var outdatedCliCount: Int {
+        glance.cliVersions?.totalOutdated
+            ?? (glance.cliVersions?.nodes ?? []).reduce(0) { $0 + $1.outdatedCount }
+    }
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "chart.bar.xaxis.ascending.badge.clock")
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(NousTheme.ok)
+                .frame(width: 26, height: 26)
+                .background(NousTheme.ok.opacity(0.14), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+
+            VStack(alignment: .leading, spacing: 1) {
+                Text(L10n.t("Quota, Spend & CLI Updates", "额度、成本预算与 CLI 更新"))
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(NousTheme.inkPrimary)
+                Text(subtitleText)
+                    .font(.caption)
+                    .foregroundStyle(NousTheme.inkSecondary)
+                    .lineLimit(1)
+            }
+
+            Spacer(minLength: 4)
+
+            if outdatedCliCount > 0 {
+                Text(L10n.t("\(outdatedCliCount) CLI", "\(outdatedCliCount) 待更"))
+                    .font(.caption2.monospacedDigit().weight(.bold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2.5)
+                    .background(NousTheme.warnButtonBg, in: Capsule())
+            } else if dailySpend > 0 {
+                Text(String(format: "$%.2f", dailySpend))
+                    .font(.caption2.monospacedDigit().weight(.semibold))
+                    .foregroundStyle(NousTheme.inkSecondary)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2.5)
+                    .background(NousTheme.surfaceElevated, in: Capsule())
+            }
+        }
+        .padding(.vertical, 3)
+        .accessibilityElement(children: .combine)
+    }
+
+    private var subtitleText: String {
+        var parts: [String] = []
+        if quotaCount > 0 {
+            parts.append(L10n.t("\(quotaCount) providers", "\(quotaCount) 个服务商"))
+        }
+        if dailySpend > 0 {
+            parts.append(L10n.t(String(format: "$%.2f today", dailySpend), String(format: "今日 $%.2f", dailySpend)))
+        }
+        if outdatedCliCount > 0 {
+            parts.append(L10n.t("\(outdatedCliCount) CLI update(s)", "\(outdatedCliCount) 个 CLI 可更新"))
+        }
+        if parts.isEmpty {
+            return L10n.t("Provider plan quotas, budgets & node CLI health", "查看服务商额度、预算预警与节点 CLI 版本")
+        }
+        return parts.joined(separator: " · ")
+    }
+}
+
+/// Consolidated Observatory & Spend drill-down view pushed from `FleetView`.
+struct FleetObservatorySpendView: View {
+    @Bindable var store: MultiHubStore
+    @Binding var glance: FleetQuotaGlanceSnapshot
+    @Binding var isRefreshingQuota: Bool
+    let onRefreshQuota: () async -> Void
+    let onOpenObservatorySheet: () -> Void
+
+    private var hasAnyData: Bool {
+        let hasQuota = !(glance.quota?.readings.isEmpty ?? true)
+        let hasBudgets = glance.budgets.map { !($0.budgets.filter(\.enabled).isEmpty) || $0.totalDailySpendUsd > 0 || $0.totalMonthlySpendUsd > 0 } ?? false
+        let hasCli = !(glance.cliVersions?.nodes.filter { $0.outdatedCount > 0 }.isEmpty ?? true)
+        return hasQuota || hasBudgets || hasCli
+    }
+
+    var body: some View {
+        List {
+            Section {
+                FleetObservatorySummaryCard(store: store) {
+                    onOpenObservatorySheet()
+                }
+                .listRowBackground(NousTheme.cardBackground)
+            } header: {
+                Text(L10n.t("Observatory & Anomalies", "观测台与异常分诊"))
+                    .font(.caption.weight(.semibold))
+            }
+
+            if hasAnyData {
+                FleetQuotaSectionView(
+                    glance: glance,
+                    isRefreshingQuota: isRefreshingQuota,
+                    onRefreshQuota: onRefreshQuota
+                )
+            } else {
+                Section {
+                    ContentUnavailableView(
+                        L10n.t("No Quota or Budget Data Yet", "暂无额度或预算数据"),
+                        systemImage: "chart.bar",
+                        description: Text(L10n.t(
+                            "Pull down to refresh provider plan quotas, cost budgets, and CLI versions.",
+                            "下拉刷新以获取最新的服务商额度、成本预算与 CLI 版本状态。"
+                        ))
+                    )
+                    .listRowBackground(Color.clear)
+                }
+            }
+        }
+        .listStyle(.insetGrouped)
+        .nousGroupedFormStyle()
+        .navigationTitle(L10n.t("Observatory & Spend", "观测与成本"))
+        .navigationBarTitleDisplayMode(.inline)
+        .refreshable {
+            glance = await store.fetchFleetQuotaGlance(refreshCli: true)
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("fleet-observatory-spend-view")
+    }
+}
+
 /// Fleet Provider Plan Quota, Active Cost Budgets & Outdated CLI Versions Glance.
-/// Pure, data-driven sections embedded cleanly inside `FleetView`'s `List`
-/// (data loading is hosted on `FleetView`'s mounted `List` so `.task` always fires).
+/// Pure, data-driven sections embedded cleanly inside `FleetObservatorySpendView`.
 struct FleetQuotaSectionView: View {
     let glance: FleetQuotaGlanceSnapshot
     let isRefreshingQuota: Bool

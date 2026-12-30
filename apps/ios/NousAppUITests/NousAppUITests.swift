@@ -295,11 +295,33 @@ final class NousAppUITests: XCTestCase {
         XCTAssertTrue(ensureExists(dailyPreset, timeout: 3), "Daily 09:00 preset should appear in Recurring mode")
         dailyPreset.tap()
 
+        // Expand Advanced Cron disclosure to verify raw expression field
+        let advancedDisclosure = app.buttons["cron-advanced-disclosure"]
+        let advancedText = app.staticTexts["Advanced Cron"]
+        if !app.textFields["cron-editor-expr-field"].exists {
+            if advancedDisclosure.exists && advancedDisclosure.isHittable {
+                advancedDisclosure.tap()
+            } else if advancedText.exists {
+                advancedText.tap()
+            }
+        }
+
         let exprField = app.textFields["cron-editor-expr-field"]
-        XCTAssertTrue(exprField.exists, "Cron expression field should exist")
+        XCTAssertTrue(ensureExists(exprField, timeout: 3), "Cron expression field should exist inside Advanced Cron disclosure")
         XCTAssertEqual(exprField.value as? String, "0 9 * * *", "Selecting Daily 09:00 preset should fill '0 9 * * *'")
 
-        XCTAssertTrue(app.textFields["cron-editor-title-field"].exists, "Schedule title field should appear")
+        let titleField = app.textFields["cron-editor-title-field"]
+        for _ in 0..<3 where !titleField.exists {
+            scrollDown(app)
+        }
+        XCTAssertTrue(ensureExists(titleField, timeout: 3), "Schedule title field should appear")
+
+        let promptField = app.textFields["cron-editor-prompt-field"].exists
+            ? app.textFields["cron-editor-prompt-field"]
+            : app.textViews["cron-editor-prompt-field"]
+        for _ in 0..<3 where !promptField.exists {
+            scrollDown(app)
+        }
         XCTAssertTrue(
             app.textFields["cron-editor-prompt-field"].exists || app.textViews["cron-editor-prompt-field"].exists,
             "Prompt field should appear"
@@ -308,23 +330,21 @@ final class NousAppUITests: XCTestCase {
 
         app.buttons["cron-editor-cancel-button"].tap()
 
-        // Part C: Open Settings from Fleet & verify Appearance, Bark E2EE, Quiet Hours & Paired Device Revoke
-        let settingsButton = app.buttons["fleet-open-settings-button"]
-        for _ in 0..<4 where !settingsButton.isHittable {
-            scrollDown(app)
-        }
-        XCTAssertTrue(ensureExists(settingsButton, timeout: 3), "Settings entry button should exist in Fleet")
+        // Part C: Open Settings from Fleet toolbar (duplicate bottom Hub & Security row removed) & verify Appearance, Bark E2EE, Quiet Hours & Paired Device Revoke
+        let settingsButton = app.buttons["fleet-toolbar-settings-button"]
+        XCTAssertTrue(ensureExists(settingsButton, timeout: 4), "Toolbar Settings entry button should exist in Fleet")
         settingsButton.tap()
 
         let appearancePicker = app.descendants(matching: .any)["settings-appearance-picker"]
         XCTAssertTrue(ensureExists(appearancePicker, timeout: 4), "Appearance segmented picker should appear in Settings")
 
-        // Open extracted Self-Hosted Bark Push sub-view
+        // Drill into Notifications -> Self-Hosted Bark Push sub-view
+        let notificationsRow = app.buttons["settings-notifications-row"]
+        XCTAssertTrue(ensureExists(notificationsRow, timeout: 4), "Notifications drill-down row should appear in Settings")
+        notificationsRow.tap()
+
         let barkRow = app.buttons["settings-bark-status-row"]
-        for _ in 0..<4 where !barkRow.isHittable {
-            scrollDown(app)
-        }
-        XCTAssertTrue(ensureExists(barkRow, timeout: 4), "Self-Hosted Bark Push NavigationLink row should appear in Settings")
+        XCTAssertTrue(ensureExists(barkRow, timeout: 4), "Self-Hosted Bark Push NavigationLink row should appear in Notifications")
         barkRow.tap()
 
         // Expand AES-256-CBC Encryption DisclosureGroup and verify 32-char Key Generation, Reveal, Copy & Clear
@@ -373,11 +393,25 @@ final class NousAppUITests: XCTestCase {
         }
         XCTAssertTrue(ensureExists(bypassToggle, timeout: 3), "Hard L2 bypass DND toggle should appear when Quiet Hours is enabled")
 
-        // Navigate back to root Settings sheet to verify Paired Devices & Revoke guard
+        // Navigate back from Bark (triggering unsaved-changes guard -> Discard) -> Notifications -> Settings -> Security & Approvals
+        let unsavedBack = app.buttons["settings-bark-unsaved-back-button"]
+        if unsavedBack.exists {
+            unsavedBack.tap()
+            let discardBtn = app.buttons["Discard Changes"]
+            XCTAssertTrue(ensureExists(discardBtn, timeout: 4), "Unsaved changes guard should prompt Discard Changes")
+            discardBtn.tap()
+        } else {
+            app.navigationBars.buttons.element(boundBy: 0).tap()
+        }
+        // Back from Notifications to root Settings
         app.navigationBars.buttons.element(boundBy: 0).tap()
 
+        let securityRow = app.buttons["settings-security-approvals-row"]
+        XCTAssertTrue(ensureExists(securityRow, timeout: 4), "Security & Approvals drill-down row should appear in Settings")
+        securityRow.tap()
+
         let revokeOtherButton = app.buttons["settings-revoke-device-dev_ipad_studio"]
-        for _ in 0..<5 where !revokeOtherButton.isHittable {
+        for _ in 0..<4 where !revokeOtherButton.isHittable {
             scrollDown(app)
         }
         XCTAssertTrue(ensureExists(revokeOtherButton, timeout: 3), "Other paired device should display Revoke button")
@@ -680,28 +714,32 @@ final class NousAppUITests: XCTestCase {
         app.buttons["session-diff-done-button"].tap()
         XCTAssertTrue(diffSheet.waitForNonExistence(timeout: 4), "SessionDiffSheetView should dismiss")
 
-        // 2. Fleet -> Provider Plan Quota (built-in + custom), Cost Budgets & Outdated CLI Glance
+        // 2. Fleet -> Observatory & Spend drill-down (Provider Plan Quota, Cost Budgets & Outdated CLI Glance)
         let fleetApp = launchShowcase(route: "fleet")
         let fleetList = fleetApp.descendants(matching: .any)["fleet-list"]
         XCTAssertTrue(ensureExists(fleetList, timeout: 8), "Fleet list should load")
 
+        let spendDrilldown = fleetApp.buttons["fleet-observatory-spend-row"]
+        XCTAssertTrue(ensureExists(spendDrilldown, timeout: 5), "Observatory & Spend drill-down row should appear in Fleet Overview Strip")
+        spendDrilldown.tap()
+
         let codexCard = fleetApp.descendants(matching: .any)["fleet-quota-card-codex"]
-        for _ in 0..<4 where !codexCard.exists {
+        for _ in 0..<3 where !codexCard.exists {
             scrollDown(fleetApp)
         }
-        XCTAssertTrue(ensureExists(codexCard, timeout: 5), "Built-in Codex provider quota card should appear in Fleet")
+        XCTAssertTrue(ensureExists(codexCard, timeout: 5), "Built-in Codex provider quota card should appear in Observatory & Spend")
 
         let customCard = fleetApp.descendants(matching: .any)["fleet-quota-card-openrouter-team"]
         for _ in 0..<2 where !customCard.exists {
             scrollDown(fleetApp)
         }
-        XCTAssertTrue(ensureExists(customCard, timeout: 4), "Custom quota provider card should appear in Fleet")
+        XCTAssertTrue(ensureExists(customCard, timeout: 4), "Custom quota provider card should appear in Observatory & Spend")
 
         let budgetRow = fleetApp.descendants(matching: .any)["fleet-budget-row-budget_global_daily"]
         for _ in 0..<3 where !budgetRow.exists {
             scrollDown(fleetApp)
         }
-        XCTAssertTrue(ensureExists(budgetRow, timeout: 4), "Cost budget row should appear in Fleet")
+        XCTAssertTrue(ensureExists(budgetRow, timeout: 4), "Cost budget row should appear in Observatory & Spend")
     }
 
     // MARK: - 12. Multi-Lane Race (Arena) Viewer, Blind-Mode Reveal & Winner Picker
@@ -721,21 +759,31 @@ final class NousAppUITests: XCTestCase {
             "Provider/model identity MUST remain hidden while Blind Mode is unrevealed"
         )
 
-        // Tap Reveal Models button -> real model & label should appear
-        let revealButton = app.buttons["race-arena-reveal-button"]
-        XCTAssertTrue(ensureExists(revealButton, timeout: 4), "Reveal Models button should appear when blind & unrevealed")
+        // Open trailing `...` Race Actions menu -> tap Reveal Models -> real model & label should appear
+        let moreMenu = app.buttons["race-arena-more-menu"]
+        XCTAssertTrue(ensureExists(moreMenu, timeout: 4), "Trailing Race Actions menu should appear")
+        moreMenu.tap()
+
+        let revealButton = app.buttons["race-arena-reveal-button"].waitForExistence(timeout: 2)
+            ? app.buttons["race-arena-reveal-button"]
+            : app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "Reveal")).firstMatch
+        XCTAssertTrue(ensureExists(revealButton, timeout: 4), "Reveal Models button should appear in Race Actions menu when blind & unrevealed")
         revealButton.tap()
 
         let revealedModel = app.staticTexts["race-arena-lane-model-lane_a"]
         XCTAssertTrue(ensureExists(revealedModel, timeout: 4), "Revealing Blind Mode should display model/provider summary")
-        XCTAssertFalse(revealButton.exists, "Reveal button should disappear after models are revealed")
 
-        // Pick Winner confirmation dialog & Cancel Race button presence
-        let cancelButton = app.buttons["race-arena-cancel-button"]
-        XCTAssertTrue(cancelButton.exists, "Cancel Race button should be visible while race is running")
+        // Verify Cancel Race remains available inside Race Actions menu while race is running
+        moreMenu.tap()
+        let cancelButton = app.buttons["race-arena-cancel-button"].waitForExistence(timeout: 2)
+            ? app.buttons["race-arena-cancel-button"]
+            : app.buttons["取消竞赛"]
+        XCTAssertTrue(ensureExists(cancelButton, timeout: 3), "Cancel Race button should be visible inside Race Actions menu while race is running")
+        // Dismiss menu by tapping the sheet title area
+        app.navigationBars.firstMatch.tap()
 
         let pickWinnerButton = app.buttons["race-arena-pick-winner-button"]
-        XCTAssertTrue(pickWinnerButton.exists, "Pick Winner button should be visible for active lane")
+        XCTAssertTrue(ensureExists(pickWinnerButton, timeout: 4), "Single crisp Pick Winner CTA should be visible for active lane")
         pickWinnerButton.tap()
 
         let confirmPick = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "选定")).firstMatch
@@ -835,39 +883,50 @@ final class NousAppUITests: XCTestCase {
         let scanBanner = app.descendants(matching: .any)["observatory-scan-banner"]
         XCTAssertTrue(ensureExists(scanBanner, timeout: 4), "Scan result banner should appear after Scan Now")
 
-        // Filter to Critical and acknowledge warning anomaly after resetting severity filter
-        let criticalFilter = app.buttons["observatory-severity-filter-critical"]
-        XCTAssertTrue(criticalFilter.exists, "Critical severity filter should appear")
+        // Filter to Critical via Severity menu, then reset to All and triage warning anomaly
+        let severityMenu = app.buttons["observatory-severity-menu"]
+        XCTAssertTrue(ensureExists(severityMenu, timeout: 4), "Trailing Severity filter menu should appear")
+        severityMenu.tap()
+        let criticalFilter = app.buttons["observatory-severity-filter-critical"].waitForExistence(timeout: 2)
+            ? app.buttons["observatory-severity-filter-critical"]
+            : app.buttons["Critical"]
+        XCTAssertTrue(ensureExists(criticalFilter, timeout: 3), "Critical severity option should appear in menu")
         criticalFilter.tap()
+
         let criticalCard = app.descendants(matching: .any)["observatory-anomaly-card-anom_tool_loop_01"]
         XCTAssertTrue(ensureExists(criticalCard, timeout: 4), "Critical anomaly card should be visible")
         XCTAssertFalse(app.descendants(matching: .any)["observatory-anomaly-card-anom_cache_drop_02"].exists, "Warning anomaly should be filtered out under Critical filter")
 
-        let allSeverityFilter = app.buttons["observatory-severity-filter-all"]
+        severityMenu.tap()
+        let allSeverityFilter = app.buttons["observatory-severity-filter-all"].waitForExistence(timeout: 2)
+            ? app.buttons["observatory-severity-filter-all"]
+            : app.buttons["All"]
         allSeverityFilter.tap()
+
         let warningCard = app.descendants(matching: .any)["observatory-anomaly-card-anom_cache_drop_02"]
         for _ in 0..<2 where !warningCard.isHittable {
             scrollDown(app)
         }
         XCTAssertTrue(ensureExists(warningCard, timeout: 4), "Warning anomaly should reappear under All severity")
 
-        // 1-tap Acknowledge on warning anomaly (moves out of Open filter)
+        // 1-tap Acknowledge then Resolve warning anomaly (moves out of Open segment into Resolved)
         let ackWarningBtn = app.buttons["observatory-ack-anom_cache_drop_02"]
         XCTAssertTrue(ensureExists(ackWarningBtn, timeout: 3), "Ack button should appear on open anomaly")
         ackWarningBtn.tap()
-        XCTAssertTrue(warningCard.waitForNonExistence(timeout: 3), "Acknowledged anomaly should leave Open filter")
 
-        // Verify it appears under Acknowledged filter and can be Resolved
-        let ackFilter = app.buttons["observatory-status-filter-acknowledged"]
-        ackFilter.tap()
-        XCTAssertTrue(ensureExists(warningCard, timeout: 4), "Acknowledged anomaly should appear under Ack filter")
         let resolveWarningBtn = app.buttons["observatory-resolve-anom_cache_drop_02"]
         XCTAssertTrue(ensureExists(resolveWarningBtn, timeout: 3), "Resolve button should appear on acknowledged anomaly")
         resolveWarningBtn.tap()
-        XCTAssertTrue(warningCard.waitForNonExistence(timeout: 3), "Resolved anomaly should leave Ack filter")
+        XCTAssertTrue(warningCard.waitForNonExistence(timeout: 3), "Resolved anomaly should leave Open segment")
 
-        // Return to Open filter and Jump to Session from critical anomaly
-        app.buttons["observatory-status-filter-open"].tap()
+        // Verify it appears under Resolved segment
+        let statusPicker = app.segmentedControls["observatory-status-picker"]
+        XCTAssertTrue(ensureExists(statusPicker, timeout: 3), "Segmented status picker (Open | Resolved | All) should appear")
+        statusPicker.buttons.element(boundBy: 1).tap()
+        XCTAssertTrue(ensureExists(warningCard, timeout: 4), "Resolved anomaly should appear under Resolved segment")
+
+        // Return to Open segment and Jump to Session from critical anomaly
+        statusPicker.buttons.element(boundBy: 0).tap()
         let jumpBtn = app.buttons["observatory-jump-session-anom_tool_loop_01"]
         XCTAssertTrue(ensureExists(jumpBtn, timeout: 4), "Jump to Session button should appear on critical anomaly")
         jumpBtn.tap()
@@ -1151,10 +1210,10 @@ final class NousAppUITests: XCTestCase {
         XCTAssertTrue(ensureExists(botCardRow, timeout: 4), "Bot-scoped memory card should appear under Bot filter")
         XCTAssertFalse(app.buttons["memory-card-row-code.style-conventions"].exists, "Global card should be hidden under Bot filter")
 
-        // Reset to All and search by keyword
+        // Reset to All and search by keyword via native .searchable()
         app.buttons["memory-scope-all"].tap()
-        let searchField = app.textFields["memory-cards-search-field"]
-        XCTAssertTrue(ensureExists(searchField, timeout: 3), "Keyword search field should exist")
+        let searchField = app.searchFields.firstMatch
+        XCTAssertTrue(ensureExists(searchField, timeout: 4), "Native .searchable() search field should exist")
         searchField.tap()
         searchField.typeText("headless")
 
@@ -1176,12 +1235,18 @@ final class NousAppUITests: XCTestCase {
 
         // Clear search & verify deleted card is gone
         XCTAssertTrue(ensureExists(searchField, timeout: 4), "Should return to memory cards list after deletion")
-        app.buttons["Clear search"].tap()
+        if searchField.buttons["Clear text"].exists {
+            searchField.buttons["Clear text"].tap()
+        }
+        let cancelSearchBtn = app.buttons["Cancel"]
+        if cancelSearchBtn.exists && cancelSearchBtn.isHittable {
+            cancelSearchBtn.tap()
+        }
         XCTAssertFalse(app.buttons["memory-card-row-sim.headless-verify"].exists, "Deleted card should no longer appear in list")
 
         // Create a new card via + button with validation
         let addButton = app.buttons["memory-cards-add-button"]
-        XCTAssertTrue(addButton.exists, "Add Memory Card + button should appear")
+        XCTAssertTrue(ensureExists(addButton, timeout: 4), "Add Memory Card + button should appear")
         addButton.tap()
 
         let editorSheet = app.descendants(matching: .any)["memory-card-editor-sheet"]
@@ -1207,6 +1272,9 @@ final class NousAppUITests: XCTestCase {
 
         XCTAssertTrue(editorSheet.waitForNonExistence(timeout: 4), "Editor sheet should dismiss after saving")
         let createdRow = app.buttons["memory-card-row-qa.dark-mode"]
+        for _ in 0..<3 where !createdRow.exists {
+            scrollDown(app)
+        }
         XCTAssertTrue(ensureExists(createdRow, timeout: 4), "Newly created memory card should appear in list")
     }
 

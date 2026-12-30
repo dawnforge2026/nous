@@ -37,11 +37,15 @@ struct SubagentDetailSheetView: View {
     @State private var isLoadingRemote: Bool = false
     @State private var isLoadingEarlier: Bool = false
     @State private var remoteLoaded: Bool = false
+    @State private var remoteError: String? = nil
     @State private var expandedClusterIds: Set<String> = []
     @State private var expandedStepIds: Set<String> = []
     @State private var expandedThoughtIds: Set<String> = []
+    @State private var fullTraceIOPreview: SubagentFullIOPreviewItem? = nil
     @State private var copiedPrompt: Bool = false
     @State private var copiedReport: Bool = false
+
+    private let tracePreviewLimit = 2000
 
     private var effectiveSummary: SubagentLaneViewModel {
         guard let remote = remoteSummary else { return lane }
@@ -113,6 +117,27 @@ struct SubagentDetailSheetView: View {
 
                 ScrollView {
                     VStack(alignment: .leading, spacing: 14) {
+                        if let remoteError {
+                            HStack(spacing: 8) {
+                                Image(systemName: "exclamationmark.triangle.fill")
+                                    .font(.caption)
+                                    .foregroundStyle(NousTheme.warn)
+                                Text(remoteError)
+                                    .font(.caption)
+                                    .foregroundStyle(NousTheme.inkSecondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                Spacer(minLength: 4)
+                                Button(L10n.t("Retry", "重试")) {
+                                    Task { await loadRemoteTrace(appendOlder: false) }
+                                }
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(NousTheme.accent)
+                            }
+                            .padding(11)
+                            .calmCard(cornerRadius: 11, fill: NousTheme.cardBackground, border: NousTheme.warn.opacity(0.35))
+                            .accessibilityIdentifier("subagent-remote-error-banner")
+                        }
+
                         if effectiveSummary.highErrorRate && effectiveSummary.errorCount > 0 {
                             highErrorBanner
                         }
@@ -131,9 +156,9 @@ struct SubagentDetailSheetView: View {
                 .refreshable {
                     await loadRemoteTrace(appendOlder: false)
                 }
-                .background(NousTheme.canvas)
+                .background(NousTheme.surface)
             }
-            .background(NousTheme.canvas)
+            .background(NousTheme.surface.ignoresSafeArea())
             .navigationTitle(effectiveSummary.displayRole)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -143,6 +168,9 @@ struct SubagentDetailSheetView: View {
                     }
                 }
             }
+            .sheet(item: $fullTraceIOPreview) { item in
+                SubagentFullTraceIOSheet(item: item)
+            }
         }
         .task(id: onlyErrors) {
             await loadRemoteTrace(appendOlder: false)
@@ -151,37 +179,68 @@ struct SubagentDetailSheetView: View {
 
     // MARK: - Header & Alert
 
+    private var liveStatusInfo: (label: String, icon: String, tint: Color) {
+        switch effectiveSummary.status {
+        case .running:
+            return (L10n.t("Running", "运行中"), "bolt.fill", NousTheme.accent)
+        case .completed:
+            return (L10n.t("Completed", "已完成"), "checkmark.circle.fill", NousTheme.ok)
+        case .error:
+            return (L10n.t("Failed", "失败"), "xmark.circle.fill", NousTheme.danger)
+        case .cancelled:
+            return (L10n.t("Cancelled", "已取消"), "stop.circle.fill", NousTheme.warn)
+        }
+    }
+
     private var headerBanner: some View {
-        HStack(spacing: 8) {
-            Text(L10n.t("Session Subagent", "同会话并发子代理"))
-                .font(.caption2.weight(.semibold))
-                .foregroundStyle(NousTheme.accent)
+        let status = liveStatusInfo
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                HStack(spacing: 4) {
+                    Image(systemName: status.icon)
+                        .font(.system(size: 10, weight: .bold))
+                    Text(status.label)
+                        .font(.caption2.weight(.bold))
+                }
+                .foregroundStyle(status.tint)
                 .padding(.horizontal, 8)
                 .padding(.vertical, 3)
-                .background(NousTheme.accentSoft, in: Capsule())
+                .background(status.tint.opacity(0.14), in: Capsule())
+                .fixedSize()
+                .accessibilityIdentifier("subagent-live-status-badge")
 
-            if let agentType = effectiveSummary.agentType, !agentType.isEmpty {
-                Text(agentType)
-                    .font(.caption2.monospaced())
-                    .foregroundStyle(NousTheme.inkSecondary)
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 3)
-                    .background(NousTheme.surfaceElevated, in: Capsule())
+                if let agentType = effectiveSummary.agentType, !agentType.isEmpty {
+                    Text(agentType)
+                        .font(.caption2.monospaced())
+                        .foregroundStyle(NousTheme.inkSecondary)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(NousTheme.cardBackground, in: Capsule())
+                        .overlay(Capsule().strokeBorder(NousTheme.hairline, lineWidth: 1))
+                        .lineLimit(1)
+                }
+
+                Spacer(minLength: 4)
+
+                if effectiveSummary.effectiveDurationMs > 0 {
+                    Text(SubagentTimelineParser.formatDurationHuman(effectiveSummary.effectiveDurationMs))
+                        .font(.caption2.monospacedDigit().weight(.medium))
+                        .foregroundStyle(NousTheme.inkSecondary)
+                        .fixedSize()
+                }
             }
 
             if let model = effectiveSummary.model, !model.isEmpty {
-                Text(model)
-                    .font(.caption2.monospaced())
-                    .foregroundStyle(NousTheme.inkSecondary)
-                    .lineLimit(1)
-            }
-
-            Spacer()
-
-            if effectiveSummary.effectiveDurationMs > 0 {
-                Text(SubagentTimelineParser.formatDurationHuman(effectiveSummary.effectiveDurationMs))
-                    .font(.caption2.monospacedDigit())
-                    .foregroundStyle(NousTheme.inkSecondary)
+                HStack(spacing: 5) {
+                    Image(systemName: "cpu")
+                        .font(.system(size: 10))
+                        .foregroundStyle(NousTheme.inkTertiary)
+                    Text(model)
+                        .font(.caption2.monospaced())
+                        .foregroundStyle(NousTheme.inkSecondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
             }
         }
         .padding(.horizontal, 16)
@@ -261,7 +320,7 @@ struct SubagentDetailSheetView: View {
                     .foregroundStyle(NousTheme.inkSecondary)
                     .padding(12)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .calmCard(cornerRadius: 12, fill: NousTheme.surface, border: NousTheme.hairline)
+                    .calmCard(cornerRadius: 12, fill: NousTheme.cardBackground, border: NousTheme.hairline)
             }
         }
     }
@@ -284,7 +343,7 @@ struct SubagentDetailSheetView: View {
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
-            .calmCard(cornerRadius: 11, fill: NousTheme.surface, border: NousTheme.hairline)
+            .calmCard(cornerRadius: 11, fill: NousTheme.cardBackground, border: NousTheme.hairline)
 
             if hasMoreRemote {
                 HStack {
@@ -348,7 +407,7 @@ struct SubagentDetailSheetView: View {
                         .foregroundStyle(NousTheme.inkSecondary)
                         .padding(12)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        .calmCard(cornerRadius: 11, fill: NousTheme.surface, border: NousTheme.hairline)
+                        .calmCard(cornerRadius: 11, fill: NousTheme.cardBackground, border: NousTheme.hairline)
                 }
             } else {
                 VStack(spacing: 8) {
@@ -417,7 +476,7 @@ struct SubagentDetailSheetView: View {
         }
         .calmCard(
             cornerRadius: 10,
-            fill: NousTheme.surface,
+            fill: NousTheme.cardBackground,
             border: NousTheme.hairline
         )
     }
@@ -543,23 +602,20 @@ struct SubagentDetailSheetView: View {
             if isExpanded {
                 VStack(alignment: .leading, spacing: 6) {
                     if let inp = step.inputText, !inp.isEmpty {
-                        Text(String(inp.prefix(2000)))
-                            .font(.caption2.monospaced())
-                            .foregroundStyle(NousTheme.inkSecondary)
-                            .padding(8)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(NousTheme.codeBackground, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                        traceIOBlock(
+                            label: L10n.t("Input", "输入"),
+                            text: inp,
+                            stepTitle: step.toolName,
+                            isError: false
+                        )
                     }
                     if let out = step.outputText, !out.isEmpty {
-                        Text(String(out.prefix(2000)))
-                            .font(.caption2.monospaced())
-                            .foregroundStyle(step.isError ? NousTheme.danger : NousTheme.inkPrimary)
-                            .padding(8)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(
-                                step.isError ? NousTheme.danger.opacity(0.08) : NousTheme.codeBackground,
-                                in: RoundedRectangle(cornerRadius: 7, style: .continuous)
-                            )
+                        traceIOBlock(
+                            label: L10n.t("Output", "输出"),
+                            text: out,
+                            stepTitle: step.toolName,
+                            isError: step.isError
+                        )
                     }
                 }
                 .padding(.horizontal, 9)
@@ -571,6 +627,49 @@ struct SubagentDetailSheetView: View {
             fill: NousTheme.cardBackground,
             border: step.isError ? NousTheme.danger.opacity(0.28) : NousTheme.hairline
         )
+    }
+
+    private func traceIOBlock(label: String, text: String, stepTitle: String, isError: Bool) -> some View {
+        let isTruncated = text.count > tracePreviewLimit
+        let displayed = isTruncated ? String(text.prefix(tracePreviewLimit)) : text
+        return VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 6) {
+                Text(label)
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(isError ? NousTheme.danger : NousTheme.inkTertiary)
+                Spacer()
+                if isTruncated {
+                    Text(L10n.t("Showing \(tracePreviewLimit) of \(text.count) chars", "已截断显示 \(tracePreviewLimit) / \(text.count) 字符"))
+                        .font(.system(size: 10).monospacedDigit())
+                        .foregroundStyle(NousTheme.warn)
+                    Button {
+                        Haptics.light()
+                        fullTraceIOPreview = SubagentFullIOPreviewItem(
+                            title: "\(stepTitle) · \(label)",
+                            text: text,
+                            isError: isError
+                        )
+                    } label: {
+                        Text(L10n.t("View Full", "查看全文"))
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(NousTheme.accent)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("subagent-trace-view-full-button")
+                }
+            }
+
+            Text(displayed)
+                .font(.caption2.monospaced())
+                .foregroundStyle(isError ? NousTheme.danger : NousTheme.inkPrimary)
+                .textSelection(.enabled)
+                .padding(8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(
+                    isError ? NousTheme.danger.opacity(0.08) : NousTheme.codeBackground,
+                    in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                )
+        }
     }
 
     // MARK: - Tab 3: Prompt & Metadata
@@ -626,7 +725,7 @@ struct SubagentDetailSheetView: View {
                     .textSelection(.enabled)
                     .padding(11)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .calmCard(cornerRadius: 11, fill: NousTheme.surface, border: NousTheme.hairline)
+                    .calmCard(cornerRadius: 11, fill: NousTheme.cardBackground, border: NousTheme.hairline)
             }
 
             VStack(alignment: .leading, spacing: 8) {
@@ -685,14 +784,16 @@ struct SubagentDetailSheetView: View {
         if appendOlder {
             guard !isLoadingEarlier, hasMoreRemote, let earliest = remoteEvents.first?.seq else { return }
             isLoadingEarlier = true
+            remoteError = nil
             defer { isLoadingEarlier = false }
-            if let res = try? await store.fetchSubagentEvents(
-                sessionId: sessionId,
-                subagentId: lane.subagentId,
-                onlyErrors: onlyErrors,
-                limit: 120,
-                beforeSeq: earliest
-            ) {
+            do {
+                let res = try await store.fetchSubagentEvents(
+                    sessionId: sessionId,
+                    subagentId: lane.subagentId,
+                    onlyErrors: onlyErrors,
+                    limit: 120,
+                    beforeSeq: earliest
+                )
                 if let s = res.summary { remoteSummary = s }
                 hasMoreRemote = res.hasMore
                 var bySeq: [Int: SessionEvent] = [:]
@@ -700,23 +801,29 @@ struct SubagentDetailSheetView: View {
                 for e in remoteEvents { bySeq[e.seq] = e }
                 remoteEvents = bySeq.values.sorted { $0.seq < $1.seq }
                 remoteLoaded = true
+            } catch {
+                remoteError = error.localizedDescription
             }
             return
         }
 
         isLoadingRemote = true
+        remoteError = nil
         defer { isLoadingRemote = false }
-        if let res = try? await store.fetchSubagentEvents(
-            sessionId: sessionId,
-            subagentId: lane.subagentId,
-            onlyErrors: onlyErrors,
-            limit: nil,
-            tail: 120
-        ) {
+        do {
+            let res = try await store.fetchSubagentEvents(
+                sessionId: sessionId,
+                subagentId: lane.subagentId,
+                onlyErrors: onlyErrors,
+                limit: nil,
+                tail: 120
+            )
             if let s = res.summary { remoteSummary = s }
             remoteEvents = res.events
             hasMoreRemote = res.hasMore
             remoteLoaded = true
+        } catch {
+            remoteError = error.localizedDescription
         }
     }
 
@@ -725,5 +832,55 @@ struct SubagentDetailSheetView: View {
         #if canImport(UIKit)
         UIPasteboard.general.string = text
         #endif
+    }
+}
+
+private struct SubagentFullIOPreviewItem: Identifiable {
+    let id = UUID()
+    let title: String
+    let text: String
+    let isError: Bool
+}
+
+private struct SubagentFullTraceIOSheet: View {
+    let item: SubagentFullIOPreviewItem
+    @Environment(\.dismiss) private var dismiss
+    @State private var copied = false
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                Text(item.text)
+                    .font(.caption.monospaced())
+                    .foregroundStyle(item.isError ? NousTheme.danger : NousTheme.inkPrimary)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(16)
+            }
+            .background(NousTheme.codeBackground.ignoresSafeArea())
+            .navigationTitle(item.title)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button {
+                        Haptics.light()
+                        #if canImport(UIKit)
+                        UIPasteboard.general.string = item.text
+                        #endif
+                        copied = true
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) { copied = false }
+                    } label: {
+                        Label(
+                            copied ? L10n.t("Copied", "已复制") : L10n.t("Copy", "复制"),
+                            systemImage: copied ? "checkmark" : "doc.on.doc"
+                        )
+                    }
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button(L10n.t("Done", "完成")) { dismiss() }
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
     }
 }
