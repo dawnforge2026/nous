@@ -1,13 +1,171 @@
 #!/usr/bin/env node
-import { readFileSync, realpathSync } from "node:fs";
+import { EventEmitter } from "node:events";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { createRequire } from "node:module";
 import { homedir } from "node:os";
-import { basename, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { Readable, Writable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import type { PiMcpExposure } from "@nous/protocol";
 
 export const CLI_VERSION = "0.9.0";
+
+const PROXY_ENV_KEYS = [
+  "HTTP_PROXY",
+  "HTTPS_PROXY",
+  "http_proxy",
+  "https_proxy",
+  "ALL_PROXY",
+  "all_proxy",
+] as const;
+
+interface UndiciModuleLike {
+  EnvHttpProxyAgent: new (opts?: Record<string, unknown>) => unknown;
+  setGlobalDispatcher: (dispatcher: unknown) => void;
+  install?: () => void;
+}
+
+const ignoreUndiciDispatcherError = (_error: unknown): void => {};
+
+function findPackageJsonUpward(startDir: string, pkgName: string): string | null {
+  let cur = resolve(startDir);
+  const segments = pkgName.split("/");
+  for (let depth = 0; depth < 12; depth++) {
+    const candidate = join(cur, "node_modules", ...segments, "package.json");
+    if (existsSync(candidate)) {
+      return candidate;
+    }
+    const parent = dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  return null;
+}
+
+function resolvePiUndiciModule(): UndiciModuleLike | null {
+  // Primary: ESM resolution of `@earendil-works/pi-coding-agent` (strict pnpm + ESM-only exports).
+  try {
+    if (typeof import.meta.resolve === "function") {
+      const piEntryUrl = import.meta.resolve("@earendil-works/pi-coding-agent");
+      const piReq = createRequire(fileURLToPath(piEntryUrl));
+      const mod = piReq("undici") as Partial<UndiciModuleLike> | undefined;
+      if (
+        mod &&
+        typeof mod.EnvHttpProxyAgent === "function" &&
+        typeof mod.setGlobalDispatcher === "function"
+      ) {
+        return mod as UndiciModuleLike;
+      }
+    }
+  } catch {
+    // Fall through to filesystem/fallback resolution paths
+  }
+
+  // Fallback 1: locate `@earendil-works/pi-coding-agent/package.json` on disk (works under
+  // Vitest SSR where `import.meta.resolve` is unavailable and packages omit `./package.json` from exports)
+  try {
+    const startDir = dirname(fileURLToPath(import.meta.url));
+    const pkgPath = findPackageJsonUpward(startDir, "@earendil-works/pi-coding-agent");
+    if (pkgPath) {
+      const realPkgPath = realpathSync(pkgPath);
+      const piReq = createRequire(realPkgPath);
+      const mod = piReq("undici") as Partial<UndiciModuleLike> | undefined;
+      if (
+        mod &&
+        typeof mod.EnvHttpProxyAgent === "function" &&
+        typeof mod.setGlobalDispatcher === "function"
+      ) {
+        return mod as UndiciModuleLike;
+      }
+    }
+  } catch {
+    // Fall through to CJS package.json resolution
+  }
+
+  // Fallback 2: CJS package.json resolution (when `./package.json` is exported)
+  try {
+    const req = createRequire(import.meta.url);
+    const piPkgPath = req.resolve("@earendil-works/pi-coding-agent/package.json");
+    const piReq = createRequire(piPkgPath);
+    const mod = piReq("undici") as Partial<UndiciModuleLike> | undefined;
+    if (
+      mod &&
+      typeof mod.EnvHttpProxyAgent === "function" &&
+      typeof mod.setGlobalDispatcher === "function"
+    ) {
+      return mod as UndiciModuleLike;
+    }
+  } catch {
+    // Fall through to local undici resolution
+  }
+
+  // Fallback 3: direct resolution from import.meta.url
+  try {
+    const req = createRequire(import.meta.url);
+    const mod = req("undici") as Partial<UndiciModuleLike> | undefined;
+    if (
+      mod &&
+      typeof mod.EnvHttpProxyAgent === "function" &&
+      typeof mod.setGlobalDispatcher === "function"
+    ) {
+      return mod as UndiciModuleLike;
+    }
+  } catch {
+    // ignore
+  }
+
+  return null;
+}
+
+/**
+ * Restores `undici`'s global dispatcher to `EnvHttpProxyAgent` when any proxy environment
+ * variable (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, or lowercase variants) is configured.
+ *
+ * Importing `@earendil-works/pi-coding-agent` loads npm `undici@8`, which overwrites Node's
+ * global dispatcher with a wrapper that ignores `HTTP_PROXY`/`NO_PROXY` (breaking OS sandboxes
+ * such as Linux `bwrap` and macOS `seatbelt` that route egress through a local allowlist proxy).
+ * Must be called AFTER importing `@earendil-works/pi-coding-agent` and BEFORE starting the ACP server.
+ */
+export function configurePiAcpHttpProxyDispatcher(
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  const hasProxy = PROXY_ENV_KEYS.some((key) => {
+    const val = env[key];
+    return typeof val === "string" && val.trim().length > 0;
+  });
+  if (!hasProxy) {
+    return false;
+  }
+
+  try {
+    const undici = resolvePiUndiciModule();
+    if (!undici) {
+      return false;
+    }
+    const httpProxy = env.http_proxy?.trim() || env.HTTP_PROXY?.trim() || undefined;
+    const httpsProxy = env.https_proxy?.trim() || env.HTTPS_PROXY?.trim() || undefined;
+    const allProxy = env.all_proxy?.trim() || env.ALL_PROXY?.trim() || undefined;
+    const fallbackHttpProxy =
+      !httpProxy && allProxy && /^https?:\/\//i.test(allProxy) ? allProxy : undefined;
+    const noProxy = env.no_proxy ?? env.NO_PROXY;
+    const effectiveHttpProxy = httpProxy ?? fallbackHttpProxy;
+    const dispatcher = new undici.EnvHttpProxyAgent({
+      allowH2: false,
+      proxyTunnel: true,
+      ...(effectiveHttpProxy ? { httpProxy: effectiveHttpProxy } : {}),
+      ...(httpsProxy ? { httpsProxy } : {}),
+      ...(noProxy !== undefined ? { noProxy } : {}),
+    });
+    if (dispatcher instanceof EventEmitter) {
+      dispatcher.on("error", ignoreUndiciDispatcherError);
+    }
+    undici.setGlobalDispatcher(dispatcher);
+    undici.install?.();
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 export function readEmbeddedPiSdkVersion(): string | null {
   try {
@@ -147,6 +305,10 @@ async function main(): Promise<void> {
     import("@agentclientprotocol/sdk"),
     import("./server.js"),
   ]);
+
+  // Restore undici EnvHttpProxyAgent AFTER importing `@earendil-works/pi-coding-agent`
+  // (via `./server.js`) so HTTP(S)_PROXY / NO_PROXY routing works inside OS sandboxes.
+  configurePiAcpHttpProxyDispatcher();
 
   const { app, disposeAll } = createPiAcpServer({
     agentDir: parsed.agentDir,
