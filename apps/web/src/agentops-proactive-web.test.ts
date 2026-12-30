@@ -51,6 +51,60 @@ describe("Proactive AgentOps Web UI Components", () => {
     expect(html).toContain('data-testid="observatory-budget-create-toggle"');
   });
 
+  it("ObservatoryView renders hybrid cost display and coverage note when Hub pricing coverage is partial", () => {
+    const overview: ObservatoryOverview = {
+      generatedAt: Date.now(),
+      filters: { range: "7d" },
+      tokens: {
+        totalInput: 3_020_000,
+        totalCached: 2_010_000,
+        totalOutput: 101_000,
+        cacheHitRatio: 2_010_000 / 3_020_000,
+        uncachedInput: 1_010_000,
+        weightedCostUnits: 1_716_000,
+        estimatedCostUsd: null,
+        knownCostUsd: 5.1474,
+        costCoverageRatio: 0.006,
+        unpricedTokens: {
+          uncachedInput: 1_000_000,
+          cachedInput: 2_000_000,
+          output: 100_000,
+        },
+        unpricedModels: ["custom-proxy-llm"],
+      },
+      sessions: { total: 5, byStatus: { idle: 5 } },
+      jobs: { total: 5, byState: { succeeded: 5 } },
+      drafts: { proposed: 0, applied: 0, rejected: 0 },
+      toolStats: [],
+      nodes: [],
+      dailyUsage: [],
+      byBot: [],
+      recentRuns: [],
+      toolLatencyByCategory: [],
+    };
+
+    const html = renderToStaticMarkup(
+      createElement(
+        ConfirmProvider,
+        null,
+        createElement(ObservatoryView, {
+          hubUrl: "http://127.0.0.1:8787",
+          overview,
+          drafts: [],
+          cronJobs: [],
+          bots: [],
+          onRefresh: () => undefined,
+        }),
+      ),
+    );
+
+    expect(html).toContain("混合估算费用");
+    expect(html).toContain("~$10.25");
+    expect(html).toContain('data-testid="observatory-usd-coverage-note"');
+    expect(html).toContain("0.6%");
+    expect(html).not.toContain(">$5.1474<");
+  });
+
   it("InspectorCollaborationPanel renders active delegation batch progress card with Flush and Cancel controls", () => {
     const now = Date.now();
     const trace: TaskTraceResponse = {

@@ -97,6 +97,8 @@ export const WorkstreamSummarySchema = WorkstreamRecordSchema.extend({
   docCount: z.number().int().nonnegative(),
   totalTokens: z.number().int().nonnegative().optional(),
   estimatedCostUsd: z.number().nonnegative().nullable().optional(),
+  knownCostUsd: z.number().nonnegative().nullable().optional(),
+  costCoverageRatio: z.number().min(0).max(1).optional(),
   pendingAttentionCount: z.number().int().nonnegative().optional(),
   openBatchCount: z.number().int().nonnegative().optional(),
 });

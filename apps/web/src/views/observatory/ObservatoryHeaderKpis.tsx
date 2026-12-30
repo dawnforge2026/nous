@@ -11,12 +11,13 @@ import {
   SlidersHorizontal,
   Sparkles,
 } from "lucide-react";
-import type { AgentAnomalySummary } from "../../lib/api.js";
+import type { AgentAnomalySummary, ObservatoryUnpricedTokens } from "../../lib/api.js";
 import { formatTokenCompact } from "../../lib/rollover-chains.js";
 import {
   DEFAULT_OBSERVATORY_PRICING_RATES,
   OBSERVATORY_TIME_RANGES,
   formatEstimatedUsd,
+  resolveObservatoryCostDisplay,
   saveObservatoryPricingRates,
   type ObservatoryPricingRates,
   type ObservatorySubTab,
@@ -202,9 +203,14 @@ export function ObservatorySubTabsList({
 
 export interface ObservatoryTokenKpiStripProps {
   uncachedInput: number;
+  totalCached?: number;
   totalOutput: number;
   safeCacheHitPct: number;
   hubEstimatedCostUsd: number | null | undefined;
+  hubKnownCostUsd?: number | null | undefined;
+  costCoverageRatio?: number | null | undefined;
+  unpricedTokens?: ObservatoryUnpricedTokens | null | undefined;
+  unpricedModels?: readonly string[] | null | undefined;
   estimatedUsdSpend: number;
   pricingRates: ObservatoryPricingRates;
   onPricingRatesSaved: (saved: ObservatoryPricingRates) => void;
@@ -213,9 +219,14 @@ export interface ObservatoryTokenKpiStripProps {
 
 export function ObservatoryTokenKpiStrip({
   uncachedInput,
+  totalCached = 0,
   totalOutput,
   safeCacheHitPct,
   hubEstimatedCostUsd,
+  hubKnownCostUsd,
+  costCoverageRatio,
+  unpricedTokens,
+  unpricedModels,
   estimatedUsdSpend,
   pricingRates,
   onPricingRatesSaved,
@@ -223,8 +234,42 @@ export function ObservatoryTokenKpiStrip({
 }: ObservatoryTokenKpiStripProps) {
   const [rateDraft, setRateDraft] = useState<ObservatoryPricingRates>(() => pricingRates);
   const [ratePopoverOpen, setRatePopoverOpen] = useState(false);
-  const hasHubEstimate =
-    typeof hubEstimatedCostUsd === "number" && Number.isFinite(hubEstimatedCostUsd);
+
+  const costDisplay = resolveObservatoryCostDisplay({
+    hubEstimatedCostUsd,
+    hubKnownCostUsd,
+    costCoverageRatio,
+    unpricedTokens,
+    unpricedModels,
+    totalTokens: {
+      uncachedInput,
+      cachedInput: totalCached,
+      output: totalOutput,
+    },
+    pricingRates,
+  });
+
+  const rateSpecText = `净增 $${pricingRates.uncachedInputPerMillionUsd}/1M · 缓存 $${pricingRates.cachedInputPerMillionUsd}/1M · 输出 $${pricingRates.outputPerMillionUsd}/1M`;
+  const unpricedModelList =
+    costDisplay.unpricedModels.length > 0
+      ? ` · 未定价模型：${costDisplay.unpricedModels.join(", ")}`
+      : "";
+  const usdTitle =
+    costDisplay.mode === "exact"
+      ? `Hub 目录精确计价 $${costDisplay.amountUsd.toFixed(4)}（覆盖率 100%） · 前端参考估算 ${formatEstimatedUsd(estimatedUsdSpend)}（${rateSpecText}）`
+      : costDisplay.mode === "hybrid" && costDisplay.knownCostUsd !== null
+        ? `精确计价 $${costDisplay.knownCostUsd.toFixed(4)} (${costDisplay.coveragePct ?? 0}%) + 未定价模型按参考单价补齐 ${formatEstimatedUsd(costDisplay.fallbackCostUsd)}（${rateSpecText}）${unpricedModelList}`
+        : costDisplay.overrideActive
+          ? `已启用自定义参考单价覆盖全量（${rateSpecText}）`
+          : `客户端参考估算（${rateSpecText}）${unpricedModelList}`;
+
+  const popoverHint = costDisplay.overrideActive
+    ? "已开启自定义单价覆盖：当前页面汇总、明细与 CSV 导出均按下方参考单价全量估算。"
+    : costDisplay.mode === "exact"
+      ? "当前时间窗 100% 由模型目录精确计价；下方单价用于未定价模型补齐，勾选覆盖开关可按自定义单价重算全量。"
+      : costDisplay.mode === "hybrid" && costDisplay.knownCostUsd !== null
+        ? `当前时间窗 ${costDisplay.coveragePct ?? 0}% 为精确计价（$${costDisplay.knownCostUsd.toFixed(4)}），其余未定价模型将实时按下方单价补齐${costDisplay.unpricedModels.length > 0 ? `（${costDisplay.unpricedModels.slice(0, 3).join(", ")}${costDisplay.unpricedModels.length > 3 ? " 等" : ""}）` : ""}。`
+        : "当前时间窗暂无目录定价覆盖，实时按下方参考单价估算，不代表实际账单结算金额。";
 
   return (
     <div className="v2-obs-kpi-strip">
@@ -257,7 +302,7 @@ export function ObservatoryTokenKpiStrip({
           className="v2-obs-kpi-label"
           style={{ display: "inline-flex", alignItems: "center", gap: 4 }}
         >
-          <span>{hasHubEstimate ? "预估费用 (USD)" : "参考估算花费"}</span>
+          <span>{costDisplay.label}</span>
           <Popover.Root
             open={ratePopoverOpen}
             onOpenChange={(nextOpen) => {
@@ -284,7 +329,7 @@ export function ObservatoryTokenKpiStrip({
                 collisionPadding={{ top: 42, right: 12, bottom: 12, left: 12 }}
                 className="radix-menu nous-popover"
                 style={{
-                  width: 256,
+                  width: 276,
                   padding: 12,
                   display: "flex",
                   flexDirection: "column",
@@ -294,11 +339,12 @@ export function ObservatoryTokenKpiStrip({
               >
                 <div style={{ fontWeight: 650 }}>参考估算单价 ($ / 1M Tokens)</div>
                 <div style={{ fontSize: 11, color: "var(--text-muted)", lineHeight: 1.45 }}>
-                  仅用于前端按量估算，不代表实际账单结算金额。
+                  {popoverHint}
                 </div>
                 <label style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
                   <span>净新增输入</span>
                   <input
+                    data-testid="observatory-pricing-uncached-input"
                     type="number"
                     step="0.1"
                     min="0"
@@ -316,6 +362,7 @@ export function ObservatoryTokenKpiStrip({
                 <label style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
                   <span>缓存读取</span>
                   <input
+                    data-testid="observatory-pricing-cached-input"
                     type="number"
                     step="0.05"
                     min="0"
@@ -333,6 +380,7 @@ export function ObservatoryTokenKpiStrip({
                 <label style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
                   <span>模型输出</span>
                   <input
+                    data-testid="observatory-pricing-output-input"
                     type="number"
                     step="0.5"
                     min="0"
@@ -347,13 +395,40 @@ export function ObservatoryTokenKpiStrip({
                     }
                   />
                 </label>
+                <label
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    gap: 6,
+                    fontSize: 11,
+                    color: "var(--text-secondary)",
+                    paddingTop: 4,
+                    borderTop: "1px solid var(--border-hairline)",
+                    cursor: "pointer",
+                  }}
+                >
+                  <input
+                    data-testid="observatory-pricing-override-toggle"
+                    type="checkbox"
+                    checked={Boolean(rateDraft.overrideHubPricing)}
+                    onChange={(e) =>
+                      setRateDraft((p) => ({
+                        ...p,
+                        overrideHubPricing: e.target.checked,
+                      }))
+                    }
+                  />
+                  <span>强制使用自定义参考单价覆盖全量</span>
+                </label>
                 <div style={{ display: "flex", justifyContent: "space-between", gap: 6, marginTop: 4 }}>
                   <button
                     type="button"
+                    data-testid="observatory-pricing-reset-btn"
                     className="ui-btn ui-btn-subtle ui-btn-xs"
                     onClick={() => {
                       const reset = saveObservatoryPricingRates({
                         ...DEFAULT_OBSERVATORY_PRICING_RATES,
+                        overrideHubPricing: false,
                       });
                       onPricingRatesSaved(reset);
                       setRateDraft(reset);
@@ -365,6 +440,7 @@ export function ObservatoryTokenKpiStrip({
                   </button>
                   <button
                     type="button"
+                    data-testid="observatory-pricing-save-btn"
                     className="ui-btn ui-btn-primary ui-btn-xs"
                     onClick={() => {
                       const saved = saveObservatoryPricingRates(rateDraft);
@@ -382,17 +458,31 @@ export function ObservatoryTokenKpiStrip({
         </div>
         <div
           className="v2-obs-kpi-value mono"
+          data-testid="observatory-usd-kpi-value"
           style={{ color: "var(--text-primary)" }}
-          title={
-            hasHubEstimate
-              ? `Hub 预估 $${Math.max(0, hubEstimatedCostUsd).toFixed(4)} · 前端参考估算 ${formatEstimatedUsd(estimatedUsdSpend)}（净增 $${pricingRates.uncachedInputPerMillionUsd}/1M · 缓存 $${pricingRates.cachedInputPerMillionUsd}/1M · 输出 $${pricingRates.outputPerMillionUsd}/1M）`
-              : `客户端参考估算：净增 $${pricingRates.uncachedInputPerMillionUsd}/1M · 缓存 $${pricingRates.cachedInputPerMillionUsd}/1M · 输出 $${pricingRates.outputPerMillionUsd}/1M`
-          }
+          title={usdTitle}
         >
-          {hasHubEstimate
-            ? `$${Math.max(0, hubEstimatedCostUsd).toFixed(4)}`
-            : formatEstimatedUsd(estimatedUsdSpend)}
+          {costDisplay.formatted}
         </div>
+        {costDisplay.mode === "hybrid" && costDisplay.knownCostUsd !== null && (
+          <div
+            data-testid="observatory-usd-coverage-note"
+            className="mono"
+            style={{
+              fontSize: 10.5,
+              color: "var(--text-muted)",
+              marginTop: 2,
+              lineHeight: 1.35,
+            }}
+            title={usdTitle}
+          >
+            精确 $
+            {costDisplay.knownCostUsd > 0 && costDisplay.knownCostUsd < 0.01
+              ? costDisplay.knownCostUsd.toFixed(4)
+              : costDisplay.knownCostUsd.toFixed(2)}{" "}
+            ({costDisplay.coveragePct ?? 0}%) + 未定价补齐
+          </div>
+        )}
       </div>
     </div>
   );

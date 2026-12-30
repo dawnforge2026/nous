@@ -354,7 +354,7 @@ function stubDefaultSecondaryResponses() {
   apiMocks.hubFetch.mockImplementation(async (base: string, path: string) => {
     const label = base.includes("hub-b") ? "B" : "A";
     const sec = makeSecondary(label);
-    if (path === "/api/v1/observatory") return sec.overview;
+    if (path === "/api/v1/observatory?range=7d") return sec.overview;
     if (path === "/api/v1/drafts") return { drafts: sec.drafts };
     if (path === "/api/v1/cron") return { jobs: sec.jobs };
     throw new Error(`Unexpected hubFetch ${base}${path}`);
@@ -400,7 +400,7 @@ describe("useHubConnection: Cross-Hub Isolation, Unsaved Draft Guard, Auth & War
       }
       const label = base.includes("hub-b") ? "B" : "A";
       const sec = makeSecondary(label);
-      if (path === "/api/v1/observatory") return sec.overview;
+      if (path === "/api/v1/observatory?range=7d") return sec.overview;
       if (path === "/api/v1/drafts") return { drafts: sec.drafts };
       if (path === "/api/v1/cron") return { jobs: sec.jobs };
       throw new Error(`Unexpected hubFetch: ${base}${path}`);

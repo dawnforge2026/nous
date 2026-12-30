@@ -47,6 +47,7 @@ import {
   formatErrorRate,
   formatRatioPercent,
   getRunStatusDisplay,
+  resolveObservatoryCostDisplay,
   safeNonNegFinite,
   validateBudgetUsdInputs,
   type DailyChartMode,
@@ -312,9 +313,14 @@ export function ObservatoryUsageTab({
           {/* Crisp Headline Metrics Row (Balanced 4-column Craft 3.0 KPI strip) */}
           <ObservatoryTokenKpiStrip
             uncachedInput={uncachedInput}
+            totalCached={totalCached}
             totalOutput={totalOutput}
             safeCacheHitPct={safeCacheHitPct}
             hubEstimatedCostUsd={activeOverview?.tokens.estimatedCostUsd}
+            hubKnownCostUsd={activeOverview?.tokens.knownCostUsd}
+            costCoverageRatio={activeOverview?.tokens.costCoverageRatio}
+            unpricedTokens={activeOverview?.tokens.unpricedTokens}
+            unpricedModels={activeOverview?.tokens.unpricedModels}
             estimatedUsdSpend={estimatedUsdSpend}
             pricingRates={pricingRates}
             onPricingRatesSaved={onPricingRatesSaved}
@@ -378,11 +384,20 @@ export function ObservatoryUsageTab({
                       const uncachedFlex = uncached;
                       const cachedFlex = dailyMode === "gross" ? cached : 0;
                       const isHovered = hoveredDay?.date === d.date;
+                      const dayCost = resolveObservatoryCostDisplay({
+                        hubEstimatedCostUsd: d.estimatedCostUsd,
+                        hubKnownCostUsd: d.knownCostUsd,
+                        costCoverageRatio: d.costCoverageRatio,
+                        unpricedTokens: d.unpricedTokens,
+                        totalTokens: { uncachedInput: uncached, cachedInput: cached, output },
+                        pricingRates,
+                      });
                       const tooltip = [
                         d.date,
                         `净新增输入: ${fmtToken(uncached)}`,
                         `缓存读取: ${fmtToken(cached)} (${dayCachePct}%)`,
                         `模型输出: ${fmtToken(output)}`,
+                        `费用: ${dayCost.formatted}`,
                         `步数: ${d.steps} · 会话: ${d.sessions}`,
                       ].join("\n");
 
@@ -434,24 +449,39 @@ export function ObservatoryUsageTab({
                 </div>
 
                 {/* Rich Floating Hover Tooltip */}
-                {hoveredDay && (
-                  <div className="v2-obs-chart-tooltip mono" data-testid="observatory-chart-tooltip">
-                    <div style={{ fontWeight: 650, color: "var(--text-primary)" }}>
-                      {hoveredDay.date} · {safeNonNegFinite(hoveredDay.steps)} 步
-                    </div>
-                    <div>净增输入：{fmtToken(safeNonNegFinite(hoveredDay.uncachedInput))}</div>
-                    <div>
-                      缓存读取：{fmtToken(safeNonNegFinite(hoveredDay.cachedInput))} (
-                      {computeCacheHitPercent(
-                        safeNonNegFinite(hoveredDay.uncachedInput) +
+                {hoveredDay && (() => {
+                  const hoveredCost = resolveObservatoryCostDisplay({
+                    hubEstimatedCostUsd: hoveredDay.estimatedCostUsd,
+                    hubKnownCostUsd: hoveredDay.knownCostUsd,
+                    costCoverageRatio: hoveredDay.costCoverageRatio,
+                    unpricedTokens: hoveredDay.unpricedTokens,
+                    totalTokens: {
+                      uncachedInput: safeNonNegFinite(hoveredDay.uncachedInput),
+                      cachedInput: safeNonNegFinite(hoveredDay.cachedInput),
+                      output: safeNonNegFinite(hoveredDay.output),
+                    },
+                    pricingRates,
+                  });
+                  return (
+                    <div className="v2-obs-chart-tooltip mono" data-testid="observatory-chart-tooltip">
+                      <div style={{ fontWeight: 650, color: "var(--text-primary)" }}>
+                        {hoveredDay.date} · {safeNonNegFinite(hoveredDay.steps)} 步
+                      </div>
+                      <div>净增输入：{fmtToken(safeNonNegFinite(hoveredDay.uncachedInput))}</div>
+                      <div>
+                        缓存读取：{fmtToken(safeNonNegFinite(hoveredDay.cachedInput))} (
+                        {computeCacheHitPercent(
+                          safeNonNegFinite(hoveredDay.uncachedInput) +
+                            safeNonNegFinite(hoveredDay.cachedInput),
                           safeNonNegFinite(hoveredDay.cachedInput),
-                        safeNonNegFinite(hoveredDay.cachedInput),
-                      )}
-                      %)
+                        )}
+                        %)
+                      </div>
+                      <div>模型输出：{fmtToken(safeNonNegFinite(hoveredDay.output))}</div>
+                      <div>费用估算：{hoveredCost.formatted}</div>
                     </div>
-                    <div>模型输出：{fmtToken(safeNonNegFinite(hoveredDay.output))}</div>
-                  </div>
-                )}
+                  );
+                })()}
               </div>
 
               {/* Legend & Summary Strip */}
@@ -558,6 +588,18 @@ export function ObservatoryUsageTab({
                       safeGross,
                       safeCached,
                     );
+                    const botCost = resolveObservatoryCostDisplay({
+                      hubEstimatedCostUsd: b.estimatedCostUsd,
+                      hubKnownCostUsd: b.knownCostUsd,
+                      costCoverageRatio: b.costCoverageRatio,
+                      unpricedTokens: b.unpricedTokens,
+                      totalTokens: {
+                        uncachedInput: safeUncached,
+                        cachedInput: safeCached,
+                        output: safeOutput,
+                      },
+                      pricingRates,
+                    });
 
                     return (
                       <tr
@@ -577,7 +619,7 @@ export function ObservatoryUsageTab({
                             onSelectBotId((cur) => (cur === b.botId ? "" : b.botId));
                           }
                         }}
-                        title={`点击${isSelected ? "取消" : ""}按 ${b.name} 筛选运行记录 · 占净新增 ${sharePct}%`}
+                        title={`点击${isSelected ? "取消" : ""}按 ${b.name} 筛选运行记录 · 占净新增 ${sharePct}% · 费用 ${botCost.formatted}`}
                       >
                         <td
                           style={{

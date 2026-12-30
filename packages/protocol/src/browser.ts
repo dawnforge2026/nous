@@ -1016,6 +1016,13 @@ export const ObservatoryQueryFilterSchema = z.object({
 });
 export type ObservatoryQueryFilter = z.infer<typeof ObservatoryQueryFilterSchema>;
 
+export const ObservatoryUnpricedTokensSchema = z.object({
+  uncachedInput: z.number().int().nonnegative(),
+  cachedInput: z.number().int().nonnegative(),
+  output: z.number().int().nonnegative(),
+});
+export type ObservatoryUnpricedTokens = z.infer<typeof ObservatoryUnpricedTokensSchema>;
+
 export const ObservatoryDailyUsageSchema = z.object({
   date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
   uncachedInput: z.number().int().nonnegative(),
@@ -1025,6 +1032,9 @@ export const ObservatoryDailyUsageSchema = z.object({
   steps: z.number().int().nonnegative(),
   sessions: z.number().int().nonnegative(),
   estimatedCostUsd: z.number().nonnegative().nullable().optional(),
+  knownCostUsd: z.number().nonnegative().nullable().optional(),
+  costCoverageRatio: z.number().min(0).max(1).optional(),
+  unpricedTokens: ObservatoryUnpricedTokensSchema.optional(),
 });
 export type ObservatoryDailyUsage = z.infer<typeof ObservatoryDailyUsageSchema>;
 
@@ -1040,6 +1050,9 @@ export const ObservatoryBotUsageSchema = z.object({
   cacheHitRatio: z.number().min(0).max(1),
   weightedCostUnits: z.number().int().nonnegative(),
   estimatedCostUsd: z.number().nonnegative().nullable().optional(),
+  knownCostUsd: z.number().nonnegative().nullable().optional(),
+  costCoverageRatio: z.number().min(0).max(1).optional(),
+  unpricedTokens: ObservatoryUnpricedTokensSchema.optional(),
 });
 export type ObservatoryBotUsage = z.infer<typeof ObservatoryBotUsageSchema>;
 
@@ -1092,6 +1105,10 @@ export const ObservatoryOverviewSchema = z.object({
     uncachedInput: z.number().int().nonnegative().optional(),
     weightedCostUnits: z.number().int().nonnegative().optional(),
     estimatedCostUsd: z.number().nonnegative().nullable().optional(),
+    knownCostUsd: z.number().nonnegative().nullable().optional(),
+    costCoverageRatio: z.number().min(0).max(1).optional(),
+    unpricedTokens: ObservatoryUnpricedTokensSchema.optional(),
+    unpricedModels: z.array(z.string()).optional(),
   }),
   sessions: z.object({
     total: z.number().int().nonnegative(),

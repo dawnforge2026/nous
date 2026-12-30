@@ -2,7 +2,9 @@ import { createHash } from "node:crypto";
 import {
   EffortLevelSchema,
   reconcileEffortAgainstChoices,
+  roundUsd,
   type EffortLevel,
+  type ObservatoryUnpricedTokens,
   type PermissionLevel,
 } from "@nous/protocol";
 import { resolveDefaultContextWindowTokens } from "../continuity.js";
@@ -556,4 +558,128 @@ export function clampNodeModelEffort(
   } catch {
     return effort;
   }
+}
+
+export interface CostCoverageAccumulator {
+  pricedTokens: number;
+  unpricedUncachedInput: number;
+  unpricedCachedInput: number;
+  unpricedOutput: number;
+  knownCostUsd: number;
+  hasKnownCost: boolean;
+  unpricedModels: Set<string>;
+}
+
+export function createCostCoverageAccumulator(): CostCoverageAccumulator {
+  return {
+    pricedTokens: 0,
+    unpricedUncachedInput: 0,
+    unpricedCachedInput: 0,
+    unpricedOutput: 0,
+    knownCostUsd: 0,
+    hasKnownCost: false,
+    unpricedModels: new Set<string>(),
+  };
+}
+
+export function addCostCoverageSlice(
+  acc: CostCoverageAccumulator,
+  slice: {
+    uncachedInput: number;
+    cachedInput: number;
+    output: number;
+    costUsd: number | null;
+    model?: string | null;
+  },
+): void {
+  const uncached = Math.max(0, Math.trunc(Number.isFinite(slice.uncachedInput) ? slice.uncachedInput : 0));
+  const cached = Math.max(0, Math.trunc(Number.isFinite(slice.cachedInput) ? slice.cachedInput : 0));
+  const output = Math.max(0, Math.trunc(Number.isFinite(slice.output) ? slice.output : 0));
+  const totalSliceTokens = uncached + cached + output;
+  const validCost =
+    typeof slice.costUsd === "number" && Number.isFinite(slice.costUsd) && slice.costUsd >= 0
+      ? slice.costUsd
+      : null;
+
+  if (totalSliceTokens === 0) {
+    if (validCost !== null && validCost > 0) {
+      acc.knownCostUsd += validCost;
+      acc.hasKnownCost = true;
+    }
+    return;
+  }
+
+  if (validCost !== null) {
+    acc.pricedTokens += totalSliceTokens;
+    acc.knownCostUsd += validCost;
+    acc.hasKnownCost = true;
+  } else {
+    acc.unpricedUncachedInput += uncached;
+    acc.unpricedCachedInput += cached;
+    acc.unpricedOutput += output;
+    const trimmedModel = typeof slice.model === "string" ? slice.model.trim() : "";
+    if (trimmedModel.length > 0) {
+      acc.unpricedModels.add(trimmedModel);
+    }
+  }
+}
+
+export function finalizeCostCoverage(acc: CostCoverageAccumulator): {
+  estimatedCostUsd: number | null;
+  knownCostUsd: number | null;
+  costCoverageRatio: number;
+  unpricedTokens: ObservatoryUnpricedTokens;
+  unpricedModels: string[];
+} {
+  const unpricedTotal =
+    acc.unpricedUncachedInput + acc.unpricedCachedInput + acc.unpricedOutput;
+  const totalTokens = acc.pricedTokens + unpricedTotal;
+  const unpricedTokens: ObservatoryUnpricedTokens = {
+    uncachedInput: acc.unpricedUncachedInput,
+    cachedInput: acc.unpricedCachedInput,
+    output: acc.unpricedOutput,
+  };
+  const unpricedModels = [...acc.unpricedModels].sort().slice(0, 20);
+
+  if (totalTokens === 0) {
+    const zeroCost = acc.hasKnownCost ? roundUsd(acc.knownCostUsd) : 0;
+    return {
+      estimatedCostUsd: zeroCost,
+      knownCostUsd: zeroCost,
+      costCoverageRatio: 1,
+      unpricedTokens,
+      unpricedModels,
+    };
+  }
+
+  if (unpricedTotal === 0) {
+    const exactCost = roundUsd(acc.knownCostUsd);
+    return {
+      estimatedCostUsd: exactCost,
+      knownCostUsd: exactCost,
+      costCoverageRatio: 1,
+      unpricedTokens,
+      unpricedModels,
+    };
+  }
+
+  if (acc.pricedTokens === 0) {
+    return {
+      estimatedCostUsd: null,
+      knownCostUsd: null,
+      costCoverageRatio: 0,
+      unpricedTokens,
+      unpricedModels,
+    };
+  }
+
+  const rawRatio = acc.pricedTokens / totalTokens;
+  const costCoverageRatio = Math.min(0.9999, Number(rawRatio.toFixed(4)));
+  return {
+    estimatedCostUsd: null,
+    knownCostUsd: roundUsd(acc.knownCostUsd),
+    costCoverageRatio,
+    unpricedTokens,
+    unpricedModels,
+  };
 }

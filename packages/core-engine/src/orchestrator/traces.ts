@@ -2,7 +2,6 @@ import {
   classifyToolCategory,
   computeTokenQuadrant,
   estimateTokenCostUsd,
-  roundUsd,
   ToolCategorySchema,
   type ExternalDelegationRecord,
   type RolloverChainGeneration,
@@ -19,7 +18,13 @@ import {
   type WorkstreamRecord,
 } from "@nous/protocol";
 import type { OrchestratorContext } from "./context.js";
-import { deriveAutoSessionTitle, resolveEffectiveContextWindowTokens } from "./helpers.js";
+import {
+  addCostCoverageSlice,
+  createCostCoverageAccumulator,
+  deriveAutoSessionTitle,
+  finalizeCostCoverage,
+  resolveEffectiveContextWindowTokens,
+} from "./helpers.js";
 import {
   GuardrailError,
   type BotRecord,
@@ -802,8 +807,7 @@ export class TraceService {
         let toolMs = 0;
         let approvalWaitMs = 0;
         let rolloverCount = 0;
-        let botEstimatedUsd = 0;
-        let botHasKnownCost = false;
+        const botCostAcc = createCostCoverageAccumulator();
 
         for (const s of sortedSessions) {
           grossInput += s.tokens.grossInput;
@@ -816,11 +820,15 @@ export class TraceService {
           toolMs += s.toolMs;
           approvalWaitMs += s.approvalWaitMs;
           if (s.edgeKind === "rollover") rolloverCount += 1;
-          if (typeof s.estimatedCostUsd === "number") {
-            botEstimatedUsd += s.estimatedCostUsd;
-            botHasKnownCost = true;
-          }
+          addCostCoverageSlice(botCostAcc, {
+            uncachedInput: s.tokens.uncachedInput,
+            cachedInput: s.tokens.cachedInput,
+            output: s.tokens.output,
+            costUsd: typeof s.estimatedCostUsd === "number" ? s.estimatedCostUsd : null,
+            model: s.model,
+          });
         }
+        const botCost = finalizeCostCoverage(botCostAcc);
 
         if (rolloverCount >= 2) {
           anomalies.push({
@@ -853,11 +861,9 @@ export class TraceService {
             output,
             weightedCostUnits,
           },
-          estimatedCostUsd: botHasKnownCost
-            ? roundUsd(botEstimatedUsd)
-            : grossInput === 0 && output === 0
-              ? 0
-              : null,
+          estimatedCostUsd: botCost.estimatedCostUsd,
+          knownCostUsd: botCost.knownCostUsd,
+          costCoverageRatio: botCost.costCoverageRatio,
           sessions: sortedSessions,
         };
       })
@@ -1027,8 +1033,7 @@ export class TraceService {
     let totalToolMs = 0;
     let totalApprovalWaitMs = 0;
     let totalRollovers = 0;
-    let totalEstimatedUsd = 0;
-    let totalHasKnownCost = false;
+    const summaryCostAcc = createCostCoverageAccumulator();
 
     for (const s of traceSessions) {
       totalGross += s.tokens.grossInput;
@@ -1041,11 +1046,15 @@ export class TraceService {
       totalToolMs += s.toolMs;
       totalApprovalWaitMs += s.approvalWaitMs;
       if (s.edgeKind === "rollover") totalRollovers += 1;
-      if (typeof s.estimatedCostUsd === "number") {
-        totalEstimatedUsd += s.estimatedCostUsd;
-        totalHasKnownCost = true;
-      }
+      addCostCoverageSlice(summaryCostAcc, {
+        uncachedInput: s.tokens.uncachedInput,
+        cachedInput: s.tokens.cachedInput,
+        output: s.tokens.output,
+        costUsd: typeof s.estimatedCostUsd === "number" ? s.estimatedCostUsd : null,
+        model: s.model,
+      });
     }
+    const summaryCost = finalizeCostCoverage(summaryCostAcc);
 
     const delegationCount = edges
       .filter((e) => e.kind === "delegation")
@@ -1075,11 +1084,9 @@ export class TraceService {
           output: totalOutput,
           weightedCostUnits: totalWeighted,
         },
-        estimatedCostUsd: totalHasKnownCost
-          ? roundUsd(totalEstimatedUsd)
-          : totalGross === 0 && totalOutput === 0
-            ? 0
-            : null,
+        estimatedCostUsd: summaryCost.estimatedCostUsd,
+        knownCostUsd: summaryCost.knownCostUsd,
+        costCoverageRatio: summaryCost.costCoverageRatio,
       },
       bots,
       edges,

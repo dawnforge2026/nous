@@ -2203,6 +2203,12 @@ export interface RolloverChainResponse {
   generations: RolloverChainGeneration[];
 }
 
+export interface ObservatoryUnpricedTokens {
+  uncachedInput: number;
+  cachedInput: number;
+  output: number;
+}
+
 export interface ObservatoryDailyUsage {
   date: string;
   uncachedInput: number;
@@ -2211,6 +2217,10 @@ export interface ObservatoryDailyUsage {
   grossInput: number;
   steps: number;
   sessions: number;
+  estimatedCostUsd?: number | null;
+  knownCostUsd?: number | null;
+  costCoverageRatio?: number;
+  unpricedTokens?: ObservatoryUnpricedTokens;
 }
 
 export interface ObservatoryBotUsage {
@@ -2224,6 +2234,10 @@ export interface ObservatoryBotUsage {
   grossInput: number;
   cacheHitRatio: number;
   weightedCostUnits: number;
+  estimatedCostUsd?: number | null;
+  knownCostUsd?: number | null;
+  costCoverageRatio?: number;
+  unpricedTokens?: ObservatoryUnpricedTokens;
 }
 
 export interface ObservatoryRecentRunBot {
@@ -2282,6 +2296,10 @@ export interface ObservatoryOverview {
     uncachedInput?: number;
     weightedCostUnits?: number;
     estimatedCostUsd?: number | null;
+    knownCostUsd?: number | null;
+    costCoverageRatio?: number;
+    unpricedTokens?: ObservatoryUnpricedTokens;
+    unpricedModels?: string[];
   };
   sessions: { total: number; byStatus: Record<string, number> };
   jobs: { total: number; byState: Record<string, number> };

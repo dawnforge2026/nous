@@ -4,12 +4,13 @@ import {
   estimateTokenCostUsd,
   HookEventNameSchema,
   MobilePushEventKindSchema,
+  ObservatoryOverviewSchema,
   ObserverHookEventNameSchema,
   resolveModelPricing,
 } from "./index.js";
 
 describe("Model USD pricing catalog & CostBudget schemas", () => {
-  it("resolves exact, wildcard, and provider-prefixed models and returns null for unknown models", () => {
+  it("resolves exact, wildcard, provider-prefixed, and context/variant-suffixed models and returns null for unknown models", () => {
     const sonnet = resolveModelPricing("claude-sonnet-4-5-20260929");
     expect(sonnet).not.toBeNull();
     expect(sonnet?.usdPerMillionInput).toBe(3);
@@ -19,6 +20,12 @@ describe("Model USD pricing catalog & CostBudget schemas", () => {
     const prefixed = resolveModelPricing("anthropic/claude-opus-4-1");
     expect(prefixed?.usdPerMillionInput).toBe(15);
 
+    // Strips optional context/variant suffixes like `[1m]` and `:thinking`
+    expect(resolveModelPricing("claude-sonnet-4-6[1m]")?.usdPerMillionInput).toBe(3);
+    expect(resolveModelPricing("anthropic/claude-opus-4-6[1m]:thinking")?.usdPerMillionInput).toBe(15);
+    expect(resolveModelPricing("openai/gpt-5.4:high")?.usdPerMillionInput).toBe(1.25);
+    expect(resolveModelPricing("google/gemini-2.5-pro[1m]")?.usdPerMillionInput).toBe(1.25);
+
     const gpt5Mini = resolveModelPricing("openai/gpt-5-mini-2026");
     expect(gpt5Mini?.usdPerMillionInput).toBe(0.25);
 
@@ -26,8 +33,71 @@ describe("Model USD pricing catalog & CostBudget schemas", () => {
     expect(geminiFlash?.usdPerMillionInput).toBe(0.15);
 
     expect(resolveModelPricing("my-custom-unknown-local-llm")).toBeNull();
+    expect(resolveModelPricing("[1m]")).toBeNull();
+    expect(resolveModelPricing(":thinking")).toBeNull();
     expect(resolveModelPricing("default")).toBeNull();
     expect(resolveModelPricing("")).toBeNull();
+  });
+
+  it("parses ObservatoryOverviewSchema partial-coverage pricing metadata cleanly", () => {
+    const parsed = ObservatoryOverviewSchema.parse({
+      generatedAt: Date.now(),
+      tokens: {
+        totalInput: 1_000_000,
+        totalCached: 500_000,
+        totalOutput: 100_000,
+        cacheHitRatio: 0.5,
+        uncachedInput: 500_000,
+        weightedCostUnits: 1_050_000,
+        estimatedCostUsd: null,
+        knownCostUsd: 1.25,
+        costCoverageRatio: 0.25,
+        unpricedTokens: { uncachedInput: 400_000, cachedInput: 350_000, output: 75_000 },
+        unpricedModels: ["custom-proxy-v1"],
+      },
+      sessions: { total: 2, byStatus: { idle: 2 } },
+      jobs: { total: 2, byState: { succeeded: 2 } },
+      drafts: { proposed: 0, applied: 0, rejected: 0 },
+      toolStats: [],
+      nodes: [],
+      dailyUsage: [
+        {
+          date: "2026-12-30",
+          uncachedInput: 500_000,
+          cachedInput: 500_000,
+          output: 100_000,
+          grossInput: 1_000_000,
+          steps: 12,
+          sessions: 2,
+          estimatedCostUsd: null,
+          knownCostUsd: 1.25,
+          costCoverageRatio: 0.25,
+          unpricedTokens: { uncachedInput: 400_000, cachedInput: 350_000, output: 75_000 },
+        },
+      ],
+      byBot: [
+        {
+          botId: "bot-1",
+          name: "MixedBot",
+          slug: "mixed-bot",
+          sessionCount: 2,
+          uncachedInput: 500_000,
+          cachedInput: 500_000,
+          output: 100_000,
+          grossInput: 1_000_000,
+          cacheHitRatio: 0.5,
+          weightedCostUnits: 1_050_000,
+          estimatedCostUsd: null,
+          knownCostUsd: 1.25,
+          costCoverageRatio: 0.25,
+          unpricedTokens: { uncachedInput: 400_000, cachedInput: 350_000, output: 75_000 },
+        },
+      ],
+    });
+    expect(parsed.tokens.estimatedCostUsd).toBeNull();
+    expect(parsed.tokens.knownCostUsd).toBe(1.25);
+    expect(parsed.tokens.costCoverageRatio).toBe(0.25);
+    expect(parsed.tokens.unpricedModels).toEqual(["custom-proxy-v1"]);
   });
 
   it("estimates real USD cost accurately with cached input separation", () => {

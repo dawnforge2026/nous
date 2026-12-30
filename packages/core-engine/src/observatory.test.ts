@@ -698,4 +698,307 @@ describe("@nous/core-engine Native Observatory", () => {
 
     coreDb.close();
   });
+
+  it("enforces partial-coverage cost honesty across Observatory, Traces, and Workstreams", () => {
+    const coreDb = new CoreDatabase(":memory:");
+    const orch = new CoreOrchestrator(coreDb, new CoreEventBus());
+    try {
+      orch.upsertNode({
+        id: "node-cost-cov",
+        name: "Coverage Node",
+        platform: "linux",
+        arch: "x64",
+        publicKey: "pk-cov",
+        capabilities: { acpProviders: ["claude-acp"], herdrCore: false, agentBrowser: false, osSandbox: "none", cow: "none" },
+        allowedRoots: ["/tmp"],
+        status: "online",
+      });
+
+      const knownBot = orch.createBot({
+        id: "bot-known",
+        name: "KnownBot",
+        defaultNodeId: "node-cost-cov",
+        defaultProvider: "claude-acp",
+        defaultModel: "claude-sonnet-4-6[1m]",
+        homeDir: "/tmp",
+      });
+      const unknownBot = orch.createBot({
+        id: "bot-unknown",
+        name: "UnknownBot",
+        defaultNodeId: "node-cost-cov",
+        defaultProvider: "claude-acp",
+        defaultModel: "custom-proxy-llm-v9",
+        homeDir: "/tmp",
+      });
+
+      const ws = orch.createWorkstream({ title: "Mixed Pricing Workstream" });
+      const now = Date.UTC(2026, 11, 30, 12, 0, 0);
+
+      // Known session: 100k uncached input ($0.30) + 0 cached + 10k output ($0.15) = $0.45 (110k total tokens)
+      const rootSess = orch.createSession({ botId: knownBot.id, workstreamId: ws.id, title: "Known root" });
+      const t1 = orch.submitTurn({ callerId: "test", requestId: "cov-1", sessionId: rootSess.id, userPrompt: "Hello" });
+      orch.ingestTurnEvent({
+        sessionId: rootSess.id,
+        runId: t1.runId,
+        generation: t1.generation,
+        event: { type: "usage", inputTokens: 100_000, cachedTokens: 0, outputTokens: 10_000 },
+      });
+      orch.ingestTurnEvent({
+        sessionId: rootSess.id,
+        runId: t1.runId,
+        generation: t1.generation,
+        event: { type: "done", finalText: "ok" },
+      });
+
+      // Unknown delegated child session: 1,000k gross (400k uncached + 600k cached) + 90k output = 1,090k tokens
+      const childSess = orch.createSession({
+        botId: unknownBot.id,
+        parentSessionId: rootSess.id,
+        workstreamId: ws.id,
+        title: "Unknown child",
+      });
+      const t2 = orch.submitTurn({ callerId: "test", requestId: "cov-2", sessionId: childSess.id, userPrompt: "Subtask" });
+      orch.ingestTurnEvent({
+        sessionId: childSess.id,
+        runId: t2.runId,
+        generation: t2.generation,
+        event: { type: "usage", inputTokens: 1_000_000, cachedTokens: 600_000, outputTokens: 90_000 },
+      });
+      orch.ingestTurnEvent({
+        sessionId: childSess.id,
+        runId: t2.runId,
+        generation: t2.generation,
+        event: { type: "done", finalText: "done" },
+      });
+
+      for (const sid of [rootSess.id, childSess.id]) {
+        coreDb.db.prepare("UPDATE sessions SET created_at = ?, updated_at = ? WHERE id = ?").run(now, now, sid);
+        coreDb.db.prepare("UPDATE session_events SET created_at = ? WHERE session_id = ?").run(now, sid);
+      }
+
+      const obs = ObservatoryOverviewSchema.parse(orch.getObservatoryOverview({ range: "7d", now }));
+      // Total tokens = 110k priced + 1,090k unpriced = 1,200k -> ratio = 110/1200 = 0.0917
+      expect(obs.tokens.estimatedCostUsd).toBeNull();
+      expect(obs.tokens.knownCostUsd).toBe(0.45);
+      expect(obs.tokens.costCoverageRatio).toBeCloseTo(110 / 1200, 4);
+      expect(obs.tokens.unpricedTokens).toEqual({
+        uncachedInput: 400_000,
+        cachedInput: 600_000,
+        output: 90_000,
+      });
+      expect(obs.tokens.unpricedModels).toEqual(["custom-proxy-llm-v9"]);
+
+      // Daily usage carries identical partial-coverage metadata
+      expect(obs.dailyUsage).toHaveLength(1);
+      expect(obs.dailyUsage[0]?.estimatedCostUsd).toBeNull();
+      expect(obs.dailyUsage[0]?.knownCostUsd).toBe(0.45);
+      expect(obs.dailyUsage[0]?.costCoverageRatio).toBeCloseTo(110 / 1200, 4);
+      expect(obs.dailyUsage[0]?.unpricedTokens).toEqual({
+        uncachedInput: 400_000,
+        cachedInput: 600_000,
+        output: 90_000,
+      });
+
+      // Per-bot: KnownBot is 100% priced (exact), UnknownBot is 0% priced (null)
+      const knownAgg = obs.byBot.find((b) => b.botId === knownBot.id)!;
+      const unknownAgg = obs.byBot.find((b) => b.botId === unknownBot.id)!;
+      expect(knownAgg.estimatedCostUsd).toBe(0.45);
+      expect(knownAgg.knownCostUsd).toBe(0.45);
+      expect(knownAgg.costCoverageRatio).toBe(1);
+      expect(unknownAgg.estimatedCostUsd).toBeNull();
+      expect(unknownAgg.knownCostUsd).toBeNull();
+      expect(unknownAgg.costCoverageRatio).toBe(0);
+      expect(unknownAgg.unpricedTokens).toEqual({
+        uncachedInput: 400_000,
+        cachedInput: 600_000,
+        output: 90_000,
+      });
+
+      // Trace summary and Workstream summary enforce the same partial-coverage guard
+      const trace = orch.getTaskTrace(rootSess.id);
+      expect(trace.summary.estimatedCostUsd).toBeNull();
+      expect(trace.summary.knownCostUsd).toBe(0.45);
+      expect(trace.summary.costCoverageRatio).toBeCloseTo(110 / 1200, 4);
+      expect(trace.bots.find((b) => b.botId === knownBot.id)?.estimatedCostUsd).toBe(0.45);
+      expect(trace.bots.find((b) => b.botId === unknownBot.id)?.estimatedCostUsd).toBeNull();
+
+      const wsList = orch.listWorkstreams();
+      expect(wsList[0]?.estimatedCostUsd).toBeNull();
+      expect(wsList[0]?.knownCostUsd).toBe(0.45);
+      expect(wsList[0]?.costCoverageRatio).toBeCloseTo(110 / 1200, 4);
+    } finally {
+      coreDb.close();
+    }
+  });
+
+  it("reconciles interrupted-turn flushed residuals consistently across all, 7d, byBot, and dailyUsage without leaking older turns", () => {
+    const coreDb = new CoreDatabase(":memory:");
+    const orch = new CoreOrchestrator(coreDb, new CoreEventBus());
+    try {
+      orch.upsertNode({
+        id: "node-recon",
+        name: "Recon Node",
+        platform: "linux",
+        arch: "x64",
+        publicKey: "pk-recon",
+        capabilities: { acpProviders: ["claude-acp"], herdrCore: false, agentBrowser: false, osSandbox: "none", cow: "none" },
+        allowedRoots: ["/tmp"],
+        status: "online",
+      });
+      const bot = orch.createBot({
+        id: "bot-recon",
+        name: "ReconBot",
+        defaultNodeId: "node-recon",
+        defaultProvider: "claude-acp",
+        defaultModel: "claude-sonnet-4-5",
+        homeDir: "/tmp",
+      });
+
+      const now = Date.UTC(2026, 11, 30, 12, 0, 0);
+      const twoDaysAgo = Date.UTC(2026, 11, 28, 12, 0, 0);
+      const tenDaysAgo = Date.UTC(2026, 11, 20, 12, 0, 0);
+
+      // Session 1: Completed Turn 1 (2d ago: 100k gross / 60k cached / 10k out) +
+      // Interrupted Turn 2 flushed to sessions.total_* today (+50k gross / +30k cached / +5k out, NO usage event)
+      const s1 = orch.createSession({ botId: bot.id, title: "Interrupted session" });
+      coreDb.db
+        .prepare(
+          `INSERT INTO session_events (event_id, session_id, turn_index, generation, kind, payload_json, superseded, created_at)
+           VALUES (?, ?, 1, 1, 'usage', ?, 0, ?)`,
+        )
+        .run(
+          "ev_s1_t1",
+          s1.id,
+          JSON.stringify({ inputTokens: 100_000, cachedTokens: 60_000, outputTokens: 10_000 }),
+          twoDaysAgo,
+        );
+      coreDb.db
+        .prepare(
+          `UPDATE sessions
+           SET total_input_tokens = 150000, total_cached_tokens = 90000, total_output_tokens = 15000,
+               created_at = ?, updated_at = ?
+           WHERE id = ?`,
+        )
+        .run(twoDaysAgo, now, s1.id);
+
+      // Session 2: Turn 1 (10d ago: 200k gross / 100k cached / 20k out) + Turn 2 (today: 40k gross / 20k cached / 4k out)
+      // Total matches events exactly -> 0 residual; 7d must NOT leak Turn 1 from 10d ago!
+      const s2 = orch.createSession({ botId: bot.id, title: "Long-lived session" });
+      coreDb.db
+        .prepare(
+          `INSERT INTO session_events (event_id, session_id, turn_index, generation, kind, payload_json, superseded, created_at)
+           VALUES (?, ?, 1, 1, 'usage', ?, 0, ?)`,
+        )
+        .run(
+          "ev_s2_t1",
+          s2.id,
+          JSON.stringify({ inputTokens: 200_000, cachedTokens: 100_000, outputTokens: 20_000 }),
+          tenDaysAgo,
+        );
+      coreDb.db
+        .prepare(
+          `INSERT INTO session_events (event_id, session_id, turn_index, generation, kind, payload_json, superseded, created_at)
+           VALUES (?, ?, 2, 1, 'usage', ?, 0, ?)`,
+        )
+        .run(
+          "ev_s2_t2",
+          s2.id,
+          JSON.stringify({ inputTokens: 40_000, cachedTokens: 20_000, outputTokens: 4_000 }),
+          now,
+        );
+      coreDb.db
+        .prepare(
+          `UPDATE sessions
+           SET total_input_tokens = 240000, total_cached_tokens = 120000, total_output_tokens = 24000,
+               created_at = ?, updated_at = ?
+           WHERE id = ?`,
+        )
+        .run(tenDaysAgo, now, s2.id);
+
+      const obsAll = ObservatoryOverviewSchema.parse(orch.getObservatoryOverview({ range: "all", now }));
+      const sumDailyAllUncached = obsAll.dailyUsage.reduce((a, d) => a + d.uncachedInput, 0);
+      const sumDailyAllCached = obsAll.dailyUsage.reduce((a, d) => a + d.cachedInput, 0);
+      const sumDailyAllOut = obsAll.dailyUsage.reduce((a, d) => a + d.output, 0);
+      expect(obsAll.tokens.totalInput).toBe(390_000);
+      expect(obsAll.tokens.totalCached).toBe(210_000);
+      expect(obsAll.tokens.uncachedInput).toBe(180_000);
+      expect(obsAll.tokens.totalOutput).toBe(39_000);
+      expect(sumDailyAllUncached).toBe(obsAll.tokens.uncachedInput);
+      expect(sumDailyAllCached).toBe(obsAll.tokens.totalCached);
+      expect(sumDailyAllOut).toBe(obsAll.tokens.totalOutput);
+
+      // 7d includes s1 Turn 1 (2d ago) + s1 residual (today) + s2 Turn 2 (today) = 190k gross / 110k cached / 19k out
+      // and strictly excludes s2 Turn 1 (10d ago)!
+      const obs7d = ObservatoryOverviewSchema.parse(orch.getObservatoryOverview({ range: "7d", now }));
+      expect(obs7d.tokens.totalInput).toBe(190_000);
+      expect(obs7d.tokens.totalCached).toBe(110_000);
+      expect(obs7d.tokens.uncachedInput).toBe(80_000);
+      expect(obs7d.tokens.totalOutput).toBe(19_000);
+      expect(obs7d.dailyUsage.reduce((a, d) => a + d.uncachedInput, 0)).toBe(obs7d.tokens.uncachedInput);
+      expect(obs7d.dailyUsage.reduce((a, d) => a + d.cachedInput, 0)).toBe(obs7d.tokens.totalCached);
+      expect(obs7d.dailyUsage.reduce((a, d) => a + d.output, 0)).toBe(obs7d.tokens.totalOutput);
+      expect(obs7d.dailyUsage.find((d) => d.date === "2026-12-30")).toMatchObject({
+        grossInput: 90_000, // 50k residual + 40k s2 Turn 2
+        cachedInput: 50_000,
+        uncachedInput: 40_000,
+        output: 9_000,
+      });
+    } finally {
+      coreDb.close();
+    }
+  });
+
+  it("computes exact dailyUsage.steps via SQL GROUP BY even when recent days exceed 10,000 tool_call rows", () => {
+    const coreDb = new CoreDatabase(":memory:");
+    const orch = new CoreOrchestrator(coreDb, new CoreEventBus());
+    try {
+      orch.upsertNode({
+        id: "node-steps",
+        name: "Steps Node",
+        platform: "linux",
+        arch: "x64",
+        publicKey: "pk-steps",
+        capabilities: { acpProviders: ["codex-acp"], herdrCore: false, agentBrowser: false, osSandbox: "none", cow: "none" },
+        allowedRoots: ["/tmp"],
+        status: "online",
+      });
+      const bot = orch.createBot({
+        id: "bot-steps",
+        name: "StepsBot",
+        defaultNodeId: "node-steps",
+        defaultProvider: "codex-acp",
+        defaultModel: "gpt-5.4",
+        homeDir: "/tmp",
+      });
+      const sess = orch.createSession({ botId: bot.id, title: "Heavy tool calls" });
+
+      const now = Date.UTC(2026, 11, 30, 14, 0, 0);
+      const threeDaysAgo = Date.UTC(2026, 11, 27, 14, 0, 0);
+
+      coreDb.transaction(() => {
+        const ins = coreDb.db.prepare(
+          `INSERT INTO session_events (event_id, session_id, turn_index, generation, kind, payload_json, superseded, created_at)
+           VALUES (?, ?, 1, 1, 'tool_call', ?, 0, ?)`,
+        );
+        // 25 earlier-day tool_call events
+        for (let i = 0; i < 25; i++) {
+          ins.run(`ev_old_tc_${i}`, sess.id, JSON.stringify({ callId: `old_${i}`, name: "read_file" }), threeDaysAgo + i);
+        }
+        // 10,050 today tool_call events (> 10,000 LIMIT!)
+        for (let i = 0; i < 10_050; i++) {
+          ins.run(`ev_new_tc_${i}`, sess.id, JSON.stringify({ callId: `new_${i}`, name: "read_file" }), now - 20_000 + i);
+        }
+      });
+
+      const obs7d = ObservatoryOverviewSchema.parse(orch.getObservatoryOverview({ range: "7d", now }));
+      const dayOld = obs7d.dailyUsage.find((d) => d.date === "2026-12-27");
+      const dayToday = obs7d.dailyUsage.find((d) => d.date === "2026-12-30");
+      expect(dayOld?.steps).toBe(25);
+      expect(dayOld?.sessions).toBe(1);
+      expect(dayToday?.steps).toBe(10_050);
+      expect(dayToday?.sessions).toBe(1);
+    } finally {
+      coreDb.close();
+    }
+  });
 });

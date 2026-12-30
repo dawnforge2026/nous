@@ -66,9 +66,12 @@ function normalizeModelIdentifier(raw: string): string {
   if (!trimmed) return "";
   // Strip optional provider prefix like `anthropic/claude-sonnet-4-5` or `openai/gpt-5`
   const slashIdx = trimmed.lastIndexOf("/");
-  const base = slashIdx >= 0 ? trimmed.slice(slashIdx + 1) : trimmed;
-  // Normalize dots/underscores in common version separators where helpful only during matching fallback
-  return base;
+  const withoutProvider = slashIdx >= 0 ? trimmed.slice(slashIdx + 1) : trimmed;
+  // Strip optional context/variant suffixes like `[1m]`, `[200k]`, `:thinking`, `:high`
+  return withoutProvider
+    .replace(/\[[^\]]*\]/g, "")
+    .replace(/:[^:\s/]+/g, "")
+    .trim();
 }
 
 /**

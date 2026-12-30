@@ -12,7 +12,6 @@ import {
   WorktreeRecordStatusSchema,
   computeTokenQuadrant,
   estimateTokenCostUsd,
-  roundUsd,
   type CowStrategy,
   type WorkstreamCreateInput,
   type WorkstreamDoc,
@@ -29,10 +28,14 @@ import {
 } from "@nous/protocol";
 import type { OrchestratorContext } from "./context.js";
 import {
+  addCostCoverageSlice,
   buildBoundaryAwareSnippet,
+  createCostCoverageAccumulator,
   escapeSqlLike,
+  finalizeCostCoverage,
   sanitizeSearchQuery,
   utf8ByteLength,
+  type CostCoverageAccumulator,
 } from "./helpers.js";
 import { GuardrailError, type BotRecord } from "./types.js";
 
@@ -229,6 +232,8 @@ export class WorkstreamService {
       docCount: number;
       totalTokens: number;
       estimatedCostUsd: number | null;
+      knownCostUsd: number | null;
+      costCoverageRatio: number;
       pendingAttentionCount: number;
       openBatchCount: number;
     }
@@ -261,8 +266,7 @@ export class WorkstreamService {
         activeCount: number;
         totalCount: number;
         totalTokens: number;
-        estimatedUsd: number;
-        hasKnownCost: boolean;
+        costAcc: CostCoverageAccumulator;
       }
     >();
     const sessGroupRows = this.ctx.coreDb.db
@@ -292,7 +296,12 @@ export class WorkstreamService {
     for (const r of sessGroupRows) {
       let agg = sessAgg.get(r.workstream_id);
       if (!agg) {
-        agg = { activeCount: 0, totalCount: 0, totalTokens: 0, estimatedUsd: 0, hasKnownCost: false };
+        agg = {
+          activeCount: 0,
+          totalCount: 0,
+          totalTokens: 0,
+          costAcc: createCostCoverageAccumulator(),
+        };
         sessAgg.set(r.workstream_id, agg);
       }
       agg.activeCount += Number(r.active_cnt ?? 0);
@@ -309,10 +318,13 @@ export class WorkstreamService {
         cachedTokens: q.cachedInput,
         outputTokens: q.output,
       });
-      if (usd !== null) {
-        agg.estimatedUsd += usd;
-        agg.hasKnownCost = true;
-      }
+      addCostCoverageSlice(agg.costAcc, {
+        uncachedInput: q.uncachedInput,
+        cachedInput: q.cachedInput,
+        output: q.output,
+        costUsd: usd,
+        model: r.model,
+      });
     }
 
     const worktreeCounts = new Map<string, number>();
@@ -398,6 +410,7 @@ export class WorkstreamService {
       const ws = this.mapWorkstreamRow(row);
       const sAgg = sessAgg.get(ws.id);
       const totalTokens = sAgg?.totalTokens ?? 0;
+      const cost = sAgg ? finalizeCostCoverage(sAgg.costAcc) : null;
       return {
         ...ws,
         activeSessionCount: sAgg?.activeCount ?? 0,
@@ -405,11 +418,9 @@ export class WorkstreamService {
         activeWorktreeCount: worktreeCounts.get(ws.id) ?? 0,
         docCount: docCounts.get(ws.id) ?? 0,
         totalTokens,
-        estimatedCostUsd: sAgg?.hasKnownCost
-          ? roundUsd(sAgg.estimatedUsd)
-          : totalTokens === 0
-            ? 0
-            : null,
+        estimatedCostUsd: cost ? cost.estimatedCostUsd : 0,
+        knownCostUsd: cost ? cost.knownCostUsd : 0,
+        costCoverageRatio: cost ? cost.costCoverageRatio : 1,
         pendingAttentionCount: pendingAttentionCounts.get(ws.id) ?? 0,
         openBatchCount: openBatchCounts.get(ws.id) ?? 0,
       };
