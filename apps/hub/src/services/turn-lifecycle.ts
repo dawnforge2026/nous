@@ -10,12 +10,10 @@ import {
 import { redactSecrets, redactUnknownPayload, type CompiledKnowledgeContext } from "@nous/knowledge";
 import {
   ArtifactRefSchema,
-  BotSoftRolloverStepsSchema,
   buildNousHubMcpServerName,
   classifyToolCategory,
   EffortLevelSchema,
   isGenuineDelegationToolName,
-  parseBotSoftRolloverSteps,
   parseSubagentCallId,
   reconcileEffortAgainstChoices,
   type ArtifactRef,
@@ -566,11 +564,8 @@ export class TurnLifecycleService implements TurnLifecycleServiceFacade {
     const trimmed = botId.trim();
     if (!trimmed) return null;
     try {
-      const row = this.ctx.coreDb.db
-        .prepare("SELECT config_json FROM bots WHERE id = ?")
-        .get(trimmed) as { config_json?: string } | undefined;
-      if (!row?.config_json) return null;
-      return parseBotSoftRolloverSteps(row.config_json);
+      const bot = this.ctx.orchestrator.getBot(trimmed);
+      return bot?.softRolloverSteps ?? null;
     } catch {
       return null;
     }
@@ -581,39 +576,11 @@ export class TurnLifecycleService implements TurnLifecycleServiceFacade {
     if (!bot) {
       throw new GuardrailError("BOT_NOT_FOUND", `Unknown bot: ${botId}`);
     }
-    let validated: number | null = null;
-    if (softRolloverSteps !== null) {
-      const parsed = BotSoftRolloverStepsSchema.safeParse(softRolloverSteps);
-      if (!parsed.success) {
-        throw new GuardrailError(
-          "INVALID_BOT_CONFIG",
-          `softRolloverSteps must be an integer between 50 and 500 (received ${String(softRolloverSteps)})`,
-        );
-      }
-      validated = parsed.data;
+    const updated = this.ctx.orchestrator.updateBot(bot.id, { softRolloverSteps });
+    if (!updated) {
+      throw new GuardrailError("BOT_NOT_FOUND", `Unknown bot: ${botId}`);
     }
-
-    const row = this.ctx.coreDb.db
-      .prepare("SELECT config_json FROM bots WHERE id = ?")
-      .get(bot.id) as { config_json?: string } | undefined;
-    let cfg: Record<string, unknown> = {};
-    try {
-      const parsed = JSON.parse(row?.config_json || "{}") as unknown;
-      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-        cfg = parsed as Record<string, unknown>;
-      }
-    } catch {
-      cfg = {};
-    }
-    if (validated === null) {
-      delete cfg.softRolloverSteps;
-    } else {
-      cfg.softRolloverSteps = validated;
-    }
-    this.ctx.coreDb.db
-      .prepare("UPDATE bots SET config_json = ?, updated_at = ? WHERE id = ?")
-      .run(JSON.stringify(cfg), Date.now(), bot.id);
-    return validated;
+    return updated.softRolloverSteps ?? null;
   }
 
   public assessEffectiveRollover(

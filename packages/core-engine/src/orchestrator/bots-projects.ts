@@ -2,11 +2,15 @@ import { createHash, randomUUID } from "node:crypto";
 import {
   AcpPermissionPolicySchema,
   ApprovalRulesConfigSchema,
+  BOT_SOFT_ROLLOVER_STEPS_MAX,
+  BOT_SOFT_ROLLOVER_STEPS_MIN,
+  BotSoftRolloverStepsSchema,
   DEFAULT_MCP_TOOL_GROUPS,
   inspectApprovalRuleOverrides,
   isReservedMcpServerName,
   McpServerConfigSchema,
   McpToolGroupSchema,
+  parseBotSoftRolloverSteps,
   ProjectCreateInputSchema,
   ProjectUpdateInputSchema,
   validateMcpServerUrl,
@@ -118,6 +122,17 @@ function validateAdditionalReadDirs(raw: unknown): string[] {
   return out;
 }
 
+function validateSoftRolloverSteps(raw: unknown): number {
+  const parsed = BotSoftRolloverStepsSchema.safeParse(raw);
+  if (!parsed.success) {
+    throw new GuardrailError(
+      "INVALID_BOT_CONFIG",
+      `softRolloverSteps must be an integer between ${BOT_SOFT_ROLLOVER_STEPS_MIN} and ${BOT_SOFT_ROLLOVER_STEPS_MAX} (received ${String(raw)})`,
+    );
+  }
+  return parsed.data;
+}
+
 export class BotProjectService {
   constructor(
     private readonly ctx: OrchestratorContext,
@@ -139,6 +154,7 @@ export class BotProjectService {
     approvalRules?: ApprovalRulesConfigInput | null;
     maxDelegationDepth?: number;
     tokenBudgetPerRoot?: number;
+    softRolloverSteps?: number | null;
     homeDir: string;
     additionalReadDirs?: string[];
     enabledSkills?: string[];
@@ -234,6 +250,10 @@ export class BotProjectService {
     }
     const tokenBudgetPerRoot =
       params.tokenBudgetPerRoot !== undefined ? Math.trunc(params.tokenBudgetPerRoot) : 10_000_000;
+    const validatedSoftRolloverSteps =
+      params.softRolloverSteps !== undefined && params.softRolloverSteps !== null
+        ? validateSoftRolloverSteps(params.softRolloverSteps)
+        : undefined;
     const now = Date.now();
     const validatedAdditionalReadDirs =
       params.additionalReadDirs !== undefined
@@ -251,6 +271,9 @@ export class BotProjectService {
         : {}),
       ...(normalizedDescription ? { description: normalizedDescription } : {}),
       ...(normalizedDefaultProjectId ? { defaultProjectId: normalizedDefaultProjectId } : {}),
+      ...(validatedSoftRolloverSteps !== undefined
+        ? { softRolloverSteps: validatedSoftRolloverSteps }
+        : {}),
     };
     const mergedConfigObj = mergeBotFailoverConfig(baseConfigObj, {
       ...(params.fallbackProviders !== undefined ? { fallbackProviders: params.fallbackProviders } : {}),
@@ -299,6 +322,7 @@ export class BotProjectService {
       approvalRules?: ApprovalRulesConfigInput | null;
       maxDelegationDepth?: number;
       tokenBudgetPerRoot?: number;
+      softRolloverSteps?: number | null;
       homeDir?: string;
       additionalReadDirs?: string[] | null;
       enabledSkills?: string[];
@@ -455,6 +479,12 @@ export class BotProjectService {
       patch.tokenBudgetPerRoot !== undefined
         ? Math.trunc(patch.tokenBudgetPerRoot)
         : existing.tokenBudgetPerRoot;
+    let nextSoftRolloverSteps: number | undefined = existing.softRolloverSteps;
+    if (patch.softRolloverSteps === null) {
+      nextSoftRolloverSteps = undefined;
+    } else if (patch.softRolloverSteps !== undefined) {
+      nextSoftRolloverSteps = validateSoftRolloverSteps(patch.softRolloverSteps);
+    }
     const nextSkills = patch.enabledSkills ?? existing.enabledSkills;
     const nextSkillPacks = patch.skillPacks ?? existing.skillPacks;
     const now = Date.now();
@@ -471,6 +501,7 @@ export class BotProjectService {
         : {}),
       ...(nextDescription ? { description: nextDescription } : {}),
       ...(nextDefaultProjectId ? { defaultProjectId: nextDefaultProjectId } : {}),
+      ...(nextSoftRolloverSteps !== undefined ? { softRolloverSteps: nextSoftRolloverSteps } : {}),
       ...(existing.fallbackProviders && existing.fallbackProviders.length > 0
         ? { fallbackProviders: existing.fallbackProviders }
         : {}),
@@ -676,6 +707,7 @@ export class BotProjectService {
       typeof parsedCfg.defaultProjectId === "string" && parsedCfg.defaultProjectId.trim().length > 0
         ? parsedCfg.defaultProjectId.trim()
         : null;
+    const softRolloverSteps = parseBotSoftRolloverSteps(parsedCfg);
     const failoverCfg = parseBotFailoverConfig(parsedCfg);
     return {
       id: row.id,
@@ -696,6 +728,7 @@ export class BotProjectService {
       ...(approvalRules ? { approvalRules } : {}),
       maxDelegationDepth: row.max_delegation_depth,
       tokenBudgetPerRoot: row.token_budget_per_root,
+      ...(softRolloverSteps !== null ? { softRolloverSteps } : {}),
       homeDir: row.home_dir,
       ...(additionalReadDirs && additionalReadDirs.length > 0 ? { additionalReadDirs } : {}),
       enabledSkills: JSON.parse(row.enabled_skills) as string[],

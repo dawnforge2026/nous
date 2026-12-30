@@ -9,6 +9,7 @@ import type {
 } from "@nous/protocol";
 import {
   parseBoundedIntOption,
+  parseSoftRolloverStepsOption,
   parseTokenBudgetOption,
   printOut,
   splitCsv,
@@ -215,6 +216,10 @@ export function registerBotsCommands(ctx: CliContext): void {
       "Cache-weighted effective root-tree token budget (default 10000000; 0 = unlimited; cached tokens billed at 0.1x)",
     )
     .option(
+      "--soft-rollover-steps <steps>",
+      "Per-bot soft rollover step warning threshold (integer 50..500)",
+    )
+    .option(
       "--fallback-providers <spec>",
       "Ordered fallback targets: CSV `provider:model[:effort],...` or JSON array",
     )
@@ -226,6 +231,10 @@ export function registerBotsCommands(ctx: CliContext): void {
       const g = program.opts<{ hub: string; json: boolean }>();
       const tokenBudgetPerRoot =
         opts.tokenBudget !== undefined ? parseTokenBudgetOption(String(opts.tokenBudget)) : undefined;
+      const softRolloverSteps =
+        opts.softRolloverSteps !== undefined
+          ? parseSoftRolloverStepsOption(String(opts.softRolloverSteps), { allowClear: false }) ?? undefined
+          : undefined;
       const toolGroups =
         opts.toolGroups !== undefined && String(opts.toolGroups).trim() && String(opts.toolGroups).trim() !== "clear"
           ? (await import("@nous/protocol")).resolveToolGroupsInput(splitCsv(String(opts.toolGroups)) ?? [])
@@ -295,6 +304,7 @@ export function registerBotsCommands(ctx: CliContext): void {
           permissionPolicy: opts.policy,
           ...(opts.acpPolicy ? { acpPermissionPolicy: opts.acpPolicy } : {}),
           ...(tokenBudgetPerRoot !== undefined ? { tokenBudgetPerRoot } : {}),
+          ...(softRolloverSteps !== undefined ? { softRolloverSteps } : {}),
           ...(toolGroups && toolGroups.length > 0 ? { toolGroups } : {}),
           ...(fallbackProviders && fallbackProviders.length > 0 ? { fallbackProviders } : {}),
           ...(failoverPolicy ? { failoverPolicy } : {}),
@@ -329,6 +339,10 @@ export function registerBotsCommands(ctx: CliContext): void {
     .option(
       "--token-budget <n>",
       "Cache-weighted effective root-tree token budget (default 10000000; 0 = unlimited; cached tokens billed at 0.1x)",
+    )
+    .option(
+      "--soft-rollover-steps <steps|clear>",
+      "Per-bot soft rollover step warning threshold (integer 50..500, or `clear` to unset)",
     )
     .option(
       "--fallback-providers <spec>",
@@ -380,6 +394,11 @@ export function registerBotsCommands(ctx: CliContext): void {
       }
       if (opts.tokenBudget !== undefined) {
         patch.tokenBudgetPerRoot = parseTokenBudgetOption(String(opts.tokenBudget));
+      }
+      if (opts.softRolloverSteps !== undefined) {
+        patch.softRolloverSteps = parseSoftRolloverStepsOption(String(opts.softRolloverSteps), {
+          allowClear: true,
+        });
       }
       if (opts.fallbackProviders !== undefined) {
         patch.fallbackProviders = parseFallbackProvidersOption(String(opts.fallbackProviders));

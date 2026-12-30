@@ -135,8 +135,8 @@ nous updates latest [--force] [--endpoint <http(s)Url>] --json
 # Cache-Safe MCP Tool Groups: `--tool-groups <csv|preset|clear>` (presets: all|coordinator|coder|ops-cua|readonly)
 # Frozen at session creation time with deterministic ASCII ordering & listChanged: false to preserve LLM KV Prefix Cache.
 nous bots create --name dev --node <nodeId> --provider codex-acp --model <model> --home <dir> \
-  --description "Backend specialist" --default-project <projectId> --policy L1 --acp-policy auto_l1 --token-budget 10000000 --tool-groups coder --json
-nous bots update dev --description "Lead backend engineer" --default-project <projectId|clear> --model <newModel> --effort high --acp-policy bypass --token-budget 0 --tool-groups core,git,scheduling,decisions --json
+  --description "Backend specialist" --default-project <projectId> --policy L1 --acp-policy auto_l1 --token-budget 10000000 --soft-rollover-steps 180 --tool-groups coder --json
+nous bots update dev --description "Lead backend engineer" --default-project <projectId|clear> --model <newModel> --effort high --acp-policy bypass --token-budget 0 --soft-rollover-steps <50..500|clear> --tool-groups core,git,scheduling,decisions --json
 nous bots failover dev --enable --fallback-providers codex-acp:gpt-5.4:high --max-attempts 2 --json
 nous bots mcp list --bot dev --json
 nous bots mcp add --bot dev --name docs-mcp --type http --url https://mcp.example.com --header "Authorization=Bearer ..." --probe --json

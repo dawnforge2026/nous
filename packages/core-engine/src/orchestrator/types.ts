@@ -343,6 +343,7 @@ export interface BotRecord {
   approvalRules?: ApprovalRulesConfig;
   maxDelegationDepth: number;
   tokenBudgetPerRoot: number;
+  softRolloverSteps?: number;
   homeDir: string;
   additionalReadDirs?: string[];
   enabledSkills: string[];

@@ -774,6 +774,7 @@ export class CoreOrchestrator {
     approvalRules?: ApprovalRulesConfigInput | null;
     maxDelegationDepth?: number;
     tokenBudgetPerRoot?: number;
+    softRolloverSteps?: number | null;
     homeDir: string;
     additionalReadDirs?: string[];
     enabledSkills?: string[];
@@ -802,6 +803,7 @@ export class CoreOrchestrator {
       approvalRules?: ApprovalRulesConfigInput | null;
       maxDelegationDepth?: number;
       tokenBudgetPerRoot?: number;
+      softRolloverSteps?: number | null;
       homeDir?: string;
       additionalReadDirs?: string[] | null;
       enabledSkills?: string[];
