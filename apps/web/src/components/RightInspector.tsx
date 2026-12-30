@@ -322,6 +322,14 @@ function RightInspectorInner({
       {splitPaneIndicator && <InspectorSplitPanePill {...splitPaneIndicator} />}
 
       <div className="v2-inspector-body">
+        <ErrorBoundary
+          key={effectiveActiveTab}
+          scope="panel"
+          testId="inspector-pane-error-boundary-fallback"
+          title="检视器面板渲染异常"
+          resetKeys={[effectiveActiveTab, currentSessionId]}
+          onClose={onClose}
+        >
         {(visitedSidechat || activeTab === "sidechat") && (
           <Suspense fallback={<InspectorLazySkeleton />}>
             <LazyInspectorSidechatPane
@@ -464,6 +472,7 @@ function RightInspectorInner({
           onOpenWorkstream={onOpenWorkstream} onPromoteToWorkstream={onPromoteToWorkstream} onRefresh={onRefresh}
           onOpenFile={handleOpenFileFromMarkdown} onOpenWebPreview={handleOpenWebPreview} onEditBotKnowledge={onEditBotKnowledge}
         />
+        </ErrorBoundary>
       </div>
     </aside>
   );

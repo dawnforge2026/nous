@@ -5,6 +5,8 @@ import {
   CheckCircle2,
   GitBranch,
   Layers,
+  LayoutGrid,
+  List,
   ListChecks,
   Loader2,
   MessageSquarePlus,
@@ -82,6 +84,7 @@ export const WorkstreamSessionsTab = memo(function WorkstreamSessionsTab({
   onRefresh,
 }: WorkstreamSessionsTabProps) {
   const [stageFilter, setStageFilter] = useState<string>("__all__");
+  const [viewMode, setViewMode] = useState<"cards" | "list">("cards");
   const [newSessionFormOpen, setNewSessionFormOpen] = useState<boolean>(
     () => Boolean(pendingOpenComposer || pendingReuseIntent),
   );
@@ -336,250 +339,10 @@ export const WorkstreamSessionsTab = memo(function WorkstreamSessionsTab({
   }
 
   return (
-    <div style={{ maxWidth: 960, margin: "0 auto", display: "flex", flexDirection: "column", gap: 14 }}>
-      {/* Multi-End Logical Task Overview Cards (PR-B-2) */}
-      {logicalTasks.length > 0 && (
-        <section
-          aria-label="多端逻辑任务总览"
-          style={{
-            border: "1px solid var(--border-hairline)",
-            borderRadius: "var(--radius-md, 10px)",
-            padding: 14,
-            background: "var(--bg-surface)",
-            display: "flex",
-            flexDirection: "column",
-            gap: 10,
-          }}
-        >
-          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
-            <div style={{ display: "flex", alignItems: "center", gap: 7, flexWrap: "wrap" }}>
-              <Layers size={15} color="var(--accent-primary)" />
-              <strong style={{ fontSize: 13.5 }}>多端逻辑任务总览 ({logicalTasks.length})</strong>
-              {overviewSummary.running > 0 && (
-                <span className="ui-badge ui-badge-accent" style={{ fontVariantNumeric: "tabular-nums" }}>
-                  执行中 {overviewSummary.running}
-                </span>
-              )}
-              {overviewSummary.awaitingApprovals > 0 && (
-                <button
-                  type="button"
-                  className="ui-badge ui-badge-warn"
-                  style={{ border: "none", cursor: "pointer", fontVariantNumeric: "tabular-nums" }}
-                  onClick={() => {
-                    if (onNavigateNeedsYou) {
-                      onNavigateNeedsYou();
-                    } else {
-                      const first = logicalTasks.find((t) => t.pendingApprovals.length > 0);
-                      if (first) onOpenSession(first.pendingApprovals[0]?.sessionId ?? first.latest.id);
-                    }
-                  }}
-                >
-                  <ShieldAlert size={11} />
-                  <span>待你审批 ({overviewSummary.awaitingApprovals})</span>
-                </button>
-              )}
-            </div>
-            <span style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
-              已按滚新链自动折叠为逻辑任务 · 点击直达最新对话段
-            </span>
-          </div>
-
-          <div
-            style={{
-              display: "grid",
-              gridTemplateColumns: "repeat(auto-fill, minmax(min(100%, 260px), 1fr))",
-              gap: 10,
-            }}
-          >
-            {logicalTasks.map((task) => {
-              const sBot = botById.get(task.latest.botId);
-              const botName = sBot?.name ?? task.latest.botId;
-              const titleText = getSessionDisplayTitle(task.latest, sBot?.name);
-              const plan = task.planSummary;
-              const activeStep = plan?.currentEntry
-                ? plan.currentEntry.activeForm?.trim() || plan.currentEntry.content
-                : "";
-
-              return (
-                <div
-                  key={`overview_${task.chain.rootId}`}
-                  role="button"
-                  tabIndex={0}
-                  onClick={() => onOpenSession(task.latest.id)}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter" || e.key === " ") {
-                      e.preventDefault();
-                      onOpenSession(task.latest.id);
-                    }
-                  }}
-                  style={{
-                    border: `1px solid ${task.pendingApprovals.length > 0 ? "var(--status-warn)" : "var(--border-hairline)"}`,
-                    borderRadius: "var(--radius-md, 10px)",
-                    padding: "10px 12px",
-                    background: task.pendingApprovals.length > 0 ? "var(--status-warn-bg)" : "var(--bg-subtle)",
-                    opacity: task.latest.archived || task.statusMeta.isTerminal ? 0.78 : 1,
-                    cursor: "pointer",
-                    display: "flex",
-                    flexDirection: "column",
-                    gap: 7,
-                    minWidth: 0,
-                  }}
-                >
-                  {/* Top row: Bot avatar + name + stage + latest status */}
-                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
-                    <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
-                      <span
-                        aria-hidden="true"
-                        style={{
-                          width: 22,
-                          height: 22,
-                          borderRadius: 999,
-                          background: "var(--accent-soft)",
-                          color: "var(--accent-primary)",
-                          fontSize: 11,
-                          fontWeight: 700,
-                          display: "inline-flex",
-                          alignItems: "center",
-                          justifyContent: "center",
-                          flexShrink: 0,
-                        }}
-                      >
-                        {botAvatarInitial(botName)}
-                      </span>
-                      <span
-                        style={{
-                          fontSize: 12.5,
-                          fontWeight: 600,
-                          color: "var(--text-primary)",
-                          overflow: "hidden",
-                          textOverflow: "ellipsis",
-                          whiteSpace: "nowrap",
-                        }}
-                        title={botName}
-                      >
-                        {botName}
-                      </span>
-                      {task.stageTag && (
-                        <span className="ui-badge ui-badge-accent" style={{ flexShrink: 0 }}>
-                          {task.stageTag}
-                        </span>
-                      )}
-                    </div>
-                    <span className={`ui-badge ${task.statusMeta.badgeClass}`} style={{ flexShrink: 0 }}>
-                      <span className={`status-dot ${task.statusMeta.dotClass}`} />
-                      <span>{task.statusMeta.shortLabel}</span>
-                    </span>
-                  </div>
-
-                  {/* Logical task title */}
-                  <div
-                    title={titleText}
-                    style={{
-                      fontSize: 12.5,
-                      color: "var(--text-secondary)",
-                      overflow: "hidden",
-                      textOverflow: "ellipsis",
-                      whiteSpace: "nowrap",
-                    }}
-                  >
-                    {titleText}
-                  </div>
-
-                  {/* Micro Plan Bar progress (PR-B-1 + PR-B-2) */}
-                  {plan && (
-                    <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-                      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
-                        <span
-                          style={{
-                            display: "inline-flex",
-                            alignItems: "center",
-                            gap: 4,
-                            fontSize: 11,
-                            color: plan.allCompleted ? "var(--status-ok)" : "var(--text-secondary)",
-                            minWidth: 0,
-                          }}
-                        >
-                          {plan.allCompleted ? (
-                            <CheckCircle2 size={11} style={{ flexShrink: 0 }} />
-                          ) : task.latest.status === "running" || plan.inProgress > 0 ? (
-                            <Loader2 size={11} className="animate-spin" style={{ color: "var(--accent-primary)", flexShrink: 0 }} />
-                          ) : (
-                            <ListChecks size={11} style={{ flexShrink: 0 }} />
-                          )}
-                          <span className="mono" style={{ fontWeight: 600, fontVariantNumeric: "tabular-nums" }}>
-                            {plan.badgeText}
-                          </span>
-                          {activeStep && !plan.allCompleted && (
-                            <span
-                              title={activeStep}
-                              style={{
-                                overflow: "hidden",
-                                textOverflow: "ellipsis",
-                                whiteSpace: "nowrap",
-                                color: "var(--text-muted)",
-                              }}
-                            >
-                              · {activeStep}
-                            </span>
-                          )}
-                        </span>
-                        <div className="nous-plan-progress-track" style={{ width: 52 }} aria-hidden="true">
-                          <div
-                            className="nous-plan-progress-fill"
-                            style={{
-                              width: `${plan.pct}%`,
-                              background: plan.allCompleted ? "var(--status-ok)" : "var(--accent-primary)",
-                            }}
-                          />
-                        </div>
-                      </div>
-                    </div>
-                  )}
-
-                  {/* Footer: branch + segment count + approval jump pill + relative time */}
-                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6, flexWrap: "wrap", marginTop: "auto" }}>
-                    <div style={{ display: "flex", alignItems: "center", gap: 5, minWidth: 0, flexWrap: "wrap" }}>
-                      {task.branchName && (
-                        <span
-                          className="ui-badge mono"
-                          title={task.branchName}
-                          style={{ maxWidth: 140, overflow: "hidden", textOverflow: "ellipsis" }}
-                        >
-                          <GitBranch size={10} style={{ flexShrink: 0 }} />
-                          <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>{task.branchName}</span>
-                        </span>
-                      )}
-                      {task.segmentCount > 1 && (
-                        <span
-                          className="ui-badge"
-                          title={`已折叠 ${task.segmentCount} 段滚新会话`}
-                          style={{ fontVariantNumeric: "tabular-nums" }}
-                        >
-                          {task.segmentCount} 段
-                        </span>
-                      )}
-                      {task.pendingApprovals.length > 0 && (
-                        <button
-                          type="button"
-                          className="ui-badge ui-badge-warn"
-                          style={{ border: "none", cursor: "pointer", fontVariantNumeric: "tabular-nums" }}
-                          onClick={(e) => handleJumpApproval(task, e)}
-                        >
-                          <ShieldAlert size={10} />
-                          <span>待你审批 ({task.pendingApprovals.length})</span>
-                        </button>
-                      )}
-                    </div>
-                    <span style={{ fontSize: 11, color: "var(--text-muted)", flexShrink: 0 }}>
-                      {formatRelativeTime(task.latest.updatedAt)}
-                    </span>
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-        </section>
-      )}
+    <div
+      data-testid="workstream-sessions-view"
+      style={{ maxWidth: 960, margin: "0 auto", display: "flex", flexDirection: "column", gap: 14 }}
+    >
       {/* Inline New Staged Session Composer */}
       {!isArchived && (newSessionFormOpen || sessions.length === 0) && (
         <form
@@ -802,49 +565,133 @@ export const WorkstreamSessionsTab = memo(function WorkstreamSessionsTab({
         </form>
       )}
 
-      {/* Stage Filter Bar */}
-      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
-        <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-          <button
-            type="button"
-            className={`ui-btn ui-btn-xs ${stageFilter === "__all__" ? "ui-btn-primary" : ""}`}
-            onClick={() => setStageFilter("__all__")}
+      {/* Unified Logical Session Summary, Stage Filter & View Toggle Bar */}
+      <div
+        style={{
+          display: "flex",
+          flexDirection: "column",
+          gap: 10,
+        }}
+      >
+        {logicalTasks.length > 0 && (
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 8,
+              flexWrap: "wrap",
+            }}
           >
-            全部 ({logicalTasks.length})
-          </button>
-          {stageStats.tags.map(([tag, count]) => (
-            <button
-              key={tag}
-              type="button"
-              className={`ui-btn ui-btn-xs ${stageFilter === tag ? "ui-btn-primary" : ""}`}
-              onClick={() => setStageFilter(tag)}
-            >
-              {tag} ({count})
-            </button>
-          ))}
-          {stageStats.untagged > 0 && stageStats.tags.length > 0 && (
-            <button
-              type="button"
-              className={`ui-btn ui-btn-xs ${stageFilter === "__untagged__" ? "ui-btn-primary" : ""}`}
-              onClick={() => setStageFilter("__untagged__")}
-            >
-              未标记 ({stageStats.untagged})
-            </button>
-          )}
-        </div>
-
-        {!isArchived && !newSessionFormOpen && sessions.length > 0 && (
-          <button
-            type="button"
-            className="ui-btn ui-btn-primary ui-btn-xs"
-            onClick={() => setNewSessionFormOpen(true)}
-          >
-            <Plus size={12} /> 新建阶段会话
-          </button>
+            <div style={{ display: "flex", alignItems: "center", gap: 7, flexWrap: "wrap" }}>
+              <Layers size={15} color="var(--accent-primary)" />
+              <strong style={{ fontSize: 13.5 }}>逻辑任务会话 ({logicalTasks.length})</strong>
+              {overviewSummary.running > 0 && (
+                <span className="ui-badge ui-badge-accent" style={{ fontVariantNumeric: "tabular-nums" }}>
+                  执行中 {overviewSummary.running}
+                </span>
+              )}
+              {overviewSummary.awaitingApprovals > 0 && (
+                <button
+                  type="button"
+                  className="ui-badge ui-badge-warn"
+                  style={{ border: "none", cursor: "pointer", fontVariantNumeric: "tabular-nums" }}
+                  onClick={() => {
+                    if (onNavigateNeedsYou) {
+                      onNavigateNeedsYou();
+                    } else {
+                      const first = logicalTasks.find((t) => t.pendingApprovals.length > 0);
+                      if (first) onOpenSession(first.pendingApprovals[0]?.sessionId ?? first.latest.id);
+                    }
+                  }}
+                >
+                  <ShieldAlert size={11} />
+                  <span>待你审批 ({overviewSummary.awaitingApprovals})</span>
+                </button>
+              )}
+            </div>
+            <span style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
+              已按滚新链自动折叠 · 点击直达最新对话段
+            </span>
+          </div>
         )}
+
+        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+            <button
+              type="button"
+              className={`ui-btn ui-btn-xs ${stageFilter === "__all__" ? "ui-btn-primary" : ""}`}
+              onClick={() => setStageFilter("__all__")}
+            >
+              全部 ({logicalTasks.length})
+            </button>
+            {stageStats.tags.map(([tag, count]) => (
+              <button
+                key={tag}
+                type="button"
+                className={`ui-btn ui-btn-xs ${stageFilter === tag ? "ui-btn-primary" : ""}`}
+                onClick={() => setStageFilter(tag)}
+              >
+                {tag} ({count})
+              </button>
+            ))}
+            {stageStats.untagged > 0 && stageStats.tags.length > 0 && (
+              <button
+                type="button"
+                className={`ui-btn ui-btn-xs ${stageFilter === "__untagged__" ? "ui-btn-primary" : ""}`}
+                onClick={() => setStageFilter("__untagged__")}
+              >
+                未标记 ({stageStats.untagged})
+              </button>
+            )}
+          </div>
+
+          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+            {logicalTasks.length > 0 && (
+              <div className="nous-segmented" role="group" aria-label="会话视图切换">
+                <button
+                  type="button"
+                  data-testid="workstream-sessions-view-cards"
+                  className="nous-segmented-item"
+                  data-active={viewMode === "cards" ? "true" : "false"}
+                  aria-pressed={viewMode === "cards"}
+                  style={{ height: 24, padding: "0 8px", fontSize: 11.5 }}
+                  onClick={() => setViewMode("cards")}
+                  title="卡片视图"
+                >
+                  <LayoutGrid size={12} />
+                  <span>卡片</span>
+                </button>
+                <button
+                  type="button"
+                  data-testid="workstream-sessions-view-list"
+                  className="nous-segmented-item"
+                  data-active={viewMode === "list" ? "true" : "false"}
+                  aria-pressed={viewMode === "list"}
+                  style={{ height: 24, padding: "0 8px", fontSize: 11.5 }}
+                  onClick={() => setViewMode("list")}
+                  title="列表视图"
+                >
+                  <List size={12} />
+                  <span>列表</span>
+                </button>
+              </div>
+            )}
+
+            {!isArchived && !newSessionFormOpen && sessions.length > 0 && (
+              <button
+                type="button"
+                className="ui-btn ui-btn-primary ui-btn-xs"
+                onClick={() => setNewSessionFormOpen(true)}
+              >
+                <Plus size={12} /> 新建阶段会话
+              </button>
+            )}
+          </div>
+        </div>
       </div>
 
-      {/* Folded Logical Session Cards */}
+      {/* Unified Folded Logical Sessions (each logical task rendered once) */}
       {filteredTasks.length === 0 ? (
         <div
           style={{
@@ -858,8 +705,229 @@ export const WorkstreamSessionsTab = memo(function WorkstreamSessionsTab({
         >
           当前筛选下暂无关联会话。
         </div>
+      ) : viewMode === "cards" ? (
+        <div
+          data-testid="workstream-sessions-grid"
+          style={{
+            display: "grid",
+            gridTemplateColumns: "repeat(auto-fill, minmax(min(100%, 280px), 1fr))",
+            gap: 10,
+          }}
+        >
+          {filteredTasks.map((task) => {
+            const sess = task.latest;
+            const sBot = botById.get(sess.botId);
+            const botName = sBot?.name ?? sess.botId;
+            const statusInfo = task.statusMeta;
+            const titleText = getSessionDisplayTitle(sess, sBot?.name);
+            const plan = task.planSummary;
+            const activeStep = plan?.currentEntry
+              ? plan.currentEntry.activeForm?.trim() || plan.currentEntry.content
+              : "";
+
+            return (
+              <div
+                key={task.chain.rootId}
+                data-testid={`workstream-logical-session-${task.chain.rootId}`}
+                style={{
+                  border: `1px solid ${task.pendingApprovals.length > 0 ? "var(--status-warn)" : "var(--border-hairline)"}`,
+                  borderRadius: "var(--radius-md, 10px)",
+                  padding: "11px 13px",
+                  background: task.pendingApprovals.length > 0 ? "var(--status-warn-bg)" : "var(--bg-surface)",
+                  opacity: sess.archived || statusInfo.isTerminal ? 0.78 : 1,
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 8,
+                  minWidth: 0,
+                }}
+              >
+                <button
+                  type="button"
+                  onClick={() => onOpenSession(sess.id)}
+                  style={{
+                    border: "none",
+                    background: "transparent",
+                    padding: 0,
+                    margin: 0,
+                    width: "100%",
+                    minWidth: 0,
+                    cursor: "pointer",
+                    textAlign: "left",
+                    color: "inherit",
+                    fontFamily: "inherit",
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 7,
+                  }}
+                >
+                  {/* Top row: Bot avatar + name + stage + latest status */}
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+                    <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+                      <span
+                        aria-hidden="true"
+                        style={{
+                          width: 22,
+                          height: 22,
+                          borderRadius: 999,
+                          background: "var(--accent-soft)",
+                          color: "var(--accent-primary)",
+                          fontSize: 11,
+                          fontWeight: 700,
+                          display: "inline-flex",
+                          alignItems: "center",
+                          justifyContent: "center",
+                          flexShrink: 0,
+                        }}
+                      >
+                        {botAvatarInitial(botName)}
+                      </span>
+                      <span
+                        style={{
+                          fontSize: 12.5,
+                          fontWeight: 600,
+                          color: "var(--text-primary)",
+                          overflow: "hidden",
+                          textOverflow: "ellipsis",
+                          whiteSpace: "nowrap",
+                        }}
+                        title={botName}
+                      >
+                        {botName}
+                      </span>
+                      {task.stageTag && (
+                        <span className="ui-badge ui-badge-accent" style={{ flexShrink: 0 }}>
+                          {task.stageTag}
+                        </span>
+                      )}
+                    </div>
+                    <span className={`ui-badge ${statusInfo.badgeClass}`} style={{ flexShrink: 0 }}>
+                      <span className={`status-dot ${statusInfo.dotClass}`} />
+                      <span>{statusInfo.shortLabel}</span>
+                    </span>
+                  </div>
+
+                  {/* Logical task title */}
+                  <div
+                    title={titleText}
+                    style={{
+                      fontSize: 13,
+                      fontWeight: 600,
+                      color: "var(--text-primary)",
+                      overflow: "hidden",
+                      textOverflow: "ellipsis",
+                      whiteSpace: "nowrap",
+                    }}
+                  >
+                    {titleText}
+                  </div>
+
+                  {/* Micro Plan Bar progress */}
+                  {plan && (
+                    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+                      <span
+                        style={{
+                          display: "inline-flex",
+                          alignItems: "center",
+                          gap: 4,
+                          fontSize: 11,
+                          color: plan.allCompleted ? "var(--status-ok)" : "var(--text-secondary)",
+                          minWidth: 0,
+                        }}
+                      >
+                        {plan.allCompleted ? (
+                          <CheckCircle2 size={11} style={{ flexShrink: 0 }} />
+                        ) : sess.status === "running" || plan.inProgress > 0 ? (
+                          <Loader2 size={11} className="animate-spin" style={{ color: "var(--accent-primary)", flexShrink: 0 }} />
+                        ) : (
+                          <ListChecks size={11} style={{ flexShrink: 0 }} />
+                        )}
+                        <span className="mono" style={{ fontWeight: 600, fontVariantNumeric: "tabular-nums" }}>
+                          {plan.badgeText}
+                        </span>
+                        {activeStep && !plan.allCompleted && (
+                          <span
+                            title={activeStep}
+                            style={{
+                              overflow: "hidden",
+                              textOverflow: "ellipsis",
+                              whiteSpace: "nowrap",
+                              color: "var(--text-muted)",
+                            }}
+                          >
+                            · {activeStep}
+                          </span>
+                        )}
+                      </span>
+                      <div className="nous-plan-progress-track" style={{ width: 52 }} aria-hidden="true">
+                        <div
+                          className="nous-plan-progress-fill"
+                          style={{
+                            width: `${plan.pct}%`,
+                            background: plan.allCompleted ? "var(--status-ok)" : "var(--accent-primary)",
+                          }}
+                        />
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Meta line: turns · tokens · model */}
+                  <div style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
+                    {task.totalTurns} 轮 · {formatCompactNumber(task.totalTokens)} tokens ·{" "}
+                    <span className="mono">{sess.model}</span>
+                  </div>
+                </button>
+
+                {/* Footer: branch + segment count + badges + approval jump pill + relative time */}
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6, flexWrap: "wrap", marginTop: "auto" }}>
+                  <div style={{ display: "flex", alignItems: "center", gap: 5, minWidth: 0, flexWrap: "wrap" }}>
+                    {task.branchName && (
+                      <span
+                        className="ui-badge mono"
+                        title={task.branchName}
+                        style={{ maxWidth: 140, overflow: "hidden", textOverflow: "ellipsis" }}
+                      >
+                        <GitBranch size={10} style={{ flexShrink: 0 }} />
+                        <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>{task.branchName}</span>
+                      </span>
+                    )}
+                    {task.segmentCount > 1 && (
+                      <span
+                        className="ui-badge"
+                        title={`已折叠 ${task.segmentCount} 段滚新会话`}
+                        style={{ fontVariantNumeric: "tabular-nums" }}
+                      >
+                        {task.segmentCount} 段
+                      </span>
+                    )}
+                    {sess.contextMode === "minimal" && (
+                      <span className="ui-badge ui-badge-warn">minimal</span>
+                    )}
+                    {sess.archived && <span className="ui-badge">已归档</span>}
+                    {task.pendingApprovals.length > 0 && (
+                      <button
+                        type="button"
+                        className="ui-badge ui-badge-warn"
+                        style={{ border: "none", cursor: "pointer", fontVariantNumeric: "tabular-nums" }}
+                        onClick={(e) => handleJumpApproval(task, e)}
+                      >
+                        <ShieldAlert size={10} />
+                        <span>待你审批 ({task.pendingApprovals.length})</span>
+                      </button>
+                    )}
+                  </div>
+                  <span style={{ fontSize: 11, color: "var(--text-muted)", flexShrink: 0 }}>
+                    {formatRelativeTime(sess.updatedAt)}
+                  </span>
+                </div>
+              </div>
+            );
+          })}
+        </div>
       ) : (
-        <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+        <div
+          data-testid="workstream-sessions-list"
+          style={{ display: "flex", flexDirection: "column", gap: 8 }}
+        >
           {filteredTasks.map((task) => {
             const sess = task.latest;
             const sBot = botById.get(sess.botId);
@@ -870,6 +938,7 @@ export const WorkstreamSessionsTab = memo(function WorkstreamSessionsTab({
             return (
               <div
                 key={task.chain.rootId}
+                data-testid={`workstream-logical-session-${task.chain.rootId}`}
                 style={{
                   border: `1px solid ${task.pendingApprovals.length > 0 ? "var(--status-warn)" : "var(--border-hairline)"}`,
                   borderRadius: "var(--radius-md, 10px)",

@@ -1949,7 +1949,9 @@ export function InspectorFilesPane({
                   <button
                     key={item.path}
                     type="button"
-                    className={`ui-btn ui-btn-xs mono ${isCur ? "ui-btn-primary" : "ui-btn-ghost"}`}
+                    data-testid="recent-preview-file-chip"
+                    data-active={isCur ? "true" : "false"}
+                    className="ui-btn ui-btn-xs ui-btn-ghost mono"
                     title={item.path}
                     onClick={() => void openFilePreview(item.path)}
                     style={{
@@ -1958,12 +1960,29 @@ export function InspectorFilesPane({
                       fontSize: 11,
                       flexShrink: 0,
                       maxWidth: 180,
-                      overflow: "hidden",
-                      textOverflow: "ellipsis",
-                      whiteSpace: "nowrap",
+                      minWidth: 0,
+                      justifyContent: "flex-start",
+                      ...(isCur
+                        ? {
+                            background: "var(--accent-soft)",
+                            color: "var(--accent-primary)",
+                            borderColor: "color-mix(in srgb, var(--accent-primary) 26%, transparent)",
+                            fontWeight: 600,
+                          }
+                        : undefined),
                     }}
                   >
-                    {item.name}
+                    <span
+                      style={{
+                        display: "block",
+                        overflow: "hidden",
+                        textOverflow: "ellipsis",
+                        whiteSpace: "nowrap",
+                        minWidth: 0,
+                      }}
+                    >
+                      {item.name}
+                    </span>
                   </button>
                 );
               })}
@@ -2788,18 +2807,18 @@ export function InspectorFilesPane({
                         minHeight: 0,
                         overflow: "auto",
                         display: "flex",
-                        alignItems: "center",
-                        justifyContent: "center",
+                        alignItems: "flex-start",
+                        justifyContent: "flex-start",
                         padding: 16,
                       }}
                     >
                       {rawLoading && !rawBlobUrl ? (
-                        <div style={{ display: "inline-flex", alignItems: "center", gap: 6, color: "var(--text-muted)", fontSize: 12 }}>
+                        <div style={{ margin: "auto", display: "inline-flex", alignItems: "center", gap: 6, color: "var(--text-muted)", fontSize: 12 }}>
                           <Loader2 size={14} className="animate-spin" />
                           <span>正在加载图片...</span>
                         </div>
                       ) : rawError ? (
-                        <div style={{ color: "var(--status-danger)", fontSize: 12 }}>{rawError}</div>
+                        <div style={{ margin: "auto", color: "var(--status-danger)", fontSize: 12 }}>{rawError}</div>
                       ) : rawBlobUrl ? (
                         <img
                           src={rawBlobUrl}
@@ -2813,6 +2832,9 @@ export function InspectorFilesPane({
                           style={
                             imageZoomPct === "fit"
                               ? {
+                                  margin: "auto",
+                                  flexShrink: 0,
+                                  display: "block",
                                   maxWidth: "100%",
                                   maxHeight: "100%",
                                   objectFit: "contain",
@@ -2820,6 +2842,9 @@ export function InspectorFilesPane({
                                   boxShadow: "var(--shadow-sm)",
                                 }
                               : {
+                                  margin: "auto",
+                                  flexShrink: 0,
+                                  display: "block",
                                   width: imageDims
                                     ? `${Math.round((imageDims.width * imageZoomPct) / 100)}px`
                                     : `${imageZoomPct}%`,

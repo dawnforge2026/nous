@@ -48,6 +48,21 @@ pub const ALLOWED_WEB_PREFS_KEYS: &[&str] = &[
     // UI density & zoom preferences
     "nous.ui.density",
     "nous.ui.zoomFactor",
+    // Composer, bookmarks, read state, split pane, links, SSH aliases, search, spotlight, observatory, quota, voice
+    "nous.composer.drafts.v1",
+    "nous.composer.sendShortcut",
+    "nous.turn.bookmarks.v1",
+    "nous.session.readState.v1",
+    "nous.split.sessionId.v1",
+    "nous.split.panelRatio.v1",
+    "nous.ui.linkOpenPolicy",
+    "nous.ui.nodeSshHostAliases",
+    "nous.globalSearch.recentQueries",
+    "nous.spotlight.lastBotId",
+    "nous.observatory.pricingRates.v1",
+    "nous.quotaPopover.selectedNodeId",
+    "nous.voice.dictationLang",
+    "nous:composer-busy-mode",
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -2011,6 +2026,55 @@ mod tests {
         assert!(bridge.take_at(t0 + Duration::from_secs(16)).is_empty());
         // Once expired and cleared, subsequent reads stay empty
         assert!(bridge.take_at(t0 + Duration::from_secs(17)).is_empty());
+    }
+
+    #[test]
+    fn prefs_bridge_allows_all_14_extended_non_secret_user_state_keys() {
+        const EXTENDED_KEYS: [&str; 14] = [
+            "nous.composer.drafts.v1",
+            "nous.composer.sendShortcut",
+            "nous.turn.bookmarks.v1",
+            "nous.session.readState.v1",
+            "nous.split.sessionId.v1",
+            "nous.split.panelRatio.v1",
+            "nous.ui.linkOpenPolicy",
+            "nous.ui.nodeSshHostAliases",
+            "nous.globalSearch.recentQueries",
+            "nous.spotlight.lastBotId",
+            "nous.observatory.pricingRates.v1",
+            "nous.quotaPopover.selectedNodeId",
+            "nous.voice.dictationLang",
+            "nous:composer-busy-mode",
+        ];
+
+        let bridge = WebPrefsBridge::with_ttl(Duration::from_secs(15));
+        let t0 = Instant::now();
+        let mut input = HashMap::new();
+        for (idx, key) in EXTENDED_KEYS.iter().enumerate() {
+            assert!(
+                WebPrefsBridge::is_allowed_key(key),
+                "expected '{}' to be in ALLOWED_WEB_PREFS_KEYS",
+                key
+            );
+            input.insert((*key).to_string(), format!("val_{}", idx));
+        }
+        // Secrets must still be rejected
+        input.insert("nous_hub_api_token".to_string(), "top-secret".to_string());
+        input.insert("nous.auth.cookie".to_string(), "never-bridge".to_string());
+
+        let saved = bridge.save_at(input, t0).unwrap();
+        assert_eq!(saved, EXTENDED_KEYS.len());
+
+        let restored = bridge.take_at(t0 + Duration::from_secs(1));
+        assert_eq!(restored.len(), EXTENDED_KEYS.len());
+        for (idx, key) in EXTENDED_KEYS.iter().enumerate() {
+            assert_eq!(
+                restored.get(*key).map(String::as_str),
+                Some(format!("val_{}", idx).as_str())
+            );
+        }
+        assert!(!restored.contains_key("nous_hub_api_token"));
+        assert!(!restored.contains_key("nous.auth.cookie"));
     }
 
     #[test]

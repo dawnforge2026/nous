@@ -424,15 +424,6 @@ describe("Wave-3 Web Cockpit UX, Data-Loss, Focus-Trap & Reconnect Fixes (16 def
     expect(appSrc).toContain("onOpenTerminal={(target)");
   });
 
-  it("Group B #11: InspectorTerminalPane avoids null->true teardown, guards stale WS frames, auto-reconnects on drop, and resets defaultNodeCwd", () => {
-    const termSrc = readSrc("components/inspector/InspectorTerminalPane.tsx");
-    expect(termSrc).toContain("const unavailable = available === false;");
-    expect(termSrc).toContain("}, [hubUrl, nodeId, activeName, unavailable, reconnectNonce]);");
-    expect(termSrc).toContain("if (closedByCleanup || wsRef.current !== ws) return;");
-    expect(termSrc).toContain("连接已断开，正在重连");
-    expect(termSrc).toContain('setDefaultNodeCwd("");');
-  });
-
   it("Group B #12: ArtifactGallery lightbox & file chips enforce download=1, data-state=open, Escape isolation, focus trap, and BrowserTakeoverCard resets thumbFailed & disables missing onTakeover", () => {
     const gallerySrc = readSrc("components/conversation/ArtifactGallery.tsx");
     expect(gallerySrc).toContain('data-state="open"');

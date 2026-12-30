@@ -189,6 +189,7 @@
 /* Keep fixed-position drawers, overlays, modals & progress strip cleanly below the 34px Windows custom titlebar */
 html[data-custom-titlebar="true"] .nous-inspector-backdrop,
 html[data-custom-titlebar="true"] .nous-inspector-overlay,
+html[data-custom-titlebar="true"] .nous-subagent-drawer-backdrop,
 html[data-custom-titlebar="true"] .nous-mobile-drawer-backdrop,
 html[data-custom-titlebar="true"] [data-testid="needs-you-drawer-backdrop"],
 html[data-custom-titlebar="true"] [data-testid="needs-you-drawer"],
