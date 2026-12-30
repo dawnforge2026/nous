@@ -202,7 +202,7 @@ struct AssistantMessageRowView: View, Equatable {
                                     .font(.caption.weight(.semibold))
                                     .lineLimit(2)
                                 Image(systemName: "arrow.up.right")
-                                    .font(.system(size: 10, weight: .bold))
+                                    .font(.caption2.weight(.bold))
                             }
                             .foregroundStyle(NousTheme.accent)
                             .padding(.horizontal, 11)
@@ -437,7 +437,7 @@ struct AssistantMessageFooterActions: View {
     @State private var didCopy = false
 
     var body: some View {
-        HStack(spacing: 12) {
+        HStack(spacing: 4) {
             Button {
                 Haptics.light()
                 #if canImport(UIKit)
@@ -455,12 +455,13 @@ struct AssistantMessageFooterActions: View {
             } label: {
                 HStack(spacing: 4) {
                     Image(systemName: didCopy ? "checkmark" : "doc.on.doc")
-                        .font(.system(size: 11, weight: .semibold))
+                        .font(.caption2.weight(.semibold))
                     Text(didCopy ? L10n.t("Copied", "已复制") : L10n.t("Copy", "复制"))
                         .font(.caption2.weight(.medium))
                 }
                 .foregroundStyle(didCopy ? NousTheme.ok : NousTheme.inkTertiary)
-                .padding(.vertical, 4)
+                .padding(.horizontal, 6)
+                .frame(minWidth: 44, minHeight: 44)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -472,12 +473,13 @@ struct AssistantMessageFooterActions: View {
             } label: {
                 HStack(spacing: 4) {
                     Image(systemName: "text.cursor")
-                        .font(.system(size: 11, weight: .semibold))
+                        .font(.caption2.weight(.semibold))
                     Text(L10n.t("Select Text", "选择文字"))
                         .font(.caption2.weight(.medium))
                 }
                 .foregroundStyle(NousTheme.inkTertiary)
-                .padding(.vertical, 4)
+                .padding(.horizontal, 6)
+                .frame(minWidth: 44, minHeight: 44)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -505,9 +507,9 @@ struct AssistantMessageFooterActions: View {
                 }
             } label: {
                 Image(systemName: "ellipsis")
-                    .font(.system(size: 12, weight: .semibold))
+                    .font(.caption.weight(.semibold))
                     .foregroundStyle(NousTheme.inkTertiary)
-                    .frame(width: 28, height: 24)
+                    .frame(minWidth: 44, minHeight: 44)
                     .contentShape(Rectangle())
             }
             .accessibilityLabel(L10n.t("More actions", "更多操作"))
@@ -515,7 +517,7 @@ struct AssistantMessageFooterActions: View {
 
             Spacer(minLength: 0)
         }
-        .padding(.top, 2)
+        .padding(.vertical, -6)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("assistant-footer-actions-\(eventId)")
     }
@@ -530,7 +532,7 @@ struct UserMessageFooterActions: View {
     @State private var didCopy = false
 
     var body: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 4) {
             if !copyText.isEmpty {
                 Button {
                     Haptics.light()
@@ -549,12 +551,13 @@ struct UserMessageFooterActions: View {
                 } label: {
                     HStack(spacing: 3) {
                         Image(systemName: didCopy ? "checkmark" : "doc.on.doc")
-                            .font(.system(size: 10, weight: .semibold))
+                            .font(.caption2.weight(.semibold))
                         Text(didCopy ? L10n.t("Copied", "已复制") : L10n.t("Copy", "复制"))
                             .font(.caption2.weight(.medium))
                     }
                     .foregroundStyle(didCopy ? NousTheme.ok : NousTheme.inkTertiary)
-                    .padding(.vertical, 2)
+                    .padding(.horizontal, 6)
+                    .frame(minWidth: 44, minHeight: 44)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -568,12 +571,13 @@ struct UserMessageFooterActions: View {
                 } label: {
                     HStack(spacing: 3) {
                         Image(systemName: "text.cursor")
-                            .font(.system(size: 10, weight: .semibold))
+                            .font(.caption2.weight(.semibold))
                         Text(L10n.t("Select Text", "选择文字"))
                             .font(.caption2.weight(.medium))
                     }
                     .foregroundStyle(NousTheme.inkTertiary)
-                    .padding(.vertical, 2)
+                    .padding(.horizontal, 6)
+                    .frame(minWidth: 44, minHeight: 44)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -589,15 +593,16 @@ struct UserMessageFooterActions: View {
                     }
                 } label: {
                     Image(systemName: "ellipsis")
-                        .font(.system(size: 11, weight: .semibold))
+                        .font(.caption.weight(.semibold))
                         .foregroundStyle(NousTheme.inkTertiary)
-                        .frame(width: 24, height: 20)
+                        .frame(minWidth: 44, minHeight: 44)
                         .contentShape(Rectangle())
                 }
                 .accessibilityLabel(L10n.t("More actions", "更多操作"))
                 .accessibilityIdentifier("user-action-more-\(eventId)")
             }
         }
-        .padding(.trailing, 4)
+        .padding(.vertical, -8)
+        .padding(.trailing, 2)
     }
 }

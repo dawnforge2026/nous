@@ -398,6 +398,15 @@ export class DelegationService implements DelegationServiceFacade {
           };
         }
 
+        const targetProvider = task.provider?.trim() || targetBot.defaultProvider;
+        const targetModel = task.model?.trim() || targetBot.defaultModel;
+        const clampedEffort = this.ctx.services.turnLifecycle.clampEffortForModel({
+          nodeId: project.nodeId,
+          provider: targetProvider,
+          model: targetModel,
+          effort: task.effort ?? targetBot.defaultEffort,
+        });
+
         try {
           childSess = this.ctx.orchestrator.createSession({
             botId: targetBot.id,
@@ -413,7 +422,7 @@ export class DelegationService implements DelegationServiceFacade {
             branchName: provisioned.branchName,
             ...(task.provider?.trim() ? { provider: task.provider.trim() } : {}),
             ...(task.model?.trim() ? { model: task.model.trim() } : {}),
-            ...(task.effort ? { effort: task.effort } : {}),
+            effort: clampedEffort,
           });
           createdNewSession = true;
         } catch (err) {
@@ -443,12 +452,21 @@ export class DelegationService implements DelegationServiceFacade {
         }
         resolvedCwd = resolvedCwd ?? provisioned.worktreePath;
       } else {
+        const resolvedNodeId =
+          typeof task.nodeId === "string" && task.nodeId.trim()
+            ? task.nodeId.trim()
+            : targetBot.defaultNodeId;
+        const targetProvider = task.provider?.trim() || targetBot.defaultProvider;
+        const targetModel = task.model?.trim() || targetBot.defaultModel;
+        const clampedEffort = this.ctx.services.turnLifecycle.clampEffortForModel({
+          nodeId: resolvedNodeId,
+          provider: targetProvider,
+          model: targetModel,
+          effort: task.effort ?? targetBot.defaultEffort,
+        });
         childSess = this.ctx.orchestrator.createSession({
           botId: targetBot.id,
-          nodeId:
-            typeof task.nodeId === "string" && task.nodeId.trim()
-              ? task.nodeId.trim()
-              : targetBot.defaultNodeId,
+          nodeId: resolvedNodeId,
           parentSessionId: callerSess.id,
           entityKey: typeof task.entityKey === "string" ? task.entityKey : undefined,
           workstreamId: effectiveWorkstreamId,
@@ -459,7 +477,7 @@ export class DelegationService implements DelegationServiceFacade {
           branchName: typeof task.branch === "string" ? task.branch : undefined,
           ...(task.provider?.trim() ? { provider: task.provider.trim() } : {}),
           ...(task.model?.trim() ? { model: task.model.trim() } : {}),
-          ...(task.effort ? { effort: task.effort } : {}),
+          effort: clampedEffort,
         });
         createdNewSession = true;
         resolvedCwd =

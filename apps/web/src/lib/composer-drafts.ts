@@ -1,9 +1,21 @@
 import { useSyncExternalStore } from "react";
 import type { UploadedArtifactRef } from "./api.js";
-import {
-  revokeAttachmentPreviewUrl,
-  type PendingAttachment,
-} from "../components/conversation/helpers.js";
+import type { PendingAttachment } from "../components/conversation/helpers.js";
+
+export function revokeAttachmentPreviewUrl(url?: string): void {
+  if (
+    url &&
+    url.startsWith("blob:") &&
+    typeof URL !== "undefined" &&
+    typeof URL.revokeObjectURL === "function"
+  ) {
+    try {
+      URL.revokeObjectURL(url);
+    } catch {
+      // Ignore already-revoked blob URLs
+    }
+  }
+}
 
 export const COMPOSER_DRAFTS_STORAGE_KEY = "nous.composer.drafts.v1";
 export const COMPOSER_DRAFTS_MAX_ENTRIES = 50;
@@ -361,21 +373,20 @@ export function subscribeComposerDrafts(listener: () => void): () => void {
   };
 }
 
-function getComposerDraftStoreVersion(): number {
-  hydrateFromLocalStorageOnce();
-  return storeVersion;
-}
-
-export function useHasSessionDraft(sessionIds: string | readonly string[]): boolean {
-  useSyncExternalStore(
-    subscribeComposerDrafts,
-    getComposerDraftStoreVersion,
-    getComposerDraftStoreVersion,
-  );
+export function hasAnyComposerDraft(sessionIds: string | readonly string[]): boolean {
   if (typeof sessionIds === "string") {
     return hasSessionComposerDraft(sessionIds);
   }
   return hasChainComposerDraft(sessionIds);
+}
+
+export function useHasSessionDraft(sessionIds: string | readonly string[]): boolean {
+  const getSnapshot = () => hasAnyComposerDraft(sessionIds);
+  return useSyncExternalStore(
+    subscribeComposerDrafts,
+    getSnapshot,
+    getSnapshot,
+  );
 }
 
 /**

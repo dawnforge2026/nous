@@ -60,7 +60,7 @@ export const CLAUDE_MANUAL_OAUTH_TIMEOUT_MS = 15_000;
 export interface ProviderQuotaExecutionConfig {
   /** Safe non-secret execution env overrides (e.g. `HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY`, `CODEX_HOME`, `CLAUDE_CONFIG_DIR`). Filtered through `sanitizeSubprocessEnv` so Hub/IM/API secrets can never leak. */
   env?: Record<string, string>;
-  /** Optional safe CLI isolation args (e.g. AGY `--gemini-dir`, `--app-data-dir`). */
+  /** Optional provider CLI args retained for config compatibility (not forwarded to `agy usage`, which rejects `agy acp`-only flags). */
   args?: string[];
 }
 
@@ -171,11 +171,10 @@ const SAFE_QUOTA_ENV_KEYS: ReadonlySet<string> = new Set([
 function resolveProviderQuotaExecConfig(
   ctx: QuotaProbeContext,
   keys: readonly string[],
-): { env: Record<string, string>; args: string[] } {
+): { env: Record<string, string> } {
   const env: Record<string, string> = {};
-  const args: string[] = [];
   const configs = ctx.providerConfigs;
-  if (!configs) return { env, args };
+  if (!configs) return { env };
 
   const lowered = new Map<string, ProviderQuotaExecutionConfig>();
   for (const [k, v] of Object.entries(configs)) {
@@ -183,64 +182,77 @@ function resolveProviderQuotaExecConfig(
   }
   for (const key of keys) {
     const cfg = lowered.get(key.toLowerCase());
-    if (!cfg) continue;
-    if (cfg.env) {
-      for (const [envKey, envVal] of Object.entries(cfg.env)) {
-        if (typeof envVal === "string" && envVal.length > 0 && SAFE_QUOTA_ENV_KEYS.has(envKey)) {
-          env[envKey] = envVal;
-        }
-      }
-    }
-    if (Array.isArray(cfg.args)) {
-      for (const arg of cfg.args) {
-        if (typeof arg === "string" && arg.trim().length > 0) {
-          args.push(arg.trim());
-        }
+    if (!cfg?.env) continue;
+    for (const [envKey, envVal] of Object.entries(cfg.env)) {
+      if (typeof envVal === "string" && envVal.length > 0 && SAFE_QUOTA_ENV_KEYS.has(envKey)) {
+        env[envKey] = envVal;
       }
     }
   }
-  return { env, args };
+  return { env };
 }
 
-function extractSafeAgyIsolationArgs(rawArgs: readonly string[]): string[] {
-  const out: string[] = [];
-  let hasGeminiDir = false;
-  let hasAppDataDir = false;
-  for (let i = 0; i < rawArgs.length; i++) {
-    const arg = rawArgs[i]!;
-    if (arg === "--gemini-dir" && i + 1 < rawArgs.length && rawArgs[i + 1]?.trim()) {
-      if (!hasGeminiDir) {
-        out.push("--gemini-dir", rawArgs[i + 1]!.trim());
-        hasGeminiDir = true;
+/**
+ * Inspects only local metadata/presence in `<effectiveCodexHome>/auth.json` and
+ * `<effectiveCodexHome>/config.toml` to determine whether Codex is configured for
+ * API-key / custom-provider billing rather than ChatGPT OAuth sign-in.
+ *
+ * Security invariant: NEVER logs, returns, stores, or includes any key/token value anywhere.
+ */
+export function detectCodexApiKeyAuthMode(homeDir: string, codexHome?: string): boolean {
+  const trimmedCodexHome = codexHome?.trim();
+  const effectiveCodexHome = trimmedCodexHome
+    ? resolve(trimmedCodexHome)
+    : join(homeDir, ".codex");
+
+  const authPath = join(effectiveCodexHome, "auth.json");
+  if (existsSync(authPath)) {
+    try {
+      const rawAuth = readFileSync(authPath, "utf-8");
+      const auth = asRecord(JSON.parse(rawAuth));
+      if (auth) {
+        const tokens = asRecord(auth.tokens);
+        const hasAccessToken =
+          typeof tokens?.access_token === "string" && tokens.access_token.trim().length > 0;
+        const hasRefreshToken =
+          typeof tokens?.refresh_token === "string" && tokens.refresh_token.trim().length > 0;
+        if (hasAccessToken || hasRefreshToken) {
+          return false;
+        }
+        const hasApiKey =
+          typeof auth.OPENAI_API_KEY === "string" && auth.OPENAI_API_KEY.trim().length > 0;
+        const isApiKeyMode =
+          typeof auth.auth_mode === "string" && auth.auth_mode.trim().toLowerCase() === "apikey";
+        if (hasApiKey || isApiKeyMode) {
+          return true;
+        }
       }
-      i += 1;
-      continue;
-    }
-    if (arg.startsWith("--gemini-dir=")) {
-      const val = arg.slice("--gemini-dir=".length).trim();
-      if (val && !hasGeminiDir) {
-        out.push("--gemini-dir", val);
-        hasGeminiDir = true;
-      }
-      continue;
-    }
-    if (arg === "--app-data-dir" && i + 1 < rawArgs.length && rawArgs[i + 1]?.trim()) {
-      if (!hasAppDataDir) {
-        out.push("--app-data-dir", rawArgs[i + 1]!.trim());
-        hasAppDataDir = true;
-      }
-      i += 1;
-      continue;
-    }
-    if (arg.startsWith("--app-data-dir=")) {
-      const val = arg.slice("--app-data-dir=".length).trim();
-      if (val && !hasAppDataDir) {
-        out.push("--app-data-dir", val);
-        hasAppDataDir = true;
-      }
+    } catch {
+      // ignore missing/unreadable/unparseable auth.json
     }
   }
-  return out;
+
+  const configPath = join(effectiveCodexHome, "config.toml");
+  if (existsSync(configPath)) {
+    try {
+      const rawConfig = readFileSync(configPath, "utf-8");
+      for (const line of rawConfig.split(/\r?\n/)) {
+        const trimmed = line.trim();
+        if (!trimmed || trimmed.startsWith("#")) continue;
+        // Top-level TOML keys appear only before the first [table] section
+        if (trimmed.startsWith("[")) break;
+        const match = /^model_provider\s*=\s*(?:"([^"]+)"|'([^']+)')\s*(?:#.*)?$/.exec(trimmed);
+        if (match) {
+          const providerVal = (match[1] ?? match[2] ?? "").trim().toLowerCase();
+          return providerVal.length > 0 && providerVal !== "openai";
+        }
+      }
+    } catch {
+      // ignore missing/unreadable config.toml
+    }
+  }
+
+  return false;
 }
 
 /**
@@ -416,7 +428,6 @@ export class AntigravityCliQuotaAdapter implements QuotaProviderAdapter {
     }
 
     const execCfg = resolveProviderQuotaExecConfig(ctx, ["antigravity", "agy-acp", "agy"]);
-    const agyIsolationArgs = extractSafeAgyIsolationArgs(execCfg.args);
     const env = sanitizeSubprocessEnv(process.env, {
       ...execCfg.env,
       AGY_CLI_DISABLE_AUTO_UPDATE: "true",
@@ -447,7 +458,8 @@ export class AntigravityCliQuotaAdapter implements QuotaProviderAdapter {
       };
     }
 
-    const usageRes = await ctx.execCli(agyBin, [...usageArgs, ...agyIsolationArgs], {
+    // Never forward `agy acp`-only isolation flags (`--app-data-dir`, `--gemini-dir`) to `agy usage`.
+    const usageRes = await ctx.execCli(agyBin, usageArgs, {
       timeoutMs: AGY_QUOTA_TIMEOUT_MS,
       env,
     });
@@ -835,7 +847,14 @@ export class CodexAppServerQuotaAdapter implements QuotaProviderAdapter {
       if (rlRes.error) {
         const errRec = asRecord(rlRes.error);
         const msg = redactCliOutput(String(errRec?.message ?? "account/rateLimits/read failed"));
-        const isApiKey = /api[\s_-]?key|usage[\s_-]?based|billing/i.test(msg);
+        const isChatGptAuthRequired = /chatgpt\s+auth(?:entication)?\s+required/i.test(msg);
+        const isApiKey =
+          /api[\s_-]?key|usage[\s_-]?based|billing/i.test(msg) ||
+          (isChatGptAuthRequired &&
+            detectCodexApiKeyAuthMode(
+              ctx.homeDir ?? homedir(),
+              execCfg.env.CODEX_HOME || (ctx.homeDir ? undefined : process.env.CODEX_HOME),
+            ));
         const isUnauth = /not signed in|unauthenticated|login|auth/i.test(msg);
         return {
           nodeId: ctx.nodeId,

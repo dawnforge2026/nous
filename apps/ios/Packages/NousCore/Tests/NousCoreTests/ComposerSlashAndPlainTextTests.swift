@@ -131,4 +131,74 @@ final class ComposerSlashAndPlainTextTests: XCTestCase {
             ["audit-security"]
         )
     }
+
+    func testUnifiedSlashHubSupportsMidDraftTriggerAfterWhitespaceAndNewline() {
+        let caps = ProviderNativeCapabilitiesSnapshot(
+            provider: "codex-acp",
+            source: "live",
+            availableCommands: [
+                ProviderSlashCommand(name: "plan", description: "Plan mode", tier: .workflow, action: .modeToggle, semanticTags: ["plan"], targetModeId: "plan"),
+                ProviderSlashCommand(name: "compact", description: "Compact context", tier: .workflow, action: .immediate, semanticTags: ["compact"]),
+            ],
+            availableModes: [
+                ProviderMode(id: "default", name: "Default", semantic: .default),
+                ProviderMode(id: "plan", name: "Plan", semantic: .plan),
+            ],
+            currentModeId: "default"
+        )
+
+        let templates = [
+            PromptTemplateSummary(slug: "code-review", title: "Structured Code Review", description: "Audit branch", category: .review),
+            PromptTemplateSummary(slug: "incident-triage", title: "Incident Triage", description: "Inspect errors", category: .ops),
+        ]
+
+        // Mid-draft after space triggers suggestions
+        let afterSpace = UnifiedSlashHubHelper.inlineSuggestions(
+            composerText: "Please check this diff /rev",
+            hasActiveNativeCommand: false,
+            capabilities: caps,
+            templates: templates
+        )
+        XCTAssertEqual(afterSpace, [.promptTemplate(templates[0])])
+
+        // Mid-draft after newline triggers bare `/` suggestions
+        let afterNewline = UnifiedSlashHubHelper.inlineSuggestions(
+            composerText: "Context about auth refactor:\n/",
+            hasActiveNativeCommand: false,
+            capabilities: caps,
+            templates: templates
+        )
+        XCTAssertEqual(afterNewline.first, .planMode(isPlanMode: false))
+        XCTAssertTrue(afterNewline.contains(.promptTemplate(templates[0])))
+
+        // Mid-draft trailing space closes suggestions
+        XCTAssertTrue(UnifiedSlashHubHelper.inlineSuggestions(
+            composerText: "Please check /plan ",
+            hasActiveNativeCommand: false,
+            capabilities: caps,
+            templates: templates
+        ).isEmpty)
+
+        // URLs and multi-segment file paths MUST NOT falsely trigger slash suggestions
+        XCTAssertNil(UnifiedSlashHubHelper.activeSlashToken(in: "See https://example.com/plan"))
+        XCTAssertNil(UnifiedSlashHubHelper.activeSlashToken(in: "Inspect /usr/local/bin"))
+        XCTAssertNil(UnifiedSlashHubHelper.activeSlashToken(in: "apps/ios/plan"))
+
+        // Token removal & replacement preserve earlier draft text
+        XCTAssertEqual(
+            UnifiedSlashHubHelper.removingActiveSlashToken(from: "Check auth flow /plan"),
+            "Check auth flow "
+        )
+        XCTAssertEqual(
+            UnifiedSlashHubHelper.removingActiveSlashToken(from: "/plan"),
+            ""
+        )
+        XCTAssertEqual(
+            UnifiedSlashHubHelper.replacingActiveSlashToken(
+                in: "Context line\n/code-review",
+                with: "Review branch main"
+            ),
+            "Context line\nReview branch main"
+        )
+    }
 }

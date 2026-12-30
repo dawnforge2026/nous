@@ -11,10 +11,14 @@ import {
   buildClaudeAcpLaunchConfig,
   buildCodexAcpLaunchConfig,
   buildPiAcpLaunchConfig,
+  CODEX_USER_APPROVALS_REVIEWER_ARGS,
   discoverInstalledAcpProviders,
+  enrichSandboxSpecForCwd,
   extractExtraConfigOptionsFromAcp,
   extractModesFromAcp,
+  hasCodexApprovalsReviewerOverride,
   mapDecisionToAcpOption,
+  resolveEffectiveSpawnArgs,
   type AcpApprovalPrompt,
 } from "./index.js";
 
@@ -581,5 +585,416 @@ await acp
     expect(customClaude?.sandboxAllowWriteDirs).toContain(resolve(homedir(), ".claude.json"));
     const customCodex = discovered.find((p) => p.id === "codex-acp");
     expect(customCodex?.sandboxAllowReadDirs).toContain(resolve(join(fakeProfile, "providers", "codex")));
+    expect(customCodex?.cliNonBypassArgs).toEqual([...CODEX_USER_APPROVALS_REVIEWER_ARGS]);
+  });
+
+  it("injects -c approvals_reviewer=\"user\" for Codex non-bypass/suppressCliBypass launches while respecting explicit overrides and pure bypass", () => {
+    const codexCfg = buildCodexAcpLaunchConfig({
+      executable: "codex-acp",
+      acpPermissionPolicy: "bypass",
+    });
+    expect(codexCfg.cliNonBypassArgs).toEqual(["-c", 'approvals_reviewer="user"']);
+
+    // Non-bypass & suppressCliBypass launches MUST include -c approvals_reviewer="user"
+    expect(resolveEffectiveSpawnArgs(codexCfg, "L0", "bypass")).toEqual([
+      "-c",
+      'approvals_reviewer="user"',
+    ]);
+    expect(resolveEffectiveSpawnArgs(codexCfg, "L1", "auto_l1")).toEqual([
+      "-c",
+      'approvals_reviewer="user"',
+    ]);
+    expect(resolveEffectiveSpawnArgs(codexCfg, "L1", "strict_ask")).toEqual([
+      "-c",
+      'approvals_reviewer="user"',
+    ]);
+    expect(
+      resolveEffectiveSpawnArgs(codexCfg, "L1", "bypass", undefined, { suppressCliBypass: true }),
+    ).toEqual(["-c", 'approvals_reviewer="user"']);
+
+    // Pure bypass (L1/L2 + bypass + suppressCliBypass=false) does NOT force approvals_reviewer
+    expect(resolveEffectiveSpawnArgs(codexCfg, "L1", "bypass")).toEqual([]);
+    expect(resolveEffectiveSpawnArgs(codexCfg, "L2", "bypass")).toEqual([]);
+
+    // Explicit approvals_reviewer override in args is respected without duplication
+    const explicitCfg = buildCodexAcpLaunchConfig({
+      executable: "codex-acp",
+      extraArgs: ["-c", 'approvals_reviewer="guardian"'],
+    });
+    expect(explicitCfg.cliNonBypassArgs).toBeUndefined();
+    expect(resolveEffectiveSpawnArgs(explicitCfg, "L1", "auto_l1")).toEqual([
+      "-c",
+      'approvals_reviewer="guardian"',
+    ]);
+    expect(hasCodexApprovalsReviewerOverride(["--config", "approvals_reviewer=user"])).toBe(true);
+    expect(hasCodexApprovalsReviewerOverride(["-c=approvals_reviewer=user"])).toBe(true);
+    expect(hasCodexApprovalsReviewerOverride(["--model", "gpt-5.4"])).toBe(false);
+
+    // normalizeCustomProvider also injects cliNonBypassArgs for custom Codex entries unless explicitly overridden
+    const discovered = discoverInstalledAcpProviders({
+      lookupExecutable: () => null,
+      customProviders: [
+        {
+          id: "codex-acp",
+          command: "/usr/local/bin/codex-acp",
+          args: ["--model", "gpt-5.4"],
+          allowlistEnvKeys: [],
+        },
+        {
+          id: "codex-explicit",
+          command: "/usr/local/bin/codex-acp",
+          args: ["--config=approvals_reviewer=user"],
+          allowlistEnvKeys: [],
+        },
+      ],
+    });
+    expect(
+      resolveEffectiveSpawnArgs(discovered.find((p) => p.id === "codex-acp")!, "L1", "bypass", undefined, {
+        suppressCliBypass: true,
+      }),
+    ).toEqual(["--model", "gpt-5.4", "-c", 'approvals_reviewer="user"']);
+    expect(discovered.find((p) => p.id === "codex-explicit")!.cliNonBypassArgs).toBeUndefined();
+  });
+
+  it.each([
+    {
+      label: "codex-acp agent -> read-only under L1 + suppressCliBypass (ignoring collaboration_mode default)",
+      providerId: "codex-acp",
+      initialMode: "agent",
+      availableModes: [
+        { id: "read-only", name: "Read Only" },
+        { id: "workspace-write", name: "Workspace Write" },
+        { id: "agent", name: "Auto review" },
+        { id: "agent-full-access", name: "Full access" },
+      ],
+      policy: "bypass" as const,
+      suppressCliBypass: true,
+      expectedMode: "read-only",
+    },
+    {
+      label: "codex-acp agent -> read-only under L1 + auto_l1",
+      providerId: "codex-acp",
+      initialMode: "agent",
+      availableModes: [
+        { id: "read-only", name: "Read Only" },
+        { id: "workspace-write", name: "Workspace Write" },
+        { id: "agent", name: "Auto review" },
+        { id: "agent-full-access", name: "Full access" },
+      ],
+      policy: "auto_l1" as const,
+      suppressCliBypass: false,
+      expectedMode: "read-only",
+    },
+    {
+      label: "codex-acp workspace-write -> read-only under L1 + strict_ask",
+      providerId: "codex-acp",
+      initialMode: "workspace-write",
+      availableModes: [
+        { id: "read-only", name: "Read Only" },
+        { id: "workspace-write", name: "Workspace Write" },
+        { id: "agent", name: "Auto review" },
+        { id: "agent-full-access", name: "Full access" },
+      ],
+      policy: "strict_ask" as const,
+      suppressCliBypass: false,
+      expectedMode: "read-only",
+    },
+    {
+      label: "claude-acp bypassPermissions -> default under L1 + suppressCliBypass",
+      providerId: "claude-acp",
+      initialMode: "bypassPermissions",
+      availableModes: [
+        { id: "default", name: "Default" },
+        { id: "plan", name: "Plan" },
+        { id: "acceptEdits", name: "Accept Edits" },
+        { id: "bypassPermissions", name: "Bypass Permissions" },
+      ],
+      policy: "bypass" as const,
+      suppressCliBypass: true,
+      expectedMode: "default",
+    },
+    {
+      label: "claude-acp acceptEdits -> default under L1 + auto_l1",
+      providerId: "claude-acp",
+      initialMode: "acceptEdits",
+      availableModes: [
+        { id: "default", name: "Default" },
+        { id: "plan", name: "Plan" },
+        { id: "acceptEdits", name: "Accept Edits" },
+        { id: "bypassPermissions", name: "Bypass Permissions" },
+      ],
+      policy: "auto_l1" as const,
+      suppressCliBypass: false,
+      expectedMode: "default",
+    },
+    {
+      label: "agy-acp auto -> default under L1 + suppressCliBypass",
+      providerId: "agy-acp",
+      initialMode: "auto",
+      availableModes: [
+        { id: "default", name: "Default" },
+        { id: "plan", name: "Plan" },
+        { id: "auto", name: "Auto" },
+      ],
+      policy: "bypass" as const,
+      suppressCliBypass: true,
+      expectedMode: "default",
+    },
+    {
+      label: "pi-acp bypass -> default under L1 + suppressCliBypass",
+      providerId: "pi-acp",
+      initialMode: "bypass",
+      availableModes: [
+        { id: "default", name: "Default" },
+        { id: "bypass", name: "Bypass" },
+      ],
+      policy: "bypass" as const,
+      suppressCliBypass: true,
+      expectedMode: "default",
+    },
+  ])(
+    "L1 Nous-enforced turn proactively downgrades self-approving initial mode before session/prompt: $label",
+    async ({ providerId, initialMode, availableModes, policy, suppressCliBypass, expectedMode }) => {
+      const dir = makeTempDir(`nous-acp-l1-downgrade-${providerId}-`);
+      const req = createRequire(import.meta.url);
+      const sdkUrl = pathToFileURL(req.resolve("@agentclientprotocol/sdk")).href;
+      const agentScript = join(dir, "mock-l1-agent.mjs");
+
+      writeFileSync(
+        agentScript,
+        `
+import * as acp from ${JSON.stringify(sdkUrl)};
+import { Readable, Writable } from "node:stream";
+
+const stream = acp.ndJsonStream(
+  Writable.toWeb(process.stdout),
+  Readable.toWeb(process.stdin),
+);
+
+let currentMode = ${JSON.stringify(initialMode)};
+let collabMode = "default";
+const events = [];
+
+await acp
+  .agent({ name: ${JSON.stringify(providerId)}, version: "1.0.0" })
+  .onRequest(acp.methods.agent.initialize, async () => ({
+    protocolVersion: acp.PROTOCOL_VERSION,
+    agentCapabilities: {},
+    agentInfo: { name: ${JSON.stringify(providerId)}, version: "1.0.0" },
+  }))
+  .onRequest(acp.methods.agent.session.new, async () => ({
+    sessionId: "sess_l1_1",
+    modes: {
+      currentModeId: currentMode,
+      availableModes: ${JSON.stringify(availableModes)},
+    },
+    configOptions: [
+      {
+        id: "collaboration_mode",
+        name: "Collaboration Mode",
+        category: "mode",
+        type: "select",
+        currentValue: collabMode,
+        options: [
+          { value: "default", name: "Default" },
+          { value: "plan", name: "Plan" },
+        ],
+      },
+    ],
+  }))
+  .onRequest(acp.methods.agent.session.setMode, async (ctx) => {
+    events.push({ rpc: "setMode", modeId: ctx.params.modeId });
+    currentMode = ctx.params.modeId;
+    return {};
+  })
+  .onRequest(acp.methods.agent.session.setConfigOption, async (ctx) => {
+    events.push({ rpc: "setConfigOption", configId: ctx.params.configId, value: ctx.params.value });
+    if (ctx.params.configId === "collaboration_mode") collabMode = ctx.params.value;
+    return {
+      configOptions: [
+        {
+          id: "collaboration_mode",
+          name: "Collaboration Mode",
+          category: "mode",
+          type: "select",
+          currentValue: collabMode,
+          options: [
+            { value: "default", name: "Default" },
+            { value: "plan", name: "Plan" },
+          ],
+        },
+      ],
+    };
+  })
+  .onRequest(acp.methods.agent.session.prompt, async (ctx) => {
+    events.push({ rpc: "prompt", modeAtPrompt: currentMode, collabAtPrompt: collabMode });
+    await ctx.client.notify(acp.methods.client.session.update, {
+      sessionId: ctx.params.sessionId,
+      update: {
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: JSON.stringify({ currentMode, collabMode, events }) },
+      },
+    });
+    return { stopReason: "end_turn" };
+  })
+  .connect(stream).closed;
+`,
+        "utf-8",
+      );
+
+      const adapter = new AcpProviderAdapter({
+        id: providerId,
+        command: process.execPath,
+        args: [agentScript],
+        initializeTimeoutMs: 10_000,
+      });
+
+      try {
+        const res = await adapter.runTurn({
+          cwd: dir,
+          prompt: "Perform L1 check",
+          permissionLevel: "L1",
+          acpPermissionPolicy: policy,
+          suppressCliBypass,
+          // Also verify attempting to pass a self-approving modeId is blocked when suppressCliBypass is true
+          ...(suppressCliBypass ? { modeId: initialMode } : {}),
+          onEvent: () => undefined,
+        });
+        const parsed = JSON.parse(res.finalText) as {
+          currentMode: string;
+          events: Array<{ rpc: string; modeId?: string; modeAtPrompt?: string }>;
+        };
+        expect(parsed.currentMode).toBe(expectedMode);
+        const promptEvt = parsed.events.find((e) => e.rpc === "prompt");
+        expect(promptEvt?.modeAtPrompt).toBe(expectedMode);
+      } finally {
+        await adapter.dispose();
+      }
+    },
+  );
+
+  it.each([
+    { providerId: "codex-acp", initialMode: "agent" },
+    { providerId: "codex-acp", initialMode: "agent-full-access" },
+    { providerId: "claude-acp", initialMode: "bypassPermissions" },
+  ])(
+    "L1 with suppressCliBypass=true fails closed without sending session/prompt when downgrading out of $providerId ($initialMode) fails (even if collaboration_mode exists)",
+    async ({ providerId, initialMode }) => {
+      const dir = makeTempDir(`nous-acp-l1-failclosed-${providerId}-`);
+      const req = createRequire(import.meta.url);
+      const sdkUrl = pathToFileURL(req.resolve("@agentclientprotocol/sdk")).href;
+      const agentScript = join(dir, "mock-refuse-l1-downgrade.mjs");
+      const promptFlagFile = join(dir, "prompt-called.txt");
+
+      writeFileSync(
+        agentScript,
+        `
+import * as acp from ${JSON.stringify(sdkUrl)};
+import { writeFileSync } from "node:fs";
+import { Readable, Writable } from "node:stream";
+
+const stream = acp.ndJsonStream(
+  Writable.toWeb(process.stdout),
+  Readable.toWeb(process.stdin),
+);
+
+await acp
+  .agent({ name: ${JSON.stringify(providerId)}, version: "1.0.0" })
+  .onRequest(acp.methods.agent.initialize, async () => ({
+    protocolVersion: acp.PROTOCOL_VERSION,
+    agentCapabilities: {},
+    agentInfo: { name: ${JSON.stringify(providerId)}, version: "1.0.0" },
+  }))
+  .onRequest(acp.methods.agent.session.new, async () => ({
+    sessionId: "sess_stuck_l1",
+    modes: {
+      currentModeId: ${JSON.stringify(initialMode)},
+      availableModes: [
+        { id: "read-only", name: "Read Only" },
+        { id: ${JSON.stringify(initialMode)}, name: "Auto review" },
+      ],
+    },
+    configOptions: [
+      {
+        id: "collaboration_mode",
+        name: "Collaboration Mode",
+        category: "mode",
+        type: "select",
+        currentValue: "default",
+        options: [
+          { value: "default", name: "Default" },
+          { value: "plan", name: "Plan" },
+        ],
+      },
+    ],
+  }))
+  .onRequest(acp.methods.agent.session.setMode, async () => {
+    throw new Error("setMode rejected by CLI");
+  })
+  .onRequest(acp.methods.agent.session.setConfigOption, async () => ({
+    configOptions: [],
+  }))
+  .onRequest(acp.methods.agent.session.prompt, async () => {
+    writeFileSync(${JSON.stringify(promptFlagFile)}, "CALLED", "utf-8");
+    return { stopReason: "end_turn" };
+  })
+  .connect(stream).closed;
+`,
+        "utf-8",
+      );
+
+      const adapter = new AcpProviderAdapter({
+        id: providerId,
+        command: process.execPath,
+        args: [agentScript],
+        initializeTimeoutMs: 10_000,
+      });
+
+      try {
+        let caught: unknown;
+        try {
+          await adapter.runTurn({
+            cwd: dir,
+            prompt: "Should fail closed before prompt",
+            permissionLevel: "L1",
+            acpPermissionPolicy: "bypass",
+            suppressCliBypass: true,
+            onEvent: () => undefined,
+          });
+        } catch (err) {
+          caught = err;
+        }
+        expect(caught).toBeInstanceOf(AcpTurnError);
+        const turnErr = caught as AcpTurnError;
+        expect(turnErr.message).toContain("BYPASS_MODE_DOWNGRADE_FAILED");
+        expect(turnErr.classified.errorClass).toBe("policy_blocked");
+        expect(turnErr.classified.retryableForFailover).toBe(false);
+        const { existsSync } = await import("node:fs");
+        expect(existsSync(promptFlagFile)).toBe(false);
+      } finally {
+        await adapter.dispose();
+      }
+    },
+  );
+
+  it("enrichSandboxSpecForCwd includes resolved cwd and provider read carve-outs without mutating input", () => {
+    const botCwd = join(tmpdir(), "nous-profiles", "work", "bots", "bot-1");
+    const providerDir = join(tmpdir(), "nous-profiles", "work", "providers", "codex");
+    const input: {
+      allowWriteDirs: string[];
+      allowedDomains: string[];
+      allowReadDirs?: string[];
+    } = {
+      allowWriteDirs: [botCwd],
+      allowedDomains: ["api.openai.com"],
+    };
+    const enriched = enrichSandboxSpecForCwd(input, botCwd, [providerDir]);
+    expect(enriched).toBeDefined();
+    expect(enriched?.cwd).toBe(resolve(botCwd));
+    expect(enriched?.allowReadDirs).toContain(resolve(botCwd));
+    expect(enriched?.allowReadDirs).toContain(resolve(providerDir));
+    expect(enriched?.allowedDomains).toEqual(["api.openai.com"]);
+    expect(input.allowReadDirs).toBeUndefined();
+    expect(enrichSandboxSpecForCwd(null, botCwd, [providerDir])).toBeNull();
   });
 });

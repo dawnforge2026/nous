@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
 import { Group, Panel, Separator } from "react-resizable-panels";
 import { Toaster } from "sonner";
 import { RefreshCw } from "lucide-react";
@@ -31,18 +31,16 @@ import { macDragRegionProps } from "./lib/platform.js";
 import { isTauriDesktop, shouldSuppressPrimaryDesktopEffects } from "./lib/tauri-bridge.js";
 import { readSavedSidebarHidden, saveSidebarHidden } from "./lib/ui-prefs.js";
 import { ConfirmProvider } from "./components/ConfirmDialog.js";
-import { ConnectHubScreen } from "./components/ConnectHubScreen.js";
 import { FindInPageBar } from "./components/FindInPageBar.js";
-import { RightInspector } from "./components/RightInspector.js";
-import { SpotlightHudView } from "./views/SpotlightHudView.js";
 import { CenterStage } from "./components/layout/CenterStage.js";
 import { CockpitModals } from "./components/layout/CockpitModals.js";
 import { CockpitSidebar, CollapsedSidebarRail } from "./components/layout/CockpitSidebar.js";
-import { NeedsYouDrawer } from "./components/layout/NeedsYouDrawer.js";
-import {
-  computeToastTopOffset,
-  DesktopChromeFrame,
-} from "./components/layout/WindowControls.js";
+import { computeToastTopOffset, DesktopChromeFrame } from "./components/layout/WindowControls.js";
+
+const ConnectHubScreen = lazy(() => import("./components/ConnectHubScreen.js").then((m) => ({ default: m.ConnectHubScreen })));
+const RightInspector = lazy(() => import("./components/RightInspector.js").then((m) => ({ default: m.RightInspector })));
+const SpotlightHudView = lazy(() => import("./views/SpotlightHudView.js").then((m) => ({ default: m.SpotlightHudView })));
+const NeedsYouDrawer = lazy(() => import("./components/layout/NeedsYouDrawer.js").then((m) => ({ default: m.NeedsYouDrawer })));
 import { useAppShellEvents } from "./hooks/useAppShellEvents.js";
 import { useCockpitNavigation } from "./hooks/useCockpitNavigation.js";
 import { useCockpitSessions } from "./hooks/useCockpitSessions.js";
@@ -82,6 +80,8 @@ function AppShell() {
   useEffect(() => { saveSidebarHidden(sidebarHidden); }, [sidebarHidden]);
   const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
   const [needsYouDrawerOpen, setNeedsYouDrawerOpen] = useState(false);
+  const [needsYouDrawerMounted, setNeedsYouDrawerMounted] = useState(false);
+  useEffect(() => { if (needsYouDrawerOpen) setNeedsYouDrawerMounted(true); }, [needsYouDrawerOpen]);
   const [hubSwitcherOpen, setHubSwitcherOpen] = useState(false);
   const [updateCheckTick, setUpdateCheckTick] = useState(0);
   const savedPanelSizes = useMemo(() => loadPanelSizePrefs(), []);
@@ -231,11 +231,13 @@ function AppShell() {
     return (
       <>
         <Toaster position="top-right" offset={{ top: 12, right: 12 }} theme={resolvedTheme} richColors />
-        <SpotlightHudView
-          hubUrl={conn.hubUrl} booting={conn.connState === "booting"} theme={resolvedTheme}
-          bots={conn.bots} nodes={conn.nodes} inbox={conn.inbox}
-          onRefreshInbox={() => void conn.refreshInbox()} onRefreshSessions={() => void conn.refreshSessions()}
-        />
+        <Suspense fallback={null}>
+          <SpotlightHudView
+            hubUrl={conn.hubUrl} booting={conn.connState === "booting"} theme={resolvedTheme}
+            bots={conn.bots} nodes={conn.nodes} inbox={conn.inbox}
+            onRefreshInbox={() => void conn.refreshInbox()} onRefreshSessions={() => void conn.refreshSessions()}
+          />
+        </Suspense>
       </>
     );
   }
@@ -261,15 +263,17 @@ function AppShell() {
       <DesktopChromeFrame customTitlebar={hasCustomTitlebar} macVibrancy={hasMacVibrancy} opaqueBackground>
         <Toaster position="top-right" offset={{ top: toastTopOffset, right: 16 }} theme={resolvedTheme} richColors />
         <div style={{ flex: 1, minHeight: 0, width: "100%", overflow: "auto" }}>
-          <ConnectHubScreen
-            hubUrl={conn.hubUrl} mode={conn.connState} errorDetail={conn.connError} connecting={conn.connecting}
-            theme={resolvedTheme} isDesktop={isTauriDesktop()} isMacOverlay={isMacOverlay}
-            isFirstTimeSetup={conn.isFirstTimeSetup} localProfiles={conn.localProfiles} savedHubs={conn.savedHubs}
-            onToggleTheme={toggleLightDarkTheme} onChangeHubUrl={(u) => { savePersistedHubUrl(u); conn.setHubUrl(u); }}
-            onSubmitAuth={conn.handleSubmitAuth} onRetryConnection={conn.handleRetryConnection}
-            onConnectLocalProfile={conn.handleConnectLocalProfile} onConnectSavedHub={conn.handleConnectSavedHub}
-            onRemoveSavedHub={(id) => conn.setSavedHubs(removeSavedHub(id))}
-          />
+          <Suspense fallback={null}>
+            <ConnectHubScreen
+              hubUrl={conn.hubUrl} mode={conn.connState} errorDetail={conn.connError} connecting={conn.connecting}
+              theme={resolvedTheme} isDesktop={isTauriDesktop()} isMacOverlay={isMacOverlay}
+              isFirstTimeSetup={conn.isFirstTimeSetup} localProfiles={conn.localProfiles} savedHubs={conn.savedHubs}
+              onToggleTheme={toggleLightDarkTheme} onChangeHubUrl={(u) => { savePersistedHubUrl(u); conn.setHubUrl(u); }}
+              onSubmitAuth={conn.handleSubmitAuth} onRetryConnection={conn.handleRetryConnection}
+              onConnectLocalProfile={conn.handleConnectLocalProfile} onConnectSavedHub={conn.handleConnectSavedHub}
+              onRemoveSavedHub={(id) => conn.setSavedHubs(removeSavedHub(id))}
+            />
+          </Suspense>
         </div>
       </DesktopChromeFrame>
     );
@@ -277,49 +281,29 @@ function AppShell() {
 
   const sidebarContent = (
     <CockpitSidebar
-      hubUrl={conn.hubUrl}
-      activeProfile={conn.activeProfile}
-      switchingHub={conn.switchingHub}
-      hubSwitcherOpen={hubSwitcherOpen}
-      onHubSwitcherOpenChange={setHubSwitcherOpen}
-      localProfiles={conn.localProfiles}
-      savedHubs={conn.savedHubs}
-      isMacOverlay={isMacOverlay}
-      isMobileViewport={isMobileViewport}
-      resolvedTheme={resolvedTheme}
-      route={nav.route}
-      lastBotSubTab={nav.lastBotSubTab}
-      activeSession={cockpit.activeSession}
+      hubUrl={conn.hubUrl} activeProfile={conn.activeProfile} switchingHub={conn.switchingHub}
+      hubSwitcherOpen={hubSwitcherOpen} onHubSwitcherOpenChange={setHubSwitcherOpen}
+      localProfiles={conn.localProfiles} savedHubs={conn.savedHubs}
+      isMacOverlay={isMacOverlay} isMobileViewport={isMobileViewport} resolvedTheme={resolvedTheme}
+      route={nav.route} lastBotSubTab={nav.lastBotSubTab} activeSession={cockpit.activeSession}
       effectiveHighlightedSection={cockpit.effectiveHighlightedSection}
-      activeWorkstreams={cockpit.activeWorkstreams}
-      archivedWorkstreams={cockpit.archivedWorkstreams}
+      activeWorkstreams={cockpit.activeWorkstreams} archivedWorkstreams={cockpit.archivedWorkstreams}
       nonArchivedSessions={cockpit.nonArchivedSessions}
-      foldedNonArchivedChains={cockpit.foldedNonArchivedChains}
-      tempSessionChains={cockpit.tempSessionChains}
-      bots={conn.bots}
-      projects={conn.projects}
-      nodes={conn.nodes}
-      nodeById={cockpit.nodeById}
-      botById={cockpit.botById}
-      inboxBadgeCount={cockpit.inboxBadgeCount}
-      pendingTakeoverCount={cockpit.pendingTakeoverCount}
-      attentionBySessionId={cockpit.attentionBySessionId}
-      attentionByWorkstreamId={cockpit.attentionByWorkstreamId}
+      foldedNonArchivedChains={cockpit.foldedNonArchivedChains} tempSessionChains={cockpit.tempSessionChains}
+      bots={conn.bots} projects={conn.projects} nodes={conn.nodes}
+      nodeById={cockpit.nodeById} botById={cockpit.botById}
+      inboxBadgeCount={cockpit.inboxBadgeCount} pendingTakeoverCount={cockpit.pendingTakeoverCount}
+      attentionBySessionId={cockpit.attentionBySessionId} attentionByWorkstreamId={cockpit.attentionByWorkstreamId}
       totalWorkstreamAttention={cockpit.totalWorkstreamAttention}
       pendingApprovalsByWorkstreamId={cockpit.pendingApprovalsByWorkstreamId}
       pendingApprovalSessionIds={cockpit.pendingApprovalSessionIds}
       totalWorkstreamPendingApprovals={cockpit.totalWorkstreamPendingApprovals}
       needsYouDrawerOpen={needsYouDrawerOpen && nav.route.kind !== "inbox"}
       onOpenNeedsYouDrawer={() => setNeedsYouDrawerOpen((v) => !v)}
-      wsConnected={ws.wsConnected}
-      onlineNodes={ws.onlineNodes}
-      renamingSessionId={cockpit.renamingSessionId}
-      renameDraft={cockpit.renameDraft}
+      wsConnected={ws.wsConnected} onlineNodes={ws.onlineNodes}
+      renamingSessionId={cockpit.renamingSessionId} renameDraft={cockpit.renameDraft}
       onChangeRenameDraft={cockpit.setRenameDraft}
-      onStartRename={(sess) => {
-        cockpit.setRenamingSessionId(sess.id);
-        cockpit.setRenameDraft(sess.title || sess.firstUserPreview || "");
-      }}
+      onStartRename={(sess) => { cockpit.setRenamingSessionId(sess.id); cockpit.setRenameDraft(sess.title || sess.firstUserPreview || ""); }}
       onCancelRename={() => cockpit.setRenamingSessionId(null)}
       onCommitRename={cockpit.handleCommitRenameSession}
       onTogglePinSession={cockpit.handleTogglePinSession}
@@ -331,10 +315,7 @@ function AppShell() {
       onCloseMobileDrawer={() => setMobileDrawerOpen(false)}
       onOpenCmdk={() => setCmdkOpen(true)}
       onOpenGlobalSearch={() => setGlobalSearchOpen(true)}
-      onOpenCreateWorkstream={() => {
-        setPromoteSessionDraft(null);
-        setCreateWorkstreamOpen(true);
-      }}
+      onOpenCreateWorkstream={() => { setPromoteSessionDraft(null); setCreateWorkstreamOpen(true); }}
       onOpenCreateBot={() => setCreateBotOpen(true)}
       onOpenCreateProject={() => setCreateProjectOpen(true)}
       onCreateSessionForBot={cockpit.handleCreateSessionForBot}
@@ -458,7 +439,8 @@ function AppShell() {
   );
 
   const rightInspectorEl = (
-    <RightInspector
+    <Suspense fallback={null}>
+      <RightInspector
       hubUrl={conn.hubUrl}
       theme={resolvedTheme}
       tab={nav.inspectorTab}
@@ -526,7 +508,8 @@ function AppShell() {
         void conn.refreshSessions();
         void conn.refreshInbox();
       }}
-    />
+      />
+    </Suspense>
   );
 
   const collapsedSidebarRail = !isMobileViewport && sidebarHidden && !nav.inspectorMaximized && (
@@ -662,17 +645,21 @@ function AppShell() {
         )}
       </div>
 
-      <NeedsYouDrawer
-        open={needsYouDrawerOpen && nav.route.kind !== "inbox"}
-        onClose={() => setNeedsYouDrawerOpen(false)}
-        onExpandFullView={() => { setNeedsYouDrawerOpen(false); nav.navigateAndCloseDrawer({ kind: "inbox" }); }}
-        hubUrl={conn.hubUrl} inbox={conn.inbox} bots={conn.bots} nodes={conn.nodes} theme={resolvedTheme}
-        onOpenSession={(sid) => { setNeedsYouDrawerOpen(false); void nav.navigateGuarded({ kind: "session", sessionId: sid }, { highlightTurnIndex: null }); }}
-        onOpenBrowserTakeover={(params) => { setNeedsYouDrawerOpen(false); nav.navigateAndCloseDrawer({ kind: "browser", ...params }); }}
-        onOpenTerminal={(target) => { setNeedsYouDrawerOpen(false); nav.openInspector("info", { nodeId: target.nodeId, terminalName: target.terminalName, worktreePath: target.cwd ?? undefined }); }}
-        onOpenNodes={() => { setNeedsYouDrawerOpen(false); void nav.navigateGuarded({ kind: "nodes" }); }}
-        onRefresh={() => { void conn.refreshInbox(); void conn.refreshSessions(); }}
-      />
+      {(needsYouDrawerMounted || needsYouDrawerOpen) && (
+        <Suspense fallback={null}>
+          <NeedsYouDrawer
+            open={needsYouDrawerOpen && nav.route.kind !== "inbox"}
+            onClose={() => setNeedsYouDrawerOpen(false)}
+            onExpandFullView={() => { setNeedsYouDrawerOpen(false); nav.navigateAndCloseDrawer({ kind: "inbox" }); }}
+            hubUrl={conn.hubUrl} inbox={conn.inbox} bots={conn.bots} nodes={conn.nodes} theme={resolvedTheme}
+            onOpenSession={(sid) => { setNeedsYouDrawerOpen(false); void nav.navigateGuarded({ kind: "session", sessionId: sid }, { highlightTurnIndex: null }); }}
+            onOpenBrowserTakeover={(params) => { setNeedsYouDrawerOpen(false); nav.navigateAndCloseDrawer({ kind: "browser", ...params }); }}
+            onOpenTerminal={(target) => { setNeedsYouDrawerOpen(false); nav.openInspector("info", { nodeId: target.nodeId, terminalName: target.terminalName, worktreePath: target.cwd ?? undefined }); }}
+            onOpenNodes={() => { setNeedsYouDrawerOpen(false); void nav.navigateGuarded({ kind: "nodes" }); }}
+            onRefresh={() => { void conn.refreshInbox(); void conn.refreshSessions(); }}
+          />
+        </Suspense>
+      )}
 
       <CockpitModals
         hubUrl={conn.hubUrl} resolvedTheme={resolvedTheme} route={nav.route}

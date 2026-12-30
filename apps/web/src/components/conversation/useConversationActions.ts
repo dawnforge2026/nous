@@ -918,8 +918,9 @@ export function useConversationActions({
     (target: { turnIndex: number; text: string; artifacts?: UploadedArtifactRef[] }) => {
       if (isRunning || sending || rollingBackTurn !== null) return;
       const existing = rollbackEditRef.current;
+      const currentAttachments = attachmentsRef.current;
       const res = enterRollbackEditMode<PendingAttachment>({
-        currentDraft: { text: prompt, attachments },
+        currentDraft: { text: promptRef.current, attachments: currentAttachments },
         existingEdit: existing,
         targetTurnIndex: target.turnIndex,
         targetPrompt: target.text,
@@ -930,7 +931,7 @@ export function useConversationActions({
       if (existing) {
         // Switching rollback-edit target: revoke temporary blobs from previous edit session only
         const stashedIds = new Set(existing.stashedDraft.attachments.map((a) => a.id));
-        revokeUnusedAttachmentUrls(attachments, stashedIds);
+        revokeUnusedAttachmentUrls(currentAttachments, stashedIds);
       }
       setRollbackEdit(res.editSession);
       setEditingTurn({ turnIndex: target.turnIndex, text: target.text });
@@ -942,8 +943,6 @@ export function useConversationActions({
       isRunning,
       sending,
       rollingBackTurn,
-      prompt,
-      attachments,
       turns,
       hubUrl,
       revokeUnusedAttachmentUrls,
@@ -2373,6 +2372,38 @@ export function useConversationActions({
   const botPermissionBadge = formatPermissionBadge(bot?.permissionPolicy);
   const pasteShortcutLabel = formatShortcut("V");
 
+  // Ref-backed stable wrappers for header action callbacks so MemoConversationHeader
+  // never re-renders while typing in the composer.
+  const latestHeaderActionsRef = useRef({
+    handleSaveTitle,
+    handleRefreshTitleFromGoal,
+    handleQuickUpgradeToWorkstream,
+    handleSaveWorkstreamLink,
+    handleDetachWorkstream,
+    handleConfirmFork,
+  });
+  latestHeaderActionsRef.current = {
+    handleSaveTitle,
+    handleRefreshTitleFromGoal,
+    handleQuickUpgradeToWorkstream,
+    handleSaveWorkstreamLink,
+    handleDetachWorkstream,
+    handleConfirmFork,
+  };
+
+  const stableHeaderActions = useMemo(
+    () => ({
+      handleSaveTitle: () => latestHeaderActionsRef.current.handleSaveTitle(),
+      handleRefreshTitleFromGoal: () => latestHeaderActionsRef.current.handleRefreshTitleFromGoal(),
+      handleQuickUpgradeToWorkstream: () =>
+        latestHeaderActionsRef.current.handleQuickUpgradeToWorkstream(),
+      handleSaveWorkstreamLink: () => latestHeaderActionsRef.current.handleSaveWorkstreamLink(),
+      handleDetachWorkstream: () => latestHeaderActionsRef.current.handleDetachWorkstream(),
+      handleConfirmFork: () => latestHeaderActionsRef.current.handleConfirmFork(),
+    }),
+    [],
+  );
+
   // Ref-backed stable wrappers for turn-level callbacks so React.memo(ConversationTurnBlock)
   // never re-renders completed turns on 250ms stopwatch ticks or unrelated stage state updates.
   const latestTurnActionsRef = useRef({
@@ -2499,7 +2530,7 @@ export function useConversationActions({
     setForkIncludeUncommitted,
     forking,
     openForkModal,
-    handleConfirmFork,
+    handleConfirmFork: stableHeaderActions.handleConfirmFork,
     fileInputRef,
     textareaRef,
     setPromptProgrammatically,
@@ -2513,15 +2544,15 @@ export function useConversationActions({
     handleUploadFiles,
     handleRetryAttachment,
     handlePaste,
-    handleSaveTitle,
-    handleRefreshTitleFromGoal,
-    handleQuickUpgradeToWorkstream,
+    handleSaveTitle: stableHeaderActions.handleSaveTitle,
+    handleRefreshTitleFromGoal: stableHeaderActions.handleRefreshTitleFromGoal,
+    handleQuickUpgradeToWorkstream: stableHeaderActions.handleQuickUpgradeToWorkstream,
     handleExportSession,
     handleQuickEditLastTurn,
     handleTriggerWakeupNow,
     handleCancelWakeup,
-    handleSaveWorkstreamLink,
-    handleDetachWorkstream,
+    handleSaveWorkstreamLink: stableHeaderActions.handleSaveWorkstreamLink,
+    handleDetachWorkstream: stableHeaderActions.handleDetachWorkstream,
     handleSwitchModel,
     executeSlashCommand,
     handleQuickReply: stableTurnActions.handleQuickReply,

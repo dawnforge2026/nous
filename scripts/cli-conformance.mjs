@@ -30,6 +30,7 @@ async function main() {
     workRoot: args.workRoot,
     exportWireDir: args.exportWireDir,
     sandbox: args.sandbox,
+    sandboxAllowedDomains: args.sandboxAllowedDomains,
     timeoutMs: args.timeoutMs,
   });
 

@@ -145,6 +145,7 @@ nous bots mcp remove --bot dev --name docs-mcp --json
 nous bots delete <botId> --json
 
 nous session list --active [--bot <botId>] [--workstream <workstreamId>] [--include-sidechats] --json
+nous session create --bot <botId> [--provider <id>] [--model <id>] [--effort off|minimal|low|medium|high|xhigh|max] [--title "<title>"] --json
 nous session get --session <sessionId> --json
 nous session hydrate <sessionId> [--tail 200] [--turns-limit 10] [--max-events 500] --json   # Single-RTT non-blocking hydration bundle (GET /api/v1/sessions/:id/hydrate)
 nous session retry <sessionId> [--cwd <absPath>] [--sandbox|--no-sandbox] --json

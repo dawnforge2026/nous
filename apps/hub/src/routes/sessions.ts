@@ -1231,7 +1231,33 @@ export function registerSessionRoutes(app: Hono, ctx: HubContext): void {
           );
         }
       }
-      const session = ctx.orchestrator.createSession(body);
+      const targetBot =
+        typeof body?.botId === "string" && body.botId.trim()
+          ? ctx.orchestrator.getBotByNameOrId(body.botId.trim())
+          : null;
+      const targetNodeId =
+        (typeof body?.nodeId === "string" && body.nodeId.trim()) || targetBot?.defaultNodeId;
+      const targetProvider =
+        (typeof body?.provider === "string" && body.provider.trim()) || targetBot?.defaultProvider;
+      const targetModel =
+        (typeof body?.model === "string" && body.model.trim()) || targetBot?.defaultModel;
+      const rawRequestedEffort = body?.effort ?? targetBot?.defaultEffort;
+      const parsedRequestedEffort =
+        rawRequestedEffort !== undefined ? EffortLevelSchema.safeParse(rawRequestedEffort) : null;
+      const clampedEffort =
+        parsedRequestedEffort?.success && targetProvider && targetModel
+          ? ctx.services.turnLifecycle.clampEffortForModel({
+              nodeId: targetNodeId,
+              provider: targetProvider,
+              model: targetModel,
+              effort: parsedRequestedEffort.data,
+            })
+          : body?.effort;
+
+      const session = ctx.orchestrator.createSession({
+        ...body,
+        ...(clampedEffort !== undefined ? { effort: clampedEffort } : {}),
+      });
       if (parsedCompletionCallback) {
         ctx.orchestrator.registerSessionCompletionCallback({
           sessionId: session.id,

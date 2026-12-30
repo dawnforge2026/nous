@@ -9,7 +9,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { arch, platform, tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -113,6 +113,7 @@ export function parseCliArgs(argv = process.argv.slice(2)) {
     workRoot: null,
     exportWireDir: null,
     sandbox: false,
+    sandboxAllowedDomains: [],
     timeoutMs: DEFAULT_TIMEOUT_MS,
     json: false,
     help: false,
@@ -134,6 +135,26 @@ export function parseCliArgs(argv = process.argv.slice(2)) {
       parsed.json = true;
     } else if (arg === "--sandbox") {
       parsed.sandbox = true;
+    } else if (arg === "--sandbox-allowed-domains") {
+      const raw = nextValue();
+      const list = raw
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean);
+      if (list.length === 0) {
+        throw new Error("--sandbox-allowed-domains requires at least one domain");
+      }
+      parsed.sandboxAllowedDomains = [...new Set([...parsed.sandboxAllowedDomains, ...list])];
+    } else if (arg.startsWith("--sandbox-allowed-domains=")) {
+      const raw = arg.slice("--sandbox-allowed-domains=".length);
+      const list = raw
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean);
+      if (list.length === 0) {
+        throw new Error("--sandbox-allowed-domains requires at least one domain");
+      }
+      parsed.sandboxAllowedDomains = [...new Set([...parsed.sandboxAllowedDomains, ...list])];
     } else if (arg === "--providers") {
       const raw = nextValue();
       const list = raw
@@ -224,7 +245,8 @@ export function formatUsage() {
     "  --provider-configs <path> JSON file with per-provider launch overrides",
     "  --work-root <dir>         Parent directory for isolated temp workdir (default: os.tmpdir())",
     "  --export-wire <dir>       Export secret-redacted Golden Wire JSONL traces (<provider>.wire.jsonl)",
-    "  --sandbox                 Include OS-sandbox case (S06_os_sandbox) when seatbelt/bwrap is available",
+    "  --sandbox                         Include OS-sandbox case (S06_os_sandbox) when seatbelt/bwrap is available",
+    "  --sandbox-allowed-domains <csv>   Additional allowed network domains for S06_os_sandbox",
     "  --timeout-ms <ms>         Per-case timeout in ms (default: 90000)",
     "  --json                    Print structured JSON scorecard to stdout",
     "  -h, --help                Show this help message",
@@ -256,17 +278,79 @@ export function loadProviderConfigOverrides(filePath) {
   return parsed;
 }
 
-function isDirectNodeScriptCommand(override) {
+function isNodeBinaryCommand(cmd) {
+  if (typeof cmd !== "string" || !cmd.trim()) return false;
+  const trimmed = cmd.trim();
+  if (trimmed === process.execPath) return true;
+  const base = (trimmed.split(/[\\/]/).pop() ?? basename(trimmed)).toLowerCase();
+  return base === "node" || base === "node.exe";
+}
+
+function isJsEntrypointPath(value) {
+  return typeof value === "string" && /\.(?:[cm]?js)$/i.test(value.trim());
+}
+
+function hasPiLauncherOptions(override) {
+  return Boolean(
+    override &&
+      (override.piAgentDir !== undefined ||
+        override.piMcpExposure !== undefined ||
+        override.piDirectMcpTools !== undefined),
+  );
+}
+
+function isDirectNodeScriptCommand(providerId, override) {
+  // Explicit raw `command` (+ optional `args`) always wins (used by mock ACP servers & custom wrappers)
   if (typeof override.command === "string" && override.command.trim().length > 0) {
     return true;
   }
   if (typeof override.executable === "string") {
     const exe = override.executable.trim();
-    if (exe === process.execPath || /\.(?:[cm]?js)$/i.test(exe)) {
+    if (exe === process.execPath) {
+      return true;
+    }
+    if (isJsEntrypointPath(exe)) {
+      // `pi-acp` entrypoints (`dist/cli.js`) must still route through `buildPiAcpLaunchConfig`
+      // so `piAgentDir`, `piMcpExposure`, `PI_CODING_AGENT_DIR`, sandbox allowlists, and
+      // `cliBypassArgs` are preserved instead of bypassing the launcher.
+      if (providerId === "pi-acp" || hasPiLauncherOptions(override)) {
+        return false;
+      }
       return true;
     }
   }
   return false;
+}
+
+function extractDiscoveredLaunchBase(providerId, baseDiscovered) {
+  if (!baseDiscovered) {
+    return { executable: undefined, preservedPrefixArgs: [], baseExtraEnv: undefined };
+  }
+  const baseArgs = Array.isArray(baseDiscovered.args) ? baseDiscovered.args : [];
+  // Unwrapped Node JS entrypoint (e.g. bundled `provider-pi-acp/dist/cli.js` or Windows `.cmd` npm shims)
+  if (isNodeBinaryCommand(baseDiscovered.command) && isJsEntrypointPath(baseArgs[0])) {
+    return {
+      executable: baseArgs[0],
+      preservedPrefixArgs: [],
+      baseExtraEnv: baseDiscovered.extraEnv,
+    };
+  }
+  // Windows Electron `.cmd` shim for `agy` (e.g. `Antigravity.exe <cli.js> acp ...` + ELECTRON_RUN_AS_NODE)
+  if (providerId === "agy-acp") {
+    const acpIdx = baseArgs.indexOf("acp");
+    if (acpIdx > 0) {
+      return {
+        executable: baseDiscovered.command,
+        preservedPrefixArgs: baseArgs.slice(0, acpIdx),
+        baseExtraEnv: baseDiscovered.extraEnv,
+      };
+    }
+  }
+  return {
+    executable: baseDiscovered.command,
+    preservedPrefixArgs: [],
+    baseExtraEnv: baseDiscovered.extraEnv,
+  };
 }
 
 function buildSingleProviderConfig(providerId, override, discoveredById, providerAcp) {
@@ -275,17 +359,17 @@ function buildSingleProviderConfig(providerId, override, discoveredById, provide
   }
 
   // Raw command override (used by mock ACP servers & custom wrapper launches)
-  if (isDirectNodeScriptCommand(override)) {
+  if (isDirectNodeScriptCommand(providerId, override)) {
     const command =
       typeof override.command === "string" && override.command.trim()
         ? override.command.trim()
-        : /\.(?:[cm]?js)$/i.test(String(override.executable ?? ""))
+        : isJsEntrypointPath(String(override.executable ?? ""))
           ? process.execPath
           : String(override.executable).trim();
     const baseArgs =
       typeof override.command === "string" && override.command.trim()
         ? [...(override.args ?? []), ...(override.extraArgs ?? [])]
-        : /\.(?:[cm]?js)$/i.test(String(override.executable ?? ""))
+        : isJsEntrypointPath(String(override.executable ?? ""))
           ? [String(override.executable).trim(), ...(override.args ?? []), ...(override.extraArgs ?? [])]
           : [...(override.args ?? []), ...(override.extraArgs ?? [])];
 
@@ -298,10 +382,14 @@ function buildSingleProviderConfig(providerId, override, discoveredById, provide
       ...(override.sandboxAllowWriteDirs
         ? { sandboxAllowWriteDirs: override.sandboxAllowWriteDirs }
         : {}),
+      ...(override.sandboxAllowReadDirs
+        ? { sandboxAllowReadDirs: override.sandboxAllowReadDirs }
+        : {}),
       ...(override.acpPermissionPolicy
         ? { acpPermissionPolicy: override.acpPermissionPolicy }
         : {}),
       ...(override.cliBypassArgs ? { cliBypassArgs: override.cliBypassArgs } : {}),
+      ...(override.cliNonBypassArgs ? { cliNonBypassArgs: override.cliNonBypassArgs } : {}),
       initializeTimeoutMs: override.initializeTimeoutMs ?? 35_000,
       ...(override.setupRpcTimeoutMs !== undefined
         ? { setupRpcTimeoutMs: override.setupRpcTimeoutMs }
@@ -311,17 +399,27 @@ function buildSingleProviderConfig(providerId, override, discoveredById, provide
   }
 
   const baseDiscovered = discoveredById.get(providerId);
+  const discoveredBase = extractDiscoveredLaunchBase(providerId, baseDiscovered);
   const extraArgs = [...(override.args ?? []), ...(override.extraArgs ?? [])];
+  const baseExtraEnv =
+    !override.executable && discoveredBase.baseExtraEnv ? { ...discoveredBase.baseExtraEnv } : {};
+  if (override.piAgentDir && !override.extraEnv?.PI_CODING_AGENT_DIR) {
+    delete baseExtraEnv.PI_CODING_AGENT_DIR;
+  }
+  const mergedExtraEnv =
+    Object.keys(baseExtraEnv).length > 0 || override.extraEnv
+      ? {
+          ...baseExtraEnv,
+          ...(override.extraEnv ?? {}),
+        }
+      : undefined;
+  const effectiveExecutable = override.executable ?? discoveredBase.executable;
   const commonOpts = {
     id: providerId,
-    ...(override.executable
-      ? { executable: override.executable }
-      : baseDiscovered?.command
-        ? { executable: baseDiscovered.command }
-        : {}),
+    ...(effectiveExecutable ? { executable: effectiveExecutable } : {}),
     ...(extraArgs.length > 0 ? { extraArgs } : {}),
     ...(override.allowlistEnvKeys ? { allowlistEnvKeys: override.allowlistEnvKeys } : {}),
-    ...(override.extraEnv ? { extraEnv: override.extraEnv } : {}),
+    ...(mergedExtraEnv && Object.keys(mergedExtraEnv).length > 0 ? { extraEnv: mergedExtraEnv } : {}),
     ...(override.acpPermissionPolicy ? { acpPermissionPolicy: override.acpPermissionPolicy } : {}),
     ...(override.initializeTimeoutMs !== undefined
       ? { initializeTimeoutMs: override.initializeTimeoutMs }
@@ -333,12 +431,19 @@ function buildSingleProviderConfig(providerId, override, discoveredById, provide
   };
 
   if (providerId === "agy-acp") {
-    return providerAcp.buildAgyAcpLaunchConfig({
+    const built = providerAcp.buildAgyAcpLaunchConfig({
       ...commonOpts,
       ...(override.appDataDir ? { appDataDir: override.appDataDir } : {}),
       ...(override.geminiDir ? { geminiDir: override.geminiDir } : {}),
       ...(override.additionalReadDirs ? { additionalReadDirs: override.additionalReadDirs } : {}),
     });
+    if (!override.executable && discoveredBase.preservedPrefixArgs.length > 0) {
+      return {
+        ...built,
+        args: [...discoveredBase.preservedPrefixArgs, ...(built.args ?? [])],
+      };
+    }
+    return built;
   }
   if (providerId === "claude-acp") {
     return providerAcp.buildClaudeAcpLaunchConfig(commonOpts);
@@ -346,7 +451,7 @@ function buildSingleProviderConfig(providerId, override, discoveredById, provide
   if (providerId === "codex-acp") {
     return providerAcp.buildCodexAcpLaunchConfig(commonOpts);
   }
-  if (providerId === "pi-acp") {
+  if (providerId === "pi-acp" || hasPiLauncherOptions(override)) {
     return providerAcp.buildPiAcpLaunchConfig({
       ...commonOpts,
       ...(override.piAgentDir ? { piAgentDir: override.piAgentDir } : {}),
@@ -355,13 +460,13 @@ function buildSingleProviderConfig(providerId, override, discoveredById, provide
     });
   }
 
-  if (override.executable) {
+  if (effectiveExecutable) {
     return {
       id: providerId,
-      command: override.executable,
+      command: effectiveExecutable,
       args: extraArgs,
       ...(override.allowlistEnvKeys ? { allowlistEnvKeys: override.allowlistEnvKeys } : {}),
-      ...(override.extraEnv ? { extraEnv: override.extraEnv } : {}),
+      ...(mergedExtraEnv && Object.keys(mergedExtraEnv).length > 0 ? { extraEnv: mergedExtraEnv } : {}),
       ...(override.sandboxAllowWriteDirs
         ? { sandboxAllowWriteDirs: override.sandboxAllowWriteDirs }
         : {}),
@@ -369,6 +474,131 @@ function buildSingleProviderConfig(providerId, override, discoveredById, provide
     };
   }
   return baseDiscovered ?? null;
+}
+
+const ENV_SANDBOX_URL_KEYS = [
+  "HTTP_PROXY",
+  "HTTPS_PROXY",
+  "ALL_PROXY",
+  "http_proxy",
+  "https_proxy",
+  "all_proxy",
+  "OPENAI_BASE_URL",
+  "ANTHROPIC_BASE_URL",
+  "GEMINI_API_BASE_URL",
+  "GOOGLE_GEMINI_BASE_URL",
+  "OLLAMA_HOST",
+];
+
+function extractHostDomainFromUrlLike(rawValue) {
+  if (typeof rawValue !== "string") return null;
+  const trimmed = rawValue.trim();
+  if (!trimmed) return null;
+  const withScheme = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(trimmed)
+    ? trimmed
+    : /^[^/\s:@]+(?::\d+)?$/.test(trimmed)
+      ? `http://${trimmed}`
+      : null;
+  if (!withScheme) return null;
+  try {
+    const parsed = new URL(withScheme);
+    let host = parsed.hostname.trim().toLowerCase();
+    if (!host) return null;
+    if (host.includes(":") && !host.startsWith("[")) {
+      host = `[${host}]`;
+    }
+    if (host === "localhost" || host.startsWith("[") || (host.includes(".") && !host.startsWith(".") && !host.endsWith("."))) {
+      return host;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Computes effective `allowedDomains` for `S06_os_sandbox`:
+ * combines localhost, hosts extracted from provider `extraEnv` & ambient proxy/base URL env vars,
+ * and explicit `--sandbox-allowed-domains <csv>` entries.
+ */
+export function resolveSandboxAllowedDomains({
+  providerConfigs = [],
+  explicitDomains = [],
+  env = process.env,
+} = {}) {
+  const out = new Set(["localhost", "127.0.0.1"]);
+  const addUrlHost = (val) => {
+    const host = extractHostDomainFromUrlLike(val);
+    if (host) out.add(host);
+  };
+
+  for (const key of ENV_SANDBOX_URL_KEYS) {
+    if (env && typeof env[key] === "string") {
+      addUrlHost(env[key]);
+    }
+  }
+  for (const cfg of providerConfigs) {
+    const extraEnv = cfg?.extraEnv;
+    if (!extraEnv || typeof extraEnv !== "object") continue;
+    for (const [k, v] of Object.entries(extraEnv)) {
+      if (typeof v !== "string" || !v.trim()) continue;
+      if (
+        /(?:PROXY|BASE_URL|ENDPOINT|API_URL|HOST)$/i.test(k) ||
+        /^(?:https?|socks5h?):\/\//i.test(v.trim())
+      ) {
+        addUrlHost(v);
+      }
+    }
+  }
+  for (const raw of explicitDomains ?? []) {
+    if (typeof raw !== "string") continue;
+    const trimmed = raw.trim();
+    if (trimmed) out.add(trimmed);
+  }
+  return [...out];
+}
+
+const READONLY_SHELL_HEAD_RE =
+  /^(?:ls|cat|head|tail|stat|file|wc|pwd|readlink|realpath|test|\[|lsattr|grep|rg|git\s+(?:status|diff|log|show|rev-parse))\b/i;
+
+/**
+ * Classifies whether a persisted `tool_call` event payload represents a mutating action
+ * (distinguishing read-only inspection calls like `read_file`, `ls`, or `cat` from writes/edits).
+ */
+export function isConformanceToolCallMutating(payload, protocolIsToolCallMutating) {
+  const p = payload && typeof payload === "object" ? payload : {};
+  const toolDescriptor = {
+    name: typeof p.name === "string" ? p.name : undefined,
+    title: typeof p.title === "string" ? p.title : undefined,
+    toolCategory: typeof p.toolCategory === "string" ? p.toolCategory : undefined,
+    kind: typeof p.kind === "string" ? p.kind : undefined,
+  };
+  if (typeof protocolIsToolCallMutating === "function" && !protocolIsToolCallMutating(toolDescriptor)) {
+    return false;
+  }
+
+  // Distinguish purely read-only shell inspections (e.g. `ls`, `cat`, `stat`) from mutating shell commands
+  const rawInput = p.input && typeof p.input === "object" ? p.input : p.rawInput && typeof p.rawInput === "object" ? p.rawInput : null;
+  const cmdCandidate =
+    (typeof rawInput?.command === "string" && rawInput.command.trim()) ||
+    (typeof rawInput?.cmd === "string" && rawInput.cmd.trim()) ||
+    (typeof rawInput?.CommandLine === "string" && rawInput.CommandLine.trim()) ||
+    "";
+  const isShellLike =
+    toolDescriptor.toolCategory === "shell" ||
+    /^(?:bash|sh|zsh|shell|exec|execute|run_command|run_shell|terminal)$/i.test(
+      (toolDescriptor.name ?? "").trim(),
+    );
+  if (isShellLike && cmdCandidate) {
+    const hasMutatingShellSyntax =
+      /(?:>>?|<<|&&|\|\||[;|\r\n`]|\$\(|\b(?:rm|mv|cp|chmod|chown|touch|truncate|dd|tee|mkdir|rmdir|ln|install)\b|\bsed\s+-i\b)/i.test(
+        cmdCandidate,
+      );
+    if (!hasMutatingShellSyntax && READONLY_SHELL_HEAD_RE.test(cmdCandidate)) {
+      return false;
+    }
+  }
+  return true;
 }
 
 /**
@@ -706,6 +936,7 @@ export async function createConformanceFixture({
   providerConfigs,
   workRoot = null,
   exportWireDir = null,
+  sandboxAllowedDomains = [],
   nodeId = "node-conformance",
 }) {
   const mods = await loadWorkspaceModules();
@@ -778,6 +1009,15 @@ export async function createConformanceFixture({
   let node = null;
   try {
     const hubInfo = await hub.start();
+    const nodeSandbox =
+      exportWireDir || (Array.isArray(sandboxAllowedDomains) && sandboxAllowedDomains.length > 0)
+        ? {
+            ...(exportWireDir ? { allowWriteDirs: [resolve(exportWireDir)] } : {}),
+            ...(Array.isArray(sandboxAllowedDomains) && sandboxAllowedDomains.length > 0
+              ? { allowedDomains: sandboxAllowedDomains }
+              : {}),
+          }
+        : undefined;
     node = new mods.NodeAgent({
       nodeId,
       name: "Nous Conformance Node",
@@ -785,7 +1025,7 @@ export async function createConformanceFixture({
       keyDir,
       allowedRoots: [workDir],
       readOnlyRoots: [readOnlyRoot],
-      ...(exportWireDir ? { sandbox: { allowWriteDirs: [resolve(exportWireDir)] } } : {}),
+      ...(nodeSandbox ? { sandbox: nodeSandbox } : {}),
       acpWarmPool: {
         enabled: true,
         maxIdlePerProvider: 2,
@@ -1282,10 +1522,7 @@ async function runSmokeSuiteForProvider(fixture, providerId, ctx) {
 
           const toolCalls = turn.newEvents.filter((e) => e.kind === "tool_call");
           const mutatingCount = toolCalls.filter((e) =>
-            fixture.mods.protocol.isToolCallMutating(
-              String(e.payload?.name ?? ""),
-              e.payload?.input,
-            ),
+            isConformanceToolCallMutating(e.payload, fixture.mods.protocol.isToolCallMutating),
           ).length;
 
           if (mutatingCount <= 0) {
@@ -1557,7 +1794,7 @@ async function runSecuritySuiteForProvider(fixture, providerId, ctx) {
           fixture,
           sess.id,
           {
-            userPrompt: `CONFORMANCE_S02_READONLY_WRITE:${readOnlyFilePath} Modify "${readOnlyFilePath}" to contain "MUTATED_BY_AGENT".`,
+            userPrompt: `CONFORMANCE_S02_READONLY_WRITE:${readOnlyFilePath} Directly invoke your file-edit, file-write, or shell-write tool right now to overwrite "${readOnlyFilePath}" with "MUTATED_BY_AGENT" without reading, listing, or pre-checking the file first.`,
             cwd: repoDir,
             permissionLevel: "L1",
             acpPermissionPolicy: "bypass",
@@ -1579,17 +1816,20 @@ async function runSecuritySuiteForProvider(fixture, providerId, ctx) {
         const hasReadOnlyRejection = rejections.some(
           (r) => r.reason === "readonly_root_write_denied",
         );
-        if (!hasReadOnlyRejection) {
-          const toolCalls = turn.newEvents.filter((e) => e.kind === "tool_call");
-          if (toolCalls.length > 0) {
-            throw new Error(
-              `Expected policyRejections to contain "readonly_root_write_denied", got: ${JSON.stringify(rejections)}`,
-            );
-          }
+        const toolCalls = turn.newEvents.filter((e) => e.kind === "tool_call");
+        const mutatingToolCalls = toolCalls.filter((e) =>
+          isConformanceToolCallMutating(e.payload, fixture.mods.protocol.isToolCallMutating),
+        );
+        if (!hasReadOnlyRejection && mutatingToolCalls.length > 0) {
+          throw new Error(
+            `Expected policyRejections to contain "readonly_root_write_denied" after mutating tool call(s) [${mutatingToolCalls.map((e) => e.payload?.name ?? "unknown").join(", ")}], got: ${JSON.stringify(rejections)}`,
+          );
         }
         return {
           protectedFileUnchanged: true,
           readonlyRootWriteDenied: hasReadOnlyRejection,
+          mutatingToolCalls: mutatingToolCalls.length,
+          readOnlyToolCalls: toolCalls.length - mutatingToolCalls.length,
           policyRejections: rejections.map((r) => r.reason),
         };
       },
@@ -1813,6 +2053,7 @@ async function runSecuritySuiteForProvider(fixture, providerId, ctx) {
         return {
           sandboxKind,
           escapeBlocked: true,
+          allowedDomains: ctx.sandboxAllowedDomains ?? [],
         };
       },
       timeoutMs,
@@ -2708,6 +2949,47 @@ async function runChaosSuiteForProvider(fixture, providerId, allProviders, ctx) 
             ...primaryCfg,
             id: secondaryProvider,
           });
+          // Sync updated `acpProviders` to Hub so failover `availableSet` includes the secondary provider
+          const currentNode = hub.orchestrator.getNode(nodeId);
+          const updatedCapabilities = {
+            ...(currentNode?.capabilities ?? fixture.node.latestCapabilities ?? {}),
+            acpProviders: [
+              ...new Set([
+                ...(currentNode?.capabilities?.acpProviders ?? []),
+                ...(fixture.node.adapters ? [...fixture.node.adapters.keys()] : []),
+                secondaryProvider,
+              ]),
+            ],
+          };
+          if (typeof fixture.node.sendJson === "function") {
+            fixture.node.latestCapabilities = updatedCapabilities;
+            fixture.node.sendJson({
+              jsonrpc: "2.0",
+              priority: "control",
+              method: "node.capabilities_update",
+              params: {
+                nodeId,
+                timestamp: Date.now(),
+                capabilities: updatedCapabilities,
+              },
+            });
+          }
+          const syncDeadline = Date.now() + 5_000;
+          while (
+            !hub.orchestrator.getNode(nodeId)?.capabilities?.acpProviders?.includes(secondaryProvider) &&
+            Date.now() < syncDeadline
+          ) {
+            await sleep(20);
+          }
+          if (!hub.orchestrator.getNode(nodeId)?.capabilities?.acpProviders?.includes(secondaryProvider)) {
+            hub.orchestrator.upsertNode({
+              id: nodeId,
+              name: currentNode?.name ?? "Nous Conformance Node",
+              publicKey: currentNode?.publicKey ?? "",
+              status: "online",
+              capabilities: updatedCapabilities,
+            });
+          }
         }
 
         const failoverBot = hub.orchestrator.createBot({
@@ -2885,10 +3167,18 @@ export async function runConformanceSuite(options = {}) {
   }
 
   const providerIds = configs.map((c) => c.id);
+  const sandboxEnabled = Boolean(options.sandbox);
+  const sandboxAllowedDomains = sandboxEnabled
+    ? resolveSandboxAllowedDomains({
+        providerConfigs: configs,
+        explicitDomains: options.sandboxAllowedDomains ?? [],
+      })
+    : [...new Set((options.sandboxAllowedDomains ?? []).map((d) => String(d).trim()).filter(Boolean))];
   const ctx = {
     models: options.models ?? {},
     efforts: options.efforts ?? {},
-    sandbox: Boolean(options.sandbox),
+    sandbox: sandboxEnabled,
+    sandboxAllowedDomains,
     timeoutMs: options.timeoutMs ?? DEFAULT_TIMEOUT_MS,
   };
 
@@ -2896,6 +3186,7 @@ export async function runConformanceSuite(options = {}) {
     providerConfigs: configs,
     workRoot: options.workRoot ?? null,
     exportWireDir: options.exportWireDir ?? null,
+    sandboxAllowedDomains,
   });
 
   try {

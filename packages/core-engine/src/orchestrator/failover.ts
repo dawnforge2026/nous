@@ -142,12 +142,17 @@ const DEFAULT_RETRYABLE_SET: ReadonlySet<FailoverErrorClass> = new Set(
   DEFAULT_RETRYABLE_FAILOVER_CLASSES,
 );
 
+function normalizeFailoverProviderAlias(provider: string): string {
+  const trimmed = provider.trim();
+  return trimmed === "claude-code-acp" ? "claude-acp" : trimmed;
+}
+
 function circuitKeyString(target: CircuitTargetKey): string {
-  return `${target.nodeId.trim()}\0${target.provider.trim()}\0${target.model.trim()}`;
+  return `${target.nodeId.trim()}\0${normalizeFailoverProviderAlias(target.provider)}\0${target.model.trim()}`;
 }
 
 function targetPairKey(provider: string, model: string): string {
-  return `${provider.trim()}\0${model.trim()}`;
+  return `${normalizeFailoverProviderAlias(provider)}\0${model.trim()}`;
 }
 
 function normalizeFallbackProviders(raw: unknown): FallbackProviderTarget[] {
@@ -427,9 +432,12 @@ export class ProviderCircuitBreaker {
   ): ProviderHealthEntry[] {
     const now = filter?.now ?? Date.now();
     const out: ProviderHealthEntry[] = [];
+    const normFilterProv = filter?.provider
+      ? normalizeFailoverProviderAlias(filter.provider)
+      : undefined;
     for (const rec of this.records.values()) {
       if (filter?.nodeId && rec.nodeId !== filter.nodeId) continue;
-      if (filter?.provider && rec.provider !== filter.provider) continue;
+      if (normFilterProv && normalizeFailoverProviderAlias(rec.provider) !== normFilterProv) continue;
       if (filter?.model && rec.model !== filter.model) continue;
       out.push(this.toSnapshot(rec, now));
     }
@@ -443,9 +451,12 @@ export class ProviderCircuitBreaker {
 
   public reset(filter?: CircuitResetFilter): { resetCount: number; clearedKeys: string[] } {
     const clearedKeys: string[] = [];
+    const normFilterProv = filter?.provider
+      ? normalizeFailoverProviderAlias(filter.provider)
+      : undefined;
     for (const [key, rec] of this.records.entries()) {
       if (filter?.nodeId && rec.nodeId !== filter.nodeId) continue;
-      if (filter?.provider && rec.provider !== filter.provider) continue;
+      if (normFilterProv && normalizeFailoverProviderAlias(rec.provider) !== normFilterProv) continue;
       if (filter?.model && rec.model !== filter.model) continue;
       rec.state = "closed";
       rec.consecutiveFailures = 0;
@@ -483,14 +494,14 @@ export function selectNextFallbackTarget(params: {
   }
   const availableSet =
     params.availableProvidersOnNode && params.availableProvidersOnNode.length > 0
-      ? new Set(params.availableProvidersOnNode)
+      ? new Set(params.availableProvidersOnNode.map(normalizeFailoverProviderAlias))
       : null;
 
   const ordered = normalizeFallbackProviders(params.fallbackProviders);
   for (const candidate of ordered) {
     const key = targetPairKey(candidate.provider, candidate.model);
     if (tried.has(key)) continue;
-    if (availableSet && !availableSet.has(candidate.provider)) continue;
+    if (availableSet && !availableSet.has(normalizeFailoverProviderAlias(candidate.provider))) continue;
     const verdict = params.circuitBreaker.canUse(
       { nodeId: params.nodeId, provider: candidate.provider, model: candidate.model },
       now,

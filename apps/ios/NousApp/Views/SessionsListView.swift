@@ -40,6 +40,7 @@ struct SessionsListView: View {
     @Bindable var store: MultiHubStore
     var startConversationAtTop: Bool = false
     var useInlineNavigationDestination: Bool = true
+    var onOpenVoice: (() -> Void)? = nil
 
     @State private var selectedFilter: SessionFilter = .all
     @State private var searchText: String = ""
@@ -211,10 +212,16 @@ struct SessionsListView: View {
         .listStyle(.insetGrouped)
         .listSectionSpacing(12)
         .contentMargins(.top, 4, for: .scrollContent)
-        .contentMargins(.bottom, 24, for: .scrollContent)
+        .contentMargins(.bottom, useInlineNavigationDestination ? 92 : 24, for: .scrollContent)
         .modifier(SoftBottomScrollEdgeModifier())
-        .scrollContentBackground(.hidden)
-        .background(NousTheme.surface.ignoresSafeArea())
+        .nousGroupedFormStyle()
+        .overlay(alignment: .bottomTrailing) {
+            if useInlineNavigationDestination {
+                thumbZoneQuickCapsule
+                    .padding(.trailing, 16)
+                    .padding(.bottom, 14)
+            }
+        }
         .navigationTitle(L10n.tabSessions())
         .navigationBarTitleDisplayMode(.inline)
         .accessibilityIdentifier("sessions-list")
@@ -367,6 +374,63 @@ struct SessionsListView: View {
                 "该操作将在 Hub 上永久删除此会话及其消息记录。"
             ))
         }
+    }
+
+    // MARK: - Thumb-Zone Floating Voice Dispatch & Quick Compose Capsule
+
+    private var thumbZoneQuickCapsule: some View {
+        HStack(spacing: 0) {
+            Button {
+                Haptics.medium()
+                if let onOpenVoice {
+                    onOpenVoice()
+                } else {
+                    store.pendingVoiceSheetRequest = VoiceSheetRequest()
+                }
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "mic.fill")
+                        .font(.subheadline.weight(.semibold))
+                    Text(L10n.t("Voice", "语音"))
+                        .font(.subheadline.weight(.semibold))
+                        .lineLimit(1)
+                }
+                .foregroundStyle(NousTheme.primaryButtonFg)
+                .padding(.leading, 16)
+                .padding(.trailing, 12)
+                .frame(minWidth: 48, minHeight: 48)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(CalmPressButtonStyle())
+            .accessibilityLabel(L10n.t("Voice Dispatch", "语音派单"))
+            .accessibilityIdentifier("sessions-thumb-voice-fab")
+
+            Rectangle()
+                .fill(Color.white.opacity(0.24))
+                .frame(width: 1, height: 22)
+
+            Button {
+                Haptics.light()
+                showNewSessionSheet = true
+            } label: {
+                Image(systemName: "square.and.pencil")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(NousTheme.primaryButtonFg)
+                    .frame(minWidth: 46, minHeight: 48)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(CalmPressButtonStyle())
+            .accessibilityLabel(L10n.t("Quick New Session", "快速新建会话"))
+            .accessibilityIdentifier("sessions-thumb-compose-fab")
+        }
+        .background(NousTheme.primaryButtonBg, in: Capsule())
+        .overlay(
+            Capsule()
+                .strokeBorder(Color.white.opacity(0.18), lineWidth: 1)
+        )
+        .shadow(color: Color.black.opacity(0.18), radius: 12, x: 0, y: 5)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("sessions-thumb-fab-capsule")
     }
 
     // MARK: - Actionable Needs You Banner
@@ -1058,8 +1122,6 @@ struct NewSessionSheetView: View {
     @State private var isCreating = false
     @State private var createErrorMessage: String? = nil
 
-    private let efforts = ["", "low", "medium", "high", "xhigh", "max"]
-
     private var selectedBot: BotSummary? {
         store.snapshot.bots.first(where: { $0.id == selectedBotId }) ?? store.snapshot.bots.first
     }
@@ -1070,10 +1132,43 @@ struct NewSessionSheetView: View {
 
     private var availableModels: [ProviderModelOption] {
         guard let bot = selectedBot else { return [] }
-        if let entry = store.providerCatalog.first(where: { $0.id == bot.defaultProvider }) {
+        let normProv = ProviderNativeCapabilitiesSnapshot.normalizeProviderId(bot.defaultProvider)
+        if let entry = store.providerCatalog.first(where: {
+            ProviderNativeCapabilitiesSnapshot.normalizeProviderId($0.id) == normProv
+        }) {
             return entry.models
         }
         return store.providerCatalog.flatMap(\.models)
+    }
+
+    private var activeEffortSupport: ResolvedEffortSupport {
+        guard let bot = selectedBot else {
+            return ResolvedEffortSupport(supportsEffort: true, supportedEfforts: ["low", "medium", "high", "xhigh", "max"])
+        }
+        let targetModel = selectedModel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? bot.defaultModel
+            : selectedModel
+        let pKey = MultiHubStore.nativeProviderCacheKey(nodeId: bot.defaultNodeId, provider: bot.defaultProvider)
+        let liveCaps = store.nativeCapabilitiesByProviderKey[pKey]
+        return ProviderNativeCapabilitiesSnapshot.resolveEffortSupport(
+            providerId: bot.defaultProvider,
+            modelId: targetModel,
+            providerCatalog: store.providerCatalog,
+            nativeCapabilities: liveCaps
+        )
+    }
+
+    private var effortOptions: [String] {
+        [""] + activeEffortSupport.supportedEfforts
+    }
+
+    private func reconcileSelectedEffortForActiveModel() {
+        let support = activeEffortSupport
+        if !support.supportsEffort {
+            selectedEffort = ""
+        } else if !selectedEffort.isEmpty && !support.supportedEfforts.contains(selectedEffort) {
+            selectedEffort = ""
+        }
     }
 
     var body: some View {
@@ -1179,12 +1274,21 @@ struct NewSessionSheetView: View {
                             .autocorrectionDisabled()
                     }
 
-                    Picker(L10n.t("Effort", "推理深度"), selection: $selectedEffort) {
-                        ForEach(efforts, id: \.self) { level in
-                            Text(L10n.effortLevel(level)).tag(level)
+                    if activeEffortSupport.supportsEffort {
+                        Picker(L10n.t("Effort", "推理深度"), selection: $selectedEffort) {
+                            ForEach(effortOptions, id: \.self) { level in
+                                Text(L10n.effortLevel(level)).tag(level)
+                            }
                         }
+                        .pickerStyle(.menu)
+                    } else {
+                        Text(L10n.t(
+                            "This model does not support configurable reasoning effort.",
+                            "当前模型不支持调整推理深度。"
+                        ))
+                        .font(.footnote)
+                        .foregroundStyle(NousTheme.inkSecondary)
                     }
-                    .pickerStyle(.menu)
                 }
 
                 Section(L10n.t("Title & Opening Prompt (Optional)", "标题与首条消息（可选）")) {
@@ -1234,6 +1338,13 @@ struct NewSessionSheetView: View {
                 if let initialWorkstreamId {
                     selectedWorkstreamId = initialWorkstreamId
                 }
+                reconcileSelectedEffortForActiveModel()
+            }
+            .onChange(of: selectedBotId) { _, _ in
+                reconcileSelectedEffortForActiveModel()
+            }
+            .onChange(of: selectedModel) { _, _ in
+                reconcileSelectedEffortForActiveModel()
             }
         }
     }
@@ -1248,7 +1359,7 @@ struct NewSessionSheetView: View {
         let proj = selectedProjectId.isEmpty ? nil : selectedProjectId
         let wsId = selectedWorkstreamId.isEmpty ? nil : selectedWorkstreamId
         let model = selectedModel.isEmpty ? nil : selectedModel
-        let effort = selectedEffort.isEmpty ? nil : selectedEffort
+        let effort = (activeEffortSupport.supportsEffort && !selectedEffort.isEmpty) ? selectedEffort : nil
         Task {
             let ok = await store.startNewSession(
                 botId: bot.id,

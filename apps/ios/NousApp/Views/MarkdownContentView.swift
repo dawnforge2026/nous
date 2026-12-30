@@ -120,13 +120,30 @@ enum CodeHighlightCache {
         return result
     }
 
+    @MainActor private static func scaledMonospacedFont(basePointSize: CGFloat?) -> Font {
+        guard let basePointSize else {
+            return .system(.caption, design: .monospaced)
+        }
+        #if canImport(UIKit)
+        let scaled = UIFontMetrics(forTextStyle: .caption1).scaledValue(for: basePointSize)
+        return .system(size: scaled, design: .monospaced)
+        #else
+        return .system(size: basePointSize, design: .monospaced)
+        #endif
+    }
+
     @MainActor static func highlighted(code: String, language: String, fontSize: CGFloat? = nil) -> AttributedString {
-        let sizeKey = fontSize.map { String(format: "%.1f", $0) } ?? "caption"
+        #if canImport(UIKit)
+        let effectiveSize = fontSize.map { UIFontMetrics(forTextStyle: .caption1).scaledValue(for: $0) }
+        #else
+        let effectiveSize = fontSize
+        #endif
+        let sizeKey = effectiveSize.map { String(format: "%.1f", $0) } ?? "caption"
         let key = "\(language)\u{0}\(sizeKey)\u{0}\(code)" as NSString
         if let hit = cache.object(forKey: key) {
             return hit.attributed
         }
-        let font: Font = fontSize.map { .system(size: $0, design: .monospaced) } ?? .system(.caption, design: .monospaced)
+        let font = scaledMonospacedFont(basePointSize: fontSize)
         let tokens = CodeSyntaxTokenizer.tokenize(code: code, language: language)
         let result = attributedString(from: tokens, font: font)
         cache.setObject(HighlightedCodeBox(result), forKey: key, cost: code.utf8.count)
@@ -136,12 +153,17 @@ enum CodeHighlightCache {
     /// Tokenizes a whole code document ONCE and returns cached per-line `AttributedString`s,
     /// preserving multi-line block comments/strings without thrashing the 256-entry snippet cache.
     @MainActor static func highlightedLines(code: String, language: String, fontSize: CGFloat? = nil) -> [AttributedString] {
-        let sizeKey = fontSize.map { String(format: "%.1f", $0) } ?? "caption"
+        #if canImport(UIKit)
+        let effectiveSize = fontSize.map { UIFontMetrics(forTextStyle: .caption1).scaledValue(for: $0) }
+        #else
+        let effectiveSize = fontSize
+        #endif
+        let sizeKey = effectiveSize.map { String(format: "%.1f", $0) } ?? "caption"
         let key = "\(language)\u{0}\(sizeKey)\u{0}\(code.utf8.count)\u{0}\(fnv1a64(code))" as NSString
         if let hit = linesCache.object(forKey: key) {
             return hit.lines
         }
-        let font: Font = fontSize.map { .system(size: $0, design: .monospaced) } ?? .system(.caption, design: .monospaced)
+        let font = scaledMonospacedFont(basePointSize: fontSize)
         let tokenizedLines = CodeSyntaxTokenizer.tokenizeLines(code: code, language: language)
         let rendered = tokenizedLines.map { attributedString(from: $0, font: font) }
         linesCache.setObject(HighlightedCodeLinesBox(rendered), forKey: key, cost: max(1024, code.utf8.count * 2))
@@ -900,22 +922,48 @@ private struct InlineTypographySpec {
     }
 
     func codeFont(bold: Bool, italic: Bool) -> Font {
-        var font = Font.system(
-            size: codePointSize,
-            weight: bold ? .bold : (baseWeight == .bold ? .semibold : .regular),
-            design: .monospaced
-        )
+        let weight: Font.Weight = bold ? .bold : (baseWeight == .bold ? .semibold : .regular)
+        #if canImport(UIKit)
+        let scaledSize = UIFontMetrics(forTextStyle: .body).scaledValue(for: codePointSize)
+        var font = Font.system(size: scaledSize, weight: weight, design: .monospaced)
+        #else
+        var font = Font.system(.callout, design: .monospaced).weight(weight)
+        #endif
         if italic {
             font = font.italic()
         }
         return font
     }
 
+    private static func dynamicDocumentFont(
+        basePoints: CGFloat,
+        textStyle: Font.TextStyle,
+        weight: Font.Weight = .regular
+    ) -> (font: Font, scaledPoints: CGFloat) {
+        #if canImport(UIKit)
+        let uiStyle: UIFont.TextStyle = switch textStyle {
+        case .title: .title1
+        case .title2: .title2
+        case .title3: .title3
+        case .headline: .headline
+        case .subheadline: .subheadline
+        case .footnote: .footnote
+        case .caption: .caption1
+        default: .body
+        }
+        let scaled = UIFontMetrics(forTextStyle: uiStyle).scaledValue(for: basePoints)
+        return (.system(size: scaled, weight: weight), scaled)
+        #else
+        return (.system(textStyle).weight(weight), basePoints)
+        #endif
+    }
+
     static func body(density: MarkdownDensity, fontScale: CGFloat = 1.0) -> InlineTypographySpec {
         switch density {
         case .document:
             let pt = max(13, round(16 * fontScale * 2) / 2)
-            return InlineTypographySpec(baseFont: .system(size: pt), basePointSize: pt, baseWeight: .regular)
+            let resolved = dynamicDocumentFont(basePoints: pt, textStyle: .body)
+            return InlineTypographySpec(baseFont: resolved.font, basePointSize: resolved.scaledPoints, baseWeight: .regular)
         case .regular:
             return InlineTypographySpec(baseFont: .body, basePointSize: 16, baseWeight: .regular)
         case .compact:
@@ -927,7 +975,8 @@ private struct InlineTypographySpec {
         switch density {
         case .document:
             let pt = max(12.5, round(15 * fontScale * 2) / 2)
-            return InlineTypographySpec(baseFont: .system(size: pt), basePointSize: pt, baseWeight: .regular)
+            let resolved = dynamicDocumentFont(basePoints: pt, textStyle: .subheadline)
+            return InlineTypographySpec(baseFont: resolved.font, basePointSize: resolved.scaledPoints, baseWeight: .regular)
         case .regular:
             return InlineTypographySpec(baseFont: .subheadline, basePointSize: 14.5, baseWeight: .regular)
         case .compact:
@@ -949,22 +998,28 @@ private struct InlineTypographySpec {
             switch level {
             case 1:
                 let pt = round(24 * scale)
-                return InlineTypographySpec(baseFont: .system(size: pt, weight: .bold), basePointSize: pt, baseWeight: .bold)
+                let resolved = dynamicDocumentFont(basePoints: pt, textStyle: .title2, weight: .bold)
+                return InlineTypographySpec(baseFont: resolved.font, basePointSize: resolved.scaledPoints, baseWeight: .bold)
             case 2:
                 let pt = round(20 * scale)
-                return InlineTypographySpec(baseFont: .system(size: pt, weight: .semibold), basePointSize: pt, baseWeight: .semibold)
+                let resolved = dynamicDocumentFont(basePoints: pt, textStyle: .title3, weight: .semibold)
+                return InlineTypographySpec(baseFont: resolved.font, basePointSize: resolved.scaledPoints, baseWeight: .semibold)
             case 3:
                 let pt = round(17.5 * scale)
-                return InlineTypographySpec(baseFont: .system(size: pt, weight: .semibold), basePointSize: pt, baseWeight: .semibold)
+                let resolved = dynamicDocumentFont(basePoints: pt, textStyle: .headline, weight: .semibold)
+                return InlineTypographySpec(baseFont: resolved.font, basePointSize: resolved.scaledPoints, baseWeight: .semibold)
             case 4:
                 let pt = round(16 * scale)
-                return InlineTypographySpec(baseFont: .system(size: pt, weight: .semibold), basePointSize: pt, baseWeight: .semibold)
+                let resolved = dynamicDocumentFont(basePoints: pt, textStyle: .subheadline, weight: .semibold)
+                return InlineTypographySpec(baseFont: resolved.font, basePointSize: resolved.scaledPoints, baseWeight: .semibold)
             case 5:
                 let pt = round(14.5 * scale)
-                return InlineTypographySpec(baseFont: .system(size: pt, weight: .semibold), basePointSize: pt, baseWeight: .semibold)
+                let resolved = dynamicDocumentFont(basePoints: pt, textStyle: .footnote, weight: .semibold)
+                return InlineTypographySpec(baseFont: resolved.font, basePointSize: resolved.scaledPoints, baseWeight: .semibold)
             default:
                 let pt = round(13.5 * scale)
-                return InlineTypographySpec(baseFont: .system(size: pt, weight: .semibold), basePointSize: pt, baseWeight: .semibold)
+                let resolved = dynamicDocumentFont(basePoints: pt, textStyle: .caption, weight: .semibold)
+                return InlineTypographySpec(baseFont: resolved.font, basePointSize: resolved.scaledPoints, baseWeight: .semibold)
             }
         }
         let compactDelta: CGFloat = density == .compact ? -2 : 0
@@ -1613,7 +1668,7 @@ struct SyntaxCodeBlockCard: View {
                 if language.lowercased() == "mermaid" {
                     HStack(spacing: 4) {
                         Image(systemName: "point.3.connected.trianglepath.dotted")
-                            .font(.system(size: 10, weight: .semibold))
+                            .font(.caption2.weight(.semibold))
                         Text(L10n.t("Mermaid Diagram", "Mermaid 图表"))
                             .font(.caption2.weight(.semibold))
                     }

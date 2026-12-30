@@ -160,6 +160,7 @@ export function mergeLiveThinkingSnapshot(replayed: string, liveFromWs: string):
 
 export const USER_SCROLL_INTENT_UNLOCK_WINDOW_MS = 1500;
 export const PROGRAMMATIC_SCROLL_GUARD_MS = 280;
+export const SCROLL_SNAPSHOT_PERSIST_DEBOUNCE_MS = 120;
 export const SELECTION_ANCHOR_LOCK_MS = 450;
 export const PIN_SELECTION_SCROLL_ANCHOR_EVENT = "nous:pin-selection-scroll-anchor";
 
@@ -762,6 +763,8 @@ export function useConversationStream({
   const selectionAnchorRafRef = useRef<number | null>(null);
   const anchorCompensatingUntilRef = useRef<number>(0);
   const submitScrollRafRef = useRef<number | null>(null);
+  const scrollAnchorCaptureRafRef = useRef<number | null>(null);
+  const scrollPersistTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const userAtBottomRef = useRef<boolean>(initialSavedScroll ? initialSavedScroll.wasAtBottom : true);
   const userLockedReadingRef = useRef<boolean>(
     initialSavedScroll ? !initialSavedScroll.wasAtBottom : false,
@@ -1025,6 +1028,17 @@ export function useConversationStream({
         streamLaneIdRef.current = incomingLane;
       }
       return;
+    }
+
+    // Cancel any pending throttled scroll anchor capture / debounced snapshot persistence
+    // before synchronously flushing the leaving session's final scroll position.
+    if (scrollAnchorCaptureRafRef.current !== null && typeof window !== "undefined") {
+      window.cancelAnimationFrame(scrollAnchorCaptureRafRef.current);
+      scrollAnchorCaptureRafRef.current = null;
+    }
+    if (scrollPersistTimerRef.current !== null) {
+      clearTimeout(scrollPersistTimerRef.current);
+      scrollPersistTimerRef.current = null;
     }
 
     // Persist current session's scroll position before switching away
@@ -1773,10 +1787,50 @@ export function useConversationStream({
     });
   }, []);
 
+  const scheduleReadingBlockAnchorCapture = useCallback(() => {
+    if (typeof window === "undefined") {
+      const target = scrollContainerRef.current;
+      if (target && Date.now() >= anchorCompensatingUntilRef.current) {
+        readingBlockAnchorRef.current = captureVisibleReadingBlockAnchor(target);
+      }
+      return;
+    }
+    if (scrollAnchorCaptureRafRef.current !== null) return;
+    scrollAnchorCaptureRafRef.current = window.requestAnimationFrame(() => {
+      scrollAnchorCaptureRafRef.current = null;
+      const target = scrollContainerRef.current;
+      if (target && Date.now() >= anchorCompensatingUntilRef.current) {
+        readingBlockAnchorRef.current = captureVisibleReadingBlockAnchor(target);
+      }
+    });
+  }, []);
+
+  const scheduleDebouncedScrollPersist = useCallback(() => {
+    const targetSessionId = activeStreamSessionIdRef.current;
+    if (scrollPersistTimerRef.current !== null) {
+      clearTimeout(scrollPersistTimerRef.current);
+    }
+    scrollPersistTimerRef.current = setTimeout(() => {
+      scrollPersistTimerRef.current = null;
+      if (activeStreamSessionIdRef.current !== targetSessionId) return;
+      if (initialScrollDoneRef.current) {
+        persistCurrentScrollSnapshot(targetSessionId);
+      }
+    }, SCROLL_SNAPSHOT_PERSIST_DEBOUNCE_MS);
+  }, [persistCurrentScrollSnapshot]);
+
   // Save reading position on unmount BEFORE DOM node detaches (`useLayoutEffect` cleanup)
   useLayoutEffect(() => {
     const sid = activeStreamSessionId;
     return () => {
+      if (scrollAnchorCaptureRafRef.current !== null && typeof window !== "undefined") {
+        window.cancelAnimationFrame(scrollAnchorCaptureRafRef.current);
+        scrollAnchorCaptureRafRef.current = null;
+      }
+      if (scrollPersistTimerRef.current !== null) {
+        clearTimeout(scrollPersistTimerRef.current);
+        scrollPersistTimerRef.current = null;
+      }
       persistCurrentScrollSnapshot(sid);
     };
   }, [activeStreamSessionId, persistCurrentScrollSnapshot]);
@@ -2199,11 +2253,11 @@ export function useConversationStream({
     setShowScrollBottomBtn(!nextLockState.userAtBottom && canScroll);
 
     if (now >= anchorCompensatingUntilRef.current) {
-      readingBlockAnchorRef.current = captureVisibleReadingBlockAnchor(el);
+      scheduleReadingBlockAnchorCapture();
     }
 
     if (initialScrollDoneRef.current && !loadingEvents) {
-      persistCurrentScrollSnapshot();
+      scheduleDebouncedScrollPersist();
     }
 
     // Auto-trigger loading next prior generation when user scrolls near the top (§4.2 #1)
@@ -2227,7 +2281,8 @@ export function useConversationStream({
     loadingEvents,
     unloadedPriorGenerations.length,
     handleLoadPriorGeneration,
-    persistCurrentScrollSnapshot,
+    scheduleReadingBlockAnchorCapture,
+    scheduleDebouncedScrollPersist,
   ]);
 
   // Initial scroll placement once events load (runs synchronously before paint via `useLayoutEffect`):

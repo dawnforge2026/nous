@@ -388,6 +388,13 @@ export class SessionForkService implements SessionForkServiceFacade {
       }
     }
 
+    const clampedEffort = this.ctx.services.turnLifecycle.clampEffortForModel({
+      nodeId: source.nodeId,
+      provider: targetProvider,
+      model: targetModel,
+      effort: body.effort ?? source.effort,
+    });
+
     // Step 3: Commit transactional CoreOrchestrator fork (rolling back cloned worktree on failure)
     try {
       const forkResult = this.ctx.orchestrator.forkSession({
@@ -397,7 +404,7 @@ export class SessionForkService implements SessionForkServiceFacade {
         title: body.title,
         provider: targetProvider,
         model: targetModel,
-        ...(body.effort ? { effort: body.effort } : {}),
+        effort: clampedEffort,
         strategy,
         nativeSessionRef: forkedNativeSessionRef,
         worktreeId: targetWorktreeId,

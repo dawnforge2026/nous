@@ -10,6 +10,12 @@ const require = createRequire(import.meta.url);
 export interface SandboxSpec {
   allowWriteDirs: string[];
   /**
+   * Optional working directory of the sandboxed process.
+   * Automatically carved out into `allowRead` when it resides beneath a `defaultSensitiveReadDenylist`
+   * container (e.g. `~/.nous-profiles/<profile>/bots/<bot>`), while strictly refusing sensitive roots.
+   */
+  cwd?: string;
+  /**
    * Explicit, tightly scoped read carve-outs (e.g. active provider's own config/auth dir).
    * Never unblocks immutable sensitive roots (`~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.kube`, `~/.docker`,
    * `~/.npmrc`, `~/.netrc`, `~/.pypirc`, `<profileRoot>/secrets`, `~/.nous-profiles`, `~/.nous`, or sibling profiles).
@@ -165,64 +171,93 @@ export function resolveSandboxFilesystemConfig(
 
   const inspectAllowReadCandidate = (
     rawPath: string,
-  ): { allowed: boolean; profileRoot?: string } => {
+  ): { allowed: boolean; profileRoots: string[] } => {
     const variants = expandPathVariants(rawPath);
+    const profileRoots = new Set<string>();
+    const matchedProfileNames = new Set<string>();
     for (const v of variants) {
       const cmpV = normalizeForComparison(v);
       // Never allow broad container roots (`~`, `~/.nous`, `~/.nous-profiles`) or filesystem root
       if (protectedContainerRoots.has(cmpV) || dirname(v) === v) {
-        return { allowed: false };
+        return { allowed: false, profileRoots: [] };
       }
       // Never allow any path equal to, inside, or an ancestor of an immutable hard-denied secret root
       for (const hardDeny of immutableHardDenies) {
         if (isSameOrSubpath(v, hardDeny) || isSameOrSubpath(hardDeny, v)) {
-          return { allowed: false };
+          return { allowed: false, profileRoots: [] };
         }
       }
       // Never allow an ancestor of `~/.nous-profiles` or `~/.nous`
       for (const container of [...nousProfilesRoots, ...nousRoots]) {
         if (isSameOrSubpath(container, v)) {
-          return { allowed: false };
+          return { allowed: false, profileRoots: [] };
         }
       }
       // If inside `~/.nous-profiles/<profileName>/...`, enforce strict subdirectory carve-out:
-      // NEVER open the entire `<profileRoot>` or `<profileRoot>/secrets`!
+      // NEVER open the entire `<profileRoot>` or `<profileRoot>/secrets`, and NEVER return early
+      // before validating every path variant (preventing symlink escapes to secrets / ~/.ssh / sibling profiles).
       for (const npRoot of nousProfilesRoots) {
         if (isSameOrSubpath(v, npRoot)) {
           const rel = relative(normalizeForComparison(npRoot), cmpV);
           const segments = rel.split(/[\\/]/).filter(Boolean);
           // Must have at least 2 segments (`<profileName>/<subdir>`, e.g. `work/providers/claude`)
           if (segments.length < 2) {
-            return { allowed: false };
+            return { allowed: false, profileRoots: [] };
           }
           const profileName = segments[0]!;
           const topChild = segments[1]!.toLowerCase();
           if (topChild === "secrets") {
-            return { allowed: false };
+            return { allowed: false, profileRoots: [] };
           }
-          const profileRoot = join(npRoot, profileName);
-          return { allowed: true, profileRoot };
+          matchedProfileNames.add(profileName.toLowerCase());
+          profileRoots.add(join(npRoot, profileName));
+          break;
         }
       }
     }
-    return { allowed: true };
+    // Reject cross-profile symlinks (e.g. `~/.nous-profiles/work/bots/b/link -> ~/.nous-profiles/home/bots/other`)
+    if (matchedProfileNames.size > 1) {
+      return { allowed: false, profileRoots: [] };
+    }
+    return { allowed: true, profileRoots: [...profileRoots] };
+  };
+
+  const defaultDenyRoots = defaultSensitiveReadDenylist(homeDir);
+  const isUnderDefaultDenyRoot = (rawPath: string): boolean => {
+    const variants = expandPathVariants(rawPath);
+    return variants.some((v) => defaultDenyRoots.some((denyRoot) => isSameOrSubpath(v, denyRoot)));
   };
 
   const allowReadSet = new Set<string>();
   const allowedCarveoutNormalized = new Set<string>();
-  for (const raw of spec.allowReadDirs ?? []) {
-    const trimmed = raw.trim();
-    if (!trimmed) continue;
+  const tryCarveOutAllowRead = (rawPath: string): void => {
+    const trimmed = rawPath.trim();
+    if (!trimmed) return;
     const verdict = inspectAllowReadCandidate(trimmed);
-    if (!verdict.allowed) continue;
-    if (verdict.profileRoot) {
-      for (const secVar of expandPathVariants(join(verdict.profileRoot, "secrets"))) {
+    if (!verdict.allowed) return;
+    for (const profileRoot of verdict.profileRoots) {
+      for (const secVar of expandPathVariants(join(profileRoot, "secrets"))) {
         derivedProfileSecrets.add(secVar);
       }
     }
     for (const v of expandPathVariants(trimmed)) {
       allowReadSet.add(v);
       allowedCarveoutNormalized.add(normalizeForComparison(v));
+    }
+  };
+
+  for (const raw of spec.allowReadDirs ?? []) {
+    tryCarveOutAllowRead(raw);
+  }
+  // Automatically carve out `spec.cwd` and safe non-secret `spec.allowWriteDirs` when they reside
+  // beneath a `defaultSensitiveReadDenylist` container (e.g. Bot `homeDir` under `~/.nous-profiles/<p>/bots/<bot>`),
+  // while `inspectAllowReadCandidate` strictly refuses sensitive roots (`~/.ssh`, `~/.aws`, `<profileRoot>/secrets`, etc.).
+  if (typeof spec.cwd === "string" && spec.cwd.trim() && isUnderDefaultDenyRoot(spec.cwd)) {
+    tryCarveOutAllowRead(spec.cwd);
+  }
+  for (const raw of spec.allowWriteDirs ?? []) {
+    if (typeof raw === "string" && raw.trim() && isUnderDefaultDenyRoot(raw)) {
+      tryCarveOutAllowRead(raw);
     }
   }
 
@@ -232,7 +267,7 @@ export function resolveSandboxFilesystemConfig(
   const exactCarvableRoots = getExactCarvableProviderRoots(homeDir);
   const baseDenyRead = [
     ...new Set([
-      ...defaultSensitiveReadDenylist(homeDir),
+      ...defaultDenyRoots,
       ...explicitDenyRead,
       ...derivedProfileSecrets,
     ]),
@@ -299,6 +334,9 @@ export function prepareSandboxedCommand(
 
   const settingsPath = join(tmpdir(), `nous-srt-${randomUUID()}.json`);
   const fsConfig = resolveSandboxFilesystemConfig(spec);
+  const allowedDomains = [
+    ...new Set((spec.allowedDomains ?? []).map((d) => d.trim()).filter(Boolean)),
+  ];
 
   writeFileSync(
     settingsPath,
@@ -311,7 +349,7 @@ export function prepareSandboxedCommand(
           denyWrite: fsConfig.denyWrite,
         },
         network: {
-          allowedDomains: spec.allowedDomains ?? [],
+          allowedDomains,
           deniedDomains: [],
         },
       },

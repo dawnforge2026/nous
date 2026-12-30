@@ -198,6 +198,65 @@ public struct SessionNativeGoalState: Codable, Sendable, Equatable {
     }
 }
 
+public struct ProviderCapabilityModelOption: Codable, Sendable, Equatable, Identifiable {
+    public let id: String
+    public let label: String
+    public let description: String?
+    public let contextWindowTokens: Int?
+    public let supportedEfforts: [String]?
+    public let supportsEffort: Bool?
+
+    public init(
+        id: String,
+        label: String,
+        description: String? = nil,
+        contextWindowTokens: Int? = nil,
+        supportedEfforts: [String]? = nil,
+        supportsEffort: Bool? = nil
+    ) {
+        self.id = id
+        self.label = label
+        self.description = description
+        self.contextWindowTokens = contextWindowTokens
+        self.supportedEfforts = supportedEfforts
+        self.supportsEffort = supportsEffort
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, label, description, contextWindowTokens, supportedEfforts, supportsEffort
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try c.decode(String.self, forKey: .id)
+        self.label = (try? c.decode(String.self, forKey: .label)) ?? self.id
+        self.description = try? c.decodeIfPresent(String.self, forKey: .description)
+        self.contextWindowTokens = try? c.decodeIfPresent(Int.self, forKey: .contextWindowTokens)
+        self.supportedEfforts = try? c.decodeIfPresent([String].self, forKey: .supportedEfforts)
+        self.supportsEffort = try? c.decodeIfPresent(Bool.self, forKey: .supportsEffort)
+    }
+}
+
+public struct ResolvedEffortSupport: Sendable, Equatable {
+    public let supportsEffort: Bool
+    public let supportedEfforts: [String]
+
+    public init(supportsEffort: Bool, supportedEfforts: [String]) {
+        self.supportsEffort = supportsEffort
+        self.supportedEfforts = supportedEfforts
+    }
+}
+
+public enum DirectTypedSlashAction: Sendable, Equatable {
+    case compact
+    case togglePlan(targetModeId: String?)
+    case newSession
+    case openModelMenu
+    case openRename
+    case sendImmediate(command: String)
+    case blocked(command: String, description: String)
+}
+
 public struct ProviderNativeCapabilitiesSnapshot: Codable, Sendable, Equatable {
     public let provider: String
     public let source: String?
@@ -205,6 +264,9 @@ public struct ProviderNativeCapabilitiesSnapshot: Codable, Sendable, Equatable {
     public let availableModes: [ProviderMode]
     public var currentModeId: String?
     public var extraConfigOptions: [ProviderExtraConfigOption]
+    public let availableModels: [ProviderCapabilityModelOption]?
+    public let availableEfforts: [String]?
+    public let supportsEffort: Bool?
     public let supportsCompact: Bool
     public let goalState: SessionNativeGoalState?
     public let updatedAt: Int64
@@ -216,6 +278,9 @@ public struct ProviderNativeCapabilitiesSnapshot: Codable, Sendable, Equatable {
         availableModes: [ProviderMode] = [],
         currentModeId: String? = nil,
         extraConfigOptions: [ProviderExtraConfigOption] = [],
+        availableModels: [ProviderCapabilityModelOption]? = nil,
+        availableEfforts: [String]? = nil,
+        supportsEffort: Bool? = nil,
         supportsCompact: Bool = false,
         goalState: SessionNativeGoalState? = nil,
         updatedAt: Int64 = 0
@@ -226,13 +291,16 @@ public struct ProviderNativeCapabilitiesSnapshot: Codable, Sendable, Equatable {
         self.availableModes = availableModes
         self.currentModeId = currentModeId
         self.extraConfigOptions = extraConfigOptions
+        self.availableModels = availableModels
+        self.availableEfforts = availableEfforts
+        self.supportsEffort = supportsEffort
         self.supportsCompact = supportsCompact
         self.goalState = goalState
         self.updatedAt = updatedAt
     }
 
     private enum CodingKeys: String, CodingKey {
-        case provider, source, availableCommands, availableModes, currentModeId, extraConfigOptions, supportsCompact, goalState, updatedAt
+        case provider, source, availableCommands, availableModes, currentModeId, extraConfigOptions, availableModels, availableEfforts, supportsEffort, supportsCompact, goalState, updatedAt
     }
 
     public init(from decoder: any Decoder) throws {
@@ -243,6 +311,9 @@ public struct ProviderNativeCapabilitiesSnapshot: Codable, Sendable, Equatable {
         self.availableModes = (try? c.decode([ProviderMode].self, forKey: .availableModes)) ?? []
         self.currentModeId = try? c.decodeIfPresent(String.self, forKey: .currentModeId)
         self.extraConfigOptions = (try? c.decode([ProviderExtraConfigOption].self, forKey: .extraConfigOptions)) ?? []
+        self.availableModels = try? c.decodeIfPresent([ProviderCapabilityModelOption].self, forKey: .availableModels)
+        self.availableEfforts = try? c.decodeIfPresent([String].self, forKey: .availableEfforts)
+        self.supportsEffort = try? c.decodeIfPresent(Bool.self, forKey: .supportsEffort)
         self.supportsCompact = (try? c.decode(Bool.self, forKey: .supportsCompact)) ?? false
         self.goalState = try? c.decodeIfPresent(SessionNativeGoalState.self, forKey: .goalState)
         self.updatedAt = (try? c.decode(Int64.self, forKey: .updatedAt)) ?? 0
@@ -366,9 +437,200 @@ public struct ProviderNativeCapabilitiesSnapshot: Codable, Sendable, Equatable {
         return false
     }
 
+    private static let canonicalEffortOrder: [String] = [
+        "off", "minimal", "low", "medium", "high", "xhigh", "max",
+    ]
+
+    public static func normalizeProviderId(_ provider: String) -> String {
+        let trimmed = provider.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed == "claude-code-acp" ? "claude-acp" : trimmed
+    }
+
+    public static func normalizeEffortList(_ raw: [String]?) -> [String] {
+        guard let raw, !raw.isEmpty else { return [] }
+        var seen = Set<String>()
+        for item in raw {
+            let lower = item.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let mapped = (lower == "none") ? "off" : lower
+            if canonicalEffortOrder.contains(mapped) {
+                seen.insert(mapped)
+            }
+        }
+        return canonicalEffortOrder.filter { seen.contains($0) }
+    }
+
+    public static func resolveEffortSupport(
+        providerId: String,
+        modelId: String,
+        providerCatalog: [ProviderCatalogEntry] = [],
+        nativeCapabilities: ProviderNativeCapabilitiesSnapshot? = nil
+    ) -> ResolvedEffortSupport {
+        let normProv = normalizeProviderId(providerId)
+        let normModel = modelId.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        // 1. Prefer live native capabilities when matching the target provider
+        if let caps = nativeCapabilities,
+           normalizeProviderId(caps.provider) == normProv {
+            if let snapModel = caps.availableModels?.first(where: { $0.id == normModel }) {
+                if snapModel.supportsEffort == false ||
+                    (snapModel.supportedEfforts != nil && snapModel.supportedEfforts!.isEmpty) {
+                    return ResolvedEffortSupport(supportsEffort: false, supportedEfforts: [])
+                }
+                let efforts = normalizeEffortList(snapModel.supportedEfforts)
+                if !efforts.isEmpty {
+                    return ResolvedEffortSupport(supportsEffort: true, supportedEfforts: efforts)
+                }
+            }
+            if caps.supportsEffort == false {
+                return ResolvedEffortSupport(supportsEffort: false, supportedEfforts: [])
+            }
+            let provEfforts = normalizeEffortList(caps.availableEfforts)
+            if !provEfforts.isEmpty {
+                return ResolvedEffortSupport(supportsEffort: true, supportedEfforts: provEfforts)
+            }
+        }
+
+        // 2. Fallback to Hub provider catalog metadata (includes per-model `supportedEfforts`/`supportsEffort`)
+        if let entry = providerCatalog.first(where: { normalizeProviderId($0.id) == normProv }) {
+            if let modelEntry = entry.models.first(where: { $0.id == normModel }) {
+                if modelEntry.supportsEffort == false ||
+                    (modelEntry.supportedEfforts != nil && modelEntry.supportedEfforts!.isEmpty) {
+                    return ResolvedEffortSupport(supportsEffort: false, supportedEfforts: [])
+                }
+                let efforts = normalizeEffortList(modelEntry.supportedEfforts)
+                if !efforts.isEmpty {
+                    return ResolvedEffortSupport(supportsEffort: true, supportedEfforts: efforts)
+                }
+            }
+            if entry.supportsEffort == false {
+                return ResolvedEffortSupport(supportsEffort: false, supportedEfforts: [])
+            }
+            let entryEfforts = normalizeEffortList(entry.availableEfforts)
+            if !entryEfforts.isEmpty {
+                return ResolvedEffortSupport(supportsEffort: true, supportedEfforts: entryEfforts)
+            }
+        }
+
+        // 3. Conservative provider-aware default before live discovery arrives
+        let lowerProv = normProv.lowercased()
+        if lowerProv == "pi" || lowerProv == "pi-acp" || lowerProv == "nous-pi-acp" {
+            return ResolvedEffortSupport(
+                supportsEffort: true,
+                supportedEfforts: ["off", "minimal", "low", "medium", "high"]
+            )
+        }
+        return ResolvedEffortSupport(
+            supportsEffort: true,
+            supportedEfforts: ["low", "medium", "high", "xhigh", "max"]
+        )
+    }
+
+    /// Resolves direct-typed native slash commands (`/compact`, `/plan`, `/clear`, `/model`,
+    /// `/effort`, `/rename`, or provider-advertised immediate/remap/mode commands) and Tier 4b
+    /// blocked commands so tapping Send executes the native action or blocks unsafe CLI commands
+    /// instead of sending literal slash text as a chat turn.
+    public static func resolveDirectTypedSlashCommand(
+        _ rawText: String,
+        capabilities: ProviderNativeCapabilitiesSnapshot? = nil
+    ) -> DirectTypedSlashAction? {
+        let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix("/") else { return nil }
+
+        // Extract leading command token (for blocked Tier 4b matching even with arguments)
+        let firstToken = String(trimmed.prefix(while: { !$0.isWhitespace }))
+        guard firstToken.count >= 2 else { return nil }
+        let cmdName = String(firstToken.dropFirst()).lowercased()
+        guard cmdName.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "_" || $0 == "-") }) else {
+            return nil
+        }
+
+        let matched = capabilities?.availableCommands.first(where: {
+            $0.name.trimmingCharacters(in: CharacterSet(charactersIn: "/ ")).lowercased() == cmdName
+        })
+
+        // Always intercept Tier 4b blocked commands (with or without trailing arguments)
+        if let matched, matched.tier == .blocked || matched.action == .blocked {
+            let cleanName = matched.name.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+            return .blocked(command: "/\(cleanName)", description: matched.description)
+        }
+
+        // Single-token only for direct-typed workflow/remap/immediate commands (matching Web)
+        guard firstToken == trimmed else { return nil }
+
+        if let matched {
+            switch matched.action {
+            case .modeToggle:
+                return .togglePlan(targetModeId: matched.targetModeId)
+            case .immediate:
+                if cmdName == "compact" || matched.semanticTags.contains(where: { $0.lowercased() == "compact" }) {
+                    return .compact
+                }
+                let cleanName = matched.name.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+                return .sendImmediate(command: "/\(cleanName)")
+            case .nousRemap:
+                let target = (matched.remapTarget ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                if target == "/model" || target == "/effort" { return .openModelMenu }
+                if target == "/rename" { return .openRename }
+                if target == "/new" || target == "/clear" { return .newSession }
+            case .promptPrefix, .blocked:
+                break
+            }
+        }
+
+        switch cmdName {
+        case "compact":
+            return (capabilities?.supportsCompact == false) ? nil : .compact
+        case "plan":
+            return (capabilities?.hasPlanMode == true) ? .togglePlan(targetModeId: nil) : nil
+        case "clear":
+            return .newSession
+        case "model", "effort":
+            return .openModelMenu
+        case "rename":
+            return .openRename
+        default:
+            return nil
+        }
+    }
+
+    private static func mergeCapabilityModels(
+        base: [ProviderCapabilityModelOption]?,
+        incoming: [ProviderCapabilityModelOption]?
+    ) -> [ProviderCapabilityModelOption]? {
+        guard let incoming, !incoming.isEmpty else { return base }
+        guard let base, !base.isEmpty else { return incoming }
+        let baseById = Dictionary(uniqueKeysWithValues: base.map { ($0.id, $0) })
+        return incoming.map { model in
+            guard let prev = baseById[model.id] else { return model }
+            return ProviderCapabilityModelOption(
+                id: model.id,
+                label: model.label,
+                description: model.description ?? prev.description,
+                contextWindowTokens: model.contextWindowTokens ?? prev.contextWindowTokens,
+                supportedEfforts: model.supportedEfforts ?? prev.supportedEfforts,
+                supportsEffort: model.supportsEffort ?? prev.supportsEffort
+            )
+        }
+    }
+
     public func merged(with incoming: ProviderNativeCapabilitiesSnapshot) -> ProviderNativeCapabilitiesSnapshot {
         let incomingSource = incoming.source ?? "live"
         let upgradingFromFallback = isFallbackSource && incomingSource.lowercased() != "fallback"
+        let mergedModels = upgradingFromFallback
+            ? (incoming.availableModels ?? availableModels)
+            : Self.mergeCapabilityModels(base: availableModels, incoming: incoming.availableModels)
+        let mergedSupportsEffort: Bool? = {
+            if let explicit = incoming.supportsEffort { return explicit }
+            if let incomingEfforts = incoming.availableEfforts, !incomingEfforts.isEmpty { return true }
+            return upgradingFromFallback ? nil : supportsEffort
+        }()
+        let mergedAvailableEfforts: [String]? = {
+            if mergedSupportsEffort == false { return nil }
+            if let incomingEfforts = incoming.availableEfforts, !incomingEfforts.isEmpty {
+                return incomingEfforts
+            }
+            return upgradingFromFallback ? nil : availableEfforts
+        }()
         return ProviderNativeCapabilitiesSnapshot(
             provider: incoming.provider.isEmpty ? provider : incoming.provider,
             source: incomingSource,
@@ -376,6 +638,9 @@ public struct ProviderNativeCapabilitiesSnapshot: Codable, Sendable, Equatable {
             availableModes: (upgradingFromFallback || !incoming.availableModes.isEmpty) ? incoming.availableModes : availableModes,
             currentModeId: incoming.currentModeId ?? currentModeId,
             extraConfigOptions: (upgradingFromFallback || !incoming.extraConfigOptions.isEmpty) ? incoming.extraConfigOptions : extraConfigOptions,
+            availableModels: mergedModels,
+            availableEfforts: mergedAvailableEfforts,
+            supportsEffort: mergedSupportsEffort,
             supportsCompact: upgradingFromFallback ? incoming.supportsCompact : (incoming.supportsCompact || supportsCompact),
             goalState: incoming.goalState ?? goalState,
             updatedAt: max(updatedAt, incoming.updatedAt)
@@ -389,6 +654,9 @@ public struct ProviderNativeCapabilitiesSnapshot: Codable, Sendable, Equatable {
         }
         if norm.contains("claude") { return "Claude" }
         if norm.contains("codex") || norm.contains("openai") { return "Codex" }
+        if norm == "pi" || norm == "pi-acp" || norm == "nous-pi-acp" || norm.hasPrefix("pi-") {
+            return "Pi"
+        }
         if norm.contains("opencode") { return "OpenCode" }
         return provider.isEmpty ? "ACP" : String(provider.prefix(12))
     }

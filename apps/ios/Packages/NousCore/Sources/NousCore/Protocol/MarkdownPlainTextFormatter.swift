@@ -183,7 +183,76 @@ public enum UnifiedSlashSuggestion: Identifiable, Sendable, Equatable {
     }
 }
 
+public struct UnifiedSlashTokenMatch: Sendable, Equatable {
+    /// Range in `composerText` covering the active `/query` token (including leading `/`).
+    public let tokenRange: Range<String.Index>
+    /// Query substring immediately following `/` (without the leading `/`).
+    public let query: String
+    /// `true` when the active `/` token starts at index 0; `false` when triggered mid-draft after whitespace/newline.
+    public let isAtStart: Bool
+
+    public init(tokenRange: Range<String.Index>, query: String, isAtStart: Bool) {
+        self.tokenRange = tokenRange
+        self.query = query
+        self.isAtStart = isAtStart
+    }
+}
+
 public enum UnifiedSlashHubHelper {
+    /// Detects an active trailing `/query` trigger either at the start of `composerText`
+    /// OR mid-draft immediately after whitespace or a newline (ignoring URLs and multi-segment file paths like `/usr/bin`).
+    public static func activeSlashToken(in composerText: String) -> UnifiedSlashTokenMatch? {
+        guard !composerText.isEmpty else { return nil }
+        guard let lastChar = composerText.last, !lastChar.isWhitespace, !lastChar.isNewline else {
+            return nil
+        }
+
+        let lastBoundary = composerText.lastIndex(where: { $0.isWhitespace || $0.isNewline })
+        let tokenStart = lastBoundary.map { composerText.index(after: $0) } ?? composerText.startIndex
+        let token = composerText[tokenStart...]
+        guard token.hasPrefix("/") else { return nil }
+
+        let query = String(token.dropFirst())
+        // Avoid triggering on multi-segment filesystem paths such as `/usr/local/bin`
+        guard !query.contains("/") else { return nil }
+
+        return UnifiedSlashTokenMatch(
+            tokenRange: tokenStart..<composerText.endIndex,
+            query: query,
+            isAtStart: tokenStart == composerText.startIndex
+        )
+    }
+
+    /// Removes the active trailing `/query` token from `composerText` while preserving earlier draft text.
+    public static func removingActiveSlashToken(from composerText: String) -> String {
+        guard let match = activeSlashToken(in: composerText) else {
+            return composerText
+        }
+        var updated = composerText
+        updated.removeSubrange(match.tokenRange)
+        if match.isAtStart {
+            return updated.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return updated
+    }
+
+    /// Replaces the active trailing `/query` token with `replacement` (used when inserting prompt templates mid-draft).
+    public static func replacingActiveSlashToken(
+        in composerText: String,
+        with replacement: String
+    ) -> String {
+        let trimmedReplacement = replacement.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let match = activeSlashToken(in: composerText) else {
+            return PromptTemplateInterpolator.insertIntoDraft(
+                existingDraft: composerText,
+                renderedPrompt: trimmedReplacement
+            )
+        }
+        var updated = composerText
+        updated.replaceSubrange(match.tokenRange, with: trimmedReplacement)
+        return updated
+    }
+
     public static func matchesPlanMode(query: String) -> Bool {
         let q = normalizedQuery(query)
         if q.isEmpty { return true }
@@ -213,7 +282,8 @@ public enum UnifiedSlashHubHelper {
         }
     }
 
-    /// Builds ordered inline `/` suggestions for the composer text field:
+    /// Builds ordered inline `/` suggestions for the composer text field (supports both start-of-draft
+    /// and mid-draft after whitespace/newline):
     /// 1. `/plan` when `supportsPlanToggle == true` and query matches
     /// 2. Matching native primary commands (excluding duplicate `/plan` toggle)
     /// 3. Matching prompt templates
@@ -226,13 +296,11 @@ public enum UnifiedSlashHubHelper {
         limit: Int = 8
     ) -> [UnifiedSlashSuggestion] {
         guard !hasActiveNativeCommand,
-              composerText.hasPrefix("/"),
-              !composerText.contains(" "),
-              !composerText.contains("\n") else {
+              let token = activeSlashToken(in: composerText) else {
             return []
         }
 
-        let query = String(composerText.dropFirst())
+        let query = token.query
         var results: [UnifiedSlashSuggestion] = []
 
         let supportsPlan = capabilities?.supportsPlanToggle == true

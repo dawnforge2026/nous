@@ -138,8 +138,9 @@ public final class MultiHubStore: SyncEngineDelegate {
     public internal(set) var hubDrainStatus: HubDrainStatus? = nil
     public internal(set) var hubLifecycleStatus: HubLifecycleStatusResponse? = nil
     public internal(set) var isLifecycleUnsupported: Bool = false
-    public private(set) var nativeCapabilitiesBySessionId: [String: ProviderNativeCapabilitiesSnapshot] = [:]
+    public internal(set) var nativeCapabilitiesBySessionId: [String: ProviderNativeCapabilitiesSnapshot] = [:]
     public private(set) var nativeCapabilitiesByProviderKey: [String: ProviderNativeCapabilitiesSnapshot] = [:]
+    public internal(set) var sessionQueuesBySessionId: [String: SessionQueueState] = [:]
     public private(set) var compactingSessionIds: Set<String> = []
     public internal(set) var observatoryOverview: ObservatoryOverview? = nil
     public internal(set) var observatoryRange: ObservatoryRange = .h24
@@ -1759,17 +1760,42 @@ public final class MultiHubStore: SyncEngineDelegate {
     ) async {
         let normalizedEffort = effort?.trimmingCharacters(in: .whitespacesAndNewlines)
         let effectiveEffort = (normalizedEffort?.isEmpty == false) ? normalizedEffort : nil
+        let previousProvider = snapshot.sessions.first(where: { $0.id == sessionId })?.provider
+        let providerChanged: Bool = {
+            guard let nextProv = provider?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !nextProv.isEmpty,
+                  let prevProv = previousProvider else {
+                return false
+            }
+            return ProviderNativeCapabilitiesSnapshot.normalizeProviderId(nextProv)
+                != ProviderNativeCapabilitiesSnapshot.normalizeProviderId(prevProv)
+        }()
         if isShowcaseMode {
             if let idx = snapshot.sessions.firstIndex(where: { $0.id == sessionId }) {
                 if let provider { snapshot.sessions[idx].provider = provider }
                 snapshot.sessions[idx].model = model
                 if let effectiveEffort { snapshot.sessions[idx].effort = effectiveEffort }
+                if providerChanged {
+                    snapshot.sessions[idx].currentModeId = nil
+                    snapshot.sessions[idx].extraConfigOptions = nil
+                    nativeCapabilitiesBySessionId.removeValue(forKey: sessionId)
+                }
             }
             return
         }
         guard let engine = activeEngine else { return }
         do {
             _ = try await engine.switchSessionModel(sessionId: sessionId, provider: provider, model: model, effort: effectiveEffort)
+            if providerChanged {
+                nativeCapabilitiesBySessionId.removeValue(forKey: sessionId)
+                if let idx = snapshot.sessions.firstIndex(where: { $0.id == sessionId }) {
+                    if let provider { snapshot.sessions[idx].provider = provider }
+                    snapshot.sessions[idx].model = model
+                    snapshot.sessions[idx].currentModeId = nil
+                    snapshot.sessions[idx].extraConfigOptions = nil
+                }
+                _ = await fetchSessionNativeCapabilities(sessionId: sessionId)
+            }
             lastErrorMessage = nil
         } catch {
             lastErrorMessage = error.localizedDescription
@@ -3270,6 +3296,10 @@ public final class MultiHubStore: SyncEngineDelegate {
         }
     }
 
+    public func syncEngineDidReceiveSessionQueueUpdated(_ queue: SessionQueueState) {
+        sessionQueuesBySessionId[queue.sessionId] = queue
+    }
+
     public func syncEngineDidReceiveNativeMeta(_ update: SessionNativeMetaUpdate) {
         if let nodeId = update.nodeId, !nodeId.isEmpty {
             let pKey = Self.nativeProviderCacheKey(nodeId: nodeId, provider: update.provider)
@@ -3280,7 +3310,11 @@ public final class MultiHubStore: SyncEngineDelegate {
             }
         }
         if let sid = update.sessionId, !sid.isEmpty {
-            if let existing = nativeCapabilitiesBySessionId[sid] {
+            let incomingNorm = ProviderNativeCapabilitiesSnapshot.normalizeProviderId(
+                update.snapshot.provider.isEmpty ? update.provider : update.snapshot.provider
+            )
+            if let existing = nativeCapabilitiesBySessionId[sid],
+               existing.provider.isEmpty || ProviderNativeCapabilitiesSnapshot.normalizeProviderId(existing.provider) == incomingNorm {
                 nativeCapabilitiesBySessionId[sid] = existing.merged(with: update.snapshot)
             } else {
                 nativeCapabilitiesBySessionId[sid] = update.snapshot
@@ -3295,13 +3329,23 @@ public final class MultiHubStore: SyncEngineDelegate {
     // MARK: - Provider-Native Capabilities (Slash Commands, Modes, Extra ConfigOptions & Compact)
 
     public static func nativeProviderCacheKey(nodeId: String, provider: String) -> String {
-        "\(nodeId.trimmingCharacters(in: .whitespacesAndNewlines))\u{0}\(provider.trimmingCharacters(in: .whitespacesAndNewlines))"
+        let cleanNode = nodeId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normProv = ProviderNativeCapabilitiesSnapshot.normalizeProviderId(provider)
+        return "\(cleanNode)\u{0}\(normProv)"
     }
 
     public func nativeCapabilities(for session: SessionSummary) -> ProviderNativeCapabilitiesSnapshot? {
         let pKey = Self.nativeProviderCacheKey(nodeId: session.nodeId, provider: session.provider)
+        let normSessProv = ProviderNativeCapabilitiesSnapshot.normalizeProviderId(session.provider)
         let base = nativeCapabilitiesByProviderKey[pKey]
-        let sessSnap = nativeCapabilitiesBySessionId[session.id]
+        let rawSessSnap = nativeCapabilitiesBySessionId[session.id]
+        let sessSnap: ProviderNativeCapabilitiesSnapshot? = {
+            guard let s = rawSessSnap else { return nil }
+            guard s.provider.isEmpty || ProviderNativeCapabilitiesSnapshot.normalizeProviderId(s.provider) == normSessProv else {
+                return nil
+            }
+            return s
+        }()
         let merged: ProviderNativeCapabilitiesSnapshot?
         if let b = base, let s = sessSnap {
             merged = b.merged(with: s)
