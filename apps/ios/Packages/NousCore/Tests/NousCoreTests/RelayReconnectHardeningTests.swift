@@ -910,4 +910,68 @@ final class RelayReconnectHardeningTests: XCTestCase {
         }
         await engine.stop()
     }
+
+    func testSwitchSessionModelOmitsEffortWhenNilOrEmpty() async throws {
+        let (hub, _, peerIdentity) = makeTestHub(directUrls: [])
+        let transport = RecordingSharedTransport(kind: .e2eeRelay)
+        transport.requestHandler = { method, path, _ in
+            if method == "POST" && path.contains("/sessions/sess_eff_1/switch-model") {
+                return HubHttpResponse(
+                    status: 200,
+                    headers: [:],
+                    body: Data("""
+                    {
+                      "session": {
+                        "id": "sess_eff_1",
+                        "botId": "bot_1",
+                        "nodeId": "node_1",
+                        "rootSessionId": "sess_eff_1",
+                        "provider": "claude-acp",
+                        "model": "claude-opus-4-6",
+                        "effort": "medium",
+                        "generation": 2,
+                        "status": "idle",
+                        "turnCount": 0,
+                        "stepCount": 0,
+                        "totalInputTokens": 0,
+                        "totalCachedTokens": 0,
+                        "totalOutputTokens": 0,
+                        "archived": false,
+                        "pinned": false,
+                        "createdAt": 1,
+                        "updatedAt": 2
+                      }
+                    }
+                    """.utf8)
+                )
+            }
+            return HubHttpResponse(status: 200, headers: [:], body: Data("{}".utf8))
+        }
+        let router = SmartRouter(
+            hub: hub,
+            deviceToken: "tok",
+            identity: peerIdentity,
+            enablePathMonitor: false,
+            relayFactory: { _, _, _, _ in transport }
+        )
+        let engine = SyncEngine(
+            hub: hub,
+            router: router,
+            cacheStore: EncryptedCacheStore(keychain: KeychainStore(backing: InMemoryKeychainBacking()))
+        )
+
+        // Default effort (nil or "") must be omitted from JSON body (never serialized as `"effort":""`)
+        _ = try await engine.switchSessionModel(sessionId: "sess_eff_1", provider: "claude-acp", model: "claude-opus-4-6", effort: nil)
+        _ = try await engine.switchSessionModel(sessionId: "sess_eff_1", provider: "claude-acp", model: "claude-opus-4-6", effort: "")
+        _ = try await engine.switchSessionModel(sessionId: "sess_eff_1", provider: "claude-acp", model: "claude-opus-4-6", effort: "   ")
+        _ = try await engine.switchSessionModel(sessionId: "sess_eff_1", provider: "claude-acp", model: "claude-opus-4-6", effort: "high")
+
+        let calls = transport.requests.filter { $0.method == "POST" && $0.path.contains("/sessions/sess_eff_1/switch-model") }
+        XCTAssertEqual(calls.count, 4)
+        for idx in 0..<3 {
+            XCTAssertFalse(calls[idx].body.contains("\"effort\""), "Expected effort key to be omitted for call \(idx), got: \(calls[idx].body)")
+        }
+        XCTAssertTrue(calls[3].body.contains("\"effort\":\"high\""), "Expected explicit effort to be serialized, got: \(calls[3].body)")
+        await engine.stop()
+    }
 }

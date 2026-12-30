@@ -405,11 +405,30 @@ export class HubFailoverService implements FailoverServiceFacade {
         );
         this.turnFailoverBySession.set(sess.id, tracking);
 
+        const rawTargetEffort = decision.target.effort ?? sess.effort;
+        const clampedEffort = this.ctx.services.turnLifecycle.clampEffortForModel({
+          nodeId: sess.nodeId,
+          provider: decision.target.provider,
+          model: decision.target.model,
+          effort: rawTargetEffort,
+        });
+        const effectiveDecision =
+          clampedEffort !== rawTargetEffort
+            ? {
+                ...decision,
+                target: { ...decision.target, effort: clampedEffort },
+                payload: { ...decision.payload, toEffort: clampedEffort },
+              }
+            : decision;
+
         this.ctx.orchestrator.applyFailoverTransition({
           sessionId: sess.id,
           failedRunId: params.runId,
-          decision,
+          decision: effectiveDecision,
         });
+        if (decision.target.provider !== sess.provider) {
+          this.ctx.services.nativeCapabilities.clearSessionSnapshot(sess.id);
+        }
         this.broadcastProviderHealthUpdated("failover_retry", {
           nodeId: sess.nodeId,
           providerId: sess.provider,
@@ -463,11 +482,30 @@ export class HubFailoverService implements FailoverServiceFacade {
           ...params,
           event: enrichedEvent,
         });
+        const rawTargetEffort = decision.target.effort ?? sess.effort;
+        const clampedEffort = this.ctx.services.turnLifecycle.clampEffortForModel({
+          nodeId: sess.nodeId,
+          provider: decision.target.provider,
+          model: decision.target.model,
+          effort: rawTargetEffort,
+        });
+        const effectiveDecision =
+          clampedEffort !== rawTargetEffort
+            ? {
+                ...decision,
+                target: { ...decision.target, effort: clampedEffort },
+                payload: { ...decision.payload, toEffort: clampedEffort },
+              }
+            : decision;
+
         this.ctx.orchestrator.applyFailoverTransition({
           sessionId: sess.id,
           failedRunId: params.runId,
-          decision,
+          decision: effectiveDecision,
         });
+        if (decision.target.provider !== sess.provider) {
+          this.ctx.services.nativeCapabilities.clearSessionSnapshot(sess.id);
+        }
         this.broadcastProviderHealthUpdated("failover_handoff", {
           nodeId: sess.nodeId,
           providerId: sess.provider,

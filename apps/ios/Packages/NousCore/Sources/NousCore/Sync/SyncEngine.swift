@@ -963,11 +963,13 @@ public actor SyncEngine {
             let effort: String?
         }
         struct Res: Decodable { let session: SessionSummary }
+        let normalizedEffort = effort?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveEffort = (normalizedEffort?.isEmpty == false) ? normalizedEffort : nil
         let res = try await executeWithRevocationGuard { transport in
             try await transport.requestJSON(
                 method: "POST",
                 path: "/api/v1/sessions/\(urlEscape(sessionId))/switch-model",
-                body: Body(provider: provider, model: model, effort: effort),
+                body: Body(provider: provider, model: model, effort: effectiveEffort),
                 as: Res.self
             )
         }

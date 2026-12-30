@@ -18,6 +18,7 @@ import {
   ApprovalResolutionSchema,
   BulkSessionsRequestSchema,
   detectBlockedNativeSlashPrompt,
+  EffortLevelSchema,
   EnqueueTurnRequestSchema,
   GlobalSearchEntityTypeSchema,
   isWriteCapableModeId,
@@ -1623,6 +1624,23 @@ export function registerSessionRoutes(app: Hono, ctx: HubContext): void {
       if (!text) {
         return c.json({ error: "INVALID_STEER", message: "text or artifacts is required" }, 400);
       }
+      const targetSession = ctx.orchestrator.getSession(sessionId);
+      const cachedNativeCommands = targetSession
+        ? ctx.services.nativeCapabilities.getSessionSnapshot(targetSession).availableCommands
+        : undefined;
+      const blockedSlash = detectBlockedNativeSlashPrompt(text, cachedNativeCommands);
+      if (blockedSlash.blocked) {
+        return c.json(
+          {
+            error: "NATIVE_SLASH_BLOCKED",
+            command: blockedSlash.command,
+            message:
+              blockedSlash.message ??
+              `Native slash command "${blockedSlash.command ?? ""}" is blocked by Nous control-plane policy.`,
+          },
+          400,
+        );
+      }
       const active = ctx.orchestrator.getActiveRun(sessionId);
       if (!active) {
         return c.json({ delivered: false, mode: "not_running" }, 409);
@@ -2144,34 +2162,100 @@ export function registerSessionRoutes(app: Hono, ctx: HubContext): void {
 
   app.post("/api/v1/sessions/:id/switch-model", async (c) => {
     const sessionId = c.req.param("id");
-    const prev = ctx.orchestrator.getSession(sessionId);
-    const body = (await c.req.json()) as {
-      provider?: string;
-      model: string;
-      effort?: EffortLevel;
-      contextWindowTokens?: number;
+    let rawBody: unknown;
+    try {
+      rawBody = await c.req.json();
+    } catch (parseErr) {
+      return c.json(
+        {
+          error: "INVALID_REQUEST",
+          message: parseErr instanceof Error ? parseErr.message : "Invalid JSON request body",
+        },
+        400,
+      );
+    }
+    if (!rawBody || typeof rawBody !== "object" || Array.isArray(rawBody)) {
+      return c.json({ error: "INVALID_REQUEST", message: "Request body must be a JSON object" }, 400);
+    }
+    const body = rawBody as {
+      provider?: unknown;
+      model?: unknown;
+      effort?: unknown;
+      contextWindowTokens?: unknown;
     };
-    const targetProvider = (body.provider ?? prev?.provider ?? "").trim();
-    const targetModel = (body.model ?? prev?.model ?? "").trim();
-    const rawEffort = body.effort ?? prev?.effort;
+    const prev = ctx.orchestrator.getSession(sessionId);
+    if (!prev) {
+      return c.json({ error: "SESSION_NOT_FOUND", message: `Unknown session: ${sessionId}` }, 404);
+    }
+    const requestedProvider =
+      typeof body.provider === "string" && body.provider.trim().length > 0
+        ? body.provider.trim()
+        : undefined;
+    if (body.provider !== undefined && body.provider !== null && typeof body.provider !== "string") {
+      return c.json({ error: "INVALID_REQUEST", message: "provider must be a string" }, 400);
+    }
+    if (typeof body.model !== "string" || body.model.trim().length === 0) {
+      return c.json({ error: "INVALID_REQUEST", message: "model must be a non-empty string" }, 400);
+    }
+    const targetModel = body.model.trim();
+    const targetProvider = requestedProvider ?? prev.provider;
+
+    let requestedEffort: EffortLevel | undefined;
+    if (body.effort !== undefined && body.effort !== null && body.effort !== "") {
+      const parsedEffort = EffortLevelSchema.safeParse(body.effort);
+      if (!parsedEffort.success) {
+        return c.json(
+          {
+            error: "INVALID_EFFORT",
+            message: `Invalid effort "${String(body.effort)}". Expected one of: ${EffortLevelSchema.options.join(", ")}.`,
+          },
+          400,
+        );
+      }
+      requestedEffort = parsedEffort.data;
+    }
+
+    const existingEffortParsed = EffortLevelSchema.safeParse(prev.effort);
+    const baseEffort: EffortLevel =
+      requestedEffort ?? (existingEffortParsed.success ? existingEffortParsed.data : "medium");
     const clampedEffort =
-      prev && targetProvider && targetModel && rawEffort
+      targetProvider && targetModel
         ? ctx.services.turnLifecycle.clampEffortForModel({
             nodeId: prev.nodeId,
             provider: targetProvider,
             model: targetModel,
-            effort: rawEffort,
+            effort: baseEffort,
           })
-        : body.effort;
-    const session = ctx.orchestrator.switchModel({
-      sessionId,
-      ...body,
-      ...(clampedEffort !== undefined ? { effort: clampedEffort } : {}),
-    });
-    if (prev && prev.provider !== session.provider) {
-      ctx.services.nativeCapabilities.clearSessionSnapshot(sessionId);
+        : baseEffort;
+
+    const contextWindowTokens =
+      typeof body.contextWindowTokens === "number" &&
+      Number.isFinite(body.contextWindowTokens) &&
+      body.contextWindowTokens > 0
+        ? Math.trunc(body.contextWindowTokens)
+        : undefined;
+
+    try {
+      const session = ctx.orchestrator.switchModel({
+        sessionId,
+        ...(requestedProvider ? { provider: requestedProvider } : {}),
+        model: targetModel,
+        effort: clampedEffort,
+        ...(contextWindowTokens !== undefined ? { contextWindowTokens } : {}),
+      });
+      if (prev.provider !== session.provider) {
+        ctx.services.nativeCapabilities.clearSessionSnapshot(sessionId);
+      }
+      return c.json({ session });
+    } catch (err) {
+      if (err instanceof GuardrailError) {
+        return c.json(
+          { error: err.code, message: err.message },
+          err.code === "SESSION_NOT_FOUND" ? 404 : 400,
+        );
+      }
+      throw err;
     }
-    return c.json({ session });
   });
 
   app.get("/api/v1/sessions/:id/native-capabilities", (c) => {
@@ -2241,7 +2325,7 @@ export function registerSessionRoutes(app: Hono, ctx: HubContext): void {
 
     let appliedLive = false;
     let liveReason: string | undefined;
-    let liveSnapshot = currentSnapshot;
+    let rpcLiveSnapshot: SessionSetModeResult["snapshot"] | undefined;
     const effectivePermission = ctx.orchestrator.getSessionEffectivePermission(sessionId);
     if (updatedSession.nativeSessionRef && ctx.nodeBridge.isNodeConnected(updatedSession.nodeId)) {
       try {
@@ -2259,24 +2343,23 @@ export function registerSessionRoutes(app: Hono, ctx: HubContext): void {
         );
         appliedLive = Boolean(rpcRes?.applied);
         liveReason = rpcRes?.reason;
-        if (rpcRes?.snapshot) {
-          liveSnapshot = rpcRes.snapshot;
+        if (appliedLive && rpcRes?.snapshot) {
+          rpcLiveSnapshot = rpcRes.snapshot;
         }
       } catch (err) {
         liveReason = err instanceof Error ? err.message : "rpc_failed";
       }
     }
 
-    const broadcasted = ctx.services.nativeCapabilities.recordSnapshot({
-      nodeId: updatedSession.nodeId,
-      sessionId: updatedSession.id,
-      nativeSessionRef: updatedSession.nativeSessionRef ?? undefined,
+    const broadcasted = ctx.services.nativeCapabilities.recordSessionLocalUpdate({
+      session: updatedSession,
+      appliedLive,
       snapshot: {
-        ...liveSnapshot,
+        ...(rpcLiveSnapshot ?? {}),
         provider: updatedSession.provider,
         currentModeId: modeId,
-        updatedAt: Date.now(),
       },
+      updatedAt: Date.now(),
     });
 
     return c.json({
@@ -2336,7 +2419,7 @@ export function registerSessionRoutes(app: Hono, ctx: HubContext): void {
 
     let appliedLive = false;
     let liveReason: string | undefined;
-    let liveSnapshot = currentSnapshot;
+    let rpcLiveSnapshot: SessionSetConfigOptionResult["snapshot"] | undefined;
     if (updatedSession.nativeSessionRef && ctx.nodeBridge.isNodeConnected(updatedSession.nodeId)) {
       try {
         const rpcRes = await ctx.nodeBridge.callNodeRpc<SessionSetConfigOptionResult>(
@@ -2353,27 +2436,27 @@ export function registerSessionRoutes(app: Hono, ctx: HubContext): void {
         );
         appliedLive = Boolean(rpcRes?.applied);
         liveReason = rpcRes?.reason;
-        if (rpcRes?.snapshot) {
-          liveSnapshot = rpcRes.snapshot;
+        if (appliedLive && rpcRes?.snapshot) {
+          rpcLiveSnapshot = rpcRes.snapshot;
         }
       } catch (err) {
         liveReason = err instanceof Error ? err.message : "rpc_failed";
       }
     }
 
-    const updatedExtraOptions = liveSnapshot.extraConfigOptions.map((opt) =>
+    const baseExtraOptions = (rpcLiveSnapshot ?? currentSnapshot).extraConfigOptions;
+    const updatedExtraOptions = baseExtraOptions.map((opt) =>
       opt.id === configId ? { ...opt, currentValue: value } : opt,
     );
-    const broadcasted = ctx.services.nativeCapabilities.recordSnapshot({
-      nodeId: updatedSession.nodeId,
-      sessionId: updatedSession.id,
-      nativeSessionRef: updatedSession.nativeSessionRef ?? undefined,
+    const broadcasted = ctx.services.nativeCapabilities.recordSessionLocalUpdate({
+      session: updatedSession,
+      appliedLive,
       snapshot: {
-        ...liveSnapshot,
+        ...(rpcLiveSnapshot ?? {}),
         provider: updatedSession.provider,
         extraConfigOptions: updatedExtraOptions,
-        updatedAt: Date.now(),
       },
+      updatedAt: Date.now(),
     });
 
     return c.json({

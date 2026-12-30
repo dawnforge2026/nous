@@ -1922,9 +1922,13 @@ export class OutboxAndEventsService implements OutboxAndEventsServiceFacade {
         }
         if (sess.currentModeId) {
           payload.modeId = sess.currentModeId;
+        } else {
+          delete payload.modeId;
         }
         if (sess.extraConfigOptions && Object.keys(sess.extraConfigOptions).length > 0) {
           payload.extraConfigOptions = sess.extraConfigOptions;
+        } else {
+          delete payload.extraConfigOptions;
         }
         if (bot?.approvalRules) {
           payload.approvalRules = bot.approvalRules;

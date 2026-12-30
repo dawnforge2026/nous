@@ -4629,12 +4629,12 @@ private struct ModelSwitcherSheet: View {
                         Haptics.medium()
                         isSaving = true
                         Task {
-                            // Pass "" when Default is selected so Hub resets effort instead of keeping the old override
+                            // Omit effort (nil) when Default is selected so Hub never receives an invalid empty string
                             await store.switchSessionModel(
                                 sessionId: session.id,
                                 provider: selectedProvider.isEmpty ? nil : selectedProvider,
                                 model: selectedModel,
-                                effort: selectedEffort
+                                effort: selectedEffort.isEmpty ? nil : selectedEffort
                             )
                             isSaving = false
                             dismiss()

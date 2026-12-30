@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import {
+  EffortLevelSchema,
   parseSubagentCallId,
   SessionPlanSnapshotSchema,
   type EffortLevel,
@@ -45,6 +46,21 @@ export class SessionControlService {
     const nextProvider = params.provider ?? sess.provider;
     const providerChanged = nextProvider !== sess.provider;
     const modelChanged = params.model !== sess.model;
+    const rawEffort = params.effort as unknown;
+    let requestedEffort: EffortLevel | undefined;
+    if (rawEffort !== undefined && rawEffort !== null && rawEffort !== "") {
+      const parsedEffort = EffortLevelSchema.safeParse(rawEffort);
+      if (!parsedEffort.success) {
+        throw new GuardrailError(
+          "INVALID_EFFORT",
+          `Invalid effort level "${String(rawEffort)}". Expected one of: ${EffortLevelSchema.options.join(", ")}`,
+        );
+      }
+      requestedEffort = parsedEffort.data;
+    }
+    const existingEffort = EffortLevelSchema.safeParse(sess.effort);
+    const nextEffort: EffortLevel =
+      requestedEffort ?? (existingEffort.success ? existingEffort.data : "medium");
     const resolvedContextWindow =
       typeof params.contextWindowTokens === "number" &&
       Number.isFinite(params.contextWindowTokens) &&
@@ -63,7 +79,8 @@ export class SessionControlService {
     let published: DurableEventBroadcast | null = null;
 
     this.ctx.coreDb.transaction(() => {
-      // Switching across providers clears native_session_ref so next turn uses canonical handoff
+      // Switching across providers clears native_session_ref, current_mode_id, and extra_config_options_json
+      // so incompatible provider-specific state never leaks onto the next turn.
       this.ctx.coreDb.db
         .prepare(
           `UPDATE sessions SET
@@ -72,6 +89,8 @@ export class SessionControlService {
              effort = ?,
              context_window_tokens = COALESCE(?, context_window_tokens),
              native_session_ref = CASE WHEN ? THEN NULL ELSE native_session_ref END,
+             current_mode_id = CASE WHEN ? THEN NULL ELSE current_mode_id END,
+             extra_config_options_json = CASE WHEN ? THEN '{}' ELSE extra_config_options_json END,
              generation = ?,
              updated_at = ?
            WHERE id = ?`,
@@ -79,8 +98,10 @@ export class SessionControlService {
         .run(
           nextProvider,
           params.model,
-          params.effort ?? sess.effort,
+          nextEffort,
           resolvedContextWindow,
+          providerChanged ? 1 : 0,
+          providerChanged ? 1 : 0,
           providerChanged ? 1 : 0,
           nextGen,
           now,
@@ -97,7 +118,7 @@ export class SessionControlService {
           fromProvider: sess.provider,
           toProvider: nextProvider,
           model: params.model,
-          effort: params.effort ?? sess.effort,
+          effort: nextEffort,
         },
         now,
       );

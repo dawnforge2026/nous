@@ -1,5 +1,10 @@
 import { createHash } from "node:crypto";
-import type { PermissionLevel } from "@nous/protocol";
+import {
+  EffortLevelSchema,
+  reconcileEffortAgainstChoices,
+  type EffortLevel,
+  type PermissionLevel,
+} from "@nous/protocol";
 import { resolveDefaultContextWindowTokens } from "../continuity.js";
 import type { CoreDatabase } from "../database.js";
 import {
@@ -476,4 +481,79 @@ export function resolveNodeModelContextWindowTokens(
     }
   }
   return resolveDefaultContextWindowTokens(provider, model);
+}
+
+const CANONICAL_EFFORT_ORDER: readonly EffortLevel[] = [
+  "off",
+  "minimal",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+];
+
+/**
+ * Clamps an effort level against dynamic `node.capabilities.providerModels[provider]`
+ * metadata stored in SQLite for `(nodeId, provider, model)`. Preserves the incoming
+ * effort untouched when the model has `supportsEffort: false` (`supportedEfforts: []`)
+ * or when no model-level effort choices are known in SQLite.
+ */
+export function clampNodeModelEffort(
+  coreDb: CoreDatabase,
+  nodeId: string | null | undefined,
+  provider: string,
+  model: string,
+  effort: EffortLevel,
+): EffortLevel {
+  const trimmedNodeId = typeof nodeId === "string" ? nodeId.trim() : "";
+  const trimmedProvider = provider.trim() === "claude-code-acp" ? "claude-acp" : provider.trim();
+  const trimmedModel = model.trim();
+  if (!trimmedNodeId || !trimmedProvider || !trimmedModel) return effort;
+
+  try {
+    const row = coreDb.db
+      .prepare("SELECT capabilities FROM nodes WHERE id = ?")
+      .get(trimmedNodeId) as { capabilities?: string } | undefined;
+    if (!row?.capabilities) return effort;
+    const caps = JSON.parse(row.capabilities) as {
+      providerModels?: Record<
+        string,
+        Array<{ id?: string; supportedEfforts?: string[]; supportsEffort?: boolean }>
+      >;
+    };
+    const models =
+      caps?.providerModels?.[trimmedProvider] ??
+      (trimmedProvider === "claude-acp" ? caps?.providerModels?.["claude-code-acp"] : undefined);
+    if (!Array.isArray(models) || models.length === 0) return effort;
+
+    const exact = models.find((m) => m?.id === trimmedModel);
+    const suffixMatches = exact
+      ? []
+      : models.filter((m) => typeof m?.id === "string" && m.id.endsWith(`/${trimmedModel}`));
+    const matched = exact ?? (suffixMatches.length === 1 ? suffixMatches[0] : undefined);
+    if (!matched) return effort;
+
+    if (
+      matched.supportsEffort === false ||
+      (Array.isArray(matched.supportedEfforts) && matched.supportedEfforts.length === 0)
+    ) {
+      return effort;
+    }
+    if (!Array.isArray(matched.supportedEfforts) || matched.supportedEfforts.length === 0) {
+      return effort;
+    }
+    const allowedSet = new Set<EffortLevel>();
+    for (const raw of matched.supportedEfforts) {
+      const lower = String(raw ?? "").trim().toLowerCase();
+      const mapped = lower === "none" ? "off" : lower;
+      const parsed = EffortLevelSchema.safeParse(mapped);
+      if (parsed.success) allowedSet.add(parsed.data);
+    }
+    const allowed = CANONICAL_EFFORT_ORDER.filter((lvl) => allowedSet.has(lvl));
+    if (allowed.length === 0) return effort;
+    return reconcileEffortAgainstChoices(effort, allowed);
+  } catch {
+    return effort;
+  }
 }
