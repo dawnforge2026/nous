@@ -12,11 +12,17 @@ import {
 } from "@nous/protocol";
 import { MobileCuaError } from "./mobile-cua-error.js";
 import {
+  HarmonyUitestDaemonClient,
+  reapStaleHarmonyUitestProcesses,
+} from "./mobile-drivers/harmony-uitest-daemon.js";
+import {
   assertSafeMobileOpenUrl,
   runSafeMobileSubprocess,
   type SafeSubprocessResult,
 } from "./mobile-hot-driver.js";
 import { findExecutableInDirs, findExecutableOnPath } from "./platform/process-tree.js";
+
+export * from "./mobile-drivers/harmony-uitest-daemon.js";
 
 export const MOBILE_HARMONY_MAX_SCREENSHOT_BYTES = 4 * 1024 * 1024;
 
@@ -561,15 +567,23 @@ export interface HarmonyHdcAdapterOptions {
   env?: NodeJS.ProcessEnv;
   platform?: NodeJS.Platform;
   homeDir?: string;
+  /** Optional local path to user-provided `agent.so` (or `NOUS_HARMONY_AGENT_SO_PATH`) enabling `:8012` persistent daemon. */
+  agentSoPath?: string | null;
+  /** Optional expected SHA-256 hex digest for `agent.so`. */
+  expectedAgentSha256?: string;
+  /** Optional injected `HarmonyUitestDaemonClient` for testing or sharing. */
+  daemonClient?: HarmonyUitestDaemonClient;
 }
 
 /**
  * Cross-platform HarmonyOS / OpenHarmony `hdc` + on-device `uitest` / `snapshot_display` / `aa`
- * adapter using `runSafeMobileSubprocess` (`shell: false`, sanitized env, `killProcessTree`).
+ * adapter using `runSafeMobileSubprocess` (`shell: false`, sanitized env, `killProcessTree`),
+ * with optional persistent `:8012` `uitest start-daemon` fast path when `NOUS_HARMONY_AGENT_SO_PATH` exists.
  */
 export class HarmonyHdcAdapter {
   private readonly hdcBin: string | null;
   private readonly runSubprocess: NonNullable<HarmonyHdcAdapterOptions["runSubprocess"]>;
+  private readonly daemonClient: HarmonyUitestDaemonClient;
 
   constructor(opts: HarmonyHdcAdapterOptions = {}) {
     this.hdcBin =
@@ -581,6 +595,16 @@ export class HarmonyHdcAdapter {
             homeDir: opts.homeDir,
           });
     this.runSubprocess = opts.runSubprocess ?? runSafeMobileSubprocess;
+    this.daemonClient =
+      opts.daemonClient ??
+      new HarmonyUitestDaemonClient({
+        hdcBin: this.hdcBin,
+        agentSoPath: opts.agentSoPath,
+        expectedAgentSha256: opts.expectedAgentSha256,
+        env: opts.env,
+        platform: opts.platform,
+        runSubprocess: this.runSubprocess,
+      });
   }
 
   public hasHdc(): boolean {
@@ -589,6 +613,35 @@ export class HarmonyHdcAdapter {
 
   public getHdcBin(): string | null {
     return this.hdcBin;
+  }
+
+  public hasUitestDaemon(): boolean {
+    return this.daemonClient.isEnabled();
+  }
+
+  public getUitestDaemonClient(): HarmonyUitestDaemonClient {
+    return this.daemonClient;
+  }
+
+  /**
+   * Reaps stale `uitest start-daemon` processes on the target device to prevent
+   * `uitest-api does not allow calling concurrently` lockouts.
+   */
+  public async reapStaleUitest(
+    connectKey: string,
+    opts?: { timeoutMs?: number; signal?: AbortSignal },
+  ): Promise<{ killedPids: number[] }> {
+    const bin = this.requireHdcBin();
+    return reapStaleHarmonyUitestProcesses(connectKey, {
+      hdcBin: bin,
+      runSubprocess: this.runSubprocess,
+      timeoutMs: opts?.timeoutMs,
+      signal: opts?.signal,
+    });
+  }
+
+  public async dispose(): Promise<void> {
+    await this.daemonClient.dispose();
   }
 
   private requireHdcBin(): string {
@@ -953,7 +1006,9 @@ export class HarmonyHdcAdapter {
   }
 
   /**
-   * Executes all 11 Mobile CUA actions on a HarmonyOS device via safe `shell: false` `hdc` calls.
+   * Executes all 11 Mobile CUA actions on a HarmonyOS device via optional persistent `:8012`
+   * `uitest` daemon (when user-configured `agent.so` exists) with transparent zero-regression
+   * fallback to safe `shell: false` `hdc` calls.
    */
   public async executeAction(
     connectKey: string,
@@ -964,6 +1019,27 @@ export class HarmonyHdcAdapter {
     const timeoutMs = opts?.timeoutMs ?? 10_000;
     const x = Math.max(0, Math.round(payload.x ?? 0));
     const y = Math.max(0, Math.round(payload.y ?? 0));
+
+    // Enforce password-field block strictly before any fast-path or fallback driver
+    if (payload.action === "type_text" && payload.targetNode?.isPassword) {
+      throw new MobileCuaError(
+        "PASSWORD_FIELD_BLOCKED",
+        "Refusing type_text into HarmonyOS password field",
+      );
+    }
+
+    // Optional persistent `:8012` uitest daemon fast path (enabled ONLY when local `agent.so` exists)
+    if (this.daemonClient.isEnabled()) {
+      const handledByDaemon = await this.tryExecuteViaUitestDaemon(target, payload, {
+        x,
+        y,
+        timeoutMs,
+        signal: opts?.signal,
+      });
+      if (handledByDaemon) {
+        return;
+      }
+    }
 
     let shellArgs: string[];
     switch (payload.action) {
@@ -1059,6 +1135,55 @@ export class HarmonyHdcAdapter {
         "DRIVER_UNAVAILABLE",
         `HarmonyOS hdc ${payload.action} failed: ${detail}`,
       );
+    }
+  }
+
+  private async tryExecuteViaUitestDaemon(
+    target: string,
+    payload: HarmonyActionPayload,
+    ctx: { x: number; y: number; timeoutMs: number; signal?: AbortSignal },
+  ): Promise<boolean> {
+    const rpcOpts = { timeoutMs: ctx.timeoutMs, signal: ctx.signal };
+    try {
+      switch (payload.action) {
+        case "tap":
+          await this.daemonClient.click(target, ctx.x, ctx.y, rpcOpts);
+          return true;
+        case "double_tap":
+          await this.daemonClient.doubleClick(target, ctx.x, ctx.y, rpcOpts);
+          return true;
+        case "long_press":
+          await this.daemonClient.longClick(target, ctx.x, ctx.y, rpcOpts);
+          return true;
+        case "swipe": {
+          const ex = Math.max(0, Math.round(payload.endX ?? ctx.x));
+          const ey = Math.max(0, Math.round(payload.endY ?? ctx.y));
+          const velocity = computeHarmonySwipeVelocity(
+            ctx.x,
+            ctx.y,
+            ex,
+            ey,
+            payload.durationMs,
+          );
+          await this.daemonClient.swipe(target, ctx.x, ctx.y, ex, ey, velocity, rpcOpts);
+          return true;
+        }
+        case "type_text":
+          await this.daemonClient.inputText(target, ctx.x, ctx.y, payload.text ?? "", rpcOpts);
+          return true;
+        case "back":
+          await this.daemonClient.pressBack(target, rpcOpts);
+          return true;
+        case "home":
+          await this.daemonClient.pressHome(target, rpcOpts);
+          return true;
+        default:
+          return false;
+      }
+    } catch (err) {
+      if (ctx.signal?.aborted) throw err;
+      // Transparent zero-regression fallback to standard `hdc shell uitest uiInput`
+      return false;
     }
   }
 }

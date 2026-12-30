@@ -6,6 +6,8 @@ import {
 } from "@nous/protocol";
 import { MobileCuaError } from "./mobile-cua-error.js";
 
+export * from "./mobile-drivers/android-scrcpy-driver.js";
+
 export const DEFAULT_ADB_WIRE_HOST = "127.0.0.1";
 export const DEFAULT_ADB_WIRE_PORT = 5037;
 export const DEFAULT_ADB_WIRE_TIMEOUT_MS = 10_000;
@@ -48,6 +50,61 @@ export function assertLoopbackMobileHost(host: string): string {
     );
   }
   return trimmed.replace(/^\[|\]$/g, "");
+}
+
+/**
+ * Safely single-quotes a value for Android `/system/bin/sh`, rejecting NUL bytes.
+ */
+export function escapeAdbShellSingleQuoted(value: string): string {
+  if (value.includes("\0")) {
+    throw new MobileCuaError("UNSUPPORTED_ACTION", "ADB shell argument must not contain NUL bytes");
+  }
+  return `'${value.replace(/'/g, "'\\''")}'`;
+}
+
+/**
+ * Returns `true` if `text` contains non-ASCII/Unicode characters that `adb shell input text` drops.
+ */
+export function hasNonAsciiAdbText(text: string): boolean {
+  return /[^\x00-\x7F]/.test(text);
+}
+
+/**
+ * Builds a single-shell-invocation Android double-tap command that overlaps the two Dalvik
+ * `input tap` cold starts with a bounded stagger (`20..120ms`, default `50ms`) so both taps
+ * land well within Android's ~300ms `ViewConfiguration.getDoubleTapTimeout()` window.
+ */
+export function buildAdbDoubleTapShellCommand(x: number, y: number, delayMs = 50): string {
+  const rx = Math.max(0, Math.round(x));
+  const ry = Math.max(0, Math.round(y));
+  const clampedDelayMs = Math.max(20, Math.min(120, Math.round(delayMs)));
+  const delaySec = (clampedDelayMs / 1000).toFixed(3);
+  return `(input tap ${rx} ${ry}) & p1=$!; sleep ${delaySec}; input tap ${rx} ${ry}; wait $p1`;
+}
+
+/**
+ * Builds a safe Android text input shell command:
+ * - Pure ASCII uses standard `input text '<space-as-%s>'`.
+ * - Non-ASCII/Unicode uses clipboard (`cmd clipboard set-text` + `KEYCODE_PASTE` 279) with
+ *   base64 `ADB_INPUT_B64` broadcast fallback, preventing shell injection and Unicode loss.
+ */
+export function buildAdbInputTextShellCommand(
+  text: string,
+  opts: { preferBroadcast?: boolean } = {},
+): string {
+  if (text.includes("\0")) {
+    throw new MobileCuaError("UNSUPPORTED_ACTION", "ADB text input must not contain NUL bytes");
+  }
+  if (!hasNonAsciiAdbText(text)) {
+    const escaped = escapeAdbShellSingleQuoted(text.replace(/ /g, "%s"));
+    return `input text ${escaped}`;
+  }
+  const b64 = Buffer.from(text, "utf8").toString("base64");
+  if (opts.preferBroadcast) {
+    return `am broadcast -a ADB_INPUT_B64 --es msg ${b64}`;
+  }
+  const safeQuoted = escapeAdbShellSingleQuoted(text);
+  return `(cmd clipboard set-text ${safeQuoted} >/dev/null 2>&1 && input keyevent 279) || am broadcast -a ADB_INPUT_B64 --es msg ${b64}`;
 }
 
 /**
@@ -585,5 +642,91 @@ export class AdbWireClient {
       return fallbackOutput.slice(fbStart, fbEnd + "</hierarchy>".length);
     }
     return ttyOutput;
+  }
+
+  /**
+   * Executes a single-shell-invocation overlapped double-tap to stay inside Android's 300ms window.
+   */
+  public async doubleTap(
+    serial: string,
+    x: number,
+    y: number,
+    opts?: AdbWireRequestOptions & { delayMs?: number },
+  ): Promise<void> {
+    const cmd = buildAdbDoubleTapShellCommand(x, y, opts?.delayMs);
+    await this.shell(serial, cmd, opts);
+  }
+
+  /**
+   * Types ASCII via `input text` or non-ASCII/Unicode via safe clipboard + `KEYCODE_PASTE` /
+   * `ADB_INPUT_B64` broadcast fallback.
+   */
+  public async typeText(
+    serial: string,
+    text: string,
+    opts?: AdbWireRequestOptions & { preferBroadcast?: boolean },
+  ): Promise<void> {
+    const cmd = buildAdbInputTextShellCommand(text, { preferBroadcast: opts?.preferBroadcast });
+    await this.shell(serial, cmd, opts);
+  }
+
+  /**
+   * Configures an ADB loopback port forward via pure ADB wire protocol (`host-serial:<serial>:forward:`).
+   */
+  public async forward(
+    serial: string,
+    localSpec: string,
+    remoteSpec: string,
+    opts?: AdbWireRequestOptions,
+  ): Promise<void> {
+    const cleanSerial = serial.trim();
+    if (!cleanSerial) {
+      throw new MobileCuaError("DEVICE_NOT_FOUND", "Android device serial must not be empty");
+    }
+    return this.withConnection(opts, async (socket, reader, deadlineMs) => {
+      await this.sendAndExpectOkay(
+        socket,
+        reader,
+        `host-serial:${cleanSerial}:forward:${localSpec};${remoteSpec}`,
+        deadlineMs,
+        opts?.signal,
+        cleanSerial,
+      );
+      // ADB host-serial forward returns a second OKAY/FAIL from the forwarding engine
+      const secondStatus = (await reader.readExact(4, deadlineMs, opts?.signal)).toString("ascii");
+      if (secondStatus === "OKAY") return;
+      if (secondStatus === "FAIL") {
+        const msg = await this.readLengthPrefixedString(reader, deadlineMs, opts?.signal);
+        throw mapAdbFailMessageToError(cleanSerial, msg.trim() || "ADB forward failed");
+      }
+      throw new MobileCuaError(
+        "DRIVER_UNAVAILABLE",
+        `Unexpected ADB forward status "${secondStatus}"`,
+      );
+    });
+  }
+
+  /**
+   * Removes an ADB loopback port forward via pure ADB wire protocol (`host-serial:<serial>:killforward:`).
+   */
+  public async removeForward(
+    serial: string,
+    localSpec: string,
+    opts?: AdbWireRequestOptions,
+  ): Promise<void> {
+    const cleanSerial = serial.trim();
+    if (!cleanSerial) {
+      throw new MobileCuaError("DEVICE_NOT_FOUND", "Android device serial must not be empty");
+    }
+    return this.withConnection(opts, async (socket, reader, deadlineMs) => {
+      await this.sendAndExpectOkay(
+        socket,
+        reader,
+        `host-serial:${cleanSerial}:killforward:${localSpec}`,
+        deadlineMs,
+        opts?.signal,
+        cleanSerial,
+      );
+    });
   }
 }

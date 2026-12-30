@@ -10,11 +10,25 @@ import {
   type MobileCuaScreenSize,
 } from "@nous/protocol";
 import { MobileCuaError } from "./mobile-cua-error.js";
+import { AxeServeClient, resolveExternalAxeBinary } from "./mobile-drivers/ios-axe-external.js";
+import { deriveWdaMjpegUrl, WdaMjpegFrameClient } from "./mobile-drivers/ios-wda-mjpeg.js";
+import {
+  detectIosLoopbackForwarder,
+  IosCoreDeviceKeepAlive,
+  startIosLoopbackForwarder,
+  type DetectedIosLoopbackForwarder,
+  type IosLoopbackForwardHandle,
+} from "./mobile-drivers/ios-wifi-keepalive.js";
+import { terminateChildProcessSafely } from "./mobile-drivers/shared.js";
 import {
   findExecutableOnPath,
   killProcessTree,
   sanitizeSubprocessEnv,
 } from "./platform/process-tree.js";
+
+export * from "./mobile-drivers/ios-axe-external.js";
+export * from "./mobile-drivers/ios-wda-mjpeg.js";
+export * from "./mobile-drivers/ios-wifi-keepalive.js";
 
 const DEFAULT_HOT_HTTP_TIMEOUT_MS = 10_000;
 const MAX_CLI_OUTPUT_BYTES = 8 * 1024 * 1024;
@@ -372,8 +386,18 @@ export async function compactMobileScreenshotBuffer(
   mimeType: "image/png" | "image/jpeg";
   rawImageSizePx?: MobileCuaImageSize;
 }> {
-  const rawImageSizePx = inspectMobileImageDimensions(rawData, rawMimeType);
-  const requestedFormat = opts.format ?? (rawMimeType === "image/jpeg" ? "jpeg" : "png");
+  const effectiveRawMime: "image/png" | "image/jpeg" =
+    rawData.byteLength >= 4 &&
+    rawData[0] === 0x89 &&
+    rawData[1] === 0x50 &&
+    rawData[2] === 0x4e &&
+    rawData[3] === 0x47
+      ? "image/png"
+      : rawData.byteLength >= 2 && rawData[0] === 0xff && rawData[1] === 0xd8
+        ? "image/jpeg"
+        : rawMimeType;
+  const rawImageSizePx = inspectMobileImageDimensions(rawData, effectiveRawMime);
+  const requestedFormat = opts.format ?? (effectiveRawMime === "image/jpeg" ? "jpeg" : "png");
   const allowInlineCompaction = opts.inlineImage !== false;
   const maxInlineBytes = Math.max(
     64 * 1024,
@@ -398,17 +422,17 @@ export async function compactMobileScreenshotBuffer(
       }));
 
   let currentData = rawData;
-  let currentMime = rawMimeType;
+  let currentMime = effectiveRawMime;
 
   const needsResize =
     requestedMaxWidth !== undefined &&
     (rawImageSizePx ? rawImageSizePx.width > requestedMaxWidth : true);
   const needsFormatConvert =
-    (requestedFormat === "jpeg" && rawMimeType !== "image/jpeg") ||
-    (requestedFormat === "png" && rawMimeType !== "image/png");
+    (requestedFormat === "jpeg" && effectiveRawMime !== "image/jpeg") ||
+    (requestedFormat === "png" && effectiveRawMime !== "image/png");
 
   if (needsFormatConvert || needsResize || (requestedFormat === "jpeg" && requestedQuality !== undefined)) {
-    const transformed = await transcode(rawData, rawMimeType, {
+    const transformed = await transcode(rawData, effectiveRawMime, {
       format: requestedFormat,
       ...(requestedFormat === "jpeg" ? { quality: requestedQuality ?? 80 } : {}),
       ...(needsResize ? { maxWidth: requestedMaxWidth } : {}),
@@ -441,7 +465,7 @@ export async function compactMobileScreenshotBuffer(
     let bestData = currentData;
     let bestMime = currentMime;
     for (const attempt of attempts) {
-      const compacted = await transcode(rawData, rawMimeType, {
+      const compacted = await transcode(rawData, effectiveRawMime, {
         format: "jpeg",
         quality: attempt.quality,
         maxWidth: capWidth(attempt.maxW),
@@ -473,6 +497,29 @@ export interface LoopbackHttpClientOptions {
   baseUrl: string;
   fetchImpl?: typeof fetch;
   defaultTimeoutMs?: number;
+}
+
+export const DEFAULT_WDA_SNAPSHOT_MAX_DEPTH = 40;
+export const DEFAULT_WDA_WINDOW_SIZE_CACHE_TTL_MS = 30_000;
+export const DEFAULT_WDA_MJPEG_GRAB_TIMEOUT_MS = 450;
+
+export interface WdaHttpClientOptions extends LoopbackHttpClientOptions {
+  /** Explicit loopback WDA MJPEG URL (e.g. `http://127.0.0.1:9100`), or `false` to disable MJPEG fast screenshots. */
+  mjpegUrl?: string | false;
+  /** Explicitly enable/disable MJPEG fast screenshot path (`wdaPort + 1000` default for standard WDA ports `8100..8199`). */
+  enableMjpegScreenshots?: boolean;
+  /** Timeout (ms) for MJPEG grab before falling back cleanly to `GET /screenshot` (default 450ms). */
+  mjpegTimeoutMs?: number;
+  /** Idle TTL (ms) for closing the MJPEG stream when unused (default 15_000ms). */
+  mjpegIdleTtlMs?: number;
+  /** Optional pre-constructed `WdaMjpegFrameClient` instance. */
+  mjpegClient?: WdaMjpegFrameClient;
+  /** Default WDA `snapshotMaxDepth` setting applied per session (default `40`; pass `false` to disable). */
+  snapshotMaxDepth?: number | false;
+  /** Cache TTL (ms) for `windowSize()` lookups (default 30_000ms; `0` disables caching). */
+  windowSizeCacheTtlMs?: number;
+  /** Optional clock override for deterministic cache tests. */
+  now?: () => number;
 }
 
 export interface WdaActiveAppInfo {
@@ -557,27 +604,95 @@ function isWdaInvalidSessionResponse(res: HttpJsonResponse): boolean {
 /**
  * Loopback-only HTTP client for iOS WebDriverAgent (`ios_wda_http`).
  * Works uniformly across both iOS Simulators and iOS Real Devices (via loopback port forwarding).
- * Reuses a cached WDA session and automatically re-creates it once on 404 / invalid-session errors.
+ * Reuses a cached WDA session, applies `snapshotMaxDepth` (default 40), caches `windowSize`,
+ * optionally reads fast JPEG frames from WDA's loopback MJPEG stream (`:9100`) with seamless
+ * `GET /screenshot` fallback, and automatically re-creates expired sessions once on 404.
  */
 export class WdaHttpClient {
   public readonly baseUrl: string;
   private readonly fetchImpl: typeof fetch;
   private readonly defaultTimeoutMs: number;
-  private sessionId: string | null = null;
+  private readonly mjpegClient: WdaMjpegFrameClient | null;
+  private readonly mjpegTimeoutMs: number;
+  private readonly snapshotMaxDepth: number | false;
+  private readonly windowSizeCacheTtlMs: number;
+  private readonly now: () => number;
 
-  constructor(opts: LoopbackHttpClientOptions) {
+  private sessionId: string | null = null;
+  private snapshotMaxDepthAppliedSessionId: string | null = null;
+  private cachedWindowSize: { size: MobileCuaScreenSize; cachedAt: number } | null = null;
+
+  constructor(opts: WdaHttpClientOptions) {
     const parsed = assertLoopbackMobileDriverUrl(opts.baseUrl);
     this.baseUrl = parsed.toString().replace(/\/+$/, "");
     this.fetchImpl = opts.fetchImpl ?? fetch;
     this.defaultTimeoutMs = Math.max(250, opts.defaultTimeoutMs ?? DEFAULT_HOT_HTTP_TIMEOUT_MS);
+    this.mjpegTimeoutMs = Math.max(80, opts.mjpegTimeoutMs ?? DEFAULT_WDA_MJPEG_GRAB_TIMEOUT_MS);
+    this.snapshotMaxDepth =
+      opts.snapshotMaxDepth === false
+        ? false
+        : typeof opts.snapshotMaxDepth === "number" &&
+            Number.isFinite(opts.snapshotMaxDepth) &&
+            opts.snapshotMaxDepth > 0
+          ? Math.round(opts.snapshotMaxDepth)
+          : DEFAULT_WDA_SNAPSHOT_MAX_DEPTH;
+    this.windowSizeCacheTtlMs = Math.max(
+      0,
+      opts.windowSizeCacheTtlMs ?? DEFAULT_WDA_WINDOW_SIZE_CACHE_TTL_MS,
+    );
+    this.now = opts.now ?? (() => Date.now());
+
+    if (opts.mjpegClient) {
+      this.mjpegClient = opts.mjpegClient;
+    } else if (opts.mjpegUrl === false || opts.enableMjpegScreenshots === false) {
+      this.mjpegClient = null;
+    } else if (typeof opts.mjpegUrl === "string") {
+      this.mjpegClient = new WdaMjpegFrameClient({
+        mjpegUrl: opts.mjpegUrl,
+        idleTtlMs: opts.mjpegIdleTtlMs,
+        defaultTimeoutMs: this.mjpegTimeoutMs,
+        now: this.now,
+      });
+    } else {
+      const basePort = parsed.port
+        ? Number.parseInt(parsed.port, 10)
+        : parsed.protocol === "https:"
+          ? 443
+          : 80;
+      const shouldAutoDerive =
+        opts.enableMjpegScreenshots === true || (basePort >= 8100 && basePort <= 8199);
+      this.mjpegClient = shouldAutoDerive
+        ? new WdaMjpegFrameClient({
+            mjpegUrl: deriveWdaMjpegUrl(this.baseUrl),
+            idleTtlMs: opts.mjpegIdleTtlMs,
+            defaultTimeoutMs: this.mjpegTimeoutMs,
+            now: this.now,
+          })
+        : null;
+    }
   }
 
   public getCachedSessionId(): string | null {
     return this.sessionId;
   }
 
+  public getMjpegClient(): WdaMjpegFrameClient | null {
+    return this.mjpegClient;
+  }
+
+  public invalidateWindowSizeCache(): void {
+    this.cachedWindowSize = null;
+  }
+
   public clearSession(): void {
     this.sessionId = null;
+    this.snapshotMaxDepthAppliedSessionId = null;
+    this.cachedWindowSize = null;
+  }
+
+  public dispose(): void {
+    this.mjpegClient?.disconnect();
+    this.clearSession();
   }
 
   private async requestRaw(
@@ -624,6 +739,47 @@ export class WdaHttpClient {
     };
   }
 
+  private async applySnapshotMaxDepthForSession(
+    sid: string,
+    maxDepth: number,
+    opts?: { timeoutMs?: number; signal?: AbortSignal },
+  ): Promise<boolean> {
+    try {
+      // Use requestRaw directly so a 404 on minimal mocks without /appium/settings never clears sessionId
+      const res = await this.requestRaw(
+        `/session/${encodeURIComponent(sid)}/appium/settings`,
+        "POST",
+        { settings: { snapshotMaxDepth: maxDepth } },
+        opts,
+      );
+      this.snapshotMaxDepthAppliedSessionId = sid;
+      return res.status >= 200 && res.status < 300;
+    } catch {
+      return false;
+    }
+  }
+
+  public async updateSettings(
+    settings: Record<string, unknown>,
+    opts?: { timeoutMs?: number; signal?: AbortSignal },
+  ): Promise<void> {
+    await this.withSessionRequest("/appium/settings", "POST", { settings }, opts);
+  }
+
+  public async applySnapshotMaxDepth(
+    maxDepth?: number,
+    opts?: { timeoutMs?: number; signal?: AbortSignal },
+  ): Promise<boolean> {
+    const resolvedDepth =
+      typeof maxDepth === "number" && Number.isFinite(maxDepth) && maxDepth > 0
+        ? Math.round(maxDepth)
+        : this.snapshotMaxDepth === false
+          ? DEFAULT_WDA_SNAPSHOT_MAX_DEPTH
+          : this.snapshotMaxDepth;
+    const sid = await this.ensureSession(opts);
+    return this.applySnapshotMaxDepthForSession(sid, resolvedDepth, opts);
+  }
+
   public async ensureSession(opts?: { timeoutMs?: number; signal?: AbortSignal }): Promise<string> {
     if (this.sessionId) return this.sessionId;
     const res = await this.requestRaw("/session", "POST", { capabilities: {} }, opts);
@@ -642,6 +798,10 @@ export class WdaHttpClient {
       throw new MobileCuaError("DRIVER_UNAVAILABLE", "WDA POST /session returned no sessionId");
     }
     this.sessionId = sid;
+    this.cachedWindowSize = null;
+    if (this.snapshotMaxDepth !== false) {
+      await this.applySnapshotMaxDepthForSession(sid, this.snapshotMaxDepth, opts);
+    }
     return sid;
   }
 
@@ -660,7 +820,7 @@ export class WdaHttpClient {
         opts,
       );
       if (isWdaInvalidSessionResponse(res) && attempt === 0) {
-        this.sessionId = null;
+        this.clearSession();
         continue;
       }
       if (res.status < 200 || res.status >= 300) {
@@ -676,7 +836,28 @@ export class WdaHttpClient {
     throw new MobileCuaError("DRIVER_UNAVAILABLE", `WDA session recovery failed for ${pathSuffix}`);
   }
 
-  public async source(opts?: { timeoutMs?: number; signal?: AbortSignal }): Promise<string | unknown> {
+  public async source(opts?: {
+    timeoutMs?: number;
+    signal?: AbortSignal;
+    snapshotMaxDepth?: number;
+  }): Promise<string | unknown> {
+    const requestedDepth =
+      typeof opts?.snapshotMaxDepth === "number" &&
+      Number.isFinite(opts.snapshotMaxDepth) &&
+      opts.snapshotMaxDepth > 0
+        ? Math.round(opts.snapshotMaxDepth)
+        : undefined;
+    if (requestedDepth !== undefined) {
+      const sid = await this.ensureSession(opts);
+      await this.applySnapshotMaxDepthForSession(sid, requestedDepth, opts);
+    } else if (
+      this.sessionId &&
+      this.snapshotMaxDepth !== false &&
+      this.snapshotMaxDepthAppliedSessionId !== this.sessionId
+    ) {
+      await this.applySnapshotMaxDepthForSession(this.sessionId, this.snapshotMaxDepth, opts);
+    }
+
     // Prefer session-less /source when available, falling back to /session/:id/source
     const direct = await this.requestRaw("/source", "GET", undefined, opts);
     if (direct.status >= 200 && direct.status < 300 && direct.json.value !== undefined) {
@@ -686,7 +867,31 @@ export class WdaHttpClient {
     return res.json.value;
   }
 
-  public async screenshot(opts?: { timeoutMs?: number; signal?: AbortSignal }): Promise<string> {
+  /**
+   * Captures a screenshot buffer, preferring WDA's loopback MJPEG stream (`:9100`, 50-150ms)
+   * when configured and falling back transparently to synchronous `GET /screenshot` on error/timeout.
+   */
+  public async screenshotBuffer(opts?: {
+    timeoutMs?: number;
+    signal?: AbortSignal;
+    preferMjpeg?: boolean;
+  }): Promise<{ data: Buffer; mimeType: "image/jpeg" | "image/png"; source: "mjpeg" | "http" }> {
+    if (this.mjpegClient && opts?.preferMjpeg !== false) {
+      try {
+        const mjpegTimeout = Math.min(opts?.timeoutMs ?? this.defaultTimeoutMs, this.mjpegTimeoutMs);
+        const jpeg = await this.mjpegClient.getLatestFrame({
+          timeoutMs: mjpegTimeout,
+          signal: opts?.signal,
+        });
+        if (jpeg.byteLength > 0) {
+          return { data: jpeg, mimeType: "image/jpeg", source: "mjpeg" };
+        }
+      } catch (err) {
+        if (opts?.signal?.aborted) throw err;
+        // Seamless fallback to synchronous GET /screenshot below
+      }
+    }
+
     const direct = await this.requestRaw("/screenshot", "GET", undefined, opts);
     if (
       direct.status >= 200 &&
@@ -694,13 +899,28 @@ export class WdaHttpClient {
       typeof direct.json.value === "string" &&
       direct.json.value.length > 0
     ) {
-      return direct.json.value;
+      const data = Buffer.from(direct.json.value, "base64");
+      const mimeType: "image/jpeg" | "image/png" =
+        data.byteLength >= 2 && data[0] === 0xff && data[1] === 0xd8 ? "image/jpeg" : "image/png";
+      return { data, mimeType, source: "http" };
     }
     const res = await this.withSessionRequest("/screenshot", "GET", undefined, opts);
     if (typeof res.json.value !== "string" || res.json.value.length === 0) {
       throw new MobileCuaError("DRIVER_UNAVAILABLE", "WDA /screenshot returned empty image payload");
     }
-    return res.json.value;
+    const data = Buffer.from(res.json.value, "base64");
+    const mimeType: "image/jpeg" | "image/png" =
+      data.byteLength >= 2 && data[0] === 0xff && data[1] === 0xd8 ? "image/jpeg" : "image/png";
+    return { data, mimeType, source: "http" };
+  }
+
+  public async screenshot(opts?: {
+    timeoutMs?: number;
+    signal?: AbortSignal;
+    preferMjpeg?: boolean;
+  }): Promise<string> {
+    const res = await this.screenshotBuffer(opts);
+    return res.data.toString("base64");
   }
 
   public async activeAppInfo(opts?: {
@@ -721,17 +941,38 @@ export class WdaHttpClient {
     };
   }
 
+  public async setOrientation(
+    orientation: "PORTRAIT" | "LANDSCAPE",
+    opts?: { timeoutMs?: number; signal?: AbortSignal },
+  ): Promise<void> {
+    await this.withSessionRequest("/orientation", "POST", { orientation }, opts);
+    this.invalidateWindowSizeCache();
+  }
+
   public async windowSize(opts?: {
     timeoutMs?: number;
     signal?: AbortSignal;
+    forceRefresh?: boolean;
   }): Promise<MobileCuaScreenSize | undefined> {
+    if (
+      !opts?.forceRefresh &&
+      this.windowSizeCacheTtlMs > 0 &&
+      this.cachedWindowSize &&
+      this.now() - this.cachedWindowSize.cachedAt < this.windowSizeCacheTtlMs
+    ) {
+      return { ...this.cachedWindowSize.size };
+    }
     try {
       const res = await this.withSessionRequest("/window/size", "GET", undefined, opts);
       const val = (res.json.value as Record<string, unknown> | undefined) ?? {};
       const width = Number(val.width);
       const height = Number(val.height);
       if (Number.isFinite(width) && width > 0 && Number.isFinite(height) && height > 0) {
-        return { width: Math.round(width), height: Math.round(height) };
+        const size: MobileCuaScreenSize = { width: Math.round(width), height: Math.round(height) };
+        if (this.windowSizeCacheTtlMs > 0) {
+          this.cachedWindowSize = { size, cachedAt: this.now() };
+        }
+        return size;
       }
       return undefined;
     } catch {
@@ -995,7 +1236,7 @@ export function buildMobileSubprocessEnv(
 export async function runSafeMobileSubprocess(
   command: string,
   args: readonly string[],
-  opts: { timeoutMs?: number; signal?: AbortSignal; maxBytes?: number } = {},
+  opts: { timeoutMs?: number; signal?: AbortSignal; maxBytes?: number; input?: string | Buffer } = {},
 ): Promise<SafeSubprocessResult> {
   const timeoutMs = Math.max(500, opts.timeoutMs ?? 15_000);
   const maxBytes = opts.maxBytes ?? MAX_CLI_OUTPUT_BYTES;
@@ -1004,9 +1245,10 @@ export async function runSafeMobileSubprocess(
   }
 
   return new Promise<SafeSubprocessResult>((resolveRun, rejectRun) => {
+    const hasInput = opts.input !== undefined;
     const child = spawn(command, [...args], {
       shell: false,
-      stdio: ["ignore", "pipe", "pipe"],
+      stdio: [hasInput ? "pipe" : "ignore", "pipe", "pipe"],
       env: buildMobileSubprocessEnv(process.env),
     });
 
@@ -1025,9 +1267,7 @@ export async function runSafeMobileSubprocess(
       if (settled) return;
       settled = true;
       cleanup();
-      if (child.pid) {
-        await killProcessTree(child.pid).catch(() => undefined);
-      }
+      await terminateChildProcessSafely(child, { killTree: killProcessTree });
       rejectRun(new MobileCuaError("DRIVER_UNAVAILABLE", reason));
     };
 
@@ -1041,6 +1281,13 @@ export async function runSafeMobileSubprocess(
     timer.unref?.();
 
     opts.signal?.addEventListener("abort", onAbort, { once: true });
+
+    if (hasInput && child.stdin) {
+      child.stdin.on("error", () => {
+        // Ignore EPIPE when child exits before consuming stdin
+      });
+      child.stdin.end(opts.input);
+    }
 
     child.stdout?.on("data", (chunk: Buffer) => {
       if (stdoutBytes + chunk.byteLength <= maxBytes) {
@@ -1139,8 +1386,23 @@ function abortableDelay(ms: number, signal?: AbortSignal): Promise<void> {
   });
 }
 
+export interface IosInstalledAppInfo {
+  bundleId: string;
+  name?: string;
+  version?: string;
+  bundleVersion?: string;
+  appClip?: boolean;
+  hidden?: boolean;
+  removable?: boolean;
+}
+
+const IOS_HID_LEFT_GUI_KEYCODE = 227;
+const IOS_HID_V_KEYCODE = 25;
+const DEFAULT_IDB_DOUBLE_TAP_STAGGER_MS = 80;
+
 /**
- * macOS `xcrun simctl` / `xcrun devicectl` / optional `idb` adapter for iOS discovery & zero-install actions.
+ * macOS `xcrun simctl` / `xcrun devicectl` / optional `idb` / optional external `axe` adapter
+ * for iOS discovery, Wi-Fi keep-alive, loopback forwarders, and zero-install actions.
  * Gracefully reports unavailable on Linux and Windows.
  */
 export class IosCliAdapter {
@@ -1148,39 +1410,148 @@ export class IosCliAdapter {
   private readonly xcrunBin: string | null;
   private readonly idbBin: string | null;
   private readonly sipsBin: string | null;
+  private readonly osascriptBin: string | null;
+  private readonly iproxyBin: string | null | undefined;
+  private readonly goIosBin: string | null | undefined;
+  private readonly axeBin: string | null;
+  private readonly findOnPath: (name: string) => string | null;
   private readonly runSubprocess: typeof runSafeMobileSubprocess;
+  private readonly keepAlive: IosCoreDeviceKeepAlive;
+  private readonly axeClientFactory?: (udid: string) => AxeServeClient | null;
+  private readonly axeClients = new Map<string, AxeServeClient>();
 
   constructor(opts: {
     platform?: NodeJS.Platform;
     xcrunBin?: string | null;
     idbBin?: string | null;
     sipsBin?: string | null;
+    osascriptBin?: string | null;
+    iproxyBin?: string | null;
+    goIosBin?: string | null;
+    axeBin?: string | null;
+    env?: NodeJS.ProcessEnv;
+    findOnPath?: (name: string) => string | null;
+    fileExists?: (path: string) => boolean;
+    keepAlive?: IosCoreDeviceKeepAlive;
+    axeClientFactory?: (udid: string) => AxeServeClient | null;
     runSubprocess?: typeof runSafeMobileSubprocess;
   } = {}) {
     this.platform = opts.platform ?? process.platform;
+    this.findOnPath = opts.findOnPath ?? findExecutableOnPath;
     this.xcrunBin =
       opts.xcrunBin !== undefined
         ? opts.xcrunBin
         : this.platform === "darwin"
-          ? findExecutableOnPath("xcrun")
+          ? this.findOnPath("xcrun")
           : null;
     this.idbBin =
       opts.idbBin !== undefined
         ? opts.idbBin
         : this.platform === "darwin"
-          ? findExecutableOnPath("idb")
+          ? this.findOnPath("idb")
           : null;
     this.sipsBin =
       opts.sipsBin !== undefined
         ? opts.sipsBin
         : this.platform === "darwin"
-          ? findExecutableOnPath("sips")
+          ? this.findOnPath("sips")
           : null;
+    this.osascriptBin =
+      opts.osascriptBin !== undefined
+        ? opts.osascriptBin
+        : this.platform === "darwin"
+          ? this.findOnPath("osascript")
+          : null;
+    this.iproxyBin = opts.iproxyBin;
+    this.goIosBin = opts.goIosBin;
+    this.axeBin = resolveExternalAxeBinary({
+      axeBin: opts.axeBin,
+      env: opts.env,
+      findOnPath: this.findOnPath,
+      fileExists: opts.fileExists,
+    });
     this.runSubprocess = opts.runSubprocess ?? runSafeMobileSubprocess;
+    this.keepAlive =
+      opts.keepAlive ??
+      new IosCoreDeviceKeepAlive({
+        platform: this.platform,
+        xcrunBin: this.xcrunBin,
+      });
+    this.axeClientFactory = opts.axeClientFactory;
   }
 
   public hasIdb(): boolean {
     return Boolean(this.idbBin);
+  }
+
+  public hasAxe(): boolean {
+    return Boolean(this.axeBin || this.axeClientFactory);
+  }
+
+  private getAxeClient(udid: string): AxeServeClient | null {
+    if (!this.hasAxe()) return null;
+    const key = udid.trim().toLowerCase();
+    const existing = this.axeClients.get(key);
+    if (existing) return existing;
+    const created = this.axeClientFactory
+      ? this.axeClientFactory(udid)
+      : this.axeBin
+        ? new AxeServeClient({
+            udid,
+            axeBin: this.axeBin,
+            platform: this.platform,
+          })
+        : null;
+    if (created) {
+      this.axeClients.set(key, created);
+    }
+    return created;
+  }
+
+  public ensureWifiKeepAlive(udid: string, opts?: { signal?: AbortSignal }): boolean {
+    return this.keepAlive.touch(udid, opts);
+  }
+
+  public async stopWifiKeepAlive(udid: string): Promise<void> {
+    await this.keepAlive.stop(udid);
+  }
+
+  public detectLoopbackForwarder(opts?: {
+    transport?: "usb" | "wireless";
+  }): DetectedIosLoopbackForwarder {
+    return detectIosLoopbackForwarder({
+      transport: opts?.transport,
+      platform: this.platform,
+      iproxyBin: this.iproxyBin,
+      goIosBin: this.goIosBin,
+      xcrunBin: this.xcrunBin,
+      findOnPath: this.findOnPath,
+    });
+  }
+
+  public startLoopbackForward(opts: {
+    udid: string;
+    localPort: number;
+    devicePort: number;
+    transport?: "usb" | "wireless";
+    signal?: AbortSignal;
+  }): IosLoopbackForwardHandle {
+    return startIosLoopbackForwarder({
+      ...opts,
+      platform: this.platform,
+      iproxyBin: this.iproxyBin,
+      goIosBin: this.goIosBin,
+      findOnPath: this.findOnPath,
+    });
+  }
+
+  public async dispose(): Promise<void> {
+    const clients = [...this.axeClients.values()];
+    this.axeClients.clear();
+    await Promise.all([
+      this.keepAlive.dispose(),
+      ...clients.map((c) => c.close().catch(() => undefined)),
+    ]);
   }
 
   public async probeAvailability(opts?: {
@@ -1692,10 +2063,95 @@ export class IosCliAdapter {
     }
   }
 
+  /**
+   * Lists installed apps on a physical iOS device via `xcrun devicectl device info apps`.
+   */
+  public async devicectlListApps(
+    udid: string,
+    opts?: { timeoutMs?: number; signal?: AbortSignal },
+  ): Promise<IosInstalledAppInfo[]> {
+    if (this.platform !== "darwin" || !this.xcrunBin) {
+      throw new MobileCuaError("DRIVER_UNAVAILABLE", "xcrun devicectl is unavailable on this host");
+    }
+    const workDir = realpathSync(mkdtempSync(join(tmpdir(), "nous-devicectl-apps-")));
+    const jsonPath = join(workDir, "apps.json");
+    try {
+      const res = await this.runSubprocess(
+        this.xcrunBin,
+        ["devicectl", "device", "info", "apps", "--device", udid, "--json-output", jsonPath],
+        { timeoutMs: opts?.timeoutMs ?? 12_000, signal: opts?.signal },
+      );
+      if (res.exitCode !== 0 || !existsSync(jsonPath)) {
+        throw new MobileCuaError(
+          "DRIVER_UNAVAILABLE",
+          `devicectl info apps failed: ${res.stderr.trim() || res.stdout.trim() || `exit ${res.exitCode}`}`,
+        );
+      }
+      const parsed = JSON.parse(readFileSync(jsonPath, "utf8")) as {
+        result?: { apps?: Array<Record<string, unknown>> };
+      };
+      const apps: IosInstalledAppInfo[] = [];
+      for (const item of parsed.result?.apps ?? []) {
+        const bundleId =
+          typeof item.bundleIdentifier === "string" ? item.bundleIdentifier.trim() : "";
+        if (!bundleId) continue;
+        apps.push({
+          bundleId,
+          ...(typeof item.name === "string" && item.name.trim() ? { name: item.name.trim() } : {}),
+          ...(typeof item.version === "string" && item.version.trim()
+            ? { version: item.version.trim() }
+            : {}),
+          ...(typeof item.bundleVersion === "string" && item.bundleVersion.trim()
+            ? { bundleVersion: item.bundleVersion.trim() }
+            : {}),
+          ...(typeof item.appClip === "boolean" ? { appClip: item.appClip } : {}),
+          ...(typeof item.hidden === "boolean" ? { hidden: item.hidden } : {}),
+          ...(typeof item.removable === "boolean" ? { removable: item.removable } : {}),
+        });
+      }
+      return apps;
+    } finally {
+      rmSync(workDir, { recursive: true, force: true });
+    }
+  }
+
+  /**
+   * Copies UTF-8 text into an iOS Simulator's pasteboard via `xcrun simctl pbcopy <udid>`.
+   */
+  public async simctlPbcopy(
+    udid: string,
+    text: string,
+    opts?: { timeoutMs?: number; signal?: AbortSignal },
+  ): Promise<void> {
+    if (!this.xcrunBin) {
+      throw new MobileCuaError("DRIVER_UNAVAILABLE", "xcrun simctl is unavailable on this host");
+    }
+    const res = await this.runSubprocess(this.xcrunBin, ["simctl", "pbcopy", udid], {
+      timeoutMs: opts?.timeoutMs ?? 8_000,
+      signal: opts?.signal,
+      input: text,
+    });
+    if (res.exitCode !== 0) {
+      throw new MobileCuaError(
+        "DRIVER_UNAVAILABLE",
+        `simctl pbcopy failed: ${res.stderr.trim() || `exit ${res.exitCode}`}`,
+      );
+    }
+  }
+
   public async idbDescribeAll(
     udid: string,
     opts?: { timeoutMs?: number; signal?: AbortSignal },
   ): Promise<unknown> {
+    const axe = this.getAxeClient(udid);
+    if (axe && axe.isAvailable()) {
+      try {
+        return await axe.describeAll(opts);
+      } catch (err) {
+        if (opts?.signal?.aborted) throw err;
+        // Transparent fallback to idb below
+      }
+    }
     if (!this.idbBin) {
       throw new MobileCuaError("DRIVER_UNAVAILABLE", "idb is unavailable on this host");
     }
@@ -1719,6 +2175,15 @@ export class IosCliAdapter {
     y: number,
     opts?: { durationSec?: number; timeoutMs?: number; signal?: AbortSignal },
   ): Promise<void> {
+    const axe = this.getAxeClient(udid);
+    if (axe && axe.isAvailable()) {
+      try {
+        await axe.tap(x, y, opts);
+        return;
+      } catch (err) {
+        if (opts?.signal?.aborted) throw err;
+      }
+    }
     if (!this.idbBin) {
       throw new MobileCuaError("DRIVER_UNAVAILABLE", "idb is unavailable on this host");
     }
@@ -1751,9 +2216,43 @@ export class IosCliAdapter {
     y: number,
     opts?: { delayMs?: number; timeoutMs?: number; signal?: AbortSignal },
   ): Promise<void> {
-    await this.idbTap(udid, x, y, opts);
-    await abortableDelay(Math.max(0, opts?.delayMs ?? 60), opts?.signal);
-    await this.idbTap(udid, x, y, opts);
+    const axe = this.getAxeClient(udid);
+    if (axe && axe.isAvailable()) {
+      try {
+        await axe.doubleTap(x, y, opts);
+        return;
+      } catch (err) {
+        if (opts?.signal?.aborted) throw err;
+      }
+    }
+    if (opts?.delayMs !== undefined) {
+      await this.idbTap(udid, x, y, opts);
+      await abortableDelay(Math.max(0, opts.delayMs), opts.signal);
+      await this.idbTap(udid, x, y, opts);
+      return;
+    }
+    // Tighten default double-tap: overlap the second cold idb invocation after a short stagger
+    // so both touches arrive within iOS's ~300ms double-tap window while staying deterministic on fast runners.
+    const firstTap = this.idbTap(udid, x, y, opts);
+    let firstDone = false;
+    const trackedFirst = firstTap.finally(() => {
+      firstDone = true;
+    });
+    await Promise.race([
+      trackedFirst.catch(() => undefined),
+      abortableDelay(DEFAULT_IDB_DOUBLE_TAP_STAGGER_MS, opts?.signal),
+    ]);
+    if (opts?.signal?.aborted) {
+      await trackedFirst.catch(() => undefined);
+      throw new MobileCuaError("DRIVER_UNAVAILABLE", "Mobile action aborted");
+    }
+    const secondTap = this.idbTap(udid, x, y, opts);
+    if (firstDone) {
+      await trackedFirst;
+      await secondTap;
+    } else {
+      await Promise.all([trackedFirst, secondTap]);
+    }
   }
 
   public async idbSwipe(
@@ -1764,6 +2263,15 @@ export class IosCliAdapter {
     y2: number,
     opts?: { durationSec?: number; timeoutMs?: number; signal?: AbortSignal },
   ): Promise<void> {
+    const axe = this.getAxeClient(udid);
+    if (axe && axe.isAvailable()) {
+      try {
+        await axe.swipe(x1, y1, x2, y2, opts);
+        return;
+      } catch (err) {
+        if (opts?.signal?.aborted) throw err;
+      }
+    }
     if (!this.idbBin) {
       throw new MobileCuaError("DRIVER_UNAVAILABLE", "idb is unavailable on this host");
     }
@@ -1792,11 +2300,76 @@ export class IosCliAdapter {
     }
   }
 
+  private async triggerSimulatorPaste(
+    udid: string,
+    opts?: { timeoutMs?: number; signal?: AbortSignal },
+  ): Promise<void> {
+    const axe = this.getAxeClient(udid);
+    if (axe && axe.isAvailable()) {
+      try {
+        await axe.keyCombo([IOS_HID_LEFT_GUI_KEYCODE], IOS_HID_V_KEYCODE, opts);
+        return;
+      } catch (err) {
+        if (opts?.signal?.aborted) throw err;
+      }
+    }
+    if (this.idbBin) {
+      const comboRes = await this.runSubprocess(
+        this.idbBin,
+        [
+          "ui",
+          "key-combo",
+          "--udid",
+          udid,
+          String(IOS_HID_LEFT_GUI_KEYCODE),
+          String(IOS_HID_V_KEYCODE),
+        ],
+        { timeoutMs: opts?.timeoutMs ?? 8_000, signal: opts?.signal },
+      ).catch(() => null);
+      if (comboRes && comboRes.exitCode === 0) {
+        return;
+      }
+    }
+    if (this.platform === "darwin" && this.osascriptBin) {
+      const osaRes = await this.runSubprocess(
+        this.osascriptBin,
+        ["-e", 'tell application "System Events" to keystroke "v" using command down'],
+        { timeoutMs: opts?.timeoutMs ?? 8_000, signal: opts?.signal },
+      );
+      if (osaRes.exitCode === 0) {
+        return;
+      }
+      throw new MobileCuaError(
+        "DRIVER_UNAVAILABLE",
+        `Simulator Cmd+V paste failed: ${osaRes.stderr.trim() || `exit ${osaRes.exitCode}`}`,
+      );
+    }
+    throw new MobileCuaError(
+      "DRIVER_UNAVAILABLE",
+      "Simulator Cmd+V paste fallback unavailable after simctl pbcopy",
+    );
+  }
+
   public async idbTypeText(
     udid: string,
     text: string,
     opts?: { timeoutMs?: number; signal?: AbortSignal },
   ): Promise<void> {
+    const axe = this.getAxeClient(udid);
+    if (axe && axe.isAvailable()) {
+      try {
+        await axe.typeText(text, opts);
+        return;
+      } catch (err) {
+        if (opts?.signal?.aborted) throw err;
+      }
+    }
+    // `idb ui text` drops non-ASCII / CJK / Unicode characters: use `xcrun simctl pbcopy` + Cmd+V paste!
+    if (/[^\x00-\x7F]/.test(text) && this.xcrunBin) {
+      await this.simctlPbcopy(udid, text, opts);
+      await this.triggerSimulatorPaste(udid, opts);
+      return;
+    }
     if (!this.idbBin) {
       throw new MobileCuaError("DRIVER_UNAVAILABLE", "idb is unavailable on this host");
     }
@@ -1820,6 +2393,15 @@ export class IosCliAdapter {
     button: IosIdbButton,
     opts?: { timeoutMs?: number; signal?: AbortSignal },
   ): Promise<void> {
+    const axe = this.getAxeClient(udid);
+    if (axe && axe.isAvailable()) {
+      try {
+        await axe.pressButton(button, opts);
+        return;
+      } catch (err) {
+        if (opts?.signal?.aborted) throw err;
+      }
+    }
     if (!this.idbBin) {
       throw new MobileCuaError("DRIVER_UNAVAILABLE", "idb is unavailable on this host");
     }
@@ -1841,14 +2423,23 @@ export class IosCliAdapter {
     keycode: number,
     opts?: { timeoutMs?: number; signal?: AbortSignal },
   ): Promise<void> {
-    if (!this.idbBin) {
-      throw new MobileCuaError("DRIVER_UNAVAILABLE", "idb is unavailable on this host");
-    }
     if (!Number.isInteger(keycode) || keycode <= 0) {
       throw new MobileCuaError(
         "UNSUPPORTED_ACTION",
         `Invalid HID keycode for idb ui key: ${String(keycode)}`,
       );
+    }
+    const axe = this.getAxeClient(udid);
+    if (axe && axe.isAvailable()) {
+      try {
+        await axe.pressKey(keycode, opts);
+        return;
+      } catch (err) {
+        if (opts?.signal?.aborted) throw err;
+      }
+    }
+    if (!this.idbBin) {
+      throw new MobileCuaError("DRIVER_UNAVAILABLE", "idb is unavailable on this host");
     }
     const res = await this.runSubprocess(
       this.idbBin,
