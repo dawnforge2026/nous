@@ -1,7 +1,399 @@
-import { assertNoSecrets } from "@nous/knowledge";
-import type { SkillDraft } from "@nous/protocol";
+import {
+  assertNoSecrets,
+  tokenizeBilingualText,
+  type KnowledgeSearchHit,
+  type LoadedSkill,
+} from "@nous/knowledge";
+import type { SessionSearchHit } from "@nous/core-engine";
 import type { HubContext } from "../context.js";
-import { extractFirstNonHeadingParagraph } from "../utils/http-helpers.js";
+import { extractFirstNonHeadingParagraph, truncateToUtf8Bytes } from "../utils/http-helpers.js";
+
+const KNOWLEDGE_SEARCH_MAX_RESPONSE_BYTES = 6144;
+const SKILL_SLICE_MAX_BYTES = 8192;
+
+interface CompactSearchSkillItem {
+  name: string;
+  description: string;
+  path: string;
+  source?: string;
+  referenceCount?: number;
+  matchedReferences?: string[];
+  score: number;
+  matchedTerms: string[];
+}
+
+function truncateChars(text: string, maxChars: number): string {
+  if (text.length <= maxChars) return text;
+  return maxChars <= 3 ? text.slice(0, maxChars) : `${text.slice(0, maxChars - 3)}...`;
+}
+
+function compactKnowledgeSearchPayload(input: {
+  scope: "bot" | "workstream" | "all";
+  hits: SessionSearchHit[];
+  skills: CompactSearchSkillItem[];
+  knowledgeHits: KnowledgeSearchHit[];
+}): {
+  scope: "bot" | "workstream" | "all";
+  hits: SessionSearchHit[];
+  skills: CompactSearchSkillItem[];
+  knowledgeHits: KnowledgeSearchHit[];
+  truncated?: boolean;
+} {
+  let hits = input.hits.map((h) => ({ ...h }));
+  let skills = input.skills.map((s) => ({ ...s }));
+  let knowledgeHits = input.knowledgeHits.map((k) => ({ ...k }));
+
+  const measure = (truncated?: boolean) =>
+    Buffer.byteLength(
+      JSON.stringify({
+        scope: input.scope,
+        hits,
+        skills,
+        knowledgeHits,
+        ...(truncated ? { truncated: true } : {}),
+      }),
+      "utf-8",
+    );
+
+  if (measure() <= KNOWLEDGE_SEARCH_MAX_RESPONSE_BYTES) {
+    return { scope: input.scope, hits, skills, knowledgeHits };
+  }
+
+  // Pass 1: trim verbose session hit content & snippets while preserving all top-ranked hits
+  const passLimits: Array<{
+    hitContent: number;
+    hitSnippet: number;
+    khSnippet: number;
+    skillDesc: number;
+    dropKhDesc: boolean;
+  }> = [
+    { hitContent: 220, hitSnippet: 180, khSnippet: 160, skillDesc: 160, dropKhDesc: false },
+    { hitContent: 120, hitSnippet: 120, khSnippet: 110, skillDesc: 110, dropKhDesc: true },
+    { hitContent: 64, hitSnippet: 80, khSnippet: 80, skillDesc: 80, dropKhDesc: true },
+  ];
+
+  for (const cfg of passLimits) {
+    hits = hits.map((h) => ({
+      ...h,
+      content: truncateChars(h.content, cfg.hitContent),
+      snippet: truncateChars(h.snippet, cfg.hitSnippet),
+    }));
+    knowledgeHits = knowledgeHits.map((k) => {
+      const next: KnowledgeSearchHit = {
+        ...k,
+        snippet: truncateChars(k.snippet, cfg.khSnippet),
+        matchedTerms: k.matchedTerms.slice(0, 6),
+      };
+      if (cfg.dropKhDesc) {
+        delete next.description;
+      } else if (next.description) {
+        next.description = truncateChars(next.description, cfg.khSnippet);
+      }
+      return next;
+    });
+    skills = skills.map((s) => ({
+      ...s,
+      description: truncateChars(s.description, cfg.skillDesc),
+      matchedTerms: s.matchedTerms.slice(0, 6),
+    }));
+    if (measure(true) <= KNOWLEDGE_SEARCH_MAX_RESPONSE_BYTES) {
+      return { scope: input.scope, hits, skills, knowledgeHits, truncated: true };
+    }
+  }
+
+  // Pass 2: trim lowest-ranked tail entries cleanly until strictly <= 6144 UTF-8 bytes
+  while (measure(true) > KNOWLEDGE_SEARCH_MAX_RESPONSE_BYTES) {
+    const largest = Math.max(hits.length, knowledgeHits.length, skills.length);
+    if (largest === 0) break;
+    if (hits.length >= knowledgeHits.length && hits.length >= skills.length && hits.length > 0) {
+      hits.pop();
+    } else if (knowledgeHits.length >= skills.length && knowledgeHits.length > 0) {
+      knowledgeHits.pop();
+    } else if (skills.length > 0) {
+      skills.pop();
+    } else {
+      break;
+    }
+  }
+
+  return { scope: input.scope, hits, skills, knowledgeHits, truncated: true };
+}
+
+function levenshteinDistance(a: string, b: string): number {
+  const m = a.length;
+  const n = b.length;
+  if (m === 0) return n;
+  if (n === 0) return m;
+  const prev = new Array<number>(n + 1);
+  const curr = new Array<number>(n + 1);
+  for (let j = 0; j <= n; j += 1) prev[j] = j;
+  for (let i = 1; i <= m; i += 1) {
+    curr[0] = i;
+    for (let j = 1; j <= n; j += 1) {
+      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+      curr[j] = Math.min(prev[j]! + 1, curr[j - 1]! + 1, prev[j - 1]! + cost);
+    }
+    for (let j = 0; j <= n; j += 1) prev[j] = curr[j]!;
+  }
+  return prev[n]!;
+}
+
+function findClosestSkillNames(
+  queryName: string,
+  candidates: ReadonlyArray<{ name: string; description: string }>,
+  maxResults = 3,
+): string[] {
+  const qLower = queryName.trim().toLowerCase();
+  if (!qLower || candidates.length === 0) return [];
+  const qTokens = new Set(tokenizeBilingualText(qLower).tokens);
+
+  const scored: Array<{ name: string; score: number }> = [];
+  for (const cand of candidates) {
+    const cLower = cand.name.toLowerCase();
+    const dist = levenshteinDistance(qLower, cLower);
+    const maxLen = Math.max(qLower.length, cLower.length, 1);
+    const editSim = Math.max(0, 1 - dist / maxLen);
+
+    const candTokens = tokenizeBilingualText(`${cand.name} ${cand.description}`).tokens;
+    let overlap = 0;
+    for (const tok of candTokens) {
+      if (qTokens.has(tok)) overlap += 1;
+    }
+    const tokenSim = qTokens.size > 0 ? Math.min(1, overlap / qTokens.size) : 0;
+    const prefixBonus =
+      cLower.startsWith(qLower) || qLower.startsWith(cLower) || cLower.includes(qLower) ? 0.35 : 0;
+    const score = editSim * 0.6 + tokenSim * 0.4 + prefixBonus;
+    if (score >= 0.25) {
+      scored.push({ name: cand.name, score });
+    }
+  }
+
+  scored.sort((a, b) => b.score - a.score || a.name.localeCompare(b.name));
+  return scored.slice(0, maxResults).map((s) => s.name);
+}
+
+interface MarkdownSection {
+  heading: string;
+  content: string;
+}
+
+function splitMarkdownSections(body: string): MarkdownSection[] {
+  const lines = body.replace(/\r\n/g, "\n").split("\n");
+  const sections: MarkdownSection[] = [];
+  let currentHeading = "";
+  let currentLines: string[] = [];
+
+  for (const line of lines) {
+    const headingMatch = /^#{1,6}\s+(.+?)\s*#*\s*$/.exec(line.trim());
+    if (headingMatch?.[1]) {
+      if (currentLines.length > 0 || currentHeading) {
+        sections.push({
+          heading: currentHeading,
+          content: currentLines.join("\n").trim(),
+        });
+      }
+      currentHeading = headingMatch[1].trim();
+      currentLines = [line];
+    } else {
+      currentLines.push(line);
+    }
+  }
+  if (currentLines.length > 0 || currentHeading) {
+    sections.push({
+      heading: currentHeading,
+      content: currentLines.join("\n").trim(),
+    });
+  }
+  return sections.filter((s) => s.content.length > 0);
+}
+
+function scoreTextForQuery(text: string, queryLower: string, queryTokens: readonly string[]): number {
+  if (!text) return 0;
+  const lower = text.toLowerCase();
+  let score = 0;
+  const textTokens = new Set(tokenizeBilingualText(lower).tokens);
+  for (const qt of queryTokens) {
+    if (textTokens.has(qt) || (qt.length >= 2 && lower.includes(qt))) {
+      score += 2;
+    }
+  }
+  if (queryLower.length >= 2 && lower.includes(queryLower)) {
+    score += 5;
+  }
+  return score;
+}
+
+function extractBestExcerpt(content: string, queryLower: string, queryTokens: readonly string[], maxBytes: number): string {
+  const clean = content.replace(/\r\n/g, "\n").trim();
+  if (!clean) return "";
+  if (Buffer.byteLength(clean, "utf-8") <= maxBytes) return clean;
+
+  const sections = splitMarkdownSections(clean);
+  if (sections.length > 1) {
+    const ranked = sections
+      .map((sec, idx) => ({
+        sec,
+        idx,
+        score:
+          scoreTextForQuery(sec.heading, queryLower, queryTokens) * 2 +
+          scoreTextForQuery(sec.content, queryLower, queryTokens),
+      }))
+      .sort((a, b) => b.score - a.score || a.idx - b.idx);
+    const chosen: string[] = [];
+    let used = 0;
+    for (const item of ranked) {
+      if (item.score <= 0 && chosen.length > 0) break;
+      const piece =
+        Buffer.byteLength(item.sec.content, "utf-8") <= maxBytes - used
+          ? item.sec.content
+          : truncateToUtf8Bytes(item.sec.content, Math.max(64, maxBytes - used));
+      const pieceBytes = Buffer.byteLength(piece, "utf-8") + (chosen.length > 0 ? 2 : 0);
+      if (used + pieceBytes <= maxBytes || chosen.length === 0) {
+        chosen.push(piece);
+        used += pieceBytes;
+      }
+      if (used >= maxBytes * 0.9) break;
+    }
+    if (chosen.length > 0) {
+      return truncateToUtf8Bytes(chosen.join("\n\n"), maxBytes);
+    }
+  }
+
+  return truncateToUtf8Bytes(clean, maxBytes);
+}
+
+function buildSlicedSkillPayload(
+  skill: LoadedSkill,
+  opts: {
+    query?: string;
+    section?: string;
+    loadRef: (refPath: string) => { path: string; content: string } | null;
+    maxBytes?: number;
+  },
+): {
+  body: string;
+  matchedReferences: Array<{ path: string; excerpt: string }>;
+  referenceCount: number;
+  sliced: true;
+} {
+  const maxBytes = Math.max(512, Math.min(SKILL_SLICE_MAX_BYTES, opts.maxBytes ?? SKILL_SLICE_MAX_BYTES));
+  const queryText = (opts.query ?? "").trim();
+  const sectionText = (opts.section ?? "").trim();
+  const queryLower = queryText.toLowerCase();
+  const queryTokens = queryText ? tokenizeBilingualText(queryText).tokens : [];
+  const sectionLower = sectionText.toLowerCase();
+  const sectionTokens = sectionText ? tokenizeBilingualText(sectionText).tokens : [];
+
+  const sections = splitMarkdownSections(skill.body);
+  let selectedSections: MarkdownSection[];
+
+  if (sectionText) {
+    const scored = sections
+      .map((sec, idx) => ({
+        sec,
+        idx,
+        score:
+          (sec.heading.toLowerCase().includes(sectionLower) ? 20 : 0) +
+          scoreTextForQuery(sec.heading, sectionLower, sectionTokens) * 3 +
+          (queryText ? scoreTextForQuery(sec.content, queryLower, queryTokens) : 0),
+      }))
+      .filter((s) => s.score > 0)
+      .sort((a, b) => b.score - a.score || a.idx - b.idx);
+    selectedSections = scored.length > 0 ? scored.map((s) => s.sec) : sections.slice(0, 2);
+  } else if (queryText) {
+    const scored = sections
+      .map((sec, idx) => ({
+        sec,
+        idx,
+        score:
+          scoreTextForQuery(sec.heading, queryLower, queryTokens) * 2.5 +
+          scoreTextForQuery(sec.content, queryLower, queryTokens),
+      }))
+      .sort((a, b) => b.score - a.score || a.idx - b.idx);
+    const matching = scored.filter((s) => s.score > 0);
+    selectedSections = matching.length > 0 ? matching.map((s) => s.sec) : sections.slice(0, 2);
+  } else {
+    selectedSections = sections;
+  }
+
+  // Reserve room for up to 2 reference excerpts when `query` is provided and skill has references
+  const matchedReferences: Array<{ path: string; excerpt: string }> = [];
+  let refBudget = 0;
+  if (queryText && skill.references.length > 0) {
+    // Score reference paths first so 1,000+ ref skills never read every file on disk
+    const pathCandidates = skill.references
+      .map((refPath) => ({
+        refPath,
+        pathScore: scoreTextForQuery(refPath, queryLower, queryTokens),
+      }))
+      .sort((a, b) => b.pathScore - a.pathScore || a.refPath.localeCompare(b.refPath));
+
+    const toInspect = pathCandidates.slice(0, 6);
+    const scoredRefs: Array<{ path: string; content: string; score: number }> = [];
+    for (const cand of toInspect) {
+      try {
+        const loaded = opts.loadRef(cand.refPath);
+        if (!loaded || !loaded.content.trim()) continue;
+        const contentScore = scoreTextForQuery(loaded.content, queryLower, queryTokens);
+        const totalScore = cand.pathScore * 3 + contentScore;
+        if (totalScore > 0) {
+          scoredRefs.push({ path: loaded.path, content: loaded.content, score: totalScore });
+        }
+      } catch {
+        // skip unreadable/secret-guarded reference
+      }
+    }
+    scoredRefs.sort((a, b) => b.score - a.score || a.path.localeCompare(b.path));
+    const topRefs = scoredRefs.slice(0, 2);
+    if (topRefs.length > 0) {
+      refBudget = Math.floor(maxBytes * 0.45);
+      const perRefBudget = Math.max(256, Math.floor(refBudget / topRefs.length));
+      for (const ref of topRefs) {
+        matchedReferences.push({
+          path: ref.path,
+          excerpt: extractBestExcerpt(ref.content, queryLower, queryTokens, perRefBudget),
+        });
+      }
+    }
+  }
+
+  const refBytesUsed = matchedReferences.reduce(
+    (sum, r) => sum + Buffer.byteLength(r.path + r.excerpt, "utf-8") + 32,
+    0,
+  );
+  const bodyBudget = Math.max(512, maxBytes - refBytesUsed);
+
+  const keptBodyParts: string[] = [];
+  let usedBodyBytes = 0;
+  for (const sec of selectedSections) {
+    const sepBytes = keptBodyParts.length > 0 ? 2 : 0;
+    const remaining = bodyBudget - usedBodyBytes - sepBytes;
+    if (remaining <= 48) break;
+    const secBytes = Buffer.byteLength(sec.content, "utf-8");
+    if (secBytes <= remaining) {
+      keptBodyParts.push(sec.content);
+      usedBodyBytes += sepBytes + secBytes;
+    } else if (keptBodyParts.length === 0) {
+      keptBodyParts.push(truncateToUtf8Bytes(sec.content, remaining));
+      usedBodyBytes += sepBytes + remaining;
+      break;
+    } else {
+      break;
+    }
+  }
+
+  const body =
+    keptBodyParts.length > 0
+      ? keptBodyParts.join("\n\n")
+      : truncateToUtf8Bytes(skill.body, bodyBudget);
+
+  return {
+    body,
+    matchedReferences,
+    referenceCount: skill.references.length,
+    sliced: true,
+  };
+}
 
 /**
  * Registers the 5 `core` MCP tools:
@@ -139,38 +531,46 @@ export function registerKnowledgeCoreMcpTools(ctx: HubContext): void {
         });
       }
 
-      const knowledgeHits = ctx.knowledge.searchKnowledgeIndex(query, skillBotTarget, { limit });
+      const useScopeAll = !isL0 && scope === "all" && !explicitBotId;
+      const knowledgeHits = ctx.knowledge.searchKnowledgeIndex(query, skillBotTarget, {
+        limit,
+        ...(useScopeAll ? { scopeAll: true } : {}),
+      });
       const skillIndexByName = new Map(
-        ctx.knowledge.listSkillIndex(skillBotTarget).map((entry) => [entry.name, entry]),
+        ctx.knowledge.listSkillIndex(useScopeAll ? undefined : skillBotTarget).map((entry) => [
+          entry.name,
+          entry,
+        ]),
       );
-      const skills = knowledgeHits
+      const skills: CompactSearchSkillItem[] = knowledgeHits
         .filter((h) => h.kind === "skill")
         .map((h) => {
           const indexEntry = skillIndexByName.get(h.name);
           const resolvedSource = indexEntry?.source ?? h.source;
+          const refCount = h.referenceCount ?? indexEntry?.referenceCount ?? indexEntry?.references?.length;
           return {
             name: h.name,
             description: indexEntry?.description ?? h.description ?? h.snippet,
             path: indexEntry?.path ?? h.path ?? "",
             ...(resolvedSource ? { source: resolvedSource } : {}),
-            ...(indexEntry?.references ? { references: indexEntry.references } : {}),
-            ...(indexEntry?.referenceCount !== undefined
-              ? { referenceCount: indexEntry.referenceCount }
+            ...(refCount !== undefined && refCount > 0 ? { referenceCount: refCount } : {}),
+            ...(h.matchedReferences && h.matchedReferences.length > 0
+              ? { matchedReferences: h.matchedReferences.slice(0, 3) }
               : {}),
             score: h.score,
             matchedTerms: h.matchedTerms,
           };
         });
-      return { scope, hits, skills, knowledgeHits };
+      return compactKnowledgeSearchPayload({ scope, hits, skills, knowledgeHits });
     },
   );
 
-  // L0: Progressive on-demand L3 skill & reference loader (supports `references/*.md`)
+  // L0: Progressive on-demand L3 skill & reference loader (supports `references/*.md`, aliases, query/section slicing, didYouMean)
   ctx.tools.registerTool(
     {
       name: "nous_knowledge_load_skill",
       description:
-        "Load full SKILL.md body (+ scripts[] and references[]) or a specific on-demand reference file (`reference`) for a skill.",
+        "Load full SKILL.md body (+ scripts[] and references[]), a specific on-demand reference file (`reference`), or query/section-sliced excerpts (`query`, `section`) for large skills. Accepts `name`, `skillName`, `skill`, `skill_name`, or `skillId`.",
       level: "L0",
       group: "core",
       inputSchema: {
@@ -178,17 +578,32 @@ export function registerKnowledgeCoreMcpTools(ctx: HubContext): void {
         properties: {
           name: { type: "string" },
           skillName: { type: "string", description: "Optional alias for `name`." },
+          skill: { type: "string", description: "Optional alias for `name`." },
+          skill_name: { type: "string", description: "Optional alias for `name`." },
+          skillId: { type: "string", description: "Optional alias for `name`." },
           reference: { type: "string" },
+          query: {
+            type: "string",
+            description:
+              "Optional query to return only the most relevant SKILL.md sections plus up to 2 top-matching references/*.md excerpts (<= 8192 bytes).",
+          },
+          section: {
+            type: "string",
+            description: "Optional heading/section filter to slice SKILL.md.",
+          },
         },
-        required: ["name"],
       },
     },
     async (args, toolCtx) => {
-      const name = String(args.name ?? args.skillName ?? "").trim();
+      const name = String(
+        args.name ?? args.skillName ?? args.skill ?? args.skill_name ?? args.skillId ?? "",
+      ).trim();
       if (!name) {
         throw new Error('INVALID_ARGUMENT: Parameter "name" is required.');
       }
       const refPath = typeof args.reference === "string" ? args.reference.trim() : "";
+      const query = typeof args.query === "string" ? args.query.trim() : "";
+      const section = typeof args.section === "string" ? args.section.trim() : "";
       const target = ctx.services.knowledge.resolveSessionBotTarget(toolCtx.sessionId);
       if (!ctx.services.knowledge.isSkillAllowedForBotTarget(name, target)) {
         throw new Error(
@@ -201,7 +616,29 @@ export function registerKnowledgeCoreMcpTools(ctx: HubContext): void {
         return { found: true, name: ref.skillName, path: ref.path, content: ref.content };
       }
       const skill = ctx.knowledge.loadSkill(name, target);
-      if (!skill) return { found: false };
+      if (!skill) {
+        const available = ctx.knowledge.listSkillIndex(target);
+        const didYouMean = findClosestSkillNames(name, available, 3);
+        return { found: false, name, didYouMean };
+      }
+      if (query || section) {
+        const sliced = buildSlicedSkillPayload(skill, {
+          query: query || undefined,
+          section: section || undefined,
+          loadRef: (rp) => ctx.knowledge.loadSkillReference(skill.name, rp, target),
+        });
+        return {
+          found: true,
+          name: skill.name,
+          description: skill.description,
+          body: sliced.body,
+          scripts: skill.scripts,
+          referenceCount: sliced.referenceCount,
+          matchedReferences: sliced.matchedReferences,
+          sliced: sliced.sliced,
+          source: skill.source,
+        };
+      }
       return {
         found: true,
         name: skill.name,
@@ -209,6 +646,7 @@ export function registerKnowledgeCoreMcpTools(ctx: HubContext): void {
         body: skill.body,
         scripts: skill.scripts,
         references: skill.references,
+        referenceCount: skill.references.length,
         source: skill.source,
       };
     },

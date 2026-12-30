@@ -81,11 +81,11 @@ describe("SQLite v40 migration: projects.worktree_pool_root, worktrees.worktree_
     const freshPath = makeTempDbPath("nous-v40-fresh");
     const coreDb = new CoreDatabase(freshPath);
     cleanups.push(() => coreDb.close());
-    expect(SCHEMA_VERSION).toBe(40);
+    expect(SCHEMA_VERSION).toBeGreaterThanOrEqual(40);
     const versionRow = coreDb.db
       .prepare("SELECT value FROM schema_meta WHERE key = 'schema_version'")
       .get() as { value: string };
-    expect(Number(versionRow.value)).toBe(40);
+    expect(Number(versionRow.value)).toBe(SCHEMA_VERSION);
   });
 
   it("persists project worktreePoolRoot, worktree worktreePoolSlot, and node acpWarmPool diagnostics across reopen", () => {

@@ -28,8 +28,9 @@ import { applyMigrationV37 } from "./migrations/v37-tags-and-bookmarks.js";
 import { applyMigrationV38 } from "./migrations/v38-workflow-runs.js";
 import { applyMigrationV39 } from "./migrations/v39-workflow-v2.js";
 import { applyMigrationV40 } from "./migrations/v40-project-worktree-pool.js";
+import { applyMigrationV41 } from "./migrations/v41-memory-pack-scope.js";
 
-export const SCHEMA_VERSION = 40;
+export const SCHEMA_VERSION = 41;
 
 export const CORE_SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -933,6 +934,8 @@ export class CoreDatabase {
     applyMigrationV39(this.db);
     // Idempotent v40 migration: projects.worktree_pool_root & worktrees.worktree_pool_slot for pooled worktree lifecycle
     applyMigrationV40(this.db);
+    // Idempotent v41 migration: Knowledge & Memory OS v2 pack scope support in memory_card_stats
+    applyMigrationV41(this.db);
 
     this.db
       .prepare("INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('schema_version', ?)")

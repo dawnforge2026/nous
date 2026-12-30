@@ -46,6 +46,153 @@ export const InvariantEntrySchema = z.object({
 });
 export type InvariantEntry = z.infer<typeof InvariantEntrySchema>;
 
+export const SAFE_REGEX_MAX_CHARS = 200;
+
+/**
+ * Validates that a user/frontmatter regex pattern is syntactically valid and free of
+ * common catastrophic backtracking constructs (nested quantifiers, backreferences, lookbehind bombs).
+ */
+export function isSafeRegexPattern(raw: string, maxLen = SAFE_REGEX_MAX_CHARS): boolean {
+  const pattern = raw.trim();
+  if (!pattern || pattern.length > maxLen) return false;
+  // Reject backreferences (\1 .. \9) which can cause exponential backtracking
+  if (/\\[1-9]/.test(pattern)) return false;
+  // Reject lookbehinds (?<= / ?<!) and oversized explicit repetition bounds {100,}
+  if (/\(\?<[=!]/.test(pattern)) return false;
+  const braceMatches = pattern.matchAll(/\{(\d+)(?:,(\d*))?\}/g);
+  for (const m of braceMatches) {
+    const low = Number(m[1]);
+    const high = m[2] !== undefined && m[2] !== "" ? Number(m[2]) : low;
+    if (!Number.isFinite(low) || low > 64 || (Number.isFinite(high) && high > 64)) {
+      return false;
+    }
+  }
+  // Reject adjacent quantifiers like ++, *+, **, {1,5}+
+  if (/(?:[*+]|\{\d+,\d*\})\s*[*+]/.test(pattern)) return false;
+  // Track group nesting to reject quantified groups containing any inner quantifier or alternation repetition
+  const stack: Array<{ hasQuantifier: boolean; hasAlternation: boolean }> = [];
+  let inCharClass = false;
+  for (let i = 0; i < pattern.length; i += 1) {
+    const ch = pattern[i]!;
+    if (ch === "\\") {
+      i += 1;
+      continue;
+    }
+    if (inCharClass) {
+      if (ch === "]") inCharClass = false;
+      continue;
+    }
+    if (ch === "[") {
+      inCharClass = true;
+      continue;
+    }
+    if (ch === "(") {
+      stack.push({ hasQuantifier: false, hasAlternation: false });
+      continue;
+    }
+    if (ch === "|") {
+      if (stack.length > 0) {
+        stack[stack.length - 1]!.hasAlternation = true;
+      }
+      continue;
+    }
+    if (ch === ")") {
+      const group = stack.pop();
+      const next = pattern[i + 1];
+      const isQuantified = next === "+" || next === "*" || next === "{";
+      if (group && isQuantified && (group.hasQuantifier || group.hasAlternation)) {
+        return false;
+      }
+      if (group && (group.hasQuantifier || isQuantified) && stack.length > 0) {
+        stack[stack.length - 1]!.hasQuantifier = true;
+      }
+      continue;
+    }
+    if (ch === "+" || ch === "*" || ch === "{") {
+      if (stack.length > 0) {
+        stack[stack.length - 1]!.hasQuantifier = true;
+      }
+    }
+  }
+  try {
+    new RegExp(pattern, "i");
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function compileSafeRegex(pattern: string, flags = "i"): RegExp | null {
+  if (!isSafeRegexPattern(pattern)) return null;
+  try {
+    return new RegExp(pattern.trim(), flags);
+  } catch {
+    return null;
+  }
+}
+
+export const MEMORY_CARD_SCOPES = ["global", "project", "pack", "bot"] as const;
+export const MemoryCardScopeSchema = z.enum(MEMORY_CARD_SCOPES);
+export type MemoryCardScope = z.infer<typeof MemoryCardScopeSchema>;
+
+export const MEMORY_CARD_CATEGORIES = ["preference", "env", "map", "pitfall"] as const;
+export const MemoryCardCategorySchema = z.enum(MEMORY_CARD_CATEGORIES);
+export type MemoryCardCategory = z.infer<typeof MemoryCardCategorySchema>;
+
+export const MEMORY_CARD_PATH_GLOB_MAX_CHARS = 128;
+
+const SAFE_MEMORY_PATH_GLOB_CHARS_RE = /^[A-Za-z0-9._/*?[\]{}-]+$/;
+const MEMORY_PATH_TRAVERSAL_RE = /(?:^|\/)\.\.(?:\/|$)/;
+const WINDOWS_DRIVE_PREFIX_RE = /^[A-Za-z]:/;
+
+/**
+ * Validates that a memory card `pathGlobs` entry is a safe relative glob pattern
+ * (e.g. `apps/web/**`, `packages/protocol/**`) with zero path traversal or absolute prefixes.
+ */
+export function isSafeMemoryPathGlob(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > MEMORY_CARD_PATH_GLOB_MAX_CHARS) return false;
+  if (trimmed.startsWith("/") || trimmed.startsWith("\\") || trimmed.startsWith("~")) return false;
+  if (WINDOWS_DRIVE_PREFIX_RE.test(trimmed)) return false;
+  if (trimmed.includes("\\") || trimmed.includes("\0")) return false;
+  if (!SAFE_MEMORY_PATH_GLOB_CHARS_RE.test(trimmed)) return false;
+  if (MEMORY_PATH_TRAVERSAL_RE.test(trimmed)) return false;
+  return true;
+}
+
+export const MemoryCardPathGlobSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .max(MEMORY_CARD_PATH_GLOB_MAX_CHARS)
+  .refine(
+    isSafeMemoryPathGlob,
+    "pathGlob must be a safe relative glob pattern without '..' or absolute prefix",
+  );
+
+export const SkillInjectModeSchema = z.enum(["hint", "summary", "full"]);
+export type SkillInjectMode = z.infer<typeof SkillInjectModeSchema>;
+
+export const SkillTriggersSchema = z.object({
+  keywords: z.array(z.string().trim().min(1).max(128)).max(32).optional(),
+  fileGlobs: z.array(MemoryCardPathGlobSchema).max(16).optional(),
+  errorPatterns: z
+    .array(
+      z
+        .string()
+        .trim()
+        .min(1)
+        .max(SAFE_REGEX_MAX_CHARS)
+        .refine(isSafeRegexPattern, "Invalid or unsafe errorPatterns regex"),
+    )
+    .max(16)
+    .optional(),
+  commands: z.array(z.string().trim().min(1).max(128)).max(16).optional(),
+  negativeKeywords: z.array(z.string().trim().min(1).max(128)).max(16).optional(),
+  injectMode: SkillInjectModeSchema.optional(),
+});
+export type SkillTriggers = z.infer<typeof SkillTriggersSchema>;
+
 export const SkillIndexEntrySchema = z.object({
   name: z.string().regex(/^[a-z0-9][a-z0-9_-]{0,63}$/),
   description: z.string().min(1),
@@ -53,6 +200,7 @@ export const SkillIndexEntrySchema = z.object({
   source: z.enum(["bot", "global", "external"]).optional(),
   references: z.array(z.string()).optional(),
   referenceCount: z.number().int().nonnegative().optional(),
+  triggers: SkillTriggersSchema.optional(),
 });
 export type SkillIndexEntry = z.infer<typeof SkillIndexEntrySchema>;
 
@@ -733,9 +881,9 @@ export type KnowledgeStaleInvariantDiagnostic = z.infer<
 >;
 
 export const KnowledgeMemoryExpiredDiagnosticSchema = z.object({
-  scope: z.enum(["global", "project", "bot"]),
+  scope: MemoryCardScopeSchema,
   scopeId: z.string().nullable(),
-  category: z.enum(["preference", "env", "map", "pitfall"]),
+  category: MemoryCardCategorySchema,
   key: z.string().min(1),
   expiresAt: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
 });
@@ -744,9 +892,9 @@ export type KnowledgeMemoryExpiredDiagnostic = z.infer<
 >;
 
 export const KnowledgeMemoryStaleDiagnosticSchema = z.object({
-  scope: z.enum(["global", "project", "bot"]),
+  scope: MemoryCardScopeSchema,
   scopeId: z.string().nullable(),
-  category: z.enum(["preference", "env", "map", "pitfall"]),
+  category: MemoryCardCategorySchema,
   key: z.string().min(1),
   verifiedAt: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
   ageDays: z.number().int().nonnegative(),
@@ -757,7 +905,7 @@ export type KnowledgeMemoryStaleDiagnostic = z.infer<
 >;
 
 export const KnowledgeMemoryQuotaWarningSchema = z.object({
-  scope: z.enum(["global", "project", "bot"]),
+  scope: MemoryCardScopeSchema,
   scopeId: z.string().nullable(),
   used: z.number().int().nonnegative(),
   limit: z.number().int().positive(),
@@ -842,16 +990,8 @@ export const KnowledgeVerifyInvariantResultSchema = z.object({
 export type KnowledgeVerifyInvariantResult = z.infer<typeof KnowledgeVerifyInvariantResultSchema>;
 
 // ============================================================================
-// L4 Bounded State Memory (Global / Project / Bot Git-Backed State Cards)
+// L4 Bounded State Memory (Global / Project / Pack / Bot Git-Backed State Cards)
 // ============================================================================
-
-export const MEMORY_CARD_SCOPES = ["global", "project", "bot"] as const;
-export const MemoryCardScopeSchema = z.enum(MEMORY_CARD_SCOPES);
-export type MemoryCardScope = z.infer<typeof MemoryCardScopeSchema>;
-
-export const MEMORY_CARD_CATEGORIES = ["preference", "env", "map", "pitfall"] as const;
-export const MemoryCardCategorySchema = z.enum(MEMORY_CARD_CATEGORIES);
-export type MemoryCardCategory = z.infer<typeof MemoryCardCategorySchema>;
 
 export const MemoryCardKeyRegex = /^[a-z0-9][a-z0-9._-]{1,63}$/;
 export const MEMORY_CARD_KEY_REGEX = MemoryCardKeyRegex;
@@ -859,44 +999,44 @@ export const MEMORY_CARD_KEY_REGEX = MemoryCardKeyRegex;
 export const MEMORY_CARD_MAX_BODY_BYTES = 2048;
 export const MEMORY_CARD_MAX_SUMMARY_CHARS = 160;
 export const MEMORY_CARD_DEFAULT_STALE_DAYS = 60;
-export const MEMORY_L4_INDEX_MAX_BYTES = 2048;
+export const MEMORY_L4_INDEX_MAX_BYTES = 3072;
 export const MEMORY_CARD_MAX_PATH_GLOBS = 16;
 export const MEMORY_CARD_MAX_STAGE_TAGS = 8;
-export const MEMORY_CARD_PATH_GLOB_MAX_CHARS = 128;
+export const MEMORY_CARD_MAX_TRIGGER_ITEMS = 16;
+export const MEMORY_CARD_MAX_ERROR_REGEX = 8;
+export const MEMORY_CARD_TRIGGER_MAX_CHARS = 128;
 export const MEMORY_CARD_STAGE_TAG_REGEX = /^[a-z0-9][a-z0-9._-]{0,31}$/;
-
-const SAFE_MEMORY_PATH_GLOB_CHARS_RE = /^[A-Za-z0-9._/*?[\]{}-]+$/;
-const MEMORY_PATH_TRAVERSAL_RE = /(?:^|\/)\.\.(?:\/|$)/;
-const WINDOWS_DRIVE_PREFIX_RE = /^[A-Za-z]:/;
-
-/**
- * Validates that a memory card `pathGlobs` entry is a safe relative glob pattern
- * (e.g. `apps/web/**`, `packages/protocol/**`) with zero path traversal or absolute prefixes.
- */
-export function isSafeMemoryPathGlob(raw: string): boolean {
-  const trimmed = raw.trim();
-  if (!trimmed || trimmed.length > MEMORY_CARD_PATH_GLOB_MAX_CHARS) return false;
-  if (trimmed.startsWith("/") || trimmed.startsWith("\\") || trimmed.startsWith("~")) return false;
-  if (WINDOWS_DRIVE_PREFIX_RE.test(trimmed)) return false;
-  if (trimmed.includes("\\") || trimmed.includes("\0")) return false;
-  if (!SAFE_MEMORY_PATH_GLOB_CHARS_RE.test(trimmed)) return false;
-  if (MEMORY_PATH_TRAVERSAL_RE.test(trimmed)) return false;
-  return true;
-}
-
-export const MemoryCardPathGlobSchema = z
-  .string()
-  .trim()
-  .min(1)
-  .max(MEMORY_CARD_PATH_GLOB_MAX_CHARS)
-  .refine(
-    isSafeMemoryPathGlob,
-    "pathGlob must be a safe relative glob pattern without '..' or absolute prefix",
-  );
 
 export const MemoryCardPathGlobsSchema = z
   .array(MemoryCardPathGlobSchema)
   .max(MEMORY_CARD_MAX_PATH_GLOBS);
+
+export const MemoryCardTriggersSchema = z.object({
+  keywords: z
+    .array(z.string().trim().min(1).max(MEMORY_CARD_TRIGGER_MAX_CHARS))
+    .max(MEMORY_CARD_MAX_TRIGGER_ITEMS)
+    .optional(),
+  errorRegex: z
+    .array(
+      z
+        .string()
+        .trim()
+        .min(1)
+        .max(SAFE_REGEX_MAX_CHARS)
+        .refine(isSafeRegexPattern, "errorRegex must be a valid, safe regular expression"),
+    )
+    .max(MEMORY_CARD_MAX_ERROR_REGEX)
+    .optional(),
+  commands: z
+    .array(z.string().trim().min(1).max(MEMORY_CARD_TRIGGER_MAX_CHARS))
+    .max(MEMORY_CARD_MAX_TRIGGER_ITEMS)
+    .optional(),
+  negativeKeywords: z
+    .array(z.string().trim().min(1).max(MEMORY_CARD_TRIGGER_MAX_CHARS))
+    .max(MEMORY_CARD_MAX_TRIGGER_ITEMS)
+    .optional(),
+});
+export type MemoryCardTriggers = z.infer<typeof MemoryCardTriggersSchema>;
 
 export const MemoryCardStageTagSchema = z
   .string()
@@ -917,6 +1057,7 @@ export const MemoryCardStageTagsSchema = z
 export const DEFAULT_MEMORY_QUOTAS = {
   global: 30,
   project: 30,
+  pack: 25,
   bot: 25,
   pitfallPerScope: 20,
 } as const;
@@ -924,6 +1065,7 @@ export const DEFAULT_MEMORY_QUOTAS = {
 export const MemoryQuotasConfigSchema = z.object({
   global: z.number().int().min(1).max(200).default(DEFAULT_MEMORY_QUOTAS.global),
   project: z.number().int().min(1).max(200).default(DEFAULT_MEMORY_QUOTAS.project),
+  pack: z.number().int().min(1).max(200).default(DEFAULT_MEMORY_QUOTAS.pack),
   bot: z.number().int().min(1).max(200).default(DEFAULT_MEMORY_QUOTAS.bot),
   pitfallPerScope: z.number().int().min(1).max(200).default(DEFAULT_MEMORY_QUOTAS.pitfallPerScope),
 });
@@ -974,6 +1116,8 @@ export const MemoryCardRecordSchema = z.object({
   byteSize: z.number().int().nonnegative(),
   hitCount: z.number().int().nonnegative(),
   lastHitAt: z.number().int().nonnegative().nullable(),
+  pinned: z.boolean().optional(),
+  triggers: MemoryCardTriggersSchema.optional(),
   pathGlobs: MemoryCardPathGlobsSchema.optional(),
   stageTags: MemoryCardStageTagsSchema.optional(),
 });
@@ -987,6 +1131,7 @@ export type MemoryCardDetail = z.infer<typeof MemoryCardDetailSchema>;
 export const MemoryCardUpsertInputSchema = z.object({
   scope: MemoryCardScopeSchema,
   projectId: z.string().trim().min(1).optional(),
+  packId: z.string().trim().min(1).optional(),
   botId: z.string().trim().min(1).optional(),
   category: MemoryCardCategorySchema,
   key: z.string().regex(MemoryCardKeyRegex, "Memory card key must match ^[a-z0-9][a-z0-9._-]{1,63}$"),
@@ -996,6 +1141,8 @@ export const MemoryCardUpsertInputSchema = z.object({
   verifiedAt: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "verifiedAt must be YYYY-MM-DD").optional(),
   sourceSession: z.string().trim().min(1).max(128).optional(),
   commitMessage: z.string().trim().max(200).optional(),
+  pinned: z.boolean().optional(),
+  triggers: MemoryCardTriggersSchema.optional(),
   pathGlobs: MemoryCardPathGlobsSchema.optional(),
   stageTags: MemoryCardStageTagsSchema.optional(),
 });
@@ -1004,6 +1151,7 @@ export type MemoryCardUpsertInput = z.infer<typeof MemoryCardUpsertInputSchema>;
 export const MemoryCardPromoteInputSchema = z.object({
   scope: MemoryCardScopeSchema,
   projectId: z.string().trim().min(1).optional(),
+  packId: z.string().trim().min(1).optional(),
   botId: z.string().trim().min(1).optional(),
   category: MemoryCardCategorySchema,
   key: z.string().regex(MemoryCardKeyRegex, "Memory card key must match ^[a-z0-9][a-z0-9._-]{1,63}$"),
@@ -1028,6 +1176,7 @@ export type MemoryLabeledQuotaUsage = z.infer<typeof MemoryLabeledQuotaUsageSche
 export const MemoryQuotasSnapshotSchema = z.object({
   global: MemoryScopeQuotaUsageSchema,
   projects: z.record(z.string(), MemoryLabeledQuotaUsageSchema),
+  packs: z.record(z.string(), MemoryLabeledQuotaUsageSchema).default({}),
   bots: z.record(z.string(), MemoryLabeledQuotaUsageSchema),
 });
 export type MemoryQuotasSnapshot = z.infer<typeof MemoryQuotasSnapshotSchema>;
@@ -1042,11 +1191,14 @@ export const MemoryConsolidationOpSchema = z.discriminatedUnion("op", [
   z.object({
     op: z.literal("upsert"),
     scope: MemoryCardScopeSchema,
+    packId: z.string().trim().min(1).optional(),
     category: MemoryCardCategorySchema,
     key: z.string().regex(MemoryCardKeyRegex),
     summary: z.string().trim().min(1).max(MEMORY_CARD_MAX_SUMMARY_CHARS),
     content: z.string().min(1),
     ttlDays: z.number().int().positive().max(3650).nullable().optional(),
+    pinned: z.boolean().optional(),
+    triggers: MemoryCardTriggersSchema.optional(),
     pathGlobs: MemoryCardPathGlobsSchema.optional(),
     stageTags: MemoryCardStageTagsSchema.optional(),
     reason: z.string().trim().max(240).optional(),
@@ -1054,6 +1206,7 @@ export const MemoryConsolidationOpSchema = z.discriminatedUnion("op", [
   z.object({
     op: z.literal("delete"),
     scope: MemoryCardScopeSchema,
+    packId: z.string().trim().min(1).optional(),
     category: MemoryCardCategorySchema,
     key: z.string().regex(MemoryCardKeyRegex),
     reason: z.string().trim().min(1).max(240),
@@ -1061,6 +1214,7 @@ export const MemoryConsolidationOpSchema = z.discriminatedUnion("op", [
   z.object({
     op: z.literal("promote"),
     scope: MemoryCardScopeSchema,
+    packId: z.string().trim().min(1).optional(),
     category: MemoryCardCategorySchema,
     key: z.string().regex(MemoryCardKeyRegex),
     targetKind: z.enum(["skill", "invariant"]),

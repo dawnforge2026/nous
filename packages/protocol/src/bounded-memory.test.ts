@@ -93,7 +93,7 @@ describe("@nous/protocol bounded state memory schemas", () => {
     expect(promote.targetKind).toBe("invariant");
 
     const quotas = MemoryQuotasConfigSchema.parse({});
-    expect(quotas).toEqual({ global: 30, project: 30, bot: 25, pitfallPerScope: 20 });
+    expect(quotas).toEqual({ global: 30, project: 30, pack: 25, bot: 25, pitfallPerScope: 20 });
 
     const consolidator = MemoryConsolidatorConfigSchema.parse({});
     expect(consolidator).toEqual({
@@ -165,6 +165,7 @@ describe("@nous/protocol bounded state memory schemas", () => {
     expect(baseCfg.knowledge.memory.quotas).toEqual({
       global: 30,
       project: 30,
+      pack: 25,
       bot: 25,
       pitfallPerScope: 20,
     });
@@ -191,6 +192,7 @@ describe("@nous/protocol bounded state memory schemas", () => {
     expect(parsedPartial.knowledge.memory.quotas).toEqual({
       global: 40,
       project: 30,
+      pack: 25,
       bot: 25,
       pitfallPerScope: 20,
     });
