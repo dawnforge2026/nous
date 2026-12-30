@@ -248,9 +248,14 @@ describe("Wave 2B-1: PC SideChat Composer Parity & User Attachments", () => {
         bots: [makeBot()],
       }),
     );
-    expect(sidechatHtml).toContain('data-testid="sidechat-plus-menu-btn"');
-    expect(sidechatHtml).toContain('title="添加文件或图片"');
-    expect(sidechatHtml).not.toContain('aria-haspopup="menu"');
+    const scPlusBtn =
+      /<button[^>]*data-testid="sidechat-plus-menu-btn"[^>]*>[\s\S]*?<\/button>/.exec(
+        sidechatHtml,
+      )?.[0] ?? "";
+    expect(scPlusBtn).toContain('data-testid="sidechat-plus-menu-btn"');
+    expect(scPlusBtn).toContain('title="添加文件或图片"');
+    expect(scPlusBtn).not.toContain('aria-haspopup="menu"');
+    expect(sidechatHtml).toContain('data-testid="sidechat-permission-trigger"');
     expect(sidechatHtml).toContain('data-testid="sidechat-voice-btn"');
     expect(sidechatHtml).toContain("persisted sidechat draft");
 

@@ -31,8 +31,12 @@ import {
 } from "./components/inspector/diff-file-tree.js";
 import {
   clearAllSidechatTabDrafts,
+  computeSidechatTextareaHeight,
   InspectorSidechatPane,
   setSidechatTabDraft,
+  SIDECHAT_TEXTAREA_MAX_HEIGHT_PX,
+  SIDECHAT_TEXTAREA_MIN_HEIGHT_PX,
+  syncSidechatTextareaHeight,
 } from "./components/inspector/InspectorSidechatPane.js";
 import {
   ProviderBrandIcon,
@@ -514,11 +518,24 @@ describe("Wave 4.5 — Item 5: Unified Model Picker Trigger & Bespoke CLI Brand 
     expect(rendered[3]).toContain('data-provider-brand="pi"');
     expect(rendered[4]).toContain('data-provider-brand="generic"');
 
+    // Crisp 24x24 viewBox tuned for 13.5-14px rendering; AGY uses arch-"A"/delta-prism (NOT generic 4-point star)
+    for (const svg of rendered) {
+      expect(svg).toContain('viewBox="0 0 24 24"');
+    }
+    expect(rendered[0]).toContain("M12 2.4C13.5 2.4");
+    expect(rendered[0]).not.toContain("M8 1.25C8.58 4.88");
+    // OpenAI official 6-petal interlaced hexagonal blossom knot
+    expect(rendered[1]).toContain("M22.2819 9.8211");
+    // Anthropic Claude official sunburst spark mark
+    expect(rendered[2]).toContain("M4.709 15.955");
+    // Pi geometric π mark
+    expect(rendered[3]).toContain("M3.4 7.8");
+
     // Every brand icon renders a distinct SVG path signature
     expect(new Set(rendered).size).toBe(5);
   });
 
-  it("unifies Main Composer and SideChat model picker trigger class, CLI brand icon, and Provider · Model · Effort anatomy", () => {
+  it("renders icon-only selected harness triggers (no redundant AGY/Claude/Codex/Pi text) while preserving provider tabs & accessibility tooltips", () => {
     const sess = makeSession({
       provider: "agy-acp",
       model: "gemini-3-pro",
@@ -605,18 +622,80 @@ describe("Wave 4.5 — Item 5: Unified Model Picker Trigger & Bespoke CLI Brand 
     expect(scTrigger).toContain('data-provider-brand="agy"');
     expect(scTrigger).not.toContain("lucide-cpu");
 
-    // Both render identical Provider · Model · Effort anatomy
-    expect(mainTrigger).toContain("AGY");
-    expect(mainTrigger).toContain("Gemini 3 Pro");
-    expect(mainTrigger).toContain("xhigh");
-    expect(scTrigger).toContain("AGY");
-    expect(scTrigger).toContain("xhigh");
+    // Icon-only trigger: NO redundant provider text badge (`AGY`) or provider separator inside the collapsed button text,
+    // while keeping `data-provider`, `aria-label`, and `title` mentioning the provider name for hover/a11y clarity
+    const stripTags = (html: string) => html.replace(/<[^>]+>/g, "").trim();
+    const mainTriggerText = stripTags(mainTrigger);
+    const scTriggerText = stripTags(scTrigger);
+    expect(mainTrigger).not.toContain('data-testid="composer-provider-badge"');
+    expect(mainTrigger).not.toContain("nous-composer-provider-badge");
+    expect(scTrigger).not.toContain("sidechat-model-picker-provider");
+    expect(mainTriggerText).not.toContain("AGY");
+    expect(scTriggerText).not.toContain("AGY");
+    expect(mainTriggerText).toContain("Gemini 3 Pro");
+    expect(mainTriggerText).toContain("xhigh");
+    expect(scTriggerText).toContain("xhigh");
     expect(scTrigger).toContain("nous-composer-effort-label");
 
-    // Both popovers wire ProviderBrandIcon into Provider Tabs
+    expect(mainTrigger).toContain('data-provider="agy-acp"');
+    expect(mainTrigger).toContain('title="AGY · Gemini 3 Pro · xhigh"');
+    expect(mainTrigger).toContain('aria-label="切换 Provider、模型与推理强度 (AGY · Gemini 3 Pro · xhigh)"');
+    expect(scTrigger).toContain('data-provider="agy-acp"');
+    expect(scTrigger).toContain('title="AGY · ');
+    expect(scTrigger).toContain('aria-label="独立切换旁聊模型 (AGY · ');
+
+    // Both popovers still wire [Brand Icon] + Short Name into Provider Switcher Tabs
     const composerSrc = readSrc("components/conversation/ConversationComposer.tsx");
     expect(composerSrc).toContain("<ProviderBrandIcon provider={group.providerId}");
+    expect(composerSrc).toContain("<span>{formatProviderShortBadge(group.providerId)}</span>");
     const sidechatSrc = readSrc("components/inspector/InspectorSidechatPane.tsx");
     expect(sidechatSrc).toContain("<ProviderBrandIcon provider={prov.id}");
+    expect(sidechatSrc).toContain("<span>{formatProviderShortBadge(prov.id)}</span>");
+
+    // Empty SideChat hides `.sidechat-action-bar` completely and places unified L0/L1 shield pill in toolbar next to model picker
+    expect(sidechatHtml).not.toContain('data-testid="sidechat-action-bar"');
+    expect(sidechatHtml).not.toContain("sidechat-action-bar");
+    expect(sidechatHtml).not.toContain('data-testid="sidechat-can-run-switch"');
+    expect(sidechatHtml).toContain('data-testid="sidechat-permission-trigger"');
+    expect(sidechatHtml.indexOf('data-testid="sidechat-model-picker"')).toBeLessThan(
+      sidechatHtml.indexOf('data-testid="sidechat-permission-trigger"'),
+    );
+  });
+
+  it("keeps empty SideChat textarea strictly compact (36px) even when wrapped placeholder scrollHeight is ~140px", () => {
+    expect(SIDECHAT_TEXTAREA_MIN_HEIGHT_PX).toBe(36);
+    expect(computeSidechatTextareaHeight(138, "")).toBe(36);
+    expect(computeSidechatTextareaHeight(24, "hi")).toBe(36);
+    expect(computeSidechatTextareaHeight(78, "line 1\nline 2\nline 3")).toBe(78);
+    expect(computeSidechatTextareaHeight(240, "very long")).toBe(SIDECHAT_TEXTAREA_MAX_HEIGHT_PX);
+
+    // Simulate collapsed/narrow drawer mount where wrapped placeholder causes scrollHeight = 136 while value === ""
+    const parentStyle = { minHeight: "" };
+    const mockParent = {
+      style: parentStyle,
+      offsetHeight: 84,
+      getBoundingClientRect: () => ({ height: 84 }),
+    } as unknown as HTMLElement;
+    const mockTa = {
+      value: "",
+      scrollHeight: 136,
+      style: { height: "136px" } as CSSStyleDeclaration,
+      parentElement: mockParent,
+    };
+    expect(syncSidechatTextareaHeight(mockTa)).toBe(36);
+    expect(mockTa.style.height).toBe("36px");
+
+    // Typing multi-line content grows smoothly and restores parent minHeight after reflow
+    mockTa.value = "line 1\nline 2\nline 3";
+    mockTa.scrollHeight = 82;
+    expect(syncSidechatTextareaHeight(mockTa)).toBe(82);
+    expect(mockTa.style.height).toBe("82px");
+    expect(parentStyle.minHeight).toBe("");
+
+    // Clearing back to empty immediately snaps back to 36px without reading wrapped placeholder scrollHeight
+    mockTa.value = "";
+    mockTa.scrollHeight = 132;
+    expect(syncSidechatTextareaHeight(mockTa)).toBe(36);
+    expect(mockTa.style.height).toBe("36px");
   });
 });

@@ -2509,6 +2509,11 @@ export function ConversationComposer({
                       data-supports-effort={activeSessionEffortState.supportsEffort ? "true" : "false"}
                       data-open={modelMenuOpen ? "true" : "false"}
                       className="nous-composer-pill nous-composer-model-pill nous-model-picker-trigger"
+                      title={
+                        activeSessionEffortState.supportsEffort
+                          ? `${providerShortBadge} · ${friendlyModelLabel} · ${displayedSessionEffort}`
+                          : `${providerShortBadge} · ${friendlyModelLabel}`
+                      }
                       aria-label={
                         activeSessionEffortState.supportsEffort
                           ? `切换 Provider、模型与推理强度 (${providerShortBadge} · ${friendlyModelLabel} · ${displayedSessionEffort})`
@@ -2516,13 +2521,6 @@ export function ConversationComposer({
                       }
                     >
                       <ProviderBrandIcon provider={session.provider} size={13.5} />
-                      <span
-                        data-testid="composer-provider-badge"
-                        className="nous-composer-provider-badge"
-                      >
-                        {providerShortBadge}
-                      </span>
-                      <span className="nous-composer-pill-sep nous-composer-provider-sep" aria-hidden="true">·</span>
                       <span className="nous-composer-model-label">
                         {friendlyModelLabel}
                       </span>
