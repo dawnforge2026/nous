@@ -59,6 +59,7 @@ import {
   type MobileCuaScreenSize,
   type MobileCuaScreenshotParams,
   type MobileCuaScreenshotResult,
+  type MobileCuaScriptKeyframe,
   type MobileCuaScriptParams,
   type MobileCuaScriptResult,
   type MobileCuaSensitiveCategory,
@@ -80,6 +81,8 @@ import {
 } from "./mobile-cua-flow-compiler.js";
 import { executeMobileCuaFlow } from "./mobile-cua-flow-runner.js";
 import {
+  MobileCuaScriptExecutionError,
+  MobileCuaScriptReplPool,
   runSandboxedMobileCuaScript,
   type MobileCuaScriptOpName,
 } from "./mobile-cua-script-runner.js";
@@ -1880,6 +1883,11 @@ interface StoredSnapshotRecord {
   tree: MobileCuaElementNode[];
   nodesByRef: Map<string, MobileCuaElementNode>;
   screenSize?: MobileCuaScreenSize;
+  capturedAt: number;
+  interactiveOnly: boolean;
+  maxDepth: number;
+  result: MobileCuaSnapshotResult;
+  dirty?: boolean;
 }
 
 interface StoredScreenshotRecord {
@@ -1900,6 +1908,10 @@ export interface MobileCuaBridgeOptions {
   deviceCacheTtlMs?: number;
   /** Throttle interval (ms) for redundant foreground app checks on rapid actions (default 1_500 ms). */
   foregroundThrottleMs?: number;
+  /** Idle eviction TTL (ms) for opt-in persistent `replSessionId` Workers (default 180_000 ms / 3 min). */
+  replIdleTtlMs?: number;
+  /** Maximum concurrent persistent `replSessionId` Workers pooled by this bridge (default 8). */
+  replMaxWorkers?: number;
   /** Optional clock override for deterministic cache TTL tests. */
   now?: () => number;
 }
@@ -2007,6 +2019,8 @@ export class MobileCuaBridge {
   private readonly deviceCache = new Map<string, CachedDeviceEntry>();
   private readonly trajectoryStore = new MobileCuaTrajectoryStore();
   private readonly activeStreams = new Map<string, ActiveMobileStream>();
+  private readonly replPool: MobileCuaScriptReplPool;
+  private readonly transcodeImage?: MobileImageTranscodeFn;
   private readonly deviceCacheTtlMs: number;
   private readonly foregroundThrottleMs: number;
   private readonly now: () => number;
@@ -2020,6 +2034,12 @@ export class MobileCuaBridge {
       opts.foregroundThrottleMs ?? DEFAULT_FOREGROUND_THROTTLE_MS,
     );
     this.now = opts.now ?? (() => Date.now());
+    this.transcodeImage = opts.transcodeImage;
+    this.replPool = new MobileCuaScriptReplPool({
+      ...(opts.replIdleTtlMs !== undefined ? { idleTtlMs: opts.replIdleTtlMs } : {}),
+      ...(opts.replMaxWorkers !== undefined ? { maxWorkers: opts.replMaxWorkers } : {}),
+      now: this.now,
+    });
     // Eagerly validate configured hotDriverUrls so misconfigured remote URLs fail closed immediately
     for (const url of Object.values(this.policy.hotDriverUrls)) {
       assertLoopbackMobileDriverUrl(url);
@@ -2069,6 +2089,10 @@ export class MobileCuaBridge {
     } else {
       this.deviceCache.clear();
     }
+  }
+
+  public getReplPoolSize(): number {
+    return this.replPool.size();
   }
 
   /**
@@ -2579,13 +2603,6 @@ export class MobileCuaBridge {
       nodesByRef.set(node.ref, node);
     }
     const screenSize = captured.screenSize ?? device.screenSize;
-    this.recordSnapshot({
-      snapshotId,
-      deviceId: device.deviceId,
-      tree: parsed.tree,
-      nodesByRef,
-      screenSize,
-    });
 
     const filteredTree = params.filter
       ? applyMobileCuaSnapshotFilter(parsed.tree, params.filter)
@@ -2605,6 +2622,18 @@ export class MobileCuaBridge {
       redactedPasswordCount: parsed.redactedPasswordCount,
       nodeCount: parsed.nodeCount,
     };
+    this.recordSnapshot({
+      snapshotId,
+      deviceId: device.deviceId,
+      tree: parsed.tree,
+      nodesByRef,
+      screenSize,
+      capturedAt: this.now(),
+      interactiveOnly: params.interactiveOnly,
+      maxDepth: params.maxDepth,
+      result: fullSnapshotForIndex,
+      dirty: false,
+    });
     this.trajectoryStore.recordSnapshot(fullSnapshotForIndex);
 
     return MobileCuaSnapshotResultSchema.parse({
@@ -2659,18 +2688,34 @@ export class MobileCuaBridge {
         params.policyAssumedTier,
       );
     }
-    if (captured.data.byteLength === 0) {
+    let finalData = captured.data;
+    let finalMimeType = captured.mimeType;
+    if (params.inlineImage === true && finalData.byteLength > 512 * 1024) {
+      const compacted = await compactMobileScreenshotBuffer(finalData, finalMimeType, {
+        format: params.format,
+        quality: params.quality,
+        maxWidth: params.maxWidth ?? this.policy.maxScreenshotWidth,
+        inlineImage: true,
+        maxInlineBytes: 512 * 1024,
+        signal: opts?.signal,
+        ...(this.transcodeImage ? { transcode: this.transcodeImage } : {}),
+      });
+      finalData = compacted.data;
+      finalMimeType = compacted.mimeType;
+    }
+
+    if (finalData.byteLength === 0) {
       throw new MobileCuaError("DRIVER_UNAVAILABLE", "Captured mobile screenshot is empty");
     }
-    if (captured.data.byteLength > MOBILE_CUA_MAX_SCREENSHOT_BYTES) {
+    if (finalData.byteLength > MOBILE_CUA_MAX_SCREENSHOT_BYTES) {
       throw new MobileCuaError(
         "DRIVER_UNAVAILABLE",
-        `Captured mobile screenshot (${captured.data.byteLength} bytes) exceeds ${MOBILE_CUA_MAX_SCREENSHOT_BYTES} byte limit`,
+        `Captured mobile screenshot (${finalData.byteLength} bytes) exceeds ${MOBILE_CUA_MAX_SCREENSHOT_BYTES} byte limit`,
       );
     }
 
     const screenshotId = `mshot_${randomUUID().replaceAll("-", "").slice(0, 12)}`;
-    const imageSizePx = inspectMobileImageDimensions(captured.data, captured.mimeType);
+    const imageSizePx = inspectMobileImageDimensions(finalData, finalMimeType);
     const latestSnap = this.findSnapshotRecord(device.deviceId);
     const screenSize =
       captured.screenSize ?? device.screenSize ?? latestSnap?.screenSize ?? imageSizePx;
@@ -2685,9 +2730,9 @@ export class MobileCuaBridge {
       deviceId: device.deviceId,
       platform: device.platform,
       ...(liveFg ? { foregroundApp: liveFg } : {}),
-      mimeType: captured.mimeType,
-      base64: captured.data.toString("base64"),
-      byteSize: captured.data.byteLength,
+      mimeType: finalMimeType,
+      base64: finalData.toString("base64"),
+      byteSize: finalData.byteLength,
       ...(imageSizePx ? { imageSizePx } : {}),
       ...(screenSize ? { screenSize } : {}),
       driverUsed: captured.driverUsed,
@@ -2979,6 +3024,12 @@ export class MobileCuaBridge {
       throw err;
     }
 
+    // Mark cached accessibility snapshot dirty after any mutating device action
+    const latestCachedSnap = this.findSnapshotRecord(device.deviceId);
+    if (latestCachedSnap) {
+      latestCachedSnap.dirty = true;
+    }
+
     // Any app-switching action invalidates foreground cache so the next op re-checks immediately
     if (isAppSwitchingOp) {
       this.markForegroundDirty(device.deviceId);
@@ -3045,7 +3096,9 @@ export class MobileCuaBridge {
   /**
    * Executes a single-device sandboxed Code-Mode script under ONE outer `withDeviceLock(deviceId)`
    * (zero deadlock), enforcing policy/password/foreground guards, redacting all typed inputs across
-   * logs/results/errors, and capturing compact `stateSummary` + optional `finalObserve`.
+   * logs/results/errors, reusing cached snapshots on read-only queries, supporting up to 4 inline
+   * `dev.screenshot()` keyframes, opt-in persistent `replSessionId` VMs, structured partial-failure
+   * recovery output, and compact `stateSummary` + optional `finalObserve`.
    */
   public async script(
     rawParams: MobileCuaScriptInput,
@@ -3053,33 +3106,59 @@ export class MobileCuaBridge {
   ): Promise<MobileCuaScriptResult> {
     const params = MobileCuaScriptParamsSchema.parse(rawParams);
     const startedAt = Date.now();
+    const MAX_MOBILE_SCRIPT_KEYFRAMES = 4;
+    const CACHED_SNAPSHOT_FRESH_MS = 5_000;
 
     return this.withDeviceLock(params.deviceId, async () => {
       const device = await this.resolveDevice(params.deviceId, { signal: opts?.signal });
       this.assertOperationAllowed(device, "write", undefined, params.policyAssumedTier);
 
       const typedSecrets: string[] = [];
+      const keyframes: MobileCuaScriptKeyframe[] = [];
       let driverCalls = 0;
       let lastDriverUsed: MobileCuaDriverKind = device.driver;
-      let lastSnapshotId: string | undefined = this.findSnapshotRecord(device.deviceId)?.snapshotId;
+      const priorSnap = this.findSnapshotRecord(device.deviceId);
+      let lastSnapshotId: string | undefined = priorSnap?.snapshotId;
       let lastForegroundApp: string | undefined = device.foregroundApp;
 
+      let cachedSnapshot: MobileCuaSnapshotResult | undefined =
+        priorSnap && !priorSnap.dirty && this.now() - priorSnap.capturedAt <= CACHED_SNAPSHOT_FRESH_MS
+          ? priorSnap.result
+          : undefined;
+      let cachedSnapshotMeta:
+        | { interactiveOnly: boolean; maxDepth: number; capturedAt: number }
+        | undefined =
+        cachedSnapshot && priorSnap
+          ? {
+              interactiveOnly: priorSnap.interactiveOnly,
+              maxDepth: priorSnap.maxDepth,
+              capturedAt: priorSnap.capturedAt,
+            }
+          : undefined;
+      let snapshotDirty = !cachedSnapshot;
+
       const redactText = (text: string): string => scrubSensitiveString(text, typedSecrets);
+
+      const asObjectRecord = (val: unknown): Record<string, unknown> => {
+        if (!val || typeof val !== "object" || Array.isArray(val)) return {};
+        return val as Record<string, unknown>;
+      };
 
       const takeScriptSnapshot = async (
         rawSnapOpts: unknown,
         signal: AbortSignal,
       ): Promise<MobileCuaSnapshotResult> => {
-        const obj =
-          rawSnapOpts && typeof rawSnapOpts === "object" && !Array.isArray(rawSnapOpts)
-            ? (rawSnapOpts as Record<string, unknown>)
-            : {};
+        const obj = asObjectRecord(rawSnapOpts);
         const snapParams = MobileCuaSnapshotParamsSchema.parse({
           deviceId: device.deviceId,
           maxDepth: obj.maxDepth ?? params.snapshotMaxDepth ?? 12,
           interactiveOnly: obj.interactiveOnly ?? params.snapshotInteractiveOnly ?? true,
           delta: Boolean(obj.delta),
-          ...(typeof obj.baseSnapshotId === "string" ? { baseSnapshotId: obj.baseSnapshotId } : {}),
+          ...(typeof obj.baseSnapshotId === "string"
+            ? { baseSnapshotId: obj.baseSnapshotId }
+            : obj.delta === true && lastSnapshotId
+              ? { baseSnapshotId: lastSnapshotId }
+              : {}),
           ...(obj.filter !== undefined ? { filter: obj.filter } : {}),
           ...(params.policyAssumedTier ? { policyAssumedTier: params.policyAssumedTier } : {}),
         });
@@ -3093,27 +3172,93 @@ export class MobileCuaBridge {
         lastDriverUsed = snap.driverUsed;
         lastSnapshotId = snap.snapshotId;
         if (snap.foregroundApp) lastForegroundApp = snap.foregroundApp;
+        if (!snapParams.filter) {
+          cachedSnapshot = snap;
+          cachedSnapshotMeta = {
+            interactiveOnly: snapParams.interactiveOnly,
+            maxDepth: snapParams.maxDepth,
+            capturedAt: this.now(),
+          };
+          snapshotDirty = false;
+        }
         return snap;
       };
 
-      const parseQuery = (raw: unknown): MobileCuaElementQuery & { timeoutMs?: number; intervalMs?: number } => {
-        if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
-          return {};
+      type ParsedMobileScriptQuery = MobileCuaElementQuery & {
+        timeoutMs?: number;
+        intervalMs?: number;
+        refresh?: boolean;
+        gone?: boolean;
+        message?: string;
+        maxDepth?: number;
+      };
+
+      const parseQuery = (raw: unknown, extraRaw?: unknown): ParsedMobileScriptQuery => {
+        const extra = asObjectRecord(extraRaw);
+        let base: Record<string, unknown>;
+        if (typeof raw === "string") {
+          base = { textContains: raw, ...extra };
+        } else {
+          base = { ...asObjectRecord(raw), ...extra };
         }
-        const r = raw as Record<string, unknown>;
+        const rawInterval =
+          typeof base.intervalMs === "number"
+            ? base.intervalMs
+            : typeof base.pollMs === "number"
+              ? base.pollMs
+              : undefined;
         return {
-          ...(typeof r.role === "string" ? { role: r.role } : {}),
-          ...(typeof r.text === "string" ? { text: r.text } : {}),
-          ...(typeof r.textContains === "string" ? { textContains: r.textContains } : {}),
-          ...(typeof r.resourceId === "string" ? { resourceId: r.resourceId } : {}),
-          ...(typeof r.accessibilityId === "string" ? { accessibilityId: r.accessibilityId } : {}),
-          ...(typeof r.contentDescContains === "string"
-            ? { contentDescContains: r.contentDescContains }
+          ...(typeof base.role === "string" ? { role: base.role } : {}),
+          ...(typeof base.text === "string" ? { text: base.text } : {}),
+          ...(typeof base.textContains === "string" ? { textContains: base.textContains } : {}),
+          ...(typeof base.resourceId === "string" ? { resourceId: base.resourceId } : {}),
+          ...(typeof base.accessibilityId === "string"
+            ? { accessibilityId: base.accessibilityId }
             : {}),
-          ...(typeof r.limit === "number" ? { limit: r.limit } : {}),
-          ...(typeof r.timeoutMs === "number" ? { timeoutMs: r.timeoutMs } : {}),
-          ...(typeof r.intervalMs === "number" ? { intervalMs: r.intervalMs } : {}),
+          ...(typeof base.contentDescContains === "string"
+            ? { contentDescContains: base.contentDescContains }
+            : {}),
+          ...(typeof base.interactiveOnly === "boolean"
+            ? { interactiveOnly: base.interactiveOnly }
+            : {}),
+          ...(typeof base.index === "number" && Number.isInteger(base.index) && base.index >= 0
+            ? { index: Math.min(199, base.index) }
+            : {}),
+          ...(typeof base.limit === "number" ? { limit: base.limit } : {}),
+          ...(typeof base.timeoutMs === "number" ? { timeoutMs: base.timeoutMs } : {}),
+          ...(rawInterval !== undefined ? { intervalMs: rawInterval } : {}),
+          ...(typeof base.refresh === "boolean" ? { refresh: base.refresh } : {}),
+          ...(typeof base.gone === "boolean" ? { gone: base.gone } : {}),
+          ...(typeof base.message === "string" && base.message.trim().length > 0
+            ? { message: base.message.trim() }
+            : {}),
+          ...(typeof base.maxDepth === "number" ? { maxDepth: base.maxDepth } : {}),
         };
+      };
+
+      const getSnapshotForQuery = async (
+        q: ParsedMobileScriptQuery,
+        signal: AbortSignal,
+      ): Promise<MobileCuaSnapshotResult> => {
+        const needsAllNodes =
+          q.interactiveOnly === false && cachedSnapshotMeta?.interactiveOnly === true;
+        const canReuse =
+          q.refresh !== true &&
+          !snapshotDirty &&
+          cachedSnapshot !== undefined &&
+          cachedSnapshotMeta !== undefined &&
+          !needsAllNodes &&
+          this.now() - cachedSnapshotMeta.capturedAt <= CACHED_SNAPSHOT_FRESH_MS;
+        if (canReuse && cachedSnapshot) {
+          return cachedSnapshot;
+        }
+        return takeScriptSnapshot(
+          {
+            ...(q.interactiveOnly !== undefined ? { interactiveOnly: q.interactiveOnly } : {}),
+            ...(q.maxDepth !== undefined ? { maxDepth: q.maxDepth } : {}),
+          },
+          signal,
+        );
       };
 
       const executeActionForScript = async (
@@ -3136,248 +3281,862 @@ export class MobileCuaBridge {
             if (txt.length > 0) typedSecrets.push(txt);
           },
         });
+        snapshotDirty = true;
         lastDriverUsed = actRes.driverUsed;
         return actRes;
       };
 
-      const runResult = await runSandboxedMobileCuaScript(
-        {
-          redactText,
-          isFatalSecurityError: (err) =>
-            err instanceof MobileCuaError && FATAL_SCRIPT_ERROR_CODES.has(err.code),
-          executeOp: async (
-            op: Exclude<MobileCuaScriptOpName, "sleep">,
-            args: unknown[],
-            opCtx: { signal: AbortSignal; remainingMs: number },
-          ) => {
-            const first = args[0];
-            const obj =
-              first && typeof first === "object" && !Array.isArray(first)
-                ? (first as Record<string, unknown>)
-                : {};
-            switch (op) {
-              case "snapshot":
-                return takeScriptSnapshot(first, opCtx.signal);
-              case "find": {
-                const snap = await takeScriptSnapshot({}, opCtx.signal);
-                return findMobileCuaElements(snap.tree, parseQuery(first));
+      const queryLiveForegroundApp = async (signal: AbortSignal): Promise<string | null> => {
+        if (this.backend.getForegroundApp) {
+          driverCalls += 1;
+          const fg = await this.backend.getForegroundApp(device, { signal });
+          if (fg) {
+            this.assertOperationAllowed(
+              { ...device, foregroundApp: fg },
+              "write",
+              undefined,
+              params.policyAssumedTier,
+            );
+            lastForegroundApp = fg;
+          }
+          return fg ?? null;
+        }
+        return lastForegroundApp ?? null;
+      };
+
+      const matchesAppId = (actual: string | null | undefined, expected: string): boolean => {
+        const normActual = normalizeMobileCuaAppId(actual ?? "");
+        const normExpected = normalizeMobileCuaAppId(expected);
+        if (!normActual || !normExpected) return false;
+        if (normActual === normExpected) return true;
+        // Support HarmonyOS `bundleName/AbilityName` when matching against `bundleName`
+        return normActual.startsWith(`${normExpected}/`);
+      };
+
+      const scriptHost = {
+        redactText,
+        isFatalSecurityError: (err: unknown) =>
+          err instanceof MobileCuaError && FATAL_SCRIPT_ERROR_CODES.has(err.code),
+        executeOp: async (
+          op: Exclude<MobileCuaScriptOpName, "sleep">,
+          args: unknown[],
+          opCtx: { signal: AbortSignal; remainingMs: number },
+        ) => {
+          const first = args[0];
+          const second = args[1];
+          const obj = asObjectRecord(first);
+          switch (op) {
+            case "snapshot":
+              return takeScriptSnapshot(first, opCtx.signal);
+
+            case "lastSnapshot":
+              return cachedSnapshot ?? this.findSnapshotRecord(device.deviceId)?.result ?? null;
+
+            case "find": {
+              const q = parseQuery(first, second);
+              const snap = await getSnapshotForQuery(q, opCtx.signal);
+              const targetLimit =
+                q.index !== undefined
+                  ? Math.max(q.limit ?? 25, q.index + 1)
+                  : (q.limit ?? 25);
+              const matches = findMobileCuaElements(snap.tree, { ...q, limit: targetLimit });
+              if (q.index !== undefined) {
+                return matches[q.index] ? [matches[q.index]!] : [];
               }
-              case "exists": {
-                const snap = await takeScriptSnapshot({}, opCtx.signal);
-                return findMobileCuaElements(snap.tree, { ...parseQuery(first), limit: 1 }).length > 0;
-              }
-              case "waitFor": {
-                const q = parseQuery(first);
-                const waitMs = Math.min(
-                  Math.max(50, Math.trunc(q.timeoutMs ?? 3_000)),
-                  opCtx.remainingMs,
+              return matches;
+            }
+
+            case "exists": {
+              const q = parseQuery(first, second);
+              const snap = await getSnapshotForQuery(q, opCtx.signal);
+              const needed = (q.index ?? 0) + 1;
+              const matches = findMobileCuaElements(snap.tree, { ...q, limit: needed });
+              return matches.length >= needed;
+            }
+
+            case "waitFor": {
+              const q = parseQuery(first, second);
+              const waitMs = Math.min(
+                Math.max(50, Math.trunc(q.timeoutMs ?? 3_000)),
+                opCtx.remainingMs,
+              );
+              const pollMs = Math.max(50, Math.min(1_000, Math.trunc(q.intervalMs ?? 200)));
+              const waitDeadline = Date.now() + waitMs;
+              const idx = q.index ?? 0;
+              while (true) {
+                const snap = await takeScriptSnapshot(
+                  {
+                    ...(q.interactiveOnly !== undefined ? { interactiveOnly: q.interactiveOnly } : {}),
+                    ...(q.maxDepth !== undefined ? { maxDepth: q.maxDepth } : {}),
+                  },
+                  opCtx.signal,
                 );
-                const pollMs = Math.max(50, Math.min(1_000, Math.trunc(q.intervalMs ?? 200)));
-                const waitDeadline = Date.now() + waitMs;
-                while (true) {
-                  const snap = await takeScriptSnapshot({}, opCtx.signal);
-                  const matches = findMobileCuaElements(snap.tree, { ...q, limit: 1 });
-                  if (matches.length > 0) {
-                    return matches[0]!;
-                  }
-                  if (Date.now() >= waitDeadline) {
-                    throw new Error(
-                      `waitFor timed out after ${waitMs}ms waiting for mobile element`,
-                    );
-                  }
-                  await sleepAbortable(
-                    Math.min(pollMs, Math.max(1, waitDeadline - Date.now())),
-                    opCtx.signal,
+                const matches = findMobileCuaElements(snap.tree, { ...q, limit: idx + 1 });
+                if (matches[idx]) {
+                  return matches[idx]!;
+                }
+                if (Date.now() >= waitDeadline) {
+                  throw new Error(`waitFor timed out after ${waitMs}ms waiting for mobile element`);
+                }
+                await sleepAbortable(
+                  Math.min(pollMs, Math.max(1, waitDeadline - Date.now())),
+                  opCtx.signal,
+                );
+              }
+            }
+
+            case "waitForGone": {
+              const q = parseQuery(first, second);
+              const waitMs = Math.min(
+                Math.max(50, Math.trunc(q.timeoutMs ?? 3_000)),
+                opCtx.remainingMs,
+              );
+              const pollMs = Math.max(50, Math.min(1_000, Math.trunc(q.intervalMs ?? 200)));
+              const waitDeadline = Date.now() + waitMs;
+              while (true) {
+                const snap = await takeScriptSnapshot(
+                  {
+                    ...(q.interactiveOnly !== undefined ? { interactiveOnly: q.interactiveOnly } : {}),
+                    ...(q.maxDepth !== undefined ? { maxDepth: q.maxDepth } : {}),
+                  },
+                  opCtx.signal,
+                );
+                const matches = findMobileCuaElements(snap.tree, { ...q, limit: 1 });
+                if (matches.length === 0) {
+                  return { gone: true, snapshotId: snap.snapshotId };
+                }
+                if (Date.now() >= waitDeadline) {
+                  throw new Error(
+                    `waitForGone timed out after ${waitMs}ms waiting for mobile element to disappear`,
                   );
                 }
+                await sleepAbortable(
+                  Math.min(pollMs, Math.max(1, waitDeadline - Date.now())),
+                  opCtx.signal,
+                );
               }
-              case "tapMatch": {
-                const snap = await takeScriptSnapshot({}, opCtx.signal);
-                const matches = findMobileCuaElements(snap.tree, { ...parseQuery(first), limit: 1 });
-                if (matches.length === 0) {
-                  throw new Error("tapMatch found no matching mobile element");
+            }
+
+            case "waitForApp": {
+              const extraOpts = asObjectRecord(second);
+              const appId =
+                typeof first === "string"
+                  ? first.trim()
+                  : typeof obj.appId === "string"
+                    ? obj.appId.trim()
+                    : "";
+              if (!appId) {
+                throw new Error("INVALID_ARGUMENT: dev.waitForApp requires non-empty `appId`");
+              }
+              const rawTimeout =
+                typeof extraOpts.timeoutMs === "number"
+                  ? extraOpts.timeoutMs
+                  : typeof obj.timeoutMs === "number"
+                    ? obj.timeoutMs
+                    : 5_000;
+              const rawInterval =
+                typeof extraOpts.intervalMs === "number"
+                  ? extraOpts.intervalMs
+                  : typeof extraOpts.pollMs === "number"
+                    ? extraOpts.pollMs
+                    : typeof obj.intervalMs === "number"
+                      ? obj.intervalMs
+                      : typeof obj.pollMs === "number"
+                        ? obj.pollMs
+                        : 200;
+              const waitMs = Math.min(Math.max(50, Math.trunc(rawTimeout)), opCtx.remainingMs);
+              const pollMs = Math.max(50, Math.min(1_000, Math.trunc(rawInterval)));
+              const waitDeadline = Date.now() + waitMs;
+              while (true) {
+                const fg = await queryLiveForegroundApp(opCtx.signal);
+                if (matchesAppId(fg, appId)) {
+                  return { matched: true, foregroundApp: fg };
                 }
-                const matched = matches[0]!;
-                return executeActionForScript(
-                  {
-                    deviceId: device.deviceId,
-                    action: "tap",
-                    target: matched.ref,
+                if (Date.now() >= waitDeadline) {
+                  throw new Error(
+                    `waitForApp timed out after ${waitMs}ms waiting for "${appId}" (current: "${fg ?? "unknown"}")`,
+                  );
+                }
+                await sleepAbortable(
+                  Math.min(pollMs, Math.max(1, waitDeadline - Date.now())),
+                  opCtx.signal,
+                );
+              }
+            }
+
+            case "waitForIdle": {
+              const settleMs = Math.max(
+                50,
+                Math.min(5_000, Math.trunc(typeof obj.settleMs === "number" ? obj.settleMs : 300)),
+              );
+              const pollMs = Math.max(
+                50,
+                Math.min(
+                  1_000,
+                  Math.trunc(
+                    typeof obj.intervalMs === "number"
+                      ? obj.intervalMs
+                      : typeof obj.pollMs === "number"
+                        ? obj.pollMs
+                        : Math.min(200, settleMs),
+                  ),
+                ),
+              );
+              const waitMs = Math.min(
+                Math.max(settleMs, Math.trunc(typeof obj.timeoutMs === "number" ? obj.timeoutMs : 5_000)),
+                opCtx.remainingMs,
+              );
+              const waitDeadline = Date.now() + waitMs;
+              let prevSnap = await takeScriptSnapshot({}, opCtx.signal);
+              let stableSince = Date.now();
+              while (true) {
+                const leftMs = waitDeadline - Date.now();
+                if (leftMs <= 0) {
+                  throw new Error(`waitForIdle timed out after ${waitMs}ms waiting for UI to settle`);
+                }
+                await sleepAbortable(Math.min(pollMs, leftMs), opCtx.signal);
+                const nextSnap = await takeScriptSnapshot({}, opCtx.signal);
+                const diff = computeMobileCuaTreeDiff(prevSnap.snapshotId, prevSnap.tree, nextSnap.tree);
+                const isUnchanged =
+                  diff.added.length === 0 &&
+                  diff.removedRefs.length === 0 &&
+                  diff.changed.length === 0;
+                if (isUnchanged) {
+                  const settledMs = Date.now() - stableSince;
+                  if (settledMs >= settleMs) {
+                    return { idle: true, snapshotId: nextSnap.snapshotId, settledMs };
+                  }
+                } else {
+                  stableSince = Date.now();
+                }
+                prevSnap = nextSnap;
+              }
+            }
+
+            case "tapMatch": {
+              const q = parseQuery(first, second);
+              const snap = await getSnapshotForQuery(q, opCtx.signal);
+              const idx = q.index ?? 0;
+              const matches = findMobileCuaElements(snap.tree, { ...q, limit: Math.max(idx + 1, 20) });
+              const matched = matches[idx];
+              if (!matched) {
+                throw new Error(
+                  `tapMatch found ${matches.length} matching mobile element(s), none at index ${idx}`,
+                );
+              }
+              const res = await executeActionForScript(
+                {
+                  deviceId: device.deviceId,
+                  action: "tap",
+                  target: matched.ref,
+                  snapshotId: snap.snapshotId,
+                },
+                opCtx.signal,
+              );
+              return { ...res, snapshotId: snap.snapshotId, matched };
+            }
+
+            case "tap":
+            case "doubleTap":
+            case "longPress": {
+              const actionName =
+                op === "tap" ? "tap" : op === "doubleTap" ? "double_tap" : "long_press";
+              const merged = typeof first === "string" ? { ...asObjectRecord(second), target: first } : obj;
+              const target =
+                typeof merged.target === "string" && merged.target.trim().length > 0
+                  ? merged.target.trim()
+                  : undefined;
+              return executeActionForScript(
+                {
+                  deviceId: device.deviceId,
+                  action: actionName,
+                  ...(target ? { target } : {}),
+                  ...(typeof merged.snapshotId === "string" ? { snapshotId: merged.snapshotId } : {}),
+                  ...(merged.point !== undefined ? { point: merged.point as MobileCuaPoint } : {}),
+                  ...(typeof merged.durationMs === "number" ? { durationMs: merged.durationMs } : {}),
+                },
+                opCtx.signal,
+              );
+            }
+
+            case "swipe": {
+              const merged =
+                typeof first === "string" ? { ...asObjectRecord(second), direction: first } : obj;
+              return executeActionForScript(
+                {
+                  deviceId: device.deviceId,
+                  action: "swipe",
+                  ...(merged.point !== undefined ? { point: merged.point as MobileCuaPoint } : {}),
+                  ...(merged.endPoint !== undefined
+                    ? { endPoint: merged.endPoint as MobileCuaPoint }
+                    : {}),
+                  ...(typeof merged.direction === "string"
+                    ? { direction: merged.direction as MobileCuaActionParams["direction"] }
+                    : {}),
+                  ...(typeof merged.durationMs === "number" ? { durationMs: merged.durationMs } : {}),
+                },
+                opCtx.signal,
+              );
+            }
+
+            case "scrollUntil": {
+              const extraOpts = asObjectRecord(second);
+              const merged: Record<string, unknown> =
+                typeof first === "string"
+                  ? { textContains: first, ...extraOpts }
+                  : { ...obj, ...extraOpts };
+              const q = parseQuery(merged);
+              const direction =
+                typeof merged.direction === "string" &&
+                (merged.direction === "up" ||
+                  merged.direction === "down" ||
+                  merged.direction === "left" ||
+                  merged.direction === "right")
+                  ? merged.direction
+                  : "up";
+              const maxSwipes = Math.max(
+                1,
+                Math.min(20, Math.trunc(typeof merged.maxSwipes === "number" ? merged.maxSwipes : 6)),
+              );
+              const settleMs = Math.max(
+                0,
+                Math.min(3_000, Math.trunc(typeof merged.settleMs === "number" ? merged.settleMs : 250)),
+              );
+              const durationMs =
+                typeof merged.durationMs === "number" ? merged.durationMs : undefined;
+              const shouldTap = merged.tap === true;
+              const idx = q.index ?? 0;
+
+              let snap = await getSnapshotForQuery(q, opCtx.signal);
+              for (let swipeIdx = 0; swipeIdx <= maxSwipes; swipeIdx += 1) {
+                const matches = findMobileCuaElements(snap.tree, {
+                  ...q,
+                  limit: Math.max(idx + 1, 20),
+                });
+                const matched = matches[idx];
+                if (matched) {
+                  let tapResult: MobileCuaActionResult | undefined;
+                  if (shouldTap) {
+                    tapResult = await executeActionForScript(
+                      {
+                        deviceId: device.deviceId,
+                        action: "tap",
+                        target: matched.ref,
+                        snapshotId: snap.snapshotId,
+                      },
+                      opCtx.signal,
+                    );
+                  }
+                  return {
+                    found: true,
+                    swipes: swipeIdx,
                     snapshotId: snap.snapshotId,
-                  },
-                  opCtx.signal,
-                );
-              }
-              case "tap":
-              case "doubleTap":
-              case "longPress": {
-                const actionName =
-                  op === "tap" ? "tap" : op === "doubleTap" ? "double_tap" : "long_press";
-                const target =
-                  typeof first === "string"
-                    ? first
-                    : typeof obj.target === "string"
-                      ? obj.target
-                      : undefined;
-                return executeActionForScript(
-                  {
-                    deviceId: device.deviceId,
-                    action: actionName,
-                    ...(target ? { target } : {}),
-                    ...(typeof obj.snapshotId === "string" ? { snapshotId: obj.snapshotId } : {}),
-                    ...(obj.point !== undefined ? { point: obj.point as MobileCuaPoint } : {}),
-                    ...(typeof obj.durationMs === "number" ? { durationMs: obj.durationMs } : {}),
-                  },
-                  opCtx.signal,
-                );
-              }
-              case "swipe":
-                return executeActionForScript(
+                    node: matched,
+                    ...(tapResult ? { tapResult } : {}),
+                  };
+                }
+                if (swipeIdx >= maxSwipes) break;
+                await executeActionForScript(
                   {
                     deviceId: device.deviceId,
                     action: "swipe",
-                    ...(obj.point !== undefined ? { point: obj.point as MobileCuaPoint } : {}),
-                    ...(obj.endPoint !== undefined ? { endPoint: obj.endPoint as MobileCuaPoint } : {}),
-                    ...(typeof obj.direction === "string"
-                      ? { direction: obj.direction as MobileCuaActionParams["direction"] }
-                      : {}),
-                    ...(typeof obj.durationMs === "number" ? { durationMs: obj.durationMs } : {}),
+                    direction,
+                    ...(durationMs !== undefined ? { durationMs } : {}),
                   },
                   opCtx.signal,
                 );
-              case "typeText": {
-                const text =
-                  typeof first === "string"
-                    ? first
-                    : typeof obj.text === "string"
-                      ? obj.text
-                      : undefined;
-                if (text === undefined) {
-                  throw new MobileCuaError("UNSUPPORTED_ACTION", "dev.typeText requires `text`");
+                if (settleMs > 0) {
+                  await sleepAbortable(
+                    Math.min(settleMs, Math.max(1, opCtx.remainingMs)),
+                    opCtx.signal,
+                  );
                 }
-                return executeActionForScript(
+                snap = await takeScriptSnapshot(
                   {
-                    deviceId: device.deviceId,
-                    action: "type_text",
-                    text,
-                    ...(typeof obj.target === "string" ? { target: obj.target } : {}),
-                    ...(typeof obj.snapshotId === "string" ? { snapshotId: obj.snapshotId } : {}),
+                    ...(q.interactiveOnly !== undefined ? { interactiveOnly: q.interactiveOnly } : {}),
+                    ...(q.maxDepth !== undefined ? { maxDepth: q.maxDepth } : {}),
                   },
                   opCtx.signal,
                 );
               }
-              case "pressKey": {
-                const key =
-                  typeof first === "string"
-                    ? first
-                    : typeof obj.key === "string"
-                      ? obj.key
-                      : undefined;
-                if (!key) {
-                  throw new MobileCuaError("UNSUPPORTED_ACTION", "dev.pressKey requires `key`");
+              throw new Error(
+                `SCROLL_UNTIL_NOT_FOUND: Mobile element not found after ${maxSwipes} ${direction} swipe(s)`,
+              );
+            }
+
+            case "typeText": {
+              let merged: Record<string, unknown>;
+              if (typeof first === "string") {
+                if (typeof second === "string") {
+                  merged = { ...asObjectRecord(args[2]), target: first, text: second };
+                } else {
+                  merged = { ...asObjectRecord(second), text: first };
                 }
-                return executeActionForScript(
-                  { deviceId: device.deviceId, action: "press_key", key },
-                  opCtx.signal,
-                );
+              } else {
+                merged = obj;
               }
-              case "back":
-                return executeActionForScript(
-                  { deviceId: device.deviceId, action: "back" },
-                  opCtx.signal,
-                );
-              case "home":
-                return executeActionForScript(
-                  { deviceId: device.deviceId, action: "home" },
-                  opCtx.signal,
-                );
-              case "foregroundApp": {
-                if (this.backend.getForegroundApp) {
-                  driverCalls += 1;
-                  const fg = await this.backend.getForegroundApp(device, { signal: opCtx.signal });
-                  if (fg) lastForegroundApp = fg;
-                  return fg ?? null;
+              const text = typeof merged.text === "string" ? merged.text : undefined;
+              if (text === undefined) {
+                throw new MobileCuaError("UNSUPPORTED_ACTION", "dev.typeText requires `text`");
+              }
+              return executeActionForScript(
+                {
+                  deviceId: device.deviceId,
+                  action: "type_text",
+                  text,
+                  ...(typeof merged.target === "string" ? { target: merged.target } : {}),
+                  ...(typeof merged.snapshotId === "string" ? { snapshotId: merged.snapshotId } : {}),
+                },
+                opCtx.signal,
+              );
+            }
+
+            case "pressKey": {
+              const key =
+                typeof first === "string"
+                  ? first
+                  : typeof obj.key === "string"
+                    ? obj.key
+                    : undefined;
+              if (!key) {
+                throw new MobileCuaError("UNSUPPORTED_ACTION", "dev.pressKey requires `key`");
+              }
+              return executeActionForScript(
+                { deviceId: device.deviceId, action: "press_key", key },
+                opCtx.signal,
+              );
+            }
+
+            case "back":
+              return executeActionForScript(
+                { deviceId: device.deviceId, action: "back" },
+                opCtx.signal,
+              );
+
+            case "home":
+              return executeActionForScript(
+                { deviceId: device.deviceId, action: "home" },
+                opCtx.signal,
+              );
+
+            case "launchApp": {
+              const appId =
+                typeof first === "string"
+                  ? first.trim()
+                  : typeof obj.appId === "string"
+                    ? obj.appId.trim()
+                    : "";
+              if (!appId) {
+                throw new MobileCuaError("UNSUPPORTED_ACTION", "dev.launchApp requires `appId`");
+              }
+              return executeActionForScript(
+                { deviceId: device.deviceId, action: "launch_app", appId },
+                opCtx.signal,
+              );
+            }
+
+            case "stopApp": {
+              const appId =
+                typeof first === "string"
+                  ? first.trim()
+                  : typeof obj.appId === "string"
+                    ? obj.appId.trim()
+                    : "";
+              if (!appId) {
+                throw new MobileCuaError("UNSUPPORTED_ACTION", "dev.stopApp requires `appId`");
+              }
+              return executeActionForScript(
+                { deviceId: device.deviceId, action: "stop_app", appId },
+                opCtx.signal,
+              );
+            }
+
+            case "openUrl": {
+              const url =
+                typeof first === "string"
+                  ? first.trim()
+                  : typeof obj.url === "string"
+                    ? obj.url.trim()
+                    : "";
+              if (!url) {
+                throw new MobileCuaError("UNSUPPORTED_ACTION", "dev.openUrl requires `url`");
+              }
+              return executeActionForScript(
+                { deviceId: device.deviceId, action: "open_url", url },
+                opCtx.signal,
+              );
+            }
+
+            case "foregroundApp":
+              return queryLiveForegroundApp(opCtx.signal);
+
+            case "assert":
+            case "assertVisible":
+            case "assertGone": {
+              const isQueryOp =
+                op === "assertVisible" ||
+                op === "assertGone" ||
+                (first !== null && typeof first === "object" && !Array.isArray(first));
+              const customMsg =
+                typeof second === "string" && second.trim().length > 0
+                  ? second.trim()
+                  : typeof asObjectRecord(second).message === "string"
+                    ? String(asObjectRecord(second).message).trim()
+                    : undefined;
+
+              if (!isQueryOp) {
+                if (!first) {
+                  throw new Error(
+                    `ASSERTION_FAILED: ${customMsg || "Condition evaluated to falsy"}`,
+                  );
                 }
-                return lastForegroundApp ?? null;
+                return { ok: true };
+              }
+
+              const q = parseQuery(first, typeof second === "object" ? second : undefined);
+              const wantGone = op === "assertGone" || (op === "assert" && q.gone === true);
+              const rawTimeoutMs =
+                typeof q.timeoutMs === "number" && Number.isFinite(q.timeoutMs)
+                  ? Math.max(0, Math.trunc(q.timeoutMs))
+                  : 0;
+              const effectiveTimeoutMs = Math.min(rawTimeoutMs, opCtx.remainingMs);
+              const pollMs = Math.max(50, Math.min(1_000, Math.trunc(q.intervalMs ?? 150)));
+              const assertDeadline = Date.now() + effectiveTimeoutMs;
+              const idx = q.index ?? 0;
+              let attempt = 0;
+
+              while (true) {
+                const snap =
+                  attempt === 0 && effectiveTimeoutMs === 0
+                    ? await getSnapshotForQuery(q, opCtx.signal)
+                    : await takeScriptSnapshot(
+                        {
+                          ...(q.interactiveOnly !== undefined
+                            ? { interactiveOnly: q.interactiveOnly }
+                            : {}),
+                          ...(q.maxDepth !== undefined ? { maxDepth: q.maxDepth } : {}),
+                        },
+                        opCtx.signal,
+                      );
+                attempt += 1;
+                const matches = findMobileCuaElements(snap.tree, { ...q, limit: idx + 1 });
+                const satisfied = wantGone ? matches.length === 0 : Boolean(matches[idx]);
+                if (satisfied) {
+                  return {
+                    ok: true,
+                    snapshotId: snap.snapshotId,
+                    ...(!wantGone && matches[idx] ? { node: matches[idx] } : {}),
+                  };
+                }
+                const leftMs = assertDeadline - Date.now();
+                if (leftMs <= 0) {
+                  throw new Error(
+                    `ASSERTION_FAILED: ${customMsg || q.message || `Expected mobile element ${wantGone ? "to be gone" : "to be visible"}`}`,
+                  );
+                }
+                await sleepAbortable(Math.min(pollMs, leftMs), opCtx.signal);
               }
             }
-          },
+
+            case "assertForegroundApp": {
+              const extraOpts = asObjectRecord(second);
+              const expectedApp =
+                typeof first === "string"
+                  ? first.trim()
+                  : typeof obj.appId === "string"
+                    ? obj.appId.trim()
+                    : "";
+              if (!expectedApp) {
+                throw new Error(
+                  "INVALID_ARGUMENT: dev.assertForegroundApp requires non-empty `appId`",
+                );
+              }
+              const customMsg =
+                typeof second === "string" && second.trim().length > 0
+                  ? second.trim()
+                  : typeof extraOpts.message === "string" && extraOpts.message.trim().length > 0
+                    ? extraOpts.message.trim()
+                    : typeof obj.message === "string" && obj.message.trim().length > 0
+                      ? obj.message.trim()
+                      : undefined;
+              const rawTimeoutMs =
+                typeof extraOpts.timeoutMs === "number"
+                  ? extraOpts.timeoutMs
+                  : typeof obj.timeoutMs === "number"
+                    ? obj.timeoutMs
+                    : 0;
+              const effectiveTimeoutMs = Math.max(0, Math.min(Math.trunc(rawTimeoutMs), opCtx.remainingMs));
+              const pollMs = Math.max(
+                50,
+                Math.min(
+                  1_000,
+                  Math.trunc(
+                    typeof extraOpts.intervalMs === "number"
+                      ? extraOpts.intervalMs
+                      : typeof obj.intervalMs === "number"
+                        ? obj.intervalMs
+                        : 150,
+                  ),
+                ),
+              );
+              const assertDeadline = Date.now() + effectiveTimeoutMs;
+              while (true) {
+                const fg = await queryLiveForegroundApp(opCtx.signal);
+                if (matchesAppId(fg, expectedApp)) {
+                  return { ok: true, foregroundApp: fg };
+                }
+                const leftMs = assertDeadline - Date.now();
+                if (leftMs <= 0) {
+                  throw new Error(
+                    `ASSERTION_FAILED: ${customMsg || `Expected foreground app "${expectedApp}", got "${fg ?? "unknown"}"`}`,
+                  );
+                }
+                await sleepAbortable(Math.min(pollMs, leftMs), opCtx.signal);
+              }
+            }
+
+            case "screenshot": {
+              if (keyframes.length >= MAX_MOBILE_SCRIPT_KEYFRAMES) {
+                throw new Error(
+                  `MOBILE_CUA_SCRIPT_KEYFRAME_LIMIT: dev.screenshot() is capped at ${MAX_MOBILE_SCRIPT_KEYFRAMES} keyframes per script`,
+                );
+              }
+              const label =
+                typeof obj.label === "string" && obj.label.trim().length > 0
+                  ? redactText(obj.label.trim()).slice(0, 120)
+                  : undefined;
+              const shotParams = MobileCuaScreenshotParamsSchema.parse({
+                deviceId: device.deviceId,
+                format: obj.format === "png" ? "png" : (params.screenshotFormat ?? "jpeg"),
+                quality:
+                  typeof obj.quality === "number"
+                    ? obj.quality
+                    : (params.screenshotQuality ?? 75),
+                ...(typeof obj.maxWidth === "number"
+                  ? { maxWidth: obj.maxWidth }
+                  : params.screenshotMaxWidth !== undefined
+                    ? { maxWidth: params.screenshotMaxWidth }
+                    : {}),
+                inlineImage: true,
+                ...(params.policyAssumedTier ? { policyAssumedTier: params.policyAssumedTier } : {}),
+              });
+              const shot = await this.screenshotUnlocked(shotParams, {
+                signal: opCtx.signal,
+                device,
+                onDriverCall: () => {
+                  driverCalls += 1;
+                },
+              });
+              lastDriverUsed = shot.driverUsed;
+              if (shot.foregroundApp) lastForegroundApp = shot.foregroundApp;
+              keyframes.push({
+                ...(label ? { label } : {}),
+                screenshot: shot,
+              });
+              return {
+                screenshotId: shot.screenshotId,
+                ...(label ? { label } : {}),
+                mimeType: shot.mimeType,
+                byteSize: shot.byteSize,
+                ...(shot.imageSizePx ? { imageSizePx: shot.imageSizePx } : {}),
+                ...(shot.screenSize ? { screenSize: shot.screenSize } : {}),
+                driverUsed: shot.driverUsed,
+              };
+            }
+          }
         },
-        {
-          script: params.script,
-          maxOps: params.maxOps,
-          timeoutMs: params.timeoutMs,
-          signal: opts?.signal,
-        },
-      );
+      };
 
-      let finalSnapshot: MobileCuaSnapshotResult | undefined;
-      let finalScreenshot: MobileCuaScreenshotResult | undefined;
+      const replPoolKey = params.replSessionId
+        ? `${normalizeMobileCuaDeviceId(device.deviceId)}::${params.replSessionId}`
+        : undefined;
+      let replReused: boolean | undefined;
 
-      if (params.finalObserve === "snapshot" || params.finalObserve === "delta_snapshot") {
-        finalSnapshot = await this.snapshotUnlocked(
-          MobileCuaSnapshotParamsSchema.parse({
-            deviceId: device.deviceId,
-            maxDepth: params.snapshotMaxDepth ?? 12,
-            interactiveOnly: params.snapshotInteractiveOnly ?? true,
-            delta: params.finalObserve === "delta_snapshot",
-          }),
-          {
-            signal: opts?.signal,
-            device,
-            onDriverCall: () => {
-              driverCalls += 1;
+      try {
+        const runResult = replPoolKey
+          ? await this.replPool.run(replPoolKey, scriptHost, {
+              script: params.script,
+              maxOps: params.maxOps,
+              timeoutMs: params.timeoutMs,
+              signal: opts?.signal,
+              reset: params.resetRepl === true,
+            })
+          : await runSandboxedMobileCuaScript(scriptHost, {
+              script: params.script,
+              maxOps: params.maxOps,
+              timeoutMs: params.timeoutMs,
+              signal: opts?.signal,
+            });
+        if ("replReused" in runResult && typeof runResult.replReused === "boolean") {
+          replReused = runResult.replReused;
+        }
+
+        let finalSnapshot: MobileCuaSnapshotResult | undefined;
+        let finalScreenshot: MobileCuaScreenshotResult | undefined;
+
+        if (params.finalObserve === "snapshot" || params.finalObserve === "delta_snapshot") {
+          finalSnapshot = await this.snapshotUnlocked(
+            MobileCuaSnapshotParamsSchema.parse({
+              deviceId: device.deviceId,
+              maxDepth: params.snapshotMaxDepth ?? 12,
+              interactiveOnly: params.snapshotInteractiveOnly ?? true,
+              delta: params.finalObserve === "delta_snapshot",
+              ...(params.policyAssumedTier ? { policyAssumedTier: params.policyAssumedTier } : {}),
+            }),
+            {
+              signal: opts?.signal,
+              device,
+              onDriverCall: () => {
+                driverCalls += 1;
+              },
             },
-          },
-        );
-        lastDriverUsed = finalSnapshot.driverUsed;
-        lastSnapshotId = finalSnapshot.snapshotId;
-        if (finalSnapshot.foregroundApp) lastForegroundApp = finalSnapshot.foregroundApp;
-      } else if (params.finalObserve === "screenshot") {
-        finalScreenshot = await this.screenshotUnlocked(
-          MobileCuaScreenshotParamsSchema.parse({
-            deviceId: device.deviceId,
-            format: params.screenshotFormat ?? "png",
-            ...(params.screenshotQuality !== undefined ? { quality: params.screenshotQuality } : {}),
-            ...(params.screenshotMaxWidth !== undefined
-              ? { maxWidth: params.screenshotMaxWidth }
-              : {}),
-            ...(params.inlineImage !== undefined ? { inlineImage: params.inlineImage } : {}),
-            ...(params.policyAssumedTier ? { policyAssumedTier: params.policyAssumedTier } : {}),
-          }),
-          {
-            signal: opts?.signal,
-            device,
-            onDriverCall: () => {
-              driverCalls += 1;
+          );
+          lastDriverUsed = finalSnapshot.driverUsed;
+          lastSnapshotId = finalSnapshot.snapshotId;
+          if (finalSnapshot.foregroundApp) lastForegroundApp = finalSnapshot.foregroundApp;
+        } else if (params.finalObserve === "screenshot") {
+          finalScreenshot = await this.screenshotUnlocked(
+            MobileCuaScreenshotParamsSchema.parse({
+              deviceId: device.deviceId,
+              format: params.screenshotFormat ?? "png",
+              ...(params.screenshotQuality !== undefined ? { quality: params.screenshotQuality } : {}),
+              ...(params.screenshotMaxWidth !== undefined
+                ? { maxWidth: params.screenshotMaxWidth }
+                : {}),
+              ...(params.inlineImage !== undefined ? { inlineImage: params.inlineImage } : {}),
+              ...(params.policyAssumedTier ? { policyAssumedTier: params.policyAssumedTier } : {}),
+            }),
+            {
+              signal: opts?.signal,
+              device,
+              onDriverCall: () => {
+                driverCalls += 1;
+              },
             },
-          },
-        );
-        lastDriverUsed = finalScreenshot.driverUsed;
-        if (finalScreenshot.foregroundApp) lastForegroundApp = finalScreenshot.foregroundApp;
-      }
+          );
+          lastDriverUsed = finalScreenshot.driverUsed;
+          if (finalScreenshot.foregroundApp) lastForegroundApp = finalScreenshot.foregroundApp;
+        }
 
-      return MobileCuaScriptResultSchema.parse({
-        ok: true,
-        deviceId: device.deviceId,
-        platform: device.platform,
-        kind: device.kind,
-        ...(runResult.hasResult ? { result: runResult.result } : {}),
-        logs: runResult.logs,
-        stateSummary: {
+        return MobileCuaScriptResultSchema.parse({
+          ok: true,
           deviceId: device.deviceId,
           platform: device.platform,
           kind: device.kind,
-          ...(lastForegroundApp ? { foregroundApp: lastForegroundApp } : {}),
-          driverUsed: lastDriverUsed,
+          ...(runResult.hasResult ? { result: runResult.result } : {}),
+          logs: runResult.logs,
           opsExecuted: runResult.opsExecuted,
-          driverCalls,
-          durationMs: Math.max(0, Date.now() - startedAt),
           ...(lastSnapshotId ? { lastSnapshotId } : {}),
-        },
-        ...(finalSnapshot ? { finalSnapshot } : {}),
-        ...(finalScreenshot ? { finalScreenshot } : {}),
-      });
+          stateSummary: {
+            deviceId: device.deviceId,
+            platform: device.platform,
+            kind: device.kind,
+            ...(lastForegroundApp ? { foregroundApp: lastForegroundApp } : {}),
+            driverUsed: lastDriverUsed,
+            opsExecuted: runResult.opsExecuted,
+            driverCalls,
+            durationMs: Math.max(0, Date.now() - startedAt),
+            ...(lastSnapshotId ? { lastSnapshotId } : {}),
+          },
+          ...(keyframes.length > 0 ? { keyframes } : {}),
+          ...(finalSnapshot ? { finalSnapshot } : {}),
+          ...(finalScreenshot ? { finalScreenshot } : {}),
+          ...(params.replSessionId ? { replSessionId: params.replSessionId } : {}),
+          ...(replReused !== undefined ? { replReused } : {}),
+        });
+      } catch (err) {
+        if (err instanceof MobileCuaScriptExecutionError && !opts?.signal?.aborted) {
+          let finalSnapshot: MobileCuaSnapshotResult | undefined;
+          let finalScreenshot: MobileCuaScreenshotResult | undefined;
+          try {
+            if (params.finalObserve === "screenshot") {
+              finalScreenshot = await this.screenshotUnlocked(
+                MobileCuaScreenshotParamsSchema.parse({
+                  deviceId: device.deviceId,
+                  format: params.screenshotFormat ?? "jpeg",
+                  quality: params.screenshotQuality ?? 75,
+                  ...(params.screenshotMaxWidth !== undefined
+                    ? { maxWidth: params.screenshotMaxWidth }
+                    : {}),
+                  inlineImage: params.inlineImage ?? true,
+                  ...(params.policyAssumedTier ? { policyAssumedTier: params.policyAssumedTier } : {}),
+                }),
+                {
+                  signal: opts?.signal,
+                  device,
+                  onDriverCall: () => {
+                    driverCalls += 1;
+                  },
+                },
+              );
+              lastDriverUsed = finalScreenshot.driverUsed;
+              if (finalScreenshot.foregroundApp) lastForegroundApp = finalScreenshot.foregroundApp;
+            } else if (params.finalObserve !== "none") {
+              finalSnapshot = await this.snapshotUnlocked(
+                MobileCuaSnapshotParamsSchema.parse({
+                  deviceId: device.deviceId,
+                  maxDepth: params.snapshotMaxDepth ?? 12,
+                  interactiveOnly: params.snapshotInteractiveOnly ?? true,
+                  delta: false,
+                  ...(params.policyAssumedTier ? { policyAssumedTier: params.policyAssumedTier } : {}),
+                }),
+                {
+                  signal: opts?.signal,
+                  device,
+                  onDriverCall: () => {
+                    driverCalls += 1;
+                  },
+                },
+              );
+              lastDriverUsed = finalSnapshot.driverUsed;
+              lastSnapshotId = finalSnapshot.snapshotId;
+              if (finalSnapshot.foregroundApp) lastForegroundApp = finalSnapshot.foregroundApp;
+            }
+          } catch (obsErr) {
+            if (obsErr instanceof MobileCuaError && FATAL_SCRIPT_ERROR_CODES.has(obsErr.code)) {
+              throw obsErr;
+            }
+          }
+
+          return MobileCuaScriptResultSchema.parse({
+            ok: false,
+            error: redactText(err.errorMessage),
+            ...(err.failedOp ? { failedOp: err.failedOp } : {}),
+            deviceId: device.deviceId,
+            platform: device.platform,
+            kind: device.kind,
+            logs: err.logs.map(redactText),
+            opsExecuted: err.opsExecuted,
+            ...(lastSnapshotId ? { lastSnapshotId } : {}),
+            stateSummary: {
+              deviceId: device.deviceId,
+              platform: device.platform,
+              kind: device.kind,
+              ...(lastForegroundApp ? { foregroundApp: lastForegroundApp } : {}),
+              driverUsed: lastDriverUsed,
+              opsExecuted: err.opsExecuted,
+              driverCalls,
+              durationMs: Math.max(0, Date.now() - startedAt),
+              ...(lastSnapshotId ? { lastSnapshotId } : {}),
+            },
+            ...(keyframes.length > 0 ? { keyframes } : {}),
+            ...(finalSnapshot ? { finalSnapshot, recoverySnapshot: finalSnapshot } : {}),
+            ...(finalScreenshot ? { finalScreenshot } : {}),
+            ...(params.replSessionId ? { replSessionId: params.replSessionId } : {}),
+            ...(replReused !== undefined ? { replReused } : {}),
+          });
+        }
+        if (typedSecrets.length > 0 && err instanceof Error) {
+          const scrubbed = redactText(err.message);
+          if (scrubbed !== err.message) {
+            if (err instanceof MobileCuaError) {
+              throw new MobileCuaError(err.code, scrubbed, err.details);
+            }
+            throw new Error(scrubbed);
+          }
+        }
+        throw err;
+      }
     });
   }
 
@@ -3778,6 +4537,7 @@ export class MobileCuaBridge {
 
   public async dispose(): Promise<void> {
     this.stopAllStreams("bridge_disposed");
+    await this.replPool.dispose();
     this.trajectoryStore.clearAll();
     this.snapshotsByDevice.clear();
     this.screenshotsByDevice.clear();

@@ -64,6 +64,7 @@ import {
   buildSidechatParentContext,
   buildSidechatSystemInstructions,
 } from "./sidechat-context.js";
+import { prepareTurnRuntimeOverridesForDispatch } from "./turn-lifecycle.js";
 import {
   extractBindingChannelMeta,
   isWildcardBindHost,
@@ -2311,6 +2312,7 @@ export class OutboxAndEventsService implements OutboxAndEventsServiceFacade {
 
       // Sync logical lane / root tree / workstream identity, Bot-level approvalRules, and active SQLite Soft L2 grants
       // onto `session.run_turn` so grants survive Auto-Rollover, delegated child sessions, and NodeAgent restarts.
+      let turnOverrides: ReturnType<typeof prepareTurnRuntimeOverridesForDispatch> | null = null;
       if (sess) {
         payload.logicalLaneId = sess.logicalLaneId || sess.id;
         payload.rootSessionId = sess.rootSessionId;
@@ -2325,8 +2327,21 @@ export class OutboxAndEventsService implements OutboxAndEventsServiceFacade {
         } else {
           delete payload.modeId;
         }
-        if (sess.extraConfigOptions && Object.keys(sess.extraConfigOptions).length > 0) {
-          payload.extraConfigOptions = sess.extraConfigOptions;
+        const dispatchRunId =
+          typeof effect.runId === "string" && effect.runId
+            ? effect.runId
+            : typeof payload.runId === "string"
+              ? payload.runId
+              : "";
+        turnOverrides = prepareTurnRuntimeOverridesForDispatch(this.ctx, dispatchRunId, sess);
+        if (turnOverrides.effort !== undefined) {
+          payload.effort = turnOverrides.effort;
+        }
+        if (
+          turnOverrides.extraConfigOptions &&
+          Object.keys(turnOverrides.extraConfigOptions).length > 0
+        ) {
+          payload.extraConfigOptions = turnOverrides.extraConfigOptions;
         } else {
           delete payload.extraConfigOptions;
         }
@@ -2359,7 +2374,9 @@ export class OutboxAndEventsService implements OutboxAndEventsServiceFacade {
           priority: "normal",
           timeoutMs: 15_000,
         });
+        turnOverrides?.commit();
       } catch (err) {
+        turnOverrides?.rollback();
         // Restore prior hash so outbox retry still emits any pending SOUL/INVARIANTS refresh
         if (prevKnowledgeHash === undefined) {
           this.ctx.sessionKnowledgeHashes.delete(sess.id);

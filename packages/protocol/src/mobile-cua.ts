@@ -1024,6 +1024,12 @@ export const MobileCuaActionResultSchema = z.object({
 });
 export type MobileCuaActionResult = z.infer<typeof MobileCuaActionResultSchema>;
 
+export const MobileCuaScriptKeyframeSchema = z.object({
+  label: z.string().max(120).optional(),
+  screenshot: MobileCuaScreenshotResultSchema,
+});
+export type MobileCuaScriptKeyframe = z.infer<typeof MobileCuaScriptKeyframeSchema>;
+
 export const MobileCuaScriptParamsSchema = z.object({
   deviceId: z.string().trim().min(1),
   script: z.string().min(1).max(16_384),
@@ -1036,6 +1042,8 @@ export const MobileCuaScriptParamsSchema = z.object({
   screenshotQuality: z.number().int().min(30).max(95).optional(),
   screenshotMaxWidth: z.number().int().min(320).max(1920).optional(),
   inlineImage: z.boolean().optional(),
+  replSessionId: z.string().trim().min(1).max(128).optional(),
+  resetRepl: z.boolean().optional(),
   policyAssumedTier: MobileCuaPolicyAssumedTierSchema.optional(),
 });
 export type MobileCuaScriptParams = z.infer<typeof MobileCuaScriptParamsSchema>;
@@ -1046,10 +1054,18 @@ export const MobileCuaScriptResultSchema = z.object({
   platform: MobileCuaPlatformSchema,
   kind: MobileCuaDeviceKindSchema,
   result: z.unknown().optional(),
+  error: z.string().optional(),
+  failedOp: z.string().optional(),
   logs: z.array(z.string()).default([]),
+  opsExecuted: z.number().int().nonnegative().optional(),
+  lastSnapshotId: z.string().min(1).optional(),
   stateSummary: MobileCuaStateSummarySchema,
+  keyframes: z.array(MobileCuaScriptKeyframeSchema).max(4).optional(),
   finalSnapshot: MobileCuaSnapshotResultSchema.optional(),
   finalScreenshot: MobileCuaScreenshotResultSchema.optional(),
+  recoverySnapshot: MobileCuaSnapshotResultSchema.optional(),
+  replSessionId: z.string().min(1).optional(),
+  replReused: z.boolean().optional(),
 });
 export type MobileCuaScriptResult = z.infer<typeof MobileCuaScriptResultSchema>;
 

@@ -179,6 +179,8 @@ export interface DelegatedTaskInput {
   provider?: string;
   model?: string;
   effort?: EffortLevel;
+  /** Optional per-turn fast-mode override for the delegated turn (never mutates sticky session defaults). */
+  fast?: boolean;
   useSandbox?: boolean;
   /** Optional Soft L2 rule IDs to inherit from caller session (strictly intersection-checked against owner-approved caller grants). */
   inheritedSoftGrants?: string[];
@@ -195,6 +197,10 @@ export interface PreparedDelegatedTask {
   cwd: string;
   useSandbox: boolean;
   createdNewSession: boolean;
+  /** Optional per-turn effort override applied when reusing an existing session without mutating its sticky effort. */
+  turnEffortOverride?: EffortLevel;
+  /** Optional per-turn fast-mode override applied ONLY to this delegated turn. */
+  turnFastOverride?: boolean;
   inheritedSoftGrants?: string[];
   targetPaths?: string[];
   skipContextPack?: boolean;
@@ -209,6 +215,10 @@ export interface PreparedDelegatedTask {
 export type HubSubmitTurnParams = Parameters<CoreOrchestrator["submitTurn"]>[0] & {
   skipContextPack?: boolean;
   targetPaths?: readonly string[];
+  /** Optional per-turn reasoning effort override (applies ONLY to this turn; never mutates sticky session effort). */
+  effort?: EffortLevel;
+  /** Optional per-turn fast-mode override (applies ONLY to this turn; automatically restores baseline on subsequent turns). */
+  fast?: boolean;
 };
 
 export interface HubLifecycleLaunchRequest {

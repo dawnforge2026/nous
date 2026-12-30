@@ -26,6 +26,8 @@ export interface MobileCuaElementQuery {
   resourceId?: string;
   accessibilityId?: string;
   contentDescContains?: string;
+  interactiveOnly?: boolean;
+  index?: number;
   limit?: number;
 }
 
@@ -1094,22 +1096,165 @@ export function applyMobileCuaSnapshotFilter(
   return matched;
 }
 
+function normalizeDiffText(node: MobileCuaElementNode): string {
+  const raw = node.text ?? node.contentDesc ?? "";
+  return raw.trim().toLowerCase().replace(/\s+/g, " ");
+}
+
+function quantizeDiffBounds(bounds?: MobileCuaRect, gridPx = 16): string {
+  if (!bounds) return "";
+  const q = (n: number) => Math.round(n / gridPx) * gridPx;
+  return `${q(bounds.x)},${q(bounds.y)},${q(bounds.width)},${q(bounds.height)}`;
+}
+
+function buildStrongSemanticKey(node: MobileCuaElementNode): string | null {
+  const role = node.role.trim().toLowerCase();
+  const rid = node.resourceId?.trim().toLowerCase();
+  if (rid) return `rid:${role}|${rid}`;
+  const aid = node.accessibilityId?.trim().toLowerCase();
+  if (aid) return `aid:${role}|${aid}`;
+  return null;
+}
+
 /**
- * Computes incremental `MobileCuaTreeDiff` between a previous snapshot tree and the current tree.
+ * Computes incremental `MobileCuaTreeDiff` between a previous snapshot tree and the current tree
+ * using stable semantic identity (`resourceId`, `accessibilityId`, `role + normalizedText`,
+ * and `role + quantizedBounds`) with duplicate-sibling disambiguation so inserting a banner or
+ * toast at index 0 produces a minimal accurate diff instead of cascading false `@mN` shifts.
  */
 export function computeMobileCuaTreeDiff(
   baseSnapshotId: string,
   previousTree: readonly MobileCuaElementNode[],
   currentTree: readonly MobileCuaElementNode[],
 ): MobileCuaTreeDiff {
-  const prevMap = new Map<string, MobileCuaElementNode>();
-  for (const node of flattenMobileCuaTree(previousTree)) {
-    prevMap.set(node.ref, stripChildren(node));
-  }
-  const currMap = new Map<string, MobileCuaElementNode>();
-  for (const node of flattenMobileCuaTree(currentTree)) {
-    currMap.set(node.ref, stripChildren(node));
-  }
+  const prevNodes = flattenMobileCuaTree(previousTree).map(stripChildren);
+  const currNodes = flattenMobileCuaTree(currentTree).map(stripChildren);
+
+  const matchedPrev = new Set<number>();
+  const matchedCurr = new Set<number>();
+  const pairs: Array<{ prevIdx: number; currIdx: number }> = [];
+
+  const pairBucket = (prevIndices: number[], currIndices: number[]): void => {
+    if (prevIndices.length === 0 || currIndices.length === 0) return;
+    if (prevIndices.length === 1 && currIndices.length === 1) {
+      const pIdx = prevIndices[0]!;
+      const cIdx = currIndices[0]!;
+      matchedPrev.add(pIdx);
+      matchedCurr.add(cIdx);
+      pairs.push({ prevIdx: pIdx, currIdx: cIdx });
+      return;
+    }
+
+    const remPrev = [...prevIndices];
+    const remCurr = [...currIndices];
+
+    const subPairByKey = (keyFn: (n: MobileCuaElementNode) => string | null): void => {
+      if (remPrev.length === 0 || remCurr.length === 0) return;
+      const prevBySub = new Map<string, number[]>();
+      for (const pIdx of remPrev) {
+        const k = keyFn(prevNodes[pIdx]!);
+        if (!k) continue;
+        let arr = prevBySub.get(k);
+        if (!arr) {
+          arr = [];
+          prevBySub.set(k, arr);
+        }
+        arr.push(pIdx);
+      }
+      const nextRemCurr: number[] = [];
+      const consumedPrev = new Set<number>();
+      for (const cIdx of remCurr) {
+        const k = keyFn(currNodes[cIdx]!);
+        const bucket = k ? prevBySub.get(k) : undefined;
+        if (bucket && bucket.length > 0) {
+          const pIdx = bucket.shift()!;
+          consumedPrev.add(pIdx);
+          matchedPrev.add(pIdx);
+          matchedCurr.add(cIdx);
+          pairs.push({ prevIdx: pIdx, currIdx: cIdx });
+        } else {
+          nextRemCurr.push(cIdx);
+        }
+      }
+      if (consumedPrev.size > 0) {
+        remPrev.splice(0, remPrev.length, ...remPrev.filter((idx) => !consumedPrev.has(idx)));
+        remCurr.splice(0, remCurr.length, ...nextRemCurr);
+      }
+    };
+
+    // Disambiguate duplicate siblings: exact (text + quantizedBounds) -> text -> quantizedBounds -> ordinal
+    subPairByKey((n) => {
+      const t = normalizeDiffText(n);
+      const b = quantizeDiffBounds(n.bounds);
+      return t && b ? `${t}|${b}` : null;
+    });
+    subPairByKey((n) => {
+      const t = normalizeDiffText(n);
+      return t || null;
+    });
+    subPairByKey((n) => {
+      const b = quantizeDiffBounds(n.bounds);
+      return b || null;
+    });
+
+    const count = Math.min(remPrev.length, remCurr.length);
+    for (let i = 0; i < count; i += 1) {
+      const pIdx = remPrev[i]!;
+      const cIdx = remCurr[i]!;
+      matchedPrev.add(pIdx);
+      matchedCurr.add(cIdx);
+      pairs.push({ prevIdx: pIdx, currIdx: cIdx });
+    }
+  };
+
+  const runPass = (keyFn: (node: MobileCuaElementNode) => string | null): void => {
+    const prevBuckets = new Map<string, number[]>();
+    const currBuckets = new Map<string, number[]>();
+    for (let i = 0; i < prevNodes.length; i += 1) {
+      if (matchedPrev.has(i)) continue;
+      const k = keyFn(prevNodes[i]!);
+      if (!k) continue;
+      let arr = prevBuckets.get(k);
+      if (!arr) {
+        arr = [];
+        prevBuckets.set(k, arr);
+      }
+      arr.push(i);
+    }
+    for (let j = 0; j < currNodes.length; j += 1) {
+      if (matchedCurr.has(j)) continue;
+      const k = keyFn(currNodes[j]!);
+      if (!k) continue;
+      let arr = currBuckets.get(k);
+      if (!arr) {
+        arr = [];
+        currBuckets.set(k, arr);
+      }
+      arr.push(j);
+    }
+    for (const [k, cList] of currBuckets.entries()) {
+      const pList = prevBuckets.get(k);
+      if (pList && pList.length > 0) {
+        pairBucket(pList, cList);
+      }
+    }
+  };
+
+  // Pass 1: Strong IDs (`resourceId` / `accessibilityId`)
+  runPass(buildStrongSemanticKey);
+  // Pass 2: Semantic `role + normalizedText`
+  runPass((n) => {
+    const t = normalizeDiffText(n);
+    return t ? `rt:${n.role.trim().toLowerCase()}|${t}` : null;
+  });
+  // Pass 3: `role + quantizedBounds` fallback (covers icon-only controls & text-changed nodes without IDs)
+  runPass((n) => {
+    const b = quantizeDiffBounds(n.bounds);
+    return b ? `rb:${n.role.trim().toLowerCase()}|${b}` : null;
+  });
+
+  // Sort matched pairs in current-tree document order for deterministic `changed` output
+  pairs.sort((a, b) => a.currIdx - b.currIdx);
 
   const added: MobileCuaElementNode[] = [];
   const removedRefs: string[] = [];
@@ -1129,12 +1274,9 @@ export function computeMobileCuaTreeDiff(
     "isPassword",
   ];
 
-  for (const [ref, curr] of currMap.entries()) {
-    const prev = prevMap.get(ref);
-    if (!prev) {
-      added.push(curr);
-      continue;
-    }
+  for (const { prevIdx, currIdx } of pairs) {
+    const prev = prevNodes[prevIdx]!;
+    const curr = currNodes[currIdx]!;
     const diffFields: Record<string, unknown> = {};
     for (const key of comparedKeys) {
       if (JSON.stringify(prev[key]) !== JSON.stringify(curr[key])) {
@@ -1142,13 +1284,18 @@ export function computeMobileCuaTreeDiff(
       }
     }
     if (Object.keys(diffFields).length > 0) {
-      changed.push({ ref, fields: diffFields });
+      changed.push({ ref: curr.ref, fields: diffFields });
     }
   }
 
-  for (const ref of prevMap.keys()) {
-    if (!currMap.has(ref)) {
-      removedRefs.push(ref);
+  for (let j = 0; j < currNodes.length; j += 1) {
+    if (!matchedCurr.has(j)) {
+      added.push(currNodes[j]!);
+    }
+  }
+  for (let i = 0; i < prevNodes.length; i += 1) {
+    if (!matchedPrev.has(i)) {
+      removedRefs.push(prevNodes[i]!.ref);
     }
   }
 
@@ -1169,10 +1316,20 @@ export function findMobileCuaElements(
   const resourceIdNeedle = query.resourceId?.trim().toLowerCase();
   const accessibilityIdNeedle = query.accessibilityId?.trim().toLowerCase();
   const contentDescContains = query.contentDescContains?.trim().toLowerCase();
+  const interactiveOnly = query.interactiveOnly === true;
   const limit = query.limit !== undefined ? Math.max(1, Math.min(200, Math.trunc(query.limit))) : 25;
 
   const out: MobileCuaElementNode[] = [];
   for (const node of flat) {
+    if (
+      interactiveOnly &&
+      !node.interactive &&
+      !node.clickable &&
+      !node.editable &&
+      !node.scrollable
+    ) {
+      continue;
+    }
     if (roleNeedle && node.role.toLowerCase() !== roleNeedle) continue;
     if (textExact !== undefined) {
       const t = (node.text ?? "").trim().toLowerCase();

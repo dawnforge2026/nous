@@ -339,4 +339,61 @@ describe("Unified Mobile Accessibility Tree (@mN refs, Password Redaction, Diff 
       ]),
     ).toEqual({ width: 440, height: 956 });
   });
+
+  it("computes minimal semantic treeDiff when a banner is inserted at index 0 (no cascading @mN shifts)", () => {
+    const beforeXml = `<hierarchy>
+      <node text="Search" resource-id="com.demo:id/btn_search" class="android.widget.Button" clickable="true" enabled="true" bounds="[20,100][300,200]" />
+      <node text="Delete" class="android.widget.Button" clickable="true" enabled="true" bounds="[20,240][300,320]" />
+      <node text="Delete" class="android.widget.Button" clickable="true" enabled="true" bounds="[20,360][300,440]" />
+      <node text="Row Alpha" resource-id="com.demo:id/list_row" class="android.widget.Button" clickable="true" enabled="true" bounds="[20,480][900,560]" />
+      <node text="Row Beta" resource-id="com.demo:id/list_row" class="android.widget.Button" clickable="true" enabled="true" bounds="[20,580][900,660]" />
+      <node text="" content-desc="" class="android.widget.ImageButton" clickable="true" enabled="true" bounds="[920,2200][1040,2320]" />
+    </hierarchy>`;
+    const afterWithBannerXml = `<hierarchy>
+      <node text="New Update Available" class="android.widget.Button" clickable="true" enabled="true" bounds="[0,0][1080,80]" />
+      <node text="Search" resource-id="com.demo:id/btn_search" class="android.widget.Button" clickable="true" enabled="true" bounds="[20,100][300,200]" />
+      <node text="Delete" class="android.widget.Button" clickable="true" enabled="true" bounds="[20,240][300,320]" />
+      <node text="Delete" class="android.widget.Button" clickable="true" enabled="true" bounds="[20,360][300,440]" />
+      <node text="Row Alpha" resource-id="com.demo:id/list_row" class="android.widget.Button" clickable="true" enabled="true" bounds="[20,480][900,560]" />
+      <node text="Row Beta" resource-id="com.demo:id/list_row" class="android.widget.Button" clickable="true" enabled="true" bounds="[20,580][900,660]" />
+      <node text="" content-desc="" class="android.widget.ImageButton" clickable="true" enabled="true" bounds="[920,2200][1040,2320]" />
+    </hierarchy>`;
+
+    const before = parseAndroidUiAutomatorXml(beforeXml, { interactiveOnly: true });
+    const after = parseAndroidUiAutomatorXml(afterWithBannerXml, { interactiveOnly: true });
+
+    // Every pre-existing node shifted ref (@m1 -> @m2, ..., @m6 -> @m7)
+    expect(before.tree.map((n) => n.ref)).toEqual(["@m1", "@m2", "@m3", "@m4", "@m5", "@m6"]);
+    expect(after.tree.map((n) => n.ref)).toEqual(["@m1", "@m2", "@m3", "@m4", "@m5", "@m6", "@m7"]);
+
+    const diff = computeMobileCuaTreeDiff("msnap_before", before.tree, after.tree);
+    expect(diff.added).toHaveLength(1);
+    expect(diff.added[0]).toMatchObject({ ref: "@m1", text: "New Update Available" });
+    expect(diff.removedRefs).toEqual([]);
+    expect(diff.changed).toEqual([]);
+
+    // Now also edit one sibling's text while the banner is still at index 0 -> only that single node changes
+    const afterBannerAndEditXml = afterWithBannerXml.replace("Row Beta", "Row Beta (Edited)");
+    const afterEdit = parseAndroidUiAutomatorXml(afterBannerAndEditXml, { interactiveOnly: true });
+    const diff2 = computeMobileCuaTreeDiff("msnap_before", before.tree, afterEdit.tree);
+    expect(diff2.added.map((n) => n.text)).toEqual(["New Update Available"]);
+    expect(diff2.removedRefs).toEqual([]);
+    expect(diff2.changed).toEqual([{ ref: "@m6", fields: { text: "Row Beta (Edited)" } }]);
+  });
+
+  it("supports interactiveOnly filtering in findMobileCuaElements", () => {
+    const all = parseAndroidUiAutomatorXml(SAMPLE_ANDROID_XML, { interactiveOnly: false });
+    const nonInteractive = findMobileCuaElements(all.tree, { textContains: "Welcome" });
+    expect(nonInteractive).toHaveLength(1);
+    const interactiveOnly = findMobileCuaElements(all.tree, {
+      textContains: "Welcome",
+      interactiveOnly: true,
+    });
+    expect(interactiveOnly).toHaveLength(0);
+    const interactiveBtn = findMobileCuaElements(all.tree, {
+      textContains: "Sign In",
+      interactiveOnly: true,
+    });
+    expect(interactiveBtn).toHaveLength(1);
+  });
 });

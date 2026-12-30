@@ -40,7 +40,10 @@ import {
 import type { HubContext } from "../context.js";
 import {
   buildMcpImageToolResult,
+  createMcpRichToolResult,
+  MCP_INLINE_IMAGE_MAX_BYTES,
   type ControlledToolLevelDecision,
+  type McpToolContentBlock,
 } from "../controlled-tools.js";
 import {
   applyMobileCuaFlowHealPatch,
@@ -685,7 +688,7 @@ export function registerMobileCuaMcpTools(ctx: HubContext): void {
     {
       name: "nous_mobile_act",
       description:
-        "Execute a structured Mobile CUA action (tap, double_tap, long_press, swipe, type_text, press_key, back, home, launch_app, stop_app, open_url) on an Android, iOS, or HarmonyOS device. Password fields are blocked and raw text is never persisted.",
+        "Execute a single structured Mobile CUA action (tap, double_tap, long_press, swipe, type_text, press_key, back, home, launch_app, stop_app, open_url) on an Android, iOS, or HarmonyOS device. Prefer `nous_mobile_script` to batch 2+ sequential observe/tap/type/scroll/verify steps on the same device in 1 LLM turn + 1 RPC. Password fields are blocked and raw text is never persisted.",
       level: "L1",
       group: "mobile",
       inputSchema: {
@@ -829,8 +832,19 @@ export function registerMobileCuaMcpTools(ctx: HubContext): void {
   ctx.tools.registerTool(
     {
       name: "nous_mobile_script",
-      description:
-        "Execute a multi-step single-device Mobile CUA JavaScript script inside an isolated Worker + vm.Context sandbox (up to 80 ops in 1 LLM turn + 1 RPC) with frozen dev.* helpers (snapshot, find, exists, waitFor, tap, doubleTap, longPress, tapMatch, swipe, typeText, pressKey, back, home, foregroundApp, sleep). Raw script & typed inputs are redacted and finalScreenshot is stored as a 15m TTL ArtifactRef.",
+      description: [
+        "Execute a multi-step single-device Mobile CUA JS async script in 1 RPC (isolated Worker+VM sandbox, optional persistent `replSessionId`, structured partial-failure logs + recovery observation).",
+        "dev.* API cheat sheet (positional or object args; typos raise hints; find/exists/tapMatch reuse cached snapshot unless { refresh: true }):",
+        "- dev.snapshot({ maxDepth?, interactiveOnly?, delta?, filter? }) | dev.lastSnapshot()",
+        "- dev.find(q) | dev.exists(q) | dev.tapMatch(q) (q supports role, text, textContains, resourceId, accessibilityId, interactiveOnly, index, refresh)",
+        "- dev.tap('@m3' | { target?, point? }) | dev.doubleTap(...) | dev.longPress(...) | dev.swipe('up' | { direction?, point?, endPoint?, durationMs? })",
+        "- dev.typeText('@m2', 'hi') | dev.pressKey('enter') | dev.back() | dev.home() | dev.foregroundApp()",
+        "- dev.launchApp(appId) | dev.stopApp(appId) | dev.openUrl(url) (all policy/denylist gated)",
+        "- dev.scrollUntil(q, { direction?, maxSwipes?, settleMs?, tap? }) | dev.waitFor(q) | dev.waitForGone(q) | dev.waitForApp(appId) | dev.waitForIdle({ settleMs? })",
+        "- dev.assert(condOrQ, msg?) | dev.assertVisible(q) | dev.assertGone(q) | dev.assertForegroundApp(appId)",
+        "- dev.screenshot({ label?, format?, quality?, maxWidth? }) (max 4 keyframes/script, <=512 KiB inline) | dev.sleep(ms) | log(...)",
+        "Example: await dev.launchApp('com.example.app'); await dev.waitFor({ textContains: 'Search', timeoutMs: 3000 }); await dev.tapMatch({ textContains: 'Search' }); await dev.typeText('nous'); await dev.pressKey('enter'); await dev.assertVisible({ textContains: 'Results', timeoutMs: 3000 }); await dev.screenshot({ label: 'results' });",
+      ].join("\n"),
       level: "L1",
       group: "mobile",
       inputSchema: {
@@ -845,7 +859,8 @@ export function registerMobileCuaMcpTools(ctx: HubContext): void {
             type: "string",
             minLength: 1,
             maxLength: 16384,
-            description: "Async JS function body receiving frozen `dev` and `log`",
+            description:
+              "Async JS function body receiving `dev` (Proxy with typo hints + positional/object args) and `log(...)` (redacted from summaries/logs)",
           },
           maxOps: { type: "integer", minimum: 1, maximum: 80 },
           timeoutMs: { type: "integer", minimum: 1000, maximum: 60000 },
@@ -858,13 +873,31 @@ export function registerMobileCuaMcpTools(ctx: HubContext): void {
           inlineImage: {
             type: "boolean",
             description:
-              "Emit a native MCP image content block when finalObserve is 'screenshot' and bytes <= 512 KiB (default true)",
+              "Emit native MCP image content blocks for dev.screenshot() keyframes and finalObserve='screenshot' when <= 512 KiB (default true)",
+          },
+          replSessionId: {
+            type: "string",
+            minLength: 1,
+            maxLength: 128,
+            description:
+              "Optional opt-in persistent VM session key (idle-evicted after 3 min) to preserve JS variables across turns while preserving full isolation & per-op policy gating",
+          },
+          resetRepl: {
+            type: "boolean",
+            description: "Tear down and recreate the persistent VM for replSessionId before executing",
           },
         },
         required: ["deviceId", "script"],
       },
     },
     async (args, toolCtx) => {
+      const requestedReplSessionId =
+        typeof args.replSessionId === "string" && args.replSessionId.trim().length > 0
+          ? args.replSessionId.trim()
+          : undefined;
+      const scopedReplSessionId = requestedReplSessionId
+        ? `${toolCtx.sessionId}:${requestedReplSessionId}`.slice(0, 128)
+        : undefined;
       const parsedParams = MobileCuaScriptParamsSchema.parse({
         deviceId: args.deviceId,
         script: args.script,
@@ -883,6 +916,8 @@ export function registerMobileCuaMcpTools(ctx: HubContext): void {
           ? { screenshotMaxWidth: args.screenshotMaxWidth }
           : {}),
         ...(args.inlineImage !== undefined ? { inlineImage: args.inlineImage } : {}),
+        ...(scopedReplSessionId ? { replSessionId: scopedReplSessionId } : {}),
+        ...(args.resetRepl !== undefined ? { resetRepl: args.resetRepl } : {}),
       });
       const targetNodeId = await resolveMobileNodeId(args, toolCtx.sessionId, parsedParams.deviceId);
       const rpcTimeoutMs = Math.min(Math.max(parsedParams.timeoutMs + 10_000, 35_000), 75_000);
@@ -901,26 +936,67 @@ export function registerMobileCuaMcpTools(ctx: HubContext): void {
         },
       );
       const parsed = MobileCuaScriptResultSchema.parse(raw);
-      if (parsed.finalScreenshot) {
-        const rawShot = parsed.finalScreenshot;
-        const materializedShot = materializeMobileCuaScreenshot(
+
+      const extraImages: McpToolContentBlock[] = [];
+      const inlineNotes: string[] = [];
+
+      const materializeShotAndCollectInline = (
+        rawShot: NonNullable<typeof parsed.finalScreenshot>,
+        label?: string,
+      ) => {
+        const materialized = materializeMobileCuaScreenshot(
           ctx.artifacts,
           ctx.getBaseUrl(),
           rawShot,
           { nodeId: targetNodeId, sessionId: toolCtx.sessionId },
         );
-        const { finalScreenshot: _rawShot, ...rest } = parsed;
-        return buildMcpImageToolResult(
-          { nodeId: targetNodeId, ...rest, finalScreenshot: materializedShot },
-          {
-            base64: rawShot.base64,
-            mimeType: rawShot.mimeType,
-            byteSize: materializedShot.byteSize,
-          },
-          { inlineImage: parsedParams.inlineImage },
-        );
+        if (parsedParams.inlineImage !== false) {
+          if (materialized.byteSize <= MCP_INLINE_IMAGE_MAX_BYTES) {
+            extraImages.push({
+              type: "image",
+              data: rawShot.base64,
+              mimeType: rawShot.mimeType || "image/jpeg",
+            });
+          } else {
+            inlineNotes.push(
+              `${label ? `Keyframe "${label}"` : "Screenshot"} omitted from inline image (${materialized.byteSize} bytes exceeds ${MCP_INLINE_IMAGE_MAX_BYTES} byte inline limit); fetch via artifact.downloadUrl.`,
+            );
+          }
+        }
+        return materialized;
+      };
+
+      const {
+        finalScreenshot: rawFinalShot,
+        keyframes: rawKeyframes,
+        replSessionId: _scopedReplEcho,
+        ...rest
+      } = parsed;
+
+      const materializedKeyframes = rawKeyframes?.map((kf) => ({
+        ...(kf.label ? { label: kf.label } : {}),
+        screenshot: materializeShotAndCollectInline(kf.screenshot, kf.label),
+      }));
+
+      const materializedFinalScreenshot = rawFinalShot
+        ? materializeShotAndCollectInline(rawFinalShot)
+        : undefined;
+
+      const responseData: Record<string, unknown> = {
+        nodeId: targetNodeId,
+        ...rest,
+        ...(requestedReplSessionId ? { replSessionId: requestedReplSessionId } : {}),
+        ...(materializedKeyframes && materializedKeyframes.length > 0
+          ? { keyframes: materializedKeyframes }
+          : {}),
+        ...(materializedFinalScreenshot ? { finalScreenshot: materializedFinalScreenshot } : {}),
+        ...(inlineNotes.length > 0 ? { inlineImageNote: inlineNotes.join(" ") } : {}),
+      };
+
+      if (extraImages.length > 0) {
+        return createMcpRichToolResult(responseData, extraImages);
       }
-      return { nodeId: targetNodeId, ...parsed };
+      return responseData;
     },
     (args) => {
       const deviceId = String(args.deviceId ?? "");
