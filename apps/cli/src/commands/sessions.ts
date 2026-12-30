@@ -189,6 +189,50 @@ export function registerSessionCommands(ctx: CliContext): void {
       printOut(await hubApi(`/api/v1/sessions/${encodeURIComponent(resolvedId)}`), g.json);
     });
   sessCmd
+    .command("hydrate [sessionId]")
+    .description(
+      "Fetch single-RTT session hydration bundle (session, events, rolloverChain, queuedTurns, nativeCapabilities, activeWakeups, races, pending approvals/decisions/takeovers)",
+    )
+    .option("--session <sessionId>", "Session ID (alternative to positional <sessionId>)")
+    .option("--tail <n>", "Return the last N events (1..2000; default 200 when --turns-limit is omitted)")
+    .option("--turns-limit <n>", "Limit returned events to the last N turns (1..50)")
+    .option("--max-events <n>", "Upper cap on returned events when --turns-limit is set (1..2000)")
+    .option("--include-superseded", "Include rolled-back/superseded events", false)
+    .option("--include-subagent-details", "Include granular internal subagent execution events", false)
+    .action(
+      async (
+        sessionId: string | undefined,
+        opts: {
+          session?: string;
+          tail?: string;
+          turnsLimit?: string;
+          maxEvents?: string;
+          includeSuperseded?: boolean;
+          includeSubagentDetails?: boolean;
+        },
+      ) => {
+        const g = program.opts<{ json: boolean }>();
+        const resolvedId = resolveSessionIdArg(sessionId, opts.session, "hydrate");
+        const qs = new URLSearchParams();
+        if (opts.tail !== undefined) {
+          qs.set("tail", String(parseBoundedIntOption(opts.tail, "--tail", 1, 2000)));
+        }
+        if (opts.turnsLimit !== undefined) {
+          qs.set("turnsLimit", String(parseBoundedIntOption(opts.turnsLimit, "--turns-limit", 1, 50)));
+        }
+        if (opts.maxEvents !== undefined) {
+          qs.set("maxEvents", String(parseBoundedIntOption(opts.maxEvents, "--max-events", 1, 2000)));
+        }
+        if (opts.includeSuperseded) qs.set("includeSuperseded", "true");
+        if (opts.includeSubagentDetails) qs.set("includeSubagentDetails", "true");
+        const suffix = qs.toString() ? `?${qs.toString()}` : "";
+        printOut(
+          await hubApi(`/api/v1/sessions/${encodeURIComponent(resolvedId)}/hydrate${suffix}`),
+          g.json,
+        );
+      },
+    );
+  sessCmd
     .command("rollover-chain [sessionId]")
     .description("Inspect ordered same-Bot rollover generations, continuity briefs, and token quadrants for a logical lane")
     .option("--session <sessionId>", "Session ID (alternative to positional <sessionId>)")
@@ -360,6 +404,7 @@ export function registerSessionCommands(ctx: CliContext): void {
     .option("--wait", "Block until the turn reaches a terminal event (assistant_final|error|cancelled)", false)
     .option("--wait-timeout-sec <n>", "Timeout in seconds when using --wait or --stream (1..3600)", "300")
     .option("--stream", "Wait and stream incremental output until the turn reaches a terminal event", false)
+    .option("--client-message-id <id>", "Optional client message deduplication ID echoed on the receipt and user_msg event (max 128 chars)")
     .option("--sandbox", "Enable OS sandbox for this turn")
     .option("--no-sandbox", "Disable OS sandbox for this turn")
     .action(async (sessionId: string | undefined, opts, cmd: Command) => {
@@ -416,6 +461,7 @@ export function registerSessionCommands(ctx: CliContext): void {
           : { "x-caller-id": "cli" },
         body: JSON.stringify({
           userPrompt: promptText,
+          ...(opts.clientMessageId ? { clientMessageId: String(opts.clientMessageId).trim() } : {}),
           ...(opts.cwd ? { cwd: normalizeRemotePathInput(String(opts.cwd)) } : {}),
           ...(artifacts && artifacts.length > 0 ? { artifacts } : {}),
           ...(opts.acpPolicy ? { acpPermissionPolicy: opts.acpPolicy } : {}),

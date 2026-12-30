@@ -118,6 +118,7 @@ import type {
   PitfallInterceptorStats,
 } from "./services/context-compiler.js";
 import type { KnowledgeIndexService } from "./services/knowledge-index-service.js";
+import type { GlobalSearchCorpusCache } from "./services/global-search-cache.js";
 import type {
   ReflectionCandidateSynthesizer,
   SleepReflectionService,
@@ -399,6 +400,12 @@ export interface HubServerOptions {
   quotaBackgroundRefreshIntervalMs?: number;
   /** Optional additional canonicalized directories permitted for custom quota provider auth.tokenFilePath. */
   customQuotaAllowedTokenDirs?: string[];
+  /** Server-side ephemeral delta coalescing window in ms for `/ws/ui` & Relay clients (default 35ms; 0 disables). */
+  deltaCoalesceWindowMs?: number;
+  /** Bounded in-memory TTL in ms for `GET /api/v1/search/global` knowledge & memory corpus cache (default 20_000ms; 0 disables). */
+  globalSearchCacheTtlMs?: number;
+  /** Optional clock for deterministic global search cache TTL tests. */
+  globalSearchCacheNow?: () => number;
 }
 
 export interface WorkstreamClosureReport {
@@ -1243,6 +1250,7 @@ export interface HubServices {
   decisions: DecisionServiceFacade;
   knowledge: KnowledgeServiceFacade;
   knowledgeIndex: KnowledgeIndexService;
+  globalSearchCache: GlobalSearchCorpusCache;
   stateBoards: StateBoardService;
   memory: MemoryServiceFacade;
   contextCompiler: ContextCompilerServiceFacade;
@@ -1311,6 +1319,7 @@ export interface HubContext {
   readonly interactiveProfileLockTtlMs: number;
   readonly browserLeaseIdleTtlMs: number;
   readonly lifecycleResumeDelayMs: number;
+  readonly deltaCoalesceWindowMs: number;
   readonly allowInsecureDesktopCuaTransport: boolean;
   readonly allowInsecureMobileCuaTransport: boolean;
   readonly staticMcpServers: McpServerConfig[];

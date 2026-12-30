@@ -199,6 +199,19 @@ import { RelayTunnelService } from "./services/relay-tunnel.js";
 import { HubCliQuotaService } from "./services/cli-quota-service.js";
 import { HubNativeCapabilitiesService } from "./services/native-capabilities-service.js";
 import {
+  DEFAULT_DELTA_COALESCE_WINDOW_MS,
+  EphemeralDeltaCoalescer,
+  MAX_COALESCED_DELTA_BYTES,
+  type EphemeralDeltaCoalescerOptions,
+  type LiveDeltaWithSubagent,
+} from "./services/delta-coalescer.js";
+import {
+  DEFAULT_GLOBAL_SEARCH_CACHE_TTL_MS,
+  GlobalSearchCorpusCache,
+  type GlobalSearchCacheStats,
+  type GlobalSearchCorpusCacheOptions,
+} from "./services/global-search-cache.js";
+import {
   broadcastNodeStatus,
   broadcastWorkstreamUpdate,
   createChannelGatewayHost,
@@ -271,21 +284,26 @@ export {
   PRE_RUN_CONTEXT_PACK_MAX_BYTES,
   PRE_RUN_WORKTREE_MAX_CHANGED_FILES,
   PRE_RUN_WORKTREE_STATUS_TIMEOUT_MS,
+  DEFAULT_DELTA_COALESCE_WINDOW_MS,
   DEFAULT_FEDERATION_LIVENESS_INTERVAL_MS,
   DEFAULT_FEDERATION_STALE_THRESHOLD_MS,
+  DEFAULT_GLOBAL_SEARCH_CACHE_TTL_MS,
   DEFAULT_INTERACTIVE_PROFILE_LOCK_TTL_MS,
   DESKTOP_CUA_ERROR_HTTP_STATUS,
   DESKTOP_CUA_SCREENSHOT_ARTIFACT_TTL_MS,
   DesktopCuaHubError,
   encryptBarkPayloadAes256Cbc,
+  EphemeralDeltaCoalescer,
   extractDesktopCuaErrorCode,
   extractFirstSafePullRequestUrl,
   FederationCallbackDeliveryError,
   FederationService,
+  GlobalSearchCorpusCache,
   hasGitPathSegment,
   HUB_VERSION,
   HubHookRegistry,
   interpolateRecipePrompt,
+  MAX_COALESCED_DELTA_BYTES,
   RecipeRunnerService,
   validateAndNormalizeRecipeInputs,
   inspectNodeUpgradeTransport,
@@ -329,6 +347,10 @@ export {
   type PreRunWorktreeSnapshot,
   type DesktopCuaMaterializedScreenshot,
   type DispatchPushOptions,
+  type EphemeralDeltaCoalescerOptions,
+  type LiveDeltaWithSubagent,
+  type GlobalSearchCacheStats,
+  type GlobalSearchCorpusCacheOptions,
   type EnrichedAgentAnomaly,
   type EnrichedBrowserTakeover,
   type EnrichedMemoryConsolidationRun,
@@ -1006,6 +1028,10 @@ export class HubServer {
       interactiveProfileLockTtlMs,
       browserLeaseIdleTtlMs,
       lifecycleResumeDelayMs,
+      deltaCoalesceWindowMs: Math.max(
+        0,
+        Math.trunc(opts.deltaCoalesceWindowMs ?? DEFAULT_DELTA_COALESCE_WINDOW_MS),
+      ),
       allowInsecureDesktopCuaTransport: this.allowInsecureDesktopCuaTransport,
       allowInsecureMobileCuaTransport: this.allowInsecureMobileCuaTransport,
       staticMcpServers,
@@ -1124,6 +1150,10 @@ export class HubServer {
       searchConfig: opts.knowledgeSearch,
       fetchImpl: opts.knowledgeEmbeddingFetch,
       credentials: opts.knowledgeEmbeddingCredentials ?? opts.federationPeerCredentials,
+    });
+    services.globalSearchCache = new GlobalSearchCorpusCache(this.ctx, {
+      ttlMs: opts.globalSearchCacheTtlMs,
+      now: opts.globalSearchCacheNow,
     });
     services.contextCompiler = new ContextCompilerService(this.ctx);
     services.memoryConsolidator = new MemoryConsolidatorService(this.ctx, {
@@ -1840,6 +1870,14 @@ export class HubServer {
 
   public getKnowledgeIndexService(): KnowledgeIndexService {
     return this.ctx.services.knowledgeIndex;
+  }
+
+  public invalidateGlobalSearchCache(): void {
+    this.ctx.services.globalSearchCache.invalidateAll();
+  }
+
+  public getGlobalSearchCacheStats(): GlobalSearchCacheStats {
+    return this.ctx.services.globalSearchCache.getStats();
   }
 
   public getBotSoftRolloverSteps(botId: string): number | null {

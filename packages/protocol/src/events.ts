@@ -11,6 +11,8 @@ import {
   FailoverErrorClassSchema,
   ProviderFailoverEventPayloadSchema,
 } from "./failover.js";
+import { SessionCompletionCallbackInputSchema } from "./federation.js";
+import { McpServerConfigSchema } from "./knowledge.js";
 import {
   ProviderCapabilityModelOptionSchema,
   ProviderExtraConfigOptionSchema,
@@ -18,6 +20,7 @@ import {
   ProviderSlashCommandSchema,
   SessionNativeGoalStateSchema,
 } from "./native-capabilities.js";
+import { AcpPermissionPolicySchema, PermissionLevelSchema } from "./policy.js";
 
 /**
  * Ephemeral live mid-turn step usage update (EventBus / WS only — NEVER persisted per-step in SQLite).
@@ -398,3 +401,70 @@ export const WakeupCancelledEventPayloadSchema = z.object({
   reason: z.string().max(1000).nullable().optional(),
 });
 export type WakeupCancelledEventPayload = z.infer<typeof WakeupCancelledEventPayloadSchema>;
+
+/**
+ * Maximum length for optional client-generated message deduplication identifiers (`clientMessageId`).
+ */
+export const CLIENT_MESSAGE_ID_MAX_CHARS = 128;
+
+export const ClientMessageIdSchema = z
+  .string()
+  .trim()
+  .min(1, "clientMessageId must be a non-empty string")
+  .max(CLIENT_MESSAGE_ID_MAX_CHARS, `clientMessageId must be at most ${CLIENT_MESSAGE_ID_MAX_CHARS} characters`);
+export type ClientMessageId = z.infer<typeof ClientMessageIdSchema>;
+
+/**
+ * Durable `user_msg` event payload persisted in SQLite `session_events` when a turn is submitted.
+ * Echoes optional `clientMessageId` for deterministic O(1) optimistic-message deduplication on clients.
+ */
+export const UserMsgEventPayloadSchema = z
+  .object({
+    text: z.string(),
+    permissionLevel: PermissionLevelSchema.optional(),
+    artifacts: z.array(ArtifactRefSchema).optional(),
+    clientMessageId: ClientMessageIdSchema.optional(),
+  })
+  .passthrough();
+export type UserMsgEventPayload = z.infer<typeof UserMsgEventPayloadSchema>;
+
+/**
+ * HTTP request schema for `POST /api/v1/sessions/:id/turns` (and alias `POST /api/v1/sessions/:id/messages`).
+ */
+export const SubmitTurnRequestSchema = z.object({
+  userPrompt: z.string().trim().min(1, "userPrompt must be a non-empty string"),
+  clientMessageId: ClientMessageIdSchema.optional(),
+  cwd: z.string().trim().min(1).optional(),
+  systemPrompt: z.string().optional(),
+  systemContextUpdate: z.string().optional(),
+  allowNewRootOnBudgetExceeded: z.boolean().optional(),
+  permissionLevel: PermissionLevelSchema.optional(),
+  acpPermissionPolicy: AcpPermissionPolicySchema.optional(),
+  artifacts: z.array(z.unknown()).optional(),
+  mcpServers: z.array(McpServerConfigSchema).optional(),
+  additionalReadDirs: z.array(z.string().trim().min(1)).optional(),
+  useSandbox: z.boolean().optional(),
+  completionCallback: SessionCompletionCallbackInputSchema.optional(),
+});
+export type SubmitTurnRequest = z.infer<typeof SubmitTurnRequestSchema>;
+export const SubmitMessageRequestSchema = SubmitTurnRequestSchema;
+export type SubmitMessageRequest = SubmitTurnRequest;
+
+/**
+ * HTTP 202 receipt returned by `POST /api/v1/sessions/:id/turns` (and `POST /api/v1/sessions/:id/messages`).
+ */
+export const SubmitTurnReceiptSchema = z.object({
+  deduplicated: z.boolean(),
+  sessionId: z.string().min(1),
+  rolledOverFrom: z.string().min(1).optional(),
+  rolloverReason: z.string().optional(),
+  continuityBrief: z.string().optional(),
+  newRootSessionId: z.string().min(1).optional(),
+  handoffInjected: z.boolean().optional(),
+  runId: z.string().min(1),
+  jobId: z.string().min(1),
+  turnIndex: z.number().int().nonnegative(),
+  generation: z.number().int().positive(),
+  clientMessageId: ClientMessageIdSchema.optional(),
+});
+export type SubmitTurnReceipt = z.infer<typeof SubmitTurnReceiptSchema>;

@@ -242,6 +242,7 @@ export class KnowledgeIndexService {
    * skill directories or external skills on disk.
    */
   public syncMemoryCardsNow(opts?: { triggerEmbeddingRefresh?: boolean }): KnowledgeIndexSyncStats {
+    this.ctx.services.globalSearchCache?.invalidateMemory();
     if (!this.synced) {
       return this.syncNow(opts);
     }
@@ -350,6 +351,7 @@ export class KnowledgeIndexService {
     triggerEmbeddingRefresh?: boolean;
     includeExternalSkills?: boolean;
   }): KnowledgeIndexSyncStats {
+    this.ctx.services.globalSearchCache?.invalidateAll();
     const startedAt = Date.now();
     const includeExternalSkills = opts?.includeExternalSkills !== false;
     const entries = this.ctx.knowledge.listAllIndexableKnowledgeEntries({ includeExternalSkills });

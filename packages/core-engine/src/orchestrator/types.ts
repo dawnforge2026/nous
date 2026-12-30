@@ -171,6 +171,8 @@ export interface SubmitTurnParams {
   useSandbox?: boolean;
   eventKind?: "user_msg" | "child_report";
   eventMeta?: Record<string, unknown>;
+  /** Optional client-generated message ID echoed on the durable `user_msg` event and HTTP 202 receipt. */
+  clientMessageId?: string;
   /** Optional target-Hub completion callback registered atomically with the turn (token never stored in events/receipts). */
   completionCallback?: SessionCompletionCallbackInput;
 }
@@ -187,6 +189,7 @@ export interface SubmitTurnResult {
   jobId: string;
   turnIndex: number;
   generation: number;
+  clientMessageId?: string;
 }
 
 export interface NodeTelemetryUpdate {

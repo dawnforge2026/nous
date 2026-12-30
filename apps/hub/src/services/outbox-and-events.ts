@@ -46,6 +46,10 @@ import { sanitizeDesktopCuaToolInput } from "../desktop-cua-helpers.js";
 import { sanitizeMobileCuaToolInput } from "../mobile-cua-helpers.js";
 import { broadcastExternalDelegationUpdated } from "../routes/federation.js";
 import { getAnomalyService } from "./anomaly-service.js";
+import {
+  DEFAULT_DELTA_COALESCE_WINDOW_MS,
+  EphemeralDeltaCoalescer,
+} from "./delta-coalescer.js";
 import { extractFirstSafePullRequestUrl } from "./federation.js";
 import { matchesUserMemoryOrCorrectionCue } from "./memory-consolidator.js";
 import {
@@ -124,9 +128,27 @@ export function broadcastNodeStatus(
 
 /**
  * Wires CoreEventBus ephemeral/durable streams and auto-dismissed job notifications
- * to `/ws/ui` clients, returning a single unsubscribe cleanup callback.
+ * to `/ws/ui` clients (direct WebSockets and virtual E2EE Relay channels), coalescing
+ * rapid `text_delta` / `thinking_delta` chunks within a bounded window while strictly
+ * flushing before any durable event so ordering and turn-completion latency are preserved.
  */
-export function wireUiEventBridges(ctx: HubContext): () => void {
+export function wireUiEventBridges(
+  ctx: HubContext,
+  opts?: { deltaCoalesceWindowMs?: number },
+): () => void {
+  const coalescer = new EphemeralDeltaCoalescer({
+    windowMs:
+      opts?.deltaCoalesceWindowMs ??
+      ctx.deltaCoalesceWindowMs ??
+      DEFAULT_DELTA_COALESCE_WINDOW_MS,
+    emit: (coalescedEvt) => {
+      ctx.broadcastUi({
+        scope: "ephemeral",
+        event: coalescedEvt,
+      });
+    },
+  });
+
   const unsubEphemeral = ctx.eventBus.onDelta((evt) => {
     if (evt.delta.type === "thinking_delta" && evt.delta.text) {
       ctx.services.outboxAndEvents.appendLiveThinkingDelta({
@@ -147,13 +169,15 @@ export function wireUiEventBridges(ctx: HubContext): () => void {
     }
     const rootSessionId =
       evt.rootSessionId ?? ctx.orchestrator.getSession(evt.sessionId)?.rootSessionId;
-    ctx.broadcastUi({
-      scope: "ephemeral",
-      event: rootSessionId ? { ...evt, rootSessionId } : evt,
-    });
+    coalescer.push(rootSessionId ? { ...evt, rootSessionId } : evt);
   });
 
   const unsubDurable = ctx.eventBus.onDurable((evt) => {
+    // Strictly flush any buffered ephemeral deltas for this session BEFORE broadcasting
+    // any durable event (`assistant_final`, `tool_call`, `tool_result`, `approval_req`,
+    // `error`, `cancelled`, `job_state`, etc.) to preserve causal ordering and zero completion lag.
+    coalescer.flushSession(evt.sessionId);
+
     const jobStateValue =
       evt.kind === "job_state" &&
       typeof evt.payload === "object" &&
@@ -282,6 +306,7 @@ export function wireUiEventBridges(ctx: HubContext): () => void {
   });
 
   return () => {
+    coalescer.dispose();
     unsubEphemeral();
     unsubDurable();
     unsubJobsAutoDismissed();

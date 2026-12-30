@@ -147,6 +147,7 @@ nous bots delete <botId> --json
 nous session list --active [--bot <botId>] [--workstream <workstreamId>] [--include-sidechats] --json
 nous session create --bot <botId> [--provider <id>] [--model <id>] [--effort off|minimal|low|medium|high|xhigh|max] [--title "<title>"] --json
 nous session get --session <sessionId> --json
+nous session hydrate <sessionId> [--tail 200] [--turns-limit 10] [--max-events 500] --json   # Single-RTT non-blocking hydration bundle (GET /api/v1/sessions/:id/hydrate)
 nous session retry <sessionId> [--cwd <absPath>] [--sandbox|--no-sandbox] --json
 nous session subagents <sessionId> [--subagent <subagentId>] [--turn <n>] [--only-errors] [--tail <n>] --json
 nous session rollover-chain <sessionId> --json
@@ -171,7 +172,7 @@ nous session mode <sessionId> <modeId> --json                     # POST /api/v1
 nous session config-option <sessionId> <configId> <value> --json  # POST /api/v1/sessions/:id/config-option
 nous session compact <sessionId> --json                           # POST /api/v1/sessions/:id/compact (202; syncs occupancy with rollover)
 # Recover from `ROOT_TOKEN_BUDGET_EXCEEDED` or wait/stream turns (optional --cwd, positional <sessionId> or --session)
-nous session send <sessionId> [--cwd <absPath>] --prompt "Continue in fresh root" --allow-new-root --wait --request-id req_new_root --json
+nous session send <sessionId> [--cwd <absPath>] --prompt "Continue in fresh root" [--client-message-id <id>] --allow-new-root --wait --request-id req_new_root --json
 nous session send <sessionId> --prompt-file ./prompt.txt --stream
 # Non-interrupting Session Follow-Up Prompt Queue (up to 20 FIFO staged turns; auto-dispatches on clean completion, safely pauses on error/cancel/budget)
 nous session send <sessionId> --prompt "Run full test suite next" --queue --json
