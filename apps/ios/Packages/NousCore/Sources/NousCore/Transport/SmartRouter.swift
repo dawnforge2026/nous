@@ -34,12 +34,16 @@ public actor SmartRouter {
     private var activeTransport: (any HubTransport)?
     private var currentStatus: ConnectionStatus = ConnectionStatus(badge: .offline)
     private var lastInterfaceKind: NetworkInterfaceKind?
+    private var lastPathSignature: String?
     private var pathMonitor: NWPathMonitor?
     private let monitorQueue = DispatchQueue(label: "org.nous.ios.smartrouter.net")
     private var hasStartedResolving = false
     private var inFlightResolveTask: Task<any HubTransport, Error>?
     private var resolveEpoch: Int = 0
     private var isTransitionProbing = false
+    private var needsReprobe = false
+    private var pendingReprobeInterfaceKind: NetworkInterfaceKind?
+    private var pendingReprobePathSignature: String?
 
     public init(
         hub: HubProfile,
@@ -111,6 +115,19 @@ public actor SmartRouter {
         onStatusChanged?(next)
     }
 
+    private static func computePathSignature(_ path: NWPath) -> String {
+        let interfaces = path.availableInterfaces
+            .map { "\($0.name):\($0.index):\($0.type)" }
+            .sorted()
+            .joined(separator: ",")
+        let gateways = path.gateways
+            .map { $0.debugDescription }
+            .sorted()
+            .joined(separator: ",")
+        let local = path.localEndpoint?.debugDescription ?? ""
+        return "if=[\(interfaces)]|gw=[\(gateways)]|local=\(local)|v4=\(path.supportsIPv4)|v6=\(path.supportsIPv6)|exp=\(path.isExpensive)"
+    }
+
     private func startPathMonitor() {
         guard pathMonitor == nil else { return }
         let monitor = NWPathMonitor()
@@ -129,7 +146,8 @@ public actor SmartRouter {
             } else {
                 kind = .other
             }
-            Task { await self?.handleNetworkTransition(interfaceKind: kind) }
+            let signature = Self.computePathSignature(path)
+            Task { await self?.handleNetworkTransition(interfaceKind: kind, pathSignature: signature) }
         }
         monitor.start(queue: monitorQueue)
         self.pathMonitor = monitor
@@ -167,12 +185,34 @@ public actor SmartRouter {
             try await self.performResolveTransport()
         }
         inFlightResolveTask = task
-        defer {
+        do {
+            let resolved = try await task.value
             if resolveEpoch == myEpoch {
                 inFlightResolveTask = nil
+                await drainPendingReprobeIfNeeded()
             }
+            return resolved
+        } catch {
+            if resolveEpoch == myEpoch {
+                inFlightResolveTask = nil
+                if needsReprobe, hasStartedResolving {
+                    Task { [weak self] in
+                        await self?.drainPendingReprobeIfNeeded()
+                    }
+                }
+            }
+            throw error
         }
-        return try await task.value
+    }
+
+    private func drainPendingReprobeIfNeeded() async {
+        guard hasStartedResolving, inFlightResolveTask == nil, !isTransitionProbing, needsReprobe else { return }
+        let nextInterface = pendingReprobeInterfaceKind
+        let nextSignature = pendingReprobePathSignature
+        needsReprobe = false
+        pendingReprobeInterfaceKind = nil
+        pendingReprobePathSignature = nil
+        await handleNetworkTransition(interfaceKind: nextInterface, pathSignature: nextSignature)
     }
 
     private func performResolveTransport() async throws -> any HubTransport {
@@ -214,11 +254,28 @@ public actor SmartRouter {
         }
 
         // Happy Eyeballs staggered race: give Direct a 300ms head-start before launching Relay
+        let winner = try await raceDirectAndRelay(
+            directUrls: directUrls,
+            relayInfo: relayInfo,
+            identity: identity,
+            revokedHandler: revokedHandler
+        )
+
+        await setActiveTransport(winner.transport, rttMs: winner.rttMs)
+        return winner.transport
+    }
+
+    private func raceDirectAndRelay(
+        directUrls: [URL],
+        relayInfo: PairingQrRelayInfo,
+        identity: NousIdentity,
+        revokedHandler: @escaping @Sendable (String) -> Void
+    ) async throws -> (transport: any HubTransport, rttMs: Int) {
         let headStartNs = directHeadStartMs * 1_000_000
         let allowInsecure = hub.allowLocalInsecureRelayWs
         let rFactory = relayFactory
 
-        let winner: (transport: any HubTransport, rttMs: Int) = try await withThrowingTaskGroup(
+        return try await withThrowingTaskGroup(
             of: (transport: any HubTransport, rttMs: Int)?.self
         ) { group in
             group.addTask { [self] in
@@ -274,67 +331,187 @@ public actor SmartRouter {
             }
             throw HubTransportError.disconnected("Both Direct and E2EE Relay transports are unreachable")
         }
-
-        await setActiveTransport(winner.transport, rttMs: winner.rttMs)
-        return winner.transport
     }
 
     /// Handles network path transitions cleanly in BOTH directions:
-    /// - When on Direct LAN/VPN and transitioning off Wi-Fi/Ethernet -> Cellular (or interface change),
-    ///   immediately probes Direct and fails over to E2EE Relay instead of hanging 25–50s on a dead LAN socket.
+    /// - When on Direct LAN/VPN and transitioning off Wi-Fi/Ethernet -> Cellular, switching Wi-Fi -> different Wi-Fi,
+    ///   or experiencing a path/gateway change, immediately probes Direct and fails over to E2EE Relay instead of
+    ///   hanging 25–50s on a dead LAN socket.
     /// - When on Relay or Offline, silently probes Direct and hot-switches back to LAN/VPN without dropping UI state.
-    public func handleNetworkTransition(interfaceKind: NetworkInterfaceKind? = nil) async {
-        let previousInterface = lastInterfaceKind
-        if let interfaceKind {
-            lastInterfaceKind = interfaceKind
+    /// - Coalesces burst transitions arriving while a resolve or transition probe is already in flight into one
+    ///   follow-up probe (`needsReprobe = true`) instead of silently dropping them.
+    public func handleNetworkTransition(
+        interfaceKind: NetworkInterfaceKind? = nil,
+        pathSignature: String? = nil
+    ) async {
+        guard hasStartedResolving else {
+            if let interfaceKind { lastInterfaceKind = interfaceKind }
+            if let pathSignature { lastPathSignature = pathSignature }
+            return
         }
-        guard hasStartedResolving else { return }
-        guard inFlightResolveTask == nil, !isTransitionProbing else { return }
 
+        if inFlightResolveTask != nil || isTransitionProbing {
+            if let interfaceKind {
+                pendingReprobeInterfaceKind = interfaceKind
+            }
+            if let pathSignature {
+                pendingReprobePathSignature = pathSignature
+            }
+            needsReprobe = true
+            return
+        }
+
+        isTransitionProbing = true
+        defer { isTransitionProbing = false }
+
+        var nextInterface = interfaceKind
+        var nextSignature = pathSignature
+
+        while true {
+            let previousInterface = lastInterfaceKind
+            let previousSignature = lastPathSignature
+            if let iface = nextInterface {
+                lastInterfaceKind = iface
+            }
+            if let sig = nextSignature {
+                lastPathSignature = sig
+            }
+
+            await performSingleTransitionProbe(
+                previousInterface: previousInterface,
+                interfaceKind: nextInterface,
+                previousPathSignature: previousSignature,
+                pathSignature: nextSignature
+            )
+
+            guard hasStartedResolving, inFlightResolveTask == nil, needsReprobe else {
+                break
+            }
+            needsReprobe = false
+            nextInterface = pendingReprobeInterfaceKind
+            nextSignature = pendingReprobePathSignature
+            pendingReprobeInterfaceKind = nil
+            pendingReprobePathSignature = nil
+        }
+    }
+
+    private func performSingleTransitionProbe(
+        previousInterface: NetworkInterfaceKind?,
+        interfaceKind: NetworkInterfaceKind?,
+        previousPathSignature: String?,
+        pathSignature: String?
+    ) async {
         let revokedHandler: @Sendable (String) -> Void = { [weak self] reason in
             Task { await self?.handleRevocation(reason: reason) }
         }
 
-        // Fast Wi-Fi/Ethernet -> Cellular failover off a dead Direct LAN socket
         let isCurrentlyDirect = (currentStatus.badge == .directLan || currentStatus.badge == .directVpn)
-        let leftLanInterface = (previousInterface == .wifi || previousInterface == .wiredEthernet)
-            && (interfaceKind == .cellular)
-        let switchedToCellularWhileOnDirect = isCurrentlyDirect
-            && (leftLanInterface || (previousInterface == nil && interfaceKind == .cellular))
+        let pathSignatureChanged = (pathSignature != nil && previousPathSignature != nil && pathSignature != previousPathSignature)
+        let interfaceChanged = (interfaceKind != nil && previousInterface != nil && interfaceKind != previousInterface)
+        let isWifiOrWiredTransition = (interfaceKind == .wifi || interfaceKind == .wiredEthernet)
+        let isCellularTransition = (interfaceKind == .cellular)
+        let shouldReprobeDirect = isCurrentlyDirect && (
+            isCellularTransition
+            || isWifiOrWiredTransition
+            || pathSignatureChanged
+            || interfaceChanged
+        )
 
-        if switchedToCellularWhileOnDirect {
-            isTransitionProbing = true
-            defer { isTransitionProbing = false }
-
-            // Fast probe of current Direct transport; if still reachable (e.g. Tailscale/VPN over cellular), keep it
-            if let existing = activeTransport, (try? await existing.ping(timeoutSeconds: 1.5)) != nil {
-                return
+        if shouldReprobeDirect {
+            // Fast probe of current Direct transport; if still reachable (e.g. same LAN or VPN), keep it with zero disruption
+            if let existing = activeTransport {
+                do {
+                    _ = try await existing.ping(timeoutSeconds: 1.5)
+                    return
+                } catch let err as HubTransportError where err.triggersSelfDestruct {
+                    await handleRevocation(reason: err.localizedDescription)
+                    return
+                } catch {
+                    // Existing Direct socket failed on the new path — reprobe below
+                }
             }
-            // Direct is dead on Cellular — immediately fail over to E2EE Relay when permitted
+
+            let directUrls = hub.directUrls.compactMap { URL(string: $0) }
+            // Layer 5 Client Hard Guard: `intranet_only` NEVER dials Relay even on Wi-Fi -> Wi-Fi or Wi-Fi -> Cellular
             guard isRelayPermitted, let relayInfo = hub.effectiveRelay, let identity else {
+                if !directUrls.isEmpty {
+                    do {
+                        let (direct, rtt) = try await probeFirstDirect(urls: directUrls, revokedHandler: revokedHandler)
+                        guard hasStartedResolving, inFlightResolveTask == nil else {
+                            await direct.close()
+                            return
+                        }
+                        await setActiveTransport(direct, rttMs: rtt, notifyHotSwitch: true)
+                        return
+                    } catch let err as HubTransportError where err.triggersSelfDestruct {
+                        await handleRevocation(reason: err.localizedDescription)
+                        return
+                    } catch {
+                        // Fall through to offline
+                    }
+                }
                 await markOfflineIfNeeded()
                 return
             }
-            if let relay = try? relayFactory(relayInfo, identity, hub.allowLocalInsecureRelayWs, revokedHandler),
-               let rtt = try? await relay.ping(timeoutSeconds: 8) {
-                guard hasStartedResolving, inFlightResolveTask == nil else {
-                    await relay.close()
+
+            // On cellular with a single dead Direct URL, fail over straight to Relay without wasting time on LAN timeouts
+            if isCellularTransition && directUrls.count <= 1 {
+                do {
+                    let relay = try relayFactory(relayInfo, identity, hub.allowLocalInsecureRelayWs, revokedHandler)
+                    do {
+                        let rtt = try await relay.ping(timeoutSeconds: 8)
+                        guard hasStartedResolving, inFlightResolveTask == nil else {
+                            await relay.close()
+                            return
+                        }
+                        await setActiveTransport(relay, rttMs: rtt, notifyHotSwitch: true)
+                        return
+                    } catch let err as HubTransportError where err.triggersSelfDestruct {
+                        await relay.close()
+                        await handleRevocation(reason: err.localizedDescription)
+                        return
+                    } catch {
+                        await relay.close()
+                    }
+                } catch {
+                    // Fall through to offline
+                }
+                await markOfflineIfNeeded()
+                return
+            }
+
+            // Wi-Fi -> different Wi-Fi (or multi-endpoint profile): run Direct-vs-Relay Happy Eyeballs reprobe
+            if !directUrls.isEmpty {
+                do {
+                    let winner = try await raceDirectAndRelay(
+                        directUrls: directUrls,
+                        relayInfo: relayInfo,
+                        identity: identity,
+                        revokedHandler: revokedHandler
+                    )
+                    guard hasStartedResolving, inFlightResolveTask == nil else {
+                        await winner.transport.close()
+                        return
+                    }
+                    await setActiveTransport(winner.transport, rttMs: winner.rttMs, notifyHotSwitch: true)
+                    return
+                } catch let err as HubTransportError where err.triggersSelfDestruct {
+                    await handleRevocation(reason: err.localizedDescription)
+                    return
+                } catch {
+                    await markOfflineIfNeeded()
                     return
                 }
-                await setActiveTransport(relay, rttMs: rtt, notifyHotSwitch: true)
             } else {
                 await markOfflineIfNeeded()
+                return
             }
-            return
         }
 
         guard currentStatus.badge == .e2eeRelay || currentStatus.badge == .offline else { return }
         let directUrls = hub.directUrls.compactMap { URL(string: $0) }
         let canProbeRelay = (currentStatus.badge == .offline) && isRelayPermitted && hub.effectiveRelay != nil && identity != nil
         guard !directUrls.isEmpty || canProbeRelay else { return }
-
-        isTransitionProbing = true
-        defer { isTransitionProbing = false }
 
         if !directUrls.isEmpty,
            let (direct, rtt) = try? await probeFirstDirect(urls: directUrls, revokedHandler: revokedHandler) {
@@ -441,6 +618,9 @@ public actor SmartRouter {
     public func stop() async {
         hasStartedResolving = false
         resolveEpoch &+= 1
+        needsReprobe = false
+        pendingReprobeInterfaceKind = nil
+        pendingReprobePathSignature = nil
         inFlightResolveTask?.cancel()
         inFlightResolveTask = nil
         pathMonitor?.cancel()

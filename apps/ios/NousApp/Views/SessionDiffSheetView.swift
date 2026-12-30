@@ -26,7 +26,9 @@ struct SessionDiffSheetView: View {
 
     @State private var activeTab: SessionDiffTab = .workingTree
     @State private var diffResponse: SessionDiffResponse? = nil
+    @State private var loadedDiffTab: SessionDiffTab? = nil
     @State private var checkpoints: [SessionCheckpointRecord] = []
+    @State private var hasLoadedCheckpoints = false
     @State private var expandedFileIds: Set<String> = []
     @State private var isLoading = false
     @State private var unsupportedByHub = false
@@ -34,7 +36,7 @@ struct SessionDiffSheetView: View {
     @State private var copiedFeedback: String? = nil
 
     @State private var pendingRestoreCheckpoint: SessionCheckpointRecord? = nil
-    @State private var isRestoringCheckpoint = false
+    @State private var restoringCheckpointId: String? = nil
     @State private var restoreFeedback: String? = nil
 
     private var session: SessionSummary? {
@@ -156,16 +158,7 @@ struct SessionDiffSheetView: View {
 
     @ViewBuilder
     private var contentBody: some View {
-        if isLoading && diffResponse == nil && checkpoints.isEmpty {
-            VStack(spacing: 12) {
-                ProgressView()
-                    .tint(NousTheme.accent)
-                Text(L10n.t("Loading changes…", "正在加载变更…"))
-                    .font(.footnote)
-                    .foregroundStyle(NousTheme.inkSecondary)
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-        } else if activeTab == .checkpoints {
+        if activeTab == .checkpoints {
             checkpointsContent
         } else {
             diffContent
@@ -176,7 +169,15 @@ struct SessionDiffSheetView: View {
 
     @ViewBuilder
     private var diffContent: some View {
-        if unsupportedByHub {
+        let isSwitchingDiffMode = loadedDiffTab != activeTab
+        if (isLoading && (diffResponse == nil || isSwitchingDiffMode)) || (isSwitchingDiffMode && loadError == nil && !unsupportedByHub) {
+            loadingStateView(
+                message: activeTab == .vsBase
+                    ? L10n.t("Loading base branch diff…", "正在加载基线分支对比…")
+                    : L10n.t("Loading working tree changes…", "正在加载工作区变更…")
+            )
+            .accessibilityIdentifier("session-diff-loading-state")
+        } else if unsupportedByHub {
             emptyStateCard(
                 icon: "arrow.triangle.branch",
                 title: L10n.t("Diff Unavailable on This Hub", "当前 Hub 暂不支持变更预览"),
@@ -189,8 +190,13 @@ struct SessionDiffSheetView: View {
             emptyStateCard(
                 icon: "exclamationmark.triangle",
                 title: L10n.t("Could Not Load Diff", "无法加载代码变更"),
-                subtitle: err
+                subtitle: err,
+                retryAction: {
+                    Haptics.light()
+                    Task { await loadActiveTab() }
+                }
             )
+            .accessibilityIdentifier("session-diff-error-state")
         } else if let response = diffResponse {
             if response.files.isEmpty {
                 emptyStateCard(
@@ -203,6 +209,21 @@ struct SessionDiffSheetView: View {
             } else {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 10) {
+                        if isLoading {
+                            HStack(spacing: 8) {
+                                ProgressView()
+                                    .controlSize(.mini)
+                                    .tint(NousTheme.accent)
+                                Text(L10n.t("Refreshing changes…", "正在刷新变更…"))
+                                    .font(.caption2.weight(.medium))
+                                    .foregroundStyle(NousTheme.inkSecondary)
+                                Spacer()
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .background(NousTheme.surfaceElevated, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                        }
+
                         diffSummaryHeader(response)
 
                         if response.truncated {
@@ -508,7 +529,21 @@ struct SessionDiffSheetView: View {
 
     @ViewBuilder
     private var checkpointsContent: some View {
-        if checkpoints.isEmpty {
+        if let err = loadError {
+            emptyStateCard(
+                icon: "exclamationmark.triangle",
+                title: L10n.t("Could Not Load Checkpoints", "无法加载检查点"),
+                subtitle: err,
+                retryAction: {
+                    Haptics.light()
+                    Task { await loadActiveTab() }
+                }
+            )
+            .accessibilityIdentifier("session-diff-checkpoints-error")
+        } else if isLoading && !hasLoadedCheckpoints && checkpoints.isEmpty {
+            loadingStateView(message: L10n.t("Loading checkpoints…", "正在加载检查点…"))
+                .accessibilityIdentifier("session-diff-checkpoints-loading")
+        } else if checkpoints.isEmpty {
             emptyStateCard(
                 icon: "clock.arrow.circlepath",
                 title: L10n.t("No Checkpoints Yet", "暂无检查点记录"),
@@ -520,6 +555,26 @@ struct SessionDiffSheetView: View {
         } else {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 10) {
+                    if session?.isActiveTurn == true {
+                        HStack(spacing: 8) {
+                            Image(systemName: "pause.circle.fill")
+                                .font(.caption)
+                                .foregroundStyle(NousTheme.warn)
+                            Text(L10n.t(
+                                "Restore is unavailable while a turn is running. Wait for completion or stop the active turn first.",
+                                "当前轮次运行中暂不可恢复检查点，请等待完成或先停止当前轮次。"
+                            ))
+                            .font(.caption2)
+                            .foregroundStyle(NousTheme.inkSecondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 7)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(NousTheme.warn.opacity(0.10), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                        .accessibilityIdentifier("session-diff-active-turn-restore-notice")
+                    }
+
                     ForEach(checkpoints.sorted(by: { $0.turnIndex > $1.turnIndex })) { cp in
                         checkpointCard(cp)
                     }
@@ -534,7 +589,12 @@ struct SessionDiffSheetView: View {
     }
 
     private func checkpointCard(_ cp: SessionCheckpointRecord) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
+        let isRestoringThis = restoringCheckpointId == cp.id
+        let isAnyRestoreInProgress = restoringCheckpointId != nil
+        let isActiveTurnBlocked = session?.isActiveTurn == true
+        let isRestoreDisabled = isAnyRestoreInProgress || isActiveTurnBlocked
+
+        return VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .center, spacing: 8) {
                 Text(L10n.t("Turn \(cp.turnIndex)", "第 \(cp.turnIndex) 轮"))
                     .font(.subheadline.monospacedDigit().weight(.semibold))
@@ -579,7 +639,7 @@ struct SessionDiffSheetView: View {
                     pendingRestoreCheckpoint = cp
                 } label: {
                     HStack(spacing: 4) {
-                        if isRestoringCheckpoint {
+                        if isRestoringThis {
                             ProgressView()
                                 .controlSize(.mini)
                                 .tint(NousTheme.danger)
@@ -590,13 +650,24 @@ struct SessionDiffSheetView: View {
                         Text(L10n.t("Restore", "恢复"))
                             .font(.caption2.weight(.semibold))
                     }
-                    .foregroundStyle(NousTheme.danger)
+                    .foregroundStyle(isRestoreDisabled && !isRestoringThis ? NousTheme.inkTertiary : NousTheme.danger)
                     .padding(.horizontal, 10)
                     .padding(.vertical, 5)
-                    .background(NousTheme.danger.opacity(0.12), in: Capsule())
+                    .background(
+                        (isRestoreDisabled && !isRestoringThis
+                            ? NousTheme.surfaceSubtle
+                            : NousTheme.danger.opacity(0.12)),
+                        in: Capsule()
+                    )
+                    .opacity(isRestoreDisabled && !isRestoringThis ? 0.72 : 1.0)
                 }
                 .buttonStyle(.plain)
-                .disabled(isRestoringCheckpoint || session?.isActiveTurn == true)
+                .disabled(isRestoreDisabled)
+                .accessibilityHint(
+                    isActiveTurnBlocked
+                        ? L10n.t("Disabled while the current turn is running", "当前轮次运行中不可恢复")
+                        : ""
+                )
                 .accessibilityIdentifier("checkpoint-restore-\(cp.turnIndex)")
             }
         }
@@ -605,6 +676,17 @@ struct SessionDiffSheetView: View {
     }
 
     // MARK: - Helpers
+
+    private func loadingStateView(message: String) -> some View {
+        VStack(spacing: 12) {
+            ProgressView()
+                .tint(NousTheme.accent)
+            Text(message)
+                .font(.footnote)
+                .foregroundStyle(NousTheme.inkSecondary)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
 
     private func truncationNoticeBanner(_ text: String) -> some View {
         HStack(spacing: 8) {
@@ -622,7 +704,12 @@ struct SessionDiffSheetView: View {
         .background(NousTheme.warn.opacity(0.10), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
     }
 
-    private func emptyStateCard(icon: String, title: String, subtitle: String) -> some View {
+    private func emptyStateCard(
+        icon: String,
+        title: String,
+        subtitle: String,
+        retryAction: (() -> Void)? = nil
+    ) -> some View {
         VStack(spacing: 10) {
             Image(systemName: icon)
                 .font(.title2)
@@ -635,6 +722,20 @@ struct SessionDiffSheetView: View {
                 .foregroundStyle(NousTheme.inkSecondary)
                 .multilineTextAlignment(.center)
                 .padding(.horizontal, 24)
+
+            if let retryAction {
+                Button(action: retryAction) {
+                    Label(L10n.t("Retry", "重试"), systemImage: "arrow.clockwise")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(NousTheme.accent)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 7)
+                        .background(NousTheme.accentSoft, in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .padding(.top, 4)
+                .accessibilityIdentifier("session-diff-retry-button")
+            }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
@@ -655,60 +756,79 @@ struct SessionDiffSheetView: View {
     }
 
     private func loadActiveTab() async {
+        let requestedTab = activeTab
         isLoading = true
         loadError = nil
         unsupportedByHub = false
-        defer { isLoading = false }
+        if requestedTab != .checkpoints && loadedDiffTab != requestedTab {
+            diffResponse = nil
+            expandedFileIds = []
+        }
+        defer {
+            if activeTab == requestedTab {
+                isLoading = false
+            }
+        }
 
-        if activeTab == .checkpoints {
+        if requestedTab == .checkpoints {
             do {
-                checkpoints = try await store.fetchSessionCheckpoints(
+                let fetched = try await store.fetchSessionCheckpoints(
                     sessionId: sessionId,
                     worktreePath: resolvedWorktreePath
                 )
+                guard !Task.isCancelled && activeTab == requestedTab else { return }
+                checkpoints = fetched
+                hasLoadedCheckpoints = true
             } catch {
+                guard !Task.isCancelled && activeTab == requestedTab else { return }
                 loadError = error.localizedDescription
             }
             return
         }
 
-        let mode: SessionDiffMode = activeTab == .vsBase ? .vsBase : .workingTree
+        let mode: SessionDiffMode = requestedTab == .vsBase ? .vsBase : .workingTree
         do {
             let res = try await store.fetchSessionDiff(
                 sessionId: sessionId,
                 mode: mode,
                 worktreePath: resolvedWorktreePath
             )
+            guard !Task.isCancelled && activeTab == requestedTab else { return }
             if let res {
                 diffResponse = res
+                loadedDiffTab = requestedTab
                 if expandedFileIds.isEmpty, let first = res.files.first {
                     expandedFileIds.insert(first.id)
                 }
             } else {
                 diffResponse = nil
+                loadedDiffTab = nil
                 unsupportedByHub = true
             }
         } catch let err as HubTransportError {
+            guard !Task.isCancelled && activeTab == requestedTab else { return }
             if case .httpError(let status, _) = err, status == 400 || status == 404 {
                 diffResponse = nil
+                loadedDiffTab = nil
                 unsupportedByHub = true
             } else {
                 loadError = err.localizedDescription
             }
         } catch {
+            guard !Task.isCancelled && activeTab == requestedTab else { return }
             loadError = error.localizedDescription
         }
     }
 
     private func performRestore(_ cp: SessionCheckpointRecord) async {
-        guard !isRestoringCheckpoint else { return }
-        isRestoringCheckpoint = true
+        guard restoringCheckpointId == nil, session?.isActiveTurn != true else { return }
+        restoringCheckpointId = cp.id
+        defer { restoringCheckpointId = nil }
         let ok = await store.restoreSessionCheckpoint(
             sessionId: sessionId,
             checkpoint: cp,
             worktreePath: resolvedWorktreePath
         )
-        isRestoringCheckpoint = false
         if ok {
             Haptics.success()
             showToast(L10n.t("Restored to Turn \(cp.turnIndex)", "已恢复至第 \(cp.turnIndex) 轮"))
