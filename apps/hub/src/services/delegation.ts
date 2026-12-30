@@ -418,19 +418,26 @@ export class DelegationService implements DelegationServiceFacade {
           createdNewSession = true;
         } catch (err) {
           if (createdNewWorktree) {
-            await this.ctx.nodeBridge
-              .callNodeRpc(
-                createdNewWorktree.nodeId,
-                "worktree.remove",
-                {
-                  repoPath: createdNewWorktree.repoPath,
-                  worktreePath: createdNewWorktree.worktreePath,
-                  force: true,
-                },
-                { priority: "normal", timeoutMs: 15_000 },
-              )
-              .catch(() => undefined);
-            this.ctx.orchestrator.markWorktreeStatus(createdNewWorktree.worktreeId, "cleaned");
+            const wtRecord = this.ctx.orchestrator.getWorktree(createdNewWorktree.worktreeId);
+            if (wtRecord?.worktreePoolSlot) {
+              await this.ctx.services.workstream
+                .releaseOrRemoveWorktree(wtRecord, { force: true })
+                .catch(() => undefined);
+            } else {
+              await this.ctx.nodeBridge
+                .callNodeRpc(
+                  createdNewWorktree.nodeId,
+                  "worktree.remove",
+                  {
+                    repoPath: createdNewWorktree.repoPath,
+                    worktreePath: createdNewWorktree.worktreePath,
+                    force: true,
+                  },
+                  { priority: "normal", timeoutMs: 15_000 },
+                )
+                .catch(() => undefined);
+              this.ctx.orchestrator.markWorktreeStatus(createdNewWorktree.worktreeId, "cleaned");
+            }
           }
           throw err;
         }
@@ -532,22 +539,29 @@ export class DelegationService implements DelegationServiceFacade {
     prepared: Pick<PreparedDelegatedTask, "childSess" | "createdNewSession" | "createdNewWorktree">,
   ): Promise<void> {
     if (prepared.createdNewWorktree) {
-      await this.ctx.nodeBridge
-        .callNodeRpc(
-          prepared.createdNewWorktree.nodeId,
-          "worktree.remove",
-          {
-            repoPath: prepared.createdNewWorktree.repoPath,
-            worktreePath: prepared.createdNewWorktree.worktreePath,
-            force: true,
-          },
-          { priority: "normal", timeoutMs: 15_000 },
-        )
-        .catch(() => undefined);
-      try {
-        this.ctx.orchestrator.markWorktreeStatus(prepared.createdNewWorktree.worktreeId, "cleaned");
-      } catch {
-        // Ignore secondary worktree ledger cleanup error during rollback
+      const wtRecord = this.ctx.orchestrator.getWorktree(prepared.createdNewWorktree.worktreeId);
+      if (wtRecord?.worktreePoolSlot) {
+        await this.ctx.services.workstream
+          .releaseOrRemoveWorktree(wtRecord, { force: true })
+          .catch(() => undefined);
+      } else {
+        await this.ctx.nodeBridge
+          .callNodeRpc(
+            prepared.createdNewWorktree.nodeId,
+            "worktree.remove",
+            {
+              repoPath: prepared.createdNewWorktree.repoPath,
+              worktreePath: prepared.createdNewWorktree.worktreePath,
+              force: true,
+            },
+            { priority: "normal", timeoutMs: 15_000 },
+          )
+          .catch(() => undefined);
+        try {
+          this.ctx.orchestrator.markWorktreeStatus(prepared.createdNewWorktree.worktreeId, "cleaned");
+        } catch {
+          // Ignore secondary worktree ledger cleanup error during rollback
+        }
       }
     }
     if (prepared.createdNewSession) {

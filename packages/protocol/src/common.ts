@@ -106,10 +106,23 @@ export const ProviderModelOptionSchema = z.object({
 });
 export type ProviderModelOption = z.infer<typeof ProviderModelOptionSchema>;
 
+export const AcpWarmPoolDiagnosticsSchema = z.object({
+  enabled: z.boolean(),
+  hits: z.number().int().nonnegative(),
+  misses: z.number().int().nonnegative(),
+  idleSlots: z.number().int().nonnegative(),
+  inFlightPrewarms: z.number().int().nonnegative().optional(),
+  prewarmSuccesses: z.number().int().nonnegative().optional(),
+  prewarmFailures: z.number().int().nonnegative().optional(),
+});
+export type AcpWarmPoolDiagnostics = z.infer<typeof AcpWarmPoolDiagnosticsSchema>;
+
 export const NodeCapabilitiesSchema = z.object({
   acpProviders: z.array(z.string()).default([]),
   /** Optional sanitized model metadata discovered per provider (id/label/contextWindowTokens only — zero secrets/URLs). */
   providerModels: z.record(z.string(), z.array(ProviderModelOptionSchema)).optional(),
+  /** Optional lightweight Warm ACP Process Pool health/diagnostics counters (zero env/secrets). */
+  acpWarmPool: AcpWarmPoolDiagnosticsSchema.optional(),
   herdrCore: z.boolean().default(false),
   agentBrowser: z.boolean().default(false),
   chromiumAvailable: z.boolean().optional(),
@@ -190,6 +203,7 @@ export const ProjectRecordSchema = z.object({
   repoPath: z.string().min(1),
   defaultBranch: z.string().min(1).default("main"),
   defaultBotId: z.string().nullable().optional(),
+  worktreePoolRoot: z.string().min(1).nullable().optional(),
   createdAt: z.number().int().positive(),
   updatedAt: z.number().int().positive(),
 });
@@ -201,6 +215,7 @@ export const ProjectCreateInputSchema = z.object({
   repoPath: z.string().trim().min(1),
   defaultBranch: z.string().trim().min(1).max(120).default("main"),
   defaultBotId: z.string().trim().min(1).nullable().optional(),
+  worktreePoolRoot: z.string().trim().min(1).nullable().optional(),
 });
 export type ProjectCreateInput = z.infer<typeof ProjectCreateInputSchema>;
 
@@ -208,6 +223,7 @@ export const ProjectUpdateInputSchema = z.object({
   name: z.string().trim().min(1).max(120).optional(),
   defaultBranch: z.string().trim().min(1).max(120).optional(),
   defaultBotId: z.string().trim().min(1).nullable().optional(),
+  worktreePoolRoot: z.string().trim().min(1).nullable().optional(),
 });
 export type ProjectUpdateInput = z.infer<typeof ProjectUpdateInputSchema>;
 

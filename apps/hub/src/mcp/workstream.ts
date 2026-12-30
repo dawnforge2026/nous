@@ -564,10 +564,12 @@ export function registerWorkstreamMcpTools(ctx: HubContext): void {
         }
       }
 
-      // Preserve worktrees on disk and mark active worktree records as archived
-      for (const wt of ctx.orchestrator.listWorktrees({ workstreamId: ws.id, status: "active" })) {
-        ctx.orchestrator.markWorktreeStatus(wt.id, "archived");
-      }
+      // Automatically release clean & merged pooled worktree slots back to idle (preserving
+      // node_modules), and preserve non-pooled or dirty/unmerged worktrees as archived.
+      const worktreeCleanup =
+        await ctx.services.workstream.cleanupWorkstreamWorktreesForArchive({
+          workstreamId: ws.id,
+        });
 
       const archived = ctx.orchestrator.archiveWorkstream(ws.id, {
         closureSummary,
@@ -606,6 +608,9 @@ export function registerWorkstreamMcpTools(ctx: HubContext): void {
       return {
         workstream: archived.workstream,
         archivedSessionIds: archived.archivedSessionIds,
+        ...(worktreeCleanup.releasedPoolSlotIds.length > 0
+          ? { releasedPoolSlotIds: worktreeCleanup.releasedPoolSlotIds }
+          : {}),
       };
     },
     (args) => ({

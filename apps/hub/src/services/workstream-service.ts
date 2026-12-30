@@ -22,6 +22,7 @@ import {
   type WorkstreamDocSummary,
   type WorkstreamRecord,
   type WorkstreamWorktreeHealth,
+  type WorktreePoolAcquireResult,
   type WorktreeRecord,
   type WorktreeStatus,
 } from "@nous/protocol";
@@ -98,6 +99,77 @@ export class WorkstreamService implements WorkstreamServiceFacade {
         `nous/${slugifyBranchSegment(params.titleHint ?? "thread")}-${randomUUID().slice(0, 6)}`;
       const baseRef = params.baseRef?.trim() || project.defaultBranch;
       let targetWorktreePath = params.worktreePath?.trim();
+
+      // Fast path: when project has a pre-warmed worktreePoolRoot and caller did not request a
+      // specific custom worktreePath, acquire an idle slot in < 1s with preserved node_modules.
+      // Any pool error/exhaustion logs a warning and falls back transparently to worktree.create.
+      const poolRoot = project.worktreePoolRoot?.trim() || "";
+      if (poolRoot && !targetWorktreePath) {
+        const poolAllowed =
+          node.allowedRoots.length === 0 ||
+          isUnderRemoteRoot(node.platform, poolRoot, node.allowedRoots);
+        if (!poolAllowed) {
+          console.warn(
+            `[workstream] project "${project.id}" worktreePoolRoot is outside allowedRoots on node "${node.id}"; falling back to worktree.create`,
+          );
+        } else {
+          try {
+            const ownerLabel = params.titleHint?.trim().slice(0, 160);
+            const acquired = await this.ctx.nodeBridge.callNodeRpc<WorktreePoolAcquireResult>(
+              project.nodeId,
+              "worktree.pool.acquire",
+              {
+                repoPath: project.repoPath,
+                poolRoot,
+                branch,
+                baseRef,
+                ...(ownerLabel ? { ownerLabel } : {}),
+                ...(params.workstreamId ? { workstreamId: params.workstreamId } : {}),
+                autoExpandMax: 6,
+              },
+              { priority: "normal", timeoutMs: 10_000 },
+            );
+
+            const cowStrategy: CowStrategy =
+              acquired.slot?.cowStrategy === "apfs" || acquired.slot?.cowStrategy === "reflink"
+                ? acquired.slot.cowStrategy
+                : "none";
+            const slotId = acquired.slot?.slotId?.trim() || null;
+
+            const record = this.ctx.orchestrator.recordWorktree({
+              nodeId: project.nodeId,
+              projectId: project.id,
+              workstreamId: params.workstreamId ?? null,
+              repoPath: project.repoPath,
+              worktreePath: acquired.worktreePath,
+              branch: acquired.branch,
+              baseRef: acquired.baseRef || baseRef,
+              cowStrategy,
+              worktreePoolSlot: slotId,
+              status: "active",
+            });
+
+            return {
+              worktreeId: record.id,
+              worktreePath: acquired.worktreePath,
+              branchName: acquired.branch,
+              worktreeRecord: record,
+              worktreeInfo: {
+                ...acquired,
+                id: record.id,
+                worktreePoolSlot: slotId,
+                fromPool: true,
+              },
+            };
+          } catch (err) {
+            const reason = redactSecrets(err instanceof Error ? err.message : String(err));
+            console.warn(
+              `[workstream] worktree.pool.acquire failed for project "${project.id}" on node "${project.nodeId}"; falling back to worktree.create: ${reason}`,
+            );
+          }
+        }
+      }
+
       if (!targetWorktreePath) {
         const parentDir = dirnameRemotePath(node.platform, project.repoPath);
         const wtFolder = `${slugifyBranchSegment(project.name)}-${slugifyBranchSegment(branch)}`;
@@ -627,6 +699,176 @@ export class WorkstreamService implements WorkstreamServiceFacade {
         warning: `Failed to inspect worktree status on node "${wt.nodeId}": ${error}`,
       };
     }
+  }
+
+  /**
+   * Releases a pooled worktree slot back to `idle` via `worktree.pool.release` (preserving
+   * `node_modules` and CoW dependencies), or destroys a non-pooled worktree via `worktree.remove`.
+   */
+  public async releaseOrRemoveWorktree(
+    wt: WorktreeRecord,
+    opts?: { force?: boolean; exists?: boolean; deleteBranch?: boolean },
+  ): Promise<{ mode: "pool_release" | "remove"; slotId?: string }> {
+    const slotId = wt.worktreePoolSlot?.trim() || "";
+    if (slotId) {
+      const project = wt.projectId ? this.ctx.orchestrator.getProject(wt.projectId) : null;
+      const node = this.ctx.orchestrator.getNode(wt.nodeId);
+      const poolRoot =
+        project?.worktreePoolRoot?.trim() ||
+        dirnameRemotePath(node?.platform ?? "linux", wt.worktreePath);
+      await this.ctx.nodeBridge.callNodeRpc(
+        wt.nodeId,
+        "worktree.pool.release",
+        {
+          repoPath: wt.repoPath,
+          poolRoot,
+          slotIdOrPath: slotId,
+          ...(wt.baseRef?.trim() ? { baseRef: wt.baseRef.trim() } : {}),
+          deleteBranch: Boolean(opts?.deleteBranch),
+        },
+        { priority: "normal", timeoutMs: 30_000 },
+      );
+      this.ctx.orchestrator.markWorktreeStatus(wt.id, "cleaned");
+      return { mode: "pool_release", slotId };
+    }
+
+    if (opts?.exists === false) {
+      await this.ctx.nodeBridge
+        .callNodeRpc(
+          wt.nodeId,
+          "worktree.remove",
+          { repoPath: wt.repoPath, worktreePath: wt.worktreePath, force: true },
+          { priority: "normal", timeoutMs: 30_000 },
+        )
+        .catch(() => undefined);
+      this.ctx.orchestrator.markWorktreeStatus(wt.id, "cleaned");
+      return { mode: "remove" };
+    }
+
+    await this.ctx.nodeBridge.callNodeRpc(
+      wt.nodeId,
+      "worktree.remove",
+      { repoPath: wt.repoPath, worktreePath: wt.worktreePath, force: Boolean(opts?.force) },
+      { priority: "normal", timeoutMs: 30_000 },
+    );
+    this.ctx.orchestrator.markWorktreeStatus(wt.id, "cleaned");
+    return { mode: "remove" };
+  }
+
+  /**
+   * Cleans up selected worktrees on Workstream archive (releasing pooled slots via
+   * `worktree.pool.release` instead of destructive `worktree.remove`), and when
+   * `removeWorktreeIds` is omitted automatically releases any clean/merged pooled slots
+   * back to `idle` without risking uncommitted/unmerged work.
+   */
+  public async cleanupWorkstreamWorktreesForArchive(params: {
+    workstreamId: string;
+    removeWorktreeIds?: string[];
+    forceWorktreeIds?: string[];
+  }): Promise<{
+    removedWorktreeIds: string[];
+    releasedPoolSlotIds: string[];
+    failedWorktrees: Array<{ worktreeId: string; worktreePath?: string; error: string }>;
+  }> {
+    const worktrees = this.ctx.orchestrator.listWorktrees({ workstreamId: params.workstreamId });
+    const wtById = new Map(worktrees.map((w) => [w.id, w]));
+    const explicitRemoveIds =
+      params.removeWorktreeIds !== undefined ? [...new Set(params.removeWorktreeIds)] : null;
+    const forceIds = new Set(params.forceWorktreeIds ?? []);
+    const removedWorktreeIds: string[] = [];
+    const releasedPoolSlotIds: string[] = [];
+    const failedWorktrees: Array<{ worktreeId: string; worktreePath?: string; error: string }> = [];
+
+    if (explicitRemoveIds !== null) {
+      for (const wtId of explicitRemoveIds) {
+        const wt = wtById.get(wtId);
+        if (!wt) {
+          failedWorktrees.push({
+            worktreeId: wtId,
+            error: `Worktree ${wtId} is not linked to workstream ${params.workstreamId}`,
+          });
+          continue;
+        }
+        if (wt.status === "cleaned") {
+          removedWorktreeIds.push(wt.id);
+          continue;
+        }
+
+        const health = await this.probeWorktreeHealth(wt);
+        const force = forceIds.has(wt.id);
+
+        if (!health.nodeOnline) {
+          failedWorktrees.push({
+            worktreeId: wt.id,
+            worktreePath: wt.worktreePath,
+            error: `Node "${wt.nodeId}" is offline; cannot safely remove worktree.`,
+          });
+          continue;
+        }
+
+        if (!health.safeToRemove && !force) {
+          failedWorktrees.push({
+            worktreeId: wt.id,
+            worktreePath: wt.worktreePath,
+            error: `Refusing to remove unsafe worktree without forceWorktreeIds confirmation: ${health.warning ?? health.error ?? "dirty or unmerged"}`,
+          });
+          continue;
+        }
+
+        try {
+          const outcome = await this.releaseOrRemoveWorktree(wt, {
+            force,
+            exists: health.status?.exists,
+          });
+          removedWorktreeIds.push(wt.id);
+          if (outcome.mode === "pool_release" && outcome.slotId) {
+            releasedPoolSlotIds.push(outcome.slotId);
+          }
+        } catch (err) {
+          failedWorktrees.push({
+            worktreeId: wt.id,
+            worktreePath: wt.worktreePath,
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
+      }
+    } else {
+      // Automatic pooled slot reclamation when archive omits explicit removeWorktreeIds:
+      // only release clean & merged slots (or slots explicitly listed in forceWorktreeIds) so
+      // dirty/unmerged work is never lost.
+      for (const wt of worktrees) {
+        if (wt.status === "cleaned" || !wt.worktreePoolSlot?.trim()) continue;
+        const force = forceIds.has(wt.id);
+        const health = await this.probeWorktreeHealth(wt);
+        if (!health.nodeOnline || (!health.safeToRemove && !force)) {
+          continue;
+        }
+        try {
+          const outcome = await this.releaseOrRemoveWorktree(wt, {
+            force,
+            exists: health.status?.exists,
+          });
+          removedWorktreeIds.push(wt.id);
+          if (outcome.mode === "pool_release" && outcome.slotId) {
+            releasedPoolSlotIds.push(outcome.slotId);
+          }
+        } catch (err) {
+          const reason = redactSecrets(err instanceof Error ? err.message : String(err));
+          console.warn(
+            `[workstream] automatic worktree.pool.release failed for worktree "${wt.id}" (slot "${wt.worktreePoolSlot}"): ${reason}`,
+          );
+        }
+      }
+    }
+
+    const removedSet = new Set(removedWorktreeIds);
+    for (const wt of worktrees) {
+      if (!removedSet.has(wt.id) && wt.status === "active") {
+        this.ctx.orchestrator.markWorktreeStatus(wt.id, "archived");
+      }
+    }
+
+    return { removedWorktreeIds, releasedPoolSlotIds, failedWorktrees };
   }
 
   public buildSuggestedClosureSummary(

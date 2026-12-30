@@ -6,9 +6,10 @@ Nous captures a Hidden Git Ref (`refs/agentos/checkpoints/<sessionId>/turn/<n>`)
 ```bash
 # Register a Git repository hosted on a connected node (or discover repos first via `nous nodes repos`)
 nous nodes repos --node <nodeId> --json
-nous projects add --name my-repo --node <nodeId> --repo <absRepoPath> --branch main --bot <botId> --json
+nous projects add --name my-repo --node <nodeId> --repo <absRepoPath> --branch main --bot <botId> [--worktree-pool-root <absPoolRoot>] --json
+nous projects create --name my-repo --node <nodeId> --repo <absRepoPath> --worktree-pool-root <absPoolRoot> --json
 nous projects list --json
-nous projects update <projectId> [--name <name>] [--branch <branch>] [--bot <botId>] --json
+nous projects update <projectId> [--name <name>] [--branch <branch>] [--bot <botId>] [--worktree-pool-root <absPoolRoot|clear>] --json
 nous projects delete <projectId> --json
 
 # Create an isolated worktree or attach an existing worktree to a bound session
@@ -49,6 +50,12 @@ nous worktree pool acquire [--node <nodeId>] --repo <absRepoPath> --pool <absPoo
 
 # Clean untracked files (preserving node_modules), detach back to baseRef, and return slot to idle
 nous worktree pool release [--node <nodeId>] --repo <absRepoPath> --pool <absPoolRoot> --slot slot-1 [--base main] [--delete-branch] --json
+
+# Project-level automatic pooling:
+# When a Project sets `--worktree-pool-root <absPoolRoot>` (validated within node allowedRoots),
+# `new_worktree` sessions automatically acquire an idle slot in < 1s with preserved `node_modules`
+# (falling back transparently to `worktree.create` if the pool is full or unavailable), and
+# Workstream archive releases pooled slots back to `idle` via `worktree.pool.release` instead of destructive removal.
 ```
 
 ## Time Machine Commands

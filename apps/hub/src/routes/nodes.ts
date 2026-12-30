@@ -181,6 +181,7 @@ export function registerNodeRoutes(app: Hono, ctx: HubContext): void {
         ok: true,
         report: extracted.report,
         ...(latestCaps ? { capabilities: latestCaps } : {}),
+        ...(extracted.acpWarmPool ? { acpWarmPool: extracted.acpWarmPool } : {}),
       });
     } catch (err) {
       if (err instanceof NodeNotConnectedError) {
@@ -260,6 +261,7 @@ export function registerNodeRoutes(app: Hono, ctx: HubContext): void {
         ok: true,
         report: extracted.report,
         ...(latestCaps ? { capabilities: latestCaps } : {}),
+        ...(extracted.acpWarmPool ? { acpWarmPool: extracted.acpWarmPool } : {}),
       });
     } catch (err) {
       if (err instanceof NodeNotConnectedError) {

@@ -187,6 +187,7 @@ export const WorktreeRecordSchema = z.object({
   baseRef: z.string(),
   cowStrategy: CowStrategySchema,
   clonedFromWorktreeId: z.string().min(1).nullable().optional(),
+  worktreePoolSlot: z.string().min(1).nullable().optional(),
   status: WorktreeRecordStatusSchema,
   lastUsedAt: z.number().int().positive(),
   createdAt: z.number().int().positive(),

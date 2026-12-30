@@ -1,5 +1,7 @@
 import {
+  AcpWarmPoolDiagnosticsSchema,
   MAX_ERROR_PARTIAL_TEXT_CHARS,
+  type AcpWarmPoolDiagnostics,
   type ActiveRunReport,
   type JobStateEventPayload,
   type NodeCapabilities,
@@ -46,6 +48,7 @@ function parseNodeMetaJson(raw: string | null | undefined): Record<string, unkno
 function readNodeMetaFields(raw: string | null | undefined): {
   memoryTotalMb: number | null;
   readOnlyRoots: string[];
+  acpWarmPool: AcpWarmPoolDiagnostics | null;
 } {
   const meta = parseNodeMetaJson(raw);
   const memoryTotalMb =
@@ -59,7 +62,9 @@ function readNodeMetaFields(raw: string | null | undefined): {
         (entry): entry is string => typeof entry === "string" && entry.trim().length > 0,
       )
     : [];
-  return { memoryTotalMb, readOnlyRoots };
+  const parsedWarmPool = AcpWarmPoolDiagnosticsSchema.safeParse(meta.acpWarmPool);
+  const acpWarmPool = parsedWarmPool.success ? parsedWarmPool.data : null;
+  return { memoryTotalMb, readOnlyRoots, acpWarmPool };
 }
 
 export class NodeService {
@@ -113,6 +118,12 @@ export class NodeService {
       nextMeta.readOnlyRoots = params.readOnlyRoots
         .map((r) => r.trim())
         .filter((r) => r.length > 0);
+    }
+    if (params.capabilities.acpWarmPool !== undefined) {
+      const parsedPool = AcpWarmPoolDiagnosticsSchema.safeParse(params.capabilities.acpWarmPool);
+      if (parsedPool.success) {
+        nextMeta.acpWarmPool = parsedPool.data;
+      }
     }
     const metaJson = JSON.stringify(nextMeta);
     this.ctx.coreDb.db
@@ -198,6 +209,7 @@ export class NodeService {
         row.memory_used_mb !== null && row.memory_used_mb !== undefined ? Number(row.memory_used_mb) : null,
       memoryTotalMb: metaFields.memoryTotalMb,
       agentVersion: row.agent_version ?? null,
+      ...(metaFields.acpWarmPool ? { acpWarmPool: metaFields.acpWarmPool } : {}),
       offlineDismissedAt:
         row.offline_dismissed_at !== null && row.offline_dismissed_at !== undefined
           ? Number(row.offline_dismissed_at)
@@ -277,14 +289,24 @@ export class NodeService {
       typeof telemetry?.agentVersion === "string" && telemetry.agentVersion.trim().length > 0
         ? telemetry.agentVersion.trim().slice(0, 64)
         : null;
+    const parsedWarmPool =
+      telemetry?.acpWarmPool !== undefined && telemetry?.acpWarmPool !== null
+        ? AcpWarmPoolDiagnosticsSchema.safeParse(telemetry.acpWarmPool)
+        : null;
+    const acpWarmPool = parsedWarmPool?.success ? parsedWarmPool.data : null;
 
-    if (memoryTotalMb !== null) {
+    if (memoryTotalMb !== null || acpWarmPool !== null) {
       const existingMetaRow = this.ctx.coreDb.db
         .prepare("SELECT meta_json FROM nodes WHERE id = ?")
         .get(nodeId) as { meta_json?: string } | undefined;
       if (existingMetaRow) {
         const nextMeta = parseNodeMetaJson(existingMetaRow.meta_json);
-        nextMeta.memoryTotalMb = memoryTotalMb;
+        if (memoryTotalMb !== null) {
+          nextMeta.memoryTotalMb = memoryTotalMb;
+        }
+        if (acpWarmPool !== null) {
+          nextMeta.acpWarmPool = acpWarmPool;
+        }
         this.ctx.coreDb.db
           .prepare(
             `UPDATE nodes SET

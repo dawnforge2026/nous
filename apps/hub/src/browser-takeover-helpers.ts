@@ -3,12 +3,14 @@ import { z } from "zod";
 import { sanitizeTakeoverUrl } from "@nous/channel-sdk";
 import { redactSecrets } from "@nous/knowledge";
 import {
+  AcpWarmPoolDiagnosticsSchema,
   BrowserStreamFrameSchema,
   BrowserTakeoverOriginSchema,
   BrowserTakeoverStatusSchema,
   NodeCapabilitiesSchema,
   NodeDoctorReportSchema,
   NodeDoctorSyncResultSchema,
+  type AcpWarmPoolDiagnostics,
   type BrowserProfileMeta,
   type BrowserProfileSummary,
   type BrowserStreamFrame,
@@ -240,6 +242,7 @@ export function mergeBrowserProfilesWithMeta(params: {
 export function extractDoctorReportResponse(raw: unknown): {
   report: NodeDoctorReport | Record<string, unknown>;
   capabilities?: NodeCapabilities;
+  acpWarmPool?: AcpWarmPoolDiagnostics;
 } {
   if (raw && typeof raw === "object" && !Array.isArray(raw)) {
     const obj = raw as Record<string, unknown>;
@@ -256,9 +259,12 @@ export function extractDoctorReportResponse(raw: unknown): {
       obj.capabilities ??
       (parsedReport.success ? parsedReport.data.capabilities : candidateReport.capabilities);
     const parsedCaps = NodeCapabilitiesSchema.safeParse(rawCaps);
+    const rawWarmPool = obj.acpWarmPool ?? (parsedCaps.success ? parsedCaps.data.acpWarmPool : undefined);
+    const parsedWarmPool = AcpWarmPoolDiagnosticsSchema.safeParse(rawWarmPool);
     return {
       report,
       ...(parsedCaps.success ? { capabilities: parsedCaps.data } : {}),
+      ...(parsedWarmPool.success ? { acpWarmPool: parsedWarmPool.data } : {}),
     };
   }
   return { report: {} };
@@ -267,6 +273,7 @@ export function extractDoctorReportResponse(raw: unknown): {
 export function extractDoctorSyncResponse(raw: unknown): {
   report: NodeDoctorSyncResult | Record<string, unknown>;
   capabilities?: NodeCapabilities;
+  acpWarmPool?: AcpWarmPoolDiagnostics;
 } {
   if (raw && typeof raw === "object" && !Array.isArray(raw)) {
     const obj = raw as Record<string, unknown>;
@@ -290,9 +297,13 @@ export function extractDoctorSyncResponse(raw: unknown): {
             ? (candidateReport.doctor as Record<string, unknown>).capabilities
             : undefined)));
     const parsedCaps = NodeCapabilitiesSchema.safeParse(rawCaps);
+    const rawWarmPool =
+      obj.acpWarmPool ?? (parsedCaps.success ? parsedCaps.data.acpWarmPool : undefined);
+    const parsedWarmPool = AcpWarmPoolDiagnosticsSchema.safeParse(rawWarmPool);
     return {
       report,
       ...(parsedCaps.success ? { capabilities: parsedCaps.data } : {}),
+      ...(parsedWarmPool.success ? { acpWarmPool: parsedWarmPool.data } : {}),
     };
   }
   return { report: {} };
