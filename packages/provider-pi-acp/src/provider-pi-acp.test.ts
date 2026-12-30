@@ -1709,9 +1709,27 @@ describe("provider-pi-acp (nous-pi-acp) deterministic integration suite", () => 
       },
       { mcpExposure: "deferred" },
     );
+    expect(nonHubHttp!.config.type).toBe("http");
     expect(nonHubHttp!.config.timeout).toBeUndefined();
     expect((nonHubHttp!.config as { headers?: Record<string, string> }).headers).toEqual({
       "X-Token": "$${SECRET}",
+    });
+
+    // SSE MCP server preserves type: "sse" instead of coercing to "http"
+    const sseServer = convertAcpMcpServerToPiConfig(
+      {
+        type: "sse",
+        name: "legacy-sse-mcp",
+        url: "https://mcp.example.com/sse",
+        headers: [{ name: "Authorization", value: "Bearer sse$tok" }],
+      },
+      { mcpExposure: "deferred" },
+    );
+    expect(sseServer).not.toBeNull();
+    expect(sseServer!.config.type).toBe("sse");
+    expect(sseServer!.config.timeout).toBeUndefined();
+    expect((sseServer!.config as { headers?: Record<string, string> }).headers).toEqual({
+      Authorization: "Bearer sse$$tok",
     });
 
     // Stdio server escapes env values and omits timeout unless configured

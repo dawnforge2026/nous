@@ -1,3 +1,4 @@
+import { statSync } from "node:fs";
 import { join } from "node:path";
 import { FeishuChannelAdapter } from "@nous/channel-feishu";
 import type { ArtifactBridge, ChannelAdapter } from "@nous/channel-sdk";
@@ -143,6 +144,14 @@ export function buildConfiguredChannelAdapters(
   return { adapters, defaultBots, skipped };
 }
 
+function isExistingDirectory(dirPath: string): boolean {
+  try {
+    return statSync(dirPath).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Resolves ACP providers for `nous node start` and `nous all-in-one` by combining
  * locally discovered standard ACP binaries (`agy-acp`, `codex-acp`, `claude-acp`, `pi-acp`)
@@ -160,11 +169,34 @@ export function resolveNodeProviders(
     ...(profile?.node.providers ?? []),
     ...(opts.customProviders ?? []),
   ];
+  const claudeCandidateDir = profile ? join(profile.paths.rootDir, "providers", "claude") : undefined;
+  const codexCandidateDir = profile ? join(profile.paths.rootDir, "providers", "codex") : undefined;
+  const hasCustomClaudeConfigDir = custom.some(
+    (p) =>
+      (p.id === "claude-acp" || /claude/i.test(p.command)) &&
+      Boolean(p.extraEnv?.CLAUDE_CONFIG_DIR?.trim()),
+  );
+  const hasCustomCodexHome = custom.some(
+    (p) =>
+      (p.id === "codex-acp" || /codex/i.test(p.command)) &&
+      Boolean(p.extraEnv?.CODEX_HOME?.trim()),
+  );
+  const claudeConfigDir =
+    claudeCandidateDir && !hasCustomClaudeConfigDir && isExistingDirectory(claudeCandidateDir)
+      ? claudeCandidateDir
+      : undefined;
+  const codexHome =
+    codexCandidateDir && !hasCustomCodexHome && isExistingDirectory(codexCandidateDir)
+      ? codexCandidateDir
+      : undefined;
+
   return discoverInstalledAcpProviders({
     extraBinDirs: opts.extraBinDirs,
     appDataDir: profile ? `nous-${profile.profile}-agy` : undefined,
     geminiDir: profile ? join(profile.paths.rootDir, "providers", "gemini") : undefined,
     piAgentDir: profile ? join(profile.paths.rootDir, "providers", "pi") : undefined,
+    ...(claudeConfigDir ? { claudeConfigDir } : {}),
+    ...(codexHome ? { codexHome } : {}),
     acpPermissionPolicy: profile?.node.acpPermissionPolicy,
     customProviders: custom,
     lookupExecutable: opts.lookupExecutable,

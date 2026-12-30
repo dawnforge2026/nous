@@ -541,18 +541,30 @@ export class SubagentTranscriptReader {
       return { events: [], metadataChanged: false };
     }
 
-    this.byteOffset += advanceBytes;
-    this.totalBytesRead += advanceBytes;
-
-    const lines = completeSlice.split(/\r?\n/);
     const events: Array<SubagentThoughtEvent | SubagentMessageEvent> = [];
     let metadataChanged = false;
     let processedLines = 0;
+    let cursor = 0;
+    let consumedChars = 0;
 
-    for (const line of lines) {
-      if (processedLines >= MAX_LINES_PER_POLL) break;
-      const trimmedLine = line.trim();
-      if (!trimmedLine) continue;
+    while (cursor < completeSlice.length) {
+      const nlIdx = completeSlice.indexOf("\n", cursor);
+      const lineEnd = nlIdx >= 0 ? nlIdx + 1 : completeSlice.length;
+      const rawLine = completeSlice.slice(cursor, lineEnd);
+      const trimmedLine = rawLine.trim();
+
+      if (!trimmedLine) {
+        cursor = lineEnd;
+        consumedChars = lineEnd;
+        continue;
+      }
+
+      if (processedLines >= MAX_LINES_PER_POLL) {
+        break;
+      }
+
+      cursor = lineEnd;
+      consumedChars = lineEnd;
       processedLines += 1;
 
       let entry: Record<string, unknown>;
@@ -767,6 +779,13 @@ export class SubagentTranscriptReader {
         }
       }
     }
+
+    const actualAdvanceBytes =
+      consumedChars === completeSlice.length
+        ? advanceBytes
+        : Buffer.byteLength(completeSlice.slice(0, consumedChars), "utf8");
+    this.byteOffset += actualAdvanceBytes;
+    this.totalBytesRead += actualAdvanceBytes;
 
     const isSettledCompleted =
       this.sawParentReport || (Boolean(opts?.flushFinal) && this.completedWithoutSendMessage);

@@ -541,7 +541,26 @@ export function assertProfilesPhysicallyIsolated(
         }
       }
 
-      // Verify isolated provider directories (piAgentDir / geminiDir) do not overlap across profiles
+      // Verify isolated provider directories (piAgentDir / geminiDir / appDataDir / CLAUDE_CONFIG_DIR / CODEX_HOME)
+      // do not overlap across profiles.
+      const checkProviderPathGroup = (label: string, dirsA: string[], dirsB: string[]) => {
+        for (const dirA of dirsA) {
+          for (const dirB of dirsB) {
+            if (pathsOverlap(dirA, dirB)) {
+              violations.push(`${pair} overlapping ${label}: "${dirA}" vs "${dirB}"`);
+            }
+          }
+          if (pathsOverlap(dirA, b.paths.rootDir)) {
+            violations.push(`${pair} ${a.profile}.${label} "${dirA}" overlaps ${b.profile}.paths.rootDir`);
+          }
+        }
+        for (const dirB of dirsB) {
+          if (pathsOverlap(dirB, a.paths.rootDir)) {
+            violations.push(`${pair} ${b.profile}.${label} "${dirB}" overlaps ${a.profile}.paths.rootDir`);
+          }
+        }
+      };
+
       const piDirsA = [
         join(a.paths.rootDir, "providers", "pi"),
         ...a.node.providers
@@ -554,21 +573,56 @@ export function assertProfilesPhysicallyIsolated(
           .map((p) => p.piAgentDir)
           .filter((d): d is string => typeof d === "string" && d.trim().length > 0),
       ];
-      for (const dirA of piDirsA) {
-        for (const dirB of piDirsB) {
-          if (pathsOverlap(dirA, dirB)) {
-            violations.push(`${pair} overlapping piAgentDir: "${dirA}" vs "${dirB}"`);
-          }
+      checkProviderPathGroup("piAgentDir", piDirsA, piDirsB);
+
+      const geminiDirsA = [
+        join(a.paths.rootDir, "providers", "gemini"),
+        ...a.node.providers
+          .map((p) => p.geminiDir)
+          .filter((d): d is string => typeof d === "string" && d.trim().length > 0),
+      ];
+      const geminiDirsB = [
+        join(b.paths.rootDir, "providers", "gemini"),
+        ...b.node.providers
+          .map((p) => p.geminiDir)
+          .filter((d): d is string => typeof d === "string" && d.trim().length > 0),
+      ];
+      checkProviderPathGroup("geminiDir", geminiDirsA, geminiDirsB);
+
+      const resolveAppDataDirs = (prof: NousProfileConfig): string[] => {
+        const out: string[] = [];
+        for (const p of prof.node.providers) {
+          const raw = typeof p.appDataDir === "string" ? p.appDataDir.trim() : "";
+          if (!raw) continue;
+          const base =
+            typeof p.geminiDir === "string" && p.geminiDir.trim().length > 0
+              ? resolve(p.geminiDir.trim())
+              : join(homedir(), ".gemini");
+          out.push(isAbsolute(raw) ? resolve(raw) : resolve(base, raw));
         }
-        if (pathsOverlap(dirA, b.paths.rootDir)) {
-          violations.push(`${pair} ${a.profile}.piAgentDir "${dirA}" overlaps ${b.profile}.paths.rootDir`);
-        }
-      }
-      for (const dirB of piDirsB) {
-        if (pathsOverlap(dirB, a.paths.rootDir)) {
-          violations.push(`${pair} ${b.profile}.piAgentDir "${dirB}" overlaps ${a.profile}.paths.rootDir`);
-        }
-      }
+        return out;
+      };
+      checkProviderPathGroup("appDataDir", resolveAppDataDirs(a), resolveAppDataDirs(b));
+
+      const claudeDirsA = a.node.providers
+        .map((p) => p.extraEnv?.CLAUDE_CONFIG_DIR)
+        .filter((d): d is string => typeof d === "string" && d.trim().length > 0)
+        .map((d) => d.trim());
+      const claudeDirsB = b.node.providers
+        .map((p) => p.extraEnv?.CLAUDE_CONFIG_DIR)
+        .filter((d): d is string => typeof d === "string" && d.trim().length > 0)
+        .map((d) => d.trim());
+      checkProviderPathGroup("extraEnv.CLAUDE_CONFIG_DIR", claudeDirsA, claudeDirsB);
+
+      const codexDirsA = a.node.providers
+        .map((p) => p.extraEnv?.CODEX_HOME)
+        .filter((d): d is string => typeof d === "string" && d.trim().length > 0)
+        .map((d) => d.trim());
+      const codexDirsB = b.node.providers
+        .map((p) => p.extraEnv?.CODEX_HOME)
+        .filter((d): d is string => typeof d === "string" && d.trim().length > 0)
+        .map((d) => d.trim());
+      checkProviderPathGroup("extraEnv.CODEX_HOME", codexDirsA, codexDirsB);
     }
   }
 

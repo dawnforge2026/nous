@@ -398,6 +398,53 @@ export class AcpWarmPool {
   }
 
   /**
+   * Evicts and cleanly terminates all idle pooled handles and aborts in-flight prewarms
+   * belonging to `providerId` (critical before/after `node.cli_update` so Windows avoids `EBUSY`
+   * file locks and upgraded CLI binaries take effect immediately).
+   */
+  public async evictForProvider(providerId: string): Promise<number> {
+    const target = providerId.trim().toLowerCase();
+    if (!target) return 0;
+
+    const matchingPrewarms: Promise<boolean>[] = [];
+    for (const [cacheKey, rec] of this.inFlightPrewarms.entries()) {
+      const keyProvider = cacheKey.split("|", 1)[0]?.trim().toLowerCase() ?? "";
+      if (keyProvider === target) {
+        rec.abortController.abort();
+        matchingPrewarms.push(rec.promise);
+      }
+    }
+
+    const victims: InternalWarmHandle[] = [];
+    for (const [cacheKey, bucket] of this.idleByKey.entries()) {
+      const kept: InternalWarmHandle[] = [];
+      for (const handle of bucket) {
+        if (handle.key.providerId.trim().toLowerCase() === target) {
+          if (handle.idleTimer) {
+            clearTimeout(handle.idleTimer);
+            handle.idleTimer = null;
+          }
+          victims.push(handle);
+        } else {
+          kept.push(handle);
+        }
+      }
+      if (kept.length === 0) {
+        this.idleByKey.delete(cacheKey);
+      } else {
+        this.idleByKey.set(cacheKey, kept);
+      }
+    }
+
+    this.evictions += victims.length;
+    await Promise.allSettled([
+      ...matchingPrewarms,
+      ...victims.map((h) => h.dispose()),
+    ]);
+    return victims.length;
+  }
+
+  /**
    * Evicts and cleanly terminates all idle pooled handles whose working directory lies inside
    * `targetPath` (critical on Windows before `git worktree remove` to avoid `EBUSY`).
    */

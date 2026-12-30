@@ -1,0 +1,98 @@
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import { buildDefaultProfileConfig } from "@nous/protocol";
+import { resolveNodeProviders } from "./profiles.js";
+
+describe("resolveNodeProviders dual-profile Claude/Codex isolation (Phase 3)", () => {
+  const tempDirs: string[] = [];
+
+  function makeTempBase(): string {
+    const dir = mkdtempSync(join(tmpdir(), "nous-cli-prof-iso-"));
+    tempDirs.push(dir);
+    return dir;
+  }
+
+  afterEach(() => {
+    while (tempDirs.length > 0) {
+      rmSync(tempDirs.pop()!, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    }
+  });
+
+  const fakeLookup = (name: string): string | null => {
+    if (name === "claude-agent-acp") return "/usr/local/bin/claude-agent-acp";
+    if (name === "codex-acp") return "/usr/local/bin/codex-acp";
+    return null;
+  };
+
+  it("keeps backward compatibility when <profileRoot>/providers/{claude,codex} do not exist", () => {
+    const baseDir = makeTempBase();
+    const profile = buildDefaultProfileConfig("work", { baseDir });
+
+    const providers = resolveNodeProviders(profile, { lookupExecutable: fakeLookup });
+    const claude = providers.find((p) => p.id === "claude-acp");
+    const codex = providers.find((p) => p.id === "codex-acp");
+
+    expect(claude).toBeDefined();
+    expect(codex).toBeDefined();
+    expect(claude!.extraEnv?.CLAUDE_CONFIG_DIR).toBeUndefined();
+    expect(codex!.extraEnv?.CODEX_HOME).toBeUndefined();
+  });
+
+  it("automatically isolates CLAUDE_CONFIG_DIR and CODEX_HOME when profile provider directories exist on disk", () => {
+    const baseDir = makeTempBase();
+    const profile = buildDefaultProfileConfig("work", { baseDir });
+    const claudeDir = join(profile.paths.rootDir, "providers", "claude");
+    const codexDir = join(profile.paths.rootDir, "providers", "codex");
+    mkdirSync(claudeDir, { recursive: true });
+    mkdirSync(codexDir, { recursive: true });
+
+    const providers = resolveNodeProviders(profile, { lookupExecutable: fakeLookup });
+    const claude = providers.find((p) => p.id === "claude-acp");
+    const codex = providers.find((p) => p.id === "codex-acp");
+
+    expect(claude?.extraEnv?.CLAUDE_CONFIG_DIR).toBe(resolve(claudeDir));
+    expect(codex?.extraEnv?.CODEX_HOME).toBe(resolve(codexDir));
+  });
+
+  it("preserves explicit custom CLAUDE_CONFIG_DIR / CODEX_HOME overrides even when profile dirs exist", () => {
+    const baseDir = makeTempBase();
+    const profile = buildDefaultProfileConfig("work", { baseDir });
+    mkdirSync(join(profile.paths.rootDir, "providers", "claude"), { recursive: true });
+    mkdirSync(join(profile.paths.rootDir, "providers", "codex"), { recursive: true });
+    const customClaudeDir = join(baseDir, "explicit-claude");
+    const customCodexDir = join(baseDir, "explicit-codex");
+
+    const providers = resolveNodeProviders(
+      {
+        ...profile,
+        node: {
+          ...profile.node,
+          providers: [
+            {
+              id: "claude-acp",
+              command: "/usr/local/bin/claude-agent-acp",
+              args: [],
+              allowlistEnvKeys: [],
+              extraEnv: { CLAUDE_CONFIG_DIR: customClaudeDir },
+            },
+            {
+              id: "codex-acp",
+              command: "/usr/local/bin/codex-acp",
+              args: [],
+              allowlistEnvKeys: [],
+              extraEnv: { CODEX_HOME: customCodexDir },
+            },
+          ],
+        },
+      },
+      { lookupExecutable: fakeLookup },
+    );
+
+    const claude = providers.find((p) => p.id === "claude-acp");
+    const codex = providers.find((p) => p.id === "codex-acp");
+    expect(claude?.extraEnv?.CLAUDE_CONFIG_DIR).toBe(customClaudeDir);
+    expect(codex?.extraEnv?.CODEX_HOME).toBe(customCodexDir);
+  });
+});
