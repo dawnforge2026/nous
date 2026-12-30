@@ -24,6 +24,11 @@ export const UI_DENSITY_STORAGE_KEY = "nous.ui.density";
 export const UI_DENSITY_CHANGED_EVENT = "nous:ui-density-changed";
 export const ALLOW_PINCH_ZOOM_SELECTOR = '[data-allow-pinch-zoom="true"]';
 
+/** Canonical `<meta name="theme-color">` values aligned with Obsidian dark & Warm light surfaces. */
+export function resolveThemeMetaColor(theme: ResolvedTheme): "#0e0f12" | "#ffffff" {
+  return theme === "dark" ? "#0e0f12" : "#ffffff";
+}
+
 interface ClosestCapableNode {
   closest?: (selector: string) => unknown;
   parentElement?: ClosestCapableNode | null;
@@ -196,7 +201,7 @@ export function useThemeAndViewport() {
       setResolvedTheme(next);
       document.documentElement.setAttribute("data-theme", next);
       const meta = document.querySelector('meta[name="theme-color"]');
-      if (meta) meta.setAttribute("content", next === "dark" ? "#0B0D10" : "#F8FAFC");
+      if (meta) meta.setAttribute("content", resolveThemeMetaColor(next));
     };
     sync();
     savePersistedThemePreference(themePref);

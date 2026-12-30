@@ -513,15 +513,8 @@ export function DesktopCuaView({
 
   return (
     <div
-      className="v2-view-root"
+      className="v2-cua-root"
       data-testid="desktop-cua-view"
-      style={{
-        height: "100%",
-        display: "flex",
-        flexDirection: "column",
-        minHeight: 0,
-        background: "var(--bg-canvas)",
-      }}
     >
       {/* Top Bar */}
       <header
@@ -661,15 +654,10 @@ export function DesktopCuaView({
           </section>
         )}
 
-        {/* 3-Region Control Deck Layout (responsive stacked on narrow viewports) */}
+        {/* 2-Column Responsive Control Deck Layout (stacks cleanly to 1 column <= 960px) */}
         <div
+          className="v2-cua-deck"
           data-testid="desktop-cua-control-deck"
-          style={{
-            display: "grid",
-            gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 300px), 1fr))",
-            gap: 14,
-            alignItems: "start",
-          }}
         >
           {/* Region 1: Left Pane — Apps & Windows Tree */}
           <aside
@@ -902,7 +890,6 @@ export function DesktopCuaView({
           <section
             data-testid="cua-center-stage"
             style={{
-              gridColumn: "span 2",
               background: "var(--bg-surface)",
               border: "1px solid var(--border-hairline)",
               borderRadius: "var(--radius-md)",

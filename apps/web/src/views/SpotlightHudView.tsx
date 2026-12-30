@@ -725,7 +725,7 @@ export function SpotlightHudView({
           maxWidth: 624,
           borderRadius: 16,
           background: "var(--bg-surface)",
-          border: "1px solid var(--border-default)",
+          border: "1px solid var(--border-strong)",
           boxShadow: isDark
             ? "0 20px 52px rgba(0, 0, 0, 0.58), 0 0 0 1px rgba(255, 255, 255, 0.06)"
             : "0 20px 48px rgba(15, 23, 42, 0.16), 0 2px 8px rgba(15, 23, 42, 0.06)",
@@ -776,7 +776,7 @@ export function SpotlightHudView({
                 gap: 6,
                 padding: "4px 10px",
                 borderRadius: 999,
-                border: "1px solid var(--border-default)",
+                border: "1px solid var(--border-strong)",
                 background: "var(--bg-surface)",
                 color: "var(--text-primary)",
                 fontSize: 12.5,
@@ -892,7 +892,7 @@ export function SpotlightHudView({
               aria-label="选择目标 Bot"
               style={{
                 borderRadius: 10,
-                border: "1px solid var(--border-default)",
+                border: "1px solid var(--border-strong)",
                 background: "var(--bg-elevated)",
                 padding: 4,
                 display: "flex",
@@ -967,7 +967,7 @@ export function SpotlightHudView({
               aria-label="插入提示词模板"
               style={{
                 borderRadius: 10,
-                border: "1px solid var(--border-default)",
+                border: "1px solid var(--border-strong)",
                 background: "var(--bg-elevated)",
                 padding: 4,
                 display: "flex",
@@ -1098,7 +1098,7 @@ export function SpotlightHudView({
           <div
             data-testid="spotlight-needs-you-strip"
             style={{
-              borderTop: "1px solid var(--border-default)",
+              borderTop: "1px solid var(--border-hairline)",
               background: "var(--bg-elevated)",
               padding: "10px 14px 12px",
               display: "flex",
@@ -1148,7 +1148,7 @@ export function SpotlightHudView({
                         gap: 10,
                         padding: "8px 10px",
                         borderRadius: 10,
-                        border: `1px solid ${item.isHardL2 ? "var(--status-danger)" : "var(--border-default)"}`,
+                        border: `1px solid ${item.isHardL2 ? "var(--status-danger)" : "var(--border-hairline)"}`,
                         background: item.isHardL2 ? "var(--status-danger-bg)" : "var(--bg-surface)",
                       }}
                     >
@@ -1247,7 +1247,7 @@ export function SpotlightHudView({
                       gap: 10,
                       padding: "8px 10px",
                       borderRadius: 10,
-                      border: "1px solid var(--border-default)",
+                      border: "1px solid var(--border-hairline)",
                       background: "var(--bg-surface)",
                     }}
                   >

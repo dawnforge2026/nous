@@ -116,39 +116,7 @@ export function InspectorInfoPane({
         }
       })
       .catch(() => undefined);
-    async function handleUnbindChannel(binding: ChannelBindingSummary) {
-    if (confirm) {
-      const ok = await confirm({
-        title: `解绑 IM 通道「${binding.channelId} / ${binding.conversationKey}」？`,
-        description: "解绑后该外部会话的下一条消息将创建全新 Nous 会话，不影响当前会话历史。",
-        confirmLabel: "确认解绑",
-        variant: "danger",
-      });
-      if (!ok) return;
-    }
-    const key = `${binding.channelId}::${binding.conversationKey}`;
-    setUnbindingChannelKey(key);
-    try {
-      await unbindChannelConversation(hubUrl, binding.channelId, binding.conversationKey);
-      setChannelBindings((prev) =>
-        prev.filter(
-          (item) =>
-            !(
-              item.channelId === binding.channelId &&
-              item.conversationKey === binding.conversationKey
-            ),
-        ),
-      );
-      toast.success(`已解绑 ${binding.channelId} / ${binding.conversationKey}`);
-      onRefresh?.();
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : "解绑 IM 通道失败");
-    } finally {
-      setUnbindingChannelKey(null);
-    }
-  }
-
-  return () => {
+    return () => {
       cancelled = true;
     };
   }, [active, bot?.id, hubUrl, soulExpanded, invariantsExpanded, knowledgeLoadedForBot]);

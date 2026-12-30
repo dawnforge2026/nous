@@ -585,6 +585,7 @@ export function ConversationComposer({
   const effectiveBusySendMode: "queue" | "steer" =
     busySendMode ?? (onChangeBusySendMode ? "queue" : "steer");
   const composerIme = useImeCompositionGuard();
+  const customModelIme = useImeCompositionGuard();
   const [localSendShortcut, setLocalSendShortcut] = useState<ComposerSendShortcut>(() =>
     loadComposerSendShortcut(),
   );
@@ -2680,7 +2681,9 @@ export function ConversationComposer({
                                 className="ui-input mono nous-model-custom-input"
                                 value={customModelInput}
                                 onChange={(e) => setCustomModelInput(e.target.value)}
+                                {...customModelIme.compositionProps}
                                 onKeyDown={(e) => {
+                                  if (customModelIme.isImeEnterOrComposing(e)) return;
                                   if (e.key === "Enter") {
                                     e.preventDefault();
                                     handleSubmitCustomModel();
@@ -3378,11 +3381,11 @@ export function RollbackOnlyConfirmDialog({
       }}
     >
       <Dialog.Portal>
-        <Dialog.Overlay className="radix-overlay" style={{ zIndex: 90 }} />
+        <Dialog.Overlay className="radix-overlay" />
         <Dialog.Content
           className="radix-content"
           data-testid="rollback-only-dialog"
-          style={{ zIndex: 91, width: "min(450px, calc(100vw - 24px))", padding: 20 }}
+          style={{ width: "min(450px, calc(100vw - 24px))", padding: 20 }}
           onOpenAutoFocus={(e) => {
             e.preventDefault();
             cancelBtnRef.current?.focus();

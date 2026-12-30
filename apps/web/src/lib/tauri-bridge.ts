@@ -1882,6 +1882,20 @@ export const WEB_PREFS_BRIDGE_KEYS: readonly string[] = [
   "nous.workstream.lastSubTab",
   "nous.ui.density",
   "nous.ui.zoomFactor",
+  "nous.composer.drafts.v1",
+  "nous.composer.sendShortcut",
+  "nous.turn.bookmarks.v1",
+  "nous.session.readState.v1",
+  "nous.split.sessionId.v1",
+  "nous.split.panelRatio.v1",
+  "nous.ui.linkOpenPolicy",
+  "nous.ui.nodeSshHostAliases",
+  "nous.globalSearch.recentQueries",
+  "nous.spotlight.lastBotId",
+  "nous.observatory.pricingRates.v1",
+  "nous.quotaPopover.selectedNodeId",
+  "nous.voice.dictationLang",
+  "nous:composer-busy-mode",
 ];
 
 const WEB_PREFS_ALIAS_TO_PRIMARY: Readonly<Record<string, string>> = {

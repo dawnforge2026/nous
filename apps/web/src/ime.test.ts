@@ -101,12 +101,12 @@ describe("CJK IME Enter-to-submit guard (Safari / macOS Tauri WKWebView + cross-
       "components/DecisionCard.tsx",
       "components/conversation/ConversationComposer.tsx",
       "components/conversation/ConversationHeader.tsx",
+      "components/conversation/QueuedTurnsTray.tsx",
       "components/layout/SidebarSessionRow.tsx",
       "components/DiffViewerPanel.tsx",
       "components/CommandPalette.tsx",
       "views/BotHubView.tsx",
       "views/BrowserTakeoverView.tsx",
-      "views/TerminalView.tsx",
       "views/NeedsYouView.tsx",
     ];
 

@@ -15,6 +15,7 @@ import {
   Zap,
 } from "lucide-react";
 import type { SessionQueueState } from "../../lib/api.js";
+import { useImeCompositionGuard } from "../../lib/ime.js";
 
 export interface QueuedTurnsTrayProps {
   queue: SessionQueueState;
@@ -46,6 +47,7 @@ export function QueuedTurnsTray({
   const [collapsed, setCollapsed] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editDraft, setEditDraft] = useState("");
+  const editIme = useImeCompositionGuard();
 
   if (queue.items.length === 0 && !queue.paused) {
     return null;
@@ -191,7 +193,9 @@ export function QueuedTurnsTray({
                         value={editDraft}
                         autoFocus
                         onChange={(e) => setEditDraft(e.target.value)}
+                        {...editIme.compositionProps}
                         onKeyDown={(e) => {
+                          if (editIme.isImeEnterOrComposing(e)) return;
                           if (e.key === "Enter") {
                             e.preventDefault();
                             void commitEdit(item.id);
