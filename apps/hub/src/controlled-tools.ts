@@ -565,7 +565,9 @@ export class ControlledToolGateway {
             : {}),
       };
       const matchedRule = details.matchedRule?.trim() || defaultMatchedRule;
-      const sessionKey = `${sessionId}:${matchedRule}:${scopeKey}`;
+      const sessionKey = resolvedMatchedRule
+        ? `${sessionId}:${resolvedMatchedRule}:${scopeKey}`
+        : `${sessionId}:${toolName}:${scopeKey}`;
       const baseToolRule = `hub_tool:${toolName}`;
       const isImmutableHardL2 =
         Boolean(hookEscalationId) ||
