@@ -409,4 +409,211 @@ describe("@nous/core-engine provider auto-failover (Zero-Mutation Gate) & ACP ex
     );
     expect((storedEvents[0]!.payload as { truncated?: boolean }).truncated).toBe(true);
   });
+
+  it("clears currentModeId & extraConfigOptions on cross-provider switchModel and guards against empty or invalid effort", () => {
+    const { coreDb, orchestrator, sess } = setupTestCluster();
+    coreDb.db
+      .prepare(
+        "UPDATE sessions SET native_session_ref = ?, current_mode_id = ?, extra_config_options_json = ?, effort = ? WHERE id = ?",
+      )
+      .run(
+        "claude_native_ref_1",
+        "acceptEdits",
+        JSON.stringify({ fast: "on", ultracode: "on" }),
+        "high",
+        sess.id,
+      );
+
+    // Same-provider switch preserves currentModeId & extraConfigOptions, and ignores empty effort ""
+    const sameProvider = orchestrator.switchModel({
+      sessionId: sess.id,
+      provider: sess.provider,
+      model: "gpt-5.4-mini",
+      effort: "" as never,
+    });
+    expect(sameProvider.effort).toBe("high");
+    expect(sameProvider.currentModeId).toBe("acceptEdits");
+    expect(sameProvider.extraConfigOptions).toEqual({ fast: "on", ultracode: "on" });
+    expect(sameProvider.nativeSessionRef).toBe("claude_native_ref_1");
+
+    // Invalid non-empty effort string is rejected cleanly
+    expect(() =>
+      orchestrator.switchModel({
+        sessionId: sess.id,
+        model: "gpt-5.4",
+        effort: "turbo" as never,
+      }),
+    ).toThrow(/INVALID_EFFORT|Invalid effort/i);
+
+    // Cross-provider switch clears nativeSessionRef, currentModeId, and extraConfigOptions
+    const crossProvider = orchestrator.switchModel({
+      sessionId: sess.id,
+      provider: "claude-code-acp",
+      model: "claude-sonnet-4-6",
+      effort: "" as never,
+    });
+    expect(crossProvider.provider).toBe("claude-code-acp");
+    expect(crossProvider.nativeSessionRef).toBeNull();
+    expect(crossProvider.currentModeId).toBeNull();
+    expect(crossProvider.extraConfigOptions).toEqual({});
+    expect(crossProvider.effort).toBe("high");
+  });
+
+  it("clears currentModeId & extraConfigOptions, strips stale outbox fields, and clamps effort on cross-provider failover (same_turn_retry & next_turn_handoff)", () => {
+    const { coreDb, orchestrator, sess, bot } = setupTestCluster();
+
+    // Advertise target model supportedEfforts on node capabilities (pi-acp only allows off..high, NO xhigh)
+    coreDb.db
+      .prepare("UPDATE nodes SET capabilities = ? WHERE id = ?")
+      .run(
+        JSON.stringify({
+          acpProviders: ["codex-acp", "claude-code-acp", "pi-acp"],
+          providerModels: {
+            "claude-code-acp": [
+              {
+                id: "claude-sonnet-4-6",
+                label: "Claude Sonnet 4.6",
+                supportedEfforts: ["low", "medium", "high"],
+                supportsEffort: true,
+              },
+            ],
+            "pi-acp": [
+              {
+                id: "anthropic/claude-sonnet-4",
+                label: "Claude Sonnet 4 (Pi)",
+                supportedEfforts: ["off", "minimal", "low", "medium", "high"],
+                supportsEffort: true,
+              },
+            ],
+          },
+          osSandbox: "none",
+          cow: "none",
+          herdrCore: false,
+          agentBrowser: false,
+        }),
+        "node-1",
+      );
+
+    // 1. same_turn_retry: stale modeId & extraConfigOptions in DB + outbox_effects must be cleared and effort clamped
+    coreDb.db
+      .prepare(
+        "UPDATE sessions SET effort = ?, current_mode_id = ?, extra_config_options_json = ? WHERE id = ?",
+      )
+      .run("xhigh", "acceptEdits", JSON.stringify({ fast: "on", ultracode: "on" }), sess.id);
+
+    const turn1 = orchestrator.submitTurn({
+      callerId: "test",
+      requestId: "req-leak-retry",
+      sessionId: sess.id,
+      userPrompt: "Run read-only inspection",
+      cwd: "/tmp",
+    });
+
+    // Simulate outbox payload carrying stale modeId / extraConfigOptions before failover
+    const origOutbox = coreDb.db
+      .prepare("SELECT id, payload_json FROM outbox_effects WHERE run_id = ?")
+      .get(turn1.runId) as { id: string; payload_json: string };
+    const origPayload = JSON.parse(origOutbox.payload_json) as Record<string, unknown>;
+    coreDb.db
+      .prepare("UPDATE outbox_effects SET payload_json = ? WHERE id = ?")
+      .run(
+        JSON.stringify({
+          ...origPayload,
+          modeId: "acceptEdits",
+          extraConfigOptions: { fast: "on", ultracode: "on" },
+        }),
+        origOutbox.id,
+      );
+
+    const retryDecision = orchestrator.evaluateTurnFailover({
+      sessionId: sess.id,
+      runId: turn1.runId,
+      errorClass: "rate_limit",
+      retryableForFailover: true,
+      errorMessage: "429 Too Many Requests",
+      mutatingToolCalls: 0,
+      failoverAttemptInTurn: 0,
+    });
+    expect(retryDecision.action).toBe("same_turn_retry");
+    if (retryDecision.action !== "same_turn_retry") return;
+
+    // Force target without explicit effort so inherited xhigh must clamp to target's max ("high")
+    const retryApplied = orchestrator.applyFailoverTransition({
+      sessionId: sess.id,
+      failedRunId: turn1.runId,
+      decision: {
+        ...retryDecision,
+        target: { provider: "claude-code-acp", model: "claude-sonnet-4-6" },
+        payload: {
+          ...retryDecision.payload,
+          toProvider: "claude-code-acp",
+          toModel: "claude-sonnet-4-6",
+        },
+      },
+    });
+    expect(retryApplied.session.provider).toBe("claude-code-acp");
+    expect(retryApplied.session.currentModeId).toBeNull();
+    expect(retryApplied.session.extraConfigOptions).toEqual({});
+    expect(retryApplied.session.effort).toBe("high");
+
+    const retryOutbox = coreDb.db
+      .prepare("SELECT payload_json FROM outbox_effects WHERE run_id = ?")
+      .get(retryApplied.retryRunId!) as { payload_json: string };
+    const retryPayload = JSON.parse(retryOutbox.payload_json) as Record<string, unknown>;
+    expect(retryPayload.provider).toBe("claude-code-acp");
+    expect(retryPayload.effort).toBe("high");
+    expect(retryPayload.modeId).toBeUndefined();
+    expect(retryPayload.extraConfigOptions).toBeUndefined();
+
+    // 2. next_turn_handoff: mutatingToolCalls > 0 must ALSO clear currentModeId & extraConfigOptions and clamp effort
+    const sess2 = orchestrator.createSession({ botId: bot.id });
+    coreDb.db
+      .prepare(
+        "UPDATE sessions SET effort = ?, current_mode_id = ?, extra_config_options_json = ?, native_session_ref = ? WHERE id = ?",
+      )
+      .run(
+        "xhigh",
+        "acceptEdits",
+        JSON.stringify({ fast: "on" }),
+        "codex_native_ref_2",
+        sess2.id,
+      );
+    const turn2 = orchestrator.submitTurn({
+      callerId: "test",
+      requestId: "req-leak-handoff",
+      sessionId: sess2.id,
+      userPrompt: "Edit file",
+      cwd: "/tmp",
+    });
+    const handoffDecision = orchestrator.evaluateTurnFailover({
+      sessionId: sess2.id,
+      runId: turn2.runId,
+      errorClass: "service_unavailable",
+      retryableForFailover: true,
+      errorMessage: "503",
+      mutatingToolCalls: 1,
+      failoverAttemptInTurn: 0,
+    });
+    expect(handoffDecision.action).toBe("next_turn_handoff");
+    if (handoffDecision.action !== "next_turn_handoff") return;
+
+    const handoffApplied = orchestrator.applyFailoverTransition({
+      sessionId: sess2.id,
+      failedRunId: turn2.runId,
+      decision: {
+        ...handoffDecision,
+        target: { provider: "pi-acp", model: "anthropic/claude-sonnet-4" },
+        payload: {
+          ...handoffDecision.payload,
+          toProvider: "pi-acp",
+          toModel: "anthropic/claude-sonnet-4",
+        },
+      },
+    });
+    expect(handoffApplied.session.provider).toBe("pi-acp");
+    expect(handoffApplied.session.nativeSessionRef).toBeNull();
+    expect(handoffApplied.session.currentModeId).toBeNull();
+    expect(handoffApplied.session.extraConfigOptions).toEqual({});
+    expect(handoffApplied.session.effort).toBe("high");
+  });
 });

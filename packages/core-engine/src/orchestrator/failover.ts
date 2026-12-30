@@ -3,6 +3,7 @@ import {
   ACP_EXTENSION_MAX_PAYLOAD_BYTES,
   DEFAULT_FAILOVER_POLICY,
   DEFAULT_RETRYABLE_FAILOVER_CLASSES,
+  EffortLevelSchema,
   FailoverErrorClassSchema,
   FailoverPolicySchema,
   FallbackProviderTargetSchema,
@@ -22,7 +23,10 @@ import {
 } from "../continuity.js";
 import type { DurableEventBroadcast } from "../event-bus.js";
 import type { OrchestratorContext } from "./context.js";
-import { resolveNodeModelContextWindowTokens } from "./helpers.js";
+import {
+  clampNodeModelEffort,
+  resolveNodeModelContextWindowTokens,
+} from "./helpers.js";
 import { GuardrailError, type BotRecord, type NodeRecord, type SessionRecord } from "./types.js";
 
 export interface CircuitTargetKey {
@@ -943,7 +947,24 @@ export class FailoverService {
         throw new GuardrailError("SESSION_NOT_FOUND", `Unknown session: ${params.sessionId}`);
       }
       const bot = this.deps.getBot(sess.botId);
-      const nextEffort: EffortLevel = target.effort ?? sess.effort;
+      const parsedTargetEffort = EffortLevelSchema.safeParse(target.effort);
+      const parsedSessEffort = EffortLevelSchema.safeParse(sess.effort);
+      const rawNextEffort: EffortLevel = parsedTargetEffort.success
+        ? parsedTargetEffort.data
+        : parsedSessEffort.success
+          ? parsedSessEffort.data
+          : "medium";
+      const nextEffort: EffortLevel = clampNodeModelEffort(
+        this.ctx.coreDb,
+        sess.nodeId,
+        target.provider,
+        target.model,
+        rawNextEffort,
+      );
+      const effectiveEventPayload: ProviderFailoverEventPayload =
+        nextEffort !== rawNextEffort || decision.payload.toEffort !== undefined
+          ? { ...decision.payload, toEffort: nextEffort }
+          : decision.payload;
       const providerChanged = target.provider !== sess.provider;
       const modelChanged = target.model !== sess.model;
       const resolvedContextWindow =
@@ -1055,7 +1076,8 @@ export class FailoverService {
           }
         }
 
-        // Update session to fallback provider/model, keeping status='running' and same turnCount
+        // Update session to fallback provider/model, keeping status='running' and same turnCount.
+        // Cross-provider failover also clears current_mode_id and extra_config_options_json.
         this.ctx.coreDb.db
           .prepare(
             `UPDATE sessions SET
@@ -1064,6 +1086,8 @@ export class FailoverService {
                effort = ?,
                context_window_tokens = ?,
                native_session_ref = CASE WHEN ? THEN NULL ELSE native_session_ref END,
+               current_mode_id = CASE WHEN ? THEN NULL ELSE current_mode_id END,
+               extra_config_options_json = CASE WHEN ? THEN '{}' ELSE extra_config_options_json END,
                generation = ?,
                status = 'running',
                updated_at = ?
@@ -1074,6 +1098,8 @@ export class FailoverService {
             target.model,
             nextEffort,
             resolvedContextWindow,
+            providerChanged ? 1 : 0,
+            providerChanged ? 1 : 0,
             providerChanged ? 1 : 0,
             nextGen,
             now,
@@ -1109,7 +1135,7 @@ export class FailoverService {
           "provider_failover",
           {
             type: "provider_failover",
-            ...decision.payload,
+            ...effectiveEventPayload,
           },
           now,
         );
@@ -1145,6 +1171,17 @@ export class FailoverService {
           );
 
         const nextNativeRef = providerChanged ? undefined : sess.nativeSessionRef ?? undefined;
+        // Strip stale provider-specific modeId / extraConfigOptions on cross-provider retry
+        const retryBasePayload = providerChanged
+          ? (() => {
+              const {
+                modeId: _staleModeId,
+                extraConfigOptions: _staleExtraConfigOptions,
+                ...rest
+              } = prevPayload;
+              return rest;
+            })()
+          : prevPayload;
         this.ctx.coreDb.db
           .prepare(
             `INSERT INTO outbox_effects (id, lane, session_id, run_id, generation, effect_type, target, payload_json, status, created_at, updated_at)
@@ -1157,7 +1194,7 @@ export class FailoverService {
             nextGen,
             sess.nodeId,
             JSON.stringify({
-              ...prevPayload,
+              ...retryBasePayload,
               runId: retryRunId,
               jobId: retryJobId,
               sessionId: sess.id,
@@ -1192,6 +1229,8 @@ export class FailoverService {
                effort = ?,
                context_window_tokens = ?,
                native_session_ref = CASE WHEN ? THEN NULL ELSE native_session_ref END,
+               current_mode_id = CASE WHEN ? THEN NULL ELSE current_mode_id END,
+               extra_config_options_json = CASE WHEN ? THEN '{}' ELSE extra_config_options_json END,
                continuity_brief = ?,
                generation = ?,
                status = CASE
@@ -1207,6 +1246,8 @@ export class FailoverService {
             nextEffort,
             resolvedContextWindow,
             providerChanged ? 1 : 0,
+            providerChanged ? 1 : 0,
+            providerChanged ? 1 : 0,
             nextBrief,
             nextGen,
             now,
@@ -1220,7 +1261,7 @@ export class FailoverService {
           "provider_failover",
           {
             type: "provider_failover",
-            ...decision.payload,
+            ...effectiveEventPayload,
           },
           now,
         );

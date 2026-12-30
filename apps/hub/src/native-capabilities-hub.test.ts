@@ -813,4 +813,229 @@ describe("Hub REST & WS: Native ACP Capabilities, Modes, L0 Guard, Tier 4 Slash 
     const noEffJson = (await noEffRes.json()) as { session: { effort: string } };
     expect(noEffJson.session.effort).toBe("medium");
   });
+
+  it("clears currentModeId & extraConfigOptions on cross-provider switch-model, validates effort (rejects invalid, never persists ''), isolates cold mode/config updates, and blocks Tier 4b slash commands on /steer", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "nous-hub-prb-guards-"));
+    cleanups.push(async () => {
+      rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    });
+
+    const hub = new HubServer({
+      dbPath: join(dir, "hub.db"),
+      artifactDir: join(dir, "artifacts"),
+      knowledgeDir: join(dir, "knowledge"),
+      apiToken: "prb-guards-token",
+      outboxPollMs: 30,
+    });
+    await hub.start();
+    cleanups.push(async () => {
+      await hub.stop();
+    });
+
+    const headers = {
+      authorization: "Bearer prb-guards-token",
+      "content-type": "application/json",
+    };
+
+    const keyPair = generateEd25519KeyPair();
+    hub.orchestrator.upsertNode({
+      id: "node-prb-cold",
+      name: "PR-B Cold Node",
+      platform: "linux",
+      arch: "x64",
+      publicKey: keyPair.publicKeyPem,
+      capabilities: {
+        acpProviders: ["claude-acp", "codex-acp", "agy-acp", "pi-acp"],
+        osSandbox: "none",
+        cow: "none",
+        herdrCore: false,
+        agentBrowser: false,
+      },
+      allowedRoots: [dir],
+    });
+
+    const claudeBot = hub.orchestrator.createBot({
+      name: "claude-prb-bot",
+      defaultNodeId: "node-prb-cold",
+      defaultProvider: "claude-acp",
+      defaultModel: "claude-opus-4-6",
+      permissionPolicy: "L1",
+      homeDir: dir,
+    });
+
+    const coldSessA = hub.orchestrator.createSession({ botId: claudeBot.id });
+    const coldSessB = hub.orchestrator.createSession({ botId: claudeBot.id });
+
+    // --- Fix 3: Cold-session POST /mode & /config-option must NOT poison providerSnapshots or leak to sibling ---
+    const coldModeRes = await fetch(`${hub.baseUrl}/api/v1/sessions/${coldSessA.id}/mode`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ modeId: "plan" }),
+    });
+    expect(coldModeRes.status).toBe(200);
+    const coldModeBody = (await coldModeRes.json()) as {
+      appliedLive: boolean;
+      snapshot: ProviderNativeCapabilitiesSnapshot;
+    };
+    expect(coldModeBody.appliedLive).toBe(false);
+    expect(coldModeBody.snapshot.source).toBe("fallback");
+    expect(coldModeBody.snapshot.currentModeId).toBe("plan");
+
+    const coldCfgRes = await fetch(`${hub.baseUrl}/api/v1/sessions/${coldSessA.id}/config-option`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ configId: "fast", value: "on" }),
+    });
+    expect(coldCfgRes.status).toBe(200);
+    const coldCfgBody = (await coldCfgRes.json()) as {
+      appliedLive: boolean;
+      snapshot: ProviderNativeCapabilitiesSnapshot;
+    };
+    expect(coldCfgBody.appliedLive).toBe(false);
+    expect(coldCfgBody.snapshot.source).toBe("fallback");
+    expect(coldCfgBody.snapshot.extraConfigOptions.find((o) => o.id === "fast")?.currentValue).toBe("on");
+
+    // Node-wide live providerSnapshots must remain empty (no poisoning!)
+    const nativeSvc = (
+      hub as unknown as {
+        ctx: { services: { nativeCapabilities: { listLiveProviderSnapshots: () => unknown[] } } };
+      }
+    ).ctx.services.nativeCapabilities;
+    expect(nativeSvc.listLiveProviderSnapshots()).toEqual([]);
+
+    // Sibling cold session B must still see source: "fallback" and its own clean defaults (no leakage from A)
+    const siblingCapRes = await fetch(
+      `${hub.baseUrl}/api/v1/sessions/${coldSessB.id}/native-capabilities`,
+      { headers },
+    );
+    expect(siblingCapRes.status).toBe(200);
+    const siblingCap = (await siblingCapRes.json()) as ProviderNativeCapabilitiesSnapshot;
+    expect(siblingCap.source).toBe("fallback");
+    expect(siblingCap.currentModeId).toBe("default");
+    expect(siblingCap.extraConfigOptions.find((o) => o.id === "fast")?.currentValue).toBe("off");
+
+    // --- Fix 2: POST /switch-model with effort: "" / null never persists "", rejects invalid strings with 400 ---
+    const setHighRes = await fetch(`${hub.baseUrl}/api/v1/sessions/${coldSessA.id}/switch-model`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ model: "claude-opus-4-6", effort: "high" }),
+    });
+    expect(setHighRes.status).toBe(200);
+    expect(hub.orchestrator.getSession(coldSessA.id)?.effort).toBe("high");
+
+    const emptyEffortRes = await fetch(
+      `${hub.baseUrl}/api/v1/sessions/${coldSessA.id}/switch-model`,
+      {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ model: "claude-opus-4-6", effort: "" }),
+      },
+    );
+    expect(emptyEffortRes.status).toBe(200);
+    const emptyEffortBody = (await emptyEffortRes.json()) as { session: { effort: string } };
+    expect(emptyEffortBody.session.effort).toBe("high");
+    expect(hub.orchestrator.getSession(coldSessA.id)?.effort).toBe("high");
+
+    const nullEffortRes = await fetch(
+      `${hub.baseUrl}/api/v1/sessions/${coldSessA.id}/switch-model`,
+      {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ model: "claude-opus-4-6", effort: null }),
+      },
+    );
+    expect(nullEffortRes.status).toBe(200);
+    expect(hub.orchestrator.getSession(coldSessA.id)?.effort).toBe("high");
+
+    for (const badEffort of ["turbo", "   ", 123]) {
+      const badRes = await fetch(`${hub.baseUrl}/api/v1/sessions/${coldSessA.id}/switch-model`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ model: "claude-opus-4-6", effort: badEffort }),
+      });
+      expect(badRes.status).toBe(400);
+      const badBody = (await badRes.json()) as { error: string };
+      expect(badBody.error).toBe("INVALID_EFFORT");
+    }
+
+    // --- Fix 1: Cross-provider switch-model clears currentModeId & extraConfigOptions and never forwards them ---
+    const rpcCalls: Array<{ method: string; params: Record<string, unknown> }> = [];
+    const node = await connectMockNode({
+      wsUrl: hub.wsNodeUrl,
+      nodeId: "node-prb-cold",
+      keyPair,
+      capabilities: {
+        acpProviders: ["claude-acp", "codex-acp", "agy-acp", "pi-acp"],
+        osSandbox: "none",
+        cow: "none",
+        herdrCore: false,
+        agentBrowser: false,
+      },
+      onRpc: (method, params) => {
+        const p = (params ?? {}) as Record<string, unknown>;
+        rpcCalls.push({ method, params: p });
+        if (method === "session.run_turn") return { accepted: true, runId: p.runId };
+        if (method === "session.steer") return { delivered: true, mode: "live" };
+        return {};
+      },
+    });
+    cleanups.push(async () => {
+      await node.close();
+    });
+
+    // Switch coldSessA from claude-acp (which has currentModeId="acceptEdits" & extraConfigOptions={fast:"on"}) to codex-acp
+    const crossSwitchRes = await fetch(
+      `${hub.baseUrl}/api/v1/sessions/${coldSessA.id}/switch-model`,
+      {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ provider: "codex-acp", model: "gpt-5.4", effort: "" }),
+      },
+    );
+    expect(crossSwitchRes.status).toBe(200);
+    const crossSess = hub.orchestrator.getSession(coldSessA.id)!;
+    expect(crossSess.provider).toBe("codex-acp");
+    expect(crossSess.currentModeId).toBeNull();
+    expect(crossSess.extraConfigOptions).toEqual({});
+    expect(crossSess.effort).toBe("high");
+
+    // Submit a turn after cross-provider switch + empty-effort switch: must succeed and NOT carry stale modeId/extraConfigOptions
+    const turnRes = await fetch(`${hub.baseUrl}/api/v1/sessions/${coldSessA.id}/turns`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ userPrompt: "Inspect workspace", cwd: dir }),
+    });
+    expect(turnRes.status).toBe(202);
+    await new Promise((r) => setTimeout(r, 150));
+
+    const runTurn = rpcCalls.find((c) => c.method === "session.run_turn");
+    expect(runTurn).toBeDefined();
+    expect(runTurn?.params.provider).toBe("codex-acp");
+    expect(runTurn?.params.effort).toBe("high");
+    expect(runTurn?.params.modeId).toBeUndefined();
+    expect(runTurn?.params.extraConfigOptions).toBeUndefined();
+
+    // --- Fix 4: POST /sessions/:id/steer enforces Tier 4b blocked native slash guard even during an active turn ---
+    for (const blockedSteer of ["/logout", "/plugin list", "/remote-control enable"]) {
+      const steerRes = await fetch(`${hub.baseUrl}/api/v1/sessions/${coldSessA.id}/steer`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ text: blockedSteer }),
+      });
+      expect(steerRes.status).toBe(400);
+      const steerErr = (await steerRes.json()) as { error: string; command?: string };
+      expect(steerErr.error).toBe("NATIVE_SLASH_BLOCKED");
+      expect(steerErr.command).toBeTruthy();
+    }
+    expect(rpcCalls.some((c) => c.method === "session.steer")).toBe(false);
+
+    // Normal steer text during active turn still succeeds
+    const okSteerRes = await fetch(`${hub.baseUrl}/api/v1/sessions/${coldSessA.id}/steer`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ text: "Focus on tests first" }),
+    });
+    expect(okSteerRes.status).toBe(200);
+    expect(rpcCalls.some((c) => c.method === "session.steer")).toBe(true);
+  });
 });

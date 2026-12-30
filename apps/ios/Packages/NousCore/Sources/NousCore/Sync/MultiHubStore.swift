@@ -1491,7 +1491,7 @@ public final class MultiHubStore: SyncEngineDelegate {
                         sessionId: created.id,
                         provider: nil,
                         model: (requestedModel?.isEmpty == false ? requestedModel! : created.model),
-                        effort: requestedEffort
+                        effort: (requestedEffort?.isEmpty == false ? requestedEffort : nil)
                     )
                 }
             } else {
@@ -1598,17 +1598,19 @@ public final class MultiHubStore: SyncEngineDelegate {
         model: String,
         effort: String? = nil
     ) async {
+        let normalizedEffort = effort?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveEffort = (normalizedEffort?.isEmpty == false) ? normalizedEffort : nil
         if isShowcaseMode {
             if let idx = snapshot.sessions.firstIndex(where: { $0.id == sessionId }) {
                 if let provider { snapshot.sessions[idx].provider = provider }
                 snapshot.sessions[idx].model = model
-                snapshot.sessions[idx].effort = effort
+                if let effectiveEffort { snapshot.sessions[idx].effort = effectiveEffort }
             }
             return
         }
         guard let engine = activeEngine else { return }
         do {
-            _ = try await engine.switchSessionModel(sessionId: sessionId, provider: provider, model: model, effort: effort)
+            _ = try await engine.switchSessionModel(sessionId: sessionId, provider: provider, model: model, effort: effectiveEffort)
             lastErrorMessage = nil
         } catch {
             lastErrorMessage = error.localizedDescription

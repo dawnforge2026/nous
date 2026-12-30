@@ -516,4 +516,207 @@ describe("HubFailoverService — ACP setup timeout resilience & Zero-Mutation Ga
       mutatingToolCalls: 0,
     });
   });
+
+  it("clears currentModeId, extraConfigOptions, and session native capabilities snapshot and clamps effort on cross-provider failover (same_turn_retry & next_turn_handoff)", async () => {
+    const { dir, hub, info, headers } = await startTestHub();
+
+    const node = await connectMockNode({
+      wsUrl: info.wsNodeUrl,
+      nodeId: "node-fo-clean-1",
+      allowedRoots: [dir],
+      acpProviders: ["claude-acp", "pi-acp"],
+      onRunTurn: async (params, emit) => {
+        if (params.provider === "claude-acp") {
+          const prompt = String(params.userPrompt ?? "");
+          if (prompt.includes("MUTATING_HANDOFF")) {
+            emit({
+              type: "tool_start",
+              callId: "call_mut_1",
+              name: "edit_file",
+              input: { path: "demo.ts" },
+              toolCategory: "file_edit",
+            });
+            emit({
+              type: "error",
+              code: "SERVICE_UNAVAILABLE",
+              message: "503 Service Unavailable",
+              retryable: true,
+              errorClass: "service_unavailable",
+              retryableForFailover: true,
+              mutatingToolCalls: 1,
+            });
+            return;
+          }
+          emit({
+            type: "error",
+            code: "RATE_LIMIT",
+            message: "429 Too Many Requests",
+            retryable: true,
+            errorClass: "rate_limit",
+            retryableForFailover: true,
+            mutatingToolCalls: 0,
+          });
+          return;
+        }
+        emit({
+          type: "done",
+          finalText: `Handled by ${String(params.provider)}/${String(params.model)}`,
+          nativeSessionRef: "pi_sess_clean",
+        });
+      },
+    });
+
+    // Seed live native capabilities for claude-acp (with xhigh/max + modes) and pi-acp (only off..high, NO xhigh)
+    const nativeSvc = (
+      hub as unknown as {
+        ctx: {
+          services: {
+            nativeCapabilities: {
+              recordSnapshot: (p: Record<string, unknown>) => void;
+              getSessionSnapshot: (s: unknown) => {
+                provider: string;
+                currentModeId: string | null;
+                availableModes: Array<{ id: string }>;
+              };
+            };
+          };
+        };
+      }
+    ).ctx.services.nativeCapabilities;
+    nativeSvc.recordSnapshot({
+      nodeId: "node-fo-clean-1",
+      snapshot: {
+        provider: "pi-acp",
+        source: "live",
+        availableCommands: [],
+        availableModes: [],
+        currentModeId: null,
+        extraConfigOptions: [],
+        availableModels: [
+          {
+            id: "anthropic/claude-sonnet-4",
+            label: "Claude Sonnet 4 (Pi)",
+            supportedEfforts: ["off", "minimal", "low", "medium", "high"],
+            supportsEffort: true,
+          },
+        ],
+        availableEfforts: ["off", "minimal", "low", "medium", "high"],
+        supportsEffort: true,
+        supportsCompact: true,
+        updatedAt: Date.now(),
+      },
+    });
+
+    const createBotRes = await fetch(`${info.baseUrl}/api/v1/bots`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        id: "bot-fo-clean-1",
+        name: "Clean Failover Bot",
+        defaultNodeId: "node-fo-clean-1",
+        defaultProvider: "claude-acp",
+        defaultModel: "claude-opus-4-6",
+        defaultEffort: "xhigh",
+        homeDir: dir,
+        // Omit effort on fallback target so session's xhigh must clamp against live pi-acp catalog -> high
+        fallbackProviders: [{ provider: "pi-acp", model: "anthropic/claude-sonnet-4" }],
+        failoverPolicy: {
+          enabled: true,
+          maxFailoversPerTurn: 2,
+          cooldownMs: 30_000,
+          failureThreshold: 5,
+        },
+      }),
+    });
+    expect(createBotRes.status).toBe(201);
+
+    // 1. same_turn_retry across claude-acp -> pi-acp
+    const sess1 = hub.orchestrator.createSession({ botId: "bot-fo-clean-1" });
+    hub.orchestrator.setSessionMode(sess1.id, "acceptEdits");
+    hub.orchestrator.setSessionConfigOption(sess1.id, "fast", "on");
+    nativeSvc.recordSnapshot({
+      nodeId: "node-fo-clean-1",
+      sessionId: sess1.id,
+      snapshot: {
+        provider: "claude-acp",
+        source: "live",
+        availableCommands: [],
+        availableModes: [
+          { id: "acceptEdits", name: "Accept Edits", semantic: "accept_edits", requiresWritePermission: true },
+        ],
+        currentModeId: "acceptEdits",
+        extraConfigOptions: [],
+        supportsCompact: true,
+        updatedAt: Date.now(),
+      },
+    });
+
+    hub.orchestrator.submitTurn({
+      callerId: "owner",
+      requestId: "req-fo-clean-retry",
+      sessionId: sess1.id,
+      userPrompt: "Read-only retry",
+      cwd: dir,
+    });
+
+    const recovered1 = await waitFor(() => {
+      const s = hub.orchestrator.getSession(sess1.id);
+      return s && s.status === "idle" && s.provider === "pi-acp" ? s : null;
+    });
+    expect(recovered1.currentModeId).toBeNull();
+    expect(recovered1.extraConfigOptions).toEqual({});
+    expect(recovered1.effort).toBe("high");
+
+    const piCall1 = node.runTurnCalls.find((c) => c.provider === "pi-acp");
+    expect(piCall1).toBeDefined();
+    expect(piCall1?.effort).toBe("high");
+    expect(piCall1?.modeId).toBeUndefined();
+    expect(piCall1?.extraConfigOptions).toBeUndefined();
+
+    // Session native capabilities cache must reflect pi-acp, NOT stale claude-acp snapshot
+    const capAfter1 = nativeSvc.getSessionSnapshot(recovered1);
+    expect(capAfter1.provider).toBe("pi-acp");
+    expect(capAfter1.currentModeId).toBeNull();
+    expect(capAfter1.availableModes).toEqual([]);
+
+    // 2. next_turn_handoff across claude-acp -> pi-acp (with mutating tool call)
+    const sess2 = hub.orchestrator.createSession({ botId: "bot-fo-clean-1" });
+    hub.orchestrator.setSessionMode(sess2.id, "acceptEdits");
+    hub.orchestrator.setSessionConfigOption(sess2.id, "ultracode", "on");
+    nativeSvc.recordSnapshot({
+      nodeId: "node-fo-clean-1",
+      sessionId: sess2.id,
+      snapshot: {
+        provider: "claude-acp",
+        source: "live",
+        availableCommands: [],
+        availableModes: [
+          { id: "acceptEdits", name: "Accept Edits", semantic: "accept_edits", requiresWritePermission: true },
+        ],
+        currentModeId: "acceptEdits",
+        extraConfigOptions: [],
+        supportsCompact: true,
+        updatedAt: Date.now(),
+      },
+    });
+
+    hub.orchestrator.submitTurn({
+      callerId: "owner",
+      requestId: "req-fo-clean-handoff",
+      sessionId: sess2.id,
+      userPrompt: "MUTATING_HANDOFF",
+      cwd: dir,
+    });
+
+    const handedOff2 = await waitFor(() => {
+      const s = hub.orchestrator.getSession(sess2.id);
+      return s && s.status === "idle" && s.provider === "pi-acp" ? s : null;
+    });
+    expect(handedOff2.currentModeId).toBeNull();
+    expect(handedOff2.extraConfigOptions).toEqual({});
+    expect(handedOff2.effort).toBe("high");
+    const capAfter2 = nativeSvc.getSessionSnapshot(handedOff2);
+    expect(capAfter2.provider).toBe("pi-acp");
+    expect(capAfter2.currentModeId).toBeNull();
+  });
 });

@@ -145,21 +145,53 @@ export class HubNativeCapabilitiesService {
       updatedAt: number;
     };
   }): ProviderNativeCapabilitiesSnapshot {
-    const liveIncoming = { ...params.snapshot, source: "live" as const };
-    const pKey = providerCacheKey(params.nodeId, liveIncoming.provider);
-    const mergedProvider = mergeSnapshots(this.providerSnapshots.get(pKey), liveIncoming);
-    this.providerSnapshots.set(pKey, mergedProvider);
-
     const resolvedSessionId =
       params.sessionId?.trim() ||
       this.resolveSessionIdByNativeRef(params.nodeId, params.nativeSessionRef);
+    const pKey = providerCacheKey(params.nodeId, params.snapshot.provider);
+
+    // Defensive guard: never promote a fallback snapshot to live or poison node-wide providerSnapshots.
+    if (params.snapshot.source === "fallback") {
+      const existingSess = resolvedSessionId
+        ? this.sessionSnapshots.get(resolvedSessionId)
+        : undefined;
+      const base = existingSess?.provider === params.snapshot.provider ? existingSess : undefined;
+      const fallbackSnap = mergeSnapshots(base, {
+        ...params.snapshot,
+        source: "fallback",
+      });
+      if (resolvedSessionId) {
+        this.sessionSnapshots.set(resolvedSessionId, fallbackSnap);
+      }
+      this.ctx.broadcastUi({
+        scope: "durable",
+        event: {
+          kind: "session_native_meta",
+          ...(resolvedSessionId ? { sessionId: resolvedSessionId } : {}),
+          payload: {
+            nodeId: params.nodeId,
+            ...(resolvedSessionId ? { sessionId: resolvedSessionId } : {}),
+            provider: fallbackSnap.provider,
+            snapshot: fallbackSnap,
+          },
+          createdAt: fallbackSnap.updatedAt,
+        },
+      });
+      return fallbackSnap;
+    }
+
+    const liveIncoming = { ...params.snapshot, source: "live" as const };
+    const mergedProvider = mergeSnapshots(this.providerSnapshots.get(pKey), liveIncoming);
+    this.providerSnapshots.set(pKey, mergedProvider);
 
     let effectiveSnapshot = mergedProvider;
     if (resolvedSessionId) {
-      const mergedSession = mergeSnapshots(
-        this.sessionSnapshots.get(resolvedSessionId) ?? mergedProvider,
-        liveIncoming,
-      );
+      const existingSess = this.sessionSnapshots.get(resolvedSessionId);
+      const sessBase =
+        existingSess?.provider === liveIncoming.provider && existingSess.source === "live"
+          ? existingSess
+          : mergedProvider;
+      const mergedSession = mergeSnapshots(sessBase, liveIncoming);
       this.sessionSnapshots.set(resolvedSessionId, mergedSession);
       effectiveSnapshot = mergedSession;
     }
@@ -180,6 +212,68 @@ export class HubNativeCapabilitiesService {
     });
 
     return effectiveSnapshot;
+  }
+
+  /**
+   * Records a session-scoped mode / configOption update without mutating node-wide
+   * `providerSnapshots`. Cold (`fallback`) sessions remain `source: "fallback"` and never
+   * poison sibling sessions on the same node.
+   */
+  public recordSessionLocalUpdate(params: {
+    session: SessionRecord;
+    appliedLive?: boolean;
+    snapshot?: Partial<ProviderNativeCapabilitiesSnapshot>;
+    updatedAt?: number;
+  }): ProviderNativeCapabilitiesSnapshot {
+    const now = params.updatedAt ?? Date.now();
+    const sess = params.session;
+    const pKey = providerCacheKey(sess.nodeId, sess.provider);
+    const existingProv = this.providerSnapshots.get(pKey);
+    const baseline = this.getSessionSnapshot(sess);
+    const incomingIsLive = params.appliedLive === true && params.snapshot?.source === "live";
+    const effectiveSource: "live" | "fallback" =
+      existingProv?.source === "live" || baseline.source === "live" || incomingIsLive
+        ? "live"
+        : "fallback";
+
+    const merged = mergeSnapshots(baseline, {
+      ...(params.snapshot ?? {}),
+      provider: sess.provider,
+      source: effectiveSource,
+      updatedAt: now,
+    });
+    const persistedMode = sess.currentModeId ?? merged.currentModeId ?? null;
+    const persistedExtra = sess.extraConfigOptions ?? {};
+    const extraConfigOptions: ProviderExtraConfigOption[] = merged.extraConfigOptions.map((opt) =>
+      Object.prototype.hasOwnProperty.call(persistedExtra, opt.id)
+        ? { ...opt, currentValue: persistedExtra[opt.id]! }
+        : opt,
+    );
+    const nextSessionSnap: ProviderNativeCapabilitiesSnapshot = {
+      ...merged,
+      source: effectiveSource,
+      currentModeId: persistedMode,
+      extraConfigOptions,
+    };
+
+    this.sessionSnapshots.set(sess.id, nextSessionSnap);
+
+    this.ctx.broadcastUi({
+      scope: "durable",
+      event: {
+        kind: "session_native_meta",
+        sessionId: sess.id,
+        payload: {
+          nodeId: sess.nodeId,
+          sessionId: sess.id,
+          provider: nextSessionSnap.provider,
+          snapshot: nextSessionSnap,
+        },
+        createdAt: nextSessionSnap.updatedAt,
+      },
+    });
+
+    return nextSessionSnap;
   }
 
   public recordFromTurnEvent(
@@ -238,7 +332,9 @@ export class HubNativeCapabilitiesService {
     const provSnap = this.providerSnapshots.get(providerCacheKey(sess.nodeId, sess.provider));
     const rawSessSnap = this.sessionSnapshots.get(sess.id);
     const sessSnap = rawSessSnap?.provider === sess.provider ? rawSessSnap : undefined;
-    const hasLive = Boolean(provSnap || sessSnap);
+    const hasLiveProv = provSnap?.source === "live";
+    const hasLiveSess = sessSnap?.source === "live";
+    const hasLive = Boolean(hasLiveProv || hasLiveSess);
 
     const applySessionOverrides = (
       snap: ProviderNativeCapabilitiesSnapshot,
@@ -259,13 +355,26 @@ export class HubNativeCapabilitiesService {
     };
 
     if (hasLive) {
-      const merged = mergeSnapshots(provSnap, {
-        provider: sess.provider,
-        source: "live",
-        ...(sessSnap ? sessSnap : {}),
-        updatedAt: Math.max(provSnap?.updatedAt ?? 0, sessSnap?.updatedAt ?? 0, sess.updatedAt),
-      });
+      // Only overlay session-scoped snapshot when it is itself live so stale fallback
+      // snapshots never shadow a fresher live provider snapshot.
+      const merged = hasLiveSess
+        ? mergeSnapshots(provSnap, {
+            ...sessSnap,
+            provider: sess.provider,
+            source: "live",
+            updatedAt: Math.max(provSnap?.updatedAt ?? 0, sessSnap.updatedAt, sess.updatedAt),
+          })
+        : {
+            ...provSnap!,
+            provider: sess.provider,
+            source: "live" as const,
+            updatedAt: Math.max(provSnap!.updatedAt, sess.updatedAt),
+          };
       return applySessionOverrides({ ...merged, source: "live" });
+    }
+
+    if (sessSnap) {
+      return applySessionOverrides({ ...sessSnap, source: "fallback" });
     }
 
     const fallback = getBuiltinProviderNativeCapabilitiesFallback(sess.provider, sess.updatedAt);
