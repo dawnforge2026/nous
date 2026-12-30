@@ -692,4 +692,203 @@ describe("HarmonyOS / OpenHarmony HDC Driver & MobileCuaBridge Integration", () 
       await bridge.dispose();
     }
   });
+
+  it("fixes HarmonyOS 4-bug cluster: snapshot_display .jpeg + exit-0 [Fail] guard + uitest screenCap fallback, 1080x2406 layout screenSize override, interactiveOnly home-screen icons & label aggregation, and foregroundApp accuracy", async () => {
+    // 1. Bug (d): aa dump -a mission/ability + sceneboard chrome priority & strict WMS WinId column matching
+    const aaWithSceneboardFirst = `User ID #100
+  Mission ID #1  mission name #[#com.ohos.sceneboard:entry:MainAbility]
+    AbilityRecord ID #10
+      bundle name [com.ohos.sceneboard]
+      state #FOREGROUND
+  Mission ID #42  mission name #[#com.example.shop:entry:EntryAbility]
+    AbilityRecord ID #99
+      state #FOREGROUND
+`;
+    expect(parseHarmonyForegroundApp(aaWithSceneboardFirst)).toBe("com.example.shop");
+
+    // WMS row where PID happens to equal Focus window ID (42) must NOT match wrong row; only WinId column matches!
+    const wmsAmbiguousPid = `----------------------------------WindowManagerService----------------------------------
+WindowName                 DisplayId Pid   WinId Type Mode Flag ZOrd Orientation [ x  y  w    h    ]
+com.ohos.sceneboard0       0         42    7     1    1    0    100  0           [ 0  0  1080 2406 ]
+com.example.realapp0       0         8890  42    1    1    0    101  0           [ 0  0  1080 2406 ]
+Focus window: 42
+`;
+    expect(parseHarmonyForegroundApp(wmsAmbiguousPid)).toBe("com.example.realapp0");
+
+    // 2. Bug (a): snapshot_display defaults to .jpeg, catches exit-0 `[Fail]` (NO raw ENOENT!),
+    //    and falls back cleanly to `uitest screenCap -p` `.png`.
+    const shotCmds: string[][] = [];
+    let failSnapshotDisplayWithExit0 = true;
+    let failUitestScreenCapWithExit0 = false;
+    const adapter = new HarmonyHdcAdapter({
+      hdcBin: "/opt/hdc/hdc",
+      runSubprocess: async (_cmd, args): Promise<SafeSubprocessResult> => {
+        shotCmds.push([...args]);
+        if (args[2] === "shell" && args[3] === "snapshot_display") {
+          if (failSnapshotDisplayWithExit0) {
+            return { exitCode: 0, stdout: "[Fail] snapshot_display unsupported format\n", stderr: "" };
+          }
+          return { exitCode: 0, stdout: "write to file success\n", stderr: "" };
+        }
+        if (args[2] === "shell" && args[3] === "uitest" && args[4] === "screenCap") {
+          if (failUitestScreenCapWithExit0) {
+            return { exitCode: 0, stdout: "error: screenCap failed\n", stderr: "" };
+          }
+          return { exitCode: 0, stdout: "ScreenCap saved\n", stderr: "" };
+        }
+        if (args[2] === "file" && args[3] === "recv") {
+          const remote = args[4]!;
+          const local = args[5]!;
+          if (remote.endsWith(".png") && !failUitestScreenCapWithExit0) {
+            writeFileSync(local, TINY_PNG);
+            return { exitCode: 0, stdout: "FileTransfer finish\n", stderr: "" };
+          }
+          if (remote.endsWith(".jpeg") && !failSnapshotDisplayWithExit0) {
+            writeFileSync(local, TINY_JPEG);
+            return { exitCode: 0, stdout: "FileTransfer finish\n", stderr: "" };
+          }
+          // Simulates hdc file recv returning exit 0 with [Fail] and NOT writing local file
+          return { exitCode: 0, stdout: "[Fail]Error opening file: no such file or directory\n", stderr: "" };
+        }
+        return { exitCode: 0, stdout: "", stderr: "" };
+      },
+    });
+
+    // Even when caller requests protocol default format: "png", snapshot_display uses .jpeg first
+    // and falls back to uitest screenCap .png on exit-0 [Fail]
+    const fallbackShot = await adapter.screenshot("10.0.1.8:39001", { format: "png" });
+    expect(fallbackShot.mimeType).toBe("image/png");
+    expect(shotCmds[0]).toEqual(
+      expect.arrayContaining(["snapshot_display", "-f", expect.stringMatching(/\.jpeg$/)]),
+    );
+    expect(shotCmds.some((a) => a.includes("screenCap") && a.some((x) => x.endsWith(".png")))).toBe(true);
+
+    // When BOTH fail with exitCode 0 and missing local file, throws structured MobileCuaError (ZERO raw ENOENT!)
+    failUitestScreenCapWithExit0 = true;
+    await expect(adapter.screenshot("10.0.1.8:39001", { format: "png" })).rejects.toMatchObject({
+      name: "MobileCuaError",
+      code: "DRIVER_UNAVAILABLE",
+    });
+
+    // 3. Bug (b) + (c) + (d): Layout root `1080x2406` overrides `RenderService activeMode: 720x1604`,
+    //    `interactiveOnly: true` preserves deeply nested labeled home-screen icons (`GridItem` + descendant `Text`),
+    //    and layout `WindowScene` bundleName overrides `com.ohos.sceneboard` from `aa dump -a`!
+    const deepHomeLayout = {
+      attributes: {
+        type: "root",
+        bounds: "[0,0][1080,2406]",
+        bundleName: "com.ohos.sceneboard",
+      },
+      children: [
+        {
+          attributes: {
+            type: "WindowScene",
+            bounds: "[0,0][1080,2406]",
+            bundleName: "com.example.hmos.launcherapp",
+          },
+          children: [
+            (() => {
+              let inner: Record<string, unknown> = {
+                attributes: {
+                  type: "GridItem",
+                  id: "icon_weather",
+                  bounds: "[100,200][300,400]",
+                  clickable: "true",
+                  enabled: "true",
+                },
+                children: [
+                  {
+                    attributes: { type: "Column", bounds: "[100,200][300,400]" },
+                    children: [
+                      { attributes: { type: "Image", bounds: "[120,210][280,350]" }, children: [] },
+                      {
+                        attributes: { type: "Text", text: "Weather", bounds: "[120,355][280,395]" },
+                        children: [],
+                      },
+                    ],
+                  },
+                ],
+              };
+              for (let i = 0; i < 14; i++) {
+                inner = {
+                  attributes: { type: i % 2 === 0 ? "Column" : "Stack", bounds: "[0,0][1080,2406]" },
+                  children: [inner],
+                };
+              }
+              return inner;
+            })(),
+            {
+              attributes: {
+                type: "BubbleTextView",
+                id: "icon_camera",
+                text: "Camera",
+                longClickable: "true",
+                bounds: "[400,200][600,400]",
+              },
+              children: [],
+            },
+          ],
+        },
+      ],
+    };
+
+    const bridgeAdapter = new HarmonyHdcAdapter({
+      hdcBin: "/opt/hdc/hdc",
+      runSubprocess: async (_cmd, args): Promise<SafeSubprocessResult> => {
+        if (args[0] === "list" && args[1] === "targets") {
+          return { exitCode: 0, stdout: "10.0.1.8:39001\n", stderr: "" };
+        }
+        if (args[2] === "shell" && args[3] === "hidumper" && args[5] === "RenderService") {
+          return { exitCode: 0, stdout: "activeMode: 720x1604\n", stderr: "" };
+        }
+        if (args[2] === "shell" && args[3] === "aa" && args[4] === "dump") {
+          return {
+            exitCode: 0,
+            stdout: "Mission ID #1\nAbilityRecord ID #1\nbundle name [com.ohos.sceneboard]\nstate #FOREGROUND\n",
+            stderr: "",
+          };
+        }
+        if (args[2] === "shell" && args[3] === "uitest" && args[4] === "dumpLayout") {
+          return { exitCode: 0, stdout: "DumpLayout ok\n", stderr: "" };
+        }
+        if (args[2] === "file" && args[3] === "recv") {
+          writeFileSync(args[5]!, JSON.stringify(deepHomeLayout), "utf8");
+          return { exitCode: 0, stdout: "FileTransfer finish\n", stderr: "" };
+        }
+        return { exitCode: 0, stdout: "", stderr: "" };
+      },
+    });
+
+    const bridge = new MobileCuaBridge({
+      policy: {
+        enabled: true,
+        mode: "allowlist_only",
+        allowRealDevices: true,
+        deviceRules: [
+          {
+            id: "harmony-cloud",
+            match: { platform: "harmony", kind: "real", transport: "tcp", cidr: "10.0.0.0/16" },
+            readDecision: "allow_l1",
+            writeDecision: "allow_l1",
+          },
+        ],
+      },
+      adbWire: new AdbWireClient({ host: "127.0.0.1", port: 5037 }),
+      iosCli: new IosCliAdapter({ platform: "linux", xcrunBin: null, idbBin: null }),
+      harmonyHdc: bridgeAdapter,
+    });
+
+    const snap = await bridge.snapshot({
+      deviceId: "10.0.1.8:39001",
+      interactiveOnly: true,
+      maxDepth: 12,
+    });
+    expect(snap.screenSize).toEqual({ width: 1080, height: 2406 });
+    expect(snap.foregroundApp).toBe("com.example.hmos.launcherapp");
+    const texts = snap.tree.map((n) => n.text);
+    expect(texts).toContain("Weather");
+    expect(texts).toContain("Camera");
+
+    await bridge.dispose();
+  });
 });

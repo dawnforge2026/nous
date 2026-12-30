@@ -1,11 +1,17 @@
 import type { ArtifactStore } from "@nous/core-engine";
 import { KnowledgeGuardError, redactSecrets } from "@nous/knowledge";
 import {
+  inferMobileDeviceTransport,
   MOBILE_CUA_JSONRPC_ERROR_CODES,
+  MobileCuaDevicesParamsSchema,
+  MobileCuaDevicesResultSchema,
   MobileCuaErrorCodeSchema,
   MobileCuaFlowSchema,
   MobileCuaScreenshotResultSchema,
+  normalizeMobileCuaDeviceId,
   type ArtifactRef,
+  type MobileCuaDeviceInfo,
+  type MobileCuaDevicesResult,
   type MobileCuaDriverKind,
   type MobileCuaErrorCode,
   type MobileCuaFlow,
@@ -14,16 +20,18 @@ import {
   type MobileCuaImageSize,
   type MobileCuaOperation,
   type MobileCuaPlatform,
+  type MobileCuaPolicyDecision,
   type MobileCuaPreflightResult,
   type MobileCuaScreenSize,
 } from "@nous/protocol";
+import type { HubContext } from "./context.js";
 import { NodeRpcError } from "./desktop-cua-helpers.js";
 
 /** Default ArtifactStore TTL for Mobile CUA screenshots (15 minutes). */
 export const MOBILE_CUA_SCREENSHOT_ARTIFACT_TTL_MS = 900_000;
 
-/** Default short TTL for Hub-side `allow_l1`-only Mobile CUA preflight cache (5 seconds). */
-export const MOBILE_CUA_PREFLIGHT_CACHE_DEFAULT_TTL_MS = 5_000;
+/** Default sliding TTL for Hub-side Mobile CUA preflight cache (30 seconds). */
+export const MOBILE_CUA_PREFLIGHT_CACHE_DEFAULT_TTL_MS = 30_000;
 
 /** Maximum bounded entries retained in `MobileCuaPreflightCache`. */
 export const MOBILE_CUA_PREFLIGHT_CACHE_MAX_ENTRIES = 512;
@@ -38,19 +46,23 @@ export const MOBILE_CUA_CACHE_INVALIDATING_ERRORS: ReadonlySet<MobileCuaErrorCod
   "DEVICE_UNAUTHORIZED",
   "DEVICE_DENYLISTED",
   "DEVICE_NOT_ALLOWLISTED",
+  "DEVICE_PROTECTED",
+  "POLICY_ESCALATION_REQUIRED",
   "REAL_DEVICE_NOT_ALLOWED",
   "APP_DENYLISTED",
   "APP_NOT_ALLOWLISTED",
   "MOBILE_CUA_DISABLED",
 ]);
 
-/** Exhaustive HTTP status code mapping for all 17 MobileCuaErrorCode values. */
+/** Exhaustive HTTP status code mapping for all 19 MobileCuaErrorCode values. */
 export const MOBILE_CUA_ERROR_HTTP_STATUS: Readonly<
   Record<MobileCuaErrorCode, 400 | 403 | 404 | 408 | 409 | 503>
 > = {
   MOBILE_CUA_DISABLED: 403,
   DEVICE_DENYLISTED: 403,
   DEVICE_NOT_ALLOWLISTED: 403,
+  DEVICE_PROTECTED: 403,
+  POLICY_ESCALATION_REQUIRED: 403,
   REAL_DEVICE_NOT_ALLOWED: 403,
   APP_DENYLISTED: 403,
   APP_NOT_ALLOWLISTED: 403,
@@ -361,6 +373,15 @@ export function classifyMobileCuaError(
       },
     };
   }
+  if (err instanceof Error && /^AMBIGUOUS_DEVICE_NODE\b/.test(err.message)) {
+    return {
+      status: 409,
+      body: {
+        error: "AMBIGUOUS_DEVICE_NODE",
+        message: formatMsg(err.message),
+      },
+    };
+  }
   if (err instanceof Error && /^(?:INVALID_ARGUMENT|NO_TRAJECTORY_ACTIONS)\b/.test(err.message)) {
     return {
       status: 400,
@@ -575,32 +596,346 @@ export function materializeMobileCuaScreenshot(
   };
 }
 
+export interface MobileDeviceRouteEntry {
+  deviceId: string;
+  nodeId: string;
+  nodeName?: string;
+  platform?: MobileCuaPlatform;
+  updatedAt: number;
+}
+
+export type MobileDeviceRouteResolution =
+  | { status: "unique"; nodeId: string; entry: MobileDeviceRouteEntry }
+  | { status: "ambiguous"; nodeIds: string[] }
+  | { status: "not_found" };
+
+/**
+ * Hub-side `deviceId -> nodeId` auto-routing table populated by fleet & per-node discovery.
+ * Fail-closed: returns `ambiguous` whenever the same `deviceId` exists on >= 2 online nodes.
+ */
+export class MobileDeviceRouteTable {
+  private readonly routesByDevice = new Map<string, Map<string, MobileDeviceRouteEntry>>();
+
+  public recordNodeDevices(
+    nodeId: string,
+    devices: readonly MobileCuaDeviceInfo[],
+    opts?: { nodeName?: string; platformFilter?: MobileCuaPlatform; now?: number },
+  ): void {
+    const now = opts?.now ?? Date.now();
+    // Clear stale entries previously owned by `nodeId` within the scanned platform scope
+    for (const [normDev, byNode] of this.routesByDevice.entries()) {
+      const existing = byNode.get(nodeId);
+      if (!existing) continue;
+      if (opts?.platformFilter && existing.platform && existing.platform !== opts.platformFilter) {
+        continue;
+      }
+      byNode.delete(nodeId);
+      if (byNode.size === 0) {
+        this.routesByDevice.delete(normDev);
+      }
+    }
+
+    for (const dev of devices) {
+      const norm = normalizeMobileCuaDeviceId(dev.deviceId);
+      if (!norm) continue;
+      let byNode = this.routesByDevice.get(norm);
+      if (!byNode) {
+        byNode = new Map();
+        this.routesByDevice.set(norm, byNode);
+      }
+      byNode.set(nodeId, {
+        deviceId: dev.deviceId,
+        nodeId,
+        ...(opts?.nodeName ? { nodeName: opts.nodeName } : {}),
+        platform: dev.platform,
+        updatedAt: now,
+      });
+    }
+  }
+
+  public recordDevice(
+    nodeId: string,
+    deviceId: string,
+    opts?: { nodeName?: string; platform?: MobileCuaPlatform; now?: number },
+  ): void {
+    const norm = normalizeMobileCuaDeviceId(deviceId);
+    if (!norm) return;
+    let byNode = this.routesByDevice.get(norm);
+    if (!byNode) {
+      byNode = new Map();
+      this.routesByDevice.set(norm, byNode);
+    }
+    byNode.set(nodeId, {
+      deviceId,
+      nodeId,
+      ...(opts?.nodeName ? { nodeName: opts.nodeName } : {}),
+      ...(opts?.platform ? { platform: opts.platform } : {}),
+      updatedAt: opts?.now ?? Date.now(),
+    });
+  }
+
+  public resolveNodeForDevice(
+    deviceId: string,
+    onlineNodeIds: ReadonlySet<string>,
+  ): MobileDeviceRouteResolution {
+    const norm = normalizeMobileCuaDeviceId(deviceId);
+    const byNode = this.routesByDevice.get(norm);
+    if (!byNode || byNode.size === 0) {
+      return { status: "not_found" };
+    }
+    const onlineMatches: MobileDeviceRouteEntry[] = [];
+    for (const [nodeId, entry] of byNode.entries()) {
+      if (onlineNodeIds.has(nodeId)) {
+        onlineMatches.push(entry);
+      }
+    }
+    if (onlineMatches.length === 0) {
+      return { status: "not_found" };
+    }
+    if (onlineMatches.length === 1) {
+      return { status: "unique", nodeId: onlineMatches[0]!.nodeId, entry: onlineMatches[0]! };
+    }
+    return {
+      status: "ambiguous",
+      nodeIds: onlineMatches.map((m) => m.nodeId).sort(),
+    };
+  }
+
+  public invalidateNode(nodeId: string): number {
+    let removed = 0;
+    for (const [normDev, byNode] of this.routesByDevice.entries()) {
+      if (byNode.delete(nodeId)) {
+        removed += 1;
+        if (byNode.size === 0) {
+          this.routesByDevice.delete(normDev);
+        }
+      }
+    }
+    return removed;
+  }
+
+  public invalidateDevice(nodeId: string, deviceId: string): boolean {
+    const norm = normalizeMobileCuaDeviceId(deviceId);
+    const byNode = this.routesByDevice.get(norm);
+    if (!byNode) return false;
+    const deleted = byNode.delete(nodeId);
+    if (byNode.size === 0) {
+      this.routesByDevice.delete(norm);
+    }
+    return deleted;
+  }
+
+  public clear(): void {
+    this.routesByDevice.clear();
+  }
+
+  public size(): number {
+    return this.routesByDevice.size;
+  }
+}
+
+export interface FleetMobileDeviceEntry extends MobileCuaDeviceInfo {
+  nodeId: string;
+  nodeName: string;
+  policySummary: {
+    platform: MobileCuaPlatform;
+    kind: MobileCuaDeviceInfo["kind"];
+    transport: NonNullable<MobileCuaDeviceInfo["transport"]>;
+    sensitiveCategory: NonNullable<MobileCuaDeviceInfo["foregroundSensitiveCategory"]>;
+  };
+}
+
+export interface FleetMobileDevicesResult {
+  scope: "fleet";
+  devices: FleetMobileDeviceEntry[];
+  nodesScanned: string[];
+  nodeErrors?: Array<{ nodeId: string; error: string }>;
+}
+
+/**
+ * Parallel fleet-wide Mobile CUA device discovery across online nodes supporting the requested
+ * platform. Updates `ctx.mobileCuaPreflightCache.routeTable` and attaches `nodeId`, `nodeName`,
+ * and `policySummary` to every discovered device.
+ */
+export async function discoverFleetMobileDevices(
+  ctx: HubContext,
+  rawParams?: { platform?: MobileCuaPlatform; includeOffline?: boolean },
+): Promise<FleetMobileDevicesResult> {
+  const params = MobileCuaDevicesParamsSchema.parse(rawParams ?? {});
+  const connectedIds = new Set(ctx.nodeBridge.listConnectedNodeIds());
+  const nodeById = new Map(ctx.orchestrator.listNodes().map((n) => [n.id, n]));
+
+  const candidateNodes: Array<{ nodeId: string; nodeName: string }> = [];
+  for (const nodeId of connectedIds) {
+    const rec = nodeById.get(nodeId);
+    const mobCaps = rec?.capabilities?.mobileCua;
+    if (mobCaps) {
+      if (mobCaps.available === false) continue;
+      if (params.platform === "android" && mobCaps.androidAvailable === false) continue;
+      if (params.platform === "ios" && mobCaps.iosAvailable === false) continue;
+      if (params.platform === "harmony" && mobCaps.harmonyAvailable === false) continue;
+    }
+    candidateNodes.push({
+      nodeId,
+      nodeName: rec?.name?.trim() || nodeId,
+    });
+  }
+  candidateNodes.sort((a, b) => (a.nodeId < b.nodeId ? -1 : a.nodeId > b.nodeId ? 1 : 0));
+
+  const devices: FleetMobileDeviceEntry[] = [];
+  const nodeErrors: Array<{ nodeId: string; error: string }> = [];
+
+  await Promise.all(
+    candidateNodes.map(async ({ nodeId, nodeName }) => {
+      try {
+        const raw = await ctx.nodeBridge.callMobileCuaRpc<MobileCuaDevicesResult>(
+          nodeId,
+          "mobile.devices",
+          params,
+          { timeoutMs: 15_000 },
+        );
+        const parsed = MobileCuaDevicesResultSchema.parse(raw);
+        ctx.mobileCuaPreflightCache.routeTable.recordNodeDevices(nodeId, parsed.devices, {
+          nodeName,
+          platformFilter: params.platform,
+        });
+        for (const dev of parsed.devices) {
+          const transport =
+            dev.transport ??
+            inferMobileDeviceTransport({
+              deviceId: dev.deviceId,
+              kind: dev.kind,
+              driver: dev.driver,
+            });
+          devices.push({
+            ...dev,
+            transport,
+            nodeId,
+            nodeName,
+            policySummary: {
+              platform: dev.platform,
+              kind: dev.kind,
+              transport,
+              sensitiveCategory: dev.foregroundSensitiveCategory ?? "none",
+            },
+          });
+        }
+      } catch (err) {
+        const code = extractMobileCuaErrorCode(err);
+        // Ignore nodes where mobileCua is simply disabled
+        if (code === "MOBILE_CUA_DISABLED") {
+          ctx.mobileCuaPreflightCache.routeTable.invalidateNode(nodeId);
+          return;
+        }
+        nodeErrors.push({
+          nodeId,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }),
+  );
+
+  devices.sort((a, b) => {
+    if (a.nodeId !== b.nodeId) return a.nodeId < b.nodeId ? -1 : 1;
+    return a.deviceId < b.deviceId ? -1 : a.deviceId > b.deviceId ? 1 : 0;
+  });
+
+  return {
+    scope: "fleet",
+    devices,
+    nodesScanned: candidateNodes.map((n) => n.nodeId),
+    ...(nodeErrors.length > 0 ? { nodeErrors } : {}),
+  };
+}
+
 interface MobileCuaPreflightCacheEntry {
   nodeId: string;
   deviceId: string;
+  policyRevision: string;
   connectionGen: number;
+  cachedForOp: MobileCuaOperation;
+  isSoftL2LeaseFastPath: boolean;
   result: MobileCuaPreflightResult;
   expiresAt: number;
 }
 
+const OP_RANK: Record<MobileCuaOperation, number> = {
+  read: 1,
+  screenshot: 1,
+  write: 2,
+};
+
+function projectCachedDecisionForOperation(
+  entry: MobileCuaPreflightCacheEntry,
+  operation: MobileCuaOperation,
+): MobileCuaPreflightResult | undefined {
+  const res = entry.result;
+  // When Node returned full per-operation decisions, project directly for any of read/screenshot/write
+  const projectedDecision: MobileCuaPolicyDecision | undefined =
+    operation === "read"
+      ? res.readDecision
+      : operation === "screenshot"
+        ? res.screenshotDecision
+        : res.writeDecision;
+  if (projectedDecision !== undefined) {
+    if (projectedDecision === "deny") return undefined;
+    const projectedDenySession =
+      operation === "write"
+        ? (res.writeDenyAllowSession ?? res.denyAllowSession)
+        : (res.readDenyAllowSession ?? res.denyAllowSession);
+    if (projectedDecision === "require_l2" && projectedDenySession) {
+      return undefined;
+    }
+    if (projectedDecision === "require_l2" && !entry.isSoftL2LeaseFastPath) {
+      return undefined;
+    }
+    return {
+      ...res,
+      policyDecision: projectedDecision,
+      denyAllowSession: projectedDenySession,
+      ...(projectedDecision === "require_l2"
+        ? {
+            approvalRuleId:
+              res.approvalRuleId ??
+              (operation === "write" ? "mobile_device_write" : "mobile_device_read"),
+          }
+        : {}),
+    };
+  }
+
+  // Legacy mock node fallback (no per-operation decision fields):
+  // A cached `write` allow covers `read`/`screenshot`/`write`; a `read`/`screenshot` allow covers `read`/`screenshot`.
+  if (OP_RANK[entry.cachedForOp] < OP_RANK[operation]) {
+    return undefined;
+  }
+  return res;
+}
+
 /**
- * Short-TTL, strictly fail-closed Hub-side cache for `allow_l1` device-scoped `mobile.preflight`
- * decisions. NEVER caches `require_l2`, `deny`, sensitive categories, or real devices with
- * sensitive foreground apps. Auto-invalidates on TTL expiry, `connectionGen` change, node
- * disconnect/reconnect, or device/app/policy errors.
+ * Sliding-TTL (default 30s), strictly fail-closed Hub-side cache for device-scoped
+ * `mobile.preflight` decisions keyed by `nodeId + policyRevision + deviceId` (sharing one
+ * entry across `read`/`screenshot`/`write` without redundant 3-OS rescans).
+ *
+ * - Caches non-sensitive `allow_l1` decisions AND lease-aware Soft L2 fast-path entries
+ *   (`hasActiveSoftL2Grant: true`, `!denyAllowSession`, `sensitiveCategory === "none"`).
+ * - NEVER caches Hard L2 (`denyAllowSession: true`), `deny`, or sensitive foreground categories.
+ * - Auto-invalidates on TTL expiry, `connectionGen` change, `policyRevision` change,
+ *   node disconnect/reconnect, grant revocation, or `POLICY_ESCALATION_REQUIRED` / device errors.
  */
 export class MobileCuaPreflightCache {
   private readonly entries = new Map<string, MobileCuaPreflightCacheEntry>();
+  private readonly latestRevisionByNode = new Map<string, string>();
   private readonly ttlMs: number;
   private readonly maxEntries: number;
+  public readonly routeTable = new MobileDeviceRouteTable();
 
   constructor(opts: { ttlMs?: number; maxEntries?: number } = {}) {
     this.ttlMs = Math.max(100, opts.ttlMs ?? MOBILE_CUA_PREFLIGHT_CACHE_DEFAULT_TTL_MS);
     this.maxEntries = Math.max(1, opts.maxEntries ?? MOBILE_CUA_PREFLIGHT_CACHE_MAX_ENTRIES);
   }
 
-  private buildKey(nodeId: string, deviceId: string, operation: MobileCuaOperation): string {
-    return `${nodeId}::${deviceId.trim().toLowerCase()}::${operation}`;
+  private buildKey(nodeId: string, policyRevision: string, deviceId: string): string {
+    return `${nodeId}::${policyRevision}::${deviceId.trim().toLowerCase()}`;
   }
 
   public get(
@@ -609,15 +944,26 @@ export class MobileCuaPreflightCache {
     deviceId: string,
     operation: MobileCuaOperation,
     now = Date.now(),
+    opts?: { policyRevision?: string; hasActiveSoftL2Grant?: boolean },
   ): MobileCuaPreflightResult | undefined {
-    const key = this.buildKey(nodeId, deviceId, operation);
+    const rev = opts?.policyRevision ?? this.latestRevisionByNode.get(nodeId) ?? "default";
+    const key = this.buildKey(nodeId, rev, deviceId);
     const entry = this.entries.get(key);
     if (!entry) return undefined;
     if (entry.expiresAt <= now || entry.connectionGen !== connectionGen) {
       this.entries.delete(key);
       return undefined;
     }
-    return entry.result;
+    const projected = projectCachedDecisionForOperation(entry, operation);
+    if (!projected) return undefined;
+    if (projected.policyDecision === "require_l2" && opts?.hasActiveSoftL2Grant !== true) {
+      // Soft L2 grant was revoked or expired -> instant invalidation!
+      this.entries.delete(key);
+      return undefined;
+    }
+    // Sliding TTL refresh on valid cache hit
+    entry.expiresAt = now + this.ttlMs;
+    return projected;
   }
 
   public set(
@@ -627,23 +973,46 @@ export class MobileCuaPreflightCache {
     operation: MobileCuaOperation,
     result: MobileCuaPreflightResult,
     now = Date.now(),
+    opts?: { hasActiveSoftL2Grant?: boolean },
   ): boolean {
-    const sensitiveCat = result.sensitiveCategory ?? result.device?.foregroundSensitiveCategory ?? "none";
-    if (
-      result.allowed !== true ||
-      result.policyDecision !== "allow_l1" ||
-      sensitiveCat !== "none" ||
-      result.denyAllowSession === true
-    ) {
+    const sensitiveCat =
+      result.sensitiveCategory ?? result.device?.foregroundSensitiveCategory ?? "none";
+    const isAllowL1 =
+      result.allowed === true &&
+      result.policyDecision === "allow_l1" &&
+      sensitiveCat === "none" &&
+      result.denyAllowSession !== true;
+    const isSoftL2LeaseFastPath =
+      result.allowed === true &&
+      result.policyDecision === "require_l2" &&
+      result.denyAllowSession !== true &&
+      sensitiveCat === "none" &&
+      opts?.hasActiveSoftL2Grant === true;
+
+    if (!isAllowL1 && !isSoftL2LeaseFastPath) {
       return false;
     }
 
-    const key = this.buildKey(nodeId, deviceId, operation);
+    const rev = result.policyRevision?.trim() || "default";
+    const prevRev = this.latestRevisionByNode.get(nodeId);
+    if (prevRev && prevRev !== rev) {
+      this.invalidateNodePreflightOnly(nodeId);
+    }
+    this.latestRevisionByNode.set(nodeId, rev);
+
+    const normDev = deviceId.trim().toLowerCase();
+    const key = this.buildKey(nodeId, rev, normDev);
+    const existing = this.entries.get(key);
+    const mergedOp =
+      existing && OP_RANK[existing.cachedForOp] > OP_RANK[operation]
+        ? existing.cachedForOp
+        : operation;
+
     if (this.entries.has(key)) {
       this.entries.delete(key);
     } else if (this.entries.size >= this.maxEntries) {
-      for (const [k, existing] of this.entries.entries()) {
-        if (existing.expiresAt <= now) {
+      for (const [k, item] of this.entries.entries()) {
+        if (item.expiresAt <= now) {
           this.entries.delete(k);
         }
       }
@@ -656,8 +1025,11 @@ export class MobileCuaPreflightCache {
 
     this.entries.set(key, {
       nodeId,
-      deviceId: deviceId.trim().toLowerCase(),
+      deviceId: normDev,
+      policyRevision: rev,
       connectionGen,
+      cachedForOp: mergedOp,
+      isSoftL2LeaseFastPath: isSoftL2LeaseFastPath || Boolean(existing?.isSoftL2LeaseFastPath),
       result,
       expiresAt: now + this.ttlMs,
     });
@@ -676,7 +1048,7 @@ export class MobileCuaPreflightCache {
     return removed;
   }
 
-  public invalidateNode(nodeId: string): number {
+  private invalidateNodePreflightOnly(nodeId: string): number {
     let removed = 0;
     for (const [key, entry] of this.entries.entries()) {
       if (entry.nodeId === nodeId) {
@@ -685,6 +1057,12 @@ export class MobileCuaPreflightCache {
       }
     }
     return removed;
+  }
+
+  public invalidateNode(nodeId: string): number {
+    this.latestRevisionByNode.delete(nodeId);
+    this.routeTable.invalidateNode(nodeId);
+    return this.invalidateNodePreflightOnly(nodeId);
   }
 
   public invalidateOnError(err: unknown, nodeId: string, deviceId?: string): boolean {
@@ -696,12 +1074,17 @@ export class MobileCuaPreflightCache {
       this.invalidateNode(nodeId);
     } else {
       this.invalidateDevice(nodeId, deviceId);
+      if (code === "DEVICE_NOT_FOUND" || code === "DEVICE_OFFLINE") {
+        this.routeTable.invalidateDevice(nodeId, deviceId);
+      }
     }
     return true;
   }
 
   public clear(): void {
     this.entries.clear();
+    this.latestRevisionByNode.clear();
+    this.routeTable.clear();
   }
 
   public size(): number {

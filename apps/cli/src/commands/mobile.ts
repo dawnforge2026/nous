@@ -41,8 +41,11 @@ export function registerMobileCommands(ctx: CliContext): void {
 
   mobileCmd
     .command("devices")
-    .description("List connected Android/iOS/HarmonyOS emulators, simulators, and devices on a node")
-    .option("--node <nodeId>", "Target node ID (auto-selected when a single online node is connected)")
+    .description(
+      "List connected Android/iOS/HarmonyOS emulators, simulators, and devices across the fleet (default) or on a specific node",
+    )
+    .option("--node <nodeId>", "Target node ID (omit or pass 'all' for fleet-wide discovery)")
+    .option("--all-nodes", "Scan all online mobile-capable nodes in parallel", false)
     .option("--platform <platform>", "Filter by platform: android|ios|harmony")
     .option("--include-offline", "Include offline/shutdown devices", false)
     .action(async (opts) => {
@@ -60,13 +63,19 @@ export function registerMobileCommands(ctx: CliContext): void {
           `Invalid mobile devices options: ${path}${issue?.message ?? parsed.error.message}`,
         );
       }
-      const nodeId = await resolveMobileNodeId(opts.node);
       const qs = new URLSearchParams();
       if (parsed.data.platform) qs.set("platform", parsed.data.platform);
       if (parsed.data.includeOffline) qs.set("includeOffline", "true");
       const suffix = qs.toString() ? `?${qs.toString()}` : "";
+      const rawNode = typeof opts.node === "string" ? opts.node.trim() : "";
+      const wantFleet =
+        Boolean(opts.allNodes) || !rawNode || rawNode.toLowerCase() === "all";
+      if (wantFleet) {
+        printOut(await hubApi(`/api/v1/mobile/devices${suffix}`), g.json);
+        return;
+      }
       printOut(
-        await hubApi(`/api/v1/nodes/${encodeURIComponent(nodeId)}/mobile/devices${suffix}`),
+        await hubApi(`/api/v1/nodes/${encodeURIComponent(rawNode)}/mobile/devices${suffix}`),
         g.json,
       );
     });
@@ -278,6 +287,7 @@ export function registerMobileCommands(ctx: CliContext): void {
     .option("--snapshot-max-depth <n>", "Default snapshot max depth inside script (1..24)")
     .option("--all-nodes", "Set default snapshotInteractiveOnly=false inside script", false)
     .option("--screenshot-format <format>", "Final screenshot format: png|jpeg")
+    .option("--screenshot-quality <n>", "Final screenshot JPEG quality (30..95)")
     .option("--screenshot-max-width <n>", "Final screenshot max width in pixels (320..1920)")
     .action(async (opts) => {
       const g = program.opts<{ hub: string; json: boolean }>();
@@ -316,6 +326,16 @@ export function registerMobileCommands(ctx: CliContext): void {
         ...(opts.allNodes ? { snapshotInteractiveOnly: false } : {}),
         ...(opts.screenshotFormat !== undefined
           ? { screenshotFormat: String(opts.screenshotFormat).trim() }
+          : {}),
+        ...(opts.screenshotQuality !== undefined
+          ? {
+              screenshotQuality: parseBoundedIntOption(
+                opts.screenshotQuality,
+                "--screenshot-quality",
+                30,
+                95,
+              ),
+            }
           : {}),
         ...(opts.screenshotMaxWidth !== undefined
           ? {

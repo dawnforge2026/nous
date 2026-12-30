@@ -33,6 +33,12 @@ export interface ControlledToolLevelDecision {
   approvalScopeKey?: string;
   denyAllowSession?: boolean;
   summary?: string;
+  /** Optional canonical policy rule ID overriding `hub_tool:${toolName}:...` (e.g. `mobile_device_write`). */
+  matchedRule?: string;
+  /** Optional bounded grant TTL (ms) persisted as `expiresAt` in SQLite `approval_grants`. */
+  grantTtlMs?: number;
+  /** Optional higher-privilege rule IDs whose active grant on the same `approvalScopeKey` also satisfies this call (e.g. `mobile_device_write` implies `mobile_device_read`). */
+  impliedByRules?: string[];
 }
 
 export type ControlledToolLevelResolver = (
@@ -429,6 +435,9 @@ export class ControlledToolGateway {
     let approvalScopeKey: string | undefined;
     let denyAllowSession = false;
     let resolvedSummary: string | undefined;
+    let resolvedMatchedRule: string | undefined;
+    let resolvedGrantTtlMs: number | undefined;
+    let resolvedImpliedByRules: string[] | undefined;
 
     if (registered.resolveLevel) {
       try {
@@ -446,6 +455,21 @@ export class ControlledToolGateway {
           }
           if (typeof resolved.summary === "string" && resolved.summary.trim().length > 0) {
             resolvedSummary = resolved.summary.trim();
+          }
+          if (typeof resolved.matchedRule === "string" && resolved.matchedRule.trim().length > 0) {
+            resolvedMatchedRule = resolved.matchedRule.trim();
+          }
+          if (
+            typeof resolved.grantTtlMs === "number" &&
+            Number.isFinite(resolved.grantTtlMs) &&
+            resolved.grantTtlMs > 0
+          ) {
+            resolvedGrantTtlMs = Math.trunc(resolved.grantTtlMs);
+          }
+          if (Array.isArray(resolved.impliedByRules) && resolved.impliedByRules.length > 0) {
+            resolvedImpliedByRules = resolved.impliedByRules
+              .map((r) => r.trim())
+              .filter(Boolean);
           }
         }
       } catch (err) {
@@ -516,12 +540,13 @@ export class ControlledToolGateway {
 
     if (effectiveLevel === "L2") {
       const scopeKey = approvalScopeKey ?? "*";
-      const sessionKey = `${sessionId}:${toolName}:${scopeKey}`;
       const defaultMatchedRule = hookEscalationId
         ? `hub_hook:${hookEscalationId}`
-        : approvalScopeKey
-          ? `hub_tool:${toolName}:${approvalScopeKey}`
-          : `hub_tool:${toolName}`;
+        : resolvedMatchedRule
+          ? resolvedMatchedRule
+          : approvalScopeKey
+            ? `hub_tool:${toolName}:${approvalScopeKey}`
+            : `hub_tool:${toolName}`;
       const baseDetails: ControlledToolSummary = registered.summarize?.(args) ?? {
         summary: `Execute Hub-controlled L2 tool ${toolName}`,
         commandPreview: redactSecrets(JSON.stringify(args)).slice(0, 400),
@@ -533,9 +558,16 @@ export class ControlledToolGateway {
       const details: ControlledToolSummary = {
         ...baseDetails,
         summary: mergedSummary,
-        ...(hookEscalationId ? { matchedRule: `hub_hook:${hookEscalationId}` } : {}),
+        ...(hookEscalationId
+          ? { matchedRule: `hub_hook:${hookEscalationId}` }
+          : resolvedMatchedRule
+            ? { matchedRule: resolvedMatchedRule }
+            : {}),
       };
       const matchedRule = details.matchedRule?.trim() || defaultMatchedRule;
+      const sessionKey = resolvedMatchedRule
+        ? `${sessionId}:${resolvedMatchedRule}:${scopeKey}`
+        : `${sessionId}:${toolName}:${scopeKey}`;
       const baseToolRule = `hub_tool:${toolName}`;
       const isImmutableHardL2 =
         Boolean(hookEscalationId) ||
@@ -579,14 +611,21 @@ export class ControlledToolGateway {
         }
       }
 
+      const hasMatchingDbGrant =
+        this.orchestrator.hasMatchingApprovalGrant(sessionId, matchedRule, scopeKey) ||
+        Boolean(
+          resolvedImpliedByRules?.some((impliedRule) =>
+            this.orchestrator.hasMatchingApprovalGrant(sessionId, impliedRule, scopeKey),
+          ),
+        );
+      // Bounded TTL grants rely strictly on SQLite `approval_grants` so `expiresAt` expiry
+      // and instant owner revocation take effect immediately with zero stale in-memory bypass.
+      const hasInMemoryGrant =
+        resolvedGrantTtlMs === undefined && this.sessionAllowedL2.has(sessionKey);
       const hasCachedGrant =
-        overrideAllowsL1 ||
-        (!effectiveDenyAllowSession &&
-          (this.sessionAllowedL2.has(sessionKey) ||
-            this.orchestrator.hasMatchingApprovalGrant(sessionId, matchedRule, scopeKey)));
+        overrideAllowsL1 || (!effectiveDenyAllowSession && (hasInMemoryGrant || hasMatchingDbGrant));
 
       if (!hasCachedGrant) {
-        approvalId = `hub_appr_${randomUUID().replaceAll("-", "").slice(0, 12)}`;
         const safeSummary = redactSecrets(details.summary);
         const safeCommandPreview =
           typeof details.commandPreview === "string"
@@ -599,57 +638,22 @@ export class ControlledToolGateway {
             : undefined;
         const safeRawInput = redactUnknownPayload(args);
 
-        const decision = await new Promise<ApprovalDecision>((resolve) => {
-          const timer = setTimeout(() => {
-            this.pendingApprovals.delete(approvalId!);
-            try {
-              this.orchestrator.resolveApproval({
-                approvalId: approvalId!,
-                sessionId,
-                decision: "reject",
-                resolvedBy: "system:timeout",
-                reason: "timeout",
-                dispatchToNode: false,
-              });
-            } catch {
-              // Session may already be closed/deleted
-            }
-            resolve("reject");
-          }, this.approvalTimeoutMs);
-          timer.unref?.();
-
-          this.pendingApprovals.set(approvalId!, {
-            approvalId: approvalId!,
-            sessionId,
-            resolve,
-            timer,
-          });
-
-          const createdAt = Date.now();
-          const activeRunId =
-            this.orchestrator.getActiveJobRunId(sessionId) ?? `hub_tool_${approvalId!}`;
-          this.orchestrator.recordApprovalRequest({
-            approvalId: approvalId!,
-            sessionId,
-            runId: activeRunId,
-            generation: sess.generation,
-            source: "hub_controlled_tool",
-            level: "L2",
-            toolName,
-            summary: safeSummary,
-            ...(safeCommandPreview !== undefined ? { commandPreview: safeCommandPreview } : {}),
-            matchedRule,
-            ...(matchedSnippet ? { matchedSnippet } : {}),
-            denyAllowSession: effectiveDenyAllowSession,
-            riskTier,
-            grantScopeHint,
-            rawInput: safeRawInput,
-            createdAt,
-            expiresAt: createdAt + this.approvalTimeoutMs,
-          });
+        const approvalResult = await this.requestDirectL2Approval({
+          sessionId,
+          toolName,
+          summary: safeSummary,
+          ...(safeCommandPreview !== undefined ? { commandPreview: safeCommandPreview } : {}),
+          matchedRule,
+          ...(matchedSnippet ? { matchedSnippet } : {}),
+          denyAllowSession: effectiveDenyAllowSession,
+          riskTier,
+          grantScopeHint,
+          ...(resolvedGrantTtlMs !== undefined ? { grantTtlMs: resolvedGrantTtlMs } : {}),
+          rawInput: safeRawInput,
         });
+        approvalId = approvalResult.approvalId;
 
-        if (decision === "reject") {
+        if (approvalResult.decision === "reject") {
           const rejectErr = `L2_APPROVAL_REJECTED: Owner rejected Hub-controlled tool "${toolName}"`;
           this.hooks?.dispatchObserver("after_tool_call", {
             sessionId,
@@ -669,8 +673,10 @@ export class ControlledToolGateway {
           };
         }
         if (
-          (decision === "allow_session" || decision === "allow_tree") &&
-          !effectiveDenyAllowSession
+          (approvalResult.decision === "allow_session" ||
+            approvalResult.decision === "allow_tree") &&
+          !effectiveDenyAllowSession &&
+          resolvedGrantTtlMs === undefined
         ) {
           this.sessionAllowedL2.add(sessionKey);
         }
@@ -716,6 +722,100 @@ export class ControlledToolGateway {
       });
       return { ok: false, error: errMsg, approvalId };
     }
+  }
+
+  /**
+   * Synchronously suspends execution via a Hub `approval_req` until the owner approves or rejects
+   * (or the approval timeout fires). Used both by standard `invokeTool` L2 gating and by mid-execution
+   * live Hard L2 escalations (e.g. Mobile CUA `POLICY_ESCALATION_REQUIRED` on sensitive app shift).
+   */
+  public async requestDirectL2Approval(params: {
+    sessionId: string;
+    toolName: string;
+    summary: string;
+    commandPreview?: string;
+    matchedRule: string;
+    matchedSnippet?: string;
+    denyAllowSession: boolean;
+    riskTier?: ApprovalRiskTier;
+    grantScopeHint?: string;
+    grantTtlMs?: number;
+    rawInput?: unknown;
+  }): Promise<{ approvalId: string; decision: ApprovalDecision }> {
+    const sess = this.orchestrator.getSession(params.sessionId);
+    if (!sess) {
+      throw new Error(`SESSION_NOT_FOUND: ${params.sessionId}`);
+    }
+    const effectiveDeny = params.denyAllowSession || isHardL2Rule(params.matchedRule);
+    const effectiveRiskTier: ApprovalRiskTier =
+      effectiveDeny ? "hard_l2" : (params.riskTier ?? "soft_l2");
+    const approvalId = `hub_appr_${randomUUID().replaceAll("-", "").slice(0, 12)}`;
+    const safeSummary = redactSecrets(params.summary);
+    const safeCommandPreview =
+      typeof params.commandPreview === "string"
+        ? redactSecrets(params.commandPreview).slice(0, 400)
+        : undefined;
+    const safeSnippet =
+      typeof params.matchedSnippet === "string" && params.matchedSnippet.trim().length > 0
+        ? redactSecrets(params.matchedSnippet.trim()).slice(0, 240)
+        : undefined;
+    const safeRawInput =
+      params.rawInput !== undefined ? redactUnknownPayload(params.rawInput) : undefined;
+
+    const decision = await new Promise<ApprovalDecision>((resolve) => {
+      const timer = setTimeout(() => {
+        this.pendingApprovals.delete(approvalId);
+        try {
+          this.orchestrator.resolveApproval({
+            approvalId,
+            sessionId: params.sessionId,
+            decision: "reject",
+            resolvedBy: "system:timeout",
+            reason: "timeout",
+            dispatchToNode: false,
+          });
+        } catch {
+          // Session may already be closed/deleted
+        }
+        resolve("reject");
+      }, this.approvalTimeoutMs);
+      timer.unref?.();
+
+      this.pendingApprovals.set(approvalId, {
+        approvalId,
+        sessionId: params.sessionId,
+        resolve,
+        timer,
+      });
+
+      const createdAt = Date.now();
+      const activeRunId =
+        this.orchestrator.getActiveJobRunId(params.sessionId) ?? `hub_tool_${approvalId}`;
+      this.orchestrator.recordApprovalRequest({
+        approvalId,
+        sessionId: params.sessionId,
+        runId: activeRunId,
+        generation: sess.generation,
+        source: "hub_controlled_tool",
+        level: "L2",
+        toolName: params.toolName,
+        summary: safeSummary,
+        ...(safeCommandPreview !== undefined ? { commandPreview: safeCommandPreview } : {}),
+        matchedRule: params.matchedRule,
+        ...(safeSnippet ? { matchedSnippet: safeSnippet } : {}),
+        denyAllowSession: effectiveDeny,
+        riskTier: effectiveRiskTier,
+        ...(params.grantScopeHint ? { grantScopeHint: params.grantScopeHint } : {}),
+        ...(!effectiveDeny && params.grantTtlMs !== undefined
+          ? { grantTtlMs: params.grantTtlMs }
+          : {}),
+        ...(safeRawInput !== undefined ? { rawInput: safeRawInput } : {}),
+        createdAt,
+        expiresAt: createdAt + this.approvalTimeoutMs,
+      });
+    });
+
+    return { approvalId, decision };
   }
 
   public getMcpSessionReadiness(

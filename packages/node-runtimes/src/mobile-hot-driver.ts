@@ -1,10 +1,11 @@
 import { spawn } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   isLoopbackMobileHost,
   type MobileCuaDeviceInfo,
+  type MobileCuaDeviceTransport,
   type MobileCuaImageSize,
   type MobileCuaScreenSize,
 } from "@nous/protocol";
@@ -174,6 +175,298 @@ export function assertSafeMobileOpenUrl(rawUrl: string): string {
     );
   }
   return trimmed;
+}
+
+/**
+ * WebDriver Unicode PUA keycodes accepted by iOS WebDriverAgent `/wda/keys`.
+ */
+export const WDA_WEBDRIVER_KEYCODES: Readonly<Record<string, string>> = Object.freeze({
+  backspace: "\uE003",
+  delete: "\uE003",
+  tab: "\uE004",
+  clear: "\uE005",
+  return: "\uE006",
+  enter: "\uE007",
+  escape: "\uE00C",
+  esc: "\uE00C",
+  space: " ",
+  left: "\uE012",
+  up: "\uE013",
+  right: "\uE014",
+  down: "\uE015",
+  forward_delete: "\uE017",
+});
+
+export type MobileImageTranscodeFn = (
+  data: Buffer,
+  mimeType: "image/png" | "image/jpeg",
+  opts: {
+    format: "jpeg" | "png";
+    quality?: number;
+    maxWidth?: number;
+    timeoutMs?: number;
+    signal?: AbortSignal;
+  },
+) => Promise<{ data: Buffer; mimeType: "image/png" | "image/jpeg" } | null>;
+
+/**
+ * Cross-platform best-effort image transcoding & resizing using host-installed CLI tools
+ * (`sips` on macOS, `magick` / `convert` / `ffmpeg` / `python3` Pillow across Linux/Windows/macOS),
+ * with zero shell interpolation and unconditional temporary directory cleanup.
+ */
+export async function transcodeMobileImageWithHostTool(
+  data: Buffer,
+  sourceMimeType: "image/png" | "image/jpeg",
+  opts: {
+    format: "jpeg" | "png";
+    quality?: number;
+    maxWidth?: number;
+    timeoutMs?: number;
+    signal?: AbortSignal;
+    platform?: NodeJS.Platform;
+    findOnPath?: (bin: string) => string | null;
+    runSubprocess?: typeof runSafeMobileSubprocess;
+  },
+): Promise<{ data: Buffer; mimeType: "image/png" | "image/jpeg" } | null> {
+  const platform = opts.platform ?? process.platform;
+  const findBin = opts.findOnPath ?? findExecutableOnPath;
+  const runSub = opts.runSubprocess ?? runSafeMobileSubprocess;
+  const timeoutMs = opts.timeoutMs ?? 10_000;
+  const clampedQuality =
+    typeof opts.quality === "number" && Number.isFinite(opts.quality)
+      ? Math.max(30, Math.min(95, Math.round(opts.quality)))
+      : 78;
+  const targetWidth =
+    typeof opts.maxWidth === "number" && Number.isFinite(opts.maxWidth) && opts.maxWidth > 0
+      ? Math.round(opts.maxWidth)
+      : undefined;
+
+  const workDir = realpathSync(mkdtempSync(join(tmpdir(), "nous-mobile-img-")));
+  const inExt = sourceMimeType === "image/jpeg" ? "jpg" : "png";
+  const outExt = opts.format === "jpeg" ? "jpg" : "png";
+  const inPath = join(workDir, `in.${inExt}`);
+  const outPath = join(workDir, `out.${outExt}`);
+  const outMime: "image/png" | "image/jpeg" = opts.format === "jpeg" ? "image/jpeg" : "image/png";
+
+  try {
+    writeFileSync(inPath, data);
+
+    // 1. macOS native `sips`
+    if (platform === "darwin") {
+      const sipsBin = findBin("sips");
+      if (sipsBin) {
+        const args: string[] = ["-s", "format", opts.format];
+        if (opts.format === "jpeg") {
+          args.push("-s", "formatOptions", String(clampedQuality));
+        }
+        if (targetWidth !== undefined) {
+          args.push("--resampleWidth", String(targetWidth));
+        }
+        args.push(inPath, "--out", outPath);
+        const res = await runSub(sipsBin, args, { timeoutMs, signal: opts.signal }).catch(() => null);
+        if (res && res.exitCode === 0 && existsSync(outPath)) {
+          const buf = readFileSync(outPath);
+          if (buf.byteLength > 0) return { data: buf, mimeType: outMime };
+        }
+      }
+    }
+
+    // 2. ImageMagick (`magick` or `convert`)
+    const magickBin = findBin("magick") ?? (platform !== "win32" ? findBin("convert") : null);
+    if (magickBin) {
+      const args: string[] = [inPath];
+      if (targetWidth !== undefined) {
+        args.push("-resize", `${targetWidth}x>`);
+      }
+      if (opts.format === "jpeg") {
+        args.push("-quality", String(clampedQuality), `jpeg:${outPath}`);
+      } else {
+        args.push(`png:${outPath}`);
+      }
+      const res = await runSub(magickBin, args, { timeoutMs, signal: opts.signal }).catch(() => null);
+      if (res && res.exitCode === 0 && existsSync(outPath)) {
+        const buf = readFileSync(outPath);
+        if (buf.byteLength > 0) return { data: buf, mimeType: outMime };
+      }
+    }
+
+    // 3. `ffmpeg`
+    const ffmpegBin = findBin("ffmpeg");
+    if (ffmpegBin) {
+      const args: string[] = ["-y", "-loglevel", "error", "-i", inPath];
+      if (targetWidth !== undefined) {
+        args.push("-vf", `scale='min(${targetWidth},iw)':-2`);
+      }
+      if (opts.format === "jpeg") {
+        // Map JPEG quality 30..95 -> ffmpeg qscale 2..20 (lower is higher quality)
+        const qscale = Math.max(2, Math.min(20, Math.round(2 + ((95 - clampedQuality) / 65) * 18)));
+        args.push("-frames:v", "1", "-q:v", String(qscale), outPath);
+      } else {
+        args.push("-frames:v", "1", outPath);
+      }
+      const res = await runSub(ffmpegBin, args, { timeoutMs, signal: opts.signal }).catch(() => null);
+      if (res && res.exitCode === 0 && existsSync(outPath)) {
+        const buf = readFileSync(outPath);
+        if (buf.byteLength > 0) return { data: buf, mimeType: outMime };
+      }
+    }
+
+    // 4. `python3` + Pillow (safe argv, zero shell interpolation)
+    const pythonBin = findBin("python3");
+    if (pythonBin) {
+      const pyScript = [
+        "import sys",
+        "from PIL import Image",
+        "inp, outp, fmt, q, maxw = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4]), int(sys.argv[5])",
+        "im = Image.open(inp)",
+        "if maxw > 0 and im.width > maxw:",
+        "    nh = max(1, round(im.height * maxw / im.width))",
+        "    im = im.resize((maxw, nh), Image.Resampling.LANCZOS)",
+        "if fmt == 'jpeg':",
+        "    if im.mode not in ('RGB', 'L'): im = im.convert('RGB')",
+        "    im.save(outp, format='JPEG', quality=q, optimize=True)",
+        "else:",
+        "    im.save(outp, format='PNG', optimize=True)",
+      ].join("\n");
+      const res = await runSub(
+        pythonBin,
+        ["-c", pyScript, inPath, outPath, opts.format, String(clampedQuality), String(targetWidth ?? 0)],
+        { timeoutMs, signal: opts.signal },
+      ).catch(() => null);
+      if (res && res.exitCode === 0 && existsSync(outPath)) {
+        const buf = readFileSync(outPath);
+        if (buf.byteLength > 0) return { data: buf, mimeType: outMime };
+      }
+    }
+
+    return null;
+  } finally {
+    try {
+      rmSync(workDir, { recursive: true, force: true });
+    } catch {
+      // ignore temp cleanup errors
+    }
+  }
+}
+
+/**
+ * Shared cross-platform screenshot formatter and progressive `<= 512 KiB` JPEG compactor
+ * honoring `format`, `quality`, `maxWidth`, and `inlineImage` across Android (`adb_wire` &
+ * `android_hot_http`), iOS WDA (`ios_wda_http`), and HarmonyOS (`harmony_hdc`).
+ */
+export async function compactMobileScreenshotBuffer(
+  rawData: Buffer,
+  rawMimeType: "image/png" | "image/jpeg",
+  opts: {
+    format?: "jpeg" | "png";
+    quality?: number;
+    maxWidth?: number;
+    inlineImage?: boolean;
+    maxInlineBytes?: number;
+    timeoutMs?: number;
+    signal?: AbortSignal;
+    transcode?: MobileImageTranscodeFn;
+  } = {},
+): Promise<{
+  data: Buffer;
+  mimeType: "image/png" | "image/jpeg";
+  rawImageSizePx?: MobileCuaImageSize;
+}> {
+  const rawImageSizePx = inspectMobileImageDimensions(rawData, rawMimeType);
+  const requestedFormat = opts.format ?? (rawMimeType === "image/jpeg" ? "jpeg" : "png");
+  const allowInlineCompaction = opts.inlineImage !== false;
+  const maxInlineBytes = Math.max(
+    64 * 1024,
+    opts.maxInlineBytes ?? MOBILE_CUA_INLINE_IMAGE_MAX_BYTES,
+  );
+  const requestedMaxWidth =
+    typeof opts.maxWidth === "number" && Number.isFinite(opts.maxWidth) && opts.maxWidth > 0
+      ? Math.round(opts.maxWidth)
+      : undefined;
+  const requestedQuality =
+    typeof opts.quality === "number" && Number.isFinite(opts.quality)
+      ? Math.max(30, Math.min(95, Math.round(opts.quality)))
+      : undefined;
+
+  const transcode: MobileImageTranscodeFn =
+    opts.transcode ??
+    ((buf, mime, tOpts) =>
+      transcodeMobileImageWithHostTool(buf, mime, {
+        ...tOpts,
+        timeoutMs: opts.timeoutMs,
+        signal: opts.signal,
+      }));
+
+  let currentData = rawData;
+  let currentMime = rawMimeType;
+
+  const needsResize =
+    requestedMaxWidth !== undefined &&
+    (rawImageSizePx ? rawImageSizePx.width > requestedMaxWidth : true);
+  const needsFormatConvert =
+    (requestedFormat === "jpeg" && rawMimeType !== "image/jpeg") ||
+    (requestedFormat === "png" && rawMimeType !== "image/png");
+
+  if (needsFormatConvert || needsResize || (requestedFormat === "jpeg" && requestedQuality !== undefined)) {
+    const transformed = await transcode(rawData, rawMimeType, {
+      format: requestedFormat,
+      ...(requestedFormat === "jpeg" ? { quality: requestedQuality ?? 80 } : {}),
+      ...(needsResize ? { maxWidth: requestedMaxWidth } : {}),
+      timeoutMs: opts.timeoutMs,
+      signal: opts.signal,
+    }).catch(() => null);
+    if (transformed && transformed.data.byteLength > 0) {
+      currentData = transformed.data;
+      currentMime = transformed.mimeType;
+    }
+  }
+
+  // Progressive <= 512 KiB JPEG compaction when inlineImage is enabled (default true)
+  if (allowInlineCompaction && currentData.byteLength > maxInlineBytes) {
+    const rawWidth = rawImageSizePx?.width;
+    const capWidth = (target: number): number | undefined => {
+      const bounded =
+        requestedMaxWidth !== undefined ? Math.min(requestedMaxWidth, target) : target;
+      if (rawWidth !== undefined) {
+        return rawWidth > bounded ? bounded : undefined;
+      }
+      return bounded;
+    };
+    const attempts: Array<{ maxW: number; quality: number }> = [
+      { maxW: requestedMaxWidth ?? 900, quality: requestedQuality ?? 78 },
+      { maxW: 720, quality: Math.min(requestedQuality ?? 70, 68) },
+      { maxW: 540, quality: 55 },
+      { maxW: 420, quality: 45 },
+    ];
+    let bestData = currentData;
+    let bestMime = currentMime;
+    for (const attempt of attempts) {
+      const compacted = await transcode(rawData, rawMimeType, {
+        format: "jpeg",
+        quality: attempt.quality,
+        maxWidth: capWidth(attempt.maxW),
+        timeoutMs: opts.timeoutMs,
+        signal: opts.signal,
+      }).catch(() => null);
+      if (compacted && compacted.data.byteLength > 0) {
+        if (bestMime !== "image/jpeg" || compacted.data.byteLength < bestData.byteLength) {
+          bestData = compacted.data;
+          bestMime = compacted.mimeType;
+        }
+        if (compacted.data.byteLength <= maxInlineBytes) {
+          break;
+        }
+      }
+    }
+    currentData = bestData;
+    currentMime = bestMime;
+  }
+
+  return {
+    data: currentData,
+    mimeType: currentMime,
+    ...(rawImageSizePx ? { rawImageSizePx } : {}),
+  };
 }
 
 export interface LoopbackHttpClientOptions {
@@ -494,6 +787,44 @@ export class WdaHttpClient {
     opts?: { timeoutMs?: number; signal?: AbortSignal },
   ): Promise<void> {
     await this.withSessionRequest("/wda/keys", "POST", { value: Array.from(text) }, opts);
+  }
+
+  /**
+   * Sends a named key or single character via WebDriverAgent, translating special key names
+   * (`backspace`, `escape`, `tab`, `enter`, `return`, arrows) into W3C WebDriver PUA keycodes
+   * instead of typing literal words.
+   */
+  public async pressKey(
+    rawKey: string,
+    opts?: { timeoutMs?: number; signal?: AbortSignal },
+  ): Promise<void> {
+    const trimmed = rawKey.trim();
+    const lower = trimmed.toLowerCase();
+    if (!trimmed) {
+      throw new MobileCuaError("UNSUPPORTED_ACTION", "WDA pressKey requires a non-empty key");
+    }
+    if (lower === "home") {
+      await this.pressButton("home", opts);
+      return;
+    }
+    if (lower === "volume_up" || lower === "volumeup") {
+      await this.pressButton("volumeUp", opts);
+      return;
+    }
+    if (lower === "volume_down" || lower === "volumedown") {
+      await this.pressButton("volumeDown", opts);
+      return;
+    }
+    const mapped = WDA_WEBDRIVER_KEYCODES[lower];
+    if (mapped !== undefined) {
+      await this.withSessionRequest("/wda/keys", "POST", { value: [mapped] }, opts);
+      return;
+    }
+    if ([...trimmed].length === 1) {
+      await this.withSessionRequest("/wda/keys", "POST", { value: [trimmed] }, opts);
+      return;
+    }
+    throw new MobileCuaError("UNSUPPORTED_ACTION", `Unknown iOS WDA key "${rawKey}"`);
   }
 
   public async pressButton(
@@ -918,6 +1249,7 @@ export class IosCliAdapter {
           name,
           platform: "ios",
           kind: "simulator",
+          transport: "simulator",
           state: isBooted ? "booted" : "offline",
           ...(osVersion ? { osVersion } : {}),
           driver: "ios_simctl",
@@ -963,15 +1295,36 @@ export class IosCliAdapter {
           (typeof dev.identifier === "string" && dev.identifier.trim()) ||
           "";
         if (!udid) continue;
-        const transport = String(cp.tunnelState ?? cp.pairingState ?? "").toLowerCase();
-        const isOnline = transport === "connected" || transport === "paired";
+        const tunnelState =
+          typeof cp.tunnelState === "string" ? cp.tunnelState.trim().toLowerCase() : "";
+        const pairingState =
+          typeof cp.pairingState === "string" ? cp.pairingState.trim().toLowerCase() : "";
+        const transportType =
+          typeof cp.transportType === "string" ? cp.transportType.trim().toLowerCase() : "";
+        const isOnline =
+          tunnelState === "connected" ||
+          (!tunnelState &&
+            pairingState === "paired" &&
+            (transportType === "wired" || transportType === "usb" || transportType === "localnetwork"));
+        const state: MobileCuaDeviceInfo["state"] = isOnline
+          ? "online"
+          : pairingState === "unpaired"
+            ? "unauthorized"
+            : "offline";
         if (!isOnline && !opts?.includeOffline) continue;
+        const deviceTransport: MobileCuaDeviceTransport =
+          transportType === "localnetwork" || transportType === "wifi" || transportType === "wireless"
+            ? "wireless"
+            : transportType === "wired" || transportType === "usb"
+              ? "usb"
+              : "usb";
         out.push({
           deviceId: udid,
           name: typeof dp.name === "string" && dp.name.trim() ? dp.name.trim() : udid,
           platform: "ios",
           kind: "real",
-          state: isOnline ? "online" : "offline",
+          transport: deviceTransport,
+          state,
           ...(typeof dp.osVersionNumber === "string" ? { osVersion: dp.osVersionNumber } : {}),
           ...(typeof hw.marketingName === "string" ? { model: hw.marketingName } : {}),
           driver: "ios_devicectl",
@@ -1249,6 +1602,93 @@ export class IosCliAdapter {
         "DRIVER_UNAVAILABLE",
         `simctl openurl failed: ${res.stderr.trim() || `exit ${res.exitCode}`}`,
       );
+    }
+  }
+
+  /**
+   * Launches an app on a physical iOS device via native `xcrun devicectl device process launch`
+   * without requiring a loopback WDA server.
+   */
+  public async devicectlLaunchApp(
+    udid: string,
+    bundleId: string,
+    opts?: { timeoutMs?: number; signal?: AbortSignal },
+  ): Promise<void> {
+    if (!this.xcrunBin) {
+      throw new MobileCuaError("DRIVER_UNAVAILABLE", "xcrun devicectl is unavailable on this host");
+    }
+    const res = await this.runSubprocess(
+      this.xcrunBin,
+      ["devicectl", "device", "process", "launch", "--device", udid, bundleId],
+      { timeoutMs: opts?.timeoutMs ?? 15_000, signal: opts?.signal },
+    );
+    if (res.exitCode !== 0) {
+      throw new MobileCuaError(
+        "DRIVER_UNAVAILABLE",
+        `devicectl process launch failed: ${res.stderr.trim() || res.stdout.trim() || `exit ${res.exitCode}`}`,
+      );
+    }
+  }
+
+  /**
+   * Terminates a running app on a physical iOS device via `xcrun devicectl device info processes`
+   * + `xcrun devicectl device process terminate --device <udid> --pid <pid>`.
+   */
+  public async devicectlTerminateApp(
+    udid: string,
+    bundleId: string,
+    opts?: { timeoutMs?: number; signal?: AbortSignal },
+  ): Promise<void> {
+    if (!this.xcrunBin) {
+      throw new MobileCuaError("DRIVER_UNAVAILABLE", "xcrun devicectl is unavailable on this host");
+    }
+    const workDir = realpathSync(mkdtempSync(join(tmpdir(), "nous-devicectl-proc-")));
+    const jsonPath = join(workDir, "processes.json");
+    try {
+      const listRes = await this.runSubprocess(
+        this.xcrunBin,
+        ["devicectl", "device", "info", "processes", "--device", udid, "--json-output", jsonPath],
+        { timeoutMs: opts?.timeoutMs ?? 10_000, signal: opts?.signal },
+      );
+      if (listRes.exitCode !== 0 || !existsSync(jsonPath)) {
+        throw new MobileCuaError(
+          "DRIVER_UNAVAILABLE",
+          `devicectl info processes failed: ${listRes.stderr.trim() || listRes.stdout.trim() || `exit ${listRes.exitCode}`}`,
+        );
+      }
+      const parsed = JSON.parse(readFileSync(jsonPath, "utf8")) as {
+        result?: { runningProcesses?: Array<Record<string, unknown>> };
+      };
+      const normBundle = bundleId.trim().toLowerCase();
+      const matchingPids: number[] = [];
+      for (const proc of parsed.result?.runningProcesses ?? []) {
+        const pid = Number(proc.processIdentifier);
+        if (!Number.isInteger(pid) || pid <= 0) continue;
+        const procBundle =
+          typeof proc.bundleIdentifier === "string"
+            ? proc.bundleIdentifier.trim().toLowerCase()
+            : "";
+        const execStr =
+          typeof proc.executable === "string" ? proc.executable.trim().toLowerCase() : "";
+        if (procBundle === normBundle || (normBundle && execStr.includes(`/${normBundle}.app/`))) {
+          matchingPids.push(pid);
+        }
+      }
+      for (const pid of matchingPids) {
+        const termRes = await this.runSubprocess(
+          this.xcrunBin,
+          ["devicectl", "device", "process", "terminate", "--device", udid, "--pid", String(pid)],
+          { timeoutMs: opts?.timeoutMs ?? 10_000, signal: opts?.signal },
+        );
+        if (termRes.exitCode !== 0) {
+          throw new MobileCuaError(
+            "DRIVER_UNAVAILABLE",
+            `devicectl process terminate failed (pid=${pid}): ${termRes.stderr.trim() || termRes.stdout.trim() || `exit ${termRes.exitCode}`}`,
+          );
+        }
+      }
+    } finally {
+      rmSync(workDir, { recursive: true, force: true });
     }
   }
 

@@ -28,6 +28,7 @@ import { parseOptionalBooleanQuery } from "../desktop-cua-helpers.js";
 import {
   applyMobileCuaFlowHealPatch,
   classifyMobileCuaError,
+  discoverFleetMobileDevices,
   materializeMobileCuaScreenshot,
   scrubMobileFlowInputsFromErrorMessage,
   scrubRawMobileTextFromErrorMessage,
@@ -45,6 +46,43 @@ function mapMobileCuaRestError(err: unknown, rawSensitiveText?: string) {
 }
 
 export function registerMobileCuaRoutes(app: Hono, ctx: HubContext): void {
+  // Fleet-wide Mobile CUA device discovery across all online mobile-capable nodes
+  app.get("/api/v1/mobile/devices", async (c) => {
+    try {
+      const includeOfflineParsed = parseOptionalBooleanQuery(
+        c.req.query("includeOffline"),
+        "includeOffline",
+      );
+      if (!includeOfflineParsed.ok) {
+        return c.json({ error: "INVALID_REQUEST", message: includeOfflineParsed.message }, 400);
+      }
+      const platformRaw = c.req.query("platform")?.trim();
+      const paramsParsed = MobileCuaDevicesParamsSchema.safeParse({
+        ...(platformRaw ? { platform: platformRaw } : {}),
+        ...(includeOfflineParsed.value !== undefined
+          ? { includeOffline: includeOfflineParsed.value }
+          : {}),
+      });
+      if (!paramsParsed.success) {
+        return c.json(
+          {
+            error: "INVALID_REQUEST",
+            message: paramsParsed.error.issues
+              .map((issue) => `${issue.path.join(".") || "query"}: ${issue.message}`)
+              .join("; "),
+          },
+          400,
+        );
+      }
+      const fleet = await discoverFleetMobileDevices(ctx, paramsParsed.data);
+      return c.json(fleet);
+    } catch (err) {
+      const mapped = mapMobileCuaRestError(err);
+      if (mapped) return c.json(mapped.body, mapped.status);
+      throw err;
+    }
+  });
+
   app.get("/api/v1/nodes/:nodeId/mobile/capabilities", async (c) => {
     try {
       const nodeId = c.req.param("nodeId");
@@ -103,7 +141,13 @@ export function registerMobileCuaRoutes(app: Hono, ctx: HubContext): void {
         paramsParsed.data,
         { timeoutMs: 20_000 },
       );
-      return c.json(MobileCuaDevicesResultSchema.parse(raw));
+      const parsed = MobileCuaDevicesResultSchema.parse(raw);
+      const nodeRec = ctx.orchestrator.getNode(nodeId);
+      ctx.mobileCuaPreflightCache.routeTable.recordNodeDevices(nodeId, parsed.devices, {
+        nodeName: nodeRec?.name,
+        platformFilter: paramsParsed.data.platform,
+      });
+      return c.json(parsed);
     } catch (err) {
       const mapped = mapMobileCuaRestError(err);
       if (mapped) return c.json(mapped.body, mapped.status);

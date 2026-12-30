@@ -476,47 +476,16 @@ export async function executeMobileCuaFlow(
     while (true) {
       checkAbortAndDeadline();
 
-      if (semanticLocators.length > 0 || !pointFallback) {
+      if (semanticLocators.length > 0) {
         const { snapshot, flattened } = await getFreshSnapshot(
           firstAttempt ? Boolean(resolveOpts.forceInitialRefresh) : true,
         );
         firstAttempt = false;
         lastSnapshot = snapshot;
 
-        for (const loc of locators) {
-          if (loc.strategy === "screen_norm_point") {
-            if (resolveOpts.allowPointFallback && loc.pointNorm) {
-              return {
-                target: {
-                  kind: "point",
-                  point: { x: loc.pointNorm.x, y: loc.pointNorm.y, space: "screen_norm" },
-                  locatorDesc: formatMobileLocatorDescription(loc),
-                },
-                triedLocators,
-                lastSnapshot,
-              };
-            }
-            const node = resolveMobileSemanticLocatorInSnapshot(
-              snapshot,
-              flattened,
-              loc,
-              device.screenSize,
-            );
-            if (node) {
-              return {
-                target: {
-                  kind: "node",
-                  node,
-                  snapshotId: snapshot.snapshotId,
-                  locatorDesc: formatMobileLocatorDescription(loc),
-                },
-                triedLocators,
-                lastSnapshot,
-              };
-            }
-            continue;
-          }
-
+        // Always evaluate semantic locators first and hold `screen_norm_point` fallback
+        // until semantic locators exhaust `timeoutMs` so transient render delays never short-circuit.
+        for (const loc of semanticLocators) {
           const node = resolveMobileSemanticLocatorInSnapshot(
             snapshot,
             flattened,
@@ -550,10 +519,76 @@ export async function executeMobileCuaFlow(
           triedLocators,
           lastSnapshot,
         };
+      } else {
+        // Only `screen_norm_point` provided with `allowPointFallback: false` (e.g. read_value)
+        const { snapshot, flattened } = await getFreshSnapshot(
+          firstAttempt ? Boolean(resolveOpts.forceInitialRefresh) : true,
+        );
+        firstAttempt = false;
+        lastSnapshot = snapshot;
+        for (const loc of locators) {
+          const node = resolveMobileSemanticLocatorInSnapshot(
+            snapshot,
+            flattened,
+            loc,
+            device.screenSize,
+          );
+          if (node) {
+            return {
+              target: {
+                kind: "node",
+                node,
+                snapshotId: snapshot.snapshotId,
+                locatorDesc: formatMobileLocatorDescription(loc),
+              },
+              triedLocators,
+              lastSnapshot,
+            };
+          }
+        }
       }
 
       const leftMs = Math.min(stepDeadline - Date.now(), deadline - Date.now());
       if (leftMs <= 0) {
+        if (semanticLocators.length > 0 && pointFallback?.pointNorm) {
+          return {
+            target: {
+              kind: "point",
+              point: {
+                x: pointFallback.pointNorm.x,
+                y: pointFallback.pointNorm.y,
+                space: "screen_norm",
+              },
+              locatorDesc: formatMobileLocatorDescription(pointFallback),
+            },
+            triedLocators,
+            lastSnapshot,
+          };
+        }
+        if (semanticLocators.length > 0 && !resolveOpts.allowPointFallback && lastSnapshot) {
+          const pointNodeLoc = locators.find((l) => l.strategy === "screen_norm_point");
+          if (pointNodeLoc) {
+            const flatLast = flattenMobileTreeWithRolePaths(lastSnapshot.tree);
+            const node = resolveMobileSemanticLocatorInSnapshot(
+              lastSnapshot,
+              flatLast,
+              pointNodeLoc,
+              device.screenSize,
+            );
+            if (node) {
+              return {
+                target: {
+                  kind: "node",
+                  node,
+                  snapshotId: lastSnapshot.snapshotId,
+                  locatorDesc: formatMobileLocatorDescription(pointNodeLoc),
+                },
+                triedLocators,
+                lastSnapshot,
+              };
+            }
+          }
+        }
         return { target: null, triedLocators, lastSnapshot };
       }
       await sleepAbortable(
@@ -981,6 +1016,7 @@ export async function executeMobileCuaFlow(
           ...(parsed.screenshotMaxWidth !== undefined
             ? { maxWidth: parsed.screenshotMaxWidth }
             : {}),
+          ...(parsed.inlineImage !== undefined ? { inlineImage: parsed.inlineImage } : {}),
         }),
       );
       if (finalScreenshot.foregroundApp) {

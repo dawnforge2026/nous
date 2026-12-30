@@ -6,16 +6,25 @@ import {
   assertLoopbackMobileDriverUrl,
   assertSafeMobileOpenUrl,
   buildMobileSubprocessEnv,
+  compactMobileScreenshotBuffer,
   inferIosLogicalScreenSizeFromPhysicalPixels,
   inspectMobileImageDimensions,
   IosCliAdapter,
   MOBILE_CUA_INLINE_IMAGE_MAX_BYTES,
+  WDA_WEBDRIVER_KEYCODES,
   WdaHttpClient,
+  type MobileImageTranscodeFn,
   type SafeSubprocessResult,
 } from "./mobile-hot-driver.js";
-import { DefaultMobileCuaDriverBackend, MobileCuaBridge } from "./mobile-cua.js";
+import {
+  DefaultMobileCuaDriverBackend,
+  evaluateMobileCuaPolicy,
+  MobileCuaBridge,
+  type MobileCuaDriverBackend,
+} from "./mobile-cua.js";
+import { parseIosWdaOrIdbTree } from "./mobile-cua-tree.js";
 import { HarmonyHdcAdapter } from "./mobile-harmony-driver.js";
-import { MobileCuaPolicySchema } from "@nous/protocol";
+import { MobileCuaPolicySchema, type MobileCuaDeviceInfo } from "@nous/protocol";
 
 describe("Mobile Loopback Hot Drivers (SSRF Guard + WDA HTTP + Android Hot HTTP)", () => {
   const servers: Server[] = [];
@@ -570,6 +579,7 @@ describe("Mobile Loopback Hot Drivers (SSRF Guard + WDA HTTP + Android Hot HTTP)
         name: "Physical iPhone",
         platform: "ios",
         kind: "real",
+        transport: "usb",
         state: "online",
         osVersion: "18.4",
         model: "iPhone 16 Pro",
@@ -1032,5 +1042,369 @@ describe("Mobile Loopback Hot Drivers (SSRF Guard + WDA HTTP + Android Hot HTTP)
 
     await bridge.dispose();
     await bridgeNoIdb.dispose();
+  });
+
+  it("enforces protectedDevices immunity, dynamic deviceRules CIDR/pattern/sensitive escalation, deviceCache/stream-frame efficiency, cross-platform <= 512 KiB compaction, iOS devicectl launch/stop & WDA WebDriver keycodes", async () => {
+    // 1. Policy evaluation: protectedDevices ALWAYS wins over allowlistDevices & deviceRules CIDR/pattern
+    const cloudPhone: MobileCuaDeviceInfo = {
+      deviceId: "10.0.1.50:39123",
+      name: "Cloud Phone",
+      platform: "android",
+      kind: "real",
+      transport: "tcp",
+      state: "online",
+      foregroundApp: "com.example.demo",
+      driver: "adb_wire",
+    };
+    const personalPhone: MobileCuaDeviceInfo = {
+      deviceId: "10.0.1.99:39123",
+      name: "Personal Phone",
+      platform: "android",
+      kind: "real",
+      transport: "tcp",
+      state: "online",
+      foregroundApp: "com.example.demo",
+      driver: "adb_wire",
+    };
+    const usbUnknownPhone: MobileCuaDeviceInfo = {
+      deviceId: "USB-UNKNOWN-999",
+      name: "Unknown USB Phone",
+      platform: "android",
+      kind: "real",
+      transport: "usb",
+      state: "online",
+      foregroundApp: "com.example.demo",
+      driver: "adb_wire",
+    };
+
+    const policy = MobileCuaPolicySchema.parse({
+      enabled: true,
+      mode: "allowlist_with_l2",
+      allowRealDevices: true,
+      allowUnlistedDevices: true,
+      protectedDevices: [
+        { deviceId: "10.0.1.99:39123", action: "require_l2" },
+        { deviceId: "DENY-PERSONAL-1", action: "deny" },
+      ],
+      allowlistDevices: [{ deviceId: "10.0.1.99:39123", allowWrite: true }],
+      deviceRules: [
+        {
+          id: "cloud-tcp",
+          match: {
+            platform: "android",
+            kind: "real",
+            transport: "tcp",
+            cidr: "10.0.0.0/16",
+            portRange: [39000, 39999],
+          },
+          readDecision: "allow_l1",
+          writeDecision: "require_l2_soft",
+          sessionGrantTtlMs: 3_600_000,
+        },
+      ],
+    });
+
+    // Protected device ignores allowlistDevices & CIDR rule on BOTH read and write!
+    const protRead = evaluateMobileCuaPolicy(policy, { device: personalPhone }, "read");
+    expect(protRead).toMatchObject({
+      allowed: true,
+      policyDecision: "require_l2",
+      denyAllowSession: true,
+      approvalRuleId: "mobile_protected_device",
+      deviceProtected: true,
+    });
+    const protDeny = evaluateMobileCuaPolicy(
+      policy,
+      { device: { ...personalPhone, deviceId: "DENY-PERSONAL-1" } },
+      "read",
+    );
+    expect(protDeny).toMatchObject({
+      allowed: false,
+      reason: "DEVICE_PROTECTED",
+      policyDecision: "deny",
+      denyAllowSession: true,
+    });
+
+    // Cloud TCP device gets read allow_l1 and write Soft L2 with bounded 1h TTL
+    expect(evaluateMobileCuaPolicy(policy, { device: cloudPhone }, "read")).toMatchObject({
+      allowed: true,
+      policyDecision: "allow_l1",
+      denyAllowSession: false,
+      matchedRuleId: "cloud-tcp",
+    });
+    expect(evaluateMobileCuaPolicy(policy, { device: cloudPhone }, "write")).toMatchObject({
+      allowed: true,
+      policyDecision: "require_l2",
+      denyAllowSession: false,
+      approvalRuleId: "mobile_device_write",
+      grantTtlMs: 3_600_000,
+    });
+
+    // Sensitive foreground app (`banking`) ALWAYS escalates to Hard L2 (`mobile_sensitive_app`)
+    expect(
+      evaluateMobileCuaPolicy(
+        policy,
+        { device: { ...cloudPhone, foregroundApp: "com.chase.mobile" } },
+        "read",
+      ),
+    ).toMatchObject({
+      allowed: true,
+      policyDecision: "require_l2",
+      denyAllowSession: true,
+      approvalRuleId: "mobile_sensitive_app",
+      sensitiveCategory: "banking",
+    });
+
+    // Unknown USB real phone stays Hard L2 by default
+    expect(evaluateMobileCuaPolicy(policy, { device: usbUnknownPhone }, "write")).toMatchObject({
+      allowed: true,
+      policyDecision: "require_l2",
+      denyAllowSession: true,
+    });
+
+    // 2. deviceCache hit avoids redundant listDevices()/getForegroundApp() AND stream frames skip resolveDevice()
+    let nowMs = 10_000;
+    let listCalls = 0;
+    let fgCalls = 0;
+    const tinyPng = Buffer.from(
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+      "base64",
+    );
+    const cacheBackend: MobileCuaDriverBackend = {
+      async probeCapabilities() {
+        return {
+          available: true,
+          androidAvailable: true,
+          iosAvailable: false,
+          adbWireAvailable: true,
+          simctlAvailable: false,
+          devicectlAvailable: false,
+          idbAvailable: false,
+        };
+      },
+      async listDevices() {
+        listCalls += 1;
+        return [cloudPhone];
+      },
+      async getForegroundApp() {
+        fgCalls += 1;
+        return "com.example.demo";
+      },
+      async captureTree() {
+        return { driverUsed: "mock", foregroundApp: "com.example.demo", nodes: [] };
+      },
+      async captureScreenshot() {
+        return {
+          driverUsed: "mock",
+          foregroundApp: "com.example.demo",
+          mimeType: "image/png",
+          data: tinyPng,
+        };
+      },
+      async executeAction() {
+        return { driverUsed: "mock" };
+      },
+    };
+    const cachedBridge = new MobileCuaBridge({
+      policy: {
+        enabled: true,
+        mode: "allowlist_only",
+        allowRealDevices: true,
+        allowlistDevices: [{ deviceId: cloudPhone.deviceId, allowWrite: true }],
+      },
+      backend: cacheBackend,
+      deviceCacheTtlMs: 12_000,
+      foregroundThrottleMs: 1_500,
+      now: () => nowMs,
+    });
+
+    await cachedBridge.preflight({ deviceId: cloudPhone.deviceId, operation: "read" });
+    expect(listCalls).toBe(1);
+    expect(fgCalls).toBe(0); // listDevices already returned foregroundApp!
+
+    // Burst of actions & snapshots within cache/throttle window: ZERO extra listDevices() or getForegroundApp()!
+    await cachedBridge.snapshot({ deviceId: cloudPhone.deviceId });
+    await cachedBridge.action({ deviceId: cloudPhone.deviceId, action: "tap", point: { x: 0.5, y: 0.5, space: "screen_norm" } });
+    await cachedBridge.action({ deviceId: cloudPhone.deviceId, action: "tap", point: { x: 0.5, y: 0.5, space: "screen_norm" } });
+    expect(listCalls).toBe(1);
+    expect(fgCalls).toBe(0);
+
+    // Live stream frames MUST NEVER call listDevices()!
+    const frames: number[] = [];
+    await cachedBridge.startStream(
+      { streamId: "cache-s1", deviceId: cloudPhone.deviceId, maxFps: 15 },
+      {
+        onFrame: (f) => frames.push(f.seq),
+        onClosed: () => {},
+      },
+    );
+    expect(frames).toEqual([1]);
+    cachedBridge.ackStream("cache-s1", 1);
+    await new Promise((r) => setTimeout(r, 90));
+    expect(frames.length).toBeGreaterThanOrEqual(2);
+    expect(listCalls).toBe(1); // ZERO rescans during stream!
+    cachedBridge.stopStream("cache-s1");
+
+    // Advance past 12s TTL -> next call refreshes once
+    nowMs += 15_000;
+    await cachedBridge.preflight({ deviceId: cloudPhone.deviceId, operation: "read" });
+    expect(listCalls).toBe(2);
+    await cachedBridge.dispose();
+
+    // 3. Cross-platform <= 512 KiB compaction across Android (adb_wire & android_hot_http), iOS WDA, and HarmonyOS
+    const oversizedPng = Buffer.alloc(750 * 1024, 0x42);
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(oversizedPng, 0);
+    oversizedPng.writeUInt32BE(13, 8);
+    oversizedPng.write("IHDR", 12, "ascii");
+    oversizedPng.writeUInt32BE(1440, 16);
+    oversizedPng.writeUInt32BE(3120, 20);
+
+    const compactJpeg = Buffer.alloc(120 * 1024, 0xaa);
+    Buffer.from([0xff, 0xd8, 0xff, 0xc0, 0x00, 0x11, 0x08, 0x06, 0x40, 0x02, 0xd0]).copy(compactJpeg, 0);
+    const transcodeCalls: Array<{ format: string; maxWidth?: number; quality?: number }> = [];
+    const mockTranscode: MobileImageTranscodeFn = async (_buf, _mime, tOpts) => {
+      transcodeCalls.push({ format: tOpts.format, maxWidth: tOpts.maxWidth, quality: tOpts.quality });
+      return { data: compactJpeg, mimeType: "image/jpeg" };
+    };
+    const compactedRes = await compactMobileScreenshotBuffer(oversizedPng, "image/png", {
+      format: "png",
+      inlineImage: true,
+      transcode: mockTranscode,
+    });
+    expect(compactedRes.mimeType).toBe("image/jpeg");
+    expect(compactedRes.data.byteLength).toBeLessThanOrEqual(MOBILE_CUA_INLINE_IMAGE_MAX_BYTES);
+    expect(transcodeCalls.length).toBeGreaterThanOrEqual(1);
+
+    // 4. iOS devicectl offline/unplugged classification, native launch/terminate without WDA,
+    //    WdaHttpClient.pressKey WebDriver keycodes, and parseGenericJsonNode AXFrame string parsing
+    const devicectlCalls: string[][] = [];
+    const iosCli = new IosCliAdapter({
+      platform: "darwin",
+      xcrunBin: "/usr/bin/xcrun",
+      idbBin: null,
+      runSubprocess: async (_cmd, args): Promise<SafeSubprocessResult> => {
+        devicectlCalls.push([...args]);
+        if (args[0] === "devicectl" && args[1] === "list") {
+          const outPath = args[args.indexOf("--json-output") + 1]!;
+          writeFileSync(
+            outPath,
+            JSON.stringify({
+              result: {
+                devices: [
+                  {
+                    identifier: "u1",
+                    connectionProperties: { pairingState: "paired", tunnelState: "connected", transportType: "wired" },
+                    deviceProperties: { name: "Connected Phone" },
+                    hardwareProperties: { udid: "REAL-ONLINE", reality: "physical", platform: "iOS" },
+                  },
+                  {
+                    identifier: "u2",
+                    connectionProperties: { pairingState: "paired" }, // No tunnelState & no transportType -> unplugged/offline!
+                    deviceProperties: { name: "Unplugged Paired Phone" },
+                    hardwareProperties: { udid: "REAL-UNPLUGGED", reality: "physical", platform: "iOS" },
+                  },
+                  {
+                    identifier: "u3",
+                    connectionProperties: { pairingState: "paired", tunnelState: "disconnected", transportType: "localNetwork" },
+                    deviceProperties: { name: "Disconnected WiFi Phone" },
+                    hardwareProperties: { udid: "REAL-WIFI-OFFLINE", reality: "physical", platform: "iOS" },
+                  },
+                ],
+              },
+            }),
+            "utf8",
+          );
+          return { exitCode: 0, stdout: "", stderr: "" };
+        }
+        if (args[0] === "devicectl" && args[1] === "device" && args[2] === "info" && args[3] === "processes") {
+          const outPath = args[args.indexOf("--json-output") + 1]!;
+          writeFileSync(
+            outPath,
+            JSON.stringify({
+              result: {
+                runningProcesses: [
+                  { processIdentifier: 4321, bundleIdentifier: "com.example.iosapp" },
+                ],
+              },
+            }),
+            "utf8",
+          );
+          return { exitCode: 0, stdout: "", stderr: "" };
+        }
+        return { exitCode: 0, stdout: "", stderr: "" };
+      },
+    });
+
+    const onlineOnly = await iosCli.listDevicectlDevices({ includeOffline: false });
+    expect(onlineOnly.map((d) => d.deviceId)).toEqual(["REAL-ONLINE"]);
+    const withOffline = await iosCli.listDevicectlDevices({ includeOffline: true });
+    expect(withOffline.find((d) => d.deviceId === "REAL-UNPLUGGED")?.state).toBe("offline");
+    expect(withOffline.find((d) => d.deviceId === "REAL-WIFI-OFFLINE")).toMatchObject({
+      state: "offline",
+      transport: "wireless",
+    });
+
+    // Native devicectl launch_app & stop_app on physical iOS device without WDA
+    const iosBackend = new DefaultMobileCuaDriverBackend(
+      () => MobileCuaPolicySchema.parse({ enabled: true, allowRealDevices: true }),
+      { iosCli, harmonyHdc: new HarmonyHdcAdapter({ hdcBin: null }), transcodeImage: mockTranscode },
+    );
+    const launchRes = await iosBackend.executeAction({
+      device: onlineOnly[0]!,
+      action: "launch_app",
+      appId: "com.example.iosapp",
+    });
+    expect(launchRes.driverUsed).toBe("ios_devicectl");
+    expect(
+      devicectlCalls.some((a) => a.join(" ") === "devicectl device process launch --device REAL-ONLINE com.example.iosapp"),
+    ).toBe(true);
+    const stopRes = await iosBackend.executeAction({
+      device: onlineOnly[0]!,
+      action: "stop_app",
+      appId: "com.example.iosapp",
+    });
+    expect(stopRes.driverUsed).toBe("ios_devicectl");
+    expect(
+      devicectlCalls.some((a) => a.join(" ") === "devicectl device process terminate --device REAL-ONLINE --pid 4321"),
+    ).toBe(true);
+
+    // WDA pressKey sends WebDriver Unicode keycodes instead of literal words
+    const wdaKeyPayloads: unknown[] = [];
+    const wdaUrl = await startHttpMock((req, reply) => {
+      if (req.url === "/session") {
+        reply(200, { sessionId: "wda-sess-key", value: {} });
+        return;
+      }
+      if (req.url.endsWith("/wda/keys")) {
+        wdaKeyPayloads.push(req.body.value);
+        reply(200, { value: null });
+        return;
+      }
+      reply(200, { value: null });
+    });
+    const wda = new WdaHttpClient({ baseUrl: wdaUrl });
+    await wda.pressKey("backspace");
+    await wda.pressKey("escape");
+    await wda.pressKey("tab");
+    await wda.pressKey("enter");
+    expect(wdaKeyPayloads).toEqual([
+      [WDA_WEBDRIVER_KEYCODES.backspace],
+      [WDA_WEBDRIVER_KEYCODES.escape],
+      [WDA_WEBDRIVER_KEYCODES.tab],
+      [WDA_WEBDRIVER_KEYCODES.enter],
+    ]);
+
+    // parseGenericJsonNode wires parseAxFrameString
+    const parsedAx = parseIosWdaOrIdbTree(
+      [
+        {
+          type: "Button",
+          AXLabel: "Confirm",
+          AXFrame: "{{10, 20}, {120, 44}}",
+        },
+      ],
+      { interactiveOnly: true },
+    );
+    expect(parsedAx.tree[0]?.bounds).toEqual({ x: 10, y: 20, width: 120, height: 44 });
   });
 });

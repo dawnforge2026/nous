@@ -445,6 +445,7 @@ describe("Mobile CUA PR-2: Trajectory Compiler, 0-LLM Flow Runner, Self-Healing 
 
     // Hard lifecycle error #4: offline device throws DEVICE_OFFLINE
     mock.setDeviceState("offline");
+    bridge.invalidateDeviceCache(mock.deviceId);
     await expect(bridge.runFlow({ deviceId: mock.deviceId, flow: driftedFlow })).rejects.toMatchObject(
       { code: "DEVICE_OFFLINE" },
     );
@@ -613,6 +614,154 @@ describe("Mobile CUA PR-2: Trajectory Compiler, 0-LLM Flow Runner, Self-Healing 
       endX: 201,
       endY: 219,
     });
+
+    await bridge.dispose();
+  });
+
+  it("holds screen_norm_point fallback until semantic locators exhaust timeoutMs and forwards inlineImage on finalObserve='screenshot'", async () => {
+    let snapshotCount = 0;
+    let capturedInlineImage: boolean | undefined;
+    let tappedRef: string | undefined;
+    let tappedPoint: { x?: number; y?: number } | undefined;
+
+    const backend: MobileCuaDriverBackend = {
+      async probeCapabilities() {
+        return {
+          available: true,
+          androidAvailable: true,
+          iosAvailable: false,
+          adbWireAvailable: true,
+          simctlAvailable: false,
+          devicectlAvailable: false,
+          idbAvailable: false,
+        };
+      },
+      async listDevices() {
+        return [
+          {
+            deviceId: "emulator-5554",
+            name: "Pixel Flow",
+            platform: "android",
+            kind: "emulator",
+            transport: "emulator",
+            state: "online",
+            screenSize: { width: 1000, height: 2000 },
+            foregroundApp: "com.example.shop",
+            driver: "mock",
+          },
+        ];
+      },
+      async captureTree() {
+        snapshotCount += 1;
+        // Semantic button appears only on poll #2 (simulating render settle delay)
+        const nodes: MobileCuaElementNode[] =
+          snapshotCount >= 2
+            ? [
+                {
+                  ref: "@raw1",
+                  role: "button",
+                  resourceId: "com.example.shop:id/btn_delayed",
+                  text: "Continue",
+                  bounds: { x: 100, y: 200, width: 200, height: 100 },
+                  clickable: true,
+                  interactive: true,
+                },
+              ]
+            : [];
+        return {
+          driverUsed: "mock",
+          foregroundApp: "com.example.shop",
+          screenSize: { width: 1000, height: 2000 },
+          nodes,
+        };
+      },
+      async captureScreenshot(_dev, opts) {
+        capturedInlineImage = opts.inlineImage;
+        return {
+          driverUsed: "mock",
+          foregroundApp: "com.example.shop",
+          mimeType: "image/png",
+          data: PNG_1X1,
+        };
+      },
+      async executeAction(payload) {
+        tappedRef = payload.targetNode?.resourceId;
+        tappedPoint = { x: payload.x, y: payload.y };
+        return { driverUsed: "mock" };
+      },
+    };
+
+    const bridge = new MobileCuaBridge({
+      policy: {
+        enabled: true,
+        mode: "allowlist_only",
+        allowlistDevices: [{ deviceId: "emulator-5554", allowWrite: true }],
+      },
+      backend,
+    });
+
+    const flow: MobileCuaFlowInput = {
+      slug: "semantic-before-point",
+      version: 1,
+      title: "Semantic Before Point",
+      platform: "android",
+      inputs: [],
+      steps: [
+        {
+          id: "tap_continue",
+          op: "tap",
+          timeoutMs: 600,
+          locators: [
+            { strategy: "resource_id", resourceId: "com.example.shop:id/btn_delayed" },
+            { strategy: "screen_norm_point", pointNorm: { x: 0.9, y: 0.9 } },
+          ],
+        },
+      ],
+      assertions: [],
+    };
+
+    const res = await bridge.runFlow({
+      deviceId: "emulator-5554",
+      flow,
+      finalObserve: "screenshot",
+      inlineImage: true,
+    });
+    expect(res.status).toBe("completed");
+    expect(snapshotCount).toBeGreaterThanOrEqual(2);
+    expect(tappedRef).toBe("com.example.shop:id/btn_delayed");
+    expect(tappedPoint).toEqual({ x: 200, y: 250 });
+    expect(capturedInlineImage).toBe(true);
+
+    // When semantic locator never appears before timeoutMs, runner falls back to screen_norm_point
+    tappedRef = undefined;
+    tappedPoint = undefined;
+    const fallbackFlow: MobileCuaFlowInput = {
+      slug: "point-fallback-after-timeout",
+      version: 1,
+      title: "Point Fallback After Timeout",
+      platform: "android",
+      inputs: [],
+      steps: [
+        {
+          id: "tap_missing",
+          op: "tap",
+          timeoutMs: 180,
+          locators: [
+            { strategy: "resource_id", resourceId: "com.example.shop:id/never_exists" },
+            { strategy: "screen_norm_point", pointNorm: { x: 0.5, y: 0.25 } },
+          ],
+        },
+      ],
+      assertions: [],
+    };
+    const fbRes = await bridge.runFlow({
+      deviceId: "emulator-5554",
+      flow: fallbackFlow,
+      finalObserve: "none",
+    });
+    expect(fbRes.status).toBe("completed");
+    expect(tappedRef).toBeUndefined();
+    expect(tappedPoint).toEqual({ x: 500, y: 500 });
 
     await bridge.dispose();
   });
