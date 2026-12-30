@@ -1124,6 +1124,8 @@ describe("@nous/provider-acp", () => {
         "o3",
         "--ask-for-approval",
         "on-request",
+        "-c",
+        'approvals_reviewer="user"',
       ]);
       expect(resolveEffectiveSpawnArgs(claudeCfg, perm, policy)).toEqual([
         "--permission-mode",
