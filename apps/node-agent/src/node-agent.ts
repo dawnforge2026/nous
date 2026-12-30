@@ -399,14 +399,19 @@ export function mergeMcpServers(
 }
 
 /**
- * Merges workspace cwd, provider writable/readable state/auth dirs, and node-level sandbox allowlists
- * when an ACP turn explicitly opts into OS-level sandboxing (`useSandbox: true`).
+ * Merges workspace cwd, provider writable/readable state/auth dirs, provider IPC opt-ins,
+ * HTTP/SSE MCP server hosts, and node-level sandbox allowlists when an ACP turn explicitly
+ * opts into OS-level sandboxing (`useSandbox: true`).
  */
 export function buildTurnSandboxSpec(opts: {
   cwd: string;
   requestedAllowedDomains?: string[];
   providerAllowWriteDirs?: string[];
   providerAllowReadDirs?: string[];
+  providerAllowLocalBinding?: boolean;
+  providerAllowAllUnixSockets?: boolean;
+  providerAllowMachLookup?: string[];
+  mcpServers?: readonly McpServerConfig[];
   additionalReadDirs?: string[];
   profileRootDir?: string;
   nodeSandbox?: NodeSandboxAllowlistOptions;
@@ -440,12 +445,52 @@ export function buildTurnSandboxSpec(opts: {
     denyReadDirs.push(profileSecrets);
     denyWriteDirs.push(profileSecrets);
   }
+  const mcpHosts: string[] = [];
+  let hasLoopbackHttpMcp = false;
+  for (const srv of opts.mcpServers ?? []) {
+    if ((srv.type !== "http" && srv.type !== "sse") || typeof srv.url !== "string") continue;
+    const rawUrl = srv.url.trim();
+    if (!rawUrl) continue;
+    try {
+      const parsed = new URL(rawUrl);
+      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") continue;
+      const host = parsed.hostname.trim().toLowerCase();
+      if (!host) continue;
+      const unbracketed =
+        host.startsWith("[") && host.endsWith("]") ? host.slice(1, -1) : host;
+      // Never auto-allow cloud metadata link-local addresses
+      if (unbracketed.startsWith("169.254.") || unbracketed === "fd00:ec2::254") continue;
+      const formattedHost =
+        unbracketed.includes(":") && !host.startsWith("[") ? `[${unbracketed}]` : host;
+      mcpHosts.push(formattedHost);
+      if (
+        unbracketed === "localhost" ||
+        unbracketed === "127.0.0.1" ||
+        unbracketed === "::1" ||
+        unbracketed.startsWith("127.")
+      ) {
+        hasLoopbackHttpMcp = true;
+      }
+    } catch {
+      // ignore malformed URL
+    }
+  }
   const allowedDomains = [
     ...new Set(
-      [...(opts.requestedAllowedDomains ?? []), ...(opts.nodeSandbox?.allowedDomains ?? [])]
+      [
+        ...(opts.requestedAllowedDomains ?? []),
+        ...(opts.nodeSandbox?.allowedDomains ?? []),
+        ...mcpHosts,
+      ]
         .map((d) => d.trim())
         .filter(Boolean),
     ),
+  ];
+  const allowLocalBinding =
+    opts.providerAllowLocalBinding === true || hasLoopbackHttpMcp ? true : undefined;
+  const allowAllUnixSockets = opts.providerAllowAllUnixSockets === true ? true : undefined;
+  const allowMachLookup = [
+    ...new Set((opts.providerAllowMachLookup ?? []).map((s) => s.trim()).filter(Boolean)),
   ];
   return {
     allowWriteDirs,
@@ -453,6 +498,9 @@ export function buildTurnSandboxSpec(opts: {
     ...(denyReadDirs.length > 0 ? { denyReadDirs } : {}),
     ...(denyWriteDirs.length > 0 ? { denyWriteDirs } : {}),
     allowedDomains,
+    ...(allowLocalBinding ? { allowLocalBinding } : {}),
+    ...(allowAllUnixSockets ? { allowAllUnixSockets } : {}),
+    ...(allowMachLookup.length > 0 ? { allowMachLookup } : {}),
   };
 }
 
@@ -2452,6 +2500,10 @@ export class NodeAgent {
                 requestedAllowedDomains: parsed.allowedDomains,
                 providerAllowWriteDirs: adapter.sandboxAllowWriteDirs,
                 providerAllowReadDirs: adapter.sandboxAllowReadDirs,
+                providerAllowLocalBinding: adapter.sandboxAllowLocalBinding,
+                providerAllowAllUnixSockets: adapter.sandboxAllowAllUnixSockets,
+                providerAllowMachLookup: adapter.sandboxAllowMachLookup,
+                mcpServers: mergedMcpServers,
                 additionalReadDirs: parsed.additionalReadDirs,
                 profileRootDir: this.profileRootDir,
                 nodeSandbox: this.sandboxPolicy,
@@ -3228,6 +3280,10 @@ export class NodeAgent {
                   requestedAllowedDomains: parsed.allowedDomains,
                   providerAllowWriteDirs: adapter.sandboxAllowWriteDirs,
                   providerAllowReadDirs: adapter.sandboxAllowReadDirs,
+                  providerAllowLocalBinding: adapter.sandboxAllowLocalBinding,
+                  providerAllowAllUnixSockets: adapter.sandboxAllowAllUnixSockets,
+                  providerAllowMachLookup: adapter.sandboxAllowMachLookup,
+                  mcpServers: mergedMcpServers,
                   additionalReadDirs: effectiveAdditionalReadDirs,
                   profileRootDir: this.profileRootDir,
                   nodeSandbox: this.sandboxPolicy,

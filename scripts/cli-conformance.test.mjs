@@ -742,6 +742,40 @@ describe("cli-conformance harness unit tests", () => {
       assert.equal(claudeResolved.configs.length, 1);
       assert.equal(claudeResolved.configs[0].command, process.execPath);
       assert.equal(claudeResolved.configs[0].args[0], fakeClaudeCli);
+
+      // 4. Raw-command branch mirrors sandboxAllowWriteDirs into sandboxAllowReadDirs and defaults AGY IPC flags
+      const rawAgyWriteDir = join(dir, "agy-gemini-state");
+      const rawResolved = await resolveProviderLaunchConfigs({
+        requestedProviders: ["agy-acp", "codex-acp"],
+        providerConfigs: {
+          "agy-acp": {
+            command: process.execPath,
+            args: [fakeClaudeCli],
+            sandboxAllowWriteDirs: [rawAgyWriteDir],
+          },
+          "codex-acp": {
+            command: process.execPath,
+            args: [fakeClaudeCli],
+            sandboxAllowWriteDirs: [join(dir, "codex-state")],
+            sandboxAllowLocalBinding: true,
+            sandboxAllowAllUnixSockets: false,
+            sandboxAllowMachLookup: ["com.example.service"],
+          },
+        },
+        lookupExecutable: () => null,
+      });
+      const rawAgy = rawResolved.configs.find((c) => c.id === "agy-acp");
+      assert.deepEqual(rawAgy?.sandboxAllowWriteDirs, [rawAgyWriteDir]);
+      assert.deepEqual(rawAgy?.sandboxAllowReadDirs, [rawAgyWriteDir]);
+      assert.equal(rawAgy?.sandboxAllowLocalBinding, true);
+      assert.equal(rawAgy?.sandboxAllowAllUnixSockets, true);
+      assert.ok(Array.isArray(rawAgy?.sandboxAllowMachLookup) && rawAgy.sandboxAllowMachLookup.includes("com.apple.SecurityServer"));
+
+      const rawCodex = rawResolved.configs.find((c) => c.id === "codex-acp");
+      assert.deepEqual(rawCodex?.sandboxAllowReadDirs, [join(dir, "codex-state")]);
+      assert.equal(rawCodex?.sandboxAllowLocalBinding, true);
+      assert.equal(rawCodex?.sandboxAllowAllUnixSockets, false);
+      assert.deepEqual(rawCodex?.sandboxAllowMachLookup, ["com.example.service"]);
     } finally {
       rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     }

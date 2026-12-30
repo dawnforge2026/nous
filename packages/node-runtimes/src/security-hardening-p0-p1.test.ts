@@ -1,7 +1,7 @@
 import { execFileSync, spawn } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { WebSocketServer } from "ws";
 import { buildDefaultProfileConfig } from "@nous/protocol";
@@ -9,7 +9,9 @@ import {
   BrowserBridge,
   BrowserGuardError,
   CodexAppServerQuotaAdapter,
+  computeSandboxedNoProxy,
   defaultSensitiveReadDenylist,
+  deriveSandboxParentProxyFromEnv,
   downloadAndVerifyReleaseBundle,
   executeLifecycleOperation,
   findExtractedFiles,
@@ -438,7 +440,7 @@ describe("@nous/node-runtimes P0/P1 security & reliability hardening", () => {
       expect(defaultClaudeCfg.denyRead).not.toContain(join(home, ".claude"));
       expect(defaultClaudeCfg.denyRead).toContain(join(home, ".codex"));
 
-      // Adversarial broad or secret allowReadDirs MUST be rejected
+      // Adversarial broad or secret allowReadDirs MUST be rejected (only `~/.nous/tools` default carve-out remains)
       const adversarial = resolveSandboxFilesystemConfig(
         {
           allowWriteDirs: [workspace],
@@ -456,9 +458,10 @@ describe("@nous/node-runtimes P0/P1 security & reliability hardening", () => {
         },
         home,
       );
-      expect(adversarial.allowRead).toEqual([]);
+      expect(adversarial.allowRead).toEqual([join(home, ".nous", "tools")]);
       expect(adversarial.denyRead).toContain(join(home, ".ssh"));
       expect(adversarial.denyRead).toContain(join(home, ".aws"));
+      expect(adversarial.denyRead).toContain(join(home, ".nous", "secrets"));
       expect(adversarial.denyRead).toContain(join(home, ".nous-profiles"));
     });
 
@@ -533,7 +536,9 @@ describe("@nous/node-runtimes P0/P1 security & reliability hardening", () => {
           },
           home,
         );
-        expect(res.allowRead, `must refuse carve-out for ${badPath}`).toEqual([]);
+        expect(res.allowRead, `must refuse carve-out for ${badPath}`).toEqual([
+          join(home, ".nous", "tools"),
+        ]);
       }
 
       // 4. Symlinks planted inside ~/.nous-profiles/<p>/bots/<bot> targeting secrets, ~/.ssh, profile root,
@@ -559,9 +564,15 @@ describe("@nous/node-runtimes P0/P1 security & reliability hardening", () => {
             { allowWriteDirs: [], allowReadDirs: [evilLink] },
             home,
           );
-          expect(viaCwd.allowRead, `cwd symlink blocked: ${evilLink}`).toEqual([]);
-          expect(viaWrite.allowRead, `allowWriteDirs symlink blocked: ${evilLink}`).toEqual([]);
-          expect(viaRead.allowRead, `allowReadDirs symlink blocked: ${evilLink}`).toEqual([]);
+          expect(viaCwd.allowRead, `cwd symlink blocked: ${evilLink}`).toEqual([
+            join(home, ".nous", "tools"),
+          ]);
+          expect(viaWrite.allowRead, `allowWriteDirs symlink blocked: ${evilLink}`).toEqual([
+            join(home, ".nous", "tools"),
+          ]);
+          expect(viaRead.allowRead, `allowReadDirs symlink blocked: ${evilLink}`).toEqual([
+            join(home, ".nous", "tools"),
+          ]);
         }
       }
 
@@ -585,6 +596,222 @@ describe("@nous/node-runtimes P0/P1 security & reliability hardening", () => {
         }
       } finally {
         prepared.cleanup();
+      }
+    });
+
+    it("carves ~/.nous/tools into allowRead and specific srt TMPDIR into allowWrite while keeping ~/.nous/secrets denied and broad /tmp read-only", () => {
+      const home = makeDir("nous-sandbox-tools-tmp");
+      const workspace = join(home, "workspace");
+      mkdirSync(workspace, { recursive: true });
+
+      // 1. Default TMPDIR -> /tmp/claude added to allowWrite, ~/.nous/tools added to allowRead
+      const defaultCfg = resolveSandboxFilesystemConfig({ allowWriteDirs: [workspace] }, home, {});
+      expect(defaultCfg.allowRead).toContain(join(home, ".nous", "tools"));
+      expect(defaultCfg.denyRead).toContain(join(home, ".nous"));
+      expect(defaultCfg.denyRead).toContain(join(home, ".nous", "secrets"));
+      expect(defaultCfg.allowWrite).toContain(resolve("/tmp/claude"));
+      expect(defaultCfg.allowWrite).not.toContain(resolve("/tmp"));
+      expect(defaultCfg.allowWrite).not.toContain(resolve("/private/tmp"));
+
+      // 2. Explicit CLAUDE_CODE_TMPDIR subdirectory is added to allowWrite
+      const customTmp = join(makeDir("nous-custom-srt-tmp"), "claude-sub");
+      const customCfg = resolveSandboxFilesystemConfig(
+        { allowWriteDirs: [workspace] },
+        home,
+        { CLAUDE_CODE_TMPDIR: customTmp },
+      );
+      expect(customCfg.allowWrite).toContain(resolve(customTmp));
+      expect(customCfg.allowWrite).not.toContain(resolve("/tmp"));
+
+      // 3. Broad /tmp, /private/tmp, /, homeDir, and sensitive roots in CLAUDE_CODE_TMPDIR are STRICTLY rejected
+      for (const badTmp of [
+        "/tmp",
+        "/private/tmp",
+        "/var/tmp",
+        "/",
+        home,
+        join(home, ".ssh"),
+        join(home, ".nous"),
+        join(home, ".nous", "secrets"),
+        join(home, ".nous-profiles", "work", "secrets"),
+      ]) {
+        const res = resolveSandboxFilesystemConfig(
+          { allowWriteDirs: [workspace] },
+          home,
+          { CLAUDE_CODE_TMPDIR: badTmp },
+        );
+        expect(res.allowWrite, `broad/sensitive tmp rejected: ${badTmp}`).toEqual([workspace]);
+      }
+    });
+
+    it("computeSandboxedNoProxy preserves 169.254.0.0/16 always, removes loopback only on bwrap when allowlisted, and strips only matching RFC1918 CIDRs", () => {
+      // Default with public domains keeps all private/loopback/link-local entries
+      expect(computeSandboxedNoProxy(["api.openai.com"], "bwrap")).toBe(
+        "localhost,127.0.0.1,::1,169.254.0.0/16,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16",
+      );
+      expect(computeSandboxedNoProxy(["api.openai.com"], "seatbelt")).toBe(
+        "localhost,127.0.0.1,::1,169.254.0.0/16,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16",
+      );
+
+      // Cloud metadata 169.254.0.0/16 is NEVER removed even if explicitly requested
+      expect(
+        computeSandboxedNoProxy(["169.254.169.254", "169.254.0.0/16"], "bwrap").split(","),
+      ).toContain("169.254.0.0/16");
+      expect(
+        computeSandboxedNoProxy(["169.254.169.254", "169.254.0.0/16"], "seatbelt").split(","),
+      ).toContain("169.254.0.0/16");
+
+      // Loopback allowlisted: removed on bwrap, KEPT on seatbelt
+      expect(computeSandboxedNoProxy(["127.0.0.1", "api.anthropic.com"], "bwrap")).toBe(
+        "169.254.0.0/16,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16",
+      );
+      expect(computeSandboxedNoProxy(["localhost:8791"], "bwrap")).toBe(
+        "169.254.0.0/16,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16",
+      );
+      expect(computeSandboxedNoProxy(["[::1]"], "bwrap")).toBe(
+        "169.254.0.0/16,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16",
+      );
+      expect(computeSandboxedNoProxy(["127.0.0.1", "localhost"], "seatbelt")).toBe(
+        "localhost,127.0.0.1,::1,169.254.0.0/16,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16",
+      );
+
+      // RFC1918 concrete IPv4 / CIDR removes ONLY the matching CIDR on both bwrap and seatbelt
+      expect(computeSandboxedNoProxy(["10.0.0.5"], "bwrap")).toBe(
+        "localhost,127.0.0.1,::1,169.254.0.0/16,172.16.0.0/12,192.168.0.0/16",
+      );
+      expect(computeSandboxedNoProxy(["192.168.1.10:8080"], "seatbelt")).toBe(
+        "localhost,127.0.0.1,::1,169.254.0.0/16,10.0.0.0/8,172.16.0.0/12",
+      );
+      expect(computeSandboxedNoProxy(["172.20.0.0/16", "10.1.2.3"], "seatbelt")).toBe(
+        "localhost,127.0.0.1,::1,169.254.0.0/16,192.168.0.0/16",
+      );
+      // Out-of-range 172.15.x / 172.32.x / 0.0.0.0/0 do NOT strip RFC1918 CIDRs
+      expect(computeSandboxedNoProxy(["172.15.0.1", "172.32.0.1", "0.0.0.0/0"], "bwrap")).toBe(
+        "localhost,127.0.0.1,::1,169.254.0.0/16,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16",
+      );
+    });
+
+    it("prepareSandboxedCommand pre-creates srt TMPDIR, emits parentProxy & IPC fields, ignores srt proxy tokens, and wraps POSIX commands with NODE_USE_ENV_PROXY=1 & NO_PROXY", () => {
+      const home = makeDir("nous-srt-prepare-home");
+      const workspace = join(home, "workspace");
+      mkdirSync(workspace, { recursive: true });
+      const srtTmpRoot = makeDir("nous-srt-prepare-tmp");
+      const srtTmpSubdir = join(srtTmpRoot, "claude-sandbox-tmp");
+
+      // 1. Valid upstream parentProxy + AGY IPC fields + allowlisted loopback & 10.x gateway on bwrap
+      const prepared = prepareSandboxedCommand(
+        process.execPath,
+        ["-e", "1"],
+        {
+          allowWriteDirs: [workspace],
+          allowedDomains: ["127.0.0.1", "10.0.0.5", "api.openai.com"],
+          parentProxy: {
+            http: "http://proxy.example.com:8080",
+            https: "http://proxy.example.com:8443",
+            noProxy: "internal.example.com",
+          },
+          allowLocalBinding: true,
+          allowLocalPorts: [8791, 8791, -1, 70000],
+          allowUnixSockets: ["/var/run/agy.sock", ""],
+          allowAllUnixSockets: true,
+          allowMachLookup: ["com.apple.SecurityServer", "com.apple.trustd.agent"],
+        },
+        {
+          osSandbox: "bwrap",
+          homeDir: home,
+          env: { CLAUDE_CODE_TMPDIR: srtTmpSubdir },
+        },
+      );
+      try {
+        expect(prepared.sandboxed).toBe(true);
+        expect(existsSync(srtTmpSubdir)).toBe(true);
+
+        const settingsIdx = prepared.args.indexOf("--settings");
+        expect(settingsIdx).toBeGreaterThan(-1);
+        const settingsJson = JSON.parse(readFileSync(prepared.args[settingsIdx + 1]!, "utf-8")) as {
+          filesystem: { allowRead?: string[]; allowWrite: string[]; denyRead: string[] };
+          network: {
+            allowedDomains: string[];
+            parentProxy?: { http?: string; https?: string; noProxy?: string };
+            allowLocalBinding?: boolean;
+            allowLocalPorts?: number[];
+            allowUnixSockets?: string[];
+            allowAllUnixSockets?: boolean;
+            allowMachLookup?: string[];
+          };
+        };
+
+        expect(settingsJson.filesystem.allowRead).toContain(join(home, ".nous", "tools"));
+        expect(settingsJson.filesystem.allowWrite).toContain(srtTmpSubdir);
+        expect(settingsJson.network.parentProxy).toEqual({
+          http: "http://proxy.example.com:8080",
+          https: "http://proxy.example.com:8443",
+          noProxy: "internal.example.com",
+        });
+        expect(settingsJson.network.allowLocalBinding).toBe(true);
+        expect(settingsJson.network.allowLocalPorts).toEqual([8791]);
+        expect(settingsJson.network.allowUnixSockets).toEqual(["/var/run/agy.sock"]);
+        expect(settingsJson.network.allowAllUnixSockets).toBe(true);
+        expect(settingsJson.network.allowMachLookup).toEqual([
+          "com.apple.SecurityServer",
+          "com.apple.trustd.agent",
+        ]);
+
+        const sepIdx = prepared.args.indexOf("--");
+        expect(sepIdx).toBeGreaterThan(-1);
+        const wrapped = prepared.args.slice(sepIdx + 1);
+        expect(wrapped[0] === "/usr/bin/env" || wrapped[0] === "env").toBe(true);
+        expect(wrapped[1]).toBe("NODE_USE_ENV_PROXY=1");
+        expect(wrapped[2]).toBe("NO_PROXY=169.254.0.0/16,172.16.0.0/12,192.168.0.0/16");
+        expect(wrapped[3]).toBe("no_proxy=169.254.0.0/16,172.16.0.0/12,192.168.0.0/16");
+        expect(wrapped.slice(4)).toEqual([process.execPath, "-e", "1"]);
+      } finally {
+        prepared.cleanup();
+      }
+
+      // 2. srt's own loopback proxy token (srt.*) is ignored in parentProxy / deriveSandboxParentProxyFromEnv
+      expect(
+        deriveSandboxParentProxyFromEnv({
+          HTTP_PROXY: "http://srt.abc123@localhost:3128",
+          HTTPS_PROXY: "http://srt:srt.secret@localhost:3128",
+        }),
+      ).toBeUndefined();
+      expect(
+        deriveSandboxParentProxyFromEnv({
+          http_proxy: "http://proxy.corp.example:3128",
+          no_proxy: "localhost,.local",
+        }),
+      ).toEqual({
+        http: "http://proxy.corp.example:3128",
+        noProxy: "localhost,.local",
+      });
+
+      const preparedSelfProxy = prepareSandboxedCommand(
+        process.execPath,
+        ["-e", "1"],
+        {
+          allowWriteDirs: [workspace],
+          allowedDomains: ["127.0.0.1"],
+          parentProxy: {
+            http: "http://srt.tok123@localhost:3128",
+            https: "socks5://invalid.example:1080",
+          },
+        },
+        { osSandbox: "seatbelt", homeDir: home, env: { CLAUDE_CODE_TMPDIR: srtTmpSubdir } },
+      );
+      try {
+        const settingsIdx = preparedSelfProxy.args.indexOf("--settings");
+        const settingsJson = JSON.parse(readFileSync(preparedSelfProxy.args[settingsIdx + 1]!, "utf-8")) as {
+          network: { parentProxy?: unknown };
+        };
+        expect(settingsJson.network.parentProxy).toBeUndefined();
+        const sepIdx = preparedSelfProxy.args.indexOf("--");
+        const wrapped = preparedSelfProxy.args.slice(sepIdx + 1);
+        expect(wrapped[2]).toBe(
+          "NO_PROXY=localhost,127.0.0.1,::1,169.254.0.0/16,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16",
+        );
+      } finally {
+        preparedSelfProxy.cleanup();
       }
     });
 

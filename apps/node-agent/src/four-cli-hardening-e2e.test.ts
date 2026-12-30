@@ -341,7 +341,7 @@ describe("PR-A 4-CLI Hardening: Permission Plane, ReadOnly Guard, Invariant Guar
     });
   });
 
-  it("buildTurnSandboxSpec merges providerAllowReadDirs and denies <profileRoot>/secrets", () => {
+  it("buildTurnSandboxSpec merges providerAllowReadDirs, auto-adds Hub HTTP MCP host + allowLocalBinding, forwards provider IPC flags, and denies <profileRoot>/secrets", () => {
     const dir = makeTempDir("nous-turn-sandbox-spec-");
     const profileRoot = join(dir, "profile-work");
     const claudeDir = join(profileRoot, "providers", "claude");
@@ -350,8 +350,38 @@ describe("PR-A 4-CLI Hardening: Permission Plane, ReadOnly Guard, Invariant Guar
 
     const spec = buildTurnSandboxSpec({
       cwd,
+      requestedAllowedDomains: ["api.anthropic.com"],
       providerAllowWriteDirs: [claudeDir, claudeJson],
       providerAllowReadDirs: [claudeDir, claudeJson],
+      providerAllowAllUnixSockets: true,
+      providerAllowMachLookup: ["com.apple.SecurityServer", "com.apple.trustd.agent"],
+      mcpServers: [
+        {
+          type: "http",
+          name: "nous-hub",
+          url: "http://127.0.0.1:8791/mcp",
+          headers: [],
+        },
+        {
+          type: "sse",
+          name: "remote-mcp",
+          url: "https://mcp.example.com:8443/sse",
+          headers: [],
+        },
+        {
+          type: "http",
+          name: "metadata-blocked",
+          url: "http://169.254.169.254/latest/meta-data/",
+          headers: [],
+        },
+        {
+          type: "stdio",
+          name: "local-stdio",
+          command: "echo",
+          args: [],
+          env: [],
+        },
+      ],
       additionalReadDirs: [join(dir, "docs")],
       profileRootDir: profileRoot,
     });
@@ -360,6 +390,21 @@ describe("PR-A 4-CLI Hardening: Permission Plane, ReadOnly Guard, Invariant Guar
     expect(spec.allowReadDirs).toEqual([claudeDir, claudeJson, join(dir, "docs")]);
     expect(spec.denyReadDirs).toEqual([join(resolve(profileRoot), "secrets")]);
     expect(spec.denyWriteDirs).toEqual([join(resolve(profileRoot), "secrets")]);
+    expect(spec.allowedDomains).toEqual(["api.anthropic.com", "127.0.0.1", "mcp.example.com"]);
+    expect(spec.allowLocalBinding).toBe(true);
+    expect(spec.allowAllUnixSockets).toBe(true);
+    expect(spec.allowMachLookup).toEqual(["com.apple.SecurityServer", "com.apple.trustd.agent"]);
+
+    // Non-loopback MCP without providerAllowLocalBinding does not enable allowLocalBinding
+    const remoteOnlySpec = buildTurnSandboxSpec({
+      cwd,
+      mcpServers: [{ type: "http", name: "remote", url: "https://mcp.example.com/mcp", headers: [] }],
+      profileRootDir: profileRoot,
+    });
+    expect(remoteOnlySpec.allowedDomains).toEqual(["mcp.example.com"]);
+    expect(remoteOnlySpec.allowLocalBinding).toBeUndefined();
+    expect(remoteOnlySpec.denyReadDirs).toEqual([join(resolve(profileRoot), "secrets")]);
+    expect(remoteOnlySpec.denyWriteDirs).toEqual([join(resolve(profileRoot), "secrets")]);
   });
 
   it("NodeAgent E2E enforces L0 mode guard on session.set_config_option and passes profileRoot & provider proxy/isolation config to node.provider_quota", async () => {

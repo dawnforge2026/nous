@@ -12,6 +12,7 @@ import {
   buildCodexAcpLaunchConfig,
   buildPiAcpLaunchConfig,
   CODEX_USER_APPROVALS_REVIEWER_ARGS,
+  DEFAULT_AGY_SANDBOX_MACH_LOOKUP,
   discoverInstalledAcpProviders,
   enrichSandboxSpecForCwd,
   extractExtraConfigOptionsFromAcp,
@@ -996,5 +997,96 @@ await acp
     expect(enriched?.allowedDomains).toEqual(["api.openai.com"]);
     expect(input.allowReadDirs).toBeUndefined();
     expect(enrichSandboxSpecForCwd(null, botCwd, [providerDir])).toBeNull();
+  });
+
+  it("sets AGY sandbox IPC options, extracts --gemini-dir from custom agy args, and derives parentProxy from sanitized cleanEnv", () => {
+    const fakeProfile = join(tmpdir(), "nous-agy-sandbox-profile");
+    const customGeminiDir = join(fakeProfile, "providers", "gemini-custom");
+
+    // 1. buildAgyAcpLaunchConfig enables loopback binding, Unix sockets, and Keychain/TLS Mach lookups
+    const agyCfg = buildAgyAcpLaunchConfig({
+      executable: "agy",
+      extraArgs: ["--gemini-dir", customGeminiDir],
+    });
+    expect(agyCfg.sandboxAllowWriteDirs).toContain(resolve(customGeminiDir));
+    expect(agyCfg.sandboxAllowWriteDirs).toContain(resolve(homedir(), ".antigravity"));
+    expect(agyCfg.sandboxAllowReadDirs).toContain(resolve(customGeminiDir));
+    expect(agyCfg.sandboxAllowReadDirs).toContain(resolve(homedir(), ".antigravity"));
+    expect(agyCfg.sandboxAllowLocalBinding).toBe(true);
+    expect(agyCfg.sandboxAllowAllUnixSockets).toBe(true);
+    expect(agyCfg.sandboxAllowMachLookup).toEqual([...DEFAULT_AGY_SANDBOX_MACH_LOOKUP]);
+
+    // 2. normalizeCustomProvider extracts --gemini-dir from raw args (both `--gemini-dir <dir>` and `--gemini-dir=<dir>`)
+    //    and enables AGY IPC options while exposing getters on AcpProviderAdapter
+    const discovered = discoverInstalledAcpProviders({
+      lookupExecutable: () => null,
+      customProviders: [
+        {
+          id: "agy-acp",
+          command: "agy",
+          args: ["acp", "--gemini-dir", customGeminiDir],
+          allowlistEnvKeys: [],
+        },
+        {
+          id: "agy-eq",
+          command: "/usr/local/bin/agy",
+          args: ["acp", `--gemini-dir=${customGeminiDir}`],
+          allowlistEnvKeys: [],
+        },
+      ],
+    });
+    const customAgy = discovered.find((p) => p.id === "agy-acp")!;
+    expect(customAgy.sandboxAllowWriteDirs).toContain(resolve(customGeminiDir));
+    expect(customAgy.sandboxAllowWriteDirs).toContain(resolve(homedir(), ".antigravity"));
+    expect(customAgy.sandboxAllowReadDirs).toContain(resolve(customGeminiDir));
+    expect(customAgy.sandboxAllowReadDirs).toContain(resolve(homedir(), ".antigravity"));
+    expect(customAgy.sandboxAllowLocalBinding).toBe(true);
+    expect(customAgy.sandboxAllowAllUnixSockets).toBe(true);
+    expect(customAgy.sandboxAllowMachLookup).toEqual([...DEFAULT_AGY_SANDBOX_MACH_LOOKUP]);
+
+    const customAgyEq = discovered.find((p) => p.id === "agy-eq")!;
+    expect(customAgyEq.sandboxAllowWriteDirs).toContain(resolve(customGeminiDir));
+    expect(customAgyEq.sandboxAllowReadDirs).toContain(resolve(customGeminiDir));
+
+    const adapter = new AcpProviderAdapter(customAgy);
+    expect(adapter.sandboxAllowLocalBinding).toBe(true);
+    expect(adapter.sandboxAllowAllUnixSockets).toBe(true);
+    expect(adapter.sandboxAllowMachLookup).toEqual([...DEFAULT_AGY_SANDBOX_MACH_LOOKUP]);
+
+    // 3. enrichSandboxSpecForCwd derives parentProxy from cleanEnv when not explicitly configured
+    const botCwd = join(fakeProfile, "bots", "bot-1");
+    const enrichedWithProxy = enrichSandboxSpecForCwd(
+      { allowWriteDirs: [botCwd], allowedDomains: ["api.openai.com"] },
+      botCwd,
+      [customGeminiDir],
+      {
+        HTTP_PROXY: "http://upstream.proxy.example:8080",
+        https_proxy: "http://upstream.proxy.example:8443",
+        NO_PROXY: "localhost,127.0.0.1",
+      },
+    );
+    expect(enrichedWithProxy?.parentProxy).toEqual({
+      http: "http://upstream.proxy.example:8080",
+      https: "http://upstream.proxy.example:8443",
+      noProxy: "localhost,127.0.0.1",
+    });
+
+    // Does not overwrite explicit parentProxy and ignores srt's own proxy token
+    const explicitProxy = { http: "http://explicit.proxy.example:3128" };
+    const enrichedExplicit = enrichSandboxSpecForCwd(
+      { allowWriteDirs: [botCwd], parentProxy: explicitProxy },
+      botCwd,
+      [],
+      { HTTP_PROXY: "http://other.proxy.example:8080" },
+    );
+    expect(enrichedExplicit?.parentProxy).toEqual(explicitProxy);
+
+    const enrichedSelfSrt = enrichSandboxSpecForCwd(
+      { allowWriteDirs: [botCwd] },
+      botCwd,
+      [],
+      { HTTP_PROXY: "http://srt.token123@localhost:3128" },
+    );
+    expect(enrichedSelfSrt?.parentProxy).toBeUndefined();
   });
 });

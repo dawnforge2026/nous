@@ -4,6 +4,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { isAbsolute, relative, resolve } from "node:path";
 import { Readable, Writable } from "node:stream";
 import {
+  deriveSandboxParentProxyFromEnv,
   killProcessTree,
   prepareSandboxedCommand,
   type SandboxSpec,
@@ -153,6 +154,22 @@ export function computeEnvFingerprint(params: {
       denyReadDirs: [...(params.sandbox.denyReadDirs ?? [])].map((d) => resolve(d)).sort(),
       denyWriteDirs: [...(params.sandbox.denyWriteDirs ?? [])].map((d) => resolve(d)).sort(),
       allowedDomains: [...(params.sandbox.allowedDomains ?? [])].sort(),
+      ...(params.sandbox.parentProxy ? { parentProxy: params.sandbox.parentProxy } : {}),
+      ...(params.sandbox.allowLocalBinding !== undefined
+        ? { allowLocalBinding: params.sandbox.allowLocalBinding }
+        : {}),
+      ...(params.sandbox.allowLocalPorts?.length
+        ? { allowLocalPorts: [...params.sandbox.allowLocalPorts].sort((a, b) => a - b) }
+        : {}),
+      ...(params.sandbox.allowUnixSockets?.length
+        ? { allowUnixSockets: [...params.sandbox.allowUnixSockets].sort() }
+        : {}),
+      ...(params.sandbox.allowAllUnixSockets !== undefined
+        ? { allowAllUnixSockets: params.sandbox.allowAllUnixSockets }
+        : {}),
+      ...(params.sandbox.allowMachLookup?.length
+        ? { allowMachLookup: [...params.sandbox.allowMachLookup].sort() }
+        : {}),
     });
     hash.update(`sandbox:${sandboxSig}\0`);
   } else {
@@ -734,10 +751,15 @@ export class AcpWarmPool {
       extraEnv: { NO_BROWSER: "1", ...spec.extraEnv },
     });
 
+    const derivedParentProxy =
+      spec.sandbox && !spec.sandbox.parentProxy
+        ? deriveSandboxParentProxyFromEnv(cleanEnv)
+        : undefined;
     const prepared = spec.sandbox
       ? prepareSandboxedCommand(spec.command, spawnArgs, {
           ...spec.sandbox,
           cwd: spec.sandbox.cwd ?? resolvedCwd,
+          ...(derivedParentProxy ? { parentProxy: derivedParentProxy } : {}),
         })
       : {
           executable: spec.command,
