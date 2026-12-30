@@ -120,7 +120,10 @@ describe("Web Prompt Templates & Slash Picker", () => {
     expect(detectActiveSlashTemplateQuery("/")).toBe("");
     expect(detectActiveSlashTemplateQuery("/code")).toBe("code");
     expect(detectActiveSlashTemplateQuery("/code review")).toBeNull();
-    expect(detectActiveSlashTemplateQuery("hello /code")).toBeNull();
+    expect(detectActiveSlashTemplateQuery("hello /code")).toBe("code");
+    expect(detectActiveSlashTemplateQuery("check\n/rev")).toBe("rev");
+    expect(detectActiveSlashTemplateQuery("https://example.com/path")).toBeNull();
+    expect(detectActiveSlashTemplateQuery("src/foo")).toBeNull();
 
     const filtered = filterPromptTemplates(SAMPLE_TEMPLATES, "cdrv");
     expect(filtered.map((t) => t.name)).toEqual(["code-review"]);
@@ -224,7 +227,8 @@ describe("Web Prompt Templates & Slash Picker", () => {
         onSendOrSteer: async () => undefined,
       }),
     );
-    expect(composerHtml).toContain('data-testid="composer-slash-btn"');
+    expect(composerHtml).toContain('data-testid="composer-attach-btn"');
+    expect(composerHtml).not.toContain('data-testid="composer-slash-btn"');
     expect(composerHtml).not.toContain('data-testid="composer-template-button"');
     expect(composerHtml).toContain('data-testid="prompt-template-picker"');
     expect(composerHtml).toContain("/code-review");

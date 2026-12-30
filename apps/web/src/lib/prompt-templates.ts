@@ -185,15 +185,59 @@ export function slugifyTemplateTitle(raw: string): string {
   return `tpl-${Date.now().toString(36).slice(-5)}`;
 }
 
+export interface ActiveSlashTemplateRange {
+  start: number;
+  end: number;
+  query: string;
+}
+
 /**
- * Detects an active leading `/query` slash invocation in the composer (at start of text, no spaces/newlines).
+ * Detects an active `/query` slash invocation ending at `caretPos` either at start-of-input
+ * OR mid-draft immediately after whitespace/newline — never falsely triggering inside URLs
+ * (`https://...`) or relative paths (`src/foo`).
  */
-export function detectActiveSlashTemplateQuery(text: string): string | null {
-  if (!text.startsWith("/")) return null;
-  if (/[\s\n\r]/.test(text)) return null;
-  const query = text.slice(1);
-  if (query.length > 64) return null;
-  return query;
+export function detectActiveSlashTemplateRange(
+  text: string,
+  caretPos: number = text.length,
+): ActiveSlashTemplateRange | null {
+  if (!text) return null;
+  const clampedCaret = Math.max(0, Math.min(caretPos, text.length));
+  const before = text.slice(0, clampedCaret);
+  const slashIdx = before.lastIndexOf("/");
+  if (slashIdx < 0) return null;
+  if (slashIdx > 0 && !/[\s\u3000]/.test(before[slashIdx - 1]!)) {
+    return null;
+  }
+  const query = before.slice(slashIdx + 1);
+  if (/[\s\n\r/]/.test(query) || query.length > 64) return null;
+  return { start: slashIdx, end: clampedCaret, query };
+}
+
+/**
+ * Detects an active `/query` slash invocation at start-of-input or mid-draft after whitespace/newline.
+ */
+export function detectActiveSlashTemplateQuery(
+  text: string,
+  caretPos: number = text.length,
+): string | null {
+  return detectActiveSlashTemplateRange(text, caretPos)?.query ?? null;
+}
+
+/**
+ * Replaces an active `/query` range with rendered template text cleanly (preserving surrounding text).
+ */
+export function applySlashTemplateInsertion(
+  text: string,
+  range: Pick<ActiveSlashTemplateRange, "start" | "end">,
+  renderedText: string,
+): { nextText: string; nextCaret: number } {
+  const prefix = text.slice(0, range.start);
+  const suffix = text.slice(range.end);
+  const nextText = `${prefix}${renderedText}${suffix}`;
+  return {
+    nextText,
+    nextCaret: prefix.length + renderedText.length,
+  };
 }
 
 /**

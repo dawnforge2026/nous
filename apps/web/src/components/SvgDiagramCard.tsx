@@ -23,6 +23,7 @@ import {
   Loader2,
   Maximize2,
   Moon,
+  MoreHorizontal,
   RotateCcw,
   Shapes,
   Sun,
@@ -30,6 +31,7 @@ import {
   ZoomIn,
   ZoomOut,
 } from "lucide-react";
+import "../styles/stage-composer-craft3.css";
 import {
   normalizeSvgSource,
   sanitizeSvgMarkup,
@@ -585,8 +587,21 @@ function SvgDiagramCardInner({
   const [inlineZoomMode, setInlineZoomMode] = useState<"fit" | "custom">("fit");
   const [inlineZoom, setInlineZoom] = useState<number>(1);
   const [lightboxOpen, setLightboxOpen] = useState(false);
+  const [overflowOpen, setOverflowOpen] = useState(false);
+  const overflowRef = useRef<HTMLDivElement | null>(null);
   const [copied, setCopied] = useState(false);
   const [errorExpanded, setErrorExpanded] = useState(false);
+
+  useEffect(() => {
+    if (!overflowOpen || typeof document === "undefined") return;
+    const onDocClick = (e: MouseEvent) => {
+      if (overflowRef.current && !overflowRef.current.contains(e.target as Node)) {
+        setOverflowOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", onDocClick);
+    return () => document.removeEventListener("mousedown", onDocClick);
+  }, [overflowOpen]);
 
   const sanitizedSvgText = sanitized?.ok ? sanitized.svg : null;
 
@@ -661,86 +676,19 @@ function SvgDiagramCardInner({
         </div>
 
         <div className="nous-mermaid-header-actions">
+          <button
+            type="button"
+            className="ui-btn ui-btn-ghost ui-btn-xs nous-mermaid-action-btn"
+            data-testid="svg-btn-copy"
+            onClick={() => void handleCopy()}
+            title="复制 SVG 源码"
+          >
+            {copied ? <Check size={12} /> : <Copy size={12} />}
+            <span className="nous-mermaid-btn-label">{copied ? "已复制" : "复制"}</span>
+          </button>
+
           {readyResult && (
             <>
-              <div className="nous-mermaid-segmented" role="tablist" aria-label="SVG 预览与源码切换">
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={viewMode === "preview"}
-                  className="nous-mermaid-seg-btn"
-                  data-active={viewMode === "preview" ? "true" : "false"}
-                  data-testid="svg-tab-preview"
-                  onClick={() => setViewMode("preview")}
-                >
-                  <span>预览</span>
-                </button>
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={viewMode === "source"}
-                  className="nous-mermaid-seg-btn"
-                  data-active={viewMode === "source" ? "true" : "false"}
-                  data-testid="svg-tab-source"
-                  onClick={() => setViewMode("source")}
-                >
-                  <span>源码</span>
-                </button>
-              </div>
-
-              {viewMode === "preview" && (
-                <>
-                  <BackdropSelector
-                    backdrop={backdrop}
-                    onChange={setBackdrop}
-                    testIdPrefix="svg"
-                  />
-
-                  <div className="nous-mermaid-inline-zoom" aria-label="缩放">
-                    <button
-                      type="button"
-                      className="ui-btn ui-btn-ghost ui-btn-xs nous-mermaid-action-btn"
-                      data-testid="svg-inline-zoom-out"
-                      title="缩小"
-                      disabled={inlineZoomMode === "custom" && inlineZoom <= INLINE_MIN_ZOOM}
-                      onClick={() => {
-                        const base = inlineZoomMode === "fit" ? 1 : inlineZoom;
-                        setInlineZoomMode("custom");
-                        setInlineZoom(clamp(Math.round((base - INLINE_ZOOM_STEP) * 100) / 100, INLINE_MIN_ZOOM, INLINE_MAX_ZOOM));
-                      }}
-                    >
-                      <ZoomOut size={12} />
-                    </button>
-                    <button
-                      type="button"
-                      className="ui-btn ui-btn-ghost ui-btn-xs nous-mermaid-zoom-fit-btn"
-                      data-testid="svg-inline-zoom-fit"
-                      title="适应宽度"
-                      onClick={() => {
-                        setInlineZoomMode("fit");
-                        setInlineZoom(1);
-                      }}
-                    >
-                      {inlineZoomMode === "fit" ? "适应" : `${Math.round(inlineZoom * 100)}%`}
-                    </button>
-                    <button
-                      type="button"
-                      className="ui-btn ui-btn-ghost ui-btn-xs nous-mermaid-action-btn"
-                      data-testid="svg-inline-zoom-in"
-                      title="放大"
-                      disabled={inlineZoomMode === "custom" && inlineZoom >= INLINE_MAX_ZOOM}
-                      onClick={() => {
-                        const base = inlineZoomMode === "fit" ? 1 : inlineZoom;
-                        setInlineZoomMode("custom");
-                        setInlineZoom(clamp(Math.round((base + INLINE_ZOOM_STEP) * 100) / 100, INLINE_MIN_ZOOM, INLINE_MAX_ZOOM));
-                      }}
-                    >
-                      <ZoomIn size={12} />
-                    </button>
-                  </div>
-                </>
-              )}
-
               <button
                 type="button"
                 className="ui-btn ui-btn-ghost ui-btn-xs nous-mermaid-action-btn"
@@ -752,29 +700,130 @@ function SvgDiagramCardInner({
                 <span className="nous-mermaid-btn-label">全屏</span>
               </button>
 
-              <button
-                type="button"
-                className="ui-btn ui-btn-ghost ui-btn-xs nous-mermaid-action-btn"
-                data-testid="svg-btn-download"
-                onClick={() => triggerSvgFileDownload(readyResult.svg, "nous-vector")}
-                title="下载 .svg"
-              >
-                <Download size={12} />
-                <span className="nous-mermaid-btn-label">SVG</span>
-              </button>
+              <div ref={overflowRef} className="nous-diagram-overflow-wrap">
+                <button
+                  type="button"
+                  className="ui-btn ui-btn-ghost ui-btn-xs nous-mermaid-action-btn"
+                  data-testid="svg-overflow-btn"
+                  aria-haspopup="menu"
+                  aria-expanded={overflowOpen}
+                  aria-label="更多 SVG 操作"
+                  title="视图、背景、缩放与下载"
+                  onClick={() => setOverflowOpen((v) => !v)}
+                >
+                  <MoreHorizontal size={13} />
+                </button>
+                <div
+                  className="nous-diagram-overflow-menu"
+                  data-testid="svg-overflow-menu"
+                  hidden={!overflowOpen}
+                  style={{ display: overflowOpen ? "flex" : "none" }}
+                >
+                  <div className="nous-diagram-overflow-section-label">视图</div>
+                  <div className="nous-mermaid-segmented" role="tablist" aria-label="SVG 预览与源码切换">
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={viewMode === "preview"}
+                      className="nous-mermaid-seg-btn"
+                      data-active={viewMode === "preview" ? "true" : "false"}
+                      data-testid="svg-tab-preview"
+                      onClick={() => {
+                        setViewMode("preview");
+                        setOverflowOpen(false);
+                      }}
+                    >
+                      <span>预览</span>
+                    </button>
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={viewMode === "source"}
+                      className="nous-mermaid-seg-btn"
+                      data-active={viewMode === "source" ? "true" : "false"}
+                      data-testid="svg-tab-source"
+                      onClick={() => {
+                        setViewMode("source");
+                        setOverflowOpen(false);
+                      }}
+                    >
+                      <span>源码</span>
+                    </button>
+                  </div>
+
+                  {viewMode === "preview" && (
+                    <>
+                      <div className="nous-diagram-overflow-section-label">画布背景</div>
+                      <BackdropSelector
+                        backdrop={backdrop}
+                        onChange={setBackdrop}
+                        testIdPrefix="svg"
+                      />
+
+                      <div className="nous-diagram-overflow-section-label">缩放</div>
+                      <div className="nous-mermaid-inline-zoom" aria-label="缩放">
+                        <button
+                          type="button"
+                          className="ui-btn ui-btn-ghost ui-btn-xs nous-mermaid-action-btn"
+                          data-testid="svg-inline-zoom-out"
+                          title="缩小"
+                          disabled={inlineZoomMode === "custom" && inlineZoom <= INLINE_MIN_ZOOM}
+                          onClick={() => {
+                            const base = inlineZoomMode === "fit" ? 1 : inlineZoom;
+                            setInlineZoomMode("custom");
+                            setInlineZoom(clamp(Math.round((base - INLINE_ZOOM_STEP) * 100) / 100, INLINE_MIN_ZOOM, INLINE_MAX_ZOOM));
+                          }}
+                        >
+                          <ZoomOut size={12} />
+                        </button>
+                        <button
+                          type="button"
+                          className="ui-btn ui-btn-ghost ui-btn-xs nous-mermaid-zoom-fit-btn"
+                          data-testid="svg-inline-zoom-fit"
+                          title="适应宽度"
+                          onClick={() => {
+                            setInlineZoomMode("fit");
+                            setInlineZoom(1);
+                          }}
+                        >
+                          {inlineZoomMode === "fit" ? "适应" : `${Math.round(inlineZoom * 100)}%`}
+                        </button>
+                        <button
+                          type="button"
+                          className="ui-btn ui-btn-ghost ui-btn-xs nous-mermaid-action-btn"
+                          data-testid="svg-inline-zoom-in"
+                          title="放大"
+                          disabled={inlineZoomMode === "custom" && inlineZoom >= INLINE_MAX_ZOOM}
+                          onClick={() => {
+                            const base = inlineZoomMode === "fit" ? 1 : inlineZoom;
+                            setInlineZoomMode("custom");
+                            setInlineZoom(clamp(Math.round((base + INLINE_ZOOM_STEP) * 100) / 100, INLINE_MIN_ZOOM, INLINE_MAX_ZOOM));
+                          }}
+                        >
+                          <ZoomIn size={12} />
+                        </button>
+                      </div>
+                    </>
+                  )}
+
+                  <button
+                    type="button"
+                    className="ui-btn ui-btn-ghost ui-btn-xs"
+                    data-testid="svg-btn-download"
+                    style={{ justifyContent: "flex-start" }}
+                    onClick={() => {
+                      triggerSvgFileDownload(readyResult.svg, "nous-vector");
+                      setOverflowOpen(false);
+                    }}
+                    title="下载 .svg"
+                  >
+                    <Download size={12} />
+                    <span>下载 SVG</span>
+                  </button>
+                </div>
+              </div>
             </>
           )}
-
-          <button
-            type="button"
-            className="ui-btn ui-btn-ghost ui-btn-xs nous-mermaid-action-btn"
-            data-testid="svg-btn-copy"
-            onClick={() => void handleCopy()}
-            title="复制 SVG 源码"
-          >
-            {copied ? <Check size={12} /> : <Copy size={12} />}
-            <span className="nous-mermaid-btn-label">{copied ? "已复制" : "复制"}</span>
-          </button>
         </div>
       </div>
 

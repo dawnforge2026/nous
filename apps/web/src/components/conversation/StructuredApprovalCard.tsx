@@ -1,9 +1,10 @@
 import { useMemo, useState } from "react";
-import { BookmarkPlus, Check, ChevronDown, ChevronRight, Copy, ShieldAlert } from "lucide-react";
+import { BookmarkPlus, Check, ChevronDown, ChevronRight, Copy, ShieldAlert, ShieldCheck } from "lucide-react";
 import type { ApprovalDecision } from "../../lib/api.js";
 import type { TurnApprovalItem } from "../../lib/chat-stream.js";
 import { copyTextToClipboard } from "../../lib/platform.js";
 import { highlightApprovalCommandLines } from "./helpers.js";
+import "../../styles/stage-composer-craft3.css";
 
 const GENERIC_SHELL_TITLE_PREFIX_RE =
   /^(?:run\s+shell|execute|command|bash|sh|zsh|powershell|pwsh|cmd|shell)\s*[:：-]?\s*$/i;
@@ -198,11 +199,13 @@ export function StructuredApprovalCard({
   isCancelled,
   onResolve,
   onQuickCapture,
+  onViewActiveGrants,
 }: {
   approval: TurnApprovalItem;
   isCancelled: boolean;
   onResolve: (approvalId: string, decision: ApprovalDecision) => void;
   onQuickCapture?: (approval: TurnApprovalItem, opts?: { rejected?: boolean }) => void;
+  onViewActiveGrants?: () => void;
 }) {
   const isPending = !approval.resolvedDecision && !isCancelled;
   const isHardL2 = Boolean(approval.denyAllowSession === true || approval.riskTier === "hard_l2");
@@ -282,18 +285,16 @@ export function StructuredApprovalCard({
       data-testid="approval-card"
       data-approval-id={approval.approvalId}
       data-cancelled={isCancelled ? "true" : "false"}
+      data-risk-tier={isHardL2 ? "hard_l2" : "soft_l2"}
+      className={`nous-hitl-card ${
+        isPending
+          ? isHardL2
+            ? "nous-hitl-card--danger"
+            : "nous-hitl-card--warn"
+          : "nous-hitl-card--resolved"
+      }`}
       style={{
-        border: `1px solid ${isPending ? "var(--status-warn)" : "var(--border-hairline)"}`,
-        borderRadius: 10,
-        padding: "11px 14px",
-        background: isPending ? "var(--status-warn-bg)" : "var(--bg-subtle)",
         opacity: isCancelled ? 0.72 : 1,
-        display: "flex",
-        flexDirection: "column",
-        gap: 8,
-        minWidth: 0,
-        maxWidth: "100%",
-        overflow: "hidden",
       }}
     >
       <div
@@ -575,7 +576,8 @@ export function StructuredApprovalCard({
             className="ui-btn ui-btn-primary ui-btn-sm"
             onClick={() => onResolve(approval.approvalId, "allow_once")}
           >
-            仅本次允许
+            <span>仅本次允许</span>
+            <kbd className="nous-hitl-kbd">Y</kbd>
           </button>
           {!isHardL2 && (
             <>
@@ -596,6 +598,7 @@ export function StructuredApprovalCard({
                     ? `本会话允许同类（${approval.matchedRule}）`
                     : "本会话允许同类"}
                 </span>
+                <kbd className="nous-hitl-kbd">A</kbd>
               </button>
               <button
                 type="button"
@@ -612,7 +615,8 @@ export function StructuredApprovalCard({
             className="ui-btn ui-btn-danger ui-btn-sm"
             onClick={() => onResolve(approval.approvalId, "reject")}
           >
-            拒绝
+            <span>拒绝</span>
+            <kbd className="nous-hitl-kbd">N</kbd>
           </button>
           {onQuickCapture && (
             <button
@@ -624,6 +628,18 @@ export function StructuredApprovalCard({
             >
               <BookmarkPlus size={12} />
               <span>沉淀规则 / 记忆</span>
+            </button>
+          )}
+          {onViewActiveGrants && (
+            <button
+              type="button"
+              className="ui-btn ui-btn-ghost ui-btn-sm"
+              data-testid="approval-view-grants-btn"
+              title="在右侧检查器查看并管理当前生效的 L2 授权"
+              onClick={onViewActiveGrants}
+            >
+              <ShieldCheck size={12} />
+              <span>查看生效授权</span>
             </button>
           )}
           {isHardL2 && (

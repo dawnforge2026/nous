@@ -103,6 +103,7 @@ import { sanitizeInternalIds, SubagentSwimlanes } from "./SubagentSwimlanes.js";
 import { RaceSwimlaneCard } from "../race/RaceSwimlaneCard.js";
 import { dispatchOpenBroadcastModal } from "../../lib/broadcast-modal-events.js";
 import type { SessionRaceRecord } from "../../lib/api.js";
+import "../../styles/stage-composer-craft3.css";
 
 export function CollapsibleUserMessageBody({
   body,
@@ -996,15 +997,12 @@ function ConversationTurnBlockInner({
           )}
 
           <div
+            className="nous-turn-footer-row"
             style={{
               marginTop: 6,
-              display: "flex",
-              alignItems: "center",
               justifyContent: "flex-end",
-              gap: 8,
               fontSize: 11,
               color: "var(--text-faint)",
-              flexWrap: "wrap",
             }}
           >
             <span>第 {turn.turnIndex} 轮</span>
@@ -1012,6 +1010,13 @@ function ConversationTurnBlockInner({
             {turn.userEvent.createdAt > 0 && (
               <span className="mono">{formatClockTime(turn.userEvent.createdAt)}</span>
             )}
+            <span
+              className="nous-turn-micro-actions"
+              data-testid="user-turn-micro-actions"
+              data-force-visible={
+                isBookmarked || copiedKey === `${copyPrefix}u_${turn.turnIndex}` ? "true" : undefined
+              }
+            >
             <button
               type="button"
               className="ui-btn ui-btn-ghost ui-btn-xs"
@@ -1167,6 +1172,7 @@ function ConversationTurnBlockInner({
                   </button>
                 </>
               )}
+            </span>
           </div>
         </div>
       ) : null}
@@ -1437,6 +1443,7 @@ function ConversationTurnBlockInner({
                     turn.cancelled,
                 )}
                 onResolve={(id, decision) => void onResolveApproval(id, decision)}
+                onViewActiveGrants={() => onOpenInspector("info")}
                 onQuickCapture={
                   onQuickCapture
                     ? (appr, opts) =>
@@ -1998,17 +2005,21 @@ function ConversationTurnBlockInner({
                 </div>
               )}
 
-              {/* Subtle Turn Telemetry, Copy & Retry Bar */}
+              {/* Subtle Turn Telemetry & Hover / Focus-Within Micro-Toolbar */}
               <div
+                className="nous-turn-footer-row"
                 style={{
-                  display: "flex",
-                  alignItems: "center",
-                  gap: 8,
                   fontSize: 11.5,
                   color: "var(--text-faint)",
-                  flexWrap: "wrap",
                 }}
               >
+                <span
+                  className="nous-turn-micro-actions"
+                  data-testid="assistant-turn-micro-actions"
+                  data-force-visible={
+                    copiedKey === `${copyPrefix}a_${turn.turnIndex}` ? "true" : undefined
+                  }
+                >
                 {hasSettledFinalText && (
                   <button
                     type="button"
@@ -2120,6 +2131,7 @@ function ConversationTurnBlockInner({
                       </button>
                     </>
                   )}
+                </span>
 
                 {turn.usage && (() => {
                   const outputRate = computePureGenerationRate(

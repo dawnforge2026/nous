@@ -444,8 +444,10 @@ describe("@nous/web real-browser Playwright E2E: Composer Declutter, Split Busy 
       }),
     );
 
-    // 1. Verify decluttered bottom toolbar: NO legacy Plan pill, NO standalone Bookmark button, NO bottom Git branch chip
-    await page.getByTestId("composer-slash-btn").waitFor({ state: "visible", timeout: 10_000 });
+    // 1. Verify decluttered bottom toolbar: NO standalone `/` button or divider, NO legacy Plan pill, NO standalone Bookmark button, NO bottom Git branch chip
+    await page.getByTestId("composer-attach-btn").waitFor({ state: "visible", timeout: 10_000 });
+    expect(await page.getByTestId("composer-slash-btn").count()).toBe(0);
+    expect(await page.locator(".nous-composer-toolbar-divider").count()).toBe(0);
     expect(await page.getByTestId("composer-plan-toggle").count()).toBe(0);
     expect(await page.getByTestId("composer-template-button").count()).toBe(0);
     expect(await page.getByTestId("composer-context-chip").count()).toBe(0);
@@ -464,8 +466,6 @@ describe("@nous/web real-browser Playwright E2E: Composer Declutter, Split Busy 
         const toolbar = card.querySelector<HTMLElement>(".nous-composer-toolbar")!;
         const controlSelectors = [
           '[data-testid="composer-attach-btn"]',
-          '[data-testid="composer-slash-btn"]',
-          ".nous-composer-toolbar-divider",
           '[data-testid="composer-model-effort-trigger"]',
           '[data-testid="composer-permission-trigger"]',
           '[data-testid="composer-voice-btn"]',
@@ -618,8 +618,11 @@ describe("@nous/web real-browser Playwright E2E: Composer Declutter, Split Busy 
     await page.getByTestId("composer-stop-btn").click();
     await page.getByTestId("composer-stop-btn").waitFor({ state: "hidden", timeout: 8_000 });
 
-    // 4. Unified `/` toolbar button + typing `/` menu: shows synthesized `/plan`, native commands, Nous shortcuts, templates (+ manager)
-    await page.getByTestId("composer-slash-btn").click();
+    // 4. Unified `+` 2-item dropdown menu (`指令与提示词模板 (/)`) + typing `/` menu: shows synthesized `/plan`, native commands, Nous shortcuts, templates (+ manager)
+    await page.getByTestId("composer-attach-btn").click();
+    await page.getByTestId("composer-plus-menu").waitFor({ state: "visible", timeout: 5_000 });
+    await page.getByTestId("composer-menu-upload-btn").waitFor({ state: "visible" });
+    await page.getByTestId("composer-menu-templates-btn").click();
     const picker = page.getByTestId("prompt-template-picker");
     await picker.waitFor({ state: "visible", timeout: 5_000 });
     expect(await picker.getAttribute("data-picker-mode")).toBe("popover");
@@ -638,8 +641,9 @@ describe("@nous/web real-browser Playwright E2E: Composer Declutter, Split Busy 
     await planBanner.waitFor({ state: "visible", timeout: 8_000 });
     expect(receivedModes).toContain("plan");
 
-    // Re-open `/` button -> `/plan` displays active state & `已开启` badge
-    await page.getByTestId("composer-slash-btn").click();
+    // Re-open via `+` menu -> `/plan` displays active state & `已开启` badge
+    await page.getByTestId("composer-attach-btn").click();
+    await page.getByTestId("composer-menu-templates-btn").click();
     await planOption.waitFor({ state: "visible", timeout: 5_000 });
     expect(await planOption.getAttribute("data-active")).toBe("true");
     expect((await planOption.textContent()) ?? "").toContain("已开启");
@@ -708,7 +712,8 @@ describe("@nous/web real-browser Playwright E2E: Composer Declutter, Split Busy 
       waitUntil: "domcontentloaded",
     });
     await tauriPage.locator("#turn-prompt-input").waitFor({ state: "visible", timeout: 15_000 });
-    await tauriPage.getByTestId("composer-slash-btn").waitFor({ state: "visible", timeout: 10_000 });
+    await tauriPage.getByTestId("composer-attach-btn").waitFor({ state: "visible", timeout: 10_000 });
+    expect(await tauriPage.getByTestId("composer-slash-btn").count()).toBe(0);
     expect(await tauriPage.getByTestId("composer-plan-toggle").count()).toBe(0);
     expect(await tauriPage.getByTestId("composer-context-chip").count()).toBe(0);
     expect(
