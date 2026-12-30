@@ -632,6 +632,27 @@ function inspectImageDimensions(
   return undefined;
 }
 
+function shouldSkipIosDeviceOverwrite(
+  existing: MobileCuaDeviceInfo,
+  incoming: MobileCuaDeviceInfo,
+): boolean {
+  const existingIsSimulator =
+    existing.kind === "simulator" || existing.driver === "ios_simctl";
+  if (existingIsSimulator && incoming.driver === "ios_devicectl") {
+    return true;
+  }
+  if (existing.state === "booted" && incoming.driver === "ios_devicectl") {
+    return true;
+  }
+  if (
+    (existing.state === "booted" || existing.state === "online") &&
+    incoming.state === "offline"
+  ) {
+    return true;
+  }
+  return false;
+}
+
 /**
  * Live cross-OS Mobile CUA driver backend combining:
  * 1. Pure-Node zero-spawn ADB Server Wire Protocol (`127.0.0.1:5037`)
@@ -770,8 +791,13 @@ export class DefaultMobileCuaDriverBackend implements MobileCuaDriverBackend {
         this.iosCli.listDevicectlDevices({ includeOffline, signal: opts?.signal }).catch(() => []),
       ]);
       for (const dev of [...sims, ...reals]) {
+        const normId = normalizeMobileCuaDeviceId(dev.deviceId);
+        const existing = devicesById.get(normId);
+        if (existing && shouldSkipIosDeviceOverwrite(existing, dev)) {
+          continue;
+        }
         const hotUrl = this.getHotDriverUrl(dev.deviceId);
-        devicesById.set(normalizeMobileCuaDeviceId(dev.deviceId), {
+        devicesById.set(normId, {
           ...dev,
           driver: hotUrl ? "ios_wda_http" : dev.driver,
         });

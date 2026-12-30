@@ -841,6 +841,14 @@ export class IosCliAdapter {
         const hw = (dev.hardwareProperties as Record<string, unknown> | undefined) ?? {};
         const dp = (dev.deviceProperties as Record<string, unknown> | undefined) ?? {};
         const cp = (dev.connectionProperties as Record<string, unknown> | undefined) ?? {};
+        // Xcode 26/27 `devicectl list devices` returns both physical devices
+        // (`hardwareProperties.reality === "physical"`) and simulators (`"simulated"`).
+        // Simulators are owned exclusively by `listSimulators` (`kind: "simulator"`, `driver: "ios_simctl"`).
+        const reality = String(hw.reality ?? dev.reality ?? "").trim().toLowerCase();
+        if (reality === "simulated") continue;
+        // Skip non-iOS/iPadOS entries (e.g. macOS, watchOS, tvOS, visionOS) when platform is reported.
+        const rawPlatform = String(hw.platform ?? dp.platform ?? "").trim().toLowerCase();
+        if (rawPlatform && rawPlatform !== "ios" && rawPlatform !== "ipados") continue;
         const udid =
           (typeof hw.udid === "string" && hw.udid.trim()) ||
           (typeof dev.identifier === "string" && dev.identifier.trim()) ||
