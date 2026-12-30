@@ -108,6 +108,32 @@ export function normalizeAdditionalReadDirs(
 }
 
 const DEFAULT_AGY_ENV_ALLOWLIST = ["GOOGLE_API_KEY", "GEMINI_API_KEY", "GOOGLE_CLOUD_PROJECT"];
+
+/**
+ * macOS seatbelt XPC/Mach services required by Antigravity (`agy acp`) for Keychain
+ * credential retrieval, TLS certificate trust evaluation, and proxy/network configuration.
+ */
+export const DEFAULT_AGY_SANDBOX_MACH_LOOKUP = [
+  "com.apple.SecurityServer",
+  "com.apple.securityd",
+  "com.apple.securityd.xpc",
+  "com.apple.trustd.agent",
+  "com.apple.SystemConfiguration.configd",
+] as const;
+
+function extractGeminiDirFromArgs(args: readonly string[]): string | undefined {
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]!;
+    if (arg === "--gemini-dir" && i + 1 < args.length && args[i + 1]?.trim()) {
+      return args[i + 1]!.trim();
+    }
+    if (arg.startsWith("--gemini-dir=")) {
+      const val = arg.slice("--gemini-dir=".length).trim();
+      if (val) return val;
+    }
+  }
+  return undefined;
+}
 const DEFAULT_CODEX_ENV_ALLOWLIST = ["OPENAI_API_KEY", "OPENAI_BASE_URL", "CODEX_HOME"];
 const DEFAULT_CLAUDE_ENV_ALLOWLIST = ["ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "CLAUDE_CONFIG_DIR"];
 const DEFAULT_GEMINI_ENV_ALLOWLIST = ["GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_CLOUD_PROJECT"];
@@ -260,8 +286,9 @@ export function buildAgyAcpLaunchConfig(opts: AgyAcpLauncherOptions = {}): AcpSe
   const cliBypassArgs =
     extractedBypassArgs.length > 0 ? extractedBypassArgs : ["--dangerously-skip-permissions"];
 
+  const effectiveGeminiDir = opts.geminiDir?.trim() || extractGeminiDirFromArgs(rawArgs);
   const providerWriteDirs = [
-    opts.geminiDir ? resolve(opts.geminiDir) : resolve(homedir(), ".gemini"),
+    effectiveGeminiDir ? resolve(effectiveGeminiDir) : resolve(homedir(), ".gemini"),
     resolve(homedir(), ".antigravity"),
   ];
   const providerReadDirs = [...new Set([...providerWriteDirs, ...additionalReadDirs])];
@@ -279,6 +306,9 @@ export function buildAgyAcpLaunchConfig(opts: AgyAcpLauncherOptions = {}): AcpSe
     extraEnv: mergedExtraEnv,
     sandboxAllowWriteDirs: providerWriteDirs,
     sandboxAllowReadDirs: providerReadDirs,
+    sandboxAllowLocalBinding: true,
+    sandboxAllowAllUnixSockets: true,
+    sandboxAllowMachLookup: [...DEFAULT_AGY_SANDBOX_MACH_LOOKUP],
     ...(additionalReadDirs.length > 0 ? { additionalReadDirs } : {}),
     ...(opts.acpPermissionPolicy ? { acpPermissionPolicy: opts.acpPermissionPolicy } : {}),
     cliBypassArgs,
@@ -610,21 +640,37 @@ function normalizeCustomProvider(
     if (!list.includes(abs)) list.push(abs);
   };
 
+  const cmdBase = (cfg.command.split(/[\\/]/).pop() ?? "").toLowerCase();
+  const isAgyProvider =
+    cfg.id === "agy-acp" || cmdBase === "agy" || cmdBase === "agy.exe" || cmdBase === "agy.cmd";
+  const argGeminiDir = extractGeminiDirFromArgs(rawArgs);
+  const effectiveGeminiDir = maybeProfile.geminiDir?.trim() || argGeminiDir;
   if (maybeProfile.appDataDir && !rawArgs.includes("--app-data-dir")) {
     const relAppData = normalizeAgyAppDataDir(maybeProfile.appDataDir, {
-      baseDir: maybeProfile.geminiDir ? resolve(maybeProfile.geminiDir) : resolve(homedir(), ".gemini"),
+      baseDir: effectiveGeminiDir ? resolve(effectiveGeminiDir) : resolve(homedir(), ".gemini"),
     });
     rawArgs.push("--app-data-dir", relAppData);
   }
   if (maybeProfile.geminiDir) {
     const absGemini = resolve(maybeProfile.geminiDir);
-    if (!rawArgs.includes("--gemini-dir")) {
+    if (!rawArgs.includes("--gemini-dir") && !rawArgs.some((a) => a.startsWith("--gemini-dir="))) {
       rawArgs.push("--gemini-dir", absGemini);
     }
     pushUniqueDir(sandboxAllowWriteDirs, absGemini);
     pushUniqueDir(sandboxAllowReadDirs, absGemini);
+  } else if (argGeminiDir) {
+    const absGemini = resolve(argGeminiDir);
+    pushUniqueDir(sandboxAllowWriteDirs, absGemini);
+    pushUniqueDir(sandboxAllowReadDirs, absGemini);
   }
-  const cmdBase = (cfg.command.split(/[\\/]/).pop() ?? "").toLowerCase();
+  if (isAgyProvider) {
+    const absGemini = resolve(effectiveGeminiDir ?? join(homedir(), ".gemini"));
+    const absAntigravity = resolve(homedir(), ".antigravity");
+    pushUniqueDir(sandboxAllowWriteDirs, absGemini);
+    pushUniqueDir(sandboxAllowReadDirs, absGemini);
+    pushUniqueDir(sandboxAllowWriteDirs, absAntigravity);
+    pushUniqueDir(sandboxAllowReadDirs, absAntigravity);
+  }
   const isPiProvider =
     cfg.id === "pi-acp" ||
     cmdBase === "nous-pi-acp" ||
@@ -732,8 +778,6 @@ function normalizeCustomProvider(
       rawArgs.push("--mcp-direct-tools", [...new Set(directTools)].join(","));
     }
   }
-  const isAgyProvider =
-    cfg.id === "agy-acp" || cmdBase === "agy" || cmdBase === "agy.exe" || cmdBase === "agy.cmd";
   const additionalReadDirs = normalizeAdditionalReadDirs(
     maybeProfile.additionalReadDirs ?? (cfg as AcpServerLaunchConfig).additionalReadDirs,
   );
@@ -784,6 +828,26 @@ function normalizeCustomProvider(
     }
   }
 
+  const cfgLaunch = cfg as AcpServerLaunchConfig;
+  const sandboxAllowLocalBinding =
+    cfgLaunch.sandboxAllowLocalBinding !== undefined
+      ? cfgLaunch.sandboxAllowLocalBinding
+      : isAgyProvider
+        ? true
+        : undefined;
+  const sandboxAllowAllUnixSockets =
+    cfgLaunch.sandboxAllowAllUnixSockets !== undefined
+      ? cfgLaunch.sandboxAllowAllUnixSockets
+      : isAgyProvider
+        ? true
+        : undefined;
+  const sandboxAllowMachLookup =
+    cfgLaunch.sandboxAllowMachLookup !== undefined
+      ? [...cfgLaunch.sandboxAllowMachLookup]
+      : isAgyProvider
+        ? [...DEFAULT_AGY_SANDBOX_MACH_LOOKUP]
+        : undefined;
+
   return {
     id: cfg.id,
     command: resolved.command,
@@ -792,6 +856,11 @@ function normalizeCustomProvider(
     ...(Object.keys(extraEnv).length > 0 ? { extraEnv } : {}),
     ...(sandboxAllowWriteDirs.length > 0 ? { sandboxAllowWriteDirs } : {}),
     ...(sandboxAllowReadDirs.length > 0 ? { sandboxAllowReadDirs } : {}),
+    ...(sandboxAllowLocalBinding !== undefined ? { sandboxAllowLocalBinding } : {}),
+    ...(sandboxAllowAllUnixSockets !== undefined ? { sandboxAllowAllUnixSockets } : {}),
+    ...(sandboxAllowMachLookup && sandboxAllowMachLookup.length > 0
+      ? { sandboxAllowMachLookup }
+      : {}),
     ...(additionalReadDirs.length > 0 ? { additionalReadDirs } : {}),
     ...(effectivePolicy ? { acpPermissionPolicy: effectivePolicy } : {}),
     ...(mergedCliBypass.length > 0 ? { cliBypassArgs: mergedCliBypass } : {}),

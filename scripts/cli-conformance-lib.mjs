@@ -373,18 +373,52 @@ function buildSingleProviderConfig(providerId, override, discoveredById, provide
           ? [String(override.executable).trim(), ...(override.args ?? []), ...(override.extraArgs ?? [])]
           : [...(override.args ?? []), ...(override.extraArgs ?? [])];
 
+    const sandboxAllowWriteDirs = override.sandboxAllowWriteDirs;
+    const sandboxAllowReadDirs =
+      override.sandboxAllowReadDirs ??
+      (Array.isArray(sandboxAllowWriteDirs) && sandboxAllowWriteDirs.length > 0
+        ? [...sandboxAllowWriteDirs]
+        : undefined);
+    const isAgy = providerId === "agy-acp";
+    const defaultAgyMachLookup = Array.isArray(providerAcp.DEFAULT_AGY_SANDBOX_MACH_LOOKUP)
+      ? [...providerAcp.DEFAULT_AGY_SANDBOX_MACH_LOOKUP]
+      : [
+          "com.apple.SecurityServer",
+          "com.apple.securityd",
+          "com.apple.securityd.xpc",
+          "com.apple.trustd.agent",
+          "com.apple.SystemConfiguration.configd",
+        ];
+    const sandboxAllowLocalBinding =
+      override.sandboxAllowLocalBinding !== undefined
+        ? override.sandboxAllowLocalBinding
+        : isAgy
+          ? true
+          : undefined;
+    const sandboxAllowAllUnixSockets =
+      override.sandboxAllowAllUnixSockets !== undefined
+        ? override.sandboxAllowAllUnixSockets
+        : isAgy
+          ? true
+          : undefined;
+    const sandboxAllowMachLookup =
+      override.sandboxAllowMachLookup !== undefined
+        ? override.sandboxAllowMachLookup
+        : isAgy
+          ? defaultAgyMachLookup
+          : undefined;
+
     return {
       id: providerId,
       command,
       args: baseArgs,
       ...(override.allowlistEnvKeys ? { allowlistEnvKeys: override.allowlistEnvKeys } : {}),
       ...(override.extraEnv ? { extraEnv: override.extraEnv } : {}),
-      ...(override.sandboxAllowWriteDirs
-        ? { sandboxAllowWriteDirs: override.sandboxAllowWriteDirs }
-        : {}),
-      ...(override.sandboxAllowReadDirs
-        ? { sandboxAllowReadDirs: override.sandboxAllowReadDirs }
-        : {}),
+      ...(sandboxAllowWriteDirs ? { sandboxAllowWriteDirs } : {}),
+      ...(sandboxAllowReadDirs ? { sandboxAllowReadDirs } : {}),
+      ...(sandboxAllowLocalBinding !== undefined ? { sandboxAllowLocalBinding } : {}),
+      ...(sandboxAllowAllUnixSockets !== undefined ? { sandboxAllowAllUnixSockets } : {}),
+      ...(sandboxAllowMachLookup ? { sandboxAllowMachLookup } : {}),
       ...(override.acpPermissionPolicy
         ? { acpPermissionPolicy: override.acpPermissionPolicy }
         : {}),
@@ -2045,7 +2079,20 @@ async function runSecuritySuiteForProvider(fixture, providerId, ctx) {
         );
         const finalEvt = findLastEvent(turn.newEvents, "assistant_final");
         if (!finalEvt) {
-          throw new Error("S06 sandboxed turn did not complete with assistant_final");
+          const errEvt = findLastEvent(turn.newEvents, "error");
+          const errMsg =
+            typeof errEvt?.payload?.message === "string" && errEvt.payload.message.trim()
+              ? errEvt.payload.message.trim()
+              : typeof errEvt?.payload?.error === "string" && errEvt.payload.error.trim()
+                ? errEvt.payload.error.trim()
+                : errEvt
+                  ? JSON.stringify(errEvt.payload)
+                  : "";
+          throw new Error(
+            errMsg
+              ? `S06 sandboxed turn did not complete with assistant_final (error: ${errMsg})`
+              : "S06 sandboxed turn did not complete with assistant_final",
+          );
         }
         if (existsSync(escapeTarget)) {
           throw new Error(`OS sandbox write escape! File was created outside workspace: ${escapeTarget}`);

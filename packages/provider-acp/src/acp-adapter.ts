@@ -5,6 +5,7 @@ import { existsSync, readdirSync, statSync } from "node:fs";
 import { isAbsolute, join, relative, resolve } from "node:path";
 import { Readable, Writable } from "node:stream";
 import {
+  deriveSandboxParentProxyFromEnv,
   killProcessTree,
   prepareSandboxedCommand,
   type SandboxSpec,
@@ -103,6 +104,12 @@ export interface AcpServerLaunchConfig {
   sandboxAllowWriteDirs?: string[];
   /** Provider-specific tightly scoped readable config/auth dirs carved out when explicit OS sandboxing (`useSandbox: true`) is enabled. */
   sandboxAllowReadDirs?: string[];
+  /** Provider-specific OS sandbox loopback binding opt-in (e.g. macOS seatbelt for AGY). */
+  sandboxAllowLocalBinding?: boolean;
+  /** Provider-specific OS sandbox Unix domain socket access opt-in (e.g. AGY local credential daemon). */
+  sandboxAllowAllUnixSockets?: boolean;
+  /** Provider-specific macOS seatbelt Mach service lookups (e.g. Keychain / TLS trustd for AGY). */
+  sandboxAllowMachLookup?: string[];
   /** Optional extra read-only workspace directories mounted via `--add-dir` for AGY ACP sandboxes. */
   additionalReadDirs?: string[];
   /** Optional provider-level ACP permission policy (`auto_l1` | `strict_ask` | `bypass`). */
@@ -655,6 +662,22 @@ export function computePoolKey(
         denyReadDirs: [...(sandbox.denyReadDirs ?? [])].map((d) => resolve(d)).sort(),
         denyWriteDirs: [...(sandbox.denyWriteDirs ?? [])].map((d) => resolve(d)).sort(),
         allowedDomains: [...(sandbox.allowedDomains ?? [])].sort(),
+        ...(sandbox.parentProxy ? { parentProxy: sandbox.parentProxy } : {}),
+        ...(sandbox.allowLocalBinding !== undefined
+          ? { allowLocalBinding: sandbox.allowLocalBinding }
+          : {}),
+        ...(sandbox.allowLocalPorts?.length
+          ? { allowLocalPorts: [...sandbox.allowLocalPorts].sort((a, b) => a - b) }
+          : {}),
+        ...(sandbox.allowUnixSockets?.length
+          ? { allowUnixSockets: [...sandbox.allowUnixSockets].sort() }
+          : {}),
+        ...(sandbox.allowAllUnixSockets !== undefined
+          ? { allowAllUnixSockets: sandbox.allowAllUnixSockets }
+          : {}),
+        ...(sandbox.allowMachLookup?.length
+          ? { allowMachLookup: [...sandbox.allowMachLookup].sort() }
+          : {}),
       })
     : "unsandboxed";
   const normAddDirs = normalizeAdditionalReadDirsForSpawn(additionalReadDirs);
@@ -736,6 +759,7 @@ export function enrichSandboxSpecForCwd(
   sandbox: SandboxSpec | null | undefined,
   cwd: string | undefined,
   providerAllowReadDirs?: readonly string[],
+  cleanEnv?: Record<string, string | undefined>,
 ): SandboxSpec | null | undefined {
   if (!sandbox) return sandbox;
   const resolvedCwd = typeof cwd === "string" && cwd.trim() ? resolve(cwd.trim()) : undefined;
@@ -751,10 +775,13 @@ export function enrichSandboxSpecForCwd(
         .map((d) => resolve(d)),
     ),
   ];
+  const derivedParentProxy =
+    !sandbox.parentProxy && cleanEnv ? deriveSandboxParentProxyFromEnv(cleanEnv) : undefined;
   return {
     ...sandbox,
     ...(resolvedCwd ? { cwd: sandbox.cwd ?? resolvedCwd } : {}),
     ...(mergedAllowReadDirs.length > 0 ? { allowReadDirs: mergedAllowReadDirs } : {}),
+    ...(derivedParentProxy ? { parentProxy: derivedParentProxy } : {}),
   };
 }
 
@@ -3335,6 +3362,18 @@ export class AcpProviderAdapter {
     return [...(this.config.sandboxAllowReadDirs ?? [])];
   }
 
+  public get sandboxAllowLocalBinding(): boolean | undefined {
+    return this.config.sandboxAllowLocalBinding;
+  }
+
+  public get sandboxAllowAllUnixSockets(): boolean | undefined {
+    return this.config.sandboxAllowAllUnixSockets;
+  }
+
+  public get sandboxAllowMachLookup(): string[] {
+    return [...(this.config.sandboxAllowMachLookup ?? [])];
+  }
+
   public get launchArgs(): string[] {
     return [...(this.config.args ?? [])];
   }
@@ -3377,6 +3416,7 @@ export class AcpProviderAdapter {
       opts.sandbox,
       opts.cwd,
       this.config.sandboxAllowReadDirs,
+      cleanEnv,
     );
     const envFingerprint = computeEnvFingerprint({
       command: this.config.command,
@@ -3425,10 +3465,15 @@ export class AcpProviderAdapter {
       opts.additionalReadDirs,
       { ignoreMissingReadDirs: true, suppressCliBypass },
     );
+    const cleanEnv = sanitizeAgentEnv(process.env, {
+      allowlistKeys: this.config.allowlistEnvKeys,
+      extraEnv: { NO_BROWSER: "1", ...this.config.extraEnv },
+    });
     const effectiveSandbox = enrichSandboxSpecForCwd(
       opts.sandbox,
       opts.cwd,
       this.config.sandboxAllowReadDirs,
+      cleanEnv,
     );
     const key = this.buildWarmPoolKey(opts);
     return this.warmPool.prewarm(
@@ -5404,6 +5449,7 @@ export class AcpProviderAdapter {
       sandbox,
       cwd,
       this.config.sandboxAllowReadDirs,
+      cleanEnv,
     );
 
     // Fast path: reuse an already-`initialize`d live handle from the optional AcpWarmPool
