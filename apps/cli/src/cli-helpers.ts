@@ -1,5 +1,10 @@
 import { Command } from "commander";
 import {
+  BOT_SOFT_ROLLOVER_STEPS_MAX,
+  BOT_SOFT_ROLLOVER_STEPS_MIN,
+  BotSoftRolloverStepsSchema,
+} from "@nous/protocol";
+import {
   loadCredentialsEnvFile,
   normalizeRemotePathInput,
   readCurrentProfileName,
@@ -511,8 +516,10 @@ function formatHumanReadableOutput(data: unknown): string | null {
     const lines = [`Bots (${bots.length}):`];
     for (const b of bots) {
       const modelSpec = `${String(b.defaultProvider ?? "?")}/${String(b.defaultModel ?? "?")}`;
+      const softRollover =
+        typeof b.softRolloverSteps === "number" ? ` softRollover=${b.softRolloverSteps}` : "";
       lines.push(
-        `  ${padCol(String(b.id ?? ""), 20)} ${padCol(String(b.name ?? ""), 20)} ${padCol(modelSpec, 28)} ${String(b.permissionPolicy ?? "")}`,
+        `  ${padCol(String(b.id ?? ""), 20)} ${padCol(String(b.name ?? ""), 20)} ${padCol(modelSpec, 28)} ${String(b.permissionPolicy ?? "")}${softRollover}`,
       );
     }
     return lines.join("\n");
@@ -870,6 +877,32 @@ export const parseTokenBudgetOption = (raw: string): number => {
     );
   }
   return value;
+};
+
+export const parseSoftRolloverStepsOption = (
+  raw: string,
+  opts?: { allowClear?: boolean },
+): number | null => {
+  const trimmed = String(raw).trim();
+  const clearHint = opts?.allowClear ? ' (or "clear" to unset)' : "";
+  if (opts?.allowClear && (trimmed.toLowerCase() === "clear" || trimmed === "")) {
+    return null;
+  }
+  if (!/^\d+$/.test(trimmed)) {
+    throw new CliError(
+      `Invalid --soft-rollover-steps "${raw}": must be an integer between ${BOT_SOFT_ROLLOVER_STEPS_MIN} and ${BOT_SOFT_ROLLOVER_STEPS_MAX}${clearHint}.`,
+      { code: "CLI_USAGE_ERROR", exitCode: 2 },
+    );
+  }
+  const value = Number(trimmed);
+  const parsed = BotSoftRolloverStepsSchema.safeParse(value);
+  if (!parsed.success) {
+    throw new CliError(
+      `Invalid --soft-rollover-steps "${raw}": must be an integer between ${BOT_SOFT_ROLLOVER_STEPS_MIN} and ${BOT_SOFT_ROLLOVER_STEPS_MAX}${clearHint}.`,
+      { code: "CLI_USAGE_ERROR", exitCode: 2 },
+    );
+  }
+  return parsed.data;
 };
 
 export const parseOptionIds = (raw: string[] | undefined): string[] => {
