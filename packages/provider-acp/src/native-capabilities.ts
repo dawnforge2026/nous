@@ -135,6 +135,15 @@ export function isEffortConfigOption(opt: acp.SessionConfigOption): boolean {
   );
 }
 
+export function isPrimaryModeConfigOption(opt: acp.SessionConfigOption): boolean {
+  const id = String(opt.id ?? "").toLowerCase();
+  return id === "mode" || id === "permission_mode";
+}
+
+export function isCollaborationModeConfigOption(opt: acp.SessionConfigOption): boolean {
+  return String(opt.id ?? "").toLowerCase() === "collaboration_mode";
+}
+
 export function isModeConfigOption(opt: acp.SessionConfigOption): boolean {
   const id = String(opt.id ?? "").toLowerCase();
   return (
@@ -147,7 +156,8 @@ export function isModeConfigOption(opt: acp.SessionConfigOption): boolean {
 
 /**
  * Extracts normalized `ProviderMode[]` and `currentModeId` from either:
- * 1) Explicit ACP `modes` object (`{ availableModes, currentModeId }`), OR
+ * 1) Explicit ACP `modes` object (`{ availableModes, currentModeId }`), merging any non-duplicate
+ *    workflow modes (such as `plan`) advertised in a separate `collaboration_mode` `configOption`, OR
  * 2) A mode-category `SessionConfigOption` (e.g. Codex `collaboration_mode`, Claude `mode`).
  */
 export function extractModesFromAcp(input: {
@@ -181,17 +191,43 @@ export function extractModesFromAcp(input: {
       });
     }
     const currentModeId = readString(modesRec, ["currentModeId", "current_mode_id"]) ?? null;
-    // Also detect if there is a parallel mode configOption for fallback
-    const modeOpt = input.configOptions?.find((o) => o.type === "select" && isModeConfigOption(o));
+    const modeConfigOpts = (input.configOptions ?? []).filter(
+      (o) => o.type === "select" && isModeConfigOption(o),
+    );
+    // Preserve orthogonal workflow modes (e.g. Codex `collaboration_mode`: `plan` / `default`)
+    // when explicit `modes.availableModes` only advertises permission-tier modes.
+    for (const opt of modeConfigOpts) {
+      if (opt.type !== "select" || !isCollaborationModeConfigOption(opt)) continue;
+      const items = flattenSelectOptionItems(opt.options);
+      for (const item of items) {
+        if (!item.value || seen.has(item.value)) continue;
+        seen.add(item.value);
+        const { semantic, requiresWritePermission } = classifyProviderModeSemantic(
+          item.value,
+          item.name,
+        );
+        availableModes.push({
+          id: item.value,
+          name: item.name,
+          description: item.description ?? null,
+          semantic,
+          requiresWritePermission,
+        });
+      }
+    }
+    const primaryModeOpt =
+      modeConfigOpts.find((o) => isPrimaryModeConfigOption(o)) ?? modeConfigOpts[0];
     return {
       availableModes,
       currentModeId,
-      modeConfigOptionId: modeOpt ? String(modeOpt.id) : null,
+      modeConfigOptionId: primaryModeOpt ? String(primaryModeOpt.id) : null,
     };
   }
 
   if (Array.isArray(input.configOptions)) {
-    const modeOpt = input.configOptions.find((o) => o.type === "select" && isModeConfigOption(o));
+    const modeOpt =
+      input.configOptions.find((o) => o.type === "select" && isPrimaryModeConfigOption(o)) ??
+      input.configOptions.find((o) => o.type === "select" && isModeConfigOption(o));
     if (modeOpt && modeOpt.type === "select") {
       const items = flattenSelectOptionItems(modeOpt.options);
       const availableModes: ProviderMode[] = items.map((item) => {
@@ -207,6 +243,27 @@ export function extractModesFromAcp(input: {
           requiresWritePermission,
         };
       });
+      const seen = new Set(availableModes.map((m) => m.id));
+      for (const opt of input.configOptions) {
+        if (opt.type !== "select" || opt === modeOpt || !isCollaborationModeConfigOption(opt)) {
+          continue;
+        }
+        for (const item of flattenSelectOptionItems(opt.options)) {
+          if (!item.value || seen.has(item.value)) continue;
+          seen.add(item.value);
+          const { semantic, requiresWritePermission } = classifyProviderModeSemantic(
+            item.value,
+            item.name,
+          );
+          availableModes.push({
+            id: item.value,
+            name: item.name,
+            description: item.description ?? null,
+            semantic,
+            requiresWritePermission,
+          });
+        }
+      }
       const currentModeId =
         typeof modeOpt.currentValue === "string" && modeOpt.currentValue.trim()
           ? modeOpt.currentValue.trim()
@@ -385,20 +442,31 @@ export function extractSupportsEffortFromAcp(
 }
 
 /**
- * Extracts non-`model`, non-`thought_level`/effort, non-`mode` select `SessionConfigOption`s
- * (such as `fast`, `ultracode`, etc.) into canonical `ProviderExtraConfigOption[]`.
+ * Extracts non-`model`, non-`thought_level`/effort, non-primary-`mode` select `SessionConfigOption`s
+ * (such as `fast`, `ultracode`, and orthogonal `collaboration_mode` when explicit `modes` or a
+ * primary `mode`/`permission_mode` option is also present) into canonical `ProviderExtraConfigOption[]`.
  */
 export function extractExtraConfigOptionsFromAcp(
   configOptions: readonly acp.SessionConfigOption[] | null | undefined,
+  opts?: { hasExplicitModes?: boolean },
 ): ProviderExtraConfigOption[] {
   if (!Array.isArray(configOptions) || configOptions.length === 0) return [];
+  const hasPrimaryModeOption = configOptions.some(
+    (opt) => opt && opt.type === "select" && isPrimaryModeConfigOption(opt),
+  );
+  const preserveCollaborationMode = Boolean(opts?.hasExplicitModes || hasPrimaryModeOption);
   const out: ProviderExtraConfigOption[] = [];
   const seen = new Set<string>();
 
   for (const opt of configOptions) {
     if (!opt || opt.type !== "select") continue;
-    if (isModelConfigOption(opt) || isEffortConfigOption(opt) || isModeConfigOption(opt)) {
+    if (isModelConfigOption(opt) || isEffortConfigOption(opt)) {
       continue;
+    }
+    if (isModeConfigOption(opt)) {
+      if (!(preserveCollaborationMode && isCollaborationModeConfigOption(opt))) {
+        continue;
+      }
     }
     const id = String(opt.id ?? "").trim();
     if (!id || seen.has(id)) continue;

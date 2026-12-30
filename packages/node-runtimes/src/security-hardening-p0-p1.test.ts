@@ -21,6 +21,7 @@ import {
   prepareSandboxedCommand,
   probeCustomQuotaProvider,
   probeNodeProviderQuota,
+  resolveSandboxFilesystemConfig,
   spawnDetachedLifecycleProcess,
   versionMatches,
   type HerdrPtyRuntime,
@@ -368,6 +369,97 @@ describe("@nous/node-runtimes P0/P1 security & reliability hardening", () => {
         // When OS sandbox is unavailable (e.g. AppArmor bwrap restricted), MUST throw OS_SANDBOX_UNAVAILABLE
         expect(err instanceof Error ? err.message : String(err)).toContain("OS_SANDBOX_UNAVAILABLE");
       }
+    });
+
+    it("resolveSandboxFilesystemConfig carves out active provider config dirs across all 4 CLIs while keeping ~/.ssh, ~/.aws, ~/.gnupg, sibling profiles, and <profileRoot>/secrets strictly denied", () => {
+      const home = makeDir("nous-sandbox-carveout-home");
+      const workProfile = join(home, ".nous-profiles", "work");
+      const siblingProfile = join(home, ".nous-profiles", "home");
+      const workSecrets = join(workProfile, "secrets");
+      const geminiDir = join(workProfile, "providers", "gemini");
+      const claudeDir = join(workProfile, "providers", "claude");
+      const claudeJson = join(home, ".claude.json");
+      const codexDir = join(workProfile, "providers", "codex");
+      const piDir = join(workProfile, "providers", "pi");
+      const workspace = join(home, "workspace");
+      for (const d of [workSecrets, siblingProfile, geminiDir, claudeDir, codexDir, piDir, workspace]) {
+        mkdirSync(d, { recursive: true });
+      }
+      writeFileSync(claudeJson, "{}", "utf-8");
+
+      const cases = [
+        { name: "agy-acp", carveOuts: [geminiDir, join(home, ".antigravity")] },
+        { name: "claude-acp (isolated)", carveOuts: [claudeDir, claudeJson] },
+        { name: "claude-acp (default)", carveOuts: [join(home, ".claude"), claudeJson] },
+        { name: "codex-acp (isolated)", carveOuts: [codexDir] },
+        { name: "codex-acp (default)", carveOuts: [join(home, ".codex")] },
+        { name: "pi-acp", carveOuts: [piDir] },
+      ];
+
+      for (const tc of cases) {
+        const cfg = resolveSandboxFilesystemConfig(
+          {
+            allowWriteDirs: [workspace, ...tc.carveOuts],
+            allowReadDirs: tc.carveOuts,
+          },
+          home,
+        );
+        // Active provider carve-outs are present in allowRead and allowWrite
+        for (const allowed of tc.carveOuts) {
+          expect(cfg.allowRead, `${tc.name} allowRead ${allowed}`).toContain(allowed);
+          expect(cfg.allowWrite, `${tc.name} allowWrite ${allowed}`).toContain(allowed);
+        }
+        // Immutable secrets and profile container roots remain strictly denied
+        for (const mustDeny of [
+          join(home, ".ssh"),
+          join(home, ".aws"),
+          join(home, ".gnupg"),
+          join(home, ".nous", "secrets"),
+          join(home, ".nous-profiles"),
+          join(home, ".nous"),
+        ]) {
+          expect(cfg.denyRead, `${tc.name} denyRead ${mustDeny}`).toContain(mustDeny);
+        }
+        // Profile-isolated carve-outs MUST additionally deny `<profileRoot>/secrets` (read & write)
+        if (tc.carveOuts.some((p) => p.startsWith(workProfile))) {
+          expect(cfg.denyRead, `${tc.name} denyRead work/secrets`).toContain(workSecrets);
+          expect(cfg.denyWrite, `${tc.name} denyWrite work/secrets`).toContain(workSecrets);
+        }
+      }
+
+      // Default ~/.claude carve-out un-denies ONLY ~/.claude while keeping ~/.codex denied
+      const defaultClaudeCfg = resolveSandboxFilesystemConfig(
+        {
+          allowWriteDirs: [workspace, join(home, ".claude"), claudeJson],
+          allowReadDirs: [join(home, ".claude"), claudeJson],
+        },
+        home,
+      );
+      expect(defaultClaudeCfg.denyRead).not.toContain(join(home, ".claude"));
+      expect(defaultClaudeCfg.denyRead).toContain(join(home, ".codex"));
+
+      // Adversarial broad or secret allowReadDirs MUST be rejected
+      const adversarial = resolveSandboxFilesystemConfig(
+        {
+          allowWriteDirs: [workspace],
+          allowReadDirs: [
+            home,
+            join(home, ".ssh"),
+            join(home, ".aws"),
+            join(home, ".gnupg"),
+            join(home, ".nous"),
+            join(home, ".nous-profiles"),
+            workProfile,
+            workSecrets,
+            join(home, ".nous", "secrets"),
+          ],
+        },
+        home,
+      );
+      expect(adversarial.allowRead).toEqual([]);
+      expect(adversarial.denyRead).toContain(join(home, ".ssh"));
+      expect(adversarial.denyRead).toContain(join(home, ".aws"));
+      expect(adversarial.denyRead).toContain(join(home, ".nous-profiles"));
     });
 
     it("killProcessTree kills surviving PGID grandchildren ignoring SIGTERM even after group leader exits", async () => {

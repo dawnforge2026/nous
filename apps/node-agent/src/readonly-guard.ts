@@ -5,6 +5,7 @@ export interface ReadOnlyGuardPromptInput {
   title: string;
   kind?: string;
   rawInput?: unknown;
+  locations?: ReadonlyArray<{ path: string; line?: number | null }>;
 }
 
 export type ReadOnlyGuardVerdict =
@@ -114,23 +115,34 @@ function asRecord(val: unknown): Record<string, unknown> | null {
     : null;
 }
 
+function quoteArgvTokenForReadOnly(arg: string): string {
+  if (arg.length === 0) return "''";
+  if (!/[\s"'\\;&|<>`$(){}[\]*?~!\r\n#]/.test(arg)) {
+    return arg;
+  }
+  return `'${arg.replace(/'/g, "'\"'\"'")}'`;
+}
+
+function extractShellCommandFromField(val: unknown): string | undefined {
+  if (typeof val === "string" && val.trim()) {
+    return val.trim();
+  }
+  if (Array.isArray(val) && val.length > 0 && val.every((x) => typeof x === "string")) {
+    const joined = val.map(quoteArgvTokenForReadOnly).join(" ").trim();
+    if (joined) return joined;
+  }
+  return undefined;
+}
+
 function extractShellCommandForReadOnly(req: ReadOnlyGuardPromptInput): string | undefined {
   const obj = asRecord(req.rawInput);
   if (obj) {
     for (const k of SHELL_INPUT_KEYS) {
-      const v = obj[k];
-      if (typeof v === "string" && v.trim()) {
-        return v.trim();
-      }
+      const extracted = extractShellCommandFromField(obj[k]);
+      if (extracted) return extracted;
     }
-    if (Array.isArray(obj.argv) && obj.argv.length > 0 && obj.argv.every((x) => typeof x === "string")) {
-      return obj.argv
-        .map((arg) =>
-          /[\s"'\\;&|<>`$(){}[\]*?~!\r\n#]/.test(arg) ? `'${arg.replace(/'/g, "'\"'\"'")}'` : arg,
-        )
-        .join(" ")
-        .trim();
-    }
+    const fromArgv = extractShellCommandFromField(obj.argv);
+    if (fromArgv) return fromArgv;
   }
   const trimmedTitle = req.title.trim();
   if (TITLE_SHELL_PREFIX_RE.test(trimmedTitle)) {
@@ -153,18 +165,106 @@ const FILE_PATH_KEYS = [
   "target",
   "targetPath",
   "newPath",
+  "new_path",
   "oldPath",
+  "old_path",
+  "movePath",
+  "move_path",
   "file",
   "dir",
   "directory",
 ] as const;
 
+const APPLY_PATCH_TEXT_KEYS = [
+  "patch",
+  "patchText",
+  "patch_text",
+  "input",
+  "diff",
+  "unified_diff",
+  "unifiedDiff",
+  "content",
+  "text",
+] as const;
+
+const APPLY_PATCH_HEADER_RE = /^\*\*\*\s+(?:(?:Update|Add|Delete)\s+File|Move\s+to):\s*(.+)$/i;
+
+const NON_PATH_CHANGES_MAP_KEYS = new Set([
+  "type",
+  "kind",
+  "action",
+  "status",
+  "content",
+  "patch",
+  "diff",
+  "unified_diff",
+  "unifieddiff",
+  "oldtext",
+  "newtext",
+  "old_content",
+  "new_content",
+  "path",
+  "filepath",
+  "file_path",
+]);
+
+export function extractApplyPatchPaths(text: string): string[] {
+  if (!text || !text.includes("***")) return [];
+  const out: string[] = [];
+  for (const rawLine of text.split(/\r?\n/)) {
+    const m = APPLY_PATCH_HEADER_RE.exec(rawLine.trim());
+    if (!m?.[1]) continue;
+    let candidate = m[1].trim();
+    if (
+      candidate.length >= 2 &&
+      ((candidate.startsWith('"') && candidate.endsWith('"')) ||
+        (candidate.startsWith("'") && candidate.endsWith("'")))
+    ) {
+      candidate = candidate.slice(1, -1).trim();
+    }
+    if (candidate) {
+      out.push(candidate);
+    }
+  }
+  return out;
+}
+
+export function hasApplyPatchOrChangesInput(raw: unknown): boolean {
+  if (typeof raw === "string") {
+    return extractApplyPatchPaths(raw).length > 0;
+  }
+  const obj = asRecord(raw);
+  if (!obj) return false;
+  for (const k of APPLY_PATCH_TEXT_KEYS) {
+    const v = obj[k];
+    if (typeof v === "string" && extractApplyPatchPaths(v).length > 0) {
+      return true;
+    }
+  }
+  const changesRec = asRecord(obj.changes);
+  if (changesRec && Object.keys(changesRec).length > 0) {
+    return true;
+  }
+  return false;
+}
+
 function collectCandidateFilePaths(raw: unknown, out: string[], depth = 0): void {
   if (depth > 4 || raw === null || raw === undefined) return;
+  if (typeof raw === "string") {
+    for (const p of extractApplyPatchPaths(raw)) {
+      out.push(p);
+    }
+    return;
+  }
   if (Array.isArray(raw)) {
     for (const item of raw) {
       if (typeof item === "string" && item.trim()) {
-        out.push(item.trim());
+        const patchPaths = extractApplyPatchPaths(item);
+        if (patchPaths.length > 0) {
+          out.push(...patchPaths);
+        } else {
+          out.push(item.trim());
+        }
       } else {
         collectCandidateFilePaths(item, out, depth + 1);
       }
@@ -179,11 +279,56 @@ function collectCandidateFilePaths(raw: unknown, out: string[], depth = 0): void
       out.push(v.trim());
     }
   }
-  for (const arrKey of ["files", "paths", "edits", "changes", "targets"]) {
-    if (obj[arrKey] !== undefined) {
-      collectCandidateFilePaths(obj[arrKey], out, depth + 1);
+  for (const patchKey of APPLY_PATCH_TEXT_KEYS) {
+    const v = obj[patchKey];
+    if (typeof v === "string" && v.includes("***")) {
+      for (const p of extractApplyPatchPaths(v)) {
+        out.push(p);
+      }
     }
   }
+  for (const arrKey of ["files", "paths", "edits", "changes", "targets"]) {
+    const sub = obj[arrKey];
+    if (sub === undefined) continue;
+    // Support Codex `changes: Record<path, FileChange>` (and map-keyed `files`) in addition to arrays
+    const subRec = arrKey === "changes" ? asRecord(sub) : null;
+    if (subRec) {
+      const hasDirectPathField = FILE_PATH_KEYS.some(
+        (pk) => typeof subRec[pk] === "string" && (subRec[pk] as string).trim().length > 0,
+      );
+      for (const [mapKey, mapVal] of Object.entries(subRec)) {
+        const trimmedKey = mapKey.trim();
+        const valIsObject = Boolean(mapVal && typeof mapVal === "object");
+        const isMetaKey = NON_PATH_CHANGES_MAP_KEYS.has(trimmedKey.toLowerCase());
+        if (
+          trimmedKey &&
+          !isMetaKey &&
+          (valIsObject || (!hasDirectPathField && (trimmedKey.includes("/") || trimmedKey.includes("\\") || trimmedKey.includes("."))))
+        ) {
+          out.push(trimmedKey);
+        }
+        collectCandidateFilePaths(mapVal, out, depth + 1);
+      }
+    } else {
+      collectCandidateFilePaths(sub, out, depth + 1);
+    }
+  }
+}
+
+export function collectAcpCandidateFilePaths(
+  rawInput: unknown,
+  locations?: ReadonlyArray<{ path: string; line?: number | null }>,
+): string[] {
+  const out: string[] = [];
+  collectCandidateFilePaths(rawInput, out);
+  if (Array.isArray(locations)) {
+    for (const loc of locations) {
+      if (loc && typeof loc.path === "string" && loc.path.trim()) {
+        out.push(loc.path.trim());
+      }
+    }
+  }
+  return out;
 }
 
 function isDoubleQuoteEscapable(next: string | undefined): boolean {
@@ -2760,7 +2905,11 @@ function collectMutatingShellPathCandidatesInner(
       for (let i = 0; i < args.length; i++) {
         const a = args[i]!.toLowerCase();
         if (
-          (a === "-c" || a === "-lc" || a === "/c" || a === "-command") &&
+          (a === "-c" ||
+            a === "-lc" ||
+            a === "/c" ||
+            a === "-command" ||
+            (verb !== "cmd" && /^-[a-z]+c$/.test(a))) &&
           args[i + 1] !== undefined
         ) {
           foundInlineScript = true;
@@ -3377,24 +3526,27 @@ export function evaluateReadOnlyRootsForAcpRequest(input: {
 
   const kind = input.req.kind?.trim().toLowerCase();
   const title = input.req.title.trim();
+  const hasPatchOrChanges = hasApplyPatchOrChangesInput(input.req.rawInput);
 
-  // Read-only file/search tools are always allowed inside readOnlyRoots
-  if (kind && READ_ONLY_KINDS.has(kind) && !FILE_MUTATING_TOOL_TITLE_RE.test(title)) {
-    return { blocked: false };
-  }
-  if ((!kind || kind === "other") && READ_ONLY_TOOL_TITLE_RE.test(title) && !FILE_MUTATING_TOOL_TITLE_RE.test(title)) {
-    return { blocked: false };
+  // Read-only file/search tools are allowed inside readOnlyRoots ONLY when not carrying apply_patch / changes payloads
+  if (!hasPatchOrChanges) {
+    if (kind && READ_ONLY_KINDS.has(kind) && !FILE_MUTATING_TOOL_TITLE_RE.test(title)) {
+      return { blocked: false };
+    }
+    if ((!kind || kind === "other") && READ_ONLY_TOOL_TITLE_RE.test(title) && !FILE_MUTATING_TOOL_TITLE_RE.test(title)) {
+      return { blocked: false };
+    }
   }
 
   const isFileMutating =
+    hasPatchOrChanges ||
     (kind !== undefined && FILE_MUTATING_KINDS.has(kind)) ||
     FILE_MUTATING_TOOL_TITLE_RE.test(title);
   if (!isFileMutating) {
     return { blocked: false };
   }
 
-  const candidatePaths: string[] = [];
-  collectCandidateFilePaths(input.req.rawInput, candidatePaths);
+  const candidatePaths = collectAcpCandidateFilePaths(input.req.rawInput, input.req.locations);
 
   if (candidatePaths.length === 0) {
     if (input.cwd) {

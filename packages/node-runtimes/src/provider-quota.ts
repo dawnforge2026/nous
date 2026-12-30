@@ -57,6 +57,13 @@ export const CLAUDE_MANUAL_OAUTH_TIMEOUT_MS = 15_000;
  *    INTENTIONALLY EXCLUDED to preserve account safety.
  */
 
+export interface ProviderQuotaExecutionConfig {
+  /** Safe non-secret execution env overrides (e.g. `HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY`, `CODEX_HOME`, `CLAUDE_CONFIG_DIR`). Filtered through `sanitizeSubprocessEnv` so Hub/IM/API secrets can never leak. */
+  env?: Record<string, string>;
+  /** Optional safe CLI isolation args (e.g. AGY `--gemini-dir`, `--app-data-dir`). */
+  args?: string[];
+}
+
 export interface QuotaProbeContext {
   nodeId: string;
   extraBinDirs?: string[];
@@ -78,6 +85,8 @@ export interface QuotaProbeContext {
   profileRoot?: string;
   /** Optional explicit list of allowed root directories for `tokenFilePath`. */
   allowedTokenFileRoots?: string[];
+  /** Optional per-provider safe execution env/args overrides keyed by quota or ACP provider ID. */
+  providerConfigs?: Record<string, ProviderQuotaExecutionConfig>;
 }
 
 /**
@@ -142,6 +151,96 @@ function extractJsonObject(raw: string): unknown | null {
 function asRecord(v: unknown): Record<string, unknown> | null {
   if (!v || typeof v !== "object" || Array.isArray(v)) return null;
   return v as Record<string, unknown>;
+}
+
+const SAFE_QUOTA_ENV_KEYS: ReadonlySet<string> = new Set([
+  "HTTP_PROXY",
+  "HTTPS_PROXY",
+  "ALL_PROXY",
+  "NO_PROXY",
+  "http_proxy",
+  "https_proxy",
+  "all_proxy",
+  "no_proxy",
+  "CODEX_HOME",
+  "CLAUDE_CONFIG_DIR",
+  "GEMINI_CLI_HOME",
+  "PI_CODING_AGENT_DIR",
+]);
+
+function resolveProviderQuotaExecConfig(
+  ctx: QuotaProbeContext,
+  keys: readonly string[],
+): { env: Record<string, string>; args: string[] } {
+  const env: Record<string, string> = {};
+  const args: string[] = [];
+  const configs = ctx.providerConfigs;
+  if (!configs) return { env, args };
+
+  const lowered = new Map<string, ProviderQuotaExecutionConfig>();
+  for (const [k, v] of Object.entries(configs)) {
+    if (v) lowered.set(k.trim().toLowerCase(), v);
+  }
+  for (const key of keys) {
+    const cfg = lowered.get(key.toLowerCase());
+    if (!cfg) continue;
+    if (cfg.env) {
+      for (const [envKey, envVal] of Object.entries(cfg.env)) {
+        if (typeof envVal === "string" && envVal.length > 0 && SAFE_QUOTA_ENV_KEYS.has(envKey)) {
+          env[envKey] = envVal;
+        }
+      }
+    }
+    if (Array.isArray(cfg.args)) {
+      for (const arg of cfg.args) {
+        if (typeof arg === "string" && arg.trim().length > 0) {
+          args.push(arg.trim());
+        }
+      }
+    }
+  }
+  return { env, args };
+}
+
+function extractSafeAgyIsolationArgs(rawArgs: readonly string[]): string[] {
+  const out: string[] = [];
+  let hasGeminiDir = false;
+  let hasAppDataDir = false;
+  for (let i = 0; i < rawArgs.length; i++) {
+    const arg = rawArgs[i]!;
+    if (arg === "--gemini-dir" && i + 1 < rawArgs.length && rawArgs[i + 1]?.trim()) {
+      if (!hasGeminiDir) {
+        out.push("--gemini-dir", rawArgs[i + 1]!.trim());
+        hasGeminiDir = true;
+      }
+      i += 1;
+      continue;
+    }
+    if (arg.startsWith("--gemini-dir=")) {
+      const val = arg.slice("--gemini-dir=".length).trim();
+      if (val && !hasGeminiDir) {
+        out.push("--gemini-dir", val);
+        hasGeminiDir = true;
+      }
+      continue;
+    }
+    if (arg === "--app-data-dir" && i + 1 < rawArgs.length && rawArgs[i + 1]?.trim()) {
+      if (!hasAppDataDir) {
+        out.push("--app-data-dir", rawArgs[i + 1]!.trim());
+        hasAppDataDir = true;
+      }
+      i += 1;
+      continue;
+    }
+    if (arg.startsWith("--app-data-dir=")) {
+      const val = arg.slice("--app-data-dir=".length).trim();
+      if (val && !hasAppDataDir) {
+        out.push("--app-data-dir", val);
+        hasAppDataDir = true;
+      }
+    }
+  }
+  return out;
 }
 
 /**
@@ -316,7 +415,10 @@ export class AntigravityCliQuotaAdapter implements QuotaProviderAdapter {
       };
     }
 
+    const execCfg = resolveProviderQuotaExecConfig(ctx, ["antigravity", "agy-acp", "agy"]);
+    const agyIsolationArgs = extractSafeAgyIsolationArgs(execCfg.args);
     const env = sanitizeSubprocessEnv(process.env, {
+      ...execCfg.env,
       AGY_CLI_DISABLE_AUTO_UPDATE: "true",
       AGENT_BROWSER_NO_VERSION_CHECK: "1",
     });
@@ -345,7 +447,7 @@ export class AntigravityCliQuotaAdapter implements QuotaProviderAdapter {
       };
     }
 
-    const usageRes = await ctx.execCli(agyBin, usageArgs, {
+    const usageRes = await ctx.execCli(agyBin, [...usageArgs, ...agyIsolationArgs], {
       timeoutMs: AGY_QUOTA_TIMEOUT_MS,
       env,
     });
@@ -588,7 +690,9 @@ export class CodexAppServerQuotaAdapter implements QuotaProviderAdapter {
       "features.plugins=false",
       "app-server",
     ];
+    const execCfg = resolveProviderQuotaExecConfig(ctx, ["codex", "codex-acp"]);
     const env = sanitizeSubprocessEnv(process.env, {
+      ...execCfg.env,
       AGENT_BROWSER_NO_VERSION_CHECK: "1",
     });
 
@@ -598,6 +702,11 @@ export class CodexAppServerQuotaAdapter implements QuotaProviderAdapter {
       detached: process.platform !== "win32",
       env,
     });
+
+    // Guard stdio pipes against uncaught EPIPE/EOF when codex app-server exits early
+    child.stdin?.on("error", () => undefined);
+    child.stdout?.on("error", () => undefined);
+    child.stderr?.on("error", () => undefined);
 
     let stderrBuf = "";
     let stdoutBuf = "";
@@ -716,7 +825,11 @@ export class CodexAppServerQuotaAdapter implements QuotaProviderAdapter {
         throw new Error(String(errRec?.message ?? "initialize failed"));
       }
 
-      child.stdin?.write(`${JSON.stringify({ jsonrpc: "2.0", method: "initialized", params: {} })}\n`);
+      try {
+        child.stdin?.write(`${JSON.stringify({ jsonrpc: "2.0", method: "initialized", params: {} })}\n`);
+      } catch {
+        // Child exited before initialized notification; read RPC below will fail cleanly
+      }
 
       const rlRes = await sendRpc(2, "account/rateLimits/read", {}, CODEX_RPC_READ_TIMEOUT_MS);
       if (rlRes.error) {
@@ -772,9 +885,19 @@ interface LocalClaudeOAuthCredential {
   fingerprint: string;
 }
 
-async function readLocalClaudeOAuthCredential(homeDir: string): Promise<LocalClaudeOAuthCredential | null> {
-  // 1. Check ~/.claude/.credentials.json
-  const credPath = join(homeDir, ".claude", ".credentials.json");
+async function readLocalClaudeOAuthCredential(
+  homeDir: string,
+  claudeConfigDir?: string,
+): Promise<LocalClaudeOAuthCredential | null> {
+  const defaultClaudeDir = resolve(join(homeDir, ".claude"));
+  const effectiveClaudeDir = claudeConfigDir?.trim()
+    ? resolve(claudeConfigDir.trim())
+    : defaultClaudeDir;
+  const isCustomConfigDir =
+    Boolean(claudeConfigDir?.trim()) && effectiveClaudeDir !== defaultClaudeDir;
+
+  // 1. Check <CLAUDE_CONFIG_DIR>/.credentials.json (or ~/.claude/.credentials.json)
+  const credPath = join(effectiveClaudeDir, ".credentials.json");
   if (existsSync(credPath)) {
     try {
       const st = statSync(credPath);
@@ -800,8 +923,8 @@ async function readLocalClaudeOAuthCredential(homeDir: string): Promise<LocalCla
     }
   }
 
-  // 2. macOS Keychain fallback (strictly in-memory, never logged or returned)
-  if (process.platform === "darwin") {
+  // 2. macOS Keychain fallback (strictly in-memory, never logged or returned; skipped for custom isolated CLAUDE_CONFIG_DIR)
+  if (process.platform === "darwin" && !isCustomConfigDir) {
     try {
       const { stdout } = await execFileAsync(
         "security",
@@ -951,7 +1074,9 @@ export async function probeClaudeManualOAuthQuota(
 ): Promise<ProviderQuotaReading> {
   const fetchedAt = ctx.now();
   const home = ctx.homeDir ?? homedir();
-  const cred = await readLocalClaudeOAuthCredential(home);
+  const execCfg = resolveProviderQuotaExecConfig(ctx, ["claude", "claude-acp"]);
+  const claudeConfigDir = execCfg.env.CLAUDE_CONFIG_DIR || process.env.CLAUDE_CONFIG_DIR;
+  const cred = await readLocalClaudeOAuthCredential(home, claudeConfigDir);
   if (!cred) {
     return {
       nodeId: ctx.nodeId,
@@ -2445,6 +2570,8 @@ export class GenericCommandQuotaAdapter implements QuotaProviderAdapter {
       detached: process.platform !== "win32",
       env,
     });
+    child.stdout?.on("error", () => undefined);
+    child.stderr?.on("error", () => undefined);
 
     let stdoutBuf = "";
     let stderrBuf = "";
@@ -2608,6 +2735,7 @@ export async function probeCustomQuotaProvider(
     lookupDns: opts.lookupDns,
     profileRoot: opts.profileRoot,
     allowedTokenFileRoots: opts.allowedTokenFileRoots,
+    providerConfigs: opts.providerConfigs,
   };
   const adapter = createCustomQuotaAdapter(config);
   return adapter.probe(ctx);
@@ -2633,6 +2761,7 @@ export interface ProbeNodeProviderQuotaOptions {
   lookupDns?: (hostname: string) => Promise<string[]>;
   profileRoot?: string;
   allowedTokenFileRoots?: string[];
+  providerConfigs?: Record<string, ProviderQuotaExecutionConfig>;
 }
 
 async function defaultExecQuotaCli(
@@ -2683,6 +2812,7 @@ export async function probeNodeProviderQuota(
     lookupDns: opts.lookupDns,
     profileRoot: opts.profileRoot,
     allowedTokenFileRoots: opts.allowedTokenFileRoots,
+    providerConfigs: opts.providerConfigs,
   };
 
   const targetProvider = opts.provider?.trim().toLowerCase();

@@ -64,7 +64,9 @@ import {
   type MobileCuaPolicyInput,
   type ProbeLocalCliVersionsOptions,
   type ProbeNodeProviderQuotaOptions,
+  type ProviderQuotaExecutionConfig,
   type RunLocalCliUpdateOptions,
+  type SandboxSpec,
 } from "@nous/node-runtimes";
 import {
   ApprovalResolutionSchema,
@@ -102,6 +104,7 @@ import {
   GitDiscoverReposParamsSchema,
   HostExecParamsSchema,
   isToolCallMutating,
+  isWriteCapableModeId,
   mergeApprovalRulesConfig,
   MOBILE_CUA_JSONRPC_ERROR_CODES,
   MobileCuaActionParamsSchema,
@@ -171,6 +174,7 @@ import {
   type McpServerConfig,
   type NodeAcpWarmPoolConfigInput,
   type NodeCapabilities,
+  type PermissionLevel,
   type PolicyRejectionRecord,
   type ProviderModelOption,
   type SessionEventPush,
@@ -379,15 +383,18 @@ export function mergeMcpServers(
 }
 
 /**
- * Merges workspace cwd, provider writable state/auth dirs, and node-level sandbox allowlists
+ * Merges workspace cwd, provider writable/readable state/auth dirs, and node-level sandbox allowlists
  * when an ACP turn explicitly opts into OS-level sandboxing (`useSandbox: true`).
  */
 export function buildTurnSandboxSpec(opts: {
   cwd: string;
   requestedAllowedDomains?: string[];
   providerAllowWriteDirs?: string[];
+  providerAllowReadDirs?: string[];
+  additionalReadDirs?: string[];
+  profileRootDir?: string;
   nodeSandbox?: NodeSandboxAllowlistOptions;
-}): { allowWriteDirs: string[]; allowedDomains: string[] } {
+}): SandboxSpec {
   const allowWriteDirs = [
     ...new Set(
       [
@@ -399,6 +406,24 @@ export function buildTurnSandboxSpec(opts: {
         .filter(Boolean),
     ),
   ];
+  const allowReadDirs = [
+    ...new Set(
+      [
+        ...(opts.providerAllowReadDirs ?? []),
+        ...(opts.providerAllowWriteDirs ?? []),
+        ...(opts.additionalReadDirs ?? []),
+      ]
+        .map((d) => d.trim())
+        .filter(Boolean),
+    ),
+  ];
+  const denyReadDirs: string[] = [];
+  const denyWriteDirs: string[] = [];
+  if (opts.profileRootDir?.trim()) {
+    const profileSecrets = join(resolve(opts.profileRootDir.trim()), "secrets");
+    denyReadDirs.push(profileSecrets);
+    denyWriteDirs.push(profileSecrets);
+  }
   const allowedDomains = [
     ...new Set(
       [...(opts.requestedAllowedDomains ?? []), ...(opts.nodeSandbox?.allowedDomains ?? [])]
@@ -406,7 +431,13 @@ export function buildTurnSandboxSpec(opts: {
         .filter(Boolean),
     ),
   ];
-  return { allowWriteDirs, allowedDomains };
+  return {
+    allowWriteDirs,
+    ...(allowReadDirs.length > 0 ? { allowReadDirs } : {}),
+    ...(denyReadDirs.length > 0 ? { denyReadDirs } : {}),
+    ...(denyWriteDirs.length > 0 ? { denyWriteDirs } : {}),
+    allowedDomains,
+  };
 }
 
 function resolveBridgeProfilesDir(
@@ -592,6 +623,8 @@ export class NodeAgent {
   private readonly activeRuns = new Map<string, ActiveRunState>();
   /** Maps native ACP session IDs back to Hub session IDs for out-of-band `session.native_meta` forwarding. */
   private readonly nativeRefToSessionId = new Map<string, string>();
+  /** Tracks last known permission level per Hub session ID so `session.set_config_option` enforces L0 fail-closed. */
+  private readonly sessionPermissionLevels = new Map<string, PermissionLevel>();
   /** Providers that have already reported live native capabilities in this NodeAgent lifetime. */
   private readonly probedNativeProviders = new Set<string>();
   private readonly probeProvidersOnStartup: boolean;
@@ -998,6 +1031,67 @@ export class NodeAgent {
     const piModels = discoverPiModelsFromDir(piDir);
     if (piModels.length === 0) return undefined;
     return { "pi-acp": piModels };
+  }
+
+  /**
+   * Builds per-provider safe execution env/args for `probeNodeProviderQuota` from configured
+   * ACP providers (forwarding ONLY proxy & profile-isolation env vars and AGY isolation flags,
+   * never API keys, tokens, or Hub/IM secrets).
+   */
+  private buildProviderQuotaConfigs(): Record<string, ProviderQuotaExecutionConfig> {
+    const SAFE_PROXY_AND_ISOLATION_ENV_KEYS = new Set([
+      "HTTP_PROXY",
+      "HTTPS_PROXY",
+      "ALL_PROXY",
+      "NO_PROXY",
+      "http_proxy",
+      "https_proxy",
+      "all_proxy",
+      "no_proxy",
+      "CODEX_HOME",
+      "CLAUDE_CONFIG_DIR",
+      "GEMINI_CLI_HOME",
+      "PI_CODING_AGENT_DIR",
+    ]);
+    const out: Record<string, ProviderQuotaExecutionConfig> = {};
+
+    for (const [providerId, cfg] of this.providerConfigs.entries()) {
+      const safeEnv: Record<string, string> = {};
+      for (const [k, v] of Object.entries(cfg.extraEnv ?? {})) {
+        if (typeof v === "string" && v.length > 0 && SAFE_PROXY_AND_ISOLATION_ENV_KEYS.has(k)) {
+          safeEnv[k] = v;
+        }
+      }
+
+      const safeArgs: string[] = [];
+      if (providerId === "agy-acp" || providerId === "antigravity" || providerId === "agy") {
+        const rawArgs = cfg.args ?? [];
+        for (let i = 0; i < rawArgs.length; i++) {
+          const a = rawArgs[i]!;
+          if ((a === "--gemini-dir" || a === "--app-data-dir") && rawArgs[i + 1]?.trim()) {
+            safeArgs.push(a, rawArgs[i + 1]!.trim());
+            i += 1;
+          } else if (a.startsWith("--gemini-dir=") || a.startsWith("--app-data-dir=")) {
+            const eq = a.indexOf("=");
+            const flag = a.slice(0, eq);
+            const val = a.slice(eq + 1).trim();
+            if (val) safeArgs.push(flag, val);
+          }
+        }
+      }
+
+      if (Object.keys(safeEnv).length === 0 && safeArgs.length === 0) continue;
+      const entry: ProviderQuotaExecutionConfig = {
+        ...(Object.keys(safeEnv).length > 0 ? { env: safeEnv } : {}),
+        ...(safeArgs.length > 0 ? { args: safeArgs } : {}),
+      };
+      out[providerId] = entry;
+      if (providerId === "agy-acp") out.antigravity = entry;
+      if (providerId === "codex-acp") out.codex = entry;
+      if (providerId === "claude-acp") out.claude = entry;
+    }
+
+    return out;
   }
 
   public listProviders(): string[] {
@@ -1982,6 +2076,9 @@ export class NodeAgent {
                 cwd: parsed.cwd,
                 requestedAllowedDomains: parsed.allowedDomains,
                 providerAllowWriteDirs: adapter.sandboxAllowWriteDirs,
+                providerAllowReadDirs: adapter.sandboxAllowReadDirs,
+                additionalReadDirs: parsed.additionalReadDirs,
+                profileRootDir: this.profileRootDir,
                 nodeSandbox: this.sandboxPolicy,
               })
             : null;
@@ -2169,6 +2266,7 @@ export class NodeAgent {
             title: string;
             kind?: string;
             rawInput?: unknown;
+            locations?: Array<{ path: string; line?: number | null }>;
             options: Array<{ optionId: string; name: string; kind: string }>;
           }): Promise<ApprovalDecision> => {
             const verdict = evaluateAcpPermissionRequest({
@@ -2299,6 +2397,7 @@ export class NodeAgent {
           if (parsed.nativeSessionRef) {
             this.nativeRefToSessionId.set(parsed.nativeSessionRef, parsed.sessionId);
           }
+          this.sessionPermissionLevels.set(parsed.sessionId, parsed.permissionLevel);
           let accumulatedUsage: UsageEvent | null = null;
           let heldDoneEvent: DoneEvent | null = null;
 
@@ -2637,6 +2736,7 @@ export class NodeAgent {
           if (parsed.reason === "session_deleted" || parsed.reason === "bot_deleted") {
             this.fencedGenerations.delete(parsed.sessionId);
             this.approvalGrants.clearSession(parsed.sessionId);
+            this.sessionPermissionLevels.delete(parsed.sessionId);
           } else {
             const prevFence = this.fencedGenerations.get(parsed.sessionId) ?? 0;
             if (parsed.newGeneration > prevFence) {
@@ -2686,6 +2786,8 @@ export class NodeAgent {
                   cwd: parsed.cwd,
                   requestedAllowedDomains: parsed.allowedDomains,
                   providerAllowWriteDirs: adapter.sandboxAllowWriteDirs,
+                  providerAllowReadDirs: adapter.sandboxAllowReadDirs,
+                  profileRootDir: this.profileRootDir,
                   nodeSandbox: this.sandboxPolicy,
                 })
               : null,
@@ -2698,6 +2800,7 @@ export class NodeAgent {
         case "session.set_mode": {
           const parsed = SessionSetModeParamsSchema.parse(params);
           this.nativeRefToSessionId.set(parsed.nativeSessionRef, parsed.sessionId);
+          this.sessionPermissionLevels.set(parsed.sessionId, parsed.permissionLevel);
           const adapter = this.adapters.get(parsed.provider);
           if (!adapter || typeof adapter.setSessionMode !== "function") {
             replyOk({
@@ -2719,8 +2822,38 @@ export class NodeAgent {
         case "session.set_config_option": {
           const parsed = SessionSetConfigOptionParamsSchema.parse(params);
           this.nativeRefToSessionId.set(parsed.nativeSessionRef, parsed.sessionId);
+          const rawPerm =
+            params && typeof params === "object" && !Array.isArray(params)
+              ? (params as Record<string, unknown>).permissionLevel
+              : undefined;
+          const explicitPerm: PermissionLevel | undefined =
+            rawPerm === "L0" || rawPerm === "L1" || rawPerm === "L2" ? rawPerm : undefined;
+          if (explicitPerm) {
+            this.sessionPermissionLevels.set(parsed.sessionId, explicitPerm);
+          }
+          const effectivePermissionLevel =
+            explicitPerm ?? this.sessionPermissionLevels.get(parsed.sessionId);
+          const normConfigId = parsed.configId.trim().toLowerCase();
+          const isKnownModeConfigId =
+            normConfigId === "mode" ||
+            normConfigId === "permission_mode" ||
+            normConfigId === "collaboration_mode";
           const adapter = this.adapters.get(parsed.provider);
           if (!adapter || typeof adapter.setSessionConfigOption !== "function") {
+            if (
+              effectivePermissionLevel === "L0" &&
+              isKnownModeConfigId &&
+              isWriteCapableModeId(parsed.value)
+            ) {
+              replyOk({
+                applied: false,
+                warm: false,
+                configId: parsed.configId,
+                value: parsed.value,
+                reason: "l0_write_mode_forbidden",
+              });
+              return;
+            }
             replyOk({
               applied: false,
               warm: false,
@@ -2734,7 +2867,21 @@ export class NodeAgent {
             nativeSessionRef: parsed.nativeSessionRef,
             configId: parsed.configId,
             value: parsed.value,
+            ...(effectivePermissionLevel ? { permissionLevel: effectivePermissionLevel } : {}),
           });
+          if (
+            !result.applied &&
+            !result.warm &&
+            effectivePermissionLevel === "L0" &&
+            isKnownModeConfigId &&
+            isWriteCapableModeId(parsed.value)
+          ) {
+            replyOk({
+              ...result,
+              reason: "l0_write_mode_forbidden",
+            });
+            return;
+          }
           replyOk(result);
           return;
         }
@@ -4229,6 +4376,15 @@ export class NodeAgent {
 
         case "node.provider_quota": {
           const parsed = NodeProviderQuotaParamsSchema.parse(params ?? {});
+          const derivedProviderConfigs = this.buildProviderQuotaConfigs();
+          const mergedProviderConfigs =
+            Object.keys(derivedProviderConfigs).length > 0 ||
+            this.providerQuotaOptions?.providerConfigs
+              ? {
+                  ...derivedProviderConfigs,
+                  ...(this.providerQuotaOptions?.providerConfigs ?? {}),
+                }
+              : undefined;
           const report = await probeNodeProviderQuota({
             nodeId: this.identity.nodeId,
             provider: parsed.provider,
@@ -4241,7 +4397,9 @@ export class NodeAgent {
             ...(this.browserExtraBinDirs.length > 0
               ? { extraBinDirs: this.browserExtraBinDirs }
               : {}),
+            ...(this.profileRootDir ? { profileRoot: this.profileRootDir } : {}),
             ...this.providerQuotaOptions,
+            ...(mergedProviderConfigs ? { providerConfigs: mergedProviderConfigs } : {}),
           });
           replyOk(report);
           return;

@@ -148,8 +148,43 @@ describe("@nous/protocol native ACP slash commands, modes, and config options", 
       semantic: "bypass",
       requiresWritePermission: true,
     });
+    // Real codex-acp modes: read-only, workspace-write, agent ("Auto review"), agent-full-access ("Full access")
+    expect(classifyProviderModeSemantic("read-only", "Read Only")).toEqual({
+      semantic: "plan",
+      requiresWritePermission: false,
+    });
+    expect(classifyProviderModeSemantic("workspace-write", "Workspace Write")).toEqual({
+      semantic: "accept_edits",
+      requiresWritePermission: true,
+    });
+    expect(classifyProviderModeSemantic("agent", "Auto review")).toEqual({
+      semantic: "auto",
+      requiresWritePermission: true,
+    });
+    expect(classifyProviderModeSemantic("auto-review", "Auto review")).toEqual({
+      semantic: "auto",
+      requiresWritePermission: true,
+    });
+    expect(classifyProviderModeSemantic("agent-full-access", "Full access")).toEqual({
+      semantic: "bypass",
+      requiresWritePermission: true,
+    });
+    expect(classifyProviderModeSemantic("full-access", "Full access")).toEqual({
+      semantic: "bypass",
+      requiresWritePermission: true,
+    });
+    expect(classifyProviderModeSemantic("danger-full-access", "Danger Full Access")).toEqual({
+      semantic: "bypass",
+      requiresWritePermission: true,
+    });
     expect(isWriteCapableModeId("accept-edits")).toBe(true);
+    expect(isWriteCapableModeId("workspace-write")).toBe(true);
+    expect(isWriteCapableModeId("agent")).toBe(true);
+    expect(isWriteCapableModeId("agent-full-access")).toBe(true);
+    expect(isWriteCapableModeId("full-access")).toBe(true);
+    expect(isWriteCapableModeId("danger-full-access")).toBe(true);
     expect(isWriteCapableModeId("plan")).toBe(false);
+    expect(isWriteCapableModeId("read-only")).toBe(false);
   });
 
   it("validates NativeMetaEvent, snapshot, and RPC schemas", () => {

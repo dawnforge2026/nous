@@ -427,7 +427,9 @@ export function classifyProviderModeSemantic(
     normId === "read-only" ||
     normId === "readonly" ||
     normName === "plan" ||
-    normName === "plan mode"
+    normName === "plan mode" ||
+    normName === "read only" ||
+    normName === "read-only"
   ) {
     return { semantic: "plan", requiresWritePermission: false };
   }
@@ -440,7 +442,15 @@ export function classifyProviderModeSemantic(
     normId === "yolo" ||
     normId === "dangerously-skip-permissions" ||
     normId === "dangerously_skip_permissions" ||
-    normName.includes("bypass permission")
+    normId === "agent-full-access" ||
+    normId === "agent_full_access" ||
+    normId === "full-access" ||
+    normId === "full_access" ||
+    normId === "danger-full-access" ||
+    normId === "danger_full_access" ||
+    normName.includes("bypass permission") ||
+    normName === "full access" ||
+    normName === "danger full access"
   ) {
     return { semantic: "bypass", requiresWritePermission: true };
   }
@@ -452,7 +462,11 @@ export function classifyProviderModeSemantic(
     normId === "dontask" ||
     normId === "dont_ask" ||
     normId === "dont-ask" ||
-    normName === "accept edits"
+    normId === "workspace-write" ||
+    normId === "workspace_write" ||
+    normId === "workspacewrite" ||
+    normName === "accept edits" ||
+    normName === "workspace write"
   ) {
     return { semantic: "accept_edits", requiresWritePermission: true };
   }
@@ -465,8 +479,12 @@ export function classifyProviderModeSemantic(
     normId === "full_auto" ||
     normId === "full-auto" ||
     normId === "fullauto" ||
+    normId === "agent" ||
+    normId === "auto-review" ||
+    normId === "auto_review" ||
     normName === "auto" ||
-    normName === "full auto"
+    normName === "full auto" ||
+    normName === "auto review"
   ) {
     return { semantic: "auto", requiresWritePermission: true };
   }

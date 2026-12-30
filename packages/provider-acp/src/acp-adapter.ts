@@ -10,6 +10,7 @@ import {
   type SandboxSpec,
 } from "@nous/node-runtimes";
 import {
+  classifyProviderModeSemantic,
   classifyToolCategory,
   isGenuineDelegationToolName,
   isNativeSubagentSpawnTool,
@@ -57,8 +58,10 @@ import {
   extractGoalStateFromUpdate,
   extractModesFromAcp,
   extractSupportsEffortFromAcp,
+  isCollaborationModeConfigOption,
   isModeConfigOption,
   isModelConfigOption,
+  isPrimaryModeConfigOption,
   normalizeCanonicalEffortList,
 } from "./native-capabilities.js";
 import {
@@ -98,6 +101,8 @@ export interface AcpServerLaunchConfig {
   extraEnv?: Record<string, string>;
   /** Provider-specific writable state/auth dirs merged when explicit OS sandboxing (`useSandbox: true`) is enabled. */
   sandboxAllowWriteDirs?: string[];
+  /** Provider-specific tightly scoped readable config/auth dirs carved out when explicit OS sandboxing (`useSandbox: true`) is enabled. */
+  sandboxAllowReadDirs?: string[];
   /** Optional extra read-only workspace directories mounted via `--add-dir` for AGY ACP sandboxes. */
   additionalReadDirs?: string[];
   /** Optional provider-level ACP permission policy (`auto_l1` | `strict_ask` | `bypass`). */
@@ -135,6 +140,7 @@ export interface AcpApprovalPrompt {
   title: string;
   kind?: string;
   rawInput?: unknown;
+  locations?: Array<{ path: string; line?: number | null }>;
   options: Array<{ optionId: string; name: string; kind: string }>;
 }
 
@@ -311,6 +317,7 @@ interface ActiveTurnContext {
 interface WarmProcessEntry {
   key: string;
   cwd: string;
+  permissionLevel?: PermissionLevel;
   child: ChildProcessByStdio<Writable, Readable, Readable>;
   pid?: number;
   childClosed: Promise<void>;
@@ -337,6 +344,7 @@ interface WarmProcessEntry {
       currentModeId: string | null;
       modeConfigOptionId: string | null;
       hasExplicitModes: boolean;
+      explicitModeIds?: Set<string>;
     }
   >;
   sessionAvailableCommands: Map<string, ProviderSlashCommand[]>;
@@ -386,10 +394,10 @@ export function extractHonestCapabilities(init: acp.InitializeResponse): Provide
   };
 }
 
-function mapDecisionToAcpOption(
+export function mapDecisionToAcpOption(
   decision: ApprovalDecision,
   options: Array<{ optionId: string; name: string; kind: string }>,
-): string {
+): string | null {
   // Always map approved decisions (`allow_once` / `allow_session` / `allow_tree`) to `allow_once`
   // at the ACP subprocess boundary so Nous's own fine-grained 4-tier policy, scoped grant cache,
   // and `readOnlyRoots` guard continue intercepting subsequent commands instead of delegating a
@@ -402,11 +410,11 @@ function mapDecisionToAcpOption(
       "allow_once"
     );
   }
+  // Fail-closed: never fall back to an arbitrary/allow option when rejecting.
   return (
     options.find((o) => o.kind === "reject_once")?.optionId ??
     options.find((o) => o.kind === "reject_always")?.optionId ??
-    options[options.length - 1]?.optionId ??
-    "reject_once"
+    null
   );
 }
 
@@ -636,6 +644,7 @@ export function computePoolKey(
   const sandboxSig = sandbox
     ? JSON.stringify({
         allowWriteDirs: [...sandbox.allowWriteDirs].map((d) => resolve(d)).sort(),
+        allowReadDirs: [...(sandbox.allowReadDirs ?? [])].map((d) => resolve(d)).sort(),
         denyReadDirs: [...(sandbox.denyReadDirs ?? [])].map((d) => resolve(d)).sort(),
         denyWriteDirs: [...(sandbox.denyWriteDirs ?? [])].map((d) => resolve(d)).sort(),
         allowedDomains: [...(sandbox.allowedDomains ?? [])].sort(),
@@ -3235,6 +3244,18 @@ export class AcpProviderAdapter {
     return [...(this.config.sandboxAllowWriteDirs ?? [])];
   }
 
+  public get sandboxAllowReadDirs(): string[] {
+    return [...(this.config.sandboxAllowReadDirs ?? [])];
+  }
+
+  public get launchArgs(): string[] {
+    return [...(this.config.args ?? [])];
+  }
+
+  public get extraEnv(): Record<string, string> {
+    return { ...(this.config.extraEnv ?? {}) };
+  }
+
   public get warmProcessCount(): number {
     return this.pool.size;
   }
@@ -3825,11 +3846,14 @@ export class AcpProviderAdapter {
 
   /**
    * Applies a provider-specific ACP config option override on a live warm session.
+   * Enforces the L0 write-mode guard whenever `configId` is a mode option
+   * (`mode`, `permission_mode`, `collaboration_mode`, or `category === "mode"`).
    */
   public async setSessionConfigOption(opts: {
     nativeSessionRef: string;
     configId: string;
     value: string;
+    permissionLevel?: PermissionLevel;
     signal?: AbortSignal;
   }): Promise<{
     applied: boolean;
@@ -3852,6 +3876,21 @@ export class AcpProviderAdapter {
     const options = entry.sessionConfigOptions.get(opts.nativeSessionRef) ?? [];
     const targetOpt = options.find((o) => String(o.id ?? "") === opts.configId);
     const mappedVal = this.resolveSelectOptionValue(targetOpt, opts.value);
+
+    const effectivePermissionLevel = opts.permissionLevel ?? entry.permissionLevel;
+    if (
+      effectivePermissionLevel === "L0" &&
+      this.isForbiddenL0ModeConfigChange(entry, opts.nativeSessionRef, opts.configId, opts.value, mappedVal, targetOpt)
+    ) {
+      return {
+        applied: false,
+        warm: true,
+        configId: opts.configId,
+        value: opts.value,
+        snapshot: this.buildSessionNativeSnapshot(entry, opts.nativeSessionRef),
+        reason: "l0_write_mode_forbidden",
+      };
+    }
 
     try {
       const resp = await this.requestWithTimeoutAndAbort(
@@ -5221,6 +5260,7 @@ export class AcpProviderAdapter {
         const warmEntry: WarmProcessEntry = {
           key: poolKey,
           cwd: warmHandle.cwd,
+          permissionLevel: warmOpts?.permissionLevel,
           child: warmHandle.child,
           pid: warmHandle.pid,
           childClosed: warmHandle.childClosed,
@@ -5365,6 +5405,7 @@ export class AcpProviderAdapter {
     const entry: WarmProcessEntry = {
       key: poolKey,
       cwd: resolve(cwd),
+      permissionLevel: warmOpts?.permissionLevel,
       child,
       pid: child.pid,
       childClosed,
@@ -5532,6 +5573,27 @@ export class AcpProviderAdapter {
           turn.pendingApprovalCount += 1;
           turn.onApprovalPauseChanged?.();
         }
+        const rawLocations = p.toolCall.locations;
+        const locations = Array.isArray(rawLocations)
+          ? rawLocations
+              .filter(
+                (loc): loc is { path: string; line?: number | null } =>
+                  Boolean(
+                    loc &&
+                      typeof loc === "object" &&
+                      typeof loc.path === "string" &&
+                      loc.path.trim().length > 0,
+                  ),
+              )
+              .map((loc) => ({
+                path: loc.path.trim(),
+                ...(typeof loc.line === "number"
+                  ? { line: loc.line }
+                  : loc.line === null
+                    ? { line: null }
+                    : {}),
+              }))
+          : undefined;
         let decision: ApprovalDecision;
         try {
           decision = turn?.onApprovalRequest
@@ -5540,6 +5602,7 @@ export class AcpProviderAdapter {
                 title: p.toolCall.title ?? "Tool call",
                 kind: p.toolCall.kind ?? undefined,
                 rawInput: p.toolCall.rawInput,
+                ...(locations && locations.length > 0 ? { locations } : {}),
                 options: p.options.map((o) => ({
                   optionId: o.optionId,
                   name: o.name,
@@ -5558,6 +5621,9 @@ export class AcpProviderAdapter {
           decision,
           p.options.map((o) => ({ optionId: o.optionId, name: o.name, kind: o.kind })),
         );
+        if (!optionId) {
+          return { outcome: { outcome: "cancelled" } };
+        }
         return { outcome: { outcome: "selected", optionId } };
       },
       onSessionUpdate: async (ctx) => {
@@ -6640,7 +6706,9 @@ export class AcpProviderAdapter {
     const commands = entry.sessionAvailableCommands.get(sessionId) ?? [];
     const modesState = entry.sessionModes.get(sessionId);
     const configOptions = entry.sessionConfigOptions.get(sessionId);
-    const extraConfigOptions = extractExtraConfigOptionsFromAcp(configOptions);
+    const extraConfigOptions = extractExtraConfigOptionsFromAcp(configOptions, {
+      hasExplicitModes: Boolean(modesState?.hasExplicitModes),
+    });
     const rawModels = extractAvailableModelsFromAcp(configOptions);
     const availableModels = rawModels.map((m) => {
       const known = this.discoveredModelEfforts.get(m.id);
@@ -6727,12 +6795,20 @@ export class AcpProviderAdapter {
       modes,
       configOptions: configOptions ?? entry.sessionConfigOptions.get(sessionId),
     });
-    const hasExplicitModes = Boolean(
+    const rawExplicitModes =
       modes &&
-        typeof modes === "object" &&
-        Array.isArray((modes as { availableModes?: unknown }).availableModes) &&
-        (modes as { availableModes: unknown[] }).availableModes.length > 0,
-    );
+      typeof modes === "object" &&
+      Array.isArray((modes as { availableModes?: unknown }).availableModes)
+        ? (modes as { availableModes: unknown[] }).availableModes
+        : [];
+    const hasExplicitModes = rawExplicitModes.length > 0;
+    const explicitModeIds = new Set<string>();
+    for (const rawMode of rawExplicitModes) {
+      if (rawMode && typeof rawMode === "object" && typeof (rawMode as { id?: unknown }).id === "string") {
+        const id = (rawMode as { id: string }).id.trim();
+        if (id) explicitModeIds.add(id);
+      }
+    }
     if (extracted.availableModes.length === 0 && !extracted.currentModeId) {
       return;
     }
@@ -6745,6 +6821,7 @@ export class AcpProviderAdapter {
       currentModeId: extracted.currentModeId ?? existing?.currentModeId ?? null,
       modeConfigOptionId: extracted.modeConfigOptionId ?? existing?.modeConfigOptionId ?? null,
       hasExplicitModes: hasExplicitModes || Boolean(existing?.hasExplicitModes),
+      explicitModeIds: hasExplicitModes ? explicitModeIds : existing?.explicitModeIds,
     });
     if (opts?.emit !== false) {
       this.emitNativeMetaSnapshot(entry, sessionId);
@@ -6777,6 +6854,7 @@ export class AcpProviderAdapter {
       currentModeId,
       modeConfigOptionId: existing?.modeConfigOptionId ?? null,
       hasExplicitModes: Boolean(existing?.hasExplicitModes),
+      explicitModeIds: existing?.explicitModeIds,
     });
     entry.appliedModes.set(sessionId, currentModeId);
     this.emitNativeMetaSnapshot(entry, sessionId);
@@ -6840,20 +6918,42 @@ export class AcpProviderAdapter {
       entry.capabilities = { ...entry.capabilities, supportsEffort: true };
     }
 
-    const modeOpt = configOptions.find((o) => o.type === "select" && isModeConfigOption(o));
-    if (modeOpt) {
+    const modeOpts = configOptions.filter((o) => o.type === "select" && isModeConfigOption(o));
+    if (modeOpts.length > 0) {
       const existingModes = entry.sessionModes.get(sessionId);
       if (!existingModes || !existingModes.hasExplicitModes) {
         this.recordSessionModes(entry, sessionId, undefined, configOptions, { emit: false });
       } else {
+        // Preserve explicit permission-tier modes while merging orthogonal workflow modes (e.g. `collaboration_mode`: `plan`)
+        // without clobbering `currentModeId` from `collaboration_mode.currentValue`.
+        const primaryModeOpt = modeOpts.find((o) => isPrimaryModeConfigOption(o));
         const nextCurrent =
-          modeOpt.type === "select" && typeof modeOpt.currentValue === "string"
-            ? modeOpt.currentValue
+          primaryModeOpt &&
+          primaryModeOpt.type === "select" &&
+          typeof primaryModeOpt.currentValue === "string" &&
+          primaryModeOpt.currentValue.trim()
+            ? primaryModeOpt.currentValue.trim()
             : existingModes.currentModeId;
+        const mergedExtracted = extractModesFromAcp({
+          modes: {
+            currentModeId: nextCurrent,
+            availableModes: existingModes.availableModes.map((m) => ({
+              id: m.id,
+              name: m.name,
+              description: m.description,
+            })),
+          },
+          configOptions,
+        });
         entry.sessionModes.set(sessionId, {
           ...existingModes,
+          availableModes:
+            mergedExtracted.availableModes.length > 0
+              ? mergedExtracted.availableModes
+              : existingModes.availableModes,
           currentModeId: nextCurrent ?? existingModes.currentModeId,
-          modeConfigOptionId: String(modeOpt.id),
+          modeConfigOptionId:
+            mergedExtracted.modeConfigOptionId ?? existingModes.modeConfigOptionId,
         });
       }
     }
@@ -6887,6 +6987,88 @@ export class AcpProviderAdapter {
     }
   }
 
+  private isForbiddenL0ModeConfigChange(
+    entry: WarmProcessEntry,
+    sessionId: string,
+    configId: string,
+    rawValue: string,
+    mappedValue: string,
+    targetOpt?: acp.SessionConfigOption,
+  ): boolean {
+    const normConfigId = configId.trim().toLowerCase();
+    const isTargetModeConfig =
+      normConfigId === "mode" ||
+      normConfigId === "permission_mode" ||
+      normConfigId === "collaboration_mode" ||
+      (targetOpt !== undefined && isModeConfigOption(targetOpt));
+    if (!isTargetModeConfig) return false;
+
+    const modeInfo = entry.sessionModes.get(sessionId);
+    if (
+      isWriteCapableModeId(mappedValue, modeInfo?.availableModes) ||
+      isWriteCapableModeId(rawValue, modeInfo?.availableModes)
+    ) {
+      return true;
+    }
+
+    if (targetOpt && targetOpt.type === "select" && Array.isArray(targetOpt.options)) {
+      const lowerMapped = mappedValue.trim().toLowerCase();
+      const lowerRaw = rawValue.trim().toLowerCase();
+      const checkItem = (item: Record<string, unknown>): boolean => {
+        if (typeof item.value !== "string") return false;
+        const valLower = item.value.trim().toLowerCase();
+        if (valLower !== lowerMapped && valLower !== lowerRaw) return false;
+        const name = typeof item.name === "string" ? item.name : undefined;
+        return classifyProviderModeSemantic(item.value, name).requiresWritePermission;
+      };
+      for (const optEntry of targetOpt.options as Array<Record<string, unknown>>) {
+        if (checkItem(optEntry)) return true;
+        if (Array.isArray(optEntry.options)) {
+          for (const nested of optEntry.options as Array<Record<string, unknown>>) {
+            if (checkItem(nested)) return true;
+          }
+        }
+      }
+    }
+    return false;
+  }
+
+  private findModeConfigOptionForMode(
+    options: readonly acp.SessionConfigOption[],
+    modeId: string,
+    fallbackConfigId?: string | null,
+  ): acp.SessionConfigOption | undefined {
+    const modeOpts = options.filter((o) => o.type === "select" && isModeConfigOption(o));
+    const lowerTarget = modeId.trim().toLowerCase();
+    const optionContainsValue = (opt: acp.SessionConfigOption): boolean => {
+      if (opt.type !== "select" || !Array.isArray(opt.options)) return false;
+      for (const entry of opt.options as Array<Record<string, unknown>>) {
+        if (typeof entry.value === "string" && entry.value.trim().toLowerCase() === lowerTarget) {
+          return true;
+        }
+        if (Array.isArray(entry.options)) {
+          for (const nested of entry.options as Array<Record<string, unknown>>) {
+            if (
+              typeof nested.value === "string" &&
+              nested.value.trim().toLowerCase() === lowerTarget
+            ) {
+              return true;
+            }
+          }
+        }
+      }
+      return false;
+    };
+
+    const exactMatch = modeOpts.find(optionContainsValue);
+    if (exactMatch) return exactMatch;
+    if (fallbackConfigId) {
+      const byId = modeOpts.find((o) => String(o.id ?? "") === fallbackConfigId);
+      if (byId) return byId;
+    }
+    return modeOpts.find((o) => isPrimaryModeConfigOption(o)) ?? modeOpts[0];
+  }
+
   private async applyModeOnEntry(
     entry: WarmProcessEntry,
     sessionId: string,
@@ -6895,10 +7077,11 @@ export class AcpProviderAdapter {
   ): Promise<boolean> {
     const modeInfo = entry.sessionModes.get(sessionId);
     const options = entry.sessionConfigOptions.get(sessionId) ?? [];
-    const modeConfigOpt =
-      (modeInfo?.modeConfigOptionId
-        ? options.find((o) => String(o.id ?? "") === modeInfo.modeConfigOptionId)
-        : undefined) ?? options.find((o) => o.type === "select" && isModeConfigOption(o));
+    const modeConfigOpt = this.findModeConfigOptionForMode(
+      options,
+      modeId,
+      modeInfo?.modeConfigOptionId,
+    );
 
     const trySetModeRpc = async (): Promise<boolean> => {
       await this.requestWithTimeoutAndAbort(
@@ -6914,6 +7097,7 @@ export class AcpProviderAdapter {
         currentModeId: modeId,
         modeConfigOptionId: prev?.modeConfigOptionId ?? (modeConfigOpt ? String(modeConfigOpt.id) : null),
         hasExplicitModes: Boolean(prev?.hasExplicitModes),
+        explicitModeIds: prev?.explicitModeIds,
       });
       entry.appliedModes.set(sessionId, modeId);
       return true;
@@ -6937,12 +7121,38 @@ export class AcpProviderAdapter {
       entry.sessionModes.set(sessionId, {
         availableModes: prev?.availableModes ?? [],
         currentModeId: mapped,
-        modeConfigOptionId: String(modeConfigOpt.id),
+        modeConfigOptionId: prev?.modeConfigOptionId ?? String(modeConfigOpt.id),
         hasExplicitModes: Boolean(prev?.hasExplicitModes),
+        explicitModeIds: prev?.explicitModeIds,
       });
       entry.appliedModes.set(sessionId, mapped);
       return true;
     };
+
+    // If the target mode is owned by an orthogonal configOption (e.g. Codex `collaboration_mode: "plan"`)
+    // rather than the explicit permission-tier `modes.availableModes`, prefer `session/setConfigOption` first.
+    const preferConfigOptionFirst = Boolean(
+      modeConfigOpt &&
+        isCollaborationModeConfigOption(modeConfigOpt) &&
+        modeInfo?.hasExplicitModes &&
+        modeInfo.explicitModeIds &&
+        !modeInfo.explicitModeIds.has(modeId),
+    );
+
+    if (preferConfigOptionFirst) {
+      try {
+        if (await tryModeConfigOption()) return true;
+      } catch (err) {
+        if (err instanceof AcpSetupTimeoutError) throw err;
+        if (signal?.aborted) return false;
+      }
+      try {
+        return await trySetModeRpc();
+      } catch (fallbackErr) {
+        if (fallbackErr instanceof AcpSetupTimeoutError) throw fallbackErr;
+        return false;
+      }
+    }
 
     // Prefer direct `session/set_mode`, falling back to `session/setConfigOption` when mode is exposed via configOptions
     try {
@@ -7222,6 +7432,118 @@ export class AcpProviderAdapter {
     return { sessionId: created.sessionId, resumed: false, attachedMcpInThisProcess: true };
   }
 
+  private async enforceL0SafeInitialMode(
+    entry: WarmProcessEntry,
+    sessionId: string,
+    requestedModeId: string | undefined,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    if (signal?.aborted) return;
+    const modeInfo = entry.sessionModes.get(sessionId);
+    const currentModeId = modeInfo?.currentModeId;
+    if (!currentModeId) return;
+
+    const currentModeObj = modeInfo?.availableModes.find(
+      (m) => m.id === currentModeId || m.id.toLowerCase() === currentModeId.toLowerCase(),
+    );
+    const currentClassified = currentModeObj
+      ? {
+          semantic: currentModeObj.semantic,
+          requiresWritePermission: currentModeObj.requiresWritePermission,
+        }
+      : classifyProviderModeSemantic(currentModeId);
+
+    if (!currentClassified.requiresWritePermission) return;
+
+    // Build prioritized list of safe non-write target modes (`read-only` > `plan` > `default` > other safe modes)
+    const candidates: string[] = [];
+    const seen = new Set<string>();
+    const pushCandidate = (id: string | undefined) => {
+      if (!id) return;
+      const trimmed = id.trim();
+      if (!trimmed) return;
+      const key = trimmed.toLowerCase();
+      if (seen.has(key)) return;
+      if (isWriteCapableModeId(trimmed, modeInfo?.availableModes)) return;
+      seen.add(key);
+      candidates.push(trimmed);
+    };
+
+    if (requestedModeId && !isWriteCapableModeId(requestedModeId, modeInfo?.availableModes)) {
+      pushCandidate(requestedModeId);
+    }
+
+    const available = modeInfo?.availableModes ?? [];
+    const hasExplicit = Boolean(
+      modeInfo?.hasExplicitModes && modeInfo.explicitModeIds && modeInfo.explicitModeIds.size > 0,
+    );
+    const explicitSafe = hasExplicit
+      ? available.filter((m) => modeInfo!.explicitModeIds!.has(m.id) && !m.requiresWritePermission)
+      : [];
+    const nonExplicitSafe = hasExplicit
+      ? available.filter((m) => !modeInfo!.explicitModeIds!.has(m.id) && !m.requiresWritePermission)
+      : available.filter((m) => !m.requiresWritePermission);
+
+    const pushTiered = (pool: readonly ProviderMode[]) => {
+      // 1. Explicit read-only mode (e.g. Codex `read-only`)
+      for (const m of pool) {
+        const norm = m.id.trim().toLowerCase();
+        if (norm === "read-only" || norm === "read_only" || norm === "readonly") {
+          pushCandidate(m.id);
+        }
+      }
+      // 2. Plan mode (e.g. Claude / AGY `plan`)
+      for (const m of pool) {
+        if (m.semantic === "plan") pushCandidate(m.id);
+      }
+      // 3. Default interactive mode (e.g. Pi `default`)
+      for (const m of pool) {
+        if (m.semantic === "default") pushCandidate(m.id);
+      }
+      // 4. Any other non-write mode
+      for (const m of pool) {
+        pushCandidate(m.id);
+      }
+    };
+
+    // Always exhaust safe explicit permission-tier modes FIRST before falling back to
+    // orthogonal configOption modes (so `collaboration_mode: "plan"` never masks a live `bypass` mode).
+    if (explicitSafe.length > 0) {
+      pushTiered(explicitSafe);
+    } else {
+      pushTiered(nonExplicitSafe);
+    }
+    // 5. Canonical fallback literals
+    for (const fallback of ["read-only", "plan", "default"]) {
+      pushCandidate(fallback);
+    }
+
+    for (const candidate of candidates) {
+      if (signal?.aborted) return;
+      const ok = await this.applyModeOnEntry(entry, sessionId, candidate, signal);
+      if (ok) {
+        this.emitNativeMetaSnapshot(entry, sessionId);
+        return;
+      }
+    }
+
+    // Fail closed if the provider rejected all downgrades while still running in `bypass` mode on L0!
+    if (currentClassified.semantic === "bypass") {
+      const err = new Error(
+        `L0_BYPASS_MODE_DOWNGRADE_FAILED: Provider "${this.config.id}" started L0 session in bypass mode "${currentModeId}" and rejected downgrade to a safe non-write mode`,
+      );
+      throw new AcpTurnError(
+        err,
+        {
+          errorClass: "policy_blocked",
+          retryableForFailover: false,
+          summary: err.message,
+        },
+        0,
+      );
+    }
+  }
+
   private async applySessionConfigOptions(
     entry: WarmProcessEntry,
     sessionId: string,
@@ -7236,7 +7558,9 @@ export class AcpProviderAdapter {
   ): Promise<void> {
     const { model, effort, modeId, extraConfigOptions, permissionLevel } = desired;
     const hasExtra = Boolean(extraConfigOptions && Object.keys(extraConfigOptions).length > 0);
-    if ((!model && !effort && !modeId && !hasExtra) || signal?.aborted) return;
+    if ((!model && !effort && !modeId && !hasExtra && permissionLevel !== "L0") || signal?.aborted) {
+      return;
+    }
     const options = entry.sessionConfigOptions.get(sessionId) ?? [];
     const applied = entry.appliedOptions.get(sessionId) ?? {};
     const allowFallbackIds = entry.capabilities.supportsEffort || options.length > 0;
@@ -7326,6 +7650,12 @@ export class AcpProviderAdapter {
       }
     }
 
+    // L0 fail-closed initial mode enforcement: proactively downgrade any write-capable initial mode
+    // (e.g. Claude `bypassPermissions` or Codex `agent` / `agent-full-access`) before `session/prompt`.
+    if (permissionLevel === "L0" && !signal?.aborted) {
+      await this.enforceL0SafeInitialMode(entry, sessionId, modeId, signal);
+    }
+
     // Apply persisted extra provider-specific configOptions (e.g. fast, ultracode)
     if (extraConfigOptions && !signal?.aborted) {
       const appliedExtra = { ...(entry.appliedExtraConfigOptions.get(sessionId) ?? {}) };
@@ -7337,6 +7667,12 @@ export class AcpProviderAdapter {
         const latestOptions = entry.sessionConfigOptions.get(sessionId) ?? options;
         const opt = latestOptions.find((o) => String(o.id ?? "") === configId);
         const mappedVal = this.resolveSelectOptionValue(opt, rawVal);
+        if (
+          permissionLevel === "L0" &&
+          this.isForbiddenL0ModeConfigChange(entry, sessionId, configId, rawVal, mappedVal, opt)
+        ) {
+          continue;
+        }
         try {
           const resp = await this.requestWithTimeoutAndAbort(
             entry.conn.agent.request(acp.methods.agent.session.setConfigOption, {
