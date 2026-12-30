@@ -15,6 +15,33 @@ import { createPortal } from "react-dom";
 import ReactMarkdown, { defaultUrlTransform, type Components } from "react-markdown";
 import rehypeHighlight from "rehype-highlight";
 import remarkGfm from "remark-gfm";
+import hljsBash from "highlight.js/lib/languages/bash";
+import hljsC from "highlight.js/lib/languages/c";
+import hljsCpp from "highlight.js/lib/languages/cpp";
+import hljsCss from "highlight.js/lib/languages/css";
+import hljsDiff from "highlight.js/lib/languages/diff";
+import hljsDockerfile from "highlight.js/lib/languages/dockerfile";
+import hljsGo from "highlight.js/lib/languages/go";
+import hljsGraphql from "highlight.js/lib/languages/graphql";
+import hljsIni from "highlight.js/lib/languages/ini";
+import hljsJava from "highlight.js/lib/languages/java";
+import hljsJavascript from "highlight.js/lib/languages/javascript";
+import hljsJson from "highlight.js/lib/languages/json";
+import hljsKotlin from "highlight.js/lib/languages/kotlin";
+import hljsMakefile from "highlight.js/lib/languages/makefile";
+import hljsMarkdown from "highlight.js/lib/languages/markdown";
+import hljsPhp from "highlight.js/lib/languages/php";
+import hljsPlaintext from "highlight.js/lib/languages/plaintext";
+import hljsPowershell from "highlight.js/lib/languages/powershell";
+import hljsPython from "highlight.js/lib/languages/python";
+import hljsRuby from "highlight.js/lib/languages/ruby";
+import hljsRust from "highlight.js/lib/languages/rust";
+import hljsScss from "highlight.js/lib/languages/scss";
+import hljsSql from "highlight.js/lib/languages/sql";
+import hljsSwift from "highlight.js/lib/languages/swift";
+import hljsTypescript from "highlight.js/lib/languages/typescript";
+import hljsXml from "highlight.js/lib/languages/xml";
+import hljsYaml from "highlight.js/lib/languages/yaml";
 import { toast } from "sonner";
 import { Check, Copy, ExternalLink, FileSpreadsheet, Globe, Send } from "lucide-react";
 import { extractMessageSegments } from "../lib/inline-visuals.js";
@@ -870,14 +897,80 @@ function MarkdownTableWithToolbar({ children }: { children?: ReactNode }) {
   );
 }
 
+/**
+ * Explicit curated highlight.js language subset (~27 common engineering languages) passed to
+ * `rehypeHighlight` so obscure grammars (mathematica/coq/fortran/brainfuck/isbl/etc.) are
+ * never bundled into the Markdown chunk. Matches `file-preview-helpers.ts` discipline.
+ */
+export const MARKDOWN_HIGHLIGHT_LANGUAGES = Object.freeze({
+  bash: hljsBash,
+  c: hljsC,
+  cpp: hljsCpp,
+  css: hljsCss,
+  diff: hljsDiff,
+  dockerfile: hljsDockerfile,
+  go: hljsGo,
+  graphql: hljsGraphql,
+  ini: hljsIni,
+  java: hljsJava,
+  javascript: hljsJavascript,
+  json: hljsJson,
+  kotlin: hljsKotlin,
+  makefile: hljsMakefile,
+  markdown: hljsMarkdown,
+  php: hljsPhp,
+  plaintext: hljsPlaintext,
+  powershell: hljsPowershell,
+  python: hljsPython,
+  ruby: hljsRuby,
+  rust: hljsRust,
+  scss: hljsScss,
+  sql: hljsSql,
+  swift: hljsSwift,
+  typescript: hljsTypescript,
+  xml: hljsXml,
+  yaml: hljsYaml,
+});
+
+const MARKDOWN_HIGHLIGHT_ALIASES = Object.freeze({
+  bash: ["sh", "zsh", "shell"],
+  ini: ["toml"],
+  xml: ["html", "htm", "svg"],
+  plaintext: ["text", "txt"],
+  typescript: ["ts", "tsx", "mts", "cts"],
+  javascript: ["js", "jsx", "mjs", "cjs"],
+  yaml: ["yml"],
+  python: ["py"],
+  rust: ["rs"],
+  markdown: ["md"],
+  kotlin: ["kt", "kts"],
+  graphql: ["gql"],
+});
+
 const REMARK_PLUGINS = [remarkGfm, remarkSafeLineBreaks];
 const REHYPE_PLUGINS_STATIC = [
   rehypeStripLeadingCodeBlankLines,
-  [rehypeHighlight, { detect: true, ignoreMissing: true }],
+  [
+    rehypeHighlight,
+    {
+      languages: MARKDOWN_HIGHLIGHT_LANGUAGES,
+      aliases: MARKDOWN_HIGHLIGHT_ALIASES,
+      detect: false,
+      ignoreMissing: true,
+    },
+  ],
 ] as never;
 const REHYPE_PLUGINS_STREAMING = [
   rehypeStripLeadingCodeBlankLines,
-  [rehypeHighlight, { detect: false, ignoreMissing: true }],
+  [
+    rehypeHighlight,
+    {
+      languages: MARKDOWN_HIGHLIGHT_LANGUAGES,
+      aliases: MARKDOWN_HIGHLIGHT_ALIASES,
+      detect: false,
+      ignoreMissing: true,
+    },
+  ],
   rehypeInlineStreamCursor,
 ] as never;
 

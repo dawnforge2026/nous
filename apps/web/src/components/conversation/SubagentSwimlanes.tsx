@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { lazy, Suspense, useEffect, useMemo, useState } from "react";
 import {
   AlertTriangle,
   ArrowUpRight,
@@ -16,7 +16,9 @@ import {
 import type { ActiveLinkContext } from "../../lib/link-policy.js";
 import { formatTokenCompact } from "../../lib/rollover-chains.js";
 import { cleanToolDisplayPath } from "./helpers.js";
-import { SubagentDetailDrawer } from "./SubagentDetailDrawer.js";
+const SubagentDetailDrawer = lazy(() =>
+  import("./SubagentDetailDrawer.js").then((m) => ({ default: m.SubagentDetailDrawer })),
+);
 import {
   classifyToolTimelineErrors,
   formatHumanToolSummary,
@@ -600,17 +602,19 @@ export function SubagentSwimlanes({
       </div>
 
       {selectedMetric && (
-        <SubagentDetailDrawer
-          lane={selectedMetric.lane}
-          cleanRole={selectedMetric.cleanRole}
-          sessionId={sessionId}
-          hubUrl={hubUrl}
-          theme={theme}
-          onClose={() => setSelectedLaneId(null)}
-          onOpenFile={onOpenFile}
-          onOpenWebPreview={onOpenWebPreview}
-          linkContext={linkContext}
-        />
+        <Suspense fallback={null}>
+          <SubagentDetailDrawer
+            lane={selectedMetric.lane}
+            cleanRole={selectedMetric.cleanRole}
+            sessionId={sessionId}
+            hubUrl={hubUrl}
+            theme={theme}
+            onClose={() => setSelectedLaneId(null)}
+            onOpenFile={onOpenFile}
+            onOpenWebPreview={onOpenWebPreview}
+            linkContext={linkContext}
+          />
+        </Suspense>
       )}
     </>
   );

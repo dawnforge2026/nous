@@ -504,15 +504,7 @@ export function parseExternalDelegationUpdate(rawBody: string): ParsedExternalDe
   };
 }
 
-export function revokeAttachmentPreviewUrl(url?: string): void {
-  if (url && url.startsWith("blob:") && typeof URL !== "undefined" && typeof URL.revokeObjectURL === "function") {
-    try {
-      URL.revokeObjectURL(url);
-    } catch {
-      // Ignore already-revoked blob URLs
-    }
-  }
-}
+export { revokeAttachmentPreviewUrl } from "../../lib/composer-drafts.js";
 
 export const PERMISSION_RANK: Record<PermissionCapability, number> = { L0: 0, L1: 1 };
 export const IMAGE_EXT_RE = /\.(?:png|jpe?g|gif|webp|bmp|svg|ico|heic|avif)$/i;
