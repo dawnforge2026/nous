@@ -61,6 +61,7 @@ import {
 } from "../../lib/api.js";
 import {
   buildConversationTimeline,
+  extractQuickReplyOptions,
   type ConversationTurn,
 } from "../../lib/chat-stream.js";
 import { resolveScrollBottomPillState } from "../../lib/conversation-session-cache.js";
@@ -131,11 +132,16 @@ import {
   SIDECHAT_PAGE_TURNS_LIMIT,
   type SessionEventPageState,
 } from "../conversation/session-event-pagination.js";
-import { ThinkingBlock } from "../conversation/ToolTimelineGroup.js";
+import {
+  AcpExtensionChipList,
+  ProviderFailoverBanner,
+  ThinkingBlock,
+  ToolTimelineGroup,
+} from "../conversation/ToolTimelineGroup.js";
+import { TurnUserMessageBlock } from "../conversation/TurnBlock.js";
 import {
   resolveTurnRenderDiagnostics,
   TurnCancelledNotice,
-  TurnCompactToolList,
   TurnEmptyDiagnosticCard,
   TurnErrorBanner,
   TurnPolicyInlineNotice,
@@ -155,7 +161,6 @@ import {
 import { ProviderBrandIcon } from "../ui/ProviderBrandIcon.js";
 import {
   buildSidechatStarterChips,
-  classifySidechatTools,
   consumePendingOpenSidechatEvents,
   deriveSidechatDisplayTitle,
   dispatchSidechatStatusSummary,
@@ -338,13 +343,16 @@ export function SidechatTurnItem({
   onOpenWebPreview,
   linkContext,
 }: SidechatTurnItemProps) {
-  const [copiedPartial, setCopiedPartial] = useState(false);
-  const [copiedFinal, setCopiedFinal] = useState(false);
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const rawUserText = turn.userEvent?.text ?? "";
   const userArtifacts = turn.userEvent?.artifacts ?? [];
   const parsedUser = useMemo(() => splitStoredUserCitations(rawUserText), [rawUserText]);
 
-  const finalText = turn.assistantFinal?.finalText ?? "";
+  const extractedFinal = useMemo(
+    () => (turn.assistantFinal ? extractQuickReplyOptions(turn.assistantFinal.finalText) : null),
+    [turn.assistantFinal],
+  );
+  const finalText = extractedFinal?.cleanedMarkdown ?? "";
   const hasSettledFinalText = finalText.trim().length > 0;
   const {
     policyRejections,
@@ -359,79 +367,97 @@ export function SidechatTurnItem({
   });
   const canOfferEnableCanRun = Boolean(hasL0Denial && !parentIsReadOnly && !canRun);
 
-  const toolSummary = useMemo(
-    () =>
-      classifySidechatTools(turn.tools, {
-        canRun,
-        policyRejectionCount: policyRejections.length,
-      }),
-    [turn.tools, canRun, policyRejections.length],
-  );
+  const handleCopyText = useCallback(async (key: string, text: string) => {
+    const ok = await copyTextToClipboard(text);
+    if (ok) {
+      setCopiedKey(key);
+      toast.success("已复制");
+      window.setTimeout(() => {
+        setCopiedKey((prev) => (prev === key ? null : prev));
+      }, 1500);
+    } else {
+      toast.error("复制失败");
+    }
+  }, []);
 
   const hasAssistantSection = Boolean(
     turn.tools.length > 0 ||
+      (turn.subagents?.length ?? 0) > 0 ||
+      (turn.failovers?.length ?? 0) > 0 ||
+      (turn.acpExtensions?.length ?? 0) > 0 ||
       turn.assistantFinal ||
       turn.error ||
       turn.cancelled ||
       turn.thinkingText,
   );
 
+  const partialCopyKey = `sidechat_partial_${turn.turnIndex}`;
+  const finalCopyKey = `sidechat_final_${turn.turnIndex}`;
+
   return (
-    <div data-turn-index={turn.turnIndex} style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+    <div data-turn-index={turn.turnIndex} className="nous-turn-block">
       {(rawUserText || userArtifacts.length > 0) && (
-        <div className="sidechat-msg-user-wrap">
-          {parsedUser.citations.length > 0 && (
-            <div className="sidechat-msg-user-cites">
-              {parsedUser.citations.map((cite, idx) => (
-                <div key={idx} className="sidechat-msg-user-cite-item" title={cite}>
-                  {cite}
-                </div>
-              ))}
-            </div>
-          )}
-          {(parsedUser.question || userArtifacts.length > 0) && (
-            <div className="sidechat-msg-user-bubble">
-              {parsedUser.question}
-              {userArtifacts.length > 0 && (
-                <ArtifactGallery
-                  artifacts={userArtifacts}
-                  hubUrl={hubUrl}
-                  align="end"
-                  compact={true}
-                />
-              )}
-            </div>
-          )}
-        </div>
+        <TurnUserMessageBlock
+          rawText={rawUserText}
+          displayText={parsedUser.question}
+          citations={parsedUser.citations}
+          artifacts={userArtifacts}
+          turnIndex={turn.turnIndex}
+          createdAt={turn.userEvent?.createdAt ?? 0}
+          eventId={turn.userEvent?.eventId ?? `sidechat_u_${turn.turnIndex}`}
+          hubUrl={hubUrl}
+          theme={theme}
+          copyKey={`sidechat_u_${turn.turnIndex}`}
+          copiedKey={copiedKey}
+          onCopyText={handleCopyText}
+          onOpenFile={onOpenFile}
+          onOpenWebPreview={onOpenWebPreview}
+          linkContext={linkContext}
+        />
       )}
 
       {hasAssistantSection && (
-        <div className="sidechat-msg-assistant">
+        <div
+          className="nous-assistant-turn-shell"
+          data-testid="assistant-turn-shell"
+          data-streaming={isStreaming ? "true" : "false"}
+        >
           {turn.thinkingText && turn.thinkingText.trim().length > 0 && (
-            <ThinkingBlock text={turn.thinkingText} />
+            <ThinkingBlock
+              text={turn.thinkingText}
+              durationMs={turn.thinkingDurationMs}
+              live={false}
+            />
           )}
 
-          <TurnCompactToolList
-            turnIndex={turn.turnIndex}
+          {turn.failovers && turn.failovers.length > 0 && (
+            <ProviderFailoverBanner items={turn.failovers} />
+          )}
+          {turn.acpExtensions && turn.acpExtensions.length > 0 && (
+            <AcpExtensionChipList items={turn.acpExtensions} />
+          )}
+
+          <ToolTimelineGroup
             tools={turn.tools}
-            summaryLabel={toolSummary.label}
-            summaryTone={toolSummary.tone}
+            explicitLanes={turn.subagents}
+            hubUrl={hubUrl}
+            theme={theme}
+            summaryTestId={`sidechat-tool-pill-${turn.turnIndex}`}
           />
 
-          {/* Non-empty reply with policy rejections: compact inline warning so denials are never swallowed */}
+          {/* Non-empty reply with policy rejections: unified inline warning shared with main stage */}
           {hasSettledFinalText && policyRejections.length > 0 && (
             <TurnPolicyInlineNotice
               policyRejections={policyRejections}
-              variant="compact"
               noticeTestId="sidechat-policy-inline-notice"
               itemTestId="sidechat-policy-rejection-item"
               actions={
                 canOfferEnableCanRun && onEnableCanRun ? (
-                  <div className="sidechat-diagnostic-actions">
+                  <div className="nous-turn-diagnostic-actions">
                     <button
                       type="button"
                       data-testid="sidechat-enable-can-run-btn"
-                      className="sidechat-diagnostic-btn"
+                      className="ui-btn ui-btn-xs"
                       disabled={busyAction}
                       onClick={onEnableCanRun}
                     >
@@ -446,47 +472,39 @@ export function SidechatTurnItem({
 
           {hasSettledFinalText && (
             <>
-              <MarkdownRenderer
-                content={finalText}
-                eventId={`sidechat_turn_${turn.turnIndex}`}
-                theme={theme}
-                onFileClick={onOpenFile}
-                onWebPreviewClick={onOpenWebPreview}
-                linkContext={linkContext}
-              />
+              <div className="nous-assistant-body">
+                <MarkdownRenderer
+                  content={finalText}
+                  eventId={`sidechat_turn_${turn.turnIndex}`}
+                  theme={theme}
+                  onFileClick={onOpenFile}
+                  onWebPreviewClick={onOpenWebPreview}
+                  linkContext={linkContext}
+                />
+              </div>
               {!isStreaming && (
-                <div className="sidechat-msg-actions">
+                <div className="nous-turn-footer-row" data-testid="sidechat-turn-footer">
                   {onBringBackSingle && (
                     <button
                       type="button"
                       data-testid={`sidechat-bring-back-turn-${turn.turnIndex}`}
-                      className="sidechat-msg-action-btn"
+                      className="ui-btn ui-btn-ghost ui-btn-xs"
                       title="仅将此条旁聊结论填入主对话输入框（不会自动发送）"
                       onClick={() => onBringBackSingle(finalText)}
                     >
-                      <ArrowDownLeft size={11} />
+                      <ArrowDownLeft size={12} />
                       <span>带回此条</span>
                     </button>
                   )}
                   <button
                     type="button"
                     data-testid={`sidechat-copy-turn-${turn.turnIndex}`}
-                    className="sidechat-msg-action-btn"
+                    className="ui-btn ui-btn-ghost ui-btn-xs"
                     title="复制此条回复"
-                    onClick={() => {
-                      void copyTextToClipboard(finalText).then((ok) => {
-                        if (ok) {
-                          setCopiedFinal(true);
-                          toast.success("已复制旁聊回复");
-                          window.setTimeout(() => setCopiedFinal(false), 1500);
-                        } else {
-                          toast.error("复制失败");
-                        }
-                      });
-                    }}
+                    onClick={() => void handleCopyText(finalCopyKey, finalText)}
                   >
-                    {copiedFinal ? <Check size={11} /> : <Copy size={11} />}
-                    <span>{copiedFinal ? "已复制" : "复制"}</span>
+                    {copiedKey === finalCopyKey ? <Check size={12} /> : <Copy size={12} />}
+                    <span>{copiedKey === finalCopyKey ? "已复制" : "复制"}</span>
                   </button>
                 </div>
               )}
@@ -498,27 +516,26 @@ export function SidechatTurnItem({
               artifacts={turn.assistantFinal.artifacts}
               hubUrl={hubUrl}
               align="start"
-              compact={true}
             />
           )}
 
-          {/* Empty settled turn diagnostic card (shared with TurnBlock) */}
+          {/* Empty settled turn diagnostic card (unified with main TurnBlock) */}
           {isEmptySettledFinal && (
             <TurnEmptyDiagnosticCard
               kind={emptyDiagnosticKind}
               policyRejections={policyRejections}
               stopReason={turn.assistantFinal?.stopReason}
-              variant="compact"
               testId="sidechat-empty-diagnostic-card"
               policyItemTestId="sidechat-policy-rejection-item"
+              toolErrorHint="可展开上方工具记录查看报错详情，或重新发送提问。"
               policyFooter={
                 canOfferEnableCanRun ? (
-                  <div className="sidechat-diagnostic-actions">
+                  <div className="nous-turn-diagnostic-actions">
                     {rawUserText && onEnableCanRunAndRetry && (
                       <button
                         type="button"
                         data-testid="sidechat-enable-can-run-retry-btn"
-                        className="sidechat-diagnostic-btn sidechat-diagnostic-btn--primary"
+                        className="ui-btn ui-btn-primary ui-btn-xs"
                         disabled={busyAction}
                         onClick={() => onEnableCanRunAndRetry(rawUserText)}
                       >
@@ -530,7 +547,7 @@ export function SidechatTurnItem({
                       <button
                         type="button"
                         data-testid="sidechat-enable-can-run-btn"
-                        className="sidechat-diagnostic-btn"
+                        className="ui-btn ui-btn-xs"
                         disabled={busyAction}
                         onClick={onEnableCanRun}
                       >
@@ -540,11 +557,11 @@ export function SidechatTurnItem({
                     )}
                   </div>
                 ) : hasL0Denial && parentIsReadOnly ? (
-                  <div className="sidechat-diagnostic-hint">
+                  <div className="nous-turn-diagnostic-hint">
                     主会话为只读权限（L0），旁聊不可开启命令执行；可改为结合主会话记录直接提问。
                   </div>
                 ) : (
-                  <div className="sidechat-diagnostic-hint">
+                  <div className="nous-turn-diagnostic-hint">
                     可展开上方工具记录查看拦截详情，或调整提问后重试。
                   </div>
                 )
@@ -557,18 +574,10 @@ export function SidechatTurnItem({
               partialText={preservedPartialText}
               eventId={`sidechat_partial_${turn.turnIndex}`}
               theme={theme}
-              variant="compact"
               testId="sidechat-error-partial-text"
               copyBtnTestId="sidechat-copy-partial-text-btn"
-              copied={copiedPartial}
-              onCopy={() => {
-                void copyTextToClipboard(preservedPartialText).then((ok) => {
-                  if (ok) {
-                    setCopiedPartial(true);
-                    window.setTimeout(() => setCopiedPartial(false), 1500);
-                  }
-                });
-              }}
+              copied={copiedKey === partialCopyKey}
+              onCopy={() => void handleCopyText(partialCopyKey, preservedPartialText)}
               onOpenFile={onOpenFile}
               onOpenWebPreview={onOpenWebPreview}
               linkContext={linkContext}
@@ -580,15 +589,14 @@ export function SidechatTurnItem({
               code={turn.error.code}
               message={turn.error.message}
               fallbackMessage="旁聊执行失败"
-              variant="compact"
               testId="sidechat-error-box"
             />
           )}
 
           {turn.cancelled && !turn.error && !hasSettledFinalText && !isEmptySettledFinal && (
             <TurnCancelledNotice
-              variant="compact"
               testId="sidechat-cancelled-card"
+              label="本轮生成已取消"
             />
           )}
         </div>
@@ -2990,38 +2998,46 @@ function InspectorSidechatPaneInner({
 
             {optimisticUserText &&
               optimisticUserText.sidechatId === activeSidechat?.id &&
-              !turns.some((t) => t.userEvent?.text === optimisticUserText.text) && (
-                <div className="sidechat-msg-user-wrap">
-                  <div className="sidechat-msg-user-bubble">
-                    {splitStoredUserCitations(optimisticUserText.text).question ||
-                      optimisticUserText.text}
-                    {optimisticUserText.artifacts && optimisticUserText.artifacts.length > 0 && (
-                      <ArtifactGallery
-                        artifacts={optimisticUserText.artifacts}
-                        hubUrl={hubUrl}
-                        align="end"
-                        compact={true}
-                      />
-                    )}
-                  </div>
-                </div>
-              )}
-
-            {isActiveSidechatStreaming && (
-              <div className="sidechat-msg-assistant" data-testid="sidechat-live-stream">
-                {liveSnapshot.liveThinking && (
-                  <div className="sidechat-thinking-box">{liveSnapshot.liveThinking}</div>
-                )}
-                {liveSnapshot.liveText ? (
-                  <MarkdownRenderer
-                    content={liveSnapshot.liveText}
-                    eventId={`sidechat_live_${activeSidechat?.id ?? "draft"}`}
-                    streaming={true}
+              !turns.some((t) => t.userEvent?.text === optimisticUserText.text) && (() => {
+                const parsedOptimistic = splitStoredUserCitations(optimisticUserText.text);
+                return (
+                  <TurnUserMessageBlock
+                    rawText={optimisticUserText.text}
+                    displayText={parsedOptimistic.question || optimisticUserText.text}
+                    citations={parsedOptimistic.citations}
+                    artifacts={optimisticUserText.artifacts ?? []}
+                    turnIndex={turns.length + 1}
+                    createdAt={0}
+                    eventId={`sidechat_optimistic_${activeSidechat?.id ?? "draft"}`}
+                    hubUrl={hubUrl}
                     theme={theme}
-                    onFileClick={onOpenFile}
-                    onWebPreviewClick={onOpenWebPreview}
+                    copyKey="sidechat_optimistic"
+                    copiedKey={null}
+                    onCopyText={async () => undefined}
+                    onOpenFile={onOpenFile}
+                    onOpenWebPreview={onOpenWebPreview}
                     linkContext={linkContext}
                   />
+                );
+              })()}
+
+            {isActiveSidechatStreaming && (
+              <div className="nous-assistant-turn-shell" data-testid="sidechat-live-stream">
+                {liveSnapshot.liveThinking && (
+                  <ThinkingBlock text={liveSnapshot.liveThinking} live={true} />
+                )}
+                {liveSnapshot.liveText ? (
+                  <div className="nous-assistant-body">
+                    <MarkdownRenderer
+                      content={liveSnapshot.liveText}
+                      eventId={`sidechat_live_${activeSidechat?.id ?? "draft"}`}
+                      streaming={true}
+                      theme={theme}
+                      onFileClick={onOpenFile}
+                      onWebPreviewClick={onOpenWebPreview}
+                      linkContext={linkContext}
+                    />
+                  </div>
                 ) : (
                   <div
                     style={{

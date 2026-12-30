@@ -275,8 +275,20 @@ describe("Shared Turn Diagnostics & SidechatTurnItem Rendering Parity", () => {
       join(WEB_ROOT, "src/components/inspector/InspectorSidechatPane.tsx"),
       "utf8",
     );
+    const diagnosticsSrc = readFileSync(
+      join(WEB_ROOT, "src/components/conversation/TurnDiagnosticsPrimitives.tsx"),
+      "utf8",
+    );
+    const sidechatCss = readFileSync(
+      join(WEB_ROOT, "src/styles/sidechat-v2.css"),
+      "utf8",
+    );
+    const iosSidechatSrc = readFileSync(
+      resolve(WEB_ROOT, "../ios/NousApp/Views/SideChatSheetView.swift"),
+      "utf8",
+    );
 
-    // Both surfaces import and use the shared primitives
+    // Both surfaces import and use the shared primitives + ToolTimelineGroup + TurnUserMessageBlock
     for (const symbol of [
       "resolveTurnRenderDiagnostics",
       "TurnEmptyDiagnosticCard",
@@ -284,10 +296,37 @@ describe("Shared Turn Diagnostics & SidechatTurnItem Rendering Parity", () => {
       "TurnPreservedPartialCard",
       "TurnErrorBanner",
       "TurnCancelledNotice",
+      "ToolTimelineGroup",
+      "TurnUserMessageBlock",
     ]) {
       expect(turnBlockSrc).toContain(symbol);
       expect(sidechatSrc).toContain(symbol);
     }
+
+    // Zero dual-DOM forks or TurnCompactToolList in TurnDiagnosticsPrimitives
+    expect(diagnosticsSrc).not.toContain("TurnCompactToolList");
+    expect(diagnosticsSrc).not.toContain('variant === "compact"');
+    expect(diagnosticsSrc).not.toContain('variant: "standard" | "compact"');
+
+    // Zero duplicate message/tool/diagnostic/error CSS in sidechat-v2.css
+    for (const deadSelector of [
+      ".sidechat-msg-user-bubble",
+      ".sidechat-msg-assistant",
+      ".sidechat-tool-pill",
+      ".sidechat-tool-list",
+      ".sidechat-diagnostic-card",
+      ".sidechat-policy-inline-notice",
+      ".sidechat-partial-output-box",
+      ".sidechat-error-box",
+      ".sidechat-thinking-box",
+    ]) {
+      expect(sidechatCss).not.toContain(deadSelector);
+    }
+
+    // iOS SideChat parity: uses shared PrecomputedUserRowData.build (parses SystemTurnEnvelope) & shared cancelled pill
+    expect(iosSidechatSrc).not.toContain("systemEnvelope: nil");
+    expect(iosSidechatSrc).toContain("PrecomputedUserRowData.build(");
+    expect(iosSidechatSrc).toContain("ConversationCancelledRowView(");
 
     // SideChat no longer hardcodes ?tail=120 and fixes missing `active` dep on WS effect
     expect(sidechatSrc).not.toContain("?tail=120");
@@ -296,12 +335,22 @@ describe("Shared Turn Diagnostics & SidechatTurnItem Rendering Parity", () => {
     expect(sidechatSrc).toContain("mergePrependedSessionPage");
     expect(sidechatSrc).toContain("[active, parentSessionId, sidechats, loadSidechats, loadEventsForSidechat]");
 
-    // Verify shared primitives render expected testids in both standard and compact variants
+    // Verify shared primitives render unified markup with expected testids
     const mockTurn = {
       turnIndex: 7,
       userEvent: { eventId: "u7", text: "Check logs", permissionLevel: "L0", artifacts: [], createdAt: 1 },
       thinkingText: "Analyzing trace lines...",
-      tools: [],
+      tools: [
+        {
+          id: "t_7_1",
+          callId: "call_read_1",
+          name: "read_file",
+          label: "read_file",
+          detail: "src/app.ts",
+          category: "read",
+          status: "done",
+        },
+      ],
       assistantFinal: {
         eventId: "a7",
         seq: 14,
@@ -341,13 +390,13 @@ describe("Shared Turn Diagnostics & SidechatTurnItem Rendering Parity", () => {
       createElement(TurnEmptyDiagnosticCard, {
         kind: "policy_rejection",
         policyRejections: diag.policyRejections,
-        variant: "standard",
         testId: "empty-turn-diagnostic-card",
         policyItemTestId: "empty-turn-policy-rejection-item",
       }),
     );
     expect(standardDiagHtml).toContain('data-testid="empty-turn-diagnostic-card"');
     expect(standardDiagHtml).toContain('data-testid="empty-turn-policy-rejection-item"');
+    expect(standardDiagHtml).toContain("nous-turn-diagnostic-card");
 
     const compactTurnHtml = renderToStaticMarkup(
       createElement(SidechatTurnItem, {
@@ -357,19 +406,23 @@ describe("Shared Turn Diagnostics & SidechatTurnItem Rendering Parity", () => {
       }),
     );
     expect(compactTurnHtml).toContain('data-turn-index="7"');
+    expect(compactTurnHtml).toContain('data-testid="user-message-bubble"');
     expect(compactTurnHtml).toContain('data-testid="thinking-block"');
     expect(compactTurnHtml).toContain('data-expanded="false"');
+    expect(compactTurnHtml).toContain('data-testid="tool-timeline-group"');
+    expect(compactTurnHtml).toContain("读取 1 个文件");
     expect(compactTurnHtml).toContain('data-testid="sidechat-policy-inline-notice"');
+    expect(compactTurnHtml).toContain("nous-turn-policy-inline-notice");
+    expect(compactTurnHtml).toContain("nous-assistant-body");
     expect(compactTurnHtml).toContain("Found root cause.");
     expect(compactTurnHtml).toContain("report.txt");
 
-    // Verify standard & compact primitives for partial text, error, cancelled, and inline notice
+    // Verify unified primitives for partial text, error, cancelled, and inline notice
     const partialHtml = renderToStaticMarkup(
       createElement(TurnPreservedPartialCard, {
         partialText: "Halfway answer",
         eventId: "p1",
         theme: "light",
-        variant: "standard",
         testId: "turn-error-partial-text",
         badgeTestId: "turn-error-partial-badge",
         copyBtnTestId: "copy-partial-text-btn",
@@ -379,33 +432,34 @@ describe("Shared Turn Diagnostics & SidechatTurnItem Rendering Parity", () => {
     );
     expect(partialHtml).toContain('data-testid="turn-error-partial-text"');
     expect(partialHtml).toContain('data-testid="turn-error-partial-badge"');
+    expect(partialHtml).toContain("nous-turn-partial-card");
 
     const errHtml = renderToStaticMarkup(
       createElement(TurnErrorBanner, {
         code: "ERR_TEST",
         message: "Timed out",
-        variant: "standard",
         testId: "turn-error-banner",
       }),
     );
     expect(errHtml).toContain("ERR_TEST");
     expect(errHtml).toContain("Timed out");
+    expect(errHtml).toContain("nous-turn-error-banner");
 
     const cancelHtml = renderToStaticMarkup(
       createElement(TurnCancelledNotice, {
-        variant: "compact",
         testId: "sidechat-cancelled-card",
       }),
     );
     expect(cancelHtml).toContain('data-testid="sidechat-cancelled-card"');
+    expect(cancelHtml).toContain("nous-turn-cancelled-notice");
 
     const inlineHtml = renderToStaticMarkup(
       createElement(TurnPolicyInlineNotice, {
         policyRejections: diag.policyRejections,
-        variant: "standard",
       }),
     );
     expect(inlineHtml).toContain('data-testid="turn-policy-inline-notice"');
+    expect(inlineHtml).toContain("nous-turn-policy-inline-notice");
   });
 });
 
@@ -706,6 +760,19 @@ describe("InspectorSidechatPane Runtime Pagination, Scroll Anchor & WS Refresh I
     // 1. Wait for initial turn-aligned load (Turns 7..18 -> 12 complete turns, no mid-turn slicing)
     await page.waitForSelector('[data-turn-index="18"]', { timeout: 15_000 });
     await page.waitForSelector('[data-testid="sidechat-load-earlier-btn"]', { timeout: 10_000 });
+
+    // Verify SideChat renders unified ToolTimelineGroup (with human summary & expandable steps) and zero horizontal overflow at 380px
+    const turn18ToolToggle = page.locator('[data-turn-index="18"] [data-testid="sidechat-tool-pill-18"]');
+    expect(await turn18ToolToggle.count()).toBe(1);
+    expect(await turn18ToolToggle.textContent()).toContain("读取 4 个文件");
+    await turn18ToolToggle.click();
+    await page.waitForSelector('[data-turn-index="18"] [data-testid="tool-step-c_18_1"]', { timeout: 5_000 });
+    const overflowDelta = await page.evaluate(() => {
+      const el = document.querySelector('[data-testid="sidechat-stream"]') as HTMLElement;
+      return el.scrollWidth - el.clientWidth;
+    });
+    expect(overflowDelta).toBeLessThanOrEqual(1);
+    await turn18ToolToggle.click();
 
     const initialRequests = await page.evaluate(() => (window as unknown as { __eventRequests: string[] }).__eventRequests);
     expect(initialRequests[0]).toContain("turnsLimit=12");

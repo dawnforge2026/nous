@@ -415,3 +415,265 @@
   background: color-mix(in srgb, var(--status-danger) 14%, transparent);
   color: var(--status-danger);
 }
+
+/* ============================================================================
+ * 9. Unified Turn Surface & Diagnostics (shared 1:1 by Main Stage & SideChat)
+ * ============================================================================ */
+
+.nous-turn-block {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+
+.nous-user-citations {
+  max-width: 88%;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.nous-user-citation-item {
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--text-muted);
+  padding: 4px 9px;
+  border-left: 2px solid var(--accent-primary);
+  background: var(--bg-surface);
+  border-radius: 0 7px 7px 0;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  word-break: break-word;
+}
+
+.nous-user-message-bubble {
+  max-width: 88%;
+  min-width: 0;
+  box-sizing: border-box;
+  background: var(--bg-user-bubble);
+  border: 1px solid var(--border-hairline);
+  border-radius: 14px 14px 4px 14px;
+  padding: 10px 14px;
+  color: var(--text-primary);
+  word-break: break-word;
+}
+
+.nous-user-message-bubble[data-editing-in-composer="true"] {
+  border: 1.5px solid var(--status-warn);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--status-warn) 18%, transparent);
+}
+
+.nous-assistant-turn-shell {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+
+.nous-turn-policy-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.nous-turn-policy-item {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 6px 9px;
+  border-radius: 8px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-hairline);
+  font-size: 12px;
+  min-width: 0;
+}
+
+.nous-turn-policy-item-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.nous-turn-policy-code {
+  font-size: 10.5px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-hairline);
+  color: var(--text-muted);
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+
+.nous-turn-policy-summary {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  word-break: break-word;
+}
+
+.nous-turn-policy-path {
+  font-size: 11px;
+  color: var(--text-muted);
+  word-break: break-all;
+}
+
+.nous-turn-policy-inline-notice {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 11px;
+  border-radius: 9px;
+  border: 1px solid color-mix(in srgb, var(--status-warn) 36%, var(--border-hairline));
+  background: color-mix(in srgb, var(--status-warn) 7%, var(--bg-subtle));
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+
+.nous-turn-policy-inline-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--status-warn);
+  font-weight: 600;
+}
+
+.nous-turn-policy-inline-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.nous-turn-policy-inline-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.nous-turn-diagnostic-card {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 10px 13px;
+  border-radius: 10px;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-subtle);
+  color: var(--text-secondary);
+  font-size: 12.5px;
+  line-height: 1.55;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+
+.nous-turn-diagnostic-card--warn {
+  border-color: color-mix(in srgb, var(--status-warn) 34%, var(--border-hairline));
+  background: color-mix(in srgb, var(--status-warn) 7%, var(--bg-subtle));
+}
+
+.nous-turn-diagnostic-title {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+  color: var(--text-muted);
+}
+
+.nous-turn-diagnostic-title--warn {
+  color: var(--status-warn);
+  font-weight: 600;
+}
+
+.nous-turn-diagnostic-hint {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  line-height: 1.5;
+}
+
+.nous-turn-diagnostic-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-top: 2px;
+}
+
+.nous-turn-partial-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 13px;
+  border-radius: 10px;
+  border: 1px solid color-mix(in srgb, var(--status-warn) 30%, var(--border-hairline));
+  background: color-mix(in srgb, var(--status-warn) 5%, var(--bg-subtle));
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+
+.nous-turn-partial-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.nous-turn-partial-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--status-warn);
+}
+
+.nous-turn-error-banner {
+  padding: 10px 13px;
+  border-radius: 10px;
+  background: var(--status-danger-bg);
+  color: var(--status-danger);
+  font-size: 12.5px;
+  line-height: 1.5;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+  word-break: break-word;
+}
+
+.nous-turn-cancelled-notice {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 11px;
+  border-radius: 10px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-hairline);
+  color: var(--text-muted);
+  font-size: 12.5px;
+  align-self: flex-start;
+  max-width: 100%;
+  box-sizing: border-box;
+  flex-wrap: wrap;
+}

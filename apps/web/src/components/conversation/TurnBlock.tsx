@@ -1,4 +1,4 @@
-import { memo, useMemo, useState } from "react";
+import { memo, useMemo, useState, type ReactNode } from "react";
 import {
   ArrowUpRight,
   BellOff,
@@ -115,6 +115,7 @@ export function CollapsibleUserMessageBody({
   renderAsMarkdown,
   defaultCollapsedIfLong,
   onOpenFile,
+  onOpenWebPreview,
   linkContext,
 }: {
   body: string;
@@ -123,6 +124,7 @@ export function CollapsibleUserMessageBody({
   renderAsMarkdown: boolean;
   defaultCollapsedIfLong: boolean;
   onOpenFile?: (filePath: string) => void;
+  onOpenWebPreview?: (url: string) => void;
   linkContext?: ActiveLinkContext;
 }) {
   const lineCount = useMemo(() => {
@@ -159,6 +161,7 @@ export function CollapsibleUserMessageBody({
               eventId={`u_md_${eventId}`}
               theme={theme}
               onFileClick={onOpenFile}
+              onWebPreviewClick={onOpenWebPreview}
               linkContext={linkContext}
             />
           </div>
@@ -354,6 +357,195 @@ export function ChannelBridgeContextToggle({ context }: { context: string }) {
           {context}
         </pre>
       )}
+    </div>
+  );
+}
+
+export const USER_MARKDOWN_SYNTAX_RE =
+  /(?:^|\n)(?:#{1,6}\s+|```|[-*]\s+|\d+\.\s+)|\*\*[^*]+\*\*/;
+
+export interface TurnUserMessageBlockProps {
+  rawText: string;
+  displayText?: string;
+  citations?: readonly string[];
+  artifacts?: readonly UploadedArtifactRef[];
+  turnIndex: number;
+  createdAt: number;
+  eventId: string;
+  hubUrl?: string;
+  theme: "light" | "dark";
+  sourceKind?: string;
+  badgeLabel?: string | null;
+  badgeKind?: "delegation" | "channel" | "human";
+  isEditingInComposer?: boolean;
+  defaultCollapsedIfLong?: boolean;
+  skipSystemEnvelope?: boolean;
+  copyKey: string;
+  copiedKey: string | null;
+  onCopyText: (key: string, text: string) => Promise<void>;
+  onOpenFile?: (filePath: string) => void;
+  onOpenWebPreview?: (url: string) => void;
+  linkContext?: ActiveLinkContext;
+  footer?: ReactNode;
+}
+
+/**
+ * Unified user/system turn renderer shared by both main `ConversationTurnBlock`
+ * and `SidechatTurnItem`. Automatically detects synthetic system envelopes
+ * (`[LIFECYCLE_REPORT]`, `[SCHEDULED_WAKEUP]`, `[EXTERNAL_DELEGATION_UPDATE]`, etc.)
+ * and renders `<SystemEventCard />` instead of a right-aligned human bubble.
+ */
+export function TurnUserMessageBlock({
+  rawText,
+  displayText,
+  citations,
+  artifacts = [],
+  turnIndex,
+  createdAt,
+  eventId,
+  hubUrl,
+  theme,
+  sourceKind = "human",
+  badgeLabel,
+  badgeKind = "human",
+  isEditingInComposer = false,
+  defaultCollapsedIfLong = false,
+  skipSystemEnvelope = false,
+  copyKey,
+  copiedKey,
+  onCopyText,
+  onOpenFile,
+  onOpenWebPreview,
+  linkContext,
+  footer,
+}: TurnUserMessageBlockProps) {
+  const systemEnvelope = useMemo(
+    () => (!skipSystemEnvelope && rawText ? parseSystemTurnEnvelope(rawText) : null),
+    [skipSystemEnvelope, rawText],
+  );
+
+  const effectiveText = displayText ?? rawText;
+  const parsedChannel = useMemo(
+    () => (!systemEnvelope && effectiveText ? parseChannelMessage(effectiveText) : null),
+    [systemEnvelope, effectiveText],
+  );
+
+  if (systemEnvelope) {
+    return (
+      <SystemEventCard
+        envelope={systemEnvelope}
+        turnIndex={turnIndex}
+        createdAt={createdAt}
+        eventId={eventId}
+        theme={theme}
+        copyKey={copyKey}
+        copiedKey={copiedKey}
+        onCopyText={onCopyText}
+        onOpenFile={onOpenFile}
+        linkContext={linkContext}
+      />
+    );
+  }
+
+  const hasBody = Boolean(parsedChannel && parsedChannel.body.length > 0);
+  const hasQuoted = Boolean(parsedChannel?.quotedMessage);
+  const hasBridge = Boolean(parsedChannel?.bridgeContext);
+  const hasArtifacts = artifacts.length > 0;
+  const hasCitations = Boolean(citations && citations.length > 0);
+  if (!hasBody && !hasQuoted && !hasBridge && !hasArtifacts && !hasCitations) {
+    return null;
+  }
+
+  const renderAsMarkdown = Boolean(
+    badgeKind === "delegation" ||
+      badgeKind === "channel" ||
+      (parsedChannel && USER_MARKDOWN_SYNTAX_RE.test(parsedChannel.body)),
+  );
+
+  return (
+    <div className="nous-user-turn-group" data-testid="user-turn-group">
+      {hasCitations && citations && (
+        <div className="nous-user-citations" data-testid="user-message-citations">
+          {citations.map((cite, idx) => (
+            <div key={idx} className="nous-user-citation-item" title={cite}>
+              {cite}
+            </div>
+          ))}
+        </div>
+      )}
+
+      {(hasBody || hasQuoted || hasBridge || hasArtifacts) && (
+        <div
+          className="nous-user-message-bubble"
+          data-testid="user-message-bubble"
+          data-source-kind={sourceKind}
+          data-editing-in-composer={isEditingInComposer ? "true" : undefined}
+        >
+          {(badgeLabel || isEditingInComposer) && (
+            <div
+              style={{
+                marginBottom: 6,
+                display: "flex",
+                alignItems: "center",
+                gap: 6,
+                flexWrap: "wrap",
+              }}
+            >
+              {badgeLabel && (
+                <span
+                  className={`ui-badge ${badgeKind === "delegation" ? "ui-badge-accent" : ""}`}
+                  style={{ display: "inline-flex", alignItems: "center", gap: 4 }}
+                >
+                  {badgeKind === "delegation" ? (
+                    <Sparkles size={11} />
+                  ) : (
+                    <MessageSquareShare size={11} />
+                  )}
+                  <span>{badgeLabel}</span>
+                </span>
+              )}
+              {isEditingInComposer && (
+                <span
+                  data-testid="turn-editing-in-composer-badge"
+                  className="ui-badge ui-badge-warn"
+                  style={{ display: "inline-flex", alignItems: "center", gap: 4 }}
+                >
+                  <Pencil size={10} />
+                  <span>正在底部输入框编辑</span>
+                </span>
+              )}
+            </div>
+          )}
+
+          {parsedChannel && hasBody && (
+            <CollapsibleUserMessageBody
+              body={parsedChannel.body}
+              eventId={eventId}
+              theme={theme}
+              renderAsMarkdown={renderAsMarkdown}
+              defaultCollapsedIfLong={defaultCollapsedIfLong}
+              onOpenFile={onOpenFile}
+              onOpenWebPreview={onOpenWebPreview}
+              linkContext={linkContext}
+            />
+          )}
+          {parsedChannel?.quotedMessage && (
+            <QuotedChannelMessageBlock quoted={parsedChannel.quotedMessage} />
+          )}
+          {parsedChannel?.bridgeContext && (
+            <ChannelBridgeContextToggle context={parsedChannel.bridgeContext} />
+          )}
+          {hasArtifacts && (
+            <ArtifactGallery
+              artifacts={artifacts as UploadedArtifactRef[]}
+              hubUrl={hubUrl}
+              align="start"
+            />
+          )}
+        </div>
+      )}
+
+      {footer}
     </div>
   );
 }
@@ -827,13 +1019,6 @@ function ConversationTurnBlockInner({
     turn.assistantFinal?.createdAt ??
     turnEvents.find((e) => e.kind !== "user_msg" && e.kind !== "child_report")?.createdAt;
 
-  const shouldRenderUserAsMarkdown = Boolean(
-    bubbleSource &&
-      (bubbleSource.kind === "delegation" ||
-        bubbleSource.kind === "channel" ||
-        (parsedChannel &&
-          /(?:^|\n)(?:#{1,6}\s+|```|[-*]\s+|\d+\.\s+)|\*\*[^*]+\*\*/.test(parsedChannel.body))),
-  );
   const shouldCollapseUserBubble = Boolean(
     bubbleSource && (bubbleSource.kind === "delegation" || bubbleSource.kind === "channel"),
   );
@@ -846,11 +1031,10 @@ function ConversationTurnBlockInner({
       data-turn-index={isCurrentSegment && !noticeOnly ? turn.turnIndex : undefined}
       data-rollback-preview={rollbackPreviewState}
       data-outline-flash={isOutlineFlashed ? "true" : undefined}
-      className={isOutlineFlashed ? "nous-turn-outline-flash" : undefined}
+      className={
+        isOutlineFlashed ? "nous-turn-block nous-turn-outline-flash" : "nous-turn-block"
+      }
       style={{
-        display: "flex",
-        flexDirection: "column",
-        gap: 10,
         borderRadius: 12,
         padding: isHighlighted ? 8 : 0,
         background: isHighlighted ? "var(--accent-soft)" : undefined,
@@ -902,271 +1086,222 @@ function ConversationTurnBlockInner({
         );
       })}
 
-      {/* Built-In Synthetic System Turn Card (full-rail calm card, never a right-aligned human bubble) */}
-      {turn.userEvent && systemEnvelope ? (
-        <SystemEventCard
-          envelope={systemEnvelope}
+      {/* Built-In Synthetic System Turn Card OR Human / Delegation / Channel-Bridge User Bubble */}
+      {turn.userEvent && !legacyChildReport?.isChildReport ? (
+        <TurnUserMessageBlock
+          rawText={userRawText}
+          artifacts={turn.userEvent.artifacts}
           turnIndex={turn.turnIndex}
           createdAt={turn.userEvent.createdAt}
           eventId={turn.userEvent.eventId}
+          hubUrl={hubUrl}
           theme={theme}
+          sourceKind={bubbleSource?.kind ?? "human"}
+          badgeLabel={bubbleSource?.badgeLabel}
+          badgeKind={bubbleSource?.kind ?? "human"}
+          isEditingInComposer={isEditingThisTurn}
+          defaultCollapsedIfLong={shouldCollapseUserBubble}
           copyKey={`${copyPrefix}u_${turn.turnIndex}`}
           copiedKey={copiedKey}
           onCopyText={onCopyText}
           onOpenFile={onOpenFile}
           linkContext={linkContext}
-        />
-      ) : null}
-
-      {/* Human / Delegation / Channel-Bridge User Bubble (PR-B-3 #2) */}
-      {turn.userEvent && parsedChannel && !legacyChildReport?.isChildReport && !systemEnvelope ? (
-        <div className="nous-user-turn-group" data-testid="user-turn-group">
-          <div
-            data-testid="user-message-bubble"
-            data-source-kind={bubbleSource?.kind ?? "human"}
-            data-editing-in-composer={isEditingThisTurn ? "true" : undefined}
-            style={{
-              maxWidth: "88%",
-              background: "var(--bg-user-bubble)",
-              border: isEditingThisTurn
-                ? "1.5px solid var(--status-warn)"
-                : "1px solid var(--border-hairline)",
-              borderRadius: "14px 14px 4px 14px",
-              padding: "10px 14px",
-              boxShadow: isEditingThisTurn
-                ? "0 0 0 2px color-mix(in srgb, var(--status-warn) 18%, transparent)"
-                : undefined,
-            }}
-          >
-            {(bubbleSource?.badgeLabel || isEditingThisTurn) && (
-              <div style={{ marginBottom: 6, display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                {bubbleSource?.badgeLabel && (
-                  <span
-                    className={`ui-badge ${bubbleSource.kind === "delegation" ? "ui-badge-accent" : ""}`}
-                    style={{ display: "inline-flex", alignItems: "center", gap: 4 }}
-                  >
-                    {bubbleSource.kind === "delegation" ? (
-                      <Sparkles size={11} />
-                    ) : (
-                      <MessageSquareShare size={11} />
-                    )}
-                    <span>{bubbleSource.badgeLabel}</span>
-                  </span>
-                )}
-                {isEditingThisTurn && (
-                  <span
-                    data-testid="turn-editing-in-composer-badge"
-                    className="ui-badge ui-badge-warn"
-                    style={{ display: "inline-flex", alignItems: "center", gap: 4 }}
-                  >
-                    <Pencil size={10} />
-                    <span>正在底部输入框编辑</span>
-                  </span>
-                )}
-              </div>
-            )}
-
-            <CollapsibleUserMessageBody
-              body={parsedChannel.body}
-              eventId={turn.userEvent.eventId}
-              theme={theme}
-              renderAsMarkdown={shouldRenderUserAsMarkdown}
-              defaultCollapsedIfLong={shouldCollapseUserBubble}
-              onOpenFile={onOpenFile}
-              linkContext={linkContext}
-            />
-            {parsedChannel.quotedMessage && (
-              <QuotedChannelMessageBlock quoted={parsedChannel.quotedMessage} />
-            )}
-            {parsedChannel.bridgeContext && (
-              <ChannelBridgeContextToggle context={parsedChannel.bridgeContext} />
-            )}
-
-            {turn.userEvent.artifacts.length > 0 && (
-              <ArtifactGallery
-                artifacts={turn.userEvent.artifacts}
-                hubUrl={hubUrl}
-                align="start"
-              />
-            )}
-          </div>
-
-          <div
-            className="nous-turn-footer-row nous-user-turn-footer"
-            data-testid="user-turn-footer"
-          >
-            <span
-              className="nous-turn-micro-actions"
-              data-testid="user-turn-micro-actions"
-              data-force-visible={
-                isBookmarked || copiedKey === `${copyPrefix}u_${turn.turnIndex}` ? "true" : undefined
-              }
-            >
-              <button
-                type="button"
-                className="ui-btn ui-btn-ghost ui-btn-xs"
-                style={{ height: 20, padding: "0 5px", fontSize: 11 }}
-                onClick={() =>
-                  void onCopyText(`${copyPrefix}u_${turn.turnIndex}`, parsedChannel.body)
-                }
-                title="复制提问"
+          footer={
+            parsedChannel && !systemEnvelope ? (
+              <div
+                className="nous-turn-footer-row nous-user-turn-footer"
+                data-testid="user-turn-footer"
               >
-                {copiedKey === `${copyPrefix}u_${turn.turnIndex}` ? (
-                  <Check size={11} />
-                ) : (
-                  <Copy size={11} />
-                )}
-              </button>
-              {onSaveAsTemplate && parsedChannel.body.trim().length > 0 && (
-                <button
-                  type="button"
-                  data-testid="save-as-template-btn"
-                  className="ui-btn ui-btn-ghost ui-btn-xs"
-                  style={{ height: 20, padding: "0 5px", fontSize: 11 }}
-                  onClick={() => onSaveAsTemplate(parsedChannel.body)}
-                  title="将此消息存为可复用提示词模板"
-                >
-                  <BookmarkPlus size={11} />
-                  <span>存为模板</span>
-                </button>
-              )}
-              {onQuickCapture && parsedChannel.body.trim() && (
-                <button
-                  type="button"
-                  data-testid="user-quick-capture-btn"
-                  className="ui-btn ui-btn-ghost ui-btn-xs"
-                  style={{ height: 20, padding: "0 5px", fontSize: 11 }}
-                  onClick={() =>
-                    onQuickCapture(
-                      buildQuickCapturePrefillFromChatMessage({
-                        text: parsedChannel.body,
-                        role: "user",
-                        sessionId: segmentSessionId,
-                        botId: session.botId,
-                        projectId: session.projectId,
-                      }),
-                    )
+                <span
+                  className="nous-turn-micro-actions"
+                  data-testid="user-turn-micro-actions"
+                  data-force-visible={
+                    isBookmarked || copiedKey === `${copyPrefix}u_${turn.turnIndex}`
+                      ? "true"
+                      : undefined
                   }
-                  title="一键沉淀为 L4 现态记忆或 L2 硬红线提案"
                 >
-                  <Brain size={11} />
-                  <span>记住 / 提红线</span>
-                </button>
-              )}
-              {isCurrentSegment && onToggleBookmark && (
-                <button
-                  type="button"
-                  data-testid={`turn-bookmark-btn-${turn.turnIndex}`}
-                  data-bookmarked={isBookmarked ? "true" : "false"}
-                  aria-pressed={isBookmarked}
-                  aria-label={
-                    isBookmarked ? `取消第 ${turn.turnIndex} 轮星标` : `星标第 ${turn.turnIndex} 轮`
-                  }
-                  className="ui-btn ui-btn-ghost ui-btn-xs nous-turn-bookmark-btn"
-                  onClick={() => onToggleBookmark(turn.turnIndex)}
-                  title={isBookmarked ? "取消星标此轮" : "星标收藏此轮"}
-                >
-                  <Star
-                    size={11.5}
-                    fill={isBookmarked ? "currentColor" : "none"}
-                    strokeWidth={isBookmarked ? 2 : 1.75}
-                  />
-                </button>
-              )}
-              {!readOnly && !isRunning && !isEditingThisTurn && (
-                <button
-                  type="button"
-                  data-testid="edit-resend-turn-btn"
-                  className="ui-btn ui-btn-ghost ui-btn-xs"
-                  disabled={sending || rollingBackTurn !== null}
-                  style={{ height: 20, padding: "0 5px", fontSize: 11 }}
-                  onClick={() => {
-                    if (onStartRollbackEdit) {
-                      onStartRollbackEdit({
-                        turnIndex: turn.turnIndex,
-                        text: parsedChannel.body,
-                        artifacts: turn.userEvent?.artifacts ?? [],
-                      });
-                    } else {
-                      setEditingTurn?.({ turnIndex: turn.turnIndex, text: parsedChannel.body });
+                  <button
+                    type="button"
+                    className="ui-btn ui-btn-ghost ui-btn-xs"
+                    style={{ height: 20, padding: "0 5px", fontSize: 11 }}
+                    onClick={() =>
+                      void onCopyText(`${copyPrefix}u_${turn.turnIndex}`, parsedChannel.body)
                     }
-                  }}
-                  title="回填至底部主输入框编辑并重发（完整支持附件、模型与快捷键）"
-                >
-                  <Pencil size={11} />
-                  <span>编辑重发</span>
-                </button>
-              )}
-              {!readOnly && !isRunning && onRollbackOnlyTurn && (
-                <button
-                  type="button"
-                  data-testid="rollback-only-turn-btn"
-                  className="ui-btn ui-btn-ghost ui-btn-xs"
-                  disabled={sending || rollingBackTurn !== null}
-                  style={{ height: 20, padding: "0 5px", fontSize: 11 }}
-                  onClick={() => onRollbackOnlyTurn(turn.turnIndex)}
-                  title="仅回退此轮及后续对话（可选将撤回消息回填至输入框）"
-                >
-                  <RotateCcw size={11} />
-                  <span>仅回退</span>
-                </button>
-              )}
-              {isCurrentSegment &&
-                onForkFromTurn &&
-                canForkSessionAtTurn({ session, turnIndex: turn.turnIndex }) && (
-                  <>
+                    title="复制提问"
+                  >
+                    {copiedKey === `${copyPrefix}u_${turn.turnIndex}` ? (
+                      <Check size={11} />
+                    ) : (
+                      <Copy size={11} />
+                    )}
+                  </button>
+                  {onSaveAsTemplate && parsedChannel.body.trim().length > 0 && (
                     <button
                       type="button"
-                      data-testid="fork-from-turn-btn"
+                      data-testid="save-as-template-btn"
                       className="ui-btn ui-btn-ghost ui-btn-xs"
-                      disabled={forking}
-                      style={{ height: 20, padding: "0 5px", fontSize: 11, color: "var(--accent-delegation)" }}
-                      onClick={() => onForkFromTurn(turn.turnIndex)}
-                      title="从此轮无损分叉新会话 (Fork from here — 保留当前会话不变)"
+                      style={{ height: 20, padding: "0 5px", fontSize: 11 }}
+                      onClick={() => onSaveAsTemplate(parsedChannel.body)}
+                      title="将此消息存为可复用提示词模板"
                     >
-                      <GitFork size={11} />
-                      <span>从此分叉</span>
+                      <BookmarkPlus size={11} />
+                      <span>存为模板</span>
                     </button>
+                  )}
+                  {onQuickCapture && parsedChannel.body.trim() && (
                     <button
                       type="button"
-                      data-testid="fork-to-race-turn-btn"
+                      data-testid="user-quick-capture-btn"
                       className="ui-btn ui-btn-ghost ui-btn-xs"
-                      disabled={forking}
-                      style={{ height: 20, padding: "0 5px", fontSize: 11, color: "var(--accent-primary)" }}
+                      style={{ height: 20, padding: "0 5px", fontSize: 11 }}
                       onClick={() =>
-                        dispatchOpenBroadcastModal({
-                          mode: "same_bot",
-                          forkSource: {
-                            sessionId: session.id,
-                            atTurn: turn.turnIndex,
-                            title: session.title,
+                        onQuickCapture(
+                          buildQuickCapturePrefillFromChatMessage({
+                            text: parsedChannel.body,
+                            role: "user",
+                            sessionId: segmentSessionId,
                             botId: session.botId,
                             projectId: session.projectId,
-                            workstreamId: session.workstreamId,
-                            hasGitWorkspace: Boolean(session.worktreePath || session.projectId),
-                            provider: session.provider,
-                            model: session.model,
-                            effort: session.effort,
-                          },
-                        })
+                          }),
+                        )
                       }
-                      title="从此轮分叉为多路独立 Worktree 并发赛马 (Fork-to-Race)"
+                      title="一键沉淀为 L4 现态记忆或 L2 硬红线提案"
                     >
-                      <Swords size={11} />
-                      <span>分叉赛马</span>
+                      <Brain size={11} />
+                      <span>记住 / 提红线</span>
                     </button>
-                  </>
-                )}
-            </span>
-            <span className="nous-user-turn-meta" data-testid="user-turn-meta">
-              <span>第 {turn.turnIndex} 轮</span>
-              <span className="mono">{turn.userEvent.permissionLevel}</span>
-              {turn.userEvent.createdAt > 0 && (
-                <span className="mono">{formatClockTime(turn.userEvent.createdAt)}</span>
-              )}
-            </span>
-          </div>
-        </div>
+                  )}
+                  {isCurrentSegment && onToggleBookmark && (
+                    <button
+                      type="button"
+                      data-testid={`turn-bookmark-btn-${turn.turnIndex}`}
+                      data-bookmarked={isBookmarked ? "true" : "false"}
+                      aria-pressed={isBookmarked}
+                      aria-label={
+                        isBookmarked
+                          ? `取消第 ${turn.turnIndex} 轮星标`
+                          : `星标第 ${turn.turnIndex} 轮`
+                      }
+                      className="ui-btn ui-btn-ghost ui-btn-xs nous-turn-bookmark-btn"
+                      onClick={() => onToggleBookmark(turn.turnIndex)}
+                      title={isBookmarked ? "取消星标此轮" : "星标收藏此轮"}
+                    >
+                      <Star
+                        size={11.5}
+                        fill={isBookmarked ? "currentColor" : "none"}
+                        strokeWidth={isBookmarked ? 2 : 1.75}
+                      />
+                    </button>
+                  )}
+                  {!readOnly && !isRunning && !isEditingThisTurn && (
+                    <button
+                      type="button"
+                      data-testid="edit-resend-turn-btn"
+                      className="ui-btn ui-btn-ghost ui-btn-xs"
+                      disabled={sending || rollingBackTurn !== null}
+                      style={{ height: 20, padding: "0 5px", fontSize: 11 }}
+                      onClick={() => {
+                        if (onStartRollbackEdit) {
+                          onStartRollbackEdit({
+                            turnIndex: turn.turnIndex,
+                            text: parsedChannel.body,
+                            artifacts: turn.userEvent?.artifacts ?? [],
+                          });
+                        } else {
+                          setEditingTurn?.({ turnIndex: turn.turnIndex, text: parsedChannel.body });
+                        }
+                      }}
+                      title="回填至底部主输入框编辑并重发（完整支持附件、模型与快捷键）"
+                    >
+                      <Pencil size={11} />
+                      <span>编辑重发</span>
+                    </button>
+                  )}
+                  {!readOnly && !isRunning && onRollbackOnlyTurn && (
+                    <button
+                      type="button"
+                      data-testid="rollback-only-turn-btn"
+                      className="ui-btn ui-btn-ghost ui-btn-xs"
+                      disabled={sending || rollingBackTurn !== null}
+                      style={{ height: 20, padding: "0 5px", fontSize: 11 }}
+                      onClick={() => onRollbackOnlyTurn(turn.turnIndex)}
+                      title="仅回退此轮及后续对话（可选将撤回消息回填至输入框）"
+                    >
+                      <RotateCcw size={11} />
+                      <span>仅回退</span>
+                    </button>
+                  )}
+                  {isCurrentSegment &&
+                    onForkFromTurn &&
+                    canForkSessionAtTurn({ session, turnIndex: turn.turnIndex }) && (
+                      <>
+                        <button
+                          type="button"
+                          data-testid="fork-from-turn-btn"
+                          className="ui-btn ui-btn-ghost ui-btn-xs"
+                          disabled={forking}
+                          style={{
+                            height: 20,
+                            padding: "0 5px",
+                            fontSize: 11,
+                            color: "var(--accent-delegation)",
+                          }}
+                          onClick={() => onForkFromTurn(turn.turnIndex)}
+                          title="从此轮无损分叉新会话 (Fork from here — 保留当前会话不变)"
+                        >
+                          <GitFork size={11} />
+                          <span>从此分叉</span>
+                        </button>
+                        <button
+                          type="button"
+                          data-testid="fork-to-race-turn-btn"
+                          className="ui-btn ui-btn-ghost ui-btn-xs"
+                          disabled={forking}
+                          style={{
+                            height: 20,
+                            padding: "0 5px",
+                            fontSize: 11,
+                            color: "var(--accent-primary)",
+                          }}
+                          onClick={() =>
+                            dispatchOpenBroadcastModal({
+                              mode: "same_bot",
+                              forkSource: {
+                                sessionId: session.id,
+                                atTurn: turn.turnIndex,
+                                title: session.title,
+                                botId: session.botId,
+                                projectId: session.projectId,
+                                workstreamId: session.workstreamId,
+                                hasGitWorkspace: Boolean(
+                                  session.worktreePath || session.projectId,
+                                ),
+                                provider: session.provider,
+                                model: session.model,
+                                effort: session.effort,
+                              },
+                            })
+                          }
+                          title="从此轮分叉为多路独立 Worktree 并发赛马 (Fork-to-Race)"
+                        >
+                          <Swords size={11} />
+                          <span>分叉赛马</span>
+                        </button>
+                      </>
+                    )}
+                </span>
+                <span className="nous-user-turn-meta" data-testid="user-turn-meta">
+                  <span>第 {turn.turnIndex} 轮</span>
+                  <span className="mono">{turn.userEvent.permissionLevel}</span>
+                  {turn.userEvent.createdAt > 0 && (
+                    <span className="mono">{formatClockTime(turn.userEvent.createdAt)}</span>
+                  )}
+                </span>
+              </div>
+            ) : undefined
+          }
+        />
       ) : null}
 
       {/* Live Steer Interjections */}
@@ -1227,13 +1362,11 @@ function ConversationTurnBlockInner({
       {/* Unified Assistant Message Shell: Header FIRST, then chronological Thinking -> Tools/Narrations/Approvals -> Delegations -> Text (PR-B-3 #1) */}
       {hasAssistantShell && (
         <div
+          className="nous-assistant-turn-shell"
           data-testid="assistant-turn-shell"
           data-streaming={isStreamingThisTurn ? "true" : "false"}
           data-rollback-preview={isEditingThisTurn ? "response" : undefined}
           style={{
-            display: "flex",
-            flexDirection: "column",
-            gap: 9,
             opacity: isEditingThisTurn ? 0.44 : 1,
             filter: isEditingThisTurn ? "saturate(0.6)" : undefined,
             transition: "opacity 180ms ease, filter 180ms ease",
@@ -1715,10 +1848,7 @@ function ConversationTurnBlockInner({
           ) : !isStreamingThisTurn && turn.assistantFinal && extractedFinal && hasSettledFinalText ? (
             <>
               {policyRejections.length > 0 && (
-                <TurnPolicyInlineNotice
-                  policyRejections={policyRejections}
-                  variant="standard"
-                />
+                <TurnPolicyInlineNotice policyRejections={policyRejections} />
               )}
               <div key="turn-assistant-body" className="nous-assistant-body">
                 <MarkdownRenderer
@@ -1736,7 +1866,6 @@ function ConversationTurnBlockInner({
               kind={emptyDiagnosticKind}
               policyRejections={policyRejections}
               stopReason={turn.assistantFinal?.stopReason}
-              variant="standard"
               testId="empty-turn-diagnostic-card"
               policyItemTestId="empty-turn-policy-rejection-item"
             />
@@ -2050,7 +2179,6 @@ function ConversationTurnBlockInner({
           {/* Cancelled Turn Notice (when no final text & no error) */}
           {turn.cancelled && !turn.assistantFinal && !turn.error && (
             <TurnCancelledNotice
-              variant="standard"
               action={
                 !readOnly && !isRunning && parsedChannel ? (
                   <button
@@ -2080,7 +2208,6 @@ function ConversationTurnBlockInner({
               partialText={preservedPartialText}
               eventId={`turn_partial_${segmentSessionId}_${turn.turnIndex}`}
               theme={theme}
-              variant="standard"
               testId="turn-error-partial-text"
               badgeTestId="turn-error-partial-badge"
               copyBtnTestId="copy-partial-text-btn"
@@ -2098,7 +2225,6 @@ function ConversationTurnBlockInner({
             <TurnErrorBanner
               code={turn.error.code}
               message={turn.error.message}
-              variant="standard"
               testId="turn-error-banner"
               action={
                 !readOnly && !isRunning && parsedChannel ? (

@@ -304,14 +304,23 @@ describe("Web UI Side Chat (helpers, shortcuts, SSR contract & L0 ceiling)", () 
     expect(rejectedHtml).toContain("L0 只读模式写入拦截");
     expect(rejectedHtml).toContain("l0_write_or_exec_denied");
     expect(rejectedHtml).toContain("ls -la");
+    // Renders shared main-stage ToolTimelineGroup (NOT legacy TurnCompactToolList)
+    expect(rejectedHtml).toContain('data-testid="tool-timeline-group"');
+    expect(rejectedHtml).toContain('data-error-severity="fatal"');
     expect(rejectedHtml).toContain('data-testid="sidechat-tool-pill-1"');
-    expect(rejectedHtml).toContain('data-tone="warn"');
-    expect(rejectedHtml).toContain("1 次调用被拦截");
+    expect(rejectedHtml).toContain('data-testid="tool-fatal-badge"');
+    expect(rejectedHtml).toContain("1 次失败");
     expect(rejectedHtml).not.toContain("次只读检查");
+    expect(rejectedHtml).not.toContain("sidechat-tool-pill--warn");
     expect(rejectedHtml).toContain('data-testid="sidechat-enable-can-run-retry-btn"');
     expect(rejectedHtml).toContain("开启「L1 自动」并重试");
     expect(rejectedHtml).toContain('data-testid="sidechat-enable-can-run-btn"');
     expect(rejectedHtml).toContain("开启「L1 自动」");
+    // Unified user bubble & assistant shell classes
+    expect(rejectedHtml).toContain('class="nous-user-message-bubble"');
+    expect(rejectedHtml).toContain('data-testid="user-message-bubble"');
+    expect(rejectedHtml).toContain('class="nous-assistant-turn-shell"');
+    expect(rejectedHtml).toContain('class="nous-turn-diagnostic-card nous-turn-diagnostic-card--warn"');
 
     // Same rejected turn on L0 read-only parent must NOT offer enable button
     const l0ParentRejectedHtml = renderToStaticMarkup(
@@ -375,6 +384,72 @@ describe("Web UI Side Chat (helpers, shortcuts, SSR contract & L0 ceiling)", () 
     expect(plainEmptyHtml).toContain('data-diagnostic-kind="empty"');
     expect(plainEmptyHtml).toContain("本轮执行已结束，未返回正文内容");
     expect(plainEmptyHtml).toContain("end_turn");
+
+    // 5. Synthetic system turns MUST render SystemEventCard, NEVER a right-aligned user bubble
+    const lifecycleTurn = {
+      ...plainEmptyTurn,
+      turnIndex: 5,
+      userEvent: {
+        eventId: "u_sys_lc",
+        text: [
+          '[LIFECYCLE_REPORT action="upgrade" status="succeeded" profile="work" fromVersion="0.8.0" toVersion="0.9.0" rollback="none"]',
+          "All nodes are healthy.",
+          "[/LIFECYCLE_REPORT]",
+        ].join("\n"),
+        permissionLevel: "L0",
+        artifacts: [],
+        createdAt: 1_710_000_000_000,
+      },
+      assistantFinal: { eventId: "a_sys_lc", seq: 10, finalText: "升级已确认。", createdAt: 1_710_000_001_000 },
+    } as unknown as ConversationTurn;
+    const lifecycleHtml = renderToStaticMarkup(
+      createElement(SidechatTurnItem, { turn: lifecycleTurn, theme: "dark" }),
+    );
+    expect(lifecycleHtml).toContain('data-testid="system-event-card"');
+    expect(lifecycleHtml).toContain('data-system-kind="lifecycle_report"');
+    expect(lifecycleHtml).not.toContain('data-testid="user-message-bubble"');
+    expect(lifecycleHtml).toContain("系统自升级完成");
+
+    const wakeupTurn = {
+      ...plainEmptyTurn,
+      turnIndex: 6,
+      userEvent: {
+        eventId: "u_sys_wk",
+        text: '[SCHEDULED_WAKEUP id="wk_42" title="Check CI Status" scheduledAt="2026-12-30T08:00:00Z"]\nPlease inspect PR checks.\n[/SCHEDULED_WAKEUP]',
+        permissionLevel: "L0",
+        artifacts: [],
+        createdAt: 1_710_000_002_000,
+      },
+      assistantFinal: { eventId: "a_sys_wk", seq: 12, finalText: "CI 全部通过。", createdAt: 1_710_000_003_000 },
+    } as unknown as ConversationTurn;
+    const wakeupHtml = renderToStaticMarkup(
+      createElement(SidechatTurnItem, { turn: wakeupTurn, theme: "light" }),
+    );
+    expect(wakeupHtml).toContain('data-testid="system-event-card"');
+    expect(wakeupHtml).toContain('data-system-kind="scheduled_wakeup"');
+    expect(wakeupHtml).not.toContain('data-testid="user-message-bubble"');
+    expect(wakeupHtml).toContain("Check CI Status");
+
+    // 6. Quoted citations render cleanly above the unified user bubble
+    const citedTurn = {
+      ...plainEmptyTurn,
+      turnIndex: 7,
+      userEvent: {
+        eventId: "u_cite",
+        text: formatCitationsForPrompt([{ id: "c1", text: "Highlighted main passage" }], "Explain this"),
+        permissionLevel: "L0",
+        artifacts: [],
+        createdAt: 1_710_000_004_000,
+      },
+      assistantFinal: { eventId: "a_cite", seq: 14, finalText: "Here is the explanation.", createdAt: 1_710_000_005_000 },
+    } as unknown as ConversationTurn;
+    const citedHtml = renderToStaticMarkup(
+      createElement(SidechatTurnItem, { turn: citedTurn, theme: "light" }),
+    );
+    expect(citedHtml).toContain('data-testid="user-message-citations"');
+    expect(citedHtml).toContain("Highlighted main passage");
+    expect(citedHtml).toContain('data-testid="user-message-bubble"');
+    expect(citedHtml).toContain("Explain this");
   });
 
   it("matches Cmd+Opt+S (including macOS Option+S 'ß') and Ctrl+Alt+S with IME protection", () => {
