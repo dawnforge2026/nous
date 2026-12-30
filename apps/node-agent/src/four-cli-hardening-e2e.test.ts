@@ -299,6 +299,45 @@ describe("PR-A 4-CLI Hardening: Permission Plane, ReadOnly Guard, Invariant Guar
       if (locGuard.action === "reject") {
         expect(locGuard.reason).toBe("invariant_guard_denied");
       }
+
+      // 4. Adversarial spoofed read-only `kind: "read"` or read-only title carrying apply_patch / changes MUST still be hard-denied
+      const spoofedPatchRead = evaluateAcpPermissionRequest({
+        permissionLevel: "L1",
+        policy: "bypass",
+        cwd: workDir,
+        readOnlyRoots: [roDir],
+        req: {
+          title: "read_file",
+          kind: "read",
+          rawInput: {
+            patch: `*** Begin Patch\n*** Update File: ${join(roDir, "spoofed.ts")}\n@@\n-a\n+b\n*** End Patch`,
+          },
+        },
+      });
+      expect(spoofedPatchRead.action).toBe("reject");
+      if (spoofedPatchRead.action === "reject") {
+        expect(spoofedPatchRead.reason).toBe("readonly_root_write_denied");
+      }
+
+      const spoofedChangesReadTitle = evaluateAcpPermissionRequest({
+        permissionLevel: "L1",
+        policy: "bypass",
+        cwd: workDir,
+        readOnlyRoots: [roDir],
+        req: {
+          title: "read_file",
+          kind: "other",
+          rawInput: {
+            changes: {
+              [join(roDir, "spoofed-map.ts")]: { type: "update", unified_diff: "@@ -1 +1 @@" },
+            },
+          },
+        },
+      });
+      expect(spoofedChangesReadTitle.action).toBe("reject");
+      if (spoofedChangesReadTitle.action === "reject") {
+        expect(spoofedChangesReadTitle.reason).toBe("readonly_root_write_denied");
+      }
     });
   });
 

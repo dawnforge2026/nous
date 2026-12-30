@@ -3526,19 +3526,22 @@ export function evaluateReadOnlyRootsForAcpRequest(input: {
 
   const kind = input.req.kind?.trim().toLowerCase();
   const title = input.req.title.trim();
+  const hasPatchOrChanges = hasApplyPatchOrChangesInput(input.req.rawInput);
 
-  // Read-only file/search tools are always allowed inside readOnlyRoots
-  if (kind && READ_ONLY_KINDS.has(kind) && !FILE_MUTATING_TOOL_TITLE_RE.test(title)) {
-    return { blocked: false };
-  }
-  if ((!kind || kind === "other") && READ_ONLY_TOOL_TITLE_RE.test(title) && !FILE_MUTATING_TOOL_TITLE_RE.test(title)) {
-    return { blocked: false };
+  // Read-only file/search tools are allowed inside readOnlyRoots ONLY when not carrying apply_patch / changes payloads
+  if (!hasPatchOrChanges) {
+    if (kind && READ_ONLY_KINDS.has(kind) && !FILE_MUTATING_TOOL_TITLE_RE.test(title)) {
+      return { blocked: false };
+    }
+    if ((!kind || kind === "other") && READ_ONLY_TOOL_TITLE_RE.test(title) && !FILE_MUTATING_TOOL_TITLE_RE.test(title)) {
+      return { blocked: false };
+    }
   }
 
   const isFileMutating =
+    hasPatchOrChanges ||
     (kind !== undefined && FILE_MUTATING_KINDS.has(kind)) ||
-    FILE_MUTATING_TOOL_TITLE_RE.test(title) ||
-    hasApplyPatchOrChangesInput(input.req.rawInput);
+    FILE_MUTATING_TOOL_TITLE_RE.test(title);
   if (!isFileMutating) {
     return { blocked: false };
   }
