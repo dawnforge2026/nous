@@ -1,4 +1,5 @@
 import Foundation
+import NousCore
 import Observation
 import SwiftUI
 
@@ -130,10 +131,35 @@ struct ScrollToBottomFloatingButton: View {
     }
 }
 
-// MARK: - Hysteresis Bottom-Pin & WeChat-Style Infinite History Scroll Geometry
+// MARK: - Plain List Row Styling Helper (Zero LazyVStack / Zero _LazyLayoutViewCache)
 
-@available(iOS 18.0, *)
-struct IOS18ConversationScrollContainer<Content: View>: View {
+extension View {
+    /// Applies clean canvas-integrated styling to a top-level `List` row in conversation timelines,
+    /// eliminating default UIKit cell separators, backgrounds, and insets while preserving exact
+    /// Calm Precision spacing.
+    func conversationListRow(
+        horizontalPadding: CGFloat = 16,
+        verticalPadding: CGFloat = 7
+    ) -> some View {
+        self
+            .listRowInsets(EdgeInsets(
+                top: verticalPadding,
+                leading: horizontalPadding,
+                bottom: verticalPadding,
+                trailing: horizontalPadding
+            ))
+            .listRowSeparator(.hidden)
+            .listRowBackground(Color.clear)
+    }
+}
+
+// MARK: - UIKit-Backed List Scroll Container (Hysteresis Bottom-Pin & Infinite History Pagination)
+
+/// UIKit `UICollectionView`-backed `List` scroll container replacing `ScrollView { LazyVStack }`.
+/// Structurally eliminates Apple SwiftUI's `SwiftUICore._LazyLayoutViewCache` prefetch oscillation
+/// loop (`LazySubviewPlacements` -> `signalPrefetch` -> `AllItemsPhaseMutation` 100% CPU freeze)
+/// when scrolling tall heterogeneous Markdown conversations on iOS 18–26+.
+struct ConversationListScrollContainer<Content: View>: View {
     let sessionId: String
     let initialAnchor: UnitPoint
     let proxy: ScrollViewProxy
@@ -141,6 +167,9 @@ struct IOS18ConversationScrollContainer<Content: View>: View {
     let scrollController: ConversationScrollController
     let canLoadMore: Bool
     let isLoadingMore: Bool
+    var topContentMargin: CGFloat = 7
+    var bottomContentMargin: CGFloat = 25
+    var accessibilityId: String = "conversation-scroll-view"
     let onTriggerLoadMore: () -> Void
     @ViewBuilder let content: () -> Content
 
@@ -152,6 +181,9 @@ struct IOS18ConversationScrollContainer<Content: View>: View {
         scrollController: ConversationScrollController,
         canLoadMore: Bool,
         isLoadingMore: Bool,
+        topContentMargin: CGFloat = 7,
+        bottomContentMargin: CGFloat = 25,
+        accessibilityId: String = "conversation-scroll-view",
         onTriggerLoadMore: @escaping () -> Void,
         @ViewBuilder content: @escaping () -> Content
     ) {
@@ -162,25 +194,42 @@ struct IOS18ConversationScrollContainer<Content: View>: View {
         self.scrollController = scrollController
         self.canLoadMore = canLoadMore
         self.isLoadingMore = isLoadingMore
+        self.topContentMargin = topContentMargin
+        self.bottomContentMargin = bottomContentMargin
+        self.accessibilityId = accessibilityId
         self.onTriggerLoadMore = onTriggerLoadMore
         self.content = content
     }
 
     var body: some View {
-        ScrollView {
+        if #available(iOS 18.0, *) {
+            baseList
+                .defaultScrollAnchor(initialAnchor, for: .initialOffset)
+                .modifier(IOS18ScrollGeometryModifier(
+                    scrollController: scrollController,
+                    canLoadMore: canLoadMore,
+                    isLoadingMore: isLoadingMore,
+                    onTriggerLoadMore: onTriggerLoadMore
+                ))
+        } else {
+            baseList
+                .defaultScrollAnchor(initialAnchor)
+        }
+    }
+
+    private var baseList: some View {
+        List {
             content()
         }
-        .defaultScrollAnchor(initialAnchor, for: .initialOffset)
-        .contentMargins(.bottom, 18, for: .scrollContent)
-        .modifier(IOS18ScrollGeometryModifier(
-            scrollController: scrollController,
-            canLoadMore: canLoadMore,
-            isLoadingMore: isLoadingMore,
-            onTriggerLoadMore: onTriggerLoadMore
-        ))
+        .listStyle(.plain)
+        .scrollContentBackground(.hidden)
         .background(NousTheme.canvas)
+        .environment(\.defaultMinListRowHeight, 1)
+        .buttonStyle(.borderless)
+        .contentMargins(.top, topContentMargin, for: .scrollContent)
+        .contentMargins(.bottom, bottomContentMargin, for: .scrollContent)
         .scrollDismissesKeyboard(.interactively)
-        .accessibilityIdentifier("conversation-scroll-view")
+        .accessibilityIdentifier(accessibilityId)
         .onAppear {
             scrollController.performScrollToBottom = { animated in
                 executeScrollToBottom(animated: animated)
@@ -200,8 +249,8 @@ struct IOS18ConversationScrollContainer<Content: View>: View {
     }
 
     /// Deterministic anchor-based scroll-to-bottom using `ScrollViewProxy.scrollTo(bottomAnchorId, anchor: .bottom)`.
-    /// Unlike `ScrollPosition.scrollTo(edge: .bottom)`, targeting a concrete trailing anchor view inside
-    /// `LazyVStack` never overshoots past real content height into an empty blank canvas.
+    /// Targeting the concrete trailing anchor row inside the `UICollectionView`-backed `List` avoids
+    /// blank-canvas overshoot while two-stage settle passes reconcile dynamic self-sizing tail cells.
     private func executeScrollToBottom(animated: Bool) {
         scrollController.settleBottomTask?.cancel()
         scrollController.settleBottomTask = nil
@@ -223,8 +272,6 @@ struct IOS18ConversationScrollContainer<Content: View>: View {
             }
         }
 
-        // Two-stage non-animated settle re-alignment after LazyVStack materializes tail rows
-        // (catches both undershoot > 4pt and overshoot < -4pt).
         let firstDelayMs = animated ? 240 : 60
         let targetAnchor = bottomAnchorId
         scrollController.settleBottomTask = Task { @MainActor in
@@ -260,14 +307,6 @@ private struct IOS18ScrollGeometryModifier: ViewModifier {
     let isLoadingMore: Bool
     let onTriggerLoadMore: () -> Void
 
-    private struct ScrollMetrics: Equatable {
-        let offsetY: CGFloat
-        let contentHeight: CGFloat
-        let containerHeight: CGFloat
-        let topInset: CGFloat
-        let bottomInset: CGFloat
-    }
-
     func body(content: Content) -> some View {
         content
             .onScrollPhaseChange { _, newPhase in
@@ -277,101 +316,60 @@ private struct IOS18ScrollGeometryModifier: ViewModifier {
                     scrollController.isUserScrollingDown = false
                 }
             }
-            .onScrollGeometryChange(for: ScrollMetrics.self) { geo in
-                ScrollMetrics(
-                    offsetY: geo.contentOffset.y + geo.contentInsets.top,
-                    contentHeight: geo.contentSize.height,
-                    containerHeight: geo.containerSize.height,
-                    topInset: geo.contentInsets.top,
-                    bottomInset: geo.contentInsets.bottom
+            .onScrollGeometryChange(for: ConversationScrollMetrics.self) { geo in
+                ConversationScrollMetrics(
+                    offsetY: Double(geo.contentOffset.y + geo.contentInsets.top),
+                    contentHeight: Double(geo.contentSize.height),
+                    containerHeight: Double(geo.containerSize.height),
+                    topInset: Double(geo.contentInsets.top),
+                    bottomInset: Double(geo.contentInsets.bottom)
                 )
             } action: { old, new in
                 // All ephemeral geometry writes go exclusively to @ObservationIgnored properties
                 // on scrollController — ZERO @State/@Binding mutations so container height changes
                 // can never trigger an AttributeGraph re-layout feedback loop.
-                let shortNow = new.containerHeight > 0 && new.containerHeight < 240
-                if scrollController.isViewportShort != shortNow {
-                    scrollController.isViewportShort = shortNow
+                let now = Date()
+                let decision = ConversationScrollPolicy.evaluate(
+                    old: old,
+                    new: new,
+                    isUserScrolling: scrollController.isUserScrolling,
+                    wasPinnedToBottom: scrollController.isPinnedToBottom,
+                    hasSettledInitialScroll: scrollController.hasSettledInitialScroll,
+                    isStreamingActive: scrollController.isStreamingActive,
+                    secondsSinceLastExplicitScrollToBottom: now.timeIntervalSince(scrollController.lastExplicitScrollToBottomAt),
+                    canLoadMore: canLoadMore,
+                    isLoadingMore: isLoadingMore,
+                    secondsSinceLastPaginationTrigger: now.timeIntervalSince(scrollController.lastTriggerAt)
+                )
+
+                if scrollController.isViewportShort != decision.isViewportShort {
+                    scrollController.isViewportShort = decision.isViewportShort
                 }
 
-                let viewportHeight = max(0, new.containerHeight - new.topInset)
-                let scrollableHeight = new.contentHeight + new.bottomInset
-                let maxOffsetY = max(0, scrollableHeight - viewportHeight)
-                let distanceFromBottom = maxOffsetY - new.offsetY
-                scrollController.lastDistanceFromBottom = distanceFromBottom
+                scrollController.lastDistanceFromBottom = CGFloat(decision.distanceFromBottom)
+                scrollController.currentOffsetY = CGFloat(new.offsetY)
+                scrollController.lastContentHeight = CGFloat(new.contentHeight)
+                scrollController.lastContainerHeight = CGFloat(new.containerHeight)
+                scrollController.isUserScrollingDown = decision.isUserDownwardScroll
 
-                let userScrolling = scrollController.isUserScrolling
-                let isUserUpwardScroll = userScrolling && (new.offsetY < old.offsetY - 0.5)
-                // Only treat positive-offset downward travel as downward scrolling so rubber-band
-                // snap-back from negative overscroll at the top never falsely cancels top pagination.
-                let isUserDownwardScroll = userScrolling && (new.offsetY > old.offsetY + 1) && (new.offsetY > 0)
-                scrollController.currentOffsetY = new.offsetY
-                scrollController.lastContentHeight = new.contentHeight
-                scrollController.lastContainerHeight = new.containerHeight
-                scrollController.isUserScrollingDown = isUserDownwardScroll
-
-                // Immediately clear prepend capture whenever the user scrolls downward so LazyVStack
-                // materialization during downward flings can NEVER trigger a stale jump.
-                if isUserDownwardScroll {
-                    if scrollController.heightBeforePrepend != nil
-                        || scrollController.offsetBeforePrepend != nil
-                        || scrollController.pendingPrependAnchorId != nil
-                        || scrollController.prependReadyForRestore {
-                        scrollController.cancelPrependRestore()
-                    }
+                if scrollController.isPinnedToBottom != decision.nextPinnedToBottom {
+                    scrollController.isPinnedToBottom = decision.nextPinnedToBottom
                 }
 
-                // Hysteresis bottom-pin tracking:
-                // - Never unpin on keyboard/composer containerHeight shrink or live streaming growth.
-                // - Unpin on genuine user upward scroll (>80pt) OR when a large collapsible card near
-                //   the bottom expands in an idle session (leaving >120pt below the viewport).
-                if scrollableHeight <= viewportHeight + 1 {
-                    if !scrollController.isPinnedToBottom { scrollController.isPinnedToBottom = true }
-                } else if scrollController.isPinnedToBottom {
-                    let contentExpandedSignificantly = (new.contentHeight - old.contentHeight) > 80
-                    let containerStable = abs(new.containerHeight - old.containerHeight) < 2
-                    let notRecentScrollCommand = Date().timeIntervalSince(scrollController.lastExplicitScrollToBottomAt) > 0.45
-                    let expandedCardPushedBottomDown =
-                        scrollController.hasSettledInitialScroll
-                        && !userScrolling
-                        && !scrollController.isStreamingActive
-                        && contentExpandedSignificantly
-                        && containerStable
-                        && notRecentScrollCommand
-                        && distanceFromBottom > 120
-
-                    if (isUserUpwardScroll && distanceFromBottom > 80) || expandedCardPushedBottomDown {
-                        scrollController.isPinnedToBottom = false
-                    }
-                } else {
-                    if distanceFromBottom < 40 && distanceFromBottom > -40 {
-                        scrollController.isPinnedToBottom = true
-                    }
-                }
-
-                if scrollController.isPinnedToBottom,
+                if decision.shouldCancelPrepend,
                    (scrollController.heightBeforePrepend != nil
                     || scrollController.offsetBeforePrepend != nil
+                    || scrollController.pendingPrependAnchorId != nil
                     || scrollController.prependReadyForRestore) {
                     scrollController.cancelPrependRestore()
                 }
 
-                // WeChat-style automatic scroll-to-top pagination with 800ms cooldown.
-                // Allow rubber-band pull-down at top (`offsetY < -10`) to trigger even if offset
-                // previously rested at 0 during the cooldown window.
-                let isPullingOrScrollingUpNearTop = (new.offsetY < old.offsetY) || (new.offsetY < -10)
-                if scrollController.hasSettledInitialScroll,
-                   canLoadMore,
-                   !isLoadingMore,
-                   !isUserDownwardScroll,
-                   new.offsetY < 240,
-                   isPullingOrScrollingUpNearTop,
-                   Date().timeIntervalSince(scrollController.lastTriggerAt) >= 0.8 {
-                    scrollController.lastTriggerAt = Date()
+                if decision.shouldTriggerLoadMore {
+                    scrollController.lastTriggerAt = now
                     scrollController.prependCleanupTask?.cancel()
                     scrollController.prependCleanupTask = nil
-                    scrollController.heightBeforePrepend = new.contentHeight
-                    scrollController.offsetBeforePrepend = new.offsetY
+                    scrollController.heightBeforePrepend = CGFloat(new.contentHeight)
+                    scrollController.offsetBeforePrepend = CGFloat(new.offsetY)
                     onTriggerLoadMore()
                 }
             }

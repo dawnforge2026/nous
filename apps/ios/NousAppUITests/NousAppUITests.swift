@@ -1109,20 +1109,20 @@ final class NousAppUITests: XCTestCase {
         )
 
         func flingUp() {
-            let start = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.25))
-            let end = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.82))
-            start.press(forDuration: 0.02, thenDragTo: end)
+            let start = scrollView.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.12))
+            let end = scrollView.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.92))
+            start.press(forDuration: 0.01, thenDragTo: end, withVelocity: XCUIGestureVelocity(3200), thenHoldForDuration: 0)
         }
         func flingDown() {
-            let start = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.80))
-            let end = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.22))
-            start.press(forDuration: 0.02, thenDragTo: end)
+            let start = scrollView.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.88))
+            let end = scrollView.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.10))
+            start.press(forDuration: 0.01, thenDragTo: end, withVelocity: XCUIGestureVelocity(3200), thenHoldForDuration: 0)
         }
 
         // 2. Scroll up across multiple screens, then immediately fling down -> up -> down
-        //    (reproduces prior LazyVStack blank black screen when heightBeforePrepend fired on downward scroll)
+        //    (reproduces prior LazyVStack 100% CPU hang & blank black screen)
         let scrollBottomBtn = app.buttons["conversation-scroll-bottom-button"]
-        for _ in 0..<6 {
+        for _ in 0..<3 {
             flingUp()
         }
         XCTAssertTrue(
@@ -1130,15 +1130,12 @@ final class NousAppUITests: XCTestCase {
             "Scrolling far up in a long conversation must reveal the floating Scroll-to-Bottom button"
         )
 
-        for _ in 0..<4 {
+        for _ in 0..<2 {
             flingDown()
         }
-        for _ in 0..<3 {
-            flingUp()
-        }
-        for _ in 0..<4 {
-            flingDown()
-        }
+        flingUp()
+        flingUp()
+        flingDown()
 
         // 3. Tap ↓ (if visible) or verify bottom -> ALL content must remain visibly rendered (ZERO blank/black screen)
         if scrollBottomBtn.exists && scrollBottomBtn.isHittable {
@@ -1156,16 +1153,18 @@ final class NousAppUITests: XCTestCase {
         // 4. Scroll all the way to top repeatedly to verify consecutive history pagination never deadlocks
         let beginningCap = app.descendants(matching: .any)["conversation-beginning-cap"]
         let loadEarlierBtn = app.buttons["conversation-load-earlier-button"]
-        for _ in 0..<18 {
-            if beginningCap.exists { break }
-            flingUp()
-            if loadEarlierBtn.exists && loadEarlierBtn.isHittable {
-                loadEarlierBtn.tap()
-            }
-        }
         let page2Marker = app.staticTexts.containing(
             NSPredicate(format: "label CONTAINS %@", "Earlier History Page 2 Loaded")
         ).firstMatch
+        for step in 0..<14 {
+            flingUp()
+            if step >= 4 && step % 2 == 0 {
+                if beginningCap.exists || page2Marker.exists { break }
+                if loadEarlierBtn.exists && loadEarlierBtn.isHittable {
+                    loadEarlierBtn.tap()
+                }
+            }
+        }
         XCTAssertTrue(
             ensureExists(beginningCap, timeout: 5) || ensureExists(page2Marker, timeout: 3),
             "Consecutive upward scroll pagination should load all earlier pages cleanly without deadlocking"

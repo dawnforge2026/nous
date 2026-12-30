@@ -1075,7 +1075,8 @@ enum DemoShowcaseFixtures {
         } else if route == .conversationLong {
             var longEvents: [SessionEvent] = []
             var seqNum = 21
-            for turn in 1...10 {
+            let totalTurns = 15
+            for turn in 1...totalTurns {
                 let userPrompt = "Turn \(turn): Explain subsystem #\(turn) architecture, edge cases, and verification plan in detail."
                 longEvents.append(
                     SessionEvent(
@@ -1085,24 +1086,124 @@ enum DemoShowcaseFixtures {
                         generation: 1,
                         kind: "user_msg",
                         payload: .object(["text": .string(userPrompt)]),
-                        createdAt: nowMs - Int64((11 - turn) * 120_000)
+                        createdAt: nowMs - Int64((totalTurns + 1 - turn) * 120_000)
                     )
                 )
                 seqNum += 1
 
+                if turn % 3 == 0 || turn == totalTurns {
+                    longEvents.append(
+                        SessionEvent(
+                            seq: seqNum,
+                            sessionId: showcaseSessionId,
+                            turnIndex: turn,
+                            generation: 1,
+                            kind: "thinking",
+                            payload: .object([
+                                "text": .string("Auditing scroll geometry, UIKit UICollectionView cell reuse, and heterogeneous Markdown row heights for turn \(turn). Confirming zero SwiftUICore prefetch oscillation across rapid upward/downward flings.")
+                            ]),
+                            createdAt: nowMs - Int64((totalTurns + 1 - turn) * 120_000) + 5_000
+                        )
+                    )
+                    seqNum += 1
+                }
+
+                if turn % 2 == 0 || turn == totalTurns {
+                    let callIdA = "tc_long_\(turn)_a"
+                    let callIdB = "tc_long_\(turn)_b"
+                    longEvents.append(
+                        SessionEvent(
+                            seq: seqNum,
+                            sessionId: showcaseSessionId,
+                            turnIndex: turn,
+                            generation: 1,
+                            kind: "tool_start",
+                            payload: .object([
+                                "toolCallId": .string(callIdA),
+                                "name": .string("read_file"),
+                                "summary": .string("apps/ios/NousApp/Views/ConversationScrollController.swift"),
+                            ]),
+                            createdAt: nowMs - Int64((totalTurns + 1 - turn) * 120_000) + 10_000
+                        )
+                    )
+                    seqNum += 1
+                    longEvents.append(
+                        SessionEvent(
+                            seq: seqNum,
+                            sessionId: showcaseSessionId,
+                            turnIndex: turn,
+                            generation: 1,
+                            kind: "tool_result",
+                            payload: .object([
+                                "toolCallId": .string(callIdA),
+                                "name": .string("read_file"),
+                                "ok": .bool(true),
+                                "durationMs": .number(42),
+                                "output": .string("Read 420 lines cleanly."),
+                            ]),
+                            createdAt: nowMs - Int64((totalTurns + 1 - turn) * 120_000) + 12_000
+                        )
+                    )
+                    seqNum += 1
+                    longEvents.append(
+                        SessionEvent(
+                            seq: seqNum,
+                            sessionId: showcaseSessionId,
+                            turnIndex: turn,
+                            generation: 1,
+                            kind: "tool_start",
+                            payload: .object([
+                                "toolCallId": .string(callIdB),
+                                "name": .string("run_command"),
+                                "summary": .string("swift test --filter ConversationStabilityAndRenderingTests"),
+                            ]),
+                            createdAt: nowMs - Int64((totalTurns + 1 - turn) * 120_000) + 15_000
+                        )
+                    )
+                    seqNum += 1
+                    longEvents.append(
+                        SessionEvent(
+                            seq: seqNum,
+                            sessionId: showcaseSessionId,
+                            turnIndex: turn,
+                            generation: 1,
+                            kind: "tool_result",
+                            payload: .object([
+                                "toolCallId": .string(callIdB),
+                                "name": .string("run_command"),
+                                "ok": .bool(true),
+                                "durationMs": .number(318),
+                                "output": .string("Test Suite 'ConversationStabilityAndRenderingTests' passed."),
+                            ]),
+                            createdAt: nowMs - Int64((totalTurns + 1 - turn) * 120_000) + 18_000
+                        )
+                    )
+                    seqNum += 1
+                }
+
                 let turnBody: String
-                if turn == 10 {
+                if turn == totalTurns {
                     turnBody = """
-                    ## Turn 10 Summary — Final Milestone
+                    ## Turn \(totalTurns) Summary — Final Milestone
 
                     Final bottom message settled cleanly with all blocks rendered and zero blank viewport culling.
 
+                    | Verification Gate | Target | Status |
+                    | :--- | :--- | :---: |
+                    | UIKit-backed List Container | Zero `_LazyLayoutViewCache` | Verified |
+                    | Edge-to-Edge Zebra Table Fill | Zero per-cell seam | Verified |
+                    | Post-Scroll Main Thread CPU | < 10% within 2s | Verified |
+                    | Consecutive Top Pagination | Preserves anchor | Verified |
+
                     - Verified `.defaultScrollAnchor(.bottom, for: .initialOffset)` on initial entry
-                    - Verified `ScrollPosition.scrollTo(edge: .bottom)` after long upward scroll
+                    - Verified deterministic `ScrollViewProxy.scrollTo` after long upward scroll
                     - Verified native `UITextView` partial text selection sheet
 
                     ```swift
-                    scrollPosition.scrollTo(edge: .bottom)
+                    List {
+                        conversationTimelineContent(proxy: proxy)
+                    }
+                    .listStyle(.plain)
                     ```
                     """
                 } else {
@@ -1111,14 +1212,34 @@ enum DemoShowcaseFixtures {
 
                     Detailed engineering breakdown for turn \(turn) covering state transitions, persistence guarantees, and cross-platform invariants across Swift, TypeScript, and Rust.
 
-                    | Check | Target | Result |
-                    | :--- | :--- | :---: |
-                    | Invariant \(turn).A | Strict ordering | Verified |
-                    | Invariant \(turn).B | Memory budget | Verified |
+                    > [!NOTE]
+                    > Turn \(turn) validates tall multi-screen heterogeneous Markdown rows combining callouts, zebra-striped tables, fenced code blocks, and nested lists inside a UIKit-backed `List`.
+
+                    | Check | Subsystem Scope | Target Budget | Result |
+                    | :--- | :--- | :--- | :---: |
+                    | Invariant \(turn).A | Strict ordering & generation fencing | < 16ms frame | Verified |
+                    | Invariant \(turn).B | Memory & WKWebView pool cap | <= 2 active | Verified |
+                    | Invariant \(turn).C | Edge-to-edge zebra table fill | Seamless | Verified |
+                    | Invariant \(turn).D | Top pagination anchor stability | Zero jump | Verified |
 
                     - Step \(turn).1: Validate protocol schema compatibility across Hub and mobile clients
-                    - Step \(turn).2: Confirm deterministic scroll height measurements with `LazyVStack`
+                    - Step \(turn).2: Confirm deterministic scroll height measurements with UIKit `List`
                     - Step \(turn).3: Ensure light and dark mode contrast tokens stay above WCAG AA
+                    - Step \(turn).4: Stress-test multi-screen Markdown rows during rapid upward and downward flings
+
+                    ```swift
+                    struct Subsystem\(turn)Checkpoint: Sendable, Equatable {
+                        let turnIndex: Int
+                        let distanceFromBottom: Double
+                        let isPinnedToBottom: Bool
+
+                        func shouldPreserveAnchor(offsetY: Double) -> Bool {
+                            offsetY < 320 && !isPinnedToBottom
+                        }
+                    }
+                    ```
+
+                    Additional context paragraph for turn \(turn): ensuring heterogeneous row heights exceeding a full viewport height scroll smoothly at 60–120fps without triggering SwiftUI `LazyVStack` prefetch oscillation or main-thread CPU lockups.
                     """
                 }
                 longEvents.append(
@@ -1129,7 +1250,7 @@ enum DemoShowcaseFixtures {
                         generation: 1,
                         kind: "assistant_final",
                         payload: .object(["finalText": .string(turnBody)]),
-                        createdAt: nowMs - Int64((11 - turn) * 120_000) + 35_000
+                        createdAt: nowMs - Int64((totalTurns + 1 - turn) * 120_000) + 35_000
                     )
                 )
                 seqNum += 1

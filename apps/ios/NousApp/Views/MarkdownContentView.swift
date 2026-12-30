@@ -1581,7 +1581,65 @@ private struct MarkdownTableCard: View {
         return lines.joined(separator: "\n")
     }
 
+    private var columnCount: Int {
+        max(headers.count, rows.map(\.count).max() ?? 0)
+    }
+
+    private static func plainTextEstimate(_ markdown: String) -> String {
+        markdown
+            .replacingOccurrences(of: "`", with: "")
+            .replacingOccurrences(of: "**", with: "")
+            .replacingOccurrences(of: "__", with: "")
+            .replacingOccurrences(of: "~~", with: "")
+    }
+
+    private var columnWidths: [CGFloat] {
+        let count = columnCount
+        guard count > 0 else { return [] }
+        let minColWidth: CGFloat = switch count {
+        case 1: 320
+        case 2: 170
+        default: 96
+        }
+        let maxColWidth: CGFloat = 240
+        let horizontalCellPadding: CGFloat = 22
+        #if canImport(UIKit)
+        let baseCaption = UIFont.preferredFont(forTextStyle: .caption1)
+        let headerFont = UIFont.systemFont(ofSize: baseCaption.pointSize, weight: .semibold)
+        let cellFont = baseCaption
+        #endif
+
+        var widths = Array(repeating: minColWidth, count: count)
+        for col in 0..<count {
+            var maxMeasured: CGFloat = 0
+            if col < headers.count {
+                let plain = Self.plainTextEstimate(headers[col])
+                #if canImport(UIKit)
+                let w = ceil((plain as NSString).size(withAttributes: [.font: headerFont]).width) + horizontalCellPadding
+                #else
+                let w = CGFloat(plain.count) * 7.5 + horizontalCellPadding
+                #endif
+                maxMeasured = max(maxMeasured, w)
+            }
+            for row in rows where col < row.count {
+                let plain = Self.plainTextEstimate(row[col])
+                #if canImport(UIKit)
+                let w = ceil((plain as NSString).size(withAttributes: [.font: cellFont]).width) + horizontalCellPadding
+                #else
+                let w = CGFloat(plain.count) * 7.2 + horizontalCellPadding
+                #endif
+                maxMeasured = max(maxMeasured, w)
+            }
+            let trailingFadePad: CGFloat = (col == count - 1 && count >= 3) ? 14 : 0
+            widths[col] = min(maxColWidth, max(minColWidth, maxMeasured)) + trailingFadePad
+        }
+        return widths
+    }
+
     var body: some View {
+        let colCount = columnCount
+        let widths = columnWidths
+
         VStack(alignment: .leading, spacing: 0) {
             HStack {
                 Label(
@@ -1616,55 +1674,65 @@ private struct MarkdownTableCard: View {
             .background(NousTheme.codeHeaderBackground)
 
             ScrollView(.horizontal, showsIndicators: true) {
-                Grid(alignment: .topLeading, horizontalSpacing: 0, verticalSpacing: 0) {
-                    GridRow {
-                        ForEach(Array(headers.enumerated()), id: \.offset) { colIdx, title in
+                VStack(alignment: .leading, spacing: 0) {
+                    // Header row with single contiguous edge-to-edge fill
+                    HStack(alignment: .top, spacing: 0) {
+                        ForEach(0..<colCount, id: \.self) { colIdx in
+                            let title = colIdx < headers.count ? headers[colIdx] : ""
+                            let isLastCol = colIdx == colCount - 1
                             MarkdownInlineRenderer.render(title, style: .tableHeader(), highlightQuery: highlightQuery)
                                 .foregroundStyle(NousTheme.inkPrimary)
                                 .multilineTextAlignment(textAlignment(for: colIdx))
-                                .frame(minWidth: 84, maxWidth: 230, alignment: frameAlignment(for: colIdx))
-                                .padding(.horizontal, 10)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .frame(maxWidth: .infinity, alignment: frameAlignment(for: colIdx))
+                                .padding(.leading, 10)
+                                .padding(.trailing, isLastCol && colCount >= 3 ? 24 : 10)
                                 .padding(.vertical, 8)
-                                .frame(maxHeight: .infinity, alignment: .top)
-                                .background(NousTheme.surfaceElevated)
-                                .overlay(alignment: .trailing) {
-                                    if colIdx < headers.count - 1 {
-                                        Rectangle()
-                                            .fill(NousTheme.hairline.opacity(0.75))
-                                            .frame(width: 0.5)
-                                    }
-                                }
+                                .frame(width: widths[colIdx], alignment: frameAlignment(for: colIdx))
                                 .textSelection(.enabled)
-                        }
-                    }
-
-                    ForEach(Array(rows.enumerated()), id: \.offset) { rowIdx, row in
-                        let rowFill = rowIdx % 2 == 1 ? NousTheme.surface.opacity(0.72) : NousTheme.cardBackground
-                        Divider().overlay(NousTheme.hairline)
-                        GridRow {
-                            ForEach(Array(row.enumerated()), id: \.offset) { colIdx, cell in
-                                MarkdownInlineRenderer.render(cell, style: .tableCell(), highlightQuery: highlightQuery)
-                                    .foregroundStyle(NousTheme.inkPrimary)
-                                    .multilineTextAlignment(textAlignment(for: colIdx))
-                                    .frame(minWidth: 84, maxWidth: 230, alignment: frameAlignment(for: colIdx))
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 7)
-                                    .frame(maxHeight: .infinity, alignment: .top)
-                                    .background(rowFill)
-                                    .overlay(alignment: .trailing) {
-                                        if colIdx < row.count - 1 {
-                                            Rectangle()
-                                                .fill(NousTheme.hairline.opacity(0.55))
-                                                .frame(width: 0.5)
-                                        }
-                                    }
-                                    .textSelection(.enabled)
+                            if !isLastCol {
+                                Rectangle()
+                                    .fill(NousTheme.hairline.opacity(0.75))
+                                    .frame(width: 0.5)
                             }
                         }
                     }
+                    .fixedSize(horizontal: false, vertical: true)
+                    .background(Rectangle().fill(NousTheme.surfaceElevated))
+
+                    // Data rows with seamless full-row Rectangle fill (zero per-cell gaps or rounded edges)
+                    ForEach(Array(rows.enumerated()), id: \.offset) { rowIdx, row in
+                        let rowFill = rowIdx % 2 == 1 ? NousTheme.surface.opacity(0.72) : NousTheme.cardBackground
+                        Rectangle()
+                            .fill(NousTheme.hairline)
+                            .frame(height: 0.5)
+                        HStack(alignment: .top, spacing: 0) {
+                            ForEach(0..<colCount, id: \.self) { colIdx in
+                                let cell = colIdx < row.count ? row[colIdx] : ""
+                                let isLastCol = colIdx == colCount - 1
+                                MarkdownInlineRenderer.render(cell, style: .tableCell(), highlightQuery: highlightQuery)
+                                    .foregroundStyle(NousTheme.inkPrimary)
+                                    .multilineTextAlignment(textAlignment(for: colIdx))
+                                    .fixedSize(horizontal: false, vertical: true)
+                                    .frame(maxWidth: .infinity, alignment: frameAlignment(for: colIdx))
+                                    .padding(.leading, 10)
+                                    .padding(.trailing, isLastCol && colCount >= 3 ? 24 : 10)
+                                    .padding(.vertical, 7)
+                                    .frame(width: widths[colIdx], alignment: frameAlignment(for: colIdx))
+                                    .textSelection(.enabled)
+                                if !isLastCol {
+                                    Rectangle()
+                                        .fill(NousTheme.hairline.opacity(0.55))
+                                        .frame(width: 0.5)
+                                }
+                            }
+                        }
+                        .fixedSize(horizontal: false, vertical: true)
+                        .background(Rectangle().fill(rowFill))
+                    }
                 }
-                .padding(.trailing, 14)
             }
+            .background(NousTheme.cardBackground)
             .overlay(alignment: .trailing) {
                 ZStack(alignment: .trailing) {
                     LinearGradient(

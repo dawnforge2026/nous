@@ -716,146 +716,138 @@ struct ConversationDetailView: View {
 
     @ViewBuilder
     private func conversationScrollContainer(proxy: ScrollViewProxy) -> some View {
-        if #available(iOS 18.0, *) {
-            IOS18ConversationScrollContainer(
-                sessionId: sessionId,
-                initialAnchor: initialScrollAnchor,
-                proxy: proxy,
-                bottomAnchorId: "conversation-bottom-anchor",
-                scrollController: scrollController,
-                canLoadMore: canLoadMoreHistory,
-                isLoadingMore: isLoadingMoreHistory,
-                onTriggerLoadMore: {
-                    triggerLoadEarlierHistory(proxy: proxy, isManualTap: false)
-                }
-            ) {
-                conversationTimelineContent(proxy: proxy)
+        ConversationListScrollContainer(
+            sessionId: sessionId,
+            initialAnchor: initialScrollAnchor,
+            proxy: proxy,
+            bottomAnchorId: "conversation-bottom-anchor",
+            scrollController: scrollController,
+            canLoadMore: canLoadMoreHistory,
+            isLoadingMore: isLoadingMoreHistory,
+            topContentMargin: 7,
+            bottomContentMargin: 25,
+            accessibilityId: "conversation-scroll-view",
+            onTriggerLoadMore: {
+                triggerLoadEarlierHistory(proxy: proxy, isManualTap: false)
             }
-        } else {
-            ScrollView {
-                conversationTimelineContent(proxy: proxy)
-            }
-            .defaultScrollAnchor(initialScrollAnchor)
-            .contentMargins(.bottom, 18, for: .scrollContent)
-            .background(NousTheme.canvas)
-            .scrollDismissesKeyboard(.interactively)
-            .accessibilityIdentifier("conversation-scroll-view")
-            .onAppear {
-                scrollController.performScrollToBottom = { animated in
-                    if animated {
-                        withAnimation(.easeOut(duration: 0.22)) {
-                            proxy.scrollTo("conversation-bottom-anchor", anchor: .bottom)
-                        }
-                    } else {
-                        proxy.scrollTo("conversation-bottom-anchor", anchor: .bottom)
-                    }
-                }
-            }
-            .onDisappear {
-                scrollController.performScrollToBottom = nil
-            }
+        ) {
+            conversationTimelineContent(proxy: proxy)
         }
     }
 
     @ViewBuilder
     private func conversationTimelineContent(proxy: ScrollViewProxy) -> some View {
-        LazyVStack(alignment: .leading, spacing: 14) {
-            // Top pagination status / iOS 17 sentinel / end-cap
+        // Top pagination status / iOS 17 sentinel / end-cap
+        if canLoadMoreHistory || !cachedTimeline.items.isEmpty || !store.priorChapters.isEmpty {
             historyPaginationHeader(proxy: proxy)
+                .id("conversation-history-header")
+                .conversationListRow(horizontalPadding: 16, verticalPadding: 7)
+        }
 
-            if isInitialLoadingState {
-                initialConversationLoadingView
-            } else if cachedTimeline.items.isEmpty && store.priorChapters.isEmpty && session?.isActiveTurn != true {
-                emptyConversationView
-            } else {
-                // Loaded Prior Rollover Chapters
-                ForEach(store.priorChapters) { chapter in
-                    let chapterItems = cachedTimeline.priorChapterItems[chapter.id] ?? []
-                    VStack(alignment: .leading, spacing: 14) {
-                        HStack(spacing: 8) {
-                            Rectangle().fill(NousTheme.hairline).frame(height: 1)
-                            Text(L10n.t(
-                                "Chapter Gen \(chapter.generation.generationIndex)",
-                                "第 \(chapter.generation.generationIndex) 代章节"
-                            ))
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(NousTheme.inkTertiary)
-                            .fixedSize()
-                            Rectangle().fill(NousTheme.hairline).frame(height: 1)
-                        }
-                        .id("chapter-header-\(chapter.id)")
-
-                        ForEach(chapterItems) { item in
-                            switch item {
-                            case .event(let ev):
-                                eventRow(ev)
-                                    .id("ch-\(chapter.id)-\(item.id)")
-                            case .toolGroup(_, let calls):
-                                ToolGroupRowView(calls: calls, initiallyExpanded: false) { tapped in
-                                    Haptics.light()
-                                    inspectedToolCall = tapped
-                                }
-                                .equatable()
-                                .id(item.id)
-                            case .subagentOverview(_, let lanes):
-                                SubagentOverviewCardView(lanes: lanes) { tapped in
-                                    Haptics.light()
-                                    inspectedSubagent = tapped
-                                }
-                                .id(item.id)
-                            }
-                        }
-                    }
+        if isInitialLoadingState {
+            initialConversationLoadingView
+                .id("conversation-initial-loading")
+                .conversationListRow(horizontalPadding: 16, verticalPadding: 7)
+        } else if cachedTimeline.items.isEmpty && store.priorChapters.isEmpty && session?.isActiveTurn != true {
+            emptyConversationView
+                .id("conversation-empty-state")
+                .conversationListRow(horizontalPadding: 16, verticalPadding: 7)
+        } else {
+            // Loaded Prior Rollover Chapters — flattened directly into top-level List rows so
+            // UIKit UICollectionView virtualizes every historical item individually.
+            ForEach(store.priorChapters) { chapter in
+                let chapterItems = cachedTimeline.priorChapterItems[chapter.id] ?? []
+                HStack(spacing: 8) {
+                    Rectangle().fill(NousTheme.hairline).frame(height: 1)
+                    Text(L10n.t(
+                        "Chapter Gen \(chapter.generation.generationIndex)",
+                        "第 \(chapter.generation.generationIndex) 代章节"
+                    ))
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(NousTheme.inkTertiary)
+                    .fixedSize()
+                    Rectangle().fill(NousTheme.hairline).frame(height: 1)
                 }
+                .id("chapter-header-\(chapter.id)")
+                .conversationListRow(horizontalPadding: 16, verticalPadding: 7)
 
-                ForEach(cachedTimeline.items) { item in
+                ForEach(chapterItems) { item in
                     switch item {
                     case .event(let ev):
                         eventRow(ev)
-                            .id(item.id)
+                            .id("ch-\(chapter.id)-\(item.id)")
+                            .conversationListRow(horizontalPadding: 16, verticalPadding: 7)
                     case .toolGroup(_, let calls):
-                        ToolGroupRowView(calls: calls, initiallyExpanded: startAtTop) { tapped in
+                        ToolGroupRowView(calls: calls, initiallyExpanded: false) { tapped in
                             Haptics.light()
                             inspectedToolCall = tapped
                         }
                         .equatable()
                         .id(item.id)
+                        .conversationListRow(horizontalPadding: 16, verticalPadding: 7)
                     case .subagentOverview(_, let lanes):
                         SubagentOverviewCardView(lanes: lanes) { tapped in
                             Haptics.light()
                             inspectedSubagent = tapped
                         }
                         .id(item.id)
+                        .conversationListRow(horizontalPadding: 16, verticalPadding: 7)
                     }
                 }
             }
 
-            // Dedicated child view isolates 20Hz streaming updates from historical rows & parent @State
-            StreamingTailView(
-                liveStream: store.liveStream,
-                store: store,
-                scrollController: scrollController,
-                botName: bot?.name ?? "Nous",
-                botSeed: bot?.slug ?? session?.botId ?? "nous",
-                modelLabel: session.map { shortModelLabel($0.model) }
-            )
-
-            // Optimistic Offline Queued Mutation Bubbles (with clock icon, Cancel & 1-tap Retry)
-            if !sessionPendingOfflineMutations.isEmpty {
-                ForEach(sessionPendingOfflineMutations) { queued in
-                    offlinePendingMutationBubble(queued)
-                        .id("offline-queued-\(queued.id.uuidString)")
+            ForEach(cachedTimeline.items) { item in
+                switch item {
+                case .event(let ev):
+                    eventRow(ev)
+                        .id(item.id)
+                        .conversationListRow(horizontalPadding: 16, verticalPadding: 7)
+                case .toolGroup(_, let calls):
+                    ToolGroupRowView(calls: calls, initiallyExpanded: startAtTop) { tapped in
+                        Haptics.light()
+                        inspectedToolCall = tapped
+                    }
+                    .equatable()
+                    .id(item.id)
+                    .conversationListRow(horizontalPadding: 16, verticalPadding: 7)
+                case .subagentOverview(_, let lanes):
+                    SubagentOverviewCardView(lanes: lanes) { tapped in
+                        Haptics.light()
+                        inspectedSubagent = tapped
+                    }
+                    .id(item.id)
+                    .conversationListRow(horizontalPadding: 16, verticalPadding: 7)
                 }
             }
-
-            // Concrete trailing bottom anchor on ALL iOS versions (prevents LazyVStack bottom overshoot blank screens)
-            Color.clear
-                .frame(height: 1)
-                .id("conversation-bottom-anchor")
-                .modifier(LegacyBottomPinFallbackModifier(scrollController: scrollController))
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 14)
+
+        // Dedicated child view isolates 20Hz streaming updates from historical rows & parent @State
+        StreamingTailView(
+            liveStream: store.liveStream,
+            store: store,
+            scrollController: scrollController,
+            botName: bot?.name ?? "Nous",
+            botSeed: bot?.slug ?? session?.botId ?? "nous",
+            modelLabel: session.map { shortModelLabel($0.model) }
+        )
+        .id("conversation-streaming-tail")
+        .conversationListRow(horizontalPadding: 16, verticalPadding: 0)
+
+        // Optimistic Offline Queued Mutation Bubbles (with clock icon, Cancel & 1-tap Retry)
+        if !sessionPendingOfflineMutations.isEmpty {
+            ForEach(sessionPendingOfflineMutations) { queued in
+                offlinePendingMutationBubble(queued)
+                    .id("offline-queued-\(queued.id.uuidString)")
+                    .conversationListRow(horizontalPadding: 16, verticalPadding: 7)
+            }
+        }
+
+        // Concrete trailing bottom anchor row on ALL iOS versions for deterministic scrollTo(.bottom)
+        Color.clear
+            .frame(height: 1)
+            .id("conversation-bottom-anchor")
+            .modifier(LegacyBottomPinFallbackModifier(scrollController: scrollController))
+            .conversationListRow(horizontalPadding: 0, verticalPadding: 0)
     }
 
     private func settleInitialScrollAfterHydration(proxy: ScrollViewProxy) {
@@ -960,23 +952,27 @@ struct ConversationDetailView: View {
             guard scrollController.prependToken == token else { return }
 
             if didAddOlderItems {
-                rebuildTimelineCache()
-                rebuildFindMatchCache()
+                var insertTxn = Transaction()
+                insertTxn.disablesAnimations = true
+                withTransaction(insertTxn) {
+                    rebuildTimelineCache()
+                    rebuildFindMatchCache()
+                }
 
                 let canRestoreNearTop =
                     scrollController.currentOffsetY < 320
                     && !scrollController.isUserScrollingDown
-                    && !scrollController.isPinnedToBottom
+                    && (!scrollController.isPinnedToBottom || isManualTap)
 
                 if canRestoreNearTop {
                     if let anchorId {
-                        // Deterministic view-ID anchor restore with animations disabled so LazyVStack
-                        // stays materialized around anchorId and can never overshoot or blank out.
+                        // Deterministic top-level List row anchor restore with animations disabled
+                        // so UICollectionView jumps cleanly to the previous top item with zero flicker.
                         await Task.yield()
                         guard scrollController.prependToken == token,
                               scrollController.currentOffsetY < 320,
                               !scrollController.isUserScrollingDown,
-                              !scrollController.isPinnedToBottom else {
+                              (!scrollController.isPinnedToBottom || isManualTap) else {
                             scrollController.cancelPrependRestore()
                             return
                         }
@@ -987,7 +983,7 @@ struct ConversationDetailView: View {
                         withTransaction(txn) {
                             proxy.scrollTo(anchorId, anchor: .top)
                         }
-                        // Brief non-animated settle pass if LazyVStack height re-estimation drifted back near top
+                        // Brief non-animated settle pass if UICollectionView self-sizing drifted near top
                         let targetSid = sessionId
                         Task { @MainActor in
                             try? await Task.sleep(for: .milliseconds(45))
@@ -1375,19 +1371,8 @@ struct ConversationDetailView: View {
     }
 
     private func scrollToFindMatch(eventId: String, proxy: ScrollViewProxy) {
-        let query = findQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-        let blockTargetId: String? = {
-            guard !query.isEmpty,
-                  let assistantData = cachedTimeline.assistantDataByEventId[eventId],
-                  let blockId = ConversationSearchMatcher.firstMatchingBlockId(
-                      query: query,
-                      inMarkdown: assistantData.displayMarkdown
-                  ) else {
-                return nil
-            }
-            return "ev-\(eventId)-blk-\(blockId)"
-        }()
-        let targetId = blockTargetId ?? "ev-\(eventId)"
+        // Target the top-level List row ID so UIKit-backed List deterministically scrolls the match into view.
+        let targetId = "ev-\(eventId)"
         withAnimation(.easeInOut(duration: 0.22)) {
             proxy.scrollTo(targetId, anchor: .center)
         }

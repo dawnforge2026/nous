@@ -279,6 +279,10 @@ struct StreamingTailView: View {
     let botSeed: String
     let modelLabel: String?
 
+    private var hasActiveStreamContent: Bool {
+        !liveStream.streamingThinking.isEmpty || !liveStream.streamingText.isEmpty
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             if !liveStream.streamingThinking.isEmpty {
@@ -309,6 +313,7 @@ struct StreamingTailView: View {
                 .id("streaming-tail")
             }
         }
+        .padding(.vertical, hasActiveStreamContent ? 7 : 0)
         .onChange(of: liveStream.streamingText) { _, newText in
             scrollController.isStreamingActive = !newText.isEmpty || !liveStream.streamingThinking.isEmpty
             if !newText.isEmpty {
