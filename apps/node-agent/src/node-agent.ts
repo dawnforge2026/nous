@@ -3103,12 +3103,7 @@ export class NodeAgent {
         case "session.set_config_option": {
           const parsed = SessionSetConfigOptionParamsSchema.parse(params);
           this.nativeRefToSessionId.set(parsed.nativeSessionRef, parsed.sessionId);
-          const rawPerm =
-            params && typeof params === "object" && !Array.isArray(params)
-              ? (params as Record<string, unknown>).permissionLevel
-              : undefined;
-          const explicitPerm: PermissionLevel | undefined =
-            rawPerm === "L0" || rawPerm === "L1" || rawPerm === "L2" ? rawPerm : undefined;
+          const explicitPerm = parsed.permissionLevel;
           if (explicitPerm) {
             this.sessionPermissionLevels.set(parsed.sessionId, explicitPerm);
           }
@@ -3118,7 +3113,11 @@ export class NodeAgent {
           const isKnownModeConfigId =
             normConfigId === "mode" ||
             normConfigId === "permission_mode" ||
-            normConfigId === "collaboration_mode";
+            normConfigId === "collaboration_mode" ||
+            normConfigId === "approval_mode" ||
+            normConfigId === "approval_policy" ||
+            normConfigId === "sandbox_mode" ||
+            /^(?:permission|approval|sandbox)[_-]?(?:mode|policy)$/i.test(normConfigId);
           const adapter = this.adapters.get(parsed.provider);
           if (!adapter || typeof adapter.setSessionConfigOption !== "function") {
             if (

@@ -2438,6 +2438,32 @@ export function registerSessionRoutes(app: Hono, ctx: HubContext): void {
       );
     }
 
+    // L0 Mode Guard: hard-reject any write-capable mode/permission config option on read-only / non-owner L0 sessions
+    const isReadOnly = ctx.orchestrator.isReadOnlyOrNonOwnerSession(sessionId);
+    const normalizedConfigId = configId.trim().toLowerCase();
+    const isModeConfigOption =
+      matchedOpt?.category?.trim().toLowerCase() === "mode" ||
+      normalizedConfigId === "mode" ||
+      normalizedConfigId === "permission_mode" ||
+      normalizedConfigId === "collaboration_mode" ||
+      normalizedConfigId === "approval_mode" ||
+      normalizedConfigId === "approval_policy" ||
+      normalizedConfigId === "sandbox_mode" ||
+      /^(?:permission|approval|sandbox)[_-]?(?:mode|policy)$/i.test(normalizedConfigId);
+    if (
+      isReadOnly &&
+      isModeConfigOption &&
+      isWriteCapableModeId(value, currentSnapshot.availableModes)
+    ) {
+      return c.json(
+        {
+          error: "L0_MODE_FORBIDDEN",
+          message: `Config option "${configId}=${value}" requires write permissions and is forbidden on L0 read-only session "${sessionId}".`,
+        },
+        403,
+      );
+    }
+
     const updatedSession = ctx.orchestrator.setSessionConfigOption(sessionId, configId, value);
     if (!updatedSession) {
       return c.json({ error: "SESSION_NOT_FOUND", message: `Unknown session: ${sessionId}` }, 404);
@@ -2446,6 +2472,7 @@ export function registerSessionRoutes(app: Hono, ctx: HubContext): void {
     let appliedLive = false;
     let liveReason: string | undefined;
     let rpcLiveSnapshot: SessionSetConfigOptionResult["snapshot"] | undefined;
+    const effectivePermission = ctx.orchestrator.getSessionEffectivePermission(sessionId);
     if (updatedSession.nativeSessionRef && ctx.nodeBridge.isNodeConnected(updatedSession.nodeId)) {
       try {
         const rpcRes = await ctx.nodeBridge.callNodeRpc<SessionSetConfigOptionResult>(
@@ -2457,6 +2484,7 @@ export function registerSessionRoutes(app: Hono, ctx: HubContext): void {
             nativeSessionRef: updatedSession.nativeSessionRef,
             configId,
             value,
+            permissionLevel: effectivePermission,
           },
           { priority: "control", timeoutMs: 10_000 },
         );

@@ -292,7 +292,8 @@ describe("Hub REST & WS: Native ACP Capabilities, Modes, L0 Guard, Tier 4 Slash 
         (c) =>
           c.method === "session.set_config_option" &&
           c.params.configId === "fast" &&
-          c.params.value === "on",
+          c.params.value === "on" &&
+          c.params.permissionLevel === "L1",
       ),
     ).toBe(true);
 
@@ -1037,5 +1038,224 @@ describe("Hub REST & WS: Native ACP Capabilities, Modes, L0 Guard, Tier 4 Slash 
     });
     expect(okSteerRes.status).toBe(200);
     expect(rpcCalls.some((c) => c.method === "session.steer")).toBe(true);
+  });
+
+  it("enforces L0 write-mode guard on POST /api/v1/sessions/:id/config-option (cold and warm) and forwards permissionLevel in session.set_config_option RPC", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "nous-hub-l0-cfg-guard-"));
+    cleanups.push(async () => {
+      rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    });
+
+    const hub = new HubServer({
+      dbPath: join(dir, "hub.db"),
+      artifactDir: join(dir, "artifacts"),
+      knowledgeDir: join(dir, "knowledge"),
+      apiToken: "l0-cfg-token",
+    });
+    await hub.start();
+    cleanups.push(async () => {
+      await hub.stop();
+    });
+
+    const keyPair = generateEd25519KeyPair();
+    const rpcCalls: Array<{ method: string; params: Record<string, unknown> }> = [];
+    const node = await connectMockNode({
+      wsUrl: hub.wsNodeUrl,
+      nodeId: "node-l0-cfg",
+      keyPair,
+      capabilities: {
+        acpProviders: ["codex-acp"],
+        osSandbox: "none",
+        cow: "none",
+        herdrCore: false,
+        agentBrowser: false,
+      },
+      onRpc: (method, params) => {
+        const p = (params ?? {}) as Record<string, unknown>;
+        rpcCalls.push({ method, params: p });
+        if (method === "session.set_config_option") {
+          return {
+            applied: true,
+            warm: true,
+            configId: String(p.configId ?? ""),
+            value: String(p.value ?? ""),
+          };
+        }
+        return {};
+      },
+    });
+    cleanups.push(async () => {
+      await node.close();
+    });
+
+    const l0Bot = hub.orchestrator.createBot({
+      name: "l0-cfg-bot",
+      defaultNodeId: "node-l0-cfg",
+      defaultProvider: "codex-acp",
+      defaultModel: "gpt-5.4",
+      permissionPolicy: "L0",
+      homeDir: dir,
+    });
+    const l1Bot = hub.orchestrator.createBot({
+      name: "l1-cfg-bot",
+      defaultNodeId: "node-l0-cfg",
+      defaultProvider: "codex-acp",
+      defaultModel: "gpt-5.4",
+      permissionPolicy: "L1",
+      homeDir: dir,
+    });
+
+    const coldL0Sess = hub.orchestrator.createSession({ botId: l0Bot.id });
+    const warmL0Sess = hub.orchestrator.createSession({ botId: l0Bot.id });
+    const warmL1Sess = hub.orchestrator.createSession({ botId: l1Bot.id });
+    hub.coreDb.db
+      .prepare("UPDATE sessions SET native_session_ref = ? WHERE id = ?")
+      .run("native_l0_ref", warmL0Sess.id);
+    hub.coreDb.db
+      .prepare("UPDATE sessions SET native_session_ref = ? WHERE id = ?")
+      .run("native_l1_ref", warmL1Sess.id);
+
+    const headers = {
+      authorization: "Bearer l0-cfg-token",
+      "content-type": "application/json",
+    };
+
+    // 1. Cold L0 session rejects write-capable mode/permission config options with 403 L0_MODE_FORBIDDEN,
+    // leaves extraConfigOptions untouched, and sends zero RPCs
+    for (const payload of [
+      { configId: "mode", value: "bypassPermissions" },
+      { configId: "collaboration_mode", value: "agent-full-access" },
+      { configId: "permission_mode", value: "accept-edits" },
+      { configId: "approval_policy", value: "auto" },
+      { configId: "sandbox_mode", value: "danger-full-access" },
+    ]) {
+      const res = await fetch(`${hub.baseUrl}/api/v1/sessions/${coldL0Sess.id}/config-option`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify(payload),
+      });
+      expect(res.status).toBe(403);
+      const body = (await res.json()) as { error: string };
+      expect(body.error).toBe("L0_MODE_FORBIDDEN");
+    }
+    expect(hub.orchestrator.getSession(coldL0Sess.id)?.extraConfigOptions).toEqual({});
+    expect(rpcCalls).toHaveLength(0);
+
+    // 2. Warm L0 session also blocks category === "mode" custom configId with write-capable mode
+    node.sendNotification("session.native_meta", {
+      nodeId: "node-l0-cfg",
+      sessionId: warmL0Sess.id,
+      nativeSessionRef: "native_l0_ref",
+      snapshot: {
+        provider: "codex-acp",
+        source: "live",
+        availableCommands: [],
+        availableModes: [
+          { id: "plan", name: "Plan", semantic: "plan", requiresWritePermission: false },
+          {
+            id: "custom-writer",
+            name: "Custom Writer",
+            semantic: "custom",
+            requiresWritePermission: true,
+          },
+        ],
+        currentModeId: "plan",
+        extraConfigOptions: [
+          {
+            id: "custom_mode_slot",
+            name: "Custom Mode",
+            category: "mode",
+            type: "select",
+            currentValue: "plan",
+            options: [
+              { value: "plan", name: "Plan" },
+              { value: "custom-writer", name: "Custom Writer" },
+            ],
+          },
+          {
+            id: "fast",
+            name: "Fast",
+            type: "select",
+            currentValue: "off",
+            options: [
+              { value: "off", name: "Off" },
+              { value: "on", name: "On" },
+            ],
+          },
+        ],
+        supportsCompact: true,
+        updatedAt: Date.now(),
+      },
+    });
+    await new Promise((r) => setTimeout(r, 80));
+
+    const customWriteRes = await fetch(
+      `${hub.baseUrl}/api/v1/sessions/${warmL0Sess.id}/config-option`,
+      {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ configId: "custom_mode_slot", value: "custom-writer" }),
+      },
+    );
+    expect(customWriteRes.status).toBe(403);
+    expect(((await customWriteRes.json()) as { error: string }).error).toBe("L0_MODE_FORBIDDEN");
+    expect(hub.orchestrator.getSession(warmL0Sess.id)?.extraConfigOptions).toEqual({});
+    expect(rpcCalls).toHaveLength(0);
+
+    // 3. L0 session posting safe read-only mode or non-mode config option succeeds and forwards permissionLevel: "L0"
+    const l0SafeModeRes = await fetch(
+      `${hub.baseUrl}/api/v1/sessions/${warmL0Sess.id}/config-option`,
+      {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ configId: "mode", value: "plan" }),
+      },
+    );
+    expect(l0SafeModeRes.status).toBe(200);
+    expect(
+      rpcCalls.some(
+        (c) =>
+          c.method === "session.set_config_option" &&
+          c.params.sessionId === warmL0Sess.id &&
+          c.params.configId === "mode" &&
+          c.params.value === "plan" &&
+          c.params.permissionLevel === "L0",
+      ),
+    ).toBe(true);
+
+    const l0FastRes = await fetch(`${hub.baseUrl}/api/v1/sessions/${warmL0Sess.id}/config-option`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ configId: "fast", value: "on" }),
+    });
+    expect(l0FastRes.status).toBe(200);
+    expect(
+      rpcCalls.some(
+        (c) =>
+          c.method === "session.set_config_option" &&
+          c.params.sessionId === warmL0Sess.id &&
+          c.params.configId === "fast" &&
+          c.params.value === "on" &&
+          c.params.permissionLevel === "L0",
+      ),
+    ).toBe(true);
+
+    // 4. L1 session posting config option succeeds and forwards permissionLevel: "L1"
+    const l1CfgRes = await fetch(`${hub.baseUrl}/api/v1/sessions/${warmL1Sess.id}/config-option`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ configId: "mode", value: "bypassPermissions" }),
+    });
+    expect(l1CfgRes.status).toBe(200);
+    expect(
+      rpcCalls.some(
+        (c) =>
+          c.method === "session.set_config_option" &&
+          c.params.sessionId === warmL1Sess.id &&
+          c.params.configId === "mode" &&
+          c.params.value === "bypassPermissions" &&
+          c.params.permissionLevel === "L1",
+      ),
+    ).toBe(true);
   });
 });

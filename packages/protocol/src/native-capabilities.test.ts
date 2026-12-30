@@ -246,8 +246,38 @@ describe("@nous/protocol native ACP slash commands, modes, and config options", 
         nativeSessionRef: "native_1",
         configId: "fast",
         value: "on",
-      }).value,
-    ).toBe("on");
+      }),
+    ).toEqual({
+      sessionId: "s1",
+      provider: "agy-acp",
+      nativeSessionRef: "native_1",
+      configId: "fast",
+      value: "on",
+    });
+    for (const level of ["L0", "L1", "L2"] as const) {
+      expect(
+        SessionSetConfigOptionParamsSchema.parse({
+          sessionId: "s1",
+          provider: "agy-acp",
+          nativeSessionRef: "native_1",
+          configId: "mode",
+          value: "plan",
+          permissionLevel: level,
+        }).permissionLevel,
+      ).toBe(level);
+    }
+    for (const badLevel of ["L3", "admin", "", 0]) {
+      expect(
+        SessionSetConfigOptionParamsSchema.safeParse({
+          sessionId: "s1",
+          provider: "agy-acp",
+          nativeSessionRef: "native_1",
+          configId: "mode",
+          value: "plan",
+          permissionLevel: badLevel,
+        }).success,
+      ).toBe(false);
+    }
     expect(snap.source).toBe("live");
   });
 
