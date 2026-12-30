@@ -50,6 +50,12 @@ import type { BotHubSubTab } from "../../views/BotHubView.js";
 import type { ConversationStageProps, InspectorOpenContext } from "../ConversationStage.js";
 import type { InspectorTab } from "../RightInspector.js";
 import { ErrorBoundary } from "../ErrorBoundary.js";
+import {
+  MobileBottomNav,
+  MobileMoreSheet,
+  MobileUnifiedHeader,
+  useVirtualKeyboardOpen,
+} from "./MobileNavigation.js";
 import type { RaceComposerMode } from "../race/RaceBroadcastComposer.js";
 import type { RaceArenaViewMode } from "../race/RaceStageBar.js";
 import {
@@ -146,6 +152,10 @@ export interface CenterStageProps {
   isMacOverlay: boolean;
   isMacFullscreen?: boolean;
   isMobileViewport: boolean;
+  isPhoneViewport?: boolean;
+  wsConnected?: boolean;
+  inboxBadgeCount?: number;
+  totalWorkstreamAttention?: number;
   desktopInfo: DesktopRuntimeInfo | null;
   localProfiles: LocalProfileSummary[];
   savedHubs: SavedHubBookmark[];
@@ -255,6 +265,10 @@ export function CenterStage({
   isMacOverlay,
   isMacFullscreen = false,
   isMobileViewport,
+  isPhoneViewport,
+  wsConnected = true,
+  inboxBadgeCount,
+  totalWorkstreamAttention = 0,
   desktopInfo,
   localProfiles,
   savedHubs,
@@ -338,6 +352,22 @@ export function CenterStage({
   onCloseSplitSession,
 }: CenterStageProps) {
   const centerTopBarLeftInset = 0;
+  const effectiveIsPhoneViewport =
+    isPhoneViewport ??
+    (isMobileViewport && (typeof window === "undefined" || window.innerWidth <= 768));
+  const [mobileMoreOpen, setMobileMoreOpen] = useState(false);
+  const mobileKeyboardOpen = useVirtualKeyboardOpen(effectiveIsPhoneViewport);
+  const effectiveInboxBadgeCount =
+    inboxBadgeCount ??
+    (inbox?.pendingApprovals?.length ?? 0) +
+      (inbox?.pendingTakeovers?.length ?? 0) +
+      (inbox?.pendingDecisions?.length ?? 0);
+
+  useEffect(() => {
+    if (!effectiveIsPhoneViewport && mobileMoreOpen) {
+      setMobileMoreOpen(false);
+    }
+  }, [effectiveIsPhoneViewport, mobileMoreOpen]);
 
   // Dual-Pane Split Conversation View state (supports both controlled props and self-contained event mode)
   const isSplitControlled = controlledSplitSessionId !== undefined;
@@ -756,6 +786,8 @@ export function CenterStage({
 
   return (
     <main
+      className={effectiveIsPhoneViewport ? "nous-mobile-single-header-host" : undefined}
+      data-has-bottom-nav={effectiveIsPhoneViewport && !mobileKeyboardOpen ? "true" : "false"}
       style={{
         height: "100%",
         width: "100%",
@@ -766,8 +798,36 @@ export function CenterStage({
         background: "var(--bg-canvas)",
       }}
     >
-      {/* Mobile Header Bar (48px unified height) */}
-      {isMobileViewport && (
+      {/* Phone (<= 768px): Single clean 52px unified mobile header (replaces stacked 96px topbars) */}
+      {effectiveIsPhoneViewport ? (
+        <MobileUnifiedHeader
+          route={route}
+          activeSession={activeSession}
+          activeWorkstream={activeWorkstream}
+          activeBot={activeBot}
+          activeProject={activeProject}
+          resolvedTheme={resolvedTheme}
+          wsConnected={wsConnected}
+          inspectorOpen={inspectorOpen}
+          onOpenDrawer={onOpenMobileDrawer}
+          onNavigateBack={() => {
+            if (route.kind === "workstream") {
+              onNavigateAndCloseDrawer({ kind: "workstreams" });
+            } else if (route.kind === "cua") {
+              onNavigateAndCloseDrawer({ kind: "nodes" });
+            } else {
+              onOpenMobileDrawer();
+            }
+          }}
+          onOpenSearch={onOpenCmdk}
+          onToggleInspector={
+            onToggleInspector ? handleStageToggleInspector : () => onOpenInspector("info")
+          }
+          onCreateWorkstream={() => onOpenCreateWorkstream(null)}
+          onToggleTheme={onToggleTheme}
+        />
+      ) : isMobileViewport ? (
+        /* Tablet (769px..899px): compact drawer header bar */
         <div
           className="nous-topbar"
           {...macDragRegionProps(isMacOverlay)}
@@ -804,7 +864,7 @@ export function CenterStage({
             </button>
           </div>
         </div>
-      )}
+      ) : null}
 
       {/* UpdateBanner placed INSIDE main content column (right of sidebar / macOS traffic lights, PR-C-2) */}
       <Suspense fallback={null}>
@@ -856,7 +916,10 @@ export function CenterStage({
       )}
 
       {/* Active Route View (wrapped in route-scoped ErrorBoundary so switching routes recovers cleanly) */}
-      <div style={{ flex: 1, minHeight: 0, overflow: "hidden" }}>
+      <div
+        className={effectiveIsPhoneViewport ? "nous-mobile-route-body" : undefined}
+        style={{ flex: 1, minHeight: 0, overflow: "hidden" }}
+      >
         <ErrorBoundary
           key={routeBoundaryKey}
           scope="panel"
@@ -1472,6 +1535,55 @@ export function CenterStage({
         )}
         </ErrorBoundary>
       </div>
+
+      {/* Phone (<= 768px) Bottom 4-Tab Thumb Navigation Bar + More Sheet */}
+      {effectiveIsPhoneViewport && (
+        <>
+          <MobileBottomNav
+            route={route}
+            inboxBadgeCount={effectiveInboxBadgeCount}
+            workstreamAttentionCount={totalWorkstreamAttention}
+            moreSheetOpen={mobileMoreOpen}
+            keyboardOpen={mobileKeyboardOpen}
+            onSelectChats={() => {
+              setMobileMoreOpen(false);
+              if (route.kind === "session") {
+                onOpenMobileDrawer();
+                return;
+              }
+              const targetSession = activeSession ?? visibleSessions[0] ?? sessions[0] ?? null;
+              if (targetSession) {
+                void onNavigateGuarded(
+                  { kind: "session", sessionId: targetSession.id },
+                  { highlightTurnIndex: null },
+                );
+              } else {
+                onOpenMobileDrawer();
+              }
+            }}
+            onSelectInbox={() => {
+              setMobileMoreOpen(false);
+              onNavigateAndCloseDrawer({ kind: "inbox" });
+            }}
+            onSelectWorkstreams={() => {
+              setMobileMoreOpen(false);
+              onNavigateAndCloseDrawer({ kind: "workstreams" });
+            }}
+            onToggleMore={() => setMobileMoreOpen((v) => !v)}
+          />
+          <MobileMoreSheet
+            open={mobileMoreOpen}
+            route={route}
+            bots={bots}
+            resolvedTheme={resolvedTheme}
+            onClose={() => setMobileMoreOpen(false)}
+            onNavigate={onNavigateAndCloseDrawer}
+            onOpenCreateBot={onOpenCreateBot}
+            onOpenDrawer={onOpenMobileDrawer}
+            onToggleTheme={onToggleTheme}
+          />
+        </>
+      )}
     </main>
   );
 }

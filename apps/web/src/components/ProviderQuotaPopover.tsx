@@ -330,7 +330,7 @@ export function ProviderQuotaPopover({
           collisionPadding={{ top: 42, right: 12, bottom: 12, left: 12 }}
           style={{
             width: "min(400px, calc(100vw - 24px))",
-            maxHeight: "min(var(--radix-popover-content-available-height, 560px), calc(100vh - 54px))",
+            maxHeight: "min(var(--radix-popover-content-available-height, 560px), calc(var(--nous-vh, 100vh) - 54px))",
             display: "flex",
             flexDirection: "column",
             padding: 0,

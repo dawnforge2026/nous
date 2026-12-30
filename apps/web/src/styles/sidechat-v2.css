@@ -1242,6 +1242,7 @@
   width: 306px;
   max-width: calc(100vw - 24px);
   max-height: min(410px, calc(100vh - 120px));
+  max-height: min(410px, calc(100dvh - 120px));
   overflow: hidden;
   padding: 0;
   gap: 0;

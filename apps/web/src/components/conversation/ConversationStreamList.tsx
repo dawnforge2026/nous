@@ -305,6 +305,7 @@ export interface ConversationStreamListProps {
   project: ProjectSummary | null;
   effectiveCwd: string;
   pasteShortcutLabel: string;
+  isMobileViewport?: boolean;
   activeStreamSessionId: string;
   isViewingOlderSegment: boolean;
   unloadedPriorGenerationsCount: number;
@@ -375,6 +376,7 @@ function ConversationStreamListInner({
   project,
   effectiveCwd,
   pasteShortcutLabel,
+  isMobileViewport = false,
   activeStreamSessionId,
   isViewingOlderSegment,
   unloadedPriorGenerationsCount,
@@ -1084,7 +1086,9 @@ function ConversationStreamListInner({
                 运行于 <strong>{node ? formatNodeDisplay(node) : session.nodeId}</strong>
                 {project ? ` · 项目 ${project.name}` : ""}
                 {session.branchName ? ` (${session.branchName})` : ""}
-                。支持 {pasteShortcutLabel} 粘贴截图、拖拽文件、运行中插话纠偏与每轮代码 Diff 回滚。
+                {isMobileViewport
+                  ? "。点击下方 + 可上传截图或文件，支持运行中插话纠偏与每轮代码 Diff 回滚。"
+                  : `。支持 ${pasteShortcutLabel} 粘贴截图、拖拽文件、运行中插话纠偏与每轮代码 Diff 回滚。`}
               </p>
               {effectiveCwd && (
                 <div

@@ -1300,6 +1300,7 @@ a:focus-visible,
   z-index: var(--z-modal);
   width: min(520px, calc(100vw - 24px));
   max-height: calc(100vh - 48px);
+  max-height: calc(100dvh - 48px);
   overflow-y: auto;
   background: var(--bg-elevated);
   border: 1px solid var(--border-strong);

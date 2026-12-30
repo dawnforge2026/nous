@@ -383,6 +383,7 @@ function ConversationStageInner({
         onUserScrollIntent={stream.handleUserScrollIntent} showScrollBottomBtn={stream.showScrollBottomBtn}
         onScrollToBottom={stream.scrollToBottom} theme={theme} session={session} bot={bot} node={node}
         project={project} effectiveCwd={effectiveCwd} pasteShortcutLabel={actions.pasteShortcutLabel}
+        isMobileViewport={isMobileViewport}
         activeStreamSessionId={stream.activeStreamSessionId}
         isViewingOlderSegment={stream.rolloverChainInfo.isViewingOlderSegment}
         unloadedPriorGenerationsCount={stream.unloadedPriorGenerations.length}
@@ -469,7 +470,8 @@ function ConversationStageInner({
           onTogglePlanMode={nativeCaps.handleTogglePlanMode} onSetConfigOption={nativeCaps.handleSetConfigOption}
           onTriggerCompact={nativeCaps.handleTriggerCompact} onSendImmediateCommand={actions.handleSendImmediateCommand}
           onOpenRenameTitle={handleOpenRenameTitle} modelMenuOpenNonce={actions.modelMenuOpenNonce}
-          isSecondaryPane={isSecondaryPane} isFocusedPane={isFocusedPane} busySendMode={sessionQueue.busySendMode}
+          isSecondaryPane={isSecondaryPane} isFocusedPane={isFocusedPane} isMobileViewport={isMobileViewport}
+          busySendMode={sessionQueue.busySendMode}
           onChangeBusySendMode={sessionQueue.setBusySendMode}
           onCancel={actions.handleCancel} onSendOrSteer={actions.handleSendOrSteer}
         />

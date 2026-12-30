@@ -8,6 +8,7 @@ import {
 } from "../lib/api.js";
 import {
   getWindowFullscreenState,
+  isTauriDesktop,
   loadUiZoomFactor,
   setDesktopWebviewZoom,
   setWindowTheme,
@@ -23,10 +24,63 @@ export type UiDensityPreference = "comfortable" | "compact";
 export const UI_DENSITY_STORAGE_KEY = "nous.ui.density";
 export const UI_DENSITY_CHANGED_EVENT = "nous:ui-density-changed";
 export const ALLOW_PINCH_ZOOM_SELECTOR = '[data-allow-pinch-zoom="true"]';
+export const PHONE_VIEWPORT_MAX_WIDTH_PX = 768;
 
-/** Canonical `<meta name="theme-color">` values aligned with Obsidian dark & Warm light surfaces. */
-export function resolveThemeMetaColor(theme: ResolvedTheme): "#0e0f12" | "#ffffff" {
-  return theme === "dark" ? "#0e0f12" : "#ffffff";
+/** Canonical `<meta name="theme-color">` values aligned with Craft 3.0 Obsidian Dark & Alabaster Light surfaces. */
+export function resolveThemeMetaColor(theme: ResolvedTheme): "#090a0d" | "#f8f8fa" {
+  return theme === "dark" ? "#090a0d" : "#f8f8fa";
+}
+
+interface TouchPinchCapableWindow {
+  matchMedia?: (query: string) => { matches: boolean };
+  innerWidth?: number;
+  ontouchstart?: unknown;
+}
+
+/**
+ * Returns `true` for touch mobile web browsers (`pointer: coarse` or non-Tauri touch mobile viewport)
+ * where native pinch-to-zoom accessibility MUST NOT be blocked.
+ * Always returns `false` on Tauri desktop shells and fine-pointer desktop browsers so trackpad
+ * pinch-zoom stability stays strictly guarded.
+ */
+export function shouldAllowNativeTouchPinchZoom(
+  targetWindow?: TouchPinchCapableWindow | null,
+  opts?: { isTauri?: boolean },
+): boolean {
+  const isTauri = opts?.isTauri ?? isTauriDesktop();
+  if (isTauri) return false;
+  const win = targetWindow ?? (typeof window !== "undefined" ? window : null);
+  if (!win) return false;
+  const isCoarsePointer =
+    typeof win.matchMedia === "function" && Boolean(win.matchMedia("(pointer: coarse)")?.matches);
+  if (isCoarsePointer) return true;
+  const isHoverNone =
+    typeof win.matchMedia === "function" && Boolean(win.matchMedia("(hover: none)")?.matches);
+  const isNarrowMobile =
+    typeof win.innerWidth === "number" && win.innerWidth <= PHONE_VIEWPORT_MAX_WIDTH_PX;
+  return Boolean(isNarrowMobile && (isHoverNone || "ontouchstart" in win));
+}
+
+/**
+ * Returns `true` when running on a coarse-pointer touch layout without a desktop hover cursor
+ * (used to suppress desktop-only keyboard shortcut hints like Ctrl+V / ⌘K / Alt+Enter).
+ */
+export function isTouchOnlyViewport(targetWindow?: TouchPinchCapableWindow | null): boolean {
+  const win = targetWindow ?? (typeof window !== "undefined" ? window : null);
+  if (!win) return false;
+  if (typeof win.matchMedia === "function") {
+    if (win.matchMedia("(pointer: coarse)").matches && win.matchMedia("(hover: none)").matches) {
+      return true;
+    }
+    if (
+      win.matchMedia("(pointer: coarse)").matches &&
+      typeof win.innerWidth === "number" &&
+      win.innerWidth <= PHONE_VIEWPORT_MAX_WIDTH_PX
+    ) {
+      return true;
+    }
+  }
+  return false;
 }
 
 interface ClosestCapableNode {
@@ -77,7 +131,13 @@ export function installGlobalPinchZoomGuard(
   const win = targetWindow ?? (typeof window !== "undefined" ? window : null);
   if (!win) return () => undefined;
 
+  // Preserve native pinch-to-zoom accessibility on touch mobile browsers (non-Tauri coarse pointer)
+  if (shouldAllowNativeTouchPinchZoom(win as TouchPinchCapableWindow)) {
+    return () => undefined;
+  }
+
   const onWheel = (event: Event) => {
+    if (shouldAllowNativeTouchPinchZoom(win as TouchPinchCapableWindow)) return;
     const wheelEvt = event as WheelEvent;
     if (shouldPreventPinchZoomWheelEvent({ ctrlKey: Boolean(wheelEvt.ctrlKey), target: wheelEvt.target })) {
       wheelEvt.preventDefault();
@@ -85,6 +145,7 @@ export function installGlobalPinchZoomGuard(
   };
 
   const onGesture = (event: Event) => {
+    if (shouldAllowNativeTouchPinchZoom(win as TouchPinchCapableWindow)) return;
     if (shouldPreventPinchGestureEvent({ target: event.target })) {
       event.preventDefault();
     }
@@ -196,12 +257,27 @@ export function useThemeAndViewport() {
 
   // Resolve & apply light/dark/system theme + sync OS window titlebar theme (P1-01, P1-05)
   useEffect(() => {
+    if (typeof document !== "undefined" && isTauriDesktop()) {
+      document.documentElement.dataset.desktopTauri = "true";
+    }
     const sync = () => {
       const next = resolveEffectiveTheme(themePref);
       setResolvedTheme(next);
       document.documentElement.setAttribute("data-theme", next);
-      const meta = document.querySelector('meta[name="theme-color"]');
-      if (meta) meta.setAttribute("content", resolveThemeMetaColor(next));
+      const metas = document.querySelectorAll('meta[name="theme-color"]');
+      if (metas.length > 0) {
+        const activeColor = resolveThemeMetaColor(next);
+        metas.forEach((meta) => {
+          const media = meta.getAttribute("media") ?? "";
+          if (themePref === "system" && media.includes("prefers-color-scheme: light")) {
+            meta.setAttribute("content", resolveThemeMetaColor("light"));
+          } else if (themePref === "system" && media.includes("prefers-color-scheme: dark")) {
+            meta.setAttribute("content", resolveThemeMetaColor("dark"));
+          } else {
+            meta.setAttribute("content", activeColor);
+          }
+        });
+      }
     };
     sync();
     savePersistedThemePreference(themePref);
@@ -237,6 +313,7 @@ export function useThemeAndViewport() {
   useEffect(() => installGlobalPinchZoomGuard(), []);
 
   const isMobileViewport = viewportWidth < 900;
+  const isPhoneViewport = viewportWidth <= PHONE_VIEWPORT_MAX_WIDTH_PX;
   const isNarrowDesktop = !isMobileViewport && viewportWidth < 1160;
 
   return {
@@ -246,6 +323,7 @@ export function useThemeAndViewport() {
     toggleLightDarkTheme,
     viewportWidth,
     isMobileViewport,
+    isPhoneViewport,
     isNarrowDesktop,
   };
 }

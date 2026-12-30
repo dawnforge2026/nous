@@ -1129,7 +1129,7 @@ export function WorkflowRecipesPanel({
             style={{
               zIndex: 71,
               width: "min(720px, calc(100vw - 24px))",
-              maxHeight: "calc(100vh - 48px)",
+              maxHeight: "calc(var(--nous-vh, 100vh) - 48px)",
               overflowY: "auto",
               padding: 20,
             }}
