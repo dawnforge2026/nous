@@ -252,9 +252,11 @@ struct SettingsSheetView: View {
                                     .font(.subheadline.weight(.semibold))
                                     .foregroundStyle(NousTheme.inkPrimary)
                                     .lineLimit(1)
+                                    .truncationMode(.tail)
                                 Text(L10n.networkBoundary(hub.networkBoundary))
                                     .font(.caption2)
                                     .foregroundStyle(NousTheme.inkSecondary)
+                                    .lineLimit(1)
                             }
                             Spacer(minLength: 4)
                             TransportBadgePill(status: store.connectionStatus)

@@ -17,17 +17,43 @@ final class ConversationScrollController {
     @ObservationIgnored var heightBeforePrepend: CGFloat? = nil
     @ObservationIgnored var offsetBeforePrepend: CGFloat? = nil
     @ObservationIgnored var pendingPrependAnchorId: String? = nil
+    @ObservationIgnored var prependReadyForRestore: Bool = false
+    @ObservationIgnored var prependToken: Int = 0
+    @ObservationIgnored var lastContentHeight: CGFloat = 0
+    @ObservationIgnored var currentOffsetY: CGFloat = 0
+    @ObservationIgnored var isUserScrollingDown: Bool = false
     @ObservationIgnored var lastLegacyPaginateAt: Date = .distantPast
 
     /// Imperative scroll handler registered by `IOS18ConversationScrollContainer` (or legacy `ScrollViewProxy`).
     /// Marked `@ObservationIgnored` so calling `requestScrollToBottom` at 20Hz NEVER invalidates any SwiftUI view body.
     @ObservationIgnored var performScrollToBottom: ((Bool) -> Void)? = nil
 
-    func resetForSession(startAtTop: Bool, hasHighlightTurn: Bool) {
-        hasSettledInitialScroll = false
+    @discardableResult
+    func beginPrependCapture(anchorId: String?) -> Int {
+        prependToken &+= 1
+        pendingPrependAnchorId = anchorId
+        prependReadyForRestore = false
+        if heightBeforePrepend == nil && lastContentHeight > 0 {
+            heightBeforePrepend = lastContentHeight
+            offsetBeforePrepend = currentOffsetY
+        }
+        return prependToken
+    }
+
+    func cancelPrependRestore() {
+        prependToken &+= 1
         heightBeforePrepend = nil
         offsetBeforePrepend = nil
         pendingPrependAnchorId = nil
+        prependReadyForRestore = false
+    }
+
+    func resetForSession(startAtTop: Bool, hasHighlightTurn: Bool) {
+        hasSettledInitialScroll = false
+        cancelPrependRestore()
+        lastContentHeight = 0
+        currentOffsetY = 0
+        isUserScrollingDown = false
         let shouldPin = !(startAtTop || hasHighlightTurn)
         if isPinnedToBottom != shouldPin {
             isPinnedToBottom = shouldPin
@@ -35,9 +61,7 @@ final class ConversationScrollController {
     }
 
     func requestScrollToBottom(animated: Bool) {
-        heightBeforePrepend = nil
-        offsetBeforePrepend = nil
-        pendingPrependAnchorId = nil
+        cancelPrependRestore()
         if !isPinnedToBottom {
             isPinnedToBottom = true
         }
@@ -142,8 +166,7 @@ struct IOS18ConversationScrollContainer<Content: View>: View {
         .onChange(of: sessionId) { _, _ in
             settleBottomTask?.cancel()
             settleBottomTask = nil
-            scrollController.heightBeforePrepend = nil
-            scrollController.offsetBeforePrepend = nil
+            scrollController.cancelPrependRestore()
             scrollPosition = ScrollPosition(edge: initialAnchor == .top ? .top : .bottom)
             scrollController.performScrollToBottom = { animated in
                 executeScrollToBottom(animated: animated)
@@ -158,8 +181,7 @@ struct IOS18ConversationScrollContainer<Content: View>: View {
 
     private func executeScrollToBottom(animated: Bool) {
         settleBottomTask?.cancel()
-        scrollController.heightBeforePrepend = nil
-        scrollController.offsetBeforePrepend = nil
+        scrollController.cancelPrependRestore()
         if !scrollController.isPinnedToBottom {
             scrollController.isPinnedToBottom = true
         }
@@ -205,6 +227,7 @@ private struct IOS18ScrollGeometryModifier: ViewModifier {
     @State private var lastContentHeight: CGFloat = 0
     @State private var lastOffsetY: CGFloat = 0
     @State private var lastTriggerAt: Date = .distantPast
+    @State private var prependCleanupTask: Task<Void, Never>? = nil
 
     private struct ScrollMetrics: Equatable {
         let offsetY: CGFloat
@@ -217,6 +240,9 @@ private struct IOS18ScrollGeometryModifier: ViewModifier {
             .scrollPosition($scrollPosition)
             .onScrollPhaseChange { _, newPhase in
                 isUserScrolling = (newPhase == .interacting || newPhase == .decelerating)
+                if !isUserScrolling {
+                    scrollController.isUserScrollingDown = false
+                }
             }
             .onScrollGeometryChange(for: ScrollMetrics.self) { geo in
                 ScrollMetrics(
@@ -239,6 +265,26 @@ private struct IOS18ScrollGeometryModifier: ViewModifier {
                 lastDistanceFromBottom = distanceFromBottom
 
                 let isUserUpwardScroll = isUserScrolling && (new.offsetY < old.offsetY - 0.5)
+                // Only treat positive-offset downward travel as downward scrolling so rubber-band
+                // snap-back from negative overscroll at the top never falsely cancels top pagination.
+                let isUserDownwardScroll = isUserScrolling && (new.offsetY > old.offsetY + 1) && (new.offsetY > 0)
+                scrollController.currentOffsetY = new.offsetY
+                scrollController.lastContentHeight = new.contentHeight
+                scrollController.isUserScrollingDown = isUserDownwardScroll
+
+                // Immediately clear prepend capture whenever the user scrolls downward so LazyVStack
+                // materialization during downward flings can NEVER trigger a stale scrollTo(y:) jump.
+                if isUserDownwardScroll {
+                    if scrollController.heightBeforePrepend != nil
+                        || scrollController.offsetBeforePrepend != nil
+                        || scrollController.pendingPrependAnchorId != nil
+                        || scrollController.prependReadyForRestore {
+                        prependCleanupTask?.cancel()
+                        prependCleanupTask = nil
+                        scrollController.cancelPrependRestore()
+                    }
+                }
+
                 if new.contentHeight <= new.containerHeight + 1 {
                     if !scrollController.isPinnedToBottom { scrollController.isPinnedToBottom = true }
                 } else if scrollController.isPinnedToBottom {
@@ -251,14 +297,31 @@ private struct IOS18ScrollGeometryModifier: ViewModifier {
                     }
                 }
 
-                // Preserve exact reading offset when prepended history grows contentHeight
-                if let prevH = scrollController.heightBeforePrepend,
+                if scrollController.isPinnedToBottom,
+                   (scrollController.heightBeforePrepend != nil
+                    || scrollController.offsetBeforePrepend != nil
+                    || scrollController.prependReadyForRestore) {
+                    prependCleanupTask?.cancel()
+                    prependCleanupTask = nil
+                    scrollController.cancelPrependRestore()
+                }
+
+                // Fallback strictly-clamped offset preservation when an actual history prepend completed
+                // without a view-ID anchor AND the user is still near the top (never while scrolling down).
+                if scrollController.prependReadyForRestore,
+                   scrollController.pendingPrependAnchorId == nil,
+                   !isUserDownwardScroll,
+                   !scrollController.isPinnedToBottom,
+                   new.offsetY < 320,
+                   let prevH = scrollController.heightBeforePrepend,
                    let prevY = scrollController.offsetBeforePrepend,
                    new.contentHeight > prevH + 4 {
+                    let maxScrollY = max(0, new.contentHeight - new.containerHeight)
                     let delta = new.contentHeight - prevH
-                    scrollController.heightBeforePrepend = nil
-                    scrollController.offsetBeforePrepend = nil
-                    let targetY = max(0, prevY + delta)
+                    let targetY = min(maxScrollY, max(0, prevY + delta))
+                    prependCleanupTask?.cancel()
+                    prependCleanupTask = nil
+                    scrollController.cancelPrependRestore()
                     var txn = Transaction()
                     txn.disablesAnimations = true
                     withTransaction(txn) {
@@ -269,14 +332,20 @@ private struct IOS18ScrollGeometryModifier: ViewModifier {
                 lastContentHeight = new.contentHeight
                 lastOffsetY = new.offsetY
 
-                // WeChat-style automatic scroll-to-top pagination with 600ms cooldown
+                // WeChat-style automatic scroll-to-top pagination with 600ms cooldown.
+                // Allow rubber-band pull-down at top (`offsetY < -10`) to trigger even if offset
+                // previously rested at 0 during the cooldown window.
+                let isPullingOrScrollingUpNearTop = (new.offsetY < old.offsetY) || (new.offsetY < -10)
                 if scrollController.hasSettledInitialScroll,
                    canLoadMore,
                    !isLoadingMore,
-                   new.offsetY < 220,
-                   new.offsetY < old.offsetY,
+                   !isUserDownwardScroll,
+                   new.offsetY < 260,
+                   isPullingOrScrollingUpNearTop,
                    Date().timeIntervalSince(lastTriggerAt) >= 0.6 {
                     lastTriggerAt = Date()
+                    prependCleanupTask?.cancel()
+                    prependCleanupTask = nil
                     scrollController.heightBeforePrepend = new.contentHeight
                     scrollController.offsetBeforePrepend = new.offsetY
                     onTriggerLoadMore()
@@ -284,19 +353,25 @@ private struct IOS18ScrollGeometryModifier: ViewModifier {
             }
             .onChange(of: isLoadingMore) { wasLoading, nowLoading in
                 if !wasLoading && nowLoading {
+                    prependCleanupTask?.cancel()
+                    prependCleanupTask = nil
                     if scrollController.heightBeforePrepend == nil && lastContentHeight > 0 {
                         scrollController.heightBeforePrepend = lastContentHeight
                         scrollController.offsetBeforePrepend = lastOffsetY
                     }
                 } else if wasLoading && !nowLoading {
-                    Task { @MainActor in
-                        try? await Task.sleep(nanoseconds: 400_000_000)
-                        if !isLoadingMore {
-                            scrollController.heightBeforePrepend = nil
-                            scrollController.offsetBeforePrepend = nil
-                        }
+                    prependCleanupTask?.cancel()
+                    let token = scrollController.prependToken
+                    prependCleanupTask = Task { @MainActor in
+                        try? await Task.sleep(for: .milliseconds(400))
+                        guard !Task.isCancelled, !isLoadingMore, scrollController.prependToken == token else { return }
+                        scrollController.cancelPrependRestore()
                     }
                 }
+            }
+            .onDisappear {
+                prependCleanupTask?.cancel()
+                prependCleanupTask = nil
             }
     }
 }

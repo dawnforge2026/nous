@@ -1091,7 +1091,7 @@ final class NousAppUITests: XCTestCase {
         XCTAssertTrue(queueStrip.waitForNonExistence(timeout: 4), "Removing the only queued prompt should hide queue strip")
     }
 
-    // MARK: - 18. Long Multi-Turn Markdown Conversation: Initial Bottom Position & Scroll-to-Bottom Zero Blank Screen
+    // MARK: - 18. Long Multi-Turn Markdown Conversation: Initial Bottom, Rapid Up-Down-Up Fling & Consecutive Top Pagination
 
     func testLongConversationInitialBottomAndScrollToBottomNoBlankScreen() {
         let app = launchShowcase(route: "conversationLong", theme: "dark", locale: "en")
@@ -1108,27 +1108,67 @@ final class NousAppUITests: XCTestCase {
             "Entering a long conversation should land cleanly at the latest bottom message"
         )
 
-        // 2. Scroll far up across multiple screens so the floating Scroll-to-Bottom pill appears
-        let scrollBottomBtn = app.buttons["conversation-scroll-bottom-button"]
-        for _ in 0..<8 {
+        func flingUp() {
             let start = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.25))
-            let end = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.80))
+            let end = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.82))
             start.press(forDuration: 0.02, thenDragTo: end)
+        }
+        func flingDown() {
+            let start = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.80))
+            let end = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.22))
+            start.press(forDuration: 0.02, thenDragTo: end)
+        }
+
+        // 2. Scroll up across multiple screens, then immediately fling down -> up -> down
+        //    (reproduces prior LazyVStack blank black screen when heightBeforePrepend fired on downward scroll)
+        let scrollBottomBtn = app.buttons["conversation-scroll-bottom-button"]
+        for _ in 0..<6 {
+            flingUp()
         }
         XCTAssertTrue(
             ensureExists(scrollBottomBtn, timeout: 5),
             "Scrolling far up in a long conversation must reveal the floating Scroll-to-Bottom button"
         )
 
-        // 3. Tap ↓ -> must smoothly land on the last message with ALL content rendered (ZERO blank/black screen)
-        scrollBottomBtn.tap()
+        for _ in 0..<4 {
+            flingDown()
+        }
+        for _ in 0..<3 {
+            flingUp()
+        }
+        for _ in 0..<4 {
+            flingDown()
+        }
+
+        // 3. Tap ↓ (if visible) or verify bottom -> ALL content must remain visibly rendered (ZERO blank/black screen)
+        if scrollBottomBtn.exists && scrollBottomBtn.isHittable {
+            scrollBottomBtn.tap()
+        }
         XCTAssertTrue(
-            ensureExists(finalMarker, timeout: 5),
-            "Tapping Scroll-to-Bottom must render the latest bottom message with zero blank/black screen"
+            ensureExists(finalMarker, timeout: 6),
+            "After rapid up->down->up->down flings and Scroll-to-Bottom, latest bottom message must be visibly rendered with zero black screen"
         )
         XCTAssertTrue(
             finalMarker.isHittable || app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'assistant-action-select-'")).firstMatch.exists,
-            "Latest bottom message & footer controls must be visibly rendered in viewport after tapping ↓"
+            "Latest bottom message & footer controls must be visibly rendered in viewport"
+        )
+
+        // 4. Scroll all the way to top repeatedly to verify consecutive history pagination never deadlocks
+        let beginningCap = app.descendants(matching: .any)["conversation-beginning-cap"]
+        let loadEarlierBtn = app.buttons["conversation-load-earlier-button"]
+        for _ in 0..<18 {
+            if beginningCap.exists { break }
+            flingUp()
+            if loadEarlierBtn.exists && loadEarlierBtn.isHittable {
+                loadEarlierBtn.tap()
+            }
+        }
+        let page2Marker = app.staticTexts.containing(
+            NSPredicate(format: "label CONTAINS %@", "Earlier History Page 2 Loaded")
+        ).firstMatch
+        XCTAssertTrue(
+            ensureExists(beginningCap, timeout: 5) || ensureExists(page2Marker, timeout: 3),
+            "Consecutive upward scroll pagination should load all earlier pages cleanly without deadlocking"
         )
     }
 
@@ -1281,23 +1321,29 @@ final class NousAppUITests: XCTestCase {
     // MARK: - 20. Wave 3B-1: Thumb-Zone Voice FAB & Needs You Batch Routine Approval (Excluding Hard L2)
 
     func testThumbZoneVoiceFabAndBatchRoutineApprovalExcludesHardL2() {
-        // 1. Verify Thumb-Zone Floating Voice Dispatch & Quick Compose capsule on SessionsListView
+        // 1. Verify Option A on compact iPhone Sessions tab: bottom-right thumb capsule ONLY, no duplicate top buttons
         let sessionsApp = launchShowcase(route: "sessions", theme: "light", locale: "en")
 
         let thumbVoiceFab = sessionsApp.buttons["sessions-thumb-voice-fab"]
         XCTAssertTrue(ensureExists(thumbVoiceFab, timeout: 8), "Thumb-zone Voice Dispatch FAB should appear on SessionsListView")
         let thumbComposeFab = sessionsApp.buttons["sessions-thumb-compose-fab"]
         XCTAssertTrue(thumbComposeFab.exists, "Thumb-zone Quick Compose button should appear beside Voice FAB")
-        // Verify original top toolbar buttons remain intact
-        XCTAssertTrue(sessionsApp.buttons["sessions-new-button"].exists, "Top toolbar New Session button identifier must be preserved")
-        XCTAssertTrue(sessionsApp.buttons["global-voice-dispatch-button"].exists, "Top toolbar Voice Dispatch button identifier must be preserved")
+        XCTAssertTrue(sessionsApp.buttons["hub-switcher-capsule"].exists, "Centered Hub Switcher capsule must remain in top nav bar")
+        // Option A: duplicate top-left New Session and top-right Voice buttons must be omitted on compact iPhone Sessions tab
+        XCTAssertFalse(sessionsApp.buttons["sessions-new-button"].exists, "Duplicate top-left New Session button must be removed on compact iPhone Sessions tab")
+        XCTAssertFalse(sessionsApp.buttons["global-voice-dispatch-button"].exists, "Duplicate top-right Voice Dispatch button must be omitted on compact iPhone Sessions tab")
         sessionsApp.terminate()
 
-        // 2. Verify Batch "Allow All Routine (2)" on NeedsYouView strictly excludes Hard L2
+        // 2. Verify Batch "Allow All Routine (2)" on NeedsYouView strictly excludes Hard L2,
+        //    and top-right Voice Dispatch button remains available on non-Sessions tabs
         let needsYouApp = launchShowcase(route: "needsYou", theme: "light", locale: "en")
 
         let hardAllowBtn = needsYouApp.buttons["approval-allow-once-appr_hard_01"]
         XCTAssertTrue(ensureExists(hardAllowBtn, timeout: 8), "Hard L2 approval should appear first")
+        XCTAssertTrue(
+            needsYouApp.buttons["global-voice-dispatch-button"].exists,
+            "Top-right Voice Dispatch button must be preserved on Needs You tab"
+        )
 
         let batchApproveBtn = needsYouApp.buttons["needs-you-batch-approve-routine-button"]
         for _ in 0..<4 where !batchApproveBtn.isHittable {
@@ -1381,10 +1427,26 @@ final class NousAppUITests: XCTestCase {
         app.buttons["sidechat-done-button"].tap()
         app.terminate()
 
-        // Part B: APNs Status & Lock-Screen Interactive Categories in Settings -> Notifications
-        let settingsApp = launchShowcase(route: "settings", theme: "light", locale: "en")
+        // Part B: Single-line VPN badge in zh-Hans Settings + APNs Status & Lock-Screen Interactive Categories
+        let settingsApp = launchShowcase(route: "settings", theme: "light", locale: "zh-Hans")
+        let transportBadge = settingsApp.descendants(matching: .any)["transport-badge-pill"].firstMatch
+        for _ in 0..<4 where !transportBadge.exists {
+            scrollDown(settingsApp)
+        }
+        XCTAssertTrue(ensureExists(transportBadge, timeout: 6), "VPN transport badge pill should render in Settings Active Hub row")
+        XCTAssertLessThanOrEqual(
+            transportBadge.frame.height,
+            30.0,
+            "VPN 直连 transport badge pill must stay strictly single-line (height <= 30pt), got \(transportBadge.frame.height)pt"
+        )
+
         let notificationsRow = settingsApp.buttons["settings-notifications-row"]
-        XCTAssertTrue(ensureExists(notificationsRow, timeout: 8), "Notifications drill-down row should appear in Settings")
+        for _ in 0..<3 where !notificationsRow.isHittable {
+            let start = settingsApp.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.25))
+            let end = settingsApp.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.80))
+            start.press(forDuration: 0.01, thenDragTo: end)
+        }
+        XCTAssertTrue(ensureExists(notificationsRow, timeout: 6), "Notifications drill-down row should appear in Settings")
         notificationsRow.tap()
 
         let apnsRow = settingsApp.descendants(matching: .any)["settings-apns-status-row"]
