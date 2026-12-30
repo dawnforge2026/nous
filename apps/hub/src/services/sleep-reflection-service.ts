@@ -7,13 +7,18 @@ import {
   type NodeRecord,
 } from "@nous/core-engine";
 import {
+  bufferToFloat32,
+  computeBilingualTokenSimilarity,
   computeKnowledgeHealthReport,
+  cosineSimilarity,
   evaluateDraftQualityGate,
   isIntentionalCancellationError,
   isSafeAutoApplicableSkillPatch,
   mineReflectionClusters,
   normalizeReflectionInvariantMarkdown,
   redactSecrets,
+  type ExistingInvariantSummary,
+  type ExistingMemoryCardSummary,
   type KnowledgeRepoDiagnosticReport,
   type ReflectionCluster,
   type ReflectionMemoryUtilityEntry,
@@ -36,11 +41,18 @@ import {
   type SkillDraftQualityReport,
 } from "@nous/protocol";
 import type { EnrichedSkillDraft, HubContext } from "../context.js";
-import { matchesUserMemoryOrCorrectionCue } from "./memory-consolidator.js";
+import {
+  isSyntheticOrAutomatedPrompt,
+  matchesExplicitUserCorrectionCue,
+} from "./memory-consolidator.js";
 
 const MS_PER_DAY = 86_400_000;
 const REFLECTION_SCHEDULER_TICK_MS = 30_000;
 const BLOATED_SKILL_BYTES = 6144;
+const VECTOR_DEDUP_EMBED_TIMEOUT_MS = 2500;
+const MAX_PROMPT_INVARIANTS = 20;
+const MAX_PROMPT_MEMORY_CARDS = 8;
+const MAX_VECTOR_COMPARE_ITEMS = 24;
 
 export interface ReflectionSynthesizedCandidate {
   kind: SkillDraftKind;
@@ -139,13 +151,75 @@ function parseReflectionCandidateJson(rawText: string): ReflectionSynthesizedCan
   };
 }
 
+function extractToolCallContextCue(payload: Record<string, unknown>): string | undefined {
+  const input =
+    payload.input && typeof payload.input === "object" && !Array.isArray(payload.input)
+      ? (payload.input as Record<string, unknown>)
+      : null;
+  if (!input) return undefined;
+  const candidateKeys = [
+    "command",
+    "cmd",
+    "CommandLine",
+    "path",
+    "file_path",
+    "filePath",
+    "Path",
+    "url",
+    "target",
+    "query",
+  ];
+  for (const k of candidateKeys) {
+    const val = input[k];
+    if (typeof val === "string" && val.trim()) {
+      const clean = redactSecrets(val)
+        .replace(/(?:\/Users\/|\/home\/)[^\s:'"`]+/gi, "<user_path>")
+        .replace(/[A-Za-z]:\\Users\\[^\s:'"`]+/gi, "<user_path>")
+        .replace(/\/tmp\/[^\s:'"`]+/gi, "<tmp_path>")
+        .replace(/\s+/g, " ")
+        .trim();
+      if (clean) return clean.slice(0, 96);
+    }
+  }
+  return undefined;
+}
+
+function selectRelevantPromptMemoryCards(
+  cluster: ReflectionCluster,
+  existingMemoryCards: readonly ExistingMemoryCardSummary[],
+): ExistingMemoryCardSummary[] {
+  if (existingMemoryCards.length === 0) return [];
+  const clusterText = `${cluster.title} ${cluster.summary} ${cluster.samples.slice(0, 2).join(" ")}`;
+  const scored = existingMemoryCards.map((card) => {
+    const cardKey = `${card.scope}:${card.scope === "global" ? "" : (card.scopeId ?? "")}:${card.category}:${card.key}`;
+    const isSource = Boolean(cluster.sourceMemoryCardKey && cluster.sourceMemoryCardKey === cardKey);
+    const sim = computeBilingualTokenSimilarity(clusterText, `${card.key} ${card.summary}`);
+    const score = (isSource ? 2.0 : 0) + sim + (card.category === "pitfall" ? 0.1 : 0);
+    return { card, score };
+  });
+  scored.sort((a, b) => b.score - a.score);
+  return scored
+    .filter((item) => item.score >= 0.15)
+    .slice(0, MAX_PROMPT_MEMORY_CARDS)
+    .map((item) => item.card);
+}
+
 function buildReflectionSynthesisPrompt(
   cluster: ReflectionCluster,
   existingSkillMd: string | null,
+  context?: {
+    existingInvariants?: readonly ExistingInvariantSummary[];
+    matchingMemoryCards?: readonly ExistingMemoryCardSummary[];
+  },
 ): { systemPrompt: string; userPrompt: string } {
   const systemPrompt = [
     "You are Nous Nightly Sleep Reflection & Skill Crystallizer (L0 read-only).",
-    "Synthesize ONE clean, reusable, parameterized skill or invariant from cross-session evidence.",
+    "Synthesize ONE clean, reusable, parameterized skill or invariant from cross-session evidence — OR return {\"skip\": true}.",
+    "VALUE & LAYER DISCIPLINE (CRITICAL):",
+    "- Return {\"skip\": true} whenever existing L2 invariants or existing L4 pitfall memory cards already cover the behavior on demand.",
+    "- Return {\"skip\": true} whenever the cluster lacks concrete, generalizable, actionable value.",
+    "- Prefer {\"skip\": true} (zero drafts) over low-value, redundant, or single-bot operational restatements.",
+    "- NEVER copy a working L4 pitfall memory card into permanent L2 INVARIANTS.md (L4 JIT recall + reactive pitfall_hint already handles it with zero global prompt tax).",
     "STRICT HYGIENE RULES:",
     "- NEVER include secrets, tokens, API keys, passwords, cookies.",
     "- NEVER include host user paths (/Users/..., /home/..., C:\\Users\\...), /tmp/... paths, sess_* IDs, brain/<uuid> paths, or raw command slugs.",
@@ -174,6 +248,20 @@ function buildReflectionSynthesisPrompt(
   if (existingSkillMd) {
     lines.push("\nExisting SKILL.md to patch:");
     lines.push(redactSecrets(existingSkillMd).slice(0, 3500));
+  }
+  const existingInvariants = context?.existingInvariants ?? [];
+  if (existingInvariants.length > 0) {
+    lines.push("\nExisting L2 INVARIANTS.md rules (do NOT duplicate; return {\"skip\": true} if already covered):");
+    for (const inv of existingInvariants.slice(0, MAX_PROMPT_INVARIANTS)) {
+      lines.push(`- [${inv.id}] ${redactSecrets(inv.rule).slice(0, 180)}`);
+    }
+  }
+  const matchingMemoryCards = context?.matchingMemoryCards ?? [];
+  if (matchingMemoryCards.length > 0) {
+    lines.push("\nRelated existing L4 memory cards (if L4 already covers this on demand, return {\"skip\": true}):");
+    for (const card of matchingMemoryCards.slice(0, MAX_PROMPT_MEMORY_CARDS)) {
+      lines.push(`- [${card.scope}:${card.category}/${card.key}] ${redactSecrets(card.summary).slice(0, 180)}`);
+    }
   }
 
   return { systemPrompt, userPrompt: lines.join("\n") };
@@ -359,6 +447,135 @@ export class SleepReflectionService {
     return loaded.raw;
   }
 
+  /**
+   * Best-effort cross-lingual vector cosine dedup checks when embeddings are enabled.
+   * Strictly non-fatal on embed failure or timeout.
+   */
+  private async computeBestEffortVectorDedupSimilarities(params: {
+    candidateText: string;
+    rejectedDrafts: readonly Pick<SkillDraft, "id" | "title" | "contentMd">[];
+    existingInvariants: readonly ExistingInvariantSummary[];
+    existingMemoryCards: readonly ExistingMemoryCardSummary[];
+    vectorCache: Map<string, Float32Array>;
+  }): Promise<{
+    maxRejectedDraftSimilarity?: number;
+    maxExistingInvariantSimilarity?: number;
+    maxExistingMemorySimilarity?: number;
+  }> {
+    const embeddingClient = this.ctx.services.knowledgeIndex?.getEmbeddingClient();
+    if (!embeddingClient || !embeddingClient.isEnabled()) {
+      return {};
+    }
+
+    try {
+      const candidateVec = await embeddingClient.embedQuery(
+        redactSecrets(params.candidateText).slice(0, 2000),
+        { timeoutMs: VECTOR_DEDUP_EMBED_TIMEOUT_MS },
+      );
+      if (!candidateVec) return {};
+
+      const storedEmbeddings = this.ctx.orchestrator.listKnowledgeEmbeddings(embeddingClient.modelId);
+      const storedByChunkId = new Map<string, Float32Array>();
+      for (const emb of storedEmbeddings) {
+        if (emb.dim === candidateVec.length && emb.vecBlob.byteLength > 0) {
+          storedByChunkId.set(emb.chunkId, bufferToFloat32(emb.vecBlob));
+        }
+      }
+
+      const toEmbedKeys: string[] = [];
+      const toEmbedTexts: string[] = [];
+      const scheduleEmbed = (cacheKey: string, text: string) => {
+        if (params.vectorCache.has(cacheKey)) return;
+        if (toEmbedKeys.length >= MAX_VECTOR_COMPARE_ITEMS * 2) return;
+        toEmbedKeys.push(cacheKey);
+        toEmbedTexts.push(redactSecrets(text).slice(0, 1200));
+      };
+
+      const rejectedSlice = params.rejectedDrafts.slice(0, MAX_VECTOR_COMPARE_ITEMS);
+      for (const d of rejectedSlice) {
+        scheduleEmbed(`rej:${d.id}`, `${d.title}\n${d.contentMd.slice(0, 600)}`);
+      }
+
+      const invSlice = params.existingInvariants.slice(0, MAX_VECTOR_COMPARE_ITEMS);
+      for (const inv of invSlice) {
+        const chunkKey =
+          inv.scope && inv.scope.startsWith("bot:")
+            ? `inv:bot:${inv.scope.slice(4)}:${inv.id}`
+            : `inv:global::${inv.id}`;
+        const stored = storedByChunkId.get(chunkKey);
+        if (stored) {
+          params.vectorCache.set(`inv:${inv.scope ?? "global"}:${inv.id}`, stored);
+        } else {
+          scheduleEmbed(`inv:${inv.scope ?? "global"}:${inv.id}`, `${inv.id} ${inv.rule}`);
+        }
+      }
+
+      const pitfallCards = params.existingMemoryCards
+        .filter((c) => c.category === "pitfall")
+        .slice(0, MAX_VECTOR_COMPARE_ITEMS);
+      for (const mc of pitfallCards) {
+        const scopeId = mc.scope === "global" ? "" : (mc.scopeId ?? "");
+        const chunkKey = `mem:${mc.scope}:${scopeId}:${mc.category}:${mc.key}`;
+        const stored = storedByChunkId.get(chunkKey);
+        if (stored) {
+          params.vectorCache.set(chunkKey, stored);
+        } else {
+          scheduleEmbed(chunkKey, `${mc.key} ${mc.summary}`);
+        }
+      }
+
+      if (toEmbedTexts.length > 0) {
+        const embedded = await embeddingClient.embedTexts(toEmbedTexts, {
+          timeoutMs: VECTOR_DEDUP_EMBED_TIMEOUT_MS,
+        });
+        if (embedded && embedded.length === toEmbedKeys.length) {
+          for (let i = 0; i < toEmbedKeys.length; i += 1) {
+            params.vectorCache.set(toEmbedKeys[i]!, embedded[i]!);
+          }
+        }
+      }
+
+      let maxRejectedDraftSimilarity: number | undefined;
+      for (const d of rejectedSlice) {
+        const vec = params.vectorCache.get(`rej:${d.id}`);
+        if (!vec) continue;
+        const sim = cosineSimilarity(candidateVec, vec);
+        if (maxRejectedDraftSimilarity === undefined || sim > maxRejectedDraftSimilarity) {
+          maxRejectedDraftSimilarity = sim;
+        }
+      }
+
+      let maxExistingInvariantSimilarity: number | undefined;
+      for (const inv of invSlice) {
+        const vec = params.vectorCache.get(`inv:${inv.scope ?? "global"}:${inv.id}`);
+        if (!vec) continue;
+        const sim = cosineSimilarity(candidateVec, vec);
+        if (maxExistingInvariantSimilarity === undefined || sim > maxExistingInvariantSimilarity) {
+          maxExistingInvariantSimilarity = sim;
+        }
+      }
+
+      let maxExistingMemorySimilarity: number | undefined;
+      for (const mc of pitfallCards) {
+        const scopeId = mc.scope === "global" ? "" : (mc.scopeId ?? "");
+        const vec = params.vectorCache.get(`mem:${mc.scope}:${scopeId}:${mc.category}:${mc.key}`);
+        if (!vec) continue;
+        const sim = cosineSimilarity(candidateVec, vec);
+        if (maxExistingMemorySimilarity === undefined || sim > maxExistingMemorySimilarity) {
+          maxExistingMemorySimilarity = sim;
+        }
+      }
+
+      return {
+        ...(maxRejectedDraftSimilarity !== undefined ? { maxRejectedDraftSimilarity } : {}),
+        ...(maxExistingInvariantSimilarity !== undefined ? { maxExistingInvariantSimilarity } : {}),
+        ...(maxExistingMemorySimilarity !== undefined ? { maxExistingMemorySimilarity } : {}),
+      };
+    } catch {
+      return {};
+    }
+  }
+
   public async runReflection(
     opts: SleepReflectionRunOptions = {},
   ): Promise<SleepReflectionRunResult> {
@@ -402,28 +619,78 @@ export class SleepReflectionService {
         limit: 200,
       });
       const recentEvents = this.ctx.orchestrator.listRecentSessionEventsByKinds({
-        kinds: ["tool_result", "user_msg"],
+        kinds: ["tool_call", "tool_start", "tool_result", "tool_end", "user_msg"],
         sinceMs: windowStart,
         untilMs: windowEnd,
-        limit: 1200,
+        limit: 1600,
       });
 
       const toolErrorsBySession: ReflectionToolErrorEntry[] = [];
       const userCorrectionsBySession: ReflectionUserCorrectionEntry[] = [];
       const promptsBySession = new Map<string, string[]>();
 
-      for (const ev of recentEvents) {
-        if (ev.kind === "tool_result") {
-          if (ev.payload.isError !== true) continue;
-          const rawOut = typeof ev.payload.output === "string" ? ev.payload.output : "";
-          if (!rawOut.trim() || isIntentionalCancellationError(rawOut, ev.payload)) continue;
-          toolErrorsBySession.push({
-            sessionId: ev.sessionId,
-            botId: ev.botId,
-            toolName: typeof ev.payload.name === "string" ? ev.payload.name : undefined,
-            errorText: redactSecrets(rawOut),
-            createdAt: ev.createdAt,
-          });
+      // Replay in chronological order so tool_call context and subsequent in-turn recovery are accurately linked
+      const chronologicalEvents = [...recentEvents].reverse();
+      const callMetaByTurnCall = new Map<string, { toolName?: string; contextCue?: string }>();
+      const pendingTurnErrors = new Map<string, ReflectionToolErrorEntry[]>();
+
+      for (const ev of chronologicalEvents) {
+        const turnKey = `${ev.sessionId}:${ev.turnIndex}`;
+        if (ev.kind === "tool_call" || ev.kind === "tool_start") {
+          const callId = typeof ev.payload.callId === "string" ? ev.payload.callId.trim() : "";
+          const toolName =
+            typeof ev.payload.name === "string"
+              ? ev.payload.name
+              : typeof ev.payload.toolName === "string"
+                ? ev.payload.toolName
+                : undefined;
+          const contextCue = extractToolCallContextCue(ev.payload);
+          if (callId) {
+            callMetaByTurnCall.set(`${turnKey}:${callId}`, { toolName, contextCue });
+          }
+          if (toolName) {
+            callMetaByTurnCall.set(`${turnKey}:last:${toolName}`, { toolName, contextCue });
+          }
+        } else if (ev.kind === "tool_result" || ev.kind === "tool_end") {
+          if (ev.payload.isError === true) {
+            const rawOut = typeof ev.payload.output === "string" ? ev.payload.output : "";
+            if (!rawOut.trim() || isIntentionalCancellationError(rawOut, ev.payload)) continue;
+            const callId = typeof ev.payload.callId === "string" ? ev.payload.callId.trim() : "";
+            const rawToolName =
+              typeof ev.payload.name === "string"
+                ? ev.payload.name
+                : typeof ev.payload.toolName === "string"
+                  ? ev.payload.toolName
+                  : undefined;
+            const callMeta =
+              (callId ? callMetaByTurnCall.get(`${turnKey}:${callId}`) : undefined) ??
+              (rawToolName ? callMetaByTurnCall.get(`${turnKey}:last:${rawToolName}`) : undefined);
+            const entry: ReflectionToolErrorEntry = {
+              sessionId: ev.sessionId,
+              botId: ev.botId,
+              toolName: rawToolName ?? callMeta?.toolName,
+              errorText: redactSecrets(rawOut),
+              ...(callMeta?.contextCue ? { contextCue: callMeta.contextCue } : {}),
+              recoveredInTurn: false,
+              createdAt: ev.createdAt,
+            };
+            toolErrorsBySession.push(entry);
+            let turnErrs = pendingTurnErrors.get(turnKey);
+            if (!turnErrs) {
+              turnErrs = [];
+              pendingTurnErrors.set(turnKey, turnErrs);
+            }
+            turnErrs.push(entry);
+          } else {
+            // A subsequent successful tool call in the same turn indicates recovery
+            const priorErrs = pendingTurnErrors.get(turnKey);
+            if (priorErrs && priorErrs.length > 0) {
+              for (const errEntry of priorErrs) {
+                errEntry.recoveredInTurn = true;
+              }
+              pendingTurnErrors.delete(turnKey);
+            }
+          }
         } else if (ev.kind === "user_msg") {
           const text =
             typeof ev.payload.text === "string"
@@ -432,14 +699,19 @@ export class SleepReflectionService {
                 ? ev.payload.userPrompt
                 : "";
           const clean = redactSecrets(text).trim();
-          if (!clean) continue;
+          if (!clean || isSyntheticOrAutomatedPrompt(clean)) continue;
           let list = promptsBySession.get(ev.sessionId);
           if (!list) {
             list = [];
             promptsBySession.set(ev.sessionId, list);
           }
           if (list.length < 10) list.push(clean);
-          if (matchesUserMemoryOrCorrectionCue(clean)) {
+          // Exclude delegated child sessions and sidechat sessions from repeated human correction mining
+          if (
+            ev.parentSessionId == null &&
+            ev.edgeKind !== "sidechat" &&
+            matchesExplicitUserCorrectionCue(clean)
+          ) {
             userCorrectionsBySession.push({
               sessionId: ev.sessionId,
               botId: ev.botId,
@@ -457,6 +729,9 @@ export class SleepReflectionService {
       });
       const memUtilities = this.ctx.orchestrator.getKnowledgeItemUtilities({ itemKind: "memory" });
       const utilByKey = new Map(memUtilities.map((u) => [u.itemKey, u]));
+      const attrSessionsByKey = this.ctx.orchestrator.listKnowledgeAttributionSessionIdsByItemKey({
+        itemKind: "memory",
+      });
       const memoryCardsWithUtility: ReflectionMemoryUtilityEntry[] = allCards.map((card) => {
         const cardKey = buildMemoryCardStatKey(card.scope, card.scopeId, card.category, card.key);
         const util = utilByKey.get(cardKey);
@@ -467,12 +742,34 @@ export class SleepReflectionService {
           errorPrevented: util?.errorPrevented ?? 0,
           userCorrected: util?.userCorrected ?? 0,
           lastUsedAt: util?.lastUsedAt ?? card.lastHitAt ?? null,
+          sessionIds: attrSessionsByKey.get(cardKey) ?? [],
         };
       });
+
+      const indexableKnowledge = this.ctx.knowledge.listAllIndexableKnowledgeEntries({
+        includeExternalSkills: false,
+      });
+      const existingInvariants: ExistingInvariantSummary[] = indexableKnowledge.invariants.map(
+        (item) => ({
+          id: item.entry.id,
+          rule: item.entry.rule,
+          scope: item.scope === "bot" && item.scopeId ? `bot:${item.scopeId}` : item.scope,
+        }),
+      );
+      const existingMemoryCards: ExistingMemoryCardSummary[] = allCards.map((c) => ({
+        scope: c.scope,
+        scopeId: c.scopeId,
+        category: c.category,
+        key: c.key,
+        summary: c.summary,
+      }));
 
       const existingSkills = this.ctx.knowledge.listSkillIndex();
       const existingDrafts = this.ctx.orchestrator.listSkillDrafts();
       const rejectedDrafts = existingDrafts.filter((d) => d.status === "rejected");
+      const blockingDrafts = existingDrafts.filter(
+        (d) => d.status === "rejected" || d.status === "proposed",
+      );
 
       // 2. Deterministic 0-LLM cross-session cluster mining
       const mined = mineReflectionClusters({
@@ -483,7 +780,8 @@ export class SleepReflectionService {
         userCorrectionsBySession,
         memoryCardsWithUtility,
         existingSkills,
-        rejectedDrafts,
+        existingInvariants,
+        rejectedDrafts: blockingDrafts,
       });
 
       const actionableClusters = mined.clusters.filter((c) => c.suggestedDraftKind !== "prune");
@@ -549,6 +847,7 @@ export class SleepReflectionService {
       const rejectedCandidates: SleepReflectionRejectedCandidate[] = [];
       const previewCandidates: NonNullable<SleepReflectionRunResult["previewCandidates"]> = [];
       const activeDraftsPool = [...existingDrafts];
+      const runVectorCache = new Map<string, Float32Array>();
 
       let draftsProposed = 0;
       let draftsRejectedByGate = 0;
@@ -568,9 +867,14 @@ export class SleepReflectionService {
           ? this.loadExistingManagedSkillMd(cluster.targetSkillName, clusterBotSlug)
           : null;
 
+        const matchingMemoryCards = selectRelevantPromptMemoryCards(cluster, existingMemoryCards);
         const { systemPrompt, userPrompt } = buildReflectionSynthesisPrompt(
           cluster,
           existingSkillMd,
+          {
+            existingInvariants,
+            matchingMemoryCards,
+          },
         );
 
         let candidate: ReflectionSynthesizedCandidate | null = null;
@@ -638,6 +942,15 @@ export class SleepReflectionService {
               )
             : candidate.contentMd;
 
+        // Best-effort vector cosine dedup similarities when embeddings are enabled (non-fatal)
+        const vectorSims = await this.computeBestEffortVectorDedupSimilarities({
+          candidateText: `${candidate.title}\n${effectiveContentMd}`,
+          rejectedDrafts,
+          existingInvariants,
+          existingMemoryCards,
+          vectorCache: runVectorCache,
+        });
+
         // Gate 1..5 automated quality & Shadow Replay eval
         const qualityReport = evaluateDraftQualityGate({
           kind: candidate.kind,
@@ -648,6 +961,15 @@ export class SleepReflectionService {
           existingSkillMd: effectiveExistingSkillMd,
           existingSkills,
           existingDrafts: activeDraftsPool,
+          existingInvariants,
+          existingMemoryCards,
+          clusterFingerprint: cluster.fingerprint,
+          sourceMemoryCardKey: cluster.sourceMemoryCardKey,
+          allowMemoryPromotionInvariant: Boolean(
+            cluster.kind === "mature_pitfall_promotion" &&
+              cluster.suggestedDraftKind === "invariant",
+          ),
+          ...vectorSims,
           sourceSessions: cluster.sessionIds,
           sourcePrompts,
           unrelatedPrompts,

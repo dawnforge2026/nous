@@ -6,6 +6,7 @@ import {
   resolveChannelRoute,
 } from "@nous/channel-sdk";
 import {
+  buildMemoryCardStatKey,
   CONTROL_OUTBOX_MAX_ATTEMPTS,
   GuardrailError,
   isPermanentCronTriggerError,
@@ -16,6 +17,7 @@ import {
 } from "@nous/core-engine";
 import {
   distillSkillDraftFromFriction,
+  extractCanonicalEntities,
   extractFrictionEntries,
   findSimilarSkillOrDraft,
   hasExplicitFrictionHeading,
@@ -23,8 +25,10 @@ import {
   isTaskKillOrCancelToolCall,
   redactSecrets,
   redactUnknownPayload,
+  tokenizeBilingualText,
 } from "@nous/knowledge";
 import {
+  compileSafeRegex,
   EXTERNAL_DELEGATION_SUMMARY_MAX_CHARS,
   isNousHubMcpServerName,
   isReservedMcpServerName,
@@ -33,6 +37,7 @@ import {
   type CronJob,
   type InvariantEntry,
   type McpServerConfig,
+  type MemoryCardDetail,
   type OutboundResponse,
   type SessionQueueState,
 } from "@nous/protocol";
@@ -51,7 +56,10 @@ import {
   EphemeralDeltaCoalescer,
 } from "./delta-coalescer.js";
 import { extractFirstSafePullRequestUrl } from "./federation.js";
-import { matchesUserMemoryOrCorrectionCue } from "./memory-consolidator.js";
+import {
+  isSyntheticOrAutomatedPrompt,
+  matchesExplicitUserCorrectionCue,
+} from "./memory-consolidator.js";
 import {
   buildSidechatParentContext,
   buildSidechatSystemInstructions,
@@ -66,6 +74,131 @@ import { NodeDrainingForHandoverError, NodeNotConnectedError } from "../ws/node-
 export const MAX_LIVE_THINKING_SNAPSHOT_BYTES = 16 * 1024;
 export const MAX_LIVE_TEXT_SNAPSHOT_BYTES = 64 * 1024;
 export const WAKEUP_BUSY_DEFER_MS = 15_000;
+
+const JIT_CORROBORATION_STOPWORDS = new Set([
+  "the",
+  "and",
+  "for",
+  "with",
+  "from",
+  "that",
+  "this",
+  "into",
+  "when",
+  "what",
+  "where",
+  "which",
+  "should",
+  "must",
+  "never",
+  "always",
+  "using",
+  "after",
+  "before",
+  "about",
+  "error",
+  "file",
+  "files",
+  "code",
+  "test",
+  "tests",
+  "check",
+  "build",
+  "run",
+  "use",
+  "make",
+  "need",
+  "only",
+  "also",
+  "default",
+  "config",
+  "status",
+  "update",
+  "local",
+  "remote",
+  "value",
+  "output",
+  "input",
+  "global",
+  "project",
+  "pack",
+  "bot",
+  "memory",
+  "pitfall",
+  "preference",
+  "decision",
+]);
+
+function isJitMemoryCardCorroboratedInTurn(params: {
+  cardKey: string;
+  card?: MemoryCardDetail;
+  turnEvidenceLower: string;
+  turnEvidenceTokens: ReadonlySet<string>;
+  actionableToolErrorOutputs: readonly string[];
+}): boolean {
+  const { cardKey, card, turnEvidenceLower, turnEvidenceTokens, actionableToolErrorOutputs } = params;
+
+  // 1. Key or category/key appears directly in assistant finalText or tool call arguments
+  const keySlug = (card?.key ?? cardKey.split(":").pop() ?? "").trim().toLowerCase();
+  if (keySlug.length >= 4 && turnEvidenceLower.includes(keySlug)) {
+    return true;
+  }
+  if (card) {
+    const catKey = `${card.category}/${card.key}`.toLowerCase();
+    if (turnEvidenceLower.includes(catKey)) {
+      return true;
+    }
+
+    // 2. Error regex triggered in this turn while turn still completed cleanly (< 3 actionable errors)
+    if (actionableToolErrorOutputs.length > 0 && card.triggers?.errorRegex?.length) {
+      for (const pat of card.triggers.errorRegex) {
+        const re = compileSafeRegex(pat, "i");
+        if (re && actionableToolErrorOutputs.some((out) => re.test(out))) {
+          return true;
+        }
+      }
+    }
+
+    // 3. >= 2 distinctive entities/tokens from the card appear in finalText or tool calls/arguments
+    const distinctive = new Set<string>();
+    const addCandidate = (raw: string) => {
+      const clean = raw.trim().toLowerCase();
+      if (!clean || JIT_CORROBORATION_STOPWORDS.has(clean)) return;
+      const hasCjk = /[\u4e00-\u9fff]/.test(clean);
+      if (hasCjk ? clean.length < 2 : clean.length < 3) return;
+      if (/^\d+$/.test(clean)) return;
+      distinctive.add(clean);
+    };
+    for (const ent of card.entities ?? []) addCandidate(ent);
+    for (const kw of card.triggers?.keywords ?? []) addCandidate(kw);
+    for (const cmd of card.triggers?.commands ?? []) addCandidate(cmd);
+    for (const ent of extractCanonicalEntities(`${card.key} ${card.summary}`, 12)) {
+      const hasCjk = /[\u4e00-\u9fff]/.test(ent);
+      if (hasCjk || ent.length >= 4) {
+        addCandidate(ent);
+      }
+    }
+
+    let matchedCount = 0;
+    for (const item of distinctive) {
+      const matched =
+        item.includes(" ") ||
+        item.includes("-") ||
+        item.includes("_") ||
+        item.includes(".") ||
+        item.includes("/") ||
+        /[\u4e00-\u9fff]/.test(item)
+          ? turnEvidenceLower.includes(item)
+          : turnEvidenceTokens.has(item);
+      if (matched) {
+        matchedCount += 1;
+        if (matchedCount >= 2) return true;
+      }
+    }
+  }
+
+  return false;
+}
 
 export function broadcastWorkstreamUpdate(
   broadcastUi: HubContext["broadcastUi"],
@@ -1414,12 +1547,14 @@ export class OutboxAndEventsService implements OutboxAndEventsServiceFacade {
         const isSidechatSession = completedSess?.edgeKind === "sidechat";
         const bindings = this.ctx.orchestrator.listChannelBindingsBySession(evt.sessionId);
 
-        // 0. Closed-Loop Utility Attribution outcome update for completed turn
+        // 0. Closed-Loop Utility Attribution outcome update for completed turn (strict mode-aware semantics)
         try {
           const turnWindowEvents = this.ctx.orchestrator
             .listSessionEvents(evt.sessionId, { tail: 200 })
             .filter((e) => e.turnIndex === evt.turnIndex);
           let actionableToolErrors = 0;
+          const actionableToolErrorOutputs: string[] = [];
+          const toolCallEvidenceParts: string[] = [];
           let userPromptText = "";
           for (const te of turnWindowEvents) {
             const p =
@@ -1429,31 +1564,148 @@ export class OutboxAndEventsService implements OutboxAndEventsServiceFacade {
             if (te.kind === "user_msg") {
               if (typeof p.text === "string") userPromptText = p.text;
               else if (typeof p.userPrompt === "string") userPromptText = p.userPrompt;
+            } else if (te.kind === "tool_call" || te.kind === "tool_start") {
+              if (toolCallEvidenceParts.length < 25) {
+                const toolName =
+                  typeof p.name === "string"
+                    ? p.name
+                    : typeof p.toolName === "string"
+                      ? p.toolName
+                      : "";
+                let argsText = "";
+                if (typeof p.input === "string") {
+                  argsText = p.input.slice(0, 1200);
+                } else if (p.input !== undefined && p.input !== null) {
+                  try {
+                    argsText = JSON.stringify(p.input).slice(0, 1200);
+                  } catch {
+                    argsText = "";
+                  }
+                }
+                const part = `${toolName} ${argsText}`.trim();
+                if (part) toolCallEvidenceParts.push(part);
+              }
             } else if (te.kind === "tool_result" || te.kind === "tool_end") {
               if (p.isError === true) {
                 const rawOut = typeof p.output === "string" ? p.output : "";
                 if (!isIntentionalCancellationError(rawOut, p)) {
                   actionableToolErrors += 1;
+                  if (rawOut.trim() && actionableToolErrorOutputs.length < 20) {
+                    actionableToolErrorOutputs.push(rawOut.slice(0, 1000));
+                  }
                 }
               }
             }
           }
+
           if (actionableToolErrors < 3) {
+            // Explicit reads/loads (mcp_read, skill_load) earn helped=true on clean turns
             this.ctx.orchestrator.updateTurnAttributionOutcome({
               sessionId: evt.sessionId,
               turnIndex: evt.turnIndex,
+              injectionModes: ["mcp_read", "skill_load"],
               helped: true,
             });
+
+            // Passive injections (jit_recall, skill_route) require concrete corroborating evidence
+            const turnAttrEvents = this.ctx.orchestrator.listKnowledgeAttributionEvents({
+              sessionId: evt.sessionId,
+              turnIndex: evt.turnIndex,
+              limit: 100,
+            });
+
+            // Passive skill_route -> helped=true ONLY if this turn actually loaded that same skill
+            const loadedSkillKeys = new Set(
+              turnAttrEvents
+                .filter((e) => e.itemKind === "skill" && e.injectionMode === "skill_load")
+                .map((e) => e.itemKey),
+            );
+            const corroboratedSkillRouteKeys = [
+              ...new Set(
+                turnAttrEvents
+                  .filter(
+                    (e) =>
+                      e.itemKind === "skill" &&
+                      e.injectionMode === "skill_route" &&
+                      loadedSkillKeys.has(e.itemKey),
+                  )
+                  .map((e) => e.itemKey),
+              ),
+            ];
+            if (corroboratedSkillRouteKeys.length > 0) {
+              this.ctx.orchestrator.updateTurnAttributionOutcome({
+                sessionId: evt.sessionId,
+                turnIndex: evt.turnIndex,
+                itemKind: "skill",
+                injectionModes: ["skill_route"],
+                itemKeys: corroboratedSkillRouteKeys,
+                helped: true,
+              });
+            }
+
+            // Passive jit_recall -> helped=true ONLY with concrete corroboration in finalText, tool calls, or matched errorRegex
+            const jitRecallKeys = [
+              ...new Set(
+                turnAttrEvents
+                  .filter((e) => e.itemKind === "memory" && e.injectionMode === "jit_recall")
+                  .map((e) => e.itemKey),
+              ),
+            ];
+            if (jitRecallKeys.length > 0) {
+              const turnEvidenceText = [finalText, ...toolCallEvidenceParts].join("\n");
+              const turnEvidenceLower = turnEvidenceText.toLowerCase();
+              const turnEvidenceTokens = new Set(tokenizeBilingualText(turnEvidenceText).tokens);
+              const cardsByStatKey = new Map<string, MemoryCardDetail>();
+              for (const card of this.ctx.knowledge.memory.listCards({
+                scope: "all",
+                includeExpired: true,
+              })) {
+                cardsByStatKey.set(
+                  buildMemoryCardStatKey(card.scope, card.scopeId, card.category, card.key),
+                  card,
+                );
+              }
+              const corroboratedJitKeys = jitRecallKeys.filter((cardKey) =>
+                isJitMemoryCardCorroboratedInTurn({
+                  cardKey,
+                  card: cardsByStatKey.get(cardKey),
+                  turnEvidenceLower,
+                  turnEvidenceTokens,
+                  actionableToolErrorOutputs,
+                }),
+              );
+              if (corroboratedJitKeys.length > 0) {
+                this.ctx.orchestrator.updateTurnAttributionOutcome({
+                  sessionId: evt.sessionId,
+                  turnIndex: evt.turnIndex,
+                  itemKind: "memory",
+                  injectionModes: ["jit_recall"],
+                  itemKeys: corroboratedJitKeys,
+                  helped: true,
+                });
+              }
+            }
           }
+
           if (actionableToolErrors === 0) {
             this.ctx.orchestrator.updateTurnAttributionOutcome({
               sessionId: evt.sessionId,
               turnIndex: evt.turnIndex,
               itemKind: "pitfall_hint",
+              injectionModes: ["pitfall_hint"],
               errorPrevented: true,
+              helped: true,
             });
           }
-          if (evt.turnIndex > 1 && userPromptText && matchesUserMemoryOrCorrectionCue(userPromptText)) {
+
+          if (
+            evt.turnIndex > 1 &&
+            !isSidechatSession &&
+            !completedSess?.parentSessionId &&
+            userPromptText &&
+            !isSyntheticOrAutomatedPrompt(userPromptText) &&
+            matchesExplicitUserCorrectionCue(userPromptText)
+          ) {
             this.ctx.orchestrator.updateTurnAttributionOutcome({
               sessionId: evt.sessionId,
               turnIndex: evt.turnIndex - 1,

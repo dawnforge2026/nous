@@ -12,6 +12,7 @@ import {
 } from "@nous/protocol";
 import { computeBilingualTokenSimilarity } from "./hybrid-search.js";
 import { parseAndValidateInvariants } from "./invariants.js";
+import { hasCrossLingualTechnicalOverlap } from "./reflection-miner.js";
 import { searchKnowledgeIndex, tokenizeBilingualText, type KnowledgeSearchDocument } from "./search.js";
 import { assertNoSecrets } from "./secret-guard.js";
 import { parseAndValidateSkillMarkdown, type ParsedSkillDocument } from "./skills-loader.js";
@@ -19,10 +20,18 @@ import { parseAndValidateSkillMarkdown, type ParsedSkillDocument } from "./skill
 export const DRAFT_SKILL_BODY_MAX_BYTES = 6144;
 export const DRAFT_SKILL_BODY_WARN_BYTES = 4096;
 export const DRAFT_DEDUP_SIMILARITY_THRESHOLD = 0.78;
+export const DRAFT_INVARIANT_DEDUP_SIMILARITY_THRESHOLD = 0.72;
+export const DRAFT_VECTOR_REJECTED_IMMUNITY_THRESHOLD = 0.8;
+export const DRAFT_VECTOR_INVARIANT_DEDUP_THRESHOLD = 0.8;
+export const DRAFT_VECTOR_MEMORY_RESTATEMENT_THRESHOLD = 0.82;
 export const SHADOW_REPLAY_MIN_TP_RECALL = 0.5;
 export const SHADOW_REPLAY_MAX_FP_RATE = 0.08;
 export const SHADOW_REPLAY_MIN_UNRELATED = 10;
 export const SAFE_SKILL_PATCH_MAX_DELTA_BYTES = 600;
+
+const HARD_DENY_GUARD_TAG_RE = /\[guard:deny:(?:cmd|cmd_regex|path)=[^\]]+\]/i;
+const INVARIANT_ENTRY_LINE_RE =
+  /^-\s+\[([a-zA-Z0-9._-]+)\]\s+\(verified_at:\s*\d{4}-\d{2}-\d{2}\)\s+(.+)$/;
 
 const HARDCODED_UNIX_USER_PATH_RE = /(?:^|[\s"'`(\[{=:])\/(?:Users|home)\/[A-Za-z0-9._-]+(?:\/[^\s"'`)\]}]*)?/i;
 const HARDCODED_WIN_USER_PATH_RE = /[A-Za-z]:\\Users\\[A-Za-z0-9._-]+(?:\\[^\s"'`)\]}]*)?/i;
@@ -367,6 +376,20 @@ function promptMatchesCandidateSkill(
   return matched.score >= 5.0 && specificMatchedTerms.length >= 2;
 }
 
+export interface ExistingInvariantSummary {
+  id: string;
+  rule: string;
+  scope?: string;
+}
+
+export interface ExistingMemoryCardSummary {
+  scope: string;
+  scopeId?: string | null;
+  category: string;
+  key: string;
+  summary: string;
+}
+
 export interface EvaluateDraftQualityGateParams {
   kind: SkillDraftKind;
   title: string;
@@ -375,7 +398,22 @@ export interface EvaluateDraftQualityGateParams {
   targetSkillName?: string | null;
   existingSkillMd?: string | null;
   existingSkills?: readonly SkillIndexEntry[];
-  existingDrafts?: readonly Pick<SkillDraft, "id" | "title" | "contentMd" | "status" | "kind">[];
+  existingDrafts?: readonly Pick<
+    SkillDraft,
+    "id" | "title" | "contentMd" | "status" | "kind" | "qualityReport"
+  >[];
+  existingInvariants?: readonly ExistingInvariantSummary[];
+  existingMemoryCards?: readonly ExistingMemoryCardSummary[];
+  clusterFingerprint?: string;
+  sourceMemoryCardKey?: string;
+  /** Passed true ONLY when the miner verified userCorrected >= 2 across >= 3 distinct real sessions. */
+  allowMemoryPromotionInvariant?: boolean;
+  /** Optional vector cosine similarity against existing invariants (computed when embeddings enabled). */
+  maxExistingInvariantSimilarity?: number;
+  /** Optional vector cosine similarity against rejected drafts (computed when embeddings enabled). */
+  maxRejectedDraftSimilarity?: number;
+  /** Optional vector cosine similarity against existing memory cards (computed when embeddings enabled). */
+  maxExistingMemorySimilarity?: number;
   sourceSessions?: readonly string[];
   sourcePrompts?: readonly string[];
   unrelatedPrompts?: readonly string[];
@@ -424,21 +462,146 @@ export function evaluateDraftQualityGate(
   let dedupPassed = true;
   const candidateText = `${params.title} ${hygiene.parsedSkill?.description ?? ""} ${hygiene.parsedSkill?.body ?? params.contentMd}`.trim();
   const normalizedTitle = params.title.trim().toLowerCase();
+  const clusterFingerprint = params.clusterFingerprint?.trim() || undefined;
+  const sourceMemoryCardKey = params.sourceMemoryCardKey?.trim() || undefined;
 
   for (const draft of params.existingDrafts ?? []) {
     if (draft.status !== "rejected" && draft.status !== "proposed") continue;
+
+    // Cross-lingual stable immunity via clusterFingerprint / sourceMemoryCardKey (regardless of draft kind)
+    if (
+      clusterFingerprint &&
+      draft.qualityReport?.clusterFingerprint &&
+      draft.qualityReport.clusterFingerprint === clusterFingerprint
+    ) {
+      dedupPassed = false;
+      rejectionReasons.push(
+        draft.status === "rejected"
+          ? `dedup_rejected_fingerprint: clusterFingerprint "${clusterFingerprint}" matches previously rejected draft "${draft.title}"`
+          : `dedup_proposed_fingerprint: clusterFingerprint "${clusterFingerprint}" duplicates active proposed draft "${draft.title}"`,
+      );
+      break;
+    }
+    if (
+      sourceMemoryCardKey &&
+      draft.qualityReport?.sourceMemoryCardKey &&
+      draft.qualityReport.sourceMemoryCardKey === sourceMemoryCardKey
+    ) {
+      dedupPassed = false;
+      rejectionReasons.push(
+        draft.status === "rejected"
+          ? `dedup_rejected_source_memory: sourceMemoryCardKey "${sourceMemoryCardKey}" matches previously rejected draft "${draft.title}"`
+          : `dedup_proposed_source_memory: sourceMemoryCardKey "${sourceMemoryCardKey}" duplicates active proposed draft "${draft.title}"`,
+      );
+      break;
+    }
+
     if (draft.kind !== params.kind) continue;
     const draftText = `${draft.title} ${draft.contentMd}`.trim();
     const sim = computeBilingualTokenSimilarity(candidateText, draftText);
     const sameTitle = draft.title.trim().toLowerCase() === normalizedTitle;
-    if (sim >= DRAFT_DEDUP_SIMILARITY_THRESHOLD || sameTitle) {
+    const crossLingualOverlap = hasCrossLingualTechnicalOverlap(candidateText, draftText);
+    if (sim >= DRAFT_DEDUP_SIMILARITY_THRESHOLD || sameTitle || crossLingualOverlap) {
       dedupPassed = false;
       rejectionReasons.push(
         draft.status === "rejected"
-          ? `dedup_rejected_immunity: candidate matches previously rejected draft "${draft.title}" (sim=${sim.toFixed(2)})`
-          : `dedup_proposed_duplicate: candidate duplicates active proposed draft "${draft.title}" (sim=${sim.toFixed(2)})`,
+          ? `dedup_rejected_immunity: candidate matches previously rejected draft "${draft.title}" (sim=${sim.toFixed(2)}${crossLingualOverlap ? ", cross_lingual_entity_match" : ""})`
+          : `dedup_proposed_duplicate: candidate duplicates active proposed draft "${draft.title}" (sim=${sim.toFixed(2)}${crossLingualOverlap ? ", cross_lingual_entity_match" : ""})`,
       );
       break;
+    }
+  }
+
+  if (
+    dedupPassed &&
+    typeof params.maxRejectedDraftSimilarity === "number" &&
+    Number.isFinite(params.maxRejectedDraftSimilarity) &&
+    params.maxRejectedDraftSimilarity >= DRAFT_VECTOR_REJECTED_IMMUNITY_THRESHOLD
+  ) {
+    dedupPassed = false;
+    rejectionReasons.push(
+      `dedup_rejected_vector_immunity: vector cosine similarity to rejected draft (${params.maxRejectedDraftSimilarity.toFixed(2)} >= ${DRAFT_VECTOR_REJECTED_IMMUNITY_THRESHOLD})`,
+    );
+  }
+
+  if (dedupPassed && params.kind === "invariant") {
+    const candidateInvariantIds = new Set<string>();
+    const candidateRules: string[] = [];
+    for (const rawLine of params.contentMd.split(/\r?\n/)) {
+      const m = INVARIANT_ENTRY_LINE_RE.exec(rawLine.trim());
+      if (m?.[1] && m[2]) {
+        const rawId = m[1].trim().toLowerCase();
+        candidateInvariantIds.add(rawId);
+        const stripped = rawId.replace(/^inv-/, "");
+        if (stripped.length >= 3) candidateInvariantIds.add(stripped);
+        candidateRules.push(m[2].trim());
+      }
+    }
+    const candidateRuleText =
+      candidateRules.length > 0 ? `${params.title} ${candidateRules.join(" ")}` : candidateText;
+
+    for (const inv of params.existingInvariants ?? []) {
+      const invIdLower = inv.id.trim().toLowerCase();
+      const invSlug = invIdLower.replace(/^inv-/, "");
+      const idMatched =
+        candidateInvariantIds.has(invIdLower) ||
+        (invSlug.length >= 3 && candidateInvariantIds.has(invSlug));
+      const invText = `${inv.id} ${inv.rule}`;
+      const sim = Math.max(
+        computeBilingualTokenSimilarity(candidateRuleText, invText),
+        computeBilingualTokenSimilarity(candidateText, invText),
+      );
+      const crossLingualOverlap = hasCrossLingualTechnicalOverlap(candidateRuleText, invText);
+      if (idMatched || sim >= DRAFT_INVARIANT_DEDUP_SIMILARITY_THRESHOLD || crossLingualOverlap) {
+        dedupPassed = false;
+        rejectionReasons.push(
+          `dedup_existing_invariant: duplicates existing invariant "${inv.id}" (sim=${sim.toFixed(2)}${idMatched ? ", id_match" : ""})`,
+        );
+        break;
+      }
+    }
+
+    if (
+      dedupPassed &&
+      typeof params.maxExistingInvariantSimilarity === "number" &&
+      Number.isFinite(params.maxExistingInvariantSimilarity) &&
+      params.maxExistingInvariantSimilarity >= DRAFT_VECTOR_INVARIANT_DEDUP_THRESHOLD
+    ) {
+      dedupPassed = false;
+      rejectionReasons.push(
+        `dedup_existing_invariant_vector: vector cosine similarity to existing invariant (${params.maxExistingInvariantSimilarity.toFixed(2)} >= ${DRAFT_VECTOR_INVARIANT_DEDUP_THRESHOLD})`,
+      );
+    }
+
+    if (dedupPassed) {
+      const hasHardDenyGuard = HARD_DENY_GUARD_TAG_RE.test(params.contentMd);
+      if (!hasHardDenyGuard && !params.allowMemoryPromotionInvariant) {
+        const restatesBySourceKey = Boolean(sourceMemoryCardKey);
+        const restatesByVector =
+          typeof params.maxExistingMemorySimilarity === "number" &&
+          Number.isFinite(params.maxExistingMemorySimilarity) &&
+          params.maxExistingMemorySimilarity >= DRAFT_VECTOR_MEMORY_RESTATEMENT_THRESHOLD;
+        const matchedPitfallCard = (params.existingMemoryCards ?? []).find((mc) => {
+          if (mc.category !== "pitfall") return false;
+          const mcText = `${mc.key} ${mc.summary}`;
+          return (
+            computeBilingualTokenSimilarity(candidateRuleText, mcText) >=
+              DRAFT_DEDUP_SIMILARITY_THRESHOLD ||
+            hasCrossLingualTechnicalOverlap(candidateRuleText, mcText)
+          );
+        });
+        if (restatesBySourceKey || restatesByVector || matchedPitfallCard) {
+          dedupPassed = false;
+          const refLabel =
+            sourceMemoryCardKey ??
+            (matchedPitfallCard
+              ? `${matchedPitfallCard.category}/${matchedPitfallCard.key}`
+              : `vector_sim=${params.maxExistingMemorySimilarity?.toFixed(2)}`);
+          rejectionReasons.push(
+            `dedup_l4_pitfall_restatement: invariant restates existing L4 pitfall memory (${refLabel}) without [guard:deny:...] or cross-session correction justification`,
+          );
+        }
+      }
     }
   }
 
@@ -580,6 +743,8 @@ export function evaluateDraftQualityGate(
     sourceSessions: [...new Set((params.sourceSessions ?? []).map((s) => s.trim()).filter(Boolean))],
     ...(unifiedDiff ? { unifiedDiff } : {}),
     rejectionReasons,
+    ...(clusterFingerprint ? { clusterFingerprint } : {}),
+    ...(sourceMemoryCardKey ? { sourceMemoryCardKey } : {}),
   };
 }
 

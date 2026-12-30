@@ -2939,6 +2939,12 @@ export class CoreOrchestrator {
     return this.knowledgeV2.getKnowledgeItemUtilities(filter);
   }
 
+  public listKnowledgeAttributionSessionIdsByItemKey(
+    filter?: GetKnowledgeItemUtilitiesFilter,
+  ): Map<string, string[]> {
+    return this.knowledgeV2.listKnowledgeAttributionSessionIdsByItemKey(filter);
+  }
+
   public listRecentSessionEventsByKinds(params: {
     kinds: readonly string[];
     sinceMs: number;
