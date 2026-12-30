@@ -1,0 +1,512 @@
+import type { FormEvent, ReactNode } from "react";
+import {
+  AlertTriangle,
+  Bookmark,
+  Check,
+  Copy,
+  Loader2,
+  Plus,
+  QrCode,
+  RefreshCw,
+  Server,
+  Smartphone,
+  Trash2,
+  Wifi,
+  X,
+} from "lucide-react";
+import {
+  encodePairingUri,
+  type ClientDeviceRecord,
+  type PairingTicketResponse,
+  type SavedHubBookmark,
+} from "../../lib/api.js";
+import type { LocalProfileSummary } from "../../lib/tauri-bridge.js";
+import { FederationDashboardPanel } from "../../components/FederationDashboardPanel.js";
+import { HubMaintenancePanel } from "../../components/HubMaintenancePanel.js";
+import { QrCodeSvg } from "../../components/QrCodeSvg.js";
+
+export interface HubAndFederationSettingsSectionProps {
+  hubUrl: string;
+  activeProfile: string;
+  networkKind: string;
+  urlDraft: string;
+  normalizedCurrentHub: string;
+  probingHubUrl: boolean;
+  isDesktop: boolean;
+  localProfiles: LocalProfileSummary[];
+  savedHubs: SavedHubBookmark[];
+  addingBookmark: boolean;
+  bookmarkFormSlot: ReactNode;
+  clientDevices: ClientDeviceRecord[];
+  devicesLoading: boolean;
+  deviceRevokingId: string | null;
+  pairingTicket: PairingTicketResponse | null;
+  pairingTicketBusy: boolean;
+  pairingSecondsLeft: number;
+  pairingUriCopied: boolean;
+  onChangeUrlDraft: (value: string) => void;
+  onSaveUrl: (e: FormEvent) => void | Promise<void>;
+  onConnectLocalProfile: (profile: LocalProfileSummary) => Promise<void>;
+  onToggleAddBookmark: () => void;
+  onConnectSavedHub: (bookmark: SavedHubBookmark) => Promise<void>;
+  onRemoveBookmark: (bookmark: SavedHubBookmark) => void | Promise<void>;
+  onGeneratePairingTicket: () => void | Promise<void>;
+  onRefreshClientDevices: () => void | Promise<void>;
+  onClosePairingTicket: () => void;
+  onCopyPairingUri: (uri: string) => void | Promise<void>;
+  onRevokeClientDevice: (device: ClientDeviceRecord) => void | Promise<void>;
+  onOpenSession?: (sessionId: string) => void;
+}
+
+export function HubAndFederationSettingsSection({
+  hubUrl,
+  activeProfile,
+  networkKind,
+  urlDraft,
+  normalizedCurrentHub,
+  probingHubUrl,
+  isDesktop,
+  localProfiles,
+  savedHubs,
+  addingBookmark,
+  bookmarkFormSlot,
+  clientDevices,
+  devicesLoading,
+  deviceRevokingId,
+  pairingTicket,
+  pairingTicketBusy,
+  pairingSecondsLeft,
+  pairingUriCopied,
+  onChangeUrlDraft,
+  onSaveUrl,
+  onConnectLocalProfile,
+  onToggleAddBookmark,
+  onConnectSavedHub,
+  onRemoveBookmark,
+  onGeneratePairingTicket,
+  onRefreshClientDevices,
+  onClosePairingTicket,
+  onCopyPairingUri,
+  onRevokeClientDevice,
+  onOpenSession,
+}: HubAndFederationSettingsSectionProps) {
+  return (
+    <div className="v2-settings-content" data-testid="settings-section-hub">
+      <div className="v2-settings-stack">
+        <div>
+          <h2 style={{ margin: 0, fontSize: 16, fontWeight: 650 }}>Hub 与连接</h2>
+          <p className="nous-studio-section-desc" style={{ margin: "4px 0 0" }}>
+            管理当前连接的 Nous Hub 地址、移动端扫码配对、本机多实例 Profile 与多环境快捷书签。
+          </p>
+        </div>
+
+        <section className="v2-settings-card nous-studio-card">
+          <div className="nous-studio-section-head">
+            <div className="nous-studio-section-title" style={{ fontSize: 14 }}>
+              <Server size={15} color="var(--accent-primary)" />
+              <span>当前 Hub 连接</span>
+              <span className="ui-badge mono">{activeProfile}</span>
+              {networkKind === "private_lan" && (
+                <span className="ui-badge" title="RFC1918 局域网 / Tailscale 私有网络直连">
+                  <Wifi size={11} style={{ color: "var(--accent-teal)" }} /> 局域网直连
+                </span>
+              )}
+            </div>
+          </div>
+
+          <form onSubmit={(e) => void onSaveUrl(e)} style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+            <input
+              className="ui-input mono"
+              style={{ flex: 1, minWidth: 240 }}
+              value={urlDraft}
+              onChange={(e) => onChangeUrlDraft(e.target.value)}
+            />
+            <button
+              type="submit"
+              className="ui-btn ui-btn-primary ui-btn-sm"
+              disabled={probingHubUrl || urlDraft.trim().replace(/\/$/, "") === normalizedCurrentHub}
+            >
+              {probingHubUrl ? "探测连接中..." : "探测并切换"}
+            </button>
+          </form>
+
+          <div style={{ fontSize: 12, color: "var(--text-muted)" }}>
+            切换前会先静默探测目标 Hub 连通性，地址不可达时自动保留当前在线连接与认证 Token。
+          </div>
+
+          {networkKind === "public_http" && (
+            <div
+              style={{
+                fontSize: 12,
+                color: "var(--status-warn)",
+                display: "flex",
+                alignItems: "flex-start",
+                gap: 6,
+              }}
+            >
+              <AlertTriangle size={14} style={{ flexShrink: 0, marginTop: 2 }} />
+              <span>当前使用公网明文 HTTP 连接远端 Hub，建议启用 HTTPS 反向代理或通过 Tailscale 隧道访问。</span>
+            </div>
+          )}
+
+          {isDesktop && localProfiles.length > 0 && (
+            <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", paddingTop: 6, borderTop: "1px solid var(--border-hairline)" }}>
+              <span style={{ fontSize: 12, color: "var(--text-muted)" }}>本机 Profile：</span>
+              {localProfiles.map((p) => {
+                const isActive = p.profile === activeProfile && p.hubUrl === hubUrl;
+                return (
+                  <button
+                    key={p.profile}
+                    type="button"
+                    aria-pressed={isActive}
+                    className={`ui-btn ui-btn-xs ${isActive ? "ui-btn-selected" : "ui-btn-subtle"}`}
+                    onClick={() => void onConnectLocalProfile(p)}
+                  >
+                    {p.profile} ({p.hubUrl})
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
+          <div style={{ borderTop: "1px solid var(--border-hairline)", paddingTop: 12, display: "flex", flexDirection: "column", gap: 8 }}>
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+              <div style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12.5, fontWeight: 600, color: "var(--text-secondary)" }}>
+                <Bookmark size={13} />
+                <span>已保存 Hub 书签 ({savedHubs.length})</span>
+              </div>
+              <button
+                type="button"
+                className={`ui-btn ui-btn-xs ${addingBookmark ? "ui-btn-selected" : "ui-btn-subtle"}`}
+                onClick={onToggleAddBookmark}
+              >
+                <Plus size={12} />
+                <span>{addingBookmark ? "收起" : "新增书签"}</span>
+              </button>
+            </div>
+
+            {addingBookmark && bookmarkFormSlot}
+
+            {savedHubs.length > 0 && (
+              <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                {savedHubs.map((bm) => {
+                  const isCurrent = bm.hubUrl === hubUrl;
+                  return (
+                    <div
+                      key={bm.id}
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: 10,
+                        padding: "8px 10px",
+                        borderRadius: "var(--radius-sm)",
+                        background: isCurrent ? "var(--bg-active)" : "var(--bg-subtle)",
+                        border: "1px solid var(--border-hairline)",
+                      }}
+                    >
+                      <div style={{ minWidth: 0 }}>
+                        <div style={{ fontSize: 12.5, fontWeight: 600, display: "flex", alignItems: "center", gap: 6 }}>
+                          <span>{bm.name}</span>
+                          {isCurrent && <span className="ui-badge ui-badge-ok">当前连接</span>}
+                        </div>
+                        <div className="mono" style={{ fontSize: 11.5, color: "var(--text-muted)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                          {bm.hubUrl}
+                        </div>
+                      </div>
+                      <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+                        {!isCurrent && (
+                          <button
+                            type="button"
+                            className="ui-btn ui-btn-subtle ui-btn-xs"
+                            onClick={() => void onConnectSavedHub(bm)}
+                          >
+                            切换
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          className="ui-btn ui-btn-danger-ghost ui-btn-xs"
+                          aria-label={`删除书签 ${bm.name}`}
+                          onClick={() => void onRemoveBookmark(bm)}
+                        >
+                          <Trash2 size={12} />
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        </section>
+
+        {/* Mobile Devices & QR Pairing (Craft 3.0 4-Plane card) */}
+        <section data-testid="mobile-devices-panel" className="v2-settings-card nous-studio-card">
+          <div className="nous-studio-section-head">
+            <div className="nous-studio-section-title" style={{ fontSize: 14, flexWrap: "wrap" }}>
+              <Smartphone size={15} color="var(--accent-primary)" />
+              <span>移动端设备与扫码配对</span>
+              <span className="ui-badge mono">
+                {clientDevices.filter((d) => d.status === "active").length} 台已配对
+              </span>
+            </div>
+            <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+              <button
+                type="button"
+                data-testid="pair-mobile-device-btn"
+                className="ui-btn ui-btn-primary ui-btn-xs"
+                disabled={pairingTicketBusy || !hubUrl}
+                onClick={() => void onGeneratePairingTicket()}
+              >
+                {pairingTicketBusy ? (
+                  <Loader2 size={12} className="nous-spin" />
+                ) : (
+                  <QrCode size={12} />
+                )}
+                <span>配对移动端设备</span>
+              </button>
+              <button
+                type="button"
+                data-testid="refresh-mobile-devices-btn"
+                className="ui-btn ui-btn-subtle ui-btn-xs"
+                disabled={devicesLoading || !hubUrl}
+                onClick={() => void onRefreshClientDevices()}
+              >
+                {devicesLoading ? (
+                  <Loader2 size={12} className="nous-spin" />
+                ) : (
+                  <RefreshCw size={12} />
+                )}
+                <span>刷新</span>
+              </button>
+            </div>
+          </div>
+
+          <div style={{ fontSize: 12, color: "var(--text-muted)", lineHeight: 1.5 }}>
+            通过 60 秒一次性 Ed25519 二维码凭据配对原生移动端客户端。每台设备拥有独立作用域凭据，支持随时即时吊销。
+          </div>
+
+          {pairingTicket && (() => {
+            const pairingUri = encodePairingUri(pairingTicket.qrPayload);
+            const hasRelay = Boolean(pairingTicket.qrPayload.relay);
+            const expired = pairingSecondsLeft <= 0;
+            return (
+              <div
+                data-testid="mobile-pairing-modal"
+                style={{
+                  border: "1px solid var(--border-strong)",
+                  borderRadius: "var(--radius-md)",
+                  padding: 16,
+                  background: "var(--bg-subtle)",
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 12,
+                }}
+              >
+                <div
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 8,
+                    flexWrap: "wrap",
+                  }}
+                >
+                  <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                    <strong style={{ fontSize: 13 }}>使用 Nous 移动端扫码配对</strong>
+                    <span
+                      data-testid="mobile-pairing-mode-badge"
+                      data-mode={hasRelay ? "relay" : "direct"}
+                      className={`ui-badge mono ${hasRelay ? "ui-badge-ok" : ""}`}
+                    >
+                      {hasRelay ? "直连 + 中继" : "仅局域网直连"}
+                    </span>
+                    <span
+                      data-testid="mobile-pairing-countdown"
+                      className="ui-badge mono"
+                      style={{
+                        color: expired ? "var(--status-danger)" : undefined,
+                      }}
+                    >
+                      {expired ? "已过期" : `有效期剩余 ${pairingSecondsLeft}s`}
+                    </span>
+                  </div>
+                  <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                    <button
+                      type="button"
+                      className="ui-btn ui-btn-subtle ui-btn-xs"
+                      disabled={pairingTicketBusy}
+                      onClick={() => void onGeneratePairingTicket()}
+                    >
+                      <RefreshCw size={12} />
+                      <span>重新生成</span>
+                    </button>
+                    <button
+                      type="button"
+                      aria-label="关闭配对二维码"
+                      className="ui-btn ui-btn-ghost ui-btn-xs"
+                      onClick={onClosePairingTicket}
+                    >
+                      <X size={13} />
+                    </button>
+                  </div>
+                </div>
+
+                <div
+                  style={{
+                    display: "flex",
+                    gap: 16,
+                    alignItems: "center",
+                    flexWrap: "wrap",
+                  }}
+                >
+                  <div style={{ opacity: expired ? 0.35 : 1, flexShrink: 0 }}>
+                    <QrCodeSvg value={pairingUri} sizePx={248} />
+                  </div>
+                  <div
+                    style={{
+                      flex: "1 1 240px",
+                      minWidth: 0,
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: 8,
+                      fontSize: 12,
+                    }}
+                  >
+                    <div>
+                      <span style={{ color: "var(--text-muted)" }}>实例 / 网络边界：</span>
+                      <code className="mono">
+                        {pairingTicket.qrPayload.profile} ({pairingTicket.qrPayload.networkBoundary})
+                      </code>
+                    </div>
+                    <div>
+                      <span style={{ color: "var(--text-muted)" }}>直连地址：</span>
+                      <code className="mono" style={{ wordBreak: "break-all" }}>
+                        {pairingTicket.qrPayload.directUrls.join(", ") || hubUrl}
+                      </code>
+                    </div>
+                    <div>
+                      <span style={{ color: "var(--text-muted)" }}>中继通道：</span>
+                      <code className="mono" style={{ wordBreak: "break-all" }}>
+                        {pairingTicket.qrPayload.relay
+                          ? pairingTicket.qrPayload.relay.url
+                          : "未启用（仅局域网直连）"}
+                      </code>
+                    </div>
+                    <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+                      <input
+                        data-testid="mobile-pairing-uri-input"
+                        readOnly
+                        className="ui-input mono"
+                        style={{ fontSize: 11, flex: 1, minWidth: 0 }}
+                        value={pairingUri}
+                        onFocus={(e) => e.currentTarget.select()}
+                      />
+                      <button
+                        type="button"
+                        data-testid="mobile-pairing-copy-btn"
+                        className={`ui-btn ui-btn-xs ${pairingUriCopied ? "ui-btn-selected" : "ui-btn-subtle"}`}
+                        onClick={() => void onCopyPairingUri(pairingUri)}
+                      >
+                        {pairingUriCopied ? <Check size={12} /> : <Copy size={12} />}
+                        <span>{pairingUriCopied ? "已复制" : "复制 URI"}</span>
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            );
+          })()}
+
+          {clientDevices.length === 0 ? (
+            <div
+              data-testid="mobile-devices-empty"
+              style={{
+                fontSize: 12,
+                color: "var(--text-muted)",
+                padding: "10px 12px",
+                borderRadius: "var(--radius-sm)",
+                border: "1px dashed var(--border-hairline)",
+              }}
+            >
+              暂未配对任何移动端设备。点击「配对移动端设备」生成配对二维码。
+            </div>
+          ) : (
+            <div
+              data-testid="mobile-devices-list"
+              style={{ display: "flex", flexDirection: "column", gap: 6 }}
+            >
+              {clientDevices.map((dev) => (
+                <div
+                  key={dev.deviceId}
+                  data-testid={`mobile-device-row-${dev.deviceId}`}
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 8,
+                    padding: "8px 10px",
+                    borderRadius: "var(--radius-sm)",
+                    border: "1px solid var(--border-hairline)",
+                    fontSize: 12,
+                    flexWrap: "wrap",
+                  }}
+                >
+                  <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
+                    <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                      <strong>{dev.label}</strong>
+                      <span className="ui-badge mono">{dev.platform}</span>
+                      <span
+                        data-testid={`mobile-device-status-${dev.deviceId}`}
+                        data-status={dev.status}
+                        className={`ui-badge mono ${dev.status === "active" ? "ui-badge-ok" : ""}`}
+                      >
+                        {dev.status === "active" ? "活跃" : "已吊销"}
+                      </span>
+                      <code className="mono" style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                        {dev.deviceId}
+                      </code>
+                    </div>
+                    <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                      最近活跃：
+                      {dev.lastSeenAt
+                        ? new Date(dev.lastSeenAt).toLocaleString()
+                        : "从未上线"}
+                    </div>
+                  </div>
+                  {dev.status === "active" && (
+                    <button
+                      type="button"
+                      data-testid={`revoke-device-btn-${dev.deviceId}`}
+                      className="ui-btn ui-btn-subtle ui-btn-xs"
+                      disabled={deviceRevokingId === dev.deviceId}
+                      onClick={() => void onRevokeClientDevice(dev)}
+                    >
+                      {deviceRevokingId === dev.deviceId ? (
+                        <Loader2 size={12} className="nous-spin" />
+                      ) : (
+                        <Trash2 size={12} />
+                      )}
+                      <span>吊销</span>
+                    </button>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+        </section>
+
+        {/* Hub Maintenance & Live Drain Mode Deck */}
+        <HubMaintenancePanel hubUrl={hubUrl} onOpenSession={onOpenSession} />
+
+        {/* Cross-Hub Federation Observability Dashboard */}
+        <FederationDashboardPanel
+          hubUrl={hubUrl}
+          onOpenSession={onOpenSession}
+          variant="settings"
+        />
+      </div>
+    </div>
+  );
+}

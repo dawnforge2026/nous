@@ -1,0 +1,288 @@
+/* ============================================================================
+ * studios-craft3.css — Nous Craft 3.0 secondary surface & Mobile CUA styles
+ * Reuses Craft 3.0 tokens from index.css (4-Plane Warm Alabaster Light / Obsidian Dark).
+ * Never modifies index.css. Supports [data-density="compact"] seamlessly.
+ * ============================================================================ */
+
+:root {
+  --studio-pad: var(--space-4, 16px);
+  --studio-gap: var(--space-3, 12px);
+  --studio-card-pad: var(--space-4, 16px);
+  --studio-radius: var(--radius-md, 10px);
+}
+
+:root[data-density="compact"],
+[data-density="compact"] {
+  --studio-pad: var(--space-3, 12px);
+  --studio-gap: var(--space-2, 8px);
+  --studio-card-pad: var(--space-3, 12px);
+}
+
+/* Soft neutral secondary button / pill primitive (Craft 3.0 companion to .ui-btn-selected) */
+.ui-btn-subtle {
+  background: var(--bg-subtle);
+  border-color: var(--border-hairline);
+  color: var(--text-secondary);
+}
+
+.ui-btn-subtle:hover:not(:disabled) {
+  background: var(--bg-hover);
+  border-color: var(--border-strong);
+  color: var(--text-primary);
+}
+
+.ui-btn-subtle:disabled {
+  background: var(--bg-subtle);
+  border-color: var(--border-hairline);
+  color: var(--text-muted);
+  opacity: 0.72;
+  cursor: not-allowed;
+}
+
+/* Craft 3.0 Segmented Control (Desktop CUA | Mobile CUA, Studio Mode Switchers) */
+.nous-segmented {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: var(--radius-sm, 6px);
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-hairline);
+}
+
+.nous-segmented-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 10px;
+  border-radius: calc(var(--radius-sm, 6px) - 1px);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: var(--font-size-xs, 11px);
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition:
+    background-color var(--duration-fast, 120ms) var(--ease-out-expo, ease),
+    color var(--duration-fast, 120ms) var(--ease-out-expo, ease),
+    border-color var(--duration-fast, 120ms) var(--ease-out-expo, ease),
+    box-shadow var(--duration-fast, 120ms) var(--ease-out-expo, ease);
+}
+
+.nous-segmented-btn:hover:not(:disabled):not([data-active="true"]) {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.nous-segmented-btn[data-active="true"] {
+  background: var(--bg-elevated);
+  border-color: var(--border-hairline);
+  color: var(--text-primary);
+  font-weight: 600;
+  box-shadow: var(--shadow-xs);
+}
+
+/* Craft 3.0 4-Plane Studio Section Card */
+.nous-studio-card {
+  background: var(--bg-surface);
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--studio-radius);
+  padding: var(--studio-card-pad);
+  box-shadow: var(--shadow-xs);
+  display: flex;
+  flex-direction: column;
+  gap: var(--studio-gap);
+  min-width: 0;
+}
+
+.nous-studio-section-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.nous-studio-section-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: var(--font-size-base, 13px);
+  font-weight: 650;
+  color: var(--text-primary);
+  letter-spacing: -0.01em;
+}
+
+.nous-studio-section-desc {
+  font-size: var(--font-size-sm, 12px);
+  color: var(--text-secondary);
+  line-height: 1.5;
+  margin-top: 2px;
+}
+
+/* De-jargonized field labels + subtle power-user technical tags */
+.nous-field-label-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.nous-field-tech-tag {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-hairline);
+  color: var(--text-muted);
+  font-weight: 500;
+}
+
+.nous-field-hint {
+  font-size: var(--font-size-xs, 11px);
+  color: var(--text-muted);
+  line-height: 1.45;
+}
+
+/* ============================================================================
+ * Mobile CUA Visual Control Deck (Responsive 3-Region Layout)
+ * ============================================================================ */
+.nous-mobile-cua-deck {
+  display: grid;
+  grid-template-columns: minmax(250px, 300px) minmax(0, 1fr) minmax(260px, 330px);
+  gap: var(--studio-gap);
+  align-items: start;
+  min-width: 0;
+}
+
+@media (max-width: 1180px) {
+  .nous-mobile-cua-deck {
+    grid-template-columns: minmax(250px, 300px) minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 860px) {
+  .nous-mobile-cua-deck {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.nous-mobile-cua-stage {
+  background: var(--bg-surface);
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--studio-radius);
+  padding: var(--studio-card-pad);
+  display: flex;
+  flex-direction: column;
+  gap: var(--studio-gap);
+  min-width: 0;
+  box-shadow: var(--shadow-xs);
+}
+
+.nous-mobile-cua-viewport {
+  position: relative;
+  width: 100%;
+  min-height: 360px;
+  border-radius: var(--radius-md, 10px);
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-subtle);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 14px;
+  overflow: auto;
+}
+
+.nous-mobile-cua-phone-frame {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  max-width: 340px;
+  width: 100%;
+  border-radius: var(--radius-lg, 14px);
+  border: 2px solid var(--border-strong);
+  background: var(--bg-canvas);
+  box-shadow: var(--shadow-md);
+  overflow: hidden;
+  line-height: 0;
+}
+
+.nous-mobile-cua-canvas {
+  display: block;
+  width: 100%;
+  height: auto;
+  max-height: 560px;
+  object-fit: contain;
+  user-select: none;
+  cursor: crosshair;
+}
+
+.nous-mobile-cua-hw-bar {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm, 6px);
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-hairline);
+}
+
+.nous-mobile-cua-device-card {
+  width: 100%;
+  text-align: left;
+  padding: 9px 10px;
+  border-radius: var(--radius-sm, 6px);
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-canvas);
+  color: var(--text-primary);
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  transition:
+    background-color var(--duration-fast, 120ms) var(--ease-out-expo, ease),
+    border-color var(--duration-fast, 120ms) var(--ease-out-expo, ease);
+}
+
+.nous-mobile-cua-device-card:hover {
+  background: var(--bg-hover);
+  border-color: var(--border-strong);
+}
+
+.nous-mobile-cua-device-card[data-selected="true"] {
+  background: var(--accent-soft);
+  border-color: color-mix(in srgb, var(--accent-primary) 36%, transparent);
+}
+
+.nous-mobile-cua-node-row {
+  width: 100%;
+  text-align: left;
+  padding: 6px 8px;
+  border-radius: var(--radius-sm, 6px);
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-canvas);
+  color: var(--text-primary);
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: var(--font-size-xs, 11px);
+}
+
+.nous-mobile-cua-node-row:hover {
+  background: var(--bg-hover);
+}
+
+.nous-mobile-cua-node-row[data-selected="true"] {
+  background: var(--accent-soft);
+  border-color: color-mix(in srgb, var(--accent-primary) 36%, transparent);
+  color: var(--accent-primary);
+}

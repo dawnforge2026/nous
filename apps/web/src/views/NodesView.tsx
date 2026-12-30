@@ -24,6 +24,7 @@ import {
   X,
 } from "lucide-react";
 import "../styles/views-v2.css";
+import "../styles/studios-craft3.css";
 import {
   checkNodeCliVersions,
   deleteNode,
@@ -727,11 +728,11 @@ export function NodesView({
                       {onOpenCuaForNode && (
                         <button
                           type="button"
-                          className="ui-btn ui-btn-primary ui-btn-xs"
+                          className="ui-btn ui-btn-selected ui-btn-xs"
                           data-testid={`node-open-cua-btn-${node.id}`}
                           disabled={!online}
                           onClick={() => onOpenCuaForNode(node.id)}
-                          title={online ? "打开该节点的远程桌面 CUA 控制台" : "节点离线，无法打开远程桌面 CUA"}
+                          title={online ? "打开该节点的远程桌面 / 移动设备 CUA 控制台" : "节点离线，无法打开 CUA 控制台"}
                           style={{ whiteSpace: "nowrap" }}
                         >
                           <Monitor size={12} />

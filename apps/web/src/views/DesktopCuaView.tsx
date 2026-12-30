@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 import {
   AlertTriangle,
@@ -21,11 +21,21 @@ import {
   RefreshCw,
   ShieldAlert,
   ShieldCheck,
+  Smartphone,
   Terminal,
   Type,
   XCircle,
 } from "lucide-react";
 import "../styles/views-v2.css";
+import "../styles/studios-craft3.css";
+import { computeOverlayLabelTypography } from "../lib/mobile-cua-api.js";
+
+const LazyMobileCuaDeck = lazy(() =>
+  import("./cua/MobileCuaDeck.js").then((m) => ({ default: m.MobileCuaDeck })),
+);
+
+export type CuaControlMode = "desktop" | "mobile";
+export { computeOverlayLabelTypography };
 import {
   captureNodeComputerScreenshot,
   captureNodeComputerSnapshot,
@@ -73,6 +83,7 @@ export interface DesktopCuaViewProps {
   hubUrl: string;
   nodes: NodeSummary[];
   initialNodeId?: string;
+  initialMode?: CuaControlMode;
   isMacOverlay?: boolean;
   topBarLeftInset?: number;
   onSelectNode?: (nodeId: string) => void;
@@ -107,6 +118,7 @@ export function DesktopCuaView({
   hubUrl,
   nodes,
   initialNodeId,
+  initialMode = "desktop",
   isMacOverlay = false,
   topBarLeftInset = 0,
   onSelectNode,
@@ -122,6 +134,7 @@ export function DesktopCuaView({
   initialErrorMessage = null,
 }: DesktopCuaViewProps) {
   const dragProps = macDragRegionProps(Boolean(isMacOverlay));
+  const [cuaMode, setCuaMode] = useState<CuaControlMode>(initialMode);
 
   const defaultNodeId = useMemo(() => {
     if (initialNodeId && nodes.some((n) => n.id === initialNodeId)) return initialNodeId;
@@ -373,6 +386,11 @@ export function DesktopCuaView({
     );
   }, [logicalBounds, screenshot, snapshot, selectedWindow]);
 
+  const overlayTypography = useMemo(
+    () => computeOverlayLabelTypography(overlayMetrics?.viewBoxWidth ?? 1280),
+    [overlayMetrics?.viewBoxWidth],
+  );
+
   const projectedBoxes = useMemo(() => {
     if (!logicalBounds || flattenedNodes.length === 0) return [];
     const out: Array<{
@@ -539,9 +557,46 @@ export function DesktopCuaView({
               <span>节点</span>
             </button>
           )}
-          <Monitor size={15} color="var(--accent-primary)" style={{ flexShrink: 0 }} />
-          <strong style={{ fontSize: 13.5, whiteSpace: "nowrap" }}>远程桌面 CUA 控制台</strong>
-          {capabilities && (
+          {cuaMode === "desktop" ? (
+            <Monitor size={15} color="var(--accent-primary)" style={{ flexShrink: 0 }} />
+          ) : (
+            <Smartphone size={15} color="var(--accent-primary)" style={{ flexShrink: 0 }} />
+          )}
+          <strong style={{ fontSize: 13.5, whiteSpace: "nowrap" }}>
+            {cuaMode === "desktop" ? "远程桌面 CUA 控制台" : "移动设备 CUA 控制台"}
+          </strong>
+          <div
+            className="nous-segmented"
+            role="tablist"
+            aria-label="CUA 控制模式切换"
+            data-testid="cua-mode-switcher"
+          >
+            <button
+              type="button"
+              role="tab"
+              aria-selected={cuaMode === "desktop"}
+              data-active={cuaMode === "desktop" ? "true" : "false"}
+              data-testid="cua-mode-desktop-btn"
+              className="nous-segmented-btn"
+              onClick={() => setCuaMode("desktop")}
+            >
+              <Monitor size={12} />
+              <span>Desktop CUA</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={cuaMode === "mobile"}
+              data-active={cuaMode === "mobile" ? "true" : "false"}
+              data-testid="cua-mode-mobile-btn"
+              className="nous-segmented-btn"
+              onClick={() => setCuaMode("mobile")}
+            >
+              <Smartphone size={12} />
+              <span>Mobile CUA</span>
+            </button>
+          </div>
+          {cuaMode === "desktop" && capabilities && (
             <span
               className={`ui-badge mono ${capabilities.available ? "ui-badge-ok" : "ui-badge-warn"}`}
               data-testid="cua-provider-badge"
@@ -580,7 +635,7 @@ export function DesktopCuaView({
             disabled={loadingDeck || !selectedNodeId}
             onClick={() => void loadNodeDeck(selectedNodeId, { refreshCaps: true })}
           >
-            {loadingDeck ? <Loader2 size={12} className="animate-spin" /> : <RefreshCw size={12} />}
+            {loadingDeck ? <Loader2 size={12} className="nous-spin" /> : <RefreshCw size={12} />}
             <span>刷新节点状态</span>
           </button>
         </div>
@@ -598,6 +653,28 @@ export function DesktopCuaView({
           gap: 14,
         }}
       >
+        {cuaMode === "mobile" ? (
+          <Suspense
+            fallback={
+              <div
+                className="nous-studio-card"
+                style={{ padding: 28, alignItems: "center", justifyContent: "center", color: "var(--text-muted)" }}
+              >
+                <span style={{ display: "inline-flex", alignItems: "center", gap: 8, fontSize: 12.5 }}>
+                  <Loader2 size={14} className="nous-spin" />
+                  <span>正在加载移动设备 CUA 控制台...</span>
+                </span>
+              </div>
+            }
+          >
+            <LazyMobileCuaDeck
+              hubUrl={hubUrl}
+              nodeId={selectedNodeId}
+              selectedNode={selectedNode}
+            />
+          </Suspense>
+        ) : (
+          <>
         {/* Graceful Capability / OS / Security Banner */}
         {banner && (
           <section
@@ -927,7 +1004,7 @@ export function DesktopCuaView({
               <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
                 <button
                   type="button"
-                  className={`ui-btn ui-btn-xs ${showOverlay ? "ui-btn-primary" : ""}`}
+                  className={`ui-btn ui-btn-xs ${showOverlay ? "ui-btn-selected" : "ui-btn-subtle"}`}
                   data-testid="cua-toggle-overlay-btn"
                   aria-pressed={showOverlay}
                   onClick={() => setShowOverlay((v) => !v)}
@@ -946,7 +1023,7 @@ export function DesktopCuaView({
                     }
                   }}
                 >
-                  {capturingView ? <Loader2 size={12} className="animate-spin" /> : <Camera size={12} />}
+                  {capturingView ? <Loader2 size={12} className="nous-spin" /> : <Camera size={12} />}
                   <span>刷新截图 / AX 树</span>
                 </button>
               </div>
@@ -1042,31 +1119,44 @@ export function DesktopCuaView({
                               height={box.height}
                               fill={fill}
                               stroke={stroke}
-                              strokeWidth={Math.max(2, Math.round(overlayMetrics.effectiveDpr * 1.5))}
-                              rx={4}
+                              strokeWidth={Math.max(
+                                overlayTypography.strokeWidth,
+                                Math.round(overlayMetrics.effectiveDpr * 1.5),
+                              )}
+                              rx={overlayTypography.radius}
                             />
-                            {(isSelected || isHovered || projectedBoxes.length <= 24) && (
-                              <g>
-                                <rect
-                                  x={box.x}
-                                  y={Math.max(0, box.y - 22)}
-                                  width={Math.min(overlayMetrics.viewBoxWidth - box.x, Math.max(46, labelText.length * 8 + 12))}
-                                  height={20}
-                                  fill={stroke}
-                                  rx={3}
-                                />
-                                <text
-                                  x={box.x + 5}
-                                  y={Math.max(14, box.y - 7)}
-                                  fill="#ffffff"
-                                  fontSize={12}
-                                  fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace"
-                                  fontWeight={600}
-                                >
-                                  {labelText}
-                                </text>
-                              </g>
-                            )}
+                            {(isSelected || isHovered || projectedBoxes.length <= 24) && (() => {
+                              const labelW = Math.min(
+                                Math.max(0, overlayMetrics.viewBoxWidth - box.x),
+                                Math.max(
+                                  overlayTypography.charWidth * 4 + overlayTypography.padX * 2,
+                                  labelText.length * overlayTypography.charWidth + overlayTypography.padX * 2,
+                                ),
+                              );
+                              const labelY = Math.max(0, box.y - overlayTypography.labelHeight - 2);
+                              return (
+                                <g>
+                                  <rect
+                                    x={box.x}
+                                    y={labelY}
+                                    width={labelW}
+                                    height={overlayTypography.labelHeight}
+                                    fill={stroke}
+                                    rx={overlayTypography.radius}
+                                  />
+                                  <text
+                                    x={box.x + overlayTypography.padX}
+                                    y={labelY + overlayTypography.fontSize + overlayTypography.padY - 1}
+                                    fill="#ffffff"
+                                    fontSize={overlayTypography.fontSize}
+                                    fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace"
+                                    fontWeight={600}
+                                  >
+                                    {labelText}
+                                  </text>
+                                </g>
+                              );
+                            })()}
                           </g>
                         );
                       })}
@@ -1077,7 +1167,7 @@ export function DesktopCuaView({
                 <div style={{ textAlign: "center", padding: 28, color: "var(--text-muted)", fontSize: 12.5 }}>
                   {capturingView ? (
                     <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
-                      <Loader2 size={14} className="animate-spin" />
+                      <Loader2 size={14} className="nous-spin" />
                       <span>正在通过签发 TTL Artifact 抓取窗口画面与 AX 树...</span>
                     </span>
                   ) : (
@@ -1113,7 +1203,7 @@ export function DesktopCuaView({
                       key={node.ref}
                       type="button"
                       data-testid={`cua-ax-chip-${node.ref}`}
-                      className={`ui-btn ui-btn-xs ${isSel ? "ui-btn-primary" : ""}`}
+                      className={`ui-btn ui-btn-xs ${isSel ? "ui-btn-selected" : "ui-btn-subtle"}`}
                       style={{ height: 22, fontSize: 11, gap: 4 }}
                       onClick={() => setSelectedRef(node.ref)}
                     >
@@ -1400,6 +1490,8 @@ export function DesktopCuaView({
             </div>
           )}
         </section>
+          </>
+        )}
       </div>
     </div>
   );

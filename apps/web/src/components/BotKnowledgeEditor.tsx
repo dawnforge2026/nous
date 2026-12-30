@@ -12,6 +12,7 @@ import {
 } from "@codemirror/view";
 import * as Dialog from "@radix-ui/react-dialog";
 import { toast } from "sonner";
+import "../styles/studios-craft3.css";
 import {
   AlertTriangle,
   BookMarked,
@@ -1473,7 +1474,7 @@ export function BotKnowledgeEditor({
             {canSplit && (
               <button
                 type="button"
-                className={`ui-btn ui-btn-xs ${effectiveViewMode === "split" ? "ui-btn-primary" : ""}`}
+                className={`ui-btn ui-btn-xs ${effectiveViewMode === "split" ? "ui-btn-selected" : "ui-btn-subtle"}`}
                 onClick={() => setViewMode((m) => (m === "split" ? "edit" : "split"))}
                 title="编辑与 Markdown 分屏实时预览"
               >
@@ -1484,7 +1485,7 @@ export function BotKnowledgeEditor({
 
             <button
               type="button"
-              className={`ui-btn ui-btn-xs ${effectiveViewMode === "preview" ? "ui-btn-primary" : ""}`}
+              className={`ui-btn ui-btn-xs ${effectiveViewMode === "preview" ? "ui-btn-selected" : "ui-btn-subtle"}`}
               onClick={() => setViewMode((m) => (m === "preview" ? "edit" : "preview"))}
             >
               <Eye size={12} />
