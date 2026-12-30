@@ -5,7 +5,32 @@ import UserNotifications
 import UIKit
 #endif
 
-// MARK: - Local Bark Push Form State
+// MARK: - Settings Navigation Routes
+
+enum SettingsRoute: String, Hashable {
+    case hubsAndMaintenance
+    case hubMaintenance
+    case notifications
+    case securityAndApprovals
+    case preferences
+}
+
+// MARK: - Local Bark Push Form State & Dirty Snapshot
+
+private struct BarkPushFormSnapshot: Equatable {
+    var endpoint: String
+    var deviceKey: String
+    var encryptionKey: String
+    var clearEncryptionKeyRequested: Bool
+    var enabled: Bool
+    var events: Set<MobilePushEventKind>
+    var quietHoursEnabled: Bool
+    var quietStartHour: Int
+    var quietStartMinute: Int
+    var quietEndHour: Int
+    var quietEndMinute: Int
+    var quietBypassHardL2: Bool
+}
 
 private struct BarkPushFormState {
     var endpoint: String = ""
@@ -35,6 +60,25 @@ private struct BarkPushFormState {
 
     mutating func reset() {
         self = BarkPushFormState()
+    }
+
+    func snapshot() -> BarkPushFormSnapshot {
+        let start = Calendar.current.dateComponents([.hour, .minute], from: quietStartTime)
+        let end = Calendar.current.dateComponents([.hour, .minute], from: quietEndTime)
+        return BarkPushFormSnapshot(
+            endpoint: endpoint.trimmingCharacters(in: .whitespacesAndNewlines),
+            deviceKey: deviceKey.trimmingCharacters(in: .whitespacesAndNewlines),
+            encryptionKey: encryptionKey.trimmingCharacters(in: .whitespacesAndNewlines),
+            clearEncryptionKeyRequested: clearEncryptionKeyRequested,
+            enabled: enabled,
+            events: events,
+            quietHoursEnabled: quietHoursEnabled,
+            quietStartHour: start.hour ?? 23,
+            quietStartMinute: start.minute ?? 0,
+            quietEndHour: end.hour ?? 8,
+            quietEndMinute: end.minute ?? 0,
+            quietBypassHardL2: quietBypassHardL2
+        )
     }
 
     func currentQuietHours() -> MobileQuietHours {
@@ -71,15 +115,18 @@ private func dismissActiveKeyboard() {
     #endif
 }
 
-// MARK: - Main Settings Sheet
+// MARK: - Main Settings Sheet (Clean iOS Drill-Down IA)
 
 struct SettingsSheetView: View {
     @Bindable var store: MultiHubStore
     var notificationManager: MobileNotificationManager? = nil
+    var initialRoute: SettingsRoute? = nil
     @Environment(\.dismiss) private var dismiss
 
+    @State private var navPath: [SettingsRoute]
     @State private var showQRScanner = false
     @State private var pushForm = BarkPushFormState()
+    @State private var savedPushSnapshot: BarkPushFormSnapshot? = nil
 
     // Hub management dialogs
     @State private var renameHubTarget: HubProfile? = nil
@@ -101,6 +148,17 @@ struct SettingsSheetView: View {
 
     private let ttlOptions = [1, 3, 7, 14, 30]
 
+    init(
+        store: MultiHubStore,
+        notificationManager: MobileNotificationManager? = nil,
+        initialRoute: SettingsRoute? = nil
+    ) {
+        self.store = store
+        self.notificationManager = notificationManager
+        self.initialRoute = initialRoute
+        self._navPath = State(initialValue: initialRoute.map { [$0] } ?? [])
+    }
+
     private var currentDeviceHasAdminScope: Bool {
         guard let myId = store.activeHub?.deviceId,
               let me = store.pairedDevices.first(where: { $0.deviceId == myId }) else {
@@ -109,10 +167,14 @@ struct SettingsSheetView: View {
         return me.scopes.contains("admin")
     }
 
+    private var activeGrantsCount: Int {
+        store.activeApprovalGrants.filter { !$0.isExpired() }.count
+    }
+
     var body: some View {
-        NavigationStack {
+        NavigationStack(path: $navPath) {
             Form {
-                // 1. Appearance Picker (System / Light / Dark — borderless row to avoid double-boxed pill)
+                // 1. Appearance Picker at Root (instant visual theme control)
                 Section(L10n.t("Appearance", "外观")) {
                     Picker(L10n.t("Theme", "主题"), selection: $store.appearanceMode) {
                         ForEach(AppAppearanceMode.allCases) { mode in
@@ -125,10 +187,79 @@ struct SettingsSheetView: View {
                     .accessibilityIdentifier("settings-appearance-picker")
                 }
 
-                // 2. Multi-Hub Management & QR Pairing
-                Section(L10n.t("Paired Hubs", "已配对的 Hub")) {
-                    ForEach(store.hubs) { hub in
-                        pairedHubRow(hub)
+                // 2. Clean 4-Row iOS Drill-Down Navigation
+                Section(L10n.t("Control Plane", "控制中心")) {
+                    NavigationLink(value: SettingsRoute.hubsAndMaintenance) {
+                        settingsCategoryRow(
+                            icon: "server.rack",
+                            tint: NousTheme.accent,
+                            title: L10n.t("Hubs & Maintenance", "Hub 与维护"),
+                            subtitle: hubsRowSubtitle,
+                            badgeText: store.hubDrainStatus?.draining == true ? L10n.t("Draining", "排空中") : nil,
+                            badgeTint: NousTheme.warn
+                        )
+                    }
+                    .listRowBackground(NousTheme.cardBackground)
+                    .accessibilityIdentifier("settings-hubs-maintenance-row")
+
+                    NavigationLink(value: SettingsRoute.notifications) {
+                        settingsCategoryRow(
+                            icon: "bell.badge.fill",
+                            tint: NousTheme.ok,
+                            title: L10n.t("Notifications", "通知与后台推送"),
+                            subtitle: notificationsRowSubtitle,
+                            badgeText: pushForm.configured && pushForm.enabled
+                                ? (pushForm.effectiveHasEncryptionKey ? "E2EE" : L10n.t("On", "已开"))
+                                : nil,
+                            badgeTint: NousTheme.ok
+                        )
+                    }
+                    .listRowBackground(NousTheme.cardBackground)
+                    .accessibilityIdentifier("settings-notifications-row")
+
+                    NavigationLink(value: SettingsRoute.securityAndApprovals) {
+                        settingsCategoryRow(
+                            icon: "checkmark.shield.fill",
+                            tint: NousTheme.delegation,
+                            title: L10n.t("Security & Approvals", "安全与授权管理"),
+                            subtitle: securityRowSubtitle,
+                            badgeText: activeGrantsCount > 0 ? "\(activeGrantsCount)" : nil,
+                            badgeTint: NousTheme.warn
+                        )
+                    }
+                    .listRowBackground(NousTheme.cardBackground)
+                    .accessibilityIdentifier("settings-security-approvals-row")
+
+                    NavigationLink(value: SettingsRoute.preferences) {
+                        settingsCategoryRow(
+                            icon: "slider.horizontal.3",
+                            tint: NousTheme.inkSecondary,
+                            title: L10n.t("Preferences", "偏好与诊断"),
+                            subtitle: preferencesRowSubtitle
+                        )
+                    }
+                    .listRowBackground(NousTheme.cardBackground)
+                    .accessibilityIdentifier("settings-preferences-row")
+                }
+
+                // 3. Quick Hub Connection Status & Pair New Hub
+                Section(L10n.t("Active Hub", "当前连接")) {
+                    if let hub = store.activeHub {
+                        HStack(spacing: 10) {
+                            PrismFacetMark(size: 28, showTileBackground: true)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(hub.cleanDisplayName)
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(NousTheme.inkPrimary)
+                                    .lineLimit(1)
+                                Text(L10n.networkBoundary(hub.networkBoundary))
+                                    .font(.caption2)
+                                    .foregroundStyle(NousTheme.inkSecondary)
+                            }
+                            Spacer(minLength: 4)
+                            TransportBadgePill(status: store.connectionStatus)
+                        }
+                        .listRowBackground(NousTheme.cardBackground)
                     }
 
                     Button {
@@ -138,223 +269,33 @@ struct SettingsSheetView: View {
                         Label(L10n.t("Pair New Hub via QR / Link", "通过二维码 / 链接配对新 Hub"), systemImage: "qrcode.viewfinder")
                             .foregroundStyle(NousTheme.accent)
                     }
+                    .listRowBackground(NousTheme.cardBackground)
                     .accessibilityIdentifier("settings-pair-hub-button")
                 }
-
-                // 3. Per-Hub Storage Policy, Cache TTL & Clear Cache
-                if let hub = store.activeHub {
-                    Section(L10n.t("Local Storage (\(hub.cleanDisplayName))", "本地存储 (\(hub.cleanDisplayName))")) {
-                        Picker(L10n.t("Cache Mode", "缓存模式"), selection: Binding(
-                            get: { hub.storagePolicy },
-                            set: { nextPolicy in
-                                Haptics.selection()
-                                Task { await store.updateStoragePolicy(nextPolicy, for: hub.id) }
-                            }
-                        )) {
-                            ForEach(StoragePolicy.allCases, id: \.self) { policy in
-                                Text(L10n.storagePolicy(policy)).tag(policy)
-                            }
-                        }
-
-                        if hub.storagePolicy == .ephemeralEncrypted {
-                            Picker(L10n.t("Cache Retention", "缓存保留天数"), selection: Binding(
-                                get: { hub.cacheTtlDays },
-                                set: { nextDays in
-                                    Haptics.selection()
-                                    store.updateCacheTtlDays(nextDays, for: hub.id)
-                                }
-                            )) {
-                                ForEach(ttlOptions, id: \.self) { days in
-                                    Text(L10n.t("\(days) days", "\(days) 天")).tag(days)
-                                }
-                            }
-                        }
-
-                        Button(role: .destructive) {
-                            confirmClearCacheHub = hub
-                        } label: {
-                            Label(L10n.t("Clear Local Encrypted Cache", "立即清空本地加密缓存"), systemImage: "trash")
-                                .foregroundStyle(NousTheme.danger)
-                        }
-                        .tint(NousTheme.danger)
-                    }
-
-                    // 4. Local Alerts & Background Push Notifications (Pushed Sub-View)
-                    Section(L10n.t("Alerts & Push Notifications", "提醒与消息推送")) {
-                        if let nm = notificationManager {
-                            HStack(spacing: 10) {
-                                Image(systemName: nm.authorizationStatus == .authorized ? "bell.badge.fill" : "bell.slash")
-                                    .foregroundStyle(nm.authorizationStatus == .authorized ? NousTheme.ok : NousTheme.warn)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(L10n.t("On-Device Alerts & App Badge", "本机通知与桌面角标"))
-                                        .font(.subheadline.weight(.medium))
-                                    Text(notificationPermissionSubtitle(nm.authorizationStatus))
-                                        .font(.caption2)
-                                        .foregroundStyle(NousTheme.inkSecondary)
-                                }
-                                Spacer()
-                                if nm.authorizationStatus == .notDetermined {
-                                    Button(L10n.t("Enable", "开启")) {
-                                        Haptics.medium()
-                                        Task { await nm.requestAuthorization() }
-                                    }
-                                    .buttonStyle(.borderedProminent)
-                                    .tint(NousTheme.primaryButtonBg)
-                                    .controlSize(.mini)
-                                    .accessibilityIdentifier("settings-enable-local-alerts-button")
-                                } else if nm.authorizationStatus == .denied {
-                                    Button(L10n.t("iOS Settings", "系统设置")) {
-                                        #if canImport(UIKit)
-                                        if let url = URL(string: UIApplication.openSettingsURLString) {
-                                            UIApplication.shared.open(url)
-                                        }
-                                        #endif
-                                    }
-                                    .buttonStyle(.bordered)
-                                    .controlSize(.mini)
-                                } else {
-                                    Image(systemName: "checkmark.circle.fill")
-                                        .foregroundStyle(NousTheme.ok)
-                                }
-                            }
-                            .padding(.vertical, 2)
-                        }
-
-                        NavigationLink {
-                            BarkPushSettingsView(
-                                store: store,
-                                hub: hub,
-                                form: $pushForm,
-                                onSave: { await savePush() },
-                                onTest: { await sendTestPush() }
-                            )
-                        } label: {
-                            HStack(spacing: 10) {
-                                Image(systemName: pushForm.configured && pushForm.enabled ? "paperplane.circle.fill" : "paperplane.circle")
-                                    .font(.title3)
-                                    .foregroundStyle(pushStatusColor)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(L10n.t("Background Push (Self-Hosted Bark)", "后台离线推送（自托管 Bark）"))
-                                        .font(.subheadline.weight(.medium))
-                                        .foregroundStyle(NousTheme.inkPrimary)
-                                    Text(barkRowSubtitle)
-                                        .font(.caption2)
-                                        .foregroundStyle(NousTheme.inkSecondary)
-                                        .lineLimit(1)
-                                }
-                                Spacer(minLength: 6)
-                                barkStatusPill
-                            }
-                            .padding(.vertical, 2)
-                        }
-                        .accessibilityIdentifier("settings-bark-status-row")
-                    }
-                }
-
-                // 5. Voice & Biometric Security
-                Section(L10n.t("Voice & Biometric Security", "语音与生物识别安全")) {
-                    Toggle(L10n.t("Voice Release-to-Send (Skip Confirm Bar)", "语音松手直发（跳过确认条）"), isOn: $store.voiceReleaseToSend)
-                    Toggle(L10n.t("Require Face ID for Hard L2 Approvals", "高危 L2 审批要求面容 ID 验证"), isOn: $store.requireFaceIdForHardL2)
-                    if store.activeHub != nil {
-                        SettingsApprovalGrantsLinkRow(store: store)
-                    }
-                }
-
-                // 6. Paired Devices on Active Hub
-                if !store.pairedDevices.isEmpty {
-                    Section {
-                        ForEach(store.pairedDevices) { dev in
-                            pairedDeviceRow(dev)
-                        }
-                    } header: {
-                        Text(L10n.t("Paired Devices (\(store.pairedDevices.count))", "此 Hub 已配对设备 (\(store.pairedDevices.count))"))
-                    } footer: {
-                        if let notice = deviceActionNotice {
-                            Text(notice)
-                                .font(.caption)
-                                .foregroundStyle(deviceActionIsError ? NousTheme.danger : NousTheme.ok)
-                        }
-                    }
-                }
-
-                // 6b. Hub Drain Mode & Face-ID-Gated Maintenance Controls
-                if store.activeHub != nil {
-                    HubMaintenanceSectionView(store: store)
-                }
-
-                // 7. Live Connection Diagnostics + Reconnect Now + Copy Diagnostics
-                Section(L10n.t("Connection Diagnostics", "连接诊断")) {
-                    LabeledContent(L10n.t("Transport", "传输通道")) {
-                        TransportBadgePill(status: store.connectionStatus)
-                    }
-                    if let endpoint = store.connectionStatus.endpointDescription {
-                        LabeledContent(L10n.t("Endpoint", "当前端点")) {
-                            Text(endpoint)
-                                .font(.caption.monospaced())
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                        }
-                    }
-                    if let hub = store.activeHub {
-                        LabeledContent(L10n.t("Boundary", "网络边界"), value: L10n.networkBoundary(hub.networkBoundary))
-                        LabeledContent(L10n.t("Device ID", "设备 ID")) {
-                            Text(hub.deviceId)
-                                .font(.caption.monospaced())
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                        }
-                        LabeledContent(L10n.t("Sync Seq", "同步游标"), value: "\(store.snapshot.latestSyncSeq)")
-                    }
-                    if let err = store.lastErrorMessage {
-                        Text(err)
-                            .font(.caption)
-                            .foregroundStyle(NousTheme.danger)
-                    }
-
-                    HStack(spacing: 10) {
-                        Button {
-                            Haptics.medium()
-                            Task { await store.connectActiveHub(force: true) }
-                        } label: {
-                            Label(L10n.t("Reconnect Now", "立即重连"), systemImage: "arrow.triangle.2.circlepath")
-                                .font(.caption.weight(.semibold))
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .tint(NousTheme.primaryButtonBg)
-
-                        Spacer()
-
-                        Button {
-                            Haptics.light()
-                            #if canImport(UIKit)
-                            UIPasteboard.general.string = diagnosticsSummaryText()
-                            #endif
-                            copiedDiagnostics = true
-                            Task { @MainActor in
-                                try? await Task.sleep(for: .seconds(1.5))
-                                copiedDiagnostics = false
-                            }
-                        } label: {
-                            Label(
-                                copiedDiagnostics ? L10n.t("Copied", "已复制") : L10n.t("Copy Diagnostics", "复制诊断信息"),
-                                systemImage: copiedDiagnostics ? "checkmark" : "doc.on.doc"
-                            )
-                            .font(.caption.weight(.medium))
-                        }
-                        .buttonStyle(.bordered)
-                    }
-                }
             }
+            .nousGroupedFormStyle()
             .scrollDismissesKeyboard(.interactively)
             .refreshable {
                 await notificationManager?.refreshAuthorizationStatus()
                 await loadExistingPushConfig()
                 await store.refreshAuxiliaryData()
             }
-            .scrollContentBackground(.hidden)
-            .background(NousTheme.surface)
             .navigationTitle(L10n.t("Settings", "设置"))
             .navigationBarTitleDisplayMode(.inline)
+            .navigationDestination(for: SettingsRoute.self) { route in
+                switch route {
+                case .hubsAndMaintenance:
+                    hubsAndMaintenanceSubView
+                case .hubMaintenance:
+                    HubMaintenanceView(store: store)
+                case .notifications:
+                    notificationsSubView
+                case .securityAndApprovals:
+                    securityAndApprovalsSubView
+                case .preferences:
+                    preferencesSubView
+                }
+            }
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button(L10n.t("Done", "完成")) { dismiss() }
@@ -546,6 +487,7 @@ struct SettingsSheetView: View {
             }
             .task(id: store.activeHubId) {
                 pushForm.reset()
+                savedPushSnapshot = pushForm.snapshot()
                 deviceActionNotice = nil
                 deviceActionIsError = false
                 await notificationManager?.refreshAuthorizationStatus()
@@ -553,6 +495,380 @@ struct SettingsSheetView: View {
                 await store.refreshAuxiliaryData()
             }
         }
+    }
+
+    // MARK: - Root Category Row & Subtitles
+
+    private func settingsCategoryRow(
+        icon: String,
+        tint: Color,
+        title: String,
+        subtitle: String,
+        badgeText: String? = nil,
+        badgeTint: Color = NousTheme.accent
+    ) -> some View {
+        HStack(spacing: 12) {
+            Image(systemName: icon)
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(.white)
+                .frame(width: 30, height: 30)
+                .background(tint, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(NousTheme.inkPrimary)
+                Text(subtitle)
+                    .font(.caption2)
+                    .foregroundStyle(NousTheme.inkSecondary)
+                    .lineLimit(1)
+            }
+
+            Spacer(minLength: 4)
+
+            if let badgeText {
+                Text(badgeText)
+                    .font(.caption2.monospacedDigit().weight(.bold))
+                    .foregroundStyle(badgeTint)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background(badgeTint.opacity(0.14), in: Capsule())
+            }
+        }
+        .padding(.vertical, 2)
+    }
+
+    private var hubsRowSubtitle: String {
+        let count = store.hubs.count
+        let activeName = store.activeHub?.cleanDisplayName ?? L10n.t("None", "无")
+        return L10n.t("\(count) paired · \(activeName)", "已配对 \(count) 个 · \(activeName)")
+    }
+
+    private var notificationsRowSubtitle: String {
+        if pushForm.configured && pushForm.enabled {
+            return L10n.t("Local alerts & Bark push active", "本地提醒与 Bark 后台推送已开启")
+        }
+        return L10n.t("Local alerts, Bark E2EE & quiet hours", "本地提醒、Bark 加密推送与免打扰")
+    }
+
+    private var securityRowSubtitle: String {
+        let faceId = store.requireFaceIdForHardL2 ? L10n.t("Face ID on", "面容 ID 已开启") : L10n.t("Face ID off", "面容 ID 未开启")
+        return L10n.t("\(faceId) · \(store.pairedDevices.count) devices", "\(faceId) · \(store.pairedDevices.count) 台设备")
+    }
+
+    private var preferencesRowSubtitle: String {
+        L10n.t("Voice dispatch, local cache & diagnostics", "语音派单、本地缓存与连接诊断")
+    }
+
+    // MARK: - Sub-View 1: Hubs & Maintenance
+
+    private var hubsAndMaintenanceSubView: some View {
+        Form {
+            Section(L10n.t("Paired Hubs", "已配对的 Hub")) {
+                ForEach(store.hubs) { hub in
+                    pairedHubRow(hub)
+                }
+
+                Button {
+                    Haptics.light()
+                    showQRScanner = true
+                } label: {
+                    Label(L10n.t("Pair New Hub via QR / Link", "通过二维码 / 链接配对新 Hub"), systemImage: "qrcode.viewfinder")
+                        .foregroundStyle(NousTheme.accent)
+                }
+            }
+            .listRowBackground(NousTheme.cardBackground)
+
+            if store.activeHub != nil {
+                Section(L10n.t("Lifecycle & Drain Control", "生命周期与排空维护")) {
+                    NavigationLink(value: SettingsRoute.hubMaintenance) {
+                        HStack(spacing: 10) {
+                            Image(systemName: store.hubDrainStatus?.draining == true ? "pause.circle.fill" : "wrench.and.screwdriver.fill")
+                                .font(.body)
+                                .foregroundStyle(store.hubDrainStatus?.draining == true ? NousTheme.warn : NousTheme.accent)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(L10n.t("Hub Maintenance & Drain Mode", "Hub 维护与排空模式"))
+                                    .font(.subheadline.weight(.medium))
+                                    .foregroundStyle(NousTheme.inkPrimary)
+                                Text(
+                                    store.hubDrainStatus?.draining == true
+                                        ? L10n.t("Drain Mode active · Tap to manage or restart", "排空模式运行中 · 点击管理或安全重启")
+                                        : L10n.t("Drain mode, active jobs & Face-ID safe restart", "排空模式、活跃任务与面容 ID 安全重启")
+                                )
+                                .font(.caption2)
+                                .foregroundStyle(NousTheme.inkSecondary)
+                            }
+                        }
+                        .padding(.vertical, 2)
+                    }
+                    .accessibilityIdentifier("settings-hub-maintenance-link-row")
+                }
+                .listRowBackground(NousTheme.cardBackground)
+            }
+
+            if !store.pairedDevices.isEmpty {
+                Section {
+                    ForEach(store.pairedDevices) { dev in
+                        pairedDeviceRow(dev)
+                    }
+                } header: {
+                    Text(L10n.t("Paired Devices (\(store.pairedDevices.count))", "此 Hub 已配对设备 (\(store.pairedDevices.count))"))
+                } footer: {
+                    if let notice = deviceActionNotice {
+                        Text(notice)
+                            .font(.caption)
+                            .foregroundStyle(deviceActionIsError ? NousTheme.danger : NousTheme.ok)
+                    }
+                }
+                .listRowBackground(NousTheme.cardBackground)
+            }
+        }
+        .nousGroupedFormStyle()
+        .navigationTitle(L10n.t("Hubs & Maintenance", "Hub 与维护"))
+        .navigationBarTitleDisplayMode(.inline)
+        .refreshable {
+            await store.refreshAuxiliaryData()
+        }
+    }
+
+    // MARK: - Sub-View 2: Notifications
+
+    private var notificationsSubView: some View {
+        Form {
+            Section(L10n.t("On-Device Alerts", "本机通知")) {
+                if let nm = notificationManager {
+                    HStack(spacing: 10) {
+                        Image(systemName: nm.authorizationStatus == .authorized ? "bell.badge.fill" : "bell.slash")
+                            .foregroundStyle(nm.authorizationStatus == .authorized ? NousTheme.ok : NousTheme.warn)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(L10n.t("On-Device Alerts & App Badge", "本机通知与桌面角标"))
+                                .font(.subheadline.weight(.medium))
+                            Text(notificationPermissionSubtitle(nm.authorizationStatus))
+                                .font(.caption2)
+                                .foregroundStyle(NousTheme.inkSecondary)
+                        }
+                        Spacer()
+                        if nm.authorizationStatus == .notDetermined {
+                            Button(L10n.t("Enable", "开启")) {
+                                Haptics.medium()
+                                Task { await nm.requestAuthorization() }
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(NousTheme.primaryButtonBg)
+                            .controlSize(.mini)
+                            .accessibilityIdentifier("settings-enable-local-alerts-button")
+                        } else if nm.authorizationStatus == .denied {
+                            Button(L10n.t("iOS Settings", "系统设置")) {
+                                #if canImport(UIKit)
+                                if let url = URL(string: UIApplication.openSettingsURLString) {
+                                    UIApplication.shared.open(url)
+                                }
+                                #endif
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+                        } else {
+                            Image(systemName: "checkmark.circle.fill")
+                                .foregroundStyle(NousTheme.ok)
+                        }
+                    }
+                    .padding(.vertical, 2)
+                } else {
+                    Text(L10n.t("Local notification permissions are managed in iOS Settings.", "本地通知权限在 iOS 系统设置中管理。"))
+                        .font(.caption)
+                        .foregroundStyle(NousTheme.inkSecondary)
+                }
+            }
+            .listRowBackground(NousTheme.cardBackground)
+
+            if let hub = store.activeHub {
+                Section(L10n.t("Background Push", "后台离线推送")) {
+                    NavigationLink {
+                        BarkPushSettingsView(
+                            store: store,
+                            hub: hub,
+                            form: $pushForm,
+                            savedSnapshot: $savedPushSnapshot,
+                            onSave: { await savePush() },
+                            onTest: { await sendTestPush() }
+                        )
+                    } label: {
+                        HStack(spacing: 10) {
+                            Image(systemName: pushForm.configured && pushForm.enabled ? "paperplane.circle.fill" : "paperplane.circle")
+                                .font(.title3)
+                                .foregroundStyle(pushStatusColor)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(L10n.t("Background Push (Self-Hosted Bark)", "后台离线推送（自托管 Bark）"))
+                                    .font(.subheadline.weight(.medium))
+                                    .foregroundStyle(NousTheme.inkPrimary)
+                                Text(barkRowSubtitle)
+                                    .font(.caption2)
+                                    .foregroundStyle(NousTheme.inkSecondary)
+                                    .lineLimit(1)
+                            }
+                            Spacer(minLength: 6)
+                            barkStatusPill
+                        }
+                        .padding(.vertical, 2)
+                    }
+                    .accessibilityIdentifier("settings-bark-status-row")
+                }
+                .listRowBackground(NousTheme.cardBackground)
+            }
+        }
+        .nousGroupedFormStyle()
+        .navigationTitle(L10n.t("Notifications", "通知与后台推送"))
+        .navigationBarTitleDisplayMode(.inline)
+    }
+
+    // MARK: - Sub-View 3: Security & Approvals
+
+    private var securityAndApprovalsSubView: some View {
+        Form {
+            Section(L10n.t("Biometric Guard & Approvals", "生物识别与授权")) {
+                Toggle(L10n.t("Require Face ID for Hard L2 Approvals", "高危 L2 审批要求面容 ID 验证"), isOn: $store.requireFaceIdForHardL2)
+                if store.activeHub != nil {
+                    SettingsApprovalGrantsLinkRow(store: store)
+                }
+            }
+            .listRowBackground(NousTheme.cardBackground)
+
+            if !store.pairedDevices.isEmpty {
+                Section {
+                    ForEach(store.pairedDevices) { dev in
+                        pairedDeviceRow(dev)
+                    }
+                } header: {
+                    Text(L10n.t("Paired Devices (\(store.pairedDevices.count))", "此 Hub 已配对设备 (\(store.pairedDevices.count))"))
+                } footer: {
+                    if let notice = deviceActionNotice {
+                        Text(notice)
+                            .font(.caption)
+                            .foregroundStyle(deviceActionIsError ? NousTheme.danger : NousTheme.ok)
+                    }
+                }
+                .listRowBackground(NousTheme.cardBackground)
+            }
+        }
+        .nousGroupedFormStyle()
+        .navigationTitle(L10n.t("Security & Approvals", "安全与授权管理"))
+        .navigationBarTitleDisplayMode(.inline)
+    }
+
+    // MARK: - Sub-View 4: Preferences, Local Storage & Connection Diagnostics
+
+    private var preferencesSubView: some View {
+        Form {
+            Section(L10n.t("Voice & Input", "语音与输入")) {
+                Toggle(L10n.t("Voice Release-to-Send (Skip Confirm Bar)", "语音松手直发（跳过确认条）"), isOn: $store.voiceReleaseToSend)
+            }
+            .listRowBackground(NousTheme.cardBackground)
+
+            if let hub = store.activeHub {
+                Section(L10n.t("Local Storage (\(hub.cleanDisplayName))", "本地存储 (\(hub.cleanDisplayName))")) {
+                    Picker(L10n.t("Cache Mode", "缓存模式"), selection: Binding(
+                        get: { hub.storagePolicy },
+                        set: { nextPolicy in
+                            Haptics.selection()
+                            Task { await store.updateStoragePolicy(nextPolicy, for: hub.id) }
+                        }
+                    )) {
+                        ForEach(StoragePolicy.allCases, id: \.self) { policy in
+                            Text(L10n.storagePolicy(policy)).tag(policy)
+                        }
+                    }
+
+                    if hub.storagePolicy == .ephemeralEncrypted {
+                        Picker(L10n.t("Cache Retention", "缓存保留天数"), selection: Binding(
+                            get: { hub.cacheTtlDays },
+                            set: { nextDays in
+                                Haptics.selection()
+                                store.updateCacheTtlDays(nextDays, for: hub.id)
+                            }
+                        )) {
+                            ForEach(ttlOptions, id: \.self) { days in
+                                Text(L10n.t("\(days) days", "\(days) 天")).tag(days)
+                            }
+                        }
+                    }
+
+                    Button(role: .destructive) {
+                        confirmClearCacheHub = hub
+                    } label: {
+                        Label(L10n.t("Clear Local Encrypted Cache", "立即清空本地加密缓存"), systemImage: "trash")
+                            .foregroundStyle(NousTheme.danger)
+                    }
+                    .tint(NousTheme.danger)
+                }
+                .listRowBackground(NousTheme.cardBackground)
+            }
+
+            Section(L10n.t("Connection Diagnostics", "连接诊断")) {
+                LabeledContent(L10n.t("Transport", "传输通道")) {
+                    TransportBadgePill(status: store.connectionStatus)
+                }
+                if let endpoint = store.connectionStatus.endpointDescription {
+                    LabeledContent(L10n.t("Endpoint", "当前端点")) {
+                        Text(endpoint)
+                            .font(.caption.monospaced())
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                }
+                if let hub = store.activeHub {
+                    LabeledContent(L10n.t("Boundary", "网络边界"), value: L10n.networkBoundary(hub.networkBoundary))
+                    LabeledContent(L10n.t("Device ID", "设备 ID")) {
+                        Text(hub.deviceId)
+                            .font(.caption.monospaced())
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                    LabeledContent(L10n.t("Sync Seq", "同步游标"), value: "\(store.snapshot.latestSyncSeq)")
+                }
+                if let err = store.lastErrorMessage {
+                    Text(err)
+                        .font(.caption)
+                        .foregroundStyle(NousTheme.danger)
+                }
+
+                HStack(spacing: 10) {
+                    Button {
+                        Haptics.medium()
+                        Task { await store.connectActiveHub(force: true) }
+                    } label: {
+                        Label(L10n.t("Reconnect Now", "立即重连"), systemImage: "arrow.triangle.2.circlepath")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(NousTheme.primaryButtonBg)
+
+                    Spacer()
+
+                    Button {
+                        Haptics.light()
+                        #if canImport(UIKit)
+                        UIPasteboard.general.string = diagnosticsSummaryText()
+                        #endif
+                        copiedDiagnostics = true
+                        Task { @MainActor in
+                            try? await Task.sleep(for: .seconds(1.5))
+                            copiedDiagnostics = false
+                        }
+                    } label: {
+                        Label(
+                            copiedDiagnostics ? L10n.t("Copied", "已复制") : L10n.t("Copy Diagnostics", "复制诊断信息"),
+                            systemImage: copiedDiagnostics ? "checkmark" : "doc.on.doc"
+                        )
+                        .font(.caption.weight(.medium))
+                    }
+                    .buttonStyle(.bordered)
+                }
+            }
+            .listRowBackground(NousTheme.cardBackground)
+        }
+        .nousGroupedFormStyle()
+        .navigationTitle(L10n.t("Preferences", "偏好与诊断"))
+        .navigationBarTitleDisplayMode(.inline)
     }
 
     // MARK: - Subviews
@@ -889,6 +1205,7 @@ struct SettingsSheetView: View {
         guard let ch = res.channel else {
             pushForm.statusText = nil
             pushForm.statusIsError = false
+            savedPushSnapshot = pushForm.snapshot()
             return
         }
         pushForm.endpoint = ch.endpointUrl ?? ""
@@ -911,13 +1228,14 @@ struct SettingsSheetView: View {
                 "已配置 (\(ch.provider.rawValue), 密钥 \(hint)\(ch.hasEncryptionKey ? ", AES-256-CBC 加密" : ""))"
             )
         }
+        savedPushSnapshot = pushForm.snapshot()
     }
 
-    private func savePush() async {
+    @discardableResult
+    private func savePush() async -> Bool {
         pushForm.isSaving = true
         defer { pushForm.isSaving = false }
 
-        // Parse full Bark URL or curl snippet on Save if not yet split
         let rawEndpoint = pushForm.endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
         if let parsed = BarkUrlParser.parse(rawEndpoint), parsed.endpointUrl != rawEndpoint {
             pushForm.endpoint = parsed.endpointUrl
@@ -951,7 +1269,6 @@ struct SettingsSheetView: View {
             pushForm.hasServerDeviceKey = summary.hasDeviceKeyOrToken
             pushForm.serverDeviceKeyHint = summary.deviceKeyHint
 
-            // Auto-save reusable Bark template in Keychain when a complete endpoint + device key was saved
             if !trimmedEndpoint.isEmpty && !trimmedDeviceKey.isEmpty {
                 let templateEncKey: String? = if !trimmedEncKey.isEmpty {
                     trimmedEncKey
@@ -977,10 +1294,13 @@ struct SettingsSheetView: View {
                 "Saved (\(summary.provider.rawValue), \(summary.hasEncryptionKey ? "AES-256-CBC E2EE" : "plaintext"))",
                 "已保存 (\(summary.provider.rawValue), \(summary.hasEncryptionKey ? "AES-256-CBC 加密" : "明文"))"
             )
+            savedPushSnapshot = pushForm.snapshot()
+            return true
         } catch {
             Haptics.error()
             pushForm.statusIsError = true
             pushForm.statusText = L10n.t("Save failed: \(error.localizedDescription)", "保存失败：\(error.localizedDescription)")
+            return false
         }
     }
 
@@ -1012,19 +1332,23 @@ struct SettingsSheetView: View {
     }
 }
 
-// MARK: - Pushed Background Push (Self-Hosted Bark) Configuration View
+// MARK: - Pushed Background Push (Self-Hosted Bark) Configuration View with Unsaved-Changes Guard
 
 private struct BarkPushSettingsView: View {
     @Bindable var store: MultiHubStore
     let hub: HubProfile
     @Binding var form: BarkPushFormState
-    let onSave: @MainActor () async -> Void
+    @Binding var savedSnapshot: BarkPushFormSnapshot?
+    let onSave: @MainActor () async -> Bool
     let onTest: @MainActor () async -> Void
+
+    @Environment(\.dismiss) private var dismiss
 
     @State private var revealBarkEncKey = false
     @State private var copiedBarkEncKey = false
     @State private var encryptionExpanded = false
     @State private var suppressNextEndpointParse = false
+    @State private var showUnsavedChangesDialog = false
 
     private enum Field: Hashable {
         case endpoint
@@ -1041,6 +1365,11 @@ private struct BarkPushSettingsView: View {
     private var hasAnyEncryptionKey: Bool {
         !form.encryptionKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             || (form.hasServerEncryptionKey && !form.clearEncryptionKeyRequested)
+    }
+
+    private var hasUnsavedChanges: Bool {
+        guard let baseline = savedSnapshot else { return false }
+        return form.snapshot() != baseline
     }
 
     var body: some View {
@@ -1065,6 +1394,7 @@ private struct BarkPushSettingsView: View {
                     }
                     .padding(.vertical, 2)
                 }
+                .listRowBackground(NousTheme.cardBackground)
             }
 
             // 1-Tap Saved Bark Template Banner
@@ -1121,6 +1451,7 @@ private struct BarkPushSettingsView: View {
                     }
                     .padding(.vertical, 2)
                 }
+                .listRowBackground(NousTheme.cardBackground)
             }
 
             // Master Toggle & Endpoint / Device Key
@@ -1148,7 +1479,6 @@ private struct BarkPushSettingsView: View {
                                 form.parseFeedbackIsWarning = false
                                 return
                             }
-                            // Only auto-parse paste-sized deltas; NEVER while typing char-by-char
                             if newValue.count - oldValue.count >= 6 {
                                 parseBarkInput(newValue, showFailureFeedback: true)
                             }
@@ -1198,6 +1528,7 @@ private struct BarkPushSettingsView: View {
                     "粘贴完整 Bark 推送链接或 curl 命令，将自动拆分服务器地址与设备 Key。"
                 ))
             }
+            .listRowBackground(NousTheme.cardBackground)
 
             // Collapsible AES-256-CBC E2EE Encryption Section
             Section {
@@ -1333,8 +1664,9 @@ private struct BarkPushSettingsView: View {
                     .accessibilityIdentifier("settings-bark-encryption-disclosure")
                 }
             }
+            .listRowBackground(NousTheme.cardBackground)
 
-            // Event Triggers & Quiet Hours (hidden when Background Push is disabled)
+            // Event Triggers & Quiet Hours
             if form.enabled {
                 Section {
                     ForEach(MobilePushEventKind.allCases) { kind in
@@ -1362,6 +1694,7 @@ private struct BarkPushSettingsView: View {
                         "至少保留一项推送事件；如需暂停所有推送，请关闭上方的「启用后台推送」开关。"
                     ))
                 }
+                .listRowBackground(NousTheme.cardBackground)
 
                 Section(L10n.t("Quiet Hours (DND)", "免打扰时段")) {
                     VStack(alignment: .leading, spacing: 8) {
@@ -1412,6 +1745,7 @@ private struct BarkPushSettingsView: View {
                     .accessibilityElement(children: .contain)
                     .accessibilityIdentifier("settings-quiet-hours-section")
                 }
+                .listRowBackground(NousTheme.cardBackground)
             }
 
             // Save & Test Actions
@@ -1420,7 +1754,7 @@ private struct BarkPushSettingsView: View {
                     Button {
                         Haptics.medium()
                         focusedField = nil
-                        Task { await onSave() }
+                        Task { _ = await onSave() }
                     } label: {
                         if form.isSaving {
                             ProgressView()
@@ -1452,12 +1786,19 @@ private struct BarkPushSettingsView: View {
                         .foregroundStyle(form.statusIsError ? NousTheme.danger : NousTheme.inkSecondary)
                 }
             }
+            .listRowBackground(NousTheme.cardBackground)
         }
+        .nousGroupedFormStyle()
         .scrollDismissesKeyboard(.interactively)
-        .scrollContentBackground(.hidden)
-        .background(NousTheme.surface)
         .navigationTitle(L10n.t("Background Push", "后台离线推送"))
         .navigationBarTitleDisplayMode(.inline)
+        .navigationBarBackButtonHidden(hasUnsavedChanges)
+        .interactiveDismissDisabled(hasUnsavedChanges)
+        .onAppear {
+            if savedSnapshot == nil {
+                savedSnapshot = form.snapshot()
+            }
+        }
         .onChange(of: hub.id) { _, _ in
             revealBarkEncKey = false
             copiedBarkEncKey = false
@@ -1465,6 +1806,22 @@ private struct BarkPushSettingsView: View {
             suppressNextEndpointParse = false
         }
         .toolbar {
+            if hasUnsavedChanges {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button {
+                        Haptics.light()
+                        showUnsavedChangesDialog = true
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "chevron.left")
+                                .font(.body.weight(.semibold))
+                            Text(L10n.t("Back", "返回"))
+                        }
+                    }
+                    .accessibilityIdentifier("settings-bark-unsaved-back-button")
+                }
+            }
+
             ToolbarItemGroup(placement: .keyboard) {
                 Spacer()
                 Button(L10n.t("Done", "完成")) {
@@ -1473,6 +1830,46 @@ private struct BarkPushSettingsView: View {
                 }
             }
         }
+        .confirmationDialog(
+            L10n.t("Unsaved Bark Changes", "有未保存的 Bark 推送更改"),
+            isPresented: $showUnsavedChangesDialog,
+            titleVisibility: .visible
+        ) {
+            if !form.endpoint.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                Button(L10n.t("Save & Leave", "保存并返回")) {
+                    Task {
+                        if await onSave() {
+                            dismiss()
+                        }
+                    }
+                }
+            }
+            Button(L10n.t("Discard Changes", "放弃更改"), role: .destructive) {
+                restoreSavedSnapshot()
+                dismiss()
+            }
+            Button(L10n.t("Keep Editing", "继续编辑"), role: .cancel) {}
+        } message: {
+            Text(L10n.t(
+                "You modified your Bark push configuration without saving.",
+                "您修改了 Bark 推送配置但尚未保存。"
+            ))
+        }
+    }
+
+    private func restoreSavedSnapshot() {
+        guard let baseline = savedSnapshot else { return }
+        suppressNextEndpointParse = true
+        form.endpoint = baseline.endpoint
+        form.deviceKey = baseline.deviceKey
+        form.encryptionKey = baseline.encryptionKey
+        form.clearEncryptionKeyRequested = baseline.clearEncryptionKeyRequested
+        form.enabled = baseline.enabled
+        form.events = baseline.events
+        form.quietHoursEnabled = baseline.quietHoursEnabled
+        form.quietStartTime = BarkPushFormState.makeTimeDate(hour: baseline.quietStartHour, minute: baseline.quietStartMinute)
+        form.quietEndTime = BarkPushFormState.makeTimeDate(hour: baseline.quietEndHour, minute: baseline.quietEndMinute)
+        form.quietBypassHardL2 = baseline.quietBypassHardL2
     }
 
     // MARK: - Helpers
@@ -1695,10 +2092,10 @@ private struct EditDirectUrlsSheetView: View {
                         ))
                     }
                 }
+                .listRowBackground(NousTheme.cardBackground)
             }
+            .nousGroupedFormStyle()
             .scrollDismissesKeyboard(.interactively)
-            .scrollContentBackground(.hidden)
-            .background(NousTheme.surface)
             .navigationTitle(L10n.t("Edit Direct URLs", "编辑直连地址"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {

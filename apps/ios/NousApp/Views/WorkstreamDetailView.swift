@@ -46,6 +46,7 @@ struct WorkstreamDetailView: View {
     @State private var activeSheet: WorkstreamModalSheet? = nil
     @State private var showArchiveToggleAlert = false
     @State private var isTogglingArchive = false
+    @State private var isHeaderExpanded = false
 
     private var workstream: WorkstreamSummary? {
         detail?.workstream ?? store.snapshot.workstreams.first(where: { $0.id == workstreamId })
@@ -139,49 +140,55 @@ struct WorkstreamDetailView: View {
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 14) {
-                if let ws = workstream {
-                    headerCard(ws)
-                }
-
-                // Segmented Switcher: Brief & Docs vs Linked Sessions
-                Picker(L10n.t("Section", "视图"), selection: $activeTab) {
-                    Text(L10n.t("Brief & Docs", "概览与文档"))
-                        .tag(WorkstreamDetailTab.docs)
-                    Text(L10n.t("Sessions (\(linkedSessions.count))", "关联会话 (\(linkedSessions.count))"))
-                        .tag(WorkstreamDetailTab.sessions)
-                }
-                .pickerStyle(.segmented)
-                .accessibilityIdentifier("workstream-segment-picker")
-
-                if let loadError {
-                    HStack(spacing: 8) {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .foregroundStyle(NousTheme.warn)
-                        Text(loadError)
-                            .font(.caption)
-                            .foregroundStyle(NousTheme.inkSecondary)
-                        Spacer()
-                        Button(L10n.t("Retry", "重试")) {
-                            Task { await loadWorkstreamDetail() }
-                        }
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(NousTheme.accent)
+            VStack(alignment: .leading, spacing: 0) {
+                VStack(alignment: .leading, spacing: 12) {
+                    if let ws = workstream {
+                        headerCard(ws)
                     }
-                    .padding(12)
-                    .calmCard(cornerRadius: NousTheme.radiusMedium, fill: NousTheme.cardBackground, border: NousTheme.warn.opacity(0.35))
+
+                    // Segmented Switcher: Brief & Docs vs Linked Sessions
+                    Picker(L10n.t("Section", "视图"), selection: $activeTab) {
+                        Text(L10n.t("Brief & Docs", "概览与文档"))
+                            .tag(WorkstreamDetailTab.docs)
+                        Text(L10n.t("Sessions (\(linkedSessions.count))", "关联会话 (\(linkedSessions.count))"))
+                            .tag(WorkstreamDetailTab.sessions)
+                    }
+                    .pickerStyle(.segmented)
+                    .accessibilityIdentifier("workstream-segment-picker")
+
+                    if let loadError {
+                        HStack(spacing: 8) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .foregroundStyle(NousTheme.warn)
+                            Text(loadError)
+                                .font(.caption)
+                                .foregroundStyle(NousTheme.inkSecondary)
+                            Spacer()
+                            Button(L10n.t("Retry", "重试")) {
+                                Task { await loadWorkstreamDetail() }
+                            }
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(NousTheme.accent)
+                        }
+                        .padding(12)
+                        .calmCard(cornerRadius: NousTheme.radiusMedium, fill: NousTheme.cardBackground, border: NousTheme.warn.opacity(0.35))
+                    }
                 }
+                .padding(.horizontal, 16)
+                .padding(.top, 12)
+                .padding(.bottom, 12)
+                .background(NousTheme.surface)
 
                 if activeTab == .docs {
                     docsReaderSection
                 } else {
                     linkedSessionsSection
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 12)
                 }
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 14)
         }
-        .background(NousTheme.surface.ignoresSafeArea())
+        .background((activeTab == .docs ? NousTheme.canvas : NousTheme.surface).ignoresSafeArea())
         .environment(\.nousFilePreviewContext, filePreviewContext)
         .navigationTitle(workstream?.title ?? L10n.t("Workstream", "工作流"))
         .navigationBarTitleDisplayMode(.inline)
@@ -298,153 +305,110 @@ struct WorkstreamDetailView: View {
         .accessibilityIdentifier("workstream-detail-view")
     }
 
-    // MARK: - Header Card
+    // MARK: - Concise Collapsible 2-Line Header Summary
 
     private func headerCard(_ ws: WorkstreamSummary) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(alignment: .top, spacing: 10) {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(ws.title)
-                        .font(.headline.weight(.bold))
-                        .foregroundStyle(NousTheme.inkPrimary)
-                        .fixedSize(horizontal: false, vertical: true)
+        let hasExtraMeta = coordinatorBot != nil || !ws.tags.isEmpty
+        return VStack(alignment: .leading, spacing: 8) {
+            Button {
+                guard hasExtraMeta else { return }
+                Haptics.light()
+                withAnimation(.easeInOut(duration: 0.18)) {
+                    isHeaderExpanded.toggle()
+                }
+            } label: {
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack(alignment: .center, spacing: 8) {
+                        Text(ws.title)
+                            .font(.subheadline.weight(.bold))
+                            .foregroundStyle(NousTheme.inkPrimary)
+                            .lineLimit(isHeaderExpanded ? 3 : 1)
+                            .multilineTextAlignment(.leading)
+
+                        Spacer(minLength: 4)
+
+                        if hasExtraMeta {
+                            Image(systemName: isHeaderExpanded ? "chevron.up" : "chevron.down")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(NousTheme.inkTertiary)
+                        }
+                    }
 
                     HStack(spacing: 8) {
                         Text(L10n.workstreamPhase(ws.phase))
                             .font(.caption2.weight(.semibold))
                             .foregroundStyle(phaseColor(ws.phase))
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 3)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
                             .background(phaseColor(ws.phase).opacity(0.13), in: Capsule())
 
                         if ws.status == "archived" {
                             Text(L10n.t("Archived", "已归档"))
                                 .font(.caption2.weight(.semibold))
                                 .foregroundStyle(NousTheme.inkSecondary)
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 3)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2)
                                 .background(NousTheme.surfaceSubtle, in: Capsule())
                         }
+
+                        Text(L10n.t("\(docs.count) docs · \(linkedSessions.count) sessions", "\(docs.count) 文档 · \(linkedSessions.count) 会话"))
+                            .font(.caption2)
+                            .foregroundStyle(NousTheme.inkSecondary)
+                            .lineLimit(1)
+
+                        Spacer(minLength: 4)
 
                         Text(L10n.relativeTime(fromMs: ws.updatedAt))
                             .font(.caption2)
                             .foregroundStyle(NousTheme.inkTertiary)
+                            .lineLimit(1)
                     }
                 }
-                Spacer(minLength: 4)
+                .contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
 
-            if let bot = coordinatorBot {
-                HStack(spacing: 8) {
-                    BotMonogramAvatar(name: bot.name, seed: bot.slug, size: 24)
-                    Text(L10n.t("Coordinator: \(bot.name)", "统筹智能体：\(bot.name)"))
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(NousTheme.inkSecondary)
+            if isHeaderExpanded {
+                Divider().overlay(NousTheme.hairline)
+
+                if let bot = coordinatorBot {
+                    HStack(spacing: 8) {
+                        BotMonogramAvatar(name: bot.name, seed: bot.slug, size: 22)
+                        Text(L10n.t("Coordinator: \(bot.name)", "统筹智能体：\(bot.name)"))
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(NousTheme.inkSecondary)
+                    }
                 }
-            }
 
-            if !ws.tags.isEmpty {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 6) {
-                        ForEach(ws.tags, id: \.self) { tag in
-                            Text("#\(tag)")
-                                .font(.caption2.monospaced().weight(.medium))
-                                .foregroundStyle(NousTheme.inkSecondary)
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 3)
-                                .background(NousTheme.surfaceSubtle, in: Capsule())
+                if !ws.tags.isEmpty {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            ForEach(ws.tags, id: \.self) { tag in
+                                Text("#\(tag)")
+                                    .font(.caption2.monospaced().weight(.medium))
+                                    .foregroundStyle(NousTheme.inkSecondary)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 3)
+                                    .background(NousTheme.surfaceSubtle, in: Capsule())
+                            }
                         }
                     }
-                }
-                .scrollClipDisabled()
-            }
-
-            HStack(spacing: 14) {
-                Label(
-                    L10n.t("\(docs.count) docs", "\(docs.count) 篇文档"),
-                    systemImage: "doc.text"
-                )
-                .font(.caption2.weight(.medium))
-                .foregroundStyle(NousTheme.inkSecondary)
-
-                Label(
-                    L10n.t("\(linkedSessions.count) sessions", "\(linkedSessions.count) 个会话"),
-                    systemImage: "bubble.left.and.bubble.right"
-                )
-                .font(.caption2.weight(.medium))
-                .foregroundStyle(NousTheme.inkSecondary)
-
-                Spacer()
-            }
-
-            // Quick Workstream Actions Strip
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
-                    Button {
-                        Haptics.light()
-                        activeSheet = .newSession
-                    } label: {
-                        Label(L10n.t("New Session", "新建会话"), systemImage: "plus.bubble")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(NousTheme.primaryButtonFg)
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 7)
-                            .background(NousTheme.primaryButtonBg, in: Capsule())
-                    }
-                    .buttonStyle(CalmPressButtonStyle())
-                    .disabled(store.snapshot.bots.isEmpty)
-                    .opacity(store.snapshot.bots.isEmpty ? 0.45 : 1.0)
-                    .accessibilityIdentifier("workstream-new-session-button")
-
-                    Button {
-                        Haptics.light()
-                        activeSheet = .editWorkstream
-                    } label: {
-                        Label(L10n.t("Edit Phase & Brief", "编辑阶段与概览"), systemImage: "pencil")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(NousTheme.inkPrimary)
-                            .padding(.horizontal, 11)
-                            .padding(.vertical, 7)
-                            .background(NousTheme.surfaceElevated, in: Capsule())
-                            .overlay(Capsule().strokeBorder(NousTheme.hairline, lineWidth: 1))
-                    }
-                    .buttonStyle(CalmPressButtonStyle())
-                    .accessibilityIdentifier("workstream-edit-button")
-
-                    Button {
-                        Haptics.light()
-                        showArchiveToggleAlert = true
-                    } label: {
-                        Label(
-                            isArchived ? L10n.t("Reopen", "重新开启") : L10n.t("Archive", "归档"),
-                            systemImage: isArchived ? "tray.and.arrow.up" : "archivebox"
-                        )
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(isArchived ? NousTheme.ok : NousTheme.inkSecondary)
-                        .padding(.horizontal, 11)
-                        .padding(.vertical, 7)
-                        .background(NousTheme.surfaceElevated, in: Capsule())
-                        .overlay(Capsule().strokeBorder(NousTheme.hairline, lineWidth: 1))
-                    }
-                    .buttonStyle(CalmPressButtonStyle())
-                    .disabled(isTogglingArchive)
-                    .opacity(isTogglingArchive ? 0.45 : 1.0)
-                    .accessibilityIdentifier("workstream-archive-toggle-button")
+                    .scrollClipDisabled()
                 }
             }
-            .scrollClipDisabled()
         }
-        .padding(14)
-        .calmCard()
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .calmCard(cornerRadius: NousTheme.radiusMedium)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("workstream-header-card")
     }
 
-    // MARK: - Brief & Docs Reader Section
+    // MARK: - Full-Bleed Brief & Docs Reader Section
 
     @ViewBuilder
     private var docsReaderSection: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 0) {
             // Document Selector Pills (Brief + all Workstream Markdown docs)
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
@@ -471,12 +435,15 @@ struct WorkstreamDetailView: View {
                         }
                     }
                 }
-                .padding(.vertical, 2)
+                .padding(.horizontal, 16)
+                .padding(.bottom, 10)
             }
-            .scrollClipDisabled()
+            .background(NousTheme.surface)
 
-            // Document Reader Card
-            VStack(alignment: .leading, spacing: 12) {
+            Divider().overlay(NousTheme.hairline)
+
+            // Full-Bleed Document Reading Canvas (`NousTheme.canvas` + `.document` density)
+            VStack(alignment: .leading, spacing: 14) {
                 HStack(alignment: .center, spacing: 8) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text(activeDocTitle)
@@ -586,12 +553,16 @@ struct WorkstreamDetailView: View {
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 24)
                 } else {
-                    MarkdownContentView(text: activeMarkdown, store: store)
+                    MarkdownContentView(text: activeMarkdown, store: store, density: .document)
                         .equatable()
                 }
             }
-            .padding(14)
-            .calmCard()
+            .padding(.horizontal, 18)
+            .padding(.top, 16)
+            .padding(.bottom, 36)
+            .frame(maxWidth: 740, alignment: .leading)
+            .frame(maxWidth: .infinity, alignment: .center)
+            .background(NousTheme.canvas)
             .accessibilityElement(children: .contain)
             .accessibilityIdentifier("workstream-doc-reader-card")
         }
@@ -875,6 +846,7 @@ private struct WorkstreamNewSessionSheet: View {
                     }
                     .scrollClipDisabled()
                 }
+                .listRowBackground(NousTheme.cardBackground)
 
                 Section(L10n.t("Session Details (Optional)", "会话信息（可选）")) {
                     TextField(L10n.t("Session title", "会话标题"), text: $titleText)
@@ -885,6 +857,7 @@ private struct WorkstreamNewSessionSheet: View {
                     )
                     .lineLimit(3...6)
                 }
+                .listRowBackground(NousTheme.cardBackground)
 
                 if let createErrorMessage {
                     Section {
@@ -897,9 +870,11 @@ private struct WorkstreamNewSessionSheet: View {
                                 .fixedSize(horizontal: false, vertical: true)
                         }
                     }
+                    .listRowBackground(NousTheme.cardBackground)
                     .accessibilityIdentifier("workstream-new-session-error")
                 }
             }
+            .nousGroupedFormStyle()
             .scrollDismissesKeyboard(.interactively)
             .navigationTitle(L10n.t("New Workstream Session", "在工作流中新建会话"))
             .navigationBarTitleDisplayMode(.inline)
@@ -1008,6 +983,7 @@ private struct WorkstreamEditorSheet: View {
                     }
                     .accessibilityIdentifier("workstream-editor-phase-picker")
                 }
+                .listRowBackground(NousTheme.cardBackground)
 
                 Section(L10n.t("Brief (Markdown)", "工作流概览 (Markdown)")) {
                     TextEditor(text: $briefMd)
@@ -1015,6 +991,7 @@ private struct WorkstreamEditorSheet: View {
                         .frame(minHeight: 180)
                         .accessibilityIdentifier("workstream-editor-brief-field")
                 }
+                .listRowBackground(NousTheme.cardBackground)
 
                 if let saveError {
                     Section {
@@ -1022,8 +999,10 @@ private struct WorkstreamEditorSheet: View {
                             .font(.caption)
                             .foregroundStyle(NousTheme.danger)
                     }
+                    .listRowBackground(NousTheme.cardBackground)
                 }
             }
+            .nousGroupedFormStyle()
             .scrollDismissesKeyboard(.interactively)
             .navigationTitle(L10n.t("Edit Workstream", "编辑工作流"))
             .navigationBarTitleDisplayMode(.inline)

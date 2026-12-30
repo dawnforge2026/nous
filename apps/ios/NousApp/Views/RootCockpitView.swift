@@ -3,7 +3,7 @@ import SwiftUI
 
 private enum RootModalSheet: Identifiable {
     case hubSwitcher
-    case settings
+    case settings(initialRoute: SettingsRoute? = nil)
     case qrScanner(initialInput: String?)
     case voice(preferredBot: BotSummary?, initialBotQuery: String?)
     case sessionInspector(sessionId: String)
@@ -13,7 +13,7 @@ private enum RootModalSheet: Identifiable {
     var id: String {
         switch self {
         case .hubSwitcher: return "hubSwitcher"
-        case .settings: return "settings"
+        case .settings(let route): return "settings:\(route?.rawValue ?? "root")"
         case .qrScanner(let input): return "qrScanner:\(input ?? "")"
         case .voice(let bot, let query): return "voice:\(bot?.id ?? query ?? "any")"
         case .sessionInspector(let sid): return "sessionInspector:\(sid)"
@@ -44,7 +44,7 @@ struct RootCockpitView: View {
                     store: store,
                     startConversationAtTop: startConversationAtTop,
                     onOpenHubSwitcher: { activeSheet = .hubSwitcher },
-                    onOpenSettings: { activeSheet = .settings },
+                    onOpenSettings: { activeSheet = .settings() },
                     onOpenVoice: { bot in
                         activeSheet = .voice(preferredBot: bot, initialBotQuery: nil)
                     },
@@ -55,7 +55,7 @@ struct RootCockpitView: View {
                     }
                 )
                 .hubDrainRibbonInset(store: store) {
-                    presentSheetSafely(.settings)
+                    presentSheetSafely(.settings(initialRoute: .hubMaintenance))
                 }
             } else {
                 TabView(selection: $store.selectedTab) {
@@ -69,7 +69,7 @@ struct RootCockpitView: View {
                         )
                             .toolbar { topCockpitToolbar }
                             .hubDrainRibbonInset(store: store) {
-                                presentSheetSafely(.settings)
+                                presentSheetSafely(.settings(initialRoute: .hubMaintenance))
                             }
                             .offlineReconnectInset(store: store)
                     }
@@ -83,7 +83,7 @@ struct RootCockpitView: View {
                         NeedsYouView(store: store)
                             .toolbar { topCockpitToolbar }
                             .hubDrainRibbonInset(store: store) {
-                                presentSheetSafely(.settings)
+                                presentSheetSafely(.settings(initialRoute: .hubMaintenance))
                             }
                             .offlineReconnectInset(store: store)
                     }
@@ -97,14 +97,14 @@ struct RootCockpitView: View {
                     NavigationStack {
                         FleetView(
                             store: store,
-                            onOpenSettings: { activeSheet = .settings },
+                            onOpenSettings: { activeSheet = .settings() },
                             onVoiceForBot: { bot in
                                 activeSheet = .voice(preferredBot: bot, initialBotQuery: nil)
                             }
                         )
                         .toolbar { topCockpitToolbar }
                         .hubDrainRibbonInset(store: store) {
-                            presentSheetSafely(.settings)
+                            presentSheetSafely(.settings(initialRoute: .hubMaintenance))
                         }
                         .offlineReconnectInset(store: store)
                     }
@@ -167,12 +167,16 @@ struct RootCockpitView: View {
                         activeSheet = nil
                     },
                     onOpenSettings: {
-                        pendingSheetAfterDismiss = .settings
+                        pendingSheetAfterDismiss = .settings()
                         activeSheet = nil
                     }
                 )
-            case .settings:
-                SettingsSheetView(store: store, notificationManager: notificationManager)
+            case .settings(let initialRoute):
+                SettingsSheetView(
+                    store: store,
+                    notificationManager: notificationManager,
+                    initialRoute: initialRoute
+                )
             case .qrScanner(let initialInput):
                 QRScannerSheetView(store: store, initialInput: initialInput)
             case .voice(let preferredBot, let initialBotQuery):
@@ -202,7 +206,7 @@ struct RootCockpitView: View {
             Button(L10n.t("OK", "确定")) {
                 store.clearRevokedNotice()
                 if !store.hubs.isEmpty {
-                    activeSheet = .settings
+                    activeSheet = .settings()
                 }
             }
         } message: {
@@ -215,7 +219,7 @@ struct RootCockpitView: View {
             didApplyInitialModal = true
             switch route {
             case "settings":
-                activeSheet = .settings
+                activeSheet = .settings()
             case "raceArena":
                 if let firstRace = store.races.first {
                     activeSheet = .raceArena(race: firstRace)

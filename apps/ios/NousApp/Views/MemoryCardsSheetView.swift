@@ -115,6 +115,7 @@ struct MemoryCardsSheetView: View {
 
     @State private var scopeFilter: MemoryScopeFilter = .all
     @State private var searchQuery: String = ""
+    @State private var isSearchPresented: Bool = false
     @State private var isLoading = false
     @State private var selectedCardSummary: MemoryCardSummary? = nil
     @State private var editorMode: MemoryEditorMode? = nil
@@ -137,69 +138,35 @@ struct MemoryCardsSheetView: View {
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
-                VStack(spacing: 10) {
-                    // Scope filter pills
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 6) {
-                            ForEach(MemoryScopeFilter.allCases) { filter in
-                                let isSelected = scopeFilter == filter
-                                Button {
-                                    Haptics.selection()
-                                    scopeFilter = filter
-                                } label: {
-                                    Text(filter.label)
-                                        .font(.caption.weight(.semibold))
-                                        .foregroundStyle(isSelected ? NousTheme.primaryButtonFg : NousTheme.inkSecondary)
-                                        .padding(.horizontal, 12)
-                                        .padding(.vertical, 6)
-                                        .background(
-                                            isSelected ? NousTheme.primaryButtonBg : NousTheme.cardBackground,
-                                            in: Capsule()
-                                        )
-                                        .overlay(
-                                            Capsule().strokeBorder(isSelected ? Color.clear : NousTheme.hairline, lineWidth: 1)
-                                        )
-                                }
-                                .buttonStyle(.plain)
-                                .accessibilityIdentifier("memory-scope-\(filter.rawValue)")
-                            }
-                        }
-                    }
-
-                    // Instant keyword search bar
-                    HStack(spacing: 8) {
-                        Image(systemName: "magnifyingglass")
-                            .foregroundStyle(NousTheme.inkTertiary)
-                        TextField(
-                            L10n.t("Search key, summary, or tag…", "搜索 key、摘要或标签…"),
-                            text: $searchQuery
-                        )
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled(true)
-                        .accessibilityIdentifier("memory-cards-search-field")
-
-                        if !searchQuery.isEmpty {
+                // Scope filter pills
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(MemoryScopeFilter.allCases) { filter in
+                            let isSelected = scopeFilter == filter
                             Button {
-                                searchQuery = ""
+                                Haptics.selection()
+                                scopeFilter = filter
                             } label: {
-                                Image(systemName: "xmark.circle.fill")
-                                    .foregroundStyle(NousTheme.inkTertiary)
+                                Text(filter.label)
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(isSelected ? NousTheme.primaryButtonFg : NousTheme.inkSecondary)
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 6)
+                                    .background(
+                                        isSelected ? NousTheme.primaryButtonBg : NousTheme.cardBackground,
+                                        in: Capsule()
+                                    )
+                                    .overlay(
+                                        Capsule().strokeBorder(isSelected ? Color.clear : NousTheme.hairline, lineWidth: 1)
+                                    )
                             }
                             .buttonStyle(.plain)
-                            .accessibilityLabel(L10n.t("Clear search", "清空搜索"))
+                            .accessibilityIdentifier("memory-scope-\(filter.rawValue)")
                         }
                     }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 9)
-                    .background(NousTheme.cardBackground, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .strokeBorder(NousTheme.hairline, lineWidth: 1)
-                    )
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 10)
                 }
-                .padding(.horizontal, 16)
-                .padding(.top, 10)
-                .padding(.bottom, 10)
 
                 Divider().overlay(NousTheme.hairline)
 
@@ -230,22 +197,23 @@ struct MemoryCardsSheetView: View {
                 }
             }
             .background(NousTheme.surface.ignoresSafeArea())
+            .searchable(
+                text: $searchQuery,
+                isPresented: $isSearchPresented,
+                placement: .navigationBarDrawer(displayMode: .always),
+                prompt: L10n.t("Search key, summary, or #tag…", "搜索 key、摘要或 #标签…")
+            )
             .accessibilityElement(children: .contain)
             .accessibilityIdentifier("memory-cards-sheet")
             .navigationTitle(L10n.t("L4 Memory Cards", "L4 记忆卡片"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    Button(L10n.t("Done", "完成")) {
-                        dismiss()
-                    }
-                    .fontWeight(.semibold)
-                    .accessibilityIdentifier("memory-cards-done-button")
-                }
-
                 ToolbarItem(placement: .topBarTrailing) {
                     Button {
                         Haptics.light()
+                        isSearchPresented = false
+                        searchQuery = ""
+                        scopeFilter = .all
                         editorMode = .create
                     } label: {
                         Image(systemName: "plus.circle.fill")
@@ -256,6 +224,13 @@ struct MemoryCardsSheetView: View {
                     .accessibilityLabel(L10n.t("New Memory Card", "新建记忆卡片"))
                     .accessibilityIdentifier("memory-cards-add-button")
                 }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button(L10n.t("Done", "完成")) {
+                        dismiss()
+                    }
+                    .fontWeight(.semibold)
+                    .accessibilityIdentifier("memory-cards-done-button")
+                }
             }
             .navigationDestination(item: $selectedCardSummary) { summary in
                 MemoryCardDetailView(
@@ -265,6 +240,8 @@ struct MemoryCardsSheetView: View {
                         editorMode = .edit(detail)
                     },
                     onDeleted: {
+                        searchQuery = ""
+                        isSearchPresented = false
                         selectedCardSummary = nil
                     }
                 )
@@ -291,6 +268,7 @@ struct MemoryCardsSheetView: View {
     private func memoryCardRow(_ card: MemoryCardSummary) -> some View {
         Button {
             Haptics.selection()
+            isSearchPresented = false
             selectedCardSummary = card
         } label: {
             VStack(alignment: .leading, spacing: 7) {
@@ -614,10 +592,16 @@ private struct MemoryCardEditorSheet: View {
     @State private var selectedBotId: String = ""
     @State private var selectedProjectId: String = ""
     @State private var keyText: String = ""
+    @State private var didManuallyEditKey = false
     @State private var summaryText: String = ""
+    @State private var tagsText: String = ""
     @State private var contentText: String = ""
     @State private var isSaving = false
     @State private var validationError: String? = nil
+
+    private var parsedTags: [String] {
+        MemoryCardSlugHelper.parseTags(from: tagsText)
+    }
 
     private var isEditing: Bool { editingCard != nil }
 
@@ -692,29 +676,86 @@ private struct MemoryCardEditorSheet: View {
                     .disabled(isEditing)
                     .accessibilityIdentifier("memory-editor-category-picker")
                 }
+                .listRowBackground(NousTheme.cardBackground)
 
                 Section {
-                    TextField(L10n.t("e.g. build.ios-verify", "例如 build.ios-verify"), text: $keyText)
-                        .font(.body.monospaced())
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled(true)
-                        .disabled(isEditing)
-                        .accessibilityIdentifier("memory-editor-key-field")
+                    TextField(L10n.t("Title / one-line summary", "标题 / 简短单行摘要"), text: $summaryText)
+                        .onChange(of: summaryText) { _, next in
+                            guard !isEditing, !didManuallyEditKey else { return }
+                            keyText = MemoryCardSlugHelper.generateKey(from: next, category: category)
+                        }
+                        .accessibilityIdentifier("memory-editor-summary-field")
 
-                    if !keyText.isEmpty && !isKeyValid {
-                        Text(L10n.t(
-                            "Key must be 2–64 chars using lowercase letters, digits, '.', '_', or '-'.",
-                            "Key 需为 2–64 位小写字母、数字、'.'、'_' 或 '-'。"
-                        ))
-                        .font(.caption)
-                        .foregroundStyle(NousTheme.danger)
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(spacing: 6) {
+                            TextField(L10n.t("Auto-generated key (e.g. qa.dark-mode)", "自动生成 Key（可手动修改）"), text: Binding(
+                                get: { keyText },
+                                set: { next in
+                                    keyText = next
+                                    didManuallyEditKey = !next.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                }
+                            ))
+                            .font(.subheadline.monospaced())
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled(true)
+                            .disabled(isEditing)
+                            .accessibilityIdentifier("memory-editor-key-field")
+
+                            if !isEditing && didManuallyEditKey && !summaryText.isEmpty {
+                                Button(L10n.t("Auto", "自动")) {
+                                    didManuallyEditKey = false
+                                    keyText = MemoryCardSlugHelper.generateKey(from: summaryText, category: category)
+                                }
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(NousTheme.accent)
+                                .buttonStyle(.plain)
+                            }
+                        }
+
+                        if !keyText.isEmpty && !isKeyValid {
+                            Text(L10n.t(
+                                "Key must be 2–64 chars using lowercase letters, digits, '.', '_', or '-'.",
+                                "Key 需为 2–64 位小写字母、数字、'.'、'_' 或 '-'。"
+                            ))
+                            .font(.caption)
+                            .foregroundStyle(NousTheme.danger)
+                        }
                     }
 
-                    TextField(L10n.t("Short one-line summary", "简短单行摘要"), text: $summaryText)
-                        .accessibilityIdentifier("memory-editor-summary-field")
+                    VStack(alignment: .leading, spacing: 6) {
+                        TextField(
+                            L10n.t("#tags (e.g. #ios #qa #review)", "#标签（如 #ios #qa #review）"),
+                            text: $tagsText
+                        )
+                        .font(.subheadline)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled(true)
+                        .accessibilityIdentifier("memory-editor-tags-field")
+
+                        if !parsedTags.isEmpty {
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 5) {
+                                    ForEach(parsedTags, id: \.self) { tag in
+                                        Text("#\(tag)")
+                                            .font(.caption2.weight(.medium))
+                                            .foregroundStyle(NousTheme.accent)
+                                            .padding(.horizontal, 7)
+                                            .padding(.vertical, 2.5)
+                                            .background(NousTheme.accentSoft, in: Capsule())
+                                    }
+                                }
+                            }
+                        }
+                    }
                 } header: {
-                    Text(L10n.t("Key & Summary", "标识与摘要"))
+                    Text(L10n.t("Title, Key & Tags", "标题、标识与标签"))
+                } footer: {
+                    Text(L10n.t(
+                        "Key auto-generates from your title; edit it anytime to override. Up to 8 #tags supported.",
+                        "标识会根据标题自动生成，也可手动覆盖；最多支持 8 个 #标签。"
+                    ))
                 }
+                .listRowBackground(NousTheme.cardBackground)
 
                 Section(L10n.t("Markdown Content", "Markdown 正文")) {
                     TextEditor(text: $contentText)
@@ -722,6 +763,7 @@ private struct MemoryCardEditorSheet: View {
                         .font(.body)
                         .accessibilityIdentifier("memory-editor-content-field")
                 }
+                .listRowBackground(NousTheme.cardBackground)
 
                 if let validationError {
                     Section {
@@ -729,7 +771,13 @@ private struct MemoryCardEditorSheet: View {
                             .font(.caption)
                             .foregroundStyle(NousTheme.danger)
                     }
+                    .listRowBackground(NousTheme.cardBackground)
                 }
+            }
+            .nousGroupedFormStyle()
+            .onChange(of: category) { _, nextCat in
+                guard !isEditing, !didManuallyEditKey, !summaryText.isEmpty else { return }
+                keyText = MemoryCardSlugHelper.generateKey(from: summaryText, category: nextCat)
             }
             .accessibilityElement(children: .contain)
             .accessibilityIdentifier("memory-card-editor-sheet")
@@ -767,7 +815,9 @@ private struct MemoryCardEditorSheet: View {
                     scope = card.scope
                     category = card.category
                     keyText = card.key
+                    didManuallyEditKey = true
                     summaryText = card.summary
+                    tagsText = card.tags.map { "#\($0)" }.joined(separator: " ")
                     contentText = card.content
                     selectedBotId = card.botId ?? card.scopeId ?? store.snapshot.bots.first?.slug ?? ""
                     selectedProjectId = card.projectId ?? card.scopeId ?? store.snapshot.projects.first?.id ?? ""
@@ -801,7 +851,8 @@ private struct MemoryCardEditorSheet: View {
             category: category,
             key: normalizedKey,
             summary: cleanedSummary,
-            content: cleanedContent
+            content: cleanedContent,
+            stageTags: parsedTags.isEmpty ? nil : parsedTags
         )
         if let saved = await store.upsertMemoryCard(input) {
             Haptics.success()

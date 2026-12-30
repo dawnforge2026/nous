@@ -7,71 +7,39 @@ struct ActiveApprovalGrantsSectionView: View {
     @Bindable var store: MultiHubStore
     let sessionId: String
     let botId: String?
+    @Binding var grants: [ApprovalGrantRecord]
 
-    @State private var grants: [ApprovalGrantRecord] = []
-    @State private var isLoading = false
     @State private var revokingGrantId: String? = nil
     @State private var confirmRevokeGrant: ApprovalGrantRecord? = nil
 
     var body: some View {
         Section {
-            if isLoading && grants.isEmpty {
-                HStack(spacing: 8) {
-                    ProgressView()
-                        .controlSize(.small)
-                    Text(L10n.t("Loading L2 grants…", "正在加载 L2 持久授权…"))
-                        .font(.caption)
-                        .foregroundStyle(NousTheme.inkSecondary)
-                }
+            ForEach(grants) { grant in
+                ApprovalGrantRowCard(
+                    grant: grant,
+                    isRevoking: revokingGrantId == grant.id,
+                    onRequestRevoke: {
+                        Haptics.warning()
+                        confirmRevokeGrant = grant
+                    }
+                )
                 .listRowBackground(NousTheme.cardBackground)
-            } else if grants.isEmpty {
-                HStack(spacing: 8) {
-                    Image(systemName: "checkmark.shield")
-                        .font(.subheadline)
-                        .foregroundStyle(NousTheme.ok)
-                    Text(L10n.t(
-                        "No standing L2 approval grants active for this session.",
-                        "当前会话没有生效中的 L2 持久授权。"
-                    ))
-                    .font(.caption)
-                    .foregroundStyle(NousTheme.inkSecondary)
-                }
-                .padding(.vertical, 2)
-                .listRowBackground(NousTheme.cardBackground)
-                .accessibilityIdentifier("inspector-approval-grants-empty")
-            } else {
-                ForEach(grants) { grant in
-                    ApprovalGrantRowCard(
-                        grant: grant,
-                        isRevoking: revokingGrantId == grant.id,
-                        onRequestRevoke: {
-                            Haptics.warning()
-                            confirmRevokeGrant = grant
-                        }
-                    )
-                    .listRowBackground(NousTheme.cardBackground)
-                    .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                        Button(role: .destructive) {
-                            Haptics.warning()
-                            confirmRevokeGrant = grant
-                        } label: {
-                            Label(L10n.t("Revoke", "撤销"), systemImage: "xmark.shield")
-                        }
+                .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                    Button(role: .destructive) {
+                        Haptics.warning()
+                        confirmRevokeGrant = grant
+                    } label: {
+                        Label(L10n.t("Revoke", "撤销"), systemImage: "xmark.shield")
                     }
                 }
             }
         } header: {
             HStack(spacing: 6) {
                 Text(L10n.t("Active L2 Approval Grants", "生效中的 L2 授权"))
-                if !grants.isEmpty {
-                    Text("(\(grants.count))")
-                        .monospacedDigit()
-                }
+                Text("(\(grants.count))")
+                    .monospacedDigit()
             }
             .accessibilityIdentifier("inspector-approval-grants-header")
-        }
-        .task(id: sessionId) {
-            await loadGrants()
         }
         .confirmationDialog(
             L10n.t("Revoke L2 Approval Grant?", "撤销此 L2 持久授权？"),
@@ -98,13 +66,6 @@ struct ActiveApprovalGrantsSectionView: View {
                 ))
             }
         }
-    }
-
-    private func loadGrants() async {
-        isLoading = true
-        defer { isLoading = false }
-        let fetched = await store.fetchApprovalGrants(sessionId: sessionId, botId: botId)
-        grants = fetched.filter { !$0.isExpired() }
     }
 
     private func performRevoke(_ grant: ApprovalGrantRecord) async {

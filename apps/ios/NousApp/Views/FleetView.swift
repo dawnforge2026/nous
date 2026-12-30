@@ -59,23 +59,41 @@ struct FleetView: View {
 
     var body: some View {
         List {
-            // 0. Observatory & Knowledge Quick Access
+            // 1. Overview Strip (Observatory & Spend drill-down + L4 Memory Cards)
             Section {
                 FleetObservatorySummaryCard(store: store) {
                     showObservatorySheet = true
                 }
                 .listRowBackground(NousTheme.cardBackground)
 
+                NavigationLink {
+                    FleetObservatorySpendView(
+                        store: store,
+                        glance: $quotaGlance,
+                        isRefreshingQuota: $isRefreshingQuota,
+                        onRefreshQuota: {
+                            await refreshProviderQuotaNow()
+                        },
+                        onOpenObservatorySheet: {
+                            showObservatorySheet = true
+                        }
+                    )
+                } label: {
+                    FleetSpendAndQuotaDrilldownRow(glance: quotaGlance)
+                }
+                .listRowBackground(NousTheme.cardBackground)
+                .accessibilityIdentifier("fleet-observatory-spend-row")
+
                 FleetMemoryCardsRow(store: store) {
                     showMemoryCardsSheet = true
                 }
                 .listRowBackground(NousTheme.cardBackground)
             } header: {
-                Text(L10n.t("AgentOps & Knowledge", "运维观测与知识库"))
+                Text(L10n.t("Overview & Knowledge", "概览与知识库"))
                     .font(.caption.weight(.semibold))
             }
 
-            // 1. Bots Section
+            // 2. Bots Section
             Section {
                 if store.snapshot.bots.isEmpty {
                     Text(L10n.t("No Bots loaded. Pull to refresh or pair a Hub.", "暂无智能体，下拉刷新或配对 Hub。"))
@@ -93,16 +111,7 @@ struct FleetView: View {
                     .font(.caption.weight(.semibold))
             }
 
-            // 1b. Provider Plan Quota, Cost Budgets & Outdated CLI Glance
-            FleetQuotaSectionView(
-                glance: quotaGlance,
-                isRefreshingQuota: isRefreshingQuota,
-                onRefreshQuota: {
-                    await refreshProviderQuotaNow()
-                }
-            )
-
-            // 2. Workstreams Section (with Archived filter toggle)
+            // 3. Workstreams Section (with Archived filter toggle)
             if !store.snapshot.workstreams.isEmpty {
                 Section {
                     if visibleWorkstreams.isEmpty {
@@ -175,14 +184,14 @@ struct FleetView: View {
                 }
             }
 
-            // 3. Scheduled Wakeups & Cron Jobs
+            // 4. Schedules & Nodes (unified 4th cockpit section)
             Section {
                 if store.cronJobs.isEmpty {
                     HStack(spacing: 10) {
                         Image(systemName: "clock.badge.plus")
                             .foregroundStyle(NousTheme.inkTertiary)
                         Text(L10n.t(
-                            "No scheduled wakeups or cron jobs yet. Tap + on the right to schedule one.",
+                            "No scheduled wakeups or cron jobs yet. Tap + to schedule one.",
                             "暂无定时任务，点击右侧 + 创建单次唤醒或周期任务。"
                         ))
                         .font(.footnote)
@@ -196,27 +205,7 @@ struct FleetView: View {
                             .listRowBackground(NousTheme.cardBackground)
                     }
                 }
-            } header: {
-                HStack(alignment: .center) {
-                    Text(L10n.t("Scheduled Wakeups & Cron (\(store.cronJobs.count))", "定时唤醒与计划任务 (\(store.cronJobs.count))"))
-                        .font(.caption.weight(.semibold))
-                    Spacer()
-                    Button {
-                        Haptics.light()
-                        cronSheetMode = .create
-                    } label: {
-                        Image(systemName: "plus.circle.fill")
-                            .font(.subheadline)
-                            .foregroundStyle(NousTheme.accent)
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(L10n.t("Add scheduled wakeup or cron job", "新建定时唤醒或计划任务"))
-                    .accessibilityIdentifier("fleet-add-cron-button")
-                }
-            }
 
-            // 4. Execution Nodes
-            Section {
                 if store.snapshot.nodes.isEmpty {
                     HStack(spacing: 10) {
                         Image(systemName: "server.rack")
@@ -242,32 +231,25 @@ struct FleetView: View {
                     }
                 }
             } header: {
-                Text(L10n.t("Execution Nodes (\(store.snapshot.nodes.count))", "执行节点 (\(store.snapshot.nodes.count))"))
+                HStack(alignment: .center) {
+                    Text(L10n.t(
+                        "Schedules & Nodes (\(store.cronJobs.count) · \(store.snapshot.nodes.count))",
+                        "定时任务与节点 (\(store.cronJobs.count) · \(store.snapshot.nodes.count))"
+                    ))
                     .font(.caption.weight(.semibold))
-            }
-
-            // 5. Hubs & Security Settings Entry
-            Section {
-                Button {
-                    Haptics.light()
-                    onOpenSettings()
-                } label: {
-                    HStack(spacing: 10) {
-                        Image(systemName: "gearshape.fill")
+                    Spacer()
+                    Button {
+                        Haptics.light()
+                        cronSheetMode = .create
+                    } label: {
+                        Image(systemName: "plus.circle.fill")
+                            .font(.subheadline)
                             .foregroundStyle(NousTheme.accent)
-                        Text(L10n.t("Hubs, Storage, Push & Appearance", "Hub、存储、推送与外观设置"))
-                            .foregroundStyle(NousTheme.inkPrimary)
-                        Spacer()
-                        Image(systemName: "chevron.right")
-                            .font(.caption)
-                            .foregroundStyle(NousTheme.inkTertiary)
                     }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(L10n.t("Add scheduled wakeup or cron job", "新建定时唤醒或计划任务"))
+                    .accessibilityIdentifier("fleet-add-cron-button")
                 }
-                .accessibilityIdentifier("fleet-open-settings-button")
-                .listRowBackground(NousTheme.cardBackground)
-            } header: {
-                Text(L10n.t("Hub & Security", "Hub 与安全"))
-                    .font(.caption.weight(.semibold))
             }
         }
         .listStyle(.insetGrouped)
@@ -1358,50 +1340,61 @@ private struct NodeDetailSheet: View {
             }
 
             if !summaryLines.isEmpty {
-                VStack(alignment: .leading, spacing: 4) {
+                VStack(alignment: .leading, spacing: 6) {
                     ForEach(Array(summaryLines.enumerated()), id: \.offset) { _, item in
                         HStack(alignment: .firstTextBaseline, spacing: 8) {
-                            Text(item.key)
-                                .font(.caption2)
+                            Text(item.label)
+                                .font(.caption2.weight(.medium))
                                 .foregroundStyle(NousTheme.inkSecondary)
                             Spacer(minLength: 6)
-                            Text(item.value)
-                                .font(.caption2.monospaced())
-                                .foregroundStyle(NousTheme.inkPrimary)
-                                .multilineTextAlignment(.trailing)
+                            if let isHealthy = item.statusBool {
+                                HStack(spacing: 4) {
+                                    Image(systemName: isHealthy ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                                        .font(.system(size: 10))
+                                    Text(item.value)
+                                        .font(.caption2.weight(.semibold))
+                                }
+                                .foregroundStyle(isHealthy ? NousTheme.ok : NousTheme.warn)
+                            } else {
+                                Text(item.value)
+                                    .font(.caption2)
+                                    .foregroundStyle(NousTheme.inkPrimary)
+                                    .multilineTextAlignment(.trailing)
+                            }
                         }
                     }
                 }
-                .padding(8)
-                .background(NousTheme.surfaceElevated, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .padding(10)
+                .background(NousTheme.surfaceElevated, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
             }
         }
         .padding(.vertical, 2)
     }
 
-    private func extractDoctorSummaryLines(_ dict: [String: JSONValue]) -> [(key: String, value: String)] {
-        var rows: [(key: String, value: String)] = []
+    private func extractDoctorSummaryLines(_ dict: [String: JSONValue]) -> [(label: String, value: String, statusBool: Bool?)] {
+        var rows: [(label: String, value: String, statusBool: Bool?)] = []
         if let checks = dict["checks"]?.arrayValue {
             for check in checks.prefix(8) {
-                let name = check["name"]?.stringValue ?? check["id"]?.stringValue ?? "check"
+                let rawName = check["name"]?.stringValue ?? check["id"]?.stringValue ?? "check"
+                let okBool = check["ok"]?.boolValue ?? (check["status"]?.stringValue?.lowercased() == "ok" ? true : nil)
                 let status = check["status"]?.stringValue
-                    ?? (check["ok"]?.boolValue == true ? "ok" : (check["ok"]?.boolValue == false ? "failed" : ""))
+                    ?? (okBool == true ? L10n.t("OK", "正常") : (okBool == false ? L10n.t("Attention", "异常") : ""))
                 let detail = check["message"]?.stringValue ?? check["detail"]?.stringValue ?? status
                 if !detail.isEmpty {
-                    rows.append((key: name, value: detail))
+                    rows.append((label: humanizeDoctorKey(rawName), value: detail, statusBool: okBool))
                 }
             }
         }
         if rows.isEmpty {
-            let preferredKeys = ["nodeId", "platform", "arch", "checkedAt", "summary", "sandbox", "browser", "pty"]
+            let preferredKeys = ["platform", "arch", "checkedAt", "summary", "sandbox", "browser", "pty", "nodeId"]
             for key in preferredKeys {
                 if let val = dict[key], let formatted = formatScalar(val, key: key) {
-                    rows.append((key: key, value: formatted))
+                    rows.append((label: humanizeDoctorKey(key), value: formatted.text, statusBool: formatted.boolValue))
                 }
             }
             for key in dict.keys.sorted() where !preferredKeys.contains(key) && key != "status" && key != "checks" {
                 if let val = dict[key], let formatted = formatScalar(val, key: key) {
-                    rows.append((key: key, value: formatted))
+                    rows.append((label: humanizeDoctorKey(key), value: formatted.text, statusBool: formatted.boolValue))
                 }
                 if rows.count >= 8 { break }
             }
@@ -1409,17 +1402,43 @@ private struct NodeDetailSheet: View {
         return rows
     }
 
-    private func formatScalar(_ value: JSONValue, key: String) -> String? {
+    private func humanizeDoctorKey(_ raw: String) -> String {
+        switch raw.lowercased() {
+        case "nodeid", "node_id": return L10n.t("Node ID", "节点 ID")
+        case "platform": return L10n.t("Operating System", "操作系统")
+        case "arch": return L10n.t("Architecture", "架构")
+        case "checkedat", "checked_at": return L10n.t("Checked At", "体检时间")
+        case "summary": return L10n.t("Summary", "诊断摘要")
+        case "sandbox", "ossandbox", "os_sandbox": return L10n.t("OS Sandbox", "系统沙箱")
+        case "browser", "agentbrowser", "agent_browser": return L10n.t("Browser Engine", "浏览器引擎")
+        case "pty", "herdrcore", "herdr_core": return L10n.t("Terminal PTY", "终端 PTY")
+        case "acp", "acpproviders", "acp_providers": return L10n.t("ACP Providers", "ACP 提供方")
+        default:
+            // Convert camelCase / snake_case / kebab-case into Title Case words
+            let spaced = raw
+                .replacingOccurrences(of: "_", with: " ")
+                .replacingOccurrences(of: "-", with: " ")
+                .replacingOccurrences(of: #"([a-z])([A-Z])"#, with: "$1 $2", options: .regularExpression)
+            return spaced
+                .split(separator: " ")
+                .map { $0.prefix(1).uppercased() + $0.dropFirst().lowercased() }
+                .joined(separator: " ")
+        }
+    }
+
+    private func formatScalar(_ value: JSONValue, key: String) -> (text: String, boolValue: Bool?)? {
         switch value {
-        case .string(let s): return s.isEmpty ? nil : s
-        case .bool(let b): return b ? "true" : "false"
+        case .string(let s):
+            return s.isEmpty ? nil : (s, nil)
+        case .bool(let b):
+            return (b ? L10n.t("Ready", "正常") : L10n.t("Unavailable", "不可用"), b)
         case .number(let n):
             if key.lowercased().hasSuffix("at"), n > 1_000_000_000_000 {
-                return Date(timeIntervalSince1970: n / 1000.0).formatted(date: .abbreviated, time: .shortened)
+                return (Date(timeIntervalSince1970: n / 1000.0).formatted(date: .abbreviated, time: .shortened), nil)
             }
-            return n.rounded() == n ? String(Int64(n)) : String(format: "%.2f", n)
+            return (n.rounded() == n ? String(Int64(n)) : String(format: "%.2f", n), nil)
         case .array(let arr):
-            return arr.isEmpty ? nil : "\(arr.count) item(s)"
+            return arr.isEmpty ? nil : (L10n.t("\(arr.count) items", "\(arr.count) 项"), nil)
         case .object, .null:
             return nil
         }

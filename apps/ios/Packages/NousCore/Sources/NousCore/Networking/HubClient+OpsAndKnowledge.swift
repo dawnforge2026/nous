@@ -762,6 +762,7 @@ public extension MultiHubStore {
                 key: input.key,
                 summary: input.summary,
                 content: input.content,
+                tags: input.stageTags ?? [],
                 updatedAt: today,
                 verifiedAt: today,
                 ttlDays: input.ttlDays,

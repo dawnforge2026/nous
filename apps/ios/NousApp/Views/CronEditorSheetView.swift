@@ -15,8 +15,9 @@ private enum CronEditorField: Hashable {
 }
 
 /// Calm Precision Mobile Cron & One-Shot Wakeup Creator / Editor sheet.
-/// Supports creating new schedules or editing existing `CronJobRecord`s, debounced `/api/v1/cron/preview`
-/// validation & next-run times preview, Run History inspection when editing, and high-contrast bot chips.
+/// Features a native visual schedule builder (`Daily / Weekdays / Weekly [M..S] + Time Picker`)
+/// with an expandable `Advanced Cron` disclosure, Timezone picker, debounced `/api/v1/cron/preview`
+/// validation, Run History inspection, and Delete action in edit mode.
 struct CronEditorSheetView: View {
     @Bindable var store: MultiHubStore
     let editingJob: CronJobRecord?
@@ -26,6 +27,10 @@ struct CronEditorSheetView: View {
     @State private var selectedDelayMinutes: Int?
     @State private var wakeupDate: Date
     @State private var cronExpr: String
+    @State private var visualSchedule: VisualCronSchedule
+    @State private var visualTimeDate: Date
+    @State private var advancedCronExpanded: Bool
+    @State private var isSyncingVisualFromExpr = false
     @State private var timezone: String
     @State private var selectedBotId: String
     @State private var titleText: String
@@ -33,6 +38,8 @@ struct CronEditorSheetView: View {
     @State private var isEnabled: Bool
 
     @State private var isSubmitting = false
+    @State private var isDeleting = false
+    @State private var showDeleteConfirm = false
     @State private var errorMessage: String? = nil
 
     // Debounced cron preview
@@ -50,6 +57,9 @@ struct CronEditorSheetView: View {
     init(store: MultiHubStore, editingJob: CronJobRecord? = nil) {
         self.store = store
         self.editingJob = editingJob
+
+        let initialExpr: String
+        let initialTz: String
         if let job = editingJob {
             _mode = State(initialValue: job.scheduleMode == "once" ? .once : .recurring)
             if let runAt = job.runAt, runAt > 0 {
@@ -59,9 +69,9 @@ struct CronEditorSheetView: View {
                 _wakeupDate = State(initialValue: Date().addingTimeInterval(30 * 60))
                 _selectedDelayMinutes = State(initialValue: 30)
             }
-            _cronExpr = State(initialValue: job.cronExpr.isEmpty ? "30 9 * * 1-5" : job.cronExpr)
+            initialExpr = job.cronExpr.isEmpty ? "30 9 * * 1-5" : job.cronExpr
             let tz = job.timezone?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            _timezone = State(initialValue: tz.isEmpty ? TimeZone.current.identifier : tz)
+            initialTz = tz.isEmpty ? TimeZone.current.identifier : tz
             _selectedBotId = State(initialValue: job.botId ?? "")
             _titleText = State(initialValue: job.name)
             _promptText = State(initialValue: job.prompt ?? "")
@@ -70,17 +80,50 @@ struct CronEditorSheetView: View {
             _mode = State(initialValue: .once)
             _selectedDelayMinutes = State(initialValue: 30)
             _wakeupDate = State(initialValue: Date().addingTimeInterval(30 * 60))
-            _cronExpr = State(initialValue: "30 9 * * 1-5")
-            _timezone = State(initialValue: TimeZone.current.identifier)
+            initialExpr = "30 9 * * 1-5"
+            initialTz = TimeZone.current.identifier
             _selectedBotId = State(initialValue: "")
             _titleText = State(initialValue: "")
             _promptText = State(initialValue: "")
             _isEnabled = State(initialValue: true)
         }
+
+        _cronExpr = State(initialValue: initialExpr)
+        _timezone = State(initialValue: initialTz)
+        if let parsed = VisualCronSchedule.parse(from: initialExpr) {
+            _visualSchedule = State(initialValue: parsed)
+            _visualTimeDate = State(initialValue: Self.makeTimeDate(hour: parsed.hour, minute: parsed.minute))
+            _advancedCronExpanded = State(initialValue: false)
+        } else {
+            let fallback = VisualCronSchedule(frequency: .weekdays, hour: 9, minute: 30)
+            _visualSchedule = State(initialValue: fallback)
+            _visualTimeDate = State(initialValue: Self.makeTimeDate(hour: fallback.hour, minute: fallback.minute))
+            _advancedCronExpanded = State(initialValue: true)
+        }
     }
 
     private var isEditing: Bool {
         editingJob != nil
+    }
+
+    private var availableTimezones: [String] {
+        var list = [
+            TimeZone.current.identifier,
+            "UTC",
+            "Asia/Shanghai",
+            "Asia/Tokyo",
+            "Asia/Singapore",
+            "America/Los_Angeles",
+            "America/New_York",
+            "Europe/London",
+            "Europe/Berlin",
+            "Australia/Sydney",
+        ]
+        if !timezone.isEmpty && !list.contains(timezone) {
+            list.insert(timezone, at: 0)
+        }
+        var seen: Set<String> = []
+        return list.filter { seen.insert($0).inserted }
     }
 
     private let delayPresets: [(id: String, minutes: Int, label: String)] = [
@@ -123,7 +166,7 @@ struct CronEditorSheetView: View {
     }
 
     private var canSubmit: Bool {
-        guard !isSubmitting else { return false }
+        guard !isSubmitting && !isDeleting else { return false }
         guard !trimmedTitle.isEmpty, !trimmedPrompt.isEmpty else { return false }
         if mode == .recurring {
             return isCronExprValid && !hasServerValidationError
@@ -149,6 +192,7 @@ struct CronEditorSheetView: View {
                     if isEditing {
                         Toggle(L10n.t("Schedule Enabled", "启用定时调度"), isOn: $isEnabled)
                             .tint(NousTheme.ok)
+                            .listRowBackground(NousTheme.cardBackground)
                             .accessibilityIdentifier("cron-editor-enabled-toggle")
                     }
                 }
@@ -196,15 +240,17 @@ struct CronEditorSheetView: View {
                         )
                         .accessibilityIdentifier("cron-editor-date-picker")
                     }
+                    .listRowBackground(NousTheme.cardBackground)
                 } else {
                     Section {
+                        // Quick Presets Row
                         ScrollView(.horizontal, showsIndicators: false) {
                             HStack(spacing: 8) {
                                 ForEach(recurringPresets, id: \.id) { preset in
                                     let isSelected = trimmedCronExpr == preset.expr
                                     Button {
                                         Haptics.selection()
-                                        cronExpr = preset.expr
+                                        applyPresetExpression(preset.expr)
                                     } label: {
                                         Text(preset.label)
                                             .font(.caption.weight(.semibold))
@@ -223,19 +269,128 @@ struct CronEditorSheetView: View {
                             .padding(.vertical, 2)
                         }
 
-                        VStack(alignment: .leading, spacing: 6) {
-                            TextField("30 9 * * 1-5", text: $cronExpr)
-                                .font(.subheadline.monospaced())
-                                .textInputAutocapitalization(.never)
-                                .autocorrectionDisabled()
-                                .focused($focusedField, equals: .cronExpr)
-                                .accessibilityIdentifier("cron-editor-expr-field")
+                        // Native Visual Schedule Builder: Frequency (Daily / Weekdays / Weekly)
+                        Picker(L10n.t("Repeat", "重复周期"), selection: Binding(
+                            get: { visualSchedule.frequency },
+                            set: { nextFreq in
+                                Haptics.selection()
+                                visualSchedule.frequency = nextFreq
+                                if nextFreq == .weekly && visualSchedule.weekdays.isEmpty {
+                                    visualSchedule.weekdays = [.monday, .wednesday, .friday]
+                                }
+                                syncExprFromVisual()
+                            }
+                        )) {
+                            Text(L10n.t("Daily", "每天")).tag(VisualCronFrequency.daily)
+                            Text(L10n.t("Weekdays", "工作日")).tag(VisualCronFrequency.weekdays)
+                            Text(L10n.t("Weekly", "按周")).tag(VisualCronFrequency.weekly)
+                        }
+                        .pickerStyle(.segmented)
+                        .accessibilityIdentifier("cron-visual-frequency-picker")
 
+                        // Weekday M..S Circle Selector when Weekly
+                        if visualSchedule.frequency == .weekly {
+                            HStack(spacing: 6) {
+                                ForEach(CronWeekday.allCases.sorted()) { day in
+                                    let isSelected = visualSchedule.weekdays.contains(day)
+                                    Button {
+                                        Haptics.selection()
+                                        if isSelected {
+                                            if visualSchedule.weekdays.count > 1 {
+                                                visualSchedule.weekdays.remove(day)
+                                            }
+                                        } else {
+                                            visualSchedule.weekdays.insert(day)
+                                        }
+                                        syncExprFromVisual()
+                                    } label: {
+                                        Text(L10n.isChinese ? day.labelChinese : day.shortEnglish)
+                                            .font(.caption.weight(.bold))
+                                            .foregroundStyle(isSelected ? NousTheme.primaryButtonFg : NousTheme.inkPrimary)
+                                            .frame(maxWidth: .infinity, minHeight: 32)
+                                            .background(
+                                                isSelected ? NousTheme.primaryButtonBg : NousTheme.surfaceElevated,
+                                                in: Circle()
+                                            )
+                                    }
+                                    .buttonStyle(.plain)
+                                    .accessibilityLabel(L10n.isChinese ? "周\(day.labelChinese)" : day.labelEnglish)
+                                    .accessibilityIdentifier("cron-weekday-\(day.rawValue)")
+                                }
+                            }
+                            .padding(.vertical, 2)
+                        }
+
+                        // Native Time Picker
+                        DatePicker(
+                            L10n.t("Time", "执行时间"),
+                            selection: Binding(
+                                get: { visualTimeDate },
+                                set: { next in
+                                    visualTimeDate = next
+                                    let comps = Calendar.current.dateComponents([.hour, .minute], from: next)
+                                    visualSchedule.hour = comps.hour ?? 9
+                                    visualSchedule.minute = comps.minute ?? 0
+                                    syncExprFromVisual()
+                                }
+                            ),
+                            displayedComponents: .hourAndMinute
+                        )
+                        .accessibilityIdentifier("cron-visual-time-picker")
+
+                        // Timezone Picker
+                        Picker(L10n.t("Timezone", "时区"), selection: $timezone) {
+                            ForEach(availableTimezones, id: \.self) { tz in
+                                Text(tz).tag(tz)
+                            }
+                        }
+                        .accessibilityIdentifier("cron-editor-timezone-picker")
+
+                        // Expandable Advanced Cron Disclosure (explicit button row for reliable Form hit-testing)
+                        Button {
+                            Haptics.selection()
+                            withAnimation(.easeInOut(duration: 0.2)) {
+                                advancedCronExpanded.toggle()
+                            }
+                        } label: {
+                            HStack(spacing: 6) {
+                                Text(L10n.t("Advanced Cron", "高级 Cron 表达式"))
+                                    .font(.subheadline.weight(.medium))
+                                    .foregroundStyle(NousTheme.inkPrimary)
+                                Spacer()
+                                Text(trimmedCronExpr)
+                                    .font(.caption2.monospaced())
+                                    .foregroundStyle(NousTheme.inkSecondary)
+                                    .lineLimit(1)
+                                Image(systemName: "chevron.right")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(NousTheme.inkTertiary)
+                                    .rotationEffect(.degrees(advancedCronExpanded ? 90 : 0))
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("cron-advanced-disclosure")
+
+                        if advancedCronExpanded {
+                            VStack(alignment: .leading, spacing: 6) {
+                                TextField("30 9 * * 1-5", text: $cronExpr)
+                                    .font(.subheadline.monospaced())
+                                    .textInputAutocapitalization(.never)
+                                    .autocorrectionDisabled()
+                                    .focused($focusedField, equals: .cronExpr)
+                                    .accessibilityIdentifier("cron-editor-expr-field")
+
+                                cronPreviewStatusView
+                            }
+                            .padding(.top, 2)
+                        } else {
                             cronPreviewStatusView
                         }
                     } header: {
-                        Text(L10n.t("Cron Expression", "周期表达式"))
+                        Text(L10n.t("Schedule", "重复计划"))
                     }
+                    .listRowBackground(NousTheme.cardBackground)
                 }
 
                 // 3. Target Bot Picker (compact horizontal monogram chips)
@@ -288,6 +443,7 @@ struct CronEditorSheetView: View {
                             .padding(.vertical, 2)
                         }
                     }
+                    .listRowBackground(NousTheme.cardBackground)
                 }
 
                 // 4. Title & Prompt Editor
@@ -308,6 +464,7 @@ struct CronEditorSheetView: View {
                     .focused($focusedField, equals: .prompt)
                     .accessibilityIdentifier("cron-editor-prompt-field")
                 }
+                .listRowBackground(NousTheme.cardBackground)
 
                 if let errorMessage {
                     Section {
@@ -315,13 +472,37 @@ struct CronEditorSheetView: View {
                             .font(.caption)
                             .foregroundStyle(NousTheme.danger)
                     }
+                    .listRowBackground(NousTheme.cardBackground)
                 }
 
-                // 5. Run History (when editing an existing job)
+                // 5. Run History & Delete Schedule (when editing an existing job)
                 if editingJob != nil {
                     runHistorySection
+
+                    Section {
+                        Button(role: .destructive) {
+                            Haptics.warning()
+                            showDeleteConfirm = true
+                        } label: {
+                            HStack {
+                                Spacer()
+                                if isDeleting {
+                                    ProgressView()
+                                        .controlSize(.small)
+                                } else {
+                                    Label(L10n.t("Delete Schedule", "删除定时任务"), systemImage: "trash")
+                                        .font(.subheadline.weight(.semibold))
+                                }
+                                Spacer()
+                            }
+                        }
+                        .disabled(isDeleting || isSubmitting)
+                        .accessibilityIdentifier("cron-editor-delete-button")
+                    }
+                    .listRowBackground(NousTheme.cardBackground)
                 }
             }
+            .nousGroupedFormStyle()
             .scrollDismissesKeyboard(.interactively)
             .navigationTitle(navigationTitleText)
             .navigationBarTitleDisplayMode(.inline)
@@ -356,6 +537,22 @@ struct CronEditorSheetView: View {
                     .fontWeight(.semibold)
                 }
             }
+            .alert(
+                L10n.t("Delete Scheduled Task?", "删除定时任务？"),
+                isPresented: $showDeleteConfirm
+            ) {
+                Button(L10n.t("Cancel", "取消"), role: .cancel) {}
+                Button(L10n.t("Delete", "确认删除"), role: .destructive) {
+                    deleteEditingJob()
+                }
+            } message: {
+                if let job = editingJob {
+                    Text(L10n.t(
+                        "\"\(job.name)\" will be permanently removed from this Hub's scheduler.",
+                        "将从 Hub 调度器中永久删除“\(job.name)”。"
+                    ))
+                }
+            }
             .onAppear {
                 if selectedBotId.isEmpty, let first = store.snapshot.bots.first {
                     selectedBotId = first.id
@@ -365,8 +562,17 @@ struct CronEditorSheetView: View {
                 }
             }
             .onChange(of: cronExpr) { _, next in
+                if !isSyncingVisualFromExpr, let parsed = VisualCronSchedule.parse(from: next) {
+                    visualSchedule = parsed
+                    visualTimeDate = Self.makeTimeDate(hour: parsed.hour, minute: parsed.minute)
+                }
                 if mode == .recurring {
                     scheduleCronPreview(expr: next.trimmingCharacters(in: .whitespacesAndNewlines))
+                }
+            }
+            .onChange(of: timezone) { _, _ in
+                if mode == .recurring {
+                    scheduleCronPreview(expr: trimmedCronExpr)
                 }
             }
             .onChange(of: mode) { _, next in
@@ -389,6 +595,27 @@ struct CronEditorSheetView: View {
         }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("cron-editor-sheet")
+    }
+
+    private func syncExprFromVisual() {
+        isSyncingVisualFromExpr = true
+        cronExpr = visualSchedule.toCronExpression()
+        isSyncingVisualFromExpr = false
+    }
+
+    private func applyPresetExpression(_ expr: String) {
+        cronExpr = expr
+        if let parsed = VisualCronSchedule.parse(from: expr) {
+            visualSchedule = parsed
+            visualTimeDate = Self.makeTimeDate(hour: parsed.hour, minute: parsed.minute)
+        }
+    }
+
+    private static func makeTimeDate(hour: Int, minute: Int) -> Date {
+        var comps = Calendar.current.dateComponents([.year, .month, .day], from: Date())
+        comps.hour = hour
+        comps.minute = minute
+        return Calendar.current.date(from: comps) ?? Date()
     }
 
     private var navigationTitleText: String {
@@ -467,7 +694,9 @@ struct CronEditorSheetView: View {
                     Image(systemName: "checkmark.circle.fill")
                         .font(.caption2)
                         .foregroundStyle(NousTheme.ok)
-                    Text(L10n.t("5-field cron · \(timezone)", "5 段 Cron 表达式 · \(timezone)"))
+                    let summary = VisualCronSchedule.parse(from: trimmedCronExpr)?.humanSummary(chinese: L10n.isChinese)
+                        ?? trimmedCronExpr
+                    Text("\(summary) · \(timezone)")
                         .font(.caption2)
                         .foregroundStyle(NousTheme.inkSecondary)
                 }
@@ -496,7 +725,6 @@ struct CronEditorSheetView: View {
                 cronPreview = res
             } catch {
                 guard !Task.isCancelled else { return }
-                // Offline / showcase fallback: preserve local 5-field check without blocking submission
                 cronPreview = nil
             }
             isLoadingPreview = false
@@ -551,6 +779,7 @@ struct CronEditorSheetView: View {
                 }
             }
         }
+        .listRowBackground(NousTheme.cardBackground)
         .accessibilityIdentifier("cron-editor-run-history")
     }
 
@@ -601,7 +830,18 @@ struct CronEditorSheetView: View {
         }
     }
 
-    // MARK: - Submission
+    // MARK: - Deletion & Submission
+
+    private func deleteEditingJob() {
+        guard let existing = editingJob, !isDeleting else { return }
+        Haptics.warning()
+        isDeleting = true
+        Task {
+            await store.deleteCronJob(existing)
+            isDeleting = false
+            dismiss()
+        }
+    }
 
     private func submit() {
         guard canSubmit else { return }

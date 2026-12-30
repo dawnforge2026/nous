@@ -1404,8 +1404,13 @@ public struct MemoryCardSummary: Codable, Sendable, Equatable, Hashable, Identif
         case sourceSession, byteSize, hitCount, lastHitAt, botId, projectId
     }
 
+    private enum ExtraDecodeKeys: String, CodingKey {
+        case stageTags
+    }
+
     public init(from decoder: any Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        let extra = try decoder.container(keyedBy: ExtraDecodeKeys.self)
         let decodedScope = (try? c.decode(MemoryCardScope.self, forKey: .scope)) ?? .global
         self.scope = decodedScope
         let decodedScopeId = try? c.decodeIfPresent(String.self, forKey: .scopeId)
@@ -1417,7 +1422,9 @@ public struct MemoryCardSummary: Codable, Sendable, Equatable, Hashable, Identif
         self.key = (try? c.decode(String.self, forKey: .key)) ?? ""
         self.relativePath = try? c.decodeIfPresent(String.self, forKey: .relativePath)
         self.summary = (try? c.decode(String.self, forKey: .summary)) ?? ""
-        self.tags = (try? c.decode([String].self, forKey: .tags)) ?? []
+        let rawTags = (try? c.decode([String].self, forKey: .tags)) ?? []
+        let rawStageTags = (try? extra.decode([String].self, forKey: .stageTags)) ?? []
+        self.tags = rawTags.isEmpty ? rawStageTags : rawTags
         if let strDate = try? c.decodeIfPresent(String.self, forKey: .updatedAt) {
             self.updatedAt = strDate
         } else if let ms = try? c.decodeIfPresent(Int64.self, forKey: .updatedAt) {
@@ -1720,6 +1727,7 @@ public struct MemoryCardUpsertRequest: Codable, Sendable, Equatable {
     public let key: String
     public let summary: String
     public let content: String
+    public let stageTags: [String]?
     public let ttlDays: Int?
     public let commitMessage: String?
 
@@ -1731,6 +1739,7 @@ public struct MemoryCardUpsertRequest: Codable, Sendable, Equatable {
         key: String,
         summary: String,
         content: String,
+        stageTags: [String]? = nil,
         ttlDays: Int? = nil,
         commitMessage: String? = nil
     ) {
@@ -1741,6 +1750,8 @@ public struct MemoryCardUpsertRequest: Codable, Sendable, Equatable {
         self.key = key
         self.summary = summary
         self.content = content
+        let normalizedTags = stageTags?.filter { !$0.isEmpty }
+        self.stageTags = (normalizedTags?.isEmpty == false ? normalizedTags : nil)
         self.ttlDays = ttlDays
         self.commitMessage = commitMessage
     }

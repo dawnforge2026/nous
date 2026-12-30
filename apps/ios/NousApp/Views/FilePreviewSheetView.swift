@@ -6,17 +6,18 @@ import PDFKit
 #endif
 #if canImport(UIKit)
 import UIKit
+import UniformTypeIdentifiers
 #endif
 
 // MARK: - Navigation Item & Reader Font Scale
 
-private struct FilePreviewNavItem: Hashable, Sendable {
+struct FilePreviewNavItem: Hashable, Sendable {
     let ref: ClickableFileRef
     let target: FilePreviewTarget
     let resolvedPath: String
 }
 
-private struct FilePreviewFolderNavItem: Hashable, Sendable {
+struct FilePreviewFolderNavItem: Hashable, Sendable {
     let sessionId: String?
     let nodeId: String
     let rootCwd: String
@@ -48,18 +49,22 @@ private enum ReaderFontScalePreset: Double, CaseIterable, Identifiable {
 private struct ShareableFileItem: Identifiable {
     let id = UUID()
     let subject: String
+    let mimeType: String?
     let tempFileURL: URL?
     let tempDirURL: URL?
     let fallbackText: String?
     let fallbackData: Data?
+    #if canImport(UIKit)
+    let fallbackImage: UIImage?
+    #endif
 }
 
 // MARK: - Root File Preview Sheet
 
 /// Reading-first Mobile File & Markdown Previewer supporting Markdown (with GitHub Callouts,
 /// TOC Outline, Find-in-Document, Font Scale, and nested doc-to-doc navigation),
-/// virtualized line-numbered syntax-highlighted code, zoomable images, native PDFKit,
-/// and friendly binary/error states over Direct LAN and E2EE Relay.
+/// virtualized line-numbered syntax-highlighted code, native `UIScrollView`-backed zoomable images,
+/// native PDFKit with search & page indicator, and friendly binary/error states over Direct LAN and E2EE Relay.
 struct FilePreviewSheetView: View {
     var store: MultiHubStore?
     let initialRef: ClickableFileRef
@@ -114,16 +119,16 @@ struct FilePreviewSheetView: View {
     }
 }
 
-// MARK: - Document Reader Screen (Reusable for Root & Nested Push)
+// MARK: - Document Reader Screen (Reusable for Root Sheet & Pushed NavigationStack Destinations)
 
-private struct FilePreviewDocumentScreen: View {
+struct FilePreviewDocumentScreen: View {
     var store: MultiHubStore?
     let ref: ClickableFileRef
     let resolvedPath: String
     let target: FilePreviewTarget
     let isRoot: Bool
-    let onPushNested: (FilePreviewNavItem) -> Void
-    let onBrowseFolder: (FilePreviewFolderNavItem) -> Void
+    var onPushNested: ((FilePreviewNavItem) -> Void)? = nil
+    var onBrowseFolder: ((FilePreviewFolderNavItem) -> Void)? = nil
 
     @Environment(\.dismiss) private var dismiss
     @AppStorage("nous.ios.reader.fontScale") private var storedFontScale: Double = 1.0
@@ -135,15 +140,30 @@ private struct FilePreviewDocumentScreen: View {
 
     // Markdown & Code reader modes
     @State private var showRawSource = false
-    @State private var wrapCodeLines = false
+    @State private var wrapCodeLines: Bool = {
+        #if canImport(UIKit)
+        return CompactDiffGutterFormatter.defaultWrapCodeLines(viewportWidth: Double(UIScreen.main.bounds.width))
+        #else
+        return false
+        #endif
+    }()
+    @State private var didUserToggleWrap = false
     @State private var showOutlineSheet = false
     @State private var pendingScrollHeadingId: Int? = nil
+
+    // Sleek NavBar path popover & floating pill chrome toggle
+    @State private var showPathInfoPopover = false
+    @State private var isImageChromeHidden = false
+
+    // Local nested navigation fallback when pushed outside FilePreviewSheetView (e.g. from WorkspaceFilesBrowserView)
+    @State private var localNestedFile: FilePreviewNavItem? = nil
+    @State private var localNestedFolder: FilePreviewFolderNavItem? = nil
 
     // Reading progress (0...1 on iOS 18+)
     @State private var readingProgress: Double = 0
     @State private var showReadingProgress = false
 
-    // Find in Document
+    // Find in Document (Markdown, Code, and PDFKit!)
     @State private var isFindBarPresented = false
     @State private var findQuery: String = ""
     @State private var activeFindIndex: Int = 0
@@ -160,6 +180,9 @@ private struct FilePreviewDocumentScreen: View {
     #endif
     #if canImport(PDFKit)
     @State private var pdfDocument: PDFDocument? = nil
+    @State private var pdfCurrentPage: Int = 1
+    @State private var pdfPageCount: Int = 0
+    @State private var pdfFindSelections: [PDFSelection] = []
     #endif
 
     // Pre-split & whole-file highlighted code cache (populated ONCE on load / fontScale change — NEVER in body!)
@@ -203,6 +226,27 @@ private struct FilePreviewDocumentScreen: View {
         return kind == .markdown || kind == .text
     }
 
+    private var isPdfMode: Bool {
+        preview?.kind == .pdf
+    }
+
+    private var supportsFindInDocument: Bool {
+        if isTextOrCode { return true }
+        if isSvgPreview && svgShowSource { return true }
+        #if canImport(PDFKit)
+        if isPdfMode && pdfDocument != nil { return true }
+        #endif
+        return false
+    }
+
+    private var isShowingCodeSurface: Bool {
+        guard let p = preview else { return false }
+        if p.kind == .text { return true }
+        if p.kind == .markdown && showRawSource { return true }
+        if isSvgPreview && svgShowSource { return true }
+        return false
+    }
+
     private var parsedMarkdownBlocks: [MarkdownBlock] {
         cachedMarkdownBlocks
     }
@@ -222,6 +266,22 @@ private struct FilePreviewDocumentScreen: View {
 
     private var codeLines: [String] {
         cachedCodeLines
+    }
+
+    private func pushNestedFile(_ item: FilePreviewNavItem) {
+        if let onPushNested {
+            onPushNested(item)
+        } else {
+            localNestedFile = item
+        }
+    }
+
+    private func pushBrowseFolder(_ item: FilePreviewFolderNavItem) {
+        if let onBrowseFolder {
+            onBrowseFolder(item)
+        } else {
+            localNestedFolder = item
+        }
     }
 
     private func rebuildCodeAndMarkdownCaches() {
@@ -350,6 +410,11 @@ private struct FilePreviewDocumentScreen: View {
         case .image:
             let extLabel = p.ext.trimmingCharacters(in: CharacterSet(charactersIn: ".")).uppercased()
             parts.append(extLabel.isEmpty ? "Image" : extLabel)
+            #if canImport(UIKit)
+            if let px = imagePixelSize, px.width > 0, px.height > 0 {
+                parts.append("\(Int(px.width))×\(Int(px.height))")
+            }
+            #endif
         case .pdf:
             parts.append("PDF")
         case .binary:
@@ -358,16 +423,15 @@ private struct FilePreviewDocumentScreen: View {
         if p.size > 0 {
             parts.append(Self.formattedBytes(p.size))
         }
-        if let lc = p.lineCount, lc > 0 {
-            parts.append(L10n.t("\(lc) lines", "\(lc) 行"))
-        } else if p.kind == .markdown || p.kind == .text, let content = p.content, !content.isEmpty {
-            let count = content.components(separatedBy: "\n").count
-            parts.append(L10n.t("\(count) lines", "\(count) 行"))
+        if let range = ref.lineRangeLabel {
+            parts.append("#\(range)")
+        } else if let nodeName = nodeDisplayName {
+            parts.append(nodeName)
         }
         return parts.joined(separator: " · ")
     }
 
-    // Find match targets: block IDs in rendered markdown mode, 1-indexed line numbers in code/raw mode
+    // Find match targets: block IDs in rendered markdown, 1-indexed lines in code, PDFSelections in PDF
     private var markdownFindMatchBlockIds: [Int] {
         let q = findQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         guard isFindBarPresented, !q.isEmpty, isMarkdownRendered else { return [] }
@@ -378,7 +442,7 @@ private struct FilePreviewDocumentScreen: View {
 
     private var codeFindMatchLines: [Int] {
         let q = findQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard isFindBarPresented, !q.isEmpty, !isMarkdownRendered else { return [] }
+        guard isFindBarPresented, !q.isEmpty, isShowingCodeSurface else { return [] }
         var matches: [Int] = []
         for (idx, line) in codeLines.enumerated() where line.localizedCaseInsensitiveContains(q) {
             matches.append(idx + 1)
@@ -387,7 +451,12 @@ private struct FilePreviewDocumentScreen: View {
     }
 
     private var totalFindMatches: Int {
-        isMarkdownRendered ? markdownFindMatchBlockIds.count : codeFindMatchLines.count
+        if isMarkdownRendered { return markdownFindMatchBlockIds.count }
+        if isShowingCodeSurface { return codeFindMatchLines.count }
+        #if canImport(PDFKit)
+        if isPdfMode { return pdfFindSelections.count }
+        #endif
+        return 0
     }
 
     private var clampedFindIndex: Int {
@@ -401,33 +470,50 @@ private struct FilePreviewDocumentScreen: View {
     }
 
     private var activeFindCodeLine: Int? {
-        guard !isMarkdownRendered, !codeFindMatchLines.isEmpty else { return nil }
+        guard isShowingCodeSurface, !codeFindMatchLines.isEmpty else { return nil }
         return codeFindMatchLines[clampedFindIndex]
+    }
+
+    private var shouldShowFloatingBottomPill: Bool {
+        guard !isLoading, loadError == nil, let p = preview else { return false }
+        if p.kind == .binary { return false }
+        if p.kind == .image && !svgShowSource && isImageChromeHidden { return false }
+        return true
     }
 
     // MARK: - Body
 
     var body: some View {
-        VStack(spacing: 0) {
-            pathBreadcrumbHeader
+        ZStack(alignment: .bottom) {
+            VStack(spacing: 0) {
+                readingProgressHairline
 
-            if isFindBarPresented && isTextOrCode {
-                inlineFindBar
-                    .transition(.move(edge: .top).combined(with: .opacity))
+                if isFindBarPresented && supportsFindInDocument {
+                    inlineFindBar
+                        .transition(.move(edge: .top).combined(with: .opacity))
+                }
+
+                if let p = preview, p.truncated {
+                    truncatedBanner(preview: p)
+                }
+
+                if let toast = externalOpenMessage {
+                    externalOpenToastBanner(toast)
+                        .transition(.move(edge: .top).combined(with: .opacity))
+                }
+
+                mainContentArea
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
 
-            if let p = preview, p.truncated {
-                truncatedBanner(preview: p)
+            if shouldShowFloatingBottomPill {
+                floatingBottomPillToolbar
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 12)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
             }
-
-            if let toast = externalOpenMessage {
-                externalOpenToastBanner(toast)
-                    .transition(.move(edge: .top).combined(with: .opacity))
-            }
-
-            mainContentArea
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
+        .animation(.easeInOut(duration: 0.2), value: isImageChromeHidden)
         .background(isMarkdownRendered ? NousTheme.canvas : NousTheme.surface)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
@@ -441,35 +527,40 @@ private struct FilePreviewDocumentScreen: View {
             }
 
             ToolbarItem(placement: .principal) {
-                VStack(spacing: 1) {
-                    Text(displayName)
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(NousTheme.inkPrimary)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                        .accessibilityIdentifier("file-preview-title")
-                    Text(metadataSubtitle)
-                        .font(.caption2.monospacedDigit())
-                        .foregroundStyle(NousTheme.inkSecondary)
-                        .lineLimit(1)
-                        .accessibilityIdentifier("file-preview-subtitle")
+                Button {
+                    Haptics.light()
+                    showPathInfoPopover = true
+                } label: {
+                    VStack(spacing: 1) {
+                        HStack(spacing: 3) {
+                            Text(displayName)
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(NousTheme.inkPrimary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                                .accessibilityIdentifier("file-preview-title")
+                            Image(systemName: "chevron.down")
+                                .font(.system(size: 8, weight: .bold))
+                                .foregroundStyle(NousTheme.inkTertiary)
+                        }
+                        Text(metadataSubtitle)
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(NousTheme.inkSecondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .accessibilityIdentifier("file-preview-subtitle")
+                    }
+                    .frame(maxWidth: 235)
                 }
-                .frame(maxWidth: 230)
+                .buttonStyle(.plain)
+                .popover(isPresented: $showPathInfoPopover, arrowEdge: .top) {
+                    pathInfoPopoverContent
+                        .presentationCompactAdaptation(.popover)
+                }
+                .accessibilityIdentifier("file-preview-title-popover-button")
             }
 
             ToolbarItemGroup(placement: .topBarTrailing) {
-                if preview?.kind == .markdown && !showRawSource && headings.count >= 2 {
-                    Button {
-                        Haptics.light()
-                        showOutlineSheet = true
-                    } label: {
-                        Image(systemName: "list.bullet.indent")
-                            .font(.subheadline.weight(.medium))
-                    }
-                    .accessibilityLabel(L10n.t("Document Outline", "文档目录"))
-                    .accessibilityIdentifier("file-preview-toc-button")
-                }
-
                 moreToolbarMenu
             }
         }
@@ -488,6 +579,26 @@ private struct FilePreviewDocumentScreen: View {
                 }
             }
         }
+        .navigationDestination(item: $localNestedFile) { item in
+            FilePreviewDocumentScreen(
+                store: store,
+                ref: item.ref,
+                resolvedPath: item.resolvedPath,
+                target: item.target,
+                isRoot: false
+            )
+        }
+        .navigationDestination(item: $localNestedFolder) { folder in
+            if let store {
+                WorkspaceFilesBrowserView(
+                    store: store,
+                    sessionId: folder.sessionId,
+                    nodeId: folder.nodeId,
+                    rootCwd: folder.rootCwd,
+                    relPath: folder.relPath
+                )
+            }
+        }
         .onDisappear {
             cleanupAllShareTempDirs()
         }
@@ -496,6 +607,7 @@ private struct FilePreviewDocumentScreen: View {
         }
         .onChange(of: findQuery) { _, _ in
             activeFindIndex = 0
+            updatePdfSearchMatches()
             findScrollTrigger += 1
         }
         .onChange(of: showRawSource) { _, _ in
@@ -513,78 +625,390 @@ private struct FilePreviewDocumentScreen: View {
         .accessibilityIdentifier("file-preview-sheet")
     }
 
-    // MARK: - Top Breadcrumb & 2pt Reading Progress Bar
+    // MARK: - Reading Progress Hairline & Path Popover
 
-    private var pathBreadcrumbHeader: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 8) {
-                Button {
-                    copyText(effectivePath)
-                    copiedPath = true
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) {
-                        copiedPath = false
-                    }
-                } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: copiedPath ? "checkmark.circle.fill" : "folder")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(copiedPath ? NousTheme.ok : NousTheme.inkTertiary)
-                        Text(Self.shortenedPath(effectivePath))
-                            .font(.caption2.monospaced())
-                            .foregroundStyle(copiedPath ? NousTheme.ok : NousTheme.inkSecondary)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                        if let range = ref.lineRangeLabel {
-                            Text("#\(range)")
-                                .font(.caption2.monospaced().weight(.semibold))
-                                .foregroundStyle(NousTheme.accent)
-                                .fixedSize()
-                        }
-                    }
-                    .contentShape(Rectangle())
+    private var readingProgressHairline: some View {
+        ZStack(alignment: .leading) {
+            Rectangle()
+                .fill(NousTheme.hairline)
+                .frame(height: 1)
+
+            if showReadingProgress && readingProgress > 0.005 {
+                GeometryReader { geo in
+                    Rectangle()
+                        .fill(NousTheme.accent)
+                        .frame(
+                            width: max(4, geo.size.width * min(1, max(0, readingProgress))),
+                            height: 2
+                        )
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel(L10n.t("Copy file path", "复制文件路径"))
-                .accessibilityIdentifier("file-preview-breadcrumb-copy")
+                .frame(height: 2)
+            }
+        }
+        .frame(height: showReadingProgress ? 2 : 1)
+    }
 
-                Spacer(minLength: 4)
-
+    private var pathInfoPopoverContent: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Text(displayName)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(NousTheme.inkPrimary)
+                    .lineLimit(1)
+                Spacer(minLength: 6)
                 if let nodeName = nodeDisplayName {
                     HStack(spacing: 4) {
                         Image(systemName: "desktopcomputer")
-                            .font(.system(size: 9, weight: .semibold))
+                            .font(.system(size: 10, weight: .semibold))
                         Text(nodeName)
                             .font(.caption2.weight(.medium))
                             .lineLimit(1)
                     }
                     .foregroundStyle(NousTheme.inkSecondary)
                     .padding(.horizontal, 7)
-                    .padding(.vertical, 2.5)
+                    .padding(.vertical, 3)
                     .background(NousTheme.surfaceElevated, in: Capsule())
                 }
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 7)
-            .background(NousTheme.surface)
 
-            ZStack(alignment: .leading) {
-                Rectangle()
-                    .fill(NousTheme.hairline)
-                    .frame(height: 1)
+            Text(effectivePath)
+                .font(.caption.monospaced())
+                .foregroundStyle(NousTheme.inkSecondary)
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(9)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(NousTheme.surfaceElevated, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
 
-                if showReadingProgress && readingProgress > 0.005 {
-                    GeometryReader { geo in
-                        Rectangle()
-                            .fill(NousTheme.accent)
-                            .frame(
-                                width: max(4, geo.size.width * min(1, max(0, readingProgress))),
-                                height: 2
-                            )
+            if let range = ref.lineRangeLabel {
+                Label(
+                    L10n.t("Referenced lines: \(range)", "引用行范围：\(range)"),
+                    systemImage: "number"
+                )
+                .font(.caption2.monospaced())
+                .foregroundStyle(NousTheme.accent)
+            }
+
+            Button {
+                copyText(effectivePath)
+                copiedPath = true
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) {
+                    copiedPath = false
+                }
+            } label: {
+                Label(
+                    copiedPath ? L10n.t("Path Copied", "已复制路径") : L10n.t("Copy Full Path", "复制完整路径"),
+                    systemImage: copiedPath ? "checkmark.circle.fill" : "doc.on.doc"
+                )
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(copiedPath ? NousTheme.ok : NousTheme.accent)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 8)
+                .background(NousTheme.accentSoft, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("file-preview-breadcrumb-copy")
+        }
+        .padding(14)
+        .frame(minWidth: 260, maxWidth: 340)
+    }
+
+    // MARK: - Sleek Floating Bottom Pill Toolbar
+
+    private var floatingBottomPillToolbar: some View {
+        HStack(spacing: 4) {
+            if isMarkdownRendered {
+                pillIconButton(
+                    icon: "magnifyingglass",
+                    label: L10n.t("Find", "查找"),
+                    isActive: isFindBarPresented,
+                    identifier: "file-preview-find-button"
+                ) {
+                    toggleFindBar()
+                }
+
+                if headings.count >= 2 {
+                    pillDivider
+                    pillIconButton(
+                        icon: "list.bullet.indent",
+                        label: L10n.t("Outline", "目录"),
+                        isActive: showOutlineSheet,
+                        identifier: "file-preview-toc-button"
+                    ) {
+                        Haptics.light()
+                        showOutlineSheet = true
                     }
-                    .frame(height: 2)
+                }
+
+                pillDivider
+                fontScaleMenuButton
+
+                if canShareCurrentFile {
+                    pillDivider
+                    pillIconButton(
+                        icon: "square.and.arrow.up",
+                        label: L10n.t("Share", "分享"),
+                        isActive: false,
+                        identifier: "file-preview-share-button"
+                    ) {
+                        Haptics.light()
+                        prepareShare()
+                    }
+                }
+            } else if isShowingCodeSurface {
+                if preview?.kind == .markdown {
+                    Button {
+                        Haptics.selection()
+                        withAnimation(.easeInOut(duration: 0.16)) {
+                            showRawSource = false
+                        }
+                    } label: {
+                        Label(L10n.t("Rendered", "渲染"), systemImage: "doc.richtext")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(NousTheme.accent)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 7)
+                            .background(NousTheme.accentSoft, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("file-preview-back-to-rendered-button")
+                    pillDivider
+                } else if isSvgPreview {
+                    Button {
+                        Haptics.selection()
+                        withAnimation(.easeInOut(duration: 0.16)) {
+                            svgShowSource = false
+                        }
+                    } label: {
+                        Label(L10n.t("Preview", "预览"), systemImage: "photo")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(NousTheme.accent)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 7)
+                            .background(NousTheme.accentSoft, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("file-svg-view-toggle")
+                    pillDivider
+                }
+
+                pillIconButton(
+                    icon: "magnifyingglass",
+                    label: L10n.t("Find", "查找"),
+                    isActive: isFindBarPresented,
+                    identifier: "file-preview-find-button"
+                ) {
+                    toggleFindBar()
+                }
+
+                pillDivider
+
+                pillIconButton(
+                    icon: wrapCodeLines ? "text.alignleft" : "arrow.left.and.right",
+                    label: L10n.t("Wrap", "换行"),
+                    isActive: wrapCodeLines,
+                    identifier: "file-preview-wrap-toggle"
+                ) {
+                    Haptics.selection()
+                    didUserToggleWrap = true
+                    wrapCodeLines.toggle()
+                }
+
+                pillDivider
+                fontScaleMenuButton
+
+                if canShareCurrentFile {
+                    pillDivider
+                    pillIconButton(
+                        icon: "square.and.arrow.up",
+                        label: L10n.t("Share", "分享"),
+                        isActive: false,
+                        identifier: "file-preview-share-button"
+                    ) {
+                        Haptics.light()
+                        prepareShare()
+                    }
+                }
+            } else if preview?.kind == .image {
+                if isSvgPreview {
+                    Button {
+                        Haptics.selection()
+                        withAnimation(.easeInOut(duration: 0.16)) {
+                            svgShowSource.toggle()
+                        }
+                    } label: {
+                        Label(L10n.t("Source", "源码"), systemImage: "chevron.left.forwardslash.chevron.right")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(NousTheme.inkPrimary)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 7)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("file-svg-view-toggle")
+
+                    pillDivider
+
+                    Menu {
+                        ForEach(SvgBackdropMode.allCases, id: \.self) { mode in
+                            Button {
+                                Haptics.selection()
+                                svgBackdrop = mode
+                            } label: {
+                                HStack {
+                                    Text(L10n.t(mode.englishLabel, mode.chineseLabel))
+                                    if svgBackdrop == mode {
+                                        Image(systemName: "checkmark")
+                                    }
+                                }
+                            }
+                            .accessibilityIdentifier("file-svg-bg-\(mode.rawValue)")
+                        }
+                    } label: {
+                        Label(L10n.t("Bg", "背景"), systemImage: "square.on.square.dashed")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(NousTheme.inkPrimary)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 7)
+                    }
+                    .accessibilityIdentifier("file-svg-bg-menu")
+                } else {
+                    #if canImport(UIKit)
+                    if let px = imagePixelSize, px.width > 0, px.height > 0 {
+                        Text("\(Int(px.width)) × \(Int(px.height))")
+                            .font(.caption2.monospacedDigit().weight(.medium))
+                            .foregroundStyle(NousTheme.inkSecondary)
+                            .padding(.horizontal, 10)
+                    }
+                    #endif
+                }
+
+                if canShareCurrentFile {
+                    pillDivider
+                    pillIconButton(
+                        icon: "square.and.arrow.up",
+                        label: L10n.t("Share", "分享"),
+                        isActive: false,
+                        identifier: "file-preview-share-button"
+                    ) {
+                        Haptics.light()
+                        prepareShare()
+                    }
+                }
+            } else if isPdfMode {
+                #if canImport(PDFKit)
+                if pdfPageCount > 0 {
+                    Text(L10n.t("Page \(pdfCurrentPage) / \(pdfPageCount)", "第 \(pdfCurrentPage) / \(pdfPageCount) 页"))
+                        .font(.caption.monospacedDigit().weight(.semibold))
+                        .foregroundStyle(NousTheme.inkPrimary)
+                        .padding(.horizontal, 10)
+                        .accessibilityIdentifier("file-preview-pdf-page-indicator")
+                    pillDivider
+                }
+                #endif
+
+                pillIconButton(
+                    icon: "magnifyingglass",
+                    label: L10n.t("Find", "查找"),
+                    isActive: isFindBarPresented,
+                    identifier: "file-preview-find-button"
+                ) {
+                    toggleFindBar()
+                }
+
+                if canShareCurrentFile {
+                    pillDivider
+                    pillIconButton(
+                        icon: "square.and.arrow.up",
+                        label: L10n.t("Share", "分享"),
+                        isActive: false,
+                        identifier: "file-preview-share-button"
+                    ) {
+                        Haptics.light()
+                        prepareShare()
+                    }
                 }
             }
-            .frame(height: showReadingProgress ? 2 : 1)
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 5)
+        .background(.regularMaterial, in: Capsule())
+        .overlay(
+            Capsule()
+                .strokeBorder(NousTheme.strongHairline, lineWidth: 0.75)
+        )
+        .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.35 : 0.12), radius: 14, x: 0, y: 6)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("file-preview-floating-pill")
+    }
+
+    private var pillDivider: some View {
+        Rectangle()
+            .fill(NousTheme.hairline)
+            .frame(width: 1, height: 18)
+            .padding(.horizontal, 2)
+    }
+
+    private func pillIconButton(
+        icon: String,
+        label: String,
+        isActive: Bool,
+        identifier: String,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            Image(systemName: icon)
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(isActive ? NousTheme.accent : NousTheme.inkPrimary)
+                .frame(width: 36, height: 32)
+                .background(
+                    isActive ? NousTheme.accentSoft : Color.clear,
+                    in: Capsule()
+                )
+                .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(label)
+        .accessibilityIdentifier(identifier)
+    }
+
+    private var fontScaleMenuButton: some View {
+        Menu {
+            ForEach(ReaderFontScalePreset.allCases) { preset in
+                Button {
+                    Haptics.selection()
+                    storedFontScale = preset.rawValue
+                } label: {
+                    HStack {
+                        Text(preset.label)
+                        if ReaderFontScalePreset.nearest(to: storedFontScale) == preset {
+                            Image(systemName: "checkmark")
+                        }
+                    }
+                }
+            }
+        } label: {
+            Text("Aa")
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(NousTheme.inkPrimary)
+                .frame(width: 36, height: 32)
+                .contentShape(Capsule())
+        }
+        .accessibilityLabel(L10n.t("Reader Font Size", "阅读字号"))
+        .accessibilityIdentifier("file-preview-font-scale-menu")
+    }
+
+    private func toggleFindBar() {
+        Haptics.light()
+        withAnimation(.easeInOut(duration: 0.18)) {
+            isFindBarPresented.toggle()
+        }
+        if isFindBarPresented {
+            isFindFieldFocused = true
+        } else {
+            findQuery = ""
+            #if canImport(PDFKit)
+            pdfFindSelections = []
+            #endif
         }
     }
 
@@ -608,51 +1032,6 @@ private struct FilePreviewDocumentScreen: View {
                 }
                 .accessibilityIdentifier("file-preview-toggle-raw-button")
             }
-
-            if isTextOrCode {
-                Button {
-                    Haptics.light()
-                    withAnimation(.easeInOut(duration: 0.18)) {
-                        isFindBarPresented.toggle()
-                    }
-                    if isFindBarPresented {
-                        isFindFieldFocused = true
-                    } else {
-                        findQuery = ""
-                    }
-                } label: {
-                    Label(
-                        isFindBarPresented
-                            ? L10n.t("Hide Find Bar", "关闭文档内查找")
-                            : L10n.t("Find in Document", "文档内查找"),
-                        systemImage: "magnifyingglass"
-                    )
-                }
-                .accessibilityIdentifier("file-preview-find-button")
-
-                Menu {
-                    ForEach(ReaderFontScalePreset.allCases) { preset in
-                        Button {
-                            Haptics.selection()
-                            storedFontScale = preset.rawValue
-                        } label: {
-                            HStack {
-                                Text(preset.label)
-                                if ReaderFontScalePreset.nearest(to: storedFontScale) == preset {
-                                    Image(systemName: "checkmark")
-                                }
-                            }
-                        }
-                    }
-                } label: {
-                    Label(
-                        L10n.t("Reader Font Size", "阅读字号"),
-                        systemImage: "textformat.size"
-                    )
-                }
-            }
-
-            Divider()
 
             if let content = (isSvgPreview ? (svgSourceText ?? preview?.content) : preview?.content),
                !content.isEmpty {
@@ -680,16 +1059,6 @@ private struct FilePreviewDocumentScreen: View {
                 }
             } label: {
                 Label(L10n.t("Copy Path", "复制文件路径"), systemImage: "link")
-            }
-
-            if canShareCurrentFile {
-                Button {
-                    Haptics.light()
-                    prepareShare()
-                } label: {
-                    Label(L10n.t("Share Document", "分享文档"), systemImage: "square.and.arrow.up")
-                }
-                .accessibilityIdentifier("file-preview-share-button")
             }
 
             Divider()
@@ -786,6 +1155,9 @@ private struct FilePreviewDocumentScreen: View {
                 withAnimation(.easeInOut(duration: 0.16)) {
                     isFindBarPresented = false
                     findQuery = ""
+                    #if canImport(PDFKit)
+                    pdfFindSelections = []
+                    #endif
                 }
                 isFindFieldFocused = false
             }
@@ -808,6 +1180,21 @@ private struct FilePreviewDocumentScreen: View {
         Haptics.selection()
         activeFindIndex = (clampedFindIndex + delta + totalFindMatches) % totalFindMatches
         findScrollTrigger += 1
+    }
+
+    private func updatePdfSearchMatches() {
+        #if canImport(PDFKit)
+        guard isPdfMode, let doc = pdfDocument else {
+            pdfFindSelections = []
+            return
+        }
+        let q = findQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard isFindBarPresented, !q.isEmpty else {
+            pdfFindSelections = []
+            return
+        }
+        pdfFindSelections = doc.findString(q, withOptions: .caseInsensitive)
+        #endif
     }
 
     // MARK: - Banners
@@ -911,7 +1298,7 @@ private struct FilePreviewDocumentScreen: View {
                         .environment(\.nousFilePreviewContext, target)
                         .environment(\.nousOpenFilePreview) { tappedRef in
                             let nextPath = ClickableFileRefParser.resolvePath(tappedRef, relativeToFile: preview.path)
-                            onPushNested(
+                            pushNestedFile(
                                 FilePreviewNavItem(
                                     ref: tappedRef,
                                     target: target,
@@ -925,7 +1312,7 @@ private struct FilePreviewDocumentScreen: View {
                 }
                 .padding(.horizontal, 18)
                 .padding(.top, 16)
-                .padding(.bottom, 48)
+                .padding(.bottom, 84)
                 .frame(maxWidth: 740, alignment: .leading)
                 .frame(maxWidth: .infinity, alignment: .center)
             }
@@ -965,7 +1352,7 @@ private struct FilePreviewDocumentScreen: View {
     private func codeReaderView(preview: FilePreviewResponse) -> some View {
         let lines = codeLines
         let gutterDigits = max(2, String(lines.count).count)
-        let gutterWidth = CGFloat(gutterDigits) * 8.2 + 16
+        let gutterWidth = CGFloat(gutterDigits) * 8.0 + 14
         let fontSize = round(12.5 * readerFontScale * 2) / 2
         let highlightRange: ClosedRange<Int>? = {
             guard let start = ref.startLine, start >= 1 else { return nil }
@@ -973,155 +1360,72 @@ private struct FilePreviewDocumentScreen: View {
             return start...end
         }()
 
-        return VStack(spacing: 0) {
-            // Compact Code Viewer Control Bar
-            HStack(spacing: 8) {
-                Text(effectiveCodeLanguage.lowercased())
-                    .font(.caption2.monospaced().weight(.semibold))
-                    .foregroundStyle(NousTheme.inkPrimary)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3)
-                    .background(NousTheme.cardBackground, in: Capsule())
-                    .overlay(Capsule().strokeBorder(NousTheme.hairline, lineWidth: 1))
-
-                Text(L10n.t("\(lines.count) lines", "\(lines.count) 行"))
-                    .font(.caption2.monospacedDigit())
-                    .foregroundStyle(NousTheme.inkTertiary)
-
-                if let rangeLabel = ref.lineRangeLabel {
-                    Text(rangeLabel)
-                        .font(.caption2.monospaced().weight(.semibold))
-                        .foregroundStyle(NousTheme.accent)
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 2.5)
-                        .background(NousTheme.accentSoft, in: Capsule())
-                }
-
-                Spacer()
-
-                if preview.kind == .markdown {
-                    Button {
-                        Haptics.selection()
-                        withAnimation(.easeInOut(duration: 0.16)) {
-                            showRawSource = false
-                        }
-                    } label: {
-                        Label(L10n.t("Rendered", "渲染"), systemImage: "doc.richtext")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(NousTheme.accent)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 4)
-                            .background(NousTheme.accentSoft, in: Capsule())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityIdentifier("file-preview-back-to-rendered-button")
-                }
-
-                Button {
-                    Haptics.selection()
-                    wrapCodeLines.toggle()
-                } label: {
-                    Image(systemName: wrapCodeLines ? "text.alignleft" : "arrow.left.and.right")
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(wrapCodeLines ? NousTheme.accent : NousTheme.inkSecondary)
-                        .frame(width: 28, height: 26)
-                        .background(
-                            wrapCodeLines ? NousTheme.accentSoft : NousTheme.cardBackground,
-                            in: RoundedRectangle(cornerRadius: 7, style: .continuous)
-                        )
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(L10n.t("Toggle line wrap", "切换自动换行"))
-                .accessibilityIdentifier("file-preview-wrap-toggle")
-
-                Button {
-                    let copySource = isSvgPreview
-                        ? (svgSourceText ?? preview.content ?? "")
-                        : (preview.content ?? "")
-                    copyText(copySource)
-                    copiedContent = true
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) {
-                        copiedContent = false
-                    }
-                } label: {
-                    Label(
-                        copiedContent ? L10n.t("Copied", "已复制") : L10n.t("Copy", "复制"),
-                        systemImage: copiedContent ? "checkmark" : "doc.on.doc"
-                    )
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(copiedContent ? NousTheme.ok : NousTheme.inkSecondary)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .background(NousTheme.cardBackground, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-                }
-                .buttonStyle(.plain)
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 7)
-            .background(NousTheme.codeHeaderBackground)
-            .overlay(alignment: .bottom) {
-                Divider().overlay(NousTheme.hairline)
-            }
-
+        return Group {
             if lines.isEmpty || (lines.count == 1 && lines[0].isEmpty) {
                 emptyFilePlaceholder
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .background(NousTheme.codeBackground)
             } else {
-                ScrollViewReader { proxy in
-                    let codeStack = LazyVStack(alignment: .leading, spacing: 0) {
-                        ForEach(Array(lines.enumerated()), id: \.offset) { idx, lineText in
-                            let lineNumber = idx + 1
-                            let isTargetLine = highlightRange?.contains(lineNumber) == true
-                            let isFindActive = activeFindCodeLine == lineNumber
-                            let isFindMatch = !isFindActive
-                                && isFindBarPresented
-                                && !findQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                                && lineText.localizedCaseInsensitiveContains(findQuery.trimmingCharacters(in: .whitespacesAndNewlines))
+                GeometryReader { containerGeo in
+                    ScrollViewReader { proxy in
+                        let codeStack = LazyVStack(alignment: .leading, spacing: 0) {
+                            ForEach(Array(lines.enumerated()), id: \.offset) { idx, lineText in
+                                let lineNumber = idx + 1
+                                let isTargetLine = highlightRange?.contains(lineNumber) == true
+                                let isFindActive = activeFindCodeLine == lineNumber
+                                let isFindMatch = !isFindActive
+                                    && isFindBarPresented
+                                    && !findQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                    && lineText.localizedCaseInsensitiveContains(findQuery.trimmingCharacters(in: .whitespacesAndNewlines))
 
-                            codeLineRow(
-                                lineNumber: lineNumber,
-                                text: lineText,
-                                highlighted: idx < cachedHighlightedLines.count ? cachedHighlightedLines[idx] : nil,
-                                fontSize: fontSize,
-                                gutterWidth: gutterWidth,
-                                wrap: wrapCodeLines,
-                                isTargetHighlighted: isTargetLine,
-                                isFindActive: isFindActive,
-                                isFindMatch: isFindMatch
-                            )
-                            .id("code-line-\(lineNumber)")
-                        }
-                    }
-                    .padding(.vertical, 8)
-
-                    Group {
-                        if wrapCodeLines {
-                            ScrollView(.vertical) {
-                                codeStack
+                                codeLineRow(
+                                    lineNumber: lineNumber,
+                                    text: lineText,
+                                    highlighted: idx < cachedHighlightedLines.count ? cachedHighlightedLines[idx] : nil,
+                                    fontSize: fontSize,
+                                    gutterWidth: gutterWidth,
+                                    wrap: wrapCodeLines,
+                                    isTargetHighlighted: isTargetLine,
+                                    isFindActive: isFindActive,
+                                    isFindMatch: isFindMatch
+                                )
+                                .id("code-line-\(lineNumber)")
                             }
-                        } else {
-                            GeometryReader { scrollGeo in
+                        }
+                        .padding(.top, 8)
+                        .padding(.bottom, 84)
+
+                        Group {
+                            if wrapCodeLines {
+                                ScrollView(.vertical) {
+                                    codeStack
+                                }
+                            } else {
                                 ScrollView([.vertical, .horizontal]) {
                                     codeStack
-                                        .frame(minWidth: scrollGeo.size.width, alignment: .leading)
+                                        .frame(minWidth: containerGeo.size.width, alignment: .leading)
                                 }
                             }
                         }
-                    }
-                    .background(NousTheme.codeBackground)
-                    .modifier(ReadingScrollProgressModifier(progress: $readingProgress, isVisible: $showReadingProgress))
-                    .onAppear {
-                        if let start = ref.startLine, start >= 1, start <= lines.count {
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
-                                proxy.scrollTo("code-line-\(start)", anchor: .center)
+                        .background(NousTheme.codeBackground)
+                        .modifier(ReadingScrollProgressModifier(progress: $readingProgress, isVisible: $showReadingProgress))
+                        .onAppear {
+                            if !didUserToggleWrap {
+                                wrapCodeLines = CompactDiffGutterFormatter.defaultWrapCodeLines(
+                                    viewportWidth: Double(containerGeo.size.width)
+                                )
+                            }
+                            if let start = ref.startLine, start >= 1, start <= lines.count {
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+                                    proxy.scrollTo("code-line-\(start)", anchor: .center)
+                                }
                             }
                         }
-                    }
-                    .onChange(of: findScrollTrigger) { _, _ in
-                        if let matchLine = activeFindCodeLine {
-                            withAnimation(.easeInOut(duration: 0.2)) {
-                                proxy.scrollTo("code-line-\(matchLine)", anchor: .center)
+                        .onChange(of: findScrollTrigger) { _, _ in
+                            if let matchLine = activeFindCodeLine {
+                                withAnimation(.easeInOut(duration: 0.2)) {
+                                    proxy.scrollTo("code-line-\(matchLine)", anchor: .center)
+                                }
                             }
                         }
                     }
@@ -1158,18 +1462,16 @@ private struct FilePreviewDocumentScreen: View {
         }()
 
         return HStack(alignment: .top, spacing: 0) {
-            // Left accent rail for #Lstart-Lend highlighted range
             Rectangle()
                 .fill(isTargetHighlighted ? NousTheme.accent : (isFindActive ? NousTheme.warn : Color.clear))
                 .frame(width: 3)
 
-            // Monospaced right-aligned line number gutter
             Text("\(lineNumber)")
                 .font(.system(size: max(10.5, fontSize - 1), design: .monospaced))
                 .monospacedDigit()
                 .foregroundStyle(isTargetHighlighted ? NousTheme.accent : NousTheme.inkTertiary)
                 .frame(width: gutterWidth, alignment: .trailing)
-                .padding(.trailing, 10)
+                .padding(.trailing, 8)
                 .padding(.vertical, 2.5)
 
             Rectangle()
@@ -1180,13 +1482,13 @@ private struct FilePreviewDocumentScreen: View {
                 .textSelection(.enabled)
                 .fixedSize(horizontal: !wrap, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, 11)
+                .padding(.horizontal, 10)
                 .padding(.vertical, 2.5)
         }
         .background(rowBg)
     }
 
-    // MARK: - 3. Native Zoomable Image Reader (Direct LAN & E2EE Relay Safe, including `.svg`)
+    // MARK: - 3. Native UIScrollView-Backed Zoomable Image Reader (including `.svg`)
 
     private var svgCanvasBackground: Color {
         switch svgBackdrop {
@@ -1204,50 +1506,7 @@ private struct FilePreviewDocumentScreen: View {
     }
 
     private func imageReaderView(preview: FilePreviewResponse) -> some View {
-        VStack(spacing: 0) {
-            if isSvgPreview {
-                HStack(spacing: 8) {
-                    Picker("", selection: $svgShowSource) {
-                        Text(L10n.t("Preview", "预览")).tag(false)
-                        Text(L10n.t("Source", "源码")).tag(true)
-                    }
-                    .pickerStyle(.segmented)
-                    .frame(width: 124)
-                    .accessibilityIdentifier("file-svg-view-toggle")
-
-                    Spacer(minLength: 4)
-
-                    if !svgShowSource {
-                        HStack(spacing: 3) {
-                            ForEach(SvgBackdropMode.allCases, id: \.self) { mode in
-                                Button {
-                                    Haptics.selection()
-                                    svgBackdrop = mode
-                                } label: {
-                                    Text(L10n.t(mode.englishLabel, mode.chineseLabel))
-                                        .font(.caption2.weight(svgBackdrop == mode ? .semibold : .regular))
-                                        .foregroundStyle(svgBackdrop == mode ? NousTheme.inkPrimary : NousTheme.inkSecondary)
-                                        .padding(.horizontal, 7)
-                                        .padding(.vertical, 4)
-                                        .background(
-                                            svgBackdrop == mode ? NousTheme.cardBackground : Color.clear,
-                                            in: RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                        )
-                                }
-                                .buttonStyle(.plain)
-                                .accessibilityIdentifier("file-svg-bg-\(mode.rawValue)")
-                            }
-                        }
-                    }
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 7)
-                .background(NousTheme.codeHeaderBackground)
-                .overlay(alignment: .bottom) {
-                    Divider().overlay(NousTheme.hairline)
-                }
-            }
-
+        Group {
             if isSvgPreview && svgShowSource {
                 codeReaderView(preview: preview)
             } else {
@@ -1255,8 +1514,15 @@ private struct FilePreviewDocumentScreen: View {
                     (isSvgPreview ? svgCanvasBackground : NousTheme.surface).ignoresSafeArea()
                     #if canImport(UIKit)
                     if let uiImage = decodedImage {
-                        ZoomablePreviewImageCanvas(image: uiImage)
-                            .accessibilityIdentifier(isSvgPreview ? "file-preview-svg-image" : "file-preview-raster-image")
+                        ZoomableScrollImageView(
+                            image: uiImage,
+                            onSingleTap: {
+                                withAnimation(.easeInOut(duration: 0.2)) {
+                                    isImageChromeHidden.toggle()
+                                }
+                            }
+                        )
+                        .accessibilityIdentifier(isSvgPreview ? "file-preview-svg-image" : "file-preview-raster-image")
                     } else if isLoadingBinary {
                         VStack(spacing: 10) {
                             ProgressView()
@@ -1294,47 +1560,6 @@ private struct FilePreviewDocumentScreen: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
-
-            // Image metadata footer
-            HStack(spacing: 10) {
-                Text(preview.mimeType)
-                    .font(.caption2.monospaced())
-                    .foregroundStyle(NousTheme.inkSecondary)
-                #if canImport(UIKit)
-                if let px = imagePixelSize, px.width > 0, px.height > 0 {
-                    Text("·")
-                        .foregroundStyle(NousTheme.inkTertiary)
-                    Text("\(Int(px.width)) × \(Int(px.height))")
-                        .font(.caption2.monospacedDigit())
-                        .foregroundStyle(NousTheme.inkSecondary)
-                }
-                #endif
-                if preview.size > 0 {
-                    Text("·")
-                        .foregroundStyle(NousTheme.inkTertiary)
-                    Text(Self.formattedBytes(preview.size))
-                        .font(.caption2.monospacedDigit())
-                        .foregroundStyle(NousTheme.inkSecondary)
-                }
-                Spacer()
-                if hasLoadedBinaryPayload || svgSourceText != nil {
-                    Button {
-                        Haptics.light()
-                        prepareShare()
-                    } label: {
-                        Label(L10n.t("Share", "分享"), systemImage: "square.and.arrow.up")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(NousTheme.accent)
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 10)
-            .background(NousTheme.cardBackground)
-            .overlay(alignment: .top) {
-                Divider().overlay(NousTheme.hairline)
-            }
         }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("file-preview-image-reader")
@@ -1344,14 +1569,24 @@ private struct FilePreviewDocumentScreen: View {
         }
     }
 
-    // MARK: - 4. Native PDFKit Reader
+    // MARK: - 4. Native PDFKit Reader with Page Indicator, Find & Obsidian Dark Background
 
     private func pdfReaderView(preview: FilePreviewResponse) -> some View {
         VStack(spacing: 0) {
             #if canImport(PDFKit) && canImport(UIKit)
             if let doc = pdfDocument {
-                PDFKitDocumentRepresentable(document: doc)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                PDFKitDocumentRepresentable(
+                    document: doc,
+                    colorScheme: colorScheme,
+                    highlightedSelections: isFindBarPresented ? pdfFindSelections : [],
+                    activeSelectionIndex: clampedFindIndex,
+                    findScrollTrigger: findScrollTrigger,
+                    onPageChanged: { page, total in
+                        pdfCurrentPage = page
+                        pdfPageCount = total
+                    }
+                )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if isLoadingBinary {
                 VStack(spacing: 10) {
                     ProgressView()
@@ -1388,6 +1623,7 @@ private struct FilePreviewDocumentScreen: View {
             binaryUnsupportedCard(preview: preview)
             #endif
         }
+        .background(NousTheme.surface)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("file-preview-pdf-reader")
     }
@@ -1534,7 +1770,7 @@ private struct FilePreviewDocumentScreen: View {
                     if error.code == .notAFile, let folderItem = resolvedBrowseFolderItem {
                         Button {
                             Haptics.light()
-                            onBrowseFolder(folderItem)
+                            pushBrowseFolder(folderItem)
                         } label: {
                             Label(L10n.t("Browse Folder", "浏览目录"), systemImage: "folder.badge.magnifyingglass")
                                 .font(.subheadline.weight(.semibold))
@@ -1606,6 +1842,7 @@ private struct FilePreviewDocumentScreen: View {
         binaryError = nil
         svgSourceText = nil
         svgShowSource = false
+        isImageChromeHidden = false
         cachedCodeLines = []
         cachedHighlightedLines = []
         cachedMarkdownBlocks = []
@@ -1616,6 +1853,9 @@ private struct FilePreviewDocumentScreen: View {
         #endif
         #if canImport(PDFKit)
         pdfDocument = nil
+        pdfCurrentPage = 1
+        pdfPageCount = 0
+        pdfFindSelections = []
         #endif
 
         guard let store else {
@@ -1640,7 +1880,6 @@ private struct FilePreviewDocumentScreen: View {
             self.preview = fetched
             self.rebuildCodeAndMarkdownCaches()
             self.isLoading = false
-            // Keep rendered Markdown as default for reading comfort; for code files (.text) auto-scroll happens in codeReaderView.
             if fetched.kind == .image || fetched.kind == .pdf {
                 await loadRawBinary(for: fetched, bypassCache: reloadToken > 0)
             }
@@ -1663,11 +1902,12 @@ private struct FilePreviewDocumentScreen: View {
                 path: preview.path,
                 bypassCache: bypassCache
             )
-            // Do NOT retain rawBinaryData in @State; MultiHubStore.fileRawCache holds bounded bytes for on-demand share.
             if preview.kind == .pdf {
                 #if canImport(PDFKit)
                 let doc = PDFDocument(data: data)
                 self.pdfDocument = doc
+                self.pdfPageCount = doc?.pageCount ?? 0
+                self.pdfCurrentPage = (doc?.pageCount ?? 0) > 0 ? 1 : 0
                 self.hasLoadedBinaryPayload = (doc != nil)
                 if doc == nil {
                     self.binaryError = L10n.t("Unable to parse PDF document.", "无法解析该 PDF 文档。")
@@ -1783,29 +2023,57 @@ private struct FilePreviewDocumentScreen: View {
             .replacingOccurrences(of: "\\", with: "_")
         let finalName = safeName.isEmpty ? "document.txt" : safeName
         let isMemoryOnly = (store?.activeHub?.storagePolicy == .memoryOnly)
+        let mime = preview?.mimeType
 
-        if let content = (isSvgPreview ? (svgSourceText ?? preview?.content) : preview?.content) {
+        if let content = (isSvgPreview ? (svgSourceText ?? preview?.content) : preview?.content),
+           preview?.kind != .image || isSvgPreview {
             if isMemoryOnly {
+                #if canImport(UIKit)
                 shareItem = ShareableFileItem(
                     subject: finalName,
+                    mimeType: mime,
                     tempFileURL: nil,
                     tempDirURL: nil,
                     fallbackText: content,
-                    fallbackData: nil
+                    fallbackData: Data(content.utf8),
+                    fallbackImage: isSvgPreview ? decodedImage : nil
                 )
+                #else
+                shareItem = ShareableFileItem(
+                    subject: finalName,
+                    mimeType: mime,
+                    tempFileURL: nil,
+                    tempDirURL: nil,
+                    fallbackText: content,
+                    fallbackData: Data(content.utf8)
+                )
+                #endif
             } else {
                 let data = Data(content.utf8)
                 let created = writeTempShareFile(data: data, filename: finalName)
                 if let dir = created?.dir {
                     createdShareTempDirs.append(dir)
                 }
+                #if canImport(UIKit)
                 shareItem = ShareableFileItem(
                     subject: finalName,
+                    mimeType: mime,
+                    tempFileURL: created?.file,
+                    tempDirURL: created?.dir,
+                    fallbackText: content,
+                    fallbackData: nil,
+                    fallbackImage: nil
+                )
+                #else
+                shareItem = ShareableFileItem(
+                    subject: finalName,
+                    mimeType: mime,
                     tempFileURL: created?.file,
                     tempDirURL: created?.dir,
                     fallbackText: content,
                     fallbackData: nil
                 )
+                #endif
             }
             return
         }
@@ -1813,29 +2081,57 @@ private struct FilePreviewDocumentScreen: View {
         // Fetch binary share payload on-demand from MultiHubStore.fileRawCache (or network if evicted)
         guard hasLoadedBinaryPayload, let store, let p = preview else { return }
         Task { @MainActor in
-            guard let data = try? await store.fetchFileRawData(target: target, path: p.path, bypassCache: false) else {
-                return
-            }
+            let data = try? await store.fetchFileRawData(target: target, path: p.path, bypassCache: false)
             if isMemoryOnly {
+                #if canImport(UIKit)
+                let img = (p.kind == .image) ? (decodedImage ?? data.flatMap { UIImage(data: $0) }) : nil
+                guard data != nil || img != nil else { return }
                 shareItem = ShareableFileItem(
                     subject: finalName,
+                    mimeType: p.mimeType,
+                    tempFileURL: nil,
+                    tempDirURL: nil,
+                    fallbackText: isSvgPreview ? svgSourceText : nil,
+                    fallbackData: data,
+                    fallbackImage: img
+                )
+                #else
+                guard let data else { return }
+                shareItem = ShareableFileItem(
+                    subject: finalName,
+                    mimeType: p.mimeType,
                     tempFileURL: nil,
                     tempDirURL: nil,
                     fallbackText: isSvgPreview ? svgSourceText : nil,
                     fallbackData: data
                 )
+                #endif
             } else {
+                guard let data else { return }
                 let created = writeTempShareFile(data: data, filename: finalName)
                 if let dir = created?.dir {
                     createdShareTempDirs.append(dir)
                 }
+                #if canImport(UIKit)
                 shareItem = ShareableFileItem(
                     subject: finalName,
+                    mimeType: p.mimeType,
+                    tempFileURL: created?.file,
+                    tempDirURL: created?.dir,
+                    fallbackText: nil,
+                    fallbackData: data,
+                    fallbackImage: decodedImage
+                )
+                #else
+                shareItem = ShareableFileItem(
+                    subject: finalName,
+                    mimeType: p.mimeType,
                     tempFileURL: created?.file,
                     tempDirURL: created?.dir,
                     fallbackText: nil,
                     fallbackData: data
                 )
+                #endif
             }
         }
     }
@@ -1884,15 +2180,6 @@ private struct FilePreviewDocumentScreen: View {
             return String(format: "%.1f KB", Double(bytes) / 1024.0)
         }
         return "\(bytes) B"
-    }
-
-    private static func shortenedPath(_ path: String) -> String {
-        let parts = path.split(separator: "/", omittingEmptySubsequences: true)
-        if parts.count <= 4 {
-            return path
-        }
-        let tail = parts.suffix(3).joined(separator: "/")
-        return "…/\(tail)"
     }
 
     private static func blockPlainText(_ block: MarkdownBlock) -> String {
@@ -2033,8 +2320,7 @@ private struct DocumentOutlineSheet: View {
                 }
             }
             .listStyle(.insetGrouped)
-            .scrollContentBackground(.hidden)
-            .background(NousTheme.surface)
+            .nousGroupedFormStyle()
             .navigationTitle(L10n.t("Document Outline", "文档目录"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -2078,88 +2364,161 @@ private struct ReadingScrollProgressModifier: ViewModifier {
     }
 }
 
-// MARK: - Zoomable Preview Image Canvas
+// MARK: - Native UIScrollView-Backed Zoomable Image Canvas
 
 #if canImport(UIKit)
-private struct ZoomablePreviewImageCanvas: View {
-    let image: UIImage
+private final class ZoomableImageContainerScrollView: UIScrollView {
+    let imageView = UIImageView()
+    private var lastLayoutBounds: CGSize = .zero
 
-    @State private var committedScale: CGFloat = 1.0
-    @State private var liveMagnification: CGFloat = 1.0
-    @State private var committedOffset: CGSize = .zero
-    @State private var liveDrag: CGSize = .zero
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = .clear
+        showsVerticalScrollIndicator = false
+        showsHorizontalScrollIndicator = false
+        bouncesZoom = true
+        decelerationRate = .fast
+        minimumZoomScale = 1.0
+        maximumZoomScale = 6.0
+        contentInsetAdjustmentBehavior = .never
 
-    private var effectiveScale: CGFloat {
-        min(5.0, max(1.0, committedScale * liveMagnification))
+        imageView.contentMode = .scaleAspectFit
+        imageView.isUserInteractionEnabled = true
+        addSubview(imageView)
     }
 
-    private var effectiveOffset: CGSize {
-        CGSize(
-            width: committedOffset.width + liveDrag.width,
-            height: committedOffset.height + liveDrag.height
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    func setImage(_ image: UIImage) {
+        imageView.image = image
+        lastLayoutBounds = .zero
+        setNeedsLayout()
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        guard bounds.width > 0, bounds.height > 0 else { return }
+        if lastLayoutBounds != bounds.size {
+            lastLayoutBounds = bounds.size
+            fitImageToBounds()
+        } else {
+            centerImageView()
+        }
+    }
+
+    func fitImageToBounds() {
+        guard let image = imageView.image, image.size.width > 0, image.size.height > 0 else { return }
+        zoomScale = 1.0
+        let scale = min(bounds.width / image.size.width, bounds.height / image.size.height)
+        let fitted = CGSize(width: image.size.width * scale, height: image.size.height * scale)
+        imageView.frame = CGRect(origin: .zero, size: fitted)
+        contentSize = fitted
+        centerImageView()
+    }
+
+    func centerImageView() {
+        let horizontalInset = max(0, (bounds.width - contentSize.width) * 0.5)
+        let verticalInset = max(0, (bounds.height - contentSize.height) * 0.5)
+        contentInset = UIEdgeInsets(
+            top: verticalInset,
+            left: horizontalInset,
+            bottom: verticalInset,
+            right: horizontalInset
         )
     }
+}
 
-    private var panGesture: some Gesture {
-        DragGesture()
-            .onChanged { value in
-                liveDrag = value.translation
-            }
-            .onEnded { value in
-                committedOffset = CGSize(
-                    width: committedOffset.width + value.translation.width,
-                    height: committedOffset.height + value.translation.height
-                )
-                liveDrag = .zero
-            }
+private struct ZoomableScrollImageView: UIViewRepresentable {
+    let image: UIImage
+    var onSingleTap: (() -> Void)? = nil
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onSingleTap: onSingleTap)
     }
 
-    var body: some View {
-        GeometryReader { geo in
-            Image(uiImage: image)
-                .resizable()
-                .scaledToFit()
-                .frame(width: geo.size.width, height: geo.size.height)
-                .scaleEffect(effectiveScale)
-                .offset(effectiveScale > 1.01 ? effectiveOffset : .zero)
-                .gesture(
-                    MagnifyGesture()
-                        .onChanged { value in
-                            liveMagnification = value.magnification
-                        }
-                        .onEnded { value in
-                            committedScale = min(5.0, max(1.0, committedScale * value.magnification))
-                            liveMagnification = 1.0
-                            if committedScale <= 1.02 {
-                                withAnimation(.spring(response: 0.25)) {
-                                    committedScale = 1.0
-                                    committedOffset = .zero
-                                }
-                            }
-                        }
+    func makeUIView(context: Context) -> ZoomableImageContainerScrollView {
+        let scrollView = ZoomableImageContainerScrollView()
+        scrollView.delegate = context.coordinator
+        scrollView.setImage(image)
+
+        let doubleTap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleDoubleTap(_:)))
+        doubleTap.numberOfTapsRequired = 2
+        scrollView.addGestureRecognizer(doubleTap)
+
+        let singleTap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleSingleTap(_:)))
+        singleTap.numberOfTapsRequired = 1
+        singleTap.require(toFail: doubleTap)
+        scrollView.addGestureRecognizer(singleTap)
+
+        return scrollView
+    }
+
+    func updateUIView(_ uiView: ZoomableImageContainerScrollView, context: Context) {
+        context.coordinator.onSingleTap = onSingleTap
+        if uiView.imageView.image !== image {
+            uiView.setImage(image)
+        }
+    }
+
+    final class Coordinator: NSObject, UIScrollViewDelegate {
+        var onSingleTap: (() -> Void)?
+
+        init(onSingleTap: (() -> Void)?) {
+            self.onSingleTap = onSingleTap
+        }
+
+        func viewForZooming(in scrollView: UIScrollView) -> UIView? {
+            (scrollView as? ZoomableImageContainerScrollView)?.imageView
+        }
+
+        func scrollViewDidZoom(_ scrollView: UIScrollView) {
+            (scrollView as? ZoomableImageContainerScrollView)?.centerImageView()
+        }
+
+        @objc func handleSingleTap(_ gesture: UITapGestureRecognizer) {
+            onSingleTap?()
+        }
+
+        @objc func handleDoubleTap(_ gesture: UITapGestureRecognizer) {
+            guard let scrollView = gesture.view as? ZoomableImageContainerScrollView else { return }
+            Haptics.light()
+            if scrollView.zoomScale > 1.15 {
+                scrollView.setZoomScale(1.0, animated: true)
+            } else {
+                let targetScale: CGFloat = 2.6
+                let tapPoint = gesture.location(in: scrollView.imageView)
+                let width = scrollView.bounds.width / targetScale
+                let height = scrollView.bounds.height / targetScale
+                let zoomRect = CGRect(
+                    x: tapPoint.x - width * 0.5,
+                    y: tapPoint.y - height * 0.5,
+                    width: width,
+                    height: height
                 )
-                .gesture(panGesture, including: committedScale > 1.01 ? .all : .none)
-                .onTapGesture(count: 2) {
-                    Haptics.light()
-                    withAnimation(.spring(response: 0.28, dampingFraction: 0.8)) {
-                        if committedScale > 1.2 {
-                            committedScale = 1.0
-                            committedOffset = .zero
-                        } else {
-                            committedScale = 2.5
-                        }
-                    }
-                }
+                scrollView.zoom(to: zoomRect, animated: true)
+            }
         }
     }
 }
 #endif
 
-// MARK: - Native PDFKit Representable
+// MARK: - Native PDFKit Representable (Page Tracking, Search Highlight & Adaptive Obsidian Surface)
 
 #if canImport(PDFKit) && canImport(UIKit)
 private struct PDFKitDocumentRepresentable: UIViewRepresentable {
     let document: PDFDocument
+    let colorScheme: ColorScheme
+    let highlightedSelections: [PDFSelection]
+    let activeSelectionIndex: Int
+    let findScrollTrigger: Int
+    let onPageChanged: (Int, Int) -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onPageChanged: onPageChanged)
+    }
 
     func makeUIView(context: Context) -> PDFView {
         let view = PDFView()
@@ -2167,22 +2526,177 @@ private struct PDFKitDocumentRepresentable: UIViewRepresentable {
         view.displayMode = .singlePageContinuous
         view.displayDirection = .vertical
         view.displaysPageBreaks = true
-        view.backgroundColor = UIColor.systemGroupedBackground
+        view.backgroundColor = resolvedSurfaceUIColor(for: colorScheme)
         view.document = document
+        context.coordinator.attach(to: view)
         return view
     }
 
     func updateUIView(_ uiView: PDFView, context: Context) {
+        context.coordinator.onPageChanged = onPageChanged
+        uiView.backgroundColor = resolvedSurfaceUIColor(for: colorScheme)
         if uiView.document !== document {
             uiView.document = document
+            context.coordinator.reportCurrentPage(for: uiView)
+        }
+
+        // Update PDFKit text search highlights & jump to active selection when query/step changes
+        let selectionKey = "\(highlightedSelections.count)|\(activeSelectionIndex)|\(findScrollTrigger)"
+        if context.coordinator.lastSelectionKey != selectionKey {
+            context.coordinator.lastSelectionKey = selectionKey
+            for sel in highlightedSelections {
+                sel.color = UIColor.systemYellow.withAlphaComponent(0.38)
+            }
+            uiView.highlightedSelections = highlightedSelections
+            if !highlightedSelections.isEmpty {
+                let idx = min(max(0, activeSelectionIndex), highlightedSelections.count - 1)
+                let active = highlightedSelections[idx]
+                uiView.setCurrentSelection(active, animate: true)
+                uiView.go(to: active)
+            } else {
+                uiView.clearSelection()
+            }
+        }
+    }
+
+    static func dismantleUIView(_ uiView: PDFView, coordinator: Coordinator) {
+        coordinator.detach()
+    }
+
+    private func resolvedSurfaceUIColor(for scheme: ColorScheme) -> UIColor {
+        let hex: UInt32 = scheme == .dark ? NousThemeTokens.surface.dark : NousThemeTokens.surface.light
+        return UIColor(
+            red: CGFloat((hex >> 16) & 0xFF) / 255.0,
+            green: CGFloat((hex >> 8) & 0xFF) / 255.0,
+            blue: CGFloat(hex & 0xFF) / 255.0,
+            alpha: 1.0
+        )
+    }
+
+    @MainActor
+    final class Coordinator: NSObject {
+        var onPageChanged: (Int, Int) -> Void
+        var lastSelectionKey: String = ""
+        private nonisolated(unsafe) var observer: NSObjectProtocol?
+
+        init(onPageChanged: @escaping (Int, Int) -> Void) {
+            self.onPageChanged = onPageChanged
+        }
+
+        deinit {
+            if let observer {
+                NotificationCenter.default.removeObserver(observer)
+            }
+        }
+
+        func detach() {
+            if let observer {
+                NotificationCenter.default.removeObserver(observer)
+                self.observer = nil
+            }
+        }
+
+        func attach(to pdfView: PDFView) {
+            if let observer {
+                NotificationCenter.default.removeObserver(observer)
+            }
+            observer = NotificationCenter.default.addObserver(
+                forName: .PDFViewPageChanged,
+                object: pdfView,
+                queue: .main
+            ) { [weak self, weak pdfView] _ in
+                Task { @MainActor [weak self, weak pdfView] in
+                    guard let self, let pdfView else { return }
+                    self.reportCurrentPage(for: pdfView)
+                }
+            }
+            reportCurrentPage(for: pdfView)
+        }
+
+        func reportCurrentPage(for pdfView: PDFView) {
+            guard let doc = pdfView.document, doc.pageCount > 0 else {
+                onPageChanged(0, 0)
+                return
+            }
+            let currentIdx: Int
+            if let page = pdfView.currentPage {
+                currentIdx = doc.index(for: page) + 1
+            } else {
+                currentIdx = 1
+            }
+            onPageChanged(max(1, min(doc.pageCount, currentIdx)), doc.pageCount)
         }
     }
 }
 #endif
 
-// MARK: - Activity Share Sheet for File URLs & Text
+// MARK: - Activity Share Sheet with Proper Type & Filename Support (including Memory-Only Mode)
 
 #if canImport(UIKit)
+private final class MemoryOnlyFileActivityItemSource: NSObject, UIActivityItemSource {
+    let filename: String
+    let mimeType: String?
+    let image: UIImage?
+    let data: Data?
+    let text: String?
+
+    init(filename: String, mimeType: String?, image: UIImage?, data: Data?, text: String?) {
+        self.filename = filename
+        self.mimeType = mimeType
+        self.image = image
+        self.data = data
+        self.text = text
+    }
+
+    private var resolvedUTType: UTType {
+        let ext = (filename as NSString).pathExtension.lowercased()
+        if !ext.isEmpty, let byExt = UTType(filenameExtension: ext) {
+            return byExt
+        }
+        if let mimeType, let byMime = UTType(mimeType: mimeType) {
+            return byMime
+        }
+        if image != nil { return .png }
+        if text != nil { return .plainText }
+        return .data
+    }
+
+    func activityViewControllerPlaceholderItem(_ activityViewController: UIActivityViewController) -> Any {
+        if let image { return image }
+        if let text { return text }
+        return data ?? filename
+    }
+
+    func activityViewController(
+        _ activityViewController: UIActivityViewController,
+        itemForActivityType activityType: UIActivity.ActivityType?
+    ) -> Any? {
+        if let image {
+            // For AirDrop / Files / Save Image, UIImage gives full image preview + clean export without temp files
+            if let data, activityType == .airDrop {
+                return data
+            }
+            return image
+        }
+        if let text { return text }
+        return data
+    }
+
+    func activityViewController(
+        _ activityViewController: UIActivityViewController,
+        subjectForActivityType activityType: UIActivity.ActivityType?
+    ) -> String {
+        filename
+    }
+
+    func activityViewController(
+        _ activityViewController: UIActivityViewController,
+        dataTypeIdentifierForActivityType activityType: UIActivity.ActivityType?
+    ) -> String {
+        resolvedUTType.identifier
+    }
+}
+
 private struct FilePreviewActivityShareSheet: UIViewControllerRepresentable {
     let item: ShareableFileItem
     var onComplete: (() -> Void)? = nil
@@ -2191,10 +2705,16 @@ private struct FilePreviewActivityShareSheet: UIViewControllerRepresentable {
         var activityItems: [Any] = []
         if let url = item.tempFileURL {
             activityItems.append(url)
-        } else if let text = item.fallbackText {
-            activityItems.append(text)
-        } else if let data = item.fallbackData {
-            activityItems.append(data)
+        } else {
+            activityItems.append(
+                MemoryOnlyFileActivityItemSource(
+                    filename: item.subject,
+                    mimeType: item.mimeType,
+                    image: item.fallbackImage,
+                    data: item.fallbackData,
+                    text: item.fallbackText
+                )
+            )
         }
         let vc = UIActivityViewController(activityItems: activityItems, applicationActivities: nil)
         vc.setValue(item.subject, forKey: "subject")

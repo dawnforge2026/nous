@@ -160,20 +160,27 @@ struct FleetObservatorySummaryCard: View {
 
 private enum AnomalyStatusFilter: String, CaseIterable, Identifiable {
     case open
-    case all
-    case acknowledged
     case resolved
-    case dismissed
+    case all
 
     var id: String { rawValue }
 
     @MainActor var label: String {
         switch self {
         case .open: return L10n.t("Open", "待处理")
-        case .all: return L10n.t("All", "全部")
-        case .acknowledged: return L10n.t("Ack", "已确认")
         case .resolved: return L10n.t("Resolved", "已解决")
-        case .dismissed: return L10n.t("Dismissed", "已忽略")
+        case .all: return L10n.t("All", "全部")
+        }
+    }
+
+    func matches(_ status: AgentAnomalyStatus) -> Bool {
+        switch self {
+        case .open:
+            return status == .open || status == .acknowledged
+        case .resolved:
+            return status == .resolved || status == .dismissed
+        case .all:
+            return true
         }
     }
 }
@@ -222,7 +229,7 @@ struct ObservatoryAnomaliesSheetView: View {
     private var filteredAnomalies: [AgentAnomalyRecord] {
         store.anomalies
             .filter { item in
-                let statusMatches = statusFilter == .all || item.status.rawValue == statusFilter.rawValue
+                let statusMatches = statusFilter.matches(item.status)
                 let severityMatches = severityFilter.severity == nil || item.severity == severityFilter.severity
                 return statusMatches && severityMatches
             }
@@ -236,16 +243,17 @@ struct ObservatoryAnomaliesSheetView: View {
 
     var body: some View {
         NavigationStack {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
-                    rangeAndScanHeader
+            List {
+                // 1. Time Range, Scan Now & KPI Summary
+                Section {
+                    VStack(alignment: .leading, spacing: 12) {
+                        rangeAndScanHeader
 
-                    if store.observatoryUnsupportedByHub && store.anomaliesUnsupportedByHub {
-                        unsupportedBanner
-                    } else {
-                        kpiSummaryGrid
-                        anomalySectionHeader
-                        filterStrips
+                        if store.observatoryUnsupportedByHub && store.anomaliesUnsupportedByHub {
+                            unsupportedBanner
+                        } else {
+                            kpiSummaryGrid
+                        }
 
                         if let banner = scanBannerText {
                             HStack(spacing: 8) {
@@ -261,6 +269,67 @@ struct ObservatoryAnomaliesSheetView: View {
                             .calmCard(cornerRadius: NousTheme.radiusMedium, fill: NousTheme.cardBackground, border: NousTheme.ok.opacity(0.32))
                             .accessibilityIdentifier("observatory-scan-banner")
                         }
+                    }
+                    .listRowInsets(EdgeInsets(top: 6, leading: 0, bottom: 6, trailing: 0))
+                    .listRowBackground(Color.clear)
+                    .listRowSeparator(.hidden)
+                }
+
+                // 2. Anomalies List with Segmented Status Picker, Severity Menu & Native Swipe-to-Resolve/Dismiss
+                if !(store.observatoryUnsupportedByHub && store.anomaliesUnsupportedByHub) {
+                    Section {
+                        // Single Segmented Status Picker (Open | Resolved | All) + Trailing Severity Filter Menu
+                        HStack(spacing: 8) {
+                            Picker(L10n.t("Status", "状态"), selection: $statusFilter) {
+                                ForEach(AnomalyStatusFilter.allCases) { filter in
+                                    Text(filter.label).tag(filter)
+                                }
+                            }
+                            .pickerStyle(.segmented)
+                            .accessibilityIdentifier("observatory-status-picker")
+
+                            Menu {
+                                ForEach(AnomalySeverityFilter.allCases) { filter in
+                                    Button {
+                                        Haptics.selection()
+                                        severityFilter = filter
+                                    } label: {
+                                        HStack {
+                                            Text(filter.label)
+                                            if severityFilter == filter {
+                                                Image(systemName: "checkmark")
+                                            }
+                                        }
+                                    }
+                                    .accessibilityIdentifier("observatory-severity-filter-\(filter.rawValue)")
+                                }
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Image(systemName: severityFilter == .all ? "line.3.horizontal.decrease.circle" : "line.3.horizontal.decrease.circle.fill")
+                                        .font(.caption.weight(.semibold))
+                                    Text(severityFilter == .all ? L10n.t("Severity", "级别") : severityFilter.label)
+                                        .font(.caption.weight(.semibold))
+                                        .lineLimit(1)
+                                }
+                                .foregroundStyle(severityFilter == .all ? NousTheme.inkSecondary : severityTint(severityFilter.severity))
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .background(
+                                    severityFilter == .all ? NousTheme.cardBackground : severityTint(severityFilter.severity).opacity(0.14),
+                                    in: Capsule()
+                                )
+                                .overlay(
+                                    Capsule().strokeBorder(
+                                        severityFilter == .all ? NousTheme.hairline : severityTint(severityFilter.severity).opacity(0.4),
+                                        lineWidth: 1
+                                    )
+                                )
+                            }
+                            .accessibilityIdentifier("observatory-severity-menu")
+                        }
+                        .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 8, trailing: 0))
+                        .listRowBackground(Color.clear)
+                        .listRowSeparator(.hidden)
 
                         if isLoading && store.anomalies.isEmpty {
                             HStack(spacing: 10) {
@@ -270,23 +339,57 @@ struct ObservatoryAnomaliesSheetView: View {
                                     .foregroundStyle(NousTheme.inkSecondary)
                             }
                             .frame(maxWidth: .infinity, alignment: .center)
-                            .padding(.vertical, 28)
+                            .padding(.vertical, 24)
+                            .listRowBackground(NousTheme.cardBackground)
                         } else if filteredAnomalies.isEmpty {
                             emptyAnomaliesCard
+                                .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
+                                .listRowBackground(Color.clear)
+                                .listRowSeparator(.hidden)
                         } else {
-                            LazyVStack(spacing: 12) {
-                                ForEach(filteredAnomalies) { anomaly in
-                                    anomalyCard(anomaly)
-                                }
+                            ForEach(filteredAnomalies) { anomaly in
+                                anomalyCard(anomaly)
+                                    .listRowInsets(EdgeInsets(top: 5, leading: 0, bottom: 5, trailing: 0))
+                                    .listRowBackground(Color.clear)
+                                    .listRowSeparator(.hidden)
+                                    .swipeActions(edge: .leading, allowsFullSwipe: true) {
+                                        if anomaly.status == .open || anomaly.status == .acknowledged {
+                                            Button {
+                                                Task { await triage(anomaly, to: .resolved) }
+                                            } label: {
+                                                Label(L10n.t("Resolve", "解决"), systemImage: "checkmark.circle.fill")
+                                            }
+                                            .tint(NousTheme.ok)
+                                        }
+                                    }
+                                    .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                                        if anomaly.status == .open || anomaly.status == .acknowledged {
+                                            Button(role: .destructive) {
+                                                Task { await triage(anomaly, to: .dismissed) }
+                                            } label: {
+                                                Label(L10n.t("Dismiss", "忽略"), systemImage: "xmark.circle")
+                                            }
+                                            .tint(NousTheme.inkSecondary)
+                                        }
+                                        if anomaly.status == .open {
+                                            Button {
+                                                Task { await triage(anomaly, to: .acknowledged) }
+                                            } label: {
+                                                Label(L10n.t("Ack", "确认"), systemImage: "hand.thumbsup")
+                                            }
+                                            .tint(NousTheme.accent)
+                                        }
+                                    }
                             }
                         }
+                    } header: {
+                        anomalySectionHeader
+                            .textCase(nil)
                     }
                 }
-                .padding(.horizontal, 16)
-                .padding(.top, 12)
-                .padding(.bottom, 28)
             }
-            .background(NousTheme.surface.ignoresSafeArea())
+            .listStyle(.insetGrouped)
+            .nousGroupedFormStyle()
             .navigationTitle(L10n.t("Observatory & Anomalies", "观测台与异常分诊"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -449,70 +552,6 @@ struct ObservatoryAnomaliesSheetView: View {
             }
         }
         .padding(.top, 2)
-    }
-
-    private var filterStrips: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 6) {
-                    ForEach(AnomalyStatusFilter.allCases) { filter in
-                        let isSelected = statusFilter == filter
-                        Button {
-                            Haptics.selection()
-                            statusFilter = filter
-                        } label: {
-                            Text(filter.label)
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(isSelected ? NousTheme.primaryButtonFg : NousTheme.inkSecondary)
-                                .padding(.horizontal, 11)
-                                .padding(.vertical, 6)
-                                .background(
-                                    isSelected ? NousTheme.primaryButtonBg : NousTheme.cardBackground,
-                                    in: Capsule()
-                                )
-                                .overlay(
-                                    Capsule().strokeBorder(
-                                        isSelected ? Color.clear : NousTheme.hairline,
-                                        lineWidth: 1
-                                    )
-                                )
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityIdentifier("observatory-status-filter-\(filter.rawValue)")
-                    }
-                }
-            }
-
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 6) {
-                    ForEach(AnomalySeverityFilter.allCases) { filter in
-                        let isSelected = severityFilter == filter
-                        Button {
-                            Haptics.selection()
-                            severityFilter = filter
-                        } label: {
-                            Text(filter.label)
-                                .font(.caption2.weight(.semibold))
-                                .foregroundStyle(isSelected ? severityTint(filter.severity) : NousTheme.inkSecondary)
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 5)
-                                .background(
-                                    isSelected ? severityTint(filter.severity).opacity(0.15) : NousTheme.surfaceElevated,
-                                    in: Capsule()
-                                )
-                                .overlay(
-                                    Capsule().strokeBorder(
-                                        isSelected ? severityTint(filter.severity).opacity(0.45) : NousTheme.hairline,
-                                        lineWidth: 1
-                                    )
-                                )
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityIdentifier("observatory-severity-filter-\(filter.rawValue)")
-                    }
-                }
-            }
-        }
     }
 
     // MARK: - Anomaly Card

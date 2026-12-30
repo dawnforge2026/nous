@@ -31,9 +31,11 @@ struct SessionInspectorSheetView: View {
     @State private var showDeleteConfirm = false
     @State private var isDeletingSession = false
     @State private var pendingSharePayload: LazySharePayload? = nil
-    @State private var showSessionDiff = false
     @State private var isSwitchingMode = false
     @State private var switchingConfigId: String? = nil
+    @State private var showDiffDestination = false
+    @State private var showFilesDestination = false
+    @State private var approvalGrants: [ApprovalGrantRecord] = []
 
     private var session: SessionSummary? {
         store.snapshot.sessions.first(where: { $0.id == sessionId })
@@ -156,6 +158,7 @@ struct SessionInspectorSheetView: View {
             Group {
                 if let s = session, let usage = metrics {
                     List {
+                        heroActionBarSection(session: s)
                         contextMeterSection(session: s, usage: usage)
                         if let caps = nativeCapabilities,
                            (caps.hasPlanMode || !caps.customWorkflowModes.isEmpty || !caps.extraConfigOptions.isEmpty) {
@@ -163,17 +166,49 @@ struct SessionInspectorSheetView: View {
                         }
                         provenanceSection(session: s)
                         quickActionsSection(session: s)
-                        ActiveApprovalGrantsSectionView(store: store, sessionId: s.id, botId: s.botId)
+                        if !approvalGrants.isEmpty {
+                            ActiveApprovalGrantsSectionView(
+                                store: store,
+                                sessionId: s.id,
+                                botId: s.botId,
+                                grants: $approvalGrants
+                            )
+                        }
                     }
                     .listStyle(.insetGrouped)
-                    .scrollContentBackground(.hidden)
-                    .background(NousTheme.surface)
+                    .nousGroupedFormStyle()
                 } else {
                     ContentUnavailableView(
                         L10n.t("Session Unavailable", "会话不可用"),
                         systemImage: "bubble.left.and.exclamationmark.bubble.right"
                     )
                     .background(NousTheme.surface)
+                }
+            }
+            .navigationDestination(isPresented: $showDiffDestination) {
+                if let s = session, let cwd = workspaceRootCwd, !s.nodeId.isEmpty {
+                    SessionDiffSheetView(
+                        store: store,
+                        sessionId: sessionId,
+                        worktreePath: cwd,
+                        embeddedInNavigationStack: true,
+                        onQuoteToComposer: onQuoteToComposer.map { callback in
+                            { quoted in
+                                callback(quoted)
+                                dismiss()
+                            }
+                        }
+                    )
+                }
+            }
+            .navigationDestination(isPresented: $showFilesDestination) {
+                if let s = session, let cwd = workspaceRootCwd, !s.nodeId.isEmpty {
+                    WorkspaceFilesBrowserView(
+                        store: store,
+                        sessionId: s.id,
+                        nodeId: s.nodeId,
+                        rootCwd: cwd
+                    )
                 }
             }
             .navigationTitle(L10n.t("Session Inspector", "会话详情"))
@@ -232,25 +267,118 @@ struct SessionInspectorSheetView: View {
         .sheet(item: $pendingSharePayload) { payload in
             ActivityShareSheet(payload: payload)
         }
-        .sheet(isPresented: $showSessionDiff) {
-            SessionDiffSheetView(
-                store: store,
-                sessionId: sessionId,
-                worktreePath: workspaceRootCwd,
-                onQuoteToComposer: onQuoteToComposer.map { callback in
-                    { quoted in
-                        callback(quoted)
-                        dismiss()
-                    }
-                }
-            )
-        }
         .task(id: sessionId) {
             await loadPushMuteState()
+            let fetched = await store.fetchApprovalGrants(sessionId: sessionId, botId: session?.botId)
+            approvalGrants = fetched.filter { !$0.isExpired() }
             _ = await store.fetchSessionNativeCapabilities(sessionId: sessionId)
         }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("session-inspector-sheet")
+    }
+
+    // MARK: - 0. Compact 3-Button Hero Action Bar (Changes / Diff, Workspace Files, Fork / Export)
+
+    private func heroActionBarSection(session: SessionSummary) -> some View {
+        let hasWorkspace = workspaceRootCwd != nil && !session.nodeId.isEmpty
+        return Section {
+            HStack(spacing: 10) {
+                if workspaceRootCwd != nil && !session.nodeId.isEmpty {
+                    Button {
+                        Haptics.selection()
+                        showDiffDestination = true
+                    } label: {
+                        heroActionTile(
+                            icon: "plus.forwardslash.minus",
+                            title: L10n.t("Changes", "代码变更"),
+                            tint: NousTheme.ok
+                        )
+                    }
+                    .buttonStyle(CalmPressButtonStyle())
+                    .accessibilityIdentifier("inspector-changes-diff-button")
+
+                    Button {
+                        Haptics.selection()
+                        showFilesDestination = true
+                    } label: {
+                        heroActionTile(
+                            icon: "folder.badge.magnifyingglass",
+                            title: L10n.t("Files", "工作区文件"),
+                            tint: NousTheme.accent
+                        )
+                    }
+                    .buttonStyle(CalmPressButtonStyle())
+                    .accessibilityIdentifier("inspector-browse-files-button")
+                } else {
+                    heroActionTile(
+                        icon: "plus.forwardslash.minus",
+                        title: L10n.t("Changes", "代码变更"),
+                        tint: NousTheme.inkTertiary
+                    )
+                    .opacity(0.45)
+
+                    heroActionTile(
+                        icon: "folder",
+                        title: L10n.t("Files", "工作区文件"),
+                        tint: NousTheme.inkTertiary
+                    )
+                    .opacity(0.45)
+                }
+
+                Menu {
+                    Button {
+                        triggerForkSession(session)
+                    } label: {
+                        Label(L10n.t("Fork Session", "分叉会话"), systemImage: "arrow.triangle.branch")
+                    }
+                    .disabled(isForkingSession)
+
+                    Divider()
+
+                    Button {
+                        triggerShareMarkdown(session)
+                    } label: {
+                        Label(L10n.t("Share Markdown", "分享 Markdown"), systemImage: "square.and.arrow.up")
+                    }
+                    .disabled(isExportingShare)
+
+                    Button {
+                        copyToClipboard(buildLocalExportedMarkdown(), field: "markdown")
+                    } label: {
+                        Label(L10n.t("Copy Markdown", "复制 Markdown"), systemImage: "doc.text")
+                    }
+                } label: {
+                    heroActionTile(
+                        icon: isForkingSession || isExportingShare ? "ellipsis" : "square.and.arrow.up",
+                        title: L10n.t("Fork / Export", "分叉 / 导出"),
+                        tint: hasWorkspace ? NousTheme.delegation : NousTheme.accent
+                    )
+                }
+                .accessibilityIdentifier("inspector-hero-export-menu")
+            }
+            .listRowInsets(EdgeInsets(top: 6, leading: 0, bottom: 6, trailing: 0))
+            .listRowBackground(Color.clear)
+            .listRowSeparator(.hidden)
+        }
+    }
+
+    private func heroActionTile(icon: String, title: String, tint: Color) -> some View {
+        VStack(spacing: 6) {
+            Image(systemName: icon)
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(tint)
+                .frame(width: 30, height: 30)
+                .background(tint.opacity(0.13), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+            Text(title)
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(NousTheme.inkPrimary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 10)
+        .padding(.horizontal, 6)
+        .calmCard(cornerRadius: 13)
     }
 
     // MARK: - 1. Context Window & Prompt Cache Meter
@@ -707,69 +835,43 @@ struct SessionInspectorSheetView: View {
                         value: "\(store.effectiveStepCount(for: session))"
                     )
                 }
+
+                Divider().overlay(NousTheme.hairline)
+
+                // Tap-to-copy Session ID inside Provenance metadata
+                Button {
+                    copyToClipboard(session.id, field: "sessionId")
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: copiedField == "sessionId" ? "checkmark.circle.fill" : "number")
+                            .font(.caption)
+                            .foregroundStyle(copiedField == "sessionId" ? NousTheme.ok : NousTheme.inkTertiary)
+                            .frame(width: 18)
+                        Text(
+                            copiedField == "sessionId"
+                                ? L10n.t("Copied Session ID", "已复制会话 ID")
+                                : L10n.t("Session ID", "会话 ID")
+                        )
+                        .font(.caption)
+                        .foregroundStyle(copiedField == "sessionId" ? NousTheme.ok : NousTheme.inkSecondary)
+                        Spacer(minLength: 8)
+                        Text(String(session.id.prefix(16)))
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(NousTheme.inkTertiary)
+                            .lineLimit(1)
+                        Image(systemName: copiedField == "sessionId" ? "checkmark" : "doc.on.doc")
+                            .font(.caption2)
+                            .foregroundStyle(copiedField == "sessionId" ? NousTheme.ok : NousTheme.accent)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("inspector-copy-id-button")
             }
             .padding(.vertical, 4)
             .listRowBackground(NousTheme.cardBackground)
             .accessibilityElement(children: .contain)
             .accessibilityIdentifier("inspector-provenance-card")
-
-            if let cwd = workspaceRootCwd, !session.nodeId.isEmpty {
-                Button {
-                    Haptics.light()
-                    showSessionDiff = true
-                } label: {
-                    HStack(spacing: 10) {
-                        Image(systemName: "plus.forwardslash.minus")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(NousTheme.ok)
-                            .frame(width: 24)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(L10n.t("Changes / Diff", "代码变更 / Diff"))
-                                .font(.subheadline.weight(.medium))
-                                .foregroundStyle(NousTheme.inkPrimary)
-                            Text(L10n.t("Inspect working tree, base diff & checkpoints", "查看工作区差异、基线对比与检查点"))
-                                .font(.caption2)
-                                .foregroundStyle(NousTheme.inkSecondary)
-                        }
-                        Spacer()
-                        Image(systemName: "chevron.right")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(NousTheme.inkTertiary)
-                    }
-                    .padding(.vertical, 2)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .listRowBackground(NousTheme.cardBackground)
-                .accessibilityIdentifier("inspector-changes-diff-button")
-
-                NavigationLink {
-                    WorkspaceFilesBrowserView(
-                        store: store,
-                        sessionId: session.id,
-                        nodeId: session.nodeId,
-                        rootCwd: cwd
-                    )
-                } label: {
-                    HStack(spacing: 10) {
-                        Image(systemName: "folder.badge.magnifyingglass")
-                            .font(.subheadline.weight(.medium))
-                            .foregroundStyle(NousTheme.accent)
-                            .frame(width: 24)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(L10n.t("Browse Workspace Files", "浏览工作区文件"))
-                                .font(.subheadline.weight(.medium))
-                                .foregroundStyle(NousTheme.inkPrimary)
-                            Text(L10n.t("Explore docs, plans, and source code", "查看文档、方案与源码文件"))
-                                .font(.caption2)
-                                .foregroundStyle(NousTheme.inkSecondary)
-                        }
-                    }
-                    .padding(.vertical, 2)
-                }
-                .listRowBackground(NousTheme.cardBackground)
-                .accessibilityIdentifier("inspector-browse-files-button")
-            }
         }
     }
 
@@ -892,17 +994,7 @@ struct SessionInspectorSheetView: View {
 
             // Fork Session
             Button {
-                guard !isForkingSession else { return }
-                Haptics.medium()
-                isForkingSession = true
-                Task {
-                    let forked = await store.forkSession(sessionId: session.id)
-                    isForkingSession = false
-                    if forked != nil {
-                        Haptics.success()
-                        dismiss()
-                    }
-                }
+                triggerForkSession(session)
             } label: {
                 HStack {
                     Label(
@@ -922,82 +1014,49 @@ struct SessionInspectorSheetView: View {
             .disabled(isForkingSession)
             .accessibilityIdentifier("inspector-fork-button")
 
-            // Native iOS Share Sheet Markdown Export
-            Button {
-                guard !isExportingShare else { return }
-                Haptics.light()
-                if store.isShowcaseMode {
-                    pendingSharePayload = LazySharePayload(
-                        subject: session.displayTitle,
-                        text: buildLocalExportedMarkdown()
-                    )
-                    return
-                }
-                isExportingShare = true
-                Task {
-                    let md: String
-                    if let remote = try? await store.exportSessionMarkdown(sessionId: session.id, includeRolloverChain: true),
-                       !remote.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        md = TranscriptExporter.sanitizeSecrets(remote)
-                    } else {
-                        md = buildLocalExportedMarkdown()
-                    }
-                    isExportingShare = false
-                    pendingSharePayload = LazySharePayload(
-                        subject: session.displayTitle,
-                        text: md
-                    )
-                }
-            } label: {
-                HStack {
+            // Unified Export Menu (Share Markdown + Copy Markdown consolidated into one row)
+            Menu {
+                Button {
+                    triggerShareMarkdown(session)
+                } label: {
                     Label(
                         L10n.t("Share Transcript as Markdown", "分享 Markdown 全文"),
                         systemImage: "square.and.arrow.up"
                     )
-                    .foregroundStyle(NousTheme.accent)
+                }
+                .disabled(isExportingShare)
+
+                Button {
+                    copyToClipboard(buildLocalExportedMarkdown(), field: "markdown")
+                } label: {
+                    Label(
+                        L10n.t("Copy Full Transcript Markdown", "复制全文 Markdown"),
+                        systemImage: "doc.text"
+                    )
+                }
+                .accessibilityIdentifier("inspector-copy-markdown-button")
+            } label: {
+                HStack {
+                    Label(
+                        copiedField == "markdown"
+                            ? L10n.t("Copied Markdown Transcript", "已复制全文 Markdown")
+                            : L10n.t("Export Transcript", "导出会话记录"),
+                        systemImage: copiedField == "markdown" ? "checkmark.circle.fill" : "square.and.arrow.up"
+                    )
+                    .foregroundStyle(copiedField == "markdown" ? NousTheme.ok : NousTheme.accent)
                     Spacer()
                     if isExportingShare {
                         ProgressView()
                             .controlSize(.small)
+                    } else {
+                        Image(systemName: "chevron.up.chevron.down")
+                            .font(.caption2)
+                            .foregroundStyle(NousTheme.inkTertiary)
                     }
                 }
             }
             .disabled(isExportingShare)
             .accessibilityIdentifier("inspector-share-markdown-button")
-
-            // Copy Transcript Markdown
-            Button {
-                copyToClipboard(buildLocalExportedMarkdown(), field: "markdown")
-            } label: {
-                Label(
-                    copiedField == "markdown"
-                        ? L10n.t("Copied Markdown Transcript", "已复制全文 Markdown")
-                        : L10n.t("Copy Full Transcript Markdown", "复制全文 Markdown"),
-                    systemImage: copiedField == "markdown" ? "checkmark.circle.fill" : "doc.text"
-                )
-                .foregroundStyle(copiedField == "markdown" ? NousTheme.ok : NousTheme.inkPrimary)
-            }
-            .accessibilityIdentifier("inspector-copy-markdown-button")
-
-            // Copy Session ID
-            Button {
-                copyToClipboard(session.id, field: "sessionId")
-            } label: {
-                HStack {
-                    Label(
-                        copiedField == "sessionId"
-                            ? L10n.t("Copied Session ID", "已复制会话 ID")
-                            : L10n.t("Copy Session ID", "复制会话 ID"),
-                        systemImage: copiedField == "sessionId" ? "checkmark.circle.fill" : "number"
-                    )
-                    .foregroundStyle(copiedField == "sessionId" ? NousTheme.ok : NousTheme.inkPrimary)
-                    Spacer()
-                    Text(String(session.id.prefix(14)))
-                        .font(.caption2.monospaced())
-                        .foregroundStyle(NousTheme.inkTertiary)
-                }
-            }
-            .accessibilityIdentifier("inspector-copy-id-button")
 
             // Archive / Restore Session
             Button(role: session.archived ? nil : .destructive) {
@@ -1044,6 +1103,47 @@ struct SessionInspectorSheetView: View {
     }
 
     // MARK: - Helpers
+
+    private func triggerForkSession(_ session: SessionSummary) {
+        guard !isForkingSession else { return }
+        Haptics.medium()
+        isForkingSession = true
+        Task {
+            let forked = await store.forkSession(sessionId: session.id)
+            isForkingSession = false
+            if forked != nil {
+                Haptics.success()
+                dismiss()
+            }
+        }
+    }
+
+    private func triggerShareMarkdown(_ session: SessionSummary) {
+        guard !isExportingShare else { return }
+        Haptics.light()
+        if store.isShowcaseMode {
+            pendingSharePayload = LazySharePayload(
+                subject: session.displayTitle,
+                text: buildLocalExportedMarkdown()
+            )
+            return
+        }
+        isExportingShare = true
+        Task {
+            let md: String
+            if let remote = try? await store.exportSessionMarkdown(sessionId: session.id, includeRolloverChain: true),
+               !remote.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                md = TranscriptExporter.sanitizeSecrets(remote)
+            } else {
+                md = buildLocalExportedMarkdown()
+            }
+            isExportingShare = false
+            pendingSharePayload = LazySharePayload(
+                subject: session.displayTitle,
+                text: md
+            )
+        }
+    }
 
     private func commitRename(for session: SessionSummary) {
         let clean = titleDraft.trimmingCharacters(in: .whitespacesAndNewlines)

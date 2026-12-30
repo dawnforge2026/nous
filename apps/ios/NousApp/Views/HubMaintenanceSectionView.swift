@@ -97,13 +97,41 @@ extension View {
     }
 }
 
-// MARK: - Face-ID-Gated Hub Maintenance Section (SettingsSheetView)
+// MARK: - Pushed Full-Screen Hub Maintenance View
+
+struct HubMaintenanceView: View {
+    @Bindable var store: MultiHubStore
+
+    var body: some View {
+        Form {
+            HubMaintenanceSectionView(store: store)
+        }
+        .nousGroupedFormStyle()
+        .navigationTitle(L10n.t("Hub Maintenance", "Hub 维护与排空"))
+        .navigationBarTitleDisplayMode(.inline)
+        .refreshable {
+            await store.fetchHubDrainStatus()
+            await store.fetchLifecycleStatus()
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("hub-maintenance-view")
+    }
+}
+
+// MARK: - Face-ID-Gated Hub Maintenance Section
+
+private enum HubMaintenanceBusyAction: Equatable {
+    case enterDrain
+    case exitDrain
+    case safeRestart
+    case forceRestart
+}
 
 struct HubMaintenanceSectionView: View {
     @Bindable var store: MultiHubStore
 
     @State private var drainReasonDraft: String = ""
-    @State private var isBusy = false
+    @State private var busyAction: HubMaintenanceBusyAction? = nil
     @State private var statusBanner: String? = nil
     @State private var statusIsError = false
     @State private var blockingActiveSessions: [HubBlockingActiveSession] = []
@@ -112,6 +140,10 @@ struct HubMaintenanceSectionView: View {
     @State private var showExitDrainConfirm = false
     @State private var showSafeRestartConfirm = false
     @State private var showForceRestartConfirm = false
+
+    private var isAnyActionBusy: Bool {
+        busyAction != nil
+    }
 
     private var drainStatus: HubDrainStatus? {
         store.hubDrainStatus
@@ -235,10 +267,16 @@ struct HubMaintenanceSectionView: View {
                             Haptics.warning()
                             showForceRestartConfirm = true
                         } label: {
-                            Label(
-                                L10n.t("Force Restart Anyway (Face ID)", "强制重启（需面容 ID 验证）"),
-                                systemImage: "faceid"
-                            )
+                            HStack(spacing: 6) {
+                                if busyAction == .forceRestart {
+                                    ProgressView()
+                                        .controlSize(.mini)
+                                        .tint(.white)
+                                } else {
+                                    Image(systemName: "faceid")
+                                }
+                                Text(L10n.t("Force Restart Anyway (Face ID)", "强制重启（需面容 ID 验证）"))
+                            }
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(.white)
                             .frame(maxWidth: .infinity)
@@ -246,7 +284,7 @@ struct HubMaintenanceSectionView: View {
                             .background(NousTheme.dangerButtonFill, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                         }
                         .buttonStyle(.plain)
-                        .disabled(isBusy)
+                        .disabled(isAnyActionBusy)
                         .accessibilityIdentifier("hub-maintenance-force-restart-button")
                     }
                     .padding(10)
@@ -281,14 +319,14 @@ struct HubMaintenanceSectionView: View {
                             Text(L10n.t("Exit Drain Mode (Undrain)", "取消排空维护 (Undrain)"))
                                 .font(.subheadline.weight(.semibold))
                             Spacer()
-                            if isBusy {
+                            if busyAction == .exitDrain {
                                 ProgressView()
                                     .controlSize(.small)
                             }
                         }
                         .foregroundStyle(NousTheme.ok)
                     }
-                    .disabled(isBusy)
+                    .disabled(isAnyActionBusy)
                     .accessibilityIdentifier("hub-maintenance-undrain-button")
                 } else {
                     Button {
@@ -301,14 +339,14 @@ struct HubMaintenanceSectionView: View {
                             Text(L10n.t("Enter Drain Mode (Face ID)", "进入排空维护（面容 ID）"))
                                 .font(.subheadline.weight(.semibold))
                             Spacer()
-                            if isBusy {
+                            if busyAction == .enterDrain {
                                 ProgressView()
                                     .controlSize(.small)
                             }
                         }
                         .foregroundStyle(NousTheme.warn)
                     }
-                    .disabled(isBusy)
+                    .disabled(isAnyActionBusy)
                     .accessibilityIdentifier("hub-maintenance-drain-button")
                 }
 
@@ -323,14 +361,14 @@ struct HubMaintenanceSectionView: View {
                         Text(L10n.t("Safe Restart Hub (Face ID)", "安全重启 Hub（面容 ID）"))
                             .font(.subheadline.weight(.semibold))
                         Spacer()
-                        if isBusy {
+                        if busyAction == .safeRestart {
                             ProgressView()
                                 .controlSize(.small)
                         }
                     }
                     .foregroundStyle(NousTheme.danger)
                 }
-                .disabled(isBusy)
+                .disabled(isAnyActionBusy)
                 .accessibilityIdentifier("hub-maintenance-safe-restart-button")
 
                 // Feedback message
@@ -349,6 +387,7 @@ struct HubMaintenanceSectionView: View {
                 "排空模式将暂停派发新轮次，等待活跃会话平滑结束后再重启 Hub。高危维护操作需通过面容 ID 或设备密码验证。"
             ))
         }
+        .listRowBackground(NousTheme.cardBackground)
         .task(id: store.activeHub?.id) {
             await store.fetchHubDrainStatus()
             await store.fetchLifecycleStatus()
@@ -444,9 +483,9 @@ struct HubMaintenanceSectionView: View {
     // MARK: - Actions
 
     private func performEnterDrain() async {
-        guard !isBusy else { return }
-        isBusy = true
-        defer { isBusy = false }
+        guard !isAnyActionBusy else { return }
+        busyAction = .enterDrain
+        defer { busyAction = nil }
         statusBanner = nil
         blockingActiveSessions = []
         do {
@@ -469,9 +508,9 @@ struct HubMaintenanceSectionView: View {
     }
 
     private func performExitDrain() async {
-        guard !isBusy else { return }
-        isBusy = true
-        defer { isBusy = false }
+        guard !isAnyActionBusy else { return }
+        busyAction = .exitDrain
+        defer { busyAction = nil }
         statusBanner = nil
         blockingActiveSessions = []
         do {
@@ -490,9 +529,9 @@ struct HubMaintenanceSectionView: View {
     }
 
     private func performRestart(force: Bool) async {
-        guard !isBusy else { return }
-        isBusy = true
-        defer { isBusy = false }
+        guard !isAnyActionBusy else { return }
+        busyAction = force ? .forceRestart : .safeRestart
+        defer { busyAction = nil }
         statusBanner = nil
         blockingActiveSessions = []
         do {

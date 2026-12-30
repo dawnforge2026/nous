@@ -12,16 +12,19 @@ private enum SessionDiffTab: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
-/// Mobile Git Worktree Diff & Checkpoints Viewer.
-/// Supports Working Tree vs Base branch diffs with collapsible syntax-tinted unified hunks,
-/// 1-tap Quote to Composer, and Hidden Git Ref Checkpoints timeline with Face ID-gated Restore.
+/// Mobile Git Worktree Diff, Checkpoints & 1-Tap Commit & Push Ship Viewer.
+/// Features compact single-gutter iPhone diff readability, line wrap toggle, syntax-tinted
+/// selectable lines, bottom File Switcher + Hunk ↑/↓ navigation, Face-ID-gated Commit & Push,
+/// and Hidden Git Ref Checkpoints with pre-restore preview.
 struct SessionDiffSheetView: View {
     @Bindable var store: MultiHubStore
     let sessionId: String
     var worktreePath: String? = nil
+    var embeddedInNavigationStack: Bool = false
     var onQuoteToComposer: ((String) -> Void)? = nil
 
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @State private var activeTab: SessionDiffTab = .workingTree
@@ -30,14 +33,27 @@ struct SessionDiffSheetView: View {
     @State private var checkpoints: [SessionCheckpointRecord] = []
     @State private var hasLoadedCheckpoints = false
     @State private var expandedFileIds: Set<String> = []
+    @State private var expandedCheckpointRefIds: Set<String> = []
+    @State private var wrapDiffLines: Bool = false
+    @State private var activeHunkNavIndex: Int = 0
+    @State private var scrollTargetId: String? = nil
+    @State private var scrollTrigger: Int = 0
+
     @State private var isLoading = false
     @State private var unsupportedByHub = false
     @State private var loadError: String? = nil
     @State private var copiedFeedback: String? = nil
 
+    // Checkpoint restore preview & execution
     @State private var pendingRestoreCheckpoint: SessionCheckpointRecord? = nil
     @State private var restoringCheckpointId: String? = nil
     @State private var restoreFeedback: String? = nil
+
+    // 1-Tap Commit & Push ship modal
+    @State private var showCommitPushSheet = false
+    @State private var commitMessageDraft: String = ""
+    @State private var isShippingCommitPush = false
+    @State private var shipErrorMessage: String? = nil
 
     private var session: SessionSummary? {
         store.snapshot.sessions.first(where: { $0.id == sessionId })
@@ -54,50 +70,101 @@ struct SessionDiffSheetView: View {
         return nil
     }
 
+    private var resolvedNodeId: String? {
+        if let nid = diffResponse?.nodeId, !nid.isEmpty { return nid }
+        if let nid = session?.nodeId, !nid.isEmpty { return nid }
+        return nil
+    }
+
+    private var useCompactGutter: Bool {
+        horizontalSizeClass == .compact
+    }
+
+    private var hunkNavTargets: [DiffHunkNavTarget] {
+        CompactDiffGutterFormatter.flattenHunkTargets(files: diffResponse?.files ?? [])
+    }
+
+    private var canCommitAndPush: Bool {
+        guard activeTab == .workingTree,
+              let response = diffResponse,
+              !response.files.isEmpty,
+              resolvedWorktreePath != nil,
+              resolvedNodeId != nil else {
+            return false
+        }
+        return session?.isActiveTurn != true
+    }
+
     var body: some View {
-        NavigationStack {
-            VStack(spacing: 0) {
-                Picker(L10n.t("Diff View", "变更视图"), selection: $activeTab) {
-                    Text(L10n.t("Working Tree", "工作区")).tag(SessionDiffTab.workingTree)
-                    Text(L10n.t("vs Base", "对比基线")).tag(SessionDiffTab.vsBase)
-                    Text(L10n.t("Checkpoints", "检查点")).tag(SessionDiffTab.checkpoints)
+        Group {
+            if embeddedInNavigationStack {
+                mainScaffold
+            } else {
+                NavigationStack {
+                    mainScaffold
                 }
-                .pickerStyle(.segmented)
-                .padding(.horizontal, 16)
-                .padding(.vertical, 10)
-                .background(NousTheme.surface)
-                .accessibilityIdentifier("session-diff-mode-picker")
-
-                Divider().overlay(NousTheme.hairline)
-
-                contentBody
+                .presentationDetents([.medium, .large])
             }
-            .background(NousTheme.surface.ignoresSafeArea())
-            .navigationTitle(L10n.t("Changes & Checkpoints", "代码变更与检查点"))
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("session-diff-sheet")
+    }
+
+    private var mainScaffold: some View {
+        VStack(spacing: 0) {
+            Picker(L10n.t("Diff View", "变更视图"), selection: $activeTab) {
+                Text(L10n.t("Working Tree", "工作区")).tag(SessionDiffTab.workingTree)
+                Text(L10n.t("vs Base", "对比基线")).tag(SessionDiffTab.vsBase)
+                Text(L10n.t("Checkpoints", "检查点")).tag(SessionDiffTab.checkpoints)
+            }
+            .pickerStyle(.segmented)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
+            .background(NousTheme.surface)
+            .accessibilityIdentifier("session-diff-mode-picker")
+
+            Divider().overlay(NousTheme.hairline)
+
+            contentBody
+        }
+        .background(NousTheme.surface.ignoresSafeArea())
+        .navigationTitle(L10n.t("Changes & Checkpoints", "代码变更与检查点"))
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItemGroup(placement: .topBarTrailing) {
+                if activeTab != .checkpoints {
                     Button {
-                        Haptics.light()
-                        Task { await loadActiveTab() }
+                        Haptics.selection()
+                        wrapDiffLines.toggle()
                     } label: {
-                        Image(systemName: "arrow.clockwise")
+                        Image(systemName: wrapDiffLines ? "text.alignleft" : "arrow.left.and.right")
                             .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(NousTheme.inkPrimary)
+                            .foregroundStyle(wrapDiffLines ? NousTheme.accent : NousTheme.inkSecondary)
                     }
-                    .disabled(isLoading)
-                    .accessibilityLabel(L10n.t("Refresh diff", "刷新变更"))
-                    .accessibilityIdentifier("session-diff-refresh-button")
+                    .accessibilityLabel(L10n.t("Toggle line wrap", "切换自动换行"))
+                    .accessibilityIdentifier("session-diff-wrap-toggle")
                 }
 
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button(L10n.t("Done", "完成")) {
-                        dismiss()
-                    }
-                    .accessibilityIdentifier("session-diff-done-button")
+                Button {
+                    Haptics.light()
+                    Task { await loadActiveTab() }
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(NousTheme.inkPrimary)
                 }
+                .disabled(isLoading)
+                .accessibilityLabel(L10n.t("Refresh diff", "刷新变更"))
+                .accessibilityIdentifier("session-diff-refresh-button")
+
+                Button(L10n.t("Done", "完成")) {
+                    dismiss()
+                }
+                .accessibilityIdentifier("session-diff-done-button")
             }
-            .safeAreaInset(edge: .bottom) {
+        }
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            VStack(spacing: 8) {
                 if let feedback = restoreFeedback ?? copiedFeedback {
                     HStack(spacing: 8) {
                         Image(systemName: "checkmark.circle.fill")
@@ -112,46 +179,161 @@ struct SessionDiffSheetView: View {
                     .padding(.vertical, 9)
                     .background(.regularMaterial, in: Capsule())
                     .overlay(Capsule().strokeBorder(NousTheme.ok.opacity(0.32), lineWidth: 1))
-                    .padding(.bottom, 10)
                     .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
                 }
-            }
-            .alert(
-                L10n.t("Restore Checkpoint?", "恢复到此检查点？"),
-                isPresented: Binding(
-                    get: { pendingRestoreCheckpoint != nil },
-                    set: { if !$0 { pendingRestoreCheckpoint = nil } }
-                )
-            ) {
-                Button(L10n.t("Cancel", "取消"), role: .cancel) {
-                    pendingRestoreCheckpoint = nil
-                }
-                Button(
-                    store.requireFaceIdForHardL2
-                        ? L10n.t("Face ID · Restore", "面容 ID · 确认恢复")
-                        : L10n.t("Restore", "确认恢复"),
-                    role: .destructive
-                ) {
-                    if let cp = pendingRestoreCheckpoint {
-                        pendingRestoreCheckpoint = nil
-                        Task { await performRestore(cp) }
-                    }
-                }
-            } message: {
-                if let cp = pendingRestoreCheckpoint {
-                    Text(L10n.t(
-                        "Workspace files and chat history after Turn \(cp.turnIndex) will be rolled back to checkpoint \(cp.shortOid ?? cp.refName).",
-                        "第 \(cp.turnIndex) 轮之后的工作区文件与对话历史将回滚至检查点 \(cp.shortOid ?? cp.refName)。"
-                    ))
+
+                if activeTab != .checkpoints, let response = diffResponse, !response.files.isEmpty {
+                    bottomNavigationAndShipBar(response)
                 }
             }
         }
-        .presentationDetents([.medium, .large])
+        .sheet(item: $pendingRestoreCheckpoint) { cp in
+            CheckpointPreRestorePreviewSheet(
+                checkpoint: cp,
+                requireFaceId: store.requireFaceIdForHardL2,
+                dirtyFilesCount: diffResponse?.files.count ?? 0,
+                onConfirm: {
+                    pendingRestoreCheckpoint = nil
+                    Task { await performRestore(cp) }
+                }
+            )
+        }
+        .sheet(isPresented: $showCommitPushSheet) {
+            CommitAndPushSheet(
+                branchName: session?.branchName ?? "HEAD",
+                filesCount: diffResponse?.files.count ?? 0,
+                totalAdded: diffResponse?.totalAdded ?? 0,
+                totalRemoved: diffResponse?.totalRemoved ?? 0,
+                requireFaceId: store.requireFaceIdForHardL2,
+                commitMessage: $commitMessageDraft,
+                isSubmitting: isShippingCommitPush,
+                errorMessage: shipErrorMessage,
+                onSubmit: {
+                    Task { await performCommitAndPush() }
+                }
+            )
+        }
         .task(id: activeTab) {
             await loadActiveTab()
         }
-        .accessibilityElement(children: .contain)
-        .accessibilityIdentifier("session-diff-sheet")
+    }
+
+    // MARK: - Bottom File Switcher, Hunk ↑/↓ & 1-Tap Commit & Push Bar
+
+    private func bottomNavigationAndShipBar(_ response: SessionDiffResponse) -> some View {
+        VStack(spacing: 0) {
+            Divider().overlay(NousTheme.hairline)
+
+            HStack(spacing: 8) {
+                // Compact File Switcher Menu
+                Menu {
+                    ForEach(Array(response.files.enumerated()), id: \.element.id) { idx, file in
+                        Button {
+                            Haptics.selection()
+                            expandedFileIds.insert(file.id)
+                            scrollTargetId = "diff-file-\(file.id)"
+                            scrollTrigger += 1
+                        } label: {
+                            Text("\(file.status.rawValue) \((file.path as NSString).lastPathComponent) (+\(file.addedLines)/-\(file.removedLines))")
+                        }
+                        .accessibilityIdentifier("session-diff-switcher-file-\(idx)")
+                    }
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "doc.text")
+                            .font(.caption.weight(.semibold))
+                        Text(L10n.t("\(response.files.count) files", "\(response.files.count) 文件"))
+                            .font(.caption.weight(.semibold))
+                            .lineLimit(1)
+                        Image(systemName: "chevron.up.chevron.down")
+                            .font(.system(size: 9, weight: .bold))
+                            .foregroundStyle(NousTheme.inkTertiary)
+                    }
+                    .foregroundStyle(NousTheme.inkPrimary)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 7)
+                    .background(NousTheme.surfaceElevated, in: Capsule())
+                }
+                .accessibilityIdentifier("session-diff-file-switcher")
+
+                // Hunk ↑ / ↓ Navigation
+                if !hunkNavTargets.isEmpty {
+                    HStack(spacing: 2) {
+                        Button {
+                            stepHunk(delta: -1)
+                        } label: {
+                            Image(systemName: "chevron.up")
+                                .font(.caption.weight(.bold))
+                                .frame(width: 28, height: 28)
+                                .background(NousTheme.surfaceElevated, in: Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(L10n.t("Previous hunk", "上一个变更块"))
+                        .accessibilityIdentifier("session-diff-hunk-prev")
+
+                        Text("\(min(activeHunkNavIndex + 1, hunkNavTargets.count))/\(hunkNavTargets.count)")
+                            .font(.caption2.monospacedDigit().weight(.semibold))
+                            .foregroundStyle(NousTheme.inkSecondary)
+                            .frame(minWidth: 28)
+
+                        Button {
+                            stepHunk(delta: 1)
+                        } label: {
+                            Image(systemName: "chevron.down")
+                                .font(.caption.weight(.bold))
+                                .frame(width: 28, height: 28)
+                                .background(NousTheme.surfaceElevated, in: Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(L10n.t("Next hunk", "下一个变更块"))
+                        .accessibilityIdentifier("session-diff-hunk-next")
+                    }
+                }
+
+                Spacer(minLength: 4)
+
+                // 1-Tap Face-ID-Gated Commit & Push CTA (Working Tree only, non-force)
+                if canCommitAndPush {
+                    Button {
+                        Haptics.medium()
+                        shipErrorMessage = nil
+                        if commitMessageDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            let defaultTitle = session?.displayTitle ?? "Update workspace changes"
+                            commitMessageDraft = "chore: \(defaultTitle.prefix(64))"
+                        }
+                        showCommitPushSheet = true
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: store.requireFaceIdForHardL2 ? "faceid" : "arrow.up.circle.fill")
+                                .font(.caption.weight(.bold))
+                            Text(L10n.t("Commit & Push", "提交并推送"))
+                                .font(.caption.weight(.bold))
+                                .lineLimit(1)
+                        }
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 7)
+                        .background(NousTheme.okButtonBg, in: Capsule())
+                    }
+                    .buttonStyle(CalmPressButtonStyle())
+                    .accessibilityIdentifier("session-diff-commit-push-button")
+                }
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 9)
+            .background(.regularMaterial)
+        }
+    }
+
+    private func stepHunk(delta: Int) {
+        let targets = hunkNavTargets
+        guard !targets.isEmpty else { return }
+        Haptics.selection()
+        activeHunkNavIndex = (activeHunkNavIndex + delta + targets.count) % targets.count
+        let target = targets[activeHunkNavIndex]
+        expandedFileIds.insert(target.fileId)
+        scrollTargetId = "diff-hunk-\(target.id)"
+        scrollTrigger += 1
     }
 
     // MARK: - Content Switch
@@ -207,42 +389,53 @@ struct SessionDiffSheetView: View {
                         : L10n.t("No uncommitted modifications in this worktree.", "该工作树暂无未提交修改。")
                 )
             } else {
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 10) {
-                        if isLoading {
-                            HStack(spacing: 8) {
-                                ProgressView()
-                                    .controlSize(.mini)
-                                    .tint(NousTheme.accent)
-                                Text(L10n.t("Refreshing changes…", "正在刷新变更…"))
-                                    .font(.caption2.weight(.medium))
-                                    .foregroundStyle(NousTheme.inkSecondary)
-                                Spacer()
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 10) {
+                            if isLoading {
+                                HStack(spacing: 8) {
+                                    ProgressView()
+                                        .controlSize(.mini)
+                                        .tint(NousTheme.accent)
+                                    Text(L10n.t("Refreshing changes…", "正在刷新变更…"))
+                                        .font(.caption2.weight(.medium))
+                                        .foregroundStyle(NousTheme.inkSecondary)
+                                    Spacer()
+                                }
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 6)
+                                .background(NousTheme.surfaceElevated, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
                             }
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 6)
-                            .background(NousTheme.surfaceElevated, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-                        }
 
-                        diffSummaryHeader(response)
+                            diffSummaryHeader(response)
 
-                        if response.truncated {
-                            truncationNoticeBanner(
-                                L10n.t(
-                                    "Diff output was truncated by the Hub for size safety.",
-                                    "由于变更体量较大，Hub 已安全截断部分输出。"
+                            if response.truncated {
+                                truncationNoticeBanner(
+                                    L10n.t(
+                                        "Diff output was truncated by the Hub for size safety.",
+                                        "由于变更体量较大，Hub 已安全截断部分输出。"
+                                    )
                                 )
-                            )
-                        }
+                            }
 
-                        ForEach(Array(response.files.enumerated()), id: \.element.id) { idx, file in
-                            diffFileCard(file, index: idx)
+                            ForEach(Array(response.files.enumerated()), id: \.element.id) { idx, file in
+                                diffFileCard(file, index: idx)
+                                    .id("diff-file-\(file.id)")
+                            }
+                        }
+                        .padding(14)
+                    }
+                    .refreshable {
+                        await loadActiveTab()
+                    }
+                    .onChange(of: scrollTrigger) { _, _ in
+                        guard let target = scrollTargetId else { return }
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) {
+                            withAnimation(.easeInOut(duration: 0.22)) {
+                                proxy.scrollTo(target, anchor: .top)
+                            }
                         }
                     }
-                    .padding(16)
-                }
-                .refreshable {
-                    await loadActiveTab()
                 }
             }
         } else {
@@ -268,6 +461,14 @@ struct SessionDiffSheetView: View {
 
             if let base = response.baseRef, !base.isEmpty {
                 Text(base)
+                    .font(.caption2.monospaced().weight(.medium))
+                    .foregroundStyle(NousTheme.accent)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background(NousTheme.accentSoft, in: Capsule())
+                    .lineLimit(1)
+            } else if let branch = session?.branchName, !branch.isEmpty {
+                Text(branch)
                     .font(.caption2.monospaced().weight(.medium))
                     .foregroundStyle(NousTheme.accent)
                     .padding(.horizontal, 7)
@@ -405,9 +606,11 @@ struct SessionDiffSheetView: View {
                         .foregroundStyle(NousTheme.inkSecondary)
                         .padding(12)
                 } else {
+                    let language = Self.languageForFilePath(file.path)
                     VStack(alignment: .leading, spacing: 0) {
                         ForEach(file.hunks) { hunk in
-                            diffHunkView(hunk, filePath: file.path)
+                            diffHunkView(hunk, filePath: file.path, language: language)
+                                .id("diff-hunk-\(hunk.id)")
                         }
                         if file.truncated {
                             truncationNoticeBanner(
@@ -425,8 +628,26 @@ struct SessionDiffSheetView: View {
         .calmCard(cornerRadius: 13)
     }
 
-    private func diffHunkView(_ hunk: SessionDiffHunk, filePath: String) -> some View {
-        VStack(alignment: .leading, spacing: 0) {
+    private func diffHunkView(_ hunk: SessionDiffHunk, filePath: String, language: String) -> some View {
+        let strippedCode = hunk.lines
+            .map { CompactDiffGutterFormatter.format(line: $0).displayCodeText }
+            .joined(separator: "\n")
+        let highlightedLines = CodeHighlightCache.highlightedLines(
+            code: strippedCode,
+            language: language,
+            fontSize: 11.5
+        )
+
+        let linesStack = VStack(alignment: .leading, spacing: 0) {
+            ForEach(Array(hunk.lines.enumerated()), id: \.element.id) { idx, line in
+                diffLineRow(
+                    line,
+                    highlighted: idx < highlightedLines.count ? highlightedLines[idx] : nil
+                )
+            }
+        }
+
+        return VStack(alignment: .leading, spacing: 0) {
             // Cyan Hunk Header + 1-tap Quote Hunk
             HStack(spacing: 8) {
                 Text(hunk.header)
@@ -457,54 +678,115 @@ struct SessionDiffSheetView: View {
             .padding(.vertical, 5)
             .background(NousTheme.wakeup.opacity(0.11))
 
-            ScrollView(.horizontal, showsIndicators: true) {
-                VStack(alignment: .leading, spacing: 0) {
-                    ForEach(hunk.lines) { line in
-                        diffLineRow(line)
-                    }
+            if wrapDiffLines {
+                linesStack
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(NousTheme.codeBackground)
+            } else {
+                ScrollView(.horizontal, showsIndicators: true) {
+                    linesStack
+                        .frame(minWidth: 320, alignment: .leading)
                 }
-                .frame(minWidth: 320, alignment: .leading)
+                .background(NousTheme.codeBackground)
             }
-            .background(NousTheme.codeBackground)
         }
     }
 
-    private func diffLineRow(_ line: SessionDiffLine) -> some View {
+    private func diffLineRow(_ line: SessionDiffLine, highlighted: AttributedString?) -> some View {
+        let entry = CompactDiffGutterFormatter.format(line: line)
         let bgColor: Color
-        let fgColor: Color
+        let railColor: Color
         switch line.kind {
         case .addition:
             bgColor = NousTheme.ok.opacity(0.14)
-            fgColor = NousTheme.ok
+            railColor = NousTheme.ok
         case .deletion:
             bgColor = NousTheme.danger.opacity(0.14)
-            fgColor = NousTheme.danger
+            railColor = NousTheme.danger
         case .hunkHeader:
             bgColor = NousTheme.wakeup.opacity(0.12)
-            fgColor = NousTheme.wakeup
+            railColor = NousTheme.wakeup
         case .meta:
             bgColor = Color.clear
-            fgColor = NousTheme.inkTertiary
+            railColor = NousTheme.inkTertiary
         case .context:
             bgColor = Color.clear
-            fgColor = NousTheme.inkPrimary
+            railColor = Color.clear
         }
 
-        return HStack(spacing: 6) {
-            Text(line.oldLineNumber.map(String.init) ?? "")
-                .frame(width: 30, alignment: .trailing)
-                .foregroundStyle(NousTheme.inkTertiary)
-            Text(line.newLineNumber.map(String.init) ?? "")
-                .frame(width: 30, alignment: .trailing)
-                .foregroundStyle(NousTheme.inkTertiary)
-            Text(line.text.isEmpty ? " " : line.text)
-                .foregroundStyle(fgColor)
-                .fixedSize(horizontal: true, vertical: false)
-            Spacer(minLength: 8)
+        let codeText: AttributedString = {
+            if let highlighted, !entry.displayCodeText.isEmpty, line.kind != .meta, line.kind != .hunkHeader {
+                return highlighted
+            }
+            var plain = AttributedString(entry.displayCodeText.isEmpty ? " " : entry.displayCodeText)
+            plain.font = .system(size: 11.5, design: .monospaced)
+            switch line.kind {
+            case .addition: plain.foregroundColor = NousTheme.ok
+            case .deletion: plain.foregroundColor = NousTheme.danger
+            case .hunkHeader: plain.foregroundColor = NousTheme.wakeup
+            case .meta: plain.foregroundColor = NousTheme.inkTertiary
+            case .context: plain.foregroundColor = NousTheme.inkPrimary
+            }
+            return plain
+        }()
+
+        return HStack(alignment: .top, spacing: 0) {
+            if useCompactGutter {
+                // Single 28pt compact gutter + 2pt semantic rail + 12pt +/- symbol (~44pt width recovered!)
+                Rectangle()
+                    .fill(railColor)
+                    .frame(width: 2)
+
+                Text(entry.lineNumberText)
+                    .font(.system(size: 10.5, design: .monospaced))
+                    .monospacedDigit()
+                    .foregroundStyle(NousTheme.inkTertiary)
+                    .frame(width: 28, alignment: .trailing)
+                    .padding(.trailing, 4)
+                    .padding(.vertical, 1.5)
+
+                Text(entry.railSymbol)
+                    .font(.system(size: 11, weight: .bold, design: .monospaced))
+                    .foregroundStyle(line.kind == .context ? NousTheme.inkTertiary : railColor)
+                    .frame(width: 12, alignment: .center)
+                    .padding(.vertical, 1.5)
+            } else {
+                // Regular width (iPad): classic dual gutter + +/- rail
+                Rectangle()
+                    .fill(railColor)
+                    .frame(width: 2.5)
+
+                Text(line.oldLineNumber.map(String.init) ?? "")
+                    .font(.system(size: 10.5, design: .monospaced))
+                    .monospacedDigit()
+                    .foregroundStyle(NousTheme.inkTertiary)
+                    .frame(width: 30, alignment: .trailing)
+                    .padding(.leading, 4)
+                    .padding(.vertical, 1.5)
+
+                Text(line.newLineNumber.map(String.init) ?? "")
+                    .font(.system(size: 10.5, design: .monospaced))
+                    .monospacedDigit()
+                    .foregroundStyle(NousTheme.inkTertiary)
+                    .frame(width: 30, alignment: .trailing)
+                    .padding(.horizontal, 4)
+                    .padding(.vertical, 1.5)
+
+                Text(entry.railSymbol)
+                    .font(.system(size: 11, weight: .bold, design: .monospaced))
+                    .foregroundStyle(line.kind == .context ? NousTheme.inkTertiary : railColor)
+                    .frame(width: 12, alignment: .center)
+                    .padding(.vertical, 1.5)
+            }
+
+            Text(codeText)
+                .textSelection(.enabled)
+                .fixedSize(horizontal: !wrapDiffLines, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.leading, 4)
+                .padding(.trailing, 8)
+                .padding(.vertical, 1.5)
         }
-        .font(.system(size: 11.5, design: .monospaced))
-        .padding(.horizontal, 8)
-        .padding(.vertical, 1.5)
         .background(bgColor)
     }
 
@@ -593,6 +875,7 @@ struct SessionDiffSheetView: View {
         let isAnyRestoreInProgress = restoringCheckpointId != nil
         let isActiveTurnBlocked = session?.isActiveTurn == true
         let isRestoreDisabled = isAnyRestoreInProgress || isActiveTurnBlocked
+        let isRefExpanded = expandedCheckpointRefIds.contains(cp.id)
 
         return VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .center, spacing: 8) {
@@ -626,11 +909,23 @@ struct SessionDiffSheetView: View {
             }
 
             HStack(spacing: 8) {
-                Text(cp.refName)
-                    .font(.caption2.monospaced())
+                Button {
+                    Haptics.light()
+                    if isRefExpanded {
+                        expandedCheckpointRefIds.remove(cp.id)
+                    } else {
+                        expandedCheckpointRefIds.insert(cp.id)
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: isRefExpanded ? "chevron.down" : "chevron.right")
+                            .font(.system(size: 9, weight: .bold))
+                        Text(L10n.t("Git Ref", "查看 Ref"))
+                            .font(.caption2.weight(.medium))
+                    }
                     .foregroundStyle(NousTheme.inkTertiary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
+                }
+                .buttonStyle(.plain)
 
                 Spacer(minLength: 6)
 
@@ -647,7 +942,7 @@ struct SessionDiffSheetView: View {
                             Image(systemName: store.requireFaceIdForHardL2 ? "faceid" : "arrow.uturn.backward")
                                 .font(.caption2.weight(.semibold))
                         }
-                        Text(L10n.t("Restore", "恢复"))
+                        Text(L10n.t("Restore…", "恢复…"))
                             .font(.caption2.weight(.semibold))
                     }
                     .foregroundStyle(isRestoreDisabled && !isRestoringThis ? NousTheme.inkTertiary : NousTheme.danger)
@@ -669,6 +964,17 @@ struct SessionDiffSheetView: View {
                         : ""
                 )
                 .accessibilityIdentifier("checkpoint-restore-\(cp.turnIndex)")
+            }
+
+            if isRefExpanded {
+                Text(cp.refName)
+                    .font(.caption2.monospaced())
+                    .foregroundStyle(NousTheme.inkTertiary)
+                    .textSelection(.enabled)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 5)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(NousTheme.surfaceElevated, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
             }
         }
         .padding(12)
@@ -763,6 +1069,7 @@ struct SessionDiffSheetView: View {
         if requestedTab != .checkpoints && loadedDiffTab != requestedTab {
             diffResponse = nil
             expandedFileIds = []
+            activeHunkNavIndex = 0
         }
         defer {
             if activeTab == requestedTab {
@@ -801,18 +1108,7 @@ struct SessionDiffSheetView: View {
                     expandedFileIds.insert(first.id)
                 }
             } else {
-                diffResponse = nil
-                loadedDiffTab = nil
                 unsupportedByHub = true
-            }
-        } catch let err as HubTransportError {
-            guard !Task.isCancelled && activeTab == requestedTab else { return }
-            if case .httpError(let status, _) = err, status == 400 || status == 404 {
-                diffResponse = nil
-                loadedDiffTab = nil
-                unsupportedByHub = true
-            } else {
-                loadError = err.localizedDescription
             }
         } catch {
             guard !Task.isCancelled && activeTab == requestedTab else { return }
@@ -821,7 +1117,7 @@ struct SessionDiffSheetView: View {
     }
 
     private func performRestore(_ cp: SessionCheckpointRecord) async {
-        guard restoringCheckpointId == nil, session?.isActiveTurn != true else { return }
+        guard restoringCheckpointId == nil else { return }
         restoringCheckpointId = cp.id
         defer { restoringCheckpointId = nil }
         let ok = await store.restoreSessionCheckpoint(
@@ -831,26 +1127,287 @@ struct SessionDiffSheetView: View {
         )
         if ok {
             Haptics.success()
-            showToast(L10n.t("Restored to Turn \(cp.turnIndex)", "已恢复至第 \(cp.turnIndex) 轮"))
+            showToast(L10n.t("Restored to Turn \(cp.turnIndex) checkpoint", "已恢复至第 \(cp.turnIndex) 轮检查点"), isRestore: true)
             await loadActiveTab()
+        } else {
+            Haptics.error()
+        }
+    }
+
+    private func performCommitAndPush() async {
+        guard !isShippingCommitPush else { return }
+        guard let nodeId = resolvedNodeId, let wtPath = resolvedWorktreePath else {
+            shipErrorMessage = WorktreeShipError.missingNodeOrWorktree.localizedDescription
+            return
+        }
+        isShippingCommitPush = true
+        shipErrorMessage = nil
+        defer { isShippingCommitPush = false }
+
+        do {
+            let result = try await store.commitAndPushWorktree(
+                nodeId: nodeId,
+                worktreePath: wtPath,
+                message: commitMessageDraft,
+                branch: session?.branchName
+            )
+            Haptics.success()
+            showCommitPushSheet = false
+            commitMessageDraft = ""
+            showToast(
+                L10n.t(
+                    "Committed \(result.commit.shortSha) & pushed to \(result.push.remote)/\(result.push.branch)",
+                    "已提交 \(result.commit.shortSha) 并推送至 \(result.push.remote)/\(result.push.branch)"
+                ),
+                isRestore: true
+            )
+            await loadActiveTab()
+        } catch {
+            Haptics.error()
+            shipErrorMessage = error.localizedDescription
         }
     }
 
     private func copyText(_ text: String) {
+        Haptics.light()
         #if canImport(UIKit)
         UIPasteboard.general.string = text
         #endif
-        Haptics.success()
-        showToast(L10n.t("Copied diff patch", "已复制代码差异"))
+        showToast(L10n.t("Copied patch to clipboard", "已复制变更内容"), isRestore: false)
     }
 
-    private func showToast(_ text: String) {
-        copiedFeedback = text
+    private func showToast(_ text: String, isRestore: Bool) {
+        if isRestore {
+            restoreFeedback = text
+        } else {
+            copiedFeedback = text
+        }
         Task {
-            try? await Task.sleep(nanoseconds: 2_200_000_000)
-            if copiedFeedback == text {
+            try? await Task.sleep(nanoseconds: 2_600_000_000)
+            if isRestore && restoreFeedback == text {
+                restoreFeedback = nil
+            } else if !isRestore && copiedFeedback == text {
                 copiedFeedback = nil
             }
         }
+    }
+
+    private static func languageForFilePath(_ path: String) -> String {
+        let ext = (path as NSString).pathExtension.lowercased()
+        return ext.isEmpty ? "text" : ext
+    }
+}
+
+// MARK: - Pre-Restore Change Summary Preview Sheet
+
+private struct CheckpointPreRestorePreviewSheet: View {
+    let checkpoint: SessionCheckpointRecord
+    let requireFaceId: Bool
+    let dirtyFilesCount: Int
+    let onConfirm: () -> Void
+
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section(L10n.t("Target Checkpoint", "目标检查点")) {
+                    LabeledContent(L10n.t("Turn", "轮次"), value: L10n.t("Turn \(checkpoint.turnIndex)", "第 \(checkpoint.turnIndex) 轮"))
+                    if let shortOid = checkpoint.shortOid {
+                        LabeledContent(L10n.t("Snapshot", "快照 OID")) {
+                            Text(shortOid)
+                                .font(.caption.monospaced().weight(.semibold))
+                                .foregroundStyle(NousTheme.accent)
+                        }
+                    }
+                    if let createdAt = checkpoint.createdAt, createdAt > 0 {
+                        LabeledContent(L10n.t("Captured", "创建时间"), value: L10n.relativeTime(fromMs: createdAt))
+                    }
+                    if let summary = checkpoint.summary, !summary.isEmpty {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(L10n.t("Change Summary", "变更摘要"))
+                                .font(.caption)
+                                .foregroundStyle(NousTheme.inkSecondary)
+                            Text(summary)
+                                .font(.subheadline)
+                                .foregroundStyle(NousTheme.inkPrimary)
+                        }
+                        .padding(.vertical, 2)
+                    }
+                }
+                .listRowBackground(NousTheme.cardBackground)
+
+                Section {
+                    HStack(alignment: .top, spacing: 10) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(NousTheme.warn)
+                            .padding(.top, 2)
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(L10n.t("Destructive Rollback Preview", "回滚影响预览"))
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(NousTheme.inkPrimary)
+                            Text(
+                                dirtyFilesCount > 0
+                                    ? L10n.t(
+                                        "\(dirtyFilesCount) modified file(s) in the current working tree and chat turns after Turn \(checkpoint.turnIndex) will be rolled back.",
+                                        "当前工作区 \(dirtyFilesCount) 个未提交修改文件及第 \(checkpoint.turnIndex) 轮之后的对话记录将被回滚。"
+                                    )
+                                    : L10n.t(
+                                        "Workspace files and chat history after Turn \(checkpoint.turnIndex) will be rolled back to this checkpoint.",
+                                        "第 \(checkpoint.turnIndex) 轮之后的工作区文件与对话历史将回滚至此检查点。"
+                                    )
+                            )
+                            .font(.caption)
+                            .foregroundStyle(NousTheme.inkSecondary)
+                        }
+                    }
+                    .padding(.vertical, 2)
+                }
+                .listRowBackground(NousTheme.cardBackground)
+
+                Section {
+                    Button(role: .destructive) {
+                        onConfirm()
+                    } label: {
+                        HStack {
+                            Spacer()
+                            Label(
+                                requireFaceId
+                                    ? L10n.t("Face ID · Restore Checkpoint", "面容 ID · 确认恢复检查点")
+                                    : L10n.t("Restore Checkpoint", "确认恢复检查点"),
+                                systemImage: requireFaceId ? "faceid" : "arrow.uturn.backward"
+                            )
+                            .font(.subheadline.weight(.semibold))
+                            Spacer()
+                        }
+                    }
+                    .accessibilityIdentifier("checkpoint-confirm-restore-button")
+                }
+                .listRowBackground(NousTheme.cardBackground)
+            }
+            .listStyle(.insetGrouped)
+            .nousGroupedFormStyle()
+            .navigationTitle(L10n.t("Confirm Rollback", "确认回滚检查点"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button(L10n.t("Cancel", "取消")) { dismiss() }
+                }
+            }
+        }
+        .presentationDetents([.medium])
+    }
+}
+
+// MARK: - 1-Tap Face-ID-Gated Commit & Non-Force Push Sheet
+
+private struct CommitAndPushSheet: View {
+    let branchName: String
+    let filesCount: Int
+    let totalAdded: Int
+    let totalRemoved: Int
+    let requireFaceId: Bool
+    @Binding var commitMessage: String
+    let isSubmitting: Bool
+    let errorMessage: String?
+    let onSubmit: () -> Void
+
+    @Environment(\.dismiss) private var dismiss
+
+    private var canCommit: Bool {
+        !isSubmitting && !commitMessage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section(L10n.t("Ship Summary", "提交概览")) {
+                    LabeledContent(L10n.t("Branch", "目标分支")) {
+                        Text(branchName)
+                            .font(.caption.monospaced().weight(.semibold))
+                            .foregroundStyle(NousTheme.accent)
+                            .lineLimit(1)
+                    }
+                    LabeledContent(L10n.t("Changes", "变更范围")) {
+                        HStack(spacing: 6) {
+                            Text(L10n.t("\(filesCount) files", "\(filesCount) 文件"))
+                                .font(.caption.weight(.medium))
+                            Text("+\(totalAdded)")
+                                .font(.caption.monospacedDigit().weight(.bold))
+                                .foregroundStyle(NousTheme.ok)
+                            Text("-\(totalRemoved)")
+                                .font(.caption.monospacedDigit().weight(.bold))
+                                .foregroundStyle(NousTheme.danger)
+                        }
+                    }
+                }
+                .listRowBackground(NousTheme.cardBackground)
+
+                Section {
+                    TextField(
+                        L10n.t("feat(scope): concise commit message", "输入提交信息（例如 feat: ...）"),
+                        text: $commitMessage,
+                        axis: .vertical
+                    )
+                    .lineLimit(2...4)
+                    .accessibilityIdentifier("session-diff-commit-message-field")
+                } header: {
+                    Text(L10n.t("Commit Message", "提交信息"))
+                } footer: {
+                    Text(L10n.t(
+                        "Stages all workspace changes, runs Git hooks, and performs a safe non-force push.",
+                        "将暂存全部变更、执行 Git 钩子，并安全执行非强制推送（严禁 force push）。"
+                    ))
+                }
+                .listRowBackground(NousTheme.cardBackground)
+
+                if let errorMessage {
+                    Section {
+                        Text(errorMessage)
+                            .font(.caption)
+                            .foregroundStyle(NousTheme.danger)
+                    }
+                    .listRowBackground(NousTheme.cardBackground)
+                }
+
+                Section {
+                    Button {
+                        onSubmit()
+                    } label: {
+                        HStack {
+                            Spacer()
+                            if isSubmitting {
+                                ProgressView()
+                                    .controlSize(.small)
+                            } else {
+                                Label(
+                                    requireFaceId
+                                        ? L10n.t("Face ID · Commit & Push", "面容 ID · 提交并推送")
+                                        : L10n.t("Commit & Push", "提交并推送"),
+                                    systemImage: requireFaceId ? "faceid" : "arrow.up.circle.fill"
+                                )
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.white)
+                            }
+                            Spacer()
+                        }
+                        .padding(.vertical, 4)
+                    }
+                    .listRowBackground(canCommit ? NousTheme.okButtonBg : NousTheme.surfaceSubtle)
+                    .disabled(!canCommit)
+                    .accessibilityIdentifier("session-diff-confirm-commit-push-button")
+                }
+            }
+            .nousGroupedFormStyle()
+            .navigationTitle(L10n.t("Commit & Push", "提交并推送"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button(L10n.t("Cancel", "取消")) { dismiss() }
+                        .disabled(isSubmitting)
+                }
+            }
+        }
+        .presentationDetents([.medium])
     }
 }

@@ -2,8 +2,9 @@ import NousCore
 import SwiftUI
 
 /// Calm Precision Workspace File Browser backed by `GET /api/v1/nodes/:nodeId/files/tree`.
-/// Supports folder drill-down, instant filter search, a 1-tap `.md` Docs quick filter chip,
-/// and opens any tapped file straight into `FilePreviewSheetView`.
+/// Supports folder drill-down, instant filter search, a 1-tap `.md` Docs quick filter chip
+/// (automatically hiding empty folders when `.md` filter is active), and pushes tapped files
+/// directly onto the existing `NavigationStack` via `FilePreviewDocumentScreen` (no nested sheets).
 struct WorkspaceFilesBrowserView: View {
     @Bindable var store: MultiHubStore
     let sessionId: String?
@@ -17,7 +18,8 @@ struct WorkspaceFilesBrowserView: View {
     @State private var errorMessage: String? = nil
     @State private var searchQuery: String = ""
     @State private var onlyMarkdown = false
-    @State private var selectedPreviewRef: ClickableFileRef? = nil
+    /// Tracks directories inspected while `.md Docs Only` is active (`true` = has markdown/nested dirs, `false` = empty/no markdown).
+    @State private var dirContainsDocsByPath: [String: Bool] = [:]
 
     private var navigationLabel: String {
         let trimmed = relPath.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
@@ -33,13 +35,24 @@ struct WorkspaceFilesBrowserView: View {
         FilePreviewTarget(sessionId: sessionId, nodeId: nodeId, cwd: rootCwd)
     }
 
+    private static func isMarkdownFilename(_ name: String) -> Bool {
+        let lower = name.lowercased()
+        return lower.hasSuffix(".md") || lower.hasSuffix(".markdown") || lower.hasSuffix(".mdx")
+    }
+
     private var filteredEntries: [WorkspaceTreeEntry] {
         let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         let matching = entries.filter { entry in
-            if onlyMarkdown && entry.kind == .file {
-                let lower = entry.name.lowercased()
-                if !(lower.hasSuffix(".md") || lower.hasSuffix(".markdown") || lower.hasSuffix(".mdx")) {
-                    return false
+            if onlyMarkdown {
+                if entry.kind == .file {
+                    if !Self.isMarkdownFilename(entry.name) {
+                        return false
+                    }
+                } else if entry.kind == .dir {
+                    // Hide directories confirmed empty / containing no docs or subfolders
+                    if dirContainsDocsByPath[entry.path] == false {
+                        return false
+                    }
                 }
             }
             if !q.isEmpty {
@@ -170,16 +183,17 @@ struct WorkspaceFilesBrowserView: View {
                                     .listRowBackground(NousTheme.cardBackground)
                                     .accessibilityIdentifier("workspace-dir-row-\(entry.name)")
                                 } else {
-                                    Button {
-                                        Haptics.light()
-                                        selectedPreviewRef = ClickableFileRef(
-                                            path: entry.path,
-                                            isAbsolute: false
+                                    NavigationLink {
+                                        FilePreviewDocumentScreen(
+                                            store: store,
+                                            ref: ClickableFileRef(path: entry.path, isAbsolute: false),
+                                            resolvedPath: entry.path,
+                                            target: previewTarget,
+                                            isRoot: false
                                         )
                                     } label: {
                                         entryRow(entry)
                                     }
-                                    .buttonStyle(.plain)
                                     .listRowBackground(NousTheme.cardBackground)
                                     .accessibilityIdentifier("workspace-file-row-\(entry.name)")
                                 }
@@ -196,8 +210,7 @@ struct WorkspaceFilesBrowserView: View {
                         }
                     }
                     .listStyle(.insetGrouped)
-                    .scrollContentBackground(.hidden)
-                    .background(NousTheme.surface)
+                    .nousGroupedFormStyle()
                 }
             }
         }
@@ -214,15 +227,9 @@ struct WorkspaceFilesBrowserView: View {
         .task(id: "\(nodeId)|\(rootCwd)|\(relPath)") {
             await loadEntries()
         }
-        .sheet(item: Binding(
-            get: { selectedPreviewRef.map { IdentifiableFileRef(ref: $0) } },
-            set: { if $0 == nil { selectedPreviewRef = nil } }
-        )) { item in
-            FilePreviewSheetView(
-                store: store,
-                initialRef: item.ref,
-                target: previewTarget
-            )
+        .task(id: "\(onlyMarkdown)|\(entries.count)") {
+            guard onlyMarkdown else { return }
+            await probeSubdirectoriesForMarkdown()
         }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("workspace-files-browser-view")
@@ -249,12 +256,6 @@ struct WorkspaceFilesBrowserView: View {
             }
 
             Spacer(minLength: 4)
-
-            if entry.kind == .file {
-                Image(systemName: "doc.text.magnifyingglass")
-                    .font(.caption)
-                    .foregroundStyle(NousTheme.inkTertiary)
-            }
         }
         .padding(.vertical, 2)
         .contentShape(Rectangle())
@@ -263,6 +264,7 @@ struct WorkspaceFilesBrowserView: View {
     private func loadEntries() async {
         isLoading = true
         errorMessage = nil
+        dirContainsDocsByPath = [:]
         do {
             let res = try await store.fetchWorkspaceFileTree(
                 nodeId: nodeId,
@@ -279,10 +281,38 @@ struct WorkspaceFilesBrowserView: View {
         }
     }
 
+    /// Probes visible subdirectories when `.md Docs Only` is active so empty folders (or folders
+    /// containing zero `.md` files and zero nested folders) are cleanly hidden.
+    private func probeSubdirectoriesForMarkdown() async {
+        let dirsToCheck = entries
+            .filter { $0.kind == .dir && dirContainsDocsByPath[$0.path] == nil }
+            .prefix(16)
+        guard !dirsToCheck.isEmpty else { return }
+
+        for dir in dirsToCheck {
+            guard !Task.isCancelled, onlyMarkdown else { return }
+            do {
+                let res = try await store.fetchWorkspaceFileTree(
+                    nodeId: nodeId,
+                    cwd: rootCwd,
+                    relPath: dir.path,
+                    maxEntries: 60
+                )
+                let hasDocsOrSubdir = res.entries.contains { child in
+                    child.kind == .dir || Self.isMarkdownFilename(child.name)
+                }
+                dirContainsDocsByPath[dir.path] = hasDocsOrSubdir
+            } catch {
+                // Keep directory visible on transient network failure
+                dirContainsDocsByPath[dir.path] = true
+            }
+        }
+    }
+
     private func iconName(for entry: WorkspaceTreeEntry) -> String {
         if entry.kind == .dir { return "folder.fill" }
         let lower = entry.name.lowercased()
-        if lower.hasSuffix(".md") || lower.hasSuffix(".markdown") { return "doc.richtext.fill" }
+        if lower.hasSuffix(".md") || lower.hasSuffix(".markdown") || lower.hasSuffix(".mdx") { return "doc.richtext.fill" }
         if lower.hasSuffix(".pdf") { return "doc.fill" }
         if lower.hasSuffix(".png") || lower.hasSuffix(".jpg") || lower.hasSuffix(".jpeg") || lower.hasSuffix(".webp") || lower.hasSuffix(".svg") {
             return "photo.fill"
@@ -299,9 +329,9 @@ struct WorkspaceFilesBrowserView: View {
     private func iconColor(for entry: WorkspaceTreeEntry) -> Color {
         if entry.kind == .dir { return NousTheme.accent }
         let lower = entry.name.lowercased()
-        if lower.hasSuffix(".md") || lower.hasSuffix(".markdown") { return NousTheme.ok }
+        if lower.hasSuffix(".md") || lower.hasSuffix(".markdown") || lower.hasSuffix(".mdx") { return NousTheme.ok }
         if lower.hasSuffix(".pdf") { return NousTheme.danger }
-        if lower.hasSuffix(".png") || lower.hasSuffix(".jpg") || lower.hasSuffix(".jpeg") || lower.hasSuffix(".webp") {
+        if lower.hasSuffix(".png") || lower.hasSuffix(".jpg") || lower.hasSuffix(".jpeg") || lower.hasSuffix(".webp") || lower.hasSuffix(".svg") {
             return NousTheme.delegation
         }
         return NousTheme.inkSecondary
@@ -316,9 +346,4 @@ struct WorkspaceFilesBrowserView: View {
         }
         return "\(bytes) B"
     }
-}
-
-private struct IdentifiableFileRef: Identifiable {
-    let id = UUID()
-    let ref: ClickableFileRef
 }

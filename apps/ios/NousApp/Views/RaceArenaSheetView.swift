@@ -141,11 +141,14 @@ struct RaceArenaSheetView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @State private var race: SessionRaceRecord
-    @State private var selectedLaneIndex: Int = 0
+    /// `-1` selects the Overview comparison matrix tab; `0..<sortedLanes.count` selects an individual lane.
+    @State private var selectedPageTag: Int = 0
+    @State private var isHeaderExpanded = false
     @State private var isRefreshing = false
     @State private var isPerformingAction = false
     @State private var actionBannerText: String? = nil
     @State private var actionBannerIsError = false
+    @State private var diffPreviewLane: SessionRaceLaneRecord? = nil
 
     @State private var showPickWinnerConfirm = false
     @State private var showCancelRaceConfirm = false
@@ -167,9 +170,17 @@ struct RaceArenaSheetView: View {
 
     private var currentLane: SessionRaceLaneRecord? {
         let lanes = sortedLanes
-        guard !lanes.isEmpty else { return nil }
-        let idx = min(max(0, selectedLaneIndex), lanes.count - 1)
+        guard !lanes.isEmpty, selectedPageTag >= 0 else { return nil }
+        let idx = min(max(0, selectedPageTag), lanes.count - 1)
         return lanes[idx]
+    }
+
+    private var overviewMatrixRows: [RaceOverviewMatrixRow] {
+        RaceOverviewMatrixBuilder.build(for: race)
+    }
+
+    private var hasMoreMenuActions: Bool {
+        race.isBlindMasked || race.canCancelRace
     }
 
     var body: some View {
@@ -202,7 +213,14 @@ struct RaceArenaSheetView: View {
                 } else {
                     laneSwitcherStrip
 
-                    TabView(selection: $selectedLaneIndex) {
+                    TabView(selection: $selectedPageTag) {
+                        ScrollView {
+                            overviewComparisonMatrixCard
+                                .padding(.horizontal, 16)
+                                .padding(.vertical, 12)
+                        }
+                        .tag(-1)
+
                         ForEach(Array(sortedLanes.enumerated()), id: \.element.id) { idx, lane in
                             ScrollView {
                                 laneDetailCard(lane)
@@ -216,7 +234,9 @@ struct RaceArenaSheetView: View {
                     .accessibilityIdentifier("race-arena-lane-pager")
                 }
 
-                bottomActionBar
+                if race.canPickWinner, let lane = currentLane, lane.status == .active {
+                    bottomActionBar(for: lane)
+                }
             }
             .background(NousTheme.surface.ignoresSafeArea())
             .navigationTitle(L10n.t("Race Arena", "多路竞赛 Arena"))
@@ -240,12 +260,50 @@ struct RaceArenaSheetView: View {
                     .accessibilityIdentifier("race-arena-refresh-button")
                 }
 
-                ToolbarItem(placement: .topBarTrailing) {
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    if hasMoreMenuActions {
+                        Menu {
+                            if race.isBlindMasked {
+                                Button {
+                                    Task { await triggerRevealBlind() }
+                                } label: {
+                                    Label(L10n.t("Reveal Models", "揭晓盲测 (Reveal Models)"), systemImage: "eye.fill")
+                                }
+                                .disabled(isPerformingAction)
+                                .accessibilityIdentifier("race-arena-reveal-button")
+                            }
+
+                            if race.canCancelRace {
+                                Button(role: .destructive) {
+                                    Haptics.warning()
+                                    showCancelRaceConfirm = true
+                                } label: {
+                                    Label(L10n.t("Cancel Race", "取消竞赛"), systemImage: "stop.circle.fill")
+                                }
+                                .disabled(isPerformingAction)
+                                .accessibilityIdentifier("race-arena-cancel-button")
+                            }
+                        } label: {
+                            Image(systemName: "ellipsis.circle")
+                                .font(.body.weight(.semibold))
+                                .foregroundStyle(race.isBlindMasked ? NousTheme.delegation : NousTheme.inkPrimary)
+                        }
+                        .accessibilityLabel(L10n.t("Race Actions", "竞赛操作"))
+                        .accessibilityIdentifier("race-arena-more-menu")
+                    }
+
                     Button(L10n.t("Done", "完成")) {
                         dismiss()
                     }
                     .accessibilityIdentifier("race-arena-done-button")
                 }
+            }
+            .sheet(item: $diffPreviewLane) { lane in
+                SessionDiffSheetView(
+                    store: store,
+                    sessionId: lane.sessionId,
+                    worktreePath: lane.worktreePath
+                )
             }
             .confirmationDialog(
                 L10n.t("Pick Winning Lane?", "确认选定胜出泳道？"),
@@ -293,130 +351,283 @@ struct RaceArenaSheetView: View {
         .accessibilityIdentifier("race-arena-sheet")
     }
 
-    // MARK: - Header Summary
+    // MARK: - Collapsible Compact Header Summary
 
     private var raceHeaderSummary: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
-                Text(race.title)
-                    .font(.headline.weight(.bold))
-                    .foregroundStyle(NousTheme.inkPrimary)
-                    .lineLimit(2)
-                Spacer(minLength: 4)
-                statusBadge(
-                    label: raceStatusText(race.status),
-                    tint: raceStatusColor(race.status)
-                )
-            }
+        VStack(alignment: .leading, spacing: 6) {
+            Button {
+                Haptics.light()
+                withAnimation(.easeInOut(duration: 0.18)) {
+                    isHeaderExpanded.toggle()
+                }
+            } label: {
+                HStack(alignment: .center, spacing: 8) {
+                    Text(race.title)
+                        .font(.subheadline.weight(.bold))
+                        .foregroundStyle(NousTheme.inkPrimary)
+                        .lineLimit(isHeaderExpanded ? 3 : 1)
+                        .multilineTextAlignment(.leading)
 
-            HStack(spacing: 8) {
-                if race.blindMode {
-                    HStack(spacing: 4) {
-                        Image(systemName: race.isBlindMasked ? "eye.slash.fill" : "eye.fill")
-                            .font(.system(size: 10, weight: .semibold))
-                        Text(
-                            race.isBlindMasked
-                                ? L10n.t("Blind Mode · Models Hidden", "盲测模式 · 模型已隐藏")
-                                : L10n.t("Blind Mode · Revealed", "盲测已揭晓")
+                    Spacer(minLength: 4)
+
+                    if race.blindMode {
+                        HStack(spacing: 3) {
+                            Image(systemName: race.isBlindMasked ? "eye.slash.fill" : "eye.fill")
+                                .font(.system(size: 9, weight: .semibold))
+                            Text(race.isBlindMasked ? L10n.t("Blind", "盲测") : L10n.t("Revealed", "已揭晓"))
+                                .font(.caption2.weight(.semibold))
+                        }
+                        .foregroundStyle(race.isBlindMasked ? NousTheme.delegation : NousTheme.ok)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(
+                            (race.isBlindMasked ? NousTheme.delegation : NousTheme.ok).opacity(0.13),
+                            in: Capsule()
                         )
-                        .font(.caption2.weight(.semibold))
+                        .accessibilityIdentifier("race-arena-blind-badge")
                     }
-                    .foregroundStyle(race.isBlindMasked ? NousTheme.delegation : NousTheme.ok)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3)
-                    .background(
-                        (race.isBlindMasked ? NousTheme.delegation : NousTheme.ok).opacity(0.13),
-                        in: Capsule()
+
+                    statusBadge(
+                        label: raceStatusText(race.status),
+                        tint: raceStatusColor(race.status)
                     )
-                    .accessibilityIdentifier("race-arena-blind-badge")
+
+                    Image(systemName: isHeaderExpanded ? "chevron.up" : "chevron.down")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(NousTheme.inkTertiary)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if isHeaderExpanded {
+                HStack(spacing: 8) {
+                    Text(isolationLabel(race.isolationMode))
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(NousTheme.inkSecondary)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 2.5)
+                        .background(NousTheme.surfaceSubtle, in: Capsule())
+
+                    Spacer()
+
+                    Text(L10n.t("\(sortedLanes.count) lanes", "\(sortedLanes.count) 条泳道"))
+                        .font(.caption2.monospacedDigit().weight(.medium))
+                        .foregroundStyle(NousTheme.inkSecondary)
                 }
 
-                Text(isolationLabel(race.isolationMode))
-                    .font(.caption2.weight(.medium))
-                    .foregroundStyle(NousTheme.inkSecondary)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3)
-                    .background(NousTheme.surfaceSubtle, in: Capsule())
-
-                Spacer()
-
-                Text("\(selectedLaneIndex + 1) / \(max(1, sortedLanes.count))")
-                    .font(.caption2.monospacedDigit().weight(.semibold))
-                    .foregroundStyle(NousTheme.inkSecondary)
-            }
-
-            if !race.initialPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                Text(race.initialPrompt)
-                    .font(.caption)
-                    .foregroundStyle(NousTheme.inkSecondary)
-                    .lineLimit(2)
+                if !race.initialPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    Text(race.initialPrompt)
+                        .font(.caption)
+                        .foregroundStyle(NousTheme.inkSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
         }
         .padding(.horizontal, 16)
-        .padding(.vertical, 12)
+        .padding(.vertical, 9)
         .background(NousTheme.cardBackground)
         .overlay(alignment: .bottom) {
             Divider().overlay(NousTheme.hairline)
         }
     }
 
-    // MARK: - Segmented Lane Switcher Strip
+    // MARK: - ScrollViewReader-Synced Lane Switcher Strip (Overview + Lanes)
 
     private var laneSwitcherStrip: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
-                ForEach(Array(sortedLanes.enumerated()), id: \.element.id) { idx, lane in
-                    let isSelected = idx == selectedLaneIndex
-                    let laneTint = laneStatusColor(lane.status)
+        ScrollViewReader { proxy in
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    // Overview Matrix Pill
+                    let isOverviewSelected = selectedPageTag == -1
                     Button {
                         Haptics.selection()
-                        if reduceMotion {
-                            selectedLaneIndex = idx
-                        } else {
-                            withAnimation(.easeInOut(duration: 0.2)) {
-                                selectedLaneIndex = idx
-                            }
-                        }
+                        selectPage(-1)
                     } label: {
                         HStack(spacing: 5) {
-                            if lane.status == .winner {
-                                Image(systemName: "crown.fill")
-                                    .font(.system(size: 10, weight: .bold))
-                                    .foregroundStyle(isSelected ? .white : NousTheme.ok)
-                            } else if lane.status == .eliminated {
-                                Image(systemName: "xmark.circle.fill")
-                                    .font(.system(size: 10, weight: .semibold))
-                                    .foregroundStyle(isSelected ? .white.opacity(0.9) : NousTheme.inkTertiary)
-                            } else if lane.isLaneSessionRunning {
-                                Circle()
-                                    .fill(isSelected ? Color.white : laneTint)
-                                    .frame(width: 6, height: 6)
-                            }
-
-                            Text(race.displayLaneLabel(for: lane))
+                            Image(systemName: "tablecells")
+                                .font(.system(size: 10, weight: .semibold))
+                            Text(L10n.t("Overview", "总览对比"))
                                 .font(.caption.weight(.semibold))
                                 .lineLimit(1)
                         }
-                        .foregroundStyle(isSelected ? NousTheme.primaryButtonFg : NousTheme.inkPrimary)
+                        .foregroundStyle(isOverviewSelected ? NousTheme.primaryButtonFg : NousTheme.inkPrimary)
                         .padding(.horizontal, 12)
                         .padding(.vertical, 7)
                         .background(
-                            isSelected ? NousTheme.primaryButtonBg : NousTheme.cardBackground,
+                            isOverviewSelected ? NousTheme.primaryButtonBg : NousTheme.cardBackground,
                             in: Capsule()
                         )
                         .overlay(
                             Capsule()
-                                .strokeBorder(isSelected ? Color.clear : NousTheme.hairline, lineWidth: 1)
+                                .strokeBorder(isOverviewSelected ? Color.clear : NousTheme.hairline, lineWidth: 1)
                         )
                     }
                     .buttonStyle(.plain)
-                    .accessibilityIdentifier("race-arena-lane-tab-\(lane.laneId)")
+                    .id("race-strip-tab--1")
+                    .accessibilityIdentifier("race-arena-overview-tab")
+
+                    ForEach(Array(sortedLanes.enumerated()), id: \.element.id) { idx, lane in
+                        let isSelected = idx == selectedPageTag
+                        let laneTint = laneStatusColor(lane.status)
+                        Button {
+                            Haptics.selection()
+                            selectPage(idx)
+                        } label: {
+                            HStack(spacing: 5) {
+                                if lane.status == .winner {
+                                    Image(systemName: "crown.fill")
+                                        .font(.system(size: 10, weight: .bold))
+                                        .foregroundStyle(isSelected ? .white : NousTheme.ok)
+                                } else if lane.status == .eliminated {
+                                    Image(systemName: "xmark.circle.fill")
+                                        .font(.system(size: 10, weight: .semibold))
+                                        .foregroundStyle(isSelected ? .white.opacity(0.9) : NousTheme.inkTertiary)
+                                } else if lane.isLaneSessionRunning {
+                                    Circle()
+                                        .fill(isSelected ? Color.white : laneTint)
+                                        .frame(width: 6, height: 6)
+                                }
+
+                                Text(race.displayLaneLabel(for: lane))
+                                    .font(.caption.weight(.semibold))
+                                    .lineLimit(1)
+                            }
+                            .foregroundStyle(isSelected ? NousTheme.primaryButtonFg : NousTheme.inkPrimary)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 7)
+                            .background(
+                                isSelected ? NousTheme.primaryButtonBg : NousTheme.cardBackground,
+                                in: Capsule()
+                            )
+                            .overlay(
+                                Capsule()
+                                    .strokeBorder(isSelected ? Color.clear : NousTheme.hairline, lineWidth: 1)
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        .id("race-strip-tab-\(idx)")
+                        .accessibilityIdentifier("race-arena-lane-tab-\(lane.laneId)")
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 8)
+            }
+            .background(NousTheme.surface)
+            .onChange(of: selectedPageTag) { _, nextTag in
+                withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) {
+                    proxy.scrollTo("race-strip-tab-\(nextTag)", anchor: .center)
                 }
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 10)
         }
-        .background(NousTheme.surface)
+    }
+
+    private func selectPage(_ tag: Int) {
+        if reduceMotion {
+            selectedPageTag = tag
+        } else {
+            withAnimation(.easeInOut(duration: 0.2)) {
+                selectedPageTag = tag
+            }
+        }
+    }
+
+    // MARK: - Overview Comparison Matrix Tab
+
+    private var overviewComparisonMatrixCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 8) {
+                Image(systemName: "chart.bar.doc.horizontal")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(NousTheme.accent)
+                Text(L10n.t("Lane Comparison Matrix", "泳道横向对比"))
+                    .font(.subheadline.weight(.bold))
+                    .foregroundStyle(NousTheme.inkPrimary)
+                Spacer()
+                Text(L10n.t("\(overviewMatrixRows.count) lanes", "\(overviewMatrixRows.count) 泳道"))
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(NousTheme.inkTertiary)
+            }
+
+            Divider().overlay(NousTheme.hairline)
+
+            VStack(spacing: 8) {
+                ForEach(Array(overviewMatrixRows.enumerated()), id: \.element.id) { idx, row in
+                    Button {
+                        Haptics.selection()
+                        selectPage(idx)
+                    } label: {
+                        VStack(alignment: .leading, spacing: 7) {
+                            HStack(spacing: 6) {
+                                if row.isWinner {
+                                    Image(systemName: "crown.fill")
+                                        .font(.caption2.weight(.bold))
+                                        .foregroundStyle(NousTheme.ok)
+                                }
+                                Text(row.displayLabel)
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(NousTheme.inkPrimary)
+                                    .lineLimit(1)
+                                if let model = row.modelSummary {
+                                    Text(model)
+                                        .font(.caption2.monospaced())
+                                        .foregroundStyle(NousTheme.inkSecondary)
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                }
+                                Spacer(minLength: 4)
+                                statusBadge(label: laneStatusText(row.status), tint: laneStatusColor(row.status))
+                            }
+
+                            HStack(spacing: 12) {
+                                matrixMetricPill(
+                                    icon: "clock",
+                                    text: row.elapsedFormatted,
+                                    highlight: row.isFastest
+                                )
+                                matrixMetricPill(
+                                    icon: "gauge.with.dots.needle.33percent",
+                                    text: row.tokensFormatted,
+                                    highlight: row.isMostTokenEfficient
+                                )
+                                matrixMetricPill(
+                                    icon: "doc.text.magnifyingglass",
+                                    text: row.changesFormatted,
+                                    highlight: false
+                                )
+                                Spacer(minLength: 0)
+                                Image(systemName: "chevron.right")
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(NousTheme.inkTertiary)
+                            }
+                        }
+                        .padding(11)
+                        .calmCard(
+                            cornerRadius: 12,
+                            fill: NousTheme.surface,
+                            border: row.isWinner ? NousTheme.ok.opacity(0.45) : NousTheme.hairline
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("race-arena-matrix-row-\(row.laneId)")
+                }
+            }
+        }
+        .padding(14)
+        .calmCard(cornerRadius: 16, fill: NousTheme.cardBackground, border: NousTheme.hairline)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("race-arena-overview-matrix")
+    }
+
+    private func matrixMetricPill(icon: String, text: String, highlight: Bool) -> some View {
+        HStack(spacing: 3) {
+            Image(systemName: icon)
+                .font(.system(size: 10))
+            Text(text)
+                .font(.caption2.monospacedDigit().weight(highlight ? .bold : .medium))
+                .lineLimit(1)
+        }
+        .foregroundStyle(highlight ? NousTheme.ok : NousTheme.inkSecondary)
     }
 
     // MARK: - Single Lane Comparison Card
@@ -511,11 +722,21 @@ struct RaceArenaSheetView: View {
                 if let files = lane.filesChanged {
                     let add = lane.additions ?? 0
                     let del = lane.deletions ?? 0
-                    telemetryTile(
-                        icon: "doc.text.magnifyingglass",
-                        label: L10n.t("Changes", "代码改动"),
-                        value: "\(files)f (+\(add)/-\(del))"
-                    )
+                    Button {
+                        guard !lane.sessionId.isEmpty else { return }
+                        Haptics.light()
+                        diffPreviewLane = lane
+                    } label: {
+                        telemetryTile(
+                            icon: "doc.text.magnifyingglass",
+                            label: L10n.t("Changes", "代码改动"),
+                            value: "\(files)f (+\(add)/-\(del))",
+                            showDisclosure: !lane.sessionId.isEmpty
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(lane.sessionId.isEmpty)
+                    .accessibilityIdentifier("race-arena-lane-changes-\(lane.laneId)")
                 } else {
                     telemetryTile(
                         icon: "bolt.horizontal.circle",
@@ -525,7 +746,7 @@ struct RaceArenaSheetView: View {
                 }
             }
 
-            // Output Preview Card
+            // Output Preview Card (rendered with MarkdownContentView!)
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 6) {
                     Image(systemName: "text.bubble")
@@ -546,11 +767,7 @@ struct RaceArenaSheetView: View {
                 }
 
                 if let preview = lane.bestOutputPreview {
-                    Text(preview)
-                        .font(.subheadline)
-                        .foregroundStyle(NousTheme.inkPrimary)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .textSelection(.enabled)
+                    MarkdownContentView(text: preview, store: store)
                         .accessibilityIdentifier("race-arena-lane-preview-\(lane.laneId)")
                 } else {
                     HStack(spacing: 8) {
@@ -616,111 +833,67 @@ struct RaceArenaSheetView: View {
         .calmCard(cornerRadius: 16, fill: NousTheme.cardBackground, border: NousTheme.hairline)
     }
 
-    private func telemetryTile(icon: String, label: String, value: String) -> some View {
+    private func telemetryTile(icon: String, label: String, value: String, showDisclosure: Bool = false) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 4) {
                 Image(systemName: icon)
                     .font(.caption2)
-                    .foregroundStyle(NousTheme.inkTertiary)
+                    .foregroundStyle(showDisclosure ? NousTheme.accent : NousTheme.inkTertiary)
                 Text(label)
                     .font(.caption2)
                     .foregroundStyle(NousTheme.inkSecondary)
                     .lineLimit(1)
+                if showDisclosure {
+                    Spacer(minLength: 2)
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundStyle(NousTheme.inkTertiary)
+                }
             }
             Text(value)
                 .font(.subheadline.monospacedDigit().weight(.semibold))
-                .foregroundStyle(NousTheme.inkPrimary)
+                .foregroundStyle(showDisclosure ? NousTheme.accent : NousTheme.inkPrimary)
                 .lineLimit(1)
                 .minimumScaleFactor(0.8)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.horizontal, 10)
         .padding(.vertical, 8)
-        .calmCard(cornerRadius: 10, fill: NousTheme.surface, border: NousTheme.hairline)
+        .calmCard(
+            cornerRadius: 10,
+            fill: NousTheme.surface,
+            border: showDisclosure ? NousTheme.accent.opacity(0.25) : NousTheme.hairline
+        )
     }
 
-    // MARK: - Bottom Action Bar
+    // MARK: - Single Crisp Bottom CTA (`Pick Winner`)
 
-    private var bottomActionBar: some View {
-        VStack(spacing: 8) {
+    private func bottomActionBar(for lane: SessionRaceLaneRecord) -> some View {
+        VStack(spacing: 0) {
             Divider().overlay(NousTheme.hairline)
 
-            VStack(spacing: 8) {
-                if race.isBlindMasked {
-                    Button {
-                        Task { await triggerRevealBlind() }
-                    } label: {
-                        HStack(spacing: 6) {
-                            Image(systemName: "eye.fill")
-                                .font(.subheadline.weight(.semibold))
-                            Text(L10n.t("Reveal Models", "揭晓盲测 (Reveal Models)"))
-                                .font(.subheadline.weight(.semibold))
-                        }
-                        .foregroundStyle(.white)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 11)
-                        .background(NousTheme.delegationButtonBg, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(isPerformingAction)
-                    .accessibilityIdentifier("race-arena-reveal-button")
+            Button {
+                Haptics.medium()
+                showPickWinnerConfirm = true
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "trophy.fill")
+                        .font(.subheadline.weight(.semibold))
+                    Text(L10n.t("Pick \(race.displayLaneLabel(for: lane)) as Winner", "选定 \(race.displayLaneLabel(for: lane)) 为胜出者"))
+                        .font(.subheadline.weight(.semibold))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
                 }
-
-                HStack(spacing: 10) {
-                    if race.canCancelRace {
-                        Button {
-                            Haptics.warning()
-                            showCancelRaceConfirm = true
-                        } label: {
-                            HStack(spacing: 5) {
-                                Image(systemName: "stop.circle.fill")
-                                    .font(.subheadline.weight(.semibold))
-                                Text(L10n.t("Cancel Race", "取消竞赛"))
-                                    .font(.subheadline.weight(.semibold))
-                                    .lineLimit(1)
-                                    .minimumScaleFactor(0.85)
-                            }
-                            .foregroundStyle(NousTheme.danger)
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 11)
-                            .background(NousTheme.danger.opacity(0.12), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                    .strokeBorder(NousTheme.danger.opacity(0.32), lineWidth: 1)
-                            )
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(isPerformingAction)
-                        .accessibilityIdentifier("race-arena-cancel-button")
-                    }
-
-                    if race.canPickWinner, let lane = currentLane, lane.status == .active {
-                        Button {
-                            Haptics.medium()
-                            showPickWinnerConfirm = true
-                        } label: {
-                            HStack(spacing: 5) {
-                                Image(systemName: "trophy.fill")
-                                    .font(.subheadline.weight(.semibold))
-                                Text(L10n.t("Pick Winner", "选定胜出者"))
-                                    .font(.subheadline.weight(.semibold))
-                                    .lineLimit(1)
-                                    .minimumScaleFactor(0.85)
-                            }
-                            .foregroundStyle(.white)
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 11)
-                            .background(NousTheme.okButtonBg, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(isPerformingAction)
-                        .accessibilityIdentifier("race-arena-pick-winner-button")
-                    }
-                }
+                .foregroundStyle(.white)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 12)
+                .background(NousTheme.okButtonBg, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
             }
+            .buttonStyle(.plain)
+            .disabled(isPerformingAction)
+            .accessibilityIdentifier("race-arena-pick-winner-button")
             .padding(.horizontal, 16)
-            .padding(.top, 4)
-            .padding(.bottom, 12)
+            .padding(.vertical, 10)
         }
         .background(NousTheme.cardBackground)
     }
@@ -733,8 +906,8 @@ struct RaceArenaSheetView: View {
         if let fresh = await store.fetchRaceDetail(raceId: race.id) {
             race = fresh
             let maxIdx = max(0, fresh.lanes.count - 1)
-            if selectedLaneIndex > maxIdx {
-                selectedLaneIndex = maxIdx
+            if selectedPageTag > maxIdx {
+                selectedPageTag = maxIdx
             }
         }
     }
