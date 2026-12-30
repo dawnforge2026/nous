@@ -589,11 +589,42 @@ await acp
       headers,
       body: JSON.stringify({ configId: "mode", value: "agent-full-access" }),
     });
-    // NodeAgent rejects write-capable mode switch on L0 -> appliedLive MUST be false
-    const cfgBody = (await cfgHttpRes.json()) as { appliedLive?: boolean; reason?: string; error?: string };
-    expect(cfgBody.appliedLive).not.toBe(true);
-    if (cfgHttpRes.status === 200) {
-      expect(cfgBody.reason).toBe("l0_write_mode_forbidden");
-    }
+    // Hub L0 guard hard-rejects write-capable mode escalation via config-option with 403 L0_MODE_FORBIDDEN
+    expect(cfgHttpRes.status).toBe(403);
+    const cfgBody = (await cfgHttpRes.json()) as { error?: string; message?: string };
+    expect(cfgBody.error).toBe("L0_MODE_FORBIDDEN");
+    expect(hub.orchestrator.getSession(sess.id)?.extraConfigOptions).toEqual({});
+
+    // Defense-in-depth: direct NodeAgent RPC also rejects L0 write-mode switch with explicit permissionLevel and cached fallback
+    const refreshedSess = hub.orchestrator.getSession(sess.id)!;
+    expect(refreshedSess.nativeSessionRef).toBeTruthy();
+    const directExplicitRes = await hub.callNodeRpc<{ applied: boolean; reason?: string }>(
+      "node-pr-a",
+      "session.set_config_option",
+      {
+        sessionId: sess.id,
+        provider: "codex-acp",
+        nativeSessionRef: refreshedSess.nativeSessionRef!,
+        configId: "mode",
+        value: "agent-full-access",
+        permissionLevel: "L0",
+      },
+    );
+    expect(directExplicitRes.applied).toBe(false);
+    expect(directExplicitRes.reason).toBe("l0_write_mode_forbidden");
+
+    const directFallbackRes = await hub.callNodeRpc<{ applied: boolean; reason?: string }>(
+      "node-pr-a",
+      "session.set_config_option",
+      {
+        sessionId: sess.id,
+        provider: "codex-acp",
+        nativeSessionRef: refreshedSess.nativeSessionRef!,
+        configId: "mode",
+        value: "agent-full-access",
+      },
+    );
+    expect(directFallbackRes.applied).toBe(false);
+    expect(directFallbackRes.reason).toBe("l0_write_mode_forbidden");
   });
 });

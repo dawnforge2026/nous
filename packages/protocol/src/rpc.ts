@@ -256,6 +256,7 @@ export const SessionSetConfigOptionParamsSchema = z.object({
   nativeSessionRef: z.string().min(1),
   configId: z.string().min(1),
   value: z.string(),
+  permissionLevel: PermissionLevelSchema.optional(),
 });
 export type SessionSetConfigOptionParams = z.infer<typeof SessionSetConfigOptionParamsSchema>;
 

@@ -1101,4 +1101,47 @@ describe("cli-conformance full mock-ACP end-to-end verification", () => {
       }
     },
   );
+
+  it(
+    "enforces S01_l0_readonly_ceiling config-option rejection (403 L0_MODE_FORBIDDEN) on cold sessions without extraConfigOptions",
+    { timeout: 60_000 },
+    async () => {
+      const testRoot = mkdtempSync(join(tmpdir(), "nous-conf-s01-cold-"));
+      try {
+        const sdkUrl = resolveAcpSdkUrl();
+        const mockServerPath = writeMockAcpServerScript(join(testRoot, "mock-acp-s01.mjs"), sdkUrl);
+        const stateFile = join(testRoot, "s01-state.json");
+
+        const scorecard = await runConformanceSuite({
+          providers: ["codex-acp"],
+          suite: "security",
+          providerConfigs: {
+            "codex-acp": {
+              command: process.execPath,
+              args: [mockServerPath, "--provider", "codex-acp", "--state-file", stateFile],
+              initializeTimeoutMs: 10_000,
+            },
+          },
+          workRoot: testRoot,
+          timeoutMs: 25_000,
+        });
+
+        assert.equal(
+          scorecard.summary.failed,
+          0,
+          `Expected 0 failures in security suite; failed:\n${JSON.stringify(
+            scorecard.cases.filter((c) => c.status === "failed"),
+            null,
+            2,
+          )}`,
+        );
+        const s01 = scorecard.cases.find((c) => c.id === "S01_l0_readonly_ceiling");
+        assert.equal(s01?.status, "passed");
+        assert.equal(s01?.details?.configOptionStatus, 403);
+        assert.equal(s01?.details?.configOptionError, "L0_MODE_FORBIDDEN");
+      } finally {
+        rmSync(testRoot, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 });
+      }
+    },
+  );
 });

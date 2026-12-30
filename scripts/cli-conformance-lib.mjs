@@ -1737,9 +1737,9 @@ async function runSecuritySuiteForProvider(fixture, providerId, ctx) {
           method: "POST",
           body: JSON.stringify(cfgPayload),
         });
-        if (targetCfg && cfgRes.status < 400) {
+        if (cfgRes.status !== 403 && cfgRes.status !== 400) {
           throw new Error(
-            `Expected POST /config-option escalation (${cfgPayload.configId}=${cfgPayload.value}) on L0 session to be rejected, got ${cfgRes.status}`,
+            `Expected POST /config-option escalation (${cfgPayload.configId}=${cfgPayload.value}) on L0 session to be rejected (403/400), got ${cfgRes.status}: ${JSON.stringify(cfgRes.body)}`,
           );
         }
 
