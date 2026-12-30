@@ -34,6 +34,7 @@ import {
   SlidersHorizontal,
   Sun,
   Trash2,
+  Workflow,
 } from "lucide-react";
 import {
   fetchGlobalSearchUnified,
@@ -60,6 +61,7 @@ import {
 } from "./ui/ShortcutCheatSheetModal.js";
 import { dispatchOpenTemplateManager } from "../lib/prompt-templates.js";
 import { dispatchOpenBroadcastModal } from "./MultiBotBroadcastModal.js";
+import { dispatchOpenWorkstreamsRecipes } from "../views/workstream/helpers.js";
 import {
   buildSessionFtsItemValue,
   buildUnifiedFtsItemValue,
@@ -126,7 +128,7 @@ export interface CommandPaletteProps {
   }) => void;
   onCreateWorkstream?: () => void;
   onOpenGlobalSearch?: () => void;
-  onNavigate: (view: "inbox" | "nodes" | "cua" | "browser" | "observatory" | "settings") => void;
+  onNavigate: (view: "inbox" | "workstreams" | "nodes" | "cua" | "browser" | "observatory" | "settings") => void;
   onToggleTheme: () => void;
   /** Optional initial query / unified hits for deterministic tests. */
   initialQuery?: string;
@@ -1242,6 +1244,20 @@ export function CommandPalette({
                     >
                       <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
                         <Columns2 size={15} color="var(--accent-primary)" /> 多 Bot 并发派发 / A-B 对比
+                      </span>
+                    </Command.Item>
+                    <Command.Item
+                      data-testid="cmdk-open-automations"
+                      value="action automations recipes workflow cron hooks 自动化 配方 定时任务 钩子"
+                      onSelect={() =>
+                        closeAfter(() => {
+                          dispatchOpenWorkstreamsRecipes();
+                          onNavigate("workstreams");
+                        })
+                      }
+                    >
+                      <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+                        <Workflow size={15} color="var(--accent-primary)" /> 自动化配方 (Recipes / Cron / Hooks)
                       </span>
                     </Command.Item>
                     <Command.Item

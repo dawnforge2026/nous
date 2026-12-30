@@ -363,6 +363,7 @@ export class RecipeRunnerService {
   private readonly advancingRuns = new Set<string>();
   private readonly pendingReAdvanceRuns = new Set<string>();
   private readonly wokenParentRuns = new Set<string>();
+  private readonly autoCreatedWorkstreamIds = new Set<string>();
   private readonly loopBackFeedback = new Map<string, string>();
   private readonly federationStageByDelegationId = new Map<
     string,
@@ -631,6 +632,65 @@ export class RecipeRunnerService {
     }
   }
 
+  /**
+   * Automatically archives auto-created recipe tracking workstreams (`auto-recipe` tag or
+   * tracked in `autoCreatedWorkstreamIds`) once a workflow run reaches a terminal state
+   * (`completed` | `failed` | `cancelled`), provided no other active run shares that workstream.
+   * Deliberately archives directly via `orchestrator.archiveWorkstream` without emitting
+   * `workstream_archived` observer hooks so recursive archive-hook cascades can never occur.
+   */
+  private maybeAutoArchiveRecipeWorkstream(run: WorkflowRun): void {
+    if (run.status !== "completed" && run.status !== "failed" && run.status !== "cancelled") {
+      return;
+    }
+    const ws = this.ctx.orchestrator.getWorkstream(run.workstreamId);
+    if (!ws || ws.status !== "active") {
+      this.autoCreatedWorkstreamIds.delete(run.workstreamId);
+      return;
+    }
+    const isAutoRecipeWs =
+      this.autoCreatedWorkstreamIds.has(ws.id) || (ws.tags ?? []).includes("auto-recipe");
+    if (!isAutoRecipeWs) {
+      return;
+    }
+
+    const siblingRuns = this.ctx.orchestrator.listWorkflowRuns({
+      workstreamId: ws.id,
+      limit: 20,
+    });
+    const hasOtherActiveRun = siblingRuns.some(
+      (r) =>
+        r.id !== run.id &&
+        (r.status === "running" || r.status === "waiting_gate"),
+    );
+    if (hasOtherActiveRun) {
+      return;
+    }
+
+    const closureSummary = redactSecrets(
+      `Automated recipe "${run.recipeName}" (\`${run.recipeSlug}\`, run ${run.id}) finished with status: ${run.status}.${
+        run.errorText ? ` Error: ${run.errorText}` : ""
+      }`,
+    ).slice(0, 1_000);
+
+    try {
+      const archived = this.ctx.orchestrator.archiveWorkstream(ws.id, {
+        closureSummary,
+        closeSessions: true,
+      });
+      this.autoCreatedWorkstreamIds.delete(ws.id);
+      if (archived) {
+        this.ctx.broadcastWorkstreamUpdate(ws.id, "archived", {
+          autoArchivedByRecipeRunId: run.id,
+          recipeSlug: run.recipeSlug,
+          runStatus: run.status,
+        });
+      }
+    } catch {
+      // Best-effort auto-archive; never fail run completion
+    }
+  }
+
   private finalizeFailedRun(
     runId: string,
     stageId: string,
@@ -655,6 +715,7 @@ export class RecipeRunnerService {
       finishedAt: now,
     });
     this.broadcastRunUpdated("failed", failed);
+    this.maybeAutoArchiveRecipeWorkstream(failed);
     this.maybeWakeParentOnTerminalRun(failed);
     return failed;
   }
@@ -1498,6 +1559,7 @@ export class RecipeRunnerService {
             errorText: null,
           });
           this.broadcastRunUpdated("completed", completed);
+          this.maybeAutoArchiveRecipeWorkstream(completed);
           this.maybeWakeParentOnTerminalRun(completed);
           return completed;
         }
@@ -1547,12 +1609,12 @@ export class RecipeRunnerService {
       const createdWs = this.ctx.orchestrator.createWorkstream({
         title: defaultTitle.slice(0, 160),
         briefMd,
-        tags: [...new Set(["recipe", validatedRecipe.slug, ...(validatedRecipe.tags ?? [])])].slice(
-          0,
-          10,
-        ),
+        tags: [
+          ...new Set(["auto-recipe", "recipe", validatedRecipe.slug, ...(validatedRecipe.tags ?? [])]),
+        ].slice(0, 10),
       });
       workstreamId = createdWs.id;
+      this.autoCreatedWorkstreamIds.add(createdWs.id);
       this.ctx.broadcastWorkstreamUpdate(createdWs.id, "created");
     }
 
@@ -1668,6 +1730,7 @@ export class RecipeRunnerService {
 
     const cancelled = this.ctx.orchestrator.cancelWorkflowRun(runId, { reason });
     this.broadcastRunUpdated("cancelled", cancelled);
+    this.maybeAutoArchiveRecipeWorkstream(cancelled);
     this.maybeWakeParentOnTerminalRun(cancelled);
     return cancelled;
   }
@@ -1957,6 +2020,7 @@ export class RecipeRunnerService {
         reason: `Stage "${stageDef.name}" session was cancelled`,
       });
       this.broadcastRunUpdated("cancelled", cancelled);
+      this.maybeAutoArchiveRecipeWorkstream(cancelled);
       this.maybeWakeParentOnTerminalRun(cancelled);
     }
   }

@@ -51,7 +51,7 @@
 .nous-sidebar-cmdk-btn {
   height: var(--shell-sidebar-action-h);
   padding: 0 8px;
-  border-radius: var(--radius-sm);
+  border-radius: 9px;
   border: 1px solid var(--border-hairline);
   background: var(--bg-subtle);
   color: var(--text-muted);
@@ -73,25 +73,25 @@
   color: var(--text-primary);
 }
 
-/* 3 Clean Top Navigation Items (Inbox / Workstreams / Bots & Knowledge) */
+/* Scheme A Minimalist Top Quick-Nav: single clean 收件箱 entry (zero overlap with 4 bottom tabs) */
 .nous-sidebar-primary-nav {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 3px;
+  display: flex;
+  align-items: center;
+  gap: 4px;
 }
 
 .nous-sidebar-nav-pill {
   height: var(--shell-sidebar-nav-h);
-  padding: 0 6px;
-  border-radius: var(--radius-sm);
+  padding: 0 8px;
+  border-radius: 8px;
   border: 1px solid transparent;
   background: transparent;
   color: var(--text-secondary);
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 4px;
-  font-size: 11.5px;
+  gap: 6px;
+  font-size: 12px;
   font-weight: 500;
   min-width: 0;
   cursor: pointer;
@@ -100,6 +100,21 @@
     background-color var(--duration-fast) ease,
     color var(--duration-fast) ease,
     border-color var(--duration-fast) ease;
+}
+
+.nous-sidebar-nav-pill--single {
+  width: 100%;
+  justify-content: space-between;
+  padding: 0 9px;
+}
+
+.nous-new-chat-menu {
+  min-width: 224px;
+}
+
+.nous-new-chat-bot-item {
+  height: 28px;
+  gap: 8px;
 }
 
 .nous-sidebar-nav-pill:hover {

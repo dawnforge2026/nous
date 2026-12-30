@@ -25,6 +25,7 @@ import {
   Settings,
   Sun,
   Tag,
+  Workflow,
   X,
 } from "lucide-react";
 import { toast } from "sonner";
@@ -87,6 +88,11 @@ import { SessionBulkActionBar } from "./SessionBulkActionBar.js";
 import { dispatchOpenBroadcastModal } from "../MultiBotBroadcastModal.js";
 import { SidebarRaceGroup } from "../race/SidebarRaceGroup.js";
 import { useRacesById } from "../race/race-events.js";
+import { formatProviderShortBadge } from "../conversation/useSessionNativeCapabilities.js";
+import {
+  dispatchOpenWorkstreamsRecipes,
+  isAutomatedRecipeWorkstream,
+} from "../../views/workstream/helpers.js";
 
 export type SidebarTabId = "recent" | "workstreams" | "bots" | "projects";
 
@@ -501,22 +507,32 @@ function CockpitSidebarInner({
     return Array.isArray(sess.tags) && sess.tags.includes(selectedTagFilter);
   };
 
+  // Exclude automated Recipe tracking workstreams from default sidebar active/archived business lists
+  const visibleActiveWorkstreams = useMemo(
+    () => activeWorkstreams.filter((ws) => !isAutomatedRecipeWorkstream(ws)),
+    [activeWorkstreams],
+  );
+  const visibleArchivedWorkstreams = useMemo(
+    () => archivedWorkstreams.filter((ws) => !isAutomatedRecipeWorkstream(ws)),
+    [archivedWorkstreams],
+  );
+
   // Precompute folded chains per active workstream for zero-duplication calculation
   const workstreamChainsById = useMemo(() => {
     const map = new Map<string, FoldedSessionChain<SessionSummary>[]>();
-    for (const ws of activeWorkstreams) {
+    for (const ws of visibleActiveWorkstreams) {
       const wsRawSessions = nonArchivedSessions.filter(
         (s) => s.workstreamId === ws.id && matchesTagFilter(s),
       );
       map.set(ws.id, filterActiveFoldedChains(foldRolloverChains(wsRawSessions)));
     }
     return map;
-  }, [activeWorkstreams, nonArchivedSessions, selectedTagFilter]);
+  }, [visibleActiveWorkstreams, nonArchivedSessions, selectedTagFilter]);
 
   const expandedWorkstreamLaneIds = useMemo(() => {
     const set = new Set<string>();
     if (!workstreamsExpanded) return set;
-    for (const ws of activeWorkstreams) {
+    for (const ws of visibleActiveWorkstreams) {
       const isActiveSessionWs =
         route.kind === "session" && activeSession?.workstreamId === ws.id;
       const isExpanded = expandedWorkstreamIds[ws.id] ?? isActiveSessionWs;
@@ -529,7 +545,7 @@ function CockpitSidebarInner({
     return set;
   }, [
     workstreamsExpanded,
-    activeWorkstreams,
+    visibleActiveWorkstreams,
     route.kind,
     activeSession?.workstreamId,
     expandedWorkstreamIds,
@@ -1048,10 +1064,54 @@ function CockpitSidebarInner({
                 </button>
               </DropdownMenu.Trigger>
               <DropdownMenu.Portal>
-                <DropdownMenu.Content className="radix-menu" side="bottom" align="end" sideOffset={4}>
+                <DropdownMenu.Content
+                  className="radix-menu nous-new-chat-menu"
+                  data-testid="sidebar-new-chat-menu"
+                  side="bottom"
+                  align="end"
+                  sideOffset={6}
+                >
+                  {/* Top compact quick-create actions (always reachable, never buried below long bot lists) */}
+                  <div data-testid="sidebar-new-chat-quick-actions">
+                    <DropdownMenu.Item
+                      data-testid="open-broadcast-modal-btn"
+                      className="radix-menu-item"
+                      onSelect={() => dispatchOpenBroadcastModal()}
+                    >
+                      <span style={{ display: "inline-flex", alignItems: "center", gap: 7 }}>
+                        <Columns2 size={12.5} color="var(--accent-primary)" />
+                        <span>多路赛马 / A-B 对比</span>
+                      </span>
+                    </DropdownMenu.Item>
+                    <DropdownMenu.Item
+                      data-testid="sidebar-dropdown-create-workstream"
+                      className="radix-menu-item"
+                      onSelect={onOpenCreateWorkstream}
+                    >
+                      <span style={{ display: "inline-flex", alignItems: "center", gap: 7 }}>
+                        <Layers size={12.5} color="var(--accent-primary)" />
+                        <span>新建需求</span>
+                      </span>
+                    </DropdownMenu.Item>
+                    <DropdownMenu.Item
+                      data-testid="sidebar-dropdown-create-bot"
+                      className="radix-menu-item"
+                      onSelect={onOpenCreateBot}
+                    >
+                      <span style={{ display: "inline-flex", alignItems: "center", gap: 7 }}>
+                        <Bot size={12.5} color="var(--text-muted)" />
+                        <span>新建 Bot</span>
+                      </span>
+                    </DropdownMenu.Item>
+                  </div>
+
+                  <DropdownMenu.Separator
+                    style={{ height: 1, background: "var(--border-hairline)", margin: "4px 0" }}
+                  />
+
                   <div
                     style={{
-                      padding: "4px 8px",
+                      padding: "3px 8px 4px",
                       fontSize: 10.5,
                       fontWeight: 600,
                       color: "var(--text-muted)",
@@ -1059,60 +1119,51 @@ function CockpitSidebarInner({
                   >
                     选择 Bot 开始对话
                   </div>
-                  {bots.map((b) => {
-                    const bNode = nodeById.get(b.defaultNodeId);
-                    return (
-                      <DropdownMenu.Item
-                        key={b.id}
-                        className="radix-menu-item"
-                        onSelect={() => void onCreateSessionForBot(b.id)}
-                      >
-                        <span style={{ display: "inline-flex", alignItems: "center", gap: 7, minWidth: 0 }}>
-                          <span
-                            className={`status-dot ${bNode?.status === "online" ? "online" : "offline"}`}
-                            style={{ width: 6, height: 6 }}
-                          />
-                          <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                            {b.name}
+                  <div
+                    data-testid="sidebar-new-chat-bot-list"
+                    style={{ maxHeight: 236, overflowY: "auto" }}
+                  >
+                    {bots.map((b) => {
+                      const bNode = nodeById.get(b.defaultNodeId);
+                      const providerBadge = formatProviderShortBadge(b.defaultProvider);
+                      return (
+                        <DropdownMenu.Item
+                          key={b.id}
+                          className="radix-menu-item nous-new-chat-bot-item"
+                          onSelect={() => void onCreateSessionForBot(b.id)}
+                        >
+                          <span style={{ display: "inline-flex", alignItems: "center", gap: 7, minWidth: 0, flex: 1 }}>
+                            <span
+                              className={`status-dot ${bNode?.status === "online" ? "online" : "offline"}`}
+                              style={{ width: 6, height: 6, flexShrink: 0 }}
+                            />
+                            <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                              {b.name}
+                            </span>
                           </span>
-                        </span>
-                        <span className="mono" style={{ fontSize: 10.5, color: "var(--text-faint)" }}>
-                          {b.defaultModel}
-                        </span>
-                      </DropdownMenu.Item>
-                    );
-                  })}
-                  {bots.length === 0 && (
-                    <div style={{ padding: "6px 10px", fontSize: 12, color: "var(--text-muted)" }}>
-                      暂无可用 Bot
-                    </div>
-                  )}
-                  <DropdownMenu.Separator
-                    style={{ height: 1, background: "var(--border-hairline)", margin: "4px 0" }}
-                  />
-                  <DropdownMenu.Item
-                    data-testid="open-broadcast-modal-btn"
-                    className="radix-menu-item"
-                    onSelect={() => dispatchOpenBroadcastModal()}
-                  >
-                    <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-                      <Columns2 size={12} color="var(--accent-primary)" /> 多路赛马 / A-B 对比...
-                    </span>
-                  </DropdownMenu.Item>
-                  <DropdownMenu.Item
-                    data-testid="sidebar-dropdown-create-workstream"
-                    className="radix-menu-item"
-                    onSelect={onOpenCreateWorkstream}
-                  >
-                    <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-                      <Layers size={12} color="var(--accent-primary)" /> 新建需求 / Workstream
-                    </span>
-                  </DropdownMenu.Item>
-                  <DropdownMenu.Item className="radix-menu-item" onSelect={onOpenCreateBot}>
-                    <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-                      <Plus size={12} /> 新建 Bot
-                    </span>
-                  </DropdownMenu.Item>
+                          {providerBadge && (
+                            <span
+                              className="ui-badge"
+                              style={{
+                                fontSize: 10,
+                                padding: "0 5px",
+                                height: 17,
+                                flexShrink: 0,
+                                color: "var(--text-muted)",
+                              }}
+                            >
+                              {providerBadge}
+                            </span>
+                          )}
+                        </DropdownMenu.Item>
+                      );
+                    })}
+                    {bots.length === 0 && (
+                      <div style={{ padding: "6px 10px", fontSize: 12, color: "var(--text-muted)" }}>
+                        暂无可用 Bot
+                      </div>
+                    )}
+                  </div>
                 </DropdownMenu.Content>
               </DropdownMenu.Portal>
             </DropdownMenu.Root>
@@ -1137,13 +1188,13 @@ function CockpitSidebarInner({
           </button>
         </div>
 
-        {/* Row 2: 3 Clean Top Navigation Items — 收件箱 / 工作流 / 军团与知识 */}
+        {/* Row 2: Scheme A Minimalist Top Quick-Nav — ONLY 收件箱 (zero overlap with the 4 bottom tabs) */}
         <nav className="nous-sidebar-primary-nav" aria-label="主导航" data-testid="sidebar-primary-nav">
           <button
             id="nav-inbox"
             type="button"
             data-testid="sidebar-nav-inbox"
-            className="nous-sidebar-nav-pill"
+            className="nous-sidebar-nav-pill nous-sidebar-nav-pill--single"
             data-active={route.kind === "inbox" || Boolean(needsYouDrawerOpen)}
             title="收件箱 / 待你处理 (Needs You)"
             onClick={() =>
@@ -1156,62 +1207,17 @@ function CockpitSidebarInner({
               })
             }
           >
-            <Inbox size={12} style={{ flexShrink: 0 }} />
-            <span className="nous-sidebar-nav-pill-label">收件箱</span>
+            <span style={{ display: "inline-flex", alignItems: "center", gap: 7, minWidth: 0 }}>
+              <Inbox size={13} style={{ flexShrink: 0 }} />
+              <span className="nous-sidebar-nav-pill-label">收件箱</span>
+            </span>
             {inboxBadgeCount > 0 && (
               <span
                 className="ui-badge ui-badge-danger"
-                style={{ padding: "0 4px", fontSize: 10, minWidth: 15, fontVariantNumeric: "tabular-nums" }}
+                style={{ padding: "0 5px", fontSize: 10, minWidth: 16, fontVariantNumeric: "tabular-nums" }}
               >
                 {inboxBadgeCount}
               </span>
-            )}
-          </button>
-
-          <button
-            id="nav-workstreams"
-            type="button"
-            data-testid="sidebar-nav-workstreams"
-            className="nous-sidebar-nav-pill"
-            data-active={route.kind === "workstreams" || route.kind === "workstream"}
-            title="工作流 / 需求 (Workstreams)"
-            onClick={() => onNavigate({ kind: "workstreams" })}
-          >
-            <Layers size={12} style={{ flexShrink: 0 }} />
-            <span className="nous-sidebar-nav-pill-label">工作流</span>
-            {workstreamBadgeCount > 0 && (
-              <span
-                className="status-dot warn"
-                style={{ width: 5, height: 5, flexShrink: 0 }}
-                title={`${workstreamBadgeCount} 条需求待处理`}
-              />
-            )}
-          </button>
-
-          <button
-            id="nav-bots-knowledge"
-            type="button"
-            data-testid="sidebar-nav-bots"
-            className="nous-sidebar-nav-pill"
-            data-active={route.kind === "bot"}
-            title="军团与知识 (Bots & Knowledge)"
-            onClick={() => {
-              handleSelectTab("bots");
-              if (primaryNewChatBotId) {
-                onNavigate({ kind: "bot", botId: primaryNewChatBotId, subTab: lastBotSubTab });
-              } else {
-                onOpenCreateBot();
-              }
-            }}
-          >
-            <Bot size={12} style={{ flexShrink: 0 }} />
-            <span className="nous-sidebar-nav-pill-label">军团</span>
-            {aggregateBotsAttention && aggregateBotsAttention.total > 0 && (
-              <span
-                className="status-dot warn"
-                style={{ width: 5, height: 5, flexShrink: 0 }}
-                title={aggregateBotsAttention.breakdownText}
-              />
             )}
           </button>
         </nav>
@@ -1347,7 +1353,7 @@ function CockpitSidebarInner({
         {/* TAB 1: 最近 (Active Workstreams compactly + Deduplicated Recent Folded Chains) */}
         {activeTab === "recent" && (
           <>
-            {activeWorkstreams.length > 0 && (
+            {visibleActiveWorkstreams.length > 0 && (
               <div data-testid="sidebar-recent-workstreams">
                 <div
                   style={{
@@ -1378,7 +1384,7 @@ function CockpitSidebarInner({
                     }}
                   >
                     {workstreamsExpanded ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
-                    <span>进行中需求 ({activeWorkstreams.length})</span>
+                    <span>进行中需求 ({visibleActiveWorkstreams.length})</span>
                   </button>
                   <div style={{ display: "inline-flex", alignItems: "center", gap: 2 }}>
                     <button
@@ -1406,7 +1412,7 @@ function CockpitSidebarInner({
 
                 {workstreamsExpanded && (
                   <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
-                    {activeWorkstreams.map(renderWorkstreamItem)}
+                    {visibleActiveWorkstreams.map(renderWorkstreamItem)}
                   </div>
                 )}
               </div>
@@ -1426,7 +1432,7 @@ function CockpitSidebarInner({
                 }}
               >
                 <span>最近对话 ({recentChains.length})</span>
-                {activeWorkstreams.length === 0 && (
+                {visibleActiveWorkstreams.length === 0 && (
                   <button
                     id="sidebar-create-workstream-btn"
                     type="button"
@@ -1597,7 +1603,7 @@ function CockpitSidebarInner({
                   <span>查看需求总览</span>
                 </span>
                 <span className="ui-badge" style={{ padding: "0 5px", fontSize: 10.5 }}>
-                  {activeWorkstreams.length}
+                  {visibleActiveWorkstreams.length}
                 </span>
               </button>
               <button
@@ -1613,9 +1619,9 @@ function CockpitSidebarInner({
             </div>
 
             <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
-              {activeWorkstreams.map(renderWorkstreamItem)}
+              {visibleActiveWorkstreams.map(renderWorkstreamItem)}
 
-              {activeWorkstreams.length === 0 && (
+              {visibleActiveWorkstreams.length === 0 && (
                 <button
                   type="button"
                   className="ui-btn ui-btn-ghost ui-btn-sm"
@@ -1626,7 +1632,7 @@ function CockpitSidebarInner({
                 </button>
               )}
 
-              {archivedWorkstreams.length > 0 && (
+              {visibleArchivedWorkstreams.length > 0 && (
                 <div style={{ marginTop: 6 }}>
                   <button
                     type="button"
@@ -1642,7 +1648,7 @@ function CockpitSidebarInner({
                   >
                     <span style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
                       <Archive size={11} />
-                      <span>已归档 ({archivedWorkstreams.length})</span>
+                      <span>已归档 ({visibleArchivedWorkstreams.length})</span>
                     </span>
                     {showArchivedWorkstreams ? <ChevronDown size={11} /> : <ChevronRight size={11} />}
                   </button>
@@ -1656,7 +1662,7 @@ function CockpitSidebarInner({
                         paddingLeft: 6,
                       }}
                     >
-                      {archivedWorkstreams.map((ws) => {
+                      {visibleArchivedWorkstreams.map((ws) => {
                         const isWsActive =
                           route.kind === "workstream" && route.workstreamId === ws.id;
                         return (
@@ -2595,22 +2601,38 @@ function CockpitSidebarInner({
             onNavigateSettings={() => onNavigate({ kind: "settings" })}
           />
           <button
+            type="button"
+            data-testid="sidebar-footer-automations-btn"
+            className="nous-icon-btn"
+            onClick={() => {
+              dispatchOpenWorkstreamsRecipes();
+              onNavigate({ kind: "workstreams" });
+            }}
+            title="自动化配方、定时任务与钩子 (Recipes / Cron / Hooks)"
+            aria-label="自动化 (Recipes / Cron / Hooks)"
+          >
+            <Workflow size={13.5} />
+          </button>
+          <button
+            type="button"
+            data-testid="sidebar-footer-race-btn"
+            className="nous-icon-btn"
+            onClick={() => dispatchOpenBroadcastModal()}
+            title="多路赛马 / A-B 对比"
+            aria-label="多路赛马 / A-B 对比"
+          >
+            <Columns2 size={13.5} />
+          </button>
+          <button
             id="nav-observatory"
             type="button"
-            className="ui-btn ui-btn-ghost ui-btn-xs"
+            className="nous-icon-btn"
             data-active={route.kind === "observatory"}
-            style={{
-              height: 28,
-              padding: "0 7px",
-              background: route.kind === "observatory" ? "var(--bg-active)" : undefined,
-              color: route.kind === "observatory" ? "var(--text-primary)" : "var(--text-secondary)",
-              fontWeight: route.kind === "observatory" ? 600 : 500,
-            }}
             onClick={() => onNavigate({ kind: "observatory" })}
             title="运行观测与定时任务"
+            aria-label="运行观测"
           >
-            <Activity size={13} style={{ flexShrink: 0 }} />
-            <span>观测</span>
+            <Activity size={13.5} />
           </button>
 
           <button
@@ -2809,6 +2831,29 @@ export function CollapsedSidebarRail({
             </span>
           </button>
         )}
+        <button
+          type="button"
+          className="nous-icon-btn"
+          style={{ width: 30, height: 30 }}
+          onClick={() => {
+            dispatchOpenWorkstreamsRecipes();
+            onNavigate({ kind: "workstreams" });
+          }}
+          title="自动化配方 (Recipes / Cron / Hooks)"
+          aria-label="自动化配方"
+        >
+          <Workflow size={14} />
+        </button>
+        <button
+          type="button"
+          className="nous-icon-btn"
+          style={{ width: 30, height: 30 }}
+          onClick={() => dispatchOpenBroadcastModal()}
+          title="多路赛马 / A-B 对比"
+          aria-label="多路赛马 / A-B 对比"
+        >
+          <Columns2 size={14} />
+        </button>
         <button
           type="button"
           className="nous-icon-btn"

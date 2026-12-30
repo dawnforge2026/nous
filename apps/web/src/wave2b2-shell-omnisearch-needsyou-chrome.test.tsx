@@ -241,19 +241,18 @@ describe("Wave 2B-2: PC Sidebar Slimming, Unified Omni-Search, Deduplicated Need
       }),
     );
 
-    // Fixed top chrome contains + 新建对话 ▾ + compact ⌘K trigger + 3 clean top nav items
+    // Fixed top chrome contains + 新建对话 ▾ + compact ⌘K trigger + Scheme A single clean 收件箱 nav entry
     expect(html).toContain('data-testid="sidebar-top-chrome"');
     expect(html).toContain('id="sidebar-new-chat-btn"');
     expect(html).toContain('data-testid="sidebar-new-chat-dropdown-trigger"');
     expect(html).toContain('data-testid="sidebar-primary-nav"');
     expect(html).toContain('data-testid="sidebar-nav-inbox"');
-    expect(html).toContain('data-testid="sidebar-nav-workstreams"');
-    expect(html).toContain('data-testid="sidebar-nav-bots"');
     expect(html).toContain(">收件箱<");
-    expect(html).toContain(">工作流<");
-    expect(html).toContain(">军团<");
+    expect(html).not.toContain('data-testid="sidebar-nav-workstreams"');
+    expect(html).not.toContain('data-testid="sidebar-nav-bots"');
+    expect(html).not.toContain(">工作流<");
 
-    // Multi-Lane Race is NOT a separate button beside + 新建对话 (folded inside the chevron dropdown!)
+    // Multi-Lane Race is NOT a separate button beside + 新建对话 (folded inside the chevron dropdown & footer utility bar)
     const topChromeSlice = html.slice(
       html.indexOf('data-testid="sidebar-top-chrome"'),
       html.indexOf('data-testid="sidebar-sessions-header"'),
@@ -262,13 +261,26 @@ describe("Wave 2B-2: PC Sidebar Slimming, Unified Omni-Search, Deduplicated Need
     expect(topChromeSlice).not.toContain('data-testid="sidebar-global-search-btn"');
     expect(topChromeSlice).not.toContain('data-testid="sidebar-bulk-manage-btn"');
 
-    // Dropdown menu source includes Race & New Workstream inside + 新建对话 ▾
+    // Bottom 4 tabs remain crisp & distinct: 最近 | 需求 | 军团 | 项目
+    expect(html).toContain('data-testid="sidebar-tab-recent"');
+    expect(html).toContain('data-testid="sidebar-tab-workstreams"');
+    expect(html).toContain('data-testid="sidebar-tab-bots"');
+    expect(html).toContain('data-testid="sidebar-tab-projects"');
+
+    // Footer utility bar surfaces secondary Automations & Multi-Lane Race triggers
+    expect(html).toContain('data-testid="sidebar-footer-automations-btn"');
+    expect(html).toContain('data-testid="sidebar-footer-race-btn"');
+
+    // Dropdown menu source includes Race & New Workstream at the top inside + 新建对话 ▾
     const sidebarSrc = readFileSync(
       join(SRC_ROOT, "components", "layout", "CockpitSidebar.tsx"),
       "utf-8",
     );
     expect(sidebarSrc).toContain('data-testid="open-broadcast-modal-btn"');
     expect(sidebarSrc).toContain('data-testid="sidebar-dropdown-create-workstream"');
+    expect(sidebarSrc.indexOf('data-testid="sidebar-new-chat-quick-actions"')).toBeLessThan(
+      sidebarSrc.indexOf('data-testid="sidebar-new-chat-bot-list"'),
+    );
 
     // Bulk select is a compact icon toggle inside the sessions header (zero full-width row)
     expect(html).toContain('data-testid="sidebar-sessions-header"');

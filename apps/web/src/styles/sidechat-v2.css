@@ -1192,6 +1192,15 @@
   transition: background-color 120ms ease, border-color 120ms ease, opacity 120ms ease;
 }
 
+.sidechat-send-btn--circle {
+  width: 28px;
+  min-width: 28px;
+  height: 28px;
+  padding: 0;
+  gap: 0;
+  border-radius: 999px;
+}
+
 .sidechat-send-btn:hover:not(:disabled) {
   background: var(--accent-btn-hover);
   border-color: var(--accent-btn-hover);
@@ -1229,7 +1238,7 @@
   align-items: center;
   justify-content: center;
   gap: 4px;
-  height: 26px;
+  height: 28px;
   padding: 0 10px;
   border-radius: 999px;
   border: 1px solid var(--status-danger);
@@ -1240,6 +1249,20 @@
   line-height: 1;
   cursor: pointer;
   flex-shrink: 0;
+  transition: background-color 120ms ease, border-color 120ms ease;
+}
+
+.sidechat-stop-btn--icon {
+  width: 28px;
+  min-width: 28px;
+  height: 28px;
+  padding: 0;
+  gap: 0;
+  border-radius: 8px;
+}
+
+.sidechat-stop-btn:hover {
+  background: color-mix(in srgb, var(--status-danger) 20%, transparent);
 }
 
 /* 6. History & Model Popover */

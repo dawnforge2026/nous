@@ -32,25 +32,43 @@ export function useLiveStopwatch(
   explicitElapsedMs?: number,
 ): number {
   const hasExplicit = typeof explicitElapsedMs === "number" && explicitElapsedMs > 0;
-  const [elapsedMs, setElapsedMs] = useState<number>(() => {
+  const monotonicFloorRef = useRef<number>(0);
+  if (!isRunning) {
+    monotonicFloorRef.current = 0;
+  }
+
+  const computeElapsed = (): number => {
     if (hasExplicit) return explicitElapsedMs!;
     if (!isRunning || anchoredTurnStartMs === null) return 0;
-    return Math.max(0, Date.now() - anchoredTurnStartMs);
-  });
+    const raw = Math.max(0, Date.now() - anchoredTurnStartMs);
+    const next = Math.max(monotonicFloorRef.current, raw);
+    monotonicFloorRef.current = next;
+    return next;
+  };
+
+  const [elapsedMs, setElapsedMs] = useState<number>(computeElapsed);
 
   useEffect(() => {
     if (hasExplicit) {
+      monotonicFloorRef.current = Math.max(monotonicFloorRef.current, explicitElapsedMs!);
       setElapsedMs(explicitElapsedMs!);
       return;
     }
     if (!isRunning || anchoredTurnStartMs === null) {
+      monotonicFloorRef.current = 0;
       setElapsedMs(0);
       return;
     }
-    setElapsedMs(Math.max(0, Date.now() - anchoredTurnStartMs));
-    const timer = window.setInterval(() => {
-      setElapsedMs(Math.max(0, Date.now() - anchoredTurnStartMs));
-    }, 250);
+    const tick = () => {
+      const raw = Math.max(0, Date.now() - anchoredTurnStartMs);
+      setElapsedMs((prev) => {
+        const next = Math.max(prev, monotonicFloorRef.current, raw);
+        monotonicFloorRef.current = next;
+        return next;
+      });
+    };
+    tick();
+    const timer = window.setInterval(tick, 250);
     return () => window.clearInterval(timer);
   }, [hasExplicit, explicitElapsedMs, isRunning, anchoredTurnStartMs]);
 

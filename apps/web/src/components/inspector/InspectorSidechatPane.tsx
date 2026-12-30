@@ -16,6 +16,7 @@ import {
   AlertTriangle,
   ArrowDown,
   ArrowDownLeft,
+  ArrowUp,
   BookmarkPlus,
   Check,
   ChevronDown,
@@ -34,7 +35,6 @@ import {
   Quote,
   RefreshCw,
   RotateCcw,
-  Send,
   ShieldAlert,
   Sparkles,
   Square,
@@ -3369,7 +3369,7 @@ function InspectorSidechatPaneInner({
                 aria-label="添加文件或图片"
                 title="添加文件或图片"
               >
-                <Plus size={14} />
+                <Paperclip size={14} />
               </button>
 
               <Popover.Root open={modelPopoverOpen} onOpenChange={setModelPopoverOpen}>
@@ -3626,23 +3626,25 @@ function InspectorSidechatPaneInner({
                   <button
                     type="button"
                     data-testid="sidechat-stop-btn"
-                    className="sidechat-stop-btn"
+                    className="sidechat-stop-btn sidechat-stop-btn--icon"
+                    aria-label="停止生成"
+                    title="停止生成"
                     onClick={() => void handleStopGeneration()}
                   >
-                    <Square size={11} />
-                    <span>停止</span>
+                    <Square size={10.5} fill="currentColor" strokeWidth={2} />
                   </button>
                 </>
               ) : (
                 <button
                   type="button"
                   data-testid="sidechat-send-btn"
-                  className="sidechat-send-btn"
+                  className="sidechat-send-btn sidechat-send-btn--circle"
+                  aria-label="发送"
+                  title={`发送 (${sendShortcutLabels.sendComboLabel} · ${sendShortcutLabels.newlineComboLabel} 换行)`}
                   disabled={sending || (!inputText.trim() && citations.length === 0 && attachments.length === 0)}
                   onClick={() => void sendQuestion()}
                 >
-                  {sending ? <Loader2 size={12} className="nous-spin" /> : <Send size={12} />}
-                  <span>发送</span>
+                  {sending ? <Loader2 size={13.5} className="nous-spin" /> : <ArrowUp size={15} strokeWidth={2.25} />}
                 </button>
               )}
             </div>

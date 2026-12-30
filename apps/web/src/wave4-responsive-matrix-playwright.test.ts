@@ -343,7 +343,7 @@ describe("Wave 4B · Multi-Viewport (1440/1280/390) × Dual-Theme (Light/Dark) P
 
             await page.getByTestId("mobile-tab-workstreams").click();
             await page.waitForTimeout(100);
-            expect(await page.getByTestId("mobile-header-title").textContent()).toContain("工作流");
+            expect(await page.getByTestId("mobile-header-title").textContent()).toContain("需求");
 
             await page.getByTestId("mobile-tab-more").click();
             await page.getByTestId("mobile-more-sheet").waitFor({ state: "visible", timeout: 5_000 });
