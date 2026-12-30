@@ -17,12 +17,16 @@ import {
   isSafeMemoryPathGlob,
   isSafeRegexPattern,
   MEMORY_CARD_CATEGORIES,
+  MEMORY_CARD_DEFAULT_CONFIDENCE,
   MEMORY_CARD_DEFAULT_STALE_DAYS,
   MEMORY_CARD_MAX_BODY_BYTES,
+  MEMORY_CARD_MAX_ENTITIES,
   MEMORY_CARD_MAX_ERROR_REGEX,
+  MEMORY_CARD_MAX_EVIDENCE,
   MEMORY_CARD_MAX_PATH_GLOBS,
   MEMORY_CARD_MAX_STAGE_TAGS,
   MEMORY_CARD_MAX_SUMMARY_CHARS,
+  MEMORY_CARD_MAX_SUPERSEDES,
   MEMORY_CARD_MAX_TRIGGER_ITEMS,
   MEMORY_CARD_SCOPES,
   MEMORY_CARD_STAGE_TAG_REGEX,
@@ -35,6 +39,7 @@ import {
   type KnowledgeMemoryDiagnostics,
   type MemoryCardCategory,
   type MemoryCardDetail,
+  type MemoryCardEvidenceEntry,
   type MemoryCardRecord,
   type MemoryCardScope,
   type MemoryCardTriggers,
@@ -42,6 +47,7 @@ import {
   type MemoryQuotasSnapshot,
 } from "@nous/protocol";
 import { withGitRepoLock } from "./git-repo-lock.js";
+import { computeBilingualTokenSimilarity, normalizeMemoryEntities } from "./hybrid-search.js";
 import { parseAndValidateInvariants } from "./invariants.js";
 import { assertNoSecrets, KnowledgeGuardError, redactSecrets } from "./secret-guard.js";
 import { parseAndValidateSkillMarkdown } from "./skills-loader.js";
@@ -83,8 +89,36 @@ export interface MemoryCardUpsertParams extends MemoryCardLocation {
   triggers?: MemoryCardTriggers;
   pathGlobs?: string[];
   stageTags?: string[];
+  confidence?: number;
+  entities?: string[];
+  evidence?: MemoryCardEvidenceEntry[];
+  supersedes?: string[];
   commitMessage?: string;
   now?: Date;
+}
+
+export interface MemoryCardCorroborateParams extends MemoryCardLocation {
+  sessionId: string;
+  turnIndex?: number;
+  date?: string;
+  now?: Date;
+}
+
+export interface MemoryCorroborateResult {
+  card: MemoryCardDetail;
+  commitOid: string;
+  changed: boolean;
+  previousConfidence: number;
+  confidence: number;
+}
+
+export interface SimilarMemoryCardWarning {
+  scope: MemoryCardScope;
+  scopeId: string | null;
+  category: MemoryCardCategory;
+  key: string;
+  summary: string;
+  similarity: number;
 }
 
 export interface MemoryCardDeleteParams extends MemoryCardLocation {
@@ -115,6 +149,10 @@ export interface ParsedMemoryCardFrontmatter {
   triggers?: MemoryCardTriggers;
   pathGlobs?: string[];
   stageTags?: string[];
+  confidence?: number;
+  entities?: string[];
+  evidence?: MemoryCardEvidenceEntry[];
+  supersedes?: string[];
   content: string;
   byteSize: number;
 }
@@ -670,22 +708,26 @@ function scoreCardScopeCategory(scope: MemoryCardScope, category: MemoryCardCate
   if (scope === "project") {
     if (category === "pitfall") return 90;
     if (category === "map") return 85;
+    if (category === "decision") return 75;
     if (category === "env") return 40;
     return 15;
   }
   if (scope === "bot") {
     if (category === "pitfall") return 70;
     if (category === "map") return 65;
+    if (category === "decision") return 55;
     if (category === "env") return 35;
     return 12;
   }
   if (scope === "pack") {
     if (category === "pitfall") return 60;
     if (category === "map") return 55;
+    if (category === "decision") return 45;
     if (category === "env") return 30;
     return 12;
   }
   if (category === "pitfall") return 50;
+  if (category === "decision") return 35;
   if (category === "map") return 30;
   if (category === "env") return 25;
   return 10;
@@ -872,11 +914,129 @@ export function selectRelevantMemoryCards(
   };
 }
 
+export function normalizeMemoryEvidence(
+  raw: readonly unknown[] | null | undefined,
+  opts: { strict?: boolean } = {},
+): MemoryCardEvidenceEntry[] | undefined {
+  if (!Array.isArray(raw) || raw.length === 0) return undefined;
+  const out: MemoryCardEvidenceEntry[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) {
+      if (opts.strict) {
+        throw new KnowledgeGuardError(
+          "INVALID_MEMORY_FRONTMATTER",
+          "Each evidence entry must be an object with { session, date, turn? }.",
+        );
+      }
+      continue;
+    }
+    const obj = item as Record<string, unknown>;
+    const session = typeof obj.session === "string" ? obj.session.trim().slice(0, 128) : "";
+    const rawDate = obj.date;
+    let date = "";
+    if (typeof rawDate === "string" && ISO_DAY_RE.test(rawDate.trim()) && parseIsoUtcDayMs(rawDate.trim()) !== null) {
+      date = rawDate.trim();
+    } else if (rawDate instanceof Date && Number.isFinite(rawDate.getTime())) {
+      date = formatIsoUtcDay(rawDate);
+    }
+    if (!session || !date) {
+      if (opts.strict) {
+        throw new KnowledgeGuardError(
+          "INVALID_MEMORY_FRONTMATTER",
+          "Each evidence entry requires non-empty session and YYYY-MM-DD date.",
+        );
+      }
+      continue;
+    }
+    let turn: number | undefined;
+    if (obj.turn !== undefined && obj.turn !== null && obj.turn !== "") {
+      const n = Number(obj.turn);
+      if (Number.isInteger(n) && n >= 0) {
+        turn = n;
+      } else if (opts.strict) {
+        throw new KnowledgeGuardError(
+          "INVALID_MEMORY_FRONTMATTER",
+          `Invalid evidence.turn "${String(obj.turn)}": expected non-negative integer.`,
+        );
+      }
+    }
+    const dedupKey = `${session}|${date}|${turn ?? ""}`;
+    if (seen.has(dedupKey)) continue;
+    seen.add(dedupKey);
+    out.push({ session, date, ...(turn !== undefined ? { turn } : {}) });
+  }
+  if (out.length === 0) return undefined;
+  return out.length > MEMORY_CARD_MAX_EVIDENCE
+    ? out.slice(out.length - MEMORY_CARD_MAX_EVIDENCE)
+    : out;
+}
+
+export function normalizeMemorySupersedes(
+  raw: readonly unknown[] | null | undefined,
+  opts: { strict?: boolean } = {},
+): string[] | undefined {
+  if (!Array.isArray(raw) || raw.length === 0) return undefined;
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (typeof item !== "string") {
+      if (opts.strict) {
+        throw new KnowledgeGuardError(
+          "INVALID_MEMORY_FRONTMATTER",
+          "Each supersedes entry must be a string.",
+        );
+      }
+      continue;
+    }
+    const clean = item.trim().slice(0, 128);
+    if (!clean || seen.has(clean)) continue;
+    seen.add(clean);
+    out.push(clean);
+    if (out.length >= MEMORY_CARD_MAX_SUPERSEDES) break;
+  }
+  return out.length > 0 ? out : undefined;
+}
+
+/**
+ * Finds existing memory cards in the same scope/category with high token similarity
+ * to surface duplicate/contradiction hints on `upsertCard`.
+ */
+export function findSimilarMemoryCards(
+  target: { key: string; summary: string; content: string },
+  existingCards: readonly MemoryCardDetail[],
+  opts: { threshold?: number; limit?: number } = {},
+): SimilarMemoryCardWarning[] {
+  const threshold = opts.threshold ?? 0.48;
+  const limit = Math.max(1, Math.min(5, opts.limit ?? 3));
+  const targetText = `${target.summary}\n${target.content}`;
+  const warnings: SimilarMemoryCardWarning[] = [];
+
+  for (const card of existingCards) {
+    if (card.key === target.key) continue;
+    const sim = computeBilingualTokenSimilarity(targetText, `${card.summary}\n${card.content}`);
+    if (sim >= threshold) {
+      warnings.push({
+        scope: card.scope,
+        scopeId: card.scopeId,
+        category: card.category,
+        key: card.key,
+        summary: card.summary,
+        similarity: Math.round(sim * 1000) / 1000,
+      });
+    }
+  }
+
+  warnings.sort((a, b) => b.similarity - a.similarity || a.key.localeCompare(b.key));
+  return warnings.slice(0, limit);
+}
+
 /**
  * Pure serializer & validator for bounded state memory cards.
  * Enforces:
  * - Strict key, category, summary (<= 160 chars), body (<= 2048 UTF-8 bytes)
  * - Optional safe relative `pathGlobs` (<= 16) and lowercase `stageTags` (<= 8)
+ * - Optional Cognitive Memory v2 provenance (`confidence`, `entities`, `evidence`, `supersedes`)
  * - Zero secrets across summary, body, and serialized frontmatter
  */
 export function serializeMemoryCardMarkdown(input: {
@@ -891,6 +1051,10 @@ export function serializeMemoryCardMarkdown(input: {
   triggers?: MemoryCardTriggers;
   pathGlobs?: string[];
   stageTags?: string[];
+  confidence?: number;
+  entities?: string[];
+  evidence?: MemoryCardEvidenceEntry[];
+  supersedes?: string[];
   content: string;
 }): {
   markdown: string;
@@ -901,6 +1065,10 @@ export function serializeMemoryCardMarkdown(input: {
   normalizedTriggers?: MemoryCardTriggers;
   normalizedPathGlobs?: string[];
   normalizedStageTags?: string[];
+  normalizedConfidence?: number;
+  normalizedEntities?: string[];
+  normalizedEvidence?: MemoryCardEvidenceEntry[];
+  normalizedSupersedes?: string[];
 } {
   const key = assertSafeMemoryKey(input.key);
   const category = assertSafeMemoryCategory(input.category);
@@ -940,6 +1108,22 @@ export function serializeMemoryCardMarkdown(input: {
     ttlDays = input.ttlDays;
   }
 
+  let normalizedConfidence: number | undefined;
+  if (input.confidence !== undefined && input.confidence !== null) {
+    if (
+      typeof input.confidence !== "number" ||
+      !Number.isFinite(input.confidence) ||
+      input.confidence < 0 ||
+      input.confidence > 1
+    ) {
+      throw new KnowledgeGuardError(
+        "INVALID_MEMORY_FRONTMATTER",
+        `Invalid confidence (${String(input.confidence)}): expected number in [0, 1]`,
+      );
+    }
+    normalizedConfidence = Math.round(input.confidence * 100) / 100;
+  }
+
   const normalizedContent = input.content.replace(/\r\n/g, "\n").trim();
   if (!normalizedContent) {
     throw new KnowledgeGuardError(
@@ -960,6 +1144,12 @@ export function serializeMemoryCardMarkdown(input: {
   const normalizedTriggers = normalizeMemoryTriggers(input.triggers, { strict: true });
   const normalizedPathGlobs = normalizeMemoryPathGlobs(input.pathGlobs, { strict: true });
   const normalizedStageTags = normalizeMemoryStageTags(input.stageTags, { strict: true });
+  const normalizedEntities =
+    input.entities !== undefined
+      ? normalizeMemoryEntities(input.entities)?.slice(0, MEMORY_CARD_MAX_ENTITIES)
+      : undefined;
+  const normalizedEvidence = normalizeMemoryEvidence(input.evidence, { strict: true });
+  const normalizedSupersedes = normalizeMemorySupersedes(input.supersedes, { strict: true });
 
   assertNoSecrets(normalizedSummary);
   assertNoSecrets(normalizedContent);
@@ -987,6 +1177,10 @@ export function serializeMemoryCardMarkdown(input: {
     ...(fmTriggers ? { triggers: fmTriggers } : {}),
     ...(normalizedPathGlobs ? { path_globs: normalizedPathGlobs } : {}),
     ...(normalizedStageTags ? { stage_tags: normalizedStageTags } : {}),
+    ...(normalizedConfidence !== undefined ? { confidence: normalizedConfidence } : {}),
+    ...(normalizedEntities ? { entities: normalizedEntities } : {}),
+    ...(normalizedEvidence ? { evidence: normalizedEvidence } : {}),
+    ...(normalizedSupersedes ? { supersedes: normalizedSupersedes } : {}),
   };
 
   const yamlBlock = stringifyYaml(fmObj, { lineWidth: 0 }).trimEnd();
@@ -1002,6 +1196,10 @@ export function serializeMemoryCardMarkdown(input: {
     ...(normalizedTriggers ? { normalizedTriggers } : {}),
     ...(normalizedPathGlobs ? { normalizedPathGlobs } : {}),
     ...(normalizedStageTags ? { normalizedStageTags } : {}),
+    ...(normalizedConfidence !== undefined ? { normalizedConfidence } : {}),
+    ...(normalizedEntities ? { normalizedEntities } : {}),
+    ...(normalizedEvidence ? { normalizedEvidence } : {}),
+    ...(normalizedSupersedes ? { normalizedSupersedes } : {}),
   };
 }
 
@@ -1096,6 +1294,23 @@ export function parseMemoryCardMarkdown(
     ? normalizeMemoryStageTags(rawStageTags, { strict: false })
     : undefined;
 
+  let confidence: number | undefined;
+  if (meta.confidence !== undefined && meta.confidence !== null && meta.confidence !== "") {
+    const num = Number(meta.confidence);
+    if (Number.isFinite(num) && num >= 0 && num <= 1) {
+      confidence = Math.round(num * 100) / 100;
+    }
+  }
+  const entities = Array.isArray(meta.entities)
+    ? normalizeMemoryEntities(meta.entities)
+    : undefined;
+  const evidence = Array.isArray(meta.evidence)
+    ? normalizeMemoryEvidence(meta.evidence, { strict: false })
+    : undefined;
+  const supersedes = Array.isArray(meta.supersedes)
+    ? normalizeMemorySupersedes(meta.supersedes, { strict: false })
+    : undefined;
+
   const content = (fmMatch[2] ?? "").replace(/\r\n/g, "\n").trim();
   const byteSize = Buffer.byteLength(content, "utf-8");
 
@@ -1111,6 +1326,10 @@ export function parseMemoryCardMarkdown(
     ...(triggers ? { triggers } : {}),
     ...(pathGlobs ? { pathGlobs } : {}),
     ...(stageTags ? { stageTags } : {}),
+    ...(confidence !== undefined ? { confidence } : {}),
+    ...(entities ? { entities } : {}),
+    ...(evidence ? { evidence } : {}),
+    ...(supersedes ? { supersedes } : {}),
     content,
     byteSize,
   };
@@ -1475,6 +1694,10 @@ export class MemoryStore {
             ...(parsed.triggers ? { triggers: parsed.triggers } : {}),
             ...(parsed.pathGlobs ? { pathGlobs: parsed.pathGlobs } : {}),
             ...(parsed.stageTags ? { stageTags: parsed.stageTags } : {}),
+            ...(parsed.confidence !== undefined ? { confidence: parsed.confidence } : {}),
+            ...(parsed.entities ? { entities: parsed.entities } : {}),
+            ...(parsed.evidence ? { evidence: parsed.evidence } : {}),
+            ...(parsed.supersedes ? { supersedes: parsed.supersedes } : {}),
             content: parsed.content,
           });
         } catch {
@@ -1654,6 +1877,10 @@ export class MemoryStore {
       ...(parsed.triggers ? { triggers: parsed.triggers } : {}),
       ...(parsed.pathGlobs ? { pathGlobs: parsed.pathGlobs } : {}),
       ...(parsed.stageTags ? { stageTags: parsed.stageTags } : {}),
+      ...(parsed.confidence !== undefined ? { confidence: parsed.confidence } : {}),
+      ...(parsed.entities ? { entities: parsed.entities } : {}),
+      ...(parsed.evidence ? { evidence: parsed.evidence } : {}),
+      ...(parsed.supersedes ? { supersedes: parsed.supersedes } : {}),
       content: parsed.content,
     };
   }
@@ -1746,6 +1973,10 @@ export class MemoryStore {
       normalizedTriggers,
       normalizedPathGlobs,
       normalizedStageTags,
+      normalizedConfidence,
+      normalizedEntities,
+      normalizedEvidence,
+      normalizedSupersedes,
     } = serializeMemoryCardMarkdown({
       key: resolved.key,
       category: resolved.category,
@@ -1758,6 +1989,10 @@ export class MemoryStore {
       triggers: params.triggers,
       pathGlobs: params.pathGlobs,
       stageTags: params.stageTags,
+      confidence: params.confidence,
+      entities: params.entities,
+      evidence: params.evidence,
+      supersedes: params.supersedes,
       content: params.content,
     });
 
@@ -1834,10 +2069,126 @@ export class MemoryStore {
       ...(normalizedTriggers ? { triggers: normalizedTriggers } : {}),
       ...(normalizedPathGlobs ? { pathGlobs: normalizedPathGlobs } : {}),
       ...(normalizedStageTags ? { stageTags: normalizedStageTags } : {}),
+      ...(normalizedConfidence !== undefined ? { confidence: normalizedConfidence } : {}),
+      ...(normalizedEntities ? { entities: normalizedEntities } : {}),
+      ...(normalizedEvidence ? { evidence: normalizedEvidence } : {}),
+      ...(normalizedSupersedes ? { supersedes: normalizedSupersedes } : {}),
       content: normalizedContent,
     };
 
     return { card, commitOid, changed };
+  }
+
+  /**
+   * Zero-churn corroboration primitive: appends deduplicated `evidence` (max 10, newest kept),
+   * increments `confidence = min(1, +(cur + 0.05).toFixed(2))`, updates `verified_at`,
+   * keeps body untouched, and commits ONLY if frontmatter actually changed.
+   */
+  public async corroborateCard(params: MemoryCardCorroborateParams): Promise<MemoryCorroborateResult> {
+    return withGitRepoLock(this.rootDir, () => this.corroborateCardUnlocked(params));
+  }
+
+  private async corroborateCardUnlocked(
+    params: MemoryCardCorroborateParams,
+  ): Promise<MemoryCorroborateResult> {
+    const resolved = this.resolveCardPath(params);
+    const existing = this.readCard(params, { now: params.now });
+    if (!existing) {
+      throw new KnowledgeGuardError(
+        "MEMORY_CARD_NOT_FOUND",
+        `Memory card not found: ${resolved.relativePath}`,
+      );
+    }
+
+    const sessionId = params.sessionId.trim();
+    if (!sessionId) {
+      throw new KnowledgeGuardError(
+        "INVALID_MEMORY_FRONTMATTER",
+        "corroborateCard requires a non-empty sessionId.",
+      );
+    }
+
+    const date = params.date?.trim() || formatIsoUtcDay(params.now ?? new Date());
+    const prevConfidence = existing.confidence ?? MEMORY_CARD_DEFAULT_CONFIDENCE;
+    const prevEvidence = existing.evidence ?? [];
+    const newEntry: MemoryCardEvidenceEntry = {
+      session: sessionId.slice(0, 128),
+      date,
+      ...(params.turnIndex !== undefined && Number.isInteger(params.turnIndex) && params.turnIndex >= 0
+        ? { turn: params.turnIndex }
+        : {}),
+    };
+
+    const alreadyRecorded = prevEvidence.some(
+      (e) => e.session === newEntry.session && e.date === newEntry.date && e.turn === newEntry.turn,
+    );
+    const mergedEvidence = alreadyRecorded
+      ? prevEvidence
+      : [...prevEvidence, newEntry].slice(-MEMORY_CARD_MAX_EVIDENCE);
+
+    const nextConfidence = alreadyRecorded
+      ? prevConfidence
+      : Math.min(1, Number((prevConfidence + 0.05).toFixed(2)));
+    const nextVerifiedAt = date > existing.verifiedAt ? date : existing.verifiedAt;
+
+    const { markdown, byteSize, normalizedContent, normalizedSummary } = serializeMemoryCardMarkdown({
+      key: existing.key,
+      category: existing.category,
+      summary: existing.summary,
+      updatedAt: existing.updatedAt,
+      verifiedAt: nextVerifiedAt,
+      ttlDays: existing.ttlDays,
+      sourceSession: existing.sourceSession,
+      pinned: existing.pinned,
+      triggers: existing.triggers,
+      pathGlobs: existing.pathGlobs,
+      stageTags: existing.stageTags,
+      confidence: nextConfidence,
+      entities: existing.entities,
+      evidence: mergedEvidence,
+      supersedes: existing.supersedes,
+      content: existing.content,
+    });
+
+    await this.ensureGitRepo();
+    const previousRaw = readFileSync(resolved.absPath, "utf-8");
+    const changed = previousRaw !== markdown;
+    if (changed) {
+      this.assertRealPathContained(resolved.absPath, resolved.relativePath);
+      writeFileSync(resolved.absPath, markdown, "utf-8");
+    }
+
+    const scopeTag = resolved.scopeSlug ? `${resolved.scope}:${resolved.scopeSlug}` : resolved.scope;
+    const commitMsg = `memory(corroborate): ${scopeTag} ${resolved.category}/${resolved.key} [${sessionId}]`;
+    const commitOid = await this.commitRelativePath(resolved.relativePath, commitMsg);
+
+    const status = computeMemoryCardStatus({
+      updatedAt: existing.updatedAt,
+      verifiedAt: nextVerifiedAt,
+      ttlDays: existing.ttlDays,
+      now: params.now,
+    });
+
+    const card: MemoryCardDetail = {
+      ...existing,
+      summary: normalizedSummary,
+      verifiedAt: nextVerifiedAt,
+      expiresAt: status.expiresAt,
+      isExpired: status.isExpired,
+      isStale: status.isStale,
+      byteSize,
+      confidence: nextConfidence,
+      evidence: mergedEvidence,
+      content: normalizedContent,
+    };
+
+    return {
+      card,
+      commitOid,
+      changed,
+      previousConfidence: prevConfidence,
+      confidence: nextConfidence,
+    };
   }
 
   public async deleteCard(params: MemoryCardDeleteParams): Promise<MemoryDeleteResult> {

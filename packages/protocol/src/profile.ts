@@ -10,8 +10,10 @@ import { DesktopCuaPolicySchema, normalizeDesktopCuaAppId } from "./desktop-cua.
 import { MobileCuaPolicySchema, normalizeMobileCuaDeviceId } from "./mobile-cua.js";
 import { FederationHttpUrlSchema, isSafeFederationHttpUrl } from "./federation.js";
 import {
+  DEFAULT_KNOWLEDGE_EMBEDDING_CONFIG,
   DEFAULT_MEMORY_CONSOLIDATOR_CONFIG,
   DEFAULT_MEMORY_QUOTAS,
+  KnowledgeSearchConfigSchema,
   McpServerConfigSchema,
   MemoryConfigSchema,
 } from "./knowledge.js";
@@ -168,6 +170,20 @@ export const FederationPeerConfigSchema = z.object({
 export type FederationPeerConfig = z.infer<typeof FederationPeerConfigSchema>;
 export type FederationPeerConfigInput = z.input<typeof FederationPeerConfigSchema>;
 
+export const KnowledgeConfigSchema = z.object({
+  externalSkillDirs: z.array(z.string().min(1)).default([]),
+  memory: MemoryConfigSchema.default(() => ({
+    enabled: true,
+    quotas: { ...DEFAULT_MEMORY_QUOTAS },
+    consolidator: { ...DEFAULT_MEMORY_CONSOLIDATOR_CONFIG },
+  })),
+  search: KnowledgeSearchConfigSchema.default(() => ({
+    embedding: { ...DEFAULT_KNOWLEDGE_EMBEDDING_CONFIG },
+    aliasGroups: [],
+  })),
+});
+export type KnowledgeConfig = z.infer<typeof KnowledgeConfigSchema>;
+
 export const NousProfileConfigSchema = z.object({
   schemaVersion: z.literal(1).default(1),
   profile: ProfileNameSchema,
@@ -229,23 +245,18 @@ export const NousProfileConfigSchema = z.object({
     instances: z.array(ProfileChannelInstanceSchema).default([]),
     routes: z.array(ChannelRouteRuleSchema).default([]),
   }),
-  knowledge: z
-    .object({
-      externalSkillDirs: z.array(z.string().min(1)).default([]),
-      memory: MemoryConfigSchema.default(() => ({
-        enabled: true,
-        quotas: { ...DEFAULT_MEMORY_QUOTAS },
-        consolidator: { ...DEFAULT_MEMORY_CONSOLIDATOR_CONFIG },
-      })),
-    })
-    .default(() => ({
-      externalSkillDirs: [],
-      memory: {
-        enabled: true,
-        quotas: { ...DEFAULT_MEMORY_QUOTAS },
-        consolidator: { ...DEFAULT_MEMORY_CONSOLIDATOR_CONFIG },
-      },
-    })),
+  knowledge: KnowledgeConfigSchema.default(() => ({
+    externalSkillDirs: [],
+    memory: {
+      enabled: true,
+      quotas: { ...DEFAULT_MEMORY_QUOTAS },
+      consolidator: { ...DEFAULT_MEMORY_CONSOLIDATOR_CONFIG },
+    },
+    search: {
+      embedding: { ...DEFAULT_KNOWLEDGE_EMBEDDING_CONFIG },
+      aliasGroups: [],
+    },
+  })),
   deployment: z.object({
     linuxUserUnit: z.string().min(1),
     macosLaunchAgentLabel: z.string().min(1),

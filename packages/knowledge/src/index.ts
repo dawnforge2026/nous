@@ -3,6 +3,8 @@ export * from "./git-repo-lock.js";
 export * from "./invariants.js";
 export * from "./skills-loader.js";
 export * from "./search.js";
+export * from "./embedding-client.js";
+export * from "./hybrid-search.js";
 export * from "./distiller.js";
 export * from "./trajectory-distiller.js";
 export * from "./templates.js";

@@ -532,10 +532,38 @@ export function registerKnowledgeCoreMcpTools(ctx: HubContext): void {
       }
 
       const useScopeAll = !isL0 && scope === "all" && !explicitBotId;
-      const knowledgeHits = ctx.knowledge.searchKnowledgeIndex(query, skillBotTarget, {
-        limit,
-        ...(useScopeAll ? { scopeAll: true } : {}),
-      });
+      const rawHybridHits = await ctx.services.knowledgeIndex.hybridSearch(
+        query,
+        skillBotTarget,
+        {
+          limit,
+          ...(useScopeAll ? { scopeAll: true } : {}),
+        },
+      );
+      const knowledgeHits: KnowledgeSearchHit[] =
+        rawHybridHits.length > 0
+          ? rawHybridHits.map((h) => ({
+              kind: h.kind,
+              name: h.name,
+              score: h.score,
+              ...(h.source ? { source: h.source } : {}),
+              ...(h.path ? { path: h.path } : {}),
+              ...(h.description ? { description: h.description } : {}),
+              matchedTerms: h.matchedTerms,
+              snippet: h.snippet,
+              ...(h.referenceCount !== undefined && h.referenceCount > 0
+                ? {
+                    referenceCount: h.referenceCount,
+                    ...(h.matchedReferences && h.matchedReferences.length > 0
+                      ? { matchedReferences: h.matchedReferences.slice(0, 3) }
+                      : {}),
+                  }
+                : {}),
+            }))
+          : ctx.knowledge.searchKnowledgeIndex(query, skillBotTarget, {
+              limit,
+              ...(useScopeAll ? { scopeAll: true } : {}),
+            });
       const skillIndexByName = new Map(
         ctx.knowledge.listSkillIndex(useScopeAll ? undefined : skillBotTarget).map((entry) => [
           entry.name,

@@ -212,6 +212,11 @@ export class KnowledgeService implements KnowledgeServiceFacade {
       }
 
       const updated = this.ctx.orchestrator.updateSkillDraftStatus(draft.id, "applied") ?? draft;
+      try {
+        this.ctx.services.knowledgeIndex?.syncNow();
+      } catch {
+        // Best-effort index sync after draft apply
+      }
       return {
         status: "applied",
         draft: this.enrichDraftWithSourceBot(updated),

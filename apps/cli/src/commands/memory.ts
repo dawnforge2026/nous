@@ -25,20 +25,20 @@ function parseFlexibleCategoryKey(opts: {
   let key = typeof opts.key === "string" ? opts.key.trim() : "";
   let packId = typeof opts.pack === "string" && opts.pack.trim() ? opts.pack.trim() : undefined;
 
-  const packFull = /^pack:([a-z0-9][a-z0-9_-]{0,63}):(preference|env|map|pitfall)\/(.+)$/.exec(key);
+  const packFull = /^pack:([a-z0-9][a-z0-9_-]{0,63}):(preference|env|map|pitfall|decision)\/(.+)$/.exec(key);
   if (packFull) {
     scope = scope || "pack";
     packId = packId || packFull[1]!;
     category = category || packFull[2]!;
     key = packFull[3]!;
   } else {
-    const scopeFull = /^(global|project|pack|bot):(preference|env|map|pitfall)\/(.+)$/.exec(key);
+    const scopeFull = /^(global|project|pack|bot):(preference|env|map|pitfall|decision)\/(.+)$/.exec(key);
     if (scopeFull) {
       scope = scope || scopeFull[1]!;
       category = category || scopeFull[2]!;
       key = scopeFull[3]!;
     } else {
-      const catKey = /^(preference|env|map|pitfall)\/(.+)$/.exec(key);
+      const catKey = /^(preference|env|map|pitfall|decision)\/(.+)$/.exec(key);
       if (catKey && !category) {
         category = catKey[1]!;
         key = catKey[2]!;
@@ -50,7 +50,7 @@ function parseFlexibleCategoryKey(opts: {
     throw new Error("--scope <global|project|pack|bot> is required.");
   }
   if (!category) {
-    throw new Error("--category <preference|env|map|pitfall> (or --key <category>/<key>) is required.");
+    throw new Error("--category <preference|env|map|pitfall|decision> (or --key <category>/<key>) is required.");
   }
   if (!key) {
     throw new Error("--key <key> is required.");
@@ -69,7 +69,7 @@ export function registerMemoryCommands(ctx: CliContext): void {
     .command("list")
     .description("List bounded memory cards and per-scope quota usage")
     .option("--scope <scope>", "Scope filter: global|project|pack|bot|all", "all")
-    .option("--category <category>", "Category filter: preference|env|map|pitfall")
+    .option("--category <category>", "Category filter: preference|env|map|pitfall|decision")
     .option("--bot <botId>", "Filter by Bot ID or slug (for bot scope)")
     .option("--project <projectId>", "Filter by Project ID or slug (for project scope)")
     .option("--pack <packId>", "Filter by Skill Pack slug (for pack scope)")
@@ -91,7 +91,7 @@ export function registerMemoryCommands(ctx: CliContext): void {
     .command("get")
     .description("Read a single bounded memory card by scope, category, and key (also supports category/key or scope:category/key)")
     .option("--scope <scope>", "Card scope: global|project|pack|bot")
-    .option("--category <category>", "Card category: preference|env|map|pitfall")
+    .option("--category <category>", "Card category: preference|env|map|pitfall|decision")
     .requiredOption("--key <key>", "Card key slug (or category/key, or scope:category/key)")
     .option("--bot <botId>", "Bot ID or slug (required when --scope bot)")
     .option("--project <projectId>", "Project ID or slug (required when --scope project)")
@@ -115,7 +115,7 @@ export function registerMemoryCommands(ctx: CliContext): void {
     .alias("upsert")
     .description("Create or update a bounded memory card")
     .option("--scope <scope>", "Card scope: global|project|pack|bot")
-    .option("--category <category>", "Card category: preference|env|map|pitfall")
+    .option("--category <category>", "Card category: preference|env|map|pitfall|decision")
     .requiredOption("--key <key>", "Card key slug (or category/key, or scope:category/key)")
     .requiredOption("--summary <text>", "Concise one-line card summary")
     .option("--content <md>", "Inline markdown content")
@@ -145,6 +145,19 @@ export function registerMemoryCommands(ctx: CliContext): void {
       "--stage-tags <csv>",
       "Optional comma-separated stage tags (e.g. dev,qa,review)",
     )
+    .option("--confidence <n>", "Optional confidence score in [0, 1] (default 0.85)")
+    .option(
+      "--entity <slug>",
+      "Repeatable canonical entity slug for 1-hop entity graph recall",
+      collectRepeatableOption,
+      [],
+    )
+    .option(
+      "--supersedes <ref>",
+      "Repeatable superseded memory card key/ref",
+      collectRepeatableOption,
+      [],
+    )
     .option("--source-session <sessionId>", "Optional source session ID for audit attribution")
     .option("--message <commitMsg>", "Optional Git commit message")
     .action(async (opts) => {
@@ -167,6 +180,20 @@ export function registerMemoryCommands(ctx: CliContext): void {
           : undefined;
       const pathGlobs = parseCsvListOption(opts.pathGlobs);
       const stageTags = parseCsvListOption(opts.stageTags);
+      let confidence: number | undefined;
+      if (opts.confidence !== undefined) {
+        const parsedConf = Number(opts.confidence);
+        if (!Number.isFinite(parsedConf) || parsedConf < 0 || parsedConf > 1) {
+          throw new Error(`Invalid --confidence "${String(opts.confidence)}": expected number in [0, 1].`);
+        }
+        confidence = parsedConf;
+      }
+      const entities = Array.isArray(opts.entity)
+        ? (opts.entity as string[]).filter((s) => s.length > 0)
+        : [];
+      const supersedes = Array.isArray(opts.supersedes)
+        ? (opts.supersedes as string[]).filter((s) => s.length > 0)
+        : [];
       const triggerKeywords = Array.isArray(opts.triggerKeyword)
         ? (opts.triggerKeyword as string[]).filter((s) => s.length > 0)
         : [];
@@ -197,6 +224,9 @@ export function registerMemoryCommands(ctx: CliContext): void {
             ...(triggers !== undefined ? { triggers } : {}),
             ...(pathGlobs !== undefined ? { pathGlobs } : {}),
             ...(stageTags !== undefined ? { stageTags } : {}),
+            ...(confidence !== undefined ? { confidence } : {}),
+            ...(entities.length > 0 ? { entities } : {}),
+            ...(supersedes.length > 0 ? { supersedes } : {}),
             ...(opts.sourceSession ? { sourceSession: String(opts.sourceSession).trim() } : {}),
             ...(opts.message ? { commitMessage: String(opts.message).trim() } : {}),
           }),
@@ -209,7 +239,7 @@ export function registerMemoryCommands(ctx: CliContext): void {
     .command("delete")
     .description("Delete a bounded memory card")
     .option("--scope <scope>", "Card scope: global|project|pack|bot")
-    .option("--category <category>", "Card category: preference|env|map|pitfall")
+    .option("--category <category>", "Card category: preference|env|map|pitfall|decision")
     .requiredOption("--key <key>", "Card key slug (or category/key, or scope:category/key)")
     .option("--bot <botId>", "Bot ID or slug (required when --scope bot)")
     .option("--project <projectId>", "Project ID or slug (required when --scope project)")
@@ -238,7 +268,7 @@ export function registerMemoryCommands(ctx: CliContext): void {
     .description("Promote a bounded memory card into a proposed Skill or Invariant knowledge draft")
     .option("--from-scope <scope>", "Source card scope: global|project|pack|bot")
     .option("--scope <scope>", "Alias for --from-scope: global|project|pack|bot")
-    .option("--category <category>", "Card category: preference|env|map|pitfall")
+    .option("--category <category>", "Card category: preference|env|map|pitfall|decision")
     .requiredOption("--key <key>", "Card key slug (or category/key, or scope:category/key)")
     .option("--to-scope <scope>", "Optional target scope hint (global|project|pack|bot)")
     .option("--target-kind <kind>", "Draft target kind: skill|invariant (defaults to invariant for pitfall, else skill)")

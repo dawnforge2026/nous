@@ -286,6 +286,7 @@ const CATEGORY_OPTIONS: ReadonlyArray<{ value: MemoryCardCategory; label: string
   { value: "preference", label: "偏好规范 (preference)" },
   { value: "env", label: "环境 / 事实 (env)" },
   { value: "map", label: "路径地图 (map)" },
+  { value: "decision", label: "架构决策 (decision)" },
 ];
 
 export function QuickKnowledgeCaptureModal({

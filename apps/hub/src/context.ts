@@ -19,6 +19,7 @@ import type {
   CompiledKnowledgeContext,
   KnowledgeRegistry,
   SelectedMemoryCardMatch,
+  SimilarMemoryCardWarning,
 } from "@nous/knowledge";
 import type {
   ApprovalGrantRecord,
@@ -45,6 +46,7 @@ import type {
   FederationPeerSummary,
   HubRelayConfigInput,
   KnowledgeMemoryDiagnostics,
+  KnowledgeSearchConfig,
   LifecycleAction,
   LifecycleDrainRequest,
   LifecycleDrainStatusResponse,
@@ -114,11 +116,14 @@ import type {
   InterceptedPitfallHint,
   PitfallInterceptorStats,
 } from "./services/context-compiler.js";
+import type { KnowledgeIndexService } from "./services/knowledge-index-service.js";
+import type { StateBoardService } from "./services/state-board-service.js";
 import type { HubNativeCapabilitiesService } from "./services/native-capabilities-service.js";
 import type {
   EnrichedMemoryConsolidationRun,
   MemoryConsolidationsListResponse,
   MemoryGcResult,
+  TurnSignalScoreResult,
   TurnTriggerEvaluation,
 } from "./services/memory-consolidator.js";
 import type { ApnsPushProvider, MobilePushService } from "./services/mobile-push.js";
@@ -252,6 +257,12 @@ export interface HubServerOptions {
   memoryConsolidator?: Partial<MemoryConsolidatorConfig>;
   /** Optional tick interval (ms) for periodic memory GC cron checks (0 disables timer in tests). */
   memoryGcTickMs?: number;
+  /** Optional Knowledge & Memory OS v2 hybrid search & pluggable embedding config. */
+  knowledgeSearch?: Partial<KnowledgeSearchConfig>;
+  /** Optional fetch implementation for pluggable knowledge embedding requests (for tests). */
+  knowledgeEmbeddingFetch?: typeof fetch;
+  /** Optional in-memory credentials map used to resolve embedding `apiKeyEnv`. */
+  knowledgeEmbeddingCredentials?: Record<string, string>;
   /** Optional directory containing built `apps/web/dist` PWA static bundle. */
   webDistDir?: string;
   hmacSecret?: string;
@@ -752,7 +763,28 @@ export interface MemoryServiceFacade {
   }): MemoryCardDetail | null;
   upsertCard(
     input: MemoryCardUpsertInput,
-  ): Promise<{ card: MemoryCardDetail; commitOid: string }>;
+  ): Promise<{
+    card: MemoryCardDetail;
+    commitOid: string;
+    similarCards?: SimilarMemoryCardWarning[];
+  }>;
+  corroborateCard(opts: {
+    scope: MemoryCardScope;
+    category: MemoryCardCategory;
+    key: string;
+    projectId?: string;
+    packId?: string;
+    botId?: string;
+    sessionId: string;
+    turnIndex?: number;
+    date?: string;
+  }): Promise<{
+    card: MemoryCardDetail;
+    commitOid: string;
+    changed: boolean;
+    previousConfidence: number;
+    confidence: number;
+  }>;
   deleteCard(opts: {
     scope: MemoryCardScope;
     category: MemoryCardCategory;
@@ -811,6 +843,19 @@ export interface ContextCompilerServiceFacade {
 export interface MemoryConsolidatorServiceFacade {
   isEnabled(): boolean;
   getConfig(): MemoryConsolidatorConfig;
+  computeTurnSignalScore(params: {
+    sessionId: string;
+    turnIndex?: number;
+    finalText?: string;
+    isRollover?: boolean;
+    continuityBrief?: string;
+  }): TurnSignalScoreResult;
+  buildTurnEvidence(params: {
+    session: SessionRecord;
+    turnIndex?: number;
+    continuityBrief?: string;
+    triggerReason?: string;
+  }): { evidenceText: string; searchQueryText: string };
   evaluateTurnTrigger(params: {
     sessionId: string;
     turnIndex?: number;
@@ -1185,6 +1230,8 @@ export interface HubServices {
   browser: BrowserServiceFacade;
   decisions: DecisionServiceFacade;
   knowledge: KnowledgeServiceFacade;
+  knowledgeIndex: KnowledgeIndexService;
+  stateBoards: StateBoardService;
   memory: MemoryServiceFacade;
   contextCompiler: ContextCompilerServiceFacade;
   memoryConsolidator: MemoryConsolidatorServiceFacade;

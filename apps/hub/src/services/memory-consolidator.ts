@@ -12,6 +12,7 @@ import {
 } from "@nous/core-engine";
 import {
   buildMemoryPromoteDraftContent,
+  computeBilingualTokenSimilarity,
   findSimilarSkillOrDraft,
   hasExplicitFrictionHeading,
   isIntentionalCancellationError,
@@ -24,10 +25,17 @@ import {
 } from "@nous/knowledge";
 import {
   DEFAULT_MEMORY_CONSOLIDATOR_CONFIG,
+  LIVE_STATE_BOARD_DEFAULT_TTL_DAYS,
+  LIVE_STATE_BOARD_MAX_SUMMARY_CHARS,
   MEMORY_CARD_MAX_SUMMARY_CHARS,
   MemoryCardCategorySchema,
+  MemoryCardEntitiesSchema,
+  MemoryCardEvidenceSchema,
   MemoryCardKeyRegex,
+  MemoryCardPathGlobsSchema,
   MemoryCardScopeSchema,
+  MemoryCardStageTagsSchema,
+  MemoryCardSupersedesSchema,
   MemoryCardTriggersSchema,
   MemoryConsolidatorConfigSchema,
   type MemoryCardCategory,
@@ -46,8 +54,12 @@ import { isUnderRemoteRoot } from "../utils/path-git.js";
 
 const CONSOLIDATOR_DEFAULT_MAX_OPS_PER_RUN = 4;
 const CONSOLIDATOR_TURN_EVIDENCE_MAX_BYTES = 8 * 1024;
+const CONSOLIDATOR_PRECEDING_TURN_MAX_BYTES = 1500;
 const CONSOLIDATOR_TOP_MATCHING_CARDS = 5;
-const CONSOLIDATOR_DEEP_TURN_TOOL_CALL_THRESHOLD = 6;
+const CONSOLIDATOR_MULTI_STEP_MIN_NON_READ_TOOLS = 5;
+const CONSOLIDATOR_MULTI_STEP_MIN_CATEGORIES = 2;
+const CONSOLIDATOR_ANTI_CHURN_SIMILARITY_THRESHOLD = 0.94;
+const CONSOLIDATOR_MAX_SKILL_SEEDS_PER_RUN = 2;
 const CONSOLIDATOR_PROMOTION_CANDIDATE_MIN_HITS = 3;
 const CONSOLIDATOR_SUMMARY_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
 const DAILY_GC_CHECK_INTERVAL_MS = 25_000;
@@ -55,9 +67,12 @@ const FALLBACK_DAILY_GC_INTERVAL_MS = 24 * 60 * 60 * 1000;
 const UPDATE_REASON_PREFIX = "[update]";
 
 const USER_MEMORY_CORRECTION_CUE_ZH_RE =
-  /记住|记一下|记下来|以后|别再|不要再|更新记忆|写进记忆|写入记忆|存到记忆|下次记得|下次注意/;
+  /记住|记一下|记下来|以后|别再|不要再|不对|错了|默认|统一|更新记忆|写进记忆|写入记忆|存到记忆|下次记得|下次注意/;
 const USER_MEMORY_CORRECTION_CUE_EN_RE =
-  /\b(?:remember|from now on|update memory|save (?:this )?(?:to|in) memory|keep in mind)\b|\b(?:don'?t|do not)\b[^\r\n]{0,48}\banymore\b/i;
+  /\b(?:wrong|not like that|stop asking|from now on|always|never|remember|update memory|save (?:this )?(?:to|in) memory|keep in mind)\b|\b(?:don'?t|do not)\b[^\r\n]{0,48}\banymore\b/i;
+
+const READ_ONLY_TOOL_NAME_RE =
+  /(?:^|_)(?:read|view|get|list|search|find|grep|glob|ls|cat|head|tail|stat|status|inspect|check|describe|show|fetch_doc|load_skill)(?:$|_)/i;
 
 const EXACT_TRANSIENT_POLICY_DENIAL_RE =
   /\b(?:readonly_root_write_denied|READONLY_ROOT_FORBIDDEN|permission\s+check\s+failed(?:\s+for\s+unsandboxed)?|user\s+denied\s+permission)\b/i;
@@ -89,14 +104,33 @@ export interface TurnTriggerEvaluation {
   skipReason?: string;
 }
 
+export interface TurnSignalScoreResult {
+  score: number;
+  reasons: string[];
+  primaryReason?: MemoryConsolidationTriggerReason;
+  isCorrection: boolean;
+  isRollover: boolean;
+  hasStructuralCorrection: boolean;
+}
+
 export interface MemoryConsolidationOpExecutionResult {
-  op: "upsert" | "update" | "delete" | "propose_promote";
-  scope: MemoryCardScope;
-  category: MemoryCardCategory;
+  op:
+    | "upsert"
+    | "update"
+    | "corroborate"
+    | "upsert_state_board"
+    | "emit_skill_seed"
+    | "delete"
+    | "propose_promote";
+  scope: MemoryCardScope | string;
+  category?: MemoryCardCategory;
   key: string;
   outcome: "applied" | "skipped_duplicate" | "skipped_stale" | "skipped_filtered" | "error";
   commitOid?: string;
   draftId?: string;
+  seedId?: string;
+  boardId?: string;
+  downgradedFrom?: "upsert" | "update";
   reason?: string;
   error?: string;
 }
@@ -109,6 +143,9 @@ export interface EnrichedMemoryConsolidationRun extends MemoryConsolidationRun {
 export interface MemoryConsolidationOpsByType {
   upsert: number;
   update: number;
+  corroborate: number;
+  upsert_state_board: number;
+  emit_skill_seed: number;
   delete: number;
   propose_promote: number;
 }
@@ -160,6 +197,7 @@ export interface MemoryGcPromotionCandidate {
 export interface MemoryGcResult {
   dryRun: boolean;
   expiredRemoved: MemoryGcExpiredItem[];
+  expiredStateBoardsRemoved: number;
   staleFlagged: MemoryGcStaleItem[];
   promotionCandidates: MemoryGcPromotionCandidate[];
   commitOids: string[];
@@ -177,6 +215,12 @@ const RawConsolidatorOpSchema = z.discriminatedUnion("op", [
     ttlDays: z.number().int().positive().max(3650).nullable().optional(),
     pinned: z.boolean().optional(),
     triggers: MemoryCardTriggersSchema.optional(),
+    pathGlobs: MemoryCardPathGlobsSchema.optional(),
+    stageTags: MemoryCardStageTagsSchema.optional(),
+    confidence: z.number().min(0).max(1).optional(),
+    entities: MemoryCardEntitiesSchema.optional(),
+    evidence: MemoryCardEvidenceSchema.optional(),
+    supersedes: MemoryCardSupersedesSchema.optional(),
     reason: z.string().trim().max(240).optional(),
   }),
   z.object({
@@ -190,6 +234,41 @@ const RawConsolidatorOpSchema = z.discriminatedUnion("op", [
     ttlDays: z.number().int().positive().max(3650).nullable().optional(),
     pinned: z.boolean().optional(),
     triggers: MemoryCardTriggersSchema.optional(),
+    pathGlobs: MemoryCardPathGlobsSchema.optional(),
+    stageTags: MemoryCardStageTagsSchema.optional(),
+    confidence: z.number().min(0).max(1).optional(),
+    entities: MemoryCardEntitiesSchema.optional(),
+    evidence: MemoryCardEvidenceSchema.optional(),
+    supersedes: MemoryCardSupersedesSchema.optional(),
+    reason: z.string().trim().max(240).optional(),
+  }),
+  z.object({
+    op: z.literal("corroborate"),
+    scope: MemoryCardScopeSchema,
+    packId: z.string().trim().min(1).optional(),
+    category: MemoryCardCategorySchema,
+    key: z.string().regex(MemoryCardKeyRegex),
+    reason: z.string().trim().max(240).optional(),
+  }),
+  z.object({
+    op: z.literal("upsert_state_board"),
+    scope: MemoryCardScopeSchema,
+    scopeId: z.string().trim().max(128).optional(),
+    packId: z.string().trim().min(1).optional(),
+    key: z.string().regex(MemoryCardKeyRegex),
+    summary: z.string().trim().min(1).max(LIVE_STATE_BOARD_MAX_SUMMARY_CHARS),
+    content: z.string().min(1),
+    ttlDays: z.number().int().min(1).max(365).optional(),
+    reason: z.string().trim().max(240).optional(),
+  }),
+  z.object({
+    op: z.literal("emit_skill_seed"),
+    scope: z.string().trim().min(1).optional().default("bot"),
+    title: z.string().trim().min(1).max(160),
+    problem: z.string().trim().min(1).max(1000),
+    steps: z.array(z.string().trim().min(1).max(400)).min(1).max(20),
+    verification: z.string().max(1000).optional().default(""),
+    domainTags: z.array(z.string().trim().min(1).max(64)).max(16).optional().default([]),
     reason: z.string().trim().max(240).optional(),
   }),
   z.object({
@@ -331,6 +410,74 @@ function normalizeTitleSlug(raw: string): string {
     .replace(/^-+|-+$/g, "");
 }
 
+function isReadOnlyToolName(rawName: string): boolean {
+  const lower = rawName.trim().toLowerCase();
+  if (!lower) return true;
+  if (
+    lower === "read_file" ||
+    lower === "list_dir" ||
+    lower === "find_by_name" ||
+    lower === "grep_search" ||
+    lower === "nous_memory_read" ||
+    lower === "nous_knowledge_search" ||
+    lower === "nous_knowledge_load_skill" ||
+    lower === "nous_state_board_read" ||
+    lower === "nous_session_status" ||
+    lower === "nous_bot_list"
+  ) {
+    return true;
+  }
+  return READ_ONLY_TOOL_NAME_RE.test(lower);
+}
+
+export function classifyConsolidatorToolCategory(rawName: string): string {
+  const lower = rawName.trim().toLowerCase();
+  if (isReadOnlyToolName(lower)) return "read";
+  if (/(?:write|edit|patch|create_file|replace|save|delete_file|remove_file)/.test(lower)) return "edit";
+  if (/(?:bash|shell|exec|command|terminal|pty|run_)/.test(lower)) return "exec";
+  if (/(?:git|worktree|branch|commit|pr|diff)/.test(lower)) return "git";
+  if (/(?:browser|playwright|cdp|click|navigate|fill)/.test(lower)) return "browser";
+  if (/(?:computer|mobile|cua|screen|tap|swipe)/.test(lower)) return "cua";
+  if (/(?:delegate|race|recipe|workstream|bot_)/.test(lower)) return "orchestrate";
+  if (/(?:memory|knowledge|state_board|draft)/.test(lower)) return "knowledge";
+  return "other";
+}
+
+function isTransientPolicyDenialText(text: string): boolean {
+  if (!text) return false;
+  return EXACT_TRANSIENT_POLICY_DENIAL_RE.test(text) || BROAD_POLICY_DENIAL_CUE_RE.test(text);
+}
+
+function compactJsonSnippet(val: unknown, maxChars = 140): string {
+  if (val === undefined || val === null) return "";
+  const raw = typeof val === "string" ? val : JSON.stringify(val);
+  const redacted = redactSecrets(raw).replace(/\s+/g, " ").trim();
+  return redacted.length > maxChars ? `${redacted.slice(0, maxChars - 3)}...` : redacted;
+}
+
+function hasStructuralCardMetadataChanged(
+  existing: MemoryCardDetail,
+  next: {
+    ttlDays: number | null;
+    pinned?: boolean;
+    triggers?: MemoryCardDetail["triggers"];
+    pathGlobs?: string[];
+    stageTags?: string[];
+    entities?: string[];
+    supersedes?: string[];
+  },
+): boolean {
+  const stableEq = (a: unknown, b: unknown) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
+  if ((existing.ttlDays ?? null) !== (next.ttlDays ?? null)) return true;
+  if (Boolean(existing.pinned) !== Boolean(next.pinned)) return true;
+  if (!stableEq(existing.triggers, next.triggers)) return true;
+  if (!stableEq(existing.pathGlobs, next.pathGlobs)) return true;
+  if (!stableEq(existing.stageTags, next.stageTags)) return true;
+  if (!stableEq(existing.entities, next.entities)) return true;
+  if (!stableEq(existing.supersedes, next.supersedes)) return true;
+  return false;
+}
+
 function parseIsoUtcDayMs(dateStr: string): number | null {
   const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dateStr);
   if (!m) return null;
@@ -343,6 +490,7 @@ export class MemoryConsolidatorService {
   private readonly gcTickMs: number;
   private readonly nowFn: () => Date;
   private readonly inFlightSessions = new Set<string>();
+  private readonly lastTriggeredAtBySession = new Map<string, number>();
   private readonly pendingRolloverConsolidations = new Map<
     string,
     { continuityBrief?: string }
@@ -371,6 +519,171 @@ export class MemoryConsolidatorService {
 
   public getConfig(): MemoryConsolidatorConfig {
     return { ...this.config };
+  }
+
+  /**
+   * Transparent 0-LLM composite signal scorer replacing coarse `toolCallCount >= 6` gating:
+   * - `+4`: User correction / preference / instruction cue (EN/ZH) OR structural correction event (`user_steer`, `rollback`, rejected `approval_res`)
+   * - `+4`: Genuine non-cancelled, non-policy-denial tool `isError` followed by distinct successful recovery in the turn
+   * - `+3`: Session rollover (`isRollover`) or explicit `## Friction` heading
+   * - `+2`: Complex novel multi-step execution (`>= 5` distinct non-read tool calls across `>= 2` tool categories)
+   */
+  public computeTurnSignalScore(params: {
+    sessionId: string;
+    turnIndex?: number;
+    finalText?: string;
+    isRollover?: boolean;
+    continuityBrief?: string;
+  }): TurnSignalScoreResult {
+    const sess = this.ctx.orchestrator.getSession(params.sessionId);
+    const reasons: string[] = [];
+    let score = 0;
+    let isCorrection = false;
+    let hasStructuralCorrection = false;
+    let hasExplicitFriction = false;
+    let hasErrorRecovery = false;
+    let hasMultiStep = false;
+    const isRollover = Boolean(
+      params.isRollover && (params.continuityBrief ?? sess?.continuityBrief ?? "").trim().length > 0,
+    );
+
+    if (isRollover) {
+      score += 3;
+      reasons.push("rollover(+3)");
+    }
+
+    const finalText = params.finalText ?? "";
+    if (!isRollover && hasExplicitFrictionHeading(finalText)) {
+      score += 3;
+      hasExplicitFriction = true;
+      reasons.push("explicit_friction(+3)");
+    }
+
+    if (sess && !isRollover) {
+      const events = this.ctx.orchestrator.listSessionEvents(params.sessionId, { tail: 250 });
+      const targetTurnIndex = params.turnIndex ?? sess.turnCount;
+      const turnEvents = events.filter((e) => e.turnIndex === targetTurnIndex);
+
+      let hasCorrectionCue = false;
+      for (const ev of turnEvents) {
+        const p =
+          ev.payload && typeof ev.payload === "object" && !Array.isArray(ev.payload)
+            ? (ev.payload as Record<string, unknown>)
+            : {};
+        if (ev.kind === "user_msg") {
+          const userText = typeof p.text === "string" ? p.text : "";
+          if (matchesUserMemoryOrCorrectionCue(userText)) {
+            hasCorrectionCue = true;
+          }
+        } else if (ev.kind === "user_steer" || ev.kind === "rollback") {
+          hasStructuralCorrection = true;
+        } else if (ev.kind === "approval_res") {
+          const decision = typeof p.decision === "string" ? p.decision.toLowerCase() : "";
+          if (decision === "reject" || decision === "denied" || p.approved === false) {
+            hasStructuralCorrection = true;
+          }
+        }
+      }
+
+      if (hasCorrectionCue || hasStructuralCorrection) {
+        score += 4;
+        isCorrection = true;
+        reasons.push(hasStructuralCorrection ? "structural_correction(+4)" : "user_correction_cue(+4)");
+      }
+
+      // Track actionable tool errors followed by distinct successful recovery + non-read multi-step diversity
+      let killCallSeenRecently = 0;
+      let actionableErrorCallId: string | null = null;
+      let hadActionableToolError = false;
+      let hadDistinctRecoveryAfterError = false;
+      const nonReadCallIds = new Set<string>();
+      const nonReadCategories = new Set<string>();
+      const toolNameByCallId = new Map<string, string>();
+      let synthIdx = 0;
+
+      for (const ev of turnEvents) {
+        const p =
+          ev.payload && typeof ev.payload === "object" && !Array.isArray(ev.payload)
+            ? (ev.payload as Record<string, unknown>)
+            : {};
+        if (ev.kind === "tool_call" || ev.kind === "tool_start") {
+          const rawName = typeof p.name === "string" ? p.name : typeof p.toolName === "string" ? p.toolName : "";
+          const callId =
+            typeof p.callId === "string" && p.callId.trim()
+              ? p.callId.trim()
+              : `anon_${(synthIdx += 1)}`;
+          toolNameByCallId.set(callId, rawName);
+
+          if (isTaskKillOrCancelToolCall(rawName, p.input)) {
+            killCallSeenRecently = 3;
+          }
+
+          const cat = classifyConsolidatorToolCategory(rawName);
+          if (cat !== "read") {
+            nonReadCallIds.add(callId);
+            nonReadCategories.add(cat);
+          }
+        } else if (ev.kind === "tool_result" || ev.kind === "tool_end") {
+          const callId = typeof p.callId === "string" && p.callId.trim() ? p.callId.trim() : null;
+          if (p.isError === true) {
+            const rawOut = typeof p.output === "string" ? p.output : "";
+            if (
+              !isIntentionalCancellationError(rawOut, p) &&
+              !isTransientPolicyDenialText(rawOut) &&
+              killCallSeenRecently <= 0
+            ) {
+              hadActionableToolError = true;
+              actionableErrorCallId = callId ?? `err_${synthIdx}`;
+            }
+          } else if (hadActionableToolError) {
+            // Distinct successful tool result after the actionable error proves recovery
+            if (!callId || callId !== actionableErrorCallId) {
+              hadDistinctRecoveryAfterError = true;
+            }
+          }
+          if (killCallSeenRecently > 0) {
+            killCallSeenRecently -= 1;
+          }
+        }
+      }
+
+      if (hadActionableToolError && hadDistinctRecoveryAfterError) {
+        score += 4;
+        hasErrorRecovery = true;
+        reasons.push("error_recovery(+4)");
+      }
+
+      if (
+        nonReadCallIds.size >= CONSOLIDATOR_MULTI_STEP_MIN_NON_READ_TOOLS &&
+        nonReadCategories.size >= CONSOLIDATOR_MULTI_STEP_MIN_CATEGORIES
+      ) {
+        score += 2;
+        hasMultiStep = true;
+        reasons.push(`multi_step(${nonReadCallIds.size}calls/${nonReadCategories.size}cats,+2)`);
+      }
+    }
+
+    let primaryReason: MemoryConsolidationTriggerReason | undefined;
+    if (isRollover) {
+      primaryReason = "rollover_or_deep_turn";
+    } else if (hasExplicitFriction) {
+      primaryReason = "explicit_friction";
+    } else if (isCorrection) {
+      primaryReason = "user_correction_or_remember";
+    } else if (hasErrorRecovery) {
+      primaryReason = "error_recovery";
+    } else if (hasMultiStep) {
+      primaryReason = "rollover_or_deep_turn";
+    }
+
+    return {
+      score,
+      reasons,
+      primaryReason,
+      isCorrection,
+      isRollover,
+      hasStructuralCorrection,
+    };
   }
 
   /**
@@ -415,75 +728,25 @@ export class MemoryConsolidatorService {
       return { shouldTrigger: false, skipReason: "silent_or_empty_reply" };
     }
 
-    // Condition 1: explicit `## Friction` heading (any bullet format)
-    if (hasExplicitFrictionHeading(finalText)) {
-      return { shouldTrigger: true, reason: "explicit_friction" };
+    const signal = this.computeTurnSignalScore(params);
+    if (signal.score < this.config.minSignalScore || !signal.primaryReason) {
+      return { shouldTrigger: false, skipReason: "low_signal_turn" };
     }
 
-    const events = this.ctx.orchestrator.listSessionEvents(params.sessionId, { tail: 250 });
-    const targetTurnIndex = params.turnIndex ?? sess.turnCount;
-    const turnEvents = events.filter((e) => e.turnIndex === targetTurnIndex);
-
-    // Condition 2: user prompt matches explicit memory/correction cues (EN / ZH)
-    for (const ev of turnEvents) {
-      if (ev.kind === "user_msg") {
-        const p =
-          ev.payload && typeof ev.payload === "object" && !Array.isArray(ev.payload)
-            ? (ev.payload as Record<string, unknown>)
-            : {};
-        const userText = typeof p.text === "string" ? p.text : "";
-        if (matchesUserMemoryOrCorrectionCue(userText)) {
-          return { shouldTrigger: true, reason: "user_correction_or_remember" };
-        }
+    // Per-session cooldown applies to non-correction / non-rollover triggers
+    if (
+      !signal.isCorrection &&
+      !signal.isRollover &&
+      this.config.sessionCooldownMs > 0
+    ) {
+      const lastAt = this.lastTriggeredAtBySession.get(params.sessionId);
+      const nowMs = this.nowFn().getTime();
+      if (lastAt !== undefined && nowMs - lastAt < this.config.sessionCooldownMs) {
+        return { shouldTrigger: false, skipReason: "session_cooldown" };
       }
     }
 
-    // Condition 3 & 4: genuine non-canceled tool error followed by successful completion OR >= 6 tool calls
-    let killCallSeenRecently = 0;
-    let hadActionableToolError = false;
-    let toolCallCount = 0;
-    const seenToolCallIds = new Set<string>();
-
-    for (const ev of turnEvents) {
-      const p =
-        ev.payload && typeof ev.payload === "object" && !Array.isArray(ev.payload)
-          ? (ev.payload as Record<string, unknown>)
-          : {};
-      if (ev.kind === "tool_call" || ev.kind === "tool_start") {
-        const callId = typeof p.callId === "string" && p.callId ? p.callId : null;
-        if (callId) {
-          if (!seenToolCallIds.has(callId)) {
-            seenToolCallIds.add(callId);
-            toolCallCount += 1;
-          }
-        } else {
-          toolCallCount += 1;
-        }
-        const rawName = typeof p.name === "string" ? p.name : "";
-        if (isTaskKillOrCancelToolCall(rawName, p.input)) {
-          killCallSeenRecently = 3;
-        }
-      } else if (ev.kind === "tool_result" || ev.kind === "tool_end") {
-        if (p.isError === true) {
-          const rawOut = typeof p.output === "string" ? p.output : "";
-          if (!isIntentionalCancellationError(rawOut, p) && killCallSeenRecently <= 0) {
-            hadActionableToolError = true;
-          }
-        }
-        if (killCallSeenRecently > 0) {
-          killCallSeenRecently -= 1;
-        }
-      }
-    }
-
-    if (hadActionableToolError) {
-      return { shouldTrigger: true, reason: "error_recovery" };
-    }
-    if (toolCallCount >= CONSOLIDATOR_DEEP_TURN_TOOL_CALL_THRESHOLD) {
-      return { shouldTrigger: true, reason: "rollover_or_deep_turn" };
-    }
-
-    return { shouldTrigger: false, skipReason: "low_signal_turn" };
+    return { shouldTrigger: true, reason: signal.primaryReason };
   }
 
   /**
@@ -501,6 +764,7 @@ export class MemoryConsolidatorService {
     if (this.inFlightSessions.has(params.sessionId)) {
       return false;
     }
+    this.lastTriggeredAtBySession.set(params.sessionId, this.nowFn().getTime());
     const triggerReason = evalResult.reason;
     setImmediate(() => {
       void this.consolidateSession({
@@ -616,10 +880,11 @@ export class MemoryConsolidatorService {
     return null;
   }
 
-  private buildTurnEvidence(params: {
+  public buildTurnEvidence(params: {
     session: SessionRecord;
     turnIndex?: number;
     continuityBrief?: string;
+    triggerReason?: string;
   }): { evidenceText: string; searchQueryText: string } {
     const lines: string[] = [];
     const queryParts: string[] = [];
@@ -630,7 +895,7 @@ export class MemoryConsolidatorService {
       queryParts.push(brief.slice(0, 800));
     }
 
-    const allEvents = this.ctx.orchestrator.listSessionEvents(params.session.id, { tail: 200 });
+    const allEvents = this.ctx.orchestrator.listSessionEvents(params.session.id, { tail: 250 });
     const targetTurn = params.turnIndex ?? params.session.turnCount;
     const turnEvents =
       targetTurn > 0 ? allEvents.filter((e) => e.turnIndex === targetTurn) : allEvents.slice(-40);
@@ -639,16 +904,41 @@ export class MemoryConsolidatorService {
     const userPrompts: string[] = [];
     const assistantFinals: string[] = [];
     const toolErrorLines: string[] = [];
+    let hasCorrectionSignal = params.triggerReason === "user_correction_or_remember";
+
+    // Build tool call lookup for compact Error -> Remediation/Fix tool pairs
+    const callInfoById = new Map<string, { name: string; inputSnippet: string }>();
+    let pendingErrorPair: { toolName: string; inputSnippet: string; errorLine: string } | null = null;
+    const errorFixPairs: string[] = [];
 
     for (const ev of chosenEvents) {
       const p =
         ev.payload && typeof ev.payload === "object" && !Array.isArray(ev.payload)
           ? (ev.payload as Record<string, unknown>)
           : {};
-      if (ev.kind === "user_msg" && typeof p.text === "string" && p.text.trim()) {
+      if (ev.kind === "user_steer" || ev.kind === "rollback") {
+        hasCorrectionSignal = true;
+      } else if (ev.kind === "approval_res") {
+        const dec = typeof p.decision === "string" ? p.decision.toLowerCase() : "";
+        if (dec === "reject" || dec === "denied" || p.approved === false) {
+          hasCorrectionSignal = true;
+        }
+      } else if (ev.kind === "user_msg" && typeof p.text === "string" && p.text.trim()) {
         const redacted = redactSecrets(p.text.trim());
+        if (matchesUserMemoryOrCorrectionCue(redacted)) {
+          hasCorrectionSignal = true;
+        }
         userPrompts.push(redacted);
         queryParts.push(redacted.slice(0, 600));
+      } else if (ev.kind === "tool_call" || ev.kind === "tool_start") {
+        const callId = typeof p.callId === "string" && p.callId.trim() ? p.callId.trim() : "";
+        const name = typeof p.name === "string" ? p.name : typeof p.toolName === "string" ? p.toolName : "tool";
+        if (callId) {
+          callInfoById.set(callId, {
+            name,
+            inputSnippet: compactJsonSnippet(p.input, 120),
+          });
+        }
       } else if (
         ev.kind === "assistant_final" &&
         typeof p.finalText === "string" &&
@@ -657,21 +947,66 @@ export class MemoryConsolidatorService {
         const redacted = redactSecrets(p.finalText.trim());
         assistantFinals.push(redacted);
         queryParts.push(redacted.slice(0, 800));
-      } else if ((ev.kind === "tool_result" || ev.kind === "tool_end") && p.isError === true) {
-        const toolName = typeof p.name === "string" ? p.name : typeof p.toolName === "string" ? p.toolName : "tool";
+      } else if (ev.kind === "tool_result" || ev.kind === "tool_end") {
+        const callId = typeof p.callId === "string" && p.callId.trim() ? p.callId.trim() : "";
+        const callMeta = callId ? callInfoById.get(callId) : undefined;
+        const toolName =
+          callMeta?.name ||
+          (typeof p.name === "string" ? p.name : typeof p.toolName === "string" ? p.toolName : "tool");
         const out = typeof p.output === "string" ? redactSecrets(p.output.trim()) : "";
-        if (!isIntentionalCancellationError(out, p)) {
-          const compactOut = out.replace(/\s+/g, " ").slice(0, 320);
-          toolErrorLines.push(`- [${toolName}] ERROR: ${compactOut}`);
-          queryParts.push(`${toolName} ${compactOut.slice(0, 200)}`);
+        if (p.isError === true) {
+          if (!isIntentionalCancellationError(out, p) && !isTransientPolicyDenialText(out)) {
+            const compactOut = out.replace(/\s+/g, " ").slice(0, 260);
+            toolErrorLines.push(`- [${toolName}] ERROR: ${compactOut}`);
+            queryParts.push(`${toolName} ${compactOut.slice(0, 200)}`);
+            pendingErrorPair = {
+              toolName,
+              inputSnippet: callMeta?.inputSnippet ?? "",
+              errorLine: compactOut.slice(0, 180),
+            };
+          }
+        } else if (pendingErrorPair) {
+          const fixOut = out.replace(/\s+/g, " ").slice(0, 160);
+          const errInput = pendingErrorPair.inputSnippet ? `(${pendingErrorPair.inputSnippet})` : "";
+          const fixInput = callMeta?.inputSnippet ? `(${callMeta.inputSnippet})` : "";
+          errorFixPairs.push(
+            `- ERROR [${pendingErrorPair.toolName}${errInput}]: ${pendingErrorPair.errorLine} -> FIX [${toolName}${fixInput}]: ${fixOut || "ok"}`,
+          );
+          pendingErrorPair = null;
         }
+      }
+    }
+
+    // On user correction / steer / rollback turns, ALWAYS attach preceding assistant turn summary (<= 1500B)
+    if (hasCorrectionSignal && targetTurn > 1) {
+      const prevFinals = allEvents.filter(
+        (e) =>
+          e.turnIndex === targetTurn - 1 &&
+          e.kind === "assistant_final" &&
+          e.payload &&
+          typeof e.payload === "object" &&
+          typeof (e.payload as { finalText?: unknown }).finalText === "string",
+      );
+      const lastPrev = prevFinals[prevFinals.length - 1];
+      const prevTextRaw = lastPrev
+        ? String((lastPrev.payload as { finalText?: string }).finalText ?? "").trim()
+        : "";
+      if (prevTextRaw) {
+        const prevClipped = truncateToUtf8Bytes(
+          redactSecrets(prevTextRaw),
+          CONSOLIDATOR_PRECEDING_TURN_MAX_BYTES,
+        );
+        lines.push("### Preceding Assistant Turn (Being Corrected)", prevClipped, "");
+        queryParts.push(prevClipped.slice(0, 500));
       }
     }
 
     if (userPrompts.length > 0) {
       lines.push("### User Prompt", userPrompts.join("\n\n"), "");
     }
-    if (toolErrorLines.length > 0) {
+    if (errorFixPairs.length > 0) {
+      lines.push("### Error -> Remediation Pairs", ...errorFixPairs.slice(0, 8), "");
+    } else if (toolErrorLines.length > 0) {
       lines.push("### Tool Errors Encountered & Recovered", ...toolErrorLines.slice(0, 12), "");
     }
     if (assistantFinals.length > 0) {
@@ -687,7 +1022,7 @@ export class MemoryConsolidatorService {
     return { evidenceText, searchQueryText };
   }
 
-  private collectVisibleCardsAndPrompt(params: {
+  private async collectVisibleCardsAndPrompt(params: {
     session: SessionRecord;
     bot: BotRecord | null;
     project: ProjectRecord | null;
@@ -695,7 +1030,7 @@ export class MemoryConsolidatorService {
     triggerReason: string;
     evidenceText: string;
     searchQueryText: string;
-  }): { systemPrompt: string; userPrompt: string } {
+  }): Promise<{ systemPrompt: string; userPrompt: string }> {
     const botSlug = params.bot?.slug ?? null;
     const projectSlug = params.project ? toProjectSlug(params.project.name) : null;
     const packSlugs = [...params.packSlugs];
@@ -741,16 +1076,13 @@ export class MemoryConsolidatorService {
       packSlugs,
     });
 
-    // Find up to 5 top-matching existing cards via bilingual searchKnowledgeIndex
-    const docs: KnowledgeSearchDocument[] = visibleCards.map((card) => ({
-      kind: "memory",
-      name: `${card.scope}:${card.scope === "pack" && card.scopeId ? `${card.scopeId}:` : ""}${card.category}/${card.key}`,
-      source: card.scope,
-      path: card.relativePath,
-      description: card.summary,
-      body: card.content,
-      ...(card.triggers ? { triggers: card.triggers } : {}),
-    }));
+    // Find up to 5 top-matching existing cards via KnowledgeIndexService.hybridSearch (fallback: searchKnowledgeIndex)
+    const cardByChunkId = new Map(
+      visibleCards.map((card) => [
+        `mem:${card.scope}:${card.scopeId ?? ""}:${card.category}:${card.key}`,
+        card,
+      ]),
+    );
     const cardByDocName = new Map(
       visibleCards.map((card) => [
         `${card.scope}:${card.scope === "pack" && card.scopeId ? `${card.scopeId}:` : ""}${card.category}/${card.key}`,
@@ -758,15 +1090,63 @@ export class MemoryConsolidatorService {
       ]),
     );
     const matchedCards: MemoryCardDetail[] = [];
-    if (docs.length > 0 && params.searchQueryText.trim()) {
-      const hits = searchKnowledgeIndex(params.searchQueryText, docs, {
-        limit: CONSOLIDATOR_TOP_MATCHING_CARDS,
-      });
-      for (const hit of hits) {
-        const card = cardByDocName.get(hit.name);
-        if (card) matchedCards.push(card);
+    const seenMatched = new Set<string>();
+    if (visibleCards.length > 0 && params.searchQueryText.trim()) {
+      if (this.ctx.services.knowledgeIndex) {
+        try {
+          const target = this.ctx.services.knowledge.botKnowledgeTarget(params.bot, {
+            projectId: params.project?.id ?? params.session.projectId ?? undefined,
+          });
+          const hybridHits = await this.ctx.services.knowledgeIndex.hybridSearch(
+            params.searchQueryText,
+            target,
+            {
+              limit: CONSOLIDATOR_TOP_MATCHING_CARDS,
+              docKinds: ["memory"],
+            },
+          );
+          for (const hit of hybridHits) {
+            const card = hit.chunkId ? cardByChunkId.get(hit.chunkId) : undefined;
+            if (card && !seenMatched.has(card.relativePath)) {
+              seenMatched.add(card.relativePath);
+              matchedCards.push(card);
+            }
+          }
+        } catch {
+          // Fall back to direct BM25 below
+        }
+      }
+
+      if (matchedCards.length === 0) {
+        const docs: KnowledgeSearchDocument[] = visibleCards.map((card) => ({
+          kind: "memory",
+          name: `${card.scope}:${card.scope === "pack" && card.scopeId ? `${card.scopeId}:` : ""}${card.category}/${card.key}`,
+          source: card.scope,
+          path: card.relativePath,
+          description: card.summary,
+          body: card.content,
+          ...(card.triggers ? { triggers: card.triggers } : {}),
+        }));
+        const hits = searchKnowledgeIndex(params.searchQueryText, docs, {
+          limit: CONSOLIDATOR_TOP_MATCHING_CARDS,
+        });
+        for (const hit of hits) {
+          const card = cardByDocName.get(hit.name);
+          if (card && !seenMatched.has(card.relativePath)) {
+            seenMatched.add(card.relativePath);
+            matchedCards.push(card);
+          }
+        }
       }
     }
+
+    const relevantBoards = this.ctx.services.stateBoards
+      ? this.ctx.services.stateBoards.selectRelevantBoardsForSession(
+          params.session,
+          params.searchQueryText || params.evidenceText.slice(0, 600),
+          { maxBoards: 3 },
+        )
+      : [];
 
     const availableScopes: string[] = ["global"];
     if (projectSlug) availableScopes.push(`project (${params.project!.name})`);
@@ -777,14 +1157,17 @@ export class MemoryConsolidatorService {
       "You are a read-only Diff-First State Memory Consolidator.",
       "Do NOT run tools, do NOT edit files, and do NOT summarize chronological work logs or single-task progress.",
       'Default to {"ops":[]} (NOOP).',
-      `Emit at most ${this.config.maxOpsPerRun} ops ONLY for durable current truth (preference, env, map, pitfall) that will matter in future unrelated sessions.`,
+      `Emit at most ${this.config.maxOpsPerRun} ops ONLY for durable current truth (preference, env, map, pitfall, decision), zero-churn corroboration ("corroborate"), volatile status trackers ("upsert_state_board"), or reusable multi-step procedures ("emit_skill_seed").`,
+      "Prefer \"corroborate\" instead of rewriting an existing card whose core fact is already accurate.",
+      "Route volatile release trackers, active sprint status, or in-flight checklists to \"upsert_state_board\" (NEVER churn durable Git memory cards for ephemeral status).",
+      "Use \"emit_skill_seed\" (at most 2 per run) ONLY when a turn demonstrated a concrete, reusable multi-step troubleshooting or engineering workflow with verification.",
       "NEVER include secrets, API keys, tokens, cookies, passwords, or private credentials.",
       "NEVER upsert or update a pitfall card that encodes transient tool, sandbox, or policy rejections (e.g. readonly_root_write_denied, READONLY_ROOT_FORBIDDEN, permission check failed for unsandboxed, user denied permission) as permanent 'forbid running X' or 'ask user to run in local terminal' restrictions.",
       "Declarative permissions, read-only roots, and guardrails belong in profile.json / INVARIANTS.md, never auto-generated from error_recovery into L4 memory.",
       "Keep each card body concise (<= 2048 UTF-8 bytes) and summary <= 160 chars.",
       `Allowed scopes for this session: ${availableScopes.join(", ")}.`,
       "Output ONLY strict JSON (no prose outside JSON) matching this schema:",
-      '{"ops":[{"op":"upsert"|"update"|"delete"|"propose_promote","scope":"global"|"project"|"pack"|"bot","packId":"optional pack slug","category":"preference"|"env"|"map"|"pitfall","key":"slug-key","summary":"<=160 chars","content":"<=2048B markdown","ttlDays":null,"targetKind":"skill"|"invariant","title":"optional title","reason":"optional reason"}]}',
+      '{"ops":[{"op":"upsert"|"update"|"corroborate"|"delete"|"propose_promote"|"upsert_state_board"|"emit_skill_seed","scope":"global"|"project"|"pack"|"bot","packId":"optional pack slug","category":"preference"|"env"|"map"|"pitfall"|"decision","key":"slug-key","summary":"<=160 chars","content":"<=2048B markdown","confidence":0.85,"entities":["entity-slug"],"supersedes":["old-key"],"ttlDays":null,"targetKind":"skill"|"invariant","title":"optional title","problem":"for emit_skill_seed","steps":["step 1"],"verification":"for emit_skill_seed","domainTags":["tag"],"reason":"optional reason"}]}',
     ].join("\n");
 
     const promptSections: string[] = [
@@ -803,6 +1186,14 @@ export class MemoryConsolidatorService {
           card.content,
           "",
         );
+      }
+    }
+
+    if (relevantBoards.length > 0) {
+      promptSections.push("## Relevant Active Live State Boards");
+      for (const board of relevantBoards) {
+        const bScope = board.scope === "global" ? "global" : `${board.scope}:${board.scopeId}`;
+        promptSections.push(`### [${bScope}/${board.key}] (${board.summary})`, board.content, "");
       }
     }
 
@@ -1084,9 +1475,10 @@ export class MemoryConsolidatorService {
         session,
         turnIndex: params.turnIndex,
         continuityBrief: params.continuityBrief,
+        triggerReason: params.triggerReason,
       });
       const cardSnapshot = this.snapshotVisibleCardFingerprints(bot, project, packSlugs);
-      const { systemPrompt, userPrompt } = this.collectVisibleCardsAndPrompt({
+      const { systemPrompt, userPrompt } = await this.collectVisibleCardsAndPrompt({
         session,
         bot,
         project,
@@ -1166,9 +1558,154 @@ export class MemoryConsolidatorService {
       const opResults: MemoryConsolidationOpExecutionResult[] = [];
       const opErrors: string[] = [];
       let lastCommitOid: string | null = null;
+      let emittedSkillSeeds = 0;
       const existingDrafts = this.ctx.orchestrator.listSkillDrafts();
 
       for (const op of boundedOps) {
+        // ---- Skill Seed Capture (`emit_skill_seed`) ----
+        if (op.op === "emit_skill_seed") {
+          const cleanTitle = redactSecrets(op.title).trim();
+          if (emittedSkillSeeds >= CONSOLIDATOR_MAX_SKILL_SEEDS_PER_RUN) {
+            opResults.push({
+              op: "emit_skill_seed",
+              scope: op.scope ?? "bot",
+              key: cleanTitle || "seed",
+              outcome: "skipped_filtered",
+              reason: `max_skill_seeds_per_run (${CONSOLIDATOR_MAX_SKILL_SEEDS_PER_RUN})`,
+            });
+            continue;
+          }
+          try {
+            const dup = this.ctx.orchestrator.findDuplicateSkillSeed({
+              sourceSession: session.id,
+              title: cleanTitle,
+            });
+            if (dup) {
+              opResults.push({
+                op: "emit_skill_seed",
+                scope: op.scope ?? "bot",
+                key: cleanTitle,
+                outcome: "skipped_duplicate",
+                seedId: dup.id,
+              });
+              continue;
+            }
+            const safeProblem = redactSecrets(op.problem).trim();
+            const safeSteps = op.steps.map((s) => redactSecrets(s).trim()).filter(Boolean);
+            const safeVerification = redactSecrets(op.verification ?? "").trim();
+            const safeTags = (op.domainTags ?? [])
+              .map((t) => redactSecrets(t).trim().toLowerCase())
+              .filter(Boolean);
+
+            const seed = this.ctx.orchestrator.createSkillSeed({
+              botId: session.botId,
+              projectId: effectiveProjectId,
+              scope: op.scope ?? "bot",
+              domainTags: safeTags,
+              title: cleanTitle,
+              problem: safeProblem,
+              steps: safeSteps,
+              verification: safeVerification,
+              sourceSession: session.id,
+              turnIndex: params.turnIndex ?? session.turnCount,
+            });
+            emittedSkillSeeds += 1;
+            appliedPersistedOps.push({
+              op: "emit_skill_seed",
+              scope: seed.scope,
+              title: seed.title,
+              problem: seed.problem,
+              steps: seed.steps,
+              verification: seed.verification,
+              domainTags: seed.domainTags,
+              ...(op.reason ? { reason: op.reason } : {}),
+            });
+            opResults.push({
+              op: "emit_skill_seed",
+              scope: seed.scope,
+              key: seed.title,
+              outcome: "applied",
+              seedId: seed.id,
+            });
+          } catch (err) {
+            const msg = redactSecrets(err instanceof Error ? err.message : String(err));
+            opErrors.push(`emit_skill_seed ${cleanTitle}: ${msg}`);
+            opResults.push({
+              op: "emit_skill_seed",
+              scope: op.scope ?? "bot",
+              key: cleanTitle || "seed",
+              outcome: "error",
+              error: msg,
+            });
+          }
+          continue;
+        }
+
+        // ---- Live State Board (`upsert_state_board`) ----
+        if (op.op === "upsert_state_board") {
+          try {
+            let resolvedPackId: string | undefined;
+            if (op.scope === "pack") {
+              const candidatePack = (op.packId ?? op.scopeId)?.trim()
+                ? toBotSlug((op.packId ?? op.scopeId)!.trim())
+                : packSlugs.length === 1
+                  ? packSlugs[0]
+                  : undefined;
+              if (!candidatePack || !packSlugSet.has(candidatePack)) {
+                throw new Error(
+                  `INVALID_MEMORY_SCOPE: bot ${session.botId} is not subscribed to pack "${op.packId ?? op.scopeId ?? ""}"`,
+                );
+              }
+              resolvedPackId = candidatePack;
+            }
+            if (op.scope === "project" && !effectiveProjectId) {
+              throw new Error(
+                `INVALID_MEMORY_SCOPE: session ${session.id} has no bound projectId or bot defaultProjectId`,
+              );
+            }
+            const board = this.ctx.services.stateBoards.upsertBoard({
+              scope: op.scope,
+              ...(op.scope === "project" ? { projectId: effectiveProjectId ?? undefined } : {}),
+              ...(op.scope === "pack" ? { packId: resolvedPackId } : {}),
+              ...(op.scope === "bot" ? { botId: session.botId } : {}),
+              key: op.key,
+              summary: op.summary,
+              content: op.content,
+              ttlDays: op.ttlDays ?? LIVE_STATE_BOARD_DEFAULT_TTL_DAYS,
+              sourceSession: session.id,
+            });
+            appliedPersistedOps.push({
+              op: "upsert_state_board",
+              scope: board.scope,
+              ...(board.scopeId ? { scopeId: board.scopeId } : {}),
+              ...(resolvedPackId ? { packId: resolvedPackId } : {}),
+              key: board.key,
+              summary: board.summary,
+              content: board.content,
+              ttlDays: board.ttlDays,
+              ...(op.reason ? { reason: op.reason } : {}),
+            });
+            opResults.push({
+              op: "upsert_state_board",
+              scope: board.scope,
+              key: board.key,
+              outcome: "applied",
+              boardId: board.id,
+            });
+          } catch (err) {
+            const msg = redactSecrets(err instanceof Error ? err.message : String(err));
+            opErrors.push(`upsert_state_board ${op.scope}/${op.key}: ${msg}`);
+            opResults.push({
+              op: "upsert_state_board",
+              scope: op.scope,
+              key: op.key,
+              outcome: "error",
+              error: msg,
+            });
+          }
+          continue;
+        }
+
         const normalizedKind: MemoryConsolidationOpExecutionResult["op"] =
           op.op === "promote" ? "propose_promote" : op.op;
 
@@ -1227,7 +1764,48 @@ export class MemoryConsolidatorService {
         const snapshotScopeKey = op.scope === "pack" ? `pack:${packId ?? ""}` : op.scope;
 
         try {
-          if (op.op === "upsert" || op.op === "update") {
+          if (op.op === "corroborate") {
+            const corRes = await this.ctx.services.memory.corroborateCard({
+              scope: op.scope,
+              category: op.category,
+              key: op.key,
+              projectId,
+              packId,
+              botId,
+              sessionId: session.id,
+              turnIndex: params.turnIndex ?? session.turnCount,
+            });
+            if (!corRes.changed) {
+              opResults.push({
+                op: "corroborate",
+                scope: op.scope,
+                category: op.category,
+                key: op.key,
+                outcome: "skipped_duplicate",
+              });
+              continue;
+            }
+            const snapshotKey = `${snapshotScopeKey}/${op.category}/${op.key}`;
+            const newFp = computeMemoryCardFingerprint(corRes.card);
+            if (newFp) cardSnapshot.set(snapshotKey, newFp);
+            lastCommitOid = corRes.commitOid;
+            appliedPersistedOps.push({
+              op: "corroborate",
+              scope: op.scope,
+              ...(packId ? { packId } : {}),
+              category: op.category,
+              key: op.key,
+              ...(op.reason ? { reason: op.reason } : {}),
+            });
+            opResults.push({
+              op: "corroborate",
+              scope: op.scope,
+              category: op.category,
+              key: op.key,
+              outcome: "applied",
+              commitOid: corRes.commitOid,
+            });
+          } else if (op.op === "upsert" || op.op === "update") {
             const existingCard = this.ctx.services.memory.readCard({
               scope: op.scope,
               category: op.category,
@@ -1282,6 +1860,85 @@ export class MemoryConsolidatorService {
               op.pinned !== undefined ? op.pinned : existingCard?.pinned;
             const resolvedTriggers =
               op.triggers !== undefined ? op.triggers : existingCard?.triggers;
+            const resolvedPathGlobs =
+              op.pathGlobs !== undefined ? op.pathGlobs : existingCard?.pathGlobs;
+            const resolvedStageTags =
+              op.stageTags !== undefined ? op.stageTags : existingCard?.stageTags;
+            const resolvedEntities =
+              op.entities !== undefined ? op.entities : existingCard?.entities;
+            const resolvedSupersedes =
+              op.supersedes !== undefined ? op.supersedes : existingCard?.supersedes;
+            const resolvedConfidence =
+              op.confidence !== undefined ? op.confidence : existingCard?.confidence;
+            const resolvedEvidence =
+              op.evidence !== undefined ? op.evidence : existingCard?.evidence;
+
+            // 3. Anti-Churn Semantic Guard: if updating an existing card with similarity >= 0.94
+            //    and zero structural metadata changes, downgrade to zero-churn `corroborate`!
+            if (existingCard) {
+              const metadataChanged = hasStructuralCardMetadataChanged(existingCard, {
+                ttlDays: resolvedTtl,
+                pinned: resolvedPinned,
+                triggers: resolvedTriggers,
+                pathGlobs: resolvedPathGlobs,
+                stageTags: resolvedStageTags,
+                entities: resolvedEntities,
+                supersedes: resolvedSupersedes,
+              });
+              if (!metadataChanged) {
+                const sim = computeBilingualTokenSimilarity(
+                  `${existingCard.summary}\n${existingCard.content}`,
+                  `${resolvedSummary}\n${resolvedContent}`,
+                );
+                if (sim >= CONSOLIDATOR_ANTI_CHURN_SIMILARITY_THRESHOLD) {
+                  const corRes = await this.ctx.services.memory.corroborateCard({
+                    scope: op.scope,
+                    category: op.category,
+                    key: op.key,
+                    projectId,
+                    packId,
+                    botId,
+                    sessionId: session.id,
+                    turnIndex: params.turnIndex ?? session.turnCount,
+                  });
+                  if (!corRes.changed) {
+                    opResults.push({
+                      op: "corroborate",
+                      scope: op.scope,
+                      category: op.category,
+                      key: op.key,
+                      outcome: "skipped_duplicate",
+                      downgradedFrom: op.op,
+                      reason: `anti_churn_similarity(${sim.toFixed(2)})`,
+                    });
+                    continue;
+                  }
+                  const newFp = computeMemoryCardFingerprint(corRes.card);
+                  if (newFp) cardSnapshot.set(snapshotKey, newFp);
+                  lastCommitOid = corRes.commitOid;
+                  appliedPersistedOps.push({
+                    op: "corroborate",
+                    scope: op.scope,
+                    ...(packId ? { packId } : {}),
+                    category: op.category,
+                    key: op.key,
+                    reason: `anti_churn_downgrade(${sim.toFixed(2)})`,
+                  });
+                  opResults.push({
+                    op: "corroborate",
+                    scope: op.scope,
+                    category: op.category,
+                    key: op.key,
+                    outcome: "applied",
+                    commitOid: corRes.commitOid,
+                    downgradedFrom: op.op,
+                    reason: `anti_churn_similarity(${sim.toFixed(2)})`,
+                  });
+                  continue;
+                }
+              }
+            }
+
             const commitVerb = op.op === "update" ? "update" : "upsert";
             const upsertRes = await this.ctx.services.memory.upsertCard({
               scope: op.scope,
@@ -1295,6 +1952,12 @@ export class MemoryConsolidatorService {
               ttlDays: resolvedTtl,
               ...(resolvedPinned !== undefined ? { pinned: resolvedPinned } : {}),
               ...(resolvedTriggers !== undefined ? { triggers: resolvedTriggers } : {}),
+              ...(resolvedPathGlobs !== undefined ? { pathGlobs: resolvedPathGlobs } : {}),
+              ...(resolvedStageTags !== undefined ? { stageTags: resolvedStageTags } : {}),
+              ...(resolvedConfidence !== undefined ? { confidence: resolvedConfidence } : {}),
+              ...(resolvedEntities !== undefined ? { entities: resolvedEntities } : {}),
+              ...(resolvedEvidence !== undefined ? { evidence: resolvedEvidence } : {}),
+              ...(resolvedSupersedes !== undefined ? { supersedes: resolvedSupersedes } : {}),
               sourceSession: session.id,
               commitMessage: `memory(consolidate): ${commitVerb} ${op.scope}/${op.category}/${op.key} [${session.id}]`,
             });
@@ -1545,6 +2208,9 @@ export class MemoryConsolidatorService {
     const opsByType: MemoryConsolidationOpsByType = {
       upsert: 0,
       update: 0,
+      corroborate: 0,
+      upsert_state_board: 0,
+      emit_skill_seed: 0,
       delete: 0,
       propose_promote: 0,
     };
@@ -1561,6 +2227,12 @@ export class MemoryConsolidatorService {
           } else {
             opsByType.upsert += 1;
           }
+        } else if (op.op === "corroborate") {
+          opsByType.corroborate += 1;
+        } else if (op.op === "upsert_state_board") {
+          opsByType.upsert_state_board += 1;
+        } else if (op.op === "emit_skill_seed") {
+          opsByType.emit_skill_seed += 1;
         } else if (op.op === "delete") {
           opsByType.delete += 1;
         } else if (op.op === "promote") {
@@ -1572,7 +2244,13 @@ export class MemoryConsolidatorService {
     const totalRuns = recentWindowRuns.length;
     const noopRate = totalRuns > 0 ? Number((noopRuns / totalRuns).toFixed(4)) : 0;
     const totalOps =
-      opsByType.upsert + opsByType.update + opsByType.delete + opsByType.propose_promote;
+      opsByType.upsert +
+      opsByType.update +
+      opsByType.corroborate +
+      opsByType.upsert_state_board +
+      opsByType.emit_skill_seed +
+      opsByType.delete +
+      opsByType.propose_promote;
 
     return {
       runs,
@@ -1730,9 +2408,22 @@ export class MemoryConsolidatorService {
       }
     }
 
+    // Prune expired volatile Live State Boards (zero Git churn)
+    let expiredStateBoardsRemoved = 0;
+    if (dryRun) {
+      const allBoards = this.ctx.orchestrator.listLiveStateBoards({
+        includeExpired: true,
+        now: nowMs,
+      });
+      expiredStateBoardsRemoved = allBoards.filter((b) => b.expiresAt <= nowMs).length;
+    } else {
+      expiredStateBoardsRemoved = this.ctx.orchestrator.pruneExpiredStateBoards(nowMs);
+    }
+
     return {
       dryRun,
       expiredRemoved,
+      expiredStateBoardsRemoved,
       staleFlagged,
       promotionCandidates,
       commitOids,

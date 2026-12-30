@@ -1467,8 +1467,8 @@ export interface KnowledgeDiagnosticsResult {
   combinedInvariantsWarnings?: KnowledgeCombinedInvariantsWarning[];
 }
 
-export type MemoryCardScope = "global" | "project" | "bot";
-export type MemoryCardCategory = "preference" | "env" | "map" | "pitfall";
+export type MemoryCardScope = "global" | "project" | "pack" | "bot";
+export type MemoryCardCategory = "preference" | "env" | "map" | "pitfall" | "decision";
 
 export interface MemoryCardRecord {
   scope: MemoryCardScope;

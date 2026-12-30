@@ -135,7 +135,7 @@ export const MEMORY_CARD_SCOPES = ["global", "project", "pack", "bot"] as const;
 export const MemoryCardScopeSchema = z.enum(MEMORY_CARD_SCOPES);
 export type MemoryCardScope = z.infer<typeof MemoryCardScopeSchema>;
 
-export const MEMORY_CARD_CATEGORIES = ["preference", "env", "map", "pitfall"] as const;
+export const MEMORY_CARD_CATEGORIES = ["preference", "env", "map", "pitfall", "decision"] as const;
 export const MemoryCardCategorySchema = z.enum(MEMORY_CARD_CATEGORIES);
 export type MemoryCardCategory = z.infer<typeof MemoryCardCategorySchema>;
 
@@ -999,6 +999,10 @@ export const MEMORY_CARD_KEY_REGEX = MemoryCardKeyRegex;
 export const MEMORY_CARD_MAX_BODY_BYTES = 2048;
 export const MEMORY_CARD_MAX_SUMMARY_CHARS = 160;
 export const MEMORY_CARD_DEFAULT_STALE_DAYS = 60;
+export const MEMORY_CARD_DEFAULT_CONFIDENCE = 0.85;
+export const MEMORY_CARD_MAX_ENTITIES = 16;
+export const MEMORY_CARD_MAX_EVIDENCE = 10;
+export const MEMORY_CARD_MAX_SUPERSEDES = 8;
 export const MEMORY_L4_INDEX_MAX_BYTES = 3072;
 export const MEMORY_CARD_MAX_PATH_GLOBS = 16;
 export const MEMORY_CARD_MAX_STAGE_TAGS = 8;
@@ -1006,6 +1010,134 @@ export const MEMORY_CARD_MAX_TRIGGER_ITEMS = 16;
 export const MEMORY_CARD_MAX_ERROR_REGEX = 8;
 export const MEMORY_CARD_TRIGGER_MAX_CHARS = 128;
 export const MEMORY_CARD_STAGE_TAG_REGEX = /^[a-z0-9][a-z0-9._-]{0,31}$/;
+
+export const MemoryCardEntitySchema = z.string().trim().min(1).max(64);
+export const MemoryCardEntitiesSchema = z
+  .array(MemoryCardEntitySchema)
+  .max(MEMORY_CARD_MAX_ENTITIES);
+
+export const MemoryCardEvidenceEntrySchema = z.object({
+  session: z.string().min(1).max(128),
+  date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "evidence.date must be YYYY-MM-DD"),
+  turn: z.number().int().nonnegative().optional(),
+});
+export type MemoryCardEvidenceEntry = z.infer<typeof MemoryCardEvidenceEntrySchema>;
+
+export const MemoryCardEvidenceSchema = z
+  .array(MemoryCardEvidenceEntrySchema)
+  .max(MEMORY_CARD_MAX_EVIDENCE);
+
+export const MemoryCardSupersedesSchema = z
+  .array(z.string().trim().min(1).max(128))
+  .max(MEMORY_CARD_MAX_SUPERSEDES);
+
+export const LIVE_STATE_BOARD_MAX_SUMMARY_CHARS = 160;
+export const LIVE_STATE_BOARD_MAX_CONTENT_BYTES = 4096;
+export const LIVE_STATE_BOARD_DEFAULT_TTL_DAYS = 14;
+
+export const LiveStateBoardSchema = z.object({
+  id: z.string().min(1),
+  scope: MemoryCardScopeSchema,
+  scopeId: z.string().default(""),
+  key: z.string().regex(MemoryCardKeyRegex, "State board key must match ^[a-z0-9][a-z0-9._-]{1,63}$"),
+  summary: z.string().trim().min(1).max(LIVE_STATE_BOARD_MAX_SUMMARY_CHARS),
+  content: z.string(),
+  ttlDays: z.number().int().min(1).max(365).default(LIVE_STATE_BOARD_DEFAULT_TTL_DAYS),
+  expiresAt: z.number().int().positive(),
+  sourceSession: z.string().nullable().optional(),
+  updatedAt: z.number().int().positive(),
+});
+export type LiveStateBoard = z.infer<typeof LiveStateBoardSchema>;
+
+export const LiveStateBoardUpsertInputSchema = z.object({
+  scope: MemoryCardScopeSchema,
+  scopeId: z.string().trim().max(128).optional(),
+  projectId: z.string().trim().min(1).optional(),
+  packId: z.string().trim().min(1).optional(),
+  botId: z.string().trim().min(1).optional(),
+  key: z.string().regex(MemoryCardKeyRegex, "State board key must match ^[a-z0-9][a-z0-9._-]{1,63}$"),
+  summary: z.string().trim().min(1).max(LIVE_STATE_BOARD_MAX_SUMMARY_CHARS),
+  content: z.string().min(1),
+  ttlDays: z.number().int().min(1).max(365).optional().default(LIVE_STATE_BOARD_DEFAULT_TTL_DAYS),
+  sourceSession: z.string().trim().min(1).max(128).optional(),
+});
+export type LiveStateBoardUpsertInput = z.infer<typeof LiveStateBoardUpsertInputSchema>;
+
+export const LiveStateBoardListResponseSchema = z.object({
+  boards: z.array(LiveStateBoardSchema),
+});
+export type LiveStateBoardListResponse = z.infer<typeof LiveStateBoardListResponseSchema>;
+
+export const SkillSeedStatusSchema = z.enum(["open", "clustered", "synthesized", "dismissed"]);
+export type SkillSeedStatus = z.infer<typeof SkillSeedStatusSchema>;
+
+export const SkillSeedSchema = z.object({
+  id: z.string().min(1),
+  botId: z.string().nullable().optional(),
+  projectId: z.string().nullable().optional(),
+  scope: z.string().min(1).default("bot"),
+  domainTags: z.array(z.string().trim().min(1).max(64)).max(16).default([]),
+  title: z.string().trim().min(1).max(160),
+  problem: z.string().trim().min(1).max(1000),
+  steps: z.array(z.string().trim().min(1).max(400)).min(1).max(20),
+  verification: z.string().max(1000).default(""),
+  sourceSession: z.string().min(1),
+  turnIndex: z.number().int().nonnegative().nullable().optional(),
+  status: SkillSeedStatusSchema.default("open"),
+  clusterId: z.string().nullable().optional(),
+  createdAt: z.number().int().positive(),
+  updatedAt: z.number().int().positive(),
+});
+export type SkillSeed = z.infer<typeof SkillSeedSchema>;
+
+export const SkillSeedCreateInputSchema = z.object({
+  botId: z.string().trim().min(1).nullable().optional(),
+  projectId: z.string().trim().min(1).nullable().optional(),
+  scope: z.string().trim().min(1).optional().default("bot"),
+  domainTags: z.array(z.string().trim().min(1).max(64)).max(16).optional().default([]),
+  title: z.string().trim().min(1).max(160),
+  problem: z.string().trim().min(1).max(1000),
+  steps: z.array(z.string().trim().min(1).max(400)).min(1).max(20),
+  verification: z.string().max(1000).optional().default(""),
+  sourceSession: z.string().trim().min(1).max(128),
+  turnIndex: z.number().int().nonnegative().nullable().optional(),
+});
+export type SkillSeedCreateInput = z.infer<typeof SkillSeedCreateInputSchema>;
+
+export const KnowledgeEmbeddingProviderSchema = z.enum(["none", "openai_compat", "ollama"]);
+export type KnowledgeEmbeddingProvider = z.infer<typeof KnowledgeEmbeddingProviderSchema>;
+
+export const DEFAULT_KNOWLEDGE_EMBEDDING_CONFIG = {
+  provider: "none" as const,
+  timeoutMs: 4000,
+};
+
+export const KnowledgeEmbeddingConfigSchema = z.object({
+  provider: KnowledgeEmbeddingProviderSchema.default(DEFAULT_KNOWLEDGE_EMBEDDING_CONFIG.provider),
+  baseUrl: z.string().trim().min(1).optional(),
+  model: z.string().trim().min(1).optional(),
+  apiKeyEnv: z.string().trim().min(1).optional(),
+  tokenFile: z.string().trim().min(1).optional(),
+  timeoutMs: z.number().int().min(100).max(30_000).default(DEFAULT_KNOWLEDGE_EMBEDDING_CONFIG.timeoutMs),
+  dimensions: z.number().int().min(1).max(8192).optional(),
+});
+export type KnowledgeEmbeddingConfig = z.infer<typeof KnowledgeEmbeddingConfigSchema>;
+
+export const DEFAULT_KNOWLEDGE_SEARCH_CONFIG = {
+  embedding: { ...DEFAULT_KNOWLEDGE_EMBEDDING_CONFIG },
+  aliasGroups: [] as string[][],
+};
+
+export const KnowledgeSearchConfigSchema = z.object({
+  embedding: KnowledgeEmbeddingConfigSchema.default(() => ({
+    ...DEFAULT_KNOWLEDGE_EMBEDDING_CONFIG,
+  })),
+  aliasGroups: z
+    .array(z.array(z.string().trim().min(1).max(48)).min(2).max(12))
+    .max(64)
+    .default([]),
+});
+export type KnowledgeSearchConfig = z.infer<typeof KnowledgeSearchConfigSchema>;
 
 export const MemoryCardPathGlobsSchema = z
   .array(MemoryCardPathGlobSchema)
@@ -1076,6 +1208,8 @@ export const DEFAULT_MEMORY_CONSOLIDATOR_CONFIG = {
   timeoutMs: 30_000,
   maxOpsPerRun: 8,
   dailyGcCron: "0 4 * * *",
+  minSignalScore: 3,
+  sessionCooldownMs: 60_000,
 } as const;
 
 export const MemoryConsolidatorConfigSchema = z.object({
@@ -1086,6 +1220,8 @@ export const MemoryConsolidatorConfigSchema = z.object({
   timeoutMs: z.number().int().min(1000).max(300_000).default(DEFAULT_MEMORY_CONSOLIDATOR_CONFIG.timeoutMs),
   maxOpsPerRun: z.number().int().min(1).max(50).default(DEFAULT_MEMORY_CONSOLIDATOR_CONFIG.maxOpsPerRun),
   dailyGcCron: z.string().trim().min(1).default(DEFAULT_MEMORY_CONSOLIDATOR_CONFIG.dailyGcCron),
+  minSignalScore: z.number().int().min(1).max(20).default(DEFAULT_MEMORY_CONSOLIDATOR_CONFIG.minSignalScore),
+  sessionCooldownMs: z.number().int().min(0).max(3_600_000).default(DEFAULT_MEMORY_CONSOLIDATOR_CONFIG.sessionCooldownMs),
 });
 export type MemoryConsolidatorConfig = z.infer<typeof MemoryConsolidatorConfigSchema>;
 
@@ -1120,6 +1256,10 @@ export const MemoryCardRecordSchema = z.object({
   triggers: MemoryCardTriggersSchema.optional(),
   pathGlobs: MemoryCardPathGlobsSchema.optional(),
   stageTags: MemoryCardStageTagsSchema.optional(),
+  confidence: z.number().min(0).max(1).optional(),
+  entities: MemoryCardEntitiesSchema.optional(),
+  evidence: MemoryCardEvidenceSchema.optional(),
+  supersedes: MemoryCardSupersedesSchema.optional(),
 });
 export type MemoryCardRecord = z.infer<typeof MemoryCardRecordSchema>;
 
@@ -1145,6 +1285,10 @@ export const MemoryCardUpsertInputSchema = z.object({
   triggers: MemoryCardTriggersSchema.optional(),
   pathGlobs: MemoryCardPathGlobsSchema.optional(),
   stageTags: MemoryCardStageTagsSchema.optional(),
+  confidence: z.number().min(0).max(1).optional(),
+  entities: MemoryCardEntitiesSchema.optional(),
+  evidence: MemoryCardEvidenceSchema.optional(),
+  supersedes: MemoryCardSupersedesSchema.optional(),
 });
 export type MemoryCardUpsertInput = z.infer<typeof MemoryCardUpsertInputSchema>;
 
@@ -1201,6 +1345,39 @@ export const MemoryConsolidationOpSchema = z.discriminatedUnion("op", [
     triggers: MemoryCardTriggersSchema.optional(),
     pathGlobs: MemoryCardPathGlobsSchema.optional(),
     stageTags: MemoryCardStageTagsSchema.optional(),
+    confidence: z.number().min(0).max(1).optional(),
+    entities: MemoryCardEntitiesSchema.optional(),
+    evidence: MemoryCardEvidenceSchema.optional(),
+    supersedes: MemoryCardSupersedesSchema.optional(),
+    reason: z.string().trim().max(240).optional(),
+  }),
+  z.object({
+    op: z.literal("corroborate"),
+    scope: MemoryCardScopeSchema,
+    packId: z.string().trim().min(1).optional(),
+    category: MemoryCardCategorySchema,
+    key: z.string().regex(MemoryCardKeyRegex),
+    reason: z.string().trim().max(240).optional(),
+  }),
+  z.object({
+    op: z.literal("upsert_state_board"),
+    scope: MemoryCardScopeSchema,
+    scopeId: z.string().trim().max(128).optional(),
+    packId: z.string().trim().min(1).optional(),
+    key: z.string().regex(MemoryCardKeyRegex),
+    summary: z.string().trim().min(1).max(LIVE_STATE_BOARD_MAX_SUMMARY_CHARS),
+    content: z.string().min(1),
+    ttlDays: z.number().int().min(1).max(365).optional(),
+    reason: z.string().trim().max(240).optional(),
+  }),
+  z.object({
+    op: z.literal("emit_skill_seed"),
+    scope: z.string().trim().min(1).optional().default("bot"),
+    title: z.string().trim().min(1).max(160),
+    problem: z.string().trim().min(1).max(1000),
+    steps: z.array(z.string().trim().min(1).max(400)).min(1).max(20),
+    verification: z.string().max(1000).optional().default(""),
+    domainTags: z.array(z.string().trim().min(1).max(64)).max(16).optional().default([]),
     reason: z.string().trim().max(240).optional(),
   }),
   z.object({

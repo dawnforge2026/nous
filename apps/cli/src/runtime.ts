@@ -101,6 +101,8 @@ export async function startHubRuntime(opts: StartHubRuntimeOptions = {}) {
     memoryQuotas: profileCfg?.knowledge.memory?.quotas,
     memoryEnabled: profileCfg?.knowledge.memory?.enabled,
     memoryConsolidator: profileCfg?.knowledge.memory?.consolidator,
+    knowledgeSearch: profileCfg?.knowledge.search,
+    knowledgeEmbeddingCredentials: credentials,
     nonOwnerMode: profileCfg?.channels.nonOwnerMode,
     channelRoutes: profileCfg?.channels.routes,
     mcpServers: profileCfg?.hub.mcpServers,
