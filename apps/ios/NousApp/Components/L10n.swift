@@ -111,6 +111,7 @@ enum L10n {
     static func effortLevel(_ raw: String) -> String {
         switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
         case "", "default", "auto": return t("Default", "默认")
+        case "off", "none": return t("Off", "关闭")
         case "minimal": return t("Minimal", "极简")
         case "low": return t("Low", "低")
         case "medium": return t("Medium", "中")

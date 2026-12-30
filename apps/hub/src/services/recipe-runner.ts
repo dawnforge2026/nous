@@ -1326,6 +1326,14 @@ export class RecipeRunnerService {
     const inheritWorktree =
       Boolean(run.sharedWorktreePath?.trim()) && stageDef.worktreePolicy !== "readonly_main";
     const resolvedNodeId = stageDef.nodeId?.trim() || bot.defaultNodeId;
+    const targetProvider = stageDef.provider?.trim() || bot.defaultProvider;
+    const targetModel = stageDef.model?.trim() || bot.defaultModel;
+    const clampedEffort = this.ctx.services.turnLifecycle.clampEffortForModel({
+      nodeId: resolvedNodeId,
+      provider: targetProvider,
+      model: targetModel,
+      effort: stageDef.effort ?? bot.defaultEffort,
+    });
 
     const stageSession = this.ctx.orchestrator.createSession({
       botId: bot.id,
@@ -1335,7 +1343,7 @@ export class RecipeRunnerService {
       contextMode: stageDef.contextMode ?? "standard",
       ...(stageDef.provider?.trim() ? { provider: stageDef.provider.trim() } : {}),
       ...(stageDef.model?.trim() ? { model: stageDef.model.trim() } : {}),
-      ...(stageDef.effort ? { effort: stageDef.effort } : {}),
+      effort: clampedEffort,
       ...(inheritWorktree && run.sharedWorktreeId ? { worktreeId: run.sharedWorktreeId } : {}),
       ...(inheritWorktree && run.sharedWorktreePath
         ? { worktreePath: run.sharedWorktreePath }

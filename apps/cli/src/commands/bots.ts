@@ -17,7 +17,15 @@ import {
 } from "../cli-helpers.js";
 import { normalizeRemotePathInput } from "../profile-lite.js";
 
-const VALID_FALLBACK_EFFORTS = new Set<EffortLevel>(["low", "medium", "high", "xhigh", "max"]);
+const VALID_FALLBACK_EFFORTS = new Set<EffortLevel>([
+  "off",
+  "minimal",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+]);
 
 function validateFallbackProviderTarget(raw: unknown, fallbackPriority: number): FallbackProviderTarget {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
@@ -34,7 +42,7 @@ function validateFallbackProviderTarget(raw: unknown, fallbackPriority: number):
     const rawEffort = String(obj.effort).trim();
     if (!VALID_FALLBACK_EFFORTS.has(rawEffort as EffortLevel)) {
       throw new Error(
-        `Invalid effort "${rawEffort}": expected low|medium|high|xhigh|max`,
+        `Invalid effort "${rawEffort}": expected off|minimal|low|medium|high|xhigh|max`,
       );
     }
     effort = rawEffort as EffortLevel;
@@ -54,6 +62,9 @@ function validateFallbackProviderTarget(raw: unknown, fallbackPriority: number):
 /**
  * Parses `--fallback-providers` input accepting either a JSON array of
  * `{ provider, model, effort?, priority? }` or comma-separated `provider:model[:effort]` entries.
+ * Preserves colon-containing model IDs (e.g. `ollama/qwen2.5:32b`, `openrouter/model:free`)
+ * by splitting only the leading provider token from the left and checking whether the trailing
+ * `:` segment is a valid canonical `EffortLevel`.
  */
 export function parseFallbackProvidersOption(raw: string): FallbackProviderTarget[] | null {
   const trimmed = raw.trim();
@@ -70,13 +81,30 @@ export function parseFallbackProvidersOption(raw: string): FallbackProviderTarge
     .map((s) => s.trim())
     .filter(Boolean);
   return items.map((entry, idx) => {
-    const parts = entry.split(":").map((p) => p.trim());
-    if (parts.length < 2 || !parts[0] || !parts[1]) {
+    const firstColon = entry.indexOf(":");
+    if (firstColon <= 0) {
       throw new Error(
         `Invalid fallback provider entry "${entry}": expected "provider:model" or "provider:model:effort"`,
       );
     }
-    const [provider, model, rawEffort] = parts;
+    const provider = entry.slice(0, firstColon).trim();
+    const rest = entry.slice(firstColon + 1).trim();
+    if (!provider || !rest) {
+      throw new Error(
+        `Invalid fallback provider entry "${entry}": expected "provider:model" or "provider:model:effort"`,
+      );
+    }
+    let model = rest;
+    let rawEffort: string | undefined;
+    const lastColon = rest.lastIndexOf(":");
+    if (lastColon > 0) {
+      const candidateEffort = rest.slice(lastColon + 1).trim();
+      const candidateModel = rest.slice(0, lastColon).trim();
+      if (candidateModel && VALID_FALLBACK_EFFORTS.has(candidateEffort as EffortLevel)) {
+        model = candidateModel;
+        rawEffort = candidateEffort;
+      }
+    }
     return validateFallbackProviderTarget(
       {
         provider,
@@ -208,7 +236,7 @@ export function registerBotsCommands(ctx: CliContext): void {
       "--tool-groups <csv>",
       "Comma-separated MCP tool groups or presets (all|coordinator|coder|ops-cua|readonly; core,delegation,workstream,git,browser,computer,channel,scheduling,decisions)",
     )
-    .option("--effort <effort>", "low|medium|high|xhigh|max", "medium")
+    .option("--effort <effort>", "off|minimal|low|medium|high|xhigh|max", "medium")
     .option("--policy <level>", "L0|L1 (Plan B: L0 read-only; L1 read/write with L2 approval; legacy L2 maps to L1)", "L1")
     .option("--acp-policy <policy>", "auto_l1|strict_ask|bypass (local ACP only; never overrides L0 or Hub L2)")
     .option(
@@ -325,7 +353,7 @@ export function registerBotsCommands(ctx: CliContext): void {
     .option("--node <nodeId>")
     .option("--provider <provider>")
     .option("--model <model>")
-    .option("--effort <effort>", "low|medium|high|xhigh|max")
+    .option("--effort <effort>", "off|minimal|low|medium|high|xhigh|max")
     .option("--policy <level>", "L0|L1 (Plan B: L0 read-only; L1 read/write with L2 approval; legacy L2 maps to L1)")
     .option("--acp-policy <policy>", "auto_l1|strict_ask|bypass|clear (local ACP only; never overrides L0 or Hub L2)")
     .option("--home <dir>")
