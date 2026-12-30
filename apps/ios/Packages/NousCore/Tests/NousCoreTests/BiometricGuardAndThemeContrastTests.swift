@@ -49,6 +49,56 @@ final class BiometricGuardAndThemeContrastTests: XCTestCase {
         XCTAssertEqual(BiometricGuard.classifyError(generic), .failed("Sensor hardware fault"))
     }
 
+    func testBiometricGuardSkipsLAContextUnderUnitTestsWhilePreservingProductionAndCustomEvaluators() async {
+        // Active XCTest host runtime must be detected
+        XCTAssertTrue(BiometricGuard.isRunningUnderUnitTests())
+
+        // Explicit unit-test detection signals (both Xcode env var and XCTestCase class presence)
+        XCTAssertTrue(
+            BiometricGuard.isRunningUnderUnitTests(
+                environment: ["XCTestConfigurationFilePath": "/tmp/test.xctestconfiguration"],
+                hasXCTestClass: false
+            )
+        )
+        XCTAssertTrue(
+            BiometricGuard.isRunningUnderUnitTests(
+                environment: [:],
+                hasXCTestClass: true
+            )
+        )
+
+        // Production iOS device conditions (no XCTest env var and no XCTestCase class) must return false
+        XCTAssertFalse(
+            BiometricGuard.isRunningUnderUnitTests(
+                environment: [:],
+                hasXCTestClass: false
+            )
+        )
+        XCTAssertFalse(
+            BiometricGuard.isRunningUnderUnitTests(
+                environment: ["XCTestConfigurationFilePath": ""],
+                hasXCTestClass: false
+            )
+        )
+
+        // Default BiometricGuard() (customEvaluator == nil) returns .unavailableFallbackAllowed without prompting LAContext
+        let defaultGuard = BiometricGuard()
+        let fallbackResult = await defaultGuard.authorizeHardL2Approval(reason: "Verify XCTest non-interactive guard")
+        XCTAssertEqual(fallbackResult, .unavailableFallbackAllowed)
+        XCTAssertTrue(fallbackResult.isAuthorized)
+
+        // Custom evaluators always take precedence even when running under XCTest
+        let cancelledGuard = BiometricGuard { _ in .cancelled }
+        let cancelResult = await cancelledGuard.authorizeHardL2Approval(reason: "Verify custom evaluator precedence")
+        XCTAssertEqual(cancelResult, .cancelled)
+        XCTAssertFalse(cancelResult.isAuthorized)
+
+        let authenticatedGuard = BiometricGuard { _ in .authenticated }
+        let authResult = await authenticatedGuard.authorizeHardL2Approval(reason: "Verify custom evaluator authenticated")
+        XCTAssertEqual(authResult, .authenticated)
+        XCTAssertTrue(authResult.isAuthorized)
+    }
+
     func testSyncEngineResolveApprovalDistinguishesCancelledVsBiometricFailure() async throws {
         let keychain = KeychainStore(backing: InMemoryKeychainBacking())
         let cache = EncryptedCacheStore(keychain: keychain)

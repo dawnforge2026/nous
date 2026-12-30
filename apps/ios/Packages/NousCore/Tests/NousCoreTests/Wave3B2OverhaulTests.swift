@@ -244,6 +244,7 @@ final class Wave3B2OverhaulTests: XCTestCase {
         defer { defaults.removePersistentDomain(forName: suiteName) }
         let store = MultiHubStore(
             keychain: KeychainStore(backing: InMemoryKeychainBacking()),
+            biometricGuard: BiometricGuard { _ in .authenticated },
             userDefaults: defaults
         )
         store.loadShowcaseState(
@@ -288,5 +289,71 @@ final class Wave3B2OverhaulTests: XCTestCase {
         XCTAssertEqual(res.commit.branch, "feat/ios-wave3b2-overhaul")
         XCTAssertEqual(res.push.remote, "origin")
         XCTAssertEqual(res.push.branch, "feat/ios-wave3b2-overhaul")
+    }
+
+    @MainActor
+    func testWorktreeCommitAndPushRejectsWhenBiometricGuardCancelsOrFails() async {
+        let suiteName = "Wave3B2OverhaulTests.bio.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let cancelledStore = MultiHubStore(
+            keychain: KeychainStore(backing: InMemoryKeychainBacking()),
+            biometricGuard: BiometricGuard { _ in .cancelled },
+            userDefaults: defaults
+        )
+        cancelledStore.loadShowcaseState(
+            hubs: [],
+            activeHubId: nil,
+            connectionStatus: ConnectionStatus(badge: .directLan),
+            snapshot: CachedHubSnapshot(),
+            eventsBySessionId: [:]
+        )
+        XCTAssertTrue(cancelledStore.requireFaceIdForHardL2)
+
+        do {
+            _ = try await cancelledStore.commitAndPushWorktree(
+                nodeId: "node_mac_studio",
+                worktreePath: "/workspace/nous",
+                message: "feat(ios): guarded commit",
+                branch: "feat/ios-biometric-guard"
+            )
+            XCTFail("Expected WorktreeShipError.biometricCancelled when BiometricGuard cancels")
+        } catch let err as WorktreeShipError {
+            if case .biometricCancelled(let detail) = err {
+                XCTAssertFalse(detail.isEmpty)
+            } else {
+                XCTFail("Expected .biometricCancelled, got \(err)")
+            }
+        } catch {
+            XCTFail("Unexpected error: \(error)")
+        }
+
+        let failedStore = MultiHubStore(
+            keychain: KeychainStore(backing: InMemoryKeychainBacking()),
+            biometricGuard: BiometricGuard { _ in .failed("Biometry locked out") },
+            userDefaults: defaults
+        )
+        failedStore.loadShowcaseState(
+            hubs: [],
+            activeHubId: nil,
+            connectionStatus: ConnectionStatus(badge: .directLan),
+            snapshot: CachedHubSnapshot(),
+            eventsBySessionId: [:]
+        )
+
+        do {
+            _ = try await failedStore.commitAndPushWorktree(
+                nodeId: "node_mac_studio",
+                worktreePath: "/workspace/nous",
+                message: "feat(ios): guarded commit",
+                branch: "feat/ios-biometric-guard"
+            )
+            XCTFail("Expected WorktreeShipError.biometricCancelled when BiometricGuard fails")
+        } catch let err as WorktreeShipError {
+            XCTAssertEqual(err, .biometricCancelled("Biometry locked out"))
+        } catch {
+            XCTFail("Unexpected error: \(error)")
+        }
     }
 }

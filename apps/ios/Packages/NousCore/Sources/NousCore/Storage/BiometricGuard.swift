@@ -16,13 +16,25 @@ public enum BiometricAuthResult: Sendable, Equatable {
 }
 
 /// Guards Hard L2 approvals with Face ID / Touch ID via `LAContext`,
-/// gracefully falling back on Simulator or devices without biometrics configured.
+/// gracefully falling back on Simulator, unit-test hosts (`XCTest`), or devices without biometrics configured.
 public final class BiometricGuard: Sendable {
     public typealias Evaluator = @Sendable (String) async -> BiometricAuthResult
     private let customEvaluator: Evaluator?
 
     public init(evaluator: Evaluator? = nil) {
         self.customEvaluator = evaluator
+    }
+
+    /// Detects active unit-test host runtimes (e.g. `swift test` / `xctest` executing natively on macOS)
+    /// so default `BiometricGuard()` never triggers an interactive Touch ID / password dialog during unattended tests.
+    public static func isRunningUnderUnitTests(
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        hasXCTestClass: Bool = (NSClassFromString("XCTestCase") != nil)
+    ) -> Bool {
+        if let configPath = environment["XCTestConfigurationFilePath"], !configPath.isEmpty {
+            return true
+        }
+        return hasXCTestClass
     }
 
     /// Selects the preferred `LAPolicy`, prioritizing `.deviceOwnerAuthentication` so iOS
@@ -56,6 +68,9 @@ public final class BiometricGuard: Sendable {
         #if targetEnvironment(simulator)
         return .unavailableFallbackAllowed
         #else
+        if Self.isRunningUnderUnitTests() {
+            return .unavailableFallbackAllowed
+        }
         let context = LAContext()
         guard let policy = Self.selectPolicy(canEvaluate: { candidate in
             var authError: NSError?
