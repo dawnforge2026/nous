@@ -4,6 +4,7 @@ public let desktopCuaHelperName = "nous-cua-macos"
 public let desktopCuaHelperVersion = "0.9.0"
 public let desktopCuaPasswordRedacted = "[REDACTED_PASSWORD]"
 public let desktopCuaMaxPayloadBytes = 4 * 1024 * 1024
+public let desktopCuaInlineImageMaxBytes = 512 * 1024
 
 /// Normalizes a verified Desktop CUA application identifier (`bundleId`, `packageFamilyName`,
 /// or canonical executable path) matching `normalizeDesktopCuaAppId` in `@nous/protocol`.
@@ -113,6 +114,8 @@ public enum DesktopCuaErrorCode: String, Codable, Equatable, Hashable, Sendable,
     case insecureTransportBlocked = "INSECURE_TRANSPORT_BLOCKED"
     case helperUnavailable = "HELPER_UNAVAILABLE"
     case windowNotFound = "WINDOW_NOT_FOUND"
+    case humanInputPreempted = "HUMAN_INPUT_PREEMPTED"
+    case windowFullscreen = "WINDOW_FULLSCREEN"
 
     /// Deterministic JSON-RPC 2.0 server error codes matching `DESKTOP_CUA_JSONRPC_ERROR_CODES`.
     public var jsonRpcCode: Int {
@@ -137,6 +140,8 @@ public enum DesktopCuaErrorCode: String, Codable, Equatable, Hashable, Sendable,
         case .insecureTransportBlocked: return -32017
         case .helperUnavailable: return -32018
         case .windowNotFound: return -32019
+        case .humanInputPreempted: return -32020
+        case .windowFullscreen: return -32021
         }
     }
 
@@ -152,7 +157,8 @@ public enum DesktopCuaErrorCode: String, Codable, Equatable, Hashable, Sendable,
              .focusDenied,
              .staleElementRef,
              .helperUnavailable,
-             .windowNotFound:
+             .windowNotFound,
+             .humanInputPreempted:
             return true
         case .desktopCuaDisabled,
              .permissionDenied,
@@ -162,7 +168,8 @@ public enum DesktopCuaErrorCode: String, Codable, Equatable, Hashable, Sendable,
              .appNotAllowlisted,
              .passwordFieldBlocked,
              .windowsSession0Unsupported,
-             .insecureTransportBlocked:
+             .insecureTransportBlocked,
+             .windowFullscreen:
             return false
         }
     }
@@ -760,25 +767,56 @@ public struct ImageSize: Codable, Equatable, Hashable, Sendable {
     }
 }
 
+public struct CropRect: Codable, Equatable, Sendable {
+    public let x: Double
+    public let y: Double
+    public let width: Double
+    public let height: Double
+    public let space: DesktopCuaPointSpace
+    public let screenshotId: String?
+
+    public init(
+        x: Double,
+        y: Double,
+        width: Double,
+        height: Double,
+        space: DesktopCuaPointSpace,
+        screenshotId: String? = nil
+    ) {
+        self.x = x
+        self.y = y
+        self.width = width
+        self.height = height
+        self.space = space
+        self.screenshotId = screenshotId
+    }
+}
+
 public struct ScreenshotParams: Codable, Equatable, Sendable {
     public let windowId: String
     public let annotated: Bool?
     public let format: DesktopCuaScreenshotFormat?
     public let quality: Int?
     public let maxWidth: Int?
+    public let crop: CropRect?
+    public let inlineImage: Bool?
 
     public init(
         windowId: String,
         annotated: Bool? = nil,
         format: DesktopCuaScreenshotFormat? = nil,
         quality: Int? = nil,
-        maxWidth: Int? = nil
+        maxWidth: Int? = nil,
+        crop: CropRect? = nil,
+        inlineImage: Bool? = nil
     ) {
         self.windowId = windowId
         self.annotated = annotated
         self.format = format
         self.quality = quality
         self.maxWidth = maxWidth
+        self.crop = crop
+        self.inlineImage = inlineImage
     }
 }
 
@@ -791,6 +829,7 @@ public struct ScreenshotResult: Codable, Equatable, Sendable {
     public let byteSize: Int
     public let imageSizePx: ImageSize
     public let windowBoundsLogical: Rect
+    public let cropBoundsLogical: Rect?
     public let dpiScale: Double
     public let redactedRegionsCount: Int
     public let borderShown: Bool?
@@ -805,6 +844,7 @@ public struct ScreenshotResult: Codable, Equatable, Sendable {
         byteSize: Int,
         imageSizePx: ImageSize,
         windowBoundsLogical: Rect,
+        cropBoundsLogical: Rect? = nil,
         dpiScale: Double,
         redactedRegionsCount: Int,
         borderShown: Bool? = nil,
@@ -818,6 +858,7 @@ public struct ScreenshotResult: Codable, Equatable, Sendable {
         self.byteSize = byteSize
         self.imageSizePx = imageSizePx
         self.windowBoundsLogical = windowBoundsLogical
+        self.cropBoundsLogical = cropBoundsLogical
         self.dpiScale = dpiScale
         self.redactedRegionsCount = redactedRegionsCount
         self.borderShown = borderShown
@@ -942,6 +983,51 @@ public struct AuthResult: Codable, Equatable, Sendable {
     public init(ok: Bool = true, pid: Int32? = nil) {
         self.ok = ok
         self.pid = pid
+    }
+}
+
+public enum InputMonitorAction: String, Codable, Equatable, Hashable, Sendable {
+    case arm = "arm"
+    case check = "check"
+    case disarm = "disarm"
+}
+
+public enum InputMonitorReason: String, Codable, Equatable, Hashable, Sendable {
+    case mouseMove = "mouse_move"
+    case mouseClick = "mouse_click"
+    case escapeKey = "escape_key"
+    case physicalInput = "physical_input"
+}
+
+public struct InputMonitorParams: Codable, Equatable, Sendable {
+    public let action: InputMonitorAction
+    public let deadbandPx: Double?
+
+    public init(action: InputMonitorAction, deadbandPx: Double? = nil) {
+        self.action = action
+        self.deadbandPx = deadbandPx
+    }
+}
+
+public struct InputMonitorResult: Codable, Equatable, Sendable {
+    public let supported: Bool
+    public let armed: Bool
+    public let preempted: Bool
+    public let reason: InputMonitorReason?
+    public let timestampMs: Int64?
+
+    public init(
+        supported: Bool,
+        armed: Bool,
+        preempted: Bool,
+        reason: InputMonitorReason? = nil,
+        timestampMs: Int64? = nil
+    ) {
+        self.supported = supported
+        self.armed = armed
+        self.preempted = preempted
+        self.reason = reason
+        self.timestampMs = timestampMs
     }
 }
 

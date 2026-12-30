@@ -42,6 +42,8 @@ export const DesktopCuaErrorCodeSchema = z.enum([
   "INSECURE_TRANSPORT_BLOCKED",
   "HELPER_UNAVAILABLE",
   "WINDOW_NOT_FOUND",
+  "HUMAN_INPUT_PREEMPTED",
+  "WINDOW_FULLSCREEN",
 ]);
 export type DesktopCuaErrorCode = z.infer<typeof DesktopCuaErrorCodeSchema>;
 
@@ -67,6 +69,8 @@ export const DESKTOP_CUA_JSONRPC_ERROR_CODES: Record<DesktopCuaErrorCode, number
   INSECURE_TRANSPORT_BLOCKED: -32017,
   HELPER_UNAVAILABLE: -32018,
   WINDOW_NOT_FOUND: -32019,
+  HUMAN_INPUT_PREEMPTED: -32020,
+  WINDOW_FULLSCREEN: -32021,
 };
 
 export const DesktopCuaSessionStateSchema = z.enum([
@@ -308,12 +312,26 @@ export const DesktopCuaImageSizeSchema = z.object({
 });
 export type DesktopCuaImageSize = z.infer<typeof DesktopCuaImageSizeSchema>;
 
+export const DesktopCuaPointSpaceSchema = z.enum(["image_px", "window_norm"]);
+export type DesktopCuaPointSpace = z.infer<typeof DesktopCuaPointSpaceSchema>;
+
+export const DesktopCuaCropSchema = z.object({
+  x: z.number(),
+  y: z.number(),
+  width: z.number().positive(),
+  height: z.number().positive(),
+  space: DesktopCuaPointSpaceSchema,
+  screenshotId: z.string().min(1).optional(),
+});
+export type DesktopCuaCrop = z.infer<typeof DesktopCuaCropSchema>;
+
 export const DesktopCuaScreenshotParamsSchema = z.object({
   windowId: z.string().min(1),
   annotated: z.boolean().default(false),
   format: z.enum(["jpeg", "png"]).default("jpeg"),
   quality: z.number().int().min(30).max(95).default(82),
   maxWidth: z.number().int().min(320).max(1920).optional(),
+  crop: DesktopCuaCropSchema.optional(),
   inlineImage: z.boolean().optional(),
 });
 export type DesktopCuaScreenshotParams = z.infer<typeof DesktopCuaScreenshotParamsSchema>;
@@ -327,15 +345,13 @@ export const DesktopCuaScreenshotResultSchema = z.object({
   byteSize: z.number().int().nonnegative(),
   imageSizePx: DesktopCuaImageSizeSchema,
   windowBoundsLogical: DesktopCuaRectSchema,
+  cropBoundsLogical: DesktopCuaRectSchema.optional(),
   dpiScale: z.number().positive(),
   redactedRegionsCount: z.number().int().nonnegative(),
   borderShown: z.boolean().optional(),
   captureBackend: z.string().optional(),
 });
 export type DesktopCuaScreenshotResult = z.infer<typeof DesktopCuaScreenshotResultSchema>;
-
-export const DesktopCuaPointSpaceSchema = z.enum(["image_px", "window_norm"]);
-export type DesktopCuaPointSpace = z.infer<typeof DesktopCuaPointSpaceSchema>;
 
 export const DesktopCuaPointSchema = z.object({
   x: z.number(),
@@ -429,15 +445,25 @@ export const DesktopCuaStateSummarySchema = z.object({
 });
 export type DesktopCuaStateSummary = z.infer<typeof DesktopCuaStateSummarySchema>;
 
+export const DesktopCuaScriptKeyframeSchema = z.object({
+  label: z.string().max(120).optional(),
+  screenshot: DesktopCuaScreenshotResultSchema,
+});
+export type DesktopCuaScriptKeyframe = z.infer<typeof DesktopCuaScriptKeyframeSchema>;
+
 export const DesktopCuaScriptResultSchema = z.object({
   ok: z.boolean(),
   windowId: z.string().min(1),
   app: DesktopCuaVerifiedAppIdentitySchema,
   result: z.unknown().optional(),
+  error: z.string().optional(),
+  failedOp: z.string().optional(),
   logs: z.array(z.string()).default([]),
   stateSummary: DesktopCuaStateSummarySchema,
+  keyframes: z.array(DesktopCuaScriptKeyframeSchema).max(3).optional(),
   finalSnapshot: DesktopCuaSnapshotResultSchema.optional(),
   finalScreenshot: DesktopCuaScreenshotResultSchema.optional(),
+  recoverySnapshot: DesktopCuaSnapshotResultSchema.optional(),
 });
 export type DesktopCuaScriptResult = z.infer<typeof DesktopCuaScriptResultSchema>;
 
@@ -834,6 +860,32 @@ export const DesktopCuaFlowHealParamsSchema = z.object({
 export type DesktopCuaFlowHealParams = z.infer<typeof DesktopCuaFlowHealParamsSchema>;
 export type DesktopCuaFlowHealInput = z.input<typeof DesktopCuaFlowHealParamsSchema>;
 
+export const DesktopCuaInputMonitorActionSchema = z.enum(["arm", "check", "disarm"]);
+export type DesktopCuaInputMonitorAction = z.infer<typeof DesktopCuaInputMonitorActionSchema>;
+
+export const DesktopCuaInputMonitorReasonSchema = z.enum([
+  "mouse_move",
+  "mouse_click",
+  "escape_key",
+  "physical_input",
+]);
+export type DesktopCuaInputMonitorReason = z.infer<typeof DesktopCuaInputMonitorReasonSchema>;
+
+export const DesktopCuaInputMonitorParamsSchema = z.object({
+  action: DesktopCuaInputMonitorActionSchema,
+  deadbandPx: z.number().min(0).max(200).optional(),
+});
+export type DesktopCuaInputMonitorParams = z.infer<typeof DesktopCuaInputMonitorParamsSchema>;
+
+export const DesktopCuaInputMonitorResultSchema = z.object({
+  supported: z.boolean(),
+  armed: z.boolean(),
+  preempted: z.boolean(),
+  reason: DesktopCuaInputMonitorReasonSchema.optional(),
+  timestampMs: z.number().int().nonnegative().optional(),
+});
+export type DesktopCuaInputMonitorResult = z.infer<typeof DesktopCuaInputMonitorResultSchema>;
+
 export const DesktopCuaShutdownResultSchema = z.object({
   ok: z.boolean(),
 });
@@ -846,6 +898,7 @@ export const DesktopCuaHelperMethodSchema = z.enum([
   "snapshot",
   "screenshot",
   "action",
+  "input_monitor",
   "shutdown",
   "ping",
   "auth",

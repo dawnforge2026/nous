@@ -1644,4 +1644,304 @@ final class NousCuaCoreTests: XCTestCase {
         let savedBytes = filtered.flatMap { $0 }.reduce(0) { $0 + $1.data.count }
         XCTAssertLessThanOrEqual(savedBytes, PasteboardSnapshotFilter.defaultMaxSavedBytes)
     }
+
+    // MARK: - Focus, MoveResize, Crop, Compaction & Human-Input Preemption Hardening Tests
+
+    func testWindowActivationGuardCrossSpaceBudgetAndPostActivationRaiseOrder() throws {
+        XCTAssertEqual(WindowActivationGuard.defaultCrossSpaceMaxPollAttempts, 120)
+
+        var events: [String] = []
+        var liveAxFrontPid: pid_t = 100
+        var polls = 0
+
+        let outcome = try WindowActivationGuard.activateAndVerify(
+            targetPid: 7777,
+            windowId: "win_macos_7777_1",
+            maxPollAttempts: WindowActivationGuard.defaultCrossSpaceMaxPollAttempts,
+            frontmostPid: { liveAxFrontPid },
+            prepareAndRaiseWindow: { events.append("prepare") },
+            setAXFrontmost: { events.append("setAXFrontmost") },
+            activatePrimary: { events.append("activatePrimary") },
+            activateFallback: { events.append("activateFallback") },
+            postActivateRaiseWindow: { events.append("postActivateRaise") },
+            sleep: { _ in
+                polls += 1
+                if polls == 12 {
+                    liveAxFrontPid = 7777
+                }
+            }
+        )
+
+        XCTAssertEqual(outcome, .activatedWithFallback(polls: 13))
+        XCTAssertEqual(events.last, "postActivateRaise", "Post-activation window raise must run AFTER activation succeeds")
+        XCTAssertTrue(events.contains("activatePrimary"))
+        XCTAssertTrue(events.contains("activateFallback"))
+    }
+
+    func testMoveResizeStatusGuardFullScreenErrorClampedConvergenceAndSizeOrdering() throws {
+        // 1. AXFullScreen=true returns structured WINDOW_FULLSCREEN (non-retryable, NOT opaque HELPER_UNAVAILABLE)
+        XCTAssertThrowsError(
+            try MoveResizeStatusGuard.validateMoveResize(
+                positionErrorRaw: -25205,
+                sizeErrorRaw: nil,
+                windowId: "win_macos_fs_1",
+                isFullScreen: true
+            )
+        ) { err in
+            let failure = err as? DesktopCuaFailure
+            XCTAssertEqual(failure?.code, .windowFullscreen)
+            XCTAssertEqual(failure?.retryable, false)
+            XCTAssertEqual(failure?.windowId, "win_macos_fs_1")
+            XCTAssertTrue(failure?.message.contains("AXFullScreen") ?? false)
+        }
+
+        // 2. Clamped position AXError (-25200 / -25204) accepted when post-read bounds converge within ±8pt
+        let workArea = Rect(x: 0, y: 25, width: 1440, height: 875)
+        let requested = Rect(x: -50, y: 0, width: 800, height: 600)
+        let clampedExpected = MoveResizeStatusGuard.clampBoundsToWorkArea(
+            target: requested,
+            actualSize: (width: 800, height: 600),
+            workArea: workArea
+        )
+        XCTAssertEqual(clampedExpected, Rect(x: 0, y: 25, width: 800, height: 600))
+
+        let converged = try MoveResizeStatusGuard.validateMoveResize(
+            positionErrorRaw: -25200,
+            sizeErrorRaw: 0,
+            windowId: "win_macos_clamp_1",
+            targetBounds: requested,
+            actualBounds: Rect(x: 4, y: 31, width: 800, height: 600), // within ±8pt of (0, 25)
+            clampedTargetBounds: clampedExpected
+        )
+        XCTAssertEqual(converged, .clampedConverged(positionErrorRaw: -25200, sizeErrorRaw: 0))
+
+        // 3. Position error outside ±8pt tolerance still fails
+        XCTAssertThrowsError(
+            try MoveResizeStatusGuard.validateMoveResize(
+                positionErrorRaw: -25200,
+                sizeErrorRaw: 0,
+                windowId: "win_macos_clamp_2",
+                targetBounds: requested,
+                actualBounds: Rect(x: 80, y: 120, width: 800, height: 600),
+                clampedTargetBounds: clampedExpected
+            )
+        ) { err in
+            XCTAssertEqual((err as? DesktopCuaFailure)?.code, .helperUnavailable)
+        }
+
+        // 4. size -> position -> size ordering triggers when shrinking or crossing displays
+        let cur = Rect(x: 0, y: 25, width: 1200, height: 800)
+        XCTAssertTrue(
+            MoveResizeStatusGuard.shouldOrderSizeBeforePosition(
+                currentBounds: cur,
+                targetBounds: Rect(x: 100, y: 100, width: 800, height: 600),
+                crossingDisplays: false
+            )
+        )
+        XCTAssertTrue(
+            MoveResizeStatusGuard.shouldOrderSizeBeforePosition(
+                currentBounds: cur,
+                targetBounds: Rect(x: 1600, y: 100, width: 1400, height: 900),
+                crossingDisplays: true
+            )
+        )
+        XCTAssertFalse(
+            MoveResizeStatusGuard.shouldOrderSizeBeforePosition(
+                currentBounds: cur,
+                targetBounds: Rect(x: 100, y: 100, width: 1300, height: 900),
+                crossingDisplays: false
+            )
+        )
+    }
+
+    func testCropCoordinateRoundTripAndRedactionStrictlyBeforeCropAndInlineBudget() throws {
+        let winLogical = Rect(x: 100, y: 50, width: 400, height: 200)
+        // 2x Retina synthetic bitmap: 800x400 px filled with bright green "secret" pixels.
+        let srcW = 800
+        let srcH = 400
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(
+            data: nil,
+            width: srcW,
+            height: srcH,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            XCTFail("Failed to create CGContext")
+            return
+        }
+        ctx.setFillColor(CGColor(red: 0.0, green: 1.0, blue: 0.0, alpha: 1.0))
+        ctx.fill(CGRect(x: 0, y: 0, width: srcW, height: srcH))
+        let img = try XCTUnwrap(ctx.makeImage())
+
+        // Password box sits at window-relative logical (120, 60, 80, 40) -> inside crop (100, 50, 200, 100).
+        let passwordRect = Rect(x: 120, y: 60, width: 80, height: 40)
+        let normCrop = CropRect(x: 0.25, y: 0.25, width: 0.5, height: 0.5, space: .windowNorm)
+        let resolvedCrop = try Geometry.resolveCropRect(
+            crop: normCrop,
+            windowBoundsLogical: winLogical,
+            windowId: "win_crop_1"
+        )
+        XCTAssertEqual(resolvedCrop.relativeLogical, Rect(x: 100, y: 50, width: 200, height: 100))
+        XCTAssertEqual(resolvedCrop.globalLogical, Rect(x: 200, y: 100, width: 200, height: 100))
+
+        // Redact BEFORE crop -> cropped PNG must be 400x200 px (2x Retina of 200x100 logical crop),
+        // and password region at crop-relative px (40..200, 20..100) MUST be masked dark!
+        let croppedPng = try PasswordRedactor.processScreenshot(
+            cgImage: img,
+            windowBoundsLogical: winLogical,
+            redactionRectsLogical: [passwordRect],
+            annotated: false,
+            format: .png,
+            quality: 90,
+            maxWidth: 1280,
+            cropRelLogical: resolvedCrop.relativeLogical,
+            inlineImage: false
+        )
+        XCTAssertEqual(croppedPng.imageSizePx, ImageSize(width: 400, height: 200))
+        XCTAssertEqual(croppedPng.redactedRegionsCount, 1)
+
+        guard let imgSrc = CGImageSourceCreateWithData(croppedPng.data as CFData, nil),
+              let decodedImg = CGImageSourceCreateImageAtIndex(imgSrc, 0, nil) else {
+            XCTFail("Failed to decode cropped PNG")
+            return
+        }
+        var rgba = [UInt8](repeating: 0, count: 400 * 200 * 4)
+        guard let readCtx = CGContext(
+            data: &rgba,
+            width: 400,
+            height: 200,
+            bitsPerComponent: 8,
+            bytesPerRow: 400 * 4,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            XCTFail("Failed to allocate readback context")
+            return
+        }
+        readCtx.draw(decodedImg, in: CGRect(x: 0, y: 0, width: 400, height: 200))
+
+        // Unredacted corner (5, 5) of crop stays bright green; password interior (60, 40) is masked dark!
+        let okIdx = (5 * 400 + 5) * 4
+        XCTAssertGreaterThan(rgba[okIdx + 1], 230)
+        let maskedIdx = (40 * 400 + 60) * 4
+        XCTAssertLessThan(rgba[maskedIdx + 1], 45, "Password pixel inside crop must be redacted before slicing")
+
+        // Round-trip click mapping on cropped screenshot:
+        // Clicking image_px (200, 100) (center of 400x200 cropped shot) MUST map to center of
+        // cropBoundsLogical (200, 100, 200, 100) => global logical (300, 150)!
+        let cropSpace = ScreenshotCoordinateSpace(
+            screenshotId: "shot_crop_1",
+            windowId: "win_crop_1",
+            windowBoundsLogical: winLogical,
+            cropBoundsLogical: resolvedCrop.globalLogical,
+            imageSizePx: croppedPng.imageSizePx,
+            dpiScale: 2.0
+        )
+        let mappedClick = try Geometry.mapPointToGlobalLogical(
+            point: Point(x: 200, y: 100, space: .imagePx, screenshotId: "shot_crop_1"),
+            space: cropSpace
+        )
+        XCTAssertEqual(Double(mappedClick.x), 300.0, accuracy: 0.01)
+        XCTAssertEqual(Double(mappedClick.y), 150.0, accuracy: 0.01)
+
+        // Meanwhile window_norm (0.0, 0.0) STILL maps to full window origin (100, 50)!
+        let mappedNorm = try Geometry.mapPointToGlobalLogical(
+            point: Point(x: 0.0, y: 0.0, space: .windowNorm),
+            space: cropSpace
+        )
+        XCTAssertEqual(Double(mappedNorm.x), 100.0, accuracy: 0.01)
+        XCTAssertEqual(Double(mappedNorm.y), 50.0, accuracy: 0.01)
+
+        // Inline JPEG compaction keeps noisy large image <= 512 KiB
+        let noisyW = 1600
+        let noisyH = 1200
+        var noiseBytes = [UInt8](repeating: 255, count: noisyW * noisyH * 4)
+        var rng: UInt64 = 0x1234_5678_9ABC_DEF0
+        for i in stride(from: 0, to: noiseBytes.count, by: 4) {
+            rng = rng &* 6364136223846793005 &+ 1442695040888963407
+            noiseBytes[i] = UInt8((rng >> 24) & 0xFF)
+            noiseBytes[i + 1] = UInt8((rng >> 32) & 0xFF)
+            noiseBytes[i + 2] = UInt8((rng >> 40) & 0xFF)
+            noiseBytes[i + 3] = 255
+        }
+        let noisyImg: CGImage = try noiseBytes.withUnsafeMutableBytes { buf in
+            let nCtx = try XCTUnwrap(CGContext(
+                data: buf.baseAddress,
+                width: noisyW,
+                height: noisyH,
+                bitsPerComponent: 8,
+                bytesPerRow: noisyW * 4,
+                space: colorSpace,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ))
+            return try XCTUnwrap(nCtx.makeImage())
+        }
+        let compacted = try PasswordRedactor.processScreenshot(
+            cgImage: noisyImg,
+            windowBoundsLogical: Rect(x: 0, y: 0, width: 1600, height: 1200),
+            redactionRectsLogical: [],
+            format: .jpeg,
+            quality: 95,
+            maxWidth: 1600,
+            inlineImage: true
+        )
+        XCTAssertLessThanOrEqual(compacted.data.count, desktopCuaInlineImageMaxBytes)
+    }
+
+    func testHumanInputPreemptionGuardDistinguishesSyntheticVsGenuinePhysicalInput() throws {
+        let guardState = HumanInputPreemptionGuard()
+        guardState.arm(anchorPoint: CGPoint(x: 100, y: 100), deadbandPt: 12.0)
+
+        // 1. Synthetic Nous-tagged event moving far away MUST NOT preempt (and updates anchor!)
+        guardState.observeTapEvent(
+            kind: .mouseMoved,
+            userData: HumanInputPreemptionGuard.nousInjectedEventUserData,
+            location: CGPoint(x: 600, y: 400)
+        )
+        XCTAssertFalse(guardState.status(supported: true).preempted)
+        XCTAssertNoThrow(try guardState.assertNotPreempted(windowId: "win_1"))
+
+        // 2. Genuine physical micro-jitter inside 12pt deadband MUST NOT preempt
+        guardState.observeTapEvent(
+            kind: .mouseMoved,
+            userData: 0,
+            location: CGPoint(x: 605, y: 404)
+        )
+        XCTAssertFalse(guardState.status(supported: true).preempted)
+
+        // 3. Genuine physical mouse move beyond deadband -> HUMAN_INPUT_PREEMPTED (mouse_move)
+        guardState.observeTapEvent(
+            kind: .mouseMoved,
+            userData: 0,
+            location: CGPoint(x: 640, y: 400)
+        )
+        let moveStatus = guardState.status(supported: true)
+        XCTAssertTrue(moveStatus.preempted)
+        XCTAssertEqual(moveStatus.reason, .mouseMove)
+        XCTAssertThrowsError(try guardState.assertNotPreempted(windowId: "win_1")) { err in
+            let failure = err as? DesktopCuaFailure
+            XCTAssertEqual(failure?.code, .humanInputPreempted)
+            XCTAssertEqual(failure?.retryable, true)
+        }
+
+        // 4. Re-arm and verify Escape key triggers HUMAN_INPUT_PREEMPTED (escape_key), while synthetic Escape does not
+        guardState.arm(anchorPoint: CGPoint(x: 200, y: 200))
+        guardState.observeTapEvent(
+            kind: .keyDown,
+            userData: HumanInputPreemptionGuard.nousInjectedEventUserData,
+            keyCode: HumanInputPreemptionGuard.escapeKeyCode
+        )
+        XCTAssertFalse(guardState.status(supported: true).preempted)
+
+        guardState.observeTapEvent(
+            kind: .keyDown,
+            userData: 0,
+            keyCode: HumanInputPreemptionGuard.escapeKeyCode
+        )
+        XCTAssertTrue(guardState.status(supported: true).preempted)
+        XCTAssertEqual(guardState.status(supported: true).reason, .escapeKey)
+    }
 }

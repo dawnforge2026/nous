@@ -9,6 +9,7 @@ public protocol DesktopCuaDriver: AnyObject {
     func snapshot(params: SnapshotParams) throws -> SnapshotResult
     func screenshot(params: ScreenshotParams) throws -> ScreenshotResult
     func action(params: ActionParams) throws -> ActionResult
+    func inputMonitor(params: InputMonitorParams) throws -> InputMonitorResult
     func lookupWindow(windowId: String) -> WindowInfo?
     func lookupCachedElement(windowId: String, ref: String, snapshotId: String?) -> CachedElementEntry?
     func isFocusedElementSecure(windowId: String) -> Bool
@@ -28,6 +29,10 @@ public extension DesktopCuaDriver {
 
     func lookupScreenshotSpace(screenshotId: String) -> ScreenshotCoordinateSpace? {
         nil
+    }
+
+    func inputMonitor(params: InputMonitorParams) throws -> InputMonitorResult {
+        InputMonitorResult(supported: false, armed: false, preempted: false)
     }
 }
 
@@ -250,6 +255,14 @@ public final class Router {
                 let params: ActionParams = try decodeParams(request.params, required: true)
                 try enforceActionPreGuards(params: params)
                 let result = try driver.action(params: params)
+                return RouteResult(
+                    response: try JsonRpcResponse.success(id: request.id, result: result),
+                    shouldExit: false
+                )
+
+            case "input_monitor":
+                let params: InputMonitorParams = try decodeParams(request.params, required: true)
+                let result = try driver.inputMonitor(params: params)
                 return RouteResult(
                     response: try JsonRpcResponse.success(id: request.id, result: result),
                     shouldExit: false

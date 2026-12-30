@@ -1,4 +1,6 @@
 import Foundation
+import CoreFoundation
+import CoreGraphics
 
 /// Bounded NDJSON frame accumulator preventing unbounded memory growth from malformed or
 /// malicious peers sending multi-megabyte payloads without a newline delimiter.
@@ -82,14 +84,18 @@ public enum FocusedElementSecurityGuard {
 }
 
 /// Validates Accessibility `AXError` return codes from `move_resize` attribute writes so genuine
-/// failures propagate as retryable errors while aspect-ratio-locked or unchanged-size windows
-/// (such as iOS Simulator) succeed cleanly once position is applied.
+/// failures propagate as retryable errors while aspect-ratio-locked, unchanged-size, or OS-clamped
+/// windows succeed cleanly once post-read bounds converge within tolerance, and native fullscreen
+/// (`AXFullScreen=true`) returns a structured `WINDOW_FULLSCREEN` error.
 public enum MoveResizeStatusGuard {
     /// Dimension delta threshold (in logical points) below which `kAXSizeAttribute` is skipped.
     public static let sizeTolerancePt: Double = 2.0
 
-    /// `AXError` raw values tolerated for `kAXSizeAttribute` when `kAXPositionAttribute` succeeded
-    /// on aspect-ratio-locked or fixed-size windows:
+    /// Tolerance (in logical points) within which post-read bounds are accepted as converged
+    /// when macOS WindowServer clamps a requested frame to the visible display work area.
+    public static let clampedConvergenceTolerancePt: Double = 8.0
+
+    /// `AXError` raw values tolerated when macOS clamps or constrains frame writes:
     /// - `-25200` (`kAXErrorFailure`)
     /// - `-25201` (`kAXErrorIllegalArgument`)
     /// - `-25204` (`kAXErrorCannotComplete`)
@@ -105,6 +111,7 @@ public enum MoveResizeStatusGuard {
         case applied
         case positionAppliedSizeSkipped
         case positionAppliedAspectLocked(sizeErrorRaw: Int32)
+        case clampedConverged(positionErrorRaw: Int32, sizeErrorRaw: Int32?)
     }
 
     public static func shouldSkipSizeWrite(
@@ -117,15 +124,111 @@ public enum MoveResizeStatusGuard {
             && abs(currentBounds.height - targetBounds.height) <= tol
     }
 
+    /// Returns `true` when `move_resize` should apply `size -> position -> size` ordering
+    /// (when shrinking the window or moving across displays so macOS doesn't clamp position prematurely).
+    public static func shouldOrderSizeBeforePosition(
+        currentBounds: Rect,
+        targetBounds: Rect,
+        crossingDisplays: Bool
+    ) -> Bool {
+        if crossingDisplays {
+            return true
+        }
+        return targetBounds.width < currentBounds.width - sizeTolerancePt
+            || targetBounds.height < currentBounds.height - sizeTolerancePt
+    }
+
+    /// Clamps a requested logical target rect to a display's visible work area (top-left CG coords).
+    public static func clampBoundsToWorkArea(
+        target: Rect,
+        actualSize: (width: Double, height: Double),
+        workArea: Rect
+    ) -> Rect {
+        let w = min(max(1.0, actualSize.width), max(1.0, workArea.width))
+        let h = min(max(1.0, actualSize.height), max(1.0, workArea.height))
+        let maxX = max(workArea.x, workArea.x + workArea.width - w)
+        let maxY = max(workArea.y, workArea.y + workArea.height - h)
+        let clampedX = min(max(target.x, workArea.x), maxX)
+        let clampedY = min(max(target.y, workArea.y), maxY)
+        return Rect(x: clampedX, y: clampedY, width: w, height: h)
+    }
+
+    public static func boundsConverged(
+        actual: Rect,
+        expected: Rect,
+        tolerancePt: Double = MoveResizeStatusGuard.clampedConvergenceTolerancePt,
+        checkSize: Bool = false
+    ) -> Bool {
+        let tol = max(0.0, tolerancePt)
+        let posOk = abs(actual.x - expected.x) <= tol && abs(actual.y - expected.y) <= tol
+        if !checkSize {
+            return posOk
+        }
+        return posOk
+            && abs(actual.width - expected.width) <= tol
+            && abs(actual.height - expected.height) <= tol
+    }
+
     /// `AXError.success.rawValue` is `0`.
     /// Passing `sizeErrorRaw == nil` indicates `kAXSizeAttribute` was intentionally skipped.
     @discardableResult
     public static func validateMoveResize(
         positionErrorRaw: Int32,
         sizeErrorRaw: Int32?,
-        windowId: String
+        windowId: String,
+        isFullScreen: Bool = false,
+        positionSettable: Bool = true,
+        sizeSettable: Bool = true,
+        targetBounds: Rect? = nil,
+        actualBounds: Rect? = nil,
+        clampedTargetBounds: Rect? = nil,
+        clampedTolerancePt: Double = MoveResizeStatusGuard.clampedConvergenceTolerancePt
     ) throws -> MoveResizeOutcome {
-        guard positionErrorRaw == 0 else {
+        if isFullScreen {
+            throw DesktopCuaFailure(
+                code: .windowFullscreen,
+                message: "Cannot move_resize window \(windowId) while in macOS native fullscreen (AXFullScreen=true); exit fullscreen first.",
+                retryable: false,
+                detail: "AXFullScreen=true",
+                windowId: windowId
+            )
+        }
+
+        if !positionSettable && positionErrorRaw != 0 {
+            throw DesktopCuaFailure(
+                code: .helperUnavailable,
+                message: "Window \(windowId) does not allow setting kAXPositionAttribute (AXUIElementIsAttributeSettable=false).",
+                retryable: false,
+                detail: "kAXPositionAttribute is not settable",
+                windowId: windowId
+            )
+        }
+
+        if positionErrorRaw != 0 {
+            if aspectLockedToleratedSizeErrors.contains(positionErrorRaw),
+               let actual = actualBounds,
+               let expected = clampedTargetBounds ?? targetBounds,
+               boundsConverged(actual: actual, expected: expected, tolerancePt: clampedTolerancePt) {
+                let sizeAcceptable: Bool
+                if let sizeErr = sizeErrorRaw {
+                    if sizeErr == 0 || !sizeSettable {
+                        sizeAcceptable = true
+                    } else if aspectLockedToleratedSizeErrors.contains(sizeErr) {
+                        sizeAcceptable = true
+                    } else {
+                        sizeAcceptable = false
+                    }
+                } else {
+                    sizeAcceptable = true
+                }
+                if sizeAcceptable {
+                    return .clampedConverged(
+                        positionErrorRaw: positionErrorRaw,
+                        sizeErrorRaw: sizeErrorRaw
+                    )
+                }
+            }
+
             let sizeDesc = sizeErrorRaw.map(String.init) ?? "skipped"
             throw DesktopCuaFailure(
                 code: .helperUnavailable,
@@ -143,7 +246,7 @@ public enum MoveResizeStatusGuard {
             return .applied
         }
 
-        if aspectLockedToleratedSizeErrors.contains(sizeErr) {
+        if !sizeSettable || aspectLockedToleratedSizeErrors.contains(sizeErr) {
             return .positionAppliedAspectLocked(sizeErrorRaw: sizeErr)
         }
 
@@ -157,10 +260,11 @@ public enum MoveResizeStatusGuard {
 }
 
 /// Coordinates macOS window activation & foreground verification with immediate already-frontmost
-/// short-circuiting, AX raise + `kAXFrontmostAttribute`, cooperative/fallback activation on
-/// macOS 14+, and bounded 500ms (`50 * 10ms`) polling before throwing `FOCUS_DENIED`.
+/// short-circuiting, RunLoop-pumping polling, AX raise + `kAXFrontmostAttribute`, cross-Space
+/// budget extension (1200ms), and post-activation window raise once the Space switch completes.
 public enum WindowActivationGuard {
     public static let defaultMaxPollAttempts = 50
+    public static let defaultCrossSpaceMaxPollAttempts = 120
     public static let defaultFallbackTriggerAttempt = 5
     public static let defaultPollIntervalSeconds: TimeInterval = 0.01
 
@@ -168,6 +272,20 @@ public enum WindowActivationGuard {
         case alreadyFrontmost
         case activatedPrimary(polls: Int)
         case activatedWithFallback(polls: Int)
+    }
+
+    /// Pumps `CFRunLoopRunInMode(.defaultMode, ...)` so AppKit notifications & workspace state
+    /// refresh even inside synchronous socket/stdio loops, sleeping any remaining slice if the
+    /// thread's RunLoop has no attached sources.
+    public static func pumpRunLoopSleep(_ interval: TimeInterval) {
+        let target = max(0.001, interval)
+        let start = CFAbsoluteTimeGetCurrent()
+        _ = CFRunLoopRunInMode(.defaultMode, target, false)
+        let elapsed = CFAbsoluteTimeGetCurrent() - start
+        let remaining = target - elapsed
+        if remaining > 0.0005 {
+            Thread.sleep(forTimeInterval: remaining)
+        }
     }
 
     @discardableResult
@@ -182,11 +300,13 @@ public enum WindowActivationGuard {
         setAXFrontmost: () -> Void,
         activatePrimary: () -> Void,
         activateFallback: () -> Void,
-        sleep: (TimeInterval) -> Void = { Thread.sleep(forTimeInterval: $0) }
+        postActivateRaiseWindow: (() -> Void)? = nil,
+        sleep: (TimeInterval) -> Void = { WindowActivationGuard.pumpRunLoopSleep($0) }
     ) throws -> ActivationOutcome {
         prepareAndRaiseWindow()
 
         if frontmostPid() == targetPid {
+            postActivateRaiseWindow?()
             return .alreadyFrontmost
         }
 
@@ -199,6 +319,7 @@ public enum WindowActivationGuard {
 
         for attempt in 0..<totalAttempts {
             if frontmostPid() == targetPid {
+                postActivateRaiseWindow?()
                 return usedFallback
                     ? .activatedWithFallback(polls: attempt + 1)
                     : .activatedPrimary(polls: attempt + 1)
@@ -209,6 +330,7 @@ public enum WindowActivationGuard {
                 prepareAndRaiseWindow()
                 activateFallback()
                 if frontmostPid() == targetPid {
+                    postActivateRaiseWindow?()
                     return .activatedWithFallback(polls: attempt + 1)
                 }
             }
@@ -216,6 +338,7 @@ public enum WindowActivationGuard {
         }
 
         if frontmostPid() == targetPid {
+            postActivateRaiseWindow?()
             return usedFallback
                 ? .activatedWithFallback(polls: totalAttempts)
                 : .activatedPrimary(polls: totalAttempts)
@@ -227,6 +350,178 @@ public enum WindowActivationGuard {
             retryable: true,
             windowId: windowId
         )
+    }
+}
+
+/// Thread-safe state machine distinguishing Nous-injected synthetic events (tagged via
+/// `kCGEventSourceUserData == nousInjectedEventUserData`) from genuine physical human mouse
+/// movement (beyond deadband), clicks, or Escape presses so active scripts/flows pause cleanly
+/// with `HUMAN_INPUT_PREEMPTED` without fighting the user's cursor.
+public final class HumanInputPreemptionGuard: @unchecked Sendable {
+    public static let nousInjectedEventUserData: Int64 = 0x4E4F5553_43554101
+    public static let defaultDeadbandPt: Double = 12.0
+    public static let escapeKeyCode: Int64 = 0x35
+
+    public enum ObservedEventKind: Equatable, Sendable {
+        case mouseMoved
+        case mouseDragged
+        case mouseDown
+        case keyDown
+    }
+
+    private let lock = NSLock()
+    private var armed = false
+    private var deadbandPt: Double = HumanInputPreemptionGuard.defaultDeadbandPt
+    private var anchorPoint: CGPoint?
+    private var lastSyntheticEventAt: Date = .distantPast
+    private var preempted = false
+    private var preemptReason: InputMonitorReason?
+    private var preemptTimestampMs: Int64?
+
+    public init() {}
+
+    public func arm(anchorPoint: CGPoint?, deadbandPt: Double? = nil, now: Date = Date()) {
+        lock.lock()
+        defer { lock.unlock() }
+        self.armed = true
+        self.deadbandPt = max(0.0, deadbandPt ?? Self.defaultDeadbandPt)
+        self.anchorPoint = anchorPoint
+        self.lastSyntheticEventAt = now
+        self.preempted = false
+        self.preemptReason = nil
+        self.preemptTimestampMs = nil
+    }
+
+    public func disarm() {
+        lock.lock()
+        defer { lock.unlock() }
+        self.armed = false
+        self.preempted = false
+        self.preemptReason = nil
+        self.preemptTimestampMs = nil
+        self.anchorPoint = nil
+    }
+
+    public var isArmed: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return armed
+    }
+
+    public func recordSyntheticEvent(at point: CGPoint? = nil, now: Date = Date()) {
+        lock.lock()
+        defer { lock.unlock() }
+        lastSyntheticEventAt = now
+        if let pt = point {
+            anchorPoint = pt
+        }
+    }
+
+    public func observeTapEvent(
+        kind: ObservedEventKind,
+        userData: Int64,
+        location: CGPoint? = nil,
+        keyCode: Int64? = nil,
+        now: Date = Date()
+    ) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard armed, !preempted else { return }
+
+        // Ignore Nous-injected synthetic events tagged with our sentinel userData.
+        if userData == Self.nousInjectedEventUserData {
+            if let pt = location {
+                anchorPoint = pt
+            }
+            lastSyntheticEventAt = now
+            return
+        }
+
+        switch kind {
+        case .keyDown:
+            if keyCode == Self.escapeKeyCode {
+                triggerLocked(reason: .escapeKey, now: now)
+            }
+        case .mouseDown:
+            triggerLocked(reason: .mouseClick, now: now)
+        case .mouseMoved, .mouseDragged:
+            guard let loc = location else { return }
+            guard let anchor = anchorPoint else {
+                anchorPoint = loc
+                return
+            }
+            let dist = hypot(Double(loc.x - anchor.x), Double(loc.y - anchor.y))
+            if dist > deadbandPt {
+                triggerLocked(reason: .mouseMove, now: now)
+            }
+        }
+    }
+
+    /// Fallback probe when listen-only `CGEventTap` is unavailable (e.g. Input Monitoring not granted).
+    public func observeHidFallback(
+        cursorLocation: CGPoint,
+        secondsSincePhysicalMouseMove: TimeInterval,
+        escapeCurrentlyDown: Bool,
+        now: Date = Date()
+    ) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard armed, !preempted else { return }
+
+        if escapeCurrentlyDown {
+            triggerLocked(reason: .escapeKey, now: now)
+            return
+        }
+
+        guard let anchor = anchorPoint else {
+            anchorPoint = cursorLocation
+            return
+        }
+
+        // Ignore cursor delta immediately after our own synthetic event.
+        if now.timeIntervalSince(lastSyntheticEventAt) < 0.12 {
+            return
+        }
+
+        let dist = hypot(Double(cursorLocation.x - anchor.x), Double(cursorLocation.y - anchor.y))
+        if dist > deadbandPt && secondsSincePhysicalMouseMove < 0.35 {
+            triggerLocked(reason: .mouseMove, now: now)
+        }
+    }
+
+    public func status(supported: Bool) -> InputMonitorResult {
+        lock.lock()
+        defer { lock.unlock() }
+        return InputMonitorResult(
+            supported: supported,
+            armed: armed,
+            preempted: preempted,
+            reason: preemptReason,
+            timestampMs: preemptTimestampMs
+        )
+    }
+
+    public func assertNotPreempted(windowId: String? = nil) throws {
+        lock.lock()
+        let isPreempted = armed && preempted
+        let reason = preemptReason
+        lock.unlock()
+        if isPreempted {
+            let reasonStr = reason?.rawValue ?? InputMonitorReason.physicalInput.rawValue
+            throw DesktopCuaFailure(
+                code: .humanInputPreempted,
+                message: "Desktop CUA preempted by physical human input (\(reasonStr)); pausing automation.",
+                retryable: true,
+                detail: reasonStr,
+                windowId: windowId
+            )
+        }
+    }
+
+    private func triggerLocked(reason: InputMonitorReason, now: Date) {
+        preempted = true
+        preemptReason = reason
+        preemptTimestampMs = Int64((now.timeIntervalSince1970 * 1000.0).rounded())
     }
 }
 

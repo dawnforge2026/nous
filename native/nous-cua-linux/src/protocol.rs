@@ -67,6 +67,8 @@ pub enum DesktopCuaErrorCode {
     InsecureTransportBlocked,
     HelperUnavailable,
     WindowNotFound,
+    HumanInputPreempted,
+    WindowFullscreen,
 }
 
 impl DesktopCuaErrorCode {
@@ -92,6 +94,8 @@ impl DesktopCuaErrorCode {
             Self::InsecureTransportBlocked => -32017,
             Self::HelperUnavailable => -32018,
             Self::WindowNotFound => -32019,
+            Self::HumanInputPreempted => -32020,
+            Self::WindowFullscreen => -32021,
         }
     }
 
@@ -109,6 +113,7 @@ impl DesktopCuaErrorCode {
                 | Self::StaleElementRef
                 | Self::HelperUnavailable
                 | Self::WindowNotFound
+                | Self::HumanInputPreempted
         )
     }
 }
@@ -474,7 +479,19 @@ pub struct DesktopCuaImageSize {
     pub height: u32,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopCuaCrop {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+    pub space: DesktopCuaPointSpace,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screenshot_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DesktopCuaScreenshotParams {
     #[serde(default)]
@@ -489,6 +506,10 @@ pub struct DesktopCuaScreenshotParams {
     pub quality: u8,
     #[serde(default)]
     pub max_width: Option<u32>,
+    #[serde(default)]
+    pub crop: Option<DesktopCuaCrop>,
+    #[serde(default)]
+    pub inline_image: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -502,6 +523,8 @@ pub struct DesktopCuaScreenshotResult {
     pub byte_size: usize,
     pub image_size_px: DesktopCuaImageSize,
     pub window_bounds_logical: DesktopCuaRect,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub crop_bounds_logical: Option<DesktopCuaRect>,
     pub dpi_scale: f64,
     pub redacted_regions_count: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -563,6 +586,43 @@ pub struct DesktopCuaActionResult {
     pub focus_changed: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DesktopCuaInputMonitorAction {
+    Arm,
+    Check,
+    Disarm,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DesktopCuaInputMonitorReason {
+    MouseMove,
+    MouseClick,
+    EscapeKey,
+    PhysicalInput,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopCuaInputMonitorParams {
+    pub action: DesktopCuaInputMonitorAction,
+    #[serde(default)]
+    pub deadband_px: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopCuaInputMonitorResult {
+    pub supported: bool,
+    pub armed: bool,
+    pub preempted: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<DesktopCuaInputMonitorReason>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timestamp_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

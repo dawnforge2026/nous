@@ -93,6 +93,10 @@ let statusAppearedAfter = 0;
 let statusQueryCount = 0;
 let statusGoneAfter = 0;
 let statusGoneQueryCount = 0;
+let inputMonitorArmed = false;
+let preemptAfterChecks = 0;
+let inputMonitorCheckCount = 0;
+let preemptReason = "mouse_move";
 const actionLog = [];
 
 const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
@@ -255,18 +259,45 @@ rl.on("line", (line) => {
     }
     case "screenshot": {
       const winId = req.params?.windowId || SAFE_WINDOW.windowId;
+      const crop = req.params?.crop;
       reply({
-        screenshotId: "shot-script-1",
+        screenshotId: "shot-script-" + (++snapSeq),
         windowId: winId,
         app: SAFE_APP,
         mimeType: req.params?.format === "png" ? "image/png" : "image/jpeg",
         base64: "${SAMPLE_PNG_BASE64}",
         byteSize: ${SAMPLE_PNG_BYTES.byteLength},
-        imageSizePx: { width: 640, height: 400 },
+        imageSizePx: crop ? { width: 320, height: 200 } : { width: 640, height: 400 },
         windowBoundsLogical: SAFE_WINDOW.bounds,
+        ...(crop
+          ? { cropBoundsLogical: { x: 100, y: 80, width: 320, height: 200 } }
+          : {}),
         dpiScale: 2,
         redactedRegionsCount: 1,
       });
+      break;
+    }
+    case "input_monitor": {
+      const act = req.params?.action;
+      if (act === "arm") {
+        inputMonitorArmed = true;
+        inputMonitorCheckCount = 0;
+        reply({ supported: true, armed: true, preempted: false });
+      } else if (act === "disarm") {
+        inputMonitorArmed = false;
+        preemptAfterChecks = 0;
+        inputMonitorCheckCount = 0;
+        reply({ supported: true, armed: false, preempted: false });
+      } else {
+        inputMonitorCheckCount += 1;
+        const preempted = inputMonitorArmed && preemptAfterChecks > 0 && inputMonitorCheckCount >= preemptAfterChecks;
+        reply({
+          supported: true,
+          armed: inputMonitorArmed,
+          preempted,
+          ...(preempted ? { reason: preemptReason, timestampMs: Date.now() } : {}),
+        });
+      }
       break;
     }
     case "action": {
@@ -290,6 +321,14 @@ rl.on("line", (line) => {
       }
       if (p.text === "__arm_spinner_gone__") {
         statusGoneAfter = statusGoneQueryCount + 2;
+      }
+      if (p.text === "__arm_human_preempt_mouse__") {
+        preemptReason = "mouse_move";
+        preemptAfterChecks = inputMonitorCheckCount + 1;
+      }
+      if (p.text === "__arm_human_preempt_escape__") {
+        preemptReason = "escape_key";
+        preemptAfterChecks = inputMonitorCheckCount + 1;
       }
       const delayMs = p.text === "__slow_action__" ? 120 : 0;
       const sendReply = () =>
@@ -398,8 +437,8 @@ describe("Desktop CUA Sandboxed Code-Mode Script Runner & Bridge Integration", (
           hasFetch: typeof globalThis.fetch !== "undefined",
           hasSetTimeout: typeof globalThis.setTimeout !== "undefined",
           hasSetInterval: typeof globalThis.setInterval !== "undefined",
-          hasLaunchApp: typeof win.launchApp !== "undefined",
-          hasMoveResize: typeof win.moveResize !== "undefined",
+          hasLaunchApp: "launchApp" in win,
+          hasMoveResize: typeof win.moveResize === "function",
           winFrozen: Object.isFrozen(win),
           "__proto__": { pollutedKey: "should-strip" },
         };
@@ -414,7 +453,7 @@ describe("Desktop CUA Sandboxed Code-Mode Script Runner & Bridge Integration", (
       hasSetTimeout: false,
       hasSetInterval: false,
       hasLaunchApp: false,
-      hasMoveResize: false,
+      hasMoveResize: true,
       winFrozen: true,
     });
     expect(({} as Record<string, unknown>).pollutedFromSandbox).toBeUndefined();
@@ -607,29 +646,179 @@ describe("Desktop CUA Sandboxed Code-Mode Script Runner & Bridge Integration", (
     expect(resNone.finalScreenshot).toBeUndefined();
     expect(resNone.stateSummary.helperCalls).toBe(0);
 
-    // waitFor timeout error
-    await expect(
-      bridge.script({
-        windowId: "win-editor-1",
-        finalObserve: "none",
-        script: `await win.waitFor({ nameContains: "DoesNotExistEver", timeoutMs: 120, pollMs: 50 });`,
-      }),
-    ).rejects.toThrow(/WAIT_FOR_TIMEOUT/);
+    // waitFor timeout returns structured partial-failure result preserving logs, opsExecuted, and recoverySnapshot
+    const waitFail = await bridge.script({
+      windowId: "win-editor-1",
+      finalObserve: "none",
+      script: `
+        log("waiting for ghost");
+        await win.waitFor({ nameContains: "DoesNotExistEver", timeoutMs: 120, pollMs: 50 });
+      `,
+    });
+    expect(waitFail.ok).toBe(false);
+    expect(waitFail.error).toMatch(/WAIT_FOR_TIMEOUT/);
+    expect(waitFail.failedOp).toBe("waitFor");
+    expect(waitFail.logs).toEqual(["waiting for ghost"]);
+    expect(waitFail.stateSummary.opsExecuted).toBe(1);
+    expect(waitFail.recoverySnapshot?.snapshotId).toMatch(/^snap-/);
 
-    // Thrown error echoing typed secret MUST be scrubbed!
-    let echoErr: unknown;
+    // Non-security error echoing typed secret returns structured partial-failure with secret scrubbed!
+    const echoFail = await bridge.script({
+      windowId: "win-editor-1",
+      finalObserve: "none",
+      script: `
+        log("about to trigger echo");
+        await win.typeText({ target: "@u2", text: "__trigger_error_echo__" });
+      `,
+    });
+    expect(echoFail.ok).toBe(false);
+    expect(echoFail.error).not.toContain("__trigger_error_echo__");
+    expect(echoFail.error).toContain("[REDACTED_INPUT]");
+    expect(echoFail.logs).toEqual(["about to trigger echo"]);
+    expect(echoFail.recoverySnapshot?.snapshotId).toBeTruthy();
+  });
+
+  it("supports positional win.* args, Proxy typo hints, win.screenshot() keyframes (<=3, <=512 KiB), win.assert(), win.moveResize(), and HUMAN_INPUT_PREEMPTED", async () => {
+    const dir = makeTempDir();
+    const helperPath = createInteractiveMockHelper(dir);
+    const bridge = createBridge(helperPath);
+    await bridge.windows();
+
+    // 1. Positional shorthands, moveResize, assert, and <=3 keyframes
+    const posRes = await bridge.script({
+      windowId: "win-editor-1",
+      finalObserve: "none",
+      script: `
+        const c1 = await win.click("@e1");
+        await win.typeText("@u2", "hello-positional");
+        await win.pressKey("Enter");
+        await win.scroll("down", 250);
+        await win.moveResize(10, 20, 900, 600);
+        await win.assert(true, "truthy check");
+        await win.assert({ role: "button", nameContains: "Search" });
+        const k1 = await win.screenshot({ label: "kf-1", crop: { x: 0.1, y: 0.1, width: 0.5, height: 0.5, space: "window_norm" } });
+        const k2 = await win.screenshot({ label: "kf-2" });
+        const k3 = await win.screenshot({ label: "kf-3" });
+        return { c1Detail: c1.detail, k1Crop: k1.cropBoundsLogical, k2Id: k2.screenshotId, k3Id: k3.screenshotId };
+      `,
+    });
+    expect(posRes.ok).toBe(true);
+    expect(posRes.keyframes).toHaveLength(3);
+    expect(posRes.keyframes?.map((k) => k.label)).toEqual(["kf-1", "kf-2", "kf-3"]);
+    for (const kf of posRes.keyframes ?? []) {
+      expect(kf.screenshot.byteSize).toBeLessThanOrEqual(512 * 1024);
+    }
+    const posPayload = posRes.result as Record<string, unknown>;
+    expect(String(posPayload.c1Detail)).toContain(":@e1:");
+    expect(posPayload.k1Crop).toEqual({ x: 100, y: 80, width: 320, height: 200 });
+
+    // 2. 4th win.screenshot() exceeds keyframe cap -> structured partial failure preserving first 3 keyframes & logs
+    const capRes = await bridge.script({
+      windowId: "win-editor-1",
+      finalObserve: "none",
+      script: `
+        log("taking 4 shots");
+        await win.screenshot({ label: "s1" });
+        await win.screenshot({ label: "s2" });
+        await win.screenshot({ label: "s3" });
+        await win.screenshot({ label: "s4" });
+      `,
+    });
+    expect(capRes.ok).toBe(false);
+    expect(capRes.error).toContain("DESKTOP_CUA_SCRIPT_KEYFRAME_LIMIT");
+    expect(capRes.keyframes).toHaveLength(3);
+    expect(capRes.logs).toEqual(["taking 4 shots"]);
+    expect(capRes.recoverySnapshot?.snapshotId).toBeTruthy();
+
+    // 3. Proxy typo hints on unknown win.* method (clcik -> click, tap -> click)
+    const typoRes = await bridge.script({
+      windowId: "win-editor-1",
+      finalObserve: "none",
+      script: `
+        log("trying typo");
+        await win.clcik("@u1");
+      `,
+    });
+    expect(typoRes.ok).toBe(false);
+    expect(typoRes.error).toContain('Unknown win method "clcik"');
+    expect(typoRes.error).toContain('did you mean "win.click"');
+    expect(typoRes.error).toContain("Available win.* methods:");
+    expect(typoRes.logs).toEqual(["trying typo"]);
+
+    // 4. Failing win.assert() produces structured partial-failure with logs + opsExecuted + recoverySnapshot
+    const assertFail = await bridge.script({
+      windowId: "win-editor-1",
+      finalObserve: "none",
+      script: `
+        await win.click("@u1");
+        log("clicked before assert");
+        await win.assert({ nameContains: "NonExistentBadge" }, "Badge should be visible");
+      `,
+    });
+    expect(assertFail.ok).toBe(false);
+    expect(assertFail.error).toContain("ASSERTION_FAILED: Badge should be visible");
+    expect(assertFail.failedOp).toBe("assert");
+    expect(assertFail.logs).toEqual(["clicked before assert"]);
+    expect(assertFail.stateSummary.opsExecuted).toBe(2);
+    expect(assertFail.recoverySnapshot?.snapshotId).toBeTruthy();
+
+    // 5. HUMAN_INPUT_PREEMPTED aborts multi-step script immediately (cannot be swallowed in try/catch!)
+    let preemptErr: unknown;
     try {
       await bridge.script({
         windowId: "win-editor-1",
         finalObserve: "none",
-        script: `await win.typeText({ target: "@u2", text: "__trigger_error_echo__" });`,
+        script: `
+          await win.setValue({ target: "@u2", text: "__arm_human_preempt_mouse__" });
+          try {
+            await win.click("@u1");
+          } catch (e) {
+            return "swallowed";
+          }
+        `,
       });
     } catch (err) {
-      echoErr = err;
+      preemptErr = err;
     }
-    expect(echoErr).toBeInstanceOf(Error);
-    expect((echoErr as Error).message).not.toContain("__trigger_error_echo__");
-    expect((echoErr as Error).message).toContain("[REDACTED_INPUT]");
+    expect(preemptErr).toBeInstanceOf(DesktopCuaError);
+    expect((preemptErr as DesktopCuaError).code).toBe("HUMAN_INPUT_PREEMPTED");
+
+    // 6. HUMAN_INPUT_PREEMPTED also aborts runFlow cleanly without downgrading to needs_heal!
+    let flowPreemptErr: unknown;
+    try {
+      await bridge.runFlow({
+        windowId: "win-editor-1",
+        finalObserve: "none",
+        flow: {
+          slug: "preempt-flow",
+          version: 1,
+          title: "Preempt Test",
+          appId: "com.example.editor",
+          platform: "any",
+          inputs: [],
+          steps: [
+            {
+              id: "s1",
+              op: "set_value",
+              locators: [{ strategy: "role_name", role: "textfield", name: "Search Input" }],
+              value: "__arm_human_preempt_escape__",
+              optional: false,
+            },
+            {
+              id: "s2",
+              op: "click",
+              locators: [{ strategy: "role_name", role: "button", name: "Search" }],
+              optional: false,
+            },
+          ],
+          assertions: [],
+        },
+      });
+    } catch (err) {
+      flowPreemptErr = err;
+    }
+    expect(flowPreemptErr).toBeInstanceOf(DesktopCuaError);
+    expect((flowPreemptErr as DesktopCuaError).code).toBe("HUMAN_INPUT_PREEMPTED");
   });
 
   it("serializes concurrent calls via outer withWindowLock, aborts on PASSWORD_FIELD_BLOCKED, and fails closed on mid-script identity swap", async () => {

@@ -42,6 +42,158 @@ private struct WindowRecord {
     let isOnScreen: Bool
 }
 
+private struct CachedVerifiedIdentity {
+    let startTimeMs: Int64?
+    let identity: VerifiedAppIdentity
+    let cachedAt: Date
+}
+
+private struct CachedSCContent {
+    let content: SCShareableContent
+    let fetchedAt: Date
+}
+
+/// Hosts an optional listen-only `CGEventTap` on a dedicated background `CFRunLoop` thread
+/// so genuine physical human mouse movements / clicks / Escape presses preempt active scripts
+/// without interfering with normal desktop input or requiring main-thread RunLoop execution.
+private final class MacOSHumanInputTapMonitor: @unchecked Sendable {
+    private let guardState: HumanInputPreemptionGuard
+    private let lock = NSLock()
+    private var tap: CFMachPort?
+    private var runLoopSource: CFRunLoopSource?
+    private var runLoop: CFRunLoop?
+    private var active = false
+
+    init(guardState: HumanInputPreemptionGuard) {
+        self.guardState = guardState
+    }
+
+    var isTapActive: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return active
+    }
+
+    func startIfNeeded() -> Bool {
+        lock.lock()
+        if active {
+            lock.unlock()
+            return true
+        }
+        lock.unlock()
+
+        let mask: CGEventMask =
+            (1 << CGEventType.mouseMoved.rawValue)
+            | (1 << CGEventType.leftMouseDragged.rawValue)
+            | (1 << CGEventType.rightMouseDragged.rawValue)
+            | (1 << CGEventType.leftMouseDown.rawValue)
+            | (1 << CGEventType.rightMouseDown.rawValue)
+            | (1 << CGEventType.keyDown.rawValue)
+
+        let userInfo = Unmanaged.passUnretained(self).toOpaque()
+        guard let port = CGEvent.tapCreate(
+            tap: .cgSessionEventTap,
+            place: .headInsertEventTap,
+            options: .listenOnly,
+            eventsOfInterest: mask,
+            callback: { _, type, event, refcon in
+                guard let refcon = refcon else {
+                    return Unmanaged.passUnretained(event)
+                }
+                let monitor = Unmanaged<MacOSHumanInputTapMonitor>.fromOpaque(refcon).takeUnretainedValue()
+                monitor.handleTapCallback(type: type, event: event)
+                return Unmanaged.passUnretained(event)
+            },
+            userInfo: userInfo
+        ) else {
+            return false
+        }
+
+        let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, port, 0)
+        guard let rlSource = source else {
+            CFMachPortInvalidate(port)
+            return false
+        }
+
+        let readySem = DispatchSemaphore(value: 0)
+        lock.lock()
+        self.tap = port
+        self.runLoopSource = rlSource
+        self.active = true
+        lock.unlock()
+
+        let thread = Thread { [weak self] in
+            guard let self = self else {
+                readySem.signal()
+                return
+            }
+            let currentRL = CFRunLoopGetCurrent()
+            self.lock.lock()
+            self.runLoop = currentRL
+            self.lock.unlock()
+            CFRunLoopAddSource(currentRL, rlSource, .commonModes)
+            CGEvent.tapEnable(tap: port, enable: true)
+            readySem.signal()
+            CFRunLoopRun()
+        }
+        thread.name = "dev.nous.cua.human-input-tap"
+        thread.qualityOfService = .userInteractive
+        thread.start()
+        _ = readySem.wait(timeout: .now() + .milliseconds(300))
+        return true
+    }
+
+    func stop() {
+        lock.lock()
+        let port = tap
+        let source = runLoopSource
+        let rl = runLoop
+        tap = nil
+        runLoopSource = nil
+        runLoop = nil
+        active = false
+        lock.unlock()
+
+        if let port = port {
+            CGEvent.tapEnable(tap: port, enable: false)
+            CFMachPortInvalidate(port)
+        }
+        if let rl = rl {
+            if let source = source {
+                CFRunLoopRemoveSource(rl, source, .commonModes)
+            }
+            CFRunLoopStop(rl)
+        }
+    }
+
+    private func handleTapCallback(type: CGEventType, event: CGEvent) {
+        if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+            lock.lock()
+            let port = tap
+            lock.unlock()
+            if let port = port {
+                CGEvent.tapEnable(tap: port, enable: true)
+            }
+            return
+        }
+
+        let userData = event.getIntegerValueField(.eventSourceUserData)
+        switch type {
+        case .mouseMoved:
+            guardState.observeTapEvent(kind: .mouseMoved, userData: userData, location: event.location)
+        case .leftMouseDragged, .rightMouseDragged:
+            guardState.observeTapEvent(kind: .mouseDragged, userData: userData, location: event.location)
+        case .leftMouseDown, .rightMouseDown:
+            guardState.observeTapEvent(kind: .mouseDown, userData: userData, location: event.location)
+        case .keyDown:
+            let keyCode = event.getIntegerValueField(.keyboardEventKeycode)
+            guardState.observeTapEvent(kind: .keyDown, userData: userData, keyCode: keyCode)
+        default:
+            break
+        }
+    }
+}
+
 /// Live macOS implementation of `DesktopCuaDriver` built strictly on Apple system frameworks:
 /// Accessibility (`AXUIElement` + `AXManualAccessibility`), `ScreenCaptureKit` (macOS 14+
 /// `SCScreenshotManager` with macOS 13.3 `SCStream` single-frame fallback), `CoreGraphics`,
@@ -51,9 +203,17 @@ public final class MacOSDriver: DesktopCuaDriver {
     private let stateLock = NSLock()
     private var windowsById: [String: WindowRecord] = [:]
     private var orderedWindows: [WindowRecord] = []
+    private var verifiedIdentityCache: [pid_t: CachedVerifiedIdentity] = [:]
+    private let scContentLock = NSLock()
+    private var cachedSCContent: CachedSCContent?
+    private let preemptionGuard = HumanInputPreemptionGuard()
+    private lazy var inputTapMonitor = MacOSHumanInputTapMonitor(guardState: preemptionGuard)
     private var snapshotCounter: Int64 = 0
     private var screenshotCounter: Int64 = 0
 
+    private static let identityCacheTTLSeconds: TimeInterval = 30.0
+    private static let scContentCacheTTLSeconds: TimeInterval = 3.0
+    private static let defaultCaptureMaxWidth = 1280
     private static let systemChromeBundleIds: Set<String> = WindowFilter.systemChromeBundleIds
     private static let inactiveSpaceCaptureHint =
         "Target window is on an inactive or fullscreen macOS Space where ScreenCaptureKit may reject capture. Call action \"focus\" on this window first (or operate from a regular Desktop Space) and retry."
@@ -263,8 +423,21 @@ public final class MacOSDriver: DesktopCuaDriver {
         pid: pid_t,
         runningApp: NSRunningApplication? = nil
     ) -> VerifiedAppIdentity {
-        let app = runningApp ?? NSRunningApplication(processIdentifier: pid)
+        let now = Date()
         let bsd = bsdProcessInfo(for: pid)
+
+        // Reuse cached (pid, processStartTimeMs) -> VerifiedAppIdentity within TTL so routine
+        // RPCs avoid per-call Mach-O disk SecCodeCheckValidity sweeps across all running PIDs.
+        stateLock.lock()
+        if let cached = verifiedIdentityCache[pid],
+           cached.startTimeMs == bsd.startTimeMs,
+           now.timeIntervalSince(cached.cachedAt) < Self.identityCacheTTLSeconds {
+            stateLock.unlock()
+            return cached.identity
+        }
+        stateLock.unlock()
+
+        let app = runningApp ?? NSRunningApplication(processIdentifier: pid)
         let startTimeMs: Int64? = bsd.startTimeMs ?? app?.launchDate.map {
             Int64(($0.timeIntervalSince1970 * 1000.0).rounded())
         }
@@ -288,7 +461,7 @@ public final class MacOSDriver: DesktopCuaDriver {
             sensitiveCategory: nil
         )
         let category = HardDenylist.classifySensitiveCategory(preliminary)
-        return VerifiedAppIdentity(
+        let verified = VerifiedAppIdentity(
             appId: preliminary.appId,
             pid: preliminary.pid,
             processStartTimeMs: preliminary.processStartTimeMs,
@@ -300,6 +473,19 @@ public final class MacOSDriver: DesktopCuaDriver {
             elevated: preliminary.elevated,
             sensitiveCategory: category
         )
+
+        stateLock.lock()
+        if verifiedIdentityCache.count >= 256 {
+            let cutoff = now.addingTimeInterval(-Self.identityCacheTTLSeconds)
+            verifiedIdentityCache = verifiedIdentityCache.filter { $0.value.cachedAt > cutoff }
+        }
+        verifiedIdentityCache[pid] = CachedVerifiedIdentity(
+            startTimeMs: bsd.startTimeMs,
+            identity: verified,
+            cachedAt: now
+        )
+        stateLock.unlock()
+        return verified
     }
 
     // MARK: - Apps & Windows Enumeration
@@ -338,6 +524,7 @@ public final class MacOSDriver: DesktopCuaDriver {
     }
 
     public func windows(params: WindowsParams) throws -> WindowsResult {
+        invalidateSCContentCache()
         let records = refreshWindowRecords()
         let includeMinimized = params.includeMinimized ?? true
         let filterAppId = params.appId.map(normalizeDesktopCuaAppId)
@@ -414,13 +601,19 @@ public final class MacOSDriver: DesktopCuaDriver {
         }
 
         let myPid = getpid()
-        let frontmostPid = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? -1
+        let frontmostPid = queryLiveFrontmostPid() ?? -1
         let focusedAXHint = focusedAXWindowHint(for: frontmostPid)
 
         var runningByPid: [pid_t: NSRunningApplication] = [:]
         for app in NSWorkspace.shared.runningApplications {
             runningByPid[app.processIdentifier] = app
         }
+        // Evict identity cache entries for exited PIDs.
+        let activePids = Set(runningByPid.keys)
+        stateLock.lock()
+        verifiedIdentityCache = verifiedIdentityCache.filter { activePids.contains($0.key) }
+        stateLock.unlock()
+
         var identityCache: [pid_t: VerifiedAppIdentity] = [:]
 
         struct ProvisionalWindow {
@@ -899,12 +1092,36 @@ public final class MacOSDriver: DesktopCuaDriver {
             )
         }
 
+        let cropResolved: (relativeLogical: Rect, globalLogical: Rect)?
+        if let crop = params.crop {
+            let refSpace = crop.screenshotId.flatMap { cache.screenshotSpace(byId: $0) }
+            let fallbackSize = ImageSize(
+                width: max(1, Int((win.bounds.width * win.dpiScale).rounded())),
+                height: max(1, Int((win.bounds.height * win.dpiScale).rounded()))
+            )
+            cropResolved = try Geometry.resolveCropRect(
+                crop: crop,
+                windowBoundsLogical: win.bounds,
+                referenceSpace: refSpace,
+                fallbackImageSizePx: fallbackSize,
+                windowId: win.windowId
+            )
+        } else {
+            cropResolved = nil
+        }
+
+        // When no crop is requested, push downscaling straight into SCStreamConfiguration on the GPU
+        // so Retina 5K/3K frames avoid unnecessary full-res readback and CPU scaling.
+        let effectiveMaxWidth = min(max(params.maxWidth ?? Self.defaultCaptureMaxWidth, 320), 1920)
+        let gpuTargetMaxWidth: Int? = (cropResolved == nil) ? effectiveMaxWidth : nil
+
         let captured = try captureWindowSync(
             cgWindowId: record.cgWindowId,
             windowId: win.windowId,
             bounds: win.bounds,
             dpiScale: win.dpiScale,
-            isOnScreen: record.isOnScreen
+            isOnScreen: record.isOnScreen,
+            gpuMaxWidth: gpuTargetMaxWidth
         )
 
         // Gather ALL redaction rectangles (password fields + overlapping hard-denylisted windows).
@@ -944,7 +1161,9 @@ public final class MacOSDriver: DesktopCuaDriver {
             annotated: params.annotated ?? false,
             format: params.format ?? .jpeg,
             quality: params.quality ?? 82,
-            maxWidth: params.maxWidth
+            maxWidth: effectiveMaxWidth,
+            cropRelLogical: cropResolved?.relativeLogical,
+            inlineImage: params.inlineImage ?? true
         )
 
         let screenshotId = nextScreenshotId()
@@ -953,6 +1172,7 @@ public final class MacOSDriver: DesktopCuaDriver {
                 screenshotId: screenshotId,
                 windowId: win.windowId,
                 windowBoundsLogical: win.bounds,
+                cropBoundsLogical: cropResolved?.globalLogical,
                 imageSizePx: processed.imageSizePx,
                 dpiScale: win.dpiScale
             )
@@ -967,6 +1187,7 @@ public final class MacOSDriver: DesktopCuaDriver {
             byteSize: processed.data.count,
             imageSizePx: processed.imageSizePx,
             windowBoundsLogical: win.bounds,
+            cropBoundsLogical: cropResolved?.globalLogical,
             dpiScale: win.dpiScale,
             redactedRegionsCount: processed.redactedRegionsCount,
             borderShown: false,
@@ -974,24 +1195,49 @@ public final class MacOSDriver: DesktopCuaDriver {
         )
     }
 
+    private func invalidateSCContentCache() {
+        scContentLock.lock()
+        cachedSCContent = nil
+        scContentLock.unlock()
+    }
+
+    private func getCachedSCContent() -> SCShareableContent? {
+        scContentLock.lock()
+        defer { scContentLock.unlock() }
+        guard let cached = cachedSCContent else { return nil }
+        if Date().timeIntervalSince(cached.fetchedAt) <= Self.scContentCacheTTLSeconds {
+            return cached.content
+        }
+        cachedSCContent = nil
+        return nil
+    }
+
+    private func storeCachedSCContent(_ content: SCShareableContent) {
+        scContentLock.lock()
+        cachedSCContent = CachedSCContent(content: content, fetchedAt: Date())
+        scContentLock.unlock()
+    }
+
     private func captureWindowSync(
         cgWindowId: CGWindowID,
         windowId: String,
         bounds: Rect,
         dpiScale: Double,
-        isOnScreen: Bool
+        isOnScreen: Bool,
+        gpuMaxWidth: Int?
     ) throws -> (image: CGImage, backend: String) {
         let semaphore = DispatchSemaphore(value: 0)
         let outcomeBox = LockedBox<Result<(CGImage, String), Error>?>(nil)
 
         let captureTask = Task.detached(priority: .userInitiated) {
             do {
-                let result = try await MacOSDriver.captureWindowAsync(
+                let result = try await self.captureWindowAsync(
                     cgWindowId: cgWindowId,
                     windowId: windowId,
                     bounds: bounds,
                     dpiScale: dpiScale,
-                    isOnScreen: isOnScreen
+                    isOnScreen: isOnScreen,
+                    gpuMaxWidth: gpuMaxWidth
                 )
                 outcomeBox.set(.success(result))
             } catch {
@@ -1076,16 +1322,37 @@ public final class MacOSDriver: DesktopCuaDriver {
         }
     }
 
-    private static func captureWindowAsync(
+    private func captureWindowAsync(
         cgWindowId: CGWindowID,
         windowId: String,
         bounds: Rect,
         dpiScale: Double,
-        isOnScreen: Bool
+        isOnScreen: Bool,
+        gpuMaxWidth: Int?
     ) async throws -> (CGImage, String) {
-        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
+        var usedCache = false
+        var content: SCShareableContent
+        if let cached = getCachedSCContent() {
+            content = cached
+            usedCache = true
+        } else {
+            content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
+            storeCachedSCContent(content)
+        }
         try Task.checkCancellation()
-        guard let scWindow = content.windows.first(where: { $0.windowID == cgWindowId }) else {
+
+        var scWindow = content.windows.first(where: { $0.windowID == cgWindowId })
+        if scWindow == nil && usedCache {
+            // Invalidate stale SCShareableContent cache on WINDOW_NOT_FOUND and retry once fresh.
+            invalidateSCContentCache()
+            content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
+            storeCachedSCContent(content)
+            try Task.checkCancellation()
+            scWindow = content.windows.first(where: { $0.windowID == cgWindowId })
+        }
+
+        guard let resolvedWindow = scWindow else {
+            invalidateSCContentCache()
             let message = isOnScreen
                 ? "Target window \(windowId) is not present in ScreenCaptureKit shareable content."
                 : "Target window \(windowId) is on an inactive or fullscreen macOS Space and is not present in ScreenCaptureKit shareable content. Call action \"focus\" on this window first (or operate from a regular Desktop Space) and retry."
@@ -1098,10 +1365,18 @@ public final class MacOSDriver: DesktopCuaDriver {
             )
         }
 
-        let filter = SCContentFilter(desktopIndependentWindow: scWindow)
+        let filter = SCContentFilter(desktopIndependentWindow: resolvedWindow)
         let config = SCStreamConfiguration()
-        config.width = max(1, Int((bounds.width * dpiScale).rounded()))
-        config.height = max(1, Int((bounds.height * dpiScale).rounded()))
+        let naturalW = max(1, Int((bounds.width * dpiScale).rounded()))
+        let naturalH = max(1, Int((bounds.height * dpiScale).rounded()))
+        if let maxW = gpuMaxWidth, naturalW > maxW {
+            let ratio = Double(maxW) / Double(naturalW)
+            config.width = maxW
+            config.height = max(1, Int((Double(naturalH) * ratio).rounded()))
+        } else {
+            config.width = naturalW
+            config.height = naturalH
+        }
         config.showsCursor = false
         config.scalesToFit = true
         config.capturesAudio = false
@@ -1115,7 +1390,7 @@ public final class MacOSDriver: DesktopCuaDriver {
             return (image, "ScreenCaptureKit")
         } else {
             config.minimumFrameInterval = CMTime(value: 1, timescale: 30)
-            let image = try await captureSingleFrameViaSCStream(
+            let image = try await MacOSDriver.captureSingleFrameViaSCStream(
                 filter: filter,
                 configuration: config,
                 windowId: windowId
@@ -1205,9 +1480,88 @@ public final class MacOSDriver: DesktopCuaDriver {
         return rects
     }
 
+    // MARK: - Physical Human-Input Preemption Monitor
+
+    private func currentGlobalCursorCGPoint() -> CGPoint? {
+        guard let ev = CGEvent(source: nil) else { return nil }
+        return ev.location
+    }
+
+    private func pollHidFallbackIfNeeded() {
+        guard preemptionGuard.isArmed, !inputTapMonitor.isTapActive else { return }
+        guard let loc = currentGlobalCursorCGPoint() else { return }
+        let secMove = CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: .mouseMoved)
+        let escDown = CGEventSource.keyState(.hidSystemState, key: CGKeyCode(HumanInputPreemptionGuard.escapeKeyCode))
+        preemptionGuard.observeHidFallback(
+            cursorLocation: loc,
+            secondsSincePhysicalMouseMove: secMove,
+            escapeCurrentlyDown: escDown
+        )
+    }
+
+    public func inputMonitor(params: InputMonitorParams) throws -> InputMonitorResult {
+        switch params.action {
+        case .arm:
+            _ = inputTapMonitor.startIfNeeded()
+            preemptionGuard.arm(
+                anchorPoint: currentGlobalCursorCGPoint(),
+                deadbandPt: params.deadbandPx
+            )
+            return preemptionGuard.status(supported: true)
+        case .check:
+            pollHidFallbackIfNeeded()
+            return preemptionGuard.status(supported: true)
+        case .disarm:
+            preemptionGuard.disarm()
+            return preemptionGuard.status(supported: true)
+        }
+    }
+
+    private func tagSyntheticEvent(_ event: CGEvent, cursorLocation: CGPoint? = nil) {
+        event.setIntegerValueField(
+            .eventSourceUserData,
+            value: HumanInputPreemptionGuard.nousInjectedEventUserData
+        )
+        preemptionGuard.recordSyntheticEvent(at: cursorLocation)
+    }
+
+    /// Queries live frontmost application PID directly from WindowServer via SystemWide AX
+    /// (`kAXFocusedApplicationAttribute`), independent of AppKit's RunLoop-cached
+    /// `NSWorkspace.shared.frontmostApplication`. Falls back to RunLoop-pumped NSWorkspace.
+    private func queryLiveFrontmostPid() -> pid_t? {
+        if AXIsProcessTrusted() {
+            let systemWide = AXUIElementCreateSystemWide()
+            _ = AXUIElementSetMessagingTimeout(systemWide, 0.25)
+            var focusedAppRef: CFTypeRef?
+            let err = AXUIElementCopyAttributeValue(
+                systemWide,
+                kAXFocusedApplicationAttribute as CFString,
+                &focusedAppRef
+            )
+            if err == .success,
+               let unwrapped = focusedAppRef,
+               CFGetTypeID(unwrapped) == AXUIElementGetTypeID() {
+                var pid: pid_t = 0
+                if AXUIElementGetPid(unwrapped as! AXUIElement, &pid) == .success, pid > 0 {
+                    return pid
+                }
+            }
+        }
+        _ = CFRunLoopRunInMode(.defaultMode, 0.002, false)
+        if let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier, pid > 0 {
+            return pid
+        }
+        return nil
+    }
+
     // MARK: - 3-Tier Action Execution
 
     public func action(params: ActionParams) throws -> ActionResult {
+        if preemptionGuard.isArmed {
+            pollHidFallbackIfNeeded()
+            try preemptionGuard.assertNotPreempted(windowId: params.windowId)
+        }
+
         if params.action == .launchApp {
             return try executeLaunchApp(params: params)
         }
@@ -1363,6 +1717,8 @@ public final class MacOSDriver: DesktopCuaDriver {
         case .scroll:
             return try executeScroll(
                 window: win,
+                axElement: liveAXElement,
+                targetRef: params.target,
                 point: resolvedPoint,
                 direction: params.direction ?? .down,
                 amount: params.amount ?? 120,
@@ -1371,7 +1727,7 @@ public final class MacOSDriver: DesktopCuaDriver {
 
         case .focus:
             // Explicit `focus` action has already passed L1/L2 policy and intentionally brings the window to front.
-            try activateWindowAndVerify(window: win)
+            try activateWindowAndVerify(window: win, isOnScreen: record.isOnScreen)
             return ActionResult(
                 ok: true,
                 action: .focus,
@@ -1398,10 +1754,14 @@ public final class MacOSDriver: DesktopCuaDriver {
     }
 
     public func shutdown() {
+        preemptionGuard.disarm()
+        inputTapMonitor.stop()
+        invalidateSCContentCache()
         cache.clear()
         stateLock.lock()
         windowsById.removeAll()
         orderedWindows.removeAll()
+        verifiedIdentityCache.removeAll()
         stateLock.unlock()
     }
 
@@ -1447,6 +1807,52 @@ public final class MacOSDriver: DesktopCuaDriver {
                     detail: "AXConfirm executed on \(targetRef ?? "element")"
                 )
             }
+            if AXUIElementPerformAction(el, "AXOpen" as CFString) == .success {
+                return ActionResult(
+                    ok: true,
+                    action: .click,
+                    windowId: window.windowId,
+                    tierUsed: .a11ySemantic,
+                    focusChanged: false,
+                    detail: "AXOpen executed on \(targetRef ?? "element")"
+                )
+            }
+            let rawRole = axStringAttribute(el, kAXRoleAttribute) ?? ""
+            if rawRole == "AXIncrementor" || rawRole == "AXSlider" {
+                if AXUIElementPerformAction(el, kAXIncrementAction as CFString) == .success {
+                    return ActionResult(
+                        ok: true,
+                        action: .click,
+                        windowId: window.windowId,
+                        tierUsed: .a11ySemantic,
+                        focusChanged: false,
+                        detail: "AXIncrement executed on \(targetRef ?? "element")"
+                    )
+                }
+                if AXUIElementPerformAction(el, kAXDecrementAction as CFString) == .success {
+                    return ActionResult(
+                        ok: true,
+                        action: .click,
+                        windowId: window.windowId,
+                        tierUsed: .a11ySemantic,
+                        focusChanged: false,
+                        detail: "AXDecrement executed on \(targetRef ?? "element")"
+                    )
+                }
+            }
+            var selectedSettable: DarwinBoolean = false
+            if AXUIElementIsAttributeSettable(el, kAXSelectedAttribute as CFString, &selectedSettable) == .success,
+               selectedSettable.boolValue,
+               AXUIElementSetAttributeValue(el, kAXSelectedAttribute as CFString, kCFBooleanTrue) == .success {
+                return ActionResult(
+                    ok: true,
+                    action: .click,
+                    windowId: window.windowId,
+                    tierUsed: .a11ySemantic,
+                    focusChanged: false,
+                    detail: "AXSelected=true applied on \(targetRef ?? "element")"
+                )
+            }
         }
 
         // Tier 2: Best-effort PID-directed CGEvent (no focus change).
@@ -1470,6 +1876,8 @@ public final class MacOSDriver: DesktopCuaDriver {
                     windowId: window.windowId
                 )
             }
+            tagSyntheticEvent(down, cursorLocation: point)
+            tagSyntheticEvent(up, cursorLocation: point)
             down.postToPid(window.pid)
             up.postToPid(window.pid)
             return ActionResult(
@@ -1502,6 +1910,8 @@ public final class MacOSDriver: DesktopCuaDriver {
                 windowId: window.windowId
             )
         }
+        tagSyntheticEvent(down, cursorLocation: point)
+        tagSyntheticEvent(up, cursorLocation: point)
         down.post(tap: .cghidEventTap)
         up.post(tap: .cghidEventTap)
         return ActionResult(
@@ -1543,6 +1953,8 @@ public final class MacOSDriver: DesktopCuaDriver {
             }
             down.setIntegerValueField(.mouseEventClickState, value: clickState)
             up.setIntegerValueField(.mouseEventClickState, value: clickState)
+            tagSyntheticEvent(down, cursorLocation: point)
+            tagSyntheticEvent(up, cursorLocation: point)
             if focusPolicy == .allowFocus {
                 down.post(tap: .cghidEventTap)
                 up.post(tap: .cghidEventTap)
@@ -1600,6 +2012,8 @@ public final class MacOSDriver: DesktopCuaDriver {
                 windowId: window.windowId
             )
         }
+        tagSyntheticEvent(down, cursorLocation: point)
+        tagSyntheticEvent(up, cursorLocation: point)
         if focusPolicy == .allowFocus {
             down.post(tap: .cghidEventTap)
             up.post(tap: .cghidEventTap)
@@ -1849,13 +2263,93 @@ public final class MacOSDriver: DesktopCuaDriver {
         )
     }
 
+    private func findEnclosingScrollBar(from element: AXUIElement, horizontal: Bool) -> AXUIElement? {
+        let barAttr = (horizontal ? kAXHorizontalScrollBarAttribute : kAXVerticalScrollBarAttribute) as CFString
+        var cursor: AXUIElement? = element
+        for _ in 0..<8 {
+            guard let el = cursor else { break }
+            if axStringAttribute(el, kAXRoleAttribute) == "AXScrollBar" {
+                return el
+            }
+            var barRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(el, barAttr, &barRef) == .success,
+               let unwrapped = barRef,
+               CFGetTypeID(unwrapped) == AXUIElementGetTypeID() {
+                return (unwrapped as! AXUIElement)
+            }
+            var parentRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(el, kAXParentAttribute as CFString, &parentRef) == .success,
+               let unwrappedParent = parentRef,
+               CFGetTypeID(unwrappedParent) == AXUIElementGetTypeID() {
+                cursor = (unwrappedParent as! AXUIElement)
+            } else {
+                break
+            }
+        }
+        return nil
+    }
+
     private func executeScroll(
         window: WindowInfo,
+        axElement: AXUIElement?,
+        targetRef: String?,
         point: CGPoint,
         direction: DesktopCuaScrollDirection,
         amount: Int,
         focusPolicy: DesktopCuaFocusPolicy
     ) throws -> ActionResult {
+        // Tier 1: Background AX scroll via AXScrollBar value/increment or AXScrollToVisible (zero focus steal).
+        if let el = axElement {
+            let horizontal = (direction == .left || direction == .right)
+            if let scrollBar = findEnclosingScrollBar(from: el, horizontal: horizontal) {
+                var valSettable: DarwinBoolean = false
+                if AXUIElementIsAttributeSettable(scrollBar, kAXValueAttribute as CFString, &valSettable) == .success,
+                   valSettable.boolValue {
+                    var currentValRef: CFTypeRef?
+                    if AXUIElementCopyAttributeValue(scrollBar, kAXValueAttribute as CFString, &currentValRef) == .success,
+                       let num = currentValRef as? NSNumber {
+                        let cur = num.doubleValue
+                        let deltaFraction = min(0.8, max(0.05, Double(amount) / 1000.0))
+                        let signedDelta = (direction == .down || direction == .right) ? deltaFraction : -deltaFraction
+                        let nextVal = min(1.0, max(0.0, cur + signedDelta))
+                        if AXUIElementSetAttributeValue(scrollBar, kAXValueAttribute as CFString, NSNumber(value: nextVal)) == .success {
+                            return ActionResult(
+                                ok: true,
+                                action: .scroll,
+                                windowId: window.windowId,
+                                tierUsed: .a11ySemantic,
+                                focusChanged: false,
+                                detail: "AXScrollBar value updated on \(targetRef ?? "element")"
+                            )
+                        }
+                    }
+                }
+                let stepAction: CFString = (direction == .down || direction == .right)
+                    ? (kAXIncrementAction as CFString)
+                    : (kAXDecrementAction as CFString)
+                if AXUIElementPerformAction(scrollBar, stepAction) == .success {
+                    return ActionResult(
+                        ok: true,
+                        action: .scroll,
+                        windowId: window.windowId,
+                        tierUsed: .a11ySemantic,
+                        focusChanged: false,
+                        detail: "AXScrollBar step action executed on \(targetRef ?? "element")"
+                    )
+                }
+            }
+            if AXUIElementPerformAction(el, "AXScrollToVisible" as CFString) == .success {
+                return ActionResult(
+                    ok: true,
+                    action: .scroll,
+                    windowId: window.windowId,
+                    tierUsed: .a11ySemantic,
+                    focusChanged: false,
+                    detail: "AXScrollToVisible executed on \(targetRef ?? "element")"
+                )
+            }
+        }
+
         let clamped = Int32(min(max(amount, 1), 20_000))
         let wheel1: Int32
         let wheel2: Int32
@@ -1895,6 +2389,7 @@ public final class MacOSDriver: DesktopCuaDriver {
             )
         }
         scrollEvent.location = point
+        tagSyntheticEvent(scrollEvent, cursorLocation: point)
         if foreground {
             scrollEvent.post(tap: .cghidEventTap)
         } else {
@@ -1908,6 +2403,54 @@ public final class MacOSDriver: DesktopCuaDriver {
             tierUsed: foreground ? .foregroundInput : .backgroundEvent,
             focusChanged: foreground
         )
+    }
+
+    private func displayId(for bounds: Rect) -> CGDirectDisplayID {
+        let center = CGPoint(x: bounds.x + bounds.width / 2.0, y: bounds.y + bounds.height / 2.0)
+        var did: CGDirectDisplayID = CGMainDisplayID()
+        var count: UInt32 = 0
+        if CGGetDisplaysWithPoint(center, 1, &did, &count) == .success, count > 0 {
+            return did
+        }
+        return CGMainDisplayID()
+    }
+
+    private func visibleWorkAreaCG(for targetBounds: Rect) -> Rect? {
+        let screens = NSScreen.screens
+        guard let primaryHeight = screens.first?.frame.height, primaryHeight > 0 else {
+            return nil
+        }
+        let targetCenter = CGPoint(
+            x: targetBounds.x + targetBounds.width / 2.0,
+            y: targetBounds.y + targetBounds.height / 2.0
+        )
+        var bestArea: Rect?
+        for screen in screens {
+            let f = screen.frame
+            let cgFrame = Rect(
+                x: Double(f.minX),
+                y: Double(primaryHeight - f.maxY),
+                width: Double(f.width),
+                height: Double(f.height)
+            )
+            let vf = screen.visibleFrame
+            let cgVisible = Rect(
+                x: Double(vf.minX),
+                y: Double(primaryHeight - vf.maxY),
+                width: Double(vf.width),
+                height: Double(vf.height)
+            )
+            if Double(targetCenter.x) >= cgFrame.x
+                && Double(targetCenter.x) <= cgFrame.x + cgFrame.width
+                && Double(targetCenter.y) >= cgFrame.y
+                && Double(targetCenter.y) <= cgFrame.y + cgFrame.height {
+                return cgVisible
+            }
+            if bestArea == nil {
+                bestArea = cgVisible
+            }
+        }
+        return bestArea
     }
 
     private func executeMoveResize(window: WindowInfo, isOnScreen: Bool, bounds: Rect) throws -> ActionResult {
@@ -1931,6 +2474,25 @@ public final class MacOSDriver: DesktopCuaDriver {
             )
         }
 
+        // Check AXFullScreen before writing attributes so fullscreen windows return structured WINDOW_FULLSCREEN.
+        let isFullScreen = axBoolAttribute(axWindow, "AXFullScreen") ?? false
+        if isFullScreen {
+            _ = try MoveResizeStatusGuard.validateMoveResize(
+                positionErrorRaw: -25205,
+                sizeErrorRaw: nil,
+                windowId: window.windowId,
+                isFullScreen: true
+            )
+        }
+
+        var posSettableFlag: DarwinBoolean = true
+        let posCheckErr = AXUIElementIsAttributeSettable(axWindow, kAXPositionAttribute as CFString, &posSettableFlag)
+        let positionSettable = (posCheckErr == .success) ? posSettableFlag.boolValue : true
+
+        var sizeSettableFlag: DarwinBoolean = true
+        let sizeCheckErr = AXUIElementIsAttributeSettable(axWindow, kAXSizeAttribute as CFString, &sizeSettableFlag)
+        let sizeSettable = (sizeCheckErr == .success) ? sizeSettableFlag.boolValue : true
+
         let liveCurrentBounds: Rect
         if let curPos = axPointAttribute(axWindow, kAXPositionAttribute),
            let curSize = axSizeAttribute(axWindow, kAXSizeAttribute) {
@@ -1944,6 +2506,17 @@ public final class MacOSDriver: DesktopCuaDriver {
             liveCurrentBounds = window.bounds
         }
 
+        let skipSize = !sizeSettable || MoveResizeStatusGuard.shouldSkipSizeWrite(
+            currentBounds: liveCurrentBounds,
+            targetBounds: bounds
+        )
+        let crossingDisplays = displayId(for: liveCurrentBounds) != displayId(for: bounds)
+        let sizeFirst = !skipSize && MoveResizeStatusGuard.shouldOrderSizeBeforePosition(
+            currentBounds: liveCurrentBounds,
+            targetBounds: bounds,
+            crossingDisplays: crossingDisplays
+        )
+
         var origin = CGPoint(x: bounds.x, y: bounds.y)
         guard let posVal = AXValueCreate(.cgPoint, &origin) else {
             throw DesktopCuaFailure(
@@ -1953,16 +2526,8 @@ public final class MacOSDriver: DesktopCuaDriver {
                 windowId: window.windowId
             )
         }
-        let posErr = AXUIElementSetAttributeValue(axWindow, kAXPositionAttribute as CFString, posVal)
 
-        let skipSize = MoveResizeStatusGuard.shouldSkipSizeWrite(
-            currentBounds: liveCurrentBounds,
-            targetBounds: bounds
-        )
-        let sizeErrRaw: Int32?
-        if skipSize {
-            sizeErrRaw = nil
-        } else {
+        let writeSize = { () throws -> Int32 in
             var size = CGSize(width: bounds.width, height: bounds.height)
             guard let sizeVal = AXValueCreate(.cgSize, &size) else {
                 throw DesktopCuaFailure(
@@ -1972,26 +2537,83 @@ public final class MacOSDriver: DesktopCuaDriver {
                     windowId: window.windowId
                 )
             }
-            sizeErrRaw = AXUIElementSetAttributeValue(axWindow, kAXSizeAttribute as CFString, sizeVal).rawValue
+            return AXUIElementSetAttributeValue(axWindow, kAXSizeAttribute as CFString, sizeVal).rawValue
+        }
+
+        let posErrRaw: Int32
+        let sizeErrRaw: Int32?
+
+        if sizeFirst {
+            // Shrinking or crossing displays: apply size -> position -> size so macOS doesn't clamp prematurely.
+            _ = try writeSize()
+            posErrRaw = positionSettable
+                ? AXUIElementSetAttributeValue(axWindow, kAXPositionAttribute as CFString, posVal).rawValue
+                : -25205
+            sizeErrRaw = try writeSize()
+        } else {
+            posErrRaw = positionSettable
+                ? AXUIElementSetAttributeValue(axWindow, kAXPositionAttribute as CFString, posVal).rawValue
+                : -25205
+            sizeErrRaw = skipSize ? nil : try writeSize()
+        }
+
+        // Post-read live bounds to detect WindowServer clamped convergence within ±8pt.
+        let postPos = axPointAttribute(axWindow, kAXPositionAttribute)
+        let postSize = axSizeAttribute(axWindow, kAXSizeAttribute)
+        let actualBounds: Rect?
+        if let p = postPos, let s = postSize {
+            actualBounds = Rect(
+                x: Double(p.x),
+                y: Double(p.y),
+                width: max(0, Double(s.width)),
+                height: max(0, Double(s.height))
+            )
+        } else {
+            actualBounds = nil
+        }
+
+        let clampedTargetBounds: Rect?
+        if let workArea = visibleWorkAreaCG(for: bounds) {
+            let effW = actualBounds?.width ?? bounds.width
+            let effH = actualBounds?.height ?? bounds.height
+            clampedTargetBounds = MoveResizeStatusGuard.clampBoundsToWorkArea(
+                target: bounds,
+                actualSize: (width: effW, height: effH),
+                workArea: workArea
+            )
+        } else {
+            clampedTargetBounds = nil
         }
 
         let outcome = try MoveResizeStatusGuard.validateMoveResize(
-            positionErrorRaw: posErr.rawValue,
+            positionErrorRaw: posErrRaw,
             sizeErrorRaw: sizeErrRaw,
-            windowId: window.windowId
+            windowId: window.windowId,
+            isFullScreen: false,
+            positionSettable: positionSettable,
+            sizeSettable: sizeSettable,
+            targetBounds: bounds,
+            actualBounds: actualBounds,
+            clampedTargetBounds: clampedTargetBounds
         )
 
         var detail: String? = nil
         if case .positionAppliedAspectLocked(let errRaw) = outcome {
-            let actualPos = axPointAttribute(axWindow, kAXPositionAttribute)
-            let actualSize = axSizeAttribute(axWindow, kAXSizeAttribute)
-            let ax = Int((actualPos.map { Double($0.x) } ?? bounds.x).rounded())
-            let ay = Int((actualPos.map { Double($0.y) } ?? bounds.y).rounded())
-            let aw = Int((actualSize.map { Double($0.width) } ?? liveCurrentBounds.width).rounded())
-            let ah = Int((actualSize.map { Double($0.height) } ?? liveCurrentBounds.height).rounded())
+            let ax = Int((actualBounds?.x ?? bounds.x).rounded())
+            let ay = Int((actualBounds?.y ?? bounds.y).rounded())
+            let aw = Int((actualBounds?.width ?? liveCurrentBounds.width).rounded())
+            let ah = Int((actualBounds?.height ?? liveCurrentBounds.height).rounded())
             detail = "Moved window (aspect-locked size AXError=\(errRaw)); actual bounds=(\(ax),\(ay),\(aw),\(ah))"
+        } else if case .clampedConverged(let pErr, let sErr) = outcome {
+            let ax = Int((actualBounds?.x ?? bounds.x).rounded())
+            let ay = Int((actualBounds?.y ?? bounds.y).rounded())
+            let aw = Int((actualBounds?.width ?? bounds.width).rounded())
+            let ah = Int((actualBounds?.height ?? bounds.height).rounded())
+            detail = "Moved/resized window (clamped AXError pos=\(pErr), size=\(sErr.map(String.init) ?? "skipped")); actual bounds=(\(ax),\(ay),\(aw),\(ah))"
         } else if case .positionAppliedSizeSkipped = outcome {
-            detail = "Moved window (size unchanged within 2pt)"
+            detail = sizeSettable
+                ? "Moved window (size unchanged within 2pt)"
+                : "Moved window (size not settable)"
         }
 
         return ActionResult(
@@ -2076,7 +2698,7 @@ public final class MacOSDriver: DesktopCuaDriver {
 
     // MARK: - Input, Focus & Pasteboard Helpers
 
-    private func activateWindowAndVerify(window: WindowInfo) throws {
+    private func activateWindowAndVerify(window: WindowInfo, isOnScreen: Bool = true) throws {
         guard let app = NSRunningApplication(processIdentifier: window.pid) else {
             throw DesktopCuaFailure(
                 code: .windowNotFound,
@@ -2088,14 +2710,36 @@ public final class MacOSDriver: DesktopCuaDriver {
 
         let axApp = AXUIElementCreateApplication(window.pid)
         _ = AXUIElementSetMessagingTimeout(axApp, 1.5)
-        let axWindow = findAXWindow(axApp: axApp, targetTitle: window.title, targetBounds: window.bounds)
+
+        let raiseTargetAXWindow: () -> Bool = {
+            guard let axWin = self.findAXWindow(axApp: axApp, targetTitle: window.title, targetBounds: window.bounds) else {
+                return false
+            }
+            if window.minimized {
+                _ = AXUIElementSetAttributeValue(axWin, kAXMinimizedAttribute as CFString, false as CFTypeRef)
+            }
+            _ = AXUIElementPerformAction(axWin, kAXRaiseAction as CFString)
+            _ = AXUIElementSetAttributeValue(axWin, kAXMainAttribute as CFString, kCFBooleanTrue)
+            return true
+        }
 
         let prepareAndRaise: () -> Void = {
-            if let axWin = axWindow {
-                if window.minimized {
-                    _ = AXUIElementSetAttributeValue(axWin, kAXMinimizedAttribute as CFString, false as CFTypeRef)
+            _ = raiseTargetAXWindow()
+        }
+
+        let postActivateRaise: () -> Void = {
+            // Re-query findAXWindow AFTER activation succeeds so inactive-Space windows become
+            // visible in kAXWindowsAttribute and receive kAXRaiseAction + kAXMainAttribute=true.
+            if raiseTargetAXWindow() {
+                return
+            }
+            if !isOnScreen {
+                for _ in 0..<5 {
+                    WindowActivationGuard.pumpRunLoopSleep(0.02)
+                    if raiseTargetAXWindow() {
+                        return
+                    }
                 }
-                _ = AXUIElementPerformAction(axWin, kAXRaiseAction as CFString)
             }
         }
 
@@ -2104,14 +2748,9 @@ public final class MacOSDriver: DesktopCuaDriver {
         }
 
         let activatePrimary: () -> Void = {
-            if #available(macOS 14.0, *) {
-                if Thread.isMainThread {
-                    NSApplication.shared.yieldActivation(to: app)
-                }
-                _ = app.activate()
-            } else {
-                _ = app.activate(options: [.activateIgnoringOtherApps])
-            }
+            // Avoid NSApplication.shared.yieldActivation from a headless LSUIElement helper;
+            // use direct NSRunningApplication activation paired with AXFrontmost.
+            _ = app.activate(options: [.activateIgnoringOtherApps])
         }
 
         let activateFallback: () -> Void = {
@@ -2127,14 +2766,20 @@ public final class MacOSDriver: DesktopCuaDriver {
             }
         }
 
+        let maxPolls = isOnScreen
+            ? WindowActivationGuard.defaultMaxPollAttempts
+            : WindowActivationGuard.defaultCrossSpaceMaxPollAttempts
+
         try WindowActivationGuard.activateAndVerify(
             targetPid: window.pid,
             windowId: window.windowId,
-            frontmostPid: { NSWorkspace.shared.frontmostApplication?.processIdentifier },
+            maxPollAttempts: maxPolls,
+            frontmostPid: { self.queryLiveFrontmostPid() },
             prepareAndRaiseWindow: prepareAndRaise,
             setAXFrontmost: setAXFrontmost,
             activatePrimary: activatePrimary,
-            activateFallback: activateFallback
+            activateFallback: activateFallback,
+            postActivateRaiseWindow: postActivateRaise
         )
     }
 
@@ -2159,6 +2804,8 @@ public final class MacOSDriver: DesktopCuaDriver {
             mouseCursorPosition: pt,
             mouseButton: .left
         ) {
+            tagSyntheticEvent(down, cursorLocation: pt)
+            tagSyntheticEvent(up, cursorLocation: pt)
             down.post(tap: .cghidEventTap)
             up.post(tap: .cghidEventTap)
             Thread.sleep(forTimeInterval: 0.03)
@@ -2180,6 +2827,8 @@ public final class MacOSDriver: DesktopCuaDriver {
                     retryable: true
                 )
             }
+            tagSyntheticEvent(down)
+            tagSyntheticEvent(up)
             chunk.withUnsafeBufferPointer { ptr in
                 down.keyboardSetUnicodeString(stringLength: chunk.count, unicodeString: ptr.baseAddress)
                 up.keyboardSetUnicodeString(stringLength: chunk.count, unicodeString: ptr.baseAddress)
@@ -2206,6 +2855,8 @@ public final class MacOSDriver: DesktopCuaDriver {
         }
         down.flags = flags
         up.flags = flags
+        tagSyntheticEvent(down)
+        tagSyntheticEvent(up)
         if foreground {
             down.post(tap: .cghidEventTap)
             up.post(tap: .cghidEventTap)

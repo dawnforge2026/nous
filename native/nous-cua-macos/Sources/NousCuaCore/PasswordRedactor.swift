@@ -91,11 +91,13 @@ public enum PasswordRedactor {
     }
 
     /// Processes a captured `CGImage` headlessly via CoreGraphics + ImageIO:
-    /// 1. Resizes proportionally when `maxWidth` is provided and smaller than source width.
-    /// 2. Draws opaque `[REDACTED]` masks over all password rects & overlapping hard-denylisted windows
-    ///    BEFORE any `@uN` annotation boxes or image encoding.
-    /// 3. Optionally draws `@uN` bounding boxes + tags when `annotated == true`.
-    /// 4. Encodes to JPEG or PNG via `CGImageDestination`, respecting the 4 MiB payload ceiling.
+    /// 1. Draws opaque `[REDACTED]` masks over all password rects & overlapping hard-denylisted windows
+    ///    strictly BEFORE optional `@uN` annotation boxes, region crop, downscale, or encoding.
+    /// 2. Optionally draws `@uN` bounding boxes + tags when `annotated == true`.
+    /// 3. Optionally slices the already-redacted image to `cropRelLogical` (region zoom).
+    /// 4. Resizes proportionally when `maxWidth` is provided and smaller than working width.
+    /// 5. Encodes to JPEG or PNG via `CGImageDestination`, enforcing `<= 512 KiB` progressive
+    ///    JPEG compaction when `inlineImage == true` (default) or 4 MiB ceiling otherwise.
     public static func processScreenshot(
         cgImage: CGImage,
         windowBoundsLogical: Rect,
@@ -104,7 +106,9 @@ public enum PasswordRedactor {
         annotated: Bool = false,
         format: DesktopCuaScreenshotFormat = .jpeg,
         quality: Int = 82,
-        maxWidth: Int? = nil
+        maxWidth: Int? = nil,
+        cropRelLogical: Rect? = nil,
+        inlineImage: Bool = true
     ) throws -> ProcessedScreenshot {
         let srcWidth = cgImage.width
         let srcHeight = cgImage.height
@@ -116,31 +120,33 @@ public enum PasswordRedactor {
             )
         }
 
-        let targetWidth: Int
-        let targetHeight: Int
-        if let requestedMaxWidth = maxWidth {
+        // When no crop is requested, resize directly during initial draw; when cropping,
+        // keep full native source resolution for redaction & crop so zoomed region stays crisp.
+        let canvasWidth: Int
+        let canvasHeight: Int
+        if cropRelLogical == nil, let requestedMaxWidth = maxWidth {
             let clampedMax = min(max(requestedMaxWidth, 320), 1920)
             if srcWidth > clampedMax {
                 let ratio = Double(clampedMax) / Double(srcWidth)
-                targetWidth = clampedMax
-                targetHeight = max(1, Int((Double(srcHeight) * ratio).rounded()))
+                canvasWidth = clampedMax
+                canvasHeight = max(1, Int((Double(srcHeight) * ratio).rounded()))
             } else {
-                targetWidth = srcWidth
-                targetHeight = srcHeight
+                canvasWidth = srcWidth
+                canvasHeight = srcHeight
             }
         } else {
-            targetWidth = srcWidth
-            targetHeight = srcHeight
+            canvasWidth = srcWidth
+            canvasHeight = srcHeight
         }
 
-        let imageSize = ImageSize(width: targetWidth, height: targetHeight)
+        let canvasSize = ImageSize(width: canvasWidth, height: canvasHeight)
         let colorSpace = CGColorSpaceCreateDeviceRGB()
         let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue
 
         guard let context = CGContext(
             data: nil,
-            width: targetWidth,
-            height: targetHeight,
+            width: canvasWidth,
+            height: canvasHeight,
             bitsPerComponent: 8,
             bytesPerRow: 0,
             space: colorSpace,
@@ -154,9 +160,9 @@ public enum PasswordRedactor {
         }
 
         context.interpolationQuality = .high
-        context.draw(cgImage, in: CGRect(x: 0, y: 0, width: targetWidth, height: targetHeight))
+        context.draw(cgImage, in: CGRect(x: 0, y: 0, width: canvasWidth, height: canvasHeight))
 
-        // Step 1 (CRITICAL SECURITY ORDER): Draw opaque [REDACTED] masks BEFORE annotations & encoding.
+        // Step 1 (CRITICAL SECURITY ORDER): Draw opaque [REDACTED] masks BEFORE annotations, crop & encoding.
         var redactedCount = 0
         let maskFillColor = CGColor(red: 0.07, green: 0.07, blue: 0.09, alpha: 1.0)
         let maskStrokeColor = CGColor(red: 0.85, green: 0.18, blue: 0.18, alpha: 1.0)
@@ -166,11 +172,11 @@ public enum PasswordRedactor {
             guard let pxRect = Geometry.windowRelativeLogicalToImagePx(
                 rect: logicalRect,
                 windowBoundsLogical: windowBoundsLogical,
-                imageSizePx: imageSize
+                imageSizePx: canvasSize
             ) else {
                 continue
             }
-            let cgRect = Geometry.topLeftPxToCGContextRect(pxRect, imageHeightPx: targetHeight)
+            let cgRect = Geometry.topLeftPxToCGContextRect(pxRect, imageHeightPx: canvasHeight)
             context.saveGState()
             context.setFillColor(maskFillColor)
             context.fill(cgRect)
@@ -201,11 +207,11 @@ public enum PasswordRedactor {
                 guard let pxRect = Geometry.windowRelativeLogicalToImagePx(
                     rect: box.rectLogical,
                     windowBoundsLogical: windowBoundsLogical,
-                    imageSizePx: imageSize
+                    imageSizePx: canvasSize
                 ) else {
                     continue
                 }
-                let cgRect = Geometry.topLeftPxToCGContextRect(pxRect, imageHeightPx: targetHeight)
+                let cgRect = Geometry.topLeftPxToCGContextRect(pxRect, imageHeightPx: canvasHeight)
                 context.saveGState()
                 context.setStrokeColor(boxStrokeColor)
                 context.setLineWidth(1.5)
@@ -213,8 +219,8 @@ public enum PasswordRedactor {
 
                 let badgeWidth: CGFloat = max(24.0, CGFloat(box.ref.count) * 6.5 + 8.0)
                 let badgeHeight: CGFloat = 14.0
-                let maxBadgeX: CGFloat = max(0.0, CGFloat(targetWidth) - badgeWidth)
-                let maxBadgeY: CGFloat = max(0.0, CGFloat(targetHeight) - badgeHeight)
+                let maxBadgeX: CGFloat = max(0.0, CGFloat(canvasWidth) - badgeWidth)
+                let maxBadgeY: CGFloat = max(0.0, CGFloat(canvasHeight) - badgeHeight)
                 let badgeX: CGFloat = min(max(0.0, cgRect.minX), maxBadgeX)
                 let badgeY: CGFloat = min(max(0.0, cgRect.maxY - badgeHeight), maxBadgeY)
                 let badgeRect = CGRect(x: badgeX, y: badgeY, width: badgeWidth, height: badgeHeight)
@@ -231,7 +237,7 @@ public enum PasswordRedactor {
             }
         }
 
-        guard let finalImage = context.makeImage() else {
+        guard var workingImage = context.makeImage() else {
             throw DesktopCuaFailure(
                 code: .helperUnavailable,
                 message: "Failed to finalize redacted CGImage.",
@@ -239,21 +245,92 @@ public enum PasswordRedactor {
             )
         }
 
-        // Step 3: Encode via ImageIO CGImageDestination with 4 MiB ceiling protection.
+        // Step 3: Optional region crop (strictly AFTER password bitmap redaction).
+        if let cropRect = cropRelLogical {
+            guard let cropPx = Geometry.windowRelativeLogicalToImagePx(
+                rect: cropRect,
+                windowBoundsLogical: windowBoundsLogical,
+                imageSizePx: canvasSize
+            ) else {
+                throw DesktopCuaFailure(
+                    code: .helperUnavailable,
+                    message: "Crop region maps to zero pixels.",
+                    retryable: false
+                )
+            }
+            let cropX = max(0, min(canvasWidth - 1, Int(cropPx.x.rounded(.down))))
+            let cropY = max(0, min(canvasHeight - 1, Int(cropPx.y.rounded(.down))))
+            let cropW = max(1, min(canvasWidth - cropX, Int(cropPx.width.rounded(.up))))
+            let cropH = max(1, min(canvasHeight - cropY, Int(cropPx.height.rounded(.up))))
+            let topLeftCropRect = CGRect(x: cropX, y: cropY, width: cropW, height: cropH)
+            guard let sliced = workingImage.cropping(to: topLeftCropRect) else {
+                throw DesktopCuaFailure(
+                    code: .helperUnavailable,
+                    message: "Failed to crop redacted screenshot bitmap.",
+                    retryable: true
+                )
+            }
+            workingImage = sliced
+
+            if let requestedMaxWidth = maxWidth {
+                let clampedMax = min(max(requestedMaxWidth, 320), 1920)
+                if workingImage.width > clampedMax {
+                    let ratio = Double(clampedMax) / Double(workingImage.width)
+                    let scaledH = max(1, Int((Double(workingImage.height) * ratio).rounded()))
+                    workingImage = try resizeCGImage(workingImage, width: clampedMax, height: scaledH)
+                }
+            }
+        }
+
+        // Step 4: Encode via ImageIO CGImageDestination with progressive <=512 KiB inline JPEG compaction.
         let clampedQuality = min(max(quality, 30), 95)
-        let encodedData = try encodeImage(
-            finalImage,
+        let targetMaxBytes = (format == .jpeg && inlineImage)
+            ? desktopCuaInlineImageMaxBytes
+            : desktopCuaMaxPayloadBytes
+        let (encodedData, finalSize) = try encodeImage(
+            workingImage,
             format: format,
-            quality: clampedQuality
+            quality: clampedQuality,
+            targetMaxBytes: targetMaxBytes
         )
 
         let mimeType = (format == .png) ? "image/png" : "image/jpeg"
         return ProcessedScreenshot(
             data: encodedData,
             mimeType: mimeType,
-            imageSizePx: imageSize,
+            imageSizePx: finalSize,
             redactedRegionsCount: redactedCount
         )
+    }
+
+    private static func resizeCGImage(_ image: CGImage, width: Int, height: Int) throws -> CGImage {
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue
+        guard let ctx = CGContext(
+            data: nil,
+            width: max(1, width),
+            height: max(1, height),
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: colorSpace,
+            bitmapInfo: bitmapInfo
+        ) else {
+            throw DesktopCuaFailure(
+                code: .helperUnavailable,
+                message: "Failed to allocate CoreGraphics bitmap context for resize.",
+                retryable: true
+            )
+        }
+        ctx.interpolationQuality = .high
+        ctx.draw(image, in: CGRect(x: 0, y: 0, width: max(1, width), height: max(1, height)))
+        guard let resized = ctx.makeImage() else {
+            throw DesktopCuaFailure(
+                code: .helperUnavailable,
+                message: "Failed to produce resized CGImage.",
+                retryable: true
+            )
+        }
+        return resized
     }
 
     private static func drawCenteredLabel(
@@ -283,12 +360,13 @@ public enum PasswordRedactor {
     private static func encodeImage(
         _ image: CGImage,
         format: DesktopCuaScreenshotFormat,
-        quality: Int
-    ) throws -> Data {
+        quality: Int,
+        targetMaxBytes: Int = desktopCuaMaxPayloadBytes
+    ) throws -> (Data, ImageSize) {
         if format == .png {
             let data = try encodeSinglePass(image, uti: UTType.png.identifier, quality: nil)
             if data.count <= desktopCuaMaxPayloadBytes {
-                return data
+                return (data, ImageSize(width: image.width, height: image.height))
             }
             throw DesktopCuaFailure(
                 code: .helperUnavailable,
@@ -297,18 +375,47 @@ public enum PasswordRedactor {
             )
         }
 
-        let candidates = [quality, min(quality, 60), min(quality, 40), 30]
-        var lastSize = 0
-        for q in candidates {
+        let ceiling = max(1, min(targetMaxBytes, desktopCuaMaxPayloadBytes))
+        let qualitySteps = [quality, min(quality, 70), min(quality, 55), min(quality, 42), 30]
+        var lastData = Data()
+        var lastSize = ImageSize(width: image.width, height: image.height)
+
+        var seenQ = Set<Int>()
+        for q in qualitySteps where seenQ.insert(q).inserted {
             let data = try encodeSinglePass(image, uti: UTType.jpeg.identifier, quality: Double(q) / 100.0)
-            lastSize = data.count
-            if data.count <= desktopCuaMaxPayloadBytes {
-                return data
+            lastData = data
+            if data.count <= ceiling {
+                return (data, lastSize)
             }
+        }
+
+        // If still larger than the inline budget (e.g. dense 1920px image > 512 KiB),
+        // progressively downscale dimensions while staying >= 320px wide.
+        if ceiling < desktopCuaMaxPayloadBytes && image.width > 320 {
+            let scaleSteps: [Double] = [0.8, 0.65, 0.5, 0.35]
+            for factor in scaleSteps {
+                let nextW = max(320, Int((Double(image.width) * factor).rounded()))
+                if nextW >= lastSize.width { continue }
+                let nextH = max(1, Int((Double(image.height) * Double(nextW) / Double(image.width)).rounded()))
+                let scaled = try resizeCGImage(image, width: nextW, height: nextH)
+                lastSize = ImageSize(width: scaled.width, height: scaled.height)
+                for q in [min(quality, 60), 42, 30] {
+                    let data = try encodeSinglePass(scaled, uti: UTType.jpeg.identifier, quality: Double(q) / 100.0)
+                    lastData = data
+                    if data.count <= ceiling {
+                        return (data, lastSize)
+                    }
+                }
+                if nextW == 320 { break }
+            }
+        }
+
+        if lastData.count <= desktopCuaMaxPayloadBytes {
+            return (lastData, lastSize)
         }
         throw DesktopCuaFailure(
             code: .helperUnavailable,
-            message: "Encoded JPEG screenshot exceeds 4 MiB limit (\(lastSize) bytes); request smaller maxWidth.",
+            message: "Encoded JPEG screenshot exceeds 4 MiB limit (\(lastData.count) bytes); request smaller maxWidth.",
             retryable: false
         )
     }

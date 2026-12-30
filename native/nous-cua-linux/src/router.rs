@@ -2,7 +2,10 @@ use crate::cache::{
     collect_annotation_targets, collect_password_rects, compute_tree_diff, count_nodes,
     redact_password_nodes, AtspiNodeRef, CachedNode, CachedScreenshotGeometry, SnapshotCache,
 };
-use crate::imaging::{map_point_from_logical_bounds, process_and_encode_screenshot};
+use crate::imaging::{
+    map_point_with_crop_from_logical_bounds, process_and_encode_screenshot_with_options,
+    resolve_crop_rect, MAX_SCREENSHOT_PAYLOAD_BYTES,
+};
 use crate::policy::{
     canonical_executable_basename, classify_sensitive_category, is_hard_denylisted,
     is_hard_denylisted_app_id, normalize_app_id,
@@ -10,13 +13,14 @@ use crate::policy::{
 use crate::protocol::{
     DesktopCuaA11yNode, DesktopCuaActionName, DesktopCuaActionParams, DesktopCuaActionResult,
     DesktopCuaAppsParams, DesktopCuaAppsResult, DesktopCuaCapabilities,
-    DesktopCuaCapabilitiesParams, DesktopCuaErrorCode, DesktopCuaPingResult, DesktopCuaRect,
-    DesktopCuaScreenshotParams, DesktopCuaScreenshotResult, DesktopCuaSensitiveCategory,
-    DesktopCuaShutdownResult, DesktopCuaSnapshotParams, DesktopCuaSnapshotResult,
-    DesktopCuaTreeDiff, DesktopCuaVerifiedAppIdentity, DesktopCuaWindowInfo,
-    DesktopCuaWindowsParams, DesktopCuaWindowsResult, HelperError, JsonRpcRequest, JsonRpcResponse,
-    HELPER_VERSION, JSONRPC_INVALID_PARAMS, JSONRPC_INVALID_REQUEST, JSONRPC_METHOD_NOT_FOUND,
-    JSONRPC_PARSE_ERROR,
+    DesktopCuaCapabilitiesParams, DesktopCuaErrorCode, DesktopCuaInputMonitorParams,
+    DesktopCuaInputMonitorReason, DesktopCuaInputMonitorResult, DesktopCuaPingResult,
+    DesktopCuaRect, DesktopCuaScreenshotParams, DesktopCuaScreenshotResult,
+    DesktopCuaSensitiveCategory, DesktopCuaShutdownResult, DesktopCuaSnapshotParams,
+    DesktopCuaSnapshotResult, DesktopCuaTreeDiff, DesktopCuaVerifiedAppIdentity,
+    DesktopCuaWindowInfo, DesktopCuaWindowsParams, DesktopCuaWindowsResult, HelperError,
+    JsonRpcRequest, JsonRpcResponse, HELPER_VERSION, JSONRPC_INVALID_PARAMS,
+    JSONRPC_INVALID_REQUEST, JSONRPC_METHOD_NOT_FOUND, JSONRPC_PARSE_ERROR,
 };
 use image::RgbaImage;
 use serde_json::Value;
@@ -127,7 +131,139 @@ pub trait DesktopCuaDriver {
         resolved_to_point: Option<ResolvedPoint>,
     ) -> Result<DesktopCuaActionResult, HelperError>;
 
+    fn input_monitor(
+        &mut self,
+        _params: &DesktopCuaInputMonitorParams,
+    ) -> Result<DesktopCuaInputMonitorResult, HelperError> {
+        Ok(DesktopCuaInputMonitorResult {
+            supported: false,
+            armed: false,
+            preempted: false,
+            reason: None,
+            timestamp_ms: None,
+        })
+    }
+
     fn shutdown(&mut self) {}
+}
+
+/// Pure cross-platform human-input preemption tracker for mouse deadband + Escape detection.
+#[derive(Debug, Clone)]
+pub struct HumanInputPreemptionGuard {
+    armed: bool,
+    deadband_px: f64,
+    anchor_cursor: Option<(i32, i32)>,
+    preempted: bool,
+    reason: Option<DesktopCuaInputMonitorReason>,
+    timestamp_ms: Option<u64>,
+}
+
+impl Default for HumanInputPreemptionGuard {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl HumanInputPreemptionGuard {
+    pub const DEFAULT_DEADBAND_PX: f64 = 12.0;
+
+    pub fn new() -> Self {
+        Self {
+            armed: false,
+            deadband_px: Self::DEFAULT_DEADBAND_PX,
+            anchor_cursor: None,
+            preempted: false,
+            reason: None,
+            timestamp_ms: None,
+        }
+    }
+
+    pub fn is_armed(&self) -> bool {
+        self.armed
+    }
+
+    pub fn arm(&mut self, cursor: Option<(i32, i32)>, deadband_px: Option<f64>) {
+        self.armed = true;
+        self.deadband_px = deadband_px.unwrap_or(Self::DEFAULT_DEADBAND_PX).max(0.0);
+        self.anchor_cursor = cursor;
+        self.preempted = false;
+        self.reason = None;
+        self.timestamp_ms = None;
+    }
+
+    pub fn disarm(&mut self) {
+        self.armed = false;
+        self.preempted = false;
+        self.reason = None;
+        self.timestamp_ms = None;
+        self.anchor_cursor = None;
+    }
+
+    pub fn record_synthetic(&mut self, cursor: Option<(i32, i32)>) {
+        if let Some(pt) = cursor {
+            self.anchor_cursor = Some(pt);
+        }
+    }
+
+    pub fn observe_poll(
+        &mut self,
+        cursor: Option<(i32, i32)>,
+        escape_pressed: bool,
+        now_epoch_ms: u64,
+    ) {
+        if !self.armed || self.preempted {
+            return;
+        }
+        if escape_pressed {
+            self.preempted = true;
+            self.reason = Some(DesktopCuaInputMonitorReason::EscapeKey);
+            self.timestamp_ms = Some(now_epoch_ms);
+            return;
+        }
+        if let Some(cur) = cursor {
+            if let Some(anchor) = self.anchor_cursor {
+                let dist = (f64::from(cur.0 - anchor.0)).hypot(f64::from(cur.1 - anchor.1));
+                if dist > self.deadband_px {
+                    self.preempted = true;
+                    self.reason = Some(DesktopCuaInputMonitorReason::MouseMove);
+                    self.timestamp_ms = Some(now_epoch_ms);
+                }
+            } else {
+                self.anchor_cursor = Some(cur);
+            }
+        }
+    }
+
+    pub fn status(&self, supported: bool) -> DesktopCuaInputMonitorResult {
+        DesktopCuaInputMonitorResult {
+            supported,
+            armed: self.armed,
+            preempted: self.preempted,
+            reason: self.reason,
+            timestamp_ms: self.timestamp_ms,
+        }
+    }
+
+    pub fn assert_not_preempted(&self, window_id: Option<&str>) -> Result<(), HelperError> {
+        if self.armed && self.preempted {
+            let reason_str = match self.reason {
+                Some(DesktopCuaInputMonitorReason::EscapeKey) => "escape_key",
+                Some(DesktopCuaInputMonitorReason::MouseClick) => "mouse_click",
+                Some(DesktopCuaInputMonitorReason::MouseMove) => "mouse_move",
+                _ => "physical_input",
+            };
+            let mut err = HelperError::cua(
+                DesktopCuaErrorCode::HumanInputPreempted,
+                format!("Desktop CUA preempted by physical human input ({reason_str}); pausing automation."),
+            )
+            .with_detail(reason_str);
+            if let Some(wid) = window_id {
+                err = err.with_window_id(wid);
+            }
+            return Err(err);
+        }
+        Ok(())
+    }
 }
 
 pub struct Router<D: DesktopCuaDriver> {
@@ -266,6 +402,11 @@ impl<D: DesktopCuaDriver> Router<D> {
             "action" => {
                 let params: DesktopCuaActionParams = parse_params(params_obj)?;
                 let res = self.handle_action(params)?;
+                to_json_value(res)
+            }
+            "input_monitor" => {
+                let params: DesktopCuaInputMonitorParams = parse_params(params_obj)?;
+                let res = self.driver.input_monitor(&params)?;
                 to_json_value(res)
             }
             "shutdown" => {
@@ -444,7 +585,37 @@ impl<D: DesktopCuaDriver> Router<D> {
                     raw.annotations
                 };
 
-                let encoded = process_and_encode_screenshot(
+                let resolved_crop = if let Some(ref crop) = params.crop {
+                    let ref_geom = crop
+                        .screenshot_id
+                        .as_deref()
+                        .and_then(|sid| self.cache.get_screenshot_geometry(sid, now))
+                        .or_else(|| {
+                            window
+                                .as_ref()
+                                .and_then(|w| self.cache.latest_screenshot_for_window(&w.window_id, now))
+                        });
+                    let ref_active = ref_geom
+                        .as_ref()
+                        .map(|g| g.crop_bounds_logical.unwrap_or(g.window_bounds_logical));
+                    let ref_img_size = ref_geom
+                        .as_ref()
+                        .map(|g| g.image_size_px)
+                        .or(Some(crate::protocol::DesktopCuaImageSize {
+                            width: raw.image.width(),
+                            height: raw.image.height(),
+                        }));
+                    Some(resolve_crop_rect(
+                        crop,
+                        &raw.window_bounds_logical,
+                        ref_active.as_ref(),
+                        ref_img_size,
+                    )?)
+                } else {
+                    None
+                };
+
+                let encoded = process_and_encode_screenshot_with_options(
                     raw.image,
                     &raw.window_bounds_logical,
                     &combined_redactions,
@@ -453,6 +624,9 @@ impl<D: DesktopCuaDriver> Router<D> {
                     params.format,
                     params.quality,
                     params.max_width,
+                    resolved_crop.as_ref().map(|(rel, _)| rel),
+                    params.inline_image.unwrap_or(true),
+                    MAX_SCREENSHOT_PAYLOAD_BYTES,
                 )?;
 
                 let screenshot_id = raw
@@ -492,6 +666,7 @@ impl<D: DesktopCuaDriver> Router<D> {
                     byte_size: encoded.byte_size,
                     image_size_px: encoded.image_size_px,
                     window_bounds_logical: raw.window_bounds_logical,
+                    crop_bounds_logical: resolved_crop.map(|(_, global)| global),
                     dpi_scale: raw.dpi_scale,
                     redacted_regions_count: encoded.redacted_regions_count,
                     border_shown: raw.border_shown,
@@ -505,6 +680,7 @@ impl<D: DesktopCuaDriver> Router<D> {
                 screenshot_id: result.screenshot_id.clone(),
                 window_id: result.window_id.clone(),
                 window_bounds_logical: result.window_bounds_logical,
+                crop_bounds_logical: result.crop_bounds_logical,
                 image_size_px: result.image_size_px,
                 dpi_scale: result.dpi_scale,
                 created_at: now,
@@ -628,18 +804,24 @@ impl<D: DesktopCuaDriver> Router<D> {
                 .and_then(|sid| cache.get_screenshot_geometry(sid, now))
                 .or_else(|| cache.latest_screenshot_for_window(&window.window_id, now));
 
-            let (logical_bounds, dpi_scale, image_size) = if let Some(g) = geom {
+            let (logical_bounds, crop_bounds, dpi_scale, image_size) = if let Some(g) = geom {
                 (
                     g.window_bounds_logical,
+                    g.crop_bounds_logical,
                     g.dpi_scale,
                     Some(g.image_size_px),
                 )
             } else {
-                (window.bounds, window.dpi_scale, None)
+                (window.bounds, None, window.dpi_scale, None)
             };
 
-            let (physical_x, physical_y) =
-                map_point_from_logical_bounds(pt, &logical_bounds, dpi_scale, image_size)?;
+            let (physical_x, physical_y) = map_point_with_crop_from_logical_bounds(
+                pt,
+                &logical_bounds,
+                crop_bounds.as_ref(),
+                dpi_scale,
+                image_size,
+            )?;
             Ok(ResolvedPoint {
                 physical_x,
                 physical_y,

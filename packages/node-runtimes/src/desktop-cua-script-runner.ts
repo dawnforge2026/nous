@@ -23,6 +23,9 @@ export const ALLOWED_DESKTOP_CUA_SCRIPT_OPS = [
   "pressKey",
   "scroll",
   "focus",
+  "moveResize",
+  "screenshot",
+  "assert",
   "sleep",
 ] as const;
 
@@ -31,6 +34,38 @@ export type DesktopCuaScriptOpName = (typeof ALLOWED_DESKTOP_CUA_SCRIPT_OPS)[num
 const ALLOWED_OP_SET = new Set<string>(ALLOWED_DESKTOP_CUA_SCRIPT_OPS);
 const DANGEROUS_OBJECT_KEYS = new Set<string>(["__proto__", "constructor", "prototype"]);
 
+/**
+ * Structured non-security script execution error carrying captured logs, op counts, and failed op
+ * so `DesktopCuaBridge.script()` can return a `cua_repl`-grade partial-failure payload while direct
+ * callers of `runSandboxedDesktopCuaScript` still receive a normal rejected Error.
+ */
+export class DesktopCuaScriptExecutionError extends Error {
+  public readonly errorMessage: string;
+  public readonly logs: string[];
+  public readonly opsExecuted: number;
+  public readonly durationMs: number;
+  public readonly failedOp?: string;
+
+  constructor(opts: {
+    message: string;
+    errorMessage: string;
+    logs: string[];
+    opsExecuted: number;
+    durationMs: number;
+    failedOp?: string;
+  }) {
+    super(opts.message);
+    this.name = "DesktopCuaScriptExecutionError";
+    this.errorMessage = opts.errorMessage;
+    this.logs = opts.logs;
+    this.opsExecuted = opts.opsExecuted;
+    this.durationMs = opts.durationMs;
+    if (opts.failedOp !== undefined) {
+      this.failedOp = opts.failedOp;
+    }
+  }
+}
+
 export interface DesktopCuaScriptRunnerHost {
   /** Execute one allowlisted single-window op with an abort signal and remaining time budget. */
   executeOp(
@@ -38,12 +73,14 @@ export interface DesktopCuaScriptRunnerHost {
     args: unknown[],
     opts: { signal: AbortSignal; remainingMs: number },
   ): Promise<unknown>;
+  /** Optional pre-op guard (e.g. physical human-input preemption check). */
+  beforeOp?(op: DesktopCuaScriptOpName): Promise<void>;
   /** Redact secrets and any raw typed inputs from logs, serialized return values, and errors. */
   redactText(text: string): string;
   /**
-   * Optional classifier for fatal security/policy/identity errors (e.g. `APP_DENYLISTED`,
-   * `WINDOW_NOT_FOUND`, `PASSWORD_FIELD_BLOCKED`) that MUST immediately terminate the script
-   * rather than allowing user code to swallow them in a `try/catch`.
+   * Optional classifier for fatal security/policy/identity/preemption errors (e.g. `APP_DENYLISTED`,
+   * `WINDOW_NOT_FOUND`, `PASSWORD_FIELD_BLOCKED`, `HUMAN_INPUT_PREEMPTED`) that MUST immediately
+   * terminate the script rather than allowing user code to swallow them in a `try/catch`.
    */
   isFatalSecurityError?(err: unknown): boolean;
 }
@@ -124,22 +161,102 @@ const INNER_VM_BOOTSTRAP = String.raw`
   }
 
   const winMethods = Object.create(null);
-  winMethods.snapshot = Object.freeze(async function snapshot(opts) { return invoke("snapshot", [opts]); });
-  winMethods.find = Object.freeze(async function find(query) { return invoke("find", [query]); });
-  winMethods.exists = Object.freeze(async function exists(query) { return invoke("exists", [query]); });
-  winMethods.waitFor = Object.freeze(async function waitFor(query) { return invoke("waitFor", [query]); });
-  winMethods.click = Object.freeze(async function click(opts) { return invoke("click", [opts]); });
-  winMethods.doubleClick = Object.freeze(async function doubleClick(opts) { return invoke("doubleClick", [opts]); });
-  winMethods.rightClick = Object.freeze(async function rightClick(opts) { return invoke("rightClick", [opts]); });
-  winMethods.clickMatch = Object.freeze(async function clickMatch(query) { return invoke("clickMatch", [query]); });
-  winMethods.typeText = Object.freeze(async function typeText(opts) { return invoke("typeText", [opts]); });
-  winMethods.setValue = Object.freeze(async function setValue(opts) { return invoke("setValue", [opts]); });
-  winMethods.pressKey = Object.freeze(async function pressKey(opts) { return invoke("pressKey", [opts]); });
-  winMethods.scroll = Object.freeze(async function scroll(opts) { return invoke("scroll", [opts]); });
+  winMethods.snapshot = Object.freeze(async function snapshot(...args) { return invoke("snapshot", args); });
+  winMethods.find = Object.freeze(async function find(...args) { return invoke("find", args); });
+  winMethods.exists = Object.freeze(async function exists(...args) { return invoke("exists", args); });
+  winMethods.waitFor = Object.freeze(async function waitFor(...args) { return invoke("waitFor", args); });
+  winMethods.click = Object.freeze(async function click(...args) { return invoke("click", args); });
+  winMethods.doubleClick = Object.freeze(async function doubleClick(...args) { return invoke("doubleClick", args); });
+  winMethods.rightClick = Object.freeze(async function rightClick(...args) { return invoke("rightClick", args); });
+  winMethods.clickMatch = Object.freeze(async function clickMatch(...args) { return invoke("clickMatch", args); });
+  winMethods.typeText = Object.freeze(async function typeText(...args) { return invoke("typeText", args); });
+  winMethods.setValue = Object.freeze(async function setValue(...args) { return invoke("setValue", args); });
+  winMethods.pressKey = Object.freeze(async function pressKey(...args) { return invoke("pressKey", args); });
+  winMethods.scroll = Object.freeze(async function scroll(...args) { return invoke("scroll", args); });
   winMethods.focus = Object.freeze(async function focus() { return invoke("focus", []); });
+  winMethods.moveResize = Object.freeze(async function moveResize(...args) { return invoke("moveResize", args); });
+  winMethods.screenshot = Object.freeze(async function screenshot(...args) { return invoke("screenshot", args); });
+  winMethods.assert = Object.freeze(async function assert(...args) { return invoke("assert", args); });
   winMethods.sleep = Object.freeze(async function sleep(ms) { return invoke("sleep", [ms]); });
 
-  const win = Object.freeze(winMethods);
+  const frozenWinTarget = Object.freeze(winMethods);
+  const availableWinMethodNames = Object.keys(frozenWinTarget);
+
+  function suggestWinMethod(name) {
+    const lower = String(name || "").toLowerCase();
+    const aliasMap = {
+      tap: "click",
+      dblclick: "doubleClick",
+      doubleclick: "doubleClick",
+      rightclick: "rightClick",
+      type: "typeText",
+      fill: "setValue",
+      input: "typeText",
+      key: "pressKey",
+      press: "pressKey",
+      hotkey: "pressKey",
+      wait: "waitFor",
+      capture: "screenshot",
+      snap: "snapshot",
+      resize: "moveResize",
+      move: "moveResize",
+      expect: "assert",
+    };
+    if (aliasMap[lower]) return aliasMap[lower];
+    let best = null;
+    let bestScore = Infinity;
+    for (const candidate of availableWinMethodNames) {
+      const cl = candidate.toLowerCase();
+      if (cl.includes(lower) || lower.includes(cl)) return candidate;
+      // Simple Levenshtein distance for 1-2 character typos (e.g. clcik -> click)
+      const a = lower;
+      const b = cl;
+      const dp = Array.from({ length: a.length + 1 }, (_, i) => i);
+      for (let j = 1; j <= b.length; j++) {
+        let prev = dp[0];
+        dp[0] = j;
+        for (let i = 1; i <= a.length; i++) {
+          const tmp = dp[i];
+          dp[i] = Math.min(dp[i] + 1, dp[i - 1] + 1, prev + (a[i - 1] === b[j - 1] ? 0 : 1));
+          prev = tmp;
+        }
+      }
+      const dist = dp[a.length];
+      if (dist <= 2 && dist < bestScore) {
+        bestScore = dist;
+        best = candidate;
+      }
+    }
+    return best;
+  }
+
+  const IGNORED_PROXY_PROPS = new Set(["then", "toJSON", "valueOf", "toString", "constructor"]);
+  const win = new Proxy(frozenWinTarget, {
+    get(target, prop) {
+      if (typeof prop === "symbol") {
+        return target[prop];
+      }
+      if (Object.prototype.hasOwnProperty.call(target, prop)) {
+        return target[prop];
+      }
+      if (IGNORED_PROXY_PROPS.has(prop)) {
+        return undefined;
+      }
+      const suggestion = suggestWinMethod(prop);
+      const hint = suggestion ? ' (did you mean "win.' + suggestion + '"?)' : "";
+      throw new TypeError(
+        'Unknown win method "' +
+          String(prop) +
+          '"' +
+          hint +
+          ". Available win.* methods: " +
+          availableWinMethodNames.join(", "),
+      );
+    },
+    has(target, prop) {
+      return typeof prop === "string" && Object.prototype.hasOwnProperty.call(target, prop);
+    },
+  });
 
   const log = Object.freeze(function log(...args) {
     const line = args.map(formatArg).join(" ");
@@ -458,10 +575,21 @@ export async function runSandboxedDesktopCuaScript(
   const rawLogs: string[] = [];
   let logBytes = 0;
   let opsExecuted = 0;
+  let lastFailedOp: string | undefined;
   let settled = false;
   let doneReceived = false;
   let worker: Worker | null = null;
   let timeoutHandle: ReturnType<typeof setTimeout> | null = null;
+
+  const makeExecutionError = (prefixedMessage: string, rawMessage?: string): DesktopCuaScriptExecutionError =>
+    new DesktopCuaScriptExecutionError({
+      message: prefixedMessage,
+      errorMessage: host.redactText(rawMessage ?? prefixedMessage),
+      logs: rawLogs.map((line) => host.redactText(line)),
+      opsExecuted,
+      durationMs: Math.max(0, Date.now() - startedAt),
+      ...(lastFailedOp ? { failedOp: lastFailedOp } : {}),
+    });
 
   const terminateWorkerCleanly = async (): Promise<void> => {
     try {
@@ -518,9 +646,8 @@ export async function runSandboxedDesktopCuaScript(
   opts.signal?.addEventListener("abort", onExternalAbort, { once: true });
 
   timeoutHandle = setTimeout(() => {
-    void finishError(
-      new Error(`DESKTOP_CUA_SCRIPT_TIMEOUT: Desktop CUA script timed out after ${timeoutMs}ms`),
-    );
+    const msg = `DESKTOP_CUA_SCRIPT_TIMEOUT: Desktop CUA script timed out after ${timeoutMs}ms`;
+    void finishError(makeExecutionError(msg, msg));
   }, timeoutMs);
   timeoutHandle.unref();
 
@@ -604,7 +731,7 @@ export async function runSandboxedDesktopCuaScript(
               typeof record.error === "string" && record.error.trim().length > 0
                 ? host.redactText(record.error)
                 : "Desktop CUA script failed";
-            await finishError(new Error(`DESKTOP_CUA_SCRIPT_ERROR: ${errMsg}`));
+            await finishError(makeExecutionError(`DESKTOP_CUA_SCRIPT_ERROR: ${errMsg}`, errMsg));
           }
         });
         return;
@@ -626,35 +753,49 @@ export async function runSandboxedDesktopCuaScript(
           }
 
           if (!ALLOWED_OP_SET.has(op)) {
-            await finishError(
-              new Error(
-                `DESKTOP_CUA_SCRIPT_OP_FORBIDDEN: Operation "${op}" is not allowed in desktop CUA scripts`,
-              ),
-            );
+            const msg = `DESKTOP_CUA_SCRIPT_OP_FORBIDDEN: Operation "${op}" is not allowed in desktop CUA scripts`;
+            lastFailedOp = op || undefined;
+            await finishError(makeExecutionError(msg, msg));
             return;
           }
 
           if (opsExecuted >= maxOps) {
-            await finishError(
-              new Error(
-                `DESKTOP_CUA_SCRIPT_MAX_OPS_EXCEEDED: Desktop CUA script exceeded maxOps limit (${maxOps})`,
-              ),
-            );
+            const msg = `DESKTOP_CUA_SCRIPT_MAX_OPS_EXCEEDED: Desktop CUA script exceeded maxOps limit (${maxOps})`;
+            lastFailedOp = op;
+            await finishError(makeExecutionError(msg, msg));
             return;
           }
 
           const remainingMs = deadline - Date.now();
           if (remainingMs <= 0) {
-            await finishError(
-              new Error(
-                `DESKTOP_CUA_SCRIPT_TIMEOUT: Desktop CUA script timed out after ${timeoutMs}ms`,
-              ),
-            );
+            const msg = `DESKTOP_CUA_SCRIPT_TIMEOUT: Desktop CUA script timed out after ${timeoutMs}ms`;
+            lastFailedOp = op;
+            await finishError(makeExecutionError(msg, msg));
+            return;
+          }
+
+          const typedOp = op as DesktopCuaScriptOpName;
+
+          try {
+            if (host.beforeOp) {
+              await host.beforeOp(typedOp);
+            }
+          } catch (preErr) {
+            if (opts.signal?.aborted) {
+              await finishError(makeAbortError(opts.signal.reason));
+              return;
+            }
+            if (host.isFatalSecurityError?.(preErr)) {
+              await finishError(preErr instanceof Error ? preErr : new Error(String(preErr)));
+              return;
+            }
+            lastFailedOp = op;
+            const message = host.redactText(preErr instanceof Error ? preErr.message : String(preErr));
+            await finishError(makeExecutionError(`DESKTOP_CUA_SCRIPT_ERROR: ${message}`, message));
             return;
           }
 
           opsExecuted += 1;
-          const typedOp = op as DesktopCuaScriptOpName;
 
           try {
             let value: unknown;
@@ -690,6 +831,7 @@ export async function runSandboxedDesktopCuaScript(
               await finishError(err instanceof Error ? err : new Error(String(err)));
               return;
             }
+            lastFailedOp = op;
             if (!settled) {
               const message = host.redactText(err instanceof Error ? err.message : String(err));
               port1.postMessage({ type: "op_result", id, ok: false, error: message });
