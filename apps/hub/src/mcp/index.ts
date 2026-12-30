@@ -9,6 +9,7 @@ import { registerMemoryMcpTools } from "./memory.js";
 import { registerMobileCuaMcpTools } from "./mobile-cua.js";
 import { registerRaceMcpTools } from "./race.js";
 import { registerRecipeMcpTools } from "./recipes.js";
+import { registerVisualGroundingMcpTools } from "./visual-grounding.js";
 import { registerWorkstreamMcpTools } from "./workstream.js";
 import { registerWorktreeMcpTools } from "./worktree.js";
 
@@ -47,10 +48,11 @@ export const MCP_REGISTRARS: readonly HubMcpRegistrarEntry[] = [
     register: registerChannelScheduleDecisionMcpTools,
   },
 
-  // CUA (browser, desktop, mobile)
+  // CUA (browser, desktop, mobile, optional visual grounding)
   { id: "browser-cua", group: "browser", register: registerBrowserCuaMcpTools },
   { id: "desktop-cua", group: "computer", register: registerDesktopCuaMcpTools },
   { id: "mobile-cua", group: "mobile", register: registerMobileCuaMcpTools },
+  { id: "visual-grounding", group: "browser", register: registerVisualGroundingMcpTools },
 
   // Lifecycle opt-in
   { id: "lifecycle", group: "lifecycle", register: registerLifecycleMcpTools },

@@ -22,6 +22,7 @@ import { registerChannelsCommands } from "./commands/channels.js";
 import { registerCompletionCommand } from "./commands/completion.js";
 import { registerComputerCommands } from "./commands/computer.js";
 import { registerCronOpsCommands } from "./commands/cron-ops.js";
+import { registerCuaCommands } from "./commands/cua.js";
 import { registerDevicesCommands } from "./commands/devices.js";
 import { registerFederationCommands } from "./commands/federation.js";
 import { registerGitPtyCommands } from "./commands/git-pty.js";
@@ -342,6 +343,7 @@ export function buildCli(): Command {
   registerBrowserCommands(ctx);
   registerComputerCommands(ctx);
   registerMobileCommands(ctx);
+  registerCuaCommands(ctx);
   registerChannelsCommands(ctx);
   registerDevicesCommands(ctx);
   registerFederationCommands(ctx);

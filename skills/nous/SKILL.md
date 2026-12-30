@@ -15,6 +15,7 @@ Use `nous` whenever you need to dispatch AI sessions, run commands, manage persi
    - Remote browser (`agent-browser`, SSO, Chinese `insert_text`, `chrome-devtools-mcp`) -> read `references/browser.md`
    - Native desktop CUA (`nous_computer_*` MCP / `nous computer`, opt-in macOS/Windows/Linux) -> read `references/computer.md`
    - Mobile CUA (`nous_mobile_*` MCP / `nous mobile`, opt-in Android ADB-wire & iOS WDA/simctl) -> read `references/mobile.md`
+   - Optional System 1 visual grounding (`nous_cua_ground_visual` / `nous cua ground-visual`, `<canvas>`/low-A11y fallback) -> read `references/cua-visual.md`
    - Persistent background terminals (`herdr-core` / `nous pty`) -> read `references/pty.md`
    - Per-turn Hidden Git Refs & atomic rollback (`nous timemachine`) -> read `references/timemachine.md`
    - Workstreams, Observatory, `doctor --sync`, dual-instance `work`/`home` profiles, 3-OS deploy, `lifecycle`, Cron -> read `references/ops.md`

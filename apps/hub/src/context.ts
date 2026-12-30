@@ -21,6 +21,7 @@ import type {
   SelectedMemoryCardMatch,
   SimilarMemoryCardWarning,
 } from "@nous/knowledge";
+import type { VisualGroundingEngineDeps } from "@nous/node-runtimes";
 import type {
   ApprovalGrantRecord,
   ApprovalRequest,
@@ -87,6 +88,8 @@ import type {
   SkillDraft,
   TaskTraceResponse,
   ToolCategory,
+  VisualGroundingConfig,
+  VisualGroundingConfigInput,
   WorkstreamDoc,
   WorkstreamDocSummary,
   WorkstreamRecord,
@@ -348,6 +351,12 @@ export interface HubServerOptions {
   allowInsecureDesktopCuaTransport?: boolean;
   /** Explicitly allow Mobile CUA (`mobile.*`) RPCs over non-loopback cleartext `ws://` connections. Default false. */
   allowInsecureMobileCuaTransport?: boolean;
+  /** Optional System 1 visual grounding fallback config (disabled by default; zero latency/cost until opted in). */
+  visualGrounding?: Partial<VisualGroundingConfigInput>;
+  /** Optional in-memory credentials map used to resolve `visualGrounding.apiKeyEnvVar` (never persisted/logged). */
+  visualGroundingCredentials?: Record<string, string | undefined>;
+  /** Optional custom fetch / OCR / cropper / compactor dependencies for deterministic visual grounding tests. */
+  visualGroundingDeps?: Omit<VisualGroundingEngineDeps, "credentials">;
   /** Optional profile name for lifecycle status/reports (defaults to NOUS_PROFILE or "default"). */
   profileName?: string;
   /** Optional friendly Hub display name shown in mobile pairing & bootstrap metadata. */
@@ -1322,6 +1331,8 @@ export interface HubContext {
   readonly deltaCoalesceWindowMs: number;
   readonly allowInsecureDesktopCuaTransport: boolean;
   readonly allowInsecureMobileCuaTransport: boolean;
+  readonly visualGroundingConfig: VisualGroundingConfig;
+  readonly visualGroundingDeps: VisualGroundingEngineDeps;
   readonly staticMcpServers: McpServerConfig[];
   readonly lifecycleLauncher?: HubLifecycleLauncher;
   readonly generateWorkstreamClosureSummary?: HubServerOptions["generateWorkstreamClosureSummary"];

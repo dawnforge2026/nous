@@ -701,6 +701,7 @@ describe("Hub Bounded State Memory (REST API, MCP Tools, L0 Hard-Block, Project 
       "browser-cua",
       "desktop-cua",
       "mobile-cua",
+      "visual-grounding",
       "lifecycle",
     ]);
 
