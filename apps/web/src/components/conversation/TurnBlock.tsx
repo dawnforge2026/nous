@@ -1,6 +1,5 @@
 import { memo, useMemo, useState } from "react";
 import {
-  AlertTriangle,
   ArrowUpRight,
   BellOff,
   BookmarkPlus,
@@ -13,14 +12,11 @@ import {
   FolderGit2,
   GitCompare,
   GitFork,
-  Info,
   Loader2,
   MessageSquareShare,
-  OctagonX,
   Pencil,
   RefreshCw,
   RotateCcw,
-  ShieldAlert,
   Sparkles,
   Star,
   Swords,
@@ -52,7 +48,6 @@ import {
   computeCacheHitPercent,
   extractQuickReplyOptions,
   formatDurationHuman,
-  formatPolicyRejectionLabel,
   getSessionStatusMeta,
   groupSubagentToolSteps,
   isNoticeOnlyTurn,
@@ -99,6 +94,14 @@ import {
   ThinkingBlock,
   ToolTimelineGroup,
 } from "./ToolTimelineGroup.js";
+import {
+  resolveTurnRenderDiagnostics,
+  TurnCancelledNotice,
+  TurnEmptyDiagnosticCard,
+  TurnErrorBanner,
+  TurnPolicyInlineNotice,
+  TurnPreservedPartialCard,
+} from "./TurnDiagnosticsPrimitives.js";
 import { sanitizeInternalIds, SubagentSwimlanes } from "./SubagentSwimlanes.js";
 import { RaceSwimlaneCard } from "../race/RaceSwimlaneCard.js";
 import { dispatchOpenBroadcastModal } from "../../lib/broadcast-modal-events.js";
@@ -762,25 +765,16 @@ function ConversationTurnBlockInner({
   const hasSettledFinalText = Boolean(
     turn.assistantFinal && extractedFinal && extractedFinal.cleanedMarkdown.trim().length > 0,
   );
-  const hasSettledFinalArtifacts = Boolean(
-    turn.assistantFinal?.artifacts && turn.assistantFinal.artifacts.length > 0,
-  );
-  const isEmptySettledFinal = Boolean(
-    !isStreamingThisTurn &&
-      turn.assistantFinal &&
-      !hasSettledFinalText &&
-      !hasSettledFinalArtifacts &&
-      !turn.error &&
-      !turn.cancelled,
-  );
-  const policyRejections = turn.assistantFinal?.policyRejections ?? [];
-  const hasErroredTools = turn.tools.some((t) => Boolean(t.isError));
-  const emptyDiagnosticKind: "policy_rejection" | "tool_error" | "empty" =
-    policyRejections.length > 0
-      ? "policy_rejection"
-      : hasErroredTools
-        ? "tool_error"
-        : "empty";
+  const {
+    policyRejections,
+    hasSettledFinalArtifacts,
+    isEmptySettledFinal,
+    emptyDiagnosticKind,
+    preservedPartialText,
+  } = resolveTurnRenderDiagnostics(turn, {
+    isStreaming: isStreamingThisTurn,
+    hasSettledFinalText,
+  });
   const showQuickReplies = Boolean(
     isCurrentSegment &&
       !readOnly &&
@@ -1719,181 +1713,33 @@ function ConversationTurnBlockInner({
               onLiveStreamFrame={onLiveStreamFrame}
             />
           ) : !isStreamingThisTurn && turn.assistantFinal && extractedFinal && hasSettledFinalText ? (
-            <div key="turn-assistant-body" className="nous-assistant-body">
-              <MarkdownRenderer
-                content={extractedFinal.cleanedMarkdown}
-                eventId={`turn_${segmentSessionId}_${turn.turnIndex}`}
-                theme={theme}
-                onFileClick={onOpenFile}
-                linkContext={linkContext}
-              />
-            </div>
-          ) : isEmptySettledFinal ? (
-            <div
-              key="turn-empty-diagnostic"
-              data-testid="empty-turn-diagnostic-card"
-              data-diagnostic-kind={emptyDiagnosticKind}
-              style={{
-                display: "flex",
-                flexDirection: "column",
-                gap: 7,
-                padding: "10px 13px",
-                borderRadius: 10,
-                border:
-                  emptyDiagnosticKind === "empty"
-                    ? "1px solid var(--border-hairline)"
-                    : "1px solid color-mix(in srgb, var(--status-warn) 34%, var(--border-hairline))",
-                background:
-                  emptyDiagnosticKind === "empty"
-                    ? "var(--bg-subtle)"
-                    : "color-mix(in srgb, var(--status-warn) 7%, var(--bg-subtle))",
-                color: "var(--text-secondary)",
-                fontSize: 12.5,
-                lineHeight: 1.55,
-              }}
-            >
-              {emptyDiagnosticKind === "policy_rejection" ? (
-                <>
-                  <div
-                    style={{
-                      display: "flex",
-                      alignItems: "center",
-                      gap: 7,
-                      color: "var(--status-warn)",
-                      fontWeight: 600,
-                    }}
-                  >
-                    <ShieldAlert size={14} style={{ flexShrink: 0 }} />
-                    <span>触发安全策略拦截，本轮提前结束且未返回正文回复</span>
-                  </div>
-                  <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                    {policyRejections.map((rej, idx) => (
-                      <div
-                        key={`${rej.reason}_${rej.timestamp ?? idx}_${idx}`}
-                        data-testid="empty-turn-policy-rejection-item"
-                        style={{
-                          display: "flex",
-                          flexDirection: "column",
-                          gap: 3,
-                          padding: "6px 9px",
-                          borderRadius: 8,
-                          background: "var(--bg-surface)",
-                          border: "1px solid var(--border-hairline)",
-                          fontSize: 12,
-                        }}
-                      >
-                        <div
-                          style={{
-                            display: "flex",
-                            alignItems: "center",
-                            gap: 6,
-                            flexWrap: "wrap",
-                          }}
-                        >
-                          <span style={{ fontWeight: 600, color: "var(--text-primary)" }}>
-                            {formatPolicyRejectionLabel(rej.reason)}
-                          </span>
-                          <span
-                            className="mono"
-                            style={{
-                              fontSize: 10.5,
-                              padding: "1px 6px",
-                              borderRadius: 999,
-                              background: "var(--bg-subtle)",
-                              border: "1px solid var(--border-hairline)",
-                              color: "var(--text-muted)",
-                            }}
-                          >
-                            {rej.reason}
-                          </span>
-                          {rej.toolName && (
-                            <span
-                              className="mono"
-                              style={{ fontSize: 10.5, color: "var(--text-faint)" }}
-                            >
-                              · {rej.toolName}
-                            </span>
-                          )}
-                        </div>
-                        {rej.summary && (
-                          <div
-                            className="mono"
-                            style={{
-                              fontSize: 11.5,
-                              color: "var(--text-secondary)",
-                              wordBreak: "break-word",
-                            }}
-                          >
-                            {rej.summary}
-                          </div>
-                        )}
-                        {rej.matchedPath && (
-                          <div
-                            className="mono"
-                            style={{
-                              fontSize: 11,
-                              color: "var(--text-muted)",
-                              wordBreak: "break-all",
-                            }}
-                          >
-                            受保护路径：{rej.matchedPath}
-                          </div>
-                        )}
-                      </div>
-                    ))}
-                  </div>
-                  <div style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
-                    你可以展开上方工具执行记录排查详情，或在调整指令与目录权限后点击下方「重试」。
-                  </div>
-                </>
-              ) : emptyDiagnosticKind === "tool_error" ? (
-                <>
-                  <div
-                    style={{
-                      display: "flex",
-                      alignItems: "center",
-                      gap: 7,
-                      color: "var(--status-warn)",
-                      fontWeight: 600,
-                    }}
-                  >
-                    <AlertTriangle size={14} style={{ flexShrink: 0 }} />
-                    <span>本轮因工具执行报错提前结束，未返回正文回复</span>
-                  </div>
-                  <div style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
-                    你可以展开上方工具详情查看报错输出，或点击下方「重试」重新执行。
-                  </div>
-                </>
-              ) : (
-                <div
-                  style={{
-                    display: "flex",
-                    alignItems: "center",
-                    gap: 7,
-                    color: "var(--text-muted)",
-                    flexWrap: "wrap",
-                  }}
-                >
-                  <Info size={14} style={{ flexShrink: 0 }} />
-                  <span>本轮执行已结束，未返回正文内容</span>
-                  {turn.assistantFinal?.stopReason && (
-                    <span
-                      className="mono"
-                      style={{
-                        fontSize: 10.5,
-                        padding: "1px 6px",
-                        borderRadius: 999,
-                        background: "var(--bg-surface)",
-                        border: "1px solid var(--border-hairline)",
-                        color: "var(--text-faint)",
-                      }}
-                    >
-                      {turn.assistantFinal.stopReason}
-                    </span>
-                  )}
-                </div>
+            <>
+              {policyRejections.length > 0 && (
+                <TurnPolicyInlineNotice
+                  policyRejections={policyRejections}
+                  variant="standard"
+                />
               )}
-            </div>
+              <div key="turn-assistant-body" className="nous-assistant-body">
+                <MarkdownRenderer
+                  content={extractedFinal.cleanedMarkdown}
+                  eventId={`turn_${segmentSessionId}_${turn.turnIndex}`}
+                  theme={theme}
+                  onFileClick={onOpenFile}
+                  linkContext={linkContext}
+                />
+              </div>
+            </>
+          ) : isEmptySettledFinal ? (
+            <TurnEmptyDiagnosticCard
+              key="turn-empty-diagnostic"
+              kind={emptyDiagnosticKind}
+              policyRejections={policyRejections}
+              stopReason={turn.assistantFinal?.stopReason}
+              variant="standard"
+              testId="empty-turn-diagnostic-card"
+              policyItemTestId="empty-turn-policy-rejection-item"
+            />
           ) : null}
 
           {!isStreamingThisTurn && turn.assistantFinal && extractedFinal ? (
@@ -2203,157 +2049,78 @@ function ConversationTurnBlockInner({
 
           {/* Cancelled Turn Notice (when no final text & no error) */}
           {turn.cancelled && !turn.assistantFinal && !turn.error && (
-            <div
-              style={{
-                display: "inline-flex",
-                alignItems: "center",
-                gap: 8,
-                padding: "7px 11px",
-                borderRadius: 10,
-                background: "var(--bg-subtle)",
-                border: "1px solid var(--border-hairline)",
-                color: "var(--text-muted)",
-                fontSize: 12.5,
-                alignSelf: "flex-start",
-              }}
-            >
-              <OctagonX size={13} />
-              <span>本轮执行已中止</span>
-              {!readOnly && !isRunning && parsedChannel && (
-                <button
-                  type="button"
-                  className="ui-btn ui-btn-ghost ui-btn-xs"
-                  disabled={sending || rollingBackTurn !== null}
-                  onClick={() =>
-                    void onRollbackAndResend(
-                      turn.turnIndex,
-                      parsedChannel.body,
-                      "重试",
-                      turn.userEvent?.artifacts,
-                    )
-                  }
-                >
-                  <RefreshCw size={11} />
-                  <span>重新执行</span>
-                </button>
-              )}
-            </div>
-          )}
-
-          {/* Preserved Partial Output Streamed Before Error */}
-          {!isStreamingThisTurn &&
-            !turn.assistantFinal &&
-            turn.error?.partialText &&
-            turn.error.partialText.trim().length > 0 && (
-              <div
-                data-testid="turn-error-partial-text"
-                style={{
-                  display: "flex",
-                  flexDirection: "column",
-                  gap: 8,
-                  padding: "10px 13px",
-                  borderRadius: 10,
-                  border:
-                    "1px solid color-mix(in srgb, var(--status-warn) 30%, var(--border-hairline))",
-                  background: "color-mix(in srgb, var(--status-warn) 5%, var(--bg-subtle))",
-                }}
-              >
-                <div
-                  style={{
-                    display: "flex",
-                    alignItems: "center",
-                    justifyContent: "space-between",
-                    gap: 8,
-                    flexWrap: "wrap",
-                  }}
-                >
-                  <span
-                    data-testid="turn-error-partial-badge"
-                    style={{
-                      display: "inline-flex",
-                      alignItems: "center",
-                      gap: 5,
-                      fontSize: 11.5,
-                      fontWeight: 600,
-                      color: "var(--status-warn)",
-                    }}
-                  >
-                    <AlertTriangle size={12} style={{ flexShrink: 0 }} />
-                    <span>异常中断前已输出内容（部分回复）</span>
-                  </span>
+            <TurnCancelledNotice
+              variant="standard"
+              action={
+                !readOnly && !isRunning && parsedChannel ? (
                   <button
                     type="button"
-                    data-testid="copy-partial-text-btn"
                     className="ui-btn ui-btn-ghost ui-btn-xs"
+                    disabled={sending || rollingBackTurn !== null}
                     onClick={() =>
-                      void onCopyText(
-                        `${copyPrefix}a_${turn.turnIndex}`,
-                        turn.error!.partialText!,
+                      void onRollbackAndResend(
+                        turn.turnIndex,
+                        parsedChannel.body,
+                        "重试",
+                        turn.userEvent?.artifacts,
                       )
                     }
                   >
-                    {copiedKey === `${copyPrefix}a_${turn.turnIndex}` ? (
-                      <Check size={12} />
-                    ) : (
-                      <Copy size={12} />
-                    )}
-                    <span>
-                      {copiedKey === `${copyPrefix}a_${turn.turnIndex}` ? "已复制" : "复制"}
-                    </span>
+                    <RefreshCw size={11} />
+                    <span>重新执行</span>
                   </button>
-                </div>
-                <div className="nous-assistant-body">
-                  <MarkdownRenderer
-                    content={turn.error.partialText}
-                    eventId={`turn_partial_${segmentSessionId}_${turn.turnIndex}`}
-                    theme={theme}
-                    onFileClick={onOpenFile}
-                    linkContext={linkContext}
-                  />
-                </div>
-              </div>
-            )}
+                ) : undefined
+              }
+            />
+          )}
+
+          {/* Preserved Partial Output Streamed Before Error */}
+          {preservedPartialText && (
+            <TurnPreservedPartialCard
+              partialText={preservedPartialText}
+              eventId={`turn_partial_${segmentSessionId}_${turn.turnIndex}`}
+              theme={theme}
+              variant="standard"
+              testId="turn-error-partial-text"
+              badgeTestId="turn-error-partial-badge"
+              copyBtnTestId="copy-partial-text-btn"
+              copied={copiedKey === `${copyPrefix}a_${turn.turnIndex}`}
+              onCopy={() =>
+                void onCopyText(`${copyPrefix}a_${turn.turnIndex}`, preservedPartialText)
+              }
+              onOpenFile={onOpenFile}
+              linkContext={linkContext}
+            />
+          )}
 
           {/* Turn Error */}
           {turn.error && (
-            <div
-              data-testid="turn-error-banner"
-              style={{
-                padding: "10px 13px",
-                borderRadius: 10,
-                background: "var(--status-danger-bg)",
-                color: "var(--status-danger)",
-                fontSize: 12.5,
-                display: "flex",
-                alignItems: "center",
-                justifyContent: "space-between",
-                gap: 10,
-                flexWrap: "wrap",
-              }}
-            >
-              <span>
-                <strong>执行异常 ({turn.error.code})：</strong>
-                {turn.error.message}
-              </span>
-              {!readOnly && !isRunning && parsedChannel && (
-                <button
-                  type="button"
-                  className="ui-btn ui-btn-xs"
-                  disabled={sending || rollingBackTurn !== null}
-                  onClick={() =>
-                    void onRollbackAndResend(
-                      turn.turnIndex,
-                      parsedChannel.body,
-                      "重试",
-                      turn.userEvent?.artifacts,
-                    )
-                  }
-                >
-                  <RefreshCw size={11} />
-                  <span>重试</span>
-                </button>
-              )}
-            </div>
+            <TurnErrorBanner
+              code={turn.error.code}
+              message={turn.error.message}
+              variant="standard"
+              testId="turn-error-banner"
+              action={
+                !readOnly && !isRunning && parsedChannel ? (
+                  <button
+                    type="button"
+                    className="ui-btn ui-btn-xs"
+                    disabled={sending || rollingBackTurn !== null}
+                    onClick={() =>
+                      void onRollbackAndResend(
+                        turn.turnIndex,
+                        parsedChannel.body,
+                        "重试",
+                        turn.userEvent?.artifacts,
+                      )
+                    }
+                  >
+                    <RefreshCw size={11} />
+                    <span>重试</span>
+                  </button>
+                ) : undefined
+              }
+            />
           )}
         </div>
       )}

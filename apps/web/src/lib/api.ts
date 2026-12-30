@@ -3333,7 +3333,13 @@ export function formatDraftReviewFeedback(params: {
 export async function fetchSessionEvents(
   hubUrl: string,
   sessionId: string,
-  opts?: { tail?: number; beforeSeq?: number; signal?: AbortSignal },
+  opts?: {
+    tail?: number;
+    beforeSeq?: number;
+    turnsLimit?: number;
+    maxEvents?: number;
+    signal?: AbortSignal;
+  },
 ): Promise<SessionEventsResponse> {
   const qs = new URLSearchParams();
   if (typeof opts?.tail === "number" && Number.isFinite(opts.tail) && opts.tail > 0) {
@@ -3341,6 +3347,12 @@ export async function fetchSessionEvents(
   }
   if (typeof opts?.beforeSeq === "number" && Number.isFinite(opts.beforeSeq) && opts.beforeSeq > 0) {
     qs.set("beforeSeq", String(Math.floor(opts.beforeSeq)));
+  }
+  if (typeof opts?.turnsLimit === "number" && Number.isFinite(opts.turnsLimit) && opts.turnsLimit > 0) {
+    qs.set("turnsLimit", String(Math.floor(opts.turnsLimit)));
+  }
+  if (typeof opts?.maxEvents === "number" && Number.isFinite(opts.maxEvents) && opts.maxEvents > 0) {
+    qs.set("maxEvents", String(Math.floor(opts.maxEvents)));
   }
   const suffix = qs.toString() ? `?${qs.toString()}` : "";
   return await hubFetch<SessionEventsResponse>(
