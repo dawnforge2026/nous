@@ -97,12 +97,16 @@ struct InlineVisualCardView: View {
     var isStreaming: Bool = false
 
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.nousOnAsyncContentHeightChange) private var onAsyncContentHeightChange
     @State private var pool = InlineVisualWebViewPool.shared
     @State private var cardInstanceId = UUID().uuidString
     @State private var measuredHeight: CGFloat = 140
+    @State private var isHeightCapped: Bool = false
     @State private var showSource = false
     @State private var copied = false
     @State private var isFullscreenPresented = false
+
+    private static let maxInlineHeight: CGFloat = 560
 
     private var renderTheme: MermaidRenderTheme {
         colorScheme == .dark ? .dark : .light
@@ -144,23 +148,75 @@ struct InlineVisualCardView: View {
             } else {
                 #if canImport(UIKit) && canImport(WebKit)
                 if isWebViewActive {
-                    SandboxedInlineVisualWebView(
-                        htmlDocument: sandboxedDocument,
-                        allowScroll: false,
-                        onHeightChange: { nextHeight in
-                            let clamped = max(80, min(560, ceil(nextHeight) + 4))
-                            if abs(clamped - measuredHeight) > 2 {
-                                measuredHeight = clamped
-                                pool.recordHeight(clamped, for: contentSignature)
+                    ZStack(alignment: .bottom) {
+                        SandboxedInlineVisualWebView(
+                            htmlDocument: sandboxedDocument,
+                            allowScroll: false,
+                            onHeightChange: { nextHeight in
+                                let rawHeight = ceil(nextHeight) + 4
+                                let clamped = max(80, min(Self.maxInlineHeight, rawHeight))
+                                let capped = rawHeight > Self.maxInlineHeight + 6
+                                if isHeightCapped != capped {
+                                    isHeightCapped = capped
+                                }
+                                if abs(clamped - measuredHeight) > 2 {
+                                    measuredHeight = clamped
+                                    pool.recordHeight(clamped, for: contentSignature)
+                                    if let notify = onAsyncContentHeightChange {
+                                        Task { @MainActor in
+                                            await Task.yield()
+                                            notify()
+                                        }
+                                    }
+                                }
+                            },
+                            onSnapshotCaptured: { img in
+                                pool.storeSnapshot(img, for: contentSignature)
                             }
-                        },
-                        onSnapshotCaptured: { img in
-                            pool.storeSnapshot(img, for: contentSignature)
+                        )
+                        .frame(height: measuredHeight)
+                        .frame(maxWidth: .infinity)
+                        .accessibilityIdentifier("inline-visual-webview")
+
+                        if isHeightCapped {
+                            VStack(spacing: 0) {
+                                LinearGradient(
+                                    colors: [
+                                        NousTheme.cardBackground.opacity(0),
+                                        NousTheme.cardBackground.opacity(0.92),
+                                        NousTheme.cardBackground,
+                                    ],
+                                    startPoint: .top,
+                                    endPoint: .bottom
+                                )
+                                .frame(height: 52)
+                                .allowsHitTesting(false)
+                            }
+                            .overlay(alignment: .bottom) {
+                                Button {
+                                    Haptics.light()
+                                    isFullscreenPresented = true
+                                } label: {
+                                    Label(
+                                        L10n.t("View full screen", "全屏查看全部"),
+                                        systemImage: "arrow.up.left.and.arrow.down.right"
+                                    )
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(NousTheme.accent)
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 6)
+                                    .background(.regularMaterial, in: Capsule())
+                                    .overlay(
+                                        Capsule().strokeBorder(NousTheme.accent.opacity(0.28), lineWidth: 0.75)
+                                    )
+                                    .shadow(color: Color.black.opacity(0.08), radius: 6, y: 2)
+                                }
+                                .buttonStyle(CalmPressButtonStyle())
+                                .padding(.bottom, 10)
+                                .accessibilityIdentifier("inline-visual-overflow-fullscreen-button")
+                            }
                         }
-                    )
-                    .frame(height: measuredHeight)
-                    .frame(maxWidth: .infinity)
-                    .accessibilityIdentifier("inline-visual-webview")
+                    }
                 } else {
                     frozenOrDeferredVisualPlaceholder
                 }

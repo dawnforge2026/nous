@@ -71,6 +71,9 @@ struct SessionsListView: View {
         let sessions = store.snapshot.sessions
 
         for session in sessions {
+            if session.isSidechatSession {
+                continue
+            }
             if let rolled = session.rolledOverTo, !rolled.isEmpty {
                 continue
             }
@@ -992,7 +995,7 @@ struct SessionsListView: View {
                             .foregroundStyle(NousTheme.inkTertiary)
                     }
 
-                    if let preview = session.lastMessagePreview ?? session.firstUserPreview, !preview.isEmpty {
+                    if let preview = session.displayPreview, !preview.isEmpty {
                         Text(preview)
                             .font(.caption)
                             .foregroundStyle(NousTheme.inkSecondary)

@@ -141,15 +141,7 @@ struct ConversationDetailView: View {
     }
 
     private var activeTrayPlan: SessionPlanSnapshot? {
-        guard let s = session, let plan = s.latestPlan, !plan.entries.isEmpty else {
-            return nil
-        }
-        let isIdleOrClosed = s.status == "idle" || s.status == "closed"
-        let derived = s.effectiveDerivedState
-        let isProtectedDerived = derived == .waitingDelegation || derived == .waitingWakeup || derived == .error
-        let done = plan.entries.filter { $0.status == "completed" }.count
-        let isStale = isIdleOrClosed && !isProtectedDerived && done < plan.entries.count && (s.turnCount - plan.turnIndex >= 2)
-        return isStale ? nil : plan
+        session?.activeTrayPlan
     }
 
     private var currentDockItemIds: Set<String> {
@@ -185,7 +177,9 @@ struct ConversationDetailView: View {
     }
 
     private var isInitialLoadingState: Bool {
-        (store.loadedSessionId != sessionId || store.isSyncing)
+        (store.loadedSessionId != sessionId
+            || store.isLoadingSessionId == sessionId
+            || store.isSyncing)
             && cachedTimeline.items.isEmpty
             && store.priorChapters.isEmpty
     }
@@ -214,6 +208,24 @@ struct ConversationDetailView: View {
 
                         ZStack(alignment: .bottomTrailing) {
                             conversationScrollContainer(proxy: proxy)
+                                .overlay(alignment: .top) {
+                                    LinearGradient(
+                                        colors: [NousTheme.canvas.opacity(0.82), NousTheme.canvas.opacity(0)],
+                                        startPoint: .top,
+                                        endPoint: .bottom
+                                    )
+                                    .frame(height: 10)
+                                    .allowsHitTesting(false)
+                                }
+                                .overlay(alignment: .bottom) {
+                                    LinearGradient(
+                                        colors: [NousTheme.canvas.opacity(0), NousTheme.canvas.opacity(0.88), NousTheme.canvas],
+                                        startPoint: .top,
+                                        endPoint: .bottom
+                                    )
+                                    .frame(height: 22)
+                                    .allowsHitTesting(false)
+                                }
 
                             // Isolated leaf view observes only isPinnedToBottom & isViewportShort
                             ScrollToBottomFloatingButton(scrollController: scrollController) {
@@ -256,9 +268,7 @@ struct ConversationDetailView: View {
                             rebuildFindMatchCache()
                             activeFindIndex = 0
                             if let firstMatchId = cachedFindMatchIds.first {
-                                withAnimation(.easeInOut(duration: 0.2)) {
-                                    proxy.scrollTo("ev-\(firstMatchId)", anchor: .center)
-                                }
+                                scrollToFindMatch(eventId: firstMatchId, proxy: proxy)
                             }
                         }
                         .onChange(of: isFindBarPresented) { _, _ in
@@ -297,12 +307,20 @@ struct ConversationDetailView: View {
                     },
                     onRequestSlashSheetAction: { action in
                         presentSlashAction(action)
+                    },
+                    onComposerHeightChange: { _ in
+                        if scrollController.isPinnedToBottom {
+                            scrollController.requestScrollToBottom(animated: false)
+                        }
                     }
                 )
             }
         }
         .background(NousTheme.canvas)
         .environment(\.nousFilePreviewContext, filePreviewContext)
+        .environment(\.nousOnAsyncContentHeightChange, {
+            scrollController.requestScrollToBottomIfPinned(animated: false)
+        })
         .navigationTitle(session?.displayTitle ?? L10n.t("Session", "会话"))
         .navigationBarTitleDisplayMode(.inline)
         .toolbar(.hidden, for: .tabBar)
@@ -318,27 +336,6 @@ struct ConversationDetailView: View {
                 }
                 .accessibilityLabel(L10n.t("Side Chat", "旁聊"))
                 .accessibilityIdentifier("conversation-sidechat-button")
-
-                Button {
-                    Haptics.light()
-                    withAnimation(.easeInOut(duration: 0.2)) {
-                        isFindBarPresented.toggle()
-                    }
-                    if isFindBarPresented {
-                        isFindFieldFocused = true
-                    } else {
-                        findQuery = ""
-                        activeFindIndex = 0
-                        isFindFieldFocused = false
-                    }
-                } label: {
-                    Image(systemName: "magnifyingglass")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(isFindBarPresented ? NousTheme.accent : NousTheme.inkPrimary)
-                }
-                .accessibilityLabel(L10n.t("Find in Conversation", "搜索当前对话"))
-                .accessibilityIdentifier("conversation-find-button")
-                .keyboardShortcut("f", modifiers: .command)
 
                 Button {
                     Haptics.light()
@@ -358,6 +355,11 @@ struct ConversationDetailView: View {
                 startAtTop: startAtTop,
                 hasHighlightTurn: highlightTurnIndex != nil
             )
+            showPlanExpanded = false
+            isActionDockExpanded = false
+            isFindBarPresented = false
+            findQuery = ""
+            activeFindIndex = 0
             didScrollToHighlightTurn = false
             didSeedDockItems = false
             fetchedSubagentSummaries = []
@@ -663,11 +665,12 @@ struct ConversationDetailView: View {
                     let envelope: SystemTurnEnvelope? = (ev.kind == "user_msg" && !rawText.isEmpty)
                         ? SystemTurnEnvelopeParser.parse(rawText)
                         : nil
+                    let isFirstDelegationTurn = isDelegationSession && ev.kind == "user_msg" && ev.turnIndex <= 1
                     let parsedUser: ParsedUserMessage? = (envelope == nil)
                         ? ChannelMessageParser.parse(
                             rawText,
-                            sessionSource: ev.payload["source"]?.stringValue ?? sessionEdgeKind,
-                            isDelegationSession: isDelegationSession
+                            sessionSource: ev.payload["source"]?.stringValue,
+                            isDelegationSession: isFirstDelegationTurn
                         )
                         : nil
                     userCache[ev.id] = PrecomputedUserRowData(
@@ -730,6 +733,8 @@ struct ConversationDetailView: View {
             IOS18ConversationScrollContainer(
                 sessionId: sessionId,
                 initialAnchor: initialScrollAnchor,
+                proxy: proxy,
+                bottomAnchorId: "conversation-bottom-anchor",
                 scrollController: scrollController,
                 canLoadMore: canLoadMoreHistory,
                 isLoadingMore: isLoadingMoreHistory,
@@ -737,14 +742,14 @@ struct ConversationDetailView: View {
                     triggerLoadEarlierHistory(proxy: proxy, isManualTap: false)
                 }
             ) {
-                conversationTimelineContent(proxy: proxy, includeLegacyAnchor: false)
+                conversationTimelineContent(proxy: proxy)
             }
         } else {
             ScrollView {
-                conversationTimelineContent(proxy: proxy, includeLegacyAnchor: true)
+                conversationTimelineContent(proxy: proxy)
             }
             .defaultScrollAnchor(initialScrollAnchor)
-            .contentMargins(.bottom, 16, for: .scrollContent)
+            .contentMargins(.bottom, 18, for: .scrollContent)
             .background(NousTheme.canvas)
             .scrollDismissesKeyboard(.interactively)
             .accessibilityIdentifier("conversation-scroll-view")
@@ -766,7 +771,7 @@ struct ConversationDetailView: View {
     }
 
     @ViewBuilder
-    private func conversationTimelineContent(proxy: ScrollViewProxy, includeLegacyAnchor: Bool) -> some View {
+    private func conversationTimelineContent(proxy: ScrollViewProxy) -> some View {
         LazyVStack(alignment: .leading, spacing: 14) {
             // Top pagination status / iOS 17 sentinel / end-cap
             historyPaginationHeader(proxy: proxy)
@@ -856,13 +861,11 @@ struct ConversationDetailView: View {
                 }
             }
 
-            // Legacy iOS 17 bottom anchor (iOS 18+ uses native ScrollPosition.scrollTo(edge: .bottom))
-            if includeLegacyAnchor {
-                Color.clear
-                    .frame(height: 1)
-                    .id("conversation-bottom-anchor")
-                    .modifier(LegacyBottomPinFallbackModifier(scrollController: scrollController))
-            }
+            // Concrete trailing bottom anchor on ALL iOS versions (prevents LazyVStack bottom overshoot blank screens)
+            Color.clear
+                .frame(height: 1)
+                .id("conversation-bottom-anchor")
+                .modifier(LegacyBottomPinFallbackModifier(scrollController: scrollController))
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 14)
@@ -991,10 +994,25 @@ struct ConversationDetailView: View {
                             return
                         }
                         scrollController.cancelPrependRestore()
+                        scrollController.lastTriggerAt = Date()
                         var txn = Transaction()
                         txn.disablesAnimations = true
                         withTransaction(txn) {
                             proxy.scrollTo(anchorId, anchor: .top)
+                        }
+                        // Brief non-animated settle pass if LazyVStack height re-estimation drifted back near top
+                        let targetSid = sessionId
+                        Task { @MainActor in
+                            try? await Task.sleep(for: .milliseconds(45))
+                            guard sessionId == targetSid,
+                                  !scrollController.isUserScrolling,
+                                  !scrollController.isPinnedToBottom,
+                                  scrollController.currentOffsetY < 160 else { return }
+                            var settleTxn = Transaction()
+                            settleTxn.disablesAnimations = true
+                            withTransaction(settleTxn) {
+                                proxy.scrollTo(anchorId, anchor: .top)
+                            }
                         }
                     } else if scrollController.heightBeforePrepend != nil {
                         scrollController.prependReadyForRestore = true
@@ -1169,7 +1187,7 @@ struct ConversationDetailView: View {
 
     private func stickyStatusBar(_ s: SessionSummary) -> some View {
         VStack(spacing: 0) {
-            HStack(spacing: 8) {
+            HStack(spacing: 6) {
                 Button {
                     Haptics.light()
                     showSessionInspector = true
@@ -1197,6 +1215,35 @@ struct ConversationDetailView: View {
 
                 Button {
                     Haptics.light()
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        isFindBarPresented.toggle()
+                    }
+                    if isFindBarPresented {
+                        isFindFieldFocused = true
+                    } else {
+                        findQuery = ""
+                        activeFindIndex = 0
+                        isFindFieldFocused = false
+                    }
+                } label: {
+                    Image(systemName: "magnifyingglass")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(isFindBarPresented ? NousTheme.accent : NousTheme.inkSecondary)
+                        .frame(width: 30, height: 30)
+                        .background(
+                            isFindBarPresented ? NousTheme.accentSoft : NousTheme.surfaceSubtle.opacity(0.85),
+                            in: Circle()
+                        )
+                        .frame(minWidth: 36, minHeight: 36)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(CalmPressButtonStyle())
+                .accessibilityLabel(L10n.t("Find in Conversation", "搜索当前对话"))
+                .accessibilityIdentifier("conversation-find-button")
+                .keyboardShortcut("f", modifiers: .command)
+
+                Button {
+                    Haptics.light()
                     showModelSwitcher = true
                 } label: {
                     HStack(spacing: 4) {
@@ -1209,8 +1256,8 @@ struct ConversationDetailView: View {
                     .foregroundStyle(NousTheme.inkSecondary)
                     .padding(.horizontal, 10)
                     .padding(.vertical, 5)
-                    .background(NousTheme.surfaceSubtle, in: Capsule())
-                    .frame(minHeight: 36)
+                    .background(NousTheme.surfaceSubtle.opacity(0.85), in: Capsule())
+                    .frame(minHeight: 34)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(CalmPressButtonStyle())
@@ -1218,9 +1265,9 @@ struct ConversationDetailView: View {
                 .accessibilityIdentifier("conversation-model-pill")
             }
             .padding(.horizontal, 14)
-            .padding(.vertical, 7)
-            .background(.bar)
-            Divider().overlay(NousTheme.hairline)
+            .padding(.vertical, 5)
+            .background(NousTheme.canvas.opacity(0.96))
+            Divider().overlay(NousTheme.hairline.opacity(0.55))
         }
     }
 
@@ -1280,13 +1327,14 @@ struct ConversationDetailView: View {
                         .accessibilityIdentifier("conversation-find-count")
                 }
 
-                HStack(spacing: 2) {
+                HStack(spacing: 0) {
                     Button {
                         stepFindMatch(delta: -1, proxy: proxy)
                     } label: {
                         Image(systemName: "chevron.up")
                             .font(.caption.weight(.bold))
-                            .frame(width: 28, height: 28)
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .foregroundStyle(matches.isEmpty ? NousTheme.inkTertiary : NousTheme.inkPrimary)
@@ -1299,7 +1347,8 @@ struct ConversationDetailView: View {
                     } label: {
                         Image(systemName: "chevron.down")
                             .font(.caption.weight(.bold))
-                            .frame(width: 28, height: 28)
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .foregroundStyle(matches.isEmpty ? NousTheme.inkTertiary : NousTheme.inkPrimary)
@@ -1308,7 +1357,7 @@ struct ConversationDetailView: View {
                     .accessibilityIdentifier("conversation-find-next")
                 }
 
-                Button(L10n.t("Done", "完成")) {
+                Button {
                     Haptics.light()
                     withAnimation(.easeInOut(duration: 0.18)) {
                         isFindBarPresented = false
@@ -1316,20 +1365,45 @@ struct ConversationDetailView: View {
                     findQuery = ""
                     activeFindIndex = 0
                     isFindFieldFocused = false
+                } label: {
+                    Text(L10n.t("Done", "完成"))
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(NousTheme.accent)
+                        .padding(.horizontal, 6)
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
                 }
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(NousTheme.accent)
                 .buttonStyle(.plain)
                 .fixedSize(horizontal: true, vertical: false)
                 .accessibilityIdentifier("conversation-find-close")
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
+            .padding(.leading, 12)
+            .padding(.trailing, 4)
+            .padding(.vertical, 2)
             .background(NousTheme.surface)
             Divider().overlay(NousTheme.hairline)
         }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("conversation-find-bar")
+    }
+
+    private func scrollToFindMatch(eventId: String, proxy: ScrollViewProxy) {
+        let query = findQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        let blockTargetId: String? = {
+            guard !query.isEmpty,
+                  let assistantData = cachedTimeline.assistantDataByEventId[eventId],
+                  let blockId = ConversationSearchMatcher.firstMatchingBlockId(
+                      query: query,
+                      inMarkdown: assistantData.displayMarkdown
+                  ) else {
+                return nil
+            }
+            return "ev-\(eventId)-blk-\(blockId)"
+        }()
+        let targetId = blockTargetId ?? "ev-\(eventId)"
+        withAnimation(.easeInOut(duration: 0.22)) {
+            proxy.scrollTo(targetId, anchor: .center)
+        }
     }
 
     private func stepFindMatch(delta: Int, proxy: ScrollViewProxy) {
@@ -1338,10 +1412,7 @@ struct ConversationDetailView: View {
         Haptics.selection()
         let nextIndex = (activeFindIndex + delta + matches.count) % matches.count
         activeFindIndex = nextIndex
-        let targetId = matches[nextIndex]
-        withAnimation(.easeInOut(duration: 0.22)) {
-            proxy.scrollTo("ev-\(targetId)", anchor: .center)
-        }
+        scrollToFindMatch(eventId: matches[nextIndex], proxy: proxy)
     }
 
     // MARK: - Unified Inset Floating Card Tray (Action Dock + Session Plan Bar)
@@ -1558,28 +1629,37 @@ struct ConversationDetailView: View {
 
             if showPlanExpanded {
                 Divider().overlay(NousTheme.hairline)
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 7) {
-                        ForEach(Array(plan.entries.enumerated()), id: \.offset) { _, entry in
-                            HStack(alignment: .top, spacing: 8) {
-                                Image(systemName: entry.status == "completed" ? "checkmark.circle.fill" : (entry.status == "in_progress" ? "arrow.circlepath" : "circle"))
-                                    .font(.caption)
-                                    .foregroundStyle(entry.status == "completed" ? NousTheme.ok : (entry.status == "in_progress" ? NousTheme.accent : NousTheme.inkTertiary))
-                                    .padding(.top, 1)
-                                Text(entry.content)
-                                    .font(.caption)
-                                    .foregroundStyle(entry.status == "completed" ? NousTheme.inkSecondary : NousTheme.inkPrimary)
-                                    .strikethrough(entry.status == "completed")
-                                    .fixedSize(horizontal: false, vertical: true)
-                            }
+                let planList = VStack(alignment: .leading, spacing: 7) {
+                    ForEach(Array(plan.entries.enumerated()), id: \.offset) { _, entry in
+                        HStack(alignment: .top, spacing: 8) {
+                            Image(systemName: entry.status == "completed" ? "checkmark.circle.fill" : (entry.status == "in_progress" ? "arrow.circlepath" : "circle"))
+                                .font(.caption)
+                                .foregroundStyle(entry.status == "completed" ? NousTheme.ok : (entry.status == "in_progress" ? NousTheme.accent : NousTheme.inkTertiary))
+                                .padding(.top, 1)
+                            Text(entry.content)
+                                .font(.caption)
+                                .foregroundStyle(entry.status == "completed" ? NousTheme.inkSecondary : NousTheme.inkPrimary)
+                                .strikethrough(entry.status == "completed")
+                                .fixedSize(horizontal: false, vertical: true)
                         }
                     }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 9)
                 }
-                .frame(maxHeight: maxExpandedHeight)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 9)
+
+                ViewThatFits(in: .vertical) {
+                    planList
+                    ScrollView {
+                        planList
+                    }
+                    .frame(maxHeight: maxExpandedHeight)
+                }
+                .clipped()
+                .transition(.opacity)
             }
         }
+        .clipped()
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("conversation-plan-bar")
     }
@@ -1632,8 +1712,14 @@ struct ConversationDetailView: View {
                             .font(.caption2.weight(.semibold))
                             .foregroundStyle(NousTheme.inkTertiary)
                         }
-                        MarkdownContentView(text: text, artifacts: event.artifacts, store: store, density: .compact)
-                            .equatable()
+                        MarkdownContentView(
+                            text: text,
+                            artifacts: event.artifacts,
+                            store: store,
+                            density: .compact,
+                            highlightQuery: isFindBarPresented ? findQuery.trimmingCharacters(in: .whitespacesAndNewlines) : ""
+                        )
+                        .equatable()
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
@@ -1699,11 +1785,13 @@ struct ConversationDetailView: View {
             let envelope: SystemTurnEnvelope? = (event.kind == "user_msg" && !rawText.isEmpty)
                 ? SystemTurnEnvelopeParser.parse(rawText)
                 : nil
+            let isDelegationSession = (session?.parentSessionId != nil || session?.edgeKind == "delegation")
+            let isFirstDelegationTurn = isDelegationSession && event.kind == "user_msg" && event.turnIndex <= 1
             let parsedUser: ParsedUserMessage? = (envelope == nil)
                 ? ChannelMessageParser.parse(
                     rawText,
-                    sessionSource: event.payload["source"]?.stringValue ?? session?.edgeKind,
-                    isDelegationSession: (session?.parentSessionId != nil || session?.edgeKind == "delegation")
+                    sessionSource: event.payload["source"]?.stringValue,
+                    isDelegationSession: isFirstDelegationTurn
                 )
                 : nil
             return PrecomputedUserRowData(
@@ -1772,6 +1860,7 @@ struct ConversationDetailView: View {
             totalFindMatches: cachedFindMatchIds.count,
             isFindMatch: isFindMatch,
             isActiveFindMatch: isActiveFindMatch,
+            activeFindQuery: isFindBarPresented ? findQuery.trimmingCharacters(in: .whitespacesAndNewlines) : "",
             isSessionReadOnly: isSessionReadOnly,
             onSendQuickReply: { option in
                 Task {
@@ -2523,7 +2612,7 @@ struct ChannelOrDelegationMessageCard: View {
 
                     Spacer(minLength: 0)
                 }
-                .padding(.vertical, -6)
+                .frame(height: 28)
             }
         }
         .padding(.horizontal, 12)
@@ -2732,12 +2821,15 @@ private struct SessionRolloverEventCard: View {
     }
 }
 
-// MARK: - Collapsible Thinking Disclosure Card
+// MARK: - Collapsible Thinking Disclosure Card (Full-Row Hit Target + Bounded Live Preview)
 
 struct ThinkingDisclosureCard: View {
     let text: String
     let isLive: Bool
     @State private var isExpanded: Bool
+    @State private var isLiveFullExpanded = false
+
+    private static let liveCompactMaxHeight: CGFloat = 172
 
     init(text: String, isLive: Bool, initiallyExpanded: Bool) {
         self.text = text
@@ -2745,32 +2837,155 @@ struct ThinkingDisclosureCard: View {
         self._isExpanded = State(initialValue: initiallyExpanded)
     }
 
+    private var summaryBadgeText: String {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        let count = trimmed.count
+        if count >= 1000 {
+            return String(format: "%.1fK", Double(count) / 1000.0)
+        }
+        return L10n.t("\(count) chars", "\(count) 字")
+    }
+
+    private var collapsedPreviewSnippet: String {
+        let singleLine = text
+            .replacingOccurrences(of: "\n", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard singleLine.count > 2 else { return "" }
+        return String(singleLine.prefix(64))
+    }
+
     var body: some View {
-        DisclosureGroup(isExpanded: $isExpanded) {
-            Text(text)
-                .font(.caption)
-                .foregroundStyle(NousTheme.inkSecondary)
-                .lineSpacing(2)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.top, 6)
-                .fixedSize(horizontal: false, vertical: true)
-        } label: {
-            HStack(spacing: 6) {
-                if isLive {
-                    PulsingStatusDot(color: NousTheme.accent, isPulsing: true, size: 6)
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 4) {
+                Button {
+                    Haptics.selection()
+                    withAnimation(.easeInOut(duration: 0.18)) {
+                        isExpanded.toggle()
+                    }
+                } label: {
+                    HStack(spacing: 7) {
+                        if isLive {
+                            PulsingStatusDot(color: NousTheme.accent, isPulsing: true, size: 6)
+                        } else {
+                            Image(systemName: "brain")
+                                .font(.caption)
+                                .foregroundStyle(NousTheme.inkSecondary)
+                        }
+                        Text(isLive ? L10n.t("Thinking…", "正在思考…") : L10n.t("Thought Process", "思考过程"))
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(NousTheme.inkSecondary)
+                            .fixedSize(horizontal: true, vertical: false)
+
+                        if !isExpanded && !summaryBadgeText.isEmpty {
+                            Text("· \(summaryBadgeText)")
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(NousTheme.inkTertiary)
+                                .fixedSize(horizontal: true, vertical: false)
+                        }
+
+                        if !isExpanded && !collapsedPreviewSnippet.isEmpty {
+                            Text(collapsedPreviewSnippet)
+                                .font(.caption2)
+                                .foregroundStyle(NousTheme.inkTertiary)
+                                .lineLimit(1)
+                        }
+
+                        Spacer(minLength: 6)
+
+                        Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(NousTheme.inkTertiary)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 9)
+                    .frame(minHeight: 38, alignment: .leading)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("conversation-thinking-toggle")
+
+                if isLive && isExpanded {
+                    Button {
+                        Haptics.selection()
+                        withAnimation(.easeInOut(duration: 0.18)) {
+                            isLiveFullExpanded.toggle()
+                        }
+                    } label: {
+                        Image(systemName: isLiveFullExpanded ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(NousTheme.inkSecondary)
+                            .frame(minWidth: 36, minHeight: 38)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .padding(.trailing, 4)
+                    .accessibilityLabel(
+                        isLiveFullExpanded
+                            ? L10n.t("Compact live preview", "切换紧凑预览")
+                            : L10n.t("Expand full thinking", "展开全部思考")
+                    )
+                    .accessibilityIdentifier("conversation-thinking-live-expand")
+                }
+            }
+
+            if isExpanded {
+                Divider().overlay(NousTheme.hairline)
+                if isLive && !isLiveFullExpanded {
+                    ScrollViewReader { proxy in
+                        ScrollView(.vertical, showsIndicators: true) {
+                            VStack(alignment: .leading, spacing: 0) {
+                                Text(text)
+                                    .font(.caption)
+                                    .foregroundStyle(NousTheme.inkSecondary)
+                                    .lineSpacing(3)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                    .textSelection(.enabled)
+                                Color.clear
+                                    .frame(height: 1)
+                                    .id("live-thinking-tail")
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 9)
+                        }
+                        .frame(maxHeight: Self.liveCompactMaxHeight)
+                        .overlay(alignment: .top) {
+                            LinearGradient(
+                                colors: [NousTheme.surface, NousTheme.surface.opacity(0)],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            )
+                            .frame(height: 16)
+                            .allowsHitTesting(false)
+                        }
+                        .onAppear {
+                            proxy.scrollTo("live-thinking-tail", anchor: .bottom)
+                        }
+                        .onChange(of: text.count) { _, _ in
+                            var txn = Transaction()
+                            txn.disablesAnimations = true
+                            withTransaction(txn) {
+                                proxy.scrollTo("live-thinking-tail", anchor: .bottom)
+                            }
+                        }
+                    }
+                    .transition(.opacity)
                 } else {
-                    Image(systemName: "brain")
+                    Text(text)
                         .font(.caption)
                         .foregroundStyle(NousTheme.inkSecondary)
+                        .lineSpacing(3)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 9)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
+                        .transition(.opacity)
                 }
-                Text(isLive ? L10n.t("Thinking…", "正在思考…") : L10n.t("Thought Process", "思考过程"))
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(NousTheme.inkSecondary)
             }
         }
-        .tint(NousTheme.inkTertiary)
-        .padding(.horizontal, 12)
-        .padding(.vertical, 9)
+        .clipped()
         .calmCard(cornerRadius: 12, fill: NousTheme.surface, border: NousTheme.hairline)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("conversation-thinking-card")
@@ -2780,10 +2995,13 @@ struct ThinkingDisclosureCard: View {
 // MARK: - Grouped Collapsible Tool Timeline Card
 
 struct GroupedToolTimelineCard: View {
+    private static let previewLimit = 8
+
     let calls: [PairedToolCall]
     let onInspect: (PairedToolCall) -> Void
 
     @State private var isExpanded: Bool
+    @State private var showAllCalls = false
 
     init(calls: [PairedToolCall], initiallyExpanded: Bool = false, onInspect: @escaping (PairedToolCall) -> Void) {
         self.calls = calls
@@ -2799,17 +3017,37 @@ struct GroupedToolTimelineCard: View {
         calls.contains(where: { $0.isRunning })
     }
 
+    private var errorCount: Int {
+        calls.reduce(into: 0) { if $1.isError { $0 += 1 } }
+    }
+
     private var hasError: Bool {
-        calls.contains(where: { $0.isError })
+        errorCount > 0
     }
 
     private var durationBadge: String {
-        if totalDurationMs >= 1000 {
-            return String(format: "%.1fs", Double(totalDurationMs) / 1000.0)
-        } else if totalDurationMs > 0 {
-            return "\(totalDurationMs)ms"
+        ToolCallDisplayHelper.formatDuration(ms: totalDurationMs)
+    }
+
+    private var isTruncatable: Bool {
+        calls.count > Self.previewLimit
+    }
+
+    /// When a large group (>8 tools) is expanded, prioritize failed & running calls plus recent
+    /// calls up to `previewLimit` so users immediately see failures without scrolling 60+ rows.
+    private var visibleCalls: [PairedToolCall] {
+        guard isTruncatable && !showAllCalls else { return calls }
+        var selectedIndices = Set<Int>()
+        for (idx, call) in calls.enumerated() where call.isError || call.isRunning {
+            selectedIndices.insert(idx)
+            if selectedIndices.count >= Self.previewLimit { break }
         }
-        return ""
+        var tailIdx = calls.count - 1
+        while selectedIndices.count < Self.previewLimit && tailIdx >= 0 {
+            selectedIndices.insert(tailIdx)
+            tailIdx -= 1
+        }
+        return selectedIndices.sorted().map { calls[$0] }
     }
 
     var body: some View {
@@ -2820,7 +3058,7 @@ struct GroupedToolTimelineCard: View {
                     isExpanded.toggle()
                 }
             } label: {
-                HStack(spacing: 8) {
+                HStack(spacing: 7) {
                     if hasRunning {
                         ProgressView().controlSize(.mini)
                     } else {
@@ -2838,13 +3076,21 @@ struct GroupedToolTimelineCard: View {
                     .foregroundStyle(NousTheme.inkPrimary)
                     .lineLimit(1)
 
+                    if errorCount > 0 {
+                        Text("· \(L10n.t("\(errorCount) failed", "\(errorCount) 失败"))")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(NousTheme.danger)
+                            .fixedSize(horizontal: true, vertical: false)
+                    }
+
                     if !durationBadge.isEmpty {
                         Text("· \(durationBadge)")
                             .font(.caption2.monospacedDigit())
                             .foregroundStyle(NousTheme.inkTertiary)
+                            .fixedSize(horizontal: true, vertical: false)
                     }
 
-                    Spacer()
+                    Spacer(minLength: 4)
 
                     Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
                         .font(.caption2.weight(.semibold))
@@ -2852,66 +3098,140 @@ struct GroupedToolTimelineCard: View {
                 }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 9)
+                .frame(minHeight: 38)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
 
             if isExpanded {
                 Divider().overlay(NousTheme.hairline)
-                VStack(spacing: 0) {
-                    ForEach(Array(calls.enumerated()), id: \.element.id) { idx, call in
-                        Button {
-                            onInspect(call)
-                        } label: {
-                            HStack(spacing: 8) {
-                                Image(systemName: call.isRunning ? "circle.dotted" : (call.isError ? "xmark.circle.fill" : "checkmark.circle.fill"))
-                                    .font(.caption)
-                                    .foregroundStyle(call.isRunning ? NousTheme.accent : (call.isError ? NousTheme.danger : NousTheme.ok))
-
-                                VStack(alignment: .leading, spacing: 1) {
-                                    Text(call.name)
-                                        .font(.caption.monospaced().weight(.medium))
-                                        .foregroundStyle(NousTheme.inkPrimary)
-                                        .lineLimit(1)
-                                    if let sum = call.summary, !sum.isEmpty {
-                                        Text(sum)
-                                            .font(.caption2)
-                                            .foregroundStyle(NousTheme.inkSecondary)
-                                            .lineLimit(1)
-                                    }
-                                }
-                                Spacer()
-                                if let ms = call.durationMs {
-                                    Text("\(ms)ms")
-                                        .font(.caption2.monospacedDigit())
-                                        .foregroundStyle(NousTheme.inkTertiary)
-                                }
-                                Image(systemName: "chevron.right")
-                                    .font(.caption2.weight(.semibold))
-                                    .foregroundStyle(NousTheme.inkTertiary)
-                            }
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 8)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-
-                        if idx < calls.count - 1 {
-                            Divider()
-                                .overlay(NousTheme.hairline)
-                                .padding(.leading, 32)
-                        }
+                let rows = visibleCalls
+                if showAllCalls && calls.count > Self.previewLimit {
+                    ScrollView(.vertical, showsIndicators: true) {
+                        toolCallRowsList(rows)
                     }
+                    .frame(maxHeight: 340)
+                } else {
+                    toolCallRowsList(rows)
+                }
+
+                if isTruncatable {
+                    Divider().overlay(NousTheme.hairline)
+                    Button {
+                        Haptics.selection()
+                        withAnimation(.easeInOut(duration: 0.18)) {
+                            showAllCalls.toggle()
+                        }
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: showAllCalls ? "rectangle.compress.vertical" : "list.bullet")
+                                .font(.caption2.weight(.semibold))
+                            Text(
+                                showAllCalls
+                                    ? L10n.t("Show summary (\(Self.previewLimit) of \(calls.count))", "收起为精选视图（\(Self.previewLimit)/\(calls.count)）")
+                                    : L10n.t("Show all \(calls.count) tool calls", "展开全部 \(calls.count) 条")
+                            )
+                            .font(.caption2.weight(.semibold))
+                        }
+                        .foregroundStyle(NousTheme.accent)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 8)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .background(NousTheme.surfaceSubtle.opacity(0.45))
+                    .accessibilityIdentifier("conversation-tool-group-expand-all")
+                }
+
+                if calls.count > 3 {
+                    Divider().overlay(NousTheme.hairline)
+                    Button {
+                        Haptics.selection()
+                        withAnimation(.easeInOut(duration: 0.18)) {
+                            isExpanded = false
+                            showAllCalls = false
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "chevron.up")
+                                .font(.caption2.weight(.semibold))
+                            Text(L10n.t("Collapse", "收起"))
+                                .font(.caption2.weight(.medium))
+                        }
+                        .foregroundStyle(NousTheme.inkSecondary)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 7)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("conversation-tool-group-collapse")
                 }
             }
         }
+        .clipped()
         .calmCard(cornerRadius: 12, fill: NousTheme.surface, border: NousTheme.hairline)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("conversation-tool-group")
     }
+
+    @ViewBuilder
+    private func toolCallRowsList(_ rows: [PairedToolCall]) -> some View {
+        VStack(spacing: 0) {
+            ForEach(Array(rows.enumerated()), id: \.element.id) { idx, call in
+                let presentation = ToolCallDisplayHelper.formatRow(name: call.name, summary: call.summary)
+                Button {
+                    onInspect(call)
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: call.isRunning ? "circle.dotted" : (call.isError ? "xmark.circle.fill" : "checkmark.circle.fill"))
+                            .font(.caption)
+                            .foregroundStyle(call.isRunning ? NousTheme.accent : (call.isError ? NousTheme.danger : NousTheme.ok))
+
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(presentation.primaryTitle)
+                                .font(.caption.monospaced().weight(presentation.isFilePath ? .semibold : .medium))
+                                .foregroundStyle(NousTheme.inkPrimary)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                            if let sub = presentation.subtitle, !sub.isEmpty {
+                                Text(sub)
+                                    .font(.caption2)
+                                    .foregroundStyle(NousTheme.inkSecondary)
+                                    .lineLimit(1)
+                                    .truncationMode(presentation.isFilePath ? .middle : .tail)
+                            }
+                        }
+                        Spacer(minLength: 4)
+                        if let ms = call.durationMs {
+                            let formatted = ToolCallDisplayHelper.formatDuration(ms: ms)
+                            if !formatted.isEmpty {
+                                Text(formatted)
+                                    .font(.caption2.monospacedDigit())
+                                    .foregroundStyle(NousTheme.inkTertiary)
+                                    .fixedSize(horizontal: true, vertical: false)
+                            }
+                        }
+                        Image(systemName: "chevron.right")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(NousTheme.inkTertiary)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+
+                if idx < rows.count - 1 {
+                    Divider()
+                        .overlay(NousTheme.hairline)
+                        .padding(.leading, 32)
+                }
+            }
+        }
+    }
 }
 
-// MARK: - Tool Call Inspector Sheet (Deferred JSON Pretty-Printing)
+// MARK: - Tool Call Inspector Sheet (Deferred JSON Pretty-Printing + Wrap Toggle + 1-Tap Copy)
 
 struct ToolCallDetailSheet: View {
     let call: PairedToolCall
@@ -2919,6 +3239,8 @@ struct ToolCallDetailSheet: View {
 
     @State private var formattedArgs: String? = nil
     @State private var formattedOutput: String? = nil
+    @State private var wrapLines: Bool = true
+    @State private var copiedSectionId: String? = nil
 
     var body: some View {
         NavigationStack {
@@ -2933,20 +3255,23 @@ struct ToolCallDetailSheet: View {
                         .foregroundStyle(call.isRunning ? NousTheme.accent : (call.isError ? NousTheme.danger : NousTheme.ok))
                         Spacer()
                         if let ms = call.durationMs {
-                            Text("\(ms) ms")
-                                .font(.caption.monospacedDigit())
-                                .foregroundStyle(NousTheme.inkSecondary)
+                            let formatted = ToolCallDisplayHelper.formatDuration(ms: ms)
+                            if !formatted.isEmpty {
+                                Text(formatted)
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(NousTheme.inkSecondary)
+                            }
                         }
                     }
 
                     if let summary = call.summary, !summary.isEmpty {
-                        sectionBox(title: L10n.t("Summary", "摘要"), content: summary, isMono: false)
+                        sectionBox(id: "summary", title: L10n.t("Summary", "摘要"), content: summary, isMono: false)
                     }
                     if let args = formattedArgs, !args.isEmpty {
-                        sectionBox(title: L10n.t("Arguments", "输入参数"), content: args, isMono: true)
+                        sectionBox(id: "args", title: L10n.t("Arguments", "输入参数"), content: args, isMono: true)
                     }
                     if let output = formattedOutput, !output.isEmpty {
-                        sectionBox(title: L10n.t("Output", "执行输出"), content: output, isMono: true)
+                        sectionBox(id: "output", title: L10n.t("Output", "执行输出"), content: output, isMono: true)
                     }
                 }
                 .padding()
@@ -2955,6 +3280,22 @@ struct ToolCallDetailSheet: View {
             .navigationTitle(call.name)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button {
+                        Haptics.selection()
+                        wrapLines.toggle()
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: wrapLines ? "text.alignleft" : "arrow.left.and.right")
+                                .font(.caption.weight(.semibold))
+                            Text(wrapLines ? L10n.t("Wrap", "换行") : L10n.t("Scroll", "横向"))
+                                .font(.caption.weight(.medium))
+                        }
+                        .foregroundStyle(wrapLines ? NousTheme.accent : NousTheme.inkSecondary)
+                    }
+                    .accessibilityLabel(L10n.t("Toggle line wrap", "切换自动换行"))
+                    .accessibilityIdentifier("tool-inspector-wrap-toggle")
+                }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button(L10n.t("Done", "完成")) { dismiss() }
                 }
@@ -2972,19 +3313,63 @@ struct ToolCallDetailSheet: View {
         .presentationDetents([.medium, .large])
     }
 
-    private func sectionBox(title: String, content: String, isMono: Bool) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text(title.uppercased())
-                .font(.caption2.weight(.semibold))
-                .foregroundStyle(NousTheme.inkTertiary)
-            ScrollView(.horizontal, showsIndicators: true) {
-                Text(content)
-                    .font(isMono ? .caption.monospaced() : .footnote)
-                    .foregroundStyle(NousTheme.inkPrimary)
-                    .textSelection(.enabled)
-                    .padding(10)
+    private func sectionBox(id: String, title: String, content: String, isMono: Bool) -> some View {
+        let isCopied = (copiedSectionId == id)
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text(title.uppercased())
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(NousTheme.inkTertiary)
+                Spacer()
+                Button {
+                    Haptics.light()
+                    #if canImport(UIKit)
+                    UIPasteboard.general.string = TranscriptExporter.sanitizeSecrets(content)
+                    #endif
+                    copiedSectionId = id
+                    Task { @MainActor in
+                        try? await Task.sleep(for: .seconds(1.5))
+                        if copiedSectionId == id {
+                            copiedSectionId = nil
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: isCopied ? "checkmark" : "doc.on.doc")
+                            .font(.caption2.weight(.semibold))
+                        Text(isCopied ? L10n.t("Copied", "已复制") : L10n.t("Copy", "复制"))
+                            .font(.caption2.weight(.medium))
+                    }
+                    .foregroundStyle(isCopied ? NousTheme.ok : NousTheme.inkSecondary)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("tool-inspector-copy-\(id)")
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
+
+            Group {
+                if wrapLines {
+                    Text(content)
+                        .font(isMono ? .caption.monospaced() : .footnote)
+                        .foregroundStyle(NousTheme.inkPrimary)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(10)
+                } else {
+                    ScrollView(.horizontal, showsIndicators: true) {
+                        Text(content)
+                            .font(isMono ? .caption.monospaced() : .footnote)
+                            .foregroundStyle(NousTheme.inkPrimary)
+                            .textSelection(.enabled)
+                            .fixedSize(horizontal: true, vertical: true)
+                            .padding(10)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
             .calmCard(cornerRadius: 10, fill: NousTheme.codeBackground, border: NousTheme.hairline)
         }
     }

@@ -97,7 +97,23 @@ public enum SessionTitleSanitizer {
             case .browserTakeover(let e):
                 e.outcome == .completed ? "浏览器接管完成" : "浏览器接管已取消"
             case .externalDelegation(let e):
-                e.title ?? e.targetBot.map { "跨 Hub 委派 · \($0)" } ?? "跨 Hub 外部委派"
+                e.title
+                    ?? e.summary.flatMap { s -> String? in
+                        let clean = stripMarkdownSummary(s)
+                        return clean.isEmpty ? nil : clean
+                    }
+                    ?? e.targetBot.map { "跨 Hub 委派 · \($0)" }
+                    ?? {
+                        let remainder = e.rawText
+                            .replacingOccurrences(
+                                of: #"^\s*\[EXTERNAL_DELEGATION_UPDATE[^\]]*\]?\s*"#,
+                                with: "",
+                                options: [.regularExpression, .caseInsensitive]
+                            )
+                            .trimmingCharacters(in: .whitespacesAndNewlines)
+                        let clean = stripMarkdownSummary(remainder)
+                        return clean.isEmpty ? "跨 Hub 外部委派" : clean
+                    }()
             case .batchOverride(let e):
                 "委派批次进度 (\(e.completedCount)/\(e.expectedCount))"
             case .genericSystem(let e):
@@ -134,7 +150,8 @@ public enum SessionTitleSanitizer {
             s = s.replacingOccurrences(of: #"^\s*\[turn:[^\]]*\]?\s*"#, with: "", options: [.regularExpression, .caseInsensitive])
             s = s.replacingOccurrences(of: #"^\s*\[CHILD_REPORT[^\]]*\]?\s*"#, with: "", options: [.regularExpression, .caseInsensitive])
             s = s.replacingOccurrences(of: #"^\s*\[SCHEDULED_WAKEUP[^\]]*\]?\s*"#, with: "", options: [.regularExpression, .caseInsensitive])
-            s = s.replacingOccurrences(of: #"^\s*\[EXTERNAL_DELEGATION_UPDATE\]\s*"#, with: "", options: [.regularExpression, .caseInsensitive])
+            s = s.replacingOccurrences(of: #"^\s*\[EXTERNAL_DELEGATION_UPDATE[^\]]*\]?\s*"#, with: "", options: [.regularExpression, .caseInsensitive])
+            s = s.replacingOccurrences(of: #"^\s*\[(?:LIFECYCLE_REPORT|DECISION_ANSWERED|BROWSER_TAKEOVER|BATCH_OVERRIDE|SYSTEM_EVENT|SYSTEM)[^\]]*\]?\s*"#, with: "", options: [.regularExpression, .caseInsensitive])
             s = s.replacingOccurrences(of: #"^\s*【来自[^】]*】\s*[:：]?\s*"#, with: "", options: .regularExpression)
             s = s.replacingOccurrences(of: #"^\s*\[From\s+[^\]]+\]\s*[:：]?\s*"#, with: "", options: [.regularExpression, .caseInsensitive])
             s = s.replacingOccurrences(of: #"^\s*sess_[a-zA-Z0-9_-]{4,}\s*[:：\-·]\s*"#, with: "", options: [.regularExpression, .caseInsensitive])
