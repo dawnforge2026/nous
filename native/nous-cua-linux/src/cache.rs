@@ -49,6 +49,7 @@ pub struct CachedScreenshotGeometry {
     pub screenshot_id: String,
     pub window_id: String,
     pub window_bounds_logical: DesktopCuaRect,
+    pub crop_bounds_logical: Option<DesktopCuaRect>,
     pub image_size_px: DesktopCuaImageSize,
     pub dpi_scale: f64,
     pub created_at: Instant,

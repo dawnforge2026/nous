@@ -8,6 +8,7 @@ public struct ScreenshotCoordinateSpace: Equatable, Sendable {
     public let screenshotId: String
     public let windowId: String
     public let windowBoundsLogical: Rect
+    public let cropBoundsLogical: Rect?
     public let imageSizePx: ImageSize
     public let dpiScale: Double
     public let createdAt: Date
@@ -16,6 +17,7 @@ public struct ScreenshotCoordinateSpace: Equatable, Sendable {
         screenshotId: String,
         windowId: String,
         windowBoundsLogical: Rect,
+        cropBoundsLogical: Rect? = nil,
         imageSizePx: ImageSize,
         dpiScale: Double,
         createdAt: Date = Date()
@@ -23,6 +25,7 @@ public struct ScreenshotCoordinateSpace: Equatable, Sendable {
         self.screenshotId = screenshotId
         self.windowId = windowId
         self.windowBoundsLogical = windowBoundsLogical
+        self.cropBoundsLogical = cropBoundsLogical
         self.imageSizePx = imageSizePx
         self.dpiScale = dpiScale
         self.createdAt = createdAt
@@ -64,11 +67,22 @@ public enum Geometry {
                     windowId: space.windowId
                 )
             }
+            // When the screenshot was cropped, `image_px` coordinates refer to pixels inside the
+            // cropped image (`cropBoundsLogical`), whereas `window_norm` always refers to full window.
+            let activeBounds = space.cropBoundsLogical ?? bounds
+            guard activeBounds.width > 0 && activeBounds.height > 0 else {
+                throw DesktopCuaFailure(
+                    code: .windowNotFound,
+                    message: "Recorded screenshot crop bounds are empty.",
+                    retryable: true,
+                    windowId: space.windowId
+                )
+            }
             let clampedX = min(max(point.x, 0.0), Double(space.imageSizePx.width))
             let clampedY = min(max(point.y, 0.0), Double(space.imageSizePx.height))
-            let relX = (clampedX / Double(space.imageSizePx.width)) * bounds.width
-            let relY = (clampedY / Double(space.imageSizePx.height)) * bounds.height
-            return CGPoint(x: bounds.x + relX, y: bounds.y + relY)
+            let relX = (clampedX / Double(space.imageSizePx.width)) * activeBounds.width
+            let relY = (clampedY / Double(space.imageSizePx.height)) * activeBounds.height
+            return CGPoint(x: activeBounds.x + relX, y: activeBounds.y + relY)
 
         case .windowNorm:
             let normX = min(max(point.x, 0.0), 1.0)
@@ -77,6 +91,110 @@ public enum Geometry {
             let relY = normY * bounds.height
             return CGPoint(x: bounds.x + relX, y: bounds.y + relY)
         }
+    }
+
+    /// Resolves a `CropRect` (`window_norm` or `image_px`, supporting nested crops via `referenceSpace`)
+    /// into both window-relative logical bounds and global screen logical bounds (`cropBoundsLogical`).
+    public static func resolveCropRect(
+        crop: CropRect,
+        windowBoundsLogical: Rect,
+        referenceSpace: ScreenshotCoordinateSpace? = nil,
+        fallbackImageSizePx: ImageSize? = nil,
+        windowId: String
+    ) throws -> (relativeLogical: Rect, globalLogical: Rect) {
+        guard crop.x.isFinite && crop.y.isFinite && crop.width.isFinite && crop.height.isFinite,
+              crop.width > 0 && crop.height > 0 else {
+            throw DesktopCuaFailure(
+                code: .helperUnavailable,
+                message: "Crop coordinates must be finite numbers with positive width and height.",
+                retryable: false,
+                windowId: windowId
+            )
+        }
+        guard windowBoundsLogical.width > 0 && windowBoundsLogical.height > 0 else {
+            throw DesktopCuaFailure(
+                code: .windowNotFound,
+                message: "Target window has zero logical bounds.",
+                retryable: true,
+                windowId: windowId
+            )
+        }
+
+        let rawMinX: Double
+        let rawMinY: Double
+        let rawMaxX: Double
+        let rawMaxY: Double
+
+        switch crop.space {
+        case .windowNorm:
+            rawMinX = crop.x * windowBoundsLogical.width
+            rawMinY = crop.y * windowBoundsLogical.height
+            rawMaxX = (crop.x + crop.width) * windowBoundsLogical.width
+            rawMaxY = (crop.y + crop.height) * windowBoundsLogical.height
+
+        case .imagePx:
+            let refSpace: ScreenshotCoordinateSpace
+            if let recorded = referenceSpace {
+                refSpace = recorded
+            } else if let fallbackSize = fallbackImageSizePx, fallbackSize.width > 0, fallbackSize.height > 0 {
+                refSpace = ScreenshotCoordinateSpace(
+                    screenshotId: crop.screenshotId ?? "fallback",
+                    windowId: windowId,
+                    windowBoundsLogical: windowBoundsLogical,
+                    imageSizePx: fallbackSize,
+                    dpiScale: 1.0
+                )
+            } else {
+                throw DesktopCuaFailure(
+                    code: .helperUnavailable,
+                    message: "image_px crop requires screenshotId or known image dimensions.",
+                    retryable: false,
+                    windowId: windowId
+                )
+            }
+            let p0 = try mapPointToGlobalLogical(
+                point: Point(x: crop.x, y: crop.y, space: .imagePx, screenshotId: crop.screenshotId),
+                space: refSpace
+            )
+            let p1 = try mapPointToGlobalLogical(
+                point: Point(
+                    x: crop.x + crop.width,
+                    y: crop.y + crop.height,
+                    space: .imagePx,
+                    screenshotId: crop.screenshotId
+                ),
+                space: refSpace
+            )
+            rawMinX = Double(p0.x) - windowBoundsLogical.x
+            rawMinY = Double(p0.y) - windowBoundsLogical.y
+            rawMaxX = Double(p1.x) - windowBoundsLogical.x
+            rawMaxY = Double(p1.y) - windowBoundsLogical.y
+        }
+
+        let clampedMinX = min(max(rawMinX, 0.0), windowBoundsLogical.width)
+        let clampedMinY = min(max(rawMinY, 0.0), windowBoundsLogical.height)
+        let clampedMaxX = min(max(rawMaxX, 0.0), windowBoundsLogical.width)
+        let clampedMaxY = min(max(rawMaxY, 0.0), windowBoundsLogical.height)
+        let relW = clampedMaxX - clampedMinX
+        let relH = clampedMaxY - clampedMinY
+
+        guard relW >= 1.0 && relH >= 1.0 else {
+            throw DesktopCuaFailure(
+                code: .helperUnavailable,
+                message: "Resolved crop region falls outside target window bounds or is smaller than 1pt.",
+                retryable: false,
+                windowId: windowId
+            )
+        }
+
+        let relRect = Rect(x: clampedMinX, y: clampedMinY, width: relW, height: relH)
+        let globalRect = Rect(
+            x: windowBoundsLogical.x + clampedMinX,
+            y: windowBoundsLogical.y + clampedMinY,
+            width: relW,
+            height: relH
+        )
+        return (relRect, globalRect)
     }
 
     /// Maps a window-relative logical rectangle into top-left pixel coordinates inside a target bitmap.

@@ -18,6 +18,7 @@ import {
   DesktopCuaFlowCompileParamsSchema,
   DesktopCuaFlowRunParamsSchema,
   DesktopCuaHelperResponseSchema,
+  DesktopCuaInputMonitorResultSchema,
   DesktopCuaPolicySchema,
   DesktopCuaPreflightParamsSchema,
   DesktopCuaScreenshotParamsSchema,
@@ -56,6 +57,7 @@ import {
   type DesktopCuaRect,
   type DesktopCuaScreenshotParams,
   type DesktopCuaScreenshotResult,
+  type DesktopCuaScriptKeyframe,
   type DesktopCuaScriptParams,
   type DesktopCuaScriptResult,
   type DesktopCuaSensitiveCategory,
@@ -69,6 +71,7 @@ import {
 } from "@nous/protocol";
 import { redactBrowserText } from "./browser-bridge.js";
 import {
+  DesktopCuaScriptExecutionError,
   runSandboxedDesktopCuaScript,
   sleepAbortable,
   type DesktopCuaScriptOpName,
@@ -1458,6 +1461,7 @@ const FATAL_SCRIPT_SECURITY_CODES = new Set<DesktopCuaErrorCode>([
   "SECURE_DESKTOP_ACTIVE",
   "SECURE_INPUT_ACTIVE",
   "WINDOWS_SESSION_0_UNSUPPORTED",
+  "HUMAN_INPUT_PREEMPTED",
 ]);
 
 function scrubSensitiveString(text: string, sensitiveInput?: string): string {
@@ -1853,6 +1857,8 @@ export class DesktopCuaBridge {
   private crashTimestamps: number[] = [];
   private idleTimer: ReturnType<typeof setTimeout> | null = null;
   private disposed = false;
+  private inputMonitorDaemonId: number | null = null;
+  private inputMonitorSupported = false;
 
   constructor(opts: DesktopCuaBridgeOptions = {}) {
     this.policy = DesktopCuaPolicySchema.parse(opts.policy ?? {});
@@ -2394,6 +2400,67 @@ export class DesktopCuaBridge {
    * `finalObserve`. Pins verified OS process identity and scrubs all raw typed inputs from logs,
    * serialized return values, and errors.
    */
+  private async armInputMonitor(): Promise<boolean> {
+    try {
+      const daemonId = this.daemon?.id ?? null;
+      if (daemonId !== null && this.inputMonitorDaemonId === daemonId && !this.inputMonitorSupported) {
+        return false;
+      }
+      const raw = await this.callHelper("input_monitor", { action: "arm" });
+      const parsed = DesktopCuaInputMonitorResultSchema.safeParse(raw);
+      const currentDaemonId = this.daemon?.id ?? null;
+      this.inputMonitorDaemonId = currentDaemonId;
+      this.inputMonitorSupported = parsed.success && parsed.data.supported;
+      return this.inputMonitorSupported;
+    } catch {
+      this.inputMonitorDaemonId = this.daemon?.id ?? null;
+      this.inputMonitorSupported = false;
+      return false;
+    }
+  }
+
+  private async checkInputPreempted(windowId?: string): Promise<void> {
+    const currentDaemonId = this.daemon?.id ?? null;
+    if (!this.inputMonitorSupported || currentDaemonId !== this.inputMonitorDaemonId) {
+      return;
+    }
+    let raw: unknown;
+    try {
+      raw = await this.callHelper("input_monitor", { action: "check" });
+    } catch (err) {
+      if (err instanceof DesktopCuaError && err.code === "HUMAN_INPUT_PREEMPTED") {
+        throw err;
+      }
+      return;
+    }
+    const parsed = DesktopCuaInputMonitorResultSchema.safeParse(raw);
+    if (parsed.success && parsed.data.preempted) {
+      const reason = parsed.data.reason ?? "physical_input";
+      throw new DesktopCuaError(
+        "HUMAN_INPUT_PREEMPTED",
+        `Desktop CUA paused: physical human input detected (${reason})`,
+        {
+          ...(windowId ? { windowId } : {}),
+          reason,
+          ...(parsed.data.timestampMs !== undefined ? { timestampMs: parsed.data.timestampMs } : {}),
+          retryable: true,
+        },
+      );
+    }
+  }
+
+  private async disarmInputMonitor(): Promise<void> {
+    const currentDaemonId = this.daemon?.id ?? null;
+    if (!this.inputMonitorSupported || currentDaemonId !== this.inputMonitorDaemonId) {
+      return;
+    }
+    try {
+      await this.callHelper("input_monitor", { action: "disarm" });
+    } catch {
+      // ignore best-effort cleanup failure
+    }
+  }
+
   public async script(
     params: DesktopCuaScriptInput,
     opts?: { signal?: AbortSignal },
@@ -2425,9 +2492,11 @@ export class DesktopCuaBridge {
       parsed.focusPolicy ?? this.policy.defaultFocusPolicy;
     const defaultMaxDepth = parsed.snapshotMaxDepth ?? 6;
     const defaultInteractiveOnly = parsed.snapshotInteractiveOnly ?? true;
+    const MAX_SCRIPT_KEYFRAMES = 3;
 
     return this.withWindowLock(parsed.windowId, async () => {
       const typedSecrets = new Set<string>();
+      const keyframes: DesktopCuaScriptKeyframe[] = [];
       let helperCalls = 0;
       let lastSnapshotId: string | undefined;
       let latestApp: DesktopCuaVerifiedAppIdentity = enrichAppIdentity(targetWindow.app);
@@ -2515,18 +2584,29 @@ export class DesktopCuaBridge {
         return { snapshotId: snap.snapshotId, matches };
       };
 
+      const normalizeClickArgs = (rawArgs: unknown[], opName: string): Record<string, unknown> => {
+        const first = rawArgs[0];
+        if (typeof first === "string") {
+          const extra = rawArgs[1] !== undefined ? asObjectRecord(rawArgs[1], opName) : {};
+          return { ...extra, target: first };
+        }
+        return asObjectRecord(first, opName);
+      };
+
       const runClickAction = async (
         action: "click" | "double_click" | "right_click",
-        rawOpts: unknown,
+        rawArgs: unknown[],
         opName: string,
       ): Promise<DesktopCuaActionResult> => {
-        const obj = asObjectRecord(rawOpts, opName);
+        const obj = normalizeClickArgs(rawArgs, opName);
         const target =
           typeof obj.target === "string" && obj.target.trim().length > 0
             ? obj.target.trim()
             : undefined;
         if (!target && obj.point === undefined) {
-          throw new Error(`INVALID_ARGUMENT: win.${opName} requires either \`target\` or \`point\``);
+          throw new Error(
+            `INVALID_ARGUMENT: win.${opName} requires either \`target\` (e.g. win.${opName}("@u1")) or \`point\``,
+          );
         }
         const actionParams = DesktopCuaActionParamsSchema.parse({
           windowId: parsed.windowId,
@@ -2601,6 +2681,7 @@ export class DesktopCuaBridge {
               if (opCtx.signal.aborted) {
                 throw new Error("Desktop CUA script aborted during waitFor");
               }
+              await this.checkInputPreempted(parsed.windowId);
               const found = await runFind(query, 1);
               if (gone) {
                 if (found.matches.length === 0) {
@@ -2624,13 +2705,13 @@ export class DesktopCuaBridge {
           }
 
           case "click":
-            return runClickAction("click", args[0], "click");
+            return runClickAction("click", args, "click");
 
           case "doubleClick":
-            return runClickAction("double_click", args[0], "doubleClick");
+            return runClickAction("double_click", args, "doubleClick");
 
           case "rightClick":
-            return runClickAction("right_click", args[0], "rightClick");
+            return runClickAction("right_click", args, "rightClick");
 
           case "clickMatch": {
             const obj = asObjectRecord(args[0], "clickMatch");
@@ -2680,7 +2761,18 @@ export class DesktopCuaBridge {
 
           case "typeText":
           case "setValue": {
-            const obj = asObjectRecord(args[0], op);
+            let obj: Record<string, unknown>;
+            if (typeof args[0] === "string") {
+              if (typeof args[1] === "string") {
+                const extra = args[2] !== undefined ? asObjectRecord(args[2], op) : {};
+                obj = { ...extra, target: args[0], text: args[1] };
+              } else {
+                const extra = args[1] !== undefined ? asObjectRecord(args[1], op) : {};
+                obj = { ...extra, text: args[0] };
+              }
+            } else {
+              obj = asObjectRecord(args[0], op);
+            }
             if (typeof obj.text !== "string") {
               throw new Error(`INVALID_ARGUMENT: win.${op} requires string \`text\``);
             }
@@ -2706,7 +2798,16 @@ export class DesktopCuaBridge {
           }
 
           case "pressKey": {
-            const obj = asObjectRecord(args[0], "pressKey");
+            let obj: Record<string, unknown>;
+            if (typeof args[0] === "string") {
+              const extra = args[1] !== undefined ? asObjectRecord(args[1], "pressKey") : {};
+              obj = { ...extra, keys: [args[0]] };
+            } else if (Array.isArray(args[0])) {
+              const extra = args[1] !== undefined ? asObjectRecord(args[1], "pressKey") : {};
+              obj = { ...extra, keys: args[0] };
+            } else {
+              obj = asObjectRecord(args[0], "pressKey");
+            }
             if (
               !Array.isArray(obj.keys) ||
               obj.keys.length === 0 ||
@@ -2714,7 +2815,7 @@ export class DesktopCuaBridge {
               obj.keys.some((k) => typeof k !== "string" || k.trim().length === 0)
             ) {
               throw new Error(
-                "INVALID_ARGUMENT: win.pressKey requires `keys` (array of 1..8 non-empty strings)",
+                "INVALID_ARGUMENT: win.pressKey requires `keys` (string or array of 1..8 non-empty strings)",
               );
             }
             const actionParams = DesktopCuaActionParamsSchema.parse({
@@ -2730,7 +2831,21 @@ export class DesktopCuaBridge {
           }
 
           case "scroll": {
-            const obj = asObjectRecord(args[0], "scroll");
+            let obj: Record<string, unknown>;
+            if (typeof args[0] === "string") {
+              const extra =
+                typeof args[1] === "number"
+                  ? {
+                      ...(args[2] !== undefined ? asObjectRecord(args[2], "scroll") : {}),
+                      amount: args[1],
+                    }
+                  : args[1] !== undefined
+                    ? asObjectRecord(args[1], "scroll")
+                    : {};
+              obj = { ...extra, direction: args[0] };
+            } else {
+              obj = asObjectRecord(args[0], "scroll");
+            }
             const actionParams = DesktopCuaActionParamsSchema.parse({
               windowId: parsed.windowId,
               action: "scroll",
@@ -2760,13 +2875,130 @@ export class DesktopCuaBridge {
             focused = true;
             return res;
           }
+
+          case "moveResize": {
+            let bounds: unknown;
+            if (
+              typeof args[0] === "number" &&
+              typeof args[1] === "number" &&
+              typeof args[2] === "number" &&
+              typeof args[3] === "number"
+            ) {
+              bounds = { x: args[0], y: args[1], width: args[2], height: args[3] };
+            } else {
+              const obj = asObjectRecord(args[0], "moveResize");
+              bounds = obj.bounds !== undefined ? obj.bounds : obj;
+            }
+            const actionParams = DesktopCuaActionParamsSchema.parse({
+              windowId: parsed.windowId,
+              action: "move_resize",
+              bounds,
+            });
+            return this.actionUnlocked(actionParams, { onHelperCall: countHelperCall });
+          }
+
+          case "screenshot": {
+            if (keyframes.length >= MAX_SCRIPT_KEYFRAMES) {
+              throw new Error(
+                `DESKTOP_CUA_SCRIPT_KEYFRAME_LIMIT: win.screenshot() is capped at ${MAX_SCRIPT_KEYFRAMES} keyframes per script`,
+              );
+            }
+            const obj = asObjectRecord(args[0], "screenshot");
+            const label =
+              typeof obj.label === "string" && obj.label.trim().length > 0
+                ? redactText(obj.label.trim()).slice(0, 120)
+                : undefined;
+            const shotParams = DesktopCuaScreenshotParamsSchema.parse({
+              windowId: parsed.windowId,
+              annotated: obj.annotated === true,
+              format: obj.format === "png" ? "png" : (parsed.screenshotFormat ?? "jpeg"),
+              quality:
+                typeof obj.quality === "number"
+                  ? obj.quality
+                  : (parsed.screenshotQuality ?? 82),
+              ...(typeof obj.maxWidth === "number"
+                ? { maxWidth: obj.maxWidth }
+                : parsed.screenshotMaxWidth !== undefined
+                  ? { maxWidth: parsed.screenshotMaxWidth }
+                  : {}),
+              ...(obj.crop !== undefined ? { crop: obj.crop } : {}),
+              inlineImage: true,
+            });
+            const shot = await this.screenshotUnlocked(shotParams, targetWindow, {
+              onHelperCall: countHelperCall,
+              pinnedIdentity,
+            });
+            latestApp = shot.app;
+            keyframes.push({
+              ...(label ? { label } : {}),
+              screenshot: shot,
+            });
+            return {
+              screenshotId: shot.screenshotId,
+              ...(label ? { label } : {}),
+              mimeType: shot.mimeType,
+              byteSize: shot.byteSize,
+              imageSizePx: shot.imageSizePx,
+              windowBoundsLogical: shot.windowBoundsLogical,
+              ...(shot.cropBoundsLogical ? { cropBoundsLogical: shot.cropBoundsLogical } : {}),
+              dpiScale: shot.dpiScale,
+              redactedRegionsCount: shot.redactedRegionsCount,
+            };
+          }
+
+          case "assert": {
+            const first = args[0];
+            const customMsg =
+              typeof args[1] === "string" && args[1].trim().length > 0 ? args[1].trim() : undefined;
+            if (first && typeof first === "object" && !Array.isArray(first)) {
+              const obj = first as Record<string, unknown>;
+              const query = parseSemanticQuery(obj, "assert");
+              const gone = obj.gone === true;
+              const rawTimeoutMs =
+                typeof obj.timeoutMs === "number" && Number.isFinite(obj.timeoutMs)
+                  ? Math.trunc(obj.timeoutMs)
+                  : 0;
+              const effectiveTimeoutMs = Math.max(0, Math.min(opCtx.remainingMs, rawTimeoutMs));
+              const assertDeadline = Date.now() + effectiveTimeoutMs;
+              while (true) {
+                if (opCtx.signal.aborted) {
+                  throw new Error("Desktop CUA script aborted during assert");
+                }
+                await this.checkInputPreempted(parsed.windowId);
+                const found = await runFind(query, 1);
+                const satisfied = gone ? found.matches.length === 0 : found.matches.length > 0;
+                if (satisfied) {
+                  return {
+                    ok: true,
+                    snapshotId: found.snapshotId,
+                    ...(found.matches[0] ? { node: found.matches[0] } : {}),
+                  };
+                }
+                const leftMs = assertDeadline - Date.now();
+                if (leftMs <= 0) {
+                  throw new Error(
+                    `ASSERTION_FAILED: ${customMsg ?? `Expected element ${gone ? "to be absent" : "to exist"} (${JSON.stringify(query)})`}`,
+                  );
+                }
+                await sleepAbortable(Math.min(120, leftMs), opCtx.signal);
+              }
+            }
+            if (!first) {
+              throw new Error(`ASSERTION_FAILED: ${customMsg ?? "Condition evaluated to falsy"}`);
+            }
+            return { ok: true };
+          }
         }
       };
 
+      await this.armInputMonitor();
       try {
         const runResult = await runSandboxedDesktopCuaScript(
           {
             executeOp,
+            beforeOp: async () => {
+              await this.checkInputPreempted(parsed.windowId);
+            },
             redactText,
             isFatalSecurityError: (err) =>
               err instanceof DesktopCuaError && FATAL_SCRIPT_SECURITY_CODES.has(err.code),
@@ -2805,6 +3037,7 @@ export class DesktopCuaBridge {
               ...(parsed.screenshotMaxWidth !== undefined
                 ? { maxWidth: parsed.screenshotMaxWidth }
                 : {}),
+              ...(parsed.inlineImage !== undefined ? { inlineImage: parsed.inlineImage } : {}),
             });
             finalScreenshot = await this.screenshotUnlocked(shotParams, targetWindow, {
               onHelperCall: countHelperCall,
@@ -2831,11 +3064,52 @@ export class DesktopCuaBridge {
             durationMs: Math.max(0, Date.now() - startedAt),
             ...(lastSnapshotId ? { lastSnapshotId } : {}),
           },
+          ...(keyframes.length > 0 ? { keyframes } : {}),
           ...(finalSnapshot ? { finalSnapshot } : {}),
           ...(finalScreenshot ? { finalScreenshot } : {}),
         });
       } catch (err) {
+        if (err instanceof DesktopCuaScriptExecutionError && !opts?.signal?.aborted) {
+          let recoverySnapshot: DesktopCuaSnapshotResult | undefined;
+          try {
+            recoverySnapshot = await takeSnapshotInScript({
+              maxDepth: defaultMaxDepth,
+              interactiveOnly: defaultInteractiveOnly,
+              delta: false,
+            });
+          } catch (snapErr) {
+            if (
+              snapErr instanceof DesktopCuaError &&
+              FATAL_SCRIPT_SECURITY_CODES.has(snapErr.code)
+            ) {
+              throw scrubErrorWithSecretSet(snapErr, typedSecrets);
+            }
+          }
+          const safeWindowTitle = redactText(targetWindow.title);
+          return DesktopCuaScriptResultSchema.parse({
+            ok: false,
+            error: redactText(err.errorMessage),
+            ...(err.failedOp ? { failedOp: err.failedOp } : {}),
+            windowId: parsed.windowId,
+            app: latestApp,
+            logs: err.logs.map(redactText),
+            stateSummary: {
+              windowId: parsed.windowId,
+              appId: latestApp.appId,
+              windowTitle: safeWindowTitle,
+              ...(focused !== undefined ? { focused } : {}),
+              opsExecuted: err.opsExecuted,
+              helperCalls,
+              durationMs: Math.max(0, Date.now() - startedAt),
+              ...(lastSnapshotId ? { lastSnapshotId } : {}),
+            },
+            ...(keyframes.length > 0 ? { keyframes } : {}),
+            ...(recoverySnapshot ? { recoverySnapshot } : {}),
+          });
+        }
         throw scrubErrorWithSecretSet(err, typedSecrets);
+      } finally {
+        await this.disarmInputMonitor();
       }
     });
   }
@@ -2926,65 +3200,71 @@ export class DesktopCuaBridge {
         helperCalls += 1;
       };
 
-      return executeDesktopCuaFlow(
-        parsed,
-        enrichAppIdentity(targetWindow.app),
-        targetWindow.title,
-        targetWindow.focused,
-        this.policy.defaultFocusPolicy,
-        {
-          takeSnapshot: (snapParams) =>
-            this.snapshotUnlocked(snapParams, targetWindow, {
-              onHelperCall: countHelperCall,
-              pinnedIdentity,
-            }),
-          takeScreenshot: (shotParams) =>
-            this.screenshotUnlocked(shotParams, targetWindow, {
-              onHelperCall: countHelperCall,
-              pinnedIdentity,
-            }),
-          executeAction: (actionParams) =>
-            this.actionUnlocked(actionParams, {
-              onHelperCall: countHelperCall,
-              recordTrajectory: false,
-            }),
-          getWindowTitle: async () => {
-            countHelperCall();
-            const raw = await this.callHelper("windows", { includeMinimized: true });
-            const parsedWin = DesktopCuaWindowsResultSchema.parse(raw);
-            const found = parsedWin.windows.find((w) => w.windowId === parsed.windowId);
-            if (!found) {
-              this.windowCache.delete(parsed.windowId);
-              throw new DesktopCuaError(
-                "WINDOW_NOT_FOUND",
-                `Window "${parsed.windowId}" disappeared during flow execution`,
-                { windowId: parsed.windowId },
-              );
-            }
-            const effectiveApp = mergeVerifiedSameProcessIdentity(targetWindow.app, found.app);
-            this.verifyPinnedProcessIdentity(pinnedIdentity, effectiveApp);
-            const safeTitle = redactBrowserText(found.title);
-            this.windowCache.set(found.windowId, {
-              windowId: found.windowId,
-              app: enrichAppIdentity(effectiveApp),
-              title: safeTitle,
-              focused: found.focused,
-              updatedAt: Date.now(),
-            });
-            return safeTitle;
+      await this.armInputMonitor();
+      try {
+        return await executeDesktopCuaFlow(
+          parsed,
+          enrichAppIdentity(targetWindow.app),
+          targetWindow.title,
+          targetWindow.focused,
+          this.policy.defaultFocusPolicy,
+          {
+            takeSnapshot: (snapParams) =>
+              this.snapshotUnlocked(snapParams, targetWindow, {
+                onHelperCall: countHelperCall,
+                pinnedIdentity,
+              }),
+            takeScreenshot: (shotParams) =>
+              this.screenshotUnlocked(shotParams, targetWindow, {
+                onHelperCall: countHelperCall,
+                pinnedIdentity,
+              }),
+            executeAction: (actionParams) =>
+              this.actionUnlocked(actionParams, {
+                onHelperCall: countHelperCall,
+                recordTrajectory: false,
+              }),
+            getWindowTitle: async () => {
+              countHelperCall();
+              const raw = await this.callHelper("windows", { includeMinimized: true });
+              const parsedWin = DesktopCuaWindowsResultSchema.parse(raw);
+              const found = parsedWin.windows.find((w) => w.windowId === parsed.windowId);
+              if (!found) {
+                this.windowCache.delete(parsed.windowId);
+                throw new DesktopCuaError(
+                  "WINDOW_NOT_FOUND",
+                  `Window "${parsed.windowId}" disappeared during flow execution`,
+                  { windowId: parsed.windowId },
+                );
+              }
+              const effectiveApp = mergeVerifiedSameProcessIdentity(targetWindow.app, found.app);
+              this.verifyPinnedProcessIdentity(pinnedIdentity, effectiveApp);
+              const safeTitle = redactBrowserText(found.title);
+              this.windowCache.set(found.windowId, {
+                windowId: found.windowId,
+                app: enrichAppIdentity(effectiveApp),
+                title: safeTitle,
+                focused: found.focused,
+                updatedAt: Date.now(),
+              });
+              return safeTitle;
+            },
+            getHelperCallCount: () => helperCalls,
+            redactText: (text, extraSecrets) => scrubStringWithSecretSet(text, extraSecrets),
+            scrubError: (err, extraSecrets) => scrubErrorWithSecretSet(err, extraSecrets),
+            extractErrorCode: (err) => (err instanceof DesktopCuaError ? err.code : null),
+            makePasswordBlockedError: (detail) =>
+              new DesktopCuaError("PASSWORD_FIELD_BLOCKED", detail, {
+                windowId: parsed.windowId,
+                appId: targetWindow.app.appId,
+              }),
+            checkHumanInputPreempted: () => this.checkInputPreempted(parsed.windowId),
           },
-          getHelperCallCount: () => helperCalls,
-          redactText: (text, extraSecrets) => scrubStringWithSecretSet(text, extraSecrets),
-          scrubError: (err, extraSecrets) => scrubErrorWithSecretSet(err, extraSecrets),
-          extractErrorCode: (err) => (err instanceof DesktopCuaError ? err.code : null),
-          makePasswordBlockedError: (detail) =>
-            new DesktopCuaError("PASSWORD_FIELD_BLOCKED", detail, {
-              windowId: parsed.windowId,
-              appId: targetWindow.app.appId,
-            }),
-        },
-        opts,
-      );
+          opts,
+        );
+      } finally {
+        await this.disarmInputMonitor();
+      }
     });
   }
 

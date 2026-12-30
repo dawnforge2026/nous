@@ -2419,7 +2419,7 @@ describe("@nous/protocol schemas", () => {
       "move_resize",
       "launch_app",
     ]);
-    expect(DesktopCuaErrorCodeSchema.options).toHaveLength(20);
+    expect(DesktopCuaErrorCodeSchema.options).toHaveLength(22);
     for (const code of DesktopCuaErrorCodeSchema.options) {
       const rpcNum = DESKTOP_CUA_JSONRPC_ERROR_CODES[code];
       expect(rpcNum).toBeLessThanOrEqual(-32000);

@@ -53,6 +53,8 @@ export const HARD_FLOW_SECURITY_ERROR_CODES: ReadonlySet<DesktopCuaErrorCode> = 
   "WINDOWS_SESSION_0_UNSUPPORTED",
   "HELPER_UNAVAILABLE",
   "NO_ACTIVE_DISPLAY",
+  "HUMAN_INPUT_PREEMPTED",
+  "WINDOW_FULLSCREEN",
 ]);
 
 export interface DesktopCuaFlowRunnerHost {
@@ -65,6 +67,8 @@ export interface DesktopCuaFlowRunnerHost {
   scrubError(err: unknown, extraSecrets: ReadonlySet<string>): Error;
   extractErrorCode(err: unknown): DesktopCuaErrorCode | null;
   makePasswordBlockedError(detail: string): Error;
+  /** Optional physical human-input preemption check invoked before each flow step/poll. */
+  checkHumanInputPreempted?(): Promise<void>;
 }
 
 export interface FlattenedA11yNode {
@@ -605,6 +609,9 @@ export async function executeDesktopCuaFlow(
     for (let stepIdx = parsed.startStepIndex; stepIdx < flow.steps.length; stepIdx++) {
       const step = flow.steps[stepIdx]!;
       checkAbortAndDeadline();
+      if (host.checkHumanInputPreempted) {
+        await host.checkHumanInputPreempted();
+      }
       const stepFocusPolicy = step.focusPolicy ?? defaultFocusPolicy;
 
       if (step.op === "sleep") {
@@ -656,6 +663,9 @@ export async function executeDesktopCuaFlow(
 
         while (true) {
           checkAbortAndDeadline();
+          if (host.checkHumanInputPreempted) {
+            await host.checkHumanInputPreempted();
+          }
           const { snapshot, flattened } = await getFreshSnapshot(!firstPoll);
           firstPoll = false;
           lastSnap = snapshot;

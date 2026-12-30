@@ -38,7 +38,7 @@ export const DESKTOP_CUA_CACHE_INVALIDATING_ERRORS: ReadonlySet<DesktopCuaErrorC
 /** Defense-in-depth cap on decoded Desktop CUA screenshot payload size (4 MiB). */
 export const DESKTOP_CUA_MAX_SCREENSHOT_BYTES = 4 * 1024 * 1024;
 
-/** Exhaustive HTTP status code mapping for all 20 DesktopCuaErrorCode values. */
+/** Exhaustive HTTP status code mapping for all DesktopCuaErrorCode values. */
 export const DESKTOP_CUA_ERROR_HTTP_STATUS: Readonly<
   Record<DesktopCuaErrorCode, 403 | 404 | 409 | 503>
 > = {
@@ -56,11 +56,13 @@ export const DESKTOP_CUA_ERROR_HTTP_STATUS: Readonly<
   SECURE_INPUT_ACTIVE: 409,
   NO_ACTIVE_DISPLAY: 409,
   WINDOW_MINIMIZED: 409,
+  WINDOW_FULLSCREEN: 409,
   CAPTURE_PROTECTED: 409,
   ELEVATION_REQUIRED: 409,
   FOREGROUND_FOCUS_REQUIRED: 409,
   FOCUS_DENIED: 409,
   WINDOWS_SESSION_0_UNSUPPORTED: 409,
+  HUMAN_INPUT_PREEMPTED: 409,
   HELPER_UNAVAILABLE: 503,
 };
 
@@ -95,6 +97,7 @@ export interface DesktopCuaMaterializedScreenshot {
   expiresAt: number | null;
   imageSizePx: DesktopCuaImageSize;
   windowBoundsLogical: DesktopCuaRect;
+  cropBoundsLogical?: DesktopCuaRect;
   dpiScale: number;
   redactedRegionsCount: number;
   borderShown?: boolean;

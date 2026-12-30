@@ -39,7 +39,10 @@ import {
 import type { HubContext } from "../context.js";
 import {
   buildMcpImageToolResult,
+  createMcpRichToolResult,
+  MCP_INLINE_IMAGE_MAX_BYTES,
   type ControlledToolLevelDecision,
+  type McpToolContentBlock,
 } from "../controlled-tools.js";
 import {
   applyDesktopCuaFlowHealPatch,
@@ -96,6 +99,21 @@ export function registerDesktopCuaMcpTools(ctx: HubContext): void {
       screenshotId: { type: "string" },
     },
     required: ["x", "y", "space"],
+  };
+
+  const desktopCuaCropInputSchema = {
+    type: "object",
+    description:
+      "Optional sub-region zoom crop applied AFTER password bitmap redaction and BEFORE JPEG/PNG encoding; returns cropBoundsLogical for accurate follow-up image_px clicks.",
+    properties: {
+      x: { type: "number" },
+      y: { type: "number" },
+      width: { type: "number", exclusiveMinimum: 0 },
+      height: { type: "number", exclusiveMinimum: 0 },
+      space: { type: "string", enum: [...DesktopCuaPointSpaceSchema.options] },
+      screenshotId: { type: "string" },
+    },
+    required: ["x", "y", "width", "height", "space"],
   };
 
   const resolveDesktopCuaLevel = async (
@@ -406,7 +424,7 @@ export function registerDesktopCuaMcpTools(ctx: HubContext): void {
     {
       name: "nous_computer_screenshot",
       description:
-        "Capture a password-masked screenshot of a desktop window. Stores image bytes in Hub ArtifactStore with a 15-minute TTL and returns compact metadata + ArtifactRef (never raw base64 in JSON), plus an inline MCP image content block by default when <= 512 KiB.",
+        "Capture a password-masked screenshot of a desktop window (with optional `crop` region zoom). Stores image bytes in Hub ArtifactStore with a 15-minute TTL and returns compact metadata + ArtifactRef (never raw base64 in JSON), plus an inline MCP image content block compacted to <= 512 KiB by default (`inlineImage !== false`).",
       level: "L1",
       group: "computer",
       inputSchema: {
@@ -424,10 +442,11 @@ export function registerDesktopCuaMcpTools(ctx: HubContext): void {
           format: { type: "string", enum: ["jpeg", "png"] },
           quality: { type: "integer", minimum: 30, maximum: 95 },
           maxWidth: { type: "integer", minimum: 320, maximum: 1920 },
+          crop: desktopCuaCropInputSchema,
           inlineImage: {
             type: "boolean",
             description:
-              "Emit a native MCP image content block when screenshot bytes <= 512 KiB (default true; ArtifactRef metadata is always returned)",
+              "Emit a native MCP image content block compacted to <= 512 KiB (default true; pass false to allow full-size ArtifactRef up to 4 MiB)",
           },
         },
         required: ["windowId"],
@@ -441,9 +460,11 @@ export function registerDesktopCuaMcpTools(ctx: HubContext): void {
         ...(args.format !== undefined ? { format: args.format } : {}),
         ...(args.quality !== undefined ? { quality: args.quality } : {}),
         ...(args.maxWidth !== undefined ? { maxWidth: args.maxWidth } : {}),
+        ...(args.crop !== undefined ? { crop: args.crop } : {}),
         ...(args.inlineImage !== undefined ? { inlineImage: args.inlineImage } : {}),
       });
-      const { inlineImage, ...rpcParams } = parsedArgs;
+      const { inlineImage, ...rpcBase } = parsedArgs;
+      const rpcParams = inlineImage === false ? { ...rpcBase, inlineImage: false } : rpcBase;
       const raw = await callDesktopCuaRpcChecked<unknown>(
         targetNodeId,
         "computer.screenshot",
@@ -451,10 +472,13 @@ export function registerDesktopCuaMcpTools(ctx: HubContext): void {
         { timeoutMs: 30_000, windowId: rpcParams.windowId },
       );
       const rawShot = DesktopCuaScreenshotResultSchema.parse(raw);
-      const materialized = ctx.services.browser.materializeDesktopCuaScreenshot(rawShot, {
-        nodeId: targetNodeId,
-        sessionId: toolCtx.sessionId,
-      });
+      const materialized = {
+        ...ctx.services.browser.materializeDesktopCuaScreenshot(rawShot, {
+          nodeId: targetNodeId,
+          sessionId: toolCtx.sessionId,
+        }),
+        ...(rawShot.cropBoundsLogical ? { cropBoundsLogical: rawShot.cropBoundsLogical } : {}),
+      };
       return buildMcpImageToolResult(
         materialized as unknown as Record<string, unknown>,
         {
@@ -480,7 +504,7 @@ export function registerDesktopCuaMcpTools(ctx: HubContext): void {
     {
       name: "nous_computer_click",
       description:
-        "Click (left, double, or right) a desktop UI element by @uN target ref or screenshot/window coordinates.",
+        "Click (left, double, or right) a desktop UI element by @uN target ref or screenshot/window coordinates. Prefer `nous_computer_script` to batch 2+ sequential UI steps on the same window in 1 RPC.",
       level: "L1",
       group: "computer",
       inputSchema: {
@@ -589,7 +613,7 @@ export function registerDesktopCuaMcpTools(ctx: HubContext): void {
     {
       name: "nous_computer_type_text",
       description:
-        "Type or set text in a non-password desktop UI control (`type_text` or `set_value`). Password fields are blocked (`PASSWORD_FIELD_BLOCKED`) and raw text is never written to approval summaries or SQLite logs.",
+        "Type or set text in a non-password desktop UI control (`type_text` or `set_value`). Password fields are blocked (`PASSWORD_FIELD_BLOCKED`) and raw text is never written to approval summaries or SQLite logs. Prefer `nous_computer_script` when chaining click + type + submit on one window.",
       level: "L1",
       group: "computer",
       inputSchema: {
@@ -704,7 +728,7 @@ export function registerDesktopCuaMcpTools(ctx: HubContext): void {
     {
       name: "nous_computer_press_key",
       description:
-        "Send a keyboard key or shortcut chord (e.g. ['Enter'] or ['Meta', 's']) to a desktop window.",
+        "Send a keyboard key or shortcut chord (e.g. ['Enter'] or ['Meta', 's']) to a desktop window. Prefer `nous_computer_script` to batch key chords with click/wait/verify steps in 1 RPC.",
       level: "L1",
       group: "computer",
       inputSchema: {
@@ -785,7 +809,8 @@ export function registerDesktopCuaMcpTools(ctx: HubContext): void {
   ctx.tools.registerTool(
     {
       name: "nous_computer_scroll",
-      description: "Scroll a desktop window or target element in a given direction.",
+      description:
+        "Scroll a desktop window or target element in a given direction. Prefer `nous_computer_script` when combining scroll + inspect/click steps in 1 RPC.",
       level: "L1",
       group: "computer",
       inputSchema: {
@@ -1033,8 +1058,18 @@ export function registerDesktopCuaMcpTools(ctx: HubContext): void {
   ctx.tools.registerTool(
     {
       name: "nous_computer_script",
-      description:
-        "Execute a multi-step single-window Native Desktop CUA JavaScript async script inside an isolated Worker+VM sandbox with frozen `win.*` helpers (`snapshot`, `find`, `exists`, `waitFor`, `click`, `doubleClick`, `rightClick`, `clickMatch`, `typeText`, `setValue`, `pressKey`, `scroll`, `focus`, `sleep`) and compact `stateSummary` + `finalObserve` (`delta_snapshot`|`snapshot`|`screenshot`|`none`). Raw script text and typed inputs are redacted from summaries, logs, and SQLite; screenshots are materialized as 15m TTL ArtifactRefs (zero raw base64).",
+      description: [
+        "Execute a multi-step single-window Native Desktop CUA JS async script in 1 RPC (isolated Worker+VM sandbox, physical human-input preemption -> HUMAN_INPUT_PREEMPTED, structured partial-failure logs + recoverySnapshot).",
+        "win.* API cheat sheet (positional or object args; typos raise hints):",
+        "- win.snapshot({ maxDepth?, interactiveOnly?, delta?, filter? }) | win.find(q) | win.exists(q)",
+        "- win.waitFor({ role?, name?, nameContains?, gone?, timeoutMs?, pollMs? })",
+        "- win.click('@u3' | { target?, point?, focusPolicy? }) | win.doubleClick(...) | win.rightClick(...) | win.clickMatch(q)",
+        "- win.typeText('@u2', 'hi') | win.typeText({ target?, text, focusPolicy? }) | win.setValue('@u2', 'hi')",
+        "- win.pressKey('Enter' | ['Meta','s'] | { keys }) | win.scroll('down', 400) | win.focus() | win.moveResize({ x, y, width, height })",
+        "- win.screenshot({ crop?, label?, maxWidth?, quality? }) (max 3 keyframes/script, <=512 KiB inline) | win.assert(condOrQuery, msg?) | win.sleep(ms)",
+        "Example: await win.clickMatch({ role: 'button', nameContains: 'Search' }); await win.typeText('hello'); await win.pressKey('Enter'); await win.assert({ nameContains: 'Results', timeoutMs: 2000 }); await win.screenshot({ label: 'after-search' });",
+        "Raw script & typed inputs are redacted everywhere; screenshots materialize as 15m TTL ArtifactRefs + inline MCP images (zero raw base64).",
+      ].join("\n"),
       level: "L1",
       group: "computer",
       inputSchema: {
@@ -1044,16 +1079,13 @@ export function registerDesktopCuaMcpTools(ctx: HubContext): void {
             type: "string",
             description: "Optional target Node ID (defaults to current session's Node)",
           },
-          windowId: {
-            type: "string",
-            description: "Target single windowId from nous_computer_windows",
-          },
+          windowId: { type: "string", description: "Target single windowId from nous_computer_windows" },
           script: {
             type: "string",
             minLength: 1,
             maxLength: 16_384,
             description:
-              "JavaScript async function body receiving frozen `win` and `log` (redacted from summaries/logs)",
+              "Async JS function body receiving `win` (Proxy with typo hints + positional/object args) and `log(...)` (redacted from summaries/logs)",
           },
           maxOps: { type: "integer", minimum: 1, maximum: 80 },
           timeoutMs: { type: "integer", minimum: 1_000, maximum: 60_000 },
@@ -1067,7 +1099,7 @@ export function registerDesktopCuaMcpTools(ctx: HubContext): void {
           inlineImage: {
             type: "boolean",
             description:
-              "Emit a native MCP image content block when finalObserve is 'screenshot' and bytes <= 512 KiB (default true)",
+              "Emit native MCP image content blocks for win.screenshot() keyframes and finalObserve='screenshot' when <= 512 KiB (default true)",
           },
         },
         required: ["windowId", "script"],
@@ -1107,31 +1139,66 @@ export function registerDesktopCuaMcpTools(ctx: HubContext): void {
         { timeoutMs: rpcTimeoutMs, windowId: params.windowId },
       );
       const parsed = DesktopCuaScriptResultSchema.parse(raw);
-      if (parsed.finalScreenshot) {
-        const rawShot = parsed.finalScreenshot;
-        const materializedScreenshot = ctx.services.browser.materializeDesktopCuaScreenshot(
-          rawShot,
-          {
+
+      const extraImages: McpToolContentBlock[] = [];
+      const inlineNotes: string[] = [];
+
+      const materializeShotAndCollectInline = (
+        rawShot: NonNullable<typeof parsed.finalScreenshot>,
+        label?: string,
+      ) => {
+        const materialized = {
+          ...ctx.services.browser.materializeDesktopCuaScreenshot(rawShot, {
             nodeId: targetNodeId,
             sessionId: toolCtx.sessionId,
-          },
-        );
-        const { finalScreenshot: _rawShot, ...rest } = parsed;
-        return buildMcpImageToolResult(
-          {
-            nodeId: targetNodeId,
-            ...rest,
-            finalScreenshot: materializedScreenshot,
-          },
-          {
-            base64: rawShot.base64,
-            mimeType: rawShot.mimeType,
-            byteSize: materializedScreenshot.byteSize,
-          },
-          { inlineImage },
-        );
+          }),
+          ...(rawShot.cropBoundsLogical ? { cropBoundsLogical: rawShot.cropBoundsLogical } : {}),
+        };
+        if (inlineImage !== false) {
+          if (materialized.byteSize <= MCP_INLINE_IMAGE_MAX_BYTES) {
+            extraImages.push({
+              type: "image",
+              data: rawShot.base64,
+              mimeType: rawShot.mimeType || "image/jpeg",
+            });
+          } else {
+            inlineNotes.push(
+              `${label ? `Keyframe "${label}"` : "Screenshot"} omitted from inline image (${materialized.byteSize} bytes exceeds ${MCP_INLINE_IMAGE_MAX_BYTES} byte inline limit); fetch via artifact.downloadUrl.`,
+            );
+          }
+        }
+        return materialized;
+      };
+
+      const {
+        finalScreenshot: rawFinalShot,
+        keyframes: rawKeyframes,
+        ...rest
+      } = parsed;
+
+      const materializedKeyframes = rawKeyframes?.map((kf) => ({
+        ...(kf.label ? { label: kf.label } : {}),
+        screenshot: materializeShotAndCollectInline(kf.screenshot, kf.label),
+      }));
+
+      const materializedFinalScreenshot = rawFinalShot
+        ? materializeShotAndCollectInline(rawFinalShot)
+        : undefined;
+
+      const responseData: Record<string, unknown> = {
+        nodeId: targetNodeId,
+        ...rest,
+        ...(materializedKeyframes && materializedKeyframes.length > 0
+          ? { keyframes: materializedKeyframes }
+          : {}),
+        ...(materializedFinalScreenshot ? { finalScreenshot: materializedFinalScreenshot } : {}),
+        ...(inlineNotes.length > 0 ? { inlineImageNote: inlineNotes.join(" ") } : {}),
+      };
+
+      if (extraImages.length > 0) {
+        return createMcpRichToolResult(responseData, extraImages);
       }
-      return { nodeId: targetNodeId, ...parsed };
+      return responseData;
     },
     (args) => {
       const scriptLen = typeof args.script === "string" ? args.script.length : 0;

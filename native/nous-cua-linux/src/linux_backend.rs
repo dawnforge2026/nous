@@ -20,16 +20,17 @@ use crate::protocol::{
     DesktopCuaA11yNode, DesktopCuaActionName, DesktopCuaActionParams, DesktopCuaActionResult,
     DesktopCuaActionTier, DesktopCuaAppInfo, DesktopCuaAppsParams, DesktopCuaAppsResult,
     DesktopCuaCapabilities, DesktopCuaCapabilitiesParams, DesktopCuaErrorCode,
-    DesktopCuaFocusPolicy, DesktopCuaPermissionState, DesktopCuaPermissions, DesktopCuaProvider,
-    DesktopCuaRect, DesktopCuaScreenshotParams, DesktopCuaScrollDirection,
+    DesktopCuaFocusPolicy, DesktopCuaInputMonitorAction, DesktopCuaInputMonitorParams,
+    DesktopCuaInputMonitorResult, DesktopCuaPermissionState, DesktopCuaPermissions,
+    DesktopCuaProvider, DesktopCuaRect, DesktopCuaScreenshotParams, DesktopCuaScrollDirection,
     DesktopCuaSensitiveCategory, DesktopCuaSessionState, DesktopCuaSnapshotParams,
     DesktopCuaVerifiedAppIdentity, DesktopCuaWindowInfo, DesktopCuaWindowsParams,
     DesktopCuaWindowsResult, HelperError, HELPER_NAME, HELPER_VERSION, JSONRPC_INVALID_PARAMS,
     PASSWORD_REDACTED,
 };
 use crate::router::{
-    is_sensitive_redaction_window, DesktopCuaDriver, LiveElementProbe, RawScreenshotCapture,
-    ResolvedPoint, ScreenshotCapture, SnapshotCapture,
+    is_sensitive_redaction_window, DesktopCuaDriver, HumanInputPreemptionGuard, LiveElementProbe,
+    RawScreenshotCapture, ResolvedPoint, ScreenshotCapture, SnapshotCapture,
 };
 
 use std::collections::{BTreeMap, HashMap};
@@ -39,7 +40,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use x11rb::connection::Connection;
 use x11rb::protocol::randr::ConnectionExt as RandrExt;
@@ -474,6 +475,30 @@ impl X11State {
             .ok()
             .and_then(|cookie| cookie.reply().ok())
             .is_some()
+    }
+
+    fn query_root_pointer(&self) -> Option<(i32, i32)> {
+        let reply = self.conn.query_pointer(self.root).ok()?.reply().ok()?;
+        Some((i32::from(reply.root_x), i32::from(reply.root_y)))
+    }
+
+    fn is_escape_key_down(&self) -> bool {
+        let Some((esc_kc, _)) = self.lookup_keysym(0xff1b) else {
+            return false;
+        };
+        let Ok(cookie) = self.conn.query_keymap() else {
+            return false;
+        };
+        let Ok(reply) = cookie.reply() else {
+            return false;
+        };
+        let byte_idx = usize::from(esc_kc / 8);
+        let bit_mask = 1u8 << (esc_kc % 8);
+        reply
+            .keys
+            .get(byte_idx)
+            .map(|b| (b & bit_mask) != 0)
+            .unwrap_or(false)
     }
 
     fn dpi_scale(&self) -> f64 {
@@ -2018,6 +2043,133 @@ fn atspi_set_text_contents(conn: &DbusConnection, dest: &str, path: &str, text: 
     .unwrap_or(false)
 }
 
+fn atspi_set_numeric_value(conn: &DbusConnection, dest: &str, path: &str, value: f64) -> bool {
+    conn.call_method(
+        Some(dest),
+        path,
+        Some("org.freedesktop.DBus.Properties"),
+        "Set",
+        &("org.a11y.atspi.Value", "CurrentValue", zbus::zvariant::Value::F64(value)),
+    )
+    .is_ok()
+}
+
+fn atspi_step_numeric_value(
+    conn: &DbusConnection,
+    dest: &str,
+    path: &str,
+    ifaces: Option<&[String]>,
+    increase: bool,
+    amount: u32,
+) -> bool {
+    if !has_atspi_interface(ifaces, "org.a11y.atspi.Value", "Value") {
+        return false;
+    }
+    let get_f64 = |prop: &str| -> Option<f64> {
+        let reply = conn
+            .call_method(
+                Some(dest),
+                path,
+                Some("org.freedesktop.DBus.Properties"),
+                "Get",
+                &("org.a11y.atspi.Value", prop),
+            )
+            .ok()?;
+        let val: OwnedValue = reply.body().deserialize().ok()?;
+        f64::try_from(val).ok()
+    };
+    let Some(cur) = get_f64("CurrentValue") else {
+        return false;
+    };
+    let min_v = get_f64("MinimumValue").unwrap_or(0.0);
+    let max_v = get_f64("MaximumValue").unwrap_or(100.0);
+    let min_inc = get_f64("MinimumIncrement")
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or_else(|| ((max_v - min_v) * 0.1).max(1.0));
+    let steps = if amount >= 60 {
+        f64::from((amount / 100).clamp(1, 10))
+    } else {
+        f64::from(amount.clamp(1, 10))
+    };
+    let delta = min_inc * steps;
+    let next = if increase {
+        (cur + delta).min(max_v)
+    } else {
+        (cur - delta).max(min_v)
+    };
+    atspi_set_numeric_value(conn, dest, path, next)
+}
+
+fn atspi_scroll_to(
+    conn: &DbusConnection,
+    dest: &str,
+    path: &str,
+    ifaces: Option<&[String]>,
+) -> bool {
+    if !has_atspi_interface(ifaces, "org.a11y.atspi.Component", "Component") {
+        return false;
+    }
+    // ATSPI_SCROLL_ANYWHERE = 6
+    conn.call_method(
+        Some(dest),
+        path,
+        Some("org.a11y.atspi.Component"),
+        "ScrollTo",
+        &(6u32,),
+    )
+    .ok()
+    .and_then(|r| r.body().deserialize::<bool>().ok())
+    .unwrap_or(false)
+}
+
+fn atspi_try_select_via_parent(conn: &DbusConnection, dest: &str, path: &str) -> bool {
+    let Ok(parent_reply) = conn.call_method(
+        Some(dest),
+        path,
+        Some("org.freedesktop.DBus.Properties"),
+        "Get",
+        &("org.a11y.atspi.Accessible", "Parent"),
+    ) else {
+        return false;
+    };
+    let Ok(parent_val) = parent_reply.body().deserialize::<OwnedValue>() else {
+        return false;
+    };
+    let Ok((parent_bus, parent_path)) = <(String, OwnedObjectPath)>::try_from(parent_val) else {
+        return false;
+    };
+    let parent_path_str = parent_path.as_str();
+    let parent_ifaces = atspi_get_interfaces(conn, &parent_bus, parent_path_str);
+    if !has_atspi_interface(parent_ifaces.as_deref(), "org.a11y.atspi.Selection", "Selection") {
+        return false;
+    }
+    let Ok(idx_reply) = conn.call_method(
+        Some(dest),
+        path,
+        Some("org.a11y.atspi.Accessible"),
+        "GetIndexInParent",
+        &(),
+    ) else {
+        return false;
+    };
+    let Ok(child_idx) = idx_reply.body().deserialize::<i32>() else {
+        return false;
+    };
+    if child_idx < 0 {
+        return false;
+    }
+    conn.call_method(
+        Some(parent_bus.as_str()),
+        parent_path_str,
+        Some("org.a11y.atspi.Selection"),
+        "SelectChild",
+        &(child_idx,),
+    )
+    .ok()
+    .and_then(|r| r.body().deserialize::<bool>().ok())
+    .unwrap_or(false)
+}
+
 fn atspi_get_numeric_value(
     conn: &DbusConnection,
     dest: &str,
@@ -2537,6 +2689,13 @@ fn lookup_desktop_file_exec(app_id: &str) -> Option<ResolvedLaunchCommand> {
 // Live LinuxDesktopCuaDriver
 // ============================================================================
 
+fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
 pub struct LinuxDesktopCuaDriver {
     env: DiscoveredLinuxEnv,
     x11: Option<X11State>,
@@ -2544,6 +2703,7 @@ pub struct LinuxDesktopCuaDriver {
     atspi_dbus: Option<DbusConnection>,
     /// Optional background clipboard handle keeping restored user clipboard alive.
     restored_clipboard: Option<ClipboardOwnerHandle>,
+    preemption: HumanInputPreemptionGuard,
 }
 
 impl Default for LinuxDesktopCuaDriver {
@@ -2562,6 +2722,18 @@ impl LinuxDesktopCuaDriver {
             session_dbus: None,
             atspi_dbus: None,
             restored_clipboard: None,
+            preemption: HumanInputPreemptionGuard::new(),
+        }
+    }
+
+    fn poll_preemption(&mut self) {
+        if !self.preemption.is_armed() {
+            return;
+        }
+        if let Ok(x11) = self.ensure_x11() {
+            let cursor = x11.query_root_pointer();
+            let esc = x11.is_escape_key_down();
+            self.preemption.observe_poll(cursor, esc, now_epoch_ms());
         }
     }
 
@@ -3328,6 +3500,12 @@ impl DesktopCuaDriver for LinuxDesktopCuaDriver {
         resolved_point: Option<ResolvedPoint>,
         resolved_to_point: Option<ResolvedPoint>,
     ) -> Result<DesktopCuaActionResult, HelperError> {
+        if self.preemption.is_armed() {
+            self.poll_preemption();
+            self.preemption
+                .assert_not_preempted(window.map(|w| w.window_id.as_str()))?;
+        }
+
         // 1. launch_app (zero shell)
         if params.action == DesktopCuaActionName::LaunchApp {
             let app_id = params.app_id.as_deref().ok_or_else(|| {
@@ -3404,7 +3582,17 @@ impl DesktopCuaDriver for LinuxDesktopCuaDriver {
                                 .iter()
                                 .position(|a| {
                                     let l = a.to_ascii_lowercase();
-                                    matches!(l.as_str(), "click" | "press" | "activate" | "toggle" | "jump")
+                                    matches!(
+                                        l.as_str(),
+                                        "click"
+                                            | "press"
+                                            | "activate"
+                                            | "toggle"
+                                            | "jump"
+                                            | "open"
+                                            | "select"
+                                            | "expand or contract"
+                                    )
                                 })
                                 .unwrap_or(0) as i32;
                             if atspi_do_action(
@@ -3425,6 +3613,70 @@ impl DesktopCuaDriver for LinuxDesktopCuaDriver {
                                     )),
                                 });
                             }
+                        }
+                        if atspi_try_select_via_parent(
+                            &atspi_conn,
+                            &atspi_ref.bus_name,
+                            &atspi_ref.object_path,
+                        ) {
+                            return Ok(DesktopCuaActionResult {
+                                ok: true,
+                                action: DesktopCuaActionName::Click,
+                                window_id: Some(win_info.window_id.clone()),
+                                tier_used: Some(DesktopCuaActionTier::A11ySemantic),
+                                focus_changed: Some(false),
+                                detail: Some(format!(
+                                    "AT-SPI2 Selection.SelectChild executed on {}",
+                                    cached.ref_id
+                                )),
+                            });
+                        }
+                    } else if params.action == DesktopCuaActionName::Scroll {
+                        let direction = params
+                            .direction
+                            .unwrap_or(DesktopCuaScrollDirection::Down);
+                        let increase = matches!(
+                            direction,
+                            DesktopCuaScrollDirection::Down | DesktopCuaScrollDirection::Right
+                        );
+                        let amount = params.amount.unwrap_or(120);
+                        if atspi_step_numeric_value(
+                            &atspi_conn,
+                            &atspi_ref.bus_name,
+                            &atspi_ref.object_path,
+                            ifaces.as_deref(),
+                            increase,
+                            amount,
+                        ) {
+                            return Ok(DesktopCuaActionResult {
+                                ok: true,
+                                action: DesktopCuaActionName::Scroll,
+                                window_id: Some(win_info.window_id.clone()),
+                                tier_used: Some(DesktopCuaActionTier::A11ySemantic),
+                                focus_changed: Some(false),
+                                detail: Some(format!(
+                                    "AT-SPI2 Value.CurrentValue scroll executed on {}",
+                                    cached.ref_id
+                                )),
+                            });
+                        }
+                        if atspi_scroll_to(
+                            &atspi_conn,
+                            &atspi_ref.bus_name,
+                            &atspi_ref.object_path,
+                            ifaces.as_deref(),
+                        ) {
+                            return Ok(DesktopCuaActionResult {
+                                ok: true,
+                                action: DesktopCuaActionName::Scroll,
+                                window_id: Some(win_info.window_id.clone()),
+                                tier_used: Some(DesktopCuaActionTier::A11ySemantic),
+                                focus_changed: Some(false),
+                                detail: Some(format!(
+                                    "AT-SPI2 Component.ScrollTo executed on {}",
+                                    cached.ref_id
+                                )),
+                            });
                         }
                     } else if params.action == DesktopCuaActionName::SetValue {
                         // Defense-in-depth live password check before writing!
@@ -3460,6 +3712,34 @@ impl DesktopCuaDriver for LinuxDesktopCuaDriver {
                                     cached.ref_id
                                 )),
                             });
+                        }
+                        if has_atspi_interface(
+                            ifaces.as_deref(),
+                            "org.a11y.atspi.Value",
+                            "Value",
+                        ) {
+                            if let Ok(num) = text.trim().parse::<f64>() {
+                                if num.is_finite()
+                                    && atspi_set_numeric_value(
+                                        &atspi_conn,
+                                        &atspi_ref.bus_name,
+                                        &atspi_ref.object_path,
+                                        num,
+                                    )
+                                {
+                                    return Ok(DesktopCuaActionResult {
+                                        ok: true,
+                                        action: DesktopCuaActionName::SetValue,
+                                        window_id: Some(win_info.window_id.clone()),
+                                        tier_used: Some(DesktopCuaActionTier::A11ySemantic),
+                                        focus_changed: Some(false),
+                                        detail: Some(format!(
+                                            "AT-SPI2 Value.CurrentValue set executed on {}",
+                                            cached.ref_id
+                                        )),
+                                    });
+                                }
+                            }
                         }
                     }
                 }
@@ -3642,6 +3922,13 @@ impl DesktopCuaDriver for LinuxDesktopCuaDriver {
             | DesktopCuaActionName::LaunchApp => unreachable!(),
         }
 
+        if self.preemption.is_armed() {
+            if let Ok(x11) = self.ensure_x11() {
+                let cursor = x11.query_root_pointer();
+                self.preemption.record_synthetic(cursor);
+            }
+        }
+
         Ok(DesktopCuaActionResult {
             ok: true,
             action: params.action,
@@ -3652,7 +3939,29 @@ impl DesktopCuaDriver for LinuxDesktopCuaDriver {
         })
     }
 
+    fn input_monitor(
+        &mut self,
+        params: &DesktopCuaInputMonitorParams,
+    ) -> Result<DesktopCuaInputMonitorResult, HelperError> {
+        match params.action {
+            DesktopCuaInputMonitorAction::Arm => {
+                let cursor = self.ensure_x11().ok().and_then(|x| x.query_root_pointer());
+                self.preemption.arm(cursor, params.deadband_px);
+                Ok(self.preemption.status(true))
+            }
+            DesktopCuaInputMonitorAction::Check => {
+                self.poll_preemption();
+                Ok(self.preemption.status(true))
+            }
+            DesktopCuaInputMonitorAction::Disarm => {
+                self.preemption.disarm();
+                Ok(self.preemption.status(true))
+            }
+        }
+    }
+
     fn shutdown(&mut self) {
+        self.preemption.disarm();
         if let Some(holder) = self.restored_clipboard.take() {
             holder.stop();
         }
@@ -3697,6 +4006,7 @@ mod tests {
             session_dbus: None,
             atspi_dbus: None,
             restored_clipboard: None,
+            preemption: HumanInputPreemptionGuard::new(),
         };
 
         // Transport error resets X11 state without panicking.

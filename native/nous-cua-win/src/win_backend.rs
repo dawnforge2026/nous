@@ -18,15 +18,16 @@ use crate::protocol::{
     DesktopCuaA11yNode, DesktopCuaActionName, DesktopCuaActionParams, DesktopCuaActionResult,
     DesktopCuaActionTier, DesktopCuaAppInfo, DesktopCuaAppsParams, DesktopCuaAppsResult,
     DesktopCuaCapabilities, DesktopCuaCapabilitiesParams, DesktopCuaErrorCode,
-    DesktopCuaFocusPolicy, DesktopCuaPermissionState, DesktopCuaPermissions, DesktopCuaProvider,
-    DesktopCuaRect, DesktopCuaScreenshotParams, DesktopCuaScrollDirection, DesktopCuaSessionState,
-    DesktopCuaSnapshotParams, DesktopCuaVerifiedAppIdentity, DesktopCuaWindowInfo,
-    DesktopCuaWindowsParams, DesktopCuaWindowsResult, HelperError, HELPER_VERSION,
-    JSONRPC_INVALID_PARAMS, PASSWORD_REDACTED,
+    DesktopCuaFocusPolicy, DesktopCuaInputMonitorAction, DesktopCuaInputMonitorParams,
+    DesktopCuaInputMonitorResult, DesktopCuaPermissionState, DesktopCuaPermissions,
+    DesktopCuaProvider, DesktopCuaRect, DesktopCuaScreenshotParams, DesktopCuaScrollDirection,
+    DesktopCuaSessionState, DesktopCuaSnapshotParams, DesktopCuaVerifiedAppIdentity,
+    DesktopCuaWindowInfo, DesktopCuaWindowsParams, DesktopCuaWindowsResult, HelperError,
+    HELPER_VERSION, JSONRPC_INVALID_PARAMS, PASSWORD_REDACTED,
 };
 use crate::router::{
-    is_sensitive_redaction_window, DesktopCuaDriver, LiveElementProbe, RawScreenshotCapture,
-    ResolvedPoint, ScreenshotCapture, SnapshotCapture,
+    is_sensitive_redaction_window, DesktopCuaDriver, HumanInputPreemptionGuard, LiveElementProbe,
+    RawScreenshotCapture, ResolvedPoint, ScreenshotCapture, SnapshotCapture,
 };
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -34,7 +35,7 @@ use std::mem::{size_of, zeroed};
 use std::path::Path;
 use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use windows::core::{factory, Interface, BOOL, BSTR, HSTRING, PCWSTR, PWSTR};
 use windows::Foundation::Metadata::ApiInformation;
@@ -46,7 +47,7 @@ use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_ACCESS_DENIED, ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, FILETIME, HANDLE,
-    HWND, LPARAM, RECT,
+    HWND, LPARAM, POINT, RECT,
 };
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
 use windows::Win32::Graphics::Direct3D11::{
@@ -104,41 +105,46 @@ use windows::Win32::System::WinRT::Direct3D11::{
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
 use windows::Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED};
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation, CUIAutomation8, IUIAutomation, IUIAutomation6, IUIAutomationCacheRequest,
-    IUIAutomationElement, IUIAutomationInvokePattern, IUIAutomationSelectionItemPattern,
-    IUIAutomationTogglePattern, IUIAutomationValuePattern, TreeScope, TreeScope_Children,
-    TreeScope_Element, TreeScope_Subtree, UIA_BoundingRectanglePropertyId,
-    UIA_ButtonControlTypeId,
+    CUIAutomation, CUIAutomation8, ExpandCollapseState_Collapsed, ExpandCollapseState_LeafNode,
+    IUIAutomation, IUIAutomation6, IUIAutomationCacheRequest, IUIAutomationElement,
+    IUIAutomationExpandCollapsePattern, IUIAutomationInvokePattern,
+    IUIAutomationScrollItemPattern, IUIAutomationScrollPattern, IUIAutomationSelectionItemPattern,
+    IUIAutomationTogglePattern, IUIAutomationValuePattern, ScrollAmount_LargeDecrement,
+    ScrollAmount_LargeIncrement, ScrollAmount_NoAmount, ScrollAmount_SmallDecrement,
+    ScrollAmount_SmallIncrement, TreeScope, TreeScope_Children, TreeScope_Element,
+    TreeScope_Subtree, UIA_BoundingRectanglePropertyId, UIA_ButtonControlTypeId,
     UIA_CheckBoxControlTypeId, UIA_ComboBoxControlTypeId, UIA_ControlTypePropertyId,
     UIA_CustomControlTypeId, UIA_DataGridControlTypeId, UIA_DataItemControlTypeId,
-    UIA_DocumentControlTypeId, UIA_EditControlTypeId, UIA_GroupControlTypeId,
-    UIA_HasKeyboardFocusPropertyId, UIA_HeaderControlTypeId, UIA_HeaderItemControlTypeId,
-    UIA_HyperlinkControlTypeId, UIA_ImageControlTypeId, UIA_InvokePatternId,
-    UIA_IsEnabledPropertyId, UIA_IsOffscreenPropertyId, UIA_IsPasswordPropertyId,
-    UIA_ListControlTypeId, UIA_ListItemControlTypeId, UIA_MenuBarControlTypeId,
-    UIA_MenuControlTypeId, UIA_MenuItemControlTypeId, UIA_NamePropertyId, UIA_PaneControlTypeId,
-    UIA_ProgressBarControlTypeId, UIA_RadioButtonControlTypeId, UIA_RuntimeIdPropertyId,
-    UIA_ScrollBarControlTypeId, UIA_SelectionItemPatternId, UIA_SliderControlTypeId,
+    UIA_DocumentControlTypeId, UIA_EditControlTypeId, UIA_ExpandCollapsePatternId,
+    UIA_GroupControlTypeId, UIA_HasKeyboardFocusPropertyId, UIA_HeaderControlTypeId,
+    UIA_HeaderItemControlTypeId, UIA_HyperlinkControlTypeId, UIA_ImageControlTypeId,
+    UIA_InvokePatternId, UIA_IsEnabledPropertyId, UIA_IsOffscreenPropertyId,
+    UIA_IsPasswordPropertyId, UIA_ListControlTypeId, UIA_ListItemControlTypeId,
+    UIA_MenuBarControlTypeId, UIA_MenuControlTypeId, UIA_MenuItemControlTypeId, UIA_NamePropertyId,
+    UIA_PaneControlTypeId, UIA_ProgressBarControlTypeId, UIA_RadioButtonControlTypeId,
+    UIA_RuntimeIdPropertyId, UIA_ScrollBarControlTypeId, UIA_ScrollItemPatternId,
+    UIA_ScrollPatternId, UIA_SelectionItemPatternId, UIA_SliderControlTypeId,
     UIA_SpinnerControlTypeId, UIA_SplitButtonControlTypeId, UIA_StatusBarControlTypeId,
     UIA_TabControlTypeId, UIA_TabItemControlTypeId, UIA_TableControlTypeId,
-    UIA_TextControlTypeId, UIA_TogglePatternId, UIA_ToolBarControlTypeId,
-    UIA_TreeControlTypeId, UIA_TreeItemControlTypeId, UIA_ValuePatternId,
-    UIA_ValueValuePropertyId, UIA_WindowControlTypeId, UIA_CONTROLTYPE_ID,
+    UIA_TextControlTypeId, UIA_TogglePatternId, UIA_ToolBarControlTypeId, UIA_TreeControlTypeId,
+    UIA_TreeItemControlTypeId, UIA_ValuePatternId, UIA_ValueValuePropertyId,
+    UIA_WindowControlTypeId, UIA_CONTROLTYPE_ID,
 };
 use windows::Win32::UI::HiDpi::{
     GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYBD_EVENT_FLAGS,
-    KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL,
-    MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN,
-    MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEINPUT, VIRTUAL_KEY,
-    VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F1, VK_F10, VK_F11, VK_F12,
-    VK_F2, VK_F3, VK_F4, VK_F5, VK_F6, VK_F7, VK_F8, VK_F9, VK_HOME, VK_LEFT, VK_LWIN, VK_MENU,
-    VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
+    GetAsyncKeyState, GetLastInputInfo, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE,
+    KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, LASTINPUTINFO,
+    MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
+    MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK,
+    MOUSEEVENTF_WHEEL, MOUSEINPUT, VIRTUAL_KEY, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END,
+    VK_ESCAPE, VK_F1, VK_F10, VK_F11, VK_F12, VK_F2, VK_F3, VK_F4, VK_F5, VK_F6, VK_F7, VK_F8,
+    VK_F9, VK_HOME, VK_LEFT, VK_LWIN, VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT,
+    VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, EnumWindows, GetForegroundWindow, GetSystemMetrics, GetWindow,
+    BringWindowToTop, EnumWindows, GetCursorPos, GetForegroundWindow, GetSystemMetrics, GetWindow,
     GetWindowDisplayAffinity, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
     GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, SetForegroundWindow,
     SetWindowPos, ShowWindow, GW_HWNDPREV, SM_CMONITORS, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
@@ -146,6 +152,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WDA_EXCLUDEFROMCAPTURE, WDA_MONITOR,
 };
 
+const NOUS_INJECTED_EXTRA_INFO: usize = 0x4E4F_5553;
 const PW_RENDERFULLCONTENT_FLAG: PRINT_WINDOW_FLAGS = PRINT_WINDOW_FLAGS(0x0000_0002);
 const WINDOWS_EPOCH_DIFF_100NS: u64 = 116_444_736_000_000_000;
 const UIA_TRANSACTION_TIMEOUT_MS: u32 = 3_000;
@@ -1012,6 +1019,9 @@ impl MtaState {
             let _ = cache_request.AddPattern(UIA_InvokePatternId);
             let _ = cache_request.AddPattern(UIA_TogglePatternId);
             let _ = cache_request.AddPattern(UIA_SelectionItemPatternId);
+            let _ = cache_request.AddPattern(UIA_ExpandCollapsePatternId);
+            let _ = cache_request.AddPattern(UIA_ScrollPatternId);
+            let _ = cache_request.AddPattern(UIA_ScrollItemPatternId);
         }
 
         let supports_borderless_wgc = ApiInformation::IsPropertyPresent(
@@ -1727,6 +1737,95 @@ impl MtaState {
                             });
                         }
                     }
+                    if let Ok(ec) = unsafe {
+                        live_el.GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(
+                            UIA_ExpandCollapsePatternId,
+                        )
+                    } {
+                        if let Ok(state) = unsafe { ec.CurrentExpandCollapseState() } {
+                            if state != ExpandCollapseState_LeafNode {
+                                let op_ok = if state == ExpandCollapseState_Collapsed {
+                                    unsafe { ec.Expand() }.is_ok()
+                                } else {
+                                    unsafe { ec.Collapse() }.is_ok()
+                                };
+                                if op_ok {
+                                    return Ok(DesktopCuaActionResult {
+                                        ok: true,
+                                        action: DesktopCuaActionName::Click,
+                                        window_id: Some(win_id_str.to_string()),
+                                        tier_used: Some(DesktopCuaActionTier::A11ySemantic),
+                                        focus_changed: Some(false),
+                                        detail: Some(format!(
+                                            "UIA ExpandCollapsePattern executed on {}",
+                                            cached.ref_id
+                                        )),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                } else if params.action == DesktopCuaActionName::Scroll {
+                    let direction = params
+                        .direction
+                        .unwrap_or(DesktopCuaScrollDirection::Down);
+                    let large = params.amount.unwrap_or(120) >= 300;
+                    if let Ok(scroll_pat) = unsafe {
+                        live_el.GetCurrentPatternAs::<IUIAutomationScrollPattern>(
+                            UIA_ScrollPatternId,
+                        )
+                    } {
+                        let (h_amt, v_amt) = match direction {
+                            DesktopCuaScrollDirection::Up => (
+                                ScrollAmount_NoAmount,
+                                if large { ScrollAmount_LargeDecrement } else { ScrollAmount_SmallDecrement },
+                            ),
+                            DesktopCuaScrollDirection::Down => (
+                                ScrollAmount_NoAmount,
+                                if large { ScrollAmount_LargeIncrement } else { ScrollAmount_SmallIncrement },
+                            ),
+                            DesktopCuaScrollDirection::Left => (
+                                if large { ScrollAmount_LargeDecrement } else { ScrollAmount_SmallDecrement },
+                                ScrollAmount_NoAmount,
+                            ),
+                            DesktopCuaScrollDirection::Right => (
+                                if large { ScrollAmount_LargeIncrement } else { ScrollAmount_SmallIncrement },
+                                ScrollAmount_NoAmount,
+                            ),
+                        };
+                        if unsafe { scroll_pat.Scroll(h_amt, v_amt) }.is_ok() {
+                            return Ok(DesktopCuaActionResult {
+                                ok: true,
+                                action: DesktopCuaActionName::Scroll,
+                                window_id: Some(win_id_str.to_string()),
+                                tier_used: Some(DesktopCuaActionTier::A11ySemantic),
+                                focus_changed: Some(false),
+                                detail: Some(format!(
+                                    "UIA ScrollPattern executed on {}",
+                                    cached.ref_id
+                                )),
+                            });
+                        }
+                    }
+                    if let Ok(scroll_item) = unsafe {
+                        live_el.GetCurrentPatternAs::<IUIAutomationScrollItemPattern>(
+                            UIA_ScrollItemPatternId,
+                        )
+                    } {
+                        if unsafe { scroll_item.ScrollIntoView() }.is_ok() {
+                            return Ok(DesktopCuaActionResult {
+                                ok: true,
+                                action: DesktopCuaActionName::Scroll,
+                                window_id: Some(win_id_str.to_string()),
+                                tier_used: Some(DesktopCuaActionTier::A11ySemantic),
+                                focus_changed: Some(false),
+                                detail: Some(format!(
+                                    "UIA ScrollItemPattern::ScrollIntoView executed on {}",
+                                    cached.ref_id
+                                )),
+                            });
+                        }
+                    }
                 } else if params.action == DesktopCuaActionName::SetValue {
                     // Defense-in-depth live password check before writing.
                     if unsafe { live_el.CurrentIsPassword() }
@@ -2210,7 +2309,7 @@ fn mouse_input(dx: i32, dy: i32, mouse_data: u32, flags: windows::Win32::UI::Inp
                 mouseData: mouse_data,
                 dwFlags: flags,
                 time: 0,
-                dwExtraInfo: 0,
+                dwExtraInfo: NOUS_INJECTED_EXTRA_INFO,
             },
         },
     }
@@ -2277,7 +2376,7 @@ fn send_unicode_text(text: &str) -> Result<(), HelperError> {
                     wScan: code_unit,
                     dwFlags: KEYEVENTF_UNICODE,
                     time: 0,
-                    dwExtraInfo: 0,
+                    dwExtraInfo: NOUS_INJECTED_EXTRA_INFO,
                 },
             },
         });
@@ -2289,7 +2388,7 @@ fn send_unicode_text(text: &str) -> Result<(), HelperError> {
                     wScan: code_unit,
                     dwFlags: KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
                     time: 0,
-                    dwExtraInfo: 0,
+                    dwExtraInfo: NOUS_INJECTED_EXTRA_INFO,
                 },
             },
         });
@@ -2368,7 +2467,7 @@ fn send_key_combo(keys: &[String]) -> Result<(), HelperError> {
                     wScan: 0,
                     dwFlags: KEYBD_EVENT_FLAGS(0),
                     time: 0,
-                    dwExtraInfo: 0,
+                    dwExtraInfo: NOUS_INJECTED_EXTRA_INFO,
                 },
             },
         });
@@ -2382,7 +2481,7 @@ fn send_key_combo(keys: &[String]) -> Result<(), HelperError> {
                     wScan: 0,
                     dwFlags: KEYEVENTF_KEYUP,
                     time: 0,
-                    dwExtraInfo: 0,
+                    dwExtraInfo: NOUS_INJECTED_EXTRA_INFO,
                 },
             },
         });
@@ -2672,10 +2771,43 @@ fn spawn_mta_worker() -> (mpsc::Sender<WorkerCommand>, JoinHandle<()>, mpsc::Rec
     (tx, handle, done_rx)
 }
 
+fn query_win_cursor_pos() -> Option<(i32, i32)> {
+    let mut pt = POINT::default();
+    if unsafe { GetCursorPos(&mut pt) }.is_ok() {
+        Some((pt.x, pt.y))
+    } else {
+        None
+    }
+}
+
+fn query_win_last_input_tick() -> Option<u32> {
+    let mut info = LASTINPUTINFO {
+        cbSize: size_of::<LASTINPUTINFO>() as u32,
+        dwTime: 0,
+    };
+    if unsafe { GetLastInputInfo(&mut info) }.as_bool() {
+        Some(info.dwTime)
+    } else {
+        None
+    }
+}
+
+fn is_win_escape_pressed() -> bool {
+    (unsafe { GetAsyncKeyState(i32::from(VK_ESCAPE.0)) } as u16 & 0x8001) != 0
+}
+
+fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
 pub struct WinDesktopCuaDriver {
     worker_tx: Option<mpsc::Sender<WorkerCommand>>,
     worker_handle: Option<JoinHandle<()>>,
     worker_done_rx: Option<mpsc::Receiver<()>>,
+    preemption: HumanInputPreemptionGuard,
 }
 
 impl Default for WinDesktopCuaDriver {
@@ -2690,7 +2822,19 @@ impl WinDesktopCuaDriver {
             worker_tx: None,
             worker_handle: None,
             worker_done_rx: None,
+            preemption: HumanInputPreemptionGuard::new(),
         }
+    }
+
+    fn poll_preemption(&mut self) {
+        if !self.preemption.is_armed() {
+            return;
+        }
+        let cursor = query_win_cursor_pos();
+        let last_tick = query_win_last_input_tick();
+        let esc = is_win_escape_pressed();
+        self.preemption
+            .observe_poll(cursor, last_tick, esc, now_epoch_ms());
     }
 
     fn worker(&mut self) -> &mpsc::Sender<WorkerCommand> {
@@ -2962,6 +3106,12 @@ impl DesktopCuaDriver for WinDesktopCuaDriver {
         target: Option<&CachedNode>,
         resolved_point: Option<ResolvedPoint>,
     ) -> Result<DesktopCuaActionResult, HelperError> {
+        if self.preemption.is_armed() {
+            self.poll_preemption();
+            self.preemption
+                .assert_not_preempted(window.map(|w| w.window_id.as_str()))?;
+        }
+
         let (window_id, hwnd, dpi_scale) = if let Some(win) = window {
             let (_pid, h) = parse_window_id(&win.window_id)?;
             (Some(win.window_id.clone()), Some(h.0 as isize), win.dpi_scale)
@@ -2993,10 +3143,41 @@ impl DesktopCuaDriver for WinDesktopCuaDriver {
             }
             return Err(err);
         }
-        self.wait_mta_reply(reply_rx, "execute_action", window_id.as_deref())
+        let res = self.wait_mta_reply(reply_rx, "execute_action", window_id.as_deref());
+        if res.is_ok() && self.preemption.is_armed() {
+            let cursor = query_win_cursor_pos();
+            let tick = query_win_last_input_tick().unwrap_or(0);
+            self.preemption.record_synthetic(cursor, tick);
+        }
+        res
+    }
+
+    fn input_monitor(
+        &mut self,
+        params: &DesktopCuaInputMonitorParams,
+    ) -> Result<DesktopCuaInputMonitorResult, HelperError> {
+        match params.action {
+            DesktopCuaInputMonitorAction::Arm => {
+                // Drain latched GetAsyncKeyState low-bit for Escape before arming.
+                let _ = unsafe { GetAsyncKeyState(i32::from(VK_ESCAPE.0)) };
+                let cursor = query_win_cursor_pos();
+                let tick = query_win_last_input_tick().unwrap_or(0);
+                self.preemption.arm(cursor, tick, params.deadband_px);
+                Ok(self.preemption.status(true))
+            }
+            DesktopCuaInputMonitorAction::Check => {
+                self.poll_preemption();
+                Ok(self.preemption.status(true))
+            }
+            DesktopCuaInputMonitorAction::Disarm => {
+                self.preemption.disarm();
+                Ok(self.preemption.status(true))
+            }
+        }
     }
 
     fn shutdown(&mut self) {
+        self.preemption.disarm();
         if let Some(tx) = self.worker_tx.take() {
             let _ = tx.send(WorkerCommand::Shutdown);
         }
