@@ -137,12 +137,7 @@ function AppShell() {
     refreshNodes: conn.refreshNodes,
     refreshProjects: conn.refreshProjects,
     refreshObservatory: conn.refreshObservatory,
-    onWebBundleUpdated: ({ bundleId }) => {
-      void conn.checkHubWebBundleUpdate(conn.hubUrl, {
-        trigger: "bootstrap",
-        remoteBundleId: bundleId,
-      });
-    },
+    checkHubWebBundleUpdate: conn.checkHubWebBundleUpdate,
   });
 
   onPruneLiveForSessionsRef.current = ws.pruneLiveStateForSessions;
