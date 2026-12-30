@@ -36,11 +36,13 @@ export interface MobilePlanSummary {
   total: number;
 }
 
-export type MobileTrimmedSessionRecord = SessionRecord & {
+export type MobileTrimmedSessionRecord<T extends SessionRecord = SessionRecord> = T & {
   planSummary: MobilePlanSummary | null;
 };
 
-export function trimSessionForMobile(session: SessionRecord): MobileTrimmedSessionRecord {
+export function trimSessionForMobile<T extends SessionRecord>(
+  session: T,
+): MobileTrimmedSessionRecord<T> {
   const priorCompleted = Math.max(0, session.latestPlan?.priorCompletedCount ?? 0);
   const currentEntries = session.latestPlan?.entries ?? [];
   const total = priorCompleted + currentEntries.length;
@@ -211,9 +213,21 @@ export function registerHealthBootstrapRoutes(app: Hono, ctx: HubContext): void 
     const mobileView = c.req.query("view")?.trim().toLowerCase() === "mobile";
     const nodes = ctx.orchestrator.listNodes();
     const bots = ctx.orchestrator.listBots();
-    const rawSessions = ctx.orchestrator
-      .listSessions()
-      .map((s) => ctx.services.turnLifecycle.mergeLiveSessionUsage(s));
+    const listedSessions = ctx.orchestrator.listSessions();
+    const activeSessionIds = listedSessions
+      .filter(
+        (s) =>
+          s.status === "running" ||
+          s.status === "awaiting_approval" ||
+          s.status === "checkpointing",
+      )
+      .map((s) => s.id);
+    const activeStarts = ctx.orchestrator.getActiveTurnStartedAtMap(activeSessionIds);
+    const rawSessions = listedSessions.map((s) => {
+      const merged = ctx.services.turnLifecycle.mergeLiveSessionUsage(s);
+      const startedAt = activeStarts.get(s.id);
+      return startedAt !== undefined ? { ...merged, activeTurnStartedAt: startedAt } : merged;
+    });
     const sessions = mobileView ? rawSessions.map(trimSessionForMobile) : rawSessions;
     const nodesById = new Map(nodes.map((n) => [n.id, n]));
     const projects = ctx.orchestrator.listProjects().map((proj) => {

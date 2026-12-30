@@ -174,7 +174,10 @@ export function useHubConnection({
     new WebBundleAutoSyncController(),
   );
   const lastBootstrapBundleIdByHubRef = useRef<Map<string, string | null>>(new Map());
-  const latestSyncSeqByHubRef = useRef<Map<string, number>>(new Map());
+  /** Monotonic sync cursor strictly reflecting changes already applied to local React state. */
+  const appliedSyncSeqByHubRef = useRef<Map<string, number>>(new Map());
+  /** Observed remote high-water mark from `/ws/ui` `hello` & durable frames (never pre-advances applied cursor). */
+  const observedRemoteSyncSeqByHubRef = useRef<Map<string, number>>(new Map());
   const syncDeltaInFlightRef = useRef<boolean>(false);
   const prevConnStateRef = useRef<ConnectionState>(connState);
 
@@ -252,9 +255,9 @@ export function useHubConnection({
     if (!Number.isSafeInteger(syncSeq) || syncSeq <= 0) return;
     const base = normalizeHubCacheKey(targetUrl ?? hubUrlRef.current);
     if (!base) return;
-    const prev = latestSyncSeqByHubRef.current.get(base) ?? 0;
+    const prev = observedRemoteSyncSeqByHubRef.current.get(base) ?? 0;
     if (syncSeq > prev) {
-      latestSyncSeqByHubRef.current.set(base, syncSeq);
+      observedRemoteSyncSeqByHubRef.current.set(base, syncSeq);
     }
   }, []);
 
@@ -266,16 +269,27 @@ export function useHubConnection({
   const applySyncDelta = useCallback(
     async (
       targetUrl?: string,
-      opts?: { maxPages?: number },
+      opts?: {
+        maxPages?: number;
+        onAppliedSummary?: (summary: {
+          sessionUpsertCount: number;
+          sessionDeleteCount: number;
+        }) => void;
+      },
     ): Promise<"applied" | "fallback"> => {
       const seqAtStart = switchGuardRef.current.currentSeq();
       const base = normalizeHubCacheKey(targetUrl ?? hubUrlRef.current);
       if (!base || connStateRef.current !== "connected") return "fallback";
-      let cursor = latestSyncSeqByHubRef.current.get(base) ?? 0;
-      if (cursor <= 0 || syncDeltaInFlightRef.current) return "fallback";
+      const seededCursor = appliedSyncSeqByHubRef.current.get(base);
+      if (seededCursor === undefined || seededCursor < 0 || syncDeltaInFlightRef.current) {
+        return "fallback";
+      }
+      let cursor = seededCursor;
 
       syncDeltaInFlightRef.current = true;
       const maxPages = Math.max(1, opts?.maxPages ?? 3);
+      let sessionUpsertCount = 0;
+      let sessionDeleteCount = 0;
       try {
         for (let page = 0; page < maxPages; page++) {
           const delta = await fetchSyncDelta(base, cursor, { limit: 200 });
@@ -284,7 +298,12 @@ export function useHubConnection({
             return "fallback";
           }
           if (delta.reset) {
-            latestSyncSeqByHubRef.current.set(base, Math.max(0, delta.latestSyncSeq));
+            const nextResetSeq = Math.max(0, delta.latestSyncSeq);
+            appliedSyncSeqByHubRef.current.set(base, nextResetSeq);
+            const prevObserved = observedRemoteSyncSeqByHubRef.current.get(base) ?? 0;
+            if (nextResetSeq > prevObserved) {
+              observedRemoteSyncSeqByHubRef.current.set(base, nextResetSeq);
+            }
             return "fallback";
           }
           const deletedByType: Record<SyncEntityType, Set<string>> = {
@@ -321,6 +340,8 @@ export function useHubConnection({
             );
           }
           if (delta.upserts.sessions.length > 0 || deletedByType.session.size > 0) {
+            sessionUpsertCount += delta.upserts.sessions.length;
+            sessionDeleteCount += deletedByType.session.size;
             const prevSessions = stateSnapshotRef.current.sessions;
             const nextSessions = mergeEntityUpsertsAndDeletes(
               prevSessions,
@@ -336,8 +357,16 @@ export function useHubConnection({
           }
 
           cursor = Math.max(cursor, delta.latestSyncSeq);
-          latestSyncSeqByHubRef.current.set(base, cursor);
+          const prevApplied = appliedSyncSeqByHubRef.current.get(base) ?? 0;
+          if (cursor >= prevApplied) {
+            appliedSyncSeqByHubRef.current.set(base, cursor);
+          }
+          const prevObserved = observedRemoteSyncSeqByHubRef.current.get(base) ?? 0;
+          if (cursor > prevObserved) {
+            observedRemoteSyncSeqByHubRef.current.set(base, cursor);
+          }
           if (!delta.hasMore) {
+            opts?.onAppliedSummary?.({ sessionUpsertCount, sessionDeleteCount });
             return "applied";
           }
         }
@@ -685,6 +714,20 @@ export function useHubConnection({
         setProjects(nextProjects);
         setWorkstreams(nextWorkstreams);
         setInbox(nextInbox);
+        if (
+          typeof bootRes.latestSyncSeq === "number" &&
+          Number.isSafeInteger(bootRes.latestSyncSeq) &&
+          bootRes.latestSyncSeq >= 0
+        ) {
+          const prevApplied = appliedSyncSeqByHubRef.current.get(base);
+          if (prevApplied === undefined || bootRes.latestSyncSeq > prevApplied) {
+            appliedSyncSeqByHubRef.current.set(base, bootRes.latestSyncSeq);
+          }
+          const prevObserved = observedRemoteSyncSeqByHubRef.current.get(base) ?? 0;
+          if (bootRes.latestSyncSeq > prevObserved) {
+            observedRemoteSyncSeqByHubRef.current.set(base, bootRes.latestSyncSeq);
+          }
+        }
         updateConnState("connected");
         setConnError(null);
         setIsFirstTimeSetup(false);
@@ -1458,7 +1501,9 @@ export function useHubConnection({
     const activeUrl = hubUrlRef.current;
     switchGuardRef.current.cancel();
     hubCacheRef.current.delete(activeUrl);
-    latestSyncSeqByHubRef.current.delete(normalizeHubCacheKey(activeUrl));
+    const normalizedActive = normalizeHubCacheKey(activeUrl);
+    appliedSyncSeqByHubRef.current.delete(normalizedActive);
+    observedRemoteSyncSeqByHubRef.current.delete(normalizedActive);
     setSwitchingHub(false);
     updateConnState("auth_required");
     setConnError("已主动断开连接，可切换 Hub 地址或重新登录。");

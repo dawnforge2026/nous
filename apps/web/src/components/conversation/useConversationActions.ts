@@ -97,6 +97,7 @@ import {
   base64ToBlob,
   IMAGE_EXT_RE,
   PERMISSION_RANK,
+  resolveActiveSessionWakeup,
   revokeAttachmentPreviewUrl,
   SLASH_COMMANDS,
   syncComposerTextareaHeight,
@@ -136,6 +137,8 @@ export function generateClientMessageId(): string {
 export function shouldHandleNativeDropForPane(isFocusedPane: boolean): boolean {
   return Boolean(isFocusedPane);
 }
+
+export { resolveActiveSessionWakeup };
 
 export interface AutoFocusComposerGuardParams {
   isMobileViewport: boolean;
@@ -541,6 +544,7 @@ export interface UseConversationActionsParams {
   liveAvailableEfforts?: readonly string[] | null;
   liveSupportsEffort?: boolean;
   reconnectTick?: number;
+  cronEventTick?: number;
   supportsCompact?: boolean;
   hasPlanMode?: boolean;
   onTriggerCompact?: () => void | Promise<void>;
@@ -581,6 +585,7 @@ export function useConversationActions({
   liveAvailableEfforts,
   liveSupportsEffort,
   reconnectTick = 0,
+  cronEventTick = 0,
   supportsCompact = false,
   hasPlanMode = false,
   onTriggerCompact,
@@ -2227,10 +2232,13 @@ export function useConversationActions({
     setSlashActiveIdx(0);
   }, [prompt]);
 
+  const lastWakeupCronTickRef = useRef<number>(cronEventTick);
   useEffect(() => {
+    const cronTickChanged = cronEventTick !== lastWakeupCronTickRef.current;
+    lastWakeupCronTickRef.current = cronEventTick;
     const shouldFetchWakeups =
       (session.pendingWakeupsCount ?? 0) > 0 || session.derivedState === "waiting_wakeup";
-    if (!shouldFetchWakeups) {
+    if (!shouldFetchWakeups && !cronTickChanged) {
       setSessionWakeups([]);
       return;
     }
@@ -2247,26 +2255,25 @@ export function useConversationActions({
       })
       .catch(() => undefined);
     return () => ctrl.abort();
-  }, [hubUrl, session.id, session.pendingWakeupsCount, session.nextWakeupAt, session.derivedState]);
+  }, [
+    hubUrl,
+    session.id,
+    session.pendingWakeupsCount,
+    session.nextWakeupAt,
+    session.derivedState,
+    cronEventTick,
+  ]);
 
-  const activeSessionWakeup = useMemo(() => {
-    const nextJob = sessionWakeups[0];
-    if (nextJob && typeof nextJob.runAt === "number" && nextJob.runAt > 0) {
-      return {
-        id: nextJob.id,
-        name: nextJob.name,
-        runAt: nextJob.runAt,
-        count: Math.max(sessionWakeups.length, session.pendingWakeupsCount ?? 1),
-      };
-    }
-    if (typeof session.nextWakeupAt === "number" && session.nextWakeupAt > 0) {
-      return {
-        runAt: session.nextWakeupAt,
-        count: session.pendingWakeupsCount ?? 1,
-      };
-    }
-    return null;
-  }, [sessionWakeups, session.nextWakeupAt, session.pendingWakeupsCount]);
+  const activeSessionWakeup = useMemo(
+    () =>
+      resolveActiveSessionWakeup({
+        sessionWakeups,
+        pendingWakeupsCount: session.pendingWakeupsCount,
+        nextWakeupAt: session.nextWakeupAt,
+        derivedState: session.derivedState,
+      }),
+    [sessionWakeups, session.nextWakeupAt, session.pendingWakeupsCount, session.derivedState],
+  );
 
   async function handleTriggerWakeupNow() {
     const target = sessionWakeups[0];

@@ -10,6 +10,7 @@ import type { LiveStreamRateSnapshot } from "../../lib/stream-rate.js";
 import type {
   BotSummary,
   BrowserTakeoverRecord,
+  CronJobRecord,
   DecisionRequestRecord,
   DurableEventRecord,
   LiveStepUsage,
@@ -45,6 +46,38 @@ hljs.registerLanguage("sql", hljsSql);
 hljs.registerLanguage("python", hljsPython);
 hljs.registerLanguage("javascript", hljsJavascript);
 hljs.registerLanguage("typescript", hljsTypescript);
+
+/**
+ * Resolves the active wakeup preview for `<SessionPlanBar />`, clearing immediately when
+ * `pendingWakeupsCount === 0` and `derivedState !== "waiting_wakeup"` even if stale local
+ * wakeup rows haven't been flushed yet.
+ */
+export function resolveActiveSessionWakeup(params: {
+  sessionWakeups: readonly CronJobRecord[];
+  pendingWakeupsCount?: number;
+  nextWakeupAt?: number | null;
+  derivedState?: SessionSummary["derivedState"];
+}): { id?: string; name?: string; runAt: number; count: number } | null {
+  if (params.pendingWakeupsCount === 0 && params.derivedState !== "waiting_wakeup") {
+    return null;
+  }
+  const nextJob = params.sessionWakeups[0];
+  if (nextJob && typeof nextJob.runAt === "number" && nextJob.runAt > 0) {
+    return {
+      id: nextJob.id,
+      name: nextJob.name,
+      runAt: nextJob.runAt,
+      count: Math.max(params.sessionWakeups.length, params.pendingWakeupsCount ?? 1),
+    };
+  }
+  if (typeof params.nextWakeupAt === "number" && params.nextWakeupAt > 0) {
+    return {
+      runAt: params.nextWakeupAt,
+      count: params.pendingWakeupsCount ?? 1,
+    };
+  }
+  return null;
+}
 
 export interface InspectorOpenContext {
   fromRef?: string;
@@ -98,6 +131,8 @@ export interface ConversationStageProps {
   lastEventSessionId?: string | null;
   /** Incremented ONLY when `/ws/ui` reconnects after a disconnect (FE-P1-1). */
   reconnectTick?: number;
+  /** Incremented strictly on `cron_updated` WS events for immediate wakeup banner sync. */
+  cronEventTick?: number;
   highlightTurnIndex?: number | null;
   /** Optional left clearance (px) for macOS Overlay traffic lights when sidebar is collapsed. */
   topBarLeftInset?: number;

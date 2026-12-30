@@ -201,6 +201,7 @@ export interface CenterStageProps {
   workstreamEventTick: number;
   lastEventWorkstreamId: string | null;
   reconnectTick: number;
+  cronEventTick?: number;
   knowledgeDirtyRef: MutableRefObject<boolean>;
   workstreamDirtyRef: MutableRefObject<boolean>;
   onOpenMobileDrawer: () => void;
@@ -313,6 +314,7 @@ export function CenterStage({
   workstreamEventTick,
   lastEventWorkstreamId,
   reconnectTick,
+  cronEventTick = 0,
   knowledgeDirtyRef,
   workstreamDirtyRef,
   onOpenMobileDrawer,
@@ -1154,6 +1156,7 @@ export function CenterStage({
                             eventTick={eventTick}
                             lastEventSessionId={lastEventSessionId}
                             reconnectTick={reconnectTick}
+                            cronEventTick={cronEventTick}
                             highlightTurnIndex={highlightTurnIndex}
                             topBarLeftInset={centerTopBarLeftInset}
                             isMacOverlay={isMacOverlay}
@@ -1220,6 +1223,7 @@ export function CenterStage({
                               eventTick={eventTick}
                               lastEventSessionId={lastEventSessionId}
                               reconnectTick={reconnectTick}
+                              cronEventTick={cronEventTick}
                               onFocusPane={handleFocusSecondaryPane}
                               onSwapPanes={handleSwapSplitPanes}
                               onPromoteToPrimary={handlePromoteSplitToPrimary}

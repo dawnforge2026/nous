@@ -108,10 +108,19 @@ export interface UseHubWebSocketParams {
   activeSessionId?: string | null;
   /** Ephemeral delta delivery mode (defaults to `"all"` when omitted for backward compat). */
   ephemeralMode?: UiWsEphemeralMode;
-  /** Records monotonic `syncSeq` from `/ws/ui` durable envelopes for incremental delta sync. */
+  /** Records monotonic remote high-water `syncSeq` from `/ws/ui` `hello` & durable envelopes (never advances applied delta cursor). */
   noteSyncSeq?: (syncSeq: number) => void;
   /** Applies incremental `/api/v1/sync/delta` catch-up; returns `"fallback"` on gap/reset/older Hub. */
-  applySyncDelta?: () => Promise<"applied" | "fallback">;
+  applySyncDelta?: (
+    targetUrl?: string,
+    opts?: {
+      maxPages?: number;
+      onAppliedSummary?: (summary: {
+        sessionUpsertCount: number;
+        sessionDeleteCount: number;
+      }) => void;
+    },
+  ) => Promise<"applied" | "fallback">;
 }
 
 export const HYDRATABLE_TERMINAL_DURABLE_KINDS = new Set([
@@ -464,6 +473,7 @@ export function useHubWebSocket({
     let hasWorkstreamEventTickInBatch = false;
     let hasWildcardWorkstreamInBatch = false;
     let hasCronEventTickInBatch = false;
+    let hasSessionDerivedTriggerInBatch = false;
 
     const durableRefresh = createDebouncedScheduler(() => {
       if (closed) return;
@@ -536,6 +546,9 @@ export function useHubWebSocket({
         setCronEventTick((t) => t + 1);
       }
 
+      const requireSessionDelta = hasSessionDerivedTriggerInBatch;
+      hasSessionDerivedTriggerInBatch = false;
+
       const scopes = new Set(pendingScopes);
       pendingScopes.clear();
 
@@ -556,9 +569,26 @@ export function useHubWebSocket({
         if (scopes.has("nodes")) void refreshNodes();
       };
       if (hasDeltaEligibleScope && applySyncDeltaRef.current) {
-        void applySyncDeltaRef.current().then((status) => {
+        let appliedSessionUpserts = 0;
+        let appliedSessionDeletes = 0;
+        void applySyncDeltaRef.current(undefined, {
+          onAppliedSummary: (summary) => {
+            appliedSessionUpserts = summary.sessionUpsertCount;
+            appliedSessionDeletes = summary.sessionDeleteCount;
+          },
+        }).then((status) => {
           if (status === "fallback") {
             fallbackScopedRefresh();
+          } else if (
+            requireSessionDelta &&
+            scopes.has("sessions") &&
+            appliedSessionUpserts === 0 &&
+            appliedSessionDeletes === 0 &&
+            !closed
+          ) {
+            // Backward compatibility: older Hubs without v45 cron/delegation sync_changelog triggers
+            // return empty session upserts on delta sync; fall back to refreshSessions() cleanly.
+            void refreshSessions();
           }
         });
       } else {
@@ -780,7 +810,18 @@ export function useHubWebSocket({
             return;
           }
           if (parsed.scope === "system") {
-            const sysType = (parsed.event as { type?: unknown } | undefined)?.type;
+            const sysEvent = parsed.event as
+              | { type?: unknown; latestSyncSeq?: unknown }
+              | undefined;
+            const sysType = sysEvent?.type;
+            if (
+              sysType === "hello" &&
+              typeof sysEvent?.latestSyncSeq === "number" &&
+              Number.isSafeInteger(sysEvent.latestSyncSeq) &&
+              sysEvent.latestSyncSeq > 0
+            ) {
+              noteSyncSeqRef.current?.(sysEvent.latestSyncSeq);
+            }
             if (sysType === "provider_quota_updated" && typeof window !== "undefined") {
               window.dispatchEvent(
                 new CustomEvent("nous:provider-quota-updated", { detail: parsed.event }),
@@ -922,6 +963,9 @@ export function useHubWebSocket({
             }
             if (classification.incrementCronEventTick) {
               hasCronEventTickInBatch = true;
+            }
+            if (kind === "cron_updated" || kind === "external_delegation_updated") {
+              hasSessionDerivedTriggerInBatch = true;
             }
 
             if (kind === "session_queue_updated") {

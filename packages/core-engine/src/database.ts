@@ -32,8 +32,9 @@ import { applyMigrationV41 } from "./migrations/v41-memory-pack-scope.js";
 import { applyMigrationV42 } from "./migrations/v42-knowledge-v2-index-boards-seeds.js";
 import { applyMigrationV43 } from "./migrations/v43-knowledge-v2-reflection-attribution.js";
 import { applyMigrationV44 } from "./migrations/v44-provider-quota-snapshots.js";
+import { applyMigrationV45 } from "./migrations/v45-wakeup-sync-triggers.js";
 
-export const SCHEMA_VERSION = 44;
+export const SCHEMA_VERSION = 45;
 
 export const CORE_SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -948,6 +949,8 @@ export class CoreDatabase {
     applyMigrationV43(this.db);
     // Idempotent v44 migration: provider_quota_snapshots for instant <50ms SWR quota snapshots across Hub restarts
     applyMigrationV44(this.db);
+    // Idempotent v45 migration: sync_changelog triggers for one-shot wakeups (cron_jobs) and delegation wait tables
+    applyMigrationV45(this.db);
 
     this.db
       .prepare("INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('schema_version', ?)")
