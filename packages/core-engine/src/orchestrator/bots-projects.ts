@@ -756,8 +756,8 @@ export class BotProjectService {
     const now = Date.now();
     this.ctx.coreDb.db
       .prepare(
-        `INSERT INTO projects (id, name, node_id, repo_path, default_branch, default_bot_id, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO projects (id, name, node_id, repo_path, default_branch, default_bot_id, worktree_pool_root, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         id,
@@ -766,6 +766,7 @@ export class BotProjectService {
         parsed.repoPath,
         parsed.defaultBranch,
         parsed.defaultBotId ?? null,
+        parsed.worktreePoolRoot ?? null,
         now,
         now,
       );
@@ -804,6 +805,7 @@ export class BotProjectService {
            name = ?,
            default_branch = ?,
            default_bot_id = ?,
+           worktree_pool_root = ?,
            updated_at = ?
          WHERE id = ?`,
       )
@@ -811,6 +813,9 @@ export class BotProjectService {
         patch.name ?? existing.name,
         patch.defaultBranch ?? existing.defaultBranch,
         patch.defaultBotId !== undefined ? patch.defaultBotId : existing.defaultBotId ?? null,
+        patch.worktreePoolRoot !== undefined
+          ? patch.worktreePoolRoot
+          : existing.worktreePoolRoot ?? null,
         now,
         id,
       );
@@ -830,6 +835,7 @@ export class BotProjectService {
       repoPath: String(row.repo_path),
       defaultBranch: String(row.default_branch ?? "main"),
       defaultBotId: (row.default_bot_id as string | null) ?? null,
+      worktreePoolRoot: (row.worktree_pool_root as string | null) ?? null,
       createdAt: Number(row.created_at),
       updatedAt: Number(row.updated_at),
     };

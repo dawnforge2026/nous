@@ -201,6 +201,7 @@ export async function startNodeRuntime(opts: StartNodeRuntimeOptions = {}) {
     approvalRules: profileCfg?.node.approvalRules,
     mcpServers: profileCfg?.node.mcpServers,
     providers,
+    acpWarmPool: profileCfg?.node.acpWarmPool,
     desktopCuaPolicy: opts.desktopCuaPolicy ?? profileCfg?.node.desktopCua,
     desktopCuaHelperPath: opts.desktopCuaHelperPath,
     mobileCuaPolicy: opts.mobileCuaPolicy ?? profileCfg?.node.mobileCua,

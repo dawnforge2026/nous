@@ -129,6 +129,35 @@ export function registerProjectsAndWorkstreamsRoutes(app: Hono, ctx: HubContext)
           );
         }
       }
+      if (typeof parsed.worktreePoolRoot === "string" && parsed.worktreePoolRoot.length > 0) {
+        const poolRoot = parsed.worktreePoolRoot;
+        if (
+          poolRoot.includes("\0") ||
+          !isPathPlatformCompatible(node.platform, poolRoot) ||
+          !isAbsoluteRemotePath(node.platform, poolRoot) ||
+          isFilesystemRootPath(node.platform, poolRoot)
+        ) {
+          return c.json(
+            {
+              error: "INVALID_PATH",
+              message: `Worktree pool root "${poolRoot}" must be a non-root absolute path for platform "${node.platform}".`,
+            },
+            400,
+          );
+        }
+        if (
+          node.allowedRoots.length > 0 &&
+          !isUnderRemoteRoot(node.platform, poolRoot, node.allowedRoots)
+        ) {
+          return c.json(
+            {
+              error: "PATH_OUTSIDE_ALLOWED_ROOTS",
+              message: `Worktree pool root "${poolRoot}" is outside allowedRoots for node "${node.id}".`,
+            },
+            400,
+          );
+        }
+      }
       if (ctx.nodeBridge.isNodeConnected(node.id)) {
         try {
           await ctx.nodeBridge.callNodeRpc(
@@ -163,7 +192,47 @@ export function registerProjectsAndWorkstreamsRoutes(app: Hono, ctx: HubContext)
   app.patch("/api/v1/projects/:id", async (c) => {
     try {
       const id = c.req.param("id");
+      const existing = ctx.orchestrator.getProject(id);
+      if (!existing) {
+        return c.json({ error: "PROJECT_NOT_FOUND", message: `Unknown project: ${id}` }, 404);
+      }
       const patch = ProjectUpdateInputSchema.parse(await c.req.json());
+      if (typeof patch.worktreePoolRoot === "string" && patch.worktreePoolRoot.length > 0) {
+        const node = ctx.orchestrator.getNode(existing.nodeId);
+        if (!node) {
+          return c.json(
+            { error: "NODE_NOT_FOUND", message: `Unknown node: ${existing.nodeId}` },
+            404,
+          );
+        }
+        const poolRoot = patch.worktreePoolRoot;
+        if (
+          poolRoot.includes("\0") ||
+          !isPathPlatformCompatible(node.platform, poolRoot) ||
+          !isAbsoluteRemotePath(node.platform, poolRoot) ||
+          isFilesystemRootPath(node.platform, poolRoot)
+        ) {
+          return c.json(
+            {
+              error: "INVALID_PATH",
+              message: `Worktree pool root "${poolRoot}" must be a non-root absolute path for platform "${node.platform}".`,
+            },
+            400,
+          );
+        }
+        if (
+          node.allowedRoots.length > 0 &&
+          !isUnderRemoteRoot(node.platform, poolRoot, node.allowedRoots)
+        ) {
+          return c.json(
+            {
+              error: "PATH_OUTSIDE_ALLOWED_ROOTS",
+              message: `Worktree pool root "${poolRoot}" is outside allowedRoots for node "${node.id}".`,
+            },
+            400,
+          );
+        }
+      }
       const project = ctx.orchestrator.updateProject(id, patch);
       if (!project) {
         return c.json({ error: "PROJECT_NOT_FOUND", message: `Unknown project: ${id}` }, 404);
@@ -839,87 +908,12 @@ export function registerProjectsAndWorkstreamsRoutes(app: Hono, ctx: HubContext)
         }
       }
 
-      const worktrees = ctx.orchestrator.listWorktrees({ workstreamId: id });
-      const wtById = new Map(worktrees.map((w) => [w.id, w]));
-      const removeIds = [...new Set(parsed.removeWorktreeIds ?? [])];
-      const forceIds = new Set(parsed.forceWorktreeIds ?? []);
-      const removedWorktreeIds: string[] = [];
-      const failedWorktrees: Array<{ worktreeId: string; worktreePath?: string; error: string }> =
-        [];
-
-      for (const wtId of removeIds) {
-        const wt = wtById.get(wtId);
-        if (!wt) {
-          failedWorktrees.push({
-            worktreeId: wtId,
-            error: `Worktree ${wtId} is not linked to workstream ${id}`,
-          });
-          continue;
-        }
-        if (wt.status === "cleaned") {
-          removedWorktreeIds.push(wt.id);
-          continue;
-        }
-
-        const health = await ctx.services.workstream.probeWorktreeHealth(wt);
-        const force = forceIds.has(wt.id);
-
-        if (!health.nodeOnline) {
-          failedWorktrees.push({
-            worktreeId: wt.id,
-            worktreePath: wt.worktreePath,
-            error: `Node "${wt.nodeId}" is offline; cannot safely remove worktree.`,
-          });
-          continue;
-        }
-
-        if (!health.safeToRemove && !force) {
-          failedWorktrees.push({
-            worktreeId: wt.id,
-            worktreePath: wt.worktreePath,
-            error: `Refusing to remove unsafe worktree without forceWorktreeIds confirmation: ${health.warning ?? health.error ?? "dirty or unmerged"}`,
-          });
-          continue;
-        }
-
-        if (health.status?.exists === false) {
-          await ctx.nodeBridge
-            .callNodeRpc(
-              wt.nodeId,
-              "worktree.remove",
-              { repoPath: wt.repoPath, worktreePath: wt.worktreePath, force: true },
-              { priority: "normal", timeoutMs: 30_000 },
-            )
-            .catch(() => undefined);
-          ctx.orchestrator.markWorktreeStatus(wt.id, "cleaned");
-          removedWorktreeIds.push(wt.id);
-          continue;
-        }
-
-        try {
-          await ctx.nodeBridge.callNodeRpc(
-            wt.nodeId,
-            "worktree.remove",
-            { repoPath: wt.repoPath, worktreePath: wt.worktreePath, force },
-            { priority: "normal", timeoutMs: 30_000 },
-          );
-          ctx.orchestrator.markWorktreeStatus(wt.id, "cleaned");
-          removedWorktreeIds.push(wt.id);
-        } catch (err) {
-          failedWorktrees.push({
-            worktreeId: wt.id,
-            worktreePath: wt.worktreePath,
-            error: err instanceof Error ? err.message : String(err),
-          });
-        }
-      }
-
-      const removedSet = new Set(removedWorktreeIds);
-      for (const wt of worktrees) {
-        if (!removedSet.has(wt.id) && wt.status === "active") {
-          ctx.orchestrator.markWorktreeStatus(wt.id, "archived");
-        }
-      }
+      const { removedWorktreeIds, releasedPoolSlotIds, failedWorktrees } =
+        await ctx.services.workstream.cleanupWorkstreamWorktreesForArchive({
+          workstreamId: id,
+          removeWorktreeIds: parsed.removeWorktreeIds,
+          forceWorktreeIds: parsed.forceWorktreeIds,
+        });
 
       let cancelledWakeupsCount = 0;
       if (parsed.cancelPendingWakeups) {
@@ -993,6 +987,7 @@ export function registerProjectsAndWorkstreamsRoutes(app: Hono, ctx: HubContext)
         archivedSessionIds: archived.archivedSessionIds,
         cancelledWakeupsCount,
         removedWorktreeIds,
+        ...(releasedPoolSlotIds.length > 0 ? { releasedPoolSlotIds } : {}),
         failedWorktrees,
       });
     } catch (err) {

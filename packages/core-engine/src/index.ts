@@ -24,6 +24,7 @@ export * from "./migrations/v36-session-queue.js";
 export * from "./migrations/v37-tags-and-bookmarks.js";
 export * from "./migrations/v38-workflow-runs.js";
 export * from "./migrations/v39-workflow-v2.js";
+export * from "./migrations/v40-project-worktree-pool.js";
 export * from "./event-bus.js";
 export * from "./artifact-store.js";
 export * from "./continuity.js";

@@ -1,5 +1,6 @@
 import { z } from "zod";
 import {
+  AcpWarmPoolDiagnosticsSchema,
   ArchSchema,
   ArtifactRefSchema,
   EffortLevelSchema,
@@ -141,6 +142,7 @@ export const NodeHeartbeatParamsSchema = z.object({
   memoryUsedMb: z.number().nonnegative().optional(),
   memoryTotalMb: z.number().nonnegative().optional(),
   agentVersion: z.string().min(1).max(64).optional(),
+  acpWarmPool: AcpWarmPoolDiagnosticsSchema.optional(),
   activeRuns: z.array(ActiveRunReportSchema).default([]),
 });
 export type NodeHeartbeatParams = z.infer<typeof NodeHeartbeatParamsSchema>;

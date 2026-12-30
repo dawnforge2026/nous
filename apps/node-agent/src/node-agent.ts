@@ -162,12 +162,14 @@ import {
   WorktreeStageParamsSchema,
   WorktreeStatusParamsSchema,
   type AcpPermissionPolicy,
+  type AcpWarmPoolDiagnostics,
   type ActiveRunReport,
   type ApprovalDecision,
   type ApprovalRequest,
   type ApprovalRiskTier,
   type ApprovalRulesConfig,
   type McpServerConfig,
+  type NodeAcpWarmPoolConfigInput,
   type NodeCapabilities,
   type PolicyRejectionRecord,
   type ProviderModelOption,
@@ -178,6 +180,9 @@ import {
 import {
   AcpProviderAdapter,
   AcpTurnError,
+  AcpWarmPool,
+  DEFAULT_WARM_POOL_IDLE_TTL_MS,
+  DEFAULT_WARM_POOL_MAX_IDLE_PER_PROVIDER,
   classifyProviderError,
   discoverPiModelsFromDir,
   type AcpServerLaunchConfig,
@@ -227,6 +232,8 @@ export interface NodeAgentOptions {
   /** Optional machine-local static MCP servers merged into every ACP turn (never shadows `nous-hub`). */
   mcpServers?: McpServerConfig[];
   providers?: AcpServerLaunchConfig[];
+  /** Optional shared AcpWarmPool instance or configuration (`{ enabled, maxIdlePerProvider, idleTtlMs }`). */
+  acpWarmPool?: AcpWarmPool | NodeAcpWarmPoolConfigInput;
   browserBridge?: BrowserBridge;
   browserOptions?: BrowserBridgeOptions;
   /** Optional local Desktop CUA policy (defaults to `{ enabled: false }`). */
@@ -564,6 +571,9 @@ export class NodeAgent {
   public readonly browser: BrowserBridge;
   public readonly desktopCua: DesktopCuaBridge;
   public readonly mobileCua: MobileCuaBridge;
+  public readonly acpWarmPool: AcpWarmPool;
+  private readonly acpWarmPoolExplicitlyConfigured: boolean;
+  private readonly warmPoolEligibleProviders = new Set<string>();
   private readonly browserProfilesDir: string;
   private readonly browserExtraBinDirs: string[];
   private readonly browserExplicitlyConfigured: boolean;
@@ -678,6 +688,18 @@ export class NodeAgent {
       500,
       Math.trunc(opts.providerProbeTimeoutMs ?? 12_000),
     );
+    if (opts.acpWarmPool instanceof AcpWarmPool) {
+      this.acpWarmPool = opts.acpWarmPool;
+      this.acpWarmPoolExplicitlyConfigured = true;
+    } else {
+      this.acpWarmPoolExplicitlyConfigured = opts.acpWarmPool !== undefined;
+      this.acpWarmPool = new AcpWarmPool({
+        enabled: opts.acpWarmPool?.enabled ?? true,
+        maxIdlePerProvider:
+          opts.acpWarmPool?.maxIdlePerProvider ?? DEFAULT_WARM_POOL_MAX_IDLE_PER_PROVIDER,
+        idleTtlMs: opts.acpWarmPool?.idleTtlMs ?? DEFAULT_WARM_POOL_IDLE_TTL_MS,
+      });
+    }
     this.browser = opts.browserBridge ?? new BrowserBridge(opts.browserOptions);
     this.desktopCua =
       opts.desktopCuaBridge ??
@@ -769,9 +791,65 @@ export class NodeAgent {
     }
   }
 
+  private isWarmPoolEligibleProvider(cfg: AcpServerLaunchConfig): boolean {
+    const idLower = cfg.id.trim().toLowerCase();
+    // Embedded pi-acp is a lightweight local launcher; never allocate warm external ACP slots for it.
+    if (
+      idLower === "pi-acp" ||
+      idLower === "nous-pi-acp" ||
+      idLower.startsWith("pi-acp") ||
+      /(?:^|[\\/])pi-acp(?:[\\/.-]|$)/i.test(cfg.command) ||
+      (cfg.args ?? []).some((arg) => /(?:^|[\\/])pi-acp(?:[\\/.-]|$)/i.test(arg))
+    ) {
+      return false;
+    }
+    // Skip test mock providers by default unless warmPool was explicitly configured/injected.
+    if (!this.acpWarmPoolExplicitlyConfigured) {
+      if (/^(?:mock|fake|stub|test)(?:[-_]|$)/i.test(idLower)) {
+        return false;
+      }
+      if (
+        (cfg.args ?? []).some((arg) =>
+          /(?:mock|fake|stub|fixture)[^\\/]*\.(?:[cm]?js|ts)$/i.test(arg),
+        )
+      ) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  /**
+   * Returns lightweight, secret-free Warm ACP Process Pool diagnostics counters.
+   */
+  public getAcpWarmPoolStats(): AcpWarmPoolDiagnostics {
+    const stats = this.acpWarmPool.getStats();
+    const effectiveEnabled =
+      stats.enabled &&
+      !stats.disposed &&
+      (this.acpWarmPoolExplicitlyConfigured || this.warmPoolEligibleProviders.size > 0);
+    return {
+      enabled: effectiveEnabled,
+      hits: stats.hits,
+      misses: stats.misses,
+      idleSlots: stats.idleCount,
+      inFlightPrewarms: stats.inFlightPrewarms,
+      prewarmSuccesses: stats.prewarmSuccesses,
+      prewarmFailures: stats.prewarmFailures,
+    };
+  }
+
   public registerProvider(cfg: AcpServerLaunchConfig): void {
     this.providerConfigs.set(cfg.id, cfg);
-    const adapter = new AcpProviderAdapter(cfg);
+    const eligibleForWarmPool = this.isWarmPoolEligibleProvider(cfg) && this.acpWarmPool.isEnabled;
+    if (eligibleForWarmPool) {
+      this.warmPoolEligibleProviders.add(cfg.id);
+    } else {
+      this.warmPoolEligibleProviders.delete(cfg.id);
+    }
+    const adapter = eligibleForWarmPool
+      ? new AcpProviderAdapter(cfg, { warmPool: this.acpWarmPool })
+      : new AcpProviderAdapter(cfg);
     adapter.setNativeMetaListener(({ nativeSessionRef, snapshot }) => {
       if (
         snapshot.availableCommands.length > 0 ||
@@ -1099,6 +1177,7 @@ export class NodeAgent {
       ]);
     }
     await Promise.allSettled([...this.adapters.values()].map((adapter) => adapter.dispose()));
+    await this.acpWarmPool.dispose().catch(() => undefined);
   }
 
   private clearRegisterTimer(): void {
@@ -1352,6 +1431,7 @@ export class NodeAgent {
         : undefined;
     const capabilities: NodeCapabilities = {
       acpProviders: [...this.adapters.keys()],
+      acpWarmPool: this.getAcpWarmPoolStats(),
       herdrCore: Boolean(this.pty),
       agentBrowser: agentBrowserAvailable,
       chromiumAvailable: probe?.chromiumAvailable ?? false,
@@ -1504,6 +1584,7 @@ export class NodeAgent {
         ...(telemetry.memoryUsedMb !== undefined ? { memoryUsedMb: telemetry.memoryUsedMb } : {}),
         ...(telemetry.memoryTotalMb !== undefined ? { memoryTotalMb: telemetry.memoryTotalMb } : {}),
         agentVersion: this.agentVersion,
+        acpWarmPool: this.getAcpWarmPoolStats(),
         activeRuns: this.listActiveRuns(),
       },
     });
@@ -2420,6 +2501,31 @@ export class NodeAgent {
                 accumulatedUsage = null;
               }
               forwardTurnEvent(buildFinalDoneEvent(latestDone, fallbackNativeSessionRef));
+            }
+
+            // Non-blocking, single-flight background prewarm for external ACP providers so the
+            // next turn or sub-bot session acquires an already-`initialize`d transport in < 50ms.
+            if (
+              !abort.signal.aborted &&
+              !this.stopped &&
+              !this.shutdownAbort.signal.aborted &&
+              this.acpWarmPool.isEnabled &&
+              this.warmPoolEligibleProviders.has(parsed.provider)
+            ) {
+              void adapter
+                .prewarm({
+                  cwd: parsed.cwd,
+                  neutralCwd: !sandboxSpec,
+                  sandbox: sandboxSpec,
+                  permissionLevel: parsed.permissionLevel,
+                  acpPermissionPolicy: effectiveAcpPolicy,
+                  ...(parsed.additionalReadDirs && parsed.additionalReadDirs.length > 0
+                    ? { additionalReadDirs: parsed.additionalReadDirs }
+                    : {}),
+                  suppressCliBypass,
+                  signal: this.shutdownAbort.signal,
+                })
+                .catch(() => undefined);
             }
           })()
             .catch((err) => {
@@ -4050,7 +4156,7 @@ export class NodeAgent {
               },
             });
           }
-          replyOk({ report, capabilities });
+          replyOk({ report, capabilities, acpWarmPool: this.getAcpWarmPoolStats() });
           return;
         }
 

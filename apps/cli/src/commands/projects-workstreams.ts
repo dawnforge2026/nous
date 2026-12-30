@@ -12,13 +12,20 @@ export function registerProjectWorkstreamCommands(ctx: CliContext): void {
   });
   projectsCmd
     .command("add")
+    .alias("create")
     .requiredOption("--name <name>", "Project display name")
     .requiredOption("--node <nodeId>", "Node hosting the repository")
     .requiredOption("--repo <absPath>", "Absolute Git repository path on target node")
     .option("--branch <branch>", "Default base branch", "main")
     .option("--bot <botId>", "Default Bot ID for this project")
+    .option(
+      "--worktree-pool-root <dir>",
+      "Optional pre-warmed Git worktree pool root directory on target node",
+    )
     .action(async (opts) => {
       const g = program.opts<{ hub: string; json: boolean }>();
+      const rawPoolRoot =
+        typeof opts.worktreePoolRoot === "string" ? opts.worktreePoolRoot.trim() : "";
       printOut(
         await hubApi("/api/v1/projects", {
           method: "POST",
@@ -28,6 +35,7 @@ export function registerProjectWorkstreamCommands(ctx: CliContext): void {
             repoPath: normalizeRemotePathInput(opts.repo),
             defaultBranch: opts.branch,
             ...(opts.bot ? { defaultBotId: opts.bot } : {}),
+            ...(rawPoolRoot ? { worktreePoolRoot: normalizeRemotePathInput(rawPoolRoot) } : {}),
           }),
         }),
         g.json,
@@ -38,8 +46,18 @@ export function registerProjectWorkstreamCommands(ctx: CliContext): void {
     .option("--name <name>")
     .option("--branch <branch>")
     .option("--bot <botId>")
+    .option(
+      "--worktree-pool-root <dir>",
+      "Pre-warmed Git worktree pool root directory on target node (or `clear` to unset)",
+    )
     .action(async (projectId: string, opts) => {
       const g = program.opts<{ hub: string; json: boolean }>();
+      const worktreePoolRootPatch =
+        opts.worktreePoolRoot !== undefined
+          ? opts.worktreePoolRoot === "" || opts.worktreePoolRoot === "clear"
+            ? { worktreePoolRoot: null }
+            : { worktreePoolRoot: normalizeRemotePathInput(String(opts.worktreePoolRoot)) }
+          : {};
       printOut(
         await hubApi(`/api/v1/projects/${encodeURIComponent(projectId)}`, {
           method: "PATCH",
@@ -47,6 +65,7 @@ export function registerProjectWorkstreamCommands(ctx: CliContext): void {
             ...(opts.name ? { name: opts.name } : {}),
             ...(opts.branch ? { defaultBranch: opts.branch } : {}),
             ...(opts.bot !== undefined ? { defaultBotId: opts.bot || null } : {}),
+            ...worktreePoolRootPatch,
           }),
         }),
         g.json,

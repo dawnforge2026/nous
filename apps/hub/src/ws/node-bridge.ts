@@ -867,6 +867,7 @@ export class NodeWsBridge implements NodeTransportBridge {
                 ? { memoryTotalMb: hb.data.memoryTotalMb }
                 : {}),
               ...(hb.data.agentVersion !== undefined ? { agentVersion: hb.data.agentVersion } : {}),
+              ...(hb.data.acpWarmPool !== undefined ? { acpWarmPool: hb.data.acpWarmPool } : {}),
             });
             const updatedNode = this.opts.orchestrator.getNode(authedNodeId);
             this.opts.callbacks.broadcastNodeStatus(authedNodeId, "online", {
@@ -875,6 +876,7 @@ export class NodeWsBridge implements NodeTransportBridge {
               memoryUsedMb: updatedNode?.memoryUsedMb ?? null,
               memoryTotalMb: updatedNode?.memoryTotalMb ?? null,
               agentVersion: updatedNode?.agentVersion ?? null,
+              ...(updatedNode?.acpWarmPool ? { acpWarmPool: updatedNode.acpWarmPool } : {}),
             });
           }
           break;

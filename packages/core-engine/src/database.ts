@@ -27,8 +27,9 @@ import { applyMigrationV36 } from "./migrations/v36-session-queue.js";
 import { applyMigrationV37 } from "./migrations/v37-tags-and-bookmarks.js";
 import { applyMigrationV38 } from "./migrations/v38-workflow-runs.js";
 import { applyMigrationV39 } from "./migrations/v39-workflow-v2.js";
+import { applyMigrationV40 } from "./migrations/v40-project-worktree-pool.js";
 
-export const SCHEMA_VERSION = 39;
+export const SCHEMA_VERSION = 40;
 
 export const CORE_SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -207,6 +208,7 @@ CREATE TABLE IF NOT EXISTS worktrees (
   base_ref        TEXT NOT NULL,
   cow_strategy            TEXT NOT NULL DEFAULT 'none' CHECK(cow_strategy IN ('apfs', 'reflink', 'none')),
   cloned_from_worktree_id TEXT,
+  worktree_pool_slot      TEXT,
   status                  TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active', 'archived', 'cleaned')),
   last_used_at    INTEGER NOT NULL,
   created_at      INTEGER NOT NULL
@@ -304,6 +306,7 @@ CREATE TABLE IF NOT EXISTS projects (
   repo_path       TEXT NOT NULL,
   default_branch  TEXT NOT NULL DEFAULT 'main',
   default_bot_id  TEXT,
+  worktree_pool_root TEXT,
   created_at      INTEGER NOT NULL,
   updated_at      INTEGER NOT NULL
 );
@@ -928,6 +931,8 @@ export class CoreDatabase {
     applyMigrationV38(this.db);
     // Idempotent v39 migration: Workflow Engine v2 polymorphic stage kinds, outputs, shared worktree, parent wakeup & loopBack iteration_count
     applyMigrationV39(this.db);
+    // Idempotent v40 migration: projects.worktree_pool_root & worktrees.worktree_pool_slot for pooled worktree lifecycle
+    applyMigrationV40(this.db);
 
     this.db
       .prepare("INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('schema_version', ?)")
