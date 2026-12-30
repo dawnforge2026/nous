@@ -28,6 +28,7 @@ import {
   type MemoryConsolidationSummary,
   type MemoryGcResponse,
   type ObservatoryOverview,
+  type ObservatoryRange,
   type ObservatoryRecentRun,
   type SessionSummary,
   type SkillDraftRecord,
@@ -86,12 +87,15 @@ export {
   formatObservatoryCronDisplay,
   getMemoryNoopRateBadgeMeta,
   loadObservatoryPricingRates,
+  resolveObservatoryCostDisplay,
   safeNonNegFinite,
   saveObservatoryPricingRates,
   shouldSkipInitialObservatoryFetch,
   validateBudgetUsdInputs,
   type CronScopeFilter,
   type DailyChartMode,
+  type ObservatoryCostDisplayMode,
+  type ObservatoryCostDisplayResult,
   type ObservatoryCronDisplayMeta,
   type ObservatoryPricingRates,
   type ObservatoryRecentRunFilter,
@@ -157,6 +161,8 @@ export function ObservatoryView({
   });
   const overviewHydratedRef = useRef<boolean>(overview !== null);
   overviewHydratedRef.current = overview !== null;
+  const hydratedRangeRef = useRef<ObservatoryRange | null>(overview?.filters?.range ?? null);
+  hydratedRangeRef.current = overview?.filters?.range ?? null;
   const prevOverviewPropRef = useRef<ObservatoryOverview | null>(overview);
 
   const overviewAbortRef = useRef<AbortController | null>(null);
@@ -431,7 +437,7 @@ export function ObservatoryView({
   useEffect(() => {
     if (prevOverviewPropRef.current !== overview) {
       prevOverviewPropRef.current = overview;
-      if (overview && range === "7d") {
+      if (overview && range === "7d" && overview.filters?.range === "7d") {
         setWindowedOverviewState((cur) => (cur && cur.range === "7d" ? null : cur));
       }
     }
@@ -447,6 +453,7 @@ export function ObservatoryView({
         range,
         hasHydratedOverview: overviewHydratedRef.current,
         hasFetchedForCurrentHub: fetchedForHubRef.current.fetched,
+        hydratedRange: hydratedRangeRef.current,
       })
     ) {
       return;

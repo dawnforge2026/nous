@@ -308,6 +308,8 @@ export type WorkstreamSummaryRecord = WorkstreamRecord & {
   docCount: number;
   totalTokens: number;
   estimatedCostUsd: number | null;
+  knownCostUsd?: number | null;
+  costCoverageRatio?: number;
   pendingAttentionCount: number;
   openBatchCount: number;
 };

@@ -10,6 +10,7 @@ import {
   type ObservatoryLatencyCategory,
   type ObservatoryRange,
   type ObservatoryRecentRun,
+  type ObservatoryUnpricedTokens,
 } from "../../lib/api.js";
 import { computeCacheHitPercent } from "../../lib/chat-stream.js";
 import {
@@ -28,6 +29,7 @@ export interface ObservatoryPricingRates {
   uncachedInputPerMillionUsd: number;
   cachedInputPerMillionUsd: number;
   outputPerMillionUsd: number;
+  overrideHubPricing?: boolean;
 }
 
 export const OBSERVATORY_PRICING_RATES_STORAGE_KEY = "nous.observatory.pricingRates.v1";
@@ -65,6 +67,7 @@ export function loadObservatoryPricingRates(): ObservatoryPricingRates {
         parsed.outputPerMillionUsd,
         DEFAULT_OBSERVATORY_PRICING_RATES.outputPerMillionUsd,
       ),
+      ...(parsed.overrideHubPricing === true ? { overrideHubPricing: true } : {}),
     };
   } catch {
     return { ...DEFAULT_OBSERVATORY_PRICING_RATES };
@@ -85,6 +88,7 @@ export function saveObservatoryPricingRates(rates: ObservatoryPricingRates): Obs
       rates.outputPerMillionUsd,
       DEFAULT_OBSERVATORY_PRICING_RATES.outputPerMillionUsd,
     ),
+    ...(rates.overrideHubPricing === true ? { overrideHubPricing: true } : {}),
   };
   if (typeof localStorage !== "undefined") {
     try {
@@ -122,6 +126,168 @@ export function formatEstimatedUsd(usd: number): string {
     minimumFractionDigits: 2,
     maximumFractionDigits: 2,
   })}`;
+}
+
+export type ObservatoryCostDisplayMode = "exact" | "hybrid" | "fallback";
+
+export interface ObservatoryCostDisplayResult {
+  mode: ObservatoryCostDisplayMode;
+  amountUsd: number;
+  label: string;
+  formatted: string;
+  knownCostUsd: number | null;
+  fallbackCostUsd: number;
+  coverageRatio: number | null;
+  coveragePct: number | null;
+  hasUnpricedTokens: boolean;
+  unpricedModels: string[];
+  overrideActive: boolean;
+}
+
+function isFiniteNonNeg(n: unknown): n is number {
+  return typeof n === "number" && Number.isFinite(n) && n >= 0;
+}
+
+/**
+ * Resolves the honest USD spend readout for Observatory KPIs, daily tooltips, bot rows, and CSV exports.
+ * - `exact`: 100% of tokens covered by Hub catalog/reported pricing (formatted `$X.XXXX`).
+ * - `hybrid`: partial Hub pricing + client fallback pricing applied to `unpricedTokens` (formatted `~$X.XX`).
+ * - `fallback`: 0% Hub pricing (or explicit user custom-rate override) using client rates (formatted `~$X.XX`).
+ */
+export function resolveObservatoryCostDisplay(params: {
+  hubEstimatedCostUsd?: number | null;
+  hubKnownCostUsd?: number | null;
+  costCoverageRatio?: number | null;
+  unpricedTokens?: ObservatoryUnpricedTokens | null;
+  unpricedModels?: readonly string[] | null;
+  totalTokens: { uncachedInput: number; cachedInput: number; output: number };
+  pricingRates?: ObservatoryPricingRates;
+  forceCustomRates?: boolean;
+}): ObservatoryCostDisplayResult {
+  const rates = params.pricingRates ?? DEFAULT_OBSERVATORY_PRICING_RATES;
+  const overrideActive = Boolean(params.forceCustomRates ?? rates.overrideHubPricing);
+  const unpricedModels = Array.isArray(params.unpricedModels)
+    ? params.unpricedModels.filter((m): m is string => typeof m === "string" && m.trim().length > 0)
+    : [];
+
+  const totalTokensClean = {
+    uncachedInput: safeNonNegFinite(params.totalTokens.uncachedInput),
+    cachedInput: safeNonNegFinite(params.totalTokens.cachedInput),
+    output: safeNonNegFinite(params.totalTokens.output),
+  };
+  const totalTokenCount =
+    totalTokensClean.uncachedInput + totalTokensClean.cachedInput + totalTokensClean.output;
+
+  const hasRatio =
+    typeof params.costCoverageRatio === "number" && Number.isFinite(params.costCoverageRatio);
+  const clampedRatio = hasRatio
+    ? Math.max(0, Math.min(1, params.costCoverageRatio as number))
+    : null;
+
+  const unpricedClean = params.unpricedTokens
+    ? {
+        uncachedInput: safeNonNegFinite(params.unpricedTokens.uncachedInput),
+        cachedInput: safeNonNegFinite(params.unpricedTokens.cachedInput),
+        output: safeNonNegFinite(params.unpricedTokens.output),
+      }
+    : null;
+  const unpricedCount = unpricedClean
+    ? unpricedClean.uncachedInput + unpricedClean.cachedInput + unpricedClean.output
+    : 0;
+
+  if (overrideActive) {
+    const fallbackCostUsd = estimateObservatoryUsdSpend(totalTokensClean, rates);
+    return {
+      mode: "fallback",
+      amountUsd: fallbackCostUsd,
+      label: "自定义单价估算",
+      formatted: formatEstimatedUsd(fallbackCostUsd),
+      knownCostUsd: isFiniteNonNeg(params.hubKnownCostUsd)
+        ? params.hubKnownCostUsd
+        : isFiniteNonNeg(params.hubEstimatedCostUsd)
+          ? params.hubEstimatedCostUsd
+          : null,
+      fallbackCostUsd,
+      coverageRatio: clampedRatio,
+      coveragePct: clampedRatio !== null ? Number((clampedRatio * 100).toFixed(1)) : null,
+      hasUnpricedTokens: unpricedCount > 0,
+      unpricedModels,
+      overrideActive: true,
+    };
+  }
+
+  // Case 1: 100% Hub catalog/reported pricing
+  if (
+    isFiniteNonNeg(params.hubEstimatedCostUsd) &&
+    (clampedRatio === null || clampedRatio >= 0.9999)
+  ) {
+    const exact = Math.max(0, params.hubEstimatedCostUsd);
+    return {
+      mode: "exact",
+      amountUsd: exact,
+      label: "预估费用 (USD)",
+      formatted: `$${exact.toFixed(4)}`,
+      knownCostUsd: exact,
+      fallbackCostUsd: 0,
+      coverageRatio: 1,
+      coveragePct: 100,
+      hasUnpricedTokens: false,
+      unpricedModels: [],
+      overrideActive: false,
+    };
+  }
+
+  // Case 2: Hybrid (partial Hub pricing + unpriced token fallback)
+  const effectiveKnown = isFiniteNonNeg(params.hubKnownCostUsd)
+    ? params.hubKnownCostUsd
+    : isFiniteNonNeg(params.hubEstimatedCostUsd) && clampedRatio !== null && clampedRatio < 0.9999
+      ? params.hubEstimatedCostUsd
+      : null;
+
+  if (
+    effectiveKnown !== null &&
+    clampedRatio !== null &&
+    clampedRatio < 0.9999 &&
+    unpricedClean !== null &&
+    unpricedCount > 0
+  ) {
+    const fallbackCostUsd = estimateObservatoryUsdSpend(unpricedClean, rates);
+    const totalUsd = effectiveKnown + fallbackCostUsd;
+    return {
+      mode: "hybrid",
+      amountUsd: totalUsd,
+      label: "混合估算费用",
+      formatted: formatEstimatedUsd(totalUsd),
+      knownCostUsd: effectiveKnown,
+      fallbackCostUsd,
+      coverageRatio: clampedRatio,
+      coveragePct: Number((clampedRatio * 100).toFixed(1)),
+      hasUnpricedTokens: true,
+      unpricedModels,
+      overrideActive: false,
+    };
+  }
+
+  // Case 3: 0% Hub pricing fallback
+  const fallbackCostUsd = estimateObservatoryUsdSpend(totalTokensClean, rates);
+  return {
+    mode: "fallback",
+    amountUsd: fallbackCostUsd,
+    label: "参考估算花费",
+    formatted: formatEstimatedUsd(fallbackCostUsd),
+    knownCostUsd: null,
+    fallbackCostUsd,
+    coverageRatio: clampedRatio ?? (totalTokenCount > 0 ? 0 : null),
+    coveragePct:
+      clampedRatio !== null
+        ? Number((clampedRatio * 100).toFixed(1))
+        : totalTokenCount > 0
+          ? 0
+          : null,
+    hasUnpricedTokens: unpricedCount > 0 || totalTokenCount > 0,
+    unpricedModels,
+    overrideActive: false,
+  };
 }
 
 /**
@@ -218,7 +384,14 @@ export function buildObservatoryUsageCsv(params: {
     const cached = safeNonNegFinite(d.cachedInput);
     const output = safeNonNegFinite(d.output);
     const cachePct = computeCacheHitPercent(uncached + cached, cached);
-    const estUsd = estimateObservatoryUsdSpend({ uncachedInput: uncached, cachedInput: cached, output }, rates);
+    const costDisplay = resolveObservatoryCostDisplay({
+      hubEstimatedCostUsd: d.estimatedCostUsd,
+      hubKnownCostUsd: d.knownCostUsd,
+      costCoverageRatio: d.costCoverageRatio,
+      unpricedTokens: d.unpricedTokens,
+      totalTokens: { uncachedInput: uncached, cachedInput: cached, output },
+      pricingRates: rates,
+    });
     rows.push(
       [
         "daily",
@@ -230,7 +403,7 @@ export function buildObservatoryUsageCsv(params: {
         cached,
         output,
         `${cachePct}%`,
-        estUsd.toFixed(4),
+        costDisplay.amountUsd.toFixed(4),
       ]
         .map(escapeCsvField)
         .join(","),
@@ -242,7 +415,14 @@ export function buildObservatoryUsageCsv(params: {
     const cached = safeNonNegFinite(b.cachedInput);
     const output = safeNonNegFinite(b.output);
     const cachePct = formatRatioPercent(b.cacheHitRatio, safeNonNegFinite(b.grossInput), cached);
-    const estUsd = estimateObservatoryUsdSpend({ uncachedInput: uncached, cachedInput: cached, output }, rates);
+    const costDisplay = resolveObservatoryCostDisplay({
+      hubEstimatedCostUsd: b.estimatedCostUsd,
+      hubKnownCostUsd: b.knownCostUsd,
+      costCoverageRatio: b.costCoverageRatio,
+      unpricedTokens: b.unpricedTokens,
+      totalTokens: { uncachedInput: uncached, cachedInput: cached, output },
+      pricingRates: rates,
+    });
     rows.push(
       [
         "bot",
@@ -254,7 +434,7 @@ export function buildObservatoryUsageCsv(params: {
         cached,
         output,
         `${cachePct}%`,
-        estUsd.toFixed(4),
+        costDisplay.amountUsd.toFixed(4),
       ]
         .map(escapeCsvField)
         .join(","),
@@ -265,14 +445,22 @@ export function buildObservatoryUsageCsv(params: {
 }
 
 /**
- * Pure guard avoiding redundant `range="7d"` fetch on initial mount when `overview` prop is already hydrated.
+ * Pure guard avoiding redundant `range="7d"` fetch on initial mount when `overview` prop is already hydrated
+ * for the matching `"7d"` window.
  */
 export function shouldSkipInitialObservatoryFetch(params: {
   range: ObservatoryWindowRange;
   hasHydratedOverview: boolean;
   hasFetchedForCurrentHub: boolean;
+  hydratedRange?: ObservatoryRange | null;
 }): boolean {
-  return params.range === "7d" && params.hasHydratedOverview && !params.hasFetchedForCurrentHub;
+  if (params.range !== "7d" || !params.hasHydratedOverview || params.hasFetchedForCurrentHub) {
+    return false;
+  }
+  if (params.hydratedRange !== undefined && params.hydratedRange !== "7d") {
+    return false;
+  }
+  return true;
 }
 
 export function filterCronJobsByScope(

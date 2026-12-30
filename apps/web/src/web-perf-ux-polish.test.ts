@@ -49,6 +49,7 @@ import {
   escapeCsvField,
   estimateObservatoryUsdSpend,
   formatEstimatedUsd,
+  resolveObservatoryCostDisplay,
   shouldSkipInitialObservatoryFetch,
 } from "./views/ObservatoryView.js";
 import {
@@ -656,6 +657,126 @@ describe("@nous/web Perf, Split View, File Preview, Needs You & Polish", () => {
         hasFetchedForCurrentHub: true,
       }),
     ).toBe(false);
+    expect(
+      shouldSkipInitialObservatoryFetch({
+        range: "7d",
+        hasHydratedOverview: true,
+        hasFetchedForCurrentHub: false,
+        hydratedRange: "7d",
+      }),
+    ).toBe(true);
+    expect(
+      shouldSkipInitialObservatoryFetch({
+        range: "7d",
+        hasHydratedOverview: true,
+        hasFetchedForCurrentHub: false,
+        hydratedRange: "all",
+      }),
+    ).toBe(false);
+    expect(
+      shouldSkipInitialObservatoryFetch({
+        range: "7d",
+        hasHydratedOverview: true,
+        hasFetchedForCurrentHub: false,
+        hydratedRange: null,
+      }),
+    ).toBe(false);
+
+    // Hybrid & exact cost display resolution + custom-rate override + CSV/UI parity
+    const exactCost = resolveObservatoryCostDisplay({
+      hubEstimatedCostUsd: 4.23,
+      hubKnownCostUsd: 4.23,
+      costCoverageRatio: 1,
+      totalTokens: { uncachedInput: 600_000, cachedInput: 600_000, output: 150_000 },
+      pricingRates: DEFAULT_OBSERVATORY_PRICING_RATES,
+    });
+    expect(exactCost.mode).toBe("exact");
+    expect(exactCost.formatted).toBe("$4.2300");
+    expect(exactCost.label).toBe("预估费用 (USD)");
+
+    const hybridDefault = resolveObservatoryCostDisplay({
+      hubEstimatedCostUsd: null,
+      hubKnownCostUsd: 5.1474,
+      costCoverageRatio: 0.006,
+      unpricedTokens: { uncachedInput: 1_000_000, cachedInput: 2_000_000, output: 100_000 },
+      unpricedModels: ["custom-proxy-llm"],
+      totalTokens: { uncachedInput: 1_010_000, cachedInput: 2_010_000, output: 101_000 },
+      pricingRates: DEFAULT_OBSERVATORY_PRICING_RATES,
+    });
+    expect(hybridDefault.mode).toBe("hybrid");
+    expect(hybridDefault.label).toBe("混合估算费用");
+    expect(hybridDefault.amountUsd).toBeCloseTo(5.1474 + 5.1, 4);
+    expect(hybridDefault.formatted).toBe("~$10.25");
+
+    // Updating pricing rates immediately updates hybrid total
+    const customRates = {
+      uncachedInputPerMillionUsd: 10,
+      cachedInputPerMillionUsd: 1,
+      outputPerMillionUsd: 30,
+    };
+    const hybridCustom = resolveObservatoryCostDisplay({
+      hubEstimatedCostUsd: null,
+      hubKnownCostUsd: 5.1474,
+      costCoverageRatio: 0.006,
+      unpricedTokens: { uncachedInput: 1_000_000, cachedInput: 2_000_000, output: 100_000 },
+      totalTokens: { uncachedInput: 1_010_000, cachedInput: 2_010_000, output: 101_000 },
+      pricingRates: customRates,
+    });
+    // 5.1474 + (10 + 2 + 3) = 20.1474
+    expect(hybridCustom.amountUsd).toBeCloseTo(20.1474, 4);
+    expect(hybridCustom.formatted).toBe("~$20.15");
+
+    // Explicit override flag forces custom pricing even on 100% Hub-priced windows
+    const overridden = resolveObservatoryCostDisplay({
+      hubEstimatedCostUsd: 4.23,
+      costCoverageRatio: 1,
+      totalTokens: { uncachedInput: 1_000_000, cachedInput: 0, output: 0 },
+      pricingRates: { ...customRates, overrideHubPricing: true },
+    });
+    expect(overridden.mode).toBe("fallback");
+    expect(overridden.overrideActive).toBe(true);
+    expect(overridden.amountUsd).toBeCloseTo(10, 4);
+
+    // CSV matches resolveObservatoryCostDisplay for hybrid & exact rows
+    const parityCsv = buildObservatoryUsageCsv({
+      range: "7d",
+      rates: customRates,
+      dailyUsage: [
+        {
+          date: "2026-12-30",
+          uncachedInput: 1_010_000,
+          cachedInput: 2_010_000,
+          output: 101_000,
+          grossInput: 3_020_000,
+          steps: 42,
+          sessions: 3,
+          estimatedCostUsd: null,
+          knownCostUsd: 5.1474,
+          costCoverageRatio: 0.006,
+          unpricedTokens: { uncachedInput: 1_000_000, cachedInput: 2_000_000, output: 100_000 },
+        },
+      ],
+      byBot: [
+        {
+          botId: "bot_exact",
+          name: "ExactBot",
+          slug: "exact-bot",
+          sessionCount: 1,
+          uncachedInput: 100_000,
+          cachedInput: 0,
+          output: 10_000,
+          grossInput: 100_000,
+          cacheHitRatio: 0,
+          weightedCostUnits: 150_000,
+          estimatedCostUsd: 0.45,
+          knownCostUsd: 0.45,
+          costCoverageRatio: 1,
+        },
+      ],
+    });
+    const parityLines = parityCsv.split("\r\n");
+    expect(parityLines[1]).toContain(",20.1474");
+    expect(parityLines[2]).toContain(",0.4500");
 
     // USD estimator with default rates ($3/1M uncached, $0.30/1M cached, $15/1M output)
     const usd = estimateObservatoryUsdSpend(

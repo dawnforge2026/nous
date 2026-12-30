@@ -463,7 +463,7 @@ export function useHubConnection({
       if (!base || connStateRef.current !== "connected") return;
       try {
         const [oRes, dRes, cRes] = await Promise.all([
-          hubFetch<ObservatoryOverview>(base, "/api/v1/observatory"),
+          hubFetch<ObservatoryOverview>(base, "/api/v1/observatory?range=7d"),
           hubFetch<{ drafts: SkillDraftRecord[] }>(base, "/api/v1/drafts"),
           hubFetch<{ jobs: CronJobRecord[] }>(base, "/api/v1/cron"),
         ]);
@@ -525,7 +525,7 @@ export function useHubConnection({
       };
       try {
         const [oRes, dRes, cRes] = await Promise.all([
-          hubFetch<ObservatoryOverview>(normalizedBase, "/api/v1/observatory", fetchInit),
+          hubFetch<ObservatoryOverview>(normalizedBase, "/api/v1/observatory?range=7d", fetchInit),
           hubFetch<{ drafts: SkillDraftRecord[] }>(normalizedBase, "/api/v1/drafts", fetchInit),
           hubFetch<{ jobs: CronJobRecord[] }>(normalizedBase, "/api/v1/cron", fetchInit),
         ]);
