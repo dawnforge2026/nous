@@ -231,6 +231,9 @@ nous knowledge state-board get --scope <scope> --key <slug> [--bot <id>] [--proj
 nous knowledge state-board set --scope <scope> --key <slug> --summary "<text>" (--content "<md>"|--file <path>) [--ttl-days 14] [--bot <id>] [--project <id>] [--pack <slug>] --json
 nous knowledge state-board delete --scope <scope> --key <slug> [--bot <id>] [--project <id>] [--pack <slug>] --json
 nous knowledge seeds list [--status open|clustered|synthesized|dismissed|all] [--bot <id>] [--project <id>] [--limit 50] --json
+nous knowledge health [--stale-days 90] --json
+nous knowledge reflection run [--dry-run] [--lookback-days 7] --json
+nous knowledge reflection list [--limit 20] --json
 nous knowledge context --json
 nous knowledge skill <name> [--bot <botId>] [--ref <relPath>] --json
 nous knowledge tree --bot <botId> --json

@@ -42,7 +42,9 @@ export class KnowledgeGuardError extends Error {
       | "MEMORY_CARD_BYTES_EXCEEDED"
       | "MEMORY_QUOTA_EXCEEDED"
       | "MEMORY_CARD_NOT_FOUND"
-      | "INVALID_MEMORY_FRONTMATTER",
+      | "INVALID_MEMORY_FRONTMATTER"
+      | "INVALID_SKILL_PATCH"
+      | "UNSAFE_SKILL_PATCH",
     message: string,
   ) {
     super(message);

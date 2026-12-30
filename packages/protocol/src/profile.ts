@@ -11,8 +11,10 @@ import { MobileCuaPolicySchema, normalizeMobileCuaDeviceId } from "./mobile-cua.
 import { FederationHttpUrlSchema, isSafeFederationHttpUrl } from "./federation.js";
 import {
   DEFAULT_KNOWLEDGE_EMBEDDING_CONFIG,
+  DEFAULT_KNOWLEDGE_REFLECTION_CONFIG,
   DEFAULT_MEMORY_CONSOLIDATOR_CONFIG,
   DEFAULT_MEMORY_QUOTAS,
+  KnowledgeReflectionConfigSchema,
   KnowledgeSearchConfigSchema,
   McpServerConfigSchema,
   MemoryConfigSchema,
@@ -181,6 +183,9 @@ export const KnowledgeConfigSchema = z.object({
     embedding: { ...DEFAULT_KNOWLEDGE_EMBEDDING_CONFIG },
     aliasGroups: [],
   })),
+  reflection: KnowledgeReflectionConfigSchema.default(() => ({
+    ...DEFAULT_KNOWLEDGE_REFLECTION_CONFIG,
+  })),
 });
 export type KnowledgeConfig = z.infer<typeof KnowledgeConfigSchema>;
 
@@ -255,6 +260,9 @@ export const NousProfileConfigSchema = z.object({
     search: {
       embedding: { ...DEFAULT_KNOWLEDGE_EMBEDDING_CONFIG },
       aliasGroups: [],
+    },
+    reflection: {
+      ...DEFAULT_KNOWLEDGE_REFLECTION_CONFIG,
     },
   })),
   deployment: z.object({

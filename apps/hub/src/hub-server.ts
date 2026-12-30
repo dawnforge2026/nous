@@ -163,6 +163,15 @@ import {
 } from "./services/memory-consolidator.js";
 import { MemoryService } from "./services/memory-service.js";
 import {
+  SleepReflectionService,
+  type ReflectionCandidateSynthesizer,
+  type ReflectionSynthesizedCandidate,
+  type SleepReflectionAutoAppliedPatch,
+  type SleepReflectionRejectedCandidate,
+  type SleepReflectionRunOptions,
+  type SleepReflectionRunResult,
+} from "./services/sleep-reflection-service.js";
+import {
   APNS_JWT_CACHE_TTL_MS,
   APNS_PRODUCTION_BASE_URL,
   APNS_SANDBOX_BASE_URL,
@@ -298,6 +307,7 @@ export {
   MemoryConsolidatorService,
   MemoryService,
   parseConsolidationPlanText,
+  SleepReflectionService,
   StateBoardService,
   MobilePushService,
   NodeHttp2ApnsProvider,
@@ -333,6 +343,12 @@ export {
   type MemoryConsolidationSummary,
   type MemoryConsolidationTriggerReason,
   type MemoryGcResult,
+  type ReflectionCandidateSynthesizer,
+  type ReflectionSynthesizedCandidate,
+  type SleepReflectionAutoAppliedPatch,
+  type SleepReflectionRejectedCandidate,
+  type SleepReflectionRunOptions,
+  type SleepReflectionRunResult,
   type TurnSignalScoreResult,
   type TurnTriggerEvaluation,
   type FederationDelegateResult,
@@ -1113,6 +1129,11 @@ export class HubServer {
       config: opts.memoryConsolidator,
       gcTickMs: opts.memoryGcTickMs,
     });
+    services.sleepReflection = new SleepReflectionService(this.ctx, {
+      config: opts.knowledgeReflection,
+      tickMs: opts.knowledgeReflectionTickMs,
+      synthesizeCandidate: opts.knowledgeReflectionSynthesizer,
+    });
     services.lifecycle = new LifecycleService(this.ctx);
     services.outboxAndEvents = new OutboxAndEventsService(this.ctx);
     services.sessionFork = new SessionForkService(this.ctx);
@@ -1645,6 +1666,7 @@ export class HubServer {
     this.ctx.services.lifecycle.startStartupReconcileTimer();
     this.ctx.services.federation.startLivenessReconciler();
     this.ctx.services.memoryConsolidator.startGcScheduler();
+    this.ctx.services.sleepReflection.startScheduler();
 
     return {
       host: this.host,
@@ -1680,6 +1702,7 @@ export class HubServer {
     this.ctx.services.lifecycle.stopTimers();
     this.ctx.services.federation.stopLivenessReconciler();
     this.ctx.services.memoryConsolidator.stopGcScheduler();
+    this.ctx.services.sleepReflection.stopScheduler();
     this.ctx.services.knowledgeIndex.dispose();
     this.cron.stop();
     void this.outbox.stop();
@@ -1808,6 +1831,14 @@ export class HubServer {
 
   public getPitfallInterceptorStats(): PitfallInterceptorStats {
     return this.ctx.services.contextCompiler.getPitfallInterceptorStats();
+  }
+
+  public getSleepReflectionService(): SleepReflectionService {
+    return this.ctx.services.sleepReflection;
+  }
+
+  public getKnowledgeIndexService(): KnowledgeIndexService {
+    return this.ctx.services.knowledgeIndex;
   }
 
   public getBotSoftRolloverSteps(botId: string): number | null {

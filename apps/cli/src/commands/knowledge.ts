@@ -427,6 +427,66 @@ export function registerKnowledgeCommands(ctx: CliContext): void {
       printOut(await hubApi(`/api/v1/knowledge/seeds?${qs.toString()}`), g.json);
     });
 
+  // Honest 0-100 Knowledge Health Score (`nous knowledge health`)
+  knowledgeCmd
+    .command("health")
+    .description("Compute the honest 0-100 Knowledge Health Score, grade, KPIs, and warnings")
+    .option("--stale-days <n>", "Mark invariants older than N days as stale (default 90)")
+    .action(async (opts) => {
+      const g = program.opts<{ json: boolean }>();
+      const params = new URLSearchParams();
+      if (opts.staleDays !== undefined) {
+        params.set(
+          "staleDays",
+          String(parseBoundedIntOption(String(opts.staleDays), "--stale-days", 1, 3650)),
+        );
+      }
+      const qs = params.toString() ? `?${params.toString()}` : "";
+      printOut(await hubApi(`/api/v1/knowledge/health${qs}`), g.json);
+    });
+
+  // Nightly Sleep Reflection & Skill Crystallizer (`nous knowledge reflection run|list`)
+  const reflectionCmd = knowledgeCmd
+    .command("reflection")
+    .description("Run or inspect cross-session Sleep Reflection & 6-Gate Skill Crystallizer runs");
+
+  reflectionCmd
+    .command("run")
+    .description("Trigger a Sleep Reflection clustering, synthesis, and 6-gate eval run")
+    .option("--dry-run", "Preview mined clusters and gate checks without persisting drafts or patches", false)
+    .option("--lookback-days <n>", "Lookback window in days (1..30)")
+    .action(async (opts) => {
+      const g = program.opts<{ json: boolean }>();
+      const body: Record<string, unknown> = {
+        dryRun: Boolean(opts.dryRun),
+      };
+      if (opts.lookbackDays !== undefined) {
+        body.lookbackDays = parseBoundedIntOption(
+          String(opts.lookbackDays),
+          "--lookback-days",
+          1,
+          30,
+        );
+      }
+      printOut(
+        await hubApi("/api/v1/knowledge/reflection/run", {
+          method: "POST",
+          body: JSON.stringify(body),
+        }),
+        g.json,
+      );
+    });
+
+  reflectionCmd
+    .command("list")
+    .description("List recent Sleep Reflection runs and configuration")
+    .option("--limit <n>", "Max runs to return (1..200)", "20")
+    .action(async (opts) => {
+      const g = program.opts<{ json: boolean }>();
+      const limit = parseBoundedIntOption(String(opts.limit ?? "20"), "--limit", 1, 200);
+      printOut(await hubApi(`/api/v1/knowledge/reflection/runs?limit=${limit}`), g.json);
+    });
+
   // Git-Backed Prompt Templates (`nous templates list|show|create|delete|render`)
   const templatesCmd = program
     .command("templates")

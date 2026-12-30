@@ -638,9 +638,26 @@ export function registerKnowledgeCoreMcpTools(ctx: HubContext): void {
           `FORBIDDEN_SKILL: Skill "${name}" is not enabled for this Bot's skill allowlist.`,
         );
       }
+      const recordSkillLoadAttribution = (loadedName: string) => {
+        try {
+          const sess = ctx.orchestrator.getSession(toolCtx.sessionId);
+          ctx.orchestrator.recordKnowledgeAttributionEvent({
+            sessionId: toolCtx.sessionId,
+            turnIndex: Math.max(1, sess?.turnCount ?? 1),
+            botId: sess?.botId ?? null,
+            itemKind: "skill",
+            itemKey: loadedName,
+            injectionMode: "skill_load",
+          });
+        } catch {
+          // Best-effort attribution
+        }
+      };
+
       if (refPath) {
         const ref = ctx.knowledge.loadSkillReference(name, refPath, target);
         if (!ref) return { found: false, name, reference: refPath };
+        recordSkillLoadAttribution(ref.skillName);
         return { found: true, name: ref.skillName, path: ref.path, content: ref.content };
       }
       const skill = ctx.knowledge.loadSkill(name, target);
@@ -649,6 +666,7 @@ export function registerKnowledgeCoreMcpTools(ctx: HubContext): void {
         const didYouMean = findClosestSkillNames(name, available, 3);
         return { found: false, name, didYouMean };
       }
+      recordSkillLoadAttribution(skill.name);
       if (query || section) {
         const sliced = buildSlicedSkillPayload(skill, {
           query: query || undefined,
