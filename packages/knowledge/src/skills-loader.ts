@@ -2,9 +2,14 @@ import { lstatSync, readdirSync, readFileSync, realpathSync, type Stats } from "
 import { isAbsolute, join, relative, resolve } from "node:path";
 import { parse as parseYaml } from "yaml";
 import {
+  isSafeMemoryPathGlob,
+  isSafeRegexPattern,
   SkillIndexEntrySchema,
+  SkillInjectModeSchema,
   type KnowledgeInvalidSkillDiagnostic,
   type SkillIndexEntry,
+  type SkillInjectMode,
+  type SkillTriggers,
 } from "@nous/protocol";
 import { assertNoSecrets, KnowledgeGuardError } from "./secret-guard.js";
 
@@ -18,6 +23,120 @@ export interface ParsedSkillDocument {
   body: string;
   raw: string;
   frontmatter: Record<string, unknown>;
+  triggers?: SkillTriggers;
+  triggerWarnings?: string[];
+}
+
+function parseSkillTriggersBlock(raw: unknown): {
+  triggers?: SkillTriggers;
+  warnings: string[];
+} {
+  const warnings: string[] = [];
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return { warnings };
+  }
+  const obj = raw as Record<string, unknown>;
+
+  const collectStrings = (val: unknown, maxItems: number, maxChars: number): string[] | undefined => {
+    if (!Array.isArray(val)) return undefined;
+    const out: string[] = [];
+    const seen = new Set<string>();
+    for (const item of val) {
+      if (typeof item !== "string") continue;
+      const trimmed = item.trim();
+      if (!trimmed || trimmed.length > maxChars) continue;
+      const key = trimmed.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(trimmed);
+      if (out.length >= maxItems) break;
+    }
+    return out.length > 0 ? out : undefined;
+  };
+
+  const keywords = collectStrings(obj.keywords, 32, 128);
+  const commands = collectStrings(obj.commands, 16, 128);
+  const negativeKeywords = collectStrings(
+    obj.negativeKeywords ?? obj.negative_keywords,
+    16,
+    128,
+  );
+
+  let fileGlobs: string[] | undefined;
+  const rawGlobs = obj.fileGlobs ?? obj.file_globs;
+  if (Array.isArray(rawGlobs)) {
+    const validGlobs: string[] = [];
+    const seen = new Set<string>();
+    for (const item of rawGlobs) {
+      if (typeof item !== "string") continue;
+      const trimmed = item.trim().replace(/^\.\//, "");
+      if (!trimmed) continue;
+      if (!isSafeMemoryPathGlob(trimmed)) {
+        warnings.push(`Ignored unsafe trigger fileGlob "${trimmed}"`);
+        continue;
+      }
+      if (seen.has(trimmed)) continue;
+      seen.add(trimmed);
+      validGlobs.push(trimmed);
+      if (validGlobs.length >= 16) break;
+    }
+    if (validGlobs.length > 0) fileGlobs = validGlobs;
+  }
+
+  let errorPatterns: string[] | undefined;
+  const rawPatterns = obj.errorPatterns ?? obj.error_patterns;
+  if (Array.isArray(rawPatterns)) {
+    const validPatterns: string[] = [];
+    const seen = new Set<string>();
+    for (const item of rawPatterns) {
+      if (typeof item !== "string") continue;
+      const trimmed = item.trim();
+      if (!trimmed) continue;
+      if (!isSafeRegexPattern(trimmed)) {
+        warnings.push(`Ignored invalid or unsafe trigger errorPattern "${trimmed}"`);
+        continue;
+      }
+      if (seen.has(trimmed)) continue;
+      seen.add(trimmed);
+      validPatterns.push(trimmed);
+      if (validPatterns.length >= 16) break;
+    }
+    if (validPatterns.length > 0) errorPatterns = validPatterns;
+  }
+
+  let injectMode: SkillInjectMode | undefined;
+  const rawMode = obj.injectMode ?? obj.inject_mode;
+  if (typeof rawMode === "string" && rawMode.trim()) {
+    const parsedMode = SkillInjectModeSchema.safeParse(rawMode.trim().toLowerCase());
+    if (parsedMode.success) {
+      injectMode = parsedMode.data;
+    } else {
+      warnings.push(`Ignored invalid trigger injectMode "${rawMode}"`);
+    }
+  }
+
+  const hasAny =
+    Boolean(keywords) ||
+    Boolean(fileGlobs) ||
+    Boolean(errorPatterns) ||
+    Boolean(commands) ||
+    Boolean(negativeKeywords) ||
+    Boolean(injectMode);
+  if (!hasAny) {
+    return { warnings };
+  }
+
+  return {
+    triggers: {
+      ...(keywords ? { keywords } : {}),
+      ...(fileGlobs ? { fileGlobs } : {}),
+      ...(errorPatterns ? { errorPatterns } : {}),
+      ...(commands ? { commands } : {}),
+      ...(negativeKeywords ? { negativeKeywords } : {}),
+      injectMode: injectMode ?? "hint",
+    },
+    warnings,
+  };
 }
 
 export interface LoadedSkill extends ParsedSkillDocument {
@@ -89,7 +208,17 @@ export function parseAndValidateSkillMarkdown(markdown: string): ParsedSkillDocu
     );
   }
 
-  return { name, description, body, raw: markdown, frontmatter };
+  const { triggers, warnings: triggerWarnings } = parseSkillTriggersBlock(frontmatter.triggers);
+
+  return {
+    name,
+    description,
+    body,
+    raw: markdown,
+    frontmatter,
+    ...(triggers ? { triggers } : {}),
+    ...(triggerWarnings.length > 0 ? { triggerWarnings } : {}),
+  };
 }
 
 function isHiddenEntry(name: string): boolean {
@@ -303,6 +432,7 @@ export function scanSkillsWithDiagnostics(
           path: `${pathPrefix}/${dirEnt.name}/SKILL.md`,
           source,
           ...(references.length > 0 ? { references, referenceCount: references.length } : {}),
+          ...(parsed.triggers ? { triggers: parsed.triggers } : {}),
         }),
       );
     } catch (err) {
@@ -387,6 +517,7 @@ export function diagnoseSkillsInDir(
           path: relPath,
           source,
           ...(references.length > 0 ? { references, referenceCount: references.length } : {}),
+          ...(parsed.triggers ? { triggers: parsed.triggers } : {}),
         }),
       );
     } catch (err) {

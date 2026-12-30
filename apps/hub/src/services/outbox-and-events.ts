@@ -1203,6 +1203,39 @@ export class OutboxAndEventsService implements OutboxAndEventsServiceFacade {
         return;
       }
 
+      if (evt.kind === "tool_result") {
+        const p =
+          evt.payload && typeof evt.payload === "object" && !Array.isArray(evt.payload)
+            ? (evt.payload as Record<string, unknown>)
+            : null;
+        if (p?.isError === true) {
+          const rawOut =
+            typeof p.output === "string"
+              ? p.output
+              : p.output !== undefined && p.output !== null
+                ? JSON.stringify(p.output)
+                : "";
+          if (rawOut && !isIntentionalCancellationError(rawOut, p)) {
+            const toolName =
+              typeof p.name === "string"
+                ? p.name
+                : typeof p.toolName === "string"
+                  ? p.toolName
+                  : undefined;
+            try {
+              this.ctx.services.contextCompiler.interceptToolErrorPitfall(
+                evt.sessionId,
+                rawOut,
+                toolName,
+              );
+            } catch {
+              // Reactive pitfall interception is strictly best-effort
+            }
+          }
+        }
+        return;
+      }
+
       if (evt.kind === "approval_req") {
         const req = evt.payload as ApprovalRequest;
         const bindings = this.ctx.orchestrator.listChannelBindingsBySession(evt.sessionId);
@@ -1779,6 +1812,60 @@ export class OutboxAndEventsService implements OutboxAndEventsServiceFacade {
         payload.systemPrompt = baseSys ? `${baseSys}\n\n${sidechatRules}` : sidechatRules;
       }
 
+      // Per-Turn JIT Active Recall, Skill Auto-Router & Drained Reactive Pitfall Hints
+      // Strictly wired into `payload.ephemeralContext` (NEVER mutates `payload.systemPrompt` so KV prefix cache stays intact).
+      let drainedPitfallHints: string[] = [];
+      const newlyInjectedMemoryEntries: Array<{ cardKey: string; prevUpdatedAt: string | undefined }> = [];
+      if (!sess.id.startsWith("ephem_")) {
+        const ephemeralParts: string[] = [];
+        if (typeof payload.ephemeralContext === "string" && payload.ephemeralContext.trim()) {
+          ephemeralParts.push(payload.ephemeralContext.trim());
+        }
+
+        try {
+          const drained = this.ctx.services.contextCompiler.drainPendingPitfallHintsXml(sess.id);
+          drainedPitfallHints = drained.drainedHints;
+          if (drained.xml) {
+            ephemeralParts.push(drained.xml);
+          }
+        } catch {
+          // Best-effort pitfall hint drain
+        }
+
+        try {
+          const existingInjectedMap = this.ctx.injectedMemoryKeys.get(sess.id);
+          const userPromptStr = typeof payload.userPrompt === "string" ? payload.userPrompt : "";
+          const turnRecall = this.ctx.services.contextCompiler.compilePerTurnRecallContext(sess, {
+            userPrompt: userPromptStr,
+            alreadyInjectedMemoryKeys: existingInjectedMap,
+            recordHits: true,
+          });
+          if (turnRecall.xml) {
+            ephemeralParts.push(turnRecall.xml);
+          }
+          if (turnRecall.recalledMemories.length > 0) {
+            let map = existingInjectedMap;
+            if (!map) {
+              map = new Map<string, string>();
+              this.ctx.injectedMemoryKeys.set(sess.id, map);
+            }
+            for (const entry of turnRecall.recalledMemories) {
+              newlyInjectedMemoryEntries.push({
+                cardKey: entry.cardKey,
+                prevUpdatedAt: map.get(entry.cardKey),
+              });
+              map.set(entry.cardKey, entry.updatedAt);
+            }
+          }
+        } catch {
+          // Best-effort per-turn JIT recall must never disrupt turn dispatch
+        }
+
+        if (ephemeralParts.length > 0) {
+          payload.ephemeralContext = ephemeralParts.join("\n\n");
+        }
+      }
+
       const isWarmFollowup = Boolean(payload.nativeSessionRef) || sess.turnCount >= 2;
       // Track Workstream briefMd hash even if turn was submitted directly via orchestrator.submitTurn,
       // and attach incremental systemContextUpdate on Turn 2+ if briefMd changed since previous turn.
@@ -1874,6 +1961,23 @@ export class OutboxAndEventsService implements OutboxAndEventsServiceFacade {
           this.ctx.sessionKnowledgeHashes.delete(sess.id);
         } else {
           this.ctx.sessionKnowledgeHashes.set(sess.id, prevKnowledgeHash);
+        }
+        // Restore drained pitfall hints & newly tracked memory keys on transient dispatch failure
+        if (drainedPitfallHints.length > 0) {
+          const currentPending = this.ctx.pendingPitfallHints.get(sess.id) ?? [];
+          this.ctx.pendingPitfallHints.set(sess.id, [...drainedPitfallHints, ...currentPending]);
+        }
+        if (newlyInjectedMemoryEntries.length > 0) {
+          const map = this.ctx.injectedMemoryKeys.get(sess.id);
+          if (map) {
+            for (const item of newlyInjectedMemoryEntries) {
+              if (item.prevUpdatedAt === undefined) {
+                map.delete(item.cardKey);
+              } else {
+                map.set(item.cardKey, item.prevUpdatedAt);
+              }
+            }
+          }
         }
         throw err;
       }

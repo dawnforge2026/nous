@@ -9,6 +9,7 @@ import {
   assertSafeMemoryScopeSlug,
   buildMemoryPromoteDraftContent,
   KnowledgeGuardError,
+  toBotSlug,
   toProjectSlug,
   type SelectedMemoryCardMatch,
 } from "@nous/knowledge";
@@ -34,6 +35,12 @@ export interface ResolvedProjectMemoryScope {
 
 export interface ResolvedBotMemoryScope {
   botId: string | null;
+  slug: string;
+  label: string;
+}
+
+export interface ResolvedPackMemoryScope {
+  packId: string;
   slug: string;
   label: string;
 }
@@ -119,6 +126,22 @@ export class MemoryService implements MemoryServiceFacade {
     };
   }
 
+  public resolvePackScope(packRef: string): ResolvedPackMemoryScope {
+    const trimmed = packRef.trim();
+    if (!trimmed) {
+      throw new KnowledgeGuardError(
+        "INVALID_MEMORY_SCOPE",
+        "packId is required for pack-scoped memory.",
+      );
+    }
+    const slug = assertSafeMemoryScopeSlug(toBotSlug(trimmed), "pack");
+    return {
+      packId: slug,
+      slug,
+      label: trimmed,
+    };
+  }
+
   private buildRegistryLookups(): {
     projectsBySlug: Map<string, ProjectRecord>;
     botsBySlug: Map<string, BotRecord>;
@@ -159,6 +182,9 @@ export class MemoryService implements MemoryServiceFacade {
       const proj = lookups.projectsBySlug.get(onDiskSlug);
       scopeId = proj ? proj.id : onDiskSlug;
       scopeLabel = proj ? proj.name : onDiskSlug;
+    } else if (rawCard.scope === "pack" && onDiskSlug) {
+      scopeId = onDiskSlug;
+      scopeLabel = onDiskSlug;
     } else if (rawCard.scope === "bot" && onDiskSlug) {
       const bot = lookups.botsBySlug.get(onDiskSlug);
       scopeId = bot ? bot.slug : onDiskSlug;
@@ -220,6 +246,7 @@ export class MemoryService implements MemoryServiceFacade {
     return {
       global: rawQuotas.global,
       projects,
+      packs: rawQuotas.packs,
       bots,
     };
   }
@@ -227,6 +254,8 @@ export class MemoryService implements MemoryServiceFacade {
   public listCards(opts: {
     scope?: "all" | MemoryCardScope;
     projectId?: string;
+    packId?: string;
+    packSlugs?: readonly string[];
     botId?: string;
     category?: MemoryCardCategory;
     includeExpired?: boolean;
@@ -235,6 +264,7 @@ export class MemoryService implements MemoryServiceFacade {
     const resolvedProject = opts.projectId?.trim()
       ? this.resolveProjectScope(opts.projectId, { requireKnownProject: false })
       : null;
+    const resolvedPack = opts.packId?.trim() ? this.resolvePackScope(opts.packId) : null;
     const resolvedBot = opts.botId?.trim()
       ? this.resolveBotScope(opts.botId, { requireKnownBot: false })
       : null;
@@ -242,6 +272,15 @@ export class MemoryService implements MemoryServiceFacade {
     const rawCards = this.ctx.knowledge.memory.listCards({
       scope,
       ...(resolvedProject ? { projectSlug: resolvedProject.slug } : {}),
+      ...(resolvedPack ? { packSlug: resolvedPack.slug } : {}),
+      ...(!resolvedPack && opts.packSlugs !== undefined
+        ? {
+            packSlugs: opts.packSlugs
+              .map((p) => p.trim())
+              .filter(Boolean)
+              .map((p) => toBotSlug(p)),
+          }
+        : {}),
       ...(resolvedBot ? { botSlug: resolvedBot.slug } : {}),
       ...(opts.category ? { category: opts.category } : {}),
       includeExpired: opts.includeExpired ?? false,
@@ -265,6 +304,7 @@ export class MemoryService implements MemoryServiceFacade {
     category: MemoryCardCategory;
     key: string;
     projectId?: string;
+    packId?: string;
     botId?: string;
     recordHit?: boolean;
   }): MemoryCardDetail | null {
@@ -304,6 +344,8 @@ export class MemoryService implements MemoryServiceFacade {
       ttlDays: input.ttlDays ?? null,
       verifiedAt: input.verifiedAt,
       sourceSession: input.sourceSession ?? null,
+      pinned: input.pinned,
+      triggers: input.triggers,
       pathGlobs: input.pathGlobs,
       stageTags: input.stageTags,
       commitMessage: input.commitMessage,
@@ -318,6 +360,7 @@ export class MemoryService implements MemoryServiceFacade {
 
   public selectRelevantCards(opts: {
     projectId?: string | null;
+    packSlugs?: readonly string[] | null;
     botId?: string | null;
     stageTag?: string | null;
     targetPaths?: readonly string[];
@@ -344,8 +387,20 @@ export class MemoryService implements MemoryServiceFacade {
       }
     }
 
+    const packSlugs = opts.packSlugs
+      ? [
+          ...new Set(
+            opts.packSlugs
+              .map((p) => p.trim())
+              .filter(Boolean)
+              .map((p) => toBotSlug(p)),
+          ),
+        ]
+      : null;
+
     const result = this.ctx.knowledge.memory.selectRelevantMemoryCards({
       projectSlug,
+      packSlugs,
       botSlug,
       stageTag: opts.stageTag,
       targetPaths: opts.targetPaths,
@@ -377,6 +432,7 @@ export class MemoryService implements MemoryServiceFacade {
     category: MemoryCardCategory;
     key: string;
     projectId?: string;
+    packId?: string;
     botId?: string;
     reason?: string;
   }): Promise<{ ok: true; commitOid: string; relativePath: string }> {
@@ -405,6 +461,7 @@ export class MemoryService implements MemoryServiceFacade {
       category: input.category,
       key: input.key,
       projectId: input.projectId,
+      packId: input.packId,
       botId: input.botId,
       recordHit: false,
     });
@@ -488,7 +545,7 @@ export class MemoryService implements MemoryServiceFacade {
   }
 
   private resolveScopeSlugForLocation(
-    opts: { scope: MemoryCardScope; projectId?: string; botId?: string },
+    opts: { scope: MemoryCardScope; projectId?: string; packId?: string; botId?: string },
     cfg: { requireKnown: boolean },
   ): string | null {
     if (opts.scope === "global") {
@@ -504,6 +561,15 @@ export class MemoryService implements MemoryServiceFacade {
       return this.resolveProjectScope(opts.projectId, {
         requireKnownProject: cfg.requireKnown,
       }).slug;
+    }
+    if (opts.scope === "pack") {
+      if (!opts.packId?.trim()) {
+        throw new KnowledgeGuardError(
+          "INVALID_MEMORY_SCOPE",
+          "packId is required for pack-scoped memory.",
+        );
+      }
+      return this.resolvePackScope(opts.packId).slug;
     }
     if (!opts.botId?.trim()) {
       throw new KnowledgeGuardError(

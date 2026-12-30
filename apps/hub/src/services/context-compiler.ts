@@ -1,16 +1,93 @@
-import { redactContinuitySecrets, type SessionRecord } from "@nous/core-engine";
-import { redactSecrets, type SelectedMemoryCardMatch } from "@nous/knowledge";
-import type { MemoryCardCategory, WorktreeStatus } from "@nous/protocol";
+import {
+  buildMemoryCardStatKey,
+  redactContinuitySecrets,
+  type SessionRecord,
+} from "@nous/core-engine";
+import {
+  isIntentionalCancellationError,
+  matchesMemoryPathGlob,
+  redactSecrets,
+  searchKnowledgeIndex,
+  toBotSlug,
+  tokenizeBilingualText,
+  type KnowledgeSearchDocument,
+  type SelectedMemoryCardMatch,
+} from "@nous/knowledge";
+import {
+  compileSafeRegex,
+  type MemoryCardCategory,
+  type MemoryCardDetail,
+  type MemoryCardScope,
+  type SkillIndexEntry,
+  type SkillInjectMode,
+  type WorktreeStatus,
+} from "@nous/protocol";
 import type { HubContext } from "../context.js";
 import { truncateToUtf8Bytes } from "../utils/http-helpers.js";
 
 export const PRE_RUN_CONTEXT_PACK_MAX_BYTES = 3072;
 export const PRE_RUN_WORKTREE_STATUS_TIMEOUT_MS = 2000;
 export const PRE_RUN_WORKTREE_MAX_CHANGED_FILES = 10;
+export const PER_TURN_RECALL_MAX_BYTES = 2560;
+export const PER_TURN_RECALL_MAX_MEMORIES = 3;
+export const PER_TURN_RECALL_MAX_SKILLS = 2;
+export const PER_TURN_SKILL_INLINE_MAX_BYTES = 1200;
+export const PITFALL_HINTS_MAX_BYTES = 1024;
+export const PITFALL_HINTS_MAX_PENDING = 5;
 
 const CONTEXT_PACK_OPEN = "<context_pack>\n";
 const CONTEXT_PACK_CLOSE = "\n</context_pack>";
+const TURN_RECALL_OPEN = "<turn_recall>\n";
+const TURN_RECALL_CLOSE = "\n</turn_recall>";
+const PITFALL_HINTS_OPEN = "<known_pitfall_hints>\n";
+const PITFALL_HINTS_CLOSE = "\n</known_pitfall_hints>";
 const DEFAULT_CONTEXT_MEMORY_CATEGORIES: readonly MemoryCardCategory[] = ["map", "pitfall", "env"];
+
+export interface CompilePerTurnRecallOptions {
+  userPrompt: string;
+  recentError?: string | null;
+  targetPaths?: readonly string[];
+  alreadyInjectedMemoryKeys?: ReadonlySet<string> | ReadonlyMap<string, string>;
+  maxBytes?: number;
+  recordHits?: boolean;
+}
+
+export interface RecalledMemoryEntry {
+  cardKey: string;
+  updatedAt: string;
+  card: MemoryCardDetail;
+  score: number;
+  reasons: string[];
+}
+
+export interface RecommendedSkillEntry {
+  name: string;
+  injectMode: SkillInjectMode;
+  score: number;
+  reason: string;
+  matchedReference?: string;
+}
+
+export interface CompiledPerTurnRecall {
+  xml: string;
+  byteSize: number;
+  recalledMemories: RecalledMemoryEntry[];
+  recommendedSkills: RecommendedSkillEntry[];
+}
+
+export interface InterceptedPitfallHint {
+  cardKey: string;
+  scope: MemoryCardScope;
+  scopeId: string | null;
+  category: "pitfall";
+  key: string;
+  hintLine: string;
+}
+
+export interface PitfallInterceptorStats {
+  pitfallHintsQueued: number;
+  pitfallHintsDrained: number;
+}
 
 export interface PreRunWorktreeSnapshot {
   worktreePath: string;
@@ -107,7 +184,17 @@ function clipTextBlock(text: string, maxBytes: number): string {
  * 3. Active Workstream anchor (`briefMd` excerpt + `contract` doc excerpt when not `minimal`)
  */
 export class ContextCompilerService {
+  private pitfallHintsQueuedCount = 0;
+  private pitfallHintsDrainedCount = 0;
+
   constructor(private readonly ctx: HubContext) {}
+
+  public getPitfallInterceptorStats(): PitfallInterceptorStats {
+    return {
+      pitfallHintsQueued: this.pitfallHintsQueuedCount,
+      pitfallHintsDrained: this.pitfallHintsDrainedCount,
+    };
+  }
 
   private async fetchLiveWorktreeSnapshot(
     session: SessionRecord,
@@ -524,6 +611,7 @@ export class ContextCompilerService {
     try {
       matchedMemoryCards = this.ctx.services.memory.selectRelevantCards({
         projectId: effectiveProjectId,
+        packSlugs: bot?.skillPacks ?? [],
         botId: bot?.slug ?? session.botId,
         stageTag: session.stageTag,
         targetPaths,
@@ -612,6 +700,792 @@ export class ContextCompilerService {
       workstreamIncluded: wsRendered.workstreamIncluded && xml.includes("<workstream_anchor>"),
       contractDocIncluded: wsRendered.contractDocIncluded && xml.includes("contract ("),
       worktreeSnapshot,
+    };
+  }
+
+  private resolveSessionMemoryVisibility(session: SessionRecord): {
+    botSlug: string | null;
+    projectSlug: string | null;
+    packSlugs: string[];
+  } {
+    const bot = this.ctx.orchestrator.getBot(session.botId);
+    const botSlug = bot?.slug ?? null;
+
+    let effectiveProjectId = session.projectId ?? null;
+    if (!effectiveProjectId && session.worktreeId) {
+      try {
+        const wt = this.ctx.orchestrator
+          .listWorktrees({})
+          .find((item) => item.id === session.worktreeId);
+        if (wt?.projectId) effectiveProjectId = wt.projectId;
+      } catch {
+        // Ignore worktree lookup errors
+      }
+    }
+    if (!effectiveProjectId && bot?.defaultProjectId) {
+      effectiveProjectId = bot.defaultProjectId;
+    }
+
+    let projectSlug: string | null = null;
+    if (effectiveProjectId) {
+      try {
+        projectSlug = this.ctx.services.memory.resolveProjectScope(effectiveProjectId, {
+          requireKnownProject: false,
+        }).slug;
+      } catch {
+        projectSlug = null;
+      }
+    }
+
+    const packSlugs = [
+      ...new Set(
+        (bot?.skillPacks ?? [])
+          .map((p) => p.trim())
+          .filter(Boolean)
+          .map((p) => toBotSlug(p)),
+      ),
+    ];
+
+    return { botSlug, projectSlug, packSlugs };
+  }
+
+  private listVisibleMemoryCardsForSession(
+    session: SessionRecord,
+    category?: MemoryCardCategory,
+  ): MemoryCardDetail[] {
+    const { botSlug, projectSlug, packSlugs } = this.resolveSessionMemoryVisibility(session);
+    const cards: MemoryCardDetail[] = [];
+
+    if (botSlug) {
+      cards.push(
+        ...this.ctx.knowledge.memory.listCards({
+          scope: "bot",
+          botSlug,
+          category,
+          includeExpired: false,
+        }),
+      );
+    }
+    if (projectSlug) {
+      cards.push(
+        ...this.ctx.knowledge.memory.listCards({
+          scope: "project",
+          projectSlug,
+          category,
+          includeExpired: false,
+        }),
+      );
+    }
+    if (packSlugs.length > 0) {
+      cards.push(
+        ...this.ctx.knowledge.memory.listCards({
+          scope: "pack",
+          packSlugs,
+          category,
+          includeExpired: false,
+        }),
+      );
+    }
+    cards.push(
+      ...this.ctx.knowledge.memory.listCards({
+        scope: "global",
+        category,
+        includeExpired: false,
+      }),
+    );
+
+    return cards;
+  }
+
+  private isCardAlreadyInjected(
+    alreadyInjected: ReadonlySet<string> | ReadonlyMap<string, string> | undefined,
+    cardKey: string,
+    updatedAt: string,
+  ): boolean {
+    if (!alreadyInjected) return false;
+    if (alreadyInjected instanceof Map) {
+      return alreadyInjected.get(cardKey) === updatedAt;
+    }
+    const asSet = alreadyInjected as ReadonlySet<string>;
+    return asSet.has(`${cardKey}@${updatedAt}`) || asSet.has(cardKey);
+  }
+
+  private renderRecalledMemoriesSection(
+    recalled: readonly RecalledMemoryEntry[],
+    maxBytes: number,
+  ): string {
+    if (recalled.length === 0 || maxBytes < 64) return "";
+    const open = "<recalled_memories>\n";
+    const close = "\n</recalled_memories>";
+    const innerBudget = maxBytes - Buffer.byteLength(open + close, "utf-8");
+    if (innerBudget <= 32) return "";
+
+    const blocks: string[] = [];
+    let used = 0;
+
+    for (const entry of recalled) {
+      const c = entry.card;
+      const scopeRef = c.scope === "pack" && c.scopeId ? `pack:${c.scopeId}` : c.scope;
+      const safeSummary = redactAllSecrets(c.summary);
+      const reasonTag = entry.reasons.length > 0 ? ` (${entry.reasons.slice(0, 2).join(", ")})` : "";
+      const header = `- [${scopeRef}:${c.category}/${c.key}]${reasonTag} ${safeSummary}`;
+
+      const sep = blocks.length > 0 ? 1 : 0;
+      const remaining = innerBudget - used - sep;
+      if (remaining <= 16) break;
+
+      const headerBytes = Buffer.byteLength(header, "utf-8");
+      if (headerBytes > remaining) {
+        if (blocks.length === 0) {
+          blocks.push(clipTextBlock(header, remaining));
+        }
+        break;
+      }
+
+      const safeBody = redactAllSecrets(c.content.replace(/\r\n/g, "\n").trim());
+      const bodyRoom = Math.min(420, remaining - headerBytes - 3);
+      let block = header;
+      if (safeBody && bodyRoom > 24 && safeBody.toLowerCase() !== safeSummary.toLowerCase()) {
+        const snippet = clipTextBlock(safeBody, bodyRoom);
+        if (snippet) {
+          block = `${header}\n  ${snippet.replace(/\n/g, "\n  ")}`;
+        }
+      }
+
+      const blockBytes = Buffer.byteLength(block, "utf-8") + sep;
+      if (used + blockBytes <= innerBudget) {
+        blocks.push(block);
+        used += blockBytes;
+      } else if (used + headerBytes + sep <= innerBudget) {
+        blocks.push(header);
+        used += headerBytes + sep;
+      } else {
+        break;
+      }
+    }
+
+    if (blocks.length === 0) return "";
+    return `${open}${blocks.join("\n")}${close}`;
+  }
+
+  private renderRecommendedSkillsSection(
+    recommended: readonly RecommendedSkillEntry[],
+    inlineBodies: ReadonlyMap<string, string>,
+    maxBytes: number,
+  ): string {
+    if (recommended.length === 0 || maxBytes < 64) return "";
+    const open = "<recommended_skills>\n";
+    const close = "\n</recommended_skills>";
+    const innerBudget = maxBytes - Buffer.byteLength(open + close, "utf-8");
+    if (innerBudget <= 32) return "";
+
+    const blocks: string[] = [];
+    let used = 0;
+
+    for (const item of recommended) {
+      const refHint = item.matchedReference ? ` [ref: ${item.matchedReference}]` : "";
+      const safeReason = redactAllSecrets(item.reason);
+      const inlineBody = inlineBodies.get(item.name);
+
+      let entry: string;
+      if (inlineBody && (item.injectMode === "summary" || item.injectMode === "full")) {
+        const header = `- \`${item.name}\` (${safeReason}${refHint}):`;
+        const sep = blocks.length > 0 ? 1 : 0;
+        const remaining = innerBudget - used - sep;
+        const headerBytes = Buffer.byteLength(header, "utf-8");
+        const bodyBudget = Math.min(
+          PER_TURN_SKILL_INLINE_MAX_BYTES,
+          Math.max(0, remaining - headerBytes - 3),
+        );
+        if (bodyBudget > 48) {
+          const clipped = clipTextBlock(redactAllSecrets(inlineBody), bodyBudget);
+          entry = `${header}\n  ${clipped.replace(/\n/g, "\n  ")}`;
+        } else {
+          entry = `- \`${item.name}\`: ${safeReason}${refHint} — load via nous_knowledge_load_skill`;
+        }
+      } else {
+        entry = `- \`${item.name}\`: ${safeReason}${refHint} — load via nous_knowledge_load_skill`;
+      }
+
+      const sep = blocks.length > 0 ? 1 : 0;
+      const entryBytes = Buffer.byteLength(entry, "utf-8") + sep;
+      if (used + entryBytes <= innerBudget) {
+        blocks.push(entry);
+        used += entryBytes;
+      } else if (blocks.length === 0) {
+        blocks.push(clipTextBlock(entry, innerBudget));
+        break;
+      } else {
+        break;
+      }
+    }
+
+    if (blocks.length === 0) return "";
+    return `${open}${blocks.join("\n")}${close}`;
+  }
+
+  /**
+   * Pure 0-LLM, < 15ms per-turn JIT active recall & skill auto-router running for ALL
+   * non-ephemeral sessions (root AND child) on EVERY turn (Turn 1 and Turn 2+).
+   * Designed strictly for `payload.ephemeralContext` (NEVER mutates `systemPrompt`, preserving KV cache).
+   */
+  public compilePerTurnRecallContext(
+    session: SessionRecord,
+    opts: CompilePerTurnRecallOptions,
+  ): CompiledPerTurnRecall {
+    if (!session || session.id.startsWith("ephem_")) {
+      return { xml: "", byteSize: 0, recalledMemories: [], recommendedSkills: [] };
+    }
+
+    const userPrompt = (opts.userPrompt ?? "").trim();
+    const recentError = (opts.recentError ?? "").trim();
+    const queryText = [userPrompt, recentError].filter(Boolean).join("\n").trim();
+    if (!queryText) {
+      return { xml: "", byteSize: 0, recalledMemories: [], recommendedSkills: [] };
+    }
+
+    const maxBytes = Math.max(
+      256,
+      Math.min(PER_TURN_RECALL_MAX_BYTES, Math.trunc(opts.maxBytes ?? PER_TURN_RECALL_MAX_BYTES)),
+    );
+    const wrapperBytes = Buffer.byteLength(TURN_RECALL_OPEN + TURN_RECALL_CLOSE, "utf-8");
+    const totalInnerBudget = Math.max(128, maxBytes - wrapperBytes);
+
+    const queryLower = queryText.toLowerCase();
+    const errorOrPrompt = recentError || userPrompt;
+    const queryTokens = new Set(tokenizeBilingualText(queryText).tokens);
+
+    const targetPathSet = new Set<string>();
+    for (const p of opts.targetPaths ?? []) {
+      const clean = p.trim();
+      if (clean) targetPathSet.add(clean);
+    }
+    for (const p of extractTargetPathsFromPrompt(userPrompt)) {
+      targetPathSet.add(p);
+    }
+    const targetPaths = [...targetPathSet];
+
+    // 1. Memory Auto-Recall (Top-3 high-confidence cards)
+    const visibleCards = this.listVisibleMemoryCardsForSession(session);
+    const candidateCards: Array<{ card: MemoryCardDetail; cardKey: string }> = [];
+    for (const card of visibleCards) {
+      const cardKey = buildMemoryCardStatKey(card.scope, card.scopeId, card.category, card.key);
+      if (this.isCardAlreadyInjected(opts.alreadyInjectedMemoryKeys, cardKey, card.updatedAt)) {
+        continue;
+      }
+      candidateCards.push({ card, cardKey });
+    }
+
+    const recalledMemories: RecalledMemoryEntry[] = [];
+    if (candidateCards.length > 0) {
+      const bm25Docs: KnowledgeSearchDocument[] = candidateCards.map(({ card, cardKey }) => ({
+        kind: "memory",
+        name: cardKey,
+        source: card.scope,
+        path: card.relativePath,
+        description: `${card.category}/${card.key} ${card.summary}`,
+        body: card.content,
+        ...(card.triggers ? { triggers: card.triggers } : {}),
+      }));
+      const bm25Hits = searchKnowledgeIndex(queryText, bm25Docs, {
+        limit: Math.min(candidateCards.length, 50),
+      });
+      const bm25ScoreByKey = new Map(bm25Hits.map((h) => [h.name, h.score]));
+
+      const scopeRank: Record<MemoryCardScope, number> = {
+        bot: 0,
+        project: 1,
+        pack: 2,
+        global: 3,
+      };
+      const normalizedStage = session.stageTag?.trim().toLowerCase() || null;
+
+      const scoredCards: RecalledMemoryEntry[] = [];
+      for (const { card, cardKey } of candidateCards) {
+        // Negative keywords hard-exclude the card
+        const negs = card.triggers?.negativeKeywords ?? [];
+        if (
+          negs.some((nk) => {
+            const clean = nk.trim().toLowerCase();
+            return clean.length > 0 && queryLower.includes(clean);
+          })
+        ) {
+          continue;
+        }
+
+        let score = bm25ScoreByKey.get(cardKey) ?? 0;
+        const reasons: string[] = [];
+        if (score >= 2.0) {
+          reasons.push("bm25");
+        }
+
+        // Trigger keywords
+        let kwMatches = 0;
+        for (const kw of card.triggers?.keywords ?? []) {
+          const clean = kw.trim().toLowerCase();
+          if (!clean) continue;
+          if (queryLower.includes(clean)) {
+            kwMatches += 1;
+          } else {
+            const kwToks = tokenizeBilingualText(clean).tokens;
+            if (kwToks.length > 0 && kwToks.every((t) => queryTokens.has(t))) {
+              kwMatches += 1;
+            }
+          }
+        }
+        if (kwMatches > 0) {
+          score += Math.min(13.5, kwMatches * 4.5);
+          reasons.push("keyword");
+        }
+
+        // Trigger commands
+        let cmdMatches = 0;
+        for (const cmd of card.triggers?.commands ?? []) {
+          const clean = cmd.trim().toLowerCase();
+          if (clean && queryLower.includes(clean)) {
+            cmdMatches += 1;
+          }
+        }
+        if (cmdMatches > 0) {
+          score += Math.min(10, cmdMatches * 5.0);
+          reasons.push("command");
+        }
+
+        // Trigger errorRegex
+        let regexMatched = false;
+        for (const pat of card.triggers?.errorRegex ?? []) {
+          const re = compileSafeRegex(pat, "i");
+          if (re && re.test(errorOrPrompt)) {
+            regexMatched = true;
+            break;
+          }
+        }
+        if (regexMatched) {
+          score += 8.0;
+          reasons.push("errorRegex");
+        }
+
+        // pathGlobs match
+        if (targetPaths.length > 0 && card.pathGlobs && card.pathGlobs.length > 0) {
+          let exact = false;
+          let matchedAny = false;
+          for (const glob of card.pathGlobs) {
+            if (targetPaths.some((tp) => matchesMemoryPathGlob(tp, glob))) {
+              matchedAny = true;
+              if (!/[*?[\]{}]/.test(glob)) exact = true;
+            }
+          }
+          if (matchedAny) {
+            score += exact ? 6.5 : 5.0;
+            reasons.push("pathGlob");
+          }
+        }
+
+        // stageTags boost (only amplifies cards that already have query/trigger/path signal)
+        if (
+          score > 0 &&
+          normalizedStage &&
+          card.stageTags &&
+          card.stageTags.includes(normalizedStage)
+        ) {
+          score += 2.0;
+          reasons.push(`stage:${normalizedStage}`);
+        }
+
+        if (score >= 3.2) {
+          scoredCards.push({
+            cardKey,
+            updatedAt: card.updatedAt,
+            card,
+            score: Math.round(score * 1000) / 1000,
+            reasons,
+          });
+        }
+      }
+
+      scoredCards.sort((a, b) => {
+        if (b.score !== a.score) return b.score - a.score;
+        const sr = scopeRank[a.card.scope] - scopeRank[b.card.scope];
+        if (sr !== 0) return sr;
+        const dt = b.card.updatedAt.localeCompare(a.card.updatedAt);
+        if (dt !== 0) return dt;
+        return a.cardKey.localeCompare(b.cardKey);
+      });
+
+      const topMemories = scoredCards.slice(0, PER_TURN_RECALL_MAX_MEMORIES);
+      for (const entry of topMemories) {
+        recalledMemories.push(entry);
+        if (opts.recordHits !== false) {
+          try {
+            this.ctx.orchestrator.recordMemoryCardHit({
+              scope: entry.card.scope,
+              scopeId: entry.card.scopeId,
+              category: entry.card.category,
+              key: entry.card.key,
+            });
+          } catch {
+            // Hit stats are best-effort
+          }
+        }
+      }
+    }
+
+    // 2. Skill Auto-Router (Top-1..2 high-confidence L3 skills)
+    const botTarget = this.ctx.services.knowledge.resolveSessionBotTarget(session.id);
+    const visibleSkills: SkillIndexEntry[] = this.ctx.knowledge.listSkillIndex(botTarget);
+    const recommendedSkills: RecommendedSkillEntry[] = [];
+    const inlineSkillBodies = new Map<string, string>();
+
+    if (visibleSkills.length > 0) {
+      const skillDocs: KnowledgeSearchDocument[] = visibleSkills.map((s) => ({
+        kind: "skill",
+        name: s.name,
+        source: s.source,
+        path: s.path,
+        description: s.description,
+        references: s.references ?? [],
+        ...(s.triggers ? { triggers: s.triggers } : {}),
+      }));
+      const bm25SkillHits = searchKnowledgeIndex(queryText, skillDocs, {
+        limit: Math.min(visibleSkills.length, 30),
+      });
+      const bm25BySkill = new Map(bm25SkillHits.map((h) => [h.name, h]));
+
+      const scoredSkills: Array<RecommendedSkillEntry & { hasExplicitTrigger: boolean }> = [];
+      for (const entry of visibleSkills) {
+        const trig = entry.triggers;
+        if (
+          trig?.negativeKeywords?.some((nk) => {
+            const clean = nk.trim().toLowerCase();
+            return clean.length > 0 && queryLower.includes(clean);
+          })
+        ) {
+          continue;
+        }
+
+        const bm25Hit = bm25BySkill.get(entry.name);
+        let score = bm25Hit?.score ?? 0;
+        const reasonParts: string[] = [];
+        let hasExplicitTrigger = false;
+
+        if (trig?.keywords?.length) {
+          const matchedKws: string[] = [];
+          for (const kw of trig.keywords) {
+            const clean = kw.trim().toLowerCase();
+            if (!clean) continue;
+            if (queryLower.includes(clean)) {
+              matchedKws.push(kw);
+            } else {
+              const kwToks = tokenizeBilingualText(clean).tokens;
+              if (kwToks.length > 0 && kwToks.every((t) => queryTokens.has(t))) {
+                matchedKws.push(kw);
+              }
+            }
+          }
+          if (matchedKws.length > 0) {
+            score += Math.min(15, matchedKws.length * 5.0);
+            hasExplicitTrigger = true;
+            reasonParts.push(`matched keyword "${matchedKws[0]}"`);
+          }
+        }
+
+        if (trig?.commands?.length) {
+          const matchedCmd = trig.commands.find((c) => {
+            const clean = c.trim().toLowerCase();
+            return clean.length > 0 && queryLower.includes(clean);
+          });
+          if (matchedCmd) {
+            score += 6.0;
+            hasExplicitTrigger = true;
+            reasonParts.push(`matched command "${matchedCmd}"`);
+          }
+        }
+
+        if (trig?.fileGlobs?.length && targetPaths.length > 0) {
+          const matchedGlob = trig.fileGlobs.find((g) =>
+            targetPaths.some((tp) => matchesMemoryPathGlob(tp, g)),
+          );
+          if (matchedGlob) {
+            score += 5.0;
+            hasExplicitTrigger = true;
+            reasonParts.push(`matched fileGlob "${matchedGlob}"`);
+          }
+        }
+
+        if (trig?.errorPatterns?.length) {
+          const matchedPat = trig.errorPatterns.find((p) => {
+            const re = compileSafeRegex(p, "i");
+            return Boolean(re && re.test(errorOrPrompt));
+          });
+          if (matchedPat) {
+            score += 8.0;
+            hasExplicitTrigger = true;
+            reasonParts.push(`matched error pattern`);
+          }
+        }
+
+        if (reasonParts.length === 0 && bm25Hit && bm25Hit.score >= 4.5) {
+          const descPreview =
+            entry.description.length > 96
+              ? `${entry.description.slice(0, 93)}...`
+              : entry.description;
+          reasonParts.push(descPreview);
+        }
+
+        if (score >= 4.5 && reasonParts.length > 0) {
+          const injectMode: SkillInjectMode = trig?.injectMode ?? "hint";
+          scoredSkills.push({
+            name: entry.name,
+            injectMode,
+            score: Math.round(score * 1000) / 1000,
+            reason: reasonParts.join("; "),
+            ...(bm25Hit?.matchedReferences?.[0]
+              ? { matchedReference: bm25Hit.matchedReferences[0] }
+              : {}),
+            hasExplicitTrigger,
+          });
+        }
+      }
+
+      scoredSkills.sort((a, b) => b.score - a.score || a.name.localeCompare(b.name));
+      for (const item of scoredSkills.slice(0, PER_TURN_RECALL_MAX_SKILLS)) {
+        if (
+          (item.injectMode === "summary" || item.injectMode === "full") &&
+          (item.score >= 6.5 || item.hasExplicitTrigger)
+        ) {
+          try {
+            const loaded = this.ctx.knowledge.loadSkill(item.name, botTarget);
+            if (loaded?.body?.trim()) {
+              inlineSkillBodies.set(
+                item.name,
+                clipTextBlock(loaded.body, PER_TURN_SKILL_INLINE_MAX_BYTES),
+              );
+            }
+          } catch {
+            // Fall back to hint mode if skill load fails
+          }
+        }
+        const { hasExplicitTrigger: _flag, ...pubItem } = item;
+        recommendedSkills.push(pubItem);
+      }
+    }
+
+    if (recalledMemories.length === 0 && recommendedSkills.length === 0) {
+      return { xml: "", byteSize: 0, recalledMemories: [], recommendedSkills: [] };
+    }
+
+    // 3. Budgeted section assembly (<= 2560 UTF-8 bytes) with mandatory final secret redaction
+    const sections: string[] = [];
+    const hasBoth = recalledMemories.length > 0 && recommendedSkills.length > 0;
+    const memBudget = hasBoth ? Math.floor(totalInnerBudget * 0.58) : totalInnerBudget;
+    const memBlock = this.renderRecalledMemoriesSection(recalledMemories, memBudget);
+    let usedInner = 0;
+    if (memBlock) {
+      sections.push(memBlock);
+      usedInner += Buffer.byteLength(memBlock, "utf-8");
+    }
+
+    const skillRemaining = totalInnerBudget - usedInner - (sections.length > 0 ? 1 : 0);
+    const skillBlock = this.renderRecommendedSkillsSection(
+      recommendedSkills,
+      inlineSkillBodies,
+      skillRemaining,
+    );
+    if (skillBlock) {
+      sections.push(skillBlock);
+    }
+
+    if (sections.length === 0) {
+      return { xml: "", byteSize: 0, recalledMemories: [], recommendedSkills: [] };
+    }
+
+    let innerBody = redactAllSecrets(sections.join("\n"));
+    if (Buffer.byteLength(innerBody, "utf-8") > totalInnerBudget) {
+      innerBody = clipTextBlock(innerBody, totalInnerBudget);
+    }
+    const xml = `${TURN_RECALL_OPEN}${innerBody}${TURN_RECALL_CLOSE}`;
+    return {
+      xml,
+      byteSize: Buffer.byteLength(xml, "utf-8"),
+      recalledMemories,
+      recommendedSkills,
+    };
+  }
+
+  /**
+   * Mid-Turn Reactive Pitfall Interceptor (< 2ms, 0-LLM):
+   * Matches a failing `tool_result` (redacted) against visible `pitfall` memory cards via
+   * `triggers.errorRegex` or strong BM25 error-signature match, and queues a compact one-shot hint
+   * into `ctx.pendingPitfallHints` for automatic drainage into the next turn's `ephemeralContext`.
+   */
+  public interceptToolErrorPitfall(
+    sessionId: string,
+    toolOutput: string,
+    toolName?: string,
+  ): InterceptedPitfallHint | null {
+    if (!sessionId || sessionId.startsWith("ephem_")) return null;
+    const rawTrimmed = toolOutput.trim();
+    if (!rawTrimmed) return null;
+    if (isIntentionalCancellationError(rawTrimmed)) return null;
+
+    const session = this.ctx.orchestrator.getSession(sessionId);
+    if (!session) return null;
+
+    const redactedError = redactAllSecrets(rawTrimmed).slice(0, 1200);
+    if (!redactedError.trim()) return null;
+    const errorLower = redactedError.toLowerCase();
+
+    const hintedSet = this.ctx.hintedPitfallKeysBySession.get(sessionId);
+    const pitfallCards = this.listVisibleMemoryCardsForSession(session, "pitfall");
+    if (pitfallCards.length === 0) return null;
+
+    const eligible: Array<{ card: MemoryCardDetail; cardKey: string }> = [];
+    for (const card of pitfallCards) {
+      const cardKey = buildMemoryCardStatKey(card.scope, card.scopeId, card.category, card.key);
+      if (hintedSet?.has(cardKey)) continue;
+      const negs = card.triggers?.negativeKeywords ?? [];
+      if (
+        negs.some((nk) => {
+          const clean = nk.trim().toLowerCase();
+          return clean.length > 0 && errorLower.includes(clean);
+        })
+      ) {
+        continue;
+      }
+      eligible.push({ card, cardKey });
+    }
+    if (eligible.length === 0) return null;
+
+    // 1. Fast regex match via triggers.errorRegex (highest priority)
+    let matched: { card: MemoryCardDetail; cardKey: string; score: number } | null = null;
+    for (const item of eligible) {
+      for (const pat of item.card.triggers?.errorRegex ?? []) {
+        const re = compileSafeRegex(pat, "i");
+        if (re && re.test(redactedError)) {
+          matched = { ...item, score: 100 };
+          break;
+        }
+      }
+      if (matched) break;
+    }
+
+    // 2. Fallback: strong BM25 error-signature match against pitfall cards
+    if (!matched) {
+      const queryInput = [toolName?.trim() ?? "", redactedError.slice(0, 500)]
+        .filter(Boolean)
+        .join(" ");
+      const docs: KnowledgeSearchDocument[] = eligible.map(({ card, cardKey }) => ({
+        kind: "memory",
+        name: cardKey,
+        source: card.scope,
+        description: `${card.key} ${card.summary}`,
+        body: card.content,
+        ...(card.triggers ? { triggers: card.triggers } : {}),
+      }));
+      const hits = searchKnowledgeIndex(queryInput, docs, { limit: 1 });
+      const top = hits[0];
+      if (top && top.score >= 6.0 && top.matchedTerms.length >= 2) {
+        const found = eligible.find((e) => e.cardKey === top.name);
+        if (found) {
+          matched = { ...found, score: top.score };
+        }
+      }
+    }
+
+    if (!matched) return null;
+
+    const { card, cardKey } = matched;
+    const scopeRef = card.scope === "pack" && card.scopeId ? `pack:${card.scopeId}` : card.scope;
+    const safeSummary = redactAllSecrets(card.summary).replace(/\s+/g, " ").trim();
+    const compactFix = clipTextBlock(
+      redactAllSecrets(card.content).replace(/\s+/g, " ").trim(),
+      200,
+    );
+    const hintLine = redactAllSecrets(
+      compactFix && compactFix.toLowerCase() !== safeSummary.toLowerCase()
+        ? `[KNOWN_PITFALL_HINT: ${scopeRef}:${card.category}/${card.key}] ${safeSummary} — ${compactFix}`
+        : `[KNOWN_PITFALL_HINT: ${scopeRef}:${card.category}/${card.key}] ${safeSummary}`,
+    );
+
+    let sessionHinted = this.ctx.hintedPitfallKeysBySession.get(sessionId);
+    if (!sessionHinted) {
+      sessionHinted = new Set<string>();
+      this.ctx.hintedPitfallKeysBySession.set(sessionId, sessionHinted);
+    }
+    sessionHinted.add(cardKey);
+
+    let pending = this.ctx.pendingPitfallHints.get(sessionId);
+    if (!pending) {
+      pending = [];
+      this.ctx.pendingPitfallHints.set(sessionId, pending);
+    }
+    if (pending.length >= PITFALL_HINTS_MAX_PENDING) {
+      pending.shift();
+    }
+    pending.push(hintLine);
+    this.pitfallHintsQueuedCount += 1;
+
+    try {
+      this.ctx.orchestrator.recordMemoryCardHit({
+        scope: card.scope,
+        scopeId: card.scopeId,
+        category: card.category,
+        key: card.key,
+      });
+    } catch {
+      // Hit stat recording is best-effort
+    }
+
+    this.ctx.broadcastUi({
+      scope: "ephemeral",
+      event: {
+        kind: "pitfall_hint_queued",
+        sessionId,
+        cardKey,
+        scope: card.scope,
+        key: card.key,
+        createdAt: Date.now(),
+      },
+    });
+
+    return {
+      cardKey,
+      scope: card.scope,
+      scopeId: card.scopeId,
+      category: "pitfall",
+      key: card.key,
+      hintLine,
+    };
+  }
+
+  /**
+   * Drains queued one-shot pitfall hints for `sessionId` into a compact, secret-redacted
+   * `<known_pitfall_hints>` block for injection into the next turn's `ephemeralContext`.
+   */
+  public drainPendingPitfallHintsXml(sessionId: string): {
+    xml: string;
+    drainedHints: string[];
+  } {
+    const pending = this.ctx.pendingPitfallHints.get(sessionId);
+    if (!pending || pending.length === 0) {
+      return { xml: "", drainedHints: [] };
+    }
+    const drainedHints = [...pending];
+    this.ctx.pendingPitfallHints.delete(sessionId);
+    this.pitfallHintsDrainedCount += drainedHints.length;
+
+    const wrapperBytes = Buffer.byteLength(PITFALL_HINTS_OPEN + PITFALL_HINTS_CLOSE, "utf-8");
+    const innerBudget = Math.max(128, PITFALL_HINTS_MAX_BYTES - wrapperBytes);
+    const body = clipTextBlock(
+      redactAllSecrets(drainedHints.map((h) => `- ${h}`).join("\n")),
+      innerBudget,
+    );
+    if (!body) {
+      return { xml: "", drainedHints };
+    }
+    return {
+      xml: `${PITFALL_HINTS_OPEN}${body}${PITFALL_HINTS_CLOSE}`,
+      drainedHints,
     };
   }
 }

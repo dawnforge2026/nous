@@ -387,9 +387,12 @@ export {
   type UpdateExternalDelegationResult,
 } from "./orchestrator/external-delegations.js";
 export {
+  parseHistorySearchQuery,
   type GlobalSearchEntityType,
   type GlobalSearchHit,
   type GlobalSearchOptions,
+  type ParsedHistoryQueryTerm,
+  type ParsedHistorySearchQuery,
 } from "./orchestrator/history-search.js";
 export {
   DEFAULT_SYNC_CHANGELOG_MAX_AGE_MS,

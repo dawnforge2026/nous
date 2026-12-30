@@ -495,6 +495,7 @@ export class KnowledgeRegistry {
   private resolveTargetMemorySlugs(target?: BotKnowledgeTarget): {
     botSlug: string | null;
     projectSlug: string | null;
+    packSlugs: string[];
   } {
     const botSlug = target?.slug
       ? assertSafeBotSlug(target.slug)
@@ -510,7 +511,15 @@ export class KnowledgeRegistry {
         : target?.projectId?.trim()
           ? toProjectSlug(target.projectId)
           : null;
-    return { botSlug, projectSlug };
+    const packSlugs = [
+      ...new Set(
+        (target?.skillPacks ?? [])
+          .map((p) => p.trim())
+          .filter(Boolean)
+          .map((p) => toBotSlug(p)),
+      ),
+    ];
+    return { botSlug, projectSlug, packSlugs };
   }
 
   /**
@@ -1355,20 +1364,25 @@ export class KnowledgeRegistry {
   }
 
   /**
-   * Bilingual token-scored search across visible skills (name, description, headings, references, body)
-   * and invariants (id, rule) for `target`.
+   * Calibrated bilingual BM25 search across visible skills (name, description, headings, references, body, triggers),
+   * invariants (id, rule), and L4 bounded memory cards (bot, project, pack, global).
+   * When `opts.scopeAll` is true (L1/L2 `scope="all"`), searches across ALL projects, ALL packs,
+   * ALL bots' memory cards, global memory, and all global/external/bot skills.
    */
   public searchKnowledgeIndex(
     query: string,
     target?: BotKnowledgeTarget,
-    opts?: { limit?: number },
+    opts?: { limit?: number; scopeAll?: boolean },
   ): KnowledgeSearchHit[] {
     const docs: KnowledgeSearchDocument[] = [];
-    const skillEntries = this.listSkillIndex(target);
+    const seenSkillNames = new Set<string>();
 
-    for (const entry of skillEntries) {
-      const loaded = this.loadSkill(entry.name, target);
+    const pushSkillEntry = (entry: SkillIndexEntry, loadTarget?: BotKnowledgeTarget) => {
+      if (seenSkillNames.has(entry.name)) return;
+      seenSkillNames.add(entry.name);
+      const loaded = this.loadSkill(entry.name, loadTarget);
       const body = loaded?.body ?? "";
+      const triggers = loaded?.triggers ?? entry.triggers;
       docs.push({
         kind: "skill",
         name: entry.name,
@@ -1378,47 +1392,112 @@ export class KnowledgeRegistry {
         headings: body ? extractMarkdownHeadings(body) : [],
         references: loaded?.references ?? entry.references ?? [],
         body,
+        ...(triggers ? { triggers } : {}),
       });
+    };
+
+    if (opts?.scopeAll) {
+      // Include all global + external skills first, plus any per-bot private skills
+      for (const entry of this.listSkillIndex(undefined)) {
+        pushSkillEntry(entry, undefined);
+      }
+      const botsRoot = join(this.rootDir, "bots");
+      const botsStat = safeLstat(botsRoot);
+      if (botsStat && !botsStat.isSymbolicLink() && botsStat.isDirectory()) {
+        for (const ent of readdirSync(botsRoot, { withFileTypes: true }).sort((a, b) =>
+          a.name.localeCompare(b.name),
+        )) {
+          if (ent.name.startsWith(".") || !SAFE_BOT_SLUG_RE.test(ent.name)) continue;
+          const botTarget: BotKnowledgeTarget = { slug: ent.name };
+          const botSkillsDir = join(botsRoot, ent.name, "skills");
+          for (const entry of listSkillsInDir(botSkillsDir, "bot", `bots/${ent.name}/skills`)) {
+            pushSkillEntry(entry, botTarget);
+          }
+        }
+      }
+    } else {
+      for (const entry of this.listSkillIndex(target)) {
+        pushSkillEntry(entry, target);
+      }
     }
 
-    const { entries: invariants } = this.readInvariants(target);
-    for (const inv of invariants) {
-      docs.push({
-        kind: "invariant",
-        name: inv.id,
-        source: "global",
-        description: inv.rule,
-        body: inv.rule,
-      });
+    const seenInvariants = new Set<string>();
+    const pushInvariants = (entries: readonly InvariantEntry[], source: "global" | "bot") => {
+      for (const inv of entries) {
+        const key = `${source}:${inv.id}`;
+        if (seenInvariants.has(key)) continue;
+        seenInvariants.add(key);
+        docs.push({
+          kind: "invariant",
+          name: inv.id,
+          source,
+          description: inv.rule,
+          body: inv.rule,
+        });
+      }
+    };
+
+    if (opts?.scopeAll) {
+      pushInvariants(this.readInvariants(undefined).entries, "global");
+      const botsRoot = join(this.rootDir, "bots");
+      const botsStat = safeLstat(botsRoot);
+      if (botsStat && !botsStat.isSymbolicLink() && botsStat.isDirectory()) {
+        for (const ent of readdirSync(botsRoot, { withFileTypes: true }).sort((a, b) =>
+          a.name.localeCompare(b.name),
+        )) {
+          if (ent.name.startsWith(".") || !SAFE_BOT_SLUG_RE.test(ent.name)) continue;
+          pushInvariants(this.readInvariants({ slug: ent.name }).entries, "bot");
+        }
+      }
+    } else {
+      pushInvariants(this.readInvariants(target).entries, "global");
     }
 
     if (this.memoryEnabled) {
-      const memSlugs = this.resolveTargetMemorySlugs(target);
-      const memoryCards: MemoryCardDetail[] = [];
-      if (memSlugs.botSlug) {
-        memoryCards.push(
-          ...this.memory.listCards({
-            scope: "bot",
-            botSlug: memSlugs.botSlug,
-            includeExpired: false,
-          }),
-        );
-      }
-      if (memSlugs.projectSlug) {
-        memoryCards.push(
-          ...this.memory.listCards({
-            scope: "project",
-            projectSlug: memSlugs.projectSlug,
-            includeExpired: false,
-          }),
-        );
-      }
-      memoryCards.push(
-        ...this.memory.listCards({
-          scope: "global",
+      let memoryCards: MemoryCardDetail[];
+      if (opts?.scopeAll) {
+        memoryCards = this.memory.listCards({
+          scope: "all",
           includeExpired: false,
-        }),
-      );
+        });
+      } else {
+        const memSlugs = this.resolveTargetMemorySlugs(target);
+        memoryCards = [];
+        if (memSlugs.botSlug) {
+          memoryCards.push(
+            ...this.memory.listCards({
+              scope: "bot",
+              botSlug: memSlugs.botSlug,
+              includeExpired: false,
+            }),
+          );
+        }
+        if (memSlugs.projectSlug) {
+          memoryCards.push(
+            ...this.memory.listCards({
+              scope: "project",
+              projectSlug: memSlugs.projectSlug,
+              includeExpired: false,
+            }),
+          );
+        }
+        if (memSlugs.packSlugs.length > 0) {
+          memoryCards.push(
+            ...this.memory.listCards({
+              scope: "pack",
+              packSlugs: memSlugs.packSlugs,
+              includeExpired: false,
+            }),
+          );
+        }
+        memoryCards.push(
+          ...this.memory.listCards({
+            scope: "global",
+            includeExpired: false,
+          }),
+        );
+      }
+
       for (const card of memoryCards) {
         docs.push({
           kind: "memory",
@@ -1428,6 +1507,7 @@ export class KnowledgeRegistry {
           description: card.summary,
           headings: card.content ? extractMarkdownHeadings(card.content) : [],
           body: card.content,
+          ...(card.triggers ? { triggers: card.triggers } : {}),
         });
       }
     }

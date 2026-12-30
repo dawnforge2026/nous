@@ -934,6 +934,9 @@ export class TurnLifecycleService implements TurnLifecycleServiceFacade {
     this.ctx.sessionLastCwd.delete(sessionId);
     this.ctx.sessionBriefHashes.delete(sessionId);
     this.ctx.sessionKnowledgeHashes.delete(sessionId);
+    this.ctx.injectedMemoryKeys.delete(sessionId);
+    this.ctx.pendingPitfallHints.delete(sessionId);
+    this.ctx.hintedPitfallKeysBySession.delete(sessionId);
     this.ctx.toolCallCategoriesBySession.delete(sessionId);
     this.toolCallNamesBySession.delete(sessionId);
     this.ctx.services.outboxAndEvents.clearLiveThinkingSnapshot(sessionId);

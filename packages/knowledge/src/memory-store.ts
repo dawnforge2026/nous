@@ -15,14 +15,18 @@ import { runGit } from "@nous/git-workspace";
 import {
   DEFAULT_MEMORY_QUOTAS,
   isSafeMemoryPathGlob,
+  isSafeRegexPattern,
   MEMORY_CARD_CATEGORIES,
   MEMORY_CARD_DEFAULT_STALE_DAYS,
   MEMORY_CARD_MAX_BODY_BYTES,
+  MEMORY_CARD_MAX_ERROR_REGEX,
   MEMORY_CARD_MAX_PATH_GLOBS,
   MEMORY_CARD_MAX_STAGE_TAGS,
   MEMORY_CARD_MAX_SUMMARY_CHARS,
+  MEMORY_CARD_MAX_TRIGGER_ITEMS,
   MEMORY_CARD_SCOPES,
   MEMORY_CARD_STAGE_TAG_REGEX,
+  MEMORY_CARD_TRIGGER_MAX_CHARS,
   MEMORY_L4_INDEX_MAX_BYTES,
   MemoryCardCategorySchema,
   MemoryCardKeyRegex,
@@ -33,6 +37,7 @@ import {
   type MemoryCardDetail,
   type MemoryCardRecord,
   type MemoryCardScope,
+  type MemoryCardTriggers,
   type MemoryQuotasConfig,
   type MemoryQuotasSnapshot,
 } from "@nous/protocol";
@@ -74,6 +79,8 @@ export interface MemoryCardUpsertParams extends MemoryCardLocation {
   verifiedAt?: string;
   updatedAt?: string;
   sourceSession?: string | null;
+  pinned?: boolean;
+  triggers?: MemoryCardTriggers;
   pathGlobs?: string[];
   stageTags?: string[];
   commitMessage?: string;
@@ -87,6 +94,8 @@ export interface MemoryCardDeleteParams extends MemoryCardLocation {
 export interface MemoryCardListFilter {
   scope?: "all" | MemoryCardScope;
   projectSlug?: string | null;
+  packSlug?: string | null;
+  packSlugs?: readonly string[] | null;
   botSlug?: string | null;
   category?: MemoryCardCategory;
   includeExpired?: boolean;
@@ -102,6 +111,8 @@ export interface ParsedMemoryCardFrontmatter {
   verifiedAt: string;
   ttlDays: number | null;
   sourceSession: string | null;
+  pinned?: boolean;
+  triggers?: MemoryCardTriggers;
   pathGlobs?: string[];
   stageTags?: string[];
   content: string;
@@ -117,6 +128,7 @@ export interface SelectedMemoryCardMatch {
 
 export interface SelectRelevantMemoryCardsParams {
   projectSlug?: string | null;
+  packSlugs?: readonly string[] | null;
   botSlug?: string | null;
   stageTag?: string | null;
   targetPaths?: readonly string[];
@@ -204,7 +216,7 @@ export function toProjectSlug(raw: string): string {
   return `proj_${hash}`;
 }
 
-export function assertSafeMemoryScopeSlug(slug: string, scope: "project" | "bot"): string {
+export function assertSafeMemoryScopeSlug(slug: string, scope: "project" | "pack" | "bot"): string {
   const trimmed = slug.trim();
   if (!SAFE_SCOPE_SLUG_RE.test(trimmed)) {
     throw new KnowledgeGuardError(
@@ -293,6 +305,165 @@ export function computeMemoryCardStatus(params: {
   const isStale = ageDays > staleThreshold;
 
   return { expiresAt, isExpired, isStale, ageDays };
+}
+
+/**
+ * Validates and deduplicates optional `triggers` frontmatter metadata on memory cards.
+ * Rejects invalid or catastrophic regexes in strict mode; skips invalid entries in non-strict mode.
+ */
+export function normalizeMemoryTriggers(
+  raw: unknown,
+  opts: { strict?: boolean } = {},
+): MemoryCardTriggers | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (typeof raw !== "object" || Array.isArray(raw)) {
+    if (opts.strict) {
+      throw new KnowledgeGuardError(
+        "INVALID_MEMORY_FRONTMATTER",
+        "Memory card triggers must be a key-value object.",
+      );
+    }
+    return undefined;
+  }
+
+  const obj = raw as Record<string, unknown>;
+  const normalizeList = (
+    fieldVal: unknown,
+    fieldName: string,
+    maxItems: number,
+    maxChars: number,
+  ): string[] | undefined => {
+    if (fieldVal === undefined || fieldVal === null) return undefined;
+    if (!Array.isArray(fieldVal)) {
+      if (opts.strict) {
+        throw new KnowledgeGuardError(
+          "INVALID_MEMORY_FRONTMATTER",
+          `Memory card triggers.${fieldName} must be an array of strings.`,
+        );
+      }
+      return undefined;
+    }
+    const out: string[] = [];
+    const seen = new Set<string>();
+    for (const item of fieldVal) {
+      if (typeof item !== "string") {
+        if (opts.strict) {
+          throw new KnowledgeGuardError(
+            "INVALID_MEMORY_FRONTMATTER",
+            `Each triggers.${fieldName} entry must be a string.`,
+          );
+        }
+        continue;
+      }
+      const trimmed = item.trim();
+      if (!trimmed) continue;
+      if (trimmed.length > maxChars) {
+        if (opts.strict) {
+          throw new KnowledgeGuardError(
+            "INVALID_MEMORY_FRONTMATTER",
+            `Memory card triggers.${fieldName} entry exceeds maximum length of ${maxChars} chars.`,
+          );
+        }
+        continue;
+      }
+      const dedupKey = trimmed.toLowerCase();
+      if (seen.has(dedupKey)) continue;
+      seen.add(dedupKey);
+      out.push(trimmed);
+      if (out.length > maxItems) {
+        if (opts.strict) {
+          throw new KnowledgeGuardError(
+            "INVALID_MEMORY_FRONTMATTER",
+            `Memory card triggers.${fieldName} count exceeds maximum of ${maxItems}.`,
+          );
+        }
+        out.length = maxItems;
+        break;
+      }
+    }
+    return out.length > 0 ? out : undefined;
+  };
+
+  const keywords = normalizeList(
+    obj.keywords,
+    "keywords",
+    MEMORY_CARD_MAX_TRIGGER_ITEMS,
+    MEMORY_CARD_TRIGGER_MAX_CHARS,
+  );
+  const commands = normalizeList(
+    obj.commands,
+    "commands",
+    MEMORY_CARD_MAX_TRIGGER_ITEMS,
+    MEMORY_CARD_TRIGGER_MAX_CHARS,
+  );
+  const negativeKeywords = normalizeList(
+    obj.negativeKeywords ?? obj.negative_keywords,
+    "negativeKeywords",
+    MEMORY_CARD_MAX_TRIGGER_ITEMS,
+    MEMORY_CARD_TRIGGER_MAX_CHARS,
+  );
+
+  let errorRegex: string[] | undefined;
+  const rawErrorRegex = obj.errorRegex ?? obj.error_regex;
+  if (rawErrorRegex !== undefined && rawErrorRegex !== null) {
+    if (!Array.isArray(rawErrorRegex)) {
+      if (opts.strict) {
+        throw new KnowledgeGuardError(
+          "INVALID_MEMORY_FRONTMATTER",
+          "Memory card triggers.errorRegex must be an array of regex strings.",
+        );
+      }
+    } else {
+      const valid: string[] = [];
+      const seen = new Set<string>();
+      for (const item of rawErrorRegex) {
+        if (typeof item !== "string") {
+          if (opts.strict) {
+            throw new KnowledgeGuardError(
+              "INVALID_MEMORY_FRONTMATTER",
+              "Each triggers.errorRegex entry must be a string.",
+            );
+          }
+          continue;
+        }
+        const trimmed = item.trim();
+        if (!trimmed) continue;
+        if (!isSafeRegexPattern(trimmed)) {
+          if (opts.strict) {
+            throw new KnowledgeGuardError(
+              "INVALID_MEMORY_FRONTMATTER",
+              `Invalid or unsafe triggers.errorRegex pattern "${item}".`,
+            );
+          }
+          continue;
+        }
+        if (seen.has(trimmed)) continue;
+        seen.add(trimmed);
+        valid.push(trimmed);
+        if (valid.length > MEMORY_CARD_MAX_ERROR_REGEX) {
+          if (opts.strict) {
+            throw new KnowledgeGuardError(
+              "INVALID_MEMORY_FRONTMATTER",
+              `Memory card triggers.errorRegex count exceeds maximum of ${MEMORY_CARD_MAX_ERROR_REGEX}.`,
+            );
+          }
+          valid.length = MEMORY_CARD_MAX_ERROR_REGEX;
+          break;
+        }
+      }
+      if (valid.length > 0) errorRegex = valid;
+    }
+  }
+
+  if (!keywords && !errorRegex && !commands && !negativeKeywords) {
+    return undefined;
+  }
+  return {
+    ...(keywords ? { keywords } : {}),
+    ...(errorRegex ? { errorRegex } : {}),
+    ...(commands ? { commands } : {}),
+    ...(negativeKeywords ? { negativeKeywords } : {}),
+  };
 }
 
 /**
@@ -508,6 +679,12 @@ function scoreCardScopeCategory(scope: MemoryCardScope, category: MemoryCardCate
     if (category === "env") return 35;
     return 12;
   }
+  if (scope === "pack") {
+    if (category === "pitfall") return 60;
+    if (category === "map") return 55;
+    if (category === "env") return 30;
+    return 12;
+  }
   if (category === "pitfall") return 50;
   if (category === "map") return 30;
   if (category === "env") return 25;
@@ -541,12 +718,18 @@ export function selectRelevantMemoryCards(
     params.categories && params.categories.length > 0 ? new Set(params.categories) : null;
 
   let candidates: MemoryCardDetail[];
+  const allowedPackSlugs = params.packSlugs
+    ? new Set(params.packSlugs.map((s) => s.trim()).filter(Boolean))
+    : null;
   if (params.cards) {
     candidates = params.cards.filter((c) => {
       if (c.isExpired) return false;
       if (c.scope === "project") {
         if (!params.projectSlug?.trim()) return false;
         if (c.scopeId !== params.projectSlug.trim()) return false;
+      } else if (c.scope === "pack") {
+        if (!allowedPackSlugs || allowedPackSlugs.size === 0) return false;
+        if (!c.scopeId || !allowedPackSlugs.has(c.scopeId)) return false;
       } else if (c.scope === "bot") {
         if (!params.botSlug?.trim()) return false;
         if (c.scopeId !== params.botSlug.trim()) return false;
@@ -564,6 +747,17 @@ export function selectRelevantMemoryCards(
         ...store.listCards({
           scope: "project",
           projectSlug: params.projectSlug.trim(),
+          includeExpired: false,
+          now: params.now,
+          staleDays: params.staleDays,
+        }),
+      );
+    }
+    if (allowedPackSlugs && allowedPackSlugs.size > 0) {
+      candidates.push(
+        ...store.listCards({
+          scope: "pack",
+          packSlugs: [...allowedPackSlugs],
           includeExpired: false,
           now: params.now,
           staleDays: params.staleDays,
@@ -693,6 +887,8 @@ export function serializeMemoryCardMarkdown(input: {
   verifiedAt: string;
   ttlDays?: number | null;
   sourceSession?: string | null;
+  pinned?: boolean;
+  triggers?: MemoryCardTriggers;
   pathGlobs?: string[];
   stageTags?: string[];
   content: string;
@@ -701,6 +897,8 @@ export function serializeMemoryCardMarkdown(input: {
   byteSize: number;
   normalizedContent: string;
   normalizedSummary: string;
+  normalizedPinned?: boolean;
+  normalizedTriggers?: MemoryCardTriggers;
   normalizedPathGlobs?: string[];
   normalizedStageTags?: string[];
 } {
@@ -758,11 +956,24 @@ export function serializeMemoryCardMarkdown(input: {
     );
   }
 
+  const normalizedPinned = input.pinned === true ? true : undefined;
+  const normalizedTriggers = normalizeMemoryTriggers(input.triggers, { strict: true });
   const normalizedPathGlobs = normalizeMemoryPathGlobs(input.pathGlobs, { strict: true });
   const normalizedStageTags = normalizeMemoryStageTags(input.stageTags, { strict: true });
 
   assertNoSecrets(normalizedSummary);
   assertNoSecrets(normalizedContent);
+
+  const fmTriggers = normalizedTriggers
+    ? {
+        ...(normalizedTriggers.keywords ? { keywords: normalizedTriggers.keywords } : {}),
+        ...(normalizedTriggers.errorRegex ? { error_regex: normalizedTriggers.errorRegex } : {}),
+        ...(normalizedTriggers.commands ? { commands: normalizedTriggers.commands } : {}),
+        ...(normalizedTriggers.negativeKeywords
+          ? { negative_keywords: normalizedTriggers.negativeKeywords }
+          : {}),
+      }
+    : undefined;
 
   const fmObj: Record<string, unknown> = {
     key,
@@ -772,6 +983,8 @@ export function serializeMemoryCardMarkdown(input: {
     verified_at: input.verifiedAt,
     ...(ttlDays !== null ? { ttl_days: ttlDays } : {}),
     ...(input.sourceSession?.trim() ? { source_session: input.sourceSession.trim() } : {}),
+    ...(normalizedPinned ? { pinned: true } : {}),
+    ...(fmTriggers ? { triggers: fmTriggers } : {}),
     ...(normalizedPathGlobs ? { path_globs: normalizedPathGlobs } : {}),
     ...(normalizedStageTags ? { stage_tags: normalizedStageTags } : {}),
   };
@@ -785,6 +998,8 @@ export function serializeMemoryCardMarkdown(input: {
     byteSize,
     normalizedContent,
     normalizedSummary,
+    ...(normalizedPinned ? { normalizedPinned } : {}),
+    ...(normalizedTriggers ? { normalizedTriggers } : {}),
     ...(normalizedPathGlobs ? { normalizedPathGlobs } : {}),
     ...(normalizedStageTags ? { normalizedStageTags } : {}),
   };
@@ -865,6 +1080,12 @@ export function parseMemoryCardMarkdown(
       ? rawSourceSession.trim()
       : null;
 
+  const pinned = meta.pinned === true ? true : undefined;
+  const triggers =
+    meta.triggers !== undefined
+      ? normalizeMemoryTriggers(meta.triggers, { strict: false })
+      : undefined;
+
   const rawPathGlobs = meta.path_globs ?? meta.pathGlobs;
   const pathGlobs = Array.isArray(rawPathGlobs)
     ? normalizeMemoryPathGlobs(rawPathGlobs, { strict: false })
@@ -886,6 +1107,8 @@ export function parseMemoryCardMarkdown(
     verifiedAt,
     ttlDays,
     sourceSession,
+    ...(pinned ? { pinned } : {}),
+    ...(triggers ? { triggers } : {}),
     ...(pathGlobs ? { pathGlobs } : {}),
     ...(stageTags ? { stageTags } : {}),
     content,
@@ -1138,6 +1361,15 @@ export class MemoryStore {
       }
       scopeSlug = assertSafeMemoryScopeSlug(loc.scopeSlug, "project");
       relativePath = `projects/${scopeSlug}/memory/${category}/${key}.md`;
+    } else if (scope === "pack") {
+      if (!loc.scopeSlug?.trim()) {
+        throw new KnowledgeGuardError(
+          "INVALID_MEMORY_SCOPE",
+          "Pack memory cards require a non-empty pack slug.",
+        );
+      }
+      scopeSlug = assertSafeMemoryScopeSlug(loc.scopeSlug, "pack");
+      relativePath = `packs/${scopeSlug}/memory/${category}/${key}.md`;
     } else {
       if (!loc.scopeSlug?.trim()) {
         throw new KnowledgeGuardError(
@@ -1239,6 +1471,8 @@ export class MemoryStore {
             byteSize: parsed.byteSize,
             hitCount: 0,
             lastHitAt: null,
+            ...(parsed.pinned ? { pinned: parsed.pinned } : {}),
+            ...(parsed.triggers ? { triggers: parsed.triggers } : {}),
             ...(parsed.pathGlobs ? { pathGlobs: parsed.pathGlobs } : {}),
             ...(parsed.stageTags ? { stageTags: parsed.stageTags } : {}),
             content: parsed.content,
@@ -1253,7 +1487,7 @@ export class MemoryStore {
     return out;
   }
 
-  private listScopeSubdirs(containerRel: "projects" | "bots"): string[] {
+  private listScopeSubdirs(containerRel: "projects" | "packs" | "bots"): string[] {
     const abs = join(this.rootDir, containerRel);
     try {
       this.assertRealPathContained(abs, containerRel);
@@ -1324,6 +1558,35 @@ export class MemoryStore {
       }
     }
 
+    if (scope === "all" || scope === "pack") {
+      let packSlugs: string[];
+      if (filter.packSlug?.trim()) {
+        packSlugs = [assertSafeMemoryScopeSlug(filter.packSlug, "pack")];
+      } else if (Array.isArray(filter.packSlugs)) {
+        packSlugs = [
+          ...new Set(
+            filter.packSlugs
+              .map((s) => s.trim())
+              .filter(Boolean)
+              .map((s) => assertSafeMemoryScopeSlug(s, "pack")),
+          ),
+        ];
+      } else {
+        packSlugs = this.listScopeSubdirs("packs");
+      }
+      for (const slug of packSlugs) {
+        cards.push(
+          ...this.scanScopeDir(
+            "pack",
+            slug,
+            join(this.rootDir, "packs", slug, "memory"),
+            `packs/${slug}/memory`,
+            scanOpts,
+          ),
+        );
+      }
+    }
+
     if (scope === "all" || scope === "bot") {
       const botSlugs = filter.botSlug?.trim()
         ? [assertSafeMemoryScopeSlug(filter.botSlug, "bot")]
@@ -1387,6 +1650,8 @@ export class MemoryStore {
       byteSize: parsed.byteSize,
       hitCount: 0,
       lastHitAt: null,
+      ...(parsed.pinned ? { pinned: parsed.pinned } : {}),
+      ...(parsed.triggers ? { triggers: parsed.triggers } : {}),
       ...(parsed.pathGlobs ? { pathGlobs: parsed.pathGlobs } : {}),
       ...(parsed.stageTags ? { stageTags: parsed.stageTags } : {}),
       content: parsed.content,
@@ -1411,6 +1676,7 @@ export class MemoryStore {
     const cards = this.listCards({
       scope,
       ...(scope === "project" ? { projectSlug: scopeSlug } : {}),
+      ...(scope === "pack" ? { packSlug: scopeSlug } : {}),
       ...(scope === "bot" ? { botSlug: scopeSlug } : {}),
       includeExpired: true,
     });
@@ -1419,7 +1685,9 @@ export class MemoryStore {
         ? this.quotas.global
         : scope === "project"
           ? this.quotas.project
-          : this.quotas.bot;
+          : scope === "pack"
+            ? this.quotas.pack
+            : this.quotas.bot;
     const pitfallUsed = cards.filter((c) => c.category === "pitfall").length;
     return {
       used: cards.length,
@@ -1438,6 +1706,13 @@ export class MemoryStore {
         projects[slug] = { label: slug, ...usage };
       }
     }
+    const packs: MemoryQuotasSnapshot["packs"] = {};
+    for (const slug of this.listScopeSubdirs("packs")) {
+      const usage = this.getScopeQuotaUsage("pack", slug);
+      if (usage.used > 0) {
+        packs[slug] = { label: slug, ...usage };
+      }
+    }
     const bots: MemoryQuotasSnapshot["bots"] = {};
     for (const slug of this.listScopeSubdirs("bots")) {
       const usage = this.getScopeQuotaUsage("bot", slug);
@@ -1445,7 +1720,7 @@ export class MemoryStore {
         bots[slug] = { label: slug, ...usage };
       }
     }
-    return { global, projects, bots };
+    return { global, projects, packs, bots };
   }
 
   /**
@@ -1467,6 +1742,8 @@ export class MemoryStore {
       byteSize,
       normalizedContent,
       normalizedSummary,
+      normalizedPinned,
+      normalizedTriggers,
       normalizedPathGlobs,
       normalizedStageTags,
     } = serializeMemoryCardMarkdown({
@@ -1477,6 +1754,8 @@ export class MemoryStore {
       verifiedAt,
       ttlDays: params.ttlDays ?? null,
       sourceSession: params.sourceSession ?? null,
+      pinned: params.pinned,
+      triggers: params.triggers,
       pathGlobs: params.pathGlobs,
       stageTags: params.stageTags,
       content: params.content,
@@ -1551,6 +1830,8 @@ export class MemoryStore {
       byteSize,
       hitCount: 0,
       lastHitAt: null,
+      ...(normalizedPinned ? { pinned: normalizedPinned } : {}),
+      ...(normalizedTriggers ? { triggers: normalizedTriggers } : {}),
       ...(normalizedPathGlobs ? { pathGlobs: normalizedPathGlobs } : {}),
       ...(normalizedStageTags ? { stageTags: normalizedStageTags } : {}),
       content: normalizedContent,
@@ -1611,12 +1892,19 @@ export class MemoryStore {
 
   /**
    * Compiles the compact `## L4 · Active Memory Index (Read on Demand)` section for Turn 1.
-   * Priority order: `bot > project > global`, then `updatedAt DESC`, then `key ASC`.
-   * Enforces strict `maxBytes` (default 2048 UTF-8 bytes) and returns empty section when 0 cards exist.
+   * Anti-starvation selection priority:
+   * 1. `pinned === true` cards first (never evicted by churn)
+   * 2. `category === "preference"` cards (reserved up to 40% of L4 budget so preference/routing cards are never alphabetically starved)
+   * 3. Remaining cards ordered by `scopeRank(bot > project > pack > global) -> updatedAt DESC -> hitCount DESC -> category -> key`.
+   * Enforces strict `maxBytes` (default 3072 UTF-8 bytes) and returns empty section when 0 cards exist.
    */
   public compileL4IndexSection(
-    target?: { botSlug?: string | null; projectSlug?: string | null },
-    opts?: { maxBytes?: number; now?: Date },
+    target?: {
+      botSlug?: string | null;
+      projectSlug?: string | null;
+      packSlugs?: readonly string[] | null;
+    },
+    opts?: { maxBytes?: number; now?: Date; hitCounts?: ReadonlyMap<string, number> },
   ): CompiledL4MemoryIndex {
     const maxBytes = Math.max(256, opts?.maxBytes ?? MEMORY_L4_INDEX_MAX_BYTES);
     const cards: MemoryCardDetail[] = [];
@@ -1641,6 +1929,25 @@ export class MemoryStore {
         }),
       );
     }
+    if (target?.packSlugs && target.packSlugs.length > 0) {
+      const cleanPacks = [
+        ...new Set(
+          target.packSlugs
+            .map((p) => p.trim())
+            .filter((p) => p.length > 0 && SAFE_SCOPE_SLUG_RE.test(p)),
+        ),
+      ];
+      if (cleanPacks.length > 0) {
+        cards.push(
+          ...this.listCards({
+            scope: "pack",
+            packSlugs: cleanPacks,
+            includeExpired: false,
+            now: opts?.now,
+          }),
+        );
+      }
+    }
     cards.push(
       ...this.listCards({
         scope: "global",
@@ -1653,33 +1960,64 @@ export class MemoryStore {
       return { section: "", cards: [], omittedCount: 0, byteSize: 0 };
     }
 
-    const scopeRank: Record<MemoryCardScope, number> = { bot: 0, project: 1, global: 2 };
-    cards.sort((a, b) => {
+    const scopeRank: Record<MemoryCardScope, number> = {
+      bot: 0,
+      project: 1,
+      pack: 2,
+      global: 3,
+    };
+    const getHitCount = (c: MemoryCardDetail): number => {
+      if (opts?.hitCounts) {
+        const statKey = `${c.scope}:${c.scope === "global" ? "" : (c.scopeId ?? "")}:${c.category}:${c.key}`;
+        const fromMap = opts.hitCounts.get(statKey);
+        if (typeof fromMap === "number" && Number.isFinite(fromMap)) {
+          return fromMap;
+        }
+      }
+      return c.hitCount ?? 0;
+    };
+
+    const compareGeneral = (a: MemoryCardDetail, b: MemoryCardDetail): number => {
       const sr = scopeRank[a.scope] - scopeRank[b.scope];
       if (sr !== 0) return sr;
       const dt = b.updatedAt.localeCompare(a.updatedAt);
       if (dt !== 0) return dt;
+      const hits = getHitCount(b) - getHitCount(a);
+      if (hits !== 0) return hits;
       const cat = a.category.localeCompare(b.category);
       if (cat !== 0) return cat;
+      const scId = (a.scopeId ?? "").localeCompare(b.scopeId ?? "");
+      if (scId !== 0) return scId;
       return a.key.localeCompare(b.key);
-    });
+    };
 
-    const header = "## L4 · Active Memory Index (Read on Demand)";
-    const renderedLines = cards.map(
-      (c) => `- [${c.scope}:${c.category}/${c.key}] ${c.summary} (updated: ${c.updatedAt})`,
-    );
+    const compareDisplay = (a: MemoryCardDetail, b: MemoryCardDetail): number => {
+      const pinDiff = (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0);
+      if (pinDiff !== 0) return pinDiff;
+      return compareGeneral(a, b);
+    };
 
-    const fullSection = `${header}\n${renderedLines.join("\n")}`;
-    const fullBytes = Buffer.byteLength(fullSection, "utf-8");
+    const renderLine = (c: MemoryCardDetail): string => {
+      const refPrefix =
+        c.scope === "pack" && c.scopeId ? `pack:${c.scopeId}` : c.scope;
+      const pinSuffix = c.pinned ? " [pinned]" : "";
+      return `- [${refPrefix}:${c.category}/${c.key}] ${c.summary} (updated: ${c.updatedAt})${pinSuffix}`;
+    };
+
     const stripContent = (c: MemoryCardDetail): MemoryCardRecord => {
       const { content: _content, ...rec } = c;
       return rec;
     };
 
+    const header = "## L4 · Active Memory Index (Read on Demand)";
+    const allSorted = [...cards].sort(compareDisplay);
+    const fullSection = `${header}\n${allSorted.map(renderLine).join("\n")}`;
+    const fullBytes = Buffer.byteLength(fullSection, "utf-8");
+
     if (fullBytes <= maxBytes) {
       return {
         section: fullSection,
-        cards: cards.map(stripContent),
+        cards: allSorted.map(stripContent),
         omittedCount: 0,
         byteSize: fullBytes,
       };
@@ -1688,27 +2026,69 @@ export class MemoryStore {
     const makeFooter = (omitted: number) =>
       `- _(${omitted} more memory ${omitted === 1 ? "card" : "cards"} omitted to stay within ${maxBytes}-byte L4 budget; call nous_memory_read or nous_knowledge_search)_`;
 
-    const keptLines: string[] = [];
-    const keptCards: MemoryCardRecord[] = [];
-    let currentBytes = Buffer.byteLength(header, "utf-8");
+    const headerBytes = Buffer.byteLength(header, "utf-8");
+    const maxFooterBytes = Buffer.byteLength(`\n${makeFooter(cards.length)}`, "utf-8");
+    const bodyBudget = Math.max(0, maxBytes - headerBytes - maxFooterBytes);
+    const prefReserveBytes = Math.floor(bodyBudget * 0.4);
 
-    for (let i = 0; i < renderedLines.length; i++) {
-      const line = renderedLines[i]!;
-      const lineBytes = Buffer.byteLength(`\n${line}`, "utf-8");
-      const remainingAfterThis = renderedLines.length - (i + 1);
-      const footerBytes =
-        remainingAfterThis > 0 ? Buffer.byteLength(`\n${makeFooter(remainingAfterThis)}`, "utf-8") : 0;
+    const pinnedCards = cards.filter((c) => c.pinned === true).sort(compareGeneral);
+    const prefCards = cards
+      .filter((c) => c.pinned !== true && c.category === "preference")
+      .sort(compareGeneral);
+    const otherCards = cards
+      .filter((c) => c.pinned !== true && c.category !== "preference")
+      .sort(compareGeneral);
 
-      if (currentBytes + lineBytes + footerBytes <= maxBytes) {
-        keptLines.push(line);
-        keptCards.push(stripContent(cards[i]!));
-        currentBytes += lineBytes;
-      } else {
-        break;
+    const selected: MemoryCardDetail[] = [];
+    const selectedSet = new Set<MemoryCardDetail>();
+    let usedBodyBytes = 0;
+
+    // 1. Guaranteed priority for pinned cards
+    for (const c of pinnedCards) {
+      const lineBytes = Buffer.byteLength(`\n${renderLine(c)}`, "utf-8");
+      if (usedBodyBytes + lineBytes <= bodyBudget) {
+        selected.push(c);
+        selectedSet.add(c);
+        usedBodyBytes += lineBytes;
       }
     }
 
-    const omittedCount = renderedLines.length - keptLines.length;
+    // 2. Reserve up to 40% of L4 budget for preference cards so env/pitfall churn cannot starve them
+    let usedPrefBytes = 0;
+    const overflowPrefCards: MemoryCardDetail[] = [];
+    for (const c of prefCards) {
+      const lineBytes = Buffer.byteLength(`\n${renderLine(c)}`, "utf-8");
+      if (
+        usedPrefBytes + lineBytes <= prefReserveBytes &&
+        usedBodyBytes + lineBytes <= bodyBudget
+      ) {
+        selected.push(c);
+        selectedSet.add(c);
+        usedPrefBytes += lineBytes;
+        usedBodyBytes += lineBytes;
+      } else {
+        overflowPrefCards.push(c);
+      }
+    }
+
+    // 3. Fill remaining budget with general cards (+ overflow preference cards) in canonical priority order
+    const remainingPool = [...otherCards, ...overflowPrefCards].sort(compareGeneral);
+    for (const c of remainingPool) {
+      if (selectedSet.has(c)) continue;
+      const lineBytes = Buffer.byteLength(`\n${renderLine(c)}`, "utf-8");
+      const remainingOmitted = cards.length - (selected.length + 1);
+      const exactFooterBytes =
+        remainingOmitted > 0 ? Buffer.byteLength(`\n${makeFooter(remainingOmitted)}`, "utf-8") : 0;
+      if (headerBytes + usedBodyBytes + lineBytes + exactFooterBytes <= maxBytes) {
+        selected.push(c);
+        selectedSet.add(c);
+        usedBodyBytes += lineBytes;
+      }
+    }
+
+    selected.sort(compareDisplay);
+    const keptLines = selected.map(renderLine);
+    const omittedCount = cards.length - selected.length;
     if (omittedCount > 0) {
       keptLines.push(makeFooter(omittedCount));
     }
@@ -1716,7 +2096,7 @@ export class MemoryStore {
     const section = `${header}\n${keptLines.join("\n")}`;
     return {
       section,
-      cards: keptCards,
+      cards: selected.map(stripContent),
       omittedCount,
       byteSize: Buffer.byteLength(section, "utf-8"),
     };
@@ -1788,6 +2168,9 @@ export class MemoryStore {
     maybeWarn("global", null, quotas.global.used, quotas.global.limit);
     for (const [slug, usage] of Object.entries(quotas.projects)) {
       maybeWarn("project", slug, usage.used, usage.limit);
+    }
+    for (const [slug, usage] of Object.entries(quotas.packs)) {
+      maybeWarn("pack", slug, usage.used, usage.limit);
     }
     for (const [slug, usage] of Object.entries(quotas.bots)) {
       maybeWarn("bot", slug, usage.used, usage.limit);

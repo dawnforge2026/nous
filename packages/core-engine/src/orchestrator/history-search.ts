@@ -144,6 +144,132 @@ export interface GlobalSearchOptions {
   tag?: string;
 }
 
+export interface ParsedHistoryQueryTerm {
+  text: string;
+  isPhrase: boolean;
+  isIdentifier: boolean;
+}
+
+export interface ParsedHistorySearchQuery {
+  positiveTerms: ParsedHistoryQueryTerm[];
+  negativeTerms: string[];
+  hasExplicitOr: boolean;
+  orGroups: ParsedHistoryQueryTerm[][];
+}
+
+function isExactIdentifierToken(token: string): boolean {
+  if (/^\d{4,}$/.test(token)) return true;
+  if (/^[0-9a-f]{7,40}$/i.test(token)) return true;
+  if (/^[A-Za-z0-9]+(?:[-_.:/][A-Za-z0-9]+)+$/.test(token) && token.length >= 4) return true;
+  return false;
+}
+
+/**
+ * Pure query parser for `session_fts` history search:
+ * - Recognizes standalone `OR` (case-insensitive) and `|` as boolean disjunction (never as required literal words)
+ * - Supports quoted exact phrases (`"..."`) and negative exclusions (`-term`, `-"phrase"`)
+ * - Gracefully sanitizes unbalanced quotes and malformed operators without throwing
+ */
+export function parseHistorySearchQuery(rawQuery: string): ParsedHistorySearchQuery {
+  const cleaned = sanitizeSearchQuery(rawQuery);
+  if (!cleaned) {
+    return { positiveTerms: [], negativeTerms: [], hasExplicitOr: false, orGroups: [] };
+  }
+
+  // Normalize standalone pipe `|` (even attached to words like `foo|bar`) into spaces around `|`
+  const tokenPattern = /(-?"[^"]*"|-?\S+)/g;
+  const rawParts: string[] = [];
+  for (const m of cleaned.matchAll(tokenPattern)) {
+    const part = m[0];
+    if (!part) continue;
+    if (part.startsWith('"') || part.startsWith('-"')) {
+      rawParts.push(part);
+    } else if (part.includes("|")) {
+      const segments = part.split("|");
+      for (let i = 0; i < segments.length; i += 1) {
+        if (i > 0) rawParts.push("|");
+        const seg = segments[i]?.trim();
+        if (seg) rawParts.push(seg);
+      }
+    } else {
+      rawParts.push(part);
+    }
+  }
+
+  const positiveTerms: ParsedHistoryQueryTerm[] = [];
+  const negativeTerms: string[] = [];
+  const orGroups: ParsedHistoryQueryTerm[][] = [[]];
+  let hasExplicitOr = false;
+  const seenPositive = new Set<string>();
+  const seenNegative = new Set<string>();
+
+  for (const rawPart of rawParts) {
+    const part = rawPart.trim();
+    if (!part) continue;
+
+    // Recognize standalone OR / | operator when there is already a left operand
+    if (part === "|" || /^or$/i.test(part)) {
+      const currentGroup = orGroups[orGroups.length - 1]!;
+      if (currentGroup.length > 0) {
+        hasExplicitOr = true;
+        orGroups.push([]);
+      }
+      continue;
+    }
+
+    let isNegated = false;
+    let body = part;
+    if (body.length >= 2 && body.startsWith("-") && !/^-+$/.test(body)) {
+      isNegated = true;
+      body = body.slice(1);
+    }
+
+    let isPhrase = false;
+    if (body.startsWith('"') && body.endsWith('"') && body.length >= 2) {
+      isPhrase = true;
+      body = body.slice(1, -1).trim();
+    } else {
+      // Strip stray unbalanced double-quotes so FTS5 never chokes
+      body = body.replaceAll('"', "").trim();
+    }
+
+    if (!body) continue;
+
+    if (isNegated) {
+      const lower = body.toLowerCase();
+      if (!seenNegative.has(lower) && negativeTerms.length < 16) {
+        seenNegative.add(lower);
+        negativeTerms.push(body);
+      }
+      continue;
+    }
+
+    const lower = body.toLowerCase();
+    const termObj: ParsedHistoryQueryTerm = {
+      text: body,
+      isPhrase,
+      isIdentifier: !isPhrase && isExactIdentifierToken(body),
+    };
+    if (!seenPositive.has(lower) && positiveTerms.length < 16) {
+      seenPositive.add(lower);
+      positiveTerms.push(termObj);
+    }
+    orGroups[orGroups.length - 1]!.push(termObj);
+  }
+
+  const nonEmptyOrGroups = orGroups.filter((g) => g.length > 0);
+  if (nonEmptyOrGroups.length <= 1) {
+    hasExplicitOr = false;
+  }
+
+  return {
+    positiveTerms,
+    negativeTerms,
+    hasExplicitOr,
+    orGroups: nonEmptyOrGroups,
+  };
+}
+
 export class HistorySearchService {
   constructor(
     private readonly ctx: OrchestratorContext
@@ -1027,9 +1153,13 @@ export class HistorySearchService {
   }
 
   /**
-   * Bilingual Chinese + code search using SQLite FTS5 (trigram >=3 chars) with automatic
-   * parameterized LIKE fallback (short queries or FTS5 syntax errors) and boundary-aware snippets,
-   * deduplicating by sessionId (keeping best match per session).
+   * Bilingual Chinese + code search using SQLite FTS5 (trigram >=3 chars) with:
+   * - Explicit `OR` / `|`, quoted exact phrases `"..."`, and negative `-term` exclusions
+   * - Two-stage Quorum Fallback for multi-term queries (strict AND first; if < ceil(limit/2)
+   *   deduplicated session hits, runs a BM25 soft-OR query requiring >= ceil(tokens * 0.5)
+   *   distinct tokens and boosting exact numeric IDs / code identifiers / hashes)
+   * - Parameterized LIKE fallback for <3 char tokens or malformed FTS5 syntax
+   * - Deduplication by sessionId (keeping best ranked match per session)
    */
   public searchHistory(
     query: string,
@@ -1043,10 +1173,12 @@ export class HistorySearchService {
   ): SessionSearchHit[] {
     const trimmed = sanitizeSearchQuery(query);
     if (!trimmed) return [];
-    const tokens = [...new Set(trimmed.split(/\s+/).filter(Boolean))].slice(0, 16);
-    if (tokens.length === 0) return [];
+    const parsed = parseHistorySearchQuery(trimmed);
+    const positiveTerms = parsed.positiveTerms;
+    if (positiveTerms.length === 0) return [];
+
     const safeLimit = Math.max(1, Math.min(100, Math.trunc(limit) || 20));
-    const fetchLimit = Math.max(safeLimit * 6, 100);
+    const fetchLimit = Math.max(safeLimit * 8, 120);
 
     type RawSearchRow = {
       session_id: string;
@@ -1056,6 +1188,7 @@ export class HistorySearchService {
       content: string;
       session_title: string | null;
       updated_at: number;
+      bm25_rank?: number;
     };
 
     const extraConditions: string[] = [];
@@ -1077,40 +1210,77 @@ export class HistorySearchService {
     }
     const extraWhereSql = extraConditions.length > 0 ? ` AND ${extraConditions.join(" AND ")}` : "";
 
-    const runLikeSearch = (): RawSearchRow[] => {
-      const likeClauses = tokens.map(() => "session_fts.content LIKE ? ESCAPE '\\'");
-      const likeArgs = tokens.map((tok) => `%${escapeSqlLike(tok)}%`);
-      return this.ctx.coreDb.db
+    const escapeFtsPhrase = (tok: string): string => `"${tok.replaceAll('"', '""')}"`;
+
+    // Resolve session-level negative exclusions (fast FTS5 for >=3 char terms, LIKE for <3 char terms)
+    // so `-term` excludes any session containing `term` across its indexed turns.
+    const excludedSessionIds = new Set<string>();
+    for (const neg of parsed.negativeTerms) {
+      if ([...neg].length >= 3) {
+        try {
+          const negRows = this.ctx.coreDb.db
+            .prepare(
+              `SELECT DISTINCT session_fts.session_id
+               FROM session_fts
+               JOIN sessions s ON s.id = session_fts.session_id
+               WHERE session_fts MATCH ?${extraWhereSql}`,
+            )
+            .all(escapeFtsPhrase(neg), ...extraParams) as Array<{ session_id: string }>;
+          for (const nr of negRows) excludedSessionIds.add(nr.session_id);
+          continue;
+        } catch {
+          // Fall back to LIKE below
+        }
+      }
+      const negRows = this.ctx.coreDb.db
         .prepare(
-          `SELECT session_fts.session_id, session_fts.bot_id, session_fts.turn_index,
-                  session_fts.role, session_fts.content,
-                  s.title AS session_title, s.updated_at
+          `SELECT DISTINCT session_fts.session_id
            FROM session_fts
            JOIN sessions s ON s.id = session_fts.session_id
-           WHERE ${likeClauses.join(" AND ")}${extraWhereSql}
-           ORDER BY s.updated_at DESC
-           LIMIT ?`,
+           WHERE session_fts.content LIKE ? ESCAPE '\\'${extraWhereSql}`,
         )
-        .all(...likeArgs, ...extraParams, fetchLimit) as RawSearchRow[];
-    };
+        .all(`%${escapeSqlLike(neg)}%`, ...extraParams) as Array<{ session_id: string }>;
+      for (const nr of negRows) excludedSessionIds.add(nr.session_id);
+    }
 
-    const ftsTokens = tokens.filter((tok) => [...tok].length >= 3);
-    const shortTokens = tokens.filter((tok) => [...tok].length < 3);
+    const queryRowsAnd = (terms: readonly ParsedHistoryQueryTerm[]): RawSearchRow[] => {
+      if (terms.length === 0) return [];
+      const ftsTerms = terms.filter((t) => [...t.text].length >= 3);
+      const shortTerms = terms.filter((t) => [...t.text].length < 3);
 
-    let rows: RawSearchRow[];
-    if (ftsTokens.length > 0) {
-      try {
-        const matchExpr = ftsTokens.map((tok) => `"${tok.replaceAll('"', '""')}"`).join(" AND ");
-        const shortLikeSql =
-          shortTokens.length > 0
-            ? ` AND ${shortTokens.map(() => "session_fts.content LIKE ? ESCAPE '\\'").join(" AND ")}`
-            : "";
-        const shortLikeArgs = shortTokens.map((tok) => `%${escapeSqlLike(tok)}%`);
-        rows = this.ctx.coreDb.db
+      const runLikeAnd = (): RawSearchRow[] => {
+        const likeClauses = terms.map(() => "session_fts.content LIKE ? ESCAPE '\\'");
+        const likeArgs = terms.map((t) => `%${escapeSqlLike(t.text)}%`);
+        return this.ctx.coreDb.db
           .prepare(
             `SELECT session_fts.session_id, session_fts.bot_id, session_fts.turn_index,
                     session_fts.role, session_fts.content,
                     s.title AS session_title, s.updated_at
+             FROM session_fts
+             JOIN sessions s ON s.id = session_fts.session_id
+             WHERE ${likeClauses.join(" AND ")}${extraWhereSql}
+             ORDER BY s.updated_at DESC
+             LIMIT ?`,
+          )
+          .all(...likeArgs, ...extraParams, fetchLimit) as RawSearchRow[];
+      };
+
+      if (ftsTerms.length === 0) {
+        return runLikeAnd();
+      }
+      try {
+        const matchExpr = ftsTerms.map((t) => escapeFtsPhrase(t.text)).join(" AND ");
+        const shortLikeSql =
+          shortTerms.length > 0
+            ? ` AND ${shortTerms.map(() => "session_fts.content LIKE ? ESCAPE '\\'").join(" AND ")}`
+            : "";
+        const shortLikeArgs = shortTerms.map((t) => `%${escapeSqlLike(t.text)}%`);
+        return this.ctx.coreDb.db
+          .prepare(
+            `SELECT session_fts.session_id, session_fts.bot_id, session_fts.turn_index,
+                    session_fts.role, session_fts.content,
+                    s.title AS session_title, s.updated_at,
+                    bm25(session_fts) AS bm25_rank
              FROM session_fts
              JOIN sessions s ON s.id = session_fts.session_id
              WHERE session_fts MATCH ?${shortLikeSql}${extraWhereSql}
@@ -1119,17 +1289,108 @@ export class HistorySearchService {
           )
           .all(matchExpr, ...shortLikeArgs, ...extraParams, fetchLimit) as RawSearchRow[];
       } catch {
-        rows = runLikeSearch();
+        return runLikeAnd();
       }
-    } else {
-      rows = runLikeSearch();
-    }
+    };
 
-    const snippetTokens = [trimmed, ...tokens].slice(0, 16);
+    const queryRowsOr = (terms: readonly ParsedHistoryQueryTerm[]): RawSearchRow[] => {
+      if (terms.length === 0) return [];
+      const ftsTerms = terms.filter((t) => [...t.text].length >= 3);
+      const shortTerms = terms.filter((t) => [...t.text].length < 3);
+      const collected: RawSearchRow[] = [];
+
+      const runLikeOr = (targetTerms: readonly ParsedHistoryQueryTerm[]): RawSearchRow[] => {
+        if (targetTerms.length === 0) return [];
+        const likeClauses = targetTerms.map(() => "session_fts.content LIKE ? ESCAPE '\\'");
+        const likeArgs = targetTerms.map((t) => `%${escapeSqlLike(t.text)}%`);
+        return this.ctx.coreDb.db
+          .prepare(
+            `SELECT session_fts.session_id, session_fts.bot_id, session_fts.turn_index,
+                    session_fts.role, session_fts.content,
+                    s.title AS session_title, s.updated_at
+             FROM session_fts
+             JOIN sessions s ON s.id = session_fts.session_id
+             WHERE (${likeClauses.join(" OR ")})${extraWhereSql}
+             ORDER BY s.updated_at DESC
+             LIMIT ?`,
+          )
+          .all(...likeArgs, ...extraParams, fetchLimit) as RawSearchRow[];
+      };
+
+      if (ftsTerms.length > 0) {
+        try {
+          const matchExpr = ftsTerms.map((t) => escapeFtsPhrase(t.text)).join(" OR ");
+          const ftsRows = this.ctx.coreDb.db
+            .prepare(
+              `SELECT session_fts.session_id, session_fts.bot_id, session_fts.turn_index,
+                      session_fts.role, session_fts.content,
+                      s.title AS session_title, s.updated_at,
+                      bm25(session_fts) AS bm25_rank
+               FROM session_fts
+               JOIN sessions s ON s.id = session_fts.session_id
+               WHERE session_fts MATCH ?${extraWhereSql}
+               ORDER BY bm25(session_fts) ASC, s.updated_at DESC
+               LIMIT ?`,
+            )
+            .all(matchExpr, ...extraParams, fetchLimit) as RawSearchRow[];
+          collected.push(...ftsRows);
+        } catch {
+          collected.push(...runLikeOr(ftsTerms));
+        }
+      }
+
+      if (shortTerms.length > 0) {
+        collected.push(...runLikeOr(shortTerms));
+      }
+
+      return collected;
+    };
+
+    const rowContainsTerm = (lowerContent: string, term: string): boolean =>
+      lowerContent.includes(term.toLowerCase());
+
+    const rowPassesNegatives = (row: RawSearchRow, lowerContent: string): boolean => {
+      if (excludedSessionIds.has(row.session_id)) return false;
+      return parsed.negativeTerms.every((neg) => !lowerContent.includes(neg.toLowerCase()));
+    };
+
+    const scoreCandidateRow = (
+      row: RawSearchRow,
+      terms: readonly ParsedHistoryQueryTerm[],
+    ): { matchedCount: number; score: number } => {
+      const lower = row.content.toLowerCase();
+      if (!rowPassesNegatives(row, lower)) return { matchedCount: 0, score: -1 };
+      let matchedCount = 0;
+      let idBoost = 0;
+      for (const term of terms) {
+        if (rowContainsTerm(lower, term.text)) {
+          matchedCount += 1;
+          if (term.isIdentifier) {
+            idBoost += 35;
+          } else if (term.isPhrase) {
+            idBoost += 15;
+          }
+        }
+      }
+      // SQLite FTS5 bm25() returns more negative numbers for better matches
+      const bm25Bonus =
+        typeof row.bm25_rank === "number" && Number.isFinite(row.bm25_rank)
+          ? Math.max(0, Math.min(40, -row.bm25_rank * 4))
+          : 0;
+      const coverageScore = (matchedCount / Math.max(1, terms.length)) * 100;
+      return { matchedCount, score: coverageScore + idBoost + bm25Bonus };
+    };
+
+    const positiveTextTokens = positiveTerms.map((t) => t.text);
+    const snippetTokens = parsed.hasExplicitOr
+      ? positiveTextTokens.slice(0, 16)
+      : [trimmed, ...positiveTextTokens].slice(0, 16);
+
     const deduped: SessionSearchHit[] = [];
     const seenSessions = new Set<string>();
-    for (const r of rows) {
-      if (seenSessions.has(r.session_id)) continue;
+
+    const pushRow = (r: RawSearchRow) => {
+      if (seenSessions.has(r.session_id)) return;
       seenSessions.add(r.session_id);
       const rawSnippet = buildBoundaryAwareSnippet(r.content, snippetTokens);
       deduped.push({
@@ -1141,7 +1402,69 @@ export class HistorySearchService {
         snippet: rawSnippet,
         content: r.content,
       });
+    };
+
+    if (parsed.hasExplicitOr) {
+      // Explicit OR query: retrieve union of candidates and enforce group satisfaction + ranking
+      const candidates = queryRowsOr(positiveTerms);
+      const ranked: Array<{ row: RawSearchRow; score: number }> = [];
+      for (const row of candidates) {
+        const lower = row.content.toLowerCase();
+        if (!rowPassesNegatives(row, lower)) continue;
+        // Row must satisfy at least one disjunctive group (all terms within that group)
+        const satisfiesGroup = parsed.orGroups.some(
+          (group) => group.length > 0 && group.every((t) => rowContainsTerm(lower, t.text)),
+        );
+        if (!satisfiesGroup) continue;
+        const { score } = scoreCandidateRow(row, positiveTerms);
+        if (score >= 0) {
+          ranked.push({ row, score });
+        }
+      }
+      ranked.sort(
+        (a, b) =>
+          b.score - a.score ||
+          Number(b.row.updated_at) - Number(a.row.updated_at),
+      );
+      for (const item of ranked) {
+        pushRow(item.row);
+        if (deduped.length >= safeLimit) break;
+      }
+      return deduped;
+    }
+
+    // Stage 1: Strict AND
+    const stage1Rows = queryRowsAnd(positiveTerms);
+    for (const r of stage1Rows) {
+      if (!rowPassesNegatives(r, r.content.toLowerCase())) continue;
+      pushRow(r);
       if (deduped.length >= safeLimit) break;
+    }
+
+    // Stage 2: Quorum Soft-OR Fallback for multi-term queries when strict AND yields < ceil(limit / 2) sessions
+    const quorumTriggerThreshold = Math.ceil(safeLimit / 2);
+    if (positiveTerms.length >= 2 && deduped.length < quorumTriggerThreshold) {
+      const minRequiredTokens = Math.ceil(positiveTerms.length * 0.5);
+      const orCandidates = queryRowsOr(positiveTerms);
+      const rankedQuorum: Array<{ row: RawSearchRow; score: number }> = [];
+
+      for (const row of orCandidates) {
+        if (seenSessions.has(row.session_id)) continue;
+        const { matchedCount, score } = scoreCandidateRow(row, positiveTerms);
+        if (matchedCount >= minRequiredTokens && score >= 0) {
+          rankedQuorum.push({ row, score });
+        }
+      }
+
+      rankedQuorum.sort(
+        (a, b) =>
+          b.score - a.score ||
+          Number(b.row.updated_at) - Number(a.row.updated_at),
+      );
+      for (const item of rankedQuorum) {
+        pushRow(item.row);
+        if (deduped.length >= safeLimit) break;
+      }
     }
 
     return deduped;

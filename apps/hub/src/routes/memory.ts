@@ -82,12 +82,14 @@ export function registerMemoryRoutes(app: Hono, ctx: HubContext): void {
       }
 
       const projectId = c.req.query("projectId")?.trim() || undefined;
+      const packId = c.req.query("packId")?.trim() || undefined;
       const botId = c.req.query("botId")?.trim() || undefined;
       const includeExpired = c.req.query("includeExpired") === "true";
 
       const result = ctx.services.memory.listCards({
         scope,
         projectId,
+        packId,
         botId,
         category,
         includeExpired,
@@ -105,9 +107,19 @@ export function registerMemoryRoutes(app: Hono, ctx: HubContext): void {
     try {
       const rawScope = c.req.query("scope")?.trim() ?? "";
       const rawCategory = c.req.query("category")?.trim() ?? "";
-      const key = c.req.query("key")?.trim() ?? "";
+      const rawKey = c.req.query("key")?.trim() ?? "";
       const projectId = c.req.query("projectId")?.trim() || undefined;
+      const packId = c.req.query("packId")?.trim() || undefined;
       const botId = c.req.query("botId")?.trim() || undefined;
+
+      // Support compact `category/key` in key query param when category is omitted
+      let effectiveCategory = rawCategory;
+      let key = rawKey;
+      if (!effectiveCategory && rawKey.includes("/")) {
+        const slashIdx = rawKey.indexOf("/");
+        effectiveCategory = rawKey.slice(0, slashIdx).trim();
+        key = rawKey.slice(slashIdx + 1).trim();
+      }
 
       const parsedScope = MemoryCardScopeSchema.safeParse(rawScope);
       if (!parsedScope.success) {
@@ -116,10 +128,10 @@ export function registerMemoryRoutes(app: Hono, ctx: HubContext): void {
           400,
         );
       }
-      const parsedCategory = MemoryCardCategorySchema.safeParse(rawCategory);
+      const parsedCategory = MemoryCardCategorySchema.safeParse(effectiveCategory);
       if (!parsedCategory.success) {
         return c.json(
-          { error: "VALIDATION_ERROR", message: `Invalid category: "${rawCategory}"` },
+          { error: "VALIDATION_ERROR", message: `Invalid category: "${effectiveCategory}"` },
           400,
         );
       }
@@ -132,6 +144,7 @@ export function registerMemoryRoutes(app: Hono, ctx: HubContext): void {
         category: parsedCategory.data,
         key,
         projectId,
+        packId,
         botId,
         recordHit: true,
       });
@@ -171,10 +184,19 @@ export function registerMemoryRoutes(app: Hono, ctx: HubContext): void {
     try {
       const rawScope = c.req.query("scope")?.trim() ?? "";
       const rawCategory = c.req.query("category")?.trim() ?? "";
-      const key = c.req.query("key")?.trim() ?? "";
+      const rawKey = c.req.query("key")?.trim() ?? "";
       const projectId = c.req.query("projectId")?.trim() || undefined;
+      const packId = c.req.query("packId")?.trim() || undefined;
       const botId = c.req.query("botId")?.trim() || undefined;
       const reason = c.req.query("reason")?.trim() || undefined;
+
+      let effectiveCategory = rawCategory;
+      let key = rawKey;
+      if (!effectiveCategory && rawKey.includes("/")) {
+        const slashIdx = rawKey.indexOf("/");
+        effectiveCategory = rawKey.slice(0, slashIdx).trim();
+        key = rawKey.slice(slashIdx + 1).trim();
+      }
 
       const parsedScope = MemoryCardScopeSchema.safeParse(rawScope);
       if (!parsedScope.success) {
@@ -183,10 +205,10 @@ export function registerMemoryRoutes(app: Hono, ctx: HubContext): void {
           400,
         );
       }
-      const parsedCategory = MemoryCardCategorySchema.safeParse(rawCategory);
+      const parsedCategory = MemoryCardCategorySchema.safeParse(effectiveCategory);
       if (!parsedCategory.success) {
         return c.json(
-          { error: "VALIDATION_ERROR", message: `Invalid category: "${rawCategory}"` },
+          { error: "VALIDATION_ERROR", message: `Invalid category: "${effectiveCategory}"` },
           400,
         );
       }
@@ -199,6 +221,7 @@ export function registerMemoryRoutes(app: Hono, ctx: HubContext): void {
         category: parsedCategory.data,
         key,
         projectId,
+        packId,
         botId,
         reason,
       });

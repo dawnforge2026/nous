@@ -27,8 +27,9 @@ import { applyMigrationV36 } from "./migrations/v36-session-queue.js";
 import { applyMigrationV37 } from "./migrations/v37-tags-and-bookmarks.js";
 import { applyMigrationV38 } from "./migrations/v38-workflow-runs.js";
 import { applyMigrationV39 } from "./migrations/v39-workflow-v2.js";
+import { applyMigrationV40 } from "./migrations/v40-memory-pack-scope.js";
 
-export const SCHEMA_VERSION = 39;
+export const SCHEMA_VERSION = 40;
 
 export const CORE_SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -928,6 +929,8 @@ export class CoreDatabase {
     applyMigrationV38(this.db);
     // Idempotent v39 migration: Workflow Engine v2 polymorphic stage kinds, outputs, shared worktree, parent wakeup & loopBack iteration_count
     applyMigrationV39(this.db);
+    // Idempotent v40 migration: Knowledge & Memory OS v2 pack scope support in memory_card_stats
+    applyMigrationV40(this.db);
 
     this.db
       .prepare("INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('schema_version', ?)")

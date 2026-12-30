@@ -18,6 +18,7 @@ import {
   isTaskKillOrCancelToolCall,
   redactSecrets,
   searchKnowledgeIndex,
+  toBotSlug,
   toProjectSlug,
   type KnowledgeSearchDocument,
 } from "@nous/knowledge";
@@ -27,6 +28,7 @@ import {
   MemoryCardCategorySchema,
   MemoryCardKeyRegex,
   MemoryCardScopeSchema,
+  MemoryCardTriggersSchema,
   MemoryConsolidatorConfigSchema,
   type MemoryCardCategory,
   type MemoryCardDetail,
@@ -167,26 +169,33 @@ const RawConsolidatorOpSchema = z.discriminatedUnion("op", [
   z.object({
     op: z.literal("upsert"),
     scope: MemoryCardScopeSchema,
+    packId: z.string().trim().min(1).optional(),
     category: MemoryCardCategorySchema,
     key: z.string().regex(MemoryCardKeyRegex),
     summary: z.string().trim().min(1).max(MEMORY_CARD_MAX_SUMMARY_CHARS),
     content: z.string().min(1),
     ttlDays: z.number().int().positive().max(3650).nullable().optional(),
+    pinned: z.boolean().optional(),
+    triggers: MemoryCardTriggersSchema.optional(),
     reason: z.string().trim().max(240).optional(),
   }),
   z.object({
     op: z.literal("update"),
     scope: MemoryCardScopeSchema,
+    packId: z.string().trim().min(1).optional(),
     category: MemoryCardCategorySchema,
     key: z.string().regex(MemoryCardKeyRegex),
     summary: z.string().trim().min(1).max(MEMORY_CARD_MAX_SUMMARY_CHARS).optional(),
     content: z.string().min(1).optional(),
     ttlDays: z.number().int().positive().max(3650).nullable().optional(),
+    pinned: z.boolean().optional(),
+    triggers: MemoryCardTriggersSchema.optional(),
     reason: z.string().trim().max(240).optional(),
   }),
   z.object({
     op: z.literal("delete"),
     scope: MemoryCardScopeSchema,
+    packId: z.string().trim().min(1).optional(),
     category: MemoryCardCategorySchema,
     key: z.string().regex(MemoryCardKeyRegex),
     reason: z.string().trim().max(240).optional(),
@@ -194,6 +203,7 @@ const RawConsolidatorOpSchema = z.discriminatedUnion("op", [
   z.object({
     op: z.enum(["propose_promote", "promote"]),
     scope: MemoryCardScopeSchema,
+    packId: z.string().trim().min(1).optional(),
     category: MemoryCardCategorySchema,
     key: z.string().regex(MemoryCardKeyRegex),
     targetKind: z.enum(["skill", "invariant"]),
@@ -681,12 +691,14 @@ export class MemoryConsolidatorService {
     session: SessionRecord;
     bot: BotRecord | null;
     project: ProjectRecord | null;
+    packSlugs: readonly string[];
     triggerReason: string;
     evidenceText: string;
     searchQueryText: string;
   }): { systemPrompt: string; userPrompt: string } {
     const botSlug = params.bot?.slug ?? null;
     const projectSlug = params.project ? toProjectSlug(params.project.name) : null;
+    const packSlugs = [...params.packSlugs];
 
     const visibleCards: MemoryCardDetail[] = [];
     if (botSlug) {
@@ -707,6 +719,15 @@ export class MemoryConsolidatorService {
         }),
       );
     }
+    if (packSlugs.length > 0) {
+      visibleCards.push(
+        ...this.ctx.knowledge.memory.listCards({
+          scope: "pack",
+          packSlugs,
+          includeExpired: false,
+        }),
+      );
+    }
     visibleCards.push(
       ...this.ctx.knowledge.memory.listCards({
         scope: "global",
@@ -717,19 +738,24 @@ export class MemoryConsolidatorService {
     const compiledIndex = this.ctx.knowledge.memory.compileL4IndexSection({
       botSlug,
       projectSlug,
+      packSlugs,
     });
 
     // Find up to 5 top-matching existing cards via bilingual searchKnowledgeIndex
     const docs: KnowledgeSearchDocument[] = visibleCards.map((card) => ({
       kind: "memory",
-      name: `${card.scope}:${card.category}/${card.key}`,
+      name: `${card.scope}:${card.scope === "pack" && card.scopeId ? `${card.scopeId}:` : ""}${card.category}/${card.key}`,
       source: card.scope,
       path: card.relativePath,
       description: card.summary,
       body: card.content,
+      ...(card.triggers ? { triggers: card.triggers } : {}),
     }));
     const cardByDocName = new Map(
-      visibleCards.map((card) => [`${card.scope}:${card.category}/${card.key}`, card]),
+      visibleCards.map((card) => [
+        `${card.scope}:${card.scope === "pack" && card.scopeId ? `${card.scopeId}:` : ""}${card.category}/${card.key}`,
+        card,
+      ]),
     );
     const matchedCards: MemoryCardDetail[] = [];
     if (docs.length > 0 && params.searchQueryText.trim()) {
@@ -744,6 +770,7 @@ export class MemoryConsolidatorService {
 
     const availableScopes: string[] = ["global"];
     if (projectSlug) availableScopes.push(`project (${params.project!.name})`);
+    if (packSlugs.length > 0) availableScopes.push(`pack (${packSlugs.join(", ")})`);
     if (botSlug) availableScopes.push(`bot (${params.bot!.name})`);
 
     const systemPrompt = [
@@ -757,7 +784,7 @@ export class MemoryConsolidatorService {
       "Keep each card body concise (<= 2048 UTF-8 bytes) and summary <= 160 chars.",
       `Allowed scopes for this session: ${availableScopes.join(", ")}.`,
       "Output ONLY strict JSON (no prose outside JSON) matching this schema:",
-      '{"ops":[{"op":"upsert"|"update"|"delete"|"propose_promote","scope":"global"|"project"|"bot","category":"preference"|"env"|"map"|"pitfall","key":"slug-key","summary":"<=160 chars","content":"<=2048B markdown","ttlDays":null,"targetKind":"skill"|"invariant","title":"optional title","reason":"optional reason"}]}',
+      '{"ops":[{"op":"upsert"|"update"|"delete"|"propose_promote","scope":"global"|"project"|"pack"|"bot","packId":"optional pack slug","category":"preference"|"env"|"map"|"pitfall","key":"slug-key","summary":"<=160 chars","content":"<=2048B markdown","ttlDays":null,"targetKind":"skill"|"invariant","title":"optional title","reason":"optional reason"}]}',
     ].join("\n");
 
     const promptSections: string[] = [
@@ -772,7 +799,7 @@ export class MemoryConsolidatorService {
       promptSections.push("## Top Matching Existing Memory Cards (Full Text)");
       for (const card of matchedCards) {
         promptSections.push(
-          `### [${card.scope}:${card.category}/${card.key}] (${card.summary})`,
+          `### [${card.scope}:${card.scope === "pack" && card.scopeId ? `${card.scopeId}:` : ""}${card.category}/${card.key}] (${card.summary})`,
           card.content,
           "",
         );
@@ -790,6 +817,7 @@ export class MemoryConsolidatorService {
   private snapshotVisibleCardFingerprints(
     bot: BotRecord | null,
     project: ProjectRecord | null,
+    packSlugs: readonly string[],
   ): Map<string, string> {
     const snapshot = new Map<string, string>();
     const botSlug = bot?.slug ?? null;
@@ -814,6 +842,15 @@ export class MemoryConsolidatorService {
         }),
       );
     }
+    if (packSlugs.length > 0) {
+      cards.push(
+        ...this.ctx.knowledge.memory.listCards({
+          scope: "pack",
+          packSlugs,
+          includeExpired: true,
+        }),
+      );
+    }
     cards.push(
       ...this.ctx.knowledge.memory.listCards({
         scope: "global",
@@ -824,7 +861,8 @@ export class MemoryConsolidatorService {
     for (const card of cards) {
       const fp = computeMemoryCardFingerprint(card);
       if (fp) {
-        snapshot.set(`${card.scope}/${card.category}/${card.key}`, fp);
+        const scopeKey = card.scope === "pack" ? `pack:${card.scopeId ?? ""}` : card.scope;
+        snapshot.set(`${scopeKey}/${card.category}/${card.key}`, fp);
       }
     }
     return snapshot;
@@ -1010,16 +1048,26 @@ export class MemoryConsolidatorService {
     this.inFlightSessions.add(session.id);
     try {
       const bot = this.ctx.orchestrator.getBot(session.botId);
-      const project = session.projectId
-        ? this.ctx.orchestrator.getProject(session.projectId)
+      const effectiveProjectId = session.projectId ?? bot?.defaultProjectId ?? null;
+      const project = effectiveProjectId
+        ? this.ctx.orchestrator.getProject(effectiveProjectId)
         : null;
+      const packSlugs = [
+        ...new Set(
+          (bot?.skillPacks ?? [])
+            .map((p) => p.trim())
+            .filter(Boolean)
+            .map((p) => toBotSlug(p)),
+        ),
+      ];
+      const packSlugSet = new Set(packSlugs);
 
       const target = this.resolveExecutionTarget(session, bot);
       if (!target) {
         const rec = this.ctx.orchestrator.recordMemoryConsolidationRun({
           sessionId: session.id,
           botId: session.botId,
-          projectId: session.projectId,
+          projectId: effectiveProjectId,
           triggerReason: params.triggerReason,
           status: "skipped",
           ops: [],
@@ -1037,11 +1085,12 @@ export class MemoryConsolidatorService {
         turnIndex: params.turnIndex,
         continuityBrief: params.continuityBrief,
       });
-      const cardSnapshot = this.snapshotVisibleCardFingerprints(bot, project);
+      const cardSnapshot = this.snapshotVisibleCardFingerprints(bot, project, packSlugs);
       const { systemPrompt, userPrompt } = this.collectVisibleCardsAndPrompt({
         session,
         bot,
         project,
+        packSlugs,
         triggerReason: params.triggerReason,
         evidenceText,
         searchQueryText,
@@ -1061,7 +1110,7 @@ export class MemoryConsolidatorService {
         const rec = this.ctx.orchestrator.recordMemoryConsolidationRun({
           sessionId: session.id,
           botId: session.botId,
-          projectId: session.projectId,
+          projectId: effectiveProjectId,
           triggerReason: params.triggerReason,
           status: "failed",
           ops: [],
@@ -1082,7 +1131,7 @@ export class MemoryConsolidatorService {
         const rec = this.ctx.orchestrator.recordMemoryConsolidationRun({
           sessionId: session.id,
           botId: session.botId,
-          projectId: session.projectId,
+          projectId: effectiveProjectId,
           triggerReason: params.triggerReason,
           status: "failed",
           ops: [],
@@ -1100,7 +1149,7 @@ export class MemoryConsolidatorService {
         const rec = this.ctx.orchestrator.recordMemoryConsolidationRun({
           sessionId: session.id,
           botId: session.botId,
-          projectId: session.projectId,
+          projectId: effectiveProjectId,
           triggerReason: params.triggerReason,
           status: "noop",
           ops: [],
@@ -1123,8 +1172,8 @@ export class MemoryConsolidatorService {
         const normalizedKind: MemoryConsolidationOpExecutionResult["op"] =
           op.op === "promote" ? "propose_promote" : op.op;
 
-        if (op.scope === "project" && !session.projectId) {
-          const errMsg = `INVALID_MEMORY_SCOPE: session ${session.id} has no bound projectId`;
+        if (op.scope === "project" && !effectiveProjectId) {
+          const errMsg = `INVALID_MEMORY_SCOPE: session ${session.id} has no bound projectId or bot defaultProjectId`;
           opErrors.push(`${op.op} ${op.scope}/${op.category}/${op.key}: ${errMsg}`);
           opResults.push({
             op: normalizedKind,
@@ -1135,6 +1184,28 @@ export class MemoryConsolidatorService {
             error: errMsg,
           });
           continue;
+        }
+        let resolvedPackId: string | undefined;
+        if (op.scope === "pack") {
+          const candidatePack = op.packId?.trim()
+            ? toBotSlug(op.packId.trim())
+            : packSlugs.length === 1
+              ? packSlugs[0]
+              : undefined;
+          if (!candidatePack || !packSlugSet.has(candidatePack)) {
+            const errMsg = `INVALID_MEMORY_SCOPE: bot ${session.botId} is not subscribed to pack "${op.packId ?? ""}"`;
+            opErrors.push(`${op.op} ${op.scope}/${op.category}/${op.key}: ${errMsg}`);
+            opResults.push({
+              op: normalizedKind,
+              scope: op.scope,
+              category: op.category,
+              key: op.key,
+              outcome: "error",
+              error: errMsg,
+            });
+            continue;
+          }
+          resolvedPackId = candidatePack;
         }
         if (op.scope === "bot" && !session.botId) {
           const errMsg = `INVALID_MEMORY_SCOPE: session ${session.id} has no bound botId`;
@@ -1150,8 +1221,10 @@ export class MemoryConsolidatorService {
           continue;
         }
 
-        const projectId = op.scope === "project" ? (session.projectId ?? undefined) : undefined;
+        const projectId = op.scope === "project" ? (effectiveProjectId ?? undefined) : undefined;
+        const packId = op.scope === "pack" ? resolvedPackId : undefined;
         const botId = op.scope === "bot" ? session.botId : undefined;
+        const snapshotScopeKey = op.scope === "pack" ? `pack:${packId ?? ""}` : op.scope;
 
         try {
           if (op.op === "upsert" || op.op === "update") {
@@ -1160,6 +1233,7 @@ export class MemoryConsolidatorService {
               category: op.category,
               key: op.key,
               projectId,
+              packId,
               botId,
               recordHit: false,
             });
@@ -1180,7 +1254,7 @@ export class MemoryConsolidatorService {
             }
 
             // 2. Optimistic concurrency / stale-overwrite guard: skip if target card was modified concurrently
-            const snapshotKey = `${op.scope}/${op.category}/${op.key}`;
+            const snapshotKey = `${snapshotScopeKey}/${op.category}/${op.key}`;
             const expectedFingerprint = cardSnapshot.get(snapshotKey) ?? null;
             const currentFingerprint = computeMemoryCardFingerprint(existingCard);
             if (currentFingerprint !== expectedFingerprint) {
@@ -1204,16 +1278,23 @@ export class MemoryConsolidatorService {
             }
             const resolvedTtl =
               op.ttlDays !== undefined ? op.ttlDays : (existingCard?.ttlDays ?? null);
+            const resolvedPinned =
+              op.pinned !== undefined ? op.pinned : existingCard?.pinned;
+            const resolvedTriggers =
+              op.triggers !== undefined ? op.triggers : existingCard?.triggers;
             const commitVerb = op.op === "update" ? "update" : "upsert";
             const upsertRes = await this.ctx.services.memory.upsertCard({
               scope: op.scope,
               projectId,
+              packId,
               botId,
               category: op.category,
               key: op.key,
               summary: resolvedSummary,
               content: resolvedContent,
               ttlDays: resolvedTtl,
+              ...(resolvedPinned !== undefined ? { pinned: resolvedPinned } : {}),
+              ...(resolvedTriggers !== undefined ? { triggers: resolvedTriggers } : {}),
               sourceSession: session.id,
               commitMessage: `memory(consolidate): ${commitVerb} ${op.scope}/${op.category}/${op.key} [${session.id}]`,
             });
@@ -1225,6 +1306,7 @@ export class MemoryConsolidatorService {
             appliedPersistedOps.push({
               op: "upsert",
               scope: op.scope,
+              ...(packId ? { packId } : {}),
               category: op.category,
               key: op.key,
               summary: upsertRes.card.summary,
@@ -1241,13 +1323,14 @@ export class MemoryConsolidatorService {
               commitOid: upsertRes.commitOid,
             });
           } else if (op.op === "delete") {
-            const snapshotKey = `${op.scope}/${op.category}/${op.key}`;
+            const snapshotKey = `${snapshotScopeKey}/${op.category}/${op.key}`;
             const expectedFingerprint = cardSnapshot.get(snapshotKey) ?? null;
             const existingCard = this.ctx.services.memory.readCard({
               scope: op.scope,
               category: op.category,
               key: op.key,
               projectId,
+              packId,
               botId,
               recordHit: false,
             });
@@ -1267,6 +1350,7 @@ export class MemoryConsolidatorService {
             const delRes = await this.ctx.services.memory.deleteCard({
               scope: op.scope,
               projectId,
+              packId,
               botId,
               category: op.category,
               key: op.key,
@@ -1277,6 +1361,7 @@ export class MemoryConsolidatorService {
             appliedPersistedOps.push({
               op: "delete",
               scope: op.scope,
+              ...(packId ? { packId } : {}),
               category: op.category,
               key: op.key,
               reason,
@@ -1293,6 +1378,7 @@ export class MemoryConsolidatorService {
             const card = this.ctx.services.memory.readCard({
               scope: op.scope,
               projectId,
+              packId,
               botId,
               category: op.category,
               key: op.key,
@@ -1328,6 +1414,7 @@ export class MemoryConsolidatorService {
             const promoted = this.ctx.services.memory.promoteCardToDraft({
               scope: op.scope,
               projectId,
+              packId,
               botId,
               category: op.category,
               key: op.key,
@@ -1339,6 +1426,7 @@ export class MemoryConsolidatorService {
             appliedPersistedOps.push({
               op: "promote",
               scope: op.scope,
+              ...(packId ? { packId } : {}),
               category: op.category,
               key: op.key,
               targetKind: op.targetKind,
@@ -1392,7 +1480,7 @@ export class MemoryConsolidatorService {
       const rec = this.ctx.orchestrator.recordMemoryConsolidationRun({
         sessionId: session.id,
         botId: session.botId,
-        projectId: session.projectId,
+        projectId: effectiveProjectId,
         triggerReason: params.triggerReason,
         status,
         ops: appliedPersistedOps,
@@ -1540,6 +1628,9 @@ export class MemoryConsolidatorService {
       if (card.scope === "project" && card.scopeId) {
         const proj = projectsBySlug.get(card.scopeId);
         return { scopeId: proj?.id ?? card.scopeId, scopeLabel: proj?.name ?? card.scopeId };
+      }
+      if (card.scope === "pack" && card.scopeId) {
+        return { scopeId: card.scopeId, scopeLabel: card.scopeId };
       }
       if (card.scope === "bot" && card.scopeId) {
         const bot = botsBySlug.get(card.scopeId);

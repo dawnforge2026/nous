@@ -111,11 +111,15 @@ import { BrowserService } from "./services/browser-service.js";
 import {
   ContextCompilerService,
   extractTargetPathsFromPrompt,
+  PER_TURN_RECALL_MAX_BYTES,
   PRE_RUN_CONTEXT_PACK_MAX_BYTES,
   PRE_RUN_WORKTREE_MAX_CHANGED_FILES,
   PRE_RUN_WORKTREE_STATUS_TIMEOUT_MS,
+  type CompiledPerTurnRecall,
   type CompiledPreRunContextPack,
+  type CompilePerTurnRecallOptions,
   type CompilePreRunContextPackOptions,
+  type PitfallInterceptorStats,
   type PreRunWorktreeSnapshot,
 } from "./services/context-compiler.js";
 import { DecisionService } from "./services/decision-service.js";
@@ -244,6 +248,7 @@ export {
   createApnsJwt,
   createProxyAwarePushFetch,
   extractTargetPathsFromPrompt,
+  PER_TURN_RECALL_MAX_BYTES,
   PRE_RUN_CONTEXT_PACK_MAX_BYTES,
   PRE_RUN_WORKTREE_MAX_CHANGED_FILES,
   PRE_RUN_WORKTREE_STATUS_TIMEOUT_MS,
@@ -407,6 +412,9 @@ export class HubServer {
   private readonly sessionLastCwd = new Map<string, string>();
   private readonly sessionBriefHashes = new Map<string, string>();
   private readonly sessionKnowledgeHashes = new Map<string, string>();
+  private readonly injectedMemoryKeys = new Map<string, Map<string, string>>();
+  private readonly pendingPitfallHints = new Map<string, string[]>();
+  private readonly hintedPitfallKeysBySession = new Map<string, Set<string>>();
   private readonly toolCallCategoriesBySession = new Map<string, Map<string, ToolCategory>>();
   private readonly childReportFlushInFlight = new Set<string>();
   private readonly doctorSyncInFlight = new Set<string>();
@@ -992,6 +1000,9 @@ export class HubServer {
       sessionLastCwd: this.sessionLastCwd,
       sessionBriefHashes: this.sessionBriefHashes,
       sessionKnowledgeHashes: this.sessionKnowledgeHashes,
+      injectedMemoryKeys: this.injectedMemoryKeys,
+      pendingPitfallHints: this.pendingPitfallHints,
+      hintedPitfallKeysBySession: this.hintedPitfallKeysBySession,
       toolCallCategoriesBySession: this.toolCallCategoriesBySession,
       childReportFlushInFlight: this.childReportFlushInFlight,
       doctorSyncInFlight: this.doctorSyncInFlight,
@@ -1671,6 +1682,9 @@ export class HubServer {
     this.sessionLastCwd.clear();
     this.sessionBriefHashes.clear();
     this.sessionKnowledgeHashes.clear();
+    this.injectedMemoryKeys.clear();
+    this.pendingPitfallHints.clear();
+    this.hintedPitfallKeysBySession.clear();
 
     for (const e of this.ephemeralRunResolvers.values()) {
       clearTimeout(e.timer);
@@ -1753,6 +1767,17 @@ export class HubServer {
     opts?: CompilePreRunContextPackOptions,
   ): Promise<CompiledPreRunContextPack> {
     return this.ctx.services.contextCompiler.compilePreRunContextPack(sess, opts);
+  }
+
+  public compilePerTurnRecallContext(
+    sess: SessionRecord,
+    opts: CompilePerTurnRecallOptions,
+  ): CompiledPerTurnRecall {
+    return this.ctx.services.contextCompiler.compilePerTurnRecallContext(sess, opts);
+  }
+
+  public getPitfallInterceptorStats(): PitfallInterceptorStats {
+    return this.ctx.services.contextCompiler.getPitfallInterceptorStats();
   }
 
   public getBotSoftRolloverSteps(botId: string): number | null {

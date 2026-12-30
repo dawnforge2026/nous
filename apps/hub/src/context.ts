@@ -107,8 +107,12 @@ import type { HubHookRegistry } from "./hook-registry.js";
 import type { NodeHttp2ApnsProviderConfig } from "./services/apns-provider.js";
 import type { HubCliQuotaService } from "./services/cli-quota-service.js";
 import type {
+  CompiledPerTurnRecall,
   CompiledPreRunContextPack,
+  CompilePerTurnRecallOptions,
   CompilePreRunContextPackOptions,
+  InterceptedPitfallHint,
+  PitfallInterceptorStats,
 } from "./services/context-compiler.js";
 import type { HubNativeCapabilitiesService } from "./services/native-capabilities-service.js";
 import type {
@@ -714,9 +718,12 @@ export interface MemoryServiceFacade {
     botRef: string,
     opts?: { requireKnownBot?: boolean },
   ): { botId: string | null; slug: string; label: string };
+  resolvePackScope(packRef: string): { packId: string; slug: string; label: string };
   listCards(opts?: {
     scope?: "all" | MemoryCardScope;
     projectId?: string;
+    packId?: string;
+    packSlugs?: readonly string[];
     botId?: string;
     category?: MemoryCardCategory;
     includeExpired?: boolean;
@@ -726,6 +733,7 @@ export interface MemoryServiceFacade {
     category: MemoryCardCategory;
     key: string;
     projectId?: string;
+    packId?: string;
     botId?: string;
     recordHit?: boolean;
   }): MemoryCardDetail | null;
@@ -737,6 +745,7 @@ export interface MemoryServiceFacade {
     category: MemoryCardCategory;
     key: string;
     projectId?: string;
+    packId?: string;
     botId?: string;
     reason?: string;
   }): Promise<{ ok: true; commitOid: string; relativePath: string }>;
@@ -745,6 +754,7 @@ export interface MemoryServiceFacade {
   ): { draft: EnrichedSkillDraft };
   selectRelevantCards(opts: {
     projectId?: string | null;
+    packSlugs?: readonly string[] | null;
     botId?: string | null;
     stageTag?: string | null;
     targetPaths?: readonly string[];
@@ -769,6 +779,20 @@ export interface ContextCompilerServiceFacade {
     session: SessionRecord,
     opts?: CompilePreRunContextPackOptions,
   ): Promise<CompiledPreRunContextPack>;
+  compilePerTurnRecallContext(
+    session: SessionRecord,
+    opts: CompilePerTurnRecallOptions,
+  ): CompiledPerTurnRecall;
+  interceptToolErrorPitfall(
+    sessionId: string,
+    toolOutput: string,
+    toolName?: string,
+  ): InterceptedPitfallHint | null;
+  drainPendingPitfallHintsXml(sessionId: string): {
+    xml: string;
+    drainedHints: string[];
+  };
+  getPitfallInterceptorStats(): PitfallInterceptorStats;
 }
 
 export interface MemoryConsolidatorServiceFacade {
@@ -1267,6 +1291,9 @@ export interface HubContext {
   readonly sessionLastCwd: Map<string, string>;
   readonly sessionBriefHashes: Map<string, string>;
   readonly sessionKnowledgeHashes: Map<string, string>;
+  readonly injectedMemoryKeys: Map<string, Map<string, string>>;
+  readonly pendingPitfallHints: Map<string, string[]>;
+  readonly hintedPitfallKeysBySession: Map<string, Set<string>>;
   readonly toolCallCategoriesBySession: Map<string, Map<string, ToolCategory>>;
   readonly childReportFlushInFlight: Set<string>;
   readonly doctorSyncInFlight: Set<string>;
