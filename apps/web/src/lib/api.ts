@@ -275,7 +275,7 @@ export interface PlanEntry {
   activeForm?: string;
 }
 
-export type SessionPlanSource = "acp" | "tool";
+export type SessionPlanSource = "acp" | "tool" | "system";
 
 export interface SessionPlanSnapshot {
   planId?: string;
@@ -7401,6 +7401,20 @@ export async function updateSessionApi(
       body: JSON.stringify(patch),
     },
   );
+}
+
+export async function clearSessionPlan(
+  hubUrl: string,
+  sessionId: string,
+): Promise<{ ok: true; sessionId: string; cleared: boolean; session: SessionSummary }> {
+  return await hubFetch<{
+    ok: true;
+    sessionId: string;
+    cleared: boolean;
+    session: SessionSummary;
+  }>(hubUrl, `/api/v1/sessions/${encodeURIComponent(sessionId)}/plan`, {
+    method: "DELETE",
+  });
 }
 
 export async function triggerSessionCompact(

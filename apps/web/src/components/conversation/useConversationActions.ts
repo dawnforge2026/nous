@@ -6,6 +6,7 @@ import {
   bindSessionToWorkstream,
   buildWorkstreamPrefillFromSession,
   cancelBrowserTakeover,
+  clearSessionPlan,
   deleteCronJob,
   dismissDecision,
   exportSessionToDownload,
@@ -679,6 +680,7 @@ export function useConversationActions({
   const [refreshingTitle, setRefreshingTitle] = useState(false);
   const [sessionWakeups, setSessionWakeups] = useState<CronJobRecord[]>([]);
   const [wakeupActionBusy, setWakeupActionBusy] = useState(false);
+  const [planDismissBusy, setPlanDismissBusy] = useState(false);
   const [customModelInput, setCustomModelInput] = useState(session.model);
   const { providerCatalog, refreshProviderCatalog } = useProviderModelCatalog(hubUrl, {
     reconnectTick,
@@ -2304,6 +2306,19 @@ export function useConversationActions({
     }
   }
 
+  async function handleDismissPlan() {
+    if (planDismissBusy) return;
+    setPlanDismissBusy(true);
+    try {
+      await clearSessionPlan(hubUrl, activeStreamSessionIdRef.current);
+      onRefresh();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "清除计划失败");
+    } finally {
+      setPlanDismissBusy(false);
+    }
+  }
+
   async function handleRefreshTitleFromGoal() {
     if (refreshingTitle) return;
     setRefreshingTitle(true);
@@ -2493,6 +2508,7 @@ export function useConversationActions({
     refreshingTitle,
     activeSessionWakeup,
     wakeupActionBusy,
+    planDismissBusy,
     customModelInput,
     setCustomModelInput,
     refreshProviderCatalog,
@@ -2563,6 +2579,7 @@ export function useConversationActions({
     handleQuickEditLastTurn,
     handleTriggerWakeupNow,
     handleCancelWakeup,
+    handleDismissPlan,
     handleSaveWorkstreamLink: stableHeaderActions.handleSaveWorkstreamLink,
     handleDetachWorkstream: stableHeaderActions.handleDetachWorkstream,
     handleSwitchModel,

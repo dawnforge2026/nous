@@ -1,3 +1,4 @@
+export { DEFAULT_STALE_PLAN_TURN_GAP, isSessionPlanStale } from "@nous/protocol";
 export * from "./database.js";
 export * from "./migrations/v15-session-fork.js";
 export * from "./migrations/v16-agentops-anomalies.js";
