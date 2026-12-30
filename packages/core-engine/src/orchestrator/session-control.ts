@@ -565,12 +565,14 @@ export class SessionControlService {
     const published: DurableEventBroadcast[] = [];
 
     this.ctx.coreDb.transaction(() => {
-      // Collect target + all descendants in the same root tree
+      // Collect target + all delegation/rollover descendants in the same root tree,
+      // stopping at independent sidechat and fork boundaries.
       const allInRoot = this.ctx.coreDb.db
-        .prepare("SELECT id, parent_session_id, node_id, generation, turn_count FROM sessions WHERE root_session_id = ?")
+        .prepare("SELECT id, parent_session_id, edge_kind, node_id, generation, turn_count FROM sessions WHERE root_session_id = ?")
         .all(target.rootSessionId) as Array<{
         id: string;
         parent_session_id: string | null;
+        edge_kind: string;
         node_id: string;
         generation: number;
         turn_count: number;
@@ -581,6 +583,7 @@ export class SessionControlService {
       while (added) {
         added = false;
         for (const s of allInRoot) {
+          if (s.edge_kind === "sidechat" || s.edge_kind === "fork") continue;
           if (s.parent_session_id && toCancel.has(s.parent_session_id) && !toCancel.has(s.id)) {
             toCancel.add(s.id);
             added = true;
