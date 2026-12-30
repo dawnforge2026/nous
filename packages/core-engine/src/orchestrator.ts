@@ -950,6 +950,7 @@ export class CoreOrchestrator {
     baseRef: string;
     cowStrategy?: CowStrategy;
     clonedFromWorktreeId?: string | null;
+    worktreePoolSlot?: string | null;
     status?: WorktreeRecordStatus;
   }): WorktreeRecord {
     return this.workstreams.recordWorktree(params);

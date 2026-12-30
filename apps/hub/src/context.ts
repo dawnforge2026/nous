@@ -543,6 +543,19 @@ export interface WorkstreamServiceFacade {
     cwd: string,
   ): { allowed: boolean; baseRoots?: string[] };
   probeWorktreeHealth(wt: WorktreeRecord): Promise<WorkstreamWorktreeHealth>;
+  releaseOrRemoveWorktree(
+    wt: WorktreeRecord,
+    opts?: { force?: boolean; exists?: boolean; deleteBranch?: boolean },
+  ): Promise<{ mode: "pool_release" | "remove"; slotId?: string }>;
+  cleanupWorkstreamWorktreesForArchive(params: {
+    workstreamId: string;
+    removeWorktreeIds?: string[];
+    forceWorktreeIds?: string[];
+  }): Promise<{
+    removedWorktreeIds: string[];
+    releasedPoolSlotIds: string[];
+    failedWorktrees: Array<{ worktreeId: string; worktreePath?: string; error: string }>;
+  }>;
   buildSuggestedClosureSummary(
     ws: WorkstreamRecord,
     docs: WorkstreamDocSummary[],

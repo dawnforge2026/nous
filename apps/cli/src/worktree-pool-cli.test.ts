@@ -91,6 +91,29 @@ describe("@nous/cli Pre-Warmed Worktree Pool commands & Rule 6 docs sync", () =>
         );
         return;
       }
+      if (url === "/api/v1/projects" && req.method === "POST") {
+        res.statusCode = 201;
+        res.end(
+          JSON.stringify({
+            project: {
+              id: "proj_cli_pool",
+              ...(body as Record<string, unknown>),
+            },
+          }),
+        );
+        return;
+      }
+      if (url === "/api/v1/projects/proj_cli_pool" && req.method === "PATCH") {
+        res.end(
+          JSON.stringify({
+            project: {
+              id: "proj_cli_pool",
+              ...(body as Record<string, unknown>),
+            },
+          }),
+        );
+        return;
+      }
       if (url === "/api/v1/worktrees/pool/release") {
         res.end(
           JSON.stringify({
@@ -259,12 +282,97 @@ describe("@nous/cli Pre-Warmed Worktree Pool commands & Rule 6 docs sync", () =>
     });
   });
 
+  it("exposes --worktree-pool-root on nous projects create|add|update --json", async () => {
+    const { baseUrl, requests } = await startMockHub();
+    const logs: string[] = [];
+    vi.spyOn(console, "log").mockImplementation((msg) => {
+      logs.push(String(msg));
+    });
+
+    await buildCli().parseAsync([
+      "node",
+      "nous",
+      "--hub",
+      baseUrl,
+      "projects",
+      "create",
+      "--name",
+      "pooled-proj",
+      "--node",
+      "node-pool-auto",
+      "--repo",
+      "/work/repo",
+      "--worktree-pool-root",
+      "/work/pool",
+      "--json",
+    ]);
+    expect(JSON.parse(logs.at(-1)!)).toMatchObject({
+      project: {
+        name: "pooled-proj",
+        worktreePoolRoot: "/work/pool",
+      },
+    });
+
+    await buildCli().parseAsync([
+      "node",
+      "nous",
+      "--hub",
+      baseUrl,
+      "projects",
+      "update",
+      "proj_cli_pool",
+      "--worktree-pool-root",
+      "/work/pool-v2",
+      "--json",
+    ]);
+    expect(JSON.parse(logs.at(-1)!)).toMatchObject({
+      project: {
+        worktreePoolRoot: "/work/pool-v2",
+      },
+    });
+
+    await buildCli().parseAsync([
+      "node",
+      "nous",
+      "--hub",
+      baseUrl,
+      "projects",
+      "update",
+      "proj_cli_pool",
+      "--worktree-pool-root",
+      "clear",
+      "--json",
+    ]);
+    expect(JSON.parse(logs.at(-1)!)).toMatchObject({
+      project: {
+        worktreePoolRoot: null,
+      },
+    });
+
+    const createReq = requests.find((r) => r.method === "POST" && r.url === "/api/v1/projects");
+    expect(createReq?.body).toMatchObject({
+      name: "pooled-proj",
+      nodeId: "node-pool-auto",
+      repoPath: "/work/repo",
+      worktreePoolRoot: "/work/pool",
+    });
+    const patchReqs = requests.filter(
+      (r) => r.method === "PATCH" && r.url === "/api/v1/projects/proj_cli_pool",
+    );
+    expect(patchReqs.map((r) => r.body)).toEqual([
+      { worktreePoolRoot: "/work/pool-v2" },
+      { worktreePoolRoot: null },
+    ]);
+  });
+
   it("keeps Rule 6 skills docs synced with worktree pool subcommands", () => {
     expect(CLI_SKILLS_MANUAL).toContain("nous worktree pool status|warmup|acquire|release");
+    expect(CLI_SKILLS_MANUAL).toContain("--worktree-pool-root");
     const tmRef = readBundledSkill("nous/timemachine");
     expect(tmRef?.markdown).toContain("nous worktree pool warmup");
     expect(tmRef?.markdown).toContain("nous worktree pool status");
     expect(tmRef?.markdown).toContain("nous worktree pool acquire");
     expect(tmRef?.markdown).toContain("nous worktree pool release");
+    expect(tmRef?.markdown).toContain("--worktree-pool-root");
   });
 });

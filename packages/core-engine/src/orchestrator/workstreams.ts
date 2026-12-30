@@ -1035,6 +1035,7 @@ export class WorkstreamService {
       baseRef: String(row.base_ref ?? ""),
       cowStrategy: row.cow_strategy as CowStrategy,
       clonedFromWorktreeId: (row.cloned_from_worktree_id as string | null) ?? null,
+      worktreePoolSlot: (row.worktree_pool_slot as string | null) ?? null,
       status: row.status as WorktreeRecordStatus,
       lastUsedAt: Number(row.last_used_at),
       createdAt: Number(row.created_at),
@@ -1052,6 +1053,7 @@ export class WorkstreamService {
     baseRef: string;
     cowStrategy?: CowStrategy;
     clonedFromWorktreeId?: string | null;
+    worktreePoolSlot?: string | null;
     status?: WorktreeRecordStatus;
   }): WorktreeRecord {
     const cowStrategy = CowStrategySchema.parse(params.cowStrategy ?? "none");
@@ -1089,6 +1091,10 @@ export class WorkstreamService {
           params.clonedFromWorktreeId !== undefined
             ? params.clonedFromWorktreeId
             : ((existingRow.cloned_from_worktree_id as string | null) ?? null);
+        const nextPoolSlot =
+          params.worktreePoolSlot !== undefined
+            ? params.worktreePoolSlot
+            : ((existingRow.worktree_pool_slot as string | null) ?? null);
         const nextStatus =
           params.status !== undefined ? status : (existingRow.status as WorktreeRecordStatus);
         this.ctx.coreDb.db
@@ -1103,6 +1109,7 @@ export class WorkstreamService {
                base_ref = ?,
                cow_strategy = ?,
                cloned_from_worktree_id = ?,
+               worktree_pool_slot = ?,
                status = ?,
                last_used_at = ?
              WHERE id = ?`,
@@ -1117,6 +1124,7 @@ export class WorkstreamService {
             params.baseRef,
             nextCow,
             nextClonedFrom,
+            nextPoolSlot,
             nextStatus,
             now,
             existingId,
@@ -1129,8 +1137,8 @@ export class WorkstreamService {
         .prepare(
           `INSERT INTO worktrees (
              id, node_id, project_id, workstream_id, repo_path, worktree_path,
-             branch, base_ref, cow_strategy, cloned_from_worktree_id, status, last_used_at, created_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+             branch, base_ref, cow_strategy, cloned_from_worktree_id, worktree_pool_slot, status, last_used_at, created_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           id,
@@ -1143,6 +1151,7 @@ export class WorkstreamService {
           params.baseRef,
           cowStrategy,
           params.clonedFromWorktreeId ?? null,
+          params.worktreePoolSlot ?? null,
           status,
           now,
           now,

@@ -5,7 +5,7 @@ import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   applyMigrationV28,
-  applyMigrationV40,
+  applyMigrationV41,
   CoreDatabase,
   CoreEventBus,
   CoreOrchestrator,
@@ -13,7 +13,7 @@ import {
   SCHEMA_VERSION,
 } from "./index.js";
 
-describe("Core Engine Knowledge v2 Phase 1 (v40 pack scope migration & session_fts query planner)", () => {
+describe("Core Engine Knowledge v2 Phase 1 (v41 pack scope migration & session_fts query planner)", () => {
   const tempDirs: string[] = [];
 
   function makeTempDir(prefix: string): string {
@@ -28,8 +28,8 @@ describe("Core Engine Knowledge v2 Phase 1 (v40 pack scope migration & session_f
     }
   });
 
-  it("applies migration v40 idempotently on legacy v28 memory_card_stats and supports pack scope stats", () => {
-    const dir = makeTempDir("nous-v40-mig-");
+  it("applies migration v41 idempotently on legacy v28 memory_card_stats and supports pack scope stats", () => {
+    const dir = makeTempDir("nous-v41-mig-");
     const dbPath = join(dir, "legacy.sqlite");
 
     // 1. Seed a legacy v28 memory_card_stats table (CHECK only global/project/bot)
@@ -42,17 +42,17 @@ describe("Core Engine Knowledge v2 Phase 1 (v40 pack scope migration & session_f
       )
       .run("global::env:node-ver", "global", "", "env", "node-ver", 4, 1700000000000, 1700000000000);
 
-    // 2. Apply v40 twice (first rebuilds, second is idempotent no-op)
-    const first = applyMigrationV40(raw);
+    // 2. Apply v41 twice (first rebuilds, second is idempotent no-op)
+    const first = applyMigrationV41(raw);
     expect(first.rebuiltMemoryCardStats).toBe(true);
-    const second = applyMigrationV40(raw);
+    const second = applyMigrationV41(raw);
     expect(second.rebuiltMemoryCardStats).toBe(false);
     raw.close();
 
-    // 3. Reopen via CoreDatabase and verify SCHEMA_VERSION >= 40, preserved row, and pack stats
+    // 3. Reopen via CoreDatabase and verify SCHEMA_VERSION >= 41, preserved row, and pack stats
     const coreDb = new CoreDatabase(dbPath);
     try {
-      expect(SCHEMA_VERSION).toBeGreaterThanOrEqual(40);
+      expect(SCHEMA_VERSION).toBeGreaterThanOrEqual(41);
       const bus = new CoreEventBus();
       const orch = new CoreOrchestrator(coreDb, bus);
 

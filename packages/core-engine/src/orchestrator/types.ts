@@ -1,5 +1,6 @@
 import type {
   AcpPermissionPolicy,
+  AcpWarmPoolDiagnostics,
   ApprovalRiskTier,
   ApprovalRulesConfig,
   ArtifactRef,
@@ -193,6 +194,7 @@ export interface NodeTelemetryUpdate {
   memoryUsedMb?: number | null;
   memoryTotalMb?: number | null;
   agentVersion?: string | null;
+  acpWarmPool?: AcpWarmPoolDiagnostics | null;
 }
 
 export interface SessionSearchHit {
@@ -322,6 +324,7 @@ export interface NodeRecord {
   memoryUsedMb?: number | null;
   memoryTotalMb?: number | null;
   agentVersion?: string | null;
+  acpWarmPool?: AcpWarmPoolDiagnostics | null;
   offlineDismissedAt?: number | null;
 }
 
