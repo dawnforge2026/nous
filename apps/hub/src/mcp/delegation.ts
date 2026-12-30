@@ -86,6 +86,10 @@ export function registerDelegationMcpTools(ctx: HubContext): void {
             enum: ["off", "minimal", "low", "medium", "high", "xhigh", "max"],
             description: "Optional effort override",
           },
+          fast: {
+            type: "boolean",
+            description: "Optional per-turn fast-mode override (applies ONLY to this turn without mutating sticky session defaults)",
+          },
           useSandbox: { type: "boolean" },
           inheritedSoftGrants: {
             type: "array",
@@ -131,6 +135,7 @@ export function registerDelegationMcpTools(ctx: HubContext): void {
         model: typeof args.model === "string" ? args.model : undefined,
         effort:
           args.effort !== undefined ? EffortLevelSchema.parse(args.effort) : undefined,
+        fast: typeof args.fast === "boolean" ? args.fast : undefined,
         useSandbox: typeof args.useSandbox === "boolean" ? args.useSandbox : undefined,
         inheritedSoftGrants: Array.isArray(args.inheritedSoftGrants)
           ? args.inheritedSoftGrants.filter((x): x is string => typeof x === "string")
@@ -147,6 +152,10 @@ export function registerDelegationMcpTools(ctx: HubContext): void {
           cwd: prepared.cwd,
           permissionLevel: toolCtx.permissionLevel,
           useSandbox: prepared.useSandbox,
+          ...(prepared.turnEffortOverride !== undefined
+            ? { effort: prepared.turnEffortOverride }
+            : {}),
+          ...(prepared.turnFastOverride !== undefined ? { fast: prepared.turnFastOverride } : {}),
         });
       } catch (err) {
         await ctx.services.delegation.rollbackPreparedTask(prepared);
@@ -218,6 +227,7 @@ export function registerDelegationMcpTools(ctx: HubContext): void {
                 provider: { type: "string" },
                 model: { type: "string" },
                 effort: { type: "string", enum: ["off", "minimal", "low", "medium", "high", "xhigh", "max"] },
+                fast: { type: "boolean" },
                 useSandbox: { type: "boolean" },
                 inheritedSoftGrants: {
                   type: "array",
@@ -280,6 +290,7 @@ export function registerDelegationMcpTools(ctx: HubContext): void {
           model: typeof obj.model === "string" ? obj.model : undefined,
           effort:
             obj.effort !== undefined ? EffortLevelSchema.parse(obj.effort) : undefined,
+          fast: typeof obj.fast === "boolean" ? obj.fast : undefined,
           useSandbox: typeof obj.useSandbox === "boolean" ? obj.useSandbox : undefined,
           inheritedSoftGrants: Array.isArray(obj.inheritedSoftGrants)
             ? obj.inheritedSoftGrants.filter((x): x is string => typeof x === "string")
@@ -325,6 +336,10 @@ export function registerDelegationMcpTools(ctx: HubContext): void {
             cwd: prepared.cwd,
             permissionLevel: toolCtx.permissionLevel,
             useSandbox: prepared.useSandbox,
+            ...(prepared.turnEffortOverride !== undefined
+              ? { effort: prepared.turnEffortOverride }
+              : {}),
+            ...(prepared.turnFastOverride !== undefined ? { fast: prepared.turnFastOverride } : {}),
           });
           tasksOut.push({
             toolCategory: "delegate",
@@ -416,6 +431,15 @@ export function registerDelegationMcpTools(ctx: HubContext): void {
           cwd: { type: "string" },
           steerIfRunning: { type: "boolean" },
           useSandbox: { type: "boolean" },
+          effort: {
+            type: "string",
+            enum: ["off", "minimal", "low", "medium", "high", "xhigh", "max"],
+            description: "Optional per-turn reasoning effort override (never mutates sticky session default)",
+          },
+          fast: {
+            type: "boolean",
+            description: "Optional per-turn fast-mode override (never mutates sticky session default)",
+          },
         },
         required: ["sessionId", "text"],
       },
@@ -484,6 +508,10 @@ export function registerDelegationMcpTools(ctx: HubContext): void {
       const useSandbox =
         typeof args.useSandbox === "boolean" ? args.useSandbox : ctx.defaultUseSandbox;
 
+      const turnEffort =
+        args.effort !== undefined ? EffortLevelSchema.parse(args.effort) : undefined;
+      const turnFast = typeof args.fast === "boolean" ? args.fast : undefined;
+
       const receipt = await ctx.services.turnLifecycle.submitTurnWithBriefRefreshAsync({
         callerId: `session_send:${toolCtx.sessionId}`,
         requestId: `send_${randomUUID().slice(0, 12)}`,
@@ -492,6 +520,8 @@ export function registerDelegationMcpTools(ctx: HubContext): void {
         cwd,
         permissionLevel: toolCtx.permissionLevel,
         useSandbox,
+        ...(turnEffort !== undefined ? { effort: turnEffort } : {}),
+        ...(turnFast !== undefined ? { fast: turnFast } : {}),
       });
       return {
         sessionId: receipt.sessionId,

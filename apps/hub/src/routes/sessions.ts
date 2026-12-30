@@ -1730,6 +1730,8 @@ export function registerSessionRoutes(app: Hono, ctx: HubContext): void {
           ? { additionalReadDirs: body.additionalReadDirs }
           : {}),
         useSandbox: body.useSandbox ?? ctx.defaultUseSandbox,
+        ...(body.effort !== undefined ? { effort: body.effort } : {}),
+        ...(body.fast !== undefined ? { fast: body.fast } : {}),
         ...(body.completionCallback ? { completionCallback: body.completionCallback } : {}),
       });
       const safeReceipt = receipt.continuityBrief

@@ -38,6 +38,134 @@ import {
 const MAX_INVARIANT_REMINDER_BYTES = 2048;
 const DATA_IMAGE_URI_RE = /data:(image\/[a-zA-Z0-9.+-]+);base64,([A-Za-z0-9+/=\s]+)/g;
 
+interface PendingTurnRuntimeOverride {
+  sessionId: string;
+  effort?: EffortLevel;
+  fast?: boolean;
+}
+
+interface TurnRuntimeOverrideStore {
+  pendingByRunId: Map<string, PendingTurnRuntimeOverride>;
+  sessionFastOverrideActive: Set<string>;
+}
+
+const TURN_RUNTIME_OVERRIDES_BY_CTX = new WeakMap<HubContext, TurnRuntimeOverrideStore>();
+
+function getTurnRuntimeOverrideStore(ctx: HubContext): TurnRuntimeOverrideStore {
+  let store = TURN_RUNTIME_OVERRIDES_BY_CTX.get(ctx);
+  if (!store) {
+    store = {
+      pendingByRunId: new Map(),
+      sessionFastOverrideActive: new Set(),
+    };
+    TURN_RUNTIME_OVERRIDES_BY_CTX.set(ctx, store);
+  }
+  return store;
+}
+
+function recordPendingTurnRuntimeOverride(
+  ctx: HubContext,
+  runId: string,
+  override: PendingTurnRuntimeOverride,
+): void {
+  if (!runId || (override.effort === undefined && override.fast === undefined)) return;
+  const store = getTurnRuntimeOverrideStore(ctx);
+  // Bounded safety cap in case abandoned runs never dispatch
+  if (store.pendingByRunId.size >= 512) {
+    const oldestKey = store.pendingByRunId.keys().next().value;
+    if (oldestKey !== undefined) store.pendingByRunId.delete(oldestKey);
+  }
+  store.pendingByRunId.set(runId, override);
+}
+
+/**
+ * Resolves transient per-turn `effort` (model-clamped) and `fast` overrides for `session.run_turn`
+ * dispatch WITHOUT mutating sticky SQLite session defaults (`sess.effort` / `sess.extraConfigOptions`).
+ * Also emits an explicit baseline `fast` reset on the first subsequent turn after a transient `fast`
+ * override so warm ACP processes automatically restore the session's configured baseline.
+ */
+export function prepareTurnRuntimeOverridesForDispatch(
+  ctx: HubContext,
+  runId: string,
+  sess: SessionRecord,
+): {
+  effort?: EffortLevel;
+  extraConfigOptions?: Record<string, string>;
+  commit: () => void;
+  rollback: () => void;
+} {
+  const store = getTurnRuntimeOverrideStore(ctx);
+  const pending = runId ? store.pendingByRunId.get(runId) : undefined;
+  const prevFastActive = store.sessionFastOverrideActive.has(sess.id);
+
+  let effort: EffortLevel | undefined;
+  if (pending?.effort !== undefined) {
+    effort = ctx.services.turnLifecycle.clampEffortForModel({
+      nodeId: sess.nodeId,
+      provider: sess.provider,
+      model: sess.model,
+      effort: pending.effort,
+    });
+  }
+
+  const baseExtra: Record<string, string> =
+    sess.extraConfigOptions && Object.keys(sess.extraConfigOptions).length > 0
+      ? { ...sess.extraConfigOptions }
+      : {};
+
+  let nextExtra: Record<string, string> | undefined;
+  let nextFastActive = prevFastActive;
+
+  if (pending?.fast !== undefined) {
+    const desiredFast = pending.fast ? "on" : "off";
+    nextExtra = { ...baseExtra, fast: desiredFast };
+    const baselineFast = baseExtra.fast ?? "off";
+    nextFastActive = desiredFast !== baselineFast;
+  } else if (prevFastActive) {
+    const baselineFast = baseExtra.fast ?? "off";
+    nextExtra = { ...baseExtra, fast: baselineFast };
+    nextFastActive = false;
+  } else if (Object.keys(baseExtra).length > 0) {
+    nextExtra = baseExtra;
+  }
+
+  return {
+    ...(effort !== undefined ? { effort } : {}),
+    ...(nextExtra && Object.keys(nextExtra).length > 0 ? { extraConfigOptions: nextExtra } : {}),
+    commit: () => {
+      if (pending && runId) {
+        store.pendingByRunId.delete(runId);
+      }
+      if (nextFastActive) {
+        store.sessionFastOverrideActive.add(sess.id);
+      } else {
+        store.sessionFastOverrideActive.delete(sess.id);
+      }
+    },
+    rollback: () => {
+      if (pending && runId) {
+        store.pendingByRunId.set(runId, pending);
+      }
+      if (prevFastActive) {
+        store.sessionFastOverrideActive.add(sess.id);
+      } else {
+        store.sessionFastOverrideActive.delete(sess.id);
+      }
+    },
+  };
+}
+
+function clearSessionTurnRuntimeOverrides(ctx: HubContext, sessionId: string): void {
+  const store = TURN_RUNTIME_OVERRIDES_BY_CTX.get(ctx);
+  if (!store) return;
+  store.sessionFastOverrideActive.delete(sessionId);
+  for (const [runId, entry] of store.pendingByRunId.entries()) {
+    if (entry.sessionId === sessionId) {
+      store.pendingByRunId.delete(runId);
+    }
+  }
+}
+
 function estimateBase64ByteLength(b64: string): number {
   const compact = b64.replace(/\s+/g, "");
   if (!compact) return 0;
@@ -815,7 +943,16 @@ export class TurnLifecycleService implements TurnLifecycleServiceFacade {
   public submitTurnWithBriefRefresh(
     params: HubSubmitTurnParams,
   ): ReturnType<CoreOrchestrator["submitTurn"]> {
-    const { skipContextPack: _skip, targetPaths: _targetPaths, ...coreParams } = params;
+    const {
+      skipContextPack: _skip,
+      targetPaths: _targetPaths,
+      effort: rawTurnEffort,
+      fast: rawTurnFast,
+      ...coreParams
+    } = params;
+    const turnEffort =
+      rawTurnEffort !== undefined ? EffortLevelSchema.parse(rawTurnEffort) : undefined;
+    const turnFast = typeof rawTurnFast === "boolean" ? rawTurnFast : undefined;
     const sess = this.ctx.orchestrator.getSession(coreParams.sessionId);
     const refresh = this.computeWorkstreamBriefRefresh(sess, coreParams.systemContextUpdate);
     const softWarn = this.evaluateBotSoftRolloverWarning(
@@ -829,6 +966,13 @@ export class TurnLifecycleService implements TurnLifecycleServiceFacade {
         ? { systemContextUpdate: softWarn.systemContextUpdate }
         : {}),
     });
+    if (!receipt.deduplicated && (turnEffort !== undefined || turnFast !== undefined)) {
+      recordPendingTurnRuntimeOverride(this.ctx, receipt.runId, {
+        sessionId: receipt.sessionId,
+        ...(turnEffort !== undefined ? { effort: turnEffort } : {}),
+        ...(turnFast !== undefined ? { fast: turnFast } : {}),
+      });
+    }
     if (refresh.briefHash) {
       this.ctx.sessionBriefHashes.set(receipt.sessionId, refresh.briefHash);
     }
@@ -845,7 +989,16 @@ export class TurnLifecycleService implements TurnLifecycleServiceFacade {
   public async submitTurnWithBriefRefreshAsync(
     params: HubSubmitTurnParams,
   ): Promise<ReturnType<CoreOrchestrator["submitTurn"]>> {
-    const { skipContextPack, targetPaths, ...coreParams } = params;
+    const {
+      skipContextPack,
+      targetPaths,
+      effort: rawTurnEffort,
+      fast: rawTurnFast,
+      ...coreParams
+    } = params;
+    const turnEffort =
+      rawTurnEffort !== undefined ? EffortLevelSchema.parse(rawTurnEffort) : undefined;
+    const turnFast = typeof rawTurnFast === "boolean" ? rawTurnFast : undefined;
     const sess = this.ctx.orchestrator.getSession(coreParams.sessionId);
     const refresh = this.computeWorkstreamBriefRefresh(sess, coreParams.systemContextUpdate);
     const softWarn = this.evaluateBotSoftRolloverWarning(
@@ -893,6 +1046,13 @@ export class TurnLifecycleService implements TurnLifecycleServiceFacade {
         ? { systemContextUpdate: softWarn.systemContextUpdate }
         : {}),
     });
+    if (!receipt.deduplicated && (turnEffort !== undefined || turnFast !== undefined)) {
+      recordPendingTurnRuntimeOverride(this.ctx, receipt.runId, {
+        sessionId: receipt.sessionId,
+        ...(turnEffort !== undefined ? { effort: turnEffort } : {}),
+        ...(turnFast !== undefined ? { fast: turnFast } : {}),
+      });
+    }
     if (refresh.briefHash) {
       this.ctx.sessionBriefHashes.set(receipt.sessionId, refresh.briefHash);
     }
@@ -999,6 +1159,7 @@ export class TurnLifecycleService implements TurnLifecycleServiceFacade {
       unpauseOnNode: false,
     });
     this.ctx.decisionResumeInFlight.delete(sessionId);
+    clearSessionTurnRuntimeOverrides(this.ctx, sessionId);
   }
 
   public buildProviderModelCatalog(): ProviderCatalogEntry[] {

@@ -520,6 +520,8 @@ export class DelegationService implements DelegationServiceFacade {
       ? task.targetPaths.filter((p): p is string => typeof p === "string" && p.trim().length > 0)
       : undefined;
     const skipContextPack = task.skipContextPack === true ? true : undefined;
+    const turnEffortOverride = !createdNewSession && task.effort !== undefined ? task.effort : undefined;
+    const turnFastOverride = typeof task.fast === "boolean" ? task.fast : undefined;
 
     return {
       targetBot,
@@ -528,6 +530,8 @@ export class DelegationService implements DelegationServiceFacade {
       cwd,
       useSandbox,
       createdNewSession,
+      ...(turnEffortOverride !== undefined ? { turnEffortOverride } : {}),
+      ...(turnFastOverride !== undefined ? { turnFastOverride } : {}),
       ...(inheritedSoftGrants ? { inheritedSoftGrants } : {}),
       ...(createdNewWorktree ? { createdNewWorktree } : {}),
       ...(targetPaths && targetPaths.length > 0 ? { targetPaths } : {}),

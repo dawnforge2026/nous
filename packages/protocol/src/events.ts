@@ -444,6 +444,10 @@ export const SubmitTurnRequestSchema = z.object({
   mcpServers: z.array(McpServerConfigSchema).optional(),
   additionalReadDirs: z.array(z.string().trim().min(1)).optional(),
   useSandbox: z.boolean().optional(),
+  /** Optional per-turn reasoning effort override (applies ONLY to this turn; never mutates sticky session effort). */
+  effort: EffortLevelSchema.optional(),
+  /** Optional per-turn fast-mode override (applies ONLY to this turn; automatically restores baseline on subsequent turns). */
+  fast: z.boolean().optional(),
   completionCallback: SessionCompletionCallbackInputSchema.optional(),
 });
 export type SubmitTurnRequest = z.infer<typeof SubmitTurnRequestSchema>;
