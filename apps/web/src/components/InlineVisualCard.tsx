@@ -12,6 +12,8 @@ import {
   registerInlineVisual,
   unregisterInlineVisual,
 } from "../lib/tauri-bridge.js";
+import { Tooltip } from "./ui/Tooltip.js";
+import "../styles/stage-composer-craft3.css";
 
 export interface InlineVisualCardProps {
   id: string;
@@ -185,15 +187,17 @@ export function InlineVisualCard({ id, title, html, theme }: InlineVisualCardPro
     <div className="visual-card" data-testid="inline-visual-card">
       <div className="visual-card-header">
         <div className="visual-card-header-left">
-          <ShieldCheck size={14} color="var(--status-ok)" style={{ flexShrink: 0 }} />
+          <Tooltip content="安全沙箱 · 零网络 (sandbox='allow-scripts'，无 allow-same-origin)">
+            <span
+              className="nous-visual-shield-icon"
+              data-testid="inline-visual-sandbox-shield"
+              aria-label="安全沙箱 · 零网络"
+              title="安全沙箱 · 零网络 (sandbox='allow-scripts', zero-network CSP)"
+            >
+              <ShieldCheck size={13.5} />
+            </span>
+          </Tooltip>
           <strong className="visual-card-title">{title}</strong>
-          <span
-            className="ui-badge ui-badge-ok"
-            style={{ flexShrink: 0 }}
-            title="sandbox='allow-scripts' without allow-same-origin; zero-network CSP"
-          >
-            沙箱 · 零网络
-          </span>
         </div>
         <div className="visual-card-header-actions">
           <button
@@ -269,14 +273,16 @@ export function InlineVisualCard({ id, title, html, theme }: InlineVisualCardPro
             <div className="nous-mermaid-lightbox-shell" onClick={(e) => e.stopPropagation()}>
               <div className="nous-mermaid-lightbox-header">
                 <div className="nous-mermaid-lightbox-title">
-                  <ShieldCheck size={14} color="var(--status-ok)" style={{ flexShrink: 0 }} />
+                  <Tooltip content="安全沙箱 · 零网络 (sandbox='allow-scripts'，无 allow-same-origin)">
+                    <span
+                      className="nous-visual-shield-icon"
+                      aria-label="安全沙箱 · 零网络"
+                      title="安全沙箱 · 零网络 (sandbox='allow-scripts', zero-network CSP)"
+                    >
+                      <ShieldCheck size={14} />
+                    </span>
+                  </Tooltip>
                   <span>{title}</span>
-                  <span
-                    className="ui-badge ui-badge-ok"
-                    title="sandbox='allow-scripts' without allow-same-origin; zero-network CSP"
-                  >
-                    沙箱 · 零网络
-                  </span>
                 </div>
                 <div className="nous-mermaid-lightbox-controls">
                   <button

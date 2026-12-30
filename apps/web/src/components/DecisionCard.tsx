@@ -16,6 +16,7 @@ import type { DecisionGrantBundleItem, DecisionOption, DecisionStatus } from "..
 import { formatRelativeTime } from "../lib/api.js";
 import { useImeCompositionGuard } from "../lib/ime.js";
 import { MarkdownRenderer } from "./MarkdownRenderer.js";
+import "../styles/stage-composer-craft3.css";
 
 const DEFAULT_GRANT_BUNDLE_TTL_MS = 24 * 3_600_000;
 
@@ -243,15 +244,10 @@ export function DecisionCard({
       data-testid="decision-card"
       data-decision-id={decision.id}
       data-status={decision.status}
+      className={`nous-hitl-card ${isPending ? "nous-hitl-card--accent" : "nous-hitl-card--resolved"}`}
       style={{
-        border: `1px solid ${isPending ? "var(--accent-primary)" : "var(--border-hairline)"}`,
-        borderRadius: "var(--radius-md, 10px)",
         padding: "13px 15px",
-        background: isPending ? "var(--bg-surface)" : "var(--bg-subtle)",
-        boxShadow: isPending ? "var(--shadow-xs)" : undefined,
         opacity: decision.status === "dismissed" || decision.status === "superseded" ? 0.78 : 1,
-        display: "flex",
-        flexDirection: "column",
         gap: 10,
       }}
     >
@@ -328,7 +324,7 @@ export function DecisionCard({
       {isPending ? (
         <>
           <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-            {decision.options.map((opt) => {
+            {decision.options.map((opt, optIdx) => {
               const checked = selectedIds.includes(opt.id);
               const hasGrantBundle = Array.isArray(opt.grantBundle) && opt.grantBundle.length > 0;
               return (
@@ -352,7 +348,7 @@ export function DecisionCard({
                       checked
                         ? "var(--accent-primary)"
                         : opt.recommended
-                          ? "var(--accent-primary)"
+                          ? "color-mix(in srgb, var(--accent-primary) 52%, var(--border-hairline))"
                           : "var(--border-hairline)"
                     }`,
                     background: checked
@@ -420,6 +416,11 @@ export function DecisionCard({
                         renderGrantBundlePreview(opt.id, opt.grantBundle!, skipGrantBundle)}
                     </div>
                   </div>
+                  {optIdx < 9 && (
+                    <kbd className="nous-hitl-kbd" style={{ marginTop: 2, flexShrink: 0 }}>
+                      {optIdx + 1}
+                    </kbd>
+                  )}
                 </button>
               );
             })}

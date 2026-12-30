@@ -464,9 +464,10 @@ describe("PR 2 Web ACP Native Slash Picker, Mode Capsule, Extra ConfigOptions & 
     expect(html).toContain('data-plan-mode="true"');
     expect(html).toContain('data-testid="composer-native-command-chip"');
     expect(html).toContain("⚡ /goal");
-    // Always-on bottom Plan pill removed from toolbar; `/plan` lives inside unified `/` menu with active badge!
+    // Always-on bottom Plan pill & standalone `/` button removed from toolbar; `/plan` lives inside unified `+` menu & `/` typing picker!
     expect(html).not.toContain('data-testid="composer-plan-toggle"');
-    expect(html).toContain('data-testid="composer-slash-btn"');
+    expect(html).not.toContain('data-testid="composer-slash-btn"');
+    expect(html).toContain('data-testid="composer-attach-btn"');
     expect(html).toContain('data-testid="native-slash-option-plan"');
     expect(html).toContain('data-active="true"');
     expect(html).toContain("已开启");
@@ -764,7 +765,9 @@ describe("PR 2 Web ACP Native Slash Picker, Mode Capsule, Extra ConfigOptions & 
         onSendOrSteer: async () => undefined,
       }),
     );
-    expect(composerHtml).toContain("nous-composer-toolbar-divider");
+    expect(composerHtml).not.toContain("nous-composer-toolbar-divider");
+    expect(composerHtml).not.toContain('data-testid="composer-slash-btn"');
+    expect(composerHtml).toContain('data-testid="composer-attach-btn"');
     const triggerMatch = /<button[^>]*data-testid="composer-model-effort-trigger"[^>]*>[\s\S]*?<\/button>/.exec(
       composerHtml,
     );

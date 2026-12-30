@@ -42,6 +42,7 @@ import {
   ZoomOut,
 } from "lucide-react";
 import { Tooltip } from "../ui/Tooltip.js";
+import "../../styles/stage-composer-craft3.css";
 import {
   fetchFilePreview,
   fetchFilePreviewRawBlob,
@@ -246,6 +247,16 @@ export function upsertRecentPreviewFiles(
   if (!cleanPath) return [...list];
   const filtered = list.filter((entry) => entry.path !== cleanPath);
   return [item, ...filtered].slice(0, Math.max(1, maxItems));
+}
+
+/**
+ * Removes a single path from the recent-opened-files list.
+ */
+export function removeRecentPreviewFile(
+  list: readonly RecentPreviewFileItem[],
+  targetPath: string,
+): RecentPreviewFileItem[] {
+  return list.filter((entry) => entry.path !== targetPath);
 }
 
 /**
@@ -864,11 +875,34 @@ export function InspectorFilesPane({
     }
     if (hydratedFilesSessionId !== currentFilesSessionId) return;
     patchInspectorPaneState(currentFilesSessionId, {
-      ...(selectedFilePath ? { openFilePath: selectedFilePath } : {}),
+      openFilePath: selectedFilePath,
       filesTreeCollapsed: treeCollapsed,
       filesExpandedDirs: expandedDirs,
     });
   }, [currentFilesSessionId, hydratedFilesSessionId, selectedFilePath, treeCollapsed, expandedDirs]);
+
+  const handleCloseCurrentFile = useCallback(() => {
+    fileAbortRef.current?.abort();
+    fileAbortRef.current = null;
+    fileReqSeqRef.current += 1;
+    clearRawBlob();
+    selectedFilePathRef.current = null;
+    previewRef.current = null;
+    setSelectedFilePath(null);
+    setPreview(null);
+    setFileLoading(false);
+    setFileError(null);
+    setHighlightRange(null);
+    setFindOpen(false);
+    setImageLightboxOpen(false);
+    if (hasRepoTree) {
+      setTreeCollapsed(false);
+    }
+    patchInspectorPaneState(currentFilesSessionId, {
+      openFilePath: null,
+      ...(hasRepoTree ? { filesTreeCollapsed: false } : {}),
+    });
+  }, [clearRawBlob, currentFilesSessionId, hasRepoTree]);
 
   const isSvgFile = useMemo(
     () => Boolean(preview && isSvgFilePreview(preview)),
@@ -2178,8 +2212,29 @@ export function InspectorFilesPane({
                     gap: 3,
                   }}
                 >
-                  <div style={{ fontSize: 11, fontWeight: 600, color: "var(--text-muted)", padding: "0 4px 2px" }}>
-                    最近打开 ({recentFiles.length})
+                  <div
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 6,
+                      padding: "0 4px 2px",
+                    }}
+                  >
+                    <span style={{ fontSize: 11, fontWeight: 600, color: "var(--text-muted)" }}>
+                      最近打开 ({recentFiles.length})
+                    </span>
+                    {recentFiles.length > 0 && (
+                      <button
+                        type="button"
+                        data-testid="recent-preview-files-clear-btn"
+                        className="ui-btn ui-btn-ghost ui-btn-xs"
+                        style={{ height: 20, padding: "0 5px", fontSize: 10.5, color: "var(--text-muted)" }}
+                        onClick={() => setRecentFiles([])}
+                      >
+                        清空最近记录
+                      </button>
+                    )}
                   </div>
                   {recentFiles.length === 0 ? (
                     <div style={{ fontSize: 11.5, color: "var(--text-faint)", padding: "8px 4px", textAlign: "center" }}>
@@ -2202,58 +2257,73 @@ export function InspectorFilesPane({
                           ? item.path.slice(0, item.path.lastIndexOf("/"))
                           : "";
                         return (
-                          <button
-                            key={item.path}
-                            type="button"
-                            data-testid="recent-preview-file-chip"
-                            data-active={isCur ? "true" : "false"}
-                            className={`ui-btn ui-btn-xs ${isCur ? "ui-btn-selected" : "ui-btn-ghost"}`}
-                            title={item.path}
-                            onClick={() => {
-                              setTreeCollapsed(true);
-                              void openFilePreview(item.path);
-                              setRecentPopoverOpen(false);
-                            }}
-                            style={{
-                              width: "100%",
-                              height: "auto",
-                              minHeight: 30,
-                              padding: "5px 8px",
-                              display: "block",
-                              textAlign: "left",
-                              overflow: "hidden",
-                            }}
-                          >
-                            <span
-                              className="mono"
+                          <div key={item.path} className="nous-recent-file-row">
+                            <button
+                              type="button"
+                              data-testid="recent-preview-file-chip"
+                              data-active={isCur ? "true" : "false"}
+                              className={`ui-btn ui-btn-xs ${isCur ? "ui-btn-selected" : "ui-btn-ghost"}`}
+                              title={item.path}
+                              onClick={() => {
+                                setTreeCollapsed(true);
+                                void openFilePreview(item.path);
+                                setRecentPopoverOpen(false);
+                              }}
                               style={{
+                                flex: 1,
+                                minWidth: 0,
+                                height: "auto",
+                                minHeight: 30,
+                                padding: "5px 8px",
                                 display: "block",
-                                fontSize: 11.5,
-                                fontWeight: isCur ? 600 : 500,
+                                textAlign: "left",
                                 overflow: "hidden",
-                                textOverflow: "ellipsis",
-                                whiteSpace: "nowrap",
                               }}
                             >
-                              {item.name}
-                            </span>
-                            {parentDir && (
                               <span
                                 className="mono"
                                 style={{
                                   display: "block",
-                                  fontSize: 10,
-                                  color: "var(--text-muted)",
+                                  fontSize: 11.5,
+                                  fontWeight: isCur ? 600 : 500,
                                   overflow: "hidden",
                                   textOverflow: "ellipsis",
                                   whiteSpace: "nowrap",
-                                  marginTop: 1,
                                 }}
                               >
-                                {parentDir}
+                                {item.name}
                               </span>
-                            )}
-                          </button>
+                              {parentDir && (
+                                <span
+                                  className="mono"
+                                  style={{
+                                    display: "block",
+                                    fontSize: 10,
+                                    color: "var(--text-muted)",
+                                    overflow: "hidden",
+                                    textOverflow: "ellipsis",
+                                    whiteSpace: "nowrap",
+                                    marginTop: 1,
+                                  }}
+                                >
+                                  {parentDir}
+                                </span>
+                              )}
+                            </button>
+                            <button
+                              type="button"
+                              data-testid="recent-preview-file-remove-btn"
+                              className="nous-recent-file-remove"
+                              aria-label={`移除最近文件 ${item.name}`}
+                              title="从最近记录中移除"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setRecentFiles((prev) => removeRecentPreviewFile(prev, item.path));
+                              }}
+                            >
+                              <X size={11} />
+                            </button>
+                          </div>
                         );
                       })}
                     </div>
@@ -2387,9 +2457,24 @@ export function InspectorFilesPane({
               aria-label="刷新文件"
               style={{ width: 24, padding: 0 }}
             >
-              <RefreshCw size={12} className={rootLoading || fileLoading ? "animate-spin" : ""} />
+              <RefreshCw size={12} className={rootLoading || fileLoading ? "nous-spin" : ""} />
             </button>
           </Tooltip>
+
+          {selectedFilePath && (
+            <Tooltip content="关闭当前文件">
+              <button
+                type="button"
+                data-testid="inspector-file-close-btn"
+                className="ui-btn ui-btn-ghost ui-btn-xs"
+                onClick={handleCloseCurrentFile}
+                aria-label="关闭当前文件"
+                style={{ width: 24, padding: 0 }}
+              >
+                <X size={12.5} />
+              </button>
+            </Tooltip>
+          )}
         </div>
       </div>
 

@@ -36,12 +36,15 @@ import {
   Search,
   Server,
   Shield,
+  Sparkles,
+  Star,
   Terminal,
   X,
   Zap,
   ZoomIn,
   ZoomOut,
 } from "lucide-react";
+import "../../styles/stage-composer-craft3.css";
 import {
   formatNodeDisplay,
   refreshArtifactDownloadUrl,
@@ -100,7 +103,8 @@ import {
   resolveArtifactDownloadUrl,
 } from "./ArtifactGallery.js";
 import {
-  detectActiveSlashTemplateQuery,
+  applySlashTemplateInsertion,
+  detectActiveSlashTemplateRange,
   dispatchOpenTemplateManager,
   mergeTemplateVariables,
   type PromptTemplateRecord,
@@ -248,23 +252,110 @@ export function detectActiveMentionQuery(
   return { start: atIdx, end: clampedCaret, query };
 }
 
+export const FAVORITE_MODELS_STORAGE_KEY = "nous.favoriteModels.v1";
+
 /**
- * Filters available `@` context mention items by query (case-insensitive substring match on
- * label, insertText, subtitle, or kind) and caps results to a scannable popover size.
+ * Cycles to the next supported reasoning effort level cleanly (wrapping around).
+ */
+export function cycleNextReasoningEffort(
+  current: string | null | undefined,
+  choices: readonly string[],
+): string | null {
+  if (choices.length <= 1) return null;
+  const idx = current ? choices.indexOf(current) : -1;
+  return choices[(idx + 1) % choices.length] ?? null;
+}
+
+export function makeFavoriteModelKey(providerId: string, modelId: string): string {
+  return `${normalizeProviderKey(providerId)}:${modelId.trim()}`;
+}
+
+export function loadFavoriteModelKeys(
+  storage?: Pick<Storage, "getItem"> | null,
+): string[] {
+  try {
+    const target =
+      storage !== undefined
+        ? storage
+        : typeof localStorage !== "undefined"
+          ? localStorage
+          : null;
+    const raw = target?.getItem(FAVORITE_MODELS_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter((x): x is string => typeof x === "string" && x.includes(":")).slice(0, 32);
+  } catch {
+    return [];
+  }
+}
+
+export function saveFavoriteModelKeys(
+  keys: readonly string[],
+  storage?: Pick<Storage, "setItem"> | null,
+): void {
+  try {
+    const target =
+      storage !== undefined
+        ? storage
+        : typeof localStorage !== "undefined"
+          ? localStorage
+          : null;
+    target?.setItem(FAVORITE_MODELS_STORAGE_KEY, JSON.stringify(keys.slice(0, 32)));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function toggleFavoriteModelKey(keys: readonly string[], key: string): string[] {
+  if (keys.includes(key)) {
+    return keys.filter((k) => k !== key);
+  }
+  return [key, ...keys].slice(0, 32);
+}
+
+/**
+ * Filters available `@` context mention items by query (prefix > substring > fuzzy subsequence
+ * on label, insertText, subtitle, or kind) and caps results to a scannable popover size.
  */
 export function filterMentionItems(
   items: readonly ComposerMentionItem[],
   query: string,
-  limit = 8,
+  limit = 10,
 ): ComposerMentionItem[] {
   const q = query.trim().toLowerCase();
-  const filtered = q
-    ? items.filter((item) => {
-        const hay = `${item.label} ${item.insertText} ${item.subtitle ?? ""} ${item.kind}`.toLowerCase();
-        return hay.includes(q);
-      })
-    : [...items];
-  return filtered.slice(0, limit);
+  if (!q) return items.slice(0, limit);
+  const scored: Array<{ item: ComposerMentionItem; score: number; idx: number }> = [];
+  for (let idx = 0; idx < items.length; idx++) {
+    const item = items[idx]!;
+    const labelLower = item.label.toLowerCase();
+    const insertLower = item.insertText.toLowerCase();
+    const subLower = (item.subtitle ?? "").toLowerCase();
+    const hay = `${labelLower} ${insertLower} ${subLower} ${item.kind}`.toLowerCase();
+    if (labelLower === q || insertLower === `@${q}`) {
+      scored.push({ item, score: 100, idx });
+      continue;
+    }
+    if (labelLower.startsWith(q) || insertLower.startsWith(`@${q}`)) {
+      scored.push({ item, score: 90, idx });
+      continue;
+    }
+    if (hay.includes(q)) {
+      scored.push({ item, score: 75, idx });
+      continue;
+    }
+    // Fuzzy subsequence matching across label + path subtitle (e.g. "icp" -> "InspectorFilesPane.tsx")
+    const fuzzyTarget = `${labelLower} ${subLower}`;
+    let qPos = 0;
+    for (let i = 0; i < fuzzyTarget.length && qPos < q.length; i++) {
+      if (fuzzyTarget[i] === q[qPos]) qPos++;
+    }
+    if (qPos === q.length) {
+      scored.push({ item, score: 45, idx });
+    }
+  }
+  scored.sort((a, b) => b.score - a.score || a.idx - b.idx);
+  return scored.slice(0, limit).map((s) => s.item);
 }
 
 /**
@@ -362,13 +453,13 @@ function MentionKindIcon({ kind }: { kind: ComposerMentionItem["kind"] }) {
  * and recent file paths referenced in tool calls).
  */
 export function buildComposerMentionItems(params: {
-  bots: readonly BotSummary[];
-  workstreams: readonly WorkstreamSummary[];
-  nodes: readonly NodeSummary[];
-  turns: readonly ConversationTurn[];
+  bots?: readonly BotSummary[];
+  workstreams?: readonly WorkstreamSummary[];
+  nodes?: readonly NodeSummary[];
+  turns?: readonly ConversationTurn[];
 }): ComposerMentionItem[] {
   const items: ComposerMentionItem[] = [];
-  for (const b of params.bots) {
+  for (const b of params.bots ?? []) {
     items.push({
       id: `bot:${b.id}`,
       kind: "bot",
@@ -377,7 +468,7 @@ export function buildComposerMentionItems(params: {
       subtitle: b.slug ? `Bot · ${b.slug}` : "Bot",
     });
   }
-  for (const ws of params.workstreams) {
+  for (const ws of params.workstreams ?? []) {
     items.push({
       id: `ws:${ws.id}`,
       kind: "workstream",
@@ -386,7 +477,7 @@ export function buildComposerMentionItems(params: {
       subtitle: "需求",
     });
   }
-  for (const n of params.nodes) {
+  for (const n of params.nodes ?? []) {
     const label = formatNodeDisplay(n);
     items.push({
       id: `node:${n.id}`,
@@ -397,22 +488,33 @@ export function buildComposerMentionItems(params: {
     });
   }
   const seenFiles = new Set<string>();
-  for (let i = params.turns.length - 1; i >= 0 && seenFiles.size < 8; i--) {
-    for (const t of params.turns[i]!.tools) {
-      const m = /(?:^|[\s·])((?:[a-zA-Z0-9._-]+\/)+[a-zA-Z0-9._-]+\.[a-zA-Z0-9]{1,8})/.exec(
-        t.detail ?? "",
-      );
-      if (m?.[1] && !seenFiles.has(m[1])) {
-        seenFiles.add(m[1]);
-        items.push({
-          id: `file:${m[1]}`,
-          kind: "file",
-          label: m[1].split("/").pop() ?? m[1],
-          insertText: `@${m[1]}`,
-          subtitle: m[1],
-        });
-      }
+  const FILE_PATH_EXTRACT_RE =
+    /(?:^|[\s·`"'(\[])((?:[a-zA-Z0-9._-]+\/)+[a-zA-Z0-9._-]+\.[a-zA-Z0-9]{1,8})\b/g;
+  const pushFilesFromText = (raw: string | undefined | null) => {
+    if (!raw || seenFiles.size >= 24) return;
+    FILE_PATH_EXTRACT_RE.lastIndex = 0;
+    let m: RegExpExecArray | null;
+    while ((m = FILE_PATH_EXTRACT_RE.exec(raw)) !== null && seenFiles.size < 24) {
+      const fp = m[1];
+      if (!fp || fp.startsWith("http") || seenFiles.has(fp)) continue;
+      seenFiles.add(fp);
+      items.push({
+        id: `file:${fp}`,
+        kind: "file",
+        label: fp.split("/").pop() ?? fp,
+        insertText: `@${fp}`,
+        subtitle: fp,
+      });
     }
+  };
+  const turnsList = params.turns ?? [];
+  for (let i = turnsList.length - 1; i >= 0 && seenFiles.size < 24; i--) {
+    const turn = turnsList[i]!;
+    for (const t of turn.tools) {
+      pushFilesFromText(t.detail);
+    }
+    pushFilesFromText(turn.userEvent?.text);
+    pushFilesFromText(turn.assistantFinal?.finalText);
   }
   return items;
 }
@@ -499,8 +601,10 @@ export interface ConversationComposerProps {
   modelMenuOpenNonce?: number;
   /** True when rendered in a secondary Split View pane so DOM IDs remain globally unique. */
   isSecondaryPane?: boolean;
+  /** True when this composer pane holds active Split View focus (guards global shortcuts like Cmd+Shift+E). */
+  isFocusedPane?: boolean;
   onCancel: () => Promise<void>;
-  onSendOrSteer: () => Promise<void>;
+  onSendOrSteer: (opts?: { forceSteer?: boolean }) => Promise<void>;
 }
 
 /**
@@ -579,6 +683,7 @@ export function ConversationComposer({
   onChangeBusySendMode,
   modelMenuOpenNonce = 0,
   isSecondaryPane = false,
+  isFocusedPane = true,
   onCancel,
   onSendOrSteer,
 }: ConversationComposerProps) {
@@ -597,6 +702,16 @@ export function ConversationComposer({
   const [pendingEffortByProvider, setPendingEffortByProvider] = useState<Record<string, string>>({});
   const [customModelOpen, setCustomModelOpen] = useState<boolean>(false);
   const [uninstalledExpanded, setUninstalledExpanded] = useState<boolean>(false);
+  const [favoriteModelKeys, setFavoriteModelKeys] = useState<string[]>(() => loadFavoriteModelKeys());
+  const favoriteModelKeySet = useMemo(() => new Set(favoriteModelKeys), [favoriteModelKeys]);
+  const handleToggleFavoriteModel = (providerId: string, modelId: string) => {
+    const key = makeFavoriteModelKey(providerId, modelId);
+    setFavoriteModelKeys((prev) => {
+      const next = toggleFavoriteModelKey(prev, key);
+      saveFavoriteModelKeys(next);
+      return next;
+    });
+  };
   const customModelInputRef = useRef<HTMLInputElement | null>(null);
   const lastModelMenuNonceRef = useRef<number>(modelMenuOpenNonce);
   useEffect(() => {
@@ -866,6 +981,30 @@ export function ConversationComposer({
     return matched;
   }, [modelSearchQuery, activeTabGroup, effectiveProviderGroups]);
 
+  const pinnedFavoriteModels = useMemo(() => {
+    if (favoriteModelKeys.length === 0) return [];
+    const q = modelSearchQuery.trim().toLowerCase();
+    const out: Array<{ group: ProviderModelGroup; model: ModelGroupItem; key: string }> = [];
+    const seen = new Set<string>();
+    for (const group of effectiveProviderGroups) {
+      for (const m of group.models) {
+        const targetProv = m.provider ?? group.providerId;
+        const key = makeFavoriteModelKey(targetProv, m.id);
+        if (!favoriteModelKeySet.has(key) || seen.has(key)) continue;
+        if (q) {
+          const hay = `${m.label} ${m.id} ${group.providerLabel} ${formatProviderShortBadge(targetProv)}`.toLowerCase();
+          if (!hay.includes(q)) continue;
+        }
+        seen.add(key);
+        out.push({ group, model: m, key });
+      }
+    }
+    // Preserve pinned order from favoriteModelKeys
+    const order = new Map(favoriteModelKeys.map((k, idx) => [k, idx]));
+    out.sort((a, b) => (order.get(a.key) ?? 999) - (order.get(b.key) ?? 999));
+    return out;
+  }, [favoriteModelKeys, favoriteModelKeySet, effectiveProviderGroups, modelSearchQuery]);
+
   const uninstalledProviders = modelGroups.uninstalledProviders ?? [];
 
   const handleSubmitCustomModel = () => {
@@ -914,6 +1053,41 @@ export function ConversationComposer({
       });
     },
   });
+
+  // Global Cmd+Shift+E / Ctrl+Shift+E keyboard shortcut to cycle reasoning effort cleanly
+  useEffect(() => {
+    if (typeof window === "undefined" || !isFocusedPane || isViewingOlderSegment || blindRaceAlias) {
+      return;
+    }
+    if (!activeSessionEffortState.supportsEffort || activeSessionEffortState.choices.length <= 1) {
+      return;
+    }
+    const onCycleEffort = (e: KeyboardEvent) => {
+      if (!(e.metaKey || e.ctrlKey) || !e.shiftKey || e.altKey) return;
+      if (e.key.toLowerCase() !== "e" && e.code !== "KeyE") return;
+      if (composerIme.isImeEnterOrComposing(e)) return;
+      const nextEffort = cycleNextReasoningEffort(
+        displayedSessionEffort,
+        activeSessionEffortState.choices,
+      );
+      if (!nextEffort) return;
+      e.preventDefault();
+      void onSwitchModel(session.model, nextEffort, session.provider);
+    };
+    window.addEventListener("keydown", onCycleEffort);
+    return () => window.removeEventListener("keydown", onCycleEffort);
+  }, [
+    isFocusedPane,
+    isViewingOlderSegment,
+    blindRaceAlias,
+    activeSessionEffortState.supportsEffort,
+    activeSessionEffortState.choices,
+    displayedSessionEffort,
+    composerIme,
+    onSwitchModel,
+    session.model,
+    session.provider,
+  ]);
 
   // Global Alt+V push-to-talk toggle while viewing a writable session
   useEffect(() => {
@@ -1001,13 +1175,16 @@ export function ConversationComposer({
   const resolvedPromptTemplates = promptTemplates ?? fetchedPromptTemplates;
   const [templatePopoverOpen, setTemplatePopoverOpen] = useState<boolean>(false);
   const [templatePopoverQuery, setTemplatePopoverQuery] = useState<string>("");
-  const [dismissedSlashPrompt, setDismissedSlashPrompt] = useState<string | null>(null);
+  const [dismissedSlashKey, setDismissedSlashKey] = useState<string | null>(null);
   const [activeTemplateForVars, setActiveTemplateForVars] = useState<PromptTemplateRecord | null>(
     null,
   );
-  const [templateInsertSource, setTemplateInsertSource] = useState<"slash" | "popover">("slash");
+  const [templateInsertContext, setTemplateInsertContext] = useState<{
+    source: "slash" | "popover";
+    range: { start: number; end: number } | null;
+  }>({ source: "slash", range: null });
   const slashPickerHostRef = useRef<HTMLDivElement | null>(null);
-  const slashTriggerBtnRef = useRef<HTMLButtonElement | null>(null);
+  const plusTriggerBtnRef = useRef<HTMLButtonElement | null>(null);
 
   useEffect(() => {
     if (!templatePopoverOpen || typeof document === "undefined") return;
@@ -1015,7 +1192,7 @@ export function ConversationComposer({
       const target = e.target as Node | null;
       if (!target) return;
       if (slashPickerHostRef.current?.contains(target)) return;
-      if (slashTriggerBtnRef.current?.contains(target)) return;
+      if (plusTriggerBtnRef.current?.contains(target)) return;
       setTemplatePopoverOpen(false);
       setTemplatePopoverQuery("");
     };
@@ -1030,17 +1207,23 @@ export function ConversationComposer({
     return extra.length > 0 ? [...SLASH_COMMANDS, ...extra] : SLASH_COMMANDS;
   }, [matchedSlashCommands]);
 
-  const activeSlashQuery = useMemo(() => {
+  const activeSlashRange = useMemo(() => {
     if (isViewingOlderSegment) return null;
-    if (dismissedSlashPrompt !== null && prompt === dismissedSlashPrompt) return null;
-    return detectActiveSlashTemplateQuery(prompt);
-  }, [prompt, isViewingOlderSegment, dismissedSlashPrompt]);
+    const range = detectActiveSlashTemplateRange(prompt, caretPos);
+    if (!range) return null;
+    if (dismissedSlashKey === `${range.start}:${prompt}`) return null;
+    return range;
+  }, [prompt, caretPos, isViewingOlderSegment, dismissedSlashKey]);
+  const activeSlashQuery = activeSlashRange?.query ?? null;
 
   useEffect(() => {
-    if (dismissedSlashPrompt !== null && prompt !== dismissedSlashPrompt) {
-      setDismissedSlashPrompt(null);
+    if (dismissedSlashKey !== null) {
+      const range = detectActiveSlashTemplateRange(prompt, caretPos);
+      if (!range || dismissedSlashKey !== `${range.start}:${prompt}`) {
+        setDismissedSlashKey(null);
+      }
     }
-  }, [prompt, dismissedSlashPrompt]);
+  }, [prompt, caretPos, dismissedSlashKey]);
 
   const slashPickerEntries = useMemo(() => {
     if (templatePopoverOpen) {
@@ -1055,10 +1238,10 @@ export function ConversationComposer({
     if (activeSlashQuery !== null) {
       return buildSlashPickerEntries({
         templates: resolvedPromptTemplates,
-        commands: matchedSlashCommands,
+        commands: activeSlashRange && activeSlashRange.start > 0 ? [] : matchedSlashCommands,
         nativeCommands: effectiveNativeCommands,
         query: activeSlashQuery,
-        includeCommands: true,
+        includeCommands: activeSlashRange ? activeSlashRange.start === 0 : true,
       });
     }
     return [] as SlashPickerEntry[];
@@ -1066,6 +1249,7 @@ export function ConversationComposer({
     templatePopoverOpen,
     templatePopoverQuery,
     activeSlashQuery,
+    activeSlashRange,
     resolvedPromptTemplates,
     popoverSlashCommands,
     matchedSlashCommands,
@@ -1080,26 +1264,37 @@ export function ConversationComposer({
     setSlashActiveIdx(0);
   }, [templatePopoverOpen, templatePopoverQuery, activeSlashQuery, setSlashActiveIdx]);
 
-  const insertTemplateBodyIntoComposer = (renderedText: string, source: "slash" | "popover") => {
+  const insertTemplateBodyIntoComposer = (
+    renderedText: string,
+    ctx: { source: "slash" | "popover"; range: { start: number; end: number } | null },
+  ) => {
     const current = textareaRef.current?.value ?? prompt;
     let nextText: string;
-    if (source === "slash" || current.trimStart().startsWith("/")) {
+    let nextCaret: number;
+    if (ctx.source === "slash" && ctx.range) {
+      const applied = applySlashTemplateInsertion(current, ctx.range, renderedText);
+      nextText = applied.nextText;
+      nextCaret = applied.nextCaret;
+    } else if (ctx.source === "slash" || current.trimStart().startsWith("/")) {
       nextText = renderedText;
+      nextCaret = renderedText.length;
     } else if (current.trim().length === 0) {
       nextText = renderedText;
+      nextCaret = renderedText.length;
     } else {
       const sep = current.endsWith("\n") ? "\n" : "\n\n";
       nextText = `${current}${sep}${renderedText}`;
+      nextCaret = nextText.length;
     }
     setPromptProgrammatically(nextText);
-    setCaretPos(nextText.length);
+    setCaretPos(nextCaret);
     if (typeof window !== "undefined") {
       window.requestAnimationFrame(() => {
         const el = textareaRef.current;
         if (!el) return;
         el.focus();
         try {
-          el.setSelectionRange(nextText.length, nextText.length);
+          el.setSelectionRange(nextCaret, nextCaret);
         } catch {
           // Ignore detached selection errors
         }
@@ -1109,6 +1304,9 @@ export function ConversationComposer({
 
   const handleSelectSlashEntry = (entry: SlashPickerEntry) => {
     const source: "slash" | "popover" = templatePopoverOpen ? "popover" : "slash";
+    const rangeSnapshot = activeSlashRange
+      ? { start: activeSlashRange.start, end: activeSlashRange.end }
+      : null;
     setTemplatePopoverOpen(false);
     setTemplatePopoverQuery("");
     if (entry.kind === "command") {
@@ -1119,7 +1317,10 @@ export function ConversationComposer({
     if (entry.kind === "native" || entry.kind === "native_skill") {
       const cmd = entry.command;
       const currentDraft = textareaRef.current?.value ?? prompt;
-      if (source === "slash" || currentDraft.trimStart().startsWith("/")) {
+      if (source === "slash" && rangeSnapshot && rangeSnapshot.start > 0) {
+        const stripped = applySlashTemplateInsertion(currentDraft, rangeSnapshot, "");
+        setPromptProgrammatically(stripped.nextText.trimEnd());
+      } else if (source === "slash" || currentDraft.trimStart().startsWith("/")) {
         setPromptProgrammatically("");
       }
       if (cmd.action === "mode_toggle") {
@@ -1161,13 +1362,13 @@ export function ConversationComposer({
     const tpl = entry.template;
     const vars = mergeTemplateVariables(tpl.variables, tpl.body);
     if (vars.length === 0) {
-      insertTemplateBodyIntoComposer(tpl.body, source);
+      insertTemplateBodyIntoComposer(tpl.body, { source, range: rangeSnapshot });
       return;
     }
-    if (source === "slash") {
+    if (source === "slash" && (!rangeSnapshot || rangeSnapshot.start === 0)) {
       setPromptProgrammatically("");
     }
-    setTemplateInsertSource(source);
+    setTemplateInsertContext({ source, range: rangeSnapshot });
     setActiveTemplateForVars(tpl);
   };
 
@@ -1383,8 +1584,8 @@ export function ConversationComposer({
               if (templatePopoverOpen) {
                 setTemplatePopoverOpen(false);
                 setTemplatePopoverQuery("");
-              } else {
-                setDismissedSlashPrompt(prompt);
+              } else if (activeSlashRange) {
+                setDismissedSlashKey(`${activeSlashRange.start}:${prompt}`);
               }
               textareaRef.current?.focus();
             }}
@@ -2205,7 +2406,7 @@ export function ConversationComposer({
                 }
                 if (e.key === "Escape") {
                   e.preventDefault();
-                  setDismissedSlashPrompt(prompt);
+                  if (activeSlashRange) setDismissedSlashKey(`${activeSlashRange.start}:${prompt}`);
                   return;
                 }
                 if (e.key === "Enter" || e.key === "Tab") {
@@ -2220,6 +2421,23 @@ export function ConversationComposer({
                   }
                   return;
                 }
+              }
+
+              // Alt+Enter triggers immediate live steer while a turn is running (bypassing queue mode)
+              if (
+                e.altKey &&
+                e.key === "Enter" &&
+                !e.metaKey &&
+                !e.ctrlKey &&
+                !e.shiftKey &&
+                isRunning &&
+                !isRollbackEdit &&
+                !isViewingOlderSegment &&
+                canSendCurrentPrompt
+              ) {
+                e.preventDefault();
+                void onSendOrSteer({ forceSteer: true });
+                return;
               }
 
               if (shouldTriggerComposerSend(e, activeSendShortcut)) {
@@ -2240,8 +2458,8 @@ export function ConversationComposer({
                       ? "等待高危操作审批中 · 可在上方审批、点击停止或输入实时纠偏..."
                       : isRunning
                         ? effectiveBusySendMode === "queue"
-                          ? `任务运行中 · 输入后续指令按 ${shortcutLabels.sendComboLabel} 加入待发队列，本轮完成后自动执行...`
-                          : `任务运行中 · 输入内容按 ${shortcutLabels.sendComboLabel} 可直接中途插话纠偏 (Live Steer)...`
+                          ? `任务运行中 · ${shortcutLabels.sendComboLabel} 排队发送，Alt+Enter 立即中途插话纠偏...`
+                          : `任务运行中 · 输入内容按 ${shortcutLabels.sendComboLabel} 或 Alt+Enter 可直接中途插话纠偏 (Live Steer)...`
                         : `输入指令、/ 唤起原生指令或 ${pasteShortcutLabel} 粘贴截图（${shortcutLabels.hintText}）...`
             }
             style={{
@@ -2269,7 +2487,7 @@ export function ConversationComposer({
           {/* Streamlined 2-Group Bottom Toolbar: Left controls | Right voice + stop/send */}
           <div className="nous-composer-toolbar">
             <div className="nous-composer-left">
-              {/* Group 1a: Minimal Utility Icon Group (+, /) */}
+              {/* Group 1a: Unified `+` 2-Item Dropdown Menu (Upload Files/Screenshots + Commands & Templates) */}
               <input
                 ref={fileInputRef}
                 type="file"
@@ -2282,42 +2500,52 @@ export function ConversationComposer({
                   }
                 }}
               />
-              <button
-                type="button"
-                data-testid="composer-attach-btn"
-                className="nous-composer-icon-btn nous-touch-target"
-                disabled={isViewingOlderSegment}
-                onClick={() => fileInputRef.current?.click()}
-                title={`添加文件或截图（支持 ${pasteShortcutLabel} 直接粘贴与拖拽）`}
-                aria-label="添加附件"
-              >
-                <Plus size={14} />
-              </button>
-
-              {/* Group 1a-2: Unified `/` Slash Menu Trigger (Native Commands incl. /plan, Nous Actions, Prompt Templates, CLI Skills) */}
-              <button
-                ref={slashTriggerBtnRef}
-                type="button"
-                data-testid="composer-slash-btn"
-                className="nous-composer-icon-btn nous-touch-target"
-                data-active={templatePopoverOpen ? "true" : "false"}
-                aria-haspopup="listbox"
-                aria-expanded={templatePopoverOpen}
-                disabled={isViewingOlderSegment}
-                onClick={() => {
-                  setTemplatePopoverOpen((v) => !v);
-                  setTemplatePopoverQuery("");
-                }}
-                title="指令、快捷动作与提示词模板（或在输入框键入 / 唤起）"
-                aria-label="打开指令与提示词菜单 (/)"
-              >
-                <span className="mono" aria-hidden="true" style={{ fontSize: 13, fontWeight: 700, lineHeight: 1 }}>
-                  /
-                </span>
-              </button>
-
-              {/* Subtle Hairline Divider between Utility Icons & Session Control Pills */}
-              <span className="nous-composer-toolbar-divider" aria-hidden="true" />
+              <DropdownMenu.Root>
+                <DropdownMenu.Trigger asChild>
+                  <button
+                    ref={plusTriggerBtnRef}
+                    type="button"
+                    data-testid="composer-attach-btn"
+                    className="nous-composer-icon-btn nous-touch-target"
+                    data-active={templatePopoverOpen ? "true" : "false"}
+                    disabled={isViewingOlderSegment}
+                    title={`上传文件/截图或打开指令与模板（支持 ${pasteShortcutLabel} 粘贴与 / 唤起）`}
+                    aria-label="添加附件或打开指令与提示词模板"
+                  >
+                    <Plus size={14} />
+                  </button>
+                </DropdownMenu.Trigger>
+                <DropdownMenu.Portal>
+                  <DropdownMenu.Content
+                    className="radix-menu"
+                    data-testid="composer-plus-menu"
+                    side="top"
+                    align="start"
+                    sideOffset={6}
+                    onCloseAutoFocus={(e) => e.preventDefault()}
+                  >
+                    <DropdownMenu.Item
+                      data-testid="composer-menu-upload-btn"
+                      className="radix-menu-item"
+                      onSelect={() => fileInputRef.current?.click()}
+                    >
+                      <Paperclip size={13} />
+                      <span>上传文件 / 截图</span>
+                    </DropdownMenu.Item>
+                    <DropdownMenu.Item
+                      data-testid="composer-menu-templates-btn"
+                      className="radix-menu-item"
+                      onSelect={() => {
+                        setTemplatePopoverOpen(true);
+                        setTemplatePopoverQuery("");
+                      }}
+                    >
+                      <Sparkles size={13} />
+                      <span>指令与提示词模板 (/)</span>
+                    </DropdownMenu.Item>
+                  </DropdownMenu.Content>
+                </DropdownMenu.Portal>
+              </DropdownMenu.Root>
 
               {/* Group 1b: Merged `Provider · Model · Effort` Pill (strictly masked during unrevealed Blind Mode) */}
               {blindRaceAlias ? (
@@ -2468,6 +2696,93 @@ export function ConversationComposer({
                         role="listbox"
                         aria-label="可用模型列表"
                       >
+                        {pinnedFavoriteModels.length > 0 && (
+                          <div
+                            data-testid="composer-favorite-models-group"
+                            className="nous-model-provider-group"
+                          >
+                            <div className="nous-model-group-heading">
+                              <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                                <Star size={10.5} fill="currentColor" color="var(--status-warn)" />
+                                <span>已置顶收藏</span>
+                              </span>
+                            </div>
+                            {pinnedFavoriteModels.map(({ group, model: m, key: favKey }) => {
+                              const targetProv = m.provider ?? group.providerId;
+                              const isSelected =
+                                normalizeProviderKey(targetProv) ===
+                                  normalizeProviderKey(session.provider) &&
+                                m.id === session.model;
+                              const ctxBadge = formatContextWindowBadge(m.contextWindowTokens);
+                              const isCrossClick =
+                                normalizeProviderKey(targetProv) !==
+                                normalizeProviderKey(session.provider);
+                              return (
+                                <div key={`fav:${favKey}`} className="nous-model-option-row">
+                                  <button
+                                    type="button"
+                                    role="option"
+                                    aria-selected={isSelected}
+                                    data-testid={`composer-favorite-option-${targetProv}:${m.id}`}
+                                    data-selected={isSelected ? "true" : "false"}
+                                    className="nous-model-option"
+                                    onClick={() => {
+                                      const pendingEff = isCrossClick
+                                        ? pendingEffortByProvider[targetProv]
+                                        : undefined;
+                                      const targetAdvertised =
+                                        m.supportedEfforts !== undefined
+                                          ? m.supportedEfforts
+                                          : group.availableEfforts;
+                                      const reconciledEff = pendingEff
+                                        ? reconcileEffortForProvider(
+                                            pendingEff,
+                                            targetProv,
+                                            targetAdvertised,
+                                          )
+                                        : undefined;
+                                      setModelMenuOpen(false);
+                                      void onSwitchModel(m.id, reconciledEff, targetProv);
+                                    }}
+                                  >
+                                    <span className="nous-model-option-main">
+                                      <span className="nous-model-option-label">{m.label}</span>
+                                      <span className="nous-model-option-id mono">
+                                        {formatProviderShortBadge(targetProv)} · {m.id}
+                                      </span>
+                                    </span>
+                                    <span className="nous-model-option-meta">
+                                      {ctxBadge && (
+                                        <span className="nous-model-ctx-badge">{ctxBadge}</span>
+                                      )}
+                                      {isSelected && (
+                                        <Check
+                                          size={13}
+                                          color="var(--accent-primary)"
+                                          style={{ flexShrink: 0 }}
+                                        />
+                                      )}
+                                    </span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="nous-model-star-btn"
+                                    data-pinned="true"
+                                    aria-label={`取消置顶收藏 ${m.label}`}
+                                    title="取消置顶收藏"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      handleToggleFavoriteModel(targetProv, m.id);
+                                    }}
+                                  >
+                                    <Star size={12} fill="currentColor" />
+                                  </button>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        )}
+
                         {visibleModelGroups.length === 0 ? (
                           <div className="nous-model-empty-state" data-testid="composer-model-empty">
                             <span>未找到匹配「{modelSearchQuery.trim()}」的模型</span>
@@ -2500,58 +2815,76 @@ export function ConversationComposer({
                                     normalizeProviderKey(targetProv) ===
                                       normalizeProviderKey(session.provider) &&
                                     m.id === session.model;
+                                  const isPinned = favoriteModelKeySet.has(
+                                    makeFavoriteModelKey(targetProv, m.id),
+                                  );
                                   const ctxBadge = formatContextWindowBadge(m.contextWindowTokens);
                                   const showSubtitle = shouldShowModelIdSubtitle(m.id, m.label);
                                   const isCrossClick =
                                     normalizeProviderKey(targetProv) !==
                                     normalizeProviderKey(session.provider);
                                   return (
-                                    <button
-                                      key={`${targetProv}:${m.id}`}
-                                      type="button"
-                                      role="option"
-                                      aria-selected={isSelected}
-                                      data-testid={`composer-model-option-${targetProv}:${m.id}`}
-                                      data-selected={isSelected ? "true" : "false"}
-                                      className="nous-model-option"
-                                      onClick={() => {
-                                        const pendingEff = isCrossClick
-                                          ? pendingEffortByProvider[targetProv]
-                                          : undefined;
-                                        const targetAdvertised =
-                                          m.supportedEfforts !== undefined
-                                            ? m.supportedEfforts
-                                            : group.availableEfforts;
-                                        const reconciledEff = pendingEff
-                                          ? reconcileEffortForProvider(
-                                              pendingEff,
-                                              targetProv,
-                                              targetAdvertised,
-                                            )
-                                          : undefined;
-                                        setModelMenuOpen(false);
-                                        void onSwitchModel(m.id, reconciledEff, targetProv);
-                                      }}
-                                    >
-                                      <span className="nous-model-option-main">
-                                        <span className="nous-model-option-label">{m.label}</span>
-                                        {showSubtitle && (
-                                          <span className="nous-model-option-id mono">{m.id}</span>
-                                        )}
-                                      </span>
-                                      <span className="nous-model-option-meta">
-                                        {ctxBadge && (
-                                          <span className="nous-model-ctx-badge">{ctxBadge}</span>
-                                        )}
-                                        {isSelected && (
-                                          <Check
-                                            size={13}
-                                            color="var(--accent-primary)"
-                                            style={{ flexShrink: 0 }}
-                                          />
-                                        )}
-                                      </span>
-                                    </button>
+                                    <div key={`${targetProv}:${m.id}`} className="nous-model-option-row">
+                                      <button
+                                        type="button"
+                                        role="option"
+                                        aria-selected={isSelected}
+                                        data-testid={`composer-model-option-${targetProv}:${m.id}`}
+                                        data-selected={isSelected ? "true" : "false"}
+                                        className="nous-model-option"
+                                        onClick={() => {
+                                          const pendingEff = isCrossClick
+                                            ? pendingEffortByProvider[targetProv]
+                                            : undefined;
+                                          const targetAdvertised =
+                                            m.supportedEfforts !== undefined
+                                              ? m.supportedEfforts
+                                              : group.availableEfforts;
+                                          const reconciledEff = pendingEff
+                                            ? reconcileEffortForProvider(
+                                                pendingEff,
+                                                targetProv,
+                                                targetAdvertised,
+                                              )
+                                            : undefined;
+                                          setModelMenuOpen(false);
+                                          void onSwitchModel(m.id, reconciledEff, targetProv);
+                                        }}
+                                      >
+                                        <span className="nous-model-option-main">
+                                          <span className="nous-model-option-label">{m.label}</span>
+                                          {showSubtitle && (
+                                            <span className="nous-model-option-id mono">{m.id}</span>
+                                          )}
+                                        </span>
+                                        <span className="nous-model-option-meta">
+                                          {ctxBadge && (
+                                            <span className="nous-model-ctx-badge">{ctxBadge}</span>
+                                          )}
+                                          {isSelected && (
+                                            <Check
+                                              size={13}
+                                              color="var(--accent-primary)"
+                                              style={{ flexShrink: 0 }}
+                                            />
+                                          )}
+                                        </span>
+                                      </button>
+                                      <button
+                                        type="button"
+                                        data-testid={`composer-model-star-${targetProv}:${m.id}`}
+                                        data-pinned={isPinned ? "true" : "false"}
+                                        className="nous-model-star-btn"
+                                        aria-label={isPinned ? `取消置顶收藏 ${m.label}` : `置顶收藏 ${m.label}`}
+                                        title={isPinned ? "取消置顶收藏" : "置顶收藏到列表顶部"}
+                                        onClick={(e) => {
+                                          e.stopPropagation();
+                                          handleToggleFavoriteModel(targetProv, m.id);
+                                        }}
+                                      >
+                                        <Star size={12} fill={isPinned ? "currentColor" : "none"} />
+                                      </button>
+                                    </div>
                                   );
                                 })}
                               </div>
@@ -3125,7 +3458,7 @@ export function ConversationComposer({
         }}
         onInsert={(renderedText) => {
           setActiveTemplateForVars(null);
-          insertTemplateBodyIntoComposer(renderedText, templateInsertSource);
+          insertTemplateBodyIntoComposer(renderedText, templateInsertContext);
         }}
       />
 

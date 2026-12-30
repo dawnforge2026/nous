@@ -238,6 +238,8 @@ function ConversationStageInner({
   );
   const handleOpenRenameTitle = useCallback(() => actions.setEditingTitle(true), [actions.setEditingTitle]);
   const handleCloseCaptureModal = useCallback(() => setCapturePrefill(null), []);
+  const handleOpenActiveGrants = useCallback(() => onOpenInspector("info"), [onOpenInspector]);
+  const handleSelectZeroStateSuggestion = useCallback((p: string) => { actions.setPromptProgrammatically(p); actions.textareaRef.current?.focus(); }, [actions.setPromptProgrammatically, actions.textareaRef]);
 
   const sharedTurnProps = useMemo(() => ({
     hubUrl, theme, session, bot, bots, botById, nodeById, childSessionById, parentRaces,
@@ -402,6 +404,7 @@ function ConversationStageInner({
         bookmarkedTurns={stream.bookmarkedTurns} visibleTurnCount={stream.visibleTurnCount}
         onVisibleTurnCountChange={stream.setVisibleTurnCount} isStreaming={stream.hasLiveStream}
         hasUnseenNewContent={stream.hasUnseenNewContent}
+        onSelectSuggestion={handleSelectZeroStateSuggestion}
       />
 
       {/* Sticky Micro-Level SessionPlanBar, Active Collaboration & Wakeup Banner directly above Composer */}
@@ -423,6 +426,8 @@ function ConversationStageInner({
         excludeInlineKeys={renderedInlineDockKeys} showInlineJumpBar={stream.showScrollBottomBtn}
         onJumpToInlineCard={handleJumpToInlineCard}
         onInspectChildSession={handleInspectChildSession}
+        onViewActiveGrants={handleOpenActiveGrants}
+        isFocusedPane={isFocusedPane}
         onOpenSession={onOpenSession} onOpenBrowserTakeover={onOpenBrowserTakeover} onRefresh={onRefresh}
       />
 
@@ -465,7 +470,7 @@ function ConversationStageInner({
           onTogglePlanMode={nativeCaps.handleTogglePlanMode} onSetConfigOption={nativeCaps.handleSetConfigOption}
           onTriggerCompact={nativeCaps.handleTriggerCompact} onSendImmediateCommand={actions.handleSendImmediateCommand}
           onOpenRenameTitle={handleOpenRenameTitle} modelMenuOpenNonce={actions.modelMenuOpenNonce}
-          isSecondaryPane={isSecondaryPane} busySendMode={sessionQueue.busySendMode}
+          isSecondaryPane={isSecondaryPane} isFocusedPane={isFocusedPane} busySendMode={sessionQueue.busySendMode}
           onChangeBusySendMode={sessionQueue.setBusySendMode}
           onCancel={actions.handleCancel} onSendOrSteer={actions.handleSendOrSteer}
         />

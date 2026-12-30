@@ -25,6 +25,7 @@ import {
 } from "../../lib/chat-stream.js";
 import { cleanToolDisplayPath } from "./helpers.js";
 import { SubagentSwimlanes } from "./SubagentSwimlanes.js";
+import "../../styles/stage-composer-craft3.css";
 export { SubagentSwimlanes } from "./SubagentSwimlanes.js";
 export { clusterRepeatedToolErrors, type ClusteredToolTraceItem };
 export {
@@ -217,6 +218,202 @@ export function ToolCategoryIcon({ category }: { category: ToolExecutionStep["ca
   }
 }
 
+export interface ToolMiniDiffLine {
+  kind: "add" | "del" | "hunk" | "ctx";
+  text: string;
+}
+
+export interface ToolMiniDiffData {
+  filePath?: string;
+  additions: number;
+  deletions: number;
+  lines: ToolMiniDiffLine[];
+  truncated: boolean;
+}
+
+const EDIT_TOOL_NAME_RE =
+  /(?:edit|patch|replace|write_file|apply_patch|str_replace|multi_replace|update_file)/i;
+const MAX_MINI_DIFF_LINES = 80;
+
+function parseUnifiedDiffText(raw: string): ToolMiniDiffData | null {
+  const normalized = raw.replace(/\r\n/g, "\n");
+  const rawLines = normalized.split("\n");
+  const hasDiffMarkers = rawLines.some(
+    (l) =>
+      l.startsWith("@@") ||
+      l.startsWith("+++ ") ||
+      l.startsWith("--- ") ||
+      l.startsWith("*** Update File:") ||
+      l.startsWith("*** Add File:"),
+  );
+  if (!hasDiffMarkers) return null;
+  let filePath: string | undefined;
+  let additions = 0;
+  let deletions = 0;
+  const lines: ToolMiniDiffLine[] = [];
+  let truncated = false;
+
+  for (const line of rawLines) {
+    if (line.startsWith("+++ ")) {
+      const candidate = line.slice(4).trim().replace(/^b\//, "");
+      if (candidate && candidate !== "/dev/null") filePath = candidate;
+      continue;
+    }
+    if (line.startsWith("--- ") || line.startsWith("diff --git ") || line.startsWith("index ")) {
+      continue;
+    }
+    if (line.startsWith("*** Update File: ") || line.startsWith("*** Add File: ")) {
+      filePath = line.replace(/^\*\*\* (?:Update|Add) File:\s*/, "").trim();
+      continue;
+    }
+    if (line.startsWith("*** ")) continue;
+
+    let entry: ToolMiniDiffLine | null = null;
+    if (line.startsWith("@@")) {
+      entry = { kind: "hunk", text: line };
+    } else if (line.startsWith("+")) {
+      additions += 1;
+      entry = { kind: "add", text: line.slice(1) };
+    } else if (line.startsWith("-")) {
+      deletions += 1;
+      entry = { kind: "del", text: line.slice(1) };
+    } else if (line.startsWith(" ")) {
+      entry = { kind: "ctx", text: line.slice(1) };
+    }
+    if (!entry) continue;
+    if (lines.length < MAX_MINI_DIFF_LINES) {
+      lines.push(entry);
+    } else {
+      truncated = true;
+    }
+  }
+
+  if (additions === 0 && deletions === 0) return null;
+  return { ...(filePath ? { filePath } : {}), additions, deletions, lines, truncated };
+}
+
+function buildMiniDiffFromPairs(
+  pairs: ReadonlyArray<{ oldText: string; newText: string }>,
+  filePath?: string,
+): ToolMiniDiffData | null {
+  let additions = 0;
+  let deletions = 0;
+  const lines: ToolMiniDiffLine[] = [];
+  let truncated = false;
+  const pushLine = (entry: ToolMiniDiffLine) => {
+    if (lines.length < MAX_MINI_DIFF_LINES) lines.push(entry);
+    else truncated = true;
+  };
+
+  pairs.forEach((pair, idx) => {
+    if (pairs.length > 1) {
+      pushLine({ kind: "hunk", text: `@@ 变更 #${idx + 1} @@` });
+    }
+    const oldLines = pair.oldText ? pair.oldText.replace(/\r\n/g, "\n").split("\n") : [];
+    const newLines = pair.newText ? pair.newText.replace(/\r\n/g, "\n").split("\n") : [];
+    for (const l of oldLines) {
+      deletions += 1;
+      pushLine({ kind: "del", text: l });
+    }
+    for (const l of newLines) {
+      additions += 1;
+      pushLine({ kind: "add", text: l });
+    }
+  });
+
+  if (additions === 0 && deletions === 0) return null;
+  return { ...(filePath ? { filePath } : {}), additions, deletions, lines, truncated };
+}
+
+/**
+ * Extracts a compact inline Mini-Diff from `edit_file` / `apply_patch` / file-edit tool steps
+ * (supporting unified diffs, `old_string`/`new_string`, `Target`/`Replacement`, or `edits[]`).
+ */
+export function extractToolStepMiniDiff(step: ToolExecutionStep): ToolMiniDiffData | null {
+  const isEditStep =
+    step.category === "edit" || EDIT_TOOL_NAME_RE.test(step.name) || EDIT_TOOL_NAME_RE.test(step.label);
+  if (!isEditStep) return null;
+
+  const inputObj =
+    step.input && typeof step.input === "object" && !Array.isArray(step.input)
+      ? (step.input as Record<string, unknown>)
+      : null;
+
+  const rawFilePath =
+    (typeof inputObj?.path === "string" && inputObj.path) ||
+    (typeof inputObj?.Path === "string" && inputObj.Path) ||
+    (typeof inputObj?.file_path === "string" && inputObj.file_path) ||
+    (typeof inputObj?.filePath === "string" && inputObj.filePath) ||
+    (typeof inputObj?.target_file === "string" && inputObj.target_file) ||
+    step.detail ||
+    undefined;
+  const filePath = rawFilePath ? cleanToolDisplayPath(rawFilePath) : undefined;
+
+  // 1. Unified diff / apply_patch string in input or output
+  const diffCandidates: unknown[] = [
+    inputObj?.patch,
+    inputObj?.diff,
+    inputObj?.unifiedDiff,
+    typeof step.input === "string" ? step.input : null,
+    typeof step.output === "string" ? step.output : null,
+  ];
+  for (const cand of diffCandidates) {
+    if (typeof cand === "string" && cand.trim()) {
+      const parsed = parseUnifiedDiffText(cand);
+      if (parsed) {
+        return { ...parsed, filePath: parsed.filePath ?? filePath };
+      }
+    }
+  }
+
+  if (!inputObj) return null;
+
+  // 2. Single old/new replacement pair
+  const oldCand =
+    inputObj.old_string ??
+    inputObj.oldString ??
+    inputObj.old_str ??
+    inputObj.oldText ??
+    inputObj.Target ??
+    inputObj.target ??
+    inputObj.before;
+  const newCand =
+    inputObj.new_string ??
+    inputObj.newString ??
+    inputObj.new_str ??
+    inputObj.newText ??
+    inputObj.Replacement ??
+    inputObj.replacement ??
+    inputObj.after;
+  if (typeof oldCand === "string" || typeof newCand === "string") {
+    return buildMiniDiffFromPairs(
+      [{ oldText: typeof oldCand === "string" ? oldCand : "", newText: typeof newCand === "string" ? newCand : "" }],
+      filePath,
+    );
+  }
+
+  // 3. Batch edits[] array
+  const editsArr = inputObj.edits ?? inputObj.Edits ?? inputObj.chunks;
+  if (Array.isArray(editsArr) && editsArr.length > 0) {
+    const pairs: Array<{ oldText: string; newText: string }> = [];
+    for (const item of editsArr) {
+      if (!item || typeof item !== "object") continue;
+      const rec = item as Record<string, unknown>;
+      const o = rec.old_string ?? rec.oldString ?? rec.oldText ?? rec.Target ?? rec.target ?? rec.TargetContent;
+      const n =
+        rec.new_string ?? rec.newString ?? rec.newText ?? rec.Replacement ?? rec.replacement ?? rec.ReplacementContent;
+      if (typeof o === "string" || typeof n === "string") {
+        pairs.push({ oldText: typeof o === "string" ? o : "", newText: typeof n === "string" ? n : "" });
+      }
+    }
+    if (pairs.length > 0) {
+      return buildMiniDiffFromPairs(pairs, filePath);
+    }
+  }
+
+  return null;
+}
+
 export const ToolTimelineGroup = memo(function ToolTimelineGroup({
   tools,
   explicitLanes,
@@ -386,6 +583,7 @@ export const ToolTimelineGroup = memo(function ToolTimelineGroup({
               const formattedInput = step.input !== undefined ? formatToolPayload(step.input) : "";
               const formattedOutput = step.output !== undefined ? formatToolPayload(step.output) : "";
               const cleanDetail = step.detail ? cleanToolDisplayPath(step.detail) : "";
+              const miniDiff = extractToolStepMiniDiff(step);
               return (
                 <div
                   key={step.id}
@@ -455,6 +653,20 @@ export const ToolTimelineGroup = memo(function ToolTimelineGroup({
                         whiteSpace: "nowrap",
                       }}
                     >
+                      {miniDiff && (
+                        <span
+                          className="nous-mini-diff-stats mono"
+                          data-testid="tool-step-diff-stat"
+                          style={{ fontSize: 10.5 }}
+                        >
+                          {miniDiff.additions > 0 && (
+                            <span className="nous-mini-diff-add-stat">+{miniDiff.additions}</span>
+                          )}
+                          {miniDiff.deletions > 0 && (
+                            <span className="nous-mini-diff-del-stat">-{miniDiff.deletions}</span>
+                          )}
+                        </span>
+                      )}
                       {step.durationMs !== undefined && step.durationMs > 0 && (
                         <span className="mono" style={{ fontSize: 11, color: "var(--text-muted)" }}>
                           {formatDurationHuman(step.durationMs)}
@@ -472,6 +684,52 @@ export const ToolTimelineGroup = memo(function ToolTimelineGroup({
                   </button>
                   {open && (
                     <div style={{ padding: "0 12px 10px", display: "flex", flexDirection: "column", gap: 8 }}>
+                      {miniDiff && (
+                        <div className="nous-mini-diff mono" data-testid="tool-inline-mini-diff">
+                          <div className="nous-mini-diff-header">
+                            <span
+                              style={{
+                                overflow: "hidden",
+                                textOverflow: "ellipsis",
+                                whiteSpace: "nowrap",
+                                minWidth: 0,
+                              }}
+                              title={miniDiff.filePath}
+                            >
+                              {miniDiff.filePath || "变更预览"}
+                            </span>
+                            <span className="nous-mini-diff-stats">
+                              <span className="nous-mini-diff-add-stat">+{miniDiff.additions}</span>
+                              <span className="nous-mini-diff-del-stat">-{miniDiff.deletions}</span>
+                            </span>
+                          </div>
+                          <div className="nous-mini-diff-body">
+                            {miniDiff.lines.map((dl, lineIdx) => (
+                              <div
+                                key={lineIdx}
+                                className={`nous-mini-diff-line nous-mini-diff-line--${dl.kind}`}
+                                data-diff-kind={dl.kind}
+                              >
+                                <span className="nous-mini-diff-sign" aria-hidden="true">
+                                  {dl.kind === "add" ? "+" : dl.kind === "del" ? "-" : dl.kind === "hunk" ? "" : " "}
+                                </span>
+                                <span style={{ flex: 1, minWidth: 0 }}>{dl.text || " "}</span>
+                              </div>
+                            ))}
+                            {miniDiff.truncated && (
+                              <div
+                                style={{
+                                  padding: "3px 10px",
+                                  fontSize: 10.5,
+                                  color: "var(--text-faint)",
+                                }}
+                              >
+                                … 仅预览前 {MAX_MINI_DIFF_LINES} 行变更 …
+                              </div>
+                            )}
+                          </div>
+                        </div>
+                      )}
                       {formattedInput && (
                         <div>
                           <div style={{ fontSize: 11, color: "var(--text-muted)", marginBottom: 3 }}>入参</div>

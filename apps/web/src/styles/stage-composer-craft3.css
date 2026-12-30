@@ -1,0 +1,387 @@
+/* ============================================================================
+ * Wave 2B-1 — Nous Craft 3.0: Stage Reading-First, Composer, Inspector,
+ * Inline Mini-Diff, Commander HITL & Visual Card Declutter
+ * Strictly uses Nous semantic CSS custom properties for Light + Dark AA polish.
+ * ============================================================================ */
+
+/* 1. Reading-First Stage Measure (760px editorial prose; full rail for wide artifacts) */
+@container conv-stage (min-width: 1180px) {
+  .nous-assistant-body > .nous-markdown > p,
+  .nous-assistant-body > .nous-markdown > ul,
+  .nous-assistant-body > .nous-markdown > ol,
+  .nous-assistant-body > .nous-markdown > blockquote,
+  .nous-assistant-body > .nous-markdown > h1,
+  .nous-assistant-body > .nous-markdown > h2,
+  .nous-assistant-body > .nous-markdown > h3,
+  .nous-assistant-body > .nous-markdown > h4 {
+    max-width: 760px;
+  }
+}
+
+/* 2. TurnBlock Hover / Focus-Within Micro-Toolbar (zero permanent button clutter) */
+.nous-turn-footer-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.nous-turn-micro-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex-wrap: wrap;
+  opacity: 0;
+  transition: opacity 140ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1));
+}
+
+[data-testid="user-message-bubble"]:hover .nous-turn-micro-actions,
+[data-testid="user-message-bubble"]:focus-within .nous-turn-micro-actions,
+[data-testid="assistant-turn-shell"]:hover .nous-turn-micro-actions,
+[data-testid="assistant-turn-shell"]:focus-within .nous-turn-micro-actions,
+.nous-turn-micro-actions[data-force-visible="true"] {
+  opacity: 1;
+}
+
+@media (hover: none), (pointer: coarse) {
+  .nous-turn-micro-actions {
+    opacity: 1;
+  }
+}
+
+/* 3. Inline Syntax-Tinted Mini-Diff inside ToolTimelineGroup */
+.nous-mini-diff {
+  border-radius: 8px;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-code);
+  overflow: hidden;
+  font-size: 11.5px;
+  line-height: 1.5;
+}
+
+.nous-mini-diff-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 9px;
+  border-bottom: 1px solid var(--border-hairline);
+  background: var(--bg-subtle);
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.nous-mini-diff-stats {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-variant-numeric: tabular-nums;
+  flex-shrink: 0;
+}
+
+.nous-mini-diff-add-stat {
+  color: var(--status-ok);
+  font-weight: 600;
+}
+
+.nous-mini-diff-del-stat {
+  color: var(--status-danger);
+  font-weight: 600;
+}
+
+.nous-mini-diff-body {
+  max-height: 240px;
+  overflow: auto;
+  padding: 4px 0;
+}
+
+.nous-mini-diff-line {
+  display: flex;
+  align-items: flex-start;
+  padding: 0 10px;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.nous-mini-diff-sign {
+  width: 14px;
+  flex-shrink: 0;
+  user-select: none;
+  font-weight: 600;
+}
+
+.nous-mini-diff-line--add {
+  background: color-mix(in srgb, var(--status-ok) 13%, transparent);
+  color: var(--text-primary);
+}
+
+.nous-mini-diff-line--add .nous-mini-diff-sign {
+  color: var(--status-ok);
+}
+
+.nous-mini-diff-line--del {
+  background: color-mix(in srgb, var(--status-danger) 13%, transparent);
+  color: var(--text-primary);
+}
+
+.nous-mini-diff-line--del .nous-mini-diff-sign {
+  color: var(--status-danger);
+}
+
+.nous-mini-diff-line--hunk {
+  background: color-mix(in srgb, var(--accent-primary) 9%, transparent);
+  color: var(--accent-primary);
+  font-size: 10.5px;
+  padding-top: 2px;
+  padding-bottom: 2px;
+}
+
+.nous-mini-diff-line--ctx {
+  color: var(--text-secondary);
+}
+
+/* 4. Craft 3.0 Left Accent Rail HITL Cards & Commander Keyboard Hints */
+.nous-hitl-card {
+  border: 1px solid var(--border-hairline);
+  border-left-width: 3px;
+  border-radius: 10px;
+  padding: 11px 14px;
+  background: var(--bg-surface);
+  box-shadow: var(--shadow-xs);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  transition: border-color 140ms ease, background-color 140ms ease;
+}
+
+.nous-hitl-card--warn {
+  border-left-color: var(--status-warn);
+  background: color-mix(in srgb, var(--status-warn-bg) 32%, var(--bg-surface));
+}
+
+.nous-hitl-card--danger {
+  border-left-color: var(--status-danger);
+  background: color-mix(in srgb, var(--status-danger-bg) 34%, var(--bg-surface));
+}
+
+.nous-hitl-card--accent {
+  border-left-color: var(--accent-primary);
+}
+
+.nous-hitl-card--resolved {
+  border-left-color: var(--border-strong);
+  background: var(--bg-subtle);
+  box-shadow: none;
+}
+
+.nous-hitl-kbd {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4px;
+  border-radius: 4px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-subtle);
+  color: var(--text-muted);
+  font-family: var(--font-mono, ui-monospace, monospace);
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1;
+}
+
+.ui-btn-primary .nous-hitl-kbd {
+  border-color: color-mix(in srgb, var(--accent-btn-fg, #fff) 38%, transparent);
+  background: color-mix(in srgb, var(--accent-btn-fg, #fff) 16%, transparent);
+  color: var(--accent-btn-fg, #fff);
+}
+
+.ui-btn-danger .nous-hitl-kbd {
+  border-color: rgba(255, 255, 255, 0.35);
+  background: rgba(255, 255, 255, 0.16);
+  color: inherit;
+}
+
+/* 5. New-Session Zero-State Suggestion Cards */
+.nous-zero-suggestions-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  width: 100%;
+  max-width: 560px;
+  margin-top: 10px;
+  text-align: left;
+}
+
+@media (max-width: 600px) {
+  .nous-zero-suggestions-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.nous-zero-suggestion-card {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  cursor: pointer;
+  text-align: left;
+  transition:
+    border-color 140ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)),
+    background-color 140ms ease,
+    transform 140ms ease;
+}
+
+.nous-zero-suggestion-card:hover {
+  border-color: color-mix(in srgb, var(--accent-primary) 45%, var(--border-strong));
+  background: var(--bg-hover);
+  transform: translateY(-1px);
+}
+
+.nous-zero-suggestion-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.nous-zero-suggestion-desc {
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--text-muted);
+}
+
+/* 6. Model Picker Pinned Favorite Star Button */
+.nous-model-option-row {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  width: 100%;
+}
+
+.nous-model-option-row > .nous-model-option {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.nous-model-star-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-faint);
+  cursor: pointer;
+  flex-shrink: 0;
+  opacity: 0.45;
+  transition: opacity 120ms ease, color 120ms ease, background-color 120ms ease;
+}
+
+.nous-model-option-row:hover .nous-model-star-btn,
+.nous-model-star-btn:focus-visible,
+.nous-model-star-btn[data-pinned="true"] {
+  opacity: 1;
+}
+
+.nous-model-star-btn:hover {
+  background: var(--bg-hover);
+  color: var(--status-warn);
+}
+
+.nous-model-star-btn[data-pinned="true"] {
+  color: var(--status-warn);
+}
+
+/* 7. Visual & Diagram Card Decluttered Overflow Menu + Subtle Sandbox Shield */
+.nous-diagram-overflow-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
+.nous-diagram-overflow-menu {
+  position: absolute;
+  top: calc(100% + 4px);
+  right: 0;
+  z-index: 40;
+  min-width: 186px;
+  padding: 6px;
+  border-radius: 10px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-elevated);
+  box-shadow: var(--shadow-md);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.nous-diagram-overflow-section-label {
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--text-muted);
+  padding: 2px 4px 0;
+}
+
+.nous-visual-shield-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  border-radius: 6px;
+  color: var(--text-muted);
+  flex-shrink: 0;
+  transition: color 120ms ease, background-color 120ms ease;
+}
+
+.nous-visual-shield-icon:hover {
+  color: var(--status-ok);
+  background: var(--bg-hover);
+}
+
+/* 8. Inspector Recent Files Per-Item Remove Row */
+.nous-recent-file-row {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  width: 100%;
+}
+
+.nous-recent-file-remove {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-faint);
+  cursor: pointer;
+  flex-shrink: 0;
+  opacity: 0.45;
+  transition: opacity 120ms ease, background-color 120ms ease, color 120ms ease;
+}
+
+.nous-recent-file-row:hover .nous-recent-file-remove,
+.nous-recent-file-remove:focus-visible {
+  opacity: 1;
+}
+
+.nous-recent-file-remove:hover {
+  background: color-mix(in srgb, var(--status-danger) 14%, transparent);
+  color: var(--status-danger);
+}

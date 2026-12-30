@@ -1747,7 +1747,7 @@ export function useConversationActions({
     }
   }
 
-  async function handleSendOrSteer() {
+  async function handleSendOrSteer(opts?: { forceSteer?: boolean }) {
     const rawText = prompt.trim();
     const pendingNativeCmd = activeNativeCommandRef.current;
     const effectivePromptText = pendingNativeCmd
@@ -1866,7 +1866,7 @@ export function useConversationActions({
     let clearedOptimistically = false;
     setSending(true);
     try {
-      if (isRunning && busySendMode === "queue" && onEnqueueTurn) {
+      if (isRunning && !opts?.forceSteer && busySendMode === "queue" && onEnqueueTurn) {
         const queuedRes = await onEnqueueTurn(
           composedText,
           artifactRefs.length > 0 ? artifactRefs : undefined,

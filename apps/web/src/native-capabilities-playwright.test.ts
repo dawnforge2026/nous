@@ -476,7 +476,8 @@ describe("@nous/web real-browser Playwright E2E: ACP Native Slash Picker, Pure P
     });
     const codexPrompt = page.locator("#turn-prompt-input");
     await codexPrompt.waitFor({ state: "visible", timeout: 15_000 });
-    await page.getByTestId("composer-slash-btn").waitFor({ state: "visible", timeout: 10_000 });
+    await page.getByTestId("composer-attach-btn").waitFor({ state: "visible", timeout: 10_000 });
+    expect(await page.getByTestId("composer-slash-btn").count()).toBe(0);
     expect(await page.getByTestId("composer-plan-toggle").count()).toBe(0);
     await codexPrompt.click();
     await codexPrompt.fill("/");
@@ -496,8 +497,9 @@ describe("@nous/web real-browser Playwright E2E: ACP Native Slash Picker, Pure P
     const promptInput = page.locator("#turn-prompt-input");
     await promptInput.waitFor({ state: "visible", timeout: 15_000 });
 
-    // Always-on bottom Plan pill & permission-shadowed CLI modes NEVER clutter bottom toolbar; `/plan` lives in `/` menu
-    await page.getByTestId("composer-slash-btn").waitFor({ state: "visible", timeout: 10_000 });
+    // Always-on bottom Plan pill, standalone `/` button & permission-shadowed CLI modes NEVER clutter bottom toolbar
+    await page.getByTestId("composer-attach-btn").waitFor({ state: "visible", timeout: 10_000 });
+    expect(await page.getByTestId("composer-slash-btn").count()).toBe(0);
     expect(await page.getByTestId("composer-plan-toggle").count()).toBe(0);
     expect(await page.getByTestId("composer-mode-trigger").count()).toBe(0);
 
@@ -580,8 +582,9 @@ describe("@nous/web real-browser Playwright E2E: ACP Native Slash Picker, Pure P
     );
     expect(receivedPrompts).toContain("/goal Ship PR 2 cleanly");
 
-    // 4. Unified `/` button -> `/plan` toggle & `Shift+Tab` cycle `default <-> plan` cleanly (zero bottom Plan pill clutter!)
-    await page.getByTestId("composer-slash-btn").click();
+    // 4. Unified `+` menu -> `指令与提示词模板 (/)` -> `/plan` toggle & `Shift+Tab` cycle `default <-> plan` cleanly
+    await page.getByTestId("composer-attach-btn").click();
+    await page.getByTestId("composer-menu-templates-btn").click();
     const planMenuOption = page.getByTestId("native-slash-option-plan");
     await planMenuOption.waitFor({ state: "visible", timeout: 5_000 });
     expect(await planMenuOption.getAttribute("data-active")).toBe("false");
@@ -591,8 +594,9 @@ describe("@nous/web real-browser Playwright E2E: ACP Native Slash Picker, Pure P
     expect(await page.getByTestId("composer-card").getAttribute("data-plan-mode")).toBe("true");
     expect(receivedModes).toContain("plan");
 
-    // Re-opening `/` menu reflects active Plan checkmark/badge (`已开启`)
-    await page.getByTestId("composer-slash-btn").click();
+    // Re-opening `+` menu -> templates reflects active Plan checkmark/badge (`已开启`)
+    await page.getByTestId("composer-attach-btn").click();
+    await page.getByTestId("composer-menu-templates-btn").click();
     await planMenuOption.waitFor({ state: "visible", timeout: 5_000 });
     expect(await planMenuOption.getAttribute("data-active")).toBe("true");
     expect((await planMenuOption.textContent()) ?? "").toContain("已开启");

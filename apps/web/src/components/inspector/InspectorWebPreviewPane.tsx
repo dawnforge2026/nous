@@ -323,9 +323,7 @@ export function InspectorWebPreviewPane({
 
   useEffect(() => {
     if (hydratedSessionId !== sessionId) return;
-    if (history.entries.length > 0) {
-      patchInspectorPaneState(sessionId, { webPreviewHistory: history });
-    }
+    patchInspectorPaneState(sessionId, { webPreviewHistory: history });
   }, [sessionId, hydratedSessionId, history]);
   const [noticeDismissed, setNoticeDismissed] = useState<boolean>(() => readPersistedXfoDismissed());
   const [xfoHelpOpen, setXfoHelpOpen] = useState(false);
@@ -741,6 +739,28 @@ export function InspectorWebPreviewPane({
     }
   };
 
+  const handleCloseCurrentPage = useCallback(() => {
+    if (loadTimerRef.current) {
+      clearTimeout(loadTimerRef.current);
+      loadTimerRef.current = null;
+    }
+    suppressOpenForUrlRef.current = null;
+    lastBoundsKeyRef.current = "";
+    setLoading(false);
+    setLoadTimedOut(false);
+    setValidationError(null);
+    setIframeSrc(null);
+    setAddressInput("");
+    setHistory(createWebPreviewHistory());
+    patchInspectorPaneState(sessionId, { webPreviewHistory: createWebPreviewHistory() });
+    if (useNativeWebview) {
+      setNativeAttached(false);
+      nativeAttachedRef.current = false;
+      void webPreviewClose();
+    }
+    void clearWebPreviewAllowlist();
+  }, [sessionId, useNativeWebview]);
+
   const handleDismissXfoNotice = () => {
     setNoticeDismissed(true);
     setXfoHelpOpen(false);
@@ -815,7 +835,7 @@ export function InspectorWebPreviewPane({
               aria-label="刷新"
               style={{ width: 24, padding: 0 }}
             >
-              <RefreshCw size={12} className={loading ? "animate-spin" : ""} />
+              <RefreshCw size={12} className={loading ? "nous-spin" : ""} />
             </button>
           </Tooltip>
         </div>
@@ -986,6 +1006,20 @@ export function InspectorWebPreviewPane({
               <ExternalLink size={12} />
             </button>
           </Tooltip>
+          {activeUrl && (
+            <Tooltip content="关闭当前网页并释放内存">
+              <button
+                type="button"
+                data-testid="inspector-web-close-btn"
+                className="ui-btn ui-btn-ghost ui-btn-xs"
+                onClick={handleCloseCurrentPage}
+                aria-label="关闭当前网页"
+                style={{ width: 24, padding: 0 }}
+              >
+                <X size={12.5} />
+              </button>
+            </Tooltip>
+          )}
         </div>
       </div>
 
@@ -1173,7 +1207,7 @@ export function InspectorWebPreviewPane({
                   gap: 5,
                 }}
               >
-                <Loader2 size={11} className="animate-spin" />
+                <Loader2 size={11} className="nous-spin" />
                 <span>加载中...</span>
               </div>
             )}

@@ -1,9 +1,10 @@
-import { memo, useEffect, useMemo, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 import {
   ArrowDown,
   ArrowUpRight,
   Bot,
+  CheckCheck,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
@@ -13,6 +14,7 @@ import {
   Sparkles,
   XCircle,
 } from "lucide-react";
+import "../../styles/stage-composer-craft3.css";
 import {
   answerDecision,
   cancelBrowserTakeover,
@@ -597,6 +599,87 @@ export async function dispatchDockReviewDraft(args: {
   }
 }
 
+/**
+ * HARD SECURITY INVARIANT:
+ * Filters pending dock items to ONLY Soft L2 approvals eligible for 1-click batch approval.
+ * Strictly excludes ALL Hard L2 / destructive approvals (`denyAllowSession === true` or `riskTier === "hard_l2"`),
+ * which MUST ALWAYS require individual explicit confirmation.
+ */
+export function filterBatchApprovableSoftL2(
+  items: readonly SessionDockItem[],
+): Array<Extract<SessionDockItem, { kind: "approval" }>> {
+  return items.filter(
+    (item): item is Extract<SessionDockItem, { kind: "approval" }> =>
+      item.kind === "approval" &&
+      item.approval.denyAllowSession !== true &&
+      item.approval.riskTier !== "hard_l2",
+  );
+}
+
+export type CommanderHitlShortcutAction =
+  | { kind: "approve_once" }
+  | { kind: "approve_session" }
+  | { kind: "blocked_hard_l2_always" }
+  | { kind: "reject" }
+  | { kind: "select_option"; optionIndex: number }
+  | { kind: "cycle_prev" }
+  | { kind: "cycle_next" };
+
+/**
+ * Pure classifier for Commander HITL keyboard triage shortcuts (`Y`, `A`, `N`, `1`-`9`, `[`, `]`).
+ * Strictly ignores events when typing in editable controls, holding modifier keys, composing IME,
+ * or while a modal dialog is open. Enforces Hard L2 safety by NEVER returning `approve_session`
+ * for Hard L2 approvals.
+ */
+export function classifyCommanderHitlShortcut(
+  e: Pick<KeyboardEvent, "key" | "metaKey" | "ctrlKey" | "altKey" | "isComposing" | "keyCode">,
+  ctx: {
+    activeItem: SessionDockItem | null;
+    totalItems: number;
+    isEditableTarget: boolean;
+    hasModalOpen?: boolean;
+  },
+): CommanderHitlShortcutAction | null {
+  if (!ctx.activeItem || ctx.isEditableTarget || ctx.hasModalOpen) return null;
+  if (e.isComposing || e.keyCode === 229) return null;
+  if (e.metaKey || e.ctrlKey || e.altKey) return null;
+
+  const key = e.key;
+  if (key === "[" && ctx.totalItems > 1) return { kind: "cycle_prev" };
+  if (key === "]" && ctx.totalItems > 1) return { kind: "cycle_next" };
+
+  const lower = key.toLowerCase();
+  if (ctx.activeItem.kind === "approval") {
+    if (lower === "y") return { kind: "approve_once" };
+    if (lower === "n") return { kind: "reject" };
+    if (lower === "a") {
+      const isHardL2 =
+        ctx.activeItem.approval.denyAllowSession === true ||
+        ctx.activeItem.approval.riskTier === "hard_l2";
+      return isHardL2 ? { kind: "blocked_hard_l2_always" } : { kind: "approve_session" };
+    }
+  }
+
+  if (ctx.activeItem.kind === "decision" && /^[1-9]$/.test(key)) {
+    const optionIndex = Number(key) - 1;
+    if (optionIndex >= 0 && optionIndex < ctx.activeItem.decision.options.length) {
+      return { kind: "select_option", optionIndex };
+    }
+  }
+
+  return null;
+}
+
+function isEditableKeyboardTarget(target: EventTarget | null): boolean {
+  if (!target || typeof target !== "object") return false;
+  const el = target as HTMLElement;
+  const tag = el.tagName?.toLowerCase();
+  if (tag === "input" || tag === "textarea" || tag === "select") return true;
+  if (el.isContentEditable) return true;
+  if (typeof el.closest === "function" && el.closest('[contenteditable="true"]')) return true;
+  return false;
+}
+
 export interface SessionActionDockProps {
   hubUrl: string;
   theme?: "light" | "dark";
@@ -629,6 +712,8 @@ export interface SessionActionDockProps {
   defaultCollapsed?: boolean;
   initialActiveKey?: string | null;
   onInspectChildSession?: (childSessionId: string, focusBotId?: string) => void;
+  onViewActiveGrants?: () => void;
+  isFocusedPane?: boolean;
   onOpenSession?: (sessionId: string) => void;
   onOpenBrowserTakeover?: (params: BrowserTakeoverRouteParams) => void;
   onResolveApproval?: (
@@ -676,6 +761,8 @@ export const SessionActionDock = memo(function SessionActionDock({
   defaultCollapsed = false,
   initialActiveKey = null,
   onInspectChildSession,
+  onViewActiveGrants,
+  isFocusedPane = true,
   onOpenSession,
   onOpenBrowserTakeover,
   onResolveApproval,
@@ -688,6 +775,7 @@ export const SessionActionDock = memo(function SessionActionDock({
   const [collapsed, setCollapsed] = useState(defaultCollapsed);
   const [activeKey, setActiveKey] = useState<string | null>(initialActiveKey);
   const [busyKey, setBusyKey] = useState<string | null>(null);
+  const [batchApproving, setBatchApproving] = useState(false);
   const [capturePrefill, setCapturePrefill] = useState<QuickKnowledgeCapturePrefill | null>(null);
 
   const { items, inlinePendingItems } = useMemo(() => {
@@ -737,6 +825,23 @@ export const SessionActionDock = memo(function SessionActionDock({
   ]);
 
   const nodeById = useMemo(() => new Map(nodes.map((n) => [n.id, n])), [nodes]);
+  const allActionableItems = useMemo(
+    () => (items.length > 0 ? items : inlinePendingItems),
+    [items, inlinePendingItems],
+  );
+  const batchableSoftL2Items = useMemo(
+    () => filterBatchApprovableSoftL2(items),
+    [items],
+  );
+  const hardL2DockCount = useMemo(
+    () =>
+      items.filter(
+        (i) =>
+          i.kind === "approval" &&
+          (i.approval.denyAllowSession === true || i.approval.riskTier === "hard_l2"),
+      ).length,
+    [items],
+  );
 
   useEffect(() => {
     if (items.length === 0) {
@@ -747,6 +852,200 @@ export const SessionActionDock = memo(function SessionActionDock({
       setActiveKey(items[0]!.key);
     }
   }, [items, activeKey]);
+
+  const handleResolveApproval = useCallback(
+    async (
+      itemKey: string,
+      approvalId: string,
+      targetSessionId: string,
+      decision: ApprovalDecision,
+      approvalRecord?: PendingApprovalRecord,
+    ) => {
+      setBusyKey(itemKey);
+      try {
+        await dispatchDockResolveApproval({
+          hubUrl,
+          approvalId,
+          sessionId: targetSessionId,
+          decision,
+          onResolveApproval,
+          onRefresh,
+        });
+        if (decision === "reject" && approvalRecord) {
+          const prefill = buildQuickCapturePrefillFromApproval(approvalRecord, {
+            rejected: true,
+            projectId: session.projectId,
+          });
+          toast.info("可将此次拒绝沉淀为永久记忆或硬红线", {
+            action: {
+              label: "沉淀规则 / 记忆",
+              onClick: () => setCapturePrefill(prefill),
+            },
+          });
+        }
+      } finally {
+        setBusyKey(null);
+      }
+    },
+    [hubUrl, onResolveApproval, onRefresh, session.projectId],
+  );
+
+  const handleBatchApproveSoftL2 = useCallback(async () => {
+    const safeSoftItems = filterBatchApprovableSoftL2(items);
+    if (safeSoftItems.length < 2 || batchApproving) return;
+    setBatchApproving(true);
+    let approvedCount = 0;
+    try {
+      for (const item of safeSoftItems) {
+        // Double-check Hard L2 security invariant right before each dispatch
+        if (item.approval.denyAllowSession === true || item.approval.riskTier === "hard_l2") {
+          continue;
+        }
+        await dispatchDockResolveApproval({
+          hubUrl,
+          approvalId: item.approval.approvalId,
+          sessionId: item.approval.sessionId,
+          decision: "allow_once",
+          onResolveApproval,
+          onRefresh: undefined,
+        });
+        approvedCount += 1;
+      }
+      if (approvedCount > 0) {
+        toast.success(`已批量批准 ${approvedCount} 项常规审批（Soft L2）`);
+        onRefresh?.();
+      }
+    } finally {
+      setBatchApproving(false);
+    }
+  }, [batchApproving, hubUrl, items, onRefresh, onResolveApproval]);
+
+  const handleAnswerDecision = useCallback(
+    async (
+      itemKey: string,
+      decisionId: string,
+      payload: { selectedOptionIds?: string[]; customText?: string; skipGrantBundle?: boolean },
+    ) => {
+      setBusyKey(itemKey);
+      try {
+        await dispatchDockAnswerDecision({
+          hubUrl,
+          decisionId,
+          payload,
+          onAnswerDecision,
+          onRefresh,
+        });
+      } finally {
+        setBusyKey(null);
+      }
+    },
+    [hubUrl, onAnswerDecision, onRefresh],
+  );
+
+  const commanderStateRef = useRef({
+    allActionableItems,
+    activeKey,
+    busyKey,
+    batchApproving,
+    collapsed,
+    items,
+  });
+  commanderStateRef.current = {
+    allActionableItems,
+    activeKey,
+    busyKey,
+    batchApproving,
+    collapsed,
+    items,
+  };
+
+  // Commander Keyboard Triage Shortcuts: Y (Approve Once), A (Approve Session Soft L2 only), N (Deny), 1-9 (Decision option), [ / ] (Cycle items)
+  useEffect(() => {
+    if (typeof window === "undefined" || !isFocusedPane || allActionableItems.length === 0) {
+      return;
+    }
+    const onKeyDown = (e: KeyboardEvent) => {
+      const state = commanderStateRef.current;
+      if (state.busyKey !== null || state.batchApproving) return;
+      const list = state.allActionableItems;
+      if (list.length === 0) return;
+      const currentIdx = Math.max(
+        0,
+        list.findIndex((item) => item.key === state.activeKey),
+      );
+      const targetItem = list[currentIdx] ?? list[0] ?? null;
+      const hasModalOpen = Boolean(
+        typeof document !== "undefined" &&
+          document.querySelector(
+            '[role="dialog"][aria-modal="true"], [role="alertdialog"][data-state="open"]',
+          ),
+      );
+      const action = classifyCommanderHitlShortcut(e, {
+        activeItem: targetItem,
+        totalItems: list.length,
+        isEditableTarget: isEditableKeyboardTarget(e.target),
+        hasModalOpen,
+      });
+      if (!action || !targetItem) return;
+
+      e.preventDefault();
+      if (action.kind === "cycle_prev") {
+        const nextIdx = (currentIdx - 1 + list.length) % list.length;
+        setActiveKey(list[nextIdx]!.key);
+        return;
+      }
+      if (action.kind === "cycle_next") {
+        const nextIdx = (currentIdx + 1) % list.length;
+        setActiveKey(list[nextIdx]!.key);
+        return;
+      }
+      if (targetItem.kind === "approval") {
+        if (action.kind === "blocked_hard_l2_always") {
+          toast.warning("高危必审操作不可批量/会话授权，请核对后按 Y 单次确认或 N 拒绝");
+          return;
+        }
+        if (action.kind === "approve_once") {
+          void handleResolveApproval(
+            targetItem.key,
+            targetItem.approval.approvalId,
+            targetItem.approval.sessionId,
+            "allow_once",
+            targetItem.approval,
+          );
+          return;
+        }
+        if (action.kind === "approve_session") {
+          void handleResolveApproval(
+            targetItem.key,
+            targetItem.approval.approvalId,
+            targetItem.approval.sessionId,
+            "allow_session",
+            targetItem.approval,
+          );
+          return;
+        }
+        if (action.kind === "reject") {
+          void handleResolveApproval(
+            targetItem.key,
+            targetItem.approval.approvalId,
+            targetItem.approval.sessionId,
+            "reject",
+            targetItem.approval,
+          );
+          return;
+        }
+      }
+      if (targetItem.kind === "decision" && action.kind === "select_option") {
+        const chosenOpt = targetItem.decision.options[action.optionIndex];
+        if (!chosenOpt) return;
+        void handleAnswerDecision(targetItem.key, targetItem.decision.id, {
+          selectedOptionIds: [chosenOpt.id],
+        });
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [isFocusedPane, allActionableItems.length, handleResolveApproval, handleAnswerDecision]);
 
   if (items.length === 0) {
     if (showInlineJumpBar && inlinePendingItems.length > 0) {
@@ -870,59 +1169,6 @@ export const SessionActionDock = memo(function SessionActionDock({
     ? "color-mix(in srgb, var(--status-warn-bg) 75%, var(--bg-subtle))"
     : "color-mix(in srgb, var(--accent-soft) 72%, var(--bg-subtle))";
 
-  async function handleResolveApproval(
-    itemKey: string,
-    approvalId: string,
-    targetSessionId: string,
-    decision: ApprovalDecision,
-    approvalRecord?: PendingApprovalRecord,
-  ) {
-    setBusyKey(itemKey);
-    try {
-      await dispatchDockResolveApproval({
-        hubUrl,
-        approvalId,
-        sessionId: targetSessionId,
-        decision,
-        onResolveApproval,
-        onRefresh,
-      });
-      if (decision === "reject" && approvalRecord) {
-        const prefill = buildQuickCapturePrefillFromApproval(approvalRecord, {
-          rejected: true,
-          projectId: session.projectId,
-        });
-        toast.info("可将此次拒绝沉淀为永久记忆或硬红线", {
-          action: {
-            label: "沉淀规则 / 记忆",
-            onClick: () => setCapturePrefill(prefill),
-          },
-        });
-      }
-    } finally {
-      setBusyKey(null);
-    }
-  }
-
-  async function handleAnswerDecision(
-    itemKey: string,
-    decisionId: string,
-    payload: { selectedOptionIds?: string[]; customText?: string },
-  ) {
-    setBusyKey(itemKey);
-    try {
-      await dispatchDockAnswerDecision({
-        hubUrl,
-        decisionId,
-        payload,
-        onAnswerDecision,
-        onRefresh,
-      });
-    } finally {
-      setBusyKey(null);
-    }
-  }
-
   async function handleDismissDecision(itemKey: string, decisionId: string) {
     setBusyKey(itemKey);
     try {
@@ -1045,17 +1291,58 @@ export const SessionActionDock = memo(function SessionActionDock({
             )}
           </div>
 
-          <button
-            type="button"
-            data-testid="action-dock-toggle-btn"
-            className="ui-btn ui-btn-ghost ui-btn-xs"
-            aria-expanded={!collapsed}
-            onClick={() => setCollapsed((v) => !v)}
-            style={{ height: 22, padding: "0 7px", fontSize: 11.5, flexShrink: 0 }}
-          >
-            <span>{collapsed ? "展开处理" : "收起"}</span>
-            {collapsed ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
-          </button>
+          <div style={{ display: "inline-flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+            {batchableSoftL2Items.length >= 2 && (
+              <button
+                type="button"
+                data-testid="action-dock-batch-approve-soft-l2-btn"
+                className="ui-btn ui-btn-primary ui-btn-xs"
+                disabled={batchApproving || busyKey !== null}
+                title={
+                  hardL2DockCount > 0
+                    ? `一键批准 ${batchableSoftL2Items.length} 项常规审批（已自动排除 ${hardL2DockCount} 项高危必审）`
+                    : `一键批准全部 ${batchableSoftL2Items.length} 项常规审批（Soft L2）`
+                }
+                onClick={() => void handleBatchApproveSoftL2()}
+                style={{ height: 22, padding: "0 8px", fontSize: 11 }}
+              >
+                <CheckCheck size={12} />
+                <span>
+                  {batchApproving
+                    ? "批量批准中..."
+                    : `一键批准 ${batchableSoftL2Items.length} 项常规审批`}
+                  {hardL2DockCount > 0 ? `（不含 ${hardL2DockCount} 项高危）` : ""}
+                </span>
+              </button>
+            )}
+            <span
+              className="mono"
+              data-testid="action-dock-commander-hint"
+              title="Commander 键盘速审：Y 单次允许 / A 会话允许(仅常规) / N 拒绝 / 1-9 决策选项 / [ ] 切换"
+              style={{
+                fontSize: 10,
+                color: "var(--text-muted)",
+                display: "inline-flex",
+                alignItems: "center",
+                gap: 3,
+              }}
+            >
+              <kbd className="nous-hitl-kbd">Y</kbd>
+              <kbd className="nous-hitl-kbd">N</kbd>
+              {items.length > 1 && <kbd className="nous-hitl-kbd">[ ]</kbd>}
+            </span>
+            <button
+              type="button"
+              data-testid="action-dock-toggle-btn"
+              className="ui-btn ui-btn-ghost ui-btn-xs"
+              aria-expanded={!collapsed}
+              onClick={() => setCollapsed((v) => !v)}
+              style={{ height: 22, padding: "0 7px", fontSize: 11.5, flexShrink: 0 }}
+            >
+              <span>{collapsed ? "展开处理" : "收起"}</span>
+              {collapsed ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
+            </button>
+          </div>
         </div>
       </div>
 
@@ -1274,6 +1561,7 @@ export const SessionActionDock = memo(function SessionActionDock({
                 key={activeItem.key}
                 approval={toTurnApprovalItem(activeItem.approval)}
                 isCancelled={false}
+                onViewActiveGrants={onViewActiveGrants}
                 onResolve={(id, decision) =>
                   void handleResolveApproval(
                     activeItem.key,

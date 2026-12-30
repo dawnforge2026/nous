@@ -641,7 +641,9 @@ describe("@nous/web UI v2: Core Conversation, Markdown 2.0, Timelines, Plan Tray
       ),
     );
     expect(html).toContain('data-testid="composer-card"');
-    expect(html).toContain('data-testid="composer-slash-btn"');
+    expect(html).toContain('data-testid="composer-attach-btn"');
+    expect(html).not.toContain('data-testid="composer-slash-btn"');
+    expect(html).not.toContain("nous-composer-toolbar-divider");
     expect(html).toContain('data-testid="composer-model-effort-trigger"');
     expect(html).toContain("claude-sonnet-4");
     expect(html).toContain("high");

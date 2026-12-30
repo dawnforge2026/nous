@@ -535,7 +535,6 @@ describe("@nous/web real-browser Playwright E2E: SideChat Selection Scroll Ancho
     const toolbarMetrics = await page.evaluate(() => {
       const selectors = [
         '[data-testid="composer-attach-btn"]',
-        '[data-testid="composer-slash-btn"]',
         '[data-testid="composer-model-effort-trigger"]',
         '[data-testid="composer-permission-trigger"]',
         '[data-testid="composer-voice-btn"]',
@@ -559,6 +558,7 @@ describe("@nous/web real-browser Playwright E2E: SideChat Selection Scroll Ancho
       const triggerEl = document.querySelector<HTMLElement>('[data-testid="composer-model-effort-trigger"]')!;
       const permEl = document.querySelector<HTMLElement>('[data-testid="composer-permission-trigger"]')!;
       const dividerEl = document.querySelector<HTMLElement>(".nous-composer-toolbar-divider");
+      const slashEl = document.querySelector<HTMLElement>('[data-testid="composer-slash-btn"]');
       const voiceInActions = Boolean(
         document.querySelector('.nous-composer-actions [data-testid="composer-voice-btn"]'),
       );
@@ -567,12 +567,14 @@ describe("@nous/web real-browser Playwright E2E: SideChat Selection Scroll Ancho
         triggerFontMatchesPermission:
           window.getComputedStyle(triggerEl).fontFamily ===
           window.getComputedStyle(permEl).fontFamily,
-        hasDivider: Boolean(dividerEl && dividerEl.getBoundingClientRect().height >= 12),
+        hasDivider: Boolean(dividerEl),
+        hasStandaloneSlashBtn: Boolean(slashEl),
         voiceInActions,
         hasLegacyPlanPill: Boolean(document.querySelector('[data-testid="composer-plan-toggle"]')),
       };
     });
-    expect(toolbarMetrics.hasDivider).toBe(true);
+    expect(toolbarMetrics.hasDivider).toBe(false);
+    expect(toolbarMetrics.hasStandaloneSlashBtn).toBe(false);
     expect(toolbarMetrics.triggerFontMatchesPermission).toBe(true);
     expect(toolbarMetrics.voiceInActions).toBe(true);
     expect(toolbarMetrics.hasLegacyPlanPill).toBe(false);

@@ -8,7 +8,20 @@ import {
   useState,
   type RefObject,
 } from "react";
-import { ArrowDown, ChevronDown, ChevronUp, History, Loader2, Search, X } from "lucide-react";
+import {
+  ArrowDown,
+  ChevronDown,
+  ChevronUp,
+  Code2,
+  Compass,
+  FileSearch,
+  History,
+  Loader2,
+  Search,
+  Sparkles,
+  X,
+} from "lucide-react";
+import "../../styles/stage-composer-craft3.css";
 import {
   formatNodeDisplay,
   type BotSummary,
@@ -345,6 +358,8 @@ export interface ConversationStreamListProps {
   isStreaming?: boolean;
   /** True when new durable content arrived while the user was scrolled up reading history. */
   hasUnseenNewContent?: boolean;
+  /** Optional handler invoked when clicking a zero-state suggestion card (fills composer, never auto-sends). */
+  onSelectSuggestion?: (promptText: string) => void;
 }
 
 function ConversationStreamListInner({
@@ -401,6 +416,7 @@ function ConversationStreamListInner({
   onVisibleTurnCountChange,
   isStreaming = false,
   hasUnseenNewContent = false,
+  onSelectSuggestion,
 }: ConversationStreamListProps) {
   // Progressive turn windowing for long sessions (>24 turns -> render latest 20 initially)
   const [internalVisibleTurnCount, setInternalVisibleTurnCount] = useState<number>(
@@ -1086,6 +1102,94 @@ function ConversationStreamListInner({
                   }}
                 >
                   工作目录：{effectiveCwd}
+                </div>
+              )}
+
+              {/* Craft 3.0 New-Session Zero-State Suggestion Cards */}
+              {!isViewingOlderSegment && (
+                <div
+                  className="nous-zero-suggestions-grid"
+                  data-testid="zero-state-suggestion-cards"
+                >
+                  {(project || effectiveCwd
+                    ? [
+                        {
+                          id: "arch",
+                          icon: Compass,
+                          title: "梳理仓库架构与关键入口",
+                          desc: "快速了解模块分层、核心数据流与常用构建测试命令",
+                          prompt: "请先梳理当前仓库的核心架构、关键入口文件以及常用构建/测试命令。",
+                        },
+                        {
+                          id: "review",
+                          icon: FileSearch,
+                          title: "审查近期改动与潜在风险",
+                          desc: "检查当前分支 Diff、边界条件、类型安全与测试覆盖",
+                          prompt: "请检查当前工作区与最近提交的变更，指出潜在风险、边界条件与测试缺口。",
+                        },
+                        {
+                          id: "plan",
+                          icon: Sparkles,
+                          title: "制定功能改造方案",
+                          desc: "先输出分阶段设计与改动文件清单，确认后再动手",
+                          prompt: "请先进入方案设计模式：帮我梳理接下来的需求拆解、涉及文件与验证计划，暂不直接改代码。",
+                        },
+                        {
+                          id: "debug",
+                          icon: Code2,
+                          title: "定位问题并补齐回归测试",
+                          desc: "复现报错根因、修复核心逻辑并验证单测通过",
+                          prompt: "帮我排查下面这个问题并补充对应的回归测试：\n",
+                        },
+                      ]
+                    : [
+                        {
+                          id: "plan",
+                          icon: Sparkles,
+                          title: "拆解任务并制定执行计划",
+                          desc: "明确目标边界、里程碑与验收标准",
+                          prompt: "请帮我拆解以下目标的执行步骤、关键风险与验收标准：\n",
+                        },
+                        {
+                          id: "analyze",
+                          icon: FileSearch,
+                          title: "深度分析文档或报错日志",
+                          desc: "粘贴日志或上传截图，快速提炼根因与建议",
+                          prompt: "请帮我分析以下信息，提炼关键结论并给出可执行建议：\n",
+                        },
+                        {
+                          id: "review",
+                          icon: Code2,
+                          title: "评审技术方案或代码片段",
+                          desc: "从正确性、性能、安全性与可维护性多维度把关",
+                          prompt: "请从正确性、安全性与可维护性角度评审以下方案或代码：\n",
+                        },
+                        {
+                          id: "summary",
+                          icon: Compass,
+                          title: "整理结构化总结与下一步",
+                          desc: "输出简明摘要、决策记录与待办清单",
+                          prompt: "请帮我整理以下内容，输出核心摘要、已定决策与待办事项：\n",
+                        },
+                      ]
+                  ).map((card) => {
+                    const CardIcon = card.icon;
+                    return (
+                      <button
+                        key={card.id}
+                        type="button"
+                        data-testid={`zero-state-suggestion-${card.id}`}
+                        className="nous-zero-suggestion-card"
+                        onClick={() => onSelectSuggestion?.(card.prompt)}
+                      >
+                        <span className="nous-zero-suggestion-title">
+                          <CardIcon size={13} color="var(--accent-primary)" style={{ flexShrink: 0 }} />
+                          <span>{card.title}</span>
+                        </span>
+                        <span className="nous-zero-suggestion-desc">{card.desc}</span>
+                      </button>
+                    );
+                  })}
                 </div>
               )}
             </div>
