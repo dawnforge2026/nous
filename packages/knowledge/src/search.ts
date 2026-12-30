@@ -39,6 +39,26 @@ export interface BilingualTokens {
 
 const ASCII_TOKEN_RE = /[a-z0-9][a-z0-9_.-]*/g;
 const CJK_RUN_RE = /[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\u3040-\u30ff\uac00-\ud7af]+/g;
+const QUERY_BOOLEAN_OPERATOR_RE = /\b(?:OR|AND|NOT)\b/g;
+
+export const QUERY_CONNECTOR_STOPWORDS = new Set([
+  "or",
+  "and",
+  "not",
+  "an",
+  "to",
+  "in",
+  "of",
+  "on",
+  "at",
+  "by",
+  "is",
+  "as",
+]);
+
+export interface QueryTokens extends BilingualTokens {
+  cleanedQuery: string;
+}
 
 const BM25_K1 = 1.2;
 const BM25_B = 0.75;
@@ -89,6 +109,57 @@ export function tokenizeBilingualText(text: string): BilingualTokens {
     tokens: [...asciiTokens, ...cjkShingles],
     asciiTokens,
     cjkShingles,
+  };
+}
+
+/**
+ * Extracts search query tokens after stripping standalone uppercase boolean search operators
+ * (`OR`, `AND`, `NOT`) and pipe separators (`|`), and filtering common 2-letter English connector
+ * stopwords (`or`, `and`, `not`, `an`, `to`, `in`, `of`, `on`, `at`, `by`, `is`, `as`) when other
+ * meaningful query tokens exist (single-token queries are preserved cleanly).
+ */
+export function extractQueryTokens(query: string): QueryTokens {
+  const trimmed = query.trim();
+  if (!trimmed) {
+    return { cleanedQuery: "", tokens: [], asciiTokens: [], cjkShingles: [] };
+  }
+
+  const stripped = trimmed
+    .replace(QUERY_BOOLEAN_OPERATOR_RE, " ")
+    .replace(/\|+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+
+  if (!stripped) {
+    return { cleanedQuery: "", tokens: [], asciiTokens: [], cjkShingles: [] };
+  }
+
+  const raw = tokenizeBilingualText(stripped);
+  if (raw.tokens.length <= 1) {
+    return {
+      cleanedQuery: stripped,
+      tokens: raw.tokens,
+      asciiTokens: raw.asciiTokens,
+      cjkShingles: raw.cjkShingles,
+    };
+  }
+
+  const filteredAscii = raw.asciiTokens.filter((t) => !QUERY_CONNECTOR_STOPWORDS.has(t));
+  const filteredTokens = [...filteredAscii, ...raw.cjkShingles];
+  if (filteredTokens.length === 0) {
+    return {
+      cleanedQuery: stripped,
+      tokens: raw.tokens,
+      asciiTokens: raw.asciiTokens,
+      cjkShingles: raw.cjkShingles,
+    };
+  }
+
+  return {
+    cleanedQuery: stripped,
+    tokens: filteredTokens,
+    asciiTokens: filteredAscii,
+    cjkShingles: raw.cjkShingles,
   };
 }
 
@@ -216,9 +287,9 @@ export function searchKnowledgeIndex(
   const trimmed = query.trim();
   if (!trimmed || docs.length === 0) return [];
 
-  const normalizedQuery = trimmed.toLowerCase();
-  const { tokens: queryTokens } = tokenizeBilingualText(trimmed);
+  const { cleanedQuery, tokens: queryTokens } = extractQueryTokens(trimmed);
   if (queryTokens.length === 0) return [];
+  const normalizedQuery = cleanedQuery.toLowerCase();
 
   const limit = Math.max(1, Math.min(200, Math.trunc(opts.limit ?? 20)));
   const N = docs.length;

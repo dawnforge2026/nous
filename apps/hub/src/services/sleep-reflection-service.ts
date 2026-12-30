@@ -12,6 +12,7 @@ import {
   isIntentionalCancellationError,
   isSafeAutoApplicableSkillPatch,
   mineReflectionClusters,
+  normalizeReflectionInvariantMarkdown,
   redactSecrets,
   type KnowledgeRepoDiagnosticReport,
   type ReflectionCluster,
@@ -150,6 +151,7 @@ function buildReflectionSynthesisPrompt(
     "- NEVER include host user paths (/Users/..., /home/..., C:\\Users\\...), /tmp/... paths, sess_* IDs, brain/<uuid> paths, or raw command slugs.",
     "- Parameterize paths/URLs/IDs with placeholders like <repoPath>, <targetUrl>, <serviceName>.",
     "- Keep SKILL.md body <= 4096 bytes with crisp YAML frontmatter (name, description, triggers.keywords/commands/errorPatterns) and concrete steps + verification.",
+    "- When kind='invariant', contentMd MUST follow the exact canonical single-line format: '- [inv-short-kebab-slug] (verified_at: YYYY-MM-DD) <single-line concise rule>' (example: '- [inv-prefer-http-api] (verified_at: 2026-12-30) Always use the documented HTTP API instead of ad-hoc CLI scraping.').",
     "- If updating an existing skill, set draftMode='patch' and targetSkillName, preserving all existing rules cleanly.",
     "Return ONLY valid JSON matching: { kind: 'skill'|'invariant', draftMode: 'new'|'patch', targetSkillName?: string|null, title: string, contentMd: string, criticScores: { generalizability: 1..5, actionability: 1..5, nonRedundancy: 1..5 } } or { skip: true }.",
   ].join("\n");
@@ -625,11 +627,22 @@ export class SleepReflectionService {
           if (unrelatedPrompts.length >= 100) break;
         }
 
+        // Deterministic auto-normalizer for Sleep Reflection invariant formatting before Gate 1
+        const verifiedDate = nowDate.toISOString().slice(0, 10);
+        const effectiveContentMd =
+          candidate.kind === "invariant"
+            ? normalizeReflectionInvariantMarkdown(
+                candidate.contentMd,
+                candidate.title,
+                verifiedDate,
+              )
+            : candidate.contentMd;
+
         // Gate 1..5 automated quality & Shadow Replay eval
         const qualityReport = evaluateDraftQualityGate({
           kind: candidate.kind,
           title: candidate.title,
-          contentMd: candidate.contentMd,
+          contentMd: effectiveContentMd,
           draftMode: candidate.draftMode,
           targetSkillName: effectiveTargetSkill,
           existingSkillMd: effectiveExistingSkillMd,
@@ -728,7 +741,7 @@ export class SleepReflectionService {
             kind: candidate.kind,
             sourceSession,
             title: candidate.title,
-            contentMd: candidate.contentMd,
+            contentMd: effectiveContentMd,
             sourceKind: "sleep_reflection",
             draftMode: candidate.draftMode,
             targetSkillName: effectiveTargetSkill,

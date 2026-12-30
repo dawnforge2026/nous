@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import {
   compileSafeRegex,
   type SkillDraft,
@@ -29,6 +30,105 @@ const HARDCODED_TMP_PATH_RE = /(?:^|[\s"'`(\[{=:])\/tmp\/[^\s"'`)\]}]+/i;
 const SESSION_ID_RE = /\bsess_[a-f0-9]{6,}\b/i;
 const BRAIN_UUID_PATH_RE = /\bbrain\/[0-9a-f-]{8,}\b/i;
 const RAW_CMD_SLUG_RE = /\brecover-(?:scratch|python3|python|tmp)-[a-z0-9_-]*/i;
+const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+const REFLECTION_INVARIANT_MAX_RULE_CHARS = 320;
+const REFLECTION_INVARIANT_MAX_ID_CHARS = 40;
+
+function hasHygieneViolationText(text: string): boolean {
+  return (
+    HARDCODED_UNIX_USER_PATH_RE.test(text) ||
+    HARDCODED_WIN_USER_PATH_RE.test(text) ||
+    HARDCODED_TMP_PATH_RE.test(text) ||
+    SESSION_ID_RE.test(text) ||
+    BRAIN_UUID_PATH_RE.test(text) ||
+    RAW_CMD_SLUG_RE.test(text)
+  );
+}
+
+/**
+ * Pure deterministic auto-normalizer for Sleep Reflection `invariant` candidates:
+ * - Preserves already-valid `INVARIANTS.md` entries untouched.
+ * - Preserves any text containing secrets or out-of-window hygiene violations untouched so
+ *   Gate 1 (`evaluateDraftQualityGate` / `checkDraftHygiene`) STILL hard-rejects them.
+ * - Otherwise strips leading markdown bullet/heading markers, collapses to a single-line rule
+ *   (<= 320 chars), derives a safe kebab-case `inv-<slug>` ID (<= 40 chars, lowercase ASCII),
+ *   and formats strictly as `- [${invId}] (verified_at: ${verifiedDate}) ${rule}\n`.
+ */
+export function normalizeReflectionInvariantMarkdown(
+  rawContentMd: string,
+  title: string,
+  verifiedDate?: string,
+): string {
+  const raw = rawContentMd ?? "";
+  if (!raw.trim()) return raw;
+
+  // Never modify or truncate content that fails secret guard; let Gate 1 hard-reject it intact.
+  try {
+    assertNoSecrets(raw);
+  } catch {
+    return raw;
+  }
+
+  // If already valid canonical INVARIANTS.md markdown with >= 1 entry, keep as-is.
+  try {
+    const parsed = parseAndValidateInvariants(raw);
+    if (parsed.entries.length > 0) {
+      return raw;
+    }
+  } catch {
+    // Needs deterministic normalization below.
+  }
+
+  const safeDate =
+    verifiedDate && ISO_DATE_RE.test(verifiedDate.trim())
+      ? verifiedDate.trim()
+      : new Date().toISOString().slice(0, 10);
+
+  const rawLines = raw
+    .replace(/\r\n/g, "\n")
+    .split("\n")
+    .map((line) => line.trim())
+    .filter(Boolean);
+
+  const contentLines =
+    rawLines.length > 1
+      ? rawLines.filter((line) => !/^#{1,6}\s+invariants\s*$/i.test(line))
+      : rawLines;
+
+  const strippedLines = contentLines
+    .map((line) => line.replace(/^(?:>\s*|#{1,6}\s+|[-*+•]\s+|\d+[.)]\s+)+/, "").trim())
+    .filter(Boolean);
+
+  const collapsed = (strippedLines.join(" ") || (title ?? "")).replace(/\s+/g, " ").trim();
+  if (!collapsed) return raw;
+
+  // Never silently truncate away a hygiene violation past the 320-char boundary.
+  if (
+    collapsed.length > REFLECTION_INVARIANT_MAX_RULE_CHARS &&
+    hasHygieneViolationText(collapsed.slice(REFLECTION_INVARIANT_MAX_RULE_CHARS - 16))
+  ) {
+    return raw;
+  }
+
+  const rule =
+    collapsed.length > REFLECTION_INVARIANT_MAX_RULE_CHARS
+      ? `${collapsed.slice(0, REFLECTION_INVARIANT_MAX_RULE_CHARS - 3).trimEnd()}...`
+      : collapsed;
+
+  const maxSlugChars = REFLECTION_INVARIANT_MAX_ID_CHARS - "inv-".length;
+  const rawSlug = (title ?? "")
+    .toLowerCase()
+    .replace(/^inv[-_\s]+/, "")
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .replace(/-{2,}/g, "-");
+  const slugPart = rawSlug.slice(0, maxSlugChars).replace(/-+$/, "");
+  const invId = slugPart
+    ? `inv-${slugPart}`
+    : `inv-${createHash("sha256").update(`${title}\n${rule}`).digest("hex").slice(0, 10)}`;
+
+  return `- [${invId}] (verified_at: ${safeDate}) ${rule}\n`;
+}
 
 export interface DraftHygieneCheckResult {
   passed: boolean;

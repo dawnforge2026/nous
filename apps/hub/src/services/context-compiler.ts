@@ -6,6 +6,7 @@ import {
   type SessionRecord,
 } from "@nous/core-engine";
 import {
+  extractQueryTokens,
   isIntentionalCancellationError,
   matchesMemoryPathGlob,
   redactSecrets,
@@ -110,62 +111,272 @@ export const GENERIC_SKILL_REF_TOKENS = new Set([
   "reference",
   "references",
   "md",
+  "glossary",
+  "workflow",
+  "workflows",
+  "subskill",
+  "subskills",
+  "phase",
+  "phases",
+  "note",
+  "notes",
+  "summary",
+  "summaries",
+  "manual",
+  "example",
+  "examples",
+  "template",
+  "templates",
+  "spec",
+  "specs",
+  "skill",
+  "skills",
+  "design",
+  "browser",
+  "code",
+  "plan",
+  "report",
+  "reports",
+  "search",
+  "query",
+  "term",
+  "terms",
+  "english",
+  "chinese",
+  "prompt",
+  "prompts",
+  "tool",
+  "tools",
+  "toolkit",
+  "suite",
+  "system",
+  "service",
+  "platform",
+  "project",
+  "module",
+  "package",
+  "format",
+  "message",
+  "session",
+  "memory",
+  "knowledge",
+  "context",
+  "error",
+  "debug",
+  "issue",
+  "fix",
+  "change",
+  "changes",
+  "review",
+  "version",
+  "script",
+  "scripts",
+  "command",
+  "commands",
+  "option",
+  "options",
+  "param",
+  "params",
+  "field",
+  "fields",
+  "value",
+  "values",
+  "result",
+  "results",
+  "output",
+  "input",
+  "token",
+  "tokens",
+  "word",
+  "words",
+  "text",
+  "string",
+  "json",
+  "yaml",
+  "markdown",
+  "html",
+  "css",
+  "http",
+  "https",
+  "url",
+  "link",
+  "path",
+  "dir",
+  "directory",
+  "folder",
+  "line",
+  "lines",
+  "block",
+  "section",
+  "header",
+  "body",
+  "content",
+  "item",
+  "items",
+  "entry",
+  "entries",
+  "record",
+  "records",
+  "table",
+  "page",
+  "panel",
+  "card",
+  "tree",
+  "graph",
+  "chart",
+  "map",
+  "log",
+  "logs",
+  "trace",
+  "metric",
+  "metrics",
+  "event",
+  "events",
+  "task",
+  "tasks",
+  "step",
+  "steps",
+  "rule",
+  "rules",
+  "policy",
+  "mode",
+  "level",
+  "scope",
+  "target",
+  "source",
+  "name",
+  "title",
+  "label",
+  "kind",
+  "class",
+  "group",
+  "pack",
+  "bot",
+  "user",
+  "team",
+  "owner",
+  "admin",
+  "client",
+  "server",
+  "local",
+  "remote",
 ]);
 
-function hasSpecificMegaSkillReferenceMatch(
-  queryTokens: ReadonlySet<string>,
-  references: readonly string[],
-): string | null {
-  const specificQueryTokens = [...queryTokens].filter(
-    (tok) => tok.length >= 2 && !GENERIC_SKILL_REF_TOKENS.has(tok),
-  );
-  if (specificQueryTokens.length < 2) return null;
+const SUBSKILL_PATH_RE = /(?:^|\/)subskills\/([^/]+)(?:\/|$)/i;
 
-  for (const refPath of references) {
-    const refToks = new Set(
-      tokenizeBilingualText(refPath.replace(/\.md$/i, ""))
-        .tokens.filter((t) => t.length >= 2 && !GENERIC_SKILL_REF_TOKENS.has(t)),
-    );
-    if (refToks.size < 2) continue;
-    let distinctMatches = 0;
-    for (const qt of specificQueryTokens) {
-      if (refToks.has(qt)) {
-        distinctMatches += 1;
-        if (distinctMatches >= 2) {
-          return refPath;
-        }
-      }
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function matchesIdentifierInPrompt(queryLower: string, identifier: string): boolean {
+  const clean = identifier.trim().toLowerCase();
+  if (clean.length < 3) return false;
+  const re = new RegExp(`(?:^|[^a-z0-9_-])${escapeRegExp(clean)}(?:$|[^a-z0-9_-])`, "i");
+  return re.test(queryLower);
+}
+
+/**
+ * Checks whether a single mega-skill reference path (`refPath`) legitimately matches the user prompt:
+ * - For `.../subskills/<slug>/...` paths: requires `<slug>` (>= 4 chars, non-generic) to directly
+ *   appear in the user prompt (never falls through to nested generic files like `glossary.md` or
+ *   `common-phases.md`).
+ * - For non-subskill reference paths (e.g. `references/sub/billing-invoice-reconcile.md`): requires
+ *   the leaf filename stem itself (excluding directories and generic words) to have >= 2 distinct
+ *   specific tokens matching the prompt, covering at least 50% of the leaf filename's specific tokens.
+ */
+export function matchMegaSkillReferencePath(
+  queryLower: string,
+  queryTokens: ReadonlySet<string>,
+  refPath: string,
+): { kind: "subskill" | "leaf"; identifier: string } | null {
+  const normalizedPath = refPath.replaceAll("\\", "/");
+  const subSkillMatch = SUBSKILL_PATH_RE.exec(normalizedPath);
+  if (subSkillMatch?.[1]) {
+    const slug = subSkillMatch[1].trim().toLowerCase();
+    if (slug.length >= 4 && !GENERIC_SKILL_REF_TOKENS.has(slug) && matchesIdentifierInPrompt(queryLower, slug)) {
+      return { kind: "subskill", identifier: slug };
+    }
+    return null;
+  }
+
+  const leafBase = (normalizedPath.split("/").pop() ?? "").replace(/\.md$/i, "");
+  if (!leafBase) return null;
+
+  const leafSpecificToks = new Set(
+    tokenizeBilingualText(leafBase).tokens.filter(
+      (t) => t.length >= 2 && !GENERIC_SKILL_REF_TOKENS.has(t),
+    ),
+  );
+  if (leafSpecificToks.size < 2) return null;
+
+  let distinctMatches = 0;
+  for (const lt of leafSpecificToks) {
+    if (queryTokens.has(lt)) {
+      distinctMatches += 1;
     }
   }
+  if (distinctMatches >= 2 && distinctMatches / leafSpecificToks.size >= 0.5) {
+    return { kind: "leaf", identifier: leafBase };
+  }
   return null;
+}
+
+function hasSpecificMegaSkillReferenceMatch(
+  queryLower: string,
+  queryTokens: ReadonlySet<string>,
+  references: readonly string[],
+): { refPath: string; kind: "subskill" | "leaf"; identifier: string } | null {
+  let bestLeaf: { refPath: string; kind: "leaf"; identifier: string } | null = null;
+  for (const refPath of references) {
+    const m = matchMegaSkillReferencePath(queryLower, queryTokens, refPath);
+    if (!m) continue;
+    if (m.kind === "subskill") {
+      return { refPath, kind: "subskill", identifier: m.identifier };
+    }
+    if (!bestLeaf) {
+      bestLeaf = { refPath, kind: "leaf", identifier: m.identifier };
+    }
+  }
+  return bestLeaf;
 }
 
 function hasDirectMegaSkillHeaderMatch(
   entry: SkillIndexEntry,
   queryLower: string,
   queryTokens: ReadonlySet<string>,
-): boolean {
+  headerBm25Score: number,
+): { matched: true; via: "name" | "description" } | { matched: false } {
   const nameLower = entry.name.toLowerCase();
-  if (nameLower.length >= 3 && queryLower.includes(nameLower)) {
-    return true;
+  if (nameLower.length >= 3 && matchesIdentifierInPrompt(queryLower, nameLower)) {
+    return { matched: true, via: "name" };
   }
   const nameToks = tokenizeBilingualText(entry.name).tokens.filter(
     (t) => t.length >= 2 && !GENERIC_SKILL_REF_TOKENS.has(t),
   );
-  if (nameToks.length > 0 && nameToks.every((t) => queryTokens.has(t))) {
-    return true;
+  if (
+    nameToks.length > 0 &&
+    (nameToks.length >= 2 || nameToks[0]!.length >= 4) &&
+    nameToks.every((t) => queryTokens.has(t))
+  ) {
+    return { matched: true, via: "name" };
   }
-  const descToks = tokenizeBilingualText(entry.description).tokens.filter(
-    (t) => t.length >= 2 && !GENERIC_SKILL_REF_TOKENS.has(t),
-  );
-  let descMatches = 0;
-  for (const dt of new Set(descToks)) {
-    if (queryTokens.has(dt)) {
-      descMatches += 1;
-      if (descMatches >= 2) return true;
+
+  // Description-only match requires BOTH strong header-only BM25 (>= 5.5) AND >= 2 distinctive tokens
+  if (headerBm25Score >= 5.5) {
+    const descToks = tokenizeBilingualText(entry.description).tokens.filter(
+      (t) => t.length >= 2 && !GENERIC_SKILL_REF_TOKENS.has(t),
+    );
+    let descMatches = 0;
+    for (const dt of new Set(descToks)) {
+      if (queryTokens.has(dt)) {
+        descMatches += 1;
+        if (descMatches >= 2) {
+          return { matched: true, via: "description" };
+        }
+      }
     }
   }
-  return false;
+  return { matched: false };
 }
 
 const CONTEXT_PACK_OPEN = "<context_pack>\n";
@@ -1211,7 +1422,7 @@ export class ContextCompilerService {
 
     const queryLower = queryText.toLowerCase();
     const errorOrPrompt = recentError || userPrompt;
-    const queryTokens = new Set(tokenizeBilingualText(queryText).tokens);
+    const queryTokens = new Set(extractQueryTokens(queryText).tokens);
 
     const targetPathSet = new Set<string>();
     for (const p of opts.targetPaths ?? []) {
@@ -1445,6 +1656,27 @@ export class ContextCompilerService {
       });
       const bm25BySkill = new Map(bm25SkillHits.map((h) => [h.name, h]));
 
+      // Header-only BM25 (name + description + triggers, excluding references/body) for mega-skill guard
+      const hasAnyMegaSkill = visibleSkills.some(
+        (s) => (s.referenceCount ?? s.references?.length ?? 0) > MEGA_SKILL_REFERENCE_THRESHOLD,
+      );
+      const headerBm25BySkill = hasAnyMegaSkill
+        ? new Map(
+            searchKnowledgeIndex(
+              queryText,
+              visibleSkills.map((s) => ({
+                kind: "skill" as const,
+                name: s.name,
+                source: s.source,
+                path: s.path,
+                description: s.description,
+                ...(s.triggers ? { triggers: s.triggers } : {}),
+              })),
+              { limit: Math.min(visibleSkills.length, 30) },
+            ).map((h) => [h.name, h]),
+          )
+        : bm25BySkill;
+
       const scoredSkills: Array<RecommendedSkillEntry & { hasExplicitTrigger: boolean }> = [];
       for (const entry of visibleSkills) {
         const trig = entry.triggers;
@@ -1458,13 +1690,18 @@ export class ContextCompilerService {
         }
 
         const bm25Hit = bm25BySkill.get(entry.name);
+        const headerBm25Hit = headerBm25BySkill.get(entry.name);
         const hybridSkillHit = hybridSkillHitByName.get(entry.name);
         const refCount = entry.referenceCount ?? entry.references?.length ?? 0;
         const isMegaSkill = refCount > MEGA_SKILL_REFERENCE_THRESHOLD;
-        let score = Math.max(
-          bm25Hit?.score ?? 0,
-          hybridSkillHit ? Math.min(7.5, hybridSkillHit.score * 0.4) : 0,
-        );
+        // For mega-skills (> 50 refs), NEVER let generic `skill_ref` prose/glossary body hits
+        // inflate the baseline score before passing the strict mega-skill guard.
+        let score = isMegaSkill
+          ? (headerBm25Hit?.score ?? 0)
+          : Math.max(
+              bm25Hit?.score ?? 0,
+              hybridSkillHit ? Math.min(7.5, hybridSkillHit.score * 0.4) : 0,
+            );
         const reasonParts: string[] = [];
         let hasExplicitTrigger = false;
 
@@ -1524,34 +1761,69 @@ export class ContextCompilerService {
           }
         }
 
-        // Mega-skill false-positive guard (refCount > 50):
-        // Never allow generic reference filename tokens (e.g. `profile`, `defaults`, `config`, `update`)
-        // to hijack `<recommended_skills>` when neither name/description/triggers matched NOR >= 2
-        // distinct non-generic query tokens matched the same reference path.
-        let verifiedMatchedRef = bm25Hit?.matchedReferences?.[0];
+        // Stricter Mega-skill false-positive guard (refCount > 50):
+        // Require at least one of:
+        // 1. Explicit trigger match (keywords, commands, fileGlobs, errorPatterns), OR
+        // 2. Direct skill name match or strong header-only BM25 description match, OR
+        // 3. Specific non-generic sub-skill directory slug (`references/subskills/<slug>/...`,
+        //    slug >= 4 chars) directly in the user prompt (or specific multi-token leaf ref stem).
+        // Generic `skill_ref` prose/glossary body token overlap alone NEVER injects a mega-skill.
+        let verifiedMatchedRef = isMegaSkill ? undefined : bm25Hit?.matchedReferences?.[0];
         if (isMegaSkill && !hasExplicitTrigger) {
-          const directHeaderMatch = hasDirectMegaSkillHeaderMatch(entry, queryLower, queryTokens);
+          const headerBm25Score = headerBm25Hit?.score ?? 0;
+          const headerMatch = hasDirectMegaSkillHeaderMatch(
+            entry,
+            queryLower,
+            queryTokens,
+            headerBm25Score,
+          );
           const candidateRefs = [
             ...(bm25Hit?.matchedReferences ?? []),
             ...(hybridSkillHit?.matchedReferences ?? []),
             ...(entry.references ?? []),
           ];
-          const specificRef = hasSpecificMegaSkillReferenceMatch(queryTokens, candidateRefs);
-          if (!directHeaderMatch && !specificRef) {
+          const specificRef = hasSpecificMegaSkillReferenceMatch(
+            queryLower,
+            queryTokens,
+            candidateRefs,
+          );
+          if (!headerMatch.matched && !specificRef) {
             continue;
           }
-          if (specificRef) {
-            verifiedMatchedRef = specificRef;
-            if (score < 5.0) {
-              score = 5.2;
-            }
+          if (headerMatch.matched && headerMatch.via === "name") {
+            score = Math.max(score, 8.5);
             if (reasonParts.length === 0) {
-              reasonParts.push(`matched specific reference "${specificRef}"`);
+              reasonParts.push(`matched skill name "${entry.name}"`);
             }
+          }
+          if (specificRef) {
+            verifiedMatchedRef = specificRef.refPath;
+            score = Math.max(score, specificRef.kind === "subskill" ? 8.0 : 5.5);
+            if (reasonParts.length === 0) {
+              reasonParts.push(
+                specificRef.kind === "subskill"
+                  ? `matched sub-skill "${specificRef.identifier}"`
+                  : `matched specific reference "${specificRef.refPath}"`,
+              );
+            }
+          }
+        } else if (isMegaSkill && hasExplicitTrigger) {
+          const candidateRefs = [
+            ...(bm25Hit?.matchedReferences ?? []),
+            ...(hybridSkillHit?.matchedReferences ?? []),
+          ];
+          const specificRef = hasSpecificMegaSkillReferenceMatch(
+            queryLower,
+            queryTokens,
+            candidateRefs,
+          );
+          if (specificRef) {
+            verifiedMatchedRef = specificRef.refPath;
           }
         }
 
-        if (reasonParts.length === 0 && bm25Hit && bm25Hit.score >= 4.5) {
+        const fallbackBm25Hit = isMegaSkill ? headerBm25Hit : bm25Hit;
+        if (reasonParts.length === 0 && fallbackBm25Hit && fallbackBm25Hit.score >= 4.5) {
           const descPreview =
             entry.description.length > 96
               ? `${entry.description.slice(0, 93)}...`
