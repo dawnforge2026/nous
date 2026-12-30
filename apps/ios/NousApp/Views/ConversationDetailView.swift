@@ -154,6 +154,18 @@ struct ConversationDetailView: View {
         sessionApprovals.count + sessionDecisions.count
     }
 
+    private var activeTrayPlan: SessionPlanSnapshot? {
+        guard let s = session, let plan = s.latestPlan, !plan.entries.isEmpty else {
+            return nil
+        }
+        let isIdleOrClosed = s.status == "idle" || s.status == "closed"
+        let derived = s.effectiveDerivedState
+        let isProtectedDerived = derived == .waitingDelegation || derived == .waitingWakeup || derived == .error
+        let done = plan.entries.filter { $0.status == "completed" }.count
+        let isStale = isIdleOrClosed && !isProtectedDerived && done < plan.entries.count && (s.turnCount - plan.turnIndex >= 2)
+        return isStale ? nil : plan
+    }
+
     private var currentDockItemIds: Set<String> {
         var ids = Set<String>()
         for a in sessionApprovals { ids.insert("appr:\(a.approvalId)") }
@@ -270,7 +282,7 @@ struct ConversationDetailView: View {
                 }
 
                 // Unified Inset Floating Card Tray (Action Dock + Session Plan Bar — Mutually Exclusive)
-                if totalDockItems > 0 || (session?.latestPlan?.entries.isEmpty == false) {
+                if totalDockItems > 0 || activeTrayPlan != nil {
                     unifiedFloatingTray(maxExpandedHeight: trayMaxHeight)
                 }
 
@@ -1437,8 +1449,8 @@ struct ConversationDetailView: View {
 
     private func unifiedFloatingTray(maxExpandedHeight: CGFloat) -> some View {
         let hasDock = totalDockItems > 0
-        let plan = session?.latestPlan
-        let hasPlan = (plan?.entries.isEmpty == false)
+        let plan = activeTrayPlan
+        let hasPlan = (plan != nil)
 
         return VStack(alignment: .leading, spacing: 0) {
             if hasDock {

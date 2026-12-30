@@ -1,8 +1,9 @@
 import { randomUUID } from "node:crypto";
-import type {
-  McpToolGroup,
-  SessionPlanSnapshot,
-  WorkstreamRecord,
+import {
+  isSessionPlanStale,
+  type McpToolGroup,
+  type SessionPlanSnapshot,
+  type WorkstreamRecord,
 } from "@nous/protocol";
 import {
   buildDeterministicContinuityBrief,
@@ -155,7 +156,7 @@ export class RolloverService {
       rolloverReason: opts?.reason ?? null,
       workstreamTitle: workstream?.title ?? null,
       workstreamBriefMd: workstream?.briefMd ?? null,
-      latestPlan: sess.latestPlan,
+      latestPlan: isSessionPlanStale(sess.latestPlan, sess.turnCount) ? null : sess.latestPlan,
       events: recentEvents,
       maxChars: this.resolveEffectiveContinuityBriefMaxChars(opts?.maxChars),
     };
@@ -210,9 +211,14 @@ export class RolloverService {
       );
     }
 
-    // Carry unfinished micro-plan entries into successor session while preserving prior completed step counts
+    // Carry unfinished micro-plan entries into successor session while preserving prior completed step counts,
+    // skipping abandoned stale plans (turnCount - plan.turnIndex >= 2)
     let carriedPlan: SessionPlanSnapshot | null = null;
-    if (initialSess.latestPlan && initialSess.latestPlan.entries.length > 0) {
+    if (
+      initialSess.latestPlan &&
+      initialSess.latestPlan.entries.length > 0 &&
+      !isSessionPlanStale(initialSess.latestPlan, initialSess.turnCount)
+    ) {
       const completedEntries = initialSess.latestPlan.entries.filter((entry) => entry.status === "completed");
       const unfinished = initialSess.latestPlan.entries.filter((entry) => entry.status !== "completed");
       const prevPriorCount = Math.max(0, initialSess.latestPlan.priorCompletedCount ?? 0);

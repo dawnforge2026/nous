@@ -409,12 +409,11 @@ function ConversationStageInner({
 
       {/* Sticky Micro-Level SessionPlanBar, Active Collaboration & Wakeup Banner directly above Composer */}
       <SessionPlanBar
-        plan={session.latestPlan} sessionStatus={session.status} sessionDerivedState={session.derivedState}
-        activeDelegationsCount={session.activeDelegationsCount} activeDelegationTargets={session.activeDelegationTargets}
-        pendingWakeup={actions.activeSessionWakeup} priorCompletedCount={rolloverPriorPlanProgress.count}
-        priorCompletedSummaries={rolloverPriorPlanProgress.summaries} wakeupActionBusy={actions.wakeupActionBusy}
-        onTriggerWakeupNow={actions.handleTriggerWakeupNow} onCancelWakeup={actions.handleCancelWakeup}
-        onOpenScheduleInspector={handleOpenScheduleInspector} onOpenCollaborationInspector={handleOpenCollaborationInspector}
+        plan={session.latestPlan} sessionStatus={session.status} sessionDerivedState={session.derivedState} sessionTurnCount={session.turnCount}
+        activeDelegationsCount={session.activeDelegationsCount} activeDelegationTargets={session.activeDelegationTargets} pendingWakeup={actions.activeSessionWakeup}
+        priorCompletedCount={rolloverPriorPlanProgress.count} priorCompletedSummaries={rolloverPriorPlanProgress.summaries} wakeupActionBusy={actions.wakeupActionBusy}
+        planDismissBusy={actions.planDismissBusy} onDismissPlan={actions.handleDismissPlan} onTriggerWakeupNow={actions.handleTriggerWakeupNow}
+        onCancelWakeup={actions.handleCancelWakeup} onOpenScheduleInspector={handleOpenScheduleInspector} onOpenCollaborationInspector={handleOpenCollaborationInspector}
       />
 
       {/* Sticky In-Session Action Dock directly above Composer (delegated children + drafts + non-inline fallback; never duplicates inline cards) */}

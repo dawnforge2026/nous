@@ -301,6 +301,20 @@ export function registerSessionCommands(ctx: CliContext): void {
       );
     });
   sessCmd
+    .command("clear-plan [sessionId]")
+    .description("Dismiss and clear a lingering latestPlan checklist on a session (idempotent)")
+    .option("--session <sessionId>", "Session ID (alternative to positional <sessionId>)")
+    .action(async (sessionId: string | undefined, opts: { session?: string }) => {
+      const g = program.opts<{ json: boolean }>();
+      const resolvedId = resolveSessionIdArg(sessionId, opts.session, "clear-plan");
+      printOut(
+        await hubApi(`/api/v1/sessions/${encodeURIComponent(resolvedId)}/plan`, {
+          method: "DELETE",
+        }),
+        g.json,
+      );
+    });
+  sessCmd
     .command("broadcast")
     .description("Broadcast the same prompt concurrently to 2..6 Bots or heterogeneous CLI/Model lanes")
     .option("--bots <id1,id2,...>", "Comma-separated list of 2..6 unique Bot IDs or names (legacy mode)")

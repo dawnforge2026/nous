@@ -679,6 +679,64 @@ export class SessionService {
     return this.updateSession(sessionId, { title });
   }
 
+  public clearSessionPlan(
+    sessionId: string,
+  ): { cleared: boolean; session: SessionRecord; event?: DurableEventBroadcast } | null {
+    const existing = this.getSession(sessionId);
+    if (!existing) return null;
+
+    if (!existing.latestPlan) {
+      const withDerived = this.deps.attachDerivedStates
+        ? this.deps.attachDerivedStates([existing])[0]!
+        : existing;
+      return { cleared: false, session: withDerived };
+    }
+
+    const now = Date.now();
+    let published: DurableEventBroadcast | undefined;
+    let cleared = false;
+
+    this.ctx.coreDb.transaction(() => {
+      const locked = this.getSession(sessionId);
+      if (!locked || !locked.latestPlan) {
+        return;
+      }
+      this.ctx.coreDb.db
+        .prepare("UPDATE sessions SET latest_plan_json = NULL, updated_at = ? WHERE id = ?")
+        .run(now, locked.id);
+      published = this.ctx.appendEventInTx(
+        locked.id,
+        locked.turnCount,
+        locked.generation,
+        "plan_update",
+        {
+          type: "plan_update",
+          entries: [],
+          removed: true,
+          source: "system",
+          snapshot: null,
+        },
+        now,
+      );
+      cleared = true;
+    });
+
+    if (published) {
+      this.ctx.eventBus.emitDurable(published);
+    }
+
+    const updated = this.getSession(sessionId);
+    if (!updated) return null;
+    const withDerived = this.deps.attachDerivedStates
+      ? this.deps.attachDerivedStates([updated])[0]!
+      : updated;
+    return {
+      cleared,
+      session: withDerived,
+      ...(published ? { event: published } : {}),
+    };
+  }
+
   public setSessionMode(sessionId: string, modeId: string | null): SessionRecord | null {
     return this.updateSession(sessionId, { currentModeId: modeId });
   }

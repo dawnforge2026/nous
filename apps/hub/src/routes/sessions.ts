@@ -1610,6 +1610,36 @@ export function registerSessionRoutes(app: Hono, ctx: HubContext): void {
     return c.json({ ...res, cancelledApprovals });
   });
 
+  app.delete("/api/v1/sessions/:id/plan", (c) => {
+    const sessionId = c.req.param("id");
+    const res = ctx.orchestrator.clearSessionPlan(sessionId);
+    if (!res) {
+      return c.json({ error: "SESSION_NOT_FOUND", message: `Unknown session: ${sessionId}` }, 404);
+    }
+    const mergedSession = ctx.services.turnLifecycle.mergeLiveSessionUsage(res.session);
+    if (res.cleared) {
+      ctx.broadcastUi({
+        scope: "durable",
+        event: {
+          kind: "session_updated",
+          sessionId: mergedSession.id,
+          payload: {
+            action: "plan_cleared",
+            sessionId: mergedSession.id,
+            latestPlan: null,
+          },
+          createdAt: Date.now(),
+        },
+      });
+    }
+    return c.json({
+      ok: true,
+      sessionId: mergedSession.id,
+      cleared: res.cleared,
+      session: mergedSession,
+    });
+  });
+
   const handleSubmitTurn = async (c: Context) => {
     try {
       const sessionId = c.req.param("id") ?? "";

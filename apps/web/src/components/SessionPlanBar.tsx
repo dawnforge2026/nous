@@ -27,6 +27,7 @@ export interface SessionPlanHeaderState {
     | "waiting_delegation"
     | "waiting_wakeup"
     | "error"
+    | "stale"
     | "paused";
   isRunning: boolean;
   label: string;
@@ -65,7 +66,7 @@ function formatDelegationWaitTarget(
 /**
  * Resolves header state and copy for `<SessionPlanBar />`:
  * - Priority when not all steps completed:
- *   `running` -> `waiting_delegation` -> `waiting_wakeup` -> `error` -> calm `paused`.
+ *   `running` -> `waiting_delegation` -> `waiting_wakeup` -> `error` -> `stale` -> calm `paused`.
  * - Across Rollover chains with `priorCompleted > 0`, displays continuous `总进度 {completed}/{total}`.
  */
 export function resolveSessionPlanHeaderState(
@@ -76,6 +77,8 @@ export function resolveSessionPlanHeaderState(
     nextWakeupAt?: number | null;
     activeDelegationsCount?: number | null;
     activeDelegationTargets?: readonly string[] | null;
+    sessionTurnCount?: number;
+    planTurnIndex?: number;
     nowMs?: number;
   },
 ): SessionPlanHeaderState {
@@ -200,6 +203,23 @@ export function resolveSessionPlanHeaderState(
     };
   }
 
+  const isStale =
+    typeof opts?.sessionTurnCount === "number" &&
+    Number.isFinite(opts.sessionTurnCount) &&
+    typeof opts?.planTurnIndex === "number" &&
+    Number.isFinite(opts.planTurnIndex) &&
+    opts.sessionTurnCount - opts.planTurnIndex >= 2;
+
+  if (isStale) {
+    return {
+      mode: "stale",
+      isRunning: false,
+      label: `历史计划 · ${ratioLabel}`,
+      stepPrefix: null,
+      stepText: "",
+    };
+  }
+
   return {
     mode: "paused",
     isRunning: false,
@@ -213,14 +233,17 @@ export interface SessionPlanBarProps {
   plan: SessionPlanSnapshot | null | undefined;
   sessionStatus?: string;
   sessionDerivedState?: SessionDerivedState | null;
+  sessionTurnCount?: number;
   activeDelegationsCount?: number;
   activeDelegationTargets?: readonly string[];
   pendingWakeup?: SessionWakeupPreview | null;
   priorCompletedCount?: number;
   priorCompletedSummaries?: readonly string[];
   wakeupActionBusy?: boolean;
+  planDismissBusy?: boolean;
   onTriggerWakeupNow?: () => void | Promise<void>;
   onCancelWakeup?: () => void | Promise<void>;
+  onDismissPlan?: () => void | Promise<void>;
   onOpenScheduleInspector?: () => void;
   onOpenCollaborationInspector?: () => void;
   defaultExpanded?: boolean;
@@ -234,14 +257,17 @@ export const SessionPlanBar = memo(function SessionPlanBar({
   plan,
   sessionStatus,
   sessionDerivedState,
+  sessionTurnCount,
   activeDelegationsCount = 0,
   activeDelegationTargets,
   pendingWakeup = null,
   priorCompletedCount,
   priorCompletedSummaries,
   wakeupActionBusy = false,
+  planDismissBusy = false,
   onTriggerWakeupNow,
   onCancelWakeup,
+  onDismissPlan,
   onOpenScheduleInspector,
   onOpenCollaborationInspector,
   defaultExpanded = false,
@@ -550,16 +576,25 @@ export const SessionPlanBar = memo(function SessionPlanBar({
     nextWakeupAt: activeWakeupAt,
     activeDelegationsCount: effectiveDelegationCount,
     activeDelegationTargets,
+    sessionTurnCount,
+    planTurnIndex: plan.turnIndex,
     nowMs: effectiveNow,
   });
   const { isRunning } = headerState;
   const isWaitingDelegation = headerState.mode === "waiting_delegation";
   const isWaitingWakeup = headerState.mode === "waiting_wakeup";
   const isError = headerState.mode === "error";
+  const isStale = headerState.mode === "stale";
   const hasRawMarkdown = Boolean(plan.markdown && plan.markdown.trim().length > 0);
   const extraCount = (pendingWakeup?.count ?? 1) > 1 ? pendingWakeup!.count! : 0;
-  const isCompactCompletePill =
-    summary.isIdleComplete && !isWaitingDelegation && !isWaitingWakeup && !expanded;
+  const isQuietComplete = summary.isIdleComplete && !isWaitingDelegation && !isWaitingWakeup;
+  const isQuietMode = isQuietComplete || isStale;
+  const isCompactCompletePill = isQuietMode && !expanded;
+  const canDismiss =
+    Boolean(onDismissPlan) &&
+    (headerState.mode === "stale" ||
+      headerState.mode === "paused" ||
+      headerState.mode === "idle_complete");
 
   return (
     <div className="nous-plan-tray-wrap">
@@ -568,9 +603,7 @@ export const SessionPlanBar = memo(function SessionPlanBar({
           className={`nous-plan-bar ${isCompactCompletePill ? "nous-plan-pill-complete" : "nous-plan-floating"}`}
           data-testid="session-plan-bar"
           data-expanded={expanded ? "true" : "false"}
-          data-complete={
-            summary.isIdleComplete && !isWaitingDelegation && !isWaitingWakeup ? "true" : "false"
-          }
+          data-complete={isQuietComplete ? "true" : "false"}
           data-state={headerState.mode}
           data-compact-pill={isCompactCompletePill ? "true" : "false"}
         >
@@ -620,7 +653,7 @@ export const SessionPlanBar = memo(function SessionPlanBar({
                 <ListChecks size={13.5} style={{ color: "var(--text-muted)", flexShrink: 0 }} />
               )}
 
-              {headerState.mode === "idle_complete" ? (
+              {headerState.mode === "idle_complete" || headerState.mode === "stale" ? (
                 <span
                   style={{
                     fontSize: 11.5,
@@ -739,7 +772,7 @@ export const SessionPlanBar = memo(function SessionPlanBar({
                   <span>取消唤醒</span>
                 </button>
               )}
-              {!(summary.isIdleComplete && !isWaitingDelegation && !isWaitingWakeup) && (
+              {!isQuietMode && (
                 <div className="nous-plan-progress-track" aria-hidden="true">
                   <div
                     className="nous-plan-progress-fill"
@@ -778,6 +811,34 @@ export const SessionPlanBar = memo(function SessionPlanBar({
                 <span>{isCompactCompletePill ? "· 展开" : expanded ? "收起" : "展开"}</span>
                 {expanded ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
               </button>
+              {canDismiss && (
+                <button
+                  type="button"
+                  data-testid="planbar-dismiss-btn"
+                  aria-label="清除计划"
+                  title="清除计划"
+                  disabled={planDismissBusy}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    void onDismissPlan?.();
+                  }}
+                  style={{
+                    border: "none",
+                    background: "transparent",
+                    padding: 2,
+                    marginLeft: 2,
+                    cursor: planDismissBusy ? "wait" : "pointer",
+                    display: "inline-flex",
+                    alignItems: "center",
+                    justifyContent: "center",
+                    color: "var(--text-muted)",
+                    borderRadius: 4,
+                    opacity: planDismissBusy ? 0.45 : 0.75,
+                  }}
+                >
+                  <X size={11.5} />
+                </button>
+              )}
             </div>
           </div>
 

@@ -1156,6 +1156,12 @@ export class CoreOrchestrator {
     return this.sessions.updateSessionTitle(sessionId, title);
   }
 
+  public clearSessionPlan(
+    sessionId: string,
+  ): { cleared: boolean; session: SessionRecord; event?: DurableEventBroadcast } | null {
+    return this.sessions.clearSessionPlan(sessionId);
+  }
+
   public setSessionMode(sessionId: string, modeId: string | null): SessionRecord | null {
     return this.sessions.setSessionMode(sessionId, modeId);
   }

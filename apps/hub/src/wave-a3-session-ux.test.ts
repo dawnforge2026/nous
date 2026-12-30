@@ -455,4 +455,173 @@ describe("Wave A3: Derived Session State, Scoped Wakeups, Archive Leak-Guard, De
     expect(refreshJson.updated).toBe(true);
     expect(refreshJson.title).toBe("Ship Scoped Wakeups Inspector");
   });
+
+  it("DELETE /api/v1/sessions/:id/plan clears latestPlan idempotently, returns 404 for unknown sessions, and broadcasts plan_update + session_updated over /ws/ui", async () => {
+    const { hub, baseUrl, wsNodeUrl, dir, token } = await startHub();
+    const authHeaders = { Authorization: `Bearer ${token}` };
+
+    await connectMockNode({
+      wsUrl: wsNodeUrl,
+      nodeId: "node-clear-plan",
+      allowedRoots: [dir],
+    });
+    const bot = hub.orchestrator.createBot({
+      name: "clear-plan-bot",
+      defaultNodeId: "node-clear-plan",
+      defaultProvider: "codex-acp",
+      defaultModel: "gpt-5.4",
+      defaultEffort: "medium",
+      homeDir: dir,
+    });
+
+    // 404 on unknown session
+    const missingRes = await fetch(`${baseUrl}/api/v1/sessions/sess_does_not_exist/plan`, {
+      method: "DELETE",
+      headers: authHeaders,
+    });
+    expect(missingRes.status).toBe(404);
+
+    // Seed session with an active unfinished plan
+    const sess = hub.orchestrator.createSession({ botId: bot.id, title: "Plan Clear E2E" });
+    const turn = hub.orchestrator.submitTurn({
+      callerId: "test",
+      requestId: "clear-plan-hub-1",
+      sessionId: sess.id,
+      userPrompt: "Create checklist",
+    });
+    hub.orchestrator.ingestTurnEvent({
+      sessionId: sess.id,
+      runId: turn.runId,
+      generation: turn.generation,
+      event: {
+        type: "plan_update",
+        planId: "plan-hub-clear",
+        entries: [
+          { content: "Step 1", status: "completed", priority: "high" },
+          { content: "Step 2", status: "in_progress", priority: "high" },
+        ],
+      },
+    });
+    hub.orchestrator.ingestTurnEvent({
+      sessionId: sess.id,
+      runId: turn.runId,
+      generation: turn.generation,
+      event: { type: "done", finalText: "Done" },
+    });
+    expect(hub.orchestrator.getSession(sess.id)?.latestPlan?.entries).toHaveLength(2);
+
+    // Connect /ws/ui listener (attach message listener BEFORE awaiting open!)
+    const wsUrl = `${baseUrl.replace(/^http/, "ws")}/ws/ui?token=${encodeURIComponent(token)}`;
+    const uiWs = new WebSocket(wsUrl);
+    cleanups.push(() => {
+      try {
+        uiWs.terminate();
+      } catch {
+        // ignore
+      }
+    });
+    const receivedFrames: Array<{
+      scope?: string;
+      event?: { kind?: string; sessionId?: string; payload?: Record<string, unknown> };
+    }> = [];
+    uiWs.on("message", (raw) => {
+      try {
+        receivedFrames.push(JSON.parse(raw.toString("utf-8")) as (typeof receivedFrames)[number]);
+      } catch {
+        // ignore
+      }
+    });
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("/ws/ui connect timeout")), 5_000);
+      uiWs.once("open", () => {
+        clearTimeout(timer);
+        resolve();
+      });
+      uiWs.once("error", (err) => {
+        clearTimeout(timer);
+        reject(err);
+      });
+    });
+
+    // First DELETE clears latestPlan and broadcasts durable plan_update + session_updated
+    const delRes1 = await fetch(
+      `${baseUrl}/api/v1/sessions/${encodeURIComponent(sess.id)}/plan`,
+      { method: "DELETE", headers: authHeaders },
+    );
+    expect(delRes1.status).toBe(200);
+    const delJson1 = (await delRes1.json()) as {
+      ok: boolean;
+      sessionId: string;
+      cleared: boolean;
+      session: { id: string; latestPlan: unknown };
+    };
+    expect(delJson1.ok).toBe(true);
+    expect(delJson1.sessionId).toBe(sess.id);
+    expect(delJson1.cleared).toBe(true);
+    expect(delJson1.session.latestPlan).toBeNull();
+
+    // Wait briefly for WS frames to arrive
+    const deadline = Date.now() + 2_000;
+    while (
+      Date.now() < deadline &&
+      !(
+        receivedFrames.some(
+          (f) => f.scope === "durable" && f.event?.kind === "plan_update" && f.event.sessionId === sess.id,
+        ) &&
+        receivedFrames.some(
+          (f) =>
+            f.scope === "durable" && f.event?.kind === "session_updated" && f.event.sessionId === sess.id,
+        )
+      )
+    ) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+
+    const planUpdateFrame = receivedFrames.find(
+      (f) => f.scope === "durable" && f.event?.kind === "plan_update" && f.event.sessionId === sess.id,
+    );
+    expect(planUpdateFrame).toBeDefined();
+    expect(planUpdateFrame?.event?.payload).toMatchObject({
+      type: "plan_update",
+      entries: [],
+      removed: true,
+      source: "system",
+      snapshot: null,
+    });
+
+    const sessionUpdatedFrame = receivedFrames.find(
+      (f) =>
+        f.scope === "durable" && f.event?.kind === "session_updated" && f.event.sessionId === sess.id,
+    );
+    expect(sessionUpdatedFrame).toBeDefined();
+    expect(sessionUpdatedFrame?.event?.payload).toMatchObject({
+      action: "plan_cleared",
+      sessionId: sess.id,
+      latestPlan: null,
+    });
+
+    // Second DELETE is idempotent
+    const delRes2 = await fetch(
+      `${baseUrl}/api/v1/sessions/${encodeURIComponent(sess.id)}/plan`,
+      { method: "DELETE", headers: authHeaders },
+    );
+    expect(delRes2.status).toBe(200);
+    const delJson2 = (await delRes2.json()) as {
+      ok: boolean;
+      sessionId: string;
+      cleared: boolean;
+      session: { id: string; latestPlan: unknown };
+    };
+    expect(delJson2.ok).toBe(true);
+    expect(delJson2.cleared).toBe(false);
+    expect(delJson2.session.latestPlan).toBeNull();
+
+    // GET session confirms persisted null
+    const getRes = await fetch(`${baseUrl}/api/v1/sessions/${encodeURIComponent(sess.id)}`, {
+      headers: authHeaders,
+    });
+    expect(getRes.status).toBe(200);
+    const getJson = (await getRes.json()) as { session: { latestPlan: unknown } };
+    expect(getJson.session.latestPlan).toBeNull();
+  });
 });

@@ -469,7 +469,7 @@ export const PlanEntrySchema = z.object({
 });
 export type PlanEntry = z.infer<typeof PlanEntrySchema>;
 
-export const SessionPlanSourceSchema = z.enum(["acp", "tool"]);
+export const SessionPlanSourceSchema = z.enum(["acp", "tool", "system"]);
 export type SessionPlanSource = z.infer<typeof SessionPlanSourceSchema>;
 
 export const SessionPlanSnapshotSchema = z.object({
@@ -483,6 +483,45 @@ export const SessionPlanSnapshotSchema = z.object({
   priorCompletedSummaries: z.array(z.string().max(256)).max(64).optional(),
 });
 export type SessionPlanSnapshot = z.infer<typeof SessionPlanSnapshotSchema>;
+
+export const DEFAULT_STALE_PLAN_TURN_GAP = 2;
+
+export interface SessionPlanStaleCheckInput {
+  entries?: readonly { status: string }[] | null;
+  turnIndex?: number | null;
+}
+
+/**
+ * Determines whether a session's micro-plan is stale/abandoned:
+ * returns `true` iff at least one entry is non-completed AND
+ * `sessionTurnCount - plan.turnIndex >= staleTurnGap` (default 2).
+ */
+export function isSessionPlanStale(
+  plan: SessionPlanStaleCheckInput | null | undefined,
+  sessionTurnCount: number | null | undefined,
+  staleTurnGap = DEFAULT_STALE_PLAN_TURN_GAP,
+): boolean {
+  if (!plan || !Array.isArray(plan.entries) || plan.entries.length === 0) {
+    return false;
+  }
+  if (
+    typeof sessionTurnCount !== "number" ||
+    !Number.isFinite(sessionTurnCount) ||
+    typeof plan.turnIndex !== "number" ||
+    !Number.isFinite(plan.turnIndex)
+  ) {
+    return false;
+  }
+  const hasUnfinished = plan.entries.some((entry) => entry.status !== "completed");
+  if (!hasUnfinished) {
+    return false;
+  }
+  const gap =
+    typeof staleTurnGap === "number" && Number.isFinite(staleTurnGap)
+      ? Math.max(1, Math.trunc(staleTurnGap))
+      : DEFAULT_STALE_PLAN_TURN_GAP;
+  return sessionTurnCount - plan.turnIndex >= gap;
+}
 
 export const NodeStatusSchema = z.enum(["online", "offline", "draining"]);
 export type NodeStatus = z.infer<typeof NodeStatusSchema>;

@@ -467,6 +467,31 @@ final class ReliabilityAndMarkdownTests: XCTestCase {
 
         snap = await engine.currentSnapshot()
         XCTAssertEqual(snap.sessions.first?.latestPlan?.entries.filter { $0.status == "completed" }.count, 2)
+
+        // Emit live durable `plan_update` WS frame with `removed: true` -> must immediately clear latestPlan to nil
+        let clearFrame = UiWsFrame(
+            scope: "durable",
+            event: .object([
+                "kind": .string("plan_update"),
+                "sessionId": .string("sess_1"),
+                "seq": .number(13),
+                "turnIndex": .number(3),
+                "payload": .object([
+                    "type": .string("plan_update"),
+                    "entries": .array([]),
+                    "removed": .bool(true),
+                    "source": .string("system"),
+                    "snapshot": .null,
+                ]),
+            ]),
+            syncSeq: 3,
+            type: "event"
+        )
+        transport.emitFrame(clearFrame)
+        try await Task.sleep(nanoseconds: 80_000_000)
+
+        snap = await engine.currentSnapshot()
+        XCTAssertNil(snap.sessions.first?.latestPlan, "Live plan_update with removed: true MUST clear cached latestPlan immediately")
         await engine.stop()
     }
 

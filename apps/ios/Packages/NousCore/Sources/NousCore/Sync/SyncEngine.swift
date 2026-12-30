@@ -1957,10 +1957,17 @@ public actor SyncEngine {
                         createdAt: evt["createdAt"]?.int64Value ?? Int64(Date().timeIntervalSince1970 * 1000)
                     )
 
-                    if kind == "plan_update", let parsedPlan = Self.extractPlanSnapshot(from: sessionEvt) {
+                    if kind == "plan_update" {
                         if let idx = snapshot.sessions.firstIndex(where: { $0.id == sid }) {
-                            snapshot.sessions[idx].latestPlan = parsedPlan
-                            await persistAndNotifySnapshot()
+                            if Self.isPlanClearEvent(sessionEvt) {
+                                if snapshot.sessions[idx].latestPlan != nil {
+                                    snapshot.sessions[idx].latestPlan = nil
+                                    await persistAndNotifySnapshot()
+                                }
+                            } else if let parsedPlan = Self.extractPlanSnapshot(from: sessionEvt) {
+                                snapshot.sessions[idx].latestPlan = parsedPlan
+                                await persistAndNotifySnapshot()
+                            }
                         }
                     }
 
@@ -1989,8 +1996,31 @@ public actor SyncEngine {
         }
     }
 
+    private static func isPlanClearEvent(_ event: SessionEvent) -> Bool {
+        let payload = event.payload
+        if payload["removed"]?.boolValue == true {
+            return true
+        }
+        if case .null = payload["snapshot"] {
+            return true
+        }
+        let candidate = payload["snapshot"] ?? payload["plan"] ?? payload
+        if case .array(let entries) = candidate["entries"], entries.isEmpty {
+            let md = candidate["markdown"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if md.isEmpty {
+                return true
+            }
+        }
+        return false
+    }
+
     private static func extractPlanSnapshot(from event: SessionEvent) -> SessionPlanSnapshot? {
-        let candidate = event.payload["plan"] ?? event.payload
+        let candidate: JSONValue
+        if let snap = event.payload["snapshot"], snap != .null {
+            candidate = snap
+        } else {
+            candidate = event.payload["plan"] ?? event.payload
+        }
         guard let encoded = try? JSONEncoder().encode(candidate) else { return nil }
         if let full = try? JSONDecoder().decode(SessionPlanSnapshot.self, from: encoded) {
             return full

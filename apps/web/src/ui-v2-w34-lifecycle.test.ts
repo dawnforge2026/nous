@@ -238,6 +238,181 @@ describe("UI v2 Wave 3.4 — Session Lifecycle, Async Collaboration Waiting Stat
     expect(errorHtml).toContain("var(--status-danger)");
   });
 
+  it("SessionPlanBar demotes stale unfinished plans (turnCount - turnIndex >= 2) to calm compact pill with 1-click dismiss while protecting active states", () => {
+    const stalePlan: SessionPlanSnapshot = {
+      entries: [
+        { content: "Step 1", status: "completed", priority: "high" },
+        { content: "Step 2", status: "completed", priority: "high" },
+        { content: "Step 3", status: "completed", priority: "medium" },
+        { content: "Step 4", status: "completed", priority: "medium" },
+        { content: "Forgotten step 5", status: "in_progress", priority: "high" },
+      ],
+      source: "acp",
+      turnIndex: 2,
+      updatedAt: Date.now(),
+    };
+    const summary = summarizeSessionPlan(stalePlan, "idle")!;
+
+    // 1. Gap >= 2 -> stale mode (compact muted pill, no 待继续 / 下一步：)
+    const staleHeader = resolveSessionPlanHeaderState(summary, "idle", {
+      derivedState: "idle",
+      sessionTurnCount: 4,
+      planTurnIndex: 2,
+    });
+    expect(staleHeader).toEqual({
+      mode: "stale",
+      isRunning: false,
+      label: "历史计划 · 4/5",
+      stepPrefix: null,
+      stepText: "",
+    });
+
+    // 2. Gap < 2 -> stays paused (待继续)
+    const freshHeader = resolveSessionPlanHeaderState(summary, "idle", {
+      derivedState: "idle",
+      sessionTurnCount: 3,
+      planTurnIndex: 2,
+    });
+    expect(freshHeader.mode).toBe("paused");
+    expect(freshHeader.label).toBe("待继续 · 4/5");
+    expect(freshHeader.stepPrefix).toBe("· 下一步：");
+
+    // 3. Omitted sessionTurnCount -> backward-compatible paused mode
+    const legacyHeader = resolveSessionPlanHeaderState(summary, "idle", {
+      derivedState: "idle",
+      planTurnIndex: 2,
+    });
+    expect(legacyHeader.mode).toBe("paused");
+    expect(legacyHeader.label).toBe("待继续 · 4/5");
+
+    // 4. Protected active/error/delegation/wakeup states NEVER demote to stale even with huge turn gap
+    expect(
+      resolveSessionPlanHeaderState(summary, "running", {
+        sessionTurnCount: 10,
+        planTurnIndex: 1,
+      }).mode,
+    ).toBe("running");
+    expect(
+      resolveSessionPlanHeaderState(summary, "idle", {
+        derivedState: "waiting_delegation",
+        activeDelegationsCount: 1,
+        sessionTurnCount: 10,
+        planTurnIndex: 1,
+      }).mode,
+    ).toBe("waiting_delegation");
+    expect(
+      resolveSessionPlanHeaderState(summary, "idle", {
+        derivedState: "waiting_wakeup",
+        nextWakeupAt: Date.now() + 60_000,
+        sessionTurnCount: 10,
+        planTurnIndex: 1,
+      }).mode,
+    ).toBe("waiting_wakeup");
+    expect(
+      resolveSessionPlanHeaderState(summary, "idle", {
+        derivedState: "error",
+        sessionTurnCount: 10,
+        planTurnIndex: 1,
+      }).mode,
+    ).toBe("error");
+
+    // 5. Collapsed stale pill markup: compact muted pill, no progress track, no 待继续, dismiss button present
+    const onDismiss = () => undefined;
+    const staleCollapsedHtml = renderToStaticMarkup(
+      createElement(SessionPlanBar, {
+        plan: stalePlan,
+        sessionStatus: "idle",
+        sessionDerivedState: "idle",
+        sessionTurnCount: 4,
+        onDismissPlan: onDismiss,
+      }),
+    );
+    expect(staleCollapsedHtml).toContain('data-state="stale"');
+    expect(staleCollapsedHtml).toContain('data-compact-pill="true"');
+    expect(staleCollapsedHtml).toContain('data-expanded="false"');
+    expect(staleCollapsedHtml).toContain("nous-plan-pill-complete");
+    expect(staleCollapsedHtml).toContain("历史计划 · 4/5");
+    expect(staleCollapsedHtml).not.toContain("待继续");
+    expect(staleCollapsedHtml).not.toContain("下一步：");
+    expect(staleCollapsedHtml).not.toContain("nous-plan-progress-track");
+    expect(staleCollapsedHtml).toContain('data-testid="planbar-dismiss-btn"');
+    expect(staleCollapsedHtml).toContain('aria-label="清除计划"');
+
+    // 6. Expanded stale plan still displays historical steps cleanly
+    const staleExpandedHtml = renderToStaticMarkup(
+      createElement(SessionPlanBar, {
+        plan: stalePlan,
+        sessionStatus: "idle",
+        sessionDerivedState: "idle",
+        sessionTurnCount: 4,
+        defaultExpanded: true,
+        onDismissPlan: onDismiss,
+      }),
+    );
+    expect(staleExpandedHtml).toContain('data-state="stale"');
+    expect(staleExpandedHtml).toContain('data-expanded="true"');
+    expect(staleExpandedHtml).toContain('data-compact-pill="false"');
+    expect(staleExpandedHtml).toContain("Forgotten step 5");
+
+    // 7. Fresh gap < 2 keeps 待继续 + progress track + dismiss button when onDismissPlan provided
+    const freshHtml = renderToStaticMarkup(
+      createElement(SessionPlanBar, {
+        plan: stalePlan,
+        sessionStatus: "idle",
+        sessionDerivedState: "idle",
+        sessionTurnCount: 3,
+        onDismissPlan: onDismiss,
+      }),
+    );
+    expect(freshHtml).toContain('data-state="paused"');
+    expect(freshHtml).toContain("待继续 · 4/5");
+    expect(freshHtml).toContain("nous-plan-progress-track");
+    expect(freshHtml).toContain('data-testid="planbar-dismiss-btn"');
+
+    // 8. Idle complete plan also exposes dismiss button when onDismissPlan provided
+    const donePlan: SessionPlanSnapshot = {
+      entries: [{ content: "Done step", status: "completed", priority: "high" }],
+      source: "acp",
+      turnIndex: 1,
+      updatedAt: Date.now(),
+    };
+    const doneHtml = renderToStaticMarkup(
+      createElement(SessionPlanBar, {
+        plan: donePlan,
+        sessionStatus: "idle",
+        sessionTurnCount: 5,
+        onDismissPlan: onDismiss,
+      }),
+    );
+    expect(doneHtml).toContain('data-state="idle_complete"');
+    expect(doneHtml).toContain('data-testid="planbar-dismiss-btn"');
+
+    // 9. Dismiss button is NEVER rendered in running, waiting_delegation, waiting_wakeup, or when omitted
+    for (const props of [
+      { plan: stalePlan, sessionStatus: "running", sessionTurnCount: 5, onDismissPlan: onDismiss },
+      {
+        plan: stalePlan,
+        sessionStatus: "idle",
+        sessionDerivedState: "waiting_delegation" as const,
+        activeDelegationsCount: 1,
+        sessionTurnCount: 5,
+        onDismissPlan: onDismiss,
+      },
+      {
+        plan: stalePlan,
+        sessionStatus: "idle",
+        sessionDerivedState: "waiting_wakeup" as const,
+        pendingWakeup: { runAt: Date.now() + 60_000 },
+        sessionTurnCount: 5,
+        onDismissPlan: onDismiss,
+      },
+      { plan: stalePlan, sessionStatus: "idle", sessionTurnCount: 5 },
+    ]) {
+      const html = renderToStaticMarkup(createElement(SessionPlanBar, props));
+      expect(html).not.toContain('data-testid="planbar-dismiss-btn"');
+    }
+  });
+
   // =========================================================================
   // 2. Sidebar & Header: waiting_delegation ("协作中") + PlanMiniBadge + Unread Badge
   // =========================================================================
