@@ -3,6 +3,10 @@
 // Copy Local.xcconfig.example to Local.xcconfig (gitignored) for local device signing.
 
 NOUS_BUNDLE_ID = com.example.nous.ios
+NOUS_APP_GROUP_ID =
+NOUS_APP_ENTITLEMENTS =
+NOUS_WIDGETS_ENTITLEMENTS =
+NOUS_SHARE_ENTITLEMENTS =
 PRODUCT_BUNDLE_IDENTIFIER = $(NOUS_BUNDLE_ID)
 DEVELOPMENT_TEAM =
 CODE_SIGN_STYLE = Automatic

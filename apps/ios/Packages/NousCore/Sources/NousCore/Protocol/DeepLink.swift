@@ -113,13 +113,102 @@ public struct DispatchDeepLinkRoute: Sendable, Equatable {
     }
 }
 
+/// Deep link route parsed from `nous://needs-you` or `nous://needs-you?hub=<id>`.
+public struct NeedsYouDeepLinkRoute: Sendable, Equatable {
+    public let hubId: String?
+
+    public init(hubId: String? = nil) {
+        self.hubId = hubId
+    }
+
+    public static func parse(_ url: URL) -> NeedsYouDeepLinkRoute? {
+        guard let scheme = url.scheme?.lowercased(), scheme == "nous" else {
+            return nil
+        }
+        guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
+            return nil
+        }
+        let host = (components.host ?? "").lowercased()
+        let path = components.path.lowercased()
+        guard host == "needs-you" || host == "needsyou" || path == "/needs-you" else {
+            return nil
+        }
+        let items = components.queryItems ?? []
+        let hub = items.first(where: { $0.name == "hub" })?.value?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return NeedsYouDeepLinkRoute(hubId: (hub?.isEmpty == false) ? hub : nil)
+    }
+}
+
+/// Deep link route parsed from `nous://share?text=...&url=...&note=...&handoffId=...&hub=...`.
+public struct ShareDeepLinkRoute: Sendable, Equatable {
+    public let text: String?
+    public let url: String?
+    public let note: String?
+    public let handoffId: String?
+    public let hubId: String?
+
+    public init(
+        text: String? = nil,
+        url: String? = nil,
+        note: String? = nil,
+        handoffId: String? = nil,
+        hubId: String? = nil
+    ) {
+        self.text = text
+        self.url = url
+        self.note = note
+        self.handoffId = handoffId
+        self.hubId = hubId
+    }
+
+    public var composedDraftText: String {
+        NousSharedInboxItem(
+            id: handoffId ?? "url",
+            text: text,
+            url: url,
+            note: note
+        ).composedDraftText
+    }
+
+    public static func parse(_ url: URL) -> ShareDeepLinkRoute? {
+        guard let scheme = url.scheme?.lowercased(), scheme == "nous" else {
+            return nil
+        }
+        guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
+            return nil
+        }
+        let host = (components.host ?? "").lowercased()
+        let path = components.path.lowercased()
+        guard host == "share" || path == "/share" else {
+            return nil
+        }
+        let items = components.queryItems ?? []
+        func value(_ name: String) -> String? {
+            let v = items.first(where: { $0.name == name })?.value?.trimmingCharacters(in: .whitespacesAndNewlines)
+            return (v?.isEmpty == false) ? v : nil
+        }
+        return ShareDeepLinkRoute(
+            text: value("text"),
+            url: value("url"),
+            note: value("note"),
+            handoffId: value("handoffId"),
+            hubId: value("hub")
+        )
+    }
+}
+
 /// Unified deep link parser for all `nous://` URLs:
 /// - `nous://open?hub=<id>&session=<sid>&kind=<kind>` (push / session navigation)
+/// - `nous://session/<sid>?hub=<id>` (Live Activity / Widget direct session jump)
+/// - `nous://needs-you?hub=<id>` (Widget / Dynamic Island Needs You jump)
+/// - `nous://share?text=...&url=...&note=...&handoffId=...` (Share Extension composer handoff)
 /// - `nous://pair?v=1&data=<base64url>` (native iOS Camera QR pairing handoff)
-/// - `nous://voice` / `nous://voice?bot=<slug>` (Action Button / Siri Voice Dispatch)
+/// - `nous://voice` / `nous://voice?bot=<slug>` (Action Button / Widget / Siri Voice Dispatch)
 /// - `nous://dispatch?bot=<slug>&prompt=<encoded>` (Shortcuts / Siri task dispatch)
 public enum NousDeepLink: Sendable, Equatable {
     case open(DeepLinkRoute)
+    case needsYou(NeedsYouDeepLinkRoute)
+    case share(ShareDeepLinkRoute)
     case pair(uri: String, payload: PairingQrPayload)
     case voice(VoiceDeepLinkRoute)
     case dispatch(DispatchDeepLinkRoute)
@@ -127,6 +216,15 @@ public enum NousDeepLink: Sendable, Equatable {
     public static func parse(_ url: URL) -> NousDeepLink? {
         if let openRoute = DeepLinkRoute.parse(url) {
             return .open(openRoute)
+        }
+        if let sessionRoute = parseSessionPathRoute(url) {
+            return .open(sessionRoute)
+        }
+        if let needsYouRoute = NeedsYouDeepLinkRoute.parse(url) {
+            return .needsYou(needsYouRoute)
+        }
+        if let shareRoute = ShareDeepLinkRoute.parse(url) {
+            return .share(shareRoute)
         }
         if let voiceRoute = VoiceDeepLinkRoute.parse(url) {
             return .voice(voiceRoute)
@@ -140,6 +238,77 @@ public enum NousDeepLink: Sendable, Equatable {
             return .pair(uri: raw, payload: payload)
         }
         return nil
+    }
+
+    private static func parseSessionPathRoute(_ url: URL) -> DeepLinkRoute? {
+        guard let scheme = url.scheme?.lowercased(), scheme == "nous",
+              let components = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
+            return nil
+        }
+        let host = (components.host ?? "").lowercased()
+        guard host == "session" else { return nil }
+        let items = components.queryItems ?? []
+        func value(_ name: String) -> String? {
+            let v = items.first(where: { $0.name == name })?.value?.trimmingCharacters(in: .whitespacesAndNewlines)
+            return (v?.isEmpty == false) ? v : nil
+        }
+        let trimmedPath = components.path.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+        let sessionId = !trimmedPath.isEmpty ? trimmedPath : value("id") ?? value("session")
+        guard let sessionId, !sessionId.isEmpty else { return nil }
+        return DeepLinkRoute(hubId: value("hub"), sessionId: sessionId, kind: value("kind"))
+    }
+
+    public static func needsYouURL(hubId: String? = nil) -> URL {
+        var components = URLComponents()
+        components.scheme = "nous"
+        components.host = "needs-you"
+        if let hubId = hubId?.trimmingCharacters(in: .whitespacesAndNewlines), !hubId.isEmpty {
+            components.queryItems = [URLQueryItem(name: "hub", value: hubId)]
+        }
+        return components.url ?? URL(string: "nous://needs-you")!
+    }
+
+    public static func sessionURL(sessionId: String, hubId: String? = nil) -> URL {
+        var components = URLComponents()
+        components.scheme = "nous"
+        components.host = "session"
+        components.path = "/\(sessionId)"
+        if let hubId = hubId?.trimmingCharacters(in: .whitespacesAndNewlines), !hubId.isEmpty {
+            components.queryItems = [URLQueryItem(name: "hub", value: hubId)]
+        }
+        return components.url ?? URL(string: "nous://open?session=\(sessionId)")!
+    }
+
+    public static func shareURL(
+        text: String? = nil,
+        url: String? = nil,
+        note: String? = nil,
+        handoffId: String? = nil,
+        hubId: String? = nil
+    ) -> URL {
+        var components = URLComponents()
+        components.scheme = "nous"
+        components.host = "share"
+        var items: [URLQueryItem] = []
+        if let handoffId = handoffId?.trimmingCharacters(in: .whitespacesAndNewlines), !handoffId.isEmpty {
+            items.append(URLQueryItem(name: "handoffId", value: handoffId))
+        }
+        if let note = note?.trimmingCharacters(in: .whitespacesAndNewlines), !note.isEmpty {
+            items.append(URLQueryItem(name: "note", value: String(note.prefix(500))))
+        }
+        if let url = url?.trimmingCharacters(in: .whitespacesAndNewlines), !url.isEmpty {
+            items.append(URLQueryItem(name: "url", value: String(url.prefix(1000))))
+        }
+        if let text = text?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty {
+            items.append(URLQueryItem(name: "text", value: String(text.prefix(1200))))
+        }
+        if let hubId = hubId?.trimmingCharacters(in: .whitespacesAndNewlines), !hubId.isEmpty {
+            items.append(URLQueryItem(name: "hub", value: hubId))
+        }
+        if !items.isEmpty {
+            components.queryItems = items
+        }
+        return components.url ?? URL(string: "nous://share")!
     }
 
     public static func voiceURL(bot: String? = nil, hubId: String? = nil) -> URL {

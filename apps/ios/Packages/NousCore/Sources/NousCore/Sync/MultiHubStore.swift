@@ -51,6 +51,34 @@ public struct VoiceSheetRequest: Sendable, Equatable, Identifiable {
     }
 }
 
+public struct ShareHandoffRequest: Sendable, Equatable, Identifiable {
+    public let id: UUID
+    public let draftText: String
+    public let urlString: String?
+    public let imageData: Data?
+    public let imageFilename: String?
+    public let imageMimeType: String?
+    public let hubId: String?
+
+    public init(
+        id: UUID = UUID(),
+        draftText: String,
+        urlString: String? = nil,
+        imageData: Data? = nil,
+        imageFilename: String? = nil,
+        imageMimeType: String? = nil,
+        hubId: String? = nil
+    ) {
+        self.id = id
+        self.draftText = draftText
+        self.urlString = urlString
+        self.imageData = imageData
+        self.imageFilename = imageFilename
+        self.imageMimeType = imageMimeType
+        self.hubId = hubId
+    }
+}
+
 public enum IntentDispatchOutcome: Sendable, Equatable {
     case noHubPaired
     case emptyPrompt
@@ -165,6 +193,8 @@ public final class MultiHubStore: SyncEngineDelegate {
     public var pendingPairingUri: String?
     /// Populated when `nous://voice` or `OpenNousVoiceDispatchIntent` triggers Voice Dispatch.
     public var pendingVoiceSheetRequest: VoiceSheetRequest?
+    /// Populated when `nous://share` or the iOS Share Extension hands off text/URL/image into NousApp.
+    public var pendingShareHandoff: ShareHandoffRequest?
     /// True when booted via `#if DEBUG -nous-showcase` so connectActiveHub() does not overwrite fixture state.
     public private(set) var isShowcaseMode: Bool = false
     public var isDemoMode: Bool { isShowcaseMode }
@@ -1068,6 +1098,33 @@ public final class MultiHubStore: SyncEngineDelegate {
         case .voice(let route):
             await switchHubIfMatched(route.hubId)
             self.pendingVoiceSheetRequest = VoiceSheetRequest(botQuery: route.botQuery)
+            return
+
+        case .needsYou(let route):
+            await switchHubIfMatched(route.hubId)
+            self.selectedTab = .needsYou
+            return
+
+        case .share(let route):
+            await switchHubIfMatched(route.hubId)
+            let queued = NousSharedContainerStore.consumeSharedItem(id: route.handoffId)
+            let draftText: String
+            if let queuedText = queued?.item.composedDraftText, !queuedText.isEmpty {
+                draftText = queuedText
+            } else {
+                draftText = route.composedDraftText
+            }
+            let effectiveUrl = queued?.item.url ?? route.url
+            if !draftText.isEmpty || queued?.imageData != nil {
+                self.pendingShareHandoff = ShareHandoffRequest(
+                    draftText: draftText,
+                    urlString: effectiveUrl,
+                    imageData: queued?.imageData,
+                    imageFilename: queued?.item.imageFilename,
+                    imageMimeType: queued?.item.imageMimeType,
+                    hubId: route.hubId
+                )
+            }
             return
 
         case .dispatch(let route):
@@ -2919,6 +2976,18 @@ public final class MultiHubStore: SyncEngineDelegate {
     }
 
     public func uploadAttachment(data: Data, mimeType: String, sessionId: String?, filename: String?) async throws -> ArtifactRef {
+        if isShowcaseMode {
+            let syntheticId = "art_showcase_\(UUID().uuidString.prefix(8))"
+            artifactCache.setObject(data as NSData, forKey: syntheticId as NSString, cost: data.count)
+            return ArtifactRef(
+                artifactId: syntheticId,
+                mime: mimeType,
+                byteSize: data.count,
+                sha256: "",
+                filename: filename,
+                downloadUrl: nil
+            )
+        }
         guard let engine = activeEngine else {
             throw HubTransportError.disconnected("No active Hub connection")
         }

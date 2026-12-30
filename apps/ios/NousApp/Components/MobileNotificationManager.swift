@@ -3,6 +3,9 @@ import NousCore
 import Observation
 import SwiftUI
 import UserNotifications
+#if canImport(UIKit)
+import UIKit
+#endif
 
 private final class NotificationCenterDelegateBridge: NSObject, UNUserNotificationCenterDelegate, @unchecked Sendable {
     private let lock = NSLock()
@@ -53,15 +56,34 @@ private final class NotificationCenterDelegateBridge: NSObject, UNUserNotificati
 @MainActor
 @Observable
 final class MobileNotificationManager {
+    private static let apnsTokenDefaultsKey = "nous.ios.apns.deviceToken.v1"
+
     private(set) var authorizationStatus: UNAuthorizationStatus = .notDetermined
     private(set) var activeBanner: MobileAlertItem? = nil
+    private(set) var apnsState: ApnsRegistrationState = .unregistered
+    private(set) var apnsDeviceTokenHex: String? = nil
+    private(set) var isSyncingApnsToHub: Bool = false
 
     private let delegateBridge = NotificationCenterDelegateBridge()
     private weak var attachedStore: MultiHubStore?
     private var bannerDismissTask: Task<Void, Never>?
     private var didAutoPromptForPermission = false
+    private var lastSyncedHubIdForApns: String? = nil
+
+    var interactiveCategorySpecs: [NousNotificationCategorySpec] {
+        NousNotificationProtocol.categorySpecs
+    }
 
     init() {
+        if let savedToken = UserDefaults.standard.string(forKey: Self.apnsTokenDefaultsKey),
+           ApnsTokenFormatter.isValidHexToken(savedToken) {
+            self.apnsDeviceTokenHex = savedToken
+            self.apnsState = .registered(
+                tokenHint: ApnsTokenFormatter.maskedHint(for: savedToken),
+                syncedToHub: false,
+                updatedAt: Date()
+            )
+        }
         UNUserNotificationCenter.current().delegate = delegateBridge
         registerInteractiveCategories()
         delegateBridge.onAction = { [weak self] action in
@@ -185,6 +207,10 @@ final class MobileNotificationManager {
         Task {
             await refreshAuthorizationStatus()
             await syncBadgeCount(store.snapshot.inbox.actionableCount)
+            if !store.isShowcaseMode {
+                registerForRemoteNotificationsIfEligible(isShowcaseMode: false)
+                await syncApnsTokenToConnectedHub(forceOverride: false)
+            }
         }
     }
 
@@ -196,6 +222,10 @@ final class MobileNotificationManager {
     func requestAuthorizationIfNeeded(isShowcaseMode: Bool) async {
         guard !isShowcaseMode else { return }
         await refreshAuthorizationStatus()
+        if authorizationStatus == .authorized || authorizationStatus == .provisional || authorizationStatus == .ephemeral {
+            registerForRemoteNotificationsIfEligible(isShowcaseMode: false)
+            return
+        }
         guard authorizationStatus == .notDetermined, !didAutoPromptForPermission else { return }
         didAutoPromptForPermission = true
         await requestAuthorization()
@@ -208,9 +238,98 @@ final class MobileNotificationManager {
                 options: [.alert, .sound, .badge]
             )
             await refreshAuthorizationStatus()
+            if granted, attachedStore?.isShowcaseMode != true {
+                registerForRemoteNotificationsIfEligible(isShowcaseMode: false)
+            }
             return granted
         } catch {
             await refreshAuthorizationStatus()
+            return false
+        }
+    }
+
+    func registerForRemoteNotificationsIfEligible(isShowcaseMode: Bool) {
+        guard !isShowcaseMode else { return }
+        guard authorizationStatus == .authorized
+            || authorizationStatus == .provisional
+            || authorizationStatus == .ephemeral else {
+            return
+        }
+        #if canImport(UIKit)
+        if !apnsState.isRegistered {
+            apnsState = .registering
+        }
+        UIApplication.shared.registerForRemoteNotifications()
+        #endif
+    }
+
+    func didRegisterForRemoteNotifications(tokenHex: String) {
+        let normalized = tokenHex.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard ApnsTokenFormatter.isValidHexToken(normalized) else { return }
+        apnsDeviceTokenHex = normalized
+        UserDefaults.standard.set(normalized, forKey: Self.apnsTokenDefaultsKey)
+        lastSyncedHubIdForApns = nil
+        apnsState = .registered(
+            tokenHint: ApnsTokenFormatter.maskedHint(for: normalized),
+            syncedToHub: false,
+            updatedAt: Date()
+        )
+        Task {
+            await syncApnsTokenToConnectedHub(forceOverride: false)
+        }
+    }
+
+    func didFailToRegisterForRemoteNotifications(errorDescription: String) {
+        let hint = ApnsCapabilityHintFormatter.friendlyFallbackHint(
+            for: errorDescription,
+            isChinese: L10n.isChinese
+        )
+        apnsState = .localFallback(reason: hint)
+    }
+
+    /// Pushes the registered APNs device token to the currently connected Hub via
+    /// `PUT /api/v1/devices/:deviceId/push` (`provider: .apns`).
+    /// When `forceOverride == false`, avoids clobbering an existing Bark/Webhook channel.
+    @discardableResult
+    func syncApnsTokenToConnectedHub(forceOverride: Bool = false) async -> Bool {
+        guard let tokenHex = apnsDeviceTokenHex,
+              ApnsTokenFormatter.isValidHexToken(tokenHex),
+              let store = attachedStore,
+              !store.isShowcaseMode,
+              let hubId = store.activeHub?.id,
+              store.connectionStatus.badge == .directLan
+                || store.connectionStatus.badge == .directVpn
+                || store.connectionStatus.badge == .e2eeRelay else {
+            return false
+        }
+        if !forceOverride && lastSyncedHubIdForApns == hubId && apnsState.isSyncedToHub {
+            return true
+        }
+        guard !isSyncingApnsToHub else { return false }
+        isSyncingApnsToHub = true
+        defer { isSyncingApnsToHub = false }
+
+        do {
+            let existing = try? await store.fetchPushChannel()
+            guard ApnsDevicePushPayloadBuilder.shouldAutoSync(
+                existingResponse: existing,
+                forceOverride: forceOverride
+            ) else {
+                return false
+            }
+            let payload = ApnsDevicePushPayloadBuilder.makeConfig(
+                deviceTokenHex: tokenHex,
+                existingSummary: existing?.channel
+            )
+            _ = try await store.savePushChannel(payload)
+            lastSyncedHubIdForApns = hubId
+            apnsState = .registered(
+                tokenHint: ApnsTokenFormatter.maskedHint(for: tokenHex),
+                syncedToHub: true,
+                updatedAt: Date()
+            )
+            return true
+        } catch {
             return false
         }
     }

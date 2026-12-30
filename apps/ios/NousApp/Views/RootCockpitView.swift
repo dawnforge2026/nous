@@ -9,6 +9,7 @@ private enum RootModalSheet: Identifiable {
     case sessionInspector(sessionId: String)
     case filePreview(ref: ClickableFileRef, target: FilePreviewTarget)
     case raceArena(race: SessionRaceRecord)
+    case shareComposer(handoff: ShareHandoffRequest)
 
     var id: String {
         switch self {
@@ -19,6 +20,7 @@ private enum RootModalSheet: Identifiable {
         case .sessionInspector(let sid): return "sessionInspector:\(sid)"
         case .filePreview(let ref, _): return "filePreview:\(ref.formatted)"
         case .raceArena(let race): return "raceArena:\(race.id)"
+        case .shareComposer(let handoff): return "shareComposer:\(handoff.id.uuidString)"
         }
     }
 }
@@ -194,6 +196,10 @@ struct RootCockpitView: View {
                 FilePreviewSheetView(store: store, initialRef: ref, target: target)
             case .raceArena(let race):
                 RaceArenaSheetView(store: store, initialRace: race)
+            case .shareComposer(let handoff):
+                ShareHandoffSheetView(store: store, handoff: handoff) {
+                    activeSheet = nil
+                }
             }
         }
         .alert(
@@ -215,6 +221,7 @@ struct RootCockpitView: View {
         .onAppear {
             consumePendingVoiceRequestIfNeeded()
             consumePendingPairingUriIfNeeded()
+            consumePendingShareHandoffIfNeeded()
             guard !didApplyInitialModal, let route = initialModalRoute else { return }
             didApplyInitialModal = true
             switch route {
@@ -265,6 +272,36 @@ struct RootCockpitView: View {
         .onChange(of: store.pendingPairingUri) { _, _ in
             consumePendingPairingUriIfNeeded()
         }
+        .onChange(of: store.pendingShareHandoff) { _, _ in
+            consumePendingShareHandoffIfNeeded()
+        }
+    }
+
+    private func consumePendingShareHandoffIfNeeded() {
+        guard let handoff = store.pendingShareHandoff else { return }
+        guard !store.hubs.isEmpty else {
+            store.pendingShareHandoff = nil
+            Haptics.warning()
+            store.showError(L10n.t(
+                "Pair a Nous Hub first to send shared content.",
+                "请先配对 Nous Hub 后再发送分享内容。"
+            ))
+            return
+        }
+        // If a session is already open, let `ConversationComposerView` prefill it directly.
+        if store.selectedSessionId != nil {
+            store.selectedTab = .sessions
+            return
+        }
+        // Otherwise open the most recent non-archived session so its composer prefills directly,
+        // or show the standalone Share Handoff sheet if no sessions exist yet.
+        if let recent = store.snapshot.sessions.first(where: { !$0.archived && $0.status != "closed" }) {
+            store.selectedTab = .sessions
+            Task { await store.openSession(recent.id) }
+            return
+        }
+        store.pendingShareHandoff = nil
+        presentSheetSafely(.shareComposer(handoff: handoff))
     }
 
     private func presentSheetSafely(_ next: RootModalSheet) {

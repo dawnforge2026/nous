@@ -334,17 +334,22 @@ public extension SyncEngine {
 
     func sendSidechatTurn(
         sidechatId: String,
-        prompt: String
+        prompt: String,
+        artifacts: [ArtifactRef] = []
     ) async throws -> SubmitTurnResponse {
         struct Body: Encodable {
             let userPrompt: String
+            let artifacts: [ArtifactRef]?
         }
         let escapedId = Self.escapePathSegment(sidechatId)
         return try await executeWithRevocationGuard { transport in
             try await transport.requestJSON(
                 method: "POST",
                 path: "/api/v1/sessions/\(escapedId)/turns",
-                body: Body(userPrompt: prompt),
+                body: Body(
+                    userPrompt: prompt,
+                    artifacts: artifacts.isEmpty ? nil : artifacts
+                ),
                 idempotencyKey: UUID().uuidString,
                 as: SubmitTurnResponse.self
             )
@@ -593,6 +598,9 @@ public extension MultiHubStore {
         parentSessionId: String,
         firstQuestion: String,
         title: String? = nil,
+        provider: String? = nil,
+        model: String? = nil,
+        effort: String? = nil,
         canRun: Bool = false
     ) async throws -> SidechatDetailResponse {
         if isShowcaseMode {
@@ -603,9 +611,9 @@ public extension MultiHubStore {
                 botId: "bot_dev",
                 nodeId: "node_mac_studio",
                 title: title ?? String(firstQuestion.prefix(44)),
-                provider: "claude",
-                model: "claude-sonnet-4-5",
-                effort: "medium",
+                provider: provider ?? "claude",
+                model: model ?? "claude-sonnet-4-5",
+                effort: effort ?? "medium",
                 canRun: canRun,
                 closed: false,
                 status: "idle",
@@ -625,6 +633,9 @@ public extension MultiHubStore {
             input: SidechatCreateInput(
                 title: title,
                 firstQuestion: firstQuestion,
+                provider: provider,
+                model: model,
+                effort: effort,
                 canRun: canRun
             )
         )
@@ -640,7 +651,11 @@ public extension MultiHubStore {
         return try await engine.fetchSidechatEvents(sidechatId: sidechatId, tail: tail)
     }
 
-    func sendSidechatTurn(sidechatId: String, prompt: String) async throws -> SubmitTurnResponse {
+    func sendSidechatTurn(
+        sidechatId: String,
+        prompt: String,
+        artifacts: [ArtifactRef] = []
+    ) async throws -> SubmitTurnResponse {
         if isShowcaseMode {
             return SubmitTurnResponse(
                 deduplicated: false,
@@ -655,10 +670,18 @@ public extension MultiHubStore {
         guard let engine = sharedEngine else {
             throw HubTransportError.disconnected("Hub is not connected")
         }
-        return try await engine.sendSidechatTurn(sidechatId: sidechatId, prompt: prompt)
+        return try await engine.sendSidechatTurn(sidechatId: sidechatId, prompt: prompt, artifacts: artifacts)
     }
 
     func closeSidechat(sidechatId: String) async throws -> SidechatDetailResponse {
+        try await setSidechatClosed(sidechatId: sidechatId, closed: true)
+    }
+
+    func reopenSidechat(sidechatId: String) async throws -> SidechatDetailResponse {
+        try await setSidechatClosed(sidechatId: sidechatId, closed: false)
+    }
+
+    private func setSidechatClosed(sidechatId: String, closed: Bool) async throws -> SidechatDetailResponse {
         if isShowcaseMode {
             let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
             return SidechatDetailResponse(
@@ -667,8 +690,8 @@ public extension MultiHubStore {
                     parentSessionId: selectedSessionId ?? "",
                     botId: "bot_dev",
                     nodeId: "node_mac_studio",
-                    title: "Closed Side Chat",
-                    closed: true,
+                    title: closed ? "Closed Side Chat" : "Reopened Side Chat",
+                    closed: closed,
                     status: "idle",
                     createdAt: nowMs,
                     updatedAt: nowMs
@@ -680,7 +703,33 @@ public extension MultiHubStore {
         }
         return try await engine.updateSidechat(
             sidechatId: sidechatId,
-            input: SidechatUpdateInput(closed: true)
+            input: SidechatUpdateInput(closed: closed)
+        )
+    }
+
+    func deleteSidechat(sidechatId: String) async throws {
+        if isShowcaseMode { return }
+        guard let engine = sharedEngine else {
+            throw HubTransportError.disconnected("Hub is not connected")
+        }
+        try await engine.deleteSession(sessionId: sidechatId)
+    }
+
+    func switchSidechatModel(
+        sidechatId: String,
+        provider: String?,
+        model: String,
+        effort: String?
+    ) async throws {
+        if isShowcaseMode { return }
+        guard let engine = sharedEngine else {
+            throw HubTransportError.disconnected("Hub is not connected")
+        }
+        _ = try await engine.switchSessionModel(
+            sessionId: sidechatId,
+            provider: provider,
+            model: model,
+            effort: effort
         )
     }
 
@@ -921,6 +970,24 @@ public extension MultiHubStore {
                 lastMessagePreview: "Fall back automatically to /api/v1/sessions/search without showing an error banner.",
                 createdAt: nowMs - 300_000,
                 updatedAt: nowMs - 120_000
+            ),
+            SidechatSummary(
+                id: "sidechat_demo_closed_1",
+                parentSessionId: parentSessionId,
+                botId: "bot_dev",
+                nodeId: "node_mac_studio",
+                title: "Archived APNs signing checklist",
+                provider: "codex",
+                model: "gpt-5.4",
+                effort: "high",
+                canRun: true,
+                closed: true,
+                status: "idle",
+                turnCount: 2,
+                firstUserPreview: "Confirm Base.xcconfig stays free of Team IDs and entitlements.",
+                lastMessagePreview: "Base.xcconfig keeps zero entitlements; Local.xcconfig opts in.",
+                createdAt: nowMs - 1_800_000,
+                updatedAt: nowMs - 900_000
             ),
         ]
     }

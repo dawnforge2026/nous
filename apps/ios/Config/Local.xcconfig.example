@@ -1,14 +1,28 @@
 // Copy this file to Local.xcconfig (which is gitignored) to sign and install
-// NousApp on a physical iOS device without committing personal signing details.
+// NousApp + NousWidgets + NousShareExtension on a physical iOS device without
+// committing personal signing details, Team IDs, or private entitlements.
 //
 // Option 1: Automatic signing (Personal Apple ID or Apple Developer Team)
 // NOUS_BUNDLE_ID = com.yourname.nous.ios
 // DEVELOPMENT_TEAM = YOUR_TEAM_ID
 // CODE_SIGN_STYLE = Automatic
 //
-// Option 2: Manual signing with a wildcard provisioning profile
+// Option 2: Manual signing with a wildcard provisioning profile (no APNs / App Groups)
 // NOUS_BUNDLE_ID = com.yourorg.nous.ios
 // DEVELOPMENT_TEAM = YOUR_TEAM_ID
 // CODE_SIGN_STYLE = Manual
 // CODE_SIGN_IDENTITY = Apple Development
 // PROVISIONING_PROFILE_SPECIFIER = Your Wildcard Profile Name
+//
+// Option 3: Opt-in Native APNs + App Group Shared Container (Explicit App IDs required)
+// 1. Copy the template entitlements files (gitignored once renamed without .example):
+//      cp Config/NousApp.entitlements.example Config/NousApp.local.entitlements
+//      cp Config/NousWidgets.entitlements.example Config/NousWidgets.local.entitlements
+//      cp Config/NousShareExtension.entitlements.example Config/NousShareExtension.local.entitlements
+// 2. Replace `group.com.yourname.nous.ios` inside those three `.local.entitlements` files.
+// 3. Uncomment and set the lines below in your gitignored Local.xcconfig:
+//
+// NOUS_APP_GROUP_ID = group.com.yourname.nous.ios
+// NOUS_APP_ENTITLEMENTS = Config/NousApp.local.entitlements
+// NOUS_WIDGETS_ENTITLEMENTS = Config/NousWidgets.local.entitlements
+// NOUS_SHARE_ENTITLEMENTS = Config/NousShareExtension.local.entitlements

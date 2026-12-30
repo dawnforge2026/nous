@@ -6,8 +6,12 @@ import UIKit
 
 @main
 struct NousApp: App {
+    #if canImport(UIKit)
+    @UIApplicationDelegateAdaptor(NousAppDelegate.self) private var appDelegate
+    #endif
     @State private var store: MultiHubStore
     @State private var notificationManager = MobileNotificationManager()
+    @State private var liveActivityCoordinator = LiveActivityCoordinator()
     @Environment(\.scenePhase) private var scenePhase
 
     private let forcedThemeOverride: ColorScheme?
@@ -76,11 +80,16 @@ struct NousApp: App {
                 )
                     .task {
                         notificationManager.attach(store: store)
+                        #if canImport(UIKit)
+                        appDelegate.attach(store: store, notificationManager: notificationManager)
+                        #endif
                         if !store.isShowcaseMode {
                             if !store.hubs.isEmpty {
                                 await notificationManager.requestAuthorizationIfNeeded(isShowcaseMode: false)
                             }
                             await store.connectActiveHub()
+                            await notificationManager.syncApnsTokenToConnectedHub(forceOverride: false)
+                            liveActivityCoordinator.sync(from: store)
                         }
                     }
                     .onChange(of: store.hubs.count) { _, nextCount in
@@ -89,6 +98,25 @@ struct NousApp: App {
                                 await notificationManager.requestAuthorizationIfNeeded(isShowcaseMode: false)
                             }
                         }
+                    }
+                    .onChange(of: store.connectionStatus.badge) { _, nextBadge in
+                        if (nextBadge == .directLan || nextBadge == .directVpn || nextBadge == .e2eeRelay) && !store.isShowcaseMode {
+                            Task {
+                                await notificationManager.syncApnsTokenToConnectedHub(forceOverride: false)
+                            }
+                        }
+                        liveActivityCoordinator.sync(from: store)
+                    }
+                    .onChange(of: store.snapshotRevision) { _, _ in
+                        liveActivityCoordinator.sync(from: store)
+                    }
+                    .onChange(of: store.activeHubId) { _, _ in
+                        if !store.isShowcaseMode {
+                            Task {
+                                await notificationManager.syncApnsTokenToConnectedHub(forceOverride: false)
+                            }
+                        }
+                        liveActivityCoordinator.sync(from: store)
                     }
                     .onOpenURL { url in
                         Task {

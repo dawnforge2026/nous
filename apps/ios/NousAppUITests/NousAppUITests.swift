@@ -1321,4 +1321,79 @@ final class NousAppUITests: XCTestCase {
             "SECURITY INVARIANT: Batch routine approval MUST NEVER approve Hard L2 items"
         )
     }
+
+    // MARK: - 21. Wave 3A: SideChat Full Parity (Attachments, Voice, Model Picker, Closed History) & APNs Settings
+
+    func testWave3ASideChatParityAndApnsNotificationStatus() {
+        // Part A: SideChat Composer Full Parity
+        let app = launchShowcase(route: "conversation", theme: "light", locale: "en")
+
+        let sideChatButton = app.buttons["conversation-sidechat-button"]
+        XCTAssertTrue(ensureExists(sideChatButton, timeout: 8), "Side Chat toolbar button should appear")
+        sideChatButton.tap()
+
+        let sideChatSheet = app.descendants(matching: .any)["sidechat-sheet"]
+        XCTAssertTrue(ensureExists(sideChatSheet, timeout: 5), "SideChatSheetView should present")
+
+        // Verify unified '+' attachment menu, Voice dictation button, and single-tap Copy button
+        let attachBtn = app.buttons["sidechat-attach-button"]
+        XCTAssertTrue(ensureExists(attachBtn, timeout: 4), "SideChat unified '+' attachment menu button should exist")
+
+        let voiceBtn = app.buttons["sidechat-voice-button"]
+        XCTAssertTrue(ensureExists(voiceBtn, timeout: 4), "SideChat voice dictation button should exist")
+
+        // Open Independent Model & Effort Switcher pill
+        let modelPill = app.buttons["sidechat-model-picker-pill"]
+        XCTAssertTrue(ensureExists(modelPill, timeout: 4), "SideChat independent model/effort selector pill should exist")
+        modelPill.tap()
+
+        let modelSheet = app.descendants(matching: .any)["sidechat-model-picker-sheet"]
+        XCTAssertTrue(ensureExists(modelSheet, timeout: 4), "SideChat model picker sheet should present")
+        let applyModelBtn = app.buttons["sidechat-model-apply-button"]
+        XCTAssertTrue(ensureExists(applyModelBtn, timeout: 3), "Apply button should appear in SideChat model picker")
+        applyModelBtn.tap()
+        XCTAssertTrue(modelSheet.waitForNonExistence(timeout: 4), "Model picker sheet should dismiss after Apply")
+
+        // Open Closed SideChat History & Reopen closed sidechat
+        let historyBtn = app.buttons["sidechat-history-button"]
+        XCTAssertTrue(ensureExists(historyBtn, timeout: 4), "SideChat History button should appear in tab strip")
+        historyBtn.tap()
+
+        let historySheet = app.descendants(matching: .any)["sidechat-history-sheet"]
+        XCTAssertTrue(ensureExists(historySheet, timeout: 4), "Closed SideChat History sheet should present")
+
+        let reopenBtn = app.buttons["sidechat-reopen-sidechat_demo_closed_1"]
+        XCTAssertTrue(ensureExists(reopenBtn, timeout: 4), "Closed showcase sidechat should expose Reopen button")
+        reopenBtn.tap()
+        XCTAssertTrue(historySheet.waitForNonExistence(timeout: 4), "Reopening closed sidechat should dismiss history sheet")
+
+        let reopenedTab = app.buttons["sidechat-tab-sidechat_demo_closed_1"]
+        XCTAssertTrue(ensureExists(reopenedTab, timeout: 4), "Reopened sidechat should appear in open tab strip")
+
+        // Switch to New draft tab & verify Starter Question Chips populate the composer
+        app.buttons["sidechat-new-tab"].tap()
+        let starterChip = app.buttons["sidechat-starter-chip-summarize"]
+        XCTAssertTrue(ensureExists(starterChip, timeout: 4), "Starter question chips should appear on New sidechat tab")
+        starterChip.tap()
+
+        let sendBtn = app.buttons["sidechat-send-button"]
+        XCTAssertTrue(sendBtn.isEnabled, "Tapping a starter chip should populate draft prompt and enable Send")
+        app.buttons["sidechat-done-button"].tap()
+        app.terminate()
+
+        // Part B: APNs Status & Lock-Screen Interactive Categories in Settings -> Notifications
+        let settingsApp = launchShowcase(route: "settings", theme: "light", locale: "en")
+        let notificationsRow = settingsApp.buttons["settings-notifications-row"]
+        XCTAssertTrue(ensureExists(notificationsRow, timeout: 8), "Notifications drill-down row should appear in Settings")
+        notificationsRow.tap()
+
+        let apnsRow = settingsApp.descendants(matching: .any)["settings-apns-status-row"]
+        XCTAssertTrue(ensureExists(apnsRow, timeout: 5), "APNs registration status row should appear in Notifications")
+
+        let apnsBadge = settingsApp.staticTexts["settings-apns-status-badge"]
+        XCTAssertTrue(ensureExists(apnsBadge, timeout: 4), "APNs status badge (Registered / Local Fallback) should appear")
+
+        let lockScreenCategories = settingsApp.descendants(matching: .any)["settings-apns-lockscreen-categories"]
+        XCTAssertTrue(ensureExists(lockScreenCategories, timeout: 4), "Lock-screen interactive categories summary should appear")
+    }
 }

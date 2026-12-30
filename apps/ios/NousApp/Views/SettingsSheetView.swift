@@ -545,10 +545,57 @@ struct SettingsSheetView: View {
     }
 
     private var notificationsRowSubtitle: String {
+        if notificationManager?.apnsState.isRegistered == true {
+            return L10n.t("APNs registered · lock-screen actions ready", "APNs 已注册 · 锁屏快捷审批就绪")
+        }
         if pushForm.configured && pushForm.enabled {
             return L10n.t("Local alerts & Bark push active", "本地提醒与 Bark 后台推送已开启")
         }
-        return L10n.t("Local alerts, Bark E2EE & quiet hours", "本地提醒、Bark 加密推送与免打扰")
+        return L10n.t("Local alerts, APNs/Bark & quiet hours", "本地提醒、APNs/Bark 与免打扰")
+    }
+
+    private func apnsStatusBadgeText(_ state: ApnsRegistrationState) -> String {
+        switch state {
+        case .registered(_, let synced, _):
+            return synced
+                ? L10n.t("Registered · Synced", "已注册 · 已同步")
+                : L10n.t("Registered", "已注册")
+        case .registering:
+            return L10n.t("Registering…", "注册中…")
+        case .localFallback, .unregistered:
+            return L10n.t("Local Fallback", "本地回退")
+        }
+    }
+
+    private func apnsStateSubtitle(_ state: ApnsRegistrationState) -> String {
+        switch state {
+        case .registered(let hint, let synced, _):
+            return synced
+                ? L10n.t("Device token \(hint) synced with Hub.", "设备令牌 \(hint) 已同步至 Hub。")
+                : L10n.t("Device token \(hint) ready on device.", "设备令牌 \(hint) 已就绪，可同步至 Hub。")
+        case .registering:
+            return L10n.t("Requesting APNs device token from iOS…", "正在向 iOS 申请 APNs 设备令牌…")
+        case .localFallback(let reason):
+            return reason
+        case .unregistered:
+            return L10n.t(
+                "Using local/relay alerts until APNs entitlement is enabled in Local.xcconfig.",
+                "未配置 APNs 权限时自动使用本地与中继实时提醒。"
+            )
+        }
+    }
+
+    private func lockScreenCategorySummary(_ categoryId: String) -> String {
+        switch categoryId {
+        case NousNotificationCategoryID.approvalSoftL2:
+            return L10n.t("Approve / Reject", "同意 / 拒绝")
+        case NousNotificationCategoryID.approvalHardL2:
+            return L10n.t("Face ID in App", "应用内面容验证")
+        case NousNotificationCategoryID.decisionPrompt:
+            return L10n.t("Quick Reply", "快捷文本回复")
+        default:
+            return L10n.t("Active", "已启用")
+        }
     }
 
     private var securityRowSubtitle: String {
@@ -680,6 +727,92 @@ struct SettingsSheetView: View {
                 }
             }
             .listRowBackground(NousTheme.cardBackground)
+
+            if let nm = notificationManager {
+                Section(L10n.t("Apple Push (APNs) & Lock-Screen Actions", "原生 APNs 与锁屏快捷审批")) {
+                    HStack(spacing: 10) {
+                        Image(systemName: nm.apnsState.isRegistered ? "antenna.radiowaves.left.and.right.circle.fill" : "bell.and.waves.left.and.right")
+                            .font(.title3)
+                            .foregroundStyle(nm.apnsState.isRegistered ? NousTheme.ok : NousTheme.warn)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(L10n.t("Apple Push (APNs)", "原生 APNs 推送"))
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(NousTheme.inkPrimary)
+                            Text(apnsStateSubtitle(nm.apnsState))
+                                .font(.caption2)
+                                .foregroundStyle(NousTheme.inkSecondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        Spacer(minLength: 6)
+                        Text(apnsStatusBadgeText(nm.apnsState))
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(nm.apnsState.isRegistered ? NousTheme.ok : NousTheme.inkSecondary)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(
+                                (nm.apnsState.isRegistered ? NousTheme.ok : NousTheme.inkTertiary).opacity(0.14),
+                                in: Capsule()
+                            )
+                            .accessibilityIdentifier("settings-apns-status-badge")
+                    }
+                    .padding(.vertical, 2)
+                    .accessibilityElement(children: .contain)
+                    .accessibilityIdentifier("settings-apns-status-row")
+
+                    if nm.apnsState.isRegistered, store.activeHub != nil {
+                        Button {
+                            Haptics.medium()
+                            Task {
+                                _ = await nm.syncApnsTokenToConnectedHub(forceOverride: true)
+                                await loadExistingPushConfig()
+                            }
+                        } label: {
+                            HStack(spacing: 8) {
+                                if nm.isSyncingApnsToHub {
+                                    ProgressView().controlSize(.small)
+                                } else {
+                                    Image(systemName: "arrow.triangle.2.circlepath")
+                                        .foregroundStyle(NousTheme.accent)
+                                }
+                                Text(
+                                    nm.apnsState.isSyncedToHub
+                                        ? L10n.t("Re-sync APNs Token to Hub", "重新同步 APNs 令牌至 Hub")
+                                        : L10n.t("Activate APNs on Active Hub", "在当前 Hub 启用原生 APNs")
+                                )
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(NousTheme.accent)
+                            }
+                        }
+                        .disabled(nm.isSyncingApnsToHub)
+                        .accessibilityIdentifier("settings-apns-sync-button")
+                    }
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(L10n.t("Registered Lock-Screen Interactive Categories", "已注册锁屏快捷交互类别"))
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(NousTheme.inkSecondary)
+                        ForEach(nm.interactiveCategorySpecs, id: \.identifier) { spec in
+                            let isHardL2 = spec.identifier == NousNotificationCategoryID.approvalHardL2
+                            HStack(spacing: 6) {
+                                Image(systemName: isHardL2 ? "faceid" : "checkmark.circle.fill")
+                                    .font(.caption2)
+                                    .foregroundStyle(isHardL2 ? NousTheme.danger : NousTheme.ok)
+                                Text(spec.identifier)
+                                    .font(.caption2.monospaced())
+                                    .foregroundStyle(NousTheme.inkPrimary)
+                                Spacer(minLength: 4)
+                                Text(lockScreenCategorySummary(spec.identifier))
+                                    .font(.caption2)
+                                    .foregroundStyle(NousTheme.inkTertiary)
+                            }
+                        }
+                    }
+                    .padding(.vertical, 2)
+                    .accessibilityElement(children: .contain)
+                    .accessibilityIdentifier("settings-apns-lockscreen-categories")
+                }
+                .listRowBackground(NousTheme.cardBackground)
+            }
 
             if let hub = store.activeHub {
                 Section(L10n.t("Background Push", "后台离线推送")) {
