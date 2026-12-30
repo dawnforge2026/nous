@@ -25,6 +25,8 @@
     "test:e2e:desktop": "node e2e/desktop-e2e.mjs",
     "test:e2e:harness": "node e2e/harness-e2e.mjs",
     "test:e2e": "pnpm test:e2e:cli && pnpm test:e2e:web && pnpm test:e2e:desktop && pnpm test:e2e:harness",
+    "test:cli-conformance": "node scripts/cli-conformance.mjs",
+    "test:cli-conformance:unit": "node --test scripts/cli-conformance.test.mjs",
     "verify": "pnpm build && pnpm typecheck && pnpm test && pnpm test:rust",
     "verify:affected": "node scripts/verify-affected.mjs",
     "bench:desktop-cua": "node scripts/bench-desktop-cua.mjs",
