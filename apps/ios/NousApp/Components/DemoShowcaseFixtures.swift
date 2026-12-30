@@ -441,6 +441,23 @@ enum DemoShowcaseFixtures {
                 level: "L2",
                 createdAt: nowMs - 18_000
             ),
+            ApprovalRequest(
+                approvalId: "appr_soft_03",
+                sessionId: showcaseSessionId,
+                botId: "bot_qa",
+                nodeId: "node_mac_studio",
+                sessionTitle: "Calm Precision iOS Overhaul & E2EE Fixes",
+                toolName: "gh_pr_comment",
+                summary: "Post simulator E2E verification summary comment on pull request",
+                commandPreview: "gh pr comment 156 --body 'iOS SwiftPM & Simulator E2E passed.'",
+                matchedRule: "github_write",
+                matchedSnippet: "gh pr comment",
+                denyAllowSession: false,
+                riskTier: .softL2,
+                grantScopeHint: "Granting Session allows PR comments in this session only.",
+                level: "L2",
+                createdAt: nowMs - 9_000
+            ),
         ]
 
         let decisions: [DecisionRequest] = [

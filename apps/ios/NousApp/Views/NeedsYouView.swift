@@ -9,6 +9,7 @@ struct NeedsYouView: View {
     var onSelectSession: ((String) -> Void)? = nil
 
     @State private var isDismissingAllFailedJobs = false
+    @State private var isBatchApprovingRoutine = false
 
     private var hardApprovals: [ApprovalRequest] {
         store.snapshot.inbox.pendingApprovals.filter { $0.isHardL2 }
@@ -16,6 +17,10 @@ struct NeedsYouView: View {
 
     private var softApprovals: [ApprovalRequest] {
         store.snapshot.inbox.pendingApprovals.filter { !$0.isHardL2 }
+    }
+
+    private var eligibleBatchRoutineApprovals: [ApprovalRequest] {
+        ApprovalBatchTriageHelper.eligibleRoutineApprovals(from: store.snapshot.inbox.pendingApprovals)
     }
 
     private var inbox: InboxPayload {
@@ -78,9 +83,64 @@ struct NeedsYouView: View {
                     }
                 }
 
-                // 2. Soft L2 Approvals
+                // 2. Soft L2 Approvals (with >=2 Batch Allow All Routine + Native Swipe Actions)
                 if !softApprovals.isEmpty {
                     Section {
+                        if eligibleBatchRoutineApprovals.count >= 2 {
+                            Button {
+                                guard !isBatchApprovingRoutine else { return }
+                                Haptics.medium()
+                                isBatchApprovingRoutine = true
+                                let batchTargets = eligibleBatchRoutineApprovals
+                                Task {
+                                    _ = await store.batchApproveRoutineApprovals(batchTargets)
+                                    isBatchApprovingRoutine = false
+                                }
+                            } label: {
+                                HStack(spacing: 10) {
+                                    if isBatchApprovingRoutine {
+                                        ProgressView()
+                                            .controlSize(.small)
+                                            .tint(.white)
+                                    } else {
+                                        Image(systemName: "checkmark.circle.badge.questionmark.fill")
+                                            .font(.subheadline.weight(.semibold))
+                                    }
+                                    VStack(alignment: .leading, spacing: 1) {
+                                        Text(L10n.t(
+                                            "Allow All Routine (\(eligibleBatchRoutineApprovals.count))",
+                                            "批量放行常规项 (\(eligibleBatchRoutineApprovals.count))"
+                                        ))
+                                        .font(.subheadline.weight(.semibold))
+                                        if !hardApprovals.isEmpty {
+                                            Text(L10n.t(
+                                                "Soft L2 only · Hard L2 remains Face ID gated",
+                                                "仅常规 Soft L2 · 高危 Hard L2 仍需逐项面容 ID 确认"
+                                            ))
+                                            .font(.caption2)
+                                            .opacity(0.88)
+                                        }
+                                    }
+                                    Spacer(minLength: 4)
+                                    Image(systemName: "chevron.right")
+                                        .font(.caption.weight(.semibold))
+                                        .opacity(0.85)
+                                }
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 11)
+                                .frame(minHeight: 44)
+                                .background(NousTheme.okButtonBg, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(CalmPressButtonStyle())
+                            .disabled(isBatchApprovingRoutine)
+                            .opacity(isBatchApprovingRoutine ? 0.6 : 1.0)
+                            .listRowInsets(EdgeInsets(top: 6, leading: 12, bottom: 6, trailing: 12))
+                            .listRowBackground(Color.clear)
+                            .accessibilityIdentifier("needs-you-batch-approve-routine-button")
+                        }
+
                         ForEach(softApprovals) { approval in
                             ApprovalCardView(
                                 approval: approval,
@@ -93,6 +153,23 @@ struct NeedsYouView: View {
                                 }
                             )
                             .listRowBackground(NousTheme.cardBackground)
+                            .swipeActions(edge: .leading, allowsFullSwipe: true) {
+                                Button {
+                                    Haptics.medium()
+                                    Task { await store.resolveApproval(approval, decision: .allowOnce) }
+                                } label: {
+                                    Label(L10n.t("Allow Once", "仅此一次"), systemImage: "checkmark.circle.fill")
+                                }
+                                .tint(NousTheme.okButtonBg)
+                            }
+                            .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                                Button(role: .destructive) {
+                                    Haptics.warning()
+                                    Task { await store.resolveApproval(approval, decision: .reject) }
+                                } label: {
+                                    Label(L10n.t("Deny", "拒绝"), systemImage: "xmark.circle.fill")
+                                }
+                            }
                         }
                     } header: {
                         Label(
@@ -343,9 +420,8 @@ struct NeedsYouView: View {
         .contentMargins(.top, 4, for: .scrollContent)
         .contentMargins(.bottom, 24, for: .scrollContent)
         .modifier(NeedsYouBottomScrollEdgeEffect())
-        .scrollContentBackground(.hidden)
+        .nousGroupedFormStyle()
         .scrollDismissesKeyboard(.interactively)
-        .background(NousTheme.surface.ignoresSafeArea())
         .navigationTitle(L10n.tabNeedsYou())
         .navigationBarTitleDisplayMode(.inline)
         .accessibilityIdentifier("needs-you-list")

@@ -371,6 +371,7 @@ struct ConversationDetailView: View {
             initialHydrationToken &+= 1
 
             async let capsTask = store.fetchSessionNativeCapabilities(sessionId: sessionId)
+            async let queueTask = store.fetchSessionQueue(sessionId: sessionId)
             let shouldFetchTemplates = store.promptTemplates.isEmpty && !store.promptTemplatesUnsupportedByHub
             let targetBotId = session?.botId
             async let subagentsTask = try? store.fetchSessionSubagents(sessionId: sessionId)
@@ -378,6 +379,7 @@ struct ConversationDetailView: View {
                 _ = await store.fetchPromptTemplates(botId: targetBotId)
             }
             _ = await capsTask
+            _ = await queueTask
             if let res = await subagentsTask {
                 fetchedSubagentSummaries = res.subagents
                 rebuildTimelineCache()
@@ -534,6 +536,8 @@ struct ConversationDetailView: View {
         case .renameSession:
             renameSessionDraft = session?.title ?? ""
             showRenameSessionAlert = true
+        case .sessionDiff:
+            diffSheetSessionId = sessionId
         }
     }
 
@@ -1289,12 +1293,14 @@ struct ConversationDetailView: View {
                             .font(.caption2.monospaced().weight(.medium))
                             .lineLimit(1)
                         Image(systemName: "chevron.down")
-                            .font(.system(size: 8, weight: .bold))
+                            .font(.caption2.weight(.bold))
                     }
                     .foregroundStyle(NousTheme.inkSecondary)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .background(NousTheme.surfaceElevated, in: Capsule())
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(NousTheme.surfaceSubtle, in: Capsule())
+                    .frame(minHeight: 36)
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(CalmPressButtonStyle())
                 .fixedSize(horizontal: true, vertical: false)
@@ -1491,29 +1497,38 @@ struct ConversationDetailView: View {
                 Spacer()
 
                 if totalDockItems > 1 && isActionDockExpanded {
-                    HStack(spacing: 6) {
+                    HStack(spacing: 0) {
                         Button {
                             Haptics.selection()
                             actionDockIndex = (clampedIdx - 1 + totalDockItems) % totalDockItems
                         } label: {
                             Image(systemName: "chevron.left")
                                 .font(.caption2.weight(.bold))
-                                .padding(5)
+                                .frame(minWidth: 44, minHeight: 44)
+                                .contentShape(Rectangle())
                         }
+                        .accessibilityLabel(L10n.t("Previous action", "上一项"))
+                        .accessibilityIdentifier("action-dock-prev")
+
                         Text("\(clampedIdx + 1)/\(totalDockItems)")
                             .font(.caption2.monospacedDigit().weight(.semibold))
                             .foregroundStyle(NousTheme.inkSecondary)
+
                         Button {
                             Haptics.selection()
                             actionDockIndex = (clampedIdx + 1) % totalDockItems
                         } label: {
                             Image(systemName: "chevron.right")
                                 .font(.caption2.weight(.bold))
-                                .padding(5)
+                                .frame(minWidth: 44, minHeight: 44)
+                                .contentShape(Rectangle())
                         }
+                        .accessibilityLabel(L10n.t("Next action", "下一项"))
+                        .accessibilityIdentifier("action-dock-next")
                     }
                     .buttonStyle(.plain)
                     .foregroundStyle(NousTheme.inkPrimary)
+                    .padding(.vertical, -10)
                 }
             }
             .padding(.horizontal, 12)
@@ -2608,7 +2623,7 @@ struct ChannelOrDelegationMessageCard: View {
 
             let copySource = parsed.body.isEmpty ? parsed.rawText : parsed.body
             if !copySource.isEmpty || onRollback != nil {
-                HStack(spacing: 10) {
+                HStack(spacing: 4) {
                     if !copySource.isEmpty {
                         Button {
                             Haptics.light()
@@ -2623,12 +2638,13 @@ struct ChannelOrDelegationMessageCard: View {
                         } label: {
                             HStack(spacing: 4) {
                                 Image(systemName: didCopy ? "checkmark" : "doc.on.doc")
-                                    .font(.system(size: 11, weight: .semibold))
+                                    .font(.caption2.weight(.semibold))
                                 Text(didCopy ? L10n.t("Copied", "已复制") : L10n.t("Copy", "复制"))
                                     .font(.caption2.weight(.medium))
                             }
                             .foregroundStyle(didCopy ? NousTheme.ok : NousTheme.inkTertiary)
-                            .padding(.vertical, 3)
+                            .padding(.horizontal, 6)
+                            .frame(minWidth: 44, minHeight: 44)
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
@@ -2640,12 +2656,13 @@ struct ChannelOrDelegationMessageCard: View {
                         } label: {
                             HStack(spacing: 4) {
                                 Image(systemName: "text.cursor")
-                                    .font(.system(size: 11, weight: .semibold))
+                                    .font(.caption2.weight(.semibold))
                                 Text(L10n.t("Select Text", "选择文字"))
                                     .font(.caption2.weight(.medium))
                             }
                             .foregroundStyle(NousTheme.inkTertiary)
-                            .padding(.vertical, 3)
+                            .padding(.horizontal, 6)
+                            .frame(minWidth: 44, minHeight: 44)
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
@@ -2661,9 +2678,9 @@ struct ChannelOrDelegationMessageCard: View {
                             }
                         } label: {
                             Image(systemName: "ellipsis")
-                                .font(.system(size: 12, weight: .semibold))
+                                .font(.caption.weight(.semibold))
                                 .foregroundStyle(NousTheme.inkTertiary)
-                                .frame(width: 26, height: 22)
+                                .frame(minWidth: 44, minHeight: 44)
                                 .contentShape(Rectangle())
                         }
                         .accessibilityLabel(L10n.t("More actions", "更多操作"))
@@ -2672,7 +2689,7 @@ struct ChannelOrDelegationMessageCard: View {
 
                     Spacer(minLength: 0)
                 }
-                .padding(.top, 2)
+                .padding(.vertical, -6)
             }
         }
         .padding(.horizontal, 12)
@@ -3036,7 +3053,7 @@ struct GroupedToolTimelineCard: View {
                                         .foregroundStyle(NousTheme.inkTertiary)
                                 }
                                 Image(systemName: "chevron.right")
-                                    .font(.system(size: 10, weight: .semibold))
+                                    .font(.caption2.weight(.semibold))
                                     .foregroundStyle(NousTheme.inkTertiary)
                             }
                             .padding(.horizontal, 12)

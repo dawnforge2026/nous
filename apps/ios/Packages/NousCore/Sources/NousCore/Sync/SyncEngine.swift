@@ -33,6 +33,7 @@ public protocol SyncEngineDelegate: AnyObject, Sendable {
     @MainActor func syncEngineDidReceiveCronUpdated()
     @MainActor func syncEngineDidReceiveNativeMeta(_ update: SessionNativeMetaUpdate)
     @MainActor func syncEngineDidReceiveRaceUpdated()
+    @MainActor func syncEngineDidReceiveSessionQueueUpdated(_ queue: SessionQueueState)
 }
 
 public extension SyncEngineDelegate {
@@ -40,6 +41,7 @@ public extension SyncEngineDelegate {
     @MainActor func syncEngineDidReceiveCronUpdated() {}
     @MainActor func syncEngineDidReceiveNativeMeta(_ update: SessionNativeMetaUpdate) {}
     @MainActor func syncEngineDidReceiveRaceUpdated() {}
+    @MainActor func syncEngineDidReceiveSessionQueueUpdated(_ queue: SessionQueueState) {}
 }
 
 /// Coordinates 0ms encrypted cache hydration, monotonic `/api/v1/sync/delta` (with bounded pagination),
@@ -1894,6 +1896,22 @@ public actor SyncEngine {
                 if kind == "race_updated" {
                     let del = delegate
                     await MainActor.run { del?.syncEngineDidReceiveRaceUpdated() }
+                }
+
+                if kind == "session_queue_updated",
+                   let queueVal = evt["queue"] ?? evt["payload"]?["queue"],
+                   let queueData = try? JSONEncoder().encode(queueVal),
+                   let parsedQueue = try? JSONDecoder().decode(SessionQueueState.self, from: queueData) {
+                    if let seq = frame.syncSeq, seq > snapshot.latestSyncSeq {
+                        if seq == snapshot.latestSyncSeq + 1 {
+                            snapshot.latestSyncSeq = seq
+                        } else {
+                            scheduleDebouncedDeltaRefresh()
+                        }
+                    }
+                    let del = delegate
+                    await MainActor.run { del?.syncEngineDidReceiveSessionQueueUpdated(parsedQueue) }
+                    return
                 }
 
                 if kind == "session_native_meta",
