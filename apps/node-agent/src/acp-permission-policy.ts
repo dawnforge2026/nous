@@ -17,14 +17,17 @@ import {
 } from "@nous/protocol";
 import { resolveCanonicalPath, type AllowedRootsCheckOptions } from "./allowed-roots.js";
 import {
+  collectAcpCandidateFilePaths,
   evaluateReadOnlyRootsForAcpRequest,
   extractMutatingShellPathCandidates,
+  hasApplyPatchOrChangesInput,
 } from "./readonly-guard.js";
 
 export interface AcpPermissionPromptInput {
   title: string;
   kind?: string;
   rawInput?: unknown;
+  locations?: ReadonlyArray<{ path: string; line?: number | null }>;
 }
 
 export interface AcpPermissionEvaluationInput {
@@ -268,20 +271,26 @@ function quoteArgvToken(arg: string): string {
   return `'${arg.replace(/'/g, "'\"'\"'")}'`;
 }
 
+function extractShellStringOrArgv(val: unknown): string | undefined {
+  if (typeof val === "string" && val.trim().length > 0) {
+    return val.trim();
+  }
+  if (Array.isArray(val) && val.length > 0 && val.every((x) => typeof x === "string")) {
+    const joined = val.map(quoteArgvToken).join(" ").trim();
+    if (joined) return joined;
+  }
+  return undefined;
+}
+
 function hasShellCommandInput(rawInput: unknown): boolean {
   const obj = asRecord(rawInput);
   if (!obj) return false;
   for (const k of SHELL_INPUT_KEYS) {
-    if (typeof obj[k] === "string" && obj[k].trim().length > 0) {
+    if (extractShellStringOrArgv(obj[k]) !== undefined) {
       return true;
     }
   }
-  if (
-    Array.isArray(obj.argv) &&
-    obj.argv.length > 0 &&
-    obj.argv.every((x) => typeof x === "string") &&
-    obj.argv.join(" ").trim().length > 0
-  ) {
+  if (extractShellStringOrArgv(obj.argv) !== undefined) {
     return true;
   }
   return false;
@@ -291,15 +300,13 @@ function extractFullAcpCommand(req: AcpPermissionPromptInput): string | undefine
   const obj = asRecord(req.rawInput);
   if (obj) {
     for (const k of SHELL_INPUT_KEYS) {
-      const v = obj[k];
-      if (typeof v === "string" && v.trim()) {
-        return v.trim();
+      const extracted = extractShellStringOrArgv(obj[k]);
+      if (extracted) {
+        return extracted;
       }
     }
-    if (Array.isArray(obj.argv) && obj.argv.every((x) => typeof x === "string")) {
-      const joined = obj.argv.map(quoteArgvToken).join(" ").trim();
-      if (joined) return joined;
-    }
+    const fromArgv = extractShellStringOrArgv(obj.argv);
+    if (fromArgv) return fromArgv;
   }
   const trimmedTitle = req.title.trim();
   if (TITLE_SHELL_PREFIX_RE.test(trimmedTitle)) {
@@ -368,7 +375,7 @@ export function isNousHubMcpToolCall(req: AcpPermissionPromptInput): boolean {
 }
 
 function isReadOnlyAcpTool(req: AcpPermissionPromptInput): boolean {
-  if (hasShellCommandInput(req.rawInput)) {
+  if (hasShellCommandInput(req.rawInput) || hasApplyPatchOrChangesInput(req.rawInput)) {
     return false;
   }
   const kind = req.kind?.trim().toLowerCase();
@@ -3012,25 +3019,6 @@ const INVARIANT_GUARD_NESTED_GROUP_QUANTIFIER_RE =
   /\((?:[^()\\]|\\.)*(?:[+*]|\{\d+,\d*\})(?:[^()\\]|\\.)*\)\s*(?:[+*]|\{\d+,\d*\})/;
 const INVARIANT_GUARD_BACKREFERENCE_RE = /\\[1-9]/;
 
-const INVARIANT_GUARD_PATH_KEYS = [
-  "path",
-  "filePath",
-  "file_path",
-  "TargetFile",
-  "targetFile",
-  "AbsolutePath",
-  "absolutePath",
-  "destination",
-  "dest",
-  "target",
-  "targetPath",
-  "newPath",
-  "oldPath",
-  "file",
-  "dir",
-  "directory",
-] as const;
-
 function compileSafeInvariantGuardRegex(pattern: string): RegExp | null {
   const clean = pattern.trim();
   if (!clean || clean.length > 256) return null;
@@ -3209,33 +3197,6 @@ function matchesNormalizedGuardPath(
   return false;
 }
 
-function collectGuardCandidatePathsFromRawInput(raw: unknown, out: string[], depth = 0): void {
-  if (depth > 4 || raw === null || raw === undefined) return;
-  if (Array.isArray(raw)) {
-    for (const item of raw) {
-      if (typeof item === "string" && item.trim()) {
-        out.push(item.trim());
-      } else {
-        collectGuardCandidatePathsFromRawInput(item, out, depth + 1);
-      }
-    }
-    return;
-  }
-  const obj = asRecord(raw);
-  if (!obj) return;
-  for (const key of INVARIANT_GUARD_PATH_KEYS) {
-    const v = obj[key];
-    if (typeof v === "string" && v.trim()) {
-      out.push(v.trim());
-    }
-  }
-  for (const arrKey of ["files", "paths", "edits", "changes", "targets"]) {
-    if (obj[arrKey] !== undefined) {
-      collectGuardCandidatePathsFromRawInput(obj[arrKey], out, depth + 1);
-    }
-  }
-}
-
 function extractShellWorkingDir(rawInput: unknown, fallbackCwd?: string): string | undefined {
   const obj = asRecord(rawInput);
   if (obj) {
@@ -3287,7 +3248,7 @@ function evaluateInvariantGuardsForAcpRequest(
     if (effectiveCmd) {
       out.push(...extractMutatingShellPathCandidates(effectiveCmd, effectiveCwd));
     } else if (!isReadOnlyTool) {
-      collectGuardCandidatePathsFromRawInput(req.rawInput, out);
+      out.push(...collectAcpCandidateFilePaths(req.rawInput, req.locations));
       if (out.length === 0 && req.title.trim()) {
         for (const tok of tokenizeSimpleShellWords(req.title)) {
           if (tok.includes("/") || tok.includes("\\")) {

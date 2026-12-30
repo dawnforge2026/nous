@@ -150,6 +150,7 @@ export function computeEnvFingerprint(params: {
   if (params.sandbox) {
     const sandboxSig = JSON.stringify({
       allowWriteDirs: [...params.sandbox.allowWriteDirs].map((d) => resolve(d)).sort(),
+      allowReadDirs: [...(params.sandbox.allowReadDirs ?? [])].map((d) => resolve(d)).sort(),
       denyReadDirs: [...(params.sandbox.denyReadDirs ?? [])].map((d) => resolve(d)).sort(),
       denyWriteDirs: [...(params.sandbox.denyWriteDirs ?? [])].map((d) => resolve(d)).sort(),
       allowedDomains: [...(params.sandbox.allowedDomains ?? [])].sort(),

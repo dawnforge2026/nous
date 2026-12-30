@@ -1090,4 +1090,171 @@ describe("provider-quota: Generic Custom Quota Providers (HTTP JSON & Local Comm
       "npm install -g @earendil-works/pi-coding-agent@latest",
     );
   });
+
+  it("CodexAppServerQuotaAdapter survives immediate child exit without unhandled EPIPE and propagates CODEX_HOME/proxy env while stripping secrets", async () => {
+    const dir = makeTempDir("nous-codex-epipe-");
+    const codexHome = join(dir, "codex-profile");
+    mkdirSync(codexHome, { recursive: true });
+    const dumpEnvFile = join(dir, "spawned-env.json");
+    const earlyExitScript = join(dir, "early-exit.mjs");
+    writeFileSync(
+      earlyExitScript,
+      `import { writeFileSync } from "node:fs";
+writeFileSync(${JSON.stringify(dumpEnvFile)}, JSON.stringify({
+  CODEX_HOME: process.env.CODEX_HOME ?? null,
+  HTTPS_PROXY: process.env.HTTPS_PROXY ?? null,
+  NOUS_API_TOKEN: process.env.NOUS_API_TOKEN ?? null,
+  FEISHU_APP_SECRET: process.env.FEISHU_APP_SECRET ?? null,
+  OPENAI_API_KEY: process.env.OPENAI_API_KEY ?? null,
+}));
+process.exit(1);
+`,
+      "utf-8",
+    );
+
+    const uncaught: unknown[] = [];
+    const onUncaught = (err: unknown) => uncaught.push(err);
+    process.on("uncaughtException", onUncaught);
+
+    const prevToken = process.env.NOUS_API_TOKEN;
+    const prevFeishu = process.env.FEISHU_APP_SECRET;
+    process.env.NOUS_API_TOKEN = "nous_secret_token_should_strip";
+    process.env.FEISHU_APP_SECRET = "feishu_secret_should_strip";
+
+    try {
+      const adapter = new CodexAppServerQuotaAdapter();
+      const { spawn } = await import("node:child_process");
+      const reading = await adapter.probe({
+        nodeId: "node-epipe",
+        now: () => 1_700_000_000_000,
+        lookupExecutable: (name) => (name === "codex" ? process.execPath : null),
+        execCli: async () => ({ stdout: "", stderr: "", exitCode: 0 }),
+        spawnProcess: ((_cmd: string, _args: readonly string[], options?: Record<string, unknown>) =>
+          spawn(process.execPath, [earlyExitScript], options as Parameters<typeof spawn>[2])) as typeof spawn,
+        providerConfigs: {
+          codex: {
+            env: {
+              CODEX_HOME: codexHome,
+              HTTPS_PROXY: "http://proxy.example:8080",
+              OPENAI_API_KEY: "sk-must-be-stripped",
+            },
+          },
+        },
+      });
+
+      expect(reading.status).toBe("error");
+      expect(reading.reason).toBe("rpc_failed");
+      expect(uncaught).toEqual([]);
+
+      const { readFileSync } = await import("node:fs");
+      const captured = JSON.parse(readFileSync(dumpEnvFile, "utf-8")) as Record<string, string | null>;
+      expect(captured.CODEX_HOME).toBe(codexHome);
+      expect(captured.HTTPS_PROXY).toBe("http://proxy.example:8080");
+      expect(captured.NOUS_API_TOKEN).toBeNull();
+      expect(captured.FEISHU_APP_SECRET).toBeNull();
+      expect(captured.OPENAI_API_KEY).toBeNull();
+    } finally {
+      process.off("uncaughtException", onUncaught);
+      if (prevToken === undefined) delete process.env.NOUS_API_TOKEN;
+      else process.env.NOUS_API_TOKEN = prevToken;
+      if (prevFeishu === undefined) delete process.env.FEISHU_APP_SECRET;
+      else process.env.FEISHU_APP_SECRET = prevFeishu;
+    }
+  });
+
+  it("probeNodeProviderQuota forwards AGY --gemini-dir/--app-data-dir + proxy env and Claude isolated CLAUDE_CONFIG_DIR", async () => {
+    const dir = makeTempDir("nous-quota-iso-");
+    const fakeHome = join(dir, "home");
+    const defaultClaude = join(fakeHome, ".claude");
+    const isolatedClaude = join(dir, "profile-work", "providers", "claude");
+    const geminiDir = join(dir, "profile-work", "providers", "gemini");
+    mkdirSync(defaultClaude, { recursive: true });
+    mkdirSync(isolatedClaude, { recursive: true });
+    mkdirSync(geminiDir, { recursive: true });
+
+    writeFileSync(
+      join(defaultClaude, ".credentials.json"),
+      JSON.stringify({ claudeAiOauth: { accessToken: "default-home-token" } }),
+      "utf-8",
+    );
+    writeFileSync(
+      join(isolatedClaude, ".credentials.json"),
+      JSON.stringify({ claudeAiOauth: { accessToken: "isolated-profile-token" } }),
+      "utf-8",
+    );
+
+    // 1. AGY receives --gemini-dir, --app-data-dir, HTTP_PROXY/NO_PROXY while dropping arbitrary flags & secrets
+    const seenAgyCalls: Array<{ args: string[]; env: NodeJS.ProcessEnv }> = [];
+    const agyReport = await probeNodeProviderQuota({
+      nodeId: "node-iso",
+      provider: "antigravity",
+      lookupExecutable: (name) => (name === "agy" ? "/usr/local/bin/agy" : null),
+      execCli: async (_bin, args, opts) => {
+        seenAgyCalls.push({ args, env: opts.env });
+        if (args[0] === "--version") {
+          return { stdout: "1.6.0\n", stderr: "", exitCode: 0 };
+        }
+        return {
+          stdout: JSON.stringify({
+            groups: [
+              {
+                name: "Pro",
+                buckets: [{ id: "gemini_pro", name: "Gemini Pro", remaining_fraction: 0.75 }],
+              },
+            ],
+          }),
+          stderr: "",
+          exitCode: 0,
+        };
+      },
+      providerConfigs: {
+        "agy-acp": {
+          args: ["--gemini-dir", geminiDir, "--app-data-dir", "agy-work", "--dangerous-ignored-flag"],
+          env: {
+            HTTP_PROXY: "http://proxy.internal:8080",
+            NO_PROXY: "127.0.0.1,localhost",
+            GOOGLE_API_KEY: "secret-should-not-pass",
+          },
+        },
+      },
+    });
+    expect(agyReport.readings[0]?.status).toBe("ok");
+    const usageCall = seenAgyCalls.find((c) => c.args[0] === "usage");
+    expect(usageCall?.args).toEqual([
+      "usage",
+      "--output-format",
+      "json",
+      "--gemini-dir",
+      geminiDir,
+      "--app-data-dir",
+      "agy-work",
+    ]);
+    expect(usageCall?.env.HTTP_PROXY).toBe("http://proxy.internal:8080");
+    expect(usageCall?.env.NO_PROXY).toBe("127.0.0.1,localhost");
+    expect(usageCall?.env.GOOGLE_API_KEY).toBeUndefined();
+
+    // 2. Claude manual OAuth probe reads from isolated CLAUDE_CONFIG_DIR instead of default ~/.claude
+    const seenAuthHeaders: string[] = [];
+    const claudeReport = await probeNodeProviderQuota({
+      nodeId: "node-iso",
+      provider: "claude",
+      allowManualClaudeOAuth: true,
+      homeDir: fakeHome,
+      fetchImpl: (async (_url: string | URL | Request, init?: RequestInit) => {
+        const hdrs = (init?.headers ?? {}) as Record<string, string>;
+        seenAuthHeaders.push(hdrs.Authorization ?? "");
+        return new Response(
+          JSON.stringify({ five_hour: { utilization: 20, resets_at: "2027-01-01T00:00:00Z" } }),
+          { status: 200 },
+        );
+      }) as unknown as typeof fetch,
+      providerConfigs: {
+        claude: {
+          env: { CLAUDE_CONFIG_DIR: isolatedClaude },
+        },
+      },
+    });
+    expect(claudeReport.readings[0]?.status).toBe("ok");
+    expect(seenAuthHeaders).toEqual(["Bearer isolated-profile-token"]);
+  });
 });

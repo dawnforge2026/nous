@@ -261,6 +261,7 @@ export function buildAgyAcpLaunchConfig(opts: AgyAcpLauncherOptions = {}): AcpSe
     opts.geminiDir ? resolve(opts.geminiDir) : resolve(homedir(), ".gemini"),
     resolve(homedir(), ".antigravity"),
   ];
+  const providerReadDirs = [...new Set([...providerWriteDirs, ...additionalReadDirs])];
 
   return {
     id: opts.id ?? "agy-acp",
@@ -269,6 +270,7 @@ export function buildAgyAcpLaunchConfig(opts: AgyAcpLauncherOptions = {}): AcpSe
     allowlistEnvKeys: opts.allowlistEnvKeys ?? DEFAULT_AGY_ENV_ALLOWLIST,
     extraEnv: opts.extraEnv,
     sandboxAllowWriteDirs: providerWriteDirs,
+    sandboxAllowReadDirs: providerReadDirs,
     ...(additionalReadDirs.length > 0 ? { additionalReadDirs } : {}),
     ...(opts.acpPermissionPolicy ? { acpPermissionPolicy: opts.acpPermissionPolicy } : {}),
     cliBypassArgs,
@@ -310,6 +312,7 @@ export function buildCodexAcpLaunchConfig(
     allowlistEnvKeys: opts.allowlistEnvKeys ?? DEFAULT_CODEX_ENV_ALLOWLIST,
     extraEnv: opts.extraEnv,
     sandboxAllowWriteDirs: [codexHome],
+    sandboxAllowReadDirs: [codexHome],
     ...(opts.acpPermissionPolicy ? { acpPermissionPolicy: opts.acpPermissionPolicy } : {}),
     ...(extractedBypassArgs.length > 0 ? { cliBypassArgs: extractedBypassArgs } : {}),
     initializeTimeoutMs: opts.initializeTimeoutMs ?? 35_000,
@@ -340,13 +343,16 @@ export function buildClaudeAcpLaunchConfig(
   const claudeDir = opts.extraEnv?.CLAUDE_CONFIG_DIR
     ? resolve(opts.extraEnv.CLAUDE_CONFIG_DIR)
     : resolve(homedir(), ".claude");
+  const claudeJson = resolve(homedir(), ".claude.json");
+  const claudeSandboxPaths = [...new Set([claudeDir, claudeJson])];
   return {
     id: opts.id ?? "claude-acp",
     command: resolved.command,
     args,
     allowlistEnvKeys: opts.allowlistEnvKeys ?? DEFAULT_CLAUDE_ENV_ALLOWLIST,
     extraEnv: opts.extraEnv,
-    sandboxAllowWriteDirs: [claudeDir],
+    sandboxAllowWriteDirs: claudeSandboxPaths,
+    sandboxAllowReadDirs: claudeSandboxPaths,
     ...(opts.acpPermissionPolicy ? { acpPermissionPolicy: opts.acpPermissionPolicy } : {}),
     ...(extractedBypassArgs.length > 0 ? { cliBypassArgs: extractedBypassArgs } : {}),
     initializeTimeoutMs: opts.initializeTimeoutMs ?? 35_000,
@@ -387,6 +393,7 @@ export function buildGeminiAcpLaunchConfig(
     allowlistEnvKeys: opts.allowlistEnvKeys ?? DEFAULT_GEMINI_ENV_ALLOWLIST,
     extraEnv: opts.extraEnv,
     sandboxAllowWriteDirs: [geminiDir],
+    sandboxAllowReadDirs: [geminiDir],
     ...(opts.acpPermissionPolicy ? { acpPermissionPolicy: opts.acpPermissionPolicy } : {}),
     ...(extractedBypassArgs.length > 0 ? { cliBypassArgs: extractedBypassArgs } : {}),
     initializeTimeoutMs: opts.initializeTimeoutMs ?? 35_000,
@@ -432,6 +439,7 @@ export function buildOpenCodeAcpLaunchConfig(
     allowlistEnvKeys: opts.allowlistEnvKeys ?? DEFAULT_OPENCODE_ENV_ALLOWLIST,
     extraEnv: opts.extraEnv,
     sandboxAllowWriteDirs,
+    sandboxAllowReadDirs: [...sandboxAllowWriteDirs],
     ...(opts.acpPermissionPolicy ? { acpPermissionPolicy: opts.acpPermissionPolicy } : {}),
     ...(extractedBypassArgs.length > 0 ? { cliBypassArgs: extractedBypassArgs } : {}),
     initializeTimeoutMs: opts.initializeTimeoutMs ?? 35_000,
@@ -494,6 +502,7 @@ export function buildPiAcpLaunchConfig(
       ...(opts.extraEnv ?? {}),
     },
     sandboxAllowWriteDirs: [piAgentDir],
+    sandboxAllowReadDirs: [piAgentDir],
     ...(opts.acpPermissionPolicy ? { acpPermissionPolicy: opts.acpPermissionPolicy } : {}),
     cliBypassArgs,
     initializeTimeoutMs: opts.initializeTimeoutMs ?? 35_000,
@@ -544,7 +553,15 @@ function normalizeCustomProvider(
   const sandboxAllowWriteDirs: string[] = [
     ...((cfg as AcpServerLaunchConfig).sandboxAllowWriteDirs ?? []),
   ];
+  const sandboxAllowReadDirs: string[] = [
+    ...((cfg as AcpServerLaunchConfig).sandboxAllowReadDirs ?? []),
+  ];
   const extraEnv: Record<string, string> = { ...(cfg.extraEnv ?? {}) };
+
+  const pushUniqueDir = (list: string[], dir: string) => {
+    const abs = resolve(dir);
+    if (!list.includes(abs)) list.push(abs);
+  };
 
   if (maybeProfile.appDataDir && !rawArgs.includes("--app-data-dir")) {
     const relAppData = normalizeAgyAppDataDir(maybeProfile.appDataDir, {
@@ -557,9 +574,8 @@ function normalizeCustomProvider(
     if (!rawArgs.includes("--gemini-dir")) {
       rawArgs.push("--gemini-dir", absGemini);
     }
-    if (!sandboxAllowWriteDirs.includes(absGemini)) {
-      sandboxAllowWriteDirs.push(absGemini);
-    }
+    pushUniqueDir(sandboxAllowWriteDirs, absGemini);
+    pushUniqueDir(sandboxAllowReadDirs, absGemini);
   }
   const cmdBase = (cfg.command.split(/[\\/]/).pop() ?? "").toLowerCase();
   const isPiProvider =
@@ -567,6 +583,36 @@ function normalizeCustomProvider(
     cmdBase === "nous-pi-acp" ||
     cmdBase === "nous-pi-acp.cmd" ||
     cmdBase === "nous-pi-acp.exe";
+  const isClaudeProvider =
+    cfg.id === "claude-acp" ||
+    cmdBase === "claude-agent-acp" ||
+    cmdBase === "claude-agent-acp.cmd" ||
+    cmdBase === "claude-agent-acp.exe" ||
+    cmdBase === "claude-code-acp" ||
+    cmdBase === "claude-code-acp.cmd" ||
+    cmdBase === "claude-code-acp.exe";
+  const isCodexProvider =
+    cfg.id === "codex-acp" ||
+    cmdBase === "codex-acp" ||
+    cmdBase === "codex-acp.cmd" ||
+    cmdBase === "codex-acp.exe";
+  if (isClaudeProvider) {
+    const claudeDir = extraEnv.CLAUDE_CONFIG_DIR
+      ? resolve(extraEnv.CLAUDE_CONFIG_DIR)
+      : resolve(homedir(), ".claude");
+    const claudeJson = resolve(homedir(), ".claude.json");
+    pushUniqueDir(sandboxAllowWriteDirs, claudeDir);
+    pushUniqueDir(sandboxAllowWriteDirs, claudeJson);
+    pushUniqueDir(sandboxAllowReadDirs, claudeDir);
+    pushUniqueDir(sandboxAllowReadDirs, claudeJson);
+  }
+  if (isCodexProvider) {
+    const codexHome = extraEnv.CODEX_HOME
+      ? resolve(extraEnv.CODEX_HOME)
+      : resolve(homedir(), ".codex");
+    pushUniqueDir(sandboxAllowWriteDirs, codexHome);
+    pushUniqueDir(sandboxAllowReadDirs, codexHome);
+  }
   const explicitPiAgentDir = maybeProfile.piAgentDir?.trim();
   const effectivePiAgentDir =
     explicitPiAgentDir ||
@@ -605,6 +651,9 @@ function normalizeCustomProvider(
     }
     if (!sandboxAllowWriteDirs.includes(absPiDir)) {
       sandboxAllowWriteDirs.push(absPiDir);
+    }
+    if (!sandboxAllowReadDirs.includes(absPiDir)) {
+      sandboxAllowReadDirs.push(absPiDir);
     }
   }
   if (isPiProvider) {
@@ -666,6 +715,15 @@ function normalizeCustomProvider(
         : undefined,
   );
 
+  for (const wDir of sandboxAllowWriteDirs) {
+    pushUniqueDir(sandboxAllowReadDirs, wDir);
+  }
+  if (isAgyProvider) {
+    for (const rDir of additionalReadDirs) {
+      pushUniqueDir(sandboxAllowReadDirs, rDir);
+    }
+  }
+
   return {
     id: cfg.id,
     command: resolved.command,
@@ -673,6 +731,7 @@ function normalizeCustomProvider(
     allowlistEnvKeys: cfg.allowlistEnvKeys,
     ...(Object.keys(extraEnv).length > 0 ? { extraEnv } : {}),
     ...(sandboxAllowWriteDirs.length > 0 ? { sandboxAllowWriteDirs } : {}),
+    ...(sandboxAllowReadDirs.length > 0 ? { sandboxAllowReadDirs } : {}),
     ...(additionalReadDirs.length > 0 ? { additionalReadDirs } : {}),
     ...(effectivePolicy ? { acpPermissionPolicy: effectivePolicy } : {}),
     ...(mergedCliBypass.length > 0 ? { cliBypassArgs: mergedCliBypass } : {}),
