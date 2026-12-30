@@ -6,20 +6,6 @@ import UIKit
 
 // MARK: - Timeline Grouping & Memoized Snapshot Models
 
-private enum ConversationTimelineItem: Identifiable {
-    case event(SessionEvent)
-    case toolGroup(id: String, calls: [PairedToolCall])
-    case subagentOverview(id: String, lanes: [SubagentLaneViewModel])
-
-    var id: String {
-        switch self {
-        case .event(let ev): return "ev-\(ev.id)"
-        case .toolGroup(let id, _): return id
-        case .subagentOverview(let id, _): return id
-        }
-    }
-}
-
 private struct SubagentRowItem: Identifiable, Equatable {
     let id: String
     let role: String
@@ -607,7 +593,7 @@ struct ConversationDetailView: View {
             return lhs.subagentId < rhs.subagentId
         }
 
-        let mainItems = buildTimelineItems(
+        let mainItems = ConversationTimelineBuilder.buildItems(
             from: events,
             summaries: combinedSubagentSummaries,
             idPrefix: "",
@@ -617,7 +603,7 @@ struct ConversationDetailView: View {
 
         var chapterItemsMap: [String: [ConversationTimelineItem]] = [:]
         for ch in chapters {
-            chapterItemsMap[ch.id] = buildTimelineItems(
+            chapterItemsMap[ch.id] = ConversationTimelineBuilder.buildItems(
                 from: ch.events,
                 summaries: [],
                 idPrefix: "ch-\(ch.id)-",
@@ -666,10 +652,12 @@ struct ConversationDetailView: View {
                 }
             } else if ev.kind == "user_msg" || ev.kind == "user_steer" {
                 let rawText = ev.textContent ?? ""
-                let imageArts = ev.artifacts.filter { $0.mime.lowercased().hasPrefix("image/") }
+                let imageArts = ev.artifacts.filter(\.isImage)
+                let fileArts = ev.artifacts.filter { !$0.isImage }
                 if let existing = prevUserCache[ev.id],
                    existing.rawText == rawText,
-                   existing.imageArtifacts == imageArts {
+                   existing.imageArtifacts == imageArts,
+                   existing.fileArtifacts == fileArts {
                     userCache[ev.id] = existing
                 } else {
                     let envelope: SystemTurnEnvelope? = (ev.kind == "user_msg" && !rawText.isEmpty)
@@ -686,7 +674,8 @@ struct ConversationDetailView: View {
                         rawText: rawText,
                         systemEnvelope: envelope,
                         parsedUserMessage: parsedUser,
-                        imageArtifacts: imageArts
+                        imageArtifacts: imageArts,
+                        fileArtifacts: fileArts
                     )
                 }
             }
@@ -703,161 +692,6 @@ struct ConversationDetailView: View {
             assistantDataByEventId: assistantCache,
             userDataByEventId: userCache
         )
-    }
-
-    private func buildTimelineItems(
-        from events: [SessionEvent],
-        summaries: [SubagentSummaryRecord] = [],
-        idPrefix: String,
-        approvalResolutions: [String: SessionEvent],
-        decisionResolutions: [String: SessionEvent]
-    ) -> [ConversationTimelineItem] {
-        // Track which approval/decision request IDs are present in this event slice
-        // so paired resolution events do not render duplicate standalone rows.
-        var approvalReqIdsInSlice = Set<String>()
-        var decisionReqIdsInSlice = Set<String>()
-        for ev in events where ev.payload["superseded"]?.boolValue != true {
-            if ev.kind == "approval_req",
-               let apprId = ev.payload["approvalId"]?.stringValue ?? ev.payload["id"]?.stringValue,
-               !apprId.isEmpty {
-                approvalReqIdsInSlice.insert(apprId)
-            } else if ev.kind == "decision_requested",
-                      let decId = ev.payload["decisionId"]?.stringValue ?? ev.payload["id"]?.stringValue,
-                      !decId.isEmpty {
-                decisionReqIdsInSlice.insert(decId)
-            }
-        }
-
-        let lanesByTurn = SubagentTimelineParser.buildLanesByTurn(events: events, summaries: summaries)
-        var emittedSubagentTurns: Set<Int> = []
-        var currentTurnIndex: Int? = nil
-
-        var result: [ConversationTimelineItem] = []
-        var activeToolOrder: [String] = []
-        var activeToolMap: [String: PairedToolCall] = [:]
-        var groupLastSeq: Int? = nil
-
-        func flushToolGroup() {
-            guard !activeToolOrder.isEmpty else { return }
-            let calls = activeToolOrder.compactMap { activeToolMap[$0] }
-            // Immutable anchor anchored to the LAST seq in the group so prepended history never mutates IDs
-            result.append(.toolGroup(id: "\(idPrefix)tools-end-\(groupLastSeq ?? 0)", calls: calls))
-            activeToolOrder.removeAll()
-            activeToolMap.removeAll()
-            groupLastSeq = nil
-        }
-
-        func emitSubagentsIfNeeded(for turnIndex: Int) {
-            guard !emittedSubagentTurns.contains(turnIndex),
-                  let lanes = lanesByTurn[turnIndex],
-                  !lanes.isEmpty else { return }
-            emittedSubagentTurns.insert(turnIndex)
-            result.append(.subagentOverview(id: "\(idPrefix)subagents-turn-\(turnIndex)", lanes: lanes))
-        }
-
-        for ev in events {
-            if ev.payload["superseded"]?.boolValue == true {
-                continue
-            }
-
-            if let prevTurn = currentTurnIndex, ev.turnIndex != prevTurn {
-                flushToolGroup()
-                emitSubagentsIfNeeded(for: prevTurn)
-            }
-            currentTurnIndex = ev.turnIndex
-
-            if SubagentTimelineParser.isSubagentInternalEvent(ev) {
-                continue
-            }
-
-            if ev.isToolEvent {
-                groupLastSeq = max(groupLastSeq ?? ev.seq, ev.seq)
-                let callId = ev.payload["toolCallId"]?.stringValue ?? ev.payload["callId"]?.stringValue
-                let name = ev.payload["name"]?.stringValue ?? ev.payload["toolName"]?.stringValue ?? "tool"
-                let key = callId ?? "\(name)-\(ev.seq)"
-
-                if ev.kind == "tool_start" || ev.kind == "tool_call" {
-                    let inputVal = ev.payload["arguments"] ?? ev.payload["input"] ?? ev.payload["args"]
-                    let summary = ev.payload["summary"]?.stringValue
-                        ?? ev.payload["command"]?.stringValue
-                        ?? inputVal?["toolSummary"]?.stringValue
-                        ?? inputVal?["command"]?.stringValue
-                        ?? inputVal?["CommandLine"]?.stringValue
-                        ?? inputVal?["path"]?.stringValue
-                        ?? inputVal?["file_path"]?.stringValue
-                        ?? inputVal?["query"]?.stringValue
-                        ?? inputVal?["url"]?.stringValue
-                    let call = PairedToolCall(
-                        id: key,
-                        toolCallId: callId,
-                        name: name,
-                        summary: summary,
-                        rawArguments: inputVal,
-                        rawOutput: nil,
-                        durationMs: nil,
-                        isRunning: true,
-                        isError: false
-                    )
-                    if activeToolMap[key] == nil { activeToolOrder.append(key) }
-                    activeToolMap[key] = call
-                } else {
-                    let targetKey: String
-                    if let callId, activeToolMap[callId] != nil {
-                        targetKey = callId
-                    } else if let matchKey = activeToolOrder.last(where: { activeToolMap[$0]?.name == name && activeToolMap[$0]?.isRunning == true }) {
-                        targetKey = matchKey
-                    } else {
-                        targetKey = key
-                    }
-                    let existing = activeToolMap[targetKey]
-                    let rawOut = ev.payload["output"] ?? ev.payload["result"] ?? ev.payload["error"]
-                    let isErr = (ev.payload["ok"]?.boolValue == false)
-                        || (ev.payload["isError"]?.boolValue == true)
-                        || (ev.payload["error"]?.stringValue != nil)
-                    let updated = PairedToolCall(
-                        id: targetKey,
-                        toolCallId: callId ?? existing?.toolCallId,
-                        name: existing?.name ?? name,
-                        summary: existing?.summary ?? ev.payload["summary"]?.stringValue,
-                        rawArguments: existing?.rawArguments,
-                        rawOutput: rawOut,
-                        durationMs: ev.payload["durationMs"]?.intValue,
-                        isRunning: false,
-                        isError: isErr
-                    )
-                    if activeToolMap[targetKey] == nil { activeToolOrder.append(targetKey) }
-                    activeToolMap[targetKey] = updated
-                }
-            } else if ev.isConversationalVisible || ev.kind == "decision_dismissed" {
-                // Skip paired resolution events when their request card renders the paired status inline
-                if ev.kind == "approval_res",
-                   let apprId = ev.payload["approvalId"]?.stringValue ?? ev.payload["id"]?.stringValue,
-                   approvalReqIdsInSlice.contains(apprId),
-                   approvalResolutions[apprId] != nil {
-                    continue
-                }
-                if (ev.kind == "decision_answered" || ev.kind == "decision_dismissed"),
-                   let decId = ev.payload["decisionId"]?.stringValue ?? ev.payload["id"]?.stringValue,
-                   decisionReqIdsInSlice.contains(decId),
-                   decisionResolutions[decId] != nil {
-                    continue
-                }
-
-                flushToolGroup()
-                if ev.kind == "assistant_final" {
-                    emitSubagentsIfNeeded(for: ev.turnIndex)
-                }
-                result.append(.event(ev))
-            }
-        }
-        flushToolGroup()
-        if let lastTurn = currentTurnIndex {
-            emitSubagentsIfNeeded(for: lastTurn)
-        }
-        for turnIdx in lanesByTurn.keys.sorted() where !emittedSubagentTurns.contains(turnIdx) {
-            emitSubagentsIfNeeded(for: turnIdx)
-        }
-        return result
     }
 
     private func rebuildFindMatchCache() {
@@ -2033,101 +1867,24 @@ struct ConversationDetailView: View {
         }
         let preservedPartial = hasFinalForTurn ? nil : event.partialText
 
-        return VStack(alignment: .leading, spacing: 8) {
-            if let partial = preservedPartial {
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack(spacing: 6) {
-                        Image(systemName: "exclamationmark.circle.fill")
-                            .font(.caption)
-                            .foregroundStyle(NousTheme.warn)
-                        Text(L10n.t("Partial output before error", "异常中断前已输出内容（部分回复）"))
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(NousTheme.warn)
-                        Spacer()
-                        Button {
-                            UIPasteboard.general.string = partial
-                            Haptics.light()
-                        } label: {
-                            Label(L10n.t("Copy", "复制"), systemImage: "doc.on.doc")
-                                .font(.caption2.weight(.medium))
-                                .foregroundStyle(NousTheme.inkSecondary)
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityIdentifier("copy-partial-text-button")
-                    }
-
-                    MarkdownContentView(text: partial, store: store, density: .compact)
-                        .equatable()
-                }
-                .padding(11)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .calmCard(
-                    cornerRadius: 12,
-                    fill: NousTheme.warn.opacity(0.06),
-                    border: NousTheme.warn.opacity(0.28)
-                )
-                .accessibilityIdentifier("error-partial-text-card")
-            }
-
-            VStack(alignment: .leading, spacing: 10) {
-                HStack(alignment: .top, spacing: 8) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .foregroundStyle(NousTheme.danger)
-                    Text(event.textContent ?? L10n.t("Turn error", "执行异常"))
-                        .font(.footnote)
-                        .foregroundStyle(NousTheme.danger)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-
-                HStack {
-                    Spacer()
-                    Button {
-                        guard !isRetryingFailedTurn else { return }
-                        Haptics.medium()
-                        isRetryingFailedTurn = true
-                        Task {
-                            _ = await store.retryFailedTurn(sessionId: sessionId, errorTurnIndex: event.turnIndex)
-                            isRetryingFailedTurn = false
-                        }
-                    } label: {
-                        HStack(spacing: 5) {
-                            if isRetryingFailedTurn {
-                                ProgressView()
-                                    .controlSize(.mini)
-                                    .tint(NousTheme.danger)
-                            } else {
-                                Image(systemName: "arrow.clockwise")
-                                    .font(.caption.weight(.semibold))
-                            }
-                            Text(L10n.t("Retry Last Turn", "重试上一轮"))
-                                .font(.caption.weight(.semibold))
-                        }
-                        .foregroundStyle(NousTheme.danger)
-                        .padding(.horizontal, 11)
-                        .padding(.vertical, 6)
-                        .background(NousTheme.danger.opacity(0.12), in: Capsule())
-                        .overlay(
-                            Capsule()
-                                .strokeBorder(NousTheme.danger.opacity(0.32), lineWidth: 1)
-                        )
-                    }
-                    .buttonStyle(CalmPressButtonStyle())
-                    .disabled(isRetryingFailedTurn || (session?.isActiveTurn ?? false))
-                    .accessibilityIdentifier(
-                        event.id == cachedTimeline.latestErrorEventId
-                            ? "retry-failed-turn-button"
-                            : "retry-failed-turn-button-\(event.seq)"
-                    )
+        return ConversationErrorRowView(
+            event: event,
+            preservedPartial: preservedPartial,
+            store: store,
+            isActiveFindMatch: isActiveFindMatch,
+            isRetrying: isRetryingFailedTurn,
+            isRetryDisabled: session?.isActiveTurn ?? false,
+            retryAccessibilityId: event.id == cachedTimeline.latestErrorEventId
+                ? "retry-failed-turn-button"
+                : "retry-failed-turn-button-\(event.seq)",
+            onRetry: {
+                isRetryingFailedTurn = true
+                Task {
+                    _ = await store.retryFailedTurn(sessionId: sessionId, errorTurnIndex: event.turnIndex)
+                    isRetryingFailedTurn = false
                 }
             }
-            .padding(11)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .calmCard(
-                cornerRadius: 12,
-                fill: NousTheme.danger.opacity(0.08),
-                border: isActiveFindMatch ? NousTheme.accent : NousTheme.danger.opacity(0.28)
-            )
-        }
+        )
     }
 
     private func pairedApprovalEventRow(_ event: SessionEvent) -> some View {
@@ -3156,7 +2913,7 @@ struct GroupedToolTimelineCard: View {
 
 // MARK: - Tool Call Inspector Sheet (Deferred JSON Pretty-Printing)
 
-private struct ToolCallDetailSheet: View {
+struct ToolCallDetailSheet: View {
     let call: PairedToolCall
     @Environment(\.dismiss) private var dismiss
 

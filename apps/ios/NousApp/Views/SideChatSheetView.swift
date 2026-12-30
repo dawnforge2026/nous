@@ -64,7 +64,11 @@ struct SideChatSheetView: View {
 
     @State private var sidechats: [SidechatSummary] = []
     @State private var selectedSidechatId: String? = nil // nil == New Side Chat draft tab
-    @State private var activeEvents: [SessionEvent] = []
+    @State private var paginationBySidechat: [String: SessionEventPaginationState] = [:]
+    @State private var isLoadingEarlierBySidechat: [String: Bool] = [:]
+    @State private var historyLoadError: String? = nil
+    @State private var scrollController = ConversationScrollController()
+    @State private var inspectedToolCall: PairedToolCall? = nil
     @State private var polledLiveText: String = ""
     @State private var polledLiveThinking: String = ""
     @State private var draftPrompt: String = ""
@@ -95,14 +99,52 @@ struct SideChatSheetView: View {
     @State private var dictationStartedAt: Date? = nil
     @State private var voiceErrorMessage: String? = nil
 
-    // Loading / Copy / Active Turn Tracking
+    // Loading / Active Turn Tracking
     @State private var isLoadingList = false
     @State private var isLoadingEvents = false
     @State private var isSending = false
     @State private var isCancelling = false
     @State private var errorMessage: String? = nil
-    @State private var copiedEventId: String? = nil
     @State private var activeTurnTrackTask: Task<Void, Never>? = nil
+
+    private var activePagination: SessionEventPaginationState {
+        guard let sid = selectedSidechatId else { return SessionEventPaginationState() }
+        return paginationBySidechat[sid] ?? SessionEventPaginationState()
+    }
+
+    private var activeEvents: [SessionEvent] {
+        activePagination.events
+    }
+
+    private var hasMoreEarlierEvents: Bool {
+        activePagination.hasMoreEarlier
+    }
+
+    private var hasLoadedEarlierEvents: Bool {
+        activePagination.hasLoadedEarlier
+    }
+
+    private var isLoadingEarlierEvents: Bool {
+        guard let sid = selectedSidechatId else { return false }
+        return isLoadingEarlierBySidechat[sid] ?? false
+    }
+
+    private var timelineItems: [ConversationTimelineItem] {
+        ConversationTimelineBuilder.buildItems(
+            from: activeEvents,
+            idPrefix: selectedSidechatId.map { "sc-\($0)-" } ?? "sc-"
+        )
+    }
+
+    private var turnsWithDedicatedThinking: Set<Int> {
+        var set = Set<Int>()
+        for ev in activeEvents where ev.payload["superseded"]?.boolValue != true {
+            if ev.kind == "thinking" {
+                set.insert(ev.turnIndex)
+            }
+        }
+        return set
+    }
 
     private var openSidechats: [SidechatSummary] {
         sidechats.filter { !$0.closed }
@@ -201,18 +243,6 @@ struct SideChatSheetView: View {
         return store.liveStream.durableEventVersionBySession[sid] ?? 0
     }
 
-    private var visibleMessages: [SessionEvent] {
-        activeEvents.filter { ev in
-            let isRelevant = ev.kind == "user_msg"
-                || ev.kind == "assistant_msg"
-                || ev.kind == "assistant_final"
-                || ev.kind == "error"
-            guard isRelevant else { return false }
-            let hasText = !(ev.textContent?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
-            return hasText || !ev.artifacts.isEmpty
-        }
-    }
-
     private var starterQuestionChips: [(id: String, title: String, prompt: String)] {
         [
             (
@@ -301,9 +331,10 @@ struct SideChatSheetView: View {
         }
         .onChange(of: selectedSidechatId) { _, nextId in
             stopActiveTurnTracking()
-            activeEvents = []
+            historyLoadError = nil
             polledLiveText = ""
             polledLiveThinking = ""
+            scrollController.resetForSession(startAtTop: false, hasHighlightTurn: false)
             if let nextId {
                 Task { await loadEventsAndTrackActiveTurn(sidechatId: nextId) }
             }
@@ -408,6 +439,9 @@ struct SideChatSheetView: View {
         }
         .sheet(item: $lightboxArtifact) { artifact in
             ImageLightboxSheet(artifact: artifact, store: store)
+        }
+        .sheet(item: $inspectedToolCall) { call in
+            ToolCallDetailSheet(call: call)
         }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("sidechat-sheet")
@@ -630,259 +664,447 @@ struct SideChatSheetView: View {
         }
     }
 
-    // MARK: - Active Side Chat Messages
+    // MARK: - Active Side Chat Messages (Shared Timeline & Paginated Scroll Geometry)
 
     private var sidechatMessagesBody: some View {
         ScrollViewReader { proxy in
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 12) {
-                    if isLoadingEvents && visibleMessages.isEmpty {
-                        HStack(spacing: 8) {
-                            ProgressView().controlSize(.small).tint(NousTheme.accent)
-                            Text(L10n.t("Loading messages…", "正在加载消息…"))
-                                .font(.caption)
-                                .foregroundStyle(NousTheme.inkSecondary)
-                        }
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 28)
-                    } else if visibleMessages.isEmpty && !isSidechatRunning {
-                        Text(L10n.t("Waiting for reply…", "等待回复中…"))
-                            .font(.footnote)
-                            .foregroundStyle(NousTheme.inkSecondary)
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 28)
-                    }
+            ZStack(alignment: .bottomTrailing) {
+                sidechatScrollContainer(proxy: proxy)
 
-                    ForEach(visibleMessages) { ev in
-                        sidechatMessageBubble(ev)
-                            .id(ev.id)
-                    }
-
-                    if isSidechatRunning {
-                        VStack(alignment: .leading, spacing: 8) {
-                            HStack(spacing: 6) {
-                                ProgressView()
-                                    .controlSize(.mini)
-                                    .tint(NousTheme.accent)
-                                Text(
-                                    !liveStreamText.isEmpty
-                                        ? L10n.t("Streaming reply…", "正在输出回复…")
-                                        : L10n.t("Thinking…", "正在思考与执行…")
-                                )
-                                .font(.caption2.weight(.semibold))
-                                .foregroundStyle(NousTheme.accent)
-
-                                Spacer(minLength: 4)
-
-                                if let sid = selectedSidechatId {
-                                    Button {
-                                        Haptics.warning()
-                                        Task { await cancelActiveSidechatTurn(sidechatId: sid) }
-                                    } label: {
-                                        Label(L10n.t("Stop", "停止"), systemImage: "stop.circle.fill")
-                                            .font(.caption2.weight(.semibold))
-                                            .foregroundStyle(NousTheme.danger)
-                                            .padding(.horizontal, 8)
-                                            .padding(.vertical, 3)
-                                            .background(NousTheme.danger.opacity(0.11), in: Capsule())
-                                    }
-                                    .buttonStyle(.plain)
-                                    .disabled(isCancelling)
-                                    .accessibilityIdentifier("sidechat-live-stop-button")
-                                }
-                            }
-
-                            if !liveStreamThinking.isEmpty {
-                                Text(liveStreamThinking)
-                                    .font(.caption)
-                                    .foregroundStyle(NousTheme.inkSecondary)
-                                    .lineLimit(6)
-                                    .fixedSize(horizontal: false, vertical: true)
-                            }
-
-                            if !liveStreamText.isEmpty {
-                                MarkdownContentView(
-                                    text: liveStreamText,
-                                    store: store,
-                                    density: .compact,
-                                    isStreaming: true
-                                )
-                                .equatable()
-                                .environment(\.nousFilePreviewContext, filePreviewContext)
-                            }
-                        }
-                        .padding(12)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .calmCard(cornerRadius: 13)
-                        .id("sidechat-live-tail")
-                    }
-
-                    Color.clear
-                        .frame(height: 1)
-                        .id("sidechat-bottom")
+                ScrollToBottomFloatingButton(scrollController: scrollController) {
+                    scrollController.requestScrollToBottom(animated: !reduceMotion)
                 }
-                .padding(14)
-            }
-            .scrollDismissesKeyboard(.interactively)
-            .onChange(of: visibleMessages.count) { _, _ in
-                scrollToBottom(proxy: proxy, animated: !reduceMotion)
             }
             .onChange(of: liveStreamText) { _, newText in
                 if !newText.isEmpty {
-                    scrollToBottom(proxy: proxy, animated: false)
+                    scrollController.requestScrollToBottomIfPinned(animated: false)
                 }
             }
-        }
-    }
-
-    private func scrollToBottom(proxy: ScrollViewProxy, animated: Bool) {
-        if animated {
-            withAnimation(.easeOut(duration: 0.18)) {
-                proxy.scrollTo("sidechat-bottom", anchor: .bottom)
+            .onChange(of: liveStreamThinking) { _, newThinking in
+                if !newThinking.isEmpty {
+                    scrollController.requestScrollToBottomIfPinned(animated: false)
+                }
             }
-        } else {
-            proxy.scrollTo("sidechat-bottom", anchor: .bottom)
         }
     }
 
     @ViewBuilder
-    private func sidechatMessageBubble(_ ev: SessionEvent) -> some View {
-        let text = ev.textContent ?? ""
-        if ev.kind == "user_msg" {
-            let imageArtifacts = ev.artifacts.filter(\.isImage)
-            let fileArtifacts = ev.artifacts.filter { !$0.isImage }
-            HStack {
-                Spacer(minLength: 36)
-                VStack(alignment: .trailing, spacing: 8) {
-                    if !imageArtifacts.isEmpty {
-                        ArtifactThumbnailStrip(artifacts: imageArtifacts, store: store) { tapped in
-                            lightboxArtifact = tapped
+    private func sidechatScrollContainer(proxy: ScrollViewProxy) -> some View {
+        let activeSid = selectedSidechatId ?? "draft"
+        if #available(iOS 18.0, *) {
+            IOS18ConversationScrollContainer(
+                sessionId: activeSid,
+                initialAnchor: .bottom,
+                scrollController: scrollController,
+                canLoadMore: hasMoreEarlierEvents,
+                isLoadingMore: isLoadingEarlierEvents,
+                onTriggerLoadMore: {
+                    triggerLoadEarlierSidechatEvents(proxy: proxy, isManualTap: false)
+                }
+            ) {
+                sidechatTimelineContent(proxy: proxy, includeLegacyAnchor: false)
+            }
+        } else {
+            ScrollView {
+                sidechatTimelineContent(proxy: proxy, includeLegacyAnchor: true)
+            }
+            .defaultScrollAnchor(.bottom)
+            .background(NousTheme.canvas)
+            .scrollDismissesKeyboard(.interactively)
+            .onAppear {
+                scrollController.performScrollToBottom = { animated in
+                    if animated {
+                        withAnimation(.easeOut(duration: 0.18)) {
+                            proxy.scrollTo("sidechat-bottom", anchor: .bottom)
                         }
-                        .accessibilityIdentifier("sidechat-user-image-strip-\(ev.id)")
-                    }
-
-                    if !fileArtifacts.isEmpty {
-                        VStack(alignment: .trailing, spacing: 5) {
-                            ForEach(fileArtifacts) { fileRef in
-                                HStack(spacing: 6) {
-                                    Image(systemName: "doc.fill")
-                                        .font(.caption)
-                                        .foregroundStyle(NousTheme.accent)
-                                    Text(fileRef.filename ?? fileRef.artifactId)
-                                        .font(.caption.weight(.medium))
-                                        .foregroundStyle(NousTheme.inkPrimary)
-                                        .lineLimit(1)
-                                    if fileRef.byteSize > 0 {
-                                        Text(ByteCountFormatter.string(fromByteCount: Int64(fileRef.byteSize), countStyle: .file))
-                                            .font(.caption2.monospacedDigit())
-                                            .foregroundStyle(NousTheme.inkTertiary)
-                                    }
-                                }
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 6)
-                                .background(NousTheme.surfaceElevated, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                        .strokeBorder(NousTheme.hairline, lineWidth: 1)
-                                )
-                            }
-                        }
-                        .accessibilityIdentifier("sidechat-user-file-chips-\(ev.id)")
-                    }
-
-                    if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        Text(text)
-                            .font(.subheadline)
-                            .foregroundStyle(NousTheme.primaryButtonFg)
-                            .padding(.horizontal, 13)
-                            .padding(.vertical, 9)
-                            .background(NousTheme.primaryButtonBg, in: RoundedRectangle(cornerRadius: 15, style: .continuous))
-                            .textSelection(.enabled)
+                    } else {
+                        proxy.scrollTo("sidechat-bottom", anchor: .bottom)
                     }
                 }
             }
-        } else if ev.kind == "error" {
-            HStack(alignment: .top, spacing: 8) {
-                Image(systemName: "exclamationmark.triangle.fill")
-                    .font(.caption)
-                    .foregroundStyle(NousTheme.danger)
-                Text(text)
-                    .font(.caption)
-                    .foregroundStyle(NousTheme.danger)
-                    .fixedSize(horizontal: false, vertical: true)
+            .onDisappear {
+                scrollController.performScrollToBottom = nil
             }
-            .padding(11)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .calmCard(cornerRadius: 12, fill: NousTheme.danger.opacity(0.08), border: NousTheme.danger.opacity(0.28))
-        } else {
-            VStack(alignment: .leading, spacing: 8) {
-                MarkdownContentView(
-                    text: text,
-                    artifacts: ev.artifacts,
+        }
+    }
+
+    @ViewBuilder
+    private func sidechatTimelineContent(proxy: ScrollViewProxy, includeLegacyAnchor: Bool) -> some View {
+        LazyVStack(alignment: .leading, spacing: 12) {
+            sidechatPaginationHeader(proxy: proxy)
+
+            if isLoadingEvents && timelineItems.isEmpty {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small).tint(NousTheme.accent)
+                    Text(L10n.t("Loading messages…", "正在加载消息…"))
+                        .font(.caption)
+                        .foregroundStyle(NousTheme.inkSecondary)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 28)
+            } else if timelineItems.isEmpty && !isSidechatRunning {
+                Text(L10n.t("Waiting for reply…", "等待回复中…"))
+                    .font(.footnote)
+                    .foregroundStyle(NousTheme.inkSecondary)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 28)
+            }
+
+            ForEach(timelineItems) { item in
+                switch item {
+                case .event(let ev):
+                    sidechatEventRow(ev)
+                        .id(item.id)
+                case .toolGroup(_, let calls):
+                    ToolGroupRowView(calls: calls, initiallyExpanded: false) { tapped in
+                        Haptics.light()
+                        inspectedToolCall = tapped
+                    }
+                    .equatable()
+                    .id(item.id)
+                case .subagentOverview(_, let lanes):
+                    SubagentOverviewCardView(lanes: lanes) { _ in }
+                        .id(item.id)
+                }
+            }
+
+            if isSidechatRunning {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 6) {
+                        ProgressView()
+                            .controlSize(.mini)
+                            .tint(NousTheme.accent)
+                        Text(
+                            !liveStreamText.isEmpty
+                                ? L10n.t("Streaming reply…", "正在输出回复…")
+                                : L10n.t("Thinking…", "正在思考与执行…")
+                        )
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(NousTheme.accent)
+
+                        Spacer(minLength: 4)
+
+                        if let sid = selectedSidechatId {
+                            Button {
+                                Haptics.warning()
+                                Task { await cancelActiveSidechatTurn(sidechatId: sid) }
+                            } label: {
+                                Label(L10n.t("Stop", "停止"), systemImage: "stop.circle.fill")
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(NousTheme.danger)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 3)
+                                    .background(NousTheme.danger.opacity(0.11), in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(isCancelling)
+                            .accessibilityIdentifier("sidechat-live-stop-button")
+                        }
+                    }
+
+                    if !liveStreamThinking.isEmpty {
+                        ThinkingDisclosureCard(text: liveStreamThinking, isLive: true, initiallyExpanded: true)
+                    }
+
+                    if !liveStreamText.isEmpty {
+                        MarkdownContentView(
+                            text: liveStreamText,
+                            store: store,
+                            density: .compact,
+                            isStreaming: true
+                        )
+                        .equatable()
+                        .environment(\.nousFilePreviewContext, filePreviewContext)
+                    }
+                }
+                .padding(12)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .calmCard(cornerRadius: 13)
+                .id("sidechat-live-tail")
+            }
+
+            if includeLegacyAnchor {
+                Color.clear
+                    .frame(height: 1)
+                    .id("sidechat-bottom")
+                    .modifier(LegacyBottomPinFallbackModifier(scrollController: scrollController))
+            }
+        }
+        .padding(14)
+    }
+
+    @ViewBuilder
+    private func sidechatPaginationHeader(proxy: ScrollViewProxy) -> some View {
+        if hasMoreEarlierEvents {
+            VStack(spacing: 6) {
+                Color.clear
+                    .frame(height: 1)
+                    .modifier(LegacyTopPaginationSentinelModifier(
+                        scrollController: scrollController,
+                        canLoadMore: hasMoreEarlierEvents,
+                        isLoadingMore: isLoadingEarlierEvents
+                    ) {
+                        triggerLoadEarlierSidechatEvents(proxy: proxy, isManualTap: false)
+                    })
+
+                if historyLoadError != nil && !isLoadingEarlierEvents {
+                    HStack {
+                        Spacer()
+                        Button {
+                            triggerLoadEarlierSidechatEvents(proxy: proxy, isManualTap: true)
+                        } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: "arrow.clockwise")
+                                    .font(.caption2.weight(.semibold))
+                                Text(L10n.t("Load failed · Tap to retry", "加载失败 · 点击重试"))
+                                    .font(.caption.weight(.semibold))
+                                    .lineLimit(1)
+                            }
+                            .foregroundStyle(NousTheme.danger)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 7)
+                            .background(NousTheme.danger.opacity(0.12), in: Capsule())
+                        }
+                        .buttonStyle(CalmPressButtonStyle())
+                        .accessibilityIdentifier("sidechat-history-retry-button")
+                        Spacer()
+                    }
+                }
+
+                HStack {
+                    Spacer()
+                    Button {
+                        triggerLoadEarlierSidechatEvents(proxy: proxy, isManualTap: true)
+                    } label: {
+                        HStack(spacing: 6) {
+                            if isLoadingEarlierEvents {
+                                ProgressView().controlSize(.mini)
+                            } else {
+                                Image(systemName: "clock.arrow.circlepath")
+                                    .font(.caption2)
+                            }
+                            Text(
+                                isLoadingEarlierEvents
+                                    ? L10n.t("Loading earlier messages…", "正在加载更早的消息…")
+                                    : L10n.t("Load Earlier Messages", "加载更早的消息")
+                            )
+                            .font(.caption.weight(.semibold))
+                        }
+                        .foregroundStyle(NousTheme.inkSecondary)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 7)
+                        .background(NousTheme.surfaceElevated, in: Capsule())
+                    }
+                    .buttonStyle(CalmPressButtonStyle())
+                    .disabled(isLoadingEarlierEvents)
+                    .accessibilityIdentifier("sidechat-load-earlier-button")
+                    Spacer()
+                }
+            }
+            .padding(.top, 2)
+        } else if hasLoadedEarlierEvents && !timelineItems.isEmpty {
+            HStack(spacing: 8) {
+                Rectangle().fill(NousTheme.hairline).frame(height: 1)
+                Text(L10n.t("Beginning of side chat", "已到达旁聊起点"))
+                    .font(.caption2)
+                    .foregroundStyle(NousTheme.inkTertiary)
+                    .fixedSize()
+                Rectangle().fill(NousTheme.hairline).frame(height: 1)
+            }
+            .padding(.vertical, 4)
+            .accessibilityIdentifier("sidechat-beginning-cap")
+        }
+    }
+
+    private func triggerLoadEarlierSidechatEvents(proxy: ScrollViewProxy, isManualTap: Bool) {
+        guard let sid = selectedSidechatId,
+              hasMoreEarlierEvents,
+              !isLoadingEarlierEvents,
+              let earliestSeq = activePagination.earliestLoadedSeq,
+              earliestSeq > 1 else { return }
+
+        if isManualTap { Haptics.light() }
+        historyLoadError = nil
+
+        let anchorId = timelineItems.first?.id
+        let token = scrollController.beginPrependCapture(anchorId: anchorId)
+        isLoadingEarlierBySidechat[sid] = true
+
+        Task { @MainActor in
+            defer { isLoadingEarlierBySidechat[sid] = false }
+            do {
+                let res = try await store.fetchSidechatEvents(
+                    sidechatId: sid,
+                    beforeSeq: earliestSeq,
+                    turnsLimit: 10,
+                    maxEvents: 600
+                )
+                guard selectedSidechatId == sid else {
+                    var state = paginationBySidechat[sid] ?? SessionEventPaginationState()
+                    state.applyOlderPage(older: res.events, hasMore: res.hasMore)
+                    paginationBySidechat[sid] = state
+                    return
+                }
+
+                var state = paginationBySidechat[sid] ?? SessionEventPaginationState()
+                let merged = state.applyOlderPage(older: res.events, hasMore: res.hasMore)
+                paginationBySidechat[sid] = state
+
+                guard scrollController.prependToken == token else { return }
+
+                if merged.didPrepend {
+                    let canRestoreNearTop =
+                        scrollController.currentOffsetY < 320
+                        && !scrollController.isUserScrollingDown
+                        && !scrollController.isPinnedToBottom
+                    if canRestoreNearTop {
+                        if let anchorId {
+                            await Task.yield()
+                            guard scrollController.prependToken == token,
+                                  scrollController.currentOffsetY < 320,
+                                  !scrollController.isUserScrollingDown,
+                                  !scrollController.isPinnedToBottom else {
+                                scrollController.cancelPrependRestore()
+                                return
+                            }
+                            scrollController.cancelPrependRestore()
+                            var txn = Transaction()
+                            txn.disablesAnimations = true
+                            withTransaction(txn) {
+                                proxy.scrollTo(anchorId, anchor: .top)
+                            }
+                        } else if scrollController.heightBeforePrepend != nil {
+                            scrollController.prependReadyForRestore = true
+                            scrollController.pendingPrependAnchorId = nil
+                        } else {
+                            scrollController.cancelPrependRestore()
+                        }
+                    } else {
+                        scrollController.cancelPrependRestore()
+                    }
+                } else {
+                    scrollController.cancelPrependRestore()
+                }
+            } catch {
+                scrollController.cancelPrependRestore()
+                historyLoadError = error.localizedDescription
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func sidechatEventRow(_ ev: SessionEvent) -> some View {
+        switch ev.kind {
+        case "user_msg", "user_steer":
+            let rawText = ev.textContent ?? ""
+            let imageArtifacts = ev.artifacts.filter(\.isImage)
+            let fileArtifacts = ev.artifacts.filter { !$0.isImage }
+            let precomputed = PrecomputedUserRowData(
+                rawText: rawText,
+                systemEnvelope: nil,
+                parsedUserMessage: ChannelMessageParser.parse(
+                    rawText,
+                    sessionSource: "sidechat",
+                    isDelegationSession: false
+                ),
+                imageArtifacts: imageArtifacts,
+                fileArtifacts: fileArtifacts
+            )
+            UserMessageRowView(
+                event: ev,
+                precomputed: precomputed,
+                store: store,
+                isFindMatch: false,
+                isActiveFindMatch: false,
+                activeFindQuery: "",
+                compact: true,
+                onTapArtifact: { tapped in lightboxArtifact = tapped },
+                onSelectText: { _ in },
+                onRollback: nil
+            )
+            .equatable()
+
+        case "thinking":
+            if let text = ev.textContent?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty {
+                ThinkingDisclosureCard(text: text, isLive: false, initiallyExpanded: false)
+            }
+
+        case "assistant_final", "assistant_msg":
+            let rawText = ev.textContent ?? ""
+            let extracted = AssistantDirectiveParser.extractQuickReplyOptions(rawText)
+            let embeddedThinking = ev.payload["thinkingText"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let showEmbeddedThinking = (embeddedThinking?.isEmpty == false)
+                && !turnsWithDedicatedThinking.contains(ev.turnIndex)
+            let policyRejections = ev.payload["policyRejections"]?.arrayValue ?? []
+            let precomputed = PrecomputedAssistantRowData(
+                rawText: rawText,
+                displayMarkdown: extracted.cleanedMarkdown,
+                quickReplyOptions: [],
+                embeddedThinking: embeddedThinking,
+                showEmbeddedThinking: showEmbeddedThinking,
+                policyRejections: policyRejections
+            )
+            if !precomputed.displayMarkdown.isEmpty || !ev.artifacts.isEmpty || !policyRejections.isEmpty || showEmbeddedThinking {
+                AssistantMessageRowView(
+                    event: ev,
+                    precomputed: precomputed,
                     store: store,
-                    density: .regular
+                    botName: parentBot?.name ?? "Nous",
+                    botSeed: parentBot?.slug ?? parentSession?.botId ?? "nous",
+                    modelLabel: activeSidechat.map { $0.model.split(separator: "/").last.map(String.init) ?? $0.model },
+                    matchIndex: nil,
+                    totalFindMatches: 0,
+                    isFindMatch: false,
+                    isActiveFindMatch: false,
+                    isSessionReadOnly: true,
+                    density: .compact,
+                    showHeader: false,
+                    sidechatInsertAction: onInsertIntoMainComposer.map { handler in
+                        {
+                            let quote = formatConclusionForMainComposer(rawText)
+                            handler(quote)
+                            dismiss()
+                        }
+                    },
+                    useSidechatCompactFooter: true,
+                    onSendQuickReply: { _ in },
+                    onSelectText: {},
+                    onShareReply: {},
+                    onCopyFullTranscript: {},
+                    onShareFullTranscript: {}
                 )
                 .equatable()
                 .environment(\.nousFilePreviewContext, filePreviewContext)
-                .textSelection(.enabled)
-
-                Divider().overlay(NousTheme.hairline)
-                HStack(spacing: 8) {
-                    if let onInsertIntoMainComposer {
-                        Button {
-                            Haptics.medium()
-                            let quote = formatConclusionForMainComposer(text)
-                            onInsertIntoMainComposer(quote)
-                            dismiss()
-                        } label: {
-                            Label(
-                                L10n.t("Insert into Main Composer", "插入主会话输入框"),
-                                systemImage: "arrow.turn.up.left"
-                            )
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(NousTheme.accent)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 5)
-                            .background(NousTheme.accentSoft, in: Capsule())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityIdentifier("sidechat-insert-main-button")
-                    }
-
-                    Spacer()
-
-                    let isCopied = copiedEventId == ev.id
-                    Button {
-                        #if canImport(UIKit)
-                        UIPasteboard.general.string = TranscriptExporter.sanitizeSecrets(text)
-                        #endif
-                        Haptics.light()
-                        copiedEventId = ev.id
-                        Task { @MainActor in
-                            try? await Task.sleep(for: .seconds(1.5))
-                            if copiedEventId == ev.id {
-                                copiedEventId = nil
-                            }
-                        }
-                    } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: isCopied ? "checkmark" : "doc.on.doc")
-                                .font(.caption2.weight(.semibold))
-                            Text(isCopied ? L10n.t("Copied", "已复制") : L10n.t("Copy", "复制"))
-                                .font(.caption2.weight(.medium))
-                        }
-                        .foregroundStyle(isCopied ? NousTheme.ok : NousTheme.inkSecondary)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(L10n.t("Copy reply", "复制回复"))
-                    .accessibilityIdentifier("sidechat-copy-reply-\(ev.id)")
-                }
             }
-            .padding(12)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .calmCard(cornerRadius: 14)
+
+        case "error", "job_state":
+            if ev.kind == "error" || ev.isInterruptedUnknownJobState {
+                let hasFinalForTurn = activeEvents.contains {
+                    $0.turnIndex == ev.turnIndex && $0.kind == "assistant_final"
+                }
+                let preservedPartial = hasFinalForTurn ? nil : ev.partialText
+                ConversationErrorRowView(
+                    event: ev,
+                    preservedPartial: preservedPartial,
+                    store: store
+                )
+            }
+
+        case "cancelled":
+            HStack(spacing: 6) {
+                Image(systemName: "stop.circle")
+                    .font(.caption)
+                    .foregroundStyle(NousTheme.inkTertiary)
+                Text(L10n.t("Turn cancelled", "本轮生成已取消"))
+                    .font(.caption)
+                    .foregroundStyle(NousTheme.inkSecondary)
+            }
+            .padding(.horizontal, 11)
+            .padding(.vertical, 8)
+            .calmCard(cornerRadius: 11)
+
+        default:
+            EmptyView()
         }
     }
 
@@ -1540,12 +1762,25 @@ struct SideChatSheetView: View {
     }
 
     private func loadEventsAndTrackActiveTurn(sidechatId: String) async {
-        isLoadingEvents = true
+        let hadExisting = !(paginationBySidechat[sidechatId]?.events.isEmpty ?? true)
+        if !hadExisting {
+            isLoadingEvents = true
+        }
         do {
-            let res = try await store.fetchSidechatEvents(sidechatId: sidechatId)
+            let res = try await store.fetchSidechatEvents(
+                sidechatId: sidechatId,
+                turnsLimit: 10,
+                maxEvents: 600
+            )
             guard selectedSidechatId == sidechatId else { return }
-            applyEventsResponse(res, for: sidechatId)
+            applyEventsResponse(res, for: sidechatId, isInitialHydration: !hadExisting)
             isLoadingEvents = false
+            Task { @MainActor in
+                await Task.yield()
+                try? await Task.sleep(for: .milliseconds(80))
+                guard selectedSidechatId == sidechatId else { return }
+                scrollController.hasSettledInitialScroll = true
+            }
             if isResponseActive(res) {
                 startActiveTurnTracking(sidechatId: sidechatId)
             }
@@ -1556,19 +1791,33 @@ struct SideChatSheetView: View {
     }
 
     private func refreshSidechatEventsSnapshot(sidechatId: String) async {
-        guard let res = try? await store.fetchSidechatEvents(sidechatId: sidechatId),
-              selectedSidechatId == sidechatId else { return }
-        applyEventsResponse(res, for: sidechatId)
+        guard let res = try? await store.fetchSidechatEvents(
+            sidechatId: sidechatId,
+            turnsLimit: 10,
+            maxEvents: 600
+        ), selectedSidechatId == sidechatId else { return }
+        applyEventsResponse(res, for: sidechatId, isInitialHydration: false)
         if !isResponseActive(res) {
             stopActiveTurnTracking()
         }
     }
 
-    private func applyEventsResponse(_ res: SessionEventsResponse, for sidechatId: String) {
-        activeEvents = MultiHubStore.mergeSessionEvents(existing: [], incoming: res.events)
+    private func applyEventsResponse(
+        _ res: SessionEventsResponse,
+        for sidechatId: String,
+        isInitialHydration: Bool = false
+    ) {
+        var state = paginationBySidechat[sidechatId] ?? SessionEventPaginationState()
+        let result = state.applyInitialOrRefresh(incoming: res.events, hasMore: res.hasMore)
+        paginationBySidechat[sidechatId] = state
         polledLiveText = res.liveText ?? ""
         polledLiveThinking = res.liveThinking ?? ""
         updateSidechatStatus(sidechatId: sidechatId, status: res.session?.status)
+        if isInitialHydration {
+            scrollController.requestScrollToBottom(animated: false)
+        } else if result.didAppendNewerTail {
+            scrollController.requestScrollToBottomIfPinned(animated: !reduceMotion)
+        }
     }
 
     private func isResponseActive(_ res: SessionEventsResponse) -> Bool {
@@ -1589,10 +1838,14 @@ struct SideChatSheetView: View {
                 guard !Task.isCancelled, selectedSidechatId == sidechatId else { return }
 
                 do {
-                    let res = try await store.fetchSidechatEvents(sidechatId: sidechatId)
+                    let res = try await store.fetchSidechatEvents(
+                        sidechatId: sidechatId,
+                        turnsLimit: 10,
+                        maxEvents: 600
+                    )
                     guard !Task.isCancelled, selectedSidechatId == sidechatId else { return }
                     consecutiveErrors = 0
-                    applyEventsResponse(res, for: sidechatId)
+                    applyEventsResponse(res, for: sidechatId, isInitialHydration: false)
                     if !isResponseActive(res) && liveStreamText.isEmpty && liveStreamThinking.isEmpty {
                         return
                     }
@@ -1639,7 +1892,10 @@ struct SideChatSheetView: View {
                     text: prompt,
                     artifacts: refs
                 )
-                activeEvents.append(optimistic)
+                var state = paginationBySidechat[existingId] ?? SessionEventPaginationState()
+                state.appendOptimistic(optimistic)
+                paginationBySidechat[existingId] = state
+                scrollController.requestScrollToBottom(animated: !reduceMotion)
                 _ = try await store.sendSidechatTurn(sidechatId: existingId, prompt: prompt, artifacts: refs)
                 updateSidechatStatus(sidechatId: existingId, status: "running")
                 startActiveTurnTracking(sidechatId: existingId)
@@ -1669,7 +1925,10 @@ struct SideChatSheetView: View {
                         text: prompt,
                         artifacts: refs
                     )
-                    activeEvents.append(optimistic)
+                    var state = paginationBySidechat[detail.sidechat.id] ?? SessionEventPaginationState()
+                    state.appendOptimistic(optimistic)
+                    paginationBySidechat[detail.sidechat.id] = state
+                    scrollController.requestScrollToBottom(animated: !reduceMotion)
                 }
             }
         } catch {
@@ -1776,6 +2035,8 @@ struct SideChatSheetView: View {
         do {
             try await store.deleteSidechat(sidechatId: sc.id)
             sidechats.removeAll(where: { $0.id == sc.id })
+            paginationBySidechat.removeValue(forKey: sc.id)
+            isLoadingEarlierBySidechat.removeValue(forKey: sc.id)
             if selectedSidechatId == sc.id {
                 selectedSidechatId = openSidechats.first?.id
             }

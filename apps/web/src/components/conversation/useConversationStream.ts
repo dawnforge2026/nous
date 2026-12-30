@@ -23,10 +23,17 @@ import {
   computeContextWaterLevel,
   formatRolloverBadge,
 } from "../../lib/rollover-chains.js";
+import { isSessionTurnActive } from "../../lib/rollback-ux.js";
 import {
-  isSessionTurnActive,
-  mergeReloadedSessionEvents,
-} from "../../lib/rollback-ux.js";
+  computePrependRestoredScrollTop,
+  mergeHydratedDurableEvents,
+  mergePrependedSessionPage,
+  mergeSessionTailPage,
+} from "./session-event-pagination.js";
+export {
+  computePrependRestoredScrollTop,
+  mergeHydratedDurableEvents,
+} from "./session-event-pagination.js";
 import {
   captureScrollAnchorFromContainer,
   computeRestoredScrollTop,
@@ -480,73 +487,11 @@ export function shouldAutoFollowScroll(params: {
   return true;
 }
 
-/**
- * Pure scroll-offset restoration helper when prepending earlier history or prior generations.
- * Never snaps an idle or upward-reading user back to the bottom.
- */
-export function computePrependRestoredScrollTop(params: {
-  prevScrollHeight: number;
-  prevScrollTop: number;
-  nextScrollHeight: number;
-  stickToBottom: boolean;
-  isRunning: boolean;
-  userLockedReading: boolean;
-  userAtBottom: boolean;
-}): number {
-  if (params.stickToBottom && params.isRunning && !params.userLockedReading && params.userAtBottom) {
-    return params.nextScrollHeight;
-  }
-  const delta = params.nextScrollHeight - params.prevScrollHeight;
-  return delta > 0 ? params.prevScrollTop + delta : params.prevScrollTop;
-}
-
 export interface RetainedLiveSnapshot {
   sessionId: string;
   turnIndex: number | null;
   text: string;
   thinking: string;
-}
-
-/**
- * Merges directly hydrated WS terminal durable events (`assistant_final`, `usage`, `error`,
- * `cancelled`) on top of server-fetched `events` for `activeStreamSessionId`.
- * - Preserves exact array reference when nothing needs merging (zero idle churn).
- * - Deduplicates by `seq` and `eventId`, giving server-fetched records precedence once HTTP catches up.
- * - Ignores hydrated events whose `seq <= maxServerSeq` so rolled-back/superseded turns are never re-injected.
- */
-export function mergeHydratedDurableEvents(
-  serverEvents: readonly DurableEventRecord[],
-  hydratedEvents: readonly DurableEventRecord[] | undefined,
-  activeStreamSessionId: string,
-): DurableEventRecord[] {
-  if (!hydratedEvents || hydratedEvents.length === 0) {
-    return serverEvents as DurableEventRecord[];
-  }
-  const seenSeq = new Set<number>();
-  const seenEventId = new Set<string>();
-  let maxServerSeq = -1;
-  for (const evt of serverEvents) {
-    seenSeq.add(evt.seq);
-    seenEventId.add(evt.eventId);
-    if (evt.seq > maxServerSeq) {
-      maxServerSeq = evt.seq;
-    }
-  }
-  const toAddBySeq = new Map<number, DurableEventRecord>();
-  const addedEventIds = new Set<string>();
-  for (const evt of hydratedEvents) {
-    if (evt.sessionId !== activeStreamSessionId) continue;
-    if (evt.seq <= maxServerSeq) continue;
-    if (seenSeq.has(evt.seq) || seenEventId.has(evt.eventId) || addedEventIds.has(evt.eventId)) {
-      continue;
-    }
-    toAddBySeq.set(evt.seq, evt);
-    addedEventIds.add(evt.eventId);
-  }
-  if (toAddBySeq.size === 0) {
-    return serverEvents as DurableEventRecord[];
-  }
-  return [...serverEvents, ...toAddBySeq.values()].sort((a, b) => a.seq - b.seq);
 }
 
 export interface TurnSettlementSnapshot {
@@ -1342,22 +1287,34 @@ export function useConversationStream({
         eventsFetchAbortRef.current = null;
       }
       const incoming = res.events ?? [];
-      const preMerge = mergeReloadedSessionEvents(
-        eventsRef.current,
+      const preMerge = mergeSessionTailPage(
+        {
+          events: eventsRef.current,
+          hasMore: hasMoreEvents,
+          loadedEarlier: loadedEarlierRef.current,
+        },
         incoming,
-        loadedEarlierRef.current,
+        Boolean(res.hasMore),
       );
       if (preMerge.resetLoadedEarlier) {
         loadedEarlierRef.current = false;
       }
-      let nextMergedEvents = preMerge.events;
+      let nextMergedEvents = preMerge.state.events;
       setEvents((prev) => {
-        const merged = mergeReloadedSessionEvents(prev, incoming, loadedEarlierRef.current);
+        const merged = mergeSessionTailPage(
+          {
+            events: prev,
+            hasMore: hasMoreEvents,
+            loadedEarlier: loadedEarlierRef.current,
+          },
+          incoming,
+          Boolean(res.hasMore),
+        );
         if (merged.resetLoadedEarlier) {
           loadedEarlierRef.current = false;
         }
-        nextMergedEvents = merged.events;
-        return merged.events;
+        nextMergedEvents = merged.state.events;
+        return merged.state.events;
       });
       let nextSummaries = subagentSummariesRef.current;
       if (Array.isArray(res.subagentSummaries)) {
@@ -1377,10 +1334,7 @@ export function useConversationStream({
           return [...map.values()];
         });
       }
-      const nextHasMore =
-        !loadedEarlierRef.current || preMerge.resetLoadedEarlier
-          ? Boolean(res.hasMore)
-          : hasMoreEvents;
+      const nextHasMore = preMerge.state.hasMore;
       if (!loadedEarlierRef.current || preMerge.resetLoadedEarlier) {
         setHasMoreEvents(Boolean(res.hasMore));
       }
@@ -1570,13 +1524,16 @@ export function useConversationStream({
       }
       loadedEarlierRef.current = true;
       let mergedEventsSnapshot = eventsRef.current;
+      let nextHasMore = false;
       setEvents((prev) => {
-        if (older.length === 0) return prev;
-        const bySeq = new Map<number, DurableEventRecord>();
-        for (const e of older) bySeq.set(e.seq, e);
-        for (const e of prev) bySeq.set(e.seq, e);
-        mergedEventsSnapshot = [...bySeq.values()].sort((a, b) => a.seq - b.seq);
-        return mergedEventsSnapshot;
+        const prepended = mergePrependedSessionPage(
+          { events: prev, hasMore: hasMoreEvents, loadedEarlier: true },
+          older,
+          Boolean(res.hasMore),
+        );
+        mergedEventsSnapshot = prepended.state.events;
+        nextHasMore = prepended.state.hasMore;
+        return prepended.state.events;
       });
       let mergedSummariesSnapshot = subagentSummariesRef.current;
       if (Array.isArray(res.subagentSummaries) && res.subagentSummaries.length > 0) {
@@ -1586,7 +1543,6 @@ export function useConversationStream({
         mergedSummariesSnapshot = [...byKey.values()];
         setSubagentSummaries(mergedSummariesSnapshot);
       }
-      const nextHasMore = Boolean(res.hasMore) && older.length > 0;
       setHasMoreEvents(nextHasMore);
       setCachedSessionEvents(hubUrl, activeStreamSessionIdRef.current, {
         events: mergedEventsSnapshot,

@@ -14,7 +14,6 @@ import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
 import * as Popover from "@radix-ui/react-popover";
 import { toast } from "sonner";
 import {
-  AlertTriangle,
   ArrowDown,
   ArrowDownLeft,
   ArrowUp,
@@ -25,7 +24,6 @@ import {
   Clock,
   Copy,
   History,
-  Info,
   Loader2,
   MessagesSquare,
   Mic,
@@ -36,11 +34,9 @@ import {
   RefreshCw,
   RotateCcw,
   Shield,
-  ShieldAlert,
   Sparkles,
   Square,
   Trash2,
-  Wrench,
   X,
   Zap,
 } from "lucide-react";
@@ -48,6 +44,7 @@ import "../../styles/sidechat-v2.css";
 import {
   createSidechat,
   deleteSidechat,
+  fetchSessionEvents,
   fetchSidechats,
   hubFetch,
   inferClientUploadMimeType,
@@ -64,7 +61,6 @@ import {
 } from "../../lib/api.js";
 import {
   buildConversationTimeline,
-  formatPolicyRejectionLabel,
   type ConversationTurn,
 } from "../../lib/chat-stream.js";
 import { resolveScrollBottomPillState } from "../../lib/conversation-session-cache.js";
@@ -121,6 +117,30 @@ import {
   PROGRAMMATIC_SCROLL_GUARD_MS,
   resolveScrollLockStateOnScroll,
 } from "../conversation/useConversationStream.js";
+import {
+  computePrependRestoredScrollTop,
+  EMPTY_SESSION_EVENT_PAGE_STATE,
+  getEarliestEventSeq,
+  getLatestEventSeq,
+  mergeHydratedDurableEvents,
+  mergePrependedSessionPage,
+  mergeSessionTailPage,
+  shouldAutoLoadEarlierOnScroll,
+  SIDECHAT_INITIAL_TURNS_LIMIT,
+  SIDECHAT_MAX_EVENTS_PER_PAGE,
+  SIDECHAT_PAGE_TURNS_LIMIT,
+  type SessionEventPageState,
+} from "../conversation/session-event-pagination.js";
+import { ThinkingBlock } from "../conversation/ToolTimelineGroup.js";
+import {
+  resolveTurnRenderDiagnostics,
+  TurnCancelledNotice,
+  TurnCompactToolList,
+  TurnEmptyDiagnosticCard,
+  TurnErrorBanner,
+  TurnPolicyInlineNotice,
+  TurnPreservedPartialCard,
+} from "../conversation/TurnDiagnosticsPrimitives.js";
 import {
   getVoiceDictationErrorMessage,
   insertVoiceTextAtCursor,
@@ -318,43 +338,24 @@ export function SidechatTurnItem({
   onOpenWebPreview,
   linkContext,
 }: SidechatTurnItemProps) {
-  const [toolsExpanded, setToolsExpanded] = useState(false);
   const [copiedPartial, setCopiedPartial] = useState(false);
   const [copiedFinal, setCopiedFinal] = useState(false);
   const rawUserText = turn.userEvent?.text ?? "";
   const userArtifacts = turn.userEvent?.artifacts ?? [];
   const parsedUser = useMemo(() => splitStoredUserCitations(rawUserText), [rawUserText]);
 
-  const policyRejections = turn.assistantFinal?.policyRejections ?? [];
   const finalText = turn.assistantFinal?.finalText ?? "";
   const hasSettledFinalText = finalText.trim().length > 0;
-  const preservedPartialText =
-    !isStreaming &&
-    !turn.assistantFinal &&
-    turn.error?.partialText &&
-    turn.error.partialText.trim().length > 0
-      ? turn.error.partialText
-      : null;
-  const hasSettledFinalArtifacts = Boolean(turn.assistantFinal?.artifacts?.length);
-  const hasErroredTools = turn.tools.some((t) => Boolean(t.isError) || t.status === "error");
-  const isEmptySettledFinal = Boolean(
-    !isStreaming &&
-      turn.assistantFinal &&
-      !hasSettledFinalText &&
-      !hasSettledFinalArtifacts &&
-      !turn.error &&
-      !turn.cancelled,
-  );
-  const emptyDiagnosticKind: "policy_rejection" | "tool_error" | "empty" =
-    policyRejections.length > 0
-      ? "policy_rejection"
-      : hasErroredTools
-        ? "tool_error"
-        : "empty";
-
-  const hasL0Denial = policyRejections.some((r) => {
-    const code = r.reason.trim().toLowerCase();
-    return code === "l0_write_or_exec_denied" || code === "l0_write_denied";
+  const {
+    policyRejections,
+    hasSettledFinalArtifacts,
+    isEmptySettledFinal,
+    emptyDiagnosticKind,
+    preservedPartialText,
+    hasL0Denial,
+  } = resolveTurnRenderDiagnostics(turn, {
+    isStreaming,
+    hasSettledFinalText,
   });
   const canOfferEnableCanRun = Boolean(hasL0Denial && !parentIsReadOnly && !canRun);
 
@@ -376,7 +377,7 @@ export function SidechatTurnItem({
   );
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+    <div data-turn-index={turn.turnIndex} style={{ display: "flex", flexDirection: "column", gap: 8 }}>
       {(rawUserText || userArtifacts.length > 0) && (
         <div className="sidechat-msg-user-wrap">
           {parsedUser.citations.length > 0 && (
@@ -406,118 +407,41 @@ export function SidechatTurnItem({
 
       {hasAssistantSection && (
         <div className="sidechat-msg-assistant">
-          {turn.tools.length > 0 && (
-            <div>
-              <button
-                type="button"
-                data-testid={`sidechat-tool-pill-${turn.turnIndex}`}
-                data-tone={toolSummary.tone}
-                className={
-                  toolSummary.tone === "warn"
-                    ? "sidechat-tool-pill sidechat-tool-pill--warn"
-                    : "sidechat-tool-pill"
-                }
-                onClick={() => setToolsExpanded((v) => !v)}
-              >
-                {toolSummary.tone === "warn" ? <ShieldAlert size={11} /> : <Wrench size={11} />}
-                <span>{toolSummary.label}</span>
-                {toolsExpanded ? <ChevronUp size={11} /> : <ChevronDown size={11} />}
-              </button>
-              {toolsExpanded && (
-                <div className="sidechat-tool-list" data-testid={`sidechat-tool-list-${turn.turnIndex}`}>
-                  {turn.tools.map((tool) => {
-                    const isToolError = Boolean(tool.isError) || tool.status === "error";
-                    const isToolRunning = tool.status === "running";
-                    const statusText = isToolRunning
-                      ? "进行中"
-                      : isToolError
-                        ? "被拦截/失败"
-                        : tool.status === "cancelled"
-                          ? "已取消"
-                          : "完成";
-                    const errorSnippet =
-                      isToolError && tool.output?.trim()
-                        ? tool.output.trim().slice(0, 280)
-                        : "";
-                    return (
-                      <div
-                        key={tool.callId}
-                        data-testid={`sidechat-tool-row-${tool.callId}`}
-                        data-status={isToolError ? "error" : tool.status}
-                        className={
-                          isToolError
-                            ? "sidechat-tool-row sidechat-tool-row--error"
-                            : "sidechat-tool-row"
-                        }
-                      >
-                        <div className="sidechat-tool-row-head">
-                          <span className="sidechat-tool-status-badge" data-status={isToolError ? "error" : tool.status}>
-                            {isToolRunning ? (
-                              <Loader2 size={10} className="nous-spin" />
-                            ) : isToolError ? (
-                              <AlertTriangle size={10} />
-                            ) : (
-                              <Check size={10} />
-                            )}
-                            <span>{statusText}</span>
-                          </span>
-                          <span className="mono sidechat-tool-name">{tool.label}</span>
-                          {tool.detail && (
-                            <span className="sidechat-tool-detail" title={tool.detail}>
-                              {tool.detail.slice(0, 140)}
-                            </span>
-                          )}
-                        </div>
-                        {errorSnippet && (
-                          <div className="mono sidechat-tool-error-output">{errorSnippet}</div>
-                        )}
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
-            </div>
+          {turn.thinkingText && turn.thinkingText.trim().length > 0 && (
+            <ThinkingBlock text={turn.thinkingText} />
           )}
+
+          <TurnCompactToolList
+            turnIndex={turn.turnIndex}
+            tools={turn.tools}
+            summaryLabel={toolSummary.label}
+            summaryTone={toolSummary.tone}
+          />
 
           {/* Non-empty reply with policy rejections: compact inline warning so denials are never swallowed */}
           {hasSettledFinalText && policyRejections.length > 0 && (
-            <div
-              className="sidechat-policy-inline-notice"
-              data-testid="sidechat-policy-inline-notice"
-            >
-              <div className="sidechat-policy-inline-head">
-                <ShieldAlert size={12} style={{ flexShrink: 0 }} />
-                <span>本轮有 {policyRejections.length} 次工具调用触发安全策略拦截</span>
-              </div>
-              <div className="sidechat-policy-inline-list">
-                {policyRejections.map((rej, idx) => (
-                  <div
-                    key={`${rej.reason}_${rej.timestamp ?? idx}_${idx}`}
-                    data-testid="sidechat-policy-rejection-item"
-                    className="sidechat-policy-inline-item"
-                  >
-                    <span style={{ fontWeight: 600 }}>{formatPolicyRejectionLabel(rej.reason)}</span>
-                    <span className="mono sidechat-policy-code">{rej.reason}</span>
-                    {rej.toolName && <span className="mono">· {rej.toolName}</span>}
-                    {rej.summary && <span className="mono sidechat-policy-summary">{rej.summary}</span>}
+            <TurnPolicyInlineNotice
+              policyRejections={policyRejections}
+              variant="compact"
+              noticeTestId="sidechat-policy-inline-notice"
+              itemTestId="sidechat-policy-rejection-item"
+              actions={
+                canOfferEnableCanRun && onEnableCanRun ? (
+                  <div className="sidechat-diagnostic-actions">
+                    <button
+                      type="button"
+                      data-testid="sidechat-enable-can-run-btn"
+                      className="sidechat-diagnostic-btn"
+                      disabled={busyAction}
+                      onClick={onEnableCanRun}
+                    >
+                      <Shield size={11} />
+                      <span>开启「L1 自动」</span>
+                    </button>
                   </div>
-                ))}
-              </div>
-              {canOfferEnableCanRun && onEnableCanRun && (
-                <div className="sidechat-diagnostic-actions">
-                  <button
-                    type="button"
-                    data-testid="sidechat-enable-can-run-btn"
-                    className="sidechat-diagnostic-btn"
-                    disabled={busyAction}
-                    onClick={onEnableCanRun}
-                  >
-                    <Shield size={11} />
-                    <span>开启「L1 自动」</span>
-                  </button>
-                </div>
-              )}
-            </div>
+                ) : undefined
+              }
+            />
           )}
 
           {hasSettledFinalText && (
@@ -569,164 +493,103 @@ export function SidechatTurnItem({
             </>
           )}
 
-          {/* Empty settled turn diagnostic card (aligned with TurnBlock Wave 3.8) */}
+          {hasSettledFinalArtifacts && turn.assistantFinal?.artifacts && (
+            <ArtifactGallery
+              artifacts={turn.assistantFinal.artifacts}
+              hubUrl={hubUrl}
+              align="start"
+              compact={true}
+            />
+          )}
+
+          {/* Empty settled turn diagnostic card (shared with TurnBlock) */}
           {isEmptySettledFinal && (
-            <div
-              data-testid="sidechat-empty-diagnostic-card"
-              data-diagnostic-kind={emptyDiagnosticKind}
-              className={
-                emptyDiagnosticKind === "empty"
-                  ? "sidechat-diagnostic-card"
-                  : "sidechat-diagnostic-card sidechat-diagnostic-card--warn"
-              }
-            >
-              {emptyDiagnosticKind === "policy_rejection" ? (
-                <>
-                  <div className="sidechat-diagnostic-title sidechat-diagnostic-title--warn">
-                    <ShieldAlert size={13} style={{ flexShrink: 0 }} />
-                    <span>触发安全策略拦截，本轮提前结束且未返回正文回复</span>
-                  </div>
-                  <div className="sidechat-diagnostic-list">
-                    {policyRejections.map((rej, idx) => (
-                      <div
-                        key={`${rej.reason}_${rej.timestamp ?? idx}_${idx}`}
-                        data-testid="sidechat-policy-rejection-item"
-                        className="sidechat-diagnostic-item"
+            <TurnEmptyDiagnosticCard
+              kind={emptyDiagnosticKind}
+              policyRejections={policyRejections}
+              stopReason={turn.assistantFinal?.stopReason}
+              variant="compact"
+              testId="sidechat-empty-diagnostic-card"
+              policyItemTestId="sidechat-policy-rejection-item"
+              policyFooter={
+                canOfferEnableCanRun ? (
+                  <div className="sidechat-diagnostic-actions">
+                    {rawUserText && onEnableCanRunAndRetry && (
+                      <button
+                        type="button"
+                        data-testid="sidechat-enable-can-run-retry-btn"
+                        className="sidechat-diagnostic-btn sidechat-diagnostic-btn--primary"
+                        disabled={busyAction}
+                        onClick={() => onEnableCanRunAndRetry(rawUserText)}
                       >
-                        <div className="sidechat-diagnostic-item-head">
-                          <span style={{ fontWeight: 600, color: "var(--text-primary)" }}>
-                            {formatPolicyRejectionLabel(rej.reason)}
-                          </span>
-                          <span className="mono sidechat-policy-code">{rej.reason}</span>
-                          {rej.toolName && (
-                            <span className="mono" style={{ fontSize: 10.5, color: "var(--text-muted)" }}>
-                              · {rej.toolName}
-                            </span>
-                          )}
-                        </div>
-                        {rej.summary && (
-                          <div className="mono sidechat-policy-summary">{rej.summary}</div>
-                        )}
-                        {rej.matchedPath && (
-                          <div className="mono" style={{ fontSize: 10.5, color: "var(--text-muted)", wordBreak: "break-all" }}>
-                            受保护路径：{rej.matchedPath}
-                          </div>
-                        )}
-                      </div>
-                    ))}
+                        <RefreshCw size={11} />
+                        <span>开启「L1 自动」并重试</span>
+                      </button>
+                    )}
+                    {onEnableCanRun && (
+                      <button
+                        type="button"
+                        data-testid="sidechat-enable-can-run-btn"
+                        className="sidechat-diagnostic-btn"
+                        disabled={busyAction}
+                        onClick={onEnableCanRun}
+                      >
+                        <Shield size={11} />
+                        <span>开启「L1 自动」</span>
+                      </button>
+                    )}
                   </div>
-                  {canOfferEnableCanRun ? (
-                    <div className="sidechat-diagnostic-actions">
-                      {rawUserText && onEnableCanRunAndRetry && (
-                        <button
-                          type="button"
-                          data-testid="sidechat-enable-can-run-retry-btn"
-                          className="sidechat-diagnostic-btn sidechat-diagnostic-btn--primary"
-                          disabled={busyAction}
-                          onClick={() => onEnableCanRunAndRetry(rawUserText)}
-                        >
-                          <RefreshCw size={11} />
-                          <span>开启「L1 自动」并重试</span>
-                        </button>
-                      )}
-                      {onEnableCanRun && (
-                        <button
-                          type="button"
-                          data-testid="sidechat-enable-can-run-btn"
-                          className="sidechat-diagnostic-btn"
-                          disabled={busyAction}
-                          onClick={onEnableCanRun}
-                        >
-                          <Shield size={11} />
-                          <span>开启「L1 自动」</span>
-                        </button>
-                      )}
-                    </div>
-                  ) : hasL0Denial && parentIsReadOnly ? (
-                    <div className="sidechat-diagnostic-hint">
-                      主会话为只读权限（L0），旁聊不可开启命令执行；可改为结合主会话记录直接提问。
-                    </div>
-                  ) : (
-                    <div className="sidechat-diagnostic-hint">
-                      可展开上方工具记录查看拦截详情，或调整提问后重试。
-                    </div>
-                  )}
-                </>
-              ) : emptyDiagnosticKind === "tool_error" ? (
-                <>
-                  <div className="sidechat-diagnostic-title sidechat-diagnostic-title--warn">
-                    <AlertTriangle size={13} style={{ flexShrink: 0 }} />
-                    <span>本轮因工具执行报错提前结束，未返回正文回复</span>
-                  </div>
+                ) : hasL0Denial && parentIsReadOnly ? (
                   <div className="sidechat-diagnostic-hint">
-                    可展开上方工具记录查看报错详情，或重新发送提问。
+                    主会话为只读权限（L0），旁聊不可开启命令执行；可改为结合主会话记录直接提问。
                   </div>
-                </>
-              ) : (
-                <div className="sidechat-diagnostic-title">
-                  <Info size={13} style={{ flexShrink: 0 }} />
-                  <span>本轮执行已结束，未返回正文内容</span>
-                  {turn.assistantFinal?.stopReason && (
-                    <span className="mono sidechat-policy-code">
-                      {turn.assistantFinal.stopReason}
-                    </span>
-                  )}
-                </div>
-              )}
-            </div>
+                ) : (
+                  <div className="sidechat-diagnostic-hint">
+                    可展开上方工具记录查看拦截详情，或调整提问后重试。
+                  </div>
+                )
+              }
+            />
           )}
 
           {preservedPartialText && (
-            <div
-              className="sidechat-partial-output-box"
-              data-testid="sidechat-error-partial-text"
-            >
-              <div className="sidechat-partial-output-head">
-                <span className="sidechat-partial-output-badge">
-                  <AlertTriangle size={11} style={{ flexShrink: 0 }} />
-                  <span>异常中断前已输出内容（部分回复）</span>
-                </span>
-                <button
-                  type="button"
-                  data-testid="sidechat-copy-partial-text-btn"
-                  className="sidechat-msg-action-btn"
-                  onClick={() => {
-                    void copyTextToClipboard(preservedPartialText).then((ok) => {
-                      if (ok) {
-                        setCopiedPartial(true);
-                        window.setTimeout(() => setCopiedPartial(false), 1500);
-                      }
-                    });
-                  }}
-                >
-                  {copiedPartial ? <Check size={11} /> : <Copy size={11} />}
-                  <span>{copiedPartial ? "已复制" : "复制"}</span>
-                </button>
-              </div>
-              <MarkdownRenderer
-                content={preservedPartialText}
-                eventId={`sidechat_partial_${turn.turnIndex}`}
-                theme={theme}
-                onFileClick={onOpenFile}
-                onWebPreviewClick={onOpenWebPreview}
-                linkContext={linkContext}
-              />
-            </div>
+            <TurnPreservedPartialCard
+              partialText={preservedPartialText}
+              eventId={`sidechat_partial_${turn.turnIndex}`}
+              theme={theme}
+              variant="compact"
+              testId="sidechat-error-partial-text"
+              copyBtnTestId="sidechat-copy-partial-text-btn"
+              copied={copiedPartial}
+              onCopy={() => {
+                void copyTextToClipboard(preservedPartialText).then((ok) => {
+                  if (ok) {
+                    setCopiedPartial(true);
+                    window.setTimeout(() => setCopiedPartial(false), 1500);
+                  }
+                });
+              }}
+              onOpenFile={onOpenFile}
+              onOpenWebPreview={onOpenWebPreview}
+              linkContext={linkContext}
+            />
           )}
 
           {turn.error && (
-            <div className="sidechat-error-box" data-testid="sidechat-error-box">
-              {turn.error.message || turn.error.code || "旁聊执行失败"}
-            </div>
+            <TurnErrorBanner
+              code={turn.error.code}
+              message={turn.error.message}
+              fallbackMessage="旁聊执行失败"
+              variant="compact"
+              testId="sidechat-error-box"
+            />
           )}
 
           {turn.cancelled && !turn.error && !hasSettledFinalText && !isEmptySettledFinal && (
-            <div className="sidechat-diagnostic-card" data-testid="sidechat-cancelled-card">
-              <div className="sidechat-diagnostic-title">
-                <Info size={13} style={{ flexShrink: 0 }} />
-                <span>本轮生成已取消</span>
-              </div>
-            </div>
+            <TurnCancelledNotice
+              variant="compact"
+              testId="sidechat-cancelled-card"
+            />
           )}
         </div>
       )}
@@ -771,8 +634,29 @@ function InspectorSidechatPaneInner({
     () => savedSidechatState?.sidechatShowDraftTab ?? true,
   );
   const [unreadIds, setUnreadIds] = useState<Set<string>>(() => new Set());
-  const [eventsBySidechat, setEventsBySidechat] = useState<Record<string, DurableEventRecord[]>>({});
+  const [eventPagesBySidechat, setEventPagesBySidechat] = useState<
+    Record<string, SessionEventPageState>
+  >({});
+  const eventPagesBySidechatRef = useRef<Record<string, SessionEventPageState>>(eventPagesBySidechat);
+  eventPagesBySidechatRef.current = eventPagesBySidechat;
   const [loadingEvents, setLoadingEvents] = useState(false);
+  const [loadingEarlierBySidechat, setLoadingEarlierBySidechat] = useState<Record<string, boolean>>({});
+  const loadingEarlierBySidechatRef = useRef<Record<string, boolean>>(loadingEarlierBySidechat);
+  loadingEarlierBySidechatRef.current = loadingEarlierBySidechat;
+  const sidechatPrependAnchorRef = useRef<{
+    sidechatId: string;
+    prevScrollHeight: number;
+    prevScrollTop: number;
+  } | null>(null);
+  const sidechatPrevScrollTopRef = useRef<number>(0);
+  const sidechatLastScrollHeightRef = useRef<number>(0);
+  const sidechatLastClientHeightRef = useRef<number>(0);
+  const sidechatHasScrolledAwayFromTopRef = useRef<boolean>(false);
+  const sidechatLastUpwardIntentAtRef = useRef<number>(0);
+  const sidechatAutoTopLoadCooldownAtRef = useRef<number>(0);
+  const sidechatSeenMaxSeqRef = useRef<number>(0);
+  const sidechatIsStreamingRef = useRef<boolean>(false);
+  const sidechatHasOptimisticRef = useRef<boolean>(false);
   const [optimisticUserText, setOptimisticUserText] = useState<{
     sidechatId: string;
     text: string;
@@ -1140,7 +1024,6 @@ function InspectorSidechatPaneInner({
   const sidechatLastUserIntentAtRef = useRef(0);
   const sidechatProgrammaticGuardUntilRef = useRef(0);
   const sidechatScrollbarDraggingRef = useRef(false);
-  const sidechatSeenTurnsRef = useRef(0);
   const [showSidechatScrollBottomBtn, setShowSidechatScrollBottomBtn] = useState(false);
   const [sidechatHasNewReply, setSidechatHasNewReply] = useState(false);
 
@@ -1193,6 +1076,9 @@ function InspectorSidechatPaneInner({
       setActiveTabId(saved?.sidechatActiveTabId ?? DRAFT_TAB_ID);
       setShowDraftTab(saved?.sidechatShowDraftTab ?? true);
       setUnreadIds(new Set());
+      setEventPagesBySidechat({});
+      setLoadingEarlierBySidechat({});
+      sidechatPrependAnchorRef.current = null;
       setLoadedSidechatsSessionId(null);
       setHydratedParentSessionId(parentSessionId);
     }
@@ -1277,14 +1163,23 @@ function InspectorSidechatPaneInner({
   const loadEventsForSidechat = useCallback(
     async (sidechatId: string) => {
       if (!hubUrl || !sidechatId || sidechatId === DRAFT_TAB_ID) return;
-      setLoadingEvents(true);
+      const hasExisting = (eventPagesBySidechatRef.current[sidechatId]?.events.length ?? 0) > 0;
+      if (!hasExisting) {
+        setLoadingEvents(true);
+      }
       try {
-        const res = await hubFetch<{ events?: DurableEventRecord[]; session?: SidechatSummary }>(
-          hubUrl,
-          `/api/v1/sessions/${encodeURIComponent(sidechatId)}/events?tail=120`,
-        );
+        const res = await fetchSessionEvents(hubUrl, sidechatId, {
+          turnsLimit: SIDECHAT_INITIAL_TURNS_LIMIT,
+          maxEvents: SIDECHAT_MAX_EVENTS_PER_PAGE,
+        });
         if (Array.isArray(res.events)) {
-          setEventsBySidechat((prev) => ({ ...prev, [sidechatId]: res.events! }));
+          const incoming = res.events;
+          const incomingHasMore = Boolean(res.hasMore);
+          setEventPagesBySidechat((prev) => {
+            const current = prev[sidechatId] ?? EMPTY_SESSION_EVENT_PAGE_STATE;
+            const merged = mergeSessionTailPage(current, incoming, incomingHasMore);
+            return { ...prev, [sidechatId]: merged.state };
+          });
           setOptimisticUserText((prev) => (prev?.sidechatId === sidechatId ? null : prev));
         }
         if (res.session?.status) {
@@ -1297,6 +1192,66 @@ function InspectorSidechatPaneInner({
         // ignore transient error
       } finally {
         setLoadingEvents(false);
+      }
+    },
+    [hubUrl],
+  );
+
+  const loadEarlierEventsForSidechat = useCallback(
+    async (sidechatId: string) => {
+      if (!hubUrl || !sidechatId || sidechatId === DRAFT_TAB_ID) return;
+      if (loadingEarlierBySidechatRef.current[sidechatId]) return;
+      const currentPage = eventPagesBySidechatRef.current[sidechatId];
+      if (!currentPage || !currentPage.hasMore || currentPage.events.length === 0) return;
+      const earliestSeq = getEarliestEventSeq(currentPage.events);
+      if (!earliestSeq || earliestSeq <= 1) {
+        setEventPagesBySidechat((prev) => {
+          const cur = prev[sidechatId];
+          if (!cur || !cur.hasMore) return prev;
+          return { ...prev, [sidechatId]: { ...cur, hasMore: false } };
+        });
+        return;
+      }
+
+      loadingEarlierBySidechatRef.current = {
+        ...loadingEarlierBySidechatRef.current,
+        [sidechatId]: true,
+      };
+      setLoadingEarlierBySidechat((prev) => ({ ...prev, [sidechatId]: true }));
+      try {
+        const res = await fetchSessionEvents(hubUrl, sidechatId, {
+          beforeSeq: earliestSeq,
+          turnsLimit: SIDECHAT_PAGE_TURNS_LIMIT,
+          maxEvents: SIDECHAT_MAX_EVENTS_PER_PAGE,
+        });
+        const older = Array.isArray(res.events) ? res.events : [];
+        const container = streamRef.current;
+        if (container && activeTabIdRef.current === sidechatId && older.length > 0) {
+          sidechatPrependAnchorRef.current = {
+            sidechatId,
+            prevScrollHeight: container.scrollHeight,
+            prevScrollTop: container.scrollTop,
+          };
+          // Prepending older history implies reading earlier content; lock reading so bottom-follow never hijacks
+          sidechatLockedReadingRef.current = true;
+          sidechatAtBottomRef.current = false;
+        }
+        setEventPagesBySidechat((prev) => {
+          const cur = prev[sidechatId] ?? EMPTY_SESSION_EVENT_PAGE_STATE;
+          const prepended = mergePrependedSessionPage(cur, older, Boolean(res.hasMore));
+          return { ...prev, [sidechatId]: prepended.state };
+        });
+      } catch (err) {
+        if (sidechatPrependAnchorRef.current?.sidechatId === sidechatId) {
+          sidechatPrependAnchorRef.current = null;
+        }
+        toast.error(err instanceof Error ? err.message : "加载更早旁聊消息失败");
+      } finally {
+        loadingEarlierBySidechatRef.current = {
+          ...loadingEarlierBySidechatRef.current,
+          [sidechatId]: false,
+        };
+        setLoadingEarlierBySidechat((prev) => ({ ...prev, [sidechatId]: false }));
       }
     },
     [hubUrl],
@@ -1356,25 +1311,28 @@ function InspectorSidechatPaneInner({
     };
     window.addEventListener(SIDECHAT_WS_EVENT, onWsEvent);
     return () => window.removeEventListener(SIDECHAT_WS_EVENT, onWsEvent);
-  }, [parentSessionId, sidechats, loadSidechats, loadEventsForSidechat]);
+  }, [active, parentSessionId, sidechats, loadSidechats, loadEventsForSidechat]);
+
+  const activePageState = useMemo(
+    () =>
+      activeSidechat
+        ? (eventPagesBySidechat[activeSidechat.id] ?? EMPTY_SESSION_EVENT_PAGE_STATE)
+        : EMPTY_SESSION_EVENT_PAGE_STATE,
+    [activeSidechat, eventPagesBySidechat],
+  );
+  const activeLoadingEarlier = Boolean(
+    activeSidechat && loadingEarlierBySidechat[activeSidechat.id],
+  );
 
   // Merge durable events with live hydrated terminal events from liveStreamStore
   const mergedEvents = useMemo(() => {
     if (!activeSidechat) return [];
-    const base = eventsBySidechat[activeSidechat.id] ?? [];
-    const hydrated = liveSnapshot.liveDurableEvents ?? [];
-    if (hydrated.length === 0) return base;
-    const seen = new Set(base.map((e) => e.eventId));
-    const combined = [...base];
-    for (const h of hydrated) {
-      if (!seen.has(h.eventId)) {
-        seen.add(h.eventId);
-        combined.push(h);
-      }
-    }
-    combined.sort((a, b) => a.seq - b.seq);
-    return combined;
-  }, [activeSidechat, eventsBySidechat, liveSnapshot.liveDurableEvents]);
+    return mergeHydratedDurableEvents(
+      activePageState.events,
+      liveSnapshot.liveDurableEvents,
+      activeSidechat.id,
+    );
+  }, [activeSidechat, activePageState.events, liveSnapshot.liveDurableEvents]);
 
   const turns = useMemo(() => buildConversationTimeline(mergedEvents), [mergedEvents]);
 
@@ -1397,14 +1355,23 @@ function InspectorSidechatPaneInner({
       (hasLiveStreamingChunks ||
         (isSessionTurnActive(activeSidechat.status) && !latestTurnTerminated)),
   );
+  sidechatIsStreamingRef.current = isActiveSidechatStreaming;
+  sidechatHasOptimisticRef.current = hasPendingOptimisticTurn;
 
   // Reset sidechat scroll lock whenever switching parent session or sidechat tab
   useEffect(() => {
     sidechatAtBottomRef.current = true;
     sidechatLockedReadingRef.current = false;
     sidechatLastUserIntentAtRef.current = 0;
+    sidechatLastUpwardIntentAtRef.current = 0;
     sidechatProgrammaticGuardUntilRef.current = Date.now() + PROGRAMMATIC_SCROLL_GUARD_MS;
-    sidechatSeenTurnsRef.current = 0;
+    sidechatPrependAnchorRef.current = null;
+    sidechatPrevScrollTopRef.current = 0;
+    sidechatLastScrollHeightRef.current = 0;
+    sidechatLastClientHeightRef.current = 0;
+    sidechatHasScrolledAwayFromTopRef.current = false;
+    sidechatAutoTopLoadCooldownAtRef.current = 0;
+    sidechatSeenMaxSeqRef.current = 0;
     setShowSidechatScrollBottomBtn(false);
     setSidechatHasNewReply(false);
   }, [parentSessionId, activeTabId]);
@@ -1413,6 +1380,7 @@ function InspectorSidechatPaneInner({
     const el = streamRef.current;
     sidechatAtBottomRef.current = true;
     sidechatLockedReadingRef.current = false;
+    sidechatPrependAnchorRef.current = null;
     sidechatProgrammaticGuardUntilRef.current =
       Date.now() + (behavior === "smooth" ? 420 : PROGRAMMATIC_SCROLL_GUARD_MS);
     setShowSidechatScrollBottomBtn(false);
@@ -1423,13 +1391,19 @@ function InspectorSidechatPaneInner({
     } else {
       el.scrollTop = el.scrollHeight;
     }
+    sidechatPrevScrollTopRef.current = el.scrollTop;
+    if (el.scrollTop > 120) {
+      sidechatHasScrolledAwayFromTopRef.current = true;
+    }
   }, []);
 
   const handleSidechatUserScrollIntent = useCallback(
     (directionHint?: "up" | "down" | "unknown") => {
-      sidechatLastUserIntentAtRef.current = Date.now();
+      const now = Date.now();
+      sidechatLastUserIntentAtRef.current = now;
       sidechatProgrammaticGuardUntilRef.current = 0;
       if (directionHint === "up") {
+        sidechatLastUpwardIntentAtRef.current = now;
         sidechatLockedReadingRef.current = true;
         sidechatAtBottomRef.current = false;
         return;
@@ -1449,48 +1423,146 @@ function InspectorSidechatPaneInner({
     const el = streamRef.current;
     if (!el) return;
     const now = Date.now();
-    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    const prevTop = sidechatPrevScrollTopRef.current;
+    const currentTop = el.scrollTop;
+    const prevScrollHeight = sidechatLastScrollHeightRef.current;
+    const currentScrollHeight = el.scrollHeight;
+    const prevClientHeight = sidechatLastClientHeightRef.current;
+    const currentClientHeight = el.clientHeight;
+    const scrollHeightChanged =
+      prevScrollHeight > 0 && currentScrollHeight > 0 && currentScrollHeight !== prevScrollHeight;
+    const shrinkDelta =
+      prevClientHeight > 0 && currentClientHeight > 0 && currentClientHeight < prevClientHeight
+        ? prevClientHeight - currentClientHeight
+        : 0;
+    sidechatPrevScrollTopRef.current = currentTop;
+    if (currentScrollHeight > 0) sidechatLastScrollHeightRef.current = currentScrollHeight;
+    if (currentClientHeight > 0) sidechatLastClientHeightRef.current = currentClientHeight;
+    if (currentTop > 120) {
+      sidechatHasScrolledAwayFromTopRef.current = true;
+    }
+
+    const distanceFromBottom = currentScrollHeight - currentTop - currentClientHeight;
     const guardActive = now < sidechatProgrammaticGuardUntilRef.current;
+    const isLayoutOrActiveTurnShift = Boolean(
+      scrollHeightChanged ||
+        shrinkDelta > 0 ||
+        guardActive ||
+        sidechatIsStreamingRef.current ||
+        sidechatHasOptimisticRef.current,
+    );
     const nextState = resolveScrollLockStateOnScroll({
       distanceFromBottom,
       prevUserLockedReading: sidechatLockedReadingRef.current,
       nowMs: now,
       lastUserScrollIntentAtMs: sidechatLastUserIntentAtRef.current,
+      clientHeightShrinkDelta: shrinkDelta,
       prevUserAtBottom: sidechatAtBottomRef.current,
       isProgrammaticScrollGuardActive: guardActive,
+      isLayoutOrActiveTurnShift,
     });
     if (guardActive && nextState.userAtBottom && !nextState.userLockedReading && distanceFromBottom > 1) {
       el.scrollTop = el.scrollHeight;
+      sidechatPrevScrollTopRef.current = el.scrollTop;
     }
     sidechatAtBottomRef.current = nextState.userAtBottom;
     sidechatLockedReadingRef.current = nextState.userLockedReading;
     if (nextState.userAtBottom && !nextState.userLockedReading) {
       setSidechatHasNewReply(false);
     }
-    const canScroll = el.scrollHeight > el.clientHeight + 48;
+    const canScroll = currentScrollHeight > currentClientHeight + 48;
     setShowSidechatScrollBottomBtn(!nextState.userAtBottom && canScroll);
-  }, []);
 
-  // Track unseen replies arriving while user is reading earlier sidechat history
+    const activeId = activeTabIdRef.current;
+    if (activeId && activeId !== DRAFT_TAB_ID) {
+      const page = eventPagesBySidechatRef.current[activeId];
+      const hasRecentUpwardIntent =
+        sidechatLastUpwardIntentAtRef.current > 0 &&
+        now - sidechatLastUpwardIntentAtRef.current <= 1200;
+      if (
+        shouldAutoLoadEarlierOnScroll({
+          canScroll,
+          scrollTop: currentTop,
+          prevScrollTop: prevTop,
+          hasScrolledAwayFromTop: sidechatHasScrolledAwayFromTopRef.current,
+          hasRecentUpwardUserIntent: hasRecentUpwardIntent,
+          hasMore: Boolean(page?.hasMore),
+          loadingInitial: loadingEvents,
+          loadingEarlier: Boolean(loadingEarlierBySidechatRef.current[activeId]),
+          isProgrammaticGuardActive: guardActive,
+          nowMs: now,
+          lastAutoLoadAtMs: sidechatAutoTopLoadCooldownAtRef.current,
+        })
+      ) {
+        sidechatAutoTopLoadCooldownAtRef.current = now;
+        void loadEarlierEventsForSidechat(activeId);
+      }
+    }
+  }, [loadingEvents, loadEarlierEventsForSidechat]);
+
+  // Track unseen tail replies arriving while user is reading earlier sidechat history
+  // (keyed by maxSeq so prepending older turns NEVER falsely triggers "有新回复")
+  const latestMergedSeq = useMemo(() => getLatestEventSeq(mergedEvents), [mergedEvents]);
   useEffect(() => {
-    if (turns.length > sidechatSeenTurnsRef.current) {
-      if (sidechatSeenTurnsRef.current > 0 && (sidechatLockedReadingRef.current || !sidechatAtBottomRef.current)) {
+    if (latestMergedSeq <= 0) return;
+    if (sidechatSeenMaxSeqRef.current === 0) {
+      sidechatSeenMaxSeqRef.current = latestMergedSeq;
+      return;
+    }
+    if (latestMergedSeq > sidechatSeenMaxSeqRef.current) {
+      if (sidechatLockedReadingRef.current || !sidechatAtBottomRef.current) {
         setSidechatHasNewReply(true);
       }
-      sidechatSeenTurnsRef.current = turns.length;
+      sidechatSeenMaxSeqRef.current = latestMergedSeq;
     }
-  }, [turns.length]);
+  }, [latestMergedSeq]);
 
-  // Respect user scroll lock during streaming; auto-pin only when already pinned at bottom
+  // Synchronously restore scroll anchor on prepend OR pin to bottom when actively following
   useLayoutEffect(() => {
     const el = streamRef.current;
     if (!el || !active) return;
+
+    const prependAnchor = sidechatPrependAnchorRef.current;
+    if (prependAnchor && prependAnchor.sidechatId === activeTabIdRef.current) {
+      sidechatPrependAnchorRef.current = null;
+      const restoredTop = computePrependRestoredScrollTop({
+        prevScrollHeight: prependAnchor.prevScrollHeight,
+        prevScrollTop: prependAnchor.prevScrollTop,
+        nextScrollHeight: el.scrollHeight,
+        stickToBottom: false,
+        isRunning: sidechatIsStreamingRef.current,
+        userLockedReading: sidechatLockedReadingRef.current,
+        userAtBottom: sidechatAtBottomRef.current,
+      });
+      el.scrollTop = restoredTop;
+      sidechatPrevScrollTopRef.current = el.scrollTop;
+      sidechatLastScrollHeightRef.current = el.scrollHeight;
+      sidechatLastClientHeightRef.current = el.clientHeight;
+      if (el.scrollTop > 120) {
+        sidechatHasScrolledAwayFromTopRef.current = true;
+      }
+      return;
+    }
+
     if (sidechatLockedReadingRef.current || !sidechatAtBottomRef.current) {
       return;
     }
     sidechatProgrammaticGuardUntilRef.current = Date.now() + PROGRAMMATIC_SCROLL_GUARD_MS;
     el.scrollTop = el.scrollHeight;
-  }, [active, turns.length, liveSnapshot.liveText, liveSnapshot.liveThinking, optimisticUserText]);
+    sidechatPrevScrollTopRef.current = el.scrollTop;
+    sidechatLastScrollHeightRef.current = el.scrollHeight;
+    sidechatLastClientHeightRef.current = el.clientHeight;
+    if (el.scrollTop > 120) {
+      sidechatHasScrolledAwayFromTopRef.current = true;
+    }
+  }, [
+    active,
+    activeSidechat?.id,
+    mergedEvents,
+    liveSnapshot.liveText,
+    liveSnapshot.liveThinking,
+    optimisticUserText,
+  ]);
 
   const syncSidechatTextarea = useCallback(() => {
     const ta = textareaRef.current;
@@ -1871,6 +1943,12 @@ function InspectorSidechatPaneInner({
       try {
         await deleteSidechat(hubUrl, sidechatId);
         setSidechats((prev) => prev.filter((s) => s.id !== sidechatId));
+        setEventPagesBySidechat((prev) => {
+          if (!(sidechatId in prev)) return prev;
+          const next = { ...prev };
+          delete next[sidechatId];
+          return next;
+        });
         toast.success("已删除旁聊记录");
         void loadSidechats();
       } catch (err) {
@@ -2859,6 +2937,33 @@ function InspectorSidechatPaneInner({
           </div>
         ) : (
           <>
+            {activePageState.hasMore && (
+              <div className="sidechat-load-earlier-wrap">
+                <button
+                  type="button"
+                  data-testid="sidechat-load-earlier-btn"
+                  className="sidechat-load-earlier-btn"
+                  disabled={activeLoadingEarlier}
+                  onClick={() => {
+                    if (activeSidechat?.id) {
+                      void loadEarlierEventsForSidechat(activeSidechat.id);
+                    }
+                  }}
+                >
+                  {activeLoadingEarlier ? (
+                    <Loader2 size={12} className="nous-spin" />
+                  ) : (
+                    <History size={12} />
+                  )}
+                  <span>{activeLoadingEarlier ? "正在加载更早消息…" : "加载更早消息"}</span>
+                </button>
+              </div>
+            )}
+            {!activePageState.hasMore && activePageState.loadedEarlier && turns.length > 0 && (
+              <div className="sidechat-history-start-cap" data-testid="sidechat-history-start-cap">
+                <span>已到达旁聊起点</span>
+              </div>
+            )}
             {loadingEvents && turns.length === 0 && (
               <div style={{ display: "flex", justifyContent: "center", padding: 12, color: "var(--text-muted)" }}>
                 <Loader2 size={15} className="nous-spin" />

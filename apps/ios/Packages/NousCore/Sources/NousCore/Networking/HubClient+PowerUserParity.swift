@@ -320,12 +320,42 @@ public extension SyncEngine {
 
     func fetchSidechatEvents(
         sidechatId: String,
-        tail: Int = 120
+        beforeSeq: Int? = nil,
+        afterSeq: Int? = nil,
+        tail: Int? = nil,
+        turnsLimit: Int? = 10,
+        maxEvents: Int? = 600
     ) async throws -> SessionEventsResponse {
         let escapedId = Self.escapePathSegment(sidechatId)
+        var queryItems: [URLQueryItem] = []
+        if let beforeSeq, beforeSeq > 0 {
+            queryItems.append(URLQueryItem(name: "beforeSeq", value: "\(beforeSeq)"))
+            if let turnsLimit, turnsLimit > 0 {
+                queryItems.append(URLQueryItem(name: "turnsLimit", value: "\(turnsLimit)"))
+            } else {
+                queryItems.append(URLQueryItem(name: "limit", value: "\(max(20, tail ?? 250))"))
+            }
+            if let maxEvents, maxEvents > 0 {
+                queryItems.append(URLQueryItem(name: "maxEvents", value: "\(maxEvents)"))
+            }
+        } else if let afterSeq, afterSeq > 0 {
+            queryItems.append(URLQueryItem(name: "afterSeq", value: "\(afterSeq)"))
+        } else {
+            if let turnsLimit, turnsLimit > 0 {
+                queryItems.append(URLQueryItem(name: "turnsLimit", value: "\(turnsLimit)"))
+                if let maxEvents, maxEvents > 0 {
+                    queryItems.append(URLQueryItem(name: "maxEvents", value: "\(maxEvents)"))
+                }
+            }
+            if let tail, tail > 0 {
+                queryItems.append(URLQueryItem(name: "tail", value: "\(max(20, tail))"))
+            } else if turnsLimit == nil {
+                queryItems.append(URLQueryItem(name: "tail", value: "250"))
+            }
+        }
         let path = Self.buildPath(
             "/api/v1/sessions/\(escapedId)/events",
-            queryItems: [URLQueryItem(name: "tail", value: "\(max(20, tail))")]
+            queryItems: queryItems
         )
         return try await withTransportRetry { transport in
             try await transport.getJSON(path: path, as: SessionEventsResponse.self)
@@ -641,14 +671,31 @@ public extension MultiHubStore {
         )
     }
 
-    func fetchSidechatEvents(sidechatId: String, tail: Int = 120) async throws -> SessionEventsResponse {
+    func fetchSidechatEvents(
+        sidechatId: String,
+        beforeSeq: Int? = nil,
+        afterSeq: Int? = nil,
+        tail: Int? = nil,
+        turnsLimit: Int? = 10,
+        maxEvents: Int? = 600
+    ) async throws -> SessionEventsResponse {
         if isShowcaseMode {
+            if let beforeSeq, beforeSeq > 0 {
+                return SessionEventsResponse(session: nil, events: [], hasMore: false)
+            }
             return Self.showcaseSidechatEvents(sidechatId: sidechatId)
         }
         guard let engine = sharedEngine else {
             throw HubTransportError.disconnected("Hub is not connected")
         }
-        return try await engine.fetchSidechatEvents(sidechatId: sidechatId, tail: tail)
+        return try await engine.fetchSidechatEvents(
+            sidechatId: sidechatId,
+            beforeSeq: beforeSeq,
+            afterSeq: afterSeq,
+            tail: tail,
+            turnsLimit: turnsLimit,
+            maxEvents: maxEvents
+        )
     }
 
     func sendSidechatTurn(

@@ -197,6 +197,153 @@ describe("@nous/hub iOS Core Runtime Track 1: turnsLimit, Bark 32-char E2EE & Cl
     expect(bodyLegacy.hasMore).toBe(true);
   });
 
+  it("supports turn-aligned pagination (`turnsLimit`, `maxEvents`, `beforeSeq`, `hasMore`) on edge_kind='sidechat' sessions including oversized single turns", async () => {
+    const hub = new HubServer({
+      dbPath: ":memory:",
+      profileName: "home",
+      networkBoundary: "lan",
+      apiToken: "tok_sidechat_turns_test",
+    });
+    const info = await hub.start();
+    cleanupCallbacks.push(() => hub.stop());
+
+    const { session: parentSession } = seedBasicHub(hub);
+    const headers = {
+      Authorization: "Bearer tok_sidechat_turns_test",
+      "Content-Type": "application/json",
+    };
+
+    // Create a real edge_kind='sidechat' session via Hub API
+    const createRes = await fetch(
+      `${info.baseUrl}/api/v1/sessions/${parentSession.id}/sidechats`,
+      {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ firstQuestion: "Inspect multi-turn sidechat pagination" }),
+      },
+    );
+    expect(createRes.status).toBe(201);
+    const created = (await createRes.json()) as { sidechat: { id: string } };
+    const sidechatId = created.sidechat.id;
+
+    const insertEvent = hub.coreDb.db.prepare(
+      `INSERT INTO session_events (event_id, session_id, turn_index, generation, kind, payload_json, superseded, created_at)
+       VALUES (?, ?, ?, 1, ?, ?, 0, ?)`,
+    );
+
+    // Seed 5 tool-heavy turns (each 1 user_msg + 40 tool events + 1 assistant_final = 42 events/turn -> 210 total > 120)
+    let ts = 1_710_000_000_000;
+    for (let turn = 1; turn <= 5; turn += 1) {
+      insertEvent.run(
+        `sc_t${turn}_u`,
+        sidechatId,
+        turn,
+        "user_msg",
+        JSON.stringify({ text: `Sidechat Prompt ${turn}` }),
+        ts++,
+      );
+      for (let t = 1; t <= 20; t += 1) {
+        insertEvent.run(
+          `sc_t${turn}_tc_${t}`,
+          sidechatId,
+          turn,
+          "tool_call",
+          JSON.stringify({ name: "read_file", toolCallId: `sc_tc_${turn}_${t}` }),
+          ts++,
+        );
+        insertEvent.run(
+          `sc_t${turn}_tr_${t}`,
+          sidechatId,
+          turn,
+          "tool_result",
+          JSON.stringify({ name: "read_file", toolCallId: `sc_tc_${turn}_${t}`, ok: true }),
+          ts++,
+        );
+      }
+      insertEvent.run(
+        `sc_t${turn}_a`,
+        sidechatId,
+        turn,
+        "assistant_final",
+        JSON.stringify({ finalText: `Sidechat Answer ${turn}` }),
+        ts++,
+      );
+    }
+
+    // Page 1: turnsLimit=2&maxEvents=600 -> complete turns 4 & 5 (84 events), hasMore=true
+    const p1 = (await (
+      await fetch(
+        `${info.baseUrl}/api/v1/sessions/${sidechatId}/events?turnsLimit=2&maxEvents=600`,
+        { headers },
+      )
+    ).json()) as {
+      events: Array<{ seq: number; turnIndex: number; kind: string }>;
+      hasMore: boolean;
+    };
+    expect(p1.events).toHaveLength(84);
+    expect(p1.hasMore).toBe(true);
+    expect(new Set(p1.events.map((e) => e.turnIndex))).toEqual(new Set([4, 5]));
+    expect(p1.events[0]!.kind).toBe("user_msg");
+
+    // Page 2: beforeSeq -> complete turns 2 & 3 (84 events), hasMore=true
+    const p2 = (await (
+      await fetch(
+        `${info.baseUrl}/api/v1/sessions/${sidechatId}/events?beforeSeq=${p1.events[0]!.seq}&turnsLimit=2&maxEvents=600`,
+        { headers },
+      )
+    ).json()) as {
+      events: Array<{ seq: number; turnIndex: number; kind: string }>;
+      hasMore: boolean;
+    };
+    expect(p2.events).toHaveLength(84);
+    expect(p2.hasMore).toBe(true);
+    expect(new Set(p2.events.map((e) => e.turnIndex))).toEqual(new Set([2, 3]));
+    expect(p2.events[0]!.kind).toBe("user_msg");
+
+    // Page 3: beforeSeq -> remaining turn 1 (42 events), hasMore=false
+    const p3 = (await (
+      await fetch(
+        `${info.baseUrl}/api/v1/sessions/${sidechatId}/events?beforeSeq=${p2.events[0]!.seq}&turnsLimit=2&maxEvents=600`,
+        { headers },
+      )
+    ).json()) as {
+      events: Array<{ seq: number; turnIndex: number; kind: string }>;
+      hasMore: boolean;
+    };
+    expect(p3.events).toHaveLength(42);
+    expect(p3.hasMore).toBe(false);
+    expect(new Set(p3.events.map((e) => e.turnIndex))).toEqual(new Set([1]));
+    expect(p3.events[0]!.kind).toBe("user_msg");
+
+    // Oversized single turn exceeding maxEvents (e.g. Turn 5 has 42 events, cap maxEvents=20)
+    const oversizedP1 = (await (
+      await fetch(
+        `${info.baseUrl}/api/v1/sessions/${sidechatId}/events?turnsLimit=2&maxEvents=20`,
+        { headers },
+      )
+    ).json()) as {
+      events: Array<{ seq: number; turnIndex: number; kind: string }>;
+      hasMore: boolean;
+    };
+    expect(oversizedP1.events).toHaveLength(20);
+    expect(oversizedP1.hasMore).toBe(true);
+    expect(new Set(oversizedP1.events.map((e) => e.turnIndex))).toEqual(new Set([5]));
+
+    const oversizedP2 = (await (
+      await fetch(
+        `${info.baseUrl}/api/v1/sessions/${sidechatId}/events?beforeSeq=${oversizedP1.events[0]!.seq}&turnsLimit=1&maxEvents=25`,
+        { headers },
+      )
+    ).json()) as {
+      events: Array<{ seq: number; turnIndex: number; kind: string }>;
+      hasMore: boolean;
+    };
+    // Remaining 22 events of turn 5 fit in maxEvents=25 with user_msg at index 0, still hasMore=true for turns 1..4
+    expect(oversizedP2.events).toHaveLength(22);
+    expect(oversizedP2.events[0]!.kind).toBe("user_msg");
+    expect(oversizedP2.hasMore).toBe(true);
+  });
+
   it("supports Bark 32-char UTF-8 ASCII keys, 44-char Base64 keys, and clearing encryptionKey via PUT /push", async () => {
     // 1. Direct unit check of encryptBarkPayloadAes256Cbc with BOTH formats
     const asciiKey32 = "AbCdEfGhIjKlMnOpQrStUvWxYz012345";

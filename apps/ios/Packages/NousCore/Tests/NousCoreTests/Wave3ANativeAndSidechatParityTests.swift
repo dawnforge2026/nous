@@ -457,4 +457,134 @@ final class Wave3ANativeAndSidechatParityTests: XCTestCase {
         let reopenReq = try XCTUnwrap(recorded.first(where: { $0.method == "PATCH" && $0.path.hasSuffix("/sidechat") }))
         XCTAssertTrue(reopenReq.body?.contains("\"closed\":false") == true)
     }
+
+    // MARK: - 4. SideChat Turn-Aligned Pagination (`turnsLimit` / `beforeSeq`) & Non-Destructive Merge
+
+    func testFetchSidechatEventsSendsTurnsLimitMaxEventsAndBeforeSeq() async throws {
+        let transport = Wave3AMockTransport { method, path, _ in
+            guard method == "GET", path.hasPrefix("/api/v1/sessions/sc_paginated/events") else {
+                return HubHttpResponse(status: 404, headers: [:], body: Data())
+            }
+            if path.contains("beforeSeq=101") {
+                let json = """
+                {
+                  "events": [
+                    { "seq": 1, "eventId": "ev_1", "sessionId": "sc_paginated", "turnIndex": 1, "generation": 1, "kind": "user_msg", "payload": { "text": "Turn 1" }, "createdAt": 1770000000100 },
+                    { "seq": 2, "eventId": "ev_2", "sessionId": "sc_paginated", "turnIndex": 1, "generation": 1, "kind": "assistant_final", "payload": { "finalText": "Reply 1" }, "createdAt": 1770000000200 }
+                  ],
+                  "hasMore": false
+                }
+                """
+                return HubHttpResponse(status: 200, headers: [:], body: Data(json.utf8))
+            }
+            let json = """
+            {
+              "events": [
+                { "seq": 101, "eventId": "ev_101", "sessionId": "sc_paginated", "turnIndex": 5, "generation": 1, "kind": "user_msg", "payload": { "text": "Turn 5" }, "createdAt": 1770000010100 },
+                { "seq": 102, "eventId": "ev_102", "sessionId": "sc_paginated", "turnIndex": 5, "generation": 1, "kind": "assistant_final", "payload": { "finalText": "Reply 5" }, "createdAt": 1770000010200 }
+              ],
+              "hasMore": true
+            }
+            """
+            return HubHttpResponse(status: 200, headers: [:], body: Data(json.utf8))
+        }
+
+        let engine = makeSyncEngine(transport: transport)
+
+        // Initial load defaults to turn-aligned turnsLimit=10 & maxEvents=600 (never hardcoded tail=120)
+        let initialRes = try await engine.fetchSidechatEvents(sidechatId: "sc_paginated")
+        XCTAssertEqual(initialRes.events.map(\.seq), [101, 102])
+        XCTAssertTrue(initialRes.hasMore)
+
+        // Upward pagination sends beforeSeq + turnsLimit + maxEvents
+        let olderRes = try await engine.fetchSidechatEvents(
+            sidechatId: "sc_paginated",
+            beforeSeq: 101,
+            turnsLimit: 10,
+            maxEvents: 600
+        )
+        XCTAssertEqual(olderRes.events.map(\.seq), [1, 2])
+        XCTAssertFalse(olderRes.hasMore)
+
+        let paths = transport.requests.map(\.path)
+        XCTAssertTrue(paths.contains(where: {
+            $0.contains("/api/v1/sessions/sc_paginated/events?")
+                && $0.contains("turnsLimit=10")
+                && $0.contains("maxEvents=600")
+                && !$0.contains("tail=120")
+        }))
+        XCTAssertTrue(paths.contains(where: {
+            $0.contains("/api/v1/sessions/sc_paginated/events?")
+                && $0.contains("beforeSeq=101")
+                && $0.contains("turnsLimit=10")
+                && $0.contains("maxEvents=600")
+        }))
+    }
+
+    func testSessionEventPaginationStatePreservesOlderPagesAcrossRefreshesAndHandlesRollback() {
+        func ev(_ seq: Int, turn: Int, kind: String, text: String) -> SessionEvent {
+            SessionEvent(
+                seq: seq,
+                eventId: "ev_\(seq)",
+                sessionId: "sc_state",
+                turnIndex: turn,
+                generation: 1,
+                kind: kind,
+                payload: .object(["text": .string(text)]),
+                createdAt: Int64(1_770_000_000_000 + seq * 100)
+            )
+        }
+
+        var state = SessionEventPaginationState()
+
+        // 1. Initial load: turns 4..5, hasMore=true
+        let initResult = state.applyInitialOrRefresh(
+            incoming: [ev(101, turn: 4, kind: "user_msg", text: "Q4"), ev(102, turn: 4, kind: "assistant_final", text: "A4")],
+            hasMore: true
+        )
+        XCTAssertTrue(initResult.didAppendNewerTail)
+        XCTAssertTrue(state.hasMoreEarlier)
+        XCTAssertFalse(state.hasLoadedEarlier)
+        XCTAssertEqual(state.earliestLoadedSeq, 101)
+
+        // 2. Paginate upward to Turn 1 -> reaches start of history (`hasMoreEarlier == false`)
+        let prependResult = state.applyOlderPage(
+            older: [ev(1, turn: 1, kind: "user_msg", text: "Q1"), ev(2, turn: 1, kind: "assistant_final", text: "A1")],
+            hasMore: false
+        )
+        XCTAssertTrue(prependResult.didPrepend)
+        XCTAssertEqual(prependResult.addedCount, 2)
+        XCTAssertTrue(prependResult.earliestSeqChanged)
+        XCTAssertEqual(state.events.map(\.seq), [1, 2, 101, 102])
+        XCTAssertFalse(state.hasMoreEarlier)
+        XCTAssertTrue(state.hasLoadedEarlier)
+        XCTAssertEqual(state.earliestLoadedSeq, 1)
+
+        // 3. Live polling / WS refresh returns recent tail only [101..104] with server hasMore=true
+        let refreshResult = state.applyInitialOrRefresh(
+            incoming: [
+                ev(101, turn: 4, kind: "user_msg", text: "Q4"),
+                ev(102, turn: 4, kind: "assistant_final", text: "A4"),
+                ev(103, turn: 5, kind: "user_msg", text: "Q5"),
+                ev(104, turn: 5, kind: "tool_call", text: "read_file"),
+            ],
+            hasMore: true
+        )
+        XCTAssertTrue(refreshResult.didAppendNewerTail)
+        XCTAssertFalse(refreshResult.resetLoadedEarlier)
+        // Must NOT wipe Turn 1 and must NOT clobber hasMoreEarlier back to true!
+        XCTAssertEqual(state.events.map(\.seq), [1, 2, 101, 102, 103, 104])
+        XCTAssertFalse(state.hasMoreEarlier)
+        XCTAssertEqual(state.earliestLoadedSeq, 1)
+
+        // 4. Subsequent rollback event resets loadedEarlier cleanly
+        let rollbackResult = state.applyInitialOrRefresh(
+            incoming: [ev(105, turn: 4, kind: "rollback", text: "rb"), ev(106, turn: 4, kind: "user_msg", text: "Q4-v2")],
+            hasMore: true
+        )
+        XCTAssertTrue(rollbackResult.resetLoadedEarlier)
+        XCTAssertEqual(state.events.map(\.seq), [105, 106])
+        XCTAssertTrue(state.hasMoreEarlier)
+        XCTAssertFalse(state.hasLoadedEarlier)
+    }
 }
