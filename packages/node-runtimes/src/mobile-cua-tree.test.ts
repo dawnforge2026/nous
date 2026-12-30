@@ -5,6 +5,7 @@ import {
   computeMobileCuaTreeDiff,
   findMobileCuaElements,
   parseAndroidUiAutomatorXml,
+  parseHarmonyUitestLayoutJson,
   parseIosWdaOrIdbTree,
 } from "./mobile-cua-tree.js";
 
@@ -115,5 +116,145 @@ describe("Unified Mobile Accessibility Tree (@mN refs, Password Redaction, Diff 
     const found = findMobileCuaElements(after.tree, { accessibilityId: "submit_btn" });
     expect(found).toHaveLength(1);
     expect(found[0]?.ref).toBe("@m3");
+  });
+
+  it("parses HarmonyOS uitest dumpLayout JSON, normalizes @mN refs, parses [x1,y1][x2,y2] bounds, redacts passwords, and supports diff & filter", () => {
+    const sampleHarmonyLayout = {
+      attributes: {
+        type: "root",
+        bundleName: "com.example.hmos",
+        bounds: "[0,0][1260,2720]",
+        clickable: "false",
+        enabled: "true",
+      },
+      children: [
+        {
+          attributes: {
+            id: "header_title",
+            type: "Text",
+            text: "Harmony Demo",
+            bounds: "[40,100][600,180]",
+            clickable: "false",
+            enabled: "true",
+          },
+          children: [],
+        },
+        {
+          attributes: {
+            id: "input_username",
+            accessibilityId: "a11y_user",
+            type: "TextInput",
+            text: "alice",
+            description: "Username input",
+            bounds: "[60,240][1200,360]",
+            clickable: "true",
+            enabled: "true",
+            focused: "false",
+          },
+          children: [],
+        },
+        {
+          attributes: {
+            id: "input_pwd",
+            type: "TextInput",
+            text: "harmony-super-secret",
+            description: "Account password",
+            password: "true",
+            bounds: "[60,400][1200,520]",
+            clickable: "true",
+            enabled: "true",
+            focused: "true",
+          },
+          children: [],
+        },
+        {
+          attributes: {
+            id: "pin_code_field",
+            type: "TextInput",
+            text: "654321",
+            hint: "Enter passcode",
+            bounds: "[60,560][1200,680]",
+            clickable: "true",
+            enabled: "true",
+          },
+          children: [],
+        },
+        {
+          attributes: {
+            id: "btn_login",
+            type: "Button",
+            text: "Sign In",
+            description: "Confirm sign in",
+            bounds: "[60,720][1200,860]",
+            clickable: "true",
+            scrollable: "false",
+            enabled: "true",
+            selected: "false",
+            checked: "false",
+          },
+          children: [],
+        },
+      ],
+    };
+
+    const parsed = parseHarmonyUitestLayoutJson(JSON.stringify(sampleHarmonyLayout), {
+      interactiveOnly: true,
+    });
+    expect(parsed.redactedPasswordCount).toBe(2);
+    expect(parsed.nodeCount).toBe(4);
+    expect(parsed.tree[0]).toMatchObject({
+      ref: "@m1",
+      role: "text_field",
+      resourceId: "input_username",
+      accessibilityId: "a11y_user",
+      text: "alice",
+      contentDesc: "Username input",
+      bounds: { x: 60, y: 240, width: 1140, height: 120 },
+      clickable: true,
+      editable: true,
+    });
+    expect(parsed.tree[1]).toMatchObject({
+      ref: "@m2",
+      role: "secure_text_field",
+      resourceId: "input_pwd",
+      text: MOBILE_CUA_PASSWORD_REDACTED,
+      isPassword: true,
+      focused: true,
+    });
+    expect(parsed.tree[2]).toMatchObject({
+      ref: "@m3",
+      role: "secure_text_field",
+      resourceId: "pin_code_field",
+      text: MOBILE_CUA_PASSWORD_REDACTED,
+      isPassword: true,
+    });
+    expect(parsed.tree[3]).toMatchObject({
+      ref: "@m4",
+      role: "button",
+      resourceId: "btn_login",
+      text: "Sign In",
+      contentDesc: "Confirm sign in",
+      bounds: { x: 60, y: 720, width: 1140, height: 140 },
+    });
+    expect(JSON.stringify(parsed.tree)).not.toContain("harmony-super-secret");
+    expect(JSON.stringify(parsed.tree)).not.toContain("654321");
+
+    const allNodes = parseHarmonyUitestLayoutJson(sampleHarmonyLayout, { interactiveOnly: false });
+    expect(allNodes.nodeCount).toBe(5);
+    expect(allNodes.tree.some((n) => n.text === "Harmony Demo")).toBe(true);
+
+    // Delta diff & post-redaction filter
+    const updatedLayout = structuredClone(sampleHarmonyLayout);
+    updatedLayout.children[1]!.attributes.text = "bob";
+    const after = parseHarmonyUitestLayoutJson(updatedLayout, { interactiveOnly: true });
+    const diff = computeMobileCuaTreeDiff("msnap_h1", parsed.tree, after.tree);
+    expect(diff.changed).toEqual([{ ref: "@m1", fields: { text: "bob" } }]);
+
+    const filtered = applyMobileCuaSnapshotFilter(after.tree, {
+      role: "button",
+      textContains: "sign in",
+    });
+    expect(filtered).toHaveLength(1);
+    expect(filtered[0]?.resourceId).toBe("btn_login");
   });
 });

@@ -1903,10 +1903,12 @@ export class NodeAgent {
           available: false,
           androidAvailable: false,
           iosAvailable: false,
+          harmonyAvailable: false,
           adbWireAvailable: false,
           simctlAvailable: false,
           devicectlAvailable: false,
           idbAvailable: false,
+          hdcAvailable: false,
           unavailableReason: "DRIVER_UNAVAILABLE" as const,
         })),
     ]);

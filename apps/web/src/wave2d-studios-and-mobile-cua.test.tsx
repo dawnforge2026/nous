@@ -260,10 +260,12 @@ describe("Wave 2D: Studios Modularization, Craft 3.0 Secondary Polish & Mobile C
           available: true,
           androidAvailable: true,
           iosAvailable: true,
+          harmonyAvailable: true,
           adbWireAvailable: true,
           simctlAvailable: true,
           devicectlAvailable: false,
           idbAvailable: true,
+          hdcAvailable: true,
         },
         initialDevices: [
           {
@@ -275,6 +277,16 @@ describe("Wave 2D: Studios Modularization, Craft 3.0 Secondary Polish & Mobile C
             driver: "adb_wire",
             foregroundApp: "com.example.shop",
             screenSize: { width: 1080, height: 2400 },
+          },
+          {
+            deviceId: "127.0.0.1:5555",
+            name: "Mate 70 Emulator",
+            platform: "harmony",
+            kind: "emulator",
+            state: "online",
+            driver: "harmony_hdc",
+            foregroundApp: "com.example.hmos.shop",
+            screenSize: { width: 1260, height: 2720 },
           },
         ],
         initialSelectedDeviceId: "emulator-5554",
@@ -316,7 +328,14 @@ describe("Wave 2D: Studios Modularization, Craft 3.0 Secondary Polish & Mobile C
     );
 
     expect(activeHtml).toContain('data-testid="mobile-cua-deck"');
+    expect(activeHtml).toContain('data-testid="mobile-cap-harmony"');
+    expect(activeHtml).toContain("HarmonyOS HDC");
+    expect(activeHtml).toContain('data-testid="mobile-platform-filter-harmony"');
     expect(activeHtml).toContain('data-testid="mobile-device-item-emulator-5554"');
+    expect(activeHtml).toContain('data-testid="mobile-device-item-127.0.0.1:5555"');
+    expect(activeHtml).toContain('data-platform="harmony"');
+    expect(activeHtml).toContain("Mate 70 Emulator");
+    expect(activeHtml).toContain("harmony_hdc");
     expect(activeHtml).toContain("Pixel 8 API 35");
     expect(activeHtml).toContain('data-testid="mobile-ax-box-@m1"');
     expect(activeHtml).toContain('data-testid="mobile-ax-row-@m1"');

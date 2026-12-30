@@ -48,6 +48,7 @@ import {
   type MobileCuaFlowRunResult,
   type MobileCuaFlowSummary,
   type MobileCuaMaterializedScreenshot,
+  type MobileCuaPlatform,
   type MobileCuaSnapshotResult,
   type MobileCuaStreamServerMessage,
 } from "../../lib/mobile-cua-api.js";
@@ -79,6 +80,16 @@ export interface MobileCuaDeckProps {
   initialErrorMessage?: string | null;
   /** Optional WebSocket factory override for deterministic unit testing. */
   webSocketFactory?: (url: string) => WebSocket;
+}
+
+const MOBILE_PLATFORM_LABELS: Record<MobileCuaPlatform, string> = {
+  android: "Android",
+  ios: "iOS",
+  harmony: "HarmonyOS",
+};
+
+function formatMobilePlatformLabel(platform: MobileCuaPlatform): string {
+  return MOBILE_PLATFORM_LABELS[platform] ?? platform;
 }
 
 function extractMobileError(err: unknown): { code: string; message: string } {
@@ -121,6 +132,7 @@ export function MobileCuaDeck({
     () => initialCapabilities ?? selectedNode?.capabilities.mobileCua ?? null,
   );
   const [devices, setDevices] = useState<MobileCuaDeviceInfo[]>(() => initialDevices ?? []);
+  const [platformFilter, setPlatformFilter] = useState<"all" | MobileCuaPlatform>("all");
   const [selectedDeviceId, setSelectedDeviceId] = useState<string>(
     () => initialSelectedDeviceId ?? initialDevices?.[0]?.deviceId ?? "",
   );
@@ -433,6 +445,11 @@ export function MobileCuaDeck({
     };
   }, [hasFixtures, nodeId, hubUrl, loadMobileDeck, stopLiveStream]);
 
+  const visibleDevices = useMemo(
+    () => (platformFilter === "all" ? devices : devices.filter((d) => d.platform === platformFilter)),
+    [devices, platformFilter],
+  );
+
   const selectedDevice = useMemo(
     () => devices.find((d) => d.deviceId === selectedDeviceId) ?? null,
     [devices, selectedDeviceId],
@@ -712,6 +729,12 @@ export function MobileCuaDeck({
                 <span className={`ui-badge ${capabilities.iosAvailable ? "ui-badge-ok" : ""}`}>
                   iOS {capabilities.simctlAvailable ? "simctl" : capabilities.idbAvailable ? "idb" : capabilities.iosAvailable ? "就绪" : "不可用"}
                 </span>
+                <span
+                  className={`ui-badge ${capabilities.harmonyAvailable ? "ui-badge-ok" : ""}`}
+                  data-testid="mobile-cap-harmony"
+                >
+                  HarmonyOS {capabilities.hdcAvailable ? "HDC" : capabilities.harmonyAvailable ? "就绪" : "不可用"}
+                </span>
               </>
             ) : (
               <span className="ui-badge">尚未探测能力</span>
@@ -752,12 +775,12 @@ export function MobileCuaDeck({
                 ? `节点 ${selectedNode.name} 当前离线`
                 : capabilities && !capabilities.available
                   ? "当前节点未启用移动设备桥接 (Mobile CUA)"
-                  : "未发现已连接的 Android / iOS 设备"}
+                  : "未发现已连接的 Android / iOS / HarmonyOS 设备"}
           </div>
           <p style={{ margin: 0, maxWidth: 460, fontSize: 12.5, color: "var(--text-secondary)", lineHeight: 1.55 }}>
             {capabilities?.unavailableReason
-              ? `节点返回状态码 ${capabilities.unavailableReason}。请确认节点已启用 Mobile CUA 策略，并连接了 Android 模拟器/ADB 设备或已启动的 iOS Simulator。`
-              : "连接 Android ADB 模拟器/真机，或在 macOS 节点启动 iOS Simulator 后点击下方重新扫描即可开始实时投屏与操控。"}
+              ? `节点返回状态码 ${capabilities.unavailableReason}。请确认节点已启用 Mobile CUA 策略，并连接了 Android ADB、iOS Simulator 或 HarmonyOS HDC 设备。`
+              : "连接 Android ADB 设备、HarmonyOS HDC 模拟器/真机，或在 macOS 节点启动 iOS Simulator 后点击下方重新扫描即可开始实时投屏与操控。"}
           </p>
           <button
             type="button"
@@ -778,12 +801,34 @@ export function MobileCuaDeck({
                 <span className="nous-studio-section-title">
                   <Smartphone size={14} color="var(--accent-primary)" />
                   <span>设备列表</span>
-                  <span className="ui-badge mono">{devices.length}</span>
+                  <span className="ui-badge mono">{visibleDevices.length}</span>
                 </span>
               </div>
 
+              <div
+                data-testid="mobile-platform-filter"
+                style={{ display: "flex", alignItems: "center", gap: 4, flexWrap: "wrap" }}
+              >
+                {(["all", "android", "ios", "harmony"] as const).map((plat) => {
+                  const active = platformFilter === plat;
+                  const label = plat === "all" ? "全部" : formatMobilePlatformLabel(plat);
+                  return (
+                    <button
+                      key={plat}
+                      type="button"
+                      className={`ui-btn ui-btn-xs ${active ? "ui-btn-selected" : "ui-btn-subtle"}`}
+                      data-testid={`mobile-platform-filter-${plat}`}
+                      aria-pressed={active}
+                      onClick={() => setPlatformFilter(plat)}
+                    >
+                      {label}
+                    </button>
+                  );
+                })}
+              </div>
+
               <div style={{ display: "flex", flexDirection: "column", gap: 6, maxHeight: 240, overflow: "auto" }}>
-                {devices.map((dev) => {
+                {visibleDevices.map((dev) => {
                   const isSel = dev.deviceId === selectedDeviceId;
                   const isReady = dev.state === "online" || dev.state === "booted";
                   return (
@@ -792,6 +837,7 @@ export function MobileCuaDeck({
                       type="button"
                       className="nous-mobile-cua-device-card"
                       data-testid={`mobile-device-item-${dev.deviceId}`}
+                      data-platform={dev.platform}
                       data-selected={isSel ? "true" : "false"}
                       onClick={() => {
                         if (dev.deviceId === selectedDeviceId) return;
@@ -813,9 +859,16 @@ export function MobileCuaDeck({
                           {dev.state}
                         </span>
                       </div>
-                      <div className="mono" style={{ fontSize: 10.5, color: "var(--text-muted)", display: "flex", justifyContent: "space-between", gap: 6 }}>
-                        <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                          {dev.platform} · {dev.kind}
+                      <div className="mono" style={{ fontSize: 10.5, color: "var(--text-muted)", display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6 }}>
+                        <span style={{ display: "inline-flex", alignItems: "center", gap: 4, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                          <span
+                            className="ui-badge"
+                            data-testid={`mobile-device-platform-badge-${dev.deviceId}`}
+                            style={{ fontSize: 9.5, padding: "0 5px" }}
+                          >
+                            {formatMobilePlatformLabel(dev.platform)}
+                          </span>
+                          <span>{dev.kind}</span>
                         </span>
                         <span>{dev.driver}</span>
                       </div>

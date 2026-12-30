@@ -26,6 +26,7 @@ import {
   type MobileCuaActionResult,
   type MobileCuaAppRule,
   type MobileCuaCapabilities,
+  type MobileCuaCapabilitiesInput,
   type MobileCuaCapabilitiesParams,
   type MobileCuaDeviceInfo,
   type MobileCuaDeviceRule,
@@ -40,6 +41,7 @@ import {
   type MobileCuaFlowRunResult,
   type MobileCuaImageSize,
   type MobileCuaOperation,
+  type MobileCuaPlatform,
   type MobileCuaPoint,
   type MobileCuaPolicy,
   type MobileCuaPolicyDecision,
@@ -79,10 +81,12 @@ import {
   flattenMobileCuaTree,
   normalizeMobileElementNodes,
   parseAndroidUiAutomatorXml,
+  parseHarmonyUitestLayoutJson,
   parseIosWdaOrIdbTree,
   type MobileCuaElementQuery,
   type MobileCuaParsedTree,
 } from "./mobile-cua-tree.js";
+import { HarmonyHdcAdapter } from "./mobile-harmony-driver.js";
 import {
   AndroidHotHttpClient,
   assertLoopbackMobileDriverUrl,
@@ -198,6 +202,8 @@ const SYSTEM_SETTINGS_EXACT = new Set([
   "com.android.settings",
   "com.apple.preferences",
   "com.apple.mobileslideshow.settings",
+  "com.huawei.hmos.settings",
+  "com.ohos.settings",
 ]);
 
 export function classifyMobileSensitiveApp(appId?: string | null): MobileCuaSensitiveCategory {
@@ -473,6 +479,7 @@ export interface MobileCuaBackendSnapshotPayload {
   screenSize?: MobileCuaScreenSize;
   androidXml?: string;
   iosTreeRaw?: string | unknown;
+  harmonyLayoutRaw?: string | unknown;
   nodes?: unknown;
 }
 
@@ -513,9 +520,9 @@ export interface MobileCuaDriverBackend {
   probeCapabilities(opts?: {
     refresh?: boolean;
     signal?: AbortSignal;
-  }): Promise<MobileCuaCapabilities>;
+  }): Promise<MobileCuaCapabilitiesInput>;
   listDevices(opts?: {
-    platform?: "android" | "ios";
+    platform?: MobileCuaPlatform;
     includeOffline?: boolean;
     signal?: AbortSignal;
   }): Promise<MobileCuaDeviceInfo[]>;
@@ -658,10 +665,12 @@ function shouldSkipIosDeviceOverwrite(
  * 1. Pure-Node zero-spawn ADB Server Wire Protocol (`127.0.0.1:5037`)
  * 2. Pluggable loopback-only HTTP hot drivers (`ios_wda_http`, `android_hot_http`)
  * 3. macOS `xcrun simctl` / `xcrun devicectl` / optional `idb` adapters
+ * 4. Cross-platform HarmonyOS / OpenHarmony `hdc` + `uitest` / `snapshot_display` / `aa` adapter
  */
 export class DefaultMobileCuaDriverBackend implements MobileCuaDriverBackend {
   private readonly adbWire: AdbWireClient;
   private readonly iosCli: IosCliAdapter;
+  private readonly harmonyHdc: HarmonyHdcAdapter;
   private readonly wdaClients = new Map<string, WdaHttpClient>();
   private readonly androidHotClients = new Map<string, AndroidHotHttpClient>();
   private readonly fetchImpl?: typeof fetch;
@@ -671,6 +680,7 @@ export class DefaultMobileCuaDriverBackend implements MobileCuaDriverBackend {
     opts: {
       adbWire?: AdbWireClient;
       iosCli?: IosCliAdapter;
+      harmonyHdc?: HarmonyHdcAdapter;
       fetchImpl?: typeof fetch;
     } = {},
   ) {
@@ -682,6 +692,7 @@ export class DefaultMobileCuaDriverBackend implements MobileCuaDriverBackend {
         port: policy.adbPort,
       });
     this.iosCli = opts.iosCli ?? new IosCliAdapter();
+    this.harmonyHdc = opts.harmonyHdc ?? new HarmonyHdcAdapter();
     this.fetchImpl = opts.fetchImpl;
   }
 
@@ -726,31 +737,35 @@ export class DefaultMobileCuaDriverBackend implements MobileCuaDriverBackend {
     signal?: AbortSignal;
   }): Promise<MobileCuaCapabilities> {
     const policy = this.getPolicy();
-    const [adbWireAvailable, iosTools] = await Promise.all([
+    const [adbWireAvailable, iosTools, hdcAvailable] = await Promise.all([
       this.adbWire.ping({ timeoutMs: 1_500, signal: opts?.signal }),
       this.iosCli.probeAvailability({ timeoutMs: 2_500, signal: opts?.signal }),
+      this.harmonyHdc.probeAvailability({ timeoutMs: 3_000, signal: opts?.signal }),
     ]);
 
     const hasHotDrivers = Object.keys(policy.hotDriverUrls ?? {}).length > 0;
     const androidAvailable = adbWireAvailable || hasHotDrivers;
     const iosAvailable =
       iosTools.simctlAvailable || iosTools.devicectlAvailable || iosTools.idbAvailable || hasHotDrivers;
-    const available = androidAvailable || iosAvailable;
+    const harmonyAvailable = hdcAvailable;
+    const available = androidAvailable || iosAvailable || harmonyAvailable;
 
     return {
       available,
       androidAvailable,
       iosAvailable,
+      harmonyAvailable,
       adbWireAvailable,
       simctlAvailable: iosTools.simctlAvailable,
       devicectlAvailable: iosTools.devicectlAvailable,
       idbAvailable: iosTools.idbAvailable,
+      hdcAvailable,
       ...(!available ? { unavailableReason: "DRIVER_UNAVAILABLE" as const } : {}),
     };
   }
 
   public async listDevices(opts?: {
-    platform?: "android" | "ios";
+    platform?: MobileCuaPlatform;
     includeOffline?: boolean;
     signal?: AbortSignal;
   }): Promise<MobileCuaDeviceInfo[]> {
@@ -760,6 +775,7 @@ export class DefaultMobileCuaDriverBackend implements MobileCuaDriverBackend {
 
     const wantAndroid = !opts?.platform || opts.platform === "android";
     const wantIos = !opts?.platform || opts.platform === "ios";
+    const wantHarmony = !opts?.platform || opts.platform === "harmony";
 
     if (wantAndroid) {
       try {
@@ -800,6 +816,22 @@ export class DefaultMobileCuaDriverBackend implements MobileCuaDriverBackend {
         devicesById.set(normId, {
           ...dev,
           driver: hotUrl ? "ios_wda_http" : dev.driver,
+        });
+      }
+    }
+
+    if (wantHarmony) {
+      const harmonyDevices = await this.harmonyHdc
+        .listDevices({ includeOffline, signal: opts?.signal })
+        .catch(() => []);
+      for (const dev of harmonyDevices) {
+        const normId = normalizeMobileCuaDeviceId(dev.deviceId);
+        if (devicesById.has(normId)) continue;
+        devicesById.set(normId, {
+          ...dev,
+          ...(dev.foregroundApp
+            ? { foregroundSensitiveCategory: classifyMobileSensitiveApp(dev.foregroundApp) }
+            : {}),
         });
       }
     }
@@ -881,6 +913,16 @@ export class DefaultMobileCuaDriverBackend implements MobileCuaDriverBackend {
     opts?: { signal?: AbortSignal },
   ): Promise<string | undefined> {
     const hotUrl = this.getHotDriverUrl(device.deviceId);
+    if (device.platform === "harmony") {
+      try {
+        const live = await this.harmonyHdc.getForegroundApp(device.deviceId, {
+          signal: opts?.signal,
+        });
+        return live ?? device.foregroundApp;
+      } catch {
+        return device.foregroundApp;
+      }
+    }
     if (device.platform === "ios") {
       if (hotUrl) {
         const wda = this.getWdaClient(device.deviceId, hotUrl);
@@ -910,6 +952,19 @@ export class DefaultMobileCuaDriverBackend implements MobileCuaDriverBackend {
     opts?: { signal?: AbortSignal },
   ): Promise<MobileCuaBackendSnapshotPayload> {
     const hotUrl = this.getHotDriverUrl(device.deviceId);
+    if (device.platform === "harmony") {
+      const [dumped, liveFg] = await Promise.all([
+        this.harmonyHdc.dumpLayout(device.deviceId, { signal: opts?.signal }),
+        this.getForegroundApp(device, opts),
+      ]);
+      const fg = liveFg ?? dumped.foregroundApp;
+      return {
+        driverUsed: "harmony_hdc",
+        ...(fg ? { foregroundApp: fg } : {}),
+        ...(device.screenSize ? { screenSize: device.screenSize } : {}),
+        harmonyLayoutRaw: dumped.layout,
+      };
+    }
     if (device.platform === "ios") {
       if (hotUrl) {
         const wda = this.getWdaClient(device.deviceId, hotUrl);
@@ -963,6 +1018,23 @@ export class DefaultMobileCuaDriverBackend implements MobileCuaDriverBackend {
     opts: { format: "jpeg" | "png"; quality?: number; maxWidth?: number; signal?: AbortSignal },
   ): Promise<MobileCuaBackendScreenshotPayload> {
     const hotUrl = this.getHotDriverUrl(device.deviceId);
+    if (device.platform === "harmony") {
+      const [shot, fg] = await Promise.all([
+        this.harmonyHdc.screenshot(device.deviceId, {
+          format: opts.format,
+          maxBytes: MOBILE_CUA_MAX_SCREENSHOT_BYTES,
+          signal: opts.signal,
+        }),
+        this.getForegroundApp(device, opts),
+      ]);
+      return {
+        driverUsed: "harmony_hdc",
+        ...(fg ? { foregroundApp: fg } : {}),
+        mimeType: shot.mimeType,
+        data: shot.data,
+        ...(device.screenSize ? { screenSize: device.screenSize } : {}),
+      };
+    }
     if (device.platform === "ios") {
       if (hotUrl) {
         const wda = this.getWdaClient(device.deviceId, hotUrl);
@@ -1031,6 +1103,11 @@ export class DefaultMobileCuaDriverBackend implements MobileCuaDriverBackend {
   ): Promise<MobileCuaBackendActionResponse> {
     const { device, action } = payload;
     const hotUrl = this.getHotDriverUrl(device.deviceId);
+
+    if (device.platform === "harmony") {
+      await this.harmonyHdc.executeAction(device.deviceId, payload, opts);
+      return { driverUsed: "harmony_hdc" };
+    }
 
     if (device.platform === "ios") {
       if (hotUrl) {
@@ -1304,6 +1381,7 @@ export interface MobileCuaBridgeOptions {
   backend?: MobileCuaDriverBackend;
   adbWire?: AdbWireClient;
   iosCli?: IosCliAdapter;
+  harmonyHdc?: HarmonyHdcAdapter;
   fetchImpl?: typeof fetch;
 }
 
@@ -1385,6 +1463,7 @@ export class MobileCuaBridge {
       new DefaultMobileCuaDriverBackend(() => this.policy, {
         adbWire: opts.adbWire,
         iosCli: opts.iosCli,
+        harmonyHdc: opts.harmonyHdc,
         fetchImpl: opts.fetchImpl,
       });
   }
@@ -1443,10 +1522,12 @@ export class MobileCuaBridge {
         available: false,
         androidAvailable: false,
         iosAvailable: false,
+        harmonyAvailable: false,
         adbWireAvailable: false,
         simctlAvailable: false,
         devicectlAvailable: false,
         idbAvailable: false,
+        hdcAvailable: false,
         unavailableReason: "MOBILE_CUA_DISABLED",
       });
     }
@@ -1658,6 +1739,8 @@ export class MobileCuaBridge {
     let parsed: MobileCuaParsedTree;
     if (captured.androidXml !== undefined) {
       parsed = parseAndroidUiAutomatorXml(captured.androidXml, parseOpts);
+    } else if (captured.harmonyLayoutRaw !== undefined) {
+      parsed = parseHarmonyUitestLayoutJson(captured.harmonyLayoutRaw, parseOpts);
     } else if (captured.iosTreeRaw !== undefined) {
       parsed = parseIosWdaOrIdbTree(captured.iosTreeRaw, parseOpts);
     } else if (captured.nodes !== undefined) {
@@ -1926,11 +2009,16 @@ export class MobileCuaBridge {
                 `Refusing type_text while password field "${node.ref}" is focused`,
               );
             }
+            if (node.focused && node.bounds && x === undefined && y === undefined) {
+              x = Math.round(node.bounds.x + node.bounds.width / 2);
+              y = Math.round(node.bounds.y + node.bounds.height / 2);
+            }
           }
         }
       }
       // If a non-password target with bounds was supplied, tap it first to focus before typing
-      if (targetNode && x !== undefined && y !== undefined) {
+      // (HarmonyOS `uitest uiInput inputText <x> <y> <text>` already targets coordinates directly).
+      if (device.platform !== "harmony" && targetNode && x !== undefined && y !== undefined) {
         opts?.onDriverCall?.();
         await this.backend.executeAction(
           { device, action: "tap", x, y, targetNode },

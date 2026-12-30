@@ -78,6 +78,12 @@ describe("CLI `nous mobile` commands, schema & bundled skill reference", () => {
       "/api/v1/nodes/node-m1/mobile/devices?platform=android&includeOffline=true",
     );
 
+    const harmonyDev = await runCli([...common, "mobile", "devices", "--platform", "harmony"]);
+    expect(harmonyDev.code).toBe(0);
+    expect(JSON.parse(harmonyDev.stdout).endpoint).toBe(
+      "/api/v1/nodes/node-m1/mobile/devices?platform=harmony",
+    );
+
     const snap = await runCli([
       ...common,
       "mobile",
@@ -272,11 +278,14 @@ describe("CLI `nous mobile` commands, schema & bundled skill reference", () => {
     const mobileRef = readBundledSkill("nous/mobile");
     expect(mobileRef?.markdown).toContain("nous_mobile_script");
     expect(mobileRef?.markdown).toContain("nous_mobile_flow");
+    expect(mobileRef?.markdown).toContain("harmony_hdc");
+    expect(mobileRef?.markdown).toContain("android|ios|harmony");
     expect(mobileRef?.markdown).toContain("/ws/mobile/:nodeId/:deviceId");
     expect(mobileRef?.markdown).toContain("nous mobile capabilities");
     expect(CLI_SKILLS_MANUAL).toContain("nous mobile script");
     expect(CLI_SKILLS_MANUAL).toContain("nous mobile flow");
     expect(CLI_SKILLS_MANUAL).toContain("nous_mobile_flow");
+    expect(CLI_SKILLS_MANUAL).toContain("android|ios|harmony");
     expect(CLI_SKILLS_MANUAL).toContain("nous/mobile");
   });
 });

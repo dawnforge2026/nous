@@ -5,7 +5,7 @@
 
 import { getHubApiToken, HubApiError, toWsUrl } from "./api.js";
 
-export type MobileCuaPlatform = "android" | "ios";
+export type MobileCuaPlatform = "android" | "ios" | "harmony";
 export type MobileCuaDeviceKind = "emulator" | "simulator" | "real";
 export type MobileCuaDeviceState = "online" | "booted" | "offline" | "unauthorized" | "unknown";
 export type MobileCuaDriverKind =
@@ -15,6 +15,7 @@ export type MobileCuaDriverKind =
   | "ios_idb"
   | "ios_simctl"
   | "ios_devicectl"
+  | "harmony_hdc"
   | "mock"
   | "none";
 
@@ -30,10 +31,12 @@ export interface MobileCuaCapabilities {
   available: boolean;
   androidAvailable: boolean;
   iosAvailable: boolean;
+  harmonyAvailable?: boolean;
   adbWireAvailable: boolean;
   simctlAvailable: boolean;
   devicectlAvailable: boolean;
   idbAvailable: boolean;
+  hdcAvailable?: boolean;
   unavailableReason?: string;
 }
 
@@ -175,7 +178,7 @@ export interface MobileCuaFlowSummary {
   version: number;
   title: string;
   description?: string;
-  platform: "android" | "ios" | "any";
+  platform: "android" | "ios" | "harmony" | "any";
   appId?: string;
   stepCount: number;
   assertionCount?: number;

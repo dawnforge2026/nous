@@ -195,7 +195,7 @@ export function registerMobileCuaMcpTools(ctx: HubContext): void {
     {
       name: "nous_mobile_capabilities",
       description:
-        "Inspect Mobile CUA capabilities on a Node (Android ADB wire protocol, iOS simctl/devicectl/idb, and loopback hot drivers). Defaults to disabled (`MOBILE_CUA_DISABLED`) until opted in.",
+        "Inspect Mobile CUA capabilities on a Node (Android ADB wire protocol, iOS simctl/devicectl/idb, HarmonyOS hdc, and loopback hot drivers). Defaults to disabled (`MOBILE_CUA_DISABLED`) until opted in.",
       level: "L1",
       group: "mobile",
       inputSchema: {
@@ -230,7 +230,7 @@ export function registerMobileCuaMcpTools(ctx: HubContext): void {
     {
       name: "nous_mobile_devices",
       description:
-        "List connected Android/iOS emulators, simulators, and devices on a Node with platform, kind, state, screenSize, foregroundApp, and active driver.",
+        "List connected Android/iOS/HarmonyOS emulators, simulators, and devices on a Node with platform, kind, state, screenSize, foregroundApp, and active driver.",
       level: "L1",
       group: "mobile",
       inputSchema: {
@@ -270,7 +270,7 @@ export function registerMobileCuaMcpTools(ctx: HubContext): void {
     {
       name: "nous_mobile_snapshot",
       description:
-        "Capture a unified password-redacted Mobile Accessibility tree snapshot (@mN refs, optional delta treeDiff & compact filter) for an Android or iOS device.",
+        "Capture a unified password-redacted Mobile Accessibility tree snapshot (@mN refs, optional delta treeDiff & compact filter) for an Android, iOS, or HarmonyOS device.",
       level: "L1",
       group: "mobile",
       inputSchema: {
@@ -337,7 +337,7 @@ export function registerMobileCuaMcpTools(ctx: HubContext): void {
     {
       name: "nous_mobile_screenshot",
       description:
-        "Capture a screenshot of an Android or iOS device. Persists image bytes in Hub ArtifactStore with a 15-minute TTL and returns compact metadata + ArtifactRef (never raw base64 in JSON), plus an inline MCP image content block by default when <= 512 KiB.",
+        "Capture a screenshot of an Android, iOS, or HarmonyOS device. Persists image bytes in Hub ArtifactStore with a 15-minute TTL and returns compact metadata + ArtifactRef (never raw base64 in JSON), plus an inline MCP image content block by default when <= 512 KiB.",
       level: "L1",
       group: "mobile",
       inputSchema: {
@@ -406,7 +406,7 @@ export function registerMobileCuaMcpTools(ctx: HubContext): void {
     {
       name: "nous_mobile_act",
       description:
-        "Execute a structured Mobile CUA action (tap, double_tap, long_press, swipe, type_text, press_key, back, home, launch_app, stop_app, open_url) on an Android or iOS device. Password fields are blocked and raw text is never persisted.",
+        "Execute a structured Mobile CUA action (tap, double_tap, long_press, swipe, type_text, press_key, back, home, launch_app, stop_app, open_url) on an Android, iOS, or HarmonyOS device. Password fields are blocked and raw text is never persisted.",
       level: "L1",
       group: "mobile",
       inputSchema: {
@@ -425,8 +425,8 @@ export function registerMobileCuaMcpTools(ctx: HubContext): void {
           direction: { type: "string", enum: [...MobileCuaSwipeDirectionSchema.options] },
           durationMs: { type: "integer", minimum: 50, maximum: 5000 },
           text: { type: "string", description: "Text to type (redacted in summaries & logs)" },
-          key: { type: "string", description: "Key name or Android keycode for press_key" },
-          appId: { type: "string", description: "Android package name or iOS bundle ID for launch_app/stop_app" },
+          key: { type: "string", description: "Key name or platform keycode for press_key" },
+          appId: { type: "string", description: "Android package name, iOS bundle ID, or HarmonyOS bundleName[/AbilityName] for launch_app/stop_app" },
           url: { type: "string", description: "URL to open for open_url (rejects file:/javascript:/data:)" },
           finalObserve: { type: "string", enum: ["delta_snapshot", "snapshot", "screenshot", "none"] },
           inlineImage: {

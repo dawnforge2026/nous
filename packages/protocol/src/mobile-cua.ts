@@ -1,14 +1,14 @@
 import { z } from "zod";
 
 /**
- * Pure Zod v4 Layer 0 protocol schemas for Mobile CUA (Android & iOS).
+ * Pure Zod v4 Layer 0 protocol schemas for Mobile CUA (Android, iOS & HarmonyOS).
  * Zero `node:*` imports — safe for browser, Node, and cross-language contract validation.
  */
 
 export const MOBILE_CUA_PASSWORD_REDACTED = "[REDACTED_PASSWORD]" as const;
 
 /**
- * Normalizes a mobile device identifier (ADB serial, iOS UDID, or hot-driver device key)
+ * Normalizes a mobile device identifier (ADB serial, iOS UDID, HarmonyOS HDC connect key, or hot-driver device key)
  * for consistent allowlist/denylist and dual-profile physical isolation checks.
  */
 export function normalizeMobileCuaDeviceId(deviceId: string): string {
@@ -16,7 +16,7 @@ export function normalizeMobileCuaDeviceId(deviceId: string): string {
 }
 
 /**
- * Normalizes a mobile application identifier (Android package name or iOS bundle ID).
+ * Normalizes a mobile application identifier (Android package name, iOS bundle ID, or HarmonyOS bundle name).
  */
 export function normalizeMobileCuaAppId(appId: string): string {
   return appId.trim().toLowerCase();
@@ -51,7 +51,7 @@ export function isLoopbackMobileHost(rawHost: string): boolean {
   return false;
 }
 
-export const MobileCuaPlatformSchema = z.enum(["android", "ios"]);
+export const MobileCuaPlatformSchema = z.enum(["android", "ios", "harmony"]);
 export type MobileCuaPlatform = z.infer<typeof MobileCuaPlatformSchema>;
 
 export const MobileCuaDeviceKindSchema = z.enum(["emulator", "simulator", "real"]);
@@ -73,6 +73,7 @@ export const MobileCuaDriverKindSchema = z.enum([
   "ios_idb",
   "ios_simctl",
   "ios_devicectl",
+  "harmony_hdc",
   "mock",
   "none",
 ]);
@@ -170,13 +171,16 @@ export const MobileCuaCapabilitiesSchema = z.object({
   available: z.boolean(),
   androidAvailable: z.boolean(),
   iosAvailable: z.boolean(),
+  harmonyAvailable: z.boolean().default(false),
   adbWireAvailable: z.boolean(),
   simctlAvailable: z.boolean(),
   devicectlAvailable: z.boolean(),
   idbAvailable: z.boolean(),
+  hdcAvailable: z.boolean().default(false),
   unavailableReason: MobileCuaErrorCodeSchema.optional(),
 });
 export type MobileCuaCapabilities = z.infer<typeof MobileCuaCapabilitiesSchema>;
+export type MobileCuaCapabilitiesInput = z.input<typeof MobileCuaCapabilitiesSchema>;
 
 export const MobileCuaSensitiveCategorySchema = z.enum([
   "password_manager",
@@ -827,7 +831,7 @@ export const MobileCuaFlowMetadataSchema = z.object({
 });
 export type MobileCuaFlowMetadata = z.infer<typeof MobileCuaFlowMetadataSchema>;
 
-export const MobileCuaFlowPlatformSchema = z.enum(["android", "ios", "any"]);
+export const MobileCuaFlowPlatformSchema = z.enum(["android", "ios", "harmony", "any"]);
 export type MobileCuaFlowPlatform = z.infer<typeof MobileCuaFlowPlatformSchema>;
 
 export const MobileCuaFlowSchema = z.object({

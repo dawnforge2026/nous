@@ -19,6 +19,7 @@ export * from "./desktop-cua-flow-runner.js";
 export * from "./mobile-cua-error.js";
 export * from "./mobile-adb-wire.js";
 export * from "./mobile-hot-driver.js";
+export * from "./mobile-harmony-driver.js";
 export * from "./mobile-cua-tree.js";
 export * from "./mobile-cua-script-runner.js";
 export * from "./mobile-cua-flow-compiler.js";
