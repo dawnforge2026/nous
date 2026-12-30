@@ -380,13 +380,70 @@ describe("UI v2 Calm Precision Design System & Shell", () => {
       }),
     );
 
-    // Extract right-zone actions slice and verify strictly 3 top-level buttons (Context Ring, Inspector Toggle, Overflow •••)
+    // Extract right-zone actions slice and verify strictly 3 top-level buttons when inspectorOpen=true
+    // (Context Ring, Inspector Toggle, Overflow •••) — zero duplicate SideChat button!
     const actionsStart = html.indexOf('data-testid="conversation-header-actions"');
     expect(actionsStart).toBeGreaterThan(-1);
     const actionsSlice = html.slice(actionsStart);
     const rightButtons = actionsSlice.match(/<button\b/g) ?? [];
-    expect(rightButtons.length).toBe(4);
-    expect(actionsSlice).toContain('data-testid="header-sidechat-toggle"');
+    expect(rightButtons.length).toBe(3);
+    expect(actionsSlice).not.toContain('data-testid="header-sidechat-toggle"');
+
+    // When Right Inspector is collapsed (`inspectorOpen: false`), 1-click SideChat toggle appears cleanly
+    const collapsedHtml = renderToStaticMarkup(
+      createElement(ConversationHeader, {
+        session: sess,
+        bot,
+        node,
+        project: proj,
+        activeStreamSessionId: sess.id,
+        topBarLeftInset: 14,
+        isMacOverlay: false,
+        inspectorOpen: false,
+        editingTitle: false,
+        setEditingTitle: () => undefined,
+        titleDraft: sess.title ?? "",
+        setTitleDraft: () => undefined,
+        onSaveTitle: async () => undefined,
+        onRefreshTitleFromGoal: async () => undefined,
+        linkedWorkstream: ws,
+        selectableWorkstreams: [ws],
+        delegationChildCount: 0,
+        workstreamModalOpen: false,
+        setWorkstreamModalOpen: () => undefined,
+        wsDraftId: ws.id,
+        setWsDraftId: () => undefined,
+        wsDraftStageTag: "开发",
+        setWsDraftStageTag: () => undefined,
+        wsDraftContextMode: "standard",
+        setWsDraftContextMode: () => undefined,
+        wsIncludeSubtree: true,
+        setWsIncludeSubtree: () => undefined,
+        savingWsLink: false,
+        onOpenWorkstreamModal: () => undefined,
+        onSaveWorkstreamLink: async () => undefined,
+        onDetachWorkstream: async () => undefined,
+        onOpenForkModal: () => undefined,
+        onConfirmFork: async () => undefined,
+        setForkModalOpen: () => undefined,
+        contextWaterLevel: waterLevel,
+        rolloverChainInfo: {
+          segments: [sess],
+          currentIdx: 0,
+          latestSegment: sess,
+          isViewingOlderSegment: false,
+          targetLatestSessionId: sess.id,
+        },
+        effectiveRolloverCount: 0,
+        rolloverBadgeLabel: null,
+        onOpenInspector: () => undefined,
+      }),
+    );
+    const collapsedActionsSlice = collapsedHtml.slice(
+      collapsedHtml.indexOf('data-testid="conversation-header-actions"'),
+    );
+    expect((collapsedActionsSlice.match(/<button\b/g) ?? []).length).toBe(4);
+    expect(collapsedActionsSlice).toContain('data-testid="header-sidechat-toggle"');
 
     expect(actionsSlice).toContain('data-testid="context-water-level"');
     expect(actionsSlice).toContain("48%");

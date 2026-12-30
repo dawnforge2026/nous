@@ -36,7 +36,6 @@ import {
   Search,
   Server,
   Shield,
-  Sparkles,
   Star,
   Terminal,
   X,
@@ -90,7 +89,6 @@ import {
   isImageAttachment,
   isVideoAttachment,
   PERMISSION_RANK,
-  SLASH_COMMANDS,
   type PendingAttachment,
 } from "./helpers.js";
 export {
@@ -121,6 +119,7 @@ import {
   insertVoiceTextAtCursor,
   useVoiceDictation,
 } from "./useVoiceDictation.js";
+import { ProviderBrandIcon } from "../ui/ProviderBrandIcon.js";
 
 export const SEND_SHORTCUT_CHANGED_EVENT = "nous:send-shortcut-changed";
 
@@ -1176,8 +1175,6 @@ export function ConversationComposer({
     session.botId,
   );
   const resolvedPromptTemplates = promptTemplates ?? fetchedPromptTemplates;
-  const [templatePopoverOpen, setTemplatePopoverOpen] = useState<boolean>(false);
-  const [templatePopoverQuery, setTemplatePopoverQuery] = useState<string>("");
   const [dismissedSlashKey, setDismissedSlashKey] = useState<string | null>(null);
   const [activeTemplateForVars, setActiveTemplateForVars] = useState<PromptTemplateRecord | null>(
     null,
@@ -1187,28 +1184,6 @@ export function ConversationComposer({
     range: { start: number; end: number } | null;
   }>({ source: "slash", range: null });
   const slashPickerHostRef = useRef<HTMLDivElement | null>(null);
-  const plusTriggerBtnRef = useRef<HTMLButtonElement | null>(null);
-
-  useEffect(() => {
-    if (!templatePopoverOpen || typeof document === "undefined") return;
-    const onDocMouseDown = (e: MouseEvent) => {
-      const target = e.target as Node | null;
-      if (!target) return;
-      if (slashPickerHostRef.current?.contains(target)) return;
-      if (plusTriggerBtnRef.current?.contains(target)) return;
-      setTemplatePopoverOpen(false);
-      setTemplatePopoverQuery("");
-    };
-    document.addEventListener("mousedown", onDocMouseDown);
-    return () => document.removeEventListener("mousedown", onDocMouseDown);
-  }, [templatePopoverOpen]);
-
-  const popoverSlashCommands = useMemo(() => {
-    if (matchedSlashCommands.length === 0) return SLASH_COMMANDS;
-    const seen = new Set<string>(SLASH_COMMANDS.map((c) => c.cmd));
-    const extra = matchedSlashCommands.filter((c) => !seen.has(c.cmd));
-    return extra.length > 0 ? [...SLASH_COMMANDS, ...extra] : SLASH_COMMANDS;
-  }, [matchedSlashCommands]);
 
   const activeSlashRange = useMemo(() => {
     if (isViewingOlderSegment) return null;
@@ -1229,15 +1204,6 @@ export function ConversationComposer({
   }, [prompt, caretPos, dismissedSlashKey]);
 
   const slashPickerEntries = useMemo(() => {
-    if (templatePopoverOpen) {
-      return buildSlashPickerEntries({
-        templates: resolvedPromptTemplates,
-        commands: popoverSlashCommands,
-        nativeCommands: effectiveNativeCommands,
-        query: templatePopoverQuery,
-        includeCommands: true,
-      });
-    }
     if (activeSlashQuery !== null) {
       return buildSlashPickerEntries({
         templates: resolvedPromptTemplates,
@@ -1249,23 +1215,19 @@ export function ConversationComposer({
     }
     return [] as SlashPickerEntry[];
   }, [
-    templatePopoverOpen,
-    templatePopoverQuery,
     activeSlashQuery,
     activeSlashRange,
     resolvedPromptTemplates,
-    popoverSlashCommands,
     matchedSlashCommands,
     effectiveNativeCommands,
   ]);
 
-  const showUnifiedSlashPicker =
-    templatePopoverOpen || (activeSlashQuery !== null && slashPickerEntries.length > 0);
+  const showUnifiedSlashPicker = activeSlashQuery !== null && slashPickerEntries.length > 0;
   const effectiveSlashHintsOpen = showUnifiedSlashPicker || showSlashHints;
 
   useEffect(() => {
     setSlashActiveIdx(0);
-  }, [templatePopoverOpen, templatePopoverQuery, activeSlashQuery, setSlashActiveIdx]);
+  }, [activeSlashQuery, setSlashActiveIdx]);
 
   const insertTemplateBodyIntoComposer = (
     renderedText: string,
@@ -1306,12 +1268,10 @@ export function ConversationComposer({
   };
 
   const handleSelectSlashEntry = (entry: SlashPickerEntry) => {
-    const source: "slash" | "popover" = templatePopoverOpen ? "popover" : "slash";
+    const source: "slash" | "popover" = "slash";
     const rangeSnapshot = activeSlashRange
       ? { start: activeSlashRange.start, end: activeSlashRange.end }
       : null;
-    setTemplatePopoverOpen(false);
-    setTemplatePopoverQuery("");
     if (entry.kind === "command") {
       executeSlashCommand(entry.cmd);
       textareaRef.current?.focus();
@@ -1571,19 +1531,15 @@ export function ConversationComposer({
         <div ref={slashPickerHostRef}>
           <PromptTemplatePicker
             open={showUnifiedSlashPicker}
-            mode={templatePopoverOpen ? "popover" : "slash"}
+            mode="slash"
             entries={slashPickerEntries}
             activeIdx={slashActiveIdx}
             onChangeActiveIdx={setSlashActiveIdx}
             providerBadge={providerShortBadge}
             capabilitiesSource={nativeCapabilities?.source ?? null}
             isPlanMode={isPlanMode}
-            searchQuery={templatePopoverQuery}
-            onSearchQueryChange={setTemplatePopoverQuery}
             onSelectEntry={handleSelectSlashEntry}
             onOpenManager={() => {
-              setTemplatePopoverOpen(false);
-              setTemplatePopoverQuery("");
               if (onOpenTemplateManager) {
                 onOpenTemplateManager();
               } else {
@@ -1591,10 +1547,7 @@ export function ConversationComposer({
               }
             }}
             onClose={() => {
-              if (templatePopoverOpen) {
-                setTemplatePopoverOpen(false);
-                setTemplatePopoverQuery("");
-              } else if (activeSlashRange) {
+              if (activeSlashRange) {
                 setDismissedSlashKey(`${activeSlashRange.start}:${prompt}`);
               }
               textareaRef.current?.focus();
@@ -2401,7 +2354,7 @@ export function ConversationComposer({
                 }
               }
 
-              if (showUnifiedSlashPicker && !templatePopoverOpen && slashPickerEntries.length > 0) {
+              if (showUnifiedSlashPicker && slashPickerEntries.length > 0) {
                 if (e.key === "ArrowDown") {
                   e.preventDefault();
                   setSlashActiveIdx((i) => (i + 1) % slashPickerEntries.length);
@@ -2509,7 +2462,7 @@ export function ConversationComposer({
           {/* Streamlined 2-Group Bottom Toolbar: Left controls | Right voice + stop/send */}
           <div className="nous-composer-toolbar">
             <div className="nous-composer-left">
-              {/* Group 1a: Unified `+` 2-Item Dropdown Menu (Upload Files/Screenshots + Commands & Templates) */}
+              {/* Group 1a: Direct 1-Click `+` File / Image Upload Button */}
               <input
                 ref={fileInputRef}
                 type="file"
@@ -2522,58 +2475,19 @@ export function ConversationComposer({
                   }
                 }}
               />
-              <DropdownMenu.Root>
-                <DropdownMenu.Trigger asChild>
-                  <button
-                    ref={plusTriggerBtnRef}
-                    type="button"
-                    data-testid="composer-attach-btn"
-                    className="nous-composer-icon-btn nous-touch-target"
-                    data-active={templatePopoverOpen ? "true" : "false"}
-                    disabled={isViewingOlderSegment}
-                    title={
-                      suppressDesktopShortcutHints
-                        ? "上传文件/截图或打开指令与模板"
-                        : `上传文件/截图或打开指令与模板（支持 ${pasteShortcutLabel} 粘贴与 / 唤起）`
-                    }
-                    aria-label="添加附件或打开指令与提示词模板"
-                  >
-                    <Plus size={14} />
-                  </button>
-                </DropdownMenu.Trigger>
-                <DropdownMenu.Portal>
-                  <DropdownMenu.Content
-                    className="radix-menu"
-                    data-testid="composer-plus-menu"
-                    side="top"
-                    align="start"
-                    sideOffset={6}
-                    onCloseAutoFocus={(e) => e.preventDefault()}
-                  >
-                    <DropdownMenu.Item
-                      data-testid="composer-menu-upload-btn"
-                      className="radix-menu-item"
-                      onSelect={() => fileInputRef.current?.click()}
-                    >
-                      <Paperclip size={13} />
-                      <span>上传文件 / 截图</span>
-                    </DropdownMenu.Item>
-                    <DropdownMenu.Item
-                      data-testid="composer-menu-templates-btn"
-                      className="radix-menu-item"
-                      onSelect={() => {
-                        setTemplatePopoverOpen(true);
-                        setTemplatePopoverQuery("");
-                      }}
-                    >
-                      <Sparkles size={13} />
-                      <span>指令与提示词模板 (/)</span>
-                    </DropdownMenu.Item>
-                  </DropdownMenu.Content>
-                </DropdownMenu.Portal>
-              </DropdownMenu.Root>
+              <button
+                type="button"
+                data-testid="composer-attach-btn"
+                className="nous-composer-icon-btn nous-touch-target"
+                disabled={isViewingOlderSegment}
+                onClick={() => fileInputRef.current?.click()}
+                title="添加文件或图片"
+                aria-label="添加文件或图片"
+              >
+                <Plus size={14} />
+              </button>
 
-              {/* Group 1b: Merged `Provider · Model · Effort` Pill (strictly masked during unrevealed Blind Mode) */}
+              {/* Group 1b: Merged `Provider · Model · Effort` Trigger (unified with SideChat + CLI Brand Icon; masked during Blind Mode) */}
               {blindRaceAlias ? (
                 <span
                   data-testid="composer-blind-locked-badge"
@@ -2593,13 +2507,14 @@ export function ConversationComposer({
                       data-model={session.model}
                       data-supports-effort={activeSessionEffortState.supportsEffort ? "true" : "false"}
                       data-open={modelMenuOpen ? "true" : "false"}
-                      className="nous-composer-pill nous-composer-model-pill"
+                      className="nous-composer-pill nous-composer-model-pill nous-model-picker-trigger"
                       aria-label={
                         activeSessionEffortState.supportsEffort
                           ? `切换 Provider、模型与推理强度 (${providerShortBadge} · ${friendlyModelLabel} · ${displayedSessionEffort})`
                           : `切换 Provider 与模型 (${providerShortBadge} · ${friendlyModelLabel})`
                       }
                     >
+                      <ProviderBrandIcon provider={session.provider} size={13.5} />
                       <span
                         data-testid="composer-provider-badge"
                         className="nous-composer-provider-badge"
@@ -2669,6 +2584,7 @@ export function ConversationComposer({
                                   {group.isCurrent && (
                                     <span className="nous-provider-tab-dot" aria-hidden="true" />
                                   )}
+                                  <ProviderBrandIcon provider={group.providerId} size={12.5} />
                                   <span>{formatProviderShortBadge(group.providerId)}</span>
                                 </button>
                               );
@@ -2677,6 +2593,7 @@ export function ConversationComposer({
                         ) : (
                           <div className="nous-model-popover-single-head">
                             <span className="nous-provider-tab-dot" aria-hidden="true" />
+                            <ProviderBrandIcon provider={activeTabProviderId} size={13} />
                             <span>{activeTabGroup?.providerLabel ?? providerShortBadge}</span>
                           </div>
                         )}

@@ -249,6 +249,8 @@ describe("Wave 2B-1: PC SideChat Composer Parity & User Attachments", () => {
       }),
     );
     expect(sidechatHtml).toContain('data-testid="sidechat-plus-menu-btn"');
+    expect(sidechatHtml).toContain('title="添加文件或图片"');
+    expect(sidechatHtml).not.toContain('aria-haspopup="menu"');
     expect(sidechatHtml).toContain('data-testid="sidechat-voice-btn"');
     expect(sidechatHtml).toContain("persisted sidechat draft");
 
@@ -418,6 +420,8 @@ describe("Wave 2B-1: Main Composer Unified + Menu, Mid-Draft /, Effort Cycle, Fa
       }),
     );
     expect(composerHtml).toContain('data-testid="composer-attach-btn"');
+    expect(composerHtml).toContain('title="添加文件或图片"');
+    expect(composerHtml).not.toContain('data-testid="composer-plus-menu"');
     expect(composerHtml).not.toContain('data-testid="composer-slash-btn"');
     expect(composerHtml).not.toContain("nous-composer-toolbar-divider");
     expect(composerHtml).toContain('data-testid="prompt-template-picker"');

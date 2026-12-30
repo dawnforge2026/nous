@@ -516,17 +516,16 @@ export function SubagentDetailDrawer({
     <div
       className="nous-subagent-drawer-backdrop"
       data-testid="subagent-detail-backdrop"
-      onClick={(e) => {
-        if (e.target === e.currentTarget) onClose();
-      }}
+      data-non-modal="true"
     >
       <aside
         className="nous-subagent-drawer"
         data-testid="subagent-detail-drawer"
         data-subagent-id={effectiveLane.subagentId}
         data-state="open"
+        data-docked="true"
         role="dialog"
-        aria-modal="true"
+        aria-modal="false"
         aria-label={`子代理详情：${cleanRole}`}
       >
         {/* Sticky Drawer Header */}

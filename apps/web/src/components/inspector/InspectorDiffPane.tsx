@@ -2002,7 +2002,7 @@ export function InspectorDiffPane({
             </>
           )}
 
-          <div style={{ flex: 1, minHeight: 0 }}>
+          <div style={{ flex: 1, minHeight: 0, display: "flex", flexDirection: "column", overflow: "hidden" }}>
             <DiffViewerPanel
               rawDiff={rawDiff}
               theme={theme}

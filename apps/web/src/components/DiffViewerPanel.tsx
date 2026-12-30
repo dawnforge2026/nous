@@ -1,5 +1,6 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import "@git-diff-view/react/styles/diff-view-pure.css";
+import "../styles/diff-studio.css";
 import * as Popover from "@radix-ui/react-popover";
 import { useImeCompositionGuard } from "../lib/ime.js";
 import {
@@ -18,7 +19,11 @@ import {
   ChevronRight,
   Columns2,
   FileCode2,
+  Folder,
+  FolderOpen,
   GitCommitHorizontal,
+  Info,
+  List,
   ListTree,
   Loader2,
   MessageSquarePlus,
@@ -28,6 +33,7 @@ import {
   Plus,
   RotateCcw,
   Rows2,
+  Search,
   Send,
   Sparkles,
   Trash2,
@@ -49,6 +55,14 @@ import {
   type DiffReviewSide,
 } from "../lib/diff-review.js";
 import { useConfirm } from "./ConfirmDialog.js";
+import {
+  buildDiffFileTree,
+  filterDiffFileEntries,
+  getDiffPathBaseName,
+  resolveDiffFileStatus,
+  type DiffFileTreeEntry,
+  type DiffFileTreeNode,
+} from "./inspector/diff-file-tree.js";
 
 const AUTO_COLLAPSE_LINE_THRESHOLD = 400;
 export const LARGE_DIFF_FILE_COUNT_THRESHOLD = 20;
@@ -640,7 +654,11 @@ export function DiffViewerPanel({
   const confirm = useConfirm();
   const [splitMode, setSplitMode] = useState(false);
   const [wrapLines, setWrapLines] = useState(true);
-  const [fileListOpen, setFileListOpen] = useState(false);
+  const [fileListOpen, setFileListOpen] = useState(true);
+  const [fileViewMode, setFileViewMode] = useState<"tree" | "flat">("tree");
+  const [fileFilterQuery, setFileFilterQuery] = useState("");
+  const [collapsedFolders, setCollapsedFolders] = useState<Record<string, boolean>>({});
+  const [activeFileKey, setActiveFileKey] = useState<string | null>(null);
   const [expandedOverrides, setExpandedOverrides] = useState<Record<string, boolean>>({});
   const [highlightOverrides, setHighlightOverrides] = useState<Record<string, boolean>>({});
   const cardRefs = useRef<Record<string, HTMLDivElement | null>>({});
@@ -781,10 +799,44 @@ export function DiffViewerPanel({
   };
 
   const scrollToFile = useCallback((key: string) => {
+    setActiveFileKey(key);
     setExpandedOverrides((prev) => ({ ...prev, [key]: true }));
     window.requestAnimationFrame(() => {
       cardRefs.current[key]?.scrollIntoView({ behavior: "smooth", block: "start" });
     });
+  }, []);
+
+  const fileTreeEntries = useMemo<DiffFileTreeEntry[]>(
+    () =>
+      files.map((file, idx) => {
+        const key = fileKeys[idx]!;
+        return {
+          key,
+          fileName: file.fileName,
+          ...(file.oldFileName ? { oldFileName: file.oldFileName } : {}),
+          baseName: getDiffPathBaseName(file.fileName),
+          status: resolveDiffFileStatus(file),
+          additions: file.additions,
+          deletions: file.deletions,
+          ...(file.isBinary ? { isBinary: true } : {}),
+          commentCount: reviewEnabled ? (commentsByFile.get(file.fileName)?.length ?? 0) : 0,
+        };
+      }),
+    [files, fileKeys, reviewEnabled, commentsByFile],
+  );
+
+  const filteredFileEntries = useMemo(
+    () => (files.length >= 6 ? filterDiffFileEntries(fileTreeEntries, fileFilterQuery) : fileTreeEntries),
+    [files.length, fileTreeEntries, fileFilterQuery],
+  );
+
+  const fileTreeNodes = useMemo(
+    () => buildDiffFileTree(filteredFileEntries),
+    [filteredFileEntries],
+  );
+
+  const toggleDiffTreeFolder = useCallback((folderId: string) => {
+    setCollapsedFolders((prev) => ({ ...prev, [folderId]: !prev[folderId] }));
   }, []);
 
   const handleAddReviewComment = useCallback(
@@ -1241,7 +1293,7 @@ export function DiffViewerPanel({
   const shortMergeBase = mergeBaseOid?.trim() ? mergeBaseOid.trim().slice(0, 7) : null;
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", height: "100%", minHeight: 0 }}>
+    <div className="nous-diff-studio-root">
       {/* Subtle inline warning when a silent background refresh fails while existing Diff stays rendered */}
       {error && (
         <div
@@ -1402,115 +1454,250 @@ export function DiffViewerPanel({
       {/* Inline Review Comments Action Strip (P0-2) */}
       {reviewActionBar}
 
-      {/* Large-diff OOM protection info bar */}
-      {largeDiffMode && (
-        <div
-          role="status"
-          data-testid="large-diff-guard-banner"
-          style={{
-            padding: "6px 12px",
-            borderBottom: "1px solid var(--border-hairline)",
-            background: "var(--bg-subtle)",
-            color: "var(--text-secondary)",
-            fontSize: 12,
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "space-between",
-            gap: 8,
-            flexShrink: 0,
-          }}
-        >
-          <span>{formatLargeDiffBannerText(files.length, defaultExpandedKeys.size)}</span>
-        </div>
-      )}
-
-      {/* Collapsible File Jump List */}
-      {fileListOpen && files.length > 1 && (
-        <div
-          style={{
-            borderBottom: "1px solid var(--border-hairline)",
-            background: "var(--bg-sidebar)",
-            padding: "8px 12px",
-            maxHeight: 168,
-            overflowY: "auto",
-            display: "flex",
-            flexDirection: "column",
-            gap: 3,
-            flexShrink: 0,
-          }}
-        >
-          {files.map((file, idx) => {
-            const key = fileKeys[idx]!;
-            const fileCommentCount = reviewEnabled
-              ? (commentsByFile.get(file.fileName)?.length ?? 0)
-              : 0;
-            return (
+      {/* Left-Right Split Diff Studio Body (auto-stacks cleanly < 520px container width) */}
+      <div
+        className="nous-diff-split-body"
+        data-testid="diff-split-layout"
+        data-filelist-open={fileListOpen && files.length > 1 ? "true" : "false"}
+      >
+        {/* LEFT: Collapsible Hierarchical Directory Tree / Flat Changed-Files Explorer */}
+        {fileListOpen && files.length > 1 && (
+          <aside
+            className="nous-diff-file-sidebar"
+            data-testid="diff-file-sidebar"
+            data-view-mode={fileViewMode}
+            aria-label="变更文件导航"
+          >
+            <div className="nous-diff-file-sidebar-header">
+              <span className="nous-diff-file-sidebar-title">
+                变更文件 ({filteredFileEntries.length}
+                {filteredFileEntries.length !== files.length ? `/${files.length}` : ""})
+              </span>
               <button
-                key={key}
                 type="button"
-                onClick={() => scrollToFile(key)}
-                className="sidebar-nav-item"
-                style={{
-                  width: "100%",
-                  border: "none",
-                  background: "transparent",
-                  padding: "4px 8px",
-                  borderRadius: "var(--radius-sm)",
-                  display: "flex",
-                  alignItems: "center",
-                  justifyContent: "space-between",
-                  gap: 8,
-                  cursor: "pointer",
-                  fontSize: 12,
-                  color: "var(--text-primary)",
-                  textAlign: "left",
-                }}
+                data-testid="diff-file-view-mode-toggle"
+                data-view-mode={fileViewMode}
+                className="nous-diff-file-view-toggle"
+                onClick={() => setFileViewMode((m) => (m === "tree" ? "flat" : "tree"))}
+                title={fileViewMode === "tree" ? "切换为平铺列表视图" : "切换为目录树视图"}
+                aria-label={fileViewMode === "tree" ? "切换为平铺列表" : "切换为目录树"}
               >
-                <span
-                  className="mono"
+                {fileViewMode === "tree" ? <ListTree size={11} /> : <List size={11} />}
+                <span>{fileViewMode === "tree" ? "目录树" : "平铺"}</span>
+              </button>
+            </div>
+
+            {files.length >= 6 && (
+              <div className="nous-diff-file-filter-wrap">
+                <Search size={11.5} className="nous-diff-file-filter-icon" />
+                <input
+                  type="text"
+                  data-testid="diff-file-filter-input"
+                  className="nous-diff-file-filter-input"
+                  value={fileFilterQuery}
+                  onChange={(e) => setFileFilterQuery(e.target.value)}
+                  placeholder="筛选文件名或路径..."
+                  aria-label="筛选变更文件"
+                />
+                {fileFilterQuery && (
+                  <button
+                    type="button"
+                    className="nous-diff-file-filter-clear"
+                    aria-label="清空文件筛选"
+                    onClick={() => setFileFilterQuery("")}
+                  >
+                    <X size={10.5} />
+                  </button>
+                )}
+              </div>
+            )}
+
+            <div className="nous-diff-file-sidebar-list" role="tree" aria-label="变更文件树">
+              {filteredFileEntries.length === 0 ? (
+                <div
                   style={{
-                    overflow: "hidden",
-                    textOverflow: "ellipsis",
-                    whiteSpace: "nowrap",
-                    minWidth: 0,
+                    padding: "14px 8px",
+                    textAlign: "center",
+                    fontSize: 11.5,
+                    color: "var(--text-muted)",
                   }}
                 >
-                  {file.fileName}
-                </span>
-                <span className="mono" style={{ fontSize: 11, flexShrink: 0, display: "inline-flex", alignItems: "center", gap: 6 }}>
-                  {fileCommentCount > 0 && (
-                    <span className="ui-badge ui-badge-accent" title={`${fileCommentCount} 条待发批注`}>
-                      <MessageSquareText size={10} />
-                      <span>{fileCommentCount}</span>
-                    </span>
-                  )}
-                  {file.isBinary ? (
-                    <span className="ui-badge">Binary</span>
-                  ) : (
-                    <>
-                      <span style={{ color: "var(--status-ok)" }}>+{file.additions}</span>
-                      <span style={{ color: "var(--status-danger)" }}>-{file.deletions}</span>
-                    </>
-                  )}
-                </span>
-              </button>
-            );
-          })}
-        </div>
-      )}
+                  无匹配文件
+                </div>
+              ) : fileViewMode === "tree" ? (
+                (() => {
+                  const renderNodes = (nodes: readonly DiffFileTreeNode[], depth: number): ReactNode =>
+                    nodes.map((node) => {
+                      const padLeft = 6 + depth * 12;
+                      if (node.kind === "folder") {
+                        const isCollapsed = Boolean(collapsedFolders[node.id]);
+                        return (
+                          <div key={node.id} role="treeitem" aria-expanded={!isCollapsed}>
+                            <button
+                              type="button"
+                              data-testid="diff-tree-folder"
+                              data-folder-path={node.fullPath}
+                              data-collapsed={isCollapsed ? "true" : "false"}
+                              className="nous-diff-tree-folder-row"
+                              style={{ paddingLeft: padLeft }}
+                              title={`${node.fullPath} (${node.fileCount} 个文件)`}
+                              onClick={() => toggleDiffTreeFolder(node.id)}
+                            >
+                              <span className="nous-diff-tree-row-main">
+                                {isCollapsed ? (
+                                  <ChevronRight size={11.5} style={{ flexShrink: 0, color: "var(--text-muted)" }} />
+                                ) : (
+                                  <ChevronDown size={11.5} style={{ flexShrink: 0, color: "var(--text-muted)" }} />
+                                )}
+                                {isCollapsed ? (
+                                  <Folder size={12} style={{ flexShrink: 0, color: "var(--text-muted)" }} />
+                                ) : (
+                                  <FolderOpen size={12} style={{ flexShrink: 0, color: "var(--accent-primary)" }} />
+                                )}
+                                <span className="nous-diff-tree-folder-name mono">{node.name}</span>
+                              </span>
+                              <span className="nous-diff-tree-folder-count">{node.fileCount}</span>
+                            </button>
+                            {!isCollapsed && node.children.length > 0 && (
+                              <div role="group">{renderNodes(node.children, depth + 1)}</div>
+                            )}
+                          </div>
+                        );
+                      }
 
-      {/* File patches — EVERY patch card MUST keep flexShrink: 0 to prevent flex compression clipping (P0-08) */}
-      <div
-        style={{
-          flex: 1,
-          minHeight: 0,
-          overflowY: "auto",
-          padding: 12,
-          display: "flex",
-          flexDirection: "column",
-          gap: largeDiffMode ? 6 : 12,
-        }}
-      >
+                      const entry = node.entry;
+                      const isSelected = activeFileKey === entry.key;
+                      return (
+                        <button
+                          key={node.id}
+                          type="button"
+                          role="treeitem"
+                          aria-selected={isSelected}
+                          data-testid="diff-tree-file"
+                          data-file-path={entry.fileName}
+                          data-file-status={entry.status}
+                          data-active={isSelected ? "true" : "false"}
+                          className="nous-diff-tree-file-row"
+                          style={{ paddingLeft: padLeft + 10 }}
+                          title={
+                            entry.oldFileName && entry.oldFileName !== entry.fileName
+                              ? `${entry.oldFileName} → ${entry.fileName}`
+                              : entry.fileName
+                          }
+                          onClick={() => scrollToFile(entry.key)}
+                        >
+                          <span className="nous-diff-tree-row-main">
+                            <span
+                              className={`nous-diff-status-badge nous-diff-status-badge--${entry.status} mono`}
+                              aria-label={`状态 ${entry.status}`}
+                            >
+                              {entry.status}
+                            </span>
+                            <span className="nous-diff-tree-file-name mono">{entry.baseName}</span>
+                          </span>
+                          <span className="nous-diff-tree-file-meta mono">
+                            {(entry.commentCount ?? 0) > 0 && (
+                              <span className="ui-badge ui-badge-accent" style={{ fontSize: 9.5, padding: "0 4px" }}>
+                                {entry.commentCount}
+                              </span>
+                            )}
+                            {entry.isBinary ? (
+                              <span style={{ color: "var(--text-muted)" }}>Bin</span>
+                            ) : (
+                              <>
+                                {entry.additions > 0 && (
+                                  <span style={{ color: "var(--status-ok)" }}>+{entry.additions}</span>
+                                )}
+                                {entry.deletions > 0 && (
+                                  <span style={{ color: "var(--status-danger)" }}>-{entry.deletions}</span>
+                                )}
+                              </>
+                            )}
+                          </span>
+                        </button>
+                      );
+                    });
+                  return renderNodes(fileTreeNodes, 0);
+                })()
+              ) : (
+                filteredFileEntries.map((entry) => {
+                  const isSelected = activeFileKey === entry.key;
+                  return (
+                    <button
+                      key={entry.key}
+                      type="button"
+                      role="treeitem"
+                      aria-selected={isSelected}
+                      data-testid="diff-flat-file"
+                      data-file-path={entry.fileName}
+                      data-file-status={entry.status}
+                      data-active={isSelected ? "true" : "false"}
+                      className="nous-diff-tree-file-row"
+                      style={{ paddingLeft: 7 }}
+                      title={
+                        entry.oldFileName && entry.oldFileName !== entry.fileName
+                          ? `${entry.oldFileName} → ${entry.fileName}`
+                          : entry.fileName
+                      }
+                      onClick={() => scrollToFile(entry.key)}
+                    >
+                      <span className="nous-diff-tree-row-main">
+                        <span
+                          className={`nous-diff-status-badge nous-diff-status-badge--${entry.status} mono`}
+                          aria-label={`状态 ${entry.status}`}
+                        >
+                          {entry.status}
+                        </span>
+                        <span className="nous-diff-tree-file-name mono">{entry.fileName}</span>
+                      </span>
+                      <span className="nous-diff-tree-file-meta mono">
+                        {(entry.commentCount ?? 0) > 0 && (
+                          <span className="ui-badge ui-badge-accent" style={{ fontSize: 9.5, padding: "0 4px" }}>
+                            {entry.commentCount}
+                          </span>
+                        )}
+                        {entry.isBinary ? (
+                          <span style={{ color: "var(--text-muted)" }}>Bin</span>
+                        ) : (
+                          <>
+                            {entry.additions > 0 && (
+                              <span style={{ color: "var(--status-ok)" }}>+{entry.additions}</span>
+                            )}
+                            {entry.deletions > 0 && (
+                              <span style={{ color: "var(--status-danger)" }}>-{entry.deletions}</span>
+                            )}
+                          </>
+                        )}
+                      </span>
+                    </button>
+                  );
+                })
+              )}
+            </div>
+          </aside>
+        )}
+
+        {/* RIGHT: 100% Full Vertical Height Code Diff Canvas */}
+        <div className="nous-diff-canvas" data-testid="diff-canvas">
+          {/* Compact subtle inline strip for large-diff OOM protection */}
+          {largeDiffMode && (
+            <div
+              role="status"
+              data-testid="large-diff-guard-banner"
+              className="nous-diff-large-strip"
+              title={formatLargeDiffBannerText(files.length, defaultExpandedKeys.size)}
+            >
+              <Info size={11.5} style={{ flexShrink: 0, color: "var(--text-muted)" }} />
+              <span className="nous-diff-large-strip-text">
+                {formatLargeDiffBannerText(files.length, defaultExpandedKeys.size)}
+              </span>
+            </div>
+          )}
+
+          {/* File patches — EVERY patch card MUST keep flexShrink: 0 to prevent flex compression clipping (P0-08) */}
+          <div
+            className={`nous-diff-canvas-scroll${largeDiffMode ? " nous-diff-canvas-scroll--compact" : ""}`}
+          >
         {files.map((file, idx) => {
           const key = fileKeys[idx]!;
           const expanded = isFileExpanded(key);
@@ -1770,6 +1957,8 @@ export function DiffViewerPanel({
             </div>
           );
         })}
+          </div>
+        </div>
       </div>
     </div>
   );

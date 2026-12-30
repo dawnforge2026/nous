@@ -618,14 +618,19 @@ describe("@nous/web real-browser Playwright E2E: Composer Declutter, Split Busy 
     await page.getByTestId("composer-stop-btn").click();
     await page.getByTestId("composer-stop-btn").waitFor({ state: "hidden", timeout: 8_000 });
 
-    // 4. Unified `+` 2-item dropdown menu (`指令与提示词模板 (/)`) + typing `/` menu: shows synthesized `/plan`, native commands, Nous shortcuts, templates (+ manager)
-    await page.getByTestId("composer-attach-btn").click();
-    await page.getByTestId("composer-plus-menu").waitFor({ state: "visible", timeout: 5_000 });
-    await page.getByTestId("composer-menu-upload-btn").waitFor({ state: "visible" });
-    await page.getByTestId("composer-menu-templates-btn").click();
+    // 4. Direct 1-click `+` file chooser (NO intermediate dropdown menu) + typing `/` opens unified picker directly
+    const [fileChooser] = await Promise.all([
+      page.waitForEvent("filechooser", { timeout: 5_000 }),
+      page.getByTestId("composer-attach-btn").click(),
+    ]);
+    expect(fileChooser.isMultiple()).toBe(true);
+    expect(await page.getByTestId("composer-plus-menu").count()).toBe(0);
+
+    // Typing `/` in textarea opens unified picker directly: shows synthesized `/plan`, native commands, Nous shortcuts, templates (+ manager)
+    await promptInput.fill("/");
     const picker = page.getByTestId("prompt-template-picker");
     await picker.waitFor({ state: "visible", timeout: 5_000 });
-    expect(await picker.getAttribute("data-picker-mode")).toBe("popover");
+    expect(await picker.getAttribute("data-picker-mode")).toBe("slash");
     await page.getByTestId("slash-section-native").waitFor({ state: "visible" });
     await page.getByTestId("slash-section-nous").waitFor({ state: "visible" });
     await page.getByTestId("slash-section-templates").waitFor({ state: "visible" });
@@ -641,13 +646,13 @@ describe("@nous/web real-browser Playwright E2E: Composer Declutter, Split Busy 
     await planBanner.waitFor({ state: "visible", timeout: 8_000 });
     expect(receivedModes).toContain("plan");
 
-    // Re-open via `+` menu -> `/plan` displays active state & `已开启` badge
-    await page.getByTestId("composer-attach-btn").click();
-    await page.getByTestId("composer-menu-templates-btn").click();
+    // Re-open via typing `/` -> `/plan` displays active state & `已开启` badge
+    await promptInput.fill("/");
     await planOption.waitFor({ state: "visible", timeout: 5_000 });
     expect(await planOption.getAttribute("data-active")).toBe("true");
     expect((await planOption.textContent()) ?? "").toContain("已开启");
     await page.keyboard.press("Escape");
+    await promptInput.fill("");
 
     // 1-click exit from banner works
     await page.getByTestId("composer-exit-plan-btn").click();
@@ -660,12 +665,10 @@ describe("@nous/web real-browser Playwright E2E: Composer Declutter, Split Busy 
     await promptInput.press("Shift+Tab");
     await planBanner.waitFor({ state: "hidden", timeout: 8_000 });
 
-    // Typing `/` in textarea also surfaces `/plan`, Nous shortcuts & templates
-    await promptInput.fill("/");
+    // Mid-draft typing `/` after whitespace also opens template picker cleanly
+    await promptInput.fill("请帮我执行 /");
     await picker.waitFor({ state: "visible", timeout: 5_000 });
     expect(await picker.getAttribute("data-picker-mode")).toBe("slash");
-    await page.getByTestId("native-slash-option-plan").waitFor({ state: "visible" });
-    await page.getByTestId("slash-section-nous").waitFor({ state: "visible" });
     await page.getByTestId("slash-section-templates").waitFor({ state: "visible" });
     await page.keyboard.press("Escape");
     await promptInput.fill("");

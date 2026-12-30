@@ -3853,6 +3853,8 @@ export interface UnifiedDiffFile {
   fileName: string;
   oldFileName?: string;
   isRenamed?: boolean;
+  isNew?: boolean;
+  isDeleted?: boolean;
   isBinary?: boolean;
   fileLang: string;
   additions: number;
@@ -4025,6 +4027,8 @@ export function splitUnifiedDiffByFile(rawDiff: string): UnifiedDiffFile[] {
     let oldFileName = headerPaths.oldPath;
     let fileName = headerPaths.newPath || headerPaths.oldPath || "unknown";
     let isRenamed = false;
+    let isNew = false;
+    let isDeleted = false;
     let isBinary = false;
 
     const hunkStartIdx = lines.findIndex((l) => l.startsWith("@@"));
@@ -4040,12 +4044,18 @@ export function splitUnifiedDiffByFile(rawDiff: string): UnifiedDiffFile[] {
       } else if (line.startsWith("rename to ")) {
         fileName = unquoteGitPath(line.slice("rename to ".length));
         isRenamed = true;
+      } else if (line.startsWith("new file mode ")) {
+        isNew = true;
+      } else if (line.startsWith("deleted file mode ")) {
+        isDeleted = true;
       } else if (line.startsWith("--- ")) {
         const p = line.slice(4).trim();
-        if (p !== "/dev/null") minusPath = stripGitPrefix(p, "a/");
+        if (p === "/dev/null") isNew = true;
+        else minusPath = stripGitPrefix(p, "a/");
       } else if (line.startsWith("+++ ")) {
         const p = line.slice(4).trim();
-        if (p !== "/dev/null") plusPath = stripGitPrefix(p, "b/");
+        if (p === "/dev/null") isDeleted = true;
+        else plusPath = stripGitPrefix(p, "b/");
       } else if (/^Binary files .* differ$/.test(line) || line === "GIT binary patch") {
         isBinary = true;
       }
@@ -4076,6 +4086,8 @@ export function splitUnifiedDiffByFile(rawDiff: string): UnifiedDiffFile[] {
     files.push({
       fileName,
       ...(isRenamed && oldFileName && oldFileName !== fileName ? { oldFileName, isRenamed: true } : {}),
+      ...(isNew && !isRenamed ? { isNew: true } : {}),
+      ...(isDeleted && !isRenamed ? { isDeleted: true } : {}),
       ...(isBinary ? { isBinary: true } : {}),
       fileLang: inferDiffLanguage(fileName),
       additions,
