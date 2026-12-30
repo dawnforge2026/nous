@@ -421,6 +421,7 @@ export const ToolTimelineGroup = memo(function ToolTimelineGroup({
   sessionId,
   hubUrl,
   theme,
+  summaryTestId = "tool-group-toggle",
 }: {
   tools: ToolExecutionStep[];
   explicitLanes?: readonly NativeSubagentLane[];
@@ -428,6 +429,7 @@ export const ToolTimelineGroup = memo(function ToolTimelineGroup({
   sessionId?: string;
   hubUrl?: string;
   theme?: "light" | "dark";
+  summaryTestId?: string;
 }) {
   const [groupOpen, setGroupOpen] = useState(false);
   const [expandedSteps, setExpandedSteps] = useState<Record<string, boolean>>({});
@@ -446,13 +448,19 @@ export const ToolTimelineGroup = memo(function ToolTimelineGroup({
 
   const parentGroupEl =
     parentTools.length > 0 ? (
-      <div className="nous-tool-group" data-error-severity={errorInfo.severity}>
+      <div
+        className="nous-tool-group"
+        data-testid="tool-timeline-group"
+        data-error-severity={errorInfo.severity}
+      >
         <button
           type="button"
-          data-testid="tool-group-toggle"
+          data-testid={summaryTestId}
+          data-tool-group-toggle="true"
           onClick={() => setGroupOpen((v) => !v)}
           style={{
             width: "100%",
+            minWidth: 0,
             border: "none",
             background: "transparent",
             padding: "7px 11px",
@@ -587,9 +595,12 @@ export const ToolTimelineGroup = memo(function ToolTimelineGroup({
               return (
                 <div
                   key={step.id}
+                  data-testid={`tool-step-${step.callId}`}
+                  data-status={isStepError ? "error" : step.status}
                   style={{
                     borderBottom: "1px solid var(--border-hairline)",
                     opacity: isCancelled ? 0.72 : 1,
+                    minWidth: 0,
                   }}
                 >
                   <button
@@ -599,6 +610,7 @@ export const ToolTimelineGroup = memo(function ToolTimelineGroup({
                     }
                     style={{
                       width: "100%",
+                      minWidth: 0,
                       border: "none",
                       background: "transparent",
                       padding: "7px 12px",
@@ -623,7 +635,16 @@ export const ToolTimelineGroup = memo(function ToolTimelineGroup({
                       }}
                     >
                       <ToolCategoryIcon category={step.category} />
-                      <span style={{ fontWeight: 500, flexShrink: 0, whiteSpace: "nowrap" }}>
+                      <span
+                        style={{
+                          fontWeight: 500,
+                          flexShrink: cleanDetail ? 0 : 1,
+                          overflow: "hidden",
+                          textOverflow: "ellipsis",
+                          whiteSpace: "nowrap",
+                          maxWidth: cleanDetail ? "55%" : "100%",
+                        }}
+                      >
                         {cleanToolDisplayPath(step.label)}
                       </span>
                       {cleanDetail && (

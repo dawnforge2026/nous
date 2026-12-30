@@ -996,19 +996,10 @@ struct SideChatSheetView: View {
     private func sidechatEventRow(_ ev: SessionEvent) -> some View {
         switch ev.kind {
         case "user_msg", "user_steer":
-            let rawText = ev.textContent ?? ""
-            let imageArtifacts = ev.artifacts.filter(\.isImage)
-            let fileArtifacts = ev.artifacts.filter { !$0.isImage }
-            let precomputed = PrecomputedUserRowData(
-                rawText: rawText,
-                systemEnvelope: nil,
-                parsedUserMessage: ChannelMessageParser.parse(
-                    rawText,
-                    sessionSource: "sidechat",
-                    isDelegationSession: false
-                ),
-                imageArtifacts: imageArtifacts,
-                fileArtifacts: fileArtifacts
+            let precomputed = PrecomputedUserRowData.build(
+                for: ev,
+                sessionSource: "sidechat",
+                isDelegationSession: false
             )
             UserMessageRowView(
                 event: ev,
@@ -1090,18 +1081,14 @@ struct SideChatSheetView: View {
                 )
             }
 
+        case "provider_failover":
+            ConversationProviderFailoverRowView(event: ev)
+
+        case "model_switch":
+            ConversationModelSwitchRowView(event: ev)
+
         case "cancelled":
-            HStack(spacing: 6) {
-                Image(systemName: "stop.circle")
-                    .font(.caption)
-                    .foregroundStyle(NousTheme.inkTertiary)
-                Text(L10n.t("Turn cancelled", "本轮生成已取消"))
-                    .font(.caption)
-                    .foregroundStyle(NousTheme.inkSecondary)
-            }
-            .padding(.horizontal, 11)
-            .padding(.vertical, 8)
-            .calmCard(cornerRadius: 11)
+            ConversationCancelledRowView(event: ev)
 
         default:
             EmptyView()

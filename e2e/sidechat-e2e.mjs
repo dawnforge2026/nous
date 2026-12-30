@@ -892,30 +892,31 @@ async function run() {
       "policy_rejection",
       "Policy-rejected empty turn MUST render policy_rejection diagnostic card",
     );
-    const warnPill = page.locator('[data-testid="sidechat-tool-pill-1"]');
+    const toolGroup = page.locator('[data-testid="sidechat-stream"] [data-testid="tool-timeline-group"]').first();
     assertEqual(
-      await warnPill.getAttribute("data-tone"),
-      "warn",
-      "Blocked tool pill MUST use warning tone",
+      await toolGroup.getAttribute("data-error-severity"),
+      "fatal",
+      "Blocked tool timeline group MUST use fatal severity",
     );
+    const warnPill = page.locator('[data-testid="sidechat-tool-pill-1"]');
     const warnPillText = (await warnPill.textContent()) ?? "";
     assert(
-      !warnPillText.includes("只读检查") && warnPillText.includes("拦截"),
-      `Blocked tool pill MUST NOT claim 只读检查; got: ${warnPillText}`,
+      !warnPillText.includes("只读检查") && (warnPillText.includes("失败") || warnPillText.includes("报错")),
+      `Blocked tool timeline MUST NOT claim 只读检查; got: ${warnPillText}`,
     );
-    // Expand tool pill to verify error row + error output detail
+    // Expand unified ToolTimelineGroup and individual step to verify error badge + error output detail
     await warnPill.click();
-    await page.locator('[data-testid="sidechat-tool-row-call_l0_ls"]').waitFor({ state: "visible", timeout: 5_000 });
+    const blockedStep = page.locator('[data-testid="tool-step-call_l0_ls"]');
+    await blockedStep.waitFor({ state: "visible", timeout: 5_000 });
     assertEqual(
-      await page.locator('[data-testid="sidechat-tool-row-call_l0_ls"]').getAttribute("data-status"),
+      await blockedStep.getAttribute("data-status"),
       "error",
-      "Blocked tool row MUST have data-status=error",
+      "Blocked tool step MUST have data-status=error",
     );
+    await blockedStep.locator("button").first().click();
     assert(
-      ((await page.locator('[data-testid="sidechat-tool-row-call_l0_ls"]').textContent()) ?? "").includes(
-        "l0_write_or_exec_denied",
-      ),
-      "Expanded blocked tool row MUST show error detail snippet",
+      ((await blockedStep.textContent()) ?? "").includes("l0_write_or_exec_denied"),
+      "Expanded blocked tool step MUST show error detail snippet",
     );
     await assertSidechatLayoutGeometry(page, "1440x900-policy-rejected-light");
     if (screenshotDir) {

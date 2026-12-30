@@ -660,22 +660,10 @@ struct ConversationDetailView: View {
                    existing.fileArtifacts == fileArts {
                     userCache[ev.id] = existing
                 } else {
-                    let envelope: SystemTurnEnvelope? = (ev.kind == "user_msg" && !rawText.isEmpty)
-                        ? SystemTurnEnvelopeParser.parse(rawText)
-                        : nil
-                    let parsedUser: ParsedUserMessage? = (envelope == nil)
-                        ? ChannelMessageParser.parse(
-                            rawText,
-                            sessionSource: ev.payload["source"]?.stringValue ?? sessionEdgeKind,
-                            isDelegationSession: isDelegationSession
-                        )
-                        : nil
-                    userCache[ev.id] = PrecomputedUserRowData(
-                        rawText: rawText,
-                        systemEnvelope: envelope,
-                        parsedUserMessage: parsedUser,
-                        imageArtifacts: imageArts,
-                        fileArtifacts: fileArts
+                    userCache[ev.id] = PrecomputedUserRowData.build(
+                        for: ev,
+                        sessionSource: sessionEdgeKind,
+                        isDelegationSession: isDelegationSession
                     )
                 }
             }
@@ -1694,25 +1682,11 @@ struct ConversationDetailView: View {
         isFindMatch: Bool,
         isActiveFindMatch: Bool
     ) -> some View {
-        let precomputed = cachedTimeline.userDataByEventId[event.id] ?? {
-            let rawText = event.textContent ?? ""
-            let envelope: SystemTurnEnvelope? = (event.kind == "user_msg" && !rawText.isEmpty)
-                ? SystemTurnEnvelopeParser.parse(rawText)
-                : nil
-            let parsedUser: ParsedUserMessage? = (envelope == nil)
-                ? ChannelMessageParser.parse(
-                    rawText,
-                    sessionSource: event.payload["source"]?.stringValue ?? session?.edgeKind,
-                    isDelegationSession: (session?.parentSessionId != nil || session?.edgeKind == "delegation")
-                )
-                : nil
-            return PrecomputedUserRowData(
-                rawText: rawText,
-                systemEnvelope: envelope,
-                parsedUserMessage: parsedUser,
-                imageArtifacts: event.artifacts.filter { $0.mime.lowercased().hasPrefix("image/") }
-            )
-        }()
+        let precomputed = cachedTimeline.userDataByEventId[event.id] ?? PrecomputedUserRowData.build(
+            for: event,
+            sessionSource: session?.edgeKind,
+            isDelegationSession: (session?.parentSessionId != nil || session?.edgeKind == "delegation")
+        )
 
         UserMessageRowView(
             event: event,
@@ -2104,76 +2078,19 @@ struct ConversationDetailView: View {
     }
 
     private func providerFailoverPillRow(_ event: SessionEvent) -> some View {
-        let fromProv = event.payload["fromProvider"]?.stringValue
-        let toProv = event.payload["toProvider"]?.stringValue
-        let toModel = event.payload["toModel"]?.stringValue
-        let reason = event.payload["reason"]?.stringValue ?? event.payload["errorMessage"]?.stringValue ?? event.payload["message"]?.stringValue
-        let route: String = {
-            if let fromProv, let toProv {
-                return "\(fromProv) → \(toProv)\(toModel.map { " (\($0))" } ?? "")"
-            }
-            return toProv ?? toModel ?? ""
-        }()
-        let detail = [route, reason].compactMap { s -> String? in
-            guard let s, !s.isEmpty else { return nil }
-            return s
-        }.joined(separator: " · ")
-
-        return compactSystemPill(
-            icon: "arrow.triangle.swap",
-            tint: NousTheme.warn,
-            title: L10n.t("Provider Failover", "模型通道自动切换"),
-            detail: detail.isEmpty ? nil : detail
-        )
+        ConversationProviderFailoverRowView(event: event)
     }
 
     private func cancelledPillRow(_ event: SessionEvent) -> some View {
-        let reason = event.payload["reason"]?.stringValue ?? event.payload["message"]?.stringValue
-        return compactSystemPill(
-            icon: "stop.circle",
-            tint: NousTheme.inkSecondary,
-            title: L10n.t("Turn Cancelled", "本轮已中止"),
-            detail: reason
-        )
+        ConversationCancelledRowView(event: event)
     }
 
     private func modelSwitchPillRow(_ event: SessionEvent) -> some View {
-        let model = event.payload["model"]?.stringValue ?? ""
-        let toProvider = event.payload["toProvider"]?.stringValue
-        let effort = event.payload["effort"]?.stringValue
-        var parts: [String] = []
-        if !model.isEmpty { parts.append(model) }
-        if let toProvider, !toProvider.isEmpty { parts.append(toProvider) }
-        if let effort, !effort.isEmpty { parts.append(L10n.effortLevel(effort)) }
-
-        return compactSystemPill(
-            icon: "cpu",
-            tint: NousTheme.accent,
-            title: L10n.t("Model Switched", "已切换模型"),
-            detail: parts.isEmpty ? nil : parts.joined(separator: " · ")
-        )
+        ConversationModelSwitchRowView(event: event)
     }
 
     private func compactSystemPill(icon: String, tint: Color, title: String, detail: String?) -> some View {
-        HStack(alignment: .center, spacing: 7) {
-            Image(systemName: icon)
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(tint)
-            Text(title)
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(tint)
-                .fixedSize(horizontal: true, vertical: false)
-            if let detail, !detail.isEmpty {
-                Text(detail)
-                    .font(.caption2)
-                    .foregroundStyle(NousTheme.inkSecondary)
-                    .lineLimit(2)
-            }
-            Spacer(minLength: 0)
-        }
-        .padding(.horizontal, 11)
-        .padding(.vertical, 7)
-        .calmCard(cornerRadius: 10, fill: tint.opacity(0.07), border: tint.opacity(0.20))
+        ConversationCompactSystemPillView(icon: icon, tint: tint, title: title, detail: detail)
     }
 
     private func sessionRolledOverCardRow(_ event: SessionEvent) -> some View {

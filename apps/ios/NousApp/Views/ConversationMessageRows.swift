@@ -214,6 +214,33 @@ struct PrecomputedUserRowData: Equatable {
         self.imageArtifacts = imageArtifacts
         self.fileArtifacts = fileArtifacts
     }
+
+    /// Single source of truth for building user / synthetic system-envelope row data
+    /// shared by both main `ConversationDetailView` and `SideChatSheetView`.
+    static func build(
+        for event: SessionEvent,
+        sessionSource: String?,
+        isDelegationSession: Bool
+    ) -> PrecomputedUserRowData {
+        let rawText = event.textContent ?? ""
+        let envelope: SystemTurnEnvelope? = (event.kind == "user_msg" && !rawText.isEmpty)
+            ? SystemTurnEnvelopeParser.parse(rawText)
+            : nil
+        let parsedUser: ParsedUserMessage? = (envelope == nil)
+            ? ChannelMessageParser.parse(
+                rawText,
+                sessionSource: event.payload["source"]?.stringValue ?? sessionSource,
+                isDelegationSession: isDelegationSession
+            )
+            : nil
+        return PrecomputedUserRowData(
+            rawText: rawText,
+            systemEnvelope: envelope,
+            parsedUserMessage: parsedUser,
+            imageArtifacts: event.artifacts.filter(\.isImage),
+            fileArtifacts: event.artifacts.filter { !$0.isImage }
+        )
+    }
 }
 
 // MARK: - Assistant Header & Isolated 120fps Streaming Tail View
@@ -810,6 +837,103 @@ struct ConversationErrorRowView: View {
                 border: isActiveFindMatch ? NousTheme.accent : NousTheme.danger.opacity(0.28)
             )
         }
+    }
+}
+
+// MARK: - Shared Compact System Pills (Main Conversation + SideChat)
+
+struct ConversationCompactSystemPillView: View {
+    let icon: String
+    let tint: Color
+    let title: String
+    let detail: String?
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 7) {
+            Image(systemName: icon)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(tint)
+            Text(title)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(tint)
+                .fixedSize(horizontal: true, vertical: false)
+            if let detail, !detail.isEmpty {
+                Text(detail)
+                    .font(.caption2)
+                    .foregroundStyle(NousTheme.inkSecondary)
+                    .lineLimit(2)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 11)
+        .padding(.vertical, 7)
+        .calmCard(cornerRadius: 10, fill: tint.opacity(0.07), border: tint.opacity(0.20))
+    }
+}
+
+struct ConversationCancelledRowView: View {
+    let event: SessionEvent
+
+    var body: some View {
+        let reason = event.payload["reason"]?.stringValue ?? event.payload["message"]?.stringValue
+        ConversationCompactSystemPillView(
+            icon: "stop.circle",
+            tint: NousTheme.inkSecondary,
+            title: L10n.t("Turn Cancelled", "本轮已中止"),
+            detail: reason
+        )
+    }
+}
+
+struct ConversationModelSwitchRowView: View {
+    let event: SessionEvent
+
+    var body: some View {
+        let model = event.payload["model"]?.stringValue ?? ""
+        let toProvider = event.payload["toProvider"]?.stringValue
+        let effort = event.payload["effort"]?.stringValue
+        let parts = [
+            model.isEmpty ? nil : model,
+            (toProvider?.isEmpty == false) ? toProvider : nil,
+            (effort?.isEmpty == false) ? L10n.effortLevel(effort!) : nil,
+        ].compactMap { $0 }
+
+        ConversationCompactSystemPillView(
+            icon: "cpu",
+            tint: NousTheme.accent,
+            title: L10n.t("Model Switched", "已切换模型"),
+            detail: parts.isEmpty ? nil : parts.joined(separator: " · ")
+        )
+    }
+}
+
+struct ConversationProviderFailoverRowView: View {
+    let event: SessionEvent
+
+    var body: some View {
+        let fromProv = event.payload["fromProvider"]?.stringValue
+        let toProv = event.payload["toProvider"]?.stringValue
+        let toModel = event.payload["toModel"]?.stringValue
+        let reason = event.payload["reason"]?.stringValue
+            ?? event.payload["errorMessage"]?.stringValue
+            ?? event.payload["message"]?.stringValue
+        let route: String = {
+            if let fromProv, let toProv {
+                return "\(fromProv) → \(toProv)\(toModel.map { " (\($0))" } ?? "")"
+            }
+            return toProv ?? toModel ?? ""
+        }()
+        let detail = [route, reason].compactMap { s -> String? in
+            guard let s, !s.isEmpty else { return nil }
+            return s
+        }.joined(separator: " · ")
+
+        ConversationCompactSystemPillView(
+            icon: "arrow.triangle.swap",
+            tint: NousTheme.warn,
+            title: L10n.t("Provider Failover", "模型通道自动切换"),
+            detail: detail.isEmpty ? nil : detail
+        )
     }
 }
 
