@@ -6,11 +6,15 @@ import {
   assertLoopbackMobileDriverUrl,
   assertSafeMobileOpenUrl,
   buildMobileSubprocessEnv,
+  inferIosLogicalScreenSizeFromPhysicalPixels,
+  inspectMobileImageDimensions,
   IosCliAdapter,
+  MOBILE_CUA_INLINE_IMAGE_MAX_BYTES,
   WdaHttpClient,
   type SafeSubprocessResult,
 } from "./mobile-hot-driver.js";
 import { DefaultMobileCuaDriverBackend, MobileCuaBridge } from "./mobile-cua.js";
+import { HarmonyHdcAdapter } from "./mobile-harmony-driver.js";
 import { MobileCuaPolicySchema } from "@nous/protocol";
 
 describe("Mobile Loopback Hot Drivers (SSRF Guard + WDA HTTP + Android Hot HTTP)", () => {
@@ -295,6 +299,7 @@ describe("Mobile Loopback Hot Drivers (SSRF Guard + WDA HTTP + Android Hot HTTP)
         allowlistDevices: [{ deviceId: "SIM-UDID-1", platform: "ios", kind: "simulator", allowWrite: true }],
       },
       iosCli,
+      harmonyHdc: new HarmonyHdcAdapter({ hdcBin: null }),
     });
 
     const tapRes = await bridge.action({
@@ -583,6 +588,7 @@ describe("Mobile Loopback Hot Drivers (SSRF Guard + WDA HTTP + Android Hot HTTP)
         ],
       },
       iosCli,
+      harmonyHdc: new HarmonyHdcAdapter({ hdcBin: null }),
     });
 
     const { devices } = await bridge.devices({ platform: "ios", includeOffline: true });
@@ -700,5 +706,331 @@ describe("Mobile Loopback Hot Drivers (SSRF Guard + WDA HTTP + Android Hot HTTP)
       state: "online",
       driver: "ios_devicectl",
     });
+  });
+
+  it("scales iOS 3x Retina simulator coordinates in logical points (direction, screen_norm, image_px, @mN) and honors simctl JPEG/resize/inline fallback", async () => {
+    const makeFakePng = (width: number, height: number, totalBytes: number): Buffer => {
+      const buf = Buffer.alloc(Math.max(32, totalBytes), 0x42);
+      // PNG signature + IHDR chunk header + width/height big-endian
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(buf, 0);
+      buf.writeUInt32BE(13, 8);
+      buf.write("IHDR", 12, "ascii");
+      buf.writeUInt32BE(width, 16);
+      buf.writeUInt32BE(height, 20);
+      return buf;
+    };
+
+    const makeFakeJpeg = (width: number, height: number, totalBytes: number): Buffer => {
+      const buf = Buffer.alloc(Math.max(24, totalBytes), 0x11);
+      // SOI (FF D8) + SOF0 (FF C0) with segLen=17, precision=8, height, width + EOI
+      buf[0] = 0xff;
+      buf[1] = 0xd8;
+      buf[2] = 0xff;
+      buf[3] = 0xc0;
+      buf.writeUInt16BE(17, 4);
+      buf[6] = 8;
+      buf.writeUInt16BE(height, 7);
+      buf.writeUInt16BE(width, 9);
+      buf[buf.length - 2] = 0xff;
+      buf[buf.length - 1] = 0xd9;
+      return buf;
+    };
+
+    // Pure helpers: dimension inspection & Retina pixel-ratio inference
+    const rawPng17 = makeFakePng(1206, 2622, 720_000);
+    const smallJpg720 = makeFakeJpeg(720, 1565, 92_000);
+    expect(inspectMobileImageDimensions(rawPng17, "image/png")).toEqual({
+      width: 1206,
+      height: 2622,
+    });
+    expect(inspectMobileImageDimensions(smallJpg720, "image/jpeg")).toEqual({
+      width: 720,
+      height: 1565,
+    });
+    expect(inferIosLogicalScreenSizeFromPhysicalPixels({ width: 1206, height: 2622 }, "iPhone 17")).toEqual({
+      width: 402,
+      height: 874,
+      density: 3,
+    });
+    expect(inferIosLogicalScreenSizeFromPhysicalPixels({ width: 2622, height: 1206 }, "iPhone 17")).toEqual({
+      width: 874,
+      height: 402,
+      density: 3,
+    });
+    expect(inferIosLogicalScreenSizeFromPhysicalPixels({ width: 750, height: 1334 }, "iPhone SE")).toEqual({
+      width: 375,
+      height: 667,
+      density: 2,
+    });
+    expect(inferIosLogicalScreenSizeFromPhysicalPixels({ width: 1668, height: 2388 }, "iPad Pro 11")).toEqual({
+      width: 834,
+      height: 1194,
+      density: 2,
+    });
+
+    const idbTreeIphone17 = [
+      {
+        type: "Application",
+        role: "AXApplication",
+        AXLabel: "Nous",
+        frame: { x: 0, y: 0, width: 402, height: 874 },
+        enabled: true,
+      },
+      {
+        type: "PopUpButton",
+        role: "AXPopUpButton",
+        AXUniqueId: "menu_btn",
+        AXLabel: "More",
+        frame: { x: 340, y: 56, width: 44, height: 44 },
+        enabled: true,
+      },
+    ];
+
+    const calls: Array<{ cmd: string; args: string[] }> = [];
+    let describeAllCount = 0;
+
+    const mockRun = async (
+      cmd: string,
+      args: readonly string[],
+    ): Promise<SafeSubprocessResult> => {
+      calls.push({ cmd, args: [...args] });
+      if (cmd === "/usr/bin/xcrun" && args[0] === "simctl" && args[1] === "list") {
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({
+            devices: {
+              "com.apple.CoreSimulator.SimRuntime.iOS-26-0": [
+                { udid: "IPHONE-17-SIM", name: "iPhone 17", state: "Booted" },
+              ],
+            },
+          }),
+          stderr: "",
+        };
+      }
+      if (cmd === "/usr/bin/xcrun" && args[0] === "devicectl") {
+        return { exitCode: 1, stdout: "", stderr: "no real devices" };
+      }
+      if (cmd === "/usr/bin/xcrun" && args[0] === "simctl" && args[1] === "io" && args[3] === "screenshot") {
+        const typeFlag = args[4] ?? "";
+        const outPath = args[5]!;
+        if (typeFlag === "--type=jpeg") {
+          writeFileSync(outPath, makeFakeJpeg(1206, 2622, 340_000));
+        } else {
+          writeFileSync(outPath, makeFakePng(1206, 2622, 720_000));
+        }
+        return { exitCode: 0, stdout: "", stderr: "" };
+      }
+      if (cmd === "/usr/bin/sips") {
+        const outIdx = args.indexOf("--out");
+        const outPath = outIdx >= 0 ? args[outIdx + 1]! : "";
+        const fmtIdx = args.indexOf("format");
+        const fmt = fmtIdx >= 0 ? args[fmtIdx + 1] : undefined;
+        const wIdx = args.indexOf("--resampleWidth");
+        const targetW = wIdx >= 0 ? Number(args[wIdx + 1]) : 1206;
+        const targetH = Math.round((targetW * 2622) / 1206);
+        if (fmt === "jpeg") {
+          const qIdx = args.indexOf("formatOptions");
+          const q = qIdx >= 0 ? Number(args[qIdx + 1]) : 80;
+          const bytes = Math.round((targetW / 1206) * (q / 100) * 200_000);
+          writeFileSync(outPath, makeFakeJpeg(targetW, targetH, bytes));
+        } else {
+          // Resized PNG still > 512 KiB at 1080px, triggering compact JPEG fallback when inlineImage !== false
+          const bytes = targetW >= 900 ? 610_000 : 280_000;
+          writeFileSync(outPath, makeFakePng(targetW, targetH, bytes));
+        }
+        return { exitCode: 0, stdout: "", stderr: "" };
+      }
+      if (cmd === "/usr/local/bin/idb" && args[1] === "describe-all") {
+        describeAllCount += 1;
+        return { exitCode: 0, stdout: JSON.stringify(idbTreeIphone17), stderr: "" };
+      }
+      return { exitCode: 0, stdout: "", stderr: "" };
+    };
+
+    const iosCli = new IosCliAdapter({
+      platform: "darwin",
+      xcrunBin: "/usr/bin/xcrun",
+      idbBin: "/usr/local/bin/idb",
+      sipsBin: "/usr/bin/sips",
+      runSubprocess: mockRun,
+    });
+
+    const bridge = new MobileCuaBridge({
+      policy: {
+        enabled: true,
+        mode: "allowlist_only",
+        allowlistDevices: [
+          { deviceId: "IPHONE-17-SIM", platform: "ios", kind: "simulator", allowWrite: true },
+        ],
+      },
+      iosCli,
+      harmonyHdc: new HarmonyHdcAdapter({ hdcBin: null }),
+    });
+
+    // 1. Fresh swipe(direction="up") resolves & caches 402x874 logical points via idb Application frame
+    await bridge.action({
+      deviceId: "IPHONE-17-SIM",
+      action: "swipe",
+      direction: "up",
+      durationMs: 300,
+    });
+    const firstSwipe = calls.find((c) => c.cmd === "/usr/local/bin/idb" && c.args[1] === "swipe");
+    expect(firstSwipe?.args).toEqual([
+      "ui",
+      "swipe",
+      "--udid",
+      "IPHONE-17-SIM",
+      "--duration",
+      "0.3",
+      "201",
+      "699",
+      "201",
+      "175",
+    ]);
+    expect(describeAllCount).toBe(1);
+
+    // 2. Subsequent screen_norm tap & swipe reuse cached 402x874 (no extra describe-all call!)
+    calls.length = 0;
+    await bridge.action({
+      deviceId: "IPHONE-17-SIM",
+      action: "tap",
+      point: { x: 0.5, y: 0.75, space: "screen_norm" },
+    });
+    expect(describeAllCount).toBe(1);
+    const normTap = calls.find((c) => c.cmd === "/usr/local/bin/idb" && c.args[1] === "tap");
+    expect(normTap?.args).toEqual(["ui", "tap", "--udid", "IPHONE-17-SIM", "201", "656"]);
+
+    calls.length = 0;
+    await bridge.action({
+      deviceId: "IPHONE-17-SIM",
+      action: "swipe",
+      point: { x: 0.5, y: 0.75, space: "screen_norm" },
+      endPoint: { x: 0.5, y: 0.25, space: "screen_norm" },
+      durationMs: 250,
+    });
+    const normSwipe = calls.find((c) => c.cmd === "/usr/local/bin/idb" && c.args[1] === "swipe");
+    expect(normSwipe?.args).toEqual([
+      "ui",
+      "swipe",
+      "--udid",
+      "IPHONE-17-SIM",
+      "--duration",
+      "0.25",
+      "201",
+      "656",
+      "201",
+      "219",
+    ]);
+
+    // 3. Explicit JPEG + maxWidth=720 + quality=80 screenshot honors all params without polluting logical screenSize
+    calls.length = 0;
+    const jpegShot = await bridge.screenshot({
+      deviceId: "IPHONE-17-SIM",
+      format: "jpeg",
+      maxWidth: 720,
+      quality: 80,
+    });
+    expect(jpegShot.driverUsed).toBe("ios_simctl");
+    expect(jpegShot.mimeType).toBe("image/jpeg");
+    expect(jpegShot.byteSize).toBeLessThanOrEqual(MOBILE_CUA_INLINE_IMAGE_MAX_BYTES);
+    expect(jpegShot.imageSizePx).toEqual({ width: 720, height: 1565 });
+    expect(jpegShot.screenSize).toEqual({ width: 402, height: 874, density: 3 });
+    expect(
+      calls.some(
+        (c) =>
+          c.cmd === "/usr/bin/xcrun" &&
+          c.args.includes("screenshot") &&
+          c.args.includes("--type=jpeg"),
+      ),
+    ).toBe(true);
+    expect(
+      calls.some(
+        (c) =>
+          c.cmd === "/usr/bin/sips" &&
+          c.args.includes("jpeg") &&
+          c.args.includes("80") &&
+          c.args.includes("--resampleWidth") &&
+          c.args.includes("720"),
+      ),
+    ).toBe(true);
+
+    // 4. image_px tap against the resized 720x1565 JPEG maps proportionally to logical 402x874
+    calls.length = 0;
+    await bridge.action({
+      deviceId: "IPHONE-17-SIM",
+      action: "tap",
+      point: { x: 360, y: 782, space: "image_px", screenshotId: jpegShot.screenshotId },
+    });
+    const imgPxTap = calls.find((c) => c.cmd === "/usr/local/bin/idb" && c.args[1] === "tap");
+    expect(imgPxTap?.args).toEqual(["ui", "tap", "--udid", "IPHONE-17-SIM", "201", "437"]);
+
+    // 5. Default screenshot (no format, inlineImage !== false) on oversized 720KB PNG auto-falls back to compact <= 512KB JPEG
+    const autoShot = await bridge.screenshot({ deviceId: "IPHONE-17-SIM" });
+    expect(autoShot.mimeType).toBe("image/jpeg");
+    expect(autoShot.byteSize).toBeLessThanOrEqual(MOBILE_CUA_INLINE_IMAGE_MAX_BYTES);
+    expect(autoShot.screenSize).toEqual({ width: 402, height: 874, density: 3 });
+    expect(autoShot.imageSizePx?.width).toBeLessThanOrEqual(1080);
+
+    // 6. Explicit inlineImage: false keeps PNG without JPEG fallback
+    const rawPngShot = await bridge.screenshot({
+      deviceId: "IPHONE-17-SIM",
+      format: "png",
+      inlineImage: false,
+    });
+    expect(rawPngShot.mimeType).toBe("image/png");
+    expect(rawPngShot.byteSize).toBeGreaterThan(MOBILE_CUA_INLINE_IMAGE_MAX_BYTES);
+    expect(rawPngShot.screenSize).toEqual({ width: 402, height: 874, density: 3 });
+
+    // 7. Snapshot exposes SwiftUI Menu pop_up_button under interactiveOnly=true and @m1 tap passes logical bounds directly (zero double-scaling)
+    calls.length = 0;
+    const snap = await bridge.snapshot({ deviceId: "IPHONE-17-SIM", interactiveOnly: true });
+    expect(snap.screenSize).toEqual({ width: 402, height: 874, density: 3 });
+    expect(snap.tree).toHaveLength(1);
+    expect(snap.tree[0]).toMatchObject({
+      ref: "@m1",
+      role: "pop_up_button",
+      accessibilityId: "menu_btn",
+      clickable: true,
+      interactive: true,
+    });
+    await bridge.action({
+      deviceId: "IPHONE-17-SIM",
+      action: "tap",
+      target: "@m1",
+      snapshotId: snap.snapshotId,
+    });
+    const refTap = calls.find((c) => c.cmd === "/usr/local/bin/idb" && c.args[1] === "tap");
+    expect(refTap?.args).toEqual(["ui", "tap", "--udid", "IPHONE-17-SIM", "362", "78"]);
+
+    // 8. Without idb, simctl screenshot derives logical 402x874 from pre-resize 1206x2622 physical pixels even when maxWidth=720
+    const noIdbCli = new IosCliAdapter({
+      platform: "darwin",
+      xcrunBin: "/usr/bin/xcrun",
+      idbBin: null,
+      sipsBin: "/usr/bin/sips",
+      runSubprocess: mockRun,
+    });
+    const bridgeNoIdb = new MobileCuaBridge({
+      policy: {
+        enabled: true,
+        mode: "allowlist_only",
+        allowlistDevices: [
+          { deviceId: "IPHONE-17-SIM", platform: "ios", kind: "simulator", allowWrite: true },
+        ],
+      },
+      iosCli: noIdbCli,
+      harmonyHdc: new HarmonyHdcAdapter({ hdcBin: null }),
+    });
+    const derivedShot = await bridgeNoIdb.screenshot({
+      deviceId: "IPHONE-17-SIM",
+      format: "jpeg",
+      maxWidth: 720,
+      quality: 80,
+    });
+    expect(derivedShot.imageSizePx).toEqual({ width: 720, height: 1565 });
+    expect(derivedShot.screenSize).toEqual({ width: 402, height: 874, density: 3 });
+
+    await bridge.dispose();
+    await bridgeNoIdb.dispose();
   });
 });
