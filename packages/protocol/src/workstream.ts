@@ -345,6 +345,7 @@ export const WorktreePoolWarmupParamsSchema = z
     baseRef: SafeGitRefSchema.optional(),
     cowStrategy: CowStrategySchema.optional(),
     includePaths: z.array(z.string().min(1)).max(64).optional(),
+    hydrateInstall: z.boolean().optional(),
   })
   .refine((v) => v.maxSlots === undefined || v.slots <= v.maxSlots, {
     message: "slots must not exceed maxSlots",

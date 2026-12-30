@@ -148,7 +148,7 @@ describe("@nous/cli Pre-Warmed Worktree Pool commands & Rule 6 docs sync", () =>
       logs.push(String(msg));
     });
 
-    // 1. warmup
+    // 1. warmup (default omits hydrateInstall)
     await buildCli().parseAsync([
       "node",
       "nous",
@@ -170,6 +170,30 @@ describe("@nous/cli Pre-Warmed Worktree Pool commands & Rule 6 docs sync", () =>
     expect(JSON.parse(logs.at(-1)!)).toMatchObject({
       totalSlots: 3,
       createdSlotIds: ["slot-1", "slot-2", "slot-3"],
+    });
+
+    // 1b. warmup --hydrate-deps sends hydrateInstall: true
+    await buildCli().parseAsync([
+      "node",
+      "nous",
+      "--hub",
+      baseUrl,
+      "worktree",
+      "pool",
+      "warmup",
+      "--repo",
+      "/work/repo",
+      "--pool",
+      "/work/pool",
+      "--slots",
+      "3",
+      "--base",
+      "main",
+      "--hydrate-deps",
+      "--json",
+    ]);
+    expect(JSON.parse(logs.at(-1)!)).toMatchObject({
+      totalSlots: 3,
     });
 
     // 2. acquire
@@ -251,13 +275,22 @@ describe("@nous/cli Pre-Warmed Worktree Pool commands & Rule 6 docs sync", () =>
     });
 
     // Verify wire payloads
-    const warmReq = requests.find((r) => r.url === "/api/v1/worktrees/pool/warmup");
-    expect(warmReq?.body).toEqual({
+    const warmReqs = requests.filter((r) => r.url === "/api/v1/worktrees/pool/warmup");
+    expect(warmReqs).toHaveLength(2);
+    expect(warmReqs[0]?.body).toEqual({
       nodeId: "node-pool-auto",
       repoPath: "/work/repo",
       poolRoot: "/work/pool",
       slots: 3,
       baseRef: "main",
+    });
+    expect(warmReqs[1]?.body).toEqual({
+      nodeId: "node-pool-auto",
+      repoPath: "/work/repo",
+      poolRoot: "/work/pool",
+      slots: 3,
+      baseRef: "main",
+      hydrateInstall: true,
     });
 
     const acqReq = requests.find((r) => r.url === "/api/v1/worktrees/pool/acquire");
@@ -368,11 +401,15 @@ describe("@nous/cli Pre-Warmed Worktree Pool commands & Rule 6 docs sync", () =>
   it("keeps Rule 6 skills docs synced with worktree pool subcommands", () => {
     expect(CLI_SKILLS_MANUAL).toContain("nous worktree pool status|warmup|acquire|release");
     expect(CLI_SKILLS_MANUAL).toContain("--worktree-pool-root");
+    expect(CLI_SKILLS_MANUAL).toContain("--hydrate-deps");
     const tmRef = readBundledSkill("nous/timemachine");
     expect(tmRef?.markdown).toContain("nous worktree pool warmup");
+    expect(tmRef?.markdown).toContain("--hydrate-deps");
     expect(tmRef?.markdown).toContain("nous worktree pool status");
     expect(tmRef?.markdown).toContain("nous worktree pool acquire");
     expect(tmRef?.markdown).toContain("nous worktree pool release");
     expect(tmRef?.markdown).toContain("--worktree-pool-root");
+    const opsRef = readBundledSkill("nous/ops");
+    expect(opsRef?.markdown).toContain("--hydrate-deps");
   });
 });

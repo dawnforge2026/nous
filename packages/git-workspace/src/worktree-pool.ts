@@ -37,7 +37,7 @@ import {
   type WorktreePoolWarmupParams,
   type WorktreePoolWarmupResult,
 } from "@nous/protocol";
-import { assertSafeGitRef, runGit } from "./git-exec.js";
+import { assertSafeGitRef, buildSanitizedGitEnv, runGit } from "./git-exec.js";
 import { detectCowStrategy } from "./worktree.js";
 
 const execFileAsync = promisify(execFile);
@@ -94,7 +94,11 @@ export interface PoolLockOptions {
   lockTimeoutMs?: number;
 }
 
-export type WarmupWorktreePoolOptions = WorktreePoolWarmupParams & PoolLockOptions;
+export type WarmupWorktreePoolOptions = WorktreePoolWarmupParams &
+  PoolLockOptions & {
+    /** Optional internal override for dependency hydration command execution (for deterministic tests). */
+    hydrateInstallRunner?: (slotPath: string) => Promise<void>;
+  };
 export type AcquirePooledWorktreeOptions = WorktreePoolAcquireParams & PoolLockOptions;
 export type ReleasePooledWorktreeOptions = WorktreePoolReleaseParams & PoolLockOptions;
 export type GetWorktreePoolStatusOptions = WorktreePoolStatusParams;
@@ -189,7 +193,12 @@ function isPathContainedWithoutSymlinks(realRoot: string, targetPath: string): b
   }
 }
 
-function containsUnsafeNestedSymlink(realSrc: string, realRepo: string): boolean {
+function containsUnsafeNestedSymlink(
+  realSrc: string,
+  realRepo: string,
+  opts?: { allowRepoInternalSymlinks?: boolean },
+): boolean {
+  const allowRepoInternal = opts?.allowRepoInternalSymlinks === true;
   const stack: string[] = [realSrc];
   while (stack.length > 0) {
     const current = stack.pop()!;
@@ -213,7 +222,7 @@ function containsUnsafeNestedSymlink(realSrc: string, realRepo: string): boolean
         try {
           const resolved = realpathSync(child);
           if (
-            !isPathStrictlyInside(realSrc, resolved) ||
+            (!allowRepoInternal && !isPathStrictlyInside(realSrc, resolved)) ||
             !isPathStrictlyInside(realRepo, resolved) ||
             hasGitSegment(relative(realRepo, resolved))
           ) {
@@ -538,12 +547,153 @@ function isNodeModulesRelPath(relPath: string): boolean {
     .some((seg) => seg === "node_modules");
 }
 
+function readWorkspacePatterns(realRepo: string): string[] {
+  const patterns = new Set<string>(["packages/*", "apps/*"]);
+
+  // Parse simple `packages:` entries from pnpm-workspace.yaml if present
+  const wsYamlPath = join(realRepo, "pnpm-workspace.yaml");
+  const wsYamlStat = safeLstat(wsYamlPath);
+  if (wsYamlStat && !wsYamlStat.isSymbolicLink() && wsYamlStat.isFile()) {
+    try {
+      const lines = readFileSync(wsYamlPath, "utf-8").split(/\r?\n/);
+      let inPackages = false;
+      for (const rawLine of lines) {
+        const line = rawLine.replace(/#.*$/, "");
+        if (!inPackages) {
+          if (/^\s*packages\s*:\s*$/.test(line)) {
+            inPackages = true;
+          }
+          continue;
+        }
+        if (/^\S/.test(line) && line.trim().length > 0) {
+          break;
+        }
+        const m = /^\s*-\s+(.+?)\s*$/.exec(line);
+        if (!m) continue;
+        const val = m[1]!.replace(/^['"]|['"]$/g, "").trim();
+        if (val && !val.startsWith("!")) {
+          patterns.add(val);
+        }
+      }
+    } catch {
+      // Ignore unreadable workspace yaml
+    }
+  }
+
+  // Also check package.json `workspaces` if present
+  const pkgPath = join(realRepo, "package.json");
+  const pkgStat = safeLstat(pkgPath);
+  if (pkgStat && !pkgStat.isSymbolicLink() && pkgStat.isFile()) {
+    try {
+      const parsed = JSON.parse(readFileSync(pkgPath, "utf-8")) as {
+        workspaces?: string[] | { packages?: string[] };
+      };
+      const list = Array.isArray(parsed.workspaces)
+        ? parsed.workspaces
+        : Array.isArray(parsed.workspaces?.packages)
+          ? parsed.workspaces.packages
+          : [];
+      for (const item of list) {
+        if (typeof item === "string") {
+          const val = item.trim();
+          if (val && !val.startsWith("!")) {
+            patterns.add(val);
+          }
+        }
+      }
+    } catch {
+      // Ignore malformed package.json
+    }
+  }
+
+  return [...patterns];
+}
+
+function discoverWorkspaceNodeModulesRelPaths(realRepo: string): string[] {
+  const discovered = new Set<string>();
+  const patterns = readWorkspacePatterns(realRepo);
+
+  const tryRegisterSubPackageDir = (subDirAbs: string): void => {
+    const nmAbs = resolve(subDirAbs, "node_modules");
+    const rel = relative(realRepo, nmAbs);
+    if (
+      !isPathStrictlyInside(realRepo, nmAbs) ||
+      hasGitSegment(rel) ||
+      !isPathContainedWithoutSymlinks(realRepo, nmAbs)
+    ) {
+      return;
+    }
+    const nmStat = safeLstat(nmAbs);
+    if (!nmStat || nmStat.isSymbolicLink() || !nmStat.isDirectory()) return;
+    discovered.add(rel.replace(/\\/g, "/"));
+  };
+
+  for (const rawPattern of patterns) {
+    const cleaned = rawPattern.replace(/\\/g, "/").replace(/\/+$/, "");
+    if (
+      !cleaned ||
+      cleaned.includes("\0") ||
+      cleaned.startsWith("/") ||
+      cleaned.includes("..") ||
+      hasGitSegment(cleaned)
+    ) {
+      continue;
+    }
+
+    if (cleaned.endsWith("/*")) {
+      const parentRel = cleaned.slice(0, -2);
+      if (!parentRel || parentRel.includes("*")) continue;
+      const parentAbs = resolve(realRepo, parentRel);
+      if (
+        !isPathStrictlyInside(realRepo, parentAbs) ||
+        !isPathContainedWithoutSymlinks(realRepo, parentAbs)
+      ) {
+        continue;
+      }
+      const parentStat = safeLstat(parentAbs);
+      if (!parentStat || parentStat.isSymbolicLink() || !parentStat.isDirectory()) continue;
+      let children;
+      try {
+        children = readdirSync(parentAbs, { withFileTypes: true });
+      } catch {
+        continue;
+      }
+      for (const ent of children) {
+        if (!ent.name || ent.name === "node_modules" || ent.name.toLowerCase() === ".git") {
+          continue;
+        }
+        const childAbs = join(parentAbs, ent.name);
+        const childStat = safeLstat(childAbs);
+        if (!childStat || childStat.isSymbolicLink() || !childStat.isDirectory()) continue;
+        tryRegisterSubPackageDir(childAbs);
+      }
+      continue;
+    }
+
+    if (cleaned.includes("*")) continue;
+    const directAbs = resolve(realRepo, cleaned);
+    if (
+      !isPathStrictlyInside(realRepo, directAbs) ||
+      !isPathContainedWithoutSymlinks(realRepo, directAbs)
+    ) {
+      continue;
+    }
+    const directStat = safeLstat(directAbs);
+    if (!directStat || directStat.isSymbolicLink() || !directStat.isDirectory()) continue;
+    tryRegisterSubPackageDir(directAbs);
+  }
+
+  return [...discovered].sort();
+}
+
 function copyDirectoryTreeWithHardlinks(
   srcDir: string,
   dstDir: string,
   realSrcRoot: string,
   realRepo: string,
+  realSlot: string,
   preferHardlink: boolean,
+  allowRepoInternalSymlinks: boolean,
 ): void {
   mkdirSync(dstDir, { recursive: true });
   const entries = readdirSync(srcDir, { withFileTypes: true });
@@ -558,19 +708,39 @@ function copyDirectoryTreeWithHardlinks(
       try {
         const resolved = realpathSync(entrySrc);
         if (
-          !isPathStrictlyInside(realSrcRoot, resolved) ||
+          (!allowRepoInternalSymlinks && !isPathStrictlyInside(realSrcRoot, resolved)) ||
           !isPathStrictlyInside(realRepo, resolved) ||
           hasGitSegment(relative(realRepo, resolved))
         ) {
           continue;
         }
+        const relResolvedFromRepo = relative(realRepo, resolved);
+        const expectedDstTarget = resolve(realSlot, relResolvedFromRepo);
+        if (
+          !isPathStrictlyInside(realSlot, expectedDstTarget) ||
+          hasGitSegment(relative(realSlot, expectedDstTarget))
+        ) {
+          continue;
+        }
         const rawTarget = readlinkSync(entrySrc);
+        const targetStat = statSync(resolved);
+        let linkTarget: string;
+        if (process.platform === "win32") {
+          linkTarget =
+            targetStat.isDirectory() || isAbsolute(rawTarget) ? expectedDstTarget : rawTarget;
+        } else if (
+          !isAbsolute(rawTarget) &&
+          resolve(dirname(entryDst), rawTarget) === expectedDstTarget
+        ) {
+          linkTarget = rawTarget;
+        } else {
+          linkTarget = relative(dirname(entryDst), expectedDstTarget);
+        }
         if (safeLstat(entryDst)) {
           rmSync(entryDst, { recursive: true, force: true });
         }
-        const targetStat = statSync(resolved);
         symlinkSync(
-          rawTarget,
+          linkTarget,
           entryDst,
           process.platform === "win32" ? (targetStat.isDirectory() ? "junction" : "file") : undefined,
         );
@@ -581,7 +751,15 @@ function copyDirectoryTreeWithHardlinks(
     }
 
     if (st.isDirectory()) {
-      copyDirectoryTreeWithHardlinks(entrySrc, entryDst, realSrcRoot, realRepo, preferHardlink);
+      copyDirectoryTreeWithHardlinks(
+        entrySrc,
+        entryDst,
+        realSrcRoot,
+        realRepo,
+        realSlot,
+        preferHardlink,
+        allowRepoInternalSymlinks,
+      );
       continue;
     }
 
@@ -612,15 +790,23 @@ async function copyPoolIncludes(params: {
   const realRepo = realpathSync(params.repoPath);
   const realSlot = realpathSync(params.slotPath);
 
-  const includeSet = new Set<string>([
-    ...readWorktreeIncludeEntries(realRepo),
-    ...(params.includePaths ?? []),
-  ]);
+  const includeSet = new Set<string>();
 
-  // Always preserve root node_modules if present as a real directory in the base repo
+  // Always preserve root node_modules (first, so workspace symlinks resolve inside slot)
+  // along with existing workspace sub-package node_modules (e.g. packages/*/node_modules, apps/*/node_modules)
   const rootNmStat = safeLstat(join(realRepo, "node_modules"));
   if (rootNmStat && !rootNmStat.isSymbolicLink() && rootNmStat.isDirectory()) {
     includeSet.add("node_modules");
+    for (const subNmRel of discoverWorkspaceNodeModulesRelPaths(realRepo)) {
+      includeSet.add(subNmRel);
+    }
+  }
+
+  for (const entry of readWorktreeIncludeEntries(realRepo)) {
+    includeSet.add(entry);
+  }
+  for (const entry of params.includePaths ?? []) {
+    includeSet.add(entry);
   }
 
   const copied: string[] = [];
@@ -648,7 +834,13 @@ async function copyPoolIncludes(params: {
     if (!isPathStrictlyInside(realRepo, realSrc) || hasGitSegment(relative(realRepo, realSrc))) {
       continue;
     }
-    if (srcStat.isDirectory() && containsUnsafeNestedSymlink(realSrc, realRepo)) {
+    const isNodeModulesInclude = isNodeModulesRelPath(trimmedRel);
+    if (
+      srcStat.isDirectory() &&
+      containsUnsafeNestedSymlink(realSrc, realRepo, {
+        allowRepoInternalSymlinks: isNodeModulesInclude,
+      })
+    ) {
       continue;
     }
 
@@ -675,7 +867,9 @@ async function copyPoolIncludes(params: {
         dst,
         realSrc,
         realRepo,
-        isNodeModulesRelPath(trimmedRel),
+        realSlot,
+        isNodeModulesInclude,
+        isNodeModulesInclude,
       );
     } else if (srcStat.isFile()) {
       copyFileSync(realSrc, dst);
@@ -686,6 +880,47 @@ async function copyPoolIncludes(params: {
   }
 
   return copied;
+}
+
+async function hydrateSlotDependencies(
+  slotPath: string,
+  runner?: (slotPath: string) => Promise<void>,
+): Promise<boolean> {
+  if (existsSync(join(slotPath, "node_modules"))) {
+    return false;
+  }
+  const hasLockfile = existsSync(join(slotPath, "pnpm-lock.yaml"));
+  const hasPackageJson = existsSync(join(slotPath, "package.json"));
+  if (!hasLockfile && !(runner && hasPackageJson)) {
+    return false;
+  }
+
+  if (runner) {
+    await runner(slotPath);
+    return existsSync(join(slotPath, "node_modules"));
+  }
+
+  const execEnv = buildSanitizedGitEnv();
+  if (process.platform === "win32") {
+    await execFileAsync(
+      "cmd.exe",
+      ["/d", "/s", "/c", "pnpm", "install", "--frozen-lockfile", "--prefer-offline"],
+      {
+        cwd: slotPath,
+        env: execEnv,
+        timeout: 180_000,
+        maxBuffer: 8 * 1024 * 1024,
+      },
+    );
+  } else {
+    await execFileAsync("pnpm", ["install", "--frozen-lockfile", "--prefer-offline"], {
+      cwd: slotPath,
+      env: execEnv,
+      timeout: 180_000,
+      maxBuffer: 8 * 1024 * 1024,
+    });
+  }
+  return existsSync(join(slotPath, "node_modules"));
 }
 
 async function resolveBaseCommit(
@@ -753,6 +988,8 @@ async function createDetachedSlotWorktree(params: {
   baseRef: string;
   cowStrategy: CowStrategy;
   includePaths?: string[];
+  hydrateInstall?: boolean;
+  hydrateInstallRunner?: (slotPath: string) => Promise<void>;
 }): Promise<WorktreePoolSlot> {
   const realPoolRoot = realpathSync(params.poolRoot);
   const relSlotFromPool = relative(resolve(params.poolRoot), resolve(params.slotPath));
@@ -809,6 +1046,10 @@ async function createDetachedSlotWorktree(params: {
     includePaths: params.includePaths,
     replaceExisting: true,
   });
+
+  if (params.hydrateInstall && !existsSync(join(params.slotPath, "node_modules"))) {
+    await hydrateSlotDependencies(params.slotPath, params.hydrateInstallRunner);
+  }
 
   const headOid = (await runGit(params.slotPath, ["rev-parse", "HEAD"])).stdout.trim();
   const lockfileHash = computeRepoLockfileHash(params.slotPath);
@@ -939,6 +1180,9 @@ export async function warmupWorktreePool(
               includePaths: opts.includePaths,
               replaceExisting: false,
             });
+            if (opts.hydrateInstall && !existsSync(join(slotPath, "node_modules"))) {
+              await hydrateSlotDependencies(slotPath, opts.hydrateInstallRunner);
+            }
             const updatedSlot: WorktreePoolSlot = {
               ...existing,
               worktreePath: slotPath,
@@ -962,6 +1206,8 @@ export async function warmupWorktreePool(
             baseRef: safeBaseRef,
             cowStrategy,
             includePaths: opts.includePaths,
+            hydrateInstall: opts.hydrateInstall,
+            hydrateInstallRunner: opts.hydrateInstallRunner,
           });
           slotMap.set(slotId, repaired);
           repairedSlotIds.push(slotId);
@@ -978,6 +1224,8 @@ export async function warmupWorktreePool(
           baseRef: safeBaseRef,
           cowStrategy,
           includePaths: opts.includePaths,
+          hydrateInstall: opts.hydrateInstall,
+          hydrateInstallRunner: opts.hydrateInstallRunner,
         });
         slotMap.set(slotId, created);
         createdSlotIds.push(slotId);
@@ -1207,6 +1455,20 @@ export async function acquirePooledWorktree(
           preservedNodeModules = existsSync(slotNmPath);
         } else {
           rmSync(slotNmPath, { recursive: true, force: true });
+          try {
+            const realSlot = realpathSync(reservation.slotPath);
+            for (const subNmRel of discoverWorkspaceNodeModulesRelPaths(realSlot)) {
+              const subNmAbs = resolve(realSlot, subNmRel);
+              if (
+                isPathStrictlyInside(realSlot, subNmAbs) &&
+                isPathContainedWithoutSymlinks(realSlot, subNmAbs)
+              ) {
+                rmSync(subNmAbs, { recursive: true, force: true });
+              }
+            }
+          } catch {
+            // Ignore workspace sub-package cleanup errors
+          }
           preservedNodeModules = false;
         }
       } else {

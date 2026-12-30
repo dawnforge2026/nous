@@ -1,8 +1,11 @@
 import {
   existsSync,
+  lstatSync,
   mkdirSync,
   readFileSync,
+  realpathSync,
   rmSync,
+  statSync,
   symlinkSync,
   utimesSync,
   writeFileSync,
@@ -346,5 +349,187 @@ describe("@nous/git-workspace pre-warmed worktree pool", () => {
     expect(status.brokenSlots).toBe(0);
     // Keep original repoPath referenced cleanly
     expect(existsSync(repoPath)).toBe(true);
+  });
+
+  it("preserves workspace sub-package node_modules via hardlinks and safe repo-internal pnpm symlinks on cowStrategy: none while rejecting escaping symlinks", async () => {
+    const root = join(
+      tmpdir(),
+      `nous-wt-pool-ws-nm-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+    );
+    const repoPath = join(root, "repo");
+    const poolRoot = join(root, "pool");
+    const outsideDir = join(root, "outside-secret");
+    mkdirSync(repoPath, { recursive: true });
+    mkdirSync(outsideDir, { recursive: true });
+    writeFileSync(join(outsideDir, "secret.txt"), "do-not-copy\n", "utf-8");
+    dirs.push(root);
+
+    await runGit(repoPath, ["init", "-b", "main"]);
+    await runGit(repoPath, ["config", "user.name", "Nous Test"]);
+    await runGit(repoPath, ["config", "user.email", "test@nous.local"]);
+
+    writeFileSync(
+      join(repoPath, "package.json"),
+      JSON.stringify({ name: "ws-fixture", private: true }, null, 2),
+      "utf-8",
+    );
+    writeFileSync(
+      join(repoPath, "pnpm-workspace.yaml"),
+      "packages:\n  - 'packages/*'\n  - 'apps/*'\n  - 'spikes'\n",
+      "utf-8",
+    );
+    writeFileSync(join(repoPath, "pnpm-lock.yaml"), "lockfileVersion: '9.0'\npackages: {}\n", "utf-8");
+    mkdirSync(join(repoPath, "packages", "core"), { recursive: true });
+    mkdirSync(join(repoPath, "packages", "evil"), { recursive: true });
+    mkdirSync(join(repoPath, "apps", "web"), { recursive: true });
+    mkdirSync(join(repoPath, "spikes"), { recursive: true });
+    writeFileSync(join(repoPath, "packages", "core", "package.json"), '{"name":"@ws/core"}\n', "utf-8");
+    writeFileSync(join(repoPath, "packages", "evil", "package.json"), '{"name":"@ws/evil"}\n', "utf-8");
+    writeFileSync(join(repoPath, "apps", "web", "package.json"), '{"name":"@ws/web"}\n', "utf-8");
+    writeFileSync(join(repoPath, "spikes", "package.json"), '{"name":"@ws/spikes"}\n', "utf-8");
+
+    await runGit(repoPath, ["add", "."]);
+    await runGit(repoPath, ["commit", "-m", "chore: workspace monorepo fixture"]);
+
+    // NOTE: NO .worktreeinclude file! Sub-package node_modules must be discovered automatically.
+    // 1. Root virtual store + regular package file
+    const rootPnpmDep = join(repoPath, "node_modules", ".pnpm", "zod@4.0.0", "node_modules", "zod");
+    mkdirSync(rootPnpmDep, { recursive: true });
+    const rootDepFile = join(rootPnpmDep, "index.js");
+    writeFileSync(rootDepFile, "export const z = 'zod-v4';\n", "utf-8");
+
+    // 2. packages/core/node_modules: regular file + pnpm symlink into root .pnpm
+    mkdirSync(join(repoPath, "packages", "core", "node_modules", "local-dep"), { recursive: true });
+    const pkgRegularFile = join(repoPath, "packages", "core", "node_modules", "local-dep", "index.js");
+    writeFileSync(pkgRegularFile, "export const local = true;\n", "utf-8");
+    symlinkSync(
+      process.platform === "win32"
+        ? rootPnpmDep
+        : "../../../node_modules/.pnpm/zod@4.0.0/node_modules/zod",
+      join(repoPath, "packages", "core", "node_modules", "zod"),
+      process.platform === "win32" ? "junction" : "dir",
+    );
+
+    // 3. apps/web/node_modules: workspace protocol symlink @ws/core -> ../../../../packages/core
+    mkdirSync(join(repoPath, "apps", "web", "node_modules", "@ws"), { recursive: true });
+    symlinkSync(
+      process.platform === "win32" ? join(repoPath, "packages", "core") : "../../../../packages/core",
+      join(repoPath, "apps", "web", "node_modules", "@ws", "core"),
+      process.platform === "win32" ? "junction" : "dir",
+    );
+
+    // 4. spikes/node_modules (discovered from pnpm-workspace.yaml direct entry)
+    mkdirSync(join(repoPath, "spikes", "node_modules", "spike-dep"), { recursive: true });
+    writeFileSync(
+      join(repoPath, "spikes", "node_modules", "spike-dep", "index.js"),
+      "export const spike = 1;\n",
+      "utf-8",
+    );
+
+    // 5. packages/evil/node_modules contains an escaping symlink pointing outside the repo -> MUST be skipped!
+    mkdirSync(join(repoPath, "packages", "evil", "node_modules"), { recursive: true });
+    symlinkSync(
+      outsideDir,
+      join(repoPath, "packages", "evil", "node_modules", "escape"),
+      process.platform === "win32" ? "junction" : "dir",
+    );
+
+    const warmed = await warmupWorktreePool({
+      repoPath,
+      poolRoot,
+      slots: 1,
+      baseRef: "main",
+      cowStrategy: "none",
+    });
+    expect(warmed.totalSlots).toBe(1);
+    const slotPath = warmed.slots[0]!.worktreePath;
+    const realSlotPath = realpathSync(slotPath);
+
+    // Root and workspace sub-package node_modules preserved
+    const slotPkgFile = join(slotPath, "packages", "core", "node_modules", "local-dep", "index.js");
+    expect(existsSync(slotPkgFile)).toBe(true);
+    expect(readFileSync(slotPkgFile, "utf-8")).toBe("export const local = true;\n");
+    if (process.platform !== "win32") {
+      // On POSIX same-FS, files in node_modules are hardlinked (zero extra disk blocks)
+      expect(statSync(slotPkgFile).ino).toBe(statSync(pkgRegularFile).ino);
+    }
+
+    // pnpm symlink resolves strictly INSIDE the slot (not back to base repo!)
+    const slotZodLink = join(slotPath, "packages", "core", "node_modules", "zod");
+    expect(lstatSync(slotZodLink).isSymbolicLink()).toBe(true);
+    const resolvedSlotZod = realpathSync(slotZodLink);
+    expect(resolvedSlotZod.startsWith(realSlotPath)).toBe(true);
+    expect(readFileSync(join(slotZodLink, "index.js"), "utf-8")).toBe("export const z = 'zod-v4';\n");
+
+    // apps/web/@ws/core workspace symlink resolves inside slot's packages/core
+    const slotWsCoreLink = join(slotPath, "apps", "web", "node_modules", "@ws", "core");
+    expect(lstatSync(slotWsCoreLink).isSymbolicLink()).toBe(true);
+    expect(realpathSync(slotWsCoreLink)).toBe(join(realSlotPath, "packages", "core"));
+
+    // spikes/node_modules preserved via pnpm-workspace.yaml
+    expect(existsSync(join(slotPath, "spikes", "node_modules", "spike-dep", "index.js"))).toBe(true);
+
+    // Escaping symlink in packages/evil/node_modules MUST be rejected!
+    expect(existsSync(join(slotPath, "packages", "evil", "node_modules"))).toBe(false);
+  });
+
+  it("supports optional hydrateInstall flag (default false) to install dependencies into slots lacking node_modules", async () => {
+    const root = join(
+      tmpdir(),
+      `nous-wt-pool-hydrate-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+    );
+    const repoPath = join(root, "repo");
+    const poolRoot = join(root, "pool");
+    mkdirSync(repoPath, { recursive: true });
+    dirs.push(root);
+
+    await runGit(repoPath, ["init", "-b", "main"]);
+    await runGit(repoPath, ["config", "user.name", "Nous Test"]);
+    await runGit(repoPath, ["config", "user.email", "test@nous.local"]);
+    writeFileSync(join(repoPath, "package.json"), '{"name":"no-nm-repo"}\n', "utf-8");
+    writeFileSync(join(repoPath, "pnpm-lock.yaml"), "lockfileVersion: '9.0'\npackages: {}\n", "utf-8");
+    await runGit(repoPath, ["add", "."]);
+    await runGit(repoPath, ["commit", "-m", "chore: initial"]);
+
+    const hydratedSlots: string[] = [];
+    const runner = async (slotPath: string) => {
+      hydratedSlots.push(slotPath);
+      mkdirSync(join(slotPath, "node_modules", "hydrated-pkg"), { recursive: true });
+      writeFileSync(join(slotPath, "node_modules", "hydrated-pkg", "index.js"), "export {};\n", "utf-8");
+    };
+
+    // 1. Default (hydrateInstall omitted / false): fast path leaves hasNodeModules: false and skips runner
+    const dryWarm = await warmupWorktreePool({
+      repoPath,
+      poolRoot,
+      slots: 2,
+      baseRef: "main",
+      hydrateInstallRunner: runner,
+    });
+    expect(hydratedSlots).toHaveLength(0);
+    expect(dryWarm.slots.every((s) => s.hasNodeModules === false)).toBe(true);
+
+    // 2. Opt-in hydrateInstall: true hydrates existing idle slots lacking node_modules
+    const hydratedWarm = await warmupWorktreePool({
+      repoPath,
+      poolRoot,
+      slots: 2,
+      baseRef: "main",
+      hydrateInstall: true,
+      hydrateInstallRunner: runner,
+    });
+    expect(hydratedSlots).toHaveLength(2);
+    expect(hydratedWarm.slots.every((s) => s.hasNodeModules === true)).toBe(true);
+
+    // 3. Re-running with hydrateInstall: true skips slots that already have node_modules
+    await warmupWorktreePool({
+      repoPath,
+      poolRoot,
+      slots: 2,
+      baseRef: "main",
+      hydrateInstall: true,
+      hydrateInstallRunner: runner,
+    });
+    expect(hydratedSlots).toHaveLength(2);
   });
 });
