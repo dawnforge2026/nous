@@ -691,19 +691,29 @@ export function isInstallDirWritable(targetPath: string | null | undefined): boo
   }
 }
 
+let cachedLinuxLibc: "glibc" | "musl" | null = null;
+
 export function detectLinuxLibc(): "glibc" | "musl" | undefined {
   if (process.platform !== "linux") return undefined;
+  if (cachedLinuxLibc) return cachedLinuxLibc;
+  // Avoid `process.report.getReport()` which triggers synchronous reverse-DNS
+  // (`getnameinfo`) on open sockets and can stall the event loop for ~10s.
   try {
-    const report = process.report?.getReport?.() as
-      | { header?: { glibcVersionRuntime?: string } }
-      | undefined;
-    if (report?.header) {
-      return report.header.glibcVersionRuntime ? "glibc" : "musl";
+    const maps = readFileSync("/proc/self/maps", "utf-8");
+    if (/(?:^|\/)ld-musl-|libc\.musl-/.test(maps)) {
+      cachedLinuxLibc = "musl";
+      return cachedLinuxLibc;
+    }
+    if (/(?:^|\/)libc\.so(?:\.|$)|(?:^|\/)ld-linux/.test(maps)) {
+      cachedLinuxLibc = "glibc";
+      return cachedLinuxLibc;
     }
   } catch {
-    // ignore
+    // Fallback to dynamic loader path check when /proc is unavailable
   }
-  return "glibc";
+  const loaderArch = process.arch === "arm64" ? "aarch64" : "x86_64";
+  cachedLinuxLibc = existsSync(`/lib/ld-musl-${loaderArch}.so.1`) ? "musl" : "glibc";
+  return cachedLinuxLibc;
 }
 
 interface CachedVersionProbe {

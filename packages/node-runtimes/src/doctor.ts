@@ -532,23 +532,31 @@ export interface NativeAgentBrowserResolveOptions {
   libc?: "glibc" | "musl" | null;
 }
 
+let cachedHostLinuxLibc: "glibc" | "musl" | null = null;
+
 function detectHostLinuxLibc(arch: string): "glibc" | "musl" {
+  if (cachedHostLinuxLibc) return cachedHostLinuxLibc;
+  // Avoid `process.report.getReport()` on Linux: Node's diagnostic report performs
+  // synchronous reverse-DNS (`getnameinfo`) lookups on every open network socket,
+  // stalling the event loop for ~10s when an active relay/WS socket connects to a
+  // host lacking a PTR record. Probing `/proc/self/maps` is sub-millisecond and
+  // strictly zero-network.
   try {
-    const report = process.report?.getReport?.() as
-      | { header?: { glibcVersionRuntime?: string }; sharedObjects?: string[] }
-      | undefined;
-    if (report?.header?.glibcVersionRuntime) return "glibc";
-    if (
-      Array.isArray(report?.sharedObjects) &&
-      report.sharedObjects.some((p) => /(?:^|\/)ld-musl-|libc\.musl-/.test(p))
-    ) {
-      return "musl";
+    const maps = readFileSync("/proc/self/maps", "utf-8");
+    if (/(?:^|\/)ld-musl-|libc\.musl-/.test(maps)) {
+      cachedHostLinuxLibc = "musl";
+      return cachedHostLinuxLibc;
+    }
+    if (/(?:^|\/)libc\.so(?:\.|$)|(?:^|\/)ld-linux/.test(maps)) {
+      cachedHostLinuxLibc = "glibc";
+      return cachedHostLinuxLibc;
     }
   } catch {
-    // ignore report failure
+    // Fallback to dynamic loader path check when /proc is unavailable
   }
   const loaderArch = arch === "arm64" || arch === "aarch64" ? "aarch64" : "x86_64";
-  return existsSync(`/lib/ld-musl-${loaderArch}.so.1`) ? "musl" : "glibc";
+  cachedHostLinuxLibc = existsSync(`/lib/ld-musl-${loaderArch}.so.1`) ? "musl" : "glibc";
+  return cachedHostLinuxLibc;
 }
 
 function getAgentBrowserNativeSpec(opts: NativeAgentBrowserResolveOptions = {}): {
