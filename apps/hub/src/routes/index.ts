@@ -34,6 +34,7 @@ import { registerRaceRoutes } from "./races.js";
 import { registerRecipeRoutes } from "./recipes.js";
 import { registerRelayRoutes } from "./relay.js";
 import { registerSessionRoutes } from "./sessions.js";
+import { registerVisualGroundingRoutes } from "./visual-grounding.js";
 import { registerWorktreesGitPtyRoutes } from "./worktrees-git-pty.js";
 
 export type HubRouteRegistrar = (app: Hono, ctx: HubContext) => void;
@@ -80,10 +81,11 @@ export const ROUTE_REGISTRARS: readonly HubRouteRegistrarEntry[] = [
   { id: "observatory", phase: "api", register: registerObservatoryRoutes },
   { id: "budgets", phase: "api", register: registerBudgetRoutes },
 
-  // Phase 2: CUA (browser, desktop, mobile)
+  // Phase 2: CUA (browser, desktop, mobile, optional visual grounding)
   { id: "browser-cua", phase: "api", register: registerBrowserCuaRoutes },
   { id: "desktop-cua", phase: "api", register: registerDesktopCuaRoutes },
   { id: "mobile-cua", phase: "api", register: registerMobileCuaRoutes },
+  { id: "visual-grounding", phase: "api", register: registerVisualGroundingRoutes },
 
   // Phase 2: Channels, hooks, recipes, relay & federation
   { id: "channels", phase: "api", register: registerChannelRoutes },

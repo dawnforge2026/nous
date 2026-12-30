@@ -29,6 +29,7 @@ import {
   type SessionRecord,
 } from "@nous/core-engine";
 import { KnowledgeRegistry, redactSecrets } from "@nous/knowledge";
+import type { VisualGroundingEngineDeps } from "@nous/node-runtimes";
 import {
   CLOUD_PORT_FORBIDDEN_BY_BOUNDARY,
   HubRelayConfigSchema,
@@ -42,6 +43,7 @@ import {
   type McpServerConfig,
   type NetworkBoundary,
   type ToolCategory,
+  type VisualGroundingConfig,
   type WirePriority,
 } from "@nous/protocol";
 import {
@@ -99,6 +101,7 @@ import {
   type RegisteredHookSummary,
 } from "./hook-registry.js";
 import { registerAllBuiltinMcpTools } from "./mcp/index.js";
+import { resolveHubVisualGroundingConfig } from "./mcp/visual-grounding.js";
 import { buildHubHttpApp } from "./routes/index.js";
 import {
   AnomalyService,
@@ -455,6 +458,8 @@ export class HubServer {
   private readonly defaultUseSandbox: boolean;
   private readonly allowInsecureDesktopCuaTransport: boolean;
   private readonly allowInsecureMobileCuaTransport: boolean;
+  private readonly visualGroundingConfig: VisualGroundingConfig;
+  private readonly visualGroundingDeps: VisualGroundingEngineDeps;
   private readonly staleInflightTurnTtlMs: number;
   private readonly artifactPruneIntervalMs: number;
   private readonly browserLeaseSweepIntervalMs: number;
@@ -538,6 +543,11 @@ export class HubServer {
       opts.allowInsecureMobileCuaTransport ??
       parseEnvBoolean(process.env.NOUS_ALLOW_INSECURE_MOBILE_CUA_TRANSPORT) ??
       false;
+    this.visualGroundingConfig = resolveHubVisualGroundingConfig(opts.visualGrounding);
+    this.visualGroundingDeps = {
+      ...(opts.visualGroundingDeps ?? {}),
+      ...(opts.visualGroundingCredentials ? { credentials: opts.visualGroundingCredentials } : {}),
+    };
     this.defaultUseSandbox =
       opts.defaultUseSandbox ?? parseEnvBoolean(process.env.NOUS_DEFAULT_USE_SANDBOX) ?? false;
 
@@ -1044,6 +1054,8 @@ export class HubServer {
       ),
       allowInsecureDesktopCuaTransport: this.allowInsecureDesktopCuaTransport,
       allowInsecureMobileCuaTransport: this.allowInsecureMobileCuaTransport,
+      visualGroundingConfig: this.visualGroundingConfig,
+      visualGroundingDeps: this.visualGroundingDeps,
       staticMcpServers,
       lifecycleLauncher: opts.lifecycleLauncher,
       generateWorkstreamClosureSummary: opts.generateWorkstreamClosureSummary,
