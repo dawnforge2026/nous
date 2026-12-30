@@ -1,4 +1,5 @@
 import {
+  memo,
   useCallback,
   useEffect,
   useMemo,
@@ -469,7 +470,7 @@ function MermaidDiagramLightboxModal({
   );
 }
 
-export function MermaidDiagramCard({
+function MermaidDiagramCardInner({
   source,
   streaming = false,
   streamingIncomplete = false,
@@ -778,3 +779,5 @@ export function MermaidDiagramCard({
     </div>
   );
 }
+
+export const MermaidDiagramCard = memo(MermaidDiagramCardInner);

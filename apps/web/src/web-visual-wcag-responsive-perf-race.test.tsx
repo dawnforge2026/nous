@@ -640,7 +640,7 @@ describe("@nous/web Visual Design, WCAG Contrast, Windows Titlebar, Responsive, 
             if (id.endsWith("components/conversation/ActiveLiveTurnSlot.tsx")) {
               return injectAtFunctionBodyStart(
                 code,
-                "ActiveLiveTurnSlot",
+                "StandaloneLiveBodyLeaf",
                 "(window as any).__leafRenders = ((window as any).__leafRenders ?? 0) + 1;",
                 "ActiveLiveTurnSlot.tsx",
               );
@@ -658,6 +658,9 @@ describe("@nous/web Visual Design, WCAG Contrast, Windows Titlebar, Responsive, 
 
               window.fetch = async (input) => {
                 const url = String(input);
+                if (url.includes("/hydrate")) {
+                  return new Response(JSON.stringify({ generatedAt: Date.now(), session, contextMeter: null, events: [], subagentSummaries: [], hasMoreBefore: false, earliestSeq: null, latestSeq: null, activeTurnStartedAt: Date.now() - 1000, rolloverChain: { chainId: "c1", rootSessionId: "sess_prof", rolloverCount: 0, generations: [] }, queuedTurns: { sessionId: "sess_prof", busySendMode: "queue", items: [] }, nativeCapabilities: null, activeWakeups: [], races: [] }), { status: 200, headers: { "Content-Type": "application/json" } });
+                }
                 if (url.includes("/events")) {
                   return new Response(JSON.stringify({ events: [], hasMore: false, activeTurnStartedAt: Date.now() - 1000 }), { status: 200, headers: { "Content-Type": "application/json" } });
                 }

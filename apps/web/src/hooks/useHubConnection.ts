@@ -10,6 +10,7 @@ import {
   defaultHubBaseUrl,
   deriveHubDisplayName,
   fetchHubBootstrap,
+  fetchSyncDelta,
   getHubApiToken,
   HubApiError,
   hubFetch,
@@ -30,6 +31,7 @@ import {
   type SavedHubBookmark,
   type SessionSummary,
   type SkillDraftRecord,
+  type SyncEntityType,
   type WorkstreamSummary,
 } from "../lib/api.js";
 import type { ConnectionState, MainRoute } from "../lib/app-routing.js";
@@ -73,6 +75,47 @@ export interface HubStateSnapshot {
   drafts: SkillDraftRecord[];
   cronJobs: CronJobRecord[];
   activeProfile: string;
+}
+
+/**
+ * Applies incremental `/api/v1/sync/delta` upserts and deletes to an entity array
+ * keyed by `id`, returning the original array reference when unchanged.
+ */
+export function mergeEntityUpsertsAndDeletes<T extends { id: string }>(
+  prev: readonly T[],
+  upserts: readonly T[],
+  deletedIds: ReadonlySet<string>,
+): T[] {
+  if (upserts.length === 0 && deletedIds.size === 0) {
+    return prev as T[];
+  }
+  const upsertById = new Map<string, T>();
+  for (let i = 0; i < upserts.length; i++) {
+    const item = upserts[i]!;
+    upsertById.set(item.id, item);
+  }
+  let changed = false;
+  const next: T[] = [];
+  for (let i = 0; i < prev.length; i++) {
+    const item = prev[i]!;
+    if (deletedIds.has(item.id)) {
+      changed = true;
+      continue;
+    }
+    const replacement = upsertById.get(item.id);
+    if (replacement) {
+      upsertById.delete(item.id);
+      next.push(replacement);
+      changed = true;
+    } else {
+      next.push(item);
+    }
+  }
+  for (const remaining of upsertById.values()) {
+    next.push(remaining);
+    changed = true;
+  }
+  return changed ? next : (prev as T[]);
 }
 
 export interface UseHubConnectionParams {
@@ -131,6 +174,8 @@ export function useHubConnection({
     new WebBundleAutoSyncController(),
   );
   const lastBootstrapBundleIdByHubRef = useRef<Map<string, string | null>>(new Map());
+  const latestSyncSeqByHubRef = useRef<Map<string, number>>(new Map());
+  const syncDeltaInFlightRef = useRef<boolean>(false);
   const prevConnStateRef = useRef<ConnectionState>(connState);
 
   const hubCacheRef = useRef<HubSnapshotCache<MainRoute>>(new HubSnapshotCache<MainRoute>(12));
@@ -201,6 +246,109 @@ export function useHubConnection({
       }
     },
     [routeRef, onPruneLiveForSessionsRef, onTriggerSessionReloadRef],
+  );
+
+  const noteSyncSeq = useCallback((syncSeq: number, targetUrl?: string) => {
+    if (!Number.isSafeInteger(syncSeq) || syncSeq <= 0) return;
+    const base = normalizeHubCacheKey(targetUrl ?? hubUrlRef.current);
+    if (!base) return;
+    const prev = latestSyncSeqByHubRef.current.get(base) ?? 0;
+    if (syncSeq > prev) {
+      latestSyncSeqByHubRef.current.set(base, syncSeq);
+    }
+  }, []);
+
+  /**
+   * Attempts monotonic incremental catch-up via `GET /api/v1/sync/delta?afterSyncSeq=...`.
+   * Returns `"fallback"` on missing cursor, pruning reset, pagination overflow, older Hub 404,
+   * or transient error so callers fall back cleanly to full/scoped refreshes.
+   */
+  const applySyncDelta = useCallback(
+    async (
+      targetUrl?: string,
+      opts?: { maxPages?: number },
+    ): Promise<"applied" | "fallback"> => {
+      const seqAtStart = switchGuardRef.current.currentSeq();
+      const base = normalizeHubCacheKey(targetUrl ?? hubUrlRef.current);
+      if (!base || connStateRef.current !== "connected") return "fallback";
+      let cursor = latestSyncSeqByHubRef.current.get(base) ?? 0;
+      if (cursor <= 0 || syncDeltaInFlightRef.current) return "fallback";
+
+      syncDeltaInFlightRef.current = true;
+      const maxPages = Math.max(1, opts?.maxPages ?? 3);
+      try {
+        for (let page = 0; page < maxPages; page++) {
+          const delta = await fetchSyncDelta(base, cursor, { limit: 200 });
+          if (!isScopedRefreshStillValid(seqAtStart, base)) return "applied";
+          if (!delta || typeof delta.latestSyncSeq !== "number") {
+            return "fallback";
+          }
+          if (delta.reset) {
+            latestSyncSeqByHubRef.current.set(base, Math.max(0, delta.latestSyncSeq));
+            return "fallback";
+          }
+          const deletedByType: Record<SyncEntityType, Set<string>> = {
+            bot: new Set(),
+            node: new Set(),
+            session: new Set(),
+            workstream: new Set(),
+            approval: new Set(),
+            decision: new Set(),
+            takeover: new Set(),
+            anomaly: new Set(),
+          };
+          for (const del of delta.deletes ?? []) {
+            deletedByType[del.entityType]?.add(del.entityId);
+          }
+
+          if (delta.upserts.bots.length > 0 || deletedByType.bot.size > 0) {
+            setBots((prev) =>
+              mergeEntityUpsertsAndDeletes(prev, delta.upserts.bots, deletedByType.bot),
+            );
+          }
+          if (delta.upserts.nodes.length > 0 || deletedByType.node.size > 0) {
+            setNodes((prev) =>
+              mergeEntityUpsertsAndDeletes(prev, delta.upserts.nodes, deletedByType.node),
+            );
+          }
+          if (delta.upserts.workstreams.length > 0 || deletedByType.workstream.size > 0) {
+            setWorkstreams((prev) =>
+              mergeEntityUpsertsAndDeletes(
+                prev,
+                delta.upserts.workstreams,
+                deletedByType.workstream,
+              ),
+            );
+          }
+          if (delta.upserts.sessions.length > 0 || deletedByType.session.size > 0) {
+            const prevSessions = stateSnapshotRef.current.sessions;
+            const nextSessions = mergeEntityUpsertsAndDeletes(
+              prevSessions,
+              delta.upserts.sessions,
+              deletedByType.session,
+            );
+            if (nextSessions !== prevSessions) {
+              reconcileFreshSessions(nextSessions, { prevSessionsOverride: prevSessions });
+            }
+          }
+          if (delta.inbox !== null) {
+            setInbox(delta.inbox);
+          }
+
+          cursor = Math.max(cursor, delta.latestSyncSeq);
+          latestSyncSeqByHubRef.current.set(base, cursor);
+          if (!delta.hasMore) {
+            return "applied";
+          }
+        }
+        return "fallback";
+      } catch {
+        return "fallback";
+      } finally {
+        syncDeltaInFlightRef.current = false;
+      }
+    },
+    [isScopedRefreshStillValid, reconcileFreshSessions],
   );
 
   // Domain-scoped refresh helpers (P2-5: avoid hammering all 8 endpoints on single-entity mutations)
@@ -1310,6 +1458,7 @@ export function useHubConnection({
     const activeUrl = hubUrlRef.current;
     switchGuardRef.current.cancel();
     hubCacheRef.current.delete(activeUrl);
+    latestSyncSeqByHubRef.current.delete(normalizeHubCacheKey(activeUrl));
     setSwitchingHub(false);
     updateConnState("auth_required");
     setConnError("已主动断开连接，可切换 Hub 地址或重新登录。");
@@ -1363,6 +1512,8 @@ export function useHubConnection({
     refreshWorkstreams,
     refreshObservatory,
     refreshAll,
+    noteSyncSeq,
+    applySyncDelta,
     handleRefreshNodes,
     handleUpdateHubUrl,
     handleSubmitAuth,

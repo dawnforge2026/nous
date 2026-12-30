@@ -47,7 +47,7 @@ import { useCockpitNavigation } from "./hooks/useCockpitNavigation.js";
 import { useCockpitSessions } from "./hooks/useCockpitSessions.js";
 import { useCockpitShortcuts } from "./hooks/useCockpitShortcuts.js";
 import { useHubConnection } from "./hooks/useHubConnection.js";
-import { useHubWebSocket } from "./hooks/useHubWebSocket.js";
+import { resolveUiWsSubscription, useHubWebSocket } from "./hooks/useHubWebSocket.js";
 import { useMacFullscreen, useThemeAndViewport } from "./hooks/useThemeAndViewport.js";
 
 export type { InspectorOpenContext } from "./components/ConversationStage.js";
@@ -119,28 +119,23 @@ function AppShell() {
 
   const isSecondaryWindow = shouldSuppressPrimaryDesktopEffects(conn.desktopInfo);
 
+  const wsSub = resolveUiWsSubscription({
+    route: nav.route, splitSessionId: nav.splitSessionId,
+    inspectorOpen: nav.inspectorOpen, inspectorTab: nav.inspectorTab, sessions: conn.sessions,
+  });
   const ws = useHubWebSocket({
-    hubUrl: conn.hubUrl,
-    connState: conn.connState,
-    authEpoch: conn.authEpoch,
-    activeProfile: conn.activeProfile,
-    isSecondaryWindow,
-    nodes: conn.nodes,
-    sessions: conn.sessions,
-    setSessions: conn.setSessions,
-    stateSnapshotRef: conn.stateSnapshotRef,
-    routeRef: nav.routeRef,
-    inspectorOpenRef: nav.inspectorOpenRef,
-    inspectorChildSessionIdRef: nav.inspectorChildSessionIdRef,
-    navigateGuardedRef: nav.navigateGuardedRef,
-    refreshAll: conn.refreshAll,
-    refreshSessions: conn.refreshSessions,
-    refreshWorkstreams: conn.refreshWorkstreams,
-    refreshInbox: conn.refreshInbox,
-    refreshNodes: conn.refreshNodes,
-    refreshProjects: conn.refreshProjects,
-    refreshObservatory: conn.refreshObservatory,
+    hubUrl: conn.hubUrl, connState: conn.connState, authEpoch: conn.authEpoch,
+    activeProfile: conn.activeProfile, isSecondaryWindow, nodes: conn.nodes,
+    sessions: conn.sessions, setSessions: conn.setSessions,
+    stateSnapshotRef: conn.stateSnapshotRef, routeRef: nav.routeRef,
+    inspectorOpenRef: nav.inspectorOpenRef, inspectorChildSessionIdRef: nav.inspectorChildSessionIdRef,
+    navigateGuardedRef: nav.navigateGuardedRef, refreshAll: conn.refreshAll,
+    refreshSessions: conn.refreshSessions, refreshWorkstreams: conn.refreshWorkstreams,
+    refreshInbox: conn.refreshInbox, refreshNodes: conn.refreshNodes,
+    refreshProjects: conn.refreshProjects, refreshObservatory: conn.refreshObservatory,
     checkHubWebBundleUpdate: conn.checkHubWebBundleUpdate,
+    activeSessionId: wsSub.activeSessionId, ephemeralMode: wsSub.ephemeralMode,
+    noteSyncSeq: conn.noteSyncSeq, applySyncDelta: conn.applySyncDelta,
   });
 
   onPruneLiveForSessionsRef.current = ws.pruneLiveStateForSessions;

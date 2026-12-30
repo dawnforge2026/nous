@@ -2,7 +2,9 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { toast } from "sonner";
 import {
   fetchSessionEvents,
+  fetchSessionHydrate,
   fetchSessionRolloverChain,
+  HubApiError,
   type DurableEventRecord,
   type LiveStepUsage,
   type RolloverChainGeneration,
@@ -14,6 +16,7 @@ import {
 import {
   buildConversationTimeline,
   isNoticeOnlyTurn,
+  reuseUnchangedHistoricalTurns,
   type ConversationTurn,
 } from "../../lib/chat-stream.js";
 import {
@@ -41,6 +44,8 @@ import {
   publishSessionTimelineEvents,
   type JumpToSessionTurnDetail,
 } from "../inspector/deliverables-extractor.js";
+import { dispatchSessionNativeMetaEvent } from "./useSessionNativeCapabilities.js";
+import { dispatchSessionQueueUpdatedEvent } from "./useSessionQueue.js";
 import type { RolloverChainInfo } from "./ConversationHeader.js";
 import { TURN_WINDOW_INITIAL_COUNT } from "./ConversationStreamList.js";
 import {
@@ -624,6 +629,44 @@ export function resolveRetainedLiveBuffers(params: {
   };
 }
 
+export interface OptimisticUserMessage {
+  text: string;
+  createdAt: number;
+  clientMessageId?: string;
+}
+
+/**
+ * Deterministic optimistic-message deduplication against durable `user_msg` events.
+ * Prefers exact `clientMessageId` match (Wave 1A echo); falls back to trimmed text match
+ * strictly when `clientMessageId` is absent or the server did not echo any `clientMessageId`
+ * (backward compatibility with older Hubs).
+ */
+export function shouldClearOptimisticMessage(
+  curr: OptimisticUserMessage,
+  incomingEvents: readonly DurableEventRecord[],
+): boolean {
+  if (curr.clientMessageId) {
+    let serverEchoedAnyCid = false;
+    for (let i = 0; i < incomingEvents.length; i++) {
+      const e = incomingEvents[i]!;
+      if (e.kind !== "user_msg") continue;
+      const cid =
+        typeof e.payload.clientMessageId === "string" ? e.payload.clientMessageId.trim() : "";
+      if (cid) {
+        serverEchoedAnyCid = true;
+        if (cid === curr.clientMessageId) return true;
+      }
+    }
+    if (serverEchoedAnyCid) {
+      return false;
+    }
+  }
+  const targetText = curr.text.trim();
+  return incomingEvents.some(
+    (e) => e.kind === "user_msg" && String(e.payload.text ?? "").trim() === targetText,
+  );
+}
+
 export function useConversationStream({
   hubUrl,
   session,
@@ -719,9 +762,21 @@ export function useConversationStream({
     stickToBottom?: boolean;
   } | null>(null);
 
-  const [optimisticMsg, setOptimisticMsg] = useState<{ text: string; createdAt: number } | null>(null);
+  const [optimisticMsg, setOptimisticMsg] = useState<OptimisticUserMessage | null>(null);
   const hasOptimisticMsgRef = useRef(false);
   hasOptimisticMsgRef.current = Boolean(optimisticMsg);
+  const rolloverChainHydratedForSessionRef = useRef<string | null>(null);
+  const prevTurnsRef = useRef<{ sessionId: string; turns: ConversationTurn[] }>({
+    sessionId: session.id,
+    turns: [],
+  });
+  const prevEventsByTurnRef = useRef<{
+    sessionId: string;
+    map: Map<number, DurableEventRecord[]>;
+  }>({
+    sessionId: session.id,
+    map: new Map(),
+  });
   const [runningElapsedMs, setRunningElapsedMs] = useState<number>(0);
   const [serverActiveTurnStartedAt, setServerActiveTurnStartedAt] = useState<number | null>(
     () => initialCachedEntry?.activeTurnStartedAt ?? null,
@@ -1070,6 +1125,7 @@ export function useConversationStream({
     setLoadingPriorGen(false);
     loadingPriorGenRef.current = false;
     autoPreloadedForSessionRef.current = null;
+    rolloverChainHydratedForSessionRef.current = null;
     lastProcessedLiveRolloverKeyRef.current = "";
 
     initialScrollDoneRef.current = false;
@@ -1138,9 +1194,17 @@ export function useConversationStream({
   }, [liveRolloverEvent, onConsumeLiveRollover, performSeamlessRolloverHandoff]);
 
   // Fetch full rollover chain `[Gen#1 .. Gen#N]` for the active stream session (§4.2)
+  // Skips the redundant HTTP round-trip when single-RTT `/hydrate` already populated it.
   useEffect(() => {
-    const controller = new AbortController();
     const targetId = activeStreamSessionId;
+    if (
+      rolloverChainHydratedForSessionRef.current === targetId &&
+      rolloverChainRef.current !== null &&
+      (!rolloverSegments || rolloverSegments.length <= (rolloverChainRef.current.generations?.length ?? 0))
+    ) {
+      return;
+    }
+    const controller = new AbortController();
     void fetchSessionRolloverChain(hubUrl, targetId, { signal: controller.signal })
       .then((res) => {
         if (controller.signal.aborted || activeStreamSessionIdRef.current !== targetId) return;
@@ -1239,87 +1303,142 @@ export function useConversationStream({
     const controller = new AbortController();
     eventsFetchAbortRef.current = controller;
     const targetId = activeStreamSessionId;
-    void fetchSessionEvents(hubUrl, targetId, { tail: 300, signal: controller.signal })
-      .then((res) => {
-        if (controller.signal.aborted || activeStreamSessionIdRef.current !== targetId) return;
-        if (eventsFetchAbortRef.current === controller) {
-          eventsFetchAbortRef.current = null;
-        }
-        const incoming = res.events ?? [];
-        const preMerge = mergeReloadedSessionEvents(
-          eventsRef.current,
-          incoming,
-          loadedEarlierRef.current,
-        );
-        if (preMerge.resetLoadedEarlier) {
+
+    const applyLoadedPayload = (res: {
+      events: DurableEventRecord[];
+      subagentSummaries?: SubagentSummaryRecord[];
+      hasMore?: boolean;
+      liveThinking?: string;
+      activeTurnStartedAt?: number | null;
+      session?: SessionSummary | null;
+    }) => {
+      if (controller.signal.aborted || activeStreamSessionIdRef.current !== targetId) return;
+      if (eventsFetchAbortRef.current === controller) {
+        eventsFetchAbortRef.current = null;
+      }
+      const incoming = res.events ?? [];
+      const preMerge = mergeReloadedSessionEvents(
+        eventsRef.current,
+        incoming,
+        loadedEarlierRef.current,
+      );
+      if (preMerge.resetLoadedEarlier) {
+        loadedEarlierRef.current = false;
+      }
+      let nextMergedEvents = preMerge.events;
+      setEvents((prev) => {
+        const merged = mergeReloadedSessionEvents(prev, incoming, loadedEarlierRef.current);
+        if (merged.resetLoadedEarlier) {
           loadedEarlierRef.current = false;
         }
-        let nextMergedEvents = preMerge.events;
-        setEvents((prev) => {
-          const merged = mergeReloadedSessionEvents(prev, incoming, loadedEarlierRef.current);
-          if (merged.resetLoadedEarlier) {
-            loadedEarlierRef.current = false;
-          }
-          nextMergedEvents = merged.events;
-          return merged.events;
-        });
-        let nextSummaries = subagentSummariesRef.current;
-        if (Array.isArray(res.subagentSummaries)) {
-          const byKey = new Map<string, SubagentSummaryRecord>();
-          for (const s of subagentSummariesRef.current) {
-            byKey.set(`${s.turnIndex}::${s.subagentId}`, s);
-          }
-          for (const s of res.subagentSummaries) {
-            byKey.set(`${s.turnIndex}::${s.subagentId}`, s);
-          }
-          nextSummaries = [...byKey.values()];
-          setSubagentSummaries((prev) => {
-            if (res.subagentSummaries!.length === 0 && prev.length === 0) return prev;
-            const map = new Map<string, SubagentSummaryRecord>();
-            for (const s of prev) map.set(`${s.turnIndex}::${s.subagentId}`, s);
-            for (const s of res.subagentSummaries!) map.set(`${s.turnIndex}::${s.subagentId}`, s);
-            return [...map.values()];
-          });
-        }
-        const nextHasMore =
-          !loadedEarlierRef.current || preMerge.resetLoadedEarlier
-            ? Boolean(res.hasMore)
-            : hasMoreEvents;
-        if (!loadedEarlierRef.current || preMerge.resetLoadedEarlier) {
-          setHasMoreEvents(Boolean(res.hasMore));
-        }
-        const nextActiveStart =
-          typeof res.activeTurnStartedAt === "number" && res.activeTurnStartedAt > 0
-            ? res.activeTurnStartedAt
-            : typeof res.session?.activeTurnStartedAt === "number" &&
-                res.session.activeTurnStartedAt > 0
-              ? res.session.activeTurnStartedAt
-              : null;
-        setServerActiveTurnStartedAt(nextActiveStart);
-        setReplayedLiveThinking(typeof res.liveThinking === "string" ? res.liveThinking : "");
-        setLoadingEvents(false);
-        setCachedSessionEvents(hubUrl, targetId, {
-          events: nextMergedEvents,
-          subagentSummaries: nextSummaries,
-          hasMore: nextHasMore,
-          activeTurnStartedAt: nextActiveStart,
-        });
-        setOptimisticMsg((curr) => {
-          if (!curr) return null;
-          const matched = incoming.some(
-            (e) => e.kind === "user_msg" && String(e.payload.text ?? "").trim() === curr.text.trim(),
-          );
-          return matched ? null : curr;
-        });
-      })
-      .catch(() => {
-        if (eventsFetchAbortRef.current === controller) {
-          eventsFetchAbortRef.current = null;
-        }
-        if (!controller.signal.aborted && activeStreamSessionIdRef.current === targetId) {
-          setLoadingEvents(false);
-        }
+        nextMergedEvents = merged.events;
+        return merged.events;
       });
+      let nextSummaries = subagentSummariesRef.current;
+      if (Array.isArray(res.subagentSummaries)) {
+        const byKey = new Map<string, SubagentSummaryRecord>();
+        for (const s of subagentSummariesRef.current) {
+          byKey.set(`${s.turnIndex}::${s.subagentId}`, s);
+        }
+        for (const s of res.subagentSummaries) {
+          byKey.set(`${s.turnIndex}::${s.subagentId}`, s);
+        }
+        nextSummaries = [...byKey.values()];
+        setSubagentSummaries((prev) => {
+          if (res.subagentSummaries!.length === 0 && prev.length === 0) return prev;
+          const map = new Map<string, SubagentSummaryRecord>();
+          for (const s of prev) map.set(`${s.turnIndex}::${s.subagentId}`, s);
+          for (const s of res.subagentSummaries!) map.set(`${s.turnIndex}::${s.subagentId}`, s);
+          return [...map.values()];
+        });
+      }
+      const nextHasMore =
+        !loadedEarlierRef.current || preMerge.resetLoadedEarlier
+          ? Boolean(res.hasMore)
+          : hasMoreEvents;
+      if (!loadedEarlierRef.current || preMerge.resetLoadedEarlier) {
+        setHasMoreEvents(Boolean(res.hasMore));
+      }
+      const nextActiveStart =
+        typeof res.activeTurnStartedAt === "number" && res.activeTurnStartedAt > 0
+          ? res.activeTurnStartedAt
+          : typeof res.session?.activeTurnStartedAt === "number" &&
+              res.session.activeTurnStartedAt > 0
+            ? res.session.activeTurnStartedAt
+            : null;
+      setServerActiveTurnStartedAt(nextActiveStart);
+      setReplayedLiveThinking(typeof res.liveThinking === "string" ? res.liveThinking : "");
+      setLoadingEvents(false);
+      setCachedSessionEvents(hubUrl, targetId, {
+        events: nextMergedEvents,
+        subagentSummaries: nextSummaries,
+        hasMore: nextHasMore,
+        activeTurnStartedAt: nextActiveStart,
+      });
+      setOptimisticMsg((curr) => {
+        if (!curr) return null;
+        return shouldClearOptimisticMessage(curr, incoming) ? null : curr;
+      });
+    };
+
+    const loadViaLegacyEvents = () =>
+      fetchSessionEvents(hubUrl, targetId, { tail: 300, signal: controller.signal }).then(
+        applyLoadedPayload,
+      );
+
+    // Use single-RTT `GET /api/v1/sessions/:id/hydrate` on session switch (with clean 404 fallback
+    // for older Hubs). Keep lightweight `/events` for intra-session tail updates.
+    const requestPromise = targetChanged
+      ? fetchSessionHydrate(hubUrl, targetId, { tail: 300, signal: controller.signal })
+          .then((hydrated) => {
+            if (controller.signal.aborted || activeStreamSessionIdRef.current !== targetId) return;
+            if (hydrated.rolloverChain && Array.isArray(hydrated.rolloverChain.generations)) {
+              rolloverChainHydratedForSessionRef.current = targetId;
+              setRolloverChain(hydrated.rolloverChain);
+              if (hydrated.rolloverChain.logicalLaneId) {
+                streamLaneIdRef.current = hydrated.rolloverChain.logicalLaneId;
+              }
+            }
+            if (hydrated.queuedTurns) {
+              dispatchSessionQueueUpdatedEvent({
+                sessionId: targetId,
+                queue: hydrated.queuedTurns,
+              });
+            }
+            if (hydrated.nativeCapabilities) {
+              dispatchSessionNativeMetaEvent({
+                nodeId: hydrated.session?.nodeId,
+                sessionId: targetId,
+                provider: hydrated.nativeCapabilities.provider,
+                snapshot: hydrated.nativeCapabilities,
+              });
+            }
+            applyLoadedPayload({
+              events: hydrated.events ?? [],
+              subagentSummaries: hydrated.subagentSummaries,
+              hasMore: Boolean(hydrated.hasMoreBefore),
+              liveThinking: hydrated.liveThinking,
+              activeTurnStartedAt: hydrated.activeTurnStartedAt,
+              session: hydrated.session,
+            });
+          })
+          .catch((err) => {
+            if (controller.signal.aborted || activeStreamSessionIdRef.current !== targetId) return;
+            if (err instanceof HubApiError && err.status === 404) {
+              return loadViaLegacyEvents();
+            }
+            throw err;
+          })
+      : loadViaLegacyEvents();
+
+    void requestPromise.catch(() => {
+      if (eventsFetchAbortRef.current === controller) {
+        eventsFetchAbortRef.current = null;
+      }
+      if (!controller.signal.aborted && activeStreamSessionIdRef.current === targetId) {
+        setLoadingEvents(false);
+      }
+    });
   }, [hubUrl, activeStreamSessionId, eventTick, storeMeta.durableEventTick, lastEventSessionId, reconnectTick]);
 
   // Upward lazy-loading of the next contiguous prior generation (Gen#K) with exact scroll preservation (§4.2 #1)
@@ -1533,20 +1652,49 @@ export function useConversationStream({
     [childSessions, session, activeStreamSessionId, rolloverSegments, rolloverChain],
   );
 
-  const turns = useMemo(
-    () => buildConversationTimeline(effectiveEvents, delegationChildSessions, subagentSummaries),
-    [effectiveEvents, delegationChildSessions, subagentSummaries],
-  );
+  const turns = useMemo(() => {
+    const built = buildConversationTimeline(
+      effectiveEvents,
+      delegationChildSessions,
+      subagentSummaries,
+    );
+    const prev =
+      prevTurnsRef.current.sessionId === activeStreamSessionId ? prevTurnsRef.current.turns : [];
+    const stabilized = reuseUnchangedHistoricalTurns(prev, built);
+    prevTurnsRef.current = { sessionId: activeStreamSessionId, turns: stabilized };
+    return stabilized;
+  }, [activeStreamSessionId, effectiveEvents, delegationChildSessions, subagentSummaries]);
 
   const eventsByTurn = useMemo(() => {
+    const prevMap =
+      prevEventsByTurnRef.current.sessionId === activeStreamSessionId
+        ? prevEventsByTurnRef.current.map
+        : null;
     const map = new Map<number, DurableEventRecord[]>();
-    for (const evt of effectiveEvents) {
+    for (let i = 0; i < effectiveEvents.length; i++) {
+      const evt = effectiveEvents[i]!;
       const list = map.get(evt.turnIndex);
       if (list) list.push(evt);
       else map.set(evt.turnIndex, [evt]);
     }
+    if (prevMap && prevMap.size > 0) {
+      for (const [turnIdx, nextArr] of map.entries()) {
+        const prevArr = prevMap.get(turnIdx);
+        if (
+          prevArr &&
+          prevArr.length === nextArr.length &&
+          prevArr[0]?.seq === nextArr[0]?.seq &&
+          prevArr[0]?.eventId === nextArr[0]?.eventId &&
+          prevArr[prevArr.length - 1]?.seq === nextArr[nextArr.length - 1]?.seq &&
+          prevArr[prevArr.length - 1]?.eventId === nextArr[nextArr.length - 1]?.eventId
+        ) {
+          map.set(turnIdx, prevArr);
+        }
+      }
+    }
+    prevEventsByTurnRef.current = { sessionId: activeStreamSessionId, map };
     return map;
-  }, [effectiveEvents]);
+  }, [activeStreamSessionId, effectiveEvents]);
 
   // Pre-build structured timelines for stitched prior generations
   const priorSegmentTimelines = useMemo(() => {

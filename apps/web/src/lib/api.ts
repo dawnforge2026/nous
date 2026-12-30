@@ -936,6 +936,71 @@ export interface SessionEventsResponse {
   activeTurnStartedAt?: number | null;
 }
 
+export type UiWsEphemeralMode = "all" | "active_only" | "none";
+
+export interface UiWsSubscribeMessage {
+  type: "subscribe";
+  activeSessionId?: string | null;
+  ephemeralMode?: UiWsEphemeralMode;
+}
+
+export type SyncEntityType =
+  | "bot"
+  | "node"
+  | "session"
+  | "workstream"
+  | "approval"
+  | "decision"
+  | "takeover"
+  | "anomaly";
+
+export type SyncDeltaResponse =
+  | {
+      reset: true;
+      latestSyncSeq: number;
+    }
+  | {
+      reset: false;
+      latestSyncSeq: number;
+      hasMore: boolean;
+      upserts: {
+        bots: BotSummary[];
+        nodes: NodeSummary[];
+        sessions: SessionSummary[];
+        workstreams: WorkstreamSummary[];
+      };
+      deletes: Array<{ entityType: SyncEntityType; entityId: string }>;
+      inbox: InboxPayload | null;
+    };
+
+export interface SessionHydrateResponse {
+  generatedAt: number;
+  session: SessionSummary;
+  contextMeter: {
+    usedTokens: number;
+    windowTokens: number;
+    pct: number;
+    level: "normal" | "warn" | "critical";
+    unknown: boolean;
+  } | null;
+  liveText?: string;
+  liveThinking?: string;
+  activeTurnStartedAt?: number | null;
+  events: DurableEventRecord[];
+  subagentSummaries?: SubagentSummaryRecord[];
+  hasMoreBefore: boolean;
+  earliestSeq: number | null;
+  latestSeq: number | null;
+  rolloverChain: RolloverChainResponse;
+  queuedTurns: SessionQueueState;
+  nativeCapabilities: ProviderNativeCapabilitiesSnapshot | null;
+  activeWakeups: CronJobRecord[];
+  races: SessionRaceRecord[];
+  pendingApprovals?: PendingApprovalRecord[];
+  pendingDecisions?: DecisionRequestRecord[];
+  pendingTakeovers?: BrowserTakeoverRecord[];
+}
+
 export type SkillDraftMode = "new" | "patch";
 
 export interface SkillDraftQualityReport {
@@ -3261,6 +3326,53 @@ export async function fetchSessionEvents(
   return await hubFetch<SessionEventsResponse>(
     hubUrl,
     `/api/v1/sessions/${encodeURIComponent(sessionId)}/events${suffix}`,
+    opts?.signal ? { signal: opts.signal } : undefined,
+  );
+}
+
+/**
+ * Single-RTT session hydration (`GET /api/v1/sessions/:id/hydrate`).
+ * Falls back cleanly in callers on HTTP 404 when talking to an older Hub.
+ */
+export async function fetchSessionHydrate(
+  hubUrl: string,
+  sessionId: string,
+  opts?: { tail?: number; turnsLimit?: number; maxEvents?: number; signal?: AbortSignal },
+): Promise<SessionHydrateResponse> {
+  const qs = new URLSearchParams();
+  if (typeof opts?.tail === "number" && Number.isFinite(opts.tail) && opts.tail > 0) {
+    qs.set("tail", String(Math.floor(opts.tail)));
+  }
+  if (typeof opts?.turnsLimit === "number" && Number.isFinite(opts.turnsLimit) && opts.turnsLimit > 0) {
+    qs.set("turnsLimit", String(Math.floor(opts.turnsLimit)));
+  }
+  if (typeof opts?.maxEvents === "number" && Number.isFinite(opts.maxEvents) && opts.maxEvents > 0) {
+    qs.set("maxEvents", String(Math.floor(opts.maxEvents)));
+  }
+  const suffix = qs.toString() ? `?${qs.toString()}` : "";
+  return await hubFetch<SessionHydrateResponse>(
+    hubUrl,
+    `/api/v1/sessions/${encodeURIComponent(sessionId)}/hydrate${suffix}`,
+    opts?.signal ? { signal: opts.signal } : undefined,
+  );
+}
+
+/**
+ * Monotonic incremental delta sync (`GET /api/v1/sync/delta?afterSyncSeq=...`).
+ */
+export async function fetchSyncDelta(
+  hubUrl: string,
+  afterSyncSeq: number,
+  opts?: { limit?: number; signal?: AbortSignal },
+): Promise<SyncDeltaResponse> {
+  const qs = new URLSearchParams();
+  qs.set("afterSyncSeq", String(Math.max(0, Math.floor(afterSyncSeq))));
+  if (typeof opts?.limit === "number" && Number.isFinite(opts.limit) && opts.limit > 0) {
+    qs.set("limit", String(Math.min(500, Math.max(1, Math.floor(opts.limit)))));
+  }
+  return await hubFetch<SyncDeltaResponse>(
+    hubUrl,
+    `/api/v1/sync/delta?${qs.toString()}`,
     opts?.signal ? { signal: opts.signal } : undefined,
   );
 }

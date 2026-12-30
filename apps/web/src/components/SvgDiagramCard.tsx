@@ -1,4 +1,5 @@
 import {
+  memo,
   useCallback,
   useEffect,
   useMemo,
@@ -554,7 +555,7 @@ function SvgDiagramLightboxModal({
  * Sandboxed inline SVG diagram card rendered strictly via Blob URL inside `<img>`
  * (zero script execution, zero CSS/`#id` leakage into host DOM, 100% Tauri strict CSP compliant).
  */
-export function SvgDiagramCard({
+function SvgDiagramCardInner({
   source,
   streaming = false,
   streamingIncomplete = false,
@@ -855,3 +856,5 @@ export function SvgDiagramCard({
     </div>
   );
 }
+
+export const SvgDiagramCard = memo(SvgDiagramCardInner);

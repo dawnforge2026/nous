@@ -100,6 +100,8 @@ export interface MarkdownRendererProps {
   linkContext?: ActiveLinkContext;
   /** Optional override for link open policy (defaults to persisted user preference). */
   linkOpenPolicy?: LinkOpenPolicy;
+  /** Optional instrumentation hook invoked when a streaming Markdown block renders (used in perf tests). */
+  onStreamingBlockRender?: (info: { blockIndex: number; isActiveBlock: boolean }) => void;
 }
 
 export const WEB_PREVIEW_DISPATCH_PREFIX = "nous-web-preview:";
@@ -616,9 +618,24 @@ function StandardCodeBlock({
   );
 }
 
+interface TrailingIncompleteDiagramValue {
+  mermaidSource: string | null;
+  svgSource: string | null;
+}
+
+const EMPTY_TRAILING_INCOMPLETE_DIAGRAM: TrailingIncompleteDiagramValue = Object.freeze({
+  mermaidSource: null,
+  svgSource: null,
+});
+
+const TrailingIncompleteDiagramContext = createContext<TrailingIncompleteDiagramValue>(
+  EMPTY_TRAILING_INCOMPLETE_DIAGRAM,
+);
+
 function CodeBlockPre({ children }: { children?: ReactNode }) {
-  const { streaming, theme, streamingIncompleteMermaidSource, streamingIncompleteSvgSource } =
-    useContext(MarkdownRenderContext);
+  const { streaming, theme } = useContext(MarkdownRenderContext);
+  const { mermaidSource: streamingIncompleteMermaidSource, svgSource: streamingIncompleteSvgSource } =
+    useContext(TrailingIncompleteDiagramContext);
 
   let language = "text";
   let codeText = "";
@@ -990,8 +1007,6 @@ interface MarkdownRenderContextValue {
   linkPolicy: LinkOpenPolicy;
   streaming: boolean;
   theme?: "light" | "dark";
-  streamingIncompleteMermaidSource: string | null;
-  streamingIncompleteSvgSource: string | null;
   triggerWebPreview: (rawUrl: string) => void;
   triggerSystemBrowser: (rawUrl: string) => void;
   openContextMenu: (menu: LinkContextMenuState) => void;
@@ -1010,8 +1025,6 @@ const MarkdownRenderContext = createContext<MarkdownRenderContextValue>({
   linkPolicy: "system_browser",
   streaming: false,
   theme: undefined,
-  streamingIncompleteMermaidSource: null,
-  streamingIncompleteSvgSource: null,
   triggerWebPreview: () => {},
   triggerSystemBrowser: () => {},
   openContextMenu: () => {},
@@ -1250,9 +1263,224 @@ export function areMarkdownRendererPropsEqual(
     prev.linkOpenPolicy === next.linkOpenPolicy &&
     prev.onFileClick === next.onFileClick &&
     prev.onWebPreviewClick === next.onWebPreviewClick &&
+    prev.onStreamingBlockRender === next.onStreamingBlockRender &&
     areActiveLinkContextsEqual(prev.linkContext, next.linkContext)
   );
 }
+
+const FENCE_OPEN_RE = /^([ ]{0,3})(`{3,}|~{3,})(.*)$/;
+const LIST_ITEM_START_RE = /^[ ]{0,3}(?:[-+*]|\d{1,9}[.)])\s+/;
+const INDENTED_CONTINUATION_RE = /^(?: {2,}|\t)/;
+
+export interface StreamingMarkdownBlockSplit {
+  completedBlocks: string[];
+  activeBlock: string;
+}
+
+function hashMarkdownBlockKey(text: string): string {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < text.length; i++) {
+    hash ^= text.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return (hash >>> 0).toString(36);
+}
+
+function isLineMatchingFenceClose(
+  line: string,
+  fence: { char: "`" | "~"; length: number },
+): boolean {
+  const trimmed = line.replace(/^[ ]{0,3}/, "").replace(/[ \t]+$/, "");
+  if (trimmed.length < fence.length) return false;
+  for (let i = 0; i < trimmed.length; i++) {
+    if (trimmed[i] !== fence.char) return false;
+  }
+  return true;
+}
+
+function matchFenceOpen(line: string): { indent: number; char: "`" | "~"; length: number } | null {
+  const match = FENCE_OPEN_RE.exec(line);
+  if (!match) return null;
+  const indent = match[1]!.length;
+  const fenceStr = match[2]!;
+  const info = match[3] ?? "";
+  const char = fenceStr[0] as "`" | "~";
+  // CommonMark: backtick fence info string cannot contain backticks
+  if (char === "`" && info.includes("`")) return null;
+  return { indent, char, length: fenceStr.length };
+}
+
+/**
+ * Splits streaming Markdown in a single O(N) pass into immutable completed top-level blocks
+ * (paragraphs, finished fenced code/diagram blocks, tables, lists, blockquotes) and a single
+ * active trailing block so completed blocks are parsed & syntax-highlighted strictly ONCE.
+ */
+export function splitStreamingMarkdownBlocks(rawMarkdown: string): StreamingMarkdownBlockSplit {
+  if (!rawMarkdown) {
+    return { completedBlocks: [], activeBlock: "" };
+  }
+  const normalized = rawMarkdown.includes("\r") ? rawMarkdown.replace(/\r\n?/g, "\n") : rawMarkdown;
+  const lines = normalized.split("\n");
+  const totalLines = lines.length;
+  const completedBlocks: string[] = [];
+
+  let blockStart = 0;
+  while (blockStart < totalLines && lines[blockStart]!.trim() === "") {
+    blockStart += 1;
+  }
+  if (blockStart >= totalLines) {
+    return { completedBlocks: [], activeBlock: normalized };
+  }
+
+  let inFence: { char: "`" | "~"; length: number } | null = null;
+  let blockIsList = false;
+
+  const findNextNonBlank = (fromIdx: number): number => {
+    for (let j = fromIdx; j < totalLines; j++) {
+      if (lines[j]!.trim() !== "") return j;
+    }
+    return -1;
+  };
+
+  for (let i = blockStart; i < totalLines; i++) {
+    const line = lines[i]!;
+
+    if (inFence) {
+      if (isLineMatchingFenceClose(line, inFence)) {
+        inFence = null;
+        // Once a top-level fenced code/diagram block closes and subsequent content exists,
+        // immediately seal it as a completed prefix block (never re-highlighted again).
+        if (!blockIsList && i < totalLines - 1) {
+          const nextNonBlank = findNextNonBlank(i + 1);
+          if (nextNonBlank !== -1) {
+            const blockText = lines.slice(blockStart, i + 1).join("\n");
+            if (blockText.trim().length > 0) {
+              completedBlocks.push(blockText);
+            }
+            blockStart = nextNonBlank;
+            blockIsList = false;
+            i = nextNonBlank - 1;
+          }
+        }
+      }
+      continue;
+    }
+
+    if (i === blockStart) {
+      blockIsList = LIST_ITEM_START_RE.test(line);
+    }
+
+    const fenceOpen = matchFenceOpen(line);
+    if (fenceOpen) {
+      // Flush preceding non-list, non-blockquote prose directly before a top-level code fence
+      // so the code fence stands as its own isolated memoized block once closed.
+      if (i > blockStart && fenceOpen.indent === 0 && !blockIsList) {
+        const prevBlockText = lines.slice(blockStart, i).join("\n");
+        const startsAsBlockquote = /^[ ]{0,3}>/.test(lines[blockStart]!);
+        if (!startsAsBlockquote && prevBlockText.trim().length > 0) {
+          completedBlocks.push(prevBlockText);
+          blockStart = i;
+          blockIsList = false;
+        }
+      }
+      inFence = { char: fenceOpen.char, length: fenceOpen.length };
+      continue;
+    }
+
+    if (line.trim() === "" && i > blockStart) {
+      const nextNonBlank = findNextNonBlank(i + 1);
+      if (nextNonBlank === -1) {
+        // Keep trailing block active until non-blank content of the next block actually starts,
+        // keeping the inline blinking cursor flush at the end of the visible text.
+        break;
+      }
+      if (blockIsList) {
+        const nextLine = lines[nextNonBlank]!;
+        if (LIST_ITEM_START_RE.test(nextLine) || INDENTED_CONTINUATION_RE.test(nextLine)) {
+          // Loose list continuation: keep together so ordered list numbering remains continuous
+          continue;
+        }
+      }
+      const blockText = lines.slice(blockStart, i).join("\n");
+      if (blockText.trim().length > 0) {
+        completedBlocks.push(blockText);
+      }
+      blockStart = nextNonBlank;
+      blockIsList = false;
+      i = nextNonBlank - 1;
+    }
+  }
+
+  const activeBlock = lines.slice(blockStart).join("\n");
+  return { completedBlocks, activeBlock };
+}
+
+interface CompletedMarkdownBlockProps {
+  blockIndex: number;
+  content: string;
+  onRender?: (info: { blockIndex: number; isActiveBlock: boolean }) => void;
+}
+
+const CompletedMarkdownBlock = memo(function CompletedMarkdownBlock({
+  blockIndex,
+  content,
+  onRender,
+}: CompletedMarkdownBlockProps) {
+  onRender?.({ blockIndex, isActiveBlock: false });
+  return (
+    <ReactMarkdown
+      remarkPlugins={REMARK_PLUGINS}
+      urlTransform={markdownUrlTransform}
+      rehypePlugins={REHYPE_PLUGINS_STATIC}
+      components={MARKDOWN_COMPONENTS}
+    >
+      {content}
+    </ReactMarkdown>
+  );
+});
+
+interface ActiveStreamingMarkdownBlockProps {
+  blockIndex: number;
+  rawContent: string;
+  onRender?: (info: { blockIndex: number; isActiveBlock: boolean }) => void;
+}
+
+const ActiveStreamingMarkdownBlock = memo(function ActiveStreamingMarkdownBlock({
+  blockIndex,
+  rawContent,
+  onRender,
+}: ActiveStreamingMarkdownBlockProps) {
+  onRender?.({ blockIndex, isActiveBlock: true });
+  const stabilized = useMemo(() => stabilizeStreamingMarkdown(rawContent), [rawContent]);
+  const mermaidSource = useMemo(
+    () => extractUnclosedTrailingMermaidSource(rawContent),
+    [rawContent],
+  );
+  const svgSource = useMemo(
+    () => extractUnclosedTrailingSvgSource(rawContent),
+    [rawContent],
+  );
+  const trailingDiagramValue = useMemo<TrailingIncompleteDiagramValue>(
+    () =>
+      mermaidSource === null && svgSource === null
+        ? EMPTY_TRAILING_INCOMPLETE_DIAGRAM
+        : { mermaidSource, svgSource },
+    [mermaidSource, svgSource],
+  );
+
+  return (
+    <TrailingIncompleteDiagramContext.Provider value={trailingDiagramValue}>
+      <ReactMarkdown
+        remarkPlugins={REMARK_PLUGINS}
+        urlTransform={markdownUrlTransform}
+        rehypePlugins={REHYPE_PLUGINS_STREAMING}
+        components={MARKDOWN_COMPONENTS}
+      >
+        {stabilized}
+      </ReactMarkdown>
+    </TrailingIncompleteDiagramContext.Provider>
+  );
+});
 
 export function buildMarkdownLinkTooltip(
   validHttpUrl: string,
@@ -1282,6 +1510,7 @@ function MarkdownRendererInner({
   onWebPreviewClick,
   linkContext,
   linkOpenPolicy,
+  onStreamingBlockRender,
 }: MarkdownRendererProps) {
   const globalLinkContext = useActiveLinkContext();
   const globalLinkPolicy = useLinkOpenPolicy();
@@ -1326,25 +1555,18 @@ function MarkdownRendererInner({
   }, [contextMenu]);
 
   const { cleanMarkdown, drafts } = useMemo(
-    () => extractOutboundDrafts(content),
-    [content],
+    () => (streaming && !content.includes("OUTBOUND_DRAFT") ? { cleanMarkdown: content, drafts: [] } : extractOutboundDrafts(content)),
+    [content, streaming],
   );
 
-  const segments = useMemo(() => {
-    if (streaming) {
-      return [{ kind: "text" as const, content: stabilizeStreamingMarkdown(cleanMarkdown) }];
-    }
-    return extractMessageSegments(cleanMarkdown, eventId);
-  }, [cleanMarkdown, eventId, streaming]);
-
-  const streamingIncompleteMermaidSource = useMemo(
-    () => (streaming ? extractUnclosedTrailingMermaidSource(cleanMarkdown) : null),
+  const streamingBlocks = useMemo(
+    () => (streaming ? splitStreamingMarkdownBlocks(cleanMarkdown) : null),
     [cleanMarkdown, streaming],
   );
 
-  const streamingIncompleteSvgSource = useMemo(
-    () => (streaming ? extractUnclosedTrailingSvgSource(cleanMarkdown) : null),
-    [cleanMarkdown, streaming],
+  const staticSegments = useMemo(
+    () => (streaming ? null : extractMessageSegments(cleanMarkdown, eventId)),
+    [cleanMarkdown, eventId, streaming],
   );
 
   const canOpenWebPreview = Boolean(onWebPreviewClick || onFileClick);
@@ -1387,8 +1609,6 @@ function MarkdownRendererInner({
       linkPolicy: effectiveLinkPolicy,
       streaming,
       theme,
-      streamingIncompleteMermaidSource,
-      streamingIncompleteSvgSource,
       triggerWebPreview,
       triggerSystemBrowser,
       openContextMenu,
@@ -1400,8 +1620,6 @@ function MarkdownRendererInner({
       effectiveLinkPolicy,
       streaming,
       theme,
-      streamingIncompleteMermaidSource,
-      streamingIncompleteSvgSource,
       triggerWebPreview,
       triggerSystemBrowser,
       openContextMenu,
@@ -1411,30 +1629,45 @@ function MarkdownRendererInner({
   return (
     <MarkdownRenderContext.Provider value={renderContextValue}>
       <div className="nous-markdown">
-        {segments.map((seg, idx) =>
-          seg.kind === "visual" ? (
-            <InlineVisualCard
-              key={seg.id}
-              id={seg.id}
-              title={seg.title}
-              html={seg.html}
-              theme={theme}
+        {streaming && streamingBlocks ? (
+          <>
+            {streamingBlocks.completedBlocks.map((blockContent, idx) => (
+              <CompletedMarkdownBlock
+                key={`md_done_${idx}_${blockContent.length}_${hashMarkdownBlockKey(blockContent)}`}
+                blockIndex={idx}
+                content={blockContent}
+                onRender={onStreamingBlockRender}
+              />
+            ))}
+            <ActiveStreamingMarkdownBlock
+              key={`md_active_${streamingBlocks.completedBlocks.length}`}
+              blockIndex={streamingBlocks.completedBlocks.length}
+              rawContent={streamingBlocks.activeBlock}
+              onRender={onStreamingBlockRender}
             />
-          ) : (
-            <ReactMarkdown
-              key={`md_${idx}`}
-              remarkPlugins={REMARK_PLUGINS}
-              urlTransform={markdownUrlTransform}
-              rehypePlugins={
-                streaming && idx === segments.length - 1
-                  ? REHYPE_PLUGINS_STREAMING
-                  : REHYPE_PLUGINS_STATIC
-              }
-              components={MARKDOWN_COMPONENTS}
-            >
-              {seg.content}
-            </ReactMarkdown>
-          ),
+          </>
+        ) : (
+          (staticSegments ?? []).map((seg, idx) =>
+            seg.kind === "visual" ? (
+              <InlineVisualCard
+                key={seg.id}
+                id={seg.id}
+                title={seg.title}
+                html={seg.html}
+                theme={theme}
+              />
+            ) : (
+              <ReactMarkdown
+                key={`md_${idx}`}
+                remarkPlugins={REMARK_PLUGINS}
+                urlTransform={markdownUrlTransform}
+                rehypePlugins={REHYPE_PLUGINS_STATIC}
+                components={MARKDOWN_COMPONENTS}
+              >
+                {seg.content}
+              </ReactMarkdown>
+            ),
+          )
         )}
 
         {!streaming &&

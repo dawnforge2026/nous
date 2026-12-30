@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useMemo, useState } from "react";
+import { lazy, memo, Suspense, useEffect, useMemo, useState } from "react";
 import {
   AlertTriangle,
   ArrowUpRight,
@@ -97,7 +97,7 @@ export interface SubagentSwimlanesProps {
   onSelectLane?: (lane: NativeSubagentLane) => void;
 }
 
-export function SubagentSwimlanes({
+export const SubagentSwimlanes = memo(function SubagentSwimlanes({
   lanes,
   compact = false,
   sessionId,
@@ -618,4 +618,4 @@ export function SubagentSwimlanes({
       )}
     </>
   );
-}
+});

@@ -433,6 +433,69 @@ export interface ConversationTurnBlockProps {
   ) => Promise<void>;
 }
 
+const RACE_ID_SCAN_RE = /\brace_[a-zA-Z0-9_-]{6,32}\b/g;
+
+function collectRaceIdsFromValue(value: unknown, out: Set<string>, depth = 0): void {
+  if (depth > 6 || value === null || value === undefined) return;
+  if (typeof value === "string") {
+    if (!value.includes("race_")) return;
+    RACE_ID_SCAN_RE.lastIndex = 0;
+    let m: RegExpExecArray | null;
+    while ((m = RACE_ID_SCAN_RE.exec(value)) !== null) {
+      out.add(m[0]);
+    }
+    return;
+  }
+  if (typeof value !== "object") return;
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i++) {
+      collectRaceIdsFromValue(value[i], out, depth + 1);
+    }
+    return;
+  }
+  const rec = value as Record<string, unknown>;
+  for (const key in rec) {
+    if (Object.prototype.hasOwnProperty.call(rec, key)) {
+      collectRaceIdsFromValue(rec[key], out, depth + 1);
+    }
+  }
+}
+
+/**
+ * Compares strictly the `SessionSummary` fields actually read inside `ConversationTurnBlock`
+ * (and its helpers `classifyUserBubbleSource` / `canForkSessionAtTurn`) so high-frequency
+ * telemetry updates (`totalInputTokens`, `peakContextTokens`, `stepCount`, `updatedAt`, etc.)
+ * never force historical turns to re-render.
+ */
+function areTurnSessionPropsEqual(
+  prev: SessionSummary,
+  next: SessionSummary,
+  turnIndex: number,
+): boolean {
+  if (prev === next) return true;
+  if (
+    prev.id !== next.id ||
+    prev.botId !== next.botId ||
+    prev.projectId !== next.projectId ||
+    prev.workstreamId !== next.workstreamId ||
+    prev.worktreePath !== next.worktreePath ||
+    prev.provider !== next.provider ||
+    prev.model !== next.model ||
+    prev.effort !== next.effort ||
+    prev.title !== next.title ||
+    prev.source !== next.source
+  ) {
+    return false;
+  }
+  const prevCheckpointing = prev.status === "checkpointing";
+  const nextCheckpointing = next.status === "checkpointing";
+  if (prevCheckpointing !== nextCheckpointing) return false;
+  const prevForkable = turnIndex >= 0 && turnIndex <= prev.turnCount;
+  const nextForkable = turnIndex >= 0 && turnIndex <= next.turnCount;
+  if (prevForkable !== nextForkable) return false;
+  return true;
+}
+
 export function areConversationTurnBlockPropsEqual(
   prev: ConversationTurnBlockProps,
   next: ConversationTurnBlockProps,
@@ -445,7 +508,7 @@ export function areConversationTurnBlockPropsEqual(
     prev.isCurrentSegment !== next.isCurrentSegment ||
     prev.hubUrl !== next.hubUrl ||
     prev.theme !== next.theme ||
-    prev.session !== next.session ||
+    !areTurnSessionPropsEqual(prev.session, next.session, prev.turn.turnIndex) ||
     prev.bot !== next.bot ||
     prev.bots !== next.bots ||
     prev.botById !== next.botById ||
@@ -604,33 +667,48 @@ function ConversationTurnBlockInner({
   onRollbackAndResend,
 }: ConversationTurnBlockProps) {
   const userRawText = turn.userEvent?.text ?? "";
-  const legacyChildReport = turn.userEvent ? parseChildReport(userRawText) : null;
-  const systemEnvelope =
-    turn.userEvent && !legacyChildReport?.isChildReport
-      ? parseSystemTurnEnvelope(userRawText)
-      : null;
-  const parsedChannel =
-    turn.userEvent && !legacyChildReport?.isChildReport && !systemEnvelope
-      ? parseChannelMessage(userRawText)
-      : null;
-  const bubbleSource =
-    turn.userEvent && parsedChannel
-      ? classifyUserBubbleSource(userRawText, parsedChannel, session, bots, turn.turnIndex)
-      : null;
+  const hasUserEvent = Boolean(turn.userEvent);
+  const legacyChildReport = useMemo(
+    () => (hasUserEvent ? parseChildReport(userRawText) : null),
+    [hasUserEvent, userRawText],
+  );
+  const isLegacyChildReport = Boolean(legacyChildReport?.isChildReport);
+  const systemEnvelope = useMemo(
+    () => (hasUserEvent && !isLegacyChildReport ? parseSystemTurnEnvelope(userRawText) : null),
+    [hasUserEvent, isLegacyChildReport, userRawText],
+  );
+  const parsedChannel = useMemo(
+    () =>
+      hasUserEvent && !isLegacyChildReport && !systemEnvelope
+        ? parseChannelMessage(userRawText)
+        : null,
+    [hasUserEvent, isLegacyChildReport, systemEnvelope, userRawText],
+  );
+  const bubbleSource = useMemo(
+    () =>
+      hasUserEvent && parsedChannel
+        ? classifyUserBubbleSource(userRawText, parsedChannel, session, bots, turn.turnIndex)
+        : null,
+    [hasUserEvent, parsedChannel, userRawText, session.source, bots, turn.turnIndex],
+  );
 
-  const groupedChildReports = groupChildReportsForTurn([
-    ...turn.childReports,
-    ...(turn.userEvent && legacyChildReport?.isChildReport
-      ? legacyChildReport.reports.map((rep, idx) => ({
-          eventId: `${turn.userEvent!.eventId}_legacy_${idx}`,
-          botName: rep.botName,
-          childSessionId: rep.childSessionId,
-          status: rep.status,
-          body: rep.body,
-          createdAt: turn.userEvent!.createdAt,
-        }))
-      : []),
-  ]);
+  const groupedChildReports = useMemo(
+    () =>
+      groupChildReportsForTurn([
+        ...turn.childReports,
+        ...(turn.userEvent && legacyChildReport?.isChildReport
+          ? legacyChildReport.reports.map((rep, idx) => ({
+              eventId: `${turn.userEvent!.eventId}_legacy_${idx}`,
+              botName: rep.botName,
+              childSessionId: rep.childSessionId,
+              status: rep.status,
+              body: rep.body,
+              createdAt: turn.userEvent!.createdAt,
+            }))
+          : []),
+      ]),
+    [turn.childReports, turn.userEvent, legacyChildReport],
+  );
 
   const turnDurationMs =
     turn.userEvent && turn.assistantFinal
@@ -655,22 +733,31 @@ function ConversationTurnBlockInner({
   const isStreamingThisTurn =
     isCurrentSegment && liveAttachesToLastTurn && turn.turnIndex === lastTurnIndex;
 
-  const phasedTimeline = buildPhasedChronologicalBlocks(turn, turnEvents, {
-    isStreamingLiveText: Boolean(isStreamingThisTurn && liveText.trim().length > 0),
-    streamingElapsedMs: runningElapsedMs,
-  });
+  const isStreamingLiveTextNow = Boolean(isStreamingThisTurn && liveText.trim().length > 0);
+  const effectiveStreamingElapsedMs = isStreamingThisTurn ? runningElapsedMs : 0;
+  const phasedTimeline = useMemo(
+    () =>
+      buildPhasedChronologicalBlocks(turn, turnEvents, {
+        isStreamingLiveText: isStreamingLiveTextNow,
+        streamingElapsedMs: effectiveStreamingElapsedMs,
+      }),
+    [turn, turnEvents, isStreamingLiveTextNow, effectiveStreamingElapsedMs],
+  );
   const chronologicalBlocks = phasedTimeline.blocks;
-  const inlineChronologicalBlocks = chronologicalBlocks.filter(
-    (block): block is Exclude<(typeof chronologicalBlocks)[number], { kind: "decision" }> =>
-      block.kind !== "decision",
+  const { inlineChronologicalBlocks, postSummaryDecisionBlocks } = useMemo(() => {
+    const inline: Exclude<(typeof chronologicalBlocks)[number], { kind: "decision" }>[] = [];
+    const post: Extract<(typeof chronologicalBlocks)[number], { kind: "decision" }>[] = [];
+    for (let i = 0; i < chronologicalBlocks.length; i++) {
+      const block = chronologicalBlocks[i]!;
+      if (block.kind === "decision") post.push(block);
+      else inline.push(block);
+    }
+    return { inlineChronologicalBlocks: inline, postSummaryDecisionBlocks: post };
+  }, [chronologicalBlocks]);
+  const extractedFinal = useMemo(
+    () => (turn.assistantFinal ? extractQuickReplyOptions(turn.assistantFinal.finalText) : null),
+    [turn.assistantFinal],
   );
-  const postSummaryDecisionBlocks = chronologicalBlocks.filter(
-    (block): block is Extract<(typeof chronologicalBlocks)[number], { kind: "decision" }> =>
-      block.kind === "decision",
-  );
-  const extractedFinal = turn.assistantFinal
-    ? extractQuickReplyOptions(turn.assistantFinal.finalText)
-    : null;
   const hasSettledFinalText = Boolean(
     turn.assistantFinal && extractedFinal && extractedFinal.cleanedMarkdown.trim().length > 0,
   );
@@ -702,7 +789,27 @@ function ConversationTurnBlockInner({
       !isRunning,
   );
 
-  const { lanes: turnSubagentLanes } = groupSubagentToolSteps(turn.tools, turn.subagents);
+  const turnSubagentLanes = useMemo(
+    () => groupSubagentToolSteps(turn.tools, turn.subagents).lanes,
+    [turn.tools, turn.subagents],
+  );
+
+  const matchedRaces = useMemo(() => {
+    if (!isCurrentSegment || parentRaces.length === 0) return [];
+    const turnRaceIds = new Set<string>();
+    for (let i = 0; i < turnEvents.length; i++) {
+      collectRaceIdsFromValue(turnEvents[i]!.payload, turnRaceIds);
+    }
+    const isLatestTurn = lastTurnIndex !== null && turn.turnIndex === lastTurnIndex;
+    const turnStartMs = turn.userEvent?.createdAt ?? 0;
+    return parentRaces.filter((r) => {
+      if (turnRaceIds.has(r.id)) return true;
+      if (isLatestTurn && r.createdAt >= turnStartMs - 5_000) {
+        return true;
+      }
+      return false;
+    });
+  }, [isCurrentSegment, parentRaces, turnEvents, lastTurnIndex, turn.turnIndex, turn.userEvent?.createdAt]);
 
   const hasAssistantShell = Boolean(
     turn.thinkingText ||
@@ -1380,37 +1487,17 @@ function ConversationTurnBlockInner({
           )}
 
           {/* 2c. Inline Live Multi-Lane Race Cards triggered by this turn (MCP or CLI --parent-session) */}
-          {(() => {
-            if (!isCurrentSegment || parentRaces.length === 0) return null;
-            const turnRaceIds = new Set<string>();
-            for (const ev of turnEvents) {
-              const raw = JSON.stringify(ev.payload ?? {});
-              const matches = raw.match(/\brace_[a-zA-Z0-9_-]{6,32}\b/g);
-              if (matches) {
-                for (const m of matches) turnRaceIds.add(m);
-              }
-            }
-            const isLatestTurn = lastTurnIndex !== null && turn.turnIndex === lastTurnIndex;
-            const matchedRaces = parentRaces.filter((r) => {
-              if (turnRaceIds.has(r.id)) return true;
-              if (isLatestTurn && r.createdAt >= (turn.userEvent?.createdAt ?? 0) - 5_000) {
-                return true;
-              }
-              return false;
-            });
-            if (matchedRaces.length === 0) return null;
-            return (
-              <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-                {matchedRaces.map((race) => (
-                  <RaceSwimlaneCard
-                    key={race.id}
-                    race={race}
-                    onOpenSession={onOpenSession}
-                  />
-                ))}
-              </div>
-            );
-          })()}
+          {matchedRaces.length > 0 && (
+            <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+              {matchedRaces.map((race) => (
+                <RaceSwimlaneCard
+                  key={race.id}
+                  race={race}
+                  onOpenSession={onOpenSession}
+                />
+              ))}
+            </div>
+          )}
 
           {/* 3. Compact 2-Column Delegation Cards (hides raw internal IDs & 0 tokens) */}
           {turn.delegations.length > 0 && (
