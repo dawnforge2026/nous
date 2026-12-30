@@ -289,10 +289,11 @@ describe("UI v2 Wave 1 Cross-Track Integration", () => {
     }
     expect(undefinedVars).toEqual([]);
 
-    // Windows 34px custom titlebar offsets fixed-position drawers cleanly below the titlebar strip
-    expect(desktopChromeCss).toContain('html[data-custom-titlebar="true"] .nous-inspector-overlay');
-    expect(desktopChromeCss).toContain('html[data-custom-titlebar="true"] [data-testid="needs-you-drawer"]');
-    expect(desktopChromeCss).toContain("top: var(--custom-titlebar-height) !important;");
+    // Wave 2B-2 Windows Topbar Fusion: fused 48px topbars clear right-edge Fluent buttons with zero 34px top offsets
+    expect(desktopChromeCss).toContain('html[data-custom-titlebar="true"] .nous-inspector-overlay .v2-inspector-header');
+    expect(desktopChromeCss).toContain('html[data-custom-titlebar="true"] [data-testid="needs-you-drawer"] .nous-topbar');
+    expect(desktopChromeCss).toContain("padding-right: calc(var(--win-controls-width) + 10px) !important;");
+    expect(desktopChromeCss).not.toContain("--custom-titlebar-height");
   });
 
   it("unifies triggerPopoutRouteWindow and openRouteWindow on the guarded open_route_window Rust IPC contract", async () => {

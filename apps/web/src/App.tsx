@@ -249,7 +249,7 @@ function AppShell() {
           {...macDragRegionProps(isMacOverlay)}
           style={{ flex: 1, minHeight: 0, width: "100%", display: "flex", alignItems: "center", justifyContent: "center", gap: 10, background: "var(--bg-canvas)", color: "var(--text-muted)", fontSize: 13.5 }}
         >
-          <RefreshCw size={16} className="animate-spin" color="var(--accent-primary)" />
+          <RefreshCw size={16} className="nous-spin" color="var(--accent-primary)" />
           <span>正在连接 Nous Hub ({conn.hubUrl})...</span>
         </div>
       </DesktopChromeFrame>
@@ -545,7 +545,7 @@ function AppShell() {
       {/* Main Workbench Area */}
       <div style={{ flex: 1, minHeight: 0, width: "100%", display: "flex", overflow: "hidden", position: "relative" }}>
         {isMobileViewport ? (
-          <div className="nous-vibrancy-canvas-host" style={{ height: "100%", width: "100%", display: "flex", flexDirection: "column", position: "relative" }}>
+          <div className="nous-vibrancy-canvas-host nous-win-rightmost-topbar" style={{ height: "100%", width: "100%", display: "flex", flexDirection: "column", position: "relative" }}>
             <div
               aria-hidden={nav.inspectorOpen || undefined}
               style={{ height: "100%", width: "100%", display: "flex", flexDirection: "column", visibility: nav.inspectorOpen ? "hidden" : "visible", pointerEvents: nav.inspectorOpen ? "none" : "auto" }}
@@ -596,7 +596,10 @@ function AppShell() {
                 )}
 
                 <Panel id="center" minSize={isNarrowDesktop ? 360 : 480}>
-                  <div className="nous-vibrancy-canvas-host" style={{ height: "100%", width: "100%" }}>
+                  <div
+                    className={`nous-vibrancy-canvas-host${!(nav.inspectorOpen && !isNarrowDesktop && !nav.inspectorMaximized) ? " nous-win-rightmost-topbar" : ""}`}
+                    style={{ height: "100%", width: "100%" }}
+                  >
                     {centerStage}
                   </div>
                 </Panel>
@@ -612,7 +615,7 @@ function AppShell() {
                       maxSize="62%"
                       onResize={(s) => { if (s.inPixels >= 320) savePanelSizePrefs({ inspectorPx: Math.round(s.inPixels) }); }}
                     >
-                      <div className="nous-vibrancy-canvas-host" style={{ height: "100%", width: "100%" }}>
+                      <div className="nous-vibrancy-canvas-host nous-win-rightmost-topbar" style={{ height: "100%", width: "100%" }}>
                         {rightInspectorEl}
                       </div>
                     </Panel>

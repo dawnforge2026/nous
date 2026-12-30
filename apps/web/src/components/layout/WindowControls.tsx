@@ -24,7 +24,11 @@ import {
 } from "../../lib/tauri-bridge.js";
 import "../../styles/desktop-chrome-v2.css";
 
-export const CUSTOM_TITLEBAR_HEIGHT_PX = 34;
+/**
+ * Windows Topbar Fusion: Fluent window controls live flush inside the right edge of the
+ * 48px `.nous-topbar`, recovering 34px of vertical viewport height (`0px` extra titlebar bar).
+ */
+export const CUSTOM_TITLEBAR_HEIGHT_PX = 0;
 export const DEFAULT_TOAST_TOP_OFFSET_PX = 56;
 const TITLEBAR_CONTEXT_MENU_WIDTH_PX = 204;
 const TITLEBAR_CONTEXT_MENU_HEIGHT_PX = 168;
@@ -80,13 +84,11 @@ export async function runTitlebarContextMenuAction(
 }
 
 /**
- * Computes the vertical `Toaster` top offset so notifications sit cleanly below both the
- * 48px workbench topbar and (when active on Windows) the 34px custom titlebar strip (`90px`).
+ * Computes the vertical `Toaster` top offset so notifications sit cleanly below the
+ * unified 48px workbench topbar (Windows Topbar Fusion adds 0px extra top bar height).
  */
-export function computeToastTopOffset(customTitlebar: boolean): number {
-  return customTitlebar
-    ? DEFAULT_TOAST_TOP_OFFSET_PX + CUSTOM_TITLEBAR_HEIGHT_PX
-    : DEFAULT_TOAST_TOP_OFFSET_PX;
+export function computeToastTopOffset(_customTitlebar: boolean): number {
+  return DEFAULT_TOAST_TOP_OFFSET_PX;
 }
 
 export interface WindowControlsProps {
@@ -101,9 +103,10 @@ export interface WindowControlsProps {
 }
 
 /**
- * Windows integrated frameless custom titlebar (`34px` slim strip) with Fluent-style
- * Pin (Always-on-Top) / Minimize / Maximize-or-Restore / Close controls, Calm Precision
- * right-click system menu, and native OS window dragging.
+ * Windows Topbar Fusion: Fluent Pin (Always-on-Top) / Minimize / Maximize-or-Restore / Close
+ * controls integrated directly into the right edge of the 48px `.nous-topbar` (recovering 34px
+ * of vertical height and eliminating `top: 34px !important` offset hacks), with a subtle
+ * top-edge `data-tauri-drag-region` handle and Calm Precision right-click system menu.
  * Mounted ONLY when `desktopInfo?.customTitlebar` is true (Windows Desktop).
  */
 export function WindowControls({
@@ -250,24 +253,22 @@ export function WindowControls({
   }, []);
 
   return (
-    <header
-      className="nous-win-titlebar"
+    <div
+      className="nous-win-titlebar nous-win-topbar-fused"
       data-testid="desktop-window-controls"
-      aria-label="窗口标题栏"
+      data-titlebar-mode="fused"
+      role="region"
+      aria-label={`${title} 窗口控制`}
     >
+      {/* Fused top-edge drag handle inside the 48px topbar zone — zero extra vertical bar height */}
       <div
-        className="nous-win-titlebar-drag"
+        className="nous-win-titlebar-drag nous-win-fused-drag-strip"
         {...customTitlebarDragProps(true)}
         data-testid="desktop-titlebar-drag"
         onMouseDown={handleDragMouseDown}
         onDoubleClick={handleDragDoubleClick}
         onContextMenu={handleDragContextMenu}
-      >
-        <span className="nous-win-titlebar-brand" aria-hidden="true">
-          <span className="nous-win-titlebar-dot" />
-          <span className="nous-win-titlebar-label">{title}</span>
-        </span>
-      </div>
+      />
 
       <div className="nous-win-controls" data-no-drag="true">
         <button
@@ -443,7 +444,7 @@ export function WindowControls({
           </button>
         </div>
       )}
-    </header>
+    </div>
   );
 }
 
@@ -456,7 +457,8 @@ export interface DesktopChromeFrameProps {
 
 /**
  * Keeps document-root desktop chrome attributes (`data-custom-titlebar`, `data-mac-vibrancy`)
- * synced and mounts the 34px Windows custom titlebar strip when `customTitlebar` is active.
+ * synced and mounts the Windows Topbar Fusion Fluent controls flush in the 48px topbar edge
+ * when `customTitlebar` is active (recovering 34px of vertical viewport height).
  */
 export function DesktopChromeFrame({
   customTitlebar,

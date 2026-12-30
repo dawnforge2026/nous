@@ -1283,6 +1283,25 @@ export async function hideDesktopSpotlightHud(): Promise<boolean> {
 }
 
 /**
+ * Updates the Tauri Spotlight HUD blur-guard state (`set_spotlight_pinned_or_busy`) so OS
+ * focus-loss (`WindowEvent::Focused(false)`) never dismisses a pinned or actively submitting
+ * Spotlight query. Clean no-op returning `false` outside Tauri Desktop.
+ */
+export async function setSpotlightPinnedOrBusy(pinnedOrBusy: boolean): Promise<boolean> {
+  const internals = getTauriInternals();
+  if (!internals?.invoke) return false;
+  try {
+    return Boolean(
+      await internals.invoke<boolean>("set_spotlight_pinned_or_busy", {
+        pinnedOrBusy: Boolean(pinnedOrBusy),
+      }),
+    );
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Brings the primary `"main"` cockpit window to foreground and navigates it to the validated
  * internal SPA `hashRoute` (hiding Spotlight HUD if open). On standard Web browsers, focuses
  * the current window and updates `window.location.hash`.

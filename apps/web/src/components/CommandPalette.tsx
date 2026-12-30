@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Command } from "cmdk";
+import { toast } from "sonner";
 import { useImeCompositionGuard } from "../lib/ime.js";
 import {
   Activity,
@@ -7,8 +8,12 @@ import {
   ArrowLeft,
   ArrowRight,
   Bookmark,
+  BookOpen,
   Bot,
+  Brain,
+  Clock,
   Columns2,
+  FileText,
   FolderGit2,
   Globe,
   Inbox,
@@ -26,23 +31,28 @@ import {
   Search,
   Server,
   Settings,
+  SlidersHorizontal,
   Sun,
+  Trash2,
 } from "lucide-react";
 import {
+  fetchGlobalSearchUnified,
   formatRelativeTime,
   getSessionDisplayTitle,
+  HubApiError,
   hubFetch,
   type BotSummary,
+  type GlobalSearchHitUnified,
   type ProjectSummary,
   type SessionSearchHit,
   type SessionSummary,
   type WorkstreamSearchHit,
-  type WorkstreamSearchMatchSource,
   type WorkstreamSummary,
 } from "../lib/api.js";
 import { formatShortcut, inspectorShortcutLabel, isMacOS, sidechatShortcutLabel } from "../lib/platform.js";
 import { dispatchOpenSplitSession } from "../hooks/useCockpitNavigation.js";
-import { foldRolloverChains, stripMarkdownSummary } from "../lib/rollover-chains.js";
+import { loadUiDensity, saveUiDensity } from "../hooks/useThemeAndViewport.js";
+import { foldRolloverChains } from "../lib/rollover-chains.js";
 import { isTauriDesktop, toggleWindowAlwaysOnTop } from "../lib/tauri-bridge.js";
 import {
   ShortcutCheatSheetModal,
@@ -50,104 +60,42 @@ import {
 } from "./ui/ShortcutCheatSheetModal.js";
 import { dispatchOpenTemplateManager } from "../lib/prompt-templates.js";
 import { dispatchOpenBroadcastModal } from "./MultiBotBroadcastModal.js";
+import {
+  buildSessionFtsItemValue,
+  buildUnifiedFtsItemValue,
+  buildWorkstreamFtsItemValue,
+  cleanSnippetMarkdownPreservingMarks,
+  clearRecentGlobalSearches,
+  commandPaletteFilter,
+  formatWorkstreamMatchSource,
+  FTS_ITEM_VALUE_PREFIX,
+  getFocusableElements,
+  parseCommandPaletteScope,
+  parseHighlightedSnippetSegments,
+  readRecentGlobalSearches,
+  saveRecentGlobalSearch,
+  type CommandPaletteScope,
+  type OmniSearchMode,
+  type ParsedCommandPaletteQuery,
+  type SnippetSegment,
+} from "./omni-search/helpers.js";
+import "../styles/shell-craft3.css";
 
-export type CommandPaletteScope = "all" | "commands" | "bots" | "workstreams_projects";
-
-export interface ParsedCommandPaletteQuery {
-  scope: CommandPaletteScope;
-  prefix: ">" | "@" | "#" | null;
-  cleanQuery: string;
-}
-
-/**
- * Parses smart prefix scoping (`>` system commands, `@` bots, `#` workstreams/projects)
- * from the CommandPalette input query.
- */
-export function parseCommandPaletteScope(rawQuery: string): ParsedCommandPaletteQuery {
-  const leadingTrimmed = rawQuery.trimStart();
-  if (leadingTrimmed.startsWith(">")) {
-    return {
-      scope: "commands",
-      prefix: ">",
-      cleanQuery: leadingTrimmed.slice(1).trimStart(),
-    };
-  }
-  if (leadingTrimmed.startsWith("@")) {
-    return {
-      scope: "bots",
-      prefix: "@",
-      cleanQuery: leadingTrimmed.slice(1).trimStart(),
-    };
-  }
-  if (leadingTrimmed.startsWith("#")) {
-    return {
-      scope: "workstreams_projects",
-      prefix: "#",
-      cleanQuery: leadingTrimmed.slice(1).trimStart(),
-    };
-  }
-  return {
-    scope: "all",
-    prefix: null,
-    cleanQuery: leadingTrimmed,
-  };
-}
-
-export const FTS_ITEM_VALUE_PREFIX = "__nous_fts__";
-
-/**
- * Builds a stable, query-independent `cmdk` item `value` for Workstream FTS5 hits.
- * Avoiding query interpolation prevents `cmdk@1.1.1`'s `sort()` from crashing when
- * conditional `<Command.Group>` unmounts during query shortening / IME cancel.
- */
-export function buildWorkstreamFtsItemValue(
-  hit: Pick<WorkstreamSearchHit, "workstreamId" | "title" | "matchDocTitle" | "matchDocSlug">,
-): string {
-  return `${FTS_ITEM_VALUE_PREFIX} wsfts ${hit.title} ${hit.matchDocTitle ?? ""} ${hit.matchDocSlug ?? ""} ${hit.workstreamId}`
-    .replace(/\s+/g, " ")
-    .trim();
-}
-
-/**
- * Builds a stable, query-independent `cmdk` item `value` for Session FTS5 hits.
- */
-export function buildSessionFtsItemValue(
-  hit: Pick<SessionSearchHit, "sessionId" | "turnIndex">,
-  title: string,
-): string {
-  return `${FTS_ITEM_VALUE_PREFIX} fts ${title} ${hit.sessionId} ${hit.turnIndex ?? 0}`
-    .replace(/\s+/g, " ")
-    .trim();
-}
-
-/**
- * Custom cmdk filter that strips leading `>` / `@` / `#` scope prefixes so typing bare
- * prefixes lists every item in the active scope immediately and scoped terms match cleanly.
- * Backend FTS5 hits carry `FTS_ITEM_VALUE_PREFIX` and pass through cleanly for >=2-char queries
- * without requiring unstable query interpolation into `<Command.Item value=...>`.
- */
-export function commandPaletteFilter(value: string, search: string): number {
-  const { cleanQuery } = parseCommandPaletteScope(search);
-  const needle = cleanQuery.trim().toLowerCase();
-  if (value.startsWith(FTS_ITEM_VALUE_PREFIX)) {
-    return needle.length >= 2 ? 0.95 : 0;
-  }
-  if (!needle) return 1;
-  const hay = value.toLowerCase();
-  if (hay.includes(needle)) {
-    return hay.startsWith(needle) ? 1 : 0.85;
-  }
-  const tokens = needle.split(/\s+/).filter(Boolean);
-  if (tokens.length > 1 && tokens.every((t) => hay.includes(t))) {
-    return 0.7;
-  }
-  // Ordered subsequence fuzzy fallback
-  let idx = 0;
-  for (let i = 0; i < hay.length && idx < needle.length; i++) {
-    if (hay[i] === needle[idx]) idx++;
-  }
-  return idx === needle.length ? 0.4 : 0;
-}
+export {
+  buildSessionFtsItemValue,
+  buildUnifiedFtsItemValue,
+  buildWorkstreamFtsItemValue,
+  cleanSnippetMarkdownPreservingMarks,
+  commandPaletteFilter,
+  formatWorkstreamMatchSource,
+  FTS_ITEM_VALUE_PREFIX,
+  parseCommandPaletteScope,
+  parseHighlightedSnippetSegments,
+  type CommandPaletteScope,
+  type OmniSearchMode,
+  type ParsedCommandPaletteQuery,
+  type SnippetSegment,
+};
 
 export interface CommandPaletteProps {
   open: boolean;
@@ -160,131 +108,31 @@ export interface CommandPaletteProps {
   theme: "light" | "dark";
   inboxCount: number;
   pendingTakeoverCount?: number;
+  /** `"omni"` for ⌘K unified commands + instant search; `"search"` for ⌘⇧F deep content search. */
+  initialMode?: OmniSearchMode;
   onSelectSession: (sessionId: string, turnIndex?: number) => void;
   /** Optional handler to open a session in Dual-Pane Split View (Alt+Enter or split button). */
   onOpenSessionInSplit?: (sessionId: string) => void;
   onSelectBot: (botId: string) => void;
   onSelectProject: (projectId: string) => void;
   onSelectWorkstream?: (workstreamId: string) => void;
+  onSelectKnowledgeOrMemory?: (item: {
+    kind: "knowledge" | "memory";
+    botId?: string;
+    path?: string;
+    category?: string;
+    memoryKey?: string;
+    scope?: string;
+  }) => void;
   onCreateWorkstream?: () => void;
   onOpenGlobalSearch?: () => void;
   onNavigate: (view: "inbox" | "nodes" | "cua" | "browser" | "observatory" | "settings") => void;
   onToggleTheme: () => void;
+  /** Optional initial query / unified hits for deterministic tests. */
+  initialQuery?: string;
+  initialUnifiedHits?: GlobalSearchHitUnified[];
 }
 
-export interface SnippetSegment {
-  text: string;
-  marked: boolean;
-}
-
-const MATCH_SOURCE_LABELS: Record<WorkstreamSearchMatchSource, string> = {
-  title: "标题",
-  brief: "共享契约",
-  doc: "文档",
-  closure: "结项总结",
-};
-
-/**
- * Formats Workstream FTS5 hit provenance (`标题 / 共享契约 / 文档 / 结项总结`).
- */
-export function formatWorkstreamMatchSource(
-  source?: WorkstreamSearchMatchSource,
-  docTitle?: string,
-  docSlug?: string,
-): string | null {
-  if (!source) return null;
-  if (source === "doc") {
-    const label = docTitle?.trim() || docSlug?.trim();
-    return label ? `文档 · ${label}` : "文档";
-  }
-  return MATCH_SOURCE_LABELS[source] ?? null;
-}
-
-/**
- * Strips raw Markdown syntax from FTS snippet previews while preserving `<mark>...</mark>`
- * tags and code identifiers like `snake_case_id` (PR-C-6).
- */
-export function cleanSnippetMarkdownPreservingMarks(raw: string): string {
-  if (!raw) return "";
-  const preservedMarks: string[] = [];
-  const tokenized = raw.replace(/<mark>([\s\S]*?)<\/mark>/gi, (_full, inner: string) => {
-    const idx = preservedMarks.length;
-    preservedMarks.push(stripMarkdownSummary(inner) || inner.trim());
-    return `NOUSMARKSTART${idx}END`;
-  });
-  let cleaned = stripMarkdownSummary(tokenized);
-  for (let i = 0; i < preservedMarks.length; i++) {
-    const token = `NOUSMARKSTART${i}END`;
-    const inner = preservedMarks[i]!;
-    cleaned = cleaned.split(token).join(inner ? `<mark>${inner}</mark>` : "");
-  }
-  return cleaned.trim();
-}
-
-/**
- * Splits backend FTS5 `<mark>...</mark>` snippets (or plain text with a fallback
- * query string / multi-term query) into safe plain/highlighted segments without `dangerouslySetInnerHTML`.
- */
-export function parseHighlightedSnippetSegments(
-  snippet: string,
-  fallbackQuery: string,
-): SnippetSegment[] {
-  if (/<mark>[\s\S]*?<\/mark>/i.test(snippet)) {
-    const parts = snippet.split(/(<mark>[\s\S]*?<\/mark>)/gi);
-    const segments: SnippetSegment[] = [];
-    for (const part of parts) {
-      if (!part) continue;
-      const m = /^<mark>([\s\S]*?)<\/mark>$/i.exec(part);
-      if (m) {
-        segments.push({ text: m[1]!, marked: true });
-      } else {
-        segments.push({ text: part, marked: false });
-      }
-    }
-    return segments;
-  }
-
-  const trimmed = fallbackQuery.trim();
-  if (!trimmed) return snippet ? [{ text: snippet, marked: false }] : [];
-
-  const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-
-  if (snippet.toLowerCase().includes(trimmed.toLowerCase())) {
-    const re = new RegExp(`(${escapeRe(trimmed)})`, "gi");
-    const parts = snippet.split(re);
-    const segments: SnippetSegment[] = [];
-    for (const part of parts) {
-      if (!part) continue;
-      segments.push({
-        text: part,
-        marked: part.toLowerCase() === trimmed.toLowerCase(),
-      });
-    }
-    return segments;
-  }
-
-  const terms = [...new Set(trimmed.split(/\s+/).filter((t) => t.length > 0))].sort(
-    (a, b) => b.length - a.length,
-  );
-  if (terms.length === 0) return snippet ? [{ text: snippet, marked: false }] : [];
-  const lowerTerms = new Set(terms.map((t) => t.toLowerCase()));
-  const re = new RegExp(`(${terms.map(escapeRe).join("|")})`, "gi");
-  const parts = snippet.split(re);
-  const segments: SnippetSegment[] = [];
-  for (const part of parts) {
-    if (!part) continue;
-    segments.push({
-      text: part,
-      marked: lowerTerms.has(part.toLowerCase()),
-    });
-  }
-  return segments;
-}
-
-/**
- * Safely renders backend FTS5 `<mark>...</mark>` snippets (with Markdown syntax stripped
- * and all match terms highlighted) without `dangerouslySetInnerHTML`.
- */
 function renderHighlightedSnippet(snippet: string, fallbackQuery: string): ReactNode {
   const cleaned = cleanSnippetMarkdownPreservingMarks(snippet);
   return parseHighlightedSnippetSegments(cleaned, fallbackQuery).map((seg, idx) =>
@@ -298,23 +146,22 @@ function renderHighlightedSnippet(snippet: string, fallbackQuery: string): React
   );
 }
 
-function getFocusableElements(container: HTMLElement): HTMLElement[] {
-  const selectors = [
-    'input:not([disabled]):not([tabindex="-1"])',
-    'button:not([disabled]):not([tabindex="-1"])',
-    'a[href]:not([tabindex="-1"])',
-    '[tabindex]:not([tabindex="-1"])',
-  ].join(",");
-  return [...container.querySelectorAll<HTMLElement>(selectors)].filter(
-    (el) => el.offsetParent !== null,
-  );
-}
-
 const SCOPE_LABELS: Record<Exclude<CommandPaletteScope, "all">, string> = {
   commands: "系统命令 >",
   bots: "Bot 军团 @",
   workstreams_projects: "需求 / 项目 #",
+  messages: "消息全文",
+  knowledge_memory: "知识与记忆",
 };
+
+const OMNI_SCOPE_CHIPS: ReadonlyArray<{ id: CommandPaletteScope; label: string }> = [
+  { id: "all", label: "全部" },
+  { id: "messages", label: "消息" },
+  { id: "workstreams_projects", label: "需求/文档" },
+  { id: "knowledge_memory", label: "知识与记忆" },
+  { id: "bots", label: "Bot" },
+  { id: "commands", label: "命令" },
+];
 
 export function CommandPalette({
   open,
@@ -327,23 +174,35 @@ export function CommandPalette({
   theme,
   inboxCount,
   pendingTakeoverCount = 0,
+  initialMode = "omni",
   onSelectSession,
   onOpenSessionInSplit,
   onSelectBot,
   onSelectProject,
   onSelectWorkstream,
+  onSelectKnowledgeOrMemory,
   onCreateWorkstream,
   onOpenGlobalSearch,
   onNavigate,
   onToggleTheme,
+  initialQuery = "",
+  initialUnifiedHits,
 }: CommandPaletteProps) {
-  const [query, setQuery] = useState("");
+  const [query, setQuery] = useState(initialQuery);
+  const [chipScope, setChipScope] = useState<CommandPaletteScope>(() =>
+    initialMode === "search" ? "messages" : "all",
+  );
   const [selectedValue, setSelectedValue] = useState("");
-  const [ftsHits, setFtsHits] = useState<SessionSearchHit[]>([]);
-  const [wsHits, setWsHits] = useState<WorkstreamSearchHit[]>([]);
+  const [unifiedHits, setUnifiedHits] = useState<GlobalSearchHitUnified[]>(
+    () => initialUnifiedHits ?? [],
+  );
+  const [legacyFtsHits, setLegacyFtsHits] = useState<SessionSearchHit[]>([]);
+  const [legacyWsHits, setLegacyWsHits] = useState<WorkstreamSearchHit[]>([]);
   const [searching, setSearching] = useState(false);
   const [searchError, setSearchError] = useState<string | null>(null);
   const [isComposing, setIsComposing] = useState(false);
+  const [recentQueries, setRecentQueries] = useState<string[]>(() => readRecentGlobalSearches());
+  const [uiDensity, setUiDensity] = useState(() => loadUiDensity());
 
   const dialogRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
@@ -353,7 +212,19 @@ export function CommandPalette({
   const paletteIme = useImeCompositionGuard();
 
   const parsedQuery = useMemo(() => parseCommandPaletteScope(query), [query]);
-  const { scope, cleanQuery } = parsedQuery;
+  const effectiveScope: CommandPaletteScope = parsedQuery.prefix
+    ? parsedQuery.scope
+    : chipScope;
+  const cleanQuery = parsedQuery.cleanQuery;
+
+  // Sync mode when reopening between ⌘K ("omni") and ⌘⇧F ("search")
+  useEffect(() => {
+    if (open) {
+      setChipScope(initialMode === "search" ? "messages" : "all");
+      setRecentQueries(readRecentGlobalSearches());
+      setUiDensity(loadUiDensity());
+    }
+  }, [open, initialMode]);
 
   // Capture focus on open, pull focus into input via rAF, and restore previous focus cleanly on Esc
   useEffect(() => {
@@ -384,10 +255,11 @@ export function CommandPalette({
       };
     }
 
-    setQuery("");
+    setQuery(initialQuery);
     setSelectedValue("");
-    setFtsHits([]);
-    setWsHits([]);
+    if (!initialUnifiedHits) setUnifiedHits([]);
+    setLegacyFtsHits([]);
+    setLegacyWsHits([]);
     setSearching(false);
     setSearchError(null);
     setIsComposing(false);
@@ -400,20 +272,26 @@ export function CommandPalette({
       });
     }
     return undefined;
-  }, [open, onOpenChange]);
+  }, [open, onOpenChange, initialQuery, initialUnifiedHits]);
 
   useEffect(() => {
     userNavigatedRef.current = false;
-  }, [query]);
+  }, [query, chipScope]);
 
-  // Live debounced Hub FTS5 search scoped cleanly to active prefix (waits for IME compositionend)
+  // Live debounced unified cross-corpus search via Wave 1A's cached GET /api/v1/search/global
+  // with graceful fallback to legacy /api/v1/search + /api/v1/workstreams/search on 404.
   useEffect(() => {
     const trimmed = cleanQuery.trim();
-    const shouldFetchSessions = scope === "all";
-    const shouldFetchWorkstreams = scope === "all" || scope === "workstreams_projects";
-    if (!open || trimmed.length < 2 || (!shouldFetchSessions && !shouldFetchWorkstreams)) {
-      setFtsHits([]);
-      setWsHits([]);
+    const shouldFetchRemote =
+      effectiveScope === "all" ||
+      effectiveScope === "messages" ||
+      effectiveScope === "workstreams_projects" ||
+      effectiveScope === "knowledge_memory";
+
+    if (!open || trimmed.length < 2 || !shouldFetchRemote || !hubUrl) {
+      if (!initialUnifiedHits) setUnifiedHits([]);
+      setLegacyFtsHits([]);
+      setLegacyWsHits([]);
       setSearching(false);
       setSearchError(null);
       return;
@@ -428,69 +306,85 @@ export function CommandPalette({
     setSearchError(null);
 
     const timer = window.setTimeout(() => {
-      const errors: string[] = [];
-      const captureErr = (err: unknown) => {
-        if (controller.signal.aborted) return;
-        if (err instanceof DOMException && err.name === "AbortError") return;
-        const msg = err instanceof Error ? err.message : String(err);
-        if (msg) errors.push(msg);
-      };
-
-      void Promise.all([
-        shouldFetchSessions
-          ? hubFetch<{ hits: SessionSearchHit[] }>(
-              hubUrl,
-              `/api/v1/search?q=${encodeURIComponent(trimmed)}&limit=12`,
-              { signal: controller.signal },
-            ).catch((err) => {
-              captureErr(err);
-              return { hits: [] as SessionSearchHit[] };
-            })
-          : Promise.resolve({ hits: [] as SessionSearchHit[] }),
-        shouldFetchWorkstreams
-          ? hubFetch<{ hits: WorkstreamSearchHit[] }>(
-              hubUrl,
-              `/api/v1/workstreams/search?q=${encodeURIComponent(trimmed)}&limit=8&status=all`,
-              { signal: controller.signal },
-            ).catch((err) => {
-              captureErr(err);
-              return { hits: [] as WorkstreamSearchHit[] };
-            })
-          : Promise.resolve({ hits: [] as WorkstreamSearchHit[] }),
-      ])
-        .then(([sessRes, wsRes]) => {
+      void fetchGlobalSearchUnified(hubUrl, {
+        q: trimmed,
+        limit: 30,
+        signal: controller.signal,
+      })
+        .then(async (res) => {
           if (controller.signal.aborted) return;
+          if (!Array.isArray(res?.hits)) {
+            await runLegacySearchFallback();
+            return;
+          }
+          setUnifiedHits(res.hits);
+          setLegacyFtsHits([]);
+          setLegacyWsHits([]);
+          setSearchError(null);
+        })
+        .catch(async (err: unknown) => {
+          if (controller.signal.aborted) return;
+          if (err instanceof DOMException && err.name === "AbortError") return;
 
-          const seenSess = new Set<string>();
-          const dedupedSess: SessionSearchHit[] = [];
-          for (const hit of sessRes.hits ?? []) {
-            if (!hit.sessionId || seenSess.has(hit.sessionId)) continue;
-            seenSess.add(hit.sessionId);
-            dedupedSess.push(hit);
+          const is404 =
+            (err instanceof HubApiError && err.status === 404) ||
+            (err instanceof Error && /\b404\b|not found/i.test(err.message));
+
+          if (is404) {
+            await runLegacySearchFallback();
+            return;
           }
 
-          const seenWs = new Set<string>();
-          const dedupedWs: WorkstreamSearchHit[] = [];
-          for (const hit of wsRes.hits ?? []) {
-            if (!hit.workstreamId || seenWs.has(hit.workstreamId)) continue;
-            seenWs.add(hit.workstreamId);
-            dedupedWs.push(hit);
-          }
-
-          setWsHits(dedupedWs);
-          setFtsHits(dedupedSess);
-          setSearchError(errors[0] ?? null);
+          setUnifiedHits([]);
+          setSearchError(err instanceof Error ? err.message : String(err));
         })
         .finally(() => {
           if (!controller.signal.aborted) setSearching(false);
         });
-    }, 200);
+    }, 180);
+
+    async function runLegacySearchFallback() {
+      const errors: string[] = [];
+      const captureErr = (e: unknown) => {
+        if (controller.signal.aborted) return;
+        if (e instanceof DOMException && e.name === "AbortError") return;
+        const msg = e instanceof Error ? e.message : String(e);
+        if (msg) errors.push(msg);
+      };
+      const [sessRes, wsRes] = await Promise.all([
+        effectiveScope === "all" || effectiveScope === "messages"
+          ? hubFetch<{ hits: SessionSearchHit[] }>(
+              hubUrl,
+              `/api/v1/search?q=${encodeURIComponent(trimmed)}&limit=12`,
+              { signal: controller.signal },
+            ).catch((e) => {
+              captureErr(e);
+              return { hits: [] as SessionSearchHit[] };
+            })
+          : Promise.resolve({ hits: [] as SessionSearchHit[] }),
+        effectiveScope === "all" || effectiveScope === "workstreams_projects"
+          ? hubFetch<{ hits: WorkstreamSearchHit[] }>(
+              hubUrl,
+              `/api/v1/workstreams/search?q=${encodeURIComponent(trimmed)}&limit=8&status=all`,
+              { signal: controller.signal },
+            ).catch((e) => {
+              captureErr(e);
+              return { hits: [] as WorkstreamSearchHit[] };
+            })
+          : Promise.resolve({ hits: [] as WorkstreamSearchHit[] }),
+      ]);
+      if (controller.signal.aborted) return;
+      setUnifiedHits([]);
+      setLegacyFtsHits(sessRes.hits ?? []);
+      setLegacyWsHits(wsRes.hits ?? []);
+      setSearchError(errors[0] ?? null);
+    }
 
     return () => {
       window.clearTimeout(timer);
       controller.abort();
     };
-  }, [open, cleanQuery, scope, hubUrl, isComposing]);
+  }, [open, cleanQuery, effectiveScope, hubUrl, isComposing, initialUnifiedHits]);
 
   const botNameById = useMemo(() => new Map(bots.map((b) => [b.id, b.name])), [bots]);
   const sessionById = useMemo(() => new Map(sessions.map((s) => [s.id, s])), [sessions]);
@@ -507,16 +401,84 @@ export function CommandPalette({
       .slice(0, 10);
   }, [sessions]);
 
-  const showWorkstreamsAndProjects = scope === "all" || scope === "workstreams_projects";
-  const showSessions = scope === "all";
-  const showBots = scope === "all" || scope === "bots";
-  const showCommands = scope === "all" || scope === "commands";
+  const showWorkstreamsAndProjects =
+    effectiveScope === "all" || effectiveScope === "workstreams_projects";
+  const showSessions = effectiveScope === "all" || effectiveScope === "messages";
+  const showKnowledgeMemory = effectiveScope === "all" || effectiveScope === "knowledge_memory";
+  const showBots = effectiveScope === "all" || effectiveScope === "bots";
+  const showCommands = effectiveScope === "all" || effectiveScope === "commands";
 
   // Synchronously gate FTS hits by current query length & scope during render so shortening
   // (e.g. "5h" -> "5" or IME cancel) never renders stale FTS groups for even one frame.
-  const ftsQueryEligible = cleanQuery.trim().length >= 2;
-  const visibleWsHits = showWorkstreamsAndProjects && ftsQueryEligible ? wsHits : [];
-  const visibleFtsHits = showSessions && ftsQueryEligible ? ftsHits : [];
+  const ftsQueryEligible = cleanQuery.trim().length >= 2 || Boolean(initialUnifiedHits?.length);
+
+  const visibleFtsHits = useMemo<SessionSearchHit[]>(() => {
+    if (!showSessions || !ftsQueryEligible) return [];
+    const seen = new Set<string>();
+    const out: SessionSearchHit[] = [];
+    for (const h of unifiedHits) {
+      if (h.type !== "message" && h.type !== "session" && h.type !== "bookmark") continue;
+      const sid = h.sessionId || h.id;
+      if (!sid) continue;
+      const key = `${sid}:${h.turnIndex ?? -1}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push({
+        sessionId: sid,
+        sessionTitle: h.title,
+        botId: h.botId,
+        role: h.role ?? "assistant",
+        turnIndex: h.turnIndex,
+        snippet: h.snippet || h.note || "",
+        content: h.snippet || h.title,
+      });
+    }
+    for (const h of legacyFtsHits) {
+      if (!h.sessionId) continue;
+      const key = `${h.sessionId}:${h.turnIndex ?? -1}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(h);
+    }
+    return out.slice(0, 14);
+  }, [showSessions, ftsQueryEligible, unifiedHits, legacyFtsHits]);
+
+  const visibleWsHits = useMemo<WorkstreamSearchHit[]>(() => {
+    if (!showWorkstreamsAndProjects || !ftsQueryEligible) return [];
+    const seen = new Set<string>();
+    const out: WorkstreamSearchHit[] = [];
+    for (const h of unifiedHits) {
+      if (h.type !== "workstream" && h.type !== "doc") continue;
+      const wid = h.workstreamId || h.id;
+      const key = h.type === "doc" ? `doc:${wid}:${h.slug ?? h.id}` : `ws:${wid}`;
+      if (!wid || seen.has(key)) continue;
+      seen.add(key);
+      out.push({
+        workstreamId: wid,
+        title: h.title,
+        status: "active",
+        briefMd: h.snippet ?? "",
+        snippet: h.snippet,
+        updatedAt: h.updatedAt ?? Date.now(),
+        matchSource: h.type === "doc" ? "doc" : "title",
+        matchDocSlug: h.slug,
+        matchDocTitle: h.type === "doc" ? h.title : undefined,
+      });
+    }
+    for (const h of legacyWsHits) {
+      if (!h.workstreamId) continue;
+      const key = `ws:${h.workstreamId}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(h);
+    }
+    return out.slice(0, 10);
+  }, [showWorkstreamsAndProjects, ftsQueryEligible, unifiedHits, legacyWsHits]);
+
+  const visibleKnowledgeHits = useMemo(() => {
+    if (!showKnowledgeMemory || !ftsQueryEligible) return [];
+    return unifiedHits.filter((h) => h.type === "knowledge" || h.type === "memory").slice(0, 10);
+  }, [showKnowledgeMemory, ftsQueryEligible, unifiedHits]);
 
   const wsHitIds = useMemo(() => new Set(visibleWsHits.map((h) => h.workstreamId)), [visibleWsHits]);
   const sortedWorkstreams = useMemo(
@@ -564,9 +526,12 @@ export function CommandPalette({
     });
     return () => window.cancelAnimationFrame(rafId);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, query, visibleWsHits, visibleFtsHits, onSelectWorkstream]);
+  }, [open, query, chipScope, visibleWsHits, visibleFtsHits, visibleKnowledgeHits, onSelectWorkstream]);
 
-  const closeAfter = (fn: () => void) => {
+  const closeAfter = (fn: () => void, recordSearch = false) => {
+    if (recordSearch && cleanQuery.trim().length >= 2) {
+      setRecentQueries(saveRecentGlobalSearch(cleanQuery.trim()));
+    }
     closedBySelectionRef.current = true;
     inputRef.current?.blur();
     onOpenChange(false);
@@ -580,21 +545,28 @@ export function CommandPalette({
       } else {
         dispatchOpenSplitSession(sessionId);
       }
-    });
+    }, true);
   };
 
   const applyScopePrefix = (prefix: ">" | "@" | "#") => {
     const next = `${prefix} ${cleanQuery}`.trimStart();
     const nextParsed = parseCommandPaletteScope(next);
     if (nextParsed.cleanQuery.trim().length < 2) {
-      setFtsHits([]);
-      setWsHits([]);
+      if (!initialUnifiedHits) setUnifiedHits([]);
+      setLegacyFtsHits([]);
+      setLegacyWsHits([]);
       setSearching(false);
-    } else {
-      if (nextParsed.scope !== "all") setFtsHits([]);
-      if (nextParsed.scope !== "all" && nextParsed.scope !== "workstreams_projects") setWsHits([]);
     }
+    setChipScope("all");
     setQuery(next);
+    window.requestAnimationFrame(() => inputRef.current?.focus());
+  };
+
+  const handleSelectScopeChip = (nextScope: CommandPaletteScope) => {
+    setChipScope(nextScope);
+    if (parsedQuery.prefix) {
+      setQuery(cleanQuery);
+    }
     window.requestAnimationFrame(() => inputRef.current?.focus());
   };
 
@@ -641,6 +613,7 @@ export function CommandPalette({
       {open && (
         <div
           className="cmdk-overlay"
+          data-testid="omni-search-overlay"
           onClick={(e) => {
             if (e.target === e.currentTarget) onOpenChange(false);
           }}
@@ -650,51 +623,48 @@ export function CommandPalette({
             role="dialog"
             aria-modal="true"
             data-state="open"
-            aria-label="全局命令与检索"
+            data-testid="omni-search-modal"
+            data-omni-mode={initialMode}
+            data-omni-scope={effectiveScope}
+            aria-label="统一命令与全局检索"
             onKeyDown={handleDialogKeyDown}
-            style={{ width: "100%", maxWidth: 620 }}
+            style={{ width: "100%", maxWidth: 660 }}
           >
             <Command
               className="cmdk-dialog"
-              label="全局命令与检索"
+              label="统一命令与全局检索"
               filter={commandPaletteFilter}
               value={selectedValue}
               onValueChange={setSelectedValue}
             >
               <div className="cmdk-input-wrap">
                 {searching ? (
-                  <Loader2 size={16} className="animate-spin" color="var(--accent-primary)" />
+                  <Loader2 size={16} className="nous-spin" color="var(--accent-primary)" />
                 ) : (
                   <Search size={16} color="var(--text-muted)" />
                 )}
-                {scope !== "all" && (
+                {effectiveScope !== "all" && (
                   <span
                     data-testid="cmdk-scope-pill"
                     className="ui-badge ui-badge-accent"
                     style={{ flexShrink: 0 }}
                   >
-                    {SCOPE_LABELS[scope]}
+                    {SCOPE_LABELS[effectiveScope]}
                   </span>
                 )}
                 <Command.Input
                   ref={inputRef}
                   className="cmdk-input"
+                  data-testid="omni-search-input"
                   value={query}
                   onValueChange={(next) => {
                     userNavigatedRef.current = false;
                     const nextParsed = parseCommandPaletteScope(next);
                     if (nextParsed.cleanQuery.trim().length < 2) {
-                      setFtsHits([]);
-                      setWsHits([]);
+                      if (!initialUnifiedHits) setUnifiedHits([]);
+                      setLegacyFtsHits([]);
+                      setLegacyWsHits([]);
                       setSearching(false);
-                    } else {
-                      if (nextParsed.scope !== "all") setFtsHits([]);
-                      if (
-                        nextParsed.scope !== "all" &&
-                        nextParsed.scope !== "workstreams_projects"
-                      ) {
-                        setWsHits([]);
-                      }
                     }
                     setQuery(next);
                   }}
@@ -711,7 +681,11 @@ export function CommandPalette({
                       e.stopPropagation();
                     }
                   }}
-                  placeholder="搜索会话、需求，或输入 > 命令 · @ Bot · # 需求/项目..."
+                  placeholder={
+                    initialMode === "search"
+                      ? "深度检索历史消息、知识约束、记忆与文档，或切换范围..."
+                      : "搜索会话、消息、知识、需求，或输入 > 命令 · @ Bot · # 需求/项目..."
+                  }
                   autoFocus
                 />
                 <button
@@ -725,7 +699,87 @@ export function CommandPalette({
                 </button>
               </div>
 
+              {/* Unified Scope Filter Chips (Craft 3.0 .ui-btn-selected — zero solid-black primary bricks) */}
+              <div className="nous-omni-scope-bar" data-testid="omni-scope-chips">
+                <div className="nous-omni-scope-chips" role="tablist" aria-label="检索范围筛选">
+                  {OMNI_SCOPE_CHIPS.map((chip) => {
+                    const active = effectiveScope === chip.id;
+                    return (
+                      <button
+                        key={chip.id}
+                        type="button"
+                        role="tab"
+                        aria-selected={active}
+                        data-testid={`omni-scope-chip-${chip.id}`}
+                        className={`ui-btn ui-btn-xs nous-omni-scope-chip ${active ? "ui-btn-selected" : "ui-btn-ghost"}`}
+                        onClick={() => handleSelectScopeChip(chip.id)}
+                      >
+                        {chip.label}
+                      </button>
+                    );
+                  })}
+                </div>
+                {searching && (
+                  <span style={{ fontSize: 11, color: "var(--text-muted)" }}>检索中...</span>
+                )}
+              </div>
+
               <Command.List className="cmdk-list">
+                {/* Recent search chips when in deep search scope with empty query */}
+                {!cleanQuery.trim() && recentQueries.length > 0 && (initialMode === "search" || effectiveScope === "messages") && (
+                  <div
+                    data-testid="omni-recent-searches"
+                    style={{
+                      padding: "6px 10px 8px",
+                      borderBottom: "1px solid var(--border-hairline)",
+                      marginBottom: 4,
+                    }}
+                  >
+                    <div
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        fontSize: 11,
+                        fontWeight: 600,
+                        color: "var(--text-muted)",
+                        marginBottom: 5,
+                      }}
+                    >
+                      <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                        <Clock size={11} /> 最近搜索
+                      </span>
+                      <button
+                        type="button"
+                        className="ui-btn ui-btn-ghost ui-btn-xs"
+                        style={{ height: 18, padding: "0 5px", fontSize: 10.5 }}
+                        onClick={() => {
+                          clearRecentGlobalSearches();
+                          setRecentQueries([]);
+                        }}
+                      >
+                        <Trash2 size={10} /> 清空
+                      </button>
+                    </div>
+                    <div style={{ display: "flex", flexWrap: "wrap", gap: 5 }}>
+                      {recentQueries.map((recent) => (
+                        <button
+                          key={recent}
+                          type="button"
+                          className="ui-btn ui-btn-xs"
+                          style={{ borderRadius: 999, height: 22 }}
+                          onClick={() => {
+                            setQuery(recent);
+                            inputRef.current?.focus();
+                          }}
+                        >
+                          {recent}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
                 {searchError && ftsQueryEligible && (
                   <div
                     role="alert"
@@ -744,16 +798,16 @@ export function CommandPalette({
                   </div>
                 )}
                 <Command.Empty>
-                  {searching ? "正在检索需求与历史会话..." : "未找到匹配项"}
+                  {searching ? "正在检索需求、知识与历史会话..." : "未找到匹配项"}
                 </Command.Empty>
 
-                {/* 0. Workstream FTS5 Cold/Active Search Hits */}
+                {/* 0. Workstream & Doc FTS5 Search Hits */}
                 {showWorkstreamsAndProjects && visibleWsHits.length > 0 && onSelectWorkstream && (
                   <Command.Group
                     value="cmdk-group-ws-fts"
                     heading={`需求全文命中 (${visibleWsHits.length})`}
                   >
-                    {visibleWsHits.map((hit) => {
+                    {visibleWsHits.map((hit, idx) => {
                       const preview =
                         hit.snippet ||
                         (hit.closureSummary || hit.briefMd || "").replace(/\s+/g, " ").slice(0, 140);
@@ -765,22 +819,21 @@ export function CommandPalette({
                       const shortId = hit.workstreamId.slice(0, 10);
                       return (
                         <Command.Item
-                          key={`ws_fts_${hit.workstreamId}`}
+                          key={`ws_fts_${hit.workstreamId}_${hit.matchDocSlug ?? idx}`}
                           value={wsItemValue(hit)}
-                          onSelect={() => closeAfter(() => onSelectWorkstream(hit.workstreamId))}
+                          onSelect={() => closeAfter(() => onSelectWorkstream(hit.workstreamId), true)}
                         >
                           <div style={{ minWidth: 0, flex: 1 }}>
                             <div style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12, fontWeight: 600 }}>
-                              {hit.status === "archived" ? (
+                              {hit.matchSource === "doc" ? (
+                                <FileText size={13} style={{ flexShrink: 0, color: "var(--accent-teal)" }} />
+                              ) : hit.status === "archived" ? (
                                 <Archive size={13} style={{ flexShrink: 0, color: "var(--text-muted)" }} />
                               ) : (
                                 <Layers size={13} style={{ flexShrink: 0, color: "var(--accent-primary)" }} />
                               )}
                               <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                                 {hit.title}
-                              </span>
-                              <span className={`ui-badge ${hit.status === "active" ? "ui-badge-ok" : ""}`}>
-                                {hit.status === "active" ? "进行中" : "已归档"}
                               </span>
                               {sourceLabel && (
                                 <span
@@ -826,7 +879,7 @@ export function CommandPalette({
                   </Command.Group>
                 )}
 
-                {/* 1. FTS5 Full-Text Hits */}
+                {/* 1. FTS5 Full-Text Session & Message Hits */}
                 {showSessions && visibleFtsHits.length > 0 && (
                   <Command.Group
                     value="cmdk-group-sess-fts"
@@ -849,7 +902,7 @@ export function CommandPalette({
                           key={`${hit.sessionId}_${hit.turnIndex ?? idx}`}
                           value={ftsItemValue(hit)}
                           data-session-id={hit.sessionId}
-                          onSelect={() => closeAfter(() => onSelectSession(hit.sessionId, hit.turnIndex))}
+                          onSelect={() => closeAfter(() => onSelectSession(hit.sessionId, hit.turnIndex), true)}
                         >
                           <div style={{ minWidth: 0, flex: 1 }}>
                             <div
@@ -914,6 +967,82 @@ export function CommandPalette({
                             >
                               <Columns2 size={12} />
                             </button>
+                          </div>
+                        </Command.Item>
+                      );
+                    })}
+                  </Command.Group>
+                )}
+
+                {/* 1b. Knowledge & Memory Unified Hits (Wave 1A cached GET /api/v1/search/global) */}
+                {showKnowledgeMemory && visibleKnowledgeHits.length > 0 && (
+                  <Command.Group
+                    value="cmdk-group-knowledge-fts"
+                    heading={`知识与记忆命中 (${visibleKnowledgeHits.length})`}
+                  >
+                    {visibleKnowledgeHits.map((hit) => {
+                      const isMem = hit.type === "memory";
+                      const botName = hit.botId ? botNameById.get(hit.botId) : undefined;
+                      const badge = isMem
+                        ? hit.category
+                          ? `记忆 · ${hit.category}`
+                          : "记忆卡片"
+                        : hit.knowledgeKind === "invariant"
+                          ? "硬约束"
+                          : hit.knowledgeKind === "soul"
+                            ? "SOUL"
+                            : "Skill";
+                      return (
+                        <Command.Item
+                          key={`km_${hit.id}`}
+                          value={buildUnifiedFtsItemValue(hit.type, hit.id, hit.title)}
+                          data-testid="omni-knowledge-hit"
+                          onSelect={() =>
+                            closeAfter(() => {
+                              if (onSelectKnowledgeOrMemory) {
+                                onSelectKnowledgeOrMemory({
+                                  kind: isMem ? "memory" : "knowledge",
+                                  botId: hit.botId,
+                                  path: hit.path,
+                                  category: hit.category,
+                                  memoryKey: hit.memoryKey,
+                                  scope: hit.scope ?? hit.source,
+                                });
+                              } else if (hit.botId) {
+                                onSelectBot(hit.botId);
+                              } else {
+                                onNavigate("settings");
+                              }
+                            }, true)
+                          }
+                        >
+                          <div style={{ minWidth: 0, flex: 1 }}>
+                            <div style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12, fontWeight: 600 }}>
+                              {isMem ? (
+                                <Brain size={13} style={{ flexShrink: 0, color: "var(--accent-teal)" }} />
+                              ) : (
+                                <BookOpen size={13} style={{ flexShrink: 0, color: "var(--accent-primary)" }} />
+                              )}
+                              <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                                {hit.title}
+                              </span>
+                              {botName && <span className="ui-badge">{botName}</span>}
+                              <span className="ui-badge ui-badge-accent">{badge}</span>
+                            </div>
+                            {hit.snippet && (
+                              <div
+                                style={{
+                                  fontSize: 12,
+                                  color: "var(--text-muted)",
+                                  overflow: "hidden",
+                                  textOverflow: "ellipsis",
+                                  whiteSpace: "nowrap",
+                                  marginTop: 2,
+                                }}
+                              >
+                                {renderHighlightedSnippet(hit.snippet, cleanQuery)}
+                              </div>
+                            )}
                           </div>
                         </Command.Item>
                       );
@@ -1082,17 +1211,23 @@ export function CommandPalette({
                       </span>
                       <kbd className="nous-kbd">{formatShortcut("N")}</kbd>
                     </Command.Item>
-                    {onOpenGlobalSearch && (
-                      <Command.Item
-                        value="action global search 全局搜索 全文检索 消息 需求 文档"
-                        onSelect={() => closeAfter(onOpenGlobalSearch)}
-                      >
-                        <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
-                          <Search size={15} /> 全局全文搜索 (会话 · 需求 · 文档)
-                        </span>
-                        <kbd className="nous-kbd">{formatShortcut("F", { shift: true })}</kbd>
-                      </Command.Item>
-                    )}
+                    <Command.Item
+                      value="action global search 全局搜索 全文检索 消息 需求 文档"
+                      onSelect={() => {
+                        if (onOpenGlobalSearch && initialMode !== "search") {
+                          setChipScope("messages");
+                          window.requestAnimationFrame(() => inputRef.current?.focus());
+                        } else {
+                          setChipScope("messages");
+                          window.requestAnimationFrame(() => inputRef.current?.focus());
+                        }
+                      }}
+                    >
+                      <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+                        <Search size={15} /> 深度全文检索 (消息 · 知识 · 需求 · 文档)
+                      </span>
+                      <kbd className="nous-kbd">{formatShortcut("F", { shift: true })}</kbd>
+                    </Command.Item>
                     <Command.Item
                       value="action prompt templates slash 提示词模板 管理模板 斜杠模板"
                       onSelect={() => closeAfter(() => dispatchOpenTemplateManager())}
@@ -1102,7 +1237,7 @@ export function CommandPalette({
                       </span>
                     </Command.Item>
                     <Command.Item
-                      value="action multi bot broadcast compare ab 多 Bot 并发派发 A-B 对比 分屏对比"
+                      value="action multi bot broadcast compare ab 多 Bot 并发派发 多路赛马 A-B 对比 分屏对比"
                       onSelect={() => closeAfter(() => dispatchOpenBroadcastModal())}
                     >
                       <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
@@ -1116,6 +1251,23 @@ export function CommandPalette({
                       <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
                         {theme === "light" ? <Moon size={15} /> : <Sun size={15} />}
                         切换到{theme === "light" ? "深色" : "浅色"}主题
+                      </span>
+                    </Command.Item>
+                    <Command.Item
+                      data-testid="cmdk-toggle-density"
+                      value="action toggle density 切换密度 紧凑 舒适 compact comfortable"
+                      onSelect={() =>
+                        closeAfter(() => {
+                          const next = uiDensity === "compact" ? "comfortable" : "compact";
+                          saveUiDensity(next);
+                          setUiDensity(next);
+                          toast.success(next === "compact" ? "已切换为紧凑密度" : "已切换为舒适密度");
+                        })
+                      }
+                    >
+                      <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+                        <SlidersHorizontal size={15} />
+                        切换界面密度（当前：{uiDensity === "compact" ? "紧凑" : "舒适"}）
                       </span>
                     </Command.Item>
                     {isTauriDesktop() && (
@@ -1193,7 +1345,7 @@ export function CommandPalette({
                       <kbd className="nous-kbd">{inspectorShortcutLabel()}</kbd>
                     </Command.Item>
                     <Command.Item
-                      value="action goto inbox needs you 待你处理 审批"
+                      value="action goto inbox needs you 待你处理 收件箱 审批"
                       onSelect={() => closeAfter(() => onNavigate("inbox"))}
                     >
                       <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
@@ -1231,7 +1383,7 @@ export function CommandPalette({
                       </span>
                     </Command.Item>
                     <Command.Item
-                      value="action goto nodes 跳转节点 主机 节点管理"
+                      value="action goto nodes 跳转节点 主机 节点管理 设备"
                       onSelect={() => closeAfter(() => onNavigate("nodes"))}
                     >
                       <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>

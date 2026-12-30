@@ -6,9 +6,12 @@ import { ConversationOutlinePopover } from "./ConversationOutlinePopover.js";
 import { ConversationHeaderGitPill } from "./ConversationHeaderGitPill.js";
 import {
   ArrowLeft,
+  ArrowLeftRight,
+  ArrowUpLeft,
   BookOpen,
   Check,
   Clock,
+  Columns2,
   Download,
   ExternalLink,
   EyeOff,
@@ -30,6 +33,7 @@ import {
   Swords,
   X,
 } from "lucide-react";
+import { useSplitPaneControls } from "../layout/SplitPaneContext.js";
 import { triggerPopoutRouteWindow } from "../../hooks/useCockpitNavigation.js";
 import {
   formatNodeDisplay,
@@ -224,6 +228,7 @@ export function ConversationHeader({
   onTriggerCompact,
 }: ConversationHeaderProps) {
   const dragProps = useMemo(() => macDragRegionProps(Boolean(isMacOverlay)), [isMacOverlay]);
+  const splitControls = useSplitPaneControls();
   const derivedState = useMemo(() => resolveEffectiveDerivedState(session), [session]);
   const derivedStateMeta = useMemo(() => getSessionDerivedStateMeta(derivedState), [derivedState]);
   const titleIme = useImeCompositionGuard();
@@ -606,10 +611,22 @@ export function ConversationHeader({
                 >
                   <Sparkles
                     size={12}
-                    className={refreshingTitle ? "animate-spin" : undefined}
+                    className={refreshingTitle ? "nous-spin" : undefined}
                     style={{ flexShrink: 0 }}
                   />
                 </button>
+              )}
+
+              {/* Split-pane badge cleanly integrated inside 48px ConversationHeader (0px misalignment) */}
+              {splitControls && (
+                <span
+                  className="nous-split-pane-pill"
+                  data-testid="split-pane-header-badge"
+                  title="右侧分屏对比会话"
+                >
+                  <Columns2 size={10.5} style={{ flexShrink: 0 }} />
+                  <span>分屏</span>
+                </span>
               )}
 
               {/* Calm status pill only when non-idle */}
@@ -1145,6 +1162,55 @@ export function ConversationHeader({
             </DropdownMenu.Portal>
           </DropdownMenu.Root>
 
+          {/* 4. Integrated Split-Pane Controls (swap / promote-to-primary / close) inside 48px ConversationHeader */}
+          {splitControls && !compactRacePane && (
+            <div
+              className="nous-split-header-controls"
+              data-testid="split-pane-header-controls"
+              aria-label="分屏控制"
+            >
+              <button
+                type="button"
+                className="nous-split-pane-action-btn"
+                data-testid="split-pane-swap-btn"
+                title="交换左右"
+                aria-label="交换左右"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  splitControls.onSwapPanes();
+                }}
+              >
+                <ArrowLeftRight size={13} />
+              </button>
+              <button
+                type="button"
+                className="nous-split-pane-action-btn"
+                data-testid="split-pane-promote-btn"
+                title="设为主会话"
+                aria-label="设为主会话"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  splitControls.onPromoteToPrimary();
+                }}
+              >
+                <ArrowUpLeft size={13} />
+              </button>
+              <button
+                type="button"
+                className="nous-split-pane-action-btn"
+                data-testid="split-pane-close-btn"
+                title="关闭分屏 (Shift+Esc)"
+                aria-label="关闭分屏 (Esc)"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  splitControls.onCloseSplit();
+                }}
+              >
+                <X size={13} />
+              </button>
+            </div>
+          )}
+
           {/* Controlled Non-Destructive Fork Dialog */}
           {setForkModalOpen && onConfirmFork && (
             <Dialog.Root open={forkModalOpen} onOpenChange={setForkModalOpen}>
@@ -1368,7 +1434,7 @@ export function ConversationHeader({
                           <button
                             key={tag}
                             type="button"
-                            className={`ui-btn ui-btn-xs ${wsDraftStageTag === tag ? "ui-btn-primary" : ""}`}
+                            className={`ui-btn ui-btn-xs ${wsDraftStageTag === tag ? "ui-btn-selected" : ""}`}
                             style={{ height: 22, fontSize: 11, padding: "0 7px" }}
                             onClick={() => setWsDraftStageTag(tag)}
                           >

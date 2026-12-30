@@ -17,7 +17,6 @@ import {
 import {
   fetchGlobalSearchUnified,
   formatRelativeTime,
-  getSessionDisplayTitle,
   type BotSummary,
   type GlobalSearchHitUnified,
   type SessionSearchHit,
@@ -27,417 +26,32 @@ import {
 } from "../lib/api.js";
 import { useImeCompositionGuard } from "../lib/ime.js";
 import {
+  buildLocalGlobalSearchItems,
   cleanSnippetMarkdownPreservingMarks,
-  formatWorkstreamMatchSource,
+  clearRecentGlobalSearches,
+  getFocusableElements,
+  GLOBAL_SEARCH_TABS,
+  mergeGlobalSearchItems,
   parseHighlightedSnippetSegments,
-} from "./CommandPalette.js";
+  readRecentGlobalSearches,
+  RECENT_GLOBAL_SEARCHES_KEY,
+  saveRecentGlobalSearch,
+  type GlobalSearchCategory,
+  type GlobalSearchResultItem,
+} from "./omni-search/helpers.js";
+import "../styles/shell-craft3.css";
 
-export type GlobalSearchCategory =
-  | "all"
-  | "messages"
-  | "workstreams"
-  | "docs"
-  | "knowledge_memory"
-  | "bookmarks";
-
-export const GLOBAL_SEARCH_TABS: ReadonlyArray<{ id: GlobalSearchCategory; label: string }> = [
-  { id: "all", label: "全部" },
-  { id: "messages", label: "会话与消息" },
-  { id: "workstreams", label: "需求" },
-  { id: "docs", label: "文档" },
-  { id: "knowledge_memory", label: "知识与记忆" },
-  { id: "bookmarks", label: "书签" },
-];
-
-export const RECENT_GLOBAL_SEARCHES_KEY = "nous.globalSearch.recentQueries";
-const MAX_RECENT_SEARCHES = 8;
-
-export function readRecentGlobalSearches(): string[] {
-  if (typeof localStorage === "undefined") return [];
-  try {
-    const raw = localStorage.getItem(RECENT_GLOBAL_SEARCHES_KEY);
-    if (!raw) return [];
-    const parsed = JSON.parse(raw) as unknown;
-    if (!Array.isArray(parsed)) return [];
-    return parsed
-      .filter((x): x is string => typeof x === "string" && x.trim().length > 0)
-      .slice(0, MAX_RECENT_SEARCHES);
-  } catch {
-    return [];
-  }
-}
-
-export function saveRecentGlobalSearch(query: string): string[] {
-  const clean = query.trim();
-  if (!clean) return readRecentGlobalSearches();
-  const prev = readRecentGlobalSearches();
-  const next = [clean, ...prev.filter((q) => q.toLowerCase() !== clean.toLowerCase())].slice(
-    0,
-    MAX_RECENT_SEARCHES,
-  );
-  if (typeof localStorage !== "undefined") {
-    try {
-      localStorage.setItem(RECENT_GLOBAL_SEARCHES_KEY, JSON.stringify(next));
-    } catch {
-      // ignore storage quota errors
-    }
-  }
-  return next;
-}
-
-export function clearRecentGlobalSearches(): void {
-  if (typeof localStorage === "undefined") return;
-  try {
-    localStorage.removeItem(RECENT_GLOBAL_SEARCHES_KEY);
-  } catch {
-    // ignore storage errors
-  }
-}
-
-export interface GlobalSearchResultItem {
-  id: string;
-  category: Exclude<GlobalSearchCategory, "all">;
-  kind:
-    | "session_hit"
-    | "session_local"
-    | "bot_local"
-    | "workstream"
-    | "doc"
-    | "knowledge"
-    | "memory"
-    | "bookmark";
-  title: string;
-  snippet: string;
-  subtitle?: string;
-  badge?: string;
-  updatedAt?: number;
-  sessionId?: string;
-  turnIndex?: number;
-  workstreamId?: string;
-  docSlug?: string;
-  botId?: string;
-  archived?: boolean;
-  path?: string;
-  knowledgeKind?: "skill" | "invariant" | "soul";
-  memoryCategory?: string;
-  memoryKey?: string;
-  scope?: string;
-}
-
-/**
- * 0ms instant local fuzzy match against already-loaded sessions, bots, and workstreams
- * so users see immediate feedback while remote FTS5 queries are debouncing.
- */
-export function buildLocalGlobalSearchItems(params: {
-  query: string;
-  sessions: readonly SessionSummary[];
-  bots: readonly BotSummary[];
-  workstreams: readonly WorkstreamSummary[];
-}): GlobalSearchResultItem[] {
-  const q = params.query.trim().toLowerCase();
-  if (!q) return [];
-  const botById = new Map(params.bots.map((b) => [b.id, b]));
-  const items: GlobalSearchResultItem[] = [];
-
-  for (const sess of params.sessions) {
-    const botName = botById.get(sess.botId)?.name;
-    const title = getSessionDisplayTitle(sess, botName);
-    const hay = `${title} ${sess.firstUserPreview ?? ""} ${sess.branchName ?? ""} ${botName ?? ""}`.toLowerCase();
-    if (hay.includes(q)) {
-      items.push({
-        id: `local_sess:${sess.id}`,
-        category: "messages",
-        kind: "session_local",
-        title,
-        snippet: sess.firstUserPreview || sess.branchName || "",
-        subtitle: botName,
-        badge: sess.archived ? "已归档" : "会话",
-        updatedAt: sess.updatedAt,
-        sessionId: sess.id,
-        archived: Boolean(sess.archived),
-      });
-    }
-    if (items.length >= 8) break;
-  }
-
-  for (const ws of params.workstreams) {
-    const hay = `${ws.title} ${(ws.tags ?? []).join(" ")} ${ws.briefMd ?? ""}`.toLowerCase();
-    if (hay.includes(q)) {
-      items.push({
-        id: `local_ws:${ws.id}`,
-        category: "workstreams",
-        kind: "workstream",
-        title: ws.title,
-        snippet: (ws.briefMd || "").replace(/\s+/g, " ").slice(0, 140),
-        badge: ws.status === "archived" ? "已归档" : "需求",
-        updatedAt: ws.updatedAt,
-        workstreamId: ws.id,
-        archived: ws.status === "archived",
-      });
-    }
-  }
-
-  for (const bot of params.bots) {
-    const hay = `${bot.name} ${bot.slug ?? ""} ${bot.description ?? ""} ${bot.defaultModel}`.toLowerCase();
-    if (hay.includes(q)) {
-      items.push({
-        id: `local_bot:${bot.id}`,
-        category: "messages",
-        kind: "bot_local",
-        title: bot.name,
-        snippet: bot.description || `${bot.defaultProvider} · ${bot.defaultModel}`,
-        badge: "Bot",
-        botId: bot.id,
-      });
-    }
-  }
-
-  return items;
-}
-
-/**
- * Merges instant local matches with unified `/api/v1/search/global` hits (plus legacy
- * sessionHits / workstreamHits for backward-compatible callers/tests), deduplicating by
- * entity and filtering cleanly by selected category tab.
- */
-export function mergeGlobalSearchItems(params: {
-  localItems: readonly GlobalSearchResultItem[];
-  unifiedHits?: readonly GlobalSearchHitUnified[];
-  sessionHits?: readonly SessionSearchHit[];
-  workstreamHits?: readonly WorkstreamSearchHit[];
-  category: GlobalSearchCategory;
-  sessions: readonly SessionSummary[];
-  bots: readonly BotSummary[];
-}): GlobalSearchResultItem[] {
-  const sessionById = new Map(params.sessions.map((s) => [s.id, s]));
-  const botNameById = new Map(params.bots.map((b) => [b.id, b.name]));
-
-  const merged: GlobalSearchResultItem[] = [];
-  const seenSessionKeys = new Set<string>();
-  const seenRemoteSessionIds = new Set<string>();
-  const seenWorkstreamIds = new Set<string>();
-  const seenDocKeys = new Set<string>();
-  const seenKnowledgeIds = new Set<string>();
-  const seenBookmarkKeys = new Set<string>();
-
-  // 0. Unified cross-corpus hits from GET /api/v1/search/global
-  for (const hit of params.unifiedHits ?? []) {
-    if (hit.type === "message" || hit.type === "session") {
-      const sid = hit.sessionId || hit.id;
-      if (!sid) continue;
-      const key = `${sid}:${hit.turnIndex ?? -1}`;
-      if (seenSessionKeys.has(key)) continue;
-      seenSessionKeys.add(key);
-      seenRemoteSessionIds.add(sid);
-      const matchedSess = sessionById.get(sid);
-      const botName = hit.botId
-        ? botNameById.get(hit.botId)
-        : matchedSess
-          ? botNameById.get(matchedSess.botId)
-          : undefined;
-      const title =
-        hit.title || (matchedSess ? getSessionDisplayTitle(matchedSess, botName) : sid);
-      merged.push({
-        id: `unified_${hit.type}:${hit.id}`,
-        category: "messages",
-        kind: "session_hit",
-        title,
-        snippet: hit.snippet,
-        subtitle: botName,
-        badge:
-          hit.type === "message" && typeof hit.turnIndex === "number" && hit.turnIndex >= 0
-            ? `Turn #${hit.turnIndex}`
-            : matchedSess?.archived
-              ? "已归档"
-              : "会话",
-        updatedAt: hit.updatedAt || matchedSess?.updatedAt,
-        sessionId: sid,
-        turnIndex: hit.turnIndex,
-        archived: Boolean(matchedSess?.archived),
-      });
-    } else if (hit.type === "workstream") {
-      const wid = hit.workstreamId || hit.id;
-      if (!wid || seenWorkstreamIds.has(wid)) continue;
-      seenWorkstreamIds.add(wid);
-      merged.push({
-        id: `unified_ws:${wid}`,
-        category: "workstreams",
-        kind: "workstream",
-        title: hit.title,
-        snippet: hit.snippet,
-        badge: "需求",
-        updatedAt: hit.updatedAt,
-        workstreamId: wid,
-      });
-    } else if (hit.type === "doc") {
-      const wid = hit.workstreamId;
-      const docKey = `${wid ?? ""}:${hit.slug ?? hit.id}`;
-      if (seenDocKeys.has(docKey)) continue;
-      seenDocKeys.add(docKey);
-      merged.push({
-        id: `unified_doc:${docKey}`,
-        category: "docs",
-        kind: "doc",
-        title: hit.title,
-        snippet: hit.snippet,
-        badge: hit.slug ? `文档 · ${hit.slug}` : "文档",
-        updatedAt: hit.updatedAt,
-        workstreamId: wid,
-        docSlug: hit.slug,
-      });
-    } else if (hit.type === "knowledge") {
-      if (seenKnowledgeIds.has(hit.id)) continue;
-      seenKnowledgeIds.add(hit.id);
-      const botName = hit.botId ? botNameById.get(hit.botId) : undefined;
-      const kindBadge =
-        hit.knowledgeKind === "invariant"
-          ? "硬约束"
-          : hit.knowledgeKind === "soul"
-            ? "SOUL"
-            : "Skill";
-      merged.push({
-        id: `unified_k:${hit.id}`,
-        category: "knowledge_memory",
-        kind: "knowledge",
-        title: hit.title,
-        snippet: hit.snippet,
-        subtitle: botName ?? (hit.source === "global" ? "全局知识" : undefined),
-        badge: kindBadge,
-        updatedAt: hit.updatedAt,
-        botId: hit.botId,
-        path: hit.path,
-        knowledgeKind: hit.knowledgeKind,
-        scope: hit.source,
-      });
-    } else if (hit.type === "memory") {
-      if (seenKnowledgeIds.has(hit.id)) continue;
-      seenKnowledgeIds.add(hit.id);
-      const botName = hit.botId ? botNameById.get(hit.botId) : undefined;
-      merged.push({
-        id: `unified_m:${hit.id}`,
-        category: "knowledge_memory",
-        kind: "memory",
-        title: hit.title,
-        snippet: hit.snippet,
-        subtitle: botName ?? (hit.scope === "global" ? "全局记忆" : hit.scope),
-        badge: hit.category ? `记忆 · ${hit.category}` : "记忆卡片",
-        updatedAt: hit.updatedAt,
-        botId: hit.botId,
-        path: hit.path,
-        memoryCategory: hit.category,
-        memoryKey: hit.memoryKey,
-        scope: hit.scope,
-      });
-    } else if (hit.type === "bookmark") {
-      const sid = hit.sessionId;
-      const bKey = `${sid ?? hit.id}:${hit.turnIndex ?? 0}`;
-      if (seenBookmarkKeys.has(bKey)) continue;
-      seenBookmarkKeys.add(bKey);
-      const matchedSess = sid ? sessionById.get(sid) : undefined;
-      const botName = hit.botId
-        ? botNameById.get(hit.botId)
-        : matchedSess
-          ? botNameById.get(matchedSess.botId)
-          : undefined;
-      merged.push({
-        id: `unified_bmk:${bKey}`,
-        category: "bookmarks",
-        kind: "bookmark",
-        title: hit.title,
-        snippet: hit.snippet || hit.note || "",
-        subtitle: botName,
-        badge: typeof hit.turnIndex === "number" ? `书签 · Turn #${hit.turnIndex}` : "书签",
-        updatedAt: hit.updatedAt,
-        sessionId: sid,
-        turnIndex: hit.turnIndex,
-        botId: hit.botId,
-      });
-    }
-  }
-
-  // 1. Legacy remote message FTS5 hits (backward compatibility for callers/tests)
-  for (const hit of params.sessionHits ?? []) {
-    if (!hit.sessionId) continue;
-    const key = `${hit.sessionId}:${hit.turnIndex ?? 0}`;
-    if (seenSessionKeys.has(key)) continue;
-    seenSessionKeys.add(key);
-    seenRemoteSessionIds.add(hit.sessionId);
-    const matchedSess = sessionById.get(hit.sessionId);
-    const botName = hit.botId
-      ? botNameById.get(hit.botId)
-      : matchedSess
-        ? botNameById.get(matchedSess.botId)
-        : undefined;
-    const title =
-      hit.sessionTitle ||
-      (matchedSess ? getSessionDisplayTitle(matchedSess, botName) : hit.sessionId);
-    merged.push({
-      id: `fts_sess:${key}`,
-      category: "messages",
-      kind: "session_hit",
-      title,
-      snippet: hit.snippet || hit.content.slice(0, 180),
-      subtitle: botName,
-      badge: typeof hit.turnIndex === "number" && hit.turnIndex > 0 ? `Turn #${hit.turnIndex}` : "消息命中",
-      updatedAt: matchedSess?.updatedAt,
-      sessionId: hit.sessionId,
-      turnIndex: hit.turnIndex,
-      archived: Boolean(matchedSess?.archived),
-    });
-  }
-
-  // 2. Legacy remote workstream + workstream-doc FTS5 hits
-  for (const hit of params.workstreamHits ?? []) {
-    if (!hit.workstreamId) continue;
-    const isDoc = hit.matchSource === "doc";
-    if (isDoc) {
-      const docKey = `${hit.workstreamId}:${hit.matchDocSlug ?? hit.matchDocTitle ?? "doc"}`;
-      if (seenDocKeys.has(docKey)) continue;
-      seenDocKeys.add(docKey);
-      merged.push({
-        id: `fts_doc:${docKey}`,
-        category: "docs",
-        kind: "doc",
-        title: hit.matchDocTitle?.trim() || hit.matchDocSlug?.trim() || `${hit.title} · 文档`,
-        snippet: hit.snippet || (hit.briefMd || "").replace(/\s+/g, " ").slice(0, 160),
-        subtitle: hit.title,
-        badge: formatWorkstreamMatchSource(hit.matchSource, hit.matchDocTitle, hit.matchDocSlug) || "文档",
-        updatedAt: hit.updatedAt,
-        workstreamId: hit.workstreamId,
-        docSlug: hit.matchDocSlug,
-        archived: hit.status === "archived",
-      });
-    } else {
-      if (seenWorkstreamIds.has(hit.workstreamId)) continue;
-      seenWorkstreamIds.add(hit.workstreamId);
-      merged.push({
-        id: `fts_ws:${hit.workstreamId}`,
-        category: "workstreams",
-        kind: "workstream",
-        title: hit.title,
-        snippet: hit.snippet || (hit.closureSummary || hit.briefMd || "").replace(/\s+/g, " ").slice(0, 160),
-        badge: formatWorkstreamMatchSource(hit.matchSource) || (hit.status === "archived" ? "已归档" : "需求"),
-        updatedAt: hit.updatedAt,
-        workstreamId: hit.workstreamId,
-        archived: hit.status === "archived",
-      });
-    }
-  }
-
-  // 3. Append instant local fuzzy hits not already covered by remote hits
-  for (const item of params.localItems) {
-    if (item.kind === "session_local" && item.sessionId && seenRemoteSessionIds.has(item.sessionId)) {
-      continue;
-    }
-    if (item.kind === "workstream" && item.workstreamId && seenWorkstreamIds.has(item.workstreamId)) {
-      continue;
-    }
-    merged.push(item);
-  }
-
-  if (params.category === "all") return merged;
-  return merged.filter((item) => item.category === params.category);
-}
+export {
+  buildLocalGlobalSearchItems,
+  clearRecentGlobalSearches,
+  GLOBAL_SEARCH_TABS,
+  mergeGlobalSearchItems,
+  readRecentGlobalSearches,
+  RECENT_GLOBAL_SEARCHES_KEY,
+  saveRecentGlobalSearch,
+  type GlobalSearchCategory,
+  type GlobalSearchResultItem,
+};
 
 function renderSnippet(snippet: string, query: string): ReactNode {
   const cleaned = cleanSnippetMarkdownPreservingMarks(snippet);
@@ -449,18 +63,6 @@ function renderSnippet(snippet: string, query: string): ReactNode {
     ) : (
       <span key={idx}>{seg.text}</span>
     ),
-  );
-}
-
-function getFocusableElements(container: HTMLElement): HTMLElement[] {
-  const selectors = [
-    'input:not([disabled]):not([tabindex="-1"])',
-    'button:not([disabled]):not([tabindex="-1"])',
-    'a[href]:not([tabindex="-1"])',
-    '[tabindex]:not([tabindex="-1"])',
-  ].join(",");
-  return [...container.querySelectorAll<HTMLElement>(selectors)].filter(
-    (el) => el.offsetParent !== null,
   );
 }
 
@@ -490,6 +92,11 @@ export interface GlobalSearchModalProps {
   initialWorkstreamHits?: WorkstreamSearchHit[];
 }
 
+/**
+ * Backward-compatible Global Search surface powered by the unified `omni-search` engine
+ * (`GET /api/v1/search/global` + 0ms local fuzzy matching). In the live cockpit, both
+ * ⌘K and ⌘⇧F route into the unified Omni-Command & Instant Search modal.
+ */
 export function GlobalSearchModal({
   open,
   onOpenChange,
@@ -529,7 +136,6 @@ export function GlobalSearchModal({
   const closedBySelectionRef = useRef(false);
   const ime = useImeCompositionGuard();
 
-  // Focus management: focus input on open, restore previous focus on Esc / close
   useEffect(() => {
     if (open) {
       closedBySelectionRef.current = false;
@@ -544,6 +150,7 @@ export function GlobalSearchModal({
 
       const onWindowKeyDown = (e: KeyboardEvent) => {
         if (e.key === "Escape") {
+          if (e.isComposing || e.keyCode === 229 || ime.isComposingRef.current) return;
           e.preventDefault();
           onOpenChange(false);
         }
@@ -563,9 +170,8 @@ export function GlobalSearchModal({
       });
     }
     return undefined;
-  }, [open, onOpenChange]);
+  }, [open, onOpenChange, ime.isComposingRef]);
 
-  // 250ms debounced unified cross-corpus search via GET /api/v1/search/global
   useEffect(() => {
     const trimmed = query.trim();
     if (!open || trimmed.length < 1 || !hubUrl) {
@@ -751,10 +357,9 @@ export function GlobalSearchModal({
           overflow: "hidden",
         }}
       >
-        {/* Search Input Row */}
         <div className="cmdk-input-wrap">
           {searching ? (
-            <Loader2 size={16} className="animate-spin" color="var(--accent-primary)" />
+            <Loader2 size={16} className="nous-spin" color="var(--accent-primary)" />
           ) : (
             <Search size={16} color="var(--text-muted)" />
           )}
@@ -808,21 +413,12 @@ export function GlobalSearchModal({
           </button>
         </div>
 
-        {/* Category Filter Tabs */}
         <div
           role="tablist"
           aria-label="全局搜索分类筛选"
-          style={{
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "space-between",
-            gap: 8,
-            padding: "7px 14px",
-            borderBottom: "1px solid var(--border-hairline)",
-            background: "var(--bg-subtle)",
-          }}
+          className="nous-omni-scope-bar"
         >
-          <div style={{ display: "inline-flex", alignItems: "center", gap: 4, flexWrap: "wrap" }}>
+          <div className="nous-omni-scope-chips">
             {GLOBAL_SEARCH_TABS.map((tab) => {
               const selected = category === tab.id;
               const count = countsByCategory[tab.id];
@@ -833,8 +429,7 @@ export function GlobalSearchModal({
                   role="tab"
                   aria-selected={selected}
                   data-testid={`global-search-tab-${tab.id}`}
-                  className={`ui-btn ui-btn-xs ${selected ? "ui-btn-primary" : "ui-btn-ghost"}`}
-                  style={{ height: 24, padding: "0 9px", fontSize: 11.5, gap: 5 }}
+                  className={`ui-btn ui-btn-xs nous-omni-scope-chip ${selected ? "ui-btn-selected" : "ui-btn-ghost"}`}
                   onClick={() => setCategory(tab.id)}
                 >
                   <span>{tab.label}</span>
@@ -852,7 +447,6 @@ export function GlobalSearchModal({
           )}
         </div>
 
-        {/* Results / Recent Searches Area */}
         <div
           ref={resultsListRef}
           className="cmdk-list"
@@ -892,7 +486,7 @@ export function GlobalSearchModal({
           )}
           {!query.trim() ? (
             <div style={{ padding: "12px 8px", display: "flex", flexDirection: "column", gap: 12 }}>
-              {recentQueries.length > 0 ? (
+              {recentQueries.length > 0 && (
                 <div data-testid="global-search-recent-section">
                   <div
                     style={{
@@ -906,8 +500,7 @@ export function GlobalSearchModal({
                     }}
                   >
                     <span style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
-                      <Clock size={12} />
-                      最近搜索
+                      <Clock size={12} /> 最近搜索
                     </span>
                     <button
                       type="button"
@@ -941,28 +534,15 @@ export function GlobalSearchModal({
                     ))}
                   </div>
                 </div>
-              ) : null}
-
-              <div
-                style={{
-                  padding: "18px 12px",
-                  textAlign: "center",
-                  fontSize: 12.5,
-                  color: "var(--text-muted)",
-                }}
-              >
+              )}
+              <div style={{ padding: "18px 12px", textAlign: "center", fontSize: 12.5, color: "var(--text-muted)" }}>
                 输入关键词立即检索所有历史消息、知识约束、记忆卡片、回合书签与需求文档
               </div>
             </div>
           ) : visibleItems.length === 0 ? (
             <div
               data-testid="global-search-empty"
-              style={{
-                padding: "28px 12px",
-                textAlign: "center",
-                fontSize: 12.5,
-                color: "var(--text-muted)",
-              }}
+              style={{ padding: "28px 12px", textAlign: "center", fontSize: 12.5, color: "var(--text-muted)" }}
             >
               {searching
                 ? "正在检索中..."
@@ -1000,15 +580,7 @@ export function GlobalSearchModal({
                     onClick={() => handleActivateItem(item)}
                   >
                     <div style={{ minWidth: 0, flex: 1 }}>
-                      <div
-                        style={{
-                          display: "flex",
-                          alignItems: "center",
-                          gap: 6,
-                          fontSize: 12.5,
-                          fontWeight: 600,
-                        }}
-                      >
+                      <div style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12.5, fontWeight: 600 }}>
                         {item.kind === "doc" ? (
                           <FileText size={13.5} style={{ flexShrink: 0, color: "var(--accent-teal)" }} />
                         ) : item.kind === "knowledge" ? (
@@ -1028,13 +600,7 @@ export function GlobalSearchModal({
                         ) : (
                           <MessageSquare size={13.5} style={{ flexShrink: 0, color: "var(--text-muted)" }} />
                         )}
-                        <span
-                          style={{
-                            overflow: "hidden",
-                            textOverflow: "ellipsis",
-                            whiteSpace: "nowrap",
-                          }}
-                        >
+                        <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                           {renderSnippet(item.title, query)}
                         </span>
                         {item.subtitle && (
@@ -1043,10 +609,7 @@ export function GlobalSearchModal({
                           </span>
                         )}
                         {item.badge && (
-                          <span
-                            className="ui-badge ui-badge-accent mono"
-                            style={{ fontSize: 10, flexShrink: 0 }}
-                          >
+                          <span className="ui-badge ui-badge-accent mono" style={{ fontSize: 10, flexShrink: 0 }}>
                             {item.badge}
                           </span>
                         )}
@@ -1068,14 +631,7 @@ export function GlobalSearchModal({
                       )}
                     </div>
                     {typeof item.updatedAt === "number" && item.updatedAt > 0 && (
-                      <span
-                        style={{
-                          fontSize: 11,
-                          color: "var(--text-faint)",
-                          flexShrink: 0,
-                          marginTop: 2,
-                        }}
-                      >
+                      <span style={{ fontSize: 11, color: "var(--text-faint)", flexShrink: 0, marginTop: 2 }}>
                         {formatRelativeTime(item.updatedAt)}
                       </span>
                     )}
@@ -1086,7 +642,6 @@ export function GlobalSearchModal({
           )}
         </div>
 
-        {/* Footer */}
         <div className="cmdk-footer">
           <span style={{ fontSize: 11, color: "var(--text-muted)" }}>
             支持会话消息、知识约束、记忆卡片、回合书签与需求文档全文检索

@@ -72,6 +72,8 @@ export interface CockpitModalsProps {
   setCmdkOpen: Dispatch<SetStateAction<boolean>>;
   globalSearchOpen?: boolean;
   setGlobalSearchOpen?: Dispatch<SetStateAction<boolean>>;
+  /** Optional opt-in to render standalone legacy GlobalSearchModal instead of unified Omni-Search. */
+  useLegacyGlobalSearch?: boolean;
   createBotOpen: boolean;
   setCreateBotOpen: Dispatch<SetStateAction<boolean>>;
   createProjectOpen: boolean;
@@ -110,6 +112,7 @@ function CockpitModalsInner({
   setCmdkOpen,
   globalSearchOpen = false,
   setGlobalSearchOpen,
+  useLegacyGlobalSearch = false,
   createBotOpen,
   setCreateBotOpen,
   createProjectOpen,
@@ -135,12 +138,14 @@ function CockpitModalsInner({
   const [templateManagerInitDetail, setTemplateManagerInitDetail] =
     useState<OpenTemplateManagerDetail | null>(null);
 
+  const omniOpen = cmdkOpen || (!useLegacyGlobalSearch && globalSearchOpen);
+
   useEffect(() => {
-    if (cmdkOpen) setCmdkMounted(true);
-  }, [cmdkOpen]);
+    if (omniOpen) setCmdkMounted(true);
+  }, [omniOpen]);
   useEffect(() => {
-    if (globalSearchOpen) setGlobalSearchMounted(true);
-  }, [globalSearchOpen]);
+    if (useLegacyGlobalSearch && globalSearchOpen) setGlobalSearchMounted(true);
+  }, [useLegacyGlobalSearch, globalSearchOpen]);
 
   useEffect(() => {
     if (typeof window === "undefined" || templateManagerMounted) return undefined;
@@ -202,19 +207,30 @@ function CockpitModalsInner({
 
   return (
     <>
-      {/* Global Command Palette */}
-      {(cmdkMounted || cmdkOpen) && (
+      {/* Unified ⌘K / ⌘⇧F Omni-Command & Instant Search Modal */}
+      {(cmdkMounted || omniOpen) && (
         <ErrorBoundary
           scope="modal"
           title="命令面板渲染异常"
           testId="cmdk-error-boundary-fallback"
-          resetKeys={[cmdkOpen]}
-          onClose={() => setCmdkOpen(false)}
+          resetKeys={[omniOpen, globalSearchOpen]}
+          onClose={() => {
+            setCmdkOpen(false);
+            setGlobalSearchOpen?.(false);
+          }}
         >
           <Suspense fallback={null}>
             <CommandPalette
-              open={cmdkOpen}
-              onOpenChange={setCmdkOpen}
+              open={omniOpen}
+              onOpenChange={(nextOpen) => {
+                if (!nextOpen) {
+                  setCmdkOpen(false);
+                  setGlobalSearchOpen?.(false);
+                } else {
+                  setCmdkOpen(true);
+                }
+              }}
+              initialMode={globalSearchOpen && !cmdkOpen ? "search" : "omni"}
               hubUrl={hubUrl}
               bots={bots}
               projects={projects}
@@ -245,11 +261,25 @@ function CockpitModalsInner({
               }
               onSelectProject={(pid) => onNavigateAndCloseDrawer({ kind: "project", projectId: pid })}
               onSelectWorkstream={(wid) => onNavigateAndCloseDrawer({ kind: "workstream", workstreamId: wid })}
+              onSelectKnowledgeOrMemory={(hit) => {
+                if (hit.botId) {
+                  onNavigateAndCloseDrawer({
+                    kind: "bot",
+                    botId: hit.botId,
+                    subTab: "knowledge",
+                  });
+                } else {
+                  onNavigateAndCloseDrawer({ kind: "settings" });
+                }
+              }}
               onCreateWorkstream={() => {
                 setPromoteSessionDraft(null);
                 setCreateWorkstreamOpen(true);
               }}
-              onOpenGlobalSearch={setGlobalSearchOpen ? () => setGlobalSearchOpen(true) : undefined}
+              onOpenGlobalSearch={setGlobalSearchOpen ? () => {
+                setCmdkOpen(false);
+                setGlobalSearchOpen(true);
+              } : undefined}
               onNavigate={(view) => onNavigateAndCloseDrawer({ kind: view })}
               onToggleTheme={onToggleTheme}
             />
@@ -257,8 +287,8 @@ function CockpitModalsInner({
         </ErrorBoundary>
       )}
 
-      {/* Global Full-Text Search Modal (Cmd/Ctrl+Shift+F) */}
-      {setGlobalSearchOpen && (globalSearchMounted || globalSearchOpen) && (
+      {/* Optional standalone GlobalSearchModal fallback */}
+      {useLegacyGlobalSearch && setGlobalSearchOpen && (globalSearchMounted || globalSearchOpen) && (
         <ErrorBoundary
           scope="modal"
           title="全局搜索渲染异常"

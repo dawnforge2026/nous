@@ -11,6 +11,7 @@ import {
   HelpCircle,
   Inbox,
   Loader2,
+  Pin,
   RefreshCw,
   Send,
   ShieldAlert,
@@ -46,6 +47,7 @@ import {
   hideDesktopSpotlightHud,
   isTauriDesktop,
   readDesktopClipboardText,
+  setSpotlightPinnedOrBusy,
   subscribeSpotlightOpened,
 } from "../lib/tauri-bridge.js";
 
@@ -395,7 +397,19 @@ export function SpotlightHudView({
   const [templates, setTemplates] = useState<PromptTemplateRecord[]>(() => initialTemplates ?? []);
   const [dispatching, setDispatching] = useState(false);
   const [busyApprovalId, setBusyApprovalId] = useState<string | null>(null);
+  const [pinned, setPinned] = useState(false);
   const [feedback, setFeedback] = useState<{ kind: "ok" | "err"; message: string } | null>(null);
+
+  // Keep Tauri Spotlight blur-guard flag synced when pinned or actively submitting/resolving
+  const spotlightGuardActive = pinned || dispatching || Boolean(busyApprovalId);
+  useEffect(() => {
+    void setSpotlightPinnedOrBusy(spotlightGuardActive);
+  }, [spotlightGuardActive]);
+  useEffect(() => {
+    return () => {
+      void setSpotlightPinnedOrBusy(false);
+    };
+  }, []);
 
   useEffect(() => {
     if (!selectedBotId && defaultBot) {
@@ -496,6 +510,8 @@ export function SpotlightHudView({
   const handleHide = useCallback(async () => {
     setBotPickerOpen(false);
     setTemplatePickerForced(false);
+    setPinned(false);
+    await setSpotlightPinnedOrBusy(false);
     await hideDesktopSpotlightHud();
     onDismiss?.();
   }, [onDismiss]);
@@ -697,7 +713,7 @@ export function SpotlightHudView({
           fontSize: 13,
         }}
       >
-        <RefreshCw size={14} className="animate-spin" color="var(--accent-primary)" />
+        <RefreshCw size={14} className="nous-spin" color="var(--accent-primary)" />
         <span>正在连接 Nous Hub...</span>
       </div>
     );
@@ -837,6 +853,18 @@ export function SpotlightHudView({
             >
               <ClipboardPaste size={12} />
               <span>粘贴剪贴板</span>
+            </button>
+            <button
+              type="button"
+              data-testid="spotlight-pin-btn"
+              data-pinned={pinned ? "true" : "false"}
+              aria-pressed={pinned}
+              className={`ui-btn ui-btn-xs ${pinned ? "ui-btn-selected" : "ui-btn-ghost"}`}
+              onClick={() => setPinned((v) => !v)}
+              title={pinned ? "取消固定（失焦时自动隐藏）" : "固定窗口（失焦不自动隐藏）"}
+              aria-label={pinned ? "取消固定快速派单窗口" : "固定快速派单窗口"}
+            >
+              <Pin size={12} />
             </button>
             <button
               type="button"
@@ -1085,7 +1113,7 @@ export function SpotlightHudView({
                 disabled={dispatching || !parsedInput.cleanPrompt.trim() || !effectiveBot}
                 onClick={() => void handleDispatch(false)}
               >
-                {dispatching ? <Loader2 size={12} className="animate-spin" /> : <Send size={12} />}
+                {dispatching ? <Loader2 size={12} className="nous-spin" /> : <Send size={12} />}
                 <span>派单</span>
                 <CornerDownLeft size={11} />
               </button>
@@ -1195,7 +1223,7 @@ export function SpotlightHudView({
                               disabled={busy}
                               onClick={() => void handleResolveSoftApproval(item.approval, "allow_once")}
                             >
-                              {busy ? <Loader2 size={11} className="animate-spin" /> : <Check size={11} />}
+                              {busy ? <Loader2 size={11} className="nous-spin" /> : <Check size={11} />}
                               <span>放行</span>
                             </button>
                             <button

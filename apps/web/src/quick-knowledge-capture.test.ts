@@ -189,7 +189,8 @@ describe("Wave 2B Web: QuickKnowledgeCaptureModal formatting, IME safety & entry
 
     const viewSrc = readFileSync(join(srcRoot, "views/NeedsYouView.tsx"), "utf-8");
     expect(viewSrc).toContain("QuickKnowledgeCaptureModal");
-    expect(viewSrc).toContain('data-testid="approval-quick-capture-btn"');
+    const engineSrc = readFileSync(join(srcRoot, "components/needs-you/NeedsYouTriageEngine.tsx"), "utf-8");
+    expect(engineSrc).toContain('data-testid="approval-quick-capture-btn"');
 
     const turnSrc = readFileSync(join(srcRoot, "components/conversation/TurnBlock.tsx"), "utf-8");
     expect(turnSrc).toContain('data-testid="user-quick-capture-btn"');
