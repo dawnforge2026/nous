@@ -139,3 +139,128 @@ public struct SessionEventPaginationState: Equatable, Sendable {
         events.append(event)
     }
 }
+
+// MARK: - Pure Scroll Geometry & Hysteresis Bottom-Pin Policy
+
+/// Pure, unit-testable scroll metrics snapshot fed from `List` (`UICollectionView`) scroll geometry.
+public struct ConversationScrollMetrics: Equatable, Sendable {
+    public let offsetY: Double
+    public let contentHeight: Double
+    public let containerHeight: Double
+    public let topInset: Double
+    public let bottomInset: Double
+
+    public init(
+        offsetY: Double,
+        contentHeight: Double,
+        containerHeight: Double,
+        topInset: Double,
+        bottomInset: Double
+    ) {
+        self.offsetY = offsetY
+        self.contentHeight = contentHeight
+        self.containerHeight = containerHeight
+        self.topInset = topInset
+        self.bottomInset = bottomInset
+    }
+
+    public var viewportHeight: Double {
+        max(0, containerHeight - topInset)
+    }
+
+    public var scrollableHeight: Double {
+        contentHeight + bottomInset
+    }
+
+    public var maxOffsetY: Double {
+        max(0, scrollableHeight - viewportHeight)
+    }
+
+    public var distanceFromBottom: Double {
+        maxOffsetY - offsetY
+    }
+}
+
+/// Deterministic decision produced by `ConversationScrollPolicy.evaluate`.
+public struct ConversationScrollDecision: Equatable, Sendable {
+    public let isViewportShort: Bool
+    public let distanceFromBottom: Double
+    public let isUserUpwardScroll: Bool
+    public let isUserDownwardScroll: Bool
+    public let nextPinnedToBottom: Bool
+    public let shouldCancelPrepend: Bool
+    public let shouldTriggerLoadMore: Bool
+}
+
+/// Pure scroll hysteresis & top-pagination evaluator shared by `ConversationDetailView` and `SideChatSheetView`.
+public enum ConversationScrollPolicy {
+    public static func evaluate(
+        old: ConversationScrollMetrics,
+        new: ConversationScrollMetrics,
+        isUserScrolling: Bool,
+        wasPinnedToBottom: Bool,
+        hasSettledInitialScroll: Bool,
+        isStreamingActive: Bool,
+        secondsSinceLastExplicitScrollToBottom: Double,
+        canLoadMore: Bool,
+        isLoadingMore: Bool,
+        secondsSinceLastPaginationTrigger: Double
+    ) -> ConversationScrollDecision {
+        let shortNow = new.containerHeight > 0 && new.containerHeight < 240
+        let viewportHeight = new.viewportHeight
+        let scrollableHeight = new.scrollableHeight
+        let distanceFromBottom = new.distanceFromBottom
+
+        let isUserUpwardScroll = isUserScrolling && (new.offsetY < old.offsetY - 0.5)
+        // Only treat positive-offset downward travel as downward scrolling so rubber-band
+        // snap-back from negative overscroll at the top never falsely cancels top pagination.
+        let isUserDownwardScroll = isUserScrolling && (new.offsetY > old.offsetY + 1) && (new.offsetY > 0)
+
+        var nextPinned = wasPinnedToBottom
+        if scrollableHeight <= viewportHeight + 1 {
+            nextPinned = true
+        } else if wasPinnedToBottom {
+            let contentExpandedSignificantly = (new.contentHeight - old.contentHeight) > 80
+            let containerStable = abs(new.containerHeight - old.containerHeight) < 2
+            let notRecentScrollCommand = secondsSinceLastExplicitScrollToBottom > 0.45
+            let expandedCardPushedBottomDown =
+                hasSettledInitialScroll
+                && !isUserScrolling
+                && !isStreamingActive
+                && contentExpandedSignificantly
+                && containerStable
+                && notRecentScrollCommand
+                && distanceFromBottom > 120
+
+            if (isUserUpwardScroll && distanceFromBottom > 80) || expandedCardPushedBottomDown {
+                nextPinned = false
+            }
+        } else {
+            if distanceFromBottom < 40 && distanceFromBottom > -40 {
+                nextPinned = true
+            }
+        }
+
+        let shouldCancelPrepend = isUserDownwardScroll || nextPinned
+
+        let isPullingOrScrollingUpNearTop = (new.offsetY < old.offsetY) || (new.offsetY < -10)
+        let shouldTriggerLoadMore =
+            hasSettledInitialScroll
+            && canLoadMore
+            && !isLoadingMore
+            && !isUserDownwardScroll
+            && new.offsetY < 240
+            && isPullingOrScrollingUpNearTop
+            && secondsSinceLastPaginationTrigger >= 0.8
+
+        return ConversationScrollDecision(
+            isViewportShort: shortNow,
+            distanceFromBottom: distanceFromBottom,
+            isUserUpwardScroll: isUserUpwardScroll,
+            isUserDownwardScroll: isUserDownwardScroll,
+            nextPinnedToBottom: nextPinned,
+            shouldCancelPrepend: shouldCancelPrepend,
+            shouldTriggerLoadMore: shouldTriggerLoadMore
+        )
+    }
+}

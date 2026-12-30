@@ -368,4 +368,176 @@ final class ConversationStabilityAndRenderingTests: XCTestCase {
         )
         XCTAssertEqual(runningSession.activeTrayPlan?.planId, "p2")
     }
+
+    // MARK: - 8. ConversationScrollPolicy Hysteresis, Prepend Cancellation & Top Pagination
+
+    func testConversationScrollPolicyHysteresisAndPagination() {
+        // 1. Composer growth shrinking container height while pinned MUST keep bottom pin
+        let beforeComposerGrow = ConversationScrollMetrics(
+            offsetY: 3200,
+            contentHeight: 3800,
+            containerHeight: 600,
+            topInset: 0,
+            bottomInset: 25
+        )
+        let afterComposerGrow = ConversationScrollMetrics(
+            offsetY: 3200,
+            contentHeight: 3800,
+            containerHeight: 500,
+            topInset: 0,
+            bottomInset: 25
+        )
+        let composerDecision = ConversationScrollPolicy.evaluate(
+            old: beforeComposerGrow,
+            new: afterComposerGrow,
+            isUserScrolling: false,
+            wasPinnedToBottom: true,
+            hasSettledInitialScroll: true,
+            isStreamingActive: false,
+            secondsSinceLastExplicitScrollToBottom: 2.0,
+            canLoadMore: true,
+            isLoadingMore: false,
+            secondsSinceLastPaginationTrigger: 5.0
+        )
+        XCTAssertTrue(composerDecision.nextPinnedToBottom)
+        XCTAssertFalse(composerDecision.shouldTriggerLoadMore)
+
+        // 2. Genuine user upward scroll > 80pt unpins bottom
+        let scrolledUp = ConversationScrollMetrics(
+            offsetY: 3000,
+            contentHeight: 3800,
+            containerHeight: 600,
+            topInset: 0,
+            bottomInset: 25
+        )
+        let unpinDecision = ConversationScrollPolicy.evaluate(
+            old: beforeComposerGrow,
+            new: scrolledUp,
+            isUserScrolling: true,
+            wasPinnedToBottom: true,
+            hasSettledInitialScroll: true,
+            isStreamingActive: false,
+            secondsSinceLastExplicitScrollToBottom: 2.0,
+            canLoadMore: true,
+            isLoadingMore: false,
+            secondsSinceLastPaginationTrigger: 5.0
+        )
+        XCTAssertFalse(unpinDecision.nextPinnedToBottom)
+        XCTAssertTrue(unpinDecision.isUserUpwardScroll)
+        XCTAssertFalse(unpinDecision.shouldCancelPrepend)
+
+        // 3. Scrolling back within 40pt of bottom re-pins
+        let nearBottom = ConversationScrollMetrics(
+            offsetY: 3205,
+            contentHeight: 3800,
+            containerHeight: 600,
+            topInset: 0,
+            bottomInset: 25
+        )
+        let repinDecision = ConversationScrollPolicy.evaluate(
+            old: scrolledUp,
+            new: nearBottom,
+            isUserScrolling: true,
+            wasPinnedToBottom: false,
+            hasSettledInitialScroll: true,
+            isStreamingActive: false,
+            secondsSinceLastExplicitScrollToBottom: 2.0,
+            canLoadMore: true,
+            isLoadingMore: false,
+            secondsSinceLastPaginationTrigger: 5.0
+        )
+        XCTAssertTrue(repinDecision.nextPinnedToBottom)
+        XCTAssertTrue(repinDecision.shouldCancelPrepend)
+
+        // 4. Scrolling upward into top 240pt band triggers top pagination when cooldown elapsed
+        let oldNearTop = ConversationScrollMetrics(
+            offsetY: 280,
+            contentHeight: 3800,
+            containerHeight: 600,
+            topInset: 0,
+            bottomInset: 25
+        )
+        let newNearTop = ConversationScrollMetrics(
+            offsetY: 180,
+            contentHeight: 3800,
+            containerHeight: 600,
+            topInset: 0,
+            bottomInset: 25
+        )
+        let loadMoreDecision = ConversationScrollPolicy.evaluate(
+            old: oldNearTop,
+            new: newNearTop,
+            isUserScrolling: true,
+            wasPinnedToBottom: false,
+            hasSettledInitialScroll: true,
+            isStreamingActive: false,
+            secondsSinceLastExplicitScrollToBottom: 5.0,
+            canLoadMore: true,
+            isLoadingMore: false,
+            secondsSinceLastPaginationTrigger: 1.0
+        )
+        XCTAssertTrue(loadMoreDecision.shouldTriggerLoadMore)
+
+        // Cooldown (< 0.8s) suppresses duplicate pagination triggers
+        let throttledDecision = ConversationScrollPolicy.evaluate(
+            old: oldNearTop,
+            new: newNearTop,
+            isUserScrolling: true,
+            wasPinnedToBottom: false,
+            hasSettledInitialScroll: true,
+            isStreamingActive: false,
+            secondsSinceLastExplicitScrollToBottom: 5.0,
+            canLoadMore: true,
+            isLoadingMore: false,
+            secondsSinceLastPaginationTrigger: 0.3
+        )
+        XCTAssertFalse(throttledDecision.shouldTriggerLoadMore)
+
+        // 5. Rubber-band snap-back from negative overscroll at top does NOT count as downward scroll
+        let overscrolledTop = ConversationScrollMetrics(
+            offsetY: -35,
+            contentHeight: 3800,
+            containerHeight: 600,
+            topInset: 0,
+            bottomInset: 25
+        )
+        let rubberBandBack = ConversationScrollMetrics(
+            offsetY: -12,
+            contentHeight: 3800,
+            containerHeight: 600,
+            topInset: 0,
+            bottomInset: 25
+        )
+        let rubberBandDecision = ConversationScrollPolicy.evaluate(
+            old: overscrolledTop,
+            new: rubberBandBack,
+            isUserScrolling: true,
+            wasPinnedToBottom: false,
+            hasSettledInitialScroll: true,
+            isStreamingActive: false,
+            secondsSinceLastExplicitScrollToBottom: 5.0,
+            canLoadMore: true,
+            isLoadingMore: false,
+            secondsSinceLastPaginationTrigger: 1.2
+        )
+        XCTAssertFalse(rubberBandDecision.isUserDownwardScroll)
+        XCTAssertTrue(rubberBandDecision.shouldTriggerLoadMore)
+
+        // 6. Positive-offset downward fling cancels prepend capture cleanly
+        let downwardFling = ConversationScrollPolicy.evaluate(
+            old: newNearTop,
+            new: oldNearTop,
+            isUserScrolling: true,
+            wasPinnedToBottom: false,
+            hasSettledInitialScroll: true,
+            isStreamingActive: false,
+            secondsSinceLastExplicitScrollToBottom: 5.0,
+            canLoadMore: true,
+            isLoadingMore: false,
+            secondsSinceLastPaginationTrigger: 5.0
+        )
+        XCTAssertTrue(downwardFling.isUserDownwardScroll)
+        XCTAssertTrue(downwardFling.shouldCancelPrepend)
+        XCTAssertFalse(downwardFling.shouldTriggerLoadMore)
+    }
 }
