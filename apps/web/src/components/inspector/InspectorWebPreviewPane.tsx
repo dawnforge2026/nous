@@ -1,16 +1,25 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { toast } from "sonner";
 import {
   AlertTriangle,
   ArrowLeft,
   ArrowRight,
+  Check,
+  Copy,
   ExternalLink,
   Globe,
+  HelpCircle,
   Info,
   Loader2,
+  Monitor,
   RefreshCw,
+  Smartphone,
+  Tablet,
   X,
 } from "lucide-react";
 import type { NodeSummary } from "../../lib/api.js";
+import { copyTextToClipboard } from "../../lib/platform.js";
+import { Tooltip } from "../ui/Tooltip.js";
 import {
   openResolvedLinkInSystemBrowser,
   parseHubProxyUrlMeta,
@@ -95,6 +104,33 @@ export function hasVisibleOverlayInDocument(
 }
 
 const MAX_HISTORY_ENTRIES = 50;
+const XFO_NOTICE_DISMISSED_KEY = "nous.webPreview.xfoNoticeDismissed.v1";
+
+export type WebPreviewViewportMode = "desktop" | "tablet" | "mobile";
+
+const VIEWPORT_WIDTH_BY_MODE: Record<WebPreviewViewportMode, number | null> = {
+  desktop: null,
+  tablet: 768,
+  mobile: 375,
+};
+
+function readPersistedXfoDismissed(): boolean {
+  try {
+    return typeof localStorage !== "undefined" && localStorage.getItem(XFO_NOTICE_DISMISSED_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+function persistXfoDismissed(dismissed: boolean): void {
+  try {
+    if (typeof localStorage === "undefined") return;
+    if (dismissed) localStorage.setItem(XFO_NOTICE_DISMISSED_KEY, "1");
+    else localStorage.removeItem(XFO_NOTICE_DISMISSED_KEY);
+  } catch {
+    // Ignore storage quota / privacy mode errors
+  }
+}
 
 const FORBIDDEN_SCHEME_RE =
   /^(?:javascript|file|data|vbscript|blob|about|mailto|tel|ftp|nous-visual|nous-app|tauri):/i;
@@ -291,7 +327,11 @@ export function InspectorWebPreviewPane({
       patchInspectorPaneState(sessionId, { webPreviewHistory: history });
     }
   }, [sessionId, hydratedSessionId, history]);
-  const [noticeDismissed, setNoticeDismissed] = useState(false);
+  const [noticeDismissed, setNoticeDismissed] = useState<boolean>(() => readPersistedXfoDismissed());
+  const [xfoHelpOpen, setXfoHelpOpen] = useState(false);
+  const [loadTimedOut, setLoadTimedOut] = useState(false);
+  const [viewportMode, setViewportMode] = useState<WebPreviewViewportMode>("desktop");
+  const [copiedUrl, setCopiedUrl] = useState(false);
   const [nativeSupported, setNativeSupported] = useState<boolean>(() => isTauriDesktop());
   const [nativeAttached, setNativeAttached] = useState(false);
   const [domOverlayOccluded, setDomOverlayOccluded] = useState(false);
@@ -595,9 +635,13 @@ export function InspectorWebPreviewPane({
     // Standard Web / fallback sandboxed iframe mode
     let cancelled = false;
     setLoading(true);
+    setLoadTimedOut(false);
     if (loadTimerRef.current) clearTimeout(loadTimerRef.current);
     loadTimerRef.current = setTimeout(() => {
-      if (!cancelled) setLoading(false);
+      if (!cancelled) {
+        setLoading(false);
+        setLoadTimedOut(true);
+      }
     }, 8_000);
 
     void resolveWebPreviewLoadUrl(activeUrl, hubUrl).then(async (loadUrl) => {
@@ -685,8 +729,28 @@ export function InspectorWebPreviewPane({
     void openExternalUrl(target);
   };
 
+  const handleCopyUrl = async () => {
+    if (!activeUrl) return;
+    const ok = await copyTextToClipboard(activeUrl);
+    if (ok) {
+      setCopiedUrl(true);
+      toast.success("已复制网页地址");
+      window.setTimeout(() => setCopiedUrl(false), 1400);
+    } else {
+      toast.error("复制网址失败");
+    }
+  };
+
+  const handleDismissXfoNotice = () => {
+    setNoticeDismissed(true);
+    setXfoHelpOpen(false);
+    persistXfoDismissed(true);
+  };
+
   const canBack = canGoBackWebPreview(history);
   const canForward = canGoForwardWebPreview(history);
+  const showXfoRecoveryBar = !useNativeWebview && Boolean(activeUrl) && (xfoHelpOpen || (loadTimedOut && !noticeDismissed));
+  const viewportFrameWidth = VIEWPORT_WIDTH_BY_MODE[viewportMode];
 
   return (
     <div
@@ -699,90 +763,230 @@ export function InspectorWebPreviewPane({
         background: "var(--bg-surface)",
       }}
     >
-      {/* Navigation Toolbar & Address Bar */}
+      {/* Single 40px Arc-Style Browser Bar */}
       <div
+        data-testid="web-preview-toolbar"
+        className="v2-inspector-subbar"
         style={{
-          padding: "7px 10px",
+          height: "var(--inspector-subbar-height, 40px)",
+          minHeight: "var(--inspector-subbar-height, 40px)",
+          padding: "0 var(--inspector-bar-pad-x, 10px)",
           borderBottom: "1px solid var(--border-hairline)",
-          background: "var(--bg-sidebar)",
+          background: "var(--bg-surface)",
           display: "flex",
           alignItems: "center",
           gap: 5,
           flexShrink: 0,
+          flexWrap: "nowrap",
+          overflow: "hidden",
         }}
       >
-        <button
-          type="button"
-          className="ui-btn ui-btn-ghost ui-btn-xs"
-          disabled={!canBack}
-          onClick={handleBack}
-          title="后退"
-          aria-label="后退"
-        >
-          <ArrowLeft size={13} />
-        </button>
-        <button
-          type="button"
-          className="ui-btn ui-btn-ghost ui-btn-xs"
-          disabled={!canForward}
-          onClick={handleForward}
-          title="前进"
-          aria-label="前进"
-        >
-          <ArrowRight size={13} />
-        </button>
-        <button
-          type="button"
-          className="ui-btn ui-btn-ghost ui-btn-xs"
-          disabled={!activeUrl}
-          onClick={handleRefresh}
-          title="刷新当前页面"
-          aria-label="刷新"
-        >
-          <RefreshCw size={12} className={loading ? "animate-spin" : ""} />
-        </button>
+        <div style={{ display: "inline-flex", alignItems: "center", gap: 1, flexShrink: 0 }}>
+          <Tooltip content="后退">
+            <button
+              type="button"
+              className="ui-btn ui-btn-ghost ui-btn-xs"
+              disabled={!canBack}
+              onClick={handleBack}
+              aria-label="后退"
+              style={{ width: 24, padding: 0 }}
+            >
+              <ArrowLeft size={13} />
+            </button>
+          </Tooltip>
+          <Tooltip content="前进">
+            <button
+              type="button"
+              className="ui-btn ui-btn-ghost ui-btn-xs"
+              disabled={!canForward}
+              onClick={handleForward}
+              aria-label="前进"
+              style={{ width: 24, padding: 0 }}
+            >
+              <ArrowRight size={13} />
+            </button>
+          </Tooltip>
+          <Tooltip content="刷新当前页面">
+            <button
+              type="button"
+              className="ui-btn ui-btn-ghost ui-btn-xs"
+              disabled={!activeUrl}
+              onClick={handleRefresh}
+              aria-label="刷新"
+              style={{ width: 24, padding: 0 }}
+            >
+              <RefreshCw size={12} className={loading ? "animate-spin" : ""} />
+            </button>
+          </Tooltip>
+        </div>
 
+        {/* Flex-1 Arc-style URL Pill with inline Remote Proxy badge */}
         <form
           onSubmit={(e) => {
             e.preventDefault();
             navigateTo(addressInput);
           }}
-          style={{ flex: 1, minWidth: 0, display: "flex", alignItems: "center", gap: 4 }}
+          className="v2-web-url-pill"
+          style={{
+            flex: 1,
+            minWidth: 0,
+            height: 28,
+            display: "flex",
+            alignItems: "center",
+            gap: 5,
+            padding: "0 6px 0 8px",
+            borderRadius: 999,
+            border: "1px solid var(--border-hairline)",
+            background: "var(--bg-subtle)",
+          }}
         >
+          {remoteProxyMeta && activeUrl ? (
+            <Tooltip
+              content={`已通过 Hub 代理连接远端节点 ${remoteProxyNodeLabel}:${remoteProxyMeta.port}`}
+            >
+              <span
+                data-testid="web-preview-remote-proxy-badge"
+                className="mono"
+                style={{
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: 3,
+                  height: 20,
+                  padding: "0 6px",
+                  borderRadius: 999,
+                  background: "var(--status-ok-bg)",
+                  color: "var(--status-ok)",
+                  fontSize: 10.5,
+                  fontWeight: 600,
+                  flexShrink: 0,
+                  maxWidth: 132,
+                  overflow: "hidden",
+                  textOverflow: "ellipsis",
+                  whiteSpace: "nowrap",
+                }}
+              >
+                <Globe size={10.5} style={{ flexShrink: 0 }} />
+                <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>
+                  {remoteProxyNodeLabel}:{remoteProxyMeta.port}
+                </span>
+              </span>
+            </Tooltip>
+          ) : (
+            <Globe size={11.5} color="var(--text-faint)" style={{ flexShrink: 0 }} />
+          )}
+
           <input
             type="text"
-            className="ui-input mono"
+            className="mono"
             value={addressInput}
             onChange={(e) => {
               setAddressInput(e.target.value);
               if (validationError) setValidationError(null);
             }}
-            placeholder="输入 http:// 或 https:// 网址（例如 http://localhost:5173）"
+            placeholder="输入 http:// 或 https:// 回车访问"
             aria-label="网页预览地址栏"
             style={{
               flex: 1,
               minWidth: 0,
-              height: 26,
-              padding: "0 8px",
+              height: "100%",
+              border: "none",
+              outline: "none",
+              background: "transparent",
+              color: "var(--text-primary)",
               fontSize: 11.5,
+              padding: 0,
             }}
           />
-          <button type="submit" className="ui-btn ui-btn-xs" style={{ height: 26, flexShrink: 0 }}>
-            访问
-          </button>
+
+          {!useNativeWebview && activeUrl && (
+            <Tooltip content="嵌入空白排查提示 (X-Frame-Options)">
+              <button
+                type="button"
+                data-testid="web-preview-xfo-help-btn"
+                className={`ui-btn ui-btn-ghost ui-btn-xs ${xfoHelpOpen ? "ui-btn-selected" : ""}`}
+                onClick={() => setXfoHelpOpen((v) => !v)}
+                aria-label="嵌入空白排查提示"
+                style={{ width: 20, height: 20, padding: 0, borderRadius: 999, flexShrink: 0 }}
+              >
+                <HelpCircle size={11.5} />
+              </button>
+            </Tooltip>
+          )}
         </form>
 
-        <button
-          type="button"
-          className="ui-btn ui-btn-xs"
-          disabled={!activeUrl}
-          onClick={handleOpenExternal}
-          title="在外部浏览器打开"
-          style={{ height: 26, flexShrink: 0 }}
+        {/* Responsive Viewport Switcher (Desktop 100% | Tablet 768px | Mobile 375px) */}
+        <div
+          role="group"
+          aria-label="预览视口宽度"
+          data-testid="web-preview-viewport-switcher"
+          style={{
+            display: "inline-flex",
+            alignItems: "center",
+            gap: 1,
+            padding: 2,
+            borderRadius: "var(--radius-sm)",
+            border: "1px solid var(--border-hairline)",
+            background: "var(--bg-subtle)",
+            flexShrink: 0,
+          }}
         >
-          <ExternalLink size={12} />
-          <span>在外部浏览器打开</span>
-        </button>
+          {(
+            [
+              { id: "desktop", label: "桌面 100%", icon: Monitor },
+              { id: "tablet", label: "平板 768px", icon: Tablet },
+              { id: "mobile", label: "手机 375px", icon: Smartphone },
+            ] as const
+          ).map((vp) => {
+            const VpIcon = vp.icon;
+            const isSelected = viewportMode === vp.id;
+            return (
+              <Tooltip key={vp.id} content={vp.label}>
+                <button
+                  type="button"
+                  data-testid={`web-preview-viewport-${vp.id}`}
+                  data-active={isSelected ? "true" : "false"}
+                  aria-pressed={isSelected}
+                  aria-label={vp.label}
+                  className={`ui-btn ui-btn-xs ${isSelected ? "ui-btn-selected" : "ui-btn-ghost"}`}
+                  onClick={() => setViewportMode(vp.id)}
+                  style={{ width: 22, height: 22, padding: 0, border: isSelected ? undefined : "1px solid transparent" }}
+                >
+                  <VpIcon size={12} />
+                </button>
+              </Tooltip>
+            );
+          })}
+        </div>
+
+        {/* Copy URL & Single Open-in-Browser icon */}
+        <div style={{ display: "inline-flex", alignItems: "center", gap: 2, flexShrink: 0 }}>
+          <Tooltip content={copiedUrl ? "已复制网址" : "复制当前网址"}>
+            <button
+              type="button"
+              data-testid="web-preview-copy-url-btn"
+              className="ui-btn ui-btn-ghost ui-btn-xs"
+              disabled={!activeUrl}
+              onClick={() => void handleCopyUrl()}
+              aria-label="复制当前网址"
+              style={{ width: 24, padding: 0 }}
+            >
+              {copiedUrl ? <Check size={12} color="var(--status-ok)" /> : <Copy size={12} />}
+            </button>
+          </Tooltip>
+          <Tooltip content="在外部浏览器打开">
+            <button
+              type="button"
+              data-testid="web-preview-open-external-btn"
+              className="ui-btn ui-btn-ghost ui-btn-xs"
+              disabled={!activeUrl}
+              onClick={handleOpenExternal}
+              aria-label="在外部浏览器打开"
+              style={{ width: 24, padding: 0 }}
+            >
+              <ExternalLink size={12} />
+            </button>
+          </Tooltip>
+        </div>
       </div>
 
       {/* Inline Validation Error Banner */}
@@ -817,48 +1021,8 @@ export function InspectorWebPreviewPane({
         </div>
       )}
 
-      {/* Remote-Node Hub Proxy Status Banner */}
-      {remoteProxyMeta && activeUrl && (
-        <div
-          role="status"
-          data-testid="web-preview-remote-proxy-banner"
-          style={{
-            padding: "6px 10px",
-            borderBottom: "1px solid var(--border-hairline)",
-            background: "var(--accent-soft)",
-            color: "var(--text-primary)",
-            fontSize: 11.5,
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "space-between",
-            gap: 8,
-            flexShrink: 0,
-          }}
-        >
-          <span style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0 }}>
-            <span aria-hidden="true">🌐</span>
-            <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-              已通过 Hub 代理连接远端节点{" "}
-              <strong className="mono">
-                {remoteProxyNodeLabel}:{remoteProxyMeta.port}
-              </strong>
-            </span>
-          </span>
-          <button
-            type="button"
-            data-testid="web-preview-remote-open-browser-btn"
-            className="ui-btn ui-btn-primary ui-btn-xs"
-            onClick={handleOpenExternal}
-            style={{ flexShrink: 0 }}
-          >
-            <ExternalLink size={11} />
-            <span>在系统浏览器打开</span>
-          </button>
-        </div>
-      )}
-
-      {/* Friendly non-blocking X-Frame-Options / frame-ancestors notice banner (iframe fallback mode only) */}
-      {!useNativeWebview && activeUrl && !noticeDismissed && (
+      {/* On-demand / timeout X-Frame-Options recovery banner (dismissal persisted in localStorage) */}
+      {showXfoRecoveryBar && (
         <div
           role="status"
           data-testid="web-preview-xfo-notice"
@@ -879,15 +1043,15 @@ export function InspectorWebPreviewPane({
             <Info size={12} style={{ flexShrink: 0, color: "var(--accent-primary)" }} />
             <span>
               部分站点设置了 <code className="mono">X-Frame-Options</code> /{" "}
-              <code className="mono">frame-ancestors</code> 策略可能拒绝内嵌；若页面空白，可点击「在外部浏览器打开」。
+              <code className="mono">frame-ancestors</code> 策略可能拒绝内嵌；若页面空白，可点击右上角外部浏览器图标打开。
             </span>
           </span>
           <button
             type="button"
             className="ui-btn ui-btn-ghost ui-btn-xs"
-            onClick={() => setNoticeDismissed(true)}
+            onClick={handleDismissXfoNotice}
             aria-label="收起提示"
-            title="收起提示"
+            title="不再自动提示"
             style={{ flexShrink: 0 }}
           >
             <X size={11} />
@@ -900,7 +1064,19 @@ export function InspectorWebPreviewPane({
         ref={previewHostRef}
         data-testid="web-preview-host"
         data-preview-mode={useNativeWebview ? "native-webview" : "iframe"}
-        style={{ flex: 1, minHeight: 0, position: "relative", display: "flex", flexDirection: "column" }}
+        data-viewport-mode={viewportMode}
+        style={{
+          flex: 1,
+          minHeight: 0,
+          position: "relative",
+          display: "flex",
+          flexDirection: "column",
+          alignItems: viewportFrameWidth ? "center" : "stretch",
+          justifyContent: "flex-start",
+          background: viewportFrameWidth ? "var(--bg-subtle)" : "var(--bg-canvas)",
+          padding: viewportFrameWidth ? "12px 10px" : 0,
+          overflow: viewportFrameWidth ? "auto" : "hidden",
+        }}
       >
         {!activeUrl ? (
           <div
@@ -915,6 +1091,7 @@ export function InspectorWebPreviewPane({
               textAlign: "center",
               gap: 10,
               color: "var(--text-muted)",
+              width: "100%",
             }}
           >
             <div
@@ -937,8 +1114,7 @@ export function InspectorWebPreviewPane({
             </div>
             <div style={{ fontSize: 12.5, lineHeight: 1.65, maxWidth: 340 }}>
               在上方地址栏输入 <code className="mono">http://</code> 或{" "}
-              <code className="mono">https://</code> 网址，或直接点击对话中的{" "}
-              <code className="mono">localhost</code> 预览链接 / 外部链接旁的预览图标，即可在应用内查看文档、PR 或本地开发服务。
+              <code className="mono">https://</code> 网址按回车访问，或点击对话中的预览链接查看本地开发服务与文档。
             </div>
             <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", justifyContent: "center" }}>
               {["http://localhost:5173", "http://127.0.0.1:3000"].map((sample) => (
@@ -958,6 +1134,7 @@ export function InspectorWebPreviewPane({
             data-testid="web-preview-native-surface"
             style={{
               flex: 1,
+              width: viewportFrameWidth ? `min(100%, ${viewportFrameWidth}px)` : "100%",
               minHeight: 0,
               display: "flex",
               alignItems: "center",
@@ -986,7 +1163,7 @@ export function InspectorWebPreviewPane({
                   zIndex: 5,
                   padding: "3px 8px",
                   borderRadius: 999,
-                  background: "var(--bg-surface)",
+                  background: "var(--bg-elevated)",
                   border: "1px solid var(--border-hairline)",
                   boxShadow: "var(--shadow-sm)",
                   fontSize: 11,
@@ -1001,27 +1178,47 @@ export function InspectorWebPreviewPane({
               </div>
             )}
             {iframeSrc && (
-              <iframe
-                key={`${iframeSrc}#${reloadNonce}`}
-                src={iframeSrc}
-                title={`网页预览: ${iframeSrc}`}
-                sandbox={WEB_PREVIEW_IFRAME_SANDBOX}
-                referrerPolicy="no-referrer"
-                onLoad={() => {
-                  setLoading(false);
-                  if (loadTimerRef.current) {
-                    clearTimeout(loadTimerRef.current);
-                    loadTimerRef.current = null;
-                  }
-                }}
+              <div
+                data-testid="web-preview-viewport-frame"
+                data-viewport-width={viewportFrameWidth ?? "100%"}
                 style={{
                   flex: 1,
-                  width: "100%",
+                  width: viewportFrameWidth ? `min(100%, ${viewportFrameWidth}px)` : "100%",
                   height: "100%",
-                  border: "none",
-                  background: "#ffffff",
+                  minHeight: 0,
+                  display: "flex",
+                  flexDirection: "column",
+                  borderRadius: viewportFrameWidth ? "var(--radius-md)" : 0,
+                  border: viewportFrameWidth ? "1px solid var(--border-strong)" : "none",
+                  boxShadow: viewportFrameWidth ? "var(--shadow-md)" : "none",
+                  overflow: "hidden",
+                  background: "var(--bg-surface)",
+                  transition: "width 180ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1))",
                 }}
-              />
+              >
+                <iframe
+                  key={`${iframeSrc}#${reloadNonce}`}
+                  src={iframeSrc}
+                  title={`网页预览: ${iframeSrc}`}
+                  sandbox={WEB_PREVIEW_IFRAME_SANDBOX}
+                  referrerPolicy="no-referrer"
+                  onLoad={() => {
+                    setLoading(false);
+                    setLoadTimedOut(false);
+                    if (loadTimerRef.current) {
+                      clearTimeout(loadTimerRef.current);
+                      loadTimerRef.current = null;
+                    }
+                  }}
+                  style={{
+                    flex: 1,
+                    width: "100%",
+                    height: "100%",
+                    border: "none",
+                    background: "var(--bg-surface)",
+                  }}
+                />
+              </div>
             )}
           </>
         )}

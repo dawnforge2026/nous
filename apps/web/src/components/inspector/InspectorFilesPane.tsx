@@ -1,5 +1,15 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type PointerEvent as ReactPointerEvent,
+  type WheelEvent as ReactWheelEvent,
+} from "react";
+import { createPortal } from "react-dom";
 import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
+import * as Popover from "@radix-ui/react-popover";
 import { toast } from "sonner";
 import {
   AlertTriangle,
@@ -23,18 +33,15 @@ import {
   ListTree,
   Loader2,
   Maximize,
-  Maximize2,
   MessageSquarePlus,
-  Minimize2,
-  Moon,
   RefreshCw,
   Search,
   Server,
-  Sun,
   X,
   ZoomIn,
   ZoomOut,
 } from "lucide-react";
+import { Tooltip } from "../ui/Tooltip.js";
 import {
   fetchFilePreview,
   fetchFilePreviewRawBlob,
@@ -344,7 +351,7 @@ export function InspectorFilesPane({
   isLocalNode: isLocalNodeProp,
   cwd,
   maximized,
-  onToggleMaximize,
+  onToggleMaximize: _onToggleMaximize,
   active,
   requestedFilePath,
   onConsumedRequestedFilePath,
@@ -361,6 +368,7 @@ export function InspectorFilesPane({
     () => savedFilesState?.filesExpandedDirs ?? {},
   );
   const [activeDirPath, setActiveDirPath] = useState<string>("");
+  void activeDirPath;
   const [treeCollapsed, setTreeCollapsed] = useState<boolean>(() =>
     requestedFilePath?.trim()
       ? resolveTreeCollapsedForFileLink(true)
@@ -408,10 +416,22 @@ export function InspectorFilesPane({
   const [svgSourceText, setSvgSourceText] = useState<string | null>(null);
   const [svgViewMode, setSvgViewMode] = useState<"preview" | "source">("preview");
   const [svgBackdrop, setSvgBackdrop] = useState<SvgBackdropMode>("checkerboard");
+  const [imageCheckerboard, setImageCheckerboard] = useState(false);
   const [imageDims, setImageDims] = useState<{ width: number; height: number } | null>(null);
   const [imageZoomPct, setImageZoomPct] = useState<number | "fit">("fit");
+  const [imageLightboxOpen, setImageLightboxOpen] = useState(false);
+  const [isPanningImage, setIsPanningImage] = useState(false);
+  const imageStageRef = useRef<HTMLDivElement | null>(null);
+  const imagePanStateRef = useRef<{
+    active: boolean;
+    startX: number;
+    startY: number;
+    scrollLeft: number;
+    scrollTop: number;
+  }>({ active: false, startX: 0, startY: 0, scrollLeft: 0, scrollTop: 0 });
 
   const [recentFiles, setRecentFiles] = useState<RecentPreviewFileItem[]>([]);
+  const [recentPopoverOpen, setRecentPopoverOpen] = useState(false);
   const [quickOpenInput, setQuickOpenInput] = useState("");
   const [copiedPath, setCopiedPath] = useState(false);
   const [openingApp, setOpeningApp] = useState<"vscode" | "default" | null>(null);
@@ -1038,34 +1058,68 @@ export function InspectorFilesPane({
     }
   }, [hasRepoTree, loadDirectory, openFilePreview, effectiveHighlight]);
 
-  const handleBreadcrumbClick = useCallback(
-    (dirPath: string) => {
-      setTreeCollapsed(false);
-      setActiveDirPath(dirPath);
-      if (!dirPath) {
-        setSelectedFilePath(null);
-        setPreview(null);
-        setFileError(null);
-        clearRawBlob();
-        if (hasRepoTree && !("" in dirEntriesRef.current)) {
-          void loadDirectory("");
-        }
-        return;
+  useEffect(() => {
+    if (!imageLightboxOpen || typeof window === "undefined") return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        setImageLightboxOpen(false);
       }
-      if (!hasRepoTree) return;
-      const parts = dirPath.split("/").filter(Boolean);
-      const toExpand: Record<string, boolean> = {};
-      for (let i = 0; i < parts.length; i++) {
-        const p = parts.slice(0, i + 1).join("/");
-        toExpand[p] = true;
-        if (!(p in dirEntriesRef.current)) {
-          void loadDirectory(p);
-        }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [imageLightboxOpen]);
+
+  const handleImageWheel = useCallback(
+    (e: ReactWheelEvent<HTMLDivElement>) => {
+      if (e.ctrlKey || e.metaKey || imageZoomPct === "fit") {
+        if (Math.abs(e.deltaY) < 4) return;
+        e.preventDefault();
+        const delta = e.deltaY < 0 ? 1 : -1;
+        setImageZoomPct((prev) => {
+          const current = prev === "fit" ? 100 : prev;
+          const idx = FILE_PREVIEW_ZOOM_LEVELS.findIndex((z) => z >= current);
+          const baseIdx = idx === -1 ? FILE_PREVIEW_ZOOM_LEVELS.length - 1 : idx;
+          const nextIdx = Math.max(0, Math.min(FILE_PREVIEW_ZOOM_LEVELS.length - 1, baseIdx + delta));
+          return FILE_PREVIEW_ZOOM_LEVELS[nextIdx]!;
+        });
       }
-      setExpandedDirs((prev) => ({ ...prev, ...toExpand }));
     },
-    [hasRepoTree, loadDirectory, clearRawBlob],
+    [imageZoomPct],
   );
+
+  const handleImagePointerDown = useCallback(
+    (e: ReactPointerEvent<HTMLDivElement>) => {
+      if (imageZoomPct === "fit" || e.button !== 0) return;
+      const el = imageStageRef.current;
+      if (!el) return;
+      imagePanStateRef.current = {
+        active: true,
+        startX: e.clientX,
+        startY: e.clientY,
+        scrollLeft: el.scrollLeft,
+        scrollTop: el.scrollTop,
+      };
+      setIsPanningImage(true);
+      e.currentTarget.setPointerCapture?.(e.pointerId);
+    },
+    [imageZoomPct],
+  );
+
+  const handleImagePointerMove = useCallback((e: ReactPointerEvent<HTMLDivElement>) => {
+    const pan = imagePanStateRef.current;
+    if (!pan.active) return;
+    const el = imageStageRef.current;
+    if (!el) return;
+    el.scrollLeft = pan.scrollLeft - (e.clientX - pan.startX);
+    el.scrollTop = pan.scrollTop - (e.clientY - pan.startY);
+  }, []);
+
+  const handleImagePointerEnd = useCallback(() => {
+    if (!imagePanStateRef.current.active) return;
+    imagePanStateRef.current.active = false;
+    setIsPanningImage(false);
+  }, []);
 
   const displayFullPath = preview?.path ?? selectedFilePath ?? "";
 
@@ -1350,12 +1404,6 @@ export function InspectorFilesPane({
 
   const repoLabel = cwd ? getPathBasename(cwd) : "";
   const relSelectedInRepo = selectedFilePath ? inferRelativeToCwd(selectedFilePath, cwd) : null;
-  const repoBreadcrumbParts =
-    hasRepoTree && (relSelectedInRepo || (!selectedFilePath && activeDirPath))
-      ? (relSelectedInRepo ?? activeDirPath).split("/").filter(Boolean)
-      : [];
-  const fullPathBreadcrumbParts =
-    !relSelectedInRepo && displayFullPath ? buildBreadcrumbSegments(displayFullPath) : [];
 
   const rootEntries = dirEntries[""] ?? [];
   const rootLoading = Boolean(dirLoading[""]);
@@ -1698,6 +1746,171 @@ export function InspectorFilesPane({
     );
   };
 
+  const activeImageCheckerboard = isSvgFile
+    ? svgBackdrop === "checkerboard"
+    : imageCheckerboard;
+
+  const toggleImageCheckerboard = () => {
+    if (isSvgFile) {
+      setSvgBackdrop((cur) => (cur === "checkerboard" ? (theme === "dark" ? "dark" : "light") : "checkerboard"));
+    } else {
+      setImageCheckerboard((v) => !v);
+    }
+  };
+
+  const renderOpenInMenu = (triggerTestId: string, compactIconOnly = true) => (
+    <DropdownMenu.Root>
+      <Tooltip content="在外部应用中打开">
+        <DropdownMenu.Trigger asChild>
+          <button
+            type="button"
+            data-testid={triggerTestId}
+            className="ui-btn ui-btn-ghost ui-btn-xs"
+            disabled={openingApp !== null}
+            aria-label="打开方式"
+            style={{
+              height: 24,
+              padding: compactIconOnly ? "0 5px" : "0 7px",
+              gap: 3,
+              flexShrink: 0,
+            }}
+          >
+            {openingApp !== null ? (
+              <Loader2 size={11.5} className="animate-spin" />
+            ) : (
+              <ExternalLink size={11.5} />
+            )}
+            {!compactIconOnly && <span>打开方式</span>}
+            <ChevronDown size={10} />
+          </button>
+        </DropdownMenu.Trigger>
+      </Tooltip>
+      <DropdownMenu.Portal>
+        <DropdownMenu.Content
+          align="end"
+          sideOffset={6}
+          data-testid={fileLocality.isLocal ? "file-local-open-menu" : "file-remote-open-menu"}
+          className="radix-menu"
+          style={{
+            zIndex: 1250,
+            minWidth: fileLocality.isLocal ? 200 : 264,
+            padding: 4,
+            display: "flex",
+            flexDirection: "column",
+            gap: 2,
+          }}
+        >
+          {fileLocality.isLocal ? (
+            <>
+              <DropdownMenu.Item
+                data-testid="file-open-local-vscode-btn"
+                onSelect={() => void handleOpenExternalApp("vscode")}
+                className="radix-menu-item"
+                style={{
+                  padding: "6px 8px",
+                  borderRadius: "var(--radius-sm)",
+                  cursor: "pointer",
+                  outline: "none",
+                  display: "flex",
+                  alignItems: "center",
+                  gap: 7,
+                  fontSize: 12,
+                }}
+              >
+                <Code2 size={12} color="var(--accent-primary)" />
+                <span>在 VS Code 中打开</span>
+              </DropdownMenu.Item>
+              <DropdownMenu.Item
+                data-testid="file-open-local-default-btn"
+                onSelect={() => void handleOpenExternalApp("default")}
+                className="radix-menu-item"
+                style={{
+                  padding: "6px 8px",
+                  borderRadius: "var(--radius-sm)",
+                  cursor: "pointer",
+                  outline: "none",
+                  display: "flex",
+                  alignItems: "center",
+                  gap: 7,
+                  fontSize: 12,
+                }}
+              >
+                <ExternalLink size={12} />
+                <span>使用系统默认应用打开</span>
+              </DropdownMenu.Item>
+            </>
+          ) : (
+            <>
+              <DropdownMenu.Item
+                data-testid="file-open-vscode-remote-ssh"
+                onSelect={() => void handleOpenVscodeRemoteSsh()}
+                className="radix-menu-item"
+                style={{
+                  padding: "7px 9px",
+                  borderRadius: "var(--radius-sm)",
+                  cursor: "pointer",
+                  outline: "none",
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 2,
+                }}
+              >
+                <span style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 12, fontWeight: 600, color: "var(--text-primary)" }}>
+                  <Code2 size={12} color="var(--accent-primary)" />
+                  <span>在 VS Code Remote-SSH 中打开</span>
+                </span>
+                <span style={{ fontSize: 11, color: "var(--text-muted)", paddingLeft: 18 }}>
+                  {configuredSshHost
+                    ? `直连远端主机 ${configuredSshHost} 编辑原文件`
+                    : "需先在设置中为该节点配置 SSH Host 别名"}
+                </span>
+              </DropdownMenu.Item>
+              <DropdownMenu.Separator
+                style={{
+                  height: 1,
+                  background: "var(--border-hairline)",
+                  margin: "2px 4px",
+                }}
+              />
+              <DropdownMenu.Item
+                data-testid="file-download-readonly-temp-copy"
+                onSelect={() => void handleDownloadReadOnlyTempCopy()}
+                className="radix-menu-item"
+                style={{
+                  padding: "7px 9px",
+                  borderRadius: "var(--radius-sm)",
+                  cursor: "pointer",
+                  outline: "none",
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 2,
+                }}
+              >
+                <span style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 12, fontWeight: 600, color: "var(--text-primary)" }}>
+                  <Download size={12} />
+                  <span>下载临时只读副本到本地打开</span>
+                </span>
+                <span style={{ fontSize: 11, color: "var(--status-warn)", paddingLeft: 18 }}>
+                  仅本地只读快照，修改不会同步回远端节点
+                </span>
+              </DropdownMenu.Item>
+            </>
+          )}
+        </DropdownMenu.Content>
+      </DropdownMenu.Portal>
+    </DropdownMenu.Root>
+  );
+
+  const activeFileDisplayName = selectedFilePath
+    ? (preview?.name ?? getPathBasename(displayFullPath))
+    : (repoLabel || "文件预览");
+  const isImagePreviewActive = Boolean(
+    selectedFilePath && preview?.kind === "image" && (!isSvgFile || svgViewMode === "preview"),
+  );
+  const isTextOrMdPreviewActive = Boolean(
+    selectedFilePath && preview && (preview.kind === "text" || preview.kind === "markdown"),
+  );
+
   return (
     <div
       ref={paneContainerRef}
@@ -1709,287 +1922,476 @@ export function InspectorFilesPane({
         display: active ? "flex" : "none",
         flexDirection: "column",
         outline: "none",
+        position: "relative",
       }}
     >
-      {/* Top Breadcrumb & Universal Toolbar */}
+      {/* Single 40px Sleek Header Row (Craft 3.0 — zero multi-row chrome bloat) */}
       <div
+        data-testid="file-preview-header"
         style={{
-          padding: "7px 10px",
+          height: "var(--inspector-subbar-height, 40px)",
+          minHeight: "var(--inspector-subbar-height, 40px)",
+          padding: "0 var(--inspector-bar-pad-x, 10px)",
           borderBottom: "1px solid var(--border-hairline)",
-          background: "var(--bg-sidebar)",
+          background: "var(--bg-surface)",
           display: "flex",
           alignItems: "center",
           justifyContent: "space-between",
           gap: 6,
+          flexWrap: "nowrap",
+          overflow: "hidden",
           flexShrink: 0,
         }}
       >
+        {/* Left: compact file icon + cleanly truncated filename + inline metadata badges */}
         <div
+          data-testid="file-preview-header-meta"
           style={{
             display: "flex",
             alignItems: "center",
-            gap: 2,
+            gap: 5,
             minWidth: 0,
-            flex: 1,
-            overflowX: "auto",
-            scrollbarWidth: "none",
-            fontSize: 11.5,
+            flex: "1 1 auto",
+            overflow: "hidden",
+            whiteSpace: "nowrap",
           }}
         >
-          {hasRepoTree && (repoBreadcrumbParts.length > 0 || !displayFullPath) ? (
-            <>
-              <button
-                type="button"
-                className="ui-btn ui-btn-ghost ui-btn-xs mono"
-                style={{
-                  height: 22,
-                  padding: "0 5px",
-                  fontSize: 11.5,
-                  color: repoBreadcrumbParts.length === 0 ? "var(--accent-primary)" : "var(--text-secondary)",
-                  fontWeight: repoBreadcrumbParts.length === 0 ? 600 : 500,
-                  flexShrink: 0,
-                }}
-                title={cwd ?? undefined}
-                onClick={() => handleBreadcrumbClick("")}
-              >
-                {repoLabel}
-              </button>
-              {repoBreadcrumbParts.map((part, idx) => {
-                const segPath = repoBreadcrumbParts.slice(0, idx + 1).join("/");
-                const isLast = idx === repoBreadcrumbParts.length - 1;
-                const isFileLeaf = isLast && relSelectedInRepo === segPath;
-                return (
-                  <span
-                    key={segPath}
-                    style={{ display: "inline-flex", alignItems: "center", gap: 2, flexShrink: 0 }}
-                  >
-                    <span style={{ color: "var(--text-faint)" }}>/</span>
-                    <button
-                      type="button"
-                      className="ui-btn ui-btn-ghost ui-btn-xs mono"
-                      style={{
-                        height: 22,
-                        padding: "0 5px",
-                        fontSize: 11.5,
-                        color: isLast ? "var(--accent-primary)" : "var(--text-secondary)",
-                        fontWeight: isLast ? 600 : 500,
-                      }}
-                      onClick={() => {
-                        if (isFileLeaf) return;
-                        handleBreadcrumbClick(segPath);
-                      }}
-                    >
-                      {part}
-                    </button>
-                  </span>
-                );
-              })}
-            </>
-          ) : fullPathBreadcrumbParts.length > 0 ? (
-            <div
+          <span style={{ display: "inline-flex", flexShrink: 0 }}>
+            {selectedFilePath ? fileIcon : <FolderOpen size={13} style={{ color: "var(--accent-primary)" }} />}
+          </span>
+          <Tooltip
+            content={
+              selectedFilePath
+                ? `${displayFullPath}（点击复制路径）`
+                : "点击打开路径或查看最近文件"
+            }
+          >
+            <button
+              type="button"
+              data-testid="file-preview-title-btn"
               className="mono"
-              title={displayFullPath}
+              onClick={() => {
+                if (selectedFilePath) {
+                  void handleCopyPath();
+                } else {
+                  setRecentPopoverOpen(true);
+                }
+              }}
               style={{
-                display: "inline-flex",
-                alignItems: "center",
-                gap: 2,
-                fontSize: 11.5,
-                color: "var(--text-secondary)",
+                border: "none",
+                background: "transparent",
+                padding: 0,
+                cursor: "pointer",
+                fontSize: 12,
+                fontWeight: 600,
+                color: "var(--text-primary)",
+                minWidth: 0,
+                overflow: "hidden",
+                textOverflow: "ellipsis",
                 whiteSpace: "nowrap",
+                textAlign: "left",
               }}
             >
-              {displayFullPath.startsWith("/") && (
-                <span style={{ color: "var(--text-faint)" }}>/</span>
-              )}
-              {fullPathBreadcrumbParts.map((part, idx) => {
-                const isLast = idx === fullPathBreadcrumbParts.length - 1;
-                return (
-                  <span
-                    key={`${idx}_${part}`}
-                    style={{ display: "inline-flex", alignItems: "center", gap: 2 }}
-                  >
-                    {idx > 0 && <span style={{ color: "var(--text-faint)" }}>/</span>}
-                    <span
-                      style={{
-                        color: isLast ? "var(--accent-primary)" : "var(--text-secondary)",
-                        fontWeight: isLast ? 600 : 400,
-                      }}
-                    >
-                      {part}
-                    </span>
-                  </span>
-                );
-              })}
-            </div>
-          ) : (
-            <span style={{ fontSize: 11.5, color: "var(--text-muted)", fontWeight: 500 }}>
-              通用文件预览
+              {activeFileDisplayName}
+            </button>
+          </Tooltip>
+
+          {selectedFilePath && (
+            <span
+              data-testid="file-locality-badge"
+              data-locality={fileLocality.isLocal ? "local" : "remote"}
+              className={`ui-badge ${fileLocality.isLocal ? "ui-badge-ok" : "ui-badge-accent"}`}
+              style={{
+                fontSize: 10,
+                padding: "1px 5px",
+                flexShrink: 0,
+                whiteSpace: "nowrap",
+                display: "inline-flex",
+                alignItems: "center",
+                gap: 3,
+              }}
+              title={
+                fileLocality.isLocal
+                  ? "本机文件"
+                  : `远端节点文件 (${fileLocality.nodeName})`
+              }
+            >
+              {fileLocality.isLocal ? <Laptop size={9.5} /> : <Server size={9.5} />}
+              <span>{fileLocality.isLocal ? "本机" : fileLocality.nodeName}</span>
+            </span>
+          )}
+
+          {selectedFilePath && preview && (
+            <span
+              className="ui-badge mono"
+              style={{ fontSize: 10, padding: "1px 5px", flexShrink: 0, whiteSpace: "nowrap" }}
+            >
+              {formatByteSize(preview.size)}
+            </span>
+          )}
+
+          {selectedFilePath && preview?.kind === "image" && imageDims && (
+            <span
+              className="ui-badge mono"
+              style={{ fontSize: 10, padding: "1px 5px", flexShrink: 0, whiteSpace: "nowrap" }}
+            >
+              {imageDims.width}×{imageDims.height}
+            </span>
+          )}
+
+          {selectedFilePath && (preview?.kind === "text" || preview?.kind === "markdown") && (
+            <span
+              data-testid="file-preview-line-count-badge"
+              className="ui-badge mono"
+              style={{ fontSize: 10, padding: "1px 5px", flexShrink: 0, whiteSpace: "nowrap" }}
+            >
+              {codeLines.length} 行
+            </span>
+          )}
+
+          {selectedFilePath && effectiveHighlight && (
+            <span
+              className="ui-badge ui-badge-accent mono"
+              style={{ fontSize: 10, padding: "1px 5px", flexShrink: 0, whiteSpace: "nowrap" }}
+            >
+              {effectiveHighlight.startLine === effectiveHighlight.endLine
+                ? `L${effectiveHighlight.startLine}`
+                : `L${effectiveHighlight.startLine}-L${effectiveHighlight.endLine}`}
             </span>
           )}
         </div>
 
-        <div style={{ display: "inline-flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
-          {hasRepoTree && selectedFilePath && (
-            <button
-              type="button"
-              data-testid="files-toggle-tree-btn"
-              className={`ui-btn ui-btn-xs ${!treeCollapsed ? "ui-btn-primary" : ""}`}
-              onClick={() => {
-                setTreeCollapsed((prev) => {
-                  const nextCollapsed = !prev;
-                  if (!nextCollapsed && relSelectedInRepo) {
-                    const ancestors = getAncestorDirPaths(relSelectedInRepo);
-                    const toExpand: Record<string, boolean> = {};
-                    for (const anc of ancestors) {
-                      if (anc) toExpand[anc] = true;
-                      if (!(anc in dirEntriesRef.current)) {
-                        void loadDirectory(anc);
-                      }
-                    }
-                    if (Object.keys(toExpand).length > 0) {
-                      setExpandedDirs((curr) => ({ ...curr, ...toExpand }));
-                    }
-                  }
-                  return nextCollapsed;
-                });
-              }}
-              title={treeCollapsed ? "展开目录树浏览仓库" : "折叠目录树以专注全宽阅读"}
-            >
-              <ListTree size={12} />
-              <span>目录树</span>
-            </button>
-          )}
-          {onToggleMaximize && (
-            <button
-              type="button"
-              data-testid="files-toggle-maximize-btn"
-              className={`ui-btn ui-btn-xs ${maximized ? "ui-btn-primary" : ""}`}
-              onClick={onToggleMaximize}
-              title={maximized ? "还原阅读宽度" : "放大阅读"}
-            >
-              {maximized ? <Minimize2 size={12} /> : <Maximize2 size={12} />}
-              <span>{maximized ? "还原" : "放大阅读"}</span>
-            </button>
-          )}
-          <button
-            type="button"
-            className="ui-btn ui-btn-xs"
-            onClick={handleRefresh}
-            title="刷新"
-          >
-            <RefreshCw size={12} className={rootLoading || fileLoading ? "animate-spin" : ""} />
-          </button>
-        </div>
-      </div>
-
-      {/* Quick Path Open + Recent Files Bar (always available when no worktree; also shown when recent files exist) */}
-      {(!hasRepoTree || recentFiles.length > 0) && (
+        {/* Right: compact tree icon + Recent & Quick-Open Popover + mode toggle + compact actions + refresh */}
         <div
+          data-testid="file-preview-header-actions"
           style={{
-            padding: "6px 10px",
-            borderBottom: "1px solid var(--border-hairline)",
-            background: "var(--bg-subtle)",
-            display: "flex",
-            flexDirection: "column",
-            gap: 6,
+            display: "inline-flex",
+            alignItems: "center",
+            gap: 3,
             flexShrink: 0,
+            flexWrap: "nowrap",
+            maxWidth: "100%",
           }}
         >
-          {!hasRepoTree && (
-            <form
-              onSubmit={(e) => {
-                e.preventDefault();
-                if (quickOpenInput.trim()) {
-                  void openFilePreview(quickOpenInput.trim());
-                }
-              }}
-              style={{ display: "flex", alignItems: "center", gap: 5 }}
-            >
-              <input
-                type="text"
-                className="ui-input mono"
-                value={quickOpenInput}
-                onChange={(e) => setQuickOpenInput(e.target.value)}
-                placeholder="输入本地文件路径或 file:// 链接（支持 #L12-L34）"
-                aria-label="打开文件路径"
-                style={{ flex: 1, minWidth: 0, height: 26, padding: "0 8px", fontSize: 11.5 }}
-              />
-              <button type="submit" className="ui-btn ui-btn-xs" style={{ height: 26, flexShrink: 0 }}>
-                预览
-              </button>
-            </form>
-          )}
-          {recentFiles.length > 0 && (
-            <div
-              data-testid="recent-preview-files"
-              style={{
-                display: "flex",
-                alignItems: "center",
-                gap: 5,
-                overflowX: "auto",
-                scrollbarWidth: "none",
-                fontSize: 11,
-              }}
-            >
-              <span
-                style={{
-                  display: "inline-flex",
-                  alignItems: "center",
-                  gap: 3,
-                  color: "var(--text-faint)",
-                  flexShrink: 0,
+          {hasRepoTree && (
+            <Tooltip content={treeCollapsed ? "展开目录树" : "折叠目录树"}>
+              <button
+                type="button"
+                data-testid="files-toggle-tree-btn"
+                className={`ui-btn ui-btn-xs ${!treeCollapsed ? "ui-btn-selected" : "ui-btn-ghost"}`}
+                aria-label="切换目录树"
+                style={{ width: 24, padding: 0 }}
+                onClick={() => {
+                  setTreeCollapsed((prev) => {
+                    const nextCollapsed = !prev;
+                    if (!nextCollapsed && relSelectedInRepo) {
+                      const ancestors = getAncestorDirPaths(relSelectedInRepo);
+                      const toExpand: Record<string, boolean> = {};
+                      for (const anc of ancestors) {
+                        if (anc) toExpand[anc] = true;
+                        if (!(anc in dirEntriesRef.current)) {
+                          void loadDirectory(anc);
+                        }
+                      }
+                      if (Object.keys(toExpand).length > 0) {
+                        setExpandedDirs((curr) => ({ ...curr, ...toExpand }));
+                      }
+                    }
+                    return nextCollapsed;
+                  });
                 }}
               >
-                <Clock size={11} />
-                <span>最近打开</span>
-              </span>
-              {recentFiles.map((item) => {
-                const isCur = item.path === displayFullPath;
-                return (
+                <ListTree size={12.5} />
+              </button>
+            </Tooltip>
+          )}
+
+          {/* Recent Files + Quick Path Open Popover */}
+          <Popover.Root open={recentPopoverOpen} onOpenChange={setRecentPopoverOpen}>
+            <Tooltip content="最近文件与快速打开路径">
+              <Popover.Trigger asChild>
+                <button
+                  type="button"
+                  data-testid="files-recent-popover-trigger"
+                  className={`ui-btn ui-btn-xs ${recentPopoverOpen ? "ui-btn-selected" : "ui-btn-ghost"}`}
+                  style={{ height: 24, padding: "0 6px", gap: 3, flexShrink: 0 }}
+                >
+                  <Clock size={11.5} />
+                  <span>最近{recentFiles.length > 0 ? ` (${recentFiles.length})` : ""}</span>
+                  <ChevronDown size={10} />
+                </button>
+              </Popover.Trigger>
+            </Tooltip>
+            <Popover.Portal>
+              <Popover.Content
+                align="end"
+                sideOffset={6}
+                data-testid="files-recent-popover"
+                className="radix-menu"
+                style={{
+                  zIndex: 90,
+                  width: 320,
+                  maxWidth: "calc(100vw - 24px)",
+                  padding: 8,
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 8,
+                }}
+              >
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    if (quickOpenInput.trim()) {
+                      setTreeCollapsed(true);
+                      void openFilePreview(quickOpenInput.trim());
+                      setRecentPopoverOpen(false);
+                    }
+                  }}
+                  style={{ display: "flex", alignItems: "center", gap: 5 }}
+                >
+                  <input
+                    type="text"
+                    data-testid="files-quick-open-input"
+                    className="ui-input mono"
+                    value={quickOpenInput}
+                    onChange={(e) => setQuickOpenInput(e.target.value)}
+                    placeholder="输入路径或 file:// 链接（支持 #L12-L34）"
+                    aria-label="打开文件路径"
+                    style={{ flex: 1, minWidth: 0, height: 26, padding: "0 8px", fontSize: 11.5 }}
+                  />
                   <button
-                    key={item.path}
-                    type="button"
-                    data-testid="recent-preview-file-chip"
-                    data-active={isCur ? "true" : "false"}
-                    className="ui-btn ui-btn-xs ui-btn-ghost mono"
-                    title={item.path}
-                    onClick={() => void openFilePreview(item.path)}
-                    style={{
-                      height: 22,
-                      padding: "0 7px",
-                      fontSize: 11,
-                      flexShrink: 0,
-                      maxWidth: 180,
-                      minWidth: 0,
-                      justifyContent: "flex-start",
-                      ...(isCur
-                        ? {
-                            background: "var(--accent-soft)",
-                            color: "var(--accent-primary)",
-                            borderColor: "color-mix(in srgb, var(--accent-primary) 26%, transparent)",
-                            fontWeight: 600,
-                          }
-                        : undefined),
-                    }}
+                    type="submit"
+                    className="ui-btn ui-btn-primary ui-btn-xs"
+                    disabled={!quickOpenInput.trim()}
+                    style={{ height: 26, flexShrink: 0 }}
                   >
-                    <span
+                    打开
+                  </button>
+                </form>
+
+                <div
+                  style={{
+                    borderTop: "1px solid var(--border-hairline)",
+                    paddingTop: 6,
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 3,
+                  }}
+                >
+                  <div style={{ fontSize: 11, fontWeight: 600, color: "var(--text-muted)", padding: "0 4px 2px" }}>
+                    最近打开 ({recentFiles.length})
+                  </div>
+                  {recentFiles.length === 0 ? (
+                    <div style={{ fontSize: 11.5, color: "var(--text-faint)", padding: "8px 4px", textAlign: "center" }}>
+                      暂无最近预览记录
+                    </div>
+                  ) : (
+                    <div
+                      data-testid="recent-preview-files"
                       style={{
-                        display: "block",
-                        overflow: "hidden",
-                        textOverflow: "ellipsis",
-                        whiteSpace: "nowrap",
-                        minWidth: 0,
+                        maxHeight: 220,
+                        overflowY: "auto",
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: 2,
                       }}
                     >
-                      {item.name}
-                    </span>
-                  </button>
-                );
-              })}
+                      {recentFiles.map((item) => {
+                        const isCur = item.path === displayFullPath;
+                        const parentDir = item.path.includes("/")
+                          ? item.path.slice(0, item.path.lastIndexOf("/"))
+                          : "";
+                        return (
+                          <button
+                            key={item.path}
+                            type="button"
+                            data-testid="recent-preview-file-chip"
+                            data-active={isCur ? "true" : "false"}
+                            className={`ui-btn ui-btn-xs ${isCur ? "ui-btn-selected" : "ui-btn-ghost"}`}
+                            title={item.path}
+                            onClick={() => {
+                              setTreeCollapsed(true);
+                              void openFilePreview(item.path);
+                              setRecentPopoverOpen(false);
+                            }}
+                            style={{
+                              width: "100%",
+                              height: "auto",
+                              minHeight: 30,
+                              padding: "5px 8px",
+                              display: "block",
+                              textAlign: "left",
+                              overflow: "hidden",
+                            }}
+                          >
+                            <span
+                              className="mono"
+                              style={{
+                                display: "block",
+                                fontSize: 11.5,
+                                fontWeight: isCur ? 600 : 500,
+                                overflow: "hidden",
+                                textOverflow: "ellipsis",
+                                whiteSpace: "nowrap",
+                              }}
+                            >
+                              {item.name}
+                            </span>
+                            {parentDir && (
+                              <span
+                                className="mono"
+                                style={{
+                                  display: "block",
+                                  fontSize: 10,
+                                  color: "var(--text-muted)",
+                                  overflow: "hidden",
+                                  textOverflow: "ellipsis",
+                                  whiteSpace: "nowrap",
+                                  marginTop: 1,
+                                }}
+                              >
+                                {parentDir}
+                              </span>
+                            )}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              </Popover.Content>
+            </Popover.Portal>
+          </Popover.Root>
+
+          {/* Markdown Rendered / Source Toggle */}
+          {selectedFilePath && preview?.kind === "markdown" && (
+            <div
+              role="group"
+              aria-label="Markdown 预览模式"
+              data-testid="markdown-view-toggle"
+              style={{
+                display: "inline-flex",
+                alignItems: "center",
+                flexShrink: 0,
+                border: "1px solid var(--border-hairline)",
+                borderRadius: "var(--radius-sm)",
+                padding: 1,
+                background: "var(--bg-subtle)",
+              }}
+            >
+              <button
+                type="button"
+                className={`ui-btn ui-btn-xs ${markdownMode === "rendered" ? "ui-btn-selected" : "ui-btn-ghost"}`}
+                style={{ height: 20, padding: "0 6px", border: "none" }}
+                onClick={() => setMarkdownMode("rendered")}
+              >
+                <Eye size={11} />
+                <span>渲染</span>
+              </button>
+              <button
+                type="button"
+                className={`ui-btn ui-btn-xs ${markdownMode === "source" ? "ui-btn-selected" : "ui-btn-ghost"}`}
+                style={{ height: 20, padding: "0 6px", border: "none" }}
+                onClick={() => setMarkdownMode("source")}
+              >
+                <Code2 size={11} />
+                <span>源码</span>
+              </button>
             </div>
           )}
+
+          {/* SVG Preview / Source Toggle */}
+          {selectedFilePath && preview?.kind === "image" && isSvgFile && (
+            <div
+              role="group"
+              aria-label="SVG 预览模式"
+              data-testid="file-svg-view-toggle"
+              style={{
+                display: "inline-flex",
+                alignItems: "center",
+                flexShrink: 0,
+                border: "1px solid var(--border-hairline)",
+                borderRadius: "var(--radius-sm)",
+                padding: 1,
+                background: "var(--bg-subtle)",
+              }}
+            >
+              <button
+                type="button"
+                data-testid="file-svg-tab-preview"
+                className={`ui-btn ui-btn-xs ${svgViewMode === "preview" ? "ui-btn-selected" : "ui-btn-ghost"}`}
+                style={{ height: 20, padding: "0 6px", border: "none" }}
+                onClick={() => setSvgViewMode("preview")}
+              >
+                <Eye size={11} />
+                <span>预览</span>
+              </button>
+              <button
+                type="button"
+                data-testid="file-svg-tab-source"
+                className={`ui-btn ui-btn-xs ${svgViewMode === "source" ? "ui-btn-selected" : "ui-btn-ghost"}`}
+                style={{ height: 20, padding: "0 6px", border: "none" }}
+                onClick={() => setSvgViewMode("source")}
+              >
+                <Code2 size={11} />
+                <span>源码</span>
+              </button>
+            </div>
+          )}
+
+          {/* Code / Markdown compact icon actions (Image controls live in the floating bottom pill!) */}
+          {isTextOrMdPreviewActive && (
+            <Tooltip content="在当前文件中查找" shortcut="⌘F">
+              <button
+                type="button"
+                data-testid="file-preview-find-btn"
+                className={`ui-btn ui-btn-xs ${findOpen ? "ui-btn-selected" : "ui-btn-ghost"}`}
+                aria-label="文件内查找"
+                style={{ width: 24, padding: 0 }}
+                onClick={() => {
+                  setFindOpen((v) => !v);
+                  window.setTimeout(() => findInputRef.current?.focus(), 20);
+                }}
+              >
+                <Search size={12} />
+              </button>
+            </Tooltip>
+          )}
+
+          {selectedFilePath && !isImagePreviewActive && (
+            <>
+              <Tooltip content={copiedPath ? "已复制路径" : fileLocality.isLocal ? "复制完整路径" : "复制远端路径"}>
+                <button
+                  type="button"
+                  data-testid={fileLocality.isLocal ? "file-copy-path-btn" : "file-copy-remote-path-btn"}
+                  className="ui-btn ui-btn-ghost ui-btn-xs"
+                  aria-label="复制文件路径"
+                  style={{ width: 24, padding: 0 }}
+                  onClick={() => void handleCopyPath()}
+                >
+                  {copiedPath ? <Check size={12} color="var(--status-ok)" /> : <Copy size={12} />}
+                </button>
+              </Tooltip>
+              {renderOpenInMenu(
+                fileLocality.isLocal ? "file-local-open-menu-trigger" : "file-remote-open-menu-trigger",
+                true,
+              )}
+            </>
+          )}
+
+          <Tooltip content="刷新">
+            <button
+              type="button"
+              className="ui-btn ui-btn-ghost ui-btn-xs"
+              onClick={handleRefresh}
+              aria-label="刷新文件"
+              style={{ width: 24, padding: 0 }}
+            >
+              <RefreshCw size={12} className={rootLoading || fileLoading ? "animate-spin" : ""} />
+            </button>
+          </Tooltip>
         </div>
-      )}
+      </div>
 
       {/* Main Split: Repo Tree (when bound) + Universal Previewer */}
       <div
@@ -2015,9 +2417,9 @@ export function InspectorFilesPane({
                   }
                 : selectedFilePath
                   ? {
-                      height: "32%",
-                      minHeight: 120,
-                      maxHeight: 240,
+                      height: "30%",
+                      minHeight: 112,
+                      maxHeight: 220,
                       borderBottom: "1px solid var(--border-hairline)",
                       flexShrink: 0,
                     }
@@ -2077,6 +2479,7 @@ export function InspectorFilesPane({
               display: "flex",
               flexDirection: "column",
               background: "var(--bg-surface)",
+              position: "relative",
             }}
           >
             {!selectedFilePath ? (
@@ -2096,7 +2499,7 @@ export function InspectorFilesPane({
               >
                 <FileCode2 size={22} style={{ opacity: 0.65 }} />
                 <div style={{ fontWeight: 600, color: "var(--text-primary)" }}>
-                  {hasRepoTree ? "点击左侧文件查看预览" : "点击对话中的文件链接即可在此预览"}
+                  {hasRepoTree ? "点击目录树文件查看预览" : "点击对话中的文件链接即可在此预览"}
                 </div>
                 <div style={{ fontSize: 12, lineHeight: 1.6, maxWidth: 320 }}>
                   支持 Markdown 渲染/源码切换、代码行号高亮（<code className="mono">#L12-L34</code>）、图片缩放与 PDF 内嵌预览；无需绑定 Git Worktree 也可使用。
@@ -2104,464 +2507,6 @@ export function InspectorFilesPane({
               </div>
             ) : (
               <>
-                {/* File Preview Action Header */}
-                <div
-                  data-testid="file-preview-header"
-                  style={{
-                    padding: "6px 10px",
-                    borderBottom: "1px solid var(--border-hairline)",
-                    background: "var(--bg-subtle)",
-                    display: "flex",
-                    alignItems: "center",
-                    justifyContent: "space-between",
-                    gap: "6px 8px",
-                    flexWrap: "wrap",
-                    flexShrink: 0,
-                  }}
-                >
-                  <div
-                    data-testid="file-preview-header-meta"
-                    style={{
-                      display: "flex",
-                      alignItems: "center",
-                      flexWrap: "wrap",
-                      gap: "4px 6px",
-                      minWidth: 0,
-                      maxWidth: "100%",
-                      flex: "1 1 220px",
-                      overflow: "hidden",
-                    }}
-                  >
-                    <span
-                      style={{
-                        display: "inline-flex",
-                        alignItems: "center",
-                        gap: 6,
-                        minWidth: 0,
-                        maxWidth: "100%",
-                        flex: "0 1 auto",
-                        overflow: "hidden",
-                      }}
-                    >
-                      <span style={{ display: "inline-flex", flexShrink: 0 }}>{fileIcon}</span>
-                      <span
-                        className="mono"
-                        title={displayFullPath}
-                        style={{
-                          fontSize: 11.5,
-                          fontWeight: 600,
-                          minWidth: 0,
-                          overflow: "hidden",
-                          textOverflow: "ellipsis",
-                          whiteSpace: "nowrap",
-                        }}
-                      >
-                        {preview?.name ?? getPathBasename(displayFullPath)}
-                      </span>
-                    </span>
-                    <span
-                      data-testid="file-locality-badge"
-                      data-locality={fileLocality.isLocal ? "local" : "remote"}
-                      className={`ui-badge ${fileLocality.isLocal ? "ui-badge-ok" : "ui-badge-accent"}`}
-                      style={{
-                        fontSize: 10.5,
-                        flexShrink: 0,
-                        whiteSpace: "nowrap",
-                        display: "inline-flex",
-                        alignItems: "center",
-                        gap: 3,
-                      }}
-                      title={
-                        fileLocality.isLocal
-                          ? "本机文件：可直接在本地编辑器修改"
-                          : `远端节点文件 (${fileLocality.nodeName})：本地临时副本仅只读`
-                      }
-                    >
-                      {fileLocality.isLocal ? <Laptop size={10} /> : <Server size={10} />}
-                      <span>{fileLocality.badgeLabel}</span>
-                    </span>
-                    {preview && (
-                      <span className="ui-badge mono" style={{ fontSize: 10.5, flexShrink: 0, whiteSpace: "nowrap" }}>
-                        {formatByteSize(preview.size)}
-                      </span>
-                    )}
-                    {preview && (preview.kind === "text" || preview.kind === "markdown") && (
-                      <span
-                        data-testid="file-preview-line-count-badge"
-                        className="ui-badge mono"
-                        style={{ fontSize: 10.5, flexShrink: 0, whiteSpace: "nowrap" }}
-                      >
-                        {codeLines.length} 行
-                      </span>
-                    )}
-                    {preview?.kind === "image" && imageDims && (
-                      <span className="ui-badge mono" style={{ fontSize: 10.5, flexShrink: 0, whiteSpace: "nowrap" }}>
-                        {imageDims.width} × {imageDims.height}
-                      </span>
-                    )}
-                    {effectiveHighlight && (
-                      <span className="ui-badge ui-badge-accent mono" style={{ fontSize: 10.5, flexShrink: 0, whiteSpace: "nowrap" }}>
-                        {effectiveHighlight.startLine === effectiveHighlight.endLine
-                          ? `L${effectiveHighlight.startLine}`
-                          : `L${effectiveHighlight.startLine}-L${effectiveHighlight.endLine}`}
-                      </span>
-                    )}
-                  </div>
-
-                  <div
-                    data-testid="file-preview-header-actions"
-                    style={{
-                      display: "flex",
-                      alignItems: "center",
-                      gap: 4,
-                      flexWrap: "wrap",
-                      minWidth: 0,
-                      maxWidth: "100%",
-                    }}
-                  >
-                    {/* Compact Quote Line Range to Active Chat Composer */}
-                    {effectiveHighlight &&
-                      preview &&
-                      (preview.kind === "text" ||
-                        (preview.kind === "markdown" && markdownMode === "source")) && (
-                        <button
-                          type="button"
-                          data-testid="file-preview-quote-btn"
-                          className="ui-btn ui-btn-primary ui-btn-xs"
-                          onClick={handleQuoteSelectionToChat}
-                          title="将所选行范围作为 @path#Lstart-Lend 插入当前对话输入框"
-                          style={{ flexShrink: 0, whiteSpace: "nowrap" }}
-                        >
-                          <MessageSquarePlus size={11} />
-                          <span>
-                            {effectiveHighlight.startLine === effectiveHighlight.endLine
-                              ? `引用 #L${effectiveHighlight.startLine} 到对话`
-                              : `引用 #L${effectiveHighlight.startLine}-L${effectiveHighlight.endLine} 到对话`}
-                          </span>
-                        </button>
-                      )}
-
-                    {/* Markdown Rendered / Source Toggle */}
-                    {preview?.kind === "markdown" && (
-                      <div
-                        role="group"
-                        aria-label="Markdown 预览模式"
-                        data-testid="markdown-view-toggle"
-                        style={{
-                          display: "inline-flex",
-                          alignItems: "center",
-                          flexShrink: 0,
-                          whiteSpace: "nowrap",
-                          border: "1px solid var(--border-hairline)",
-                          borderRadius: "var(--radius-sm)",
-                          overflow: "hidden",
-                        }}
-                      >
-                        <button
-                          type="button"
-                          className={`ui-btn ui-btn-xs ${markdownMode === "rendered" ? "ui-btn-primary" : "ui-btn-ghost"}`}
-                          style={{ border: "none", borderRadius: 0, height: 22, flexShrink: 0, whiteSpace: "nowrap" }}
-                          onClick={() => setMarkdownMode("rendered")}
-                        >
-                          <Eye size={11} />
-                          <span>渲染预览</span>
-                        </button>
-                        <button
-                          type="button"
-                          className={`ui-btn ui-btn-xs ${markdownMode === "source" ? "ui-btn-primary" : "ui-btn-ghost"}`}
-                          style={{ border: "none", borderRadius: 0, height: 22, flexShrink: 0, whiteSpace: "nowrap" }}
-                          onClick={() => setMarkdownMode("source")}
-                        >
-                          <Code2 size={11} />
-                          <span>源码</span>
-                        </button>
-                      </div>
-                    )}
-
-                    {/* SVG Preview / Source Toggle & Backdrop Switcher */}
-                    {preview?.kind === "image" && isSvgFile && (
-                      <>
-                        <div
-                          role="group"
-                          aria-label="SVG 预览模式"
-                          data-testid="file-svg-view-toggle"
-                          style={{
-                            display: "inline-flex",
-                            alignItems: "center",
-                            flexShrink: 0,
-                            whiteSpace: "nowrap",
-                            border: "1px solid var(--border-hairline)",
-                            borderRadius: "var(--radius-sm)",
-                            overflow: "hidden",
-                          }}
-                        >
-                          <button
-                            type="button"
-                            data-testid="file-svg-tab-preview"
-                            className={`ui-btn ui-btn-xs ${svgViewMode === "preview" ? "ui-btn-primary" : "ui-btn-ghost"}`}
-                            style={{ border: "none", borderRadius: 0, height: 22, flexShrink: 0, whiteSpace: "nowrap" }}
-                            onClick={() => setSvgViewMode("preview")}
-                          >
-                            <Eye size={11} />
-                            <span>预览</span>
-                          </button>
-                          <button
-                            type="button"
-                            data-testid="file-svg-tab-source"
-                            className={`ui-btn ui-btn-xs ${svgViewMode === "source" ? "ui-btn-primary" : "ui-btn-ghost"}`}
-                            style={{ border: "none", borderRadius: 0, height: 22, flexShrink: 0, whiteSpace: "nowrap" }}
-                            onClick={() => setSvgViewMode("source")}
-                          >
-                            <Code2 size={11} />
-                            <span>源码</span>
-                          </button>
-                        </div>
-
-                        {svgViewMode === "preview" && (
-                          <div className="nous-svg-backdrop-group" role="group" aria-label="SVG 画布背景">
-                            <button
-                              type="button"
-                              className="nous-svg-bg-btn"
-                              data-active={svgBackdrop === "checkerboard" ? "true" : "false"}
-                              data-testid="file-svg-bg-checkerboard"
-                              title="透明棋盘格"
-                              aria-label="透明棋盘格"
-                              onClick={() => setSvgBackdrop("checkerboard")}
-                            >
-                              <Grid2x2 size={11} />
-                            </button>
-                            <button
-                              type="button"
-                              className="nous-svg-bg-btn"
-                              data-active={svgBackdrop === "light" ? "true" : "false"}
-                              data-testid="file-svg-bg-light"
-                              title="浅色背景"
-                              aria-label="浅色背景"
-                              onClick={() => setSvgBackdrop("light")}
-                            >
-                              <Sun size={11} />
-                            </button>
-                            <button
-                              type="button"
-                              className="nous-svg-bg-btn"
-                              data-active={svgBackdrop === "dark" ? "true" : "false"}
-                              data-testid="file-svg-bg-dark"
-                              title="深色背景"
-                              aria-label="深色背景"
-                              onClick={() => setSvgBackdrop("dark")}
-                            >
-                              <Moon size={11} />
-                            </button>
-                          </div>
-                        )}
-                      </>
-                    )}
-
-                    {/* Image Zoom Controls */}
-                    {preview?.kind === "image" && rawBlobUrl && (!isSvgFile || svgViewMode === "preview") && (
-                      <div style={{ display: "inline-flex", alignItems: "center", gap: 2 }}>
-                        <button
-                          type="button"
-                          className="ui-btn ui-btn-ghost ui-btn-xs"
-                          onClick={() => stepImageZoom(-1)}
-                          title="缩小"
-                          aria-label="缩小"
-                        >
-                          <ZoomOut size={12} />
-                        </button>
-                        <button
-                          type="button"
-                          className="ui-btn ui-btn-ghost ui-btn-xs mono"
-                          onClick={() => setImageZoomPct((z) => (z === "fit" ? 100 : "fit"))}
-                          title="切换适应窗口 / 100%"
-                        >
-                          {imageZoomPct === "fit" ? "适应" : `${imageZoomPct}%`}
-                        </button>
-                        <button
-                          type="button"
-                          className="ui-btn ui-btn-ghost ui-btn-xs"
-                          onClick={() => stepImageZoom(1)}
-                          title="放大"
-                          aria-label="放大"
-                        >
-                          <ZoomIn size={12} />
-                        </button>
-                        <button
-                          type="button"
-                          className="ui-btn ui-btn-ghost ui-btn-xs"
-                          onClick={() => setImageZoomPct("fit")}
-                          title="适应画布"
-                          aria-label="适应画布"
-                        >
-                          <Maximize size={11} />
-                        </button>
-                      </div>
-                    )}
-
-                    {fileLocality.isLocal ? (
-                      <>
-                        <button
-                          type="button"
-                          className="ui-btn ui-btn-ghost ui-btn-xs"
-                          onClick={() => void handleCopyPath()}
-                          title="复制完整路径"
-                        >
-                          {copiedPath ? <Check size={12} /> : <Copy size={12} />}
-                          <span>{copiedPath ? "已复制" : "复制路径"}</span>
-                        </button>
-                        <button
-                          type="button"
-                          data-testid="file-open-local-vscode-btn"
-                          className="ui-btn ui-btn-ghost ui-btn-xs"
-                          disabled={openingApp !== null}
-                          onClick={() => void handleOpenExternalApp("vscode")}
-                          title="在 VS Code 中打开本机文件"
-                        >
-                          {openingApp === "vscode" ? (
-                            <Loader2 size={11} className="animate-spin" />
-                          ) : (
-                            <Code2 size={11} />
-                          )}
-                          <span>在 VS Code 中打开</span>
-                        </button>
-                        <button
-                          type="button"
-                          data-testid="file-open-local-default-btn"
-                          className="ui-btn ui-btn-ghost ui-btn-xs"
-                          disabled={openingApp !== null}
-                          onClick={() => void handleOpenExternalApp("default")}
-                          title="使用系统默认应用打开本机文件"
-                        >
-                          {openingApp === "default" ? (
-                            <Loader2 size={11} className="animate-spin" />
-                          ) : (
-                            <ExternalLink size={11} />
-                          )}
-                          <span>系统默认打开</span>
-                        </button>
-                      </>
-                    ) : (
-                      <>
-                        <button
-                          type="button"
-                          data-testid="file-copy-remote-path-btn"
-                          className="ui-btn ui-btn-ghost ui-btn-xs"
-                          onClick={() => void handleCopyPath()}
-                          title="复制远端文件完整路径"
-                        >
-                          {copiedPath ? <Check size={12} /> : <Copy size={12} />}
-                          <span>{copiedPath ? "已复制" : "复制远端路径"}</span>
-                        </button>
-                        <DropdownMenu.Root>
-                          <DropdownMenu.Trigger asChild>
-                            <button
-                              type="button"
-                              data-testid="file-remote-open-menu-trigger"
-                              className="ui-btn ui-btn-ghost ui-btn-xs"
-                              disabled={openingApp !== null}
-                              title="远端文件外部打开选项"
-                            >
-                              {openingApp !== null ? (
-                                <Loader2 size={11} className="animate-spin" />
-                              ) : (
-                                <ExternalLink size={11} />
-                              )}
-                              <span>打开方式</span>
-                              <ChevronDown size={11} />
-                            </button>
-                          </DropdownMenu.Trigger>
-                          <DropdownMenu.Portal>
-                            <DropdownMenu.Content
-                              align="end"
-                              sideOffset={4}
-                              data-testid="file-remote-open-menu"
-                              style={{
-                                zIndex: 1200,
-                                minWidth: 264,
-                                padding: 4,
-                                borderRadius: "var(--radius-md)",
-                                background: "var(--bg-surface)",
-                                border: "1px solid var(--border-strong)",
-                                boxShadow: "var(--shadow-md)",
-                                display: "flex",
-                                flexDirection: "column",
-                                gap: 2,
-                              }}
-                            >
-                              <DropdownMenu.Item
-                                data-testid="file-open-vscode-remote-ssh"
-                                onSelect={() => void handleOpenVscodeRemoteSsh()}
-                                style={{
-                                  padding: "7px 9px",
-                                  borderRadius: "var(--radius-sm)",
-                                  cursor: "pointer",
-                                  outline: "none",
-                                  display: "flex",
-                                  flexDirection: "column",
-                                  gap: 2,
-                                }}
-                              >
-                                <span style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 12, fontWeight: 600, color: "var(--text-primary)" }}>
-                                  <Code2 size={12} color="var(--accent-primary)" />
-                                  <span>在 VS Code Remote-SSH 中打开</span>
-                                </span>
-                                <span style={{ fontSize: 11, color: "var(--text-muted)", paddingLeft: 18 }}>
-                                  {configuredSshHost
-                                    ? `直连远端主机 ${configuredSshHost} 编辑原文件`
-                                    : "需先在设置中为该节点配置 SSH Host 别名"}
-                                </span>
-                              </DropdownMenu.Item>
-                              <DropdownMenu.Separator
-                                style={{
-                                  height: 1,
-                                  background: "var(--border-hairline)",
-                                  margin: "2px 4px",
-                                }}
-                              />
-                              <DropdownMenu.Item
-                                data-testid="file-download-readonly-temp-copy"
-                                onSelect={() => void handleDownloadReadOnlyTempCopy()}
-                                style={{
-                                  padding: "7px 9px",
-                                  borderRadius: "var(--radius-sm)",
-                                  cursor: "pointer",
-                                  outline: "none",
-                                  display: "flex",
-                                  flexDirection: "column",
-                                  gap: 2,
-                                }}
-                              >
-                                <span style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 12, fontWeight: 600, color: "var(--text-primary)" }}>
-                                  <Download size={12} />
-                                  <span>下载临时只读副本到本地打开</span>
-                                </span>
-                                <span style={{ fontSize: 11, color: "var(--status-warn)", paddingLeft: 18 }}>
-                                  仅本地只读快照，修改不会同步回远端节点
-                                </span>
-                              </DropdownMenu.Item>
-                            </DropdownMenu.Content>
-                          </DropdownMenu.Portal>
-                        </DropdownMenu.Root>
-                      </>
-                    )}
-                    <button
-                      type="button"
-                      className="ui-btn ui-btn-ghost ui-btn-xs"
-                      onClick={() => {
-                        setSelectedFilePath(null);
-                        setPreview(null);
-                        setFileError(null);
-                        setHighlightRange(null);
-                        clearRawBlob();
-                        setTreeCollapsed(false);
-                      }}
-                      title="关闭预览"
-                      aria-label="关闭预览"
-                    >
-                      <X size={12} />
-                    </button>
-                  </div>
-                </div>
 
                 {/* Truncated File Banner */}
                 {preview?.truncated && (preview.kind === "text" || preview.kind === "markdown") && (
@@ -2799,62 +2744,185 @@ export function InspectorFilesPane({
                     </div>
                   ) : preview?.kind === "image" ? (
                     <div
-                      data-testid="file-preview-image-container"
-                      className={isSvgFile ? "nous-svg-backdrop-surface" : undefined}
-                      data-svg-backdrop={isSvgFile ? svgBackdrop : undefined}
                       style={{
                         flex: 1,
                         minHeight: 0,
-                        overflow: "auto",
+                        position: "relative",
                         display: "flex",
-                        alignItems: "flex-start",
-                        justifyContent: "flex-start",
-                        padding: 16,
+                        flexDirection: "column",
+                        overflow: "hidden",
+                        background: "var(--bg-subtle)",
                       }}
                     >
-                      {rawLoading && !rawBlobUrl ? (
-                        <div style={{ margin: "auto", display: "inline-flex", alignItems: "center", gap: 6, color: "var(--text-muted)", fontSize: 12 }}>
-                          <Loader2 size={14} className="animate-spin" />
-                          <span>正在加载图片...</span>
-                        </div>
-                      ) : rawError ? (
-                        <div style={{ margin: "auto", color: "var(--status-danger)", fontSize: 12 }}>{rawError}</div>
-                      ) : rawBlobUrl ? (
-                        <img
-                          src={rawBlobUrl}
-                          alt={preview.name}
-                          onLoad={(e) => {
-                            setImageDims({
-                              width: e.currentTarget.naturalWidth,
-                              height: e.currentTarget.naturalHeight,
-                            });
-                          }}
-                          style={
+                      <div
+                        ref={imageStageRef}
+                        data-testid="file-preview-image-container"
+                        className={activeImageCheckerboard ? "nous-svg-backdrop-surface" : undefined}
+                        data-svg-backdrop={
+                          isSvgFile
+                            ? svgBackdrop
+                            : activeImageCheckerboard
+                              ? "checkerboard"
+                              : undefined
+                        }
+                        onWheel={handleImageWheel}
+                        onPointerDown={handleImagePointerDown}
+                        onPointerMove={handleImagePointerMove}
+                        onPointerUp={handleImagePointerEnd}
+                        onPointerCancel={handleImagePointerEnd}
+                        style={{
+                          flex: 1,
+                          minHeight: 0,
+                          overflow: "auto",
+                          display: "flex",
+                          alignItems: "flex-start",
+                          justifyContent: "flex-start",
+                          padding: "16px 16px 64px",
+                          cursor:
                             imageZoomPct === "fit"
-                              ? {
-                                  margin: "auto",
-                                  flexShrink: 0,
-                                  display: "block",
-                                  maxWidth: "100%",
-                                  maxHeight: "100%",
-                                  objectFit: "contain",
-                                  borderRadius: "var(--radius-sm)",
-                                  boxShadow: "var(--shadow-sm)",
-                                }
-                              : {
-                                  margin: "auto",
-                                  flexShrink: 0,
-                                  display: "block",
-                                  width: imageDims
-                                    ? `${Math.round((imageDims.width * imageZoomPct) / 100)}px`
-                                    : `${imageZoomPct}%`,
-                                  height: "auto",
-                                  borderRadius: "var(--radius-sm)",
-                                  boxShadow: "var(--shadow-sm)",
-                                }
-                          }
-                        />
-                      ) : null}
+                              ? "default"
+                              : isPanningImage
+                                ? "grabbing"
+                                : "grab",
+                          userSelect: isPanningImage ? "none" : undefined,
+                        }}
+                      >
+                        {rawLoading && !rawBlobUrl ? (
+                          <div style={{ margin: "auto", display: "inline-flex", alignItems: "center", gap: 6, color: "var(--text-muted)", fontSize: 12 }}>
+                            <Loader2 size={14} className="animate-spin" />
+                            <span>正在加载图片...</span>
+                          </div>
+                        ) : rawError ? (
+                          <div style={{ margin: "auto", color: "var(--status-danger)", fontSize: 12 }}>{rawError}</div>
+                        ) : rawBlobUrl ? (
+                          <img
+                            src={rawBlobUrl}
+                            alt={preview.name}
+                            draggable={false}
+                            onLoad={(e) => {
+                              setImageDims({
+                                width: e.currentTarget.naturalWidth,
+                                height: e.currentTarget.naturalHeight,
+                              });
+                            }}
+                            style={
+                              imageZoomPct === "fit"
+                                ? {
+                                    margin: "auto",
+                                    flexShrink: 0,
+                                    display: "block",
+                                    maxWidth: "100%",
+                                    maxHeight: "100%",
+                                    objectFit: "contain",
+                                    borderRadius: "var(--radius-sm)",
+                                    boxShadow: "var(--shadow-sm)",
+                                  }
+                                : {
+                                    margin: "auto",
+                                    flexShrink: 0,
+                                    display: "block",
+                                    width: imageDims
+                                      ? `${Math.round((imageDims.width * imageZoomPct) / 100)}px`
+                                      : `${imageZoomPct}%`,
+                                    height: "auto",
+                                    borderRadius: "var(--radius-sm)",
+                                    boxShadow: "var(--shadow-sm)",
+                                  }
+                            }
+                          />
+                        ) : null}
+                      </div>
+
+                      {/* Floating Translucent Bottom Pill Overlay (macOS Preview / Figma style) */}
+                      {rawBlobUrl && (
+                        <div
+                          data-testid="file-image-floating-toolbar"
+                          className="v2-image-floating-pill"
+                          onPointerDown={(e) => e.stopPropagation()}
+                        >
+                          <Tooltip content="缩小">
+                            <button
+                              type="button"
+                              className="ui-btn ui-btn-ghost ui-btn-xs"
+                              onClick={() => stepImageZoom(-1)}
+                              aria-label="缩小"
+                              style={{ width: 24, padding: 0 }}
+                            >
+                              <ZoomOut size={12.5} />
+                            </button>
+                          </Tooltip>
+                          <Tooltip content="切换适应画布 / 100%">
+                            <button
+                              type="button"
+                              data-testid="file-image-zoom-reset-btn"
+                              className="ui-btn ui-btn-ghost ui-btn-xs mono"
+                              onClick={() => setImageZoomPct((z) => (z === "fit" ? 100 : "fit"))}
+                              style={{ minWidth: 42, padding: "0 5px", whiteSpace: "nowrap" }}
+                            >
+                              {imageZoomPct === "fit" ? "适应" : `${imageZoomPct}%`}
+                            </button>
+                          </Tooltip>
+                          <Tooltip content="放大">
+                            <button
+                              type="button"
+                              className="ui-btn ui-btn-ghost ui-btn-xs"
+                              onClick={() => stepImageZoom(1)}
+                              aria-label="放大"
+                              style={{ width: 24, padding: 0 }}
+                            >
+                              <ZoomIn size={12.5} />
+                            </button>
+                          </Tooltip>
+
+                          <span className="v2-floating-pill-divider" aria-hidden="true" />
+
+                          <Tooltip content="切换透明棋盘格背景">
+                            <button
+                              type="button"
+                              data-testid="file-svg-bg-checkerboard"
+                              className={`ui-btn ui-btn-xs ${activeImageCheckerboard ? "ui-btn-selected" : "ui-btn-ghost"}`}
+                              onClick={toggleImageCheckerboard}
+                              aria-label="棋盘格背景"
+                              style={{ width: 24, padding: 0 }}
+                            >
+                              <Grid2x2 size={12} />
+                            </button>
+                          </Tooltip>
+
+                          <Tooltip content={copiedPath ? "已复制路径" : "复制路径"}>
+                            <button
+                              type="button"
+                              data-testid={fileLocality.isLocal ? "file-copy-path-btn" : "file-copy-remote-path-btn"}
+                              className="ui-btn ui-btn-ghost ui-btn-xs"
+                              onClick={() => void handleCopyPath()}
+                              aria-label="复制路径"
+                              style={{ width: 24, padding: 0 }}
+                            >
+                              {copiedPath ? <Check size={12} color="var(--status-ok)" /> : <Copy size={12} />}
+                            </button>
+                          </Tooltip>
+
+                          {renderOpenInMenu(
+                            fileLocality.isLocal ? "file-local-open-menu-trigger" : "file-remote-open-menu-trigger",
+                            true,
+                          )}
+
+                          <span className="v2-floating-pill-divider" aria-hidden="true" />
+
+                          <Tooltip content="全屏灯箱查看">
+                            <button
+                              type="button"
+                              data-testid="file-image-lightbox-btn"
+                              className="ui-btn ui-btn-ghost ui-btn-xs"
+                              onClick={() => setImageLightboxOpen(true)}
+                              aria-label="全屏灯箱"
+                              style={{ width: 24, padding: 0 }}
+                            >
+                              <Maximize size={12} />
+                            </button>
+                          </Tooltip>
+                        </div>
+                      )}
                     </div>
                   ) : preview?.kind === "pdf" ? (
                     <div
@@ -2996,11 +3064,125 @@ export function InspectorFilesPane({
                     renderSourceLinesTable()
                   ) : null}
                 </div>
+
+                {/* Floating Quote-to-Chat Pill when source lines are selected */}
+                {effectiveHighlight &&
+                  preview &&
+                  (preview.kind === "text" ||
+                    (preview.kind === "markdown" && markdownMode === "source")) && (
+                    <div
+                      style={{
+                        position: "absolute",
+                        bottom: 14,
+                        right: 16,
+                        zIndex: 12,
+                      }}
+                    >
+                      <button
+                        type="button"
+                        data-testid="file-preview-quote-btn"
+                        className="ui-btn ui-btn-primary ui-btn-xs"
+                        onClick={handleQuoteSelectionToChat}
+                        title="将所选行范围作为 @path#Lstart-Lend 插入当前对话输入框"
+                        style={{
+                          height: 28,
+                          padding: "0 11px",
+                          borderRadius: 999,
+                          boxShadow: "var(--shadow-md)",
+                          whiteSpace: "nowrap",
+                        }}
+                      >
+                        <MessageSquarePlus size={12} />
+                        <span>
+                          {effectiveHighlight.startLine === effectiveHighlight.endLine
+                            ? `引用 #L${effectiveHighlight.startLine} 到对话`
+                            : `引用 #L${effectiveHighlight.startLine}-L${effectiveHighlight.endLine} 到对话`}
+                        </span>
+                      </button>
+                    </div>
+                  )}
               </>
             )}
           </div>
         )}
       </div>
+
+      {/* Fullscreen Image Lightbox */}
+      {imageLightboxOpen &&
+        rawBlobUrl &&
+        preview?.kind === "image" &&
+        typeof document !== "undefined" &&
+        createPortal(
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label={`图片全屏预览: ${preview.name}`}
+            data-testid="file-image-lightbox"
+            onClick={() => setImageLightboxOpen(false)}
+            style={{
+              position: "fixed",
+              inset: 0,
+              zIndex: "var(--z-lightbox, 1200)" as unknown as number,
+              background: "rgba(9, 10, 13, 0.86)",
+              backdropFilter: "blur(8px)",
+              display: "flex",
+              flexDirection: "column",
+              alignItems: "center",
+              justifyContent: "center",
+              padding: 28,
+            }}
+          >
+            <div
+              onClick={(e) => e.stopPropagation()}
+              style={{
+                position: "fixed",
+                top: 16,
+                right: 18,
+                display: "inline-flex",
+                alignItems: "center",
+                gap: 6,
+              }}
+            >
+              <span
+                className="mono"
+                style={{
+                  fontSize: 12,
+                  color: "#e2e8f0",
+                  padding: "4px 10px",
+                  borderRadius: 999,
+                  background: "rgba(255,255,255,0.1)",
+                }}
+              >
+                {preview.name}
+                {imageDims ? ` · ${imageDims.width}×${imageDims.height}` : ""}
+              </span>
+              <button
+                type="button"
+                data-testid="file-image-lightbox-close"
+                className="ui-btn ui-btn-xs"
+                onClick={() => setImageLightboxOpen(false)}
+                aria-label="关闭全屏灯箱"
+                style={{ borderRadius: 999 }}
+              >
+                <X size={13} />
+                <span>关闭</span>
+              </button>
+            </div>
+            <img
+              src={rawBlobUrl}
+              alt={preview.name}
+              onClick={(e) => e.stopPropagation()}
+              style={{
+                maxWidth: "92vw",
+                maxHeight: "86vh",
+                objectFit: "contain",
+                borderRadius: "var(--radius-md)",
+                boxShadow: "var(--shadow-float)",
+              }}
+            />
+          </div>,
+          document.body,
+        )}
     </div>
   );
 }

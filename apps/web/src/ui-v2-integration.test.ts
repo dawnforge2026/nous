@@ -470,20 +470,17 @@ describe("UI v2 Wave 1 Cross-Track Integration", () => {
         }),
       );
       expect(inspectorHtml).toContain('data-testid="inspector-tablist"');
+      expect(inspectorHtml).toContain('data-testid="inspector-tab-files"');
+      expect(inspectorHtml).toContain('data-testid="inspector-tab-web"');
       expect(inspectorHtml).toContain('data-testid="inspector-tab-diff"');
-      expect(inspectorHtml).toContain('data-testid="inspector-tab-child"');
-      expect(inspectorHtml).toContain('data-testid="inspector-tab-preview"');
+      expect(inspectorHtml).toContain('data-testid="inspector-tab-sidechat"');
+      expect(inspectorHtml).toContain('data-testid="inspector-tab-deliverables"');
+      expect(inspectorHtml).toContain('data-testid="inspector-more-tabs-trigger"');
       expect(inspectorHtml).not.toContain('data-testid="inspector-tab-terminal"');
-      expect(inspectorHtml).toContain('data-testid="inspector-tab-schedule"');
-      expect(inspectorHtml).toContain('data-testid="inspector-info-toggle"');
+      expect(inspectorHtml).not.toContain('data-testid="inspector-preview-subbar"');
 
-      if (tab === "files" || tab === "web") {
-        expect(inspectorHtml).toContain('data-testid="inspector-preview-subbar"');
-        expect(inspectorHtml).toContain('data-testid="inspector-preview-sub-files"');
-        expect(inspectorHtml).toContain('data-testid="inspector-preview-sub-web"');
-      }
-      if (tab === "info" || tab === "terminal") {
-        expect(inspectorHtml).toContain('aria-pressed="true"');
+      if (tab === "info" || tab === "terminal" || tab === "child" || tab === "schedule") {
+        expect(inspectorHtml).toContain('data-testid="inspector-more-tabs-trigger" data-active="true"');
       }
     }
   });

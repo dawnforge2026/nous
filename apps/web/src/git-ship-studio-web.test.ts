@@ -138,7 +138,8 @@ describe("@nous/web Git Ship Studio & Live Header Git/PR Pill", () => {
       ),
     ).toEqual(["feat/git-ship-studio", "main", "feat/a"]);
 
-    const html = renderToStaticMarkup(
+    // Collapsed by default as a 36px sticky bottom dock
+    const collapsedHtml = renderToStaticMarkup(
       createElement(
         ConfirmProvider,
         null,
@@ -156,7 +157,33 @@ describe("@nous/web Git Ship Studio & Live Header Git/PR Pill", () => {
         }),
       ),
     );
+    expect(collapsedHtml).toContain('data-testid="git-ship-bar"');
+    expect(collapsedHtml).toContain('data-expanded="false"');
+    expect(collapsedHtml).toContain("展开 Commit / Push");
+    expect(collapsedHtml).not.toContain('data-testid="git-ship-commit-input"');
+
+    // Expanded drawer renders commit, stage-all, single bot draft button, and push controls
+    const html = renderToStaticMarkup(
+      createElement(
+        ConfirmProvider,
+        null,
+        createElement(InspectorGitShipBar, {
+          hubUrl: "http://127.0.0.1:8787",
+          nodeId: "node_1",
+          worktreePath: "/workspaces/wt/ship-studio",
+          sessionId: "sess_ship_1",
+          repoName: "nous",
+          branchName: "feat/git-ship-studio",
+          baseRef: "main",
+          worktreeStatus: SAMPLE_STATUS,
+          availableBranches: SAMPLE_STATUS.availableBaseRefs,
+          defaultExpanded: true,
+          onGitMutated: () => undefined,
+        }),
+      ),
+    );
     expect(html).toContain('data-testid="git-ship-bar"');
+    expect(html).toContain('data-expanded="true"');
     expect(html).toContain('data-testid="git-ship-commit-input"');
     expect(html).toContain('data-testid="git-ship-stage-all-checkbox"');
     expect(html).toContain('data-testid="git-ship-draft-btn"');
@@ -164,7 +191,6 @@ describe("@nous/web Git Ship Studio & Live Header Git/PR Pill", () => {
     expect(html).toContain('data-testid="git-ship-commit-btn"');
     expect(html).toContain('data-testid="git-ship-push-btn"');
     expect(html).toContain("Push ↑2");
-    expect(html).toContain('data-testid="git-ship-branch-btn"');
   });
 
   it("renders per-file Discard button with aria-label in DiffViewerPanel and embeds Ship Bar in InspectorDiffPane", () => {

@@ -958,7 +958,8 @@ export function DiffViewerPanel({
     await onRollback();
   }
 
-  const reviewActionBar = reviewEnabled ? (
+  const reviewActionBar =
+    reviewEnabled && reviewComments.length > 0 ? (
     <div
       className="nous-diff-review-toolbar"
       data-testid="diff-review-toolbar"
@@ -1264,74 +1265,102 @@ export function DiffViewerPanel({
         </div>
       )}
 
-      {/* Toolbar */}
+      {/* Toolbar (Row B: 36px single-line Craft 3.0) */}
       <div
+        data-testid="diff-viewer-toolbar"
         style={{
           display: "flex",
           alignItems: "center",
           justifyContent: "space-between",
-          gap: 8,
-          padding: "8px 12px",
+          gap: 6,
+          height: "var(--inspector-diff-row-b-height, 36px)",
+          minHeight: "var(--inspector-diff-row-b-height, 36px)",
+          padding: "0 var(--inspector-bar-pad-x, 10px)",
           borderBottom: "1px solid var(--border-hairline)",
-          flexWrap: "wrap",
+          background: "var(--bg-surface)",
+          flexWrap: "nowrap",
+          overflow: "hidden",
           flexShrink: 0,
         }}
       >
-        <div style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12, flexWrap: "wrap" }}>
-          <span style={{ fontWeight: 600 }}>{files.length} 个文件</span>
-          <span className="mono" style={{ color: "var(--status-ok)", fontWeight: 600 }}>
+        <div
+          style={{
+            display: "flex",
+            alignItems: "center",
+            gap: 6,
+            fontSize: 11.5,
+            minWidth: 0,
+            overflow: "hidden",
+            whiteSpace: "nowrap",
+          }}
+        >
+          <span style={{ fontWeight: 600, flexShrink: 0 }}>{files.length} 文件</span>
+          <span className="mono" style={{ color: "var(--status-ok)", fontWeight: 600, flexShrink: 0 }}>
             +{totals.additions}
           </span>
-          <span className="mono" style={{ color: "var(--status-danger)", fontWeight: 600 }}>
+          <span className="mono" style={{ color: "var(--status-danger)", fontWeight: 600, flexShrink: 0 }}>
             -{totals.deletions}
           </span>
           {shortMergeBase && (
             <span
               className="ui-badge mono"
               title={`三点对比基准${baseRefLabel ? ` (${baseRefLabel})` : ""} merge-base: ${mergeBaseOid}`}
-              style={{ fontSize: 11 }}
+              style={{
+                fontSize: 10.5,
+                maxWidth: 130,
+                overflow: "hidden",
+                textOverflow: "ellipsis",
+                flexShrink: 1,
+              }}
             >
-              <GitCommitHorizontal size={11} />
-              <span>{baseRefLabel ? `${baseRefLabel} · ${shortMergeBase}` : `base ${shortMergeBase}`}</span>
+              <GitCommitHorizontal size={10.5} style={{ flexShrink: 0 }} />
+              <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>
+                {baseRefLabel ? `${baseRefLabel} · ${shortMergeBase}` : `base ${shortMergeBase}`}
+              </span>
             </span>
           )}
           {showInlineRefreshSpinner && (
             <Loader2
               size={12}
               className="animate-spin"
-              style={{ color: "var(--text-muted)" }}
+              style={{ color: "var(--text-muted)", flexShrink: 0 }}
               aria-label="后台刷新 Diff 中"
             />
           )}
         </div>
 
-        <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 3, flexShrink: 0, flexWrap: "nowrap" }}>
           {files.length > 1 && (
             <>
               <button
                 type="button"
-                className={`ui-btn ui-btn-xs ${fileListOpen ? "ui-btn-primary" : ""}`}
+                data-testid="diff-toggle-filelist-btn"
+                className={`ui-btn ui-btn-xs ${fileListOpen ? "ui-btn-selected" : "ui-btn-ghost"}`}
                 onClick={() => setFileListOpen((v) => !v)}
                 title="展开或收起变更文件目录"
+                aria-label="文件列表"
               >
                 <ListTree size={12} />
-                <span>文件列表</span>
+                <span>列表</span>
               </button>
               <button
                 type="button"
                 className="ui-btn ui-btn-ghost ui-btn-xs"
                 onClick={() => void handleExpandAll(!allExpanded)}
+                title={allExpanded ? "全部折叠" : "全部展开"}
               >
-                {allExpanded ? "全部折叠" : "全部展开"}
+                {allExpanded ? "折叠" : "展开"}
               </button>
             </>
           )}
 
           <button
             type="button"
-            className={`ui-btn ui-btn-xs ${wrapLines ? "ui-btn-ok" : ""}`}
+            data-testid="diff-toggle-wrap-btn"
+            className={`ui-btn ui-btn-xs ${wrapLines ? "ui-btn-selected" : "ui-btn-ghost"}`}
             onClick={() => setWrapLines((v) => !v)}
             title={wrapLines ? "关闭 Diff 自动换行" : "开启 Diff 自动换行"}
+            aria-label="换行"
           >
             <WrapText size={12} />
             <span>换行</span>
@@ -1339,12 +1368,14 @@ export function DiffViewerPanel({
 
           <button
             type="button"
-            className="ui-btn ui-btn-xs"
+            data-testid="diff-toggle-split-btn"
+            className={`ui-btn ui-btn-xs ${splitMode ? "ui-btn-selected" : "ui-btn-ghost"}`}
             onClick={() => setSplitMode((v) => !v)}
             title="切换并排 / 统一视图"
+            aria-label={splitMode ? "统一视图" : "并排视图"}
           >
-            {splitMode ? <Rows2 size={13} /> : <Columns2 size={13} />}
-            <span>{splitMode ? "统一视图" : "并排视图"}</span>
+            {splitMode ? <Rows2 size={12} /> : <Columns2 size={12} />}
+            <span>{splitMode ? "并排" : "统一"}</span>
           </button>
 
           {onRollback && targetTurnIndex !== null && targetRefName && (
@@ -1360,8 +1391,8 @@ export function DiffViewerPanel({
                 {rollingBack
                   ? "回滚中..."
                   : targetTurnIndex === 0
-                    ? "回滚到 HEAD"
-                    : "从此轮回滚"}
+                    ? "回滚 HEAD"
+                    : "回滚"}
               </span>
             </button>
           )}
@@ -1580,7 +1611,7 @@ export function DiffViewerPanel({
                   {expanded && isHugeHighlightFile && !file.isBinary && file.hunks.length > 0 && (
                     <button
                       type="button"
-                      className={`ui-btn ui-btn-xs ${highlightEnabled ? "ui-btn-primary" : ""}`}
+                      className={`ui-btn ui-btn-xs ${highlightEnabled ? "ui-btn-selected" : ""}`}
                       onClick={(e) => {
                         e.stopPropagation();
                         toggleFileHighlight(file, key);

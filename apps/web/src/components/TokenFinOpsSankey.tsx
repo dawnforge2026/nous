@@ -1235,7 +1235,7 @@ export function computeTokenSankeyLayout(
   for (let i = 0; i < activeBots.length; i++) {
     const entry = activeBots[i]!;
     const place = botPlacements[i]!;
-    const displayName = entry.isRemote ? `🌐 ${entry.name}` : entry.name;
+    const displayName = entry.isRemote ? `${entry.name} · 远端` : entry.name;
     const shortLabel = truncateSvgLabel(displayName, 12);
     const sharePct = Math.round((entry.flowValue / totalValue) * 100);
     const subLine = `${formatTokenCompact(entry.flowValue)} · ${sharePct}%`;
@@ -1547,7 +1547,7 @@ export function TokenFinOpsSankey({
               const pct = Math.max(2, Number((item.flowShare * 100).toFixed(1)));
               const isSelected = selectedBotId === item.botId;
               const dimmed = Boolean(activeHighlightBotId && activeHighlightBotId !== item.botId);
-              const displayLabel = item.isRemote ? `🌐 ${item.name}` : item.name;
+              const displayLabel = item.isRemote ? `${item.name} (${item.hubLabel ?? "远端"})` : item.name;
               return (
                 <button
                   key={item.botId}
@@ -1585,7 +1585,7 @@ export function TokenFinOpsSankey({
           {sankeyLayout.botShares.map((item) => {
             const isSelected = selectedBotId === item.botId;
             const sharePct = Math.round(item.flowShare * 100);
-            const displayLabel = item.isRemote ? `🌐 ${item.name}` : item.name;
+            const displayLabel = item.isRemote ? `${item.name} (${item.hubLabel ?? "远端"})` : item.name;
             return (
               <button
                 key={item.botId}
@@ -1626,6 +1626,9 @@ export function TokenFinOpsSankey({
                     flexShrink: 0,
                   }}
                 />
+                {item.isRemote && (
+                  <Globe size={11} color="var(--status-warn)" style={{ flexShrink: 0 }} />
+                )}
                 <span
                   style={{
                     fontWeight: isSelected ? 600 : 500,
@@ -1635,7 +1638,7 @@ export function TokenFinOpsSankey({
                     maxWidth: 118,
                   }}
                 >
-                  {displayLabel}
+                  {item.name}
                 </span>
                 <span className="mono" style={{ color: "var(--text-secondary)", fontWeight: 600 }}>
                   {formatTokenCompact(item.flowValue)}
@@ -1786,7 +1789,7 @@ export function TokenFinOpsSankey({
                 delegatedWidthPct,
               );
               const cachePct = Math.round(node.cacheHitRatio * 100);
-              const displayLabel = node.isRemote ? `🌐 ${node.name}` : node.name;
+              const displayLabel = node.isRemote ? `${node.name} (${node.hubLabel ?? "远端"})` : node.name;
               const detailText = node.unsynced
                 ? `${displayLabel} (${node.hubLabel ?? "External Hub"}): 远端 Token 暂未同步`
                 : formatRichTokenDetail(displayLabel, node.tokens, node.ownValue, ownPct) +
@@ -2388,7 +2391,7 @@ export function TokenFinOpsSankey({
         {sankeyLayout.botShares.map((item) => {
           const isSelected = selectedBotId === item.botId;
           const sharePct = Math.round(item.flowShare * 100);
-          const displayLabel = item.isRemote ? `🌐 ${item.name}` : item.name;
+          const displayLabel = item.isRemote ? `${item.name} (${item.hubLabel ?? "远端"})` : item.name;
           return (
             <button
               key={item.botId}
@@ -2433,7 +2436,10 @@ export function TokenFinOpsSankey({
                   flexShrink: 0,
                 }}
               />
-              <span style={{ fontWeight: isSelected ? 600 : 500 }}>{displayLabel}</span>
+              {item.isRemote && (
+                <Globe size={11} color="var(--status-warn)" style={{ flexShrink: 0 }} />
+              )}
+              <span style={{ fontWeight: isSelected ? 600 : 500 }}>{item.name}</span>
               <span className="mono" style={{ color: "var(--text-secondary)", fontWeight: 600 }}>
                 {formatTokenCompact(item.flowValue)}
               </span>

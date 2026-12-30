@@ -1847,7 +1847,7 @@ function InspectorSidechatPaneInner({
         </div>
       )}
 
-      {/* 2. Live Context Awareness Bar */}
+      {/* 2. Live Context Awareness Bar (single clean execution toggle lives in composer dock) */}
       <div className="sidechat-context-bar" data-testid="sidechat-context-badge">
         <div className="sidechat-context-left">
           <span>实时同步主会话 · 第 {session.turnCount} 轮</span>
@@ -1864,12 +1864,6 @@ function InspectorSidechatPaneInner({
             </span>
           )}
         </div>
-        {!currentCanRun && (
-          <span className="sidechat-meta-pill" title="只读模式 · 仅查看代码与会话">
-            <Lock size={10} />
-            <span>只读 L0</span>
-          </span>
-        )}
       </div>
 
       {/* 3. Isolated Conversation Stream */}
@@ -2120,8 +2114,9 @@ function InspectorSidechatPaneInner({
         </div>
       )}
 
-      {/* 5. Action Bar + Compact Composer */}
+      {/* 5. Floating Glass Composer Dock (aligned 1:1 with main ConversationComposer aesthetic) */}
       <div className="sidechat-composer-dock">
+        <div className="sidechat-composer-card">
         <div className="sidechat-action-bar">
           <div className="sidechat-action-left">
             {hasAssistantResponse && (
@@ -2509,6 +2504,7 @@ function InspectorSidechatPaneInner({
               </button>
             )}
           </div>
+        </div>
         </div>
       </div>
 

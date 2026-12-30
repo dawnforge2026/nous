@@ -9,9 +9,11 @@ import {
   GitCompare,
   Link2,
   Loader2,
+  Plus,
   RefreshCw,
 } from "lucide-react";
 import {
+  checkoutWorktreeBranchApi,
   discardWorktreeFilesApi,
   dispatchWorktreeGitChanged,
   hubFetch,
@@ -33,12 +35,15 @@ import { useImeCompositionGuard } from "../../lib/ime.js";
 import { isSessionTurnActive } from "../../lib/rollback-ux.js";
 import { getInspectorPaneState, patchInspectorPaneState } from "../../lib/ui-prefs.js";
 import { DiffViewerPanel } from "../DiffViewerPanel.js";
+import { Tooltip } from "../ui/Tooltip.js";
 import {
-  DiffAskBotPrepMenu,
   DiffCommitLogDrawer,
   formatRelativeCommitTime,
 } from "./DiffCommitLogDrawer.js";
-import { InspectorGitShipBar } from "./InspectorGitShipBar.js";
+import {
+  extractLocalBranchCandidates,
+  InspectorGitShipBar,
+} from "./InspectorGitShipBar.js";
 import { getPathBasename, type CheckpointItem, type InspectorDiffMode } from "./helpers.js";
 
 const CUSTOM_REF_SENTINEL = "__nous_custom_ref__";
@@ -286,10 +291,13 @@ export function InspectorDiffPane({
   const [bindingWorkspace, setBindingWorkspace] = useState(false);
   const [customRefOpen, setCustomRefOpen] = useState(false);
   const [customRefDraft, setCustomRefDraft] = useState("");
+  const [newBranchDraft, setNewBranchDraft] = useState("");
+  const [switchingBranch, setSwitchingBranch] = useState(false);
 
   const bindPathIme = useImeCompositionGuard();
   const bindBaseIme = useImeCompositionGuard();
   const customRefIme = useImeCompositionGuard();
+  const newBranchIme = useImeCompositionGuard();
 
   const activeWorkspace = useMemo(
     () =>
@@ -1317,18 +1325,60 @@ export function InspectorDiffPane({
     </div>
   ) : null;
 
+  const localBranches = useMemo(
+    () =>
+      extractLocalBranchCandidates(
+        activeWorkspace?.availableBaseRefs ?? worktreeStatus?.availableBaseRefs,
+        liveBranchName,
+      ),
+    [activeWorkspace?.availableBaseRefs, worktreeStatus?.availableBaseRefs, liveBranchName],
+  );
+
+  const handleCheckoutBranch = async (targetBranch: string, create: boolean) => {
+    const clean = targetBranch.trim();
+    if (!clean || switchingBranch || !targetNodeId || !targetWorktreePath) return;
+    if (!create && clean === liveBranchName) {
+      setSwitcherOpen(false);
+      return;
+    }
+    setSwitchingBranch(true);
+    try {
+      const res = await checkoutWorktreeBranchApi(hubUrl, targetNodeId, {
+        worktreePath: targetWorktreePath,
+        branch: clean,
+        create,
+      });
+      toast.success(
+        res.created ? `已创建并切换到新分支 ${res.branch}` : `已切换到分支 ${res.branch}`,
+      );
+      setNewBranchDraft("");
+      setSwitcherOpen(false);
+      dispatchWorktreeGitChanged({ nodeId: targetNodeId, worktreePath: targetWorktreePath });
+      handleManualRefreshDiff();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "切换分支失败");
+    } finally {
+      setSwitchingBranch(false);
+    }
+  };
+
+  void prepFileLists;
+  void activeOriginBadge;
+
   return (
     <div style={{ flex: 1, minHeight: 0, display: "flex", flexDirection: "column" }}>
-      {/* Persistent Multi-Repo / Worktree + Live Branch + Base Ref Top Bar */}
+      {/* Unified Row A (38px): [Repo · Branch ▾] + Mode Segmented Control + [↻] */}
       {(session || targetWorktreePath) && (
         <div
           data-testid="inspector-diff-workspace-bar"
           style={{
-            padding: "7px 12px",
+            minHeight: "var(--inspector-diff-row-a-height, 38px)",
+            padding: "4px var(--inspector-bar-pad-x, 10px)",
             borderBottom: "1px solid var(--border-hairline)",
-            background: "var(--bg-subtle)",
+            background: "var(--bg-surface)",
             display: "flex",
             flexDirection: "column",
+            justifyContent: "center",
             gap: 6,
             flexShrink: 0,
           }}
@@ -1339,20 +1389,27 @@ export function InspectorDiffPane({
               alignItems: "center",
               justifyContent: "space-between",
               gap: 6,
-              flexWrap: "wrap",
+              flexWrap: "nowrap",
+              minWidth: 0,
             }}
           >
-            {/* 1. Repo / Worktree Switcher */}
-            <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", minWidth: 0 }}>
+            {/* Unified [Repo · Branch ▾] Switcher Popover */}
+            <div style={{ display: "flex", alignItems: "center", gap: 4, minWidth: 0, flex: "0 1 auto" }}>
               {activeWorkspace ? (
                 <Popover.Root open={switcherOpen} onOpenChange={setSwitcherOpen}>
                   <Popover.Trigger asChild>
                     <button
                       type="button"
                       data-testid="diff-workspace-switcher"
-                      className="ui-btn ui-btn-xs"
-                      title={`${activeWorkspace.worktreePath}${activeWorkspace.repoPath !== activeWorkspace.worktreePath ? ` (仓库: ${activeWorkspace.repoPath})` : ""}`}
-                      style={{ maxWidth: 240, gap: 5 }}
+                      className={`ui-btn ui-btn-xs ${switcherOpen ? "ui-btn-selected" : ""}`}
+                      title={`${activeWorkspace.worktreePath} · 分支 ${liveBranchName ?? "HEAD"} · 基线 ${activeBaseRef}`}
+                      style={{
+                        maxWidth: 205,
+                        gap: 4,
+                        padding: "0 7px",
+                        height: 26,
+                        minWidth: 0,
+                      }}
                     >
                       <FolderGit2 size={12} style={{ flexShrink: 0, color: "var(--accent-primary)" }} />
                       <span
@@ -1365,129 +1422,262 @@ export function InspectorDiffPane({
                       >
                         {activeWorkspace.repoName}
                       </span>
-                      {activeOriginBadge && activeWorkspace.origin !== "session" && (
-                        <span className={activeOriginBadge.className} style={{ fontSize: 10 }}>
-                          {activeOriginBadge.label}
+                      <span style={{ color: "var(--text-faint)", flexShrink: 0 }}>·</span>
+                      <span
+                        data-testid="diff-live-branch-pill"
+                        className="mono"
+                        style={{
+                          fontSize: 10.5,
+                          color: "var(--text-secondary)",
+                          overflow: "hidden",
+                          textOverflow: "ellipsis",
+                          whiteSpace: "nowrap",
+                          maxWidth: 82,
+                        }}
+                      >
+                        {liveBranchName || "HEAD"}
+                      </span>
+                      {liveAhead > 0 && (
+                        <span className="mono" style={{ fontSize: 10, color: "var(--status-ok)", fontWeight: 600, flexShrink: 0 }}>
+                          ↑{liveAhead}
                         </span>
                       )}
-                      {workspaces.length > 1 && (
-                        <span className="mono" style={{ fontSize: 10, color: "var(--text-faint)" }}>
-                          ({workspaces.length})
+                      {liveBehind > 0 && (
+                        <span className="mono" style={{ fontSize: 10, color: "var(--status-warn)", fontWeight: 600, flexShrink: 0 }}>
+                          ↓{liveBehind}
                         </span>
                       )}
-                      <ChevronDown size={11} style={{ flexShrink: 0, color: "var(--text-muted)" }} />
+                      {liveDirtyCount > 0 && (
+                        <span
+                          className="mono"
+                          title={`${liveDirtyCount} 个未提交变更`}
+                          style={{ fontSize: 10, color: "var(--accent-primary)", fontWeight: 600, flexShrink: 0 }}
+                        >
+                          •{liveDirtyCount}
+                        </span>
+                      )}
+                      <ChevronDown size={10.5} style={{ flexShrink: 0, color: "var(--text-muted)" }} />
                     </button>
                   </Popover.Trigger>
                   <Popover.Portal>
                     <Popover.Content
                       className="radix-menu"
-                      sideOffset={5}
+                      sideOffset={6}
                       align="start"
                       style={{
                         width: 340,
                         maxWidth: "calc(100vw - 24px)",
-                        padding: 6,
+                        padding: 8,
                         display: "flex",
                         flexDirection: "column",
-                        gap: 4,
-                        zIndex: 75,
+                        gap: 8,
+                        zIndex: 85,
                       }}
                     >
+                      {/* Section 1: Worktrees / Repos */}
+                      <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                        <div
+                          style={{
+                            padding: "0 4px 4px",
+                            fontSize: 11,
+                            fontWeight: 600,
+                            color: "var(--text-muted)",
+                            borderBottom: "1px solid var(--border-hairline)",
+                            display: "flex",
+                            alignItems: "center",
+                            justifyContent: "space-between",
+                          }}
+                        >
+                          <span>关联仓库与 Worktree ({Math.max(workspaces.length, 1)})</span>
+                          {workspacesLoading && <Loader2 size={11} className="animate-spin" />}
+                        </div>
+
+                        <div style={{ maxHeight: 160, overflowY: "auto", display: "flex", flexDirection: "column", gap: 2 }}>
+                          {(workspaces.length > 0 ? workspaces : [activeWorkspace]).map((ws) => {
+                            const key = workspaceSelectionKey(ws.nodeId, ws.worktreePath);
+                            const isSelected = key === targetWorkspaceKey;
+                            const badge = formatWorkspaceOriginBadge(ws.origin, ws.isPrimary);
+                            const branchLabel =
+                              ws.currentBranch ?? ws.liveGit?.currentBranch ?? ws.branchName ?? "HEAD";
+                            const dirty = ws.liveGit?.dirtyCount ?? ws.dirtyCount ?? 0;
+                            return (
+                              <button
+                                key={key}
+                                type="button"
+                                data-testid="diff-workspace-option"
+                                title={ws.worktreePath}
+                                onClick={() => {
+                                  setSelectedWorkspaceKey(key);
+                                  setSwitcherOpen(false);
+                                }}
+                                style={{
+                                  border: "none",
+                                  borderRadius: "var(--radius-sm)",
+                                  padding: "5px 7px",
+                                  textAlign: "left",
+                                  cursor: "pointer",
+                                  background: isSelected ? "var(--accent-soft)" : "transparent",
+                                  color: "var(--text-primary)",
+                                  display: "flex",
+                                  flexDirection: "column",
+                                  gap: 2,
+                                }}
+                              >
+                                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+                                  <div style={{ display: "flex", alignItems: "center", gap: 5, minWidth: 0 }}>
+                                    {isSelected ? (
+                                      <Check size={12} color="var(--accent-primary)" style={{ flexShrink: 0 }} />
+                                    ) : (
+                                      <FolderGit2 size={12} color="var(--text-muted)" style={{ flexShrink: 0 }} />
+                                    )}
+                                    <span style={{ fontSize: 12, fontWeight: 600, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                                      {ws.repoName}
+                                    </span>
+                                    <span className={badge.className} style={{ fontSize: 10, flexShrink: 0 }}>
+                                      {badge.label}
+                                    </span>
+                                  </div>
+                                  <div style={{ display: "inline-flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
+                                    <span className="mono" style={{ fontSize: 10.5, color: "var(--text-muted)" }}>
+                                      {branchLabel}
+                                    </span>
+                                    {dirty > 0 && (
+                                      <span className="ui-badge ui-badge-warn mono" style={{ fontSize: 10 }}>
+                                        {dirty}
+                                      </span>
+                                    )}
+                                  </div>
+                                </div>
+                                <div className="mono" style={{ fontSize: 10, color: "var(--text-faint)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                                  {ws.worktreePath}
+                                </div>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+
+                      {/* Section 2: Branch Switch / Create */}
+                      {targetNodeId && targetWorktreePath && (
+                        <div
+                          style={{
+                            borderTop: "1px solid var(--border-hairline)",
+                            paddingTop: 6,
+                            display: "flex",
+                            flexDirection: "column",
+                            gap: 5,
+                          }}
+                        >
+                          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", fontSize: 11, fontWeight: 600, color: "var(--text-muted)", padding: "0 4px" }}>
+                            <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                              <GitBranch size={11} color="var(--accent-primary)" />
+                              <span>切换或新建分支</span>
+                            </span>
+                            {switchingBranch && <Loader2 size={11} className="animate-spin" />}
+                          </div>
+                          {localBranches.length > 0 && (
+                            <div style={{ maxHeight: 112, overflowY: "auto", display: "flex", flexDirection: "column", gap: 1 }}>
+                              {localBranches.map((br) => {
+                                const isCurrent = br === liveBranchName;
+                                return (
+                                  <button
+                                    key={br}
+                                    type="button"
+                                    data-testid="git-ship-branch-option"
+                                    data-branch-name={br}
+                                    disabled={switchingBranch}
+                                    onClick={() => void handleCheckoutBranch(br, false)}
+                                    className="mono"
+                                    style={{
+                                      border: "none",
+                                      borderRadius: "var(--radius-sm)",
+                                      padding: "4px 7px",
+                                      fontSize: 11.5,
+                                      textAlign: "left",
+                                      cursor: "pointer",
+                                      background: isCurrent ? "var(--accent-soft)" : "transparent",
+                                      color: isCurrent ? "var(--accent-primary)" : "var(--text-primary)",
+                                      display: "flex",
+                                      alignItems: "center",
+                                      justifyContent: "space-between",
+                                      gap: 6,
+                                    }}
+                                  >
+                                    <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{br}</span>
+                                    {isCurrent && <Check size={11.5} style={{ flexShrink: 0 }} />}
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          )}
+                          <div style={{ display: "flex", alignItems: "center", gap: 5 }}>
+                            <input
+                              type="text"
+                              data-testid="git-ship-new-branch-input"
+                              className="ui-input mono"
+                              style={{ fontSize: 11.5, padding: "4px 7px", height: 26, flex: 1 }}
+                              placeholder="新建分支名 (如 feat/foo)"
+                              value={newBranchDraft}
+                              onChange={(e) => setNewBranchDraft(e.target.value)}
+                              {...newBranchIme.compositionProps}
+                              onKeyDown={(e) => {
+                                if (newBranchIme.isImeEnterOrComposing(e)) return;
+                                if (e.key === "Enter" && newBranchDraft.trim()) {
+                                  e.preventDefault();
+                                  void handleCheckoutBranch(newBranchDraft, true);
+                                }
+                              }}
+                            />
+                            <button
+                              type="button"
+                              data-testid="git-ship-create-branch-btn"
+                              className="ui-btn ui-btn-primary ui-btn-xs"
+                              disabled={!newBranchDraft.trim() || switchingBranch}
+                              onClick={() => void handleCheckoutBranch(newBranchDraft, true)}
+                            >
+                              <Plus size={11} />
+                              <span>新建</span>
+                            </button>
+                          </div>
+                        </div>
+                      )}
+
+                      {/* Section 3: Compare Base Ref Selector */}
                       <div
                         style={{
-                          padding: "3px 6px 5px",
-                          fontSize: 11,
-                          fontWeight: 600,
-                          color: "var(--text-muted)",
-                          borderBottom: "1px solid var(--border-hairline)",
+                          borderTop: "1px solid var(--border-hairline)",
+                          paddingTop: 6,
                           display: "flex",
                           alignItems: "center",
                           justifyContent: "space-between",
+                          gap: 8,
                         }}
                       >
-                        <span>关联仓库与 Worktree ({Math.max(workspaces.length, 1)})</span>
-                        {workspacesLoading && <Loader2 size={11} className="animate-spin" />}
-                      </div>
-
-                      <div style={{ maxHeight: 260, overflowY: "auto", display: "flex", flexDirection: "column", gap: 2 }}>
-                        {(workspaces.length > 0 ? workspaces : [activeWorkspace]).map((ws) => {
-                          const key = workspaceSelectionKey(ws.nodeId, ws.worktreePath);
-                          const isSelected = key === targetWorkspaceKey;
-                          const badge = formatWorkspaceOriginBadge(ws.origin, ws.isPrimary);
-                          const branchLabel =
-                            ws.currentBranch ?? ws.liveGit?.currentBranch ?? ws.branchName ?? "HEAD";
-                          const dirty = ws.liveGit?.dirtyCount ?? ws.dirtyCount ?? 0;
-                          return (
-                            <button
-                              key={key}
-                              type="button"
-                              data-testid="diff-workspace-option"
-                              title={ws.worktreePath}
-                              onClick={() => {
-                                setSelectedWorkspaceKey(key);
-                                setSwitcherOpen(false);
-                              }}
-                              style={{
-                                border: "none",
-                                borderRadius: "var(--radius-sm)",
-                                padding: "6px 8px",
-                                textAlign: "left",
-                                cursor: "pointer",
-                                background: isSelected ? "var(--accent-soft)" : "transparent",
-                                color: "var(--text-primary)",
-                                display: "flex",
-                                flexDirection: "column",
-                                gap: 3,
-                              }}
-                            >
-                              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
-                                <div style={{ display: "flex", alignItems: "center", gap: 5, minWidth: 0 }}>
-                                  {isSelected ? (
-                                    <Check size={12} color="var(--accent-primary)" style={{ flexShrink: 0 }} />
-                                  ) : (
-                                    <FolderGit2 size={12} color="var(--text-muted)" style={{ flexShrink: 0 }} />
-                                  )}
-                                  <span
-                                    style={{
-                                      fontSize: 12,
-                                      fontWeight: 600,
-                                      overflow: "hidden",
-                                      textOverflow: "ellipsis",
-                                      whiteSpace: "nowrap",
-                                    }}
-                                  >
-                                    {ws.repoName}
-                                  </span>
-                                  <span className={badge.className} style={{ fontSize: 10, flexShrink: 0 }}>
-                                    {badge.label}
-                                  </span>
-                                </div>
-                                <div style={{ display: "inline-flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
-                                  <span className="mono" style={{ fontSize: 10.5, color: "var(--text-muted)" }}>
-                                    {branchLabel}
-                                  </span>
-                                  {dirty > 0 && (
-                                    <span className="ui-badge ui-badge-warn mono" style={{ fontSize: 10 }}>
-                                      {dirty}
-                                    </span>
-                                  )}
-                                </div>
-                              </div>
-                              <div
-                                className="mono"
-                                style={{
-                                  fontSize: 10.5,
-                                  color: "var(--text-faint)",
-                                  overflow: "hidden",
-                                  textOverflow: "ellipsis",
-                                  whiteSpace: "nowrap",
-                                }}
-                              >
-                                {ws.worktreePath}
-                              </div>
-                            </button>
-                          );
-                        })}
+                        <span style={{ display: "inline-flex", alignItems: "center", gap: 4, fontSize: 11, fontWeight: 600, color: "var(--text-muted)", flexShrink: 0 }}>
+                          <GitCompare size={11} />
+                          <span>对比基线</span>
+                        </span>
+                        <select
+                          aria-label="对比基线 Ref"
+                          data-testid="diff-base-ref-selector"
+                          className="ui-select mono"
+                          style={{
+                            flex: 1,
+                            minWidth: 0,
+                            padding: "2px 24px 2px 7px",
+                            fontSize: 11,
+                            height: 24,
+                          }}
+                          value={activeBaseRef}
+                          onChange={(e) => handleSelectBaseRef(e.target.value)}
+                        >
+                          {baseRefOptions.map((opt) => (
+                            <option key={opt.value} value={opt.value}>
+                              {opt.label}
+                            </option>
+                          ))}
+                          <option value={CUSTOM_REF_SENTINEL}>自定义 Ref…</option>
+                        </select>
                       </div>
 
                       {session && (
@@ -1526,78 +1716,66 @@ export function InspectorDiffPane({
                   )}
                 </div>
               )}
-
-              {/* 2. Live Git Branch + Ahead/Behind Pill */}
-              {activeWorkspace && (
-                <span
-                  data-testid="diff-live-branch-pill"
-                  className="ui-badge mono"
-                  title={
-                    activeWorkspace.liveGit?.upstream
-                      ? `当前分支 ${liveBranchName ?? "HEAD"} · 上游 ${activeWorkspace.liveGit.upstream}`
-                      : `当前实时分支 ${liveBranchName ?? "HEAD"}（对比基线 ${activeBaseRef}）`
-                  }
-                  style={{
-                    display: "inline-flex",
-                    alignItems: "center",
-                    gap: 4,
-                    fontSize: 11,
-                    maxWidth: 210,
-                  }}
-                >
-                  <GitBranch size={11} style={{ flexShrink: 0, color: "var(--accent-primary)" }} />
-                  <span
-                    style={{
-                      overflow: "hidden",
-                      textOverflow: "ellipsis",
-                      whiteSpace: "nowrap",
-                    }}
-                  >
-                    {liveBranchName || "HEAD"}
-                  </span>
-                  {liveAhead > 0 && (
-                    <span style={{ color: "var(--status-ok)", fontWeight: 600 }}>↑{liveAhead}</span>
-                  )}
-                  {liveBehind > 0 && (
-                    <span style={{ color: "var(--status-warn)", fontWeight: 600 }}>↓{liveBehind}</span>
-                  )}
-                  {liveDirtyCount > 0 && (
-                    <span
-                      title={`${liveDirtyCount} 个未提交变更文件`}
-                      style={{ color: "var(--accent-primary)", fontWeight: 600 }}
-                    >
-                      · {liveDirtyCount}
-                    </span>
-                  )}
-                </span>
-              )}
             </div>
 
-            {/* 3. Compare Base Ref Selector */}
-            {activeWorkspace && (
+            {/* Compact Mode Segmented Control + Refresh */}
+            {targetWorktreePath && targetNodeId && (
               <div style={{ display: "inline-flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
-                <GitCompare size={11} color="var(--text-muted)" />
-                <select
-                  aria-label="对比基线 Ref"
-                  data-testid="diff-base-ref-selector"
-                  className="ui-select mono"
-                  style={{
-                    width: "auto",
-                    maxWidth: 180,
-                    padding: "2px 24px 2px 7px",
-                    fontSize: 11,
-                    height: 24,
-                  }}
-                  value={activeBaseRef}
-                  onChange={(e) => handleSelectBaseRef(e.target.value)}
+                <div
+                  className="nous-segmented"
+                  style={{ display: "inline-flex", flexWrap: "nowrap", gap: 1, padding: 2 }}
                 >
-                  {baseRefOptions.map((opt) => (
-                    <option key={opt.value} value={opt.value}>
-                      {opt.label}
-                    </option>
+                  {(
+                    [
+                      { id: "working_tree", label: "工作区", title: "工作区实时改动" },
+                      {
+                        id: "staged",
+                        label:
+                          (worktreeStatus?.stagedCount ?? 0) > 0
+                            ? `暂存(${worktreeStatus?.stagedCount})`
+                            : "暂存",
+                        title: "已暂存变更 (Staged)",
+                      },
+                      { id: "vs_base", label: "对比", title: `相对 ${activeBaseRef} 对比` },
+                      { id: "commits", label: "提交", title: "分支提交记录" },
+                      ...(hasSessionCheckpointsSupport
+                        ? [{ id: "checkpoint" as const, label: "快照", title: `每轮快照 (${checkpoints.length})` }]
+                        : []),
+                    ] as Array<{ id: InspectorDiffMode; label: string; title: string }>
+                  ).map((m) => (
+                    <button
+                      key={m.id}
+                      type="button"
+                      data-testid={`diff-mode-${m.id}`}
+                      className="nous-segmented-item"
+                      data-active={diffMode === m.id ? "true" : "false"}
+                      title={m.title}
+                      style={{ height: 22, fontSize: 11, padding: "0 6px" }}
+                      onClick={() => setDiffMode(m.id)}
+                    >
+                      {m.label}
+                    </button>
                   ))}
-                  <option value={CUSTOM_REF_SENTINEL}>自定义 Ref…</option>
-                </select>
+                </div>
+
+                <Tooltip content="刷新 Diff 与工作区状态">
+                  <button
+                    type="button"
+                    className="ui-btn ui-btn-ghost ui-btn-xs"
+                    onClick={handleManualRefreshDiff}
+                    aria-label="刷新 Diff"
+                    style={{ width: 24, padding: 0 }}
+                  >
+                    <RefreshCw
+                      size={12}
+                      className={
+                        diffLoading || diffRefreshing || workspacesLoading || commitsLoading
+                          ? "animate-spin"
+                          : ""
+                      }
+                    />
+                  </button>
+                </Tooltip>
               </div>
             )}
           </div>
@@ -1643,6 +1821,58 @@ export function InspectorDiffPane({
           )}
 
           {bindPanelOpen && bindWorkspaceForm}
+
+          {/* Checkpoint range pickers only when actively in checkpoint mode */}
+          {targetWorktreePath && targetNodeId && diffMode === "checkpoint" && hasSessionCheckpointsSupport && session && (
+            <div
+              style={{
+                display: "flex",
+                alignItems: "center",
+                gap: 6,
+                flexWrap: "wrap",
+                fontSize: 11.5,
+              }}
+            >
+              <select
+                className="ui-select mono"
+                style={{ width: "auto", flex: 1, minWidth: 110, padding: "2px 24px 2px 7px", fontSize: 11, height: 24 }}
+                value={fromRef}
+                onChange={(e) => {
+                  const nextFrom = e.target.value;
+                  setFromRef(nextFrom);
+                  if (toRef) void loadCheckpointDiff(session.id, nextFrom, toRef, session.worktreePath);
+                }}
+              >
+                <option value="HEAD">HEAD (初始基线)</option>
+                {checkpoints.map((cp) => (
+                  <option key={cp.refName} value={cp.refName}>
+                    Turn {cp.turnIndex} ({cp.commitOid.slice(0, 7)})
+                  </option>
+                ))}
+              </select>
+              <span style={{ color: "var(--text-faint)" }}>→</span>
+              <select
+                className="ui-select mono"
+                style={{ width: "auto", flex: 1, minWidth: 110, padding: "2px 24px 2px 7px", fontSize: 11, height: 24 }}
+                value={toRef}
+                onChange={(e) => {
+                  const nextTo = e.target.value;
+                  setToRef(nextTo);
+                  if (fromRef && nextTo) {
+                    void loadCheckpointDiff(session.id, fromRef, nextTo, session.worktreePath);
+                  }
+                }}
+              >
+                <option value="WORKING_TREE">工作区实时改动</option>
+                <option value="HEAD">HEAD (初始基线)</option>
+                {checkpoints.map((cp) => (
+                  <option key={cp.refName} value={cp.refName}>
+                    Turn {cp.turnIndex} ({cp.commitOid.slice(0, 7)})
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
         </div>
       )}
 
@@ -1708,174 +1938,6 @@ export function InspectorDiffPane({
         </div>
       ) : (
         <>
-          {/* Mode selector & target path bar */}
-          <div
-            style={{
-              padding: "8px 12px",
-              borderBottom: "1px solid var(--border-hairline)",
-              background: "var(--bg-sidebar)",
-              display: "flex",
-              flexDirection: "column",
-              gap: 6,
-              flexShrink: 0,
-            }}
-          >
-            <div
-              style={{
-                display: "flex",
-                alignItems: "center",
-                justifyContent: "space-between",
-                gap: 6,
-                flexWrap: "wrap",
-              }}
-            >
-              <div className="nous-segmented" style={{ display: "inline-flex", flexWrap: "wrap", gap: 2 }}>
-                {(
-                  [
-                    { id: "working_tree", label: "工作区实时" },
-                    {
-                      id: "staged",
-                      label:
-                        (worktreeStatus?.stagedCount ?? 0) > 0
-                          ? `已暂存 (${worktreeStatus?.stagedCount})`
-                          : "已暂存",
-                    },
-                    { id: "vs_base", label: `相对 ${activeBaseRef}` },
-                    { id: "commits", label: "提交记录" },
-                    ...(hasSessionCheckpointsSupport
-                      ? [{ id: "checkpoint" as const, label: `快照 (${checkpoints.length})` }]
-                      : []),
-                  ] as Array<{ id: InspectorDiffMode; label: string }>
-                ).map((m) => (
-                  <button
-                    key={m.id}
-                    type="button"
-                    data-testid={`diff-mode-${m.id}`}
-                    className="nous-segmented-item"
-                    data-active={diffMode === m.id ? "true" : "false"}
-                    style={{ fontSize: 11.5, padding: "3px 8px" }}
-                    onClick={() => setDiffMode(m.id)}
-                  >
-                    {m.label}
-                  </button>
-                ))}
-              </div>
-
-              <div style={{ display: "inline-flex", alignItems: "center", gap: 5, flexShrink: 0 }}>
-                <DiffAskBotPrepMenu
-                  sessionId={reviewSessionId}
-                  repoName={activeWorkspace?.repoName}
-                  branchName={liveBranchName}
-                  baseRef={activeBaseRef}
-                  aheadCount={liveAhead}
-                  behindCount={liveBehind}
-                  stagedFiles={prepFileLists.stagedFiles}
-                  unstagedFiles={prepFileLists.unstagedFiles}
-                  untrackedFiles={prepFileLists.untrackedFiles}
-                  recentCommits={commits}
-                />
-                <button
-                  type="button"
-                  className="ui-btn ui-btn-xs"
-                  onClick={handleManualRefreshDiff}
-                  title="刷新 Diff 与工作区状态"
-                >
-                  <RefreshCw
-                    size={12}
-                    className={
-                      diffLoading || diffRefreshing || workspacesLoading || commitsLoading
-                        ? "animate-spin"
-                        : ""
-                    }
-                  />
-                </button>
-              </div>
-            </div>
-
-            {/* Worktree path breadcrumb (when inspecting secondary/custom worktree) */}
-            {(initialWorktreePath || !isPrimarySessionWorktree || !session) && (
-              <div
-                className="mono"
-                title={targetWorktreePath}
-                style={{
-                  fontSize: 11,
-                  color: "var(--text-muted)",
-                  overflow: "hidden",
-                  textOverflow: "ellipsis",
-                  whiteSpace: "nowrap",
-                }}
-              >
-                目录：{targetWorktreePath}
-              </div>
-            )}
-
-            {/* Checkpoint range pickers when in checkpoint mode */}
-            {diffMode === "checkpoint" && hasSessionCheckpointsSupport && session && (
-              <div
-                style={{
-                  display: "flex",
-                  alignItems: "center",
-                  gap: 6,
-                  flexWrap: "wrap",
-                  fontSize: 12,
-                }}
-              >
-                <select
-                  className="ui-select mono"
-                  style={{ width: "auto", flex: 1, minWidth: 110, padding: "4px 26px 4px 7px", fontSize: 11.5 }}
-                  value={fromRef}
-                  onChange={(e) => {
-                    const nextFrom = e.target.value;
-                    setFromRef(nextFrom);
-                    if (toRef) void loadCheckpointDiff(session.id, nextFrom, toRef, session.worktreePath);
-                  }}
-                >
-                  <option value="HEAD">HEAD (初始基线)</option>
-                  {checkpoints.map((cp) => (
-                    <option key={cp.refName} value={cp.refName}>
-                      Turn {cp.turnIndex} ({cp.commitOid.slice(0, 7)})
-                    </option>
-                  ))}
-                </select>
-                <span style={{ color: "var(--text-faint)" }}>→</span>
-                <select
-                  className="ui-select mono"
-                  style={{ width: "auto", flex: 1, minWidth: 110, padding: "4px 26px 4px 7px", fontSize: 11.5 }}
-                  value={toRef}
-                  onChange={(e) => {
-                    const nextTo = e.target.value;
-                    setToRef(nextTo);
-                    if (fromRef && nextTo) {
-                      void loadCheckpointDiff(session.id, fromRef, nextTo, session.worktreePath);
-                    }
-                  }}
-                >
-                  <option value="WORKING_TREE">工作区实时改动</option>
-                  <option value="HEAD">HEAD (初始基线)</option>
-                  {checkpoints.map((cp) => (
-                    <option key={cp.refName} value={cp.refName}>
-                      Turn {cp.turnIndex} ({cp.commitOid.slice(0, 7)})
-                    </option>
-                  ))}
-                </select>
-              </div>
-            )}
-          </div>
-
-          <InspectorGitShipBar
-            hubUrl={hubUrl}
-            nodeId={targetNodeId}
-            worktreePath={targetWorktreePath}
-            sessionId={reviewSessionId}
-            repoName={activeWorkspace?.repoName}
-            branchName={liveBranchName}
-            baseRef={activeBaseRef}
-            worktreeStatus={worktreeStatus}
-            availableBranches={activeWorkspace?.availableBaseRefs ?? worktreeStatus?.availableBaseRefs}
-            recentCommits={commits}
-            onGitMutated={handleManualRefreshDiff}
-          />
-
           {diffMode === "commits" && (
             <>
               <DiffCommitLogDrawer
@@ -1964,6 +2026,21 @@ export function InspectorDiffPane({
               onSendReviewComments={reviewSessionId ? onSendReviewComments : undefined}
             />
           </div>
+
+          {/* Sticky Collapsible Bottom Git Ship Dock (collapsed by default) */}
+          <InspectorGitShipBar
+            hubUrl={hubUrl}
+            nodeId={targetNodeId}
+            worktreePath={targetWorktreePath}
+            sessionId={reviewSessionId}
+            repoName={activeWorkspace?.repoName}
+            branchName={liveBranchName}
+            baseRef={activeBaseRef}
+            worktreeStatus={worktreeStatus}
+            availableBranches={activeWorkspace?.availableBaseRefs ?? worktreeStatus?.availableBaseRefs}
+            recentCommits={commits}
+            onGitMutated={handleManualRefreshDiff}
+          />
         </>
       )}
     </div>

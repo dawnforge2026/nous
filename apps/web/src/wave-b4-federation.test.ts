@@ -294,8 +294,8 @@ describe("@nous/web Wave B4: TaskCollaborationGraph Federation Domain Frame & Ex
     // Unsafe javascript: URL never rendered
     expect(graphHtml).not.toContain("javascript:alert");
 
-    // InspectorCollaborationPanel shows header federation pill & renders graph cleanly
-    const panelHtml = renderToStaticMarkup(
+    // InspectorCollaborationPanel shows header federation pill, narrow subtabs (defaulting to stream), and renders topology graph cleanly
+    const defaultPanelHtml = renderToStaticMarkup(
       createElement(InspectorCollaborationPanel, {
         trace,
         maximized: false,
@@ -317,8 +317,35 @@ describe("@nous/web Wave B4: TaskCollaborationGraph Federation Domain Frame & Ex
         onOpenFile: () => {},
       }),
     );
-    expect(panelHtml).toContain("联邦 3 · 1 运行中");
-    expect(panelHtml).toContain("Maintainer Hub");
-    expect(panelHtml).toContain("Sandbox Hub");
+    expect(defaultPanelHtml).toContain("联邦 3 · 1 运行中");
+    expect(defaultPanelHtml).toContain('data-testid="collab-narrow-subtabs"');
+    expect(defaultPanelHtml).toContain('data-testid="collab-panel-stream"');
+
+    const topoPanelHtml = renderToStaticMarkup(
+      createElement(InspectorCollaborationPanel, {
+        trace,
+        maximized: false,
+        theme: "light",
+        activeSessionId: "sess_coord_1",
+        metric: "gross",
+        onChangeMetric: () => {},
+        selectedBot: trace.bots[0]!,
+        selectedBotIndex: 0,
+        selectedSession: trace.bots[0]!.sessions[0]!,
+        onSelectBot: () => {},
+        onSelectSession: () => {},
+        onOpenSessionInMain: () => {},
+        onRefreshTrace: () => {},
+        traceRefreshing: false,
+        childTurns: [],
+        childLoading: false,
+        onRefreshChildEvents: () => {},
+        onOpenFile: () => {},
+        defaultNarrowSubTab: "topology",
+      }),
+    );
+    expect(topoPanelHtml).toContain("联邦 3 · 1 运行中");
+    expect(topoPanelHtml).toContain("Maintainer Hub");
+    expect(topoPanelHtml).toContain("Sandbox Hub");
   });
 });

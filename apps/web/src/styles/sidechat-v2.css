@@ -868,13 +868,35 @@
   word-break: break-word;
 }
 
-/* 5. Action Bar & Compact Composer */
+/* 5. Action Bar & Floating Glass Composer (aligned 1:1 with main .nous-composer-card) */
 .sidechat-composer-dock {
-  border-top: 1px solid var(--border-hairline);
-  background: var(--bg-surface);
+  padding: 6px 10px 10px;
+  background: transparent;
   display: flex;
   flex-direction: column;
   flex-shrink: 0;
+}
+
+.sidechat-composer-card {
+  border: 1px solid var(--border-strong);
+  border-radius: 16px;
+  background: color-mix(in srgb, var(--bg-surface) 94%, transparent);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  box-shadow: var(--shadow-sm);
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  transition:
+    border-color 160ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)),
+    box-shadow 160ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1));
+}
+
+.sidechat-composer-card:focus-within {
+  border-color: color-mix(in srgb, var(--accent-primary) 52%, var(--border-strong));
+  box-shadow:
+    0 0 0 3px color-mix(in srgb, var(--accent-primary) 12%, transparent),
+    var(--shadow-sm);
 }
 
 .sidechat-action-bar {
@@ -882,9 +904,10 @@
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  min-height: 30px;
-  padding: 5px 10px 4px;
+  min-height: 28px;
+  padding: 5px 12px 4px;
   border-bottom: 1px solid var(--border-hairline);
+  background: color-mix(in srgb, var(--bg-subtle) 45%, transparent);
 }
 
 .sidechat-action-left,
@@ -1046,32 +1069,31 @@
 }
 
 .sidechat-composer-box {
-  padding: 7px 10px 9px;
+  padding: 8px 12px 9px;
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 7px;
 }
 
 .sidechat-textarea {
   width: 100%;
-  min-height: 40px;
+  min-height: 36px;
   max-height: 140px;
   resize: none;
-  border: 1px solid var(--border-strong);
-  border-radius: 9px;
-  background: var(--bg-canvas);
+  border: none;
+  border-radius: 0;
+  background: transparent;
   color: var(--text-primary);
   font-family: inherit;
-  font-size: 12.5px;
+  font-size: 13px;
   line-height: 1.5;
-  padding: 7px 10px;
+  padding: 2px 0;
   outline: none;
-  transition: border-color 120ms ease, box-shadow 120ms ease;
 }
 
 .sidechat-textarea:focus {
-  border-color: var(--accent-primary);
-  box-shadow: 0 0 0 2px var(--accent-soft);
+  border: none;
+  box-shadow: none;
 }
 
 .sidechat-textarea::placeholder {
@@ -1134,28 +1156,51 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 4px;
-  height: 26px;
-  padding: 0 11px;
+  gap: 5px;
+  height: 28px;
+  padding: 0 12px;
   border-radius: 999px;
-  border: none;
-  background: var(--accent-primary);
-  color: var(--accent-primary-fg);
-  font-size: 11.5px;
-  font-weight: 600;
+  border: 1px solid var(--accent-btn-bg);
+  background: var(--accent-btn-bg);
+  color: var(--accent-btn-fg);
+  font-size: 12px;
+  font-weight: 550;
   line-height: 1;
   cursor: pointer;
   flex-shrink: 0;
-  transition: opacity 120ms ease, filter 120ms ease;
+  transition: background-color 120ms ease, border-color 120ms ease, opacity 120ms ease;
 }
 
 .sidechat-send-btn:hover:not(:disabled) {
-  filter: brightness(1.06);
+  background: var(--accent-btn-hover);
+  border-color: var(--accent-btn-hover);
 }
 
 .sidechat-send-btn:disabled {
-  opacity: 0.45;
+  background: var(--bg-subtle);
+  border-color: var(--border-hairline);
+  color: var(--text-muted);
+  opacity: 0.7;
   cursor: not-allowed;
+}
+
+[data-density="compact"] .sidechat-stream {
+  padding: 8px 10px 12px;
+  gap: 8px;
+}
+
+[data-density="compact"] .sidechat-composer-dock {
+  padding: 4px 8px 8px;
+}
+
+[data-density="compact"] .sidechat-composer-box {
+  padding: 6px 10px 7px;
+  gap: 5px;
+}
+
+[data-density="compact"] .sidechat-action-bar {
+  min-height: 24px;
+  padding: 3px 10px;
 }
 
 .sidechat-stop-btn {

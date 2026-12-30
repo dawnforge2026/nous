@@ -158,22 +158,23 @@ describe("@nous/web UI v2: Right Inspector 2.0 & Secondary Views", () => {
       }),
     );
 
-    // Exactly 4 fixed primary tabs in the top tablist (terminal UI retired)
+    // Exactly 5 fixed primary tabs in the top tablist (Files, Web, Diff, SideChat, Deliverables; terminal UI retired)
+    expect(filesHtml).toContain('data-testid="inspector-tab-files"');
+    expect(filesHtml).toContain('data-testid="inspector-tab-web"');
     expect(filesHtml).toContain('data-testid="inspector-tab-diff"');
-    expect(filesHtml).toContain('data-testid="inspector-tab-child"');
-    expect(filesHtml).toContain('data-testid="inspector-tab-preview"');
+    expect(filesHtml).toContain('data-testid="inspector-tab-sidechat"');
+    expect(filesHtml).toContain('data-testid="inspector-tab-deliverables"');
+    expect(filesHtml).toContain('data-testid="inspector-more-tabs-trigger"');
     expect(filesHtml).not.toContain('data-testid="inspector-tab-terminal"');
-    expect(filesHtml).toContain('data-testid="inspector-tab-schedule"');
+    expect(filesHtml).toContain("文件");
+    expect(filesHtml).toContain("网页");
     expect(filesHtml).toContain("变更");
-    expect(filesHtml).toContain("协作");
-    expect(filesHtml).toContain("预览");
+    expect(filesHtml).toContain("旁聊");
+    expect(filesHtml).toContain("产物");
     expect(filesHtml).not.toContain(">终端<");
-    expect(filesHtml).toContain("定时");
 
-    // Unified Preview segmented sub-bar switching 文件 | 网页
-    expect(filesHtml).toContain('data-testid="inspector-preview-subbar"');
-    expect(filesHtml).toContain('data-testid="inspector-preview-sub-files"');
-    expect(filesHtml).toContain('data-testid="inspector-preview-sub-web"');
+    // Redundant Level-2 preview sub-bar is eliminated
+    expect(filesHtml).not.toContain('data-testid="inspector-preview-subbar"');
 
     // Info tab renders compact Session Context Card + 1-click knowledge edit button + collapsed accordions (no raw SOUL wall)
     const infoHtml = renderToStaticMarkup(

@@ -218,7 +218,7 @@ describe("@nous/web Wave B1: Universal File Preview & Built-in Webpage Preview T
     );
     expect(noWorktreeHtml).toContain('data-testid="inspector-files-pane"');
     expect(noWorktreeHtml).toContain("无需绑定 Git Worktree 也可使用");
-    expect(noWorktreeHtml).toContain("输入本地文件路径或 file:// 链接");
+    expect(noWorktreeHtml).toContain('data-testid="files-recent-popover-trigger"');
     expect(noWorktreeHtml).not.toContain("当前视图未关联代码仓库");
 
     // Verify source invariants: Markdown rendered/source toggle, <img> only (no dangerous SVG HTML),
@@ -228,10 +228,11 @@ describe("@nous/web Wave B1: Universal File Preview & Built-in Webpage Preview T
       join(srcRoot, "components", "inspector", "InspectorFilesPane.tsx"),
       "utf-8",
     );
-    expect(filesPaneSrc).toContain("渲染预览");
+    expect(filesPaneSrc).toContain('data-testid="files-quick-open-input"');
+    expect(filesPaneSrc).toContain("渲染");
     expect(filesPaneSrc).toContain("源码");
     expect(filesPaneSrc).toContain("在 VS Code 中打开");
-    expect(filesPaneSrc).toContain("系统默认打开");
+    expect(filesPaneSrc).toContain("系统默认");
     expect(filesPaneSrc).toContain("scrollIntoView");
     expect(filesPaneSrc).toContain('data-highlighted={isHighlighted ? "true" : "false"}');
     expect(filesPaneSrc).toContain('type="application/pdf"');

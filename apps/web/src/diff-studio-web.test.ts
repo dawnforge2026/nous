@@ -124,9 +124,8 @@ describe("@nous/web Diff Studio: Commits mode, Stage/Unstage, and Bot Commit/PR 
     );
     expect(paneHtml).toContain('data-testid="diff-mode-commits"');
     expect(paneHtml).toContain('data-active="true"');
-    expect(paneHtml).toContain("提交记录");
-    expect(paneHtml).toContain('data-testid="diff-ask-bot-prep-btn"');
-    expect(paneHtml).toContain("让 Bot 拟提交 / PR");
+    expect(paneHtml).toContain("提交");
+    expect(paneHtml).toContain('data-testid="git-ship-bar"');
     expect(paneHtml).toContain('data-testid="diff-commit-log-drawer"');
 
     const drawerHtml = renderToStaticMarkup(

@@ -176,7 +176,7 @@
 }
 
 /* ============================================================================
- * 2. Wave 1 Polish — RightInspector 5-Tab Non-Clipping Fit (down to 380px)
+ * 2. Craft 3.0 Polish — RightInspector 5-Tab Non-Clipping Fit (down to 320px)
  * ============================================================================ */
 
 .v2-inspector-header.v2-inspector-header-fit {
@@ -190,8 +190,7 @@
   gap: 2px;
   min-width: 0;
   flex: 1 1 auto;
-  overflow-x: auto;
-  overflow-y: hidden;
+  overflow: hidden;
   scrollbar-width: none;
 }
 
@@ -235,6 +234,28 @@
   width: 24px;
   padding: 0;
   justify-content: center;
+}
+
+@container inspector-shell (max-width: 390px) {
+  .v2-inspector-tab.v2-inspector-tab-fit {
+    padding: 0 5px;
+    gap: 2px;
+    font-size: 11px;
+  }
+  .v2-inspector-tab.v2-inspector-tab-fit .v2-inspector-tab-icon {
+    display: none;
+  }
+}
+
+[data-density="compact"] .v2-inspector-tab.v2-inspector-tab-fit {
+  height: 24px;
+  padding: 0 5px;
+  font-size: 11px;
+}
+
+[data-density="compact"] .nous-split-pane-strip {
+  height: 30px;
+  min-height: 30px;
 }
 
 /* ============================================================================

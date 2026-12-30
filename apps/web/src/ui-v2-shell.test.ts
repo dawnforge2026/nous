@@ -121,20 +121,21 @@ describe("UI v2 Calm Precision Design System & Shell", () => {
     const srcRoot = dirname(fileURLToPath(import.meta.url));
     const css = readFileSync(join(srcRoot, "styles", "index.css"), "utf8");
 
-    // Warm neutral light tokens
-    expect(css).toContain("--bg-canvas: #ffffff;");
-    expect(css).toContain("--bg-sidebar: #f7f7f8;");
+    // Warm Alabaster 4-plane light tokens (Nous Craft 3.0)
+    expect(css).toContain("--bg-canvas: #f8f8fa;");
+    expect(css).toContain("--bg-sidebar: #f1f2f5;");
+    expect(css).toContain("--bg-surface: #ffffff;");
     expect(css).toContain("--bg-elevated: #ffffff;");
     expect(css).toContain("--text-primary: #18181b;");
     expect(css).toContain("--accent-btn-bg: #18181b;");
 
-    // Obsidian neutral dark tokens
-    expect(css).toContain("--bg-canvas: #0e0f12;");
-    expect(css).toContain("--bg-sidebar: #131519;");
-    expect(css).toContain("--bg-surface: #181a20;");
-    expect(css).toContain("--bg-elevated: #1f222a;");
+    // Linear Obsidian 4-plane dark tokens (Nous Craft 3.0)
+    expect(css).toContain("--bg-canvas: #090a0d;");
+    expect(css).toContain("--bg-sidebar: #0e1015;");
+    expect(css).toContain("--bg-surface: #14171f;");
+    expect(css).toContain("--bg-elevated: #1b1f2b;");
     expect(css).toContain("--accent-btn-bg: #f2f3f5;");
-    expect(css).toContain("--accent-btn-fg: #0e0f12;");
+    expect(css).toContain("--accent-btn-fg: #090a0d;");
 
     // Typography, radii, motion & reusable primitives
     expect(css).toContain("--font-size-md: 14.5px;");

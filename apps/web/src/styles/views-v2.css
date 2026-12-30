@@ -5,21 +5,21 @@
 
 /* Global Density Token Support (:root defaults MUST precede [data-density="compact"]) */
 :root {
-  --v2-card-pad: 16px;
-  --v2-section-gap: 16px;
+  --v2-card-pad: var(--space-4, 16px);
+  --v2-section-gap: var(--space-4, 16px);
   --v2-row-pad-y: 9px;
   --v2-ease: var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1));
 }
 
 :root[data-density="compact"],
 [data-density="compact"] {
-  --v2-card-pad: 12px;
-  --v2-section-gap: 12px;
+  --v2-card-pad: var(--space-3, 12px);
+  --v2-section-gap: var(--space-3, 12px);
   --v2-row-pad-y: 6px;
 }
 
 /* ============================================================================
- * 1. Right Inspector 2.0
+ * 1. Right Inspector 3.0 (Nous Craft 3.0 — 5 Fixed Non-Clipping Tabs)
  * ============================================================================ */
 .v2-inspector-shell {
   height: 100%;
@@ -28,11 +28,13 @@
   flex-direction: column;
   background: var(--bg-surface);
   min-width: 0;
+  container-type: inline-size;
+  container-name: inspector-shell;
 }
 
 .v2-inspector-header {
-  height: var(--topbar-height, 48px);
-  min-height: var(--topbar-height, 48px);
+  height: var(--inspector-header-height, 44px);
+  min-height: var(--inspector-header-height, 44px);
   padding-top: 0;
   padding-bottom: 0;
   padding-right: 8px;
@@ -146,25 +148,78 @@
   flex-shrink: 0;
 }
 
+.v2-inspector-more-dot {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  width: 5px;
+  height: 5px;
+  border-radius: 999px;
+  background: var(--accent-primary);
+  pointer-events: none;
+}
+
+/* Craft 3.0 Image Viewer Floating Translucent Bottom Pill Overlay */
+.v2-image-floating-pill {
+  position: absolute;
+  bottom: 14px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 15;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 4px 6px;
+  max-width: calc(100% - 20px);
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: color-mix(in srgb, var(--bg-elevated) 86%, transparent);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  box-shadow: var(--shadow-md);
+  white-space: nowrap;
+  flex-wrap: nowrap;
+  overflow: hidden;
+}
+
+.v2-floating-pill-divider {
+  width: 1px;
+  height: 14px;
+  margin: 0 2px;
+  background: var(--border-strong);
+  flex-shrink: 0;
+}
+
+.v2-web-url-pill {
+  transition: border-color var(--duration-fast) ease, background-color var(--duration-fast) ease, box-shadow var(--duration-fast) ease;
+}
+
+.v2-web-url-pill:focus-within {
+  border-color: color-mix(in srgb, var(--accent-primary) 55%, var(--border-strong));
+  background: var(--bg-surface);
+  box-shadow: 0 0 0 2px var(--accent-soft);
+}
+
 /* Info Context Card & Collapsible Knowledge Accordion */
 .v2-info-scroll {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
-  padding: 14px;
+  padding: var(--inspector-card-pad, 12px);
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: var(--inspector-gap, 10px);
 }
 
 .v2-info-card {
   border: 1px solid var(--border-hairline);
   border-radius: var(--radius-md);
-  padding: 13px 14px;
-  background: var(--bg-sidebar);
+  padding: var(--inspector-card-pad, 12px);
+  background: var(--bg-surface);
+  box-shadow: var(--shadow-xs);
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: var(--space-2, 8px);
   font-size: 12.5px;
 }
 

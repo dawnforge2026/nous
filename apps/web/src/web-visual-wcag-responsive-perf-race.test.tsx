@@ -333,9 +333,9 @@ describe("@nous/web Visual Design, WCAG Contrast, Windows Titlebar, Responsive, 
   it("defines dark-mode WCAG AA contrast tokens and eliminates broken CSS classes and undefined tokens", () => {
     const indexCss = readSrc("styles/index.css");
     expect(indexCss).toContain("--accent-primary-fg: #ffffff;");
-    expect(indexCss).toContain("--accent-primary-fg: #0e0f12;");
+    expect(indexCss).toContain("--accent-primary-fg: #090a0d;");
     expect(indexCss).toContain("--status-warn-fg: #ffffff;");
-    expect(indexCss).toContain("--status-warn-fg: #0e0f12;");
+    expect(indexCss).toContain("--status-warn-fg: #090a0d;");
     expect(indexCss).toContain("--accent-info: #0284c7;");
     expect(indexCss).toContain("--accent-info: #38bdf8;");
     expect(indexCss).toContain("--accent-delegation: #7c3aed;");

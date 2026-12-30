@@ -1,14 +1,12 @@
 import { memo, Suspense, useCallback, useEffect, useRef, useState } from "react";
-import {
-  AlertTriangle, Clock, FolderOpen, GitCompare, Globe, Info,
-  Maximize2, MessagesSquare, Minimize2, Package, RefreshCw, Sparkles, X,
-} from "lucide-react";
+import { AlertTriangle, RefreshCw } from "lucide-react";
 import "../styles/views-v2.css";
 import "../styles/split-view-v2.css";
 import { useResolvedLinkContext } from "../lib/link-policy.js";
 import { macDragRegionProps } from "../lib/platform.js";
 import { ErrorBoundary } from "./ErrorBoundary.js";
 import { decodeWebPreviewDispatch } from "./MarkdownRenderer.js";
+import { RightInspectorHeader } from "./inspector/RightInspectorHeader.js";
 import {
   extractDelegatedChildIdsFromEvents,
   normalizeRepoRelPath,
@@ -46,8 +44,6 @@ export {
   type TraceAbortRecoveryInput,
   type TraceAbortRecoveryResult,
 };
-
-type PrimaryInspectorTab = "sidechat" | "deliverables" | "diff" | "child" | "preview" | "schedule";
 
 function normalizeInspectorTab(tab: InspectorTab): Exclude<InspectorTab, "terminal"> {
   return tab === "terminal" ? "info" : tab;
@@ -124,7 +120,6 @@ function RightInspectorInner({
   const effectiveActiveTab: InspectorTab = incomingWebDispatch ? "web" : activeTab;
 
   const {
-    lastPreviewSubTab,
     setLastPreviewSubTab,
     visitedDiff,
     visitedFiles,
@@ -226,7 +221,6 @@ function RightInspectorInner({
     (collabNodeId ? nodes.find((n) => n.id === collabNodeId) : null) ?? resolvedNode;
   const collabLinkContext = useResolvedLinkContext(hubUrl, collabNode, collabNodeId);
 
-  const isPreviewActive = effectiveActiveTab === "files" || effectiveActiveTab === "web";
   const pendingWakeupsCount = session?.pendingWakeupsCount ?? 0;
   const compactCollabCount = collab.liveTrace
     ? collab.liveTrace.summary.sessionCount + (collab.externalDelegations?.length ?? 0)
@@ -234,90 +228,22 @@ function RightInspectorInner({
       ? collab.childTabBadge
       : 0;
 
-  const primaryTabs: Array<{
-    id: PrimaryInspectorTab; label: string; icon: typeof GitCompare;
-    active: boolean; badgeCount?: number; hasDot?: boolean; onClick: () => void;
-  }> = [
-    { id: "sidechat", label: "旁聊", icon: MessagesSquare, active: effectiveActiveTab === "sidechat", badgeCount: sidechatMeta.openCount > 0 ? sidechatMeta.openCount : undefined, hasDot: sidechatMeta.streamingCount > 0, onClick: () => handleSelectTab("sidechat") },
-    { id: "deliverables", label: "产物", icon: Package, active: effectiveActiveTab === "deliverables", badgeCount: deliverablesCount > 0 ? deliverablesCount : undefined, onClick: () => handleSelectTab("deliverables") },
-    { id: "diff", label: "变更", icon: GitCompare, active: effectiveActiveTab === "diff", onClick: () => handleSelectTab("diff") },
-    { id: "child", label: "协作", icon: Sparkles, active: effectiveActiveTab === "child", badgeCount: compactCollabCount > 0 ? compactCollabCount : undefined, onClick: () => handleSelectTab("child") },
-    { id: "preview", label: "预览", icon: effectiveActiveTab === "web" ? Globe : FolderOpen, active: isPreviewActive, onClick: () => handleSelectTab(lastPreviewSubTab) },
-    { id: "schedule", label: "定时", icon: Clock, active: effectiveActiveTab === "schedule", badgeCount: pendingWakeupsCount > 0 ? pendingWakeupsCount : undefined, hasDot: pendingWakeupsCount > 0, onClick: () => handleSelectTab("schedule") },
-  ];
-
   return (
     <aside className="v2-inspector-shell">
-      <div
-        className="nous-topbar v2-inspector-header v2-inspector-header-fit"
-        {...dragRegionProps}
-        style={{ paddingLeft: Math.max(6, topBarLeftInset) }}
-      >
-        <div
-          role="tablist"
-          aria-label="右侧检视器标签页"
-          data-testid="inspector-tablist"
-          className="v2-inspector-tablist v2-inspector-tablist-fit"
-        >
-          {primaryTabs.map((item) => {
-            const Icon = item.icon;
-            return (
-              <button
-                key={item.id}
-                type="button"
-                role="tab"
-                data-testid={`inspector-tab-${item.id}`}
-                aria-selected={item.active}
-                data-active={item.active ? "true" : "false"}
-                className="v2-inspector-tab v2-inspector-tab-fit"
-                onClick={(e) => {
-                  if (e.detail > 0) e.currentTarget.blur();
-                  item.onClick();
-                }}
-              >
-                <Icon size={12} style={{ flexShrink: 0 }} />
-                <span className="v2-inspector-tab-label">{item.label}</span>
-                {item.badgeCount !== undefined ? (
-                  <span className="v2-inspector-tab-badge">{item.badgeCount}</span>
-                ) : item.hasDot ? (
-                  <span className="v2-inspector-tab-dot" aria-hidden="true" />
-                ) : null}
-              </button>
-            );
-          })}
-        </div>
-
-        <div className="v2-inspector-actions v2-inspector-actions-fit">
-          <button
-            type="button"
-            data-testid="inspector-info-toggle"
-            className={`ui-btn ui-btn-ghost ui-btn-xs ${effectiveActiveTab === "info" ? "ui-btn-primary" : ""}`}
-            aria-pressed={effectiveActiveTab === "info"}
-            onClick={() => handleSelectTab(effectiveActiveTab === "info" ? "diff" : "info")}
-            title="会话上下文速览"
-            aria-label="会话上下文速览"
-          >
-            <Info size={13} />
-          </button>
-          <button
-            type="button"
-            className="ui-btn ui-btn-ghost ui-btn-xs"
-            onClick={onToggleMaximize}
-            title={maximized ? "还原右侧抽屉宽度" : "全屏展开"}
-          >
-            {maximized ? <Minimize2 size={13} /> : <Maximize2 size={13} />}
-          </button>
-          <button
-            type="button"
-            className="ui-btn ui-btn-ghost ui-btn-xs"
-            onClick={onClose}
-            aria-label="收起右侧抽屉"
-            title="收起右侧抽屉"
-          >
-            <X size={14} />
-          </button>
-        </div>
-      </div>
+      <RightInspectorHeader
+        effectiveActiveTab={effectiveActiveTab}
+        topBarLeftInset={topBarLeftInset}
+        dragRegionProps={dragRegionProps}
+        maximized={maximized}
+        onToggleMaximize={onToggleMaximize}
+        onClose={onClose}
+        onSelectTab={handleSelectTab}
+        sidechatOpenCount={sidechatMeta.openCount}
+        sidechatStreamingCount={sidechatMeta.streamingCount}
+        deliverablesCount={deliverablesCount}
+        compactCollabCount={compactCollabCount}
+        pendingWakeupsCount={pendingWakeupsCount}
+      />
 
       {splitPaneIndicator && <InspectorSplitPanePill {...splitPaneIndicator} />}
 
@@ -413,40 +339,6 @@ function RightInspectorInner({
           cronEventTick={cronEventTick}
           onRefresh={onRefresh}
         />
-
-        {isPreviewActive && (
-          <div className="v2-inspector-preview-bar" data-testid="inspector-preview-subbar">
-            <div className="nous-segmented" role="tablist" aria-label="预览模式切换">
-              <button
-                type="button"
-                role="tab"
-                data-testid="inspector-preview-sub-files"
-                aria-selected={effectiveActiveTab === "files"}
-                className="nous-segmented-item"
-                data-active={effectiveActiveTab === "files" ? "true" : "false"}
-                onClick={() => handleSelectTab("files")}
-              >
-                <FolderOpen size={12} />
-                <span>文件</span>
-              </button>
-              <button
-                type="button"
-                role="tab"
-                data-testid="inspector-preview-sub-web"
-                aria-selected={effectiveActiveTab === "web"}
-                className="nous-segmented-item"
-                data-active={effectiveActiveTab === "web" ? "true" : "false"}
-                onClick={() => handleSelectTab("web")}
-              >
-                <Globe size={12} />
-                <span>网页</span>
-              </button>
-            </div>
-            <span style={{ fontSize: 11, color: "var(--text-muted)" }}>
-              {effectiveActiveTab === "files" ? "工作区文件浏览" : "网页预览"}
-            </span>
-          </div>
-        )}
 
         {(visitedFiles || effectiveActiveTab === "files") && (
           <Suspense fallback={<InspectorLazySkeleton />}>

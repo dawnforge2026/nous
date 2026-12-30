@@ -135,12 +135,13 @@ describe("UI v2 Wave 3C: No Terminal UI + Cloud Links & Focus-First File Preview
       }),
     );
 
-    // Exactly 4 primary tabs + info toggle button; zero terminal tab
+    // Exactly 5 fixed primary tabs + more menu trigger; zero terminal tab
+    expect(html).toContain('data-testid="inspector-tab-files"');
+    expect(html).toContain('data-testid="inspector-tab-web"');
     expect(html).toContain('data-testid="inspector-tab-diff"');
-    expect(html).toContain('data-testid="inspector-tab-child"');
-    expect(html).toContain('data-testid="inspector-tab-preview"');
-    expect(html).toContain('data-testid="inspector-tab-schedule"');
-    expect(html).toContain('data-testid="inspector-info-toggle"');
+    expect(html).toContain('data-testid="inspector-tab-sidechat"');
+    expect(html).toContain('data-testid="inspector-tab-deliverables"');
+    expect(html).toContain('data-testid="inspector-more-tabs-trigger"');
     expect(html).not.toContain('data-testid="inspector-tab-terminal"');
     expect(html).not.toContain(">终端<");
 
@@ -167,8 +168,8 @@ describe("UI v2 Wave 3C: No Terminal UI + Cloud Links & Focus-First File Preview
         onRefresh: () => undefined,
       }),
     );
-    expect(legacyHtml).toContain('data-testid="inspector-info-toggle"');
-    expect(legacyHtml).toContain('aria-pressed="true"');
+    expect(legacyHtml).toContain('data-testid="inspector-more-tabs-trigger" data-active="true"');
+    expect(legacyHtml).toContain('data-testid="inspector-session-context-card"');
     expect(legacyHtml).not.toContain('data-testid="inspector-tab-terminal"');
 
     // Cmd/Ctrl+J no longer maps to open_terminal; legacy nous:open-inspector-tab "terminal" is a no-op
@@ -385,15 +386,16 @@ describe("UI v2 Wave 3C: No Terminal UI + Cloud Links & Focus-First File Preview
     expect(mdSrc).not.toContain("e.altKey");
   });
 
-  it("supports remote proxy banner in InspectorWebPreviewPane and focus-first locality-aware preview in InspectorFilesPane", () => {
+  it("supports inline remote proxy badge in InspectorWebPreviewPane and streamlined 40px focus-first preview in InspectorFilesPane", () => {
     const webPreviewSrc = readFileSync(
       join(SRC_ROOT, "components", "inspector", "InspectorWebPreviewPane.tsx"),
       "utf8",
     );
-    expect(webPreviewSrc).toContain('data-testid="web-preview-remote-proxy-banner"');
+    expect(webPreviewSrc).toContain('data-testid="web-preview-remote-proxy-badge"');
     expect(webPreviewSrc).toContain("已通过 Hub 代理连接远端节点");
-    expect(webPreviewSrc).toContain('data-testid="web-preview-remote-open-browser-btn"');
-    expect(webPreviewSrc).toContain("在系统浏览器打开");
+    expect(webPreviewSrc).toContain('data-testid="web-preview-open-external-btn"');
+    expect(webPreviewSrc).toContain('data-testid="web-preview-viewport-switcher"');
+    expect(webPreviewSrc).not.toContain('data-testid="web-preview-remote-proxy-banner"');
 
     const previewPaneHtml = renderToStaticMarkup(
       createElement(InspectorWebPreviewPane, {
@@ -407,6 +409,7 @@ describe("UI v2 Wave 3C: No Terminal UI + Cloud Links & Focus-First File Preview
       }),
     );
     expect(previewPaneHtml).toContain('data-testid="inspector-web-preview-pane"');
+    expect(previewPaneHtml).toContain('data-testid="web-preview-viewport-switcher"');
 
     // Focus-first file link defaults to collapsed directory tree
     expect(resolveTreeCollapsedForFileLink(true)).toBe(true);
@@ -424,14 +427,16 @@ describe("UI v2 Wave 3C: No Terminal UI + Cloud Links & Focus-First File Preview
       nodeName: "gpu-linux-01",
     });
 
-    // Source invariants for InspectorFilesPane focus-first & remote open actions
+    // Source invariants for InspectorFilesPane focus-first, single 40px header, floating image pill & remote open actions
     const filesPaneSrc = readFileSync(
       join(SRC_ROOT, "components", "inspector", "InspectorFilesPane.tsx"),
       "utf8",
     );
     expect(filesPaneSrc).toContain("setTreeCollapsed(resolveTreeCollapsedForFileLink(true))");
     expect(filesPaneSrc).toContain('data-testid="files-toggle-tree-btn"');
-    expect(filesPaneSrc).toContain('data-testid="files-toggle-maximize-btn"');
+    expect(filesPaneSrc).toContain('data-testid="files-recent-popover-trigger"');
+    expect(filesPaneSrc).toContain('data-testid="file-image-floating-toolbar"');
+    expect(filesPaneSrc).not.toContain('data-testid="files-toggle-maximize-btn"');
     expect(filesPaneSrc).toContain('data-testid="file-locality-badge"');
     expect(filesPaneSrc).toContain('data-testid="file-open-vscode-remote-ssh"');
     expect(filesPaneSrc).toContain("在 VS Code Remote-SSH 中打开");
@@ -439,7 +444,7 @@ describe("UI v2 Wave 3C: No Terminal UI + Cloud Links & Focus-First File Preview
     expect(filesPaneSrc).toContain("下载临时只读副本到本地打开");
     expect(filesPaneSrc).toContain("仅本地只读快照，修改不会同步回远端节点");
 
-    // Renders maximize button in files toolbar when onToggleMaximize is provided
+    // Renders single 40px header with tree toggle and recent-files popover (no duplicate maximize button)
     const filesHtml = renderToStaticMarkup(
       createElement(InspectorFilesPane, {
         hubUrl: "https://hub.example.com",
@@ -455,8 +460,9 @@ describe("UI v2 Wave 3C: No Terminal UI + Cloud Links & Focus-First File Preview
         onConsumedRequestedFilePath: () => undefined,
       }),
     );
-    expect(filesHtml).toContain('data-testid="files-toggle-maximize-btn"');
-    expect(filesHtml).toContain("放大阅读");
+    expect(filesHtml).toContain('data-testid="file-preview-header"');
+    expect(filesHtml).toContain('data-testid="files-recent-popover-trigger"');
+    expect(filesHtml).not.toContain('data-testid="files-toggle-maximize-btn"');
   });
 
   it("prevents double-proxy wrapping on local Hub, mints proxy tickets for embedded WebPreview, detects Linux x86_64 browsers, and prevents 1280x800 header clipping", async () => {
@@ -519,16 +525,20 @@ describe("UI v2 Wave 3C: No Terminal UI + Cloud Links & Focus-First File Preview
       }),
     ).toBe(true);
 
-    // 4. [P2] InspectorFilesPane header action group wraps cleanly without flexShrink: 0 clipping
+    // 4. [P2] Craft 3.0 InspectorFilesPane keeps a single 40px non-wrapping header row (no multi-row chrome bloat)
     const filesPaneSrc = readFileSync(
       join(SRC_ROOT, "components", "inspector", "InspectorFilesPane.tsx"),
       "utf8",
     ).replace(/\r\n/g, "\n");
+    const headerBlockMatch = /data-testid="file-preview-header"[\s\S]{0,800}?\}\}\s*>/.exec(
+      filesPaneSrc,
+    );
+    expect(headerBlockMatch?.[0]).toContain('height: "var(--inspector-subbar-height, 40px)"');
+    expect(headerBlockMatch?.[0]).toContain('flexWrap: "nowrap"');
     const actionsBlockMatch = /data-testid="file-preview-header-actions"[\s\S]{0,500}?\}\}\s*>/.exec(
       filesPaneSrc,
     );
     expect(actionsBlockMatch?.[0]).toContain('maxWidth: "100%"');
-    expect(actionsBlockMatch?.[0]).toContain('flexWrap: "wrap"');
-    expect(actionsBlockMatch?.[0]).not.toContain("flexShrink: 0");
+    expect(actionsBlockMatch?.[0]).toContain('flexWrap: "nowrap"');
   });
 });

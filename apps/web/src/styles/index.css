@@ -5,7 +5,23 @@
   color-scheme: light;
   --topbar-height: 48px;
 
-  /* Converged 3-tier radii (Calm Precision 2.0) */
+  /* Nous Craft 3.0 spacing & density scale */
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 24px;
+  --space-6: 32px;
+  --inspector-header-height: 44px;
+  --inspector-subbar-height: 40px;
+  --inspector-diff-row-a-height: 38px;
+  --inspector-diff-row-b-height: 36px;
+  --inspector-bar-pad-x: 10px;
+  --inspector-card-pad: 12px;
+  --inspector-gap: 10px;
+  --diff-toolbar-pad-y: 5px;
+
+  /* Converged 3-tier radii (Nous Craft 3.0) */
   --radius-sm: 6px;
   --radius-md: 10px;
   --radius-lg: 14px;
@@ -22,6 +38,7 @@
   --z-modal-overlay: 60;
   --z-modal: 62;
   --z-popover: 72;
+  --z-tooltip: 85;
   --z-confirm: 90;
   --z-titlebar: 100;
   --z-lightbox: 1200;
@@ -31,24 +48,24 @@
   --duration-fast: 120ms;
   --duration-base: 180ms;
 
-  /* Warm Neutral Light Theme */
-  --bg-canvas: #ffffff;
-  --bg-sidebar: #f7f7f8;
+  /* Warm Alabaster Precision Light Theme — 4-Plane Elevation Ramp */
+  --bg-canvas: #f8f8fa;
+  --bg-sidebar: #f1f2f5;
   --bg-surface: #ffffff;
   --bg-elevated: #ffffff;
-  --bg-subtle: #f3f3f5;
-  --bg-hover: rgba(24, 24, 27, 0.045);
-  --bg-active: rgba(24, 24, 27, 0.075);
-  --bg-code: #f6f6f8;
-  --bg-user-bubble: #f4f4f6;
+  --bg-subtle: #eceef2;
+  --bg-hover: rgba(15, 23, 42, 0.045);
+  --bg-active: rgba(15, 23, 42, 0.075);
+  --bg-code: #f5f6f9;
+  --bg-user-bubble: #eef2fa;
 
   --text-primary: #18181b;
   --text-secondary: #52525b;
   --text-muted: #71717a;
   --text-faint: #a1a1aa;
 
-  --border-hairline: rgba(24, 24, 27, 0.08);
-  --border-strong: rgba(24, 24, 27, 0.14);
+  --border-hairline: rgba(15, 23, 42, 0.068);
+  --border-strong: rgba(15, 23, 42, 0.125);
 
   --accent-primary: #2563eb;
   --accent-primary-hover: #1d4ed8;
@@ -56,7 +73,7 @@
   --accent-btn-bg: #18181b;
   --accent-btn-hover: #27272a;
   --accent-btn-fg: #ffffff;
-  --accent-soft: rgba(37, 99, 235, 0.08);
+  --accent-soft: rgba(37, 99, 235, 0.09);
   --accent-teal: #0f766e;
   --accent-teal-soft: rgba(15, 118, 110, 0.09);
   --accent-info: #0284c7;
@@ -72,10 +89,10 @@
   --status-danger-solid: #b91c1c;
   --status-danger-bg: rgba(185, 28, 28, 0.08);
 
-  --shadow-xs: 0 1px 2px rgba(24, 24, 27, 0.04);
-  --shadow-sm: 0 2px 8px rgba(24, 24, 27, 0.06), 0 1px 2px rgba(24, 24, 27, 0.04);
-  --shadow-md: 0 10px 28px rgba(24, 24, 27, 0.09), 0 2px 6px rgba(24, 24, 27, 0.04);
-  --shadow-float: 0 18px 42px rgba(24, 24, 27, 0.12), 0 4px 12px rgba(24, 24, 27, 0.05);
+  --shadow-xs: 0 1px 2px rgba(15, 23, 42, 0.045), 0 0 0 1px rgba(15, 23, 42, 0.04);
+  --shadow-sm: 0 2px 8px rgba(15, 23, 42, 0.065), 0 1px 2px rgba(15, 23, 42, 0.04);
+  --shadow-md: 0 10px 28px rgba(15, 23, 42, 0.095), 0 2px 6px rgba(15, 23, 42, 0.045);
+  --shadow-float: 0 18px 42px rgba(15, 23, 42, 0.13), 0 4px 12px rgba(15, 23, 42, 0.055), 0 0 0 1px rgba(15, 23, 42, 0.05);
 
   --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB",
     "Microsoft YaHei UI", "Microsoft YaHei", system-ui, sans-serif;
@@ -99,37 +116,55 @@
   --select-chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%2371717a' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
 }
 
+:root[data-density="compact"],
+[data-density="compact"] {
+  --space-1: 3px;
+  --space-2: 6px;
+  --space-3: 9px;
+  --space-4: 12px;
+  --space-5: 18px;
+  --space-6: 24px;
+  --inspector-header-height: 38px;
+  --inspector-subbar-height: 34px;
+  --inspector-diff-row-a-height: 34px;
+  --inspector-diff-row-b-height: 32px;
+  --inspector-bar-pad-x: 8px;
+  --inspector-card-pad: 9px;
+  --inspector-gap: 7px;
+  --diff-toolbar-pad-y: 3px;
+}
+
 [data-theme="dark"] {
   color-scheme: dark;
   --topbar-height: 48px;
 
-  /* Obsidian Neutral Dark Theme */
-  --bg-canvas: #0e0f12;
-  --bg-sidebar: #131519;
-  --bg-surface: #181a20;
-  --bg-elevated: #1f222a;
-  --bg-subtle: #1c1f26;
+  /* Linear Obsidian Dark Theme — 4-Plane Elevation Ramp */
+  --bg-canvas: #090a0d;
+  --bg-sidebar: #0e1015;
+  --bg-surface: #14171f;
+  --bg-elevated: #1b1f2b;
+  --bg-subtle: #11141b;
   --bg-hover: rgba(255, 255, 255, 0.055);
   --bg-active: rgba(255, 255, 255, 0.09);
-  --bg-code: #14161b;
-  --bg-user-bubble: #1e2128;
+  --bg-code: #0d0f14;
+  --bg-user-bubble: #181d29;
 
   --text-primary: #f2f3f5;
   --text-secondary: #a6acb8;
   --text-muted: #7b8291;
   --text-faint: #585e6b;
 
-  --border-hairline: rgba(255, 255, 255, 0.075);
-  --border-strong: rgba(255, 255, 255, 0.14);
+  --border-hairline: rgba(255, 255, 255, 0.065);
+  --border-strong: rgba(255, 255, 255, 0.12);
 
   /* Crisp high-contrast monochrome primary CTA on obsidian dark, semantic accent indigo-blue */
-  --accent-primary: #60a5fa;
-  --accent-primary-hover: #93c5fd;
-  --accent-primary-fg: #0e0f12;
+  --accent-primary: #5e9bff;
+  --accent-primary-hover: #8cb8ff;
+  --accent-primary-fg: #090a0d;
   --accent-btn-bg: #f2f3f5;
   --accent-btn-hover: #ffffff;
-  --accent-btn-fg: #0e0f12;
-  --accent-soft: rgba(96, 165, 250, 0.13);
+  --accent-btn-fg: #090a0d;
+  --accent-soft: rgba(94, 155, 255, 0.14);
   --accent-teal: #2dd4bf;
   --accent-teal-soft: rgba(45, 212, 191, 0.12);
   --accent-info: #38bdf8;
@@ -139,16 +174,16 @@
   --status-ok-solid: #0f766e;
   --status-ok-bg: rgba(45, 212, 191, 0.12);
   --status-warn: #f59e0b;
-  --status-warn-fg: #0e0f12;
+  --status-warn-fg: #090a0d;
   --status-warn-bg: rgba(245, 158, 11, 0.13);
   --status-danger: #f87171;
   --status-danger-solid: #dc2626;
   --status-danger-bg: rgba(248, 113, 113, 0.14);
 
-  --shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.28);
-  --shadow-sm: 0 3px 10px rgba(0, 0, 0, 0.36), 0 1px 2px rgba(0, 0, 0, 0.24);
-  --shadow-md: 0 12px 32px rgba(0, 0, 0, 0.48), 0 2px 8px rgba(0, 0, 0, 0.28);
-  --shadow-float: 0 20px 48px rgba(0, 0, 0, 0.6), 0 6px 16px rgba(0, 0, 0, 0.34);
+  --shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.34);
+  --shadow-sm: 0 3px 10px rgba(0, 0, 0, 0.42), 0 1px 2px rgba(0, 0, 0, 0.28);
+  --shadow-md: 0 12px 32px rgba(0, 0, 0, 0.54), 0 2px 8px rgba(0, 0, 0, 0.32);
+  --shadow-float: 0 20px 48px rgba(0, 0, 0, 0.66), 0 6px 16px rgba(0, 0, 0, 0.38);
 
   /* highlight.js dark tokens */
   --hljs-text: #d4d8e2;
@@ -156,7 +191,7 @@
   --hljs-keyword: #f472b6;
   --hljs-string: #7dd3fc;
   --hljs-number: #fbbf24;
-  --hljs-title: #60a5fa;
+  --hljs-title: #5e9bff;
   --hljs-attr: #34d399;
   --hljs-built-in: #fb923c;
   --hljs-addition-fg: #dcfce7;
@@ -648,6 +683,18 @@ a:focus-visible,
   border-color: var(--accent-btn-hover);
   color: var(--accent-btn-fg);
 }
+/* Soft active toggle / filter primitive (Craft 3.0 — keeps solid primary CTA reserved for submits) */
+.ui-btn-selected {
+  background: var(--accent-soft);
+  color: var(--accent-primary);
+  border-color: color-mix(in srgb, var(--accent-primary) 26%, transparent);
+  font-weight: 600;
+}
+.ui-btn-selected:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--accent-primary) 17%, transparent);
+  border-color: color-mix(in srgb, var(--accent-primary) 38%, transparent);
+  color: var(--accent-primary);
+}
 .ui-btn-ghost {
   background: transparent;
   border-color: transparent;
@@ -700,6 +747,7 @@ a:focus-visible,
 /* Low-contrast neutral disabled buttons across all variants — no glaring washed-out blue (PR-C-1) */
 .ui-btn:disabled,
 .ui-btn-primary:disabled,
+.ui-btn-selected:disabled,
 .ui-btn-danger:disabled,
 .ui-btn-danger-ghost:disabled,
 .ui-btn-danger-solid:disabled,
@@ -1626,17 +1674,78 @@ a:focus-visible,
   gap: 6px;
 }
 
-/* DiffView clean theme integration + dark high-contrast word highlights (PR-C-6 / PR-C-7) */
+/* Radix Tooltip content primitive (Craft 3.0) */
+.nous-tooltip-content {
+  z-index: var(--z-tooltip, 85);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 280px;
+  padding: 5px 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-strong);
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1.35;
+  box-shadow: var(--shadow-md);
+  pointer-events: none;
+  user-select: none;
+  animation: nous-popover-in var(--duration-fast) var(--ease-out-expo);
+}
+.nous-tooltip-kbd {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 17px;
+  padding: 0 4px;
+  border-radius: 4px;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-subtle);
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 500;
+  line-height: 1;
+}
+
+/* DiffView clean theme integration + Light/Dark contrast polish (Craft 3.0) */
 .diff-tailwindcss-wrapper {
   font-family: var(--font-mono) !important;
   font-size: 12px !important;
   --diff-add-widget--: var(--accent-primary);
   --diff-add-widget-color--: var(--accent-primary-fg);
-  --diff-multi-select-bg: rgba(59, 130, 246, 0.16);
+  --diff-multi-select-bg: rgba(37, 99, 235, 0.14);
+  --diff-multi-select-border: var(--accent-primary);
+}
+.diff-tailwindcss-wrapper[data-theme="light"],
+.diff-tailwindcss-wrapper[data-theme="light"] .diff-style-root {
+  --diff-plain-content--: #ffffff;
+  --diff-plain-lineNumber--: #f8f9fb;
+  --diff-plain-lineNumber-color--: #64748b;
+  --diff-hunk-content--: #f1f5f9;
+  --diff-hunk-lineNumber--: #e2e8f0;
+  --diff-hunk-lineNumber-hover--: #cbd5e1;
+  --diff-hunk-content-color--: #475569;
+  --diff-add-content--: rgba(16, 185, 129, 0.11);
+  --diff-add-lineNumber--: rgba(16, 185, 129, 0.17);
+  --diff-add-content-highlight--: rgba(16, 185, 129, 0.28);
+  --diff-del-content--: rgba(239, 68, 68, 0.1);
+  --diff-del-lineNumber--: rgba(239, 68, 68, 0.16);
+  --diff-del-content-highlight--: rgba(239, 68, 68, 0.26);
+  --diff-border--: rgba(15, 23, 42, 0.08);
+  --diff-empty-content--: #f8f8fa;
+  --diff-add-widget--: var(--accent-primary);
+  --diff-add-widget-color--: #ffffff;
+  --diff-multi-select-bg: rgba(37, 99, 235, 0.14);
   --diff-multi-select-border: var(--accent-primary);
 }
 .diff-tailwindcss-wrapper[data-theme="dark"],
 .diff-tailwindcss-wrapper[data-theme="dark"] .diff-style-root {
+  --diff-plain-content--: #14171f;
+  --diff-plain-lineNumber--: #10131a;
+  --diff-plain-lineNumber-color--: #6b7280;
   --diff-hunk-content--: #161b24;
   --diff-hunk-lineNumber--: #1b222e;
   --diff-hunk-lineNumber-hover--: #253042;
@@ -1645,10 +1754,17 @@ a:focus-visible,
   --diff-del-content--: rgba(153, 27, 27, 0.26);
   --diff-add-content-highlight--: rgba(34, 197, 94, 0.34);
   --diff-del-content-highlight--: rgba(244, 63, 94, 0.36);
+  --diff-border--: rgba(255, 255, 255, 0.065);
+  --diff-empty-content--: #0d0f14;
   --diff-add-widget--: var(--accent-primary);
   --diff-add-widget-color--: var(--accent-primary-fg);
-  --diff-multi-select-bg: rgba(96, 165, 250, 0.24);
-  --diff-multi-select-border: #60a5fa;
+  --diff-multi-select-bg: rgba(94, 155, 255, 0.24);
+  --diff-multi-select-border: #5e9bff;
+}
+[data-density="compact"] .diff-tailwindcss-wrapper td {
+  padding-top: 0 !important;
+  padding-bottom: 0 !important;
+  line-height: 1.38 !important;
 }
 /* Inline review widget (+) button & multi-line selection contrast polish (P0-2) */
 .diff-tailwindcss-wrapper .diff-add-widget {

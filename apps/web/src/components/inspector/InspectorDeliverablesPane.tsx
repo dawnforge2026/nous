@@ -25,6 +25,9 @@ import {
 } from "../../lib/api.js";
 import { copyTextToClipboard } from "../../lib/platform.js";
 import { InlineVisualCard } from "../InlineVisualCard.js";
+import { MarkdownRenderer } from "../MarkdownRenderer.js";
+import { MermaidDiagramCard } from "../MermaidDiagramCard.js";
+import { SvgDiagramCard } from "../SvgDiagramCard.js";
 import {
   dispatchJumpToSessionTurn,
   suggestDeliverableDocSlug,
@@ -278,37 +281,64 @@ export function InspectorDeliverablesPane({
         color: "var(--text-primary)",
       }}
     >
-      {/* Top Filter & Search Header */}
+      {/* Compact Search & Filter Header (no redundant title bar — Row 1 already says 产物) */}
       <div
         style={{
-          padding: "10px 12px 9px",
+          padding: "var(--space-2, 8px) var(--inspector-bar-pad-x, 10px)",
           borderBottom: "1px solid var(--border-hairline)",
           background: "var(--bg-surface)",
           display: "flex",
           flexDirection: "column",
-          gap: 8,
+          gap: 7,
           flexShrink: 0,
         }}
       >
-        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-          <div style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0 }}>
-            <Package size={14} color="var(--accent-primary)" style={{ flexShrink: 0 }} />
-            <span style={{ fontSize: 12.5, fontWeight: 650, color: "var(--text-primary)" }}>
-              会话产物画布
-            </span>
-            <span className="ui-badge mono" style={{ fontSize: 10.5, padding: "0 6px" }}>
-              {deliverables.length}
-            </span>
+        {/* Instant Keyword Search + optional Workstream pill */}
+        <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+          <div style={{ position: "relative", display: "flex", alignItems: "center", flex: 1, minWidth: 0 }}>
+            <Search
+              size={13}
+              color="var(--text-muted)"
+              style={{ position: "absolute", left: 9, pointerEvents: "none" }}
+            />
+            <input
+              type="text"
+              data-testid="deliverables-search-input"
+              className="ui-input"
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              placeholder="筛选图表、文件、媒体或报告..."
+              aria-label="筛选会话产物"
+              style={{
+                height: 28,
+                width: "100%",
+                paddingLeft: 28,
+                paddingRight: query ? 26 : 10,
+                fontSize: 12,
+              }}
+            />
+            {query && (
+              <button
+                type="button"
+                className="nous-icon-btn"
+                aria-label="清除筛选关键词"
+                onClick={() => setQuery("")}
+                style={{ position: "absolute", right: 3, width: 22, height: 22 }}
+              >
+                <X size={12} />
+              </button>
+            )}
           </div>
           {activeWorkstream && (
             <span
               className="ui-badge ui-badge-accent"
               style={{
                 fontSize: 10.5,
-                maxWidth: 160,
+                maxWidth: 130,
                 overflow: "hidden",
                 textOverflow: "ellipsis",
                 whiteSpace: "nowrap",
+                flexShrink: 0,
               }}
               title={`已关联需求：${activeWorkstream.title}`}
             >
@@ -318,47 +348,11 @@ export function InspectorDeliverablesPane({
           )}
         </div>
 
-        {/* Instant Keyword Search */}
-        <div style={{ position: "relative", display: "flex", alignItems: "center" }}>
-          <Search
-            size={13}
-            color="var(--text-muted)"
-            style={{ position: "absolute", left: 9, pointerEvents: "none" }}
-          />
-          <input
-            type="text"
-            data-testid="deliverables-search-input"
-            className="ui-input"
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            placeholder="筛选图表、文件、媒体或报告..."
-            aria-label="筛选会话产物"
-            style={{
-              height: 29,
-              width: "100%",
-              paddingLeft: 28,
-              paddingRight: query ? 26 : 10,
-              fontSize: 12,
-            }}
-          />
-          {query && (
-            <button
-              type="button"
-              className="nous-icon-btn"
-              aria-label="清除筛选关键词"
-              onClick={() => setQuery("")}
-              style={{ position: "absolute", right: 4, width: 22, height: 22 }}
-            >
-              <X size={12} />
-            </button>
-          )}
-        </div>
-
-        {/* Filter Pill Bar */}
+        {/* Filter Pill Bar (soft .ui-btn-selected active state) */}
         <div
           role="tablist"
           aria-label="产物分类筛选"
-          style={{ display: "flex", flexWrap: "wrap", gap: 5 }}
+          style={{ display: "flex", flexWrap: "wrap", gap: 4 }}
         >
           {filterPills.map((pill) => {
             const isSelected = filter === pill.key;
@@ -371,7 +365,7 @@ export function InspectorDeliverablesPane({
                 data-testid={`deliverables-filter-${pill.key}`}
                 aria-selected={isSelected}
                 data-active={isSelected ? "true" : "false"}
-                className={`ui-btn ui-btn-xs ${isSelected ? "ui-btn-primary" : "ui-btn-ghost"}`}
+                className={`ui-btn ui-btn-xs ${isSelected ? "ui-btn-selected" : "ui-btn-ghost"}`}
                 onClick={() => setFilter(pill.key)}
                 style={{
                   height: 24,
@@ -435,9 +429,9 @@ export function InspectorDeliverablesPane({
             <div style={{ fontSize: 13, fontWeight: 600, color: "var(--text-primary)" }}>
               {deliverables.length === 0 ? "当前会话暂无结构化产物" : "没有匹配的产物"}
             </div>
-            <div style={{ fontSize: 12, color: "var(--text-muted)", maxWidth: 280, lineHeight: 1.55 }}>
+            <div style={{ fontSize: 12, color: "var(--text-muted)", maxWidth: 260, lineHeight: 1.55 }}>
               {deliverables.length === 0
-                ? "对话中生成的 Mermaid/SVG/交互式图表、上传媒体、修改的文件或长篇结构化报告会自动汇聚于此，零额外网络请求。"
+                ? "对话中生成的图表、媒体、改动文件或结构化报告会自动汇聚于此。"
                 : "尝试切换分类筛选或清空搜索关键词。"}
             </div>
             {(filter !== "all" || query) && (
@@ -577,7 +571,15 @@ export function InspectorDeliverablesPane({
                 )}
 
                 {item.kind === "visual" && (
-                  item.language === "nous-visual" && isExpanded ? (
+                  item.language === "mermaid" ? (
+                    <div data-testid={`deliverable-visual-mermaid-${idx}`}>
+                      <MermaidDiagramCard source={item.source} theme={theme} />
+                    </div>
+                  ) : item.language === "svg" ? (
+                    <div data-testid={`deliverable-visual-svg-${idx}`}>
+                      <SvgDiagramCard source={item.source} theme={theme} />
+                    </div>
+                  ) : item.language === "nous-visual" && isExpanded ? (
                     <InlineVisualCard
                       id={`deliv_${item.id}`}
                       title={item.title}
@@ -608,22 +610,41 @@ export function InspectorDeliverablesPane({
                 )}
 
                 {item.kind === "report" && (
-                  <div
-                    style={{
-                      fontSize: 12,
-                      color: "var(--text-secondary)",
-                      lineHeight: 1.55,
-                      background: "var(--bg-subtle)",
-                      border: "1px solid var(--border-hairline)",
-                      borderRadius: "var(--radius-sm)",
-                      padding: "7px 9px",
-                      maxHeight: isExpanded ? 280 : undefined,
-                      overflowY: isExpanded ? "auto" : undefined,
-                      whiteSpace: isExpanded ? "pre-wrap" : undefined,
-                    }}
-                  >
-                    {isExpanded ? item.markdown : item.previewSnippet}
-                  </div>
+                  isExpanded ? (
+                    <div
+                      data-testid={`deliverable-report-rendered-${idx}`}
+                      style={{
+                        background: "var(--bg-canvas)",
+                        border: "1px solid var(--border-hairline)",
+                        borderRadius: "var(--radius-sm)",
+                        padding: "10px 12px",
+                        maxHeight: 340,
+                        overflowY: "auto",
+                        fontSize: 12.5,
+                      }}
+                    >
+                      <MarkdownRenderer
+                        content={item.markdown}
+                        eventId={`deliv_report_${item.id}`}
+                        theme={theme}
+                        onFileClick={onOpenFile}
+                      />
+                    </div>
+                  ) : (
+                    <div
+                      style={{
+                        fontSize: 12,
+                        color: "var(--text-secondary)",
+                        lineHeight: 1.55,
+                        background: "var(--bg-subtle)",
+                        border: "1px solid var(--border-hairline)",
+                        borderRadius: "var(--radius-sm)",
+                        padding: "7px 9px",
+                      }}
+                    >
+                      {item.previewSnippet}
+                    </div>
+                  )
                 )}
 
                 {/* Card Actions */}
@@ -651,7 +672,7 @@ export function InspectorDeliverablesPane({
                     </button>
                   )}
 
-                  {(item.kind === "visual" || item.kind === "report") && (
+                  {((item.kind === "visual" && item.language === "nous-visual") || item.kind === "report") && (
                     <button
                       type="button"
                       className="ui-btn ui-btn-ghost ui-btn-xs"
@@ -659,7 +680,7 @@ export function InspectorDeliverablesPane({
                         setExpandedIds((prev) => ({ ...prev, [item.id]: !prev[item.id] }))
                       }
                     >
-                      <span>{isExpanded ? "收起预览" : item.kind === "visual" && item.language === "nous-visual" ? "渲染预览" : "展开预览"}</span>
+                      <span>{isExpanded ? "收起预览" : item.kind === "visual" ? "渲染预览" : "展开阅读"}</span>
                     </button>
                   )}
 
