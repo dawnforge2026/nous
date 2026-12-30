@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import * as Dialog from "@radix-ui/react-dialog";
 import { toast } from "sonner";
+import "../styles/studios-craft3.css";
 import {
   AlertTriangle,
   ArrowUpRight,
@@ -1385,7 +1386,7 @@ export function MemoryCardsPanel({
               data-testid="memory-cat-all"
               data-active={categoryFilter === "all"}
               onClick={() => setCategoryFilter("all")}
-              className={`ui-btn ui-btn-xs ${categoryFilter === "all" ? "ui-btn-primary" : ""}`}
+              className={`ui-btn ui-btn-xs ${categoryFilter === "all" ? "ui-btn-selected" : "ui-btn-subtle"}`}
             >
               全部 ({allCards.length})
             </button>
@@ -2325,7 +2326,7 @@ export function MemoryCardsPanel({
                     </span>
                     <button
                       type="button"
-                      className={`ui-btn ui-btn-xs ${previewMarkdown ? "ui-btn-primary" : ""}`}
+                      className={`ui-btn ui-btn-xs ${previewMarkdown ? "ui-btn-selected" : "ui-btn-subtle"}`}
                       data-testid="memory-preview-toggle"
                       onClick={() => setPreviewMarkdown((v) => !v)}
                     >
