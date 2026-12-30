@@ -6,11 +6,8 @@ import { z } from "zod";
 import { GuardrailError } from "@nous/core-engine";
 import { redactSecrets } from "@nous/knowledge";
 import {
-  AcpPermissionPolicySchema,
-  McpServerConfigSchema,
   ObservatoryRangeSchema,
-  PermissionLevelSchema,
-  SessionCompletionCallbackInputSchema,
+  SubmitTurnRequestSchema,
   type ObservatoryRange,
 } from "@nous/protocol";
 import { isLoopbackRemoteAddress } from "../desktop-cua-helpers.js";
@@ -106,20 +103,7 @@ export function parseSingleByteRange(
 export const gzipAsync = promisify(gzip);
 export const HUB_JSON_GZIP_MIN_BYTES = 2048;
 
-export const SubmitTurnRequestSchema = z.object({
-  userPrompt: z.string().trim().min(1, "userPrompt must be a non-empty string"),
-  cwd: z.string().trim().min(1).optional(),
-  systemPrompt: z.string().optional(),
-  systemContextUpdate: z.string().optional(),
-  allowNewRootOnBudgetExceeded: z.boolean().optional(),
-  permissionLevel: PermissionLevelSchema.optional(),
-  acpPermissionPolicy: AcpPermissionPolicySchema.optional(),
-  artifacts: z.array(z.unknown()).optional(),
-  mcpServers: z.array(McpServerConfigSchema).optional(),
-  additionalReadDirs: z.array(z.string().trim().min(1)).optional(),
-  useSandbox: z.boolean().optional(),
-  completionCallback: SessionCompletionCallbackInputSchema.optional(),
-});
+export { SubmitTurnRequestSchema };
 
 export const WorkstreamBindSessionBodySchema = z.object({
   sessionId: z.string().trim().min(1, "sessionId is required"),

@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import {
   ArtifactRefSchema,
   classifyToolCategory,
+  CLIENT_MESSAGE_ID_MAX_CHARS,
   deriveSidechatTitle,
   isHardL2Rule,
   isToolCallMutating,
@@ -217,6 +218,10 @@ export class TurnService {
   }
 
   public submitTurn(params: SubmitTurnParams): SubmitTurnResult {
+    const normalizedClientMessageId =
+      typeof params.clientMessageId === "string" && params.clientMessageId.trim().length > 0
+        ? params.clientMessageId.trim().slice(0, CLIENT_MESSAGE_ID_MAX_CHARS)
+        : undefined;
     const payloadHash = sha256Json({
       sessionId: params.sessionId,
       userPrompt: params.userPrompt,
@@ -251,6 +256,7 @@ export class TurnService {
           jobId: string;
           turnIndex: number;
           generation: number;
+          clientMessageId?: string;
         };
         return {
           deduplicated: true,
@@ -264,6 +270,7 @@ export class TurnService {
           jobId: saved.jobId,
           turnIndex: saved.turnIndex,
           generation: saved.generation,
+          ...(saved.clientMessageId ? { clientMessageId: saved.clientMessageId } : {}),
         };
       }
 
@@ -631,6 +638,7 @@ export class TurnService {
             ...(params.eventMeta ?? {}),
             text: params.userPrompt,
             permissionLevel: effectivePermission,
+            ...(normalizedClientMessageId ? { clientMessageId: normalizedClientMessageId } : {}),
             ...(params.artifacts && params.artifacts.length > 0 ? { artifacts: params.artifacts } : {}),
           },
           now,
@@ -705,6 +713,7 @@ export class TurnService {
         jobId,
         turnIndex: nextTurn,
         generation: activeSess.generation,
+        ...(normalizedClientMessageId ? { clientMessageId: normalizedClientMessageId } : {}),
       };
       this.ctx.coreDb.db
         .prepare(

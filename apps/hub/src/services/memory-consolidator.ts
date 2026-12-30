@@ -2347,6 +2347,7 @@ export class MemoryConsolidatorService {
             category: card.category,
             key: card.key,
           });
+          this.ctx.services.globalSearchCache?.invalidateMemory();
         }
         continue;
       }

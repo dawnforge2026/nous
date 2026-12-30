@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import type { Hono } from "hono";
+import type { Context, Hono } from "hono";
 import {
   CoreOrchestrator,
   GuardrailError,
@@ -7,11 +7,9 @@ import {
   type SessionRecord,
 } from "@nous/core-engine";
 import {
-  extractMarkdownHeadings,
   redactSecrets,
   redactUnknownPayload,
   searchKnowledgeIndex,
-  type KnowledgeSearchDocument,
 } from "@nous/knowledge";
 import {
   ApprovalGrantScopeKindSchema,
@@ -315,7 +313,7 @@ const CORE_GLOBAL_SEARCH_TYPES = new Set<GlobalSearchEntityType>([
 
 export function registerSessionRoutes(app: Hono, ctx: HubContext): void {
   // Unified cross-corpus global search across sessions, messages, workstreams, docs, knowledge, memory & bookmarks
-  app.get("/api/v1/search/global", (c) => {
+  app.get("/api/v1/search/global", async (c) => {
     const q = (c.req.query("q") ?? "").trim();
     const rawLimit = Number(c.req.query("limit") ?? 20);
     const limit = Number.isFinite(rawLimit) ? Math.min(100, Math.max(1, Math.trunc(rawLimit))) : 20;
@@ -371,152 +369,74 @@ export function registerSessionRoutes(app: Hono, ctx: HubContext): void {
       }
     }
 
-    // 2. Knowledge corpus (INVARIANTS.md, SOUL.md, skills)
+    // 2. Knowledge corpus (INVARIANTS.md, SOUL.md, skills) via non-blocking TTL/write-invalidated cache
     if (requestedTypes.has("knowledge") && !tag && !workstreamId) {
-      const botTarget = matchedBot
-        ? ctx.services.knowledge.botKnowledgeTarget(matchedBot)
-        : undefined;
-      const seenKnowledgeIds = new Set<string>();
-      const kHits = ctx.knowledge.searchKnowledgeIndex(q, botTarget, {
-        limit: Math.min(50, limit * 2),
-      });
-      const nowMs = Date.now();
-      for (const kh of kHits) {
-        if (kh.kind !== "skill" && kh.kind !== "invariant") continue;
-        const id = `knowledge:${kh.kind}:${kh.path ?? kh.name}`;
-        if (seenKnowledgeIds.has(id)) continue;
-        seenKnowledgeIds.add(id);
-        const normalizedScore = Math.min(115, Math.round(52 + kh.score * 2));
-        mergedHits.push(
-          sanitizeGlobalHitForHttp({
-            type: "knowledge",
-            id,
-            title: kh.kind === "invariant" ? `Invariant · ${kh.name}` : kh.name,
-            snippet: buildRedactedHighlightedSnippet(
-              kh.snippet || kh.description || kh.name,
-              q,
-            ),
-            score: normalizedScore,
-            updatedAt: nowMs,
-            knowledgeKind: kh.kind,
-            ...(kh.path ? { path: kh.path } : {}),
-            ...(kh.source ? { source: kh.source } : {}),
-            ...(matchedBot ? { botId: matchedBot.id } : {}),
-          }),
+      const kSnapshot = await ctx.services.globalSearchCache.getKnowledgeSnapshot(matchedBot);
+      if (kSnapshot.docs.length > 0) {
+        const entryByDocKey = new Map(
+          kSnapshot.entries.map((entry) => [
+            `${entry.doc.kind}\0${entry.doc.name}\0${entry.doc.path ?? ""}`,
+            entry,
+          ]),
         );
-      }
-
-      // Also search SOUL.md (global + filtered bot or all bots when unfiltered)
-      const soulDocs: Array<{
-        doc: KnowledgeSearchDocument;
-        botId?: string;
-      }> = [];
-      const globalCompiled = ctx.knowledge.compileTurnContext(botTarget);
-      if (globalCompiled.soulMd?.trim()) {
-        soulDocs.push({
-          doc: {
-            kind: "invariant",
-            name: matchedBot ? `${matchedBot.name} · SOUL.md` : "SOUL.md",
-            source: matchedBot ? "bot" : "global",
-            path: matchedBot ? `bots/${matchedBot.slug}/SOUL.md` : "SOUL.md",
-            description: matchedBot ? `Bot Soul (${matchedBot.name})` : "Global Soul",
-            headings: extractMarkdownHeadings(globalCompiled.soulMd),
-            body: globalCompiled.soulMd,
-          },
-          ...(matchedBot ? { botId: matchedBot.id } : {}),
+        const kHits = searchKnowledgeIndex(q, kSnapshot.docs, {
+          limit: Math.min(80, limit * 3),
         });
-      }
-      if (!matchedBot) {
-        for (const b of ctx.orchestrator.listBots()) {
-          const bTarget = ctx.services.knowledge.botKnowledgeTarget(b);
-          const bInvHits = ctx.knowledge.searchKnowledgeIndex(q, bTarget, { limit: 10 });
-          for (const kh of bInvHits) {
-            if (kh.kind !== "skill" && kh.kind !== "invariant") continue;
-            const id = `knowledge:${kh.kind}:${kh.path ?? kh.name}`;
-            if (seenKnowledgeIds.has(id)) continue;
-            seenKnowledgeIds.add(id);
-            const normalizedScore = Math.min(115, Math.round(52 + kh.score * 2));
-            mergedHits.push(
-              sanitizeGlobalHitForHttp({
-                type: "knowledge",
-                id,
-                title: kh.kind === "invariant" ? `Invariant · ${kh.name}` : kh.name,
-                snippet: buildRedactedHighlightedSnippet(
-                  kh.snippet || kh.description || kh.name,
-                  q,
-                ),
-                score: normalizedScore,
-                updatedAt: nowMs,
-                knowledgeKind: kh.kind,
-                ...(kh.path ? { path: kh.path } : {}),
-                ...(kh.source ? { source: kh.source } : {}),
-                botId: b.id,
-              }),
-            );
-          }
-        }
-      }
-      if (soulDocs.length > 0) {
-        const soulHits = searchKnowledgeIndex(
-          q,
-          soulDocs.map((s) => s.doc),
-          { limit: 10 },
-        );
-        for (const sh of soulHits) {
-          const id = `knowledge:soul:${sh.path ?? sh.name}`;
+        const seenKnowledgeIds = new Set<string>();
+        const nowMs = Date.now();
+        for (const kh of kHits) {
+          const entry = entryByDocKey.get(`${kh.kind}\0${kh.name}\0${kh.path ?? ""}`);
+          const knowledgeKind = entry?.knowledgeKind ?? (kh.kind === "skill" ? "skill" : "invariant");
+          const id = `knowledge:${knowledgeKind}:${kh.path ?? kh.name}`;
           if (seenKnowledgeIds.has(id)) continue;
           seenKnowledgeIds.add(id);
-          const matchedMeta = soulDocs.find((s) => s.doc.path === sh.path);
+          const isSoul = knowledgeKind === "soul";
+          const normalizedScore = isSoul
+            ? Math.min(112, Math.round(50 + kh.score * 2))
+            : Math.min(115, Math.round(52 + kh.score * 2));
+          const title =
+            knowledgeKind === "invariant" ? `Invariant · ${kh.name}` : kh.name;
+          const snippetRaw = isSoul
+            ? (entry?.doc.body || kh.snippet || kh.name)
+            : (kh.snippet || kh.description || kh.name);
           mergedHits.push(
             sanitizeGlobalHitForHttp({
               type: "knowledge",
               id,
-              title: sh.name,
-              snippet: buildRedactedHighlightedSnippet(
-                matchedMeta?.doc.body || sh.snippet || sh.name,
-                q,
-              ),
-              score: Math.min(112, Math.round(50 + sh.score * 2)),
+              title,
+              snippet: buildRedactedHighlightedSnippet(snippetRaw, q),
+              score: normalizedScore,
               updatedAt: nowMs,
-              knowledgeKind: "soul",
-              ...(sh.path ? { path: sh.path } : {}),
-              ...(sh.source ? { source: sh.source } : {}),
-              ...(matchedMeta?.botId ? { botId: matchedMeta.botId } : {}),
+              knowledgeKind,
+              ...(kh.path ? { path: kh.path } : {}),
+              ...(kh.source ? { source: kh.source } : {}),
+              ...(entry?.botId ? { botId: entry.botId } : matchedBot ? { botId: matchedBot.id } : {}),
             }),
           );
         }
       }
     }
 
-    // 3. Bounded State Memory active cards (global, bot, project scopes)
+    // 3. Bounded State Memory active cards (global, bot, project scopes) via non-blocking TTL/write-invalidated cache
     if (requestedTypes.has("memory") && !tag && !workstreamId) {
-      const activeCards = ctx.knowledge.listMemoryCards({
-        scope: "all",
-        includeExpired: false,
-      });
-      const filteredCards = matchedBot
-        ? activeCards.filter(
-            (card) => card.scope === "global" || (card.scope === "bot" && card.scopeId === matchedBot.slug),
-          )
-        : activeCards;
+      const mSnapshot = await ctx.services.globalSearchCache.getMemorySnapshot();
+      const memDocs = matchedBot
+        ? mSnapshot.docs.filter((doc) => {
+            const card = doc.path ? mSnapshot.cardByPath.get(doc.path) : undefined;
+            return (
+              card !== undefined &&
+              (card.scope === "global" || (card.scope === "bot" && card.scopeId === matchedBot.slug))
+            );
+          })
+        : mSnapshot.docs;
 
-      if (filteredCards.length > 0) {
-        const cardByPath = new Map(filteredCards.map((card) => [card.relativePath, card]));
+      if (memDocs.length > 0) {
         const botsBySlug = new Map(ctx.orchestrator.listBots().map((b) => [b.slug, b]));
-        const memDocs: KnowledgeSearchDocument[] = filteredCards.map((card) => ({
-          kind: "memory",
-          name: `${card.category}/${card.key}`,
-          source: card.scope,
-          path: card.relativePath,
-          description: card.summary,
-          headings: card.content ? extractMarkdownHeadings(card.content) : [],
-          body: `${card.summary}\n${card.content}`,
-        }));
         const memHits = searchKnowledgeIndex(q, memDocs, {
           limit: Math.min(50, limit * 2),
         });
         for (const mh of memHits) {
-          const card = mh.path ? cardByPath.get(mh.path) : undefined;
+          const card = mh.path ? mSnapshot.cardByPath.get(mh.path) : undefined;
           const cardBot =
             card?.scope === "bot" && card.scopeId ? botsBySlug.get(card.scopeId) : undefined;
           const updatedAtMs = card?.updatedAt ? Date.parse(card.updatedAt) : Date.now();
@@ -771,6 +691,169 @@ export function registerSessionRoutes(app: Hono, ctx: HubContext): void {
       pendingAsyncContinuation,
       ...(liveSnapshot?.thinkingText ? { liveThinking: liveSnapshot.thinkingText } : {}),
       ...(activeTurnStartedAt !== null ? { activeTurnStartedAt } : {}),
+    });
+  });
+
+  // Single-RTT session hydration (strictly local SQLite + in-memory snapshots; never blocks on node RPCs)
+  app.get("/api/v1/sessions/:id/hydrate", (c) => {
+    const sessionId = c.req.param("id");
+    const rawSession = ctx.orchestrator.getSessionWithDerivedState(sessionId);
+    if (!rawSession) {
+      return c.json({ error: "SESSION_NOT_FOUND", message: `Unknown session: ${sessionId}` }, 404);
+    }
+
+    const rawTail = c.req.query("tail");
+    const rawTurnsLimit = c.req.query("turnsLimit");
+    const rawMaxEvents = c.req.query("maxEvents");
+    const includeSuperseded =
+      c.req.query("includeSuperseded") === "1" || c.req.query("includeSuperseded") === "true";
+    const includeSubagentDetails =
+      c.req.query("includeSubagentDetails") === "1" ||
+      c.req.query("includeSubagentDetails") === "true";
+    const excludeSubagentDetails = !includeSubagentDetails;
+
+    let tail: number | undefined;
+    if (rawTail !== undefined && rawTail.trim() !== "") {
+      const parsed = Number(rawTail);
+      if (!Number.isFinite(parsed) || !Number.isInteger(parsed) || parsed < 1) {
+        return c.json(
+          { error: "VALIDATION_ERROR", message: "tail must be a positive integer" },
+          400,
+        );
+      }
+      tail = Math.min(2000, parsed);
+    }
+
+    let turnsLimit: number | undefined;
+    if (rawTurnsLimit !== undefined && rawTurnsLimit.trim() !== "") {
+      const parsed = Number(rawTurnsLimit);
+      if (!Number.isFinite(parsed) || !Number.isInteger(parsed) || parsed < 1) {
+        return c.json(
+          { error: "VALIDATION_ERROR", message: "turnsLimit must be a positive integer" },
+          400,
+        );
+      }
+      turnsLimit = Math.min(50, parsed);
+    }
+
+    let maxEvents: number | undefined;
+    if (rawMaxEvents !== undefined && rawMaxEvents.trim() !== "") {
+      const parsed = Number(rawMaxEvents);
+      if (!Number.isFinite(parsed) || !Number.isInteger(parsed) || parsed < 1) {
+        return c.json(
+          { error: "VALIDATION_ERROR", message: "maxEvents must be a positive integer" },
+          400,
+        );
+      }
+      maxEvents = Math.min(2000, parsed);
+    }
+
+    // Default to bounded tail=200 when neither tail nor turnsLimit is specified
+    const effectiveTail = tail === undefined && turnsLimit === undefined ? 200 : tail;
+
+    const events = ctx.orchestrator.listSessionEvents(sessionId, {
+      ...(effectiveTail !== undefined ? { tail: effectiveTail } : {}),
+      ...(turnsLimit !== undefined ? { turnsLimit } : {}),
+      ...(maxEvents !== undefined ? { maxEvents } : {}),
+      ...(includeSuperseded ? { includeSuperseded: true } : {}),
+      excludeSubagentDetails,
+    });
+    const earliestSeq = events.length > 0 ? events[0]!.seq : null;
+    const latestSeq = events.length > 0 ? events[events.length - 1]!.seq : null;
+    const hasMoreBefore =
+      earliestSeq !== null
+        ? ctx.orchestrator.countSessionEventsBefore(sessionId, earliestSeq, {
+            includeSuperseded,
+            excludeSubagentDetails,
+          }) > 0
+        : false;
+
+    const isRunningSession = isActiveTurnStatus(rawSession.status);
+    const activeTurnStartedAt = isRunningSession
+      ? ctx.orchestrator.getActiveTurnStartedAt(sessionId)
+      : null;
+    const liveSnapshot = isRunningSession
+      ? ctx.services.outboxAndEvents.getLiveThinkingSnapshot(sessionId)
+      : null;
+    const liveTextSnapshot = isRunningSession
+      ? ctx.services.outboxAndEvents.getLiveTextSnapshot(sessionId)
+      : null;
+    const mergedSession = ctx.services.turnLifecycle.mergeLiveSessionUsage(rawSession);
+    const safeSession = {
+      ...mergedSession,
+      ...(activeTurnStartedAt !== null ? { activeTurnStartedAt } : {}),
+    };
+    const contextMeter = computeSessionContextMeter(mergedSession);
+
+    const reqBaseUrl = ctx.resolveRequestBaseUrl({
+      host: c.req.header("host"),
+      xForwardedProto: c.req.header("x-forwarded-proto"),
+    });
+    const safeEvents = events.map((ev) => sanitizeEventForHttp(ev, reqBaseUrl, ctx));
+
+    const turnIndices = new Set<number>();
+    for (const ev of events) {
+      turnIndices.add(ev.turnIndex);
+    }
+    if (isRunningSession && rawSession.turnCount > 0) {
+      turnIndices.add(rawSession.turnCount);
+    }
+    const subagentSummaries =
+      turnIndices.size > 0
+        ? ctx.orchestrator
+            .listSubagentSummaries(sessionId, { turnIndices: [...turnIndices] })
+            .map(redactSubagentSummary)
+        : [];
+
+    const rolloverChain = ctx.services.turnLifecycle.redactRolloverChainContinuityBriefs(
+      ctx.orchestrator.getSessionRolloverChain(sessionId),
+    );
+    const chainSessionIds = rolloverChain.generations.map((g) => g.sessionId);
+    const queuedTurns = ctx.orchestrator.listSessionQueue(sessionId);
+    const nativeCapabilities = ctx.services.nativeCapabilities.getSessionSnapshot(rawSession);
+    const activeWakeups = ctx.orchestrator.listCronJobs({
+      scheduleMode: "once",
+      sessionIds: chainSessionIds.length > 0 ? chainSessionIds : [sessionId],
+      activeOnly: true,
+    });
+    const races = ctx.services.race.listRaces({
+      parentSessionId: sessionId,
+      limit: 20,
+    });
+    const pendingApprovals = ctx.orchestrator
+      .listPendingApprovals(200)
+      .filter((a) => a.sessionId === sessionId)
+      .map((a) => ({
+        ...a,
+        expiresAt: a.expiresAt ?? a.createdAt + ctx.approvalTimeoutMs,
+      }));
+    const pendingDecisions = ctx.orchestrator
+      .listDecisionRequests({ status: "pending", sessionId, limit: 100 })
+      .map((d) => ctx.services.decisions.enrichDecisionRequest(d));
+    const pendingTakeovers = ctx.orchestrator
+      .listPendingBrowserTakeovers({ sessionId })
+      .map((t) => ctx.services.browser.enrichBrowserTakeover(t));
+
+    return c.json({
+      generatedAt: Date.now(),
+      session: safeSession,
+      contextMeter,
+      ...(liveTextSnapshot?.text ? { liveText: liveTextSnapshot.text } : {}),
+      ...(liveSnapshot?.thinkingText ? { liveThinking: liveSnapshot.thinkingText } : {}),
+      ...(activeTurnStartedAt !== null ? { activeTurnStartedAt } : {}),
+      events: safeEvents,
+      subagentSummaries,
+      hasMoreBefore,
+      earliestSeq,
+      latestSeq,
+      rolloverChain,
+      queuedTurns,
+      nativeCapabilities,
+      activeWakeups,
+      races,
+      pendingApprovals,
+      pendingDecisions,
+      pendingTakeovers,
     });
   });
 
@@ -1501,9 +1584,9 @@ export function registerSessionRoutes(app: Hono, ctx: HubContext): void {
     return c.json({ ...res, cancelledApprovals });
   });
 
-  app.post("/api/v1/sessions/:id/turns", async (c) => {
+  const handleSubmitTurn = async (c: Context) => {
     try {
-      const sessionId = c.req.param("id");
+      const sessionId = c.req.param("id") ?? "";
       let rawBody: unknown;
       try {
         rawBody = await c.req.json();
@@ -1562,6 +1645,7 @@ export function registerSessionRoutes(app: Hono, ctx: HubContext): void {
         requestId,
         sessionId,
         userPrompt: body.userPrompt,
+        ...(body.clientMessageId ? { clientMessageId: body.clientMessageId } : {}),
         cwd: body.cwd,
         systemPrompt: body.systemPrompt,
         ...(typeof body.systemContextUpdate === "string" && body.systemContextUpdate.trim()
@@ -1605,7 +1689,10 @@ export function registerSessionRoutes(app: Hono, ctx: HubContext): void {
       }
       throw err;
     }
-  });
+  };
+
+  app.post("/api/v1/sessions/:id/turns", handleSubmitTurn);
+  app.post("/api/v1/sessions/:id/messages", handleSubmitTurn);
 
   app.post("/api/v1/sessions/:id/steer", async (c) => {
     try {

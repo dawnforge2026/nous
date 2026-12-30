@@ -377,6 +377,11 @@ export class MemoryService implements MemoryServiceFacade {
     });
 
     try {
+      this.ctx.services.globalSearchCache?.invalidateMemory();
+    } catch {
+      // Cache invalidation is best-effort
+    }
+    try {
       this.ctx.services.knowledgeIndex?.syncMemoryCardsNow();
     } catch {
       // Incremental index sync is best-effort
@@ -418,6 +423,11 @@ export class MemoryService implements MemoryServiceFacade {
       date: opts.date,
     });
 
+    try {
+      this.ctx.services.globalSearchCache?.invalidateMemory();
+    } catch {
+      // Cache invalidation is best-effort
+    }
     try {
       this.ctx.services.knowledgeIndex?.syncMemoryCardsNow();
     } catch {
@@ -526,6 +536,11 @@ export class MemoryService implements MemoryServiceFacade {
       category: opts.category,
       key: opts.key,
     });
+    try {
+      this.ctx.services.globalSearchCache?.invalidateMemory();
+    } catch {
+      // Cache invalidation is best-effort
+    }
     try {
       this.ctx.services.knowledgeIndex?.syncMemoryCardsNow();
     } catch {
