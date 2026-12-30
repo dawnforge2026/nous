@@ -415,7 +415,7 @@ struct iPadCockpitView: View {
                 highlightTurnIndex: store.pendingHighlightTurnIndex,
                 showInlineOfflineBanner: false
             )
-            .id("\(sessionId)-\(store.pendingHighlightTurnIndex ?? -1)")
+            .id(sessionId)
         } else {
             emptyDetailView
         }

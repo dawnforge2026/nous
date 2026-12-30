@@ -55,6 +55,9 @@
 		A12700022C00000100000001 /* PromptTemplatePickerSheetView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A22700022C00000100000001 /* PromptTemplatePickerSheetView.swift */; };
 		A12700032C00000100000001 /* MemoryCardsSheetView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A22700032C00000100000001 /* MemoryCardsSheetView.swift */; };
 		A12800012C00000100000001 /* SelectableTextSheetView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A22800012C00000100000001 /* SelectableTextSheetView.swift */; };
+		A12900012C00000100000001 /* ConversationScrollController.swift in Sources */ = {isa = PBXBuildFile; fileRef = A22900012C00000100000001 /* ConversationScrollController.swift */; };
+		A12900022C00000100000001 /* ConversationComposerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A22900022C00000100000001 /* ConversationComposerView.swift */; };
+		A12900032C00000100000001 /* ConversationMessageRows.swift in Sources */ = {isa = PBXBuildFile; fileRef = A22900032C00000100000001 /* ConversationMessageRows.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -119,6 +122,9 @@
 		A22700022C00000100000001 /* PromptTemplatePickerSheetView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PromptTemplatePickerSheetView.swift; sourceTree = "<group>"; };
 		A22700032C00000100000001 /* MemoryCardsSheetView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MemoryCardsSheetView.swift; sourceTree = "<group>"; };
 		A22800012C00000100000001 /* SelectableTextSheetView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SelectableTextSheetView.swift; sourceTree = "<group>"; };
+		A22900012C00000100000001 /* ConversationScrollController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConversationScrollController.swift; sourceTree = "<group>"; };
+		A22900022C00000100000001 /* ConversationComposerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConversationComposerView.swift; sourceTree = "<group>"; };
+		A22900032C00000100000001 /* ConversationMessageRows.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConversationMessageRows.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -189,6 +195,9 @@
 				A20000042C00000100000001 /* NeedsYouView.swift */,
 				A20000052C00000100000001 /* SessionsListView.swift */,
 				A20000062C00000100000001 /* ConversationDetailView.swift */,
+				A22900012C00000100000001 /* ConversationScrollController.swift */,
+				A22900022C00000100000001 /* ConversationComposerView.swift */,
+				A22900032C00000100000001 /* ConversationMessageRows.swift */,
 				A20000232C00000100000001 /* SubagentOverviewCardView.swift */,
 				A20000242C00000100000001 /* SubagentDetailSheetView.swift */,
 				A200001A2C00000100000001 /* SessionInspectorSheetView.swift */,
@@ -371,6 +380,9 @@
 				A10000042C00000100000001 /* NeedsYouView.swift in Sources */,
 				A10000052C00000100000001 /* SessionsListView.swift in Sources */,
 				A10000062C00000100000001 /* ConversationDetailView.swift in Sources */,
+				A12900012C00000100000001 /* ConversationScrollController.swift in Sources */,
+				A12900022C00000100000001 /* ConversationComposerView.swift in Sources */,
+				A12900032C00000100000001 /* ConversationMessageRows.swift in Sources */,
 				A10000222C00000100000001 /* SubagentOverviewCardView.swift in Sources */,
 				A10000232C00000100000001 /* SubagentDetailSheetView.swift in Sources */,
 				A10000192C00000100000001 /* SessionInspectorSheetView.swift in Sources */,
