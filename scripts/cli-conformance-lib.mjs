@@ -424,6 +424,7 @@ function buildSingleProviderConfig(providerId, override, discoveredById, provide
         : {}),
       ...(override.cliBypassArgs ? { cliBypassArgs: override.cliBypassArgs } : {}),
       ...(override.cliNonBypassArgs ? { cliNonBypassArgs: override.cliNonBypassArgs } : {}),
+      ...(override.cliNonBypassEnv ? { cliNonBypassEnv: override.cliNonBypassEnv } : {}),
       initializeTimeoutMs: override.initializeTimeoutMs ?? 35_000,
       ...(override.setupRpcTimeoutMs !== undefined
         ? { setupRpcTimeoutMs: override.setupRpcTimeoutMs }

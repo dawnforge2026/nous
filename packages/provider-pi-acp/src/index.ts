@@ -38,4 +38,8 @@ export {
   type PiAcpServerOptions,
   type PiSessionModeId,
 } from "./server.js";
-export { parsePiAcpCliArgs, type ParsedPiAcpCliArgs } from "./cli.js";
+export {
+  configurePiAcpHttpProxyDispatcher,
+  parsePiAcpCliArgs,
+  type ParsedPiAcpCliArgs,
+} from "./cli.js";

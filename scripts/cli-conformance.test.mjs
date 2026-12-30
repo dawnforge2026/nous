@@ -1178,4 +1178,22 @@ describe("cli-conformance full mock-ACP end-to-end verification", () => {
       }
     },
   );
+
+  it("forwards cliNonBypassEnv on raw command provider overrides", async () => {
+    const { configs } = await resolveProviderLaunchConfigs({
+      requestedProviders: ["codex-acp"],
+      lookupExecutable: () => null,
+      providerConfigs: {
+        "codex-acp": {
+          command: process.execPath,
+          args: ["-e", "process.exit(0)"],
+          cliNonBypassEnv: { CODEX_CONFIG: JSON.stringify({ approvals_reviewer: "user" }) },
+        },
+      },
+    });
+    assert.equal(configs.length, 1);
+    assert.deepEqual(configs[0]?.cliNonBypassEnv, {
+      CODEX_CONFIG: JSON.stringify({ approvals_reviewer: "user" }),
+    });
+  });
 });

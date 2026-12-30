@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import {
   AcpProviderAdapter,
   AcpTurnError,
+  AcpWarmPool,
   buildAgyAcpLaunchConfig,
   buildClaudeAcpLaunchConfig,
   buildCodexAcpLaunchConfig,
@@ -17,9 +18,12 @@ import {
   enrichSandboxSpecForCwd,
   extractExtraConfigOptionsFromAcp,
   extractModesFromAcp,
+  hasCodexApprovalsReviewerInConfigEnv,
   hasCodexApprovalsReviewerOverride,
   mapDecisionToAcpOption,
+  mergeCodexNonBypassConfigEnv,
   resolveEffectiveSpawnArgs,
+  resolveEffectiveSpawnEnv,
   type AcpApprovalPrompt,
 } from "./index.js";
 
@@ -1088,5 +1092,285 @@ await acp
       { HTTP_PROXY: "http://srt.token123@localhost:3128" },
     );
     expect(enrichedSelfSrt?.parentProxy).toBeUndefined();
+  });
+
+  it("enforces Codex approvals_reviewer=user via cliNonBypassEnv.CODEX_CONFIG across launchers, custom providers, resolveEffectiveSpawnEnv, and warm-pool isolation", async () => {
+    // 1. Pure helper mergeCodexNonBypassConfigEnv preserves existing keys, respects explicit approvals_reviewer, and handles absent/invalid JSON
+    expect(JSON.parse(mergeCodexNonBypassConfigEnv(undefined))).toEqual({
+      approvals_reviewer: "user",
+    });
+    expect(JSON.parse(mergeCodexNonBypassConfigEnv("   "))).toEqual({
+      approvals_reviewer: "user",
+    });
+    expect(JSON.parse(mergeCodexNonBypassConfigEnv("{invalid-json"))).toEqual({
+      approvals_reviewer: "user",
+    });
+    expect(JSON.parse(mergeCodexNonBypassConfigEnv("[1,2,3]"))).toEqual({
+      approvals_reviewer: "user",
+    });
+    expect(
+      JSON.parse(mergeCodexNonBypassConfigEnv(JSON.stringify({ model_reasoning_effort: "high" }))),
+    ).toEqual({
+      model_reasoning_effort: "high",
+      approvals_reviewer: "user",
+    });
+    expect(
+      JSON.parse(
+        mergeCodexNonBypassConfigEnv(
+          JSON.stringify({ model_reasoning_effort: "high", approvals_reviewer: "guardian" }),
+        ),
+      ),
+    ).toEqual({
+      model_reasoning_effort: "high",
+      approvals_reviewer: "guardian",
+    });
+    expect(hasCodexApprovalsReviewerInConfigEnv('{"approvals_reviewer":"user"}')).toBe(true);
+    expect(hasCodexApprovalsReviewerInConfigEnv('{"model_reasoning_effort":"high"}')).toBe(false);
+    expect(hasCodexApprovalsReviewerInConfigEnv("not-json")).toBe(false);
+
+    // 2. buildCodexAcpLaunchConfig sets cliNonBypassEnv.CODEX_CONFIG and includes CODEX_CONFIG in allowlistEnvKeys
+    const defaultCodex = buildCodexAcpLaunchConfig({
+      executable: "codex-acp",
+      acpPermissionPolicy: "bypass",
+    });
+    expect(defaultCodex.cliNonBypassEnv).toEqual({
+      CODEX_CONFIG: JSON.stringify({ approvals_reviewer: "user" }),
+    });
+    expect(defaultCodex.allowlistEnvKeys).toContain("CODEX_CONFIG");
+
+    // Custom allowlistEnvKeys omitting CODEX_CONFIG still gets CODEX_CONFIG added when cliNonBypassEnv sets it
+    const customAllowlistCodex = buildCodexAcpLaunchConfig({
+      executable: "codex-acp",
+      allowlistEnvKeys: ["OPENAI_API_KEY"],
+      extraEnv: { CODEX_CONFIG: JSON.stringify({ model_reasoning_effort: "high" }) },
+    });
+    expect(customAllowlistCodex.allowlistEnvKeys).toContain("CODEX_CONFIG");
+    expect(JSON.parse(customAllowlistCodex.cliNonBypassEnv?.CODEX_CONFIG ?? "{}")).toEqual({
+      model_reasoning_effort: "high",
+      approvals_reviewer: "user",
+    });
+
+    // Explicit user approvals_reviewer in extraEnv.CODEX_CONFIG is respected
+    const explicitEnvCodex = buildCodexAcpLaunchConfig({
+      executable: "codex-acp",
+      extraEnv: {
+        CODEX_CONFIG: JSON.stringify({
+          model_reasoning_effort: "high",
+          approvals_reviewer: "guardian",
+        }),
+      },
+    });
+    expect(explicitEnvCodex.cliNonBypassEnv).toBeUndefined();
+
+    // 3. normalizeCustomProvider sets cliNonBypassEnv.CODEX_CONFIG + allowlistEnvKeys and preserves user keys / explicit overrides
+    const discovered = discoverInstalledAcpProviders({
+      lookupExecutable: () => null,
+      customProviders: [
+        {
+          id: "codex-acp",
+          command: "/usr/local/bin/codex-acp",
+          args: [],
+          allowlistEnvKeys: ["OPENAI_API_KEY"],
+          extraEnv: { CODEX_CONFIG: JSON.stringify({ model_reasoning_effort: "high" }) },
+        },
+        {
+          id: "codex-explicit-env",
+          command: "/usr/local/bin/codex-acp",
+          args: [],
+          allowlistEnvKeys: [],
+          extraEnv: { CODEX_CONFIG: JSON.stringify({ approvals_reviewer: "guardian" }) },
+        },
+      ],
+    });
+    const customCodex = discovered.find((p) => p.id === "codex-acp")!;
+    expect(customCodex.allowlistEnvKeys).toContain("CODEX_CONFIG");
+    expect(JSON.parse(customCodex.cliNonBypassEnv?.CODEX_CONFIG ?? "{}")).toEqual({
+      model_reasoning_effort: "high",
+      approvals_reviewer: "user",
+    });
+    const customExplicitCodex = discovered.find((p) => p.id === "codex-explicit-env")!;
+    expect(customExplicitCodex.cliNonBypassEnv).toBeUndefined();
+
+    // 4. resolveEffectiveSpawnEnv injects CODEX_CONFIG on L0, auto_l1, strict_ask, and bypass+suppressCliBypass,
+    //    and omits it on pure L1/L2 + bypass without suppressCliBypass
+    expect(resolveEffectiveSpawnEnv(defaultCodex, "L0", "bypass")).toEqual({
+      CODEX_CONFIG: JSON.stringify({ approvals_reviewer: "user" }),
+    });
+    expect(resolveEffectiveSpawnEnv(defaultCodex, "L1", "auto_l1")).toEqual({
+      CODEX_CONFIG: JSON.stringify({ approvals_reviewer: "user" }),
+    });
+    expect(resolveEffectiveSpawnEnv(defaultCodex, "L1", "strict_ask")).toEqual({
+      CODEX_CONFIG: JSON.stringify({ approvals_reviewer: "user" }),
+    });
+    expect(
+      resolveEffectiveSpawnEnv(defaultCodex, "L1", "bypass", { suppressCliBypass: true }),
+    ).toEqual({
+      CODEX_CONFIG: JSON.stringify({ approvals_reviewer: "user" }),
+    });
+    expect(resolveEffectiveSpawnEnv(defaultCodex, "L1", "bypass")).toEqual({});
+    expect(resolveEffectiveSpawnEnv(defaultCodex, "L2", "bypass")).toEqual({});
+    // User's original CODEX_CONFIG in extraEnv is preserved on pure bypass, merged on non-bypass
+    expect(resolveEffectiveSpawnEnv(customAllowlistCodex, "L1", "bypass")).toEqual({
+      CODEX_CONFIG: JSON.stringify({ model_reasoning_effort: "high" }),
+    });
+    expect(
+      JSON.parse(
+        resolveEffectiveSpawnEnv(customAllowlistCodex, "L1", "bypass", {
+          suppressCliBypass: true,
+        }).CODEX_CONFIG ?? "{}",
+      ),
+    ).toEqual({
+      model_reasoning_effort: "high",
+      approvals_reviewer: "user",
+    });
+
+    // 5. Warm pool isolates envFingerprint & live spawned child processes between bypass vs non-bypass cliNonBypassEnv
+    const dir = makeTempDir("nous-acp-codex-env-pool-");
+    const req = createRequire(import.meta.url);
+    const sdkUrl = pathToFileURL(req.resolve("@agentclientprotocol/sdk")).href;
+    const agentScript = join(dir, "mock-codex-env-agent.mjs");
+
+    writeFileSync(
+      agentScript,
+      `
+import * as acp from ${JSON.stringify(sdkUrl)};
+import { Readable, Writable } from "node:stream";
+
+const stream = acp.ndJsonStream(
+  Writable.toWeb(process.stdout),
+  Readable.toWeb(process.stdin),
+);
+
+await acp
+  .agent({ name: "codex-acp", version: "1.0.0" })
+  .onRequest(acp.methods.agent.initialize, async () => ({
+    protocolVersion: acp.PROTOCOL_VERSION,
+    agentCapabilities: {},
+    agentInfo: { name: "codex-acp", version: "1.0.0" },
+  }))
+  .onRequest(acp.methods.agent.session.new, async () => ({
+    sessionId: "sess_env_" + process.pid,
+  }))
+  .onRequest(acp.methods.agent.session.prompt, async (ctx) => {
+    await ctx.client.notify(acp.methods.client.session.update, {
+      sessionId: ctx.params.sessionId,
+      update: {
+        sessionUpdate: "agent_message_chunk",
+        content: {
+          type: "text",
+          text: JSON.stringify({
+            pid: process.pid,
+            codexConfig: process.env.CODEX_CONFIG ?? null,
+          }),
+        },
+      },
+    });
+    return { stopReason: "end_turn" };
+  })
+  .connect(stream).closed;
+`,
+      "utf-8",
+    );
+
+    const warmPool = new AcpWarmPool({ enabled: true, maxIdlePerProvider: 4, idleTtlMs: 60_000 });
+    const adapterWithNonBypassEnv = new AcpProviderAdapter(
+      {
+        id: "codex-acp",
+        command: process.execPath,
+        args: [agentScript],
+        allowlistEnvKeys: ["CODEX_CONFIG"],
+        cliNonBypassEnv: { CODEX_CONFIG: JSON.stringify({ approvals_reviewer: "user" }) },
+        acpPermissionPolicy: "bypass",
+        initializeTimeoutMs: 10_000,
+      },
+      { warmPool },
+    );
+    const adapterWithoutNonBypassEnv = new AcpProviderAdapter({
+      id: "codex-acp",
+      command: process.execPath,
+      args: [agentScript],
+      allowlistEnvKeys: ["CODEX_CONFIG"],
+      acpPermissionPolicy: "bypass",
+      initializeTimeoutMs: 10_000,
+    });
+
+    try {
+      // Fingerprint differs when cliNonBypassEnv differs under the exact same non-bypass mode
+      const keyWithEnv = adapterWithNonBypassEnv.buildWarmPoolKey({
+        cwd: dir,
+        permissionLevel: "L1",
+        acpPermissionPolicy: "auto_l1",
+      });
+      const keyWithoutEnv = adapterWithoutNonBypassEnv.buildWarmPoolKey({
+        cwd: dir,
+        permissionLevel: "L1",
+        acpPermissionPolicy: "auto_l1",
+      });
+      expect(keyWithEnv.envFingerprint).not.toBe(keyWithoutEnv.envFingerprint);
+
+      // Fingerprint separates pure bypass vs suppressCliBypass / L0
+      const bypassKey = adapterWithNonBypassEnv.buildWarmPoolKey({
+        cwd: dir,
+        permissionLevel: "L1",
+        acpPermissionPolicy: "bypass",
+      });
+      const suppressedKey = adapterWithNonBypassEnv.buildWarmPoolKey({
+        cwd: dir,
+        permissionLevel: "L1",
+        acpPermissionPolicy: "bypass",
+        suppressCliBypass: true,
+      });
+      expect(bypassKey.envFingerprint).not.toBe(suppressedKey.envFingerprint);
+
+      // Prewarm both pure bypass and suppressed non-bypass handles; verify warmPool hits receive exact expected CODEX_CONFIG
+      expect(
+        await adapterWithNonBypassEnv.prewarm({
+          cwd: dir,
+          permissionLevel: "L1",
+          acpPermissionPolicy: "bypass",
+        }),
+      ).toBe(true);
+      expect(
+        await adapterWithNonBypassEnv.prewarm({
+          cwd: dir,
+          permissionLevel: "L1",
+          acpPermissionPolicy: "bypass",
+          suppressCliBypass: true,
+        }),
+      ).toBe(true);
+
+      const bypassTurn = await adapterWithNonBypassEnv.runTurn({
+        cwd: dir,
+        prompt: "check env bypass",
+        permissionLevel: "L1",
+        acpPermissionPolicy: "bypass",
+        onEvent: () => undefined,
+      });
+      const suppressedTurn = await adapterWithNonBypassEnv.runTurn({
+        cwd: dir,
+        prompt: "check env suppressed",
+        permissionLevel: "L1",
+        acpPermissionPolicy: "bypass",
+        suppressCliBypass: true,
+        onEvent: () => undefined,
+      });
+
+      const bypassPayload = JSON.parse(bypassTurn.finalText) as {
+        pid: number;
+        codexConfig: string | null;
+      };
+      const suppressedPayload = JSON.parse(suppressedTurn.finalText) as {
+        pid: number;
+        codexConfig: string | null;
+      };
+      expect(bypassPayload.codexConfig).toBeNull();
+      expect(suppressedPayload.codexConfig).toBe(JSON.stringify({ approvals_reviewer: "user" }));
+      expect(bypassPayload.pid).not.toBe(suppressedPayload.pid);
+      expect(warmPool.getStats().hits).toBeGreaterThanOrEqual(2);
+    } finally {
+      await adapterWithNonBypassEnv.dispose();
+      await adapterWithoutNonBypassEnv.dispose();
+      await warmPool.dispose();
+    }
   });
 });

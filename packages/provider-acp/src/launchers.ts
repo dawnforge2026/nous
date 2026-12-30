@@ -134,7 +134,12 @@ function extractGeminiDirFromArgs(args: readonly string[]): string | undefined {
   }
   return undefined;
 }
-const DEFAULT_CODEX_ENV_ALLOWLIST = ["OPENAI_API_KEY", "OPENAI_BASE_URL", "CODEX_HOME"];
+const DEFAULT_CODEX_ENV_ALLOWLIST = [
+  "OPENAI_API_KEY",
+  "OPENAI_BASE_URL",
+  "CODEX_HOME",
+  "CODEX_CONFIG",
+];
 const DEFAULT_CLAUDE_ENV_ALLOWLIST = ["ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "CLAUDE_CONFIG_DIR"];
 const DEFAULT_GEMINI_ENV_ALLOWLIST = ["GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_CLOUD_PROJECT"];
 const DEFAULT_OPENCODE_ENV_ALLOWLIST = [
@@ -364,6 +369,51 @@ export function hasCodexApprovalsReviewerOverride(args: readonly string[]): bool
 }
 
 /**
+ * Returns true if `existingCodexConfig` is a JSON plain object string that already explicitly
+ * configures `approvals_reviewer`.
+ */
+export function hasCodexApprovalsReviewerInConfigEnv(existingCodexConfig?: string): boolean {
+  if (typeof existingCodexConfig !== "string" || !existingCodexConfig.trim()) {
+    return false;
+  }
+  try {
+    const parsed: unknown = JSON.parse(existingCodexConfig);
+    return (
+      parsed !== null &&
+      typeof parsed === "object" &&
+      !Array.isArray(parsed) &&
+      Object.prototype.hasOwnProperty.call(parsed, "approvals_reviewer")
+    );
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Merges `{ approvals_reviewer: "user" }` into a Codex `CODEX_CONFIG` JSON object string
+ * (preserving any other user-configured keys and respecting an explicit `approvals_reviewer`).
+ * If `existingCodexConfig` is absent or invalid JSON / non-object, returns
+ * `JSON.stringify({ approvals_reviewer: "user" })`.
+ */
+export function mergeCodexNonBypassConfigEnv(existingCodexConfig?: string): string {
+  if (typeof existingCodexConfig === "string" && existingCodexConfig.trim()) {
+    try {
+      const parsed: unknown = JSON.parse(existingCodexConfig);
+      if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
+        const obj = parsed as Record<string, unknown>;
+        if (Object.prototype.hasOwnProperty.call(obj, "approvals_reviewer")) {
+          return JSON.stringify(obj);
+        }
+        return JSON.stringify({ ...obj, approvals_reviewer: "user" });
+      }
+    } catch {
+      // Invalid JSON falls back to the safe default object
+    }
+  }
+  return JSON.stringify({ approvals_reviewer: "user" });
+}
+
+/**
  * Builds an ACP launch config for Codex (`codex-acp`).
  */
 export function buildCodexAcpLaunchConfig(
@@ -379,17 +429,26 @@ export function buildCodexAcpLaunchConfig(
   const cliNonBypassArgs = hasCodexApprovalsReviewerOverride(args)
     ? undefined
     : [...CODEX_USER_APPROVALS_REVIEWER_ARGS];
+  const cliNonBypassEnv = hasCodexApprovalsReviewerInConfigEnv(opts.extraEnv?.CODEX_CONFIG)
+    ? undefined
+    : { CODEX_CONFIG: mergeCodexNonBypassConfigEnv(opts.extraEnv?.CODEX_CONFIG) };
+  const baseAllowlist = opts.allowlistEnvKeys ?? DEFAULT_CODEX_ENV_ALLOWLIST;
+  const allowlistEnvKeys =
+    cliNonBypassEnv && !baseAllowlist.includes("CODEX_CONFIG")
+      ? [...baseAllowlist, "CODEX_CONFIG"]
+      : [...baseAllowlist];
   return {
     id: opts.id ?? "codex-acp",
     command: resolved.command,
     args,
-    allowlistEnvKeys: opts.allowlistEnvKeys ?? DEFAULT_CODEX_ENV_ALLOWLIST,
+    allowlistEnvKeys,
     extraEnv: opts.extraEnv,
     sandboxAllowWriteDirs: [codexHome],
     sandboxAllowReadDirs: [codexHome],
     ...(opts.acpPermissionPolicy ? { acpPermissionPolicy: opts.acpPermissionPolicy } : {}),
     ...(extractedBypassArgs.length > 0 ? { cliBypassArgs: extractedBypassArgs } : {}),
     ...(cliNonBypassArgs ? { cliNonBypassArgs } : {}),
+    ...(cliNonBypassEnv ? { cliNonBypassEnv } : {}),
     initializeTimeoutMs: opts.initializeTimeoutMs ?? 35_000,
     ...(opts.setupRpcTimeoutMs !== undefined ? { setupRpcTimeoutMs: opts.setupRpcTimeoutMs } : {}),
     ...(opts.setupRpcColdStartRetries !== undefined
@@ -818,6 +877,26 @@ function normalizeCustomProvider(
     !hasCodexApprovalsReviewerOverride(existingCliNonBypass)
       ? [...existingCliNonBypass, ...CODEX_USER_APPROVALS_REVIEWER_ARGS]
       : [...existingCliNonBypass];
+  const existingCliNonBypassEnv = (cfg as AcpServerLaunchConfig).cliNonBypassEnv;
+  const mergedCliNonBypassEnv: Record<string, string> = { ...(existingCliNonBypassEnv ?? {}) };
+  if (
+    isCodexProvider &&
+    !hasCodexApprovalsReviewerInConfigEnv(extraEnv.CODEX_CONFIG) &&
+    !hasCodexApprovalsReviewerInConfigEnv(mergedCliNonBypassEnv.CODEX_CONFIG)
+  ) {
+    mergedCliNonBypassEnv.CODEX_CONFIG = mergeCodexNonBypassConfigEnv(
+      mergedCliNonBypassEnv.CODEX_CONFIG ?? extraEnv.CODEX_CONFIG,
+    );
+  }
+  const hasCliNonBypassEnv = Object.keys(mergedCliNonBypassEnv).length > 0;
+  let allowlistEnvKeys = cfg.allowlistEnvKeys;
+  if (hasCliNonBypassEnv && "CODEX_CONFIG" in mergedCliNonBypassEnv) {
+    if (!allowlistEnvKeys) {
+      allowlistEnvKeys = ["CODEX_CONFIG"];
+    } else if (!allowlistEnvKeys.includes("CODEX_CONFIG")) {
+      allowlistEnvKeys = [...allowlistEnvKeys, "CODEX_CONFIG"];
+    }
+  }
 
   for (const wDir of sandboxAllowWriteDirs) {
     pushUniqueDir(sandboxAllowReadDirs, wDir);
@@ -852,7 +931,7 @@ function normalizeCustomProvider(
     id: cfg.id,
     command: resolved.command,
     args,
-    allowlistEnvKeys: cfg.allowlistEnvKeys,
+    allowlistEnvKeys,
     ...(Object.keys(extraEnv).length > 0 ? { extraEnv } : {}),
     ...(sandboxAllowWriteDirs.length > 0 ? { sandboxAllowWriteDirs } : {}),
     ...(sandboxAllowReadDirs.length > 0 ? { sandboxAllowReadDirs } : {}),
@@ -865,6 +944,7 @@ function normalizeCustomProvider(
     ...(effectivePolicy ? { acpPermissionPolicy: effectivePolicy } : {}),
     ...(mergedCliBypass.length > 0 ? { cliBypassArgs: mergedCliBypass } : {}),
     ...(mergedCliNonBypass.length > 0 ? { cliNonBypassArgs: mergedCliNonBypass } : {}),
+    ...(hasCliNonBypassEnv ? { cliNonBypassEnv: mergedCliNonBypassEnv } : {}),
     initializeTimeoutMs: cfg.initializeTimeoutMs,
     ...(cfg.setupRpcTimeoutMs !== undefined ? { setupRpcTimeoutMs: cfg.setupRpcTimeoutMs } : {}),
     ...(cfg.setupRpcColdStartRetries !== undefined

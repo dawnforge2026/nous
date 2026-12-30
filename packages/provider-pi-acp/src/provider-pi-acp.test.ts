@@ -18,6 +18,7 @@ import {
 } from "@nous/provider-acp";
 import {
   buildStructuredToolMeta,
+  configurePiAcpHttpProxyDispatcher,
   convertAcpMcpServerToPiConfig,
   createPiAcpServer,
   DEFAULT_HUB_MCP_TIMEOUT_SECONDS,
@@ -2167,4 +2168,68 @@ describe("provider-pi-acp (nous-pi-acp) deterministic integration suite", () => 
       await adapter.dispose();
     }
   }, 45_000);
+
+  it("configurePiAcpHttpProxyDispatcher no-ops without proxy env and configures undici EnvHttpProxyAgent when HTTP_PROXY is set", async () => {
+    const { realpathSync } = await import("node:fs");
+    const { createRequire } = await import("node:module");
+    const piPkgPath = realpathSync(
+      resolve(__dirname, "..", "node_modules", "@earendil-works", "pi-coding-agent", "package.json"),
+    );
+    const piReq = createRequire(piPkgPath);
+    const undici = piReq("undici") as {
+      EnvHttpProxyAgent: new (...args: unknown[]) => unknown;
+      getGlobalDispatcher: () => unknown;
+      setGlobalDispatcher: (dispatcher: unknown) => void;
+    };
+
+    const prevDispatcher = undici.getGlobalDispatcher();
+    const globalObj = globalThis as unknown as Record<string, unknown>;
+    const installedGlobalKeys = [
+      "fetch",
+      "Headers",
+      "Response",
+      "Request",
+      "FormData",
+      "WebSocket",
+      "CloseEvent",
+      "ErrorEvent",
+      "MessageEvent",
+      "EventSource",
+    ] as const;
+    const prevGlobals = new Map<string, { present: boolean; value: unknown }>();
+    for (const key of installedGlobalKeys) {
+      prevGlobals.set(key, {
+        present: Object.prototype.hasOwnProperty.call(globalObj, key),
+        value: globalObj[key],
+      });
+    }
+
+    try {
+      // No proxy env vars (or whitespace-only) -> returns false and leaves dispatcher untouched
+      expect(configurePiAcpHttpProxyDispatcher({})).toBe(false);
+      expect(configurePiAcpHttpProxyDispatcher({ HTTP_PROXY: "   " })).toBe(false);
+      expect(undici.getGlobalDispatcher()).toBe(prevDispatcher);
+
+      // Proxy env var set -> returns true and installs EnvHttpProxyAgent as global dispatcher
+      const configured = configurePiAcpHttpProxyDispatcher({
+        HTTP_PROXY: "http://127.0.0.1:18080",
+        NO_PROXY: "localhost,127.0.0.1",
+      });
+      expect(configured).toBe(true);
+      expect(undici.getGlobalDispatcher()).toBeInstanceOf(undici.EnvHttpProxyAgent);
+    } finally {
+      const current = undici.getGlobalDispatcher() as { close?: () => Promise<void> } | undefined;
+      undici.setGlobalDispatcher(prevDispatcher);
+      if (current && current !== prevDispatcher && typeof current.close === "function") {
+        await current.close().catch(() => undefined);
+      }
+      for (const [key, prev] of prevGlobals.entries()) {
+        if (prev.present) {
+          globalObj[key] = prev.value;
+        } else {
+          delete globalObj[key];
+        }
+      }
+    }
+  });
 });

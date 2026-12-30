@@ -127,6 +127,14 @@ export interface AcpServerLaunchConfig {
    * bypass Nous's `session/request_permission` enforcement.
    */
   cliNonBypassArgs?: string[];
+  /**
+   * Optional environment variables injected ONLY when CLI bypass is NOT enabled
+   * (i.e. `permissionLevel === "L0"`, `effectiveAcpPolicy !== "bypass"`, or `suppressCliBypass === true`).
+   * Counterpart to `cliNonBypassArgs`, used e.g. by `@agentclientprotocol/codex-acp`
+   * (`CODEX_CONFIG={"approvals_reviewer":"user"}`) which reads config overrides from env
+   * rather than `-c` CLI flags.
+   */
+  cliNonBypassEnv?: Record<string, string>;
   /** Optional hint that this ACP provider emits cumulative running-total `usage_update` payloads. */
   explicitCumulative?: boolean;
   /** Codex cold-start takes 10-15s; Phase 0 locked default >= 35s. */
@@ -747,6 +755,38 @@ export function resolveEffectiveSpawnArgs(
           ? ["--dangerously-skip-permissions"]
           : [];
   return [...baseArgs, ...bypassArgs];
+}
+
+/**
+ * Resolves the effective extra environment variables (`extraEnv` + conditional `cliNonBypassEnv`)
+ * used to spawn an ACP worker for `(permissionLevel, effectiveAcpPolicy)`.
+ * Mirrors `resolveEffectiveSpawnArgs` semantics:
+ * - `cliNonBypassEnv` is merged ONLY when CLI bypass is NOT enabled
+ *   (`permissionLevel === undefined`, `permissionLevel === "L0"`,
+ *   `effectiveAcpPolicy !== "bypass"`, or `opts?.suppressCliBypass === true`).
+ * - Pure non-`L0` `bypass` launches (`permissionLevel === "L1" | "L2"`,
+ *   `effectiveAcpPolicy === "bypass"`, `opts?.suppressCliBypass !== true`) omit `cliNonBypassEnv`.
+ */
+export function resolveEffectiveSpawnEnv(
+  config: Pick<AcpServerLaunchConfig, "extraEnv" | "cliNonBypassEnv">,
+  permissionLevel: PermissionLevel | undefined,
+  effectiveAcpPolicy: AcpPermissionPolicy,
+  opts?: { suppressCliBypass?: boolean },
+): Record<string, string> {
+  const merged: Record<string, string> = { ...(config.extraEnv ?? {}) };
+  const allowCliBypass =
+    opts?.suppressCliBypass !== true &&
+    permissionLevel !== undefined &&
+    permissionLevel !== "L0" &&
+    effectiveAcpPolicy === "bypass";
+  if (!allowCliBypass && config.cliNonBypassEnv) {
+    for (const [k, v] of Object.entries(config.cliNonBypassEnv)) {
+      if (typeof v === "string") {
+        merged[k] = v;
+      }
+    }
+  }
+  return merged;
 }
 
 /**
@@ -3408,9 +3448,15 @@ export class AcpProviderAdapter {
       opts.additionalReadDirs,
       { ignoreMissingReadDirs: true, suppressCliBypass },
     );
+    const spawnExtraEnv = resolveEffectiveSpawnEnv(
+      this.config,
+      opts.permissionLevel,
+      effectiveAcpPolicy,
+      { suppressCliBypass },
+    );
     const cleanEnv = sanitizeAgentEnv(process.env, {
       allowlistKeys: this.config.allowlistEnvKeys,
-      extraEnv: { NO_BROWSER: "1", ...this.config.extraEnv },
+      extraEnv: { NO_BROWSER: "1", ...spawnExtraEnv },
     });
     const effectiveSandbox = enrichSandboxSpecForCwd(
       opts.sandbox,
@@ -3465,9 +3511,15 @@ export class AcpProviderAdapter {
       opts.additionalReadDirs,
       { ignoreMissingReadDirs: true, suppressCliBypass },
     );
+    const spawnExtraEnv = resolveEffectiveSpawnEnv(
+      this.config,
+      opts.permissionLevel,
+      effectiveAcpPolicy,
+      { suppressCliBypass },
+    );
     const cleanEnv = sanitizeAgentEnv(process.env, {
       allowlistKeys: this.config.allowlistEnvKeys,
-      extraEnv: { NO_BROWSER: "1", ...this.config.extraEnv },
+      extraEnv: { NO_BROWSER: "1", ...spawnExtraEnv },
     });
     const effectiveSandbox = enrichSandboxSpecForCwd(
       opts.sandbox,
@@ -3484,7 +3536,7 @@ export class AcpProviderAdapter {
         args: spawnArgs,
         cwd: opts.cwd,
         allowlistEnvKeys: this.config.allowlistEnvKeys,
-        extraEnv: this.config.extraEnv,
+        extraEnv: spawnExtraEnv,
         sandbox: effectiveSandbox,
         initializeTimeoutMs: this.initTimeoutMs,
       },
@@ -3557,9 +3609,10 @@ export class AcpProviderAdapter {
     const spawnArgs = resolveEffectiveSpawnArgs(this.config, "L0", "strict_ask", undefined, {
       ignoreMissingReadDirs: true,
     });
+    const spawnExtraEnv = resolveEffectiveSpawnEnv(this.config, "L0", "strict_ask");
     const cleanEnv = sanitizeAgentEnv(process.env, {
       allowlistKeys: this.config.allowlistEnvKeys,
-      extraEnv: { NO_BROWSER: "1", ...this.config.extraEnv },
+      extraEnv: { NO_BROWSER: "1", ...spawnExtraEnv },
     });
 
     let child: ChildProcessByStdio<Writable, Readable, Readable> | null = null;
@@ -5441,9 +5494,17 @@ export class AcpProviderAdapter {
       }
     }
 
+    const effectiveAcpPolicy: AcpPermissionPolicy =
+      warmOpts?.acpPermissionPolicy ?? this.config.acpPermissionPolicy ?? "auto_l1";
+    const spawnExtraEnv = resolveEffectiveSpawnEnv(
+      this.config,
+      warmOpts?.permissionLevel,
+      effectiveAcpPolicy,
+      { suppressCliBypass: warmOpts?.suppressCliBypass === true },
+    );
     const cleanEnv = sanitizeAgentEnv(process.env, {
       allowlistKeys: this.config.allowlistEnvKeys,
-      extraEnv: { NO_BROWSER: "1", ...this.config.extraEnv },
+      extraEnv: { NO_BROWSER: "1", ...spawnExtraEnv },
     });
     const effectiveSandbox = enrichSandboxSpecForCwd(
       sandbox,
