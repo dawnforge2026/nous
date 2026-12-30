@@ -5,6 +5,7 @@ import { join } from "node:path";
 import {
   isLoopbackMobileHost,
   type MobileCuaDeviceInfo,
+  type MobileCuaImageSize,
   type MobileCuaScreenSize,
 } from "@nous/protocol";
 import { MobileCuaError } from "./mobile-cua-error.js";
@@ -16,6 +17,89 @@ import {
 
 const DEFAULT_HOT_HTTP_TIMEOUT_MS = 10_000;
 const MAX_CLI_OUTPUT_BYTES = 8 * 1024 * 1024;
+export const MOBILE_CUA_INLINE_IMAGE_MAX_BYTES = 512 * 1024;
+
+/**
+ * Pure-TS zero-dependency PNG IHDR and JPEG SOF0/SOF1/SOF2 pixel-dimension inspector.
+ */
+export function inspectMobileImageDimensions(
+  data: Buffer,
+  mimeType: "image/png" | "image/jpeg",
+): MobileCuaImageSize | undefined {
+  if (mimeType === "image/png") {
+    if (
+      data.byteLength >= 24 &&
+      data[0] === 0x89 &&
+      data[1] === 0x50 &&
+      data[2] === 0x4e &&
+      data[3] === 0x47
+    ) {
+      const width = data.readUInt32BE(16);
+      const height = data.readUInt32BE(20);
+      if (width > 0 && height > 0) return { width, height };
+    }
+    return undefined;
+  }
+  if (data.byteLength >= 4 && data[0] === 0xff && data[1] === 0xd8) {
+    let offset = 2;
+    while (offset + 4 < data.byteLength) {
+      if (data[offset] !== 0xff) break;
+      while (offset < data.byteLength && data[offset] === 0xff) {
+        offset += 1;
+      }
+      if (offset >= data.byteLength) break;
+      const marker = data[offset]!;
+      offset += 1;
+      if (marker === 0xd9 || marker === 0xda) break;
+      if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd8)) continue;
+      if (offset + 2 > data.byteLength) break;
+      const segLen = data.readUInt16BE(offset);
+      if (segLen < 2 || offset + segLen > data.byteLength) break;
+      if (
+        (marker === 0xc0 || marker === 0xc1 || marker === 0xc2) &&
+        offset + 7 <= data.byteLength
+      ) {
+        const height = data.readUInt16BE(offset + 3);
+        const width = data.readUInt16BE(offset + 5);
+        if (width > 0 && height > 0) return { width, height };
+      }
+      offset += segLen;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Infers iOS logical-point screen size from raw pre-resize physical screenshot dimensions
+ * when `idb ui describe-all` is unavailable or yields no root `Application` frame.
+ * Handles 3x Retina iPhones (e.g. 1206x2622 -> 402x874), 2x Retina iPhones (750x1334 -> 375x667),
+ * and 2x Retina iPads (e.g. 1668x2388 -> 834x1194) in both portrait and landscape orientations.
+ */
+export function inferIosLogicalScreenSizeFromPhysicalPixels(
+  physicalSize: MobileCuaImageSize,
+  deviceName?: string,
+): MobileCuaScreenSize {
+  const shortSide = Math.min(physicalSize.width, physicalSize.height);
+  const longSide = Math.max(physicalSize.width, physicalSize.height);
+  const isIpad = typeof deviceName === "string" && /\bipad\b/i.test(deviceName);
+
+  let scale = 1;
+  if (isIpad) {
+    scale = shortSide >= 1400 ? 2 : 1;
+  } else if (shortSide >= 1440 && longSide / Math.max(1, shortSide) < 1.65) {
+    scale = 2;
+  } else if (shortSide >= 1080) {
+    scale = 3;
+  } else if (shortSide >= 640) {
+    scale = 2;
+  }
+
+  return {
+    width: Math.max(1, Math.round(physicalSize.width / scale)),
+    height: Math.max(1, Math.round(physicalSize.height / scale)),
+    density: scale,
+  };
+}
 const BLOCKED_OPEN_URL_SCHEMES = new Set([
   "file:",
   "javascript:",
@@ -669,6 +753,23 @@ export interface IosCliToolAvailability {
   idbAvailable: boolean;
 }
 
+export interface IosSimctlScreenshotOptions {
+  format?: "jpeg" | "png";
+  quality?: number;
+  maxWidth?: number;
+  inlineImage?: boolean;
+  maxInlineBytes?: number;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+}
+
+export interface IosSimctlScreenshotResult {
+  data: Buffer;
+  mimeType: "image/png" | "image/jpeg";
+  /** Pre-resize physical pixel dimensions reported by `simctl` (for logical screenSize derivation). */
+  rawImageSizePx?: MobileCuaImageSize;
+}
+
 export type IosIdbButton = "HOME" | "LOCK" | "SIDE_BUTTON" | "SIRI" | "APPLE_PAY";
 
 /** USB HID Keyboard/Keypad Usage Page (0x07) keycodes accepted by `idb ui key`. */
@@ -715,12 +816,14 @@ export class IosCliAdapter {
   private readonly platform: NodeJS.Platform;
   private readonly xcrunBin: string | null;
   private readonly idbBin: string | null;
+  private readonly sipsBin: string | null;
   private readonly runSubprocess: typeof runSafeMobileSubprocess;
 
   constructor(opts: {
     platform?: NodeJS.Platform;
     xcrunBin?: string | null;
     idbBin?: string | null;
+    sipsBin?: string | null;
     runSubprocess?: typeof runSafeMobileSubprocess;
   } = {}) {
     this.platform = opts.platform ?? process.platform;
@@ -735,6 +838,12 @@ export class IosCliAdapter {
         ? opts.idbBin
         : this.platform === "darwin"
           ? findExecutableOnPath("idb")
+          : null;
+    this.sipsBin =
+      opts.sipsBin !== undefined
+        ? opts.sipsBin
+        : this.platform === "darwin"
+          ? findExecutableOnPath("sips")
           : null;
     this.runSubprocess = opts.runSubprocess ?? runSafeMobileSubprocess;
   }
@@ -876,31 +985,207 @@ export class IosCliAdapter {
     }
   }
 
+  private async runSipsTransform(
+    inputPath: string,
+    outputPath: string,
+    opts: {
+      format?: "jpeg" | "png";
+      quality?: number;
+      resampleWidth?: number;
+      timeoutMs?: number;
+      signal?: AbortSignal;
+    },
+  ): Promise<Buffer | null> {
+    if (!this.sipsBin) return null;
+    const args: string[] = [];
+    if (opts.format) {
+      args.push("-s", "format", opts.format);
+    }
+    if (
+      opts.format === "jpeg" &&
+      typeof opts.quality === "number" &&
+      Number.isFinite(opts.quality)
+    ) {
+      const clampedQuality = Math.max(30, Math.min(95, Math.round(opts.quality)));
+      args.push("-s", "formatOptions", String(clampedQuality));
+    }
+    if (
+      typeof opts.resampleWidth === "number" &&
+      Number.isFinite(opts.resampleWidth) &&
+      opts.resampleWidth > 0
+    ) {
+      args.push("--resampleWidth", String(Math.round(opts.resampleWidth)));
+    }
+    if (args.length === 0) return null;
+    args.push(inputPath, "--out", outputPath);
+    const res = await this.runSubprocess(this.sipsBin, args, {
+      timeoutMs: opts.timeoutMs ?? 10_000,
+      signal: opts.signal,
+    });
+    if (res.exitCode !== 0 || !existsSync(outputPath)) {
+      return null;
+    }
+    return readFileSync(outputPath);
+  }
+
+  public async simctlScreenshot(
+    udid: string,
+    opts: IosSimctlScreenshotOptions = {},
+  ): Promise<IosSimctlScreenshotResult> {
+    if (!this.xcrunBin) {
+      throw new MobileCuaError("DRIVER_UNAVAILABLE", "xcrun simctl is unavailable on this host");
+    }
+    const requestedFormat = opts.format ?? "png";
+    const allowInlineFallback = opts.inlineImage !== false;
+    const maxInlineBytes = Math.max(64 * 1024, opts.maxInlineBytes ?? MOBILE_CUA_INLINE_IMAGE_MAX_BYTES);
+    const requestedMaxWidth =
+      typeof opts.maxWidth === "number" && Number.isFinite(opts.maxWidth) && opts.maxWidth > 0
+        ? Math.round(opts.maxWidth)
+        : undefined;
+    const requestedQuality =
+      typeof opts.quality === "number" && Number.isFinite(opts.quality)
+        ? Math.max(30, Math.min(95, Math.round(opts.quality)))
+        : undefined;
+
+    const workDir = realpathSync(mkdtempSync(join(tmpdir(), "nous-simctl-shot-")));
+    const rawExt = requestedFormat === "jpeg" ? "jpg" : "png";
+    const rawPath = join(workDir, `screen-raw.${rawExt}`);
+    try {
+      const captureRes = await this.runSubprocess(
+        this.xcrunBin,
+        ["simctl", "io", udid, "screenshot", `--type=${requestedFormat}`, rawPath],
+        { timeoutMs: opts.timeoutMs ?? 10_000, signal: opts.signal },
+      );
+      if (captureRes.exitCode !== 0) {
+        throw new MobileCuaError(
+          "DRIVER_UNAVAILABLE",
+          `simctl screenshot failed: ${captureRes.stderr.trim() || `exit ${captureRes.exitCode}`}`,
+        );
+      }
+
+      const rawData = readFileSync(rawPath);
+      const rawMime: "image/png" | "image/jpeg" =
+        requestedFormat === "jpeg" ? "image/jpeg" : "image/png";
+      const rawImageSizePx = inspectMobileImageDimensions(rawData, rawMime);
+
+      let currentData: Buffer = rawData;
+      let currentMime: "image/png" | "image/jpeg" = rawMime;
+
+      const needsResize =
+        requestedMaxWidth !== undefined &&
+        (rawImageSizePx ? rawImageSizePx.width > requestedMaxWidth : true);
+
+      if (requestedFormat === "jpeg") {
+        if (this.sipsBin && (needsResize || requestedQuality !== undefined)) {
+          const outPath = join(workDir, "screen-out.jpg");
+          const transformed = await this.runSipsTransform(rawPath, outPath, {
+            format: "jpeg",
+            quality: requestedQuality ?? 80,
+            ...(needsResize ? { resampleWidth: requestedMaxWidth } : {}),
+            timeoutMs: opts.timeoutMs,
+            signal: opts.signal,
+          });
+          if (transformed && transformed.byteLength > 0) {
+            currentData = transformed;
+            currentMime = "image/jpeg";
+          }
+        }
+      } else if (this.sipsBin && needsResize) {
+        const outPath = join(workDir, "screen-resized.png");
+        const resizedPng = await this.runSipsTransform(rawPath, outPath, {
+          resampleWidth: requestedMaxWidth,
+          timeoutMs: opts.timeoutMs,
+          signal: opts.signal,
+        });
+        if (resizedPng && resizedPng.byteLength > 0) {
+          currentData = resizedPng;
+          currentMime = "image/png";
+        }
+      }
+
+      // If inline image is enabled and output exceeds the 512 KiB MCP inline budget,
+      // progressively compact to a readable resized JPEG so MCP callers receive the inline image block.
+      if (allowInlineFallback && currentData.byteLength > maxInlineBytes) {
+        if (this.sipsBin) {
+          const rawWidth = rawImageSizePx?.width;
+          const capWidth = (target: number): number | undefined => {
+            const bounded =
+              requestedMaxWidth !== undefined ? Math.min(requestedMaxWidth, target) : target;
+            if (rawWidth !== undefined) {
+              return rawWidth > bounded ? bounded : undefined;
+            }
+            return bounded;
+          };
+          const attempts: Array<{ maxW: number; quality: number }> = [
+            { maxW: requestedMaxWidth ?? 900, quality: requestedQuality ?? 78 },
+            { maxW: 720, quality: Math.min(requestedQuality ?? 70, 68) },
+            { maxW: 540, quality: 55 },
+          ];
+          let bestData: Buffer = currentData;
+          let bestMime: "image/png" | "image/jpeg" = currentMime;
+          for (let i = 0; i < attempts.length; i += 1) {
+            const attempt = attempts[i]!;
+            const outPath = join(workDir, `screen-compact-${i}.jpg`);
+            const compacted = await this.runSipsTransform(rawPath, outPath, {
+              format: "jpeg",
+              quality: attempt.quality,
+              resampleWidth: capWidth(attempt.maxW),
+              timeoutMs: opts.timeoutMs,
+              signal: opts.signal,
+            });
+            if (compacted && compacted.byteLength > 0) {
+              if (
+                bestMime !== "image/jpeg" ||
+                compacted.byteLength < bestData.byteLength
+              ) {
+                bestData = compacted;
+                bestMime = "image/jpeg";
+              }
+              if (compacted.byteLength <= maxInlineBytes) {
+                break;
+              }
+            }
+          }
+          currentData = bestData;
+          currentMime = bestMime;
+        } else if (currentMime === "image/png") {
+          const fallbackJpgPath = join(workDir, "screen-fallback.jpg");
+          const jpgRes = await this.runSubprocess(
+            this.xcrunBin,
+            ["simctl", "io", udid, "screenshot", "--type=jpeg", fallbackJpgPath],
+            { timeoutMs: opts.timeoutMs ?? 10_000, signal: opts.signal },
+          );
+          if (jpgRes.exitCode === 0 && existsSync(fallbackJpgPath)) {
+            const jpgBuf = readFileSync(fallbackJpgPath);
+            if (jpgBuf.byteLength > 0 && jpgBuf.byteLength < currentData.byteLength) {
+              currentData = jpgBuf;
+              currentMime = "image/jpeg";
+            }
+          }
+        }
+      }
+
+      return {
+        data: currentData,
+        mimeType: currentMime,
+        ...(rawImageSizePx ? { rawImageSizePx } : {}),
+      };
+    } finally {
+      rmSync(workDir, { recursive: true, force: true });
+    }
+  }
+
   public async simctlScreenshotPng(
     udid: string,
     opts?: { timeoutMs?: number; signal?: AbortSignal },
   ): Promise<Buffer> {
-    if (!this.xcrunBin) {
-      throw new MobileCuaError("DRIVER_UNAVAILABLE", "xcrun simctl is unavailable on this host");
-    }
-    const workDir = realpathSync(mkdtempSync(join(tmpdir(), "nous-simctl-shot-")));
-    const pngPath = join(workDir, "screen.png");
-    try {
-      const res = await this.runSubprocess(
-        this.xcrunBin,
-        ["simctl", "io", udid, "screenshot", "--type=png", pngPath],
-        { timeoutMs: opts?.timeoutMs ?? 10_000, signal: opts?.signal },
-      );
-      if (res.exitCode !== 0) {
-        throw new MobileCuaError(
-          "DRIVER_UNAVAILABLE",
-          `simctl screenshot failed: ${res.stderr.trim() || `exit ${res.exitCode}`}`,
-        );
-      }
-      return readFileSync(pngPath);
-    } finally {
-      rmSync(workDir, { recursive: true, force: true });
-    }
+    const res = await this.simctlScreenshot(udid, {
+      format: "png",
+      inlineImage: false,
+      timeoutMs: opts?.timeoutMs,
+      signal: opts?.signal,
+    });
+    return res.data;
   }
 
   public async simctlLaunchApp(

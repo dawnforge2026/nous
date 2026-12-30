@@ -77,10 +77,13 @@ struct ConversationComposerView: View {
     let bridge: ConversationComposerBridge
     let onFocusChanged: (Bool) -> Void
     let onRequestSlashSheetAction: (ConversationSlashSheetRequest) -> Void
+    var onComposerHeightChange: ((CGFloat) -> Void)? = nil
 
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.colorScheme) private var colorScheme
 
     @State private var composerText: String = ""
+    @State private var lastReportedCardHeight: CGFloat = 0
     @State private var pendingAttachments: [PendingPhotoAttachment] = []
     @State private var selectedPhotoItem: PhotosPickerItem? = nil
     @State private var showPhotoPicker = false
@@ -180,12 +183,22 @@ struct ConversationComposerView: View {
             }
         }
         .animation(.easeInOut(duration: 0.18), value: voiceErrorToast)
-        .onChange(of: sessionId) { _, _ in
+        .onChange(of: sessionId) { oldId, newId in
+            store.setComposerDraft(composerText, for: oldId)
             activeNativeCommand = nil
+            pendingAttachments = []
             cancelActiveVoiceHold()
+            composerText = store.composerDraft(for: newId)
             consumePendingShareHandoffIfNeeded()
         }
+        .onChange(of: composerText) { _, newValue in
+            store.setComposerDraft(newValue, for: sessionId)
+        }
         .onAppear {
+            let saved = store.composerDraft(for: sessionId)
+            if composerText.isEmpty && !saved.isEmpty {
+                composerText = saved
+            }
             consumePendingShareHandoffIfNeeded()
         }
         .onChange(of: store.pendingShareHandoff) { _, _ in
@@ -462,12 +475,22 @@ struct ConversationComposerView: View {
                     .transition(.move(edge: .bottom).combined(with: .opacity))
             }
 
-            // Lightweight Inline `/` Slash Suggestion Bar (start-of-draft & mid-draft after whitespace/newline)
+            // Bounded Scrollable `/` Slash Suggestion Floating Card (maxHeight <= 200pt so keyboard never crushes chat)
             if showSlashTray {
                 VStack(spacing: 0) {
-                    ForEach(Array(inlineSuggestions.enumerated()), id: \.element.id) { index, suggestion in
-                        inlineSlashSuggestionRow(suggestion, isRunning: isRunning)
-                        Divider().overlay(NousTheme.hairline).padding(.leading, 12)
+                    if !inlineSuggestions.isEmpty {
+                        ScrollView(.vertical, showsIndicators: true) {
+                            VStack(spacing: 0) {
+                                ForEach(Array(inlineSuggestions.enumerated()), id: \.element.id) { index, suggestion in
+                                    inlineSlashSuggestionRow(suggestion, isRunning: isRunning)
+                                    if index < inlineSuggestions.count - 1 {
+                                        Divider().overlay(NousTheme.hairline).padding(.leading, 12)
+                                    }
+                                }
+                            }
+                        }
+                        .frame(maxHeight: 154)
+                        Divider().overlay(NousTheme.hairline)
                     }
 
                     Button {
@@ -497,8 +520,11 @@ struct ConversationComposerView: View {
                     .buttonStyle(.plain)
                     .accessibilityIdentifier("conversation-inline-slash-browse-all")
                 }
-                .calmCard(cornerRadius: 12, fill: NousTheme.surfaceElevated, border: NousTheme.hairline)
+                .frame(maxHeight: 200)
+                .calmCard(cornerRadius: 16, fill: NousTheme.surfaceElevated, border: NousTheme.hairline)
+                .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.34 : 0.10), radius: 14, y: -2)
                 .padding(.horizontal, 12)
+                .padding(.bottom, 2)
                 .transition(.move(edge: .bottom).combined(with: .opacity))
                 .accessibilityElement(children: .contain)
                 .accessibilityIdentifier("conversation-inline-slash-suggestions")
@@ -589,8 +615,8 @@ struct ConversationComposerView: View {
                 }
             }
 
-            // Spacious 2-Row Rounded Floating Card Composer (Unified [+] Menu, Zero Standalone `/`, >=44pt Targets)
-            VStack(spacing: 2) {
+            // Apple-Native Concentric Floating Pill Composer (outer R=26pt, inner 34pt circles @ 9pt inset: 17+9=26)
+            VStack(spacing: 4) {
                 TextField(
                     activeNativeCommand.map { cmd in
                         if let hint = cmd.inputHint, !hint.isEmpty {
@@ -598,21 +624,22 @@ struct ConversationComposerView: View {
                         }
                         return L10n.t("Arguments for /\(cmd.name)…", "输入 /\(cmd.name) 参数…")
                     } ?? (isRunning
-                        ? L10n.t("Queue follow-up or steer… (type / for commands)", "排队追问或实时插话…（输入 / 呼出指令）")
-                        : L10n.t("Message agent… (type / for commands)", "发送指令给智能体…（输入 / 呼出指令）")),
+                        ? L10n.t("Follow up or steer… or type /", "追问或插话，或输入 / 呼出指令")
+                        : L10n.t("Message… or type /", "发消息，或输入 / 呼出指令")),
                     text: $composerText,
                     axis: .vertical
                 )
+                .font(.body)
                 .lineLimit(1...6)
                 .focused($isComposerFocused)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, 14)
-                .padding(.top, 11)
-                .padding(.bottom, 3)
+                .padding(.horizontal, 16)
+                .padding(.top, 12)
+                .padding(.bottom, 2)
                 .accessibilityIdentifier("conversation-composer-input")
 
-                HStack(alignment: .center, spacing: 4) {
-                    // Unified [+] Composer Action Menu (Photos, Commands & Templates (/), Plan Mode, Session Diff / Files)
+                HStack(alignment: .center, spacing: 6) {
+                    // Unified [+] Composer Action Menu (34pt concentric circle with >=44pt touch target)
                     Menu {
                         Button {
                             Haptics.light()
@@ -672,19 +699,19 @@ struct ConversationComposerView: View {
                                         .controlSize(.small)
                                 } else {
                                     Image(systemName: "plus")
-                                        .font(.subheadline.weight(.semibold))
+                                        .font(.system(size: 15, weight: .semibold))
                                         .foregroundStyle(hasActiveModeAccent ? NousTheme.accent : NousTheme.inkSecondary)
                                 }
                             }
-                            .frame(width: 32, height: 32)
+                            .frame(width: 34, height: 34)
                             .background(
-                                hasActiveModeAccent ? NousTheme.accentSoft : NousTheme.surfaceSubtle,
+                                hasActiveModeAccent ? NousTheme.accentSoft : NousTheme.surfaceSubtle.opacity(0.9),
                                 in: Circle()
                             )
                             .overlay(
                                 Circle().strokeBorder(
-                                    hasActiveModeAccent ? NousTheme.accent.opacity(0.45) : Color.clear,
-                                    lineWidth: 1
+                                    hasActiveModeAccent ? NousTheme.accent.opacity(0.45) : NousTheme.hairline.opacity(0.6),
+                                    lineWidth: 0.5
                                 )
                             )
 
@@ -698,6 +725,7 @@ struct ConversationComposerView: View {
                         .frame(minWidth: 44, minHeight: 44)
                         .contentShape(Rectangle())
                     }
+                    .padding(-5)
                     .disabled(uploading)
                     .accessibilityLabel(L10n.t("Composer actions", "输入框更多操作"))
                     .accessibilityIdentifier("conversation-attach-button")
@@ -712,11 +740,12 @@ struct ConversationComposerView: View {
                             Image(systemName: "stop.circle.fill")
                                 .resizable()
                                 .scaledToFit()
-                                .frame(width: 32, height: 32)
+                                .frame(width: 34, height: 34)
                                 .foregroundStyle(NousTheme.dangerButtonFill)
                                 .frame(minWidth: 44, minHeight: 44)
                                 .contentShape(Rectangle())
                         }
+                        .padding(-5)
                         .buttonStyle(CalmPressButtonStyle())
                         .accessibilityLabel(L10n.t("Cancel Turn", "中止当前任务"))
                         .accessibilityIdentifier("conversation-cancel-button")
@@ -743,15 +772,16 @@ struct ConversationComposerView: View {
                                         .lineLimit(1)
                                 }
                                 .foregroundStyle(NousTheme.accent)
-                                .padding(.horizontal, 11)
-                                .frame(minHeight: 32)
+                                .padding(.horizontal, 12)
+                                .frame(height: 34)
                                 .background(NousTheme.accentSoft, in: Capsule())
                                 .overlay(
-                                    Capsule().strokeBorder(NousTheme.accent.opacity(0.32), lineWidth: 1)
+                                    Capsule().strokeBorder(NousTheme.accent.opacity(0.32), lineWidth: 0.75)
                                 )
                                 .frame(minWidth: 44, minHeight: 44)
                                 .contentShape(Rectangle())
                             }
+                            .padding(.vertical, -5)
                             .buttonStyle(CalmPressButtonStyle())
                             .disabled(isQueueActionBusy || isSendingTurn)
                             .accessibilityLabel(L10n.t("Queue follow-up prompt", "加入后续排队"))
@@ -765,18 +795,19 @@ struct ConversationComposerView: View {
                                 if isSendingTurn {
                                     ProgressView()
                                         .tint(NousTheme.accent)
-                                        .frame(width: 32, height: 32)
+                                        .frame(width: 34, height: 34)
                                 } else {
                                     Image(systemName: isRunning ? "arrow.triangle.turn.up.right.circle.fill" : "arrow.up.circle.fill")
                                         .resizable()
                                         .scaledToFit()
-                                        .frame(width: 32, height: 32)
+                                        .frame(width: 34, height: 34)
                                         .foregroundStyle(NousTheme.primaryButtonBg)
                                 }
                             }
                             .frame(minWidth: 44, minHeight: 44)
                             .contentShape(Rectangle())
                         }
+                        .padding(-5)
                         .buttonStyle(CalmPressButtonStyle())
                         .disabled(isSendingTurn || isQueueActionBusy)
                         .accessibilityLabel(isRunning ? L10n.t("Steer now", "立即插话") : L10n.t("Send", "发送"))
@@ -785,7 +816,7 @@ struct ConversationComposerView: View {
                         Image(systemName: isHoldingVoice ? "waveform.circle.fill" : "mic.circle.fill")
                             .resizable()
                             .scaledToFit()
-                            .frame(width: 32, height: 32)
+                            .frame(width: 34, height: 34)
                             .foregroundStyle(
                                 isHoldingVoice
                                     ? (isCancellingVoiceDrag ? NousTheme.inkTertiary : NousTheme.dangerButtonFill)
@@ -793,6 +824,7 @@ struct ConversationComposerView: View {
                             )
                             .frame(minWidth: 44, minHeight: 44)
                             .contentShape(Rectangle())
+                            .padding(-5)
                             .gesture(
                                 DragGesture(minimumDistance: 0)
                                     .onChanged { value in
@@ -818,26 +850,65 @@ struct ConversationComposerView: View {
                             .accessibilityIdentifier("conversation-voice-hold-button")
                     }
                 }
-                .padding(.horizontal, 6)
-                .padding(.bottom, 3)
+                .padding(.horizontal, 9)
+                .padding(.bottom, 9)
             }
-            .background(NousTheme.cardBackground, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+            .background(
+                NousTheme.cardBackground,
+                in: RoundedRectangle(cornerRadius: 26, style: .continuous)
+            )
             .overlay(
-                RoundedRectangle(cornerRadius: 22, style: .continuous)
+                RoundedRectangle(cornerRadius: 26, style: .continuous)
                     .strokeBorder(
-                        isPlanMode ? NousTheme.accent.opacity(0.65) : NousTheme.strongHairline,
-                        lineWidth: isPlanMode ? 1.5 : 1
+                        isPlanMode ? NousTheme.accent.opacity(0.6) : NousTheme.strongHairline.opacity(0.65),
+                        lineWidth: isPlanMode ? 1.25 : 0.5
                     )
             )
-            .shadow(color: Color.black.opacity(0.06), radius: 8, y: 2)
+            .shadow(
+                color: Color.black.opacity(colorScheme == .dark ? 0.36 : 0.08),
+                radius: 14,
+                x: 0,
+                y: 4
+            )
+            .shadow(
+                color: Color.black.opacity(colorScheme == .dark ? 0.18 : 0.03),
+                radius: 2,
+                x: 0,
+                y: 1
+            )
+            .background(
+                GeometryReader { geo in
+                    Color.clear
+                        .onChange(of: geo.size.height) { oldH, newH in
+                            guard abs(newH - lastReportedCardHeight) > 2 else { return }
+                            let prev = lastReportedCardHeight
+                            lastReportedCardHeight = newH
+                            if prev > 0 && newH > oldH + 2 {
+                                onComposerHeightChange?(newH)
+                            }
+                        }
+                        .onAppear {
+                            lastReportedCardHeight = geo.size.height
+                        }
+                }
+            )
             .padding(.horizontal, 12)
-            .padding(.top, 2)
+            .padding(.top, 4)
             .padding(.bottom, 8)
             .accessibilityElement(children: .contain)
             .accessibilityIdentifier("conversation-composer-card")
         }
-        .background(NousTheme.canvas)
-        .overlay(alignment: .top) { Divider().overlay(NousTheme.hairline) }
+        .background(
+            LinearGradient(
+                colors: [
+                    NousTheme.canvas.opacity(0),
+                    NousTheme.canvas.opacity(0.94),
+                    NousTheme.canvas,
+                ],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+        )
     }
 
     @ViewBuilder

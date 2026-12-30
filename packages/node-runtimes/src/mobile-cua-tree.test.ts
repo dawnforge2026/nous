@@ -3,6 +3,7 @@ import { MOBILE_CUA_PASSWORD_REDACTED } from "@nous/protocol";
 import {
   applyMobileCuaSnapshotFilter,
   computeMobileCuaTreeDiff,
+  extractIosLogicalScreenSizeFromTree,
   findMobileCuaElements,
   parseAndroidUiAutomatorXml,
   parseHarmonyUitestLayoutJson,
@@ -256,5 +257,86 @@ describe("Unified Mobile Accessibility Tree (@mN refs, Password Redaction, Diff 
     });
     expect(filtered).toHaveLength(1);
     expect(filtered[0]?.resourceId).toBe("btn_login");
+  });
+
+  it("maps iOS SwiftUI Menu pop_up_button as interactive/clickable under interactiveOnly and extracts logical screen size from idb/WDA trees", () => {
+    const idbPayload = [
+      {
+        type: "Application",
+        role: "AXApplication",
+        AXLabel: "DemoApp",
+        frame: { x: 0, y: 0, width: 402, height: 874 },
+        enabled: true,
+      },
+      {
+        type: "PopUpButton",
+        role: "AXPopUpButton",
+        AXUniqueId: "session_menu",
+        AXLabel: "More Options",
+        frame: { x: 340, y: 56, width: 44, height: 44 },
+        enabled: true,
+      },
+      {
+        role: "pop_up_button",
+        AXLabel: "Filter Menu",
+        frame: { x: 280, y: 56, width: 44, height: 44 },
+        enabled: true,
+      },
+      {
+        type: "StaticText",
+        AXLabel: "Header Label",
+        frame: { x: 20, y: 60, width: 180, height: 24 },
+        enabled: true,
+      },
+    ];
+
+    const parsed = parseIosWdaOrIdbTree(idbPayload, { interactiveOnly: true });
+    expect(parsed.nodeCount).toBe(2);
+    expect(parsed.tree[0]).toMatchObject({
+      ref: "@m1",
+      role: "pop_up_button",
+      accessibilityId: "session_menu",
+      text: "More Options",
+      bounds: { x: 340, y: 56, width: 44, height: 44 },
+      clickable: true,
+      interactive: true,
+    });
+    expect(parsed.tree[1]).toMatchObject({
+      ref: "@m2",
+      role: "pop_up_button",
+      text: "Filter Menu",
+      clickable: true,
+      interactive: true,
+    });
+
+    const xmlMenu = parseIosWdaOrIdbTree(
+      `<XCUIElementTypeApplication type="XCUIElementTypeApplication" width="402" height="874"><XCUIElementTypePopUpButton type="XCUIElementTypePopUpButton" name="nav_menu" label="Menu" x="340" y="56" width="44" height="44" enabled="true" /></XCUIElementTypeApplication>`,
+      { interactiveOnly: true },
+    );
+    expect(xmlMenu.tree).toHaveLength(1);
+    expect(xmlMenu.tree[0]).toMatchObject({
+      ref: "@m1",
+      role: "pop_up_button",
+      accessibilityId: "nav_menu",
+      clickable: true,
+      interactive: true,
+    });
+
+    expect(extractIosLogicalScreenSizeFromTree(idbPayload)).toEqual({ width: 402, height: 874 });
+    expect(
+      extractIosLogicalScreenSizeFromTree([
+        { type: "Application", AXFrame: "{{0, 0}, {393, 852}}" },
+      ]),
+    ).toEqual({ width: 393, height: 852 });
+    expect(
+      extractIosLogicalScreenSizeFromTree(
+        `<XCUIElementTypeApplication type="XCUIElementTypeApplication" x="0" y="0" width="402" height="874" />`,
+      ),
+    ).toEqual({ width: 402, height: 874 });
+    expect(
+      extractIosLogicalScreenSizeFromTree([
+        { type: "Window", frame: { x: 0, y: 0, width: 440, height: 956 } },
+      ]),
+    ).toEqual({ width: 440, height: 956 });
   });
 });

@@ -682,7 +682,7 @@ struct WorkstreamDetailView: View {
                             .foregroundStyle(NousTheme.inkTertiary)
                     }
 
-                    if let preview = session.lastMessagePreview ?? session.firstUserPreview, !preview.isEmpty {
+                    if let preview = session.displayPreview, !preview.isEmpty {
                         Text(preview)
                             .font(.caption)
                             .foregroundStyle(NousTheme.inkSecondary)

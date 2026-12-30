@@ -695,6 +695,8 @@ struct SideChatSheetView: View {
             IOS18ConversationScrollContainer(
                 sessionId: activeSid,
                 initialAnchor: .bottom,
+                proxy: proxy,
+                bottomAnchorId: "sidechat-bottom",
                 scrollController: scrollController,
                 canLoadMore: hasMoreEarlierEvents,
                 isLoadingMore: isLoadingEarlierEvents,
@@ -702,11 +704,11 @@ struct SideChatSheetView: View {
                     triggerLoadEarlierSidechatEvents(proxy: proxy, isManualTap: false)
                 }
             ) {
-                sidechatTimelineContent(proxy: proxy, includeLegacyAnchor: false)
+                sidechatTimelineContent(proxy: proxy)
             }
         } else {
             ScrollView {
-                sidechatTimelineContent(proxy: proxy, includeLegacyAnchor: true)
+                sidechatTimelineContent(proxy: proxy)
             }
             .defaultScrollAnchor(.bottom)
             .background(NousTheme.canvas)
@@ -729,7 +731,7 @@ struct SideChatSheetView: View {
     }
 
     @ViewBuilder
-    private func sidechatTimelineContent(proxy: ScrollViewProxy, includeLegacyAnchor: Bool) -> some View {
+    private func sidechatTimelineContent(proxy: ScrollViewProxy) -> some View {
         LazyVStack(alignment: .leading, spacing: 12) {
             sidechatPaginationHeader(proxy: proxy)
 
@@ -823,12 +825,10 @@ struct SideChatSheetView: View {
                 .id("sidechat-live-tail")
             }
 
-            if includeLegacyAnchor {
-                Color.clear
-                    .frame(height: 1)
-                    .id("sidechat-bottom")
-                    .modifier(LegacyBottomPinFallbackModifier(scrollController: scrollController))
-            }
+            Color.clear
+                .frame(height: 1)
+                .id("sidechat-bottom")
+                .modifier(LegacyBottomPinFallbackModifier(scrollController: scrollController))
         }
         .padding(14)
     }
@@ -936,8 +936,8 @@ struct SideChatSheetView: View {
                 let res = try await store.fetchSidechatEvents(
                     sidechatId: sid,
                     beforeSeq: earliestSeq,
-                    turnsLimit: 10,
-                    maxEvents: 600
+                    turnsLimit: 5,
+                    maxEvents: 120
                 )
                 guard selectedSidechatId == sid else {
                     var state = paginationBySidechat[sid] ?? SessionEventPaginationState()
@@ -968,10 +968,23 @@ struct SideChatSheetView: View {
                                 return
                             }
                             scrollController.cancelPrependRestore()
+                            scrollController.lastTriggerAt = Date()
                             var txn = Transaction()
                             txn.disablesAnimations = true
                             withTransaction(txn) {
                                 proxy.scrollTo(anchorId, anchor: .top)
+                            }
+                            Task { @MainActor in
+                                try? await Task.sleep(for: .milliseconds(45))
+                                guard selectedSidechatId == sid,
+                                      !scrollController.isUserScrolling,
+                                      !scrollController.isPinnedToBottom,
+                                      scrollController.currentOffsetY < 160 else { return }
+                                var settleTxn = Transaction()
+                                settleTxn.disablesAnimations = true
+                                withTransaction(settleTxn) {
+                                    proxy.scrollTo(anchorId, anchor: .top)
+                                }
                             }
                         } else if scrollController.heightBeforePrepend != nil {
                             scrollController.prependReadyForRestore = true

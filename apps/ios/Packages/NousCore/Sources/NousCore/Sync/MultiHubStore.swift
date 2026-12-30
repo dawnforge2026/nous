@@ -142,6 +142,9 @@ public final class MultiHubStore: SyncEngineDelegate {
     public private(set) var activeSessionEvents: [SessionEvent] = []
     public private(set) var activeSessionSubagentSummaries: [SubagentSummaryRecord] = []
     public private(set) var loadedSessionId: String? = nil
+    /// Non-nil while `openSession` is actively hydrating an uncached session so the UI shows a
+    /// loading indicator instead of flashing the empty-conversation onboarding view.
+    public private(set) var isLoadingSessionId: String? = nil
     public private(set) var earliestLoadedSeq: Int? = nil
     public private(set) var hasMoreSessionEvents: Bool = false
     public private(set) var isLoadingEarlierEvents: Bool = false
@@ -232,6 +235,8 @@ public final class MultiHubStore: SyncEngineDelegate {
     private var backgroundEnteredAt: Date?
     private var isSuppressingNavigationPersistence = false
     private var pendingRestoreSessionIdByHub: [String: String] = [:]
+    /// Per-session unsent composer drafts isolated across iPhone back-navigation and iPad split switching.
+    @ObservationIgnored private var composerDraftsBySessionId: [String: String] = [:]
     private var alertTracker = MobileAlertTracker()
     private let artifactCache = NSCache<NSString, NSData>()
     private let fileRawCache = NSCache<NSString, NSData>()
@@ -309,6 +314,23 @@ public final class MultiHubStore: SyncEngineDelegate {
 
     public func clearRevokedNotice() {
         revokedNotice = nil
+    }
+
+    public func composerDraft(for sessionId: String) -> String {
+        composerDraftsBySessionId[sessionId] ?? ""
+    }
+
+    public func setComposerDraft(_ text: String, for sessionId: String) {
+        guard !sessionId.isEmpty else { return }
+        if text.isEmpty {
+            composerDraftsBySessionId.removeValue(forKey: sessionId)
+        } else {
+            composerDraftsBySessionId[sessionId] = text
+        }
+    }
+
+    public func clearComposerDraft(for sessionId: String) {
+        composerDraftsBySessionId.removeValue(forKey: sessionId)
     }
 
     public func disconnectActiveHub() async {
@@ -459,6 +481,8 @@ public final class MultiHubStore: SyncEngineDelegate {
             self.selectedSessionId = selectedSessionId
         }
         self.loadedSessionId = selectedSessionId
+        self.isLoadingSessionId = nil
+        self.composerDraftsBySessionId.removeAll()
         self.selectedWorkstreamId = selectedWorkstreamId
         if let sid = selectedSessionId {
             self.activeSessionEvents = eventsBySessionId[sid] ?? []
@@ -759,6 +783,8 @@ public final class MultiHubStore: SyncEngineDelegate {
             selectedSessionId = nil
         }
         loadedSessionId = nil
+        isLoadingSessionId = nil
+        composerDraftsBySessionId.removeAll()
         earliestLoadedSeq = nil
         selectedWorkstreamId = nil
         pendingHighlightTurnIndex = nil
@@ -1071,6 +1097,7 @@ public final class MultiHubStore: SyncEngineDelegate {
                     self.snapshot = CachedHubSnapshot()
                     self.activeSessionEvents = []
                     self.pendingOfflineMutations = []
+                    self.composerDraftsBySessionId.removeAll()
                 }
                 if self.activeEngine == nil || self.connectionStatus.badge == .offline {
                     await self.connectActiveHub()
@@ -1300,10 +1327,14 @@ public final class MultiHubStore: SyncEngineDelegate {
 
     // MARK: - Session & Inbox Actions
 
-    public static let maxAutoSkipToolOnlyPages = 6
-    public static let minInitialVisibleTurns = 8
-    public static let minLoadEarlierVisibleItems = 12
+    public static let maxAutoSkipToolOnlyPages = 4
+    public static let minInitialVisibleTurns = 4
+    public static let minLoadEarlierVisibleItems = 6
     public static let minMessagesBeforeAutoPreloadChapter = 6
+    public static let initialHistoryEventLimit = 80
+    public static let initialHistoryTurnsLimit = 5
+    public static let earlierHistoryEventLimit = 35
+    public static let earlierHistoryTurnsLimit = 4
 
     private static func countConversationalVisible(_ events: [SessionEvent]) -> Int {
         events.reduce(into: 0) { count, ev in
@@ -1342,6 +1373,9 @@ public final class MultiHubStore: SyncEngineDelegate {
         let myEpoch = openSessionEpoch
 
         if isSwitchingSession || forceFullReload {
+            if !isShowcaseMode {
+                isLoadingSessionId = sessionId
+            }
             loadedSessionId = sessionId
             activeSessionEvents = []
             activeSessionSubagentSummaries = []
@@ -1354,6 +1388,7 @@ public final class MultiHubStore: SyncEngineDelegate {
         }
 
         if isShowcaseMode {
+            isLoadingSessionId = nil
             let events = showcaseEventsBySessionId[sessionId] ?? []
             activeSessionEvents = Self.mergeSessionEvents(existing: [], incoming: events)
             earliestLoadedSeq = activeSessionEvents.filter { $0.seq > 0 }.map(\.seq).min()
@@ -1362,7 +1397,17 @@ public final class MultiHubStore: SyncEngineDelegate {
             return
         }
 
-        guard let engine = activeEngine else { return }
+        guard let engine = activeEngine else {
+            if openSessionEpoch == myEpoch {
+                isLoadingSessionId = nil
+            }
+            return
+        }
+        defer {
+            if openSessionEpoch == myEpoch && isLoadingSessionId == sessionId {
+                isLoadingSessionId = nil
+            }
+        }
         await engine.setActiveSession(sessionId)
 
         let cached = forceFullReload ? [] : await engine.loadCachedEvents(sessionId: sessionId)
@@ -1372,6 +1417,9 @@ public final class MultiHubStore: SyncEngineDelegate {
             activeSessionEvents = Self.mergeSessionEvents(existing: [], incoming: cached)
         } else if !cached.isEmpty && activeSessionEvents.isEmpty {
             activeSessionEvents = Self.mergeSessionEvents(existing: [], incoming: cached)
+        }
+        if !activeSessionEvents.isEmpty && isLoadingSessionId == sessionId {
+            isLoadingSessionId = nil
         }
         earliestLoadedSeq = activeSessionEvents.filter { $0.seq > 0 }.map(\.seq).min()
         if let earliest = earliestLoadedSeq, earliest > 1 {
@@ -1387,9 +1435,9 @@ public final class MultiHubStore: SyncEngineDelegate {
             let res = try await engine.fetchSessionEvents(
                 sessionId: sessionId,
                 afterSeq: afterSeq,
-                tail: 250,
-                limit: 250,
-                turnsLimit: 10
+                tail: Self.initialHistoryEventLimit,
+                limit: Self.initialHistoryEventLimit,
+                turnsLimit: Self.initialHistoryTurnsLimit
             )
             guard openSessionEpoch == myEpoch && selectedSessionId == sessionId else { return }
 
@@ -1405,6 +1453,9 @@ public final class MultiHubStore: SyncEngineDelegate {
                 earliestLoadedSeq = activeSessionEvents.filter { $0.seq > 0 }.map(\.seq).min()
                 hasMoreSessionEvents = res.hasMore
             }
+            if isLoadingSessionId == sessionId {
+                isLoadingSessionId = nil
+            }
             if let incomingSummaries = res.subagentSummaries, !incomingSummaries.isEmpty {
                 activeSessionSubagentSummaries = Self.mergeSubagentSummaries(
                     existing: afterSeq != nil ? activeSessionSubagentSummaries : [],
@@ -1418,7 +1469,7 @@ public final class MultiHubStore: SyncEngineDelegate {
                 liveStream.setActiveStream(sessionId: sessionId, text: hydratedText, thinking: hydratedThinking)
             }
 
-            // Backfill earlier turns when cached/initial visible turns < 8 & hasMore (bounded to 6 pages)
+            // Backfill earlier turns when cached/initial visible turns < minInitialVisibleTurns & hasMore
             var autoPages = 0
             while Self.countDistinctVisibleTurns(activeSessionEvents) < Self.minInitialVisibleTurns
                     && hasMoreSessionEvents
@@ -1430,8 +1481,8 @@ public final class MultiHubStore: SyncEngineDelegate {
                 let olderRes = try await engine.fetchSessionEvents(
                     sessionId: sessionId,
                     beforeSeq: earliest,
-                    limit: 250,
-                    turnsLimit: 10
+                    limit: Self.earlierHistoryEventLimit,
+                    turnsLimit: Self.earlierHistoryTurnsLimit
                 )
                 guard openSessionEpoch == myEpoch && selectedSessionId == sessionId else { return }
                 let prevEarliest = earliestLoadedSeq
@@ -1531,8 +1582,8 @@ public final class MultiHubStore: SyncEngineDelegate {
                 let res = try await engine.fetchSessionEvents(
                     sessionId: sessionId,
                     beforeSeq: cursor,
-                    limit: 250,
-                    turnsLimit: 10
+                    limit: Self.earlierHistoryEventLimit,
+                    turnsLimit: Self.earlierHistoryTurnsLimit
                 )
                 guard openSessionEpoch == myEpoch && selectedSessionId == sessionId else { return }
                 let prevEarliest = earliestLoadedSeq
@@ -1578,9 +1629,9 @@ public final class MultiHubStore: SyncEngineDelegate {
         do {
             let res = try await engine.fetchSessionEvents(
                 sessionId: prevGen.sessionId,
-                tail: 250,
-                limit: 250,
-                turnsLimit: 10
+                tail: Self.initialHistoryEventLimit,
+                limit: Self.initialHistoryEventLimit,
+                turnsLimit: Self.initialHistoryTurnsLimit
             )
             guard openSessionEpoch == myEpoch && selectedSessionId == sessionId else { return }
             let chapterEvents = Self.mergeSessionEvents(existing: [], incoming: res.events)
@@ -1623,8 +1674,8 @@ public final class MultiHubStore: SyncEngineDelegate {
                 let res = try await engine.fetchSessionEvents(
                     sessionId: chapterSessionId,
                     beforeSeq: cursor,
-                    limit: 250,
-                    turnsLimit: 10
+                    limit: Self.earlierHistoryEventLimit,
+                    turnsLimit: Self.earlierHistoryTurnsLimit
                 )
                 guard openSessionEpoch == myEpoch && selectedSessionId == targetSessionId,
                       let idx = priorChapters.firstIndex(where: { $0.id == chapterSessionId }) else { return }

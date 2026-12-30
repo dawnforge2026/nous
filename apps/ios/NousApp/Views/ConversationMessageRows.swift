@@ -219,18 +219,19 @@ struct PrecomputedUserRowData: Equatable {
     /// shared by both main `ConversationDetailView` and `SideChatSheetView`.
     static func build(
         for event: SessionEvent,
-        sessionSource: String?,
+        sessionSource: String? = nil,
         isDelegationSession: Bool
     ) -> PrecomputedUserRowData {
         let rawText = event.textContent ?? ""
         let envelope: SystemTurnEnvelope? = (event.kind == "user_msg" && !rawText.isEmpty)
             ? SystemTurnEnvelopeParser.parse(rawText)
             : nil
+        let isFirstDelegationTurn = isDelegationSession && event.kind == "user_msg" && event.turnIndex <= 1
         let parsedUser: ParsedUserMessage? = (envelope == nil)
             ? ChannelMessageParser.parse(
                 rawText,
                 sessionSource: event.payload["source"]?.stringValue ?? sessionSource,
-                isDelegationSession: isDelegationSession
+                isDelegationSession: isFirstDelegationTurn
             )
             : nil
         return PrecomputedUserRowData(
@@ -309,14 +310,22 @@ struct StreamingTailView: View {
             }
         }
         .onChange(of: liveStream.streamingText) { _, newText in
+            scrollController.isStreamingActive = !newText.isEmpty || !liveStream.streamingThinking.isEmpty
             if !newText.isEmpty {
                 scrollController.requestScrollToBottomIfPinned(animated: false)
             }
         }
         .onChange(of: liveStream.streamingThinking) { _, newThinking in
+            scrollController.isStreamingActive = !newThinking.isEmpty || !liveStream.streamingText.isEmpty
             if !newThinking.isEmpty {
                 scrollController.requestScrollToBottomIfPinned(animated: false)
             }
+        }
+        .onAppear {
+            scrollController.isStreamingActive = !liveStream.streamingText.isEmpty || !liveStream.streamingThinking.isEmpty
+        }
+        .onDisappear {
+            scrollController.isStreamingActive = false
         }
     }
 }
@@ -334,6 +343,7 @@ struct AssistantMessageRowView: View, Equatable {
     let totalFindMatches: Int
     let isFindMatch: Bool
     let isActiveFindMatch: Bool
+    var activeFindQuery: String = ""
     let isSessionReadOnly: Bool
     var density: MarkdownDensity = .regular
     var showHeader: Bool = true
@@ -359,6 +369,7 @@ struct AssistantMessageRowView: View, Equatable {
             && lhs.totalFindMatches == rhs.totalFindMatches
             && lhs.isFindMatch == rhs.isFindMatch
             && lhs.isActiveFindMatch == rhs.isActiveFindMatch
+            && lhs.activeFindQuery == rhs.activeFindQuery
             && lhs.isSessionReadOnly == rhs.isSessionReadOnly
             && lhs.density == rhs.density
             && lhs.showHeader == rhs.showHeader
@@ -399,7 +410,9 @@ struct AssistantMessageRowView: View, Equatable {
                     text: precomputed.displayMarkdown,
                     artifacts: event.artifacts,
                     store: store,
-                    density: density
+                    density: density,
+                    highlightQuery: isFindMatch ? activeFindQuery : "",
+                    blockAnchorPrefix: isFindMatch ? "ev-\(event.id)-blk-" : nil
                 )
                 .equatable()
             }
@@ -1031,7 +1044,7 @@ struct AssistantMessageFooterActions: View {
 
             Spacer(minLength: 0)
         }
-        .padding(.vertical, -6)
+        .frame(height: 28)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("assistant-footer-actions-\(eventId)")
     }
@@ -1116,7 +1129,7 @@ struct UserMessageFooterActions: View {
                 .accessibilityIdentifier("user-action-more-\(eventId)")
             }
         }
-        .padding(.vertical, -8)
+        .frame(height: 28)
         .padding(.trailing, 2)
     }
 }

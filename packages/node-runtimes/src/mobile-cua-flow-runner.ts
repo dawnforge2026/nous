@@ -17,6 +17,7 @@ import {
   type MobileCuaFlowLocator,
   type MobileCuaFlowRunInput,
   type MobileCuaFlowRunResult,
+  type MobileCuaScreenSize,
   type MobileCuaScreenshotParams,
   type MobileCuaScreenshotResult,
   type MobileCuaSnapshotParams,
@@ -140,8 +141,9 @@ function matchMobileNodeByNormalizedPoint(
   flattened: readonly FlattenedMobileNode[],
   snapshot: MobileCuaSnapshotResult,
   pointNorm: { x: number; y: number },
+  fallbackScreenSize?: MobileCuaScreenSize,
 ): MobileCuaElementNode | null {
-  const screen = snapshot.screenSize;
+  const screen = snapshot.screenSize ?? fallbackScreenSize;
   if (!screen || screen.width <= 0 || screen.height <= 0) return null;
   const targetX = pointNorm.x * screen.width;
   const targetY = pointNorm.y * screen.height;
@@ -169,12 +171,13 @@ export function resolveMobileSemanticLocatorInSnapshot(
   snapshot: MobileCuaSnapshotResult,
   flattened: readonly FlattenedMobileNode[],
   locator: MobileCuaFlowLocator,
+  fallbackScreenSize?: MobileCuaScreenSize,
 ): MobileCuaElementNode | null {
   const idx = locator.index ?? 0;
 
   if (locator.strategy === "screen_norm_point") {
     return locator.pointNorm
-      ? matchMobileNodeByNormalizedPoint(flattened, snapshot, locator.pointNorm)
+      ? matchMobileNodeByNormalizedPoint(flattened, snapshot, locator.pointNorm, fallbackScreenSize)
       : null;
   }
 
@@ -493,7 +496,12 @@ export async function executeMobileCuaFlow(
                 lastSnapshot,
               };
             }
-            const node = resolveMobileSemanticLocatorInSnapshot(snapshot, flattened, loc);
+            const node = resolveMobileSemanticLocatorInSnapshot(
+              snapshot,
+              flattened,
+              loc,
+              device.screenSize,
+            );
             if (node) {
               return {
                 target: {
@@ -509,7 +517,12 @@ export async function executeMobileCuaFlow(
             continue;
           }
 
-          const node = resolveMobileSemanticLocatorInSnapshot(snapshot, flattened, loc);
+          const node = resolveMobileSemanticLocatorInSnapshot(
+            snapshot,
+            flattened,
+            loc,
+            device.screenSize,
+          );
           if (node) {
             return {
               target: {
@@ -672,7 +685,9 @@ export async function executeMobileCuaFlow(
           lastSnap = snapshot;
 
           const matchedNode = locators.some(
-            (loc) => resolveMobileSemanticLocatorInSnapshot(snapshot, flattened, loc) !== null,
+            (loc) =>
+              resolveMobileSemanticLocatorInSnapshot(snapshot, flattened, loc, device.screenSize) !==
+              null,
           );
           if (step.gone ? !matchedNode : matchedNode) {
             satisfied = true;
@@ -768,14 +783,16 @@ export async function executeMobileCuaFlow(
           }
           if (resolved.target.kind === "point") {
             startPoint = resolved.target.point;
-          } else if (resolved.target.node.bounds && resolved.lastSnapshot?.screenSize) {
-            const b = resolved.target.node.bounds;
-            const s = resolved.lastSnapshot.screenSize;
-            startPoint = {
-              x: Math.max(0, Math.min(1, (b.x + b.width / 2) / s.width)),
-              y: Math.max(0, Math.min(1, (b.y + b.height / 2) / s.height)),
-              space: "screen_norm",
-            };
+          } else {
+            const logicalScreen = resolved.lastSnapshot?.screenSize ?? device.screenSize;
+            if (resolved.target.node.bounds && logicalScreen) {
+              const b = resolved.target.node.bounds;
+              startPoint = {
+                x: Math.max(0, Math.min(1, (b.x + b.width / 2) / logicalScreen.width)),
+                y: Math.max(0, Math.min(1, (b.y + b.height / 2) / logicalScreen.height)),
+                space: "screen_norm",
+              };
+            }
           }
           endPoint = {
             x: step.endPointNorm.x,
@@ -917,6 +934,7 @@ export async function executeMobileCuaFlow(
         outputs,
         deadline,
         signal,
+        fallbackScreenSize: device.screenSize,
         getFreshSnapshot,
         getForegroundApp: async () => {
           const fg = await host.getForegroundApp();
@@ -1018,6 +1036,7 @@ async function evaluateMobileAssertion(
     outputs: Record<string, unknown>;
     deadline: number;
     signal?: AbortSignal;
+    fallbackScreenSize?: MobileCuaScreenSize;
     getFreshSnapshot: (forceRefresh: boolean) => Promise<{
       snapshot: MobileCuaSnapshotResult;
       flattened: FlattenedMobileNode[];
@@ -1090,7 +1109,12 @@ async function evaluateMobileAssertion(
 
     let matchedNode: MobileCuaElementNode | null = null;
     for (const loc of locators) {
-      const hit = resolveMobileSemanticLocatorInSnapshot(snapshot, flattened, loc);
+      const hit = resolveMobileSemanticLocatorInSnapshot(
+        snapshot,
+        flattened,
+        loc,
+        ctx.fallbackScreenSize,
+      );
       if (hit) {
         matchedNode = hit;
         break;
