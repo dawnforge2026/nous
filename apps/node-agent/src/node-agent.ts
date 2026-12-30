@@ -1934,6 +1934,7 @@ export class NodeAgent {
       cow: process.platform === "darwin" ? "apfs" : "none",
       desktopCua: desktopCuaCaps,
       mobileCua: mobileCuaCaps,
+      providerQuota: true,
       ...this.capabilitiesOverride,
       ...(mergedProviderModels ? { providerModels: mergedProviderModels } : {}),
     };

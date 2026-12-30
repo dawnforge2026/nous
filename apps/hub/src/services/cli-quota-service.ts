@@ -1163,10 +1163,21 @@ export class HubCliQuotaService {
   public prewarmOnlineNodes(): void {
     const onlineNodes = this.ctx.orchestrator
       .listNodes()
-      .filter((n) => this.ctx.nodeBridge.isNodeConnected(n.id));
+      .filter(
+        (n) =>
+          this.ctx.nodeBridge.isNodeConnected(n.id) && n.capabilities?.providerQuota === true,
+      );
     const hasHubCustoms = this.customProviders.some((c) => c.enabled && c.scope === "hub");
     if (onlineNodes.length === 0 && !hasHubCustoms) return;
-    void this.refreshSafeNativeQuotaForAllOnlineNodes({ force: false })
+    void Promise.all([
+      hasHubCustoms ? this.refreshHubCustomProviders({ force: false }) : Promise.resolve(),
+      onlineNodes.length > 0
+        ? this.refreshSafeNativeQuotaForNodes(onlineNodes, {
+            force: false,
+            deduplicateAcrossNodes: true,
+          })
+        : Promise.resolve(),
+    ])
       .then(() => {
         const ids = onlineNodes.map((n) => n.id);
         if (hasHubCustoms) ids.push(HUB_QUOTA_NODE_ID);
@@ -1177,11 +1188,14 @@ export class HubCliQuotaService {
 
   /**
    * Triggers a non-blocking async prewarm when a node registers or reconnects.
+   * Only dispatches to nodes advertising `capabilities.providerQuota === true` so legacy,
+   * minimal, or insecure-transport nodes never receive unsolicited `node.provider_quota` RPCs.
    * Respects freshness TTL and cross-node same-account deduplication (zero Claude OAuth calls).
    */
   public prewarmNode(nodeId: string): void {
     const node = this.ctx.orchestrator.getNode(nodeId);
     if (!node || !this.ctx.nodeBridge.isNodeConnected(nodeId)) return;
+    if (node.capabilities?.providerQuota !== true) return;
 
     const now = this.now();
     // If this node already shares a known fingerprint with another online node that holds a

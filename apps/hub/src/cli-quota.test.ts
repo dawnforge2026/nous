@@ -19,6 +19,7 @@ async function connectMockNode(opts: {
   name?: string;
   platform?: "darwin" | "linux" | "win32";
   arch?: "arm64" | "x64";
+  providerQuota?: boolean;
   keyPair?: ReturnType<typeof generateEd25519KeyPair>;
   onRpc: (method: string, params: unknown) => unknown | Promise<unknown>;
 }): Promise<MockNodeConnection> {
@@ -56,6 +57,7 @@ async function connectMockNode(opts: {
                 cow: "none",
                 herdrCore: true,
                 agentBrowser: false,
+                ...(opts.providerQuota ? { providerQuota: true } : {}),
               },
               allowedRoots: ["/tmp"],
               readOnlyRoots: [],
@@ -1267,6 +1269,7 @@ describe("Hub CLI Version Audit & Account-Safe Provider Quota", () => {
       wsUrl: hub1.localWsNodeUrl,
       nodeId: "node-swr",
       name: "SWR Workstation",
+      providerQuota: true,
       keyPair: nodeSwrKeyPair,
       onRpc: (method) => {
         if (method === "node.provider_quota") {
@@ -1367,6 +1370,7 @@ describe("Hub CLI Version Audit & Account-Safe Provider Quota", () => {
       wsUrl: hub2.localWsNodeUrl,
       nodeId: "node-swr",
       name: "SWR Workstation",
+      providerQuota: true,
       keyPair: nodeSwrKeyPair,
       onRpc: async (method) => {
         if (method === "node.provider_quota") {
@@ -1479,6 +1483,7 @@ describe("Hub CLI Version Audit & Account-Safe Provider Quota", () => {
         wsUrl: hub.localWsNodeUrl,
         nodeId,
         name,
+        providerQuota: true,
         onRpc: async (method, params) => {
           if (method === "node.provider_quota") {
             const p = (params ?? {}) as { provider?: string };
