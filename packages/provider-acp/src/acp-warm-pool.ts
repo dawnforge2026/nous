@@ -11,8 +11,8 @@ import {
 import type { AcpPermissionPolicy, PermissionLevel } from "@nous/protocol";
 import { sanitizeAgentEnv } from "./env-sanitizer.js";
 
-export const DEFAULT_WARM_POOL_MAX_IDLE_PER_PROVIDER = 1;
-export const MAX_WARM_POOL_MAX_IDLE_PER_PROVIDER = 4;
+export const DEFAULT_WARM_POOL_MAX_IDLE_PER_PROVIDER = 3;
+export const MAX_WARM_POOL_MAX_IDLE_PER_PROVIDER = 6;
 export const DEFAULT_WARM_POOL_IDLE_TTL_MS = 10 * 60_000;
 export const DEFAULT_WARM_POOL_MAX_CONCURRENT_PREWARMS = 2;
 export const DEFAULT_WARM_POOL_INIT_TIMEOUT_MS = 35_000;
@@ -70,7 +70,7 @@ export interface WarmAcpHandle {
 export interface AcpWarmPoolOptions {
   /** Enable or disable warm process pooling (default: true). When false, acquire() returns null and prewarm() is a no-op. */
   enabled?: boolean;
-  /** Max idle pre-initialized handles per providerId (default: 1, capped at 4). */
+  /** Max idle pre-initialized handles per providerId (default: 3, capped at 6). */
   maxIdlePerProvider?: number;
   /** Idle TTL in ms before an unused pooled handle is automatically evicted and killed (default: 10 min). */
   idleTtlMs?: number;
@@ -137,16 +137,15 @@ export function computeEnvFingerprint(params: {
   for (const arg of params.args ?? []) {
     hash.update(`arg:${arg}\0`);
   }
-  const permBucket = params.permissionLevel ?? "unspecified";
+  const isReadOnlyL0 = params.permissionLevel === "L0";
   const effectivePolicy: AcpPermissionPolicy =
-    (permBucket === "L0" || permBucket === "unspecified") &&
+    (isReadOnlyL0 || params.permissionLevel === undefined) &&
     params.acpPermissionPolicy === "bypass"
       ? "strict_ask"
       : (params.acpPermissionPolicy ?? "auto_l1");
-  hash.update(`perm:${permBucket}\0policy:${effectivePolicy}\0`);
-  if (params.suppressCliBypass && effectivePolicy === "bypass") {
-    hash.update("noCliBypass\0");
-  }
+  const cliBypassActive =
+    !isReadOnlyL0 && effectivePolicy === "bypass" && !params.suppressCliBypass;
+  hash.update(`l0:${isReadOnlyL0 ? "1" : "0"}\0cliBypass:${cliBypassActive ? "1" : "0"}\0`);
   if (params.sandbox) {
     const sandboxSig = JSON.stringify({
       allowWriteDirs: [...params.sandbox.allowWriteDirs].map((d) => resolve(d)).sort(),
@@ -187,7 +186,7 @@ function isPidStillAlive(pid: number | undefined): boolean {
  * ACP child process transports keyed by `(providerId, cwdHashOrNeutral, envFingerprint)`.
  *
  * Guarantees:
- * - Bounded per-provider idle capacity (`maxIdlePerProvider`, default `1`, cap `4`).
+ * - Bounded per-provider idle capacity (`maxIdlePerProvider`, default `3`, cap `6`).
  * - Automatic idle eviction after `idleTtlMs` (default 10 min) with unref'd timers.
  * - Single-flight deduplication and bounded concurrency for background `prewarm()`.
  * - Zero secret leakage into child env via `sanitizeAgentEnv`.

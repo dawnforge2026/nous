@@ -460,6 +460,11 @@ export function registerGitPtyCommands(ctx: CliContext): void {
     .option("--base <ref>", "Optional base Git ref (defaults to repo HEAD)")
     .option("--cow <strategy>", "Optional CoW strategy override: apfs|reflink|none")
     .option("--include <csv>", "Optional comma-separated extra relative paths to copy into slots")
+    .option(
+      "--hydrate-deps",
+      "Run pnpm install --frozen-lockfile --prefer-offline inside slots that still lack node_modules",
+      false,
+    )
     .action(async (opts) => {
       const g = program.opts<{ json: boolean }>();
       const nodeId = await resolveOnlineNodeId(hubApi, opts.node);
@@ -481,6 +486,7 @@ export function registerGitPtyCommands(ctx: CliContext): void {
             ...(opts.base ? { baseRef: String(opts.base).trim() } : {}),
             ...(opts.cow ? { cowStrategy: String(opts.cow).trim() } : {}),
             ...(includePaths && includePaths.length > 0 ? { includePaths } : {}),
+            ...(opts.hydrateDeps ? { hydrateInstall: true } : {}),
           }),
         }),
         g.json,

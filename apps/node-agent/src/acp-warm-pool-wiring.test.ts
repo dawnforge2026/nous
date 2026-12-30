@@ -174,6 +174,7 @@ describe("NodeAgent AcpWarmPool runtime wiring", () => {
       allowedRoots: [root],
       heartbeatIntervalMs: 120,
       probeProvidersOnStartup: false,
+      prewarmProvidersOnStartup: false,
       providers: [
         {
           id: "codex-acp",
@@ -201,9 +202,9 @@ describe("NodeAgent AcpWarmPool runtime wiring", () => {
 
     await waitFor(() => hub.orchestrator.getNode("node-warm-wire")?.status === "online");
 
-    // Default pool is enabled with maxIdlePerProvider=1, idleTtlMs=600_000
+    // Default pool is enabled with maxIdlePerProvider=3, idleTtlMs=600_000
     expect(node.acpWarmPool.isEnabled).toBe(true);
-    expect(node.acpWarmPool.maxIdlePerProvider).toBe(1);
+    expect(node.acpWarmPool.maxIdlePerProvider).toBe(3);
     expect(node.acpWarmPool.idleTtlMs).toBe(600_000);
     expect(node.getAcpWarmPoolStats()).toMatchObject({
       enabled: true,
@@ -389,4 +390,212 @@ describe("NodeAgent AcpWarmPool runtime wiring", () => {
       idleSlots: 0,
     });
   });
+
+  it("boot-prewarms eligible external ACP providers after register-handshake ACK so Turn 1 hits warm handle and stop() disposes cleanly (Windows EBUSY-safe)", async () => {
+    const root = makeDir("nous-warm-acp-boot");
+    const hubDir = join(root, "hub");
+    const workA = join(root, "work-a");
+    const workB = join(root, "work-b");
+    mkdirSync(hubDir, { recursive: true });
+    mkdirSync(workA, { recursive: true });
+    mkdirSync(workB, { recursive: true });
+
+    const externalScript = writeTimedExternalAcpScript(root, "external-acp-boot.mjs", 600);
+    const piScript = writeTimedExternalAcpScript(root, "pi-acp-runner.mjs", 20);
+    const mockScript = writeTimedExternalAcpScript(root, "mock-acp-server.mjs", 20);
+
+    const apiToken = "warm-acp-boot-secret-token";
+    const hub = new HubServer({
+      host: "127.0.0.1",
+      port: 0,
+      dbPath: join(hubDir, "hub.sqlite"),
+      artifactDir: join(hubDir, "artifacts"),
+      knowledgeDir: join(hubDir, "knowledge"),
+      apiToken,
+      allowAutoEnroll: true,
+      requireNodeEnrollToken: false,
+      outboxPollMs: 30,
+      cronTickMs: 60_000,
+      nodePingIntervalMs: 0,
+      uiPingIntervalMs: 0,
+      artifactPruneIntervalMs: 0,
+      browserLeaseSweepIntervalMs: 0,
+      lifecycleResumeDelayMs: 0,
+    });
+    const info = await hub.start();
+    cleanups.push(() => hub.stop());
+
+    // Default prewarmProvidersOnStartup is true!
+    const node = new NodeAgent({
+      nodeId: "node-warm-boot",
+      name: "node-warm-boot",
+      hubWsUrl: info.localWsNodeUrl,
+      keyDir: join(root, "keys"),
+      allowedRoots: [root],
+      heartbeatIntervalMs: 120,
+      probeProvidersOnStartup: false,
+      providers: [
+        {
+          id: "codex-acp",
+          command: process.execPath,
+          args: [externalScript],
+          initializeTimeoutMs: 10_000,
+          idleTimeoutMs: 60_000,
+        },
+        {
+          id: "pi-acp",
+          command: process.execPath,
+          args: [piScript],
+          initializeTimeoutMs: 10_000,
+        },
+        {
+          id: "mock-acp",
+          command: process.execPath,
+          args: [mockScript],
+          initializeTimeoutMs: 10_000,
+        },
+      ],
+    });
+    await node.start();
+    cleanups.push(() => node.stop());
+
+    await waitFor(() => hub.orchestrator.getNode("node-warm-boot")?.status === "online");
+
+    // Without running ANY turn, boot prewarm populates an idle slot for codex-acp ONLY (skips pi-acp & mock-acp)
+    await waitFor(() => node.getAcpWarmPoolStats().idleSlots >= 1, 8_000);
+    const fullStats = node.acpWarmPool.getStats();
+    expect(fullStats.idleByProvider).toEqual({ "codex-acp": 1 });
+    expect(fullStats.prewarmSuccesses).toBe(1);
+
+    const rawPool = node.acpWarmPool as unknown as {
+      idleByKey: Map<string, Array<{ pid?: number }>>;
+    };
+    const getIdlePids = () => {
+      const pids: number[] = [];
+      for (const bucket of rawPool.idleByKey.values()) {
+        for (const h of bucket) {
+          if (h.pid) pids.push(h.pid);
+        }
+      }
+      return pids;
+    };
+    const bootPids = getIdlePids();
+    expect(bootPids).toHaveLength(1);
+    const bootPrewarmedPid = bootPids[0]!;
+    expect(isPidAlive(bootPrewarmedPid)).toBe(true);
+
+    const botExternal = hub.orchestrator.createBot({
+      name: "boot-codex-bot",
+      defaultNodeId: "node-warm-boot",
+      defaultProvider: "codex-acp",
+      defaultModel: "gpt-5.4",
+      homeDir: workA,
+    });
+    const sess = hub.orchestrator.createSession({
+      botId: botExternal.id,
+      nodeId: "node-warm-boot",
+    });
+
+    // VERY FIRST turn in a brand-new cwd (workB) hits the boot-prewarmed handle (skips 600ms initialize!)
+    const t0 = Date.now();
+    const res = await fetch(`${info.baseUrl}/api/v1/sessions/${sess.id}/turns`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${apiToken}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        cwd: workB,
+        userPrompt: "first turn after boot",
+        useSandbox: false,
+      }),
+    });
+    expect(res.status).toBe(202);
+    const finalEvent = await waitFor(() =>
+      hub.orchestrator
+        .listSessionEvents(sess.id, { tail: 20 })
+        .find((e) => e.kind === "assistant_final"),
+    );
+    const elapsed = Date.now() - t0;
+    const pid1 = Number(String((finalEvent.payload as { finalText?: string }).finalText ?? "").replace("PID=", ""));
+    expect(pid1).toBe(bootPrewarmedPid);
+    expect(node.getAcpWarmPoolStats().hits).toBeGreaterThanOrEqual(1);
+    expect(elapsed).toBeLessThan(550);
+
+    // Wait for post-turn background prewarm to populate another idle slot, then verify stop() kills all cleanly
+    await waitFor(() => node.getAcpWarmPoolStats().idleSlots >= 1, 8_000);
+    const postTurnIdlePids = getIdlePids();
+    expect(postTurnIdlePids.length).toBeGreaterThanOrEqual(1);
+
+    await node.stop();
+    await hub.stop();
+    expect(node.acpWarmPool.getStats().disposed).toBe(true);
+    expect(node.acpWarmPool.getStats().idleCount).toBe(0);
+    for (const pid of [bootPrewarmedPid, ...postTurnIdlePids]) {
+      expect(isPidAlive(pid)).toBe(false);
+    }
+
+    // Immediate directory removal verifies child handles released cleanly (Windows EBUSY-safe)
+    rmSync(workB, { recursive: true, force: true });
+  }, 30_000);
+
+  it("aborts in-flight boot prewarm cleanly on stop() without leaking processes", async () => {
+    const root = makeDir("nous-warm-acp-boot-abort");
+    const hubDir = join(root, "hub");
+    mkdirSync(hubDir, { recursive: true });
+
+    // Slow initialize delay (5s) so stop() interrupts boot prewarm mid-flight
+    const slowExternalScript = writeTimedExternalAcpScript(root, "external-acp-slow.mjs", 5_000);
+    const apiToken = "warm-acp-abort-secret";
+    const hub = new HubServer({
+      host: "127.0.0.1",
+      port: 0,
+      dbPath: join(hubDir, "hub.sqlite"),
+      artifactDir: join(hubDir, "artifacts"),
+      knowledgeDir: join(hubDir, "knowledge"),
+      apiToken,
+      allowAutoEnroll: true,
+      requireNodeEnrollToken: false,
+      outboxPollMs: 30,
+      cronTickMs: 60_000,
+      nodePingIntervalMs: 0,
+      uiPingIntervalMs: 0,
+      artifactPruneIntervalMs: 0,
+      browserLeaseSweepIntervalMs: 0,
+      lifecycleResumeDelayMs: 0,
+    });
+    const info = await hub.start();
+    cleanups.push(() => hub.stop());
+
+    const node = new NodeAgent({
+      nodeId: "node-warm-boot-abort",
+      name: "node-warm-boot-abort",
+      hubWsUrl: info.localWsNodeUrl,
+      keyDir: join(root, "keys"),
+      allowedRoots: [root],
+      heartbeatIntervalMs: 500,
+      probeProvidersOnStartup: false,
+      providers: [
+        {
+          id: "codex-acp",
+          command: process.execPath,
+          args: [slowExternalScript],
+          initializeTimeoutMs: 10_000,
+        },
+      ],
+    });
+    await node.start();
+    await waitFor(() => hub.orchestrator.getNode("node-warm-boot-abort")?.status === "online");
+    await waitFor(() => node.acpWarmPool.getStats().inFlightPrewarms >= 1, 3_000);
+
+    const stopStart = Date.now();
+    await node.stop();
+    const stopElapsed = Date.now() - stopStart;
+
+    // Must abort promptly (well under the 5000ms initialize delay) and leave 0 idle/in-flight prewarms
+    expect(stopElapsed).toBeLessThan(3_500);
+    expect(node.acpWarmPool.getStats().disposed).toBe(true);
+    expect(node.acpWarmPool.getStats().idleCount).toBe(0);
+    expect(node.acpWarmPool.getStats().inFlightPrewarms).toBe(0);
+  }, 15_000);
 });

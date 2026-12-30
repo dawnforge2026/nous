@@ -1107,7 +1107,7 @@ export function registerWorktreesGitPtyRoutes(app: Hono, ctx: HubContext): void 
         node.id,
         "worktree.pool.warmup",
         parsed,
-        { priority: "normal", timeoutMs: 180_000 },
+        { priority: "normal", timeoutMs: parsed.hydrateInstall ? 300_000 : 180_000 },
       );
       return c.json({ nodeId: node.id, ...res });
     } catch (err) {

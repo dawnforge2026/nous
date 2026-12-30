@@ -112,7 +112,7 @@ export type NodeSandboxPolicy = z.infer<typeof NodeSandboxPolicySchema>;
 
 export const NodeAcpWarmPoolConfigSchema = z.object({
   enabled: z.boolean().default(true),
-  maxIdlePerProvider: z.number().int().min(0).max(4).default(1),
+  maxIdlePerProvider: z.number().int().min(0).max(6).default(3),
   idleTtlMs: z.number().int().positive().default(600_000),
 });
 export type NodeAcpWarmPoolConfig = z.infer<typeof NodeAcpWarmPoolConfigSchema>;
@@ -231,7 +231,7 @@ export const NousProfileConfigSchema = z.object({
     /** Optional machine-local static MCP servers merged into ACP turns on this Node. */
     mcpServers: z.array(McpServerConfigSchema).default([]),
     providers: z.array(ProfileProviderConfigSchema).default([]),
-    /** Optional Warm ACP Process Pool configuration (defaults to enabled with 1 idle slot per external ACP provider and 10m TTL). */
+    /** Optional Warm ACP Process Pool configuration (defaults to enabled with 3 idle slots per external ACP provider and 10m TTL). */
     acpWarmPool: NodeAcpWarmPoolConfigSchema.optional(),
     /** Optional Native Desktop CUA policy (disabled by default; strictly isolated across co-resident profiles). */
     desktopCua: DesktopCuaPolicySchema.optional(),

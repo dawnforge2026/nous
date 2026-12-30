@@ -340,17 +340,21 @@ describe("AcpWarmPool & AcpProviderAdapter warm-pool integration", () => {
     expect(warmPool.acquire(key)).toBeNull();
   });
 
-  it("deduplicates concurrent prewarm() calls for the same key and enforces maxIdlePerProvider cap (4)", async () => {
+  it("deduplicates concurrent prewarm() calls for the same key and enforces maxIdlePerProvider default (3) and cap (6)", async () => {
     const dir = makeDir("nous-warm-dedupe");
     const mock = createWarmPoolMockAcpScript(dir);
 
+    const defaultPool = new AcpWarmPool();
+    cleanups.push(() => defaultPool.dispose());
+    expect(defaultPool.maxIdlePerProvider).toBe(3);
+
     const warmPool = new AcpWarmPool({
       enabled: true,
-      maxIdlePerProvider: 99, // must clamp to cap 4
+      maxIdlePerProvider: 99, // must clamp to cap 6
       idleTtlMs: 60_000,
     });
     cleanups.push(() => warmPool.dispose());
-    expect(warmPool.maxIdlePerProvider).toBe(4);
+    expect(warmPool.maxIdlePerProvider).toBe(6);
 
     const key = {
       providerId: "mock-dedupe",
@@ -581,5 +585,188 @@ describe("AcpWarmPool & AcpProviderAdapter warm-pool integration", () => {
     expect(mock.readEvents()).toHaveLength(0);
     // Keep unused helper referenced cleanly if needed
     expect(typeof appendFileSync).toBe("function");
+  });
+
+  it("computeEnvFingerprint shares warm handles across L1/L2 + auto_l1/strict_ask while strictly isolating L0, bypass, args, env, and sandbox", () => {
+    const base = {
+      command: "codex-acp",
+      args: ["acp"],
+      env: { PATH: "/usr/bin", NO_BROWSER: "1" },
+      sandbox: null,
+    };
+
+    const fpL1Auto = computeEnvFingerprint({
+      ...base,
+      permissionLevel: "L1",
+      acpPermissionPolicy: "auto_l1",
+    });
+    const fpL2Auto = computeEnvFingerprint({
+      ...base,
+      permissionLevel: "L2",
+      acpPermissionPolicy: "auto_l1",
+    });
+    const fpL1Strict = computeEnvFingerprint({
+      ...base,
+      permissionLevel: "L1",
+      acpPermissionPolicy: "strict_ask",
+    });
+    const fpL2Strict = computeEnvFingerprint({
+      ...base,
+      permissionLevel: "L2",
+      acpPermissionPolicy: "strict_ask",
+    });
+    const fpUnspecifiedAuto = computeEnvFingerprint({
+      ...base,
+      permissionLevel: undefined,
+      acpPermissionPolicy: "auto_l1",
+    });
+    const fpUnspecifiedStrict = computeEnvFingerprint({
+      ...base,
+      permissionLevel: undefined,
+      acpPermissionPolicy: "strict_ask",
+    });
+    const fpL1SuppressedBypass = computeEnvFingerprint({
+      ...base,
+      permissionLevel: "L1",
+      acpPermissionPolicy: "bypass",
+      suppressCliBypass: true,
+    });
+
+    // Safe sharing: L1/L2/unspecified + auto_l1/strict_ask/suppressed-bypass produce the exact same child process
+    expect(fpL2Auto).toBe(fpL1Auto);
+    expect(fpL1Strict).toBe(fpL1Auto);
+    expect(fpL2Strict).toBe(fpL1Auto);
+    expect(fpUnspecifiedAuto).toBe(fpL1Auto);
+    expect(fpUnspecifiedStrict).toBe(fpL1Auto);
+    expect(fpL1SuppressedBypass).toBe(fpL1Auto);
+
+    // L0 is STRICTLY isolated from read-write turns regardless of policy
+    const fpL0Strict = computeEnvFingerprint({
+      ...base,
+      permissionLevel: "L0",
+      acpPermissionPolicy: "strict_ask",
+    });
+    const fpL0Auto = computeEnvFingerprint({
+      ...base,
+      permissionLevel: "L0",
+      acpPermissionPolicy: "auto_l1",
+    });
+    const fpL0Bypass = computeEnvFingerprint({
+      ...base,
+      permissionLevel: "L0",
+      acpPermissionPolicy: "bypass",
+    });
+    expect(fpL0Strict).not.toBe(fpL1Auto);
+    expect(fpL0Auto).toBe(fpL0Strict);
+    expect(fpL0Bypass).toBe(fpL0Strict);
+
+    // Active CLI bypass is strictly isolated from non-bypass and from L0
+    const fpL1Bypass = computeEnvFingerprint({
+      ...base,
+      permissionLevel: "L1",
+      acpPermissionPolicy: "bypass",
+    });
+    const fpL2Bypass = computeEnvFingerprint({
+      ...base,
+      permissionLevel: "L2",
+      acpPermissionPolicy: "bypass",
+    });
+    expect(fpL1Bypass).not.toBe(fpL1Auto);
+    expect(fpL1Bypass).not.toBe(fpL0Strict);
+    expect(fpL2Bypass).toBe(fpL1Bypass);
+
+    // Different args (e.g. --add-dir), sandbox, command, or env MUST never collide
+    const fpExtraAddDir = computeEnvFingerprint({
+      ...base,
+      args: ["acp", "--add-dir", "/extra/read-only"],
+      permissionLevel: "L1",
+      acpPermissionPolicy: "auto_l1",
+    });
+    const fpSandboxed = computeEnvFingerprint({
+      ...base,
+      sandbox: { allowWriteDirs: ["/tmp/work"], allowedDomains: [] },
+      permissionLevel: "L1",
+      acpPermissionPolicy: "auto_l1",
+    });
+    const fpDifferentSandbox = computeEnvFingerprint({
+      ...base,
+      sandbox: { allowWriteDirs: ["/tmp/other"], allowedDomains: [] },
+      permissionLevel: "L1",
+      acpPermissionPolicy: "auto_l1",
+    });
+    const fpDifferentEnv = computeEnvFingerprint({
+      ...base,
+      env: { PATH: "/usr/bin", NO_BROWSER: "1", EXTRA: "yes" },
+      permissionLevel: "L1",
+      acpPermissionPolicy: "auto_l1",
+    });
+    const fpDifferentCommand = computeEnvFingerprint({
+      ...base,
+      command: "claude-acp",
+      permissionLevel: "L1",
+      acpPermissionPolicy: "auto_l1",
+    });
+
+    expect(fpExtraAddDir).not.toBe(fpL1Auto);
+    expect(fpSandboxed).not.toBe(fpL1Auto);
+    expect(fpDifferentSandbox).not.toBe(fpSandboxed);
+    expect(fpDifferentEnv).not.toBe(fpL1Auto);
+    expect(fpDifferentCommand).not.toBe(fpL1Auto);
+  });
+
+  it("shares a default-prewarmed neutral handle with L1/strict_ask and L2/auto_l1 turns while never reusing it for L0 turns", async () => {
+    const dir = makeDir("nous-warm-policy-share");
+    const mock = createWarmPoolMockAcpScript(dir);
+
+    const warmPool = new AcpWarmPool({
+      enabled: true,
+      maxIdlePerProvider: 3,
+      idleTtlMs: 60_000,
+    });
+    cleanups.push(() => warmPool.dispose());
+
+    const adapter = new AcpProviderAdapter({
+      id: "mock-policy-share",
+      command: process.execPath,
+      args: [mock.scriptPath],
+      extraEnv: { MOCK_EVENT_LOG: mock.eventLogPath },
+      warmPool,
+    });
+    cleanups.push(() => adapter.dispose());
+
+    // Prewarm with default non-bypass neutral args (same as NodeAgent boot prewarm)
+    expect(
+      await adapter.prewarm({
+        cwd: dir,
+        neutralCwd: true,
+        sandbox: null,
+        acpPermissionPolicy: "auto_l1",
+      }),
+    ).toBe(true);
+    const prewarmedPid = mock.readEvents().find((e) => e.event === "spawn")!.pid;
+
+    // 1. An L0 turn MUST NOT acquire the non-L0 warm handle
+    const l0Result = await adapter.runTurn({
+      cwd: dir,
+      prompt: "l0 read-only turn",
+      permissionLevel: "L0",
+      acpPermissionPolicy: "strict_ask",
+      onEvent: () => undefined,
+    });
+    expect(l0Result.pid).not.toBe(prewarmedPid);
+    expect(warmPool.getStats().idleCount).toBe(1);
+    expect(warmPool.getStats().hits).toBe(0);
+
+    // 2. An L1 + strict_ask turn MUST hit the non-L0 warm handle safely
+    const l1StrictResult = await adapter.runTurn({
+      cwd: dir,
+      prompt: "l1 strict_ask turn",
+      permissionLevel: "L1",
+      acpPermissionPolicy: "strict_ask",
+      onEvent: () => undefined,
+    });
+    expect(l1StrictResult.pid).toBe(prewarmedPid);
+    expect(warmPool.getStats().hits).toBe(1);
+    expect(warmPool.getStats().idleCount).toBe(0);
   });
 });

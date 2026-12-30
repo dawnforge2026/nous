@@ -318,6 +318,9 @@ nous workstreams archive-preview <workstreamId> --json
 nous workstreams archive <workstreamId> [--summary "<md>" | --summary-file ./closure.md] \
   [--keep-sessions] [--cancel-running] [--remove-worktrees <wtId1,wtId2>] [--force-worktrees <wtId2>] --json
 nous workstreams reopen <workstreamId> [--restore-sessions] --json
+
+# Pre-warmed Git worktree pools (preserves root & workspace sub-package node_modules; opt-in --hydrate-deps runs pnpm install --frozen-lockfile --prefer-offline inside slots lacking node_modules)
+nous worktree pool warmup [--node <nodeId>] --repo <absRepoPath> --pool <absPoolRoot> --slots 3 [--base main] [--hydrate-deps] --json
 ```
 
 ## Cross-Hub Federation Observability

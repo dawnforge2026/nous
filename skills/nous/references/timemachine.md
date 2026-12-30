@@ -39,8 +39,8 @@ nous worktree gc --repo <absRepoPath> [--dry-run] [--force] [--prune-checkpoints
 
 ## Pre-Warmed Worktree Pool Commands
 ```bash
-# Pre-warm 1..8 detached worktree slots with CoW/hardlinked node_modules + .worktreeinclude preservation
-nous worktree pool warmup [--node <nodeId>] --repo <absRepoPath> --pool <absPoolRoot> --slots 3 [--base main] --json
+# Pre-warm 1..8 detached worktree slots with CoW/hardlinked root & workspace node_modules + .worktreeinclude preservation (pass --hydrate-deps to run pnpm install --frozen-lockfile --prefer-offline in slots lacking node_modules)
+nous worktree pool warmup [--node <nodeId>] --repo <absRepoPath> --pool <absPoolRoot> --slots 3 [--base main] [--hydrate-deps] --json
 
 # Inspect live pool slot states, HEAD OIDs, branches, and dependency preservation metadata
 nous worktree pool status [--node <nodeId>] --repo <absRepoPath> --pool <absPoolRoot> --json

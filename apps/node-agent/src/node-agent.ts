@@ -238,6 +238,8 @@ export interface NodeAgentOptions {
   providers?: AcpServerLaunchConfig[];
   /** Optional shared AcpWarmPool instance or configuration (`{ enabled, maxIdlePerProvider, idleTtlMs }`). */
   acpWarmPool?: AcpWarmPool | NodeAcpWarmPoolConfigInput;
+  /** Pre-warm eligible external ACP providers in the background right after initial Hub registration ACK (default: true). */
+  prewarmProvidersOnStartup?: boolean;
   browserBridge?: BrowserBridge;
   browserOptions?: BrowserBridgeOptions;
   /** Optional local Desktop CUA policy (defaults to `{ enabled: false }`). */
@@ -629,6 +631,9 @@ export class NodeAgent {
   private readonly probedNativeProviders = new Set<string>();
   private readonly probeProvidersOnStartup: boolean;
   private readonly providerProbeTimeoutMs: number;
+  private readonly prewarmProvidersOnStartup: boolean;
+  private bootPrewarmTriggered = false;
+  private bootPrewarmPromise: Promise<void> | null = null;
   private probeInFlight = false;
   private probeAbortController: AbortController | null = null;
   private probePromise: Promise<void> | null = null;
@@ -717,6 +722,7 @@ export class NodeAgent {
     this.cliUpdateOptions = opts.cliUpdateOptions;
     this.providerQuotaOptions = opts.providerQuotaOptions;
     this.probeProvidersOnStartup = opts.probeProvidersOnStartup ?? true;
+    this.prewarmProvidersOnStartup = opts.prewarmProvidersOnStartup ?? true;
     this.providerProbeTimeoutMs = Math.max(
       500,
       Math.trunc(opts.providerProbeTimeoutMs ?? 12_000),
@@ -824,32 +830,107 @@ export class NodeAgent {
     }
   }
 
-  private isWarmPoolEligibleProvider(cfg: AcpServerLaunchConfig): boolean {
+  private isEmbeddedPiProvider(cfg: AcpServerLaunchConfig): boolean {
     const idLower = cfg.id.trim().toLowerCase();
-    // Embedded pi-acp is a lightweight local launcher; never allocate warm external ACP slots for it.
-    if (
+    return (
       idLower === "pi-acp" ||
       idLower === "nous-pi-acp" ||
       idLower.startsWith("pi-acp") ||
       /(?:^|[\\/])pi-acp(?:[\\/.-]|$)/i.test(cfg.command) ||
       (cfg.args ?? []).some((arg) => /(?:^|[\\/])pi-acp(?:[\\/.-]|$)/i.test(arg))
+    );
+  }
+
+  private isTestMockProvider(cfg: AcpServerLaunchConfig): boolean {
+    const idLower = cfg.id.trim().toLowerCase();
+    if (/^(?:mock|fake|stub|test)(?:[-_]|$)/i.test(idLower)) {
+      return true;
+    }
+    if (
+      (cfg.args ?? []).some((arg) =>
+        /(?:mock|fake|stub|fixture)[^\\/]*\.(?:[cm]?js|ts)$/i.test(arg),
+      )
     ) {
+      return true;
+    }
+    return false;
+  }
+
+  private isWarmPoolEligibleProvider(cfg: AcpServerLaunchConfig): boolean {
+    // Embedded pi-acp is a lightweight local launcher; never allocate warm external ACP slots for it.
+    if (this.isEmbeddedPiProvider(cfg)) {
       return false;
     }
     // Skip test mock providers by default unless warmPool was explicitly configured/injected.
-    if (!this.acpWarmPoolExplicitlyConfigured) {
-      if (/^(?:mock|fake|stub|test)(?:[-_]|$)/i.test(idLower)) {
-        return false;
-      }
-      if (
-        (cfg.args ?? []).some((arg) =>
-          /(?:mock|fake|stub|fixture)[^\\/]*\.(?:[cm]?js|ts)$/i.test(arg),
-        )
-      ) {
-        return false;
-      }
+    if (!this.acpWarmPoolExplicitlyConfigured && this.isTestMockProvider(cfg)) {
+      return false;
     }
     return true;
+  }
+
+  /**
+   * Non-blocking boot prewarm of eligible external ACP providers right after initial Hub
+   * registration ACK so the very first turn after node startup/restart hits a warm process.
+   * Skips embedded `pi-acp` and test mock/fake providers, and respects `this.shutdownAbort.signal`.
+   */
+  public prewarmDefaultProvidersOnStartup(): Promise<void> {
+    if (
+      this.bootPrewarmTriggered ||
+      !this.prewarmProvidersOnStartup ||
+      this.stopped ||
+      this.shutdownAbort.signal.aborted ||
+      !this.acpWarmPool.isEnabled ||
+      this.warmPoolEligibleProviders.size === 0
+    ) {
+      return this.bootPrewarmPromise ?? Promise.resolve();
+    }
+    this.bootPrewarmTriggered = true;
+
+    const prewarmCwd =
+      this.allowedRoots.find((rootDir) => {
+        try {
+          return existsSync(rootDir);
+        } catch {
+          return false;
+        }
+      }) ?? process.cwd();
+
+    const tasks: Promise<boolean>[] = [];
+    for (const providerId of [...this.warmPoolEligibleProviders]) {
+      if (this.stopped || this.shutdownAbort.signal.aborted) break;
+      const cfg = this.providerConfigs.get(providerId);
+      const adapter = this.adapters.get(providerId);
+      if (!cfg || !adapter) continue;
+      if (this.isEmbeddedPiProvider(cfg) || this.isTestMockProvider(cfg)) {
+        continue;
+      }
+      tasks.push(
+        adapter
+          .prewarm({
+            cwd: prewarmCwd,
+            neutralCwd: true,
+            sandbox: null,
+            acpPermissionPolicy: "auto_l1",
+            suppressCliBypass: false,
+            signal: this.shutdownAbort.signal,
+          })
+          .catch(() => false),
+      );
+    }
+
+    if (tasks.length === 0) {
+      return Promise.resolve();
+    }
+
+    const run = Promise.allSettled(tasks)
+      .then(() => undefined)
+      .finally(() => {
+        if (this.bootPrewarmPromise === run) {
+          this.bootPrewarmPromise = null;
+        }
+      });
+    this.bootPrewarmPromise = run;
+    return run;
   }
 
   /**
@@ -1264,6 +1345,9 @@ export class NodeAgent {
     if (this.probePromise) {
       await Promise.race([this.probePromise, new Promise((r) => setTimeout(r, 3000))]);
     }
+    if (this.bootPrewarmPromise) {
+      await Promise.race([this.bootPrewarmPromise, new Promise((r) => setTimeout(r, 3000))]);
+    }
     if (completions.length > 0) {
       await Promise.race([
         Promise.allSettled(completions),
@@ -1374,6 +1458,13 @@ export class NodeAgent {
         }
         if (this.probeProvidersOnStartup) {
           void this.probeProvidersNativeCapabilitiesInBackground();
+        }
+        if (
+          this.prewarmProvidersOnStartup &&
+          this.acpWarmPool.isEnabled &&
+          this.warmPoolEligibleProviders.size > 0
+        ) {
+          void this.prewarmDefaultProvidersOnStartup();
         }
         // Hub has already processed all buffered events embedded in `node.register` before
         // running `reconcileNodeRuns()`, so remove those acknowledged entries from the buffer.
