@@ -9,12 +9,22 @@ import type {
 } from "@nous/protocol";
 import { CliError, parseBoundedIntOption, printOut, type CliContext } from "../cli-helpers.js";
 
-const VALID_EFFORT_LEVELS: readonly EffortLevel[] = ["low", "medium", "high", "xhigh", "max"];
+const VALID_EFFORT_LEVELS: readonly EffortLevel[] = [
+  "off",
+  "minimal",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+];
 
 /**
  * Parses repeatable `--target <bot>[:<provider>[:<model>[:<effort>]]]` CLI specs
  * into structured `SessionRaceTarget` objects.
- * Supports escaping or simple colon-delimited segments; empty middle segments are skipped.
+ * Preserves colon-containing model IDs (e.g. `ollama/qwen2.5:32b`, `openrouter/model:free`)
+ * by splitting prefix segments from the left and checking whether the trailing `:` token is a
+ * valid canonical `EffortLevel`.
  */
 export function parseRaceTargetSpec(raw: string, index = 0): SessionRaceTarget {
   const trimmed = raw.trim();
@@ -24,27 +34,55 @@ export function parseRaceTargetSpec(raw: string, index = 0): SessionRaceTarget {
       exitCode: 2,
     });
   }
-  const parts = trimmed.split(":");
-  const botId = parts[0]?.trim() ?? "";
+
+  const firstColon = trimmed.indexOf(":");
+  if (firstColon === -1) {
+    return { botId: trimmed };
+  }
+
+  const botId = trimmed.slice(0, firstColon).trim();
   if (!botId) {
     throw new CliError(`Invalid --target "${raw}": botId segment is required`, {
       code: "CLI_USAGE_ERROR",
       exitCode: 2,
     });
   }
-  const provider = parts[1]?.trim() || undefined;
-  const model = parts[2]?.trim() || undefined;
-  const rawEffort = parts[3]?.trim() || undefined;
+
+  const afterBot = trimmed.slice(firstColon + 1);
+  const secondColon = afterBot.indexOf(":");
+  if (secondColon === -1) {
+    const provider = afterBot.trim() || undefined;
+    return {
+      botId,
+      ...(provider ? { provider } : {}),
+    };
+  }
+
+  const provider = afterBot.slice(0, secondColon).trim() || undefined;
+  const afterProvider = afterBot.slice(secondColon + 1);
+
+  let model: string | undefined;
   let effort: EffortLevel | undefined;
-  if (rawEffort) {
-    if (!VALID_EFFORT_LEVELS.includes(rawEffort as EffortLevel)) {
+
+  const lastColon = afterProvider.lastIndexOf(":");
+  if (lastColon !== -1) {
+    const tail = afterProvider.slice(lastColon + 1).trim();
+    const head = afterProvider.slice(0, lastColon).trim();
+    if (tail && VALID_EFFORT_LEVELS.includes(tail as EffortLevel)) {
+      model = head || undefined;
+      effort = tail as EffortLevel;
+    } else if (!head && tail) {
       throw new CliError(
-        `Invalid effort "${rawEffort}" in --target "${raw}": expected ${VALID_EFFORT_LEVELS.join("|")}`,
+        `Invalid effort "${tail}" in --target "${raw}": expected ${VALID_EFFORT_LEVELS.join("|")}`,
         { code: "CLI_USAGE_ERROR", exitCode: 2 },
       );
+    } else {
+      model = afterProvider.trim() || undefined;
     }
-    effort = rawEffort as EffortLevel;
+  } else {
+    model = afterProvider.trim() || undefined;
   }
+
   return {
     botId,
     ...(provider ? { provider } : {}),

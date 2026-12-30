@@ -94,6 +94,7 @@ struct ConversationComposerView: View {
     @State private var initialTemplateForSlashSheet: PromptTemplateSummary? = nil
     @State private var activeNativeCommand: ProviderSlashCommand? = nil
     @State private var pendingSlashSheetAction: ConversationSlashSheetRequest? = nil
+    @State private var blockedSlashAlertMessage: String? = nil
     @State private var isSwitchingMode = false
 
     // Voice hold-to-speak state (150ms hold gate + error toast + lifecycle cleanup)
@@ -266,6 +267,21 @@ struct ConversationComposerView: View {
                     isComposerFocused = true
                 }
             )
+        }
+        .alert(
+            L10n.t("Command Blocked", "命令已拦截"),
+            isPresented: Binding(
+                get: { blockedSlashAlertMessage != nil },
+                set: { if !$0 { blockedSlashAlertMessage = nil } }
+            )
+        ) {
+            Button(L10n.t("OK", "知道了"), role: .cancel) {
+                blockedSlashAlertMessage = nil
+            }
+        } message: {
+            if let msg = blockedSlashAlertMessage {
+                Text(msg)
+            }
         }
     }
 
@@ -1301,6 +1317,74 @@ struct ConversationComposerView: View {
     private func submitComposerDraft() {
         let rawText = composerText.trimmingCharacters(in: .whitespacesAndNewlines)
         let prefixCmd = activeNativeCommand
+        let refs = pendingAttachments.map(\.ref)
+
+        // Intercept direct-typed native slash commands (/compact, /plan, /clear, /model, /effort,
+        // /rename, provider immediate/remap/mode commands) and Tier 4b blocked commands on Send
+        if prefixCmd == nil && refs.isEmpty && !rawText.isEmpty {
+            if let directAction = ProviderNativeCapabilitiesSnapshot.resolveDirectTypedSlashCommand(
+                rawText,
+                capabilities: nativeCapabilities
+            ) {
+                switch directAction {
+                case .compact:
+                    guard !(session?.isActiveTurn ?? false), !isCompacting else {
+                        Haptics.warning()
+                        return
+                    }
+                    composerText = ""
+                    Haptics.medium()
+                    Task { _ = await store.triggerSessionCompact(sessionId: sessionId) }
+                    return
+                case .togglePlan(let targetModeId):
+                    composerText = ""
+                    togglePlanMode(preferredTargetModeId: targetModeId)
+                    return
+                case .newSession:
+                    composerText = ""
+                    Haptics.selection()
+                    onRequestSlashSheetAction(.newSession)
+                    return
+                case .openModelMenu:
+                    composerText = ""
+                    Haptics.selection()
+                    onRequestSlashSheetAction(.modelSwitcher)
+                    return
+                case .openRename:
+                    composerText = ""
+                    Haptics.selection()
+                    onRequestSlashSheetAction(.renameSession)
+                    return
+                case .sendImmediate(let command):
+                    composerText = ""
+                    Haptics.medium()
+                    isSendingTurn = true
+                    Task {
+                        let ok = await store.sendTurnOrSteer(sessionId: sessionId, text: command)
+                        isSendingTurn = false
+                        if !ok {
+                            composerText = rawText
+                            Haptics.error()
+                        }
+                    }
+                    return
+                case .blocked(let command, let description):
+                    Haptics.error()
+                    let detail = description.trimmingCharacters(in: .whitespacesAndNewlines)
+                    blockedSlashAlertMessage = detail.isEmpty
+                        ? L10n.t(
+                            "\(command) is blocked in Nous sessions to protect CLI state and credentials.",
+                            "\(command) 已在 Nous 会话中拦截，以保护 CLI 状态与凭据安全。"
+                        )
+                        : L10n.t(
+                            "\(command) is blocked in Nous sessions (\(detail)).",
+                            "\(command) 已在 Nous 会话中拦截（\(detail)）。"
+                        )
+                    return
+                }
+            }
+        }
+
         let text: String
         if let prefixCmd {
             let cleanName = prefixCmd.name.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
@@ -1308,7 +1392,6 @@ struct ConversationComposerView: View {
         } else {
             text = rawText
         }
-        let refs = pendingAttachments.map(\.ref)
         guard (!text.isEmpty || !refs.isEmpty), !isSendingTurn else { return }
 
         Haptics.medium()

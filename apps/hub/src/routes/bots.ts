@@ -44,6 +44,7 @@ const PolicySimulateRequestSchema = z.object({
 interface PolicySimulationMatchedRule {
   layer:
     | "permission_policy"
+    | "read_only_root"
     | "tool_group"
     | "invariant_guard"
     | "lifecycle_hook"
@@ -60,7 +61,7 @@ interface PolicySimulationMatchedRule {
 const READ_ONLY_TOOL_RE =
   /^(?:read|view|list|find|search|grep|glob|inspect|get_file|read_file|list_dir|grep_search|find_by_name|view_file|view_code_item|ls|cat|stat|head|tail)\b/i;
 const WRITE_OR_EXEC_TOOL_RE =
-  /\b(write|edit|delete|remove|exec|execute|run_command|run\s+shell|bash|powershell|cmd|push|patch|create|update|modify|install|kill)\b/i;
+  /(?:^|[\s_./-])(write|edit|delete|remove|unlink|replace|exec|execute|run_command|run\s+shell|bash|powershell|cmd|push|patch|create|update|modify|save|rename|mkdir|rmdir|move|install|kill)(?:$|[\s_./-])/i;
 
 const SIM_PATH_KEYS = [
   "path",
@@ -171,6 +172,345 @@ function isUnderSafeCleanRoot(targetPath: string, safeCleanRoots: readonly strin
     }
   }
   return false;
+}
+
+const SIM_READ_ONLY_SHELL_CMDS = new Set([
+  "cat",
+  "head",
+  "tail",
+  "less",
+  "more",
+  "ls",
+  "ll",
+  "dir",
+  "stat",
+  "file",
+  "wc",
+  "pwd",
+  "rg",
+  "grep",
+  "egrep",
+  "fgrep",
+  "ag",
+  "ack",
+  "which",
+  "where",
+  "type",
+  "findstr",
+  "diff",
+  "cmp",
+  "readlink",
+  "realpath",
+  "basename",
+  "dirname",
+  "md5sum",
+  "sha256sum",
+  "shasum",
+  "tree",
+  "du",
+  "df",
+  "uname",
+  "whoami",
+  "id",
+  "env",
+  "printenv",
+  "echo",
+  "printf",
+  "true",
+  "false",
+  "test",
+  "[",
+  "cd",
+]);
+
+const SIM_READ_ONLY_GIT_SUBCMDS = new Set([
+  "status",
+  "diff",
+  "log",
+  "show",
+  "rev-parse",
+  "ls-files",
+  "ls-tree",
+  "cat-file",
+  "describe",
+  "blame",
+  "shortlog",
+  "grep",
+  "check-ignore",
+  "reflog",
+]);
+
+function normalizeAbsoluteSimPath(raw: string, isWin: boolean): string {
+  const replaced = raw.trim().replaceAll("\\", "/");
+  const isUnc = replaced.startsWith("//");
+  const collapsed = isUnc ? `//${replaced.slice(2).replace(/\/{2,}/g, "/")}` : replaced.replace(/\/{2,}/g, "/");
+  const driveMatch = /^([a-zA-Z]:)(\/.*)?$/.exec(collapsed);
+  if (driveMatch) {
+    const drive = driveMatch[1]!.toLowerCase();
+    const rest = posix.normalize(driveMatch[2] || "/");
+    const cleanRest = rest === "/" ? "/" : rest.replace(/\/+$/, "");
+    return `${drive}${cleanRest}`.toLowerCase();
+  }
+  const normalized = posix.normalize(collapsed);
+  const clean = normalized === "/" ? "/" : normalized.replace(/\/+$/, "");
+  return isWin ? clean.toLowerCase() : clean;
+}
+
+function isAbsoluteSimPath(raw: string): boolean {
+  const t = raw.trim();
+  return t.startsWith("/") || t.startsWith("\\") || /^[a-zA-Z]:[\\/]/.test(t);
+}
+
+function resolveSimPathForRootCheck(
+  rawPath: string,
+  simCwd: string | undefined,
+  isWin: boolean,
+): string | null {
+  const trimmed = rawPath.trim();
+  if (!trimmed) return null;
+  if (isAbsoluteSimPath(trimmed)) {
+    return normalizeAbsoluteSimPath(trimmed, isWin);
+  }
+  if (!simCwd || !simCwd.trim()) return null;
+  const base = simCwd.trim().replaceAll("\\", "/").replace(/\/+$/, "");
+  return normalizeAbsoluteSimPath(`${base}/${trimmed.replaceAll("\\", "/")}`, isWin);
+}
+
+function matchSimReadOnlyRoot(
+  rawPath: string,
+  readOnlyRoots: readonly string[],
+  simCwd: string | undefined,
+  isWin: boolean,
+): { matchedRoot: string; resolvedPath: string } | null {
+  const resolved = resolveSimPathForRootCheck(rawPath, simCwd, isWin);
+  if (!resolved) return null;
+  const hasWinDrive = /^[a-z]:\//.test(resolved);
+  for (const rawRoot of readOnlyRoots) {
+    const trimmedRoot = rawRoot.trim();
+    if (!trimmedRoot) continue;
+    const normRoot = normalizeAbsoluteSimPath(trimmedRoot, isWin || hasWinDrive);
+    const cmpPath = isWin || hasWinDrive || /^[a-z]:\//.test(normRoot) ? resolved.toLowerCase() : resolved;
+    const cmpRoot = isWin || hasWinDrive || /^[a-z]:\//.test(normRoot) ? normRoot.toLowerCase() : normRoot;
+    if (
+      cmpPath === cmpRoot ||
+      (cmpRoot === "/" ? cmpPath.startsWith("/") : cmpPath.startsWith(`${cmpRoot}/`))
+    ) {
+      return { matchedRoot: trimmedRoot, resolvedPath: resolved };
+    }
+  }
+  return null;
+}
+
+function isSimShellCommandReadOnly(commandText: string): boolean {
+  const trimmed = commandText.trim();
+  if (!trimmed) return true;
+  // Redirections (>, >>, >|, &>, 1>, 2>) or command substitution mutating files -> fail-closed
+  if (/(?:^|[^0-9])(?:[0-9]*>>?|&>>?|>\|)\s*\S/.test(trimmed)) return false;
+  if (/\b(?:sed|perl|ruby)\b[^\r\n;|&]*\s-i(?:\S*)?(?:\s|$)/.test(trimmed)) return false;
+
+  const segments = trimmed
+    .split(/\s*(?:&&|\|\||;|\|)\s*/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (segments.length === 0) return true;
+
+  for (const seg of segments) {
+    const tokens = seg.split(/\s+/).filter(Boolean);
+    let idx = 0;
+    // Skip leading env assignments (FOO=bar)
+    while (idx < tokens.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[idx]!)) {
+      idx += 1;
+    }
+    const rawCmd = tokens[idx];
+    if (!rawCmd) continue;
+    const baseCmd = rawCmd
+      .replace(/^["']|["']$/g, "")
+      .replaceAll("\\", "/")
+      .split("/")
+      .pop()!
+      .toLowerCase()
+      .replace(/\.exe$/, "");
+
+    if (baseCmd === "find") {
+      if (/\s-(?:delete|exec|execdir|ok|okdir|fprint|fprint0|fprintf|fls)\b/i.test(seg)) {
+        return false;
+      }
+      continue;
+    }
+
+    if (baseCmd === "git") {
+      let gIdx = idx + 1;
+      while (gIdx < tokens.length && tokens[gIdx]!.startsWith("-")) {
+        const flag = tokens[gIdx]!;
+        if (flag === "-C" || flag === "-c" || flag === "--git-dir" || flag === "--work-tree") {
+          gIdx += 2;
+        } else {
+          gIdx += 1;
+        }
+      }
+      const sub = (tokens[gIdx] ?? "").toLowerCase();
+      if (SIM_READ_ONLY_GIT_SUBCMDS.has(sub)) continue;
+      if ((sub === "branch" || sub === "tag" || sub === "remote") && !/\s-(?:d|D|m|M|f|a|s|u)\b|--(?:delete|force|move|copy|set-url|add|remove)\b/.test(seg)) {
+        const restArgs = tokens.slice(gIdx + 1).filter((t) => !t.startsWith("-"));
+        if (restArgs.length === 0 || (sub === "remote" && restArgs[0] === "show")) {
+          continue;
+        }
+      }
+      return false;
+    }
+
+    if (!SIM_READ_ONLY_SHELL_CMDS.has(baseCmd)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function collectSimReadOnlyPaths(
+  filePath: string | undefined,
+  input: Record<string, unknown>,
+  commandText: string | undefined,
+): string[] {
+  const out = new Set<string>(collectSimPaths(filePath, input, commandText));
+
+  // Extract paths from apply_patch / patch headers and changes maps
+  for (const key of ["apply_patch", "patch", "diff"] as const) {
+    const val = input[key];
+    if (typeof val === "string") {
+      for (const m of val.matchAll(/^\*\*\*\s+(?:Update|Add|Delete|Move to)\s+File:\s*(.+)$/gm)) {
+        if (m[1]?.trim()) out.add(m[1].trim());
+      }
+      for (const m of val.matchAll(/^\+\+\+\s+(?:b\/)?(.+)$/gm)) {
+        const p = m[1]?.trim();
+        if (p && p !== "/dev/null") out.add(p);
+      }
+    }
+  }
+  if (input.changes && typeof input.changes === "object" && !Array.isArray(input.changes)) {
+    for (const key of Object.keys(input.changes as Record<string, unknown>)) {
+      if (key.trim()) out.add(key.trim());
+    }
+  }
+
+  // Extract redirection targets, `git -C <dir>`, and `cd <dir>` targets from shell commands
+  if (commandText) {
+    for (const m of commandText.matchAll(/(?:[0-9]*>>?|&>>?|>\|)\s*(?:"([^"]+)"|'([^']+)'|([^\s;|&]+))/g)) {
+      const target = (m[1] ?? m[2] ?? m[3] ?? "").trim();
+      if (target) out.add(target);
+    }
+    for (const m of commandText.matchAll(/\b(?:git\s+-C|cd)\s+(?:"([^"]+)"|'([^']+)'|([^\s;|&]+))/g)) {
+      const target = (m[1] ?? m[2] ?? m[3] ?? "").trim();
+      if (target) out.add(target);
+    }
+  }
+
+  return [...out];
+}
+
+function evaluateSimReadOnlyRoots(params: {
+  toolName: string;
+  inputObj: Record<string, unknown>;
+  commandText: string | undefined;
+  filePath: string | undefined;
+  readOnlyRoots: readonly string[];
+  simCwd: string | undefined;
+  platform: string | undefined;
+}): { blocked: false } | { blocked: true; matchedRoot: string; targetPath: string; detail: string } {
+  const cleanRoots = params.readOnlyRoots.map((r) => r.trim()).filter(Boolean);
+  if (cleanRoots.length === 0) return { blocked: false };
+
+  const isWin = params.platform === "win32";
+  const paths = collectSimReadOnlyPaths(params.filePath, params.inputObj, params.commandText);
+
+  if (params.commandText) {
+    if (isSimShellCommandReadOnly(params.commandText)) {
+      return { blocked: false };
+    }
+    for (const p of paths) {
+      const hit = matchSimReadOnlyRoot(p, cleanRoots, params.simCwd, isWin);
+      if (hit) {
+        return {
+          blocked: true,
+          matchedRoot: hit.matchedRoot,
+          targetPath: hit.resolvedPath,
+          detail: `Mutating command targets readOnlyRoot "${hit.matchedRoot}" (${hit.resolvedPath})`,
+        };
+      }
+    }
+    if (params.simCwd) {
+      const hit = matchSimReadOnlyRoot(params.simCwd, cleanRoots, undefined, isWin);
+      if (hit) {
+        const hasBareRelativeArg =
+          paths.length === 0 ||
+          params.commandText
+            .split(/\s+/)
+            .slice(1)
+            .some(
+              (tok) =>
+                tok.length > 0 &&
+                !tok.startsWith("-") &&
+                !/^[|&;<>]+$/.test(tok) &&
+                !isAbsoluteSimPath(tok.replace(/^["']|["']$/g, "")),
+            );
+        if (hasBareRelativeArg) {
+          return {
+            blocked: true,
+            matchedRoot: hit.matchedRoot,
+            targetPath: hit.resolvedPath,
+            detail: `Mutating command executes inside readOnlyRoot "${hit.matchedRoot}" (${hit.resolvedPath})`,
+          };
+        }
+      }
+    }
+    return { blocked: false };
+  }
+
+  const hasPatchOrChanges =
+    typeof params.inputObj.apply_patch === "string" ||
+    typeof params.inputObj.patch === "string" ||
+    (Boolean(params.inputObj.changes) &&
+      typeof params.inputObj.changes === "object" &&
+      !Array.isArray(params.inputObj.changes));
+
+  if (
+    !hasPatchOrChanges &&
+    READ_ONLY_TOOL_RE.test(params.toolName) &&
+    !WRITE_OR_EXEC_TOOL_RE.test(params.toolName)
+  ) {
+    return { blocked: false };
+  }
+
+  const isMutatingTool =
+    hasPatchOrChanges ||
+    WRITE_OR_EXEC_TOOL_RE.test(params.toolName) ||
+    params.toolName === "nous_worktree_remove";
+  if (!isMutatingTool) {
+    return { blocked: false };
+  }
+
+  for (const p of paths) {
+    const hit = matchSimReadOnlyRoot(p, cleanRoots, params.simCwd, isWin);
+    if (hit) {
+      return {
+        blocked: true,
+        matchedRoot: hit.matchedRoot,
+        targetPath: hit.resolvedPath,
+        detail: `Mutating tool "${params.toolName}" targets readOnlyRoot "${hit.matchedRoot}" (${hit.resolvedPath})`,
+      };
+    }
+  }
+  if (paths.length === 0 && params.simCwd) {
+    const hit = matchSimReadOnlyRoot(params.simCwd, cleanRoots, undefined, isWin);
+    if (hit) {
+      return {
+        blocked: true,
+        matchedRoot: hit.matchedRoot,
+        targetPath: hit.resolvedPath,
+        detail: `Mutating tool "${params.toolName}" operates inside readOnlyRoot "${hit.matchedRoot}" (${hit.resolvedPath})`,
+      };
+    }
+  }
+  return { blocked: false };
 }
 
 function collectSimPaths(
@@ -662,6 +1002,51 @@ export function registerBotRoutes(app: Hono, ctx: HubContext): void {
         }
       }
 
+      const targetNodeId = session?.nodeId ?? bot.defaultNodeId;
+      const targetNode = targetNodeId ? ctx.orchestrator.getNode(targetNodeId) : null;
+      const nodeApprovalRules = targetNodeId
+        ? ctx.nodeBridge.getNodeApprovalRules?.(targetNodeId)
+        : undefined;
+      const simCwd =
+        (typeof inputObj.cwd === "string" && inputObj.cwd.trim() ? inputObj.cwd.trim() : undefined) ??
+        session?.worktreePath?.trim() ??
+        bot.homeDir?.trim() ??
+        undefined;
+
+      // 2b. Node-level `readOnlyRoots` hard deny (evaluated BEFORE bypass & grants, matching NodeAgent runtime)
+      if (targetNode?.readOnlyRoots && targetNode.readOnlyRoots.length > 0) {
+        const roVerdict = evaluateSimReadOnlyRoots({
+          toolName,
+          inputObj,
+          commandText,
+          filePath: parsed.filePath,
+          readOnlyRoots: targetNode.readOnlyRoots,
+          simCwd,
+          platform: targetNode.platform,
+        });
+        if (roVerdict.blocked) {
+          matchedRules.push({
+            layer: "read_only_root",
+            ruleId: "read_only_root",
+            action: "deny",
+            detail: redactSecrets(roVerdict.detail),
+          });
+          return c.json({
+            ok: true,
+            botId: bot.id,
+            botName: bot.name,
+            toolName,
+            verdict: "deny" as const,
+            effectiveLevel: simulatedLevel,
+            winningLayer: "read_only_root" as const,
+            reason: redactSecrets(
+              `Blocked by Node "${targetNode.id}" readOnlyRoots ("${roVerdict.matchedRoot}"): ${roVerdict.detail}`,
+            ),
+            matchedRules,
+          });
+        }
+      }
+
       // 3. Declarative L2 Invariant guardrails (`INVARIANTS.md` global + bot) — evaluated BEFORE bypass & grants!
       let invariantGuards: InvariantGuardRule[] = [];
       try {
@@ -775,7 +1160,7 @@ export function registerBotRoutes(app: Hono, ctx: HubContext): void {
       const activeGrants = session
         ? ctx.orchestrator.listApprovalGrants({ sessionId: session.id })
         : ctx.orchestrator.listApprovalGrants({ botId: bot.id, scopeKind: "bot" });
-      const mergedRules = mergeApprovalRulesConfig(undefined, bot.approvalRules);
+      const mergedRules = mergeApprovalRulesConfig(nodeApprovalRules, bot.approvalRules);
       const { sanitized: ruleOverrides } = inspectApprovalRuleOverrides(mergedRules.ruleOverrides);
 
       // 5a. Hub-controlled MCP tool evaluation

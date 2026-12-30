@@ -887,6 +887,7 @@ export class HubServer {
       getNodeConnectionGeneration: (nodeId) =>
         this.rawNodeBridge.getNodeConnectionGeneration?.(nodeId),
       listConnectedNodeIds: () => this.rawNodeBridge.listConnectedNodeIds(),
+      getNodeApprovalRules: (nodeId) => this.rawNodeBridge.getNodeApprovalRules?.(nodeId),
       callNodeRpc: <T = unknown>(
         nodeId: string,
         method: string,

@@ -3180,7 +3180,34 @@ private struct ModelSwitcherSheet: View {
     @State private var showUnavailableProviders = false
     @State private var isSaving = false
 
-    private let efforts = ["", "low", "medium", "high", "xhigh", "max"]
+    private var activeProviderId: String {
+        let trimmed = selectedProvider.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? session.provider : trimmed
+    }
+
+    private var activeEffortSupport: ResolvedEffortSupport {
+        let pKey = MultiHubStore.nativeProviderCacheKey(nodeId: session.nodeId, provider: activeProviderId)
+        let liveCaps = store.nativeCapabilitiesByProviderKey[pKey] ?? store.nativeCapabilities(for: session)
+        return ProviderNativeCapabilitiesSnapshot.resolveEffortSupport(
+            providerId: activeProviderId,
+            modelId: selectedModel,
+            providerCatalog: store.providerCatalog,
+            nativeCapabilities: liveCaps
+        )
+    }
+
+    private var effortOptions: [String] {
+        [""] + activeEffortSupport.supportedEfforts
+    }
+
+    private func reconcileSelectedEffortForActiveModel() {
+        let support = activeEffortSupport
+        if !support.supportsEffort {
+            selectedEffort = ""
+        } else if !selectedEffort.isEmpty && !support.supportedEfforts.contains(selectedEffort) {
+            selectedEffort = ""
+        }
+    }
 
     private var availableProvidersOnNode: [ProviderCatalogEntry] {
         store.providerCatalog.filter { entry in
@@ -3240,12 +3267,21 @@ private struct ModelSwitcherSheet: View {
                 }
 
                 Section(L10n.t("Reasoning Effort", "推理深度")) {
-                    Picker(L10n.t("Effort", "推理深度"), selection: $selectedEffort) {
-                        ForEach(efforts, id: \.self) { level in
-                            Text(L10n.effortLevel(level)).tag(level)
+                    if activeEffortSupport.supportsEffort {
+                        Picker(L10n.t("Effort", "推理深度"), selection: $selectedEffort) {
+                            ForEach(effortOptions, id: \.self) { level in
+                                Text(L10n.effortLevel(level)).tag(level)
+                            }
                         }
+                        .pickerStyle(.menu)
+                    } else {
+                        Text(L10n.t(
+                            "This model does not support configurable reasoning effort.",
+                            "当前模型不支持调整推理深度。"
+                        ))
+                        .font(.footnote)
+                        .foregroundStyle(NousTheme.inkSecondary)
                     }
-                    .pickerStyle(.menu)
                 }
             }
             .navigationTitle(L10n.t("Switch Model", "切换模型"))
@@ -3258,13 +3294,17 @@ private struct ModelSwitcherSheet: View {
                     Button(L10n.t("Apply", "应用")) {
                         Haptics.medium()
                         isSaving = true
+                        let effectiveEffort: String? =
+                            activeEffortSupport.supportsEffort && !selectedEffort.isEmpty
+                                ? selectedEffort
+                                : nil
                         Task {
-                            // Omit effort (nil) when Default is selected so Hub never receives an invalid empty string
+                            // Omit effort (nil) when Default is selected or model does not support effort
                             await store.switchSessionModel(
                                 sessionId: session.id,
                                 provider: selectedProvider.isEmpty ? nil : selectedProvider,
                                 model: selectedModel,
-                                effort: selectedEffort.isEmpty ? nil : selectedEffort
+                                effort: effectiveEffort
                             )
                             isSaving = false
                             dismiss()
@@ -3277,6 +3317,13 @@ private struct ModelSwitcherSheet: View {
                 selectedModel = session.model
                 selectedProvider = session.provider
                 selectedEffort = session.effort ?? ""
+                reconcileSelectedEffortForActiveModel()
+            }
+            .onChange(of: selectedModel) { _, _ in
+                reconcileSelectedEffortForActiveModel()
+            }
+            .onChange(of: selectedProvider) { _, _ in
+                reconcileSelectedEffortForActiveModel()
             }
         }
         .presentationDetents([.medium, .large])

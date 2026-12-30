@@ -6,6 +6,7 @@ import {
   BOT_SOFT_ROLLOVER_STEPS_MIN,
   BotSoftRolloverStepsSchema,
   DEFAULT_MCP_TOOL_GROUPS,
+  EffortLevelSchema,
   inspectApprovalRuleOverrides,
   isReservedMcpServerName,
   McpServerConfigSchema,
@@ -354,7 +355,7 @@ export class BotProjectService {
     }
 
     const nextEffort = patch.defaultEffort ?? existing.defaultEffort;
-    if (!["low", "medium", "high", "xhigh"].includes(nextEffort)) {
+    if (!EffortLevelSchema.safeParse(nextEffort).success) {
       throw new GuardrailError("INVALID_EFFORT", `Invalid effort level: ${String(nextEffort)}`);
     }
 

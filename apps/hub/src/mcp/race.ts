@@ -33,7 +33,7 @@ export function registerRaceMcpTools(ctx: HubContext): void {
                 nodeId: { type: "string" },
                 provider: { type: "string" },
                 model: { type: "string" },
-                effort: { type: "string", enum: ["low", "medium", "high", "xhigh"] },
+                effort: { type: "string", enum: ["off", "minimal", "low", "medium", "high", "xhigh", "max"] },
                 worktreeMode: {
                   type: "string",
                   enum: ["auto_isolated", "cow_clone", "new_worktree", "shared_readonly"],

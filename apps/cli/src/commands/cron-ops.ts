@@ -214,7 +214,10 @@ export function registerCronOpsCommands(ctx: CliContext): void {
     .command("quota")
     .description("Inspect account-safe provider plan quota windows & reset timers across nodes")
     .option("--node <nodeId>", "Filter/refresh by Node ID")
-    .option("--provider <name>", "Filter/refresh by Provider (antigravity|codex|claude)")
+    .option(
+      "--provider <name>",
+      "Filter/refresh by Provider (antigravity|codex|claude, or custom quota provider ID)",
+    )
     .option("--refresh", "Trigger an on-demand quota refresh before returning snapshots", false)
     .action(async (opts) => {
       const g = program.opts<{ json: boolean }>();

@@ -474,7 +474,13 @@ function normalizeQuotaProviderId(raw: string | undefined): string {
   const low = (raw ?? "").trim().toLowerCase();
   if (low === "agy" || low === "agy-acp" || low === "antigravity") return "antigravity";
   if (low === "codex" || low === "codex-acp") return "codex";
-  if (low === "claude" || low === "claude-acp" || low === "claude-code" || low === "claude-agent-acp") {
+  if (
+    low === "claude" ||
+    low === "claude-acp" ||
+    low === "claude-code" ||
+    low === "claude-code-acp" ||
+    low === "claude-agent-acp"
+  ) {
     return "claude";
   }
   return low || "unknown";
@@ -490,8 +496,8 @@ function providerDisplayName(provider: string): string {
 function matchingSessionProvidersForCli(cli: string): Set<string> {
   const key = cli.trim().toLowerCase();
   if (key === "agy") return new Set(["agy", "agy-acp", "antigravity"]);
-  if (key === "claude" || key === "claude-agent-acp") {
-    return new Set(["claude", "claude-acp", "claude-code", "claude-agent-acp"]);
+  if (key === "claude" || key === "claude-agent-acp" || key === "claude-code-acp" || key === "claude-acp") {
+    return new Set(["claude", "claude-acp", "claude-code", "claude-code-acp", "claude-agent-acp"]);
   }
   if (key === "codex" || key === "codex-acp") {
     return new Set(["codex", "codex-acp"]);

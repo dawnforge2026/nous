@@ -8,6 +8,7 @@ import {
   mergeBotFailoverConfig,
   parseBotFailoverConfig,
 } from "./index.js";
+import { selectNextFallbackTarget } from "./orchestrator/failover.js";
 
 describe("@nous/core-engine provider auto-failover (Zero-Mutation Gate) & ACP extensions", () => {
   const dbs: CoreDatabase[] = [];
@@ -615,5 +616,67 @@ describe("@nous/core-engine provider auto-failover (Zero-Mutation Gate) & ACP ex
     expect(handoffApplied.session.currentModeId).toBeNull();
     expect(handoffApplied.session.extraConfigOptions).toEqual({});
     expect(handoffApplied.session.effort).toBe("high");
+  });
+
+  it("normalizes claude-code-acp <-> claude-acp aliases in availableSet matching, dedup, and circuit breaker lookups", () => {
+    const breaker = new ProviderCircuitBreaker({ failureThreshold: 2, cooldownMs: 30_000 });
+
+    // Node advertises canonical "claude-acp", while fallback target uses legacy alias "claude-code-acp"
+    const pickedAlias = selectNextFallbackTarget({
+      nodeId: "node-1",
+      currentProvider: "codex-acp",
+      currentModel: "gpt-5.4",
+      fallbackProviders: [
+        { provider: "claude-code-acp", model: "claude-sonnet-4-6", effort: "high", priority: 1 },
+      ],
+      circuitBreaker: breaker,
+      availableProvidersOnNode: ["codex-acp", "claude-acp"],
+    });
+    expect(pickedAlias?.provider).toBe("claude-code-acp");
+
+    // Reverse direction: node advertises "claude-code-acp", fallback target uses "claude-acp"
+    const pickedCanonical = selectNextFallbackTarget({
+      nodeId: "node-1",
+      currentProvider: "codex-acp",
+      currentModel: "gpt-5.4",
+      fallbackProviders: [
+        { provider: "claude-acp", model: "claude-sonnet-4-6", effort: "high", priority: 1 },
+      ],
+      circuitBreaker: breaker,
+      availableProvidersOnNode: ["codex-acp", "claude-code-acp"],
+    });
+    expect(pickedCanonical?.provider).toBe("claude-acp");
+
+    // Same model across claude-code-acp / claude-acp aliases is deduplicated so it won't fail over to itself
+    const deduped = selectNextFallbackTarget({
+      nodeId: "node-1",
+      currentProvider: "claude-code-acp",
+      currentModel: "claude-sonnet-4-6",
+      fallbackProviders: [
+        { provider: "claude-acp", model: "claude-sonnet-4-6", priority: 1 },
+        { provider: "pi-acp", model: "ollama/qwen2.5:32b", effort: "minimal", priority: 2 },
+      ],
+      circuitBreaker: breaker,
+      availableProvidersOnNode: ["claude-acp", "pi-acp"],
+    });
+    expect(deduped?.provider).toBe("pi-acp");
+    expect(deduped?.model).toBe("ollama/qwen2.5:32b");
+    expect(deduped?.effort).toBe("minimal");
+
+    // Circuit breaker shares state across claude-code-acp and claude-acp aliases
+    breaker.recordFailure(
+      { nodeId: "node-1", provider: "claude-code-acp", model: "claude-opus-4-6" },
+      { errorClass: "rate_limit", now: 1_000 },
+    );
+    breaker.recordFailure(
+      { nodeId: "node-1", provider: "claude-acp", model: "claude-opus-4-6" },
+      { errorClass: "rate_limit", now: 2_000 },
+    );
+    expect(
+      breaker.canUse({ nodeId: "node-1", provider: "claude-acp", model: "claude-opus-4-6" }, 3_000)
+        .allowed,
+    ).toBe(false);
+    expect(breaker.listSnapshots({ provider: "claude-acp" })).toHaveLength(1);
+    expect(breaker.reset({ provider: "claude-acp" }).resetCount).toBe(1);
   });
 });
