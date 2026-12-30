@@ -16,6 +16,7 @@ import {
   AntigravityCliQuotaAdapter,
   CODEX_RPC_READ_TIMEOUT_MS,
   CodexAppServerQuotaAdapter,
+  detectCodexApiKeyAuthMode,
   GenericCommandQuotaAdapter,
   GenericHttpQuotaAdapter,
   parseAgyUsageJson,
@@ -1162,7 +1163,7 @@ process.exit(1);
     }
   });
 
-  it("probeNodeProviderQuota forwards AGY --gemini-dir/--app-data-dir + proxy env and Claude isolated CLAUDE_CONFIG_DIR", async () => {
+  it("probeNodeProviderQuota forwards AGY proxy env without agy acp-only flags and forwards Claude isolated CLAUDE_CONFIG_DIR", async () => {
     const dir = makeTempDir("nous-quota-iso-");
     const fakeHome = join(dir, "home");
     const defaultClaude = join(fakeHome, ".claude");
@@ -1183,7 +1184,7 @@ process.exit(1);
       "utf-8",
     );
 
-    // 1. AGY receives --gemini-dir, --app-data-dir, HTTP_PROXY/NO_PROXY while dropping arbitrary flags & secrets
+    // 1. AGY receives HTTP_PROXY/NO_PROXY while dropping agy acp-only flags (--gemini-dir/--app-data-dir) & secrets
     const seenAgyCalls: Array<{ args: string[]; env: NodeJS.ProcessEnv }> = [];
     const agyReport = await probeNodeProviderQuota({
       nodeId: "node-iso",
@@ -1220,15 +1221,7 @@ process.exit(1);
     });
     expect(agyReport.readings[0]?.status).toBe("ok");
     const usageCall = seenAgyCalls.find((c) => c.args[0] === "usage");
-    expect(usageCall?.args).toEqual([
-      "usage",
-      "--output-format",
-      "json",
-      "--gemini-dir",
-      geminiDir,
-      "--app-data-dir",
-      "agy-work",
-    ]);
+    expect(usageCall?.args).toEqual(["usage", "--output-format", "json"]);
     expect(usageCall?.env.HTTP_PROXY).toBe("http://proxy.internal:8080");
     expect(usageCall?.env.NO_PROXY).toBe("127.0.0.1,localhost");
     expect(usageCall?.env.GOOGLE_API_KEY).toBeUndefined();
@@ -1256,5 +1249,147 @@ process.exit(1);
     });
     expect(claudeReport.readings[0]?.status).toBe("ok");
     expect(seenAuthHeaders).toEqual(["Bearer isolated-profile-token"]);
+  });
+
+  it("CodexAppServerQuotaAdapter classifies chatgpt authentication required as api_key_billing only for API-key/custom-provider configs without leaking secrets", async () => {
+    const dir = makeTempDir("nous-codex-auth-mode-");
+    const mockChatGptAuthRequiredScript = join(dir, "mock-codex-chatgpt-auth-required.mjs");
+    writeFileSync(
+      mockChatGptAuthRequiredScript,
+      `import readline from "node:readline";
+const rl = readline.createInterface({ input: process.stdin });
+rl.on("line", (line) => {
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { serverInfo: { name: "mock-codex" } } }) + "\\n");
+  } else if (msg.method === "account/rateLimits/read") {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: msg.id,
+      error: { code: -32600, message: "chatgpt authentication required to read rate limits" }
+    }) + "\\n");
+  }
+});
+`,
+      "utf-8",
+    );
+
+    const { spawn } = await import("node:child_process");
+    const adapter = new CodexAppServerQuotaAdapter();
+    const runProbe = (opts: { homeDir: string; codexHome?: string }) =>
+      adapter.probe({
+        nodeId: "node-codex-auth",
+        now: () => 1_700_000_000_000,
+        homeDir: opts.homeDir,
+        lookupExecutable: (name) => (name === "codex" ? process.execPath : null),
+        execCli: async () => ({ stdout: "", stderr: "", exitCode: 0 }),
+        spawnProcess: ((_cmd: string, _args: readonly string[], spawnOpts?: Record<string, unknown>) =>
+          spawn(
+            process.execPath,
+            [mockChatGptAuthRequiredScript],
+            spawnOpts as Parameters<typeof spawn>[2],
+          )) as typeof spawn,
+        ...(opts.codexHome
+          ? { providerConfigs: { codex: { env: { CODEX_HOME: opts.codexHome } } } }
+          : {}),
+      });
+
+    // 1. API-key auth.json (OPENAI_API_KEY, no ChatGPT OAuth tokens) -> api_key_billing & secret never leaked
+    const apiKeyCodexHome = join(dir, "codex-apikey");
+    mkdirSync(apiKeyCodexHome, { recursive: true });
+    const dummyApiKey = "sk-dummy-codex-secret-must-never-leak-123456";
+    writeFileSync(
+      join(apiKeyCodexHome, "auth.json"),
+      JSON.stringify({ OPENAI_API_KEY: dummyApiKey }),
+      "utf-8",
+    );
+    const apiKeyReading = await runProbe({ homeDir: join(dir, "home-1"), codexHome: apiKeyCodexHome });
+    expect(apiKeyReading.status).toBe("unavailable");
+    expect(apiKeyReading.reason).toBe("api_key_billing");
+    expect(JSON.stringify(apiKeyReading)).not.toContain(dummyApiKey);
+
+    // 2. auth_mode: "apikey" with empty tokens -> api_key_billing
+    const apiKeyModeHome = join(dir, "home-2");
+    mkdirSync(join(apiKeyModeHome, ".codex"), { recursive: true });
+    writeFileSync(
+      join(apiKeyModeHome, ".codex", "auth.json"),
+      JSON.stringify({ auth_mode: "apikey", tokens: { access_token: "", refresh_token: "" } }),
+      "utf-8",
+    );
+    const apiKeyModeReading = await runProbe({ homeDir: apiKeyModeHome });
+    expect(apiKeyModeReading.status).toBe("unavailable");
+    expect(apiKeyModeReading.reason).toBe("api_key_billing");
+
+    // 3. Custom non-"openai" model_provider in config.toml without OAuth tokens -> api_key_billing
+    const customProviderHome = join(dir, "codex-custom-provider");
+    mkdirSync(customProviderHome, { recursive: true });
+    writeFileSync(
+      join(customProviderHome, "config.toml"),
+      `# Custom gateway\nmodel = "gpt-5"\nmodel_provider = "custom-proxy" # inline comment\n`,
+      "utf-8",
+    );
+    const customProviderReading = await runProbe({
+      homeDir: join(dir, "home-3"),
+      codexHome: customProviderHome,
+    });
+    expect(customProviderReading.status).toBe("unavailable");
+    expect(customProviderReading.reason).toBe("api_key_billing");
+
+    // 4. Missing auth.json and config.toml -> not_signed_in
+    const emptyHome = join(dir, "home-empty");
+    mkdirSync(emptyHome, { recursive: true });
+    const missingAuthReading = await runProbe({ homeDir: emptyHome });
+    expect(missingAuthReading.status).toBe("unavailable");
+    expect(missingAuthReading.reason).toBe("not_signed_in");
+
+    // 5. ChatGPT OAuth tokens present -> not_signed_in (even if OPENAI_API_KEY or custom model_provider is present)
+    const oauthCodexHome = join(dir, "codex-oauth");
+    mkdirSync(oauthCodexHome, { recursive: true });
+    const dummyAccessToken = "eyJ-dummy-chatgpt-access-token-do-not-leak";
+    const dummyRefreshToken = "rt-dummy-chatgpt-refresh-token-do-not-leak";
+    writeFileSync(
+      join(oauthCodexHome, "auth.json"),
+      JSON.stringify({
+        OPENAI_API_KEY: dummyApiKey,
+        tokens: { access_token: dummyAccessToken, refresh_token: dummyRefreshToken },
+      }),
+      "utf-8",
+    );
+    writeFileSync(
+      join(oauthCodexHome, "config.toml"),
+      `model_provider = "custom-proxy"\n`,
+      "utf-8",
+    );
+    const oauthReading = await runProbe({ homeDir: join(dir, "home-4"), codexHome: oauthCodexHome });
+    expect(oauthReading.status).toBe("unavailable");
+    expect(oauthReading.reason).toBe("not_signed_in");
+    expect(JSON.stringify(oauthReading)).not.toContain(dummyApiKey);
+    expect(JSON.stringify(oauthReading)).not.toContain(dummyAccessToken);
+    expect(JSON.stringify(oauthReading)).not.toContain(dummyRefreshToken);
+
+    // 6. Direct helper edge cases: malformed auth.json, default "openai" provider, and section-scoped model_provider
+    const edgeDir = join(dir, "codex-edge");
+    mkdirSync(edgeDir, { recursive: true });
+    writeFileSync(join(edgeDir, "auth.json"), "{invalid json", "utf-8");
+    writeFileSync(join(edgeDir, "config.toml"), `model_provider = "openai"\n`, "utf-8");
+    expect(detectCodexApiKeyAuthMode(emptyHome, edgeDir)).toBe(false);
+
+    const sectionOnlyDir = join(dir, "codex-section-only");
+    mkdirSync(sectionOnlyDir, { recursive: true });
+    writeFileSync(
+      join(sectionOnlyDir, "config.toml"),
+      `[profiles.dev]\nmodel_provider = "custom-proxy"\n`,
+      "utf-8",
+    );
+    expect(detectCodexApiKeyAuthMode(emptyHome, sectionOnlyDir)).toBe(false);
+
+    const refreshOnlyDir = join(dir, "codex-refresh-only");
+    mkdirSync(refreshOnlyDir, { recursive: true });
+    writeFileSync(
+      join(refreshOnlyDir, "auth.json"),
+      JSON.stringify({ auth_mode: "apikey", tokens: { refresh_token: "rt-only-token" } }),
+      "utf-8",
+    );
+    expect(detectCodexApiKeyAuthMode(emptyHome, refreshOnlyDir)).toBe(false);
   });
 });
