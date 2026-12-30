@@ -260,4 +260,368 @@ describe("CoreEngine Side Chat (v31 migration, unlisted semantics, permissions &
 
     db.close();
   });
+
+  it("isolates sidechat and fork children (and their delegations/external delegations) from parent cancelSessionTree while preserving direct cancellation", () => {
+    const dir = createTempDir("nous-cancel-isolation-");
+    const db = new CoreDatabase(join(dir, "core.db"));
+    const bus = new CoreEventBus();
+    const orch = new CoreOrchestrator(db, bus);
+
+    try {
+      orch.upsertNode({
+        id: "node_iso",
+        name: "Node Iso",
+        platform: "linux",
+        arch: "x64",
+        publicKey: "pk_iso",
+        capabilities: {
+          acpProviders: ["codex-acp"],
+          herdrCore: false,
+          agentBrowser: false,
+          osSandbox: "none",
+          cow: "none",
+        },
+        allowedRoots: [dir],
+      });
+      orch.createBot({
+        id: "bot_iso",
+        name: "IsoBot",
+        defaultNodeId: "node_iso",
+        defaultProvider: "codex-acp",
+        defaultModel: "gpt-5.4",
+        defaultEffort: "medium",
+        permissionPolicy: "L1",
+        homeDir: dir,
+        tokenBudgetPerRoot: 0,
+      });
+
+      const parent = orch.createSession({
+        botId: "bot_iso",
+        title: "Parent Session",
+      });
+
+      // Complete turn 1 on parent with normal usage so fork at turn 1 does not immediately hard-rollover
+      const pT1 = orch.submitTurn({
+        callerId: "test",
+        requestId: "iso_p_t1",
+        sessionId: parent.id,
+        userPrompt: "Initial parent turn",
+      });
+      orch.ingestTurnEvent({
+        sessionId: parent.id,
+        runId: pT1.runId,
+        generation: pT1.generation,
+        event: {
+          type: "usage",
+          inputTokens: 1_000,
+          cachedTokens: 0,
+          outputTokens: 200,
+          peakContextTokens: 1_200,
+        },
+      });
+      orch.ingestTurnEvent({
+        sessionId: parent.id,
+        runId: pT1.runId,
+        generation: pT1.generation,
+        event: { type: "done", finalText: "Parent turn 1 complete" },
+      });
+
+      // Create sidechat + its own delegation child + its own external delegation
+      const side = orch.createSidechatSession({
+        parentSessionId: parent.id,
+        firstQuestion: "Independent side question",
+        canRun: true,
+      });
+      const sideTurn = orch.submitTurn({
+        callerId: "test",
+        requestId: "iso_side_t1",
+        sessionId: side.id,
+        userPrompt: "Running sidechat turn",
+      });
+      const sideDelegation = orch.createSession({
+        botId: "bot_iso",
+        parentSessionId: side.id,
+        title: "Sidechat Delegation",
+      });
+      orch.submitTurn({
+        callerId: "test",
+        requestId: "iso_side_del_t1",
+        sessionId: sideDelegation.id,
+        userPrompt: "Running sidechat delegation",
+      });
+      const sideExt = orch.createExternalDelegation({
+        parentSessionId: side.id,
+        targetHubLabel: "Peer Hub",
+        targetBotName: "PeerBot",
+        remoteSessionId: "rem_side_1",
+        remoteHubUrl: "http://127.0.0.1:9991",
+        title: "Sidechat external delegation",
+        status: "running",
+        stepCount: 0,
+        wakePolicy: "immediate",
+        wakeParentOnComplete: true,
+      });
+
+      // Create sibling sidechat on parent to verify cancelling one sidechat doesn't touch siblings
+      const siblingSide = orch.createSidechatSession({
+        parentSessionId: parent.id,
+        firstQuestion: "Sibling sidechat",
+      });
+      orch.submitTurn({
+        callerId: "test",
+        requestId: "iso_sib_side_t1",
+        sessionId: siblingSide.id,
+        userPrompt: "Running sibling sidechat",
+      });
+
+      // Create fork at turn 1 + its own delegation child + its own external delegation
+      const fork = orch.forkSession({
+        sourceSessionId: parent.id,
+        atTurn: 1,
+        title: "Independent Fork",
+      }).session;
+      const forkTurn = orch.submitTurn({
+        callerId: "test",
+        requestId: "iso_fork_t1",
+        sessionId: fork.id,
+        userPrompt: "Running fork turn",
+      });
+      const forkDelegation = orch.createSession({
+        botId: "bot_iso",
+        parentSessionId: fork.id,
+        title: "Fork Delegation",
+      });
+      orch.submitTurn({
+        callerId: "test",
+        requestId: "iso_fork_del_t1",
+        sessionId: forkDelegation.id,
+        userPrompt: "Running fork delegation",
+      });
+      const forkExt = orch.createExternalDelegation({
+        parentSessionId: fork.id,
+        targetHubLabel: "Peer Hub",
+        targetBotName: "PeerBot",
+        remoteSessionId: "rem_fork_1",
+        remoteHubUrl: "http://127.0.0.1:9991",
+        title: "Fork external delegation",
+        status: "running",
+        stepCount: 0,
+        wakePolicy: "immediate",
+        wakeParentOnComplete: true,
+      });
+
+      // Create parent's own delegation child + parent & parentDelegation external delegations
+      const parentDelegation = orch.createSession({
+        botId: "bot_iso",
+        parentSessionId: parent.id,
+        title: "Parent Delegation",
+      });
+      orch.submitTurn({
+        callerId: "test",
+        requestId: "iso_p_del_t1",
+        sessionId: parentDelegation.id,
+        userPrompt: "Running parent delegation",
+      });
+      const parentExt = orch.createExternalDelegation({
+        parentSessionId: parent.id,
+        targetHubLabel: "Peer Hub",
+        targetBotName: "PeerBot",
+        remoteSessionId: "rem_parent_1",
+        remoteHubUrl: "http://127.0.0.1:9991",
+        title: "Parent external delegation",
+        status: "running",
+        stepCount: 0,
+        wakePolicy: "immediate",
+        wakeParentOnComplete: true,
+      });
+      const parentDelExt = orch.createExternalDelegation({
+        parentSessionId: parentDelegation.id,
+        targetHubLabel: "Peer Hub",
+        targetBotName: "PeerBot",
+        remoteSessionId: "rem_parent_del_1",
+        remoteHubUrl: "http://127.0.0.1:9991",
+        title: "Parent delegation external delegation",
+        status: "running",
+        stepCount: 0,
+        wakePolicy: "immediate",
+        wakeParentOnComplete: true,
+      });
+
+      // Complete turn 2 on parent with high usage, then submit turn 3 to trigger parent -> parentRollover (running)
+      const pT2Fill = orch.submitTurn({
+        callerId: "test",
+        requestId: "iso_p_t2_fill",
+        sessionId: parent.id,
+        userPrompt: "Fill parent context",
+      });
+      orch.ingestTurnEvent({
+        sessionId: parent.id,
+        runId: pT2Fill.runId,
+        generation: pT2Fill.generation,
+        event: {
+          type: "usage",
+          inputTokens: 240_000,
+          cachedTokens: 0,
+          outputTokens: 2_000,
+          peakContextTokens: 242_000,
+        },
+      });
+      orch.ingestTurnEvent({
+        sessionId: parent.id,
+        runId: pT2Fill.runId,
+        generation: pT2Fill.generation,
+        event: { type: "done", finalText: "Parent turn 2 complete" },
+      });
+      const pT3 = orch.submitTurn({
+        callerId: "test",
+        requestId: "iso_p_t3",
+        sessionId: parent.id,
+        userPrompt: "Trigger parent rollover",
+      });
+      expect(pT3.rolledOverFrom).toBe(parent.id);
+      const parentRolloverId = pT3.sessionId;
+      const rolloverSide = orch.createSidechatSession({
+        parentSessionId: parentRolloverId,
+        firstQuestion: "Rollover sidechat",
+      });
+      orch.submitTurn({
+        callerId: "test",
+        requestId: "iso_ro_side_t1",
+        sessionId: rolloverSide.id,
+        userPrompt: "Running rollover sidechat",
+      });
+
+      // 1. Cancelling parent MUST cancel parent, parentRollover, parentDelegation, and their external delegations,
+      //    but MUST NOT cancel side, sideDelegation, sideExt, siblingSide, rolloverSide, fork, forkDelegation, forkExt!
+      const parentCancel = orch.cancelSessionTree(parent.id, "cockpit_user_cancelled");
+      expect(parentCancel.cancelledSessionIds.sort()).toEqual(
+        [parent.id, parentRolloverId, parentDelegation.id].sort(),
+      );
+      expect(parentCancel.cancelledExternalDelegationIds.sort()).toEqual(
+        [parentExt.record.id, parentDelExt.record.id].sort(),
+      );
+
+      // Verify parent tree was cancelled
+      expect(orch.getSession(parentRolloverId)?.status).toBe("idle");
+      expect(orch.getSession(parentDelegation.id)?.status).toBe("idle");
+      expect(orch.getExternalDelegation(parentExt.record.id)?.status).toBe("cancelled");
+      expect(orch.getExternalDelegation(parentDelExt.record.id)?.status).toBe("cancelled");
+
+      // Verify sidechat, sibling sidechat, rollover sidechat, and fork trees remain completely untouched
+      expect(orch.getSession(side.id)?.status).toBe("running");
+      expect(orch.getSession(side.id)?.generation).toBe(sideTurn.generation);
+      expect(orch.getSession(sideDelegation.id)?.status).toBe("running");
+      expect(orch.getExternalDelegation(sideExt.record.id)?.status).toBe("running");
+
+      expect(orch.getSession(siblingSide.id)?.status).toBe("running");
+      expect(orch.getSession(rolloverSide.id)?.status).toBe("running");
+
+      expect(orch.getSession(fork.id)?.status).toBe("running");
+      expect(orch.getSession(fork.id)?.generation).toBe(forkTurn.generation);
+      expect(orch.getSession(forkDelegation.id)?.status).toBe("running");
+      expect(orch.getExternalDelegation(forkExt.record.id)?.status).toBe("running");
+
+      // Drain control outbox and confirm no cancel effects targeted sidechat/fork sessions or their external delegations
+      const parentControlEffects = orch.claimPendingOutbox("control", 50);
+      const cancelledNodeTargets = parentControlEffects
+        .filter((e) => e.effectType === "node.cancel")
+        .map((e) => e.sessionId);
+      expect(cancelledNodeTargets.sort()).toEqual(
+        [parent.id, parentRolloverId, parentDelegation.id].sort(),
+      );
+      const cancelledRemoteTargets = parentControlEffects
+        .filter((e) => e.effectType === "federation.cancel_remote")
+        .map((e) => (e.payload as { remoteSessionId?: string }).remoteSessionId);
+      expect(cancelledRemoteTargets.sort()).toEqual(["rem_parent_1", "rem_parent_del_1"]);
+
+      // 2. Explicitly cancelling sidechat cancels sidechat + its delegation child + its external delegation,
+      //    leaving parent, sibling sidechat, and fork untouched.
+      const sideCancel = orch.cancelSessionTree(side.id, "sidechat_user_cancelled");
+      expect(sideCancel.cancelledSessionIds.sort()).toEqual([side.id, sideDelegation.id].sort());
+      expect(sideCancel.cancelledExternalDelegationIds).toEqual([sideExt.record.id]);
+      expect(orch.getSession(side.id)?.status).toBe("idle");
+      expect(orch.getSession(sideDelegation.id)?.status).toBe("idle");
+      expect(orch.getExternalDelegation(sideExt.record.id)?.status).toBe("cancelled");
+      expect(orch.getSession(siblingSide.id)?.status).toBe("running");
+      expect(orch.getSession(fork.id)?.status).toBe("running");
+      expect(orch.getExternalDelegation(forkExt.record.id)?.status).toBe("running");
+
+      // 3. Explicitly cancelling fork cancels fork + its rollover successor + its delegation child + its external delegation,
+      //    without affecting parent, nested sidechat on fork, or sub-fork of fork!
+      // Complete fork's running turn with high usage so we can trigger a fork rollover + attach sub-fork & fork sidechat
+      orch.ingestTurnEvent({
+        sessionId: fork.id,
+        runId: forkTurn.runId,
+        generation: forkTurn.generation,
+        event: {
+          type: "usage",
+          inputTokens: 240_000,
+          cachedTokens: 0,
+          outputTokens: 2_000,
+          peakContextTokens: 242_000,
+        },
+      });
+      orch.ingestTurnEvent({
+        sessionId: fork.id,
+        runId: forkTurn.runId,
+        generation: forkTurn.generation,
+        event: { type: "done", finalText: "Fork turn complete" },
+      });
+      const forkSidechat = orch.createSidechatSession({
+        parentSessionId: fork.id,
+        firstQuestion: "Fork nested sidechat",
+      });
+      orch.submitTurn({
+        callerId: "test",
+        requestId: "iso_fork_side_t1",
+        sessionId: forkSidechat.id,
+        userPrompt: "Running fork sidechat",
+      });
+      const subFork = orch.forkSession({
+        sourceSessionId: fork.id,
+        atTurn: 1,
+        title: "Sub-fork of Fork",
+      }).session;
+      orch.submitTurn({
+        callerId: "test",
+        requestId: "iso_subfork_t1",
+        sessionId: subFork.id,
+        userPrompt: "Running sub-fork",
+      });
+      const forkT2 = orch.submitTurn({
+        callerId: "test",
+        requestId: "iso_fork_t2",
+        sessionId: fork.id,
+        userPrompt: "Trigger fork rollover",
+      });
+      expect(forkT2.rolledOverFrom).toBe(fork.id);
+      const forkRolloverId = forkT2.sessionId;
+
+      // Start a fresh active turn on parentRollover to confirm cancelling fork never touches parent tree
+      orch.submitTurn({
+        callerId: "test",
+        requestId: "iso_p_ro_t3",
+        sessionId: parentRolloverId,
+        userPrompt: "Parent rollover running again",
+      });
+
+      const forkCancel = orch.cancelSessionTree(fork.id, "fork_user_cancelled");
+      expect(forkCancel.cancelledSessionIds.sort()).toEqual(
+        [fork.id, forkRolloverId, forkDelegation.id].sort(),
+      );
+      expect(forkCancel.cancelledExternalDelegationIds).toEqual([forkExt.record.id]);
+
+      expect(orch.getSession(forkRolloverId)?.status).toBe("idle");
+      expect(orch.getSession(forkDelegation.id)?.status).toBe("idle");
+      expect(orch.getExternalDelegation(forkExt.record.id)?.status).toBe("cancelled");
+
+      // Source parent, sibling sidechat, fork's nested sidechat, and sub-fork remain untouched & running
+      expect(orch.getSession(parentRolloverId)?.status).toBe("running");
+      expect(orch.getSession(siblingSide.id)?.status).toBe("running");
+      expect(orch.getSession(forkSidechat.id)?.status).toBe("running");
+      expect(orch.getSession(subFork.id)?.status).toBe("running");
+    } finally {
+      db.close();
+    }
+  });
 });

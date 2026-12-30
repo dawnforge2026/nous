@@ -509,4 +509,111 @@ describe("@nous/core-engine Wave B4: SQLite v21 external_delegations & federatio
       coreDb.close();
     }
   });
+
+  it("cancelSessionTree on parent leaves sidechat and fork external_delegations untouched while cancelling parent/delegation ones", () => {
+    const coreDb = new CoreDatabase(":memory:");
+    const orch = new CoreOrchestrator(coreDb, new CoreEventBus());
+    try {
+      const { bot, rootSession } = seedBase(orch);
+      const delegationChild = orch.createSession({
+        botId: bot.id,
+        parentSessionId: rootSession.id,
+      });
+      const sidechat = orch.createSidechatSession({
+        parentSessionId: rootSession.id,
+        firstQuestion: "Check peer status",
+      });
+      const forked = orch.forkSession({
+        sourceSessionId: rootSession.id,
+        atTurn: 0,
+      }).session;
+
+      const rootExt = orch.createExternalDelegation({
+        parentSessionId: rootSession.id,
+        targetHubLabel: "Peer Hub",
+        targetBotName: "MaintainerBot",
+        remoteSessionId: "rem_parent_only",
+        remoteHubUrl: "http://127.0.0.1:9991",
+        title: "Root remote task",
+        status: "running",
+        stepCount: 0,
+        wakePolicy: "immediate",
+        wakeParentOnComplete: true,
+      });
+      const delegationExt = orch.createExternalDelegation({
+        parentSessionId: delegationChild.id,
+        targetHubLabel: "Peer Hub",
+        targetBotName: "MaintainerBot",
+        remoteSessionId: "rem_delegation_only",
+        remoteHubUrl: "http://127.0.0.1:9991",
+        title: "Delegation remote task",
+        status: "running",
+        stepCount: 0,
+        wakePolicy: "immediate",
+        wakeParentOnComplete: true,
+      });
+      const sidechatExt = orch.createExternalDelegation({
+        parentSessionId: sidechat.id,
+        targetHubLabel: "Peer Hub",
+        targetBotName: "MaintainerBot",
+        remoteSessionId: "rem_sidechat_isolated",
+        remoteHubUrl: "http://127.0.0.1:9991",
+        title: "Sidechat remote task",
+        status: "running",
+        stepCount: 0,
+        wakePolicy: "immediate",
+        wakeParentOnComplete: true,
+      });
+      const forkExt = orch.createExternalDelegation({
+        parentSessionId: forked.id,
+        targetHubLabel: "Peer Hub",
+        targetBotName: "MaintainerBot",
+        remoteSessionId: "rem_fork_isolated",
+        remoteHubUrl: "http://127.0.0.1:9991",
+        title: "Fork remote task",
+        status: "running",
+        stepCount: 0,
+        wakePolicy: "immediate",
+        wakeParentOnComplete: true,
+      });
+
+      const parentCancel = orch.cancelSessionTree(rootSession.id, "cockpit_user_cancelled");
+      expect(parentCancel.cancelledSessionIds.sort()).toEqual(
+        [rootSession.id, delegationChild.id].sort(),
+      );
+      expect(parentCancel.cancelledExternalDelegationIds.sort()).toEqual(
+        [rootExt.record.id, delegationExt.record.id].sort(),
+      );
+      expect(orch.getExternalDelegation(rootExt.record.id)?.status).toBe("cancelled");
+      expect(orch.getExternalDelegation(delegationExt.record.id)?.status).toBe("cancelled");
+      expect(orch.getExternalDelegation(sidechatExt.record.id)?.status).toBe("running");
+      expect(orch.getExternalDelegation(forkExt.record.id)?.status).toBe("running");
+
+      const parentEffects = orch
+        .claimPendingOutbox("control", 20)
+        .filter((e) => e.effectType === "federation.cancel_remote")
+        .map((e) => (e.payload as { remoteSessionId?: string }).remoteSessionId)
+        .sort();
+      expect(parentEffects).toEqual(["rem_delegation_only", "rem_parent_only"]);
+
+      // Direct cancel on sidechat and fork cancels their respective external delegations
+      const sideCancel = orch.cancelSessionTree(sidechat.id, "cockpit_user_cancelled");
+      expect(sideCancel.cancelledExternalDelegationIds).toEqual([sidechatExt.record.id]);
+      expect(orch.getExternalDelegation(sidechatExt.record.id)?.status).toBe("cancelled");
+      expect(orch.getExternalDelegation(forkExt.record.id)?.status).toBe("running");
+
+      const forkCancel = orch.cancelSessionTree(forked.id, "cockpit_user_cancelled");
+      expect(forkCancel.cancelledExternalDelegationIds).toEqual([forkExt.record.id]);
+      expect(orch.getExternalDelegation(forkExt.record.id)?.status).toBe("cancelled");
+
+      const directEffects = orch
+        .claimPendingOutbox("control", 20)
+        .filter((e) => e.effectType === "federation.cancel_remote")
+        .map((e) => (e.payload as { remoteSessionId?: string }).remoteSessionId)
+        .sort();
+      expect(directEffects).toEqual(["rem_fork_isolated", "rem_sidechat_isolated"]);
+    } finally {
+      coreDb.close();
+    }
+  });
 });
