@@ -477,8 +477,10 @@ describe("Wave-3 Web Cockpit UX, Data-Loss, Focus-Trap & Reconnect Fixes (16 def
     expect(cardSrc).toContain("refreshArtifactDownloadUrl");
     expect(cardSrc).toContain("setThumbFailed(false)");
 
-    const needsYouSrc = readSrc("views/NeedsYouView.tsx");
-    expect(needsYouSrc).toContain("refreshArtifactDownloadUrl");
-    expect(needsYouSrc).toContain("setFailed(false)");
+    const needsYouViewSrc = readSrc("views/NeedsYouView.tsx");
+    expect(needsYouViewSrc).toContain("NeedsYouTriageEngine");
+    const needsYouEngineSrc = readSrc("components/needs-you/NeedsYouTriageEngine.tsx");
+    expect(needsYouEngineSrc).toContain("refreshArtifactDownloadUrl");
+    expect(needsYouEngineSrc).toContain("setFailed(false)");
   });
 });

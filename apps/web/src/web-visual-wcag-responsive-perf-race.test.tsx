@@ -306,10 +306,10 @@ describe("@nous/web Visual Design, WCAG Contrast, Windows Titlebar, Responsive, 
 
     const chromeCss = readSrc("styles/desktop-chrome-v2.css");
     expect(chromeCss).toContain("z-index: var(--z-titlebar, 100);");
-    expect(chromeCss).toContain('html[data-custom-titlebar="true"] .radix-overlay');
-    expect(chromeCss).toContain('html[data-custom-titlebar="true"] .radix-content');
-    expect(chromeCss).toContain("top: calc(50% + var(--custom-titlebar-height) / 2)");
-    expect(chromeCss).toContain("max-height: calc(100vh - var(--custom-titlebar-height) - 32px)");
+    expect(chromeCss).toContain(".nous-win-titlebar.nous-win-topbar-fused");
+    expect(chromeCss).toContain(".nous-win-controls");
+    expect(chromeCss).toContain("padding-right: calc(var(--win-controls-width) + 10px) !important;");
+    expect(chromeCss).not.toContain("--custom-titlebar-height");
 
     const quotaSrc = readSrc("components/ProviderQuotaPopover.tsx");
     expect(quotaSrc).toContain("collisionPadding={{ top: 42, right: 12, bottom: 12, left: 12 }}");

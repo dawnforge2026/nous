@@ -1191,7 +1191,7 @@ export function NeedsYouTriageEngine({
             >
               <div style={{ fontSize: 12.5, fontWeight: 650, display: "flex", alignItems: "center", gap: 6 }}>
                 <Terminal size={14} color="var(--status-warn)" />
-                <span>终端 Agent 待回复 ({terminalAttention.length})</span>
+                <span>终端 Agent 待回复 (Terminal Attention · {terminalAttention.length})</span>
               </div>
               {terminalAttention.map((item) => {
                 const stateMeta = getTerminalAttentionStateMeta(item.state);
@@ -1265,7 +1265,7 @@ export function NeedsYouTriageEngine({
                           }}
                         >
                           <Terminal size={11} />
-                          <span>打开终端</span>
+                          <span>{isDrawer ? "打开终端" : "跳入终端"}</span>
                           <ArrowUpRight size={11} />
                         </button>
                       )}
@@ -1338,7 +1338,7 @@ export function NeedsYouTriageEngine({
                         disabled={isBusy || !draft.trim()}
                       >
                         {isBusy ? <Loader2 size={12} className="nous-spin" /> : <Send size={12} />}
-                        <span>{isBusy ? "发送中..." : "回复"}</span>
+                        <span>{isBusy ? "发送中..." : "发送回复"}</span>
                       </button>
                       <button
                         type="button"
@@ -1529,7 +1529,7 @@ export function NeedsYouTriageEngine({
                             onClick={() => void actions.handleReviewDraft(draft.id, true, "bot")}
                           >
                             <CheckCircle2 size={12} />
-                            <span>批准归入私有库</span>
+                            <span>批准归入该 Bot 私有库</span>
                           </button>
                           <button
                             type="button"

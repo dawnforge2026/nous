@@ -311,9 +311,13 @@ export function CommandPalette({
         limit: 30,
         signal: controller.signal,
       })
-        .then((res) => {
+        .then(async (res) => {
           if (controller.signal.aborted) return;
-          setUnifiedHits(res.hits ?? []);
+          if (!Array.isArray(res?.hits)) {
+            await runLegacySearchFallback();
+            return;
+          }
+          setUnifiedHits(res.hits);
           setLegacyFtsHits([]);
           setLegacyWsHits([]);
           setSearchError(null);
@@ -327,40 +331,7 @@ export function CommandPalette({
             (err instanceof Error && /\b404\b|not found/i.test(err.message));
 
           if (is404) {
-            const errors: string[] = [];
-            const captureErr = (e: unknown) => {
-              if (controller.signal.aborted) return;
-              if (e instanceof DOMException && e.name === "AbortError") return;
-              const msg = e instanceof Error ? e.message : String(e);
-              if (msg) errors.push(msg);
-            };
-            const [sessRes, wsRes] = await Promise.all([
-              effectiveScope === "all" || effectiveScope === "messages"
-                ? hubFetch<{ hits: SessionSearchHit[] }>(
-                    hubUrl,
-                    `/api/v1/search?q=${encodeURIComponent(trimmed)}&limit=12`,
-                    { signal: controller.signal },
-                  ).catch((e) => {
-                    captureErr(e);
-                    return { hits: [] as SessionSearchHit[] };
-                  })
-                : Promise.resolve({ hits: [] as SessionSearchHit[] }),
-              effectiveScope === "all" || effectiveScope === "workstreams_projects"
-                ? hubFetch<{ hits: WorkstreamSearchHit[] }>(
-                    hubUrl,
-                    `/api/v1/workstreams/search?q=${encodeURIComponent(trimmed)}&limit=8&status=all`,
-                    { signal: controller.signal },
-                  ).catch((e) => {
-                    captureErr(e);
-                    return { hits: [] as WorkstreamSearchHit[] };
-                  })
-                : Promise.resolve({ hits: [] as WorkstreamSearchHit[] }),
-            ]);
-            if (controller.signal.aborted) return;
-            setUnifiedHits([]);
-            setLegacyFtsHits(sessRes.hits ?? []);
-            setLegacyWsHits(wsRes.hits ?? []);
-            setSearchError(errors[0] ?? null);
+            await runLegacySearchFallback();
             return;
           }
 
@@ -371,6 +342,43 @@ export function CommandPalette({
           if (!controller.signal.aborted) setSearching(false);
         });
     }, 180);
+
+    async function runLegacySearchFallback() {
+      const errors: string[] = [];
+      const captureErr = (e: unknown) => {
+        if (controller.signal.aborted) return;
+        if (e instanceof DOMException && e.name === "AbortError") return;
+        const msg = e instanceof Error ? e.message : String(e);
+        if (msg) errors.push(msg);
+      };
+      const [sessRes, wsRes] = await Promise.all([
+        effectiveScope === "all" || effectiveScope === "messages"
+          ? hubFetch<{ hits: SessionSearchHit[] }>(
+              hubUrl,
+              `/api/v1/search?q=${encodeURIComponent(trimmed)}&limit=12`,
+              { signal: controller.signal },
+            ).catch((e) => {
+              captureErr(e);
+              return { hits: [] as SessionSearchHit[] };
+            })
+          : Promise.resolve({ hits: [] as SessionSearchHit[] }),
+        effectiveScope === "all" || effectiveScope === "workstreams_projects"
+          ? hubFetch<{ hits: WorkstreamSearchHit[] }>(
+              hubUrl,
+              `/api/v1/workstreams/search?q=${encodeURIComponent(trimmed)}&limit=8&status=all`,
+              { signal: controller.signal },
+            ).catch((e) => {
+              captureErr(e);
+              return { hits: [] as WorkstreamSearchHit[] };
+            })
+          : Promise.resolve({ hits: [] as WorkstreamSearchHit[] }),
+      ]);
+      if (controller.signal.aborted) return;
+      setUnifiedHits([]);
+      setLegacyFtsHits(sessRes.hits ?? []);
+      setLegacyWsHits(wsRes.hits ?? []);
+      setSearchError(errors[0] ?? null);
+    }
 
     return () => {
       window.clearTimeout(timer);
@@ -797,7 +805,7 @@ export function CommandPalette({
                 {showWorkstreamsAndProjects && visibleWsHits.length > 0 && onSelectWorkstream && (
                   <Command.Group
                     value="cmdk-group-ws-fts"
-                    heading={`需求与文档命中 (${visibleWsHits.length})`}
+                    heading={`需求全文命中 (${visibleWsHits.length})`}
                   >
                     {visibleWsHits.map((hit, idx) => {
                       const preview =
@@ -1233,7 +1241,7 @@ export function CommandPalette({
                       onSelect={() => closeAfter(() => dispatchOpenBroadcastModal())}
                     >
                       <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
-                        <Columns2 size={15} color="var(--accent-primary)" /> 多路赛马 / A-B 对比派发
+                        <Columns2 size={15} color="var(--accent-primary)" /> 多 Bot 并发派发 / A-B 对比
                       </span>
                     </Command.Item>
                     <Command.Item

@@ -107,7 +107,7 @@ describe("CJK IME Enter-to-submit guard (Safari / macOS Tauri WKWebView + cross-
       "components/CommandPalette.tsx",
       "views/BotHubView.tsx",
       "views/BrowserTakeoverView.tsx",
-      "views/NeedsYouView.tsx",
+      "components/needs-you/NeedsYouTriageEngine.tsx",
     ];
 
     for (const rel of guardedFiles) {
