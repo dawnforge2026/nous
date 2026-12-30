@@ -41,6 +41,64 @@ export const TURN_WINDOW_INITIAL_COUNT = 20;
 export const TURN_WINDOW_EXPAND_STEP = 20;
 export const TURN_WINDOW_AUTO_EXPAND_TOP_PX = 120;
 export const TURN_WINDOW_SETTLED_AWAY_PX = 180;
+export const TURN_WINDOW_RECLAIM_BOTTOM_PX = 24;
+export const TURN_WINDOW_RECLAIM_ARM_DISTANCE_PX = 120;
+export const TURN_WINDOW_EXPAND_RECLAIM_SUPPRESS_MS = 1200;
+
+export interface ReclaimWindowTurnsParams {
+  turnsLength: number;
+  visibleTurnCount: number;
+  loadingEvents: boolean;
+  loadingEarlierEvents: boolean;
+  findOpen: boolean;
+  outlineJumpActive: boolean;
+  distanceFromBottom: number;
+  scrollTop: number;
+  prevScrollTop: number;
+  explicitBottomPin?: boolean;
+  /** True only after user has actively scrolled away from the bottom (`> 120px`) since the last expand. */
+  reclaimArmedAfterExpand?: boolean;
+  lastExpandAtMs?: number;
+  expandSuppressMs?: number;
+  nowMs: number;
+  lastReclaimAtMs: number;
+  cooldownMs?: number;
+}
+
+/**
+ * Pure guard for reclaiming expanded older turns back to `TURN_WINDOW_INITIAL_COUNT`
+ * once the user safely re-pins to the bottom of a long conversation.
+ */
+export function shouldReclaimWindowedTurns(params: ReclaimWindowTurnsParams): boolean {
+  const {
+    turnsLength,
+    visibleTurnCount,
+    loadingEvents,
+    loadingEarlierEvents,
+    findOpen,
+    outlineJumpActive,
+    distanceFromBottom,
+    scrollTop,
+    prevScrollTop,
+    explicitBottomPin = false,
+    reclaimArmedAfterExpand = true,
+    lastExpandAtMs = 0,
+    expandSuppressMs = TURN_WINDOW_EXPAND_RECLAIM_SUPPRESS_MS,
+    nowMs,
+    lastReclaimAtMs,
+    cooldownMs = 500,
+  } = params;
+  if (turnsLength <= TURN_WINDOW_THRESHOLD) return false;
+  if (visibleTurnCount <= TURN_WINDOW_INITIAL_COUNT) return false;
+  if (loadingEvents || loadingEarlierEvents || findOpen || outlineJumpActive) return false;
+  if (nowMs - lastReclaimAtMs <= cooldownMs) return false;
+  if (explicitBottomPin) return true;
+  if (!reclaimArmedAfterExpand) return false;
+  if (lastExpandAtMs > 0 && nowMs - lastExpandAtMs <= expandSuppressMs) return false;
+  if (distanceFromBottom > TURN_WINDOW_RECLAIM_BOTTOM_PX) return false;
+  // Require actual downward progress into bottom edge so upward scrolling never reclaims
+  return scrollTop > prevScrollTop;
+}
 
 export interface AutoExpandWindowScrollParams {
   loadingEvents: boolean;
@@ -257,7 +315,7 @@ export interface ConversationStreamListProps {
   loadedPriorSegmentsLength: number;
   turns: ConversationTurn[];
   eventsByTurn: Map<number, DurableEventRecord[]>;
-  optimisticMsg: { text: string; createdAt: number } | null;
+  optimisticMsg: { text: string; createdAt: number; clientMessageId?: string } | null;
   hasLiveStream: boolean;
   liveAttachesToLastTurn: boolean;
   liveText: string;
@@ -366,7 +424,11 @@ function ConversationStreamListInner({
   const windowPrependAnchorRef = useRef<{ prevScrollHeight: number; prevScrollTop: number } | null>(
     null,
   );
+  const windowReclaimPinRef = useRef<{ active: boolean }>({ active: false });
   const autoExpandCooldownAtRef = useRef<number>(0);
+  const lastExpandAtRef = useRef<number>(0);
+  const reclaimArmedAfterExpandRef = useRef<boolean>(false);
+  const lastReclaimAtRef = useRef<number>(0);
   const prevScrollTopRef = useRef<number>(0);
   const hasScrolledAwayFromTopRef = useRef<boolean>(false);
   const scrollbarDraggingRef = useRef<boolean>(false);
@@ -376,6 +438,9 @@ function ConversationStreamListInner({
       setInternalVisibleTurnCount(TURN_WINDOW_INITIAL_COUNT);
     }
     windowPrependAnchorRef.current = null;
+    windowReclaimPinRef.current.active = false;
+    lastExpandAtRef.current = 0;
+    reclaimArmedAfterExpandRef.current = false;
     prevScrollTopRef.current = 0;
     hasScrolledAwayFromTopRef.current = false;
   }, [activeStreamSessionId, controlledVisibleTurnCount === undefined]);
@@ -394,23 +459,42 @@ function ConversationStreamListInner({
           prevScrollTop: container.scrollTop,
         };
       }
+      windowReclaimPinRef.current.active = false;
+      // Disarm automatic bottom-reclaim across the prepend layout adjustment so clicking
+      // `expand-earlier-turns-btn` while at `distBottom === 0` keeps newly expanded turns mounted
+      // until the user actively scrolls away from the bottom and returns.
+      lastExpandAtRef.current = Date.now();
+      reclaimArmedAfterExpandRef.current = false;
       setVisibleTurnCount((prev) => {
         const nextStep = prev + TURN_WINDOW_EXPAND_STEP;
         return Math.min(turns.length, Math.max(nextStep, minVisibleCount ?? nextStep));
       });
     },
-    [scrollContainerRef, turns.length],
+    [scrollContainerRef, turns.length, setVisibleTurnCount],
   );
 
-  // Preserve exact scroll offset when expanding earlier windowed turns
+  // Preserve exact scroll offset when expanding earlier windowed turns OR reclaiming back to bottom
   useLayoutEffect(() => {
-    const anchor = windowPrependAnchorRef.current;
     const container = scrollContainerRef.current;
-    if (!anchor || !container) return;
-    windowPrependAnchorRef.current = null;
-    const delta = container.scrollHeight - anchor.prevScrollHeight;
-    if (delta > 0) {
-      container.scrollTop = anchor.prevScrollTop + delta;
+    if (!container) return;
+    const anchor = windowPrependAnchorRef.current;
+    if (anchor) {
+      windowPrependAnchorRef.current = null;
+      const delta = container.scrollHeight - anchor.prevScrollHeight;
+      if (delta > 0) {
+        container.scrollTop = anchor.prevScrollTop + delta;
+      }
+      // Keep prevScrollTopRef synced with the programmatic prepend offset so the browser's
+      // asynchronous `scroll` event is never misclassified as downward user scrolling.
+      prevScrollTopRef.current = container.scrollTop;
+      return;
+    }
+    if (windowReclaimPinRef.current.active) {
+      windowReclaimPinRef.current.active = false;
+      // WKWebView scroll stability: synchronously re-pin to bottom immediately after
+      // unmounting older turns above the viewport so visible bottom content never shifts.
+      container.scrollTop = container.scrollHeight;
+      prevScrollTopRef.current = container.scrollTop;
     }
   }, [windowed.visibleTurns.length, scrollContainerRef]);
 
@@ -489,6 +573,8 @@ function ConversationStreamListInner({
       const turnIndex = Number(activeMatchKey.slice(prefix.length));
       const pos = turns.findIndex((t) => t.turnIndex === turnIndex);
       if (pos >= 0 && pos < windowed.startIndex) {
+        lastExpandAtRef.current = Date.now();
+        reclaimArmedAfterExpandRef.current = false;
         setVisibleTurnCount((prev) => Math.max(prev, turns.length - pos + 2));
         return;
       }
@@ -576,8 +662,99 @@ function ConversationStreamListInner({
     ) {
       autoExpandCooldownAtRef.current = now;
       expandEarlierTurns();
+      return;
     }
-  }, [onContainerScroll, scrollContainerRef, loadingEvents, windowed.hiddenCount, expandEarlierTurns]);
+
+    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    if (distanceFromBottom > TURN_WINDOW_RECLAIM_ARM_DISTANCE_PX) {
+      reclaimArmedAfterExpandRef.current = true;
+    }
+    if (
+      shouldReclaimWindowedTurns({
+        turnsLength: turns.length,
+        visibleTurnCount,
+        loadingEvents,
+        loadingEarlierEvents,
+        findOpen,
+        outlineJumpActive: Boolean(
+          outlineJumpTarget && lastHandledOutlineJumpSeqRef.current !== outlineJumpTarget.seq,
+        ),
+        distanceFromBottom,
+        scrollTop: currentTop,
+        prevScrollTop: prevTop,
+        reclaimArmedAfterExpand: reclaimArmedAfterExpandRef.current,
+        lastExpandAtMs: lastExpandAtRef.current,
+        nowMs: now,
+        lastReclaimAtMs: lastReclaimAtRef.current,
+      })
+    ) {
+      lastReclaimAtRef.current = now;
+      reclaimArmedAfterExpandRef.current = false;
+      windowReclaimPinRef.current.active = true;
+      setVisibleTurnCount(TURN_WINDOW_INITIAL_COUNT);
+    }
+  }, [
+    onContainerScroll,
+    scrollContainerRef,
+    loadingEvents,
+    loadingEarlierEvents,
+    findOpen,
+    outlineJumpTarget,
+    turns.length,
+    visibleTurnCount,
+    windowed.hiddenCount,
+    expandEarlierTurns,
+    setVisibleTurnCount,
+  ]);
+
+  const handleScrollToBottomClick = useCallback(() => {
+    const now = Date.now();
+    if (
+      shouldReclaimWindowedTurns({
+        turnsLength: turns.length,
+        visibleTurnCount,
+        loadingEvents,
+        loadingEarlierEvents,
+        findOpen,
+        outlineJumpActive: false,
+        distanceFromBottom: 0,
+        scrollTop: prevScrollTopRef.current,
+        prevScrollTop: prevScrollTopRef.current,
+        explicitBottomPin: true,
+        nowMs: now,
+        lastReclaimAtMs: lastReclaimAtRef.current,
+      })
+    ) {
+      lastReclaimAtRef.current = now;
+      reclaimArmedAfterExpandRef.current = false;
+      windowReclaimPinRef.current.active = true;
+      setVisibleTurnCount(TURN_WINDOW_INITIAL_COUNT);
+      onScrollToBottom("instant");
+      return;
+    }
+    onScrollToBottom("smooth");
+  }, [
+    turns.length,
+    visibleTurnCount,
+    loadingEvents,
+    loadingEarlierEvents,
+    findOpen,
+    setVisibleTurnCount,
+    onScrollToBottom,
+  ]);
+
+  const showOptimisticBubble = useMemo(() => {
+    if (!optimisticMsg) return false;
+    if (optimisticMsg.clientMessageId) {
+      const targetCid = optimisticMsg.clientMessageId;
+      for (let i = turns.length - 1; i >= 0; i--) {
+        if (turns[i]?.userEvent?.clientMessageId === targetCid) {
+          return false;
+        }
+      }
+    }
+    return true;
+  }, [optimisticMsg, turns]);
 
   return (
     <div style={{ flex: 1, minHeight: 0, position: "relative" }}>
@@ -951,7 +1128,7 @@ function ConversationStreamListInner({
           })}
 
           {/* Optimistic User Bubble */}
-          {optimisticMsg && (
+          {showOptimisticBubble && optimisticMsg && (
             <div
               style={{
                 alignSelf: "flex-end",
@@ -1027,7 +1204,7 @@ function ConversationStreamListInner({
               data-testid="scroll-to-bottom-btn"
               data-pill-mode={pillState.mode}
               className="ui-btn ui-btn-sm"
-              onClick={() => onScrollToBottom("smooth")}
+              onClick={handleScrollToBottomClick}
               style={{
                 pointerEvents: "auto",
                 boxShadow: "var(--shadow-sm)",

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { memo, useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
   Brain,
@@ -217,7 +217,7 @@ export function ToolCategoryIcon({ category }: { category: ToolExecutionStep["ca
   }
 }
 
-export function ToolTimelineGroup({
+export const ToolTimelineGroup = memo(function ToolTimelineGroup({
   tools,
   explicitLanes,
   suppressInlineSubagents = false,
@@ -552,7 +552,7 @@ export function ToolTimelineGroup({
       />
     </div>
   );
-}
+});
 
 /**
  * Extracts a clean single-line preview fragment from the latest non-empty line of a

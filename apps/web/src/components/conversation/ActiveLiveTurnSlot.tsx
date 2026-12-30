@@ -2,7 +2,13 @@ import { memo, useEffect, useMemo, useRef, useState } from "react";
 import { Loader2 } from "lucide-react";
 import { formatDurationHuman, type ConversationTurn } from "../../lib/chat-stream.js";
 import type { ActiveLinkContext } from "../../lib/link-policy.js";
-import { useSessionLiveStream } from "../../lib/live-stream-store.js";
+import {
+  useSessionHasLiveThinking,
+  useSessionLiveRate,
+  useSessionLiveStream,
+  useSessionLiveText,
+  useSessionLiveThinking,
+} from "../../lib/live-stream-store.js";
 import {
   formatGenerationRate,
   type LiveStreamRateSnapshot,
@@ -212,6 +218,117 @@ export function useActiveLiveLeaf({
   };
 }
 
+/**
+ * Dedicated anti-white-flash retention hook for a single narrow live string slice (`text` OR `thinking`).
+ * Keeps `ActiveLiveBodySlot` and `ActiveLiveThinkingSlot` 100% isolated from each other and from 4Hz rate ticks.
+ */
+function useRetainedLiveStringSlice(params: {
+  sessionId: string;
+  isRunning: boolean;
+  lastTurn: ConversationTurn | null;
+  hasOptimisticMsg: boolean;
+  value: string;
+  onLiveStreamFrame?: () => void;
+}): string {
+  const { sessionId, isRunning, lastTurn, hasOptimisticMsg, value, onLiveStreamFrame } = params;
+  const isLastTurnSettled = Boolean(
+    lastTurn && (lastTurn.assistantFinal || lastTurn.error || lastTurn.cancelled),
+  );
+  const currentLastTurnIdx = lastTurn ? lastTurn.turnIndex : null;
+
+  const retainedRef = useRef<{ sessionId: string; turnIndex: number | null; value: string } | null>(
+    null,
+  );
+  const [retainedState, setRetainedState] = useState<{
+    sessionId: string;
+    turnIndex: number | null;
+    value: string;
+  } | null>(null);
+
+  const prevRetained = retainedRef.current;
+  const prevMatchesTurn = Boolean(
+    prevRetained &&
+      prevRetained.sessionId === sessionId &&
+      !hasOptimisticMsg &&
+      !isLastTurnSettled &&
+      !(
+        prevRetained.turnIndex !== null &&
+        currentLastTurnIdx !== null &&
+        currentLastTurnIdx !== prevRetained.turnIndex
+      ),
+  );
+  if (!prevMatchesTurn && prevRetained !== null) {
+    retainedRef.current = null;
+  }
+  if (!isLastTurnSettled && !hasOptimisticMsg && value) {
+    retainedRef.current = {
+      sessionId,
+      turnIndex: currentLastTurnIdx,
+      value,
+    };
+  }
+
+  const effectiveRetained = retainedRef.current ?? retainedState;
+  const sameSession = Boolean(effectiveRetained && effectiveRetained.sessionId === sessionId);
+  const turnAdvanced = Boolean(
+    effectiveRetained &&
+      effectiveRetained.turnIndex !== null &&
+      currentLastTurnIdx !== null &&
+      currentLastTurnIdx !== effectiveRetained.turnIndex,
+  );
+  const canUseRetained = Boolean(
+    effectiveRetained && sameSession && !hasOptimisticMsg && !isLastTurnSettled && !turnAdvanced,
+  );
+  const shouldClearRetained = Boolean(
+    effectiveRetained && (!sameSession || hasOptimisticMsg || isLastTurnSettled || turnAdvanced),
+  );
+  const effectiveValue = value || (canUseRetained ? effectiveRetained!.value : "");
+
+  useEffect(() => {
+    const snap = retainedRef.current;
+    if (value) return;
+    if (snap && !isLastTurnSettled && !hasOptimisticMsg) {
+      setRetainedState((prev) =>
+        prev &&
+        prev.sessionId === snap.sessionId &&
+        prev.turnIndex === snap.turnIndex &&
+        prev.value === snap.value
+          ? prev
+          : snap,
+      );
+      return;
+    }
+    if (shouldClearRetained && retainedState !== null) {
+      retainedRef.current = null;
+      setRetainedState(null);
+    }
+  }, [
+    sessionId,
+    isLastTurnSettled,
+    currentLastTurnIdx,
+    value,
+    hasOptimisticMsg,
+    shouldClearRetained,
+    retainedState,
+  ]);
+
+  useEffect(() => {
+    if (!retainedState || isRunning || value) return;
+    const timer = window.setTimeout(() => {
+      retainedRef.current = null;
+      setRetainedState(null);
+    }, 8_000);
+    return () => window.clearTimeout(timer);
+  }, [retainedState, isRunning, value]);
+
+  useEffect(() => {
+    if (!onLiveStreamFrame || !effectiveValue) return;
+    onLiveStreamFrame();
+  }, [effectiveValue, onLiveStreamFrame]);
+
+  return effectiveValue;
+}
+
 export interface ActiveLiveStopwatchProps {
   sessionId: string;
   useLiveStore: boolean;
@@ -229,8 +346,8 @@ export const ActiveLiveStopwatch = memo(function ActiveLiveStopwatch({
   explicitElapsedMs,
   liveStreamRateOverride = null,
 }: ActiveLiveStopwatchProps) {
-  const storeLive = useSessionLiveStream(useLiveStore ? sessionId : null);
-  const liveStreamRate = useLiveStore ? storeLive.liveStreamRate : liveStreamRateOverride;
+  const storeRate = useSessionLiveRate(useLiveStore ? sessionId : null);
+  const liveStreamRate = useLiveStore ? storeRate : liveStreamRateOverride;
   const elapsedMs = useLiveStopwatch(isRunning, anchoredTurnStartMs, explicitElapsedMs);
 
   return (
@@ -284,14 +401,18 @@ export const ActiveLiveThinkingSlot = memo(function ActiveLiveThinkingSlot({
   liveThinkingOverride,
   onLiveStreamFrame,
 }: ActiveLiveThinkingSlotProps) {
-  const { effectiveLiveThinking } = useActiveLiveLeaf({
+  const storeThinking = useSessionLiveThinking(useLiveStore ? sessionId : null);
+  const liveThinking = useLiveStore ? storeThinking : (liveThinkingOverride ?? "");
+  const rawLiveThinking = useMemo(
+    () => (isRunning ? mergeLiveThinkingSnapshot(replayedLiveThinking, liveThinking) : liveThinking),
+    [isRunning, replayedLiveThinking, liveThinking],
+  );
+  const effectiveLiveThinking = useRetainedLiveStringSlice({
     sessionId,
-    useLiveStore,
     isRunning,
     lastTurn: turn,
     hasOptimisticMsg: false,
-    replayedLiveThinking,
-    liveThinkingOverride,
+    value: rawLiveThinking,
     onLiveStreamFrame,
   });
 
@@ -342,15 +463,19 @@ export const ActiveLiveBodySlot = memo(function ActiveLiveBodySlot({
   liveThinkingOverride,
   onLiveStreamFrame,
 }: ActiveLiveBodySlotProps) {
-  const { effectiveLiveText, effectiveLiveThinking } = useActiveLiveLeaf({
+  const storeText = useSessionLiveText(useLiveStore ? sessionId : null);
+  const storeHasThinking = useSessionHasLiveThinking(useLiveStore ? sessionId : null);
+  const liveText = useLiveStore ? storeText : (liveTextOverride ?? "");
+  const hasAnyThinking = useLiveStore
+    ? storeHasThinking || Boolean(isRunning && replayedLiveThinking)
+    : Boolean(liveThinkingOverride || (isRunning && replayedLiveThinking));
+
+  const effectiveLiveText = useRetainedLiveStringSlice({
     sessionId,
-    useLiveStore,
     isRunning,
     lastTurn: turn,
     hasOptimisticMsg: false,
-    replayedLiveThinking,
-    liveTextOverride,
-    liveThinkingOverride,
+    value: liveText,
     onLiveStreamFrame,
   });
 
@@ -369,7 +494,7 @@ export const ActiveLiveBodySlot = memo(function ActiveLiveBodySlot({
     );
   }
 
-  if (!effectiveLiveThinking && !hasChronologicalBlocks) {
+  if (!hasAnyThinking && !hasChronologicalBlocks) {
     return (
       <div style={{ color: "var(--text-muted)", fontSize: 13 }}>
         {botName} 正在处理任务…
@@ -377,6 +502,108 @@ export const ActiveLiveBodySlot = memo(function ActiveLiveBodySlot({
     );
   }
 
+  return null;
+});
+
+const StandaloneLiveThinkingLeaf = memo(function StandaloneLiveThinkingLeaf({
+  sessionId,
+  useLiveStore,
+  isRunning,
+  hasOptimisticMsg,
+  replayedLiveThinking = "",
+  liveThinkingOverride,
+  onLiveStreamFrame,
+}: {
+  sessionId: string;
+  useLiveStore: boolean;
+  isRunning: boolean;
+  hasOptimisticMsg: boolean;
+  replayedLiveThinking?: string;
+  liveThinkingOverride?: string;
+  onLiveStreamFrame?: () => void;
+}) {
+  const storeThinking = useSessionLiveThinking(useLiveStore ? sessionId : null);
+  const liveThinking = useLiveStore ? storeThinking : (liveThinkingOverride ?? "");
+  const rawLiveThinking = useMemo(
+    () => (isRunning ? mergeLiveThinkingSnapshot(replayedLiveThinking, liveThinking) : liveThinking),
+    [isRunning, replayedLiveThinking, liveThinking],
+  );
+  const effectiveLiveThinking = useRetainedLiveStringSlice({
+    sessionId,
+    isRunning,
+    lastTurn: null,
+    hasOptimisticMsg,
+    value: rawLiveThinking,
+    onLiveStreamFrame,
+  });
+  if (!effectiveLiveThinking) return null;
+  return <ThinkingBlock text={effectiveLiveThinking} live={true} />;
+});
+
+const StandaloneLiveBodyLeaf = memo(function StandaloneLiveBodyLeaf({
+  sessionId,
+  useLiveStore,
+  isRunning,
+  hasOptimisticMsg,
+  botName,
+  theme,
+  replayedLiveThinking = "",
+  liveTextOverride,
+  liveThinkingOverride,
+  onOpenFile,
+  linkContext,
+  onLiveStreamFrame,
+}: {
+  sessionId: string;
+  useLiveStore: boolean;
+  isRunning: boolean;
+  hasOptimisticMsg: boolean;
+  botName: string;
+  theme: "light" | "dark";
+  replayedLiveThinking?: string;
+  liveTextOverride?: string;
+  liveThinkingOverride?: string;
+  onOpenFile: (filePath: string) => void;
+  linkContext?: ActiveLinkContext;
+  onLiveStreamFrame?: () => void;
+}) {
+  const storeText = useSessionLiveText(useLiveStore ? sessionId : null);
+  const storeHasThinking = useSessionHasLiveThinking(useLiveStore ? sessionId : null);
+  const liveText = useLiveStore ? storeText : (liveTextOverride ?? "");
+  const hasAnyThinking = useLiveStore
+    ? storeHasThinking || Boolean(isRunning && replayedLiveThinking)
+    : Boolean(liveThinkingOverride || (isRunning && replayedLiveThinking));
+
+  const effectiveLiveText = useRetainedLiveStringSlice({
+    sessionId,
+    isRunning,
+    lastTurn: null,
+    hasOptimisticMsg,
+    value: liveText,
+    onLiveStreamFrame,
+  });
+
+  if (effectiveLiveText) {
+    return (
+      <div className="nous-assistant-body">
+        <MarkdownRenderer
+          content={effectiveLiveText}
+          eventId={`live_${sessionId}`}
+          streaming={true}
+          theme={theme}
+          onFileClick={onOpenFile}
+          linkContext={linkContext}
+        />
+      </div>
+    );
+  }
+  if (!hasAnyThinking) {
+    return (
+      <div style={{ color: "var(--text-muted)", fontSize: 13 }}>
+        {botName} 正在处理任务…
+      </div>
+    );
+  }
   return null;
 });
 
@@ -400,8 +627,8 @@ export interface ActiveLiveTurnSlotProps {
 
 /**
  * Standalone leaf streaming shell mounted ONLY when the active live turn has not yet
- * persisted into `turns`. Subscribes to `useSessionLiveStream` + 250ms stopwatch internally
- * so 60fps streaming deltas reconcile only this leaf node.
+ * persisted into `turns`. Isolates stopwatch, thinking, and body into independent narrow
+ * `useSyncExternalStore` leaves so 60Hz text deltas never re-render thinking or stopwatch.
  */
 export const ActiveLiveTurnSlot = memo(function ActiveLiveTurnSlot({
   sessionId,
@@ -420,19 +647,6 @@ export const ActiveLiveTurnSlot = memo(function ActiveLiveTurnSlot({
   linkContext,
   onLiveStreamFrame,
 }: ActiveLiveTurnSlotProps) {
-  const { effectiveLiveText, effectiveLiveThinking } = useActiveLiveLeaf({
-    sessionId,
-    useLiveStore,
-    isRunning,
-    lastTurn: null,
-    hasOptimisticMsg,
-    replayedLiveThinking,
-    liveTextOverride,
-    liveThinkingOverride,
-    liveStreamRateOverride,
-    onLiveStreamFrame,
-  });
-
   return (
     <div
       data-testid="assistant-turn-shell"
@@ -475,25 +689,29 @@ export const ActiveLiveTurnSlot = memo(function ActiveLiveTurnSlot({
           liveStreamRateOverride={liveStreamRateOverride}
         />
       </div>
-      {effectiveLiveThinking && <ThinkingBlock text={effectiveLiveThinking} live={true} />}
-      {effectiveLiveText ? (
-        <div className="nous-assistant-body">
-          <MarkdownRenderer
-            content={effectiveLiveText}
-            eventId={`live_${sessionId}`}
-            streaming={true}
-            theme={theme}
-            onFileClick={onOpenFile}
-            linkContext={linkContext}
-          />
-        </div>
-      ) : (
-        !effectiveLiveThinking && (
-          <div style={{ color: "var(--text-muted)", fontSize: 13 }}>
-            {botName} 正在处理任务…
-          </div>
-        )
-      )}
+      <StandaloneLiveThinkingLeaf
+        sessionId={sessionId}
+        useLiveStore={useLiveStore}
+        isRunning={isRunning}
+        hasOptimisticMsg={hasOptimisticMsg}
+        replayedLiveThinking={replayedLiveThinking}
+        liveThinkingOverride={liveThinkingOverride}
+        onLiveStreamFrame={onLiveStreamFrame}
+      />
+      <StandaloneLiveBodyLeaf
+        sessionId={sessionId}
+        useLiveStore={useLiveStore}
+        isRunning={isRunning}
+        hasOptimisticMsg={hasOptimisticMsg}
+        botName={botName}
+        theme={theme}
+        replayedLiveThinking={replayedLiveThinking}
+        liveTextOverride={liveTextOverride}
+        liveThinkingOverride={liveThinkingOverride}
+        onOpenFile={onOpenFile}
+        linkContext={linkContext}
+        onLiveStreamFrame={onLiveStreamFrame}
+      />
     </div>
   );
 });

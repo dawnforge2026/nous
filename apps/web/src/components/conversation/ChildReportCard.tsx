@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { memo, useMemo, useState } from "react";
 import {
   ChevronDown,
   ChevronRight,
@@ -42,7 +42,7 @@ export function getChildReportStatusDisplay(status?: string): { label: string; b
   return { label: raw, badgeClass: "" };
 }
 
-export function ChildReportCard({
+export const ChildReportCard = memo(function ChildReportCard({
   report,
   childSession,
   theme,
@@ -501,4 +501,4 @@ export function ChildReportCard({
       )}
     </div>
   );
-}
+});

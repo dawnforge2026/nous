@@ -13,6 +13,8 @@ import {
   type SessionDerivedState,
   type SessionPlanSnapshot,
   type SessionSummary,
+  type UiWsEphemeralMode,
+  type UiWsSubscribeMessage,
 } from "../lib/api.js";
 import {
   classifyDurableWsEvent,
@@ -102,6 +104,14 @@ export interface UseHubWebSocketParams {
       ignoreDirtyDrafts?: boolean;
     },
   ) => Promise<unknown>;
+  /** Active session ID subscribed for `active_only` ephemeral streaming. */
+  activeSessionId?: string | null;
+  /** Ephemeral delta delivery mode (defaults to `"all"` when omitted for backward compat). */
+  ephemeralMode?: UiWsEphemeralMode;
+  /** Records monotonic `syncSeq` from `/ws/ui` durable envelopes for incremental delta sync. */
+  noteSyncSeq?: (syncSeq: number) => void;
+  /** Applies incremental `/api/v1/sync/delta` catch-up; returns `"fallback"` on gap/reset/older Hub. */
+  applySyncDelta?: () => Promise<"applied" | "fallback">;
 }
 
 export const HYDRATABLE_TERMINAL_DURABLE_KINDS = new Set([
@@ -213,6 +223,33 @@ export function dispatchPrimaryNativeNotification(
   return true;
 }
 
+export interface UiWsSubscriptionTarget {
+  activeSessionId: string | null;
+  ephemeralMode: UiWsEphemeralMode;
+}
+
+/**
+ * Computes `/ws/ui` ephemeral subscription scope:
+ * - `"active_only"` during single-session viewing (drops background streaming traffic).
+ * - `"all"` strictly while split-view, Sidechat inspector, or a multi-lane race needs multiple live streams.
+ */
+export function resolveUiWsSubscription(params: {
+  route: MainRoute;
+  splitSessionId?: string | null;
+  inspectorOpen?: boolean;
+  inspectorTab?: string;
+  sessions: readonly SessionSummary[];
+}): UiWsSubscriptionTarget {
+  const activeSessionId = params.route.kind === "session" ? params.route.sessionId : null;
+  const activeSession = activeSessionId
+    ? (params.sessions.find((s) => s.id === activeSessionId) ?? null)
+    : null;
+  const hasSidechatOpen = Boolean(params.inspectorOpen && params.inspectorTab === "sidechat");
+  const ephemeralMode: UiWsEphemeralMode =
+    params.splitSessionId || hasSidechatOpen || activeSession?.raceId ? "all" : "active_only";
+  return { activeSessionId, ephemeralMode };
+}
+
 export function useHubWebSocket({
   hubUrl,
   connState,
@@ -235,6 +272,10 @@ export function useHubWebSocket({
   refreshProjects,
   refreshObservatory,
   checkHubWebBundleUpdate,
+  activeSessionId = null,
+  ephemeralMode = "all",
+  noteSyncSeq,
+  applySyncDelta,
 }: UseHubWebSocketParams) {
   const [wsConnected, setWsConnected] = useState(false);
   const [wsDisconnectedSince, setWsDisconnectedSince] = useState<number | null>(null);
@@ -254,6 +295,15 @@ export function useHubWebSocket({
 
   const manualWsReconnectRef = useRef<(() => void) | null>(null);
   const wsHealthActionRef = useRef<{ pingOrReconnect: () => void } | null>(null);
+  const activeWsRef = useRef<WebSocket | null>(null);
+  const activeSessionIdRef = useRef<string | null>(activeSessionId);
+  activeSessionIdRef.current = activeSessionId;
+  const ephemeralModeRef = useRef<UiWsEphemeralMode>(ephemeralMode);
+  ephemeralModeRef.current = ephemeralMode;
+  const noteSyncSeqRef = useRef(noteSyncSeq);
+  noteSyncSeqRef.current = noteSyncSeq;
+  const applySyncDeltaRef = useRef(applySyncDelta);
+  applySyncDeltaRef.current = applySyncDelta;
   const wsConnectedRef = useRef(wsConnected);
   wsConnectedRef.current = wsConnected;
   const isSecondaryWindowRef = useRef(isSecondaryWindow);
@@ -493,10 +543,27 @@ export function useHubWebSocket({
         void refreshAll();
         return;
       }
-      if (scopes.has("sessions")) void refreshSessions();
-      if (scopes.has("workstreams")) void refreshWorkstreams();
-      if (scopes.has("inbox")) void refreshInbox();
-      if (scopes.has("nodes")) void refreshNodes();
+      const hasDeltaEligibleScope =
+        scopes.has("sessions") ||
+        scopes.has("workstreams") ||
+        scopes.has("inbox") ||
+        scopes.has("nodes");
+      const fallbackScopedRefresh = () => {
+        if (closed) return;
+        if (scopes.has("sessions")) void refreshSessions();
+        if (scopes.has("workstreams")) void refreshWorkstreams();
+        if (scopes.has("inbox")) void refreshInbox();
+        if (scopes.has("nodes")) void refreshNodes();
+      };
+      if (hasDeltaEligibleScope && applySyncDeltaRef.current) {
+        void applySyncDeltaRef.current().then((status) => {
+          if (status === "fallback") {
+            fallbackScopedRefresh();
+          }
+        });
+      } else {
+        fallbackScopedRefresh();
+      }
       if (scopes.has("projects")) void refreshProjects();
       if (scopes.has("observatory")) void refreshObservatory();
     }, 250);
@@ -536,9 +603,26 @@ export function useHubWebSocket({
       liveStreamStore.clearStepUsage(sid);
     };
 
+    const sendSubscribeFrame = (socket: WebSocket | null) => {
+      if (!socket || socket.readyState !== WebSocket.OPEN) return;
+      const frame: UiWsSubscribeMessage = {
+        type: "subscribe",
+        activeSessionId: activeSessionIdRef.current ?? null,
+        ephemeralMode: ephemeralModeRef.current,
+      };
+      try {
+        socket.send(JSON.stringify(frame));
+      } catch {
+        // Ignore transient send failure while socket is closing
+      }
+    };
+
     const handleDisconnect = (disconnectedSocket: WebSocket) => {
       if (ws !== disconnectedSocket) return;
       ws = null;
+      if (activeWsRef.current === disconnectedSocket) {
+        activeWsRef.current = null;
+      }
       activeWatchdog?.stop();
       activeWatchdog = null;
       setWsConnected(false);
@@ -561,6 +645,7 @@ export function useHubWebSocket({
       const wsToken = isCrossOriginHub(hubUrl) ? getHubApiToken() : null;
       const socket = new WebSocket(toWsUrl(hubUrl, "/ws/ui", wsToken));
       ws = socket;
+      activeWsRef.current = socket;
       const watchdog = createWsHeartbeatWatchdog({
         ws: socket,
         onTimeoutClose: () => {
@@ -577,6 +662,7 @@ export function useHubWebSocket({
         setWsDisconnectedSince(null);
         setShowWsReconnectBanner(false);
         watchdog.start();
+        sendSubscribeFrame(socket);
         if (wasReconnect) {
           deltaBatcher.cancel();
           stepUsageBatcher.cancel();
@@ -585,10 +671,20 @@ export function useHubWebSocket({
           liveStreamStore.clearAll();
           setReconnectTick((t) => t + 1);
           setCronEventTick((t) => t + 1);
-          void refreshAll(undefined, {
-            checkWebBundleOnLegacyHub: true,
-            webBundleTrigger: "reconnect",
-          });
+          const triggerReconnectFullRefresh = () =>
+            void refreshAll(undefined, {
+              checkWebBundleOnLegacyHub: true,
+              webBundleTrigger: "reconnect",
+            });
+          if (applySyncDeltaRef.current) {
+            void applySyncDeltaRef.current().then((status) => {
+              if (status === "fallback") {
+                triggerReconnectFullRefresh();
+              }
+            });
+          } else {
+            triggerReconnectFullRefresh();
+          }
         }
       };
       socket.onclose = () => {
@@ -611,6 +707,7 @@ export function useHubWebSocket({
           const parsed = JSON.parse(String(msg.data)) as {
             type?: string;
             scope?: string;
+            syncSeq?: number;
             event?: {
               type?: string;
               supportsPing?: boolean;
@@ -684,6 +781,14 @@ export function useHubWebSocket({
           }
           if (parsed.scope === "system") {
             return;
+          }
+          if (
+            parsed.scope === "durable" &&
+            typeof parsed.syncSeq === "number" &&
+            Number.isSafeInteger(parsed.syncSeq) &&
+            parsed.syncSeq > 0
+          ) {
+            noteSyncSeqRef.current?.(parsed.syncSeq);
           }
           if (parsed.event?.sessionId) {
             lastSessionWsFrameAtRef.current.set(parsed.event.sessionId, Date.now());
@@ -1369,6 +1474,9 @@ export function useHubWebSocket({
       deltaBatcher.cancel();
       stepUsageBatcher.cancel();
       if (reconnectTimer !== null) clearTimeout(reconnectTimer);
+      if (activeWsRef.current === ws) {
+        activeWsRef.current = null;
+      }
       ws?.close();
     };
   }, [
@@ -1390,6 +1498,23 @@ export function useHubWebSocket({
     ensureStreamRateTicker,
     stopStreamRateTicker,
   ]);
+
+  // Dynamically update `/ws/ui` ephemeral subscription when active session or multi-lane mode changes
+  useEffect(() => {
+    if (!wsConnected) return;
+    const socket = activeWsRef.current;
+    if (!socket || socket.readyState !== WebSocket.OPEN) return;
+    const frame: UiWsSubscribeMessage = {
+      type: "subscribe",
+      activeSessionId: activeSessionId ?? null,
+      ephemeralMode,
+    };
+    try {
+      socket.send(JSON.stringify(frame));
+    } catch {
+      // Ignore transient send error on closing socket
+    }
+  }, [wsConnected, activeSessionId, ephemeralMode]);
 
   // Foreground catch-up (`visibilitychange`, `focus`, `online`)
   useEffect(() => {

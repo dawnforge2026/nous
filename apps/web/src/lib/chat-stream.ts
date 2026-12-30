@@ -758,6 +758,7 @@ export interface ConversationTurn {
     permissionLevel: string;
     artifacts: UploadedArtifactRef[];
     createdAt: number;
+    clientMessageId?: string;
   };
   childReports: TurnChildReportItem[];
   steers: TurnSteerItem[];
@@ -2430,12 +2431,17 @@ export function buildConversationTimeline(
     switch (evt.kind) {
       case "user_msg": {
         const rawArtifacts = Array.isArray(p.artifacts) ? (p.artifacts as UploadedArtifactRef[]) : [];
+        const clientMessageId =
+          typeof p.clientMessageId === "string" && p.clientMessageId.trim().length > 0
+            ? p.clientMessageId.trim()
+            : undefined;
         turn.userEvent = {
           eventId: evt.eventId,
           text: String(p.text ?? ""),
           permissionLevel: String(p.permissionLevel ?? "L1"),
           artifacts: rawArtifacts,
           createdAt: evt.createdAt,
+          ...(clientMessageId ? { clientMessageId } : {}),
         };
         break;
       }
@@ -3407,6 +3413,126 @@ export function buildConversationTimeline(
   }
 
   return ordered;
+}
+
+function shallowEqualRecord(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (!a || !b || typeof a !== "object" || typeof b !== "object") return false;
+  if (Array.isArray(a) || Array.isArray(b)) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) {
+      if (!shallowEqualRecord(a[i], b[i])) return false;
+    }
+    return true;
+  }
+  const recA = a as Record<string, unknown>;
+  const recB = b as Record<string, unknown>;
+  const keysA = Object.keys(recA);
+  const keysB = Object.keys(recB);
+  if (keysA.length !== keysB.length) return false;
+  for (let i = 0; i < keysA.length; i++) {
+    const k = keysA[i]!;
+    if (!(k in recB)) return false;
+    if (!shallowEqualRecord(recA[k], recB[k])) return false;
+  }
+  return true;
+}
+
+function areArraysStructurallyEqual<T>(
+  a: readonly T[] | undefined,
+  b: readonly T[] | undefined,
+  itemEqual: (x: T, y: T) => boolean = shallowEqualRecord,
+): boolean {
+  if (a === b) return true;
+  const lenA = a?.length ?? 0;
+  const lenB = b?.length ?? 0;
+  if (lenA !== lenB) return false;
+  if (lenA === 0) return true;
+  for (let i = 0; i < lenA; i++) {
+    if (!itemEqual(a![i]!, b![i]!)) return false;
+  }
+  return true;
+}
+
+/**
+ * Fast allocation-free structural equality check for two `ConversationTurn` values
+ * (no `JSON.stringify`). Used to preserve object identity across unchanged historical turns
+ * whenever tail events arrive during live streaming.
+ */
+export function areConversationTurnsEqual(
+  a: ConversationTurn,
+  b: ConversationTurn,
+): boolean {
+  if (a === b) return true;
+  if (
+    a.turnIndex !== b.turnIndex ||
+    a.generation !== b.generation ||
+    a.thinkingText !== b.thinkingText ||
+    a.thinkingDurationMs !== b.thinkingDurationMs ||
+    a.cancelled !== b.cancelled
+  ) {
+    return false;
+  }
+  if (!shallowEqualRecord(a.userEvent, b.userEvent)) return false;
+  if (!shallowEqualRecord(a.assistantFinal, b.assistantFinal)) return false;
+  if (!shallowEqualRecord(a.error, b.error)) return false;
+  if (!shallowEqualRecord(a.usage, b.usage)) return false;
+  if (!shallowEqualRecord(a.checkpoint, b.checkpoint)) return false;
+  if (
+    !areArraysStructurallyEqual(a.childReports, b.childReports) ||
+    !areArraysStructurallyEqual(a.steers, b.steers) ||
+    !areArraysStructurallyEqual(a.tools, b.tools) ||
+    !areArraysStructurallyEqual(a.narrationSegments, b.narrationSegments) ||
+    !areArraysStructurallyEqual(a.subagents, b.subagents) ||
+    !areArraysStructurallyEqual(a.failovers, b.failovers) ||
+    !areArraysStructurallyEqual(a.acpExtensions, b.acpExtensions) ||
+    !areArraysStructurallyEqual(a.approvals, b.approvals) ||
+    !areArraysStructurallyEqual(a.takeovers, b.takeovers) ||
+    !areArraysStructurallyEqual(a.decisions, b.decisions) ||
+    !areArraysStructurallyEqual(a.delegations, b.delegations) ||
+    !areArraysStructurallyEqual(a.wakeupNotices, b.wakeupNotices)
+  ) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Reuses object references from `prevTurns` for every unchanged historical turn so
+ * `React.memo(ConversationTurnBlock)` skips re-rendering all historical turns on tail updates.
+ * Returns `prevTurns` itself when the entire array is structurally identical.
+ */
+export function reuseUnchangedHistoricalTurns(
+  prevTurns: readonly ConversationTurn[],
+  nextTurns: ConversationTurn[],
+): ConversationTurn[] {
+  if (prevTurns.length === 0 || nextTurns.length === 0) {
+    return nextTurns;
+  }
+  const prevByKey = new Map<number, ConversationTurn>();
+  for (let i = 0; i < prevTurns.length; i++) {
+    const t = prevTurns[i]!;
+    prevByKey.set(t.turnIndex, t);
+  }
+  let allSame = prevTurns.length === nextTurns.length;
+  let result: ConversationTurn[] | null = null;
+  for (let i = 0; i < nextTurns.length; i++) {
+    const nextTurn = nextTurns[i]!;
+    const prevTurn = prevByKey.get(nextTurn.turnIndex);
+    if (prevTurn && areConversationTurnsEqual(prevTurn, nextTurn)) {
+      if (!result) result = nextTurns.slice();
+      result[i] = prevTurn;
+      if (allSame && prevTurns[i] !== prevTurn) {
+        allSame = false;
+      }
+    } else {
+      allSame = false;
+    }
+  }
+  if (allSame) {
+    return prevTurns as ConversationTurn[];
+  }
+  return result ?? nextTurns;
 }
 
 export interface PhaseTimeAnchor {

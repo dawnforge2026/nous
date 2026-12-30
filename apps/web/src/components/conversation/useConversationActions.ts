@@ -125,6 +125,13 @@ export function dispatchInsertComposerQuote(text: string, sessionId?: string | n
  * Pure guard for native Tauri drag-hover / file-drop scoping in Split View.
  * Only the focused pane may show the native drop overlay or attach dropped files.
  */
+export function generateClientMessageId(): string {
+  if (typeof globalThis.crypto?.randomUUID === "function") {
+    return `cmsg_${globalThis.crypto.randomUUID()}`;
+  }
+  return `cmsg_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+}
+
 export function shouldHandleNativeDropForPane(isFocusedPane: boolean): boolean {
   return Boolean(isFocusedPane);
 }
@@ -497,7 +504,9 @@ export interface UseConversationActionsParams {
   loadedEarlierRef: MutableRefObject<boolean>;
   userAtBottomRef: MutableRefObject<boolean>;
   lastProcessedLiveRolloverKeyRef: MutableRefObject<string>;
-  setOptimisticMsg: Dispatch<SetStateAction<{ text: string; createdAt: number } | null>>;
+  setOptimisticMsg: Dispatch<
+    SetStateAction<{ text: string; createdAt: number; clientMessageId?: string } | null>
+  >;
   onUserSubmittedMessage: () => void;
   performSeamlessRolloverHandoff: (params: {
     fromSessionId: string;
@@ -1665,7 +1674,8 @@ export function useConversationActions({
 
   async function sendTurnPrompt(textToSend: string, artifactRefs: UploadedArtifactRef[] = []) {
     const targetSessionId = activeStreamSessionIdRef.current;
-    setOptimisticMsg({ text: textToSend, createdAt: Date.now() });
+    const clientMessageId = generateClientMessageId();
+    setOptimisticMsg({ text: textToSend, createdAt: Date.now(), clientMessageId });
     userAtBottomRef.current = true;
     onUserSubmittedMessage();
     const res = await hubFetch<{
@@ -1675,14 +1685,16 @@ export function useConversationActions({
       continuityBrief?: string | null;
       turnIndex?: number;
       runId?: string;
+      clientMessageId?: string;
     }>(hubUrl, `/api/v1/sessions/${encodeURIComponent(targetSessionId)}/turns`, {
       method: "POST",
       headers: {
         "x-caller-id": "nous-cockpit",
-        "idempotency-key": `cockpit_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+        "idempotency-key": clientMessageId,
       },
       body: JSON.stringify({
         userPrompt: textToSend,
+        clientMessageId,
         ...(effectiveCwd ? { cwd: effectiveCwd } : {}),
         permissionLevel,
         ...(artifactRefs.length > 0 ? { artifacts: artifactRefs } : {}),

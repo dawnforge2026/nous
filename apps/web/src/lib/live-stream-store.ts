@@ -85,9 +85,43 @@ export class LiveStreamStore {
   private readonly metaSnapshotCache = new Map<string, SessionStreamMetaSnapshot>();
   private readonly sessionListeners = new Map<string, Set<() => void>>();
   private readonly metaListeners = new Map<string, Set<() => void>>();
+  private readonly textListeners = new Map<string, Set<() => void>>();
+  private readonly thinkingListeners = new Map<string, Set<() => void>>();
+  private readonly hasThinkingListeners = new Map<string, Set<() => void>>();
+  private readonly rateListeners = new Map<string, Set<() => void>>();
   private readonly stepUsageListeners = new Set<(changedIds: ReadonlySet<string>) => void>();
   private stepUsageMapCache: Record<string, LiveStepUsage> =
     EMPTY_STEP_USAGE_MAP as Record<string, LiveStepUsage>;
+
+  private notifyListenerMap(map: Map<string, Set<() => void>>, sid: string): void {
+    const listeners = map.get(sid);
+    if (listeners && listeners.size > 0) {
+      for (const listener of [...listeners]) {
+        listener();
+      }
+    }
+  }
+
+  private addListenerToMap(
+    map: Map<string, Set<() => void>>,
+    sid: string,
+    listener: () => void,
+  ): () => void {
+    let set = map.get(sid);
+    if (!set) {
+      set = new Set();
+      map.set(sid, set);
+    }
+    set.add(listener);
+    return () => {
+      const curr = map.get(sid);
+      if (!curr) return;
+      curr.delete(listener);
+      if (curr.size === 0) {
+        map.delete(sid);
+      }
+    };
+  }
 
   private rebuildSessionSnapshot(sid: string): void {
     const liveText = this.textBySession.get(sid) ?? "";
@@ -182,6 +216,42 @@ export class LiveStreamStore {
     }
   }
 
+  getSessionText(sessionId: string | null | undefined): string {
+    if (!sessionId) return "";
+    return this.textBySession.get(sessionId) ?? "";
+  }
+
+  subscribeSessionText(sessionId: string, listener: () => void): () => void {
+    return this.addListenerToMap(this.textListeners, sessionId, listener);
+  }
+
+  getSessionThinking(sessionId: string | null | undefined): string {
+    if (!sessionId) return "";
+    return this.thinkingBySession.get(sessionId) ?? "";
+  }
+
+  subscribeSessionThinking(sessionId: string, listener: () => void): () => void {
+    return this.addListenerToMap(this.thinkingListeners, sessionId, listener);
+  }
+
+  getSessionHasThinking(sessionId: string | null | undefined): boolean {
+    if (!sessionId) return false;
+    return Boolean(this.thinkingBySession.get(sessionId));
+  }
+
+  subscribeSessionHasThinking(sessionId: string, listener: () => void): () => void {
+    return this.addListenerToMap(this.hasThinkingListeners, sessionId, listener);
+  }
+
+  getSessionStreamRate(sessionId: string | null | undefined): LiveStreamRateSnapshot | null {
+    if (!sessionId) return null;
+    return this.streamRateBySession.get(sessionId) ?? null;
+  }
+
+  subscribeSessionStreamRate(sessionId: string, listener: () => void): () => void {
+    return this.addListenerToMap(this.rateListeners, sessionId, listener);
+  }
+
   getSessionSnapshot(sessionId: string | null | undefined): SessionLiveStreamSnapshot {
     if (!sessionId) return EMPTY_SESSION_LIVE_SNAPSHOT;
     return this.snapshotCache.get(sessionId) ?? EMPTY_SESSION_LIVE_SNAPSHOT;
@@ -245,6 +315,7 @@ export class LiveStreamStore {
     for (const [sid, chunk] of Object.entries(batch)) {
       if (!sid || !chunk) continue;
       this.textBySession.set(sid, (this.textBySession.get(sid) ?? "") + chunk);
+      this.notifyListenerMap(this.textListeners, sid);
       this.rebuildSessionSnapshot(sid);
     }
   }
@@ -252,7 +323,12 @@ export class LiveStreamStore {
   appendThinkingBatch(batch: Record<string, string>): void {
     for (const [sid, chunk] of Object.entries(batch)) {
       if (!sid || !chunk) continue;
+      const hadThinking = Boolean(this.thinkingBySession.get(sid));
       this.thinkingBySession.set(sid, (this.thinkingBySession.get(sid) ?? "") + chunk);
+      this.notifyListenerMap(this.thinkingListeners, sid);
+      if (!hadThinking) {
+        this.notifyListenerMap(this.hasThinkingListeners, sid);
+      }
       this.rebuildSessionSnapshot(sid);
     }
   }
@@ -298,6 +374,7 @@ export class LiveStreamStore {
       }
     }
     for (const sid of touched) {
+      this.notifyListenerMap(this.rateListeners, sid);
       this.rebuildSessionSnapshot(sid);
     }
   }
@@ -307,6 +384,12 @@ export class LiveStreamStore {
     const removedText = this.textBySession.delete(sessionId);
     const removedThinking = this.thinkingBySession.delete(sessionId);
     const removedRate = this.streamRateBySession.delete(sessionId);
+    if (removedText) this.notifyListenerMap(this.textListeners, sessionId);
+    if (removedThinking) {
+      this.notifyListenerMap(this.thinkingListeners, sessionId);
+      this.notifyListenerMap(this.hasThinkingListeners, sessionId);
+    }
+    if (removedRate) this.notifyListenerMap(this.rateListeners, sessionId);
     if (removedText || removedThinking || removedRate) {
       this.rebuildSessionSnapshot(sessionId);
     }
@@ -375,17 +458,22 @@ export class LiveStreamStore {
     }
 
     const touched = new Set<string>();
+    const changedText = new Set<string>();
+    const changedThinking = new Set<string>();
+    const changedRate = new Set<string>();
     const changedStepUsage = new Set<string>();
 
     for (const sid of [...this.textBySession.keys()]) {
       if (!activeIds.has(sid)) {
         this.textBySession.delete(sid);
+        changedText.add(sid);
         touched.add(sid);
       }
     }
     for (const sid of [...this.thinkingBySession.keys()]) {
       if (!activeIds.has(sid)) {
         this.thinkingBySession.delete(sid);
+        changedThinking.add(sid);
         touched.add(sid);
       }
     }
@@ -399,6 +487,7 @@ export class LiveStreamStore {
     for (const sid of [...this.streamRateBySession.keys()]) {
       if (!activeIds.has(sid)) {
         this.streamRateBySession.delete(sid);
+        changedRate.add(sid);
         touched.add(sid);
       }
     }
@@ -418,17 +507,26 @@ export class LiveStreamStore {
     if (changedStepUsage.size > 0) {
       this.rebuildStepUsageMap(changedStepUsage);
     }
+    for (const sid of changedText) this.notifyListenerMap(this.textListeners, sid);
+    for (const sid of changedThinking) {
+      this.notifyListenerMap(this.thinkingListeners, sid);
+      this.notifyListenerMap(this.hasThinkingListeners, sid);
+    }
+    for (const sid of changedRate) this.notifyListenerMap(this.rateListeners, sid);
     for (const sid of touched) {
       this.rebuildSessionSnapshot(sid);
     }
   }
 
   clearAll(): void {
+    const changedText = new Set<string>(this.textBySession.keys());
+    const changedThinking = new Set<string>(this.thinkingBySession.keys());
+    const changedRate = new Set<string>(this.streamRateBySession.keys());
     const touched = new Set<string>([
-      ...this.textBySession.keys(),
-      ...this.thinkingBySession.keys(),
+      ...changedText,
+      ...changedThinking,
       ...this.stepUsageBySession.keys(),
-      ...this.streamRateBySession.keys(),
+      ...changedRate,
       ...this.durableEventsBySession.keys(),
       ...this.durableEventTickBySession.keys(),
       ...this.snapshotCache.keys(),
@@ -447,19 +545,15 @@ export class LiveStreamStore {
     if (changedStepUsage.size > 0) {
       this.rebuildStepUsageMap(changedStepUsage);
     }
+    for (const sid of changedText) this.notifyListenerMap(this.textListeners, sid);
+    for (const sid of changedThinking) {
+      this.notifyListenerMap(this.thinkingListeners, sid);
+      this.notifyListenerMap(this.hasThinkingListeners, sid);
+    }
+    for (const sid of changedRate) this.notifyListenerMap(this.rateListeners, sid);
     for (const sid of touched) {
-      const listeners = this.sessionListeners.get(sid);
-      if (listeners && listeners.size > 0) {
-        for (const listener of [...listeners]) {
-          listener();
-        }
-      }
-      const mListeners = this.metaListeners.get(sid);
-      if (mListeners && mListeners.size > 0) {
-        for (const listener of [...mListeners]) {
-          listener();
-        }
-      }
+      this.notifyListenerMap(this.sessionListeners, sid);
+      this.notifyListenerMap(this.metaListeners, sid);
     }
   }
 }
@@ -471,6 +565,118 @@ export function createLiveStreamStore(): LiveStreamStore {
 export const liveStreamStore = createLiveStreamStore();
 
 const NOOP_SUBSCRIBE = () => () => undefined;
+
+/**
+ * Fine-grained `liveText` slice subscription for a single `sessionId`.
+ * Immune to `thinking_delta`, `step_usage`, `streamRate`, and `durableEventTick` updates.
+ */
+export function useSessionLiveText(
+  sessionId: string | null | undefined,
+  store: LiveStreamStore = liveStreamStore,
+): string {
+  const subscribe = useCallback(
+    (onStoreChange: () => void) => {
+      if (!sessionId) return () => undefined;
+      return store.subscribeSessionText(sessionId, onStoreChange);
+    },
+    [sessionId, store],
+  );
+
+  const getSnapshot = useCallback(
+    () => store.getSessionText(sessionId),
+    [sessionId, store],
+  );
+
+  return useSyncExternalStore(
+    sessionId ? subscribe : NOOP_SUBSCRIBE,
+    getSnapshot,
+    () => "",
+  );
+}
+
+/**
+ * Fine-grained `liveThinking` slice subscription for a single `sessionId`.
+ * Immune to `text_delta`, `step_usage`, `streamRate`, and `durableEventTick` updates.
+ */
+export function useSessionLiveThinking(
+  sessionId: string | null | undefined,
+  store: LiveStreamStore = liveStreamStore,
+): string {
+  const subscribe = useCallback(
+    (onStoreChange: () => void) => {
+      if (!sessionId) return () => undefined;
+      return store.subscribeSessionThinking(sessionId, onStoreChange);
+    },
+    [sessionId, store],
+  );
+
+  const getSnapshot = useCallback(
+    () => store.getSessionThinking(sessionId),
+    [sessionId, store],
+  );
+
+  return useSyncExternalStore(
+    sessionId ? subscribe : NOOP_SUBSCRIBE,
+    getSnapshot,
+    () => "",
+  );
+}
+
+/**
+ * Edge-triggered boolean subscription indicating whether `liveThinking` is non-empty.
+ * Fires ONLY on `false <-> true` transitions (0 notifications during 60Hz thinking deltas).
+ */
+export function useSessionHasLiveThinking(
+  sessionId: string | null | undefined,
+  store: LiveStreamStore = liveStreamStore,
+): boolean {
+  const subscribe = useCallback(
+    (onStoreChange: () => void) => {
+      if (!sessionId) return () => undefined;
+      return store.subscribeSessionHasThinking(sessionId, onStoreChange);
+    },
+    [sessionId, store],
+  );
+
+  const getSnapshot = useCallback(
+    () => store.getSessionHasThinking(sessionId),
+    [sessionId, store],
+  );
+
+  return useSyncExternalStore(
+    sessionId ? subscribe : NOOP_SUBSCRIBE,
+    getSnapshot,
+    () => false,
+  );
+}
+
+/**
+ * Fine-grained `liveStreamRate` slice subscription for a single `sessionId`.
+ * Immune to 60Hz `text_delta` and `thinking_delta` updates (re-renders only on 4Hz rate ticks).
+ */
+export function useSessionLiveRate(
+  sessionId: string | null | undefined,
+  store: LiveStreamStore = liveStreamStore,
+): LiveStreamRateSnapshot | null {
+  const subscribe = useCallback(
+    (onStoreChange: () => void) => {
+      if (!sessionId) return () => undefined;
+      return store.subscribeSessionStreamRate(sessionId, onStoreChange);
+    },
+    [sessionId, store],
+  );
+
+  const getSnapshot = useCallback(
+    () => store.getSessionStreamRate(sessionId),
+    [sessionId, store],
+  );
+
+  return useSyncExternalStore(
+    sessionId ? subscribe : NOOP_SUBSCRIBE,
+    getSnapshot,
+    () => null,
+  );
+}
 
 /**
  * Subscribes strictly to live streaming state for a single `sessionId`.
