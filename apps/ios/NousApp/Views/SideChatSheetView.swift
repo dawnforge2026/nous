@@ -6,7 +6,8 @@ import UIKit
 
 /// Contextual Side Chat Sheet reachable from `ConversationDetailView` toolbar.
 /// Lets mobile operators ask clarifying questions in parallel while the main session turn runs,
-/// with live polling and 1-tap "Insert into Main Composer" handoff.
+/// with unbounded active-turn tracking, live stream subscription, streaming Markdown rendering,
+/// working `file://` preview context, Cancel/Stop control, and 1-tap "Insert into Main Composer" handoff.
 struct SideChatSheetView: View {
     @Bindable var store: MultiHubStore
     let parentSessionId: String
@@ -18,15 +19,17 @@ struct SideChatSheetView: View {
     @State private var sidechats: [SidechatSummary] = []
     @State private var selectedSidechatId: String? = nil // nil == New Side Chat draft tab
     @State private var activeEvents: [SessionEvent] = []
-    @State private var liveText: String = ""
+    @State private var polledLiveText: String = ""
+    @State private var polledLiveThinking: String = ""
     @State private var draftPrompt: String = ""
     @State private var allowToolsInNewSidechat = false
 
     @State private var isLoadingList = false
     @State private var isLoadingEvents = false
     @State private var isSending = false
+    @State private var isCancelling = false
     @State private var errorMessage: String? = nil
-    @State private var pollTask: Task<Void, Never>? = nil
+    @State private var activeTurnTrackTask: Task<Void, Never>? = nil
 
     private var openSidechats: [SidechatSummary] {
         sidechats.filter { !$0.closed }
@@ -37,9 +40,53 @@ struct SideChatSheetView: View {
         return sidechats.first(where: { $0.id == id })
     }
 
+    private var parentSession: SessionSummary? {
+        store.snapshot.sessions.first(where: { $0.id == parentSessionId })
+    }
+
+    /// Resolves parent session's workspace context so `file://` links and artifacts inside Side Chat
+    /// open cleanly in `FilePreviewSheetView`.
+    private var filePreviewContext: FilePreviewTarget {
+        let projectRepo = parentSession?.projectId.flatMap { pid in
+            store.snapshot.projects.first(where: { $0.id == pid })?.repoPath
+        }
+        return FilePreviewTarget(
+            sessionId: selectedSidechatId ?? parentSessionId,
+            nodeId: activeSidechat?.nodeId ?? parentSession?.nodeId,
+            cwd: parentSession?.worktreePath ?? projectRepo
+        )
+    }
+
+    private var liveStreamText: String {
+        guard let sid = selectedSidechatId else { return "" }
+        let wsLive = store.liveStream.streamingTextBySession[sid] ?? ""
+        if wsLive.count >= polledLiveText.count && !wsLive.isEmpty {
+            return wsLive
+        }
+        return polledLiveText.isEmpty ? wsLive : polledLiveText
+    }
+
+    private var liveStreamThinking: String {
+        guard let sid = selectedSidechatId else { return "" }
+        let wsThinking = store.liveStream.streamingThinkingBySession[sid] ?? ""
+        if wsThinking.count >= polledLiveThinking.count && !wsThinking.isEmpty {
+            return wsThinking
+        }
+        return polledLiveThinking.isEmpty ? wsThinking : polledLiveThinking
+    }
+
+    private var isSidechatRunning: Bool {
+        activeSidechat?.isActiveTurn == true || !liveStreamText.isEmpty || !liveStreamThinking.isEmpty
+    }
+
+    private var selectedDurableVersion: Int {
+        guard let sid = selectedSidechatId else { return 0 }
+        return store.liveStream.durableEventVersionBySession[sid] ?? 0
+    }
+
     private var visibleMessages: [SessionEvent] {
         activeEvents.filter { ev in
-            (ev.kind == "user_msg" || ev.kind == "assistant_msg" || ev.kind == "error")
+            (ev.kind == "user_msg" || ev.kind == "assistant_msg" || ev.kind == "assistant_final" || ev.kind == "error")
                 && !(ev.textContent?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
         }
     }
@@ -84,6 +131,7 @@ struct SideChatSheetView: View {
                 composerBar
             }
             .background(NousTheme.canvas.ignoresSafeArea())
+            .environment(\.nousFilePreviewContext, filePreviewContext)
             .navigationTitle(L10n.t("Side Chat", "旁聊"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -114,15 +162,20 @@ struct SideChatSheetView: View {
             await loadSidechats()
         }
         .onChange(of: selectedSidechatId) { _, nextId in
-            stopPolling()
+            stopActiveTurnTracking()
             activeEvents = []
-            liveText = ""
+            polledLiveText = ""
+            polledLiveThinking = ""
             if let nextId {
-                Task { await loadEventsAndPollIfNeeded(sidechatId: nextId) }
+                Task { await loadEventsAndTrackActiveTurn(sidechatId: nextId) }
             }
         }
+        .onChange(of: selectedDurableVersion) { _, _ in
+            guard let sid = selectedSidechatId else { return }
+            Task { await refreshSidechatEventsSnapshot(sidechatId: sid) }
+        }
         .onDisappear {
-            stopPolling()
+            stopActiveTurnTracking()
         }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("sidechat-sheet")
@@ -133,7 +186,6 @@ struct SideChatSheetView: View {
     private var tabStrip: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
-                // "New Side Chat" draft tab
                 Button {
                     Haptics.selection()
                     selectedSidechatId = nil
@@ -270,7 +322,7 @@ struct SideChatSheetView: View {
                         }
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 28)
-                    } else if visibleMessages.isEmpty && liveText.isEmpty {
+                    } else if visibleMessages.isEmpty && !isSidechatRunning {
                         Text(L10n.t("Waiting for reply…", "等待回复中…"))
                             .font(.footnote)
                             .foregroundStyle(NousTheme.inkSecondary)
@@ -283,21 +335,57 @@ struct SideChatSheetView: View {
                             .id(ev.id)
                     }
 
-                    if !liveText.isEmpty || activeSidechat?.isActiveTurn == true {
-                        VStack(alignment: .leading, spacing: 6) {
+                    if isSidechatRunning {
+                        VStack(alignment: .leading, spacing: 8) {
                             HStack(spacing: 6) {
                                 ProgressView()
                                     .controlSize(.mini)
                                     .tint(NousTheme.accent)
-                                Text(L10n.t("Thinking…", "正在回复…"))
-                                    .font(.caption2.weight(.semibold))
-                                    .foregroundStyle(NousTheme.accent)
+                                Text(
+                                    !liveStreamText.isEmpty
+                                        ? L10n.t("Streaming reply…", "正在输出回复…")
+                                        : L10n.t("Thinking…", "正在思考与执行…")
+                                )
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(NousTheme.accent)
+
+                                Spacer(minLength: 4)
+
+                                if let sid = selectedSidechatId {
+                                    Button {
+                                        Haptics.warning()
+                                        Task { await cancelActiveSidechatTurn(sidechatId: sid) }
+                                    } label: {
+                                        Label(L10n.t("Stop", "停止"), systemImage: "stop.circle.fill")
+                                            .font(.caption2.weight(.semibold))
+                                            .foregroundStyle(NousTheme.danger)
+                                            .padding(.horizontal, 8)
+                                            .padding(.vertical, 3)
+                                            .background(NousTheme.danger.opacity(0.11), in: Capsule())
+                                    }
+                                    .buttonStyle(.plain)
+                                    .disabled(isCancelling)
+                                    .accessibilityIdentifier("sidechat-live-stop-button")
+                                }
                             }
-                            if !liveText.isEmpty {
-                                Text(liveText)
-                                    .font(.footnote)
-                                    .foregroundStyle(NousTheme.inkPrimary)
-                                    .textSelection(.enabled)
+
+                            if !liveStreamThinking.isEmpty {
+                                Text(liveStreamThinking)
+                                    .font(.caption)
+                                    .foregroundStyle(NousTheme.inkSecondary)
+                                    .lineLimit(6)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+
+                            if !liveStreamText.isEmpty {
+                                MarkdownContentView(
+                                    text: liveStreamText,
+                                    store: store,
+                                    density: .compact,
+                                    isStreaming: true
+                                )
+                                .equatable()
+                                .environment(\.nousFilePreviewContext, filePreviewContext)
                             }
                         }
                         .padding(12)
@@ -314,14 +402,23 @@ struct SideChatSheetView: View {
             }
             .scrollDismissesKeyboard(.interactively)
             .onChange(of: visibleMessages.count) { _, _ in
-                if reduceMotion {
-                    proxy.scrollTo("sidechat-bottom", anchor: .bottom)
-                } else {
-                    withAnimation(.easeOut(duration: 0.18)) {
-                        proxy.scrollTo("sidechat-bottom", anchor: .bottom)
-                    }
+                scrollToBottom(proxy: proxy, animated: !reduceMotion)
+            }
+            .onChange(of: liveStreamText) { _, newText in
+                if !newText.isEmpty {
+                    scrollToBottom(proxy: proxy, animated: false)
                 }
             }
+        }
+    }
+
+    private func scrollToBottom(proxy: ScrollViewProxy, animated: Bool) {
+        if animated {
+            withAnimation(.easeOut(duration: 0.18)) {
+                proxy.scrollTo("sidechat-bottom", anchor: .bottom)
+            }
+        } else {
+            proxy.scrollTo("sidechat-bottom", anchor: .bottom)
         }
     }
 
@@ -354,8 +451,15 @@ struct SideChatSheetView: View {
             .calmCard(cornerRadius: 12, fill: NousTheme.danger.opacity(0.08), border: NousTheme.danger.opacity(0.28))
         } else {
             VStack(alignment: .leading, spacing: 8) {
-                MarkdownContentView(text: text)
-                    .textSelection(.enabled)
+                MarkdownContentView(
+                    text: text,
+                    artifacts: ev.artifacts,
+                    store: store,
+                    density: .regular
+                )
+                .equatable()
+                .environment(\.nousFilePreviewContext, filePreviewContext)
+                .textSelection(.enabled)
 
                 if let onInsertIntoMainComposer {
                     Divider().overlay(NousTheme.hairline)
@@ -383,7 +487,7 @@ struct SideChatSheetView: View {
 
                         Button {
                             #if canImport(UIKit)
-                            UIPasteboard.general.string = text
+                            UIPasteboard.general.string = TranscriptExporter.sanitizeSecrets(text)
                             #endif
                             Haptics.light()
                         } label: {
@@ -423,6 +527,31 @@ struct SideChatSheetView: View {
             .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(NousTheme.hairline, lineWidth: 1))
             .accessibilityIdentifier("sidechat-composer-field")
 
+            if isSidechatRunning, let sid = selectedSidechatId {
+                Button {
+                    Haptics.warning()
+                    Task { await cancelActiveSidechatTurn(sidechatId: sid) }
+                } label: {
+                    Group {
+                        if isCancelling {
+                            ProgressView()
+                                .controlSize(.small)
+                                .tint(.white)
+                        } else {
+                            Image(systemName: "stop.fill")
+                                .font(.caption.weight(.bold))
+                                .foregroundStyle(.white)
+                        }
+                    }
+                    .frame(width: 36, height: 36)
+                    .background(NousTheme.dangerButtonFill, in: Circle())
+                }
+                .buttonStyle(.plain)
+                .disabled(isCancelling)
+                .accessibilityLabel(L10n.t("Stop side chat turn", "停止旁聊任务"))
+                .accessibilityIdentifier("sidechat-cancel-button")
+            }
+
             Button {
                 guard !trimmed.isEmpty, !isSending else { return }
                 Haptics.medium()
@@ -455,7 +584,7 @@ struct SideChatSheetView: View {
         .background(NousTheme.surface)
     }
 
-    // MARK: - Actions & Polling
+    // MARK: - Actions & Unbounded Active-Turn Tracking
 
     private func loadSidechats() async {
         isLoadingList = true
@@ -471,16 +600,15 @@ struct SideChatSheetView: View {
         }
     }
 
-    private func loadEventsAndPollIfNeeded(sidechatId: String) async {
+    private func loadEventsAndTrackActiveTurn(sidechatId: String) async {
         isLoadingEvents = true
         do {
             let res = try await store.fetchSidechatEvents(sidechatId: sidechatId)
-            activeEvents = res.events
-            liveText = res.liveText ?? ""
-            updateSidechatStatus(sidechatId: sidechatId, status: res.session?.status)
+            guard selectedSidechatId == sidechatId else { return }
+            applyEventsResponse(res, for: sidechatId)
             isLoadingEvents = false
-            if res.session?.isActiveTurn == true || !(res.liveText?.isEmpty ?? true) {
-                startPolling(sidechatId: sidechatId)
+            if isResponseActive(res) {
+                startActiveTurnTracking(sidechatId: sidechatId)
             }
         } catch {
             isLoadingEvents = false
@@ -488,27 +616,74 @@ struct SideChatSheetView: View {
         }
     }
 
-    private func startPolling(sidechatId: String) {
-        stopPolling()
-        pollTask = Task {
-            for _ in 0..<40 {
-                try? await Task.sleep(nanoseconds: 1_500_000_000)
+    private func refreshSidechatEventsSnapshot(sidechatId: String) async {
+        guard let res = try? await store.fetchSidechatEvents(sidechatId: sidechatId),
+              selectedSidechatId == sidechatId else { return }
+        applyEventsResponse(res, for: sidechatId)
+        if !isResponseActive(res) {
+            stopActiveTurnTracking()
+        }
+    }
+
+    private func applyEventsResponse(_ res: SessionEventsResponse, for sidechatId: String) {
+        activeEvents = MultiHubStore.mergeSessionEvents(existing: [], incoming: res.events)
+        polledLiveText = res.liveText ?? ""
+        polledLiveThinking = res.liveThinking ?? ""
+        updateSidechatStatus(sidechatId: sidechatId, status: res.session?.status)
+    }
+
+    private func isResponseActive(_ res: SessionEventsResponse) -> Bool {
+        res.session?.isActiveTurn == true
+            || !(res.liveText?.isEmpty ?? true)
+            || !(res.liveThinking?.isEmpty ?? true)
+    }
+
+    /// Tracks an active sidechat turn for its ENTIRE duration (zero 60s cutoff!).
+    /// Combines real-time `StreamingActivityStore` WS updates with adaptive fallback reconciliation
+    /// so long tool runs continue updating smoothly until completion, cancellation, or dismissal.
+    private func startActiveTurnTracking(sidechatId: String) {
+        stopActiveTurnTracking()
+        activeTurnTrackTask = Task {
+            var consecutiveErrors = 0
+            while !Task.isCancelled && selectedSidechatId == sidechatId {
+                // Back off slightly on transient network errors (1.5s -> 3s -> 5s), never silently drop tracking
+                let intervalMs: UInt64 = consecutiveErrors == 0
+                    ? 1_500
+                    : min(5_000, UInt64(1_500 * (consecutiveErrors + 1)))
+                try? await Task.sleep(nanoseconds: intervalMs * 1_000_000)
                 guard !Task.isCancelled, selectedSidechatId == sidechatId else { return }
-                if let res = try? await store.fetchSidechatEvents(sidechatId: sidechatId) {
-                    activeEvents = res.events
-                    liveText = res.liveText ?? ""
-                    updateSidechatStatus(sidechatId: sidechatId, status: res.session?.status)
-                    if res.session?.isActiveTurn != true && (res.liveText?.isEmpty ?? true) {
+
+                do {
+                    let res = try await store.fetchSidechatEvents(sidechatId: sidechatId)
+                    guard !Task.isCancelled, selectedSidechatId == sidechatId else { return }
+                    consecutiveErrors = 0
+                    applyEventsResponse(res, for: sidechatId)
+                    if !isResponseActive(res) && liveStreamText.isEmpty && liveStreamThinking.isEmpty {
                         return
                     }
+                } catch {
+                    consecutiveErrors = min(consecutiveErrors + 1, 4)
                 }
             }
         }
     }
 
-    private func stopPolling() {
-        pollTask?.cancel()
-        pollTask = nil
+    private func stopActiveTurnTracking() {
+        activeTurnTrackTask?.cancel()
+        activeTurnTrackTask = nil
+    }
+
+    private func cancelActiveSidechatTurn(sidechatId: String) async {
+        guard !isCancelling else { return }
+        isCancelling = true
+        defer { isCancelling = false }
+
+        await store.cancelSession(sidechatId)
+        polledLiveText = ""
+        polledLiveThinking = ""
+        updateSidechatStatus(sidechatId: sidechatId, status: "idle")
+        stopActiveTurnTracking()
+        await refreshSidechatEventsSnapshot(sidechatId: sidechatId)
     }
 
     private func submitPrompt(_ prompt: String) async {
@@ -519,7 +694,6 @@ struct SideChatSheetView: View {
 
         do {
             if let existingId = selectedSidechatId {
-                // Optimistic local bubble
                 let optimistic = SessionEvent(
                     seq: 0,
                     eventId: "optimistic-\(UUID().uuidString)",
@@ -533,7 +707,7 @@ struct SideChatSheetView: View {
                 activeEvents.append(optimistic)
                 _ = try await store.sendSidechatTurn(sidechatId: existingId, prompt: prompt)
                 updateSidechatStatus(sidechatId: existingId, status: "running")
-                startPolling(sidechatId: existingId)
+                startActiveTurnTracking(sidechatId: existingId)
             } else {
                 let detail = try await store.createSidechat(
                     parentSessionId: parentSessionId,
@@ -546,7 +720,7 @@ struct SideChatSheetView: View {
                     _ = try await store.sendSidechatTurn(sidechatId: detail.sidechat.id, prompt: prompt)
                     updateSidechatStatus(sidechatId: detail.sidechat.id, status: "running")
                 }
-                await loadEventsAndPollIfNeeded(sidechatId: detail.sidechat.id)
+                await loadEventsAndTrackActiveTurn(sidechatId: detail.sidechat.id)
             }
         } catch {
             draftPrompt = prompt

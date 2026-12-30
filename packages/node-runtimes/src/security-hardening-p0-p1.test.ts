@@ -1,6 +1,6 @@
 import { execFileSync, spawn } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { WebSocketServer } from "ws";
@@ -460,6 +460,132 @@ describe("@nous/node-runtimes P0/P1 security & reliability hardening", () => {
       expect(adversarial.denyRead).toContain(join(home, ".ssh"));
       expect(adversarial.denyRead).toContain(join(home, ".aws"));
       expect(adversarial.denyRead).toContain(join(home, ".nous-profiles"));
+    });
+
+    it("resolveSandboxFilesystemConfig & prepareSandboxedCommand carve out bot homeDir cwd under ~/.nous-profiles while strictly blocking secrets, sibling profiles, and ~/.ssh/~/.aws", () => {
+      const home = makeDir("nous-sandbox-bot-cwd-home");
+      const workProfile = join(home, ".nous-profiles", "work");
+      const botHomeCwd = join(workProfile, "bots", "my-bot");
+      const workSecrets = join(workProfile, "secrets");
+      const siblingProfile = join(home, ".nous-profiles", "home");
+      const siblingBot = join(siblingProfile, "bots", "other-bot");
+      for (const d of [botHomeCwd, workSecrets, siblingBot]) {
+        mkdirSync(d, { recursive: true });
+      }
+
+      // 1. Bot cwd inside ~/.nous-profiles/<p>/bots/<bot> via `cwd` OR `allowWriteDirs` is automatically carved out
+      const viaAllowWrite = resolveSandboxFilesystemConfig(
+        {
+          allowWriteDirs: [botHomeCwd],
+        },
+        home,
+      );
+      expect(viaAllowWrite.allowRead).toContain(botHomeCwd);
+      expect(viaAllowWrite.allowRead).not.toContain(workSecrets);
+      expect(viaAllowWrite.allowRead).not.toContain(siblingProfile);
+      expect(viaAllowWrite.allowRead).not.toContain(siblingBot);
+      expect(viaAllowWrite.denyRead).toContain(join(home, ".nous-profiles"));
+      expect(viaAllowWrite.denyRead).toContain(workSecrets);
+      expect(viaAllowWrite.denyWrite).toContain(workSecrets);
+      expect(viaAllowWrite.denyRead).toContain(join(home, ".ssh"));
+      expect(viaAllowWrite.denyRead).toContain(join(home, ".aws"));
+      expect(viaAllowWrite.denyRead).toContain(join(home, ".gnupg"));
+      expect(viaAllowWrite.denyRead).toContain(join(home, ".kube"));
+      expect(viaAllowWrite.denyRead).toContain(join(home, ".docker"));
+      expect(viaAllowWrite.denyRead).toContain(join(home, ".npmrc"));
+      expect(viaAllowWrite.denyRead).toContain(join(home, ".netrc"));
+      expect(viaAllowWrite.denyRead).toContain(join(home, ".pypirc"));
+
+      // 2. Read-only turn where `cwd` is under ~/.nous-profiles/<p>/bots/<bot> even when `allowWriteDirs` is empty
+      const viaCwdOnly = resolveSandboxFilesystemConfig(
+        {
+          cwd: botHomeCwd,
+          allowWriteDirs: [],
+        },
+        home,
+      );
+      expect(viaCwdOnly.allowRead).toContain(botHomeCwd);
+      expect(viaCwdOnly.denyRead).toContain(workSecrets);
+      expect(viaCwdOnly.denyWrite).toContain(workSecrets);
+      expect(viaCwdOnly.denyRead).toContain(join(home, ".nous-profiles"));
+
+      // 3. Adversarial sensitive `cwd` or `allowWriteDirs` MUST NEVER be carved out into `allowRead`
+      for (const badPath of [
+        home,
+        join(home, ".ssh"),
+        join(home, ".aws"),
+        join(home, ".gnupg"),
+        join(home, ".kube"),
+        join(home, ".docker"),
+        join(home, ".npmrc"),
+        join(home, ".netrc"),
+        join(home, ".pypirc"),
+        join(home, ".nous"),
+        join(home, ".nous", "secrets"),
+        join(home, ".nous-profiles"),
+        workProfile,
+        workSecrets,
+      ]) {
+        const res = resolveSandboxFilesystemConfig(
+          {
+            cwd: badPath,
+            allowWriteDirs: [badPath],
+          },
+          home,
+        );
+        expect(res.allowRead, `must refuse carve-out for ${badPath}`).toEqual([]);
+      }
+
+      // 4. Symlinks planted inside ~/.nous-profiles/<p>/bots/<bot> targeting secrets, ~/.ssh, profile root,
+      //    homeDir, or a sibling profile MUST be rejected across cwd, allowWriteDirs, and allowReadDirs
+      if (process.platform !== "win32") {
+        const sshDir = join(home, ".ssh");
+        mkdirSync(sshDir, { recursive: true });
+        const linkSecrets = join(botHomeCwd, "link-secrets");
+        const linkSsh = join(botHomeCwd, "link-ssh");
+        const linkProfileRoot = join(botHomeCwd, "link-profile-root");
+        const linkHome = join(botHomeCwd, "link-home");
+        const linkSibling = join(botHomeCwd, "link-sibling");
+        symlinkSync(workSecrets, linkSecrets);
+        symlinkSync(sshDir, linkSsh);
+        symlinkSync(workProfile, linkProfileRoot);
+        symlinkSync(home, linkHome);
+        symlinkSync(siblingBot, linkSibling);
+
+        for (const evilLink of [linkSecrets, linkSsh, linkProfileRoot, linkHome, linkSibling]) {
+          const viaCwd = resolveSandboxFilesystemConfig({ cwd: evilLink, allowWriteDirs: [] }, home);
+          const viaWrite = resolveSandboxFilesystemConfig({ allowWriteDirs: [evilLink] }, home);
+          const viaRead = resolveSandboxFilesystemConfig(
+            { allowWriteDirs: [], allowReadDirs: [evilLink] },
+            home,
+          );
+          expect(viaCwd.allowRead, `cwd symlink blocked: ${evilLink}`).toEqual([]);
+          expect(viaWrite.allowRead, `allowWriteDirs symlink blocked: ${evilLink}`).toEqual([]);
+          expect(viaRead.allowRead, `allowReadDirs symlink blocked: ${evilLink}`).toEqual([]);
+        }
+      }
+
+      // 5. prepareSandboxedCommand writes clean settings JSON with bot cwd carve-out & trimmed allowedDomains when sandbox is available
+      const prepared = prepareSandboxedCommand(process.execPath, ["-e", "1"], {
+        cwd: botHomeCwd,
+        allowWriteDirs: [botHomeCwd],
+        allowedDomains: [" api.openai.com ", "localhost", "api.openai.com", ""],
+      });
+      try {
+        if (prepared.sandboxed) {
+          const settingsIdx = prepared.args.indexOf("--settings");
+          expect(settingsIdx).toBeGreaterThan(-1);
+          const settingsJson = JSON.parse(readFileSync(prepared.args[settingsIdx + 1]!, "utf-8")) as {
+            filesystem: { allowRead?: string[]; denyRead: string[]; denyWrite: string[] };
+            network: { allowedDomains: string[] };
+          };
+          expect(settingsJson.network.allowedDomains).toEqual(["api.openai.com", "localhost"]);
+          expect(settingsJson.filesystem.denyRead).toContain(join(homedir(), ".ssh"));
+          expect(settingsJson.filesystem.denyRead).toContain(join(homedir(), ".aws"));
+        }
+      } finally {
+        prepared.cleanup();
+      }
     });
 
     it("killProcessTree kills surviving PGID grandchildren ignoring SIGTERM even after group leader exits", async () => {

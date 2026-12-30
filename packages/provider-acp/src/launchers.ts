@@ -301,6 +301,39 @@ export function buildAgyAcpLaunchConfig(opts: AgyAcpLauncherOptions = {}): AcpSe
 export const createAgyAcpLauncherConfig = buildAgyAcpLaunchConfig;
 
 /**
+ * Default Codex CLI config override injected whenever Nous enforces permissions (non-bypass
+ * or `suppressCliBypass`), preventing Codex's built-in Guardian auto-reviewer from silently
+ * approving writes without sending `session/request_permission` to Nous.
+ */
+export const CODEX_USER_APPROVALS_REVIEWER_ARGS = ["-c", 'approvals_reviewer="user"'] as const;
+
+/**
+ * Returns true if `args` already explicitly configures Codex's `approvals_reviewer` setting
+ * via `-c` / `--config`.
+ */
+export function hasCodexApprovalsReviewerOverride(args: readonly string[]): boolean {
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]!;
+    if ((arg === "-c" || arg === "--config") && i + 1 < args.length) {
+      const next = args[i + 1]!.trim();
+      if (/^approvals_reviewer\s*=/i.test(next)) {
+        return true;
+      }
+      i += 1;
+      continue;
+    }
+    const trimmed = arg.trim();
+    if (/^(?:-c|--config)=approvals_reviewer\s*=/i.test(trimmed)) {
+      return true;
+    }
+    if (/^-capprovals_reviewer\s*=/i.test(trimmed)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
  * Builds an ACP launch config for Codex (`codex-acp`).
  */
 export function buildCodexAcpLaunchConfig(
@@ -313,6 +346,9 @@ export function buildCodexAcpLaunchConfig(
   const codexHome = opts.extraEnv?.CODEX_HOME
     ? resolve(opts.extraEnv.CODEX_HOME)
     : resolve(homedir(), ".codex");
+  const cliNonBypassArgs = hasCodexApprovalsReviewerOverride(args)
+    ? undefined
+    : [...CODEX_USER_APPROVALS_REVIEWER_ARGS];
   return {
     id: opts.id ?? "codex-acp",
     command: resolved.command,
@@ -323,6 +359,7 @@ export function buildCodexAcpLaunchConfig(
     sandboxAllowReadDirs: [codexHome],
     ...(opts.acpPermissionPolicy ? { acpPermissionPolicy: opts.acpPermissionPolicy } : {}),
     ...(extractedBypassArgs.length > 0 ? { cliBypassArgs: extractedBypassArgs } : {}),
+    ...(cliNonBypassArgs ? { cliNonBypassArgs } : {}),
     initializeTimeoutMs: opts.initializeTimeoutMs ?? 35_000,
     ...(opts.setupRpcTimeoutMs !== undefined ? { setupRpcTimeoutMs: opts.setupRpcTimeoutMs } : {}),
     ...(opts.setupRpcColdStartRetries !== undefined
@@ -506,8 +543,8 @@ export function buildPiAcpLaunchConfig(
     allowlistEnvKeys: opts.allowlistEnvKeys ?? DEFAULT_PI_ENV_ALLOWLIST,
     extraEnv: {
       PI_SKIP_VERSION_CHECK: "1",
-      PI_CODING_AGENT_DIR: piAgentDir,
       ...(opts.extraEnv ?? {}),
+      PI_CODING_AGENT_DIR: piAgentDir,
     },
     sandboxAllowWriteDirs: [piAgentDir],
     sandboxAllowReadDirs: [piAgentDir],
@@ -730,6 +767,13 @@ function normalizeCustomProvider(
         ? ["--bypass-permissions"]
         : undefined,
   );
+  const existingCliNonBypass = (cfg as AcpServerLaunchConfig).cliNonBypassArgs ?? [];
+  const mergedCliNonBypass =
+    isCodexProvider &&
+    !hasCodexApprovalsReviewerOverride(args) &&
+    !hasCodexApprovalsReviewerOverride(existingCliNonBypass)
+      ? [...existingCliNonBypass, ...CODEX_USER_APPROVALS_REVIEWER_ARGS]
+      : [...existingCliNonBypass];
 
   for (const wDir of sandboxAllowWriteDirs) {
     pushUniqueDir(sandboxAllowReadDirs, wDir);
@@ -751,6 +795,7 @@ function normalizeCustomProvider(
     ...(additionalReadDirs.length > 0 ? { additionalReadDirs } : {}),
     ...(effectivePolicy ? { acpPermissionPolicy: effectivePolicy } : {}),
     ...(mergedCliBypass.length > 0 ? { cliBypassArgs: mergedCliBypass } : {}),
+    ...(mergedCliNonBypass.length > 0 ? { cliNonBypassArgs: mergedCliNonBypass } : {}),
     initializeTimeoutMs: cfg.initializeTimeoutMs,
     ...(cfg.setupRpcTimeoutMs !== undefined ? { setupRpcTimeoutMs: cfg.setupRpcTimeoutMs } : {}),
     ...(cfg.setupRpcColdStartRetries !== undefined

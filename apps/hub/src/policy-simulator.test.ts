@@ -2,6 +2,8 @@ import { mkdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { WebSocket } from "ws";
+import { generateEd25519KeyPair, signChallenge } from "./auth.js";
 import { HubServer } from "./hub-server.js";
 
 const cleanups: Array<() => Promise<void> | void> = [];
@@ -290,5 +292,219 @@ describe("@nous/hub POST /api/v1/bots/:id/policy/simulate", () => {
       body: JSON.stringify({ toolName: "run_command", sessionId: "sess_missing" }),
     });
     expect(missingSessRes.status).toBe(404);
+  });
+
+  it("enforces node.readOnlyRoots (even under bypass) and merges Node-level approvalRules with Bot-level approvalRules", async () => {
+    const { hub, dir, baseUrl, headers } = await createTestHub();
+    const roDir = join(dir, "immutable-repo");
+    const safeBuildDir = join(dir, "safe-build");
+    mkdirSync(roDir, { recursive: true });
+    mkdirSync(safeBuildDir, { recursive: true });
+
+    // Register a live WS node carrying both `readOnlyRoots` and Node-level `approvalRules`
+    const keyPair = generateEd25519KeyPair();
+    const wsUrl = baseUrl.replace(/^http/, "ws") + "/ws/node";
+    const ws = new WebSocket(wsUrl);
+    cleanups.push(() => {
+      try {
+        ws.terminate();
+      } catch {
+        // ignore
+      }
+    });
+
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("Node WS handshake timeout")), 5000);
+      ws.on("message", (raw) => {
+        const msg = JSON.parse(raw.toString("utf-8")) as {
+          id?: string;
+          method?: string;
+          params?: Record<string, unknown>;
+          result?: { ok?: boolean };
+        };
+        if (msg.method === "node.challenge" && typeof msg.params?.nonce === "string") {
+          const sig = signChallenge(msg.params.nonce, "node-ro-rules", keyPair.privateKeyPem);
+          ws.send(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: "reg-node-ro-rules",
+              priority: "control",
+              method: "node.register",
+              params: {
+                nodeId: "node-ro-rules",
+                name: "RO & Rules Node",
+                platform: "linux",
+                arch: "x64",
+                publicKey: keyPair.publicKeyPem,
+                challengeSignature: sig,
+                capabilities: {
+                  acpProviders: ["codex-acp"],
+                  herdrCore: false,
+                  agentBrowser: false,
+                  osSandbox: "none",
+                  cow: "none",
+                },
+                allowedRoots: [dir],
+                readOnlyRoots: [roDir],
+                approvalRules: {
+                  safeCleanRoots: [safeBuildDir],
+                  protectedBranchPatterns: ["main", "release/*"],
+                  ruleOverrides: {
+                    git_push_feature: "allow_l1",
+                    "hub_tool:nous_worktree_remove": "allow_l1",
+                  },
+                },
+                activeRuns: [],
+                activeBrowserLeases: [],
+              },
+            }),
+          );
+          return;
+        }
+        if (msg.id === "reg-node-ro-rules" && msg.result?.ok) {
+          clearTimeout(timer);
+          resolve();
+        }
+      });
+      ws.on("error", (err) => {
+        clearTimeout(timer);
+        reject(err);
+      });
+    });
+
+    const bypassBot = hub.orchestrator.createBot({
+      name: "RoBypassBot",
+      slug: "ro-bypass-bot",
+      defaultNodeId: "node-ro-rules",
+      defaultProvider: "codex-acp",
+      defaultModel: "gpt-5.4",
+      permissionPolicy: "L1",
+      acpPermissionPolicy: "bypass",
+      homeDir: dir,
+    });
+
+    const autoBot = hub.orchestrator.createBot({
+      name: "NodeRulesBot",
+      slug: "node-rules-bot",
+      defaultNodeId: "node-ro-rules",
+      defaultProvider: "codex-acp",
+      defaultModel: "gpt-5.4",
+      permissionPolicy: "L1",
+      acpPermissionPolicy: "auto_l1",
+      homeDir: dir,
+      approvalRules: {
+        safeCleanRoots: [],
+        protectedBranchPatterns: ["main", "prod/*"],
+        ruleOverrides: {},
+      },
+    });
+
+    // 1. Write tool targeting `readOnlyRoots` is HARD-DENIED even under `bypass`
+    const roWriteRes = await fetch(`${baseUrl}/api/v1/bots/${bypassBot.id}/policy/simulate`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        toolName: "write_file",
+        filePath: join(roDir, "README.md"),
+      }),
+    });
+    expect(roWriteRes.status).toBe(200);
+    const roWrite = (await roWriteRes.json()) as {
+      verdict: string;
+      winningLayer: string;
+      matchedRules: Array<{ layer: string; ruleId: string }>;
+    };
+    expect(roWrite.verdict).toBe("deny");
+    expect(roWrite.winningLayer).toBe("read_only_root");
+    expect(roWrite.matchedRules.some((r) => r.ruleId === "read_only_root")).toBe(true);
+
+    // 2. Mutating shell command targeting `readOnlyRoots` is HARD-DENIED even under `bypass`
+    const roCmdRes = await fetch(`${baseUrl}/api/v1/bots/${bypassBot.id}/policy/simulate`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        toolName: "run_command",
+        command: `rm -rf ${join(roDir, "dist")}`,
+      }),
+    });
+    expect(roCmdRes.status).toBe(200);
+    const roCmd = (await roCmdRes.json()) as { verdict: string; winningLayer: string };
+    expect(roCmd.verdict).toBe("deny");
+    expect(roCmd.winningLayer).toBe("read_only_root");
+
+    // 3. Read-only file tool & read-only shell command inside `readOnlyRoots` remain ALLOWED
+    const roReadRes = await fetch(`${baseUrl}/api/v1/bots/${bypassBot.id}/policy/simulate`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        toolName: "read_file",
+        filePath: join(roDir, "README.md"),
+      }),
+    });
+    expect(roReadRes.status).toBe(200);
+    expect(((await roReadRes.json()) as { verdict: string }).verdict).toBe("allow");
+
+    const roCatRes = await fetch(`${baseUrl}/api/v1/bots/${bypassBot.id}/policy/simulate`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        toolName: "run_command",
+        command: `cat ${join(roDir, "README.md")}`,
+      }),
+    });
+    expect(roCatRes.status).toBe(200);
+    expect(((await roCatRes.json()) as { verdict: string }).verdict).toBe("allow");
+
+    // 4. Node-level `safeCleanRoots` is merged with Bot-level `approvalRules` -> `rm -rf <safeBuildDir>/out` allowed!
+    const safeCleanRes = await fetch(`${baseUrl}/api/v1/bots/${autoBot.id}/policy/simulate`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        toolName: "run_command",
+        command: `rm -rf ${join(safeBuildDir, "out")}`,
+      }),
+    });
+    expect(safeCleanRes.status).toBe(200);
+    expect(((await safeCleanRes.json()) as { verdict: string }).verdict).toBe("allow");
+
+    // 5. Node-level `ruleOverrides` (`git_push_feature: "allow_l1"`) is respected in simulation
+    const nodeOverrideRes = await fetch(`${baseUrl}/api/v1/bots/${autoBot.id}/policy/simulate`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        toolName: "run_command",
+        command: "git push origin feat/demo",
+      }),
+    });
+    expect(nodeOverrideRes.status).toBe(200);
+    const nodeOverride = (await nodeOverrideRes.json()) as {
+      verdict: string;
+      winningLayer: string;
+    };
+    expect(nodeOverride.verdict).toBe("allow");
+    expect(nodeOverride.winningLayer).toBe("approval_rules");
+
+    // 6. Node-level `protectedBranchPatterns` (`release/*`) still triggers Hard L2 `git_push_dangerous`
+    const nodeProtectedRes = await fetch(`${baseUrl}/api/v1/bots/${autoBot.id}/policy/simulate`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        toolName: "run_command",
+        command: "git push origin release/v2",
+      }),
+    });
+    expect(nodeProtectedRes.status).toBe(200);
+    const nodeProtected = (await nodeProtectedRes.json()) as {
+      verdict: string;
+      effectiveLevel: string;
+      matchedRules: Array<{ ruleId: string; riskTier?: string }>;
+    };
+    expect(nodeProtected.verdict).toBe("ask_l2");
+    expect(nodeProtected.effectiveLevel).toBe("L2");
+    expect(
+      nodeProtected.matchedRules.some(
+        (r) => r.ruleId === "git_push_dangerous" && r.riskTier === "hard_l2",
+      ),
+    ).toBe(true);
   });
 });

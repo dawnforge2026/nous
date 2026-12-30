@@ -211,7 +211,22 @@ final class BiometricGuardAndThemeContrastTests: XCTestCase {
             )
         }
 
-        // Typography inks on Light canvas/surface and Dark canvas/cardBackground
+        // Light Mode 4-step elevation ramp: surfaceElevated (#FFFFFF) must be strictly lighter than surface (#F2F2F7),
+        // which must be strictly lighter than surfaceSubtle (#EBEBEF).
+        let lightElevatedLum = NousThemeTokens.relativeLuminance(hex: NousThemeTokens.surfaceElevated.light)
+        let lightSurfaceLum = NousThemeTokens.relativeLuminance(hex: NousThemeTokens.surface.light)
+        let lightSubtleLum = NousThemeTokens.relativeLuminance(hex: NousThemeTokens.surfaceSubtle.light)
+        XCTAssertGreaterThan(
+            lightElevatedLum, lightSurfaceLum,
+            "Light Mode surfaceElevated must be truly elevated (lighter) than surface"
+        )
+        XCTAssertGreaterThan(
+            lightSurfaceLum, lightSubtleLum,
+            "Light Mode surface must be lighter than sunken surfaceSubtle"
+        )
+        XCTAssertEqual(NousThemeTokens.surfaceElevated.light, NousThemeTokens.cardBackground.light)
+
+        // Typography inks on Light canvas/surface/surfaceSubtle and Dark canvas/cardBackground
         let inkTokens: [(String, NousThemeTokens.AdaptiveHex)] = [
             ("inkPrimary", NousThemeTokens.inkPrimary),
             ("inkSecondary", NousThemeTokens.inkSecondary),
@@ -229,6 +244,11 @@ final class BiometricGuardAndThemeContrastTests: XCTestCase {
                 foregroundAlpha: token.lightAlpha,
                 backgroundHex: NousThemeTokens.surface.light
             )
+            let lightSubtle = NousThemeTokens.wcagContrastRatio(
+                foregroundHex: token.light,
+                foregroundAlpha: token.lightAlpha,
+                backgroundHex: NousThemeTokens.surfaceSubtle.light
+            )
             let darkCard = NousThemeTokens.wcagContrastRatio(
                 foregroundHex: token.dark,
                 foregroundAlpha: token.darkAlpha,
@@ -236,6 +256,7 @@ final class BiometricGuardAndThemeContrastTests: XCTestCase {
             )
             XCTAssertGreaterThanOrEqual(lightCanvas, aaMinimum, "\(name) Light on canvas \(lightCanvas) < \(aaMinimum)")
             XCTAssertGreaterThanOrEqual(lightSurface, aaMinimum, "\(name) Light on surface \(lightSurface) < \(aaMinimum)")
+            XCTAssertGreaterThanOrEqual(lightSubtle, aaMinimum, "\(name) Light on surfaceSubtle \(lightSubtle) < \(aaMinimum)")
             XCTAssertGreaterThanOrEqual(darkCard, aaMinimum, "\(name) Dark on cardBackground \(darkCard) < \(aaMinimum)")
         }
 

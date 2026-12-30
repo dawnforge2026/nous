@@ -51,7 +51,8 @@ enum MarkdownBlockCache {
     @MainActor static func blocks(for text: String, bypassCache: Bool) -> [MarkdownBlock] {
         guard !text.isEmpty else { return [] }
         if bypassCache {
-            return MarkdownBlockParser.parse(text)
+            // Bounded block-prefix memoization: completed prefix blocks are never re-parsed from byte 0
+            return StreamingMarkdownBlockCache.shared.blocks(for: text)
         }
         let key = text as NSString
         if let hit = cache.object(forKey: key) {
@@ -70,6 +71,13 @@ private final class HighlightedCodeBox: NSObject {
     }
 }
 
+private final class HighlightedCodeLinesBox: NSObject {
+    let lines: [AttributedString]
+    init(_ lines: [AttributedString]) {
+        self.lines = lines
+    }
+}
+
 enum CodeHighlightCache {
     @MainActor private static let cache: NSCache<NSString, HighlightedCodeBox> = {
         let c = NSCache<NSString, HighlightedCodeBox>()
@@ -78,14 +86,19 @@ enum CodeHighlightCache {
         return c
     }()
 
-    @MainActor static func highlighted(code: String, language: String, fontSize: CGFloat? = nil) -> AttributedString {
-        let sizeKey = fontSize.map { String(format: "%.1f", $0) } ?? "caption"
-        let key = "\(language)\u{0}\(sizeKey)\u{0}\(code)" as NSString
-        if let hit = cache.object(forKey: key) {
-            return hit.attributed
+    @MainActor private static let linesCache: NSCache<NSString, HighlightedCodeLinesBox> = {
+        let c = NSCache<NSString, HighlightedCodeLinesBox>()
+        c.countLimit = 24
+        c.totalCostLimit = 8 * 1024 * 1024
+        return c
+    }()
+
+    private static func attributedString(from tokens: [CodeToken], font: Font) -> AttributedString {
+        guard !tokens.isEmpty else {
+            var space = AttributedString(" ")
+            space.font = font
+            return space
         }
-        let font: Font = fontSize.map { .system(size: $0, design: .monospaced) } ?? .system(.caption, design: .monospaced)
-        let tokens = CodeSyntaxTokenizer.tokenize(code: code, language: language)
         var result = AttributedString()
         for token in tokens {
             var part = AttributedString(token.text)
@@ -104,8 +117,66 @@ enum CodeHighlightCache {
             }
             result.append(part)
         }
+        return result
+    }
+
+    @MainActor private static func scaledMonospacedFont(basePointSize: CGFloat?) -> Font {
+        guard let basePointSize else {
+            return .system(.caption, design: .monospaced)
+        }
+        #if canImport(UIKit)
+        let scaled = UIFontMetrics(forTextStyle: .caption1).scaledValue(for: basePointSize)
+        return .system(size: scaled, design: .monospaced)
+        #else
+        return .system(size: basePointSize, design: .monospaced)
+        #endif
+    }
+
+    @MainActor static func highlighted(code: String, language: String, fontSize: CGFloat? = nil) -> AttributedString {
+        #if canImport(UIKit)
+        let effectiveSize = fontSize.map { UIFontMetrics(forTextStyle: .caption1).scaledValue(for: $0) }
+        #else
+        let effectiveSize = fontSize
+        #endif
+        let sizeKey = effectiveSize.map { String(format: "%.1f", $0) } ?? "caption"
+        let key = "\(language)\u{0}\(sizeKey)\u{0}\(code)" as NSString
+        if let hit = cache.object(forKey: key) {
+            return hit.attributed
+        }
+        let font = scaledMonospacedFont(basePointSize: fontSize)
+        let tokens = CodeSyntaxTokenizer.tokenize(code: code, language: language)
+        let result = attributedString(from: tokens, font: font)
         cache.setObject(HighlightedCodeBox(result), forKey: key, cost: code.utf8.count)
         return result
+    }
+
+    /// Tokenizes a whole code document ONCE and returns cached per-line `AttributedString`s,
+    /// preserving multi-line block comments/strings without thrashing the 256-entry snippet cache.
+    @MainActor static func highlightedLines(code: String, language: String, fontSize: CGFloat? = nil) -> [AttributedString] {
+        #if canImport(UIKit)
+        let effectiveSize = fontSize.map { UIFontMetrics(forTextStyle: .caption1).scaledValue(for: $0) }
+        #else
+        let effectiveSize = fontSize
+        #endif
+        let sizeKey = effectiveSize.map { String(format: "%.1f", $0) } ?? "caption"
+        let key = "\(language)\u{0}\(sizeKey)\u{0}\(code.utf8.count)\u{0}\(fnv1a64(code))" as NSString
+        if let hit = linesCache.object(forKey: key) {
+            return hit.lines
+        }
+        let font = scaledMonospacedFont(basePointSize: fontSize)
+        let tokenizedLines = CodeSyntaxTokenizer.tokenizeLines(code: code, language: language)
+        let rendered = tokenizedLines.map { attributedString(from: $0, font: font) }
+        linesCache.setObject(HighlightedCodeLinesBox(rendered), forKey: key, cost: max(1024, code.utf8.count * 2))
+        return rendered
+    }
+
+    nonisolated static func fnv1a64(_ text: String) -> UInt64 {
+        var hash: UInt64 = 14_695_981_039_346_656_037
+        for byte in text.utf8 {
+            hash ^= UInt64(byte)
+            hash &*= 1_099_511_628_211
+        }
+        return hash
     }
 }
 
@@ -416,11 +487,18 @@ struct MarkdownContentView: View, Equatable {
         .padding(.bottom, bottomPad)
     }
 
-    private func renderNestedBlocks(_ nested: [MarkdownBlock], inQuote: Bool) -> AnyView {
-        AnyView(
-            VStack(alignment: .leading, spacing: inQuote ? 6 : 8) {
-                renderBlocks(nested, inQuote: inQuote, attachTopLevelAnchors: false)
-            }
+    @ViewBuilder
+    private func renderNestedBlocks(_ nested: [MarkdownBlock], inQuote: Bool) -> some View {
+        MarkdownNestedBlocksView(
+            blocks: nested,
+            store: store,
+            density: density,
+            isStreaming: isStreaming,
+            fontScale: fontScale,
+            highlightQuery: highlightQuery,
+            inQuote: inQuote,
+            streamingIncompleteMermaidSource: streamingIncompleteMermaidSource,
+            streamingIncompleteSvgSource: streamingIncompleteSvgSource
         )
     }
 
@@ -502,6 +580,231 @@ private struct OptionalAnchorIdModifier: ViewModifier {
         } else {
             content
         }
+    }
+}
+
+/// Concrete recursive `@ViewBuilder` container for nested Markdown blocks (blockquotes, callouts,
+/// `<details>`, and nested list items) replacing `AnyView` type erasure to preserve SwiftUI structural identity.
+private struct MarkdownNestedBlocksView: View {
+    let blocks: [MarkdownBlock]
+    let store: MultiHubStore?
+    let density: MarkdownDensity
+    let isStreaming: Bool
+    let fontScale: CGFloat
+    let highlightQuery: String
+    let inQuote: Bool
+    let streamingIncompleteMermaidSource: String?
+    let streamingIncompleteSvgSource: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: inQuote ? 6 : 8) {
+            ForEach(blocks) { block in
+                nestedBlockView(block)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func nestedBlockView(_ block: MarkdownBlock) -> some View {
+        switch block.kind {
+        case .heading(let level, let content):
+            let style = InlineTypographySpec.heading(level: level, density: density, fontScale: fontScale)
+            MarkdownInlineRenderer.render(content, style: style, highlightQuery: highlightQuery)
+                .foregroundStyle(level == 6 ? NousTheme.inkSecondary : NousTheme.inkPrimary)
+                .fixedSize(horizontal: false, vertical: true)
+                .textSelection(.enabled)
+
+        case .paragraph(let content):
+            let style: InlineTypographySpec = inQuote
+                ? .quote(density: density, fontScale: fontScale)
+                : .body(density: density, fontScale: fontScale)
+            let spacing: CGFloat = inQuote
+                ? (density == .document ? 5 : 3)
+                : (density == .document ? 6 : (density == .regular ? 5 : 3))
+            MarkdownInlineRenderer.render(content, style: style, highlightQuery: highlightQuery)
+                .foregroundStyle(inQuote ? NousTheme.inkSecondary : NousTheme.inkPrimary)
+                .lineSpacing(spacing)
+                .fixedSize(horizontal: false, vertical: true)
+                .textSelection(.enabled)
+
+        case .list(let items):
+            let listSpacing: CGFloat = switch density {
+            case .document: 8
+            case .regular: 6
+            case .compact: 4
+            }
+            VStack(alignment: .leading, spacing: listSpacing) {
+                ForEach(items) { item in
+                    nestedListItemView(item)
+                }
+            }
+
+        case .blockquote, .blockquoteBlocks:
+            if let childBlocks = block.kind.resolvedBlockquoteBlocks {
+                HStack(alignment: .top, spacing: 10) {
+                    RoundedRectangle(cornerRadius: 2)
+                        .fill(NousTheme.accent.opacity(0.65))
+                        .frame(width: 3)
+                    MarkdownNestedBlocksView(
+                        blocks: childBlocks,
+                        store: store,
+                        density: density,
+                        isStreaming: isStreaming,
+                        fontScale: fontScale,
+                        highlightQuery: highlightQuery,
+                        inQuote: true,
+                        streamingIncompleteMermaidSource: streamingIncompleteMermaidSource,
+                        streamingIncompleteSvgSource: streamingIncompleteSvgSource
+                    )
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .padding(.vertical, density == .document ? 9 : 7)
+                .padding(.horizontal, density == .document ? 12 : 10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(NousTheme.surface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            }
+
+        case .callout(let kind, let childBlocks):
+            MarkdownCalloutCard(kind: kind) {
+                MarkdownNestedBlocksView(
+                    blocks: childBlocks,
+                    store: store,
+                    density: density,
+                    isStreaming: isStreaming,
+                    fontScale: fontScale,
+                    highlightQuery: highlightQuery,
+                    inQuote: false,
+                    streamingIncompleteMermaidSource: streamingIncompleteMermaidSource,
+                    streamingIncompleteSvgSource: streamingIncompleteSvgSource
+                )
+            }
+
+        case .thematicBreak:
+            Divider()
+                .overlay(NousTheme.strongHairline)
+                .padding(.vertical, density == .document ? 8 : 4)
+
+        case .table(let headers, let alignments, let rows):
+            MarkdownTableCard(
+                headers: headers,
+                alignments: alignments,
+                rows: rows,
+                highlightQuery: highlightQuery
+            )
+
+        case .codeBlock(let language, let code):
+            if MermaidDiagramHelper.isMermaidLanguage(language) {
+                let normalized = MermaidDiagramHelper.normalizeSource(code)
+                let isIncomplete = isStreaming
+                    && streamingIncompleteMermaidSource != nil
+                    && normalized == streamingIncompleteMermaidSource
+                MermaidDiagramCard(
+                    code: code,
+                    isStreaming: isStreaming,
+                    streamingIncomplete: isIncomplete
+                )
+            } else if SvgDiagramHelper.isSvgCodeBlock(language: language, code: code) {
+                let normalized = SvgDiagramHelper.normalizeSource(code)
+                let isIncomplete = isStreaming
+                    && streamingIncompleteSvgSource != nil
+                    && normalized == streamingIncompleteSvgSource
+                SvgDiagramCard(
+                    code: code,
+                    isStreaming: isStreaming,
+                    streamingIncomplete: isIncomplete
+                )
+            } else {
+                SyntaxCodeBlockCard(language: language, code: code)
+            }
+
+        case .inlineVisual(let title, let html):
+            InlineVisualCardView(
+                title: title,
+                html: html,
+                isStreaming: isStreaming
+            )
+
+        case .details(let summary, let innerBlocks):
+            MarkdownDetailsDisclosure(summary: summary) {
+                MarkdownNestedBlocksView(
+                    blocks: innerBlocks,
+                    store: store,
+                    density: density,
+                    isStreaming: isStreaming,
+                    fontScale: fontScale,
+                    highlightQuery: highlightQuery,
+                    inQuote: false,
+                    streamingIncompleteMermaidSource: streamingIncompleteMermaidSource,
+                    streamingIncompleteSvgSource: streamingIncompleteSvgSource
+                )
+            }
+
+        case .outboundDraft(let draft):
+            OutboundDraftCard(draft: draft)
+        }
+    }
+
+    private func nestedListItemView(_ item: MarkdownListItem) -> some View {
+        let isCompleted = (item.isChecked == true)
+        let style: InlineTypographySpec = inQuote
+            ? .quote(density: density, fontScale: fontScale)
+            : .body(density: density, fontScale: fontScale)
+        let lineSpace: CGFloat = switch density {
+        case .document: 5
+        case .regular: 4
+        case .compact: 2.5
+        }
+
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                if let checked = item.isChecked {
+                    Image(systemName: checked ? "checkmark.square.fill" : "square")
+                        .font(.subheadline)
+                        .foregroundStyle(checked ? NousTheme.ok.opacity(0.85) : NousTheme.inkTertiary)
+                        .frame(width: 18, alignment: .leading)
+                } else {
+                    Text(item.marker)
+                        .font(
+                            item.isOrdered
+                                ? .subheadline.monospacedDigit().weight(.medium)
+                                : (density == .compact ? .subheadline.weight(.semibold) : .body.weight(.semibold))
+                        )
+                        .foregroundStyle(NousTheme.accent)
+                        .frame(minWidth: item.isOrdered ? 20 : 12, alignment: .leading)
+                }
+                MarkdownInlineRenderer.render(
+                    item.text,
+                    style: style,
+                    muted: isCompleted,
+                    highlightQuery: highlightQuery
+                )
+                .foregroundStyle(
+                    isCompleted
+                        ? NousTheme.inkMuted
+                        : (inQuote ? NousTheme.inkSecondary : NousTheme.inkPrimary)
+                )
+                .strikethrough(isCompleted, color: NousTheme.inkMuted.opacity(0.65))
+                .lineSpacing(lineSpace)
+                .fixedSize(horizontal: false, vertical: true)
+                .textSelection(.enabled)
+            }
+
+            if !item.nestedBlocks.isEmpty {
+                MarkdownNestedBlocksView(
+                    blocks: item.nestedBlocks,
+                    store: store,
+                    density: density,
+                    isStreaming: isStreaming,
+                    fontScale: fontScale,
+                    highlightQuery: highlightQuery,
+                    inQuote: inQuote,
+                    streamingIncompleteMermaidSource: streamingIncompleteMermaidSource,
+                    streamingIncompleteSvgSource: streamingIncompleteSvgSource
+                )
+                .padding(.leading, 20)
+            }
+        }
+        .padding(.leading, CGFloat(item.indentLevel) * 14)
     }
 }
 
@@ -596,28 +899,71 @@ private struct InlineTypographySpec {
     let baseFont: Font
     let basePointSize: CGFloat
     let baseWeight: Font.Weight
+    let styleKey: String
+
+    init(baseFont: Font, basePointSize: CGFloat, baseWeight: Font.Weight, styleKey: String? = nil) {
+        self.baseFont = baseFont
+        self.basePointSize = basePointSize
+        self.baseWeight = baseWeight
+        self.styleKey = styleKey ?? "\(String(format: "%.1f", basePointSize))-\(Self.weightTag(baseWeight))"
+    }
+
+    private static func weightTag(_ weight: Font.Weight) -> String {
+        switch weight {
+        case .bold: return "b"
+        case .semibold: return "sb"
+        case .medium: return "m"
+        default: return "r"
+        }
+    }
 
     var codePointSize: CGFloat {
         max(10, round(basePointSize * 0.85 * 2) / 2)
     }
 
     func codeFont(bold: Bool, italic: Bool) -> Font {
-        var font = Font.system(
-            size: codePointSize,
-            weight: bold ? .bold : (baseWeight == .bold ? .semibold : .regular),
-            design: .monospaced
-        )
+        let weight: Font.Weight = bold ? .bold : (baseWeight == .bold ? .semibold : .regular)
+        #if canImport(UIKit)
+        let scaledSize = UIFontMetrics(forTextStyle: .body).scaledValue(for: codePointSize)
+        var font = Font.system(size: scaledSize, weight: weight, design: .monospaced)
+        #else
+        var font = Font.system(.callout, design: .monospaced).weight(weight)
+        #endif
         if italic {
             font = font.italic()
         }
         return font
     }
 
+    private static func dynamicDocumentFont(
+        basePoints: CGFloat,
+        textStyle: Font.TextStyle,
+        weight: Font.Weight = .regular
+    ) -> (font: Font, scaledPoints: CGFloat) {
+        #if canImport(UIKit)
+        let uiStyle: UIFont.TextStyle = switch textStyle {
+        case .title: .title1
+        case .title2: .title2
+        case .title3: .title3
+        case .headline: .headline
+        case .subheadline: .subheadline
+        case .footnote: .footnote
+        case .caption: .caption1
+        default: .body
+        }
+        let scaled = UIFontMetrics(forTextStyle: uiStyle).scaledValue(for: basePoints)
+        return (.system(size: scaled, weight: weight), scaled)
+        #else
+        return (.system(textStyle).weight(weight), basePoints)
+        #endif
+    }
+
     static func body(density: MarkdownDensity, fontScale: CGFloat = 1.0) -> InlineTypographySpec {
         switch density {
         case .document:
             let pt = max(13, round(16 * fontScale * 2) / 2)
-            return InlineTypographySpec(baseFont: .system(size: pt), basePointSize: pt, baseWeight: .regular)
+            let resolved = dynamicDocumentFont(basePoints: pt, textStyle: .body)
+            return InlineTypographySpec(baseFont: resolved.font, basePointSize: resolved.scaledPoints, baseWeight: .regular)
         case .regular:
             return InlineTypographySpec(baseFont: .body, basePointSize: 16, baseWeight: .regular)
         case .compact:
@@ -629,7 +975,8 @@ private struct InlineTypographySpec {
         switch density {
         case .document:
             let pt = max(12.5, round(15 * fontScale * 2) / 2)
-            return InlineTypographySpec(baseFont: .system(size: pt), basePointSize: pt, baseWeight: .regular)
+            let resolved = dynamicDocumentFont(basePoints: pt, textStyle: .subheadline)
+            return InlineTypographySpec(baseFont: resolved.font, basePointSize: resolved.scaledPoints, baseWeight: .regular)
         case .regular:
             return InlineTypographySpec(baseFont: .subheadline, basePointSize: 14.5, baseWeight: .regular)
         case .compact:
@@ -651,22 +998,28 @@ private struct InlineTypographySpec {
             switch level {
             case 1:
                 let pt = round(24 * scale)
-                return InlineTypographySpec(baseFont: .system(size: pt, weight: .bold), basePointSize: pt, baseWeight: .bold)
+                let resolved = dynamicDocumentFont(basePoints: pt, textStyle: .title2, weight: .bold)
+                return InlineTypographySpec(baseFont: resolved.font, basePointSize: resolved.scaledPoints, baseWeight: .bold)
             case 2:
                 let pt = round(20 * scale)
-                return InlineTypographySpec(baseFont: .system(size: pt, weight: .semibold), basePointSize: pt, baseWeight: .semibold)
+                let resolved = dynamicDocumentFont(basePoints: pt, textStyle: .title3, weight: .semibold)
+                return InlineTypographySpec(baseFont: resolved.font, basePointSize: resolved.scaledPoints, baseWeight: .semibold)
             case 3:
                 let pt = round(17.5 * scale)
-                return InlineTypographySpec(baseFont: .system(size: pt, weight: .semibold), basePointSize: pt, baseWeight: .semibold)
+                let resolved = dynamicDocumentFont(basePoints: pt, textStyle: .headline, weight: .semibold)
+                return InlineTypographySpec(baseFont: resolved.font, basePointSize: resolved.scaledPoints, baseWeight: .semibold)
             case 4:
                 let pt = round(16 * scale)
-                return InlineTypographySpec(baseFont: .system(size: pt, weight: .semibold), basePointSize: pt, baseWeight: .semibold)
+                let resolved = dynamicDocumentFont(basePoints: pt, textStyle: .subheadline, weight: .semibold)
+                return InlineTypographySpec(baseFont: resolved.font, basePointSize: resolved.scaledPoints, baseWeight: .semibold)
             case 5:
                 let pt = round(14.5 * scale)
-                return InlineTypographySpec(baseFont: .system(size: pt, weight: .semibold), basePointSize: pt, baseWeight: .semibold)
+                let resolved = dynamicDocumentFont(basePoints: pt, textStyle: .footnote, weight: .semibold)
+                return InlineTypographySpec(baseFont: resolved.font, basePointSize: resolved.scaledPoints, baseWeight: .semibold)
             default:
                 let pt = round(13.5 * scale)
-                return InlineTypographySpec(baseFont: .system(size: pt, weight: .semibold), basePointSize: pt, baseWeight: .semibold)
+                let resolved = dynamicDocumentFont(basePoints: pt, textStyle: .caption, weight: .semibold)
+                return InlineTypographySpec(baseFont: resolved.font, basePointSize: resolved.scaledPoints, baseWeight: .semibold)
             }
         }
         let compactDelta: CGFloat = density == .compact ? -2 : 0
@@ -711,6 +1064,16 @@ private struct InlineTypographySpec {
     }
 }
 
+private final class InlineAttributedCacheBox: NSObject {
+    let sourceText: String
+    let attributed: AttributedString
+
+    init(sourceText: String, attributed: AttributedString) {
+        self.sourceText = sourceText
+        self.attributed = attributed
+    }
+}
+
 private enum MarkdownInlineRenderer {
     /// Stronger Light Mode inline-code pill contrast so pills stay clearly legible on pure white surfaces.
     private static let inlineCodeBg = NousTheme.adaptive(
@@ -730,12 +1093,26 @@ private enum MarkdownInlineRenderer {
         types: NSTextCheckingResult.CheckingType.link.rawValue
     )
 
-    static func render(
+    @MainActor private static let attributedCache: NSCache<NSString, InlineAttributedCacheBox> = {
+        let c = NSCache<NSString, InlineAttributedCacheBox>()
+        c.countLimit = 512
+        c.totalCostLimit = 4 * 1024 * 1024
+        return c
+    }()
+
+    @MainActor static func render(
         _ raw: String,
         style: InlineTypographySpec,
         muted: Bool = false,
         highlightQuery: String = ""
     ) -> Text {
+        let cleanQuery = highlightQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        let contentHash = CodeHighlightCache.fnv1a64(raw)
+        let cacheKey = "\(style.styleKey)|\(muted ? 1 : 0)|\(cleanQuery)|\(raw.utf8.count)|\(contentHash)" as NSString
+        if let hit = attributedCache.object(forKey: cacheKey), hit.sourceText == raw {
+            return Text(hit.attributed)
+        }
+
         let segments = splitMarkSegments(raw)
         var combined = AttributedString()
         for seg in segments {
@@ -745,10 +1122,14 @@ private enum MarkdownInlineRenderer {
             }
             combined.append(part)
         }
-        let cleanQuery = highlightQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         if !cleanQuery.isEmpty {
             applySearchHighlights(query: cleanQuery, in: &combined)
         }
+        attributedCache.setObject(
+            InlineAttributedCacheBox(sourceText: raw, attributed: combined),
+            forKey: cacheKey,
+            cost: max(64, raw.utf8.count * 2)
+        )
         return Text(combined)
     }
 
@@ -1287,7 +1668,7 @@ struct SyntaxCodeBlockCard: View {
                 if language.lowercased() == "mermaid" {
                     HStack(spacing: 4) {
                         Image(systemName: "point.3.connected.trianglepath.dotted")
-                            .font(.system(size: 10, weight: .semibold))
+                            .font(.caption2.weight(.semibold))
                         Text(L10n.t("Mermaid Diagram", "Mermaid 图表"))
                             .font(.caption2.weight(.semibold))
                     }

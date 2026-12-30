@@ -1,12 +1,10 @@
-import { memo, useCallback, useMemo, useRef, useState } from "react";
+import { lazy, memo, Suspense, useCallback, useMemo, useRef, useState } from "react";
 import { Upload } from "lucide-react";
 import type { RolloverChainGeneration } from "../lib/api.js";
 import { dispatchOpenTemplateManager } from "../lib/prompt-templates.js";
 import { useResolvedLinkContext } from "../lib/link-policy.js";
-import {
-  QuickKnowledgeCaptureModal,
-  type QuickKnowledgeCapturePrefill,
-} from "./QuickKnowledgeCaptureModal.js";
+import type { QuickKnowledgeCapturePrefill } from "./QuickKnowledgeCaptureModal.js";
+const QuickKnowledgeCaptureModal = lazy(() => import("./QuickKnowledgeCaptureModal.js").then((m) => ({ default: m.QuickKnowledgeCaptureModal })));
 import { useParentSessionRaces } from "./race/race-events.js";
 import { SessionPlanBar } from "./SessionPlanBar.js";
 import {
@@ -482,14 +480,11 @@ function ConversationStageInner({
         onConfirm={actions.handleConfirmRollbackOnly}
       />
 
-      <QuickKnowledgeCaptureModal
-        open={Boolean(capturePrefill)}
-        hubUrl={hubUrl}
-        prefill={capturePrefill}
-        bots={bots}
-        onClose={handleCloseCaptureModal}
-        onSaved={onRefresh}
-      />
+      {capturePrefill && (
+        <Suspense fallback={null}>
+          <QuickKnowledgeCaptureModal open={true} hubUrl={hubUrl} prefill={capturePrefill} bots={bots} onClose={handleCloseCaptureModal} onSaved={onRefresh} />
+        </Suspense>
+      )}
     </div>
   );
 }

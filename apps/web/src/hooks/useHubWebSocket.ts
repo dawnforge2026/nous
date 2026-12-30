@@ -24,7 +24,7 @@ import {
   type SidebarSection,
   type UiWsRefreshScope,
 } from "../lib/app-routing.js";
-import { createRafDeltaBatcher } from "../lib/chat-stream.js";
+import { createRafDeltaBatcher } from "../lib/raf-delta-batcher.js";
 import { isSessionTurnActive } from "../lib/rollback-ux.js";
 import {
   clearSessionLaneUnseen,

@@ -14,11 +14,21 @@ function resolveManualChunk(id: string): string | undefined {
   if (/\/node_modules\/(?:\.pnpm\/[^/]+\/node_modules\/)?(?:@uiw\/react-codemirror|@codemirror\/|@lezer\/|codemirror\/)/.test(normalized)) {
     return "vendor-codemirror";
   }
-  if (/\/node_modules\/(?:\.pnpm\/[^/]+\/node_modules\/)?@git-diff-view\//.test(normalized)) {
+  if (
+    /\/node_modules\/(?:\.pnpm\/[^/]+\/node_modules\/)?@git-diff-view\//.test(normalized) ||
+    /\/lowlight\/lib\/all\.js$/.test(normalized)
+  ) {
     return "vendor-diff";
   }
   if (
-    /\/node_modules\/(?:\.pnpm\/[^/]+\/node_modules\/)?(?:react-markdown|remark-|rehype-|highlight\.js|lowlight|unified|mdast-|hast-|micromark|unist-|vfile|property-information|comma-separated-tokens|space-separated-tokens|devlop|decode-named-character-reference|character-entities)/.test(
+    /\/lowlight\/lib\/(?:index|common)\.js$/.test(normalized) ||
+    /\/highlight\.js\/lib\/core\.js$/.test(normalized) ||
+    /\/node_modules\/(?:\.pnpm\/[^/]+\/node_modules\/)?devlop\//.test(normalized)
+  ) {
+    return "vendor-hljs-core";
+  }
+  if (
+    /\/node_modules\/(?:\.pnpm\/[^/]+\/node_modules\/)?(?:react-markdown|remark-|rehype-|unified|mdast-|hast-|micromark|unist-|vfile|property-information|comma-separated-tokens|space-separated-tokens|decode-named-character-reference|character-entities)/.test(
       normalized,
     )
   ) {

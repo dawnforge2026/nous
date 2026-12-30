@@ -87,7 +87,7 @@ struct SessionInspectorSheetView: View {
 
     private var metrics: SessionUsageMetrics? {
         guard let s = session else { return nil }
-        return SessionUsageMetrics(session: s, catalogContextWindowTokens: catalogContextWindow)
+        return store.effectiveSessionMetrics(for: s, catalogContextWindowTokens: catalogContextWindow)
     }
 
     private func buildLocalExportedMarkdown() -> String {
@@ -704,7 +704,7 @@ struct SessionInspectorSheetView: View {
                     sessionMetricTile(
                         icon: "list.number",
                         label: L10n.t("Steps", "执行步数"),
-                        value: "\(session.stepCount)"
+                        value: "\(store.effectiveStepCount(for: session))"
                     )
                 }
             }

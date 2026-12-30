@@ -31,19 +31,21 @@ public enum NousThemeTokens {
     public static let delegationButtonBg = AdaptiveHex(light: 0x7C3AED, dark: 0x6D28D9)
     public static let dangerButtonFill = AdaptiveHex(light: 0xB91C1C, dark: 0xDC2626)
 
-    // Surfaces
+    // Surfaces (True 4-Step Elevation Ramp in Light & Dark Modes)
+    // Light: surfaceSubtle (#EBEBEF) < surface (#F2F2F7) < surfaceElevated/cardBackground (#FFFFFF)
+    // Dark:  canvas (#0E0F12) < surface (#131519) < surfaceElevated/cardBackground (#181A20) < surfaceSubtle (#1E2128)
     public static let canvas = AdaptiveHex(light: 0xFFFFFF, dark: 0x0E0F12)
-    public static let surface = AdaptiveHex(light: 0xF7F7F8, dark: 0x131519)
-    public static let surfaceElevated = AdaptiveHex(light: 0xF3F3F5, dark: 0x181A20)
-    public static let surfaceSubtle = AdaptiveHex(light: 0xF4F4F6, dark: 0x1E2128)
+    public static let surface = AdaptiveHex(light: 0xF2F2F7, dark: 0x131519)
+    public static let surfaceElevated = AdaptiveHex(light: 0xFFFFFF, dark: 0x181A20)
+    public static let surfaceSubtle = AdaptiveHex(light: 0xEBEBEF, dark: 0x1E2128)
     public static let cardBackground = AdaptiveHex(light: 0xFFFFFF, dark: 0x181A20)
     public static let codeBackground = AdaptiveHex(light: 0xF7F7F8, dark: 0x131519)
-    public static let codeHeaderBackground = AdaptiveHex(light: 0xEFEFF2, dark: 0x1E2128)
+    public static let codeHeaderBackground = AdaptiveHex(light: 0xEBEBEF, dark: 0x1E2128)
 
-    // Typography Ink
+    // Typography Ink (Light inkTertiary darkened to #57606F for >= 5.3:1 WCAG AA on surfaceSubtle/surface/canvas)
     public static let inkPrimary = AdaptiveHex(light: 0x111827, dark: 0xF3F4F6)
     public static let inkSecondary = AdaptiveHex(light: 0x4B5563, dark: 0x9CA3AF)
-    public static let inkTertiary = AdaptiveHex(light: 0x6B7280, dark: 0x8B93A1)
+    public static let inkTertiary = AdaptiveHex(light: 0x57606F, dark: 0x8B93A1)
     public static let inkMuted = AdaptiveHex(light: 0x5B6472, dark: 0x949BA8, lightAlpha: 1.0, darkAlpha: 0.85)
 
     // Semantic Status Tokens
@@ -80,6 +82,13 @@ public enum NousThemeTokens {
         let lighter = max(l1, l2)
         let darker = min(l1, l2)
         return (lighter + 0.05) / (darker + 0.05)
+    }
+
+    public static func relativeLuminance(hex: UInt32) -> Double {
+        let r = Double((hex >> 16) & 0xFF) / 255.0
+        let g = Double((hex >> 8) & 0xFF) / 255.0
+        let b = Double(hex & 0xFF) / 255.0
+        return relativeLuminance(r: r, g: g, b: b)
     }
 
     private static func relativeLuminance(r: Double, g: Double, b: Double) -> Double {

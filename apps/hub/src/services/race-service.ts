@@ -240,12 +240,18 @@ export class RaceService implements RaceServiceFacade {
         opts?.modelOverrides?.[t.botId];
       const provider = (t.provider ?? override?.provider ?? bot.defaultProvider).trim();
       const model = (t.model ?? override?.model ?? bot.defaultModel).trim();
-      const effort: EffortLevel = t.effort ?? override?.effort ?? bot.defaultEffort;
+      const rawEffort: EffortLevel = t.effort ?? override?.effort ?? bot.defaultEffort;
       const nodeId = (t.nodeId ?? bot.defaultNodeId).trim();
       const node = this.ctx.orchestrator.getNode(nodeId);
       if (!node) {
         throw new GuardrailError("NODE_NOT_FOUND", `Unknown node: ${nodeId}`);
       }
+      const effort = this.ctx.services.turnLifecycle.clampEffortForModel({
+        nodeId,
+        provider,
+        model,
+        effort: rawEffort,
+      });
       const baseRef = t.baseRef?.trim() || opts?.baseRef?.trim() || undefined;
       if (baseRef) {
         assertSafeGitRef(baseRef, "baseRef");
@@ -575,6 +581,15 @@ export class RaceService implements RaceServiceFacade {
               ? `${baseTitle} · ${target.bot.name}`
               : baseTitle
           ).slice(0, 200);
+          const effectiveEffort =
+            effectiveNodeId !== target.nodeId
+              ? this.ctx.services.turnLifecycle.clampEffortForModel({
+                  nodeId: effectiveNodeId,
+                  provider: target.provider,
+                  model: target.model,
+                  effort: target.effort,
+                })
+              : target.effort;
           let session: SessionRecord;
           try {
             session = this.ctx.orchestrator.createSession({
@@ -595,7 +610,7 @@ export class RaceService implements RaceServiceFacade {
               raceLaneId: target.laneId,
               provider: target.provider,
               model: target.model,
-              effort: target.effort,
+              effort: effectiveEffort,
             });
           } catch (err) {
             if (createdWorktree) {
@@ -652,9 +667,9 @@ export class RaceService implements RaceServiceFacade {
           botId: p.target.bot.id,
           nodeId: p.session.nodeId,
           sessionId: p.session.id,
-          provider: p.target.provider,
-          model: p.target.model,
-          effort: p.target.effort,
+          provider: p.session.provider,
+          model: p.session.model,
+          effort: p.session.effort,
           worktreeId: p.worktreeId,
           worktreePath: p.worktreePath,
           branchName: p.branchName,

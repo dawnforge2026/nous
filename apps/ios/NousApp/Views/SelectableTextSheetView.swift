@@ -32,6 +32,7 @@ struct SelectableTextSheetView: View {
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     @State private var selectedDetent: PresentationDetent = .large
     @State private var displayMode: DisplayMode = .readable
@@ -102,6 +103,7 @@ struct SelectableTextSheetView: View {
                     text: displayedText,
                     isMonospaced: displayMode == .markdown,
                     colorScheme: colorScheme,
+                    dynamicTypeSize: dynamicTypeSize,
                     selectedText: $selectedExcerpt
                 )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -205,6 +207,7 @@ private struct SelectableUITextView: UIViewRepresentable {
     let text: String
     let isMonospaced: Bool
     let colorScheme: ColorScheme
+    let dynamicTypeSize: DynamicTypeSize
     @Binding var selectedText: String
 
     func makeCoordinator() -> Coordinator {
@@ -240,18 +243,22 @@ private struct SelectableUITextView: UIViewRepresentable {
             || coordinator.lastText != text
             || coordinator.lastIsMonospaced != isMonospaced
             || coordinator.lastColorScheme != colorScheme
+            || coordinator.lastDynamicTypeSize != dynamicTypeSize
 
         guard needsUpdate else { return }
         coordinator.lastText = text
         coordinator.lastIsMonospaced = isMonospaced
         coordinator.lastColorScheme = colorScheme
+        coordinator.lastDynamicTypeSize = dynamicTypeSize
 
         let paragraph = NSMutableParagraphStyle()
         paragraph.lineSpacing = isMonospaced ? 4.0 : 5.5
         paragraph.paragraphSpacing = isMonospaced ? 2.0 : 4.0
 
         let font: UIFont = isMonospaced
-            ? UIFont.monospacedSystemFont(ofSize: 13.5, weight: .regular)
+            ? UIFontMetrics(forTextStyle: .callout).scaledFont(
+                for: UIFont.monospacedSystemFont(ofSize: 13.5, weight: .regular)
+            )
             : UIFont.preferredFont(forTextStyle: .body)
 
         let inkColor = UIColor(NousTheme.inkPrimary)
@@ -274,6 +281,7 @@ private struct SelectableUITextView: UIViewRepresentable {
         var lastText: String?
         var lastIsMonospaced: Bool?
         var lastColorScheme: ColorScheme?
+        var lastDynamicTypeSize: DynamicTypeSize?
         private var lastReportedSelection: String = ""
 
         init(selectedText: Binding<String>) {

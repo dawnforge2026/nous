@@ -148,8 +148,17 @@ export function useActiveLiveLeaf({
     [sessionId, lastTurn, hasOptimisticMsg, liveText, rawLiveThinking, effectiveRetainedSnapshot],
   );
 
+  const hasActiveLiveChunks = Boolean(liveText || rawLiveThinking);
+
   useEffect(() => {
     const snap = retainedRef.current;
+    // During active streaming, keep the latest snapshot strictly in `retainedRef` without
+    // calling `setRetainedState` on every delta chunk (prevents 120Hz double-renders).
+    // Commit retained fallback state ONLY when transitioning from active live stream to
+    // empty/idle so durable-hydration handoffs stay zero-white-flash and arm the 8s cleanup timer.
+    if (hasActiveLiveChunks) {
+      return;
+    }
     if (snap && !isLastTurnSettled && !hasOptimisticMsg) {
       setRetainedState((prev) => {
         if (
@@ -173,8 +182,7 @@ export function useActiveLiveLeaf({
     sessionId,
     isLastTurnSettled,
     currentLastTurnIdx,
-    liveText,
-    rawLiveThinking,
+    hasActiveLiveChunks,
     hasOptimisticMsg,
     shouldClearRetained,
     retainedState,

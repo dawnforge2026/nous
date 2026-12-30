@@ -361,6 +361,11 @@ function normalizeRuleOverridesRecord(
   return out;
 }
 
+type FallbackEffortLevel = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+type EditableFallbackProviderTarget = Omit<FallbackProviderTarget, "effort"> & {
+  effort?: FallbackEffortLevel;
+};
+
 export function BotHubView({
   hubUrl,
   bot,
@@ -491,12 +496,12 @@ export function BotHubView({
   const [failoverCooldownSec, setFailoverCooldownSec] = useState(
     String(Math.round((bot.failoverPolicy?.cooldownMs ?? 60_000) / 1000)),
   );
-  const [fallbackProvidersList, setFallbackProvidersList] = useState<FallbackProviderTarget[]>(() =>
-    (bot.fallbackProviders ?? []).map((t) => ({ ...t })),
-  );
+  const [fallbackProvidersList, setFallbackProvidersList] = useState<
+    EditableFallbackProviderTarget[]
+  >(() => (bot.fallbackProviders ?? []).map((t) => ({ ...t })));
   const [newFallbackProvider, setNewFallbackProvider] = useState("");
   const [newFallbackModel, setNewFallbackModel] = useState("");
-  const [newFallbackEffort, setNewFallbackEffort] = useState<"" | "low" | "medium" | "high" | "xhigh">("");
+  const [newFallbackEffort, setNewFallbackEffort] = useState<"" | FallbackEffortLevel>("");
   const [providerHealthEntries, setProviderHealthEntries] = useState<ProviderHealthEntry[]>([]);
   const [loadingProviderHealth, setLoadingProviderHealth] = useState(false);
   const [resettingCircuitKey, setResettingCircuitKey] = useState<string | null>(null);
@@ -1293,7 +1298,7 @@ export function BotHubView({
         5_000,
         Math.min(3_600_000, Math.trunc((Number(failoverCooldownSec) || 60) * 1000)),
       );
-      const normalizedFallbacks: FallbackProviderTarget[] = fallbackProvidersList
+      const normalizedFallbacks: EditableFallbackProviderTarget[] = fallbackProvidersList
         .filter((f) => f.provider.trim() && f.model.trim())
         .map((f, idx) => ({
           provider: f.provider.trim(),
@@ -2370,10 +2375,13 @@ export function BotHubView({
                     value={defaultEffort}
                     onChange={(e) => setDefaultEffort(e.target.value)}
                   >
+                    <option value="off">off (关闭推理)</option>
+                    <option value="minimal">minimal (极简推理)</option>
                     <option value="low">low (快速响应)</option>
                     <option value="medium">medium (均衡)</option>
                     <option value="high">high (深度推理)</option>
                     <option value="xhigh">xhigh (极限推理)</option>
+                    <option value="max">max (最高深度)</option>
                   </select>
                 </div>
               </div>
@@ -3408,14 +3416,27 @@ export function BotHubView({
                     className="ui-select mono"
                     value={newFallbackEffort}
                     onChange={(e) =>
-                      setNewFallbackEffort(e.target.value as "" | "low" | "medium" | "high" | "xhigh")
+                      setNewFallbackEffort(
+                        e.target.value as
+                          | ""
+                          | "off"
+                          | "minimal"
+                          | "low"
+                          | "medium"
+                          | "high"
+                          | "xhigh"
+                          | "max",
+                      )
                     }
                   >
                     <option value="">继承 effort</option>
+                    <option value="off">off</option>
+                    <option value="minimal">minimal</option>
                     <option value="low">low</option>
                     <option value="medium">medium</option>
                     <option value="high">high</option>
                     <option value="xhigh">xhigh</option>
+                    <option value="max">max</option>
                   </select>
                   <button
                     type="button"

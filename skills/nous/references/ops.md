@@ -151,6 +151,7 @@ nous bots mcp remove --bot dev --name docs-mcp --json
 nous bots delete <botId> --json
 
 nous session list --active [--bot <botId>] [--workstream <workstreamId>] [--include-sidechats] --json
+nous session create --bot <botId> [--provider <id>] [--model <id>] [--effort off|minimal|low|medium|high|xhigh|max] [--title "<title>"] --json
 nous session get --session <sessionId> --json
 nous session retry <sessionId> [--cwd <absPath>] [--sandbox|--no-sandbox] --json
 nous session subagents <sessionId> [--subagent <subagentId>] [--turn <n>] [--only-errors] [--tail <n>] --json

@@ -1,0 +1,2076 @@
+import ImageIO
+import NousCore
+import Observation
+import PhotosUI
+import SwiftUI
+#if canImport(UIKit)
+import UIKit
+#endif
+
+// MARK: - Composer Bridge & External Action Contracts
+
+enum ConversationComposerExternalAction: Equatable {
+    case appendQuoted(id: UUID, text: String)
+    case replaceDraft(id: UUID, text: String)
+    case dismissFocus(id: UUID)
+}
+
+enum ConversationSlashSheetRequest: Equatable {
+    case modelSwitcher
+    case newSession
+    case renameSession
+    case sessionDiff
+}
+
+/// Reference-type bridge allowing `ConversationDetailView` to push quoted text or rollback drafts
+/// into `ConversationComposerView` WITHOUT owning `@State composerText` on the parent view.
+@MainActor
+@Observable
+final class ConversationComposerBridge {
+    var pendingAction: ConversationComposerExternalAction? = nil
+    @ObservationIgnored var isFocused: Bool = false
+
+    func appendQuotedText(_ text: String) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        pendingAction = .appendQuoted(id: UUID(), text: trimmed)
+    }
+
+    func replaceDraft(_ text: String) {
+        pendingAction = .replaceDraft(id: UUID(), text: text)
+    }
+
+    func dismissFocus() {
+        pendingAction = .dismissFocus(id: UUID())
+    }
+
+    func clearPendingAction() {
+        pendingAction = nil
+    }
+}
+
+private struct PendingPhotoAttachment: Identifiable {
+    let id: String
+    let ref: ArtifactRef
+    #if canImport(UIKit)
+    let thumbnail: UIImage?
+    #endif
+}
+
+private struct DownsampledPhotoPayload: Sendable {
+    let uploadData: Data
+    let mimeType: String
+    let fileExtension: String
+    let thumbnailCGImage: CGImage?
+}
+
+// MARK: - Isolated Conversation Composer View (Zero Timeline Re-evaluation While Typing)
+
+/// Owns `@State composerText`, `@FocusState isComposerFocused`, attachment drafts, inline slash
+/// suggestions, and Hold-to-Speak voice state in isolation so typing characters NEVER re-evaluates
+/// historical timeline rows in `ConversationDetailView`.
+struct ConversationComposerView: View {
+    @Bindable var store: MultiHubStore
+    let sessionId: String
+    let session: SessionSummary?
+    let bot: BotSummary?
+    let bridge: ConversationComposerBridge
+    let onFocusChanged: (Bool) -> Void
+    let onRequestSlashSheetAction: (ConversationSlashSheetRequest) -> Void
+
+    @Environment(\.scenePhase) private var scenePhase
+
+    @State private var composerText: String = ""
+    @State private var pendingAttachments: [PendingPhotoAttachment] = []
+    @State private var selectedPhotoItem: PhotosPickerItem? = nil
+    @State private var showPhotoPicker = false
+    @State private var isUploadingAttachment = false
+    @State private var isSendingTurn = false
+    @State private var isQueueActionBusy = false
+    @FocusState private var isComposerFocused: Bool
+
+    // Slash hub & native commands state
+    @State private var showNativeSlashSheet = false
+    @State private var initialTemplateForSlashSheet: PromptTemplateSummary? = nil
+    @State private var activeNativeCommand: ProviderSlashCommand? = nil
+    @State private var pendingSlashSheetAction: ConversationSlashSheetRequest? = nil
+    @State private var blockedSlashAlertMessage: String? = nil
+    @State private var isSwitchingMode = false
+
+    // Voice hold-to-speak state (150ms hold gate + error toast + lifecycle cleanup)
+    @State private var voiceDispatcher = VoiceDispatcher()
+    @State private var isHoldingVoice = false
+    @State private var isCancellingVoiceDrag = false
+    @State private var voiceHoldStartedAt: Date? = nil
+    @State private var voiceHoldDelayTask: Task<Void, Never>? = nil
+    @State private var showVoiceConfirmBar = false
+    @State private var voiceConfirmText: String = ""
+    @State private var voiceErrorToast: String? = nil
+
+    private var isSessionReadOnly: Bool {
+        guard let s = session else { return false }
+        return s.archived || s.status == "closed"
+    }
+
+    private var nativeCapabilities: ProviderNativeCapabilitiesSnapshot? {
+        guard let s = session else { return nil }
+        return store.nativeCapabilities(for: s)
+    }
+
+    private var isPlanMode: Bool {
+        nativeCapabilities?.isPlanMode ?? false
+    }
+
+    private var isCompacting: Bool {
+        store.compactingSessionIds.contains(sessionId)
+    }
+
+    private var sessionPendingOfflineMutations: [OfflineQueuedMutation] {
+        store.pendingOfflineMutations(for: sessionId)
+    }
+
+    private var sessionQueue: SessionQueueState {
+        store.sessionQueue(for: sessionId)
+    }
+
+    private var hasDraftContent: Bool {
+        !composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || activeNativeCommand != nil
+            || !pendingAttachments.isEmpty
+    }
+
+    private var activeSlashToken: UnifiedSlashTokenMatch? {
+        guard activeNativeCommand == nil else { return nil }
+        return UnifiedSlashHubHelper.activeSlashToken(in: composerText)
+    }
+
+    private var inlineSlashSuggestions: [UnifiedSlashSuggestion] {
+        UnifiedSlashHubHelper.inlineSuggestions(
+            composerText: composerText,
+            hasActiveNativeCommand: activeNativeCommand != nil,
+            capabilities: nativeCapabilities,
+            templates: store.promptTemplates,
+            limit: 8
+        )
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            // Dismissible Voice Error Toast
+            if let voiceErr = voiceErrorToast, !voiceErr.isEmpty {
+                voiceErrorBanner(voiceErr)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+
+            // Live Hold-to-Speak Recording HUD
+            if isHoldingVoice {
+                holdToSpeakHUD
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+
+            // Compact Voice Confirm-Bar
+            if showVoiceConfirmBar {
+                voiceConfirmBar
+            }
+
+            if isSessionReadOnly {
+                archivedComposerBanner
+            } else {
+                composerBar
+            }
+        }
+        .animation(.easeInOut(duration: 0.18), value: voiceErrorToast)
+        .onChange(of: sessionId) { _, _ in
+            activeNativeCommand = nil
+            cancelActiveVoiceHold()
+        }
+        .onChange(of: isComposerFocused) { _, focused in
+            bridge.isFocused = focused
+            onFocusChanged(focused)
+        }
+        .onChange(of: bridge.pendingAction) { _, action in
+            guard let action else { return }
+            switch action {
+            case .appendQuoted(_, let quoted):
+                if composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    composerText = quoted
+                } else {
+                    composerText = composerText.trimmingCharacters(in: .newlines) + "\n\n" + quoted
+                }
+                isComposerFocused = true
+            case .replaceDraft(_, let draft):
+                composerText = draft
+                isComposerFocused = true
+            case .dismissFocus:
+                isComposerFocused = false
+            }
+            bridge.clearPendingAction()
+        }
+        .onChange(of: voiceDispatcher.errorMessage) { _, err in
+            guard let err, !err.isEmpty else { return }
+            Haptics.error()
+            voiceErrorToast = err
+        }
+        .onChange(of: scenePhase) { _, nextPhase in
+            if nextPhase != .active {
+                cancelActiveVoiceHold()
+            }
+        }
+        .onDisappear {
+            cancelActiveVoiceHold()
+        }
+        .onChange(of: selectedPhotoItem) { _, item in
+            guard let item else { return }
+            Task {
+                await uploadPickedPhoto(item)
+                selectedPhotoItem = nil
+            }
+        }
+        .photosPicker(
+            isPresented: $showPhotoPicker,
+            selection: $selectedPhotoItem,
+            matching: .images
+        )
+        .sheet(isPresented: $showNativeSlashSheet, onDismiss: {
+            initialTemplateForSlashSheet = nil
+            executePendingSlashSheetAction()
+        }) {
+            NativeSlashCommandsSheet(
+                store: store,
+                botId: session?.botId,
+                capabilities: nativeCapabilities,
+                isRunning: session?.isActiveTurn ?? false,
+                isCompacting: isCompacting,
+                isSwitchingMode: isSwitchingMode,
+                initialTemplate: initialTemplateForSlashSheet,
+                onTogglePlanMode: {
+                    showNativeSlashSheet = false
+                    togglePlanMode()
+                },
+                onSelectCommand: { cmd in
+                    showNativeSlashSheet = false
+                    handleNativeSlashCommandSelection(cmd, deferPresentation: true)
+                },
+                onInsertTemplatePrompt: { rendered in
+                    showNativeSlashSheet = false
+                    if UnifiedSlashHubHelper.activeSlashToken(in: composerText) != nil {
+                        composerText = UnifiedSlashHubHelper.replacingActiveSlashToken(
+                            in: composerText,
+                            with: rendered
+                        )
+                    } else {
+                        composerText = PromptTemplateInterpolator.insertIntoDraft(
+                            existingDraft: composerText,
+                            renderedPrompt: rendered
+                        )
+                    }
+                    isComposerFocused = true
+                }
+            )
+        }
+        .alert(
+            L10n.t("Command Blocked", "命令已拦截"),
+            isPresented: Binding(
+                get: { blockedSlashAlertMessage != nil },
+                set: { if !$0 { blockedSlashAlertMessage = nil } }
+            )
+        ) {
+            Button(L10n.t("OK", "知道了"), role: .cancel) {
+                blockedSlashAlertMessage = nil
+            }
+        } message: {
+            if let msg = blockedSlashAlertMessage {
+                Text(msg)
+            }
+        }
+    }
+
+    // MARK: - Voice Error Toast, Hold-to-Speak HUD & Confirm Bar
+
+    private func voiceErrorBanner(_ message: String) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: "mic.slash.fill")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(NousTheme.danger)
+            Text(message)
+                .font(.caption)
+                .foregroundStyle(NousTheme.danger)
+                .lineLimit(2)
+            Spacer(minLength: 4)
+            Button {
+                voiceErrorToast = nil
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.caption2.weight(.bold))
+                    .foregroundStyle(NousTheme.inkSecondary)
+                    .frame(width: 28, height: 28)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .calmCard(cornerRadius: 12, fill: NousTheme.danger.opacity(0.08), border: NousTheme.danger.opacity(0.28))
+        .padding(.horizontal, 12)
+        .padding(.bottom, 4)
+    }
+
+    private var holdToSpeakHUD: some View {
+        VStack(spacing: 8) {
+            HStack(spacing: 10) {
+                Circle()
+                    .fill(isCancellingVoiceDrag ? NousTheme.inkTertiary : NousTheme.danger)
+                    .frame(width: 9, height: 9)
+                Text(
+                    isCancellingVoiceDrag
+                        ? L10n.t("Release to cancel", "松开手指取消录音")
+                        : L10n.t("Listening… slide up to cancel", "正在聆听… 上滑取消")
+                )
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(isCancellingVoiceDrag ? NousTheme.danger : NousTheme.inkPrimary)
+                Spacer()
+                if let started = voiceHoldStartedAt {
+                    TimelineView(.periodic(from: .now, by: 0.2)) { ctx in
+                        let secs = max(0, Int(ctx.date.timeIntervalSince(started)))
+                        Text(String(format: "0:%02d", secs))
+                            .font(.caption.monospacedDigit().weight(.semibold))
+                            .foregroundStyle(NousTheme.inkSecondary)
+                    }
+                }
+            }
+            AudioWaveformView(level: voiceDispatcher.audioLevel, isListening: voiceDispatcher.isListening)
+                .frame(height: 30)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .calmCard(
+            cornerRadius: 14,
+            fill: NousTheme.surface,
+            border: isCancellingVoiceDrag ? NousTheme.danger.opacity(0.45) : NousTheme.accent.opacity(0.35)
+        )
+        .padding(.horizontal, 12)
+        .padding(.bottom, 4)
+    }
+
+    private var voiceConfirmBar: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "waveform")
+                .foregroundStyle(NousTheme.accent)
+            TextField(L10n.t("Review voice transcript…", "核对语音转写内容…"), text: $voiceConfirmText)
+                .textFieldStyle(.roundedBorder)
+                .font(.subheadline)
+            Button(L10n.t("Send", "发送")) {
+                let text = voiceConfirmText.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !text.isEmpty, !isSendingTurn else { return }
+                Haptics.medium()
+                isSendingTurn = true
+                Task {
+                    let ok = await store.sendTurnOrSteer(sessionId: sessionId, text: text)
+                    isSendingTurn = false
+                    if ok {
+                        showVoiceConfirmBar = false
+                        voiceConfirmText = ""
+                    } else {
+                        Haptics.error()
+                    }
+                }
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(NousTheme.primaryButtonBg)
+            .controlSize(.small)
+            .disabled(isSendingTurn)
+
+            Button {
+                showVoiceConfirmBar = false
+                voiceConfirmText = ""
+            } label: {
+                Image(systemName: "xmark")
+                    .foregroundStyle(NousTheme.inkSecondary)
+                    .frame(width: 28, height: 28)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.borderless)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(NousTheme.accentSoft)
+    }
+
+    // MARK: - Archived / Closed Banner & Composer Bar
+
+    private var archivedComposerBanner: some View {
+        let isArchived = session?.archived == true
+        return HStack(spacing: 10) {
+            Image(systemName: isArchived ? "archivebox.fill" : "lock.fill")
+                .font(.subheadline)
+                .foregroundStyle(NousTheme.inkTertiary)
+            Text(
+                isArchived
+                    ? L10n.t("This session is archived and read-only.", "该会话已归档，当前为只读状态。")
+                    : L10n.t("This session is closed and read-only.", "该会话已关闭，当前为只读状态。")
+            )
+            .font(.footnote)
+            .foregroundStyle(NousTheme.inkSecondary)
+            Spacer(minLength: 4)
+            if isArchived {
+                Button {
+                    Haptics.medium()
+                    Task { await store.updateSession(sessionId: sessionId, archived: false) }
+                } label: {
+                    Text(L10n.t("Unarchive", "恢复会话"))
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(NousTheme.accent)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(NousTheme.accentSoft, in: Capsule())
+                }
+                .buttonStyle(CalmPressButtonStyle())
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
+        .background(.bar)
+        .overlay(alignment: .top) { Divider().overlay(NousTheme.hairline) }
+        .accessibilityIdentifier("conversation-archived-banner")
+    }
+
+    private var composerBar: some View {
+        let isRunning = session?.isActiveTurn ?? false
+        let uploading = isUploadingAttachment
+        let caps = nativeCapabilities
+        let inlineSuggestions = inlineSlashSuggestions
+        let showSlashTray = !inlineSuggestions.isEmpty || activeSlashToken != nil
+        let hasActiveModeAccent = isPlanMode || activeNativeCommand != nil
+        let queue = sessionQueue
+
+        return VStack(spacing: 4) {
+            // Compact Offline Mutation Outbox Strip above composer ("离线队列 · N 条待发")
+            if !sessionPendingOfflineMutations.isEmpty {
+                offlineOutboxStrip(count: sessionPendingOfflineMutations.count)
+            }
+
+            // Slim Follow-Up Prompt Queue Chip Strip above composer
+            if !queue.items.isEmpty {
+                followUpQueueStrip(queue: queue, isRunning: isRunning)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+
+            // Lightweight Inline `/` Slash Suggestion Bar (start-of-draft & mid-draft after whitespace/newline)
+            if showSlashTray {
+                VStack(spacing: 0) {
+                    ForEach(Array(inlineSuggestions.enumerated()), id: \.element.id) { index, suggestion in
+                        inlineSlashSuggestionRow(suggestion, isRunning: isRunning)
+                        Divider().overlay(NousTheme.hairline).padding(.leading, 12)
+                    }
+
+                    Button {
+                        Haptics.light()
+                        initialTemplateForSlashSheet = nil
+                        showNativeSlashSheet = true
+                    } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: "square.grid.2x2")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(NousTheme.accent)
+                            Text(L10n.t(
+                                "Browse All Commands & Templates…",
+                                "浏览全部指令与模板…"
+                            ))
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(NousTheme.accent)
+                            Spacer(minLength: 4)
+                            Image(systemName: "chevron.right")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(NousTheme.inkTertiary)
+                        }
+                        .padding(.horizontal, 12)
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("conversation-inline-slash-browse-all")
+                }
+                .calmCard(cornerRadius: 12, fill: NousTheme.surfaceElevated, border: NousTheme.hairline)
+                .padding(.horizontal, 12)
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+                .accessibilityElement(children: .contain)
+                .accessibilityIdentifier("conversation-inline-slash-suggestions")
+            }
+
+            // Single Merged Compact Status Indicator (Compacting / Plan Mode + Active Goal)
+            mergedStatusIndicator(caps: caps)
+
+            // Highlighted Removable Native Command Prefix Pill (`[ /goal × ]`)
+            if let cmd = activeNativeCommand {
+                HStack(spacing: 6) {
+                    HStack(spacing: 5) {
+                        Image(systemName: "bolt.fill")
+                            .font(.caption2.weight(.semibold))
+                        Text("/\(cmd.name)")
+                            .font(.caption.monospaced().weight(.semibold))
+                        Button {
+                            Haptics.light()
+                            activeNativeCommand = nil
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.caption)
+                                .frame(minWidth: 28, minHeight: 28)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(L10n.t("Remove /\(cmd.name)", "移除 /\(cmd.name)"))
+                        .accessibilityIdentifier("conversation-native-cmd-dismiss")
+                    }
+                    .foregroundStyle(NousTheme.accent)
+                    .padding(.leading, 10)
+                    .padding(.trailing, 4)
+                    .padding(.vertical, 2)
+                    .background(NousTheme.accentSoft, in: Capsule())
+                    .accessibilityElement(children: .contain)
+                    .accessibilityIdentifier("conversation-native-cmd-pill")
+
+                    if let hint = cmd.inputHint, !hint.isEmpty {
+                        Text(hint)
+                            .font(.caption2)
+                            .foregroundStyle(NousTheme.inkTertiary)
+                            .lineLimit(1)
+                    }
+                    Spacer()
+                }
+                .padding(.horizontal, 14)
+            }
+
+            // Downsampled Image Thumbnail Preview Chips with 44x44pt delete hit targets
+            if !pendingAttachments.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 10) {
+                        ForEach(pendingAttachments) { item in
+                            ZStack(alignment: .topTrailing) {
+                                #if canImport(UIKit)
+                                if let thumb = item.thumbnail {
+                                    Image(uiImage: thumb)
+                                        .resizable()
+                                        .scaledToFill()
+                                        .frame(width: 56, height: 56)
+                                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                } else {
+                                    attachmentFallbackThumb
+                                }
+                                #else
+                                attachmentFallbackThumb
+                                #endif
+                                Button {
+                                    Haptics.light()
+                                    pendingAttachments.removeAll(where: { $0.id == item.id })
+                                } label: {
+                                    Image(systemName: "xmark.circle.fill")
+                                        .font(.caption)
+                                        .symbolRenderingMode(.palette)
+                                        .foregroundStyle(.white, Color.black.opacity(0.78))
+                                        .frame(minWidth: 44, minHeight: 44)
+                                        .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .offset(x: 14, y: -14)
+                                .accessibilityLabel(L10n.t("Remove attachment", "移除附件"))
+                            }
+                            .padding(.top, 8)
+                            .padding(.trailing, 8)
+                        }
+                    }
+                    .padding(.horizontal, 14)
+                }
+            }
+
+            // Spacious 2-Row Rounded Floating Card Composer (Unified [+] Menu, Zero Standalone `/`, >=44pt Targets)
+            VStack(spacing: 2) {
+                TextField(
+                    activeNativeCommand.map { cmd in
+                        if let hint = cmd.inputHint, !hint.isEmpty {
+                            return hint
+                        }
+                        return L10n.t("Arguments for /\(cmd.name)…", "输入 /\(cmd.name) 参数…")
+                    } ?? (isRunning
+                        ? L10n.t("Queue follow-up or steer… (type / for commands)", "排队追问或实时插话…（输入 / 呼出指令）")
+                        : L10n.t("Message agent… (type / for commands)", "发送指令给智能体…（输入 / 呼出指令）")),
+                    text: $composerText,
+                    axis: .vertical
+                )
+                .lineLimit(1...6)
+                .focused($isComposerFocused)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 14)
+                .padding(.top, 11)
+                .padding(.bottom, 3)
+                .accessibilityIdentifier("conversation-composer-input")
+
+                HStack(alignment: .center, spacing: 4) {
+                    // Unified [+] Composer Action Menu (Photos, Commands & Templates (/), Plan Mode, Session Diff / Files)
+                    Menu {
+                        Button {
+                            Haptics.light()
+                            showPhotoPicker = true
+                        } label: {
+                            Label(
+                                L10n.t("Photos / Attachments", "图片 / 附件"),
+                                systemImage: "photo.on.rectangle.angled"
+                            )
+                        }
+                        .accessibilityIdentifier("composer-menu-photos")
+
+                        Button {
+                            Haptics.light()
+                            initialTemplateForSlashSheet = nil
+                            showNativeSlashSheet = true
+                        } label: {
+                            Label(
+                                L10n.t("Commands & Prompt Templates (/)", "指令与提示词模板 (/)"),
+                                systemImage: "command"
+                            )
+                        }
+                        .accessibilityIdentifier("composer-menu-slash-hub")
+
+                        if caps?.supportsPlanToggle == true {
+                            Button {
+                                togglePlanMode()
+                            } label: {
+                                Label(
+                                    isPlanMode
+                                        ? L10n.t("Exit Plan Mode", "退出 Plan 模式")
+                                        : L10n.t("Toggle Plan Mode", "切换 Plan 模式"),
+                                    systemImage: isPlanMode ? "ruler.fill" : "ruler"
+                                )
+                            }
+                            .disabled(isSwitchingMode)
+                            .accessibilityIdentifier("composer-menu-plan-toggle")
+                        }
+
+                        Divider()
+
+                        Button {
+                            Haptics.light()
+                            onRequestSlashSheetAction(.sessionDiff)
+                        } label: {
+                            Label(
+                                L10n.t("Session Diff / Files", "会话变更 / 文件"),
+                                systemImage: "plus.forwardslash.minus"
+                            )
+                        }
+                        .accessibilityIdentifier("composer-menu-diff-files")
+                    } label: {
+                        ZStack(alignment: .topTrailing) {
+                            Group {
+                                if uploading {
+                                    ProgressView()
+                                        .controlSize(.small)
+                                } else {
+                                    Image(systemName: "plus")
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(hasActiveModeAccent ? NousTheme.accent : NousTheme.inkSecondary)
+                                }
+                            }
+                            .frame(width: 32, height: 32)
+                            .background(
+                                hasActiveModeAccent ? NousTheme.accentSoft : NousTheme.surfaceSubtle,
+                                in: Circle()
+                            )
+                            .overlay(
+                                Circle().strokeBorder(
+                                    hasActiveModeAccent ? NousTheme.accent.opacity(0.45) : Color.clear,
+                                    lineWidth: 1
+                                )
+                            )
+
+                            if hasActiveModeAccent {
+                                Circle()
+                                    .fill(NousTheme.accent)
+                                    .frame(width: 7, height: 7)
+                                    .offset(x: 1, y: -1)
+                            }
+                        }
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
+                    }
+                    .disabled(uploading)
+                    .accessibilityLabel(L10n.t("Composer actions", "输入框更多操作"))
+                    .accessibilityIdentifier("conversation-attach-button")
+
+                    Spacer(minLength: 8)
+
+                    if isRunning {
+                        Button {
+                            Haptics.warning()
+                            Task { await store.cancelSession(sessionId) }
+                        } label: {
+                            Image(systemName: "stop.circle.fill")
+                                .resizable()
+                                .scaledToFit()
+                                .frame(width: 32, height: 32)
+                                .foregroundStyle(NousTheme.dangerButtonFill)
+                                .frame(minWidth: 44, minHeight: 44)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(CalmPressButtonStyle())
+                        .accessibilityLabel(L10n.t("Cancel Turn", "中止当前任务"))
+                        .accessibilityIdentifier("conversation-cancel-button")
+                        .keyboardShortcut(".", modifiers: .command)
+                    }
+
+                    if hasDraftContent {
+                        if isRunning {
+                            // 1-tap Queue Follow-Up button while an agent turn is running
+                            Button {
+                                enqueueComposerDraft()
+                            } label: {
+                                HStack(spacing: 4) {
+                                    if isQueueActionBusy {
+                                        ProgressView()
+                                            .controlSize(.mini)
+                                            .tint(NousTheme.accent)
+                                    } else {
+                                        Image(systemName: "text.badge.plus")
+                                            .font(.caption.weight(.semibold))
+                                    }
+                                    Text(L10n.t("Queue", "排队"))
+                                        .font(.caption.weight(.semibold))
+                                        .lineLimit(1)
+                                }
+                                .foregroundStyle(NousTheme.accent)
+                                .padding(.horizontal, 11)
+                                .frame(minHeight: 32)
+                                .background(NousTheme.accentSoft, in: Capsule())
+                                .overlay(
+                                    Capsule().strokeBorder(NousTheme.accent.opacity(0.32), lineWidth: 1)
+                                )
+                                .frame(minWidth: 44, minHeight: 44)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(CalmPressButtonStyle())
+                            .disabled(isQueueActionBusy || isSendingTurn)
+                            .accessibilityLabel(L10n.t("Queue follow-up prompt", "加入后续排队"))
+                            .accessibilityIdentifier("conversation-queue-turn-button")
+                        }
+
+                        Button {
+                            submitComposerDraft()
+                        } label: {
+                            Group {
+                                if isSendingTurn {
+                                    ProgressView()
+                                        .tint(NousTheme.accent)
+                                        .frame(width: 32, height: 32)
+                                } else {
+                                    Image(systemName: isRunning ? "arrow.triangle.turn.up.right.circle.fill" : "arrow.up.circle.fill")
+                                        .resizable()
+                                        .scaledToFit()
+                                        .frame(width: 32, height: 32)
+                                        .foregroundStyle(NousTheme.primaryButtonBg)
+                                }
+                            }
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(CalmPressButtonStyle())
+                        .disabled(isSendingTurn || isQueueActionBusy)
+                        .accessibilityLabel(isRunning ? L10n.t("Steer now", "立即插话") : L10n.t("Send", "发送"))
+                        .accessibilityIdentifier("conversation-send-button")
+                    } else {
+                        Image(systemName: isHoldingVoice ? "waveform.circle.fill" : "mic.circle.fill")
+                            .resizable()
+                            .scaledToFit()
+                            .frame(width: 32, height: 32)
+                            .foregroundStyle(
+                                isHoldingVoice
+                                    ? (isCancellingVoiceDrag ? NousTheme.inkTertiary : NousTheme.dangerButtonFill)
+                                    : NousTheme.accent
+                            )
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
+                            .gesture(
+                                DragGesture(minimumDistance: 0)
+                                    .onChanged { value in
+                                        handleVoiceDragChanged(translationHeight: value.translation.height)
+                                    }
+                                    .onEnded { _ in
+                                        handleVoiceDragEnded()
+                                    }
+                            )
+                            .accessibilityLabel(
+                                isHoldingVoice
+                                    ? L10n.t("Stop speaking", "结束语音输入")
+                                    : L10n.t("Hold to speak", "按住说话")
+                            )
+                            .accessibilityHint(L10n.t(
+                                "Hold to speak, or activate with VoiceOver to toggle dictation",
+                                "按住说话，旁白用户可直接双击开始或结束语音输入"
+                            ))
+                            .accessibilityAddTraits(.isButton)
+                            .accessibilityAction {
+                                toggleVoiceHoldForAccessibility()
+                            }
+                            .accessibilityIdentifier("conversation-voice-hold-button")
+                    }
+                }
+                .padding(.horizontal, 6)
+                .padding(.bottom, 3)
+            }
+            .background(NousTheme.cardBackground, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 22, style: .continuous)
+                    .strokeBorder(
+                        isPlanMode ? NousTheme.accent.opacity(0.65) : NousTheme.strongHairline,
+                        lineWidth: isPlanMode ? 1.5 : 1
+                    )
+            )
+            .shadow(color: Color.black.opacity(0.06), radius: 8, y: 2)
+            .padding(.horizontal, 12)
+            .padding(.top, 2)
+            .padding(.bottom, 8)
+            .accessibilityElement(children: .contain)
+            .accessibilityIdentifier("conversation-composer-card")
+        }
+        .background(NousTheme.canvas)
+        .overlay(alignment: .top) { Divider().overlay(NousTheme.hairline) }
+    }
+
+    @ViewBuilder
+    private func mergedStatusIndicator(caps: ProviderNativeCapabilitiesSnapshot?) -> some View {
+        let activeGoal = (caps?.goalState?.isActiveOrPaused == true) ? caps?.goalState : nil
+
+        if isCompacting {
+            HStack(spacing: 8) {
+                ProgressView()
+                    .controlSize(.mini)
+                    .tint(NousTheme.accent)
+                Text(L10n.t("Compacting context in-place…", "底层正在原地压缩上下文…"))
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(NousTheme.inkPrimary)
+                Spacer()
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 6)
+            .background(NousTheme.accent.opacity(0.1))
+            .accessibilityIdentifier("conversation-compacting-banner")
+        } else if isPlanMode {
+            HStack(spacing: 8) {
+                Image(systemName: "ruler")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(NousTheme.accent)
+                if let goal = activeGoal {
+                    Text(L10n.t(
+                        "Plan · Goal: \(goal.objective)",
+                        "Plan 模式 · Goal：\(goal.objective)"
+                    ))
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(NousTheme.inkPrimary)
+                    .lineLimit(1)
+                } else {
+                    Text(L10n.t(
+                        "Plan mode active · Read-only design first",
+                        "Plan 模式已开启 · 先输出方案，不直接改文件"
+                    ))
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(NousTheme.inkPrimary)
+                    .lineLimit(1)
+                }
+                Spacer(minLength: 4)
+                Button {
+                    togglePlanMode()
+                } label: {
+                    Text(L10n.t("Exit Plan", "退出 Plan"))
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(NousTheme.accent)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4)
+                        .background(NousTheme.accentSoft, in: Capsule())
+                        .frame(minHeight: 32)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(CalmPressButtonStyle())
+                .disabled(isSwitchingMode)
+                .accessibilityIdentifier("conversation-exit-plan-button")
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 4)
+            .background(NousTheme.accent.opacity(0.09))
+            .accessibilityElement(children: .contain)
+            .accessibilityIdentifier("conversation-plan-mode-banner")
+        } else if let goal = activeGoal {
+            HStack(spacing: 6) {
+                Image(systemName: "target")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(NousTheme.ok)
+                Text(
+                    L10n.t(
+                        "Goal: \(goal.objective)",
+                        "Goal 运行中：\(goal.objective)"
+                    )
+                )
+                .font(.caption.weight(.medium))
+                .foregroundStyle(NousTheme.inkPrimary)
+                .lineLimit(1)
+                Spacer()
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 6)
+            .background(NousTheme.ok.opacity(0.09))
+            .accessibilityIdentifier("conversation-goal-banner")
+        }
+    }
+
+    private func followUpQueueStrip(queue: SessionQueueState, isRunning: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 6) {
+                Image(systemName: queue.paused ? "pause.circle.fill" : "list.number")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(queue.paused ? NousTheme.warn : NousTheme.accent)
+                Text(
+                    queue.paused
+                        ? L10n.t(
+                            "Queue Paused (\(queue.items.count))",
+                            "追问队列已暂停 (\(queue.items.count))"
+                        )
+                        : L10n.t(
+                            "Queued Follow-Ups (\(queue.items.count))",
+                            "待发追问队列 (\(queue.items.count))"
+                        )
+                )
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(NousTheme.inkSecondary)
+
+                Spacer(minLength: 4)
+
+                if queue.paused {
+                    Button {
+                        Haptics.selection()
+                        Task { _ = await store.resumeSessionQueue(sessionId: sessionId) }
+                    } label: {
+                        Text(L10n.t("Resume", "继续发送"))
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(NousTheme.accent)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(NousTheme.accentSoft, in: Capsule())
+                    }
+                    .buttonStyle(CalmPressButtonStyle())
+                    .accessibilityIdentifier("conversation-queue-resume-button")
+                }
+            }
+            .padding(.horizontal, 14)
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(Array(queue.items.enumerated()), id: \.element.id) { idx, item in
+                        HStack(spacing: 4) {
+                            Text("#\(idx + 1)")
+                                .font(.caption2.monospacedDigit().weight(.bold))
+                                .foregroundStyle(NousTheme.accent)
+                            Text(item.userPrompt)
+                                .font(.caption)
+                                .foregroundStyle(NousTheme.inkPrimary)
+                                .lineLimit(1)
+                                .frame(maxWidth: 180, alignment: .leading)
+
+                            if isRunning {
+                                Button {
+                                    Haptics.medium()
+                                    Task { _ = await store.promoteQueuedTurnToSteer(sessionId: sessionId, itemId: item.id) }
+                                } label: {
+                                    Image(systemName: "arrow.triangle.turn.up.right.circle.fill")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(NousTheme.accent)
+                                        .frame(minWidth: 32, minHeight: 32)
+                                        .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel(L10n.t("Steer now", "立即插话发送"))
+                                .accessibilityIdentifier("conversation-queue-promote-\(item.id)")
+                            }
+
+                            Button {
+                                Haptics.light()
+                                Task { _ = await store.deleteQueuedTurn(sessionId: sessionId, itemId: item.id) }
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .font(.caption)
+                                    .foregroundStyle(NousTheme.inkTertiary)
+                                    .frame(minWidth: 32, minHeight: 32)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(L10n.t("Remove queued prompt", "移除排队消息"))
+                            .accessibilityIdentifier("conversation-queue-remove-\(item.id)")
+                        }
+                        .padding(.leading, 10)
+                        .padding(.trailing, 4)
+                        .padding(.vertical, 3)
+                        .calmCard(
+                            cornerRadius: 12,
+                            fill: NousTheme.surfaceElevated,
+                            border: queue.paused ? NousTheme.warn.opacity(0.35) : NousTheme.hairline
+                        )
+                        .accessibilityElement(children: .contain)
+                        .accessibilityIdentifier("conversation-queue-item-\(item.id)")
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 2)
+            }
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("conversation-followup-queue-strip")
+    }
+
+    @ViewBuilder
+    private func inlineSlashSuggestionRow(_ suggestion: UnifiedSlashSuggestion, isRunning: Bool) -> some View {
+        switch suggestion {
+        case .planMode(let active):
+            Button {
+                composerText = UnifiedSlashHubHelper.removingActiveSlashToken(from: composerText)
+                togglePlanMode()
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "ruler")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(NousTheme.accent)
+                    Text("/plan")
+                        .font(.caption.monospaced().weight(.semibold))
+                        .foregroundStyle(NousTheme.accent)
+                    Text(L10n.t("Toggle Plan mode", "切换 Plan 模式"))
+                        .font(.caption2)
+                        .foregroundStyle(NousTheme.inkSecondary)
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                    Text(active ? L10n.t("ON", "已开启") : L10n.t("OFF", "已关闭"))
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(active ? NousTheme.accent : NousTheme.inkSecondary)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(active ? NousTheme.accentSoft : NousTheme.surfaceSubtle, in: Capsule())
+                }
+                .padding(.horizontal, 12)
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(isSwitchingMode)
+            .accessibilityIdentifier("conversation-inline-slash-plan")
+
+        case .nativeCommand(let cmd):
+            let isCompactCmd = cmd.name.lowercased() == "compact" || cmd.semanticTags.contains("compact")
+            let disabled = isCompactCmd && (isRunning || isCompacting)
+            Button {
+                guard !disabled else { return }
+                composerText = UnifiedSlashHubHelper.removingActiveSlashToken(from: composerText)
+                handleNativeSlashCommandSelection(cmd, deferPresentation: false)
+            } label: {
+                HStack(spacing: 8) {
+                    Text("/\(cmd.name)")
+                        .font(.caption.monospaced().weight(.semibold))
+                        .foregroundStyle(disabled ? NousTheme.inkTertiary : NousTheme.accent)
+                    if !cmd.description.isEmpty {
+                        Text(cmd.description)
+                            .font(.caption2)
+                            .foregroundStyle(NousTheme.inkSecondary)
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 4)
+                    if let hint = cmd.inputHint, !hint.isEmpty {
+                        Text(hint)
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(NousTheme.inkTertiary)
+                            .lineLimit(1)
+                    }
+                }
+                .padding(.horizontal, 12)
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(disabled)
+            .accessibilityIdentifier("conversation-inline-slash-\(cmd.name)")
+
+        case .promptTemplate(let tpl):
+            Button {
+                handleInlinePromptTemplateSelection(tpl)
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "text.badge.plus")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(NousTheme.delegation)
+                    Text("/\(tpl.slug)")
+                        .font(.caption.monospaced().weight(.semibold))
+                        .foregroundStyle(NousTheme.inkPrimary)
+                    Text(tpl.title)
+                        .font(.caption2)
+                        .foregroundStyle(NousTheme.inkSecondary)
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                    Text(L10n.t("Template", "模板"))
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(NousTheme.delegation)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(NousTheme.delegation.opacity(0.14), in: Capsule())
+                }
+                .padding(.horizontal, 12)
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("conversation-inline-slash-template-\(tpl.slug)")
+        }
+    }
+
+    private var attachmentFallbackThumb: some View {
+        RoundedRectangle(cornerRadius: 10, style: .continuous)
+            .fill(NousTheme.surfaceSubtle)
+            .frame(width: 56, height: 56)
+            .overlay(Image(systemName: "photo").foregroundStyle(NousTheme.inkSecondary))
+    }
+
+    private func offlineOutboxStrip(count: Int) -> some View {
+        let isOnline = store.connectionStatus.badge != .offline && store.connectionStatus.badge != .connecting
+        let flushing = store.isFlushingOfflineOutbox
+        return HStack(spacing: 8) {
+            if flushing {
+                ProgressView()
+                    .controlSize(.mini)
+                    .tint(NousTheme.warn)
+            } else {
+                Image(systemName: "clock.arrow.circlepath")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(NousTheme.warn)
+            }
+            Text(
+                flushing
+                    ? L10n.t("Syncing offline queue…", "正在发送离线队列…")
+                    : L10n.t(
+                        "Offline Queue · \(count) pending",
+                        "离线队列 · \(count) 条待发"
+                    )
+            )
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(NousTheme.inkPrimary)
+            .lineLimit(1)
+
+            Spacer(minLength: 4)
+
+            Button {
+                Haptics.light()
+                Task { await store.retryOfflineOutboxNow() }
+            } label: {
+                Text(
+                    isOnline
+                        ? L10n.t("Retry Now", "立即重试")
+                        : L10n.t("Reconnect", "尝试重连")
+                )
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(NousTheme.inkPrimary)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 4)
+                .background(NousTheme.surfaceElevated, in: Capsule())
+                .overlay(Capsule().strokeBorder(NousTheme.hairline, lineWidth: 1))
+            }
+            .buttonStyle(CalmPressButtonStyle())
+            .disabled(flushing)
+            .accessibilityIdentifier("conversation-offline-outbox-retry-button")
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 7)
+        .background(NousTheme.warn.opacity(0.12))
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("conversation-offline-outbox-strip")
+    }
+
+    // MARK: - Composer Submission, Slash Commands & Voice Lifecycle
+
+    private func togglePlanMode(preferredTargetModeId: String? = nil) {
+        guard !isSwitchingMode else { return }
+        let targetId: String?
+        if let caps = nativeCapabilities {
+            if caps.isPlanMode {
+                targetId = caps.togglePlanTargetModeId
+            } else if let pref = preferredTargetModeId, !pref.isEmpty {
+                targetId = pref
+            } else {
+                targetId = caps.togglePlanTargetModeId
+            }
+        } else {
+            targetId = preferredTargetModeId
+        }
+        guard let resolvedModeId = targetId, !resolvedModeId.isEmpty else { return }
+        Haptics.selection()
+        isSwitchingMode = true
+        Task {
+            _ = await store.setSessionMode(sessionId: sessionId, modeId: resolvedModeId)
+            isSwitchingMode = false
+        }
+    }
+
+    private func handleInlinePromptTemplateSelection(_ summary: PromptTemplateSummary) {
+        Haptics.selection()
+        if let detail = summary.toDetail(), detail.resolvedVariables.isEmpty {
+            Haptics.success()
+            composerText = UnifiedSlashHubHelper.replacingActiveSlashToken(
+                in: composerText,
+                with: detail.body
+            )
+            isComposerFocused = true
+            return
+        }
+        initialTemplateForSlashSheet = summary
+        showNativeSlashSheet = true
+    }
+
+    private func executePendingSlashSheetAction() {
+        guard let action = pendingSlashSheetAction else { return }
+        pendingSlashSheetAction = nil
+        onRequestSlashSheetAction(action)
+    }
+
+    private func handleNativeSlashCommandSelection(
+        _ cmd: ProviderSlashCommand,
+        deferPresentation: Bool = false
+    ) {
+        switch cmd.action {
+        case .modeToggle:
+            togglePlanMode(preferredTargetModeId: cmd.targetModeId)
+        case .immediate:
+            let lower = cmd.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if lower == "compact" || cmd.semanticTags.contains("compact") {
+                Haptics.medium()
+                Task {
+                    _ = await store.triggerSessionCompact(sessionId: sessionId)
+                }
+            } else {
+                Haptics.medium()
+                Task {
+                    _ = await store.sendTurnOrSteer(sessionId: sessionId, text: "/\(cmd.name)")
+                }
+            }
+        case .nousRemap:
+            let target = (cmd.remapTarget ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let lowerName = cmd.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let action: ConversationSlashSheetRequest?
+            if target == "/model" || target == "/effort" || lowerName == "model" || lowerName == "effort" {
+                action = .modelSwitcher
+            } else if target == "/new" || target == "/clear" || lowerName == "new" || lowerName == "clear" {
+                action = .newSession
+            } else if target == "/rename" || lowerName == "rename" {
+                action = .renameSession
+            } else {
+                action = nil
+            }
+            if let action {
+                Haptics.selection()
+                if deferPresentation {
+                    pendingSlashSheetAction = action
+                } else {
+                    onRequestSlashSheetAction(action)
+                }
+            }
+        case .promptPrefix:
+            Haptics.selection()
+            activeNativeCommand = cmd
+            isComposerFocused = true
+        case .blocked:
+            break
+        }
+    }
+
+    private func enqueueComposerDraft() {
+        let rawText = composerText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let prefixCmd = activeNativeCommand
+        let text: String
+        if let prefixCmd {
+            let cleanName = prefixCmd.name.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+            text = rawText.isEmpty ? "/\(cleanName)" : "/\(cleanName) \(rawText)"
+        } else {
+            text = rawText
+        }
+        let refs = pendingAttachments.map(\.ref)
+        guard (!text.isEmpty || !refs.isEmpty), !isQueueActionBusy, !isSendingTurn else { return }
+
+        Haptics.selection()
+        isQueueActionBusy = true
+        let payloadText = text.isEmpty ? "[Attached image]" : text
+        Task {
+            let ok = await store.enqueueSessionTurn(
+                sessionId: sessionId,
+                userPrompt: payloadText,
+                artifacts: refs,
+                dispatchIfIdle: true
+            )
+            isQueueActionBusy = false
+            if ok {
+                composerText = ""
+                activeNativeCommand = nil
+                pendingAttachments = []
+                Haptics.success()
+            } else {
+                Haptics.error()
+            }
+        }
+    }
+
+    private func submitComposerDraft() {
+        let rawText = composerText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let prefixCmd = activeNativeCommand
+        let refs = pendingAttachments.map(\.ref)
+
+        // Intercept direct-typed native slash commands (/compact, /plan, /clear, /model, /effort,
+        // /rename, provider immediate/remap/mode commands) and Tier 4b blocked commands on Send
+        if prefixCmd == nil && refs.isEmpty && !rawText.isEmpty {
+            if let directAction = ProviderNativeCapabilitiesSnapshot.resolveDirectTypedSlashCommand(
+                rawText,
+                capabilities: nativeCapabilities
+            ) {
+                switch directAction {
+                case .compact:
+                    guard !(session?.isActiveTurn ?? false), !isCompacting else {
+                        Haptics.warning()
+                        return
+                    }
+                    composerText = ""
+                    Haptics.medium()
+                    Task { _ = await store.triggerSessionCompact(sessionId: sessionId) }
+                    return
+                case .togglePlan(let targetModeId):
+                    composerText = ""
+                    togglePlanMode(preferredTargetModeId: targetModeId)
+                    return
+                case .newSession:
+                    composerText = ""
+                    Haptics.selection()
+                    onRequestSlashSheetAction(.newSession)
+                    return
+                case .openModelMenu:
+                    composerText = ""
+                    Haptics.selection()
+                    onRequestSlashSheetAction(.modelSwitcher)
+                    return
+                case .openRename:
+                    composerText = ""
+                    Haptics.selection()
+                    onRequestSlashSheetAction(.renameSession)
+                    return
+                case .sendImmediate(let command):
+                    composerText = ""
+                    Haptics.medium()
+                    isSendingTurn = true
+                    Task {
+                        let ok = await store.sendTurnOrSteer(sessionId: sessionId, text: command)
+                        isSendingTurn = false
+                        if !ok {
+                            composerText = rawText
+                            Haptics.error()
+                        }
+                    }
+                    return
+                case .blocked(let command, let description):
+                    Haptics.error()
+                    let detail = description.trimmingCharacters(in: .whitespacesAndNewlines)
+                    blockedSlashAlertMessage = detail.isEmpty
+                        ? L10n.t(
+                            "\(command) is blocked in Nous sessions to protect CLI state and credentials.",
+                            "\(command) 已在 Nous 会话中拦截，以保护 CLI 状态与凭据安全。"
+                        )
+                        : L10n.t(
+                            "\(command) is blocked in Nous sessions (\(detail)).",
+                            "\(command) 已在 Nous 会话中拦截（\(detail)）。"
+                        )
+                    return
+                }
+            }
+        }
+
+        let text: String
+        if let prefixCmd {
+            let cleanName = prefixCmd.name.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+            text = rawText.isEmpty ? "/\(cleanName)" : "/\(cleanName) \(rawText)"
+        } else {
+            text = rawText
+        }
+        guard (!text.isEmpty || !refs.isEmpty), !isSendingTurn else { return }
+
+        Haptics.medium()
+        isSendingTurn = true
+        let payloadText = text.isEmpty ? "[Attached image]" : text
+        Task {
+            let ok = await store.sendTurnOrSteer(
+                sessionId: sessionId,
+                text: payloadText,
+                artifacts: refs
+            )
+            isSendingTurn = false
+            if ok {
+                composerText = ""
+                activeNativeCommand = nil
+                pendingAttachments = []
+            } else {
+                Haptics.error()
+            }
+        }
+    }
+
+    private func handleVoiceDragChanged(translationHeight: CGFloat) {
+        if !isHoldingVoice && voiceHoldDelayTask == nil {
+            voiceErrorToast = nil
+            voiceHoldDelayTask = Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 150_000_000)
+                guard !Task.isCancelled else { return }
+                Haptics.medium()
+                isHoldingVoice = true
+                isCancellingVoiceDrag = false
+                voiceHoldStartedAt = Date()
+                await voiceDispatcher.startListening(
+                    bots: store.snapshot.bots,
+                    projects: store.snapshot.projects,
+                    preferredBot: bot
+                )
+            }
+        }
+
+        if isHoldingVoice {
+            let nextCancel = translationHeight < -60
+            if nextCancel != isCancellingVoiceDrag {
+                Haptics.selection()
+                isCancellingVoiceDrag = nextCancel
+            }
+        }
+    }
+
+    private func handleVoiceDragEnded() {
+        voiceHoldDelayTask?.cancel()
+        voiceHoldDelayTask = nil
+
+        guard isHoldingVoice else {
+            return
+        }
+
+        let cancelled = isCancellingVoiceDrag
+        isHoldingVoice = false
+        isCancellingVoiceDrag = false
+        voiceHoldStartedAt = nil
+
+        if cancelled {
+            Haptics.warning()
+            voiceDispatcher.cancel()
+            return
+        }
+
+        Haptics.light()
+        Task {
+            let routed = await voiceDispatcher.stopListeningAndFinalize()
+            let spoken = routed?.prompt.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            guard !spoken.isEmpty else { return }
+            if store.voiceReleaseToSend {
+                let ok = await store.sendTurnOrSteer(sessionId: sessionId, text: spoken)
+                if !ok {
+                    voiceConfirmText = spoken
+                    showVoiceConfirmBar = true
+                }
+            } else {
+                voiceConfirmText = spoken
+                showVoiceConfirmBar = true
+            }
+        }
+    }
+
+    private func cancelActiveVoiceHold() {
+        voiceHoldDelayTask?.cancel()
+        voiceHoldDelayTask = nil
+        if isHoldingVoice || voiceDispatcher.isListening {
+            isHoldingVoice = false
+            isCancellingVoiceDrag = false
+            voiceHoldStartedAt = nil
+            voiceDispatcher.cancel()
+        }
+    }
+
+    private func toggleVoiceHoldForAccessibility() {
+        if isHoldingVoice || voiceDispatcher.isListening {
+            isCancellingVoiceDrag = false
+            handleVoiceDragEnded()
+            return
+        }
+        voiceErrorToast = nil
+        Haptics.medium()
+        isHoldingVoice = true
+        isCancellingVoiceDrag = false
+        voiceHoldStartedAt = Date()
+        Task {
+            await voiceDispatcher.startListening(
+                bots: store.snapshot.bots,
+                projects: store.snapshot.projects,
+                preferredBot: bot
+            )
+        }
+    }
+
+    // MARK: - 48MP Memory-Safe ImageIO Photo Downsampling & Upload
+
+    private func uploadPickedPhoto(_ item: PhotosPickerItem) async {
+        isUploadingAttachment = true
+        defer { isUploadingAttachment = false }
+        guard let rawData = try? await item.loadTransferable(type: Data.self), !rawData.isEmpty else { return }
+
+        let processed = await Task.detached(priority: .userInitiated) {
+            Self.downsamplePhotoWithImageIO(rawData: rawData)
+        }.value
+
+        do {
+            let uploaded = try await store.uploadAttachment(
+                data: processed.uploadData,
+                mimeType: processed.mimeType,
+                sessionId: sessionId,
+                filename: "photo-\(Int(Date().timeIntervalSince1970)).\(processed.fileExtension)"
+            )
+            #if canImport(UIKit)
+            let thumbImage = processed.thumbnailCGImage.map { UIImage(cgImage: $0) }
+            pendingAttachments.append(PendingPhotoAttachment(id: uploaded.id, ref: uploaded, thumbnail: thumbImage))
+            #else
+            pendingAttachments.append(PendingPhotoAttachment(id: uploaded.id, ref: uploaded))
+            #endif
+            Haptics.success()
+        } catch {
+            Haptics.error()
+        }
+    }
+
+    private nonisolated static func downsamplePhotoWithImageIO(rawData: Data) -> DownsampledPhotoPayload {
+        guard let source = CGImageSourceCreateWithData(rawData as CFData, nil) else {
+            return DownsampledPhotoPayload(
+                uploadData: rawData,
+                mimeType: detectImageMime(from: rawData),
+                fileExtension: "jpg",
+                thumbnailCGImage: nil
+            )
+        }
+
+        let thumbOptions: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: 168,
+            kCGImageSourceShouldCacheImmediately: true,
+        ]
+        let thumbCG = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOptions as CFDictionary)
+
+        let uploadOptions: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: 2048,
+            kCGImageSourceShouldCacheImmediately: true,
+        ]
+        if let uploadCG = CGImageSourceCreateThumbnailAtIndex(source, 0, uploadOptions as CFDictionary),
+           let jpegData = encodeCGImageToJPEG(uploadCG, quality: 0.82) {
+            return DownsampledPhotoPayload(
+                uploadData: jpegData,
+                mimeType: "image/jpeg",
+                fileExtension: "jpg",
+                thumbnailCGImage: thumbCG
+            )
+        }
+
+        let mime = detectImageMime(from: rawData)
+        let ext: String = switch mime {
+        case "image/png": "png"
+        case "image/webp": "webp"
+        default: "jpg"
+        }
+        return DownsampledPhotoPayload(
+            uploadData: rawData,
+            mimeType: mime,
+            fileExtension: ext,
+            thumbnailCGImage: thumbCG
+        )
+    }
+
+    private nonisolated static func encodeCGImageToJPEG(_ cgImage: CGImage, quality: CGFloat) -> Data? {
+        #if canImport(UIKit)
+        return UIImage(cgImage: cgImage).jpegData(compressionQuality: quality)
+        #else
+        let data = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(data as CFMutableData, "public.jpeg" as CFString, 1, nil) else {
+            return nil
+        }
+        let props: [CFString: Any] = [kCGImageDestinationLossyCompressionQuality: quality]
+        CGImageDestinationAddImage(dest, cgImage, props as CFDictionary)
+        guard CGImageDestinationFinalize(dest) else { return nil }
+        return data as Data
+        #endif
+    }
+
+    private nonisolated static func detectImageMime(from data: Data) -> String {
+        guard data.count >= 12 else { return "image/jpeg" }
+        let bytes = [UInt8](data.prefix(12))
+        if bytes[0] == 0x89 && bytes[1] == 0x50 && bytes[2] == 0x4E && bytes[3] == 0x47 {
+            return "image/png"
+        }
+        if bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
+            return "image/jpeg"
+        }
+        if bytes[0] == 0x52 && bytes[1] == 0x49 && bytes[2] == 0x46 && bytes[3] == 0x46
+            && bytes[8] == 0x57 && bytes[9] == 0x45 && bytes[10] == 0x42 && bytes[11] == 0x50 {
+            return "image/webp"
+        }
+        return "image/jpeg"
+    }
+}
+
+// MARK: - Unified Searchable `/` Slash Hub (Plan Mode + Native Commands + Prompt Templates + CLI Skills)
+
+private struct NativeSlashCommandsSheet: View {
+    @Bindable var store: MultiHubStore
+    let botId: String?
+    let capabilities: ProviderNativeCapabilitiesSnapshot?
+    let isRunning: Bool
+    let isCompacting: Bool
+    let isSwitchingMode: Bool
+    let initialTemplate: PromptTemplateSummary?
+    let onTogglePlanMode: () -> Void
+    let onSelectCommand: (ProviderSlashCommand) -> Void
+    let onInsertTemplatePrompt: (String) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var selectedDetent: PresentationDetent = .large
+    @State private var searchQuery: String = ""
+    @State private var selectedTemplateCategory: PromptTemplateCategory? = nil
+    @State private var isLoadingTemplates = false
+    @State private var isLoadingTemplateDetail = false
+    @State private var selectedTemplate: PromptTemplateDetail? = nil
+    @State private var variableValues: [String: String] = [:]
+
+    private var supportsPlanToggle: Bool {
+        capabilities?.supportsPlanToggle == true
+    }
+
+    private var isPlanMode: Bool {
+        capabilities?.isPlanMode == true
+    }
+
+    private var showPlanSection: Bool {
+        supportsPlanToggle && UnifiedSlashHubHelper.matchesPlanMode(query: searchQuery)
+    }
+
+    private var filteredCommands: (primary: [ProviderSlashCommand], skills: [ProviderSlashCommand]) {
+        guard let caps = capabilities else { return ([], []) }
+        let raw = caps.filteredCommands(query: searchQuery, includeSkillsWhenEmpty: true)
+        let primary = supportsPlanToggle
+            ? raw.primary.filter { !ProviderNativeCapabilitiesSnapshot.isPlanToggleCommand($0) }
+            : raw.primary
+        return (primary, raw.skills)
+    }
+
+    private var filteredTemplates: [PromptTemplateSummary] {
+        UnifiedSlashHubHelper.filterTemplates(
+            store.promptTemplates,
+            query: searchQuery,
+            category: selectedTemplateCategory
+        )
+    }
+
+    private var hasAnyVisibleContent: Bool {
+        showPlanSection
+            || !filteredCommands.primary.isEmpty
+            || !filteredTemplates.isEmpty
+            || !filteredCommands.skills.isEmpty
+            || isLoadingTemplates
+    }
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                if let detail = selectedTemplate {
+                    PromptTemplateFillFormView(
+                        detail: detail,
+                        variableValues: $variableValues,
+                        isLoadingDetail: isLoadingTemplateDetail,
+                        onInsert: { rendered in
+                            onInsertTemplatePrompt(rendered)
+                        }
+                    )
+                } else {
+                    slashHubListView
+                }
+            }
+            .navigationTitle(selectedTemplate?.title ?? L10n.t("Slash Hub", "快捷指令与模板"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                if selectedTemplate != nil {
+                    ToolbarItem(placement: .topBarLeading) {
+                        Button {
+                            Haptics.selection()
+                            selectedTemplate = nil
+                            variableValues = [:]
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "chevron.left")
+                                    .font(.caption.weight(.semibold))
+                                Text(L10n.t("Back", "返回"))
+                            }
+                        }
+                        .accessibilityIdentifier("prompt-templates-back-button")
+                    }
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button(L10n.t("Done", "完成")) { dismiss() }
+                        .accessibilityIdentifier("slash-hub-done-button")
+                }
+            }
+            .task {
+                if store.promptTemplates.isEmpty && !store.promptTemplatesUnsupportedByHub {
+                    isLoadingTemplates = true
+                    _ = await store.fetchPromptTemplates(botId: botId)
+                    isLoadingTemplates = false
+                }
+                if let initialTemplate {
+                    await openTemplate(initialTemplate, insertImmediatelyIfNoVars: false)
+                }
+            }
+        }
+        .presentationDetents([.medium, .large], selection: $selectedDetent)
+        .presentationDragIndicator(.visible)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("native-slash-commands-sheet")
+    }
+
+    private var slashHubListView: some View {
+        List {
+            if showPlanSection {
+                Section(L10n.t("Plan Mode", "规划模式")) {
+                    Button {
+                        Haptics.selection()
+                        onTogglePlanMode()
+                    } label: {
+                        HStack(spacing: 10) {
+                            Image(systemName: "ruler")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(isPlanMode ? NousTheme.accent : NousTheme.inkSecondary)
+                                .frame(width: 28, height: 28)
+                                .background(
+                                    isPlanMode ? NousTheme.accentSoft : NousTheme.surfaceSubtle,
+                                    in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                )
+
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("/plan")
+                                    .font(.subheadline.monospaced().weight(.semibold))
+                                    .foregroundStyle(NousTheme.inkPrimary)
+                                Text(L10n.t(
+                                    "Read-only design first before modifying files",
+                                    "先输出方案设计，不直接修改文件"
+                                ))
+                                .font(.caption)
+                                .foregroundStyle(NousTheme.inkSecondary)
+                                .lineLimit(2)
+                            }
+
+                            Spacer(minLength: 4)
+
+                            Text(isPlanMode ? L10n.t("ON", "已开启") : L10n.t("OFF", "已关闭"))
+                                .font(.caption2.weight(.bold))
+                                .foregroundStyle(isPlanMode ? NousTheme.primaryButtonFg : NousTheme.inkSecondary)
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 4)
+                                .background(
+                                    isPlanMode ? NousTheme.primaryButtonBg : NousTheme.surfaceSubtle,
+                                    in: Capsule()
+                                )
+                        }
+                        .padding(.vertical, 3)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(isSwitchingMode)
+                    .listRowBackground(NousTheme.cardBackground)
+                    .accessibilityIdentifier("slash-hub-plan-toggle")
+                }
+            }
+
+            if !filteredCommands.primary.isEmpty, let caps = capabilities {
+                Section {
+                    ForEach(filteredCommands.primary) { cmd in
+                        commandRow(cmd)
+                    }
+                } header: {
+                    HStack(spacing: 6) {
+                        Text(L10n.t("Native Commands", "原生指令"))
+                        Text(caps.providerShortBadge)
+                            .font(.caption2.monospaced().weight(.semibold))
+                            .foregroundStyle(NousTheme.accent)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1)
+                            .background(NousTheme.accentSoft, in: Capsule())
+                        if caps.isFallbackSource {
+                            Text(L10n.t("Baseline", "基线"))
+                                .font(.caption2.weight(.medium))
+                                .foregroundStyle(NousTheme.inkTertiary)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1)
+                                .background(NousTheme.surfaceSubtle, in: Capsule())
+                        }
+                    }
+                }
+            }
+
+            if !store.promptTemplatesUnsupportedByHub && (!store.promptTemplates.isEmpty || isLoadingTemplates) {
+                Section {
+                    if !store.promptTemplates.isEmpty {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 6) {
+                                templateCategoryChip(title: L10n.t("All", "全部"), category: nil, idSuffix: "all")
+                                ForEach(PromptTemplateCategory.standardCategories) { cat in
+                                    templateCategoryChip(
+                                        title: PromptTemplateDisplayHelper.categoryLabel(cat),
+                                        category: cat,
+                                        idSuffix: cat.rawValue
+                                    )
+                                }
+                            }
+                            .padding(.vertical, 2)
+                        }
+                        .listRowInsets(EdgeInsets(top: 6, leading: 12, bottom: 6, trailing: 12))
+                        .listRowBackground(NousTheme.cardBackground)
+                    }
+
+                    if isLoadingTemplates && store.promptTemplates.isEmpty {
+                        HStack(spacing: 8) {
+                            ProgressView().controlSize(.small)
+                            Text(L10n.t("Loading prompt templates…", "正在加载提示词模板…"))
+                                .font(.caption)
+                                .foregroundStyle(NousTheme.inkSecondary)
+                        }
+                        .listRowBackground(NousTheme.cardBackground)
+                    } else if filteredTemplates.isEmpty {
+                        Text(L10n.t("No matching templates", "暂无匹配的提示词模板"))
+                            .font(.caption)
+                            .foregroundStyle(NousTheme.inkTertiary)
+                            .listRowBackground(NousTheme.cardBackground)
+                    } else {
+                        ForEach(filteredTemplates) { tpl in
+                            templateRow(tpl)
+                        }
+                    }
+                } header: {
+                    Text(L10n.t("Prompt Templates", "提示词模板"))
+                }
+            }
+
+            if !filteredCommands.skills.isEmpty {
+                Section(L10n.t("CLI Skills", "CLI 技能")) {
+                    ForEach(filteredCommands.skills) { cmd in
+                        commandRow(cmd)
+                    }
+                }
+            }
+
+            if !hasAnyVisibleContent {
+                ContentUnavailableView(
+                    L10n.t("No Matching Commands or Templates", "未找到匹配的指令或模板"),
+                    systemImage: "magnifyingglass"
+                )
+            }
+        }
+        .listStyle(.insetGrouped)
+        .nousGroupedFormStyle()
+        .accessibilityIdentifier("slash-hub-list")
+        .searchable(
+            text: $searchQuery,
+            placement: .navigationBarDrawer(displayMode: .always),
+            prompt: L10n.t("Search /plan, commands, templates & skills…", "搜索 /plan、指令、提示词模板或技能…")
+        )
+    }
+
+    private func templateCategoryChip(title: String, category: PromptTemplateCategory?, idSuffix: String) -> some View {
+        let isSelected = selectedTemplateCategory == category
+        return Button {
+            Haptics.selection()
+            selectedTemplateCategory = category
+        } label: {
+            Text(title)
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(isSelected ? NousTheme.primaryButtonFg : NousTheme.inkSecondary)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(
+                    isSelected ? NousTheme.primaryButtonBg : NousTheme.surfaceSubtle,
+                    in: Capsule()
+                )
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("prompt-templates-category-\(idSuffix)")
+    }
+
+    private func templateRow(_ tpl: PromptTemplateSummary) -> some View {
+        let placeholderCount = max(
+            tpl.variables.count,
+            tpl.body.map { PromptTemplateInterpolator.extractPlaceholders(from: $0).count } ?? 0
+        )
+
+        return Button {
+            Haptics.selection()
+            Task { await openTemplate(tpl, insertImmediatelyIfNoVars: true) }
+        } label: {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(alignment: .center, spacing: 6) {
+                    Text(tpl.title)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(NousTheme.inkPrimary)
+                        .lineLimit(1)
+
+                    Spacer(minLength: 4)
+
+                    Text(PromptTemplateDisplayHelper.scopeLabel(tpl.scope))
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(PromptTemplateDisplayHelper.scopeTint(tpl.scope))
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(PromptTemplateDisplayHelper.scopeTint(tpl.scope).opacity(0.14), in: Capsule())
+
+                    Image(systemName: placeholderCount > 0 ? "chevron.right" : "text.insert")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(NousTheme.inkTertiary)
+                }
+
+                if !tpl.description.isEmpty {
+                    Text(tpl.description)
+                        .font(.caption)
+                        .foregroundStyle(NousTheme.inkSecondary)
+                        .lineLimit(2)
+                        .multilineTextAlignment(.leading)
+                }
+
+                HStack(spacing: 8) {
+                    Text("/\(tpl.slug)")
+                        .font(.caption2.monospaced())
+                        .foregroundStyle(NousTheme.inkTertiary)
+
+                    Text(PromptTemplateDisplayHelper.categoryLabel(tpl.category))
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(NousTheme.inkSecondary)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 1)
+                        .background(NousTheme.surfaceElevated, in: Capsule())
+
+                    if placeholderCount > 0 {
+                        Label(
+                            L10n.t("\(placeholderCount) vars", "\(placeholderCount) 个变量"),
+                            systemImage: "curlybraces"
+                        )
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(NousTheme.accent)
+                    }
+                    Spacer(minLength: 0)
+                }
+            }
+            .padding(.vertical, 2)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .listRowBackground(NousTheme.cardBackground)
+        .accessibilityIdentifier("prompt-template-row-\(tpl.slug)")
+    }
+
+    private func openTemplate(_ summary: PromptTemplateSummary, insertImmediatelyIfNoVars: Bool) async {
+        let immediate = summary.toDetail()
+        if let immediate, insertImmediatelyIfNoVars && immediate.resolvedVariables.isEmpty {
+            Haptics.success()
+            onInsertTemplatePrompt(immediate.body)
+            return
+        }
+        if let immediate {
+            applySelectedTemplate(immediate)
+        }
+        isLoadingTemplateDetail = true
+        let full = await store.fetchPromptTemplateDetail(slug: summary.slug, botId: botId)
+        isLoadingTemplateDetail = false
+
+        if let resolved = full ?? immediate {
+            if insertImmediatelyIfNoVars && resolved.resolvedVariables.isEmpty {
+                Haptics.success()
+                onInsertTemplatePrompt(resolved.body)
+            } else {
+                applySelectedTemplate(resolved)
+            }
+        }
+    }
+
+    private func applySelectedTemplate(_ detail: PromptTemplateDetail) {
+        selectedTemplate = detail
+        var initial: [String: String] = [:]
+        for v in detail.resolvedVariables {
+            if let existing = variableValues[v.name], !existing.isEmpty {
+                initial[v.name] = existing
+            } else if let def = v.defaultValue, !def.isEmpty {
+                initial[v.name] = def
+            }
+        }
+        variableValues = initial
+    }
+
+    @ViewBuilder
+    private func commandRow(_ cmd: ProviderSlashCommand) -> some View {
+        let isCompactCmd = cmd.name.lowercased() == "compact" || cmd.semanticTags.contains("compact")
+        let disabled = isCompactCmd && (isRunning || isCompacting)
+
+        Button {
+            guard !disabled else { return }
+            onSelectCommand(cmd)
+        } label: {
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 6) {
+                    Text("/\(cmd.name)")
+                        .font(.subheadline.monospaced().weight(.semibold))
+                        .foregroundStyle(disabled ? NousTheme.inkTertiary : NousTheme.inkPrimary)
+
+                    if let hint = cmd.inputHint, !hint.isEmpty {
+                        Text(hint)
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(NousTheme.inkTertiary)
+                            .lineLimit(1)
+                    }
+
+                    Spacer(minLength: 4)
+
+                    Text(actionBadgeText(for: cmd))
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(cmd.action == .modeToggle || cmd.action == .immediate ? NousTheme.accent : NousTheme.inkSecondary)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(
+                            (cmd.action == .modeToggle || cmd.action == .immediate ? NousTheme.accentSoft : NousTheme.surfaceSubtle),
+                            in: Capsule()
+                        )
+                }
+
+                if !cmd.description.isEmpty {
+                    Text(cmd.description)
+                        .font(.caption)
+                        .foregroundStyle(NousTheme.inkSecondary)
+                        .lineLimit(2)
+                }
+            }
+            .padding(.vertical, 2)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(disabled)
+        .listRowBackground(NousTheme.cardBackground)
+        .accessibilityIdentifier("native-slash-row-\(cmd.name)")
+    }
+
+    private func actionBadgeText(for cmd: ProviderSlashCommand) -> String {
+        switch cmd.action {
+        case .modeToggle:
+            return L10n.t("Mode", "切模式")
+        case .immediate:
+            return L10n.t("Run", "立即执行")
+        case .nousRemap:
+            return cmd.remapTarget.map { "→ \($0)" } ?? L10n.t("Nous", "快捷")
+        case .promptPrefix, .blocked:
+            return L10n.t("<args>", "<参数>")
+        }
+    }
+}

@@ -320,8 +320,10 @@ final class StabilizationAndNotificationsTests: XCTestCase {
         XCTAssertEqual(decoded.planSummary, MobilePlanSummary(completed: 3, total: 5))
         XCTAssertEqual(decoded.effectivePlanProgress, MobilePlanSummary(completed: 3, total: 5))
 
-        // Apply LiveStreamDelta stepCountDelta and currentContextTokens
+        // Apply LiveStreamDelta stepCountDelta and currentContextTokens -> must update StreamingActivityStore
+        // WITHOUT mutating store.snapshot (zero global view invalidation at 20Hz!)
         store.syncEngineDidUpdateSnapshot(CachedHubSnapshot(sessions: [decoded]))
+        let revisionBefore = store.snapshotRevision
         store.syncEngineDidReceiveEphemeralDelta(
             LiveStreamDelta(
                 sessionId: "sess_plan_1",
@@ -331,10 +333,15 @@ final class StabilizationAndNotificationsTests: XCTestCase {
                 currentContextTokens: 48_500
             )
         )
-        let updated = try XCTUnwrap(store.snapshot.sessions.first(where: { $0.id == "sess_plan_1" }))
-        XCTAssertEqual(updated.stepCount, 5)
-        XCTAssertEqual(updated.lastTurnContextTokens, 48_500)
-        XCTAssertEqual(updated.peakContextTokens, 48_500)
+        XCTAssertEqual(store.snapshotRevision, revisionBefore)
+        let snapshotSession = try XCTUnwrap(store.snapshot.sessions.first(where: { $0.id == "sess_plan_1" }))
+        XCTAssertEqual(snapshotSession.stepCount, 3, "Ephemeral delta must not mutate store.snapshot")
+        XCTAssertNil(snapshotSession.lastTurnContextTokens)
+        XCTAssertEqual(store.liveStream.activeStepDeltasBySession["sess_plan_1"], 2)
+        XCTAssertEqual(store.liveStream.liveContextTokensBySession["sess_plan_1"], 48_500)
+        XCTAssertEqual(store.effectiveStepCount(for: snapshotSession), 5)
+        XCTAssertEqual(store.effectiveContextTokens(for: snapshotSession), 48_500)
+        XCTAssertEqual(store.effectivePeakContextTokens(for: snapshotSession), 48_500)
     }
 
     // MARK: - 5. MobilePushEventKind 7-Case Resilient Decoding, Bark URL Split & Search Snippets

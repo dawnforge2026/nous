@@ -41,36 +41,23 @@ import {
 import { isMacOS } from "../lib/platform.js";
 import { dispatchOpenSplitSession } from "../hooks/useCockpitNavigation.js";
 
-export const OPEN_BROADCAST_MODAL_EVENT = "nous:open-broadcast-modal";
+import {
+  OPEN_BROADCAST_MODAL_EVENT,
+  dispatchOpenBroadcastModal,
+  type OpenBroadcastModalOptions,
+  type RaceForkSourcePrefill,
+  type RaceModalMode,
+} from "../lib/broadcast-modal-events.js";
+
+export {
+  OPEN_BROADCAST_MODAL_EVENT,
+  dispatchOpenBroadcastModal,
+  type OpenBroadcastModalOptions,
+  type RaceForkSourcePrefill,
+  type RaceModalMode,
+};
 export const BROADCAST_MIN_BOTS = 2;
 export const BROADCAST_MAX_BOTS = 6;
-
-export type RaceModalMode = "same_bot" | "mixed";
-
-export interface RaceForkSourcePrefill {
-  sessionId: string;
-  atTurn: number;
-  title?: string | null;
-  botId: string;
-  projectId?: string | null;
-  workstreamId?: string | null;
-  hasGitWorkspace?: boolean;
-  provider: string;
-  model: string;
-  effort?: string;
-}
-
-export interface OpenBroadcastModalOptions {
-  mode?: RaceModalMode;
-  forkSource?: RaceForkSourcePrefill;
-  projectId?: string | null;
-  workstreamId?: string | null;
-}
-
-export function dispatchOpenBroadcastModal(opts?: OpenBroadcastModalOptions): void {
-  if (typeof window === "undefined") return;
-  window.dispatchEvent(new CustomEvent<OpenBroadcastModalOptions | undefined>(OPEN_BROADCAST_MODAL_EVENT, { detail: opts }));
-}
 
 export function selectTopOnlineBotIds(
   bots: readonly BotSummary[],

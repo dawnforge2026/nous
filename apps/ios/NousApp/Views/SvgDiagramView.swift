@@ -118,7 +118,7 @@ struct SvgDiagramCard: View {
     private var headerBar: some View {
         let badgePill = HStack(spacing: 4) {
             Image(systemName: "square.on.circle")
-                .font(.system(size: 10.5, weight: .semibold))
+                .font(.caption2.weight(.semibold))
             Text(L10n.t("SVG Vector", "SVG · 矢量图"))
                 .font(.caption2.weight(.semibold))
                 .lineLimit(1)
@@ -157,7 +157,7 @@ struct SvgDiagramCard: View {
             Image(systemName: "arrow.up.left.and.arrow.down.right")
                 .font(.caption2.weight(.semibold))
                 .foregroundStyle(NousTheme.inkSecondary)
-                .frame(minWidth: 28, minHeight: 28)
+                .frame(minWidth: 44, minHeight: 44)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -175,7 +175,7 @@ struct SvgDiagramCard: View {
             Image(systemName: copied ? "checkmark" : "doc.on.doc")
                 .font(.caption2.weight(.semibold))
                 .foregroundStyle(copied ? NousTheme.ok : NousTheme.inkSecondary)
-                .frame(minWidth: 28, minHeight: 28)
+                .frame(minWidth: 44, minHeight: 44)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -227,7 +227,7 @@ struct SvgDiagramCard: View {
             }
         }
         .padding(.horizontal, 10)
-        .padding(.vertical, 6)
+        .padding(.vertical, 2)
         .background(NousTheme.codeHeaderBackground)
     }
 
@@ -295,12 +295,13 @@ struct SvgDiagramCard: View {
                 .font(.caption2.weight(active ? .semibold : .medium))
                 .foregroundStyle(active ? NousTheme.inkPrimary : NousTheme.inkSecondary)
                 .fixedSize(horizontal: true, vertical: false)
-                .padding(.horizontal, 7)
-                .padding(.vertical, 3)
+                .padding(.horizontal, 9)
+                .frame(minWidth: 44, minHeight: 36)
                 .background(
                     active ? NousTheme.surfaceSubtle : Color.clear,
-                    in: RoundedRectangle(cornerRadius: 5, style: .continuous)
+                    in: RoundedRectangle(cornerRadius: 6, style: .continuous)
                 )
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .accessibilityIdentifier(identifier)

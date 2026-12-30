@@ -2032,11 +2032,34 @@ public struct ProviderModelOption: Codable, Sendable, Equatable, Identifiable {
     public let id: String
     public let label: String
     public let contextWindowTokens: Int?
+    public let supportedEfforts: [String]?
+    public let supportsEffort: Bool?
 
-    public init(id: String, label: String, contextWindowTokens: Int? = nil) {
+    public init(
+        id: String,
+        label: String,
+        contextWindowTokens: Int? = nil,
+        supportedEfforts: [String]? = nil,
+        supportsEffort: Bool? = nil
+    ) {
         self.id = id
         self.label = label
         self.contextWindowTokens = contextWindowTokens
+        self.supportedEfforts = supportedEfforts
+        self.supportsEffort = supportsEffort
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, label, contextWindowTokens, supportedEfforts, supportsEffort
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        label = try c.decodeIfPresent(String.self, forKey: .label) ?? id
+        contextWindowTokens = try c.decodeIfPresent(Int.self, forKey: .contextWindowTokens)
+        supportedEfforts = try c.decodeIfPresent([String].self, forKey: .supportedEfforts)
+        supportsEffort = try c.decodeIfPresent(Bool.self, forKey: .supportsEffort)
     }
 }
 
@@ -2046,23 +2069,29 @@ public struct ProviderCatalogEntry: Codable, Sendable, Equatable, Identifiable {
     public let defaultModel: String
     public let models: [ProviderModelOption]
     public let availableOnNodes: [String]
+    public let availableEfforts: [String]?
+    public let supportsEffort: Bool?
 
     public init(
         id: String,
         label: String,
         defaultModel: String,
         models: [ProviderModelOption],
-        availableOnNodes: [String] = []
+        availableOnNodes: [String] = [],
+        availableEfforts: [String]? = nil,
+        supportsEffort: Bool? = nil
     ) {
         self.id = id
         self.label = label
         self.defaultModel = defaultModel
         self.models = models
         self.availableOnNodes = availableOnNodes
+        self.availableEfforts = availableEfforts
+        self.supportsEffort = supportsEffort
     }
 
     enum CodingKeys: String, CodingKey {
-        case id, label, defaultModel, models, availableOnNodes
+        case id, label, defaultModel, models, availableOnNodes, availableEfforts, supportsEffort
     }
 
     public init(from decoder: Decoder) throws {
@@ -2072,6 +2101,8 @@ public struct ProviderCatalogEntry: Codable, Sendable, Equatable, Identifiable {
         defaultModel = try c.decodeIfPresent(String.self, forKey: .defaultModel) ?? ""
         models = try c.decodeIfPresent([ProviderModelOption].self, forKey: .models) ?? []
         availableOnNodes = try c.decodeIfPresent([String].self, forKey: .availableOnNodes) ?? []
+        availableEfforts = try c.decodeIfPresent([String].self, forKey: .availableEfforts)
+        supportsEffort = try c.decodeIfPresent(Bool.self, forKey: .supportsEffort)
     }
 }
 

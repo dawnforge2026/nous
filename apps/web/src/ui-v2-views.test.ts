@@ -521,5 +521,9 @@ describe("@nous/web UI v2: Right Inspector 2.0 & Secondary Views", () => {
     expect(botHubSettingsHtml).toContain('data-testid="token-budget-preset-50000000"');
     expect(botHubSettingsHtml).toContain('data-testid="token-budget-preset-100000000"');
     expect(botHubSettingsHtml).toContain('data-testid="token-budget-preset-0"');
+    // Fallback provider effort select supports all 7 canonical EffortLevel values (incl. pi-acp off/minimal & claude-acp max)
+    expect(botHubSettingsHtml).toContain('<option value="off">off</option>');
+    expect(botHubSettingsHtml).toContain('<option value="minimal">minimal</option>');
+    expect(botHubSettingsHtml).toContain('<option value="max">max</option>');
   });
 });

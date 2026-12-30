@@ -11,6 +11,7 @@ struct iPadCockpitView: View {
     let onOpenHubSwitcher: () -> Void
     let onOpenSettings: () -> Void
     let onOpenVoice: (BotSummary?) -> Void
+    var onDismissActiveModal: (() -> Void)? = nil
 
     @State private var columnVisibility: NavigationSplitViewVisibility = .all
     @State private var showNewSessionSheet = false
@@ -91,7 +92,7 @@ struct iPadCockpitView: View {
         .navigationSplitViewStyle(.balanced)
         .tint(NousTheme.accent)
         .background {
-            // Core iPad hardware keyboard shortcuts (⌘N New Session, ⌘K Switch Hub)
+            // Hardware keyboard shortcuts: ⌘N New Session, ⌘K Switch Hub, ⌘1/2/3 Tabs, ⌘R Refresh, ⇧⌘V Voice, Esc Dismiss
             Group {
                 Button("") {
                     Haptics.light()
@@ -104,6 +105,45 @@ struct iPadCockpitView: View {
                     onOpenHubSwitcher()
                 }
                 .keyboardShortcut("k", modifiers: .command)
+
+                Button("") {
+                    Haptics.selection()
+                    store.selectedTab = .sessions
+                }
+                .keyboardShortcut("1", modifiers: .command)
+
+                Button("") {
+                    Haptics.selection()
+                    store.selectedTab = .needsYou
+                }
+                .keyboardShortcut("2", modifiers: .command)
+
+                Button("") {
+                    Haptics.selection()
+                    store.selectedTab = .fleet
+                }
+                .keyboardShortcut("3", modifiers: .command)
+
+                Button("") {
+                    Haptics.light()
+                    Task { await store.refreshActiveHub() }
+                }
+                .keyboardShortcut("r", modifiers: .command)
+
+                Button("") {
+                    Haptics.medium()
+                    onOpenVoice(nil)
+                }
+                .keyboardShortcut("v", modifiers: [.command, .shift])
+
+                Button("") {
+                    if showNewSessionSheet {
+                        showNewSessionSheet = false
+                    } else {
+                        onDismissActiveModal?()
+                    }
+                }
+                .keyboardShortcut(.escape, modifiers: [])
             }
             .frame(width: 0, height: 0)
             .opacity(0)
@@ -415,7 +455,7 @@ struct iPadCockpitView: View {
                 highlightTurnIndex: store.pendingHighlightTurnIndex,
                 showInlineOfflineBanner: false
             )
-            .id("\(sessionId)-\(store.pendingHighlightTurnIndex ?? -1)")
+            .id(sessionId)
         } else {
             emptyDetailView
         }

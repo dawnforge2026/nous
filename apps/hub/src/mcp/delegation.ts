@@ -81,7 +81,11 @@ export function registerDelegationMcpTools(ctx: HubContext): void {
           worktreePath: { type: "string" },
           provider: { type: "string", description: "Optional provider override for the delegated child session" },
           model: { type: "string", description: "Optional model override for the delegated child session" },
-          effort: { type: "string", enum: ["low", "medium", "high", "xhigh"], description: "Optional effort override" },
+          effort: {
+            type: "string",
+            enum: ["off", "minimal", "low", "medium", "high", "xhigh", "max"],
+            description: "Optional effort override",
+          },
           useSandbox: { type: "boolean" },
           inheritedSoftGrants: {
             type: "array",
@@ -213,7 +217,7 @@ export function registerDelegationMcpTools(ctx: HubContext): void {
                 worktreePath: { type: "string" },
                 provider: { type: "string" },
                 model: { type: "string" },
-                effort: { type: "string", enum: ["low", "medium", "high", "xhigh"] },
+                effort: { type: "string", enum: ["off", "minimal", "low", "medium", "high", "xhigh", "max"] },
                 useSandbox: { type: "boolean" },
                 inheritedSoftGrants: {
                   type: "array",
@@ -850,7 +854,7 @@ export function registerDelegationMcpTools(ctx: HubContext): void {
                     nodeId: { type: "string" },
                     provider: { type: "string" },
                     model: { type: "string" },
-                    effort: { type: "string", enum: ["low", "medium", "high", "xhigh"] },
+                    effort: { type: "string", enum: ["off", "minimal", "low", "medium", "high", "xhigh", "max"] },
                     baseRef: { type: "string" },
                   },
                   required: ["botId"],

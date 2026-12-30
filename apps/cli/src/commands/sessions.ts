@@ -148,6 +148,9 @@ export function registerSessionCommands(ctx: CliContext): void {
     .command("create")
     .requiredOption("--bot <botId>")
     .option("--node <nodeId>")
+    .option("--provider <id>", "Optional ACP provider override (e.g. agy-acp, claude-acp, codex-acp, pi-acp)")
+    .option("--model <id>", "Optional model override")
+    .option("--effort <level>", "Optional effort override (off|minimal|low|medium|high|xhigh|max)")
     .option("--entity <key>")
     .option("--title <title>", "Optional human-readable session title")
     .option("--worktree <id>", "Managed worktree ID to enable automatic per-turn checkpoints")
@@ -162,6 +165,9 @@ export function registerSessionCommands(ctx: CliContext): void {
           body: JSON.stringify({
             botId: opts.bot,
             nodeId: opts.node,
+            ...(opts.provider ? { provider: String(opts.provider).trim() } : {}),
+            ...(opts.model ? { model: String(opts.model).trim() } : {}),
+            ...(opts.effort ? { effort: String(opts.effort).trim() } : {}),
             entityKey: opts.entity,
             title: opts.title,
             worktreeId: opts.worktree,
@@ -628,7 +634,7 @@ export function registerSessionCommands(ctx: CliContext): void {
     .option("--session <sessionId>", "Session ID (alternative to positional <sessionId>)")
     .requiredOption("--model <model>")
     .option("--provider <provider>")
-    .option("--effort <effort>", "Effort override: low|medium|high|xhigh|max")
+    .option("--effort <effort>", "Effort override: off|minimal|low|medium|high|xhigh|max")
     .action(async (sessionId: string | undefined, opts) => {
       const g = program.opts<{ json: boolean }>();
       const resolvedId = resolveSessionIdArg(sessionId, opts.session, "switch-model");

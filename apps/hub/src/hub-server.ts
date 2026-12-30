@@ -889,6 +889,7 @@ export class HubServer {
       getNodeConnectionGeneration: (nodeId) =>
         this.rawNodeBridge.getNodeConnectionGeneration?.(nodeId),
       listConnectedNodeIds: () => this.rawNodeBridge.listConnectedNodeIds(),
+      getNodeApprovalRules: (nodeId) => this.rawNodeBridge.getNodeApprovalRules?.(nodeId),
       getNodeHandoverStatus: (nodeId) => this.getNodeHandoverStatus(nodeId),
       initiateHandoverDrain: (nodeId, drainParams) =>
         this.initiateHandoverDrain(nodeId, drainParams),

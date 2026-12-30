@@ -7,8 +7,13 @@ import {
 } from "@nous/protocol";
 import type { HubContext } from "../context.js";
 
+function normalizeNativeProviderId(provider: string): string {
+  const trimmed = provider.trim();
+  return trimmed === "claude-code-acp" ? "claude-acp" : trimmed;
+}
+
 function providerCacheKey(nodeId: string, provider: string): string {
-  return `${nodeId.trim()}\0${provider.trim()}`;
+  return `${nodeId.trim()}\0${normalizeNativeProviderId(provider)}`;
 }
 
 function mergeCapabilityModels(
@@ -148,16 +153,22 @@ export class HubNativeCapabilitiesService {
     const resolvedSessionId =
       params.sessionId?.trim() ||
       this.resolveSessionIdByNativeRef(params.nodeId, params.nativeSessionRef);
-    const pKey = providerCacheKey(params.nodeId, params.snapshot.provider);
+    const normalizedIncomingProvider = normalizeNativeProviderId(params.snapshot.provider);
+    const pKey = providerCacheKey(params.nodeId, normalizedIncomingProvider);
 
     // Defensive guard: never promote a fallback snapshot to live or poison node-wide providerSnapshots.
     if (params.snapshot.source === "fallback") {
       const existingSess = resolvedSessionId
         ? this.sessionSnapshots.get(resolvedSessionId)
         : undefined;
-      const base = existingSess?.provider === params.snapshot.provider ? existingSess : undefined;
+      const base =
+        existingSess &&
+        normalizeNativeProviderId(existingSess.provider) === normalizedIncomingProvider
+          ? existingSess
+          : undefined;
       const fallbackSnap = mergeSnapshots(base, {
         ...params.snapshot,
+        provider: normalizedIncomingProvider,
         source: "fallback",
       });
       if (resolvedSessionId) {
@@ -180,7 +191,11 @@ export class HubNativeCapabilitiesService {
       return fallbackSnap;
     }
 
-    const liveIncoming = { ...params.snapshot, source: "live" as const };
+    const liveIncoming = {
+      ...params.snapshot,
+      provider: normalizedIncomingProvider,
+      source: "live" as const,
+    };
     const mergedProvider = mergeSnapshots(this.providerSnapshots.get(pKey), liveIncoming);
     this.providerSnapshots.set(pKey, mergedProvider);
 
@@ -188,7 +203,9 @@ export class HubNativeCapabilitiesService {
     if (resolvedSessionId) {
       const existingSess = this.sessionSnapshots.get(resolvedSessionId);
       const sessBase =
-        existingSess?.provider === liveIncoming.provider && existingSess.source === "live"
+        existingSess &&
+        normalizeNativeProviderId(existingSess.provider) === normalizedIncomingProvider &&
+        existingSess.source === "live"
           ? existingSess
           : mergedProvider;
       const mergedSession = mergeSnapshots(sessBase, liveIncoming);
@@ -329,9 +346,13 @@ export class HubNativeCapabilitiesService {
   }
 
   public getSessionSnapshot(sess: SessionRecord): ProviderNativeCapabilitiesSnapshot {
-    const provSnap = this.providerSnapshots.get(providerCacheKey(sess.nodeId, sess.provider));
+    const normalizedSessProv = normalizeNativeProviderId(sess.provider);
+    const provSnap = this.providerSnapshots.get(providerCacheKey(sess.nodeId, normalizedSessProv));
     const rawSessSnap = this.sessionSnapshots.get(sess.id);
-    const sessSnap = rawSessSnap?.provider === sess.provider ? rawSessSnap : undefined;
+    const sessSnap =
+      rawSessSnap && normalizeNativeProviderId(rawSessSnap.provider) === normalizedSessProv
+        ? rawSessSnap
+        : undefined;
     const hasLiveProv = provSnap?.source === "live";
     const hasLiveSess = sessSnap?.source === "live";
     const hasLive = Boolean(hasLiveProv || hasLiveSess);

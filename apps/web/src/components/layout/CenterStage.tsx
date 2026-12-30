@@ -47,21 +47,43 @@ import {
   type WebBundleStatus,
 } from "../../lib/tauri-bridge.js";
 import type { BotHubSubTab } from "../../views/BotHubView.js";
-import { NeedsYouView } from "../../views/NeedsYouView.js";
-import { ConversationStage, type InspectorOpenContext } from "../ConversationStage.js";
+import type { ConversationStageProps, InspectorOpenContext } from "../ConversationStage.js";
 import type { InspectorTab } from "../RightInspector.js";
-import { HubDrainRibbon } from "../HubDrainRibbon.js";
-import { UpdateBanner } from "../UpdateBanner.js";
-import { RaceBroadcastComposer, type RaceComposerMode } from "../race/RaceBroadcastComposer.js";
-import { RaceOverviewDiffView } from "../race/RaceOverviewDiffView.js";
-import { RaceStageBar, type RaceArenaViewMode } from "../race/RaceStageBar.js";
+import { ErrorBoundary } from "../ErrorBoundary.js";
+import type { RaceComposerMode } from "../race/RaceBroadcastComposer.js";
+import type { RaceArenaViewMode } from "../race/RaceStageBar.js";
 import {
   buildRaceSessionContext,
   OPEN_RACE_ARENA_EVENT,
   useRaceRecord,
   type OpenRaceArenaDetail,
 } from "../race/race-events.js";
-import { SplitSessionPane } from "./SplitSessionPane.js";
+
+const HubDrainRibbon = lazy(() =>
+  import("../HubDrainRibbon.js").then((m) => ({ default: m.HubDrainRibbon })),
+);
+const UpdateBanner = lazy(() =>
+  import("../UpdateBanner.js").then((m) => ({ default: m.UpdateBanner })),
+);
+
+const ConversationStage = lazy(() =>
+  import("../ConversationStage.js").then((m) => ({ default: m.ConversationStage })),
+);
+const NeedsYouView = lazy(() =>
+  import("../../views/NeedsYouView.js").then((m) => ({ default: m.NeedsYouView })),
+);
+const RaceBroadcastComposer = lazy(() =>
+  import("../race/RaceBroadcastComposer.js").then((m) => ({ default: m.RaceBroadcastComposer })),
+);
+const RaceOverviewDiffView = lazy(() =>
+  import("../race/RaceOverviewDiffView.js").then((m) => ({ default: m.RaceOverviewDiffView })),
+);
+const RaceStageBar = lazy(() =>
+  import("../race/RaceStageBar.js").then((m) => ({ default: m.RaceStageBar })),
+);
+const SplitSessionPane = lazy(() =>
+  import("./SplitSessionPane.js").then((m) => ({ default: m.SplitSessionPane })),
+);
 
 const BotHubView = lazy(() =>
   import("../../views/BotHubView.js").then((m) => ({ default: m.BotHubView })),
@@ -661,7 +683,7 @@ export function CenterStage({
     latestStageHandlersRef.current.onOpenCreateWorkstream(sess);
   }, []);
   const handleStageOpenBrowserTakeover = useCallback(
-    (params: Parameters<NonNullable<Parameters<typeof ConversationStage>[0]["onOpenBrowserTakeover"]>>[0]) =>
+    (params: Parameters<NonNullable<ConversationStageProps["onOpenBrowserTakeover"]>>[0]) =>
       latestStageHandlersRef.current.onNavigateAndCloseDrawer({ kind: "browser", ...params }),
     [],
   );
@@ -721,6 +743,17 @@ export function CenterStage({
   const stagePendingDecisions = inbox?.pendingDecisions ?? EMPTY_PENDING_DECISIONS;
   const stagePendingDrafts = inbox?.pendingDrafts ?? EMPTY_PENDING_DRAFTS;
 
+  const routeBoundaryKey =
+    route.kind === "session"
+      ? `session:${route.sessionId}`
+      : route.kind === "workstream"
+        ? `workstream:${route.workstreamId}`
+        : route.kind === "bot"
+          ? `bot:${route.botId}`
+          : route.kind === "project"
+            ? `project:${route.projectId}`
+            : route.kind;
+
   return (
     <main
       style={{
@@ -774,16 +807,20 @@ export function CenterStage({
       )}
 
       {/* UpdateBanner placed INSIDE main content column (right of sidebar / macOS traffic lights, PR-C-2) */}
-      <UpdateBanner
-        checkRequestTick={updateCheckTick}
-        hubUrl={hubUrl}
-        currentVersion={desktopInfo?.tauriVersion}
-        updaterEndpoint={desktopInfo?.updaterEndpoint}
-        leftInset={0}
-      />
+      <Suspense fallback={null}>
+        <UpdateBanner
+          checkRequestTick={updateCheckTick}
+          hubUrl={hubUrl}
+          currentVersion={desktopInfo?.tauriVersion}
+          updaterEndpoint={desktopInfo?.updaterEndpoint}
+          leftInset={0}
+        />
+      </Suspense>
 
       {/* Global Hub Drain Mode Ribbon (amber top bar while Hub is draining for maintenance) */}
-      <HubDrainRibbon hubUrl={hubUrl} />
+      <Suspense fallback={null}>
+        <HubDrainRibbon hubUrl={hubUrl} />
+      </Suspense>
 
       {/* Slim WS Reconnect Banner when disconnected > 3000ms (PR-A-P0-8) */}
       {showWsReconnectBanner && (
@@ -818,35 +855,44 @@ export function CenterStage({
         </div>
       )}
 
-      {/* Active Route View */}
+      {/* Active Route View (wrapped in route-scoped ErrorBoundary so switching routes recovers cleanly) */}
       <div style={{ flex: 1, minHeight: 0, overflow: "hidden" }}>
+        <ErrorBoundary
+          key={routeBoundaryKey}
+          scope="panel"
+          title="当前视图渲染异常"
+          testId="route-error-boundary-fallback"
+          resetKeys={[routeBoundaryKey]}
+        >
         {route.kind === "inbox" && (
-          <NeedsYouView
-            hubUrl={hubUrl}
-            inbox={inbox}
-            bots={bots}
-            botsCount={bots.length}
-            nodes={nodes}
-            sessions={visibleSessions}
-            theme={resolvedTheme}
-            isMacOverlay={isMacOverlay}
-            topBarLeftInset={centerTopBarLeftInset}
-            onOpenSession={(sid) =>
-              void onNavigateGuarded({ kind: "session", sessionId: sid }, { highlightTurnIndex: null })
-            }
-            onOpenBrowserTakeover={(params) => onNavigateAndCloseDrawer({ kind: "browser", ...params })}
-            onOpenNodes={() => void onNavigateGuarded({ kind: "nodes" })}
-            onOpenObservatory={() => void onNavigateGuarded({ kind: "observatory" })}
-            onCreateNewChat={
-              bots[0] ? () => void onCreateSessionForBot(bots[0]!.id) : undefined
-            }
-            onCreateBot={onOpenCreateBot}
-            onRefreshInbox={() => void onRefreshInbox()}
-            onRefresh={() => {
-              void onRefreshInbox();
-              void onRefreshSessions();
-            }}
-          />
+          <Suspense fallback={<RouteViewSkeleton />}>
+            <NeedsYouView
+              hubUrl={hubUrl}
+              inbox={inbox}
+              bots={bots}
+              botsCount={bots.length}
+              nodes={nodes}
+              sessions={visibleSessions}
+              theme={resolvedTheme}
+              isMacOverlay={isMacOverlay}
+              topBarLeftInset={centerTopBarLeftInset}
+              onOpenSession={(sid) =>
+                void onNavigateGuarded({ kind: "session", sessionId: sid }, { highlightTurnIndex: null })
+              }
+              onOpenBrowserTakeover={(params) => onNavigateAndCloseDrawer({ kind: "browser", ...params })}
+              onOpenNodes={() => void onNavigateGuarded({ kind: "nodes" })}
+              onOpenObservatory={() => void onNavigateGuarded({ kind: "observatory" })}
+              onCreateNewChat={
+                bots[0] ? () => void onCreateSessionForBot(bots[0]!.id) : undefined
+              }
+              onCreateBot={onOpenCreateBot}
+              onRefreshInbox={() => void onRefreshInbox()}
+              onRefresh={() => {
+                void onRefreshInbox();
+                void onRefreshSessions();
+              }}
+            />
+          </Suspense>
         )}
 
         {route.kind === "workstreams" && (
@@ -938,41 +984,45 @@ export function CenterStage({
             }}
           >
             {activeRace && (
-              <RaceStageBar
-                hubUrl={hubUrl}
-                race={activeRace}
-                primarySessionId={activeSession.id}
-                splitSessionId={isSplitActive ? (splitSession?.id ?? null) : null}
-                viewMode={raceViewMode}
-                onChangeViewMode={setRaceViewMode}
-                onSelectPrimarySession={(sid) => {
-                  if (sid !== activeSession.id) {
-                    void onNavigateGuarded({ kind: "session", sessionId: sid });
-                  }
-                }}
-                onSelectSplitSession={(sid) => {
-                  if (sid === activeSession.id) return;
-                  applySplitSessionId(sid);
-                }}
-                onRefreshRace={refreshActiveRace}
-                onRefreshSessions={onRefreshSessions}
-                topBarLeftInset={centerTopBarLeftInset}
-              />
+              <Suspense fallback={null}>
+                <RaceStageBar
+                  hubUrl={hubUrl}
+                  race={activeRace}
+                  primarySessionId={activeSession.id}
+                  splitSessionId={isSplitActive ? (splitSession?.id ?? null) : null}
+                  viewMode={raceViewMode}
+                  onChangeViewMode={setRaceViewMode}
+                  onSelectPrimarySession={(sid) => {
+                    if (sid !== activeSession.id) {
+                      void onNavigateGuarded({ kind: "session", sessionId: sid });
+                    }
+                  }}
+                  onSelectSplitSession={(sid) => {
+                    if (sid === activeSession.id) return;
+                    applySplitSessionId(sid);
+                  }}
+                  onRefreshRace={refreshActiveRace}
+                  onRefreshSessions={onRefreshSessions}
+                  topBarLeftInset={centerTopBarLeftInset}
+                />
+              </Suspense>
             )}
 
             {activeRace && raceViewMode === "overview" ? (
-              <RaceOverviewDiffView
-                hubUrl={hubUrl}
-                race={activeRace}
-                onOpenLaneLive={(sid) => {
-                  setRaceViewMode("live");
-                  if (sid !== activeSession.id) {
-                    void onNavigateGuarded({ kind: "session", sessionId: sid });
-                  }
-                }}
-                onRefreshRace={refreshActiveRace}
-                onRefreshSessions={onRefreshSessions}
-              />
+              <Suspense fallback={<RouteViewSkeleton />}>
+                <RaceOverviewDiffView
+                  hubUrl={hubUrl}
+                  race={activeRace}
+                  onOpenLaneLive={(sid) => {
+                    setRaceViewMode("live");
+                    if (sid !== activeSession.id) {
+                      void onNavigateGuarded({ kind: "session", sessionId: sid });
+                    }
+                  }}
+                  onRefreshRace={refreshActiveRace}
+                  onRefreshSessions={onRefreshSessions}
+                />
+              </Suspense>
             ) : (
               <>
                 <div
@@ -1016,57 +1066,59 @@ export function CenterStage({
                           if (isSplitActiveRef.current) setActiveSplitPane("primary");
                         }}
                       >
-                        <ConversationStage
-                          key={activeLogicalLaneKey}
-                          hubUrl={hubUrl}
-                          theme={resolvedTheme}
-                          session={activeSession}
-                          bot={activeBot}
-                          node={nodeById.get(activeSession.nodeId) ?? null}
-                          project={activeProject}
-                          bots={bots}
-                          nodes={nodes}
-                          workstreams={workstreams}
-                          childSessions={childSessionsForActive}
-                          isFocusedPane={!isSplitActive || activeSplitPane === "primary"}
-                          isMobileViewport={isMobileViewport}
-                          liveText={liveTextBySession ? (liveTextBySession[activeSession.id] ?? "") : undefined}
-                          liveThinking={liveThinkingBySession ? (liveThinkingBySession[activeSession.id] ?? "") : undefined}
-                          liveDurableEvents={liveDurableEventsBySession ? liveDurableEventsBySession[activeSession.id] : undefined}
-                          liveStepUsage={liveStepUsageBySession ? (liveStepUsageBySession[activeSession.id] ?? null) : undefined}
-                          liveStreamRate={liveStreamRateBySession ? (liveStreamRateBySession[activeSession.id] ?? null) : undefined}
-                          liveRolloverEvent={liveRolloverEvent}
-                          onConsumeLiveRollover={handleStageConsumeLiveRollover}
-                          eventTick={eventTick}
-                          lastEventSessionId={lastEventSessionId}
-                          reconnectTick={reconnectTick}
-                          highlightTurnIndex={highlightTurnIndex}
-                          topBarLeftInset={centerTopBarLeftInset}
-                          isMacOverlay={isMacOverlay}
-                          inspectorOpen={inspectorOpen}
-                          paneFocused={!isSplitActive || activeSplitPane === "primary"}
-                          rolloverSegments={activeRolloverSegments}
-                          pendingApprovals={stagePendingApprovals}
-                          pendingTakeovers={stagePendingTakeovers}
-                          pendingDecisions={stagePendingDecisions}
-                          pendingDrafts={stagePendingDrafts}
-                          allSessions={sessions}
-                          onOpenFile={handleStageOpenFile}
-                          onClearHighlightTurn={handleStageClearHighlightTurn}
-                          onSeamlessSessionRollover={onSeamlessSessionRollover}
-                          onOpenBot={handleStageOpenBot}
-                          onOpenSession={handleStageOpenSession}
-                          onOpenWorkstream={handleStageOpenWorkstream}
-                          onPromoteToWorkstream={handleStagePromoteToWorkstream}
-                          onOpenBrowserTakeover={handleStageOpenBrowserTakeover}
-                          onRefresh={handleStageRefresh}
-                          onOpenInspector={handleStageOpenInspector}
-                          onToggleInspector={onToggleInspector ? handleStageToggleInspector : undefined}
-                          onCreateNewSessionForBot={handleStageCreateNewSessionForBot}
-                          raceContext={primaryRaceContext}
-                          compactRacePane={Boolean(primaryRaceContext)}
-                          hideComposer={hidePaneComposers}
-                        />
+                        <Suspense fallback={<RouteViewSkeleton />}>
+                          <ConversationStage
+                            key={activeLogicalLaneKey}
+                            hubUrl={hubUrl}
+                            theme={resolvedTheme}
+                            session={activeSession}
+                            bot={activeBot}
+                            node={nodeById.get(activeSession.nodeId) ?? null}
+                            project={activeProject}
+                            bots={bots}
+                            nodes={nodes}
+                            workstreams={workstreams}
+                            childSessions={childSessionsForActive}
+                            isFocusedPane={!isSplitActive || activeSplitPane === "primary"}
+                            isMobileViewport={isMobileViewport}
+                            liveText={liveTextBySession ? (liveTextBySession[activeSession.id] ?? "") : undefined}
+                            liveThinking={liveThinkingBySession ? (liveThinkingBySession[activeSession.id] ?? "") : undefined}
+                            liveDurableEvents={liveDurableEventsBySession ? liveDurableEventsBySession[activeSession.id] : undefined}
+                            liveStepUsage={liveStepUsageBySession ? (liveStepUsageBySession[activeSession.id] ?? null) : undefined}
+                            liveStreamRate={liveStreamRateBySession ? (liveStreamRateBySession[activeSession.id] ?? null) : undefined}
+                            liveRolloverEvent={liveRolloverEvent}
+                            onConsumeLiveRollover={handleStageConsumeLiveRollover}
+                            eventTick={eventTick}
+                            lastEventSessionId={lastEventSessionId}
+                            reconnectTick={reconnectTick}
+                            highlightTurnIndex={highlightTurnIndex}
+                            topBarLeftInset={centerTopBarLeftInset}
+                            isMacOverlay={isMacOverlay}
+                            inspectorOpen={inspectorOpen}
+                            paneFocused={!isSplitActive || activeSplitPane === "primary"}
+                            rolloverSegments={activeRolloverSegments}
+                            pendingApprovals={stagePendingApprovals}
+                            pendingTakeovers={stagePendingTakeovers}
+                            pendingDecisions={stagePendingDecisions}
+                            pendingDrafts={stagePendingDrafts}
+                            allSessions={sessions}
+                            onOpenFile={handleStageOpenFile}
+                            onClearHighlightTurn={handleStageClearHighlightTurn}
+                            onSeamlessSessionRollover={onSeamlessSessionRollover}
+                            onOpenBot={handleStageOpenBot}
+                            onOpenSession={handleStageOpenSession}
+                            onOpenWorkstream={handleStageOpenWorkstream}
+                            onPromoteToWorkstream={handleStagePromoteToWorkstream}
+                            onOpenBrowserTakeover={handleStageOpenBrowserTakeover}
+                            onRefresh={handleStageRefresh}
+                            onOpenInspector={handleStageOpenInspector}
+                            onToggleInspector={onToggleInspector ? handleStageToggleInspector : undefined}
+                            onCreateNewSessionForBot={handleStageCreateNewSessionForBot}
+                            raceContext={primaryRaceContext}
+                            compactRacePane={Boolean(primaryRaceContext)}
+                            hideComposer={hidePaneComposers}
+                          />
+                        </Suspense>
                       </div>
                     </Panel>
 
@@ -1082,46 +1134,48 @@ export function CenterStage({
                           minSize="30%"
                           maxSize="70%"
                         >
-                          <SplitSessionPane
-                            hubUrl={hubUrl}
-                            resolvedTheme={resolvedTheme}
-                            session={splitSession}
-                            focused={activeSplitPane === "secondary"}
-                            inspectorOpen={inspectorOpen}
-                            nodes={nodes}
-                            bots={bots}
-                            sessions={sessions}
-                            projects={projects}
-                            workstreams={workstreams}
-                            inbox={inbox}
-                            nodeById={nodeById}
-                            liveTextBySession={liveTextBySession}
-                            liveThinkingBySession={liveThinkingBySession}
-                            liveStepUsageBySession={liveStepUsageBySession}
-                            liveStreamRateBySession={liveStreamRateBySession}
-                            liveDurableEventsBySession={liveDurableEventsBySession}
-                            liveRolloverEvent={liveRolloverEvent}
-                            eventTick={eventTick}
-                            lastEventSessionId={lastEventSessionId}
-                            reconnectTick={reconnectTick}
-                            onFocusPane={handleFocusSecondaryPane}
-                            onSwapPanes={handleSwapSplitPanes}
-                            onPromoteToPrimary={handlePromoteSplitToPrimary}
-                            onCloseSplit={handleCloseSplit}
-                            onChangeSplitSession={handleChangeSplitSession}
-                            onOpenFile={handleSplitOpenFile}
-                            onOpenBot={handleStageOpenBot}
-                            onOpenWorkstream={handleStageOpenWorkstream}
-                            onPromoteToWorkstream={handleStagePromoteToWorkstream}
-                            onOpenBrowserTakeover={handleStageOpenBrowserTakeover}
-                            onOpenInspector={handleSplitOpenInspector}
-                            onToggleInspector={onToggleInspector ? handleSplitToggleInspector : undefined}
-                            onCreateNewSessionForBot={handleStageCreateNewSessionForBot}
-                            onRefresh={handleStageRefresh}
-                            onConsumeLiveRollover={handleStageConsumeLiveRollover}
-                            raceContext={splitRaceContext}
-                            hideComposer={hidePaneComposers}
-                          />
+                          <Suspense fallback={<RouteViewSkeleton />}>
+                            <SplitSessionPane
+                              hubUrl={hubUrl}
+                              resolvedTheme={resolvedTheme}
+                              session={splitSession}
+                              focused={activeSplitPane === "secondary"}
+                              inspectorOpen={inspectorOpen}
+                              nodes={nodes}
+                              bots={bots}
+                              sessions={sessions}
+                              projects={projects}
+                              workstreams={workstreams}
+                              inbox={inbox}
+                              nodeById={nodeById}
+                              liveTextBySession={liveTextBySession}
+                              liveThinkingBySession={liveThinkingBySession}
+                              liveStepUsageBySession={liveStepUsageBySession}
+                              liveStreamRateBySession={liveStreamRateBySession}
+                              liveDurableEventsBySession={liveDurableEventsBySession}
+                              liveRolloverEvent={liveRolloverEvent}
+                              eventTick={eventTick}
+                              lastEventSessionId={lastEventSessionId}
+                              reconnectTick={reconnectTick}
+                              onFocusPane={handleFocusSecondaryPane}
+                              onSwapPanes={handleSwapSplitPanes}
+                              onPromoteToPrimary={handlePromoteSplitToPrimary}
+                              onCloseSplit={handleCloseSplit}
+                              onChangeSplitSession={handleChangeSplitSession}
+                              onOpenFile={handleSplitOpenFile}
+                              onOpenBot={handleStageOpenBot}
+                              onOpenWorkstream={handleStageOpenWorkstream}
+                              onPromoteToWorkstream={handleStagePromoteToWorkstream}
+                              onOpenBrowserTakeover={handleStageOpenBrowserTakeover}
+                              onOpenInspector={handleSplitOpenInspector}
+                              onToggleInspector={onToggleInspector ? handleSplitToggleInspector : undefined}
+                              onCreateNewSessionForBot={handleStageCreateNewSessionForBot}
+                              onRefresh={handleStageRefresh}
+                              onConsumeLiveRollover={handleStageConsumeLiveRollover}
+                              raceContext={splitRaceContext}
+                              hideComposer={hidePaneComposers}
+                            />
+                          </Suspense>
                         </Panel>
                       </>
                     )}
@@ -1129,16 +1183,18 @@ export function CenterStage({
                 </div>
 
                 {activeRace && (
-                  <RaceBroadcastComposer
-                    hubUrl={hubUrl}
-                    race={activeRace}
-                    composerMode={raceComposerMode}
-                    onChangeComposerMode={setRaceComposerMode}
-                    onAfterBroadcast={async () => {
-                      await refreshActiveRace();
-                      await onRefreshSessions();
-                    }}
-                  />
+                  <Suspense fallback={null}>
+                    <RaceBroadcastComposer
+                      hubUrl={hubUrl}
+                      race={activeRace}
+                      composerMode={raceComposerMode}
+                      onChangeComposerMode={setRaceComposerMode}
+                      onAfterBroadcast={async () => {
+                        await refreshActiveRace();
+                        await onRefreshSessions();
+                      }}
+                    />
+                  </Suspense>
                 )}
               </>
             )}
@@ -1414,6 +1470,7 @@ export function CenterStage({
             />
           </Suspense>
         )}
+        </ErrorBoundary>
       </div>
     </main>
   );

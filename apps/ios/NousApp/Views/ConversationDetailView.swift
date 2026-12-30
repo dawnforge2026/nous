@@ -1,24 +1,10 @@
-import ImageIO
 import NousCore
-import PhotosUI
 import SwiftUI
 #if canImport(UIKit)
 import UIKit
 #endif
 
 // MARK: - Timeline Grouping & Memoized Snapshot Models
-
-private struct PairedToolCall: Identifiable, Equatable {
-    let id: String
-    let toolCallId: String?
-    let name: String
-    let summary: String?
-    let rawArguments: JSONValue?
-    let rawOutput: JSONValue?
-    let durationMs: Int?
-    let isRunning: Bool
-    let isError: Bool
-}
 
 private enum ConversationTimelineItem: Identifiable {
     case event(SessionEvent)
@@ -48,21 +34,8 @@ private struct MemoizedTimelineData {
     var decisionResolutionsById: [String: SessionEvent] = [:]
     var subagents: [SubagentRowItem] = []
     var latestErrorEventId: String? = nil
-}
-
-private struct PendingPhotoAttachment: Identifiable {
-    let id: String
-    let ref: ArtifactRef
-    #if canImport(UIKit)
-    let thumbnail: UIImage?
-    #endif
-}
-
-private struct DownsampledPhotoPayload: Sendable {
-    let uploadData: Data
-    let mimeType: String
-    let fileExtension: String
-    let thumbnailCGImage: CGImage?
+    var assistantDataByEventId: [String: PrecomputedAssistantRowData] = [:]
+    var userDataByEventId: [String: PrecomputedUserRowData] = [:]
 }
 
 // MARK: - Conversation Detail View
@@ -74,30 +47,17 @@ struct ConversationDetailView: View {
     var highlightTurnIndex: Int? = nil
     var showInlineOfflineBanner: Bool = true
 
-    @Environment(\.scenePhase) private var scenePhase
-
-    @State private var composerText: String = ""
-    @State private var pendingAttachments: [PendingPhotoAttachment] = []
-    @State private var selectedPhotoItem: PhotosPickerItem? = nil
-    @State private var isUploadingAttachment = false
-    @State private var isSendingTurn = false
-    @FocusState private var isComposerFocused: Bool
+    // Isolated reference-type controllers so 20Hz streaming & typing NEVER mutate @State on this view
+    @State private var scrollController = ConversationScrollController()
+    @State private var composerBridge = ConversationComposerBridge()
 
     // Memoized timeline & O(1) find match map
     @State private var cachedTimeline = MemoizedTimelineData()
     @State private var cachedFindMatchIds: [String] = []
     @State private var cachedFindMatchIndexById: [String: Int] = [:]
 
-    // Scroll, pagination & search-jump state
-    @State private var isPinnedToBottom = true
-    @State private var isViewportShort = false
-    @State private var hasSettledInitialScroll = false
+    // Initial hydration & highlight-jump state
     @State private var initialHydrationToken: Int = 0
-    @State private var scrollToBottomCommand: ScrollToBottomCommand? = nil
-    @State private var heightBeforePrepend: CGFloat? = nil
-    @State private var offsetBeforePrepend: CGFloat? = nil
-    @State private var pendingPrependAnchorId: String? = nil
-    @State private var lastLegacyPaginateAt: Date = .distantPast
     @State private var didScrollToHighlightTurn = false
     @State private var highlightedEventId: String? = nil
 
@@ -112,26 +72,15 @@ struct ConversationDetailView: View {
     @State private var showSubagentsExpanded = false
 
     // Sheets, alerts & dialogs
-    private enum PendingSlashSheetAction {
-        case modelSwitcher
-        case newSession
-        case renameSession
-    }
-
     @State private var inspectedToolCall: PairedToolCall? = nil
     @State private var showModelSwitcher = false
     @State private var showNewSessionSheet = false
     @State private var showRenameSessionAlert = false
     @State private var renameSessionDraft: String = ""
-    @State private var pendingSlashSheetAction: PendingSlashSheetAction? = nil
     @State private var showSessionInspector = false
     @State private var showSideChatSheet = false
     @State private var diffSheetSessionId: String? = nil
-    @State private var showNativeSlashSheet = false
-    @State private var initialTemplateForSlashSheet: PromptTemplateSummary? = nil
-    @State private var activeNativeCommand: ProviderSlashCommand? = nil
     @State private var selectableTextPayload: SelectableTextPayload? = nil
-    @State private var isSwitchingMode = false
     @State private var isFindBarPresented = false
     @State private var findQuery: String = ""
     @State private var activeFindIndex: Int = 0
@@ -140,16 +89,6 @@ struct ConversationDetailView: View {
     @State private var pendingRollbackTarget: (turnIndex: Int, originalText: String)? = nil
     @State private var lightboxArtifact: ArtifactRef? = nil
     @State private var pendingSharePayload: LazySharePayload? = nil
-
-    // Voice hold-to-speak (150ms hold gate + error toast + lifecycle cleanup)
-    @State private var voiceDispatcher = VoiceDispatcher()
-    @State private var isHoldingVoice = false
-    @State private var isCancellingVoiceDrag = false
-    @State private var voiceHoldStartedAt: Date? = nil
-    @State private var voiceHoldDelayTask: Task<Void, Never>? = nil
-    @State private var showVoiceConfirmBar = false
-    @State private var voiceConfirmText: String = ""
-    @State private var voiceErrorToast: String? = nil
 
     // MARK: - Lightweight Derived Accessors
 
@@ -243,27 +182,8 @@ struct ConversationDetailView: View {
         return s.archived || s.status == "closed"
     }
 
-    private var nativeCapabilities: ProviderNativeCapabilitiesSnapshot? {
-        guard let s = session else { return nil }
-        return store.nativeCapabilities(for: s)
-    }
-
-    private var isPlanMode: Bool {
-        nativeCapabilities?.isPlanMode ?? false
-    }
-
-    private var isCompacting: Bool {
-        store.compactingSessionIds.contains(sessionId)
-    }
-
     private var sessionPendingOfflineMutations: [OfflineQueuedMutation] {
         store.pendingOfflineMutations(for: sessionId)
-    }
-
-    private var hasDraftContent: Bool {
-        !composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            || activeNativeCommand != nil
-            || !pendingAttachments.isEmpty
     }
 
     private var isInitialLoadingState: Bool {
@@ -297,26 +217,9 @@ struct ConversationDetailView: View {
                         ZStack(alignment: .bottomTrailing) {
                             conversationScrollContainer(proxy: proxy)
 
-                            // Floating Scroll-to-Bottom Pill when user scrolls up and viewport is tall enough
-                            if !isPinnedToBottom && !isViewportShort {
-                                Button {
-                                    Haptics.light()
-                                    requestScrollToBottom(proxy: proxy, animated: true)
-                                } label: {
-                                    Image(systemName: "arrow.down")
-                                        .font(.subheadline.weight(.semibold))
-                                        .foregroundStyle(NousTheme.inkPrimary)
-                                        .frame(width: 38, height: 38)
-                                        .background(.regularMaterial, in: Circle())
-                                        .overlay(Circle().strokeBorder(NousTheme.hairline, lineWidth: 1))
-                                        .shadow(color: Color.black.opacity(0.14), radius: 8, y: 4)
-                                }
-                                .buttonStyle(CalmPressButtonStyle())
-                                .padding(.trailing, 16)
-                                .padding(.bottom, 12)
-                                .transition(.scale.combined(with: .opacity))
-                                .accessibilityLabel(L10n.t("Scroll to bottom", "回到底部"))
-                                .accessibilityIdentifier("conversation-scroll-bottom-button")
+                            // Isolated leaf view observes only isPinnedToBottom & isViewportShort
+                            ScrollToBottomFloatingButton(scrollController: scrollController) {
+                                scrollController.requestScrollToBottom(animated: true)
                             }
                         }
                         .onAppear {
@@ -327,6 +230,11 @@ struct ConversationDetailView: View {
                         .onChange(of: initialHydrationToken) { _, _ in
                             settleInitialScrollAfterHydration(proxy: proxy)
                         }
+                        .onChange(of: highlightTurnIndex) { _, nextTurn in
+                            guard nextTurn != nil else { return }
+                            didScrollToHighlightTurn = false
+                            tryScrollToHighlightTurnIfNeeded(proxy: proxy)
+                        }
                         .onChange(of: store.activeSessionEvents) { _, _ in
                             let prevLastId = cachedTimeline.items.last?.id
                             rebuildTimelineCache()
@@ -334,13 +242,13 @@ struct ConversationDetailView: View {
                             tryScrollToHighlightTurnIfNeeded(proxy: proxy)
 
                             let nextLastId = cachedTimeline.items.last?.id
-                            if hasSettledInitialScroll,
+                            if scrollController.hasSettledInitialScroll,
                                nextLastId != prevLastId,
-                               isPinnedToBottom,
+                               scrollController.isPinnedToBottom,
                                !isLoadingMoreHistory,
-                               pendingPrependAnchorId == nil,
+                               scrollController.pendingPrependAnchorId == nil,
                                highlightTurnIndex == nil || didScrollToHighlightTurn {
-                                requestScrollToBottom(proxy: proxy, animated: true)
+                                scrollController.requestScrollToBottom(animated: true)
                             }
                         }
                         .onChange(of: store.priorChapters) { _, _ in
@@ -358,15 +266,6 @@ struct ConversationDetailView: View {
                         .onChange(of: isFindBarPresented) { _, _ in
                             rebuildFindMatchCache()
                         }
-                        .onChange(of: isComposerFocused) { _, focused in
-                            guard focused && isPinnedToBottom else { return }
-                            requestScrollToBottom(proxy: proxy, animated: true)
-                            Task { @MainActor in
-                                try? await Task.sleep(for: .milliseconds(260))
-                                guard isComposerFocused && isPinnedToBottom else { return }
-                                requestScrollToBottom(proxy: proxy, animated: true)
-                            }
-                        }
                     }
                 }
 
@@ -375,30 +274,34 @@ struct ConversationDetailView: View {
                     unifiedFloatingTray(maxExpandedHeight: trayMaxHeight)
                 }
 
-                // Dismissible Voice Error Toast
-                if let voiceErr = voiceErrorToast, !voiceErr.isEmpty {
-                    voiceErrorBanner(voiceErr)
-                        .transition(.move(edge: .bottom).combined(with: .opacity))
-                }
-
-                // Live Hold-to-Speak Recording HUD
-                if isHoldingVoice {
-                    holdToSpeakHUD
-                        .transition(.move(edge: .bottom).combined(with: .opacity))
-                }
-
-                // Compact Voice Confirm-Bar
-                if showVoiceConfirmBar {
-                    voiceConfirmBar
-                }
-
-                if isSessionReadOnly {
-                    archivedComposerBanner
-                } else {
-                    composerBar
-                }
+                // Isolated Composer owning its own @State composerText, @FocusState, slash & voice state
+                ConversationComposerView(
+                    store: store,
+                    sessionId: sessionId,
+                    session: session,
+                    bot: bot,
+                    bridge: composerBridge,
+                    onFocusChanged: { focused in
+                        if focused && (isActionDockExpanded || showPlanExpanded) {
+                            withAnimation(.easeOut(duration: 0.18)) {
+                                isActionDockExpanded = false
+                                showPlanExpanded = false
+                            }
+                        }
+                        if focused && scrollController.isPinnedToBottom {
+                            scrollController.requestScrollToBottom(animated: true)
+                            Task { @MainActor in
+                                try? await Task.sleep(for: .milliseconds(260))
+                                guard composerBridge.isFocused && scrollController.isPinnedToBottom else { return }
+                                scrollController.requestScrollToBottom(animated: true)
+                            }
+                        }
+                    },
+                    onRequestSlashSheetAction: { action in
+                        presentSlashAction(action)
+                    }
+                )
             }
-            .animation(.easeInOut(duration: 0.18), value: voiceErrorToast)
         }
         .background(NousTheme.canvas)
         .environment(\.nousFilePreviewContext, filePreviewContext)
@@ -453,15 +356,13 @@ struct ConversationDetailView: View {
             }
         }
         .task(id: sessionId) {
-            hasSettledInitialScroll = false
+            scrollController.resetForSession(
+                startAtTop: startAtTop,
+                hasHighlightTurn: highlightTurnIndex != nil
+            )
             didScrollToHighlightTurn = false
             didSeedDockItems = false
-            heightBeforePrepend = nil
-            offsetBeforePrepend = nil
-            pendingPrependAnchorId = nil
-            isPinnedToBottom = !(startAtTop || highlightTurnIndex != nil)
             fetchedSubagentSummaries = []
-            activeNativeCommand = nil
 
             await store.openSession(sessionId)
             rebuildTimelineCache()
@@ -470,6 +371,7 @@ struct ConversationDetailView: View {
             initialHydrationToken &+= 1
 
             async let capsTask = store.fetchSessionNativeCapabilities(sessionId: sessionId)
+            async let queueTask = store.fetchSessionQueue(sessionId: sessionId)
             let shouldFetchTemplates = store.promptTemplates.isEmpty && !store.promptTemplatesUnsupportedByHub
             let targetBotId = session?.botId
             async let subagentsTask = try? store.fetchSessionSubagents(sessionId: sessionId)
@@ -477,11 +379,12 @@ struct ConversationDetailView: View {
                 _ = await store.fetchPromptTemplates(botId: targetBotId)
             }
             _ = await capsTask
+            _ = await queueTask
             if let res = await subagentsTask {
                 fetchedSubagentSummaries = res.subagents
                 rebuildTimelineCache()
-                if isPinnedToBottom && !startAtTop && highlightTurnIndex == nil && !isLoadingMoreHistory {
-                    scrollToBottomCommand = ScrollToBottomCommand(animated: false)
+                if scrollController.isPinnedToBottom && !startAtTop && highlightTurnIndex == nil && !isLoadingMoreHistory {
+                    scrollController.requestScrollToBottom(animated: false)
                 }
             }
         }
@@ -491,14 +394,6 @@ struct ConversationDetailView: View {
         .onChange(of: store.activeSessionSubagentSummaries) { _, _ in
             rebuildTimelineCache()
         }
-        .onChange(of: isComposerFocused) { _, focused in
-            if focused && (isActionDockExpanded || showPlanExpanded) {
-                withAnimation(.easeOut(duration: 0.18)) {
-                    isActionDockExpanded = false
-                    showPlanExpanded = false
-                }
-            }
-        }
         .onChange(of: currentDockItemIds) { _, nextIds in
             if !didSeedDockItems {
                 knownDockItemIds = nextIds
@@ -507,7 +402,7 @@ struct ConversationDetailView: View {
             }
             let arrivedNew = !nextIds.subtracting(knownDockItemIds).isEmpty
             knownDockItemIds = nextIds
-            if arrivedNew && !isComposerFocused {
+            if arrivedNew && !composerBridge.isFocused {
                 withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
                     showPlanExpanded = false
                     isActionDockExpanded = true
@@ -515,26 +410,6 @@ struct ConversationDetailView: View {
             }
             if nextIds.isEmpty {
                 isActionDockExpanded = false
-            }
-        }
-        .onChange(of: voiceDispatcher.errorMessage) { _, err in
-            guard let err, !err.isEmpty else { return }
-            Haptics.error()
-            voiceErrorToast = err
-        }
-        .onChange(of: scenePhase) { _, nextPhase in
-            if nextPhase != .active {
-                cancelActiveVoiceHold()
-            }
-        }
-        .onDisappear {
-            cancelActiveVoiceHold()
-        }
-        .onChange(of: selectedPhotoItem) { _, item in
-            guard let item else { return }
-            Task {
-                await uploadPickedPhoto(item)
-                selectedPhotoItem = nil
             }
         }
         .sheet(item: $inspectedSubagent) { lane in
@@ -581,36 +456,6 @@ struct ConversationDetailView: View {
                     }
                 )
             }
-        }
-        .sheet(isPresented: $showNativeSlashSheet, onDismiss: {
-            initialTemplateForSlashSheet = nil
-            executePendingSlashSheetAction()
-        }) {
-            NativeSlashCommandsSheet(
-                store: store,
-                botId: session?.botId,
-                capabilities: nativeCapabilities,
-                isRunning: session?.isActiveTurn ?? false,
-                isCompacting: isCompacting,
-                isSwitchingMode: isSwitchingMode,
-                initialTemplate: initialTemplateForSlashSheet,
-                onTogglePlanMode: {
-                    showNativeSlashSheet = false
-                    togglePlanMode()
-                },
-                onSelectCommand: { cmd in
-                    showNativeSlashSheet = false
-                    handleNativeSlashCommandSelection(cmd, deferPresentation: true)
-                },
-                onInsertTemplatePrompt: { rendered in
-                    showNativeSlashSheet = false
-                    composerText = PromptTemplateInterpolator.insertIntoDraft(
-                        existingDraft: composerText,
-                        renderedPrompt: rendered
-                    )
-                    isComposerFocused = true
-                }
-            )
         }
         .sheet(item: $selectableTextPayload) { payload in
             SelectableTextSheetView(
@@ -663,7 +508,7 @@ struct ConversationDetailView: View {
                     Haptics.warning()
                     Task {
                         await store.rollbackAndEdit(sessionId: sessionId, targetTurnIndex: target.turnIndex)
-                        composerText = target.originalText
+                        composerBridge.replaceDraft(target.originalText)
                     }
                 }
                 pendingRollbackTarget = nil
@@ -679,14 +524,21 @@ struct ConversationDetailView: View {
     // MARK: - Timeline Memoization & Find Cache
 
     private func appendQuotedTextToComposer(_ quoted: String) {
-        let trimmed = quoted.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
-        if composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            composerText = trimmed
-        } else {
-            composerText = composerText.trimmingCharacters(in: .newlines) + "\n\n" + trimmed
+        composerBridge.appendQuotedText(quoted)
+    }
+
+    private func presentSlashAction(_ action: ConversationSlashSheetRequest) {
+        switch action {
+        case .modelSwitcher:
+            showModelSwitcher = true
+        case .newSession:
+            showNewSessionSheet = true
+        case .renameSession:
+            renameSessionDraft = session?.title ?? ""
+            showRenameSessionAlert = true
+        case .sessionDiff:
+            diffSheetSessionId = sessionId
         }
-        isComposerFocused = true
     }
 
     private func rebuildTimelineCache() {
@@ -767,6 +619,67 @@ struct ConversationDetailView: View {
             return SubagentRowItem(id: sid, role: item.role, status: item.status)
         }
 
+        // Precompute assistant directives & user/system envelopes ONCE per event outside View.body
+        let prevAssistantCache = cachedTimeline.assistantDataByEventId
+        let prevUserCache = cachedTimeline.userDataByEventId
+        var assistantCache: [String: PrecomputedAssistantRowData] = [:]
+        var userCache: [String: PrecomputedUserRowData] = [:]
+        let sessionEdgeKind = session?.edgeKind
+        let isDelegationSession = (session?.parentSessionId != nil || sessionEdgeKind == "delegation")
+
+        for ev in allEvents where ev.payload["superseded"]?.boolValue != true {
+            if ev.kind == "assistant_final" {
+                let rawText = ev.textContent ?? ""
+                let embeddedThinking = ev.payload["thinkingText"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let showEmbeddedThinking = (embeddedThinking?.isEmpty == false) && !turnsWithThinking.contains(ev.turnIndex)
+                let policyRejections = ev.payload["policyRejections"]?.arrayValue ?? []
+
+                if let existing = prevAssistantCache[ev.id],
+                   existing.rawText == rawText,
+                   existing.embeddedThinking == embeddedThinking,
+                   existing.showEmbeddedThinking == showEmbeddedThinking,
+                   existing.policyRejections == policyRejections {
+                    assistantCache[ev.id] = existing
+                } else {
+                    // Single pass: extract quick replies while keeping <!-- OUTBOUND_DRAFT --> blocks for MarkdownContentView
+                    let extracted = AssistantDirectiveParser.extractQuickReplyOptions(rawText)
+                    assistantCache[ev.id] = PrecomputedAssistantRowData(
+                        rawText: rawText,
+                        displayMarkdown: extracted.cleanedMarkdown,
+                        quickReplyOptions: extracted.options,
+                        embeddedThinking: embeddedThinking,
+                        showEmbeddedThinking: showEmbeddedThinking,
+                        policyRejections: policyRejections
+                    )
+                }
+            } else if ev.kind == "user_msg" || ev.kind == "user_steer" {
+                let rawText = ev.textContent ?? ""
+                let imageArts = ev.artifacts.filter { $0.mime.lowercased().hasPrefix("image/") }
+                if let existing = prevUserCache[ev.id],
+                   existing.rawText == rawText,
+                   existing.imageArtifacts == imageArts {
+                    userCache[ev.id] = existing
+                } else {
+                    let envelope: SystemTurnEnvelope? = (ev.kind == "user_msg" && !rawText.isEmpty)
+                        ? SystemTurnEnvelopeParser.parse(rawText)
+                        : nil
+                    let parsedUser: ParsedUserMessage? = (envelope == nil)
+                        ? ChannelMessageParser.parse(
+                            rawText,
+                            sessionSource: ev.payload["source"]?.stringValue ?? sessionEdgeKind,
+                            isDelegationSession: isDelegationSession
+                        )
+                        : nil
+                    userCache[ev.id] = PrecomputedUserRowData(
+                        rawText: rawText,
+                        systemEnvelope: envelope,
+                        parsedUserMessage: parsedUser,
+                        imageArtifacts: imageArts
+                    )
+                }
+            }
+        }
+
         cachedTimeline = MemoizedTimelineData(
             items: mainItems,
             priorChapterItems: chapterItemsMap,
@@ -774,7 +687,9 @@ struct ConversationDetailView: View {
             approvalResolutionsById: approvalResById,
             decisionResolutionsById: decisionResById,
             subagents: subagentRows,
-            latestErrorEventId: latestErrId
+            latestErrorEventId: latestErrId,
+            assistantDataByEventId: assistantCache,
+            userDataByEventId: userCache
         )
     }
 
@@ -969,12 +884,7 @@ struct ConversationDetailView: View {
             IOS18ConversationScrollContainer(
                 sessionId: sessionId,
                 initialAnchor: initialScrollAnchor,
-                isPinnedToBottom: $isPinnedToBottom,
-                isViewportShort: $isViewportShort,
-                heightBeforePrepend: $heightBeforePrepend,
-                offsetBeforePrepend: $offsetBeforePrepend,
-                scrollToBottomCommand: $scrollToBottomCommand,
-                hasSettledInitialScroll: hasSettledInitialScroll,
+                scrollController: scrollController,
                 canLoadMore: canLoadMoreHistory,
                 isLoadingMore: isLoadingMoreHistory,
                 onTriggerLoadMore: {
@@ -992,6 +902,20 @@ struct ConversationDetailView: View {
             .background(NousTheme.canvas)
             .scrollDismissesKeyboard(.interactively)
             .accessibilityIdentifier("conversation-scroll-view")
+            .onAppear {
+                scrollController.performScrollToBottom = { animated in
+                    if animated {
+                        withAnimation(.easeOut(duration: 0.22)) {
+                            proxy.scrollTo("conversation-bottom-anchor", anchor: .bottom)
+                        }
+                    } else {
+                        proxy.scrollTo("conversation-bottom-anchor", anchor: .bottom)
+                    }
+                }
+            }
+            .onDisappear {
+                scrollController.performScrollToBottom = nil
+            }
         }
     }
 
@@ -1029,10 +953,11 @@ struct ConversationDetailView: View {
                                 eventRow(ev)
                                     .id("ch-\(chapter.id)-\(item.id)")
                             case .toolGroup(_, let calls):
-                                GroupedToolTimelineCard(calls: calls, initiallyExpanded: false) { tapped in
+                                ToolGroupRowView(calls: calls, initiallyExpanded: false) { tapped in
                                     Haptics.light()
                                     inspectedToolCall = tapped
                                 }
+                                .equatable()
                                 .id(item.id)
                             case .subagentOverview(_, let lanes):
                                 SubagentOverviewCardView(lanes: lanes) { tapped in
@@ -1051,10 +976,11 @@ struct ConversationDetailView: View {
                         eventRow(ev)
                             .id(item.id)
                     case .toolGroup(_, let calls):
-                        GroupedToolTimelineCard(calls: calls, initiallyExpanded: startAtTop) { tapped in
+                        ToolGroupRowView(calls: calls, initiallyExpanded: startAtTop) { tapped in
                             Haptics.light()
                             inspectedToolCall = tapped
                         }
+                        .equatable()
                         .id(item.id)
                     case .subagentOverview(_, let lanes):
                         SubagentOverviewCardView(lanes: lanes) { tapped in
@@ -1066,16 +992,14 @@ struct ConversationDetailView: View {
                 }
             }
 
-            // Dedicated child view isolates 60Hz streaming updates from historical rows
+            // Dedicated child view isolates 20Hz streaming updates from historical rows & parent @State
             StreamingTailView(
+                liveStream: store.liveStream,
                 store: store,
+                scrollController: scrollController,
                 botName: bot?.name ?? "Nous",
                 botSeed: bot?.slug ?? session?.botId ?? "nous",
-                modelLabel: session.map { shortModelLabel($0.model) },
-                isPinnedToBottom: isPinnedToBottom,
-                onScrollToBottom: {
-                    requestScrollToBottom(proxy: proxy, animated: false)
-                }
+                modelLabel: session.map { shortModelLabel($0.model) }
             )
 
             // Optimistic Offline Queued Mutation Bubbles (with clock icon, Cancel & 1-tap Retry)
@@ -1091,30 +1015,11 @@ struct ConversationDetailView: View {
                 Color.clear
                     .frame(height: 1)
                     .id("conversation-bottom-anchor")
-                    .modifier(LegacyBottomPinFallbackModifier(isPinnedToBottom: $isPinnedToBottom))
+                    .modifier(LegacyBottomPinFallbackModifier(scrollController: scrollController))
             }
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 14)
-    }
-
-    private func requestScrollToBottom(proxy: ScrollViewProxy, animated: Bool) {
-        heightBeforePrepend = nil
-        offsetBeforePrepend = nil
-        pendingPrependAnchorId = nil
-        isPinnedToBottom = true
-
-        if #available(iOS 18.0, *) {
-            scrollToBottomCommand = ScrollToBottomCommand(animated: animated)
-        } else {
-            if animated {
-                withAnimation(.easeOut(duration: 0.22)) {
-                    proxy.scrollTo("conversation-bottom-anchor", anchor: .bottom)
-                }
-            } else {
-                proxy.scrollTo("conversation-bottom-anchor", anchor: .bottom)
-            }
-        }
     }
 
     private func settleInitialScrollAfterHydration(proxy: ScrollViewProxy) {
@@ -1125,7 +1030,7 @@ struct ConversationDetailView: View {
                 Task { @MainActor in
                     await Task.yield()
                     guard sessionId == targetSessionId else { return }
-                    hasSettledInitialScroll = true
+                    scrollController.hasSettledInitialScroll = true
                 }
             }
             return
@@ -1135,22 +1040,22 @@ struct ConversationDetailView: View {
                 await Task.yield()
                 try? await Task.sleep(for: .milliseconds(80))
                 guard sessionId == targetSessionId else { return }
-                hasSettledInitialScroll = true
+                scrollController.hasSettledInitialScroll = true
             }
             return
         }
 
-        requestScrollToBottom(proxy: proxy, animated: false)
+        scrollController.requestScrollToBottom(animated: false)
         Task { @MainActor in
             await Task.yield()
             try? await Task.sleep(for: .milliseconds(60))
             guard sessionId == targetSessionId else { return }
-            if isPinnedToBottom {
-                requestScrollToBottom(proxy: proxy, animated: false)
+            if scrollController.isPinnedToBottom {
+                scrollController.requestScrollToBottom(animated: false)
             }
             try? await Task.sleep(for: .milliseconds(80))
             guard sessionId == targetSessionId else { return }
-            hasSettledInitialScroll = true
+            scrollController.hasSettledInitialScroll = true
         }
     }
 
@@ -1172,7 +1077,7 @@ struct ConversationDetailView: View {
                 proxy.scrollTo("ev-\(targetEvent.id)", anchor: .center)
             }
             try? await Task.sleep(nanoseconds: 350_000_000)
-            hasSettledInitialScroll = true
+            scrollController.hasSettledInitialScroll = true
             try? await Task.sleep(nanoseconds: 2_200_000_000)
             if highlightedEventId == targetEvent.id {
                 withAnimation(.easeOut(duration: 0.3)) {
@@ -1195,7 +1100,7 @@ struct ConversationDetailView: View {
             }
             return cachedTimeline.items.first?.id
         }()
-        pendingPrependAnchorId = anchorId
+        scrollController.pendingPrependAnchorId = anchorId
 
         Task { @MainActor in
             if let chapter = earliestChapterWithMore {
@@ -1215,7 +1120,7 @@ struct ConversationDetailView: View {
                     proxy.scrollTo(anchorId, anchor: .top)
                 }
             }
-            pendingPrependAnchorId = nil
+            scrollController.pendingPrependAnchorId = nil
         }
     }
 
@@ -1227,10 +1132,9 @@ struct ConversationDetailView: View {
                 Color.clear
                     .frame(height: 1)
                     .modifier(LegacyTopPaginationSentinelModifier(
-                        hasSettledInitialScroll: hasSettledInitialScroll,
+                        scrollController: scrollController,
                         canLoadMore: canLoadMoreHistory,
-                        isLoadingMore: isLoadingMoreHistory,
-                        lastTriggerAt: $lastLegacyPaginateAt
+                        isLoadingMore: isLoadingMoreHistory
                     ) {
                         triggerLoadEarlierHistory(proxy: proxy, isManualTap: false)
                     })
@@ -1389,12 +1293,14 @@ struct ConversationDetailView: View {
                             .font(.caption2.monospaced().weight(.medium))
                             .lineLimit(1)
                         Image(systemName: "chevron.down")
-                            .font(.system(size: 8, weight: .bold))
+                            .font(.caption2.weight(.bold))
                     }
                     .foregroundStyle(NousTheme.inkSecondary)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .background(NousTheme.surfaceElevated, in: Capsule())
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(NousTheme.surfaceSubtle, in: Capsule())
+                    .frame(minHeight: 36)
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(CalmPressButtonStyle())
                 .fixedSize(horizontal: true, vertical: false)
@@ -1527,25 +1433,6 @@ struct ConversationDetailView: View {
         }
     }
 
-    private func highlightedFindText(_ text: String, query: String) -> Text {
-        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard isFindBarPresented, !trimmed.isEmpty else {
-            return Text(text)
-        }
-        var attr = AttributedString(text)
-        var searchStart = text.startIndex
-        while searchStart < text.endIndex,
-              let range = text.range(of: trimmed, options: [.caseInsensitive, .diacriticInsensitive], range: searchStart..<text.endIndex) {
-            if let attrRange = Range(range, in: attr) {
-                attr[attrRange].backgroundColor = NousTheme.warn.opacity(0.28)
-                attr[attrRange].foregroundColor = NousTheme.inkPrimary
-                attr[attrRange].font = .body.weight(.semibold)
-            }
-            searchStart = range.upperBound
-        }
-        return Text(attr)
-    }
-
     // MARK: - Unified Inset Floating Card Tray (Action Dock + Session Plan Bar)
 
     private func unifiedFloatingTray(maxExpandedHeight: CGFloat) -> some View {
@@ -1588,7 +1475,7 @@ struct ConversationDetailView: View {
                         isActionDockExpanded = willExpand
                         if willExpand {
                             showPlanExpanded = false
-                            isComposerFocused = false
+                            composerBridge.dismissFocus()
                         }
                     }
                 } label: {
@@ -1610,29 +1497,38 @@ struct ConversationDetailView: View {
                 Spacer()
 
                 if totalDockItems > 1 && isActionDockExpanded {
-                    HStack(spacing: 6) {
+                    HStack(spacing: 0) {
                         Button {
                             Haptics.selection()
                             actionDockIndex = (clampedIdx - 1 + totalDockItems) % totalDockItems
                         } label: {
                             Image(systemName: "chevron.left")
                                 .font(.caption2.weight(.bold))
-                                .padding(5)
+                                .frame(minWidth: 44, minHeight: 44)
+                                .contentShape(Rectangle())
                         }
+                        .accessibilityLabel(L10n.t("Previous action", "上一项"))
+                        .accessibilityIdentifier("action-dock-prev")
+
                         Text("\(clampedIdx + 1)/\(totalDockItems)")
                             .font(.caption2.monospacedDigit().weight(.semibold))
                             .foregroundStyle(NousTheme.inkSecondary)
+
                         Button {
                             Haptics.selection()
                             actionDockIndex = (clampedIdx + 1) % totalDockItems
                         } label: {
                             Image(systemName: "chevron.right")
                                 .font(.caption2.weight(.bold))
-                                .padding(5)
+                                .frame(minWidth: 44, minHeight: 44)
+                                .contentShape(Rectangle())
                         }
+                        .accessibilityLabel(L10n.t("Next action", "下一项"))
+                        .accessibilityIdentifier("action-dock-next")
                     }
                     .buttonStyle(.plain)
                     .foregroundStyle(NousTheme.inkPrimary)
+                    .padding(.vertical, -10)
                 }
             }
             .padding(.horizontal, 12)
@@ -1706,7 +1602,7 @@ struct ConversationDetailView: View {
                     showPlanExpanded = willExpand
                     if willExpand {
                         isActionDockExpanded = false
-                        isComposerFocused = false
+                        composerBridge.dismissFocus()
                     }
                 }
             } label: {
@@ -1778,14 +1674,6 @@ struct ConversationDetailView: View {
     }
 
     // MARK: - Event Row Renderer
-
-    private var assistantHeader: some View {
-        AssistantMessageHeaderView(
-            botName: bot?.name ?? "Nous",
-            botSeed: bot?.slug ?? session?.botId ?? "nous",
-            modelLabel: session.map { shortModelLabel($0.model) }
-        )
-    }
 
     @ViewBuilder
     private func eventRow(_ event: SessionEvent) -> some View {
@@ -1887,7 +1775,7 @@ struct ConversationDetailView: View {
         }
     }
 
-    // MARK: - User / System Envelope / Channel Message Rendering
+    // MARK: - User / System Envelope / Channel Message Rendering (Precomputed + Equatable)
 
     @ViewBuilder
     private func userEventRow(
@@ -1895,133 +1783,49 @@ struct ConversationDetailView: View {
         isFindMatch: Bool,
         isActiveFindMatch: Bool
     ) -> some View {
-        let rawText = event.textContent ?? ""
-
-        // 1. Hub-injected synthetic system turns -> ALWAYS full-width left-aligned SystemEventCardView
-        if event.kind == "user_msg",
-           !rawText.isEmpty,
-           let envelope = SystemTurnEnvelopeParser.parse(rawText) {
-            SystemEventCardView(
-                envelope: envelope,
-                turnIndex: event.turnIndex,
-                createdAtMs: event.createdAt,
-                store: store
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .strokeBorder(
-                        isActiveFindMatch ? NousTheme.accent : (isFindMatch ? NousTheme.warn.opacity(0.6) : Color.clear),
-                        lineWidth: isActiveFindMatch ? 1.8 : 1
-                    )
-            )
-        } else {
-            // 2. Channel / Delegation / Human classification
-            let parsed = ChannelMessageParser.parse(
-                rawText,
-                sessionSource: event.payload["source"]?.stringValue ?? session?.edgeKind,
-                isDelegationSession: (session?.parentSessionId != nil || session?.edgeKind == "delegation")
-            )
-            let imageArts = event.artifacts.filter { $0.mime.lowercased().hasPrefix("image/") }
-
-            switch parsed.source {
-            case .channel, .delegation:
-                ChannelOrDelegationMessageCard(
-                    eventId: event.id,
-                    parsed: parsed,
-                    isSteer: event.kind == "user_steer",
-                    imageArtifacts: imageArts,
-                    store: store,
-                    isFindMatch: isFindMatch,
-                    isActiveFindMatch: isActiveFindMatch,
-                    findQuery: isFindBarPresented ? findQuery : "",
-                    onTapArtifact: { tapped in lightboxArtifact = tapped },
-                    onSelectText: {
-                        let sourceText = parsed.body.isEmpty ? rawText : parsed.body
-                        guard !sourceText.isEmpty else { return }
-                        selectableTextPayload = SelectableTextPayload(
-                            title: L10n.t("Select Text", "选择文字"),
-                            rawMarkdown: sourceText,
-                            allowQuote: !isSessionReadOnly
-                        )
-                    },
-                    onRollback: event.turnIndex > 0 ? {
-                        pendingRollbackTarget = (max(0, event.turnIndex - 1), rawText)
-                    } : nil
+        let precomputed = cachedTimeline.userDataByEventId[event.id] ?? {
+            let rawText = event.textContent ?? ""
+            let envelope: SystemTurnEnvelope? = (event.kind == "user_msg" && !rawText.isEmpty)
+                ? SystemTurnEnvelopeParser.parse(rawText)
+                : nil
+            let parsedUser: ParsedUserMessage? = (envelope == nil)
+                ? ChannelMessageParser.parse(
+                    rawText,
+                    sessionSource: event.payload["source"]?.stringValue ?? session?.edgeKind,
+                    isDelegationSession: (session?.parentSessionId != nil || session?.edgeKind == "delegation")
                 )
+                : nil
+            return PrecomputedUserRowData(
+                rawText: rawText,
+                systemEnvelope: envelope,
+                parsedUserMessage: parsedUser,
+                imageArtifacts: event.artifacts.filter { $0.mime.lowercased().hasPrefix("image/") }
+            )
+        }()
 
-            case .human:
-                let copyText = parsed.body.isEmpty ? rawText : parsed.body
-                HStack {
-                    Spacer(minLength: 44)
-                    VStack(alignment: .trailing, spacing: 5) {
-                        if event.kind == "user_steer" {
-                            Label(L10n.t("Mid-Turn Steer", "运行中插话"), systemImage: "arrow.triangle.turn.up.right.diamond")
-                                .font(.caption2.weight(.semibold))
-                                .foregroundStyle(NousTheme.warn)
-                        }
-
-                        VStack(alignment: .leading, spacing: 8) {
-                            if !imageArts.isEmpty {
-                                ArtifactThumbnailStrip(artifacts: imageArts, store: store) { tapped in
-                                    lightboxArtifact = tapped
-                                }
-                            }
-                            if !parsed.body.isEmpty {
-                                if isFindMatch && isFindBarPresented && !findQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                                    highlightedFindText(parsed.body, query: findQuery)
-                                        .font(.body)
-                                        .foregroundStyle(NousTheme.inkPrimary)
-                                        .fixedSize(horizontal: false, vertical: true)
-                                } else if parsed.hasMarkdownSyntax {
-                                    MarkdownContentView(text: parsed.body, store: store, density: .compact)
-                                        .equatable()
-                                } else {
-                                    Text(parsed.body)
-                                        .font(.body)
-                                        .foregroundStyle(NousTheme.inkPrimary)
-                                        .fixedSize(horizontal: false, vertical: true)
-                                }
-                            }
-                        }
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 10)
-                        .background(
-                            isActiveFindMatch ? NousTheme.accentSoft : NousTheme.surfaceElevated,
-                            in: RoundedRectangle(cornerRadius: NousTheme.radiusBubble, style: .continuous)
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: NousTheme.radiusBubble, style: .continuous)
-                                .strokeBorder(
-                                    isActiveFindMatch
-                                        ? NousTheme.accent
-                                        : (isFindMatch ? NousTheme.warn.opacity(0.65) : NousTheme.hairline),
-                                    lineWidth: isActiveFindMatch ? 1.8 : 1
-                                )
-                        )
-
-                        if !copyText.isEmpty || event.turnIndex > 0 {
-                            UserMessageFooterActions(
-                                eventId: event.id,
-                                copyText: copyText,
-                                onSelectText: copyText.isEmpty ? nil : {
-                                    selectableTextPayload = SelectableTextPayload(
-                                        title: L10n.t("Select Text", "选择文字"),
-                                        rawMarkdown: copyText,
-                                        allowQuote: !isSessionReadOnly
-                                    )
-                                },
-                                onRollback: event.turnIndex > 0 ? {
-                                    pendingRollbackTarget = (max(0, event.turnIndex - 1), rawText)
-                                } : nil
-                            )
-                        }
-                    }
-                }
-            }
-        }
+        UserMessageRowView(
+            event: event,
+            precomputed: precomputed,
+            store: store,
+            isFindMatch: isFindMatch,
+            isActiveFindMatch: isActiveFindMatch,
+            activeFindQuery: isFindBarPresented ? findQuery.trimmingCharacters(in: .whitespacesAndNewlines) : "",
+            onTapArtifact: { tapped in lightboxArtifact = tapped },
+            onSelectText: { sourceText in
+                selectableTextPayload = SelectableTextPayload(
+                    title: L10n.t("Select Text", "选择文字"),
+                    rawMarkdown: sourceText,
+                    allowQuote: !isSessionReadOnly
+                )
+            },
+            onRollback: event.turnIndex > 0 ? { turnIndex, rawText in
+                pendingRollbackTarget = (turnIndex, rawText)
+            } : nil
+        )
+        .equatable()
     }
 
-    // MARK: - Assistant Final (Thinking + Markdown + Quick-Reply Chips + Policy Rejections)
+    // MARK: - Assistant Final (Precomputed Directives + Equatable + Deferred Secret Sanitization)
 
     @ViewBuilder
     private func assistantFinalEventRow(
@@ -2030,135 +1834,72 @@ struct ConversationDetailView: View {
         isFindMatch: Bool,
         isActiveFindMatch: Bool
     ) -> some View {
-        let rawText = event.textContent ?? ""
-        let directives = AssistantDirectiveParser.parse(rawText)
-        // Preserve inline <!-- OUTBOUND_DRAFT --> blocks for MarkdownContentView while stripping [OPTIONS: ...]
-        let displayMarkdown = AssistantDirectiveParser.extractQuickReplyOptions(rawText).cleanedMarkdown
-        let embeddedThinking = event.payload["thinkingText"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let shouldShowEmbeddedThinking = (embeddedThinking?.isEmpty == false)
-            && !cachedTimeline.turnsWithDedicatedThinking.contains(event.turnIndex)
-        let policyRejections = event.payload["policyRejections"]?.arrayValue ?? []
+        let precomputed = cachedTimeline.assistantDataByEventId[event.id] ?? {
+            let rawText = event.textContent ?? ""
+            let extracted = AssistantDirectiveParser.extractQuickReplyOptions(rawText)
+            let embeddedThinking = event.payload["thinkingText"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let showEmbeddedThinking = (embeddedThinking?.isEmpty == false)
+                && !cachedTimeline.turnsWithDedicatedThinking.contains(event.turnIndex)
+            return PrecomputedAssistantRowData(
+                rawText: rawText,
+                displayMarkdown: extracted.cleanedMarkdown,
+                quickReplyOptions: extracted.options,
+                embeddedThinking: embeddedThinking,
+                showEmbeddedThinking: showEmbeddedThinking,
+                policyRejections: event.payload["policyRejections"]?.arrayValue ?? []
+            )
+        }()
 
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 6) {
-                assistantHeader
-                if let idx = matchIndex {
-                    Text("\(idx + 1)/\(cachedFindMatchIds.count)")
-                        .font(.caption2.monospacedDigit().weight(.bold))
-                        .foregroundStyle(isActiveFindMatch ? NousTheme.primaryButtonFg : NousTheme.warn)
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 2)
-                        .background(
-                            isActiveFindMatch ? NousTheme.primaryButtonBg : NousTheme.warn.opacity(0.15),
-                            in: Capsule()
-                        )
+        AssistantMessageRowView(
+            event: event,
+            precomputed: precomputed,
+            store: store,
+            botName: bot?.name ?? "Nous",
+            botSeed: bot?.slug ?? session?.botId ?? "nous",
+            modelLabel: session.map { shortModelLabel($0.model) },
+            matchIndex: matchIndex,
+            totalFindMatches: cachedFindMatchIds.count,
+            isFindMatch: isFindMatch,
+            isActiveFindMatch: isActiveFindMatch,
+            isSessionReadOnly: isSessionReadOnly,
+            onSendQuickReply: { option in
+                Task {
+                    _ = await store.sendTurnOrSteer(sessionId: sessionId, text: option)
+                }
+            },
+            onSelectText: {
+                selectableTextPayload = SelectableTextPayload(
+                    title: bot?.name ?? L10n.t("Select Text", "选择文字"),
+                    rawMarkdown: precomputed.displayMarkdown.isEmpty ? precomputed.rawText : precomputed.displayMarkdown,
+                    allowQuote: !isSessionReadOnly
+                )
+            },
+            onShareReply: {
+                let sanitizedReply = TranscriptExporter.sanitizeSecrets(precomputed.rawText)
+                pendingSharePayload = LazySharePayload(
+                    subject: session?.displayTitle ?? "Nous",
+                    text: sanitizedReply
+                )
+            },
+            onCopyFullTranscript: {
+                Task {
+                    let transcript = await resolveFullTranscriptMarkdown()
+                    #if canImport(UIKit)
+                    UIPasteboard.general.string = transcript
+                    #endif
+                }
+            },
+            onShareFullTranscript: {
+                Task {
+                    let transcript = await resolveFullTranscriptMarkdown()
+                    pendingSharePayload = LazySharePayload(
+                        subject: session?.displayTitle ?? "Nous",
+                        text: transcript
+                    )
                 }
             }
-
-            if shouldShowEmbeddedThinking, let thinking = embeddedThinking {
-                ThinkingDisclosureCard(text: thinking, isLive: false, initiallyExpanded: false)
-            }
-
-            if !displayMarkdown.isEmpty || !event.artifacts.isEmpty {
-                MarkdownContentView(text: displayMarkdown, artifacts: event.artifacts, store: store)
-                    .equatable()
-            }
-
-            if !policyRejections.isEmpty {
-                PolicyRejectionDiagnosticPill(rejections: policyRejections)
-            }
-
-            if !directives.quickReplyOptions.isEmpty && !isSessionReadOnly {
-                FlowPillLayout(spacing: 6) {
-                    ForEach(directives.quickReplyOptions, id: \.self) { option in
-                        Button {
-                            guard !isSendingTurn else { return }
-                            Haptics.medium()
-                            isSendingTurn = true
-                            Task {
-                                _ = await store.sendTurnOrSteer(sessionId: sessionId, text: option)
-                                isSendingTurn = false
-                            }
-                        } label: {
-                            HStack(spacing: 4) {
-                                Text(option)
-                                    .font(.caption.weight(.semibold))
-                                    .lineLimit(2)
-                                Image(systemName: "arrow.up.right")
-                                    .font(.system(size: 10, weight: .bold))
-                            }
-                            .foregroundStyle(NousTheme.accent)
-                            .padding(.horizontal, 11)
-                            .padding(.vertical, 7)
-                            .background(NousTheme.accentSoft, in: Capsule())
-                            .overlay(
-                                Capsule()
-                                    .strokeBorder(NousTheme.accent.opacity(0.28), lineWidth: 1)
-                            )
-                        }
-                        .buttonStyle(CalmPressButtonStyle())
-                        .disabled(isSendingTurn)
-                    }
-                }
-                .padding(.top, 2)
-                .accessibilityElement(children: .contain)
-                .accessibilityIdentifier("conversation-quick-replies")
-            }
-            if !rawText.isEmpty {
-                AssistantMessageFooterActions(
-                    eventId: event.id,
-                    sanitizedReply: TranscriptExporter.sanitizeSecrets(rawText),
-                    onSelectText: {
-                        selectableTextPayload = SelectableTextPayload(
-                            title: bot?.name ?? L10n.t("Select Text", "选择文字"),
-                            rawMarkdown: displayMarkdown.isEmpty ? rawText : displayMarkdown,
-                            allowQuote: !isSessionReadOnly
-                        )
-                    },
-                    onShareReply: {
-                        let sanitizedReply = TranscriptExporter.sanitizeSecrets(rawText)
-                        pendingSharePayload = LazySharePayload(
-                            subject: session?.displayTitle ?? "Nous",
-                            text: sanitizedReply
-                        )
-                    },
-                    onCopyFullTranscript: {
-                        Task {
-                            let transcript = await resolveFullTranscriptMarkdown()
-                            #if canImport(UIKit)
-                            UIPasteboard.general.string = transcript
-                            #endif
-                        }
-                    },
-                    onShareFullTranscript: {
-                        Task {
-                            let transcript = await resolveFullTranscriptMarkdown()
-                            pendingSharePayload = LazySharePayload(
-                                subject: session?.displayTitle ?? "Nous",
-                                text: transcript
-                            )
-                        }
-                    }
-                )
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(isFindMatch || isActiveFindMatch ? 10 : 0)
-        .background(
-            (isFindMatch || isActiveFindMatch)
-                ? AnyShapeStyle(isActiveFindMatch ? NousTheme.accentSoft : NousTheme.warn.opacity(0.06))
-                : AnyShapeStyle(Color.clear),
-            in: RoundedRectangle(cornerRadius: 14, style: .continuous)
         )
-        .overlay(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .strokeBorder(
-                    isActiveFindMatch
-                        ? NousTheme.accent
-                        : (isFindMatch ? NousTheme.warn.opacity(0.5) : Color.clear),
-                    lineWidth: isActiveFindMatch ? 1.5 : 1
-                )
-        )
+        .equatable()
     }
 
     // MARK: - Child Reports, Error, Approvals, Decisions & System Pills
@@ -2635,684 +2376,6 @@ struct ConversationDetailView: View {
         )
     }
 
-    // MARK: - Voice Error Toast, Hold-to-Speak HUD & Confirm Bar
-
-    private func voiceErrorBanner(_ message: String) -> some View {
-        HStack(spacing: 8) {
-            Image(systemName: "mic.slash.fill")
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(NousTheme.danger)
-            Text(message)
-                .font(.caption)
-                .foregroundStyle(NousTheme.danger)
-                .lineLimit(2)
-            Spacer(minLength: 4)
-            Button {
-                voiceErrorToast = nil
-            } label: {
-                Image(systemName: "xmark")
-                    .font(.caption2.weight(.bold))
-                    .foregroundStyle(NousTheme.inkSecondary)
-                    .frame(width: 28, height: 28)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 6)
-        .calmCard(cornerRadius: 12, fill: NousTheme.danger.opacity(0.08), border: NousTheme.danger.opacity(0.28))
-        .padding(.horizontal, 12)
-        .padding(.bottom, 4)
-    }
-
-    private var holdToSpeakHUD: some View {
-        VStack(spacing: 8) {
-            HStack(spacing: 10) {
-                Circle()
-                    .fill(isCancellingVoiceDrag ? NousTheme.inkTertiary : NousTheme.danger)
-                    .frame(width: 9, height: 9)
-                Text(
-                    isCancellingVoiceDrag
-                        ? L10n.t("Release to cancel", "松开手指取消录音")
-                        : L10n.t("Listening… slide up to cancel", "正在聆听… 上滑取消")
-                )
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(isCancellingVoiceDrag ? NousTheme.danger : NousTheme.inkPrimary)
-                Spacer()
-                if let started = voiceHoldStartedAt {
-                    TimelineView(.periodic(from: .now, by: 0.2)) { ctx in
-                        let secs = max(0, Int(ctx.date.timeIntervalSince(started)))
-                        Text(String(format: "0:%02d", secs))
-                            .font(.caption.monospacedDigit().weight(.semibold))
-                            .foregroundStyle(NousTheme.inkSecondary)
-                    }
-                }
-            }
-            AudioWaveformView(level: voiceDispatcher.audioLevel, isListening: voiceDispatcher.isListening)
-                .frame(height: 30)
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
-        .calmCard(
-            cornerRadius: 14,
-            fill: NousTheme.surface,
-            border: isCancellingVoiceDrag ? NousTheme.danger.opacity(0.45) : NousTheme.accent.opacity(0.35)
-        )
-        .padding(.horizontal, 12)
-        .padding(.bottom, 4)
-    }
-
-    private var voiceConfirmBar: some View {
-        HStack(spacing: 8) {
-            Image(systemName: "waveform")
-                .foregroundStyle(NousTheme.accent)
-            TextField(L10n.t("Review voice transcript…", "核对语音转写内容…"), text: $voiceConfirmText)
-                .textFieldStyle(.roundedBorder)
-                .font(.subheadline)
-            Button(L10n.t("Send", "发送")) {
-                let text = voiceConfirmText.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !text.isEmpty, !isSendingTurn else { return }
-                Haptics.medium()
-                isSendingTurn = true
-                Task {
-                    let ok = await store.sendTurnOrSteer(sessionId: sessionId, text: text)
-                    isSendingTurn = false
-                    if ok {
-                        showVoiceConfirmBar = false
-                        voiceConfirmText = ""
-                    } else {
-                        Haptics.error()
-                    }
-                }
-            }
-            .buttonStyle(.borderedProminent)
-            .tint(NousTheme.primaryButtonBg)
-            .controlSize(.small)
-            .disabled(isSendingTurn)
-
-            Button {
-                showVoiceConfirmBar = false
-                voiceConfirmText = ""
-            } label: {
-                Image(systemName: "xmark")
-                    .foregroundStyle(NousTheme.inkSecondary)
-                    .frame(width: 28, height: 28)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.borderless)
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .background(NousTheme.accentSoft)
-    }
-
-    // MARK: - Archived / Closed Banner & Composer Bar
-
-    private var archivedComposerBanner: some View {
-        let isArchived = session?.archived == true
-        return HStack(spacing: 10) {
-            Image(systemName: isArchived ? "archivebox.fill" : "lock.fill")
-                .font(.subheadline)
-                .foregroundStyle(NousTheme.inkTertiary)
-            Text(
-                isArchived
-                    ? L10n.t("This session is archived and read-only.", "该会话已归档，当前为只读状态。")
-                    : L10n.t("This session is closed and read-only.", "该会话已关闭，当前为只读状态。")
-            )
-            .font(.footnote)
-            .foregroundStyle(NousTheme.inkSecondary)
-            Spacer(minLength: 4)
-            if isArchived {
-                Button {
-                    Haptics.medium()
-                    Task { await store.updateSession(sessionId: sessionId, archived: false) }
-                } label: {
-                    Text(L10n.t("Unarchive", "恢复会话"))
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(NousTheme.accent)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
-                        .background(NousTheme.accentSoft, in: Capsule())
-                }
-                .buttonStyle(CalmPressButtonStyle())
-            }
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 12)
-        .background(.bar)
-        .overlay(alignment: .top) { Divider().overlay(NousTheme.hairline) }
-        .accessibilityIdentifier("conversation-archived-banner")
-    }
-
-    private var composerBar: some View {
-        let isRunning = session?.isActiveTurn ?? false
-        let uploading = isUploadingAttachment
-        let caps = nativeCapabilities
-        let inlineSuggestions = inlineSlashSuggestions
-        let hasSlashAccent = isPlanMode || activeNativeCommand != nil
-
-        return VStack(spacing: 6) {
-            // Compact Offline Mutation Outbox Strip above composer ("离线队列 · N 条待发")
-            if !sessionPendingOfflineMutations.isEmpty {
-                offlineOutboxStrip(count: sessionPendingOfflineMutations.count)
-            }
-
-            // Lightweight Inline `/` Slash Suggestion Bar when typing a slash command or template
-            if !inlineSuggestions.isEmpty {
-                VStack(spacing: 0) {
-                    ForEach(Array(inlineSuggestions.enumerated()), id: \.element.id) { index, suggestion in
-                        inlineSlashSuggestionRow(suggestion, isRunning: isRunning)
-                        if index + 1 < inlineSuggestions.count {
-                            Divider().overlay(NousTheme.hairline).padding(.leading, 12)
-                        }
-                    }
-                }
-                .calmCard(cornerRadius: 12, fill: NousTheme.surfaceElevated, border: NousTheme.hairline)
-                .padding(.horizontal, 12)
-                .transition(.move(edge: .bottom).combined(with: .opacity))
-                .accessibilityElement(children: .contain)
-                .accessibilityIdentifier("conversation-inline-slash-suggestions")
-            }
-
-            // Slim Compaction / Plan Mode / Active Goal Status Banner above composer
-            if isCompacting {
-                HStack(spacing: 8) {
-                    ProgressView()
-                        .controlSize(.mini)
-                        .tint(NousTheme.accent)
-                    Text(L10n.t("Compacting context in-place…", "底层正在原地压缩上下文…"))
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(NousTheme.inkPrimary)
-                    Spacer()
-                }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 6)
-                .background(NousTheme.accent.opacity(0.1))
-                .accessibilityIdentifier("conversation-compacting-banner")
-            } else if isPlanMode {
-                HStack(spacing: 8) {
-                    Image(systemName: "ruler")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(NousTheme.accent)
-                    Text(L10n.t(
-                        "Plan mode active · Read-only design first",
-                        "Plan 模式已开启 · 先输出方案，不直接改文件"
-                    ))
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(NousTheme.inkPrimary)
-                    .lineLimit(1)
-                    Spacer(minLength: 4)
-                    Button {
-                        togglePlanMode()
-                    } label: {
-                        Text(L10n.t("Exit Plan", "退出 Plan"))
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(NousTheme.accent)
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 4)
-                            .background(NousTheme.accentSoft, in: Capsule())
-                    }
-                    .buttonStyle(CalmPressButtonStyle())
-                    .disabled(isSwitchingMode)
-                    .accessibilityIdentifier("conversation-exit-plan-button")
-                }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 6)
-                .background(NousTheme.accent.opacity(0.09))
-                .accessibilityElement(children: .contain)
-                .accessibilityIdentifier("conversation-plan-mode-banner")
-            } else if let goal = caps?.goalState, goal.isActiveOrPaused {
-                HStack(spacing: 6) {
-                    Image(systemName: "target")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(NousTheme.ok)
-                    Text(
-                        L10n.t(
-                            "Goal: \(goal.objective)",
-                            "Goal 运行中：\(goal.objective)"
-                        )
-                    )
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(NousTheme.inkPrimary)
-                    .lineLimit(1)
-                    Spacer()
-                }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 6)
-                .background(NousTheme.ok.opacity(0.09))
-                .accessibilityIdentifier("conversation-goal-banner")
-            }
-
-            // Highlighted Removable Native Command Prefix Pill (`[ /goal × ]`)
-            if let cmd = activeNativeCommand {
-                HStack(spacing: 6) {
-                    HStack(spacing: 5) {
-                        Image(systemName: "bolt.fill")
-                            .font(.system(size: 10, weight: .semibold))
-                        Text("/\(cmd.name)")
-                            .font(.caption.monospaced().weight(.semibold))
-                        Button {
-                            Haptics.light()
-                            activeNativeCommand = nil
-                        } label: {
-                            Image(systemName: "xmark.circle.fill")
-                                .font(.caption)
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel(L10n.t("Remove /\(cmd.name)", "移除 /\(cmd.name)"))
-                        .accessibilityIdentifier("conversation-native-cmd-dismiss")
-                    }
-                    .foregroundStyle(NousTheme.accent)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 4)
-                    .background(NousTheme.accentSoft, in: Capsule())
-                    .accessibilityElement(children: .contain)
-                    .accessibilityIdentifier("conversation-native-cmd-pill")
-
-                    if let hint = cmd.inputHint, !hint.isEmpty {
-                        Text(hint)
-                            .font(.caption2)
-                            .foregroundStyle(NousTheme.inkTertiary)
-                            .lineLimit(1)
-                    }
-                    Spacer()
-                }
-                .padding(.horizontal, 14)
-            }
-
-            // Downsampled Image Thumbnail Preview Chips with 32x32pt delete hit targets
-            if !pendingAttachments.isEmpty {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 10) {
-                        ForEach(pendingAttachments) { item in
-                            ZStack(alignment: .topTrailing) {
-                                #if canImport(UIKit)
-                                if let thumb = item.thumbnail {
-                                    Image(uiImage: thumb)
-                                        .resizable()
-                                        .scaledToFill()
-                                        .frame(width: 56, height: 56)
-                                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                                } else {
-                                    attachmentFallbackThumb
-                                }
-                                #else
-                                attachmentFallbackThumb
-                                #endif
-                                Button {
-                                    Haptics.light()
-                                    pendingAttachments.removeAll(where: { $0.id == item.id })
-                                } label: {
-                                    Image(systemName: "xmark.circle.fill")
-                                        .font(.caption)
-                                        .symbolRenderingMode(.palette)
-                                        .foregroundStyle(.white, Color.black.opacity(0.78))
-                                        .frame(width: 32, height: 32)
-                                        .contentShape(Rectangle())
-                                }
-                                .buttonStyle(.plain)
-                                .offset(x: 10, y: -10)
-                                .accessibilityLabel(L10n.t("Remove attachment", "移除附件"))
-                            }
-                            .padding(.top, 8)
-                            .padding(.trailing, 8)
-                        }
-                    }
-                    .padding(.horizontal, 14)
-                }
-            }
-
-            // Spacious 2-Row Rounded Floating Card Composer
-            VStack(spacing: 2) {
-                // Row 1: Full-width multi-line TextField (~345pt+ usable width on 393pt iPhone)
-                TextField(
-                    activeNativeCommand.map { cmd in
-                        if let hint = cmd.inputHint, !hint.isEmpty {
-                            return hint
-                        }
-                        return L10n.t("Arguments for /\(cmd.name)…", "输入 /\(cmd.name) 参数…")
-                    } ?? (isRunning
-                        ? L10n.t("Steer running turn…", "运行中实时插话…")
-                        : L10n.t("Message agent…", "发送指令给智能体…")),
-                    text: $composerText,
-                    axis: .vertical
-                )
-                .lineLimit(1...6)
-                .focused($isComposerFocused)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, 14)
-                .padding(.top, 11)
-                .padding(.bottom, 5)
-                .accessibilityIdentifier("conversation-composer-input")
-
-                // Row 2: Compact ~34pt action bar ([+] [/] on left; [Stop] + [Mic/Send] on right)
-                HStack(alignment: .center, spacing: 6) {
-                    PhotosPicker(selection: $selectedPhotoItem, matching: .images) {
-                        Group {
-                            if uploading {
-                                ProgressView()
-                                    .controlSize(.small)
-                            } else {
-                                Image(systemName: "plus")
-                                    .font(.subheadline.weight(.semibold))
-                                    .foregroundStyle(NousTheme.inkSecondary)
-                            }
-                        }
-                        .frame(width: 32, height: 32)
-                        .background(NousTheme.surfaceSubtle, in: Circle())
-                        .frame(width: 34, height: 34)
-                        .contentShape(Rectangle())
-                    }
-                    .disabled(uploading)
-                    .accessibilityLabel(L10n.t("Attach image", "添加图片附件"))
-                    .accessibilityIdentifier("conversation-attach-button")
-
-                    Button {
-                        Haptics.light()
-                        initialTemplateForSlashSheet = nil
-                        showNativeSlashSheet = true
-                    } label: {
-                        ZStack(alignment: .topTrailing) {
-                            Text("/")
-                                .font(.subheadline.monospaced().weight(.bold))
-                                .foregroundStyle(hasSlashAccent ? NousTheme.accent : NousTheme.inkSecondary)
-                                .frame(width: 32, height: 32)
-                                .background(
-                                    hasSlashAccent ? NousTheme.accentSoft : NousTheme.surfaceSubtle,
-                                    in: Circle()
-                                )
-                                .overlay(
-                                    Circle().strokeBorder(
-                                        hasSlashAccent ? NousTheme.accent.opacity(0.45) : Color.clear,
-                                        lineWidth: 1
-                                    )
-                                )
-
-                            if hasSlashAccent {
-                                Circle()
-                                    .fill(NousTheme.accent)
-                                    .frame(width: 7, height: 7)
-                                    .offset(x: 1, y: -1)
-                            }
-                        }
-                        .frame(width: 34, height: 34)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(CalmPressButtonStyle())
-                    .accessibilityLabel(L10n.t("Slash commands & templates", "斜杠指令与模板"))
-                    .accessibilityIdentifier("conversation-slash-button")
-
-                    Spacer(minLength: 8)
-
-                    // Dedicated Stop button ALWAYS accessible during a running turn
-                    if isRunning {
-                        Button {
-                            Haptics.warning()
-                            Task { await store.cancelSession(sessionId) }
-                        } label: {
-                            Image(systemName: "stop.circle.fill")
-                                .resizable()
-                                .scaledToFit()
-                                .frame(width: 32, height: 32)
-                                .foregroundStyle(NousTheme.dangerButtonFill)
-                                .frame(width: 36, height: 34)
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(CalmPressButtonStyle())
-                        .accessibilityLabel(L10n.t("Cancel Turn", "中止当前任务"))
-                        .accessibilityIdentifier("conversation-cancel-button")
-                        .keyboardShortcut(".", modifiers: .command)
-                    }
-
-                    // Right-thumb action: Send/Steer when draft exists, or Hold-to-Speak Voice (even while running!)
-                    if hasDraftContent {
-                        Button {
-                            submitComposerDraft()
-                        } label: {
-                            Group {
-                                if isSendingTurn {
-                                    ProgressView()
-                                        .tint(NousTheme.accent)
-                                        .frame(width: 32, height: 32)
-                                } else {
-                                    Image(systemName: isRunning ? "arrow.triangle.turn.up.right.circle.fill" : "arrow.up.circle.fill")
-                                        .resizable()
-                                        .scaledToFit()
-                                        .frame(width: 32, height: 32)
-                                        .foregroundStyle(NousTheme.primaryButtonBg)
-                                }
-                            }
-                            .frame(width: 36, height: 34)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(CalmPressButtonStyle())
-                        .disabled(isSendingTurn)
-                        .accessibilityLabel(isRunning ? L10n.t("Steer", "插话") : L10n.t("Send", "发送"))
-                        .accessibilityIdentifier("conversation-send-button")
-                    } else {
-                        Image(systemName: isHoldingVoice ? "waveform.circle.fill" : "mic.circle.fill")
-                            .resizable()
-                            .scaledToFit()
-                            .frame(width: 32, height: 32)
-                            .foregroundStyle(
-                                isHoldingVoice
-                                    ? (isCancellingVoiceDrag ? NousTheme.inkTertiary : NousTheme.dangerButtonFill)
-                                    : NousTheme.accent
-                            )
-                            .frame(width: 36, height: 34)
-                            .contentShape(Rectangle())
-                            .gesture(
-                                DragGesture(minimumDistance: 0)
-                                    .onChanged { value in
-                                        handleVoiceDragChanged(translationHeight: value.translation.height)
-                                    }
-                                    .onEnded { _ in
-                                        handleVoiceDragEnded()
-                                    }
-                            )
-                            .accessibilityLabel(
-                                isHoldingVoice
-                                    ? L10n.t("Stop speaking", "结束语音输入")
-                                    : L10n.t("Hold to speak", "按住说话")
-                            )
-                            .accessibilityHint(L10n.t(
-                                "Hold to speak, or activate with VoiceOver to toggle dictation",
-                                "按住说话，旁白用户可直接双击开始或结束语音输入"
-                            ))
-                            .accessibilityAddTraits(.isButton)
-                            .accessibilityAction {
-                                toggleVoiceHoldForAccessibility()
-                            }
-                            .accessibilityIdentifier("conversation-voice-hold-button")
-                    }
-                }
-                .padding(.horizontal, 8)
-                .padding(.bottom, 7)
-            }
-            .background(NousTheme.cardBackground, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 22, style: .continuous)
-                    .strokeBorder(
-                        isPlanMode ? NousTheme.accent.opacity(0.65) : NousTheme.strongHairline,
-                        lineWidth: isPlanMode ? 1.5 : 1
-                    )
-            )
-            .shadow(color: Color.black.opacity(0.06), radius: 8, y: 2)
-            .padding(.horizontal, 12)
-            .padding(.top, 4)
-            .padding(.bottom, 8)
-            .accessibilityElement(children: .contain)
-            .accessibilityIdentifier("conversation-composer-card")
-        }
-        .background(NousTheme.canvas)
-        .overlay(alignment: .top) { Divider().overlay(NousTheme.hairline) }
-    }
-
-    @ViewBuilder
-    private func inlineSlashSuggestionRow(_ suggestion: UnifiedSlashSuggestion, isRunning: Bool) -> some View {
-        switch suggestion {
-        case .planMode(let active):
-            Button {
-                composerText = ""
-                togglePlanMode()
-            } label: {
-                HStack(spacing: 8) {
-                    Image(systemName: "ruler")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(NousTheme.accent)
-                    Text("/plan")
-                        .font(.caption.monospaced().weight(.semibold))
-                        .foregroundStyle(NousTheme.accent)
-                    Text(L10n.t("Toggle Plan mode", "切换 Plan 模式"))
-                        .font(.caption2)
-                        .foregroundStyle(NousTheme.inkSecondary)
-                        .lineLimit(1)
-                    Spacer(minLength: 4)
-                    Text(active ? L10n.t("ON", "已开启") : L10n.t("OFF", "已关闭"))
-                        .font(.caption2.weight(.bold))
-                        .foregroundStyle(active ? NousTheme.accent : NousTheme.inkSecondary)
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 2)
-                        .background(active ? NousTheme.accentSoft : NousTheme.surfaceSubtle, in: Capsule())
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 8)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .disabled(isSwitchingMode)
-            .accessibilityIdentifier("conversation-inline-slash-plan")
-
-        case .nativeCommand(let cmd):
-            let isCompactCmd = cmd.name.lowercased() == "compact" || cmd.semanticTags.contains("compact")
-            let disabled = isCompactCmd && (isRunning || isCompacting)
-            Button {
-                guard !disabled else { return }
-                composerText = ""
-                handleNativeSlashCommandSelection(cmd, deferPresentation: false)
-            } label: {
-                HStack(spacing: 8) {
-                    Text("/\(cmd.name)")
-                        .font(.caption.monospaced().weight(.semibold))
-                        .foregroundStyle(disabled ? NousTheme.inkTertiary : NousTheme.accent)
-                    if !cmd.description.isEmpty {
-                        Text(cmd.description)
-                            .font(.caption2)
-                            .foregroundStyle(NousTheme.inkSecondary)
-                            .lineLimit(1)
-                    }
-                    Spacer(minLength: 4)
-                    if let hint = cmd.inputHint, !hint.isEmpty {
-                        Text(hint)
-                            .font(.caption2.monospaced())
-                            .foregroundStyle(NousTheme.inkTertiary)
-                            .lineLimit(1)
-                    }
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 8)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .disabled(disabled)
-            .accessibilityIdentifier("conversation-inline-slash-\(cmd.name)")
-
-        case .promptTemplate(let tpl):
-            Button {
-                composerText = ""
-                handleInlinePromptTemplateSelection(tpl)
-            } label: {
-                HStack(spacing: 8) {
-                    Image(systemName: "text.badge.plus")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(NousTheme.delegation)
-                    Text("/\(tpl.slug)")
-                        .font(.caption.monospaced().weight(.semibold))
-                        .foregroundStyle(NousTheme.inkPrimary)
-                    Text(tpl.title)
-                        .font(.caption2)
-                        .foregroundStyle(NousTheme.inkSecondary)
-                        .lineLimit(1)
-                    Spacer(minLength: 4)
-                    Text(L10n.t("Template", "模板"))
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(NousTheme.delegation)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(NousTheme.delegation.opacity(0.14), in: Capsule())
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 8)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityIdentifier("conversation-inline-slash-template-\(tpl.slug)")
-        }
-    }
-
-    private var attachmentFallbackThumb: some View {
-        RoundedRectangle(cornerRadius: 10, style: .continuous)
-            .fill(NousTheme.surfaceSubtle)
-            .frame(width: 56, height: 56)
-            .overlay(Image(systemName: "photo").foregroundStyle(NousTheme.inkSecondary))
-    }
-
-    // MARK: - Offline Outbox Status Strip & Optimistic Queued Bubbles
-
-    private func offlineOutboxStrip(count: Int) -> some View {
-        let isOnline = store.connectionStatus.badge != .offline && store.connectionStatus.badge != .connecting
-        let flushing = store.isFlushingOfflineOutbox
-        return HStack(spacing: 8) {
-            if flushing {
-                ProgressView()
-                    .controlSize(.mini)
-                    .tint(NousTheme.warn)
-            } else {
-                Image(systemName: "clock.arrow.circlepath")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(NousTheme.warn)
-            }
-            Text(
-                flushing
-                    ? L10n.t("Syncing offline queue…", "正在发送离线队列…")
-                    : L10n.t(
-                        "Offline Queue · \(count) pending",
-                        "离线队列 · \(count) 条待发"
-                    )
-            )
-            .font(.caption.weight(.semibold))
-            .foregroundStyle(NousTheme.inkPrimary)
-            .lineLimit(1)
-
-            Spacer(minLength: 4)
-
-            Button {
-                Haptics.light()
-                Task { await store.retryOfflineOutboxNow() }
-            } label: {
-                Text(
-                    isOnline
-                        ? L10n.t("Retry Now", "立即重试")
-                        : L10n.t("Reconnect", "尝试重连")
-                )
-                .font(.caption2.weight(.semibold))
-                .foregroundStyle(NousTheme.inkPrimary)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 4)
-                .background(NousTheme.surfaceElevated, in: Capsule())
-                .overlay(Capsule().strokeBorder(NousTheme.hairline, lineWidth: 1))
-            }
-            .buttonStyle(CalmPressButtonStyle())
-            .disabled(flushing)
-            .accessibilityIdentifier("conversation-offline-outbox-retry-button")
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 7)
-        .background(NousTheme.warn.opacity(0.12))
-        .accessibilityElement(children: .contain)
-        .accessibilityIdentifier("conversation-offline-outbox-strip")
-    }
-
     private func offlinePendingMutationBubble(_ mutation: OfflineQueuedMutation) -> some View {
         let isOnline = store.connectionStatus.badge != .offline && store.connectionStatus.badge != .connecting
         let labelText: String = {
@@ -3390,254 +2453,6 @@ struct ConversationDetailView: View {
         .accessibilityIdentifier("offline-pending-bubble-\(mutation.id.uuidString)")
     }
 
-    // MARK: - Composer Submission, Native Slash Commands & Voice Lifecycle Helpers
-
-    private func togglePlanMode(preferredTargetModeId: String? = nil) {
-        guard !isSwitchingMode else { return }
-        let targetId: String?
-        if let caps = nativeCapabilities {
-            if caps.isPlanMode {
-                targetId = caps.togglePlanTargetModeId
-            } else if let pref = preferredTargetModeId, !pref.isEmpty {
-                targetId = pref
-            } else {
-                targetId = caps.togglePlanTargetModeId
-            }
-        } else {
-            targetId = preferredTargetModeId
-        }
-        guard let resolvedModeId = targetId, !resolvedModeId.isEmpty else { return }
-        Haptics.selection()
-        isSwitchingMode = true
-        Task {
-            _ = await store.setSessionMode(sessionId: sessionId, modeId: resolvedModeId)
-            isSwitchingMode = false
-        }
-    }
-
-    private var inlineSlashSuggestions: [UnifiedSlashSuggestion] {
-        UnifiedSlashHubHelper.inlineSuggestions(
-            composerText: composerText,
-            hasActiveNativeCommand: activeNativeCommand != nil,
-            capabilities: nativeCapabilities,
-            templates: store.promptTemplates,
-            limit: 8
-        )
-    }
-
-    private func handleInlinePromptTemplateSelection(_ summary: PromptTemplateSummary) {
-        Haptics.selection()
-        if let detail = summary.toDetail(), detail.resolvedVariables.isEmpty {
-            Haptics.success()
-            composerText = PromptTemplateInterpolator.insertIntoDraft(
-                existingDraft: composerText,
-                renderedPrompt: detail.body
-            )
-            isComposerFocused = true
-            return
-        }
-        initialTemplateForSlashSheet = summary
-        showNativeSlashSheet = true
-    }
-
-    private func executePendingSlashSheetAction() {
-        guard let action = pendingSlashSheetAction else { return }
-        pendingSlashSheetAction = nil
-        presentSlashAction(action)
-    }
-
-    private func presentSlashAction(_ action: PendingSlashSheetAction) {
-        switch action {
-        case .modelSwitcher:
-            showModelSwitcher = true
-        case .newSession:
-            showNewSessionSheet = true
-        case .renameSession:
-            renameSessionDraft = session?.title ?? ""
-            showRenameSessionAlert = true
-        }
-    }
-
-    private func handleNativeSlashCommandSelection(
-        _ cmd: ProviderSlashCommand,
-        deferPresentation: Bool = false
-    ) {
-        switch cmd.action {
-        case .modeToggle:
-            togglePlanMode(preferredTargetModeId: cmd.targetModeId)
-        case .immediate:
-            let lower = cmd.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            if lower == "compact" || cmd.semanticTags.contains("compact") {
-                Haptics.medium()
-                Task {
-                    _ = await store.triggerSessionCompact(sessionId: sessionId)
-                }
-            } else {
-                Haptics.medium()
-                Task {
-                    _ = await store.sendTurnOrSteer(sessionId: sessionId, text: "/\(cmd.name)")
-                }
-            }
-        case .nousRemap:
-            let target = (cmd.remapTarget ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            let lowerName = cmd.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            let action: PendingSlashSheetAction?
-            if target == "/model" || target == "/effort" || lowerName == "model" || lowerName == "effort" {
-                action = .modelSwitcher
-            } else if target == "/new" || target == "/clear" || lowerName == "new" || lowerName == "clear" {
-                action = .newSession
-            } else if target == "/rename" || lowerName == "rename" {
-                action = .renameSession
-            } else {
-                action = nil
-            }
-            if let action {
-                Haptics.selection()
-                if deferPresentation {
-                    pendingSlashSheetAction = action
-                } else {
-                    presentSlashAction(action)
-                }
-            }
-        case .promptPrefix:
-            Haptics.selection()
-            activeNativeCommand = cmd
-            isComposerFocused = true
-        case .blocked:
-            break
-        }
-    }
-
-    private func submitComposerDraft() {
-        let rawText = composerText.trimmingCharacters(in: .whitespacesAndNewlines)
-        let prefixCmd = activeNativeCommand
-        let text: String
-        if let prefixCmd {
-            let cleanName = prefixCmd.name.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
-            text = rawText.isEmpty ? "/\(cleanName)" : "/\(cleanName) \(rawText)"
-        } else {
-            text = rawText
-        }
-        let refs = pendingAttachments.map(\.ref)
-        guard (!text.isEmpty || !refs.isEmpty), !isSendingTurn else { return }
-
-        Haptics.medium()
-        isSendingTurn = true
-        let payloadText = text.isEmpty ? "[Attached image]" : text
-        Task {
-            let ok = await store.sendTurnOrSteer(
-                sessionId: sessionId,
-                text: payloadText,
-                artifacts: refs
-            )
-            isSendingTurn = false
-            if ok {
-                composerText = ""
-                activeNativeCommand = nil
-                pendingAttachments = []
-            } else {
-                // Preserve unsent draft and attachments on failure!
-                Haptics.error()
-            }
-        }
-    }
-
-    private func handleVoiceDragChanged(translationHeight: CGFloat) {
-        if !isHoldingVoice && voiceHoldDelayTask == nil {
-            voiceErrorToast = nil
-            voiceHoldDelayTask = Task { @MainActor in
-                try? await Task.sleep(nanoseconds: 150_000_000)
-                guard !Task.isCancelled else { return }
-                Haptics.medium()
-                isHoldingVoice = true
-                isCancellingVoiceDrag = false
-                voiceHoldStartedAt = Date()
-                await voiceDispatcher.startListening(
-                    bots: store.snapshot.bots,
-                    projects: store.snapshot.projects,
-                    preferredBot: bot
-                )
-            }
-        }
-
-        if isHoldingVoice {
-            let nextCancel = translationHeight < -60
-            if nextCancel != isCancellingVoiceDrag {
-                Haptics.selection()
-                isCancellingVoiceDrag = nextCancel
-            }
-        }
-    }
-
-    private func handleVoiceDragEnded() {
-        voiceHoldDelayTask?.cancel()
-        voiceHoldDelayTask = nil
-
-        guard isHoldingVoice else {
-            return
-        }
-
-        let cancelled = isCancellingVoiceDrag
-        isHoldingVoice = false
-        isCancellingVoiceDrag = false
-        voiceHoldStartedAt = nil
-
-        if cancelled {
-            Haptics.warning()
-            voiceDispatcher.cancel()
-            return
-        }
-
-        Haptics.light()
-        Task {
-            let routed = await voiceDispatcher.stopListeningAndFinalize()
-            let spoken = routed?.prompt.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            guard !spoken.isEmpty else { return }
-            if store.voiceReleaseToSend {
-                let ok = await store.sendTurnOrSteer(sessionId: sessionId, text: spoken)
-                if !ok {
-                    voiceConfirmText = spoken
-                    showVoiceConfirmBar = true
-                }
-            } else {
-                voiceConfirmText = spoken
-                showVoiceConfirmBar = true
-            }
-        }
-    }
-
-    private func cancelActiveVoiceHold() {
-        voiceHoldDelayTask?.cancel()
-        voiceHoldDelayTask = nil
-        if isHoldingVoice || voiceDispatcher.isListening {
-            isHoldingVoice = false
-            isCancellingVoiceDrag = false
-            voiceHoldStartedAt = nil
-            voiceDispatcher.cancel()
-        }
-    }
-
-    /// VoiceOver-accessible toggle fallback for the Hold-to-Speak mic button.
-    private func toggleVoiceHoldForAccessibility() {
-        if isHoldingVoice || voiceDispatcher.isListening {
-            isCancellingVoiceDrag = false
-            handleVoiceDragEnded()
-            return
-        }
-        voiceErrorToast = nil
-        Haptics.medium()
-        isHoldingVoice = true
-        isCancellingVoiceDrag = false
-        voiceHoldStartedAt = Date()
-        Task {
-            await voiceDispatcher.startListening(
-                bots: store.snapshot.bots,
-                projects: store.snapshot.projects,
-                preferredBot: bot
-            )
-        }
-    }
-
     // MARK: - Transcript Export (Hub API Primary + Offline Local Fallback)
 
     private func buildLocalTranscriptMarkdown() -> String {
@@ -3659,116 +2474,6 @@ struct ConversationDetailView: View {
         return buildLocalTranscriptMarkdown()
     }
 
-    // MARK: - 48MP Memory-Safe ImageIO Photo Downsampling & Upload
-
-    private func uploadPickedPhoto(_ item: PhotosPickerItem) async {
-        isUploadingAttachment = true
-        defer { isUploadingAttachment = false }
-        guard let rawData = try? await item.loadTransferable(type: Data.self), !rawData.isEmpty else { return }
-
-        // Offload decoding & thumbnail generation off MainActor via ImageIO (prevents 48MP ~192MB OOM)
-        let processed = await Task.detached(priority: .userInitiated) {
-            Self.downsamplePhotoWithImageIO(rawData: rawData)
-        }.value
-
-        do {
-            let uploaded = try await store.uploadAttachment(
-                data: processed.uploadData,
-                mimeType: processed.mimeType,
-                sessionId: sessionId,
-                filename: "photo-\(Int(Date().timeIntervalSince1970)).\(processed.fileExtension)"
-            )
-            #if canImport(UIKit)
-            let thumbImage = processed.thumbnailCGImage.map { UIImage(cgImage: $0) }
-            pendingAttachments.append(PendingPhotoAttachment(id: uploaded.id, ref: uploaded, thumbnail: thumbImage))
-            #else
-            pendingAttachments.append(PendingPhotoAttachment(id: uploaded.id, ref: uploaded))
-            #endif
-            Haptics.success()
-        } catch {
-            Haptics.error()
-        }
-    }
-
-    private nonisolated static func downsamplePhotoWithImageIO(rawData: Data) -> DownsampledPhotoPayload {
-        guard let source = CGImageSourceCreateWithData(rawData as CFData, nil) else {
-            return DownsampledPhotoPayload(
-                uploadData: rawData,
-                mimeType: detectImageMime(from: rawData),
-                fileExtension: "jpg",
-                thumbnailCGImage: nil
-            )
-        }
-
-        let thumbOptions: [CFString: Any] = [
-            kCGImageSourceCreateThumbnailFromImageAlways: true,
-            kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceThumbnailMaxPixelSize: 168,
-            kCGImageSourceShouldCacheImmediately: true,
-        ]
-        let thumbCG = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOptions as CFDictionary)
-
-        let uploadOptions: [CFString: Any] = [
-            kCGImageSourceCreateThumbnailFromImageAlways: true,
-            kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceThumbnailMaxPixelSize: 2048,
-            kCGImageSourceShouldCacheImmediately: true,
-        ]
-        if let uploadCG = CGImageSourceCreateThumbnailAtIndex(source, 0, uploadOptions as CFDictionary),
-           let jpegData = encodeCGImageToJPEG(uploadCG, quality: 0.82) {
-            return DownsampledPhotoPayload(
-                uploadData: jpegData,
-                mimeType: "image/jpeg",
-                fileExtension: "jpg",
-                thumbnailCGImage: thumbCG
-            )
-        }
-
-        let mime = detectImageMime(from: rawData)
-        let ext: String = switch mime {
-        case "image/png": "png"
-        case "image/webp": "webp"
-        default: "jpg"
-        }
-        return DownsampledPhotoPayload(
-            uploadData: rawData,
-            mimeType: mime,
-            fileExtension: ext,
-            thumbnailCGImage: thumbCG
-        )
-    }
-
-    private nonisolated static func encodeCGImageToJPEG(_ cgImage: CGImage, quality: CGFloat) -> Data? {
-        #if canImport(UIKit)
-        return UIImage(cgImage: cgImage).jpegData(compressionQuality: quality)
-        #else
-        let data = NSMutableData()
-        guard let dest = CGImageDestinationCreateWithData(data as CFMutableData, "public.jpeg" as CFString, 1, nil) else {
-            return nil
-        }
-        let props: [CFString: Any] = [kCGImageDestinationLossyCompressionQuality: quality]
-        CGImageDestinationAddImage(dest, cgImage, props as CFDictionary)
-        guard CGImageDestinationFinalize(dest) else { return nil }
-        return data as Data
-        #endif
-    }
-
-    private nonisolated static func detectImageMime(from data: Data) -> String {
-        guard data.count >= 12 else { return "image/jpeg" }
-        let bytes = [UInt8](data.prefix(12))
-        if bytes[0] == 0x89 && bytes[1] == 0x50 && bytes[2] == 0x4E && bytes[3] == 0x47 {
-            return "image/png"
-        }
-        if bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
-            return "image/jpeg"
-        }
-        if bytes[0] == 0x52 && bytes[1] == 0x49 && bytes[2] == 0x46 && bytes[3] == 0x46
-            && bytes[8] == 0x57 && bytes[9] == 0x45 && bytes[10] == 0x42 && bytes[11] == 0x50 {
-            return "image/webp"
-        }
-        return "image/jpeg"
-    }
-
     /// Caps model label cleanly to 14 characters for the streamlined sticky status bar.
     private func shortModelLabel(_ model: String) -> String {
         if model.count <= 14 { return model }
@@ -3776,86 +2481,9 @@ struct ConversationDetailView: View {
     }
 }
 
-// MARK: - Dedicated Assistant Header & Isolated 60fps Streaming Tail View
-
-private struct AssistantMessageHeaderView: View {
-    let botName: String
-    let botSeed: String
-    let modelLabel: String?
-
-    var body: some View {
-        HStack(spacing: 7) {
-            BotMonogramAvatar(name: botName, seed: botSeed, size: 22)
-            Text(botName)
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(NousTheme.inkPrimary)
-                .lineLimit(1)
-            if let modelLabel, !modelLabel.isEmpty {
-                Text(modelLabel)
-                    .font(.caption2.monospaced())
-                    .foregroundStyle(NousTheme.inkTertiary)
-                    .lineLimit(1)
-            }
-            Spacer(minLength: 0)
-        }
-    }
-}
-
-/// Isolated child view reading `store.streamingText` and `store.streamingThinking` so 60Hz live
-/// delta updates NEVER re-evaluate historical `ForEach(timelineItems)` rows in the parent view.
-private struct StreamingTailView: View {
-    @Bindable var store: MultiHubStore
-    let botName: String
-    let botSeed: String
-    let modelLabel: String?
-    let isPinnedToBottom: Bool
-    let onScrollToBottom: () -> Void
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            if !store.streamingThinking.isEmpty {
-                ThinkingDisclosureCard(
-                    text: store.streamingThinking,
-                    isLive: true,
-                    initiallyExpanded: true
-                )
-                .id("streaming-thinking")
-            }
-
-            if !store.streamingText.isEmpty {
-                VStack(alignment: .leading, spacing: 8) {
-                    AssistantMessageHeaderView(
-                        botName: botName,
-                        botSeed: botSeed,
-                        modelLabel: modelLabel
-                    )
-                    MarkdownContentView(
-                        text: store.streamingText,
-                        artifacts: [],
-                        store: store,
-                        isStreaming: true
-                    )
-                    .equatable()
-                }
-                .id("streaming-tail")
-            }
-        }
-        .onChange(of: store.streamingText) { _, newText in
-            if !newText.isEmpty && isPinnedToBottom {
-                onScrollToBottom()
-            }
-        }
-        .onChange(of: store.streamingThinking) { _, newThinking in
-            if !newThinking.isEmpty && isPinnedToBottom {
-                onScrollToBottom()
-            }
-        }
-    }
-}
-
 // MARK: - Channel & Delegation Message Card (Collapsible Quotes, Bridge Notes & >8-Line Collapse)
 
-private struct ChannelOrDelegationMessageCard: View {
+struct ChannelOrDelegationMessageCard: View {
     let eventId: String
     let parsed: ParsedUserMessage
     let isSteer: Bool
@@ -3995,7 +2623,7 @@ private struct ChannelOrDelegationMessageCard: View {
 
             let copySource = parsed.body.isEmpty ? parsed.rawText : parsed.body
             if !copySource.isEmpty || onRollback != nil {
-                HStack(spacing: 10) {
+                HStack(spacing: 4) {
                     if !copySource.isEmpty {
                         Button {
                             Haptics.light()
@@ -4010,12 +2638,13 @@ private struct ChannelOrDelegationMessageCard: View {
                         } label: {
                             HStack(spacing: 4) {
                                 Image(systemName: didCopy ? "checkmark" : "doc.on.doc")
-                                    .font(.system(size: 11, weight: .semibold))
+                                    .font(.caption2.weight(.semibold))
                                 Text(didCopy ? L10n.t("Copied", "已复制") : L10n.t("Copy", "复制"))
                                     .font(.caption2.weight(.medium))
                             }
                             .foregroundStyle(didCopy ? NousTheme.ok : NousTheme.inkTertiary)
-                            .padding(.vertical, 3)
+                            .padding(.horizontal, 6)
+                            .frame(minWidth: 44, minHeight: 44)
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
@@ -4027,12 +2656,13 @@ private struct ChannelOrDelegationMessageCard: View {
                         } label: {
                             HStack(spacing: 4) {
                                 Image(systemName: "text.cursor")
-                                    .font(.system(size: 11, weight: .semibold))
+                                    .font(.caption2.weight(.semibold))
                                 Text(L10n.t("Select Text", "选择文字"))
                                     .font(.caption2.weight(.medium))
                             }
                             .foregroundStyle(NousTheme.inkTertiary)
-                            .padding(.vertical, 3)
+                            .padding(.horizontal, 6)
+                            .frame(minWidth: 44, minHeight: 44)
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
@@ -4048,9 +2678,9 @@ private struct ChannelOrDelegationMessageCard: View {
                             }
                         } label: {
                             Image(systemName: "ellipsis")
-                                .font(.system(size: 12, weight: .semibold))
+                                .font(.caption.weight(.semibold))
                                 .foregroundStyle(NousTheme.inkTertiary)
-                                .frame(width: 26, height: 22)
+                                .frame(minWidth: 44, minHeight: 44)
                                 .contentShape(Rectangle())
                         }
                         .accessibilityLabel(L10n.t("More actions", "更多操作"))
@@ -4059,7 +2689,7 @@ private struct ChannelOrDelegationMessageCard: View {
 
                     Spacer(minLength: 0)
                 }
-                .padding(.top, 2)
+                .padding(.vertical, -6)
             }
         }
         .padding(.horizontal, 12)
@@ -4140,7 +2770,7 @@ private struct QuotedChannelBlockDisclosure: View {
 
 // MARK: - Policy Rejection Diagnostic Pill
 
-private struct PolicyRejectionDiagnosticPill: View {
+struct PolicyRejectionDiagnosticPill: View {
     let rejections: [JSONValue]
     @State private var isExpanded = false
 
@@ -4270,7 +2900,7 @@ private struct SessionRolloverEventCard: View {
 
 // MARK: - Collapsible Thinking Disclosure Card
 
-private struct ThinkingDisclosureCard: View {
+struct ThinkingDisclosureCard: View {
     let text: String
     let isLive: Bool
     @State private var isExpanded: Bool
@@ -4315,7 +2945,7 @@ private struct ThinkingDisclosureCard: View {
 
 // MARK: - Grouped Collapsible Tool Timeline Card
 
-private struct GroupedToolTimelineCard: View {
+struct GroupedToolTimelineCard: View {
     let calls: [PairedToolCall]
     let onInspect: (PairedToolCall) -> Void
 
@@ -4423,7 +3053,7 @@ private struct GroupedToolTimelineCard: View {
                                         .foregroundStyle(NousTheme.inkTertiary)
                                 }
                                 Image(systemName: "chevron.right")
-                                    .font(.system(size: 10, weight: .semibold))
+                                    .font(.caption2.weight(.semibold))
                                     .foregroundStyle(NousTheme.inkTertiary)
                             }
                             .padding(.horizontal, 12)
@@ -4550,7 +3180,34 @@ private struct ModelSwitcherSheet: View {
     @State private var showUnavailableProviders = false
     @State private var isSaving = false
 
-    private let efforts = ["", "low", "medium", "high", "xhigh", "max"]
+    private var activeProviderId: String {
+        let trimmed = selectedProvider.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? session.provider : trimmed
+    }
+
+    private var activeEffortSupport: ResolvedEffortSupport {
+        let pKey = MultiHubStore.nativeProviderCacheKey(nodeId: session.nodeId, provider: activeProviderId)
+        let liveCaps = store.nativeCapabilitiesByProviderKey[pKey] ?? store.nativeCapabilities(for: session)
+        return ProviderNativeCapabilitiesSnapshot.resolveEffortSupport(
+            providerId: activeProviderId,
+            modelId: selectedModel,
+            providerCatalog: store.providerCatalog,
+            nativeCapabilities: liveCaps
+        )
+    }
+
+    private var effortOptions: [String] {
+        [""] + activeEffortSupport.supportedEfforts
+    }
+
+    private func reconcileSelectedEffortForActiveModel() {
+        let support = activeEffortSupport
+        if !support.supportsEffort {
+            selectedEffort = ""
+        } else if !selectedEffort.isEmpty && !support.supportedEfforts.contains(selectedEffort) {
+            selectedEffort = ""
+        }
+    }
 
     private var availableProvidersOnNode: [ProviderCatalogEntry] {
         store.providerCatalog.filter { entry in
@@ -4610,12 +3267,21 @@ private struct ModelSwitcherSheet: View {
                 }
 
                 Section(L10n.t("Reasoning Effort", "推理深度")) {
-                    Picker(L10n.t("Effort", "推理深度"), selection: $selectedEffort) {
-                        ForEach(efforts, id: \.self) { level in
-                            Text(L10n.effortLevel(level)).tag(level)
+                    if activeEffortSupport.supportsEffort {
+                        Picker(L10n.t("Effort", "推理深度"), selection: $selectedEffort) {
+                            ForEach(effortOptions, id: \.self) { level in
+                                Text(L10n.effortLevel(level)).tag(level)
+                            }
                         }
+                        .pickerStyle(.menu)
+                    } else {
+                        Text(L10n.t(
+                            "This model does not support configurable reasoning effort.",
+                            "当前模型不支持调整推理深度。"
+                        ))
+                        .font(.footnote)
+                        .foregroundStyle(NousTheme.inkSecondary)
                     }
-                    .pickerStyle(.menu)
                 }
             }
             .navigationTitle(L10n.t("Switch Model", "切换模型"))
@@ -4628,13 +3294,17 @@ private struct ModelSwitcherSheet: View {
                     Button(L10n.t("Apply", "应用")) {
                         Haptics.medium()
                         isSaving = true
+                        let effectiveEffort: String? =
+                            activeEffortSupport.supportsEffort && !selectedEffort.isEmpty
+                                ? selectedEffort
+                                : nil
                         Task {
-                            // Omit effort (nil) when Default is selected so Hub never receives an invalid empty string
+                            // Omit effort (nil) when Default is selected or model does not support effort
                             await store.switchSessionModel(
                                 sessionId: session.id,
                                 provider: selectedProvider.isEmpty ? nil : selectedProvider,
                                 model: selectedModel,
-                                effort: selectedEffort.isEmpty ? nil : selectedEffort
+                                effort: effectiveEffort
                             )
                             isSaving = false
                             dismiss()
@@ -4647,6 +3317,13 @@ private struct ModelSwitcherSheet: View {
                 selectedModel = session.model
                 selectedProvider = session.provider
                 selectedEffort = session.effort ?? ""
+                reconcileSelectedEffortForActiveModel()
+            }
+            .onChange(of: selectedModel) { _, _ in
+                reconcileSelectedEffortForActiveModel()
+            }
+            .onChange(of: selectedProvider) { _, _ in
+                reconcileSelectedEffortForActiveModel()
             }
         }
         .presentationDetents([.medium, .large])
@@ -4695,930 +3372,6 @@ private struct ModelSwitcherSheet: View {
                     .textCase(nil)
                 }
             }
-        }
-    }
-}
-
-// MARK: - Compact Message Footer Action Bars
-
-private struct AssistantMessageFooterActions: View {
-    let eventId: String
-    let sanitizedReply: String
-    let onSelectText: () -> Void
-    let onShareReply: () -> Void
-    let onCopyFullTranscript: () -> Void
-    let onShareFullTranscript: () -> Void
-
-    @State private var didCopy = false
-
-    var body: some View {
-        HStack(spacing: 12) {
-            Button {
-                Haptics.light()
-                #if canImport(UIKit)
-                UIPasteboard.general.string = sanitizedReply
-                #endif
-                withAnimation(.easeInOut(duration: 0.16)) {
-                    didCopy = true
-                }
-                Task { @MainActor in
-                    try? await Task.sleep(for: .seconds(1.5))
-                    withAnimation(.easeInOut(duration: 0.16)) {
-                        didCopy = false
-                    }
-                }
-            } label: {
-                HStack(spacing: 4) {
-                    Image(systemName: didCopy ? "checkmark" : "doc.on.doc")
-                        .font(.system(size: 11, weight: .semibold))
-                    Text(didCopy ? L10n.t("Copied", "已复制") : L10n.t("Copy", "复制"))
-                        .font(.caption2.weight(.medium))
-                }
-                .foregroundStyle(didCopy ? NousTheme.ok : NousTheme.inkTertiary)
-                .padding(.vertical, 4)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityIdentifier("assistant-action-copy-\(eventId)")
-
-            Button {
-                Haptics.light()
-                onSelectText()
-            } label: {
-                HStack(spacing: 4) {
-                    Image(systemName: "text.cursor")
-                        .font(.system(size: 11, weight: .semibold))
-                    Text(L10n.t("Select Text", "选择文字"))
-                        .font(.caption2.weight(.medium))
-                }
-                .foregroundStyle(NousTheme.inkTertiary)
-                .padding(.vertical, 4)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityIdentifier("assistant-action-select-\(eventId)")
-
-            Menu {
-                Button {
-                    Haptics.light()
-                    onShareReply()
-                } label: {
-                    Label(L10n.t("Share Reply", "分享回复"), systemImage: "square.and.arrow.up")
-                }
-                Divider()
-                Button {
-                    Haptics.light()
-                    onCopyFullTranscript()
-                } label: {
-                    Label(L10n.t("Copy Full Transcript Markdown", "复制全文 Markdown"), systemImage: "doc.text")
-                }
-                Button {
-                    Haptics.light()
-                    onShareFullTranscript()
-                } label: {
-                    Label(L10n.t("Share Full Transcript", "分享全文 Markdown"), systemImage: "square.and.arrow.up.on.square")
-                }
-            } label: {
-                Image(systemName: "ellipsis")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(NousTheme.inkTertiary)
-                    .frame(width: 28, height: 24)
-                    .contentShape(Rectangle())
-            }
-            .accessibilityLabel(L10n.t("More actions", "更多操作"))
-            .accessibilityIdentifier("assistant-action-more-\(eventId)")
-
-            Spacer(minLength: 0)
-        }
-        .padding(.top, 2)
-        .accessibilityElement(children: .contain)
-        .accessibilityIdentifier("assistant-footer-actions-\(eventId)")
-    }
-}
-
-private struct UserMessageFooterActions: View {
-    let eventId: String
-    let copyText: String
-    let onSelectText: (() -> Void)?
-    let onRollback: (() -> Void)?
-
-    @State private var didCopy = false
-
-    var body: some View {
-        HStack(spacing: 10) {
-            if !copyText.isEmpty {
-                Button {
-                    Haptics.light()
-                    #if canImport(UIKit)
-                    UIPasteboard.general.string = TranscriptExporter.sanitizeSecrets(copyText)
-                    #endif
-                    withAnimation(.easeInOut(duration: 0.15)) {
-                        didCopy = true
-                    }
-                    Task { @MainActor in
-                        try? await Task.sleep(for: .seconds(1.4))
-                        withAnimation(.easeInOut(duration: 0.15)) {
-                            didCopy = false
-                        }
-                    }
-                } label: {
-                    HStack(spacing: 3) {
-                        Image(systemName: didCopy ? "checkmark" : "doc.on.doc")
-                            .font(.system(size: 10, weight: .semibold))
-                        Text(didCopy ? L10n.t("Copied", "已复制") : L10n.t("Copy", "复制"))
-                            .font(.caption2.weight(.medium))
-                    }
-                    .foregroundStyle(didCopy ? NousTheme.ok : NousTheme.inkTertiary)
-                    .padding(.vertical, 2)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityIdentifier("user-action-copy-\(eventId)")
-            }
-
-            if let onSelectText {
-                Button {
-                    Haptics.light()
-                    onSelectText()
-                } label: {
-                    HStack(spacing: 3) {
-                        Image(systemName: "text.cursor")
-                            .font(.system(size: 10, weight: .semibold))
-                        Text(L10n.t("Select Text", "选择文字"))
-                            .font(.caption2.weight(.medium))
-                    }
-                    .foregroundStyle(NousTheme.inkTertiary)
-                    .padding(.vertical, 2)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityIdentifier("user-action-select-\(eventId)")
-            }
-
-            if let onRollback {
-                Menu {
-                    Button(role: .destructive) {
-                        onRollback()
-                    } label: {
-                        Label(L10n.t("Edit & Resend (Rollback)", "回滚并重新编辑"), systemImage: "arrow.uturn.backward")
-                    }
-                } label: {
-                    Image(systemName: "ellipsis")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(NousTheme.inkTertiary)
-                        .frame(width: 24, height: 20)
-                        .contentShape(Rectangle())
-                }
-                .accessibilityLabel(L10n.t("More actions", "更多操作"))
-                .accessibilityIdentifier("user-action-more-\(eventId)")
-            }
-        }
-        .padding(.trailing, 4)
-    }
-}
-
-// MARK: - Hysteresis Bottom-Pin & WeChat-Style Infinite History Scroll Geometry
-
-private struct ScrollToBottomCommand: Equatable {
-    let id = UUID()
-    let animated: Bool
-}
-
-@available(iOS 18.0, *)
-private struct IOS18ConversationScrollContainer<Content: View>: View {
-    let sessionId: String
-    let initialAnchor: UnitPoint
-    @Binding var isPinnedToBottom: Bool
-    @Binding var isViewportShort: Bool
-    @Binding var heightBeforePrepend: CGFloat?
-    @Binding var offsetBeforePrepend: CGFloat?
-    @Binding var scrollToBottomCommand: ScrollToBottomCommand?
-    let hasSettledInitialScroll: Bool
-    let canLoadMore: Bool
-    let isLoadingMore: Bool
-    let onTriggerLoadMore: () -> Void
-    @ViewBuilder let content: () -> Content
-
-    @State private var scrollPosition: ScrollPosition
-    @State private var isUserScrolling = false
-    @State private var lastDistanceFromBottom: CGFloat = 0
-    @State private var settleBottomTask: Task<Void, Never>? = nil
-
-    init(
-        sessionId: String,
-        initialAnchor: UnitPoint,
-        isPinnedToBottom: Binding<Bool>,
-        isViewportShort: Binding<Bool>,
-        heightBeforePrepend: Binding<CGFloat?>,
-        offsetBeforePrepend: Binding<CGFloat?>,
-        scrollToBottomCommand: Binding<ScrollToBottomCommand?>,
-        hasSettledInitialScroll: Bool,
-        canLoadMore: Bool,
-        isLoadingMore: Bool,
-        onTriggerLoadMore: @escaping () -> Void,
-        @ViewBuilder content: @escaping () -> Content
-    ) {
-        self.sessionId = sessionId
-        self.initialAnchor = initialAnchor
-        self._isPinnedToBottom = isPinnedToBottom
-        self._isViewportShort = isViewportShort
-        self._heightBeforePrepend = heightBeforePrepend
-        self._offsetBeforePrepend = offsetBeforePrepend
-        self._scrollToBottomCommand = scrollToBottomCommand
-        self.hasSettledInitialScroll = hasSettledInitialScroll
-        self.canLoadMore = canLoadMore
-        self.isLoadingMore = isLoadingMore
-        self.onTriggerLoadMore = onTriggerLoadMore
-        self.content = content
-        self._scrollPosition = State(initialValue: ScrollPosition(edge: initialAnchor == .top ? .top : .bottom))
-    }
-
-    var body: some View {
-        ScrollView {
-            content()
-        }
-        .defaultScrollAnchor(initialAnchor, for: .initialOffset)
-        .contentMargins(.bottom, 16, for: .scrollContent)
-        .modifier(IOS18ScrollGeometryModifier(
-            scrollPosition: $scrollPosition,
-            isPinnedToBottom: $isPinnedToBottom,
-            isViewportShort: $isViewportShort,
-            heightBeforePrepend: $heightBeforePrepend,
-            offsetBeforePrepend: $offsetBeforePrepend,
-            isUserScrolling: $isUserScrolling,
-            lastDistanceFromBottom: $lastDistanceFromBottom,
-            hasSettledInitialScroll: hasSettledInitialScroll,
-            canLoadMore: canLoadMore,
-            isLoadingMore: isLoadingMore,
-            onTriggerLoadMore: onTriggerLoadMore
-        ))
-        .background(NousTheme.canvas)
-        .scrollDismissesKeyboard(.interactively)
-        .accessibilityIdentifier("conversation-scroll-view")
-        .onChange(of: sessionId) { _, _ in
-            settleBottomTask?.cancel()
-            settleBottomTask = nil
-            heightBeforePrepend = nil
-            offsetBeforePrepend = nil
-            scrollPosition = ScrollPosition(edge: initialAnchor == .top ? .top : .bottom)
-        }
-        .onChange(of: scrollToBottomCommand) { _, cmd in
-            guard let cmd else { return }
-            executeScrollToBottom(animated: cmd.animated)
-        }
-        .onDisappear {
-            settleBottomTask?.cancel()
-            settleBottomTask = nil
-        }
-    }
-
-    private func executeScrollToBottom(animated: Bool) {
-        settleBottomTask?.cancel()
-        heightBeforePrepend = nil
-        offsetBeforePrepend = nil
-        isPinnedToBottom = true
-
-        if animated {
-            withAnimation(.easeOut(duration: 0.22)) {
-                scrollPosition.scrollTo(edge: .bottom)
-            }
-        } else {
-            var txn = Transaction()
-            txn.disablesAnimations = true
-            withTransaction(txn) {
-                scrollPosition.scrollTo(edge: .bottom)
-            }
-        }
-
-        // After LazyVStack materializes tail rows on long jumps, re-align if estimated heights shifted
-        let settleDelayMs = animated ? 250 : 60
-        settleBottomTask = Task { @MainActor in
-            try? await Task.sleep(for: .milliseconds(settleDelayMs))
-            guard !Task.isCancelled, isPinnedToBottom, !isUserScrolling else { return }
-            if lastDistanceFromBottom > 6 {
-                var txn = Transaction()
-                txn.disablesAnimations = true
-                withTransaction(txn) {
-                    scrollPosition.scrollTo(edge: .bottom)
-                }
-            }
-        }
-    }
-}
-
-@available(iOS 18.0, *)
-private struct IOS18ScrollGeometryModifier: ViewModifier {
-    @Binding var scrollPosition: ScrollPosition
-    @Binding var isPinnedToBottom: Bool
-    @Binding var isViewportShort: Bool
-    @Binding var heightBeforePrepend: CGFloat?
-    @Binding var offsetBeforePrepend: CGFloat?
-    @Binding var isUserScrolling: Bool
-    @Binding var lastDistanceFromBottom: CGFloat
-    let hasSettledInitialScroll: Bool
-    let canLoadMore: Bool
-    let isLoadingMore: Bool
-    let onTriggerLoadMore: () -> Void
-
-    @State private var lastContentHeight: CGFloat = 0
-    @State private var lastOffsetY: CGFloat = 0
-    @State private var lastTriggerAt: Date = .distantPast
-
-    private struct ScrollMetrics: Equatable {
-        let offsetY: CGFloat
-        let contentHeight: CGFloat
-        let containerHeight: CGFloat
-    }
-
-    func body(content: Content) -> some View {
-        content
-            .scrollPosition($scrollPosition)
-            .onScrollPhaseChange { _, newPhase in
-                isUserScrolling = (newPhase == .interacting || newPhase == .decelerating)
-            }
-            .onScrollGeometryChange(for: ScrollMetrics.self) { geo in
-                ScrollMetrics(
-                    offsetY: geo.contentOffset.y + geo.contentInsets.top,
-                    contentHeight: geo.contentSize.height,
-                    containerHeight: geo.containerSize.height
-                )
-            } action: { old, new in
-                // Hide scroll-to-bottom pill on cramped viewports (<240pt)
-                let shortNow = new.containerHeight > 0 && new.containerHeight < 240
-                if isViewportShort != shortNow {
-                    isViewportShort = shortNow
-                }
-
-                // Hysteresis bottom-pin tracking:
-                // Only unpin on genuine user upward scroll (NEVER on keyboard containerHeight shrink
-                // or >180pt streaming chunk contentHeight growth).
-                let maxY = new.offsetY + new.containerHeight
-                let distanceFromBottom = new.contentHeight - maxY
-                lastDistanceFromBottom = distanceFromBottom
-
-                let isUserUpwardScroll = isUserScrolling && (new.offsetY < old.offsetY - 0.5)
-                if new.contentHeight <= new.containerHeight + 1 {
-                    if !isPinnedToBottom { isPinnedToBottom = true }
-                } else if isPinnedToBottom {
-                    if isUserUpwardScroll && distanceFromBottom > 80 {
-                        isPinnedToBottom = false
-                    }
-                } else {
-                    if distanceFromBottom < 40 {
-                        isPinnedToBottom = true
-                    }
-                }
-
-                // Preserve exact reading offset when prepended history grows contentHeight
-                if let prevH = heightBeforePrepend,
-                   let prevY = offsetBeforePrepend,
-                   new.contentHeight > prevH + 4 {
-                    let delta = new.contentHeight - prevH
-                    heightBeforePrepend = nil
-                    offsetBeforePrepend = nil
-                    let targetY = max(0, prevY + delta)
-                    var txn = Transaction()
-                    txn.disablesAnimations = true
-                    withTransaction(txn) {
-                        scrollPosition.scrollTo(y: targetY)
-                    }
-                }
-
-                lastContentHeight = new.contentHeight
-                lastOffsetY = new.offsetY
-
-                // WeChat-style automatic scroll-to-top pagination with 600ms cooldown
-                if hasSettledInitialScroll,
-                   canLoadMore,
-                   !isLoadingMore,
-                   new.offsetY < 220,
-                   new.offsetY < old.offsetY,
-                   Date().timeIntervalSince(lastTriggerAt) >= 0.6 {
-                    lastTriggerAt = Date()
-                    heightBeforePrepend = new.contentHeight
-                    offsetBeforePrepend = new.offsetY
-                    onTriggerLoadMore()
-                }
-            }
-            .onChange(of: isLoadingMore) { wasLoading, nowLoading in
-                if !wasLoading && nowLoading {
-                    if heightBeforePrepend == nil && lastContentHeight > 0 {
-                        heightBeforePrepend = lastContentHeight
-                        offsetBeforePrepend = lastOffsetY
-                    }
-                } else if wasLoading && !nowLoading {
-                    Task { @MainActor in
-                        try? await Task.sleep(nanoseconds: 400_000_000)
-                        if !isLoadingMore {
-                            heightBeforePrepend = nil
-                            offsetBeforePrepend = nil
-                        }
-                    }
-                }
-            }
-    }
-}
-
-private struct LegacyTopPaginationSentinelModifier: ViewModifier {
-    let hasSettledInitialScroll: Bool
-    let canLoadMore: Bool
-    let isLoadingMore: Bool
-    @Binding var lastTriggerAt: Date
-    let onTrigger: () -> Void
-
-    func body(content: Content) -> some View {
-        if #available(iOS 18.0, *) {
-            content
-        } else {
-            content.onAppear {
-                guard hasSettledInitialScroll,
-                      canLoadMore,
-                      !isLoadingMore,
-                      Date().timeIntervalSince(lastTriggerAt) >= 0.6 else {
-                    return
-                }
-                lastTriggerAt = Date()
-                onTrigger()
-            }
-        }
-    }
-}
-
-private struct LegacyBottomPinFallbackModifier: ViewModifier {
-    @Binding var isPinnedToBottom: Bool
-
-    func body(content: Content) -> some View {
-        if #available(iOS 18.0, *) {
-            content
-        } else {
-            content
-                .onAppear {
-                    if !isPinnedToBottom { isPinnedToBottom = true }
-                }
-                .onDisappear {
-                    if isPinnedToBottom { isPinnedToBottom = false }
-                }
-        }
-    }
-}
-
-// MARK: - Unified Searchable `/` Slash Hub (Plan Mode + Native Commands + Prompt Templates + CLI Skills)
-
-private struct NativeSlashCommandsSheet: View {
-    @Bindable var store: MultiHubStore
-    let botId: String?
-    let capabilities: ProviderNativeCapabilitiesSnapshot?
-    let isRunning: Bool
-    let isCompacting: Bool
-    let isSwitchingMode: Bool
-    let initialTemplate: PromptTemplateSummary?
-    let onTogglePlanMode: () -> Void
-    let onSelectCommand: (ProviderSlashCommand) -> Void
-    let onInsertTemplatePrompt: (String) -> Void
-
-    @Environment(\.dismiss) private var dismiss
-    @State private var selectedDetent: PresentationDetent = .large
-    @State private var searchQuery: String = ""
-    @State private var selectedTemplateCategory: PromptTemplateCategory? = nil
-    @State private var isLoadingTemplates = false
-    @State private var isLoadingTemplateDetail = false
-    @State private var selectedTemplate: PromptTemplateDetail? = nil
-    @State private var variableValues: [String: String] = [:]
-
-    private var supportsPlanToggle: Bool {
-        capabilities?.supportsPlanToggle == true
-    }
-
-    private var isPlanMode: Bool {
-        capabilities?.isPlanMode == true
-    }
-
-    private var showPlanSection: Bool {
-        supportsPlanToggle && UnifiedSlashHubHelper.matchesPlanMode(query: searchQuery)
-    }
-
-    private var filteredCommands: (primary: [ProviderSlashCommand], skills: [ProviderSlashCommand]) {
-        guard let caps = capabilities else { return ([], []) }
-        let raw = caps.filteredCommands(query: searchQuery, includeSkillsWhenEmpty: true)
-        let primary = supportsPlanToggle
-            ? raw.primary.filter { !ProviderNativeCapabilitiesSnapshot.isPlanToggleCommand($0) }
-            : raw.primary
-        return (primary, raw.skills)
-    }
-
-    private var filteredTemplates: [PromptTemplateSummary] {
-        UnifiedSlashHubHelper.filterTemplates(
-            store.promptTemplates,
-            query: searchQuery,
-            category: selectedTemplateCategory
-        )
-    }
-
-    private var hasAnyVisibleContent: Bool {
-        showPlanSection
-            || !filteredCommands.primary.isEmpty
-            || !filteredTemplates.isEmpty
-            || !filteredCommands.skills.isEmpty
-            || isLoadingTemplates
-    }
-
-    var body: some View {
-        NavigationStack {
-            Group {
-                if let detail = selectedTemplate {
-                    PromptTemplateFillFormView(
-                        detail: detail,
-                        variableValues: $variableValues,
-                        isLoadingDetail: isLoadingTemplateDetail,
-                        onInsert: { rendered in
-                            onInsertTemplatePrompt(rendered)
-                        }
-                    )
-                } else {
-                    slashHubListView
-                }
-            }
-            .navigationTitle(selectedTemplate?.title ?? L10n.t("Slash Hub", "快捷指令与模板"))
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                if selectedTemplate != nil {
-                    ToolbarItem(placement: .topBarLeading) {
-                        Button {
-                            Haptics.selection()
-                            selectedTemplate = nil
-                            variableValues = [:]
-                        } label: {
-                            HStack(spacing: 4) {
-                                Image(systemName: "chevron.left")
-                                    .font(.caption.weight(.semibold))
-                                Text(L10n.t("Back", "返回"))
-                            }
-                        }
-                        .accessibilityIdentifier("prompt-templates-back-button")
-                    }
-                }
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button(L10n.t("Done", "完成")) { dismiss() }
-                        .accessibilityIdentifier("slash-hub-done-button")
-                }
-            }
-            .task {
-                if store.promptTemplates.isEmpty && !store.promptTemplatesUnsupportedByHub {
-                    isLoadingTemplates = true
-                    _ = await store.fetchPromptTemplates(botId: botId)
-                    isLoadingTemplates = false
-                }
-                if let initialTemplate {
-                    await openTemplate(initialTemplate, insertImmediatelyIfNoVars: false)
-                }
-            }
-        }
-        .presentationDetents([.medium, .large], selection: $selectedDetent)
-        .presentationDragIndicator(.visible)
-        .accessibilityElement(children: .contain)
-        .accessibilityIdentifier("native-slash-commands-sheet")
-    }
-
-    private var slashHubListView: some View {
-        List {
-            // 1. Plan Mode (/plan)
-            if showPlanSection {
-                Section(L10n.t("Plan Mode", "规划模式")) {
-                    Button {
-                        Haptics.selection()
-                        onTogglePlanMode()
-                    } label: {
-                        HStack(spacing: 10) {
-                            Image(systemName: "ruler")
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(isPlanMode ? NousTheme.accent : NousTheme.inkSecondary)
-                                .frame(width: 28, height: 28)
-                                .background(
-                                    isPlanMode ? NousTheme.accentSoft : NousTheme.surfaceSubtle,
-                                    in: RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                )
-
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("/plan")
-                                    .font(.subheadline.monospaced().weight(.semibold))
-                                    .foregroundStyle(NousTheme.inkPrimary)
-                                Text(L10n.t(
-                                    "Read-only design first before modifying files",
-                                    "先输出方案设计，不直接修改文件"
-                                ))
-                                .font(.caption)
-                                .foregroundStyle(NousTheme.inkSecondary)
-                                .lineLimit(2)
-                            }
-
-                            Spacer(minLength: 4)
-
-                            Text(isPlanMode ? L10n.t("ON", "已开启") : L10n.t("OFF", "已关闭"))
-                                .font(.caption2.weight(.bold))
-                                .foregroundStyle(isPlanMode ? NousTheme.primaryButtonFg : NousTheme.inkSecondary)
-                                .padding(.horizontal, 9)
-                                .padding(.vertical, 4)
-                                .background(
-                                    isPlanMode ? NousTheme.primaryButtonBg : NousTheme.surfaceSubtle,
-                                    in: Capsule()
-                                )
-                        }
-                        .padding(.vertical, 3)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(isSwitchingMode)
-                    .listRowBackground(NousTheme.cardBackground)
-                    .accessibilityIdentifier("slash-hub-plan-toggle")
-                }
-            }
-
-            // 2. Native Commands
-            if !filteredCommands.primary.isEmpty, let caps = capabilities {
-                Section {
-                    ForEach(filteredCommands.primary) { cmd in
-                        commandRow(cmd)
-                    }
-                } header: {
-                    HStack(spacing: 6) {
-                        Text(L10n.t("Native Commands", "原生指令"))
-                        Text(caps.providerShortBadge)
-                            .font(.caption2.monospaced().weight(.semibold))
-                            .foregroundStyle(NousTheme.accent)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 1)
-                            .background(NousTheme.accentSoft, in: Capsule())
-                        if caps.isFallbackSource {
-                            Text(L10n.t("Baseline", "基线"))
-                                .font(.caption2.weight(.medium))
-                                .foregroundStyle(NousTheme.inkTertiary)
-                                .padding(.horizontal, 5)
-                                .padding(.vertical, 1)
-                                .background(NousTheme.surfaceSubtle, in: Capsule())
-                        }
-                    }
-                }
-            }
-
-            // 3. Prompt Templates (提示词模板)
-            if !store.promptTemplatesUnsupportedByHub && (!store.promptTemplates.isEmpty || isLoadingTemplates) {
-                Section {
-                    if !store.promptTemplates.isEmpty {
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            HStack(spacing: 6) {
-                                templateCategoryChip(title: L10n.t("All", "全部"), category: nil, idSuffix: "all")
-                                ForEach(PromptTemplateCategory.standardCategories) { cat in
-                                    templateCategoryChip(
-                                        title: PromptTemplateDisplayHelper.categoryLabel(cat),
-                                        category: cat,
-                                        idSuffix: cat.rawValue
-                                    )
-                                }
-                            }
-                            .padding(.vertical, 2)
-                        }
-                        .listRowInsets(EdgeInsets(top: 6, leading: 12, bottom: 6, trailing: 12))
-                        .listRowBackground(NousTheme.cardBackground)
-                    }
-
-                    if isLoadingTemplates && store.promptTemplates.isEmpty {
-                        HStack(spacing: 8) {
-                            ProgressView().controlSize(.small)
-                            Text(L10n.t("Loading prompt templates…", "正在加载提示词模板…"))
-                                .font(.caption)
-                                .foregroundStyle(NousTheme.inkSecondary)
-                        }
-                        .listRowBackground(NousTheme.cardBackground)
-                    } else if filteredTemplates.isEmpty {
-                        Text(L10n.t("No matching templates", "暂无匹配的提示词模板"))
-                            .font(.caption)
-                            .foregroundStyle(NousTheme.inkTertiary)
-                            .listRowBackground(NousTheme.cardBackground)
-                    } else {
-                        ForEach(filteredTemplates) { tpl in
-                            templateRow(tpl)
-                        }
-                    }
-                } header: {
-                    Text(L10n.t("Prompt Templates", "提示词模板"))
-                }
-            }
-
-            // 4. CLI Skills
-            if !filteredCommands.skills.isEmpty {
-                Section(L10n.t("CLI Skills", "CLI 技能")) {
-                    ForEach(filteredCommands.skills) { cmd in
-                        commandRow(cmd)
-                    }
-                }
-            }
-
-            if !hasAnyVisibleContent {
-                ContentUnavailableView(
-                    L10n.t("No Matching Commands or Templates", "未找到匹配的指令或模板"),
-                    systemImage: "magnifyingglass"
-                )
-            }
-        }
-        .listStyle(.insetGrouped)
-        .scrollContentBackground(.hidden)
-        .background(NousTheme.surface)
-        .accessibilityIdentifier("slash-hub-list")
-        .searchable(
-            text: $searchQuery,
-            placement: .navigationBarDrawer(displayMode: .always),
-            prompt: L10n.t("Search /plan, commands, templates & skills…", "搜索 /plan、指令、提示词模板或技能…")
-        )
-    }
-
-    private func templateCategoryChip(title: String, category: PromptTemplateCategory?, idSuffix: String) -> some View {
-        let isSelected = selectedTemplateCategory == category
-        return Button {
-            Haptics.selection()
-            selectedTemplateCategory = category
-        } label: {
-            Text(title)
-                .font(.caption2.weight(.semibold))
-                .foregroundStyle(isSelected ? NousTheme.primaryButtonFg : NousTheme.inkSecondary)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 5)
-                .background(
-                    isSelected ? NousTheme.primaryButtonBg : NousTheme.surfaceSubtle,
-                    in: Capsule()
-                )
-        }
-        .buttonStyle(.plain)
-        .accessibilityIdentifier("prompt-templates-category-\(idSuffix)")
-    }
-
-    private func templateRow(_ tpl: PromptTemplateSummary) -> some View {
-        let placeholderCount = max(
-            tpl.variables.count,
-            tpl.body.map { PromptTemplateInterpolator.extractPlaceholders(from: $0).count } ?? 0
-        )
-
-        return Button {
-            Haptics.selection()
-            Task { await openTemplate(tpl, insertImmediatelyIfNoVars: true) }
-        } label: {
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(alignment: .center, spacing: 6) {
-                    Text(tpl.title)
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(NousTheme.inkPrimary)
-                        .lineLimit(1)
-
-                    Spacer(minLength: 4)
-
-                    Text(PromptTemplateDisplayHelper.scopeLabel(tpl.scope))
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(PromptTemplateDisplayHelper.scopeTint(tpl.scope))
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 2)
-                        .background(PromptTemplateDisplayHelper.scopeTint(tpl.scope).opacity(0.14), in: Capsule())
-
-                    Image(systemName: placeholderCount > 0 ? "chevron.right" : "text.insert")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(NousTheme.inkTertiary)
-                }
-
-                if !tpl.description.isEmpty {
-                    Text(tpl.description)
-                        .font(.caption)
-                        .foregroundStyle(NousTheme.inkSecondary)
-                        .lineLimit(2)
-                        .multilineTextAlignment(.leading)
-                }
-
-                HStack(spacing: 8) {
-                    Text("/\(tpl.slug)")
-                        .font(.caption2.monospaced())
-                        .foregroundStyle(NousTheme.inkTertiary)
-
-                    Text(PromptTemplateDisplayHelper.categoryLabel(tpl.category))
-                        .font(.caption2.weight(.medium))
-                        .foregroundStyle(NousTheme.inkSecondary)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 1)
-                        .background(NousTheme.surfaceElevated, in: Capsule())
-
-                    if placeholderCount > 0 {
-                        Label(
-                            L10n.t("\(placeholderCount) vars", "\(placeholderCount) 个变量"),
-                            systemImage: "curlybraces"
-                        )
-                        .font(.caption2.weight(.medium))
-                        .foregroundStyle(NousTheme.accent)
-                    }
-                    Spacer(minLength: 0)
-                }
-            }
-            .padding(.vertical, 2)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .listRowBackground(NousTheme.cardBackground)
-        .accessibilityIdentifier("prompt-template-row-\(tpl.slug)")
-    }
-
-    private func openTemplate(_ summary: PromptTemplateSummary, insertImmediatelyIfNoVars: Bool) async {
-        let immediate = summary.toDetail()
-        if let immediate, insertImmediatelyIfNoVars && immediate.resolvedVariables.isEmpty {
-            Haptics.success()
-            onInsertTemplatePrompt(immediate.body)
-            return
-        }
-        if let immediate {
-            applySelectedTemplate(immediate)
-        }
-        isLoadingTemplateDetail = true
-        let full = await store.fetchPromptTemplateDetail(slug: summary.slug, botId: botId)
-        isLoadingTemplateDetail = false
-
-        if let resolved = full ?? immediate {
-            if insertImmediatelyIfNoVars && resolved.resolvedVariables.isEmpty {
-                Haptics.success()
-                onInsertTemplatePrompt(resolved.body)
-            } else {
-                applySelectedTemplate(resolved)
-            }
-        }
-    }
-
-    private func applySelectedTemplate(_ detail: PromptTemplateDetail) {
-        selectedTemplate = detail
-        var initial: [String: String] = [:]
-        for v in detail.resolvedVariables {
-            if let existing = variableValues[v.name], !existing.isEmpty {
-                initial[v.name] = existing
-            } else if let def = v.defaultValue, !def.isEmpty {
-                initial[v.name] = def
-            }
-        }
-        variableValues = initial
-    }
-
-    @ViewBuilder
-    private func commandRow(_ cmd: ProviderSlashCommand) -> some View {
-        let isCompactCmd = cmd.name.lowercased() == "compact" || cmd.semanticTags.contains("compact")
-        let disabled = isCompactCmd && (isRunning || isCompacting)
-
-        Button {
-            guard !disabled else { return }
-            onSelectCommand(cmd)
-        } label: {
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 6) {
-                    Text("/\(cmd.name)")
-                        .font(.subheadline.monospaced().weight(.semibold))
-                        .foregroundStyle(disabled ? NousTheme.inkTertiary : NousTheme.inkPrimary)
-
-                    if let hint = cmd.inputHint, !hint.isEmpty {
-                        Text(hint)
-                            .font(.caption2.monospaced())
-                            .foregroundStyle(NousTheme.inkTertiary)
-                            .lineLimit(1)
-                    }
-
-                    Spacer(minLength: 4)
-
-                    Text(actionBadgeText(for: cmd))
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(cmd.action == .modeToggle || cmd.action == .immediate ? NousTheme.accent : NousTheme.inkSecondary)
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 2)
-                        .background(
-                            (cmd.action == .modeToggle || cmd.action == .immediate ? NousTheme.accentSoft : NousTheme.surfaceSubtle),
-                            in: Capsule()
-                        )
-                }
-
-                if !cmd.description.isEmpty {
-                    Text(cmd.description)
-                        .font(.caption)
-                        .foregroundStyle(NousTheme.inkSecondary)
-                        .lineLimit(2)
-                }
-            }
-            .padding(.vertical, 2)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .disabled(disabled)
-        .listRowBackground(NousTheme.cardBackground)
-        .accessibilityIdentifier("native-slash-row-\(cmd.name)")
-    }
-
-    private func actionBadgeText(for cmd: ProviderSlashCommand) -> String {
-        switch cmd.action {
-        case .modeToggle:
-            return L10n.t("Mode", "切模式")
-        case .immediate:
-            return L10n.t("Run", "立即执行")
-        case .nousRemap:
-            return cmd.remapTarget.map { "→ \($0)" } ?? L10n.t("Nous", "快捷")
-        case .promptPrefix, .blocked:
-            return L10n.t("<args>", "<参数>")
         }
     }
 }

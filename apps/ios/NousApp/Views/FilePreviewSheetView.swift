@@ -150,14 +150,23 @@ private struct FilePreviewDocumentScreen: View {
     @State private var findScrollTrigger = 0
     @FocusState private var isFindFieldFocused: Bool
 
-    // Binary raw bytes (Images & PDFs)
-    @State private var rawBinaryData: Data? = nil
+    // Binary decoded artifacts (NEVER retain redundant rawBinaryData copies across nested NavigationStack pushes)
+    @State private var hasLoadedBinaryPayload = false
     @State private var isLoadingBinary = false
     @State private var binaryError: String? = nil
     #if canImport(UIKit)
     @State private var decodedImage: UIImage? = nil
     @State private var imagePixelSize: CGSize? = nil
     #endif
+    #if canImport(PDFKit)
+    @State private var pdfDocument: PDFDocument? = nil
+    #endif
+
+    // Pre-split & whole-file highlighted code cache (populated ONCE on load / fontScale change — NEVER in body!)
+    @State private var cachedCodeLines: [String] = []
+    @State private var cachedHighlightedLines: [AttributedString] = []
+    @State private var cachedMarkdownBlocks: [MarkdownBlock] = []
+    @State private var cachedHeadings: [MarkdownHeadingEntry] = []
 
     @Environment(\.colorScheme) private var colorScheme
 
@@ -195,14 +204,11 @@ private struct FilePreviewDocumentScreen: View {
     }
 
     private var parsedMarkdownBlocks: [MarkdownBlock] {
-        guard preview?.kind == .markdown, let content = preview?.content, !content.isEmpty else {
-            return []
-        }
-        return MarkdownBlockCache.blocks(for: content, bypassCache: false)
+        cachedMarkdownBlocks
     }
 
     private var headings: [MarkdownHeadingEntry] {
-        MarkdownBlockParser.extractHeadings(from: parsedMarkdownBlocks)
+        cachedHeadings
     }
 
     private var isSvgPreview: Bool {
@@ -215,12 +221,35 @@ private struct FilePreviewDocumentScreen: View {
     }
 
     private var codeLines: [String] {
-        let content: String? = isSvgPreview ? (svgSourceText ?? preview?.content) : preview?.content
-        guard let content else { return [] }
-        return content
+        cachedCodeLines
+    }
+
+    private func rebuildCodeAndMarkdownCaches() {
+        if preview?.kind == .markdown, let content = preview?.content, !content.isEmpty {
+            let blocks = MarkdownBlockCache.blocks(for: content, bypassCache: false)
+            cachedMarkdownBlocks = blocks
+            cachedHeadings = MarkdownBlockParser.extractHeadings(from: blocks)
+        } else {
+            cachedMarkdownBlocks = []
+            cachedHeadings = []
+        }
+
+        let rawCode: String? = isSvgPreview ? (svgSourceText ?? preview?.content) : preview?.content
+        guard let rawCode, !rawCode.isEmpty else {
+            cachedCodeLines = []
+            cachedHighlightedLines = []
+            return
+        }
+        let normalized = rawCode
             .replacingOccurrences(of: "\r\n", with: "\n")
             .replacingOccurrences(of: "\r", with: "\n")
-            .components(separatedBy: "\n")
+        cachedCodeLines = normalized.components(separatedBy: "\n")
+        let fontSize = round(12.5 * readerFontScale * 2) / 2
+        cachedHighlightedLines = CodeHighlightCache.highlightedLines(
+            code: normalized,
+            language: effectiveCodeLanguage,
+            fontSize: fontSize
+        )
     }
 
     private var effectiveCodeLanguage: String {
@@ -473,6 +502,12 @@ private struct FilePreviewDocumentScreen: View {
             activeFindIndex = 0
             readingProgress = 0
             showReadingProgress = false
+        }
+        .onChange(of: storedFontScale) { _, _ in
+            rebuildCodeAndMarkdownCaches()
+        }
+        .onChange(of: svgSourceText) { _, _ in
+            rebuildCodeAndMarkdownCaches()
         }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("file-preview-sheet")
@@ -1047,7 +1082,7 @@ private struct FilePreviewDocumentScreen: View {
                             codeLineRow(
                                 lineNumber: lineNumber,
                                 text: lineText,
-                                language: effectiveCodeLanguage,
+                                highlighted: idx < cachedHighlightedLines.count ? cachedHighlightedLines[idx] : nil,
                                 fontSize: fontSize,
                                 gutterWidth: gutterWidth,
                                 wrap: wrapCodeLines,
@@ -1100,7 +1135,7 @@ private struct FilePreviewDocumentScreen: View {
     private func codeLineRow(
         lineNumber: Int,
         text: String,
-        language: String,
+        highlighted: AttributedString?,
         fontSize: CGFloat,
         gutterWidth: CGFloat,
         wrap: Bool,
@@ -1115,11 +1150,12 @@ private struct FilePreviewDocumentScreen: View {
             return Color.clear
         }()
 
-        let highlighted = CodeHighlightCache.highlighted(
-            code: text.isEmpty ? " " : text,
-            language: language,
-            fontSize: fontSize
-        )
+        let renderedLine: AttributedString = highlighted ?? {
+            var fallback = AttributedString(text.isEmpty ? " " : text)
+            fallback.font = .system(size: fontSize, design: .monospaced)
+            fallback.foregroundColor = NousTheme.inkPrimary
+            return fallback
+        }()
 
         return HStack(alignment: .top, spacing: 0) {
             // Left accent rail for #Lstart-Lend highlighted range
@@ -1140,7 +1176,7 @@ private struct FilePreviewDocumentScreen: View {
                 .fill(NousTheme.hairline)
                 .frame(width: 1)
 
-            Text(highlighted)
+            Text(renderedLine)
                 .textSelection(.enabled)
                 .fixedSize(horizontal: !wrap, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -1281,7 +1317,7 @@ private struct FilePreviewDocumentScreen: View {
                         .foregroundStyle(NousTheme.inkSecondary)
                 }
                 Spacer()
-                if rawBinaryData != nil || svgSourceText != nil {
+                if hasLoadedBinaryPayload || svgSourceText != nil {
                     Button {
                         Haptics.light()
                         prepareShare()
@@ -1313,8 +1349,8 @@ private struct FilePreviewDocumentScreen: View {
     private func pdfReaderView(preview: FilePreviewResponse) -> some View {
         VStack(spacing: 0) {
             #if canImport(PDFKit) && canImport(UIKit)
-            if let data = rawBinaryData {
-                PDFKitDocumentRepresentable(data: data)
+            if let doc = pdfDocument {
+                PDFKitDocumentRepresentable(document: doc)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if isLoadingBinary {
                 VStack(spacing: 10) {
@@ -1566,13 +1602,20 @@ private struct FilePreviewDocumentScreen: View {
     private func loadPreview() async {
         isLoading = true
         loadError = nil
-        rawBinaryData = nil
+        hasLoadedBinaryPayload = false
         binaryError = nil
         svgSourceText = nil
         svgShowSource = false
+        cachedCodeLines = []
+        cachedHighlightedLines = []
+        cachedMarkdownBlocks = []
+        cachedHeadings = []
         #if canImport(UIKit)
         decodedImage = nil
         imagePixelSize = nil
+        #endif
+        #if canImport(PDFKit)
+        pdfDocument = nil
         #endif
 
         guard let store else {
@@ -1595,8 +1638,8 @@ private struct FilePreviewDocumentScreen: View {
         do {
             let fetched = try await store.fetchFilePreview(target: target, path: resolvedPath)
             self.preview = fetched
+            self.rebuildCodeAndMarkdownCaches()
             self.isLoading = false
-            // If opened with an explicit line anchor on a Markdown file, jump into raw source mode if user wants exact line?
             // Keep rendered Markdown as default for reading comfort; for code files (.text) auto-scroll happens in codeReaderView.
             if fetched.kind == .image || fetched.kind == .pdf {
                 await loadRawBinary(for: fetched, bypassCache: reloadToken > 0)
@@ -1620,12 +1663,23 @@ private struct FilePreviewDocumentScreen: View {
                 path: preview.path,
                 bypassCache: bypassCache
             )
-            self.rawBinaryData = data
+            // Do NOT retain rawBinaryData in @State; MultiHubStore.fileRawCache holds bounded bytes for on-demand share.
+            if preview.kind == .pdf {
+                #if canImport(PDFKit)
+                let doc = PDFDocument(data: data)
+                self.pdfDocument = doc
+                self.hasLoadedBinaryPayload = (doc != nil)
+                if doc == nil {
+                    self.binaryError = L10n.t("Unable to parse PDF document.", "无法解析该 PDF 文档。")
+                }
+                #endif
+            }
             #if canImport(UIKit)
             if preview.kind == .image {
                 if SvgDiagramHelper.isSvgFile(mimeType: preview.mimeType, fileNameOrPath: preview.path) {
                     if let text = String(data: data, encoding: .utf8) ?? preview.content {
                         self.svgSourceText = text
+                        self.hasLoadedBinaryPayload = true
                         await rerasterizeSvgPreview(svgText: text)
                     } else {
                         self.binaryError = L10n.t("Unable to decode UTF-8 SVG text.", "无法解码 UTF-8 SVG 文本。")
@@ -1644,6 +1698,7 @@ private struct FilePreviewDocumentScreen: View {
                     }.value
                     self.decodedImage = decoded.0
                     self.imagePixelSize = decoded.1
+                    self.hasLoadedBinaryPayload = (decoded.0 != nil)
                     if decoded.0 == nil {
                         self.binaryError = L10n.t("Image format could not be decoded.", "无法解码该图片格式。")
                     }
@@ -1718,7 +1773,7 @@ private struct FilePreviewDocumentScreen: View {
     private var canShareCurrentFile: Bool {
         if isSvgPreview, let svgText = svgSourceText, !svgText.isEmpty { return true }
         if let content = preview?.content, !content.isEmpty { return true }
-        if rawBinaryData != nil { return true }
+        if hasLoadedBinaryPayload { return true }
         return false
     }
 
@@ -1729,29 +1784,7 @@ private struct FilePreviewDocumentScreen: View {
         let finalName = safeName.isEmpty ? "document.txt" : safeName
         let isMemoryOnly = (store?.activeHub?.storagePolicy == .memoryOnly)
 
-        if let data = rawBinaryData {
-            if isMemoryOnly {
-                shareItem = ShareableFileItem(
-                    subject: finalName,
-                    tempFileURL: nil,
-                    tempDirURL: nil,
-                    fallbackText: isSvgPreview ? svgSourceText : nil,
-                    fallbackData: data
-                )
-            } else {
-                let created = writeTempShareFile(data: data, filename: finalName)
-                if let dir = created?.dir {
-                    createdShareTempDirs.append(dir)
-                }
-                shareItem = ShareableFileItem(
-                    subject: finalName,
-                    tempFileURL: created?.file,
-                    tempDirURL: created?.dir,
-                    fallbackText: nil,
-                    fallbackData: data
-                )
-            }
-        } else if let content = (isSvgPreview ? (svgSourceText ?? preview?.content) : preview?.content) {
+        if let content = (isSvgPreview ? (svgSourceText ?? preview?.content) : preview?.content) {
             if isMemoryOnly {
                 shareItem = ShareableFileItem(
                     subject: finalName,
@@ -1772,6 +1805,36 @@ private struct FilePreviewDocumentScreen: View {
                     tempDirURL: created?.dir,
                     fallbackText: content,
                     fallbackData: nil
+                )
+            }
+            return
+        }
+
+        // Fetch binary share payload on-demand from MultiHubStore.fileRawCache (or network if evicted)
+        guard hasLoadedBinaryPayload, let store, let p = preview else { return }
+        Task { @MainActor in
+            guard let data = try? await store.fetchFileRawData(target: target, path: p.path, bypassCache: false) else {
+                return
+            }
+            if isMemoryOnly {
+                shareItem = ShareableFileItem(
+                    subject: finalName,
+                    tempFileURL: nil,
+                    tempDirURL: nil,
+                    fallbackText: isSvgPreview ? svgSourceText : nil,
+                    fallbackData: data
+                )
+            } else {
+                let created = writeTempShareFile(data: data, filename: finalName)
+                if let dir = created?.dir {
+                    createdShareTempDirs.append(dir)
+                }
+                shareItem = ShareableFileItem(
+                    subject: finalName,
+                    tempFileURL: created?.file,
+                    tempDirURL: created?.dir,
+                    fallbackText: nil,
+                    fallbackData: data
                 )
             }
         }
@@ -2096,15 +2159,7 @@ private struct ZoomablePreviewImageCanvas: View {
 
 #if canImport(PDFKit) && canImport(UIKit)
 private struct PDFKitDocumentRepresentable: UIViewRepresentable {
-    let data: Data
-
-    final class Coordinator {
-        var lastData: Data?
-    }
-
-    func makeCoordinator() -> Coordinator {
-        Coordinator()
-    }
+    let document: PDFDocument
 
     func makeUIView(context: Context) -> PDFView {
         let view = PDFView()
@@ -2113,15 +2168,13 @@ private struct PDFKitDocumentRepresentable: UIViewRepresentable {
         view.displayDirection = .vertical
         view.displaysPageBreaks = true
         view.backgroundColor = UIColor.systemGroupedBackground
-        view.document = PDFDocument(data: data)
-        context.coordinator.lastData = data
+        view.document = document
         return view
     }
 
     func updateUIView(_ uiView: PDFView, context: Context) {
-        if context.coordinator.lastData != data || uiView.document == nil {
-            uiView.document = PDFDocument(data: data)
-            context.coordinator.lastData = data
+        if uiView.document !== document {
+            uiView.document = document
         }
     }
 }
