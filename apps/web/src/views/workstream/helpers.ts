@@ -27,6 +27,39 @@ import {
 export type WorkstreamSubTab = "brief" | "sessions" | "recipes" | "trace" | "worktrees" | "archive";
 export type WorkstreamListFilterStatus = "active" | "archived" | "all";
 
+export const OPEN_WORKSTREAMS_RECIPES_EVENT = "nous:open-workstreams-recipes";
+let pendingOpenWorkstreamsRecipes = false;
+
+export function dispatchOpenWorkstreamsRecipes(): void {
+  pendingOpenWorkstreamsRecipes = true;
+  if (typeof window !== "undefined") {
+    window.dispatchEvent(new CustomEvent(OPEN_WORKSTREAMS_RECIPES_EVENT));
+  }
+}
+
+export function consumePendingOpenWorkstreamsRecipes(): boolean {
+  const wasPending = pendingOpenWorkstreamsRecipes;
+  pendingOpenWorkstreamsRecipes = false;
+  return wasPending;
+}
+
+/**
+ * Returns true when a workstream is an automated Recipe run tracking container
+ * (`auto-recipe` tag or legacy `Recipe:` title + `recipe` tag) that should stay
+ * isolated from active business workstreams by default.
+ */
+export function isAutomatedRecipeWorkstream(
+  ws: Pick<WorkstreamSummary, "title" | "tags">,
+): boolean {
+  const tags = Array.isArray(ws.tags) ? ws.tags : [];
+  if (tags.includes("auto-recipe")) return true;
+  const trimmedTitle = (ws.title ?? "").trim();
+  if (trimmedTitle.startsWith("Recipe:") && tags.includes("recipe")) {
+    return true;
+  }
+  return false;
+}
+
 export const WORKSTREAM_PHASE_ORDER: readonly WorkstreamPhase[] = [
   "planning",
   "in_progress",
@@ -408,9 +441,12 @@ export function filterWorkstreamList(params: {
   statusFilter: WorkstreamListFilterStatus;
   query: string;
   botById: ReadonlyMap<string, Pick<BotSummary, "id" | "name">>;
+  includeAutomatedRecipes?: boolean;
 }): WorkstreamSummary[] {
   const q = params.query.trim().toLowerCase();
+  const includeAuto = Boolean(params.includeAutomatedRecipes);
   const filtered = params.workstreams.filter((ws) => {
+    if (!includeAuto && isAutomatedRecipeWorkstream(ws)) return false;
     if (params.statusFilter === "active" && ws.status !== "active") return false;
     if (params.statusFilter === "archived" && ws.status !== "archived") return false;
     if (!q) return true;

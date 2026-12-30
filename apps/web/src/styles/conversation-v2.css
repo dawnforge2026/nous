@@ -1560,6 +1560,16 @@
   white-space: nowrap;
 }
 
+.nous-composer-stop-btn--icon {
+  width: 28px !important;
+  min-width: 28px !important;
+  height: 28px !important;
+  min-height: 28px !important;
+  padding: 0 !important;
+  border-radius: 8px !important;
+  gap: 0 !important;
+}
+
 .nous-composer-send-btn {
   border-radius: 999px !important;
   padding: 0 12px !important;
@@ -1568,6 +1578,16 @@
   font-size: 12px !important;
   line-height: 1 !important;
   font-weight: 550 !important;
+}
+
+.nous-composer-send-btn--circle {
+  width: 28px !important;
+  min-width: 28px !important;
+  height: 28px !important;
+  min-height: 28px !important;
+  padding: 0 !important;
+  border-radius: 999px !important;
+  gap: 0 !important;
 }
 
 .nous-composer-split-send {

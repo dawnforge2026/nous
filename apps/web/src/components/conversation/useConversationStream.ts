@@ -324,6 +324,11 @@ export function resolveScrollLockStateOnScroll(
     isProgrammaticScrollGuardActive = false,
   } = params;
 
+  const hasRecentUserIntent =
+    lastUserScrollIntentAtMs > 0 &&
+    nowMs >= lastUserScrollIntentAtMs &&
+    nowMs - lastUserScrollIntentAtMs <= unlockWindowMs;
+
   if (isProgrammaticScrollGuardActive && prevUserAtBottom && !prevUserLockedReading) {
     return { userAtBottom: true, userLockedReading: false };
   }
@@ -339,15 +344,17 @@ export function resolveScrollLockStateOnScroll(
 
   const atBottom = distanceFromBottom < 72;
   if (!atBottom) {
+    // Non-gesture DOM/layout shifts (e.g. optimistic -> persisted TurnBlock swap clamping scrollTop
+    // in WKWebView/Chromium after PROGRAMMATIC_SCROLL_GUARD_MS expires) MUST NEVER lock reading
+    // while the user was pinned at bottom with zero recent user scroll intent.
+    if (prevUserAtBottom && !prevUserLockedReading && !hasRecentUserIntent) {
+      return { userAtBottom: true, userLockedReading: false };
+    }
     return { userAtBottom: false, userLockedReading: true };
   }
   if (!prevUserLockedReading) {
     return { userAtBottom: true, userLockedReading: false };
   }
-  const hasRecentUserIntent =
-    lastUserScrollIntentAtMs > 0 &&
-    nowMs >= lastUserScrollIntentAtMs &&
-    nowMs - lastUserScrollIntentAtMs <= unlockWindowMs;
   if (distanceFromBottom < 36 && hasRecentUserIntent) {
     return { userAtBottom: true, userLockedReading: false };
   }
@@ -839,6 +846,8 @@ export function useConversationStream({
       : 0,
   );
   const runningStartRef = useRef<number | null>(null);
+  const localTurnSubmitMsRef = useRef<number | null>(null);
+  const turnStartAnchorFloorRef = useRef<number | null>(null);
   const isRunningRef = useRef(false);
 
   // Rollover segment awareness for predecessor dropdown & read-only banner (PR-A-P0-3)
@@ -1159,6 +1168,8 @@ export function useConversationStream({
     setRetainedLive(null);
     prevLastTurnSettlementRef.current = null;
     runningStartRef.current = null;
+    localTurnSubmitMsRef.current = null;
+    turnStartAnchorFloorRef.current = null;
     setHasUnseenNewContent(false);
     seenMaxSeqRef.current =
       cached && cached.events.length > 0 ? cached.events[cached.events.length - 1]!.seq : 0;
@@ -1856,7 +1867,11 @@ export function useConversationStream({
   }, [retainedLive, isRunning, liveText, rawLiveThinking]);
 
   const hasLiveStream = Boolean(
-    hasStoreLiveContent || effectiveLiveThinking || effectiveLiveText || isRunning,
+    hasStoreLiveContent ||
+      effectiveLiveThinking ||
+      effectiveLiveText ||
+      isRunning ||
+      optimisticMsg,
   );
   const liveAttachesToLastTurn = Boolean(
     hasLiveStream &&
@@ -1869,31 +1884,71 @@ export function useConversationStream({
   );
 
   // Single live running stopwatch anchor timestamp (250ms timer lives strictly inside `<ActiveLiveStopwatch>` leaf!)
-  const anchoredTurnStartMs = useMemo(
-    () =>
-      resolveRunningTurnStartMs({
-        isRunning,
-        serverActiveTurnStartedAt,
-        sessionActiveTurnStartedAt:
-          activeStreamSessionId === session.id ? session.activeTurnStartedAt : null,
-        lastTurn,
-        optimisticCreatedAt: optimisticMsg?.createdAt ?? null,
-        fallbackAnchorMs: runningStartRef.current,
-      }),
-    [
-      isRunning,
+  // Monotonically anchored with `Math.min(localSubmitMs, serverStartMs, prevFloor, now)` so Hub-vs-browser
+  // clock skew can never reset the stopwatch backwards to `"执行中…"` across optimistic -> persisted handoff.
+  const isTurnTimingActive = isRunning || Boolean(optimisticMsg);
+  if (!isTurnTimingActive) {
+    localTurnSubmitMsRef.current = null;
+    turnStartAnchorFloorRef.current = null;
+  }
+  const anchoredTurnStartMs = useMemo(() => {
+    if (!isTurnTimingActive) return null;
+    const now = Date.now();
+    const rawStart = resolveRunningTurnStartMs({
+      isRunning: true,
       serverActiveTurnStartedAt,
-      activeStreamSessionId,
-      session.id,
-      session.activeTurnStartedAt,
+      sessionActiveTurnStartedAt:
+        activeStreamSessionId === session.id ? session.activeTurnStartedAt : null,
       lastTurn,
-      optimisticMsg?.createdAt,
-    ],
-  );
+      optimisticCreatedAt: optimisticMsg?.createdAt ?? null,
+      fallbackAnchorMs:
+        turnStartAnchorFloorRef.current ??
+        localTurnSubmitMsRef.current ??
+        runningStartRef.current,
+      now,
+    });
+    const candidates: number[] = [];
+    if (typeof rawStart === "number" && Number.isFinite(rawStart) && rawStart > 0) {
+      // Guard against future server clock skew (> now) resetting elapsed time to 0
+      candidates.push(Math.min(rawStart, now));
+    }
+    if (
+      typeof optimisticMsg?.createdAt === "number" &&
+      Number.isFinite(optimisticMsg.createdAt) &&
+      optimisticMsg.createdAt > 0
+    ) {
+      candidates.push(optimisticMsg.createdAt);
+    }
+    if (
+      typeof localTurnSubmitMsRef.current === "number" &&
+      Number.isFinite(localTurnSubmitMsRef.current) &&
+      localTurnSubmitMsRef.current > 0
+    ) {
+      candidates.push(localTurnSubmitMsRef.current);
+    }
+    if (
+      typeof turnStartAnchorFloorRef.current === "number" &&
+      Number.isFinite(turnStartAnchorFloorRef.current) &&
+      turnStartAnchorFloorRef.current > 0
+    ) {
+      candidates.push(turnStartAnchorFloorRef.current);
+    }
+    const anchored = candidates.length > 0 ? Math.min(...candidates) : now;
+    turnStartAnchorFloorRef.current = anchored;
+    return anchored;
+  }, [
+    isTurnTimingActive,
+    serverActiveTurnStartedAt,
+    activeStreamSessionId,
+    session.id,
+    session.activeTurnStartedAt,
+    lastTurn,
+    optimisticMsg?.createdAt,
+  ]);
 
   useEffect(() => {
-    runningStartRef.current = isRunning ? anchoredTurnStartMs : null;
-  }, [isRunning, anchoredTurnStartMs]);
+    runningStartRef.current = isTurnTimingActive ? anchoredTurnStartMs : null;
+  }, [isTurnTimingActive, anchoredTurnStartMs]);
 
   // Ref-only bottom-follow callback invoked by `<ActiveLiveTurnSlot>` leaf on 60fps frames (0 parent re-renders)
   const notifyLiveStreamFrame = useCallback(() => {
@@ -2050,9 +2105,14 @@ export function useConversationStream({
   // Explicitly unlocks reading lock and pins viewport to bottom when the user actively submits
   // a new message, quick reply, or mid-turn live steer.
   const onUserSubmittedMessage = useCallback(() => {
+    const now = Date.now();
     const next = resolveScrollStateOnUserSubmit();
+    if (!isRunningRef.current || localTurnSubmitMsRef.current === null) {
+      localTurnSubmitMsRef.current = now;
+      turnStartAnchorFloorRef.current = now;
+    }
     pendingSubmitPinRef.current = true;
-    programmaticScrollGuardUntilRef.current = Date.now() + PROGRAMMATIC_SCROLL_GUARD_MS;
+    programmaticScrollGuardUntilRef.current = now + PROGRAMMATIC_SCROLL_GUARD_MS;
     userAtBottomRef.current = next.userAtBottom;
     userLockedReadingRef.current = next.userLockedReading;
     setShowScrollBottomBtn(next.showScrollBottomBtn);
@@ -2084,11 +2144,22 @@ export function useConversationStream({
     }
   }, []);
 
-  // Synchronously pin to bottom AFTER optimistic user bubble, new turn, or live steer commits to DOM
+  // Synchronously pin to bottom AFTER optimistic user bubble, optimistic -> persisted TurnBlock
+  // handoff, standalone -> attached live shell swap, or live steer commits to DOM.
+  // Keeps `pendingSubmitPinRef` armed across the entire `optimisticMsg` lifecycle until the
+  // persisted TurnBlock replaces it so WKWebView/Chromium scroll clamping can never jump backward.
   const lastTurnSteerCount = lastTurn?.steers.length ?? 0;
   const prevSteerCountRef = useRef<{ sessionId: string; count: number }>({
     sessionId: activeStreamSessionId,
     count: lastTurnSteerCount,
+  });
+  const prevOptimisticPresentRef = useRef<{ sessionId: string; present: boolean }>({
+    sessionId: activeStreamSessionId,
+    present: Boolean(optimisticMsg),
+  });
+  const prevLiveAttachesRef = useRef<{ sessionId: string; attached: boolean }>({
+    sessionId: activeStreamSessionId,
+    attached: liveAttachesToLastTurn,
   });
   useLayoutEffect(() => {
     const steerIncreased =
@@ -2096,9 +2167,31 @@ export function useConversationStream({
       lastTurnSteerCount > prevSteerCountRef.current.count;
     prevSteerCountRef.current = { sessionId: activeStreamSessionId, count: lastTurnSteerCount };
 
+    const optimisticHandoff =
+      prevOptimisticPresentRef.current.sessionId === activeStreamSessionId &&
+      prevOptimisticPresentRef.current.present &&
+      !optimisticMsg;
+    prevOptimisticPresentRef.current = {
+      sessionId: activeStreamSessionId,
+      present: Boolean(optimisticMsg),
+    };
+
+    const liveAttachHandoff =
+      prevLiveAttachesRef.current.sessionId === activeStreamSessionId &&
+      !prevLiveAttachesRef.current.attached &&
+      liveAttachesToLastTurn;
+    prevLiveAttachesRef.current = {
+      sessionId: activeStreamSessionId,
+      attached: liveAttachesToLastTurn,
+    };
+
     const shouldPin =
       !userLockedReadingRef.current &&
-      (pendingSubmitPinRef.current || Boolean(optimisticMsg) || (steerIncreased && userAtBottomRef.current));
+      (pendingSubmitPinRef.current ||
+        Boolean(optimisticMsg) ||
+        (optimisticHandoff && userAtBottomRef.current) ||
+        (liveAttachHandoff && userAtBottomRef.current) ||
+        (steerIncreased && userAtBottomRef.current));
     if (!shouldPin) return;
 
     const el = scrollContainerRef.current;
@@ -2107,10 +2200,19 @@ export function useConversationStream({
     el.scrollTop = el.scrollHeight;
     userAtBottomRef.current = true;
     setShowScrollBottomBtn(false);
-    if (optimisticMsg || steerIncreased) {
+    // Keep `pendingSubmitPinRef` ARMED while `optimisticMsg` is mounted so the subsequent
+    // `optimistic -> persisted TurnBlock` handoff synchronously pins before paint!
+    if (!optimisticMsg && (optimisticHandoff || liveAttachHandoff || steerIncreased)) {
       pendingSubmitPinRef.current = false;
     }
-  }, [activeStreamSessionId, optimisticMsg, turns.length, lastTurnSteerCount]);
+  }, [
+    activeStreamSessionId,
+    optimisticMsg,
+    turns.length,
+    lastTurnSteerCount,
+    hasLiveStream,
+    liveAttachesToLastTurn,
+  ]);
 
   // Cleanup any pending submit/selection scroll rAF on unmount
   useEffect(() => {
@@ -2368,6 +2470,10 @@ export function useConversationStream({
         : 0;
     const distanceFromBottom = el.scrollHeight - el.scrollTop - currentClientHeight;
     const guardActive = now < programmaticScrollGuardUntilRef.current;
+    const hasRecentUserIntent =
+      lastUserScrollIntentAtRef.current > 0 &&
+      now >= lastUserScrollIntentAtRef.current &&
+      now - lastUserScrollIntentAtRef.current <= USER_SCROLL_INTENT_UNLOCK_WINDOW_MS;
     const nextLockState = resolveScrollLockStateOnScroll({
       distanceFromBottom,
       prevUserLockedReading: userLockedReadingRef.current,
@@ -2378,7 +2484,7 @@ export function useConversationStream({
       isProgrammaticScrollGuardActive: guardActive,
     });
     if (
-      (shrinkDelta > 0 || guardActive) &&
+      (shrinkDelta > 0 || guardActive || !hasRecentUserIntent) &&
       nextLockState.userAtBottom &&
       !nextLockState.userLockedReading
     ) {
@@ -2386,6 +2492,10 @@ export function useConversationStream({
         lastClientHeightRef.current = currentClientHeight;
       }
       if (distanceFromBottom > 1) {
+        programmaticScrollGuardUntilRef.current = Math.max(
+          programmaticScrollGuardUntilRef.current,
+          now + PROGRAMMATIC_SCROLL_GUARD_MS,
+        );
         el.scrollTop = el.scrollHeight;
       }
     }

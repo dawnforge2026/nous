@@ -587,7 +587,11 @@ export const SessionPlanBar = memo(function SessionPlanBar({
   const isStale = headerState.mode === "stale";
   const hasRawMarkdown = Boolean(plan.markdown && plan.markdown.trim().length > 0);
   const extraCount = (pendingWakeup?.count ?? 1) > 1 ? pendingWakeup!.count! : 0;
-  const isQuietComplete = summary.isIdleComplete && !isWaitingDelegation && !isWaitingWakeup;
+  // Keep an already-completed plan (`allCompleted`, e.g. from a prior turn) in its quiet compact
+  // pill state even when a new turn starts running — never abruptly morph a completed pill into
+  // a full-width green progress bar above the composer on Send.
+  const isQuietComplete =
+    (summary.isIdleComplete || summary.allCompleted) && !isWaitingDelegation && !isWaitingWakeup;
   const isQuietMode = isQuietComplete || isStale;
   const isCompactCompletePill = isQuietMode && !expanded;
   const canDismiss =
@@ -653,7 +657,7 @@ export const SessionPlanBar = memo(function SessionPlanBar({
                 <ListChecks size={13.5} style={{ color: "var(--text-muted)", flexShrink: 0 }} />
               )}
 
-              {headerState.mode === "idle_complete" || headerState.mode === "stale" ? (
+              {headerState.mode === "idle_complete" || headerState.mode === "stale" || isQuietComplete ? (
                 <span
                   style={{
                     fontSize: 11.5,

@@ -116,10 +116,10 @@ export function resolveMobileHeaderMeta(params: {
     case "inbox":
       return { title: "待处理", dotClass: connDot, dotLabel: connLabel, showBack: false };
     case "workstreams":
-      return { title: "工作流", dotClass: connDot, dotLabel: connLabel, showBack: false };
+      return { title: "需求", dotClass: connDot, dotLabel: connLabel, showBack: false };
     case "workstream":
       return {
-        title: activeWorkstream?.title || "工作流详情",
+        title: activeWorkstream?.title || "需求详情",
         dotClass: connDot,
         dotLabel: connLabel,
         showBack: true,
@@ -234,7 +234,7 @@ export function MobileUnifiedHeader({
             data-testid="mobile-header-create-ws-btn"
             className="nous-mobile-header-btn"
             onClick={onCreateWorkstream}
-            aria-label="新建工作流"
+            aria-label="新建需求"
           >
             <Plus size={19} />
           </button>
@@ -341,10 +341,10 @@ export function MobileBottomNav({
         <span className="nous-mobile-tab-icon-wrap">
           <Layers size={20} />
           {workstreamAttentionCount > 0 && (
-            <span className="nous-mobile-tab-dot" aria-label="工作流有待关注项" />
+            <span className="nous-mobile-tab-dot" aria-label="需求有待关注项" />
           )}
         </span>
-        <span>工作流</span>
+        <span>需求</span>
       </button>
 
       <button

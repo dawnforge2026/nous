@@ -1,4 +1,4 @@
-import { memo, useMemo, useState } from "react";
+import { memo, useEffect, useMemo, useState } from "react";
 import {
   Archive,
   Bot,
@@ -25,7 +25,10 @@ import { macDragRegionProps } from "../../lib/platform.js";
 import { formatRelativeTime, stripMarkdownSummary } from "../../lib/rollover-chains.js";
 import "../../styles/views-v2.css";
 import {
+  consumePendingOpenWorkstreamsRecipes,
   filterWorkstreamList,
+  isAutomatedRecipeWorkstream,
+  OPEN_WORKSTREAMS_RECIPES_EVENT,
   summarizeWorkstreamListMetrics,
   workstreamPhaseBadgeClass,
   type WorkstreamListFilterStatus,
@@ -117,20 +120,44 @@ export const WorkstreamListView = memo(function WorkstreamListView({
 }: WorkstreamListViewProps) {
   const [statusFilter, setStatusFilter] = useState<WorkstreamListFilterStatus>("active");
   const [searchQuery, setSearchQuery] = useState("");
-  const [showRecipes, setShowRecipes] = useState(false);
+  const [includeAutomatedRecipes, setIncludeAutomatedRecipes] = useState(false);
+  const [showRecipes, setShowRecipes] = useState(() => consumePendingOpenWorkstreamsRecipes());
+
+  useEffect(() => {
+    if (typeof window === "undefined") return undefined;
+    const onOpenRecipes = () => {
+      consumePendingOpenWorkstreamsRecipes();
+      setShowRecipes(true);
+    };
+    window.addEventListener(OPEN_WORKSTREAMS_RECIPES_EVENT, onOpenRecipes);
+    return () => window.removeEventListener(OPEN_WORKSTREAMS_RECIPES_EVENT, onOpenRecipes);
+  }, []);
 
   const dragProps = macDragRegionProps(Boolean(isMacOverlay));
   const botById = useMemo(() => new Map(bots.map((b) => [b.id, b])), [bots]);
 
+  const automatedRecipeCount = useMemo(
+    () => workstreams.filter((ws) => isAutomatedRecipeWorkstream(ws)).length,
+    [workstreams],
+  );
+
+  const visibleScopeWorkstreams = useMemo(
+    () =>
+      includeAutomatedRecipes
+        ? workstreams
+        : workstreams.filter((ws) => !isAutomatedRecipeWorkstream(ws)),
+    [workstreams, includeAutomatedRecipes],
+  );
+
   const statusCounts = useMemo(() => {
     let active = 0;
     let archived = 0;
-    for (const ws of workstreams) {
+    for (const ws of visibleScopeWorkstreams) {
       if (ws.status === "archived") archived += 1;
       else active += 1;
     }
-    return { active, archived, all: workstreams.length };
-  }, [workstreams]);
+    return { active, archived, all: visibleScopeWorkstreams.length };
+  }, [visibleScopeWorkstreams]);
 
   const metricsByWorkstreamId = useMemo(() => {
     const map = new Map<string, ReturnType<typeof summarizeWorkstreamListMetrics>>();
@@ -162,8 +189,9 @@ export const WorkstreamListView = memo(function WorkstreamListView({
         statusFilter,
         query: searchQuery,
         botById,
+        includeAutomatedRecipes,
       }),
-    [workstreams, statusFilter, searchQuery, botById],
+    [workstreams, statusFilter, searchQuery, botById, includeAutomatedRecipes],
   );
 
   return (
@@ -310,37 +338,57 @@ export const WorkstreamListView = memo(function WorkstreamListView({
               flexWrap: "wrap",
             }}
           >
-            <div className="nous-segmented" role="tablist" aria-label="按需求状态筛选">
-              <button
-                type="button"
-                role="tab"
-                aria-selected={statusFilter === "active"}
-                className="nous-segmented-item"
-                data-active={statusFilter === "active"}
-                onClick={() => setStatusFilter("active")}
-              >
-                进行中 ({statusCounts.active})
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={statusFilter === "archived"}
-                className="nous-segmented-item"
-                data-active={statusFilter === "archived"}
-                onClick={() => setStatusFilter("archived")}
-              >
-                已归档 ({statusCounts.archived})
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={statusFilter === "all"}
-                className="nous-segmented-item"
-                data-active={statusFilter === "all"}
-                onClick={() => setStatusFilter("all")}
-              >
-                全部 ({statusCounts.all})
-              </button>
+            <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+              <div className="nous-segmented" role="tablist" aria-label="按需求状态筛选">
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={statusFilter === "active"}
+                  className="nous-segmented-item"
+                  data-active={statusFilter === "active"}
+                  onClick={() => setStatusFilter("active")}
+                >
+                  进行中 ({statusCounts.active})
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={statusFilter === "archived"}
+                  className="nous-segmented-item"
+                  data-active={statusFilter === "archived"}
+                  onClick={() => setStatusFilter("archived")}
+                >
+                  已归档 ({statusCounts.archived})
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={statusFilter === "all"}
+                  className="nous-segmented-item"
+                  data-active={statusFilter === "all"}
+                  onClick={() => setStatusFilter("all")}
+                >
+                  全部 ({statusCounts.all})
+                </button>
+              </div>
+              {automatedRecipeCount > 0 && (
+                <button
+                  type="button"
+                  data-testid="workstream-toggle-auto-recipes"
+                  aria-pressed={includeAutomatedRecipes}
+                  className={`ui-btn ui-btn-xs ${includeAutomatedRecipes ? "ui-btn-selected" : "ui-btn-ghost"}`}
+                  style={{ height: 28, padding: "0 9px", borderRadius: 999 }}
+                  onClick={() => setIncludeAutomatedRecipes((v) => !v)}
+                  title="显示或隐藏自动化配方 (Recipe) 自动生成的追踪记录"
+                >
+                  <Workflow size={11.5} />
+                  <span>
+                    {includeAutomatedRecipes
+                      ? `已含自动化记录 (${automatedRecipeCount})`
+                      : `自动化记录 (${automatedRecipeCount})`}
+                  </span>
+                </button>
+              )}
             </div>
 
             <div style={{ position: "relative", flex: "1 1 240px", maxWidth: 380 }}>

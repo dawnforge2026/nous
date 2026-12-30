@@ -114,8 +114,32 @@ export class ArtifactStore {
     }
   }
 
+  /**
+   * Quantizes token expiry timestamps into deterministic time buckets so consecutive
+   * `signToken(artifactId)` calls across event polls emit identical tokens & URLs
+   * (eliminating `<video>` / `<img>` reload flicker and HTTP cache busting).
+   */
+  public static computeQuantizedExpiry(now: number, ttlMs: number): number {
+    if (!Number.isFinite(ttlMs) || ttlMs <= 0) {
+      return now + ttlMs;
+    }
+    // For default 24h (or >=12h) TTL, round to deterministic 30-minute boundaries so
+    // `exp - now` stays strictly inside `[ttlMs - 15m, ttlMs + 15m]` (23.75h..24.25h).
+    if (ttlMs >= 12 * 60 * 60_000) {
+      const bucketMs = 30 * 60_000;
+      return Math.round((now + ttlMs) / bucketMs) * bucketMs;
+    }
+    // For medium TTLs (10m..12h, e.g. 15m), quantize upward to 1-minute boundaries.
+    if (ttlMs >= 10 * 60_000) {
+      const bucketMs = 60_000;
+      return Math.ceil((now + ttlMs) / bucketMs) * bucketMs;
+    }
+    // Preserve exact expiry for short custom TTLs (<10m).
+    return now + ttlMs;
+  }
+
   public signToken(artifactId: string, ttlMs = DEFAULT_ARTIFACT_TOKEN_TTL_MS): string {
-    const exp = Date.now() + ttlMs;
+    const exp = ArtifactStore.computeQuantizedExpiry(Date.now(), ttlMs);
     const payload = `${artifactId}.${exp}`;
     const sig = createHmac("sha256", this.hmacSecret).update(payload).digest("hex");
     return `${exp}.${sig}`;

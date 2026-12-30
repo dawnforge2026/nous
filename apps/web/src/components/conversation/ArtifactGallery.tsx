@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
   ChevronLeft,
@@ -156,6 +156,27 @@ export function appendVideoFirstFrameFragment(url: string): string {
   return `${trimmed}#t=0.001`;
 }
 
+/**
+ * Returns true when two artifact download URLs point to the same resource and differ ONLY
+ * by their ephemeral `?token=` signature query param, so `<video>` / `<img>` elements never
+ * reload or flash black across event polls.
+ */
+export function isSameArtifactUrlIgnoringToken(a: string, b: string): boolean {
+  if (a === b) return true;
+  try {
+    const ua = new URL(a, "http://nous.local");
+    const ub = new URL(b, "http://nous.local");
+    if (ua.origin !== ub.origin || ua.pathname !== ub.pathname || ua.hash !== ub.hash) {
+      return false;
+    }
+    ua.searchParams.delete("token");
+    ub.searchParams.delete("token");
+    return ua.searchParams.toString() === ub.searchParams.toString();
+  } catch {
+    return a.split("?")[0] === b.split("?")[0];
+  }
+}
+
 export function resolveArtifactDownloadUrl(
   art: Pick<UploadedArtifactRef, "artifactId" | "downloadUrl">,
   hubUrl?: string,
@@ -205,7 +226,7 @@ export interface ArtifactGalleryProps {
   compact?: boolean;
 }
 
-export function ArtifactGallery({
+function ArtifactGalleryInner({
   artifacts,
   hubUrl,
   align = "start",
@@ -215,11 +236,32 @@ export function ArtifactGallery({
   const [failedIds, setFailedIds] = useState<Record<string, boolean>>({});
   const [failedVideoIds, setFailedVideoIds] = useState<Record<string, boolean>>({});
   const [refreshedUrls, setRefreshedUrls] = useState<Record<string, string>>({});
+  const [videoAspectRatios, setVideoAspectRatios] = useState<Record<string, string>>({});
+  const pinnedUrlsRef = useRef<Map<string, string>>(new Map());
   const refreshAttemptedRef = useRef<Set<string>>(new Set());
   const [lightbox, setLightbox] = useState<LightboxState>(INITIAL_LIGHTBOX_STATE);
   const lightboxRef = useRef<HTMLDivElement | null>(null);
   const lightboxOpenerRef = useRef<HTMLElement | null>(null);
   const wasLightboxOpenRef = useRef(false);
+
+  const resolveStableMediaUrl = useCallback(
+    (art: Pick<UploadedArtifactRef, "artifactId" | "downloadUrl">): string | null => {
+      const explicitFresh = refreshedUrls[art.artifactId];
+      if (explicitFresh) {
+        pinnedUrlsRef.current.set(art.artifactId, explicitFresh);
+        return explicitFresh;
+      }
+      const incoming = resolveArtifactDownloadUrl(art, hubUrl);
+      if (!incoming) return null;
+      const pinned = pinnedUrlsRef.current.get(art.artifactId);
+      if (pinned && isSameArtifactUrlIgnoringToken(pinned, incoming)) {
+        return pinned;
+      }
+      pinnedUrlsRef.current.set(art.artifactId, incoming);
+      return incoming;
+    },
+    [hubUrl, refreshedUrls],
+  );
 
   const openLightbox = useCallback(
     (index: number) => {
@@ -366,9 +408,7 @@ export function ArtifactGallery({
   if (artifacts.length === 0) return null;
 
   const justifyContent = align === "end" ? "flex-end" : "flex-start";
-  const activeImageUrl = activeImage
-    ? (refreshedUrls[activeImage.artifactId] ?? resolveArtifactDownloadUrl(activeImage, hubUrl))
-    : null;
+  const activeImageUrl = activeImage ? resolveStableMediaUrl(activeImage) : null;
   const activeImageFailed = activeImage ? Boolean(failedIds[activeImage.artifactId]) : false;
   const activeImageLabel = activeImage?.filename || activeImage?.artifactId || "image";
   const activeImageDownloadUrl =
@@ -664,7 +704,7 @@ export function ArtifactGallery({
           }
         >
           {images.map((art, idx) => {
-            const url = refreshedUrls[art.artifactId] ?? resolveArtifactDownloadUrl(art, hubUrl);
+            const url = resolveStableMediaUrl(art);
             const label = art.filename || art.mime || "image";
             const failed = Boolean(failedIds[art.artifactId]) || !url;
             const isSingle = images.length === 1 && !compact;
@@ -813,12 +853,13 @@ export function ArtifactGallery({
           }}
         >
           {videos.map((art) => {
-            const url = refreshedUrls[art.artifactId] ?? resolveArtifactDownloadUrl(art, hubUrl);
+            const url = resolveStableMediaUrl(art);
             const label = art.filename || art.mime || art.artifactId;
             const sizeText = formatArtifactByteSize(art.byteSize);
             const downloadHref = url ? appendDownloadQueryParam(url, art.filename) : null;
             const playbackSrc = url ? appendVideoFirstFrameFragment(url) : null;
             const failed = Boolean(failedVideoIds[art.artifactId]) || !playbackSrc;
+            const lockedAspectRatio = videoAspectRatios[art.artifactId];
 
             if (failed) {
               return (
@@ -894,6 +935,12 @@ export function ArtifactGallery({
                   src={playbackSrc}
                   onLoadedMetadata={(e) => {
                     const v = e.currentTarget;
+                    if (v.videoWidth > 0 && v.videoHeight > 0) {
+                      const ratio = `${v.videoWidth} / ${v.videoHeight}`;
+                      setVideoAspectRatios((prev) =>
+                        prev[art.artifactId] === ratio ? prev : { ...prev, [art.artifactId]: ratio },
+                      );
+                    }
                     if (v.currentTime === 0 && Number.isFinite(v.duration) && v.duration > 0) {
                       try {
                         v.currentTime = Math.min(0.05, v.duration * 0.05);
@@ -914,6 +961,9 @@ export function ArtifactGallery({
                     maxHeight: 260,
                     display: "block",
                     background: "#090b10",
+                    ...(lockedAspectRatio
+                      ? { aspectRatio: lockedAspectRatio, objectFit: "contain" as const }
+                      : {}),
                   }}
                 />
                 <div
@@ -1071,6 +1121,8 @@ export function ArtifactGallery({
     </div>
   );
 }
+
+export const ArtifactGallery = memo(ArtifactGalleryInner);
 
 function lightboxIconBtnStyle(disabled: boolean): React.CSSProperties {
   return {

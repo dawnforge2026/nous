@@ -1426,6 +1426,14 @@ export class WorkstreamService implements WorkstreamServiceFacade {
     activeWorktreeCount?: number;
   }): void {
     const { workstream } = params;
+    // Guard against recursive archive-hook cascades: automated recipe tracking workstreams
+    // (`auto-recipe` tag or `origin === "hook_recipe"`) must never re-emit `workstream_archived`.
+    if (
+      (workstream.tags ?? []).includes("auto-recipe") ||
+      this.ctx.orchestrator.isHookRecipeOrigin({ workstreamId: workstream.id })
+    ) {
+      return;
+    }
     const activeWorktreeCount =
       typeof params.activeWorktreeCount === "number"
         ? Math.max(0, Math.trunc(params.activeWorktreeCount))

@@ -707,11 +707,43 @@ export function NodesView({
                 <div key={node.id} className="v2-node-card" data-testid={`node-card-${node.id}`}>
                   <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 10 }}>
                     <div style={{ minWidth: 0, flex: 1 }}>
-                      <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                        <span className={`status-dot ${online ? "online" : "offline"}`} />
-                        <strong style={{ fontSize: 14.5, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                      <div
+                        data-testid={`node-card-title-row-${node.id}`}
+                        style={{
+                          display: "flex",
+                          alignItems: "center",
+                          gap: 8,
+                          flexWrap: "nowrap",
+                          minWidth: 0,
+                        }}
+                      >
+                        <span
+                          className={`status-dot ${online ? "online" : "offline"}`}
+                          style={{ flexShrink: 0 }}
+                        />
+                        <strong
+                          title={formatNodeDisplay(node)}
+                          style={{
+                            fontSize: 14.5,
+                            minWidth: 0,
+                            overflow: "hidden",
+                            textOverflow: "ellipsis",
+                            whiteSpace: "nowrap",
+                          }}
+                        >
                           {formatNodeDisplay(node)}
                         </strong>
+                      </div>
+                      <div
+                        data-testid={`node-card-meta-row-${node.id}`}
+                        style={{
+                          display: "flex",
+                          alignItems: "center",
+                          gap: 6,
+                          flexWrap: "wrap",
+                          marginTop: 4,
+                        }}
+                      >
                         <span className="ui-badge mono">{node.arch}</span>
                         {cleanVersion && (
                           <span className="ui-badge mono" title={`Node Agent 版本 ${cleanVersion}`}>
@@ -719,9 +751,9 @@ export function NodesView({
                             <span>{cleanVersion.startsWith("v") ? cleanVersion : `v${cleanVersion}`}</span>
                           </span>
                         )}
-                      </div>
-                      <div className="mono" style={{ fontSize: 11.5, color: "var(--text-muted)", marginTop: 3 }}>
-                        {node.id} · 心跳 {formatRelativeTime(node.lastHeartbeat)}
+                        <span className="mono" style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
+                          {node.id} · 心跳 {formatRelativeTime(node.lastHeartbeat)}
+                        </span>
                       </div>
                     </div>
                     <div style={{ display: "flex", alignItems: "center", gap: 4, flexShrink: 0, flexWrap: "wrap", justifyContent: "flex-end" }}>

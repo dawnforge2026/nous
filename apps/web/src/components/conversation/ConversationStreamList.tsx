@@ -1262,16 +1262,16 @@ function ConversationStreamListInner({
             </div>
           )}
 
-          {/* Standalone Live Streaming Shell ONLY when live turn isn't yet persisted in `turns` (leaf-isolated 60fps!) */}
-          {hasLiveStream && !liveAttachesToLastTurn && (
+          {/* Standalone Live Streaming Shell mounted immediately alongside optimistic bubble (single layout transition, leaf-isolated 60fps!) */}
+          {(hasLiveStream || showOptimisticBubble) && !liveAttachesToLastTurn && (
             <ActiveLiveTurnSlot
               sessionId={activeStreamSessionId}
               useLiveStore={useLiveStore}
-              isRunning={sharedTurnProps.isRunning}
+              isRunning={sharedTurnProps.isRunning || showOptimisticBubble}
               hasOptimisticMsg={Boolean(optimisticMsg)}
               botName={bot?.name ?? "Agent"}
               theme={theme}
-              anchoredTurnStartMs={anchoredTurnStartMs}
+              anchoredTurnStartMs={anchoredTurnStartMs ?? optimisticMsg?.createdAt ?? null}
               explicitElapsedMs={runningElapsedMs}
               replayedLiveThinking={replayedLiveThinking}
               liveTextOverride={liveText}

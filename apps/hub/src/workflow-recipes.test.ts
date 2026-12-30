@@ -972,4 +972,102 @@ describe("Workflow Engine v2: polymorphic stages, typed outputs, shared worktree
     expect(cancelOut.run.status).toBe("cancelled");
     expect(cancelOut.run.errorText).toContain("Cancelled via MCP");
   });
+
+  it("tags auto-created recipe workstreams with auto-recipe, auto-archives on terminal states without recursive workstream_archived cascades, and preserves explicit user workstreams", async () => {
+    const { hub, baseUrl, authHeaders } = await startTestHub();
+    mockNodeRpc(hub, (_nodeId, method) => {
+      if (method === "git.checkpoint") return { skipped: true };
+      return undefined;
+    });
+
+    await hub.knowledge.saveRecipe({
+      slug: "auto-archive-demo",
+      name: "Auto Archive Demo",
+      stages: [
+        {
+          id: "s1",
+          name: "Run Check",
+          kind: "bot",
+          botSlug: "worker-bot",
+          promptTemplate: "Run automated check",
+        },
+      ],
+    });
+
+    // Register a workstream_archived observer hook to verify auto-archiving a recipe tracking
+    // workstream NEVER triggers recursive hook cascades!
+    const hookRes = await fetch(`${baseUrl}/api/v1/hooks`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({
+        id: "obs-on-ws-archive",
+        name: "On Workstream Archived",
+        kind: "observer",
+        handlerType: "run_recipe",
+        events: ["workstream_archived"],
+        recipeConfig: { recipeSlug: "auto-archive-demo", cooldownMs: 100 },
+      }),
+    });
+    expect(hookRes.status).toBe(201);
+
+    // 1. Run without explicit workstreamId -> auto-creates tracking workstream with `auto-recipe` tag
+    const run1Res = await fetch(`${baseUrl}/api/v1/recipes/auto-archive-demo/run`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({}),
+    });
+    expect(run1Res.status).toBe(201);
+    const { run: run1 } = (await run1Res.json()) as { run: import("@nous/protocol").WorkflowRun };
+    const autoWs1 = hub.orchestrator.getWorkstream(run1.workstreamId);
+    expect(autoWs1?.status).toBe("active");
+    expect(autoWs1?.tags).toContain("auto-recipe");
+    expect(autoWs1?.tags).toContain("recipe");
+
+    // Complete stage -> run completes AND auto-archives its tracking workstream
+    emitStageAssistantFinal(hub, run1.stages[0]!.sessionId!, "Done!");
+    await waitFor(() => {
+      const ws = hub.orchestrator.getWorkstream(run1.workstreamId);
+      return ws?.status === "archived" ? ws : null;
+    });
+    await hub.hooks.flushObservers();
+    // Zero recursive runs triggered by auto-archive!
+    expect(hub.orchestrator.listWorkflowRuns({ recipeSlug: "auto-archive-demo" })).toHaveLength(1);
+
+    // 2. Cancelled auto-recipe run ALSO auto-archives its tracking workstream
+    const run2Res = await fetch(`${baseUrl}/api/v1/recipes/auto-archive-demo/run`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({}),
+    });
+    expect(run2Res.status).toBe(201);
+    const { run: run2 } = (await run2Res.json()) as { run: import("@nous/protocol").WorkflowRun };
+    expect(hub.orchestrator.getWorkstream(run2.workstreamId)?.tags).toContain("auto-recipe");
+    const cancelRes = await fetch(`${baseUrl}/api/v1/recipe-runs/${run2.id}/cancel`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({ reason: "Stop test" }),
+    });
+    expect(cancelRes.status).toBe(200);
+    expect(hub.orchestrator.getWorkstream(run2.workstreamId)?.status).toBe("archived");
+
+    // 3. Explicit user-supplied business workstream MUST remain active after recipe completes
+    const bizWs = hub.orchestrator.createWorkstream({
+      title: "User Feature Workstream",
+      briefMd: "Important business work",
+      tags: ["feature"],
+    });
+    const run3Res = await fetch(`${baseUrl}/api/v1/recipes/auto-archive-demo/run`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({ workstreamId: bizWs.id }),
+    });
+    expect(run3Res.status).toBe(201);
+    const { run: run3 } = (await run3Res.json()) as { run: import("@nous/protocol").WorkflowRun };
+    emitStageAssistantFinal(hub, run3.stages[0]!.sessionId!, "Feature check complete!");
+    await waitFor(() => {
+      const r = hub.orchestrator.getWorkflowRun(run3.id);
+      return r?.status === "completed" ? r : null;
+    });
+    expect(hub.orchestrator.getWorkstream(bizWs.id)?.status).toBe("active");
+  });
 });

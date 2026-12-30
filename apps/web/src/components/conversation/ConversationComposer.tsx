@@ -28,7 +28,6 @@ import {
   Loader2,
   Mic,
   MicOff,
-  OctagonX,
   Paperclip,
   Play,
   Plus,
@@ -36,6 +35,7 @@ import {
   Search,
   Server,
   Shield,
+  Square,
   Star,
   Terminal,
   X,
@@ -2485,7 +2485,7 @@ export function ConversationComposer({
                 title="添加文件或图片"
                 aria-label="添加文件或图片"
               >
-                <Plus size={14} />
+                <Paperclip size={14} />
               </button>
 
               {/* Group 1b: Merged `Provider · Model · Effort` Trigger (unified with SideChat + CLI Brand Icon; masked during Blind Mode) */}
@@ -3233,12 +3233,12 @@ export function ConversationComposer({
                 <button
                   type="button"
                   data-testid="composer-stop-btn"
-                  className="ui-btn ui-btn-danger ui-btn-sm nous-touch-target nous-composer-stop-btn"
+                  className="ui-btn ui-btn-danger ui-btn-sm nous-touch-target nous-composer-stop-btn nous-composer-stop-btn--icon"
                   onClick={() => void onCancel()}
                   title="原子中止当前会话及子任务"
+                  aria-label="停止生成"
                 >
-                  <OctagonX size={13.5} />
-                  <span>停止</span>
+                  <Square size={11} fill="currentColor" strokeWidth={2} />
                 </button>
               )}
 
@@ -3352,9 +3352,22 @@ export function ConversationComposer({
                   type="button"
                   data-send-shortcut={activeSendShortcut}
                   data-busy-mode={isRunning ? effectiveBusySendMode : "idle"}
-                  className="ui-btn ui-btn-primary ui-btn-sm nous-touch-target nous-composer-send-btn"
+                  className={
+                    !isRollbackEdit && !isRunning
+                      ? "ui-btn ui-btn-primary ui-btn-sm nous-touch-target nous-composer-send-btn nous-composer-send-btn--circle"
+                      : "ui-btn ui-btn-primary ui-btn-sm nous-touch-target nous-composer-send-btn"
+                  }
                   disabled={isSendDisabled}
                   onClick={() => void onSendOrSteer()}
+                  aria-label={
+                    isRollbackEdit
+                      ? "回退并重发"
+                      : isRunning
+                        ? effectiveBusySendMode === "queue"
+                          ? "排队发送"
+                          : "插话纠偏"
+                        : "发送"
+                  }
                   title={
                     isRollbackEdit
                       ? `回退并重发 (${shortcutLabels.sendComboLabel})`
@@ -3367,25 +3380,24 @@ export function ConversationComposer({
                   style={{ whiteSpace: "nowrap" }}
                 >
                   {isRollbackEdit ? (
-                    <RotateCcw size={13} />
+                    <>
+                      <RotateCcw size={13} />
+                      <span>回退并重发</span>
+                    </>
                   ) : isRunning ? (
-                    effectiveBusySendMode === "queue" ? (
-                      <ListPlus size={13.5} />
-                    ) : (
-                      <Zap size={13} />
-                    )
+                    <>
+                      {effectiveBusySendMode === "queue" ? (
+                        <ListPlus size={13.5} />
+                      ) : (
+                        <Zap size={13} />
+                      )}
+                      <span>{effectiveBusySendMode === "queue" ? "排队发送" : "插话纠偏"}</span>
+                    </>
+                  ) : sending ? (
+                    <Loader2 size={13.5} className="nous-spin" />
                   ) : (
-                    <ArrowUp size={14} />
+                    <ArrowUp size={15} strokeWidth={2.25} />
                   )}
-                  <span>
-                    {isRollbackEdit
-                      ? "回退并重发"
-                      : isRunning
-                        ? effectiveBusySendMode === "queue"
-                          ? "排队发送"
-                          : "插话纠偏"
-                        : "发送"}
-                  </span>
                 </button>
               )}
             </div>

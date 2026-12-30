@@ -397,6 +397,11 @@ body,
     height: 44px !important;
   }
 
+  .nous-composer-send-btn--circle,
+  .nous-composer-stop-btn--icon {
+    width: 44px !important;
+  }
+
   .nous-composer-split-send {
     height: 44px !important;
   }

@@ -85,12 +85,24 @@ function resignEventPayloadArtifacts(
     if (!stored) return entry;
     const freshToken = ctx.artifacts.signToken(stored.id);
     const freshUrl = `${reqBaseUrl}/api/v1/artifacts/${encodeURIComponent(stored.id)}?token=${encodeURIComponent(freshToken)}`;
+    const nextMime = typeof rec.mime === "string" && rec.mime.trim() ? rec.mime : stored.mimeType;
+    const nextByteSize = typeof rec.byteSize === "number" ? rec.byteSize : stored.byteSize;
+    const nextSha256 =
+      typeof rec.sha256 === "string" && rec.sha256.trim() ? rec.sha256 : stored.sha256;
+    if (
+      rec.downloadUrl === freshUrl &&
+      rec.mime === nextMime &&
+      rec.byteSize === nextByteSize &&
+      rec.sha256 === nextSha256
+    ) {
+      return entry;
+    }
     changed = true;
     return {
       ...rec,
-      mime: typeof rec.mime === "string" && rec.mime.trim() ? rec.mime : stored.mimeType,
-      byteSize: typeof rec.byteSize === "number" ? rec.byteSize : stored.byteSize,
-      sha256: typeof rec.sha256 === "string" && rec.sha256.trim() ? rec.sha256 : stored.sha256,
+      mime: nextMime,
+      byteSize: nextByteSize,
+      sha256: nextSha256,
       downloadUrl: freshUrl,
     };
   });
