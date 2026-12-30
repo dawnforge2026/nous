@@ -14,11 +14,11 @@ import {
   createKnowledgeEmbeddingClient,
   expandQueryWithAliases,
   extractCanonicalEntities,
+  extractQueryTokens,
   float32ToBuffer,
   redactSecrets,
   searchKnowledgeIndex,
   toBotSlug,
-  tokenizeBilingualText,
   toProjectSlug,
   type BotKnowledgeTarget,
   type KnowledgeEmbeddingClient,
@@ -35,7 +35,7 @@ import {
 } from "@nous/protocol";
 import type { HubContext } from "../context.js";
 import {
-  GENERIC_SKILL_REF_TOKENS,
+  matchMegaSkillReferencePath,
   MEGA_SKILL_REFERENCE_THRESHOLD,
 } from "./context-compiler.js";
 
@@ -930,14 +930,13 @@ export class KnowledgeIndexService {
       // Utility attribution lookup is best-effort
     }
 
-    // Expand query using configured + built-in technical alias groups
+    // Expand query using configured + built-in technical alias groups (with boolean operators stripped)
     const expanded = expandQueryWithAliases(trimmedQuery, this.searchConfig.aliasGroups);
-    const queryLower = trimmedQuery.toLowerCase();
-    const specificQueryTokens = new Set(
-      tokenizeBilingualText(trimmedQuery).tokens.filter(
-        (t) => t.length >= 2 && !GENERIC_SKILL_REF_TOKENS.has(t),
-      ),
-    );
+    if (expanded.originalTokens.length === 0) {
+      return [];
+    }
+    const queryLower = expanded.cleanedQuery.toLowerCase();
+    const queryTokensSet = new Set(extractQueryTokens(trimmedQuery).tokens);
 
     // ---- Signal 1: Lexical BM25 (SQLite FTS5 trigram + Calibrated Bilingual BM25) ----
     const ftsMatches = this.ctx.orchestrator.searchKnowledgeChunksFts(expanded.expandedTokens, {
@@ -1030,7 +1029,7 @@ export class KnowledgeIndexService {
 
     // ---- Signal 3: Entity 1-Hop Graph Expansion ----
     const directQueryEntities = new Set<string>([
-      ...extractCanonicalEntities(trimmedQuery, 16),
+      ...extractCanonicalEntities(expanded.cleanedQuery, 16),
       ...expanded.aliasTerms.map((t) => t.toLowerCase()),
     ]);
     // Collect 1-hop neighbor entities from the Top-3 lexical hits
@@ -1155,18 +1154,9 @@ export class KnowledgeIndexService {
         rrfScore = Math.round(rrfScore * dilution * 1000) / 1000;
       }
 
-      // Mega-skill `skill_ref` noise guard: suppress generic single-token ref matches
+      // Stricter mega-skill `skill_ref` noise guard: suppress generic/glossary ref matches
       if (ch.docKind === "skill_ref" && refCount > MEGA_SKILL_REFERENCE_THRESHOLD) {
-        const refToks = new Set(
-          tokenizeBilingualText(`${ch.refPath.replace(/\.md$/i, "")} ${ch.sectionTitle}`).tokens.filter(
-            (t) => t.length >= 2 && !GENERIC_SKILL_REF_TOKENS.has(t),
-          ),
-        );
-        let specificOverlap = 0;
-        for (const qt of specificQueryTokens) {
-          if (refToks.has(qt)) specificOverlap += 1;
-        }
-        if (specificOverlap < 2) {
+        if (!matchMegaSkillReferencePath(queryLower, queryTokensSet, ch.refPath)) {
           continue;
         }
       }

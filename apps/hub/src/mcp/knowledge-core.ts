@@ -634,9 +634,26 @@ export function registerKnowledgeCoreMcpTools(ctx: HubContext): void {
       const section = typeof args.section === "string" ? args.section.trim() : "";
       const target = ctx.services.knowledge.resolveSessionBotTarget(toolCtx.sessionId);
       if (!ctx.services.knowledge.isSkillAllowedForBotTarget(name, target)) {
-        throw new Error(
-          `FORBIDDEN_SKILL: Skill "${name}" is not enabled for this Bot's skill allowlist.`,
-        );
+        let skillExistsUnfiltered = false;
+        try {
+          skillExistsUnfiltered = Boolean(ctx.knowledge.loadSkill(name));
+        } catch {
+          // Skill exists on disk (e.g. failed guard) — keep FORBIDDEN_SKILL security boundary
+          skillExistsUnfiltered = true;
+        }
+        if (skillExistsUnfiltered) {
+          throw new Error(
+            `FORBIDDEN_SKILL: Skill "${name}" is not enabled for this Bot's skill allowlist.`,
+          );
+        }
+        const available = ctx.knowledge.listSkillIndex(target);
+        const didYouMean = findClosestSkillNames(name, available, 3);
+        return {
+          found: false,
+          name,
+          ...(refPath ? { reference: refPath } : {}),
+          didYouMean,
+        };
       }
       const recordSkillLoadAttribution = (loadedName: string) => {
         try {

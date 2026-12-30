@@ -1,4 +1,8 @@
-import { tokenizeBilingualText } from "./search.js";
+import {
+  extractQueryTokens,
+  QUERY_CONNECTOR_STOPWORDS,
+  tokenizeBilingualText,
+} from "./search.js";
 
 /**
  * Compact built-in generic technical bilingual synonym/alias groups.
@@ -25,6 +29,7 @@ export const BUILTIN_TECHNICAL_ALIAS_GROUPS: readonly (readonly string[])[] = [
 ];
 
 export interface ExpandedQueryResult {
+  cleanedQuery: string;
   originalTokens: string[];
   expandedTokens: string[];
   aliasTerms: string[];
@@ -42,11 +47,28 @@ export function expandQueryWithAliases(
 ): ExpandedQueryResult {
   const trimmed = query.trim();
   if (!trimmed) {
-    return { originalTokens: [], expandedTokens: [], aliasTerms: [], expandedQueryText: "" };
+    return {
+      cleanedQuery: "",
+      originalTokens: [],
+      expandedTokens: [],
+      aliasTerms: [],
+      expandedQueryText: "",
+    };
   }
 
-  const lowerQuery = trimmed.toLowerCase();
-  const originalTokObj = tokenizeBilingualText(trimmed);
+  const originalTokObj = extractQueryTokens(trimmed);
+  if (originalTokObj.tokens.length === 0) {
+    return {
+      cleanedQuery: "",
+      originalTokens: [],
+      expandedTokens: [],
+      aliasTerms: [],
+      expandedQueryText: "",
+    };
+  }
+
+  const cleanedQuery = originalTokObj.cleanedQuery;
+  const lowerQuery = cleanedQuery.toLowerCase();
   const originalSet = new Set(originalTokObj.tokens);
   const expandedSet = new Set(originalTokObj.tokens);
   const aliasTerms = new Set<string>();
@@ -80,9 +102,10 @@ export function expandQueryWithAliases(
 
   const aliasList = [...aliasTerms];
   const expandedQueryText =
-    aliasList.length > 0 ? `${trimmed} ${aliasList.join(" ")}` : trimmed;
+    aliasList.length > 0 ? `${cleanedQuery} ${aliasList.join(" ")}` : cleanedQuery;
 
   return {
+    cleanedQuery,
     originalTokens: originalTokObj.tokens,
     expandedTokens: [...expandedSet],
     aliasTerms: aliasList,
@@ -92,6 +115,7 @@ export function expandQueryWithAliases(
 
 const CANONICAL_ENTITY_SLUG_RE = /^[a-z0-9][a-z0-9._:/-]{1,63}$/;
 const STOP_ENTITIES = new Set([
+  ...QUERY_CONNECTOR_STOPWORDS,
   "the",
   "and",
   "for",
