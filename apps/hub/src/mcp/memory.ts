@@ -1,5 +1,7 @@
 import { toBotSlug } from "@nous/knowledge";
 import {
+  LIVE_STATE_BOARD_DEFAULT_TTL_DAYS,
+  LiveStateBoardUpsertInputSchema,
   MemoryCardCategorySchema,
   MemoryCardKeyRegex,
   MemoryCardPromoteInputSchema,
@@ -38,7 +40,7 @@ export function parseCardRefString(
 ): ParsedMemoryCardRef | null {
   const trimmed = raw.trim();
   const packFullMatch =
-    /^pack:([a-z0-9][a-z0-9_-]{0,63}):(preference|env|map|pitfall)\/([a-z0-9][a-z0-9._-]{1,63})$/.exec(
+    /^pack:([a-z0-9][a-z0-9_-]{0,63}):(preference|env|map|pitfall|decision)\/([a-z0-9][a-z0-9._-]{1,63})$/.exec(
       trimmed,
     );
   if (packFullMatch) {
@@ -50,7 +52,7 @@ export function parseCardRefString(
     };
   }
   const fullMatch =
-    /^(global|project|pack|bot):(preference|env|map|pitfall)\/([a-z0-9][a-z0-9._-]{1,63})$/.exec(
+    /^(global|project|pack|bot):(preference|env|map|pitfall|decision)\/([a-z0-9][a-z0-9._-]{1,63})$/.exec(
       trimmed,
     );
   if (fullMatch) {
@@ -60,7 +62,7 @@ export function parseCardRefString(
       key: fullMatch[3]!,
     };
   }
-  const catKeyMatch = /^(preference|env|map|pitfall)\/([a-z0-9][a-z0-9._-]{1,63})$/.exec(trimmed);
+  const catKeyMatch = /^(preference|env|map|pitfall|decision)\/([a-z0-9][a-z0-9._-]{1,63})$/.exec(trimmed);
   if (catKeyMatch && fallbackScope) {
     return {
       scope: fallbackScope,
@@ -104,7 +106,7 @@ export function registerMemoryMcpTools(ctx: HubContext): void {
         type: "object",
         properties: {
           scope: { type: "string", enum: ["global", "project", "pack", "bot", "all"] },
-          category: { type: "string", enum: ["preference", "env", "map", "pitfall"] },
+          category: { type: "string", enum: ["preference", "env", "map", "pitfall", "decision"] },
           key: { type: "string" },
           keys: {
             type: "array",
@@ -115,7 +117,7 @@ export function registerMemoryMcpTools(ctx: HubContext): void {
                   type: "object",
                   properties: {
                     scope: { type: "string", enum: ["global", "project", "pack", "bot"] },
-                    category: { type: "string", enum: ["preference", "env", "map", "pitfall"] },
+                    category: { type: "string", enum: ["preference", "env", "map", "pitfall", "decision"] },
                     key: { type: "string" },
                     projectId: { type: "string" },
                     packId: { type: "string" },
@@ -373,7 +375,7 @@ export function registerMemoryMcpTools(ctx: HubContext): void {
           }
           if (!rawCategory) {
             throw new Error(
-              'VALIDATION_ERROR: category ("preference" | "env" | "map" | "pitfall") is required when reading a specific key.',
+              'VALIDATION_ERROR: category ("preference" | "env" | "map" | "pitfall" | "decision") is required when reading a specific key.',
             );
           }
           scope = MemoryCardScopeSchema.parse(rawScope);
@@ -489,7 +491,7 @@ export function registerMemoryMcpTools(ctx: HubContext): void {
           projectId: { type: "string" },
           packId: { type: "string" },
           botId: { type: "string" },
-          category: { type: "string", enum: ["preference", "env", "map", "pitfall"] },
+          category: { type: "string", enum: ["preference", "env", "map", "pitfall", "decision"] },
           key: { type: "string" },
           summary: { type: "string" },
           content: { type: "string" },
@@ -511,6 +513,35 @@ export function registerMemoryMcpTools(ctx: HubContext): void {
             items: { type: "string" },
             description:
               "Optional stage tags (up to 8 lowercase labels, e.g. ['dev', 'qa', 'review']) for Pre-Run Context Compiler auto-injection.",
+          },
+          confidence: {
+            type: "number",
+            minimum: 0,
+            maximum: 1,
+            description: "Optional confidence score in [0, 1] (default 0.85).",
+          },
+          entities: {
+            type: "array",
+            items: { type: "string" },
+            description: "Optional canonical lowercase entity slugs (up to 16) for 1-hop entity graph recall.",
+          },
+          evidence: {
+            type: "array",
+            items: {
+              type: "object",
+              properties: {
+                session: { type: "string" },
+                date: { type: "string" },
+                turn: { type: "number" },
+              },
+              required: ["session", "date"],
+            },
+            description: "Optional provenance evidence entries (up to 10).",
+          },
+          supersedes: {
+            type: "array",
+            items: { type: "string" },
+            description: "Optional keys/refs of superseded memory cards (up to 8).",
           },
           commitMessage: { type: "string" },
         },
@@ -553,6 +584,10 @@ export function registerMemoryMcpTools(ctx: HubContext): void {
         ...(args.triggers !== undefined ? { triggers: args.triggers } : {}),
         ...(args.pathGlobs !== undefined ? { pathGlobs: args.pathGlobs } : {}),
         ...(args.stageTags !== undefined ? { stageTags: args.stageTags } : {}),
+        ...(typeof args.confidence === "number" ? { confidence: args.confidence } : {}),
+        ...(args.entities !== undefined ? { entities: args.entities } : {}),
+        ...(args.evidence !== undefined ? { evidence: args.evidence } : {}),
+        ...(args.supersedes !== undefined ? { supersedes: args.supersedes } : {}),
         sourceSession: toolCtx.sessionId,
         commitMessage: typeof args.commitMessage === "string" ? args.commitMessage : undefined,
       });
@@ -576,7 +611,7 @@ export function registerMemoryMcpTools(ctx: HubContext): void {
           projectId: { type: "string" },
           packId: { type: "string" },
           botId: { type: "string" },
-          category: { type: "string", enum: ["preference", "env", "map", "pitfall"] },
+          category: { type: "string", enum: ["preference", "env", "map", "pitfall", "decision"] },
           key: { type: "string" },
           reason: { type: "string" },
         },
@@ -647,7 +682,7 @@ export function registerMemoryMcpTools(ctx: HubContext): void {
           projectId: { type: "string" },
           packId: { type: "string" },
           botId: { type: "string" },
-          category: { type: "string", enum: ["preference", "env", "map", "pitfall"] },
+          category: { type: "string", enum: ["preference", "env", "map", "pitfall", "decision"] },
           key: { type: "string" },
           targetKind: { type: "string", enum: ["skill", "invariant"] },
           title: { type: "string" },
@@ -706,6 +741,318 @@ export function registerMemoryMcpTools(ctx: HubContext): void {
       return ctx.services.memory.promoteCardToDraft({
         ...parsed,
         sourceSession: toolCtx.sessionId,
+      });
+    },
+  );
+
+  // ============================================================================
+  // Volatile Live State Boards (SQLite-backed, TTL-bounded, zero Git churn)
+  // ============================================================================
+
+  // L0: Read one live state board or list visible non-expired state boards
+  ctx.tools.registerTool(
+    {
+      name: "nous_state_board_read",
+      description:
+        "Read a volatile TTL-bounded Live State Board (active release tracker, in-flight ticket board, operational status) by {scope, key} or list visible active state boards. Stored in SQLite (zero Git churn).",
+      level: "L0",
+      group: "core",
+      inputSchema: {
+        type: "object",
+        properties: {
+          scope: { type: "string", enum: ["global", "project", "pack", "bot", "all"] },
+          scopeId: { type: "string" },
+          projectId: { type: "string" },
+          packId: { type: "string" },
+          botId: { type: "string" },
+          key: { type: "string" },
+          includeExpired: { type: "boolean" },
+        },
+      },
+    },
+    async (args, toolCtx) => {
+      const callerSess = ctx.orchestrator.getSession(toolCtx.sessionId);
+      if (!callerSess) {
+        throw new Error(`SESSION_NOT_FOUND: ${toolCtx.sessionId}`);
+      }
+      const callerBot = ctx.orchestrator.getBot(callerSess.botId);
+      const callerProjectId = callerSess.projectId ?? callerBot?.defaultProjectId ?? null;
+      const callerPackSlugs = [
+        ...new Set(
+          (callerBot?.skillPacks ?? [])
+            .map((p) => p.trim())
+            .filter(Boolean)
+            .map((p) => toBotSlug(p)),
+        ),
+      ];
+      const callerPackSet = new Set(callerPackSlugs);
+      const isL0 =
+        toolCtx.permissionLevel === "L0" ||
+        ctx.orchestrator.isReadOnlyOrNonOwnerSession(toolCtx.sessionId);
+
+      const rawScope = typeof args.scope === "string" ? args.scope.trim() : "";
+      const rawScopeId = typeof args.scopeId === "string" ? args.scopeId.trim() : "";
+      const rawProjectId = typeof args.projectId === "string" ? args.projectId.trim() : "";
+      const rawPackId = typeof args.packId === "string" ? args.packId.trim() : "";
+      const rawBotId = typeof args.botId === "string" ? args.botId.trim() : "";
+      const rawKey = typeof args.key === "string" ? args.key.trim() : "";
+      const includeExpired = args.includeExpired === true;
+
+      const enforceL0BoardGuard = (
+        targetScope: string,
+        reqProjectId?: string,
+        reqBotId?: string,
+        reqPackId?: string,
+      ) => {
+        if (!isL0) return;
+        if (reqBotId) {
+          const resolvedBot = ctx.orchestrator.getBotByNameOrId(reqBotId);
+          if (!resolvedBot || resolvedBot.id !== callerSess.botId) {
+            throw new Error(
+              `FORBIDDEN_BY_L0_POLICY: Cross-bot state board read (botId="${reqBotId}") is blocked in L0 read-only sessions.`,
+            );
+          }
+        }
+        if (reqProjectId) {
+          if (!callerProjectId) {
+            throw new Error(
+              `FORBIDDEN_BY_L0_POLICY: Unbound L0 session cannot read project state board (projectId="${reqProjectId}").`,
+            );
+          }
+          const resolvedReq = ctx.services.memory.resolveProjectScope(reqProjectId, {
+            requireKnownProject: false,
+          });
+          const resolvedCaller = ctx.services.memory.resolveProjectScope(callerProjectId, {
+            requireKnownProject: false,
+          });
+          if (resolvedReq.slug !== resolvedCaller.slug) {
+            throw new Error(
+              `FORBIDDEN_BY_L0_POLICY: Cross-project state board read (projectId="${reqProjectId}") is blocked in L0 read-only sessions.`,
+            );
+          }
+        }
+        if (reqPackId) {
+          if (!callerPackSet.has(toBotSlug(reqPackId))) {
+            throw new Error(
+              `FORBIDDEN_BY_L0_POLICY: Unsubscribed pack state board read (packId="${reqPackId}") is blocked in L0 read-only sessions.`,
+            );
+          }
+        }
+        if (targetScope === "project" && !callerProjectId) {
+          throw new Error(
+            "FORBIDDEN_BY_L0_POLICY: Unbound L0 session cannot query project state boards.",
+          );
+        }
+        if (targetScope === "pack" && callerPackSlugs.length === 0) {
+          throw new Error(
+            "FORBIDDEN_BY_L0_POLICY: Session Bot has no subscribed skillPacks for pack state boards.",
+          );
+        }
+      };
+
+      if (rawKey) {
+        if (!rawScope || rawScope === "all") {
+          throw new Error(
+            'VALIDATION_ERROR: scope ("global" | "project" | "pack" | "bot") is required when reading a specific state board key.',
+          );
+        }
+        const scope = MemoryCardScopeSchema.parse(rawScope);
+        const effProject =
+          scope === "project" ? (rawProjectId || rawScopeId || callerProjectId || undefined) : undefined;
+        const effBot =
+          scope === "bot" ? (rawBotId || rawScopeId || callerSess.botId) : undefined;
+        const effPack =
+          scope === "pack"
+            ? (rawPackId || rawScopeId || (callerPackSlugs.length === 1 ? callerPackSlugs[0] : undefined))
+            : undefined;
+        enforceL0BoardGuard(scope, effProject, effBot, effPack);
+        const board = ctx.services.stateBoards.getBoard({
+          scope,
+          projectId: effProject,
+          packId: effPack,
+          botId: effBot,
+          key: rawKey,
+          includeExpired,
+        });
+        return board ? { found: true, board } : { found: false };
+      }
+
+      const listScope: "all" | MemoryCardScope =
+        rawScope === "global" ||
+        rawScope === "project" ||
+        rawScope === "pack" ||
+        rawScope === "bot" ||
+        rawScope === "all"
+          ? rawScope
+          : "all";
+
+      if (isL0) {
+        enforceL0BoardGuard(
+          listScope,
+          rawProjectId || (listScope === "project" ? rawScopeId || undefined : undefined),
+          rawBotId || (listScope === "bot" ? rawScopeId || undefined : undefined),
+          rawPackId || (listScope === "pack" ? rawScopeId || undefined : undefined),
+        );
+        const visible = ctx.services.stateBoards
+          .listVisibleBoardsForSession(callerSess)
+          .filter((b) => listScope === "all" || b.scope === listScope);
+        return { scope: listScope, boards: visible };
+      }
+
+      const effProject =
+        rawProjectId || (listScope === "project" ? (rawScopeId || callerProjectId || undefined) : undefined);
+      const effBot =
+        rawBotId || (listScope === "bot" ? (rawScopeId || callerSess.botId) : undefined);
+      const effPack =
+        rawPackId || (listScope === "pack" ? (rawScopeId || undefined) : undefined);
+
+      const listed = ctx.services.stateBoards.listBoards({
+        scope: listScope,
+        projectId: effProject,
+        packId: effPack,
+        botId: effBot,
+        includeExpired,
+      });
+      return { scope: listScope, boards: listed.boards };
+    },
+  );
+
+  // L1: Upsert volatile Live State Board (hard-blocked for L0 / non-owner)
+  ctx.tools.registerTool(
+    {
+      name: "nous_state_board_upsert",
+      description:
+        "Create or update a volatile TTL-bounded Live State Board (summary <= 160 chars, content <= 4096 bytes, default TTL 14 days, zero secrets). Use instead of durable memory cards for active release boards or rapidly changing status trackers.",
+      level: "L1",
+      group: "core",
+      inputSchema: {
+        type: "object",
+        properties: {
+          scope: { type: "string", enum: ["global", "project", "pack", "bot"] },
+          scopeId: { type: "string" },
+          projectId: { type: "string" },
+          packId: { type: "string" },
+          botId: { type: "string" },
+          key: { type: "string" },
+          summary: { type: "string" },
+          content: { type: "string" },
+          ttlDays: { type: "number" },
+        },
+        required: ["scope", "key", "summary", "content"],
+      },
+    },
+    async (args, toolCtx) => {
+      assertNotL0OrNonOwner(
+        ctx,
+        "nous_state_board_upsert",
+        toolCtx.sessionId,
+        toolCtx.permissionLevel,
+      );
+      const callerSess = ctx.orchestrator.getSession(toolCtx.sessionId);
+      if (!callerSess) {
+        throw new Error(`SESSION_NOT_FOUND: ${toolCtx.sessionId}`);
+      }
+      const callerBot = ctx.orchestrator.getBot(callerSess.botId);
+      const callerProjectId = callerSess.projectId ?? callerBot?.defaultProjectId ?? undefined;
+      const callerDefaultPackId =
+        callerBot?.skillPacks?.length === 1 ? callerBot.skillPacks[0] : undefined;
+
+      const scope = MemoryCardScopeSchema.parse(args.scope);
+      const explicitScopeId =
+        typeof args.scopeId === "string" && args.scopeId.trim() ? args.scopeId.trim() : undefined;
+      const explicitProjectId =
+        typeof args.projectId === "string" && args.projectId.trim()
+          ? args.projectId.trim()
+          : undefined;
+      const explicitPackId =
+        typeof args.packId === "string" && args.packId.trim() ? args.packId.trim() : undefined;
+      const explicitBotId =
+        typeof args.botId === "string" && args.botId.trim() ? args.botId.trim() : undefined;
+
+      const parsed = LiveStateBoardUpsertInputSchema.parse({
+        scope,
+        ...(scope === "project"
+          ? { projectId: explicitProjectId ?? explicitScopeId ?? callerProjectId }
+          : {}),
+        ...(scope === "pack"
+          ? { packId: explicitPackId ?? explicitScopeId ?? callerDefaultPackId }
+          : {}),
+        ...(scope === "bot"
+          ? { botId: explicitBotId ?? explicitScopeId ?? callerSess.botId }
+          : {}),
+        key: args.key,
+        summary: args.summary,
+        content: args.content,
+        ttlDays:
+          typeof args.ttlDays === "number" ? args.ttlDays : LIVE_STATE_BOARD_DEFAULT_TTL_DAYS,
+        sourceSession: toolCtx.sessionId,
+      });
+
+      const board = ctx.services.stateBoards.upsertBoard(parsed);
+      return { board };
+    },
+  );
+
+  // L1: Delete volatile Live State Board (hard-blocked for L0 / non-owner)
+  ctx.tools.registerTool(
+    {
+      name: "nous_state_board_delete",
+      description: "Delete a volatile Live State Board by scope and key.",
+      level: "L1",
+      group: "core",
+      inputSchema: {
+        type: "object",
+        properties: {
+          scope: { type: "string", enum: ["global", "project", "pack", "bot"] },
+          scopeId: { type: "string" },
+          projectId: { type: "string" },
+          packId: { type: "string" },
+          botId: { type: "string" },
+          key: { type: "string" },
+        },
+        required: ["scope", "key"],
+      },
+    },
+    async (args, toolCtx) => {
+      assertNotL0OrNonOwner(
+        ctx,
+        "nous_state_board_delete",
+        toolCtx.sessionId,
+        toolCtx.permissionLevel,
+      );
+      const callerSess = ctx.orchestrator.getSession(toolCtx.sessionId);
+      if (!callerSess) {
+        throw new Error(`SESSION_NOT_FOUND: ${toolCtx.sessionId}`);
+      }
+      const callerBot = ctx.orchestrator.getBot(callerSess.botId);
+      const callerProjectId = callerSess.projectId ?? callerBot?.defaultProjectId ?? undefined;
+      const callerDefaultPackId =
+        callerBot?.skillPacks?.length === 1 ? callerBot.skillPacks[0] : undefined;
+
+      const scope = MemoryCardScopeSchema.parse(args.scope);
+      const explicitScopeId =
+        typeof args.scopeId === "string" && args.scopeId.trim() ? args.scopeId.trim() : undefined;
+      const explicitProjectId =
+        typeof args.projectId === "string" && args.projectId.trim()
+          ? args.projectId.trim()
+          : undefined;
+      const explicitPackId =
+        typeof args.packId === "string" && args.packId.trim() ? args.packId.trim() : undefined;
+      const explicitBotId =
+        typeof args.botId === "string" && args.botId.trim() ? args.botId.trim() : undefined;
+
+      return ctx.services.stateBoards.deleteBoard({
+        scope,
+        ...(scope === "project"
+          ? { projectId: explicitProjectId ?? explicitScopeId ?? callerProjectId }
+          : {}),
+        ...(scope === "pack"
+          ? { packId: explicitPackId ?? explicitScopeId ?? callerDefaultPackId }
+          : {}),
+        ...(scope === "bot"
+          ? { botId: explicitBotId ?? explicitScopeId ?? callerSess.botId }
+          : {}),
+        key: String(args.key ?? "").trim(),
       });
     },
   );

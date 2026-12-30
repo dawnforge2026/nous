@@ -29,8 +29,9 @@ import { applyMigrationV38 } from "./migrations/v38-workflow-runs.js";
 import { applyMigrationV39 } from "./migrations/v39-workflow-v2.js";
 import { applyMigrationV40 } from "./migrations/v40-project-worktree-pool.js";
 import { applyMigrationV41 } from "./migrations/v41-memory-pack-scope.js";
+import { applyMigrationV42 } from "./migrations/v42-knowledge-v2-index-boards-seeds.js";
 
-export const SCHEMA_VERSION = 41;
+export const SCHEMA_VERSION = 42;
 
 export const CORE_SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -936,6 +937,8 @@ export class CoreDatabase {
     applyMigrationV40(this.db);
     // Idempotent v41 migration: Knowledge & Memory OS v2 pack scope support in memory_card_stats
     applyMigrationV41(this.db);
+    // Idempotent v42 migration: Knowledge & Memory OS v2 Phase 2 (hybrid index, embeddings, live state boards, skill seeds, decision category)
+    applyMigrationV42(this.db);
 
     this.db
       .prepare("INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('schema_version', ?)")

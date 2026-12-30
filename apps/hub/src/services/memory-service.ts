@@ -8,10 +8,12 @@ import {
   assertNoSecrets,
   assertSafeMemoryScopeSlug,
   buildMemoryPromoteDraftContent,
+  findSimilarMemoryCards,
   KnowledgeGuardError,
   toBotSlug,
   toProjectSlug,
   type SelectedMemoryCardMatch,
+  type SimilarMemoryCardWarning,
 } from "@nous/knowledge";
 import type {
   KnowledgeMemoryDiagnostics,
@@ -332,8 +334,27 @@ export class MemoryService implements MemoryServiceFacade {
 
   public async upsertCard(
     input: MemoryCardUpsertInput,
-  ): Promise<{ card: MemoryCardDetail; commitOid: string }> {
+  ): Promise<{
+    card: MemoryCardDetail;
+    commitOid: string;
+    similarCards?: SimilarMemoryCardWarning[];
+  }> {
     const scopeSlug = this.resolveScopeSlugForLocation(input, { requireKnown: true });
+
+    // Compute duplicate/contradiction similarity hints against peer cards in the same scope & category
+    const peerCards = this.ctx.knowledge.memory.listCards({
+      scope: input.scope,
+      ...(input.scope === "project" ? { projectSlug: scopeSlug } : {}),
+      ...(input.scope === "pack" ? { packSlug: scopeSlug } : {}),
+      ...(input.scope === "bot" ? { botSlug: scopeSlug } : {}),
+      category: input.category,
+      includeExpired: false,
+    });
+    const similarCards = findSimilarMemoryCards(
+      { key: input.key, summary: input.summary, content: input.content },
+      peerCards,
+    );
+
     const result = await this.ctx.knowledge.memory.upsertCard({
       scope: input.scope,
       scopeSlug,
@@ -348,13 +369,68 @@ export class MemoryService implements MemoryServiceFacade {
       triggers: input.triggers,
       pathGlobs: input.pathGlobs,
       stageTags: input.stageTags,
+      confidence: input.confidence,
+      entities: input.entities,
+      evidence: input.evidence,
+      supersedes: input.supersedes,
       commitMessage: input.commitMessage,
     });
+
+    try {
+      this.ctx.services.knowledgeIndex?.syncMemoryCardsNow();
+    } catch {
+      // Incremental index sync is best-effort
+    }
 
     const lookups = this.buildRegistryLookups();
     return {
       card: this.enrichCard(result.card, lookups),
       commitOid: result.commitOid,
+      ...(similarCards.length > 0 ? { similarCards } : {}),
+    };
+  }
+
+  public async corroborateCard(opts: {
+    scope: MemoryCardScope;
+    category: MemoryCardCategory;
+    key: string;
+    projectId?: string;
+    packId?: string;
+    botId?: string;
+    sessionId: string;
+    turnIndex?: number;
+    date?: string;
+  }): Promise<{
+    card: MemoryCardDetail;
+    commitOid: string;
+    changed: boolean;
+    previousConfidence: number;
+    confidence: number;
+  }> {
+    const scopeSlug = this.resolveScopeSlugForLocation(opts, { requireKnown: false });
+    const res = await this.ctx.knowledge.memory.corroborateCard({
+      scope: opts.scope,
+      scopeSlug,
+      category: opts.category,
+      key: opts.key,
+      sessionId: opts.sessionId,
+      turnIndex: opts.turnIndex,
+      date: opts.date,
+    });
+
+    try {
+      this.ctx.services.knowledgeIndex?.syncMemoryCardsNow();
+    } catch {
+      // Incremental index sync is best-effort
+    }
+
+    const lookups = this.buildRegistryLookups();
+    return {
+      card: this.enrichCard(res.card, lookups),
+      commitOid: res.commitOid,
+      changed: res.changed,
+      previousConfidence: res.previousConfidence,
+      confidence: res.confidence,
     };
   }
 
@@ -450,6 +526,11 @@ export class MemoryService implements MemoryServiceFacade {
       category: opts.category,
       key: opts.key,
     });
+    try {
+      this.ctx.services.knowledgeIndex?.syncMemoryCardsNow();
+    } catch {
+      // Incremental index sync is best-effort
+    }
     return res;
   }
 

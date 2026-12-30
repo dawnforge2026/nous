@@ -287,6 +287,29 @@ describe("Wave 2A: Diff-First Background Memory Consolidator, Nightly GC & Telem
         durationMs: 120,
       },
     });
+    hub.orchestrator.ingestTurnEvent({
+      sessionId: sErr.id,
+      runId: rErr.runId,
+      generation: rErr.generation,
+      event: {
+        type: "tool_start",
+        callId: "c2",
+        name: "bash",
+        input: { cmd: "pnpm build" },
+      },
+    });
+    hub.orchestrator.ingestTurnEvent({
+      sessionId: sErr.id,
+      runId: rErr.runId,
+      generation: rErr.generation,
+      event: {
+        type: "tool_end",
+        callId: "c2",
+        isError: false,
+        output: "Build succeeded",
+        durationMs: 90,
+      },
+    });
     expect(
       consolidator.evaluateTurnTrigger({
         sessionId: sErr.id,
@@ -338,7 +361,8 @@ describe("Wave 2A: Diff-First Background Memory Consolidator, Nightly GC & Telem
       }),
     ).toEqual({ shouldTrigger: false, skipReason: "low_signal_turn" });
 
-    // 5. Deep turn (>= 6 tool calls) & rollover brief trigger `rollover_or_deep_turn`
+    // 5. Phase 2 Signal-Gated Pre-Gate: 6 pure read_file calls are low-signal (score 0 < 3),
+    //    whereas rollover brief triggers `rollover_or_deep_turn` (score +3 >= 3)
     const sDeep = hub.orchestrator.createSession({
       botId: bot.id,
       nodeId: "node-alpha",
@@ -349,7 +373,7 @@ describe("Wave 2A: Diff-First Background Memory Consolidator, Nightly GC & Telem
       requestId: "req-deep-1",
       sessionId: sDeep.id,
       cwd: dir,
-      userPrompt: "Refactor the module",
+      userPrompt: "Inspect the module",
     });
     for (let i = 1; i <= 6; i++) {
       hub.orchestrator.ingestTurnEvent({
@@ -368,9 +392,9 @@ describe("Wave 2A: Diff-First Background Memory Consolidator, Nightly GC & Telem
       consolidator.evaluateTurnTrigger({
         sessionId: sDeep.id,
         turnIndex: rDeep.turnIndex,
-        finalText: "Refactored all 6 files.",
+        finalText: "Inspected all 6 files.",
       }),
-    ).toEqual({ shouldTrigger: true, reason: "rollover_or_deep_turn" });
+    ).toEqual({ shouldTrigger: false, skipReason: "low_signal_turn" });
 
     expect(
       consolidator.evaluateTurnTrigger({
@@ -709,6 +733,9 @@ describe("Wave 2A: Diff-First Background Memory Consolidator, Nightly GC & Telem
       opsByType: {
         upsert: 1,
         update: 1,
+        corroborate: 0,
+        upsert_state_board: 0,
+        emit_skill_seed: 0,
         delete: 1,
         propose_promote: 1,
       },

@@ -134,8 +134,17 @@ import {
   scanFederationOutboundDlp,
 } from "./services/federation.js";
 import { KnowledgeService } from "./services/knowledge-service.js";
+import {
+  KnowledgeIndexService,
+  type HybridKnowledgeSearchHit,
+  type HybridSearchOptions,
+  type KnowledgeEmbeddingRefreshStats,
+  type KnowledgeIndexSyncStats,
+} from "./services/knowledge-index-service.js";
+import { StateBoardService } from "./services/state-board-service.js";
 import { LifecycleService } from "./services/lifecycle-service.js";
 import {
+  classifyConsolidatorToolCategory,
   ConsolidatorPlanSchema,
   deriveConsolidationDetailStatus,
   detectPolicyDenialSelfBanOp,
@@ -149,6 +158,7 @@ import {
   type MemoryConsolidationSummary,
   type MemoryConsolidationTriggerReason,
   type MemoryGcResult,
+  type TurnSignalScoreResult,
   type TurnTriggerEvaluation,
 } from "./services/memory-consolidator.js";
 import { MemoryService } from "./services/memory-service.js";
@@ -279,13 +289,16 @@ export {
   isWildcardBindHost,
   MAX_BROWSER_VIEWERS_PER_PROFILE,
   MAX_LEASES_PER_SESSION,
+  classifyConsolidatorToolCategory,
   ConsolidatorPlanSchema,
   deriveConsolidationDetailStatus,
   detectPolicyDenialSelfBanOp,
+  KnowledgeIndexService,
   matchesUserMemoryOrCorrectionCue,
   MemoryConsolidatorService,
   MemoryService,
   parseConsolidationPlanText,
+  StateBoardService,
   MobilePushService,
   NodeHttp2ApnsProvider,
   NodeNotConnectedError,
@@ -310,12 +323,17 @@ export {
   type EnrichedBrowserTakeover,
   type EnrichedMemoryConsolidationRun,
   type EnrichedSkillDraft,
+  type HybridKnowledgeSearchHit,
+  type HybridSearchOptions,
+  type KnowledgeEmbeddingRefreshStats,
+  type KnowledgeIndexSyncStats,
   type MemoryConsolidationDetailStatus,
   type MemoryConsolidationOpExecutionResult,
   type MemoryConsolidationsListResponse,
   type MemoryConsolidationSummary,
   type MemoryConsolidationTriggerReason,
   type MemoryGcResult,
+  type TurnSignalScoreResult,
   type TurnTriggerEvaluation,
   type FederationDelegateResult,
   type FederationLivenessReconcileSummary,
@@ -1084,6 +1102,12 @@ export class HubServer {
     services.decisions = new DecisionService(this.ctx);
     services.knowledge = new KnowledgeService(this.ctx);
     services.memory = new MemoryService(this.ctx);
+    services.stateBoards = new StateBoardService(this.ctx);
+    services.knowledgeIndex = new KnowledgeIndexService(this.ctx, {
+      searchConfig: opts.knowledgeSearch,
+      fetchImpl: opts.knowledgeEmbeddingFetch,
+      credentials: opts.knowledgeEmbeddingCredentials ?? opts.federationPeerCredentials,
+    });
     services.contextCompiler = new ContextCompilerService(this.ctx);
     services.memoryConsolidator = new MemoryConsolidatorService(this.ctx, {
       config: opts.memoryConsolidator,
@@ -1613,6 +1637,11 @@ export class HubServer {
     }
 
     this.startedAt = Date.now();
+    try {
+      this.ctx.services.knowledgeIndex.syncNow({ includeExternalSkills: false });
+    } catch {
+      // Initial managed knowledge index sync is non-fatal on startup
+    }
     this.ctx.services.lifecycle.startStartupReconcileTimer();
     this.ctx.services.federation.startLivenessReconciler();
     this.ctx.services.memoryConsolidator.startGcScheduler();
@@ -1651,6 +1680,7 @@ export class HubServer {
     this.ctx.services.lifecycle.stopTimers();
     this.ctx.services.federation.stopLivenessReconciler();
     this.ctx.services.memoryConsolidator.stopGcScheduler();
+    this.ctx.services.knowledgeIndex.dispose();
     this.cron.stop();
     void this.outbox.stop();
     this.unsubscribeHookBus();

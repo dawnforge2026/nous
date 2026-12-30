@@ -121,10 +121,12 @@ import {
 import {
   MemoryStore,
   toProjectSlug,
+  type MemoryCardCorroborateParams,
   type MemoryCardDeleteParams,
   type MemoryCardListFilter,
   type MemoryCardLocation,
   type MemoryCardUpsertParams,
+  type MemoryCorroborateResult,
   type MemoryDeleteResult,
   type MemoryUpsertResult,
 } from "./memory-store.js";
@@ -474,6 +476,102 @@ export class KnowledgeRegistry {
 
   public upsertMemoryCard(params: MemoryCardUpsertParams): Promise<MemoryUpsertResult> {
     return this.memory.upsertCard(params);
+  }
+
+  public corroborateMemoryCard(params: MemoryCardCorroborateParams): Promise<MemoryCorroborateResult> {
+    return this.memory.corroborateCard(params);
+  }
+
+  public listAllIndexableKnowledgeEntries(opts?: { includeExternalSkills?: boolean }): {
+    memoryCards: MemoryCardDetail[];
+    skills: Array<{
+      scope: "global" | "bot" | "external";
+      scopeId: string;
+      entry: SkillIndexEntry;
+      loaded: LoadedSkill | null;
+    }>;
+    invariants: Array<{
+      scope: "global" | "bot";
+      scopeId: string;
+      entry: InvariantEntry;
+    }>;
+  } {
+    const includeExternalSkills = opts?.includeExternalSkills !== false;
+    const memoryCards = this.memoryEnabled
+      ? this.memory.listCards({ scope: "all", includeExpired: false })
+      : [];
+
+    const skills: Array<{
+      scope: "global" | "bot" | "external";
+      scopeId: string;
+      entry: SkillIndexEntry;
+      loaded: LoadedSkill | null;
+    }> = [];
+    const seenSkillKey = new Set<string>();
+
+    const pushManagedGlobalDir = (dirAbs: string, relPrefix: string) => {
+      for (const entry of listSkillsInDir(dirAbs, "global", relPrefix)) {
+        const k = `global::${entry.name}`;
+        if (seenSkillKey.has(k)) continue;
+        seenSkillKey.add(k);
+        const loaded = this.loadSkill(entry.name, undefined);
+        skills.push({ scope: "global", scopeId: "", entry, loaded });
+      }
+    };
+
+    if (includeExternalSkills) {
+      for (const entry of this.listSkillIndex(undefined)) {
+        const scope: "global" | "external" = entry.source === "external" ? "external" : "global";
+        const k = `${scope}::${entry.name}`;
+        if (seenSkillKey.has(k)) continue;
+        seenSkillKey.add(k);
+        // Only read full SKILL.md bodies for managed repo skills; external skills (which may contain
+        // thousands of third-party files in ~/.agents/skills) are indexed via lightweight metadata
+        // so Hub startup sync stays fast (< 15ms).
+        const loaded = scope === "external" ? null : this.loadSkill(entry.name, undefined);
+        skills.push({ scope, scopeId: "", entry, loaded });
+      }
+    } else {
+      pushManagedGlobalDir(join(this.rootDir, "global", "skills"), "global/skills");
+      pushManagedGlobalDir(join(this.rootDir, "skills"), "skills");
+    }
+
+    const invariants: Array<{
+      scope: "global" | "bot";
+      scopeId: string;
+      entry: InvariantEntry;
+    }> = [];
+    const globalInvIds = new Set<string>();
+    for (const inv of this.readInvariants(undefined).entries) {
+      globalInvIds.add(inv.id);
+      invariants.push({ scope: "global", scopeId: "", entry: inv });
+    }
+
+    const botsRoot = join(this.rootDir, "bots");
+    const botsStat = safeLstat(botsRoot);
+    if (botsStat && !botsStat.isSymbolicLink() && botsStat.isDirectory()) {
+      for (const ent of readdirSync(botsRoot, { withFileTypes: true }).sort((a, b) =>
+        a.name.localeCompare(b.name),
+      )) {
+        if (ent.name.startsWith(".") || !SAFE_BOT_SLUG_RE.test(ent.name)) continue;
+        const botSlug = ent.name;
+        const botTarget: BotKnowledgeTarget = { slug: botSlug };
+        const botSkillsDir = join(botsRoot, botSlug, "skills");
+        for (const entry of listSkillsInDir(botSkillsDir, "bot", `bots/${botSlug}/skills`)) {
+          const k = `bot:${botSlug}:${entry.name}`;
+          if (seenSkillKey.has(k)) continue;
+          seenSkillKey.add(k);
+          const loaded = this.loadSkill(entry.name, botTarget);
+          skills.push({ scope: "bot", scopeId: botSlug, entry, loaded });
+        }
+        for (const inv of this.readInvariants(botTarget).entries) {
+          if (globalInvIds.has(inv.id)) continue;
+          invariants.push({ scope: "bot", scopeId: botSlug, entry: inv });
+        }
+      }
+    }
+
+    return { memoryCards, skills, invariants };
   }
 
   public deleteMemoryCard(params: MemoryCardDeleteParams): Promise<MemoryDeleteResult> {

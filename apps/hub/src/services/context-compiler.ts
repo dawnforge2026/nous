@@ -15,6 +15,7 @@ import {
 } from "@nous/knowledge";
 import {
   compileSafeRegex,
+  type LiveStateBoard,
   type MemoryCardCategory,
   type MemoryCardDetail,
   type MemoryCardScope,
@@ -31,6 +32,7 @@ export const PRE_RUN_WORKTREE_MAX_CHANGED_FILES = 10;
 export const PER_TURN_RECALL_MAX_BYTES = 2560;
 export const PER_TURN_RECALL_MAX_MEMORIES = 3;
 export const PER_TURN_RECALL_MAX_SKILLS = 2;
+export const PER_TURN_STATE_BOARDS_MAX_BYTES = 512;
 export const PER_TURN_SKILL_INLINE_MAX_BYTES = 1200;
 export const PITFALL_HINTS_MAX_BYTES = 1024;
 export const PITFALL_HINTS_MAX_PENDING = 5;
@@ -73,6 +75,7 @@ export interface CompiledPerTurnRecall {
   byteSize: number;
   recalledMemories: RecalledMemoryEntry[];
   recommendedSkills: RecommendedSkillEntry[];
+  recalledStateBoards?: LiveStateBoard[];
 }
 
 export interface InterceptedPitfallHint {
@@ -924,6 +927,61 @@ export class ContextCompilerService {
     return `${open}${blocks.join("\n")}${close}`;
   }
 
+  private renderStateBoardsSection(
+    boards: readonly LiveStateBoard[],
+    maxBytes: number,
+  ): string {
+    if (boards.length === 0 || maxBytes < 64) return "";
+    const open = "<live_state_boards>\n";
+    const close = "\n</live_state_boards>";
+    const innerBudget = maxBytes - Buffer.byteLength(open + close, "utf-8");
+    if (innerBudget <= 32) return "";
+
+    const blocks: string[] = [];
+    let used = 0;
+
+    for (const b of boards) {
+      const scopeRef = b.scope === "global" ? "global" : `${b.scope}:${b.scopeId}`;
+      const safeSummary = redactAllSecrets(b.summary);
+      const header = `- [${scopeRef}/${b.key}] ${safeSummary}`;
+      const sep = blocks.length > 0 ? 1 : 0;
+      const remaining = innerBudget - used - sep;
+      if (remaining <= 16) break;
+
+      const headerBytes = Buffer.byteLength(header, "utf-8");
+      if (headerBytes > remaining) {
+        if (blocks.length === 0) {
+          blocks.push(clipTextBlock(header, remaining));
+        }
+        break;
+      }
+
+      const safeBody = redactAllSecrets(b.content.replace(/\s+/g, " ").trim());
+      const bodyRoom = Math.min(180, remaining - headerBytes - 3);
+      let entry = header;
+      if (safeBody && bodyRoom > 24 && safeBody.toLowerCase() !== safeSummary.toLowerCase()) {
+        const snippet = clipTextBlock(safeBody, bodyRoom);
+        if (snippet) {
+          entry = `${header}\n  ${snippet}`;
+        }
+      }
+
+      const entryBytes = Buffer.byteLength(entry, "utf-8") + sep;
+      if (used + entryBytes <= innerBudget) {
+        blocks.push(entry);
+        used += entryBytes;
+      } else if (used + headerBytes + sep <= innerBudget) {
+        blocks.push(header);
+        used += headerBytes + sep;
+      } else {
+        break;
+      }
+    }
+
+    if (blocks.length === 0) return "";
+    return `${open}${blocks.join("\n")}${close}`;
+  }
+
   /**
    * Pure 0-LLM, < 15ms per-turn JIT active recall & skill auto-router running for ALL
    * non-ephemeral sessions (root AND child) on EVERY turn (Turn 1 and Turn 2+).
@@ -966,6 +1024,27 @@ export class ContextCompilerService {
     const targetPaths = [...targetPathSet];
 
     // 1. Memory Auto-Recall (Top-3 high-confidence cards)
+    const botTarget = this.ctx.services.knowledge.resolveSessionBotTarget(session.id);
+    const hybridHits = this.ctx.services.knowledgeIndex
+      ? this.ctx.services.knowledgeIndex.hybridSearchSync(queryText, botTarget, {
+          limit: 30,
+          docKinds: ["memory", "skill", "skill_ref"],
+        })
+      : [];
+    const hybridMemScoreByChunkId = new Map<string, { score: number; reasons: string[] }>();
+    const hybridSkillHitByName = new Map<string, (typeof hybridHits)[number]>();
+    for (const hit of hybridHits) {
+      if (hit.kind === "memory" && hit.chunkId) {
+        const sigReasons: string[] = [];
+        if (hit.signals?.vectorRank !== undefined) sigReasons.push("vector");
+        if (hit.signals?.entityRank !== undefined) sigReasons.push("entity");
+        if (hit.signals?.aliasExpanded) sigReasons.push("alias");
+        hybridMemScoreByChunkId.set(hit.chunkId, { score: hit.score, reasons: sigReasons });
+      } else if (hit.kind === "skill") {
+        hybridSkillHitByName.set(hit.name, hit);
+      }
+    }
+
     const visibleCards = this.listVisibleMemoryCardsForSession(session);
     const candidateCards: Array<{ card: MemoryCardDetail; cardKey: string }> = [];
     for (const card of visibleCards) {
@@ -1017,6 +1096,22 @@ export class ContextCompilerService {
         const reasons: string[] = [];
         if (score >= 2.0) {
           reasons.push("bm25");
+        }
+
+        // Hybrid RRF boost (alias expansion + entity 1-hop graph + cached vector cosine)
+        const chunkId = `mem:${card.scope}:${card.scopeId ?? ""}:${card.category}:${card.key}`;
+        const hybridMem = hybridMemScoreByChunkId.get(chunkId);
+        if (hybridMem && hybridMem.score > 0) {
+          const hybridContribution = Math.min(8.0, hybridMem.score * 0.45);
+          if (score < hybridContribution) {
+            score = hybridContribution;
+          } else {
+            score += Math.min(3.0, hybridMem.score * 0.15);
+          }
+          for (const r of hybridMem.reasons) {
+            if (!reasons.includes(r)) reasons.push(r);
+          }
+          if (reasons.length === 0) reasons.push("hybrid");
         }
 
         // Trigger keywords
@@ -1131,7 +1226,6 @@ export class ContextCompilerService {
     }
 
     // 2. Skill Auto-Router (Top-1..2 high-confidence L3 skills)
-    const botTarget = this.ctx.services.knowledge.resolveSessionBotTarget(session.id);
     const visibleSkills: SkillIndexEntry[] = this.ctx.knowledge.listSkillIndex(botTarget);
     const recommendedSkills: RecommendedSkillEntry[] = [];
     const inlineSkillBodies = new Map<string, string>();
@@ -1164,7 +1258,11 @@ export class ContextCompilerService {
         }
 
         const bm25Hit = bm25BySkill.get(entry.name);
-        let score = bm25Hit?.score ?? 0;
+        const hybridSkillHit = hybridSkillHitByName.get(entry.name);
+        let score = Math.max(
+          bm25Hit?.score ?? 0,
+          hybridSkillHit ? Math.min(7.5, hybridSkillHit.score * 0.4) : 0,
+        );
         const reasonParts: string[] = [];
         let hasExplicitTrigger = false;
 
@@ -1270,14 +1368,36 @@ export class ContextCompilerService {
       }
     }
 
-    if (recalledMemories.length === 0 && recommendedSkills.length === 0) {
-      return { xml: "", byteSize: 0, recalledMemories: [], recommendedSkills: [] };
+    // 2.5 Matching non-expired Live State Boards (reserved <= 512B slice, never touches Git memory!)
+    const recalledStateBoards = this.ctx.services.stateBoards
+      ? this.ctx.services.stateBoards.selectRelevantBoardsForSession(session, queryText, {
+          maxBoards: 2,
+        })
+      : [];
+
+    if (
+      recalledMemories.length === 0 &&
+      recommendedSkills.length === 0 &&
+      recalledStateBoards.length === 0
+    ) {
+      return {
+        xml: "",
+        byteSize: 0,
+        recalledMemories: [],
+        recommendedSkills: [],
+        recalledStateBoards: [],
+      };
     }
 
     // 3. Budgeted section assembly (<= 2560 UTF-8 bytes) with mandatory final secret redaction
     const sections: string[] = [];
+    const boardReserve =
+      recalledStateBoards.length > 0
+        ? Math.min(PER_TURN_STATE_BOARDS_MAX_BYTES, Math.floor(totalInnerBudget * 0.22))
+        : 0;
+    const coreBudget = Math.max(128, totalInnerBudget - boardReserve);
     const hasBoth = recalledMemories.length > 0 && recommendedSkills.length > 0;
-    const memBudget = hasBoth ? Math.floor(totalInnerBudget * 0.58) : totalInnerBudget;
+    const memBudget = hasBoth ? Math.floor(coreBudget * 0.58) : coreBudget;
     const memBlock = this.renderRecalledMemoriesSection(recalledMemories, memBudget);
     let usedInner = 0;
     if (memBlock) {
@@ -1285,7 +1405,8 @@ export class ContextCompilerService {
       usedInner += Buffer.byteLength(memBlock, "utf-8");
     }
 
-    const skillRemaining = totalInnerBudget - usedInner - (sections.length > 0 ? 1 : 0);
+    const skillRemaining =
+      totalInnerBudget - boardReserve - usedInner - (sections.length > 0 ? 1 : 0);
     const skillBlock = this.renderRecommendedSkillsSection(
       recommendedSkills,
       inlineSkillBodies,
@@ -1293,10 +1414,28 @@ export class ContextCompilerService {
     );
     if (skillBlock) {
       sections.push(skillBlock);
+      usedInner += Buffer.byteLength(skillBlock, "utf-8") + (sections.length > 1 ? 1 : 0);
+    }
+
+    if (recalledStateBoards.length > 0) {
+      const boardRemaining = Math.min(
+        PER_TURN_STATE_BOARDS_MAX_BYTES,
+        totalInnerBudget - usedInner - (sections.length > 0 ? 1 : 0),
+      );
+      const boardBlock = this.renderStateBoardsSection(recalledStateBoards, boardRemaining);
+      if (boardBlock) {
+        sections.push(boardBlock);
+      }
     }
 
     if (sections.length === 0) {
-      return { xml: "", byteSize: 0, recalledMemories: [], recommendedSkills: [] };
+      return {
+        xml: "",
+        byteSize: 0,
+        recalledMemories: [],
+        recommendedSkills: [],
+        recalledStateBoards: [],
+      };
     }
 
     let innerBody = redactAllSecrets(sections.join("\n"));
@@ -1309,6 +1448,7 @@ export class ContextCompilerService {
       byteSize: Buffer.byteLength(xml, "utf-8"),
       recalledMemories,
       recommendedSkills,
+      ...(recalledStateBoards.length > 0 ? { recalledStateBoards } : {}),
     };
   }
 

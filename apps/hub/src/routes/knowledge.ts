@@ -70,7 +70,7 @@ export function registerKnowledgeRoutes(app: Hono, ctx: HubContext): void {
     return c.json(ctx.knowledge.compileTurnContext(target));
   });
 
-  app.get("/api/v1/knowledge/search", (c) => {
+  app.get("/api/v1/knowledge/search", async (c) => {
     const query = (c.req.query("q") ?? "").trim();
     const botRef = c.req.query("botId")?.trim();
     const projectId = c.req.query("projectId")?.trim() || undefined;
@@ -102,7 +102,9 @@ export function registerKnowledgeRoutes(app: Hono, ctx: HubContext): void {
             };
           })()
         : undefined;
-    const hits = query ? ctx.knowledge.searchKnowledgeIndex(query, target, { limit }) : [];
+    const hits = query
+      ? await ctx.services.knowledgeIndex.hybridSearch(query, target, { limit })
+      : [];
     return c.json({ query, hits });
   });
 
@@ -160,6 +162,7 @@ export function registerKnowledgeRoutes(app: Hono, ctx: HubContext): void {
         commitMessage: body.commitMessage,
         confirmGlobal: body.confirmGlobal,
       });
+      try { ctx.services.knowledgeIndex.syncNow(); } catch { /* best-effort */ }
       return c.json(res);
     } catch (err) {
       const mapped = handleKnowledgeError(err);
@@ -179,6 +182,7 @@ export function registerKnowledgeRoutes(app: Hono, ctx: HubContext): void {
         target: ctx.services.knowledge.botKnowledgeTarget(bot),
         confirmGlobal,
       });
+      try { ctx.services.knowledgeIndex.syncNow(); } catch { /* best-effort */ }
       return c.json(res);
     } catch (err) {
       const mapped = handleKnowledgeError(err);
@@ -210,6 +214,7 @@ export function registerKnowledgeRoutes(app: Hono, ctx: HubContext): void {
         commitMessage: body.commitMessage,
         confirmGlobal: body.confirmGlobal,
       });
+      try { ctx.services.knowledgeIndex.syncNow(); } catch { /* best-effort */ }
       return c.json(res);
     } catch (err) {
       const mapped = handleKnowledgeError(err);
@@ -223,6 +228,7 @@ export function registerKnowledgeRoutes(app: Hono, ctx: HubContext): void {
     const confirmGlobal = c.req.query("confirmGlobal") === "true";
     try {
       const res = await ctx.knowledge.deleteKnowledgeFile(filePath, { confirmGlobal });
+      try { ctx.services.knowledgeIndex.syncNow(); } catch { /* best-effort */ }
       return c.json(res);
     } catch (err) {
       const mapped = handleKnowledgeError(err);
@@ -274,6 +280,7 @@ export function registerKnowledgeRoutes(app: Hono, ctx: HubContext): void {
       const result = await ctx.knowledge.revertCommit(targetSha, {
         authorName: body.authorName,
       });
+      try { ctx.services.knowledgeIndex.syncNow(); } catch { /* best-effort */ }
       return c.json(result);
     } catch (err) {
       const mapped = handleKnowledgeError(err);
@@ -316,6 +323,7 @@ export function registerKnowledgeRoutes(app: Hono, ctx: HubContext): void {
         invariantId: body.invariantId,
         date: body.date,
       });
+      try { ctx.services.knowledgeIndex.syncNow(); } catch { /* best-effort */ }
       return c.json(result);
     } catch (err) {
       const mapped = handleKnowledgeError(err);

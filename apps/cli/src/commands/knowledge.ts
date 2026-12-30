@@ -280,6 +280,153 @@ export function registerKnowledgeCommands(ctx: CliContext): void {
       );
     });
 
+  // Volatile Live State Boards (`nous knowledge state-board list|get|set|delete`)
+  const stateBoardCmd = knowledgeCmd
+    .command("state-board")
+    .description("Manage volatile TTL-bounded Live State Boards (zero Git churn)");
+
+  stateBoardCmd
+    .command("list")
+    .description("List volatile Live State Boards")
+    .option("--scope <scope>", "Scope filter: global|project|pack|bot|all", "all")
+    .option("--scope-id <id>", "Explicit scopeId filter")
+    .option("--bot <botId>", "Filter by Bot ID or slug (for bot scope)")
+    .option("--project <projectId>", "Filter by Project ID or slug (for project scope)")
+    .option("--pack <packId>", "Filter by Skill Pack slug (for pack scope)")
+    .option("--include-expired", "Include expired state boards", false)
+    .action(async (opts) => {
+      const g = program.opts<{ json: boolean }>();
+      const qs = new URLSearchParams();
+      if (opts.scope) qs.set("scope", String(opts.scope).trim());
+      if (opts.scopeId) qs.set("scopeId", String(opts.scopeId).trim());
+      if (opts.bot) qs.set("botId", String(opts.bot).trim());
+      if (opts.project) qs.set("projectId", String(opts.project).trim());
+      if (opts.pack) qs.set("packId", String(opts.pack).trim());
+      if (opts.includeExpired) qs.set("includeExpired", "true");
+      const suffix = qs.toString() ? `?${qs.toString()}` : "";
+      printOut(await hubApi(`/api/v1/knowledge/state-boards${suffix}`), g.json);
+    });
+
+  stateBoardCmd
+    .command("get")
+    .description("Read a single Live State Board by scope and key")
+    .requiredOption("--scope <scope>", "Board scope: global|project|pack|bot")
+    .requiredOption("--key <key>", "Board key slug")
+    .option("--scope-id <id>", "Explicit scopeId")
+    .option("--bot <botId>", "Bot ID or slug (for bot scope)")
+    .option("--project <projectId>", "Project ID or slug (for project scope)")
+    .option("--pack <packId>", "Skill Pack slug (for pack scope)")
+    .option("--include-expired", "Include expired board if still present", false)
+    .action(async (opts) => {
+      const g = program.opts<{ json: boolean }>();
+      const qs = new URLSearchParams({
+        scope: String(opts.scope).trim(),
+        key: String(opts.key).trim(),
+      });
+      if (opts.scopeId) qs.set("scopeId", String(opts.scopeId).trim());
+      if (opts.bot) qs.set("botId", String(opts.bot).trim());
+      if (opts.project) qs.set("projectId", String(opts.project).trim());
+      if (opts.pack) qs.set("packId", String(opts.pack).trim());
+      if (opts.includeExpired) qs.set("includeExpired", "true");
+      printOut(await hubApi(`/api/v1/knowledge/state-boards/board?${qs.toString()}`), g.json);
+    });
+
+  stateBoardCmd
+    .command("set")
+    .alias("upsert")
+    .description("Create or update a volatile TTL-bounded Live State Board")
+    .requiredOption("--scope <scope>", "Board scope: global|project|pack|bot")
+    .requiredOption("--key <key>", "Board key slug")
+    .requiredOption("--summary <text>", "Concise one-line board summary (<= 160 chars)")
+    .option("--content <md>", "Inline markdown content (<= 4096 bytes)")
+    .option("--file <path>", "Read markdown content from a local file")
+    .option("--scope-id <id>", "Explicit scopeId")
+    .option("--bot <botId>", "Bot ID or slug (for bot scope)")
+    .option("--project <projectId>", "Project ID or slug (for project scope)")
+    .option("--pack <packId>", "Skill Pack slug (for pack scope)")
+    .option("--ttl-days <n>", "Optional TTL in days (1..365, default 14)")
+    .option("--source-session <sessionId>", "Optional source session ID")
+    .action(async (opts) => {
+      const g = program.opts<{ json: boolean }>();
+      let content: string;
+      if (typeof opts.file === "string") {
+        content = readFileSync(opts.file, "utf-8");
+      } else if (typeof opts.content === "string") {
+        content = opts.content;
+      } else {
+        throw new Error("Either --content <md> or --file <path> is required.");
+      }
+      const ttlDays =
+        opts.ttlDays !== undefined
+          ? parseBoundedIntOption(String(opts.ttlDays), "--ttl-days", 1, 365)
+          : undefined;
+      printOut(
+        await hubApi("/api/v1/knowledge/state-boards/board", {
+          method: "PUT",
+          body: JSON.stringify({
+            scope: String(opts.scope).trim(),
+            key: String(opts.key).trim(),
+            summary: String(opts.summary).trim(),
+            content,
+            ...(opts.scopeId ? { scopeId: String(opts.scopeId).trim() } : {}),
+            ...(opts.bot ? { botId: String(opts.bot).trim() } : {}),
+            ...(opts.project ? { projectId: String(opts.project).trim() } : {}),
+            ...(opts.pack ? { packId: String(opts.pack).trim() } : {}),
+            ...(ttlDays !== undefined ? { ttlDays } : {}),
+            ...(opts.sourceSession ? { sourceSession: String(opts.sourceSession).trim() } : {}),
+          }),
+        }),
+        g.json,
+      );
+    });
+
+  stateBoardCmd
+    .command("delete")
+    .description("Delete a volatile Live State Board")
+    .requiredOption("--scope <scope>", "Board scope: global|project|pack|bot")
+    .requiredOption("--key <key>", "Board key slug")
+    .option("--scope-id <id>", "Explicit scopeId")
+    .option("--bot <botId>", "Bot ID or slug (for bot scope)")
+    .option("--project <projectId>", "Project ID or slug (for project scope)")
+    .option("--pack <packId>", "Skill Pack slug (for pack scope)")
+    .action(async (opts) => {
+      const g = program.opts<{ json: boolean }>();
+      const qs = new URLSearchParams({
+        scope: String(opts.scope).trim(),
+        key: String(opts.key).trim(),
+      });
+      if (opts.scopeId) qs.set("scopeId", String(opts.scopeId).trim());
+      if (opts.bot) qs.set("botId", String(opts.bot).trim());
+      if (opts.project) qs.set("projectId", String(opts.project).trim());
+      if (opts.pack) qs.set("packId", String(opts.pack).trim());
+      printOut(
+        await hubApi(`/api/v1/knowledge/state-boards/board?${qs.toString()}`, { method: "DELETE" }),
+        g.json,
+      );
+    });
+
+  // Captured Skill Seeds (`nous knowledge seeds list`)
+  const seedsCmd = knowledgeCmd
+    .command("seeds")
+    .description("Inspect post-turn captured Skill Seeds queued for crystallization");
+
+  seedsCmd
+    .command("list")
+    .description("List captured Skill Seeds")
+    .option("--status <status>", "Status filter: open|clustered|synthesized|dismissed|all", "all")
+    .option("--bot <botId>", "Filter by Bot ID")
+    .option("--project <projectId>", "Filter by Project ID")
+    .option("--limit <n>", "Max seeds to return (1..200)", "50")
+    .action(async (opts) => {
+      const g = program.opts<{ json: boolean }>();
+      const limit = parseBoundedIntOption(String(opts.limit ?? "50"), "--limit", 1, 200);
+      const qs = new URLSearchParams({ limit: String(limit) });
+      if (opts.status) qs.set("status", String(opts.status).trim());
+      if (opts.bot) qs.set("botId", String(opts.bot).trim());
+      if (opts.project) qs.set("projectId", String(opts.project).trim());
+      printOut(await hubApi(`/api/v1/knowledge/seeds?${qs.toString()}`), g.json);
+    });
+
   // Git-Backed Prompt Templates (`nous templates list|show|create|delete|render`)
   const templatesCmd = program
     .command("templates")

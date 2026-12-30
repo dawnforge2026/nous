@@ -101,6 +101,8 @@ describe("@nous/protocol bounded state memory schemas", () => {
       timeoutMs: 30_000,
       maxOpsPerRun: 8,
       dailyGcCron: "0 4 * * *",
+      minSignalScore: 3,
+      sessionCooldownMs: 60_000,
     });
 
     const op = MemoryConsolidationOpSchema.parse({
@@ -202,6 +204,12 @@ describe("@nous/protocol bounded state memory schemas", () => {
       timeoutMs: 30_000,
       maxOpsPerRun: 8,
       dailyGcCron: "0 4 * * *",
+      minSignalScore: 3,
+      sessionCooldownMs: 60_000,
+    });
+    expect(parsedPartial.knowledge.search).toEqual({
+      embedding: { provider: "none", timeoutMs: 4000 },
+      aliasGroups: [],
     });
   });
 

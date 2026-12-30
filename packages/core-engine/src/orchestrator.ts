@@ -42,6 +42,7 @@ import type {
   LifecycleReportStatus,
   LifecycleSourceKind,
   LifecycleTerminalReportStatus,
+  LiveStateBoard,
   McpServerConfig,
   McpToolGroup,
   MemoryCardCategory,
@@ -73,6 +74,9 @@ import type {
   SkillDraftKind,
   SkillDraftSourceKind,
   SkillDraftStatus,
+  SkillSeed,
+  SkillSeedCreateInput,
+  SkillSeedStatus,
   SubagentSummaryRecord,
   SyncEntityType,
   SyncOp,
@@ -296,6 +300,18 @@ import {
   type RecordMemoryCardHitParams,
   type RecordMemoryConsolidationRunParams,
 } from "./orchestrator/memory-stats.js";
+import {
+  KnowledgeV2StoreService,
+  type KnowledgeChunkDocKind,
+  type KnowledgeChunkFtsMatch,
+  type KnowledgeChunkRecord,
+  type KnowledgeChunkUpsertInput,
+  type KnowledgeEmbeddingRecord,
+  type KnowledgeEmbeddingUpsertInput,
+  type ListLiveStateBoardsFilter,
+  type ListSkillSeedsFilter,
+  type UpsertLiveStateBoardParams,
+} from "./orchestrator/knowledge-v2.js";
 import { WorkstreamService } from "./orchestrator/workstreams.js";
 
 export * from "./orchestrator/types.js";
@@ -469,6 +485,7 @@ export class CoreOrchestrator {
   private readonly mobileDevicesSync: MobileDevicesSyncService;
   private readonly costBudgets: CostBudgetService;
   private readonly memoryStats: MemoryStatsService;
+  private readonly knowledgeV2: KnowledgeV2StoreService;
   private readonly bookmarksTags: BookmarksTagsService;
   private readonly workflowRuns: WorkflowRunService;
   private readonly sessionLifecycleListeners = new Set<(evt: SessionLifecycleEvent) => void>();
@@ -642,6 +659,7 @@ export class CoreOrchestrator {
       getWorkstream: (id) => this.workstreams.getWorkstream(id),
     });
     this.memoryStats = new MemoryStatsService(this.ctx);
+    this.knowledgeV2 = new KnowledgeV2StoreService(this.ctx);
     this.bookmarksTags = new BookmarksTagsService(this.ctx, {
       getSession: (sessionId) => this.sessions.getSession(sessionId),
       updateSession: (sessionId, patch) => this.updateSession(sessionId, patch),
@@ -2765,6 +2783,110 @@ export class CoreOrchestrator {
     filter?: ListMemoryConsolidationRunsFilter,
   ): MemoryConsolidationRun[] {
     return this.memoryStats.listMemoryConsolidationRuns(filter);
+  }
+
+  // ---------- Knowledge & Memory OS v2 Phase 2 (v42: Hybrid Index, Live State Boards, Skill Seeds) ----------
+
+  public listKnowledgeChunkHashes(): Map<string, string> {
+    return this.knowledgeV2.listKnowledgeChunkHashes();
+  }
+
+  public upsertKnowledgeChunks(chunks: readonly KnowledgeChunkUpsertInput[]): { upserted: number } {
+    return this.knowledgeV2.upsertKnowledgeChunks(chunks);
+  }
+
+  public deleteKnowledgeChunksByIds(chunkIds: readonly string[]): number {
+    return this.knowledgeV2.deleteKnowledgeChunksByIds(chunkIds);
+  }
+
+  public listKnowledgeChunks(filter?: {
+    docKinds?: readonly KnowledgeChunkDocKind[];
+    chunkIds?: readonly string[];
+  }): KnowledgeChunkRecord[] {
+    return this.knowledgeV2.listKnowledgeChunks(filter);
+  }
+
+  public searchKnowledgeChunksFts(
+    terms: readonly string[],
+    opts?: { limit?: number },
+  ): KnowledgeChunkFtsMatch[] {
+    return this.knowledgeV2.searchKnowledgeChunksFts(terms, opts);
+  }
+
+  public listKnowledgeEmbeddings(modelId?: string): KnowledgeEmbeddingRecord[] {
+    return this.knowledgeV2.listKnowledgeEmbeddings(modelId);
+  }
+
+  public listChunksMissingEmbeddings(modelId: string, limit?: number): KnowledgeChunkRecord[] {
+    return this.knowledgeV2.listChunksMissingEmbeddings(modelId, limit);
+  }
+
+  public upsertKnowledgeEmbedding(rec: KnowledgeEmbeddingUpsertInput): void {
+    this.knowledgeV2.upsertKnowledgeEmbedding(rec);
+  }
+
+  public deleteEmbeddingsForOtherModels(activeModelId: string): number {
+    return this.knowledgeV2.deleteEmbeddingsForOtherModels(activeModelId);
+  }
+
+  public upsertLiveStateBoard(params: UpsertLiveStateBoardParams): LiveStateBoard {
+    return this.knowledgeV2.upsertLiveStateBoard(params);
+  }
+
+  public getLiveStateBoard(params: {
+    scope: MemoryCardScope;
+    scopeId?: string | null;
+    key: string;
+    includeExpired?: boolean;
+    now?: number;
+  }): LiveStateBoard | null {
+    return this.knowledgeV2.getLiveStateBoard(params);
+  }
+
+  public listLiveStateBoards(filter?: ListLiveStateBoardsFilter): LiveStateBoard[] {
+    return this.knowledgeV2.listLiveStateBoards(filter);
+  }
+
+  public deleteLiveStateBoard(params: {
+    scope: MemoryCardScope;
+    scopeId?: string | null;
+    key: string;
+  }): boolean {
+    return this.knowledgeV2.deleteLiveStateBoard(params);
+  }
+
+  public pruneExpiredStateBoards(now?: number): number {
+    return this.knowledgeV2.pruneExpiredStateBoards(now);
+  }
+
+  public createSkillSeed(
+    input: SkillSeedCreateInput & { id?: string; now?: number },
+  ): SkillSeed {
+    return this.knowledgeV2.createSkillSeed(input);
+  }
+
+  public getSkillSeed(id: string): SkillSeed | null {
+    return this.knowledgeV2.getSkillSeed(id);
+  }
+
+  public findDuplicateSkillSeed(params: {
+    sourceSession: string;
+    title: string;
+  }): SkillSeed | null {
+    return this.knowledgeV2.findDuplicateSkillSeed(params);
+  }
+
+  public listSkillSeeds(filter?: ListSkillSeedsFilter): SkillSeed[] {
+    return this.knowledgeV2.listSkillSeeds(filter);
+  }
+
+  public updateSkillSeedStatus(
+    id: string,
+    status: SkillSeedStatus,
+    clusterId?: string | null,
+    now?: number,
+  ): SkillSeed | null {
+    return this.knowledgeV2.updateSkillSeedStatus(id, status, clusterId, now);
   }
 
   // ---------- Multi-Lane Session Races (v33) ----------

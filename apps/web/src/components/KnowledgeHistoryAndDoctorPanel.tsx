@@ -93,7 +93,8 @@ function normalizeDiagnosticMemoryCategory(category: string): MemoryCardCategory
     category === "preference" ||
     category === "env" ||
     category === "map" ||
-    category === "pitfall"
+    category === "pitfall" ||
+    category === "decision"
   ) {
     return category;
   }

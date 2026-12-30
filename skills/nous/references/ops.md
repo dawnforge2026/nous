@@ -218,14 +218,19 @@ nous jobs retry <jobId> --json
 nous jobs dismiss <jobId> --json
 nous jobs dismiss-failed [--ids <jobId1,jobId2>] --json
 nous knowledge search "query" [--bot <botId>] [--project <projectId>] [--limit 20] --json
-nous memory list [--scope global|project|pack|bot|all] [--category preference|env|map|pitfall] [--bot <id>] [--project <id>] [--pack <slug>] [--include-expired] --json
+nous memory list [--scope global|project|pack|bot|all] [--category preference|env|map|pitfall|decision] [--bot <id>] [--project <id>] [--pack <slug>] [--include-expired] --json
 nous memory get [--scope <scope>] [--category <cat>] --key <key|cat/key|scope:cat/key> [--bot <id>] [--project <id>] [--pack <slug>] --json
-nous memory set|upsert [--scope <scope>] [--category <cat>] --key <key|cat/key> --summary "<text>" (--content "<md>"|--file <path>) [--bot <id>] [--project <id>] [--pack <slug>] [--ttl-days <n>] [--pinned] [--trigger-keyword <kw>...] [--trigger-error-regex <re>...] [--path-globs <csv>] [--stage-tags <csv>] --json
+nous memory set|upsert [--scope <scope>] [--category <cat>] --key <key|cat/key> --summary "<text>" (--content "<md>"|--file <path>) [--bot <id>] [--project <id>] [--pack <slug>] [--ttl-days <n>] [--confidence <0..1>] [--entity <slug>...] [--supersedes <ref>...] [--pinned] [--trigger-keyword <kw>...] [--trigger-error-regex <re>...] [--path-globs <csv>] [--stage-tags <csv>] --json
 nous memory delete [--scope <scope>] [--category <cat>] --key <key|cat/key> [--bot <id>] [--project <id>] [--pack <slug>] --json
 nous memory promote [--from-scope <scope>] [--category <cat>] --key <key|cat/key> [--to-scope <scope>] [--target-kind skill|invariant] [--bot <id>] [--project <id>] [--pack <slug>] --json
 nous memory consolidations [--limit 30] [--session <sessionId>] --json
 nous memory consolidate --session <sessionId> --json
 nous memory gc [--dry-run] --json
+nous knowledge state-board list [--scope global|project|pack|bot|all] [--bot <id>] [--project <id>] [--pack <slug>] --json
+nous knowledge state-board get --scope <scope> --key <slug> [--bot <id>] [--project <id>] [--pack <slug>] --json
+nous knowledge state-board set --scope <scope> --key <slug> --summary "<text>" (--content "<md>"|--file <path>) [--ttl-days 14] [--bot <id>] [--project <id>] [--pack <slug>] --json
+nous knowledge state-board delete --scope <scope> --key <slug> [--bot <id>] [--project <id>] [--pack <slug>] --json
+nous knowledge seeds list [--status open|clustered|synthesized|dismissed|all] [--bot <id>] [--project <id>] [--limit 50] --json
 nous knowledge context --json
 nous knowledge skill <name> [--bot <botId>] [--ref <relPath>] --json
 nous knowledge tree --bot <botId> --json

@@ -74,6 +74,7 @@ export const MEMORY_CATEGORIES: readonly MemoryCardCategory[] = [
   "env",
   "map",
   "pitfall",
+  "decision",
 ];
 
 export const MEMORY_CATEGORY_META: Record<MemoryCardCategory, MemoryCategoryMeta> = {
@@ -108,6 +109,14 @@ export const MEMORY_CATEGORY_META: Record<MemoryCardCategory, MemoryCategoryMeta
     description: "高价值踩坑记录与规避方案（独立配额上限）",
     accentFg: "var(--status-warn)",
     accentBg: "var(--status-warn-bg)",
+  },
+  decision: {
+    id: "decision",
+    label: "决策",
+    english: "decision",
+    description: "架构权衡、技术选型与长期方案结论",
+    accentFg: "var(--accent-primary)",
+    accentBg: "var(--accent-soft)",
   },
 };
 

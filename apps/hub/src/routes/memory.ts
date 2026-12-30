@@ -3,12 +3,16 @@ import { z } from "zod";
 import { GuardrailError } from "@nous/core-engine";
 import { KnowledgeGuardError } from "@nous/knowledge";
 import {
+  LiveStateBoardUpsertInputSchema,
   MemoryCardCategorySchema,
+  MemoryCardKeyRegex,
   MemoryCardPromoteInputSchema,
   MemoryCardScopeSchema,
   MemoryCardUpsertInputSchema,
+  SkillSeedStatusSchema,
   type MemoryCardCategory,
   type MemoryCardScope,
+  type SkillSeedStatus,
 } from "@nous/protocol";
 import type { HubContext } from "../context.js";
 
@@ -38,6 +42,18 @@ const ConsolidateRequestSchema = z.object({
 
 const MemoryGcRequestSchema = z.object({
   dryRun: z.boolean().optional().default(false),
+});
+
+const CorroborateCardRequestSchema = z.object({
+  scope: MemoryCardScopeSchema,
+  projectId: z.string().trim().min(1).optional(),
+  packId: z.string().trim().min(1).optional(),
+  botId: z.string().trim().min(1).optional(),
+  category: MemoryCardCategorySchema,
+  key: z.string().regex(MemoryCardKeyRegex),
+  sessionId: z.string().trim().min(1).max(128),
+  turnIndex: z.number().int().nonnegative().optional(),
+  date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
 });
 
 /**
@@ -306,6 +322,201 @@ export function registerMemoryRoutes(app: Hono, ctx: HubContext): void {
         dryRun: input.dryRun,
       });
       return c.json(result);
+    } catch (err) {
+      const mapped = handleMemoryError(err);
+      if (mapped) return c.json(mapped.body, mapped.status);
+      throw err;
+    }
+  });
+
+  // 9. POST /api/v1/knowledge/memory/corroborate
+  app.post("/api/v1/knowledge/memory/corroborate", async (c) => {
+    try {
+      const rawBody = await c.req.json();
+      const input = CorroborateCardRequestSchema.parse(rawBody);
+      const result = await ctx.services.memory.corroborateCard(input);
+      return c.json(result);
+    } catch (err) {
+      const mapped = handleMemoryError(err);
+      if (mapped) return c.json(mapped.body, mapped.status);
+      throw err;
+    }
+  });
+
+  // ============================================================================
+  // Volatile Live State Boards REST API (`/api/v1/knowledge/state-boards*`)
+  // ============================================================================
+
+  // 10. GET /api/v1/knowledge/state-boards
+  app.get("/api/v1/knowledge/state-boards", (c) => {
+    try {
+      const rawScope = (c.req.query("scope") ?? "all").trim();
+      let scope: "all" | MemoryCardScope = "all";
+      if (rawScope !== "all") {
+        const parsed = MemoryCardScopeSchema.safeParse(rawScope);
+        if (!parsed.success) {
+          return c.json(
+            { error: "VALIDATION_ERROR", message: `Invalid scope: "${rawScope}"` },
+            400,
+          );
+        }
+        scope = parsed.data;
+      }
+      const scopeId = c.req.query("scopeId")?.trim() || undefined;
+      const projectId = c.req.query("projectId")?.trim() || undefined;
+      const packId = c.req.query("packId")?.trim() || undefined;
+      const botId = c.req.query("botId")?.trim() || undefined;
+      const includeExpired = c.req.query("includeExpired") === "true";
+
+      const result = ctx.services.stateBoards.listBoards({
+        scope,
+        scopeId,
+        projectId,
+        packId,
+        botId,
+        includeExpired,
+      });
+      return c.json(result);
+    } catch (err) {
+      const mapped = handleMemoryError(err);
+      if (mapped) return c.json(mapped.body, mapped.status);
+      throw err;
+    }
+  });
+
+  // 11. GET /api/v1/knowledge/state-boards/board
+  app.get("/api/v1/knowledge/state-boards/board", (c) => {
+    try {
+      const rawScope = c.req.query("scope")?.trim() ?? "";
+      const key = c.req.query("key")?.trim() ?? "";
+      const parsedScope = MemoryCardScopeSchema.safeParse(rawScope);
+      if (!parsedScope.success) {
+        return c.json(
+          { error: "VALIDATION_ERROR", message: `Invalid scope: "${rawScope}"` },
+          400,
+        );
+      }
+      if (!key) {
+        return c.json({ error: "VALIDATION_ERROR", message: "key query param is required" }, 400);
+      }
+      const scopeId = c.req.query("scopeId")?.trim() || undefined;
+      const projectId = c.req.query("projectId")?.trim() || undefined;
+      const packId = c.req.query("packId")?.trim() || undefined;
+      const botId = c.req.query("botId")?.trim() || undefined;
+      const includeExpired = c.req.query("includeExpired") === "true";
+
+      const board = ctx.services.stateBoards.getBoard({
+        scope: parsedScope.data,
+        scopeId,
+        projectId,
+        packId,
+        botId,
+        key,
+        includeExpired,
+      });
+      if (!board) {
+        return c.json(
+          {
+            error: "STATE_BOARD_NOT_FOUND",
+            message: `Live state board not found: ${parsedScope.data}/${key}`,
+          },
+          404,
+        );
+      }
+      return c.json({ board });
+    } catch (err) {
+      const mapped = handleMemoryError(err);
+      if (mapped) return c.json(mapped.body, mapped.status);
+      throw err;
+    }
+  });
+
+  // 12. PUT /api/v1/knowledge/state-boards/board
+  app.put("/api/v1/knowledge/state-boards/board", async (c) => {
+    try {
+      const rawBody = await c.req.json();
+      const input = LiveStateBoardUpsertInputSchema.parse(rawBody);
+      const board = ctx.services.stateBoards.upsertBoard(input);
+      return c.json({ board });
+    } catch (err) {
+      const mapped = handleMemoryError(err);
+      if (mapped) return c.json(mapped.body, mapped.status);
+      throw err;
+    }
+  });
+
+  // 13. DELETE /api/v1/knowledge/state-boards/board
+  app.delete("/api/v1/knowledge/state-boards/board", (c) => {
+    try {
+      const rawScope = c.req.query("scope")?.trim() ?? "";
+      const key = c.req.query("key")?.trim() ?? "";
+      const parsedScope = MemoryCardScopeSchema.safeParse(rawScope);
+      if (!parsedScope.success) {
+        return c.json(
+          { error: "VALIDATION_ERROR", message: `Invalid scope: "${rawScope}"` },
+          400,
+        );
+      }
+      if (!key) {
+        return c.json({ error: "VALIDATION_ERROR", message: "key query param is required" }, 400);
+      }
+      const scopeId = c.req.query("scopeId")?.trim() || undefined;
+      const projectId = c.req.query("projectId")?.trim() || undefined;
+      const packId = c.req.query("packId")?.trim() || undefined;
+      const botId = c.req.query("botId")?.trim() || undefined;
+
+      const result = ctx.services.stateBoards.deleteBoard({
+        scope: parsedScope.data,
+        scopeId,
+        projectId,
+        packId,
+        botId,
+        key,
+      });
+      return c.json(result);
+    } catch (err) {
+      const mapped = handleMemoryError(err);
+      if (mapped) return c.json(mapped.body, mapped.status);
+      throw err;
+    }
+  });
+
+  // 14. GET /api/v1/knowledge/seeds
+  app.get("/api/v1/knowledge/seeds", (c) => {
+    try {
+      const rawStatus = (c.req.query("status") ?? "all").trim();
+      let status: "all" | SkillSeedStatus = "all";
+      if (rawStatus !== "all") {
+        const parsed = SkillSeedStatusSchema.safeParse(rawStatus);
+        if (!parsed.success) {
+          return c.json(
+            { error: "VALIDATION_ERROR", message: `Invalid seed status: "${rawStatus}"` },
+            400,
+          );
+        }
+        status = parsed.data;
+      }
+      const botId = c.req.query("botId")?.trim() || undefined;
+      const projectId = c.req.query("projectId")?.trim() || undefined;
+      const rawLimit = c.req.query("limit")?.trim();
+      let limit = 50;
+      if (rawLimit) {
+        const parsed = Number.parseInt(rawLimit, 10);
+        if (!Number.isFinite(parsed) || parsed < 1) {
+          return c.json(
+            { error: "VALIDATION_ERROR", message: `Invalid limit: "${rawLimit}"` },
+            400,
+          );
+        }
+        limit = Math.min(200, parsed);
+      }
+      const seeds = ctx.orchestrator.listSkillSeeds({
+        status,
+        botId,
+        projectId,
+        limit,
+      });
+      return c.json({ seeds });
     } catch (err) {
       const mapped = handleMemoryError(err);
       if (mapped) return c.json(mapped.body, mapped.status);

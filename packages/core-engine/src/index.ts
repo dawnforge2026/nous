@@ -26,6 +26,8 @@ export * from "./migrations/v38-workflow-runs.js";
 export * from "./migrations/v39-workflow-v2.js";
 export * from "./migrations/v40-project-worktree-pool.js";
 export * from "./migrations/v41-memory-pack-scope.js";
+export * from "./migrations/v42-knowledge-v2-index-boards-seeds.js";
+export * from "./orchestrator/knowledge-v2.js";
 export * from "./event-bus.js";
 export * from "./artifact-store.js";
 export * from "./continuity.js";
