@@ -17,6 +17,7 @@ import {
 export interface ResolvedCommand {
   command: string;
   argsPrefix: string[];
+  extraEnv?: Record<string, string>;
 }
 
 export interface AgyAcpLauncherOptions {
@@ -66,6 +67,8 @@ export interface DiscoverAcpProvidersOptions {
   appDataDir?: string;
   geminiDir?: string;
   piAgentDir?: string;
+  claudeConfigDir?: string;
+  codexHome?: string;
   piMcpExposure?: PiMcpExposure;
   piDirectMcpTools?: string[];
   additionalReadDirs?: string[];
@@ -160,7 +163,7 @@ function isPosixAbsolutePath(p: string): boolean {
 /**
  * `agy acp` rejects absolute paths for `--app-data-dir` (`must not be absolute`).
  * - Relative paths are passed through verbatim.
- * - Absolute paths inside `baseDir` (`geminiDir` or `homedir()`) are converted to a safe relative path.
+ * - Absolute paths inside `baseDir` (`geminiDir` or `join(homedir(), ".gemini")`) are converted to a safe relative path.
  * - Absolute paths outside `baseDir` or on another Windows drive throw an explicit actionable error.
  */
 export function normalizeAgyAppDataDir(
@@ -180,7 +183,7 @@ export function normalizeAgyAppDataDir(
 
   const useWin = winAbs || opts.platform === "win32";
   const pathMod = useWin ? win32 : posix;
-  const baseDir = (opts.baseDir ?? homedir()).trim();
+  const baseDir = (opts.baseDir ?? pathMod.join(homedir(), ".gemini")).trim();
   const rel = pathMod.relative(baseDir, raw);
 
   if (
@@ -234,7 +237,7 @@ export function buildAgyAcpLaunchConfig(opts: AgyAcpLauncherOptions = {}): AcpSe
 
   if (opts.appDataDir) {
     const relAppData = normalizeAgyAppDataDir(opts.appDataDir, {
-      baseDir: opts.geminiDir ? resolve(opts.geminiDir) : homedir(),
+      baseDir: opts.geminiDir ? resolve(opts.geminiDir) : resolve(homedir(), ".gemini"),
     });
     rawArgs.push("--app-data-dir", relAppData);
   }
@@ -263,12 +266,17 @@ export function buildAgyAcpLaunchConfig(opts: AgyAcpLauncherOptions = {}): AcpSe
   ];
   const providerReadDirs = [...new Set([...providerWriteDirs, ...additionalReadDirs])];
 
+  const mergedExtraEnv =
+    resolved.extraEnv || opts.extraEnv
+      ? { ...(resolved.extraEnv ?? {}), ...(opts.extraEnv ?? {}) }
+      : undefined;
+
   return {
     id: opts.id ?? "agy-acp",
     command: resolved.command,
     args,
     allowlistEnvKeys: opts.allowlistEnvKeys ?? DEFAULT_AGY_ENV_ALLOWLIST,
-    extraEnv: opts.extraEnv,
+    extraEnv: mergedExtraEnv,
     sandboxAllowWriteDirs: providerWriteDirs,
     sandboxAllowReadDirs: providerReadDirs,
     ...(additionalReadDirs.length > 0 ? { additionalReadDirs } : {}),
@@ -538,6 +546,8 @@ interface CustomProviderFallbacks {
   piAgentDir?: string;
   piMcpExposure?: PiMcpExposure;
   piDirectMcpTools?: string[];
+  claudeConfigDir?: string;
+  codexHome?: string;
 }
 
 function normalizeCustomProvider(
@@ -556,7 +566,7 @@ function normalizeCustomProvider(
   const sandboxAllowReadDirs: string[] = [
     ...((cfg as AcpServerLaunchConfig).sandboxAllowReadDirs ?? []),
   ];
-  const extraEnv: Record<string, string> = { ...(cfg.extraEnv ?? {}) };
+  const extraEnv: Record<string, string> = { ...(resolved.extraEnv ?? {}), ...(cfg.extraEnv ?? {}) };
 
   const pushUniqueDir = (list: string[], dir: string) => {
     const abs = resolve(dir);
@@ -565,7 +575,7 @@ function normalizeCustomProvider(
 
   if (maybeProfile.appDataDir && !rawArgs.includes("--app-data-dir")) {
     const relAppData = normalizeAgyAppDataDir(maybeProfile.appDataDir, {
-      baseDir: maybeProfile.geminiDir ? resolve(maybeProfile.geminiDir) : homedir(),
+      baseDir: maybeProfile.geminiDir ? resolve(maybeProfile.geminiDir) : resolve(homedir(), ".gemini"),
     });
     rawArgs.push("--app-data-dir", relAppData);
   }
@@ -597,6 +607,9 @@ function normalizeCustomProvider(
     cmdBase === "codex-acp.cmd" ||
     cmdBase === "codex-acp.exe";
   if (isClaudeProvider) {
+    if (!extraEnv.CLAUDE_CONFIG_DIR && fallbacks?.claudeConfigDir?.trim()) {
+      extraEnv.CLAUDE_CONFIG_DIR = resolve(fallbacks.claudeConfigDir.trim());
+    }
     const claudeDir = extraEnv.CLAUDE_CONFIG_DIR
       ? resolve(extraEnv.CLAUDE_CONFIG_DIR)
       : resolve(homedir(), ".claude");
@@ -607,6 +620,9 @@ function normalizeCustomProvider(
     pushUniqueDir(sandboxAllowReadDirs, claudeJson);
   }
   if (isCodexProvider) {
+    if (!extraEnv.CODEX_HOME && fallbacks?.codexHome?.trim()) {
+      extraEnv.CODEX_HOME = resolve(fallbacks.codexHome.trim());
+    }
     const codexHome = extraEnv.CODEX_HOME
       ? resolve(extraEnv.CODEX_HOME)
       : resolve(homedir(), ".codex");
@@ -785,6 +801,7 @@ export function discoverInstalledAcpProviders(
       buildCodexAcpLaunchConfig({
         executable: codexBin,
         acpPermissionPolicy: opts.acpPermissionPolicy,
+        ...(opts.codexHome ? { extraEnv: { CODEX_HOME: resolve(opts.codexHome) } } : {}),
       }),
     );
   }
@@ -798,6 +815,9 @@ export function discoverInstalledAcpProviders(
       buildClaudeAcpLaunchConfig({
         executable: claudeBin,
         acpPermissionPolicy: opts.acpPermissionPolicy,
+        ...(opts.claudeConfigDir
+          ? { extraEnv: { CLAUDE_CONFIG_DIR: resolve(opts.claudeConfigDir) } }
+          : {}),
       }),
     );
   }
@@ -825,6 +845,8 @@ export function discoverInstalledAcpProviders(
         piAgentDir: opts.piAgentDir,
         piMcpExposure: opts.piMcpExposure,
         piDirectMcpTools: opts.piDirectMcpTools,
+        claudeConfigDir: opts.claudeConfigDir,
+        codexHome: opts.codexHome,
       }),
     );
   }

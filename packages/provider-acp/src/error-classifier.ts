@@ -206,26 +206,37 @@ function extractRpcCodeFromText(text: string): number | undefined {
 }
 
 function extractRetryAfterMsFromText(text: string): number | undefined {
-  const msMatch = /\b(?:retry[- ]?after|try\s+again\s+in|wait)\s*[:=]?\s*(\d+(?:\.\d+)?)\s*(ms|milliseconds?)\b/i.exec(
-    text,
-  );
+  const msMatch =
+    /\b(?:retry[- ]?after|try\s+again\s+in|wait)\s*[:=]?\s*(\d+(?:\.\d+)?)\s*(ms|milliseconds?)\b/i.exec(
+      text,
+    );
   if (msMatch?.[1]) {
     const v = Number(msMatch[1]);
     if (Number.isFinite(v) && v >= 0) return Math.trunc(v);
   }
-  const secMatch = /\b(?:retry[- ]?after|try\s+again\s+in|wait)\s*[:=]?\s*(\d+(?:\.\d+)?)\s*(s|sec|secs|seconds?)?\b/i.exec(
-    text,
-  );
-  if (secMatch?.[1]) {
-    const v = Number(secMatch[1]);
-    if (Number.isFinite(v) && v >= 0) return Math.trunc(v * 1000);
-  }
-  const minMatch = /\b(?:retry[- ]?after|try\s+again\s+in|wait)\s*[:=]?\s*(\d+(?:\.\d+)?)\s*(m|min|mins|minutes?)\b/i.exec(
-    text,
-  );
+  const minMatch =
+    /\b(?:retry[- ]?after|try\s+again\s+in|wait)\s*[:=]?\s*(\d+(?:\.\d+)?)\s*(m|min|mins|minutes?)\b/i.exec(
+      text,
+    );
   if (minMatch?.[1]) {
     const v = Number(minMatch[1]);
     if (Number.isFinite(v) && v >= 0) return Math.trunc(v * 60_000);
+  }
+  const explicitSecMatch =
+    /\b(?:retry[- ]?after|try\s+again\s+in|wait)\s*[:=]?\s*(\d+(?:\.\d+)?)\s*(s|sec|secs|seconds?)\b/i.exec(
+      text,
+    );
+  if (explicitSecMatch?.[1]) {
+    const v = Number(explicitSecMatch[1]);
+    if (Number.isFinite(v) && v >= 0) return Math.trunc(v * 1000);
+  }
+  const bareSecMatch =
+    /\b(?:retry[- ]?after|try\s+again\s+in|wait)\s*[:=]?\s*(\d+(?:\.\d+)?)(?!\s*(?:ms|milliseconds?|m|min|mins|minutes?|h|hr|hrs|hours?)\b)\b/i.exec(
+      text,
+    );
+  if (bareSecMatch?.[1]) {
+    const v = Number(bareSecMatch[1]);
+    if (Number.isFinite(v) && v >= 0) return Math.trunc(v * 1000);
   }
   return undefined;
 }

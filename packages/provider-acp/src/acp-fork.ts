@@ -80,6 +80,7 @@ export async function executeAcpNativeFork(params: {
   mcpServers?: acp.McpServer[];
   systemPrompt?: string;
   supportsNativeSystemPrompt?: boolean;
+  supportsAgyMetaSystemPrompt?: boolean;
   signal?: AbortSignal;
 }): Promise<AcpForkSessionResult> {
   if (params.signal?.aborted) {
@@ -90,11 +91,22 @@ export async function executeAcpNativeFork(params: {
     };
   }
 
+  const trimmedSystemPrompt = params.systemPrompt?.trim() || "";
   const nativeSystemPrompt =
-    params.supportsNativeSystemPrompt && params.systemPrompt?.trim()
+    params.supportsNativeSystemPrompt && trimmedSystemPrompt
       ? {
           mode: "append" as const,
-          content: [{ type: "text" as const, text: params.systemPrompt.trim() }],
+          content: [{ type: "text" as const, text: trimmedSystemPrompt }],
+        }
+      : undefined;
+  const agySystemPromptMeta =
+    !nativeSystemPrompt && params.supportsAgyMetaSystemPrompt && trimmedSystemPrompt
+      ? {
+          antigravity: {
+            systemPrompt: {
+              append: trimmedSystemPrompt,
+            },
+          },
         }
       : undefined;
 
@@ -105,14 +117,31 @@ export async function executeAcpNativeFork(params: {
       ? { mcpServers: params.mcpServers }
       : {}),
     ...(nativeSystemPrompt ? { systemPrompt: nativeSystemPrompt } : {}),
+    ...(agySystemPromptMeta ? { _meta: agySystemPromptMeta } : {}),
   };
 
   try {
     const method =
       (acp.methods.agent.session as Record<string, unknown>).fork ?? "session/fork";
-    const resp = (await (
+    const rpcPromise = (
       params.conn.agent.request as (method: string, params: unknown) => Promise<unknown>
-    )(String(method), req)) as
+    )(String(method), req);
+    rpcPromise.catch(() => undefined);
+
+    let onAbort: (() => void) | undefined;
+    const resp = (await (params.signal
+      ? new Promise<unknown>((resolvePromise, rejectPromise) => {
+          if (params.signal!.aborted) {
+            rejectPromise(new Error("aborted"));
+            return;
+          }
+          onAbort = () => rejectPromise(new Error("aborted"));
+          params.signal!.addEventListener("abort", onAbort, { once: true });
+          rpcPromise.then(resolvePromise, rejectPromise);
+        }).finally(() => {
+          if (onAbort) params.signal?.removeEventListener("abort", onAbort);
+        })
+      : rpcPromise)) as
       | { sessionId?: string; configOptions?: acp.SessionConfigOption[] }
       | undefined;
 
@@ -132,6 +161,13 @@ export async function executeAcpNativeFork(params: {
       ...(Array.isArray(resp?.configOptions) ? { configOptions: resp.configOptions } : {}),
     };
   } catch (err) {
+    if (params.signal?.aborted) {
+      return {
+        strategy: "continuity_brief",
+        nativeSessionRef: null,
+        reason: "aborted",
+      };
+    }
     return {
       strategy: "continuity_brief",
       nativeSessionRef: null,

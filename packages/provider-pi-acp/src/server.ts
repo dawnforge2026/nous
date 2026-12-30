@@ -736,7 +736,12 @@ export function createPiAcpServer(options: PiAcpServerOptions): {
         }
       }
       for (const item of converted) {
-        api.registerMcpServer(item.name, item.config);
+        try {
+          api.registerMcpServer(item.name, item.config as Parameters<typeof api.registerMcpServer>[1]);
+        } catch {
+          // Ignore individual server registration rejections (e.g. legacy SSE on SDKs without SSE support)
+          // so remaining valid MCP servers still attach cleanly.
+        }
       }
     } finally {
       runtime.mcpServers.setChangeListener(() => {

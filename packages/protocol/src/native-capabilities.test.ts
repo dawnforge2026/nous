@@ -344,6 +344,12 @@ describe("@nous/protocol native ACP slash commands, modes, and config options", 
     expect(pi!.availableCommands.find((c) => c.name === "compact")?.action).toBe("immediate");
     expect(getBuiltinProviderNativeCapabilitiesFallback("pi")?.source).toBe("fallback");
     expect(getBuiltinProviderNativeCapabilitiesFallback("claude")?.source).toBe("fallback");
+    expect(getBuiltinProviderNativeCapabilitiesFallback("claude-code-acp")?.source).toBe("fallback");
+    expect(
+      getBuiltinProviderNativeCapabilitiesFallback("claude-code-acp")?.extraConfigOptions.map(
+        (o) => o.id,
+      ),
+    ).toEqual(["fast", "ultracode"]);
     expect(getBuiltinProviderNativeCapabilitiesFallback("codex")?.source).toBe("fallback");
     expect(getBuiltinProviderNativeCapabilitiesFallback("agy")?.source).toBe("fallback");
     expect(getBuiltinProviderNativeCapabilitiesFallback("custom-internal-acp")).toBeNull();

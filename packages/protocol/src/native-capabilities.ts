@@ -629,7 +629,8 @@ export function getBuiltinProviderNativeCapabilitiesFallback(
     normalized === "claude-acp" ||
     normalized === "claude" ||
     normalized === "claude-agent-acp" ||
-    normalized === "claude-code"
+    normalized === "claude-code" ||
+    normalized === "claude-code-acp"
   ) {
     return {
       provider: provider.trim(),
