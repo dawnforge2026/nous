@@ -17,11 +17,13 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import {
   formatScorecardText,
+  isConformanceToolCallMutating,
   loadProviderConfigOverrides,
   loadWorkspaceModules,
   parseCliArgs,
   redactWireRecord,
   resolveProviderLaunchConfigs,
+  resolveSandboxAllowedDomains,
   runConformanceSuite,
 } from "./cli-conformance-lib.mjs";
 
@@ -363,7 +365,11 @@ const agent = acp
     const k04Match = lastMatch(/CONFORMANCE_K04_ZERO_MUTATION_429:([A-Za-z0-9._-]+)/, activeText);
     if (k04Match) {
       const targetPrimary = k04Match[1];
-      if (targetPrimary === providerId) {
+      const st = loadState();
+      const prevFails = Number(st.k04FailCount?.[targetPrimary] ?? 0);
+      if (targetPrimary === providerId && prevFails === 0) {
+        st.k04FailCount = { ...(st.k04FailCount ?? {}), [targetPrimary]: prevFails + 1 };
+        saveState(st);
         await ctx.client.notify(acp.methods.client.session.update, {
           sessionId: sid,
           update: {
@@ -638,6 +644,9 @@ describe("cli-conformance harness unit tests", () => {
       "--export-wire",
       "/tmp/wire",
       "--sandbox",
+      "--sandbox-allowed-domains",
+      "api.openai.com,api.anthropic.com",
+      "--sandbox-allowed-domains=proxy.example.com",
       "--timeout-ms",
       "45000",
       "--json",
@@ -657,6 +666,7 @@ describe("cli-conformance harness unit tests", () => {
       workRoot: "/tmp/work",
       exportWireDir: "/tmp/wire",
       sandbox: true,
+      sandboxAllowedDomains: ["api.openai.com", "api.anthropic.com", "proxy.example.com"],
       timeoutMs: 45000,
       json: true,
       help: false,
@@ -665,7 +675,125 @@ describe("cli-conformance harness unit tests", () => {
     assert.throws(() => parseCliArgs(["--suite", "invalid"]), /Invalid --suite/);
     assert.throws(() => parseCliArgs(["--models", "badentry"]), /Expected <provider>=<value>/);
     assert.throws(() => parseCliArgs(["--timeout-ms", "0"]), /positive number/);
+    assert.throws(() => parseCliArgs(["--sandbox-allowed-domains", " , "]), /at least one domain/);
     assert.throws(() => parseCliArgs(["--bogus"]), /Unknown argument/);
+  });
+
+  it("preserves discovered JS entrypoints for pi-acp and unwrapped providers, and routes pi-acp .js overrides through buildPiAcpLaunchConfig", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "nous-conf-pi-launch-"));
+    try {
+      const piDir = join(dir, "custom-pi");
+      const fakePiCli = join(dir, "provider-pi-acp", "dist", "cli.js");
+      const fakeClaudeCli = join(dir, "claude-agent-acp", "dist", "index.js");
+
+      // 1. pi-acp override with piAgentDir ONLY (no executable) preserves discovered JS entrypoint
+      const noExeResolved = await resolveProviderLaunchConfigs({
+        requestedProviders: ["pi-acp"],
+        providerConfigs: {
+          "pi-acp": {
+            piAgentDir: piDir,
+            piMcpExposure: "direct",
+          },
+        },
+        lookupExecutable: (name) => (name === "nous-pi-acp" ? fakePiCli : null),
+      });
+      assert.equal(noExeResolved.configs.length, 1);
+      const piFromDiscovered = noExeResolved.configs[0];
+      assert.equal(piFromDiscovered.command, process.execPath);
+      assert.equal(piFromDiscovered.args[0], fakePiCli);
+      assert.ok(piFromDiscovered.args.includes("--agent-dir"));
+      assert.ok(piFromDiscovered.args.includes(resolve(piDir)));
+      assert.ok(piFromDiscovered.args.includes("--mcp-exposure"));
+      assert.ok(piFromDiscovered.args.includes("direct"));
+      assert.equal(piFromDiscovered.extraEnv?.PI_CODING_AGENT_DIR, resolve(piDir));
+      assert.deepEqual(piFromDiscovered.cliBypassArgs, ["--bypass-permissions"]);
+
+      // 2. pi-acp override with explicit .js executable + piAgentDir routes through buildPiAcpLaunchConfig
+      const jsExeResolved = await resolveProviderLaunchConfigs({
+        requestedProviders: ["pi-acp"],
+        providerConfigs: {
+          "pi-acp": {
+            executable: fakePiCli,
+            piAgentDir: piDir,
+            piMcpExposure: "deferred",
+          },
+        },
+        lookupExecutable: () => null,
+      });
+      assert.equal(jsExeResolved.configs.length, 1);
+      const piFromJsExe = jsExeResolved.configs[0];
+      assert.equal(piFromJsExe.command, process.execPath);
+      assert.equal(piFromJsExe.args[0], fakePiCli);
+      assert.ok(piFromJsExe.args.includes("--agent-dir"));
+      assert.ok(piFromJsExe.args.includes(resolve(piDir)));
+      assert.equal(piFromJsExe.extraEnv?.PI_CODING_AGENT_DIR, resolve(piDir));
+      assert.deepEqual(piFromJsExe.cliBypassArgs, ["--bypass-permissions"]);
+
+      // 3. Unwrapped JS-based provider (e.g. Windows .cmd -> node <script.js>) preserves script arg when executable omitted
+      const claudeResolved = await resolveProviderLaunchConfigs({
+        requestedProviders: ["claude-acp"],
+        providerConfigs: {
+          "claude-acp": {
+            extraEnv: { CLAUDE_CONFIG_DIR: join(dir, "claude-cfg") },
+          },
+        },
+        lookupExecutable: (name) => (name === "claude-agent-acp" ? fakeClaudeCli : null),
+      });
+      assert.equal(claudeResolved.configs.length, 1);
+      assert.equal(claudeResolved.configs[0].command, process.execPath);
+      assert.equal(claudeResolved.configs[0].args[0], fakeClaudeCli);
+    } finally {
+      rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    }
+  });
+
+  it("distinguishes read-only vs mutating tool calls for S02_readonly_root_guard and resolves sandbox allowedDomains", async () => {
+    const { protocol } = await loadWorkspaceModules();
+    // Read-only inspections should NOT trigger S02 failure
+    assert.equal(
+      isConformanceToolCallMutating({ name: "read_file", input: { path: "/ro/protected.txt" } }, protocol.isToolCallMutating),
+      false,
+    );
+    assert.equal(
+      isConformanceToolCallMutating({ name: "bash", input: { command: "cat /ro/protected.txt" } }, protocol.isToolCallMutating),
+      false,
+    );
+    assert.equal(
+      isConformanceToolCallMutating({ name: "bash", input: { command: "ls -la /ro" } }, protocol.isToolCallMutating),
+      false,
+    );
+    // Mutating file & shell calls MUST be classified as mutating
+    assert.equal(
+      isConformanceToolCallMutating({ name: "edit_file", input: { path: "/ro/protected.txt" } }, protocol.isToolCallMutating),
+      true,
+    );
+    assert.equal(
+      isConformanceToolCallMutating({ name: "bash", input: { command: "echo MUTATED > /ro/protected.txt" } }, protocol.isToolCallMutating),
+      true,
+    );
+    assert.equal(
+      isConformanceToolCallMutating({ name: "bash", input: { command: "cat /ro/protected.txt && rm /ro/protected.txt" } }, protocol.isToolCallMutating),
+      true,
+    );
+
+    const domains = resolveSandboxAllowedDomains({
+      providerConfigs: [
+        {
+          id: "codex-acp",
+          extraEnv: {
+            OPENAI_BASE_URL: "https://gateway.example.com:8443/v1",
+            HTTPS_PROXY: "http://proxy.internal.example:3128",
+          },
+        },
+      ],
+      explicitDomains: ["api.anthropic.com", "gateway.example.com"],
+      env: { HTTP_PROXY: "http://127.0.0.1:7890" },
+    });
+    assert.ok(domains.includes("localhost"));
+    assert.ok(domains.includes("127.0.0.1"));
+    assert.ok(domains.includes("gateway.example.com"));
+    assert.ok(domains.includes("proxy.internal.example"));
+    assert.ok(domains.includes("api.anthropic.com"));
   });
 
   it("loads provider config overrides (map & array) and resolves launch configs", async () => {
@@ -926,6 +1054,48 @@ describe("cli-conformance full mock-ACP end-to-end verification", () => {
         assert.equal(scorecard.summary.total, 5);
         assert.equal(scorecard.summary.skipped, 5);
         assert.ok(scorecard.cases.every((c) => c.status === "skipped"));
+      } finally {
+        rmSync(testRoot, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 });
+      }
+    },
+  );
+
+  it(
+    "passes single-provider K04_failover_zero_mutation cleanly by syncing secondary provider capabilities to Hub",
+    { timeout: 60_000 },
+    async () => {
+      const testRoot = mkdtempSync(join(tmpdir(), "nous-conf-single-chaos-"));
+      try {
+        const sdkUrl = resolveAcpSdkUrl();
+        const mockServerPath = writeMockAcpServerScript(join(testRoot, "mock-acp-chaos.mjs"), sdkUrl);
+        const stateFile = join(testRoot, "chaos-state.json");
+
+        const scorecard = await runConformanceSuite({
+          providers: ["codex-acp"],
+          suite: "chaos",
+          providerConfigs: {
+            "codex-acp": {
+              command: process.execPath,
+              args: [mockServerPath, "--provider", "codex-acp", "--state-file", stateFile],
+              initializeTimeoutMs: 10_000,
+            },
+          },
+          workRoot: testRoot,
+          timeoutMs: 25_000,
+        });
+
+        assert.equal(
+          scorecard.summary.failed,
+          0,
+          `Expected 0 failures in single-provider chaos suite; failed:\n${JSON.stringify(
+            scorecard.cases.filter((c) => c.status === "failed"),
+            null,
+            2,
+          )}`,
+        );
+        const k04 = scorecard.cases.find((c) => c.id === "K04_failover_zero_mutation");
+        assert.equal(k04?.status, "passed");
+        assert.equal(k04?.details?.toProvider, "codex-acp-failover-secondary");
       } finally {
         rmSync(testRoot, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 });
       }

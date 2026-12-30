@@ -113,6 +113,13 @@ export interface AcpServerLaunchConfig {
    * NEVER injected into shared or `L0` processes.
    */
   cliBypassArgs?: string[];
+  /**
+   * Optional CLI flags injected ONLY when CLI bypass is NOT enabled
+   * (i.e. `permissionLevel === "L0"`, `effectiveAcpPolicy !== "bypass"`, or `suppressCliBypass === true`).
+   * Used e.g. by Codex (`-c approvals_reviewer="user"`) so built-in auto-reviewers cannot
+   * bypass Nous's `session/request_permission` enforcement.
+   */
+  cliNonBypassArgs?: string[];
   /** Optional hint that this ACP provider emits cumulative running-total `usage_update` payloads. */
   explicitCumulative?: boolean;
   /** Codex cold-start takes 10-15s; Phase 0 locked default >= 35s. */
@@ -700,6 +707,12 @@ export function resolveEffectiveSpawnArgs(
     permissionLevel !== "L0" &&
     effectiveAcpPolicy === "bypass";
   if (!allowCliBypass) {
+    if (config.cliNonBypassArgs && config.cliNonBypassArgs.length > 0) {
+      const { cleanArgs: safeNonBypassArgs } = stripCliBypassFlags(config.cliNonBypassArgs);
+      if (safeNonBypassArgs.length > 0) {
+        return [...baseArgs, ...safeNonBypassArgs];
+      }
+    }
     return baseArgs;
   }
   const bypassArgs =
@@ -711,6 +724,38 @@ export function resolveEffectiveSpawnArgs(
           ? ["--dangerously-skip-permissions"]
           : [];
   return [...baseArgs, ...bypassArgs];
+}
+
+/**
+ * Enriches an explicit `SandboxSpec` with `resolve(cwd)` and provider-scoped read carve-outs
+ * so processes whose `cwd` resides inside `~/.nous-profiles/<profile>/bots/<bot>` remain readable
+ * while `resolveSandboxFilesystemConfig` strictly refuses sensitive roots (`~/.ssh`, `~/.aws`,
+ * `<profileRoot>/secrets`, sibling profiles, etc.).
+ */
+export function enrichSandboxSpecForCwd(
+  sandbox: SandboxSpec | null | undefined,
+  cwd: string | undefined,
+  providerAllowReadDirs?: readonly string[],
+): SandboxSpec | null | undefined {
+  if (!sandbox) return sandbox;
+  const resolvedCwd = typeof cwd === "string" && cwd.trim() ? resolve(cwd.trim()) : undefined;
+  const mergedAllowReadDirs = [
+    ...new Set(
+      [
+        ...(sandbox.allowReadDirs ?? []),
+        ...(providerAllowReadDirs ?? []),
+        ...(resolvedCwd ? [resolvedCwd] : []),
+      ]
+        .map((d) => d.trim())
+        .filter(Boolean)
+        .map((d) => resolve(d)),
+    ),
+  ];
+  return {
+    ...sandbox,
+    ...(resolvedCwd ? { cwd: sandbox.cwd ?? resolvedCwd } : {}),
+    ...(mergedAllowReadDirs.length > 0 ? { allowReadDirs: mergedAllowReadDirs } : {}),
+  };
 }
 
 function readNum(obj: Record<string, unknown>, keys: string[]): number | null {
@@ -3328,11 +3373,16 @@ export class AcpProviderAdapter {
       allowlistKeys: this.config.allowlistEnvKeys,
       extraEnv: { NO_BROWSER: "1", ...this.config.extraEnv },
     });
+    const effectiveSandbox = enrichSandboxSpecForCwd(
+      opts.sandbox,
+      opts.cwd,
+      this.config.sandboxAllowReadDirs,
+    );
     const envFingerprint = computeEnvFingerprint({
       command: this.config.command,
       args: spawnArgs,
       env: cleanEnv,
-      sandbox: opts.sandbox,
+      sandbox: effectiveSandbox,
       permissionLevel: opts.permissionLevel,
       acpPermissionPolicy: effectiveAcpPolicy,
       suppressCliBypass,
@@ -3375,6 +3425,11 @@ export class AcpProviderAdapter {
       opts.additionalReadDirs,
       { ignoreMissingReadDirs: true, suppressCliBypass },
     );
+    const effectiveSandbox = enrichSandboxSpecForCwd(
+      opts.sandbox,
+      opts.cwd,
+      this.config.sandboxAllowReadDirs,
+    );
     const key = this.buildWarmPoolKey(opts);
     return this.warmPool.prewarm(
       key,
@@ -3385,7 +3440,7 @@ export class AcpProviderAdapter {
         cwd: opts.cwd,
         allowlistEnvKeys: this.config.allowlistEnvKeys,
         extraEnv: this.config.extraEnv,
-        sandbox: opts.sandbox,
+        sandbox: effectiveSandbox,
         initializeTimeoutMs: this.initTimeoutMs,
       },
       {
@@ -4443,7 +4498,8 @@ export class AcpProviderAdapter {
             };
           }
 
-          // Apply model, effort, mode & extra config options if requested and changed
+          // Apply model, effort, mode & extra config options if requested and changed,
+          // and proactively downgrade self-approving initial modes whenever Nous enforces permissions.
           await this.applySessionConfigOptions(
             entry,
             sessionId,
@@ -4453,6 +4509,8 @@ export class AcpProviderAdapter {
               modeId: opts.modeId,
               extraConfigOptions: opts.extraConfigOptions,
               permissionLevel: opts.permissionLevel,
+              acpPermissionPolicy: effectiveAcpPolicy,
+              suppressCliBypass,
             },
             opts.signal,
           );
@@ -5342,6 +5400,11 @@ export class AcpProviderAdapter {
       allowlistKeys: this.config.allowlistEnvKeys,
       extraEnv: { NO_BROWSER: "1", ...this.config.extraEnv },
     });
+    const effectiveSandbox = enrichSandboxSpecForCwd(
+      sandbox,
+      cwd,
+      this.config.sandboxAllowReadDirs,
+    );
 
     // Fast path: reuse an already-`initialize`d live handle from the optional AcpWarmPool
     // (skipping external CLI cold spawn + `initialize` handshake completely).
@@ -5350,7 +5413,7 @@ export class AcpProviderAdapter {
         command: this.config.command,
         args: spawnArgs,
         env: cleanEnv,
-        sandbox,
+        sandbox: effectiveSandbox,
         permissionLevel: warmOpts?.permissionLevel,
         acpPermissionPolicy: warmOpts?.acpPermissionPolicy,
         suppressCliBypass: warmOpts?.suppressCliBypass,
@@ -5426,8 +5489,8 @@ export class AcpProviderAdapter {
       }
     }
 
-    const prepared = sandbox
-      ? prepareSandboxedCommand(this.config.command, spawnArgs, sandbox)
+    const prepared = effectiveSandbox
+      ? prepareSandboxedCommand(this.config.command, spawnArgs, effectiveSandbox)
       : {
           executable: this.config.command,
           args: spawnArgs,
@@ -7297,12 +7360,22 @@ export class AcpProviderAdapter {
       }
     }
 
-    // Prefer direct `session/set_mode`, falling back to `session/setConfigOption` when mode is exposed via configOptions
+    // Prefer direct `session/set_mode`, falling back to `session/setConfigOption` ONLY when the
+    // configOption actually represents the permission/primary mode (NEVER fall back to an orthogonal
+    // `collaboration_mode` option when downgrading/switching an explicit permission-tier mode!).
+    const allowConfigOptionFallback = Boolean(
+      modeConfigOpt &&
+        !(
+          isCollaborationModeConfigOption(modeConfigOpt) &&
+          modeInfo?.hasExplicitModes &&
+          modeInfo.explicitModeIds?.has(modeId)
+        ),
+    );
     try {
       return await trySetModeRpc();
     } catch (err) {
       if (err instanceof AcpSetupTimeoutError) throw err;
-      if (signal?.aborted) return false;
+      if (signal?.aborted || !allowConfigOptionFallback) return false;
       try {
         return await tryModeConfigOption();
       } catch (fallbackErr) {
@@ -7575,10 +7648,33 @@ export class AcpProviderAdapter {
     return { sessionId: created.sessionId, resumed: false, attachedMcpInThisProcess: true };
   }
 
-  private async enforceL0SafeInitialMode(
+  private classifyModeForSession(
     entry: WarmProcessEntry,
     sessionId: string,
-    requestedModeId: string | undefined,
+    modeId: string,
+  ): { semantic: ProviderMode["semantic"]; requiresWritePermission: boolean } {
+    const modeInfo = entry.sessionModes.get(sessionId);
+    const trimmed = modeId.trim();
+    const matched = modeInfo?.availableModes.find(
+      (m) => m.id === trimmed || m.id.toLowerCase() === trimmed.toLowerCase(),
+    );
+    if (matched) {
+      return {
+        semantic: matched.semantic,
+        requiresWritePermission: matched.requiresWritePermission,
+      };
+    }
+    return classifyProviderModeSemantic(trimmed);
+  }
+
+  private async enforceSafeInitialMode(
+    entry: WarmProcessEntry,
+    sessionId: string,
+    opts: {
+      permissionLevel?: PermissionLevel;
+      requestedModeId?: string;
+      suppressCliBypass?: boolean;
+    },
     signal?: AbortSignal,
   ): Promise<void> {
     if (signal?.aborted) return;
@@ -7586,19 +7682,21 @@ export class AcpProviderAdapter {
     const currentModeId = modeInfo?.currentModeId;
     if (!currentModeId) return;
 
-    const currentModeObj = modeInfo?.availableModes.find(
-      (m) => m.id === currentModeId || m.id.toLowerCase() === currentModeId.toLowerCase(),
-    );
-    const currentClassified = currentModeObj
-      ? {
-          semantic: currentModeObj.semantic,
-          requiresWritePermission: currentModeObj.requiresWritePermission,
-        }
-      : classifyProviderModeSemantic(currentModeId);
-
+    const currentClassified = this.classifyModeForSession(entry, sessionId, currentModeId);
     if (!currentClassified.requiresWritePermission) return;
 
-    // Build prioritized list of safe non-write target modes (`read-only` > `plan` > `default` > other safe modes)
+    const isL0 = opts.permissionLevel === "L0";
+    const hasExplicit = Boolean(
+      modeInfo?.hasExplicitModes && modeInfo.explicitModeIds && modeInfo.explicitModeIds.size > 0,
+    );
+    const available = modeInfo?.availableModes ?? [];
+    const explicitSafe = hasExplicit
+      ? available.filter((m) => modeInfo!.explicitModeIds!.has(m.id) && !m.requiresWritePermission)
+      : [];
+    const nonExplicitSafe = hasExplicit
+      ? available.filter((m) => !modeInfo!.explicitModeIds!.has(m.id) && !m.requiresWritePermission)
+      : available.filter((m) => !m.requiresWritePermission);
+
     const candidates: string[] = [];
     const seen = new Set<string>();
     const pushCandidate = (id: string | undefined) => {
@@ -7612,53 +7710,58 @@ export class AcpProviderAdapter {
       candidates.push(trimmed);
     };
 
-    if (requestedModeId && !isWriteCapableModeId(requestedModeId, modeInfo?.availableModes)) {
+    const requestedModeId = opts.requestedModeId?.trim();
+    if (
+      requestedModeId &&
+      !isWriteCapableModeId(requestedModeId, modeInfo?.availableModes) &&
+      (!hasExplicit || modeInfo!.explicitModeIds!.has(requestedModeId))
+    ) {
       pushCandidate(requestedModeId);
     }
 
-    const available = modeInfo?.availableModes ?? [];
-    const hasExplicit = Boolean(
-      modeInfo?.hasExplicitModes && modeInfo.explicitModeIds && modeInfo.explicitModeIds.size > 0,
-    );
-    const explicitSafe = hasExplicit
-      ? available.filter((m) => modeInfo!.explicitModeIds!.has(m.id) && !m.requiresWritePermission)
-      : [];
-    const nonExplicitSafe = hasExplicit
-      ? available.filter((m) => !modeInfo!.explicitModeIds!.has(m.id) && !m.requiresWritePermission)
-      : available.filter((m) => !m.requiresWritePermission);
-
-    const pushTiered = (pool: readonly ProviderMode[]) => {
-      // 1. Explicit read-only mode (e.g. Codex `read-only`)
+    const pushReadOnly = (pool: readonly ProviderMode[]) => {
       for (const m of pool) {
         const norm = m.id.trim().toLowerCase();
         if (norm === "read-only" || norm === "read_only" || norm === "readonly") {
           pushCandidate(m.id);
         }
       }
-      // 2. Plan mode (e.g. Claude / AGY `plan`)
+    };
+    const pushSemantic = (pool: readonly ProviderMode[], semantic: ProviderMode["semantic"]) => {
       for (const m of pool) {
-        if (m.semantic === "plan") pushCandidate(m.id);
-      }
-      // 3. Default interactive mode (e.g. Pi `default`)
-      for (const m of pool) {
-        if (m.semantic === "default") pushCandidate(m.id);
-      }
-      // 4. Any other non-write mode
-      for (const m of pool) {
-        pushCandidate(m.id);
+        if (m.semantic === semantic) pushCandidate(m.id);
       }
     };
+    const pushTieredL0 = (pool: readonly ProviderMode[]) => {
+      // L0 strict read-only priority: `read-only` > `plan` > `default` > other safe modes
+      pushReadOnly(pool);
+      pushSemantic(pool, "plan");
+      pushSemantic(pool, "default");
+      for (const m of pool) pushCandidate(m.id);
+    };
+    const pushTieredEnforcedNonL0 = (pool: readonly ProviderMode[]) => {
+      // Non-L0 Nous-enforced priority: prefer `default` when available (e.g. claude-acp, agy-acp, pi-acp),
+      // else `read-only` (e.g. codex-acp where `read-only` routes writes/shell through `session/request_permission`),
+      // else `plan` > other safe modes.
+      pushSemantic(pool, "default");
+      pushReadOnly(pool);
+      pushSemantic(pool, "plan");
+      for (const m of pool) pushCandidate(m.id);
+    };
 
-    // Always exhaust safe explicit permission-tier modes FIRST before falling back to
-    // orthogonal configOption modes (so `collaboration_mode: "plan"` never masks a live `bypass` mode).
-    if (explicitSafe.length > 0) {
+    const pushTiered = isL0 ? pushTieredL0 : pushTieredEnforcedNonL0;
+
+    // When explicit permission-tier `modes.availableModes` are advertised, ONLY downgrade via those
+    // explicit modes so orthogonal configOptions (e.g. Codex `collaboration_mode: "default"`)
+    // can NEVER mask an un-downgraded `agent` / `bypassPermissions` permission mode.
+    if (hasExplicit) {
       pushTiered(explicitSafe);
     } else {
       pushTiered(nonExplicitSafe);
-    }
-    // 5. Canonical fallback literals
-    for (const fallback of ["read-only", "plan", "default"]) {
-      pushCandidate(fallback);
+      const fallbackLiterals = isL0 ? ["read-only", "plan", "default"] : ["default", "read-only", "plan"];
+      for (const fallback of fallbackLiterals) {
+        pushCandidate(fallback);
+      }
     }
 
     for (const candidate of candidates) {
@@ -7670,10 +7773,27 @@ export class AcpProviderAdapter {
       }
     }
 
-    // Fail closed if the provider rejected all downgrades while still running in `bypass` mode on L0!
-    if (currentClassified.semantic === "bypass") {
+    // Fail closed if the provider rejected all downgrades while still running in `bypass` or `auto`
+    // (e.g. Codex Guardian `agent`) mode under L0 or `suppressCliBypass: true`.
+    const isSelfApprovingRisk =
+      currentClassified.semantic === "bypass" || currentClassified.semantic === "auto";
+    if (isL0 && isSelfApprovingRisk) {
       const err = new Error(
-        `L0_BYPASS_MODE_DOWNGRADE_FAILED: Provider "${this.config.id}" started L0 session in bypass mode "${currentModeId}" and rejected downgrade to a safe non-write mode`,
+        `L0_BYPASS_MODE_DOWNGRADE_FAILED: Provider "${this.config.id}" started L0 session in ${currentClassified.semantic} mode "${currentModeId}" and rejected downgrade to a safe non-write mode`,
+      );
+      throw new AcpTurnError(
+        err,
+        {
+          errorClass: "policy_blocked",
+          retryableForFailover: false,
+          summary: err.message,
+        },
+        0,
+      );
+    }
+    if (!isL0 && opts.suppressCliBypass === true && isSelfApprovingRisk) {
+      const err = new Error(
+        `BYPASS_MODE_DOWNGRADE_FAILED: Provider "${this.config.id}" started session in ${currentClassified.semantic} mode "${currentModeId}" while suppressCliBypass is active and rejected downgrade to a Nous-enforced mode`,
       );
       throw new AcpTurnError(
         err,
@@ -7696,12 +7816,29 @@ export class AcpProviderAdapter {
       modeId?: string;
       extraConfigOptions?: Record<string, string>;
       permissionLevel?: PermissionLevel;
+      acpPermissionPolicy?: AcpPermissionPolicy;
+      suppressCliBypass?: boolean;
     },
     signal?: AbortSignal,
   ): Promise<void> {
-    const { model, effort, modeId, extraConfigOptions, permissionLevel } = desired;
+    const {
+      model,
+      effort,
+      modeId,
+      extraConfigOptions,
+      permissionLevel,
+      acpPermissionPolicy,
+      suppressCliBypass,
+    } = desired;
+    const effectiveAcpPolicy: AcpPermissionPolicy =
+      acpPermissionPolicy ?? this.config.acpPermissionPolicy ?? "auto_l1";
+    const enforcesPermissions =
+      permissionLevel === "L0" ||
+      permissionLevel === undefined ||
+      effectiveAcpPolicy !== "bypass" ||
+      suppressCliBypass === true;
     const hasExtra = Boolean(extraConfigOptions && Object.keys(extraConfigOptions).length > 0);
-    if ((!model && !effort && !modeId && !hasExtra && permissionLevel !== "L0") || signal?.aborted) {
+    if ((!model && !effort && !modeId && !hasExtra && !enforcesPermissions) || signal?.aborted) {
       return;
     }
     const options = entry.sessionConfigOptions.get(sessionId) ?? [];
@@ -7783,25 +7920,43 @@ export class AcpProviderAdapter {
 
     entry.appliedOptions.set(sessionId, applied);
 
-    // Apply persisted native modeId (strictly enforcing L0 write-mode safety guard)
+    // Proactively downgrade self-approving initial modes (e.g. Codex `agent` / `agent-full-access` /
+    // `workspace-write`, Claude `bypassPermissions` / `acceptEdits` / `auto`) whenever Nous enforces
+    // permissions — BEFORE applying orthogonal `opts.modeId` so `collaboration_mode` never masks it.
+    if (enforcesPermissions && !signal?.aborted) {
+      await this.enforceSafeInitialMode(
+        entry,
+        sessionId,
+        {
+          permissionLevel,
+          requestedModeId: modeId,
+          suppressCliBypass,
+        },
+        signal,
+      );
+    }
+
+    // Apply persisted native modeId (strictly guarding L0 write modes and bypass/auto escalation
+    // whenever Nous enforces permissions / suppressCliBypass is active)
     if (modeId && !signal?.aborted) {
       const modeInfo = entry.sessionModes.get(sessionId);
+      const requestedClassified = this.classifyModeForSession(entry, sessionId, modeId);
       const isForbiddenOnL0 =
-        permissionLevel === "L0" && isWriteCapableModeId(modeId, modeInfo?.availableModes);
+        permissionLevel === "L0" && requestedClassified.requiresWritePermission;
+      const isForbiddenUnderEnforced =
+        permissionLevel !== "L0" &&
+        enforcesPermissions &&
+        (requestedClassified.semantic === "bypass" ||
+          requestedClassified.semantic === "auto" ||
+          (suppressCliBypass === true && requestedClassified.semantic === "accept_edits"));
       const alreadyApplied =
         entry.appliedModes.get(sessionId) === modeId || modeInfo?.currentModeId === modeId;
-      if (!isForbiddenOnL0 && !alreadyApplied) {
+      if (!isForbiddenOnL0 && !isForbiddenUnderEnforced && !alreadyApplied) {
         const ok = await this.applyModeOnEntry(entry, sessionId, modeId, signal);
         if (ok) {
           this.emitNativeMetaSnapshot(entry, sessionId);
         }
       }
-    }
-
-    // L0 fail-closed initial mode enforcement: proactively downgrade any write-capable initial mode
-    // (e.g. Claude `bypassPermissions` or Codex `agent` / `agent-full-access`) before `session/prompt`.
-    if (permissionLevel === "L0" && !signal?.aborted) {
-      await this.enforceL0SafeInitialMode(entry, sessionId, modeId, signal);
     }
 
     // Apply persisted extra provider-specific configOptions (e.g. fast, ultracode)

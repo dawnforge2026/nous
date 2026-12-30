@@ -735,7 +735,10 @@ export class AcpWarmPool {
     });
 
     const prepared = spec.sandbox
-      ? prepareSandboxedCommand(spec.command, spawnArgs, spec.sandbox)
+      ? prepareSandboxedCommand(spec.command, spawnArgs, {
+          ...spec.sandbox,
+          cwd: spec.sandbox.cwd ?? resolvedCwd,
+        })
       : {
           executable: spec.command,
           args: spawnArgs,
