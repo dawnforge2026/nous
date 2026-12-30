@@ -603,6 +603,8 @@ export interface ConversationComposerProps {
   isSecondaryPane?: boolean;
   /** True when this composer pane holds active Split View focus (guards global shortcuts like Cmd+Shift+E). */
   isFocusedPane?: boolean;
+  /** True on mobile/touch viewports to suppress desktop-only keyboard shortcut hints. */
+  isMobileViewport?: boolean;
   onCancel: () => Promise<void>;
   onSendOrSteer: (opts?: { forceSteer?: boolean }) => Promise<void>;
 }
@@ -684,6 +686,7 @@ export function ConversationComposer({
   modelMenuOpenNonce = 0,
   isSecondaryPane = false,
   isFocusedPane = true,
+  isMobileViewport = false,
   onCancel,
   onSendOrSteer,
 }: ConversationComposerProps) {
@@ -1523,6 +1526,13 @@ export function ConversationComposer({
   }, [activeLightboxItem, activeLightboxIdx, imageAttachments]);
 
   const shortcutLabels = formatSendShortcutLabels(activeSendShortcut, isMac);
+  const suppressDesktopShortcutHints = Boolean(
+    isMobileViewport ||
+      (typeof window !== "undefined" &&
+        typeof window.matchMedia === "function" &&
+        window.matchMedia("(pointer: coarse)").matches &&
+        window.matchMedia("(hover: none)").matches),
+  );
   const hasStashedDraft = Boolean(
     rollbackEdit &&
       (rollbackEdit.stashedDraft.text.trim().length > 0 ||
@@ -2450,17 +2460,29 @@ export function ConversationComposer({
                 ? "当前为只读历史分段，请点击上方「回到最新段」继续对话..."
                 : resolvedActiveNativeCommand
                   ? resolvedActiveNativeCommand.inputHint
-                    ? `${resolvedActiveNativeCommand.inputHint}（${shortcutLabels.hintText}）`
-                    : `输入 /${resolvedActiveNativeCommand.name} 参数或目标说明（${shortcutLabels.hintText}）...`
+                    ? suppressDesktopShortcutHints
+                      ? resolvedActiveNativeCommand.inputHint
+                      : `${resolvedActiveNativeCommand.inputHint}（${shortcutLabels.hintText}）`
+                    : suppressDesktopShortcutHints
+                      ? `输入 /${resolvedActiveNativeCommand.name} 参数或目标说明...`
+                      : `输入 /${resolvedActiveNativeCommand.name} 参数或目标说明（${shortcutLabels.hintText}）...`
                   : rollbackEdit
-                    ? `编辑第 ${rollbackEdit.turnIndex} 轮指令 · 支持删改附件、粘贴截图或拖拽文件（${shortcutLabels.hintText}，Esc 取消）...`
+                    ? suppressDesktopShortcutHints
+                      ? `编辑第 ${rollbackEdit.turnIndex} 轮指令 · 支持删改附件或重新发送...`
+                      : `编辑第 ${rollbackEdit.turnIndex} 轮指令 · 支持删改附件、粘贴截图或拖拽文件（${shortcutLabels.hintText}，Esc 取消）...`
                     : session.status === "awaiting_approval"
                       ? "等待高危操作审批中 · 可在上方审批、点击停止或输入实时纠偏..."
                       : isRunning
                         ? effectiveBusySendMode === "queue"
-                          ? `任务运行中 · ${shortcutLabels.sendComboLabel} 排队发送，Alt+Enter 立即中途插话纠偏...`
-                          : `任务运行中 · 输入内容按 ${shortcutLabels.sendComboLabel} 或 Alt+Enter 可直接中途插话纠偏 (Live Steer)...`
-                        : `输入指令、/ 唤起原生指令或 ${pasteShortcutLabel} 粘贴截图（${shortcutLabels.hintText}）...`
+                          ? suppressDesktopShortcutHints
+                            ? "任务运行中 · 输入内容加入待发队列..."
+                            : `任务运行中 · ${shortcutLabels.sendComboLabel} 排队发送，Alt+Enter 立即中途插话纠偏...`
+                          : suppressDesktopShortcutHints
+                            ? "任务运行中 · 输入内容即时插话纠偏..."
+                            : `任务运行中 · 输入内容按 ${shortcutLabels.sendComboLabel} 或 Alt+Enter 可直接中途插话纠偏 (Live Steer)...`
+                        : suppressDesktopShortcutHints
+                          ? "输入指令，或输入 / 唤起原生指令与模板..."
+                          : `输入指令、/ 唤起原生指令或 ${pasteShortcutLabel} 粘贴截图（${shortcutLabels.hintText}）...`
             }
             style={{
               width: "100%",
@@ -2509,7 +2531,11 @@ export function ConversationComposer({
                     className="nous-composer-icon-btn nous-touch-target"
                     data-active={templatePopoverOpen ? "true" : "false"}
                     disabled={isViewingOlderSegment}
-                    title={`上传文件/截图或打开指令与模板（支持 ${pasteShortcutLabel} 粘贴与 / 唤起）`}
+                    title={
+                      suppressDesktopShortcutHints
+                        ? "上传文件/截图或打开指令与模板"
+                        : `上传文件/截图或打开指令与模板（支持 ${pasteShortcutLabel} 粘贴与 / 唤起）`
+                    }
                     aria-label="添加附件或打开指令与提示词模板"
                   >
                     <Plus size={14} />
@@ -3636,7 +3662,7 @@ export function ConversationComposer({
                     data-testid="composer-video-preview-player"
                     style={{
                       maxWidth: "min(88vw, 960px)",
-                      maxHeight: "calc(100vh - 160px)",
+                      maxHeight: "calc(var(--nous-vh, 100vh) - 160px)",
                       borderRadius: 10,
                       background: "#090b10",
                       boxShadow: "var(--shadow-float)",

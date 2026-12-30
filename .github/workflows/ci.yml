@@ -277,6 +277,9 @@ jobs:
       - name: Build all packages and apps
         run: pnpm build
 
+      - name: Enforce Web critical bundle budget gate
+        run: node scripts/check-web-bundle-budget.mjs
+
       - name: Run unit & E2E tests (Hub, Node-Agent & Web)
         run: pnpm -r --filter "./apps/*" --filter "!@nous/cli" --filter "!@nous/desktop-tauri" --workspace-concurrency=2 --if-present test --maxWorkers=2
 

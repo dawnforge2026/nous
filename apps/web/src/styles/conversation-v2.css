@@ -1059,6 +1059,7 @@
   position: relative;
   max-width: min(92vw, 1280px);
   max-height: calc(100vh - 120px);
+  max-height: calc(100dvh - 120px);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -1069,6 +1070,7 @@
 .nous-lightbox-img {
   max-width: min(88vw, 1200px);
   max-height: calc(100vh - 148px);
+  max-height: calc(100dvh - 148px);
   border-radius: 10px;
   box-shadow: var(--shadow-float);
   object-fit: contain;
@@ -1557,6 +1559,7 @@
   width: 344px;
   max-width: calc(100vw - 24px);
   max-height: min(470px, calc(100vh - 110px));
+  max-height: min(470px, calc(100dvh - 110px));
   display: flex;
   flex-direction: column;
   overflow: hidden;

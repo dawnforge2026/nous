@@ -352,7 +352,7 @@ describe("Wave 0A: Web & Desktop Tauri P0 Bug, Layout, Z-Index, IME & Hot-Reload
       }
     }
 
-    expect(resolveThemeMetaColor("dark")).toBe("#0e0f12");
-    expect(resolveThemeMetaColor("light")).toBe("#ffffff");
+    expect(resolveThemeMetaColor("dark")).toBe("#090a0d");
+    expect(resolveThemeMetaColor("light")).toBe("#f8f8fa");
   });
 });

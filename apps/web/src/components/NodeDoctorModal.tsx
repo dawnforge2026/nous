@@ -586,7 +586,7 @@ export function NodeDoctorModal({
           data-testid="node-doctor-modal"
           style={{
             width: "min(680px, calc(100vw - 24px))",
-            maxHeight: "calc(100vh - 36px)",
+            maxHeight: "calc(var(--nous-vh, 100vh) - 36px)",
             padding: 20,
             display: "flex",
             flexDirection: "column",

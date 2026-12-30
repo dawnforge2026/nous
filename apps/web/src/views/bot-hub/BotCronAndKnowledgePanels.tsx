@@ -614,7 +614,7 @@ export function BotPromptPreviewDialog({
           className="radix-content"
           style={{
             width: "min(860px, calc(100vw - 24px))",
-            maxHeight: "calc(100vh - 48px)",
+            maxHeight: "calc(var(--nous-vh, 100vh) - 48px)",
             display: "flex",
             flexDirection: "column",
             gap: 12,

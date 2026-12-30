@@ -76,6 +76,7 @@ function AppShell() {
     resolvedTheme,
     toggleLightDarkTheme,
     isMobileViewport,
+    isPhoneViewport,
     isNarrowDesktop,
   } = useThemeAndViewport();
 
@@ -334,6 +335,10 @@ function AppShell() {
       isMacOverlay={isMacOverlay}
       isMacFullscreen={isMacFullscreen}
       isMobileViewport={isMobileViewport}
+      isPhoneViewport={isPhoneViewport}
+      wsConnected={ws.wsConnected}
+      inboxBadgeCount={cockpit.inboxBadgeCount}
+      totalWorkstreamAttention={cockpit.totalWorkstreamAttention}
       desktopInfo={conn.desktopInfo}
       localProfiles={conn.localProfiles}
       savedHubs={conn.savedHubs}
@@ -553,7 +558,7 @@ function AppShell() {
               {centerStage}
             </div>
             {nav.inspectorOpen && (
-              <div style={{ position: "absolute", inset: 0, zIndex: 20, background: "var(--bg-canvas)", display: "flex", flexDirection: "column" }}>
+              <div className="nous-mobile-inspector-layer" style={{ position: "absolute", inset: 0, zIndex: 20, background: "var(--bg-canvas)", display: "flex", flexDirection: "column" }}>
                 {rightInspectorEl}
               </div>
             )}

@@ -572,7 +572,7 @@ export function ArtifactGallery({
                     display: "block",
                     width: lightbox.zoom > 1 ? `${Math.round(lightbox.zoom * 100)}%` : "auto",
                     maxWidth: lightbox.zoom > 1 ? "none" : "100%",
-                    maxHeight: lightbox.zoom > 1 ? "none" : "calc(100vh - 110px)",
+                    maxHeight: lightbox.zoom > 1 ? "none" : "calc(var(--nous-vh, 100vh) - 110px)",
                     height: "auto",
                     objectFit: "contain",
                     borderRadius: 8,
