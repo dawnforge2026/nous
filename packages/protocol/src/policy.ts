@@ -75,6 +75,8 @@ export const HARD_L2_RULE_IDS = [
   "rm_unquoted_expansion",
   "nous_channel_send",
   "hub_tool:nous_channel_send",
+  "mobile_protected_device",
+  "mobile_sensitive_app",
 ] as const;
 
 const HARD_L2_RULE_SET: ReadonlySet<string> = new Set(HARD_L2_RULE_IDS);
@@ -94,6 +96,8 @@ export const SOFT_L2_RULE_IDS = [
   "hub_tool:nous_computer_launch_app",
   "hub_tool:nous_worktree_remove",
   "hub_tool:nous_browser_act:upload",
+  "mobile_device_read",
+  "mobile_device_write",
 ] as const;
 
 export const DEFAULT_PROTECTED_BRANCH_PATTERNS = [
@@ -297,6 +301,8 @@ export const ApprovalRequestSchema = z.object({
   riskTier: ApprovalRiskTierSchema.optional(),
   /** Canonical scope hint for scoped Soft L2 grants (e.g. `rule:git_push_feature:fix/foo`). */
   grantScopeHint: z.string().min(1).optional(),
+  /** Optional bounded TTL (ms) persisted as `expiresAt = resolvedAt + grantTtlMs` when Soft L2 `allow_session`/`allow_tree` is granted. */
+  grantTtlMs: z.number().int().positive().optional(),
   /** Declarative L2 Invariant guard rule that triggered this approval escalation. */
   matchedInvariantGuard: MatchedInvariantGuardSchema.optional(),
   rawInput: z.unknown().optional(),

@@ -37,6 +37,8 @@ interface RawParsedNode {
   contentDesc?: string;
   bounds?: MobileCuaRect;
   clickable?: boolean;
+  longClickable?: boolean;
+  checkable?: boolean;
   editable?: boolean;
   scrollable?: boolean;
   enabled?: boolean;
@@ -138,6 +140,11 @@ function normalizeIosRole(rawType?: string): string {
   if (lower === "scrollview" || lower === "table" || lower === "collectionview") return "scroll_view";
   if (lower === "navigationbar") return "navigation_bar";
   if (lower === "tabbar") return "tab_bar";
+  if (lower === "tab") return "tab";
+  if (lower === "icon") return "icon";
+  if (lower === "slider") return "slider";
+  if (lower === "segmentedcontrol") return "segmented_control";
+  if (lower === "menuitem") return "menu_item";
   if (lower === "image") return "image";
   if (lower === "link") return "link";
   if (lower === "application") return "application";
@@ -167,6 +174,15 @@ function normalizeHarmonyRole(rawType?: string): string {
   if (lower === "checkbox" || lower === "checkboxgroup") return "checkbox";
   if (lower === "radio" || lower === "radiobutton") return "radio_button";
   if (lower === "toggle" || lower === "switch") return "switch";
+  if (lower === "griditem") return "grid_item";
+  if (lower === "listitem") return "list_item";
+  if (lower === "appicon") return "app_icon";
+  if (lower === "bubbletextview") return "bubble_text_view";
+  if (lower === "menuitem") return "menu_item";
+  if (lower === "tabbar") return "tab_bar";
+  if (lower === "tabcontent") return "tab_content";
+  if (lower === "card") return "card";
+  if (lower === "slider") return "slider";
   if (lower === "text" || lower === "span" || lower === "textclock") return "text";
   if (lower === "image" || lower === "symbolglyph") return "image";
   if (
@@ -281,6 +297,8 @@ function parseHarmonyUitestNode(raw: unknown): RawParsedNode | null {
     (isTextInputLike && HARMONY_PASSWORD_HINT_RE.test(hintHaystack));
 
   const clickable = parseBoolAttr(attrs.clickable);
+  const longClickable = parseBoolAttr(attrs.longClickable);
+  const checkable = parseBoolAttr(attrs.checkable);
   const scrollable = parseBoolAttr(attrs.scrollable);
   const enabled = parseBoolAttr(attrs.enabled);
   const focused = parseBoolAttr(attrs.focused);
@@ -305,6 +323,8 @@ function parseHarmonyUitestNode(raw: unknown): RawParsedNode | null {
     ...(description !== undefined ? { contentDesc: description } : {}),
     ...(bounds ? { bounds } : {}),
     ...(clickable !== undefined ? { clickable } : {}),
+    ...(longClickable !== undefined ? { longClickable } : {}),
+    ...(checkable !== undefined ? { checkable } : {}),
     ...(editable !== undefined ? { editable } : {}),
     ...(scrollable !== undefined ? { scrollable } : {}),
     ...(enabled !== undefined ? { enabled } : {}),
@@ -328,25 +348,76 @@ function parseBoolAttr(val: unknown): boolean | undefined {
   return undefined;
 }
 
+const INTERACTIVE_ROLES = new Set([
+  "button",
+  "pop_up_button",
+  "image_button",
+  "text_field",
+  "secure_text_field",
+  "search_field",
+  "checkbox",
+  "radio_button",
+  "switch",
+  "link",
+  "cell",
+  "icon",
+  "tab",
+  "tab_bar",
+  "tab_content",
+  "slider",
+  "segmented_control",
+  "menu_item",
+  "grid_item",
+  "list_item",
+  "app_icon",
+  "bubble_text_view",
+  "card",
+]);
+
 function isInteractiveNode(node: RawParsedNode): boolean {
-  if (node.clickable || node.editable || node.scrollable || node.isPassword) return true;
   if (
-    node.role === "button" ||
-    node.role === "pop_up_button" ||
-    node.role === "image_button" ||
-    node.role === "text_field" ||
-    node.role === "secure_text_field" ||
-    node.role === "search_field" ||
-    node.role === "checkbox" ||
-    node.role === "radio_button" ||
-    node.role === "switch" ||
-    node.role === "link" ||
-    node.role === "cell"
+    node.clickable ||
+    node.longClickable ||
+    node.checkable ||
+    node.editable ||
+    node.scrollable ||
+    node.isPassword
   ) {
     return true;
   }
-  return false;
+  return INTERACTIVE_ROLES.has(node.role);
 }
+
+/**
+ * Collects visible non-password descendant text/contentDesc labels for an interactive container
+ * (e.g. a clickable ArkUI `GridItem` / `ListItem` / `Column` wrapping an icon + `Text`),
+ * strictly skipping password subtrees so sensitive inputs never leak into aggregated labels.
+ */
+function aggregateDescendantLabels(node: RawParsedNode, maxLen = 200): string | undefined {
+  const parts: string[] = [];
+  const seen = new Set<string>();
+  const walk = (children: readonly RawParsedNode[], depth: number): void => {
+    if (depth > 8 || parts.length >= 8) return;
+    for (const child of children) {
+      if (child.isPassword || child.role === "secure_text_field") continue;
+      // Avoid pulling labels from nested distinct interactive controls unless they are text-like
+      const candidate = child.text?.trim() || child.contentDesc?.trim();
+      if (candidate && !seen.has(candidate)) {
+        seen.add(candidate);
+        parts.push(candidate);
+      }
+      if (child.children.length > 0) {
+        walk(child.children, depth + 1);
+      }
+    }
+  };
+  walk(node.children, 0);
+  if (parts.length === 0) return undefined;
+  const joined = parts.join(" ").trim();
+  return joined.length > maxLen ? `${joined.slice(0, maxLen - 1)}…` : joined;
+}
+
+const MAX_RAW_DOM_RECURSION_DEPTH = 64;
 
 function finalizeTree(
   roots: RawParsedNode[],
@@ -358,19 +429,12 @@ function finalizeTree(
   let redactedPasswordCount = 0;
   let nodeCount = 0;
 
-  const visit = (raw: RawParsedNode, depth: number): MobileCuaElementNode[] => {
-    if (depth > maxDepth) return [];
+  const visit = (raw: RawParsedNode, emittedDepth: number, rawDepth: number): MobileCuaElementNode[] => {
+    if (emittedDepth > maxDepth || rawDepth > MAX_RAW_DOM_RECURSION_DEPTH) return [];
 
     const isPassword = Boolean(raw.isPassword || raw.role === "secure_text_field");
     if (isPassword) {
       redactedPasswordCount += 1;
-    }
-
-    const childNodes: MobileCuaElementNode[] = [];
-    if (depth < maxDepth) {
-      for (const child of raw.children) {
-        childNodes.push(...visit(child, depth + 1));
-      }
     }
 
     const interactive = raw.interactive ?? isInteractiveNode(raw);
@@ -383,29 +447,46 @@ function finalizeTree(
         (raw.accessibilityId && raw.accessibilityId.length > 0),
     );
 
+    const isPureLayoutWrapper =
+      raw.role === "container" || raw.role === "view" || raw.role === "other";
+
+    // Collapse skipped / pure-layout wrappers BEFORE incrementing `emittedDepth`
+    // so deeply nested ArkUI Column/Row/Stack hierarchies do not exhaust `maxDepth: 12`.
     if (interactiveOnly && !interactive && !isPassword) {
-      return childNodes;
+      const promoted: MobileCuaElementNode[] = [];
+      for (const child of raw.children) {
+        promoted.push(...visit(child, emittedDepth, rawDepth + 1));
+      }
+      return promoted;
     }
-    if (!interactiveOnly && !hasMeaningfulIdentity && childNodes.length > 0) {
-      // Collapse pure layout wrappers without any identity/text when keeping tree compact
-      if (raw.role === "container" || raw.role === "view" || raw.role === "other") {
-        return childNodes;
+    if (!interactiveOnly && !hasMeaningfulIdentity && isPureLayoutWrapper && raw.children.length > 0) {
+      const promoted: MobileCuaElementNode[] = [];
+      for (const child of raw.children) {
+        promoted.push(...visit(child, emittedDepth, rawDepth + 1));
+      }
+      return promoted;
+    }
+
+    const childNodes: MobileCuaElementNode[] = [];
+    if (emittedDepth < maxDepth) {
+      for (const child of raw.children) {
+        childNodes.push(...visit(child, emittedDepth + 1, rawDepth + 1));
       }
     }
 
     const ref = `@m${nextRefNum++}`;
     nodeCount += 1;
 
-    const text = isPassword
-      ? MOBILE_CUA_PASSWORD_REDACTED
-      : raw.text !== undefined && raw.text.length > 0
-        ? raw.text
-        : undefined;
-    const contentDesc = isPassword
-      ? undefined
-      : raw.contentDesc !== undefined && raw.contentDesc.length > 0
-        ? raw.contentDesc
-        : undefined;
+    let rawText = raw.text !== undefined && raw.text.length > 0 ? raw.text : undefined;
+    const rawDesc =
+      raw.contentDesc !== undefined && raw.contentDesc.length > 0 ? raw.contentDesc : undefined;
+
+    if (!isPassword && interactive && rawText === undefined && rawDesc === undefined && raw.children.length > 0) {
+      rawText = aggregateDescendantLabels(raw);
+    }
+
+    const text = isPassword ? MOBILE_CUA_PASSWORD_REDACTED : rawText;
+    const contentDesc = isPassword ? undefined : rawDesc;
 
     const out: MobileCuaElementNode = {
       ref,
@@ -431,7 +512,7 @@ function finalizeTree(
 
   const tree: MobileCuaElementNode[] = [];
   for (const root of roots) {
-    tree.push(...visit(root, 1));
+    tree.push(...visit(root, 1, 1));
   }
   return { tree, redactedPasswordCount, nodeCount };
 }
@@ -467,6 +548,8 @@ export function parseAndroidUiAutomatorXml(
     const role = normalizeAndroidRole(attrs["class"]);
     const isPassword = parseBoolAttr(attrs["password"]) === true;
     const clickable = parseBoolAttr(attrs["clickable"]);
+    const longClickable = parseBoolAttr(attrs["long-clickable"]);
+    const checkable = parseBoolAttr(attrs["checkable"]);
     const scrollable = parseBoolAttr(attrs["scrollable"]);
     const enabled = parseBoolAttr(attrs["enabled"]);
     const focused = parseBoolAttr(attrs["focused"]);
@@ -488,6 +571,8 @@ export function parseAndroidUiAutomatorXml(
       ...(contentDesc !== undefined ? { contentDesc } : {}),
       ...(bounds ? { bounds } : {}),
       ...(clickable !== undefined ? { clickable } : {}),
+      ...(longClickable !== undefined ? { longClickable } : {}),
+      ...(checkable !== undefined ? { checkable } : {}),
       ...(editable !== undefined ? { editable } : {}),
       ...(scrollable !== undefined ? { scrollable } : {}),
       ...(enabled !== undefined ? { enabled } : {}),
@@ -663,6 +748,9 @@ function parseGenericJsonNode(raw: unknown): RawParsedNode | null {
     ) {
       bounds = { x, y, width, height };
     }
+  }
+  if (!bounds) {
+    bounds = parseAxFrameString(rec.AXFrame ?? rec.frame);
   }
 
   const accessibilityId =

@@ -57,6 +57,17 @@ export type MobileCuaPlatform = z.infer<typeof MobileCuaPlatformSchema>;
 export const MobileCuaDeviceKindSchema = z.enum(["emulator", "simulator", "real"]);
 export type MobileCuaDeviceKind = z.infer<typeof MobileCuaDeviceKindSchema>;
 
+export const MobileCuaDeviceTransportSchema = z.enum([
+  "usb",
+  "tcp",
+  "wireless",
+  "simulator",
+  "emulator",
+  "hot_http",
+  "unknown",
+]);
+export type MobileCuaDeviceTransport = z.infer<typeof MobileCuaDeviceTransportSchema>;
+
 export const MobileCuaDeviceStateSchema = z.enum([
   "online",
   "booted",
@@ -97,6 +108,8 @@ export const MobileCuaErrorCodeSchema = z.enum([
   "UNSUPPORTED_ACTION",
   "SCRIPT_TIMEOUT",
   "SCRIPT_MAX_OPS_EXCEEDED",
+  "DEVICE_PROTECTED",
+  "POLICY_ESCALATION_REQUIRED",
 ]);
 export type MobileCuaErrorCode = z.infer<typeof MobileCuaErrorCodeSchema>;
 
@@ -122,7 +135,224 @@ export const MOBILE_CUA_JSONRPC_ERROR_CODES: Record<MobileCuaErrorCode, number> 
   UNSUPPORTED_ACTION: -32114,
   SCRIPT_TIMEOUT: -32115,
   SCRIPT_MAX_OPS_EXCEEDED: -32116,
+  DEVICE_PROTECTED: -32117,
+  POLICY_ESCALATION_REQUIRED: -32118,
 };
+
+/**
+ * Parses a dotted IPv4 address into an unsigned 32-bit integer (or `null` when invalid).
+ */
+export function parseMobileIpv4ToUint32(rawIp: string): number | null {
+  const ip = rawIp.trim();
+  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(ip);
+  if (!m) return null;
+  const a = Number(m[1]);
+  const b = Number(m[2]);
+  const c = Number(m[3]);
+  const d = Number(m[4]);
+  if (a > 255 || b > 255 || c > 255 || d > 255) return null;
+  return (((a << 24) >>> 0) + ((b << 16) >>> 0) + ((c << 8) >>> 0) + d) >>> 0;
+}
+
+export interface ParsedMobileIpv4Cidr {
+  cidr: string;
+  prefix: number;
+  start: number;
+  end: number;
+}
+
+/**
+ * Parses an IPv4 CIDR block (`a.b.c.d/prefix`), strictly rejecting prefixes `< 8` (i.e. `/0`–`/7`)
+ * or `> 32` to prevent overly broad device policy rules.
+ */
+export function parseMobileIpv4Cidr(rawCidr: string): ParsedMobileIpv4Cidr | null {
+  const trimmed = rawCidr.trim();
+  const slashIdx = trimmed.indexOf("/");
+  if (slashIdx <= 0 || slashIdx !== trimmed.lastIndexOf("/")) return null;
+  const ipPart = trimmed.slice(0, slashIdx);
+  const prefixStr = trimmed.slice(slashIdx + 1);
+  if (!/^\d{1,2}$/.test(prefixStr)) return null;
+  const prefix = Number.parseInt(prefixStr, 10);
+  if (!Number.isInteger(prefix) || prefix < 8 || prefix > 32) return null;
+  const ipVal = parseMobileIpv4ToUint32(ipPart);
+  if (ipVal === null) return null;
+  const mask = prefix === 32 ? 0xffffffff : (~((1 << (32 - prefix)) - 1) >>> 0);
+  const start = (ipVal & mask) >>> 0;
+  const hostSpan = prefix === 32 ? 0 : ((1 << (32 - prefix)) - 1) >>> 0;
+  const end = (start + hostSpan) >>> 0;
+  return { cidr: trimmed, prefix, start, end };
+}
+
+/**
+ * Extracts optional IPv4 address and TCP port from a mobile deviceId (e.g. `10.0.1.5:39123` or `10.0.1.5`).
+ */
+export function parseMobileDeviceHostPort(
+  deviceId: string,
+): { host: string; ipv4: number | null; port: number | null } | null {
+  const trimmed = deviceId.trim();
+  if (!trimmed) return null;
+  const v4Port = /^(\d{1,3}(?:\.\d{1,3}){3}):(\d{1,5})$/.exec(trimmed);
+  if (v4Port) {
+    const ipv4 = parseMobileIpv4ToUint32(v4Port[1]!);
+    const port = Number.parseInt(v4Port[2]!, 10);
+    if (ipv4 === null || !Number.isInteger(port) || port < 1 || port > 65535) return null;
+    return { host: v4Port[1]!, ipv4, port };
+  }
+  const bareV4 = /^(\d{1,3}(?:\.\d{1,3}){3})$/.exec(trimmed);
+  if (bareV4) {
+    const ipv4 = parseMobileIpv4ToUint32(bareV4[1]!);
+    if (ipv4 === null) return null;
+    return { host: bareV4[1]!, ipv4, port: null };
+  }
+  const v6Port = /^\[([0-9a-fA-F:]+)\]:(\d{1,5})$/.exec(trimmed);
+  if (v6Port) {
+    const port = Number.parseInt(v6Port[2]!, 10);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) return null;
+    return { host: v6Port[1]!, ipv4: null, port };
+  }
+  const hostPort = /^([a-zA-Z0-9._-]+):(\d{1,5})$/.exec(trimmed);
+  if (hostPort) {
+    const port = Number.parseInt(hostPort[2]!, 10);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) return null;
+    return { host: hostPort[1]!, ipv4: null, port };
+  }
+  return null;
+}
+
+/**
+ * Validates that a `deviceIdPattern` glob is non-empty and not a bare wildcard (`*`, `**`, `*:*`, etc.).
+ */
+export function isSafeMobileDeviceIdPattern(rawPattern: string): boolean {
+  const trimmed = rawPattern.trim();
+  if (!trimmed) return false;
+  const literalOnly = trimmed.replace(/[*?:]/g, "").trim();
+  return literalOnly.length > 0;
+}
+
+/**
+ * Case-insensitive glob matcher (`*` and `?`) for normalized Mobile CUA device IDs.
+ */
+export function matchesMobileDeviceIdPattern(deviceId: string, pattern: string): boolean {
+  const normId = normalizeMobileCuaDeviceId(deviceId);
+  const normPattern = normalizeMobileCuaDeviceId(pattern);
+  if (!normId || !normPattern) return false;
+  const escaped = normPattern
+    .replace(/[.+^${}()|[\]\\]/g, "\\$&")
+    .replace(/\*/g, ".*")
+    .replace(/\?/g, ".");
+  return new RegExp(`^${escaped}$`, "i").test(normId);
+}
+
+/**
+ * Infers the effective transport for a device when `device.transport` was not explicitly populated.
+ */
+export function inferMobileDeviceTransport(device: {
+  deviceId: string;
+  kind?: MobileCuaDeviceKind;
+  driver?: MobileCuaDriverKind;
+  transport?: MobileCuaDeviceTransport;
+}): MobileCuaDeviceTransport {
+  if (device.transport) return device.transport;
+  if (device.driver === "android_hot_http" || device.driver === "ios_wda_http") {
+    return "hot_http";
+  }
+  if (device.kind === "simulator") return "simulator";
+  if (device.kind === "emulator") return "emulator";
+  const lower = device.deviceId.trim().toLowerCase();
+  if (lower.includes("_adb-tls-connect._tcp") || lower.includes(".local:")) {
+    return "wireless";
+  }
+  if (parseMobileDeviceHostPort(device.deviceId) !== null) {
+    return "tcp";
+  }
+  return lower.length > 0 ? "usb" : "unknown";
+}
+
+export const MobileCuaProtectedDeviceActionSchema = z.enum(["deny", "require_l2"]);
+export type MobileCuaProtectedDeviceAction = z.infer<typeof MobileCuaProtectedDeviceActionSchema>;
+
+export const MobileCuaProtectedDeviceRuleSchema = z.object({
+  deviceId: z
+    .string()
+    .trim()
+    .min(1)
+    .refine((id) => !id.includes("*"), {
+      message: "protectedDevices.deviceId must be an exact device identifier without wildcards",
+    }),
+  label: z.string().trim().min(1).optional(),
+  action: MobileCuaProtectedDeviceActionSchema.default("require_l2"),
+  allowReadL1: z.literal(false).default(false),
+});
+export type MobileCuaProtectedDeviceRule = z.infer<typeof MobileCuaProtectedDeviceRuleSchema>;
+export type MobileCuaProtectedDeviceRuleInput = z.input<typeof MobileCuaProtectedDeviceRuleSchema>;
+
+export const MobileCuaRuleDecisionSchema = z.enum([
+  "allow_l1",
+  "require_l2_soft",
+  "require_l2_hard",
+  "deny",
+]);
+export type MobileCuaRuleDecision = z.infer<typeof MobileCuaRuleDecisionSchema>;
+
+export const MobileCuaPortRangeSchema = z
+  .union([
+    z.object({
+      min: z.number().int().min(1).max(65535),
+      max: z.number().int().min(1).max(65535),
+    }),
+    z
+      .tuple([
+        z.number().int().min(1).max(65535),
+        z.number().int().min(1).max(65535),
+      ])
+      .transform(([min, max]) => ({ min, max })),
+  ])
+  .refine((r) => r.min <= r.max, {
+    message: "portRange min must be <= max",
+  });
+export type MobileCuaPortRange = z.infer<typeof MobileCuaPortRangeSchema>;
+export type MobileCuaPortRangeInput = z.input<typeof MobileCuaPortRangeSchema>;
+
+export const MobileCuaDeviceRuleMatchSchema = z
+  .object({
+    platform: MobileCuaPlatformSchema.optional(),
+    kind: MobileCuaDeviceKindSchema.optional(),
+    transport: MobileCuaDeviceTransportSchema.optional(),
+    deviceIdPattern: z
+      .string()
+      .trim()
+      .min(1)
+      .refine((pat) => isSafeMobileDeviceIdPattern(pat), {
+        message: 'deviceIdPattern must not be a bare wildcard (e.g. "*")',
+      })
+      .optional(),
+    cidr: z
+      .string()
+      .trim()
+      .min(1)
+      .refine((c) => parseMobileIpv4Cidr(c) !== null, {
+        message: "cidr must be a valid IPv4 CIDR with prefix /8../32 (/0../7 are rejected)",
+      })
+      .optional(),
+    portRange: MobileCuaPortRangeSchema.optional(),
+  })
+  .superRefine((m, ctx) => {
+    if (
+      m.platform === undefined &&
+      m.kind === undefined &&
+      m.transport === undefined &&
+      m.deviceIdPattern === undefined &&
+      m.cidr === undefined &&
+      m.portRange === undefined
+    ) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: "deviceRules.match must specify at least one predicate",
+      });
+    }
+  });
+export type MobileCuaDeviceRuleMatch = z.infer<typeof MobileCuaDeviceRuleMatchSchema>;
+export type MobileCuaDeviceRuleMatchInput = z.input<typeof MobileCuaDeviceRuleMatchSchema>;
 
 export const MobileCuaDeviceRuleSchema = z.object({
   deviceId: z.string().trim().min(1),
@@ -140,13 +370,331 @@ export const MobileCuaAppRuleSchema = z.object({
 });
 export type MobileCuaAppRule = z.infer<typeof MobileCuaAppRuleSchema>;
 
+export const MobileCuaDynamicDeviceRuleSchema = z.object({
+  id: z.string().trim().min(1).max(128),
+  label: z.string().trim().min(1).optional(),
+  match: MobileCuaDeviceRuleMatchSchema,
+  readDecision: MobileCuaRuleDecisionSchema.default("require_l2_soft"),
+  writeDecision: MobileCuaRuleDecisionSchema.default("require_l2_hard"),
+  sessionGrantTtlMs: z.number().int().min(60_000).max(86_400_000).default(7_200_000),
+  allowlistApps: z.array(MobileCuaAppRuleSchema).optional(),
+});
+export type MobileCuaDynamicDeviceRule = z.infer<typeof MobileCuaDynamicDeviceRuleSchema>;
+export type MobileCuaDynamicDeviceRuleInput = z.input<typeof MobileCuaDynamicDeviceRuleSchema>;
+
+/**
+ * Evaluates whether a discovered mobile device matches a declarative `MobileCuaDeviceRuleMatch`.
+ */
+export function matchesMobileCuaDeviceRule(
+  device: {
+    deviceId: string;
+    platform: MobileCuaPlatform;
+    kind: MobileCuaDeviceKind;
+    driver?: MobileCuaDriverKind;
+    transport?: MobileCuaDeviceTransport;
+  },
+  match: MobileCuaDeviceRuleMatch,
+): boolean {
+  if (match.platform !== undefined && device.platform !== match.platform) {
+    return false;
+  }
+  if (match.kind !== undefined && device.kind !== match.kind) {
+    return false;
+  }
+  if (match.transport !== undefined) {
+    const effectiveTransport = inferMobileDeviceTransport(device);
+    if (effectiveTransport !== match.transport) {
+      return false;
+    }
+  }
+  if (
+    match.deviceIdPattern !== undefined &&
+    !matchesMobileDeviceIdPattern(device.deviceId, match.deviceIdPattern)
+  ) {
+    return false;
+  }
+  if (match.cidr !== undefined) {
+    const parsedCidr = parseMobileIpv4Cidr(match.cidr);
+    const parsedHost = parseMobileDeviceHostPort(device.deviceId);
+    if (!parsedCidr || !parsedHost || parsedHost.ipv4 === null) {
+      return false;
+    }
+    if (parsedHost.ipv4 < parsedCidr.start || parsedHost.ipv4 > parsedCidr.end) {
+      return false;
+    }
+  }
+  if (match.portRange !== undefined) {
+    const parsedHost = parseMobileDeviceHostPort(device.deviceId);
+    if (!parsedHost || parsedHost.port === null) {
+      return false;
+    }
+    if (parsedHost.port < match.portRange.min || parsedHost.port > match.portRange.max) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export interface MobileCuaClaimDomain {
+  source: string;
+  platform?: MobileCuaPlatform;
+  kind?: MobileCuaDeviceKind;
+  transport?: MobileCuaDeviceTransport;
+  exactId?: string;
+  deviceIdPattern?: string;
+  cidr?: ParsedMobileIpv4Cidr;
+  portRange?: { min: number; max: number };
+}
+
+function allowedTransportsForKind(kind: MobileCuaDeviceKind): ReadonlySet<MobileCuaDeviceTransport> {
+  switch (kind) {
+    case "simulator":
+      return new Set(["simulator", "hot_http", "unknown"]);
+    case "emulator":
+      return new Set(["emulator", "tcp", "hot_http", "unknown"]);
+    case "real":
+      return new Set(["usb", "tcp", "wireless", "hot_http", "unknown"]);
+  }
+}
+
+function effectiveAllowedTransports(claim: MobileCuaClaimDomain): Set<MobileCuaDeviceTransport> {
+  const all: MobileCuaDeviceTransport[] = [
+    "usb",
+    "tcp",
+    "wireless",
+    "simulator",
+    "emulator",
+    "hot_http",
+    "unknown",
+  ];
+  let allowed = new Set<MobileCuaDeviceTransport>(all);
+  if (claim.kind) {
+    const byKind = allowedTransportsForKind(claim.kind);
+    allowed = new Set([...allowed].filter((t) => byKind.has(t)));
+  }
+  if (claim.transport) {
+    allowed = allowed.has(claim.transport) ? new Set([claim.transport]) : new Set();
+  }
+  if (claim.cidr) {
+    // IPv4 CIDR device IDs are network-attached (tcp, wireless, or emulator on loopback/tcp)
+    const cidrTransports = new Set<MobileCuaDeviceTransport>(["tcp", "wireless", "emulator"]);
+    allowed = new Set([...allowed].filter((t) => cidrTransports.has(t)));
+  }
+  return allowed;
+}
+
+function extractLiteralPrefix(pattern: string): string {
+  const norm = normalizeMobileCuaDeviceId(pattern);
+  const idx = norm.search(/[*?]/);
+  return idx < 0 ? norm : norm.slice(0, idx);
+}
+
+function extractLiteralSuffix(pattern: string): string {
+  const norm = normalizeMobileCuaDeviceId(pattern);
+  const lastStar = norm.lastIndexOf("*");
+  const lastQ = norm.lastIndexOf("?");
+  const lastWild = Math.max(lastStar, lastQ);
+  return lastWild < 0 ? norm : norm.slice(lastWild + 1);
+}
+
+function ipv4PatternCanMatchCidr(pattern: string, cidr: ParsedMobileIpv4Cidr): boolean {
+  const norm = normalizeMobileCuaDeviceId(pattern);
+  const prefix = extractLiteralPrefix(norm);
+  // Any IPv4 device ID starts with digits and dots (optional `:port`).
+  if (prefix.length > 0 && !/^[0-9.:]+$/.test(prefix)) {
+    return false;
+  }
+  // If pattern has no wildcards, check exact IPv4 match against CIDR directly.
+  if (!/[*?]/.test(norm)) {
+    const parsed = parseMobileDeviceHostPort(norm);
+    if (!parsed || parsed.ipv4 === null) return false;
+    return parsed.ipv4 >= cidr.start && parsed.ipv4 <= cidr.end;
+  }
+  // Check first octet compatibility when literal prefix contains first octet + dot
+  const firstDot = prefix.indexOf(".");
+  if (firstDot > 0) {
+    const firstOctet = Number.parseInt(prefix.slice(0, firstDot), 10);
+    if (!Number.isInteger(firstOctet) || firstOctet < 0 || firstOctet > 255) return false;
+    const minFirst = (cidr.start >>> 24) & 0xff;
+    const maxFirst = (cidr.end >>> 24) & 0xff;
+    if (firstOctet < minFirst || firstOctet > maxFirst) return false;
+  }
+  return true;
+}
+
+function exactIdMatchesClaim(exactId: string, claim: MobileCuaClaimDomain): boolean {
+  const normId = normalizeMobileCuaDeviceId(exactId);
+  if (claim.exactId !== undefined) {
+    return normId === normalizeMobileCuaDeviceId(claim.exactId);
+  }
+  if (
+    claim.deviceIdPattern !== undefined &&
+    !matchesMobileDeviceIdPattern(normId, claim.deviceIdPattern)
+  ) {
+    return false;
+  }
+  if (claim.cidr !== undefined) {
+    const parsed = parseMobileDeviceHostPort(normId);
+    if (!parsed || parsed.ipv4 === null) return false;
+    if (parsed.ipv4 < claim.cidr.start || parsed.ipv4 > claim.cidr.end) return false;
+  }
+  if (claim.portRange !== undefined) {
+    const parsed = parseMobileDeviceHostPort(normId);
+    if (!parsed || parsed.port === null) return false;
+    if (parsed.port < claim.portRange.min || parsed.port > claim.portRange.max) return false;
+  }
+  return true;
+}
+
+/**
+ * Fail-closed symbolic claim-domain intersection predicate across
+ * `platform × kind × transport × exactId × CIDR × portRange × prefix`.
+ * Returns `false` ONLY when the two claim domains are provably disjoint; returns `true` otherwise.
+ */
+export function mobileCuaClaimsCanOverlap(
+  a: MobileCuaClaimDomain,
+  b: MobileCuaClaimDomain,
+): boolean {
+  // 1. Platform axis
+  if (a.platform !== undefined && b.platform !== undefined && a.platform !== b.platform) {
+    return false;
+  }
+  // 2. Kind axis
+  if (a.kind !== undefined && b.kind !== undefined && a.kind !== b.kind) {
+    return false;
+  }
+  // 3. Transport × Kind cross-axis compatibility
+  const transportsA = effectiveAllowedTransports(a);
+  const transportsB = effectiveAllowedTransports(b);
+  let sharedTransport = false;
+  for (const t of transportsA) {
+    if (transportsB.has(t)) {
+      sharedTransport = true;
+      break;
+    }
+  }
+  if (!sharedTransport) {
+    return false;
+  }
+
+  // 4. Exact ID checks
+  if (a.exactId !== undefined && b.exactId !== undefined) {
+    return normalizeMobileCuaDeviceId(a.exactId) === normalizeMobileCuaDeviceId(b.exactId);
+  }
+  if (a.exactId !== undefined && !exactIdMatchesClaim(a.exactId, b)) {
+    return false;
+  }
+  if (b.exactId !== undefined && !exactIdMatchesClaim(b.exactId, a)) {
+    return false;
+  }
+
+  // 5. IPv4 CIDR interval overlap
+  if (a.cidr && b.cidr) {
+    if (a.cidr.end < b.cidr.start || b.cidr.end < a.cidr.start) {
+      return false;
+    }
+  }
+
+  // 6. Port range overlap
+  if (a.portRange && b.portRange) {
+    if (a.portRange.max < b.portRange.min || b.portRange.max < a.portRange.min) {
+      return false;
+    }
+  }
+
+  // 7. Pattern vs CIDR compatibility
+  if (a.deviceIdPattern && b.cidr && !ipv4PatternCanMatchCidr(a.deviceIdPattern, b.cidr)) {
+    return false;
+  }
+  if (b.deviceIdPattern && a.cidr && !ipv4PatternCanMatchCidr(b.deviceIdPattern, a.cidr)) {
+    return false;
+  }
+
+  // 8. Pattern vs Pattern prefix/suffix disjointness
+  if (a.deviceIdPattern && b.deviceIdPattern) {
+    const normA = normalizeMobileCuaDeviceId(a.deviceIdPattern);
+    const normB = normalizeMobileCuaDeviceId(b.deviceIdPattern);
+    const hasWildA = /[*?]/.test(normA);
+    const hasWildB = /[*?]/.test(normB);
+    if (!hasWildA && !hasWildB) {
+      return normA === normB;
+    }
+    const prefA = extractLiteralPrefix(normA);
+    const prefB = extractLiteralPrefix(normB);
+    if (prefA && prefB && !prefA.startsWith(prefB) && !prefB.startsWith(prefA)) {
+      return false;
+    }
+    const sufA = extractLiteralSuffix(normA);
+    const sufB = extractLiteralSuffix(normB);
+    if (sufA && sufB && !sufA.endsWith(sufB) && !sufB.endsWith(sufA)) {
+      return false;
+    }
+  }
+
+  // Fail closed: cannot prove disjointness
+  return true;
+}
+
+/**
+ * Extracts all active symbolic claim domains declared by a `MobileCuaPolicy`
+ * (`allowlistDevices` plus non-deny `deviceRules`).
+ */
+export function extractMobileCuaClaimDomains(policy: MobileCuaPolicy): MobileCuaClaimDomain[] {
+  const claims: MobileCuaClaimDomain[] = [];
+
+  for (const rule of policy.allowlistDevices) {
+    const norm = normalizeMobileCuaDeviceId(rule.deviceId);
+    if (!norm) continue;
+    const parsedHost = parseMobileDeviceHostPort(norm);
+    claims.push({
+      source: `allowlistDevices:${rule.deviceId}`,
+      exactId: norm,
+      ...(rule.platform ? { platform: rule.platform } : {}),
+      ...(rule.kind ? { kind: rule.kind } : {}),
+      ...(parsedHost?.ipv4 !== null && parsedHost?.ipv4 !== undefined
+        ? {
+            cidr: {
+              cidr: `${parsedHost.host}/32`,
+              prefix: 32,
+              start: parsedHost.ipv4,
+              end: parsedHost.ipv4,
+            },
+          }
+        : {}),
+      ...(parsedHost?.port !== null && parsedHost?.port !== undefined
+        ? { portRange: { min: parsedHost.port, max: parsedHost.port } }
+        : {}),
+    });
+  }
+
+  for (const rule of policy.deviceRules) {
+    if (rule.readDecision === "deny" && rule.writeDecision === "deny") {
+      continue;
+    }
+    const parsedCidr = rule.match.cidr ? parseMobileIpv4Cidr(rule.match.cidr) ?? undefined : undefined;
+    claims.push({
+      source: `deviceRules:${rule.id}`,
+      ...(rule.match.platform ? { platform: rule.match.platform } : {}),
+      ...(rule.match.kind ? { kind: rule.match.kind } : {}),
+      ...(rule.match.transport ? { transport: rule.match.transport } : {}),
+      ...(rule.match.deviceIdPattern ? { deviceIdPattern: rule.match.deviceIdPattern } : {}),
+      ...(parsedCidr ? { cidr: parsedCidr } : {}),
+      ...(rule.match.portRange ? { portRange: rule.match.portRange } : {}),
+    });
+  }
+
+  return claims;
+}
+
 export const MobileCuaPolicyModeSchema = z.enum(["allowlist_only", "allowlist_with_l2"]);
 export type MobileCuaPolicyMode = z.infer<typeof MobileCuaPolicyModeSchema>;
 
 export const MobileCuaPolicySchema = z.object({
   enabled: z.boolean().default(false),
   mode: MobileCuaPolicyModeSchema.default("allowlist_only"),
+  protectedDevices: z.array(MobileCuaProtectedDeviceRuleSchema).default([]),
   allowlistDevices: z.array(MobileCuaDeviceRuleSchema).default([]),
+  deviceRules: z.array(MobileCuaDynamicDeviceRuleSchema).default([]),
   denylistDevices: z.array(z.string().trim().min(1)).default([]),
   allowlistApps: z.array(MobileCuaAppRuleSchema).default([]),
   denylistApps: z.array(z.string().trim().min(1)).default([]),
@@ -218,6 +766,7 @@ export const MobileCuaDeviceInfoSchema = z.object({
   name: z.string().min(1),
   platform: MobileCuaPlatformSchema,
   kind: MobileCuaDeviceKindSchema,
+  transport: MobileCuaDeviceTransportSchema.optional(),
   state: MobileCuaDeviceStateSchema,
   osVersion: z.string().optional(),
   model: z.string().optional(),
@@ -309,6 +858,9 @@ export const MobileCuaDevicesResultSchema = z.object({
 });
 export type MobileCuaDevicesResult = z.infer<typeof MobileCuaDevicesResultSchema>;
 
+export const MobileCuaPolicyAssumedTierSchema = z.enum(["allow_l1", "soft_l2", "hard_l2"]);
+export type MobileCuaPolicyAssumedTier = z.infer<typeof MobileCuaPolicyAssumedTierSchema>;
+
 export const MobileCuaSnapshotParamsSchema = z.object({
   deviceId: z.string().trim().min(1),
   maxDepth: z.number().int().min(1).max(24).default(12),
@@ -316,6 +868,7 @@ export const MobileCuaSnapshotParamsSchema = z.object({
   delta: z.boolean().default(false),
   baseSnapshotId: z.string().trim().min(1).optional(),
   filter: MobileCuaSnapshotFilterSchema.optional(),
+  policyAssumedTier: MobileCuaPolicyAssumedTierSchema.optional(),
 });
 export type MobileCuaSnapshotParams = z.infer<typeof MobileCuaSnapshotParamsSchema>;
 
@@ -339,6 +892,7 @@ export const MobileCuaScreenshotParamsSchema = z.object({
   quality: z.number().int().min(30).max(95).optional(),
   maxWidth: z.number().int().min(320).max(1920).optional(),
   inlineImage: z.boolean().optional(),
+  policyAssumedTier: MobileCuaPolicyAssumedTierSchema.optional(),
 });
 export type MobileCuaScreenshotParams = z.infer<typeof MobileCuaScreenshotParamsSchema>;
 
@@ -454,6 +1008,7 @@ export const MobileCuaActionParamsSchema = z.object({
     .enum(["delta_snapshot", "snapshot", "screenshot", "none"])
     .default("none"),
   inlineImage: z.boolean().optional(),
+  policyAssumedTier: MobileCuaPolicyAssumedTierSchema.optional(),
 });
 export type MobileCuaActionParams = z.infer<typeof MobileCuaActionParamsSchema>;
 
@@ -478,8 +1033,10 @@ export const MobileCuaScriptParamsSchema = z.object({
   snapshotMaxDepth: z.number().int().min(1).max(24).optional(),
   snapshotInteractiveOnly: z.boolean().optional(),
   screenshotFormat: z.enum(["jpeg", "png"]).optional(),
+  screenshotQuality: z.number().int().min(30).max(95).optional(),
   screenshotMaxWidth: z.number().int().min(320).max(1920).optional(),
   inlineImage: z.boolean().optional(),
+  policyAssumedTier: MobileCuaPolicyAssumedTierSchema.optional(),
 });
 export type MobileCuaScriptParams = z.infer<typeof MobileCuaScriptParamsSchema>;
 
@@ -517,6 +1074,16 @@ export const MobileCuaPreflightResultSchema = z.object({
   device: MobileCuaDeviceInfoSchema.optional(),
   foregroundApp: z.string().optional(),
   sensitiveCategory: MobileCuaSensitiveCategorySchema.optional(),
+  matchedRuleId: z.string().min(1).optional(),
+  approvalRuleId: z.string().min(1).optional(),
+  grantTtlMs: z.number().int().min(60_000).max(86_400_000).optional(),
+  policyRevision: z.string().min(1).optional(),
+  readDecision: MobileCuaPolicyDecisionSchema.optional(),
+  screenshotDecision: MobileCuaPolicyDecisionSchema.optional(),
+  writeDecision: MobileCuaPolicyDecisionSchema.optional(),
+  readDenyAllowSession: z.boolean().optional(),
+  writeDenyAllowSession: z.boolean().optional(),
+  deviceProtected: z.boolean().optional(),
 });
 export type MobileCuaPreflightResult = z.infer<typeof MobileCuaPreflightResultSchema>;
 
@@ -867,6 +1434,7 @@ export const MobileCuaFlowRunParamsSchema = z.object({
   screenshotQuality: z.number().int().min(30).max(95).optional(),
   screenshotMaxWidth: z.number().int().min(320).max(1920).optional(),
   inlineImage: z.boolean().optional(),
+  policyAssumedTier: MobileCuaPolicyAssumedTierSchema.optional(),
 });
 export type MobileCuaFlowRunParams = z.infer<typeof MobileCuaFlowRunParamsSchema>;
 export type MobileCuaFlowRunInput = z.input<typeof MobileCuaFlowRunParamsSchema>;

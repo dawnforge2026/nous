@@ -1928,6 +1928,12 @@ export class TurnService {
         const scopeKind = params.decision === "allow_tree" ? "tree" : "lane";
         const scopeId =
           scopeKind === "tree" ? sess.rootSessionId : sess.logicalLaneId || sess.id;
+        const grantTtlMs =
+          typeof originalReq?.grantTtlMs === "number" &&
+          Number.isFinite(originalReq.grantTtlMs) &&
+          originalReq.grantTtlMs > 0
+            ? Math.trunc(originalReq.grantTtlMs)
+            : undefined;
         persistedGrant = this.deps.upsertApprovalGrantInTx({
           scopeKind,
           scopeId,
@@ -1935,6 +1941,7 @@ export class TurnService {
           matchedRule,
           targetScope,
           grantedBy: params.resolvedBy,
+          ...(grantTtlMs !== undefined ? { expiresAt: now + grantTtlMs } : {}),
           now,
         });
         wireGrant = {

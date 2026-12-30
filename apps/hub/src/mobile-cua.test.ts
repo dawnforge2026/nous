@@ -8,6 +8,7 @@ import { HubServer } from "./hub-server.js";
 import {
   MOBILE_CUA_ERROR_HTTP_STATUS,
   MobileCuaPreflightCache,
+  MobileDeviceRouteTable,
   sanitizeMobileCuaToolInput,
 } from "./mobile-cua-helpers.js";
 import {
@@ -833,5 +834,486 @@ describe("Mobile CUA PR-1 Hub MCP, Preflight Cache, Transport Guard & REST Route
     expect(((await conflictHeal.json()) as { error: string }).error).toBe(
       "MOBILE_FLOW_VERSION_CONFLICT",
     );
+  });
+
+  it("supports unified Soft L2 device grant with bounded TTL, instant revocation, POLICY_ESCALATION_REQUIRED live Hard L2 re-escalation, protectedDevices immunity, fleet discovery & auto-routing, and inlineImage forwarding", async () => {
+    const { hub, baseUrl, wsNodeUrl, dir } = await startHub();
+
+    const cloudDevice: MobileCuaDeviceInfo = {
+      deviceId: "10.0.1.50:39123",
+      name: "Cloud Android #1",
+      platform: "android",
+      kind: "real",
+      transport: "tcp",
+      state: "online",
+      foregroundApp: "com.example.demo",
+      driver: "adb_wire",
+    };
+    const iosSimDevice: MobileCuaDeviceInfo = {
+      deviceId: "IOS-SIM-UNIQUE-99",
+      name: "iPhone 17 Sim",
+      platform: "ios",
+      kind: "simulator",
+      transport: "simulator",
+      state: "booted",
+      foregroundApp: "com.example.ios",
+      driver: "ios_simctl",
+    };
+    const sharedDevice: MobileCuaDeviceInfo = {
+      deviceId: "emulator-5554",
+      name: "Shared Emulator",
+      platform: "android",
+      kind: "emulator",
+      transport: "emulator",
+      state: "online",
+      foregroundApp: "com.example.demo",
+      driver: "adb_wire",
+    };
+
+    let sensitiveAppActive = false;
+    let protectedMode = false;
+    let preflightCallsNodeA = 0;
+    const forwardedInlineFlags: Record<string, unknown> = {};
+    let forwardedScriptQuality: unknown;
+
+    await connectMockMobileNode({
+      wsUrl: wsNodeUrl,
+      nodeId: "node-fleet-a",
+      onRpc: (method, params) => {
+        if (method === "mobile.devices") {
+          return { result: { devices: [cloudDevice, sharedDevice] } };
+        }
+        if (method === "mobile.preflight") {
+          preflightCallsNodeA += 1;
+          if (protectedMode) {
+            return {
+              result: {
+                allowed: true,
+                policyDecision: "require_l2",
+                denyAllowSession: true,
+                device: cloudDevice,
+                foregroundApp: "com.example.demo",
+                sensitiveCategory: "none",
+                approvalRuleId: "mobile_protected_device",
+                deviceProtected: true,
+                policyRevision: "rev-protected",
+              },
+            };
+          }
+          if (sensitiveAppActive) {
+            return {
+              result: {
+                allowed: true,
+                policyDecision: "require_l2",
+                denyAllowSession: true,
+                device: { ...cloudDevice, foregroundApp: "com.chase.mobile" },
+                foregroundApp: "com.chase.mobile",
+                sensitiveCategory: "banking",
+                approvalRuleId: "mobile_sensitive_app",
+                policyRevision: "rev-1",
+              },
+            };
+          }
+          return {
+            result: {
+              allowed: true,
+              policyDecision: "require_l2",
+              denyAllowSession: false,
+              device: cloudDevice,
+              foregroundApp: "com.example.demo",
+              sensitiveCategory: "none",
+              matchedRuleId: "cloud-android",
+              approvalRuleId:
+                params.operation === "write" ? "mobile_device_write" : "mobile_device_read",
+              grantTtlMs: 7_200_000,
+              policyRevision: "rev-1",
+              readDecision: "require_l2",
+              screenshotDecision: "require_l2",
+              writeDecision: "require_l2",
+              readDenyAllowSession: false,
+              writeDenyAllowSession: false,
+            },
+          };
+        }
+        // Live sensitive app shift triggers POLICY_ESCALATION_REQUIRED when Hub sent soft_l2/allow_l1
+        if (sensitiveAppActive && params.policyAssumedTier !== "hard_l2") {
+          return {
+            error: {
+              code: MOBILE_CUA_JSONRPC_ERROR_CODES.POLICY_ESCALATION_REQUIRED,
+              message: "[POLICY_ESCALATION_REQUIRED] Foreground shifted to banking app",
+              data: { errorCode: "POLICY_ESCALATION_REQUIRED" },
+            },
+          };
+        }
+        if (method === "mobile.snapshot") {
+          return {
+            result: {
+              snapshotId: "msnap_f1",
+              deviceId: String(params.deviceId),
+              platform: "android",
+              foregroundApp: sensitiveAppActive ? "com.chase.mobile" : "com.example.demo",
+              driverUsed: "adb_wire",
+              tree: [{ ref: "@m1", role: "button", text: "OK", interactive: true }],
+              redactedPasswordCount: 0,
+              nodeCount: 1,
+            },
+          };
+        }
+        if (method === "mobile.screenshot") {
+          forwardedInlineFlags.screenshot = params.inlineImage;
+          return {
+            result: {
+              screenshotId: "mshot_f1",
+              deviceId: String(params.deviceId),
+              platform: "android",
+              mimeType: "image/png",
+              base64: PNG_1X1_BASE64,
+              byteSize: Buffer.from(PNG_1X1_BASE64, "base64").byteLength,
+              driverUsed: "adb_wire",
+            },
+          };
+        }
+        if (method === "mobile.action") {
+          forwardedInlineFlags.action = params.inlineImage;
+          return {
+            result: {
+              ok: true,
+              action: String(params.action),
+              deviceId: String(params.deviceId),
+              platform: "android",
+              driverUsed: "adb_wire",
+              ...(params.finalObserve === "screenshot"
+                ? {
+                    finalScreenshot: {
+                      screenshotId: "mshot_act1",
+                      deviceId: String(params.deviceId),
+                      platform: "android",
+                      mimeType: "image/png",
+                      base64: PNG_1X1_BASE64,
+                      byteSize: Buffer.from(PNG_1X1_BASE64, "base64").byteLength,
+                      driverUsed: "adb_wire",
+                    },
+                  }
+                : {}),
+            },
+          };
+        }
+        if (method === "mobile.script") {
+          forwardedInlineFlags.script = params.inlineImage;
+          forwardedScriptQuality = params.screenshotQuality;
+          return {
+            result: {
+              ok: true,
+              deviceId: String(params.deviceId),
+              platform: "android",
+              kind: "real",
+              logs: [],
+              stateSummary: {
+                deviceId: String(params.deviceId),
+                platform: "android",
+                kind: "real",
+                driverUsed: "adb_wire",
+                opsExecuted: 1,
+                driverCalls: 1,
+                durationMs: 5,
+              },
+              finalScreenshot: {
+                screenshotId: "mshot_scr1",
+                deviceId: String(params.deviceId),
+                platform: "android",
+                mimeType: "image/png",
+                base64: PNG_1X1_BASE64,
+                byteSize: Buffer.from(PNG_1X1_BASE64, "base64").byteLength,
+                driverUsed: "adb_wire",
+              },
+            },
+          };
+        }
+        if (method === "mobile.flow_run") {
+          forwardedInlineFlags.flow_run = params.inlineImage;
+          return {
+            result: {
+              status: "completed",
+              slug: "fleet-flow",
+              version: 1,
+              deviceId: String(params.deviceId),
+              platform: "android",
+              kind: "real",
+              stepsExecuted: 1,
+              totalSteps: 1,
+              assertionsPassed: 0,
+              totalAssertions: 0,
+              driverCalls: 1,
+              durationMs: 4,
+              outputs: {},
+              stateSummary: {
+                deviceId: String(params.deviceId),
+                platform: "android",
+                kind: "real",
+                driverUsed: "adb_wire",
+                opsExecuted: 1,
+                driverCalls: 1,
+                durationMs: 4,
+              },
+              finalScreenshot: {
+                screenshotId: "mshot_flw1",
+                deviceId: String(params.deviceId),
+                platform: "android",
+                mimeType: "image/png",
+                base64: PNG_1X1_BASE64,
+                byteSize: Buffer.from(PNG_1X1_BASE64, "base64").byteLength,
+                driverUsed: "adb_wire",
+              },
+            },
+          };
+        }
+        return { result: {} };
+      },
+    });
+
+    await connectMockMobileNode({
+      wsUrl: wsNodeUrl,
+      nodeId: "node-fleet-b",
+      onRpc: (method, params) => {
+        if (method === "mobile.devices") {
+          return { result: { devices: [iosSimDevice, sharedDevice] } };
+        }
+        if (method === "mobile.preflight") {
+          return {
+            result: {
+              allowed: true,
+              policyDecision: "allow_l1",
+              denyAllowSession: false,
+              device: iosSimDevice,
+              foregroundApp: "com.example.ios",
+              sensitiveCategory: "none",
+              policyRevision: "rev-b",
+            },
+          };
+        }
+        if (method === "mobile.snapshot") {
+          return {
+            result: {
+              snapshotId: "msnap_ios_b",
+              deviceId: String(params.deviceId),
+              platform: "ios",
+              foregroundApp: "com.example.ios",
+              driverUsed: "ios_simctl",
+              tree: [{ ref: "@m1", role: "button", text: "Hello iOS", interactive: true }],
+              redactedPasswordCount: 0,
+              nodeCount: 1,
+            },
+          };
+        }
+        return { result: {} };
+      },
+    });
+
+    // Bot attempting to downgrade immutable Hard L2 mobile rules via ruleOverrides MUST be rejected fail-closed!
+    expect(() =>
+      hub.orchestrator.createBot({
+        name: "BadOverrideBot",
+        defaultNodeId: "node-fleet-a",
+        defaultProvider: "mock-acp",
+        defaultModel: "mock-model",
+        homeDir: dir,
+        permissionPolicy: "L1",
+        approvalRules: {
+          ruleOverrides: {
+            mobile_protected_device: "allow_l1",
+            mobile_sensitive_app: "allow_l1",
+          },
+        },
+      }),
+    ).toThrow(/Cannot downgrade immutable Hard L2 rule/);
+
+    const bot = hub.orchestrator.createBot({
+      name: "FleetMobileBot",
+      defaultNodeId: "node-fleet-a",
+      defaultProvider: "mock-acp",
+      defaultModel: "mock-model",
+      homeDir: dir,
+      permissionPolicy: "L1",
+    });
+    const sess = hub.orchestrator.createSession({ botId: bot.id, nodeId: "node-fleet-a" });
+
+    // Save a minimal flow in KnowledgeRepo for unified grant testing
+    await hub.knowledge.saveMobileFlow({
+      slug: "fleet-flow",
+      version: 1,
+      title: "Fleet Flow",
+      platform: "android",
+      inputs: [],
+      steps: [{ id: "s1", op: "back", optional: false }],
+      assertions: [],
+    });
+
+    // 1. Fleet-wide REST GET /api/v1/mobile/devices & MCP nous_mobile_devices
+    const fleetRest = await fetch(`${baseUrl}/api/v1/mobile/devices`, {
+      headers: { authorization: `Bearer ${hub.apiToken}` },
+    });
+    expect(fleetRest.status).toBe(200);
+    const fleetBody = (await fleetRest.json()) as {
+      scope: string;
+      nodesScanned: string[];
+      devices: Array<{ deviceId: string; nodeId: string; nodeName: string; policySummary: unknown }>;
+    };
+    expect(fleetBody.scope).toBe("fleet");
+    expect(fleetBody.nodesScanned).toEqual(["node-fleet-a", "node-fleet-b"]);
+    expect(fleetBody.devices.find((d) => d.deviceId === "IOS-SIM-UNIQUE-99")?.nodeId).toBe(
+      "node-fleet-b",
+    );
+    expect(fleetBody.devices.find((d) => d.deviceId === "10.0.1.50:39123")?.policySummary).toMatchObject({
+      platform: "android",
+      kind: "real",
+      transport: "tcp",
+    });
+
+    // Auto-route unique deviceId ("IOS-SIM-UNIQUE-99") without explicit nodeId -> routes to node-fleet-b!
+    const autoRoutedSnap = await callMcp(hub, baseUrl, sess.id, "nous_mobile_snapshot", {
+      deviceId: "IOS-SIM-UNIQUE-99",
+    });
+    expect(autoRoutedSnap.isError).toBe(false);
+    expect(JSON.parse(autoRoutedSnap.text).nodeId).toBe("node-fleet-b");
+
+    // Multi-node collision ("emulator-5554" on both node-fleet-a and node-fleet-b) -> fail-closed AMBIGUOUS_DEVICE_NODE!
+    const ambiguousSnap = await callMcp(hub, baseUrl, sess.id, "nous_mobile_snapshot", {
+      deviceId: "emulator-5554",
+    });
+    expect(ambiguousSnap.isError).toBe(true);
+    expect(ambiguousSnap.text).toContain("AMBIGUOUS_DEVICE_NODE");
+
+    // Route table unit check
+    const rt = new MobileDeviceRouteTable();
+    rt.recordDevice("n1", "dev-x");
+    rt.recordDevice("n2", "dev-x");
+    expect(rt.resolveNodeForDevice("dev-x", new Set(["n1", "n2"]))).toEqual({
+      status: "ambiguous",
+      nodeIds: ["n1", "n2"],
+    });
+    expect(rt.resolveNodeForDevice("dev-x", new Set(["n2"]))).toMatchObject({
+      status: "unique",
+      nodeId: "n2",
+    });
+
+    // 2. Unified Soft L2 grant on real TCP cloud device (NO blanket kind === "real" Hard L2 override!)
+    const actPending = callMcp(hub, baseUrl, sess.id, "nous_mobile_act", {
+      deviceId: "10.0.1.50:39123",
+      action: "back",
+      finalObserve: "screenshot",
+      inlineImage: true,
+    });
+    await new Promise((r) => setTimeout(r, 80));
+    const pending1 = hub.orchestrator.listPendingApprovals(10);
+    expect(pending1).toHaveLength(1);
+    expect(pending1[0]!.matchedRule).toBe("mobile_device_write");
+    expect(pending1[0]!.denyAllowSession).toBe(false);
+    expect(pending1[0]!.grantScopeHint).toBe("rule:mobile_device_write:mobile:node-fleet-a:10.0.1.50:39123");
+    const resolvedGrant = hub.orchestrator.resolveApproval({
+      approvalId: pending1[0]!.approvalId,
+      sessionId: sess.id,
+      decision: "allow_session",
+      resolvedBy: "owner",
+    });
+    expect(resolvedGrant.grant?.expiresAt).toBeGreaterThan(Date.now());
+    const actDone = await actPending;
+    expect(actDone.isError).toBe(false);
+    expect(forwardedInlineFlags.action).toBe(true);
+
+    // Subsequent snapshot, screenshot, script (with screenshotQuality), and flow ALL reuse the ONE unified grant with ZERO extra L2 prompts!
+    const preflightBeforeBurst = preflightCallsNodeA;
+    const snap2 = await callMcp(hub, baseUrl, sess.id, "nous_mobile_snapshot", {
+      deviceId: "10.0.1.50:39123",
+    });
+    expect(snap2.isError).toBe(false);
+    const shot2 = await callMcp(hub, baseUrl, sess.id, "nous_mobile_screenshot", {
+      deviceId: "10.0.1.50:39123",
+      inlineImage: false,
+    });
+    expect(shot2.isError).toBe(false);
+    expect(forwardedInlineFlags.screenshot).toBe(false);
+    const script2 = await callMcp(hub, baseUrl, sess.id, "nous_mobile_script", {
+      deviceId: "10.0.1.50:39123",
+      script: "await dev.back();",
+      finalObserve: "screenshot",
+      screenshotQuality: 65,
+      inlineImage: true,
+    });
+    expect(script2.isError).toBe(false);
+    expect(forwardedInlineFlags.script).toBe(true);
+    expect(forwardedScriptQuality).toBe(65);
+    const flow2 = await callMcp(hub, baseUrl, sess.id, "nous_mobile_flow", {
+      action: "run",
+      slug: "fleet-flow",
+      deviceId: "10.0.1.50:39123",
+      finalObserve: "screenshot",
+      inlineImage: true,
+    });
+    expect(flow2.isError).toBe(false);
+    expect(forwardedInlineFlags.flow_run).toBe(true);
+    // Lease-aware Soft L2 cache avoided redundant preflight scans across all 4 calls!
+    expect(preflightCallsNodeA - preflightBeforeBurst).toBeLessThanOrEqual(1);
+
+    // 3. Live sensitive app shift -> Node throws POLICY_ESCALATION_REQUIRED (-32118) ->
+    //    Hub invalidates cache and immediately triggers Hard L2 (`mobile_sensitive_app`, immune to ruleOverrides & allow_session)!
+    sensitiveAppActive = true;
+    const escalatedCall = callMcp(hub, baseUrl, sess.id, "nous_mobile_act", {
+      deviceId: "10.0.1.50:39123",
+      action: "back",
+    });
+    await new Promise((r) => setTimeout(r, 100));
+    const pendingEsc = hub.orchestrator.listPendingApprovals(10);
+    expect(pendingEsc).toHaveLength(1);
+    expect(pendingEsc[0]!.matchedRule).toBe("mobile_sensitive_app");
+    expect(pendingEsc[0]!.denyAllowSession).toBe(true);
+    hub.orchestrator.resolveApproval({
+      approvalId: pendingEsc[0]!.approvalId,
+      sessionId: sess.id,
+      decision: "allow_once",
+      resolvedBy: "owner",
+    });
+    const escalatedDone = await escalatedCall;
+    expect(escalatedDone.isError).toBe(false);
+    sensitiveAppActive = false;
+
+    // 4. Instant revocation invalidation: revoking the grant forces L2 prompt on next call
+    expect(resolvedGrant.grant?.id).toBeTruthy();
+    hub.orchestrator.revokeApprovalGrant(resolvedGrant.grant!.id);
+    const afterRevokeCall = callMcp(hub, baseUrl, sess.id, "nous_mobile_act", {
+      deviceId: "10.0.1.50:39123",
+      action: "back",
+    });
+    await new Promise((r) => setTimeout(r, 80));
+    const pendingAfterRevoke = hub.orchestrator.listPendingApprovals(10);
+    expect(pendingAfterRevoke).toHaveLength(1);
+    hub.orchestrator.resolveApproval({
+      approvalId: pendingAfterRevoke[0]!.approvalId,
+      sessionId: sess.id,
+      decision: "reject",
+      resolvedBy: "owner",
+    });
+    const revokedRes = await afterRevokeCall;
+    expect(revokedRes.isError).toBe(true);
+    expect(revokedRes.text).toContain("L2_APPROVAL_REJECTED");
+
+    // 5. `protectedDevices` (`mobile_protected_device`) stays Hard L2 despite bot `ruleOverrides: { mobile_protected_device: "allow_l1" }`
+    protectedMode = true;
+    hub.mobileCuaPreflightCache.clear();
+    const protCall = callMcp(hub, baseUrl, sess.id, "nous_mobile_snapshot", {
+      deviceId: "10.0.1.50:39123",
+    });
+    await new Promise((r) => setTimeout(r, 80));
+    const pendingProt = hub.orchestrator.listPendingApprovals(10);
+    expect(pendingProt).toHaveLength(1);
+    expect(pendingProt[0]!.matchedRule).toBe("mobile_protected_device");
+    expect(pendingProt[0]!.denyAllowSession).toBe(true);
+    hub.orchestrator.resolveApproval({
+      approvalId: pendingProt[0]!.approvalId,
+      sessionId: sess.id,
+      decision: "reject",
+      resolvedBy: "owner",
+    });
+    const protRes = await protCall;
+    expect(protRes.isError).toBe(true);
   });
 });

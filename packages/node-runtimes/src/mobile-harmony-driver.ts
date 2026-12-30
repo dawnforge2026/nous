@@ -1,12 +1,14 @@
 import { randomUUID } from "node:crypto";
-import { mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
-import type {
-  MobileCuaActionParams,
-  MobileCuaDeviceInfo,
-  MobileCuaElementNode,
-  MobileCuaScreenSize,
+import {
+  parseMobileDeviceHostPort,
+  type MobileCuaActionParams,
+  type MobileCuaDeviceInfo,
+  type MobileCuaDeviceTransport,
+  type MobileCuaElementNode,
+  type MobileCuaScreenSize,
 } from "@nous/protocol";
 import { MobileCuaError } from "./mobile-cua-error.js";
 import {
@@ -168,6 +170,63 @@ export function parseHarmonyListTargets(
   return out;
 }
 
+const HARMONY_SYSTEM_CHROME_BUNDLES = new Set([
+  "com.ohos.sceneboard",
+  "com.huawei.hmos.sceneboard",
+  "com.ohos.systemui",
+  "com.huawei.hmos.systemui",
+  "com.ohos.launcher",
+  "com.huawei.hmos.launcher",
+  "com.ohos.screenlock",
+  "com.huawei.hmos.screenlock",
+]);
+
+export function isHarmonySystemChromeBundle(bundleName?: string | null): boolean {
+  const norm = (bundleName ?? "").trim().toLowerCase();
+  if (!norm) return false;
+  return (
+    HARMONY_SYSTEM_CHROME_BUNDLES.has(norm) ||
+    norm.endsWith(".sceneboard") ||
+    norm.endsWith(".systemui")
+  );
+}
+
+/**
+ * Prefers a non-system-chrome HarmonyOS bundleName from layout (`WindowScene`/`Stage`)
+ * over `aa dump` / `WindowManagerService` chrome noise.
+ */
+export function pickPreferredHarmonyForeground(
+  layoutBundle?: string,
+  liveBundle?: string,
+): string | undefined {
+  const cleanLayout = layoutBundle?.trim() || undefined;
+  const cleanLive = liveBundle?.trim() || undefined;
+  if (cleanLayout && !isHarmonySystemChromeBundle(cleanLayout)) {
+    return cleanLayout;
+  }
+  if (cleanLive && !isHarmonySystemChromeBundle(cleanLive)) {
+    return cleanLive;
+  }
+  return cleanLayout ?? cleanLive;
+}
+
+function isHdcCommandError(res: SafeSubprocessResult): boolean {
+  if (res.exitCode !== 0) return true;
+  const combined = `${res.stdout}\n${res.stderr}`;
+  if (/\[Fail\]/i.test(combined)) return true;
+  if (/^\s*error:/im.test(combined)) return true;
+  if (/(?:no such file|file not exist|open file failed|cannot open|failed to open)/i.test(combined)) {
+    return true;
+  }
+  return false;
+}
+
+function inferHarmonyTransport(connectKey: string, kind: MobileCuaDeviceInfo["kind"]): MobileCuaDeviceTransport {
+  if (kind === "emulator") return "emulator";
+  if (parseMobileDeviceHostPort(connectKey) !== null) return "tcp";
+  return "usb";
+}
+
 /**
  * Best-effort parser for HarmonyOS foreground bundle name from `aa dump -a` or
  * `hidumper -s WindowManagerService -a -a`.
@@ -175,26 +234,89 @@ export function parseHarmonyListTargets(
 export function parseHarmonyForegroundApp(output: string): string | undefined {
   if (!output || !output.trim()) return undefined;
 
-  // 1. Parse `aa dump -a` mission/ability blocks for FOREGROUND / ACTIVE / RESUMED records
-  const blocks = output.split(/(?=AbilityRecord ID\b|Mission ID\b)/);
-  for (const block of blocks) {
-    if (!/state\s*#(?:FOREGROUND|ACTIVE|RESUMED)\b/i.test(block)) continue;
-    const bundleMatch = /bundle\s+name\s*\[([^\]]+)\]/i.exec(block);
-    if (bundleMatch?.[1]?.trim()) return bundleMatch[1].trim();
-    const appMatch = /app\s+name\s*\[([^\]]+)\]/i.exec(block);
-    if (appMatch?.[1]?.trim()) return appMatch[1].trim();
-    const missionMatch = /mission\s+name\s*#\[#?([A-Za-z0-9._-]+):/i.exec(block);
-    if (missionMatch?.[1]?.trim()) return missionMatch[1].trim();
+  // 1. Parse `aa dump -a` without detaching `Mission ID` from its `AbilityRecord` children.
+  //    Collect all FOREGROUND / ACTIVE / RESUMED bundles and prefer real user apps over
+  //    always-foreground system chrome (sceneboard / systemui / launcher).
+  const aaCandidates: string[] = [];
+  let currentMissionBundle: string | undefined;
+  let currentAbilityBundle: string | undefined;
+  let currentAbilityState: string | undefined;
+
+  const flushAbility = () => {
+    if (
+      currentAbilityState &&
+      /^(?:FOREGROUND|ACTIVE|RESUMED)$/i.test(currentAbilityState)
+    ) {
+      const candidate = currentAbilityBundle ?? currentMissionBundle;
+      if (candidate) aaCandidates.push(candidate);
+    }
+    currentAbilityBundle = undefined;
+    currentAbilityState = undefined;
+  };
+
+  for (const rawLine of output.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+
+    if (/^Mission ID\b/i.test(line)) {
+      flushAbility();
+      const missionMatch = /mission\s+name\s*#\[#?([A-Za-z0-9._-]+):/i.exec(line);
+      currentMissionBundle = missionMatch?.[1]?.trim() || undefined;
+      continue;
+    }
+    if (/^AbilityRecord ID\b/i.test(line)) {
+      flushAbility();
+      continue;
+    }
+    const bundleMatch = /bundle\s+name\s*\[([^\]]+)\]/i.exec(line);
+    if (bundleMatch?.[1]?.trim()) {
+      currentAbilityBundle = bundleMatch[1].trim();
+      continue;
+    }
+    const appMatch = /app\s+name\s*\[([^\]]+)\]/i.exec(line);
+    if (appMatch?.[1]?.trim() && !currentAbilityBundle) {
+      currentAbilityBundle = appMatch[1].trim();
+      continue;
+    }
+    const stateMatch = /state\s*#([A-Za-z_]+)/i.exec(line);
+    if (stateMatch?.[1]) {
+      currentAbilityState = stateMatch[1].trim();
+      continue;
+    }
+  }
+  flushAbility();
+
+  if (aaCandidates.length > 0) {
+    const nonChrome = aaCandidates.find((b) => !isHarmonySystemChromeBundle(b));
+    return nonChrome ?? aaCandidates[0];
   }
 
-  // 2. Fallback: parse `hidumper -s WindowManagerService -a -a`
+  // 2. Fallback: parse `hidumper -s WindowManagerService -a -a` matching the exact `WinId` column
   const focusIdMatch = /Focus\s+window:\s*(\d+)/i.exec(output);
   if (focusIdMatch?.[1]) {
     const focusWinId = focusIdMatch[1];
-    for (const line of output.split(/\r?\n/)) {
-      if (!new RegExp(`\\b${focusWinId}\\b`).test(line)) continue;
-      // Match reverse-DNS bundle name token on the focused window row
-      const pkgMatch = /\b([a-zA-Z][a-zA-Z0-9_]*(?:\.[a-zA-Z0-9_]+){1,})\b/.exec(line);
+    const lines = output.split(/\r?\n/);
+    let winIdColIdx = -1;
+    let windowNameColIdx = 0;
+
+    for (const rawLine of lines) {
+      const trimmed = rawLine.trim();
+      if (!trimmed) continue;
+      if (/\bWindowName\b/i.test(trimmed) && /\bWinId\b/i.test(trimmed)) {
+        const headers = trimmed.split(/\s+/);
+        winIdColIdx = headers.findIndex((h) => h.toLowerCase() === "winid");
+        const nameIdx = headers.findIndex((h) => h.toLowerCase() === "windowname");
+        if (nameIdx >= 0) windowNameColIdx = nameIdx;
+        continue;
+      }
+      const cols = trimmed.split(/\s+/);
+      const effectiveWinIdIdx = winIdColIdx >= 0 ? winIdColIdx : 3;
+      if (cols.length <= effectiveWinIdIdx) continue;
+      if (cols[effectiveWinIdIdx] !== focusWinId) continue;
+
+      const winNameToken = cols[windowNameColIdx] ?? cols[0] ?? "";
+      // Strip trailing window index suffix if attached (e.g. `com.example.app0` -> check reverse-DNS token)
+      const pkgMatch = /^([a-zA-Z][a-zA-Z0-9_]*(?:\.[a-zA-Z0-9_]+){1,})/.exec(winNameToken);
       if (pkgMatch?.[1]) return pkgMatch[1];
     }
   }
@@ -287,15 +409,132 @@ function detectImageMimeType(
   return fallback;
 }
 
-function extractBundleNameFromLayout(layout: unknown): string | undefined {
-  if (!layout || typeof layout !== "object" || Array.isArray(layout)) return undefined;
-  const rec = layout as Record<string, unknown>;
-  const attrs =
-    rec.attributes && typeof rec.attributes === "object" && !Array.isArray(rec.attributes)
-      ? (rec.attributes as Record<string, unknown>)
-      : rec;
-  const bn = attrs.bundleName;
-  return typeof bn === "string" && bn.trim().length > 0 ? bn.trim() : undefined;
+function parseHarmonyBoundsRect(raw: unknown): { x: number; y: number; width: number; height: number } | undefined {
+  if (typeof raw === "string") {
+    const m = /^\[\s*(-?\d+)\s*,\s*(-?\d+)\s*\]\[\s*(-?\d+)\s*,\s*(-?\d+)\s*\]$/.exec(raw.trim());
+    if (!m) return undefined;
+    const x1 = Number(m[1]);
+    const y1 = Number(m[2]);
+    const x2 = Number(m[3]);
+    const y2 = Number(m[4]);
+    if (!Number.isFinite(x1) || !Number.isFinite(y1) || !Number.isFinite(x2) || !Number.isFinite(y2)) {
+      return undefined;
+    }
+    const width = Math.max(0, x2 - x1);
+    const height = Math.max(0, y2 - y1);
+    return width > 0 && height > 0 ? { x: x1, y: y1, width, height } : undefined;
+  }
+  if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+    const rec = raw as Record<string, unknown>;
+    if (
+      rec.left !== undefined &&
+      rec.top !== undefined &&
+      rec.right !== undefined &&
+      rec.bottom !== undefined
+    ) {
+      const x1 = Number(rec.left);
+      const y1 = Number(rec.top);
+      const x2 = Number(rec.right);
+      const y2 = Number(rec.bottom);
+      if (Number.isFinite(x1) && Number.isFinite(y1) && Number.isFinite(x2) && Number.isFinite(y2)) {
+        const width = Math.max(0, x2 - x1);
+        const height = Math.max(0, y2 - y1);
+        return width > 0 && height > 0 ? { x: x1, y: y1, width, height } : undefined;
+      }
+    }
+    const x = Number(rec.x ?? 0);
+    const y = Number(rec.y ?? 0);
+    const width = Number(rec.width);
+    const height = Number(rec.height);
+    if (Number.isFinite(width) && Number.isFinite(height) && width > 0 && height > 0) {
+      return { x: Number.isFinite(x) ? x : 0, y: Number.isFinite(y) ? y : 0, width, height };
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Extracts authoritative layout coordinate space (`screenSize`) from the root (or largest
+ * `WindowScene`/`Stage`) bounds in `uitest dumpLayout` JSON, overriding mismatched
+ * `RenderService activeMode` resolutions (e.g. `720x1604` vs `1080x2406`).
+ */
+export function extractHarmonyScreenSizeFromLayout(layout: unknown): MobileCuaScreenSize | undefined {
+  if (!layout || typeof layout !== "object") return undefined;
+  const items = Array.isArray(layout) ? layout : [layout];
+
+  let bestRoot: MobileCuaScreenSize | undefined;
+  let bestScene: MobileCuaScreenSize | undefined;
+
+  const inspectNode = (node: unknown, depth: number): void => {
+    if (depth > 3 || !node || typeof node !== "object" || Array.isArray(node)) return;
+    const rec = node as Record<string, unknown>;
+    const attrs =
+      rec.attributes && typeof rec.attributes === "object" && !Array.isArray(rec.attributes)
+        ? (rec.attributes as Record<string, unknown>)
+        : rec;
+    const rawType = String(attrs.type ?? rec.type ?? "").trim().toLowerCase();
+    const rect = parseHarmonyBoundsRect(attrs.bounds ?? attrs.origBounds);
+    if (rect) {
+      const candidate: MobileCuaScreenSize = {
+        width: Math.round(rect.width),
+        height: Math.round(rect.height),
+      };
+      const area = candidate.width * candidate.height;
+      if (depth === 0 || rawType === "root") {
+        if (!bestRoot || area > bestRoot.width * bestRoot.height) bestRoot = candidate;
+      } else if (rawType === "windowscene" || rawType === "stage" || rawType === "root") {
+        if (!bestScene || area > bestScene.width * bestScene.height) bestScene = candidate;
+      }
+    }
+    if (Array.isArray(rec.children)) {
+      for (const child of rec.children) inspectNode(child, depth + 1);
+    }
+  };
+
+  for (const item of items) inspectNode(item, 0);
+  return bestRoot ?? bestScene;
+}
+
+/**
+ * Extracts foreground `bundleName` from HarmonyOS `uitest dumpLayout` JSON, checking root as well
+ * as top-level `WindowScene`/`Stage` nodes and preferring non-system-chrome user apps.
+ */
+export function extractBundleNameFromLayout(layout: unknown): string | undefined {
+  if (!layout || typeof layout !== "object") return undefined;
+  const items = Array.isArray(layout) ? layout : [layout];
+  const sceneCandidates: string[] = [];
+  const otherCandidates: string[] = [];
+
+  const inspect = (node: unknown, depth: number): void => {
+    if (depth > 4 || !node || typeof node !== "object" || Array.isArray(node)) return;
+    const rec = node as Record<string, unknown>;
+    const attrs =
+      rec.attributes && typeof rec.attributes === "object" && !Array.isArray(rec.attributes)
+        ? (rec.attributes as Record<string, unknown>)
+        : rec;
+    const rawType = String(attrs.type ?? rec.type ?? "").trim().toLowerCase();
+    const bn = typeof attrs.bundleName === "string" && attrs.bundleName.trim().length > 0
+      ? attrs.bundleName.trim()
+      : undefined;
+    if (bn) {
+      if (rawType === "windowscene" || rawType === "stage") {
+        sceneCandidates.push(bn);
+      } else {
+        otherCandidates.push(bn);
+      }
+    }
+    if (Array.isArray(rec.children)) {
+      for (const child of rec.children) inspect(child, depth + 1);
+    }
+  };
+
+  for (const item of items) inspect(item, 0);
+
+  const preferredScene = sceneCandidates.find((b) => !isHarmonySystemChromeBundle(b));
+  if (preferredScene) return preferredScene;
+  const preferredOther = otherCandidates.find((b) => !isHarmonySystemChromeBundle(b));
+  if (preferredOther) return preferredOther;
+  return sceneCandidates[0] ?? otherCandidates[0];
 }
 
 export interface HarmonyActionPayload {
@@ -438,12 +677,14 @@ export class HarmonyHdcAdapter {
         const kind: MobileCuaDeviceInfo["kind"] = isLikelyHarmonyEmulator(target.connectKey)
           ? "emulator"
           : "real";
+        const transport = inferHarmonyTransport(target.connectKey, kind);
         if (target.state !== "online") {
           return {
             deviceId: target.connectKey,
             name: target.connectKey,
             platform: "harmony",
             kind,
+            transport,
             state: target.state,
             driver: "harmony_hdc",
           };
@@ -490,6 +731,7 @@ export class HarmonyHdcAdapter {
           name: model ? `${model} (${target.connectKey})` : target.connectKey,
           platform: "harmony",
           kind,
+          transport,
           state: target.state,
           ...(model ? { model } : {}),
           ...(osVersion ? { osVersion } : {}),
@@ -538,12 +780,13 @@ export class HarmonyHdcAdapter {
 
   /**
    * Dumps HarmonyOS `uitest` layout JSON to a unique remote temp file, pulls it to a local
-   * `mktemp` dir, parses the JSON, and unconditionally removes both remote & local temp files.
+   * `mktemp` dir, parses the JSON, extracts authoritative layout `screenSize` and `foregroundApp`,
+   * and fires-and-forgets remote temp cleanup while unconditionally cleaning local temp files.
    */
   public async dumpLayout(
     connectKey: string,
     opts?: { timeoutMs?: number; signal?: AbortSignal },
-  ): Promise<{ layout: unknown; foregroundApp?: string }> {
+  ): Promise<{ layout: unknown; foregroundApp?: string; screenSize?: MobileCuaScreenSize }> {
     const target = this.assertSafeConnectKey(connectKey);
     const timeoutMs = opts?.timeoutMs ?? 12_000;
     const uid = randomUUID().replaceAll("-", "");
@@ -556,7 +799,7 @@ export class HarmonyHdcAdapter {
         ["-t", target, "shell", "uitest", "dumpLayout", "-p", remotePath],
         { timeoutMs, signal: opts?.signal },
       );
-      if (dumpRes.exitCode !== 0) {
+      if (isHdcCommandError(dumpRes)) {
         throw new MobileCuaError(
           "DRIVER_UNAVAILABLE",
           `hdc uitest dumpLayout failed: ${dumpRes.stderr.trim() || dumpRes.stdout.trim() || `exit ${dumpRes.exitCode}`}`,
@@ -567,7 +810,7 @@ export class HarmonyHdcAdapter {
         ["-t", target, "file", "recv", remotePath, localPath],
         { timeoutMs, signal: opts?.signal },
       );
-      if (recvRes.exitCode !== 0) {
+      if (isHdcCommandError(recvRes) || !existsSync(localPath)) {
         throw new MobileCuaError(
           "DRIVER_UNAVAILABLE",
           `hdc file recv layout failed: ${recvRes.stderr.trim() || recvRes.stdout.trim() || `exit ${recvRes.exitCode}`}`,
@@ -585,12 +828,14 @@ export class HarmonyHdcAdapter {
         );
       }
       const foregroundApp = extractBundleNameFromLayout(layout);
+      const screenSize = extractHarmonyScreenSizeFromLayout(layout);
       return {
         layout,
         ...(foregroundApp ? { foregroundApp } : {}),
+        ...(screenSize ? { screenSize } : {}),
       };
     } finally {
-      await this.removeRemoteTempFile(target, remotePath);
+      void this.removeRemoteTempFile(target, remotePath);
       try {
         rmSync(workDir, { recursive: true, force: true });
       } catch {
@@ -600,8 +845,10 @@ export class HarmonyHdcAdapter {
   }
 
   /**
-   * Captures a display screenshot via `snapshot_display`, pulls it via `hdc file recv`, validates
-   * `<= 4 MiB`, and unconditionally cleans up both remote and local temporary files.
+   * Captures a display screenshot via `snapshot_display` (defaulting to `.jpeg`, since HarmonyOS
+   * `snapshot_display -f` rejects `.png` while still exiting 0) with `uitest screenCap -p` `.png`
+   * fallback, validates stdout/stderr `[Fail]`/`error:` AND `existsSync(localPath)` before reading,
+   * enforces `<= 4 MiB`, and performs fire-and-forget remote temp cleanup.
    */
   public async screenshot(
     connectKey: string,
@@ -615,63 +862,88 @@ export class HarmonyHdcAdapter {
     const target = this.assertSafeConnectKey(connectKey);
     const timeoutMs = opts?.timeoutMs ?? 12_000;
     const maxBytes = opts?.maxBytes ?? MOBILE_HARMONY_MAX_SCREENSHOT_BYTES;
-    const requestedFormat = opts?.format ?? "jpeg";
-    const ext = requestedFormat === "png" ? "png" : "jpeg";
     const uid = randomUUID().replaceAll("-", "");
-    let remotePath = `/data/local/tmp/nous_shot_${uid}.${ext}`;
     const workDir = realpathSync(mkdtempSync(join(tmpdir(), "nous-hdc-shot-")));
-    let localPath = join(workDir, `shot.${ext}`);
+    const remotePathsToClean: string[] = [];
 
-    try {
-      let snapRes = await this.runHdc(
-        ["-t", target, "shell", "snapshot_display", "-f", remotePath],
-        { timeoutMs, signal: opts?.signal },
-      );
-
-      // Some OpenHarmony builds only support .jpeg in `snapshot_display`; fallback cleanly if .png fails.
-      if (snapRes.exitCode !== 0 && ext === "png") {
-        await this.removeRemoteTempFile(target, remotePath);
-        remotePath = `/data/local/tmp/nous_shot_${uid}.jpeg`;
-        localPath = join(workDir, "shot.jpeg");
-        snapRes = await this.runHdc(
-          ["-t", target, "shell", "snapshot_display", "-f", remotePath],
-          { timeoutMs, signal: opts?.signal },
-        );
+    const tryCaptureAndRecv = async (
+      shellArgs: readonly string[],
+      remotePath: string,
+      localPath: string,
+    ): Promise<{ ok: true; data: Buffer } | { ok: false; detail: string }> => {
+      remotePathsToClean.push(remotePath);
+      const snapRes = await this.runHdc(["-t", target, "shell", ...shellArgs], {
+        timeoutMs,
+        signal: opts?.signal,
+      });
+      if (isHdcCommandError(snapRes)) {
+        return {
+          ok: false,
+          detail: snapRes.stderr.trim() || snapRes.stdout.trim() || `exit ${snapRes.exitCode}`,
+        };
       }
-
-      if (snapRes.exitCode !== 0) {
-        throw new MobileCuaError(
-          "DRIVER_UNAVAILABLE",
-          `hdc snapshot_display failed: ${snapRes.stderr.trim() || snapRes.stdout.trim() || `exit ${snapRes.exitCode}`}`,
-        );
-      }
-
       const recvRes = await this.runHdc(
         ["-t", target, "file", "recv", remotePath, localPath],
         { timeoutMs, signal: opts?.signal },
       );
-      if (recvRes.exitCode !== 0) {
-        throw new MobileCuaError(
-          "DRIVER_UNAVAILABLE",
-          `hdc file recv screenshot failed: ${recvRes.stderr.trim() || recvRes.stdout.trim() || `exit ${recvRes.exitCode}`}`,
-        );
+      if (isHdcCommandError(recvRes) || !existsSync(localPath)) {
+        return {
+          ok: false,
+          detail: recvRes.stderr.trim() || recvRes.stdout.trim() || `file not received (${localPath})`,
+        };
       }
-
       const data = readFileSync(localPath);
       if (data.byteLength === 0) {
-        throw new MobileCuaError("DRIVER_UNAVAILABLE", "HarmonyOS snapshot_display produced empty file");
+        return { ok: false, detail: "captured screenshot file is empty" };
       }
+      return { ok: true, data };
+    };
+
+    try {
+      // Primary: `snapshot_display -f <remote>.jpeg` (universally accepted on HarmonyOS/OpenHarmony)
+      const jpegRemote = `/data/local/tmp/nous_shot_${uid}.jpeg`;
+      const jpegLocal = join(workDir, "shot.jpeg");
+      let attempt = await tryCaptureAndRecv(
+        ["snapshot_display", "-f", jpegRemote],
+        jpegRemote,
+        jpegLocal,
+      );
+      let usedRemote = jpegRemote;
+
+      // Fallback: `uitest screenCap -p <remote>.png` when snapshot_display fails or is unsupported
+      if (!attempt.ok) {
+        const pngRemote = `/data/local/tmp/nous_shot_${uid}.png`;
+        const pngLocal = join(workDir, "shot.png");
+        const fallback = await tryCaptureAndRecv(
+          ["uitest", "screenCap", "-p", pngRemote],
+          pngRemote,
+          pngLocal,
+        );
+        if (fallback.ok) {
+          attempt = fallback;
+          usedRemote = pngRemote;
+        } else {
+          throw new MobileCuaError(
+            "DRIVER_UNAVAILABLE",
+            `HarmonyOS screenshot failed (snapshot_display: ${attempt.detail}; uitest screenCap: ${fallback.detail})`,
+          );
+        }
+      }
+
+      const data = attempt.data;
       if (data.byteLength > maxBytes) {
         throw new MobileCuaError(
           "DRIVER_UNAVAILABLE",
           `HarmonyOS screenshot (${data.byteLength} bytes) exceeds ${maxBytes} byte limit`,
         );
       }
-      const fallbackMime = remotePath.endsWith(".png") ? "image/png" : "image/jpeg";
+      const fallbackMime = usedRemote.endsWith(".png") ? "image/png" : "image/jpeg";
       const mimeType = detectImageMimeType(data, fallbackMime);
       return { data, mimeType };
     } finally {
-      await this.removeRemoteTempFile(target, remotePath);
+      for (const remotePath of remotePathsToClean) {
+        void this.removeRemoteTempFile(target, remotePath);
+      }
       try {
         rmSync(workDir, { recursive: true, force: true });
       } catch {

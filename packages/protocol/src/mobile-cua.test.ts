@@ -8,6 +8,9 @@ import {
   classifyToolCategory,
   DEFAULT_MCP_TOOL_GROUPS,
   DESKTOP_CUA_JSONRPC_ERROR_CODES,
+  HARD_L2_RULE_IDS,
+  inspectApprovalRuleOverrides,
+  isHardL2Rule,
   isLoopbackMobileHost,
   isToolCallMutating,
   MCP_TOOL_GROUPS,
@@ -18,7 +21,9 @@ import {
   MobileCuaActionParamsSchema,
   MobileCuaCapabilitiesSchema,
   MobileCuaDeviceInfoSchema,
+  MobileCuaDeviceTransportSchema,
   MobileCuaDriverKindSchema,
+  MobileCuaDynamicDeviceRuleSchema,
   MobileCuaErrorCodeSchema,
   MobileCuaFlowAssertionSchema,
   MobileCuaFlowLocatorSchema,
@@ -28,6 +33,7 @@ import {
   MobileCuaPlatformSchema,
   MobileCuaPointSchema,
   MobileCuaPolicySchema,
+  MobileCuaProtectedDeviceRuleSchema,
   MobileCuaScriptParamsSchema,
   MobileCuaStreamAckParamsSchema,
   MobileCuaStreamClientControlSchema,
@@ -37,6 +43,7 @@ import {
   MobileCuaStreamStopParamsSchema,
   NousProfileConfigSchema,
   RpcMethodSchemas,
+  SOFT_L2_RULE_IDS,
 } from "./index.js";
 
 const currentDir = dirname(fileURLToPath(import.meta.url));
@@ -478,5 +485,250 @@ describe("Mobile CUA PR-1 Protocol Contracts", () => {
       ],
     });
     expect(harmonyFlow.platform).toBe("harmony");
+  });
+
+  it("validates protectedDevices, dynamic deviceRules (rejecting bare * and /0-/7), HARD/SOFT mobile L2 rules, and symbolic dual-profile isolation", () => {
+    expect(MOBILE_CUA_JSONRPC_ERROR_CODES.DEVICE_PROTECTED).toBe(-32117);
+    expect(MOBILE_CUA_JSONRPC_ERROR_CODES.POLICY_ESCALATION_REQUIRED).toBe(-32118);
+    expect(MobileCuaDeviceTransportSchema.options).toEqual([
+      "usb",
+      "tcp",
+      "wireless",
+      "simulator",
+      "emulator",
+      "hot_http",
+      "unknown",
+    ]);
+
+    // Hard vs Soft L2 rule invariants
+    expect(HARD_L2_RULE_IDS).toContain("mobile_protected_device");
+    expect(HARD_L2_RULE_IDS).toContain("mobile_sensitive_app");
+    expect(SOFT_L2_RULE_IDS).toContain("mobile_device_read");
+    expect(SOFT_L2_RULE_IDS).toContain("mobile_device_write");
+    expect(isHardL2Rule("mobile_protected_device")).toBe(true);
+    expect(isHardL2Rule("mobile_sensitive_app")).toBe(true);
+    expect(isHardL2Rule("mobile_device_write")).toBe(false);
+
+    const inspected = inspectApprovalRuleOverrides({
+      mobile_protected_device: "allow_l1",
+      mobile_sensitive_app: "ask_session",
+      mobile_device_write: "ask_session",
+    });
+    expect(inspected.blockedHardL2Downgrades.sort()).toEqual([
+      "mobile_protected_device",
+      "mobile_sensitive_app",
+    ]);
+    expect(inspected.sanitized.mobile_protected_device).toBe("hard_l2");
+    expect(inspected.sanitized.mobile_sensitive_app).toBe("hard_l2");
+    expect(inspected.sanitized.mobile_device_write).toBe("ask_session");
+
+    // protectedDevices rejects wildcards and allowReadL1: true
+    expect(
+      MobileCuaProtectedDeviceRuleSchema.safeParse({ deviceId: "personal-*", action: "deny" }).success,
+    ).toBe(false);
+    expect(
+      MobileCuaProtectedDeviceRuleSchema.safeParse({
+        deviceId: "00008130-PERSONAL",
+        action: "require_l2",
+        allowReadL1: true,
+      }).success,
+    ).toBe(false);
+    const validProtected = MobileCuaProtectedDeviceRuleSchema.parse({
+      deviceId: "00008130-PERSONAL",
+      action: "require_l2",
+    });
+    expect(validProtected.allowReadL1).toBe(false);
+
+    // deviceRules rejects bare `*`, `/0`..`/7` CIDRs, empty match, and >24h TTL
+    expect(
+      MobileCuaDynamicDeviceRuleSchema.safeParse({
+        id: "bad-star",
+        match: { deviceIdPattern: "*" },
+      }).success,
+    ).toBe(false);
+    expect(
+      MobileCuaDynamicDeviceRuleSchema.safeParse({
+        id: "bad-cidr-0",
+        match: { cidr: "0.0.0.0/0" },
+      }).success,
+    ).toBe(false);
+    expect(
+      MobileCuaDynamicDeviceRuleSchema.safeParse({
+        id: "bad-cidr-7",
+        match: { cidr: "10.0.0.0/7" },
+      }).success,
+    ).toBe(false);
+    expect(
+      MobileCuaDynamicDeviceRuleSchema.safeParse({
+        id: "bad-empty-match",
+        match: {},
+      }).success,
+    ).toBe(false);
+    expect(
+      MobileCuaDynamicDeviceRuleSchema.safeParse({
+        id: "bad-ttl",
+        match: { cidr: "10.0.0.0/16" },
+        sessionGrantTtlMs: 86_400_001,
+      }).success,
+    ).toBe(false);
+
+    // Valid cloud CIDR rule with tuple or object portRange and 2h default TTL
+    const cloudRule = MobileCuaDynamicDeviceRuleSchema.parse({
+      id: "work-cloud-android",
+      match: {
+        platform: "android",
+        kind: "real",
+        transport: "tcp",
+        cidr: "10.0.0.0/16",
+        portRange: [39000, 39999],
+      },
+      readDecision: "allow_l1",
+      writeDecision: "require_l2_soft",
+    });
+    expect(cloudRule.sessionGrantTtlMs).toBe(7_200_000);
+    expect(cloudRule.match.portRange).toEqual({ min: 39000, max: 39999 });
+
+    // Script screenshotQuality accepted
+    expect(
+      MobileCuaScriptParamsSchema.parse({
+        deviceId: "emu-1",
+        script: "return 1;",
+        screenshotQuality: 75,
+      }).screenshotQuality,
+    ).toBe(75);
+
+    // Symbolic dual-profile isolation: `oss` simulators vs `work` cloud CIDR -> DISJOINT (PASS)
+    const ossBase = buildDefaultProfileConfig("oss", { baseDir: "/tmp/nous-mobile-sym-iso", port: 8791 });
+    const workBase = buildDefaultProfileConfig("work", { baseDir: "/tmp/nous-mobile-sym-iso", port: 8787 });
+
+    const ossSimProfile = NousProfileConfigSchema.parse({
+      ...ossBase,
+      node: {
+        ...ossBase.node,
+        mobileCua: {
+          enabled: true,
+          mode: "allowlist_only",
+          protectedDevices: [{ deviceId: "00008130-PERSONAL-USB", action: "deny" }],
+          deviceRules: [
+            {
+              id: "oss-ios-sim",
+              match: { platform: "ios", kind: "simulator", transport: "simulator" },
+              readDecision: "allow_l1",
+              writeDecision: "allow_l1",
+            },
+          ],
+        },
+      },
+    });
+    const workCloudProfile = NousProfileConfigSchema.parse({
+      ...workBase,
+      node: {
+        ...workBase.node,
+        mobileCua: {
+          enabled: true,
+          mode: "allowlist_only",
+          allowRealDevices: true,
+          deviceRules: [
+            {
+              id: "work-cloud-tcp",
+              match: {
+                platform: "android",
+                kind: "real",
+                transport: "tcp",
+                cidr: "10.0.0.0/16",
+                portRange: { min: 39000, max: 39999 },
+              },
+              readDecision: "allow_l1",
+              writeDecision: "require_l2_soft",
+            },
+          ],
+        },
+      },
+    });
+    const symPass = assertProfilesPhysicallyIsolated([ossSimProfile, workCloudProfile]);
+    expect(symPass.isolated).toBe(true);
+    expect(symPass.violations).toEqual([]);
+
+    // Disjoint CIDRs on same platform/kind/transport -> PASS
+    const labProfile = NousProfileConfigSchema.parse({
+      ...ossBase,
+      node: {
+        ...ossBase.node,
+        mobileCua: {
+          enabled: true,
+          mode: "allowlist_only",
+          allowRealDevices: true,
+          deviceRules: [
+            {
+              id: "lab-cloud-tcp",
+              match: {
+                platform: "android",
+                kind: "real",
+                transport: "tcp",
+                cidr: "10.2.0.0/16",
+                portRange: { min: 39000, max: 39999 },
+              },
+              readDecision: "allow_l1",
+              writeDecision: "require_l2_soft",
+            },
+          ],
+        },
+      },
+    });
+    expect(assertProfilesPhysicallyIsolated([labProfile, workCloudProfile]).isolated).toBe(true);
+
+    // Overlapping CIDRs (`10.0.1.0/24` inside `10.0.0.0/16`) -> FAIL
+    const overlapCidrProfile = NousProfileConfigSchema.parse({
+      ...ossBase,
+      node: {
+        ...ossBase.node,
+        mobileCua: {
+          enabled: true,
+          mode: "allowlist_only",
+          allowRealDevices: true,
+          deviceRules: [
+            {
+              id: "overlap-cidr",
+              match: {
+                platform: "android",
+                kind: "real",
+                transport: "tcp",
+                cidr: "10.0.1.0/24",
+                portRange: { min: 39500, max: 40500 },
+              },
+              readDecision: "allow_l1",
+              writeDecision: "require_l2_soft",
+            },
+          ],
+        },
+      },
+    });
+    const overlapCidrReport = assertProfilesPhysicallyIsolated([overlapCidrProfile, workCloudProfile]);
+    expect(overlapCidrReport.isolated).toBe(false);
+    expect(overlapCidrReport.violations.join("\n")).toContain("overlapping node.mobileCua claim domains");
+
+    // Cross-profile `protectedDevices` intrusion (`oss` protects `10.0.1.5:39123`, `work` claims `10.0.0.0/16`) -> FAIL
+    const protectedIntrusionOss = NousProfileConfigSchema.parse({
+      ...ossBase,
+      node: {
+        ...ossBase.node,
+        mobileCua: {
+          enabled: true,
+          mode: "allowlist_only",
+          protectedDevices: [{ deviceId: "10.0.1.5:39123", action: "deny" }],
+          deviceRules: [
+            {
+              id: "oss-ios-sim",
+              match: { platform: "ios", kind: "simulator" },
+              readDecision: "allow_l1",
+              writeDecision: "allow_l1",
+            },
+          ],
+        },
+      },
+    });
+    const intrusionReport = assertProfilesPhysicallyIsolated([protectedIntrusionOss, workCloudProfile]);
+    expect(intrusionReport.isolated).toBe(false);
+    expect(intrusionReport.violations.join("\n")).toContain("intrudes on oss.node.mobileCua.protectedDevices");
   });
 });

@@ -1,5 +1,7 @@
 import { KnowledgeGuardError } from "@nous/knowledge";
 import {
+  formatApprovalGrantScopeHint,
+  isHardL2Rule,
   MOBILE_CUA_FLOW_SLUG_REGEX,
   MobileCuaActionNameSchema,
   MobileCuaActionParamsSchema,
@@ -31,6 +33,7 @@ import {
   type MobileCuaDevicesResult,
   type MobileCuaErrorCode,
   type MobileCuaOperation,
+  type MobileCuaPolicyAssumedTier,
   type MobileCuaPreflightResult,
   type MobileCuaSnapshotResult,
 } from "@nous/protocol";
@@ -42,6 +45,7 @@ import {
 import {
   applyMobileCuaFlowHealPatch,
   buildMobileCuaApprovalSummary,
+  discoverFleetMobileDevices,
   extractMobileCuaErrorCode,
   formatRedactedMobileCuaScript,
   formatRedactedMobileCuaText,
@@ -55,11 +59,16 @@ import type { MobileCuaRpcMethod } from "../ws/node-bridge.js";
 
 /**
  * Registers the 7 `mobile` (Mobile CUA) MCP tools with shared L0 zero-RPC ceiling,
- * short-TTL `allow_l1`-only preflight cache, per-device L2 scoping, 15m TTL
- * `ArtifactStore` screenshots (zero raw `base64`), and 0-LLM compiled mobile flows.
+ * sliding-TTL `MobileCuaPreflightCache` + lease-aware Soft L2 fast-path + live
+ * `POLICY_ESCALATION_REQUIRED` Hard L2 re-escalation, unified per-device Soft L2
+ * scoping (`mobile:<nodeId>:<deviceId>`), fleet-wide discovery & auto-routing,
+ * 15m TTL `ArtifactStore` screenshots (with forwarded `inlineImage`), and 0-LLM compiled flows.
  */
 export function registerMobileCuaMcpTools(ctx: HubContext): void {
-  const resolveMobileNodeId = (args: Record<string, unknown>, sessionId: string): string => {
+  const resolveExplicitOrSessionNodeId = (
+    args: Record<string, unknown>,
+    sessionId: string,
+  ): string => {
     const sess = ctx.orchestrator.getSession(sessionId);
     const explicit =
       typeof args.nodeId === "string" && args.nodeId.trim().length > 0 ? args.nodeId.trim() : "";
@@ -68,6 +77,91 @@ export function registerMobileCuaMcpTools(ctx: HubContext): void {
       throw new Error("NODE_REQUIRED: Unable to determine target nodeId for mobile tool");
     }
     return targetNodeId;
+  };
+
+  const resolveMobileNodeId = async (
+    args: Record<string, unknown>,
+    sessionId: string,
+    deviceIdHint?: string,
+  ): Promise<string> => {
+    const explicit =
+      typeof args.nodeId === "string" && args.nodeId.trim().length > 0 ? args.nodeId.trim() : "";
+    if (explicit && explicit.toLowerCase() !== "all") {
+      return explicit;
+    }
+
+    const deviceId =
+      (deviceIdHint ?? (typeof args.deviceId === "string" ? args.deviceId : "")).trim();
+    const onlineNodeIds = new Set(ctx.nodeBridge.listConnectedNodeIds());
+
+    if (deviceId && onlineNodeIds.size > 0) {
+      const firstLookup = ctx.mobileCuaPreflightCache.routeTable.resolveNodeForDevice(
+        deviceId,
+        onlineNodeIds,
+      );
+      if (firstLookup.status === "unique") {
+        return firstLookup.nodeId;
+      }
+      if (firstLookup.status === "ambiguous") {
+        throw new Error(
+          `AMBIGUOUS_DEVICE_NODE: Mobile device "${deviceId}" is present on multiple online nodes (${firstLookup.nodeIds.join(", ")}); specify an explicit nodeId.`,
+        );
+      }
+
+      // If multiple online nodes are connected, refresh fleet routes once before falling back
+      if (onlineNodeIds.size >= 2) {
+        await discoverFleetMobileDevices(ctx, { includeOffline: false }).catch(() => undefined);
+        const refreshed = ctx.mobileCuaPreflightCache.routeTable.resolveNodeForDevice(
+          deviceId,
+          onlineNodeIds,
+        );
+        if (refreshed.status === "unique") {
+          return refreshed.nodeId;
+        }
+        if (refreshed.status === "ambiguous") {
+          throw new Error(
+            `AMBIGUOUS_DEVICE_NODE: Mobile device "${deviceId}" is present on multiple online nodes (${refreshed.nodeIds.join(", ")}); specify an explicit nodeId.`,
+          );
+        }
+      }
+    }
+
+    return resolveExplicitOrSessionNodeId(args, sessionId);
+  };
+
+  const hasActiveMobileSoftGrant = (
+    sessionId: string,
+    nodeId: string,
+    deviceId: string,
+    operation: MobileCuaOperation,
+  ): boolean => {
+    const scopeKey = `mobile:${nodeId}:${deviceId}`;
+    if (ctx.orchestrator.hasMatchingApprovalGrant(sessionId, "mobile_device_write", scopeKey)) {
+      return true;
+    }
+    if (
+      operation !== "write" &&
+      ctx.orchestrator.hasMatchingApprovalGrant(sessionId, "mobile_device_read", scopeKey)
+    ) {
+      return true;
+    }
+    return false;
+  };
+
+  const resolveAssumedTierForExecution = (
+    sessionId: string,
+    nodeId: string,
+    deviceId: string,
+    operation: MobileCuaOperation,
+    approvalId?: string,
+  ): MobileCuaPolicyAssumedTier => {
+    if (approvalId) {
+      return "hard_l2";
+    }
+    if (hasActiveMobileSoftGrant(sessionId, nodeId, deviceId, operation)) {
+      return "soft_l2";
+    }
+    return "allow_l1";
   };
 
   const callMobileCuaRpcChecked = async <T = unknown>(
@@ -83,6 +177,115 @@ export function registerMobileCuaMcpTools(ctx: HubContext): void {
     } catch (err) {
       ctx.mobileCuaPreflightCache.invalidateOnError(err, nodeId, opts?.deviceId);
       throw err;
+    }
+  };
+
+  const callMobileCuaRpcWithEscalation = async <T = unknown>(
+    nodeId: string,
+    method: MobileCuaRpcMethod,
+    params: Record<string, unknown>,
+    opts: {
+      timeoutMs?: number;
+      deviceId: string;
+      operation: MobileCuaOperation;
+      toolName: string;
+      sessionId: string;
+      approvalId?: string;
+      appId?: string;
+      detail?: string;
+    },
+  ): Promise<T> => {
+    const assumedTier = resolveAssumedTierForExecution(
+      opts.sessionId,
+      nodeId,
+      opts.deviceId,
+      opts.operation,
+      opts.approvalId,
+    );
+    const enrichedParams = { ...params, policyAssumedTier: assumedTier };
+    try {
+      return await callMobileCuaRpcChecked<T>(nodeId, method, enrichedParams, {
+        timeoutMs: opts.timeoutMs,
+        deviceId: opts.deviceId,
+      });
+    } catch (err) {
+      const code = extractMobileCuaErrorCode(err);
+      if (code !== "POLICY_ESCALATION_REQUIRED") {
+        throw err;
+      }
+      // Live sensitive-app / policy escalation detected on Node -> invalidate cache,
+      // fetch live preflight, prompt Owner with Hard L2, and retry once only if approved!
+      ctx.mobileCuaPreflightCache.invalidateDevice(nodeId, opts.deviceId);
+      const liveRaw = await callMobileCuaRpcChecked<unknown>(
+        nodeId,
+        "mobile.preflight",
+        MobileCuaPreflightParamsSchema.parse({
+          deviceId: opts.deviceId,
+          operation: opts.operation,
+          ...(opts.appId ? { appId: opts.appId } : {}),
+        }),
+        { timeoutMs: 20_000, deviceId: opts.deviceId },
+      );
+      const livePreflight = MobileCuaPreflightResultSchema.parse(liveRaw);
+      if (livePreflight.policyDecision === "deny" || !livePreflight.allowed) {
+        const reason: MobileCuaErrorCode = livePreflight.reason ?? "DEVICE_NOT_ALLOWLISTED";
+        throw new MobileCuaHubError(
+          reason,
+          `Mobile CUA ${opts.operation} blocked for device "${opts.deviceId}"`,
+          { deviceId: opts.deviceId, ...(opts.appId ? { appId: opts.appId } : {}) },
+        );
+      }
+      if (livePreflight.policyDecision === "require_l2") {
+        const scopeDevice = livePreflight.device?.deviceId ?? opts.deviceId;
+        const scopeKey = `mobile:${nodeId}:${scopeDevice}`;
+        const isSensitive =
+          (livePreflight.sensitiveCategory ?? "none") !== "none";
+        const matchedRule =
+          livePreflight.approvalRuleId ??
+          (livePreflight.deviceProtected
+            ? "mobile_protected_device"
+            : isSensitive
+              ? "mobile_sensitive_app"
+              : opts.operation === "write"
+                ? "mobile_device_write"
+                : "mobile_device_read");
+        const denyAllowSession =
+          livePreflight.denyAllowSession || isHardL2Rule(matchedRule) || isSensitive;
+        const approvalRes = await ctx.tools.requestDirectL2Approval({
+          sessionId: opts.sessionId,
+          toolName: opts.toolName,
+          summary: buildMobileCuaApprovalSummary({
+            operation: opts.operation,
+            deviceId: scopeDevice,
+            platform: livePreflight.device?.platform,
+            kind: livePreflight.device?.kind,
+            foregroundApp: livePreflight.foregroundApp ?? livePreflight.device?.foregroundApp,
+            detail: opts.detail
+              ? `${opts.detail} (escalated: ${matchedRule})`
+              : `escalated: ${matchedRule}`,
+          }),
+          matchedRule,
+          matchedSnippet: `${opts.operation}:${scopeDevice}`,
+          denyAllowSession,
+          riskTier: denyAllowSession ? "hard_l2" : "soft_l2",
+          grantScopeHint: formatApprovalGrantScopeHint(matchedRule, scopeKey),
+          ...(!denyAllowSession && livePreflight.grantTtlMs !== undefined
+            ? { grantTtlMs: livePreflight.grantTtlMs }
+            : {}),
+          rawInput: { deviceId: scopeDevice, operation: opts.operation },
+        });
+        if (approvalRes.decision === "reject") {
+          throw new Error(
+            `L2_APPROVAL_REJECTED: Owner rejected escalated Mobile CUA tool "${opts.toolName}"`,
+          );
+        }
+      }
+      return await callMobileCuaRpcChecked<T>(
+        nodeId,
+        method,
+        { ...params, policyAssumedTier: "hard_l2" },
+        { timeoutMs: opts.timeoutMs, deviceId: opts.deviceId },
+      );
     }
   };
 
@@ -114,10 +317,17 @@ export function registerMobileCuaMcpTools(ctx: HubContext): void {
     }
     const appId =
       typeof args.appId === "string" && args.appId.trim().length > 0 ? args.appId.trim() : undefined;
-    const targetNodeId = resolveMobileNodeId(args, toolCtx.sessionId);
+    const targetNodeId = await resolveMobileNodeId(args, toolCtx.sessionId, deviceId);
     const connectionGen = ctx.nodeBridge.getNodeConnectionGeneration?.(targetNodeId);
+    const hasActiveSoftGrant = hasActiveMobileSoftGrant(
+      toolCtx.sessionId,
+      targetNodeId,
+      deviceId,
+      operation,
+    );
 
-    // Short-TTL `allow_l1`-only cache (NEVER caches appId-scoped launch/stop, require_l2, deny, or sensitive categories)
+    // Sliding-TTL cache (keyed by nodeId + policyRevision + deviceId, sharing read/screenshot/write
+    // and supporting lease-aware Soft L2 fast-path when an active grant is verified).
     let preflight: MobileCuaPreflightResult | undefined;
     if (!appId && connectionGen !== undefined) {
       const cached = ctx.mobileCuaPreflightCache.get(
@@ -125,6 +335,8 @@ export function registerMobileCuaMcpTools(ctx: HubContext): void {
         connectionGen,
         deviceId,
         operation,
+        Date.now(),
+        { hasActiveSoftL2Grant: hasActiveSoftGrant },
       );
       if (cached) {
         ctx.nodeBridge.assertMobileCuaTransportAllowed(targetNodeId);
@@ -146,15 +358,32 @@ export function registerMobileCuaMcpTools(ctx: HubContext): void {
       );
       preflight = MobileCuaPreflightResultSchema.parse(rawPreflight);
 
+      if (preflight.device) {
+        ctx.mobileCuaPreflightCache.routeTable.recordDevice(
+          targetNodeId,
+          preflight.device.deviceId,
+          { platform: preflight.device.platform },
+        );
+      }
+
       if (!appId && connectionGen !== undefined) {
         const currentGen = ctx.nodeBridge.getNodeConnectionGeneration?.(targetNodeId);
         if (currentGen === connectionGen) {
+          const scopeDeviceForGrant = preflight.device?.deviceId ?? deviceId;
+          const activeGrantForDevice = hasActiveMobileSoftGrant(
+            toolCtx.sessionId,
+            targetNodeId,
+            scopeDeviceForGrant,
+            operation,
+          );
           ctx.mobileCuaPreflightCache.set(
             targetNodeId,
             connectionGen,
             deviceId,
             operation,
             preflight,
+            Date.now(),
+            { hasActiveSoftL2Grant: activeGrantForDevice },
           );
         }
       }
@@ -175,10 +404,30 @@ export function registerMobileCuaMcpTools(ctx: HubContext): void {
     }
 
     const scopeDevice = preflight.device?.deviceId ?? deviceId;
+    const isSensitive = (preflight.sensitiveCategory ?? "none") !== "none";
+    const matchedRule =
+      preflight.approvalRuleId ??
+      (preflight.deviceProtected
+        ? "mobile_protected_device"
+        : isSensitive
+          ? "mobile_sensitive_app"
+          : operation === "write"
+            ? "mobile_device_write"
+            : "mobile_device_read");
+    const effectiveDenyAllowSession =
+      preflight.denyAllowSession || isHardL2Rule(matchedRule) || isSensitive;
+
     return {
       level: "L2",
-      approvalScopeKey: `mobile:${scopeDevice}`,
-      denyAllowSession: preflight.denyAllowSession || preflight.device?.kind === "real",
+      approvalScopeKey: `mobile:${targetNodeId}:${scopeDevice}`,
+      matchedRule,
+      denyAllowSession: effectiveDenyAllowSession,
+      ...(!effectiveDenyAllowSession && preflight.grantTtlMs !== undefined
+        ? { grantTtlMs: preflight.grantTtlMs }
+        : {}),
+      ...(!effectiveDenyAllowSession && matchedRule === "mobile_device_read"
+        ? { impliedByRules: ["mobile_device_write"] }
+        : {}),
       summary: buildMobileCuaApprovalSummary({
         operation,
         deviceId: scopeDevice,
@@ -210,7 +459,7 @@ export function registerMobileCuaMcpTools(ctx: HubContext): void {
       },
     },
     async (args, toolCtx) => {
-      const targetNodeId = resolveMobileNodeId(args, toolCtx.sessionId);
+      const targetNodeId = resolveExplicitOrSessionNodeId(args, toolCtx.sessionId);
       const params = MobileCuaCapabilitiesParamsSchema.parse({
         ...(args.refresh !== undefined ? { refresh: args.refresh } : {}),
       });
@@ -225,12 +474,12 @@ export function registerMobileCuaMcpTools(ctx: HubContext): void {
     },
   );
 
-  // 2. L1: List connected Android/iOS emulators, simulators, and devices
+  // 2. L1: List connected Android/iOS/HarmonyOS emulators, simulators, and devices (fleet-wide when nodeId omitted or "all"/allNodes)
   ctx.tools.registerTool(
     {
       name: "nous_mobile_devices",
       description:
-        "List connected Android/iOS/HarmonyOS emulators, simulators, and devices on a Node with platform, kind, state, screenSize, foregroundApp, and active driver.",
+        "List connected Android/iOS/HarmonyOS emulators, simulators, and devices across the fleet (when nodeId is omitted, 'all', or allNodes=true) or on a specific Node, attaching nodeId, nodeName, transport, screenSize, foregroundApp, driver, and policySummary.",
       level: "L1",
       group: "mobile",
       inputSchema: {
@@ -238,7 +487,12 @@ export function registerMobileCuaMcpTools(ctx: HubContext): void {
         properties: {
           nodeId: {
             type: "string",
-            description: "Optional target Node ID (defaults to current session's Node)",
+            description:
+              "Optional target Node ID; omit or pass 'all' to discover devices across all online mobile-capable nodes",
+          },
+          allNodes: {
+            type: "boolean",
+            description: "Explicitly scan all online mobile-capable nodes in parallel",
           },
           platform: { type: "string", enum: [...MobileCuaPlatformSchema.options] },
           includeOffline: {
@@ -249,11 +503,18 @@ export function registerMobileCuaMcpTools(ctx: HubContext): void {
       },
     },
     async (args, toolCtx) => {
-      const targetNodeId = resolveMobileNodeId(args, toolCtx.sessionId);
       const params = MobileCuaDevicesParamsSchema.parse({
         ...(args.platform !== undefined ? { platform: args.platform } : {}),
         ...(args.includeOffline !== undefined ? { includeOffline: args.includeOffline } : {}),
       });
+      const rawNodeId = typeof args.nodeId === "string" ? args.nodeId.trim() : "";
+      const wantFleet =
+        args.allNodes === true || !rawNodeId || rawNodeId.toLowerCase() === "all";
+      if (wantFleet) {
+        return await discoverFleetMobileDevices(ctx, params);
+      }
+
+      const targetNodeId = resolveExplicitOrSessionNodeId(args, toolCtx.sessionId);
       const raw = await ctx.nodeBridge.callMobileCuaRpc<MobileCuaDevicesResult>(
         targetNodeId,
         "mobile.devices",
@@ -261,6 +522,11 @@ export function registerMobileCuaMcpTools(ctx: HubContext): void {
         { timeoutMs: 20_000 },
       );
       const parsed = MobileCuaDevicesResultSchema.parse(raw);
+      const nodeRec = ctx.orchestrator.getNode(targetNodeId);
+      ctx.mobileCuaPreflightCache.routeTable.recordNodeDevices(targetNodeId, parsed.devices, {
+        nodeName: nodeRec?.name,
+        platformFilter: params.platform,
+      });
       return { nodeId: targetNodeId, ...parsed };
     },
   );
@@ -300,7 +566,6 @@ export function registerMobileCuaMcpTools(ctx: HubContext): void {
       },
     },
     async (args, toolCtx) => {
-      const targetNodeId = resolveMobileNodeId(args, toolCtx.sessionId);
       const filter =
         args.filter !== undefined ? MobileCuaSnapshotFilterSchema.parse(args.filter) : undefined;
       const params = MobileCuaSnapshotParamsSchema.parse({
@@ -313,11 +578,19 @@ export function registerMobileCuaMcpTools(ctx: HubContext): void {
           : {}),
         ...(filter ? { filter } : {}),
       });
-      const raw = await callMobileCuaRpcChecked<MobileCuaSnapshotResult>(
+      const targetNodeId = await resolveMobileNodeId(args, toolCtx.sessionId, params.deviceId);
+      const raw = await callMobileCuaRpcWithEscalation<MobileCuaSnapshotResult>(
         targetNodeId,
         "mobile.snapshot",
-        params,
-        { timeoutMs: 30_000, deviceId: params.deviceId },
+        params as unknown as Record<string, unknown>,
+        {
+          timeoutMs: 30_000,
+          deviceId: params.deviceId,
+          operation: "read",
+          toolName: "nous_mobile_snapshot",
+          sessionId: toolCtx.sessionId,
+          approvalId: toolCtx.approvalId,
+        },
       );
       const parsed = MobileCuaSnapshotResultSchema.parse(raw);
       return { nodeId: targetNodeId, ...parsed };
@@ -361,7 +634,6 @@ export function registerMobileCuaMcpTools(ctx: HubContext): void {
       },
     },
     async (args, toolCtx) => {
-      const targetNodeId = resolveMobileNodeId(args, toolCtx.sessionId);
       const parsedArgs = MobileCuaScreenshotParamsSchema.parse({
         deviceId: args.deviceId,
         ...(args.format !== undefined ? { format: args.format } : {}),
@@ -369,12 +641,19 @@ export function registerMobileCuaMcpTools(ctx: HubContext): void {
         ...(args.maxWidth !== undefined ? { maxWidth: args.maxWidth } : {}),
         ...(args.inlineImage !== undefined ? { inlineImage: args.inlineImage } : {}),
       });
-      const { inlineImage, ...rpcParams } = parsedArgs;
-      const raw = await callMobileCuaRpcChecked<unknown>(
+      const targetNodeId = await resolveMobileNodeId(args, toolCtx.sessionId, parsedArgs.deviceId);
+      const raw = await callMobileCuaRpcWithEscalation<unknown>(
         targetNodeId,
         "mobile.screenshot",
-        rpcParams,
-        { timeoutMs: 30_000, deviceId: rpcParams.deviceId },
+        parsedArgs as unknown as Record<string, unknown>,
+        {
+          timeoutMs: 30_000,
+          deviceId: parsedArgs.deviceId,
+          operation: "screenshot",
+          toolName: "nous_mobile_screenshot",
+          sessionId: toolCtx.sessionId,
+          approvalId: toolCtx.approvalId,
+        },
       );
       const rawShot = MobileCuaScreenshotResultSchema.parse(raw);
       const materialized = materializeMobileCuaScreenshot(ctx.artifacts, ctx.getBaseUrl(), rawShot, {
@@ -388,7 +667,7 @@ export function registerMobileCuaMcpTools(ctx: HubContext): void {
           mimeType: rawShot.mimeType,
           byteSize: materialized.byteSize,
         },
-        { inlineImage },
+        { inlineImage: parsedArgs.inlineImage },
       );
     },
     (args) => ({
@@ -439,7 +718,6 @@ export function registerMobileCuaMcpTools(ctx: HubContext): void {
       },
     },
     async (args, toolCtx) => {
-      const targetNodeId = resolveMobileNodeId(args, toolCtx.sessionId);
       const parsedParams = MobileCuaActionParamsSchema.parse({
         deviceId: args.deviceId,
         action: args.action,
@@ -458,15 +736,26 @@ export function registerMobileCuaMcpTools(ctx: HubContext): void {
         ...(args.finalObserve !== undefined ? { finalObserve: args.finalObserve } : {}),
         ...(args.inlineImage !== undefined ? { inlineImage: args.inlineImage } : {}),
       });
-      const { inlineImage, ...params } = parsedParams;
+      const targetNodeId = await resolveMobileNodeId(args, toolCtx.sessionId, parsedParams.deviceId);
       const sensitiveText =
-        params.action === "type_text" && typeof params.text === "string" ? params.text : undefined;
+        parsedParams.action === "type_text" && typeof parsedParams.text === "string"
+          ? parsedParams.text
+          : undefined;
       try {
-        const raw = await callMobileCuaRpcChecked<MobileCuaActionResult>(
+        const raw = await callMobileCuaRpcWithEscalation<MobileCuaActionResult>(
           targetNodeId,
           "mobile.action",
-          params,
-          { timeoutMs: 30_000, deviceId: params.deviceId },
+          parsedParams as unknown as Record<string, unknown>,
+          {
+            timeoutMs: 30_000,
+            deviceId: parsedParams.deviceId,
+            operation: "write",
+            toolName: "nous_mobile_act",
+            sessionId: toolCtx.sessionId,
+            approvalId: toolCtx.approvalId,
+            appId: parsedParams.appId,
+            detail: parsedParams.action,
+          },
         );
         const parsed = MobileCuaActionResultSchema.parse(raw);
         if (parsed.finalScreenshot) {
@@ -485,7 +774,7 @@ export function registerMobileCuaMcpTools(ctx: HubContext): void {
               mimeType: rawShot.mimeType,
               byteSize: materializedShot.byteSize,
             },
-            { inlineImage },
+            { inlineImage: parsedParams.inlineImage },
           );
         }
         return { nodeId: targetNodeId, ...parsed };
@@ -564,6 +853,7 @@ export function registerMobileCuaMcpTools(ctx: HubContext): void {
           snapshotMaxDepth: { type: "integer", minimum: 1, maximum: 24 },
           snapshotInteractiveOnly: { type: "boolean" },
           screenshotFormat: { type: "string", enum: ["jpeg", "png"] },
+          screenshotQuality: { type: "integer", minimum: 30, maximum: 95 },
           screenshotMaxWidth: { type: "integer", minimum: 320, maximum: 1920 },
           inlineImage: {
             type: "boolean",
@@ -575,7 +865,6 @@ export function registerMobileCuaMcpTools(ctx: HubContext): void {
       },
     },
     async (args, toolCtx) => {
-      const targetNodeId = resolveMobileNodeId(args, toolCtx.sessionId);
       const parsedParams = MobileCuaScriptParamsSchema.parse({
         deviceId: args.deviceId,
         script: args.script,
@@ -587,18 +876,29 @@ export function registerMobileCuaMcpTools(ctx: HubContext): void {
           ? { snapshotInteractiveOnly: args.snapshotInteractiveOnly }
           : {}),
         ...(args.screenshotFormat !== undefined ? { screenshotFormat: args.screenshotFormat } : {}),
+        ...(args.screenshotQuality !== undefined
+          ? { screenshotQuality: args.screenshotQuality }
+          : {}),
         ...(args.screenshotMaxWidth !== undefined
           ? { screenshotMaxWidth: args.screenshotMaxWidth }
           : {}),
         ...(args.inlineImage !== undefined ? { inlineImage: args.inlineImage } : {}),
       });
-      const { inlineImage, ...params } = parsedParams;
-      const rpcTimeoutMs = Math.min(Math.max(params.timeoutMs + 10_000, 35_000), 75_000);
-      const raw = await callMobileCuaRpcChecked<unknown>(
+      const targetNodeId = await resolveMobileNodeId(args, toolCtx.sessionId, parsedParams.deviceId);
+      const rpcTimeoutMs = Math.min(Math.max(parsedParams.timeoutMs + 10_000, 35_000), 75_000);
+      const raw = await callMobileCuaRpcWithEscalation<unknown>(
         targetNodeId,
         "mobile.script",
-        params,
-        { timeoutMs: rpcTimeoutMs, deviceId: params.deviceId },
+        parsedParams as unknown as Record<string, unknown>,
+        {
+          timeoutMs: rpcTimeoutMs,
+          deviceId: parsedParams.deviceId,
+          operation: "write",
+          toolName: "nous_mobile_script",
+          sessionId: toolCtx.sessionId,
+          approvalId: toolCtx.approvalId,
+          detail: `script ${formatRedactedMobileCuaScript(parsedParams.script.length)}`,
+        },
       );
       const parsed = MobileCuaScriptResultSchema.parse(raw);
       if (parsed.finalScreenshot) {
@@ -617,7 +917,7 @@ export function registerMobileCuaMcpTools(ctx: HubContext): void {
             mimeType: rawShot.mimeType,
             byteSize: materializedShot.byteSize,
           },
-          { inlineImage },
+          { inlineImage: parsedParams.inlineImage },
         );
       }
       return { nodeId: targetNodeId, ...parsed };
@@ -851,7 +1151,6 @@ export function registerMobileCuaMcpTools(ctx: HubContext): void {
         }
 
         case "compile": {
-          const targetNodeId = resolveMobileNodeId(args, toolCtx.sessionId);
           const compileParams = MobileCuaFlowCompileParamsSchema.parse({
             deviceId: args.deviceId,
             slug: args.slug,
@@ -870,6 +1169,11 @@ export function registerMobileCuaMcpTools(ctx: HubContext): void {
               : {}),
             ...(args.assertions !== undefined ? { assertions: args.assertions } : {}),
           });
+          const targetNodeId = await resolveMobileNodeId(
+            args,
+            toolCtx.sessionId,
+            compileParams.deviceId,
+          );
           const rawCompiled = await callMobileCuaRpcChecked<unknown>(
             targetNodeId,
             "mobile.flow_compile",
@@ -895,7 +1199,6 @@ export function registerMobileCuaMcpTools(ctx: HubContext): void {
         }
 
         case "run": {
-          const targetNodeId = resolveMobileNodeId(args, toolCtx.sessionId);
           const slug = typeof args.slug === "string" ? args.slug.trim() : "";
           if (!slug) {
             throw new Error('INVALID_ARGUMENT: `slug` is required for action "run"');
@@ -935,22 +1238,30 @@ export function registerMobileCuaMcpTools(ctx: HubContext): void {
               : {}),
             ...(args.inlineImage !== undefined ? { inlineImage: args.inlineImage } : {}),
           });
-          const { inlineImage, ...rpcRunParams } = runParams;
+          const targetNodeId = await resolveMobileNodeId(args, toolCtx.sessionId, runParams.deviceId);
           const rpcTimeoutMs = Math.min(
-            Math.max((rpcRunParams.timeoutMs ?? 45_000) + 10_000, 35_000),
+            Math.max((runParams.timeoutMs ?? 45_000) + 10_000, 35_000),
             75_000,
           );
           try {
-            const raw = await callMobileCuaRpcChecked<unknown>(
+            const raw = await callMobileCuaRpcWithEscalation<unknown>(
               targetNodeId,
               "mobile.flow_run",
-              rpcRunParams,
-              { timeoutMs: rpcTimeoutMs, deviceId: rpcRunParams.deviceId },
+              runParams as unknown as Record<string, unknown>,
+              {
+                timeoutMs: rpcTimeoutMs,
+                deviceId: runParams.deviceId,
+                operation: "write",
+                toolName: "nous_mobile_flow",
+                sessionId: toolCtx.sessionId,
+                approvalId: toolCtx.approvalId,
+                detail: `flow run "${slug}"`,
+              },
             );
             const materialized = materializeRunResult(raw, targetNodeId);
             if (materialized.inlineImage) {
               return buildMcpImageToolResult(materialized.data, materialized.inlineImage, {
-                inlineImage,
+                inlineImage: runParams.inlineImage,
               });
             }
             return materialized.data;
@@ -1031,7 +1342,11 @@ export function registerMobileCuaMcpTools(ctx: HubContext): void {
             };
           }
 
-          const targetNodeId = resolveMobileNodeId(args, toolCtx.sessionId);
+          const targetNodeId = await resolveMobileNodeId(
+            args,
+            toolCtx.sessionId,
+            healParams.deviceId!,
+          );
           const rawInputs = healParams.inputs as Record<string, unknown> | undefined;
           const runParams = MobileCuaFlowRunParamsSchema.parse({
             deviceId: healParams.deviceId!,
@@ -1057,17 +1372,26 @@ export function registerMobileCuaMcpTools(ctx: HubContext): void {
             ...(args.screenshotMaxWidth !== undefined
               ? { screenshotMaxWidth: args.screenshotMaxWidth }
               : {}),
+            ...(healParams.inlineImage !== undefined ? { inlineImage: healParams.inlineImage } : {}),
           });
           const rpcTimeoutMs = Math.min(
             Math.max((runParams.timeoutMs ?? 45_000) + 10_000, 35_000),
             75_000,
           );
           try {
-            const raw = await callMobileCuaRpcChecked<unknown>(
+            const raw = await callMobileCuaRpcWithEscalation<unknown>(
               targetNodeId,
               "mobile.flow_run",
-              runParams,
-              { timeoutMs: rpcTimeoutMs, deviceId: runParams.deviceId },
+              runParams as unknown as Record<string, unknown>,
+              {
+                timeoutMs: rpcTimeoutMs,
+                deviceId: runParams.deviceId,
+                operation: "write",
+                toolName: "nous_mobile_flow",
+                sessionId: toolCtx.sessionId,
+                approvalId: toolCtx.approvalId,
+                detail: `flow heal+replay "${healParams.slug}"`,
+              },
             );
             const materialized = materializeRunResult(raw, targetNodeId);
             const payload = {
