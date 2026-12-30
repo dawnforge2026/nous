@@ -92,7 +92,7 @@ final class NousAppUITests: XCTestCase {
 
         // Scroll down to Decision Card on the same Needs You list
         let optionButton = app.buttons["decision-option-opt_after_first_unlock"]
-        for _ in 0..<5 where !optionButton.isHittable {
+        for _ in 0..<7 where !optionButton.isHittable {
             scrollDown(app)
         }
         XCTAssertTrue(ensureExists(optionButton, timeout: 4), "Decision option card should render")
@@ -881,7 +881,7 @@ final class NousAppUITests: XCTestCase {
     func testPromptTemplatePickerVariableFillInAndComposerInsert() {
         let app = launchShowcase(route: "conversation", theme: "light", locale: "en")
 
-        // Verify standalone template & plan buttons were removed from composerBar and unified into `/`
+        // Verify standalone template, plan, and `/` buttons were removed from composerBar and unified into `[+]`
         XCTAssertFalse(
             app.buttons["conversation-templates-button"].exists,
             "Standalone templates button should be removed from composer bar"
@@ -890,10 +890,20 @@ final class NousAppUITests: XCTestCase {
             app.buttons["conversation-composer-plan-toggle"].exists,
             "Standalone Plan pill should be removed from composer bar"
         )
+        XCTAssertFalse(
+            app.buttons["conversation-slash-button"].exists,
+            "Standalone / button should be removed from composer bar in Wave 3B-1"
+        )
 
-        let slashButton = app.buttons["conversation-slash-button"]
-        XCTAssertTrue(ensureExists(slashButton, timeout: 8), "Unified / Slash Hub button should appear in composer row 2")
-        slashButton.tap()
+        let attachMenu = app.buttons["conversation-attach-button"]
+        XCTAssertTrue(ensureExists(attachMenu, timeout: 8), "Unified [+] Composer Action Menu should appear in composer row 2")
+        attachMenu.tap()
+
+        let slashHubMenuItem = app.buttons["composer-menu-slash-hub"].waitForExistence(timeout: 3)
+            ? app.buttons["composer-menu-slash-hub"]
+            : app.buttons["Commands & Prompt Templates (/)"]
+        XCTAssertTrue(ensureExists(slashHubMenuItem, timeout: 4), "Commands & Prompt Templates (/) action should appear inside [+] menu")
+        slashHubMenuItem.tap()
 
         let sheet = app.descendants(matching: .any)["native-slash-commands-sheet"]
         XCTAssertTrue(ensureExists(sheet, timeout: 5), "Unified Slash Hub sheet should present")
@@ -966,12 +976,11 @@ final class NousAppUITests: XCTestCase {
             "2-row composer TextField must span full card width, got \(composerInput.frame.width)pt"
         )
 
-        // Row 2 Left: only [+] and [/]
-        let attachBtn = app.descendants(matching: .any)["conversation-attach-button"]
-        let slashBtn = app.buttons["conversation-slash-button"]
-        XCTAssertTrue(ensureExists(attachBtn, timeout: 3), "Attach [+] button should exist in Row 2 left")
-        XCTAssertTrue(ensureExists(slashBtn, timeout: 3), "Unified [/] button should exist in Row 2 left")
-        XCTAssertGreaterThan(slashBtn.frame.minY, composerInput.frame.minY + 10, "Row 2 actions must sit below Row 1 TextField")
+        // Row 2 Left: unified [+] action menu ONLY (standalone [/] removed)
+        let attachBtn = app.buttons["conversation-attach-button"]
+        XCTAssertTrue(ensureExists(attachBtn, timeout: 3), "Unified [+] menu button should exist in Row 2 left")
+        XCTAssertFalse(app.buttons["conversation-slash-button"].exists, "Standalone [/] button should be removed")
+        XCTAssertGreaterThan(attachBtn.frame.minY, composerInput.frame.minY + 10, "Row 2 actions must sit below Row 1 TextField")
 
         // Row 2 Right while session is running with empty draft: BOTH [Stop] AND [Voice Mic] must be visible!
         let stopBtn = app.buttons["conversation-cancel-button"]
@@ -979,11 +988,13 @@ final class NousAppUITests: XCTestCase {
         XCTAssertTrue(ensureExists(stopBtn, timeout: 3), "Stop button must be visible while session is running")
         XCTAssertTrue(ensureExists(voiceBtn, timeout: 3), "Voice hold-to-speak mic must remain usable beside Stop while running with empty draft")
 
-        // Toggle Plan Mode via `/` Slash Hub -> verify plan banner appears with 1-click Exit Plan
-        slashBtn.tap()
-        let planRow = app.buttons["slash-hub-plan-toggle"]
-        XCTAssertTrue(ensureExists(planRow, timeout: 4), "/plan toggle should appear in Slash Hub")
-        planRow.tap()
+        // Toggle Plan Mode via unified `[+]` menu -> verify plan banner appears with 1-click Exit Plan
+        attachBtn.tap()
+        let planMenuItem = app.buttons["composer-menu-plan-toggle"].waitForExistence(timeout: 3)
+            ? app.buttons["composer-menu-plan-toggle"]
+            : app.buttons["Toggle Plan Mode"]
+        XCTAssertTrue(ensureExists(planMenuItem, timeout: 4), "Toggle Plan Mode should appear in unified [+] menu")
+        planMenuItem.tap()
 
         let planBanner = app.descendants(matching: .any)["conversation-plan-mode-banner"]
         XCTAssertTrue(ensureExists(planBanner, timeout: 4), "Plan mode banner should appear above composer when active")
@@ -993,13 +1004,32 @@ final class NousAppUITests: XCTestCase {
         exitPlanBtn.tap()
         XCTAssertTrue(planBanner.waitForNonExistence(timeout: 4), "Tapping Exit Plan should dismiss Plan mode banner")
 
-        // Typing `/` surfaces inline suggestions including `/plan` and matching prompt templates
+        // Typing `/` surfaces inline suggestions including `/plan` and "Browse All Commands & Templates…"
         composerInput.tap()
         composerInput.typeText("/plan")
         let inlinePlan = app.buttons["conversation-inline-slash-plan"]
         XCTAssertTrue(ensureExists(inlinePlan, timeout: 4), "Typing /plan should surface inline /plan suggestion")
+        XCTAssertTrue(
+            ensureExists(app.buttons["conversation-inline-slash-browse-all"], timeout: 2),
+            "Inline slash card should include Browse All Commands & Templates row"
+        )
         inlinePlan.tap()
         XCTAssertTrue(ensureExists(planBanner, timeout: 4), "Tapping inline /plan should activate Plan mode banner")
+
+        // Queue a follow-up prompt while running and verify chip strip + promote/remove controls
+        composerInput.tap()
+        composerInput.typeText("Run smoke checks after this turn")
+        let queueBtn = app.buttons["conversation-queue-turn-button"]
+        XCTAssertTrue(ensureExists(queueBtn, timeout: 4), "Queue follow-up button should appear while running with draft text")
+        queueBtn.tap()
+
+        let queueStrip = app.descendants(matching: .any)["conversation-followup-queue-strip"]
+        XCTAssertTrue(ensureExists(queueStrip, timeout: 4), "Queued follow-up chip strip should appear above composer")
+
+        let removeQueueBtn = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'conversation-queue-remove-'")).firstMatch
+        XCTAssertTrue(ensureExists(removeQueueBtn, timeout: 3), "Queued item should expose remove button")
+        removeQueueBtn.tap()
+        XCTAssertTrue(queueStrip.waitForNonExistence(timeout: 4), "Removing the only queued prompt should hide queue strip")
     }
 
     // MARK: - 18. Long Multi-Turn Markdown Conversation: Initial Bottom Position & Scroll-to-Bottom Zero Blank Screen
@@ -1178,5 +1208,49 @@ final class NousAppUITests: XCTestCase {
         XCTAssertTrue(editorSheet.waitForNonExistence(timeout: 4), "Editor sheet should dismiss after saving")
         let createdRow = app.buttons["memory-card-row-qa.dark-mode"]
         XCTAssertTrue(ensureExists(createdRow, timeout: 4), "Newly created memory card should appear in list")
+    }
+
+    // MARK: - 20. Wave 3B-1: Thumb-Zone Voice FAB & Needs You Batch Routine Approval (Excluding Hard L2)
+
+    func testThumbZoneVoiceFabAndBatchRoutineApprovalExcludesHardL2() {
+        // 1. Verify Thumb-Zone Floating Voice Dispatch & Quick Compose capsule on SessionsListView
+        let sessionsApp = launchShowcase(route: "sessions", theme: "light", locale: "en")
+
+        let thumbVoiceFab = sessionsApp.buttons["sessions-thumb-voice-fab"]
+        XCTAssertTrue(ensureExists(thumbVoiceFab, timeout: 8), "Thumb-zone Voice Dispatch FAB should appear on SessionsListView")
+        let thumbComposeFab = sessionsApp.buttons["sessions-thumb-compose-fab"]
+        XCTAssertTrue(thumbComposeFab.exists, "Thumb-zone Quick Compose button should appear beside Voice FAB")
+        // Verify original top toolbar buttons remain intact
+        XCTAssertTrue(sessionsApp.buttons["sessions-new-button"].exists, "Top toolbar New Session button identifier must be preserved")
+        XCTAssertTrue(sessionsApp.buttons["global-voice-dispatch-button"].exists, "Top toolbar Voice Dispatch button identifier must be preserved")
+        sessionsApp.terminate()
+
+        // 2. Verify Batch "Allow All Routine (2)" on NeedsYouView strictly excludes Hard L2
+        let needsYouApp = launchShowcase(route: "needsYou", theme: "light", locale: "en")
+
+        let hardAllowBtn = needsYouApp.buttons["approval-allow-once-appr_hard_01"]
+        XCTAssertTrue(ensureExists(hardAllowBtn, timeout: 8), "Hard L2 approval should appear first")
+
+        let batchApproveBtn = needsYouApp.buttons["needs-you-batch-approve-routine-button"]
+        for _ in 0..<4 where !batchApproveBtn.isHittable {
+            scrollDown(needsYouApp)
+        }
+        XCTAssertTrue(ensureExists(batchApproveBtn, timeout: 4), "Allow All Routine (2) batch CTA should appear when >= 2 Soft L2 approvals are pending")
+        batchApproveBtn.tap()
+
+        XCTAssertTrue(
+            batchApproveBtn.waitForNonExistence(timeout: 4),
+            "Batch CTA should disappear after approving all routine Soft L2 items"
+        )
+        // Hard L2 MUST remain untouched after batch routine approval
+        let start = needsYouApp.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.25))
+        let end = needsYouApp.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.85))
+        for _ in 0..<3 where !hardAllowBtn.exists {
+            start.press(forDuration: 0.01, thenDragTo: end)
+        }
+        XCTAssertTrue(
+            ensureExists(hardAllowBtn, timeout: 4),
+            "SECURITY INVARIANT: Batch routine approval MUST NEVER approve Hard L2 items"
+        )
     }
 }

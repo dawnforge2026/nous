@@ -138,8 +138,9 @@ public final class MultiHubStore: SyncEngineDelegate {
     public internal(set) var hubDrainStatus: HubDrainStatus? = nil
     public internal(set) var hubLifecycleStatus: HubLifecycleStatusResponse? = nil
     public internal(set) var isLifecycleUnsupported: Bool = false
-    public private(set) var nativeCapabilitiesBySessionId: [String: ProviderNativeCapabilitiesSnapshot] = [:]
+    public internal(set) var nativeCapabilitiesBySessionId: [String: ProviderNativeCapabilitiesSnapshot] = [:]
     public private(set) var nativeCapabilitiesByProviderKey: [String: ProviderNativeCapabilitiesSnapshot] = [:]
+    public internal(set) var sessionQueuesBySessionId: [String: SessionQueueState] = [:]
     public private(set) var compactingSessionIds: Set<String> = []
     public internal(set) var observatoryOverview: ObservatoryOverview? = nil
     public internal(set) var observatoryRange: ObservatoryRange = .h24
@@ -3268,6 +3269,10 @@ public final class MultiHubStore: SyncEngineDelegate {
             guard let self else { return }
             _ = await self.fetchRaces()
         }
+    }
+
+    public func syncEngineDidReceiveSessionQueueUpdated(_ queue: SessionQueueState) {
+        sessionQueuesBySessionId[queue.sessionId] = queue
     }
 
     public func syncEngineDidReceiveNativeMeta(_ update: SessionNativeMetaUpdate) {

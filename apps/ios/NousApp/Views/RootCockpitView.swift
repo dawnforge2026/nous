@@ -47,6 +47,11 @@ struct RootCockpitView: View {
                     onOpenSettings: { activeSheet = .settings },
                     onOpenVoice: { bot in
                         activeSheet = .voice(preferredBot: bot, initialBotQuery: nil)
+                    },
+                    onDismissActiveModal: {
+                        if activeSheet != nil {
+                            activeSheet = nil
+                        }
                     }
                 )
                 .hubDrainRibbonInset(store: store) {
@@ -55,7 +60,13 @@ struct RootCockpitView: View {
             } else {
                 TabView(selection: $store.selectedTab) {
                     NavigationStack {
-                        SessionsListView(store: store, startConversationAtTop: startConversationAtTop)
+                        SessionsListView(
+                            store: store,
+                            startConversationAtTop: startConversationAtTop,
+                            onOpenVoice: {
+                                activeSheet = .voice(preferredBot: nil, initialBotQuery: nil)
+                            }
+                        )
                             .toolbar { topCockpitToolbar }
                             .hubDrainRibbonInset(store: store) {
                                 presentSheetSafely(.settings)

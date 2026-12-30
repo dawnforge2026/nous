@@ -40,6 +40,7 @@ struct SessionsListView: View {
     @Bindable var store: MultiHubStore
     var startConversationAtTop: Bool = false
     var useInlineNavigationDestination: Bool = true
+    var onOpenVoice: (() -> Void)? = nil
 
     @State private var selectedFilter: SessionFilter = .all
     @State private var searchText: String = ""
@@ -211,10 +212,16 @@ struct SessionsListView: View {
         .listStyle(.insetGrouped)
         .listSectionSpacing(12)
         .contentMargins(.top, 4, for: .scrollContent)
-        .contentMargins(.bottom, 24, for: .scrollContent)
+        .contentMargins(.bottom, useInlineNavigationDestination ? 92 : 24, for: .scrollContent)
         .modifier(SoftBottomScrollEdgeModifier())
-        .scrollContentBackground(.hidden)
-        .background(NousTheme.surface.ignoresSafeArea())
+        .nousGroupedFormStyle()
+        .overlay(alignment: .bottomTrailing) {
+            if useInlineNavigationDestination {
+                thumbZoneQuickCapsule
+                    .padding(.trailing, 16)
+                    .padding(.bottom, 14)
+            }
+        }
         .navigationTitle(L10n.tabSessions())
         .navigationBarTitleDisplayMode(.inline)
         .accessibilityIdentifier("sessions-list")
@@ -367,6 +374,63 @@ struct SessionsListView: View {
                 "该操作将在 Hub 上永久删除此会话及其消息记录。"
             ))
         }
+    }
+
+    // MARK: - Thumb-Zone Floating Voice Dispatch & Quick Compose Capsule
+
+    private var thumbZoneQuickCapsule: some View {
+        HStack(spacing: 0) {
+            Button {
+                Haptics.medium()
+                if let onOpenVoice {
+                    onOpenVoice()
+                } else {
+                    store.pendingVoiceSheetRequest = VoiceSheetRequest()
+                }
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "mic.fill")
+                        .font(.subheadline.weight(.semibold))
+                    Text(L10n.t("Voice", "语音"))
+                        .font(.subheadline.weight(.semibold))
+                        .lineLimit(1)
+                }
+                .foregroundStyle(NousTheme.primaryButtonFg)
+                .padding(.leading, 16)
+                .padding(.trailing, 12)
+                .frame(minWidth: 48, minHeight: 48)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(CalmPressButtonStyle())
+            .accessibilityLabel(L10n.t("Voice Dispatch", "语音派单"))
+            .accessibilityIdentifier("sessions-thumb-voice-fab")
+
+            Rectangle()
+                .fill(Color.white.opacity(0.24))
+                .frame(width: 1, height: 22)
+
+            Button {
+                Haptics.light()
+                showNewSessionSheet = true
+            } label: {
+                Image(systemName: "square.and.pencil")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(NousTheme.primaryButtonFg)
+                    .frame(minWidth: 46, minHeight: 48)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(CalmPressButtonStyle())
+            .accessibilityLabel(L10n.t("Quick New Session", "快速新建会话"))
+            .accessibilityIdentifier("sessions-thumb-compose-fab")
+        }
+        .background(NousTheme.primaryButtonBg, in: Capsule())
+        .overlay(
+            Capsule()
+                .strokeBorder(Color.white.opacity(0.18), lineWidth: 1)
+        )
+        .shadow(color: Color.black.opacity(0.18), radius: 12, x: 0, y: 5)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("sessions-thumb-fab-capsule")
     }
 
     // MARK: - Actionable Needs You Banner

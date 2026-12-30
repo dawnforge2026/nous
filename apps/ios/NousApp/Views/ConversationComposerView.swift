@@ -19,6 +19,7 @@ enum ConversationSlashSheetRequest: Equatable {
     case modelSwitcher
     case newSession
     case renameSession
+    case sessionDiff
 }
 
 /// Reference-type bridge allowing `ConversationDetailView` to push quoted text or rollback drafts
@@ -82,8 +83,10 @@ struct ConversationComposerView: View {
     @State private var composerText: String = ""
     @State private var pendingAttachments: [PendingPhotoAttachment] = []
     @State private var selectedPhotoItem: PhotosPickerItem? = nil
+    @State private var showPhotoPicker = false
     @State private var isUploadingAttachment = false
     @State private var isSendingTurn = false
+    @State private var isQueueActionBusy = false
     @FocusState private var isComposerFocused: Bool
 
     // Slash hub & native commands state
@@ -125,10 +128,19 @@ struct ConversationComposerView: View {
         store.pendingOfflineMutations(for: sessionId)
     }
 
+    private var sessionQueue: SessionQueueState {
+        store.sessionQueue(for: sessionId)
+    }
+
     private var hasDraftContent: Bool {
         !composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             || activeNativeCommand != nil
             || !pendingAttachments.isEmpty
+    }
+
+    private var activeSlashToken: UnifiedSlashTokenMatch? {
+        guard activeNativeCommand == nil else { return nil }
+        return UnifiedSlashHubHelper.activeSlashToken(in: composerText)
     }
 
     private var inlineSlashSuggestions: [UnifiedSlashSuggestion] {
@@ -213,6 +225,11 @@ struct ConversationComposerView: View {
                 selectedPhotoItem = nil
             }
         }
+        .photosPicker(
+            isPresented: $showPhotoPicker,
+            selection: $selectedPhotoItem,
+            matching: .images
+        )
         .sheet(isPresented: $showNativeSlashSheet, onDismiss: {
             initialTemplateForSlashSheet = nil
             executePendingSlashSheetAction()
@@ -235,10 +252,17 @@ struct ConversationComposerView: View {
                 },
                 onInsertTemplatePrompt: { rendered in
                     showNativeSlashSheet = false
-                    composerText = PromptTemplateInterpolator.insertIntoDraft(
-                        existingDraft: composerText,
-                        renderedPrompt: rendered
-                    )
+                    if UnifiedSlashHubHelper.activeSlashToken(in: composerText) != nil {
+                        composerText = UnifiedSlashHubHelper.replacingActiveSlashToken(
+                            in: composerText,
+                            with: rendered
+                        )
+                    } else {
+                        composerText = PromptTemplateInterpolator.insertIntoDraft(
+                            existingDraft: composerText,
+                            renderedPrompt: rendered
+                        )
+                    }
                     isComposerFocused = true
                 }
             )
@@ -399,23 +423,56 @@ struct ConversationComposerView: View {
         let uploading = isUploadingAttachment
         let caps = nativeCapabilities
         let inlineSuggestions = inlineSlashSuggestions
-        let hasSlashAccent = isPlanMode || activeNativeCommand != nil
+        let showSlashTray = !inlineSuggestions.isEmpty || activeSlashToken != nil
+        let hasActiveModeAccent = isPlanMode || activeNativeCommand != nil
+        let queue = sessionQueue
 
-        return VStack(spacing: 6) {
+        return VStack(spacing: 4) {
             // Compact Offline Mutation Outbox Strip above composer ("离线队列 · N 条待发")
             if !sessionPendingOfflineMutations.isEmpty {
                 offlineOutboxStrip(count: sessionPendingOfflineMutations.count)
             }
 
-            // Lightweight Inline `/` Slash Suggestion Bar when typing a slash command or template
-            if !inlineSuggestions.isEmpty {
+            // Slim Follow-Up Prompt Queue Chip Strip above composer
+            if !queue.items.isEmpty {
+                followUpQueueStrip(queue: queue, isRunning: isRunning)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+
+            // Lightweight Inline `/` Slash Suggestion Bar (start-of-draft & mid-draft after whitespace/newline)
+            if showSlashTray {
                 VStack(spacing: 0) {
                     ForEach(Array(inlineSuggestions.enumerated()), id: \.element.id) { index, suggestion in
                         inlineSlashSuggestionRow(suggestion, isRunning: isRunning)
-                        if index + 1 < inlineSuggestions.count {
-                            Divider().overlay(NousTheme.hairline).padding(.leading, 12)
-                        }
+                        Divider().overlay(NousTheme.hairline).padding(.leading, 12)
                     }
+
+                    Button {
+                        Haptics.light()
+                        initialTemplateForSlashSheet = nil
+                        showNativeSlashSheet = true
+                    } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: "square.grid.2x2")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(NousTheme.accent)
+                            Text(L10n.t(
+                                "Browse All Commands & Templates…",
+                                "浏览全部指令与模板…"
+                            ))
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(NousTheme.accent)
+                            Spacer(minLength: 4)
+                            Image(systemName: "chevron.right")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(NousTheme.inkTertiary)
+                        }
+                        .padding(.horizontal, 12)
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("conversation-inline-slash-browse-all")
                 }
                 .calmCard(cornerRadius: 12, fill: NousTheme.surfaceElevated, border: NousTheme.hairline)
                 .padding(.horizontal, 12)
@@ -424,81 +481,15 @@ struct ConversationComposerView: View {
                 .accessibilityIdentifier("conversation-inline-slash-suggestions")
             }
 
-            // Slim Compaction / Plan Mode / Active Goal Status Banner above composer
-            if isCompacting {
-                HStack(spacing: 8) {
-                    ProgressView()
-                        .controlSize(.mini)
-                        .tint(NousTheme.accent)
-                    Text(L10n.t("Compacting context in-place…", "底层正在原地压缩上下文…"))
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(NousTheme.inkPrimary)
-                    Spacer()
-                }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 6)
-                .background(NousTheme.accent.opacity(0.1))
-                .accessibilityIdentifier("conversation-compacting-banner")
-            } else if isPlanMode {
-                HStack(spacing: 8) {
-                    Image(systemName: "ruler")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(NousTheme.accent)
-                    Text(L10n.t(
-                        "Plan mode active · Read-only design first",
-                        "Plan 模式已开启 · 先输出方案，不直接改文件"
-                    ))
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(NousTheme.inkPrimary)
-                    .lineLimit(1)
-                    Spacer(minLength: 4)
-                    Button {
-                        togglePlanMode()
-                    } label: {
-                        Text(L10n.t("Exit Plan", "退出 Plan"))
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(NousTheme.accent)
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 4)
-                            .background(NousTheme.accentSoft, in: Capsule())
-                    }
-                    .buttonStyle(CalmPressButtonStyle())
-                    .disabled(isSwitchingMode)
-                    .accessibilityIdentifier("conversation-exit-plan-button")
-                }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 6)
-                .background(NousTheme.accent.opacity(0.09))
-                .accessibilityElement(children: .contain)
-                .accessibilityIdentifier("conversation-plan-mode-banner")
-            } else if let goal = caps?.goalState, goal.isActiveOrPaused {
-                HStack(spacing: 6) {
-                    Image(systemName: "target")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(NousTheme.ok)
-                    Text(
-                        L10n.t(
-                            "Goal: \(goal.objective)",
-                            "Goal 运行中：\(goal.objective)"
-                        )
-                    )
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(NousTheme.inkPrimary)
-                    .lineLimit(1)
-                    Spacer()
-                }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 6)
-                .background(NousTheme.ok.opacity(0.09))
-                .accessibilityIdentifier("conversation-goal-banner")
-            }
+            // Single Merged Compact Status Indicator (Compacting / Plan Mode + Active Goal)
+            mergedStatusIndicator(caps: caps)
 
             // Highlighted Removable Native Command Prefix Pill (`[ /goal × ]`)
             if let cmd = activeNativeCommand {
                 HStack(spacing: 6) {
                     HStack(spacing: 5) {
                         Image(systemName: "bolt.fill")
-                            .font(.system(size: 10, weight: .semibold))
+                            .font(.caption2.weight(.semibold))
                         Text("/\(cmd.name)")
                             .font(.caption.monospaced().weight(.semibold))
                         Button {
@@ -507,14 +498,17 @@ struct ConversationComposerView: View {
                         } label: {
                             Image(systemName: "xmark.circle.fill")
                                 .font(.caption)
+                                .frame(minWidth: 28, minHeight: 28)
+                                .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                         .accessibilityLabel(L10n.t("Remove /\(cmd.name)", "移除 /\(cmd.name)"))
                         .accessibilityIdentifier("conversation-native-cmd-dismiss")
                     }
                     .foregroundStyle(NousTheme.accent)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 4)
+                    .padding(.leading, 10)
+                    .padding(.trailing, 4)
+                    .padding(.vertical, 2)
                     .background(NousTheme.accentSoft, in: Capsule())
                     .accessibilityElement(children: .contain)
                     .accessibilityIdentifier("conversation-native-cmd-pill")
@@ -530,7 +524,7 @@ struct ConversationComposerView: View {
                 .padding(.horizontal, 14)
             }
 
-            // Downsampled Image Thumbnail Preview Chips with 32x32pt delete hit targets
+            // Downsampled Image Thumbnail Preview Chips with 44x44pt delete hit targets
             if !pendingAttachments.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 10) {
@@ -557,11 +551,11 @@ struct ConversationComposerView: View {
                                         .font(.caption)
                                         .symbolRenderingMode(.palette)
                                         .foregroundStyle(.white, Color.black.opacity(0.78))
-                                        .frame(width: 32, height: 32)
+                                        .frame(minWidth: 44, minHeight: 44)
                                         .contentShape(Rectangle())
                                 }
                                 .buttonStyle(.plain)
-                                .offset(x: 10, y: -10)
+                                .offset(x: 14, y: -14)
                                 .accessibilityLabel(L10n.t("Remove attachment", "移除附件"))
                             }
                             .padding(.top, 8)
@@ -572,7 +566,7 @@ struct ConversationComposerView: View {
                 }
             }
 
-            // Spacious 2-Row Rounded Floating Card Composer
+            // Spacious 2-Row Rounded Floating Card Composer (Unified [+] Menu, Zero Standalone `/`, >=44pt Targets)
             VStack(spacing: 2) {
                 TextField(
                     activeNativeCommand.map { cmd in
@@ -581,8 +575,8 @@ struct ConversationComposerView: View {
                         }
                         return L10n.t("Arguments for /\(cmd.name)…", "输入 /\(cmd.name) 参数…")
                     } ?? (isRunning
-                        ? L10n.t("Steer running turn…", "运行中实时插话…")
-                        : L10n.t("Message agent…", "发送指令给智能体…")),
+                        ? L10n.t("Queue follow-up or steer… (type / for commands)", "排队追问或实时插话…（输入 / 呼出指令）")
+                        : L10n.t("Message agent… (type / for commands)", "发送指令给智能体…（输入 / 呼出指令）")),
                     text: $composerText,
                     axis: .vertical
                 )
@@ -591,64 +585,99 @@ struct ConversationComposerView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.horizontal, 14)
                 .padding(.top, 11)
-                .padding(.bottom, 5)
+                .padding(.bottom, 3)
                 .accessibilityIdentifier("conversation-composer-input")
 
-                HStack(alignment: .center, spacing: 6) {
-                    PhotosPicker(selection: $selectedPhotoItem, matching: .images) {
-                        Group {
-                            if uploading {
-                                ProgressView()
-                                    .controlSize(.small)
-                            } else {
-                                Image(systemName: "plus")
-                                    .font(.subheadline.weight(.semibold))
-                                    .foregroundStyle(NousTheme.inkSecondary)
-                            }
+                HStack(alignment: .center, spacing: 4) {
+                    // Unified [+] Composer Action Menu (Photos, Commands & Templates (/), Plan Mode, Session Diff / Files)
+                    Menu {
+                        Button {
+                            Haptics.light()
+                            showPhotoPicker = true
+                        } label: {
+                            Label(
+                                L10n.t("Photos / Attachments", "图片 / 附件"),
+                                systemImage: "photo.on.rectangle.angled"
+                            )
                         }
-                        .frame(width: 32, height: 32)
-                        .background(NousTheme.surfaceSubtle, in: Circle())
-                        .frame(width: 34, height: 34)
-                        .contentShape(Rectangle())
-                    }
-                    .disabled(uploading)
-                    .accessibilityLabel(L10n.t("Attach image", "添加图片附件"))
-                    .accessibilityIdentifier("conversation-attach-button")
+                        .accessibilityIdentifier("composer-menu-photos")
 
-                    Button {
-                        Haptics.light()
-                        initialTemplateForSlashSheet = nil
-                        showNativeSlashSheet = true
+                        Button {
+                            Haptics.light()
+                            initialTemplateForSlashSheet = nil
+                            showNativeSlashSheet = true
+                        } label: {
+                            Label(
+                                L10n.t("Commands & Prompt Templates (/)", "指令与提示词模板 (/)"),
+                                systemImage: "command"
+                            )
+                        }
+                        .accessibilityIdentifier("composer-menu-slash-hub")
+
+                        if caps?.supportsPlanToggle == true {
+                            Button {
+                                togglePlanMode()
+                            } label: {
+                                Label(
+                                    isPlanMode
+                                        ? L10n.t("Exit Plan Mode", "退出 Plan 模式")
+                                        : L10n.t("Toggle Plan Mode", "切换 Plan 模式"),
+                                    systemImage: isPlanMode ? "ruler.fill" : "ruler"
+                                )
+                            }
+                            .disabled(isSwitchingMode)
+                            .accessibilityIdentifier("composer-menu-plan-toggle")
+                        }
+
+                        Divider()
+
+                        Button {
+                            Haptics.light()
+                            onRequestSlashSheetAction(.sessionDiff)
+                        } label: {
+                            Label(
+                                L10n.t("Session Diff / Files", "会话变更 / 文件"),
+                                systemImage: "plus.forwardslash.minus"
+                            )
+                        }
+                        .accessibilityIdentifier("composer-menu-diff-files")
                     } label: {
                         ZStack(alignment: .topTrailing) {
-                            Text("/")
-                                .font(.subheadline.monospaced().weight(.bold))
-                                .foregroundStyle(hasSlashAccent ? NousTheme.accent : NousTheme.inkSecondary)
-                                .frame(width: 32, height: 32)
-                                .background(
-                                    hasSlashAccent ? NousTheme.accentSoft : NousTheme.surfaceSubtle,
-                                    in: Circle()
+                            Group {
+                                if uploading {
+                                    ProgressView()
+                                        .controlSize(.small)
+                                } else {
+                                    Image(systemName: "plus")
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(hasActiveModeAccent ? NousTheme.accent : NousTheme.inkSecondary)
+                                }
+                            }
+                            .frame(width: 32, height: 32)
+                            .background(
+                                hasActiveModeAccent ? NousTheme.accentSoft : NousTheme.surfaceSubtle,
+                                in: Circle()
+                            )
+                            .overlay(
+                                Circle().strokeBorder(
+                                    hasActiveModeAccent ? NousTheme.accent.opacity(0.45) : Color.clear,
+                                    lineWidth: 1
                                 )
-                                .overlay(
-                                    Circle().strokeBorder(
-                                        hasSlashAccent ? NousTheme.accent.opacity(0.45) : Color.clear,
-                                        lineWidth: 1
-                                    )
-                                )
+                            )
 
-                            if hasSlashAccent {
+                            if hasActiveModeAccent {
                                 Circle()
                                     .fill(NousTheme.accent)
                                     .frame(width: 7, height: 7)
                                     .offset(x: 1, y: -1)
                             }
                         }
-                        .frame(width: 34, height: 34)
+                        .frame(minWidth: 44, minHeight: 44)
                         .contentShape(Rectangle())
                     }
-                    .buttonStyle(CalmPressButtonStyle())
-                    .accessibilityLabel(L10n.t("Slash commands & templates", "斜杠指令与模板"))
-                    .accessibilityIdentifier("conversation-slash-button")
+                    .disabled(uploading)
+                    .accessibilityLabel(L10n.t("Composer actions", "输入框更多操作"))
+                    .accessibilityIdentifier("conversation-attach-button")
 
                     Spacer(minLength: 8)
 
@@ -662,7 +691,7 @@ struct ConversationComposerView: View {
                                 .scaledToFit()
                                 .frame(width: 32, height: 32)
                                 .foregroundStyle(NousTheme.dangerButtonFill)
-                                .frame(width: 36, height: 34)
+                                .frame(minWidth: 44, minHeight: 44)
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(CalmPressButtonStyle())
@@ -672,6 +701,40 @@ struct ConversationComposerView: View {
                     }
 
                     if hasDraftContent {
+                        if isRunning {
+                            // 1-tap Queue Follow-Up button while an agent turn is running
+                            Button {
+                                enqueueComposerDraft()
+                            } label: {
+                                HStack(spacing: 4) {
+                                    if isQueueActionBusy {
+                                        ProgressView()
+                                            .controlSize(.mini)
+                                            .tint(NousTheme.accent)
+                                    } else {
+                                        Image(systemName: "text.badge.plus")
+                                            .font(.caption.weight(.semibold))
+                                    }
+                                    Text(L10n.t("Queue", "排队"))
+                                        .font(.caption.weight(.semibold))
+                                        .lineLimit(1)
+                                }
+                                .foregroundStyle(NousTheme.accent)
+                                .padding(.horizontal, 11)
+                                .frame(minHeight: 32)
+                                .background(NousTheme.accentSoft, in: Capsule())
+                                .overlay(
+                                    Capsule().strokeBorder(NousTheme.accent.opacity(0.32), lineWidth: 1)
+                                )
+                                .frame(minWidth: 44, minHeight: 44)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(CalmPressButtonStyle())
+                            .disabled(isQueueActionBusy || isSendingTurn)
+                            .accessibilityLabel(L10n.t("Queue follow-up prompt", "加入后续排队"))
+                            .accessibilityIdentifier("conversation-queue-turn-button")
+                        }
+
                         Button {
                             submitComposerDraft()
                         } label: {
@@ -688,12 +751,12 @@ struct ConversationComposerView: View {
                                         .foregroundStyle(NousTheme.primaryButtonBg)
                                 }
                             }
-                            .frame(width: 36, height: 34)
+                            .frame(minWidth: 44, minHeight: 44)
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(CalmPressButtonStyle())
-                        .disabled(isSendingTurn)
-                        .accessibilityLabel(isRunning ? L10n.t("Steer", "插话") : L10n.t("Send", "发送"))
+                        .disabled(isSendingTurn || isQueueActionBusy)
+                        .accessibilityLabel(isRunning ? L10n.t("Steer now", "立即插话") : L10n.t("Send", "发送"))
                         .accessibilityIdentifier("conversation-send-button")
                     } else {
                         Image(systemName: isHoldingVoice ? "waveform.circle.fill" : "mic.circle.fill")
@@ -705,7 +768,7 @@ struct ConversationComposerView: View {
                                     ? (isCancellingVoiceDrag ? NousTheme.inkTertiary : NousTheme.dangerButtonFill)
                                     : NousTheme.accent
                             )
-                            .frame(width: 36, height: 34)
+                            .frame(minWidth: 44, minHeight: 44)
                             .contentShape(Rectangle())
                             .gesture(
                                 DragGesture(minimumDistance: 0)
@@ -732,8 +795,8 @@ struct ConversationComposerView: View {
                             .accessibilityIdentifier("conversation-voice-hold-button")
                     }
                 }
-                .padding(.horizontal, 8)
-                .padding(.bottom, 7)
+                .padding(.horizontal, 6)
+                .padding(.bottom, 3)
             }
             .background(NousTheme.cardBackground, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
             .overlay(
@@ -745,7 +808,7 @@ struct ConversationComposerView: View {
             )
             .shadow(color: Color.black.opacity(0.06), radius: 8, y: 2)
             .padding(.horizontal, 12)
-            .padding(.top, 4)
+            .padding(.top, 2)
             .padding(.bottom, 8)
             .accessibilityElement(children: .contain)
             .accessibilityIdentifier("conversation-composer-card")
@@ -755,11 +818,199 @@ struct ConversationComposerView: View {
     }
 
     @ViewBuilder
+    private func mergedStatusIndicator(caps: ProviderNativeCapabilitiesSnapshot?) -> some View {
+        let activeGoal = (caps?.goalState?.isActiveOrPaused == true) ? caps?.goalState : nil
+
+        if isCompacting {
+            HStack(spacing: 8) {
+                ProgressView()
+                    .controlSize(.mini)
+                    .tint(NousTheme.accent)
+                Text(L10n.t("Compacting context in-place…", "底层正在原地压缩上下文…"))
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(NousTheme.inkPrimary)
+                Spacer()
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 6)
+            .background(NousTheme.accent.opacity(0.1))
+            .accessibilityIdentifier("conversation-compacting-banner")
+        } else if isPlanMode {
+            HStack(spacing: 8) {
+                Image(systemName: "ruler")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(NousTheme.accent)
+                if let goal = activeGoal {
+                    Text(L10n.t(
+                        "Plan · Goal: \(goal.objective)",
+                        "Plan 模式 · Goal：\(goal.objective)"
+                    ))
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(NousTheme.inkPrimary)
+                    .lineLimit(1)
+                } else {
+                    Text(L10n.t(
+                        "Plan mode active · Read-only design first",
+                        "Plan 模式已开启 · 先输出方案，不直接改文件"
+                    ))
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(NousTheme.inkPrimary)
+                    .lineLimit(1)
+                }
+                Spacer(minLength: 4)
+                Button {
+                    togglePlanMode()
+                } label: {
+                    Text(L10n.t("Exit Plan", "退出 Plan"))
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(NousTheme.accent)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4)
+                        .background(NousTheme.accentSoft, in: Capsule())
+                        .frame(minHeight: 32)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(CalmPressButtonStyle())
+                .disabled(isSwitchingMode)
+                .accessibilityIdentifier("conversation-exit-plan-button")
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 4)
+            .background(NousTheme.accent.opacity(0.09))
+            .accessibilityElement(children: .contain)
+            .accessibilityIdentifier("conversation-plan-mode-banner")
+        } else if let goal = activeGoal {
+            HStack(spacing: 6) {
+                Image(systemName: "target")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(NousTheme.ok)
+                Text(
+                    L10n.t(
+                        "Goal: \(goal.objective)",
+                        "Goal 运行中：\(goal.objective)"
+                    )
+                )
+                .font(.caption.weight(.medium))
+                .foregroundStyle(NousTheme.inkPrimary)
+                .lineLimit(1)
+                Spacer()
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 6)
+            .background(NousTheme.ok.opacity(0.09))
+            .accessibilityIdentifier("conversation-goal-banner")
+        }
+    }
+
+    private func followUpQueueStrip(queue: SessionQueueState, isRunning: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 6) {
+                Image(systemName: queue.paused ? "pause.circle.fill" : "list.number")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(queue.paused ? NousTheme.warn : NousTheme.accent)
+                Text(
+                    queue.paused
+                        ? L10n.t(
+                            "Queue Paused (\(queue.items.count))",
+                            "追问队列已暂停 (\(queue.items.count))"
+                        )
+                        : L10n.t(
+                            "Queued Follow-Ups (\(queue.items.count))",
+                            "待发追问队列 (\(queue.items.count))"
+                        )
+                )
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(NousTheme.inkSecondary)
+
+                Spacer(minLength: 4)
+
+                if queue.paused {
+                    Button {
+                        Haptics.selection()
+                        Task { _ = await store.resumeSessionQueue(sessionId: sessionId) }
+                    } label: {
+                        Text(L10n.t("Resume", "继续发送"))
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(NousTheme.accent)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(NousTheme.accentSoft, in: Capsule())
+                    }
+                    .buttonStyle(CalmPressButtonStyle())
+                    .accessibilityIdentifier("conversation-queue-resume-button")
+                }
+            }
+            .padding(.horizontal, 14)
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(Array(queue.items.enumerated()), id: \.element.id) { idx, item in
+                        HStack(spacing: 4) {
+                            Text("#\(idx + 1)")
+                                .font(.caption2.monospacedDigit().weight(.bold))
+                                .foregroundStyle(NousTheme.accent)
+                            Text(item.userPrompt)
+                                .font(.caption)
+                                .foregroundStyle(NousTheme.inkPrimary)
+                                .lineLimit(1)
+                                .frame(maxWidth: 180, alignment: .leading)
+
+                            if isRunning {
+                                Button {
+                                    Haptics.medium()
+                                    Task { _ = await store.promoteQueuedTurnToSteer(sessionId: sessionId, itemId: item.id) }
+                                } label: {
+                                    Image(systemName: "arrow.triangle.turn.up.right.circle.fill")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(NousTheme.accent)
+                                        .frame(minWidth: 32, minHeight: 32)
+                                        .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel(L10n.t("Steer now", "立即插话发送"))
+                                .accessibilityIdentifier("conversation-queue-promote-\(item.id)")
+                            }
+
+                            Button {
+                                Haptics.light()
+                                Task { _ = await store.deleteQueuedTurn(sessionId: sessionId, itemId: item.id) }
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .font(.caption)
+                                    .foregroundStyle(NousTheme.inkTertiary)
+                                    .frame(minWidth: 32, minHeight: 32)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(L10n.t("Remove queued prompt", "移除排队消息"))
+                            .accessibilityIdentifier("conversation-queue-remove-\(item.id)")
+                        }
+                        .padding(.leading, 10)
+                        .padding(.trailing, 4)
+                        .padding(.vertical, 3)
+                        .calmCard(
+                            cornerRadius: 12,
+                            fill: NousTheme.surfaceElevated,
+                            border: queue.paused ? NousTheme.warn.opacity(0.35) : NousTheme.hairline
+                        )
+                        .accessibilityElement(children: .contain)
+                        .accessibilityIdentifier("conversation-queue-item-\(item.id)")
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 2)
+            }
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("conversation-followup-queue-strip")
+    }
+
+    @ViewBuilder
     private func inlineSlashSuggestionRow(_ suggestion: UnifiedSlashSuggestion, isRunning: Bool) -> some View {
         switch suggestion {
         case .planMode(let active):
             Button {
-                composerText = ""
+                composerText = UnifiedSlashHubHelper.removingActiveSlashToken(from: composerText)
                 togglePlanMode()
             } label: {
                 HStack(spacing: 8) {
@@ -782,7 +1033,7 @@ struct ConversationComposerView: View {
                         .background(active ? NousTheme.accentSoft : NousTheme.surfaceSubtle, in: Capsule())
                 }
                 .padding(.horizontal, 12)
-                .padding(.vertical, 8)
+                .frame(minHeight: 44)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -794,7 +1045,7 @@ struct ConversationComposerView: View {
             let disabled = isCompactCmd && (isRunning || isCompacting)
             Button {
                 guard !disabled else { return }
-                composerText = ""
+                composerText = UnifiedSlashHubHelper.removingActiveSlashToken(from: composerText)
                 handleNativeSlashCommandSelection(cmd, deferPresentation: false)
             } label: {
                 HStack(spacing: 8) {
@@ -816,7 +1067,7 @@ struct ConversationComposerView: View {
                     }
                 }
                 .padding(.horizontal, 12)
-                .padding(.vertical, 8)
+                .frame(minHeight: 44)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -825,7 +1076,6 @@ struct ConversationComposerView: View {
 
         case .promptTemplate(let tpl):
             Button {
-                composerText = ""
                 handleInlinePromptTemplateSelection(tpl)
             } label: {
                 HStack(spacing: 8) {
@@ -848,7 +1098,7 @@ struct ConversationComposerView: View {
                         .background(NousTheme.delegation.opacity(0.14), in: Capsule())
                 }
                 .padding(.horizontal, 12)
-                .padding(.vertical, 8)
+                .frame(minHeight: 44)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -946,9 +1196,9 @@ struct ConversationComposerView: View {
         Haptics.selection()
         if let detail = summary.toDetail(), detail.resolvedVariables.isEmpty {
             Haptics.success()
-            composerText = PromptTemplateInterpolator.insertIntoDraft(
-                existingDraft: composerText,
-                renderedPrompt: detail.body
+            composerText = UnifiedSlashHubHelper.replacingActiveSlashToken(
+                in: composerText,
+                with: detail.body
             )
             isComposerFocused = true
             return
@@ -1010,6 +1260,41 @@ struct ConversationComposerView: View {
             isComposerFocused = true
         case .blocked:
             break
+        }
+    }
+
+    private func enqueueComposerDraft() {
+        let rawText = composerText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let prefixCmd = activeNativeCommand
+        let text: String
+        if let prefixCmd {
+            let cleanName = prefixCmd.name.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+            text = rawText.isEmpty ? "/\(cleanName)" : "/\(cleanName) \(rawText)"
+        } else {
+            text = rawText
+        }
+        let refs = pendingAttachments.map(\.ref)
+        guard (!text.isEmpty || !refs.isEmpty), !isQueueActionBusy, !isSendingTurn else { return }
+
+        Haptics.selection()
+        isQueueActionBusy = true
+        let payloadText = text.isEmpty ? "[Attached image]" : text
+        Task {
+            let ok = await store.enqueueSessionTurn(
+                sessionId: sessionId,
+                userPrompt: payloadText,
+                artifacts: refs,
+                dispatchIfIdle: true
+            )
+            isQueueActionBusy = false
+            if ok {
+                composerText = ""
+                activeNativeCommand = nil
+                pendingAttachments = []
+                Haptics.success()
+            } else {
+                Haptics.error()
+            }
         }
     }
 
@@ -1506,8 +1791,7 @@ private struct NativeSlashCommandsSheet: View {
             }
         }
         .listStyle(.insetGrouped)
-        .scrollContentBackground(.hidden)
-        .background(NousTheme.surface)
+        .nousGroupedFormStyle()
         .accessibilityIdentifier("slash-hub-list")
         .searchable(
             text: $searchQuery,

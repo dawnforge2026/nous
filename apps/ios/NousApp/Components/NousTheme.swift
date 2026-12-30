@@ -4,9 +4,9 @@ import SwiftUI
 import UIKit
 #endif
 
-/// Centralized Calm Precision v2 adaptive design tokens matching Nous Web & Desktop UI v2.
-/// Light Warm Neutral (`#FFFFFF`, `#F7F7F8`, `#F3F3F5`, `#F4F4F6`) & Dark Obsidian Neutral
-/// (`#0E0F12`, `#131519`, `#181A20`, `#1E2128`), harmonized with iOS 17–26+ native materials.
+/// Centralized Calm Precision v3 adaptive design tokens matching Nous Web & Desktop UI.
+/// Light Elevation Ramp (`#EBEBEF` subtle < `#F2F2F7` surface < `#FFFFFF` elevated/card)
+/// & Dark Obsidian Neutral (`#0E0F12`, `#131519`, `#181A20`, `#1E2128`), harmonized with iOS 17–26+ native materials.
 enum NousTheme {
     // MARK: - Adaptive Color Helper
 
@@ -138,11 +138,14 @@ private extension Color {
     }
 }
 
-/// Subtle Calm Precision card container modifier.
+/// Subtle Calm Precision card container modifier with Light-Mode-only ambient elevation shadow
+/// and crisp Dark-Mode hairline border.
 struct CalmCardModifier: ViewModifier {
     var cornerRadius: CGFloat = NousTheme.radiusLarge
     var fill: Color = NousTheme.cardBackground
     var border: Color = NousTheme.hairline
+
+    @Environment(\.colorScheme) private var colorScheme
 
     func body(content: Content) -> some View {
         content
@@ -151,6 +154,21 @@ struct CalmCardModifier: ViewModifier {
                 RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                     .strokeBorder(border, lineWidth: 1)
             )
+            .shadow(
+                color: colorScheme == .light ? Color.black.opacity(0.045) : .clear,
+                radius: 6,
+                x: 0,
+                y: 2
+            )
+    }
+}
+
+/// Reusable grouped Form/List container theming matching Calm Precision v3 surface elevation.
+struct NousGroupedFormStyleModifier: ViewModifier {
+    func body(content: Content) -> some View {
+        content
+            .scrollContentBackground(.hidden)
+            .background(NousTheme.surface.ignoresSafeArea())
     }
 }
 
@@ -161,6 +179,10 @@ extension View {
         border: Color = NousTheme.hairline
     ) -> some View {
         modifier(CalmCardModifier(cornerRadius: cornerRadius, fill: fill, border: border))
+    }
+
+    func nousGroupedFormStyle() -> some View {
+        modifier(NousGroupedFormStyleModifier())
     }
 }
 

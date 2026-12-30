@@ -280,9 +280,11 @@ struct InlineVisualCardView: View {
                     Text(showSource ? L10n.t("Preview", "预览") : "HTML")
                         .font(.caption2.weight(.semibold))
                         .foregroundStyle(NousTheme.inkSecondary)
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 4)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 5)
                         .background(NousTheme.cardBackground, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityIdentifier("inline-visual-source-toggle")
@@ -294,7 +296,7 @@ struct InlineVisualCardView: View {
                     Image(systemName: "arrow.up.left.and.arrow.down.right")
                         .font(.caption2.weight(.semibold))
                         .foregroundStyle(NousTheme.inkSecondary)
-                        .frame(minWidth: 28, minHeight: 28)
+                        .frame(minWidth: 44, minHeight: 44)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -313,7 +315,7 @@ struct InlineVisualCardView: View {
                 Image(systemName: copied ? "checkmark" : "doc.on.doc")
                     .font(.caption2.weight(.semibold))
                     .foregroundStyle(copied ? NousTheme.ok : NousTheme.inkSecondary)
-                    .frame(minWidth: 28, minHeight: 28)
+                    .frame(minWidth: 44, minHeight: 44)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -321,7 +323,7 @@ struct InlineVisualCardView: View {
             .accessibilityIdentifier("inline-visual-btn-copy")
         }
         .padding(.horizontal, 10)
-        .padding(.vertical, 6)
+        .padding(.vertical, 2)
         .background(NousTheme.codeHeaderBackground)
     }
 }
