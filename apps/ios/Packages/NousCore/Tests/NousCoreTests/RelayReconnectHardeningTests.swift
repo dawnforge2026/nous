@@ -979,9 +979,20 @@ final class RelayReconnectHardeningTests: XCTestCase {
 
     @MainActor
     func testHistoryPaginationSetsAndClearsLastHistoryLoadErrorAcrossRetriesAndSessionSwitch() async throws {
+        final class AtomicCounter: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value = 0
+            func increment() -> Int {
+                lock.lock()
+                defer { lock.unlock() }
+                value += 1
+                return value
+            }
+        }
+
         let (hub, _, peerIdentity) = makeTestHub(directUrls: [])
         let transport = RecordingSharedTransport(kind: .e2eeRelay)
-        var beforeSeqAttempts = 0
+        let beforeSeqAttempts = AtomicCounter()
 
         transport.requestHandler = { _, path, _ in
             if path.contains("/sessions/sess_other/events") {
@@ -998,28 +1009,31 @@ final class RelayReconnectHardeningTests: XCTestCase {
                     """.utf8)
                 )
             }
-            if path.contains("beforeSeq=20") {
-                beforeSeqAttempts += 1
-                if beforeSeqAttempts == 1 {
+            if path.contains("beforeSeq=40") {
+                let attempt = beforeSeqAttempts.increment()
+                if attempt == 1 {
                     return HubHttpResponse(status: 503, headers: [:], body: Data("{\"error\":\"upstream timeout\"}".utf8))
+                }
+                // Return >= minLoadEarlierVisibleItems (12) visible events so pagination stops after 1 page
+                var page1Events: [String] = []
+                for idx in 0..<6 {
+                    let turn = 3 + idx
+                    let uSeq = 20 + idx * 2
+                    let aSeq = uSeq + 1
+                    page1Events.append(
+                        "{ \"seq\": \(uSeq), \"sessionId\": \"sess_hist\", \"turnIndex\": \(turn), \"generation\": 1, \"kind\": \"user_msg\", \"payload\": {\"text\": \"Turn \(turn)\"}, \"createdAt\": \(130 + idx * 4) }"
+                    )
+                    page1Events.append(
+                        "{ \"seq\": \(aSeq), \"sessionId\": \"sess_hist\", \"turnIndex\": \(turn), \"generation\": 1, \"kind\": \"assistant_final\", \"payload\": {\"text\": \"Reply \(turn)\"}, \"createdAt\": \(132 + idx * 4) }"
+                    )
                 }
                 return HubHttpResponse(
                     status: 200,
                     headers: [:],
-                    body: Data("""
-                    {
-                      "events": [
-                        { "seq": 10, "sessionId": "sess_hist", "turnIndex": 3, "generation": 1, "kind": "user_msg", "payload": {"text": "Turn 3"}, "createdAt": 130 },
-                        { "seq": 11, "sessionId": "sess_hist", "turnIndex": 3, "generation": 1, "kind": "assistant_final", "payload": {"text": "Reply 3"}, "createdAt": 135 },
-                        { "seq": 12, "sessionId": "sess_hist", "turnIndex": 4, "generation": 1, "kind": "user_msg", "payload": {"text": "Turn 4"}, "createdAt": 140 },
-                        { "seq": 13, "sessionId": "sess_hist", "turnIndex": 4, "generation": 1, "kind": "assistant_final", "payload": {"text": "Reply 4"}, "createdAt": 145 }
-                      ],
-                      "hasMore": true
-                    }
-                    """.utf8)
+                    body: Data("{ \"events\": [\(page1Events.joined(separator: ","))], \"hasMore\": true }".utf8)
                 )
             }
-            if path.contains("beforeSeq=10") {
+            if path.contains("beforeSeq=20") {
                 return HubHttpResponse(
                     status: 200,
                     headers: [:],
@@ -1036,11 +1050,11 @@ final class RelayReconnectHardeningTests: XCTestCase {
                     """.utf8)
                 )
             }
-            // Initial openSession returns >= 8 visible turns starting at seq 20 so auto-backfill does not run
+            // Initial openSession returns >= 8 visible turns starting at seq 40 so auto-backfill does not run
             var initialEvents: [String] = []
             for idx in 0..<8 {
-                let turn = 5 + idx
-                let uSeq = 20 + idx * 2
+                let turn = 9 + idx
+                let uSeq = 40 + idx * 2
                 let aSeq = uSeq + 1
                 initialEvents.append(
                     "{ \"seq\": \(uSeq), \"sessionId\": \"sess_hist\", \"turnIndex\": \(turn), \"generation\": 1, \"kind\": \"user_msg\", \"payload\": {\"text\": \"Turn \(turn)\"}, \"createdAt\": \(200 + idx * 10) }"
@@ -1076,19 +1090,19 @@ final class RelayReconnectHardeningTests: XCTestCase {
 
         await store.openSession("sess_hist")
         XCTAssertTrue(store.hasMoreSessionEvents)
-        XCTAssertEqual(store.earliestLoadedSeq, 20)
+        XCTAssertEqual(store.earliestLoadedSeq, 40)
         XCTAssertNil(store.lastHistoryLoadError)
 
         // First pagination attempt fails -> sets lastHistoryLoadError while preserving hasMoreSessionEvents
         await store.loadEarlierSessionEvents(sessionId: "sess_hist")
         XCTAssertNotNil(store.lastHistoryLoadError, "Failed history load should populate lastHistoryLoadError for inline retry pill")
         XCTAssertTrue(store.hasMoreSessionEvents, "Failed history load must keep hasMoreSessionEvents = true so user can retry")
-        XCTAssertEqual(store.earliestLoadedSeq, 20)
+        XCTAssertEqual(store.earliestLoadedSeq, 40)
 
         // Second attempt succeeds -> clears lastHistoryLoadError and prepends page 1
         await store.loadEarlierSessionEvents(sessionId: "sess_hist")
         XCTAssertNil(store.lastHistoryLoadError, "Successful retry must clear lastHistoryLoadError")
-        XCTAssertEqual(store.earliestLoadedSeq, 10)
+        XCTAssertEqual(store.earliestLoadedSeq, 20)
         XCTAssertTrue(store.hasMoreSessionEvents)
 
         // Third consecutive attempt loads final page cleanly
