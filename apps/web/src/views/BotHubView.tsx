@@ -2375,10 +2375,13 @@ export function BotHubView({
                     value={defaultEffort}
                     onChange={(e) => setDefaultEffort(e.target.value)}
                   >
+                    <option value="off">off (关闭推理)</option>
+                    <option value="minimal">minimal (极简推理)</option>
                     <option value="low">low (快速响应)</option>
                     <option value="medium">medium (均衡)</option>
                     <option value="high">high (深度推理)</option>
                     <option value="xhigh">xhigh (极限推理)</option>
+                    <option value="max">max (最高深度)</option>
                   </select>
                 </div>
               </div>

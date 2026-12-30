@@ -270,6 +270,49 @@ describe("@nous/hub Phase 3 (PR-D) 4-CLI effort clamping & claude-code-acp alias
     expect(delMinimal.ok).toBe(true);
     const delMinChildId = (delMinimal.result as { childSessionId: string }).childSessionId;
     expect(hub.orchestrator.getSession(delMinChildId)?.effort).toBe("minimal");
+
+    // 6. PATCH /api/v1/bots/:id on a `defaultEffort: "max"` bot (e.g. `nous bots failover`) succeeds
+    //    and accepts `off`/`minimal` defaultEffort & colon-model fallbackProviders
+    const patchFailoverRes = await fetch(`${baseUrl}/api/v1/bots/${claudeBot.id}`, {
+      method: "PATCH",
+      headers,
+      body: JSON.stringify({
+        fallbackProviders: [
+          { provider: "pi-acp", model: "ollama/qwen2.5:32b", effort: "minimal", priority: 1 },
+          { provider: "pi-acp", model: "openrouter/model:free", effort: "off", priority: 2 },
+        ],
+      }),
+    });
+    expect(patchFailoverRes.status).toBe(200);
+    const patchedBot = (
+      (await patchFailoverRes.json()) as {
+        bot: {
+          defaultEffort: string;
+          fallbackProviders?: Array<{ provider: string; model: string; effort?: string }>;
+        };
+      }
+    ).bot;
+    expect(patchedBot.defaultEffort).toBe("max");
+    expect(patchedBot.fallbackProviders?.[0]).toMatchObject({
+      provider: "pi-acp",
+      model: "ollama/qwen2.5:32b",
+      effort: "minimal",
+    });
+    expect(patchedBot.fallbackProviders?.[1]).toMatchObject({
+      provider: "pi-acp",
+      model: "openrouter/model:free",
+      effort: "off",
+    });
+
+    const patchPiOffRes = await fetch(`${baseUrl}/api/v1/bots/${piBot.id}`, {
+      method: "PATCH",
+      headers,
+      body: JSON.stringify({ defaultEffort: "off" }),
+    });
+    expect(patchPiOffRes.status).toBe(200);
+    expect(
+      ((await patchPiOffRes.json()) as { bot: { defaultEffort: string } }).bot.defaultEffort,
+    ).toBe("off");
   });
 
   it("normalizes claude-code-acp alias in nativeCapabilities and cliQuota services", async () => {
