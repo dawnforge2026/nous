@@ -133,12 +133,18 @@ struct SystemEventCardView: View {
         return NousTheme.accent
     }
 
-    private static func formatClockTime(epochMs: Int64) -> String {
-        let date = Date(timeIntervalSince1970: TimeInterval(epochMs) / 1000)
+    @MainActor
+    private static let clockTimeFormatter: DateFormatter = {
         let fmt = DateFormatter()
         fmt.locale = Locale(identifier: "en_US_POSIX")
         fmt.dateFormat = "HH:mm:ss"
-        return fmt.string(from: date)
+        return fmt
+    }()
+
+    @MainActor
+    private static func formatClockTime(epochMs: Int64) -> String {
+        let date = Date(timeIntervalSince1970: TimeInterval(epochMs) / 1000)
+        return clockTimeFormatter.string(from: date)
     }
 }
 

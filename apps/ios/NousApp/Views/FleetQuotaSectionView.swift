@@ -419,11 +419,24 @@ struct FleetQuotaSectionView: View {
         return String(format: "%.2f", value)
     }
 
+    @MainActor
+    private static let iso8601Formatter: ISO8601DateFormatter = {
+        ISO8601DateFormatter()
+    }()
+
+    @MainActor
+    private static let iso8601FractionalFormatter: ISO8601DateFormatter = {
+        let fmt = ISO8601DateFormatter()
+        fmt.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return fmt
+    }()
+
     private func formatResetCountdown(resetsAtMs: Int64?, resetsAtIso: String?) -> String? {
         let targetMs: Int64?
         if let ms = resetsAtMs, ms > 0 {
             targetMs = ms
-        } else if let iso = resetsAtIso, !iso.isEmpty, let date = ISO8601DateFormatter().date(from: iso) {
+        } else if let iso = resetsAtIso, !iso.isEmpty,
+                  let date = Self.iso8601Formatter.date(from: iso) ?? Self.iso8601FractionalFormatter.date(from: iso) {
             targetMs = Int64(date.timeIntervalSince1970 * 1000)
         } else {
             targetMs = nil

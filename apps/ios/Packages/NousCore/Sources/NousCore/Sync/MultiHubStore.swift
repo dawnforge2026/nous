@@ -71,16 +71,35 @@ public enum IntentInboxOutcome: Sendable, Equatable {
 @MainActor
 @Observable
 public final class MultiHubStore: SyncEngineDelegate {
+    private struct PersistedHubNavigationState: Codable, Equatable {
+        var selectedTabRaw: Int
+        var selectedSessionId: String?
+    }
+
     private static let hubsStorageKey = "nous.ios.hubs.v1"
     private static let activeHubKey = "nous.ios.activeHubId.v1"
+    private static let navigationStateByHubKey = "nous.ios.navigationStateByHub.v1"
     private static let voiceReleaseToSendKey = "nous.ios.voice.releaseToSend.v1"
     private static let requireFaceIdKey = "nous.ios.security.requireFaceIdHardL2.v1"
     private static let appearanceModeKey = "nous.ios.ui.appearanceMode.v1"
 
     public private(set) var hubs: [HubProfile] = []
     public var activeHubId: String?
-    public var selectedTab: CockpitTab = .sessions
-    public var selectedSessionId: String?
+    public var selectedTab: CockpitTab = .sessions {
+        didSet {
+            guard !isSuppressingNavigationPersistence, selectedTab != oldValue else { return }
+            persistActiveHubNavigationState()
+        }
+    }
+    public var selectedSessionId: String? {
+        didSet {
+            guard !isSuppressingNavigationPersistence, selectedSessionId != oldValue else { return }
+            if selectedSessionId != nil, let hubId = activeHub?.id {
+                pendingRestoreSessionIdByHub.removeValue(forKey: hubId)
+            }
+            persistActiveHubNavigationState()
+        }
+    }
     public var selectedWorkstreamId: String?
     public var pendingHighlightTurnIndex: Int? = nil
 
@@ -172,6 +191,8 @@ public final class MultiHubStore: SyncEngineDelegate {
     private var outboxFlushTask: Task<Void, Never>?
     private var lastOutboxFlushConnectEpoch: Int = -1
     private var backgroundEnteredAt: Date?
+    private var isSuppressingNavigationPersistence = false
+    private var pendingRestoreSessionIdByHub: [String: String] = [:]
     private var alertTracker = MobileAlertTracker()
     private let artifactCache = NSCache<NSString, NSData>()
     private let fileRawCache = NSCache<NSString, NSData>()
@@ -389,8 +410,10 @@ public final class MultiHubStore: SyncEngineDelegate {
         self.cronJobs = cronJobs
         self.providerCatalog = providerCatalog
         self.pairedDevices = pairedDevices
-        self.selectedTab = selectedTab
-        self.selectedSessionId = selectedSessionId
+        withSuppressedNavigationPersistence {
+            self.selectedTab = selectedTab
+            self.selectedSessionId = selectedSessionId
+        }
         self.loadedSessionId = selectedSessionId
         self.selectedWorkstreamId = selectedWorkstreamId
         if let sid = selectedSessionId {
@@ -413,12 +436,20 @@ public final class MultiHubStore: SyncEngineDelegate {
 
     // MARK: - Persistence (Non-Secret Hub Metadata Only)
 
+    private func withSuppressedNavigationPersistence(_ body: () -> Void) {
+        let previous = isSuppressingNavigationPersistence
+        isSuppressingNavigationPersistence = true
+        defer { isSuppressingNavigationPersistence = previous }
+        body()
+    }
+
     private func loadPersistedHubs() {
         if let data = userDefaults.data(forKey: Self.hubsStorageKey),
            let decoded = try? JSONDecoder().decode([HubProfile].self, from: data) {
             self.hubs = decoded
         }
         self.activeHubId = userDefaults.string(forKey: Self.activeHubKey) ?? hubs.first?.id
+        prepareNavigationRestoreForActiveHub()
     }
 
     private func savePersistedHubs() {
@@ -427,6 +458,124 @@ public final class MultiHubStore: SyncEngineDelegate {
             userDefaults.set(encoded, forKey: Self.hubsStorageKey)
         }
         userDefaults.set(activeHubId, forKey: Self.activeHubKey)
+    }
+
+    private func loadPersistedNavigationMap() -> [String: PersistedHubNavigationState] {
+        guard let data = userDefaults.data(forKey: Self.navigationStateByHubKey),
+              let decoded = try? JSONDecoder().decode([String: PersistedHubNavigationState].self, from: data) else {
+            return [:]
+        }
+        return decoded
+    }
+
+    private func savePersistedNavigationMap(_ map: [String: PersistedHubNavigationState]) {
+        guard !isShowcaseMode else { return }
+        if map.isEmpty {
+            userDefaults.removeObject(forKey: Self.navigationStateByHubKey)
+        } else if let encoded = try? JSONEncoder().encode(map) {
+            userDefaults.set(encoded, forKey: Self.navigationStateByHubKey)
+        }
+    }
+
+    private func clearPersistedNavigationState(for hubId: String) {
+        pendingRestoreSessionIdByHub.removeValue(forKey: hubId)
+        guard !isShowcaseMode else { return }
+        var map = loadPersistedNavigationMap()
+        guard map.removeValue(forKey: hubId) != nil else { return }
+        savePersistedNavigationMap(map)
+    }
+
+    private func persistActiveHubNavigationState() {
+        guard !isShowcaseMode, let hub = activeHub else { return }
+        // Honor `.memoryOnly` privacy policy: NEVER write session IDs or navigation breadcrumbs to disk
+        if hub.storagePolicy == .memoryOnly {
+            clearPersistedNavigationState(for: hub.id)
+            return
+        }
+        var map = loadPersistedNavigationMap()
+        map[hub.id] = PersistedHubNavigationState(
+            selectedTabRaw: selectedTab.rawValue,
+            selectedSessionId: selectedSessionId
+        )
+        savePersistedNavigationMap(map)
+    }
+
+    private func prepareNavigationRestoreForActiveHub() {
+        withSuppressedNavigationPersistence {
+            guard let hub = activeHub else {
+                selectedTab = .sessions
+                selectedSessionId = nil
+                return
+            }
+            if hub.storagePolicy == .memoryOnly {
+                clearPersistedNavigationState(for: hub.id)
+                selectedTab = .sessions
+                selectedSessionId = nil
+                return
+            }
+            let map = loadPersistedNavigationMap()
+            if let saved = map[hub.id] {
+                selectedTab = CockpitTab(rawValue: saved.selectedTabRaw) ?? .sessions
+                if let savedSessionId = saved.selectedSessionId?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !savedSessionId.isEmpty {
+                    pendingRestoreSessionIdByHub[hub.id] = savedSessionId
+                } else {
+                    pendingRestoreSessionIdByHub.removeValue(forKey: hub.id)
+                }
+            } else {
+                selectedTab = .sessions
+                pendingRestoreSessionIdByHub.removeValue(forKey: hub.id)
+            }
+        }
+    }
+
+    private func restorePendingSessionIfEligible(from snapshot: CachedHubSnapshot) {
+        guard !isShowcaseMode,
+              pendingDeepLinkRoute == nil,
+              selectedSessionId == nil,
+              let hub = activeHub,
+              hub.storagePolicy != .memoryOnly,
+              let candidateId = pendingRestoreSessionIdByHub[hub.id] else {
+            return
+        }
+
+        if let initialMatch = snapshot.sessions.first(where: { $0.id == candidateId }) {
+            pendingRestoreSessionIdByHub.removeValue(forKey: hub.id)
+
+            // Follow rollover chain if the previously viewed session rolled over to an active successor
+            var resolved = initialMatch
+            var visited: Set<String> = [resolved.id]
+            while let nextId = resolved.rolledOverTo?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !nextId.isEmpty,
+                  !visited.contains(nextId),
+                  let nextSession = snapshot.sessions.first(where: { $0.id == nextId }) {
+                visited.insert(nextId)
+                resolved = nextSession
+            }
+
+            guard !resolved.archived else {
+                // Archived sessions must not be restored; clear stale persisted session ID
+                persistActiveHubNavigationState()
+                return
+            }
+
+            selectedSessionId = resolved.id
+            activeTurnStartedAtMs = resolved.isActiveTurn ? resolved.activeTurnStartedAt : nil
+            if activeEngine != nil {
+                Task { [weak self] in
+                    await self?.openSession(resolved.id)
+                }
+            }
+            return
+        }
+
+        // If a non-capped snapshot arrived and the session no longer exists, drop the stale candidate
+        let hasHydratedAuthoritativeList = !snapshot.isSessionListCapped
+            && (snapshot.savedAtMs > 0 || snapshot.latestSyncSeq > 0 || !snapshot.sessions.isEmpty)
+        if hasHydratedAuthoritativeList {
+            pendingRestoreSessionIdByHub.removeValue(forKey: hub.id)
+            persistActiveHubNavigationState()
+        }
     }
 
     // MARK: - Pairing (`POST /api/v1/devices/pair`)
@@ -562,7 +711,9 @@ public final class MultiHubStore: SyncEngineDelegate {
     // MARK: - Hub Switching, Lifecycle & Policies
 
     private func resetActiveHubRuntimeState(for nextHubId: String?) {
-        selectedSessionId = nil
+        withSuppressedNavigationPersistence {
+            selectedSessionId = nil
+        }
         loadedSessionId = nil
         earliestLoadedSeq = nil
         selectedWorkstreamId = nil
@@ -598,6 +749,7 @@ public final class MultiHubStore: SyncEngineDelegate {
         guard hubs.contains(where: { $0.id == hubId }) else { return }
         activeHubId = hubId
         resetActiveHubRuntimeState(for: hubId)
+        prepareNavigationRestoreForActiveHub()
         savePersistedHubs()
         guard !isShowcaseMode else { return }
         await reloadPendingOfflineMutations()
@@ -796,11 +948,12 @@ public final class MultiHubStore: SyncEngineDelegate {
         }
         try? await cacheStore.selfDestruct(hubId: hubId)
         try? await offlineOutbox.wipe(hubId: hubId)
+        clearPersistedNavigationState(for: hubId)
         hubs.removeAll(where: { $0.id == hubId })
         if activeHubId == hubId {
             activeHubId = hubs.first?.id
-            pendingOfflineMutations = []
-            alertTracker.reset(for: activeHubId)
+            resetActiveHubRuntimeState(for: activeHubId)
+            prepareNavigationRestoreForActiveHub()
         }
         savePersistedHubs()
         await connectActiveHub(force: true)
@@ -811,6 +964,7 @@ public final class MultiHubStore: SyncEngineDelegate {
         hubs[idx].storagePolicy = policy
         savePersistedHubs()
         if policy == .memoryOnly {
+            clearPersistedNavigationState(for: hubId)
             try? await cacheStore.clearCache(hubId: hubId)
             try? await offlineOutbox.enforceMemoryOnly(hubId: hubId)
         }
@@ -2933,6 +3087,7 @@ public final class MultiHubStore: SyncEngineDelegate {
             }
         }
         self.snapshot = snapshot
+        restorePendingSessionIfEligible(from: snapshot)
         if let sid = selectedSessionId,
            let s = snapshot.sessions.first(where: { $0.id == sid }) {
             if s.isActiveTurn {
@@ -3272,10 +3427,12 @@ public final class MultiHubStore: SyncEngineDelegate {
 
     public func syncEngineDidSelfDestruct(hubId: String, reason: String) {
         Task { try? await self.offlineOutbox.wipe(hubId: hubId) }
+        clearPersistedNavigationState(for: hubId)
         hubs.removeAll(where: { $0.id == hubId })
         if activeHubId == hubId {
             activeHubId = hubs.first?.id
             resetActiveHubRuntimeState(for: activeHubId)
+            prepareNavigationRestoreForActiveHub()
             connectionStatus = ConnectionStatus(badge: .offline)
             onBadgeCountChanged?(0)
         }

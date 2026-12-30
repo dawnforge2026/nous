@@ -907,14 +907,22 @@ private struct FilePreviewDocumentScreen: View {
             }
             .onChange(of: findScrollTrigger) { _, _ in
                 if let blockId = activeFindBlockId {
+                    let targetAnchorId = markdownFindScrollAnchorId(for: blockId)
                     withAnimation(.easeInOut(duration: 0.2)) {
-                        proxy.scrollTo("doc-block-\(blockId)", anchor: .center)
+                        proxy.scrollTo(targetAnchorId, anchor: .center)
                     }
                 }
             }
             .accessibilityElement(children: .contain)
             .accessibilityIdentifier("file-preview-markdown-reader")
         }
+    }
+
+    private func markdownFindScrollAnchorId(for blockId: Int) -> String {
+        if headings.contains(where: { $0.id == blockId }) {
+            return "doc-heading-\(blockId)"
+        }
+        return "doc-block-\(blockId)"
     }
 
     // MARK: - 2. Virtualized Line-Numbered Syntax-Highlighted Code Viewer

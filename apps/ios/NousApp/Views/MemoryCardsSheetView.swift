@@ -422,9 +422,14 @@ private struct MemoryCardDetailView: View {
     let onDeleted: () -> Void
 
     @State private var detail: MemoryCardDetail? = nil
-    @State private var isLoading = false
+    @State private var isLoadingDetail = false
+    @State private var reloadToken = 0
     @State private var isDeleting = false
     @State private var showDeleteConfirm = false
+
+    private var canEditDetail: Bool {
+        detail != nil && !isLoadingDetail
+    }
 
     var body: some View {
         ScrollView {
@@ -472,7 +477,7 @@ private struct MemoryCardDetailView: View {
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(NousTheme.inkSecondary)
 
-                    if isLoading && detail == nil {
+                    if isLoadingDetail && detail == nil {
                         HStack(spacing: 8) {
                             ProgressView().controlSize(.small)
                             Text(L10n.t("Loading card content…", "正在加载正文…"))
@@ -480,12 +485,35 @@ private struct MemoryCardDetailView: View {
                                 .foregroundStyle(NousTheme.inkSecondary)
                         }
                         .padding(.vertical, 12)
-                    } else if let content = detail?.content, !content.isEmpty {
-                        MarkdownContentView(text: content, store: store, density: .document)
+                    } else if let loaded = detail {
+                        if !loaded.content.isEmpty {
+                            MarkdownContentView(text: loaded.content, store: store, density: .document)
+                        } else {
+                            Text(L10n.t("No additional Markdown content.", "暂无更多 Markdown 正文。"))
+                                .font(.footnote)
+                                .foregroundStyle(NousTheme.inkTertiary)
+                        }
                     } else {
-                        Text(L10n.t("No additional Markdown content.", "暂无更多 Markdown 正文。"))
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text(L10n.t(
+                                "Could not load full card content. Reload before editing to avoid overwriting the document.",
+                                "未能加载完整卡片正文，请先重试加载后再编辑，以免覆盖原文。"
+                            ))
                             .font(.footnote)
-                            .foregroundStyle(NousTheme.inkTertiary)
+                            .foregroundStyle(NousTheme.inkSecondary)
+
+                            Button {
+                                Haptics.light()
+                                reloadToken += 1
+                            } label: {
+                                Label(L10n.t("Retry", "重试"), systemImage: "arrow.clockwise")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(NousTheme.accent)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityIdentifier("memory-card-detail-retry-button")
+                        }
+                        .padding(.vertical, 4)
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -500,24 +528,13 @@ private struct MemoryCardDetailView: View {
         .toolbar {
             ToolbarItemGroup(placement: .topBarTrailing) {
                 Button {
+                    guard let loadedDetail = detail, !isLoadingDetail else { return }
                     Haptics.light()
-                    let editable = detail ?? MemoryCardDetail(
-                        scope: summary.scope,
-                        scopeId: summary.scopeId,
-                        scopeLabel: summary.scopeLabel,
-                        category: summary.category,
-                        key: summary.key,
-                        summary: summary.summary,
-                        content: summary.summary,
-                        tags: summary.tags,
-                        updatedAt: summary.updatedAt,
-                        botId: summary.botId,
-                        projectId: summary.projectId
-                    )
-                    onEdit(editable)
+                    onEdit(loadedDetail)
                 } label: {
                     Image(systemName: "pencil")
                 }
+                .disabled(!canEditDetail)
                 .accessibilityLabel(L10n.t("Edit Memory Card", "编辑记忆卡片"))
                 .accessibilityIdentifier("memory-card-edit-button")
 
@@ -548,8 +565,9 @@ private struct MemoryCardDetailView: View {
                 "将永久删除 L4 记忆卡片“\(summary.key)”。"
             ))
         }
-        .task(id: summary.id) {
-            isLoading = true
+        .task(id: "\(summary.id)|\(reloadToken)") {
+            isLoadingDetail = true
+            detail = nil
             detail = await store.fetchMemoryCardDetail(
                 scope: summary.scope,
                 category: summary.category,
@@ -557,7 +575,7 @@ private struct MemoryCardDetailView: View {
                 botId: summary.botId,
                 projectId: summary.projectId
             )
-            isLoading = false
+            isLoadingDetail = false
         }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("memory-card-detail-view")
