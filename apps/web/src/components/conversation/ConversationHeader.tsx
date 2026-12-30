@@ -277,6 +277,11 @@ export function ConversationHeader({
   };
 
   const waterLevelLabelText = contextWaterLevel.unknown ? "--" : `${contextWaterLevel.pct}%`;
+  const fullNodeLabel = node ? formatNodeDisplay(node) : session.nodeId;
+  const compactNodeLabel = node
+    ? fullNodeLabel.replace(/\s*·\s*(?:Linux|macOS|Windows|Darwin|Win32)\s*$/i, "").trim() ||
+      fullNodeLabel
+    : session.nodeId;
 
   return (
     <>
@@ -405,28 +410,20 @@ export function ConversationHeader({
             </button>
           )}
 
-          {/* Refined Neutral Bot Avatar Button */}
+          {/* Refined Neutral Bot Avatar Button (26x26 Craft 3.0 badge) */}
           {bot && onOpenBot ? (
             <DropdownMenu.Root>
               <DropdownMenu.Trigger asChild>
                 <button
                   type="button"
+                  data-testid="header-bot-avatar"
+                  className="nous-header-bot-avatar"
                   title={`跳转到 ${bot.name} 管理页`}
                   style={{
-                    width: 28,
-                    height: 28,
-                    borderRadius: 8,
-                    border: "1px solid var(--border-hairline)",
-                    background: "var(--bg-subtle)",
-                    color: "var(--text-primary)",
-                    display: "flex",
-                    alignItems: "center",
-                    justifyContent: "center",
-                    fontWeight: 650,
-                    fontSize: 12,
-                    flexShrink: 0,
+                    width: 26,
+                    height: 26,
+                    borderRadius: 7,
                     cursor: "pointer",
-                    transition: "background-color var(--duration-fast) ease, border-color var(--duration-fast) ease",
                   }}
                 >
                   {bot.name.slice(0, 1).toUpperCase()}
@@ -469,19 +466,12 @@ export function ConversationHeader({
             </DropdownMenu.Root>
           ) : (
             <div
+              data-testid="header-bot-avatar"
+              className="nous-header-bot-avatar"
               style={{
-                width: 28,
-                height: 28,
-                borderRadius: 8,
-                border: "1px solid var(--border-hairline)",
-                background: "var(--bg-subtle)",
-                color: "var(--text-primary)",
-                display: "flex",
-                alignItems: "center",
-                justifyContent: "center",
-                fontWeight: 650,
-                fontSize: 12,
-                flexShrink: 0,
+                width: 26,
+                height: 26,
+                borderRadius: 7,
               }}
             >
               {(bot?.name ?? "B").slice(0, 1).toUpperCase()}
@@ -590,6 +580,7 @@ export function ConversationHeader({
                 <button
                   type="button"
                   data-testid="refresh-title-from-goal-btn"
+                  data-refreshing={refreshingTitle ? "true" : undefined}
                   className="ui-btn ui-btn-ghost ui-btn-xs nous-chat-topbar-meta nous-chat-topbar-refresh-btn"
                   disabled={refreshingTitle}
                   onClick={() => void onRefreshTitleFromGoal()}
@@ -629,15 +620,14 @@ export function ConversationHeader({
                 </span>
               )}
 
-              {/* Calm status pill only when non-idle */}
+              {/* Calm hairline-tinted status micro-badge only when non-idle */}
               {derivedState !== "idle" && (
                 <button
                   type="button"
                   data-testid="header-derived-state-pill"
                   data-derived-state={derivedState}
-                  className={`ui-badge ${derivedStateMeta.badgeClass}`}
+                  className={`ui-badge ${derivedStateMeta.badgeClass} nous-header-status-pill`}
                   style={{
-                    border: "none",
                     cursor:
                       derivedState === "waiting_wakeup" || derivedState === "waiting_delegation"
                         ? "pointer"
@@ -664,7 +654,7 @@ export function ConversationHeader({
                         : derivedStateMeta.label
                   }
                 >
-                  <span className={`status-dot ${derivedStateMeta.dotClass}`} style={{ width: 6, height: 6 }} />
+                  <span className={`status-dot ${derivedStateMeta.dotClass}`} style={{ width: 5.5, height: 5.5 }} />
                   <span>{derivedStateMeta.shortLabel}</span>
                 </button>
               )}
@@ -711,6 +701,8 @@ export function ConversationHeader({
               )}
               <span style={{ flexShrink: 0, opacity: 0.6 }}>·</span>
               <span
+                data-testid="header-node-label"
+                title={fullNodeLabel}
                 style={{
                   display: "inline-flex",
                   alignItems: "center",
@@ -725,7 +717,7 @@ export function ConversationHeader({
                   style={{ width: 6, height: 6, flexShrink: 0 }}
                 />
                 <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                  {node ? formatNodeDisplay(node) : session.nodeId}
+                  {compactNodeLabel}
                 </span>
               </span>
 
@@ -815,10 +807,10 @@ export function ConversationHeader({
         </div>
         )}
 
-        {/* RIGHT ZONE: Optional Outline Navigator + Context Ring Pill + Inspector Toggle + ••• Overflow */}
+        {/* RIGHT ZONE: Unified Quiet-Ghost Telemetry (Outline + Context) | Divider | Panel Toggles */}
         <div
           data-testid="conversation-header-actions"
-          style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}
+          style={{ display: "flex", alignItems: "center", gap: 4, flexShrink: 0 }}
         >
           {outlineTurns && onJumpToTurn && onToggleTurnBookmark && (
             <ConversationOutlinePopover
@@ -832,7 +824,7 @@ export function ConversationHeader({
             />
           )}
 
-          {/* 1. Compact Context Water-Level Ring Pill + Token/Rollover Popover */}
+          {/* 1. Quiet-Ghost Context Water-Level Ring + Token/Rollover Popover */}
           <ContextWaterLevelPopover
             contextWaterLevel={contextWaterLevel}
             labelText={waterLevelLabelText}
@@ -877,6 +869,12 @@ export function ConversationHeader({
             onTriggerCompact={onTriggerCompact}
           />
 
+          <span
+            className="nous-header-actions-divider"
+            data-testid="header-actions-divider"
+            aria-hidden="true"
+          />
+
           {/* 1b. Quick Side Chat (旁聊) Toggle Button (shown only when Right Inspector is closed to avoid duplicating RightInspectorHeader's SideChat tab) */}
           {session.edgeKind !== "sidechat" && !inspectorOpen && (
             <button
@@ -902,6 +900,7 @@ export function ConversationHeader({
               style={{
                 height: 28,
                 padding: "0 7px",
+                borderRadius: 7,
                 color: "var(--text-secondary)",
               }}
             >
@@ -910,21 +909,19 @@ export function ConversationHeader({
             </button>
           )}
 
-          {/* 2. Single Inspector Toggle Button (工作区; preserves aria-label="查看速览" when closed for E2E compatibility) */}
+          {/* 2. Single Inspector Toggle Button (Craft 3.0 .ui-btn-selected when open; preserves aria-label="查看速览" when closed for E2E compatibility) */}
           <button
             type="button"
             data-testid="header-inspector-toggle-btn"
             data-active={inspectorOpen}
-            className="ui-btn ui-btn-ghost ui-btn-sm nous-touch-target"
+            className={`ui-btn ui-btn-sm ${inspectorOpen ? "ui-btn-selected" : "ui-btn-ghost"} nous-touch-target`}
             aria-label={inspectorOpen ? "收起右侧工作区" : "查看速览"}
             title={`${inspectorOpen ? "收起" : "展开"}右侧工作区 (${inspectorShortcutLabel()})`}
             onClick={handleToggleInspectorClick}
             style={{
               height: 28,
               padding: "0 8px",
-              background: inspectorOpen ? "var(--bg-active)" : undefined,
-              color: inspectorOpen ? "var(--text-primary)" : "var(--text-secondary)",
-              fontWeight: inspectorOpen ? 600 : 500,
+              borderRadius: 7,
             }}
           >
             <PanelRight size={14} />
@@ -940,6 +937,7 @@ export function ConversationHeader({
                 className="nous-icon-btn nous-touch-target"
                 aria-label="更多会话操作"
                 title="更多操作"
+                style={{ borderRadius: 7 }}
               >
                 <MoreHorizontal size={15} />
               </button>

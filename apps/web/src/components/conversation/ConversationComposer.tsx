@@ -2428,11 +2428,11 @@ export function ConversationComposer({
                       : isRunning
                         ? effectiveBusySendMode === "queue"
                           ? suppressDesktopShortcutHints
-                            ? "任务运行中 · 输入内容加入待发队列..."
-                            : `任务运行中 · ${shortcutLabels.sendComboLabel} 排队发送，Alt+Enter 立即中途插话纠偏...`
+                            ? "运行中 · 输入加入待发队列…"
+                            : `运行中 · ${shortcutLabels.sendComboLabel} 排队，Alt+Enter 立即插话…`
                           : suppressDesktopShortcutHints
-                            ? "任务运行中 · 输入内容即时插话纠偏..."
-                            : `任务运行中 · 输入内容按 ${shortcutLabels.sendComboLabel} 或 Alt+Enter 可直接中途插话纠偏 (Live Steer)...`
+                            ? "运行中 · 输入即时插话纠偏…"
+                            : `运行中 · ${shortcutLabels.sendComboLabel} 或 Alt+Enter 中途插话纠偏…`
                         : suppressDesktopShortcutHints
                           ? "输入指令，或输入 / 唤起原生指令与模板..."
                           : `输入指令、/ 唤起原生指令或 ${pasteShortcutLabel} 粘贴截图（${shortcutLabels.hintText}）...`
@@ -2453,6 +2453,7 @@ export function ConversationComposer({
               fontFamily: "inherit",
               fontSize: 14,
               lineHeight: 1.55,
+              height: COMPOSER_TEXTAREA_MIN_HEIGHT_PX,
               minHeight: COMPOSER_TEXTAREA_MIN_HEIGHT_PX,
               maxHeight: COMPOSER_TEXTAREA_MAX_HEIGHT_PX,
             }}

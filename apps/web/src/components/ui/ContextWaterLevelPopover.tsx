@@ -77,7 +77,7 @@ export function ContextWaterLevelPopover({
           type="button"
           data-testid="context-water-level"
           data-level={contextWaterLevel.unknown ? "unknown" : contextWaterLevel.level}
-          className="nous-water-ring-trigger"
+          className="nous-water-ring-trigger nous-water-level-trigger"
           aria-label="上下文窗口水位与滚新分段"
           title={
             contextWaterLevel.unknown
@@ -86,8 +86,8 @@ export function ContextWaterLevelPopover({
           }
         >
           <svg
-            width="16"
-            height="16"
+            width="14"
+            height="14"
             viewBox="0 0 16 16"
             aria-hidden="true"
             style={{ flexShrink: 0, transform: "rotate(-90deg)" }}
@@ -116,8 +116,8 @@ export function ContextWaterLevelPopover({
           <span
             className="mono"
             style={{
-              fontSize: 11,
-              fontWeight: 600,
+              fontSize: 11.5,
+              fontWeight: 550,
               color: contextWaterLevel.unknown
                 ? "var(--text-muted)"
                 : contextWaterLevel.level === "critical"
@@ -302,7 +302,7 @@ export function ContextWaterLevelPopover({
                 }}
               >
                 {compacting ? (
-                  <Loader2 size={13} className="animate-spin" style={{ flexShrink: 0, marginTop: 2, color: "var(--accent-primary)" }} />
+                  <Loader2 size={13} className="nous-spin" style={{ flexShrink: 0, marginTop: 2, color: "var(--accent-primary)" }} />
                 ) : (
                   <Minimize2 size={13} style={{ flexShrink: 0, marginTop: 2, color: "var(--accent-primary)" }} />
                 )}
