@@ -774,8 +774,9 @@ describe("PR 2 Web ACP Native Slash Picker, Mode Capsule, Extra ConfigOptions & 
     expect(triggerMatch).not.toBeNull();
     const triggerHtml = triggerMatch![0];
     expect(triggerHtml).toContain("Gemini 3 Pro");
+    expect(triggerHtml).not.toContain('data-testid="composer-provider-badge"');
     expect(triggerHtml).not.toContain('class="ui-btn ui-btn-ghost ui-btn-xs mono"');
-    expect(triggerHtml).not.toContain(" title=");
+    expect(triggerHtml).toContain('title="AGY · Gemini 3 Pro · high"');
     expect(triggerHtml).toContain("aria-label=");
 
     // Per-provider & per-model effort resolution + target-model clamping + unsupported trigger omission

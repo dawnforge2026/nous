@@ -8,7 +8,7 @@
  * 3. Lazy creation (`GET /sidechats` stays `[]` until first send; streaming reply renders in sidechat only).
  * 4. Text selection -> floating `在旁聊中提问` pill -> stackable quote chips (collapsed + expanded + remove + clear; zero raw `> ` dump in textarea).
  * 5. Multi-tab & History lifecycle (`+` new tab, `×` close tab, reload persistence, History popover reopen & delete).
- * 6. `允许执行` (`canRun`) toggle & independent cross-model switching persisted across reload + L0 parent ceiling disabled state.
+ * 6. Unified `L0 / L1` shield permission pill (`canRun`) & independent cross-model switching persisted across reload + L0 parent ceiling disabled state.
  * 7. `带回主对话` (`Bring back`) injects clean Q&A into main composer without auto-sending and closes tab.
  * 8. CJK IME composition guard (`compositionstart` + `Enter` in sidechat composer does NOT prematurely submit).
  * 9. Multi-viewport layout geometry (`1440x900`, `1280x800`, `390x844`) in Light & Dark themes + mandatory PNG screenshots (`--screenshot-dir`).
@@ -774,12 +774,21 @@ async function run() {
     const secondSidechat = sidechatsAfterSecond.find((s) => s.id !== firstSidechat.id);
     assert(secondSidechat, "Expected distinct second sidechat record");
 
-    // Toggle `允许执行` ON and switch model independently to `claude-sonnet-4-6`
-    const canRunSwitch = page.locator('[data-testid="sidechat-can-run-switch"]');
-    assertEqual(await canRunSwitch.getAttribute("aria-checked"), "false", "Default canRun must be OFF");
-    await canRunSwitch.click();
+    // Switch SideChat permission pill from L0 -> L1 and switch model independently to `claude-sonnet-4-6`
+    const permTrigger = page.locator('[data-testid="sidechat-permission-trigger"]');
+    assertEqual(
+      await permTrigger.getAttribute("data-permission-level"),
+      "L0",
+      "Default sidechat permission must be L0",
+    );
+    await permTrigger.click();
+    await page.locator('[data-testid="sidechat-permission-option-L1"]').click();
     await page.waitForTimeout(200);
-    assertEqual(await canRunSwitch.getAttribute("aria-checked"), "true", "canRun should toggle ON");
+    assertEqual(
+      await permTrigger.getAttribute("data-permission-level"),
+      "L1",
+      "SideChat permission should switch to L1",
+    );
 
     await page.locator('[data-testid="sidechat-model-picker"]').click();
     await page.locator('[data-testid="sidechat-provider-tab-claude-acp"]').click();
@@ -818,18 +827,21 @@ async function run() {
     await page.waitForTimeout(250);
 
     await page.reload({ waitUntil: "networkidle" });
-    await page.locator('[data-testid="header-sidechat-toggle"]').waitFor({ state: "visible", timeout: 10_000 });
+    await page
+      .locator('[data-testid="sidechat-pane"], [data-testid="header-sidechat-toggle"]')
+      .first()
+      .waitFor({ state: "visible", timeout: 10_000 });
     if (!(await page.locator('[data-testid="sidechat-pane"]').isVisible().catch(() => false))) {
       await page.locator('[data-testid="header-sidechat-toggle"]').click();
       await page.locator('[data-testid="sidechat-pane"]').waitFor({ state: "visible", timeout: 8_000 });
     }
     await page.waitForTimeout(300);
 
-    // Assert persisted canRun & independent model on 2nd sidechat while parent model stays gpt-5.4!
+    // Assert persisted canRun (L1) & independent model on 2nd sidechat while parent model stays gpt-5.4!
     assertEqual(
-      await page.locator('[data-testid="sidechat-can-run-switch"]').getAttribute("aria-checked"),
-      "true",
-      "canRun=true MUST persist across reload",
+      await page.locator('[data-testid="sidechat-permission-trigger"]').getAttribute("data-permission-level"),
+      "L1",
+      "canRun=true (L1) MUST persist across reload",
     );
     const persistedPicker = page.locator('[data-testid="sidechat-model-picker"]');
     assertEqual(
@@ -923,7 +935,7 @@ async function run() {
     });
     await page.waitForTimeout(150);
 
-    // One-click "开启「允许执行」并重试" toggles canRun=true and syncs live can_run_l1 on Turn 2!
+    // One-click "开启「L1 自动」并重试" toggles canRun=true and syncs live can_run_l1 on Turn 2!
     const runsBeforeRetry = dispatchedRuns.length;
     await page.locator('[data-testid="sidechat-enable-can-run-retry-btn"]').click();
     await page.locator('[data-testid="sidechat-bring-back-turn-2"]').waitFor({ state: "visible", timeout: 10_000 });
@@ -1021,7 +1033,7 @@ async function run() {
       await page.screenshot({ path: join(screenshotDir, "sidechat-mobile-390x844.png") });
     }
 
-    // 8. L0 Parent Session disables `sidechat-can-run-switch`
+    // 8. L0 Parent Session keeps SideChat at L0 and disables the L1 option in `sidechat-permission-menu`
     await page.setViewportSize({ width: 1280, height: 800 });
     await page.waitForTimeout(200);
     await page.getByText("ReadOnly Audit Session").first().click();
@@ -1031,8 +1043,21 @@ async function run() {
       await page.locator('[data-testid="header-sidechat-toggle"]').click();
       await page.locator('[data-testid="sidechat-pane"]').waitFor({ state: "visible", timeout: 8_000 });
     }
-    const l0SwitchDisabled = await page.locator('[data-testid="sidechat-can-run-switch"]').isDisabled();
-    assertEqual(l0SwitchDisabled, true, "L0 parent session MUST disable sidechat-can-run-switch");
+    const l0PermTrigger = page.locator('[data-testid="sidechat-permission-trigger"]');
+    assertEqual(
+      await l0PermTrigger.getAttribute("data-parent-readonly"),
+      "true",
+      "L0 parent session MUST mark sidechat-permission-trigger as parent-readonly",
+    );
+    await l0PermTrigger.click();
+    const l1Option = page.locator('[data-testid="sidechat-permission-option-L1"]');
+    await l1Option.waitFor({ state: "visible", timeout: 5_000 });
+    assertEqual(
+      await l1Option.getAttribute("aria-disabled"),
+      "true",
+      "L0 parent session MUST disable L1 option in sidechat-permission-menu",
+    );
+    await page.keyboard.press("Escape");
     log("L0 parent permission ceiling verified in live browser.");
 
     // 9. Assert ZERO browser errors

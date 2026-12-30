@@ -579,10 +579,10 @@ describe("@nous/web real-browser Playwright E2E: Composer Declutter, Split Busy 
       // Narrow Split View (560px) hides effort + its separator so model label keeps comfortable width
       if (width <= 560) {
         expect(geo.effortVisible).toBe(false);
-        expect(geo.visibleSepCount).toBe(1);
+        expect(geo.visibleSepCount).toBe(0);
       } else {
         expect(geo.effortVisible).toBe(true);
-        expect(geo.visibleSepCount).toBe(2);
+        expect(geo.visibleSepCount).toBe(1);
       }
       // Split action button never repeats "排队发送"
       expect(geo.toolbarText.match(/排队发送/g)?.length).toBe(1);

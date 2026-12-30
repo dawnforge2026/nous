@@ -10,6 +10,7 @@ import {
   type KeyboardEvent as ReactKeyboardEvent,
 } from "react";
 import * as Dialog from "@radix-ui/react-dialog";
+import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
 import * as Popover from "@radix-ui/react-popover";
 import { toast } from "sonner";
 import {
@@ -26,7 +27,6 @@ import {
   History,
   Info,
   Loader2,
-  Lock,
   MessagesSquare,
   Mic,
   MicOff,
@@ -35,11 +35,11 @@ import {
   Quote,
   RefreshCw,
   RotateCcw,
+  Shield,
   ShieldAlert,
   Sparkles,
   Square,
   Trash2,
-  Unlock,
   Wrench,
   X,
   Zap,
@@ -181,6 +181,65 @@ export interface InspectorSidechatPaneProps {
 const DRAFT_TAB_ID = "__draft__";
 const MAX_SIDECHAT_TAB_DRAFTS = 64;
 const sidechatTabDraftStore = new Map<string, string>();
+
+export const SIDECHAT_TEXTAREA_MIN_HEIGHT_PX = 36;
+export const SIDECHAT_TEXTAREA_MAX_HEIGHT_PX = 140;
+
+/**
+ * Computes the compact target pixel height for the SideChat `<textarea>`.
+ * Short-circuits empty values to `SIDECHAT_TEXTAREA_MIN_HEIGHT_PX` (36px) so
+ * multi-line wrapped placeholders in narrow/collapsed drawers never inflate the box.
+ */
+export function computeSidechatTextareaHeight(scrollHeight: number, value?: string): number {
+  if (value !== undefined && value.length === 0) {
+    return SIDECHAT_TEXTAREA_MIN_HEIGHT_PX;
+  }
+  const safeScrollHeight = Number.isFinite(scrollHeight) ? scrollHeight : 0;
+  return Math.min(
+    SIDECHAT_TEXTAREA_MAX_HEIGHT_PX,
+    Math.max(SIDECHAT_TEXTAREA_MIN_HEIGHT_PX, Math.ceil(safeScrollHeight)),
+  );
+}
+
+/**
+ * Measures and applies SideChat `<textarea>` height while locking its parent container's
+ * min-height during reflow (mirroring Main Composer's `syncComposerTextareaHeight`).
+ */
+export function syncSidechatTextareaHeight(
+  el: Pick<HTMLTextAreaElement, "value" | "scrollHeight" | "style" | "parentElement">,
+): number {
+  if (el.value.length === 0) {
+    const target = `${SIDECHAT_TEXTAREA_MIN_HEIGHT_PX}px`;
+    if (el.style.height !== target) {
+      el.style.height = target;
+    }
+    return SIDECHAT_TEXTAREA_MIN_HEIGHT_PX;
+  }
+
+  const parent = el.parentElement;
+  const lockedParentHeight = parent
+    ? (typeof parent.getBoundingClientRect === "function"
+        ? parent.getBoundingClientRect().height
+        : 0) ||
+      parent.offsetHeight ||
+      0
+    : 0;
+  const prevParentMinHeight = parent ? parent.style.minHeight : "";
+
+  try {
+    if (parent && lockedParentHeight > 0) {
+      parent.style.minHeight = `${lockedParentHeight}px`;
+    }
+    el.style.height = "auto";
+    const nextHeight = computeSidechatTextareaHeight(el.scrollHeight, el.value);
+    el.style.height = `${nextHeight}px`;
+    return nextHeight;
+  } finally {
+    if (parent && lockedParentHeight > 0) {
+      parent.style.minHeight = prevParentMinHeight;
+    }
+  }
+}
 
 function makeSidechatDraftKey(parentSessionId: string | null | undefined, tabId: string): string {
   return `${parentSessionId?.trim() || "__none__"}::${tabId || DRAFT_TAB_ID}`;
@@ -453,8 +512,8 @@ export function SidechatTurnItem({
                     disabled={busyAction}
                     onClick={onEnableCanRun}
                   >
-                    <Unlock size={11} />
-                    <span>开启「允许执行」</span>
+                    <Shield size={11} />
+                    <span>开启「L1 自动」</span>
                   </button>
                 </div>
               )}
@@ -567,7 +626,7 @@ export function SidechatTurnItem({
                           onClick={() => onEnableCanRunAndRetry(rawUserText)}
                         >
                           <RefreshCw size={11} />
-                          <span>开启「允许执行」并重试</span>
+                          <span>开启「L1 自动」并重试</span>
                         </button>
                       )}
                       {onEnableCanRun && (
@@ -578,8 +637,8 @@ export function SidechatTurnItem({
                           disabled={busyAction}
                           onClick={onEnableCanRun}
                         >
-                          <Unlock size={11} />
-                          <span>开启「允许执行」</span>
+                          <Shield size={11} />
+                          <span>开启「L1 自动」</span>
                         </button>
                       )}
                     </div>
@@ -1433,13 +1492,32 @@ function InspectorSidechatPaneInner({
     el.scrollTop = el.scrollHeight;
   }, [active, turns.length, liveSnapshot.liveText, liveSnapshot.liveThinking, optimisticUserText]);
 
-  // Auto-resize compact textarea
-  useEffect(() => {
+  const syncSidechatTextarea = useCallback(() => {
     const ta = textareaRef.current;
     if (!ta) return;
-    ta.style.height = "auto";
-    ta.style.height = `${Math.min(140, Math.max(40, ta.scrollHeight))}px`;
-  }, [inputText]);
+    syncSidechatTextareaHeight(ta);
+  }, []);
+
+  // Auto-resize compact textarea (short-circuits empty input to 36px so wrapped placeholder never inflates height)
+  useLayoutEffect(() => {
+    syncSidechatTextarea();
+  }, [inputText, active, syncSidechatTextarea]);
+
+  // Re-sync textarea height when drawer width changes (e.g., collapsed -> expanded or dragged resize)
+  useEffect(() => {
+    const ta = textareaRef.current;
+    if (!ta || typeof ResizeObserver === "undefined") return;
+    const target = ta.parentElement ?? ta;
+    let lastWidth = target.clientWidth;
+    const ro = new ResizeObserver(() => {
+      const nextWidth = target.clientWidth;
+      if (nextWidth === lastWidth && ta.value.length > 0) return;
+      lastWidth = nextWidth;
+      syncSidechatTextarea();
+    });
+    ro.observe(target);
+    return () => ro.disconnect();
+  }, [active, syncSidechatTextarea]);
 
   const focusComposerSoon = useCallback(() => {
     requestAnimationFrame(() => {
@@ -1802,30 +1880,38 @@ function InspectorSidechatPaneInner({
     [hubUrl, loadSidechats],
   );
 
-  const handleToggleCanRun = useCallback(async () => {
-    if (parentIsReadOnly || togglingCanRun) return;
-    if (!activeSidechat) {
-      setDraftCanRun((v) => !v);
-      return;
-    }
-    const nextVal = !activeSidechat.canRun;
-    setTogglingCanRun(true);
-    setSidechats((prev) =>
-      prev.map((s) => (s.id === activeSidechat.id ? { ...s, canRun: nextVal } : s)),
-    );
-    try {
-      const res = await updateSidechat(hubUrl, activeSidechat.id, { canRun: nextVal });
+  const handleSetCanRun = useCallback(
+    async (nextVal: boolean) => {
+      if ((parentIsReadOnly && nextVal) || togglingCanRun) return;
+      const prevVal = activeSidechat ? activeSidechat.canRun : draftCanRun;
+      if (nextVal === prevVal) return;
+      if (!activeSidechat) {
+        setDraftCanRun(nextVal);
+        return;
+      }
+      setTogglingCanRun(true);
       setSidechats((prev) =>
-        prev.map((s) => (s.id === activeSidechat.id ? res.sidechat : s)),
+        prev.map((s) => (s.id === activeSidechat.id ? { ...s, canRun: nextVal } : s)),
       );
-      toast.success(nextVal ? "已开启旁聊命令执行 (L1 上限)" : "已切换回只读模式 (L0)");
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : "更新权限失败");
-      void loadSidechats();
-    } finally {
-      setTogglingCanRun(false);
-    }
-  }, [activeSidechat, hubUrl, loadSidechats, parentIsReadOnly, togglingCanRun]);
+      try {
+        const res = await updateSidechat(hubUrl, activeSidechat.id, { canRun: nextVal });
+        setSidechats((prev) =>
+          prev.map((s) => (s.id === activeSidechat.id ? res.sidechat : s)),
+        );
+        toast.success(
+          nextVal
+            ? "已切换为 L1 自动模式（受主会话权限上限约束）"
+            : "已切换为 L0 只读模式",
+        );
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : "更新权限失败");
+        void loadSidechats();
+      } finally {
+        setTogglingCanRun(false);
+      }
+    },
+    [activeSidechat, draftCanRun, hubUrl, loadSidechats, parentIsReadOnly, togglingCanRun],
+  );
 
   const handleSwitchSidechatModel = useCallback(
     async (
@@ -1918,10 +2004,10 @@ function InspectorSidechatPaneInner({
           setSidechats((prev) =>
             prev.map((s) => (s.id === activeSidechat.id ? res.sidechat : s)),
           );
-          toast.success("已开启旁聊命令执行 (L1 上限)");
+          toast.success("已切换为 L1 自动模式（受主会话权限上限约束）");
         }
       } catch (err) {
-        toast.error(err instanceof Error ? err.message : "开启允许执行失败");
+        toast.error(err instanceof Error ? err.message : "开启 L1 自动模式失败");
         void loadSidechats();
         return;
       } finally {
@@ -3053,144 +3139,103 @@ function InspectorSidechatPaneInner({
             }
           }}
         >
-        <div className="sidechat-action-bar">
-          <div className="sidechat-action-left">
-            {hasAssistantResponse && (
-              <>
-                {validTurns.length >= 2 ? (
-                  <div className="sidechat-bring-back-split">
-                    <button
-                      type="button"
-                      data-testid="sidechat-bring-back-btn"
-                      className="sidechat-bring-back-btn sidechat-bring-back-btn--split-main"
-                      disabled={isActiveSidechatStreaming}
-                      title={
-                        isActiveSidechatStreaming
-                          ? "生成完成后可将当前旁聊结论带回主对话输入框"
-                          : "仅针对当前旁聊标签：将最新一条有效结论填入主对话输入框（不会自动发送）"
-                      }
-                      onClick={handleBringBackLatest}
-                    >
-                      <ArrowDownLeft size={12} />
-                      <span>带回最新结论</span>
-                    </button>
-                    <Popover.Root open={bringBackMenuOpen} onOpenChange={setBringBackMenuOpen}>
-                      <Popover.Trigger asChild>
-                        <button
-                          type="button"
-                          data-testid="sidechat-bring-back-menu-btn"
-                          className="sidechat-bring-back-chevron"
-                          disabled={isActiveSidechatStreaming}
-                          aria-label="更多带回选项"
-                          title="选择带回最新结论或本标签全部有效问答"
-                        >
-                          <ChevronDown size={11} />
-                        </button>
-                      </Popover.Trigger>
-                      <Popover.Portal>
-                        <Popover.Content
-                          data-testid="sidechat-bring-back-menu"
-                          className="sidechat-popover sidechat-bring-back-popover"
-                          align="start"
-                          side="top"
-                          sideOffset={6}
-                        >
-                          <button
-                            type="button"
-                            data-testid="sidechat-bring-back-latest-option"
-                            className="sidechat-bring-back-option"
-                            onClick={handleBringBackLatest}
-                          >
-                            <span className="sidechat-bring-back-option-title">仅带回最新结论</span>
-                            <span className="sidechat-bring-back-option-desc">
-                              仅填入当前标签最新一条有效助手回复
-                            </span>
-                          </button>
-                          <button
-                            type="button"
-                            data-testid="sidechat-bring-back-all-option"
-                            className="sidechat-bring-back-option"
-                            onClick={handleBringBackAllValid}
-                          >
-                            <span className="sidechat-bring-back-option-title">带回本标签全部有效问答</span>
-                            <span className="sidechat-bring-back-option-desc">
-                              共 {validTurns.length} 轮有效对话，自动跳过失败/空轮次
-                            </span>
-                          </button>
-                        </Popover.Content>
-                      </Popover.Portal>
-                    </Popover.Root>
-                  </div>
-                ) : (
+        {hasAssistantResponse && (
+          <div className="sidechat-action-bar" data-testid="sidechat-action-bar">
+            <div className="sidechat-action-left">
+              {validTurns.length >= 2 ? (
+                <div className="sidechat-bring-back-split">
                   <button
                     type="button"
                     data-testid="sidechat-bring-back-btn"
-                    className="sidechat-bring-back-btn"
+                    className="sidechat-bring-back-btn sidechat-bring-back-btn--split-main"
                     disabled={isActiveSidechatStreaming}
                     title={
                       isActiveSidechatStreaming
                         ? "生成完成后可将当前旁聊结论带回主对话输入框"
-                        : "仅针对当前旁聊标签：将最新有效结论填入主对话输入框（不会自动发送）"
+                        : "仅针对当前旁聊标签：将最新一条有效结论填入主对话输入框（不会自动发送）"
                     }
                     onClick={handleBringBackLatest}
                   >
                     <ArrowDownLeft size={12} />
-                    <span>带回主对话</span>
+                    <span>带回最新结论</span>
                   </button>
-                )}
+                  <Popover.Root open={bringBackMenuOpen} onOpenChange={setBringBackMenuOpen}>
+                    <Popover.Trigger asChild>
+                      <button
+                        type="button"
+                        data-testid="sidechat-bring-back-menu-btn"
+                        className="sidechat-bring-back-chevron"
+                        disabled={isActiveSidechatStreaming}
+                        aria-label="更多带回选项"
+                        title="选择带回最新结论或本标签全部有效问答"
+                      >
+                        <ChevronDown size={11} />
+                      </button>
+                    </Popover.Trigger>
+                    <Popover.Portal>
+                      <Popover.Content
+                        data-testid="sidechat-bring-back-menu"
+                        className="sidechat-popover sidechat-bring-back-popover"
+                        align="start"
+                        side="top"
+                        sideOffset={6}
+                      >
+                        <button
+                          type="button"
+                          data-testid="sidechat-bring-back-latest-option"
+                          className="sidechat-bring-back-option"
+                          onClick={handleBringBackLatest}
+                        >
+                          <span className="sidechat-bring-back-option-title">仅带回最新结论</span>
+                          <span className="sidechat-bring-back-option-desc">
+                            仅填入当前标签最新一条有效助手回复
+                          </span>
+                        </button>
+                        <button
+                          type="button"
+                          data-testid="sidechat-bring-back-all-option"
+                          className="sidechat-bring-back-option"
+                          onClick={handleBringBackAllValid}
+                        >
+                          <span className="sidechat-bring-back-option-title">带回本标签全部有效问答</span>
+                          <span className="sidechat-bring-back-option-desc">
+                            共 {validTurns.length} 轮有效对话，自动跳过失败/空轮次
+                          </span>
+                        </button>
+                      </Popover.Content>
+                    </Popover.Portal>
+                  </Popover.Root>
+                </div>
+              ) : (
                 <button
                   type="button"
-                  data-testid="sidechat-capture-knowledge-btn"
-                  className="sidechat-strip-icon-btn"
-                  title="将旁聊结论沉淀到知识库 / 记忆"
-                  aria-label="沉淀知识"
-                  onClick={handleCaptureKnowledge}
+                  data-testid="sidechat-bring-back-btn"
+                  className="sidechat-bring-back-btn"
+                  disabled={isActiveSidechatStreaming}
+                  title={
+                    isActiveSidechatStreaming
+                      ? "生成完成后可将当前旁聊结论带回主对话输入框"
+                      : "仅针对当前旁聊标签：将最新有效结论填入主对话输入框（不会自动发送）"
+                  }
+                  onClick={handleBringBackLatest}
                 >
-                  <BookmarkPlus size={13} />
+                  <ArrowDownLeft size={12} />
+                  <span>带回主对话</span>
                 </button>
-              </>
-            )}
-          </div>
-
-          <div className="sidechat-action-right">
-            <label
-              className="sidechat-can-run-wrap"
-              title={
-                parentIsReadOnly
-                  ? "主会话为只读权限，旁聊不可提权"
-                  : currentCanRun
-                    ? "已允许执行命令（受 L1 与主会话权限上限约束）"
-                    : "只读模式 · 仅查看代码与会话"
-              }
-            >
-              {currentCanRun ? (
-                <Unlock size={11} style={{ color: "var(--accent-primary)" }} />
-              ) : (
-                <Lock size={11} style={{ color: "var(--text-muted)" }} />
               )}
-              <span>允许执行</span>
               <button
                 type="button"
-                role="switch"
-                aria-checked={currentCanRun}
-                aria-label="允许执行"
-                data-testid="sidechat-can-run-switch"
-                className="sidechat-switch"
-                disabled={parentIsReadOnly || togglingCanRun}
-                title={
-                  parentIsReadOnly
-                    ? "主会话为只读权限，旁聊不可提权"
-                    : currentCanRun
-                      ? "点击切回只读模式"
-                      : "只读模式 · 仅查看代码与会话"
-                }
-                onClick={() => void handleToggleCanRun()}
+                data-testid="sidechat-capture-knowledge-btn"
+                className="sidechat-strip-icon-btn"
+                title="将旁聊结论沉淀到知识库 / 记忆"
+                aria-label="沉淀知识"
+                onClick={handleCaptureKnowledge}
               >
-                <span className="sidechat-switch-thumb" />
+                <BookmarkPlus size={13} />
               </button>
-            </label>
+            </div>
           </div>
-        </div>
+        )}
 
         <div className="sidechat-composer-box">
           {/* Pending Attachments Tray */}
@@ -3331,6 +3376,11 @@ function InspectorSidechatPaneInner({
             data-send-shortcut={sendShortcut}
             className="sidechat-textarea"
             rows={1}
+            style={{
+              height: SIDECHAT_TEXTAREA_MIN_HEIGHT_PX,
+              minHeight: SIDECHAT_TEXTAREA_MIN_HEIGHT_PX,
+              maxHeight: SIDECHAT_TEXTAREA_MAX_HEIGHT_PX,
+            }}
             placeholder={
               isActiveSidechatStreaming
                 ? "旁聊生成中 · 输入内容按 Alt+Enter 可实时插话纠偏…"
@@ -3382,6 +3432,11 @@ function InspectorSidechatPaneInner({
                   data-supports-effort={currentSidechatEffortState.supportsEffort ? "true" : "false"}
                   data-open={modelPopoverOpen ? "true" : "false"}
                   className="sidechat-model-picker-btn nous-model-picker-trigger"
+                  title={
+                    currentSidechatEffortState.supportsEffort && displayedCurrentSidechatEffort
+                      ? `${formatProviderShortBadge(currentProvider)} · ${currentModelLabel} · ${displayedCurrentSidechatEffort}`
+                      : `${formatProviderShortBadge(currentProvider)} · ${currentModelLabel}`
+                  }
                   aria-label={
                     currentSidechatEffortState.supportsEffort
                       ? `独立切换旁聊模型 (${formatProviderShortBadge(currentProvider)} · ${currentModelLabel} · ${displayedCurrentSidechatEffort})`
@@ -3389,20 +3444,12 @@ function InspectorSidechatPaneInner({
                   }
                 >
                   <ProviderBrandIcon provider={currentProvider} size={13.5} />
-                  {currentProvider && (
-                    <>
-                      <span className="sidechat-model-picker-provider nous-composer-provider-badge">
-                        {formatProviderShortBadge(currentProvider)}
-                      </span>
-                      <span className="sidechat-model-picker-sep nous-composer-pill-sep" aria-hidden="true">·</span>
-                    </>
-                  )}
                   <span className="sidechat-model-picker-label nous-composer-model-label">
                     {currentModelLabel}
                   </span>
                   {currentSidechatEffortState.supportsEffort && displayedCurrentSidechatEffort && (
                     <>
-                      <span className="sidechat-model-picker-sep nous-composer-pill-sep" aria-hidden="true">·</span>
+                      <span className="sidechat-model-picker-sep nous-composer-pill-sep sidechat-effort-sep" aria-hidden="true">·</span>
                       <span className="sidechat-model-picker-effort nous-composer-effort-label">
                         {displayedCurrentSidechatEffort}
                       </span>
@@ -3592,6 +3639,85 @@ function InspectorSidechatPaneInner({
                 </Popover.Content>
               </Popover.Portal>
             </Popover.Root>
+
+              {/* Unified L0 / L1 Shield Permission Pill (1:1 with Main Composer's composer-permission-trigger) */}
+              <DropdownMenu.Root>
+                <DropdownMenu.Trigger asChild>
+                  <button
+                    type="button"
+                    data-testid="sidechat-permission-trigger"
+                    data-permission-level={currentCanRun ? "L1" : "L0"}
+                    data-parent-readonly={parentIsReadOnly ? "true" : "false"}
+                    className="nous-composer-pill sidechat-permission-pill"
+                    disabled={togglingCanRun}
+                    aria-label={
+                      currentCanRun
+                        ? "切换旁聊权限 (L1 自动)"
+                        : parentIsReadOnly
+                          ? "旁聊权限 (L0 只读 · 主会话为 L0 只读，不可提权)"
+                          : "切换旁聊权限 (L0 只读)"
+                    }
+                    title={
+                      parentIsReadOnly
+                        ? "L0 只读 · 主会话为 L0 只读，不可提权"
+                        : currentCanRun
+                          ? "L1 自动 · 允许读写与执行命令（受主会话权限上限约束）"
+                          : "L0 只读 · 仅查看代码与会话，禁止写文件与执行命令"
+                    }
+                  >
+                    <Shield
+                      size={13}
+                      color={currentCanRun ? "var(--accent-teal)" : "var(--text-muted)"}
+                      style={{ flexShrink: 0 }}
+                    />
+                    <span className="nous-composer-permission-label">
+                      <span>{currentCanRun ? "L1" : "L0"}</span>
+                      <span className="nous-composer-permission-desc sidechat-permission-desc">
+                        {" "}
+                        {currentCanRun ? "自动" : "只读"}
+                      </span>
+                    </span>
+                    <ChevronDown size={12} className="nous-composer-pill-chevron" />
+                  </button>
+                </DropdownMenu.Trigger>
+                <DropdownMenu.Portal>
+                  <DropdownMenu.Content
+                    data-testid="sidechat-permission-menu"
+                    className="radix-menu"
+                    side="top"
+                    align="start"
+                    sideOffset={6}
+                  >
+                    <DropdownMenu.Item
+                      data-testid="sidechat-permission-option-L0"
+                      className="radix-menu-item"
+                      onSelect={() => void handleSetCanRun(false)}
+                    >
+                      <span>L0 只读 · 仅查看代码与会话，禁止写文件与执行命令</span>
+                      {!currentCanRun && <Check size={12} color="var(--accent-primary)" />}
+                    </DropdownMenu.Item>
+                    <DropdownMenu.Item
+                      data-testid="sidechat-permission-option-L1"
+                      disabled={parentIsReadOnly}
+                      className="radix-menu-item"
+                      style={parentIsReadOnly ? { opacity: 0.45, cursor: "not-allowed" } : undefined}
+                      onSelect={() => {
+                        if (!parentIsReadOnly) void handleSetCanRun(true);
+                      }}
+                    >
+                      <span>
+                        L1 自动 · 允许读写与执行命令（受主会话权限上限约束）
+                        {parentIsReadOnly && (
+                          <span style={{ fontSize: 10.5, color: "var(--text-muted)", marginLeft: 6 }}>
+                            (主会话为 L0 只读，不可提权)
+                          </span>
+                        )}
+                      </span>
+                      {currentCanRun && <Check size={12} color="var(--accent-primary)" />}
+                    </DropdownMenu.Item>
+                  </DropdownMenu.Content>
+                </DropdownMenu.Portal>
+              </DropdownMenu.Root>
             </div>
 
             <div className="sidechat-toolbar-right">

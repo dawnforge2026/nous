@@ -522,14 +522,18 @@ describe("@nous/web real-browser Playwright E2E: SideChat Selection Scroll Ancho
     // Transient highlight applied on the cited block
     expect(afterMetrics.hasCitedHighlight).toBe(true);
 
-    // 4. Verify Composer Toolbar pixel-perfect alignment (unified 28px height, centered baseline, friendly label, no title tooltip)
+    // 4. Verify Composer Toolbar pixel-perfect alignment (unified 28px height, centered baseline, icon-only provider + friendly label, provider tooltip)
     const modelTrigger = page.getByTestId("composer-model-effort-trigger");
     await modelTrigger.waitFor({ state: "visible", timeout: 5_000 });
-    expect((await page.getByTestId("composer-provider-badge").textContent())?.trim()).toBe("AGY");
-    // Friendly label shown on trigger (NOT raw `gemini-3-pro`) and NO obstructive native `title` attribute
-    expect((await modelTrigger.textContent()) ?? "").toContain("Gemini 3 Pro");
-    expect((await modelTrigger.textContent()) ?? "").not.toContain("gemini-3-pro");
-    expect(await modelTrigger.getAttribute("title")).toBeNull();
+    expect(await page.getByTestId("composer-provider-badge").count()).toBe(0);
+    expect(await modelTrigger.getAttribute("data-provider")).toBe("agy-acp");
+    // Friendly label shown on trigger (NO redundant `AGY` text badge, NOT raw `gemini-3-pro`), while title & aria-label mention provider + friendly label
+    const triggerText = (await modelTrigger.textContent()) ?? "";
+    expect(triggerText).toContain("Gemini 3 Pro");
+    expect(triggerText).not.toContain("AGY");
+    expect(triggerText).not.toContain("gemini-3-pro");
+    expect(await modelTrigger.getAttribute("title")).toContain("AGY");
+    expect(await modelTrigger.getAttribute("title")).toContain("Gemini 3 Pro");
     expect(await modelTrigger.getAttribute("aria-label")).toContain("Gemini 3 Pro");
 
     const toolbarMetrics = await page.evaluate(() => {
@@ -681,16 +685,46 @@ describe("@nous/web real-browser Playwright E2E: SideChat Selection Scroll Ancho
       await page.keyboard.press("Escape");
       await menu.waitFor({ state: "hidden" });
 
-      // SideChat Model Picker alignment, unified CLI brand icon + effort trigger & non-clipping verification
+      // SideChat Model Picker alignment, icon-only CLI brand mark, compact empty textarea, hidden empty action bar, and unified L0/L1 shield pill
       const scPicker = page.getByTestId("sidechat-model-picker");
       await scPicker.waitFor({ state: "visible" });
-      expect((await scPicker.textContent()) ?? "").toContain("Gemini 3 Pro");
+      const scPickerText = (await scPicker.textContent()) ?? "";
+      expect(scPickerText).toContain("Gemini 3 Pro");
+      expect(scPickerText).not.toContain("AGY");
+      expect(await scPicker.getAttribute("title")).toContain("AGY");
       expect(
         await scPicker.locator('[data-testid="provider-brand-icon"][data-provider-brand="agy"]').count(),
       ).toBe(1);
       expect(
         await modelTrigger.locator('[data-testid="provider-brand-icon"][data-provider-brand="agy"]').count(),
       ).toBe(1);
+      // Empty SideChat hides `.sidechat-action-bar` completely (0px height) and renders L0/L1 shield pill in bottom toolbar
+      expect(await page.getByTestId("sidechat-action-bar").count()).toBe(0);
+      expect(await page.getByTestId("sidechat-can-run-switch").count()).toBe(0);
+      const scPermTrigger = page.getByTestId("sidechat-permission-trigger");
+      await scPermTrigger.waitFor({ state: "visible" });
+      expect((await scPermTrigger.textContent()) ?? "").toContain("L0");
+      expect((await scPermTrigger.textContent()) ?? "").toContain("只读");
+      // Empty SideChat textarea stays compact (<= 44px, never inflated to ~100-140px)
+      const scEmptyMetrics = await page.evaluate(() => {
+        const ta = document.querySelector<HTMLTextAreaElement>('[data-testid="sidechat-composer-input"]')!;
+        const picker = document.querySelector<HTMLElement>('[data-testid="sidechat-model-picker"]')!;
+        const perm = document.querySelector<HTMLElement>('[data-testid="sidechat-permission-trigger"]')!;
+        const taRect = ta.getBoundingClientRect();
+        const pickerRect = picker.getBoundingClientRect();
+        const permRect = perm.getBoundingClientRect();
+        return {
+          taHeight: taRect.height,
+          permRightOfPicker: permRect.left >= pickerRect.right - 1,
+          sameRow: Math.abs(permRect.top + permRect.height / 2 - (pickerRect.top + pickerRect.height / 2)) <= 2,
+          permHeight: permRect.height,
+        };
+      });
+      expect(scEmptyMetrics.taHeight).toBeLessThanOrEqual(44);
+      expect(scEmptyMetrics.taHeight).toBeGreaterThanOrEqual(32);
+      expect(scEmptyMetrics.permRightOfPicker).toBe(true);
+      expect(scEmptyMetrics.sameRow).toBe(true);
+      expect(Math.abs(scEmptyMetrics.permHeight - 28)).toBeLessThanOrEqual(1);
       // Direct 1-click `+` in SideChat opens native file chooser with zero popover menu
       const [scFileChooser] = await Promise.all([
         page.waitForEvent("filechooser", { timeout: 5_000 }),
@@ -724,6 +758,48 @@ describe("@nous/web real-browser Playwright E2E: SideChat Selection Scroll Ancho
     await checkPopoverAndSidechatInTheme("light");
     await checkPopoverAndSidechatInTheme("dark");
 
+    // 5b. Interactive SideChat L0/L1 shield pill toggle + empty textarea height stability across resize & reopen
+    const scPermTriggerInteractive = page.getByTestId("sidechat-permission-trigger");
+    await scPermTriggerInteractive.click();
+    const scPermMenu = page.getByTestId("sidechat-permission-menu");
+    await scPermMenu.waitFor({ state: "visible" });
+    await page.getByTestId("sidechat-permission-option-L1").click();
+    await page.waitForFunction(
+      () =>
+        document
+          .querySelector('[data-testid="sidechat-permission-trigger"]')
+          ?.getAttribute("data-permission-level") === "L1",
+      undefined,
+      { timeout: 5_000 },
+    );
+    expect((await scPermTriggerInteractive.textContent()) ?? "").toContain("L1");
+    expect((await scPermTriggerInteractive.textContent()) ?? "").toContain("自动");
+    await scPermTriggerInteractive.click();
+    await page.getByTestId("sidechat-permission-option-L0").click();
+    await page.waitForFunction(
+      () =>
+        document
+          .querySelector('[data-testid="sidechat-permission-trigger"]')
+          ?.getAttribute("data-permission-level") === "L0",
+      undefined,
+      { timeout: 5_000 },
+    );
+
+    // Narrow -> wide resize must NEVER leave empty SideChat textarea inflated
+    const origViewport = page.viewportSize() ?? { width: 1360, height: 860 };
+    await page.setViewportSize({ width: 920, height: 860 });
+    await page.waitForTimeout(120);
+    const narrowTaHeight = await page
+      .getByTestId("sidechat-composer-input")
+      .evaluate((el) => el.getBoundingClientRect().height);
+    expect(narrowTaHeight).toBeLessThanOrEqual(44);
+    await page.setViewportSize(origViewport);
+    await page.waitForTimeout(120);
+    const restoredTaHeight = await page
+      .getByTestId("sidechat-composer-input")
+      .evaluate((el) => el.getBoundingClientRect().height);
+    expect(restoredTaHeight).toBeLessThanOrEqual(44);
+
     // 6. Verify custom model submits to the ACTIVE TAB's provider (`pi-acp`), NOT hardcoded `session.provider` (`agy-acp`)
     const switchRequests: Array<{ provider?: string; model?: string; effort?: string }> = [];
     page.on("request", (req) => {
@@ -746,7 +822,15 @@ describe("@nous/web real-browser Playwright E2E: SideChat Selection Scroll Ancho
     await customInput.press("Enter");
 
     await page.waitForFunction(
-      () => document.querySelector('[data-testid="composer-provider-badge"]')?.textContent?.trim() === "Pi",
+      () =>
+        document
+          .querySelector('[data-testid="composer-model-effort-trigger"]')
+          ?.getAttribute("data-provider") === "pi-acp" &&
+        Boolean(
+          document.querySelector(
+            '[data-testid="composer-model-effort-trigger"] [data-provider-brand="pi"]',
+          ),
+        ),
       undefined,
       { timeout: 8_000 },
     );
@@ -767,7 +851,9 @@ describe("@nous/web real-browser Playwright E2E: SideChat Selection Scroll Ancho
     await page.getByTestId("composer-model-option-agy-acp:gemini-3-pro").click();
     await page.waitForFunction(
       () =>
-        document.querySelector('[data-testid="composer-provider-badge"]')?.textContent?.trim() === "AGY" &&
+        document
+          .querySelector('[data-testid="composer-model-effort-trigger"]')
+          ?.getAttribute("data-provider") === "agy-acp" &&
         (document.querySelector('[data-testid="composer-model-effort-trigger"]')?.textContent?.includes("xhigh") ?? false),
       undefined,
       { timeout: 8_000 },
@@ -881,7 +967,14 @@ describe("@nous/web real-browser Playwright E2E: SideChat Selection Scroll Ancho
     await page.getByTestId("composer-model-option-claude-acp:claude-opus-4-6").click();
     await page.waitForFunction(
       () =>
-        document.querySelector('[data-testid="composer-provider-badge"]')?.textContent?.trim() === "Claude" &&
+        document
+          .querySelector('[data-testid="composer-model-effort-trigger"]')
+          ?.getAttribute("data-provider") === "claude-acp" &&
+        Boolean(
+          document.querySelector(
+            '[data-testid="composer-model-effort-trigger"] [data-provider-brand="claude"]',
+          ),
+        ) &&
         (document.querySelector('[data-testid="composer-model-effort-trigger"]')?.textContent?.includes("max") ?? false),
       undefined,
       { timeout: 8_000 },

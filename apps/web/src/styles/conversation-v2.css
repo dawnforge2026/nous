@@ -1444,14 +1444,6 @@
   flex-shrink: 1;
 }
 
-.nous-composer-provider-badge {
-  color: var(--accent-primary);
-  font-weight: 600;
-  font-size: 12px;
-  line-height: 1;
-  flex-shrink: 0;
-}
-
 .nous-composer-model-label {
   color: var(--text-primary);
   font-weight: 500;
@@ -1540,13 +1532,6 @@
 
   .nous-composer-split-send-main {
     padding: 0 7px 0 9px !important;
-  }
-}
-
-@container composer (max-width: 440px) {
-  .nous-composer-provider-badge,
-  .nous-composer-provider-sep {
-    display: none;
   }
 }
 

@@ -309,7 +309,9 @@ describe("Web UI Side Chat (helpers, shortcuts, SSR contract & L0 ceiling)", () 
     expect(rejectedHtml).toContain("1 次调用被拦截");
     expect(rejectedHtml).not.toContain("次只读检查");
     expect(rejectedHtml).toContain('data-testid="sidechat-enable-can-run-retry-btn"');
+    expect(rejectedHtml).toContain("开启「L1 自动」并重试");
     expect(rejectedHtml).toContain('data-testid="sidechat-enable-can-run-btn"');
+    expect(rejectedHtml).toContain("开启「L1 自动」");
 
     // Same rejected turn on L0 read-only parent must NOT offer enable button
     const l0ParentRejectedHtml = renderToStaticMarkup(
@@ -454,14 +456,27 @@ describe("Web UI Side Chat (helpers, shortcuts, SSR contract & L0 ceiling)", () 
     expect(paneHtml).toContain('data-testid="sidechat-empty-state"');
     expect(paneHtml).toContain('data-testid="sidechat-starter-chip"');
     expect(paneHtml).toContain('data-testid="sidechat-context-badge"');
-    expect(paneHtml).toContain('data-testid="sidechat-can-run-switch"');
+    // Empty SideChat hides .sidechat-action-bar completely (0px height) and moves L0/L1 shield pill into bottom toolbar
+    expect(paneHtml).not.toContain('data-testid="sidechat-action-bar"');
+    expect(paneHtml).not.toContain('data-testid="sidechat-can-run-switch"');
+    expect(paneHtml).not.toContain("允许执行");
     expect(paneHtml).toContain('data-testid="sidechat-model-picker"');
+    expect(paneHtml).toContain('data-testid="sidechat-permission-trigger"');
+    expect(paneHtml).toContain('data-permission-level="L0"');
     expect(paneHtml).toContain('data-testid="sidechat-composer-input"');
     expect(paneHtml).toContain('data-testid="sidechat-send-btn"');
-    expect(paneHtml).toContain("允许执行");
-    expect(paneHtml).not.toContain("只读 L0");
+    expect(paneHtml.indexOf('data-testid="sidechat-model-picker"')).toBeLessThan(
+      paneHtml.indexOf('data-testid="sidechat-permission-trigger"'),
+    );
+    const permTriggerMatch =
+      /<button[^>]*data-testid="sidechat-permission-trigger"[^>]*>[\s\S]*?<\/button>/.exec(
+        paneHtml,
+      )?.[0] ?? "";
+    expect(permTriggerMatch).toContain("L0");
+    expect(permTriggerMatch).toContain("只读");
+    expect(permTriggerMatch).toContain("nous-composer-pill");
 
-    // L0 parent disables sidechat-can-run-switch
+    // L0 parent marks sidechat-permission-trigger as parent-readonly (L1 option disabled in dropdown)
     const l0PaneHtml = renderToStaticMarkup(
       createElement(InspectorSidechatPane, {
         active: true,
@@ -473,8 +488,8 @@ describe("Web UI Side Chat (helpers, shortcuts, SSR contract & L0 ceiling)", () 
         bots: [mockBotL0],
       }),
     );
-    expect(l0PaneHtml).toContain("disabled");
-    expect(l0PaneHtml).toContain("主会话为只读权限，旁聊不可提权");
+    expect(l0PaneHtml).toContain('data-parent-readonly="true"');
+    expect(l0PaneHtml).toContain("主会话为 L0 只读，不可提权");
 
     const starterChips = buildSidechatStarterChips(mockSession);
     expect(starterChips).toHaveLength(3);
