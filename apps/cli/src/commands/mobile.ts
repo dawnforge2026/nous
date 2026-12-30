@@ -21,12 +21,12 @@ export function registerMobileCommands(ctx: CliContext): void {
   const mobileCmd = program
     .command("mobile")
     .description(
-      "Inspect and drive opt-in Mobile CUA (Android ADB-wire / iOS WDA & simctl) devices, accessibility trees, screenshots, actions, and Code-Mode scripts",
+      "Inspect and drive opt-in Mobile CUA (Android ADB-wire / iOS WDA & simctl / HarmonyOS hdc & uitest) devices, accessibility trees, screenshots, actions, and Code-Mode scripts",
     );
 
   mobileCmd
     .command("capabilities")
-    .description("Probe Mobile CUA capabilities (ADB wire, simctl, devicectl, idb) on a node")
+    .description("Probe Mobile CUA capabilities (ADB wire, simctl, devicectl, idb, hdc) on a node")
     .option("--node <nodeId>", "Target node ID (auto-selected when a single online node is connected)")
     .option("--refresh", "Re-probe live mobile driver availability", false)
     .action(async (opts) => {
@@ -41,9 +41,9 @@ export function registerMobileCommands(ctx: CliContext): void {
 
   mobileCmd
     .command("devices")
-    .description("List connected Android/iOS emulators, simulators, and devices on a node")
+    .description("List connected Android/iOS/HarmonyOS emulators, simulators, and devices on a node")
     .option("--node <nodeId>", "Target node ID (auto-selected when a single online node is connected)")
-    .option("--platform <platform>", "Filter by platform: android|ios")
+    .option("--platform <platform>", "Filter by platform: android|ios|harmony")
     .option("--include-offline", "Include offline/shutdown devices", false)
     .action(async (opts) => {
       const g = program.opts<{ hub: string; json: boolean }>();
@@ -74,7 +74,7 @@ export function registerMobileCommands(ctx: CliContext): void {
   mobileCmd
     .command("snapshot")
     .description("Capture a unified password-redacted mobile accessibility tree snapshot (@mN refs)")
-    .requiredOption("--device <deviceId>", "Target mobile device ID (ADB serial or iOS UDID)")
+    .requiredOption("--device <deviceId>", "Target mobile device ID (ADB serial, iOS UDID, or HarmonyOS HDC connect key)")
     .option("--node <nodeId>", "Target node ID (auto-selected when a single online node is connected)")
     .option("--max-depth <n>", "Maximum accessibility tree traversal depth (1..24)")
     .option("--all-nodes", "Include non-interactive nodes (sets interactiveOnly=false)", false)
@@ -169,7 +169,7 @@ export function registerMobileCommands(ctx: CliContext): void {
 
   mobileCmd
     .command("act")
-    .description("Execute a structured Mobile CUA action on an Android or iOS device")
+    .description("Execute a structured Mobile CUA action on an Android, iOS, or HarmonyOS device")
     .requiredOption("--device <deviceId>", "Target mobile device ID")
     .requiredOption("--action <action>", MOBILE_CUA_ACTION_NAMES_DESC)
     .option("--node <nodeId>", "Target node ID (auto-selected when a single online node is connected)")
@@ -184,8 +184,8 @@ export function registerMobileCommands(ctx: CliContext): void {
     .option("--direction <direction>", `Swipe direction: ${MOBILE_CUA_SWIPE_DIRECTIONS_DESC}`)
     .option("--duration-ms <n>", "Gesture duration in ms (50..5000)")
     .option("--text <text>", "Text payload for type_text")
-    .option("--key <key>", "Key name or Android keycode for press_key")
-    .option("--app <appId>", "Android package name or iOS bundle ID for launch_app/stop_app")
+    .option("--key <key>", "Key name or platform keycode for press_key")
+    .option("--app <appId>", "Android package name, iOS bundle ID, or HarmonyOS bundleName[/AbilityName] for launch_app/stop_app")
     .option("--url <url>", "URL to open for open_url")
     .option("--final-observe <mode>", `Optional observation after action: ${MOBILE_CUA_FINAL_OBSERVE_DESC}`)
     .action(async (opts) => {

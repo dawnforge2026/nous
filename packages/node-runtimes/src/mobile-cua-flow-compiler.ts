@@ -470,7 +470,7 @@ export interface CompileMobileCuaFlowContext {
 }
 
 function toMobileFlowPlatform(platform?: MobileCuaPlatform): MobileCuaFlowPlatform {
-  if (platform === "android" || platform === "ios") {
+  if (platform === "android" || platform === "ios" || platform === "harmony") {
     return platform;
   }
   return "any";

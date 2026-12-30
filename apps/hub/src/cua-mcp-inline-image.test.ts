@@ -165,10 +165,12 @@ describe("MCP CUA Inline Image Content Blocks & Zero-Base64 Persistence", () => 
                     available: true,
                     androidAvailable: true,
                     iosAvailable: true,
+                    harmonyAvailable: true,
                     adbWireAvailable: true,
                     simctlAvailable: true,
                     devicectlAvailable: false,
                     idbAvailable: true,
+                    hdcAvailable: true,
                   },
                 },
                 allowedRoots: [dir],
@@ -246,19 +248,36 @@ describe("MCP CUA Inline Image Content Blocks & Zero-Base64 Persistence", () => 
       redactedRegionsCount: 0,
     });
 
-    const makeMobileShot = () => ({
-      screenshotId: "mshot_1",
-      deviceId: "SIM-UDID-1",
-      platform: "ios" as const,
-      mimeType: "image/png" as const,
-      base64: shotPayloadBase64,
-      byteSize: shotPayloadBytes,
-      imageSizePx: { width: 390, height: 844 },
-      screenSize: { width: 390, height: 844 },
-      driverUsed: "ios_simctl" as const,
-    });
+    const makeMobileShot = (deviceId = "SIM-UDID-1") =>
+      deviceId === "127.0.0.1:5555"
+        ? {
+            screenshotId: "mshot_hmos_1",
+            deviceId: "127.0.0.1:5555",
+            platform: "harmony" as const,
+            mimeType: "image/png" as const,
+            base64: shotPayloadBase64,
+            byteSize: shotPayloadBytes,
+            imageSizePx: { width: 1260, height: 2720 },
+            screenSize: { width: 1260, height: 2720 },
+            driverUsed: "harmony_hdc" as const,
+          }
+        : {
+            screenshotId: "mshot_1",
+            deviceId: "SIM-UDID-1",
+            platform: "ios" as const,
+            mimeType: "image/png" as const,
+            base64: shotPayloadBase64,
+            byteSize: shotPayloadBytes,
+            imageSizePx: { width: 390, height: 844 },
+            screenSize: { width: 390, height: 844 },
+            driverUsed: "ios_simctl" as const,
+          };
 
-    const { hub, baseUrl, apiToken, ws, sess } = await setupHubAndNode((method) => {
+    const { hub, baseUrl, apiToken, ws, sess } = await setupHubAndNode((method, params) => {
+      const mobileDevId =
+        typeof params.deviceId === "string" && params.deviceId.trim()
+          ? params.deviceId.trim()
+          : "SIM-UDID-1";
       switch (method) {
         case "computer.preflight":
           return { allowed: true, policyDecision: "allow_l1", denyAllowSession: false, app: simApp };
@@ -303,22 +322,37 @@ describe("MCP CUA Inline Image Content Blocks & Zero-Base64 Persistence", () => 
             finalScreenshot: makeDesktopShot(),
           };
         case "mobile.preflight":
-          return {
-            allowed: true,
-            policyDecision: "allow_l1",
-            denyAllowSession: false,
-            sensitiveCategory: "none",
-            device: {
-              deviceId: "SIM-UDID-1",
-              name: "iPhone 16",
-              platform: "ios",
-              kind: "simulator",
-              state: "booted",
-              driver: "ios_idb",
-            },
-          };
+          return mobileDevId === "127.0.0.1:5555"
+            ? {
+                allowed: true,
+                policyDecision: "allow_l1",
+                denyAllowSession: false,
+                sensitiveCategory: "none",
+                device: {
+                  deviceId: "127.0.0.1:5555",
+                  name: "Mate 70 Emulator",
+                  platform: "harmony",
+                  kind: "emulator",
+                  state: "online",
+                  driver: "harmony_hdc",
+                },
+              }
+            : {
+                allowed: true,
+                policyDecision: "allow_l1",
+                denyAllowSession: false,
+                sensitiveCategory: "none",
+                device: {
+                  deviceId: "SIM-UDID-1",
+                  name: "iPhone 16",
+                  platform: "ios",
+                  kind: "simulator",
+                  state: "booted",
+                  driver: "ios_idb",
+                },
+              };
         case "mobile.screenshot":
-          return makeMobileShot();
+          return makeMobileShot(mobileDevId);
         case "mobile.action":
           return {
             ok: true,
@@ -471,6 +505,10 @@ describe("MCP CUA Inline Image Content Blocks & Zero-Base64 Persistence", () => 
       [
         "nous_mobile_flow",
         { action: "run", slug: "mob-flow", deviceId: "SIM-UDID-1", finalObserve: "screenshot" },
+      ],
+      [
+        "nous_mobile_screenshot",
+        { deviceId: "127.0.0.1:5555", format: "png" },
       ],
       ["nous_browser_inspect", { leaseId: "lease_inline_1", kind: "screenshot" }],
       ["nous_browser_act", { leaseId: "lease_inline_1", action: "screenshot" }],

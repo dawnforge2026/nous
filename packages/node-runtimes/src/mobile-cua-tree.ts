@@ -145,6 +145,177 @@ function normalizeIosRole(rawType?: string): string {
     .toLowerCase();
 }
 
+const HARMONY_PASSWORD_HINT_RE =
+  /(?:^|[^a-z])(password|passwd|passcode|pwd|pin_?code)(?:$|[^a-z])|密码|口令/i;
+
+function normalizeHarmonyRole(rawType?: string): string {
+  const clean = (rawType ?? "").trim();
+  if (!clean) return "view";
+  const lower = clean.toLowerCase();
+  if (lower.includes("password") || lower.includes("securetext") || lower === "pininput") {
+    return "secure_text_field";
+  }
+  if (lower === "textinput" || lower === "textarea" || lower === "richeditor" || lower === "textfield") {
+    return "text_field";
+  }
+  if (lower === "search" || lower === "searchbar" || lower === "searchfield") {
+    return "search_field";
+  }
+  if (lower === "button" || lower === "imagebutton") return "button";
+  if (lower === "checkbox" || lower === "checkboxgroup") return "checkbox";
+  if (lower === "radio" || lower === "radiobutton") return "radio_button";
+  if (lower === "toggle" || lower === "switch") return "switch";
+  if (lower === "text" || lower === "span" || lower === "textclock") return "text";
+  if (lower === "image" || lower === "symbolglyph") return "image";
+  if (
+    lower === "list" ||
+    lower === "scroll" ||
+    lower === "scroller" ||
+    lower === "grid" ||
+    lower === "waterflow" ||
+    lower === "swiper"
+  ) {
+    return "scroll_view";
+  }
+  if (lower === "web" || lower === "webview") return "web_view";
+  if (
+    lower === "column" ||
+    lower === "row" ||
+    lower === "stack" ||
+    lower === "flex" ||
+    lower === "relativecontainer" ||
+    lower === "root" ||
+    lower === "windowscene" ||
+    lower === "stage" ||
+    lower === "page" ||
+    lower === "container"
+  ) {
+    return "container";
+  }
+  return clean
+    .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
+    .toLowerCase();
+}
+
+function parseHarmonyBounds(raw: unknown): MobileCuaRect | undefined {
+  if (typeof raw === "string") {
+    return parseAndroidBounds(raw);
+  }
+  if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+    const rec = raw as Record<string, unknown>;
+    if (rec.left !== undefined && rec.top !== undefined && rec.right !== undefined && rec.bottom !== undefined) {
+      const x1 = Number(rec.left);
+      const y1 = Number(rec.top);
+      const x2 = Number(rec.right);
+      const y2 = Number(rec.bottom);
+      if (Number.isFinite(x1) && Number.isFinite(y1) && Number.isFinite(x2) && Number.isFinite(y2)) {
+        return { x: x1, y: y1, width: Math.max(0, x2 - x1), height: Math.max(0, y2 - y1) };
+      }
+    }
+    const x = Number(rec.x);
+    const y = Number(rec.y);
+    const width = Number(rec.width);
+    const height = Number(rec.height);
+    if (
+      Number.isFinite(x) &&
+      Number.isFinite(y) &&
+      Number.isFinite(width) &&
+      Number.isFinite(height) &&
+      width >= 0 &&
+      height >= 0
+    ) {
+      return { x, y, width, height };
+    }
+  }
+  return undefined;
+}
+
+function parseHarmonyUitestNode(raw: unknown): RawParsedNode | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const rec = raw as Record<string, unknown>;
+  const attrs =
+    rec.attributes && typeof rec.attributes === "object" && !Array.isArray(rec.attributes)
+      ? (rec.attributes as Record<string, unknown>)
+      : rec;
+
+  const rawType =
+    (typeof attrs.type === "string" && attrs.type.trim()) ||
+    (typeof rec.type === "string" && rec.type.trim()) ||
+    "view";
+  const role = normalizeHarmonyRole(rawType);
+
+  const idStr =
+    (typeof attrs.id === "string" && attrs.id.trim()) ||
+    (typeof attrs.key === "string" && attrs.key.trim()) ||
+    undefined;
+  const accessibilityId =
+    typeof attrs.accessibilityId === "string" && attrs.accessibilityId.trim()
+      ? attrs.accessibilityId.trim()
+      : undefined;
+  const text =
+    typeof attrs.text === "string" && attrs.text.length > 0 ? attrs.text : undefined;
+  const description =
+    (typeof attrs.description === "string" && attrs.description.trim()) ||
+    (typeof attrs.accessibilityText === "string" && attrs.accessibilityText.trim()) ||
+    undefined;
+  const hint = typeof attrs.hint === "string" && attrs.hint.trim() ? attrs.hint.trim() : undefined;
+  const inputType = typeof attrs.inputType === "string" ? attrs.inputType.trim() : "";
+
+  const isTextInputLike =
+    role === "text_field" ||
+    role === "secure_text_field" ||
+    role === "search_field" ||
+    parseBoolAttr(attrs.editable) === true;
+
+  const hintHaystack = [idStr, accessibilityId, description, hint]
+    .filter((v): v is string => typeof v === "string" && v.length > 0)
+    .join(" ");
+
+  const isPassword =
+    parseBoolAttr(attrs.password) === true ||
+    parseBoolAttr(attrs.isPassword) === true ||
+    role === "secure_text_field" ||
+    /password|secure/i.test(inputType) ||
+    (isTextInputLike && HARMONY_PASSWORD_HINT_RE.test(hintHaystack));
+
+  const clickable = parseBoolAttr(attrs.clickable);
+  const scrollable = parseBoolAttr(attrs.scrollable);
+  const enabled = parseBoolAttr(attrs.enabled);
+  const focused = parseBoolAttr(attrs.focused);
+  const selected = parseBoolAttr(attrs.selected);
+  const checked = parseBoolAttr(attrs.checked);
+  const editable = parseBoolAttr(attrs.editable) ?? (isTextInputLike || isPassword ? true : undefined);
+  const bounds = parseHarmonyBounds(attrs.bounds ?? attrs.origBounds);
+
+  const children: RawParsedNode[] = [];
+  if (Array.isArray(rec.children)) {
+    for (const child of rec.children) {
+      const parsedChild = parseHarmonyUitestNode(child);
+      if (parsedChild) children.push(parsedChild);
+    }
+  }
+
+  const node: RawParsedNode = {
+    role: isPassword && role === "text_field" ? "secure_text_field" : role,
+    ...(idStr ? { resourceId: idStr } : {}),
+    ...(accessibilityId ? { accessibilityId } : {}),
+    ...(text !== undefined ? { text } : {}),
+    ...(description !== undefined ? { contentDesc: description } : {}),
+    ...(bounds ? { bounds } : {}),
+    ...(clickable !== undefined ? { clickable } : {}),
+    ...(editable !== undefined ? { editable } : {}),
+    ...(scrollable !== undefined ? { scrollable } : {}),
+    ...(enabled !== undefined ? { enabled } : {}),
+    ...(focused !== undefined ? { focused } : {}),
+    ...(selected !== undefined ? { selected } : {}),
+    ...(checked !== undefined ? { checked } : {}),
+    ...(isPassword ? { isPassword: true } : {}),
+    children,
+  };
+  node.interactive = isInteractiveNode(node);
+  return node;
+}
+
 function parseBoolAttr(val: unknown): boolean | undefined {
   if (typeof val === "boolean") return val;
   if (typeof val === "string") {
@@ -583,6 +754,40 @@ export function parseIosWdaOrIdbTree(
     }
   } else {
     const parsed = parseGenericJsonNode(raw);
+    if (parsed) roots.push(parsed);
+  }
+  return finalizeTree(roots, opts);
+}
+
+/**
+ * Pure-TS parser normalizing HarmonyOS / OpenHarmony `uitest dumpLayout` JSON trees
+ * into unified `MobileCuaElementNode[]` with `@mN` refs and unconditional password redaction
+ * (`[REDACTED_PASSWORD]`).
+ */
+export function parseHarmonyUitestLayoutJson(
+  raw: string | unknown,
+  opts: MobileCuaParseOptions = {},
+): MobileCuaParsedTree {
+  let payload: unknown = raw;
+  if (typeof payload === "string") {
+    const trimmed = payload.trim();
+    if (!trimmed) {
+      return { tree: [], redactedPasswordCount: 0, nodeCount: 0 };
+    }
+    try {
+      payload = JSON.parse(trimmed) as unknown;
+    } catch {
+      return { tree: [], redactedPasswordCount: 0, nodeCount: 0 };
+    }
+  }
+  const roots: RawParsedNode[] = [];
+  if (Array.isArray(payload)) {
+    for (const item of payload) {
+      const parsed = parseHarmonyUitestNode(item);
+      if (parsed) roots.push(parsed);
+    }
+  } else {
+    const parsed = parseHarmonyUitestNode(payload);
     if (parsed) roots.push(parsed);
   }
   return finalizeTree(roots, opts);

@@ -17,11 +17,15 @@ import {
   MOBILE_CUA_PASSWORD_REDACTED,
   MobileCuaActionParamsSchema,
   MobileCuaCapabilitiesSchema,
+  MobileCuaDeviceInfoSchema,
+  MobileCuaDriverKindSchema,
   MobileCuaErrorCodeSchema,
   MobileCuaFlowAssertionSchema,
   MobileCuaFlowLocatorSchema,
+  MobileCuaFlowPlatformSchema,
   MobileCuaFlowSchema,
   MobileCuaFlowStepOpSchema,
+  MobileCuaPlatformSchema,
   MobileCuaPointSchema,
   MobileCuaPolicySchema,
   MobileCuaScriptParamsSchema,
@@ -410,5 +414,69 @@ describe("Mobile CUA PR-1 Protocol Contracts", () => {
     }
     expect(classifyToolCategory("nous_mobile_flow")).toBe("mobile");
     expect(isToolCallMutating({ name: "nous_mobile_flow" })).toBe(true);
+  });
+
+  it("supports HarmonyOS platform, harmony_hdc driver, and backward-compatible capability defaults", () => {
+    expect(MobileCuaPlatformSchema.parse("harmony")).toBe("harmony");
+    expect(MobileCuaFlowPlatformSchema.parse("harmony")).toBe("harmony");
+    expect(MobileCuaDriverKindSchema.parse("harmony_hdc")).toBe("harmony_hdc");
+
+    // Backward-compatible parsing when persisted/wire capabilities omit harmonyAvailable & hdcAvailable
+    const legacyCaps = MobileCuaCapabilitiesSchema.parse({
+      available: true,
+      androidAvailable: true,
+      iosAvailable: false,
+      adbWireAvailable: true,
+      simctlAvailable: false,
+      devicectlAvailable: false,
+      idbAvailable: false,
+    });
+    expect(legacyCaps.harmonyAvailable).toBe(false);
+    expect(legacyCaps.hdcAvailable).toBe(false);
+
+    // Explicit HarmonyOS capabilities
+    const harmonyCaps = MobileCuaCapabilitiesSchema.parse({
+      available: true,
+      androidAvailable: false,
+      iosAvailable: false,
+      harmonyAvailable: true,
+      adbWireAvailable: false,
+      simctlAvailable: false,
+      devicectlAvailable: false,
+      idbAvailable: false,
+      hdcAvailable: true,
+    });
+    expect(harmonyCaps.harmonyAvailable).toBe(true);
+    expect(harmonyCaps.hdcAvailable).toBe(true);
+
+    // HarmonyOS device & flow schemas
+    const dev = MobileCuaDeviceInfoSchema.parse({
+      deviceId: "127.0.0.1:5555",
+      name: "Mate 70 Emulator",
+      platform: "harmony",
+      kind: "emulator",
+      state: "online",
+      driver: "harmony_hdc",
+    });
+    expect(dev.platform).toBe("harmony");
+    expect(dev.driver).toBe("harmony_hdc");
+
+    expect(
+      RpcMethodSchemas["mobile.devices"].parse({ platform: "harmony" }),
+    ).toEqual({ platform: "harmony", includeOffline: false });
+
+    const harmonyFlow = MobileCuaFlowSchema.parse({
+      slug: "harmony-smoke",
+      title: "HarmonyOS Smoke Flow",
+      platform: "harmony",
+      steps: [
+        {
+          id: "s1",
+          op: "tap",
+          locators: [{ strategy: "resource_id", resourceId: "btn_confirm" }],
+        },
+      ],
+    });
+    expect(harmonyFlow.platform).toBe("harmony");
   });
 });
