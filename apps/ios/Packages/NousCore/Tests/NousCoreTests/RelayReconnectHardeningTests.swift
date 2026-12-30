@@ -974,4 +974,132 @@ final class RelayReconnectHardeningTests: XCTestCase {
         XCTAssertTrue(calls[3].body.contains("\"effort\":\"high\""), "Expected explicit effort to be serialized, got: \(calls[3].body)")
         await engine.stop()
     }
+
+    // MARK: - 6. History Pagination Error Recovery & Consecutive Page Loads
+
+    @MainActor
+    func testHistoryPaginationSetsAndClearsLastHistoryLoadErrorAcrossRetriesAndSessionSwitch() async throws {
+        let (hub, _, peerIdentity) = makeTestHub(directUrls: [])
+        let transport = RecordingSharedTransport(kind: .e2eeRelay)
+        var beforeSeqAttempts = 0
+
+        transport.requestHandler = { _, path, _ in
+            if path.contains("/sessions/sess_other/events") {
+                return HubHttpResponse(
+                    status: 200,
+                    headers: [:],
+                    body: Data("""
+                    {
+                      "events": [
+                        { "seq": 1, "sessionId": "sess_other", "turnIndex": 1, "generation": 1, "kind": "user_msg", "payload": {"text": "Other"}, "createdAt": 500 }
+                      ],
+                      "hasMore": false
+                    }
+                    """.utf8)
+                )
+            }
+            if path.contains("beforeSeq=20") {
+                beforeSeqAttempts += 1
+                if beforeSeqAttempts == 1 {
+                    return HubHttpResponse(status: 503, headers: [:], body: Data("{\"error\":\"upstream timeout\"}".utf8))
+                }
+                return HubHttpResponse(
+                    status: 200,
+                    headers: [:],
+                    body: Data("""
+                    {
+                      "events": [
+                        { "seq": 10, "sessionId": "sess_hist", "turnIndex": 3, "generation": 1, "kind": "user_msg", "payload": {"text": "Turn 3"}, "createdAt": 130 },
+                        { "seq": 11, "sessionId": "sess_hist", "turnIndex": 3, "generation": 1, "kind": "assistant_final", "payload": {"text": "Reply 3"}, "createdAt": 135 },
+                        { "seq": 12, "sessionId": "sess_hist", "turnIndex": 4, "generation": 1, "kind": "user_msg", "payload": {"text": "Turn 4"}, "createdAt": 140 },
+                        { "seq": 13, "sessionId": "sess_hist", "turnIndex": 4, "generation": 1, "kind": "assistant_final", "payload": {"text": "Reply 4"}, "createdAt": 145 }
+                      ],
+                      "hasMore": true
+                    }
+                    """.utf8)
+                )
+            }
+            if path.contains("beforeSeq=10") {
+                return HubHttpResponse(
+                    status: 200,
+                    headers: [:],
+                    body: Data("""
+                    {
+                      "events": [
+                        { "seq": 1, "sessionId": "sess_hist", "turnIndex": 1, "generation": 1, "kind": "user_msg", "payload": {"text": "Turn 1"}, "createdAt": 100 },
+                        { "seq": 2, "sessionId": "sess_hist", "turnIndex": 1, "generation": 1, "kind": "assistant_final", "payload": {"text": "Reply 1"}, "createdAt": 105 },
+                        { "seq": 3, "sessionId": "sess_hist", "turnIndex": 2, "generation": 1, "kind": "user_msg", "payload": {"text": "Turn 2"}, "createdAt": 110 },
+                        { "seq": 4, "sessionId": "sess_hist", "turnIndex": 2, "generation": 1, "kind": "assistant_final", "payload": {"text": "Reply 2"}, "createdAt": 115 }
+                      ],
+                      "hasMore": false
+                    }
+                    """.utf8)
+                )
+            }
+            // Initial openSession returns >= 8 visible turns starting at seq 20 so auto-backfill does not run
+            var initialEvents: [String] = []
+            for idx in 0..<8 {
+                let turn = 5 + idx
+                let uSeq = 20 + idx * 2
+                let aSeq = uSeq + 1
+                initialEvents.append(
+                    "{ \"seq\": \(uSeq), \"sessionId\": \"sess_hist\", \"turnIndex\": \(turn), \"generation\": 1, \"kind\": \"user_msg\", \"payload\": {\"text\": \"Turn \(turn)\"}, \"createdAt\": \(200 + idx * 10) }"
+                )
+                initialEvents.append(
+                    "{ \"seq\": \(aSeq), \"sessionId\": \"sess_hist\", \"turnIndex\": \(turn), \"generation\": 1, \"kind\": \"assistant_final\", \"payload\": {\"text\": \"Reply \(turn)\"}, \"createdAt\": \(205 + idx * 10) }"
+                )
+            }
+            return HubHttpResponse(
+                status: 200,
+                headers: [:],
+                body: Data("{ \"events\": [\(initialEvents.joined(separator: ","))], \"hasMore\": true }".utf8)
+            )
+        }
+
+        let router = SmartRouter(
+            hub: hub,
+            deviceToken: "tok",
+            identity: peerIdentity,
+            enablePathMonitor: false,
+            relayFactory: { _, _, _, _ in transport }
+        )
+        let engine = SyncEngine(
+            hub: hub,
+            router: router,
+            cacheStore: EncryptedCacheStore(keychain: KeychainStore(backing: InMemoryKeychainBacking()))
+        )
+        let store = MultiHubStore(
+            keychain: KeychainStore(backing: InMemoryKeychainBacking()),
+            userDefaults: UserDefaults(suiteName: "org.nous.test.\(UUID().uuidString)") ?? .standard
+        )
+        store.activeEngine = engine
+
+        await store.openSession("sess_hist")
+        XCTAssertTrue(store.hasMoreSessionEvents)
+        XCTAssertEqual(store.earliestLoadedSeq, 20)
+        XCTAssertNil(store.lastHistoryLoadError)
+
+        // First pagination attempt fails -> sets lastHistoryLoadError while preserving hasMoreSessionEvents
+        await store.loadEarlierSessionEvents(sessionId: "sess_hist")
+        XCTAssertNotNil(store.lastHistoryLoadError, "Failed history load should populate lastHistoryLoadError for inline retry pill")
+        XCTAssertTrue(store.hasMoreSessionEvents, "Failed history load must keep hasMoreSessionEvents = true so user can retry")
+        XCTAssertEqual(store.earliestLoadedSeq, 20)
+
+        // Second attempt succeeds -> clears lastHistoryLoadError and prepends page 1
+        await store.loadEarlierSessionEvents(sessionId: "sess_hist")
+        XCTAssertNil(store.lastHistoryLoadError, "Successful retry must clear lastHistoryLoadError")
+        XCTAssertEqual(store.earliestLoadedSeq, 10)
+        XCTAssertTrue(store.hasMoreSessionEvents)
+
+        // Third consecutive attempt loads final page cleanly
+        await store.loadEarlierSessionEvents(sessionId: "sess_hist")
+        XCTAssertNil(store.lastHistoryLoadError)
+        XCTAssertEqual(store.earliestLoadedSeq, 1)
+        XCTAssertFalse(store.hasMoreSessionEvents)
+
+        // Switching sessions clears any history error state
+        await store.openSession("sess_other")
+        XCTAssertNil(store.lastHistoryLoadError)
+        await engine.stop()
+    }
 }

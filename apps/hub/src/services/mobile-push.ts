@@ -83,10 +83,16 @@ export interface ApnsPushProvider {
 
 export interface MobilePushServiceOptions {
   fetchImpl?: typeof fetch;
+  /** Optional direct `fetch` fallback used when `proxyUrl` fails with a transient proxy/TLS transport error. */
+  directFetchImpl?: typeof fetch;
   apnsProvider?: ApnsPushProvider;
   /** Optional outbound HTTP/HTTPS proxy URL (e.g. `hub.relay.proxyUrl`) for Bark & Webhook push delivery. */
   proxyUrl?: string;
   timeoutMs?: number;
+  /** Backoff delays (ms) between transient retry attempts (default: `[250, 600]`, up to 2 retries). */
+  retryDelaysMs?: readonly number[];
+  /** Optional injectable sleep helper for deterministic retry tests. */
+  sleepImpl?: (ms: number) => Promise<void>;
   /** Max concurrent in-flight outbound pushes per device channel (default: 4). */
   maxConcurrentPerChannel?: number;
   /** Sliding burst window (ms) for coalescing `anomaly_critical` bursts per channel (default: 10000; 0 disables). */
@@ -255,6 +261,74 @@ function buildProxyAuthHeader(parsedProxy: URL): string | null {
   if (!parsedProxy.username && !parsedProxy.password) return null;
   const creds = `${decodeURIComponent(parsedProxy.username)}:${decodeURIComponent(parsedProxy.password)}`;
   return `Basic ${Buffer.from(creds, "utf8").toString("base64")}`;
+}
+
+const TRANSIENT_PUSH_ERROR_CODES = new Set([
+  "ECONNRESET",
+  "EPIPE",
+  "ETIMEDOUT",
+  "ECONNREFUSED",
+  "ECONNABORTED",
+  "EAI_AGAIN",
+  "ENETUNREACH",
+  "EHOSTUNREACH",
+  "UND_ERR_SOCKET",
+  "UND_ERR_CONNECT_TIMEOUT",
+  "UND_ERR_HEADERS_TIMEOUT",
+  "UND_ERR_BODY_TIMEOUT",
+]);
+
+const TRANSIENT_PUSH_MESSAGE_PATTERNS: readonly RegExp[] = [
+  /PROXY_CONNECT_CLOSED_EARLY/i,
+  /PROXY_TLS_CLOSED_BEFORE_HANDSHAKE/i,
+  /PROXY_REQUEST_ABORTED/i,
+  /PROXY_RESPONSE_CLOSED_EARLY/i,
+  /PROXY_CONNECT_FAILED/i,
+  /before secure tls connection was established/i,
+  /network socket disconnected/i,
+  /socket hang up/i,
+  /fetch failed/i,
+  /\b(ECONNRESET|EPIPE|ETIMEDOUT|ECONNREFUSED|ECONNABORTED)\b/i,
+  /\b(aborted|timed out|timeout)\b/i,
+];
+
+/**
+ * Classifies whether a thrown push transport error represents a transient network/proxy/TLS
+ * failure eligible for bounded retry and (when using a proxy) direct-connection fallback.
+ * Never classifies SSRF/guardrail rejections or non-transient application errors as retryable.
+ */
+export function isTransientPushTransportError(err: unknown): boolean {
+  if (!err || err instanceof GuardrailError) return false;
+  let current: unknown = err;
+  for (let depth = 0; depth < 4 && current && typeof current === "object"; depth += 1) {
+    if (current instanceof GuardrailError) return false;
+    const rec = current as { code?: unknown; name?: unknown; message?: unknown; cause?: unknown };
+    if (typeof rec.code === "string" && TRANSIENT_PUSH_ERROR_CODES.has(rec.code.toUpperCase())) {
+      return true;
+    }
+    if (rec.name === "AbortError" || rec.name === "TimeoutError") {
+      return true;
+    }
+    if (typeof rec.message === "string") {
+      for (const pattern of TRANSIENT_PUSH_MESSAGE_PATTERNS) {
+        if (pattern.test(rec.message)) return true;
+      }
+    }
+    current = rec.cause;
+  }
+  if (typeof err === "string") {
+    return TRANSIENT_PUSH_MESSAGE_PATTERNS.some((pattern) => pattern.test(err));
+  }
+  return false;
+}
+
+function stripConnectionHeader(headers: Record<string, string>): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(headers)) {
+    if (k.toLowerCase() === "connection") continue;
+    out[k] = v;
+  }
+  return out;
 }
 
 const noopSocketError = (): void => {
@@ -438,8 +512,9 @@ export function createProxyAwarePushFetch(
 
     if (target.protocol === "http:") {
       const reqHeaders: Record<string, string> = {
-        ...headers,
+        ...stripConnectionHeader(headers),
         host: target.host,
+        connection: "close",
         ...(proxyAuth ? { "proxy-authorization": proxyAuth } : {}),
       };
       return await new Promise<Response>((resolve, reject) => {
@@ -456,6 +531,7 @@ export function createProxyAwarePushFetch(
             method,
             path: target.href,
             headers: reqHeaders,
+            agent: false,
             ...(parsedProxy.protocol === "https:" && fetchOpts.rejectUnauthorized !== undefined
               ? { rejectUnauthorized: fetchOpts.rejectUnauthorized }
               : {}),
@@ -463,6 +539,11 @@ export function createProxyAwarePushFetch(
           (res) => {
             const chunks: Buffer[] = [];
             res.on("error", (err) => fail(err));
+            res.on("close", () => {
+              if (!settled) {
+                fail(new Error("PROXY_RESPONSE_CLOSED_EARLY"));
+              }
+            });
             res.on("data", (chunk: Buffer | string) => {
               chunks.push(typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk);
             });
@@ -470,6 +551,8 @@ export function createProxyAwarePushFetch(
               if (settled) return;
               settled = true;
               signal?.removeEventListener("abort", onAbort);
+              req.on("error", noopSocketError);
+              const bodyBuffer = Buffer.concat(chunks);
               const outHeaders = new Headers();
               for (const [k, v] of Object.entries(res.headers)) {
                 if (Array.isArray(v)) {
@@ -478,8 +561,9 @@ export function createProxyAwarePushFetch(
                   outHeaders.set(k, v);
                 }
               }
+              req.socket?.destroy();
               resolve(
-                new Response(Buffer.concat(chunks), {
+                new Response(bodyBuffer, {
                   status: res.statusCode ?? 502,
                   statusText: res.statusMessage ?? "",
                   headers: outHeaders,
@@ -596,8 +680,9 @@ export function createProxyAwarePushFetch(
               method,
               path: `${target.pathname}${target.search}`,
               headers: {
-                ...headers,
+                ...stripConnectionHeader(headers),
                 host: target.host,
+                connection: "close",
               },
               createConnection: () => activeTlsSocket,
               agent: false,
@@ -605,6 +690,11 @@ export function createProxyAwarePushFetch(
             (res) => {
               const chunks: Buffer[] = [];
               res.on("error", onError);
+              res.on("close", () => {
+                if (!settled) {
+                  fail(new Error("PROXY_RESPONSE_CLOSED_EARLY"));
+                }
+              });
               res.on("data", (chunk: Buffer | string) => {
                 chunks.push(typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk);
               });
@@ -613,6 +703,7 @@ export function createProxyAwarePushFetch(
                 settled = true;
                 signal?.removeEventListener("abort", onAbort);
                 attachTeardownSinks();
+                const bodyBuffer = Buffer.concat(chunks);
                 const outHeaders = new Headers();
                 for (const [k, v] of Object.entries(res.headers)) {
                   if (Array.isArray(v)) {
@@ -621,8 +712,10 @@ export function createProxyAwarePushFetch(
                     outHeaders.set(k, v);
                   }
                 }
+                tlsSocket?.destroy();
+                tunnelSocket.destroy();
                 resolve(
-                  new Response(Buffer.concat(chunks), {
+                  new Response(bodyBuffer, {
                     status: res.statusCode ?? 502,
                     statusText: res.statusMessage ?? "",
                     headers: outHeaders,
@@ -646,6 +739,7 @@ const DEFAULT_MAX_CONCURRENT_PUSHES_PER_CHANNEL = 4;
 const DEFAULT_ANOMALY_BURST_WINDOW_MS = 10_000;
 const DEFAULT_ANOMALY_BURST_MAX_PER_WINDOW = 5;
 const DEFAULT_ANOMALY_COALESCE_DELAY_MS = 200;
+const DEFAULT_PUSH_RETRY_DELAYS_MS: readonly number[] = [250, 600];
 
 interface ChannelPushQueue {
   active: number;
@@ -671,8 +765,12 @@ interface ChannelAnomalyBurstState {
  */
 export class MobilePushService {
   private readonly fetchImpl: typeof fetch;
+  private readonly directFetchImpl?: typeof fetch;
+  private readonly hasProxy: boolean;
   private readonly apnsProvider?: ApnsPushProvider;
   private readonly timeoutMs: number;
+  private readonly retryDelaysMs: readonly number[];
+  private readonly sleepImpl: (ms: number) => Promise<void>;
   private readonly maxConcurrentPerChannel: number;
   private readonly anomalyBurstWindowMs: number;
   private readonly anomalyBurstMaxPerWindow: number;
@@ -688,10 +786,24 @@ export class MobilePushService {
     opts: MobilePushServiceOptions = {},
   ) {
     const trimmedProxy = opts.proxyUrl?.trim();
+    this.hasProxy = Boolean(trimmedProxy);
     this.fetchImpl =
       opts.fetchImpl ?? (trimmedProxy ? createProxyAwarePushFetch(trimmedProxy) : fetch);
+    this.directFetchImpl = opts.directFetchImpl ?? (this.hasProxy ? fetch : undefined);
     this.apnsProvider = opts.apnsProvider;
     this.timeoutMs = Math.max(500, opts.timeoutMs ?? 8_000);
+    this.retryDelaysMs = opts.retryDelaysMs
+      ? opts.retryDelaysMs.slice(0, 2).map((ms) => Math.max(0, Math.trunc(ms)))
+      : DEFAULT_PUSH_RETRY_DELAYS_MS;
+    this.sleepImpl =
+      opts.sleepImpl ??
+      ((ms: number) =>
+        ms <= 0
+          ? Promise.resolve()
+          : new Promise<void>((resolve) => {
+              const t = setTimeout(resolve, ms);
+              t.unref?.();
+            }));
     this.maxConcurrentPerChannel = Math.max(
       1,
       Math.trunc(opts.maxConcurrentPerChannel ?? DEFAULT_MAX_CONCURRENT_PUSHES_PER_CHANNEL),
@@ -1181,6 +1293,53 @@ export class MobilePushService {
     }
   }
 
+  private async executePushHttpPost(
+    safeUrl: string,
+    headers: Record<string, string>,
+    body: string,
+  ): Promise<Response> {
+    const runSingleAttempt = async (transport: typeof fetch, targetUrl: string): Promise<Response> => {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), this.timeoutMs);
+      timer.unref?.();
+      try {
+        return await transport(targetUrl, {
+          method: "POST",
+          headers,
+          body,
+          signal: controller.signal,
+        });
+      } finally {
+        clearTimeout(timer);
+      }
+    };
+
+    let lastError: unknown = null;
+    for (let attempt = 0; attempt <= this.retryDelaysMs.length; attempt += 1) {
+      try {
+        return await runSingleAttempt(this.fetchImpl, safeUrl);
+      } catch (err) {
+        lastError = err;
+        if (!isTransientPushTransportError(err)) {
+          throw err;
+        }
+        if (attempt < this.retryDelaysMs.length) {
+          await this.sleepImpl(this.retryDelaysMs[attempt]!);
+        }
+      }
+    }
+
+    if (this.hasProxy && this.directFetchImpl) {
+      const verifiedDirectUrl = assertSafeOutboundUrl(safeUrl, {
+        networkBoundary: this.ctx.networkBoundary,
+        label: "Push endpointUrl",
+      });
+      return await runSingleAttempt(this.directFetchImpl, verifiedDirectUrl);
+    }
+
+    throw lastError;
+  }
+
   public async dispatchToChannel(
     channel: DevicePushChannelInternalRecord,
     rawPayload: MobilePushPayload,
@@ -1326,16 +1485,12 @@ export class MobilePushService {
         };
       }
 
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), this.timeoutMs);
-      timer.unref?.();
       try {
-        const res = await this.fetchImpl(pushUrl, {
-          method: "POST",
-          headers: { "content-type": "application/json; charset=utf-8" },
-          body: JSON.stringify(requestBody),
-          signal: controller.signal,
-        });
+        const res = await this.executePushHttpPost(
+          pushUrl,
+          { "content-type": "application/json; charset=utf-8" },
+          JSON.stringify(requestBody),
+        );
         return {
           ok: res.ok,
           provider: "bark",
@@ -1352,8 +1507,6 @@ export class MobilePushService {
           deepLinkUrl,
           error: err instanceof Error ? err.message : String(err),
         };
-      } finally {
-        clearTimeout(timer);
       }
     }
 
@@ -1407,16 +1560,8 @@ export class MobilePushService {
       headers["x-nous-signature"] = `sha256=${sig}`;
     }
 
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), this.timeoutMs);
-    timer.unref?.();
     try {
-      const res = await this.fetchImpl(safeWebhookEndpoint, {
-        method: "POST",
-        headers,
-        body: webhookBody,
-        signal: controller.signal,
-      });
+      const res = await this.executePushHttpPost(safeWebhookEndpoint, headers, webhookBody);
       return {
         ok: res.ok,
         provider: "webhook",
@@ -1431,8 +1576,6 @@ export class MobilePushService {
         deepLinkUrl,
         error: err instanceof Error ? err.message : String(err),
       };
-    } finally {
-      clearTimeout(timer);
     }
   }
 }

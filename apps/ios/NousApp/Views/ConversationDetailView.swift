@@ -1112,7 +1112,11 @@ struct ConversationDetailView: View {
             }
             return cachedTimeline.items.first?.id
         }()
-        scrollController.pendingPrependAnchorId = anchorId
+        let beforeEventCount = store.activeSessionEvents.count
+        let beforeEarliestSeq = store.earliestLoadedSeq
+        let beforeChapterCount = store.priorChapters.count
+        let beforeChapterEventCount = store.priorChapters.reduce(0) { $0 + $1.events.count }
+        let token = scrollController.beginPrependCapture(anchorId: anchorId)
 
         Task { @MainActor in
             if let chapter = earliestChapterWithMore {
@@ -1123,16 +1127,53 @@ struct ConversationDetailView: View {
                 await store.loadPreviousRolloverChapter(for: sessionId)
             }
 
-            // On iOS 17 fallback (without iOS 18 ScrollPosition contentHeight delta restore),
-            // restore viewport anchor with animations disabled.
-            if #unavailable(iOS 18.0), let anchorId {
-                var txn = Transaction()
-                txn.disablesAnimations = true
-                withTransaction(txn) {
-                    proxy.scrollTo(anchorId, anchor: .top)
+            let didAddOlderItems =
+                store.activeSessionEvents.count > beforeEventCount
+                || (beforeEarliestSeq != nil && store.earliestLoadedSeq != nil && store.earliestLoadedSeq! < beforeEarliestSeq!)
+                || store.priorChapters.count > beforeChapterCount
+                || store.priorChapters.reduce(0) { $0 + $1.events.count } > beforeChapterEventCount
+
+            guard scrollController.prependToken == token else { return }
+
+            if didAddOlderItems {
+                rebuildTimelineCache()
+                rebuildFindMatchCache()
+
+                let canRestoreNearTop =
+                    scrollController.currentOffsetY < 320
+                    && !scrollController.isUserScrollingDown
+                    && !scrollController.isPinnedToBottom
+
+                if canRestoreNearTop {
+                    if let anchorId {
+                        // Deterministic view-ID anchor restore with animations disabled so LazyVStack
+                        // stays materialized around anchorId and can never overshoot or blank out.
+                        await Task.yield()
+                        guard scrollController.prependToken == token,
+                              scrollController.currentOffsetY < 320,
+                              !scrollController.isUserScrollingDown,
+                              !scrollController.isPinnedToBottom else {
+                            scrollController.cancelPrependRestore()
+                            return
+                        }
+                        scrollController.cancelPrependRestore()
+                        var txn = Transaction()
+                        txn.disablesAnimations = true
+                        withTransaction(txn) {
+                            proxy.scrollTo(anchorId, anchor: .top)
+                        }
+                    } else if scrollController.heightBeforePrepend != nil {
+                        scrollController.prependReadyForRestore = true
+                        scrollController.pendingPrependAnchorId = nil
+                    } else {
+                        scrollController.cancelPrependRestore()
+                    }
+                } else {
+                    scrollController.cancelPrependRestore()
                 }
+            } else {
+                scrollController.cancelPrependRestore()
             }
-            scrollController.pendingPrependAnchorId = nil
         }
     }
 
@@ -1150,6 +1191,30 @@ struct ConversationDetailView: View {
                     ) {
                         triggerLoadEarlierHistory(proxy: proxy, isManualTap: false)
                     })
+
+                if store.lastHistoryLoadError != nil && !isLoadingMoreHistory {
+                    HStack {
+                        Spacer()
+                        Button {
+                            triggerLoadEarlierHistory(proxy: proxy, isManualTap: true)
+                        } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: "arrow.clockwise")
+                                    .font(.caption2.weight(.semibold))
+                                Text(L10n.t("Load failed · Tap to retry", "加载失败 · 点击重试"))
+                                    .font(.caption.weight(.semibold))
+                                    .lineLimit(1)
+                            }
+                            .foregroundStyle(NousTheme.danger)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 7)
+                            .background(NousTheme.danger.opacity(0.12), in: Capsule())
+                        }
+                        .buttonStyle(CalmPressButtonStyle())
+                        .accessibilityIdentifier("conversation-history-retry-button")
+                        Spacer()
+                    }
+                }
 
                 HStack {
                     Spacer()

@@ -226,17 +226,19 @@ struct SessionsListView: View {
         .navigationBarTitleDisplayMode(.inline)
         .accessibilityIdentifier("sessions-list")
         .toolbar {
-            ToolbarItem(placement: useInlineNavigationDestination ? .topBarLeading : .topBarTrailing) {
-                Button {
-                    Haptics.light()
-                    showNewSessionSheet = true
-                } label: {
-                    Image(systemName: "square.and.pencil")
-                        .font(.body.weight(.semibold))
-                        .foregroundStyle(NousTheme.accent)
+            if !useInlineNavigationDestination {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        Haptics.light()
+                        showNewSessionSheet = true
+                    } label: {
+                        Image(systemName: "square.and.pencil")
+                            .font(.body.weight(.semibold))
+                            .foregroundStyle(NousTheme.accent)
+                    }
+                    .accessibilityLabel(L10n.t("New Session", "新建会话"))
+                    .accessibilityIdentifier("sessions-new-button")
                 }
-                .accessibilityLabel(L10n.t("New Session", "新建会话"))
-                .accessibilityIdentifier("sessions-new-button")
             }
         }
         .searchable(
@@ -626,8 +628,8 @@ struct SessionsListView: View {
                     Text(
                         useInlineNavigationDestination
                             ? L10n.t(
-                                "Tap the compose button in the top-left corner to start a new session with any Bot, or use Voice Dispatch.",
-                                "点击左上角编辑按钮发起新会话，或使用语音派单快速启动任务。"
+                                "Tap the compose button in the bottom-right corner to start a new session with any Bot, or use Voice Dispatch.",
+                                "点击右下角快捷按钮发起新会话，或使用语音派单快速启动任务。"
                             )
                             : L10n.t(
                                 "Tap the compose button above to start a new session with any Bot, or use Voice Dispatch.",

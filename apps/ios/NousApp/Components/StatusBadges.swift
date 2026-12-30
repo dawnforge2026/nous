@@ -148,16 +148,23 @@ struct TransportBadgePill: View {
                 .font(.caption2)
             Text(L10n.connectionBadge(status.badge))
                 .font(.caption2.weight(.semibold))
+                .lineLimit(1)
             if let rtt = status.rttMs {
                 Text("· \(rtt)ms")
                     .font(.caption2.monospacedDigit())
                     .opacity(0.85)
+                    .lineLimit(1)
             }
         }
+        .lineLimit(1)
         .foregroundStyle(color)
         .padding(.horizontal, 8)
         .padding(.vertical, 3)
         .background(color.opacity(0.13), in: Capsule())
+        .fixedSize(horizontal: true, vertical: false)
+        .layoutPriority(1)
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("transport-badge-pill")
     }
 }
 
@@ -185,10 +192,14 @@ struct NetworkBoundaryBadge: View {
     var body: some View {
         Label(L10n.networkBoundary(boundary), systemImage: icon)
             .font(.caption2.weight(.medium))
+            .lineLimit(1)
             .foregroundStyle(color)
             .padding(.horizontal, 8)
             .padding(.vertical, 3)
             .background(color.opacity(0.12), in: Capsule())
+            .fixedSize(horizontal: true, vertical: false)
+            .layoutPriority(1)
+            .accessibilityIdentifier("network-boundary-badge")
     }
 }
 

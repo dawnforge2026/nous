@@ -69,7 +69,7 @@ struct RootCockpitView: View {
                                 activeSheet = .voice(preferredBot: nil, initialBotQuery: nil)
                             }
                         )
-                            .toolbar { topCockpitToolbar }
+                            .toolbar { topCockpitToolbar(includeVoiceButton: false) }
                             .hubDrainRibbonInset(store: store) {
                                 presentSheetSafely(.settings(initialRoute: .hubMaintenance))
                             }
@@ -83,7 +83,7 @@ struct RootCockpitView: View {
 
                     NavigationStack {
                         NeedsYouView(store: store)
-                            .toolbar { topCockpitToolbar }
+                            .toolbar { topCockpitToolbar(includeVoiceButton: true) }
                             .hubDrainRibbonInset(store: store) {
                                 presentSheetSafely(.settings(initialRoute: .hubMaintenance))
                             }
@@ -104,7 +104,7 @@ struct RootCockpitView: View {
                                 activeSheet = .voice(preferredBot: bot, initialBotQuery: nil)
                             }
                         )
-                        .toolbar { topCockpitToolbar }
+                        .toolbar { topCockpitToolbar(includeVoiceButton: true) }
                         .hubDrainRibbonInset(store: store) {
                             presentSheetSafely(.settings(initialRoute: .hubMaintenance))
                         }
@@ -335,7 +335,7 @@ struct RootCockpitView: View {
     }
 
     @ToolbarContentBuilder
-    private var topCockpitToolbar: some ToolbarContent {
+    private func topCockpitToolbar(includeVoiceButton: Bool) -> some ToolbarContent {
         ToolbarItem(placement: .principal) {
             Button {
                 Haptics.light()
@@ -350,17 +350,19 @@ struct RootCockpitView: View {
             .accessibilityIdentifier("hub-switcher-capsule")
         }
 
-        ToolbarItem(placement: .topBarTrailing) {
-            Button {
-                Haptics.light()
-                activeSheet = .voice(preferredBot: nil, initialBotQuery: nil)
-            } label: {
-                Image(systemName: "mic")
-                    .font(.body.weight(.semibold))
-                    .foregroundStyle(NousTheme.accent)
+        if includeVoiceButton {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button {
+                    Haptics.light()
+                    activeSheet = .voice(preferredBot: nil, initialBotQuery: nil)
+                } label: {
+                    Image(systemName: "mic")
+                        .font(.body.weight(.semibold))
+                        .foregroundStyle(NousTheme.accent)
+                }
+                .accessibilityLabel(L10n.t("Voice Dispatch", "语音派单"))
+                .accessibilityIdentifier("global-voice-dispatch-button")
             }
-            .accessibilityLabel(L10n.t("Voice Dispatch", "语音派单"))
-            .accessibilityIdentifier("global-voice-dispatch-button")
         }
     }
 }

@@ -149,6 +149,7 @@ public final class MultiHubStore: SyncEngineDelegate {
     public private(set) var priorChapters: [LoadedRolloverChapter] = []
     public private(set) var isLoadingPreviousChapter: Bool = false
     public private(set) var isLoadingEarlierChapterEvents: Bool = false
+    public private(set) var lastHistoryLoadError: String? = nil
     /// Backward-compatible forwarding accessors backed by `liveStream`.
     public var streamingText: String { liveStream.streamingText }
     public var streamingThinking: String { liveStream.streamingThinking }
@@ -235,6 +236,7 @@ public final class MultiHubStore: SyncEngineDelegate {
     private let artifactCache = NSCache<NSString, NSData>()
     private let fileRawCache = NSCache<NSString, NSData>()
     private var showcaseEventsBySessionId: [String: [SessionEvent]] = [:]
+    private var showcaseEarlierPagesBySessionId: [String: [[SessionEvent]]] = [:]
     private var showcaseWorkstreamDetailsById: [String: WorkstreamDetail] = [:]
     private var showcaseWorkstreamDocsByKey: [String: WorkstreamDoc] = [:]
     private var showcaseFilePreviewsByPath: [String: FilePreviewResponse] = [:]
@@ -397,6 +399,7 @@ public final class MultiHubStore: SyncEngineDelegate {
         connectionStatus: ConnectionStatus,
         snapshot: CachedHubSnapshot,
         eventsBySessionId: [String: [SessionEvent]],
+        earlierPagesBySessionId: [String: [[SessionEvent]]] = [:],
         cronJobs: [CronJobRecord] = [],
         providerCatalog: [ProviderCatalogEntry] = [],
         pairedDevices: [ClientDeviceRecord] = [],
@@ -425,6 +428,7 @@ public final class MultiHubStore: SyncEngineDelegate {
         self.snapshotRevision &+= 1
         self.liveStream.resetAll()
         self.showcaseEventsBySessionId = eventsBySessionId
+        self.showcaseEarlierPagesBySessionId = earlierPagesBySessionId
         self.showcaseWorkstreamDetailsById = workstreamDetailsById
         self.showcaseWorkstreamDocsByKey = workstreamDocsByKey
         self.showcaseFilePreviewsByPath = filePreviewsByPath
@@ -469,6 +473,7 @@ public final class MultiHubStore: SyncEngineDelegate {
         self.priorChapters = []
         self.liveStream.setActiveStream(sessionId: selectedSessionId, text: streamingText, thinking: streamingThinking)
         self.hasMoreSessionEvents = selectedSessionId != nil
+        self.lastHistoryLoadError = nil
         self.lastErrorMessage = nil
         self.revokedNotice = nil
     }
@@ -768,6 +773,7 @@ public final class MultiHubStore: SyncEngineDelegate {
         activeRolloverChain = nil
         priorChapters = []
         hasMoreSessionEvents = false
+        lastHistoryLoadError = nil
         liveStream.resetAll()
         activeTurnStartedAtMs = nil
         pendingOfflineMutations = []
@@ -1344,6 +1350,7 @@ public final class MultiHubStore: SyncEngineDelegate {
             priorChapters = []
             liveStream.clearStream(for: sessionId, selectedSessionId: selectedSessionId)
             hasMoreSessionEvents = false
+            lastHistoryLoadError = nil
         }
 
         if isShowcaseMode {
@@ -1492,8 +1499,19 @@ public final class MultiHubStore: SyncEngineDelegate {
 
     public func loadEarlierSessionEvents(sessionId: String) async {
         guard !isLoadingEarlierEvents, hasMoreSessionEvents else { return }
+        lastHistoryLoadError = nil
         if isShowcaseMode {
-            hasMoreSessionEvents = false
+            isLoadingEarlierEvents = true
+            defer { isLoadingEarlierEvents = false }
+            if var pages = showcaseEarlierPagesBySessionId[sessionId], !pages.isEmpty {
+                let nextPage = pages.removeFirst()
+                showcaseEarlierPagesBySessionId[sessionId] = pages
+                activeSessionEvents = Self.mergeSessionEvents(existing: activeSessionEvents, incoming: nextPage)
+                earliestLoadedSeq = activeSessionEvents.filter { $0.seq > 0 }.map(\.seq).min()
+                hasMoreSessionEvents = !pages.isEmpty
+            } else {
+                hasMoreSessionEvents = false
+            }
             return
         }
         guard let engine = activeEngine else { return }
@@ -1544,6 +1562,7 @@ public final class MultiHubStore: SyncEngineDelegate {
             }
         } catch {
             guard openSessionEpoch == myEpoch && selectedSessionId == sessionId else { return }
+            lastHistoryLoadError = error.localizedDescription
             lastErrorMessage = error.localizedDescription
         }
     }
@@ -1553,6 +1572,7 @@ public final class MultiHubStore: SyncEngineDelegate {
               let prevGen = nextPreviousChapterGeneration,
               let engine = activeEngine else { return }
         let myEpoch = openSessionEpoch
+        lastHistoryLoadError = nil
         isLoadingPreviousChapter = true
         defer { isLoadingPreviousChapter = false }
         do {
@@ -1576,6 +1596,7 @@ public final class MultiHubStore: SyncEngineDelegate {
             }
         } catch {
             guard openSessionEpoch == myEpoch && selectedSessionId == sessionId else { return }
+            lastHistoryLoadError = error.localizedDescription
             lastErrorMessage = error.localizedDescription
         }
     }
@@ -1591,6 +1612,7 @@ public final class MultiHubStore: SyncEngineDelegate {
         }
         let myEpoch = openSessionEpoch
         let targetSessionId = selectedSessionId
+        lastHistoryLoadError = nil
         isLoadingEarlierChapterEvents = true
         defer { isLoadingEarlierChapterEvents = false }
         let initialVisibleCount = Self.countConversationalVisible(priorChapters[chapterIdx].events)
@@ -1629,6 +1651,7 @@ public final class MultiHubStore: SyncEngineDelegate {
             }
         } catch {
             guard openSessionEpoch == myEpoch && selectedSessionId == targetSessionId else { return }
+            lastHistoryLoadError = error.localizedDescription
             lastErrorMessage = error.localizedDescription
         }
     }

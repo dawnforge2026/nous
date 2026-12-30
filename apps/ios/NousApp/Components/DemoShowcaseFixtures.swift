@@ -87,7 +87,7 @@ enum DemoShowcaseFixtures {
 
         let hubHome = HubProfile(
             id: "hub_studio_main",
-            name: "Studio Hub",
+            name: route == .settings ? "Studio Engineering Production Hub" : "Studio Hub",
             profileName: "home",
             networkBoundary: .lanWithRelay,
             directUrls: ["http://192.168.1.42:8788"],
@@ -973,6 +973,7 @@ enum DemoShowcaseFixtures {
         }
 
         var finalEvents = showcaseEvents
+        var earlierPagesBySessionId: [String: [[SessionEvent]]] = [:]
         if route == .mermaidShowcase {
             let mermaidMd = """
             ## Mermaid 架构与时序图预览
@@ -1073,7 +1074,7 @@ enum DemoShowcaseFixtures {
             ]
         } else if route == .conversationLong {
             var longEvents: [SessionEvent] = []
-            var seqNum = 1
+            var seqNum = 21
             for turn in 1...10 {
                 let userPrompt = "Turn \(turn): Explain subsystem #\(turn) architecture, edge cases, and verification plan in detail."
                 longEvents.append(
@@ -1134,6 +1135,65 @@ enum DemoShowcaseFixtures {
                 seqNum += 1
             }
             finalEvents = longEvents
+            let earlierPage1: [SessionEvent] = [
+                SessionEvent(
+                    seq: 11,
+                    sessionId: showcaseSessionId,
+                    turnIndex: -1,
+                    generation: 1,
+                    kind: "user_msg",
+                    payload: .object(["text": .string("Earlier Page 1: Audit transport handshake reconnects")]),
+                    createdAt: nowMs - 14 * 120_000
+                ),
+                SessionEvent(
+                    seq: 12,
+                    sessionId: showcaseSessionId,
+                    turnIndex: -1,
+                    generation: 1,
+                    kind: "assistant_final",
+                    payload: .object(["finalText": .string("### Earlier History Page 1 Loaded\n\nVerified first prepend page preserves reading anchor cleanly without blanking.")]),
+                    createdAt: nowMs - 14 * 120_000 + 25_000
+                ),
+                SessionEvent(
+                    seq: 13,
+                    sessionId: showcaseSessionId,
+                    turnIndex: 0,
+                    generation: 1,
+                    kind: "user_msg",
+                    payload: .object(["text": .string("Earlier Page 1: Summarize queue replay invariants")]),
+                    createdAt: nowMs - 13 * 120_000
+                ),
+                SessionEvent(
+                    seq: 14,
+                    sessionId: showcaseSessionId,
+                    turnIndex: 0,
+                    generation: 1,
+                    kind: "assistant_final",
+                    payload: .object(["finalText": .string("Offline FIFO queue replay verified with stable idempotency keys.")]),
+                    createdAt: nowMs - 13 * 120_000 + 25_000
+                ),
+            ]
+            let earlierPage2: [SessionEvent] = [
+                SessionEvent(
+                    seq: 1,
+                    sessionId: showcaseSessionId,
+                    turnIndex: -3,
+                    generation: 1,
+                    kind: "user_msg",
+                    payload: .object(["text": .string("Earlier Page 2: Initial architecture kickoff")]),
+                    createdAt: nowMs - 16 * 120_000
+                ),
+                SessionEvent(
+                    seq: 2,
+                    sessionId: showcaseSessionId,
+                    turnIndex: -3,
+                    generation: 1,
+                    kind: "assistant_final",
+                    payload: .object(["finalText": .string("### Earlier History Page 2 Loaded\n\nConsecutive top pagination succeeded without deadlocking.")]),
+                    createdAt: nowMs - 16 * 120_000 + 25_000
+                ),
+            ]
+            earlierPagesBySessionId[showcaseSessionId] = [earlierPage1, earlierPage2]
         } else if route == .conversationError {
             finalEvents.append(
                 SessionEvent(
@@ -1161,7 +1221,9 @@ enum DemoShowcaseFixtures {
 
         let initialConnection: ConnectionStatus = (route == .offline)
             ? ConnectionStatus(badge: .offline)
-            : ConnectionStatus(badge: .directLan, rttMs: 9, endpointDescription: "http://192.168.1.42:8788")
+            : (route == .settings
+                ? ConnectionStatus(badge: .directVpn, rttMs: 14, endpointDescription: "http://100.64.10.22:8788")
+                : ConnectionStatus(badge: .directLan, rttMs: 9, endpointDescription: "http://192.168.1.42:8788"))
 
         let showcaseReaderPlanMd = """
         # Mobile File & Markdown Reader Plan
@@ -1681,6 +1743,7 @@ enum DemoShowcaseFixtures {
             connectionStatus: initialConnection,
             snapshot: snapshot,
             eventsBySessionId: [showcaseSessionId: finalEvents],
+            earlierPagesBySessionId: earlierPagesBySessionId,
             cronJobs: cronJobs,
             providerCatalog: catalog,
             pairedDevices: pairedDevices,
