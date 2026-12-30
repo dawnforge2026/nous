@@ -536,7 +536,36 @@ describe("@nous/node-runtimes P0/P1 security & reliability hardening", () => {
         expect(res.allowRead, `must refuse carve-out for ${badPath}`).toEqual([]);
       }
 
-      // 4. prepareSandboxedCommand writes clean settings JSON with bot cwd carve-out & trimmed allowedDomains when sandbox is available
+      // 4. Symlinks planted inside ~/.nous-profiles/<p>/bots/<bot> targeting secrets, ~/.ssh, profile root,
+      //    homeDir, or a sibling profile MUST be rejected across cwd, allowWriteDirs, and allowReadDirs
+      if (process.platform !== "win32") {
+        const sshDir = join(home, ".ssh");
+        mkdirSync(sshDir, { recursive: true });
+        const linkSecrets = join(botHomeCwd, "link-secrets");
+        const linkSsh = join(botHomeCwd, "link-ssh");
+        const linkProfileRoot = join(botHomeCwd, "link-profile-root");
+        const linkHome = join(botHomeCwd, "link-home");
+        const linkSibling = join(botHomeCwd, "link-sibling");
+        symlinkSync(workSecrets, linkSecrets);
+        symlinkSync(sshDir, linkSsh);
+        symlinkSync(workProfile, linkProfileRoot);
+        symlinkSync(home, linkHome);
+        symlinkSync(siblingBot, linkSibling);
+
+        for (const evilLink of [linkSecrets, linkSsh, linkProfileRoot, linkHome, linkSibling]) {
+          const viaCwd = resolveSandboxFilesystemConfig({ cwd: evilLink, allowWriteDirs: [] }, home);
+          const viaWrite = resolveSandboxFilesystemConfig({ allowWriteDirs: [evilLink] }, home);
+          const viaRead = resolveSandboxFilesystemConfig(
+            { allowWriteDirs: [], allowReadDirs: [evilLink] },
+            home,
+          );
+          expect(viaCwd.allowRead, `cwd symlink blocked: ${evilLink}`).toEqual([]);
+          expect(viaWrite.allowRead, `allowWriteDirs symlink blocked: ${evilLink}`).toEqual([]);
+          expect(viaRead.allowRead, `allowReadDirs symlink blocked: ${evilLink}`).toEqual([]);
+        }
+      }
+
+      // 5. prepareSandboxedCommand writes clean settings JSON with bot cwd carve-out & trimmed allowedDomains when sandbox is available
       const prepared = prepareSandboxedCommand(process.execPath, ["-e", "1"], {
         cwd: botHomeCwd,
         allowWriteDirs: [botHomeCwd],

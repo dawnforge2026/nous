@@ -171,47 +171,55 @@ export function resolveSandboxFilesystemConfig(
 
   const inspectAllowReadCandidate = (
     rawPath: string,
-  ): { allowed: boolean; profileRoot?: string } => {
+  ): { allowed: boolean; profileRoots: string[] } => {
     const variants = expandPathVariants(rawPath);
+    const profileRoots = new Set<string>();
+    const matchedProfileNames = new Set<string>();
     for (const v of variants) {
       const cmpV = normalizeForComparison(v);
       // Never allow broad container roots (`~`, `~/.nous`, `~/.nous-profiles`) or filesystem root
       if (protectedContainerRoots.has(cmpV) || dirname(v) === v) {
-        return { allowed: false };
+        return { allowed: false, profileRoots: [] };
       }
       // Never allow any path equal to, inside, or an ancestor of an immutable hard-denied secret root
       for (const hardDeny of immutableHardDenies) {
         if (isSameOrSubpath(v, hardDeny) || isSameOrSubpath(hardDeny, v)) {
-          return { allowed: false };
+          return { allowed: false, profileRoots: [] };
         }
       }
       // Never allow an ancestor of `~/.nous-profiles` or `~/.nous`
       for (const container of [...nousProfilesRoots, ...nousRoots]) {
         if (isSameOrSubpath(container, v)) {
-          return { allowed: false };
+          return { allowed: false, profileRoots: [] };
         }
       }
       // If inside `~/.nous-profiles/<profileName>/...`, enforce strict subdirectory carve-out:
-      // NEVER open the entire `<profileRoot>` or `<profileRoot>/secrets`!
+      // NEVER open the entire `<profileRoot>` or `<profileRoot>/secrets`, and NEVER return early
+      // before validating every path variant (preventing symlink escapes to secrets / ~/.ssh / sibling profiles).
       for (const npRoot of nousProfilesRoots) {
         if (isSameOrSubpath(v, npRoot)) {
           const rel = relative(normalizeForComparison(npRoot), cmpV);
           const segments = rel.split(/[\\/]/).filter(Boolean);
           // Must have at least 2 segments (`<profileName>/<subdir>`, e.g. `work/providers/claude`)
           if (segments.length < 2) {
-            return { allowed: false };
+            return { allowed: false, profileRoots: [] };
           }
           const profileName = segments[0]!;
           const topChild = segments[1]!.toLowerCase();
           if (topChild === "secrets") {
-            return { allowed: false };
+            return { allowed: false, profileRoots: [] };
           }
-          const profileRoot = join(npRoot, profileName);
-          return { allowed: true, profileRoot };
+          matchedProfileNames.add(profileName.toLowerCase());
+          profileRoots.add(join(npRoot, profileName));
+          break;
         }
       }
     }
-    return { allowed: true };
+    // Reject cross-profile symlinks (e.g. `~/.nous-profiles/work/bots/b/link -> ~/.nous-profiles/home/bots/other`)
+    if (matchedProfileNames.size > 1) {
+      return { allowed: false, profileRoots: [] };
+    }
+    return { allowed: true, profileRoots: [...profileRoots] };
   };
 
   const defaultDenyRoots = defaultSensitiveReadDenylist(homeDir);
@@ -227,8 +235,8 @@ export function resolveSandboxFilesystemConfig(
     if (!trimmed) return;
     const verdict = inspectAllowReadCandidate(trimmed);
     if (!verdict.allowed) return;
-    if (verdict.profileRoot) {
-      for (const secVar of expandPathVariants(join(verdict.profileRoot, "secrets"))) {
+    for (const profileRoot of verdict.profileRoots) {
+      for (const secVar of expandPathVariants(join(profileRoot, "secrets"))) {
         derivedProfileSecrets.add(secVar);
       }
     }
