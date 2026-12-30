@@ -56,6 +56,14 @@
 	<string>Nous accesses your photo library so you can attach images to agent sessions.</string>
 	<key>NSSpeechRecognitionUsageDescription</key>
 	<string>Nous uses on-device speech recognition to transcribe voice instructions for your agents.</string>
+	<key>NSSupportsLiveActivities</key>
+	<true/>
+	<key>NousAppGroupIdentifier</key>
+	<string>$(NOUS_APP_GROUP_ID)</string>
+	<key>UIBackgroundModes</key>
+	<array>
+		<string>remote-notification</string>
+	</array>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>

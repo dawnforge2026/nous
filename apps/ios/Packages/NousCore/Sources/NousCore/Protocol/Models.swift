@@ -1145,6 +1145,10 @@ public struct ArtifactRef: Codable, Sendable, Equatable, Identifiable {
     public let filename: String?
     public let downloadUrl: String?
 
+    public var isImage: Bool {
+        mime.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().hasPrefix("image/")
+    }
+
     public init(
         artifactId: String,
         mime: String,

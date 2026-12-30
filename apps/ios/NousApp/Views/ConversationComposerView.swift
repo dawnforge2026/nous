@@ -183,6 +183,13 @@ struct ConversationComposerView: View {
         .onChange(of: sessionId) { _, _ in
             activeNativeCommand = nil
             cancelActiveVoiceHold()
+            consumePendingShareHandoffIfNeeded()
+        }
+        .onAppear {
+            consumePendingShareHandoffIfNeeded()
+        }
+        .onChange(of: store.pendingShareHandoff) { _, _ in
+            consumePendingShareHandoffIfNeeded()
         }
         .onChange(of: isComposerFocused) { _, focused in
             bridge.isFocused = focused
@@ -1510,6 +1517,53 @@ struct ConversationComposerView: View {
     }
 
     // MARK: - 48MP Memory-Safe ImageIO Photo Downsampling & Upload
+
+    private func consumePendingShareHandoffIfNeeded() {
+        guard !isSessionReadOnly, let handoff = store.pendingShareHandoff else { return }
+        store.pendingShareHandoff = nil
+        let cleanText = handoff.draftText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleanText.isEmpty {
+            if composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                composerText = cleanText
+            } else {
+                composerText = composerText.trimmingCharacters(in: .newlines) + "\n\n" + cleanText
+            }
+        }
+        if let imageData = handoff.imageData, !imageData.isEmpty {
+            Task {
+                await uploadRawImageData(
+                    imageData,
+                    filename: handoff.imageFilename
+                )
+            }
+        }
+        isComposerFocused = true
+    }
+
+    private func uploadRawImageData(_ rawData: Data, filename: String? = nil) async {
+        isUploadingAttachment = true
+        defer { isUploadingAttachment = false }
+        let processed = await Task.detached(priority: .userInitiated) {
+            Self.downsamplePhotoWithImageIO(rawData: rawData)
+        }.value
+        do {
+            let uploaded = try await store.uploadAttachment(
+                data: processed.uploadData,
+                mimeType: processed.mimeType,
+                sessionId: sessionId,
+                filename: filename ?? "shared-\(Int(Date().timeIntervalSince1970)).\(processed.fileExtension)"
+            )
+            #if canImport(UIKit)
+            let thumbImage = processed.thumbnailCGImage.map { UIImage(cgImage: $0) }
+            pendingAttachments.append(PendingPhotoAttachment(id: uploaded.id, ref: uploaded, thumbnail: thumbImage))
+            #else
+            pendingAttachments.append(PendingPhotoAttachment(id: uploaded.id, ref: uploaded))
+            #endif
+            Haptics.success()
+        } catch {
+            Haptics.error()
+        }
+    }
 
     private func uploadPickedPhoto(_ item: PhotosPickerItem) async {
         isUploadingAttachment = true
