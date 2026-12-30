@@ -225,9 +225,13 @@ describe("UI v2 Desktop Native Chrome (Windows Custom Titlebar, macOS Vibrancy, 
     expect(attrs.has("data-mac-vibrancy")).toBe(false);
   });
 
-  it("defines 34px Windows titlebar Fluent styling and translucent macOS sidebar vibrancy CSS", () => {
+  it("defines Windows Topbar Fusion Fluent styling (zero 34px top offset hacks) and translucent macOS sidebar vibrancy CSS", () => {
     const css = readFileSync(join(__dirname, "styles", "desktop-chrome-v2.css"), "utf-8");
-    expect(css).toContain("--custom-titlebar-height: 34px;");
+    expect(css).toContain(".nous-win-titlebar.nous-win-topbar-fused");
+    expect(css).toContain("--win-controls-width: 176px;");
+    expect(css).not.toContain("--custom-titlebar-height: 34px;");
+    expect(css).not.toContain("top: 34px !important");
+    expect(css).not.toContain("top: var(--custom-titlebar-height) !important");
     expect(css).toContain(".nous-win-ctrl-close:hover");
     expect(css).toContain("#e81123");
     expect(css).toContain('html[data-mac-vibrancy="true"]');
@@ -236,12 +240,10 @@ describe("UI v2 Desktop Native Chrome (Windows Custom Titlebar, macOS Vibrancy, 
     expect(css).toContain("background: var(--bg-canvas);");
   });
 
-  it("offsets Toaster below both the 34px Windows custom titlebar and 48px workbench topbar", () => {
-    expect(CUSTOM_TITLEBAR_HEIGHT_PX).toBe(34);
+  it("keeps Toaster cleanly below the unified 48px workbench topbar with Windows Topbar Fusion (0px extra bar)", () => {
+    expect(CUSTOM_TITLEBAR_HEIGHT_PX).toBe(0);
     expect(computeToastTopOffset(false)).toBe(56);
-    expect(computeToastTopOffset(true)).toBe(90);
-    // 34px titlebar + 48px ConversationHeader = 82px; toast offset must clear both with breathing room
-    expect(computeToastTopOffset(true)).toBeGreaterThanOrEqual(CUSTOM_TITLEBAR_HEIGHT_PX + 48 + 8);
+    expect(computeToastTopOffset(true)).toBe(56);
   });
 
   it("routes valid nous:navigate-route deep-links (#/session/:id, #/workstream/:id, #/inbox) and ignores invalid/XSS strings", () => {

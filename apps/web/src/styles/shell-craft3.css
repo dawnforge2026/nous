@@ -1,0 +1,308 @@
+/* ============================================================================
+ * shell-craft3.css — Nous Craft 3.0 PC Shell, Slim Sidebar, Unified Omni-Search
+ * & Deduplicated NeedsYou Triage Engine Styles
+ * Imported directly by shell/omni-search/needs-you modules (zero edits to index.css).
+ * ============================================================================ */
+
+:root {
+  --shell-sidebar-chrome-pad-y: 4px;
+  --shell-sidebar-action-h: 28px;
+  --shell-sidebar-nav-h: 26px;
+  --shell-triage-card-pad: 13px 14px;
+  --shell-triage-gap: 10px;
+}
+
+:root[data-density="compact"],
+[data-density="compact"] {
+  --shell-sidebar-chrome-pad-y: 3px;
+  --shell-sidebar-action-h: 25px;
+  --shell-sidebar-nav-h: 23px;
+  --shell-triage-card-pad: 10px 12px;
+  --shell-triage-gap: 7px;
+}
+
+/* ── 1. Slim PC Sidebar Chrome (~104–116px total including 48px topbar) ───── */
+
+.nous-sidebar-top-chrome {
+  padding: var(--shell-sidebar-chrome-pad-y) 8px;
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  border-bottom: 1px solid var(--border-hairline);
+}
+
+.nous-sidebar-action-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  height: var(--shell-sidebar-action-h);
+}
+
+.nous-sidebar-action-row .nous-new-chat-split {
+  height: var(--shell-sidebar-action-h);
+}
+
+.nous-sidebar-action-row .nous-new-chat-main,
+.nous-sidebar-action-row .nous-new-chat-caret {
+  height: var(--shell-sidebar-action-h);
+}
+
+.nous-sidebar-cmdk-btn {
+  height: var(--shell-sidebar-action-h);
+  padding: 0 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-subtle);
+  color: var(--text-muted);
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: var(--font-size-xs);
+  cursor: pointer;
+  flex-shrink: 0;
+  transition:
+    border-color var(--duration-fast) ease,
+    background-color var(--duration-fast) ease,
+    color var(--duration-fast) ease;
+}
+
+.nous-sidebar-cmdk-btn:hover {
+  border-color: var(--border-strong);
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+/* 3 Clean Top Navigation Items (Inbox / Workstreams / Bots & Knowledge) */
+.nous-sidebar-primary-nav {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 3px;
+}
+
+.nous-sidebar-nav-pill {
+  height: var(--shell-sidebar-nav-h);
+  padding: 0 6px;
+  border-radius: var(--radius-sm);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-secondary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  font-size: 11.5px;
+  font-weight: 500;
+  min-width: 0;
+  cursor: pointer;
+  white-space: nowrap;
+  transition:
+    background-color var(--duration-fast) ease,
+    color var(--duration-fast) ease,
+    border-color var(--duration-fast) ease;
+}
+
+.nous-sidebar-nav-pill:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.nous-sidebar-nav-pill[data-active="true"] {
+  background: var(--bg-surface);
+  border-color: var(--border-hairline);
+  color: var(--text-primary);
+  font-weight: 600;
+  box-shadow: var(--shadow-xs);
+}
+
+.nous-sidebar-nav-pill-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Inline sessions header bar (view switcher + compact bulk-select icon toggle) */
+.nous-sidebar-sessions-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  padding: 0 2px;
+}
+
+.nous-sidebar-inline-tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+}
+
+.nous-sidebar-inline-tab {
+  height: 22px;
+  padding: 0 6px;
+  border-radius: var(--radius-sm);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 11px;
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition:
+    background-color var(--duration-fast) ease,
+    color var(--duration-fast) ease;
+}
+
+.nous-sidebar-inline-tab:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.nous-sidebar-inline-tab[data-active="true"] {
+  background: var(--bg-active);
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+.nous-sidebar-bulk-icon-btn {
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: var(--radius-sm);
+}
+
+[data-density="compact"] .nous-sidebar-nav-pill {
+  font-size: 11px;
+  padding: 0 4px;
+}
+
+[data-density="compact"] .nous-sidebar-inline-tab {
+  height: 20px;
+  padding: 0 5px;
+  font-size: 10.5px;
+}
+
+/* ── 2. Unified Omni-Search & Command Palette Craft 3.0 ──────────────────── */
+
+.nous-omni-scope-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 6px 12px;
+  border-bottom: 1px solid var(--border-hairline);
+  background: var(--bg-subtle);
+  flex-wrap: wrap;
+}
+
+.nous-omni-scope-chips {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+
+.nous-omni-scope-chip {
+  height: 23px;
+  padding: 0 8px;
+  font-size: 11.5px;
+  border-radius: 999px;
+  gap: 4px;
+}
+
+/* ── 3. Craft 3.0 NeedsYou Left-Accent Rail Cards ────────────────────────── */
+
+.nous-triage-card {
+  position: relative;
+  border: 1px solid var(--border-hairline);
+  border-left-width: 3px;
+  border-left-style: solid;
+  border-left-color: var(--border-strong);
+  border-radius: var(--radius-md);
+  padding: var(--shell-triage-card-pad);
+  background: var(--bg-surface);
+  box-shadow: var(--shadow-xs);
+  display: flex;
+  flex-direction: column;
+  gap: var(--shell-triage-gap);
+  transition:
+    border-color var(--duration-fast) ease,
+    box-shadow var(--duration-fast) ease;
+}
+
+.nous-triage-card.nous-triage-rail-danger {
+  border-left-color: var(--status-danger);
+}
+
+.nous-triage-card.nous-triage-rail-warn {
+  border-left-color: var(--status-warn);
+}
+
+.nous-triage-card.nous-triage-rail-accent {
+  border-left-color: var(--accent-primary);
+}
+
+.nous-triage-card.nous-triage-rail-muted {
+  border-left-color: var(--border-strong);
+}
+
+.nous-triage-card[data-triage-focused="true"],
+[data-triage-card="true"][data-triage-focused="true"] {
+  outline: 2px solid var(--accent-primary);
+  outline-offset: 2px;
+  border-radius: var(--radius-md);
+}
+
+.nous-triage-risk-summary {
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--text-secondary);
+  padding: 6px 9px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-hairline);
+}
+
+.nous-triage-batch-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 8px 11px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-hairline);
+  border-left: 3px solid var(--status-warn);
+  background: var(--bg-surface);
+}
+
+.nous-triage-kbd-bar {
+  padding: 6px 12px;
+  border-top: 1px solid var(--border-hairline);
+  background: var(--bg-surface);
+  font-size: 11px;
+  color: var(--text-muted);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  flex-shrink: 0;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .nous-sidebar-cmdk-btn,
+  .nous-sidebar-nav-pill,
+  .nous-sidebar-inline-tab,
+  .nous-triage-card {
+    transition: none;
+  }
+}

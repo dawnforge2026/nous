@@ -1,74 +1,49 @@
 /* ============================================================================
- * Nous Desktop Native Chrome v2 (Windows Frameless Titlebar + macOS Vibrancy)
+ * Nous Desktop Native Chrome v2.1 (Windows Topbar Fusion + macOS Vibrancy)
  * Imported directly from WindowControls.tsx & App.tsx (zero overlap with index.css)
  * ============================================================================ */
 
 :root {
-  --custom-titlebar-height: 34px;
+  --win-controls-width: 176px;
 }
 
-/* ── Windows Integrated Frameless Custom Titlebar (34px) ─────────────────── */
+/* ── Windows Topbar Fusion (integrated flush in right edge of 48px .nous-topbar) ── */
 
-.nous-win-titlebar {
-  height: var(--custom-titlebar-height);
-  min-height: var(--custom-titlebar-height);
-  width: 100%;
-  flex-shrink: 0;
+.nous-win-titlebar.nous-win-topbar-fused {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: var(--topbar-height, 48px);
   display: flex;
   align-items: stretch;
-  justify-content: space-between;
-  background: var(--bg-sidebar);
-  border-bottom: 1px solid var(--border-hairline);
-  color: var(--text-secondary);
+  justify-content: flex-end;
+  pointer-events: none;
   user-select: none;
   -webkit-user-select: none;
-  position: relative;
   z-index: var(--z-titlebar, 100);
 }
 
-.nous-win-titlebar-drag {
-  flex: 1;
-  min-width: 0;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 0 12px;
+/* Thin non-intrusive top-edge drag handle inside the 48px topbar band so clicking buttons below works */
+.nous-win-titlebar-drag.nous-win-fused-drag-strip {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: var(--win-controls-width);
+  height: 8px;
+  pointer-events: auto;
   cursor: default;
 }
 
-.nous-win-titlebar-brand {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  min-width: 0;
-  pointer-events: none;
-  user-select: none;
-}
-
-.nous-win-titlebar-dot {
-  width: 7px;
-  height: 7px;
-  border-radius: 999px;
-  background: var(--accent-primary);
-  opacity: 0.9;
-  flex-shrink: 0;
-}
-
-.nous-win-titlebar-label {
-  font-size: 12px;
-  font-weight: 500;
-  letter-spacing: -0.01em;
-  color: var(--text-secondary);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
 .nous-win-controls {
+  position: relative;
   display: flex;
   align-items: stretch;
   flex-shrink: 0;
-  height: 100%;
+  height: calc(var(--topbar-height, 48px) - 1px);
+  width: var(--win-controls-width);
+  pointer-events: auto;
+  background: transparent;
 }
 
 .nous-win-ctrl-btn {
@@ -135,6 +110,7 @@
   display: flex;
   flex-direction: column;
   gap: 2px;
+  pointer-events: auto;
 }
 
 .nous-win-ctx-item {
@@ -186,26 +162,19 @@
   pointer-events: none;
 }
 
-/* Keep fixed-position drawers, overlays, modals & progress strip cleanly below the 34px Windows custom titlebar */
-html[data-custom-titlebar="true"] .nous-inspector-backdrop,
-html[data-custom-titlebar="true"] .nous-inspector-overlay,
-html[data-custom-titlebar="true"] .nous-subagent-drawer-backdrop,
-html[data-custom-titlebar="true"] .nous-mobile-drawer-backdrop,
-html[data-custom-titlebar="true"] [data-testid="needs-you-drawer-backdrop"],
-html[data-custom-titlebar="true"] [data-testid="needs-you-drawer"],
-html[data-custom-titlebar="true"] .nous-hub-switch-bar,
-html[data-custom-titlebar="true"] .radix-overlay,
-html[data-custom-titlebar="true"] .cmdk-overlay {
-  top: var(--custom-titlebar-height) !important;
+/* Reserve exact right-edge clearance ONLY on the rightmost 48px topbar on Windows so topbar
+ * controls never collide with the fused Fluent window buttons (zero 34px top offset hacks). */
+html[data-custom-titlebar="true"] .nous-win-rightmost-topbar .nous-topbar,
+html[data-custom-titlebar="true"] .nous-win-rightmost-topbar .v2-inspector-header,
+html[data-custom-titlebar="true"] .nous-inspector-overlay .v2-inspector-header,
+html[data-custom-titlebar="true"] [data-testid="inspector-maximized-layer"] .v2-inspector-header,
+html[data-custom-titlebar="true"] [data-testid="needs-you-drawer"] .nous-topbar {
+  padding-right: calc(var(--win-controls-width) + 10px) !important;
 }
 
-html[data-custom-titlebar="true"] .radix-content {
-  top: calc(50% + var(--custom-titlebar-height) / 2) !important;
-  max-height: calc(100vh - var(--custom-titlebar-height) - 32px) !important;
-}
-
-html[data-custom-titlebar="true"] .cmdk-overlay {
-  padding-top: max(16px, calc(11vh - var(--custom-titlebar-height)));
+/* In dual-pane split view on Windows, only the right-hand secondary pane clears the Fluent buttons */
+html[data-custom-titlebar="true"] .nous-win-rightmost-topbar [data-split-active="true"][data-pane="primary"] .nous-topbar {
+  padding-right: 12px !important;
 }
 
 /* ── macOS Native Sidebar Vibrancy (Tauri v2 Effect::Sidebar) ────────────── */

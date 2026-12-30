@@ -1,7 +1,5 @@
 import { memo, useCallback, useMemo, useRef } from "react";
-import { ArrowLeftRight, ArrowUpLeft, Columns2, X } from "lucide-react";
 import {
-  getSessionDisplayTitle,
   type BotSummary,
   type DurableEventRecord,
   type InboxPayload,
@@ -23,6 +21,7 @@ import type { LiveStreamRateSnapshot } from "../../lib/stream-rate.js";
 import { ConversationStage, type InspectorOpenContext } from "../ConversationStage.js";
 import type { RaceSessionContext } from "../race/race-events.js";
 import type { InspectorTab } from "../RightInspector.js";
+import { SplitPaneControlsProvider, type SplitPaneHeaderControls } from "./SplitPaneContext.js";
 import "../../styles/split-view-v2.css";
 
 export {
@@ -252,13 +251,28 @@ function SplitSessionPaneInner({
     latestHandlersRef.current.onConsumeLiveRollover();
   }, []);
 
-  const displayTitle = getSessionDisplayTitle(session, splitBot?.name);
   const scopedLiveRollover =
     liveRolloverEvent &&
     (liveRolloverEvent.fromSessionId === session.id ||
       liveRolloverEvent.toSessionId === session.id)
       ? liveRolloverEvent
       : null;
+
+  const splitHeaderControls = useMemo<SplitPaneHeaderControls | null>(
+    () =>
+      raceContext
+        ? null
+        : {
+            pane: "secondary",
+            focused,
+            sessionId: session.id,
+            onFocusPane,
+            onSwapPanes,
+            onPromoteToPrimary,
+            onCloseSplit,
+          },
+    [raceContext, focused, session.id, onFocusPane, onSwapPanes, onPromoteToPrimary, onCloseSplit],
+  );
 
   const pendingApprovals = inbox?.pendingApprovals ?? EMPTY_PENDING_APPROVALS;
   const pendingTakeovers = inbox?.pendingTakeovers ?? EMPTY_PENDING_TAKEOVERS;
@@ -276,127 +290,61 @@ function SplitSessionPaneInner({
       onMouseDown={onFocusPane}
       onFocusCapture={onFocusPane}
     >
-      {/* Slim 34px Secondary Pane Control Strip (suppressed in Race Arena where RaceStageBar + compact lane headers take over) */}
-      {!raceContext && (
-      <div className="nous-split-pane-strip" data-testid="split-pane-strip">
-        <div
-          className="nous-split-pane-meta"
-          title={splitBot ? `${splitBot.name} · ${displayTitle}` : displayTitle}
-        >
-          <span className="nous-split-pane-pill">
-            <Columns2 size={11} style={{ flexShrink: 0 }} />
-            <span>分屏对比</span>
-          </span>
-          {splitBot && (
-            <>
-              <span className="nous-split-pane-bot">{splitBot.name}</span>
-              <span className="nous-split-pane-sep" aria-hidden="true">
-                ·
-              </span>
-            </>
-          )}
-          <span className="nous-split-pane-title" data-testid="split-pane-title">
-            {displayTitle}
-          </span>
-        </div>
-
-        <div className="nous-split-pane-actions">
-          <button
-            type="button"
-            className="nous-split-pane-action-btn"
-            data-testid="split-pane-swap-btn"
-            title="交换左右"
-            aria-label="交换左右"
-            onClick={(e) => {
-              e.stopPropagation();
-              onSwapPanes();
-            }}
-          >
-            <ArrowLeftRight size={13} />
-          </button>
-          <button
-            type="button"
-            className="nous-split-pane-action-btn"
-            data-testid="split-pane-promote-btn"
-            title="设为主会话"
-            aria-label="设为主会话"
-            onClick={(e) => {
-              e.stopPropagation();
-              onPromoteToPrimary();
-            }}
-          >
-            <ArrowUpLeft size={13} />
-          </button>
-          <button
-            type="button"
-            className="nous-split-pane-action-btn"
-            data-testid="split-pane-close-btn"
-            title="关闭分屏 (Shift+Esc)"
-            aria-label="关闭分屏 (Esc)"
-            onClick={(e) => {
-              e.stopPropagation();
-              onCloseSplit();
-            }}
-          >
-            <X size={13} />
-          </button>
-        </div>
-      </div>
-      )}
-
-      {/* Full Live Independent Secondary ConversationStage */}
+      {/* Full Live Independent Secondary ConversationStage (0px header misalignment: split controls live inside 48px ConversationHeader) */}
       <div className="nous-split-pane-body">
-        <ConversationStage
-          key={`split-${splitLogicalLaneKey}`}
-          hubUrl={hubUrl}
-          theme={resolvedTheme}
-          session={session}
-          bot={splitBot}
-          node={splitNode}
-          project={splitProject}
-          bots={bots}
-          nodes={nodes}
-          workstreams={workstreams}
-          childSessions={splitChildSessions}
-          isFocusedPane={focused}
-          isMobileViewport={false}
-          liveText={liveTextBySession ? (liveTextBySession[session.id] ?? "") : undefined}
-          liveThinking={liveThinkingBySession ? (liveThinkingBySession[session.id] ?? "") : undefined}
-          liveDurableEvents={liveDurableEventsBySession ? liveDurableEventsBySession[session.id] : undefined}
-          liveStepUsage={liveStepUsageBySession ? (liveStepUsageBySession[session.id] ?? null) : undefined}
-          liveStreamRate={liveStreamRateBySession ? (liveStreamRateBySession[session.id] ?? null) : undefined}
-          liveRolloverEvent={scopedLiveRollover}
-          onConsumeLiveRollover={handleConsumeLiveRollover}
-          eventTick={eventTick}
-          lastEventSessionId={lastEventSessionId}
-          reconnectTick={reconnectTick}
-          highlightTurnIndex={null}
-          topBarLeftInset={0}
-          isMacOverlay={false}
-          inspectorOpen={inspectorOpen}
-          paneFocused={focused}
-          rolloverSegments={splitRolloverSegments}
-          pendingApprovals={pendingApprovals}
-          pendingTakeovers={pendingTakeovers}
-          pendingDecisions={pendingDecisions}
-          pendingDrafts={pendingDrafts}
-          allSessions={sessions}
-          onOpenFile={handleOpenFile}
-          onSeamlessSessionRollover={handleSeamlessRollover}
-          onOpenBot={handleOpenBot}
-          onOpenSession={handleOpenSession}
-          onOpenWorkstream={handleOpenWorkstream}
-          onPromoteToWorkstream={handlePromoteToWorkstream}
-          onOpenBrowserTakeover={handleOpenBrowserTakeover}
-          onRefresh={handleRefresh}
-          onOpenInspector={handleOpenInspector}
-          onToggleInspector={onToggleInspector ? handleToggleInspector : undefined}
-          isSecondaryPane={true}
-          onCreateNewSessionForBot={handleCreateNewSessionForBot}
-          raceContext={raceContext}
-          compactRacePane={Boolean(raceContext)}
-          hideComposer={hideComposer}
-        />
+        <SplitPaneControlsProvider value={splitHeaderControls}>
+          <ConversationStage
+            key={`split-${splitLogicalLaneKey}`}
+            hubUrl={hubUrl}
+            theme={resolvedTheme}
+            session={session}
+            bot={splitBot}
+            node={splitNode}
+            project={splitProject}
+            bots={bots}
+            nodes={nodes}
+            workstreams={workstreams}
+            childSessions={splitChildSessions}
+            isFocusedPane={focused}
+            isMobileViewport={false}
+            liveText={liveTextBySession ? (liveTextBySession[session.id] ?? "") : undefined}
+            liveThinking={liveThinkingBySession ? (liveThinkingBySession[session.id] ?? "") : undefined}
+            liveDurableEvents={liveDurableEventsBySession ? liveDurableEventsBySession[session.id] : undefined}
+            liveStepUsage={liveStepUsageBySession ? (liveStepUsageBySession[session.id] ?? null) : undefined}
+            liveStreamRate={liveStreamRateBySession ? (liveStreamRateBySession[session.id] ?? null) : undefined}
+            liveRolloverEvent={scopedLiveRollover}
+            onConsumeLiveRollover={handleConsumeLiveRollover}
+            eventTick={eventTick}
+            lastEventSessionId={lastEventSessionId}
+            reconnectTick={reconnectTick}
+            highlightTurnIndex={null}
+            topBarLeftInset={0}
+            isMacOverlay={false}
+            inspectorOpen={inspectorOpen}
+            paneFocused={focused}
+            rolloverSegments={splitRolloverSegments}
+            pendingApprovals={pendingApprovals}
+            pendingTakeovers={pendingTakeovers}
+            pendingDecisions={pendingDecisions}
+            pendingDrafts={pendingDrafts}
+            allSessions={sessions}
+            onOpenFile={handleOpenFile}
+            onSeamlessSessionRollover={handleSeamlessRollover}
+            onOpenBot={handleOpenBot}
+            onOpenSession={handleOpenSession}
+            onOpenWorkstream={handleOpenWorkstream}
+            onPromoteToWorkstream={handlePromoteToWorkstream}
+            onOpenBrowserTakeover={handleOpenBrowserTakeover}
+            onRefresh={handleRefresh}
+            onOpenInspector={handleOpenInspector}
+            onToggleInspector={onToggleInspector ? handleToggleInspector : undefined}
+            isSecondaryPane={true}
+            onCreateNewSessionForBot={handleCreateNewSessionForBot}
+            raceContext={raceContext}
+            compactRacePane={Boolean(raceContext)}
+            hideComposer={hideComposer}
+          />
+        </SplitPaneControlsProvider>
       </div>
     </div>
   );

@@ -455,7 +455,7 @@ describe("@nous/web UI v2 Wave 2: Dual-Pane Split View, Multi-Window & Visual Po
     );
   });
 
-  it("SplitSessionPane renders 34px control strip with swap, promote, and close actions", () => {
+  it("SplitSessionPane integrates swap, promote, and close actions inside ConversationHeader with zero 34px strip", () => {
     const bot = makeBot({ id: "bot_b", name: "BetaBot" });
     const node = makeNode();
     const splitSess = makeSession({
@@ -508,7 +508,9 @@ describe("@nous/web UI v2 Wave 2: Dual-Pane Split View, Multi-Window & Visual Po
 
     expect(html).toContain('data-testid="split-session-pane"');
     expect(html).toContain('data-pane-focused="true"');
-    expect(html).toContain("分屏对比");
+    expect(html).not.toContain('data-testid="split-pane-strip"');
+    expect(html).toContain('data-testid="split-pane-header-badge"');
+    expect(html).toContain('data-testid="split-pane-header-controls"');
     expect(html).toContain("BetaBot");
     expect(html).toContain("Secondary Analysis");
     expect(html).toContain('data-testid="split-pane-swap-btn"');

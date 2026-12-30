@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tauri::{
     image::Image,
-    menu::{Menu, MenuItem, PredefinedMenuItem, Submenu},
+    menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
     webview::{NewWindowResponse, PageLoadEvent, WebviewBuilder},
     window::{Effect, EffectState, EffectsBuilder},
@@ -367,6 +367,15 @@ pub fn build_macos_sidebar_effects() -> tauri::utils::config::WindowEffectsConfi
         .build()
 }
 
+/// Builds the Tauri v2 built-in macOS native HUD vibrancy configuration (`Effect::HudWindow`)
+/// for the transient `"nous-spotlight"` floating launcher window.
+pub fn build_macos_spotlight_hud_effects() -> tauri::utils::config::WindowEffectsConfig {
+    EffectsBuilder::new()
+        .effect(Effect::HudWindow)
+        .state(EffectState::Active)
+        .build()
+}
+
 /// Returns true only for trusted Nous cockpit webviews (`"main"`, `"nous-spotlight"`, and
 /// `"nous-popout-*"`), explicitly excluding untrusted embedded webviews such as `"web-preview"`
 /// and `"web-preview-*"`.
@@ -607,6 +616,75 @@ pub fn build_spotlight_opened_dispatch_js() -> String {
 /// `"nous-spotlight"` HUD window (suppressed if pinned or busy).
 pub fn should_hide_spotlight_on_blur(label: &str, pinned_or_busy: bool) -> bool {
     label == SPOTLIGHT_WINDOW_LABEL && !pinned_or_busy
+}
+
+/// Atomically updates the Spotlight HUD pinned/busy blur-guard flag and returns the stored value.
+pub fn set_spotlight_pinned_or_busy_state(flag: &AtomicBool, pinned_or_busy: bool) -> bool {
+    flag.store(pinned_or_busy, Ordering::SeqCst);
+    flag.load(Ordering::SeqCst)
+}
+
+/// Extracts a canonical deduplication key from a validated SPA pop-out hash route so opening
+/// the same session or workstream focuses the existing pop-out window instead of spawning duplicates.
+/// - `#/session/<id>[?...]` -> `Some("session:<id>")`
+/// - `#/workstream/<id>[?...]` or `#/workstreams/<id>[?...]` -> `Some("workstream:<id>")`
+/// - All other routes -> `None`
+pub fn extract_popout_dedup_key(validated_hash_route: &str) -> Option<String> {
+    let stripped = validated_hash_route.trim().strip_prefix("#/")?;
+    let path_only = stripped.split('?').next().unwrap_or(stripped);
+    let mut parts = path_only.split('/').filter(|s| !s.is_empty());
+    let kind = parts.next()?;
+    let id = parts.next()?;
+    if parts.next().is_some() || !is_safe_deep_link_id(id) {
+        return None;
+    }
+    match kind {
+        "session" => Some(format!("session:{}", id)),
+        "workstream" | "workstreams" => Some(format!("workstream:{}", id)),
+        _ => None,
+    }
+}
+
+/// Thread-safe registry tracking active pop-out window labels by deduplication key so
+/// repeated pop-out requests for the same session/workstream focus the existing window.
+#[derive(Default)]
+pub struct PopoutWindowRegistry {
+    by_key: Mutex<HashMap<String, String>>,
+}
+
+impl PopoutWindowRegistry {
+    pub fn new() -> Self {
+        Self {
+            by_key: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Looks up a live pop-out window label for `key`, pruning stale entries automatically.
+    pub fn find_live_label<F>(&self, key: &str, is_alive: F) -> Option<String>
+    where
+        F: Fn(&str) -> bool,
+    {
+        let mut guard = self.by_key.lock().ok()?;
+        if let Some(existing) = guard.get(key).cloned() {
+            if is_alive(&existing) {
+                return Some(existing);
+            }
+            guard.remove(key);
+        }
+        None
+    }
+
+    pub fn register(&self, key: String, label: String) {
+        if let Ok(mut guard) = self.by_key.lock() {
+            guard.insert(key, label);
+        }
+    }
+
+    pub fn remove_by_label(&self, label: &str) {
+        if let Ok(mut guard) = self.by_key.lock() {
+            guard.retain(|_, v| v != label);
+        }
+    }
 }
 
 /// Enforces that a privileged cockpit IPC command is invoked only by `"main"` or a trusted
@@ -2023,6 +2101,8 @@ pub struct DesktopState {
     fullscreen_probe_by_window: Mutex<FullscreenResizeProbeState>,
     tray_status_item: Mutex<Option<MenuItem<tauri::Wry>>>,
     tray_pending_item: Mutex<Option<MenuItem<tauri::Wry>>>,
+    menu_always_on_top_item: Mutex<Option<CheckMenuItem<tauri::Wry>>>,
+    popout_registry: PopoutWindowRegistry,
     pending_deep_link: Mutex<Option<String>>,
     zoom_by_window: Mutex<HashMap<String, f64>>,
     launch_binary: Option<LaunchBinaryFingerprint>,
@@ -3066,6 +3146,16 @@ fn apply_zoom_menu_action(app: &AppHandle, delta: Option<f64>) {
     }
 }
 
+fn sync_always_on_top_menu_checkmark(app: &AppHandle, checked: bool) {
+    if let Some(state) = app.try_state::<DesktopState>() {
+        if let Ok(guard) = state.menu_always_on_top_item.lock() {
+            if let Some(ref item) = *guard {
+                let _ = item.set_checked(checked);
+            }
+        }
+    }
+}
+
 fn toggle_always_on_top_menu_action(app: &AppHandle) {
     let target_label =
         resolve_focused_or_main_cockpit_label(app).unwrap_or_else(|| "main".to_string());
@@ -3074,6 +3164,7 @@ fn toggle_always_on_top_menu_action(app: &AppHandle) {
         let desired = !current;
         if win.set_always_on_top(desired).is_ok() {
             let actual = win.is_always_on_top().unwrap_or(desired);
+            sync_always_on_top_menu_checkmark(app, actual);
             if let Some(webview) = app.get_webview(&target_label) {
                 let _ = webview.eval(&build_always_on_top_changed_dispatch_js(actual));
             }
@@ -3765,6 +3856,7 @@ fn window_start_dragging(caller: Webview, window: Window) -> Result<(), String> 
 
 #[tauri::command]
 fn set_window_always_on_top(
+    app: AppHandle,
     caller: Webview,
     window: Window,
     always_on_top: bool,
@@ -3773,7 +3865,9 @@ fn set_window_always_on_top(
     window
         .set_always_on_top(always_on_top)
         .map_err(|e| e.to_string())?;
-    Ok(window.is_always_on_top().unwrap_or(always_on_top))
+    let actual = window.is_always_on_top().unwrap_or(always_on_top);
+    sync_always_on_top_menu_checkmark(&app, actual);
+    Ok(actual)
 }
 
 #[tauri::command]
@@ -3833,6 +3927,23 @@ fn open_route_window(
 ) -> Result<String, String> {
     ensure_trusted_cockpit_caller(caller.label(), "open_route_window")?;
     let validated_route = validate_popout_hash_route(&hash_route)?;
+    let dedup_key = extract_popout_dedup_key(&validated_route);
+
+    // Deduplicate session/workstream pop-out windows: focus existing live pop-out instead of spawning duplicates.
+    if let Some(ref key) = dedup_key {
+        if let Some(state) = app.try_state::<DesktopState>() {
+            if let Some(existing_label) = state
+                .popout_registry
+                .find_live_label(key, |lbl| app.get_window(lbl).is_some())
+            {
+                if let Some(existing_win) = app.get_window(&existing_label) {
+                    focus_window_and_webview(&app, &existing_win);
+                    return Ok(existing_label);
+                }
+            }
+        }
+    }
+
     let use_hot_reloaded_bundle = app
         .try_state::<Arc<WebBundleStore>>()
         .and_then(|store| {
@@ -3909,6 +4020,12 @@ fn open_route_window(
 
     if let Some(win) = app.get_window(&label) {
         clamp_window_to_monitor_work_area(&win);
+    }
+
+    if let Some(key) = dedup_key {
+        if let Some(state) = app.try_state::<DesktopState>() {
+            state.popout_registry.register(key, label.clone());
+        }
     }
 
     Ok(label)
@@ -3994,6 +4111,11 @@ fn ensure_spotlight_window(app: &AppHandle) -> Result<tauri::WebviewWindow, Stri
         .on_navigation(move |url| handle_cockpit_navigation(&app_for_nav, url))
         .build()
         .map_err(|e| format!("Failed to create Spotlight HUD window: {}", e))?;
+
+    #[cfg(target_os = "macos")]
+    if !test_instance {
+        let _ = win.set_effects(build_macos_spotlight_hud_effects());
+    }
 
     Ok(win)
 }
@@ -4187,6 +4309,19 @@ fn toggle_spotlight_hud(app: AppHandle, caller: Webview) -> Result<bool, String>
 fn hide_spotlight_hud(app: AppHandle, caller: Webview) -> Result<bool, String> {
     ensure_trusted_cockpit_caller(caller.label(), "hide_spotlight_hud")?;
     hide_spotlight_hud_impl(&app)
+}
+
+#[tauri::command]
+fn set_spotlight_pinned_or_busy(
+    caller: Webview,
+    state: State<'_, DesktopState>,
+    pinned_or_busy: bool,
+) -> Result<bool, String> {
+    ensure_trusted_cockpit_caller(caller.label(), "set_spotlight_pinned_or_busy")?;
+    Ok(set_spotlight_pinned_or_busy_state(
+        &state.spotlight_pinned_or_busy,
+        pinned_or_busy,
+    ))
 }
 
 #[tauri::command]
@@ -5900,7 +6035,9 @@ fn build_tray_menu(
 }
 
 #[allow(dead_code)]
-fn build_app_menu(app: &tauri::App) -> tauri::Result<Menu<tauri::Wry>> {
+fn build_app_menu(
+    app: &tauri::App,
+) -> tauri::Result<(Menu<tauri::Wry>, CheckMenuItem<tauri::Wry>)> {
     let app_submenu = Submenu::with_items(
         app,
         "Nous",
@@ -5992,6 +6129,15 @@ fn build_app_menu(app: &tauri::App) -> tauri::Result<Menu<tauri::Wry>> {
         ],
     )?;
 
+    let always_on_top_item = CheckMenuItem::with_id(
+        app,
+        "app:toggle_always_on_top",
+        "置顶窗口",
+        true,
+        false,
+        Some("CmdOrCtrl+Shift+P"),
+    )?;
+
     let window_submenu = Submenu::with_items(
         app,
         "窗口",
@@ -5999,19 +6145,13 @@ fn build_app_menu(app: &tauri::App) -> tauri::Result<Menu<tauri::Wry>> {
         &[
             &PredefinedMenuItem::minimize(app, Some("最小化"))?,
             &PredefinedMenuItem::zoom(app, Some("缩放"))?,
-            &MenuItem::with_id(
-                app,
-                "app:toggle_always_on_top",
-                "置顶窗口",
-                true,
-                None::<&str>,
-            )?,
+            &always_on_top_item,
             &PredefinedMenuItem::separator(app)?,
             &MenuItem::with_id(app, "app:show_main", "显示主窗口", true, None::<&str>)?,
         ],
     )?;
 
-    Menu::with_items(
+    let menu = Menu::with_items(
         app,
         &[
             &app_submenu,
@@ -6020,7 +6160,9 @@ fn build_app_menu(app: &tauri::App) -> tauri::Result<Menu<tauri::Wry>> {
             &view_submenu,
             &window_submenu,
         ],
-    )
+    )?;
+
+    Ok((menu, always_on_top_item))
 }
 
 fn request_app_quit(app: &AppHandle) {
@@ -6215,6 +6357,8 @@ pub fn run() {
             fullscreen_probe_by_window: Mutex::new(FullscreenResizeProbeState::new()),
             tray_status_item: Mutex::new(None),
             tray_pending_item: Mutex::new(None),
+            menu_always_on_top_item: Mutex::new(None),
+            popout_registry: PopoutWindowRegistry::new(),
             pending_deep_link: Mutex::new(None),
             zoom_by_window: Mutex::new(HashMap::new()),
             launch_binary: capture_current_binary_fingerprint(),
@@ -6243,6 +6387,7 @@ pub fn run() {
             set_global_shortcut,
             toggle_spotlight_hud,
             hide_spotlight_hud,
+            set_spotlight_pinned_or_busy,
             focus_main_with_route,
             open_last_notification_route,
             list_local_profiles,
@@ -6404,7 +6549,12 @@ pub fn run() {
             // topbar without a light-mode native Win32/GTK menu strip).
             #[cfg(target_os = "macos")]
             if !test_instance {
-                let app_menu = build_app_menu(app)?;
+                let (app_menu, always_on_top_item) = build_app_menu(app)?;
+                if let Some(state) = app.try_state::<DesktopState>() {
+                    if let Ok(mut slot) = state.menu_always_on_top_item.lock() {
+                        *slot = Some(always_on_top_item);
+                    }
+                }
                 app.set_menu(app_menu)?;
             }
 
@@ -6545,6 +6695,7 @@ pub fn run() {
                     if let Ok(mut zooms) = state.zoom_by_window.lock() {
                         zooms.remove(window.label());
                     }
+                    state.popout_registry.remove_by_label(window.label());
                     state.drag_hover_by_window.remove(window.label());
                 }
             }
@@ -6558,10 +6709,16 @@ pub fn run() {
                     let _ = window.hide();
                 }
             }
-            // Sync keyboard focus directly into WebView2 when the Windows window becomes active
-            // so global shortcuts (`Ctrl+K`, `Ctrl+B`, `Ctrl+,`) fire on the first keypress.
-            #[cfg(target_os = "windows")]
+            // Sync native menu always-on-top checkmark when focus moves between windows
+            // (and sync keyboard focus into WebView2 on Windows so Ctrl+K/B/, fire immediately).
             WindowEvent::Focused(true) => {
+                if is_trusted_cockpit_webview_label(window.label())
+                    && window.label() != SPOTLIGHT_WINDOW_LABEL
+                {
+                    let is_pinned = window.is_always_on_top().unwrap_or(false);
+                    sync_always_on_top_menu_checkmark(window.app_handle(), is_pinned);
+                }
+                #[cfg(target_os = "windows")]
                 if let Some(webview) = window.app_handle().get_webview(window.label()) {
                     let _ = webview.set_focus();
                 }
@@ -9288,5 +9445,148 @@ mod tests {
         );
         assert!(validate_optional_notification_hash_route(Some("javascript:alert(1)")).is_err());
         assert!(validate_optional_notification_hash_route(Some("https://evil.test")).is_err());
+    }
+
+    #[test]
+    fn wave2b2_spotlight_hud_vibrancy_and_blur_guard_state() {
+        // 1. macOS Spotlight HUD uses native Effect::HudWindow vibrancy
+        let hud_effects = build_macos_spotlight_hud_effects();
+        assert!(
+            hud_effects.effects.contains(&Effect::HudWindow),
+            "Spotlight HUD must configure Effect::HudWindow vibrancy"
+        );
+        assert_eq!(hud_effects.state, Some(EffectState::Active));
+
+        // 2. set_spotlight_pinned_or_busy_state toggles blur-guard flag atomically
+        let flag = AtomicBool::new(false);
+        assert!(should_hide_spotlight_on_blur(
+            SPOTLIGHT_WINDOW_LABEL,
+            flag.load(Ordering::SeqCst)
+        ));
+        assert!(set_spotlight_pinned_or_busy_state(&flag, true));
+        assert!(flag.load(Ordering::SeqCst));
+        assert!(!should_hide_spotlight_on_blur(
+            SPOTLIGHT_WINDOW_LABEL,
+            flag.load(Ordering::SeqCst)
+        ));
+        assert!(!set_spotlight_pinned_or_busy_state(&flag, false));
+        assert!(should_hide_spotlight_on_blur(
+            SPOTLIGHT_WINDOW_LABEL,
+            flag.load(Ordering::SeqCst)
+        ));
+
+        // 3. Trusted caller guard permits spotlight/main/popout and rejects web-preview
+        assert!(ensure_trusted_cockpit_caller(SPOTLIGHT_WINDOW_LABEL, "set_spotlight_pinned_or_busy").is_ok());
+        assert!(ensure_trusted_cockpit_caller("main", "set_spotlight_pinned_or_busy").is_ok());
+        assert!(ensure_trusted_cockpit_caller("web-preview-main", "set_spotlight_pinned_or_busy").is_err());
+    }
+
+    #[test]
+    fn wave2b2_popout_window_dedup_key_and_registry() {
+        // Session & workstream routes normalize cleanly to canonical dedup keys (ignoring query params)
+        assert_eq!(
+            extract_popout_dedup_key("#/session/sess_abc-123").as_deref(),
+            Some("session:sess_abc-123")
+        );
+        assert_eq!(
+            extract_popout_dedup_key("#/session/sess_abc-123?kind=approval").as_deref(),
+            Some("session:sess_abc-123")
+        );
+        assert_eq!(
+            extract_popout_dedup_key("#/workstream/ws_42").as_deref(),
+            Some("workstream:ws_42")
+        );
+        assert_eq!(
+            extract_popout_dedup_key("#/workstreams/ws_42?tab=brief").as_deref(),
+            Some("workstream:ws_42")
+        );
+
+        // Non-entity or malformed routes return None (spawn independent windows or rejected earlier)
+        assert_eq!(extract_popout_dedup_key("#/inbox"), None);
+        assert_eq!(extract_popout_dedup_key("#/settings"), None);
+        assert_eq!(extract_popout_dedup_key("#/session/"), None);
+        assert_eq!(extract_popout_dedup_key("#/session/a/b"), None);
+        assert_eq!(extract_popout_dedup_key("#/session/.."), None);
+
+        // Registry focuses existing live pop-out, prunes dead windows, and cleans up on Destroyed
+        let registry = PopoutWindowRegistry::new();
+        let mut alive: HashSet<String> = HashSet::new();
+        registry.register("session:sess_1".to_string(), "nous-popout-aaaa1111".to_string());
+        alive.insert("nous-popout-aaaa1111".to_string());
+
+        assert_eq!(
+            registry
+                .find_live_label("session:sess_1", |lbl| alive.contains(lbl))
+                .as_deref(),
+            Some("nous-popout-aaaa1111")
+        );
+
+        // Closing the window marks it dead -> find_live_label prunes and returns None
+        alive.remove("nous-popout-aaaa1111");
+        assert_eq!(
+            registry.find_live_label("session:sess_1", |lbl| alive.contains(lbl)),
+            None
+        );
+
+        // Re-registering and removing by label clears cleanly
+        registry.register("workstream:ws_7".to_string(), "nous-popout-bbbb2222".to_string());
+        alive.insert("nous-popout-bbbb2222".to_string());
+        registry.remove_by_label("nous-popout-bbbb2222");
+        assert_eq!(
+            registry.find_live_label("workstream:ws_7", |lbl| alive.contains(lbl)),
+            None
+        );
+    }
+
+    #[test]
+    fn wave2b2_parse_nous_deep_link_to_hash_route_strict_validation() {
+        assert_eq!(
+            parse_nous_deep_link_to_hash_route("nous://session/sess_01").as_deref(),
+            Some("#/session/sess_01")
+        );
+        assert_eq!(
+            parse_nous_deep_link_to_hash_route("nous://workstream/ws_alpha").as_deref(),
+            Some("#/workstreams/ws_alpha")
+        );
+        assert_eq!(
+            parse_nous_deep_link_to_hash_route("nous://workstreams/ws_beta").as_deref(),
+            Some("#/workstreams/ws_beta")
+        );
+        assert_eq!(
+            parse_nous_deep_link_to_hash_route("nous://inbox").as_deref(),
+            Some("#/inbox")
+        );
+        assert_eq!(
+            parse_nous_deep_link_to_hash_route("nous://open?session=sess_02&kind=approval").as_deref(),
+            Some("#/session/sess_02?kind=approval")
+        );
+        assert_eq!(
+            parse_nous_deep_link_to_hash_route("nous://open?workstream=ws_03&kind=brief").as_deref(),
+            Some("#/workstreams/ws_03?kind=brief")
+        );
+        assert_eq!(
+            parse_nous_deep_link_to_hash_route("nous://open?kind=inbox").as_deref(),
+            Some("#/inbox")
+        );
+
+        // Reject unsafe schemes, credentials, traversal, XSS, and unknown targets
+        for bad in [
+            "https://example.com/session/sess_1",
+            "javascript:alert(1)",
+            "nous://user:pass@session/sess_1",
+            "nous://session/../etc/passwd",
+            "nous://session/%2e%2e",
+            "nous://session/<script>alert(1)</script>",
+            "nous://unknown/foo",
+            "nous://open?unknown=1",
+            "nous://session/sess_1?extra=1",
+        ] {
+            assert_eq!(
+                parse_nous_deep_link_to_hash_route(bad),
+                None,
+                "expected invalid deep link rejected: {}",
+                bad
+            );
+        }
     }
 }

@@ -5,11 +5,11 @@ import {
   Activity,
   AlertTriangle,
   Archive,
+  Bot,
   CheckSquare,
   ChevronDown,
   ChevronRight,
   Columns2,
-  FileSearch,
   FolderGit2,
   GitBranch,
   Globe,
@@ -78,6 +78,7 @@ import {
   saveWorkstreamsExpanded,
 } from "../../lib/ui-prefs.js";
 import "../../styles/desktop-chrome-v2.css";
+import "../../styles/shell-craft3.css";
 import type { BotHubSubTab } from "../../views/BotHubView.js";
 import { HubSwitcherPopover } from "./HubSwitcherPopover.js";
 import { ProviderQuotaPopover } from "../ProviderQuotaPopover.js";
@@ -335,7 +336,7 @@ function CockpitSidebarInner({
   onHideSidebar,
   onCloseMobileDrawer,
   onOpenCmdk,
-  onOpenGlobalSearch,
+  onOpenGlobalSearch: _onOpenGlobalSearch,
   onOpenCreateWorkstream,
   onOpenCreateBot,
   onOpenCreateProject,
@@ -1007,19 +1008,10 @@ function CockpitSidebarInner({
         </div>
       </div>
 
-      {/* Top Pinned Controls: + 新建对话, Search / Cmd+K, 待你处理, 4-Tab Segmented Switcher */}
-      <div
-        style={{
-          padding: "8px 8px 8px",
-          flexShrink: 0,
-          display: "flex",
-          flexDirection: "column",
-          gap: 6,
-          borderBottom: "1px solid var(--border-hairline)",
-        }}
-      >
-        {/* Prominent + 新建对话 split button + subtle 多 Bot 对比 trigger */}
-        <div style={{ display: "flex", alignItems: "center", gap: 5 }}>
+      {/* Slimmed Top Pinned Chrome (~66px below 48px topbar = ~114px total) */}
+      <div className="nous-sidebar-top-chrome" data-testid="sidebar-top-chrome">
+        {/* Row 1: Primary + 新建对话 ▾ split button (Race & New Workstream folded into chevron) + compact ⌘K Omni-Search trigger */}
+        <div className="nous-sidebar-action-row">
           <div className="nous-new-chat-split" data-testid="sidebar-new-chat-group" style={{ flex: 1, minWidth: 0 }}>
             <button
               id="sidebar-new-chat-btn"
@@ -1038,7 +1030,7 @@ function CockpitSidebarInner({
                   : "新建 Bot 并开始对话"
               }
             >
-              <Plus size={14} style={{ flexShrink: 0 }} />
+              <Plus size={13.5} style={{ flexShrink: 0 }} />
               <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                 新建对话
               </span>
@@ -1047,9 +1039,10 @@ function CockpitSidebarInner({
               <DropdownMenu.Trigger asChild>
                 <button
                   type="button"
+                  data-testid="sidebar-new-chat-dropdown-trigger"
                   className="nous-new-chat-caret"
-                  aria-label="选择 Bot 新建对话"
-                  title="选择指定 Bot 新建对话"
+                  aria-label="更多新建选项（选择 Bot / 多路赛马 / 新建需求）"
+                  title="选择指定 Bot、发起多路赛马或新建需求"
                 >
                   <ChevronDown size={12} />
                 </button>
@@ -1098,11 +1091,21 @@ function CockpitSidebarInner({
                     style={{ height: 1, background: "var(--border-hairline)", margin: "4px 0" }}
                   />
                   <DropdownMenu.Item
+                    data-testid="open-broadcast-modal-btn"
                     className="radix-menu-item"
                     onSelect={() => dispatchOpenBroadcastModal()}
                   >
                     <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-                      <Columns2 size={12} color="var(--accent-primary)" /> 多路赛马派发...
+                      <Columns2 size={12} color="var(--accent-primary)" /> 多路赛马 / A-B 对比...
+                    </span>
+                  </DropdownMenu.Item>
+                  <DropdownMenu.Item
+                    data-testid="sidebar-dropdown-create-workstream"
+                    className="radix-menu-item"
+                    onSelect={onOpenCreateWorkstream}
+                  >
+                    <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                      <Layers size={12} color="var(--accent-primary)" /> 新建需求 / Workstream
                     </span>
                   </DropdownMenu.Item>
                   <DropdownMenu.Item className="radix-menu-item" onSelect={onOpenCreateBot}>
@@ -1114,96 +1117,35 @@ function CockpitSidebarInner({
               </DropdownMenu.Portal>
             </DropdownMenu.Root>
           </div>
-          <button
-            type="button"
-            data-testid="open-broadcast-modal-btn"
-            className="ui-btn ui-btn-ghost"
-            onClick={() => dispatchOpenBroadcastModal()}
-            title="多路赛马 / A-B 对比"
-            aria-label="多路赛马"
-            style={{
-              height: 32,
-              padding: "0 8px",
-              flexShrink: 0,
-              fontSize: 11.5,
-              border: "1px solid var(--border-hairline)",
-              background: "var(--bg-surface)",
-              gap: 4,
-              whiteSpace: "nowrap",
-            }}
-          >
-            <Columns2 size={13} color="var(--accent-primary)" />
-            <span>多路赛马</span>
-          </button>
-        </div>
 
-        {/* Search / Cmd+K + Global Search (Cmd+Shift+F) row */}
-        <div style={{ display: "flex", alignItems: "center", gap: 5 }}>
           <button
             id="cmdk-trigger-btn"
             type="button"
+            className="nous-sidebar-cmdk-btn"
             onClick={onOpenCmdk}
-            style={{
-              flex: 1,
-              minWidth: 0,
-              height: 30,
-              padding: "0 9px",
-              borderRadius: "var(--radius-sm)",
-              border: "1px solid var(--border-hairline)",
-              background: "var(--bg-subtle)",
-              color: "var(--text-muted)",
-              display: "flex",
-              alignItems: "center",
-              justifyContent: "space-between",
-              gap: 6,
-              fontSize: "var(--font-size-sm)",
-              cursor: "pointer",
-              transition: "border-color var(--duration-fast) ease, background-color var(--duration-fast) ease",
-            }}
+            title={`统一搜索与命令 (${formatShortcut("K")}) · 全文检索 (${formatShortcut("F", { shift: true })})`}
+            aria-label={`搜索或命令 (${formatShortcut("K")})`}
           >
-            <span style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0 }}>
-              <Search size={13} style={{ flexShrink: 0 }} />
-              <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                搜索或命令...
-              </span>
-            </span>
-            {!isMobileViewport && <kbd className="nous-kbd">{formatShortcut("K")}</kbd>}
+            <Search size={12.5} style={{ flexShrink: 0 }} />
+            {!isMobileViewport ? (
+              <kbd className="nous-kbd" style={{ height: 17, fontSize: 10 }}>
+                {formatShortcut("K")}
+              </kbd>
+            ) : (
+              <span>搜索</span>
+            )}
           </button>
-          {onOpenGlobalSearch && (
-            <button
-              type="button"
-              data-testid="sidebar-global-search-btn"
-              onClick={onOpenGlobalSearch}
-              title={`全局全文搜索 (${formatShortcut("F", { shift: true })})`}
-              aria-label={`打开全局全文搜索 (${formatShortcut("F", { shift: true })})`}
-              style={{
-                width: 30,
-                height: 30,
-                padding: 0,
-                borderRadius: "var(--radius-sm)",
-                border: "1px solid var(--border-hairline)",
-                background: "var(--bg-subtle)",
-                color: "var(--text-muted)",
-                display: "inline-flex",
-                alignItems: "center",
-                justifyContent: "center",
-                cursor: "pointer",
-                flexShrink: 0,
-              }}
-            >
-              <FileSearch size={13.5} />
-            </button>
-          )}
         </div>
 
-        {/* 待你处理 (Needs You Unified Inbox) + 多选管理 (Bulk Manage) */}
-        <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
+        {/* Row 2: 3 Clean Top Navigation Items — 收件箱 / 工作流 / 军团与知识 */}
+        <nav className="nous-sidebar-primary-nav" aria-label="主导航" data-testid="sidebar-primary-nav">
           <button
             id="nav-inbox"
             type="button"
-            className="sidebar-nav-item"
+            data-testid="sidebar-nav-inbox"
+            className="nous-sidebar-nav-pill"
             data-active={route.kind === "inbox" || Boolean(needsYouDrawerOpen)}
-            style={{ flex: 1, minWidth: 0, padding: "6px 9px" }}
+            title="收件箱 / 待你处理 (Needs You)"
             onClick={() =>
               resolveSidebarInboxClick({
                 routeKind: route.kind,
@@ -1214,30 +1156,130 @@ function CockpitSidebarInner({
               })
             }
           >
-            <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
-              <Inbox size={14} style={{ color: "var(--text-muted)" }} />
-              <span>待你处理</span>
-            </span>
+            <Inbox size={12} style={{ flexShrink: 0 }} />
+            <span className="nous-sidebar-nav-pill-label">收件箱</span>
             {inboxBadgeCount > 0 && (
-              <span className="ui-badge ui-badge-danger" style={{ fontVariantNumeric: "tabular-nums" }}>
+              <span
+                className="ui-badge ui-badge-danger"
+                style={{ padding: "0 4px", fontSize: 10, minWidth: 15, fontVariantNumeric: "tabular-nums" }}
+              >
                 {inboxBadgeCount}
               </span>
             )}
           </button>
+
+          <button
+            id="nav-workstreams"
+            type="button"
+            data-testid="sidebar-nav-workstreams"
+            className="nous-sidebar-nav-pill"
+            data-active={route.kind === "workstreams" || route.kind === "workstream"}
+            title="工作流 / 需求 (Workstreams)"
+            onClick={() => onNavigate({ kind: "workstreams" })}
+          >
+            <Layers size={12} style={{ flexShrink: 0 }} />
+            <span className="nous-sidebar-nav-pill-label">工作流</span>
+            {workstreamBadgeCount > 0 && (
+              <span
+                className="status-dot warn"
+                style={{ width: 5, height: 5, flexShrink: 0 }}
+                title={`${workstreamBadgeCount} 条需求待处理`}
+              />
+            )}
+          </button>
+
+          <button
+            id="nav-bots-knowledge"
+            type="button"
+            data-testid="sidebar-nav-bots"
+            className="nous-sidebar-nav-pill"
+            data-active={route.kind === "bot"}
+            title="军团与知识 (Bots & Knowledge)"
+            onClick={() => {
+              handleSelectTab("bots");
+              if (primaryNewChatBotId) {
+                onNavigate({ kind: "bot", botId: primaryNewChatBotId, subTab: lastBotSubTab });
+              } else {
+                onOpenCreateBot();
+              }
+            }}
+          >
+            <Bot size={12} style={{ flexShrink: 0 }} />
+            <span className="nous-sidebar-nav-pill-label">军团</span>
+            {aggregateBotsAttention && aggregateBotsAttention.total > 0 && (
+              <span
+                className="status-dot warn"
+                style={{ width: 5, height: 5, flexShrink: 0 }}
+                title={aggregateBotsAttention.breakdownText}
+              />
+            )}
+          </button>
+        </nav>
+      </div>
+
+      {/* Scrollable Tab Content Area (Sessions own the viewport starting at ~114px) */}
+      <div
+        ref={sidebarScrollRef}
+        className="nous-sidebar-scroll-fade"
+        onScroll={(e) => saveSidebarScrollTop(activeTab, e.currentTarget.scrollTop)}
+        style={{
+          flex: 1,
+          overflowY: "auto",
+          padding: "6px 8px 20px",
+          display: "flex",
+          flexDirection: "column",
+          gap: 10,
+        }}
+      >
+        {/* Compact inline view switcher + bulk-select icon toggle inside sessions header */}
+        <div className="nous-sidebar-sessions-toolbar" data-testid="sidebar-sessions-header">
+          <div
+            className="nous-sidebar-inline-tabs"
+            role="tablist"
+            aria-label="侧边栏视图切换"
+            data-testid="sidebar-view-tabs"
+          >
+            {SIDEBAR_TABS.map((tab) => {
+              const isSelected = activeTab === tab.id;
+              return (
+                <button
+                  key={tab.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={isSelected}
+                  data-testid={`sidebar-tab-${tab.id}`}
+                  className="nous-sidebar-inline-tab"
+                  data-active={isSelected}
+                  onClick={() => handleSelectTab(tab.id)}
+                >
+                  <span>{tab.label}</span>
+                  {tab.id === "workstreams" && workstreamBadgeCount > 0 && (
+                    <span
+                      className="status-dot warn"
+                      style={{ width: 5, height: 5 }}
+                      title={`${workstreamBadgeCount} 条需求待处理`}
+                    />
+                  )}
+                  {tab.id === "bots" &&
+                    activeTab !== "bots" &&
+                    aggregateBotsAttention &&
+                    aggregateBotsAttention.total > 0 && (
+                      <SidebarAttentionBadge
+                        attention={aggregateBotsAttention}
+                        compact={true}
+                        testId="sidebar-bot-attention-badge"
+                      />
+                    )}
+                </button>
+              );
+            })}
+          </div>
+
           <button
             type="button"
             data-testid="sidebar-bulk-manage-btn"
             data-active={bulkMode ? "true" : "false"}
-            className={`ui-btn ui-btn-xs ${bulkMode ? "ui-btn-primary" : "ui-btn-ghost"}`}
-            style={{
-              height: 30,
-              padding: "0 8px",
-              flexShrink: 0,
-              fontSize: 11.5,
-              gap: 4,
-              border: bulkMode ? undefined : "1px solid var(--border-hairline)",
-              whiteSpace: "nowrap",
-            }}
+            className={`ui-btn ui-btn-xs nous-sidebar-bulk-icon-btn ${bulkMode ? "ui-btn-selected" : "ui-btn-ghost"}`}
             onClick={() => {
               setBulkMode((prev) => {
                 if (prev) setBulkSelectedIds(new Set());
@@ -1245,56 +1287,14 @@ function CockpitSidebarInner({
               });
             }}
             title={bulkMode ? "退出多选管理模式" : "多选批量管理会话（加标签 / 归档 / 删除）"}
+            aria-label={bulkMode ? "退出多选管理" : "多选管理"}
+            aria-pressed={bulkMode}
           >
             <CheckSquare size={12.5} />
-            <span>{bulkMode ? "完成" : "多选管理"}</span>
           </button>
         </div>
 
-        {/* 4-Tab Segmented View Switcher: 最近 | 需求 | 军团 | 项目 */}
-        <div
-          className="nous-sidebar-tabs"
-          role="tablist"
-          aria-label="侧边栏视图切换"
-          data-testid="sidebar-view-tabs"
-        >
-          {SIDEBAR_TABS.map((tab) => {
-            const isSelected = activeTab === tab.id;
-            return (
-              <button
-                key={tab.id}
-                type="button"
-                role="tab"
-                aria-selected={isSelected}
-                data-testid={`sidebar-tab-${tab.id}`}
-                className="nous-segmented-item"
-                data-active={isSelected}
-                onClick={() => handleSelectTab(tab.id)}
-              >
-                <span>{tab.label}</span>
-                {tab.id === "workstreams" && workstreamBadgeCount > 0 && (
-                  <span
-                    className="status-dot warn"
-                    style={{ width: 5, height: 5 }}
-                    title={`${workstreamBadgeCount} 条需求待处理`}
-                  />
-                )}
-                {tab.id === "bots" &&
-                  activeTab !== "bots" &&
-                  aggregateBotsAttention &&
-                  aggregateBotsAttention.total > 0 && (
-                    <SidebarAttentionBadge
-                      attention={aggregateBotsAttention}
-                      compact={true}
-                      testId="sidebar-bot-attention-badge"
-                    />
-                  )}
-              </button>
-            );
-          })}
-        </div>
-
-        {/* Compact Tag Filter Pill Strip (only shown when any session has tags) */}
+        {/* Compact Tag Filter Pill Strip (only shown when any session has tags; Craft 3.0 .ui-btn-selected) */}
         {allSessionTags.length > 0 && (
           <div
             data-testid="sidebar-tag-filter-strip"
@@ -1303,13 +1303,12 @@ function CockpitSidebarInner({
               alignItems: "center",
               gap: 4,
               flexWrap: "wrap",
-              paddingTop: 2,
             }}
           >
             <button
               type="button"
               data-testid="sidebar-tag-pill-all"
-              className={`ui-btn ui-btn-xs ${selectedTagFilter === null ? "ui-btn-primary" : "ui-btn-ghost"}`}
+              className={`ui-btn ui-btn-xs ${selectedTagFilter === null ? "ui-btn-selected" : "ui-btn-ghost"}`}
               style={{ height: 21, padding: "0 7px", fontSize: 10.5, borderRadius: 999 }}
               onClick={() => setSelectedTagFilter(null)}
             >
@@ -1324,7 +1323,7 @@ function CockpitSidebarInner({
                   data-testid="sidebar-tag-pill"
                   data-tag={tag}
                   data-active={activeTag ? "true" : "false"}
-                  className={`ui-btn ui-btn-xs ${activeTag ? "ui-btn-primary" : "ui-btn-ghost"}`}
+                  className={`ui-btn ui-btn-xs ${activeTag ? "ui-btn-selected" : "ui-btn-ghost"}`}
                   style={{
                     height: 21,
                     padding: "0 7px",
@@ -1345,22 +1344,6 @@ function CockpitSidebarInner({
             })}
           </div>
         )}
-      </div>
-
-      {/* Scrollable Tab Content Area */}
-      <div
-        ref={sidebarScrollRef}
-        className="nous-sidebar-scroll-fade"
-        onScroll={(e) => saveSidebarScrollTop(activeTab, e.currentTarget.scrollTop)}
-        style={{
-          flex: 1,
-          overflowY: "auto",
-          padding: "8px 8px 20px",
-          display: "flex",
-          flexDirection: "column",
-          gap: 12,
-        }}
-      >
         {/* TAB 1: 最近 (Active Workstreams compactly + Deduplicated Recent Folded Chains) */}
         {activeTab === "recent" && (
           <>
@@ -1399,7 +1382,6 @@ function CockpitSidebarInner({
                   </button>
                   <div style={{ display: "inline-flex", alignItems: "center", gap: 2 }}>
                     <button
-                      id="nav-workstreams"
                       type="button"
                       className="ui-btn ui-btn-ghost ui-btn-xs"
                       style={{ height: 20, padding: "0 5px", fontSize: 10.5 }}
@@ -1604,7 +1586,6 @@ function CockpitSidebarInner({
           <div data-testid="sidebar-workstreams-panel" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
             <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
               <button
-                id="nav-workstreams"
                 type="button"
                 className="sidebar-nav-item"
                 data-active={route.kind === "workstreams"}
@@ -2555,7 +2536,7 @@ function CockpitSidebarInner({
         </Dialog.Portal>
       </Dialog.Root>
 
-      {/* Ultra-Clean Single-Row 36px Footer: [● 3/3 节点] + [观测] + [设置] */}
+      {/* Compact Single-Row 36px Footer: [● 设备·接管] + [配额 · 观测] + [设置] */}
       <div
         data-testid="sidebar-footer-strip"
         style={{
@@ -2574,20 +2555,27 @@ function CockpitSidebarInner({
           id="nav-nodes-pill"
           type="button"
           className="ui-btn ui-btn-ghost ui-btn-xs"
-          data-active={route.kind === "nodes"}
+          data-active={route.kind === "nodes" || route.kind === "cua" || route.kind === "browser"}
           style={{
             height: 28,
             padding: "0 7px",
             minWidth: 0,
             justifyContent: "flex-start",
-            background: route.kind === "nodes" ? "var(--bg-active)" : undefined,
-            color: route.kind === "nodes" ? "var(--text-primary)" : "var(--text-secondary)",
-            fontWeight: route.kind === "nodes" ? 600 : 500,
+            background:
+              route.kind === "nodes" || route.kind === "cua" || route.kind === "browser"
+                ? "var(--bg-active)"
+                : undefined,
+            color:
+              route.kind === "nodes" || route.kind === "cua" || route.kind === "browser"
+                ? "var(--text-primary)"
+                : "var(--text-secondary)",
+            fontWeight:
+              route.kind === "nodes" || route.kind === "cua" || route.kind === "browser" ? 600 : 500,
           }}
           title={
             hubNetworkKind === "private_lan"
-              ? `局域网直连 · ${hubUrl}`
-              : `Hub 地址 · ${hubUrl}`
+              ? `设备·接管 · 局域网直连 · ${hubUrl}`
+              : `设备·接管 · Hub 地址 · ${hubUrl}`
           }
           onClick={() => onNavigate({ kind: "nodes" })}
         >
@@ -2596,7 +2584,7 @@ function CockpitSidebarInner({
             style={{ width: 6, height: 6 }}
           />
           <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-            {onlineNodes}/{nodes.length} 节点
+            {onlineNodes}/{nodes.length} 设备
           </span>
         </button>
 
