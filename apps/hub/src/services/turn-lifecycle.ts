@@ -36,6 +36,88 @@ import {
 } from "../utils/http-helpers.js";
 
 const MAX_INVARIANT_REMINDER_BYTES = 2048;
+const DATA_IMAGE_URI_RE = /data:(image\/[a-zA-Z0-9.+-]+);base64,([A-Za-z0-9+/=\s]+)/g;
+
+function estimateBase64ByteLength(b64: string): number {
+  const compact = b64.replace(/\s+/g, "");
+  if (!compact) return 0;
+  const padding = compact.endsWith("==") ? 2 : compact.endsWith("=") ? 1 : 0;
+  return Math.max(0, Math.floor((compact.length * 3) / 4) - padding);
+}
+
+function formatImageSummary(block: Record<string, unknown>): string {
+  const mime =
+    typeof block.mimeType === "string" && block.mimeType.trim()
+      ? block.mimeType.trim()
+      : typeof block.mime === "string" && block.mime.trim()
+        ? block.mime.trim()
+        : typeof block.media_type === "string" && block.media_type.trim()
+          ? block.media_type.trim()
+          : "image/unknown";
+  const data = typeof block.data === "string" ? block.data : "";
+  return `[image: ${mime}, ${estimateBase64ByteLength(data)}B]`;
+}
+
+function scrubDataImageUris(text: string): string {
+  if (!text.includes("data:image/") || !text.includes(";base64,")) return text;
+  return text.replace(DATA_IMAGE_URI_RE, (_m, mime: string, b64: string) => {
+    return `[image: ${mime}, ${estimateBase64ByteLength(b64)}B]`;
+  });
+}
+
+function stripInlineImageBlocks(value: unknown, depth = 0): unknown {
+  if (depth > 16 || value === null || value === undefined) return value;
+  if (typeof value === "string") {
+    return scrubDataImageUris(value);
+  }
+  if (Array.isArray(value)) {
+    let changed = false;
+    const mapped = value.map((item) => {
+      const next = stripInlineImageBlocks(item, depth + 1);
+      if (next !== item) changed = true;
+      return next;
+    });
+    return changed ? mapped : value;
+  }
+  if (typeof value === "object") {
+    const rec = value as Record<string, unknown>;
+    if (rec.type === "image" && typeof rec.data === "string") {
+      return formatImageSummary(rec);
+    }
+    if (
+      rec.type === "image" &&
+      rec.source &&
+      typeof rec.source === "object" &&
+      !Array.isArray(rec.source) &&
+      typeof (rec.source as Record<string, unknown>).data === "string"
+    ) {
+      return formatImageSummary(rec.source as Record<string, unknown>);
+    }
+    if (
+      rec.type === "resource" &&
+      rec.resource &&
+      typeof rec.resource === "object" &&
+      !Array.isArray(rec.resource) &&
+      typeof (rec.resource as Record<string, unknown>).blob === "string"
+    ) {
+      const res = rec.resource as Record<string, unknown>;
+      const mime =
+        typeof res.mimeType === "string" && res.mimeType.trim()
+          ? res.mimeType.trim()
+          : "application/octet-stream";
+      return `[resource: ${mime}, ${estimateBase64ByteLength(res.blob as string)}B]`;
+    }
+    let changed = false;
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(rec)) {
+      const next = stripInlineImageBlocks(v, depth + 1);
+      if (next !== v) changed = true;
+      out[k] = next;
+    }
+    return changed ? out : value;
+  }
+  return value;
+}
 
 export class TurnLifecycleService implements TurnLifecycleServiceFacade {
   private readonly toolCallNamesBySession = new Map<string, Map<string, string>>();
@@ -207,20 +289,23 @@ export class TurnLifecycleService implements TurnLifecycleServiceFacade {
   }
 
   public redactToolOutputString(raw: string): string {
-    const textRedacted = redactSecrets(raw);
     const trimmed = raw.trim();
+    const looksJson = trimmed.startsWith("{") || trimmed.startsWith("[");
     if (
-      (trimmed.startsWith("{") || trimmed.startsWith("[")) &&
-      /"(?:set-)?cookie"|"(?:proxy-)?authorization"|"x-(?:api-key|auth-token)"/i.test(textRedacted)
+      looksJson &&
+      (/"type"\s*:\s*"(?:image|resource)"/i.test(trimmed) ||
+        /"(?:set-)?cookie"|"(?:proxy-)?authorization"|"x-(?:api-key|auth-token)"/i.test(trimmed) ||
+        trimmed.includes("data:image/"))
     ) {
       try {
         const parsed = JSON.parse(raw) as unknown;
-        return JSON.stringify(redactUnknownPayload(parsed));
+        const stripped = stripInlineImageBlocks(parsed);
+        return redactSecrets(JSON.stringify(redactUnknownPayload(stripped)));
       } catch {
         // Fall through to text-level redaction if malformed JSON
       }
     }
-    return textRedacted;
+    return redactSecrets(scrubDataImageUris(raw));
   }
 
   public enrichIncomingTurnEvent(
@@ -335,7 +420,7 @@ export class TurnLifecycleService implements TurnLifecycleServiceFacade {
       const redactedOutput =
         typeof event.output === "string"
           ? this.redactToolOutputString(event.output)
-          : JSON.stringify(redactUnknownPayload(event.output));
+          : JSON.stringify(redactUnknownPayload(stripInlineImageBlocks(event.output)));
       const {
         delegatedSessionId: _origEndDelegated,
         batchId: _origEndBatch,

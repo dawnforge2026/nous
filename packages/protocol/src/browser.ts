@@ -148,6 +148,7 @@ export const BrowserActionParamsSchema = z
     clear: z.boolean().optional(),
     fullPage: z.boolean().optional(),
     annotate: z.boolean().optional(),
+    inlineImage: z.boolean().optional(),
     script: z.string().min(1).max(16_384).optional(),
     maxOps: z.number().int().min(1).max(80).optional(),
     finalObserve: BrowserFinalObserveSchema.optional(),

@@ -1931,10 +1931,21 @@ public final class MacOSDriver: DesktopCuaDriver {
             )
         }
 
+        let liveCurrentBounds: Rect
+        if let curPos = axPointAttribute(axWindow, kAXPositionAttribute),
+           let curSize = axSizeAttribute(axWindow, kAXSizeAttribute) {
+            liveCurrentBounds = Rect(
+                x: Double(curPos.x),
+                y: Double(curPos.y),
+                width: max(0, Double(curSize.width)),
+                height: max(0, Double(curSize.height))
+            )
+        } else {
+            liveCurrentBounds = window.bounds
+        }
+
         var origin = CGPoint(x: bounds.x, y: bounds.y)
-        var size = CGSize(width: bounds.width, height: bounds.height)
-        guard let posVal = AXValueCreate(.cgPoint, &origin),
-              let sizeVal = AXValueCreate(.cgSize, &size) else {
+        guard let posVal = AXValueCreate(.cgPoint, &origin) else {
             throw DesktopCuaFailure(
                 code: .helperUnavailable,
                 message: "Failed to construct AXValue for move_resize on window \(window.windowId).",
@@ -1943,19 +1954,53 @@ public final class MacOSDriver: DesktopCuaDriver {
             )
         }
         let posErr = AXUIElementSetAttributeValue(axWindow, kAXPositionAttribute as CFString, posVal)
-        let sizeErr = AXUIElementSetAttributeValue(axWindow, kAXSizeAttribute as CFString, sizeVal)
-        try MoveResizeStatusGuard.validateMoveResize(
+
+        let skipSize = MoveResizeStatusGuard.shouldSkipSizeWrite(
+            currentBounds: liveCurrentBounds,
+            targetBounds: bounds
+        )
+        let sizeErrRaw: Int32?
+        if skipSize {
+            sizeErrRaw = nil
+        } else {
+            var size = CGSize(width: bounds.width, height: bounds.height)
+            guard let sizeVal = AXValueCreate(.cgSize, &size) else {
+                throw DesktopCuaFailure(
+                    code: .helperUnavailable,
+                    message: "Failed to construct AXValue for move_resize on window \(window.windowId).",
+                    retryable: true,
+                    windowId: window.windowId
+                )
+            }
+            sizeErrRaw = AXUIElementSetAttributeValue(axWindow, kAXSizeAttribute as CFString, sizeVal).rawValue
+        }
+
+        let outcome = try MoveResizeStatusGuard.validateMoveResize(
             positionErrorRaw: posErr.rawValue,
-            sizeErrorRaw: sizeErr.rawValue,
+            sizeErrorRaw: sizeErrRaw,
             windowId: window.windowId
         )
+
+        var detail: String? = nil
+        if case .positionAppliedAspectLocked(let errRaw) = outcome {
+            let actualPos = axPointAttribute(axWindow, kAXPositionAttribute)
+            let actualSize = axSizeAttribute(axWindow, kAXSizeAttribute)
+            let ax = Int((actualPos.map { Double($0.x) } ?? bounds.x).rounded())
+            let ay = Int((actualPos.map { Double($0.y) } ?? bounds.y).rounded())
+            let aw = Int((actualSize.map { Double($0.width) } ?? liveCurrentBounds.width).rounded())
+            let ah = Int((actualSize.map { Double($0.height) } ?? liveCurrentBounds.height).rounded())
+            detail = "Moved window (aspect-locked size AXError=\(errRaw)); actual bounds=(\(ax),\(ay),\(aw),\(ah))"
+        } else if case .positionAppliedSizeSkipped = outcome {
+            detail = "Moved window (size unchanged within 2pt)"
+        }
 
         return ActionResult(
             ok: true,
             action: .moveResize,
             windowId: window.windowId,
             tierUsed: .windowApi,
-            focusChanged: false
+            focusChanged: false,
+            detail: detail
         )
     }
 
@@ -2043,31 +2088,53 @@ public final class MacOSDriver: DesktopCuaDriver {
 
         let axApp = AXUIElementCreateApplication(window.pid)
         _ = AXUIElementSetMessagingTimeout(axApp, 1.5)
-        if let axWindow = findAXWindow(axApp: axApp, targetTitle: window.title, targetBounds: window.bounds) {
-            if window.minimized {
-                _ = AXUIElementSetAttributeValue(axWindow, kAXMinimizedAttribute as CFString, false as CFTypeRef)
+        let axWindow = findAXWindow(axApp: axApp, targetTitle: window.title, targetBounds: window.bounds)
+
+        let prepareAndRaise: () -> Void = {
+            if let axWin = axWindow {
+                if window.minimized {
+                    _ = AXUIElementSetAttributeValue(axWin, kAXMinimizedAttribute as CFString, false as CFTypeRef)
+                }
+                _ = AXUIElementPerformAction(axWin, kAXRaiseAction as CFString)
             }
-            _ = AXUIElementPerformAction(axWindow, kAXRaiseAction as CFString)
         }
 
-        if #available(macOS 14.0, *) {
-            _ = app.activate()
-        } else {
+        let setAXFrontmost: () -> Void = {
+            _ = AXUIElementSetAttributeValue(axApp, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
+        }
+
+        let activatePrimary: () -> Void = {
+            if #available(macOS 14.0, *) {
+                if Thread.isMainThread {
+                    NSApplication.shared.yieldActivation(to: app)
+                }
+                _ = app.activate()
+            } else {
+                _ = app.activate(options: [.activateIgnoringOtherApps])
+            }
+        }
+
+        let activateFallback: () -> Void = {
             _ = app.activate(options: [.activateIgnoringOtherApps])
-        }
-
-        for _ in 0..<15 {
-            if NSWorkspace.shared.frontmostApplication?.processIdentifier == window.pid {
-                return
+            if let appURL = app.bundleURL ?? app.executableURL {
+                let config = NSWorkspace.OpenConfiguration()
+                config.activates = true
+                let sem = DispatchSemaphore(value: 0)
+                NSWorkspace.shared.openApplication(at: appURL, configuration: config) { _, _ in
+                    sem.signal()
+                }
+                _ = sem.wait(timeout: .now() + .milliseconds(250))
             }
-            Thread.sleep(forTimeInterval: 0.01)
         }
 
-        throw DesktopCuaFailure(
-            code: .focusDenied,
-            message: "macOS refused to bring target application (pid \(window.pid)) to foreground.",
-            retryable: true,
-            windowId: window.windowId
+        try WindowActivationGuard.activateAndVerify(
+            targetPid: window.pid,
+            windowId: window.windowId,
+            frontmostPid: { NSWorkspace.shared.frontmostApplication?.processIdentifier },
+            prepareAndRaiseWindow: prepareAndRaise,
+            setAXFrontmost: setAXFrontmost,
+            activatePrimary: activatePrimary,
+            activateFallback: activateFallback
         )
     }
 

@@ -937,9 +937,11 @@ public struct AuthParams: Codable, Equatable, Sendable {
 
 public struct AuthResult: Codable, Equatable, Sendable {
     public let ok: Bool
+    public let pid: Int32?
 
-    public init(ok: Bool = true) {
+    public init(ok: Bool = true, pid: Int32? = nil) {
         self.ok = ok
+        self.pid = pid
     }
 }
 

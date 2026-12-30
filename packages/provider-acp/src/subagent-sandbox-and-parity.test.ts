@@ -136,6 +136,47 @@ describe("Subagent sandbox mounting, ToolCallUpdate.content extraction, FIFO cor
     expect(direct).toEqual({ conversationId: "22222222-2222-4333-8444-555555555555" });
   });
 
+  it("strips and summarizes MCP inline image base64 blocks in both content and rawOutput so zero raw base64 leaks to persistence", () => {
+    const rawBytes = Buffer.from("fake-jpeg-binary-payload-for-zero-base64-persistence-test");
+    const fakeBase64 = rawBytes.toString("base64");
+    const artifactMeta = JSON.stringify({
+      artifactId: "art_shot_1",
+      downloadUrl: "http://127.0.0.1:3456/api/v1/artifacts/art_shot_1?token=abc",
+    });
+
+    // 1. content array containing text + direct image block & nested content image block
+    const fromContent = extractToolCallUpdateOutput({
+      rawOutput: {},
+      content: [
+        { type: "content", content: { type: "text", text: artifactMeta } },
+        { type: "image", data: fakeBase64, mimeType: "image/jpeg" },
+        { type: "content", content: { type: "image", data: fakeBase64, mimeType: "image/png" } },
+      ],
+    });
+    expect(typeof fromContent).toBe("string");
+    expect(String(fromContent)).toContain("art_shot_1");
+    expect(String(fromContent)).toContain(`[image: image/jpeg, ${rawBytes.byteLength}B]`);
+    expect(String(fromContent)).toContain(`[image: image/png, ${rawBytes.byteLength}B]`);
+    expect(String(fromContent)).not.toContain(fakeBase64);
+
+    // 2. rawOutput carrying full MCP tool result object with inline image block & data URI
+    const fromRaw = extractToolCallUpdateOutput({
+      rawOutput: {
+        isError: false,
+        content: [
+          { type: "text", text: artifactMeta },
+          { type: "image", data: fakeBase64, mimeType: "image/jpeg" },
+        ],
+        previewUri: `data:image/png;base64,${fakeBase64}`,
+      },
+    });
+    const serializedRaw = JSON.stringify(fromRaw);
+    expect(serializedRaw).toContain("art_shot_1");
+    expect(serializedRaw).toContain(`[image: image/jpeg, ${rawBytes.byteLength}B]`);
+    expect(serializedRaw).toContain(`[image: image/png, ${rawBytes.byteLength}B]`);
+    expect(serializedRaw).not.toContain(fakeBase64);
+  });
+
   it("recovers invoke_subagent u.content output, tracks error clusters, and emits true per-subagent completion timing on send_message & manage_subagents(kill)", async () => {
     const dir = join(tmpdir(), `nous-acp-sub-timing-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`);
     mkdirSync(dir, { recursive: true });

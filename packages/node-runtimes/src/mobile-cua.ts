@@ -87,8 +87,10 @@ import {
   AndroidHotHttpClient,
   assertLoopbackMobileDriverUrl,
   assertSafeMobileOpenUrl,
+  IOS_IDB_HID_KEYCODES,
   IosCliAdapter,
   WdaHttpClient,
+  type IosIdbButton,
 } from "./mobile-hot-driver.js";
 
 export const MOBILE_CUA_MAX_SCREENSHOT_BYTES = 4 * 1024 * 1024;
@@ -630,6 +632,27 @@ function inspectImageDimensions(
   return undefined;
 }
 
+function shouldSkipIosDeviceOverwrite(
+  existing: MobileCuaDeviceInfo,
+  incoming: MobileCuaDeviceInfo,
+): boolean {
+  const existingIsSimulator =
+    existing.kind === "simulator" || existing.driver === "ios_simctl";
+  if (existingIsSimulator && incoming.driver === "ios_devicectl") {
+    return true;
+  }
+  if (existing.state === "booted" && incoming.driver === "ios_devicectl") {
+    return true;
+  }
+  if (
+    (existing.state === "booted" || existing.state === "online") &&
+    incoming.state === "offline"
+  ) {
+    return true;
+  }
+  return false;
+}
+
 /**
  * Live cross-OS Mobile CUA driver backend combining:
  * 1. Pure-Node zero-spawn ADB Server Wire Protocol (`127.0.0.1:5037`)
@@ -768,8 +791,13 @@ export class DefaultMobileCuaDriverBackend implements MobileCuaDriverBackend {
         this.iosCli.listDevicectlDevices({ includeOffline, signal: opts?.signal }).catch(() => []),
       ]);
       for (const dev of [...sims, ...reals]) {
+        const normId = normalizeMobileCuaDeviceId(dev.deviceId);
+        const existing = devicesById.get(normId);
+        if (existing && shouldSkipIosDeviceOverwrite(existing, dev)) {
+          continue;
+        }
         const hotUrl = this.getHotDriverUrl(dev.deviceId);
-        devicesById.set(normalizeMobileCuaDeviceId(dev.deviceId), {
+        devicesById.set(normId, {
           ...dev,
           driver: hotUrl ? "ios_wda_http" : dev.driver,
         });
@@ -1063,7 +1091,8 @@ export class DefaultMobileCuaDriverBackend implements MobileCuaDriverBackend {
         }
       }
 
-      // Fallback to macOS simctl for app lifecycle & open_url on simulators
+      // Fallback to macOS simctl for app lifecycle & open_url on simulators,
+      // and `idb` (`ios_idb`) for UI interactions when no loopback WDA hotDriverUrl is configured.
       if (device.kind === "simulator") {
         if (action === "launch_app") {
           await this.iosCli.simctlLaunchApp(device.deviceId, payload.appId!, opts);
@@ -1077,11 +1106,91 @@ export class DefaultMobileCuaDriverBackend implements MobileCuaDriverBackend {
           await this.iosCli.simctlOpenUrl(device.deviceId, payload.url!, opts);
           return { driverUsed: "ios_simctl" };
         }
+
+        if (this.iosCli.hasIdb()) {
+          switch (action) {
+            case "tap":
+              await this.iosCli.idbTap(device.deviceId, payload.x ?? 0, payload.y ?? 0, opts);
+              return { driverUsed: "ios_idb" };
+            case "double_tap":
+              await this.iosCli.idbDoubleTap(device.deviceId, payload.x ?? 0, payload.y ?? 0, opts);
+              return { driverUsed: "ios_idb" };
+            case "long_press": {
+              const durationSec = Math.max(0.1, Math.min(5, (payload.durationMs ?? 800) / 1000));
+              await this.iosCli.idbTap(device.deviceId, payload.x ?? 0, payload.y ?? 0, {
+                ...opts,
+                durationSec,
+              });
+              return { driverUsed: "ios_idb" };
+            }
+            case "swipe": {
+              const durationSec = Math.max(0.05, Math.min(5, (payload.durationMs ?? 300) / 1000));
+              await this.iosCli.idbSwipe(
+                device.deviceId,
+                payload.x ?? 0,
+                payload.y ?? 0,
+                payload.endX ?? payload.x ?? 0,
+                payload.endY ?? payload.y ?? 0,
+                { ...opts, durationSec },
+              );
+              return { driverUsed: "ios_idb" };
+            }
+            case "type_text":
+              await this.iosCli.idbTypeText(device.deviceId, payload.text ?? "", opts);
+              return { driverUsed: "ios_idb" };
+            case "home":
+              await this.iosCli.idbPressButton(device.deviceId, "HOME", opts);
+              return { driverUsed: "ios_idb" };
+            case "back": {
+              // iOS edge-swipe back gesture
+              const height = device.screenSize?.height ?? 844;
+              const width = device.screenSize?.width ?? 390;
+              await this.iosCli.idbSwipe(
+                device.deviceId,
+                5,
+                Math.round(height / 2),
+                Math.round(width * 0.7),
+                Math.round(height / 2),
+                { ...opts, durationSec: 0.25 },
+              );
+              return { driverUsed: "ios_idb" };
+            }
+            case "press_key": {
+              const rawKey = (payload.key ?? "").trim();
+              const lowerKey = rawKey.toLowerCase();
+              const buttonMap: Record<string, IosIdbButton> = {
+                home: "HOME",
+                lock: "LOCK",
+                power: "LOCK",
+                side_button: "SIDE_BUTTON",
+                siri: "SIRI",
+                apple_pay: "APPLE_PAY",
+              };
+              const mappedButton = buttonMap[lowerKey];
+              if (mappedButton) {
+                await this.iosCli.idbPressButton(device.deviceId, mappedButton, opts);
+                return { driverUsed: "ios_idb" };
+              }
+              const hidCode =
+                IOS_IDB_HID_KEYCODES[lowerKey] ??
+                (/^\d+$/.test(rawKey) ? Number.parseInt(rawKey, 10) : Number.NaN);
+              if (Number.isInteger(hidCode) && hidCode > 0) {
+                await this.iosCli.idbPressKey(device.deviceId, hidCode, opts);
+                return { driverUsed: "ios_idb" };
+              }
+              if (rawKey.length === 1) {
+                await this.iosCli.idbTypeText(device.deviceId, rawKey, opts);
+                return { driverUsed: "ios_idb" };
+              }
+              throw new MobileCuaError("UNSUPPORTED_ACTION", `Unknown iOS key "${payload.key}"`);
+            }
+          }
+        }
       }
 
       throw new MobileCuaError(
         "DRIVER_UNAVAILABLE",
-        `Action "${action}" on iOS device "${device.deviceId}" requires a loopback WDA hotDriverUrl`,
+        `Action "${action}" on iOS device "${device.deviceId}" requires a loopback WDA hotDriverUrl${device.kind === "simulator" ? " or installed idb CLI" : ""}`,
       );
     }
 

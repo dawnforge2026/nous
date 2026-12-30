@@ -774,7 +774,9 @@ final class NousCuaCoreTests: XCTestCase {
             JsonRpcRequest(id: .int(3), method: "auth", params: ["token": .string("tok_super_secret")])
         ).response
         XCTAssertNil(goodAuth.error)
-        XCTAssertEqual(try? goodAuth.result?.decodeAs(AuthResult.self), AuthResult(ok: true))
+        let decodedAuth = try? goodAuth.result?.decodeAs(AuthResult.self)
+        XCTAssertEqual(decodedAuth?.ok, true)
+        XCTAssertEqual(decodedAuth?.pid, Int32(ProcessInfo.processInfo.processIdentifier))
 
         // Subsequent RPC succeeds.
         let afterAuth = router.handleRequest(JsonRpcRequest(id: .int(4), method: "apps")).response
@@ -1440,15 +1442,47 @@ final class NousCuaCoreTests: XCTestCase {
         XCTAssertEqual(buffer.bufferedByteCount, 0)
     }
 
-    func testMoveResizeGuardPropagatesAXErrorsAsRetryableFailure() throws {
-        XCTAssertNoThrow(
-            try MoveResizeStatusGuard.validateMoveResize(
-                positionErrorRaw: 0,
-                sizeErrorRaw: 0,
-                windowId: "win_macos_1_1"
+    func testMoveResizeGuardSkipsUnchangedSizeAndToleratesAspectLockedErrors() throws {
+        // 1. Exact position + size success
+        let applied = try MoveResizeStatusGuard.validateMoveResize(
+            positionErrorRaw: 0,
+            sizeErrorRaw: 0,
+            windowId: "win_macos_1_1"
+        )
+        XCTAssertEqual(applied, .applied)
+
+        // 2. Skip size write when width/height match within 2pt tolerance
+        let current = Rect(x: 100, y: 120, width: 420, height: 860)
+        XCTAssertTrue(
+            MoveResizeStatusGuard.shouldSkipSizeWrite(
+                currentBounds: current,
+                targetBounds: Rect(x: 300, y: 200, width: 421.5, height: 858.5)
             )
         )
+        XCTAssertFalse(
+            MoveResizeStatusGuard.shouldSkipSizeWrite(
+                currentBounds: current,
+                targetBounds: Rect(x: 300, y: 200, width: 500, height: 860)
+            )
+        )
+        let skipped = try MoveResizeStatusGuard.validateMoveResize(
+            positionErrorRaw: 0,
+            sizeErrorRaw: nil,
+            windowId: "win_macos_1_1"
+        )
+        XCTAssertEqual(skipped, .positionAppliedSizeSkipped)
 
+        // 3. Aspect-locked / fixed-size windows (e.g. iOS Simulator): position=0 + tolerated size error succeeds
+        for toleratedErr: Int32 in [-25200, -25201, -25204, -25205] {
+            let outcome = try MoveResizeStatusGuard.validateMoveResize(
+                positionErrorRaw: 0,
+                sizeErrorRaw: toleratedErr,
+                windowId: "win_macos_sim_1"
+            )
+            XCTAssertEqual(outcome, .positionAppliedAspectLocked(sizeErrorRaw: toleratedErr))
+        }
+
+        // 4. Position error ALWAYS fails as retryable helperUnavailable
         XCTAssertThrowsError(
             try MoveResizeStatusGuard.validateMoveResize(
                 positionErrorRaw: -25205, // kAXErrorAttributeUnsupported
@@ -1463,10 +1497,11 @@ final class NousCuaCoreTests: XCTestCase {
             XCTAssertTrue(failure?.message.contains("-25205") ?? false)
         }
 
+        // 5. Hard non-aspect-locked size errors (e.g. invalidUIElement -25202 / apiDisabled -25211) still fail
         XCTAssertThrowsError(
             try MoveResizeStatusGuard.validateMoveResize(
                 positionErrorRaw: 0,
-                sizeErrorRaw: -25204, // kAXErrorCannotComplete
+                sizeErrorRaw: -25202, // kAXErrorInvalidUIElement
                 windowId: "win_macos_1_2"
             )
         ) { err in
@@ -1474,8 +1509,108 @@ final class NousCuaCoreTests: XCTestCase {
             XCTAssertEqual(failure?.code, .helperUnavailable)
             XCTAssertEqual(failure?.retryable, true)
             XCTAssertEqual(failure?.windowId, "win_macos_1_2")
-            XCTAssertTrue(failure?.message.contains("-25204") ?? false)
+            XCTAssertTrue(failure?.message.contains("-25202") ?? false)
         }
+    }
+
+    func testWindowActivationGuardShortCircuitsPrimaryFallbackAndFocusDenied() throws {
+        // 1. Short-circuit immediately when target PID is already frontmost (0 sleeps, 0 activate calls)
+        var primaryCalls = 0
+        var fallbackCalls = 0
+        var sleepCalls = 0
+        var raiseCalls = 0
+        var axFrontmostCalls = 0
+
+        let already = try WindowActivationGuard.activateAndVerify(
+            targetPid: 4242,
+            windowId: "win_macos_4242_1",
+            frontmostPid: { 4242 },
+            prepareAndRaiseWindow: { raiseCalls += 1 },
+            setAXFrontmost: { axFrontmostCalls += 1 },
+            activatePrimary: { primaryCalls += 1 },
+            activateFallback: { fallbackCalls += 1 },
+            sleep: { _ in sleepCalls += 1 }
+        )
+        XCTAssertEqual(already, .alreadyFrontmost)
+        XCTAssertEqual(raiseCalls, 1)
+        XCTAssertEqual(axFrontmostCalls, 0)
+        XCTAssertEqual(primaryCalls, 0)
+        XCTAssertEqual(fallbackCalls, 0)
+        XCTAssertEqual(sleepCalls, 0)
+
+        // 2. Primary activation succeeds within first few polls without needing fallback
+        primaryCalls = 0
+        fallbackCalls = 0
+        sleepCalls = 0
+        axFrontmostCalls = 0
+        var currentFrontPid: pid_t = 100
+        let primaryOutcome = try WindowActivationGuard.activateAndVerify(
+            targetPid: 4242,
+            windowId: "win_macos_4242_1",
+            frontmostPid: { currentFrontPid },
+            prepareAndRaiseWindow: {},
+            setAXFrontmost: { axFrontmostCalls += 1 },
+            activatePrimary: { primaryCalls += 1 },
+            activateFallback: { fallbackCalls += 1 },
+            sleep: { _ in
+                sleepCalls += 1
+                if sleepCalls == 2 { currentFrontPid = 4242 }
+            }
+        )
+        XCTAssertEqual(primaryOutcome, .activatedPrimary(polls: 3))
+        XCTAssertEqual(primaryCalls, 1)
+        XCTAssertEqual(fallbackCalls, 0)
+        XCTAssertEqual(axFrontmostCalls, 1)
+
+        // 3. macOS 14+ cooperative activation ignores primary -> triggers fallback and succeeds
+        primaryCalls = 0
+        fallbackCalls = 0
+        sleepCalls = 0
+        axFrontmostCalls = 0
+        currentFrontPid = 100
+        let fallbackOutcome = try WindowActivationGuard.activateAndVerify(
+            targetPid: 4242,
+            windowId: "win_macos_4242_1",
+            frontmostPid: { currentFrontPid },
+            prepareAndRaiseWindow: {},
+            setAXFrontmost: { axFrontmostCalls += 1 },
+            activatePrimary: { primaryCalls += 1 },
+            activateFallback: {
+                fallbackCalls += 1
+                currentFrontPid = 4242
+            },
+            sleep: { _ in sleepCalls += 1 }
+        )
+        XCTAssertEqual(fallbackOutcome, .activatedWithFallback(polls: WindowActivationGuard.defaultFallbackTriggerAttempt + 1))
+        XCTAssertEqual(primaryCalls, 1)
+        XCTAssertEqual(fallbackCalls, 1)
+        XCTAssertEqual(axFrontmostCalls, 2)
+
+        // 4. Exhausting all 50 polls (500ms) throws retryable FOCUS_DENIED
+        primaryCalls = 0
+        fallbackCalls = 0
+        sleepCalls = 0
+        XCTAssertThrowsError(
+            try WindowActivationGuard.activateAndVerify(
+                targetPid: 4242,
+                windowId: "win_macos_4242_9",
+                frontmostPid: { 9999 },
+                prepareAndRaiseWindow: {},
+                setAXFrontmost: {},
+                activatePrimary: { primaryCalls += 1 },
+                activateFallback: { fallbackCalls += 1 },
+                sleep: { _ in sleepCalls += 1 }
+            )
+        ) { err in
+            let failure = err as? DesktopCuaFailure
+            XCTAssertEqual(failure?.code, .focusDenied)
+            XCTAssertEqual(failure?.retryable, true)
+            XCTAssertEqual(failure?.windowId, "win_macos_4242_9")
+        }
+        XCTAssertEqual(primaryCalls, 1)
+        XCTAssertEqual(fallbackCalls, 1)
+        XCTAssertEqual(sleepCalls, WindowActivationGuard.defaultMaxPollAttempts)
+        XCTAssertEqual(WindowActivationGuard.defaultMaxPollAttempts, 50)
     }
 
     func testPasteboardSnapshotFilterCapsBytesAndSkipsBinaryAndFilePromiseUTIs() {

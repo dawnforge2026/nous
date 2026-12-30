@@ -81,23 +81,152 @@ public enum FocusedElementSecurityGuard {
     }
 }
 
-/// Validates Accessibility `AXError` return codes from `move_resize` attribute writes so failures
-/// are propagated as retryable errors instead of silently returning `ok: true`.
+/// Validates Accessibility `AXError` return codes from `move_resize` attribute writes so genuine
+/// failures propagate as retryable errors while aspect-ratio-locked or unchanged-size windows
+/// (such as iOS Simulator) succeed cleanly once position is applied.
 public enum MoveResizeStatusGuard {
+    /// Dimension delta threshold (in logical points) below which `kAXSizeAttribute` is skipped.
+    public static let sizeTolerancePt: Double = 2.0
+
+    /// `AXError` raw values tolerated for `kAXSizeAttribute` when `kAXPositionAttribute` succeeded
+    /// on aspect-ratio-locked or fixed-size windows:
+    /// - `-25200` (`kAXErrorFailure`)
+    /// - `-25201` (`kAXErrorIllegalArgument`)
+    /// - `-25204` (`kAXErrorCannotComplete`)
+    /// - `-25205` (`kAXErrorAttributeUnsupported`)
+    public static let aspectLockedToleratedSizeErrors: Set<Int32> = [
+        -25200,
+        -25201,
+        -25204,
+        -25205
+    ]
+
+    public enum MoveResizeOutcome: Equatable, Sendable {
+        case applied
+        case positionAppliedSizeSkipped
+        case positionAppliedAspectLocked(sizeErrorRaw: Int32)
+    }
+
+    public static func shouldSkipSizeWrite(
+        currentBounds: Rect,
+        targetBounds: Rect,
+        tolerancePt: Double = MoveResizeStatusGuard.sizeTolerancePt
+    ) -> Bool {
+        let tol = max(0, tolerancePt)
+        return abs(currentBounds.width - targetBounds.width) <= tol
+            && abs(currentBounds.height - targetBounds.height) <= tol
+    }
+
     /// `AXError.success.rawValue` is `0`.
+    /// Passing `sizeErrorRaw == nil` indicates `kAXSizeAttribute` was intentionally skipped.
+    @discardableResult
     public static func validateMoveResize(
         positionErrorRaw: Int32,
-        sizeErrorRaw: Int32,
+        sizeErrorRaw: Int32?,
         windowId: String
-    ) throws {
-        guard positionErrorRaw == 0 && sizeErrorRaw == 0 else {
+    ) throws -> MoveResizeOutcome {
+        guard positionErrorRaw == 0 else {
+            let sizeDesc = sizeErrorRaw.map(String.init) ?? "skipped"
             throw DesktopCuaFailure(
                 code: .helperUnavailable,
-                message: "AX move_resize failed for window \(windowId) (position AXError=\(positionErrorRaw), size AXError=\(sizeErrorRaw)).",
+                message: "AX move_resize failed for window \(windowId) (position AXError=\(positionErrorRaw), size AXError=\(sizeDesc)).",
                 retryable: true,
                 windowId: windowId
             )
         }
+
+        guard let sizeErr = sizeErrorRaw else {
+            return .positionAppliedSizeSkipped
+        }
+
+        if sizeErr == 0 {
+            return .applied
+        }
+
+        if aspectLockedToleratedSizeErrors.contains(sizeErr) {
+            return .positionAppliedAspectLocked(sizeErrorRaw: sizeErr)
+        }
+
+        throw DesktopCuaFailure(
+            code: .helperUnavailable,
+            message: "AX move_resize failed for window \(windowId) (position AXError=\(positionErrorRaw), size AXError=\(sizeErr)).",
+            retryable: true,
+            windowId: windowId
+        )
+    }
+}
+
+/// Coordinates macOS window activation & foreground verification with immediate already-frontmost
+/// short-circuiting, AX raise + `kAXFrontmostAttribute`, cooperative/fallback activation on
+/// macOS 14+, and bounded 500ms (`50 * 10ms`) polling before throwing `FOCUS_DENIED`.
+public enum WindowActivationGuard {
+    public static let defaultMaxPollAttempts = 50
+    public static let defaultFallbackTriggerAttempt = 5
+    public static let defaultPollIntervalSeconds: TimeInterval = 0.01
+
+    public enum ActivationOutcome: Equatable, Sendable {
+        case alreadyFrontmost
+        case activatedPrimary(polls: Int)
+        case activatedWithFallback(polls: Int)
+    }
+
+    @discardableResult
+    public static func activateAndVerify(
+        targetPid: pid_t,
+        windowId: String,
+        maxPollAttempts: Int = WindowActivationGuard.defaultMaxPollAttempts,
+        fallbackTriggerAttempt: Int = WindowActivationGuard.defaultFallbackTriggerAttempt,
+        pollIntervalSeconds: TimeInterval = WindowActivationGuard.defaultPollIntervalSeconds,
+        frontmostPid: () -> pid_t?,
+        prepareAndRaiseWindow: () -> Void,
+        setAXFrontmost: () -> Void,
+        activatePrimary: () -> Void,
+        activateFallback: () -> Void,
+        sleep: (TimeInterval) -> Void = { Thread.sleep(forTimeInterval: $0) }
+    ) throws -> ActivationOutcome {
+        prepareAndRaiseWindow()
+
+        if frontmostPid() == targetPid {
+            return .alreadyFrontmost
+        }
+
+        setAXFrontmost()
+        activatePrimary()
+
+        let totalAttempts = max(1, maxPollAttempts)
+        let fallbackAt = max(0, min(fallbackTriggerAttempt, totalAttempts - 1))
+        var usedFallback = false
+
+        for attempt in 0..<totalAttempts {
+            if frontmostPid() == targetPid {
+                return usedFallback
+                    ? .activatedWithFallback(polls: attempt + 1)
+                    : .activatedPrimary(polls: attempt + 1)
+            }
+            if !usedFallback && attempt == fallbackAt {
+                usedFallback = true
+                setAXFrontmost()
+                prepareAndRaiseWindow()
+                activateFallback()
+                if frontmostPid() == targetPid {
+                    return .activatedWithFallback(polls: attempt + 1)
+                }
+            }
+            sleep(pollIntervalSeconds)
+        }
+
+        if frontmostPid() == targetPid {
+            return usedFallback
+                ? .activatedWithFallback(polls: totalAttempts)
+                : .activatedPrimary(polls: totalAttempts)
+        }
+
+        throw DesktopCuaFailure(
+            code: .focusDenied,
+            message: "macOS refused to bring target application (pid \(targetPid)) to foreground.",
+            retryable: true,
+            windowId: windowId
+        )
     }
 }
 

@@ -314,6 +314,7 @@ export const DesktopCuaScreenshotParamsSchema = z.object({
   format: z.enum(["jpeg", "png"]).default("jpeg"),
   quality: z.number().int().min(30).max(95).default(82),
   maxWidth: z.number().int().min(320).max(1920).optional(),
+  inlineImage: z.boolean().optional(),
 });
 export type DesktopCuaScreenshotParams = z.infer<typeof DesktopCuaScreenshotParamsSchema>;
 
@@ -412,6 +413,7 @@ export const DesktopCuaScriptParamsSchema = z.object({
   screenshotMaxWidth: z.number().int().min(320).max(1920).optional(),
   snapshotMaxDepth: z.number().int().min(1).max(16).optional(),
   snapshotInteractiveOnly: z.boolean().optional(),
+  inlineImage: z.boolean().optional(),
 });
 export type DesktopCuaScriptParams = z.infer<typeof DesktopCuaScriptParamsSchema>;
 
@@ -769,6 +771,7 @@ export const DesktopCuaFlowRunParamsSchema = z.object({
   screenshotMaxWidth: z.number().int().min(320).max(1920).optional(),
   snapshotMaxDepth: z.number().int().min(1).max(16).optional(),
   snapshotInteractiveOnly: z.boolean().optional(),
+  inlineImage: z.boolean().optional(),
 });
 export type DesktopCuaFlowRunParams = z.infer<typeof DesktopCuaFlowRunParamsSchema>;
 export type DesktopCuaFlowRunInput = z.input<typeof DesktopCuaFlowRunParamsSchema>;
@@ -826,6 +829,7 @@ export const DesktopCuaFlowHealParamsSchema = z.object({
   inputs: z.record(z.string(), DesktopCuaFlowInputValueSchema).optional(),
   focusPolicy: DesktopCuaFocusPolicySchema.optional(),
   finalObserve: DesktopCuaFinalObserveSchema.optional(),
+  inlineImage: z.boolean().optional(),
 });
 export type DesktopCuaFlowHealParams = z.infer<typeof DesktopCuaFlowHealParamsSchema>;
 export type DesktopCuaFlowHealInput = z.input<typeof DesktopCuaFlowHealParamsSchema>;
