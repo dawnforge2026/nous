@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -550,6 +550,30 @@ export interface SafeSubprocessResult {
 }
 
 /**
+ * Builds a sanitized subprocess environment for local mobile CLI tools (`xcrun`, `idb`, `adb`).
+ * On macOS (`darwin`), strips stale/nonexistent `SDKROOT` values that can break `xcrun` / `idb`
+ * or trigger macOS "Install Command Line Developer Tools" GUI dialogs under LaunchAgent/SSH shells.
+ */
+export function buildMobileSubprocessEnv(
+  baseEnv: NodeJS.ProcessEnv = process.env,
+  opts: {
+    platform?: NodeJS.Platform;
+    exists?: (targetPath: string) => boolean;
+  } = {},
+): NodeJS.ProcessEnv {
+  const env = sanitizeSubprocessEnv(baseEnv);
+  const platform = opts.platform ?? process.platform;
+  if (platform === "darwin" && typeof env.SDKROOT === "string") {
+    const sdkRoot = env.SDKROOT.trim();
+    const checkExists = opts.exists ?? existsSync;
+    if (!sdkRoot || !checkExists(sdkRoot)) {
+      delete env.SDKROOT;
+    }
+  }
+  return env;
+}
+
+/**
  * Executes a local mobile CLI helper (`xcrun`, `idb`, fallback `adb`) safely with `shell: false`,
  * sanitized environment, bounded output, and cross-platform `killProcessTree` on timeout/abort.
  */
@@ -568,7 +592,7 @@ export async function runSafeMobileSubprocess(
     const child = spawn(command, [...args], {
       shell: false,
       stdio: ["ignore", "pipe", "pipe"],
-      env: sanitizeSubprocessEnv(process.env),
+      env: buildMobileSubprocessEnv(process.env),
     });
 
     const stdoutChunks: Buffer[] = [];
@@ -645,6 +669,44 @@ export interface IosCliToolAvailability {
   idbAvailable: boolean;
 }
 
+export type IosIdbButton = "HOME" | "LOCK" | "SIDE_BUTTON" | "SIRI" | "APPLE_PAY";
+
+/** USB HID Keyboard/Keypad Usage Page (0x07) keycodes accepted by `idb ui key`. */
+export const IOS_IDB_HID_KEYCODES: Readonly<Record<string, number>> = Object.freeze({
+  enter: 40,
+  return: 40,
+  escape: 41,
+  esc: 41,
+  backspace: 42,
+  delete: 42,
+  tab: 43,
+  space: 44,
+  forward_delete: 76,
+  right: 79,
+  left: 80,
+  down: 81,
+  up: 82,
+});
+
+function abortableDelay(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0) return Promise.resolve();
+  if (signal?.aborted) {
+    return Promise.reject(new MobileCuaError("DRIVER_UNAVAILABLE", "Mobile action aborted"));
+  }
+  return new Promise<void>((resolveDelay, rejectDelay) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      rejectDelay(new MobileCuaError("DRIVER_UNAVAILABLE", "Mobile action aborted"));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolveDelay();
+    }, ms);
+    timer.unref?.();
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
 /**
  * macOS `xcrun simctl` / `xcrun devicectl` / optional `idb` adapter for iOS discovery & zero-install actions.
  * Gracefully reports unavailable on Linux and Windows.
@@ -653,11 +715,13 @@ export class IosCliAdapter {
   private readonly platform: NodeJS.Platform;
   private readonly xcrunBin: string | null;
   private readonly idbBin: string | null;
+  private readonly runSubprocess: typeof runSafeMobileSubprocess;
 
   constructor(opts: {
     platform?: NodeJS.Platform;
     xcrunBin?: string | null;
     idbBin?: string | null;
+    runSubprocess?: typeof runSafeMobileSubprocess;
   } = {}) {
     this.platform = opts.platform ?? process.platform;
     this.xcrunBin =
@@ -672,6 +736,11 @@ export class IosCliAdapter {
         : this.platform === "darwin"
           ? findExecutableOnPath("idb")
           : null;
+    this.runSubprocess = opts.runSubprocess ?? runSafeMobileSubprocess;
+  }
+
+  public hasIdb(): boolean {
+    return Boolean(this.idbBin);
   }
 
   public async probeAvailability(opts?: {
@@ -686,11 +755,11 @@ export class IosCliAdapter {
     let devicectlAvailable = false;
     if (this.xcrunBin) {
       const [simRes, devRes] = await Promise.allSettled([
-        runSafeMobileSubprocess(this.xcrunBin, ["simctl", "help"], {
+        this.runSubprocess(this.xcrunBin, ["simctl", "help"], {
           timeoutMs,
           signal: opts?.signal,
         }),
-        runSafeMobileSubprocess(this.xcrunBin, ["devicectl", "--version"], {
+        this.runSubprocess(this.xcrunBin, ["devicectl", "--version"], {
           timeoutMs,
           signal: opts?.signal,
         }),
@@ -711,7 +780,7 @@ export class IosCliAdapter {
     signal?: AbortSignal;
   }): Promise<MobileCuaDeviceInfo[]> {
     if (this.platform !== "darwin" || !this.xcrunBin) return [];
-    const res = await runSafeMobileSubprocess(
+    const res = await this.runSubprocess(
       this.xcrunBin,
       ["simctl", "list", "devices", "-j"],
       { timeoutMs: opts?.timeoutMs ?? 8_000, signal: opts?.signal },
@@ -758,7 +827,7 @@ export class IosCliAdapter {
     const workDir = realpathSync(mkdtempSync(join(tmpdir(), "nous-devicectl-")));
     const jsonPath = join(workDir, "devices.json");
     try {
-      const res = await runSafeMobileSubprocess(
+      const res = await this.runSubprocess(
         this.xcrunBin,
         ["devicectl", "list", "devices", "--json-output", jsonPath],
         { timeoutMs: opts?.timeoutMs ?? 8_000, signal: opts?.signal },
@@ -809,7 +878,7 @@ export class IosCliAdapter {
     const workDir = realpathSync(mkdtempSync(join(tmpdir(), "nous-simctl-shot-")));
     const pngPath = join(workDir, "screen.png");
     try {
-      const res = await runSafeMobileSubprocess(
+      const res = await this.runSubprocess(
         this.xcrunBin,
         ["simctl", "io", udid, "screenshot", "--type=png", pngPath],
         { timeoutMs: opts?.timeoutMs ?? 10_000, signal: opts?.signal },
@@ -834,7 +903,7 @@ export class IosCliAdapter {
     if (!this.xcrunBin) {
       throw new MobileCuaError("DRIVER_UNAVAILABLE", "xcrun simctl is unavailable on this host");
     }
-    const res = await runSafeMobileSubprocess(
+    const res = await this.runSubprocess(
       this.xcrunBin,
       ["simctl", "launch", udid, bundleId],
       { timeoutMs: opts?.timeoutMs ?? 10_000, signal: opts?.signal },
@@ -855,7 +924,7 @@ export class IosCliAdapter {
     if (!this.xcrunBin) {
       throw new MobileCuaError("DRIVER_UNAVAILABLE", "xcrun simctl is unavailable on this host");
     }
-    const res = await runSafeMobileSubprocess(
+    const res = await this.runSubprocess(
       this.xcrunBin,
       ["simctl", "terminate", udid, bundleId],
       { timeoutMs: opts?.timeoutMs ?? 10_000, signal: opts?.signal },
@@ -877,7 +946,7 @@ export class IosCliAdapter {
       throw new MobileCuaError("DRIVER_UNAVAILABLE", "xcrun simctl is unavailable on this host");
     }
     const safeUrl = assertSafeMobileOpenUrl(url);
-    const res = await runSafeMobileSubprocess(
+    const res = await this.runSubprocess(
       this.xcrunBin,
       ["simctl", "openurl", udid, safeUrl],
       { timeoutMs: opts?.timeoutMs ?? 10_000, signal: opts?.signal },
@@ -897,7 +966,7 @@ export class IosCliAdapter {
     if (!this.idbBin) {
       throw new MobileCuaError("DRIVER_UNAVAILABLE", "idb is unavailable on this host");
     }
-    const res = await runSafeMobileSubprocess(
+    const res = await this.runSubprocess(
       this.idbBin,
       ["ui", "describe-all", "--udid", udid, "--json"],
       { timeoutMs: opts?.timeoutMs ?? 10_000, signal: opts?.signal },
@@ -909,5 +978,155 @@ export class IosCliAdapter {
       );
     }
     return JSON.parse(res.stdout);
+  }
+
+  public async idbTap(
+    udid: string,
+    x: number,
+    y: number,
+    opts?: { durationSec?: number; timeoutMs?: number; signal?: AbortSignal },
+  ): Promise<void> {
+    if (!this.idbBin) {
+      throw new MobileCuaError("DRIVER_UNAVAILABLE", "idb is unavailable on this host");
+    }
+    const rx = Math.max(0, Math.round(x));
+    const ry = Math.max(0, Math.round(y));
+    const args: string[] = ["ui", "tap", "--udid", udid];
+    if (
+      typeof opts?.durationSec === "number" &&
+      Number.isFinite(opts.durationSec) &&
+      opts.durationSec > 0
+    ) {
+      args.push("--duration", String(Number(opts.durationSec.toFixed(3))));
+    }
+    args.push(String(rx), String(ry));
+    const res = await this.runSubprocess(this.idbBin, args, {
+      timeoutMs: opts?.timeoutMs ?? 10_000,
+      signal: opts?.signal,
+    });
+    if (res.exitCode !== 0) {
+      throw new MobileCuaError(
+        "DRIVER_UNAVAILABLE",
+        `idb tap failed: ${res.stderr.trim() || `exit ${res.exitCode}`}`,
+      );
+    }
+  }
+
+  public async idbDoubleTap(
+    udid: string,
+    x: number,
+    y: number,
+    opts?: { delayMs?: number; timeoutMs?: number; signal?: AbortSignal },
+  ): Promise<void> {
+    await this.idbTap(udid, x, y, opts);
+    await abortableDelay(Math.max(0, opts?.delayMs ?? 60), opts?.signal);
+    await this.idbTap(udid, x, y, opts);
+  }
+
+  public async idbSwipe(
+    udid: string,
+    x1: number,
+    y1: number,
+    x2: number,
+    y2: number,
+    opts?: { durationSec?: number; timeoutMs?: number; signal?: AbortSignal },
+  ): Promise<void> {
+    if (!this.idbBin) {
+      throw new MobileCuaError("DRIVER_UNAVAILABLE", "idb is unavailable on this host");
+    }
+    const rx1 = Math.max(0, Math.round(x1));
+    const ry1 = Math.max(0, Math.round(y1));
+    const rx2 = Math.max(0, Math.round(x2));
+    const ry2 = Math.max(0, Math.round(y2));
+    const args: string[] = ["ui", "swipe", "--udid", udid];
+    if (
+      typeof opts?.durationSec === "number" &&
+      Number.isFinite(opts.durationSec) &&
+      opts.durationSec > 0
+    ) {
+      args.push("--duration", String(Number(opts.durationSec.toFixed(3))));
+    }
+    args.push(String(rx1), String(ry1), String(rx2), String(ry2));
+    const res = await this.runSubprocess(this.idbBin, args, {
+      timeoutMs: opts?.timeoutMs ?? 10_000,
+      signal: opts?.signal,
+    });
+    if (res.exitCode !== 0) {
+      throw new MobileCuaError(
+        "DRIVER_UNAVAILABLE",
+        `idb swipe failed: ${res.stderr.trim() || `exit ${res.exitCode}`}`,
+      );
+    }
+  }
+
+  public async idbTypeText(
+    udid: string,
+    text: string,
+    opts?: { timeoutMs?: number; signal?: AbortSignal },
+  ): Promise<void> {
+    if (!this.idbBin) {
+      throw new MobileCuaError("DRIVER_UNAVAILABLE", "idb is unavailable on this host");
+    }
+    const args = text.startsWith("-")
+      ? ["ui", "text", "--udid", udid, "--", text]
+      : ["ui", "text", "--udid", udid, text];
+    const res = await this.runSubprocess(this.idbBin, args, {
+      timeoutMs: opts?.timeoutMs ?? 10_000,
+      signal: opts?.signal,
+    });
+    if (res.exitCode !== 0) {
+      throw new MobileCuaError(
+        "DRIVER_UNAVAILABLE",
+        `idb text failed: ${res.stderr.trim() || `exit ${res.exitCode}`}`,
+      );
+    }
+  }
+
+  public async idbPressButton(
+    udid: string,
+    button: IosIdbButton,
+    opts?: { timeoutMs?: number; signal?: AbortSignal },
+  ): Promise<void> {
+    if (!this.idbBin) {
+      throw new MobileCuaError("DRIVER_UNAVAILABLE", "idb is unavailable on this host");
+    }
+    const res = await this.runSubprocess(
+      this.idbBin,
+      ["ui", "button", "--udid", udid, button],
+      { timeoutMs: opts?.timeoutMs ?? 10_000, signal: opts?.signal },
+    );
+    if (res.exitCode !== 0) {
+      throw new MobileCuaError(
+        "DRIVER_UNAVAILABLE",
+        `idb button failed: ${res.stderr.trim() || `exit ${res.exitCode}`}`,
+      );
+    }
+  }
+
+  public async idbPressKey(
+    udid: string,
+    keycode: number,
+    opts?: { timeoutMs?: number; signal?: AbortSignal },
+  ): Promise<void> {
+    if (!this.idbBin) {
+      throw new MobileCuaError("DRIVER_UNAVAILABLE", "idb is unavailable on this host");
+    }
+    if (!Number.isInteger(keycode) || keycode <= 0) {
+      throw new MobileCuaError(
+        "UNSUPPORTED_ACTION",
+        `Invalid HID keycode for idb ui key: ${String(keycode)}`,
+      );
+    }
+    const res = await this.runSubprocess(
+      this.idbBin,
+      ["ui", "key", "--udid", udid, String(keycode)],
+      { timeoutMs: opts?.timeoutMs ?? 10_000, signal: opts?.signal },
+    );
+    if (res.exitCode !== 0) {
+      throw new MobileCuaError(
+        "DRIVER_UNAVAILABLE",
+        `idb key failed: ${res.stderr.trim() || `exit ${res.exitCode}`}`,
+      );
+    }
   }
 }

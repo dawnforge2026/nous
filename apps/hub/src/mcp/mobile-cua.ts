@@ -19,6 +19,7 @@ import {
   MobileCuaPreflightParamsSchema,
   MobileCuaPreflightResultSchema,
   MobileCuaScreenshotParamsSchema,
+  MobileCuaScreenshotResultSchema,
   MobileCuaScriptParamsSchema,
   MobileCuaScriptResultSchema,
   MobileCuaSnapshotFilterSchema,
@@ -34,7 +35,10 @@ import {
   type MobileCuaSnapshotResult,
 } from "@nous/protocol";
 import type { HubContext } from "../context.js";
-import type { ControlledToolLevelDecision } from "../controlled-tools.js";
+import {
+  buildMcpImageToolResult,
+  type ControlledToolLevelDecision,
+} from "../controlled-tools.js";
 import {
   applyMobileCuaFlowHealPatch,
   buildMobileCuaApprovalSummary,
@@ -333,7 +337,7 @@ export function registerMobileCuaMcpTools(ctx: HubContext): void {
     {
       name: "nous_mobile_screenshot",
       description:
-        "Capture a screenshot of an Android or iOS device. Persists image bytes in Hub ArtifactStore with a 15-minute TTL and returns compact metadata + ArtifactRef (never raw base64).",
+        "Capture a screenshot of an Android or iOS device. Persists image bytes in Hub ArtifactStore with a 15-minute TTL and returns compact metadata + ArtifactRef (never raw base64 in JSON), plus an inline MCP image content block by default when <= 512 KiB.",
       level: "L1",
       group: "mobile",
       inputSchema: {
@@ -347,28 +351,45 @@ export function registerMobileCuaMcpTools(ctx: HubContext): void {
           format: { type: "string", enum: ["jpeg", "png"] },
           quality: { type: "integer", minimum: 30, maximum: 95 },
           maxWidth: { type: "integer", minimum: 320, maximum: 1920 },
+          inlineImage: {
+            type: "boolean",
+            description:
+              "Emit a native MCP image content block when screenshot bytes <= 512 KiB (default true; ArtifactRef metadata is always returned)",
+          },
         },
         required: ["deviceId"],
       },
     },
     async (args, toolCtx) => {
       const targetNodeId = resolveMobileNodeId(args, toolCtx.sessionId);
-      const params = MobileCuaScreenshotParamsSchema.parse({
+      const parsedArgs = MobileCuaScreenshotParamsSchema.parse({
         deviceId: args.deviceId,
         ...(args.format !== undefined ? { format: args.format } : {}),
         ...(args.quality !== undefined ? { quality: args.quality } : {}),
         ...(args.maxWidth !== undefined ? { maxWidth: args.maxWidth } : {}),
+        ...(args.inlineImage !== undefined ? { inlineImage: args.inlineImage } : {}),
       });
+      const { inlineImage, ...rpcParams } = parsedArgs;
       const raw = await callMobileCuaRpcChecked<unknown>(
         targetNodeId,
         "mobile.screenshot",
-        params,
-        { timeoutMs: 30_000, deviceId: params.deviceId },
+        rpcParams,
+        { timeoutMs: 30_000, deviceId: rpcParams.deviceId },
       );
-      return materializeMobileCuaScreenshot(ctx.artifacts, ctx.getBaseUrl(), raw, {
+      const rawShot = MobileCuaScreenshotResultSchema.parse(raw);
+      const materialized = materializeMobileCuaScreenshot(ctx.artifacts, ctx.getBaseUrl(), rawShot, {
         nodeId: targetNodeId,
         sessionId: toolCtx.sessionId,
       });
+      return buildMcpImageToolResult(
+        materialized as unknown as Record<string, unknown>,
+        {
+          base64: rawShot.base64,
+          mimeType: rawShot.mimeType,
+          byteSize: materialized.byteSize,
+        },
+        { inlineImage },
+      );
     },
     (args) => ({
       summary: `Capture Mobile CUA screenshot of device "${String(args.deviceId ?? "")}"`,
@@ -408,13 +429,18 @@ export function registerMobileCuaMcpTools(ctx: HubContext): void {
           appId: { type: "string", description: "Android package name or iOS bundle ID for launch_app/stop_app" },
           url: { type: "string", description: "URL to open for open_url (rejects file:/javascript:/data:)" },
           finalObserve: { type: "string", enum: ["delta_snapshot", "snapshot", "screenshot", "none"] },
+          inlineImage: {
+            type: "boolean",
+            description:
+              "Emit a native MCP image content block when finalObserve is 'screenshot' and bytes <= 512 KiB (default true)",
+          },
         },
         required: ["deviceId", "action"],
       },
     },
     async (args, toolCtx) => {
       const targetNodeId = resolveMobileNodeId(args, toolCtx.sessionId);
-      const params = MobileCuaActionParamsSchema.parse({
+      const parsedParams = MobileCuaActionParamsSchema.parse({
         deviceId: args.deviceId,
         action: args.action,
         ...(typeof args.target === "string" && args.target.trim() ? { target: args.target.trim() } : {}),
@@ -430,7 +456,9 @@ export function registerMobileCuaMcpTools(ctx: HubContext): void {
         ...(typeof args.appId === "string" && args.appId.trim() ? { appId: args.appId.trim() } : {}),
         ...(typeof args.url === "string" && args.url.trim() ? { url: args.url.trim() } : {}),
         ...(args.finalObserve !== undefined ? { finalObserve: args.finalObserve } : {}),
+        ...(args.inlineImage !== undefined ? { inlineImage: args.inlineImage } : {}),
       });
+      const { inlineImage, ...params } = parsedParams;
       const sensitiveText =
         params.action === "type_text" && typeof params.text === "string" ? params.text : undefined;
       try {
@@ -442,14 +470,23 @@ export function registerMobileCuaMcpTools(ctx: HubContext): void {
         );
         const parsed = MobileCuaActionResultSchema.parse(raw);
         if (parsed.finalScreenshot) {
+          const rawShot = parsed.finalScreenshot;
           const materializedShot = materializeMobileCuaScreenshot(
             ctx.artifacts,
             ctx.getBaseUrl(),
-            parsed.finalScreenshot,
+            rawShot,
             { nodeId: targetNodeId, sessionId: toolCtx.sessionId },
           );
           const { finalScreenshot: _rawShot, ...rest } = parsed;
-          return { nodeId: targetNodeId, ...rest, finalScreenshot: materializedShot };
+          return buildMcpImageToolResult(
+            { nodeId: targetNodeId, ...rest, finalScreenshot: materializedShot },
+            {
+              base64: rawShot.base64,
+              mimeType: rawShot.mimeType,
+              byteSize: materializedShot.byteSize,
+            },
+            { inlineImage },
+          );
         }
         return { nodeId: targetNodeId, ...parsed };
       } catch (err) {
@@ -528,13 +565,18 @@ export function registerMobileCuaMcpTools(ctx: HubContext): void {
           snapshotInteractiveOnly: { type: "boolean" },
           screenshotFormat: { type: "string", enum: ["jpeg", "png"] },
           screenshotMaxWidth: { type: "integer", minimum: 320, maximum: 1920 },
+          inlineImage: {
+            type: "boolean",
+            description:
+              "Emit a native MCP image content block when finalObserve is 'screenshot' and bytes <= 512 KiB (default true)",
+          },
         },
         required: ["deviceId", "script"],
       },
     },
     async (args, toolCtx) => {
       const targetNodeId = resolveMobileNodeId(args, toolCtx.sessionId);
-      const params = MobileCuaScriptParamsSchema.parse({
+      const parsedParams = MobileCuaScriptParamsSchema.parse({
         deviceId: args.deviceId,
         script: args.script,
         ...(args.maxOps !== undefined ? { maxOps: args.maxOps } : {}),
@@ -548,7 +590,9 @@ export function registerMobileCuaMcpTools(ctx: HubContext): void {
         ...(args.screenshotMaxWidth !== undefined
           ? { screenshotMaxWidth: args.screenshotMaxWidth }
           : {}),
+        ...(args.inlineImage !== undefined ? { inlineImage: args.inlineImage } : {}),
       });
+      const { inlineImage, ...params } = parsedParams;
       const rpcTimeoutMs = Math.min(Math.max(params.timeoutMs + 10_000, 35_000), 75_000);
       const raw = await callMobileCuaRpcChecked<unknown>(
         targetNodeId,
@@ -558,14 +602,23 @@ export function registerMobileCuaMcpTools(ctx: HubContext): void {
       );
       const parsed = MobileCuaScriptResultSchema.parse(raw);
       if (parsed.finalScreenshot) {
+        const rawShot = parsed.finalScreenshot;
         const materializedShot = materializeMobileCuaScreenshot(
           ctx.artifacts,
           ctx.getBaseUrl(),
-          parsed.finalScreenshot,
+          rawShot,
           { nodeId: targetNodeId, sessionId: toolCtx.sessionId },
         );
         const { finalScreenshot: _rawShot, ...rest } = parsed;
-        return { nodeId: targetNodeId, ...rest, finalScreenshot: materializedShot };
+        return buildMcpImageToolResult(
+          { nodeId: targetNodeId, ...rest, finalScreenshot: materializedShot },
+          {
+            base64: rawShot.base64,
+            mimeType: rawShot.mimeType,
+            byteSize: materializedShot.byteSize,
+          },
+          { inlineImage },
+        );
       }
       return { nodeId: targetNodeId, ...parsed };
     },
@@ -677,6 +730,11 @@ export function registerMobileCuaMcpTools(ctx: HubContext): void {
           screenshotFormat: { type: "string", enum: ["jpeg", "png"] },
           screenshotQuality: { type: "integer", minimum: 30, maximum: 95 },
           screenshotMaxWidth: { type: "integer", minimum: 320, maximum: 1920 },
+          inlineImage: {
+            type: "boolean",
+            description:
+              "Emit a native MCP image content block when finalObserve is 'screenshot' and bytes <= 512 KiB (default true)",
+          },
           stepId: { type: "string", description: "For `heal`: target step id to patch" },
           stepIndex: {
             type: "integer",
@@ -705,13 +763,20 @@ export function registerMobileCuaMcpTools(ctx: HubContext): void {
     async (args, toolCtx) => {
       const action = typeof args.action === "string" ? args.action.trim() : "";
 
-      const materializeRunResult = (rawResult: unknown, nodeId: string) => {
+      const materializeRunResult = (
+        rawResult: unknown,
+        nodeId: string,
+      ): {
+        data: Record<string, unknown>;
+        inlineImage?: { base64: string; mimeType: string; byteSize: number };
+      } => {
         const parsed = MobileCuaFlowRunResultSchema.parse(rawResult);
         if (parsed.finalScreenshot) {
+          const rawShot = parsed.finalScreenshot;
           const materializedScreenshot = materializeMobileCuaScreenshot(
             ctx.artifacts,
             ctx.getBaseUrl(),
-            parsed.finalScreenshot,
+            rawShot,
             {
               nodeId,
               sessionId: toolCtx.sessionId,
@@ -719,12 +784,19 @@ export function registerMobileCuaMcpTools(ctx: HubContext): void {
           );
           const { finalScreenshot: _rawShot, ...rest } = parsed;
           return {
-            nodeId,
-            ...rest,
-            finalScreenshot: materializedScreenshot,
+            data: {
+              nodeId,
+              ...rest,
+              finalScreenshot: materializedScreenshot,
+            },
+            inlineImage: {
+              base64: rawShot.base64,
+              mimeType: rawShot.mimeType,
+              byteSize: materializedScreenshot.byteSize,
+            },
           };
         }
-        return { nodeId, ...parsed };
+        return { data: { nodeId, ...parsed } };
       };
 
       switch (action) {
@@ -861,19 +933,27 @@ export function registerMobileCuaMcpTools(ctx: HubContext): void {
             ...(args.screenshotMaxWidth !== undefined
               ? { screenshotMaxWidth: args.screenshotMaxWidth }
               : {}),
+            ...(args.inlineImage !== undefined ? { inlineImage: args.inlineImage } : {}),
           });
+          const { inlineImage, ...rpcRunParams } = runParams;
           const rpcTimeoutMs = Math.min(
-            Math.max((runParams.timeoutMs ?? 45_000) + 10_000, 35_000),
+            Math.max((rpcRunParams.timeoutMs ?? 45_000) + 10_000, 35_000),
             75_000,
           );
           try {
             const raw = await callMobileCuaRpcChecked<unknown>(
               targetNodeId,
               "mobile.flow_run",
-              runParams,
-              { timeoutMs: rpcTimeoutMs, deviceId: runParams.deviceId },
+              rpcRunParams,
+              { timeoutMs: rpcTimeoutMs, deviceId: rpcRunParams.deviceId },
             );
-            return materializeRunResult(raw, targetNodeId);
+            const materialized = materializeRunResult(raw, targetNodeId);
+            if (materialized.inlineImage) {
+              return buildMcpImageToolResult(materialized.data, materialized.inlineImage, {
+                inlineImage,
+              });
+            }
+            return materialized.data;
           } catch (err) {
             const rawMsg = err instanceof Error ? err.message : String(err);
             const safeMsg = scrubMobileFlowInputsFromErrorMessage(rawMsg, rawInputs);
@@ -901,6 +981,7 @@ export function registerMobileCuaMcpTools(ctx: HubContext): void {
             ...(args.deviceId !== undefined ? { deviceId: args.deviceId } : {}),
             ...(args.inputs !== undefined ? { inputs: args.inputs } : {}),
             ...(args.finalObserve !== undefined ? { finalObserve: args.finalObserve } : {}),
+            ...(args.inlineImage !== undefined ? { inlineImage: args.inlineImage } : {}),
           });
           if (healParams.replayRemaining && !healParams.deviceId) {
             throw new Error(
@@ -988,8 +1069,8 @@ export function registerMobileCuaMcpTools(ctx: HubContext): void {
               runParams,
               { timeoutMs: rpcTimeoutMs, deviceId: runParams.deviceId },
             );
-            const runResult = materializeRunResult(raw, targetNodeId);
-            return {
+            const materialized = materializeRunResult(raw, targetNodeId);
+            const payload = {
               nodeId: targetNodeId,
               flow: saved.flow,
               healedStepIndex,
@@ -997,8 +1078,14 @@ export function registerMobileCuaMcpTools(ctx: HubContext): void {
               path: saved.path,
               commitOid: saved.commitOid,
               replayed: true,
-              runResult,
+              runResult: materialized.data,
             };
+            if (materialized.inlineImage) {
+              return buildMcpImageToolResult(payload, materialized.inlineImage, {
+                inlineImage: healParams.inlineImage,
+              });
+            }
+            return payload;
           } catch (err) {
             const rawMsg = err instanceof Error ? err.message : String(err);
             const safeMsg = scrubMobileFlowInputsFromErrorMessage(rawMsg, rawInputs);

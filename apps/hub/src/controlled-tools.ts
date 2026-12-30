@@ -55,6 +55,100 @@ export interface ControlledToolSummary {
   matchedSnippet?: string;
 }
 
+/** Default maximum decoded image byte size allowed for inline MCP `image` content blocks (512 KiB). */
+export const MCP_INLINE_IMAGE_MAX_BYTES = 512 * 1024;
+
+export interface McpTextContentBlock {
+  type: "text";
+  text: string;
+}
+
+export interface McpImageContentBlock {
+  type: "image";
+  data: string;
+  mimeType: string;
+}
+
+export type McpToolContentBlock = McpTextContentBlock | McpImageContentBlock;
+
+const MCP_RICH_RESULT_BRAND = Symbol.for("nous.mcpRichResult");
+
+/**
+ * Internal structured MCP tool response carrier allowing Hub MCP handlers to attach
+ * additional MCP content blocks (such as native `{ type: "image", data, mimeType }` blocks)
+ * without polluting the JSON metadata payload emitted in the primary `{ type: "text" }` block.
+ */
+export interface McpRichToolResult<T = unknown> {
+  readonly [MCP_RICH_RESULT_BRAND]: true;
+  readonly data: T;
+  readonly extraContent: readonly McpToolContentBlock[];
+}
+
+export function createMcpRichToolResult<T>(
+  data: T,
+  extraContent: readonly McpToolContentBlock[],
+): McpRichToolResult<T> {
+  return {
+    [MCP_RICH_RESULT_BRAND]: true,
+    data,
+    extraContent,
+  };
+}
+
+export function isMcpRichToolResult(value: unknown): value is McpRichToolResult {
+  return (
+    Boolean(value) &&
+    typeof value === "object" &&
+    (value as Record<PropertyKey, unknown>)[MCP_RICH_RESULT_BRAND] === true
+  );
+}
+
+/**
+ * Wraps a materialized screenshot JSON payload (`data`, containing `ArtifactRef` and zero raw base64)
+ * with an optional native MCP `{ type: "image", data, mimeType }` content block when `inlineImage`
+ * is enabled (default `true`) and decoded image bytes fit within `maxBytes` (default 512 KiB).
+ * When oversized, skips the inline image gracefully and attaches a compact `inlineImageNote`
+ * while always preserving the 15-minute TTL `ArtifactRef` metadata.
+ */
+export function buildMcpImageToolResult<T extends Record<string, unknown>>(
+  data: T,
+  image: {
+    base64: string;
+    mimeType: string;
+    byteSize?: number;
+  },
+  opts?: {
+    inlineImage?: boolean;
+    maxBytes?: number;
+  },
+): T | McpRichToolResult<T> {
+  if (opts?.inlineImage === false) {
+    return data;
+  }
+  const base64 = image.base64.trim();
+  if (!base64) {
+    return data;
+  }
+  const maxBytes = opts?.maxBytes ?? MCP_INLINE_IMAGE_MAX_BYTES;
+  const byteSize =
+    typeof image.byteSize === "number" && Number.isFinite(image.byteSize) && image.byteSize >= 0
+      ? image.byteSize
+      : Buffer.byteLength(base64, "base64");
+  if (byteSize > maxBytes) {
+    return {
+      ...data,
+      inlineImageNote: `Inline image omitted (${byteSize} bytes exceeds ${maxBytes} byte inline limit); fetch via artifact.downloadUrl.`,
+    };
+  }
+  return createMcpRichToolResult(data, [
+    {
+      type: "image",
+      data: base64,
+      mimeType: image.mimeType || "image/jpeg",
+    },
+  ]);
+}
+
 interface RegisteredTool {
   spec: ControlledToolSpec;
   handler: ControlledToolHandler;
@@ -284,7 +378,13 @@ export class ControlledToolGateway {
     sessionId: string,
     toolName: string,
     args: Record<string, unknown>,
-  ): Promise<{ ok: boolean; result?: unknown; error?: string; approvalId?: string }> {
+  ): Promise<{
+    ok: boolean;
+    result?: unknown;
+    extraContent?: readonly McpToolContentBlock[];
+    error?: string;
+    approvalId?: string;
+  }> {
     const registered = this.tools.get(toolName);
     if (!registered) {
       return { ok: false, error: `UNKNOWN_TOOL: ${toolName}` };
@@ -578,7 +678,7 @@ export class ControlledToolGateway {
     }
 
     try {
-      const result = await registered.handler(args, {
+      const rawResult = await registered.handler(args, {
         ...resolverCtx,
         approvalId,
       });
@@ -592,7 +692,15 @@ export class ControlledToolGateway {
           durationMs: Math.max(0, Date.now() - toolStartedAt),
         },
       });
-      return { ok: true, result, approvalId };
+      if (isMcpRichToolResult(rawResult)) {
+        return {
+          ok: true,
+          result: rawResult.data,
+          extraContent: rawResult.extraContent,
+          approvalId,
+        };
+      }
+      return { ok: true, result: rawResult, approvalId };
     } catch (err) {
       const errMsg = err instanceof Error ? err.message : String(err);
       this.hooks?.dispatchObserver("after_tool_call", {
@@ -727,20 +835,22 @@ export class ControlledToolGateway {
           },
         };
       }
+      const content: McpToolContentBlock[] = [
+        {
+          type: "text",
+          text:
+            typeof outcome.result === "string"
+              ? outcome.result
+              : JSON.stringify(outcome.result ?? { ok: true }),
+        },
+        ...(outcome.extraContent ?? []),
+      ];
       return {
         jsonrpc: "2.0",
         id,
         result: {
           isError: false,
-          content: [
-            {
-              type: "text",
-              text:
-                typeof outcome.result === "string"
-                  ? outcome.result
-                  : JSON.stringify(outcome.result ?? { ok: true }),
-            },
-          ],
+          content,
         },
       };
     }

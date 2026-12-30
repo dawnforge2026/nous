@@ -1333,25 +1333,129 @@ function isEmptyToolOutput(val: unknown): boolean {
   return false;
 }
 
+const DATA_IMAGE_URI_RE = /data:(image\/[a-zA-Z0-9.+-]+);base64,([A-Za-z0-9+/=\s]+)/g;
+
+function estimateBase64ByteLength(b64: string): number {
+  const compact = b64.replace(/\s+/g, "");
+  if (!compact) return 0;
+  const padding = compact.endsWith("==") ? 2 : compact.endsWith("=") ? 1 : 0;
+  return Math.max(0, Math.floor((compact.length * 3) / 4) - padding);
+}
+
+function formatImageBlockSummary(block: Record<string, unknown>): string {
+  const mime =
+    typeof block.mimeType === "string" && block.mimeType.trim()
+      ? block.mimeType.trim()
+      : typeof block.mime === "string" && block.mime.trim()
+        ? block.mime.trim()
+        : typeof block.media_type === "string" && block.media_type.trim()
+          ? block.media_type.trim()
+          : "image/unknown";
+  const data = typeof block.data === "string" ? block.data : "";
+  return `[image: ${mime}, ${estimateBase64ByteLength(data)}B]`;
+}
+
+function scrubDataImageUrisInString(str: string): string {
+  if (!str.includes("data:image/") || !str.includes(";base64,")) return str;
+  return str.replace(DATA_IMAGE_URI_RE, (_match, mime: string, b64: string) => {
+    return `[image: ${mime}, ${estimateBase64ByteLength(b64)}B]`;
+  });
+}
+
+function sanitizeToolOutputMedia(value: unknown, depth = 0): unknown {
+  if (depth > 16 || value === null || value === undefined) return value;
+  if (typeof value === "string") {
+    return scrubDataImageUrisInString(value);
+  }
+  if (Array.isArray(value)) {
+    let changed = false;
+    const mapped = value.map((item) => {
+      const next = sanitizeToolOutputMedia(item, depth + 1);
+      if (next !== item) changed = true;
+      return next;
+    });
+    return changed ? mapped : value;
+  }
+  if (typeof value === "object") {
+    const rec = value as Record<string, unknown>;
+    // MCP / ACP inline image content block: { type: "image", data: "<base64>", mimeType: "image/..." }
+    if (rec.type === "image" && typeof rec.data === "string") {
+      return formatImageBlockSummary(rec);
+    }
+    // Anthropic-style image block: { type: "image", source: { type: "base64", media_type, data } }
+    if (
+      rec.type === "image" &&
+      rec.source &&
+      typeof rec.source === "object" &&
+      !Array.isArray(rec.source) &&
+      typeof (rec.source as Record<string, unknown>).data === "string"
+    ) {
+      return formatImageBlockSummary(rec.source as Record<string, unknown>);
+    }
+    // MCP embedded binary resource blob: { type: "resource", resource: { blob: "<base64>", mimeType } }
+    if (
+      rec.type === "resource" &&
+      rec.resource &&
+      typeof rec.resource === "object" &&
+      !Array.isArray(rec.resource) &&
+      typeof (rec.resource as Record<string, unknown>).blob === "string"
+    ) {
+      const res = rec.resource as Record<string, unknown>;
+      const mime =
+        typeof res.mimeType === "string" && res.mimeType.trim()
+          ? res.mimeType.trim()
+          : "application/octet-stream";
+      return `[resource: ${mime}, ${estimateBase64ByteLength(res.blob as string)}B]`;
+    }
+    let changed = false;
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(rec)) {
+      const next = sanitizeToolOutputMedia(v, depth + 1);
+      if (next !== v) changed = true;
+      out[k] = next;
+    }
+    return changed ? out : value;
+  }
+  return value;
+}
+
 function extractTextFromContentBlock(block: unknown): string {
-  if (typeof block === "string") return block;
+  if (typeof block === "string") return scrubDataImageUrisInString(block);
   if (!block || typeof block !== "object" || Array.isArray(block)) return "";
   const b = block as Record<string, unknown>;
+  if (b.type === "image") {
+    if (
+      typeof b.data !== "string" &&
+      b.source &&
+      typeof b.source === "object" &&
+      !Array.isArray(b.source)
+    ) {
+      return formatImageBlockSummary(b.source as Record<string, unknown>);
+    }
+    return formatImageBlockSummary(b);
+  }
   if (b.type === "text" && typeof b.text === "string") {
-    return b.text;
+    return scrubDataImageUrisInString(b.text);
   }
   if (b.type === "resource" && b.resource && typeof b.resource === "object") {
     const res = b.resource as Record<string, unknown>;
-    if (typeof res.text === "string") return res.text;
+    if (typeof res.text === "string") return scrubDataImageUrisInString(res.text);
+    if (typeof res.blob === "string") {
+      const mime =
+        typeof res.mimeType === "string" && res.mimeType.trim()
+          ? res.mimeType.trim()
+          : "application/octet-stream";
+      return `[resource: ${mime}, ${estimateBase64ByteLength(res.blob)}B]`;
+    }
     if (typeof res.uri === "string") return res.uri;
   }
   if (b.type === "resource_link") {
     if (typeof b.name === "string" && b.name.trim()) return b.name;
     if (typeof b.uri === "string" && b.uri.trim()) return b.uri;
   }
-  if (typeof b.text === "string") return b.text;
+  if (typeof b.text === "string") return scrubDataImageUrisInString(b.text);
   try {
-    return JSON.stringify(b);
+    return JSON.stringify(sanitizeToolOutputMedia(b));
   } catch {
     return "";
   }
@@ -1359,32 +1463,35 @@ function extractTextFromContentBlock(block: unknown): string {
 
 /**
  * Extracts structured output from an ACP `tool_call_update` payload:
- * - Returns `update.rawOutput` when non-empty (treating `{}` / `""` / `[]` as empty if `update.content` has items).
+ * - Returns `update.rawOutput` when non-empty (treating `{}` / `""` / `[]` as empty if `update.content` has items),
+ *   stripping/summarizing any inline base64 `{ type: "image", data }` blocks so raw base64 is never persisted.
  * - Otherwise extracts text/JSON from `update.content` (`Array<ToolCallContent>` supporting nested
- *   `type: "content"` blocks, plain text blocks, diff/terminal/session fallbacks).
+ *   `type: "content"` blocks, plain text blocks, image summaries, diff/terminal/session fallbacks).
  */
 export function extractToolCallUpdateOutput(update: {
   rawOutput?: unknown;
   content?: unknown;
 }): unknown {
   if (!isEmptyToolOutput(update.rawOutput)) {
-    return update.rawOutput;
+    return sanitizeToolOutputMedia(update.rawOutput);
   }
   const content = update.content;
   if (Array.isArray(content) && content.length > 0) {
     const parts: string[] = [];
     for (const item of content) {
       if (typeof item === "string") {
-        if (item.trim()) parts.push(item);
+        if (item.trim()) parts.push(scrubDataImageUrisInString(item));
         continue;
       }
       if (!item || typeof item !== "object" || Array.isArray(item)) continue;
       const rec = item as Record<string, unknown>;
-      if (rec.type === "content" && rec.content !== undefined) {
+      if (rec.type === "image") {
+        parts.push(extractTextFromContentBlock(rec));
+      } else if (rec.type === "content" && rec.content !== undefined) {
         const extracted = extractTextFromContentBlock(rec.content);
         if (extracted.trim()) parts.push(extracted);
       } else if (rec.type === "text" && typeof rec.text === "string") {
-        if (rec.text.trim()) parts.push(rec.text);
+        if (rec.text.trim()) parts.push(scrubDataImageUrisInString(rec.text));
       } else if (rec.type === "diff") {
         const p = typeof rec.path === "string" ? rec.path : "";
         const newText = typeof rec.newText === "string" ? rec.newText : "";
@@ -1398,13 +1505,13 @@ export function extractToolCallUpdateOutput(update: {
         const sid = typeof rec.sessionId === "string" ? rec.sessionId : "";
         if (sid) parts.push(`Session: ${sid}`);
       } else if (typeof rec.text === "string" && rec.text.trim()) {
-        parts.push(rec.text);
+        parts.push(scrubDataImageUrisInString(rec.text));
       } else if (rec.content !== undefined) {
         const extracted = extractTextFromContentBlock(rec.content);
         if (extracted.trim()) parts.push(extracted);
       } else {
         try {
-          const serialized = JSON.stringify(rec);
+          const serialized = JSON.stringify(sanitizeToolOutputMedia(rec));
           if (serialized && serialized !== "{}") parts.push(serialized);
         } catch {
           // ignore unserializable item

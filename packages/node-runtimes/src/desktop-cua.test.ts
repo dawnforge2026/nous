@@ -1721,4 +1721,141 @@ process.exit(0);
       helperPath: bareBin,
     });
   }, 25_000);
+
+  it("terminates wedged LaunchServices macOS .app helper PIDs on RPC timeout/recycle and dispose without leaving orphans", async () => {
+    if (process.platform === "win32") return;
+
+    const dir = makeTempDir("desktop-cua-ls-timeout-");
+    const appBundlePath = join(dir, "NousCuaHelper.app");
+    const bundleMacOsDir = join(appBundlePath, "Contents", "MacOS");
+    mkdirSync(bundleMacOsDir, { recursive: true });
+    const bundleExePath = join(bundleMacOsDir, "nous-cua-macos");
+    const pidLogPath = join(dir, "helper-pids.log");
+
+    // Mock socket helper that reports its PID in `auth` & `ping`, serves `apps`,
+    // and intentionally hangs on `windows` (simulating a wedged macOS helper) while keeping
+    // the process alive even after socket close until terminated by killProcessTree!
+    const wedgingHelperJs = join(dir, "wedging-helper.mjs");
+    writeFileSync(
+      wedgingHelperJs,
+      `
+import { createServer } from "node:net";
+import { appendFileSync, rmSync } from "node:fs";
+const argv = process.argv.slice(2);
+const sockPath = argv[argv.indexOf("--socket") + 1];
+const token = argv[argv.indexOf("--token") + 1];
+appendFileSync(${JSON.stringify(pidLogPath)}, String(process.pid) + "\\n");
+try { rmSync(sockPath, { force: true }); } catch {}
+const server = createServer((sock) => {
+  let buf = "";
+  sock.setEncoding("utf8");
+  sock.on("data", (chunk) => {
+    buf += chunk;
+    let idx;
+    while ((idx = buf.indexOf("\\n")) !== -1) {
+      const line = buf.slice(0, idx).trim();
+      buf = buf.slice(idx + 1);
+      if (!line) continue;
+      const req = JSON.parse(line);
+      if (req.method === "auth") {
+        if (req.params?.token !== token) {
+          sock.write(JSON.stringify({ jsonrpc: "2.0", id: req.id, error: { code: -32001, message: "bad token" } }) + "\\n");
+          sock.end();
+          return;
+        }
+        sock.write(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: { ok: true, pid: process.pid } }) + "\\n");
+      } else if (req.method === "ping") {
+        sock.write(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: { ok: true, pid: process.pid } }) + "\\n");
+      } else if (req.method === "apps") {
+        sock.write(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: { apps: [] } }) + "\\n");
+      } else if (req.method === "windows") {
+        // Intentionally hang (never reply) to trigger RPC timeout + daemon recycle
+      } else if (req.method === "shutdown") {
+        // Ignore shutdown on purpose to ensure stopDaemon falls back to killProcessTree
+      }
+    }
+  });
+});
+server.listen(sockPath);
+// Keep process alive even if client closes socket (mirrors UnixSocketServer accept loop)
+setInterval(() => {}, 10_000);
+`,
+      "utf8",
+    );
+    writeFileSync(
+      bundleExePath,
+      `#!/usr/bin/env bash\nexec "${process.execPath}" "${wedgingHelperJs}" "$@"\n`,
+      "utf8",
+    );
+    chmodSync(bundleExePath, 0o755);
+
+    const mockOpenJs = join(dir, "mock-open-wedge.mjs");
+    const mockOpenPath = join(dir, "mock-open-wedge.sh");
+    writeFileSync(
+      mockOpenJs,
+      `
+import { spawn } from "node:child_process";
+import { join } from "node:path";
+const argv = process.argv.slice(2);
+const bundleDir = argv[argv.indexOf("-a") + 1];
+const helperArgs = argv.slice(argv.indexOf("--args") + 1);
+const child = spawn(join(bundleDir, "Contents", "MacOS", "nous-cua-macos"), helperArgs, {
+  detached: true,
+  stdio: "ignore",
+});
+child.unref();
+process.exit(0);
+`,
+      "utf8",
+    );
+    writeFileSync(
+      mockOpenPath,
+      `#!/usr/bin/env bash\nexec "${process.execPath}" "${mockOpenJs}" "$@"\n`,
+      "utf8",
+    );
+    chmodSync(mockOpenPath, 0o755);
+
+    const bridge = new DesktopCuaBridge({
+      policy: { enabled: true, mode: "allowlist_with_l2" },
+      platform: "darwin",
+      helperPath: bundleExePath,
+      macOsOpenCommand: mockOpenPath,
+      requestTimeoutMs: 300,
+    });
+    activeBridges.push(bridge);
+
+    // 1. Start helper via LaunchServices and verify PID captured immediately from `auth`
+    expect((await bridge.apps()).apps).toEqual([]);
+    const firstPid = bridge.getDaemonPid();
+    expect(firstPid).toBeTypeOf("number");
+    expect(isProcessAlive(firstPid!)).toBe(true);
+
+    // 2. Trigger RPC timeout on `windows` -> must recycle & kill first LaunchServices PID!
+    await expect(bridge.windows()).rejects.toThrow(/timed out/i);
+
+    // Wait for async timeout stopDaemon cleanup, then spawn a fresh helper via `apps()`
+    const appsAfterRecycle = await bridge.apps();
+    expect(appsAfterRecycle.apps).toEqual([]);
+    const secondPid = bridge.getDaemonPid();
+    expect(secondPid).toBeTypeOf("number");
+    expect(secondPid).not.toBe(firstPid);
+    expect(isProcessAlive(firstPid!)).toBe(false);
+    expect(isProcessAlive(secondPid!)).toBe(true);
+
+    // 3. Dispose bridge (even though mock ignores `shutdown`) -> must kill second LaunchServices PID!
+    await bridge.dispose();
+    expect(bridge.getDaemonPid()).toBeNull();
+    expect(isProcessAlive(secondPid!)).toBe(false);
+
+    // Every spawned helper PID must be terminated
+    const allPids = readFileSync(pidLogPath, "utf8")
+      .trim()
+      .split("\n")
+      .map((s) => Number(s))
+      .filter((n) => Number.isInteger(n) && n > 0);
+    expect(allPids).toHaveLength(2);
+    for (const pid of allPids) {
+      expect(isProcessAlive(pid)).toBe(false);
+    }
+  }, 20_000);
 });

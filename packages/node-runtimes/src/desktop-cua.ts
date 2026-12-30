@@ -631,6 +631,7 @@ interface ActiveDaemon {
   transportClosed: boolean;
   closed: boolean;
   intentionalShutdown: boolean;
+  stopPromise: Promise<void> | null;
   lineBuffer: string;
   stderrTail: string;
 }
@@ -1842,6 +1843,7 @@ export class DesktopCuaBridge {
   private daemon: ActiveDaemon | null = null;
   private startingPromise: Promise<ActiveDaemon> | null = null;
   private stoppingPromise: Promise<void> | null = null;
+  private readonly activeStopPromises = new Set<Promise<void>>();
   private nextDaemonId = 0;
   private nextRpcId = 0;
   private readonly pending = new Map<number | string, PendingRpc>();
@@ -3007,6 +3009,10 @@ export class DesktopCuaBridge {
       await this.stopDaemon(active, "DesktopCuaBridge disposed");
     }
 
+    if (this.activeStopPromises.size > 0) {
+      await Promise.allSettled([...this.activeStopPromises]);
+    }
+
     for (const [id, pending] of this.pending.entries()) {
       clearTimeout(pending.timer);
       this.pending.delete(id);
@@ -3122,6 +3128,9 @@ export class DesktopCuaBridge {
 
     if (this.stoppingPromise) {
       await this.stoppingPromise;
+    }
+    if (this.activeStopPromises.size > 0) {
+      await Promise.allSettled([...this.activeStopPromises]);
     }
 
     if (this.daemon && !this.daemon.closed && !this.daemon.transportClosed) {
@@ -3251,6 +3260,7 @@ export class DesktopCuaBridge {
       transportClosed: false,
       closed: false,
       intentionalShutdown: false,
+      stopPromise: null,
       lineBuffer: "",
       stderrTail: "",
     };
@@ -3529,6 +3539,7 @@ export class DesktopCuaBridge {
       transportClosed: false,
       closed: false,
       intentionalShutdown: false,
+      stopPromise: null,
       lineBuffer: "",
       stderrTail: stderrState.tail,
     };
@@ -3578,9 +3589,26 @@ export class DesktopCuaBridge {
       });
     }
 
+    const extractPositivePid = (payload: unknown): number | null => {
+      if (
+        payload &&
+        typeof payload === "object" &&
+        "pid" in payload &&
+        typeof (payload as { pid?: unknown }).pid === "number" &&
+        Number.isInteger((payload as { pid: number }).pid) &&
+        (payload as { pid: number }).pid > 0
+      ) {
+        return (payload as { pid: number }).pid;
+      }
+      return null;
+    };
+
     if (socketToken) {
       try {
-        await this.sendRpcOverDaemon(daemon, "auth", { token: socketToken }, 5_000);
+        const authRaw = await this.sendRpcOverDaemon(daemon, "auth", { token: socketToken }, 5_000);
+        if (launchViaOpen && daemon.pid === null) {
+          daemon.pid = extractPositivePid(authRaw);
+        }
       } catch (err) {
         await this.stopDaemon(daemon, "Desktop CUA socket auth failed");
         if (err instanceof DesktopCuaError) throw err;
@@ -3589,20 +3617,11 @@ export class DesktopCuaBridge {
     }
 
     // For LaunchServices-spawned `.app` helpers, capture the actual helper PID via `ping`
-    // so graceful shutdown always has a reliable PID fallback if the shutdown RPC ever stalls.
+    // if `auth` did not already report it so timeout/recycle/dispose can reliably terminate it.
     if (launchViaOpen && daemon.pid === null) {
       try {
         const pingRaw = await this.sendRpcOverDaemon(daemon, "ping", {}, 2_000);
-        if (
-          pingRaw &&
-          typeof pingRaw === "object" &&
-          "pid" in pingRaw &&
-          typeof (pingRaw as { pid?: unknown }).pid === "number" &&
-          Number.isInteger((pingRaw as { pid: number }).pid) &&
-          (pingRaw as { pid: number }).pid > 0
-        ) {
-          daemon.pid = (pingRaw as { pid: number }).pid;
-        }
+        daemon.pid = extractPositivePid(pingRaw);
       } catch {
         // Older helper binaries may not return `pid` in `ping`; shutdown RPC still works cleanly.
       }
@@ -3766,6 +3785,10 @@ export class DesktopCuaBridge {
     reason: string,
     opts?: { intentional?: boolean },
   ): Promise<void> {
+    if (daemon.stopPromise) {
+      return daemon.stopPromise;
+    }
+
     const intentional = opts?.intentional ?? true;
     const task = (async (): Promise<void> => {
       daemon.intentionalShutdown = intentional;
@@ -3811,7 +3834,8 @@ export class DesktopCuaBridge {
       }
 
       if (!daemon.closed) {
-        await Promise.race([daemon.closePromise, sleepUnref(SHUTDOWN_CLOSE_GRACE_MS)]);
+        const closeGraceMs = intentional ? SHUTDOWN_CLOSE_GRACE_MS : 100;
+        await Promise.race([daemon.closePromise, sleepUnref(closeGraceMs)]);
       }
 
       try {
@@ -3823,19 +3847,34 @@ export class DesktopCuaBridge {
       }
 
       if (daemon.pid) {
-        if (!daemon.closed) {
-          await killProcessTree(daemon.pid, 1500);
-          await Promise.race([daemon.closePromise, sleepUnref(5000)]);
-        } else if (daemon.launchViaOpen) {
-          // For LaunchServices-spawned helpers, socket closure does not guarantee process exit if
-          // shutdown RPC failed or stalled; verify PID exited and fall back to terminating it.
-          const exitDeadline = Date.now() + 250;
-          while (Date.now() < exitDeadline && isPidAlive(daemon.pid)) {
-            await sleepUnref(25);
+        if (daemon.launchViaOpen) {
+          // LaunchServices-spawned macOS `.app` helpers are detached from our process tree, so
+          // closing/destroying the Unix socket does NOT guarantee the helper process exited
+          // (especially on RPC timeout/recycle where `shutdown` could not run). Wait briefly for
+          // clean exit on intentional shutdown, then force-terminate via `killProcessTree`.
+          if (intentional) {
+            const exitDeadline = Date.now() + 250;
+            while (Date.now() < exitDeadline && isPidAlive(daemon.pid)) {
+              await sleepUnref(25);
+            }
           }
           if (isPidAlive(daemon.pid)) {
             await killProcessTree(daemon.pid, 1500);
+            const killDeadline = Date.now() + 500;
+            while (Date.now() < killDeadline && isPidAlive(daemon.pid)) {
+              await sleepUnref(25);
+            }
+            if (isPidAlive(daemon.pid) && process.platform !== "win32") {
+              try {
+                process.kill(daemon.pid, "SIGKILL");
+              } catch {
+                // ignore ESRCH/EPERM
+              }
+            }
           }
+        } else if (!daemon.closed) {
+          await killProcessTree(daemon.pid, 1500);
+          await Promise.race([daemon.closePromise, sleepUnref(5000)]);
         }
       }
 
@@ -3856,10 +3895,13 @@ export class DesktopCuaBridge {
       }
     })();
 
+    daemon.stopPromise = task;
     this.stoppingPromise = task;
+    this.activeStopPromises.add(task);
     try {
       await task;
     } finally {
+      this.activeStopPromises.delete(task);
       if (this.stoppingPromise === task) {
         this.stoppingPromise = null;
       }

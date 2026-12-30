@@ -133,7 +133,10 @@ public final class Router {
                     )
                 }
                 authenticated = true
-                let resp = try JsonRpcResponse.success(id: request.id, result: AuthResult(ok: true))
+                let resp = try JsonRpcResponse.success(
+                    id: request.id,
+                    result: AuthResult(ok: true, pid: Int32(ProcessInfo.processInfo.processIdentifier))
+                )
                 return RouteResult(response: resp, shouldExit: false)
             } catch let failure as DesktopCuaFailure {
                 return RouteResult(
@@ -165,7 +168,10 @@ public final class Router {
                     }
                 }
                 return RouteResult(
-                    response: try JsonRpcResponse.success(id: request.id, result: AuthResult(ok: true)),
+                    response: try JsonRpcResponse.success(
+                        id: request.id,
+                        result: AuthResult(ok: true, pid: Int32(ProcessInfo.processInfo.processIdentifier))
+                    ),
                     shouldExit: false
                 )
 

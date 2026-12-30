@@ -334,6 +334,7 @@ export const MobileCuaScreenshotParamsSchema = z.object({
   format: z.enum(["jpeg", "png"]).default("png"),
   quality: z.number().int().min(30).max(95).optional(),
   maxWidth: z.number().int().min(320).max(1920).optional(),
+  inlineImage: z.boolean().optional(),
 });
 export type MobileCuaScreenshotParams = z.infer<typeof MobileCuaScreenshotParamsSchema>;
 
@@ -448,6 +449,7 @@ export const MobileCuaActionParamsSchema = z.object({
   finalObserve: z
     .enum(["delta_snapshot", "snapshot", "screenshot", "none"])
     .default("none"),
+  inlineImage: z.boolean().optional(),
 });
 export type MobileCuaActionParams = z.infer<typeof MobileCuaActionParamsSchema>;
 
@@ -473,6 +475,7 @@ export const MobileCuaScriptParamsSchema = z.object({
   snapshotInteractiveOnly: z.boolean().optional(),
   screenshotFormat: z.enum(["jpeg", "png"]).optional(),
   screenshotMaxWidth: z.number().int().min(320).max(1920).optional(),
+  inlineImage: z.boolean().optional(),
 });
 export type MobileCuaScriptParams = z.infer<typeof MobileCuaScriptParamsSchema>;
 
@@ -859,6 +862,7 @@ export const MobileCuaFlowRunParamsSchema = z.object({
   screenshotFormat: z.enum(["jpeg", "png"]).optional(),
   screenshotQuality: z.number().int().min(30).max(95).optional(),
   screenshotMaxWidth: z.number().int().min(320).max(1920).optional(),
+  inlineImage: z.boolean().optional(),
 });
 export type MobileCuaFlowRunParams = z.infer<typeof MobileCuaFlowRunParamsSchema>;
 export type MobileCuaFlowRunInput = z.input<typeof MobileCuaFlowRunParamsSchema>;
@@ -918,6 +922,7 @@ export const MobileCuaFlowHealParamsSchema = z.object({
   deviceId: z.string().trim().min(1).optional(),
   inputs: z.record(z.string(), MobileCuaFlowInputValueSchema).optional(),
   finalObserve: MobileCuaFinalObserveSchema.optional(),
+  inlineImage: z.boolean().optional(),
 });
 export type MobileCuaFlowHealParams = z.infer<typeof MobileCuaFlowHealParamsSchema>;
 export type MobileCuaFlowHealInput = z.input<typeof MobileCuaFlowHealParamsSchema>;

@@ -20,6 +20,7 @@ import {
   BROWSER_TAKEOVER_REQUEST_INSTRUCTION,
 } from "../browser-takeover-helpers.js";
 import type { HubContext } from "../context.js";
+import { buildMcpImageToolResult } from "../controlled-tools.js";
 import {
   BROWSER_SCREENSHOT_ARTIFACT_TTL_MS,
   MAX_LEASES_PER_SESSION,
@@ -301,6 +302,11 @@ export function registerBrowserCuaMcpTools(ctx: HubContext): void {
           clear: { type: "boolean" },
           fullPage: { type: "boolean" },
           annotate: { type: "boolean" },
+          inlineImage: {
+            type: "boolean",
+            description:
+              "Emit a native MCP image content block when action is 'screenshot' and bytes <= 512 KiB (default true)",
+          },
           script: {
             type: "string",
             minLength: 1,
@@ -411,7 +417,11 @@ export function registerBrowserCuaMcpTools(ctx: HubContext): void {
       ) {
         candidate.target = candidate.value;
       }
-      const params = BrowserActionParamsSchema.parse(candidate);
+      const parsedParams = BrowserActionParamsSchema.parse({
+        ...candidate,
+        ...(args.inlineImage !== undefined ? { inlineImage: args.inlineImage } : {}),
+      });
+      const { inlineImage, ...params } = parsedParams;
       if (params.action === "upload" && (!params.files || params.files.length === 0)) {
         throw new Error(
           "INVALID_ARGUMENT: `nous_browser_act` with action 'upload' requires non-empty `files`",
@@ -456,9 +466,36 @@ export function registerBrowserCuaMcpTools(ctx: HubContext): void {
         lease.leaseId,
         navigatedUrl !== undefined ? { url: navigatedUrl } : undefined,
       );
-      return ctx.services.browser.materializeBrowserActionResult(rawRes, {
+      const materialized = ctx.services.browser.materializeBrowserActionResult(rawRes, {
         sessionId: toolCtx.sessionId,
       });
+      const rawShot =
+        rawRes && typeof rawRes === "object" && !Array.isArray(rawRes)
+          ? (rawRes.screenshot as { base64?: unknown; mimeType?: unknown } | undefined)
+          : undefined;
+      if (
+        params.action === "screenshot" &&
+        rawShot &&
+        typeof rawShot.base64 === "string" &&
+        rawShot.base64.length > 0 &&
+        materialized.artifact &&
+        typeof materialized.artifact === "object"
+      ) {
+        const artifactRef = materialized.artifact as ArtifactRef;
+        return buildMcpImageToolResult(
+          materialized,
+          {
+            base64: rawShot.base64,
+            mimeType:
+              typeof rawShot.mimeType === "string" && rawShot.mimeType.trim().length > 0
+                ? rawShot.mimeType.trim()
+                : artifactRef.mime || "image/jpeg",
+            byteSize: artifactRef.byteSize,
+          },
+          { inlineImage },
+        );
+      }
+      return materialized;
     },
     (args) => {
       const filesList = Array.isArray(args.files)
@@ -504,7 +541,7 @@ export function registerBrowserCuaMcpTools(ctx: HubContext): void {
     {
       name: "nous_browser_inspect",
       description:
-        "Inspect an owned browser lease: 'snapshot', 'screenshot' (stored in ArtifactStore returning compact ArtifactRef, never raw base64), 'errors', 'console', 'network' (redacted summaries), or 'url'.",
+        "Inspect an owned browser lease: 'snapshot', 'screenshot' (stored in ArtifactStore returning compact ArtifactRef + inline MCP image block by default when <= 512 KiB, never raw base64 in JSON), 'errors', 'console', 'network' (redacted summaries), or 'url'.",
       level: "L1",
       group: "browser",
       inputSchema: {
@@ -525,6 +562,11 @@ export function registerBrowserCuaMcpTools(ctx: HubContext): void {
           clear: { type: "boolean" },
           fullPage: { type: "boolean" },
           annotate: { type: "boolean" },
+          inlineImage: {
+            type: "boolean",
+            description:
+              "Emit a native MCP image content block when kind is 'screenshot' and bytes <= 512 KiB (default true)",
+          },
         },
         required: ["kind"],
       },
@@ -573,7 +615,7 @@ export function registerBrowserCuaMcpTools(ctx: HubContext): void {
 
       const mappedAction: BrowserActionParams["action"] =
         kind === "url" ? "get_url" : (kind as BrowserActionParams["action"]);
-      const params = BrowserActionParamsSchema.parse({
+      const parsedParams = BrowserActionParamsSchema.parse({
         leaseId: lease.leaseId,
         action: mappedAction,
         ...(args.delta !== undefined ? { delta: args.delta } : {}),
@@ -583,7 +625,9 @@ export function registerBrowserCuaMcpTools(ctx: HubContext): void {
         ...(args.clear !== undefined ? { clear: args.clear } : {}),
         ...(args.fullPage !== undefined ? { fullPage: args.fullPage } : {}),
         ...(args.annotate !== undefined ? { annotate: args.annotate } : {}),
+        ...(args.inlineImage !== undefined ? { inlineImage: args.inlineImage } : {}),
       });
+      const { inlineImage, ...params } = parsedParams;
 
       const rawRes = await ctx.nodeBridge.callNodeRpc<Record<string, unknown>>(
         lease.nodeId,
@@ -602,7 +646,7 @@ export function registerBrowserCuaMcpTools(ctx: HubContext): void {
         typeof materialized.artifact === "object"
       ) {
         const artifactRef = materialized.artifact as ArtifactRef;
-        return {
+        const payload = {
           leaseId: lease.leaseId,
           nodeId: lease.nodeId,
           profileId: lease.profileId,
@@ -614,6 +658,25 @@ export function registerBrowserCuaMcpTools(ctx: HubContext): void {
             ? { annotations: materialized.annotations }
             : {}),
         };
+        const rawShot =
+          rawRes && typeof rawRes === "object" && !Array.isArray(rawRes)
+            ? (rawRes.screenshot as { base64?: unknown; mimeType?: unknown } | undefined)
+            : undefined;
+        if (rawShot && typeof rawShot.base64 === "string" && rawShot.base64.length > 0) {
+          return buildMcpImageToolResult(
+            payload,
+            {
+              base64: rawShot.base64,
+              mimeType:
+                typeof rawShot.mimeType === "string" && rawShot.mimeType.trim().length > 0
+                  ? rawShot.mimeType.trim()
+                  : artifactRef.mime || "image/jpeg",
+              byteSize: artifactRef.byteSize,
+            },
+            { inlineImage },
+          );
+        }
+        return payload;
       }
       return {
         leaseId: lease.leaseId,

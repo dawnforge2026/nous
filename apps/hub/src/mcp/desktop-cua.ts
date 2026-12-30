@@ -18,6 +18,7 @@ import {
   DesktopCuaPreflightParamsSchema,
   DesktopCuaPreflightResultSchema,
   DesktopCuaScreenshotParamsSchema,
+  DesktopCuaScreenshotResultSchema,
   DesktopCuaScriptParamsSchema,
   DesktopCuaScriptResultSchema,
   DesktopCuaScrollDirectionSchema,
@@ -36,7 +37,10 @@ import {
   type DesktopCuaWindowsResult,
 } from "@nous/protocol";
 import type { HubContext } from "../context.js";
-import type { ControlledToolLevelDecision } from "../controlled-tools.js";
+import {
+  buildMcpImageToolResult,
+  type ControlledToolLevelDecision,
+} from "../controlled-tools.js";
 import {
   applyDesktopCuaFlowHealPatch,
   buildDesktopCuaApprovalSummary,
@@ -402,7 +406,7 @@ export function registerDesktopCuaMcpTools(ctx: HubContext): void {
     {
       name: "nous_computer_screenshot",
       description:
-        "Capture a password-masked screenshot of a desktop window. Stores image bytes in Hub ArtifactStore with a 15-minute TTL and returns compact metadata + ArtifactRef (never raw base64).",
+        "Capture a password-masked screenshot of a desktop window. Stores image bytes in Hub ArtifactStore with a 15-minute TTL and returns compact metadata + ArtifactRef (never raw base64 in JSON), plus an inline MCP image content block by default when <= 512 KiB.",
       level: "L1",
       group: "computer",
       inputSchema: {
@@ -420,29 +424,46 @@ export function registerDesktopCuaMcpTools(ctx: HubContext): void {
           format: { type: "string", enum: ["jpeg", "png"] },
           quality: { type: "integer", minimum: 30, maximum: 95 },
           maxWidth: { type: "integer", minimum: 320, maximum: 1920 },
+          inlineImage: {
+            type: "boolean",
+            description:
+              "Emit a native MCP image content block when screenshot bytes <= 512 KiB (default true; ArtifactRef metadata is always returned)",
+          },
         },
         required: ["windowId"],
       },
     },
     async (args, toolCtx) => {
       const targetNodeId = resolveComputerNodeId(args, toolCtx.sessionId);
-      const params = DesktopCuaScreenshotParamsSchema.parse({
+      const parsedArgs = DesktopCuaScreenshotParamsSchema.parse({
         windowId: args.windowId,
         ...(args.annotated !== undefined ? { annotated: args.annotated } : {}),
         ...(args.format !== undefined ? { format: args.format } : {}),
         ...(args.quality !== undefined ? { quality: args.quality } : {}),
         ...(args.maxWidth !== undefined ? { maxWidth: args.maxWidth } : {}),
+        ...(args.inlineImage !== undefined ? { inlineImage: args.inlineImage } : {}),
       });
+      const { inlineImage, ...rpcParams } = parsedArgs;
       const raw = await callDesktopCuaRpcChecked<unknown>(
         targetNodeId,
         "computer.screenshot",
-        params,
-        { timeoutMs: 30_000, windowId: params.windowId },
+        rpcParams,
+        { timeoutMs: 30_000, windowId: rpcParams.windowId },
       );
-      return ctx.services.browser.materializeDesktopCuaScreenshot(raw, {
+      const rawShot = DesktopCuaScreenshotResultSchema.parse(raw);
+      const materialized = ctx.services.browser.materializeDesktopCuaScreenshot(rawShot, {
         nodeId: targetNodeId,
         sessionId: toolCtx.sessionId,
       });
+      return buildMcpImageToolResult(
+        materialized as unknown as Record<string, unknown>,
+        {
+          base64: rawShot.base64,
+          mimeType: rawShot.mimeType,
+          byteSize: materialized.byteSize,
+        },
+        { inlineImage },
+      );
     },
     (args) => ({
       summary: `Capture Desktop CUA screenshot of window "${String(args.windowId ?? "")}"`,
@@ -1043,6 +1064,11 @@ export function registerDesktopCuaMcpTools(ctx: HubContext): void {
           screenshotMaxWidth: { type: "integer", minimum: 320, maximum: 1920 },
           snapshotMaxDepth: { type: "integer", minimum: 1, maximum: 16 },
           snapshotInteractiveOnly: { type: "boolean" },
+          inlineImage: {
+            type: "boolean",
+            description:
+              "Emit a native MCP image content block when finalObserve is 'screenshot' and bytes <= 512 KiB (default true)",
+          },
         },
         required: ["windowId", "script"],
       },
@@ -1052,7 +1078,7 @@ export function registerDesktopCuaMcpTools(ctx: HubContext): void {
       if (typeof args.script !== "string" || args.script.trim().length === 0) {
         throw new Error("INVALID_ARGUMENT: `script` must be a non-empty string");
       }
-      const params = DesktopCuaScriptParamsSchema.parse({
+      const parsedParams = DesktopCuaScriptParamsSchema.parse({
         windowId: args.windowId,
         script: args.script,
         ...(args.maxOps !== undefined ? { maxOps: args.maxOps } : {}),
@@ -1070,7 +1096,9 @@ export function registerDesktopCuaMcpTools(ctx: HubContext): void {
         ...(args.snapshotInteractiveOnly !== undefined
           ? { snapshotInteractiveOnly: args.snapshotInteractiveOnly }
           : {}),
+        ...(args.inlineImage !== undefined ? { inlineImage: args.inlineImage } : {}),
       });
+      const { inlineImage, ...params } = parsedParams;
       const rpcTimeoutMs = Math.min(Math.max((params.timeoutMs ?? 25_000) + 10_000, 35_000), 75_000);
       const raw = await callDesktopCuaRpcChecked<unknown>(
         targetNodeId,
@@ -1080,19 +1108,28 @@ export function registerDesktopCuaMcpTools(ctx: HubContext): void {
       );
       const parsed = DesktopCuaScriptResultSchema.parse(raw);
       if (parsed.finalScreenshot) {
+        const rawShot = parsed.finalScreenshot;
         const materializedScreenshot = ctx.services.browser.materializeDesktopCuaScreenshot(
-          parsed.finalScreenshot,
+          rawShot,
           {
             nodeId: targetNodeId,
             sessionId: toolCtx.sessionId,
           },
         );
         const { finalScreenshot: _rawShot, ...rest } = parsed;
-        return {
-          nodeId: targetNodeId,
-          ...rest,
-          finalScreenshot: materializedScreenshot,
-        };
+        return buildMcpImageToolResult(
+          {
+            nodeId: targetNodeId,
+            ...rest,
+            finalScreenshot: materializedScreenshot,
+          },
+          {
+            base64: rawShot.base64,
+            mimeType: rawShot.mimeType,
+            byteSize: materializedScreenshot.byteSize,
+          },
+          { inlineImage },
+        );
       }
       return { nodeId: targetNodeId, ...parsed };
     },
@@ -1201,6 +1238,11 @@ export function registerDesktopCuaMcpTools(ctx: HubContext): void {
           screenshotMaxWidth: { type: "integer", minimum: 320, maximum: 1920 },
           snapshotMaxDepth: { type: "integer", minimum: 1, maximum: 16 },
           snapshotInteractiveOnly: { type: "boolean" },
+          inlineImage: {
+            type: "boolean",
+            description:
+              "Emit a native MCP image content block when finalObserve is 'screenshot' and bytes <= 512 KiB (default true)",
+          },
           stepId: { type: "string", description: "For `heal`: target step id to patch" },
           stepIndex: { type: "integer", minimum: 0, description: "For `heal`: 0-based step index to patch" },
           locators: {
@@ -1226,11 +1268,15 @@ export function registerDesktopCuaMcpTools(ctx: HubContext): void {
       const materializeRunResult = (
         rawResult: unknown,
         nodeId: string,
-      ) => {
+      ): {
+        data: Record<string, unknown>;
+        inlineImage?: { base64: string; mimeType: string; byteSize: number };
+      } => {
         const parsed = DesktopCuaFlowRunResultSchema.parse(rawResult);
         if (parsed.finalScreenshot) {
+          const rawShot = parsed.finalScreenshot;
           const materializedScreenshot = ctx.services.browser.materializeDesktopCuaScreenshot(
-            parsed.finalScreenshot,
+            rawShot,
             {
               nodeId,
               sessionId: toolCtx.sessionId,
@@ -1238,12 +1284,19 @@ export function registerDesktopCuaMcpTools(ctx: HubContext): void {
           );
           const { finalScreenshot: _rawShot, ...rest } = parsed;
           return {
-            nodeId,
-            ...rest,
-            finalScreenshot: materializedScreenshot,
+            data: {
+              nodeId,
+              ...rest,
+              finalScreenshot: materializedScreenshot,
+            },
+            inlineImage: {
+              base64: rawShot.base64,
+              mimeType: rawShot.mimeType,
+              byteSize: materializedScreenshot.byteSize,
+            },
           };
         }
-        return { nodeId, ...parsed };
+        return { data: { nodeId, ...parsed } };
       };
 
       switch (action) {
@@ -1373,19 +1426,27 @@ export function registerDesktopCuaMcpTools(ctx: HubContext): void {
             ...(args.snapshotInteractiveOnly !== undefined
               ? { snapshotInteractiveOnly: args.snapshotInteractiveOnly }
               : {}),
+            ...(args.inlineImage !== undefined ? { inlineImage: args.inlineImage } : {}),
           });
+          const { inlineImage, ...rpcRunParams } = runParams;
           const rpcTimeoutMs = Math.min(
-            Math.max((runParams.timeoutMs ?? 45_000) + 10_000, 35_000),
+            Math.max((rpcRunParams.timeoutMs ?? 45_000) + 10_000, 35_000),
             75_000,
           );
           try {
             const raw = await callDesktopCuaRpcChecked<unknown>(
               targetNodeId,
               "computer.flow_run",
-              runParams,
-              { timeoutMs: rpcTimeoutMs, windowId: runParams.windowId },
+              rpcRunParams,
+              { timeoutMs: rpcTimeoutMs, windowId: rpcRunParams.windowId },
             );
-            return materializeRunResult(raw, targetNodeId);
+            const materialized = materializeRunResult(raw, targetNodeId);
+            if (materialized.inlineImage) {
+              return buildMcpImageToolResult(materialized.data, materialized.inlineImage, {
+                inlineImage,
+              });
+            }
+            return materialized.data;
           } catch (err) {
             const rawMsg = err instanceof Error ? err.message : String(err);
             const safeMsg = scrubFlowInputsFromErrorMessage(rawMsg, rawInputs);
@@ -1412,6 +1473,7 @@ export function registerDesktopCuaMcpTools(ctx: HubContext): void {
             ...(args.inputs !== undefined ? { inputs: args.inputs } : {}),
             ...(args.focusPolicy !== undefined ? { focusPolicy: args.focusPolicy } : {}),
             ...(args.finalObserve !== undefined ? { finalObserve: args.finalObserve } : {}),
+            ...(args.inlineImage !== undefined ? { inlineImage: args.inlineImage } : {}),
           });
           if (healParams.replayRemaining && !healParams.windowId) {
             throw new Error(
@@ -1494,8 +1556,8 @@ export function registerDesktopCuaMcpTools(ctx: HubContext): void {
               runParams,
               { timeoutMs: rpcTimeoutMs, windowId: runParams.windowId },
             );
-            const runResult = materializeRunResult(raw, targetNodeId);
-            return {
+            const materialized = materializeRunResult(raw, targetNodeId);
+            const payload = {
               nodeId: targetNodeId,
               flow: saved.flow,
               healedStepIndex,
@@ -1503,8 +1565,14 @@ export function registerDesktopCuaMcpTools(ctx: HubContext): void {
               path: saved.path,
               commitOid: saved.commitOid,
               replayed: true,
-              runResult,
+              runResult: materialized.data,
             };
+            if (materialized.inlineImage) {
+              return buildMcpImageToolResult(payload, materialized.inlineImage, {
+                inlineImage: healParams.inlineImage,
+              });
+            }
+            return payload;
           } catch (err) {
             const rawMsg = err instanceof Error ? err.message : String(err);
             const safeMsg = scrubFlowInputsFromErrorMessage(rawMsg, rawInputs);
