@@ -11,17 +11,20 @@ private final class MutableMockTransport: HubTransport, @unchecked Sendable {
     private var _pingDelayMs: UInt64
     private var _pingCount: Int = 0
     private var _closeCount: Int = 0
+    private let onPingEntered: (@Sendable () async -> Void)?
 
     init(
         kind: ConnectionBadge,
         endpoint: String,
         shouldFailPing: Bool = false,
-        pingDelayMs: UInt64 = 5
+        pingDelayMs: UInt64 = 0,
+        onPingEntered: (@Sendable () async -> Void)? = nil
     ) {
         self.transportKind = kind
         self.endpointDescription = endpoint
         self._shouldFailPing = shouldFailPing
         self._pingDelayMs = pingDelayMs
+        self.onPingEntered = onPingEntered
     }
 
     var pingCount: Int { lock.withLock { _pingCount } }
@@ -64,6 +67,9 @@ private final class MutableMockTransport: HubTransport, @unchecked Sendable {
             _pingCount += 1
             return (_pingDelayMs, _shouldFailPing)
         }
+        if let onPingEntered {
+            await onPingEntered()
+        }
         if delayMs > 0 {
             try await Task.sleep(nanoseconds: delayMs * 1_000_000)
         }
@@ -75,6 +81,31 @@ private final class MutableMockTransport: HubTransport, @unchecked Sendable {
 
     func close() async {
         lock.withLock { _closeCount += 1 }
+    }
+}
+
+private actor AsyncGate {
+    private var isOpen = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    func open() {
+        isOpen = true
+        let pending = waiters
+        waiters.removeAll()
+        for waiter in pending {
+            waiter.resume()
+        }
+    }
+
+    func wait() async {
+        if isOpen { return }
+        await withCheckedContinuation { continuation in
+            if isOpen {
+                continuation.resume()
+            } else {
+                waiters.append(continuation)
+            }
+        }
     }
 }
 
@@ -187,14 +218,14 @@ final class SmartRouterTransitionAndColdStartTests: XCTestCase {
         let directReachable = LockedBool(true)
         let relayFactoryCalls = LockedInt()
         let hotSwitchedBadges = LockedBadges()
-        let initialDirect = MutableMockTransport(kind: .directLan, endpoint: "http://192.168.10.5:8790", shouldFailPing: false, pingDelayMs: 5)
+        let initialDirect = MutableMockTransport(kind: .directLan, endpoint: "http://192.168.10.5:8790", shouldFailPing: false, pingDelayMs: 0)
         let directFactoryCalls = LockedInt()
 
         let router = SmartRouter(
             hub: hub,
             deviceToken: "tok",
             identity: peerIdentity,
-            directHeadStartMs: 20,
+            directHeadStartMs: 250,
             enablePathMonitor: false,
             directFactory: { url, _, _ in
                 let call = directFactoryCalls.increment()
@@ -205,12 +236,12 @@ final class SmartRouterTransitionAndColdStartTests: XCTestCase {
                     kind: .directLan,
                     endpoint: url.absoluteString,
                     shouldFailPing: !directReachable.value,
-                    pingDelayMs: 5
+                    pingDelayMs: 0
                 )
             },
             relayFactory: { _, _, _, _ in
                 relayFactoryCalls.increment()
-                return MutableMockTransport(kind: .e2eeRelay, endpoint: "wss://relay.example.org/ws", shouldFailPing: false, pingDelayMs: 5)
+                return MutableMockTransport(kind: .e2eeRelay, endpoint: "wss://relay.example.org/ws", shouldFailPing: false, pingDelayMs: 0)
             },
             onTransportChanged: { _, status in
                 hotSwitchedBadges.append(status.badge)
@@ -289,6 +320,8 @@ final class SmartRouterTransitionAndColdStartTests: XCTestCase {
         let directReachable = LockedBool(false)
         let directProbes = LockedInt()
         let hotSwitchedBadges = LockedBadges()
+        let probe2Entered = AsyncGate()
+        let releaseProbe2 = AsyncGate()
 
         let router = SmartRouter(
             hub: hub,
@@ -298,17 +331,28 @@ final class SmartRouterTransitionAndColdStartTests: XCTestCase {
             enablePathMonitor: false,
             directFactory: { url, _, _ in
                 let attempt = directProbes.increment()
-                // Make probe #2 (first transition probe) slow so burst transitions arrive while `isTransitionProbing == true`
-                let delayMs: UInt64 = (attempt == 2) ? 90 : 5
+                if attempt == 2 {
+                    // Hold probe #2 deterministically until all burst transitions have been queued
+                    return MutableMockTransport(
+                        kind: .directLan,
+                        endpoint: url.absoluteString,
+                        shouldFailPing: true,
+                        pingDelayMs: 0,
+                        onPingEntered: {
+                            await probe2Entered.open()
+                            await releaseProbe2.wait()
+                        }
+                    )
+                }
                 return MutableMockTransport(
                     kind: .directLan,
                     endpoint: url.absoluteString,
                     shouldFailPing: !directReachable.value,
-                    pingDelayMs: delayMs
+                    pingDelayMs: 0
                 )
             },
             relayFactory: { _, _, _, _ in
-                MutableMockTransport(kind: .e2eeRelay, endpoint: "wss://relay.example.org/ws", shouldFailPing: false, pingDelayMs: 5)
+                MutableMockTransport(kind: .e2eeRelay, endpoint: "wss://relay.example.org/ws", shouldFailPing: false, pingDelayMs: 0)
             },
             onTransportChanged: { _, status in
                 hotSwitchedBadges.append(status.badge)
@@ -320,20 +364,21 @@ final class SmartRouterTransitionAndColdStartTests: XCTestCase {
         XCTAssertEqual(initial.transportKind, .e2eeRelay)
         XCTAssertEqual(directProbes.value, 1)
 
-        // 2. Start Transition #1 (probe #2 takes 90ms and fails while Direct is still unreachable)
+        // 2. Start Transition #1 (probe #2 blocks on `releaseProbe2` while `isTransitionProbing == true`)
         let firstTransition = Task {
             await router.handleNetworkTransition(interfaceKind: .wifi, pathSignature: "wifi-1")
         }
 
-        // Wait until Transition #1 is actively probing, then flip Direct reachable & fire 3 burst transitions
-        try await Task.sleep(nanoseconds: 25_000_000)
+        // Wait deterministically until Transition #1 is actively inside probe #2, then flip Direct reachable & fire 3 burst transitions
+        await probe2Entered.wait()
         directReachable.value = true
 
         await router.handleNetworkTransition(interfaceKind: .cellular, pathSignature: "cell-1")
         await router.handleNetworkTransition(interfaceKind: .wifi, pathSignature: "wifi-2")
         await router.handleNetworkTransition(interfaceKind: .wifi, pathSignature: "wifi-3")
 
-        // Wait for Transition #1 + its single coalesced follow-up probe to finish
+        // Release probe #2 so Transition #1 finishes and runs its single coalesced follow-up probe
+        await releaseProbe2.open()
         await firstTransition.value
 
         let status = await router.status
