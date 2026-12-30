@@ -2,7 +2,7 @@ import { existsSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, extname, isAbsolute, join, resolve, sep } from "node:path";
 import { redactSecrets } from "@nous/knowledge";
-import { probeCustomQuotaProvider } from "@nous/node-runtimes";
+import { computeQuotaAccountFingerprint, probeCustomQuotaProvider } from "@nous/node-runtimes";
 import {
   CliUpdateResultSchema,
   CustomQuotaProviderConfigSchema,
@@ -26,7 +26,13 @@ import {
   type ProviderQuotaResponse,
   type QuotaWindow,
 } from "@nous/protocol";
-import { GuardrailError, type NodeRecord } from "@nous/core-engine";
+import {
+  deleteProviderQuotaSnapshotsByProvider,
+  GuardrailError,
+  loadProviderQuotaSnapshots,
+  upsertProviderQuotaSnapshot,
+  type NodeRecord,
+} from "@nous/core-engine";
 import type { HubContext } from "../context.js";
 import { NodeRpcError } from "../desktop-cua-helpers.js";
 import { assertSafeOutboundUrl } from "../utils/outbound-url.js";
@@ -558,6 +564,8 @@ export class HubCliQuotaService {
   private readonly quotaCache = new Map<string, QuotaCacheRecord>();
   private readonly quotaInFlight = new Map<string, Promise<void>>();
   private readonly nodeQuotaStatus = new Map<string, ProviderQuotaNodeStatus>();
+  private readonly nodeProbeLatencyMs = new Map<string, number>();
+  private readonly nodeLastSafeAllProbeAt = new Map<string, number>();
   private customProviders: CustomQuotaProviderConfig[] = [];
   private policy: ProviderQuotaPolicy;
   private backgroundTimer: NodeJS.Timeout | null = null;
@@ -574,6 +582,7 @@ export class HubCliQuotaService {
     this.jitter = opts.jitter ?? Math.random;
     this.policy = this.loadPersistedPolicy(opts.initialPolicy);
     this.customProviders = this.loadPersistedCustomProviders();
+    this.hydrateQuotaCacheFromDb();
     this.backgroundIntervalMs =
       opts.backgroundRefreshIntervalMs === 0
         ? 0
@@ -588,6 +597,77 @@ export class HubCliQuotaService {
     this.hubInternalPaths = (opts.hubInternalPaths ?? [])
       .filter((p) => typeof p === "string" && p.trim().length > 0)
       .map((p) => canonicalizePathPreservingMissingTail(p.trim()));
+  }
+
+  private hydrateQuotaCacheFromDb(): void {
+    try {
+      const persisted = loadProviderQuotaSnapshots(this.ctx.coreDb.db);
+      for (const snap of persisted) {
+        const provider = normalizeQuotaProviderId(snap.provider);
+        const key = this.quotaKey(snap.nodeId, provider);
+        const fp = this.resolveEffectiveAccountFingerprint({
+          ...snap.reading,
+          provider,
+        });
+        const reading: ProviderQuotaReading = {
+          ...snap.reading,
+          nodeId: snap.nodeId,
+          provider,
+          ...(fp ? { accountFingerprint: fp } : {}),
+        };
+        this.quotaCache.set(key, {
+          lastValid: reading.status === "ok" ? reading : null,
+          latest: reading,
+          consecutive429s: 0,
+          cooldownUntilMs: reading.cooldownUntilMs ?? null,
+          authCircuitOpen: false,
+          failedCredentialFingerprint: null,
+        });
+      }
+    } catch {
+      // Best-effort hydration on startup
+    }
+  }
+
+  private persistQuotaSnapshotSafe(reading: ProviderQuotaReading): void {
+    try {
+      upsertProviderQuotaSnapshot(this.ctx.coreDb.db, reading, this.now());
+    } catch {
+      // Best-effort persistence (ignore DB closed during teardown)
+    }
+  }
+
+  private resolveEffectiveAccountFingerprint(reading: ProviderQuotaReading): string | null {
+    if (
+      typeof reading.accountFingerprint === "string" &&
+      /^[a-f0-9]{16,64}$/.test(reading.accountFingerprint)
+    ) {
+      return reading.accountFingerprint;
+    }
+    if (reading.status !== "ok") {
+      return null;
+    }
+    return computeQuotaAccountFingerprint({
+      provider: reading.provider,
+      planType: reading.planType,
+      windows: reading.windows,
+      buckets: reading.buckets,
+    });
+  }
+
+  private broadcastQuotaUpdated(nodeIds: string[]): void {
+    try {
+      this.ctx.broadcastUi({
+        scope: "system",
+        event: {
+          type: "provider_quota_updated",
+          generatedAt: this.now(),
+          nodeIds,
+        },
+      });
+    } catch {
+      // Best-effort UI notification
+    }
   }
 
   private validateCustomProviderSecurity(cfg: CustomQuotaProviderConfig): void {
@@ -862,11 +942,17 @@ export class HubCliQuotaService {
   }
 
   private clearCachedReadingsForProvider(providerId: string): void {
-    const suffix = `::${normalizeQuotaProviderId(providerId)}`;
+    const normalized = normalizeQuotaProviderId(providerId);
+    const suffix = `::${normalized}`;
     for (const key of [...this.quotaCache.keys()]) {
       if (key.endsWith(suffix)) {
         this.quotaCache.delete(key);
       }
+    }
+    try {
+      deleteProviderQuotaSnapshotsByProvider(this.ctx.coreDb.db, normalized);
+    } catch {
+      // Best-effort DB cleanup
     }
   }
 
@@ -1046,6 +1132,8 @@ export class HubCliQuotaService {
   }
 
   public startBackgroundRefresh(): void {
+    // Non-blocking startup prewarm for any already-online nodes / hub custom providers
+    this.prewarmOnlineNodes();
     if (this.backgroundTimer || this.backgroundIntervalMs <= 0) return;
     this.backgroundTimer = setInterval(() => {
       // Only gently refresh safe native CLI adapters (antigravity, codex) while UI clients are subscribed.
@@ -1053,9 +1141,108 @@ export class HubCliQuotaService {
       const subscribedClients =
         this.ctx.uiSockets.clients.size + this.ctx.uiSockets.virtualClientCount;
       if (subscribedClients <= 0) return;
-      void this.refreshSafeNativeQuotaForAllOnlineNodes({ force: false }).catch(() => undefined);
+      void this.refreshSafeNativeQuotaForAllOnlineNodes({ force: false })
+        .then(() => {
+          const onlineIds = this.ctx.orchestrator
+            .listNodes()
+            .filter((n) => this.ctx.nodeBridge.isNodeConnected(n.id))
+            .map((n) => n.id);
+          if (onlineIds.length > 0) {
+            this.broadcastQuotaUpdated(onlineIds);
+          }
+        })
+        .catch(() => undefined);
     }, this.backgroundIntervalMs);
     this.backgroundTimer.unref();
+  }
+
+  /**
+   * Triggers a non-blocking async prewarm for all currently online nodes (and enabled Hub-scoped
+   * custom providers) so subsequent popover opens serve warm snapshots in <50ms.
+   */
+  public prewarmOnlineNodes(): void {
+    const onlineNodes = this.ctx.orchestrator
+      .listNodes()
+      .filter(
+        (n) =>
+          this.ctx.nodeBridge.isNodeConnected(n.id) && n.capabilities?.providerQuota === true,
+      );
+    const hasHubCustoms = this.customProviders.some((c) => c.enabled && c.scope === "hub");
+    if (onlineNodes.length === 0 && !hasHubCustoms) return;
+    void Promise.all([
+      hasHubCustoms ? this.refreshHubCustomProviders({ force: false }) : Promise.resolve(),
+      onlineNodes.length > 0
+        ? this.refreshSafeNativeQuotaForNodes(onlineNodes, {
+            force: false,
+            deduplicateAcrossNodes: true,
+          })
+        : Promise.resolve(),
+    ])
+      .then(() => {
+        const ids = onlineNodes.map((n) => n.id);
+        if (hasHubCustoms) ids.push(HUB_QUOTA_NODE_ID);
+        if (ids.length > 0) this.broadcastQuotaUpdated(ids);
+      })
+      .catch(() => undefined);
+  }
+
+  /**
+   * Triggers a non-blocking async prewarm when a node registers or reconnects.
+   * Only dispatches to nodes advertising `capabilities.providerQuota === true` so legacy,
+   * minimal, or insecure-transport nodes never receive unsolicited `node.provider_quota` RPCs.
+   * Respects freshness TTL and cross-node same-account deduplication (zero Claude OAuth calls).
+   */
+  public prewarmNode(nodeId: string): void {
+    const node = this.ctx.orchestrator.getNode(nodeId);
+    if (!node || !this.ctx.nodeBridge.isNodeConnected(nodeId)) return;
+    if (node.capabilities?.providerQuota !== true) return;
+
+    const now = this.now();
+    // If this node already shares a known fingerprint with another online node that holds a
+    // fresh reading, fan out that fresh reading immediately without spawning a redundant probe.
+    for (const builtinProv of ["antigravity", "codex"] as const) {
+      const existing = this.quotaCache.get(this.quotaKey(node.id, builtinProv));
+      const existingFp = existing?.latest.accountFingerprint;
+      if (!existingFp) continue;
+      if (now - existing.latest.fetchedAt < this.policy.freshnessTtlMs) continue;
+      const freshSibling = this.findFreshOnlineSiblingReading(node.id, builtinProv, existingFp, now);
+      if (freshSibling) {
+        this.mergeQuotaReadingIntoCache(node, {
+          ...freshSibling,
+          nodeId: node.id,
+          nodeName: node.name,
+          accountFingerprint: existingFp,
+        });
+      }
+    }
+
+    void this.refreshSafeNativeQuotaForNode(node, { force: false })
+      .then(() => {
+        this.broadcastQuotaUpdated([node.id]);
+      })
+      .catch(() => undefined);
+  }
+
+  private findFreshOnlineSiblingReading(
+    excludeNodeId: string,
+    provider: string,
+    accountFingerprint: string,
+    now: number,
+  ): ProviderQuotaReading | null {
+    for (const other of this.ctx.orchestrator.listNodes()) {
+      if (other.id === excludeNodeId) continue;
+      if (!this.ctx.nodeBridge.isNodeConnected(other.id)) continue;
+      const rec = this.quotaCache.get(this.quotaKey(other.id, provider));
+      if (
+        rec &&
+        rec.latest.status === "ok" &&
+        rec.latest.accountFingerprint === accountFingerprint &&
+        now - rec.latest.fetchedAt < this.policy.freshnessTtlMs
+      ) {
+        return rec.latest;
+      }
+    }
+    return null;
   }
 
   public stopBackgroundRefresh(): void {
@@ -1569,6 +1756,9 @@ export class HubCliQuotaService {
       authCircuitOpen: prev?.authCircuitOpen ?? false,
       failedCredentialFingerprint: prev?.failedCredentialFingerprint ?? null,
     });
+    if (reading.status === "ok") {
+      this.persistQuotaSnapshotSafe(reading);
+    }
   }
 
   private mergeQuotaReadingIntoCache(
@@ -1580,7 +1770,7 @@ export class HubCliQuotaService {
     const key = this.quotaKey(node.id, provider);
     const prev = this.quotaCache.get(key);
 
-    const sanitized: ProviderQuotaReading = {
+    const baseSanitized: ProviderQuotaReading = {
       ...incoming,
       nodeId: node.id,
       nodeName: node.name,
@@ -1588,6 +1778,10 @@ export class HubCliQuotaService {
       displayName: incoming.displayName || providerDisplayName(provider),
       lastError: incoming.lastError ? redactSecrets(incoming.lastError).slice(0, 512) : null,
     };
+    const effectiveFp = this.resolveEffectiveAccountFingerprint(baseSanitized);
+    const sanitized: ProviderQuotaReading = effectiveFp
+      ? { ...baseSanitized, accountFingerprint: effectiveFp }
+      : baseSanitized;
 
     if (sanitized.status === "ok") {
       this.quotaCache.set(key, {
@@ -1598,6 +1792,7 @@ export class HubCliQuotaService {
         authCircuitOpen: false,
         failedCredentialFingerprint: null,
       });
+      this.persistQuotaSnapshotSafe(sanitized);
       return sanitized;
     }
 
@@ -1663,6 +1858,9 @@ export class HubCliQuotaService {
       authCircuitOpen: prev?.authCircuitOpen ?? false,
       failedCredentialFingerprint: prev?.failedCredentialFingerprint ?? null,
     });
+    if (!prev?.lastValid && sanitized.status === "unavailable") {
+      this.persistQuotaSnapshotSafe(sanitized);
+    }
     return this.materializeReading(this.quotaCache.get(key)!);
   }
 
@@ -1685,8 +1883,19 @@ export class HubCliQuotaService {
       }
     }
 
+    const isStaleByTtl =
+      latest.source !== "passive_session" &&
+      (latest.status === "ok" || latest.status === "unavailable") &&
+      now - latest.fetchedAt >= this.policy.freshnessTtlMs;
+
     return {
       ...latest,
+      ...(isStaleByTtl
+        ? {
+            stale: true,
+            staleReason: latest.staleReason ?? "stale_cache",
+          }
+        : {}),
       cooldownUntilMs: record.cooldownUntilMs ?? latest.cooldownUntilMs ?? null,
     };
   }
@@ -1793,9 +2002,15 @@ export class HubCliQuotaService {
       ? [targetProv]
       : ["antigravity", "codex", ...matchingCustoms.map((c) => c.id)];
     if (!opts.force) {
+      const lastSafeAllAt = this.nodeLastSafeAllProbeAt.get(node.id);
+      const safeAllRecentlyProbed =
+        lastSafeAllAt !== undefined && now - lastSafeAllAt < this.policy.freshnessTtlMs;
       const allFresh = providersToCheck.every((p) => {
         const rec = this.quotaCache.get(this.quotaKey(node.id, p));
-        return rec !== undefined && now - rec.latest.fetchedAt < this.policy.freshnessTtlMs;
+        if (rec !== undefined) {
+          return now - rec.latest.fetchedAt < this.policy.freshnessTtlMs;
+        }
+        return (p === "antigravity" || p === "codex") && safeAllRecentlyProbed;
       });
       if (allFresh) {
         this.nodeQuotaStatus.set(node.id, {
@@ -1816,6 +2031,7 @@ export class HubCliQuotaService {
     }
 
     const task = (async () => {
+      const probeStartMs = Date.now();
       try {
         const raw = await this.ctx.nodeBridge.callNodeRpc<unknown>(
           node.id,
@@ -1830,9 +2046,18 @@ export class HubCliQuotaService {
           },
           { priority: "control", timeoutMs: 30_000 },
         );
+        const elapsedMs = Math.max(0, Date.now() - probeStartMs);
+        const prevLatency = this.nodeProbeLatencyMs.get(node.id);
+        this.nodeProbeLatencyMs.set(
+          node.id,
+          prevLatency === undefined ? elapsedMs : Math.round(prevLatency * 0.5 + elapsedMs * 0.5),
+        );
         const report = NodeProviderQuotaReportSchema.parse(raw);
         for (const reading of report.readings) {
           this.mergeQuotaReadingIntoCache(node, reading);
+        }
+        if (!targetProv) {
+          this.nodeLastSafeAllProbeAt.set(node.id, this.now());
         }
         this.nodeQuotaStatus.set(node.id, {
           nodeId: node.id,
@@ -2008,14 +2233,278 @@ export class HubCliQuotaService {
     await task;
   }
 
+  private async refreshSafeNativeQuotaForNodes(
+    nodes: NodeRecord[],
+    opts: { provider?: string; force: boolean; deduplicateAcrossNodes: boolean },
+  ): Promise<void> {
+    const targetProv = opts.provider ? normalizeQuotaProviderId(opts.provider) : undefined;
+    if (targetProv === "claude") return;
+
+    const onlineNodes: NodeRecord[] = [];
+    for (const node of nodes) {
+      if (this.ctx.nodeBridge.isNodeConnected(node.id)) {
+        onlineNodes.push(node);
+      } else {
+        this.nodeQuotaStatus.set(node.id, {
+          nodeId: node.id,
+          nodeName: node.name,
+          status: "offline",
+          error: null,
+        });
+      }
+    }
+
+    if (onlineNodes.length === 0) return;
+
+    if (!opts.deduplicateAcrossNodes || onlineNodes.length <= 1) {
+      await Promise.all(
+        onlineNodes.map((node) =>
+          this.refreshSafeNativeQuotaForNode(node, {
+            provider: targetProv,
+            force: opts.force,
+          }),
+        ),
+      );
+      return;
+    }
+
+    const now = this.now();
+    const builtinProviders = targetProv
+      ? (["antigravity", "codex"].includes(targetProv) ? [targetProv] : [])
+      : ["antigravity", "codex"];
+
+    // Partition online nodes by (provider, accountFingerprint) so only 1 primary/fastest online
+    // node is probed per shared account each refresh cycle, and its reading fans out to siblings.
+    const dedupPrimaryPlans = new Map<
+      string,
+      { provider: string; fp: string; primary: NodeRecord; siblings: NodeRecord[] }
+    >();
+    const dedupSkipped = new Set<string>();
+
+    for (const prov of builtinProviders) {
+      const byFp = new Map<string, NodeRecord[]>();
+      for (const node of onlineNodes) {
+        const rec = this.quotaCache.get(this.quotaKey(node.id, prov));
+        const fp = rec?.latest.accountFingerprint;
+        if (!fp) continue;
+        const list = byFp.get(fp) ?? [];
+        list.push(node);
+        byFp.set(fp, list);
+      }
+
+      for (const [fp, group] of byFp) {
+        if (group.length < 2) continue;
+        // Prefer the fastest previously observed online node (tie-break deterministically by nodeId)
+        const sorted = [...group].sort((a, b) => {
+          const la = this.nodeProbeLatencyMs.get(a.id) ?? Number.POSITIVE_INFINITY;
+          const lb = this.nodeProbeLatencyMs.get(b.id) ?? Number.POSITIVE_INFINITY;
+          if (la !== lb) return la - lb;
+          return a.id.localeCompare(b.id);
+        });
+        const primary = sorted[0]!;
+        const siblings = sorted.slice(1);
+        dedupPrimaryPlans.set(`${primary.id}::${prov}`, {
+          provider: prov,
+          fp,
+          primary,
+          siblings,
+        });
+        for (const sib of siblings) {
+          dedupSkipped.add(`${sib.id}::${prov}`);
+        }
+      }
+    }
+
+    // Track sibling promises so concurrent readers see `refreshing: true` for deduplicated siblings too.
+    const siblingDeferreds = new Map<string, () => void>();
+    for (const plan of dedupPrimaryPlans.values()) {
+      for (const sib of plan.siblings) {
+        const fk = `${sib.id}::${plan.provider}`;
+        if (!this.quotaInFlight.has(fk)) {
+          let release!: () => void;
+          const p = new Promise<void>((resolve) => {
+            release = resolve;
+          });
+          this.quotaInFlight.set(fk, p);
+          siblingDeferreds.set(fk, () => {
+            this.quotaInFlight.delete(fk);
+            release();
+          });
+        }
+      }
+    }
+
+    try {
+      const nodeTasks = onlineNodes.map(async (node) => {
+        const nodeCustoms = this.customProviders.filter(
+          (c) =>
+            c.enabled &&
+            c.scope === "node" &&
+            c.nodeId === node.id &&
+            (!targetProv || c.id === targetProv),
+        );
+        const allNodeProviders = targetProv
+          ? [targetProv]
+          : ["antigravity", "codex", ...nodeCustoms.map((c) => c.id)];
+
+        const nonDedupProviders = allNodeProviders.filter(
+          (p) => !dedupSkipped.has(`${node.id}::${p}`),
+        );
+
+        const lastSafeAllAt = this.nodeLastSafeAllProbeAt.get(node.id);
+        const safeAllRecentlyProbed =
+          lastSafeAllAt !== undefined && now - lastSafeAllAt < this.policy.freshnessTtlMs;
+        const staleProviders = nonDedupProviders.filter((p) => {
+          if (opts.force) return true;
+          const rec = this.quotaCache.get(this.quotaKey(node.id, p));
+          if (rec !== undefined) {
+            return now - rec.latest.fetchedAt >= this.policy.freshnessTtlMs;
+          }
+          return !((p === "antigravity" || p === "codex") && safeAllRecentlyProbed);
+        });
+
+        if (staleProviders.length === 0) return;
+
+        // If every provider on this node needs probing (none deduplicated away), issue 1 combined RPC
+        if (!targetProv && nonDedupProviders.length === allNodeProviders.length) {
+          await this.refreshSafeNativeQuotaForNode(node, { force: opts.force });
+        } else {
+          await Promise.all(
+            staleProviders.map((p) =>
+              this.refreshSafeNativeQuotaForNode(node, {
+                provider: p,
+                force: opts.force,
+              }),
+            ),
+          );
+        }
+      });
+
+      await Promise.all(nodeTasks);
+
+      // Fan out primary readings to siblings; fall back to probing a sibling if primary failed or changed account.
+      await Promise.all(
+        [...dedupPrimaryPlans.values()].map(async (plan) => {
+          const primaryRec = this.quotaCache.get(this.quotaKey(plan.primary.id, plan.provider));
+          const primaryReading = primaryRec?.latest;
+          const primaryOk = primaryReading?.status === "ok";
+          const primaryFp = primaryReading?.accountFingerprint ?? null;
+
+          if (primaryOk && (!primaryFp || primaryFp === plan.fp)) {
+            const effectiveFp = primaryFp ?? plan.fp;
+            for (const sib of plan.siblings) {
+              this.mergeQuotaReadingIntoCache(sib, {
+                ...primaryReading!,
+                nodeId: sib.id,
+                nodeName: sib.name,
+                accountFingerprint: effectiveFp,
+              });
+              this.nodeQuotaStatus.set(sib.id, {
+                nodeId: sib.id,
+                nodeName: sib.name,
+                status: "ok",
+                error: null,
+              });
+            }
+            return;
+          }
+
+          // Primary failed or switched to a different account: probe fallback sibling(s)
+          let recoveredReading: ProviderQuotaReading | null = null;
+          for (const sib of plan.siblings) {
+            if (!this.ctx.nodeBridge.isNodeConnected(sib.id)) continue;
+            if (recoveredReading) {
+              this.mergeQuotaReadingIntoCache(sib, {
+                ...recoveredReading,
+                nodeId: sib.id,
+                nodeName: sib.name,
+                accountFingerprint: recoveredReading.accountFingerprint ?? plan.fp,
+              });
+              this.nodeQuotaStatus.set(sib.id, {
+                nodeId: sib.id,
+                nodeName: sib.name,
+                status: "ok",
+                error: null,
+              });
+              continue;
+            }
+            await this.refreshSafeNativeQuotaForNode(sib, {
+              provider: plan.provider,
+              force: opts.force,
+            });
+            const sibRec = this.quotaCache.get(this.quotaKey(sib.id, plan.provider));
+            if (
+              sibRec?.latest.status === "ok" &&
+              (!sibRec.latest.accountFingerprint || sibRec.latest.accountFingerprint === plan.fp)
+            ) {
+              recoveredReading = sibRec.latest;
+            }
+          }
+        }),
+      );
+    } finally {
+      for (const release of siblingDeferreds.values()) {
+        release();
+      }
+    }
+  }
+
   private async refreshSafeNativeQuotaForAllOnlineNodes(opts: { force: boolean }): Promise<void> {
     const onlineNodes = this.ctx.orchestrator
       .listNodes()
       .filter((n) => this.ctx.nodeBridge.isNodeConnected(n.id));
     await Promise.all([
       this.refreshHubCustomProviders({ force: opts.force }),
-      ...onlineNodes.map((node) => this.refreshSafeNativeQuotaForNode(node, { force: opts.force })),
+      this.refreshSafeNativeQuotaForNodes(onlineNodes, {
+        force: opts.force,
+        deduplicateAcrossNodes: true,
+      }),
     ]);
+  }
+
+  private hasInFlightQuotaRefreshFor(
+    targetNodes: NodeRecord[],
+    includeHub: boolean,
+    targetProvider?: string,
+  ): boolean {
+    if (this.quotaInFlight.size === 0) return false;
+    const nodeIds = new Set(targetNodes.map((n) => n.id));
+    if (includeHub) nodeIds.add(HUB_QUOTA_NODE_ID);
+    for (const key of this.quotaInFlight.keys()) {
+      const sepIdx = key.indexOf("::");
+      if (sepIdx < 0) continue;
+      const keyNode = key.slice(0, sepIdx);
+      const keyProv = key.slice(sepIdx + 2);
+      if (!nodeIds.has(keyNode)) continue;
+      if (!targetProvider) return true;
+      if (keyProv === "safe_all" || keyProv === targetProvider) return true;
+    }
+    return false;
+  }
+
+  private computeSharedNodeMap(): Map<string, string[]> {
+    const fpToNodes = new Map<string, Set<string>>();
+    for (const node of this.ctx.orchestrator.listNodes()) {
+      for (const prov of ["antigravity", "codex", "claude"] as const) {
+        const rec = this.quotaCache.get(this.quotaKey(node.id, prov));
+        const fp = rec?.latest.accountFingerprint ?? rec?.lastValid?.accountFingerprint;
+        if (!fp) continue;
+        const mapKey = `${prov}::${fp}`;
+        let set = fpToNodes.get(mapKey);
+        if (!set) {
+          set = new Set<string>();
+          fpToNodes.set(mapKey, set);
+        }
+        set.add(node.id);
+      }
+    }
+    const out = new Map<string, string[]>();
+    for (const [k, set] of fpToNodes) {
+      if (set.size >= 2) {
+        out.set(k, [...set].sort());
+      }
+    }
+    return out;
   }
 
   private buildProviderQuotaResponse(filter: {
@@ -2025,6 +2514,7 @@ export class HubCliQuotaService {
     const now = this.now();
     const targetProvider = filter.provider ? normalizeQuotaProviderId(filter.provider) : undefined;
     const allNodes = this.ctx.orchestrator.listNodes();
+    const includeHub = !filter.nodeId || filter.nodeId === HUB_QUOTA_NODE_ID;
     const targetNodes =
       filter.nodeId === HUB_QUOTA_NODE_ID
         ? []
@@ -2034,9 +2524,24 @@ export class HubCliQuotaService {
 
     const readings: ProviderQuotaReading[] = [];
     const nodeStatuses: ProviderQuotaNodeStatus[] = [];
+    const sharedNodeMap = this.computeSharedNodeMap();
+
+    const attachSharedNodes = (reading: ProviderQuotaReading): ProviderQuotaReading => {
+      if (reading.nodeId === HUB_QUOTA_NODE_ID || !reading.accountFingerprint) {
+        return reading;
+      }
+      const group = sharedNodeMap.get(`${reading.provider}::${reading.accountFingerprint}`);
+      if (!group) return reading;
+      const siblings = group.filter((id) => id !== reading.nodeId);
+      if (siblings.length === 0) return reading;
+      return {
+        ...reading,
+        sharedNodeIds: siblings,
+      };
+    };
 
     // 1. Hub-scoped enabled custom providers (visible across nodes or when filtering by nodeId="hub")
-    if (!filter.nodeId || filter.nodeId === HUB_QUOTA_NODE_ID) {
+    if (includeHub) {
       const hubCustoms = this.customProviders.filter(
         (c) => c.enabled && c.scope === "hub" && (!targetProvider || c.id === targetProvider),
       );
@@ -2097,10 +2602,12 @@ export class HubCliQuotaService {
         const customCfg = customById.get(prov);
         const rec = this.quotaCache.get(this.quotaKey(node.id, prov));
         if (rec) {
-          readings.push({
-            ...this.materializeReading(rec),
-            ...(customCfg ? { scope: "node" as const } : {}),
-          });
+          readings.push(
+            attachSharedNodes({
+              ...this.materializeReading(rec),
+              ...(customCfg ? { scope: "node" as const } : {}),
+            }),
+          );
         } else if (prov === "claude") {
           readings.push({
             nodeId: node.id,
@@ -2170,19 +2677,26 @@ export class HubCliQuotaService {
       }
     }
 
+    const refreshing = this.hasInFlightQuotaRefreshFor(targetNodes, includeHub, targetProvider);
+    const stale = readings.some((r) => r.stale);
+
     return {
       generatedAt: now,
       policy: this.getPolicy(),
       readings,
       nodeStatuses,
+      refreshing,
+      stale,
     };
   }
 
   public async getProviderQuota(opts: {
     nodeId?: string;
     provider?: string;
+    force?: boolean;
   } = {}): Promise<ProviderQuotaResponse> {
     const targetProvider = opts.provider ? normalizeQuotaProviderId(opts.provider) : undefined;
+    const includeHub = !opts.nodeId || opts.nodeId === HUB_QUOTA_NODE_ID;
     const allNodes = this.ctx.orchestrator.listNodes();
     const targetNodes =
       opts.nodeId === HUB_QUOTA_NODE_ID
@@ -2190,24 +2704,114 @@ export class HubCliQuotaService {
         : opts.nodeId
           ? allNodes.filter((n) => n.id === opts.nodeId)
           : allNodes;
+    const onlineTargetNodes = targetNodes.filter((n) => this.ctx.nodeBridge.isNodeConnected(n.id));
 
-    // On GET, refresh ONLY safe native CLI adapters (antigravity, codex) & enabled custom providers if stale beyond 5m TTL.
     // NEVER trigger Claude OAuth on GET!
-    const tasks: Array<Promise<void>> = [];
-    if (!opts.nodeId || opts.nodeId === HUB_QUOTA_NODE_ID) {
-      tasks.push(this.refreshHubCustomProviders({ provider: targetProvider, force: false }));
+    if (targetProvider === "claude") {
+      return this.buildProviderQuotaResponse(opts);
     }
-    if (targetProvider !== "claude") {
-      for (const node of targetNodes) {
+
+    const now = this.now();
+    const hubCustoms = includeHub
+      ? this.customProviders.filter(
+          (c) => c.enabled && c.scope === "hub" && (!targetProvider || c.id === targetProvider),
+        )
+      : [];
+
+    let hasAnyCachedReading = false;
+    let hasAnyStaleOrMissingTarget = false;
+
+    for (const cfg of hubCustoms) {
+      const rec = this.quotaCache.get(this.quotaKey(HUB_QUOTA_NODE_ID, cfg.id));
+      if (rec) {
+        hasAnyCachedReading = true;
+        const inCooldown = Boolean(rec.cooldownUntilMs && now < rec.cooldownUntilMs);
+        if (!inCooldown && now - rec.latest.fetchedAt >= this.policy.freshnessTtlMs) {
+          hasAnyStaleOrMissingTarget = true;
+        }
+      } else {
+        hasAnyStaleOrMissingTarget = true;
+      }
+    }
+
+    for (const node of onlineTargetNodes) {
+      const nodeCustoms = this.customProviders.filter(
+        (c) =>
+          c.enabled &&
+          c.scope === "node" &&
+          c.nodeId === node.id &&
+          (!targetProvider || c.id === targetProvider),
+      );
+      const nodeProviders = targetProvider
+        ? (["antigravity", "codex"].includes(targetProvider) || nodeCustoms.length > 0
+            ? [targetProvider]
+            : [])
+        : ["antigravity", "codex", ...nodeCustoms.map((c) => c.id)];
+
+      const lastSafeAllAt = this.nodeLastSafeAllProbeAt.get(node.id);
+      const safeAllRecentlyProbed =
+        lastSafeAllAt !== undefined && now - lastSafeAllAt < this.policy.freshnessTtlMs;
+      for (const prov of nodeProviders) {
+        const rec = this.quotaCache.get(this.quotaKey(node.id, prov));
+        if (rec) {
+          hasAnyCachedReading = true;
+          const inCooldown = Boolean(rec.cooldownUntilMs && now < rec.cooldownUntilMs);
+          if (!inCooldown && now - rec.latest.fetchedAt >= this.policy.freshnessTtlMs) {
+            hasAnyStaleOrMissingTarget = true;
+          }
+        } else if (!((prov === "antigravity" || prov === "codex") && safeAllRecentlyProbed)) {
+          hasAnyStaleOrMissingTarget = true;
+        }
+      }
+    }
+
+    const runRefresh = async (force: boolean) => {
+      const tasks: Array<Promise<void>> = [];
+      if (includeHub && hubCustoms.length > 0) {
+        tasks.push(this.refreshHubCustomProviders({ provider: targetProvider, force }));
+      }
+      if (onlineTargetNodes.length > 0) {
         tasks.push(
-          this.refreshSafeNativeQuotaForNode(node, {
+          this.refreshSafeNativeQuotaForNodes(onlineTargetNodes, {
             provider: targetProvider,
-            force: false,
+            force,
+            deduplicateAcrossNodes: !opts.nodeId,
           }),
         );
       }
+      await Promise.all(tasks);
+    };
+
+    if (opts.force) {
+      await runRefresh(true);
+      return this.buildProviderQuotaResponse(opts);
     }
-    await Promise.all(tasks);
+
+    // True Stale-While-Revalidate (SWR):
+    // Whenever any cached/persisted readings exist and `force` is not set, return immediately (<50ms)
+    // and kick off coalesced non-blocking background revalidation if any target is stale or missing.
+    if (hasAnyCachedReading) {
+      if (hasAnyStaleOrMissingTarget) {
+        const affectedNodeIds = [
+          ...onlineTargetNodes.map((n) => n.id),
+          ...(includeHub && hubCustoms.length > 0 ? [HUB_QUOTA_NODE_ID] : []),
+        ];
+        void runRefresh(false)
+          .then(() => {
+            if (affectedNodeIds.length > 0) {
+              this.broadcastQuotaUpdated(affectedNodeIds);
+            }
+          })
+          .catch(() => undefined);
+      }
+      return this.buildProviderQuotaResponse(opts);
+    }
+
+    // Cold start (zero cached/persisted readings exist for any requested online target):
+    // Await the coalesced probe so first-ever cold call gets real readings.
+    if (hasAnyStaleOrMissingTarget) {
+      await runRefresh(false);
+    }
 
     return this.buildProviderQuotaResponse(opts);
   }
@@ -2241,20 +2845,24 @@ export class HubCliQuotaService {
       }
       await Promise.all(targetNodes.map((node) => this.refreshClaudeManualOAuthForNode(node)));
     } else {
+      const force = opts.force ?? true;
       const tasks: Array<Promise<void>> = [];
       if (!opts.nodeId || isHubOnly) {
         tasks.push(
           this.refreshHubCustomProviders({
             provider: targetProvider,
-            force: opts.force ?? true,
+            force,
           }),
         );
       }
-      for (const node of targetNodes) {
+      if (targetNodes.length > 0) {
         tasks.push(
-          this.refreshSafeNativeQuotaForNode(node, {
+          this.refreshSafeNativeQuotaForNodes(targetNodes, {
             provider: targetProvider,
-            force: opts.force ?? true,
+            force,
+            // Allow explicit per-node `force=true` probing to bypass cross-node dedup;
+            // fleet-wide refreshes deduplicate shared accounts across online nodes.
+            deduplicateAcrossNodes: !opts.nodeId,
           }),
         );
       }

@@ -292,4 +292,60 @@ describe("cli-quota protocol schemas", () => {
       expect(view.headers?.Authorization).toBe("[REDACTED]");
     }
   });
+
+  it("validates SWR metadata (refreshing/stale) and non-sensitive accountFingerprint/sharedNodeIds", () => {
+    const valid = ProviderQuotaResponseSchema.parse({
+      generatedAt: 1_700_000_000_000,
+      policy: {},
+      refreshing: true,
+      stale: true,
+      nodeStatuses: [
+        { nodeId: "node-1", nodeName: "Mac A", status: "ok" },
+        { nodeId: "node-2", nodeName: "Mac B", status: "ok" },
+      ],
+      readings: [
+        {
+          nodeId: "node-1",
+          provider: "codex",
+          displayName: "Codex",
+          status: "ok",
+          source: "official_rpc",
+          fetchedAt: 1_700_000_000_000,
+          stale: true,
+          accountFingerprint: "a1b2c3d4e5f60718",
+          sharedNodeIds: ["node-2"],
+        },
+      ],
+    });
+    expect(valid.refreshing).toBe(true);
+    expect(valid.stale).toBe(true);
+    expect(valid.readings[0]?.accountFingerprint).toBe("a1b2c3d4e5f60718");
+    expect(valid.readings[0]?.sharedNodeIds).toEqual(["node-2"]);
+
+    // Rejects raw API keys / emails / non-hex strings as accountFingerprint
+    for (const badFp of [
+      "sk-proj-secret-token-value",
+      "user@example.com",
+      "Bearer secret",
+      "shorthex",
+    ]) {
+      expect(() =>
+        ProviderQuotaResponseSchema.parse({
+          generatedAt: 1_700_000_000_000,
+          policy: {},
+          readings: [
+            {
+              nodeId: "node-1",
+              provider: "codex",
+              displayName: "Codex",
+              status: "ok",
+              source: "official_rpc",
+              fetchedAt: 1_700_000_000_000,
+              accountFingerprint: badFp,
+            },
+          ],
+        }),
+      ).toThrow();
+    }
+  });
 });

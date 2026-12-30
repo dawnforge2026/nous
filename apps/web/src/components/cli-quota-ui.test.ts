@@ -768,4 +768,119 @@ describe("ProviderQuotaPopover helpers", () => {
     expect(settingsHtml).toContain(".../router-key.txt");
     expect(settingsHtml).toContain("[REDACTED]");
   });
+
+  it("renders non-blocking SWR refreshing indicator, shared-account badge, and decoupled CLI loading state", async () => {
+    const swrQuota: ProviderQuotaResponse = {
+      generatedAt: 1_700_000_000_000,
+      refreshing: true,
+      stale: true,
+      policy: {
+        claudeOAuthManualCheckEnabled: false,
+        backgroundRefreshMinIntervalMs: 15 * 60_000,
+        freshnessTtlMs: 5 * 60_000,
+      },
+      nodeStatuses: [
+        { nodeId: "node-1", nodeName: "Mac Studio", status: "ok" },
+        { nodeId: "node-2", nodeName: "Linux Box", status: "ok" },
+        { nodeId: "node-3", nodeName: "Win Rig", status: "ok" },
+      ],
+      readings: [
+        {
+          nodeId: "node-1",
+          nodeName: "Mac Studio",
+          provider: "codex",
+          displayName: "Codex",
+          status: "ok",
+          source: "official_rpc",
+          planType: "plus",
+          windows: [
+            { id: "primary_5h", label: "5h Session", remainingPercent: 84, exhausted: false },
+          ],
+          buckets: [],
+          fetchedAt: 1_699_999_000_000,
+          stale: true,
+          accountFingerprint: "a1b2c3d4e5f60718",
+          sharedNodeIds: ["node-2", "node-3"],
+        },
+      ],
+    };
+
+    // 1. Quota tab renders immediately with subtle SWR spinner + shared account indicator even while cliLoading=true
+    const quotaHtml = renderToStaticMarkup(
+      createElement(ProviderQuotaPopoverPanel, {
+        activeTab: "quota",
+        onChangeTab: () => undefined,
+        quota: swrQuota,
+        fleetCli: null,
+        selectedNodeId: "node-1",
+        onSelectNode: () => undefined,
+        loading: false,
+        cliLoading: true,
+        refreshing: false,
+        backgroundRefreshing: true,
+        loadError: null,
+        checkingClaudeNodeId: null,
+        updatingKeys: new Set<string>(),
+        updatingAll: false,
+        busyPrompts: {},
+        updateErrors: {},
+        copiedKey: null,
+        upToDateExpanded: false,
+        onToggleUpToDate: () => undefined,
+        onRefresh: () => undefined,
+        onManualClaudeCheck: () => undefined,
+        onUpdateCli: () => undefined,
+        onDismissBusyPrompt: () => undefined,
+        onUpdateAllClis: () => undefined,
+        onCopyCommand: () => undefined,
+      }),
+    );
+
+    expect(quotaHtml).toContain("quota-swr-refreshing-indicator");
+    expect(quotaHtml).toContain("quota-shared-account-node-1-codex");
+    expect(quotaHtml).toContain("与 2 个节点共享账号");
+    expect(quotaHtml).toContain("Linux Box、Win Rig");
+    expect(quotaHtml).toContain("剩余 84%");
+
+    // 2. CLI tab displays its own independent loading state when cliLoading=true and fleetCli=null
+    const cliLoadingHtml = renderToStaticMarkup(
+      createElement(ProviderQuotaPopoverPanel, {
+        activeTab: "cli",
+        onChangeTab: () => undefined,
+        quota: swrQuota,
+        fleetCli: null,
+        selectedNodeId: "node-1",
+        onSelectNode: () => undefined,
+        loading: false,
+        cliLoading: true,
+        refreshing: false,
+        backgroundRefreshing: false,
+        loadError: null,
+        checkingClaudeNodeId: null,
+        updatingKeys: new Set<string>(),
+        updatingAll: false,
+        busyPrompts: {},
+        updateErrors: {},
+        copiedKey: null,
+        upToDateExpanded: false,
+        onToggleUpToDate: () => undefined,
+        onRefresh: () => undefined,
+        onManualClaudeCheck: () => undefined,
+        onUpdateCli: () => undefined,
+        onDismissBusyPrompt: () => undefined,
+        onUpdateAllClis: () => undefined,
+        onCopyCommand: () => undefined,
+      }),
+    );
+    expect(cliLoadingHtml).toContain("正在巡检各节点 Agent CLI 版本");
+
+    // 3. Source regression guard: ProviderQuotaPopover MUST NOT couple fetchProviderQuota + fetchFleetCliVersions in Promise.all
+    const { readFileSync } = await import("node:fs");
+    const { resolve } = await import("node:path");
+    const popoverSrc = readFileSync(
+      resolve(import.meta.dirname, "ProviderQuotaPopover.tsx"),
+      "utf-8",
+    );
+    expect(popoverSrc).not.toMatch(/Promise\.all\s*\(\s*\[\s*fetchProviderQuota/);
+  });
 });

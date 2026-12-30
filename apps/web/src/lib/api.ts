@@ -6788,6 +6788,8 @@ export interface ProviderQuotaReading {
   staleReason?: string | null;
   lastError?: string | null;
   cooldownUntilMs?: number | null;
+  accountFingerprint?: string | null;
+  sharedNodeIds?: string[];
 }
 
 export interface CustomQuotaFieldMap {
@@ -6904,6 +6906,8 @@ export interface ProviderQuotaResponse {
   policy: ProviderQuotaPolicy;
   readings: ProviderQuotaReading[];
   nodeStatuses: ProviderQuotaNodeStatus[];
+  refreshing?: boolean;
+  stale?: boolean;
 }
 
 export async function fetchFleetCliVersions(
@@ -6956,11 +6960,12 @@ export async function updateNodeCli(
 
 export async function fetchProviderQuota(
   hubUrl: string,
-  opts?: { nodeId?: string; provider?: string; signal?: AbortSignal },
+  opts?: { nodeId?: string; provider?: string; force?: boolean; signal?: AbortSignal },
 ): Promise<ProviderQuotaResponse> {
   const qs = new URLSearchParams();
   if (opts?.nodeId) qs.set("nodeId", opts.nodeId);
   if (opts?.provider) qs.set("provider", opts.provider);
+  if (opts?.force) qs.set("force", "1");
   const suffix = qs.toString() ? `?${qs.toString()}` : "";
   return await hubFetch<ProviderQuotaResponse>(
     hubUrl,

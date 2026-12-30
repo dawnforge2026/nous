@@ -87,6 +87,188 @@ export interface QuotaProbeContext {
   allowedTokenFileRoots?: string[];
   /** Optional per-provider safe execution env/args overrides keyed by quota or ACP provider ID. */
   providerConfigs?: Record<string, ProviderQuotaExecutionConfig>;
+  /** Optional stat hook for deterministic testing of binary-stat `--version` cache. */
+  statBinary?: (binaryPath: string) => { mtimeMs: number; size: number } | null;
+  /** Optional realpath hook for deterministic testing of binary-stat `--version` cache. */
+  resolveRealPath?: (binaryPath: string) => string;
+}
+
+const MAX_CLI_VERSION_STAT_CACHE_ENTRIES = 128;
+const cliVersionStatCache = new Map<string, string>();
+
+/** Clears the in-memory `(resolvedBinaryPath, mtimeMs, size)` CLI `--version` cache (primarily for tests). */
+export function clearQuotaCliVersionCache(): void {
+  cliVersionStatCache.clear();
+}
+
+function resolveBinaryStatCacheKey(
+  binaryPath: string,
+  ctx: Pick<QuotaProbeContext, "statBinary" | "resolveRealPath">,
+): string | null {
+  let resolvedPath = binaryPath;
+  try {
+    resolvedPath = ctx.resolveRealPath ? ctx.resolveRealPath(binaryPath) : realpathSync(binaryPath);
+  } catch {
+    resolvedPath = resolve(binaryPath);
+  }
+
+  let st: { mtimeMs: number; size: number } | null = null;
+  if (ctx.statBinary) {
+    try {
+      st = ctx.statBinary(resolvedPath);
+    } catch {
+      st = null;
+    }
+  } else {
+    try {
+      const fsStat = statSync(resolvedPath);
+      if (fsStat.isFile()) {
+        st = { mtimeMs: fsStat.mtimeMs, size: fsStat.size };
+      }
+    } catch {
+      st = null;
+    }
+  }
+  if (!st || !Number.isFinite(st.mtimeMs) || !Number.isFinite(st.size)) {
+    return null;
+  }
+  return `${resolvedPath}\0${Math.trunc(st.mtimeMs)}\0${Math.trunc(st.size)}`;
+}
+
+/**
+ * Probes `<binary> --version` with an in-memory cache keyed by
+ * `(resolvedBinaryPath, stat.mtimeMs, stat.size)` so repeated quota probes skip
+ * redundant `--version` subprocess spawns unless the binary changes on disk.
+ */
+export async function probeCachedCliVersion(
+  binaryPath: string,
+  ctx: Pick<QuotaProbeContext, "execCli" | "statBinary" | "resolveRealPath">,
+  env: NodeJS.ProcessEnv,
+  timeoutMs = 6_000,
+): Promise<string | null> {
+  const cacheKey = resolveBinaryStatCacheKey(binaryPath, ctx);
+  if (cacheKey) {
+    const hit = cliVersionStatCache.get(cacheKey);
+    if (hit !== undefined) {
+      return hit;
+    }
+  }
+
+  const verRes = await ctx.execCli(binaryPath, ["--version"], {
+    timeoutMs,
+    env,
+  });
+  const version = extractSemverString(verRes.stdout || verRes.stderr);
+  if (cacheKey && version) {
+    if (cliVersionStatCache.size >= MAX_CLI_VERSION_STAT_CACHE_ENTRIES) {
+      const oldestKey = cliVersionStatCache.keys().next().value;
+      if (oldestKey !== undefined) {
+        cliVersionStatCache.delete(oldestKey);
+      }
+    }
+    cliVersionStatCache.set(cacheKey, version);
+  }
+  return version;
+}
+
+const NON_SECRET_ACCOUNT_KEYS = [
+  "email",
+  "account_email",
+  "accountEmail",
+  "user_email",
+  "userEmail",
+  "account_id",
+  "accountId",
+  "user_id",
+  "userId",
+  "organization_id",
+  "organizationId",
+] as const;
+
+const LOOKS_LIKE_SECRET_VALUE_RE =
+  /^(?:Bearer\s+|sk-(?:ant-|proj-|live-|test-)?|gh[pousr]_|github_pat_|xox[bpar]-|AIza|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.)/i;
+
+function extractSafeNonSecretAccountHandle(rawJson: unknown): string | null {
+  const root = asRecord(rawJson);
+  if (!root) return null;
+  const candidates: Array<Record<string, unknown>> = [root];
+  for (const subKey of ["command", "data", "rateLimits", "rate_limits", "account", "user"]) {
+    const sub = asRecord(root[subKey]);
+    if (sub) {
+      candidates.push(sub);
+      const nestedData = asRecord(sub.data);
+      if (nestedData) candidates.push(nestedData);
+      const nestedAccount = asRecord(sub.account);
+      if (nestedAccount) candidates.push(nestedAccount);
+      const nestedUser = asRecord(sub.user);
+      if (nestedUser) candidates.push(nestedUser);
+    }
+  }
+
+  for (const obj of candidates) {
+    for (const key of NON_SECRET_ACCOUNT_KEYS) {
+      const val = obj[key];
+      if (typeof val !== "string") continue;
+      const trimmed = val.trim();
+      if (!trimmed || trimmed.length > 160) continue;
+      if (LOOKS_LIKE_SECRET_VALUE_RE.test(trimmed)) continue;
+      if (/\s/.test(trimmed)) continue;
+      return trimmed.toLowerCase();
+    }
+  }
+  return null;
+}
+
+/**
+ * Computes an optional, non-sensitive, irreversible 16-hex-char SHA-256 fingerprint strictly
+ * from non-secret account metadata (e.g., hashed non-secret email/account handle) or
+ * normalized reset-window signatures (requiring at least one concrete reset timestamp).
+ *
+ * Security invariant: NEVER reads, hashes, stores, or logs raw API keys, OAuth tokens, or cookies.
+ */
+export function computeQuotaAccountFingerprint(opts: {
+  provider: string;
+  rawJson?: unknown;
+  planType?: string | null;
+  windows?: ReadonlyArray<Pick<QuotaWindow, "id" | "windowMinutes" | "resetsAtMs">>;
+  buckets?: ReadonlyArray<Pick<QuotaBucket, "id" | "window" | "resetsAtMs">>;
+}): string | null {
+  const provider = opts.provider.trim().toLowerCase();
+  if (!provider) return null;
+
+  const accountHandle = extractSafeNonSecretAccountHandle(opts.rawJson);
+  if (accountHandle) {
+    return createHash("sha256")
+      .update(`nous-quota-acct-v1:${provider}:id:${accountHandle}`)
+      .digest("hex")
+      .slice(0, 16);
+  }
+
+  const resetParts: string[] = [];
+  for (const b of opts.buckets ?? []) {
+    if (typeof b.resetsAtMs === "number" && Number.isFinite(b.resetsAtMs) && b.resetsAtMs > 0) {
+      const resetMinute = Math.round(b.resetsAtMs / 60_000);
+      resetParts.push(`b:${b.id}:${b.window ?? ""}:${resetMinute}`);
+    }
+  }
+  for (const w of opts.windows ?? []) {
+    if (typeof w.resetsAtMs === "number" && Number.isFinite(w.resetsAtMs) && w.resetsAtMs > 0) {
+      const resetMinute = Math.round(w.resetsAtMs / 60_000);
+      resetParts.push(`w:${w.id}:${w.windowMinutes ?? ""}:${resetMinute}`);
+    }
+  }
+
+  if (resetParts.length === 0) {
+    return null;
+  }
+
+  resetParts.sort();
+  const plan = (opts.planType ?? "").trim().toLowerCase();
+  const canonical = `plan=${plan}|${resetParts.join(",")}`;
+  return createHash("sha256")
+    .update(`nous-quota-acct-v1:${provider}:win:${canonical}`)
+    .digest("hex")
+    .slice(0, 16);
 }
 
 /**
@@ -380,14 +562,25 @@ export function parseAgyUsageJson(
           ? dataObj.plan_type
           : null;
 
+  const hasData = buckets.length > 0 || windows.length > 0;
+  const accountFingerprint = hasData
+    ? computeQuotaAccountFingerprint({
+        provider: "antigravity",
+        rawJson,
+        planType,
+        windows,
+        buckets,
+      })
+    : null;
+
   return {
     nodeId,
     provider: "antigravity",
     displayName: "Antigravity",
-    status: buckets.length > 0 || windows.length > 0 ? "ok" : "unavailable",
+    status: hasData ? "ok" : "unavailable",
     source: "official_cli",
     planType,
-    reason: buckets.length > 0 || windows.length > 0 ? null : "empty_usage_response",
+    reason: hasData ? null : "empty_usage_response",
     windows,
     buckets,
     extraUsage: null,
@@ -396,6 +589,7 @@ export function parseAgyUsageJson(
     staleReason: null,
     lastError: null,
     cooldownUntilMs: null,
+    ...(accountFingerprint ? { accountFingerprint } : {}),
   };
 }
 
@@ -434,11 +628,7 @@ export class AntigravityCliQuotaAdapter implements QuotaProviderAdapter {
       AGENT_BROWSER_NO_VERSION_CHECK: "1",
     });
 
-    const verRes = await ctx.execCli(agyBin, ["--version"], {
-      timeoutMs: 6_000,
-      env,
-    });
-    const version = extractSemverString(verRes.stdout || verRes.stderr);
+    const version = await probeCachedCliVersion(agyBin, ctx, env, 6_000);
     const usageArgs = selectAgyUsageArgs(version);
     if (!usageArgs) {
       return {
@@ -628,20 +818,31 @@ export function parseCodexRateLimitsResult(
           ? root.planType
           : null;
 
+  const hasData = windows.length > 0 || extraUsage !== null;
+  const accountFingerprint = hasData
+    ? computeQuotaAccountFingerprint({
+        provider: "codex",
+        rawJson: rawResult,
+        planType,
+        windows,
+      })
+    : null;
+
   return {
     nodeId,
     provider: "codex",
     displayName: "Codex",
-    status: windows.length > 0 || extraUsage !== null ? "ok" : "unavailable",
+    status: hasData ? "ok" : "unavailable",
     source: "official_rpc",
     planType,
-    reason: windows.length > 0 || extraUsage !== null ? null : "no_rate_limits",
+    reason: hasData ? null : "no_rate_limits",
     windows,
     buckets: [],
     extraUsage,
     fetchedAt,
     stale: false,
     lastError: null,
+    ...(accountFingerprint ? { accountFingerprint } : {}),
   };
 }
 
@@ -664,6 +865,30 @@ export class CodexAppServerQuotaAdapter implements QuotaProviderAdapter {
         source: this.source,
         planType: null,
         reason: "cli_not_found",
+        windows: [],
+        buckets: [],
+        extraUsage: null,
+        fetchedAt,
+        stale: false,
+        lastError: null,
+      };
+    }
+
+    const execCfg = resolveProviderQuotaExecConfig(ctx, ["codex", "codex-acp"]);
+    const effectiveCodexHome =
+      execCfg.env.CODEX_HOME || (ctx.homeDir ? undefined : process.env.CODEX_HOME);
+
+    // Fast-path (<1ms): check local auth metadata before spawning `codex app-server`
+    // so API-key / custom-provider nodes short-circuit immediately with zero subprocess overhead.
+    if (detectCodexApiKeyAuthMode(ctx.homeDir ?? homedir(), effectiveCodexHome)) {
+      return {
+        nodeId: ctx.nodeId,
+        provider: this.id,
+        displayName: this.displayName,
+        status: "unavailable",
+        source: this.source,
+        planType: null,
+        reason: "api_key_billing",
         windows: [],
         buckets: [],
         extraUsage: null,
@@ -702,7 +927,6 @@ export class CodexAppServerQuotaAdapter implements QuotaProviderAdapter {
       "features.plugins=false",
       "app-server",
     ];
-    const execCfg = resolveProviderQuotaExecConfig(ctx, ["codex", "codex-acp"]);
     const env = sanitizeSubprocessEnv(process.env, {
       ...execCfg.env,
       AGENT_BROWSER_NO_VERSION_CHECK: "1",
@@ -1063,14 +1287,26 @@ export function parseClaudeOAuthUsageResponse(
     };
   }
 
+  const hasData = windows.length > 0 || buckets.length > 0;
+  const planType = typeof root.plan_type === "string" ? root.plan_type : null;
+  const accountFingerprint = hasData
+    ? computeQuotaAccountFingerprint({
+        provider: "claude",
+        rawJson: raw,
+        planType,
+        windows,
+        buckets,
+      })
+    : null;
+
   return {
     nodeId,
     provider: "claude",
     displayName: "Claude",
-    status: windows.length > 0 || buckets.length > 0 ? "ok" : "unavailable",
+    status: hasData ? "ok" : "unavailable",
     source: "manual_oauth",
-    planType: typeof root.plan_type === "string" ? root.plan_type : null,
-    reason: windows.length > 0 || buckets.length > 0 ? null : "empty_usage_response",
+    planType,
+    reason: hasData ? null : "empty_usage_response",
     windows,
     buckets,
     extraUsage,
@@ -1079,6 +1315,7 @@ export function parseClaudeOAuthUsageResponse(
     lastError: null,
     httpStatus: 200,
     ...(credentialFingerprint ? { credentialFingerprint } : {}),
+    ...(accountFingerprint ? { accountFingerprint } : {}),
   };
 }
 
@@ -2755,6 +2992,8 @@ export async function probeCustomQuotaProvider(
     profileRoot: opts.profileRoot,
     allowedTokenFileRoots: opts.allowedTokenFileRoots,
     providerConfigs: opts.providerConfigs,
+    statBinary: opts.statBinary,
+    resolveRealPath: opts.resolveRealPath,
   };
   const adapter = createCustomQuotaAdapter(config);
   return adapter.probe(ctx);
@@ -2781,6 +3020,8 @@ export interface ProbeNodeProviderQuotaOptions {
   profileRoot?: string;
   allowedTokenFileRoots?: string[];
   providerConfigs?: Record<string, ProviderQuotaExecutionConfig>;
+  statBinary?: (binaryPath: string) => { mtimeMs: number; size: number } | null;
+  resolveRealPath?: (binaryPath: string) => string;
 }
 
 async function defaultExecQuotaCli(
@@ -2832,6 +3073,8 @@ export async function probeNodeProviderQuota(
     profileRoot: opts.profileRoot,
     allowedTokenFileRoots: opts.allowedTokenFileRoots,
     providerConfigs: opts.providerConfigs,
+    statBinary: opts.statBinary,
+    resolveRealPath: opts.resolveRealPath,
   };
 
   const targetProvider = opts.provider?.trim().toLowerCase();

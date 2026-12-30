@@ -129,6 +129,8 @@ export const NodeCapabilitiesSchema = z.object({
   agentBrowserVersion: z.string().optional(),
   desktopCua: DesktopCuaCapabilitiesSchema.optional(),
   mobileCua: MobileCuaCapabilitiesSchema.optional(),
+  /** True when this NodeAgent supports `node.provider_quota` RPC and safe background prewarm on connect. */
+  providerQuota: z.boolean().optional(),
   osSandbox: OsSandboxKindSchema.default("none"),
   cow: CowStrategySchema.default("none"),
 });

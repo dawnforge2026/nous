@@ -13,6 +13,7 @@ import {
   RotateCcw,
   Server,
   Settings,
+  Users,
 } from "lucide-react";
 import type {
   CliVersionEntry,
@@ -50,7 +51,9 @@ export interface ProviderQuotaPopoverPanelProps {
   selectedNodeId: string | null;
   onSelectNode: (nodeId: string) => void;
   loading: boolean;
+  cliLoading?: boolean;
   refreshing: boolean;
+  backgroundRefreshing?: boolean;
   loadError: string | null;
   checkingClaudeNodeId: string | null;
   updatingKeys: ReadonlySet<string>;
@@ -78,7 +81,9 @@ export function ProviderQuotaPopoverPanel({
   selectedNodeId,
   onSelectNode,
   loading,
+  cliLoading,
   refreshing,
+  backgroundRefreshing,
   loadError,
   checkingClaudeNodeId,
   updatingKeys,
@@ -98,6 +103,15 @@ export function ProviderQuotaPopoverPanel({
   onNavigateSettings,
 }: ProviderQuotaPopoverPanelProps) {
   const nodes = useMemo(() => extractQuotaNodes(quota), [quota]);
+  const nodeNameById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const node of nodes) {
+      map.set(node.nodeId, node.nodeName);
+    }
+    return map;
+  }, [nodes]);
+  const effectiveCliLoading = cliLoading ?? loading;
+  const isSwrBackgroundRefreshing = Boolean(backgroundRefreshing ?? quota?.refreshing);
   const effectiveNodeId = useMemo(
     () => resolveSelectedQuotaNodeId(nodes, selectedNodeId),
     [nodes, selectedNodeId],
@@ -248,6 +262,10 @@ export function ProviderQuotaPopoverPanel({
     const hasExtra = Boolean(reading.extraUsage?.available);
     const hasBars = hasBuckets || hasWindows || hasExtra;
     const bucketGroups = hasBuckets ? groupQuotaBuckets(reading.buckets) : [];
+    const otherSharedNodeIds = (reading.sharedNodeIds ?? []).filter(
+      (id) => id !== reading.nodeId,
+    );
+    const sharedNodeNames = otherSharedNodeIds.map((id) => nodeNameById.get(id) ?? id);
     const cooldownText =
       reading.cooldownUntilMs && reading.cooldownUntilMs > Date.now()
         ? formatResetCountdown(reading.cooldownUntilMs, null)
@@ -530,6 +548,33 @@ export function ProviderQuotaPopoverPanel({
             </span>
           </div>
         ) : null}
+
+        {otherSharedNodeIds.length > 0 && (
+          <div
+            data-testid={`quota-shared-account-${reading.nodeId}-${reading.provider}`}
+            title={`共享节点：${sharedNodeNames.join("、")}`}
+            style={{
+              display: "inline-flex",
+              alignItems: "center",
+              gap: 4,
+              fontSize: 10.5,
+              color: "var(--text-muted)",
+              lineHeight: 1.3,
+              minWidth: 0,
+            }}
+          >
+            <Users size={10} style={{ flexShrink: 0, opacity: 0.85 }} />
+            <span
+              style={{
+                overflow: "hidden",
+                textOverflow: "ellipsis",
+                whiteSpace: "nowrap",
+              }}
+            >
+              与 {otherSharedNodeIds.length} 个节点共享账号
+            </span>
+          </div>
+        )}
       </div>
     );
   };
@@ -604,17 +649,41 @@ export function ProviderQuotaPopoverPanel({
           </button>
         </div>
 
-        <button
-          type="button"
-          className="ui-btn ui-btn-xs"
-          style={{ flexShrink: 0, whiteSpace: "nowrap" }}
-          data-testid="quota-popover-refresh-btn"
-          disabled={refreshing || loading}
-          onClick={onRefresh}
-        >
-          <RefreshCw size={11} className={refreshing || loading ? "nous-spin" : undefined} />
-          <span>刷新</span>
-        </button>
+        <div style={{ display: "inline-flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+          {activeTab === "quota" && isSwrBackgroundRefreshing && !refreshing && Boolean(quota) && (
+            <span
+              data-testid="quota-swr-refreshing-indicator"
+              title="后台正在刷新最新配额..."
+              aria-label="后台正在刷新最新配额"
+              style={{
+                display: "inline-flex",
+                alignItems: "center",
+                color: "var(--text-muted)",
+                flexShrink: 0,
+              }}
+            >
+              <Loader2 size={11} className="nous-spin" />
+            </span>
+          )}
+          <button
+            type="button"
+            className="ui-btn ui-btn-xs"
+            style={{ flexShrink: 0, whiteSpace: "nowrap" }}
+            data-testid="quota-popover-refresh-btn"
+            disabled={refreshing || (activeTab === "quota" ? loading && !quota : effectiveCliLoading && !fleetCli)}
+            onClick={onRefresh}
+          >
+            <RefreshCw
+              size={11}
+              className={
+                refreshing || (activeTab === "quota" ? loading && !quota : effectiveCliLoading && !fleetCli)
+                  ? "nous-spin"
+                  : undefined
+              }
+            />
+            <span>刷新</span>
+          </button>
+        </div>
       </div>
 
       {/* Scrollable Body */}
@@ -793,7 +862,7 @@ export function ProviderQuotaPopoverPanel({
             data-testid="quota-cli-tab-panel"
             style={{ display: "flex", flexDirection: "column", gap: 10, flexShrink: 0 }}
           >
-            {loading && !fleetCli ? (
+            {effectiveCliLoading && !fleetCli ? (
               <div
                 style={{
                   display: "flex",
