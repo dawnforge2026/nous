@@ -2234,15 +2234,59 @@
   animation: nous-outline-flash-ring 1.75s var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1));
 }
 
+/* Craft 3.0 Quiet-Ghost Session Topbar Primitives */
+.nous-header-bot-avatar {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  border: 1px solid var(--border-hairline);
+  background: color-mix(in srgb, var(--accent-primary) 7%, var(--bg-subtle));
+  color: var(--text-primary);
+  font-weight: 650;
+  font-size: 11.5px;
+  transition: background-color var(--duration-fast) ease, border-color var(--duration-fast) ease;
+}
+
+button.nous-header-bot-avatar:hover {
+  background: color-mix(in srgb, var(--accent-primary) 12%, var(--bg-hover));
+  border-color: var(--border-strong);
+}
+
+.ui-badge.nous-header-status-pill {
+  height: 20px;
+  padding: 0 7px;
+  font-size: 11px;
+  font-weight: 550;
+  line-height: 1;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, currentColor 22%, transparent);
+  background: color-mix(in srgb, currentColor 8%, transparent);
+  transition: background-color var(--duration-fast) ease, border-color var(--duration-fast) ease;
+}
+
+[data-theme="dark"] .ui-badge.nous-header-status-pill {
+  border-color: color-mix(in srgb, currentColor 26%, transparent);
+  background: color-mix(in srgb, currentColor 11%, transparent);
+}
+
+.nous-header-actions-divider {
+  width: 1px;
+  height: 14px;
+  background: var(--border-hairline);
+  margin: 0 2px;
+  flex-shrink: 0;
+}
+
 .nous-outline-trigger {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
+  gap: 4px;
   height: 28px;
-  padding: 0 8px;
-  border-radius: 999px;
-  border: 1px solid var(--border-hairline);
-  background: var(--bg-subtle);
+  padding: 0 7px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: transparent;
   color: var(--text-secondary);
   font-size: 12px;
   font-weight: 500;
@@ -2255,13 +2299,14 @@
 .nous-outline-trigger:hover,
 .nous-outline-trigger[data-open="true"] {
   background: var(--bg-hover);
-  border-color: var(--border-strong);
+  border-color: transparent;
   color: var(--text-primary);
 }
 
 .nous-outline-trigger-count {
-  font-size: 11px;
-  color: var(--text-muted);
+  font-size: 11.5px;
+  font-weight: 550;
+  color: var(--text-secondary);
   font-variant-numeric: tabular-nums;
 }
 

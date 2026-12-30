@@ -19,11 +19,37 @@
 }
 
 /* 2. TurnBlock Hover / Focus-Within Micro-Toolbar (zero permanent button clutter) */
+.nous-user-turn-group {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  width: 100%;
+  min-width: 0;
+  gap: 4px;
+}
+
 .nous-turn-footer-row {
   display: flex;
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
+}
+
+.nous-user-turn-footer {
+  width: 100%;
+  justify-content: flex-end;
+  font-size: 11px;
+  line-height: 1.4;
+  min-height: 20px;
+  color: var(--text-faint);
+}
+
+.nous-user-turn-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+  white-space: nowrap;
 }
 
 .nous-turn-micro-actions {
@@ -35,8 +61,12 @@
   transition: opacity 140ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1));
 }
 
+.nous-user-turn-group:hover .nous-turn-micro-actions,
+.nous-user-turn-group:focus-within .nous-turn-micro-actions,
 [data-testid="user-message-bubble"]:hover .nous-turn-micro-actions,
 [data-testid="user-message-bubble"]:focus-within .nous-turn-micro-actions,
+[data-testid="user-message-bubble"]:hover + .nous-user-turn-footer .nous-turn-micro-actions,
+[data-testid="user-message-bubble"]:focus-within + .nous-user-turn-footer .nous-turn-micro-actions,
 [data-testid="assistant-turn-shell"]:hover .nous-turn-micro-actions,
 [data-testid="assistant-turn-shell"]:focus-within .nous-turn-micro-actions,
 .nous-turn-micro-actions[data-force-visible="true"] {

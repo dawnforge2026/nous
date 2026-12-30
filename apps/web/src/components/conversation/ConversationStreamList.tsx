@@ -1235,24 +1235,29 @@ function ConversationStreamListInner({
             );
           })}
 
-          {/* Optimistic User Bubble */}
+          {/* Optimistic User Bubble (1:1 geometry parity with settled TurnBlock user-turn-group) */}
           {showOptimisticBubble && optimisticMsg && (
-            <div
-              style={{
-                alignSelf: "flex-end",
-                maxWidth: "88%",
-                background: "var(--bg-user-bubble)",
-                border: "1px solid var(--border-hairline)",
-                borderRadius: "14px 14px 4px 14px",
-                padding: "10px 14px",
-                opacity: 0.88,
-              }}
-            >
-              <div style={{ whiteSpace: "pre-wrap", fontSize: 14, lineHeight: 1.6 }}>
-                {optimisticMsg.text}
+            <div className="nous-user-turn-group" data-testid="optimistic-user-turn-group">
+              <div
+                data-testid="optimistic-user-message-bubble"
+                style={{
+                  maxWidth: "88%",
+                  background: "var(--bg-user-bubble)",
+                  border: "1px solid var(--border-hairline)",
+                  borderRadius: "14px 14px 4px 14px",
+                  padding: "10px 14px",
+                  opacity: 0.88,
+                }}
+              >
+                <div style={{ whiteSpace: "pre-wrap", wordBreak: "break-word", fontSize: 14, lineHeight: 1.6 }}>
+                  {optimisticMsg.text}
+                </div>
               </div>
-              <div style={{ marginTop: 4, fontSize: 11, color: "var(--text-muted)", textAlign: "right" }}>
-                已发送…
+              <div
+                className="nous-turn-footer-row nous-user-turn-footer"
+                data-testid="optimistic-user-turn-footer"
+              >
+                <span className="nous-user-turn-meta">已发送…</span>
               </div>
             </div>
           )}

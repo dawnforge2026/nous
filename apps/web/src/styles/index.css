@@ -455,32 +455,64 @@ a:focus-visible,
   opacity: 1;
 }
 .nous-chat-topbar-title-row .nous-chat-topbar-refresh-btn {
-  opacity: 0.45;
+  opacity: 0;
   transition: opacity var(--duration-fast) ease, background-color var(--duration-fast) ease;
 }
 .nous-chat-topbar-title-row:hover .nous-chat-topbar-refresh-btn,
-.nous-chat-topbar-title-row:focus-within .nous-chat-topbar-refresh-btn {
+.nous-chat-topbar-title-row:focus-within .nous-chat-topbar-refresh-btn,
+.nous-chat-topbar-title-row .nous-chat-topbar-refresh-btn[data-refreshing="true"] {
   opacity: 1;
 }
+@media (hover: none), (pointer: coarse) {
+  .nous-chat-topbar-title-row .nous-chat-topbar-refresh-btn {
+    opacity: 0.72;
+  }
+}
 
-/* Compact circular context water-level ring pill */
-.nous-water-ring-trigger {
+/* Quiet-Ghost circular context water-level ring trigger (Craft 3.0) */
+.nous-water-ring-trigger,
+.nous-water-level-trigger {
   display: inline-flex;
   align-items: center;
   gap: 5px;
   height: 28px;
-  padding: 0 8px 0 6px;
-  border-radius: 999px;
-  border: 1px solid var(--border-hairline);
-  background: var(--bg-subtle);
+  padding: 0 7px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: transparent;
   color: var(--text-secondary);
   cursor: pointer;
   flex-shrink: 0;
-  transition: background-color var(--duration-fast) ease, border-color var(--duration-fast) ease;
+  white-space: nowrap;
+  transition: background-color var(--duration-fast) ease, border-color var(--duration-fast) ease, color var(--duration-fast) ease;
 }
-.nous-water-ring-trigger:hover {
+.nous-water-ring-trigger:hover,
+.nous-water-level-trigger:hover,
+.nous-water-ring-trigger[data-state="open"],
+.nous-water-level-trigger[data-state="open"] {
   background: var(--bg-hover);
-  border-color: var(--border-strong);
+  border-color: transparent;
+  color: var(--text-primary);
+}
+.nous-water-ring-trigger[data-level="warn"],
+.nous-water-level-trigger[data-level="warn"] {
+  background: color-mix(in srgb, var(--status-warn) 10%, transparent);
+  border-color: color-mix(in srgb, var(--status-warn) 26%, transparent);
+}
+.nous-water-ring-trigger[data-level="warn"]:hover,
+.nous-water-level-trigger[data-level="warn"]:hover {
+  background: color-mix(in srgb, var(--status-warn) 16%, transparent);
+  border-color: color-mix(in srgb, var(--status-warn) 38%, transparent);
+}
+.nous-water-ring-trigger[data-level="critical"],
+.nous-water-level-trigger[data-level="critical"] {
+  background: color-mix(in srgb, var(--status-danger) 10%, transparent);
+  border-color: color-mix(in srgb, var(--status-danger) 28%, transparent);
+}
+.nous-water-ring-trigger[data-level="critical"]:hover,
+.nous-water-level-trigger[data-level="critical"]:hover {
+  background: color-mix(in srgb, var(--status-danger) 16%, transparent);
+  border-color: color-mix(in srgb, var(--status-danger) 42%, transparent);
 }
 
 /* Sidebar 4-tab compact switcher */
