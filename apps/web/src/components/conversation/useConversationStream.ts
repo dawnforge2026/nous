@@ -300,6 +300,12 @@ export interface ResolveScrollLockStateOnScrollParams {
   prevUserAtBottom?: boolean;
   /** True while a programmatic bottom-pin (e.g. send/steer/initial placement) is settling before DOM height finishes expanding. */
   isProgrammaticScrollGuardActive?: boolean;
+  /**
+   * True when the scroll event coincided with a DOM/layout height shift or active send/streaming turn.
+   * When false (idle static document where `scrollHeight` and `clientHeight` are unchanged), a
+   * programmatic or accessibility scroll away from the bottom cleanly engages `userLockedReading`.
+   */
+  isLayoutOrActiveTurnShift?: boolean;
 }
 
 /**
@@ -322,6 +328,7 @@ export function resolveScrollLockStateOnScroll(
     clientHeightShrinkDelta = 0,
     prevUserAtBottom = false,
     isProgrammaticScrollGuardActive = false,
+    isLayoutOrActiveTurnShift = true,
   } = params;
 
   const hasRecentUserIntent =
@@ -347,7 +354,12 @@ export function resolveScrollLockStateOnScroll(
     // Non-gesture DOM/layout shifts (e.g. optimistic -> persisted TurnBlock swap clamping scrollTop
     // in WKWebView/Chromium after PROGRAMMATIC_SCROLL_GUARD_MS expires) MUST NEVER lock reading
     // while the user was pinned at bottom with zero recent user scroll intent.
-    if (prevUserAtBottom && !prevUserLockedReading && !hasRecentUserIntent) {
+    if (
+      isLayoutOrActiveTurnShift &&
+      prevUserAtBottom &&
+      !prevUserLockedReading &&
+      !hasRecentUserIntent
+    ) {
       return { userAtBottom: true, userLockedReading: false };
     }
     return { userAtBottom: false, userLockedReading: true };
@@ -815,6 +827,7 @@ export function useConversationStream({
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const lastClientHeightRef = useRef<number>(0);
   const lastClientWidthRef = useRef<number>(0);
+  const lastScrollHeightRef = useRef<number>(0);
   const readingBlockAnchorRef = useRef<VisibleBlockScrollAnchor | null>(null);
   const selectionAnchorLockRef = useRef<{
     range: Range | null;
@@ -1145,6 +1158,7 @@ export function useConversationStream({
     userLockedReadingRef.current = savedScroll ? !savedScroll.wasAtBottom : false;
     lastUserScrollIntentAtRef.current = 0;
     lastClientHeightRef.current = scrollContainerRef.current?.clientHeight ?? 0;
+    lastScrollHeightRef.current = scrollContainerRef.current?.scrollHeight ?? 0;
     if (submitScrollRafRef.current !== null && typeof window !== "undefined") {
       window.cancelAnimationFrame(submitScrollRafRef.current);
       submitScrollRafRef.current = null;
@@ -2198,6 +2212,7 @@ export function useConversationStream({
     if (!el) return;
     programmaticScrollGuardUntilRef.current = Date.now() + PROGRAMMATIC_SCROLL_GUARD_MS;
     el.scrollTop = el.scrollHeight;
+    lastScrollHeightRef.current = el.scrollHeight;
     userAtBottomRef.current = true;
     setShowScrollBottomBtn(false);
     // Keep `pendingSubmitPinRef` ARMED while `optimisticMsg` is mounted so the subsequent
@@ -2312,6 +2327,9 @@ export function useConversationStream({
     if (el.clientWidth > 0) {
       lastClientWidthRef.current = el.clientWidth;
     }
+    if (el.scrollHeight > 0) {
+      lastScrollHeightRef.current = el.scrollHeight;
+    }
     readingBlockAnchorRef.current = captureVisibleReadingBlockAnchor(el);
 
     if (typeof ResizeObserver === "undefined") return;
@@ -2419,6 +2437,10 @@ export function useConversationStream({
           setShowScrollBottomBtn(false);
         }
       }
+
+      if (container.scrollHeight > 0) {
+        lastScrollHeightRef.current = container.scrollHeight;
+      }
     });
     observer.observe(el);
     if (contentEl) {
@@ -2464,16 +2486,31 @@ export function useConversationStream({
     const now = Date.now();
     const prevClientHeight = lastClientHeightRef.current;
     const currentClientHeight = el.clientHeight;
+    const prevScrollHeight = lastScrollHeightRef.current;
+    const currentScrollHeight = el.scrollHeight;
+    const scrollHeightChanged =
+      prevScrollHeight > 0 && currentScrollHeight > 0 && currentScrollHeight !== prevScrollHeight;
+    if (currentScrollHeight > 0) {
+      lastScrollHeightRef.current = currentScrollHeight;
+    }
     const shrinkDelta =
       prevClientHeight > 0 && currentClientHeight > 0 && currentClientHeight < prevClientHeight
         ? prevClientHeight - currentClientHeight
         : 0;
-    const distanceFromBottom = el.scrollHeight - el.scrollTop - currentClientHeight;
+    const distanceFromBottom = currentScrollHeight - el.scrollTop - currentClientHeight;
     const guardActive = now < programmaticScrollGuardUntilRef.current;
     const hasRecentUserIntent =
       lastUserScrollIntentAtRef.current > 0 &&
       now >= lastUserScrollIntentAtRef.current &&
       now - lastUserScrollIntentAtRef.current <= USER_SCROLL_INTENT_UNLOCK_WINDOW_MS;
+    const isLayoutOrActiveTurnShift = Boolean(
+      scrollHeightChanged ||
+        shrinkDelta > 0 ||
+        guardActive ||
+        isRunningRef.current ||
+        hasOptimisticMsgRef.current ||
+        pendingSubmitPinRef.current,
+    );
     const nextLockState = resolveScrollLockStateOnScroll({
       distanceFromBottom,
       prevUserLockedReading: userLockedReadingRef.current,
@@ -2482,9 +2519,10 @@ export function useConversationStream({
       clientHeightShrinkDelta: shrinkDelta,
       prevUserAtBottom: userAtBottomRef.current,
       isProgrammaticScrollGuardActive: guardActive,
+      isLayoutOrActiveTurnShift,
     });
     if (
-      (shrinkDelta > 0 || guardActive || !hasRecentUserIntent) &&
+      (shrinkDelta > 0 || guardActive || (isLayoutOrActiveTurnShift && !hasRecentUserIntent)) &&
       nextLockState.userAtBottom &&
       !nextLockState.userLockedReading
     ) {
@@ -2497,6 +2535,7 @@ export function useConversationStream({
           now + PROGRAMMATIC_SCROLL_GUARD_MS,
         );
         el.scrollTop = el.scrollHeight;
+        lastScrollHeightRef.current = el.scrollHeight;
       }
     }
     userAtBottomRef.current = nextLockState.userAtBottom;
@@ -2593,6 +2632,7 @@ export function useConversationStream({
     } else {
       el.scrollTop = 0;
     }
+    lastScrollHeightRef.current = el.scrollHeight;
     userAtBottomRef.current = true;
     userLockedReadingRef.current = false;
     setShowScrollBottomBtn(false);
@@ -2646,6 +2686,7 @@ export function useConversationStream({
     if (!el) return;
     programmaticScrollGuardUntilRef.current = Date.now() + PROGRAMMATIC_SCROLL_GUARD_MS;
     el.scrollTop = el.scrollHeight;
+    lastScrollHeightRef.current = el.scrollHeight;
     userAtBottomRef.current = true;
     setShowScrollBottomBtn(false);
   }, [

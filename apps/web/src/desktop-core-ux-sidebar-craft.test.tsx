@@ -154,6 +154,19 @@ describe("Fix 1: Zero-Jump Send, Anti-False-Reading-Lock, Monotonic Stopwatch & 
       isProgrammaticScrollGuardActive: false,
     });
     expect(userScrolledUp).toEqual({ userAtBottom: false, userLockedReading: true });
+
+    // Idle static document with unchanged scrollHeight/clientHeight (e.g. programmatic scrollTop
+    // inspection or accessibility jump) cleanly locks reading without snapping back to bottom
+    const idleStaticScrollUp = resolveScrollLockStateOnScroll({
+      distanceFromBottom: 420,
+      prevUserLockedReading: false,
+      prevUserAtBottom: true,
+      nowMs: 20_000,
+      lastUserScrollIntentAtMs: 0,
+      isProgrammaticScrollGuardActive: false,
+      isLayoutOrActiveTurnShift: false,
+    });
+    expect(idleStaticScrollUp).toEqual({ userAtBottom: false, userLockedReading: true });
   });
 
   it("mounts ActiveLiveTurnSlot immediately alongside optimistic user bubble (single layout transition)", () => {
