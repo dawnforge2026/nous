@@ -357,5 +357,180 @@ describe("Hub Browser Efficiency PR-1 (Merged Acquire Snapshot, Code-Mode script
     expect(restGoodExtract.status).toBe(200);
     const restBody = (await restGoodExtract.json()) as { extracted?: unknown[] };
     expect(restBody.extracted).toEqual([{ text: "Row A" }]);
+
+    // 5. MCP tool schema exposes compact page.* API cheat sheet, screenshot crop/format/quality/maxWidth, and finalObserve='screenshot'
+    const token = hub.tools.signSessionToken(sess1.id);
+    const listRes = await fetch(`${info.baseUrl}/mcp/v1/sessions/${encodeURIComponent(sess1.id)}`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${token}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} }),
+    });
+    expect(listRes.status).toBe(200);
+    const listJson = (await listRes.json()) as {
+      result: { tools: Array<{ name: string; inputSchema: { properties: Record<string, { description?: string; enum?: string[] }> } }> };
+    };
+    const actTool = listJson.result.tools.find((t) => t.name === "nous_browser_act");
+    const inspectTool = listJson.result.tools.find((t) => t.name === "nous_browser_inspect");
+    expect(actTool?.inputSchema.properties.script?.description).toContain("page.open(url)");
+    expect(actTool?.inputSchema.properties.script?.description).toContain("page.screenshot(");
+    expect(actTool?.inputSchema.properties.script?.description).toContain("page.assert(");
+    expect(actTool?.inputSchema.properties.finalObserve?.enum).toContain("screenshot");
+    expect(actTool?.inputSchema.properties.crop).toBeDefined();
+    expect(actTool?.inputSchema.properties.maxWidth).toBeDefined();
+    expect(inspectTool?.inputSchema.properties.crop).toBeDefined();
+    expect(inspectTool?.inputSchema.properties.quality).toBeDefined();
+  });
+
+  it("materializes script finalObserve='screenshot' and keyframes into ArtifactRefs + inline MCP image blocks (zero raw base64 in JSON) and forwards crop/maxWidth/quality/format", async () => {
+    const dir = makeDir("nous-hub-script-shot");
+    const hub = new HubServer({
+      dbPath: join(dir, "hub.sqlite"),
+      knowledgeDir: join(dir, "knowledge"),
+      browserLeaseSweepIntervalMs: 0,
+    });
+    const info = await hub.start();
+    cleanups.push(() => hub.stop());
+
+    const tinyPngBase64 =
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO7+8jQAAAAASUVORK5CYII=";
+    const tinyPngBytes = Buffer.from(tinyPngBase64, "base64").byteLength;
+
+    const node = await connectMockNode({
+      wsUrl: info.wsNodeUrl,
+      nodeId: "node-shot-1",
+      allowedRoots: [dir],
+      onRpc: (method, params) => {
+        if (method === "browser.acquire") {
+          return {
+            lease: {
+              leaseId: "lease_shot_1",
+              profileId: "work",
+              sessionId: String(params.sessionId ?? "s"),
+              tabIndex: 0,
+              url: "https://app.example.com",
+              createdAt: Date.now(),
+              owner: "bot",
+            },
+            initialSnapshot: '- button "Go" [ref=e1]',
+          };
+        }
+        if (method === "browser.action") {
+          if (params.action === "script") {
+            return {
+              leaseId: params.leaseId,
+              action: "script",
+              ok: true,
+              output: JSON.stringify({ mimeType: "image/png", byteSize: tinyPngBytes }),
+              screenshot: {
+                mimeType: "image/png",
+                base64: tinyPngBase64,
+                byteSize: tinyPngBytes,
+              },
+              keyframes: [
+                {
+                  mimeType: "image/png",
+                  base64: tinyPngBase64,
+                  byteSize: tinyPngBytes,
+                  label: "step-1",
+                },
+              ],
+              stateSummary: {
+                currentUrl: "https://app.example.com",
+                opsExecuted: 2,
+                hotChannelOps: 2,
+                cliFallbackOps: 0,
+              },
+            };
+          }
+          if (params.action === "screenshot") {
+            return {
+              leaseId: params.leaseId,
+              action: "screenshot",
+              output: JSON.stringify({ mimeType: "image/jpeg", byteSize: tinyPngBytes }),
+              screenshot: {
+                mimeType: "image/jpeg",
+                base64: tinyPngBase64,
+                byteSize: tinyPngBytes,
+              },
+            };
+          }
+        }
+        return { ok: true };
+      },
+    });
+
+    const bot = hub.orchestrator.createBot({
+      name: "shot-bot",
+      defaultNodeId: "node-shot-1",
+      defaultProvider: "mock-acp",
+      defaultModel: "m1",
+      homeDir: dir,
+      permissionPolicy: "L1",
+    });
+    const sess = hub.orchestrator.createSession({ botId: bot.id });
+    const token = hub.tools.signSessionToken(sess.id);
+
+    await callMcpTool(info.baseUrl, hub, sess.id, "nous_browser_open", {
+      profileId: "work",
+      url: "https://app.example.com",
+    });
+
+    // 1. script with keyframes + finalObserve='screenshot' emits [text, image(keyframe), image(final)] and zero raw base64 in JSON
+    const rawScriptRes = await fetch(`${info.baseUrl}/mcp/v1/sessions/${encodeURIComponent(sess.id)}`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 10,
+        method: "tools/call",
+        params: {
+          name: "nous_browser_act",
+          arguments: {
+            action: "script",
+            script: 'await page.screenshot({ label: "step-1" });',
+            finalObserve: "screenshot",
+          },
+        },
+      }),
+    });
+    const rawScriptJson = (await rawScriptRes.json()) as {
+      result: { isError?: boolean; content: Array<{ type: string; text?: string; data?: string; mimeType?: string }> };
+    };
+    expect(rawScriptJson.result.isError).not.toBe(true);
+    const textBlock = rawScriptJson.result.content[0]?.text ?? "";
+    expect(textBlock).not.toContain(tinyPngBase64);
+    const parsedData = JSON.parse(textBlock) as {
+      artifact?: { artifactId?: string };
+      keyframes?: Array<{ artifactId?: string; label?: string }>;
+    };
+    expect(parsedData.artifact?.artifactId).toBeTruthy();
+    expect(parsedData.keyframes).toHaveLength(1);
+    expect(parsedData.keyframes?.[0]?.label).toBe("step-1");
+    expect(parsedData.keyframes?.[0]?.artifactId).toBeTruthy();
+    const imgBlocks = rawScriptJson.result.content.filter((b) => b.type === "image");
+    expect(imgBlocks).toHaveLength(2);
+    expect(imgBlocks[0]?.data).toBe(tinyPngBase64);
+
+    // 2. nous_browser_inspect forwards crop/maxWidth/quality/format cleanly
+    node.calls.length = 0;
+    const inspectRes = await callMcpTool(info.baseUrl, hub, sess.id, "nous_browser_inspect", {
+      kind: "screenshot",
+      format: "jpeg",
+      quality: 65,
+      maxWidth: 960,
+      crop: { x: 5, y: 10, width: 320, height: 240 },
+    });
+    expect(inspectRes.isError).toBe(false);
+    const rpcCall = node.calls.find((c) => c.method === "browser.action");
+    expect(rpcCall?.params).toMatchObject({
+      action: "screenshot",
+      format: "jpeg",
+      quality: 65,
+      maxWidth: 960,
+      crop: { x: 5, y: 10, width: 320, height: 240 },
+    });
   });
 });

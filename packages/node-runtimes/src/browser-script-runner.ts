@@ -25,9 +25,11 @@ export const ALLOWED_BROWSER_SCRIPT_OPS = [
   "scroll",
   "waitFor",
   "exists",
+  "assert",
   "frame",
   "dialog",
   "snapshot",
+  "screenshot",
   "text",
   "extract",
   "sleep",
@@ -66,6 +68,23 @@ export interface BrowserScriptRunResult {
   logs: string[];
   opsExecuted: number;
   durationMs: number;
+}
+
+export interface BrowserScriptFailureDetails {
+  logs: string[];
+  opsExecuted: number;
+  durationMs: number;
+  recoverable: boolean;
+}
+
+export class BrowserScriptExecutionError extends Error {
+  constructor(
+    message: string,
+    public readonly details: BrowserScriptFailureDetails,
+  ) {
+    super(message);
+    this.name = "BrowserScriptExecutionError";
+  }
 }
 
 /**
@@ -130,10 +149,12 @@ const INNER_VM_BOOTSTRAP = String.raw`
 
   const pageMethods = Object.create(null);
   pageMethods.open = Object.freeze(async function open(url) { return invoke("open", [url]); });
+  pageMethods.goto = pageMethods.open;
   pageMethods.back = Object.freeze(async function back() { return invoke("back", []); });
   pageMethods.forward = Object.freeze(async function forward() { return invoke("forward", []); });
   pageMethods.reload = Object.freeze(async function reload() { return invoke("reload", []); });
   pageMethods.url = Object.freeze(async function url() { return invoke("url", []); });
+  pageMethods.getUrl = pageMethods.url;
   pageMethods.click = Object.freeze(async function click(target) { return invoke("click", [target]); });
   pageMethods.dblclick = Object.freeze(async function dblclick(target) { return invoke("dblclick", [target]); });
   pageMethods.hover = Object.freeze(async function hover(target) { return invoke("hover", [target]); });
@@ -144,14 +165,60 @@ const INNER_VM_BOOTSTRAP = String.raw`
   pageMethods.scroll = Object.freeze(async function scroll(opts) { return invoke("scroll", [opts]); });
   pageMethods.waitFor = Object.freeze(async function waitFor(opts) { return invoke("waitFor", [opts]); });
   pageMethods.exists = Object.freeze(async function exists(selector, timeoutMs) { return invoke("exists", [selector, timeoutMs]); });
+  pageMethods.assert = Object.freeze(function assert(condOrSpec, message) {
+    if (condOrSpec && typeof condOrSpec === "object") {
+      return invoke("assert", [condOrSpec, message]);
+    }
+    if (!condOrSpec) {
+      throw new Error(message ? ("Assertion failed: " + String(message)) : "Assertion failed");
+    }
+    return true;
+  });
   pageMethods.frame = Object.freeze(async function frame(target) { return invoke("frame", [target]); });
   pageMethods.dialog = Object.freeze(async function dialog(action, value) { return invoke("dialog", [action, value]); });
   pageMethods.snapshot = Object.freeze(async function snapshot(opts) { return invoke("snapshot", [opts]); });
+  pageMethods.screenshot = Object.freeze(async function screenshot(opts) { return invoke("screenshot", [opts]); });
   pageMethods.text = Object.freeze(async function text(target) { return invoke("text", [target]); });
+  pageMethods.getText = pageMethods.text;
   pageMethods.extract = Object.freeze(async function extract(spec) { return invoke("extract", [spec]); });
   pageMethods.sleep = Object.freeze(async function sleep(ms) { return invoke("sleep", [ms]); });
 
-  const page = Object.freeze(pageMethods);
+  const AVAILABLE_PAGE_METHODS = [
+    "open", "goto", "back", "forward", "reload", "url", "getUrl",
+    "click", "dblclick", "hover", "fill", "insertText", "press",
+    "select", "scroll", "waitFor", "exists", "assert", "frame",
+    "dialog", "snapshot", "screenshot", "text", "getText", "extract", "sleep",
+  ];
+  const FORBIDDEN_PAGE_PROPS = new Set(["cdp", "evaluate", "eval", "upload"]);
+  const PASSTHROUGH_UNDEFINED_PROPS = new Set([
+    "then", "catch", "finally", "toJSON", "valueOf", "toString", "inspect",
+    "constructor", "__proto__", "prototype",
+  ]);
+  const frozenPageMethods = Object.freeze(pageMethods);
+  const page = new Proxy(frozenPageMethods, {
+    get(target, prop) {
+      if (typeof prop === "symbol") return undefined;
+      if (Object.prototype.hasOwnProperty.call(target, prop)) {
+        return target[prop];
+      }
+      if (FORBIDDEN_PAGE_PROPS.has(prop) || PASSTHROUGH_UNDEFINED_PROPS.has(prop)) {
+        return undefined;
+      }
+      throw new TypeError(
+        'Unknown page method "page.' + String(prop) +
+        '". Available methods: ' + AVAILABLE_PAGE_METHODS.join(", ")
+      );
+    },
+    set() {
+      throw new TypeError("Cannot assign to frozen page object");
+    },
+    defineProperty() {
+      throw new TypeError("Cannot define property on frozen page object");
+    },
+    deleteProperty() {
+      throw new TypeError("Cannot delete property on frozen page object");
+    },
+  });
 
   const log = Object.freeze(function log(...args) {
     const line = args.map(formatArg).join(" ");
@@ -631,7 +698,18 @@ export async function runSandboxedBrowserScript(
               typeof record.error === "string" && record.error.trim().length > 0
                 ? host.redactText(record.error)
                 : "Browser script failed";
-            await finishError(new Error(`BROWSER_SCRIPT_ERROR: ${errMsg}`));
+            const isSandboxCodeGenOrImportBlock =
+              /code generation from strings disallowed|dynamic import is disabled|BROWSER_SCRIPT_OP_FORBIDDEN/i.test(
+                errMsg,
+              );
+            await finishError(
+              new BrowserScriptExecutionError(`BROWSER_SCRIPT_ERROR: ${errMsg}`, {
+                logs: [...logs],
+                opsExecuted,
+                durationMs: Math.max(0, Date.now() - startedAt),
+                recoverable: !isSandboxCodeGenOrImportBlock,
+              }),
+            );
           }
         });
         return;

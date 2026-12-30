@@ -677,4 +677,118 @@ describe("@nous/node-runtimes Browser Efficiency PR-1 (Code-Mode, Extract, Nativ
 
     await bridge.releaseTabLease(acquired.lease.leaseId, true);
   }, 60_000);
+
+  it("supports page aliases (getUrl/getText/goto), Proxy typo hints, page.assert(), page.screenshot() keyframes (max 3), finalObserve='screenshot', and partial-failure log preservation", async () => {
+    const dir = makeTempDir("nous-script-ergonomics");
+    const tinyJpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0xff, 0xd9]);
+
+    const { bridge } = makeMockBridge({
+      profilesDir: dir,
+      onRun(args) {
+        if (args.includes("get") && args.includes("url")) {
+          return { stdout: "https://app.example.com/dashboard", stderr: "" };
+        }
+        if (args.includes("get") && args.includes("text")) {
+          return { stdout: "Dashboard Header", stderr: "" };
+        }
+        if (args.includes("screenshot")) {
+          const outPath = args[args.length - 1]!;
+          writeFileSync(outPath, tinyJpeg);
+          return { stdout: JSON.stringify({ success: true }), stderr: "" };
+        }
+        if (args.includes("click") && args.includes("#missing-btn")) {
+          throw new Error("Element #missing-btn not found");
+        }
+        return { stdout: "OK", stderr: "" };
+      },
+    });
+
+    const lease = await bridge.acquireTabLease({
+      profileId: "ergo-prof",
+      sessionId: "sess-ergo",
+      initialUrl: "https://app.example.com/dashboard",
+    });
+
+    // 1. Aliases (goto, getUrl, getText), page.assert(), page.screenshot() keyframes, and finalObserve='screenshot'
+    const okRes = await bridge.executeAction({
+      leaseId: lease.leaseId,
+      action: "script",
+      script: `
+        await page.goto("https://app.example.com/dashboard");
+        const u = await page.getUrl();
+        const heading = await page.getText("h1");
+        page.assert(u.includes("/dashboard"), "must be on dashboard");
+        await page.assert({ text: "Dashboard" }, "expected dashboard text");
+        const kf1 = await page.screenshot({ label: "after-nav", quality: 70 });
+        const kf2 = await page.screenshot({ label: "detail", crop: { x: 0, y: 0, width: 400, height: 300 } });
+        log("captured", kf1.index, kf2.index);
+        return { u, heading, kf1, kf2 };
+      `,
+      finalObserve: "screenshot",
+    });
+
+    expect(okRes.ok).toBe(true);
+    expect(okRes.logs).toEqual(["captured 0 1"]);
+    expect(okRes.keyframes).toHaveLength(2);
+    expect(okRes.keyframes?.[0]?.label).toBe("after-nav");
+    expect(okRes.keyframes?.[1]?.label).toBe("detail");
+    expect(okRes.screenshot?.mimeType).toBe("image/jpeg");
+    expect(okRes.screenshot?.byteSize).toBe(tinyJpeg.byteLength);
+    // Script never receives raw base64 in kf1/kf2 return value
+    expect(JSON.stringify(okRes.result)).not.toContain(tinyJpeg.toString("base64"));
+
+    // 2. Proxy throws actionable method list on unknown page.* typo (returned as structured partial failure)
+    const typoRes = await bridge.executeAction({
+      leaseId: lease.leaseId,
+      action: "script",
+      script: `
+        log("before-typo");
+        await page.getUrl();
+        await page.clickButton("#go");
+      `,
+      finalObserve: "none",
+    });
+    expect(typoRes.ok).toBe(false);
+    expect(typoRes.error).toContain('Unknown page method "page.clickButton"');
+    expect(typoRes.error).toContain("Available methods:");
+    expect(typoRes.error).toContain("click");
+    expect(typoRes.logs).toEqual(["before-typo"]);
+    expect(typoRes.stateSummary?.opsExecuted).toBe(1);
+    expect(typoRes.output).toContain("https://app.example.com/dashboard");
+
+    // 3. Partial failure on page.assert(false) / missing element preserves logs + opsExecuted + recovery observation
+    const assertFailRes = await bridge.executeAction({
+      leaseId: lease.leaseId,
+      action: "script",
+      script: `
+        log("step-1-ok");
+        await page.getUrl();
+        await page.screenshot({ label: "before-fail" });
+        page.assert(false, "expected non-empty table");
+      `,
+      finalObserve: "none",
+    });
+    expect(assertFailRes.ok).toBe(false);
+    expect(assertFailRes.error).toContain("Assertion failed: expected non-empty table");
+    expect(assertFailRes.logs).toEqual(["step-1-ok"]);
+    expect(assertFailRes.keyframes).toHaveLength(1);
+    expect(assertFailRes.stateSummary?.opsExecuted).toBe(2);
+    expect(assertFailRes.output).toContain("https://app.example.com/dashboard");
+
+    // 4. Cap at 3 keyframes per script
+    const capRes = await bridge.executeAction({
+      leaseId: lease.leaseId,
+      action: "script",
+      script: `
+        await page.screenshot({ label: "k1" });
+        await page.screenshot({ label: "k2" });
+        await page.screenshot({ label: "k3" });
+        await page.screenshot({ label: "k4" });
+      `,
+      finalObserve: "none",
+    });
+    expect(capRes.ok).toBe(false);
+    expect(capRes.error).toContain("BROWSER_SCRIPT_SCREENSHOT_LIMIT");
+    expect(capRes.keyframes).toHaveLength(3);
+  });
 });

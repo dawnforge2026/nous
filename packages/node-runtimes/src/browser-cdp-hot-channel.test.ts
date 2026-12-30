@@ -17,6 +17,10 @@ import {
   resolveAgentBrowserBinary,
   runBrowserBenchmark,
 } from "./index.js";
+import {
+  CDP_INLINE_SCREENSHOT_BUDGET_BYTES,
+  isHotEligibleLocator,
+} from "./browser-cdp-hot-channel.js";
 
 interface MockCdpTabState {
   targetId: string;
@@ -838,4 +842,421 @@ describe("@nous/node-runtimes Browser Efficiency PR-2 (Loopback CDP Hot Channel,
     expect(md).toContain("PR-2 CDP Hot-Channel Code-Mode");
     expect(md).toContain("PR-2 Shared-Read CDP Hot Channel");
   }, 90_000);
+
+  it("unlocks CDP hot channel for default observe: true actions, role=/text= locators, cached @eN refs (with stale-node CLI fallback), and direct CDP screenshot/crop/512KB compaction", async () => {
+    expect(isHotEligibleLocator('role=button[name="Save"]')).toBe(true);
+    expect(isHotEligibleLocator('text="Submit"')).toBe(true);
+    expect(isHotEligibleLocator("css=#main")).toBe(true);
+    expect(isHotEligibleLocator("@e1")).toBe(false);
+    expect(isHotEligibleLocator("xpath=//div")).toBe(false);
+
+    const dir = makeTempDir("nous-cdp-hot-unlock");
+    const captureCalls: Array<Record<string, unknown>> = [];
+    const resolvedBackendNodes: number[] = [];
+    const resolvedObjectCalls: Array<{ objectId: string; fn: string; args: unknown[] }> = [];
+    const mouseClicks: Array<{ x: number; y: number }> = [];
+    const keyEvents: Array<Record<string, unknown>> = [];
+    const filledTargets: Array<{ target: string; value: string }> = [];
+    let axNodes: Array<Record<string, unknown>> = [
+      {
+        nodeId: "ax1",
+        ignored: false,
+        role: { value: "button" },
+        name: { value: "Save" },
+        backendDOMNodeId: 101,
+      },
+      {
+        nodeId: "ax2",
+        ignored: false,
+        role: { value: "textbox" },
+        name: { value: "Email" },
+        backendDOMNodeId: 202,
+      },
+    ];
+    let staleBackendNodes = new Set<number>();
+    let simulateOversizedScreenshot = false;
+    const tinyJpegBase64 = Buffer.from([0xff, 0xd8, 0xff, 0xd9]).toString("base64");
+    const hugeBase64 = Buffer.alloc(CDP_INLINE_SCREENSHOT_BUDGET_BYTES + 20_000, 0xaa).toString("base64");
+    const medBase64 = Buffer.alloc(CDP_INLINE_SCREENSHOT_BUDGET_BYTES + 5_000, 0xbb).toString("base64");
+    const compactBase64 = Buffer.alloc(120_000, 0xcc).toString("base64");
+
+    const wss = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+    await new Promise<void>((resolve) => wss.once("listening", () => resolve()));
+    const port = (wss.address() as { port: number }).port;
+    const cdpUrl = `ws://127.0.0.1:${port}/devtools/browser/unlock`;
+    const clients = new Set<WebSocket>();
+    cleanups.push(async () => {
+      for (const c of clients) {
+        try {
+          c.terminate();
+        } catch {
+          // ignore
+        }
+      }
+      await new Promise<void>((resolve) => wss.close(() => resolve()));
+    });
+
+    wss.on("connection", (ws) => {
+      clients.add(ws);
+      ws.on("close", () => clients.delete(ws));
+      ws.on("message", (raw) => {
+        const msg = JSON.parse(raw.toString("utf-8")) as {
+          id: number;
+          method: string;
+          sessionId?: string;
+          params?: Record<string, unknown>;
+        };
+        const reply = (result: unknown) => {
+          if (ws.readyState === ws.OPEN) ws.send(JSON.stringify({ id: msg.id, result }));
+        };
+        const replyErr = (code: number, message: string) => {
+          if (ws.readyState === ws.OPEN) ws.send(JSON.stringify({ id: msg.id, error: { code, message } }));
+        };
+
+        switch (msg.method) {
+          case "Target.attachToTarget":
+            reply({ sessionId: "sid_unlock_1" });
+            return;
+          case "Page.enable":
+          case "Runtime.releaseObject":
+            reply({});
+            return;
+          case "Page.getLayoutMetrics":
+            reply({
+              cssVisualViewport: { clientWidth: 2560, clientHeight: 1440, pageX: 0, pageY: 0 },
+              cssContentSize: { width: 2560, height: 3200 },
+            });
+            return;
+          case "Page.captureScreenshot": {
+            const p = msg.params ?? {};
+            captureCalls.push(p);
+            if (!simulateOversizedScreenshot) {
+              reply({ data: tinyJpegBase64 });
+              return;
+            }
+            const q = typeof p.quality === "number" ? p.quality : 100;
+            if (p.format === "png" || q >= 75) {
+              reply({ data: hugeBase64 });
+            } else if (q >= 65) {
+              reply({ data: medBase64 });
+            } else {
+              reply({ data: compactBase64 });
+            }
+            return;
+          }
+          case "Accessibility.getFullAXTree":
+            reply({ nodes: axNodes });
+            return;
+          case "DOM.resolveNode": {
+            const bnid = Number(msg.params?.backendNodeId ?? 0);
+            resolvedBackendNodes.push(bnid);
+            if (staleBackendNodes.has(bnid)) {
+              replyErr(-32000, "No node with given id found");
+              return;
+            }
+            reply({ object: { objectId: `obj_${bnid}` } });
+            return;
+          }
+          case "Runtime.callFunctionOn": {
+            const objectId = String(msg.params?.objectId ?? "");
+            const fn = String(msg.params?.functionDeclaration ?? "");
+            const args = Array.isArray(msg.params?.arguments)
+              ? (msg.params.arguments as Array<{ value?: unknown }>).map((a) => a.value)
+              : [];
+            resolvedObjectCalls.push({ objectId, fn, args });
+            if (fn.includes("getBoundingClientRect")) {
+              reply({ result: { value: { ok: true, x: 42, y: 24, tagName: "button", stableLocators: ['[data-testid="save"]'] } } });
+              return;
+            }
+            if (fn.includes("HTMLInputElement.prototype")) {
+              filledTargets.push({ target: objectId, value: String(args[0] ?? "") });
+              reply({ result: { value: { ok: true, stableLocators: ["#email"], isPasswordInput: false } } });
+              return;
+            }
+            reply({ result: { value: { ok: true, found: true, text: "Ref Text" } } });
+            return;
+          }
+          case "Input.dispatchMouseEvent":
+            if (msg.params?.type === "mousePressed") {
+              mouseClicks.push({ x: Number(msg.params.x), y: Number(msg.params.y) });
+            }
+            reply({});
+            return;
+          case "Input.dispatchKeyEvent":
+            keyEvents.push(msg.params ?? {});
+            reply({});
+            return;
+          case "Runtime.evaluate": {
+            const expr = String(msg.params?.expression ?? "");
+            if (expr === "window.location.href") {
+              reply({ result: { type: "string", value: "https://app.example.com/form" } });
+              return;
+            }
+            if (expr.includes("interactiveCount")) {
+              reply({
+                result: {
+                  type: "object",
+                  value: {
+                    url: "https://app.example.com/form?token=secret123",
+                    title: "Settings",
+                    interactiveCount: 4,
+                    activeElement: 'input#email "Email"',
+                  },
+                },
+              });
+              return;
+            }
+            if (expr.includes("resolveFirstLocator")) {
+              if (expr.includes("found: true") && expr.includes("matchedLocator")) {
+                reply({
+                  result: {
+                    type: "object",
+                    value: {
+                      found: true,
+                      matchedLocator: 'text="Save"',
+                      text: "Save Changes",
+                    },
+                  },
+                });
+                return;
+              }
+              if (expr.includes("HTMLInputElement.prototype")) {
+                filledTargets.push({ target: "locator", value: "hello@example.com" });
+                reply({
+                  result: {
+                    type: "object",
+                    value: {
+                      ok: true,
+                      matchedLocator: 'role=textbox[name="Email"]',
+                      stableLocators: ['role=textbox[name="Email"]'],
+                      isPasswordInput: false,
+                    },
+                  },
+                });
+                return;
+              }
+              if (expr.includes("scrollIntoView")) {
+                reply({
+                  result: {
+                    type: "object",
+                    value: {
+                      ok: true,
+                      x: 88,
+                      y: 66,
+                      matchedLocator: 'role=button[name="Save"]',
+                      stableLocators: ['role=button[name="Save"]'],
+                      tagName: "button",
+                    },
+                  },
+                });
+                return;
+              }
+            }
+            if (expr.includes("getBoundingClientRect")) {
+              reply({ result: { type: "object", value: { ok: true, x: 50, y: 30, tagName: "button" } } });
+              return;
+            }
+            if (expr.includes("HTMLInputElement.prototype")) {
+              filledTargets.push({ target: "css", value: "val" });
+              reply({ result: { type: "object", value: { ok: true, isPasswordInput: false } } });
+              return;
+            }
+            reply({ result: { type: "object", value: { ok: true } } });
+            return;
+          }
+          default:
+            reply({});
+        }
+      });
+    });
+
+    const cliCalls: string[][] = [];
+    let leaseLabel = "lease_1";
+    const bridge = new BrowserBridge({
+      binaryPath: "mock-agent-browser",
+      profilesDir: dir,
+      enableCdpHotChannel: true,
+      executor: {
+        async run(args) {
+          cliCalls.push([...args]);
+          if (args.includes("get") && args.includes("cdp-url")) {
+            return { stdout: JSON.stringify({ success: true, data: { cdpUrl } }), stderr: "" };
+          }
+          if (args.includes("tab") && args.includes("new")) {
+            const idx = args.indexOf("--label");
+            if (idx >= 0 && args[idx + 1]) leaseLabel = args[idx + 1]!;
+            return { stdout: "OK", stderr: "" };
+          }
+          if (args.includes("tab") && args.includes("list")) {
+            return {
+              stdout: JSON.stringify({
+                success: true,
+                data: {
+                  tabs: [{ tabId: "t1", targetId: "T_UNLOCK", label: leaseLabel, url: "https://app.example.com/form", active: true }],
+                },
+              }),
+              stderr: "",
+            };
+          }
+          if (args.includes("snapshot")) {
+            return {
+              stdout: '- button "Save" [ref=e1]\n- textbox "Email" [ref=e2]',
+              stderr: "",
+            };
+          }
+          if (args.includes("get") && args.includes("url")) {
+            return { stdout: "https://app.example.com/form", stderr: "" };
+          }
+          return { stdout: "CLI_FALLBACK_OK", stderr: "" };
+        },
+      },
+    });
+    cleanups.push(() => bridge.dispose());
+
+    const lease = await bridge.acquireTabLease({
+      profileId: "unlock-prof",
+      sessionId: "sess-unlock",
+      initialUrl: "https://app.example.com/form",
+    });
+
+    // 1. Default observe: true interactive actions (click, fill, press, scroll) stay on CDP hot channel (0 CLI spawns!)
+    cliCalls.length = 0;
+    const clickRes = await bridge.executeAction({
+      leaseId: lease.leaseId,
+      action: "click",
+      target: "#save",
+      // observe omitted -> defaults to true!
+    });
+    expect(cliCalls).toHaveLength(0);
+    expect(clickRes.stateSummary?.hotChannelOps).toBe(1);
+    expect(clickRes.stateSummary?.cliFallbackOps).toBe(0);
+    expect(clickRes.output).toContain("URL: https://app.example.com/form?token=[REDACTED]");
+    expect(clickRes.output).toContain("Title: Settings");
+    expect(clickRes.output).not.toContain("secret123");
+
+    const fillRes = await bridge.executeAction({
+      leaseId: lease.leaseId,
+      action: "fill",
+      target: "#email",
+      value: "a@b.com",
+    });
+    const pressRes = await bridge.executeAction({
+      leaseId: lease.leaseId,
+      action: "press",
+      value: "Enter",
+    });
+    const scrollRes = await bridge.executeAction({
+      leaseId: lease.leaseId,
+      action: "scroll",
+      direction: "down",
+      amount: 400,
+    });
+    expect(cliCalls).toHaveLength(0);
+    expect(fillRes.stateSummary?.cliFallbackOps).toBe(0);
+    expect(pressRes.stateSummary?.cliFallbackOps).toBe(0);
+    expect(scrollRes.stateSummary?.cliFallbackOps).toBe(0);
+    expect(keyEvents.length).toBeGreaterThanOrEqual(2);
+
+    // 2. role= and text= locators stay on CDP hot channel in both executeAction and script!
+    const roleClick = await bridge.executeAction({
+      leaseId: lease.leaseId,
+      action: "click",
+      target: 'role=button[name="Save"]',
+    });
+    const textRead = await bridge.executeAction({
+      leaseId: lease.leaseId,
+      action: "get_text",
+      target: 'text="Save"',
+    });
+    const scriptLocRes = await bridge.executeAction({
+      leaseId: lease.leaseId,
+      action: "script",
+      script: `
+        await page.fill('role=textbox[name="Email"]', "user@example.com");
+        await page.click('role=button[name="Save"]');
+        const label = await page.getText('text="Save"');
+        return { label };
+      `,
+      finalObserve: "none",
+    });
+    expect(cliCalls).toHaveLength(0);
+    expect(roleClick.stateSummary?.cliFallbackOps).toBe(0);
+    expect(textRead.output).toBe("Save Changes");
+    expect(textRead.stateSummary?.cliFallbackOps).toBe(0);
+    expect(scriptLocRes.stateSummary?.hotChannelOps).toBe(3);
+    expect(scriptLocRes.stateSummary?.cliFallbackOps).toBe(0);
+
+    // 3. Snapshot caches @eN -> backendDOMNodeId; follow-up @e1 click & @e2 fill run on CDP hot channel!
+    await bridge.executeAction({ leaseId: lease.leaseId, action: "snapshot" });
+    cliCalls.length = 0;
+    const refClick = await bridge.executeAction({
+      leaseId: lease.leaseId,
+      action: "click",
+      target: "@e1",
+    });
+    const refFill = await bridge.executeAction({
+      leaseId: lease.leaseId,
+      action: "fill",
+      target: "@e2",
+      value: "cached@example.com",
+    });
+    expect(cliCalls).toHaveLength(0);
+    expect(refClick.stateSummary?.hotChannelOps).toBe(1);
+    expect(refClick.stateSummary?.cliFallbackOps).toBe(0);
+    expect(refFill.stateSummary?.hotChannelOps).toBe(1);
+    expect(refFill.stateSummary?.cliFallbackOps).toBe(0);
+    expect(resolvedBackendNodes).toEqual([101, 202]);
+
+    // Stale @e1 node evicts from cache and falls back cleanly to CLI!
+    staleBackendNodes.add(101);
+    const staleClick = await bridge.executeAction({
+      leaseId: lease.leaseId,
+      action: "click",
+      target: "@e1",
+    });
+    expect(staleClick.stateSummary?.cliFallbackOps).toBe(1);
+    expect(cliCalls.some((c) => c.includes("click") && c.includes("@e1"))).toBe(true);
+
+    // 4. Direct CDP screenshot with crop (zero CLI spawns) + progressive <= 512 KiB compaction!
+    cliCalls.length = 0;
+    captureCalls.length = 0;
+    const cropShot = await bridge.executeAction({
+      leaseId: lease.leaseId,
+      action: "screenshot",
+      format: "jpeg",
+      quality: 80,
+      maxWidth: 1000,
+      crop: { x: 10, y: 20, width: 500, height: 300 },
+    });
+    expect(cliCalls).toHaveLength(0);
+    expect(cropShot.stateSummary?.hotChannelOps).toBe(1);
+    expect(cropShot.stateSummary?.cliFallbackOps).toBe(0);
+    expect(cropShot.screenshot?.mimeType).toBe("image/jpeg");
+    expect(captureCalls[0]).toMatchObject({
+      format: "jpeg",
+      quality: 80,
+      captureBeyondViewport: true,
+      clip: { x: 10, y: 20, width: 500, height: 300, scale: 1 },
+    });
+
+    // Progressive compaction steps down quality & scale until <= 512 KiB
+    simulateOversizedScreenshot = true;
+    captureCalls.length = 0;
+    const compactedShot = await bridge.executeAction({
+      leaseId: lease.leaseId,
+      action: "screenshot",
+      format: "png",
+      maxWidth: 1280,
+    });
+    expect(cliCalls).toHaveLength(0);
+    expect(compactedShot.screenshot?.mimeType).toBe("image/jpeg");
+    expect(compactedShot.screenshot?.compacted).toBe(true);
+    expect(compactedShot.screenshot!.byteSize).toBeLessThanOrEqual(CDP_INLINE_SCREENSHOT_BUDGET_BYTES);
+    // Initial png -> 1280/q75 -> 960/q65 -> 720/q55 (4 attempts)
+    expect(captureCalls.length).toBeGreaterThanOrEqual(3);
+    expect(captureCalls[captureCalls.length - 1]).toMatchObject({
+      format: "jpeg",
+      quality: 55,
+    });
+  });
 });
