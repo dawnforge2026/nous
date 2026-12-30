@@ -19,6 +19,7 @@ import { createInterface } from "node:readline";
 
 const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
 let nextSession = 1;
+let initCount = 0;
 
 function send(obj) {
   process.stdout.write(JSON.stringify(obj) + "\\n");
@@ -34,6 +35,7 @@ rl.on("line", (line) => {
   }
   const { id, method, params } = msg;
   if (method === "initialize") {
+    initCount += 1;
     setTimeout(() => {
       send({
         jsonrpc: "2.0",
@@ -58,7 +60,7 @@ rl.on("line", (line) => {
   }
   if (method === "session/prompt") {
     const sessionId = params?.sessionId ?? "ext_sess";
-    const text = "PID=" + process.pid;
+    const text = "PID=" + process.pid + ",INIT=" + initCount;
     send({
       jsonrpc: "2.0",
       method: "session/update",
@@ -139,8 +141,8 @@ describe("NodeAgent AcpWarmPool runtime wiring", () => {
     mkdirSync(workA, { recursive: true });
     mkdirSync(workB, { recursive: true });
 
-    // External ACP provider with 600ms initialize delay to clearly distinguish cold vs warm hits even on slow CI VMs
-    const externalScript = writeTimedExternalAcpScript(root, "external-acp-worker.mjs", 600);
+    // External ACP provider with 1500ms initialize delay to clearly distinguish cold vs warm hits even on slow Windows/macOS CI VMs
+    const externalScript = writeTimedExternalAcpScript(root, "external-acp-worker.mjs", 1_500);
     // Embedded pi-acp and mock script (both must be skipped from warm pooling by default)
     const piScript = writeTimedExternalAcpScript(root, "pi-acp-runner.mjs", 20);
     const mockScript = writeTimedExternalAcpScript(root, "mock-acp-server.mjs", 20);
@@ -263,9 +265,9 @@ describe("NodeAgent AcpWarmPool runtime wiring", () => {
 
     // 1. Embedded pi-acp and test mock-acp must NEVER populate or query AcpWarmPool
     const piOut = await runTurnAndGetText(botPi.id, workA, "hello pi");
-    expect(piOut).toMatch(/^PID=\d+$/);
+    expect(piOut).toMatch(/^PID=\d+,INIT=1$/);
     const mockOut = await runTurnAndGetText(botMock.id, workA, "hello mock");
-    expect(mockOut).toMatch(/^PID=\d+$/);
+    expect(mockOut).toMatch(/^PID=\d+,INIT=1$/);
     await new Promise((r) => setTimeout(r, 120));
     expect(node.getAcpWarmPoolStats()).toMatchObject({
       hits: 0,
@@ -276,8 +278,11 @@ describe("NodeAgent AcpWarmPool runtime wiring", () => {
 
     // 2. External codex-acp Turn 1 (cold start -> completes cleanly -> triggers background prewarm!)
     const turn1Out = await runTurnAndGetText(botExternal.id, workA, "turn 1");
-    const pid1 = Number(turn1Out.replace("PID=", ""));
+    const m1 = /^PID=(\d+),INIT=(\d+)$/.exec(turn1Out);
+    expect(m1).not.toBeNull();
+    const pid1 = Number(m1![1]);
     expect(Number.isInteger(pid1) && pid1 > 0).toBe(true);
+    expect(Number(m1![2])).toBe(1);
 
     // Wait for non-blocking background prewarm to finish initializing 1 idle warm slot
     await waitFor(() => node.getAcpWarmPoolStats().idleSlots >= 1);
@@ -302,16 +307,19 @@ describe("NodeAgent AcpWarmPool runtime wiring", () => {
     expect(prewarmedPidsBeforeTurn2.length).toBe(1);
     const prewarmedPid = prewarmedPidsBeforeTurn2[0]!;
 
-    // 3. External codex-acp Turn 2 in a brand-new cwd (workB) hits the prewarmed handle (skips 600ms init)!
+    // 3. External codex-acp Turn 2 in a brand-new cwd (workB) hits the prewarmed handle (skips 1500ms init)!
     const t2Start = Date.now();
     const turn2Out = await runTurnAndGetText(botExternal.id, workB, "turn 2");
     const t2Elapsed = Date.now() - t2Start;
-    const pid2 = Number(turn2Out.replace("PID=", ""));
+    const m2 = /^PID=(\d+),INIT=(\d+)$/.exec(turn2Out);
+    expect(m2).not.toBeNull();
+    const pid2 = Number(m2![1]);
     expect(pid2).toBe(prewarmedPid);
     expect(pid2).not.toBe(pid1);
+    expect(Number(m2![2])).toBe(1);
     expect(node.getAcpWarmPoolStats().hits).toBeGreaterThanOrEqual(1);
-    // Cold start would require >= 600ms for initialize alone; warm hit skips initialize completely
-    expect(t2Elapsed).toBeLessThan(550);
+    // Cold start would require >= 1500ms for initialize alone; warm hit skips initialize completely
+    expect(t2Elapsed).toBeLessThan(1_400);
 
     // Wait for post-turn2 background prewarm to populate a fresh idle slot so we can verify stop() disposal!
     await waitFor(() => node.getAcpWarmPoolStats().idleSlots >= 1);
@@ -400,7 +408,8 @@ describe("NodeAgent AcpWarmPool runtime wiring", () => {
     mkdirSync(workA, { recursive: true });
     mkdirSync(workB, { recursive: true });
 
-    const externalScript = writeTimedExternalAcpScript(root, "external-acp-boot.mjs", 600);
+    // 1500ms initialize delay clearly separates cold start (>= 1500ms) from warm hit even on Windows CI
+    const externalScript = writeTimedExternalAcpScript(root, "external-acp-boot.mjs", 1_500);
     const piScript = writeTimedExternalAcpScript(root, "pi-acp-runner.mjs", 20);
     const mockScript = writeTimedExternalAcpScript(root, "mock-acp-server.mjs", 20);
 
@@ -496,7 +505,7 @@ describe("NodeAgent AcpWarmPool runtime wiring", () => {
       nodeId: "node-warm-boot",
     });
 
-    // VERY FIRST turn in a brand-new cwd (workB) hits the boot-prewarmed handle (skips 600ms initialize!)
+    // VERY FIRST turn in a brand-new cwd (workB) hits the boot-prewarmed handle (skips 1500ms initialize!)
     const t0 = Date.now();
     const res = await fetch(`${info.baseUrl}/api/v1/sessions/${sess.id}/turns`, {
       method: "POST",
@@ -517,10 +526,14 @@ describe("NodeAgent AcpWarmPool runtime wiring", () => {
         .find((e) => e.kind === "assistant_final"),
     );
     const elapsed = Date.now() - t0;
-    const pid1 = Number(String((finalEvent.payload as { finalText?: string }).finalText ?? "").replace("PID=", ""));
+    const rawOut = String((finalEvent.payload as { finalText?: string }).finalText ?? "");
+    const mBoot = /^PID=(\d+),INIT=(\d+)$/.exec(rawOut);
+    expect(mBoot).not.toBeNull();
+    const pid1 = Number(mBoot![1]);
     expect(pid1).toBe(bootPrewarmedPid);
+    expect(Number(mBoot![2])).toBe(1);
     expect(node.getAcpWarmPoolStats().hits).toBeGreaterThanOrEqual(1);
-    expect(elapsed).toBeLessThan(550);
+    expect(elapsed).toBeLessThan(1_400);
 
     // Wait for post-turn background prewarm to populate another idle slot, then verify stop() kills all cleanly
     await waitFor(() => node.getAcpWarmPoolStats().idleSlots >= 1, 8_000);
