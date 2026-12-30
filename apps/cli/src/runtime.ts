@@ -165,6 +165,8 @@ export interface StartNodeRuntimeOptions {
   desktopCuaHelperPath?: string | null;
   mobileCuaPolicy?: MobileCuaPolicyInput;
   profileRootDir?: string;
+  handoverTakeover?: boolean;
+  onHandoverDrainComplete?: () => void | Promise<void>;
 }
 
 export async function startNodeRuntime(opts: StartNodeRuntimeOptions = {}) {
@@ -190,6 +192,8 @@ export async function startNodeRuntime(opts: StartNodeRuntimeOptions = {}) {
     credentials.NOUS_API_TOKEN;
 
   const nodeId = opts.nodeId ?? profileCfg?.node.nodeId ?? "node-local";
+  const handoverTakeover =
+    opts.handoverTakeover ?? parseOptionalBooleanEnv(process.env.NOUS_HANDOVER_TAKEOVER) ?? false;
   const agent = new NodeAgent({
     nodeId,
     name: profileCfg?.node.name,
@@ -209,6 +213,8 @@ export async function startNodeRuntime(opts: StartNodeRuntimeOptions = {}) {
     desktopCuaHelperPath: opts.desktopCuaHelperPath,
     mobileCuaPolicy: opts.mobileCuaPolicy ?? profileCfg?.node.mobileCua,
     profileRootDir: opts.profileRootDir ?? profileCfg?.paths.rootDir,
+    handoverTakeover,
+    onHandoverDrainComplete: opts.onHandoverDrainComplete,
     browserBridge: new BrowserBridge({
       ...(opts.agentBrowserBinary !== undefined ? { binaryPath: opts.agentBrowserBinary } : {}),
       extraBinDirs: bundledBinDirs,
@@ -236,6 +242,8 @@ export interface StartAllInOneRuntimeOptions extends StartHubRuntimeOptions {
   desktopCuaHelperPath?: string | null;
   mobileCuaPolicy?: MobileCuaPolicyInput;
   profileRootDir?: string;
+  handoverTakeover?: boolean;
+  onHandoverDrainComplete?: () => void | Promise<void>;
 }
 
 export async function startAllInOneRuntime(opts: StartAllInOneRuntimeOptions = {}) {

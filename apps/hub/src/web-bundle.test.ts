@@ -3,6 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, symlinkSync, utimesSync, writeFileSync 
 import http from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import WebSocket from "ws";
 import { afterEach, describe, expect, it } from "vitest";
 import { HUB_VERSION, HubServer } from "./hub-server.js";
 import {
@@ -341,5 +342,108 @@ describe("Hub Web Bundle manifest & file distribution endpoints", () => {
     ).json()) as { authenticated: boolean; webBundleId: string | null };
     expect(manifest2.bundleId).not.toBe(manifest1.bundleId);
     expect(boot2.webBundleId).toBe(manifest2.bundleId);
+  });
+
+  it("refreshes manifest from disk (even same-size/same-mtime edits) and broadcasts web_bundle_updated over /ws/ui without restarting Hub", async () => {
+    const distDir = mkdtempSync(join(tmpdir(), "nous-refresh-bundle-dist-"));
+    dirs.push(distDir);
+    const indexPath = join(distDir, "index.html");
+    const appPath = join(distDir, "app.js");
+    writeFileSync(indexPath, "<!doctype html><html><body>v1</body></html>");
+    writeFileSync(appPath, "export const v = '1111';\n");
+    const fixedTime = new Date(Date.now() - 10_000);
+    utimesSync(appPath, fixedTime, fixedTime);
+
+    const { info, token } = await startHub({ webDistDir: distDir });
+    const authHeaders = { authorization: `Bearer ${token}` };
+
+    // Unauthenticated refresh is rejected with 401
+    const unauth = await fetch(`${info.baseUrl}/api/v1/web-bundle/refresh`, { method: "POST" });
+    expect(unauth.status).toBe(401);
+
+    // Prime cache with initial manifest
+    const initialManifest = (await (
+      await fetch(`${info.baseUrl}/api/v1/web-bundle/manifest`, { headers: authHeaders })
+    ).json()) as { available: true; bundleId: string };
+    expect(initialManifest.available).toBe(true);
+
+    // Connect /ws/ui client BEFORE triggering refresh (attach message handler before open!)
+    const receivedFrames: Array<{ scope?: string; event?: Record<string, unknown> }> = [];
+    const uiWs = new WebSocket(`${info.baseUrl.replace(/^http/, "ws")}/ws/ui?token=${encodeURIComponent(token)}`);
+    uiWs.on("message", (raw) => {
+      try {
+        receivedFrames.push(JSON.parse(raw.toString("utf-8")) as { scope?: string; event?: Record<string, unknown> });
+      } catch {
+        // ignore
+      }
+    });
+    await new Promise<void>((resolve, reject) => {
+      uiWs.once("open", () => resolve());
+      uiWs.once("error", reject);
+    });
+
+    try {
+      // Write same-size content with identical mtime to verify cache clearing forces fresh SHA-256 disk scan
+      writeFileSync(appPath, "export const v = '2222';\n");
+      utimesSync(appPath, fixedTime, fixedTime);
+
+      const refreshRes = await fetch(`${info.baseUrl}/api/v1/web-bundle/refresh`, {
+        method: "POST",
+        headers: authHeaders,
+      });
+      expect(refreshRes.status).toBe(200);
+      const refreshBody = (await refreshRes.json()) as {
+        ok: boolean;
+        available: boolean;
+        bundleId: string | null;
+        updatedAt: number;
+      };
+      expect(refreshBody.ok).toBe(true);
+      expect(refreshBody.available).toBe(true);
+      expect(refreshBody.bundleId).toBeTruthy();
+      expect(refreshBody.bundleId).not.toBe(initialManifest.bundleId);
+      expect(typeof refreshBody.updatedAt).toBe("number");
+
+      // Wait for web_bundle_updated WS broadcast
+      const deadline = Date.now() + 5_000;
+      let matchedFrame: { scope?: string; event?: Record<string, unknown> } | undefined;
+      while (Date.now() < deadline) {
+        matchedFrame = receivedFrames.find(
+          (f) => f.scope === "durable" && f.event?.kind === "web_bundle_updated",
+        );
+        if (matchedFrame) break;
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      expect(matchedFrame).toBeDefined();
+      expect(matchedFrame?.event?.payload).toEqual({
+        bundleId: refreshBody.bundleId,
+        updatedAt: refreshBody.updatedAt,
+      });
+
+      // Subsequent /manifest reflects new bundleId immediately without Hub restart
+      const refreshedManifest = (await (
+        await fetch(`${info.baseUrl}/api/v1/web-bundle/manifest`, { headers: authHeaders })
+      ).json()) as { available: true; bundleId: string };
+      expect(refreshedManifest.bundleId).toBe(refreshBody.bundleId);
+    } finally {
+      uiWs.close();
+    }
+
+    // Also verify refresh when webDistDir is not configured
+    const hubNoDist = await startHub();
+    const noDistRes = await fetch(`${hubNoDist.info.baseUrl}/api/v1/web-bundle/refresh`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${hubNoDist.token}` },
+    });
+    expect(noDistRes.status).toBe(200);
+    const noDistBody = (await noDistRes.json()) as {
+      ok: boolean;
+      available: boolean;
+      bundleId: string | null;
+      updatedAt: number;
+    };
+    expect(noDistBody.ok).toBe(true);
+    expect(noDistBody.available).toBe(false);
+    expect(noDistBody.bundleId).toBeNull();
   });
 });

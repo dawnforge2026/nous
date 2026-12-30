@@ -127,6 +127,27 @@ export const UiWsSubscribeMessageSchema = z.object({
 });
 export type UiWsSubscribeMessage = z.infer<typeof UiWsSubscribeMessageSchema>;
 
+export const WebBundleUpdatedPayloadSchema = z.object({
+  bundleId: z.string().min(1).nullable(),
+  updatedAt: z.number().int().positive(),
+});
+export type WebBundleUpdatedPayload = z.infer<typeof WebBundleUpdatedPayloadSchema>;
+
+export const WebBundleUpdatedWsEventSchema = z.object({
+  kind: z.literal("web_bundle_updated"),
+  payload: WebBundleUpdatedPayloadSchema,
+  createdAt: z.number().int().positive(),
+});
+export type WebBundleUpdatedWsEvent = z.infer<typeof WebBundleUpdatedWsEventSchema>;
+
+export const WebBundleRefreshResponseSchema = z.object({
+  ok: z.literal(true),
+  available: z.boolean(),
+  bundleId: z.string().min(1).nullable(),
+  updatedAt: z.number().int().positive(),
+});
+export type WebBundleRefreshResponse = z.infer<typeof WebBundleRefreshResponseSchema>;
+
 export const DevicePushProviderSchema = z.enum(["bark", "webhook", "apns"]);
 export type DevicePushProvider = z.infer<typeof DevicePushProviderSchema>;
 

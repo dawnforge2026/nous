@@ -1092,6 +1092,22 @@ export function registerSystemCommands(ctx: CliContext): void {
       process.once("SIGTERM", shutdown);
     });
 
+  const webBundleCmd = program
+    .command("web-bundle")
+    .description("Manage zero-restart Hub Web bundle hot-reload manifests");
+  webBundleCmd
+    .command("refresh")
+    .description("Re-scan Hub web-bundle dist directory from disk and broadcast web_bundle_updated to connected clients")
+    .action(async () => {
+      const g = program.opts<{ json: boolean }>();
+      printOut(
+        await hubApi("/api/v1/web-bundle/refresh", {
+          method: "POST",
+        }),
+        g.json,
+      );
+    });
+
   program
     .command("schema [command]")
     .description("Print supported RPC methods, full CLI command tree, and version metadata")

@@ -69,8 +69,9 @@ nous profile validate --profiles work,home --json
 
 # Start Hub / Node / All-in-One directly or render verified 3-OS daemon configs (Linux systemd --user, macOS LaunchAgent Aqua, Windows InteractiveToken)
 nous hub start --profile work --web-dist apps/web/dist
-nous node start --profile work
+nous node start --profile work [--handover-takeover]   # or NOUS_HANDOVER_TAKEOVER=1 for zero-downtime dual-generation handover
 nous all-in-one --profile home --web-dist apps/web/dist
+nous web-bundle refresh --json                         # Rescan web-dist manifest from disk & broadcast web_bundle_updated without Hub restart
 nous deploy render --profile work --os linux --role hub
 nous deploy render --profile home --os macos --role all-in-one
 nous deploy render --profile work --os windows --role node --node-bin "C:\\Program Files\\nodejs\\node.exe"
@@ -100,6 +101,11 @@ nous lifecycle status <operationId> --profile work --local --json
 nous lifecycle drain --wait 60 --auto-undrain 600 --reason "build-and-restart" --json
 nous lifecycle drain-status --json
 nous lifecycle undrain --json
+
+# Dual-generation NodeAgent graceful handover (upgrade NodeAgent with active turns without aborting them)
+nous nodes handover-drain <nodeId> [--reason "upgrade"] [--drain-timeout-ms 300000] --json
+nous nodes handover-status <nodeId> --json
+nous node start --profile work --handover-takeover
 
 # Opt a dedicated maintenance Bot into the L2-approved `nous_lifecycle_manage` MCP tool (regular bots never see it!)
 nous bots update maintenance-bot --tool-groups all,lifecycle --json

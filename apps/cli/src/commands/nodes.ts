@@ -167,6 +167,43 @@ export function registerNodesCommand(ctx: CliContext): void {
       const suffix = qs.toString() ? `?${qs.toString()}` : "";
       printOut(await hubApi(`/api/v1/fleet/cli-versions${suffix}`), g.json);
     });
+  nodesCmd
+    .command("handover-drain <nodeId>")
+    .description("Transition an online node's primary connection into graceful handover drain mode without aborting active runs")
+    .option("--reason <text>", "Optional operator reason for handover drain")
+    .option("--drain-timeout-ms <ms>", "Optional safety timeout in ms before forcing drain exit")
+    .action(async (nodeId: string, opts) => {
+      const g = program.opts<{ json: boolean }>();
+      const body: Record<string, unknown> = {};
+      if (typeof opts.reason === "string" && opts.reason.trim()) {
+        body.reason = opts.reason.trim();
+      }
+      if (opts.drainTimeoutMs !== undefined) {
+        body.drainTimeoutMs = parseBoundedIntOption(
+          opts.drainTimeoutMs,
+          "--drain-timeout-ms",
+          1,
+          86_400_000,
+        );
+      }
+      printOut(
+        await hubApi(`/api/v1/nodes/${encodeURIComponent(nodeId)}/handover-drain`, {
+          method: "POST",
+          body: JSON.stringify(body),
+        }),
+        g.json,
+      );
+    });
+  nodesCmd
+    .command("handover-status <nodeId>")
+    .description("Inspect primary and draining dual-generation connection counts and active run counts for a node")
+    .action(async (nodeId: string) => {
+      const g = program.opts<{ json: boolean }>();
+      printOut(
+        await hubApi(`/api/v1/nodes/${encodeURIComponent(nodeId)}/handover-status`),
+        g.json,
+      );
+    });
 }
 
 export function registerExecCommand(ctx: CliContext): void {

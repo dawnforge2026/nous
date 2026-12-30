@@ -184,6 +184,14 @@ export class WebBundleRegistry {
     this.maxTotalBytes = opts.maxTotalBytes ?? WEB_BUNDLE_MAX_TOTAL_BYTES;
   }
 
+  /**
+   * Clears any cached manifest snapshot and re-scans `webDistDir` from disk immediately.
+   */
+  public refreshManifest(): WebBundleManifestResponse {
+    this.cache = null;
+    return this.getManifest();
+  }
+
   public getManifest(): WebBundleManifestResponse {
     if (!this.webDistDir || !existsSync(this.webDistDir)) {
       this.cache = null;

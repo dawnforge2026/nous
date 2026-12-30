@@ -601,6 +601,8 @@ describe("Live followHub WebBundleAutoSyncController", () => {
     expect(connSrc).not.toContain("webBundleAutoCheckKeyRef");
     expect(shortcutsSrc).toContain("checkWebBundleOnLegacyHub");
     expect(wsSrc).toContain("checkWebBundleOnLegacyHub");
+    expect(wsSrc).toContain('kind === "web_bundle_updated"');
+    expect(wsSrc).toContain("checkHubWebBundleUpdateRef.current");
   });
 });
 

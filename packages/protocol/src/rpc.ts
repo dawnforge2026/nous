@@ -107,6 +107,9 @@ export const SessionEventPushSchema = z.object({
 });
 export type SessionEventPush = z.infer<typeof SessionEventPushSchema>;
 
+export const NodeHandoverRoleSchema = z.enum(["primary", "draining"]);
+export type NodeHandoverRole = z.infer<typeof NodeHandoverRoleSchema>;
+
 export const NodeRegisterParamsSchema = z.object({
   nodeId: z.string().min(1),
   name: z.string().min(1),
@@ -132,8 +135,35 @@ export const NodeRegisterParamsSchema = z.object({
   agentVersion: z.string().min(1).max(64).optional(),
   /** Optional host total physical RAM in MiB reported on register (backward-compatible with older nodes). */
   memoryTotalMb: z.number().nonnegative().optional(),
+  /** Indicates a newly spawned NodeAgent generation taking over as `primary` while preserving an existing draining connection with active runs. */
+  handoverTakeover: z.boolean().default(false),
+  /** Allows a draining old-generation NodeAgent to reconnect strictly in draining mode without displacing `primary`. */
+  handoverRole: NodeHandoverRoleSchema.default("primary"),
 });
 export type NodeRegisterParams = z.infer<typeof NodeRegisterParamsSchema>;
+
+export const NodeEnterDrainHandoverParamsSchema = z.object({
+  reason: z.string().max(512).optional(),
+  drainTimeoutMs: z.number().int().positive().max(86_400_000).optional(),
+});
+export type NodeEnterDrainHandoverParams = z.infer<typeof NodeEnterDrainHandoverParamsSchema>;
+
+export const NodeEnterDrainHandoverResultSchema = z.object({
+  ok: z.literal(true),
+  draining: z.literal(true),
+  activeRunCount: z.number().int().nonnegative(),
+  activeRunIds: z.array(z.string().min(1)),
+});
+export type NodeEnterDrainHandoverResult = z.infer<typeof NodeEnterDrainHandoverResultSchema>;
+
+export const NodeHandoverStatusSchema = z.object({
+  nodeId: z.string().min(1),
+  primaryConnected: z.boolean(),
+  drainingConnections: z.number().int().nonnegative(),
+  drainingActiveRunCount: z.number().int().nonnegative(),
+  primaryActiveRunCount: z.number().int().nonnegative(),
+});
+export type NodeHandoverStatus = z.infer<typeof NodeHandoverStatusSchema>;
 
 export const NodeHeartbeatParamsSchema = z.object({
   nodeId: z.string().min(1),
@@ -572,6 +602,7 @@ export type RpcFrame = z.infer<typeof RpcFrameSchema>;
 export const RpcMethodSchemas = {
   "node.register": NodeRegisterParamsSchema,
   "node.heartbeat": NodeHeartbeatParamsSchema,
+  "node.enter_drain_handover": NodeEnterDrainHandoverParamsSchema,
   "node.doctor": NodeDoctorParamsSchema,
   "node.doctor_sync": NodeDoctorSyncParamsSchema,
   "node.cli_versions": NodeCliVersionsParamsSchema,

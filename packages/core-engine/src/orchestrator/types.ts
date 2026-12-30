@@ -497,6 +497,17 @@ export interface ReconcileNodeRunsOptions {
     runId: string;
     generation: number;
   }) => string | null | undefined;
+  /**
+   * When `false` (e.g., a draining old-generation NodeAgent reconnecting without displacing `primary`),
+   * Hub reattaches reported active runs and flags stale ones without retiring runs absent from this report.
+   * Defaults to `true`.
+   */
+  retireMissingRuns?: boolean;
+  /**
+   * When `false`, skips forcing `nodes.status = 'online'` during reconciliation (e.g., draining-only reconnect).
+   * Defaults to `true`.
+   */
+  markNodeOnline?: boolean;
 }
 
 export interface ReconcileSummary {

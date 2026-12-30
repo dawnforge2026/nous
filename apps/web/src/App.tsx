@@ -137,6 +137,7 @@ function AppShell() {
     refreshNodes: conn.refreshNodes,
     refreshProjects: conn.refreshProjects,
     refreshObservatory: conn.refreshObservatory,
+    checkHubWebBundleUpdate: conn.checkHubWebBundleUpdate,
   });
 
   onPruneLiveForSessionsRef.current = ws.pruneLiveStateForSessions;
