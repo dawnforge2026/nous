@@ -19,9 +19,10 @@ async function connectMockNode(opts: {
   name?: string;
   platform?: "darwin" | "linux" | "win32";
   arch?: "arm64" | "x64";
+  keyPair?: ReturnType<typeof generateEd25519KeyPair>;
   onRpc: (method: string, params: unknown) => unknown | Promise<unknown>;
 }): Promise<MockNodeConnection> {
-  const { publicKeyPem, privateKeyPem } = generateEd25519KeyPair();
+  const { publicKeyPem, privateKeyPem } = opts.keyPair ?? generateEd25519KeyPair();
 
   return new Promise((resolve, reject) => {
     const ws = new WebSocket(opts.wsUrl);
@@ -928,17 +929,32 @@ describe("Hub CLI Version Audit & Account-Safe Provider Quota", () => {
     expect(hubReading?.scope).toBe("hub");
     expect(hubReading?.windows[0]?.remainingAmount).toBe(483.78);
 
-    // 6. After 5m TTL, upstream failure preserves stale reading AND scrubs token from lastError
+    // 6. After 5m TTL, SWR returns cached stale reading immediately (<50ms) and triggers async revalidation;
+    // when upstream fails in background, lastError scrubs secretToken while preserving stale valid snapshot.
     now += 6 * 60_000;
     failUpstream = true;
     const quota2 = await fetch(`${hub.baseUrl}/api/v1/providers/quota`, { headers });
     const quota2Text = await quota2.text();
     expect(quota2Text).not.toContain(secretToken);
     const quota2Json = JSON.parse(quota2Text) as {
+      stale?: boolean;
+      refreshing?: boolean;
       readings: Array<{ provider: string; stale: boolean; lastError?: string; windows: Array<{ remainingAmount?: number }> }>;
     };
+    const staleHubImmediate = quota2Json.readings.find((r) => r.provider === "router-pool");
+    expect(staleHubImmediate?.stale).toBe(true);
+    expect(staleHubImmediate?.windows[0]?.remainingAmount).toBe(483.78);
+
+    // Wait briefly for coalesced background revalidation to finish and verify secret scrubbing in lastError
+    await new Promise((r) => setTimeout(r, 60));
     expect(upstreamCalls).toBe(2);
-    const staleHub = quota2Json.readings.find((r) => r.provider === "router-pool");
+    const quota2After = await fetch(`${hub.baseUrl}/api/v1/providers/quota`, { headers });
+    const quota2AfterText = await quota2After.text();
+    expect(quota2AfterText).not.toContain(secretToken);
+    const quota2AfterJson = JSON.parse(quota2AfterText) as {
+      readings: Array<{ provider: string; stale: boolean; lastError?: string; windows: Array<{ remainingAmount?: number }> }>;
+    };
+    const staleHub = quota2AfterJson.readings.find((r) => r.provider === "router-pool");
     expect(staleHub?.stale).toBe(true);
     expect(staleHub?.windows[0]?.remainingAmount).toBe(483.78);
     expect(staleHub?.lastError).toContain("[REDACTED]");
@@ -1222,5 +1238,368 @@ describe("Hub CLI Version Audit & Account-Safe Provider Quota", () => {
     expect(afterFleet.totalOutdated).toBe(0);
     expect(afterFleet.nodes[0]?.entries[0]?.status).toBe("up_to_date");
     expect(afterFleet.nodes[0]?.entries[0]?.installedVersion).toBe("0.128.0");
+  });
+
+  it("persists sanitized quota in SQLite, serves <50ms SWR on restart, broadcasts update, and prewarms on node connect", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "nous-hub-swr-sqlite-"));
+    cleanupList.push(async () => {
+      rmSync(tempDir, { recursive: true, force: true });
+    });
+    const dbPath = join(tempDir, "hub.sqlite");
+    const headers = { Authorization: "Bearer test-token", "Content-Type": "application/json" };
+    const sharedResetMs = 1_798_761_600_000;
+    const nodeSwrKeyPair = generateEd25519KeyPair();
+
+    // 1. Hub #1: node connects and auto-prewarms quota into SQLite
+    let now = 1_700_000_000_000;
+    const hub1 = new HubServer({
+      dbPath,
+      port: 0,
+      apiToken: "test-token",
+      allowAutoEnroll: true,
+      cliQuotaNow: () => now,
+      quotaBackgroundRefreshIntervalMs: 0,
+    });
+    await hub1.start();
+
+    let hub1Probes = 0;
+    const node1 = await connectMockNode({
+      wsUrl: hub1.localWsNodeUrl,
+      nodeId: "node-swr",
+      name: "SWR Workstation",
+      keyPair: nodeSwrKeyPair,
+      onRpc: (method) => {
+        if (method === "node.provider_quota") {
+          hub1Probes += 1;
+          return {
+            nodeId: "node-swr",
+            checkedAt: now,
+            readings: [
+              {
+                nodeId: "node-swr",
+                provider: "codex",
+                displayName: "Codex",
+                status: "ok",
+                source: "official_rpc",
+                planType: "plus",
+                windows: [
+                  {
+                    id: "primary_5h",
+                    label: "5h Session",
+                    windowMinutes: 300,
+                    usedPercent: 20,
+                    remainingPercent: 80,
+                    resetsAtMs: sharedResetMs,
+                    exhausted: false,
+                  },
+                ],
+                buckets: [],
+                fetchedAt: now,
+                stale: false,
+                accountFingerprint: "abcdef0123456789",
+                credentialFingerprint: "secret-cred-fp-must-not-persist",
+              },
+            ],
+          };
+        }
+        return {};
+      },
+    });
+
+    // Wait briefly for non-blocking onNodeConnected prewarm to complete
+    await new Promise((r) => setTimeout(r, 80));
+    expect(hub1Probes).toBeGreaterThanOrEqual(1);
+
+    // Verify SQLite row persisted cleanly with zero credentialFingerprint
+    const dbRow = hub1.coreDb.db
+      .prepare("SELECT reading_json FROM provider_quota_snapshots WHERE node_id = ? AND provider = ?")
+      .get("node-swr", "codex") as { reading_json: string } | undefined;
+    expect(dbRow?.reading_json).toBeTruthy();
+    expect(dbRow?.reading_json).not.toContain("secret-cred-fp-must-not-persist");
+    expect(dbRow?.reading_json).toContain("abcdef0123456789");
+
+    await node1.close();
+    await hub1.stop();
+
+    // 2. Hub #2 restarts 10 minutes later (stale > 5m TTL) on same SQLite DB with a slow 400ms node probe
+    now += 10 * 60_000;
+    const hub2 = new HubServer({
+      dbPath,
+      port: 0,
+      apiToken: "test-token",
+      allowAutoEnroll: true,
+      cliQuotaNow: () => now,
+      quotaBackgroundRefreshIntervalMs: 0,
+    });
+    await hub2.start();
+    cleanupList.push(() => hub2.stop());
+
+    // Subscribe a /ws/ui client to observe provider_quota_updated broadcast
+    const wsEvents: Array<Record<string, unknown>> = [];
+    const uiWs = new WebSocket(`${hub2.baseUrl.replace(/^http/, "ws")}/ws/ui?token=test-token`);
+    await new Promise<void>((resolve, reject) => {
+      uiWs.on("message", (raw) => {
+        try {
+          wsEvents.push(JSON.parse(raw.toString("utf-8")) as Record<string, unknown>);
+        } catch {
+          // ignore
+        }
+      });
+      uiWs.once("open", () => resolve());
+      uiWs.once("error", reject);
+    });
+    cleanupList.push(
+      () =>
+        new Promise<void>((r) => {
+          if (uiWs.readyState === WebSocket.CLOSED) return r();
+          uiWs.once("close", () => r());
+          uiWs.close();
+        }),
+    );
+
+    let slowProbeStarted = false;
+    let releaseSlowProbe!: () => void;
+    const slowGate = new Promise<void>((r) => {
+      releaseSlowProbe = r;
+    });
+
+    const node2 = await connectMockNode({
+      wsUrl: hub2.localWsNodeUrl,
+      nodeId: "node-swr",
+      name: "SWR Workstation",
+      keyPair: nodeSwrKeyPair,
+      onRpc: async (method) => {
+        if (method === "node.provider_quota") {
+          slowProbeStarted = true;
+          await slowGate;
+          return {
+            nodeId: "node-swr",
+            checkedAt: now,
+            readings: [
+              {
+                nodeId: "node-swr",
+                provider: "codex",
+                displayName: "Codex",
+                status: "ok",
+                source: "official_rpc",
+                planType: "plus",
+                windows: [
+                  {
+                    id: "primary_5h",
+                    label: "5h Session",
+                    windowMinutes: 300,
+                    usedPercent: 35,
+                    remainingPercent: 65,
+                    resetsAtMs: sharedResetMs,
+                    exhausted: false,
+                  },
+                ],
+                buckets: [],
+                fetchedAt: now,
+                stale: false,
+                accountFingerprint: "abcdef0123456789",
+              },
+            ],
+          };
+        }
+        return {};
+      },
+    });
+    cleanupList.push(() => node2.close());
+
+    // GET /api/v1/providers/quota MUST return immediately (<50ms) with persisted stale snapshot & refreshing=true
+    const t0 = performance.now();
+    const swrRes = await fetch(`${hub2.baseUrl}/api/v1/providers/quota?provider=codex`, { headers });
+    const elapsedMs = performance.now() - t0;
+    expect(swrRes.status).toBe(200);
+    expect(elapsedMs).toBeLessThan(50);
+
+    const swrBody = (await swrRes.json()) as {
+      refreshing: boolean;
+      stale: boolean;
+      readings: Array<{ provider: string; stale: boolean; windows: Array<{ remainingPercent: number }> }>;
+    };
+    expect(slowProbeStarted).toBe(true);
+    expect(swrBody.refreshing).toBe(true);
+    expect(swrBody.stale).toBe(true);
+    expect(swrBody.readings.find((r) => r.provider === "codex")?.windows[0]?.remainingPercent).toBe(80);
+
+    // Release slow background probe -> UI receives WS broadcast & next GET serves fresh 65%
+    releaseSlowProbe();
+    await new Promise((r) => setTimeout(r, 80));
+
+    expect(
+      wsEvents.some(
+        (e) =>
+          e.scope === "system" &&
+          (e.event as { type?: string } | undefined)?.type === "provider_quota_updated",
+      ),
+    ).toBe(true);
+
+    const freshRes = await fetch(`${hub2.baseUrl}/api/v1/providers/quota?provider=codex`, { headers });
+    const freshBody = (await freshRes.json()) as {
+      refreshing: boolean;
+      stale: boolean;
+      readings: Array<{ provider: string; stale: boolean; windows: Array<{ remainingPercent: number }> }>;
+    };
+    expect(freshBody.refreshing).toBe(false);
+    expect(freshBody.stale).toBe(false);
+    expect(freshBody.readings.find((r) => r.provider === "codex")?.windows[0]?.remainingPercent).toBe(65);
+  });
+
+  it("deduplicates 3-node same-account refreshes to 1 probe per cycle, fans out readings, exposes sharedNodeIds, and allows explicit per-node force probe", async () => {
+    let now = 1_700_000_000_000;
+    const hub = new HubServer({
+      dbPath: ":memory:",
+      port: 0,
+      apiToken: "test-token",
+      allowAutoEnroll: true,
+      cliQuotaNow: () => now,
+      quotaBackgroundRefreshIntervalMs: 0,
+    });
+    await hub.start();
+    cleanupList.push(() => hub.stop());
+
+    const sharedFp = "1122334455667788";
+    const sharedResetMs = 1_798_761_600_000;
+    let currentRemaining = 90;
+    const probeCounts: Record<string, number> = {
+      "node-fast": 0,
+      "node-mid": 0,
+      "node-slow": 0,
+    };
+    const probeDelaysMs: Record<string, number> = {
+      "node-fast": 5,
+      "node-mid": 25,
+      "node-slow": 45,
+    };
+
+    const makeMockNode = (nodeId: string, name: string) =>
+      connectMockNode({
+        wsUrl: hub.localWsNodeUrl,
+        nodeId,
+        name,
+        onRpc: async (method, params) => {
+          if (method === "node.provider_quota") {
+            const p = (params ?? {}) as { provider?: string };
+            probeCounts[nodeId] = (probeCounts[nodeId] ?? 0) + 1;
+            await new Promise((r) => setTimeout(r, probeDelaysMs[nodeId] ?? 10));
+            const readings: Array<Record<string, unknown>> = [];
+            if (!p.provider || p.provider === "antigravity") {
+              readings.push({
+                nodeId,
+                provider: "antigravity",
+                displayName: "Antigravity",
+                status: "ok",
+                source: "official_cli",
+                planType: "Pro",
+                windows: [],
+                buckets: [
+                  {
+                    id: "gemini_pro",
+                    name: "Gemini Pro",
+                    remainingPercent: currentRemaining,
+                    usedPercent: 100 - currentRemaining,
+                    resetsAtMs: sharedResetMs,
+                    exhausted: false,
+                  },
+                ],
+                fetchedAt: now,
+                stale: false,
+                accountFingerprint: sharedFp,
+              });
+            }
+            if (!p.provider || p.provider === "codex") {
+              readings.push({
+                nodeId,
+                provider: "codex",
+                displayName: "Codex",
+                status: "ok",
+                source: "official_rpc",
+                planType: "plus",
+                windows: [
+                  {
+                    id: "primary_5h",
+                    label: "5h Session",
+                    windowMinutes: 300,
+                    remainingPercent: currentRemaining,
+                    usedPercent: 100 - currentRemaining,
+                    resetsAtMs: sharedResetMs,
+                    exhausted: false,
+                  },
+                ],
+                buckets: [],
+                fetchedAt: now,
+                stale: false,
+                // Omit explicit accountFingerprint for codex to also verify Hub reset-window fallback!
+              });
+            }
+            return { nodeId, checkedAt: now, readings };
+          }
+          return {};
+        },
+      });
+
+    const nFast = await makeMockNode("node-fast", "Fast Mac");
+    const nMid = await makeMockNode("node-mid", "Mid Linux");
+    const nSlow = await makeMockNode("node-slow", "Slow Win");
+    cleanupList.push(() => nFast.close(), () => nMid.close(), () => nSlow.close());
+
+    // Wait for initial discovery prewarm across all 3 nodes to complete
+    await new Promise((r) => setTimeout(r, 120));
+    const headers = { Authorization: "Bearer test-token", "Content-Type": "application/json" };
+
+    // Reset counts after initial discovery
+    probeCounts["node-fast"] = 0;
+    probeCounts["node-mid"] = 0;
+    probeCounts["node-slow"] = 0;
+
+    // Next refresh cycle (past 5m TTL): ONLY 1 probe (to fastest node `node-fast`) instead of 3!
+    now += 6 * 60_000;
+    currentRemaining = 72;
+    const refreshRes = await fetch(`${hub.baseUrl}/api/v1/providers/quota/refresh`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ force: true }),
+    });
+    expect(refreshRes.status).toBe(200);
+    const refreshBody = (await refreshRes.json()) as {
+      readings: Array<{
+        nodeId: string;
+        provider: string;
+        accountFingerprint?: string;
+        sharedNodeIds?: string[];
+        buckets: Array<{ remainingPercent: number }>;
+        windows: Array<{ remainingPercent: number }>;
+      }>;
+    };
+
+    const totalProbesInCycle =
+      probeCounts["node-fast"]! + probeCounts["node-mid"]! + probeCounts["node-slow"]!;
+    expect(totalProbesInCycle).toBe(1);
+    expect(probeCounts["node-fast"]).toBe(1);
+    expect(probeCounts["node-mid"]).toBe(0);
+    expect(probeCounts["node-slow"]).toBe(0);
+
+    // All 3 nodes received the fanned-out 72% reading AND expose non-sensitive sharedNodeIds
+    for (const nid of ["node-fast", "node-mid", "node-slow"]) {
+      const agy = refreshBody.readings.find((r) => r.nodeId === nid && r.provider === "antigravity");
+      const codex = refreshBody.readings.find((r) => r.nodeId === nid && r.provider === "codex");
+      const expectedSiblings = ["node-fast", "node-mid", "node-slow"].filter((x) => x !== nid).sort();
+      expect(agy?.buckets[0]?.remainingPercent).toBe(72);
+      expect(agy?.sharedNodeIds).toEqual(expectedSiblings);
+      expect(codex?.windows[0]?.remainingPercent).toBe(72);
+      expect(codex?.sharedNodeIds).toEqual(expectedSiblings);
+    }
+
+    // Explicit per-node force=true still probes that specific node directly
+    currentRemaining = 68;
+    const singleForceRes = await fetch(`${hub.baseUrl}/api/v1/providers/quota/refresh`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ nodeId: "node-slow", force: true }),
+    });
+    expect(singleForceRes.status).toBe(200);
+    expect(probeCounts["node-slow"]).toBe(1);
   });
 });

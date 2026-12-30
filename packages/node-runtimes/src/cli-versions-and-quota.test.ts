@@ -14,8 +14,10 @@ import {
 } from "./cli-versions.js";
 import {
   AntigravityCliQuotaAdapter,
+  clearQuotaCliVersionCache,
   CODEX_RPC_READ_TIMEOUT_MS,
   CodexAppServerQuotaAdapter,
+  computeQuotaAccountFingerprint,
   detectCodexApiKeyAuthMode,
   GenericCommandQuotaAdapter,
   GenericHttpQuotaAdapter,
@@ -623,6 +625,7 @@ rl.on("line", (line) => {
     const adapter = new CodexAppServerQuotaAdapter();
     const reading = await adapter.probe({
       nodeId: "node-1",
+      homeDir: dir,
       now: () => 1_700_000_000_000,
       lookupExecutable: (name) => (name === "codex" ? mockScript : null),
       execCli: async () => ({ stdout: "", stderr: "", exitCode: 0 }),
@@ -1391,5 +1394,158 @@ rl.on("line", (line) => {
       "utf-8",
     );
     expect(detectCodexApiKeyAuthMode(emptyHome, refreshOnlyDir)).toBe(false);
+  });
+
+  it("short-circuits Codex API-key auth in <10ms without spawning codex app-server", async () => {
+    const dir = makeTempDir("nous-codex-fastpath-");
+    const codexHome = join(dir, ".codex");
+    mkdirSync(codexHome, { recursive: true });
+    const secretKey = "sk-fastpath-secret-must-never-leak-987654";
+    writeFileSync(join(codexHome, "auth.json"), JSON.stringify({ OPENAI_API_KEY: secretKey }), "utf-8");
+
+    const spawnSpy = vi.fn();
+    const adapter = new CodexAppServerQuotaAdapter();
+    const t0 = performance.now();
+    const reading = await adapter.probe({
+      nodeId: "node-fast",
+      homeDir: dir,
+      now: () => 1_700_000_000_000,
+      lookupExecutable: (name) => (name === "codex" ? "/usr/local/bin/codex" : null),
+      execCli: async () => ({ stdout: "", stderr: "", exitCode: 0 }),
+      spawnProcess: spawnSpy as unknown as typeof import("node:child_process").spawn,
+    });
+    const elapsedMs = performance.now() - t0;
+
+    expect(spawnSpy).not.toHaveBeenCalled();
+    expect(elapsedMs).toBeLessThan(10);
+    expect(reading.status).toBe("unavailable");
+    expect(reading.reason).toBe("api_key_billing");
+    expect(JSON.stringify(reading)).not.toContain(secretKey);
+  });
+
+  it("caches CLI --version probes by (resolvedBinaryPath, mtimeMs, size) and invalidates when binary changes", async () => {
+    clearQuotaCliVersionCache();
+    const dir = makeTempDir("nous-ver-cache-");
+    const fakeBin = join(dir, "agy");
+    writeFileSync(fakeBin, "#!/bin/sh\necho 1.5.25\n", { mode: 0o755 });
+
+    let currentStat = { mtimeMs: 1_700_000_000_000, size: 1024 };
+    let versionCalls = 0;
+    let usageCalls = 0;
+    const adapter = new AntigravityCliQuotaAdapter();
+
+    const runOnce = () =>
+      adapter.probe({
+        nodeId: "node-ver",
+        now: () => 1_700_000_000_000,
+        lookupExecutable: (name) => (name === "agy" ? fakeBin : null),
+        statBinary: () => ({ ...currentStat }),
+        resolveRealPath: (p) => p,
+        execCli: async (_bin, args) => {
+          if (args[0] === "--version") {
+            versionCalls += 1;
+            return { stdout: "agy 1.5.25\n", stderr: "", exitCode: 0 };
+          }
+          usageCalls += 1;
+          return {
+            stdout: JSON.stringify({
+              command: {
+                data: {
+                  plan: "Pro",
+                  groups: [
+                    {
+                      name: "Standard",
+                      buckets: [
+                        {
+                          id: "gemini",
+                          name: "Gemini",
+                          remaining_fraction: 0.9,
+                          reset_time: "2027-01-01T00:00:00Z",
+                        },
+                      ],
+                    },
+                  ],
+                },
+              },
+            }),
+            stderr: "",
+            exitCode: 0,
+          };
+        },
+      });
+
+    // Probe 1: cold cache -> calls --version once
+    const r1 = await runOnce();
+    expect(r1.status).toBe("ok");
+    expect(versionCalls).toBe(1);
+    expect(usageCalls).toBe(1);
+
+    // Probe 2 & 3: unchanged binary stat -> skips --version completely
+    await runOnce();
+    await runOnce();
+    expect(versionCalls).toBe(1);
+    expect(usageCalls).toBe(3);
+
+    // Binary updated on disk (mtimeMs/size changed) -> cache misses and re-probes --version once
+    currentStat = { mtimeMs: 1_700_000_050_000, size: 2048 };
+    await runOnce();
+    expect(versionCalls).toBe(2);
+    expect(usageCalls).toBe(4);
+  });
+
+  it("computes deterministic zero-secret accountFingerprint from non-secret metadata or reset windows", () => {
+    const fpEmailA = computeQuotaAccountFingerprint({
+      provider: "antigravity",
+      rawJson: { command: { data: { email: "Dev@Example.com", plan: "Pro" } } },
+    });
+    const fpEmailB = computeQuotaAccountFingerprint({
+      provider: "antigravity",
+      rawJson: { command: { data: { email: "dev@example.com", plan: "Pro" } } },
+    });
+    expect(fpEmailA).toMatch(/^[a-f0-9]{16}$/);
+    expect(fpEmailA).toBe(fpEmailB);
+    expect(fpEmailA).not.toContain("example");
+
+    // Reset-window fallback matches across nodes with minor seconds jitter within same minute
+    const baseMs = 1_798_761_600_000;
+    const fpWinA = computeQuotaAccountFingerprint({
+      provider: "codex",
+      planType: "plus",
+      windows: [
+        { id: "primary_5h", windowMinutes: 300, resetsAtMs: baseMs },
+        { id: "weekly_7d", windowMinutes: 10080, resetsAtMs: baseMs + 86_400_000 },
+      ],
+    });
+    const fpWinB = computeQuotaAccountFingerprint({
+      provider: "codex",
+      planType: "Plus",
+      windows: [
+        { id: "weekly_7d", windowMinutes: 10080, resetsAtMs: baseMs + 86_400_000 + 4_000 },
+        { id: "primary_5h", windowMinutes: 300, resetsAtMs: baseMs + 3_000 },
+      ],
+    });
+    expect(fpWinA).toMatch(/^[a-f0-9]{16}$/);
+    expect(fpWinA).toBe(fpWinB);
+
+    // Without email OR concrete reset timestamps, returns null (never collides unrelated accounts)
+    expect(
+      computeQuotaAccountFingerprint({
+        provider: "codex",
+        planType: "plus",
+        windows: [{ id: "primary_5h", windowMinutes: 300, resetsAtMs: null }],
+      }),
+    ).toBeNull();
+
+    // Security invariant: never accepts raw secrets/tokens/JWTs as account handle
+    const fpSecretInEmail = computeQuotaAccountFingerprint({
+      provider: "codex",
+      rawJson: {
+        email: "sk-proj-secret1234567890",
+        api_key: "sk-should-be-ignored",
+        access_token: "Bearer super-secret-token",
+        cookie: "session=secret",
+      },
+    });
+    expect(fpSecretInEmail).toBeNull();
   });
 });

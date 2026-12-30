@@ -109,7 +109,9 @@ export function registerCliQuotaRoutes(app: Hono, ctx: HubContext): void {
   app.get("/api/v1/providers/quota", async (c) => {
     const nodeId = c.req.query("nodeId")?.trim() || undefined;
     const provider = c.req.query("provider")?.trim() || undefined;
-    const res = await ctx.services.cliQuota.getProviderQuota({ nodeId, provider });
+    const forceRaw = c.req.query("force")?.trim().toLowerCase();
+    const force = forceRaw === "1" || forceRaw === "true";
+    const res = await ctx.services.cliQuota.getProviderQuota({ nodeId, provider, force });
     return c.json(res);
   });
 

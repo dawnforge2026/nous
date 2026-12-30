@@ -31,8 +31,9 @@ import { applyMigrationV40 } from "./migrations/v40-project-worktree-pool.js";
 import { applyMigrationV41 } from "./migrations/v41-memory-pack-scope.js";
 import { applyMigrationV42 } from "./migrations/v42-knowledge-v2-index-boards-seeds.js";
 import { applyMigrationV43 } from "./migrations/v43-knowledge-v2-reflection-attribution.js";
+import { applyMigrationV44 } from "./migrations/v44-provider-quota-snapshots.js";
 
-export const SCHEMA_VERSION = 43;
+export const SCHEMA_VERSION = 44;
 
 export const CORE_SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -945,6 +946,8 @@ export class CoreDatabase {
     applyMigrationV42(this.db);
     // Idempotent v43 migration: Knowledge & Memory OS v2 Phase 3 (sleep reflection runs, utility attribution events, draft quality metadata)
     applyMigrationV43(this.db);
+    // Idempotent v44 migration: provider_quota_snapshots for instant <50ms SWR quota snapshots across Hub restarts
+    applyMigrationV44(this.db);
 
     this.db
       .prepare("INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('schema_version', ?)")

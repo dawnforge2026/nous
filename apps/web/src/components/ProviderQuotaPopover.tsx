@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import * as Popover from "@radix-ui/react-popover";
 import { toast } from "sonner";
 import { Gauge } from "lucide-react";
@@ -25,6 +25,8 @@ import {
   type OutdatedCliItem,
   type QuotaPopoverTab,
 } from "../lib/provider-quota-helpers.js";
+
+export const PROVIDER_QUOTA_UPDATED_EVENT = "nous:provider-quota-updated";
 
 export * from "../lib/provider-quota-helpers.js";
 export {
@@ -54,7 +56,8 @@ export function ProviderQuotaPopover({
   const [open, setOpen] = useState(false);
   const [activeTab, setActiveTab] = useState<QuotaPopoverTab>("quota");
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(() => readPersistedNodeId());
-  const [loading, setLoading] = useState(false);
+  const [quotaLoading, setQuotaLoading] = useState(false);
+  const [cliLoading, setCliLoading] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [checkingClaudeNodeId, setCheckingClaudeNodeId] = useState<string | null>(null);
   const [quota, setQuota] = useState<ProviderQuotaResponse | null>(null);
@@ -66,37 +69,112 @@ export function ProviderQuotaPopover({
   const [updateErrors, setUpdateErrors] = useState<Record<string, string>>({});
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [upToDateExpanded, setUpToDateExpanded] = useState(false);
+  const quotaAbortRef = useRef<AbortController | null>(null);
+  const cliAbortRef = useRef<AbortController | null>(null);
+  const cliLoadedRef = useRef(false);
 
-  const loadSnapshot = useCallback(async () => {
-    if (!hubUrl) return;
-    setLoading(true);
-    setLoadError(null);
-    try {
-      const [quotaRes, cliRes] = await Promise.all([
-        fetchProviderQuota(hubUrl),
-        fetchFleetCliVersions(hubUrl).catch(() => null),
-      ]);
-      setQuota(quotaRes);
-      if (cliRes) {
-        setFleetCli(cliRes);
-        if (cliRes.totalOutdated === 0) {
-          setUpToDateExpanded(true);
+  const loadQuotaSnapshot = useCallback(
+    async (opts?: { silent?: boolean }) => {
+      if (!hubUrl) return;
+      quotaAbortRef.current?.abort();
+      const ctrl = new AbortController();
+      quotaAbortRef.current = ctrl;
+      if (!opts?.silent) {
+        setQuotaLoading(true);
+        setLoadError(null);
+      }
+      try {
+        const quotaRes = await fetchProviderQuota(hubUrl, { signal: ctrl.signal });
+        if (ctrl.signal.aborted) return;
+        setQuota(quotaRes);
+        const nodes = extractQuotaNodes(quotaRes);
+        setSelectedNodeId((prev) => resolveSelectedQuotaNodeId(nodes, prev));
+      } catch (err) {
+        if (ctrl.signal.aborted) return;
+        if (!opts?.silent) {
+          setLoadError(err instanceof Error ? err.message : "加载配额失败");
+        }
+      } finally {
+        if (!ctrl.signal.aborted && !opts?.silent) {
+          setQuotaLoading(false);
         }
       }
-      const nodes = extractQuotaNodes(quotaRes);
-      setSelectedNodeId((prev) => resolveSelectedQuotaNodeId(nodes, prev));
-    } catch (err) {
-      setLoadError(err instanceof Error ? err.message : "加载配额失败");
+    },
+    [hubUrl],
+  );
+
+  const loadCliVersions = useCallback(async () => {
+    if (!hubUrl) return;
+    cliAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    cliAbortRef.current = ctrl;
+    setCliLoading(true);
+    try {
+      const cliRes = await fetchFleetCliVersions(hubUrl, { signal: ctrl.signal });
+      if (ctrl.signal.aborted) return;
+      cliLoadedRef.current = true;
+      setFleetCli(cliRes);
+      if (cliRes.totalOutdated === 0) {
+        setUpToDateExpanded(true);
+      }
+    } catch {
+      // Non-blocking background CLI check failure never blocks quota display
     } finally {
-      setLoading(false);
+      if (!ctrl.signal.aborted) {
+        setCliLoading(false);
+      }
     }
   }, [hubUrl]);
 
+  // Reset cached CLI load flag if user switches Hub URL
   useEffect(() => {
-    if (open) {
-      void loadSnapshot();
+    cliLoadedRef.current = false;
+  }, [hubUrl]);
+
+  // Decoupled open load: render SWR quota snapshot immediately (<50ms) and load CLI versions independently in background
+  useEffect(() => {
+    if (!open) {
+      quotaAbortRef.current?.abort();
+      cliAbortRef.current?.abort();
+      return;
     }
-  }, [open, loadSnapshot]);
+    void loadQuotaSnapshot();
+    void loadCliVersions();
+    return () => {
+      quotaAbortRef.current?.abort();
+      cliAbortRef.current?.abort();
+    };
+  }, [open, loadQuotaSnapshot, loadCliVersions]);
+
+  // Ensure CLI Versions tab triggers a fetch if opened before background fetch succeeded
+  useEffect(() => {
+    if (open && activeTab === "cli" && !cliLoadedRef.current && !cliLoading) {
+      void loadCliVersions();
+    }
+  }, [open, activeTab, cliLoading, loadCliVersions]);
+
+  // Smoothly apply fresh SWR revalidation once Hub finishes background probe (via WS push + gentle fallback poll)
+  const isBackgroundRefreshing = Boolean(quota?.refreshing);
+  useEffect(() => {
+    if (!open || !hubUrl) return;
+    const onQuotaUpdated = () => {
+      void loadQuotaSnapshot({ silent: true });
+    };
+    window.addEventListener(PROVIDER_QUOTA_UPDATED_EVENT, onQuotaUpdated);
+
+    let pollTimer: number | null = null;
+    if (isBackgroundRefreshing) {
+      pollTimer = window.setInterval(() => {
+        void loadQuotaSnapshot({ silent: true });
+      }, 1000);
+    }
+    return () => {
+      window.removeEventListener(PROVIDER_QUOTA_UPDATED_EVENT, onQuotaUpdated);
+      if (pollTimer !== null) {
+        window.clearInterval(pollTimer);
+      }
+    };
+  }, [open, hubUrl, isBackgroundRefreshing, loadQuotaSnapshot]);
 
   const handleSelectNode = (nodeId: string) => {
     setSelectedNodeId(nodeId);
@@ -344,8 +422,10 @@ export function ProviderQuotaPopover({
             fleetCli={fleetCli}
             selectedNodeId={selectedNodeId}
             onSelectNode={handleSelectNode}
-            loading={loading}
+            loading={quotaLoading}
+            cliLoading={cliLoading}
             refreshing={refreshing}
+            backgroundRefreshing={isBackgroundRefreshing}
             loadError={loadError}
             checkingClaudeNodeId={checkingClaudeNodeId}
             updatingKeys={updatingKeys}

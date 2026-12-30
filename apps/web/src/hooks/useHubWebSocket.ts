@@ -780,6 +780,12 @@ export function useHubWebSocket({
             return;
           }
           if (parsed.scope === "system") {
+            const sysType = (parsed.event as { type?: unknown } | undefined)?.type;
+            if (sysType === "provider_quota_updated" && typeof window !== "undefined") {
+              window.dispatchEvent(
+                new CustomEvent("nous:provider-quota-updated", { detail: parsed.event }),
+              );
+            }
             return;
           }
           if (

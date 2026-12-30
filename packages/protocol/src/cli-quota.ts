@@ -475,6 +475,14 @@ export const ProviderQuotaReadingSchema = z.object({
   httpStatus: z.number().int().positive().nullable().optional(),
   retryAfterSeconds: z.number().int().nonnegative().nullable().optional(),
   credentialFingerprint: z.string().min(1).nullable().optional(),
+  /** Non-sensitive, irreversible short SHA-256 hex fingerprint derived strictly from non-secret account/window metadata for cross-node deduplication. */
+  accountFingerprint: z
+    .string()
+    .regex(/^[a-f0-9]{16,64}$/, "accountFingerprint must be a lowercase hex SHA-256 digest prefix")
+    .nullable()
+    .optional(),
+  /** Non-sensitive list of sibling node IDs sharing the same (provider, accountFingerprint). */
+  sharedNodeIds: z.array(z.string().min(1)).optional(),
 });
 export type ProviderQuotaReading = z.infer<typeof ProviderQuotaReadingSchema>;
 
@@ -567,6 +575,10 @@ export const ProviderQuotaResponseSchema = z.object({
   policy: ProviderQuotaPolicySchema,
   readings: z.array(ProviderQuotaReadingSchema).default([]),
   nodeStatuses: z.array(ProviderQuotaNodeStatusSchema).default([]),
+  /** True when a coalesced SWR background revalidation is currently in flight for any requested target. */
+  refreshing: z.boolean().optional(),
+  /** True when the returned snapshot contains stale/expired cached readings pending background revalidation. */
+  stale: z.boolean().optional(),
 });
 export type ProviderQuotaResponse = z.infer<typeof ProviderQuotaResponseSchema>;
 

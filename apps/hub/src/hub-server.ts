@@ -848,6 +848,7 @@ export class HubServer {
         onNodeConnected: (nodeId) => {
           this.desktopCuaPreflightCache.invalidateNode(nodeId);
           this.mobileCuaPreflightCache.invalidateNode(nodeId);
+          services.cliQuota?.prewarmNode(nodeId);
         },
         onNodeDisconnected: (nodeId, reason) => {
           this.ptyProxy.closeForNode(nodeId, reason);
