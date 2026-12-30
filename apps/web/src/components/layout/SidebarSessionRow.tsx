@@ -46,7 +46,7 @@ import {
   resolveEffectiveDerivedState,
   type FoldedSessionChain,
 } from "../../lib/rollover-chains.js";
-import { summarizeSessionPlan } from "../SessionPlanBar.js";
+import { summarizeSessionPlan } from "../../lib/session-plan-summary.js";
 
 export type SidebarAttentionBadgeInput =
   | SessionAttentionSummary

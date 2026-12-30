@@ -1,4 +1,4 @@
-import { memo, useEffect, useState, type Dispatch, type SetStateAction } from "react";
+import { lazy, memo, Suspense, useEffect, useState, type Dispatch, type SetStateAction } from "react";
 import { toast } from "sonner";
 import {
   bindSessionToWorkstream,
@@ -19,21 +19,40 @@ import {
   isTauriDesktop,
   type DesktopRuntimeInfo,
 } from "../../lib/tauri-bridge.js";
-import type { BotHubSubTab } from "../../views/BotHubView.js";
-import { CommandPalette } from "../CommandPalette.js";
-import { ErrorBoundary } from "../ErrorBoundary.js";
-import { GlobalSearchModal } from "../GlobalSearchModal.js";
-import { PromptTemplateManagerModal } from "../PromptTemplateManagerModal.js";
 import {
-  CreateBotDialog,
-  CreateProjectDialog,
-  CreateWorkstreamDialog,
-} from "../CreateEntityModals.js";
+  OPEN_TEMPLATE_MANAGER_EVENT,
+  type OpenTemplateManagerDetail,
+} from "../../lib/prompt-templates.js";
 import {
-  MultiBotBroadcastModal,
   OPEN_BROADCAST_MODAL_EVENT,
   type OpenBroadcastModalOptions,
-} from "../MultiBotBroadcastModal.js";
+} from "../../lib/broadcast-modal-events.js";
+import type { BotHubSubTab } from "../../views/BotHubView.js";
+import { ErrorBoundary } from "../ErrorBoundary.js";
+
+const CommandPalette = lazy(() =>
+  import("../CommandPalette.js").then((m) => ({ default: m.CommandPalette })),
+);
+const GlobalSearchModal = lazy(() =>
+  import("../GlobalSearchModal.js").then((m) => ({ default: m.GlobalSearchModal })),
+);
+const PromptTemplateManagerModal = lazy(() =>
+  import("../PromptTemplateManagerModal.js").then((m) => ({
+    default: m.PromptTemplateManagerModal,
+  })),
+);
+const CreateBotDialog = lazy(() =>
+  import("../CreateEntityModals.js").then((m) => ({ default: m.CreateBotDialog })),
+);
+const CreateProjectDialog = lazy(() =>
+  import("../CreateEntityModals.js").then((m) => ({ default: m.CreateProjectDialog })),
+);
+const CreateWorkstreamDialog = lazy(() =>
+  import("../CreateEntityModals.js").then((m) => ({ default: m.CreateWorkstreamDialog })),
+);
+const MultiBotBroadcastModal = lazy(() =>
+  import("../MultiBotBroadcastModal.js").then((m) => ({ default: m.MultiBotBroadcastModal })),
+);
 
 export interface CockpitModalsProps {
   hubUrl: string;
@@ -110,6 +129,29 @@ function CockpitModalsInner({
   const [desktopInfo, setDesktopInfo] = useState<DesktopRuntimeInfo | null>(null);
   const [broadcastOpen, setBroadcastOpen] = useState(false);
   const [broadcastInitOpts, setBroadcastInitOpts] = useState<OpenBroadcastModalOptions | null>(null);
+  const [cmdkMounted, setCmdkMounted] = useState(false);
+  const [globalSearchMounted, setGlobalSearchMounted] = useState(false);
+  const [templateManagerMounted, setTemplateManagerMounted] = useState(false);
+  const [templateManagerInitDetail, setTemplateManagerInitDetail] =
+    useState<OpenTemplateManagerDetail | null>(null);
+
+  useEffect(() => {
+    if (cmdkOpen) setCmdkMounted(true);
+  }, [cmdkOpen]);
+  useEffect(() => {
+    if (globalSearchOpen) setGlobalSearchMounted(true);
+  }, [globalSearchOpen]);
+
+  useEffect(() => {
+    if (typeof window === "undefined" || templateManagerMounted) return undefined;
+    const onOpenTemplateManager = (evt: Event) => {
+      const detail = (evt as CustomEvent<OpenTemplateManagerDetail | undefined>).detail;
+      setTemplateManagerInitDetail(detail ?? {});
+      setTemplateManagerMounted(true);
+    };
+    window.addEventListener(OPEN_TEMPLATE_MANAGER_EVENT, onOpenTemplateManager);
+    return () => window.removeEventListener(OPEN_TEMPLATE_MANAGER_EVENT, onOpenTemplateManager);
+  }, [templateManagerMounted]);
 
   useEffect(() => {
     if (typeof window === "undefined") return undefined;
@@ -161,58 +203,62 @@ function CockpitModalsInner({
   return (
     <>
       {/* Global Command Palette */}
-      <ErrorBoundary
-        scope="modal"
-        title="命令面板渲染异常"
-        testId="cmdk-error-boundary-fallback"
-        resetKeys={[cmdkOpen]}
-        onClose={() => setCmdkOpen(false)}
-      >
-        <CommandPalette
-          open={cmdkOpen}
-          onOpenChange={setCmdkOpen}
-          hubUrl={hubUrl}
-          bots={bots}
-          projects={projects}
-          sessions={sessions}
-          workstreams={workstreams}
-          theme={resolvedTheme}
-          inboxCount={inboxBadgeCount}
-          pendingTakeoverCount={pendingTakeoverCount}
-          onSelectSession={(sid, turnIndex) =>
-            void onNavigateGuarded(
-              { kind: "session", sessionId: sid },
-              { highlightTurnIndex: typeof turnIndex === "number" ? turnIndex : null },
-            )
-          }
-          onOpenSessionInSplit={(sid) => {
-            if (route.kind === "session" && route.sessionId !== sid) {
-              dispatchOpenSplitSession(sid);
-            } else {
-              void onNavigateGuarded({ kind: "session", sessionId: sid }, { highlightTurnIndex: null });
-            }
-          }}
-          onSelectBot={(bid) =>
-            onNavigateAndCloseDrawer({
-              kind: "bot",
-              botId: bid,
-              subTab: route.kind === "bot" ? lastBotSubTab : "chats",
-            })
-          }
-          onSelectProject={(pid) => onNavigateAndCloseDrawer({ kind: "project", projectId: pid })}
-          onSelectWorkstream={(wid) => onNavigateAndCloseDrawer({ kind: "workstream", workstreamId: wid })}
-          onCreateWorkstream={() => {
-            setPromoteSessionDraft(null);
-            setCreateWorkstreamOpen(true);
-          }}
-          onOpenGlobalSearch={setGlobalSearchOpen ? () => setGlobalSearchOpen(true) : undefined}
-          onNavigate={(view) => onNavigateAndCloseDrawer({ kind: view })}
-          onToggleTheme={onToggleTheme}
-        />
-      </ErrorBoundary>
+      {(cmdkMounted || cmdkOpen) && (
+        <ErrorBoundary
+          scope="modal"
+          title="命令面板渲染异常"
+          testId="cmdk-error-boundary-fallback"
+          resetKeys={[cmdkOpen]}
+          onClose={() => setCmdkOpen(false)}
+        >
+          <Suspense fallback={null}>
+            <CommandPalette
+              open={cmdkOpen}
+              onOpenChange={setCmdkOpen}
+              hubUrl={hubUrl}
+              bots={bots}
+              projects={projects}
+              sessions={sessions}
+              workstreams={workstreams}
+              theme={resolvedTheme}
+              inboxCount={inboxBadgeCount}
+              pendingTakeoverCount={pendingTakeoverCount}
+              onSelectSession={(sid, turnIndex) =>
+                void onNavigateGuarded(
+                  { kind: "session", sessionId: sid },
+                  { highlightTurnIndex: typeof turnIndex === "number" ? turnIndex : null },
+                )
+              }
+              onOpenSessionInSplit={(sid) => {
+                if (route.kind === "session" && route.sessionId !== sid) {
+                  dispatchOpenSplitSession(sid);
+                } else {
+                  void onNavigateGuarded({ kind: "session", sessionId: sid }, { highlightTurnIndex: null });
+                }
+              }}
+              onSelectBot={(bid) =>
+                onNavigateAndCloseDrawer({
+                  kind: "bot",
+                  botId: bid,
+                  subTab: route.kind === "bot" ? lastBotSubTab : "chats",
+                })
+              }
+              onSelectProject={(pid) => onNavigateAndCloseDrawer({ kind: "project", projectId: pid })}
+              onSelectWorkstream={(wid) => onNavigateAndCloseDrawer({ kind: "workstream", workstreamId: wid })}
+              onCreateWorkstream={() => {
+                setPromoteSessionDraft(null);
+                setCreateWorkstreamOpen(true);
+              }}
+              onOpenGlobalSearch={setGlobalSearchOpen ? () => setGlobalSearchOpen(true) : undefined}
+              onNavigate={(view) => onNavigateAndCloseDrawer({ kind: view })}
+              onToggleTheme={onToggleTheme}
+            />
+          </Suspense>
+        </ErrorBoundary>
+      )}
 
       {/* Global Full-Text Search Modal (Cmd/Ctrl+Shift+F) */}
-      {setGlobalSearchOpen && (
+      {setGlobalSearchOpen && (globalSearchMounted || globalSearchOpen) && (
         <ErrorBoundary
           scope="modal"
           title="全局搜索渲染异常"
@@ -220,165 +266,186 @@ function CockpitModalsInner({
           resetKeys={[globalSearchOpen]}
           onClose={() => setGlobalSearchOpen(false)}
         >
-          <GlobalSearchModal
-            open={globalSearchOpen}
-            onOpenChange={setGlobalSearchOpen}
-            hubUrl={hubUrl}
-            sessions={sessions}
-            bots={bots}
-            workstreams={workstreams}
-            onSelectSession={(sid, turnIndex) =>
-              void onNavigateGuarded(
-                { kind: "session", sessionId: sid },
-                { highlightTurnIndex: typeof turnIndex === "number" ? turnIndex : null },
-              )
-            }
-            onSelectWorkstream={(wid) => onNavigateAndCloseDrawer({ kind: "workstream", workstreamId: wid })}
-            onSelectBot={(bid) =>
-              onNavigateAndCloseDrawer({
-                kind: "bot",
-                botId: bid,
-                subTab: route.kind === "bot" ? lastBotSubTab : "chats",
-              })
-            }
-            onSelectKnowledgeOrMemory={(hit) => {
-              if (hit.botId) {
+          <Suspense fallback={null}>
+            <GlobalSearchModal
+              open={globalSearchOpen}
+              onOpenChange={setGlobalSearchOpen}
+              hubUrl={hubUrl}
+              sessions={sessions}
+              bots={bots}
+              workstreams={workstreams}
+              onSelectSession={(sid, turnIndex) =>
+                void onNavigateGuarded(
+                  { kind: "session", sessionId: sid },
+                  { highlightTurnIndex: typeof turnIndex === "number" ? turnIndex : null },
+                )
+              }
+              onSelectWorkstream={(wid) => onNavigateAndCloseDrawer({ kind: "workstream", workstreamId: wid })}
+              onSelectBot={(bid) =>
                 onNavigateAndCloseDrawer({
                   kind: "bot",
-                  botId: hit.botId,
-                  subTab: "knowledge",
-                });
-              } else {
-                onNavigateAndCloseDrawer({ kind: "settings" });
+                  botId: bid,
+                  subTab: route.kind === "bot" ? lastBotSubTab : "chats",
+                })
               }
-            }}
-          />
+              onSelectKnowledgeOrMemory={(hit) => {
+                if (hit.botId) {
+                  onNavigateAndCloseDrawer({
+                    kind: "bot",
+                    botId: hit.botId,
+                    subTab: "knowledge",
+                  });
+                } else {
+                  onNavigateAndCloseDrawer({ kind: "settings" });
+                }
+              }}
+            />
+          </Suspense>
         </ErrorBoundary>
       )}
 
       {/* Git-Backed Prompt Template Manager Modal (triggered via nous:open-template-manager) */}
-      <ErrorBoundary scope="modal" title="模板管理弹窗异常">
-        <PromptTemplateManagerModal
-          hubUrl={hubUrl}
-          bots={bots}
-          activeBotId={
-            route.kind === "bot"
-              ? route.botId
-              : route.kind === "session"
-                ? (sessions.find((s) => s.id === route.sessionId)?.botId ?? null)
-                : null
-          }
-        />
-      </ErrorBoundary>
+      {templateManagerMounted && (
+        <ErrorBoundary scope="modal" title="模板管理弹窗异常">
+          <Suspense fallback={null}>
+            <PromptTemplateManagerModal
+              hubUrl={hubUrl}
+              bots={bots}
+              initialOpenDetail={templateManagerInitDetail}
+              activeBotId={
+                route.kind === "bot"
+                  ? route.botId
+                  : route.kind === "session"
+                    ? (sessions.find((s) => s.id === route.sessionId)?.botId ?? null)
+                    : null
+              }
+            />
+          </Suspense>
+        </ErrorBoundary>
+      )}
 
       {/* Creation Modals */}
-      <ErrorBoundary
-        scope="modal"
-        title="新建弹窗异常"
-        resetKeys={[createBotOpen, createProjectOpen, createWorkstreamOpen]}
-        onClose={() => {
-          setCreateBotOpen(false);
-          setCreateProjectOpen(false);
-          setCreateWorkstreamOpen(false);
-          setPromoteSessionDraft(null);
-        }}
-      >
-        <CreateBotDialog
-          open={createBotOpen}
-          onOpenChange={setCreateBotOpen}
-          hubUrl={hubUrl}
-          nodes={nodes}
-          projects={projects}
-          onCreated={(bot) => {
-            void onRefreshBots();
-            void onNavigateGuarded({ kind: "bot", botId: bot.id, subTab: "chats" }).then((ok) => {
-              if (ok) setLastBotSubTab("chats");
-            });
-          }}
-        />
-        <CreateProjectDialog
-          open={createProjectOpen}
-          onOpenChange={setCreateProjectOpen}
-          hubUrl={hubUrl}
-          nodes={nodes}
-          bots={bots}
-          onCreated={(proj) => {
-            void onRefreshProjects();
-            void onNavigateGuarded({ kind: "project", projectId: proj.id });
-          }}
-        />
-        <CreateWorkstreamDialog
-          open={createWorkstreamOpen}
-          onOpenChange={(nextOpen) => {
-            setCreateWorkstreamOpen(nextOpen);
-            if (!nextOpen) setPromoteSessionDraft(null);
-          }}
-          hubUrl={hubUrl}
-          bots={bots}
-          initialTitle={
-            promoteSessionDraft
-              ? buildWorkstreamPrefillFromSession(
-                  promoteSessionDraft,
-                  botById.get(promoteSessionDraft.botId)?.name,
-                ).title
-              : ""
-          }
-          initialBriefMd={
-            promoteSessionDraft
-              ? buildWorkstreamPrefillFromSession(
-                  promoteSessionDraft,
-                  botById.get(promoteSessionDraft.botId)?.name,
-                ).briefMd
-              : ""
-          }
-          initialCoordinatorBotId={promoteSessionDraft?.botId ?? ""}
-          onCreated={(ws: WorkstreamRecord) => {
-            const promoted = promoteSessionDraft;
+      {(createBotOpen || createProjectOpen || createWorkstreamOpen) && (
+        <ErrorBoundary
+          scope="modal"
+          title="新建弹窗异常"
+          resetKeys={[createBotOpen, createProjectOpen, createWorkstreamOpen]}
+          onClose={() => {
+            setCreateBotOpen(false);
+            setCreateProjectOpen(false);
+            setCreateWorkstreamOpen(false);
             setPromoteSessionDraft(null);
-            if (promoted) {
-              void bindSessionToWorkstream(hubUrl, ws.id, promoted.id, true)
-                .then(() => {
-                  toast.success(`已将当前会话及关联工作区归入新需求「${ws.title}」`);
-                  void onRefreshSessions();
-                  void onRefreshWorkstreams();
-                })
-                .catch((err) => {
-                  toast.error(err instanceof Error ? err.message : "自动绑定会话到新需求失败");
-                  void onRefreshWorkstreams();
-                });
-              return;
-            }
-            void onRefreshWorkstreams();
-            void onNavigateGuarded({ kind: "workstream", workstreamId: ws.id });
           }}
-        />
-      </ErrorBoundary>
-      <ErrorBoundary
-        scope="modal"
-        title="多 Bot 并发派发弹窗异常"
-        resetKeys={[broadcastOpen]}
-        onClose={() => {
-          setBroadcastOpen(false);
-          setBroadcastInitOpts(null);
-        }}
-      >
-        <MultiBotBroadcastModal
-          open={broadcastOpen}
-          onOpenChange={(next) => {
-            setBroadcastOpen(next);
-            if (!next) setBroadcastInitOpts(null);
+        >
+          <Suspense fallback={null}>
+            {createBotOpen && (
+              <CreateBotDialog
+                open={createBotOpen}
+                onOpenChange={setCreateBotOpen}
+                hubUrl={hubUrl}
+                nodes={nodes}
+                projects={projects}
+                onCreated={(bot) => {
+                  void onRefreshBots();
+                  void onNavigateGuarded({ kind: "bot", botId: bot.id, subTab: "chats" }).then((ok) => {
+                    if (ok) setLastBotSubTab("chats");
+                  });
+                }}
+              />
+            )}
+            {createProjectOpen && (
+              <CreateProjectDialog
+                open={createProjectOpen}
+                onOpenChange={setCreateProjectOpen}
+                hubUrl={hubUrl}
+                nodes={nodes}
+                bots={bots}
+                onCreated={(proj) => {
+                  void onRefreshProjects();
+                  void onNavigateGuarded({ kind: "project", projectId: proj.id });
+                }}
+              />
+            )}
+            {createWorkstreamOpen && (
+              <CreateWorkstreamDialog
+                open={createWorkstreamOpen}
+                onOpenChange={(nextOpen) => {
+                  setCreateWorkstreamOpen(nextOpen);
+                  if (!nextOpen) setPromoteSessionDraft(null);
+                }}
+                hubUrl={hubUrl}
+                bots={bots}
+                initialTitle={
+                  promoteSessionDraft
+                    ? buildWorkstreamPrefillFromSession(
+                        promoteSessionDraft,
+                        botById.get(promoteSessionDraft.botId)?.name,
+                      ).title
+                    : ""
+                }
+                initialBriefMd={
+                  promoteSessionDraft
+                    ? buildWorkstreamPrefillFromSession(
+                        promoteSessionDraft,
+                        botById.get(promoteSessionDraft.botId)?.name,
+                      ).briefMd
+                    : ""
+                }
+                initialCoordinatorBotId={promoteSessionDraft?.botId ?? ""}
+                onCreated={(ws: WorkstreamRecord) => {
+                  const promoted = promoteSessionDraft;
+                  setPromoteSessionDraft(null);
+                  if (promoted) {
+                    void bindSessionToWorkstream(hubUrl, ws.id, promoted.id, true)
+                      .then(() => {
+                        toast.success(`已将当前会话及关联工作区归入新需求「${ws.title}」`);
+                        void onRefreshSessions();
+                        void onRefreshWorkstreams();
+                      })
+                      .catch((err) => {
+                        toast.error(err instanceof Error ? err.message : "自动绑定会话到新需求失败");
+                        void onRefreshWorkstreams();
+                      });
+                    return;
+                  }
+                  void onRefreshWorkstreams();
+                  void onNavigateGuarded({ kind: "workstream", workstreamId: ws.id });
+                }}
+              />
+            )}
+          </Suspense>
+        </ErrorBoundary>
+      )}
+      {broadcastOpen && (
+        <ErrorBoundary
+          scope="modal"
+          title="多 Bot 并发派发弹窗异常"
+          resetKeys={[broadcastOpen]}
+          onClose={() => {
+            setBroadcastOpen(false);
+            setBroadcastInitOpts(null);
           }}
-          hubUrl={hubUrl}
-          bots={bots}
-          nodes={nodes}
-          projects={projects}
-          workstreams={workstreams}
-          initialOptions={broadcastInitOpts}
-          onNavigateGuarded={onNavigateGuarded}
-          onRefreshSessions={onRefreshSessions}
-          onRefreshWorkstreams={onRefreshWorkstreams}
-        />
-      </ErrorBoundary>
+        >
+          <Suspense fallback={null}>
+            <MultiBotBroadcastModal
+              open={broadcastOpen}
+              onOpenChange={(next) => {
+                setBroadcastOpen(next);
+                if (!next) setBroadcastInitOpts(null);
+              }}
+              hubUrl={hubUrl}
+              bots={bots}
+              nodes={nodes}
+              projects={projects}
+              workstreams={workstreams}
+              initialOptions={broadcastInitOpts}
+              onNavigateGuarded={onNavigateGuarded}
+              onRefreshSessions={onRefreshSessions}
+              onRefreshWorkstreams={onRefreshWorkstreams}
+            />
+          </Suspense>
+        </ErrorBoundary>
+      )}
     </>
   );
 }

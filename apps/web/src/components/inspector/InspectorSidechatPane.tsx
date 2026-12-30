@@ -64,7 +64,7 @@ import {
   useImeCompositionGuard,
 } from "../../lib/ime.js";
 import type { ActiveLinkContext } from "../../lib/link-policy.js";
-import { useSessionLiveStream } from "../../lib/live-stream-store.js";
+import { useSessionLiveStream, useSessionStreamMeta } from "../../lib/live-stream-store.js";
 import { isSessionTurnActive } from "../../lib/rollback-ux.js";
 import { getInspectorPaneState, patchInspectorPaneState } from "../../lib/ui-prefs.js";
 import {
@@ -651,13 +651,12 @@ function InspectorSidechatPaneInner({
   );
 
   // Isolated per-sidechat live streaming subscription (ZERO cross-talk with main session!)
-  const liveSnapshot = useSessionLiveStream(activeSidechat?.id ?? null);
-  const parentLiveSnapshot = useSessionLiveStream(parentSessionId);
+  // Gate on `active` and use low-frequency `useSessionStreamMeta` for parent so a hidden kept-alive
+  // SideChat pane stays at 0 re-renders/sec during main-session 60fps streaming.
+  const liveSnapshot = useSessionLiveStream(active ? (activeSidechat?.id ?? null) : null);
+  const parentStreamMeta = useSessionStreamMeta(active ? parentSessionId : null);
   const isParentStreaming = Boolean(
-    session &&
-      (isSessionTurnActive(session.status) ||
-        parentLiveSnapshot.liveText.length > 0 ||
-        parentLiveSnapshot.liveThinking.length > 0),
+    session && (isSessionTurnActive(session.status) || parentStreamMeta.hasLiveContent),
   );
 
   // Persist active sidechat tab selection across Cmd+. toggles within the same parent session
@@ -762,14 +761,16 @@ function InspectorSidechatPaneInner({
     [hubUrl, parentSessionId],
   );
 
-  // Load sidechats whenever parent session changes or tab becomes active
+  // Load sidechats whenever parent session changes or tab becomes active (gated on `active`
+  // so hidden kept-alive SideChat never fires background REST chatter on session switches)
   useEffect(() => {
     if (!parentSessionId) {
       setSidechats([]);
       return;
     }
+    if (!active) return;
     void loadSidechats({ selectLatestOpen: true });
-  }, [parentSessionId, loadSidechats]);
+  }, [parentSessionId, active, loadSidechats]);
 
   const loadEventsForSidechat = useCallback(
     async (sidechatId: string) => {
@@ -800,20 +801,19 @@ function InspectorSidechatPaneInner({
   );
 
   useEffect(() => {
-    if (activeSidechat?.id) {
-      void loadEventsForSidechat(activeSidechat.id);
-      setUnreadIds((prev) => {
-        if (!prev.has(activeSidechat.id)) return prev;
-        const next = new Set(prev);
-        next.delete(activeSidechat.id);
-        return next;
-      });
-    }
-  }, [activeSidechat?.id, loadEventsForSidechat]);
+    if (!active || !activeSidechat?.id) return;
+    void loadEventsForSidechat(activeSidechat.id);
+    setUnreadIds((prev) => {
+      if (!prev.has(activeSidechat.id)) return prev;
+      const next = new Set(prev);
+      next.delete(activeSidechat.id);
+      return next;
+    });
+  }, [active, activeSidechat?.id, loadEventsForSidechat]);
 
   // Listen to WebSocket events for sidechat status & turn completion
   useEffect(() => {
-    if (!parentSessionId) return;
+    if (!parentSessionId || !active) return;
     const onWsEvent = (ev: Event) => {
       const detail = (ev as CustomEvent<SidechatWsEventDetail>).detail;
       if (!detail) return;

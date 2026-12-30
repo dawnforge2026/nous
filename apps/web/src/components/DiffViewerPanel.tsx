@@ -1,4 +1,5 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import "@git-diff-view/react/styles/diff-view-pure.css";
 import * as Popover from "@radix-ui/react-popover";
 import { useImeCompositionGuard } from "../lib/ime.js";
 import {

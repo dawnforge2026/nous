@@ -101,7 +101,7 @@ import {
 } from "./ToolTimelineGroup.js";
 import { sanitizeInternalIds, SubagentSwimlanes } from "./SubagentSwimlanes.js";
 import { RaceSwimlaneCard } from "../race/RaceSwimlaneCard.js";
-import { dispatchOpenBroadcastModal } from "../MultiBotBroadcastModal.js";
+import { dispatchOpenBroadcastModal } from "../../lib/broadcast-modal-events.js";
 import type { SessionRaceRecord } from "../../lib/api.js";
 
 export function CollapsibleUserMessageBody({

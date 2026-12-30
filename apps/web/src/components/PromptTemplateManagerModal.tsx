@@ -43,6 +43,8 @@ export interface PromptTemplateManagerModalProps {
   onOpenChange?: (open: boolean) => void;
   /** Optional callback to immediately insert a template from the manager. */
   onUseTemplate?: (tpl: PromptTemplateRecord) => void;
+  /** Optional initial event detail passed when lazily mounted from `OPEN_TEMPLATE_MANAGER_EVENT`. */
+  initialOpenDetail?: OpenTemplateManagerDetail | null;
 }
 
 interface TemplateFormState {
@@ -136,6 +138,7 @@ export function PromptTemplateManagerModal({
   open: controlledOpen,
   onOpenChange,
   onUseTemplate,
+  initialOpenDetail = null,
 }: PromptTemplateManagerModalProps) {
   const confirm = useConfirm();
   const [internalOpen, setInternalOpen] = useState(false);
@@ -232,11 +235,8 @@ export function PromptTemplateManagerModal({
     };
   }, [open]);
 
-  // Listen to global `nous:open-template-manager` trigger from Composer, TurnBlock, BotHubView, SettingsView, CommandPalette
-  useEffect(() => {
-    if (typeof window === "undefined") return undefined;
-    const handler = (evt: Event) => {
-      const detail = (evt as CustomEvent<OpenTemplateManagerDetail | undefined>).detail;
+  const applyOpenDetail = useCallback(
+    (detail?: OpenTemplateManagerDetail | null) => {
       const resolvedBotId = detail?.botId !== undefined ? (detail.botId ?? "") : (activeBotId ?? "");
       setContextBotId(resolvedBotId);
       setFormError(null);
@@ -263,10 +263,27 @@ export function PromptTemplateManagerModal({
         setCreatingNew(false);
       }
       setOpen(true);
+    },
+    [activeBotId, bots, setOpen],
+  );
+
+  const initialDetailAppliedRef = useRef(false);
+  useEffect(() => {
+    if (initialDetailAppliedRef.current || initialOpenDetail === null) return;
+    initialDetailAppliedRef.current = true;
+    applyOpenDetail(initialOpenDetail);
+  }, [initialOpenDetail, applyOpenDetail]);
+
+  // Listen to global `nous:open-template-manager` trigger from Composer, TurnBlock, BotHubView, SettingsView, CommandPalette
+  useEffect(() => {
+    if (typeof window === "undefined") return undefined;
+    const handler = (evt: Event) => {
+      const detail = (evt as CustomEvent<OpenTemplateManagerDetail | undefined>).detail;
+      applyOpenDetail(detail);
     };
     window.addEventListener(OPEN_TEMPLATE_MANAGER_EVENT, handler);
     return () => window.removeEventListener(OPEN_TEMPLATE_MANAGER_EVENT, handler);
-  }, [activeBotId, bots, setOpen]);
+  }, [applyOpenDetail]);
 
   useEffect(() => {
     if (!open) return;
