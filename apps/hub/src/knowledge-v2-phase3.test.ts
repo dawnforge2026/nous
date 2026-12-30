@@ -119,12 +119,12 @@ describe("Knowledge & Memory OS v2 — Phase 3 Hub Integration", () => {
     // 2. Reopen via full CoreDatabase bootstrap -> SCHEMA_VERSION = 43 and preserved legacy row
     const coreDb = new CoreDatabase(dbPath);
     cleanups.push(() => coreDb.close());
-    expect(SCHEMA_VERSION).toBe(43);
+    expect(SCHEMA_VERSION).toBeGreaterThanOrEqual(43);
 
     const verRow = coreDb.db
       .prepare("SELECT value FROM schema_meta WHERE key = 'schema_version'")
       .get() as { value: string };
-    expect(Number(verRow.value)).toBe(43);
+    expect(Number(verRow.value)).toBe(SCHEMA_VERSION);
 
     const preserved = coreDb.db
       .prepare("SELECT id, title, draft_mode, target_skill_name, quality_report_json FROM skill_drafts WHERE id = 'draft_legacy_1'")
