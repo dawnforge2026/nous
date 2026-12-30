@@ -319,28 +319,97 @@ class MockStreamableHttpMcpServer {
                 required: ["targetBot", "prompt"],
               },
             },
+            {
+              name: "nous_browser_open",
+              description: "Open a URL in managed browser tab",
+              inputSchema: {
+                type: "object",
+                properties: { profileId: { type: "string" }, url: { type: "string" } },
+                required: ["profileId", "url"],
+              },
+            },
+            {
+              name: "nous_browser_act",
+              description: "Execute structured browser action",
+              inputSchema: {
+                type: "object",
+                properties: { action: { type: "string" } },
+                required: ["action"],
+              },
+            },
+            {
+              name: "nous_browser_inspect",
+              description: "Inspect browser page or capture screenshot",
+              inputSchema: {
+                type: "object",
+                properties: { kind: { type: "string" } },
+                required: ["kind"],
+              },
+            },
+            {
+              name: "nous_computer_screenshot",
+              description: "Capture desktop window screenshot",
+              inputSchema: {
+                type: "object",
+                properties: { windowId: { type: "string" } },
+              },
+            },
+            {
+              name: "nous_mobile_screenshot",
+              description: "Capture mobile device screenshot",
+              inputSchema: {
+                type: "object",
+                properties: { deviceId: { type: "string" } },
+              },
+            },
           ],
         };
       } else if (msg.method === "tools/call") {
         const name = String(msg.params?.name ?? "");
         const args = (msg.params?.arguments ?? {}) as Record<string, unknown>;
         this.toolCalls.push({ name, arguments: args });
-        const payload =
-          name === "nous_bot_delegate"
-            ? {
-                toolCategory: "delegate",
-                delegatedSessionId: "sess_delegated_pi_42",
-                targetBot: args.targetBot,
-              }
-            : { ok: true, tool: name, echo: args };
-        result = {
-          content: [
-            {
-              type: "text",
-              text: JSON.stringify(payload),
-            },
-          ],
-        };
+        const tinyPngBase64 =
+          "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO7+8jQAAAAASUVORK5CYII=";
+        if (
+          (name === "nous_browser_inspect" && args.kind === "screenshot") ||
+          name === "nous_computer_screenshot" ||
+          name === "nous_mobile_screenshot"
+        ) {
+          result = {
+            content: [
+              {
+                type: "text",
+                text: JSON.stringify({
+                  artifactId: `art_${name}`,
+                  mime: "image/png",
+                  byteSize: Buffer.from(tinyPngBase64, "base64").byteLength,
+                }),
+              },
+              {
+                type: "image",
+                data: tinyPngBase64,
+                mimeType: "image/png",
+              },
+            ],
+          };
+        } else {
+          const payload =
+            name === "nous_bot_delegate"
+              ? {
+                  toolCategory: "delegate",
+                  delegatedSessionId: "sess_delegated_pi_42",
+                  targetBot: args.targetBot,
+                }
+              : { ok: true, tool: name, echo: args };
+          result = {
+            content: [
+              {
+                type: "text",
+                text: JSON.stringify(payload),
+              },
+            ],
+          };
+        }
       }
 
       res.writeHead(200, { "Content-Type": "application/json" });
@@ -2232,4 +2301,130 @@ describe("provider-pi-acp (nous-pi-acp) deterministic integration suite", () => 
       }
     }
   });
+
+  it("promotes core CUA MCP tools directly in deferred mode and forwards nested MCP image blocks out of codemode without silent drops", async () => {
+    const hubMcpConfig = [
+      {
+        type: "http" as const,
+        name: "nous-hub",
+        url: mockMcp.url,
+        headers: [{ name: "Authorization", value: `Bearer ${mockMcp.expectedBearer}` }],
+      },
+    ];
+
+    // 1. Deferred mode: core Browser / Desktop / Mobile CUA tools are declared directly on Turn 1 (zero tool_search!)
+    {
+      mockMcp.reset();
+      const root = makeTempDir("nous-pi-cua-deferred-");
+      const { piDir, canaryHome, workDir } = createSeededDirs(root, mockLlm.baseUrl);
+      let step = 0;
+      mockLlm.reset((req) => {
+        step++;
+        const toolNames = req.tools.map((t) => t.function?.name).filter(Boolean) as string[];
+        if (step === 1) {
+          expect(toolNames).toContain("mcp__nous_hub__nous_browser_open");
+          expect(toolNames).toContain("mcp__nous_hub__nous_browser_act");
+          expect(toolNames).toContain("mcp__nous_hub__nous_browser_inspect");
+          expect(toolNames).toContain("mcp__nous_hub__nous_computer_screenshot");
+          expect(toolNames).toContain("mcp__nous_hub__nous_mobile_screenshot");
+          expect(toolNames).not.toContain("mcp__nous_hub__nous_custom_tool");
+          return {
+            toolCalls: [
+              {
+                id: "tc_cua_shot",
+                name: "mcp__nous_hub__nous_browser_inspect",
+                arguments: { kind: "screenshot" },
+              },
+            ],
+          };
+        }
+        return { text: "DEFERRED_CUA_DIRECT_OK" };
+      });
+
+      const adapter = new AcpProviderAdapter(
+        buildPiAcpLaunchConfig({
+          executable: PI_ACP_CLI_DIST,
+          piAgentDir: piDir,
+          piMcpExposure: "deferred",
+          extraEnv: { HOME: canaryHome, USERPROFILE: canaryHome },
+        }),
+      );
+      try {
+        const res = await adapter.runTurn({
+          runId: "pi-cua-deferred",
+          cwd: workDir,
+          prompt: "Take a browser screenshot",
+          mcpServers: hubMcpConfig,
+          permissionLevel: "L1",
+          onApprovalRequest: async () => "allow_once",
+          onEvent: () => undefined,
+        });
+        expect(res.finalText).toContain("DEFERRED_CUA_DIRECT_OK");
+        expect(mockMcp.toolCalls).toEqual([
+          { name: "nous_browser_inspect", arguments: { kind: "screenshot" } },
+        ]);
+      } finally {
+        await adapter.dispose();
+      }
+    }
+
+    // 2. Codemode: nested CUA screenshot MCP `image` blocks are auto-forwarded to the LLM without script calling image()
+    {
+      mockMcp.reset();
+      const root = makeTempDir("nous-pi-cua-codemode-img-");
+      const { piDir, canaryHome, workDir } = createSeededDirs(root, mockLlm.baseUrl);
+      const events: Array<{ type: string; output?: string }> = [];
+      let step = 0;
+      let sawForwardedImageInStep2 = false;
+      mockLlm.reset((req) => {
+        step++;
+        if (step === 1) {
+          return {
+            toolCalls: [
+              {
+                id: "tc_cm_shot",
+                name: "codemode",
+                arguments: {
+                  // Intentionally does NOT call image(...) manually — bridge must preserve MCP image block!
+                  code: `const r = await tools.mcp__nous_hub__nous_browser_inspect({ kind: "screenshot" }); return r;`,
+                },
+              },
+            ],
+          };
+        }
+        // Inspect step 2 LLM messages for the forwarded image content part!
+        const serialized = JSON.stringify(req.messages);
+        sawForwardedImageInStep2 =
+          serialized.includes("image_url") && serialized.includes("data:image/png;base64,");
+        return { text: sawForwardedImageInStep2 ? "CODEMODE_IMAGE_VISIBLE" : "CODEMODE_IMAGE_MISSING" };
+      });
+
+      const adapter = new AcpProviderAdapter(
+        buildPiAcpLaunchConfig({
+          executable: PI_ACP_CLI_DIST,
+          piAgentDir: piDir,
+          piMcpExposure: "codemode",
+          extraEnv: { HOME: canaryHome, USERPROFILE: canaryHome },
+        }),
+      );
+      try {
+        const res = await adapter.runTurn({
+          runId: "pi-cua-codemode-img",
+          cwd: workDir,
+          prompt: "Inspect screenshot via codemode",
+          mcpServers: hubMcpConfig,
+          permissionLevel: "L1",
+          onApprovalRequest: async () => "allow_once",
+          onEvent: (e) => events.push({ type: e.type, ...(typeof (e as { output?: unknown }).output === "string" ? { output: (e as { output: string }).output } : {}) }),
+        });
+        expect(sawForwardedImageInStep2).toBe(true);
+        expect(res.finalText).toContain("CODEMODE_IMAGE_VISIBLE");
+        // Verify zero raw base64 leaked into ACP tool_end text output
+        const toolEndOutputs = events.filter((e) => e.type === "tool_end").map((e) => e.output ?? "").join("\n");
+        expect(toolEndOutputs).not.toContain("iVBORw0KGgo");
+      } finally {
+        await adapter.dispose();
+      }
+    }
+  }, 60_000);
 });

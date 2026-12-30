@@ -114,6 +114,10 @@ export function isAgentBrowserRefTarget(target: string | undefined): boolean {
   return typeof target === "string" && /^@e\d+$/i.test(target.trim());
 }
 
+export function normalizeAgentBrowserRef(ref: string): string {
+  return ref.trim().toLowerCase();
+}
+
 export function isHotEligibleCssSelector(selector: string | undefined): boolean {
   if (typeof selector !== "string") return false;
   const trimmed = selector.trim();
@@ -131,6 +135,67 @@ export function isHotEligibleCssSelector(selector: string | undefined): boolean 
     return false;
   }
   return true;
+}
+
+/**
+ * Returns true when `selector` can be resolved directly over the CDP hot channel:
+ * pure CSS selectors plus `css=...`, `role=...`, and `text=...` locators supported
+ * by `buildBrowserLocatorHelpersJs()`. Excludes `@eN` refs, `xpath=`, and Playwright pseudos.
+ */
+export function isHotEligibleLocator(selector: string | undefined): boolean {
+  if (typeof selector !== "string") return false;
+  const trimmed = selector.trim();
+  if (!trimmed || trimmed.startsWith("-")) return false;
+  if (isAgentBrowserRefTarget(trimmed)) return false;
+  if (PLAYWRIGHT_PSEUDO_RE.test(trimmed)) return false;
+  if (/^css=/i.test(trimmed)) {
+    return trimmed.slice(4).trim().length > 0;
+  }
+  if (/^role=[a-z0-9_-]+(?:\[name=(?:"[^"]*"|'[^']*')\])?$/i.test(trimmed)) {
+    return true;
+  }
+  if (/^text=/i.test(trimmed)) {
+    return trimmed.slice(5).trim().length > 0;
+  }
+  return isHotEligibleCssSelector(trimmed);
+}
+
+export const CDP_INLINE_SCREENSHOT_BUDGET_BYTES = 512 * 1024;
+export const CDP_MAX_SCREENSHOT_BYTES = 4 * 1024 * 1024;
+
+export interface CdpScreenshotCrop {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface CdpCaptureScreenshotOptions {
+  format?: "jpeg" | "png";
+  quality?: number;
+  maxWidth?: number;
+  fullPage?: boolean;
+  crop?: CdpScreenshotCrop;
+  /** When true (default), progressively steps down width/quality so payload fits <= 512 KiB. */
+  compactToInlineBudget?: boolean;
+  signal?: AbortSignal;
+  timeoutMs?: number;
+}
+
+export interface CdpCaptureScreenshotResult {
+  mimeType: "image/jpeg" | "image/png";
+  base64: string;
+  byteSize: number;
+  compacted: boolean;
+  attempts: number;
+}
+
+export interface CdpPostActionObservation {
+  url: string;
+  title: string;
+  interactiveCount?: number;
+  activeElement?: string;
+  dialogOpen?: boolean;
 }
 
 function makeAbortError(reason?: unknown): Error {
@@ -648,6 +713,7 @@ export class CdpBrowserConnection {
   private readonly sessionToTarget = new Map<string, string>();
   private readonly attachInFlight = new Map<string, Promise<string>>();
   private readonly openDialogs = new Map<string, CdpOpenDialogInfo>();
+  private readonly refBackendNodes = new Map<string, Map<string, number>>();
   private readonly eventWaiters = new Set<SessionEventWaiter>();
 
   private constructor(
@@ -750,12 +816,55 @@ export class CdpBrowserConnection {
     return this.openDialogs.get(sessionId) ?? null;
   }
 
+  public getSessionIdForTarget(targetId: string): string | undefined {
+    return this.targetToSession.get(targetId);
+  }
+
+  public setRefBackendNodes(sessionId: string, entries: ReadonlyMap<string, number>): void {
+    const next = new Map<string, number>();
+    for (const [ref, nodeId] of entries) {
+      if (isAgentBrowserRefTarget(ref) && Number.isInteger(nodeId) && nodeId > 0) {
+        next.set(normalizeAgentBrowserRef(ref), nodeId);
+      }
+    }
+    if (next.size > 0) {
+      this.refBackendNodes.set(sessionId, next);
+    } else {
+      this.refBackendNodes.delete(sessionId);
+    }
+  }
+
+  public getRefBackendNodeId(sessionId: string, ref: string): number | undefined {
+    if (!isAgentBrowserRefTarget(ref)) return undefined;
+    return this.refBackendNodes.get(sessionId)?.get(normalizeAgentBrowserRef(ref));
+  }
+
+  public hasCachedRefForTarget(targetId: string, ref: string): boolean {
+    const sid = this.targetToSession.get(targetId);
+    if (!sid) return false;
+    return this.getRefBackendNodeId(sid, ref) !== undefined;
+  }
+
+  public deleteRefBackendNode(sessionId: string, ref: string): void {
+    const map = this.refBackendNodes.get(sessionId);
+    if (!map) return;
+    map.delete(normalizeAgentBrowserRef(ref));
+    if (map.size === 0) {
+      this.refBackendNodes.delete(sessionId);
+    }
+  }
+
+  public clearRefCache(sessionId: string): void {
+    this.refBackendNodes.delete(sessionId);
+  }
+
   public invalidateTarget(targetId: string): void {
     const sid = this.targetToSession.get(targetId);
     this.targetToSession.delete(targetId);
     if (sid) {
       this.sessionToTarget.delete(sid);
       this.openDialogs.delete(sid);
+      this.refBackendNodes.delete(sid);
     }
   }
 
@@ -1014,6 +1123,11 @@ export class CdpBrowserConnection {
         });
       } else if (msg.method === "Page.javascriptDialogClosed" && msg.sessionId) {
         this.openDialogs.delete(msg.sessionId);
+      } else if (msg.method === "Page.frameNavigated" && msg.sessionId) {
+        const frame = params.frame as { parentId?: unknown } | undefined;
+        if (!frame || frame.parentId === undefined) {
+          this.refBackendNodes.delete(msg.sessionId);
+        }
       }
 
       if (msg.sessionId && this.eventWaiters.size > 0) {
@@ -1033,6 +1147,7 @@ export class CdpBrowserConnection {
       this.targetToSession.delete(targetId);
     }
     this.openDialogs.delete(sessionId);
+    this.refBackendNodes.delete(sessionId);
 
     const err = new CdpFallbackError(`CDP target session detached (${sessionId})`);
     for (const [id, pending] of [...this.pending.entries()]) {
@@ -1061,6 +1176,7 @@ export class CdpBrowserConnection {
     this.sessionToTarget.clear();
     this.attachInFlight.clear();
     this.openDialogs.clear();
+    this.refBackendNodes.clear();
 
     for (const [id, pending] of [...this.pending.entries()]) {
       clearTimeout(pending.timer);
@@ -1426,6 +1542,7 @@ export class BrowserCdpHotChannelPool {
     if (navRes?.loaderId) {
       await navWaiter;
     }
+    conn.clearRefCache(sessionId);
   }
 
   public async navigateHistory(
@@ -1463,6 +1580,7 @@ export class BrowserCdpHotChannelPool {
       { sessionId, signal: opts.signal, timeoutMs: opts.timeoutMs },
     );
     await navWaiter;
+    conn.clearRefCache(sessionId);
   }
 
   public async reload(
@@ -1482,6 +1600,7 @@ export class BrowserCdpHotChannelPool {
 
     await conn.send("Page.reload", {}, { sessionId, signal: opts.signal, timeoutMs: opts.timeoutMs });
     await navWaiter;
+    conn.clearRefCache(sessionId);
   }
 
   public async pointerAction(
@@ -2252,5 +2371,748 @@ export class BrowserCdpHotChannelPool {
       { sessionId, signal: opts.signal, timeoutMs: opts.timeoutMs },
     );
     return { open: false, dialog: null };
+  }
+
+  // ---------- @eN Ref Cache (AX/DOM backendDOMNodeId) & Stale-Node Fallback ----------
+
+  /**
+   * Parses `[ref=eN]` entries from an interactive accessibility snapshot and pairs them with
+   * CDP `Accessibility.getFullAXTree` `backendDOMNodeId`s so subsequent `@eN` clicks/fills/selects
+   * execute directly over the CDP hot channel with zero CLI spawns.
+   */
+  public async cacheRefsFromSnapshotText(
+    conn: CdpBrowserConnection,
+    sessionId: string,
+    snapshotText: string,
+    opts: { signal?: AbortSignal; timeoutMs?: number } = {},
+  ): Promise<number> {
+    if (!snapshotText) return 0;
+    const parsedRefs: Array<{ ref: string; role: string; name: string }> = [];
+    const lineRe = /^\s*[-+~]?\s*-\s+([a-zA-Z0-9_-]+)(?:\s+"((?:\\.|[^"\\])*)")?[^\n]*\[ref=(e\d+)\]/gm;
+    let m: RegExpExecArray | null;
+    while ((m = lineRe.exec(snapshotText)) !== null) {
+      const role = (m[1] ?? "").trim().toLowerCase();
+      const rawName = (m[2] ?? "").replace(/\\"/g, '"').replace(/\\\\/g, "\\").trim().toLowerCase();
+      const refId = `@${(m[3] ?? "").trim().toLowerCase()}`;
+      if (role && isAgentBrowserRefTarget(refId)) {
+        parsedRefs.push({ ref: refId, role, name: rawName });
+      }
+    }
+    if (parsedRefs.length === 0) return 0;
+
+    let axRes: {
+      nodes?: Array<{
+        ignored?: boolean;
+        role?: { value?: unknown };
+        name?: { value?: unknown };
+        backendDOMNodeId?: unknown;
+      }>;
+    };
+    try {
+      axRes = (await conn.send(
+        "Accessibility.getFullAXTree",
+        {},
+        { sessionId, signal: opts.signal, timeoutMs: Math.min(opts.timeoutMs ?? 3_000, 3_000) },
+      )) as typeof axRes;
+    } catch {
+      return 0;
+    }
+
+    const axNodes = Array.isArray(axRes?.nodes) ? axRes.nodes : [];
+    if (axNodes.length === 0) return 0;
+
+    // Group candidate backendDOMNodeIds by (role, normalizedName) in document order
+    const byRoleAndName = new Map<string, number[]>();
+    const byRoleOnly = new Map<string, number[]>();
+    for (const node of axNodes) {
+      if (node.ignored) continue;
+      const backendNodeId =
+        typeof node.backendDOMNodeId === "number" &&
+        Number.isInteger(node.backendDOMNodeId) &&
+        node.backendDOMNodeId > 0
+          ? node.backendDOMNodeId
+          : 0;
+      if (!backendNodeId) continue;
+      const role =
+        typeof node.role?.value === "string" ? node.role.value.trim().toLowerCase() : "";
+      if (!role || role === "none" || role === "generic" || role === "inlinetextbox" || role === "statictext") {
+        continue;
+      }
+      const name =
+        typeof node.name?.value === "string"
+          ? node.name.value.replace(/\s+/g, " ").trim().toLowerCase()
+          : "";
+      const key = `${role}\u0000${name}`;
+      let list = byRoleAndName.get(key);
+      if (!list) {
+        list = [];
+        byRoleAndName.set(key, list);
+      }
+      list.push(backendNodeId);
+
+      let roleList = byRoleOnly.get(role);
+      if (!roleList) {
+        roleList = [];
+        byRoleOnly.set(role, roleList);
+      }
+      roleList.push(backendNodeId);
+    }
+
+    const consumedByKey = new Map<string, number>();
+    const consumedNodes = new Set<number>();
+    const mapped = new Map<string, number>();
+
+    for (const entry of parsedRefs) {
+      const key = `${entry.role}\u0000${entry.name}`;
+      const exactList = byRoleAndName.get(key);
+      if (exactList && exactList.length > 0) {
+        const startIdx = consumedByKey.get(key) ?? 0;
+        for (let idx = startIdx; idx < exactList.length; idx += 1) {
+          const nid = exactList[idx]!;
+          if (!consumedNodes.has(nid)) {
+            mapped.set(entry.ref, nid);
+            consumedNodes.add(nid);
+            consumedByKey.set(key, idx + 1);
+            break;
+          }
+        }
+        continue;
+      }
+      if (!entry.name) {
+        const roleList = byRoleOnly.get(entry.role);
+        if (roleList) {
+          const nid = roleList.find((id) => !consumedNodes.has(id));
+          if (nid !== undefined) {
+            mapped.set(entry.ref, nid);
+            consumedNodes.add(nid);
+          }
+        }
+      }
+    }
+
+    if (mapped.size > 0) {
+      conn.setRefBackendNodes(sessionId, mapped);
+    }
+    return mapped.size;
+  }
+
+  private async resolveRefRemoteObject(
+    conn: CdpBrowserConnection,
+    sessionId: string,
+    ref: string,
+    opts: { signal?: AbortSignal; timeoutMs?: number } = {},
+  ): Promise<string> {
+    const backendNodeId = conn.getRefBackendNodeId(sessionId, ref);
+    if (backendNodeId === undefined) {
+      throw new CdpFallbackError(`Uncached @eN ref "${ref}" requires CLI fallback`);
+    }
+    try {
+      const res = (await conn.send(
+        "DOM.resolveNode",
+        { backendNodeId },
+        { sessionId, signal: opts.signal, timeoutMs: opts.timeoutMs },
+      )) as { object?: { objectId?: unknown } };
+      const objectId = typeof res?.object?.objectId === "string" ? res.object.objectId : "";
+      if (!objectId) {
+        conn.deleteRefBackendNode(sessionId, ref);
+        throw new CdpFallbackError(`Stale @eN ref "${ref}" (no remote objectId)`);
+      }
+      return objectId;
+    } catch (err) {
+      if (err instanceof CdpFallbackError || (err instanceof Error && err.name === "AbortError")) {
+        throw err;
+      }
+      conn.deleteRefBackendNode(sessionId, ref);
+      throw new CdpFallbackError(
+        `Stale @eN ref "${ref}" could not be resolved: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
+
+  private async callOnRefNode<T>(
+    conn: CdpBrowserConnection,
+    sessionId: string,
+    ref: string,
+    functionDeclaration: string,
+    args: unknown[] = [],
+    opts: { signal?: AbortSignal; timeoutMs?: number } = {},
+  ): Promise<T> {
+    const objectId = await this.resolveRefRemoteObject(conn, sessionId, ref, opts);
+    try {
+      const res = (await conn.send(
+        "Runtime.callFunctionOn",
+        {
+          objectId,
+          functionDeclaration,
+          arguments: args.map((value) => ({ value })),
+          returnByValue: true,
+          awaitPromise: false,
+        },
+        { sessionId, signal: opts.signal, timeoutMs: opts.timeoutMs },
+      )) as {
+        result?: { value?: unknown };
+        exceptionDetails?: { text?: string; exception?: { description?: string } };
+      };
+      if (res?.exceptionDetails) {
+        conn.deleteRefBackendNode(sessionId, ref);
+        throw new CdpFallbackError(
+          res.exceptionDetails.exception?.description ||
+            res.exceptionDetails.text ||
+            `Stale @eN ref "${ref}" call failed`,
+        );
+      }
+      return res?.result?.value as T;
+    } catch (err) {
+      if (err instanceof CdpFallbackError || (err instanceof Error && err.name === "AbortError")) {
+        throw err;
+      }
+      conn.deleteRefBackendNode(sessionId, ref);
+      throw new CdpFallbackError(
+        `Stale @eN ref "${ref}" invocation failed: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    } finally {
+      void conn
+        .send("Runtime.releaseObject", { objectId }, { sessionId, timeoutMs: 1_500 })
+        .catch(() => undefined);
+    }
+  }
+
+  public async pointerActionByRef(
+    conn: CdpBrowserConnection,
+    sessionId: string,
+    ref: string,
+    kind: "click" | "dblclick" | "hover",
+    opts: { signal?: AbortSignal; timeoutMs?: number } = {},
+  ): Promise<CdpPointerActionResult> {
+    const box = await this.callOnRefNode<{
+      ok: boolean;
+      stale?: boolean;
+      x?: number;
+      y?: number;
+      stableLocators?: string[];
+      tagName?: string;
+      reason?: string;
+    }>(
+      conn,
+      sessionId,
+      ref,
+      `function() {
+        const el = this;
+        if (!el || el.nodeType !== 1 || !el.isConnected) {
+          return { ok: false, stale: true, reason: "Detached element" };
+        }
+        if (typeof el.scrollIntoView === "function") {
+          el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
+        }
+        const rect = el.getBoundingClientRect();
+        if (rect.width <= 0 || rect.height <= 0) {
+          return { ok: false, stale: true, reason: "Element is not visible (zero bounding box)" };
+        }
+        ${buildInlineSingleElLocatorExtractorJs()}
+        return {
+          ok: true,
+          x: rect.left + rect.width / 2,
+          y: rect.top + rect.height / 2,
+          stableLocators: __stable(el),
+          tagName: (el.tagName || "").toLowerCase(),
+        };
+      }`,
+      [],
+      opts,
+    );
+
+    if (!box?.ok || typeof box.x !== "number" || typeof box.y !== "number") {
+      conn.deleteRefBackendNode(sessionId, ref);
+      throw new CdpFallbackError(`${box?.reason || "Stale ref"}: ${ref}`);
+    }
+
+    const cmdOpts = { sessionId, signal: opts.signal, timeoutMs: opts.timeoutMs };
+    await conn.send(
+      "Input.dispatchMouseEvent",
+      { type: "mouseMoved", x: box.x, y: box.y, button: "none", buttons: 0 },
+      cmdOpts,
+    );
+    if (kind === "hover") {
+      return { matchedLocator: ref, stableLocators: box.stableLocators, tagName: box.tagName };
+    }
+    const clicks = kind === "dblclick" ? 2 : 1;
+    for (let clickCount = 1; clickCount <= clicks; clickCount += 1) {
+      await conn.send(
+        "Input.dispatchMouseEvent",
+        { type: "mousePressed", x: box.x, y: box.y, button: "left", buttons: 1, clickCount },
+        cmdOpts,
+      );
+      await conn.send(
+        "Input.dispatchMouseEvent",
+        { type: "mouseReleased", x: box.x, y: box.y, button: "left", buttons: 0, clickCount },
+        cmdOpts,
+      );
+    }
+    return { matchedLocator: ref, stableLocators: box.stableLocators, tagName: box.tagName };
+  }
+
+  public async fillByRef(
+    conn: CdpBrowserConnection,
+    sessionId: string,
+    ref: string,
+    value: string,
+    opts: { signal?: AbortSignal; timeoutMs?: number } = {},
+  ): Promise<CdpFillActionResult> {
+    const res = await this.callOnRefNode<{
+      ok: boolean;
+      stale?: boolean;
+      reason?: string;
+      stableLocators?: string[];
+      isPasswordInput?: boolean;
+      inputNameHint?: string;
+    }>(
+      conn,
+      sessionId,
+      ref,
+      `function(nextVal) {
+        const el = this;
+        if (!el || el.nodeType !== 1 || !el.isConnected) {
+          return { ok: false, stale: true, reason: "Detached element" };
+        }
+        if (typeof el.focus === "function") el.focus();
+        const tag = (el.tagName || "").toLowerCase();
+        ${buildInlineSingleElLocatorExtractorJs()}
+        const isPasswordInput = __isPw(el);
+        const inputNameHint = (el.getAttribute && (el.getAttribute("name") || el.getAttribute("id") || el.getAttribute("aria-label"))) || "";
+        const stableLocators = __stable(el);
+        if (tag === "input" || tag === "textarea") {
+          const proto = tag === "textarea" ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+          const desc = Object.getOwnPropertyDescriptor(proto, "value");
+          if (desc && typeof desc.set === "function") {
+            desc.set.call(el, nextVal);
+          } else {
+            el.value = nextVal;
+          }
+          el.dispatchEvent(new Event("input", { bubbles: true }));
+          el.dispatchEvent(new Event("change", { bubbles: true }));
+          return { ok: true, stableLocators, isPasswordInput, inputNameHint };
+        }
+        if (el.isContentEditable) {
+          el.textContent = nextVal;
+          el.dispatchEvent(new Event("input", { bubbles: true }));
+          el.dispatchEvent(new Event("change", { bubbles: true }));
+          return { ok: true, stableLocators, isPasswordInput, inputNameHint };
+        }
+        return { ok: false, reason: "Target element is not fillable" };
+      }`,
+      [value],
+      opts,
+    );
+    if (!res?.ok) {
+      if (res?.stale) {
+        conn.deleteRefBackendNode(sessionId, ref);
+        throw new CdpFallbackError(`${res.reason || "Stale ref"}: ${ref}`);
+      }
+      throw new Error(`${res?.reason || "Fill failed"}: ${ref}`);
+    }
+    return {
+      matchedLocator: ref,
+      stableLocators: res.stableLocators,
+      isPasswordInput: res.isPasswordInput,
+      inputNameHint: res.inputNameHint,
+    };
+  }
+
+  public async selectByRef(
+    conn: CdpBrowserConnection,
+    sessionId: string,
+    ref: string,
+    value: string,
+    by: "value" | "label",
+    opts: { signal?: AbortSignal; timeoutMs?: number } = {},
+  ): Promise<CdpSelectActionResult> {
+    const res = await this.callOnRefNode<{
+      ok: boolean;
+      stale?: boolean;
+      reason?: string;
+      stableLocators?: string[];
+    }>(
+      conn,
+      sessionId,
+      ref,
+      `function(targetVal, by) {
+        const el = this;
+        if (!el || el.nodeType !== 1 || !el.isConnected) {
+          return { ok: false, stale: true, reason: "Detached element" };
+        }
+        if ((el.tagName || "").toLowerCase() !== "select") {
+          return { ok: false, reason: "Select element not found" };
+        }
+        const options = Array.from(el.options || []);
+        const match = options.find((opt) =>
+          by === "label"
+            ? opt.label === targetVal || (opt.textContent || "").trim() === targetVal
+            : opt.value === targetVal,
+        );
+        if (!match) return { ok: false, reason: "Option not found" };
+        el.value = match.value;
+        match.selected = true;
+        el.dispatchEvent(new Event("input", { bubbles: true }));
+        el.dispatchEvent(new Event("change", { bubbles: true }));
+        ${buildInlineSingleElLocatorExtractorJs()}
+        return { ok: true, stableLocators: __stable(el) };
+      }`,
+      [value, by],
+      opts,
+    );
+    if (!res?.ok) {
+      if (res?.stale) {
+        conn.deleteRefBackendNode(sessionId, ref);
+        throw new CdpFallbackError(`${res.reason || "Stale ref"}: ${ref}`);
+      }
+      throw new Error(`${res?.reason || "Select failed"}: ${ref}`);
+    }
+    return { matchedLocator: ref, stableLocators: res.stableLocators };
+  }
+
+  public async getTextByRef(
+    conn: CdpBrowserConnection,
+    sessionId: string,
+    ref: string,
+    opts: { signal?: AbortSignal; timeoutMs?: number } = {},
+  ): Promise<string> {
+    const res = await this.callOnRefNode<{ found: boolean; stale?: boolean; text?: string }>(
+      conn,
+      sessionId,
+      ref,
+      `function() {
+        const el = this;
+        if (!el || el.nodeType !== 1 || !el.isConnected) {
+          return { found: false, stale: true };
+        }
+        return { found: true, text: String(el.innerText ?? el.textContent ?? "").trim() };
+      }`,
+      [],
+      opts,
+    );
+    if (!res?.found) {
+      conn.deleteRefBackendNode(sessionId, ref);
+      throw new CdpFallbackError(`Stale @eN ref "${ref}"`);
+    }
+    return res.text ?? "";
+  }
+
+  public async scrollByRef(
+    conn: CdpBrowserConnection,
+    sessionId: string,
+    ref: string,
+    direction?: { direction: "up" | "down" | "left" | "right"; amount: number },
+    opts: { signal?: AbortSignal; timeoutMs?: number } = {},
+  ): Promise<void> {
+    const dx =
+      direction?.direction === "left"
+        ? -direction.amount
+        : direction?.direction === "right"
+          ? direction.amount
+          : 0;
+    const dy =
+      direction?.direction === "up"
+        ? -direction.amount
+        : direction?.direction === "down"
+          ? direction.amount
+          : 0;
+    const res = await this.callOnRefNode<{ ok: boolean; stale?: boolean }>(
+      conn,
+      sessionId,
+      ref,
+      `function(hasDir, dx, dy) {
+        const el = this;
+        if (!el || el.nodeType !== 1 || !el.isConnected) {
+          return { ok: false, stale: true };
+        }
+        if (hasDir) {
+          el.scrollBy(dx, dy);
+        } else if (typeof el.scrollIntoView === "function") {
+          el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
+        }
+        return { ok: true };
+      }`,
+      [Boolean(direction), dx, dy],
+      opts,
+    );
+    if (!res?.ok) {
+      conn.deleteRefBackendNode(sessionId, ref);
+      throw new CdpFallbackError(`Stale @eN ref "${ref}"`);
+    }
+  }
+
+  // ---------- Lightweight Post-Action Observe & Direct CDP Screenshot/Crop/512KB Compaction ----------
+
+  public async observePostAction(
+    conn: CdpBrowserConnection,
+    sessionId: string,
+    targetId: string,
+    opts: { signal?: AbortSignal; timeoutMs?: number } = {},
+  ): Promise<CdpPostActionObservation> {
+    const obsTimeout = Math.min(opts.timeoutMs ?? 2_000, 2_000);
+    let url = "";
+    let title = "";
+    let interactiveCount: number | undefined;
+    let activeElement: string | undefined;
+
+    try {
+      const info = await this.evaluateValue<{
+        url?: string;
+        title?: string;
+        interactiveCount?: number;
+        activeElement?: string;
+      }>(
+        conn,
+        sessionId,
+        `(() => {
+          const ae = document.activeElement;
+          let activeDesc = "";
+          if (ae && ae !== document.body && ae !== document.documentElement) {
+            const tag = (ae.tagName || "").toLowerCase();
+            const id = ae.id ? "#" + ae.id : "";
+            const name = (ae.getAttribute && (ae.getAttribute("aria-label") || ae.getAttribute("name"))) || "";
+            activeDesc = tag + id + (name ? ' "' + String(name).slice(0, 48) + '"' : "");
+          }
+          const interactive = document.querySelectorAll("a[href], button, input, select, textarea, [role='button'], [role='link'], [role='textbox']").length;
+          return {
+            url: String(window.location.href || ""),
+            title: String(document.title || "").trim().slice(0, 160),
+            interactiveCount: interactive,
+            activeElement: activeDesc || undefined,
+          };
+        })()`,
+        { signal: opts.signal, timeoutMs: obsTimeout },
+      );
+      if (info && typeof info === "object") {
+        if (typeof info.url === "string") url = info.url;
+        if (typeof info.title === "string") title = info.title;
+        if (typeof info.interactiveCount === "number") interactiveCount = info.interactiveCount;
+        if (typeof info.activeElement === "string" && info.activeElement) {
+          activeElement = info.activeElement;
+        }
+      }
+    } catch {
+      // Fallback to getUrl below
+    }
+
+    if (!url) {
+      url = await this.getUrl(conn, sessionId, targetId, {
+        signal: opts.signal,
+        timeoutMs: obsTimeout,
+      }).catch(() => "");
+    }
+
+    const openDialog = conn.getOpenDialog(sessionId);
+    return {
+      url,
+      title,
+      ...(interactiveCount !== undefined ? { interactiveCount } : {}),
+      ...(activeElement ? { activeElement } : {}),
+      ...(openDialog ? { dialogOpen: true } : {}),
+    };
+  }
+
+  public async captureScreenshot(
+    conn: CdpBrowserConnection,
+    sessionId: string,
+    opts: CdpCaptureScreenshotOptions = {},
+  ): Promise<CdpCaptureScreenshotResult> {
+    const requestedFormat: "jpeg" | "png" = opts.format ?? "jpeg";
+    const requestedQuality = Math.max(10, Math.min(100, Math.trunc(opts.quality ?? 75)));
+    const requestedMaxWidth = Math.max(160, Math.min(4096, Math.trunc(opts.maxWidth ?? 1280)));
+    const compactToInlineBudget = opts.compactToInlineBudget !== false;
+    const cmdOpts = { sessionId, signal: opts.signal, timeoutMs: opts.timeoutMs ?? 15_000 };
+
+    // Resolve viewport / document geometry so we can honor crop, fullPage, and maxWidth scaling
+    let viewportWidth = 1280;
+    let viewportHeight = 800;
+    let scrollX = 0;
+    let scrollY = 0;
+    let contentWidth = 1280;
+    let contentHeight = 800;
+
+    try {
+      const metrics = (await conn.send("Page.getLayoutMetrics", {}, cmdOpts)) as {
+        cssVisualViewport?: { clientWidth?: number; clientHeight?: number; pageX?: number; pageY?: number };
+        visualViewport?: { clientWidth?: number; clientHeight?: number; pageX?: number; pageY?: number };
+        cssContentSize?: { width?: number; height?: number };
+        contentSize?: { width?: number; height?: number };
+      };
+      const vp = metrics?.cssVisualViewport ?? metrics?.visualViewport;
+      const cs = metrics?.cssContentSize ?? metrics?.contentSize;
+      if (vp && typeof vp.clientWidth === "number" && vp.clientWidth > 0) {
+        viewportWidth = vp.clientWidth;
+      }
+      if (vp && typeof vp.clientHeight === "number" && vp.clientHeight > 0) {
+        viewportHeight = vp.clientHeight;
+      }
+      if (vp && typeof vp.pageX === "number" && Number.isFinite(vp.pageX)) {
+        scrollX = Math.max(0, vp.pageX);
+      }
+      if (vp && typeof vp.pageY === "number" && Number.isFinite(vp.pageY)) {
+        scrollY = Math.max(0, vp.pageY);
+      }
+      if (cs && typeof cs.width === "number" && cs.width > 0) {
+        contentWidth = cs.width;
+      } else {
+        contentWidth = viewportWidth;
+      }
+      if (cs && typeof cs.height === "number" && cs.height > 0) {
+        contentHeight = cs.height;
+      } else {
+        contentHeight = viewportHeight;
+      }
+    } catch {
+      // Best-effort fallback to Runtime.evaluate for environments without Page.getLayoutMetrics
+      try {
+        const dims = await this.evaluateValue<{
+          vw?: number;
+          vh?: number;
+          sx?: number;
+          sy?: number;
+          cw?: number;
+          ch?: number;
+        }>(
+          conn,
+          sessionId,
+          `({ vw: window.innerWidth || 1280, vh: window.innerHeight || 800, sx: window.scrollX || 0, sy: window.scrollY || 0, cw: Math.max(document.documentElement?.scrollWidth || 0, window.innerWidth || 1280), ch: Math.max(document.documentElement?.scrollHeight || 0, window.innerHeight || 800) })`,
+          cmdOpts,
+        );
+        if (dims && typeof dims === "object") {
+          if (typeof dims.vw === "number" && dims.vw > 0) viewportWidth = dims.vw;
+          if (typeof dims.vh === "number" && dims.vh > 0) viewportHeight = dims.vh;
+          if (typeof dims.sx === "number" && dims.sx >= 0) scrollX = dims.sx;
+          if (typeof dims.sy === "number" && dims.sy >= 0) scrollY = dims.sy;
+          if (typeof dims.cw === "number" && dims.cw > 0) contentWidth = dims.cw;
+          if (typeof dims.ch === "number" && dims.ch > 0) contentHeight = dims.ch;
+        }
+      } catch {
+        // Keep safe defaults
+      }
+    }
+
+    const baseRegion = opts.crop
+      ? {
+          x: Math.max(0, opts.crop.x),
+          y: Math.max(0, opts.crop.y),
+          width: Math.max(1, opts.crop.width),
+          height: Math.max(1, opts.crop.height),
+        }
+      : opts.fullPage
+        ? {
+            x: 0,
+            y: 0,
+            width: Math.max(1, contentWidth),
+            height: Math.max(1, contentHeight),
+          }
+        : {
+            x: scrollX,
+            y: scrollY,
+            width: Math.max(1, viewportWidth),
+            height: Math.max(1, viewportHeight),
+          };
+
+    const runCapture = async (
+      format: "jpeg" | "png",
+      quality: number,
+      maxWidth: number,
+    ): Promise<{ base64: string; byteSize: number; mimeType: "image/jpeg" | "image/png" }> => {
+      const scale =
+        baseRegion.width > maxWidth ? Math.max(0.1, Number((maxWidth / baseRegion.width).toFixed(4))) : 1;
+      const needsClip = Boolean(opts.crop) || Boolean(opts.fullPage) || scale < 1;
+      const cdpParams: Record<string, unknown> = {
+        format,
+        ...(format === "jpeg" ? { quality } : {}),
+        ...(needsClip
+          ? {
+              clip: {
+                x: baseRegion.x,
+                y: baseRegion.y,
+                width: baseRegion.width,
+                height: baseRegion.height,
+                scale,
+              },
+            }
+          : {}),
+        ...(opts.fullPage || opts.crop ? { captureBeyondViewport: true } : {}),
+      };
+      const res = (await conn.send("Page.captureScreenshot", cdpParams, cmdOpts)) as {
+        data?: unknown;
+      };
+      const base64 = typeof res?.data === "string" ? res.data.trim() : "";
+      if (!base64) {
+        throw new CdpFallbackError("CDP Page.captureScreenshot returned empty image data");
+      }
+      const byteSize = Buffer.byteLength(base64, "base64");
+      return {
+        base64,
+        byteSize,
+        mimeType: format === "png" ? "image/png" : "image/jpeg",
+      };
+    };
+
+    let attempts = 1;
+    let best = await runCapture(requestedFormat, requestedQuality, requestedMaxWidth);
+    let compacted = false;
+
+    if (compactToInlineBudget && best.byteSize > CDP_INLINE_SCREENSHOT_BUDGET_BYTES) {
+      const rungs: Array<{ format: "jpeg"; maxWidth: number; quality: number }> = [
+        {
+          format: "jpeg",
+          maxWidth: Math.min(requestedMaxWidth, 1280),
+          quality: Math.min(requestedQuality, 75),
+        },
+        {
+          format: "jpeg",
+          maxWidth: Math.min(requestedMaxWidth, 960),
+          quality: Math.min(requestedQuality, 65),
+        },
+        {
+          format: "jpeg",
+          maxWidth: Math.min(requestedMaxWidth, 720),
+          quality: Math.min(requestedQuality, 55),
+        },
+        {
+          format: "jpeg",
+          maxWidth: Math.min(requestedMaxWidth, 560),
+          quality: Math.min(requestedQuality, 45),
+        },
+      ];
+
+      for (const rung of rungs) {
+        // Skip first rung if identical to the initial capture attempt
+        if (
+          attempts === 1 &&
+          requestedFormat === rung.format &&
+          requestedMaxWidth === rung.maxWidth &&
+          requestedQuality === rung.quality
+        ) {
+          continue;
+        }
+        attempts += 1;
+        const candidate = await runCapture(rung.format, rung.quality, rung.maxWidth);
+        if (candidate.byteSize < best.byteSize) {
+          best = candidate;
+          compacted = true;
+        }
+        if (best.byteSize <= CDP_INLINE_SCREENSHOT_BUDGET_BYTES) {
+          break;
+        }
+      }
+    }
+
+    if (best.byteSize > CDP_MAX_SCREENSHOT_BYTES) {
+      throw new Error(
+        `Browser screenshot size (${best.byteSize} bytes) exceeds 4 MiB limit`,
+      );
+    }
+
+    return {
+      mimeType: best.mimeType,
+      base64: best.base64,
+      byteSize: best.byteSize,
+      compacted,
+      attempts,
+    };
   }
 }

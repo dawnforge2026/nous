@@ -63,10 +63,22 @@ export type BrowserExtractSpec = z.infer<typeof BrowserExtractSpecSchema>;
 export const BrowserFinalObserveSchema = z.enum([
   "delta_snapshot",
   "snapshot",
+  "screenshot",
   "url",
   "none",
 ]);
 export type BrowserFinalObserve = z.infer<typeof BrowserFinalObserveSchema>;
+
+export const BrowserScreenshotFormatSchema = z.enum(["jpeg", "png"]);
+export type BrowserScreenshotFormat = z.infer<typeof BrowserScreenshotFormatSchema>;
+
+export const BrowserScreenshotCropSchema = z.object({
+  x: z.number().min(0),
+  y: z.number().min(0),
+  width: z.number().positive(),
+  height: z.number().positive(),
+});
+export type BrowserScreenshotCrop = z.infer<typeof BrowserScreenshotCropSchema>;
 
 export const BrowserPopupDescriptorSchema = z.object({
   targetId: z.string().min(1).optional(),
@@ -148,6 +160,10 @@ export const BrowserActionParamsSchema = z
     clear: z.boolean().optional(),
     fullPage: z.boolean().optional(),
     annotate: z.boolean().optional(),
+    format: BrowserScreenshotFormatSchema.optional(),
+    quality: z.number().int().min(10).max(100).optional(),
+    maxWidth: z.number().int().min(160).max(4096).optional(),
+    crop: BrowserScreenshotCropSchema.optional(),
     inlineImage: z.boolean().optional(),
     script: z.string().min(1).max(16_384).optional(),
     maxOps: z.number().int().min(1).max(80).optional(),

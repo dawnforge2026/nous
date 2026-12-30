@@ -66,6 +66,24 @@ const VALID_THINKING_LEVELS: readonly PiThinkingLevel[] = [
 
 const MAX_WRITE_DIFF_SNAPSHOT_BYTES = 512 * 1024;
 const MCP_CONNECT_WAIT_TIMEOUT_MS = 15_000;
+const MAX_CODEMODE_FORWARDED_IMAGES = 6;
+
+function imageBlockFingerprint(block: { data: string; mimeType: string }): string {
+  return `${block.mimeType}:${block.data.length}:${block.data.slice(0, 64)}:${block.data.slice(-64)}`;
+}
+
+function scrubForwardedBase64FromText(
+  text: string,
+  forwardedImages: readonly PiImageContent[],
+): string {
+  let out = text;
+  for (const img of forwardedImages) {
+    if (img.data.length >= 32 && out.includes(img.data)) {
+      out = out.split(img.data).join(`[image forwarded: ${img.mimeType}]`);
+    }
+  }
+  return out;
+}
 
 export type PiSessionModeId = "default" | "plan";
 
@@ -182,6 +200,7 @@ interface ManagedPiSession {
   activeClient: acp.AgentContext | null;
   preWriteSnapshots: Map<string, string | null>;
   toolArgsByCallId: Map<string, { toolName: string; args: Record<string, unknown> }>;
+  codemodePendingImages: Map<string, PiImageContent[]>;
   systemPromptText?: string;
   systemPromptMode?: "append" | "replace";
 }
@@ -914,6 +933,106 @@ export function createPiAcpServer(options: PiAcpServerOptions): {
         }
         return undefined;
       });
+
+      // Preserve native MCP `image` content blocks produced by nested CUA/MCP tool calls inside
+      // Pi `codemode` scripts so `pi-acp` maintains vision parity with `claude-acp`/`codex-acp`
+      // without requiring scripts to manually pass raw base64 to `image(block)`.
+      pi.on("tool_result", (event) => {
+        const managed = managedRef;
+        if (!managed) return undefined;
+
+        const parentId =
+          typeof event.parentToolCallId === "string" && event.parentToolCallId.length > 0
+            ? event.parentToolCallId
+            : undefined;
+
+        if (parentId) {
+          const images = (event.content ?? []).filter(
+            (b): b is PiImageContent =>
+              Boolean(
+                b &&
+                  typeof b === "object" &&
+                  b.type === "image" &&
+                  typeof b.data === "string" &&
+                  b.data.length > 0 &&
+                  typeof b.mimeType === "string" &&
+                  b.mimeType.length > 0,
+              ),
+          );
+          if (images.length > 0) {
+            let bucket = managed.codemodePendingImages.get(parentId);
+            if (!bucket) {
+              bucket = [];
+              managed.codemodePendingImages.set(parentId, bucket);
+            }
+            const seen = new Set(bucket.map(imageBlockFingerprint));
+            for (const img of images) {
+              if (bucket.length >= MAX_CODEMODE_FORWARDED_IMAGES) break;
+              const fp = imageBlockFingerprint(img);
+              if (seen.has(fp)) continue;
+              seen.add(fp);
+              bucket.push({ type: "image", data: img.data, mimeType: img.mimeType });
+            }
+          }
+          return undefined;
+        }
+
+        if (event.toolName === "codemode") {
+          const collected = managed.codemodePendingImages.get(event.toolCallId);
+          managed.codemodePendingImages.delete(event.toolCallId);
+          if (!collected || collected.length === 0) {
+            return undefined;
+          }
+          const existingContent = Array.isArray(event.content) ? event.content : [];
+          const existingFingerprints = new Set<string>();
+          for (const b of existingContent) {
+            if (
+              b &&
+              typeof b === "object" &&
+              b.type === "image" &&
+              typeof b.data === "string" &&
+              typeof b.mimeType === "string"
+            ) {
+              existingFingerprints.add(imageBlockFingerprint(b));
+            }
+          }
+          const missing = collected.filter(
+            (img) => !existingFingerprints.has(imageBlockFingerprint(img)),
+          );
+          const allImages = [
+            ...collected,
+            ...existingContent.filter(
+              (b): b is PiImageContent =>
+                Boolean(
+                  b &&
+                    typeof b === "object" &&
+                    b.type === "image" &&
+                    typeof b.data === "string" &&
+                    typeof b.mimeType === "string",
+                ),
+            ),
+          ];
+          let scrubbedAnyText = false;
+          const sanitizedExisting = existingContent.map((block) => {
+            if (block && typeof block === "object" && block.type === "text" && typeof block.text === "string") {
+              const cleaned = scrubForwardedBase64FromText(block.text, allImages);
+              if (cleaned !== block.text) {
+                scrubbedAnyText = true;
+                return { ...block, text: cleaned };
+              }
+            }
+            return block;
+          });
+          if (missing.length === 0 && !scrubbedAnyText) {
+            return undefined;
+          }
+          return {
+            content: [...sanitizedExisting, ...missing],
+          };
+        }
+
+        return undefined;
+      });
     };
 
     const mcpExtension = createMcpExtension({
@@ -1007,6 +1126,7 @@ export function createPiAcpServer(options: PiAcpServerOptions): {
       activeClient: null,
       preWriteSnapshots: new Map(),
       toolArgsByCallId: new Map(),
+      codemodePendingImages: new Map(),
       ...(params.systemPrompt?.text
         ? { systemPromptText: params.systemPrompt.text, systemPromptMode: params.systemPrompt.mode }
         : {}),
@@ -1105,6 +1225,7 @@ export function createPiAcpServer(options: PiAcpServerOptions): {
 
   async function disposeManagedSession(managed: ManagedPiSession): Promise<void> {
     sessions.delete(managed.sessionId);
+    managed.codemodePendingImages.clear();
     try {
       await managed.session.abort();
     } catch {
@@ -1797,6 +1918,7 @@ export function createPiAcpServer(options: PiAcpServerOptions): {
           managed.isPrompting = false;
           managed.activeTurnToken = null;
           managed.activeClient = null;
+          managed.codemodePendingImages.clear();
         }
       }
 

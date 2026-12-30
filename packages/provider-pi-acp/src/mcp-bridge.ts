@@ -15,6 +15,14 @@ export const DEFAULT_DEFERRED_DIRECT_MCP_TOOLS: readonly string[] = [
   "nous_knowledge_load_skill",
   "nous_ask_decision",
   "nous_knowledge_search",
+  "nous_mobile_script",
+  "nous_mobile_snapshot",
+  "nous_mobile_screenshot",
+  "nous_computer_script",
+  "nous_computer_screenshot",
+  "nous_browser_open",
+  "nous_browser_act",
+  "nous_browser_inspect",
 ];
 
 export const DEFAULT_CODEMODE_DIRECT_MCP_TOOLS: readonly string[] = [

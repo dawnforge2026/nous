@@ -20,7 +20,12 @@ import {
   BROWSER_TAKEOVER_REQUEST_INSTRUCTION,
 } from "../browser-takeover-helpers.js";
 import type { HubContext } from "../context.js";
-import { buildMcpImageToolResult } from "../controlled-tools.js";
+import {
+  buildMcpImageToolResult,
+  createMcpRichToolResult,
+  MCP_INLINE_IMAGE_MAX_BYTES,
+  type McpImageContentBlock,
+} from "../controlled-tools.js";
 import {
   BROWSER_SCREENSHOT_ARTIFACT_TTL_MS,
   MAX_LEASES_PER_SESSION,
@@ -267,7 +272,7 @@ export function registerBrowserCuaMcpTools(ctx: HubContext): void {
     {
       name: "nous_browser_act",
       description:
-        "Execute a structured browser action on a session-owned browser lease (defaults to the caller session's most recently used active lease), including sandboxed multi-step Code-Mode `action: 'script'` and controlled read-only `action: 'extract'`. Local file upload (`action: 'upload'`) escalates to Owner L2 approval.",
+        "Execute a structured browser action on a session-owned browser lease (defaults to the caller session's most recently used active lease). Prefer batching multi-step flows (fill + click + waitFor + extract + screenshot) in a single `action: 'script'` call instead of separate single-step turns. Local file upload (`action: 'upload'`) escalates to Owner L2 approval.",
       level: "L1",
       group: "browser",
       inputSchema: {
@@ -277,8 +282,17 @@ export function registerBrowserCuaMcpTools(ctx: HubContext): void {
             type: "string",
             description: "Optional lease ID (defaults to session's most recent active lease)",
           },
-          action: { type: "string", enum: [...BrowserActionNameSchema.options] },
-          target: { type: "string" },
+          action: {
+            type: "string",
+            enum: [...BrowserActionNameSchema.options],
+            description:
+              "Action to perform. For >=2 sequential steps (e.g. fill + click + wait + extract), prefer action='script' to complete in 1 turn over the loopback CDP hot channel.",
+          },
+          target: {
+            type: "string",
+            description:
+              "Target URL (for open) or selector: CSS, role=button[name=\"Save\"], text=\"Submit\", or @eN ref",
+          },
           value: { type: "string" },
           observe: { type: "boolean" },
           delta: { type: "boolean" },
@@ -302,17 +316,56 @@ export function registerBrowserCuaMcpTools(ctx: HubContext): void {
           clear: { type: "boolean" },
           fullPage: { type: "boolean" },
           annotate: { type: "boolean" },
+          format: {
+            type: "string",
+            enum: ["jpeg", "png"],
+            description: "Screenshot image format (default 'jpeg')",
+          },
+          quality: {
+            type: "integer",
+            minimum: 10,
+            maximum: 100,
+            description: "JPEG quality 10..100 (default 75)",
+          },
+          maxWidth: {
+            type: "integer",
+            minimum: 160,
+            maximum: 4096,
+            description: "Maximum screenshot width in pixels (default 1280)",
+          },
+          crop: {
+            type: "object",
+            description: "Optional CSS-pixel crop rectangle { x, y, width, height } for screenshot",
+            properties: {
+              x: { type: "number", minimum: 0 },
+              y: { type: "number", minimum: 0 },
+              width: { type: "number", exclusiveMinimum: 0 },
+              height: { type: "number", exclusiveMinimum: 0 },
+            },
+            required: ["x", "y", "width", "height"],
+          },
           inlineImage: {
             type: "boolean",
             description:
-              "Emit a native MCP image content block when action is 'screenshot' and bytes <= 512 KiB (default true)",
+              "Emit native MCP image content block(s) when action is 'screenshot' or script captures screenshots (default true, auto-compacted <= 512 KiB)",
           },
           script: {
             type: "string",
             minLength: 1,
             maxLength: 16_384,
-            description:
-              "Sandboxed JS async script body for action='script' using capability-only `page` and `log`",
+            description: [
+              "Sandboxed JS async script body (action='script') with `page` and `log(...)` (batch multi-step flows in 1 turn):",
+              "- Nav: page.open(url) [alias: goto], page.back(), page.forward(), page.reload(), page.url() [alias: getUrl]",
+              "- Interact: page.click(sel), page.dblclick(sel), page.hover(sel), page.fill(sel, val), page.insertText(val), page.press(key)",
+              "- Form/Scroll: page.select(sel, val, {by?}), page.scroll({direction,amount,selector?}|{target}), page.frame(sel), page.dialog(act,val?)",
+              "- Wait/Assert: page.waitFor({selector|text|url|load, state?, timeoutMs?}), page.exists(sel, ms?), page.assert(cond|spec, msg?), page.sleep(ms)",
+              "- Read/Visual: page.text(sel) [alias: getText], page.extract({selector,fields,limit?}), page.snapshot({delta?,selector?}), page.screenshot({fullPage?,crop?,maxWidth?,quality?,label?})",
+              "- Selectors: CSS, role=button[name=\"Save\"], text=\"Submit\", or @eN refs. Partial failures preserve logs, opsExecuted, and recovery state.",
+              "Example:",
+              "  await page.fill('#q', 'nous'); await page.click('role=button[name=\"Search\"]');",
+              "  await page.waitFor({ selector: 'tbody tr', timeoutMs: 5000 });",
+              "  return await page.extract({ selector: 'tbody tr', fields: ['text', 'href'], limit: 20 });",
+            ].join("\n"),
           },
           maxOps: {
             type: "integer",
@@ -322,8 +375,9 @@ export function registerBrowserCuaMcpTools(ctx: HubContext): void {
           },
           finalObserve: {
             type: "string",
-            enum: ["delta_snapshot", "snapshot", "url", "none"],
-            description: "Observation appended after action='script' completes (default 'delta_snapshot')",
+            enum: ["delta_snapshot", "snapshot", "screenshot", "url", "none"],
+            description:
+              "Observation appended after action='script' completes (default 'delta_snapshot'; 'screenshot' emits ArtifactRef + inline image)",
           },
           extract: {
             type: "object",
@@ -400,6 +454,10 @@ export function registerBrowserCuaMcpTools(ctx: HubContext): void {
         "clear",
         "fullPage",
         "annotate",
+        "format",
+        "quality",
+        "maxWidth",
+        "crop",
         "script",
         "maxOps",
         "finalObserve",
@@ -421,7 +479,9 @@ export function registerBrowserCuaMcpTools(ctx: HubContext): void {
         ...candidate,
         ...(args.inlineImage !== undefined ? { inlineImage: args.inlineImage } : {}),
       });
-      const { inlineImage, ...params } = parsedParams;
+      const { inlineImage, ...baseParams } = parsedParams;
+      const params =
+        args.inlineImage !== undefined ? { ...baseParams, inlineImage: args.inlineImage } : baseParams;
       if (params.action === "upload" && (!params.files || params.files.length === 0)) {
         throw new Error(
           "INVALID_ARGUMENT: `nous_browser_act` with action 'upload' requires non-empty `files`",
@@ -469,12 +529,77 @@ export function registerBrowserCuaMcpTools(ctx: HubContext): void {
       const materialized = ctx.services.browser.materializeBrowserActionResult(rawRes, {
         sessionId: toolCtx.sessionId,
       });
+
+      // Materialize any script keyframes (`page.screenshot()`) into ArtifactRefs (zero raw base64 in JSON)
+      const inlineImages: McpImageContentBlock[] = [];
+      const omittedNotes: string[] = [];
+      const rawKeyframes =
+        rawRes && typeof rawRes === "object" && !Array.isArray(rawRes) && Array.isArray(rawRes.keyframes)
+          ? (rawRes.keyframes as Array<{
+              base64?: unknown;
+              mimeType?: unknown;
+              byteSize?: unknown;
+              label?: unknown;
+              compacted?: unknown;
+            }>)
+          : undefined;
+
+      if (rawKeyframes && rawKeyframes.length > 0) {
+        const materializedKeyframes: Array<Record<string, unknown>> = [];
+        const effectiveBaseUrl = ctx.getBaseUrl();
+        for (const kf of rawKeyframes) {
+          if (!kf || typeof kf !== "object" || typeof kf.base64 !== "string" || kf.base64.length === 0) {
+            continue;
+          }
+          const mimeType =
+            typeof kf.mimeType === "string" && kf.mimeType.trim().length > 0
+              ? kf.mimeType.trim()
+              : "image/jpeg";
+          const buf = Buffer.from(kf.base64, "base64");
+          const stored = ctx.artifacts.put({
+            data: buf,
+            mimeType,
+            sessionId: toolCtx.sessionId,
+            ttlMs: BROWSER_SCREENSHOT_ARTIFACT_TTL_MS,
+          });
+          const token = ctx.artifacts.signToken(stored.id, BROWSER_SCREENSHOT_ARTIFACT_TTL_MS);
+          const ext = mimeType === "image/png" ? "png" : mimeType === "image/webp" ? "webp" : "jpg";
+          const ref: ArtifactRef = {
+            artifactId: stored.id,
+            mime: stored.mimeType,
+            byteSize: stored.byteSize,
+            sha256: stored.sha256,
+            filename: `browser-keyframe-${stored.id.slice(-8)}.${ext}`,
+            downloadUrl: `${effectiveBaseUrl}/api/v1/artifacts/${encodeURIComponent(stored.id)}?token=${encodeURIComponent(token)}`,
+          };
+          materializedKeyframes.push({
+            ...ref,
+            ...(typeof kf.label === "string" && kf.label ? { label: redactSecrets(kf.label) } : {}),
+            ...(kf.compacted === true ? { compacted: true } : {}),
+          });
+          if (inlineImage !== false) {
+            if (stored.byteSize <= MCP_INLINE_IMAGE_MAX_BYTES) {
+              inlineImages.push({
+                type: "image",
+                data: kf.base64,
+                mimeType,
+              });
+            } else {
+              omittedNotes.push(
+                `Keyframe (${stored.byteSize} bytes) exceeded ${MCP_INLINE_IMAGE_MAX_BYTES} byte inline limit`,
+              );
+            }
+          }
+        }
+        materialized.keyframes = materializedKeyframes;
+      }
+
       const rawShot =
         rawRes && typeof rawRes === "object" && !Array.isArray(rawRes)
           ? (rawRes.screenshot as { base64?: unknown; mimeType?: unknown } | undefined)
           : undefined;
       if (
-        params.action === "screenshot" &&
+        (params.action === "screenshot" || params.action === "script") &&
         rawShot &&
         typeof rawShot.base64 === "string" &&
         rawShot.base64.length > 0 &&
@@ -482,18 +607,42 @@ export function registerBrowserCuaMcpTools(ctx: HubContext): void {
         typeof materialized.artifact === "object"
       ) {
         const artifactRef = materialized.artifact as ArtifactRef;
-        return buildMcpImageToolResult(
-          materialized,
-          {
-            base64: rawShot.base64,
-            mimeType:
-              typeof rawShot.mimeType === "string" && rawShot.mimeType.trim().length > 0
-                ? rawShot.mimeType.trim()
-                : artifactRef.mime || "image/jpeg",
-            byteSize: artifactRef.byteSize,
-          },
-          { inlineImage },
-        );
+        if (inlineImages.length === 0) {
+          return buildMcpImageToolResult(
+            materialized,
+            {
+              base64: rawShot.base64,
+              mimeType:
+                typeof rawShot.mimeType === "string" && rawShot.mimeType.trim().length > 0
+                  ? rawShot.mimeType.trim()
+                  : artifactRef.mime || "image/jpeg",
+              byteSize: artifactRef.byteSize,
+            },
+            { inlineImage },
+          );
+        }
+        if (inlineImage !== false) {
+          if (artifactRef.byteSize <= MCP_INLINE_IMAGE_MAX_BYTES) {
+            inlineImages.push({
+              type: "image",
+              data: rawShot.base64,
+              mimeType:
+                typeof rawShot.mimeType === "string" && rawShot.mimeType.trim().length > 0
+                  ? rawShot.mimeType.trim()
+                  : artifactRef.mime || "image/jpeg",
+            });
+          } else {
+            omittedNotes.push(
+              `Final screenshot (${artifactRef.byteSize} bytes) exceeded ${MCP_INLINE_IMAGE_MAX_BYTES} byte inline limit`,
+            );
+          }
+        }
+      }
+      if (omittedNotes.length > 0) {
+        materialized.inlineImageNote = omittedNotes.join("; ");
+      }
+      if (inlineImages.length > 0) {
+        return createMcpRichToolResult(materialized, inlineImages);
       }
       return materialized;
     },
@@ -562,6 +711,34 @@ export function registerBrowserCuaMcpTools(ctx: HubContext): void {
           clear: { type: "boolean" },
           fullPage: { type: "boolean" },
           annotate: { type: "boolean" },
+          format: {
+            type: "string",
+            enum: ["jpeg", "png"],
+            description: "Screenshot image format (default 'jpeg')",
+          },
+          quality: {
+            type: "integer",
+            minimum: 10,
+            maximum: 100,
+            description: "JPEG quality 10..100 (default 75)",
+          },
+          maxWidth: {
+            type: "integer",
+            minimum: 160,
+            maximum: 4096,
+            description: "Maximum screenshot width in pixels (default 1280)",
+          },
+          crop: {
+            type: "object",
+            description: "Optional CSS-pixel crop rectangle { x, y, width, height } for screenshot",
+            properties: {
+              x: { type: "number", minimum: 0 },
+              y: { type: "number", minimum: 0 },
+              width: { type: "number", exclusiveMinimum: 0 },
+              height: { type: "number", exclusiveMinimum: 0 },
+            },
+            required: ["x", "y", "width", "height"],
+          },
           inlineImage: {
             type: "boolean",
             description:
@@ -625,9 +802,15 @@ export function registerBrowserCuaMcpTools(ctx: HubContext): void {
         ...(args.clear !== undefined ? { clear: args.clear } : {}),
         ...(args.fullPage !== undefined ? { fullPage: args.fullPage } : {}),
         ...(args.annotate !== undefined ? { annotate: args.annotate } : {}),
+        ...(args.format !== undefined ? { format: args.format } : {}),
+        ...(args.quality !== undefined ? { quality: args.quality } : {}),
+        ...(args.maxWidth !== undefined ? { maxWidth: args.maxWidth } : {}),
+        ...(args.crop !== undefined ? { crop: args.crop } : {}),
         ...(args.inlineImage !== undefined ? { inlineImage: args.inlineImage } : {}),
       });
-      const { inlineImage, ...params } = parsedParams;
+      const { inlineImage, ...baseParams } = parsedParams;
+      const params =
+        args.inlineImage !== undefined ? { ...baseParams, inlineImage: args.inlineImage } : baseParams;
 
       const rawRes = await ctx.nodeBridge.callNodeRpc<Record<string, unknown>>(
         lease.nodeId,
@@ -1077,7 +1260,7 @@ export function registerBrowserCuaMcpTools(ctx: HubContext): void {
           },
           finalObserve: {
             type: "string",
-            enum: ["delta_snapshot", "snapshot", "url", "none"],
+            enum: ["delta_snapshot", "snapshot", "screenshot", "url", "none"],
             description: "Optional observation appended after flow completion (default 'none')",
           },
           stepIndex: {
@@ -1230,7 +1413,7 @@ export function registerBrowserCuaMcpTools(ctx: HubContext): void {
           inputs?: Record<string, string | number | boolean>;
           startStepIndex?: number;
           timeoutMs?: number;
-          finalObserve?: "delta_snapshot" | "snapshot" | "url" | "none";
+          finalObserve?: "delta_snapshot" | "snapshot" | "screenshot" | "url" | "none";
         },
       ) => {
         const rpcParams = BrowserFlowRunParamsSchema.parse({
@@ -1391,7 +1574,7 @@ export function registerBrowserCuaMcpTools(ctx: HubContext): void {
             timeoutMs: typeof args.timeoutMs === "number" ? args.timeoutMs : undefined,
             finalObserve:
               typeof args.finalObserve === "string"
-                ? (args.finalObserve as "delta_snapshot" | "snapshot" | "url" | "none")
+                ? (args.finalObserve as "delta_snapshot" | "snapshot" | "screenshot" | "url" | "none")
                 : undefined,
           });
         }

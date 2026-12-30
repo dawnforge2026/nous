@@ -17,6 +17,7 @@ describe("@nous/protocol Browser Efficiency PR-1 schemas", () => {
     expect(BrowserFinalObserveSchema.options).toEqual([
       "delta_snapshot",
       "snapshot",
+      "screenshot",
       "url",
       "none",
     ]);
@@ -90,6 +91,36 @@ describe("@nous/protocol Browser Efficiency PR-1 schemas", () => {
         action: "wait",
         waitMode: "load",
         timeoutMs: 30_001,
+      }),
+    ).toThrow();
+
+    // Screenshot options: format, quality, maxWidth, crop, finalObserve: "screenshot"
+    const shotParsed = BrowserActionParamsSchema.parse({
+      leaseId: "lease_1",
+      action: "screenshot",
+      format: "jpeg",
+      quality: 75,
+      maxWidth: 1280,
+      crop: { x: 10, y: 20, width: 400, height: 300 },
+    });
+    expect(shotParsed.format).toBe("jpeg");
+    expect(shotParsed.quality).toBe(75);
+    expect(shotParsed.maxWidth).toBe(1280);
+    expect(shotParsed.crop).toEqual({ x: 10, y: 20, width: 400, height: 300 });
+
+    const scriptShotParsed = BrowserActionParamsSchema.parse({
+      leaseId: "lease_1",
+      action: "script",
+      script: "return await page.getUrl();",
+      finalObserve: "screenshot",
+    });
+    expect(scriptShotParsed.finalObserve).toBe("screenshot");
+
+    expect(() =>
+      BrowserActionParamsSchema.parse({
+        leaseId: "lease_1",
+        action: "screenshot",
+        crop: { x: 0, y: 0, width: 0, height: 100 },
       }),
     ).toThrow();
   });
