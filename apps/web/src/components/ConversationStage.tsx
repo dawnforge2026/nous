@@ -371,8 +371,7 @@ function ConversationStageInner({
         onJumpToTurn={stream.jumpToTurn} onJumpToEdge={stream.jumpToEdge} paneFocused={paneFocused}
         onOpenBot={onOpenBot} onOpenSession={onOpenSession} onOpenWorkstream={onOpenWorkstream}
         onPromoteToWorkstream={onPromoteToWorkstream} onOpenInspector={onOpenInspector}
-        onToggleInspector={onToggleInspector}
-        onExportSession={actions.handleExportSession}
+        onToggleInspector={onToggleInspector} onExportSession={actions.handleExportSession}
         raceContext={raceContext} compactRacePane={compactRacePane}
         supportsCompact={nativeCaps.supportsCompact} compacting={nativeCaps.compacting}
         isRunning={stream.isRunning} onTriggerCompact={nativeCaps.handleTriggerCompact}
@@ -383,8 +382,7 @@ function ConversationStageInner({
         onUserScrollIntent={stream.handleUserScrollIntent} showScrollBottomBtn={stream.showScrollBottomBtn}
         onScrollToBottom={stream.scrollToBottom} theme={theme} session={session} bot={bot} node={node}
         project={project} effectiveCwd={effectiveCwd} pasteShortcutLabel={actions.pasteShortcutLabel}
-        isMobileViewport={isMobileViewport}
-        activeStreamSessionId={stream.activeStreamSessionId}
+        isMobileViewport={isMobileViewport} activeStreamSessionId={stream.activeStreamSessionId}
         isViewingOlderSegment={stream.rolloverChainInfo.isViewingOlderSegment}
         unloadedPriorGenerationsCount={stream.unloadedPriorGenerations.length}
         loadingPriorGen={stream.loadingPriorGen} unloadedPriorAnchorLabel={stream.unloadedPriorAnchorLabel}
@@ -424,10 +422,8 @@ function ConversationStageInner({
         allSessions={allSessions} bots={bots} nodes={nodes} pendingApprovals={pendingApprovals}
         pendingDecisions={pendingDecisions} pendingTakeovers={pendingTakeovers} pendingDrafts={pendingDrafts}
         excludeInlineKeys={renderedInlineDockKeys} showInlineJumpBar={stream.showScrollBottomBtn}
-        onJumpToInlineCard={handleJumpToInlineCard}
-        onInspectChildSession={handleInspectChildSession}
-        onViewActiveGrants={handleOpenActiveGrants}
-        isFocusedPane={isFocusedPane}
+        onJumpToInlineCard={handleJumpToInlineCard} onInspectChildSession={handleInspectChildSession}
+        onViewActiveGrants={handleOpenActiveGrants} isFocusedPane={isFocusedPane}
         onOpenSession={onOpenSession} onOpenBrowserTakeover={onOpenBrowserTakeover} onRefresh={onRefresh}
       />
 
@@ -471,8 +467,7 @@ function ConversationStageInner({
           onTriggerCompact={nativeCaps.handleTriggerCompact} onSendImmediateCommand={actions.handleSendImmediateCommand}
           onOpenRenameTitle={handleOpenRenameTitle} modelMenuOpenNonce={actions.modelMenuOpenNonce}
           isSecondaryPane={isSecondaryPane} isFocusedPane={isFocusedPane} isMobileViewport={isMobileViewport}
-          busySendMode={sessionQueue.busySendMode}
-          onChangeBusySendMode={sessionQueue.setBusySendMode}
+          busySendMode={sessionQueue.busySendMode} onChangeBusySendMode={sessionQueue.setBusySendMode}
           onCancel={actions.handleCancel} onSendOrSteer={actions.handleSendOrSteer}
         />
       )}
