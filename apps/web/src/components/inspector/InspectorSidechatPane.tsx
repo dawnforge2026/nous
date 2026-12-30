@@ -10,7 +10,6 @@ import {
   type KeyboardEvent as ReactKeyboardEvent,
 } from "react";
 import * as Dialog from "@radix-ui/react-dialog";
-import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
 import * as Popover from "@radix-ui/react-popover";
 import { toast } from "sonner";
 import {
@@ -23,7 +22,6 @@ import {
   ChevronUp,
   Clock,
   Copy,
-  Cpu,
   History,
   Info,
   Loader2,
@@ -134,6 +132,7 @@ import {
   QuickKnowledgeCaptureModal,
   type QuickKnowledgeCapturePrefill,
 } from "../QuickKnowledgeCaptureModal.js";
+import { ProviderBrandIcon } from "../ui/ProviderBrandIcon.js";
 import {
   buildSidechatStarterChips,
   classifySidechatTools,
@@ -738,15 +737,13 @@ function InspectorSidechatPaneInner({
 
   // `/` Prompt Template Picker & `@` Mention Popup state
   const promptTemplates = usePromptTemplates(active ? hubUrl : "", session?.botId ?? bot?.id ?? null);
-  const [templatePopoverOpen, setTemplatePopoverOpen] = useState(false);
-  const [templatePopoverQuery, setTemplatePopoverQuery] = useState("");
   const [slashActiveIdx, setSlashActiveIdx] = useState(0);
   const [dismissedSlashKey, setDismissedSlashKey] = useState<string | null>(null);
   const [activeTemplateForVars, setActiveTemplateForVars] = useState<PromptTemplateRecord | null>(null);
   const [templateInsertContext, setTemplateInsertContext] = useState<{
     source: "slash" | "popover";
     range: { start: number; end: number } | null;
-  }>({ source: "popover", range: null });
+  }>({ source: "slash", range: null });
   const slashPickerHostRef = useRef<HTMLDivElement | null>(null);
   const [mentionActiveIdx, setMentionActiveIdx] = useState(0);
   const [dismissedMentionStart, setDismissedMentionStart] = useState<number | null>(null);
@@ -2010,19 +2007,6 @@ function InspectorSidechatPaneInner({
   }, [activeSidechat?.id, bot?.id, parentSessionId, session?.botId, session?.projectId, turns]);
 
   // `/` Prompt Template Picker & `@` Mention computed lists
-  useEffect(() => {
-    if (!templatePopoverOpen || typeof document === "undefined") return;
-    const onDocMouseDown = (e: MouseEvent) => {
-      const target = e.target as Node | null;
-      if (!target) return;
-      if (slashPickerHostRef.current?.contains(target)) return;
-      setTemplatePopoverOpen(false);
-      setTemplatePopoverQuery("");
-    };
-    document.addEventListener("mousedown", onDocMouseDown);
-    return () => document.removeEventListener("mousedown", onDocMouseDown);
-  }, [templatePopoverOpen]);
-
   const activeSlashRange = useMemo(() => {
     const range = detectActiveSlashTemplateRange(inputText, caretPos);
     if (!range) return null;
@@ -2040,14 +2024,6 @@ function InspectorSidechatPaneInner({
   }, [inputText, caretPos, dismissedSlashKey]);
 
   const slashPickerEntries = useMemo(() => {
-    if (templatePopoverOpen) {
-      return buildSlashPickerEntries({
-        templates: promptTemplates,
-        commands: [],
-        query: templatePopoverQuery,
-        includeCommands: false,
-      });
-    }
     if (activeSlashRange !== null) {
       return buildSlashPickerEntries({
         templates: promptTemplates,
@@ -2057,14 +2033,13 @@ function InspectorSidechatPaneInner({
       });
     }
     return [] as SlashPickerEntry[];
-  }, [templatePopoverOpen, templatePopoverQuery, activeSlashRange, promptTemplates]);
+  }, [activeSlashRange, promptTemplates]);
 
-  const showSlashPicker =
-    templatePopoverOpen || (activeSlashRange !== null && slashPickerEntries.length > 0);
+  const showSlashPicker = activeSlashRange !== null && slashPickerEntries.length > 0;
 
   useEffect(() => {
     setSlashActiveIdx(0);
-  }, [templatePopoverOpen, templatePopoverQuery, activeSlashRange?.query]);
+  }, [activeSlashRange?.query]);
 
   const insertSidechatTemplateBody = useCallback(
     (renderedText: string, ctx: { source: "slash" | "popover"; range: { start: number; end: number } | null }) => {
@@ -2100,12 +2075,10 @@ function InspectorSidechatPaneInner({
 
   const handleSelectSidechatSlashEntry = useCallback(
     (entry: SlashPickerEntry) => {
-      const source: "slash" | "popover" = templatePopoverOpen ? "popover" : "slash";
+      const source: "slash" | "popover" = "slash";
       const rangeSnapshot = activeSlashRange
         ? { start: activeSlashRange.start, end: activeSlashRange.end }
         : null;
-      setTemplatePopoverOpen(false);
-      setTemplatePopoverQuery("");
       if (entry.kind !== "template") return;
       const tpl = entry.template;
       const vars = mergeTemplateVariables(tpl.variables, tpl.body);
@@ -2116,7 +2089,7 @@ function InspectorSidechatPaneInner({
       setTemplateInsertContext({ source, range: rangeSnapshot });
       setActiveTemplateForVars(tpl);
     },
-    [activeSlashRange, insertSidechatTemplateBody, templatePopoverOpen],
+    [activeSlashRange, insertSidechatTemplateBody],
   );
 
   const sidechatMentionItems = useMemo(
@@ -2196,7 +2169,7 @@ function InspectorSidechatPaneInner({
         }
       }
 
-      if (showSlashPicker && !templatePopoverOpen && slashPickerEntries.length > 0) {
+      if (showSlashPicker && slashPickerEntries.length > 0) {
         if (e.key === "ArrowDown") {
           e.preventDefault();
           setSlashActiveIdx((i) => (i + 1) % slashPickerEntries.length);
@@ -2263,7 +2236,6 @@ function InspectorSidechatPaneInner({
       showSlashPicker,
       slashActiveIdx,
       slashPickerEntries,
-      templatePopoverOpen,
     ],
   );
 
@@ -2321,12 +2293,56 @@ function InspectorSidechatPaneInner({
   const isSidechatCrossProviderTab =
     normSidechatProv(activeSidechatTabProviderId) !== normSidechatProv(currentProvider);
 
-  const activeSidechatModelMeta = useMemo(() => {
-    const provMatch = availableProviders.find(
-      (p) => normSidechatProv(p.id) === normSidechatProv(currentProvider),
+  const currentSidechatProviderEntry = useMemo(
+    () =>
+      availableProviders.find(
+        (p) => normSidechatProv(p.id) === normSidechatProv(currentProvider),
+      ) ?? null,
+    [availableProviders, currentProvider],
+  );
+
+  const activeSidechatModelMeta = useMemo(
+    () => currentSidechatProviderEntry?.models.find((m) => m.id === currentModel),
+    [currentSidechatProviderEntry, currentModel],
+  );
+
+  // Trigger-level effort state strictly tied to the CURRENT SideChat provider/model (never flickers while browsing other popover tabs)
+  const currentSidechatEffortState = useMemo(
+    () =>
+      resolveModelEffortState({
+        provider: currentProvider,
+        currentEffort,
+        modelSupportedEfforts: activeSidechatModelMeta?.supportedEfforts,
+        modelSupportsEffort: activeSidechatModelMeta?.supportsEffort,
+        providerAvailableEfforts: currentSidechatProviderEntry?.availableEfforts,
+        providerSupportsEffort: currentSidechatProviderEntry?.supportsEffort,
+        includeCurrentEffort: false,
+      }),
+    [
+      currentProvider,
+      currentEffort,
+      activeSidechatModelMeta?.supportedEfforts,
+      activeSidechatModelMeta?.supportsEffort,
+      currentSidechatProviderEntry?.availableEfforts,
+      currentSidechatProviderEntry?.supportsEffort,
+    ],
+  );
+
+  const displayedCurrentSidechatEffort = useMemo(() => {
+    if (!currentSidechatEffortState.supportsEffort || currentSidechatEffortState.choices.length === 0) {
+      return currentEffort;
+    }
+    return reconcileEffortForProvider(
+      currentEffort,
+      currentProvider,
+      currentSidechatEffortState.choices,
     );
-    return provMatch?.models.find((m) => m.id === currentModel);
-  }, [availableProviders, currentProvider, currentModel]);
+  }, [
+    currentSidechatEffortState.supportsEffort,
+    currentSidechatEffortState.choices,
+    currentEffort,
+    currentProvider,
+  ]);
 
   const activeSidechatEffortState = useMemo(() => {
     if (!isSidechatCrossProviderTab) {
@@ -2948,27 +2964,20 @@ function InspectorSidechatPaneInner({
 
       {/* 5. Floating Glass Composer Dock (aligned 1:1 with main ConversationComposer parity) */}
       <div className="sidechat-composer-dock" style={{ position: "relative" }}>
-        {/* Prompt Template Picker (`/` or `+` menu) */}
+        {/* Prompt Template Picker (triggered by typing `/`) */}
         <div ref={slashPickerHostRef}>
           <PromptTemplatePicker
             open={showSlashPicker}
-            mode={templatePopoverOpen ? "popover" : "slash"}
+            mode="slash"
             entries={slashPickerEntries}
             activeIdx={slashActiveIdx}
             onChangeActiveIdx={setSlashActiveIdx}
-            searchQuery={templatePopoverQuery}
-            onSearchQueryChange={setTemplatePopoverQuery}
             onSelectEntry={handleSelectSidechatSlashEntry}
             onOpenManager={() => {
-              setTemplatePopoverOpen(false);
-              setTemplatePopoverQuery("");
               dispatchOpenTemplateManager({ botId: session?.botId ?? bot?.id ?? null });
             }}
             onClose={() => {
-              if (templatePopoverOpen) {
-                setTemplatePopoverOpen(false);
-                setTemplatePopoverQuery("");
-              } else if (activeSlashRange) {
+              if (activeSlashRange) {
                 setDismissedSlashKey(`${activeSlashRange.start}:${inputText}`);
               }
               textareaRef.current?.focus();
@@ -3352,49 +3361,16 @@ function InspectorSidechatPaneInner({
                   }
                 }}
               />
-              <DropdownMenu.Root>
-                <DropdownMenu.Trigger asChild>
-                  <button
-                    type="button"
-                    data-testid="sidechat-plus-menu-btn"
-                    className="sidechat-toolbar-icon-btn"
-                    aria-label="添加附件或打开提示词模板"
-                    title="上传文件/截图或打开提示词模板 (/)"
-                  >
-                    <Plus size={13.5} />
-                  </button>
-                </DropdownMenu.Trigger>
-                <DropdownMenu.Portal>
-                  <DropdownMenu.Content
-                    className="radix-menu"
-                    data-testid="sidechat-plus-menu"
-                    side="top"
-                    align="start"
-                    sideOffset={6}
-                    onCloseAutoFocus={(e) => e.preventDefault()}
-                  >
-                    <DropdownMenu.Item
-                      data-testid="sidechat-menu-upload-btn"
-                      className="radix-menu-item"
-                      onSelect={() => fileInputRef.current?.click()}
-                    >
-                      <Paperclip size={12.5} />
-                      <span>上传文件 / 截图</span>
-                    </DropdownMenu.Item>
-                    <DropdownMenu.Item
-                      data-testid="sidechat-menu-templates-btn"
-                      className="radix-menu-item"
-                      onSelect={() => {
-                        setTemplatePopoverOpen(true);
-                        setTemplatePopoverQuery("");
-                      }}
-                    >
-                      <Sparkles size={12.5} />
-                      <span>指令与提示词模板 (/)</span>
-                    </DropdownMenu.Item>
-                  </DropdownMenu.Content>
-                </DropdownMenu.Portal>
-              </DropdownMenu.Root>
+              <button
+                type="button"
+                data-testid="sidechat-plus-menu-btn"
+                className="sidechat-toolbar-icon-btn"
+                onClick={() => fileInputRef.current?.click()}
+                aria-label="添加文件或图片"
+                title="添加文件或图片"
+              >
+                <Plus size={14} />
+              </button>
 
               <Popover.Root open={modelPopoverOpen} onOpenChange={setModelPopoverOpen}>
               <Popover.Trigger asChild>
@@ -3403,26 +3379,36 @@ function InspectorSidechatPaneInner({
                   data-testid="sidechat-model-picker"
                   data-provider={currentProvider}
                   data-model={currentModel}
-                  className="sidechat-model-picker-btn"
+                  data-supports-effort={currentSidechatEffortState.supportsEffort ? "true" : "false"}
+                  data-open={modelPopoverOpen ? "true" : "false"}
+                  className="sidechat-model-picker-btn nous-model-picker-trigger"
                   aria-label={
-                    activeSidechatEffortState.supportsEffort
-                      ? `独立切换旁聊模型 (${formatProviderShortBadge(currentProvider)} · ${currentModelLabel} · ${displayedSidechatEffort})`
+                    currentSidechatEffortState.supportsEffort
+                      ? `独立切换旁聊模型 (${formatProviderShortBadge(currentProvider)} · ${currentModelLabel} · ${displayedCurrentSidechatEffort})`
                       : `独立切换旁聊模型 (${formatProviderShortBadge(currentProvider)} · ${currentModelLabel})`
                   }
                 >
-                  <Cpu size={12} style={{ flexShrink: 0, color: "var(--accent-primary)" }} />
+                  <ProviderBrandIcon provider={currentProvider} size={13.5} />
                   {currentProvider && (
                     <>
-                      <span className="sidechat-model-picker-provider">
+                      <span className="sidechat-model-picker-provider nous-composer-provider-badge">
                         {formatProviderShortBadge(currentProvider)}
                       </span>
-                      <span className="sidechat-model-picker-sep" aria-hidden="true">·</span>
+                      <span className="sidechat-model-picker-sep nous-composer-pill-sep" aria-hidden="true">·</span>
                     </>
                   )}
-                  <span className="sidechat-model-picker-label">
+                  <span className="sidechat-model-picker-label nous-composer-model-label">
                     {currentModelLabel}
                   </span>
-                  <ChevronDown size={11.5} style={{ flexShrink: 0, opacity: 0.72 }} />
+                  {currentSidechatEffortState.supportsEffort && displayedCurrentSidechatEffort && (
+                    <>
+                      <span className="sidechat-model-picker-sep nous-composer-pill-sep" aria-hidden="true">·</span>
+                      <span className="sidechat-model-picker-effort nous-composer-effort-label">
+                        {displayedCurrentSidechatEffort}
+                      </span>
+                    </>
+                  )}
+                  <ChevronDown size={12} className="nous-composer-pill-chevron" />
                 </button>
               </Popover.Trigger>
               <Popover.Portal>
@@ -3467,6 +3453,7 @@ function InspectorSidechatPaneInner({
                               {isCurrentProv && (
                                 <span className="sidechat-provider-tab-dot" aria-hidden="true" />
                               )}
+                              <ProviderBrandIcon provider={prov.id} size={12.5} />
                               <span>{formatProviderShortBadge(prov.id)}</span>
                             </button>
                           );

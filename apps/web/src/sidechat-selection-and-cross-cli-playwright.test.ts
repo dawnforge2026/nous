@@ -681,10 +681,23 @@ describe("@nous/web real-browser Playwright E2E: SideChat Selection Scroll Ancho
       await page.keyboard.press("Escape");
       await menu.waitFor({ state: "hidden" });
 
-      // SideChat Model Picker alignment & non-clipping verification
+      // SideChat Model Picker alignment, unified CLI brand icon + effort trigger & non-clipping verification
       const scPicker = page.getByTestId("sidechat-model-picker");
       await scPicker.waitFor({ state: "visible" });
       expect((await scPicker.textContent()) ?? "").toContain("Gemini 3 Pro");
+      expect(
+        await scPicker.locator('[data-testid="provider-brand-icon"][data-provider-brand="agy"]').count(),
+      ).toBe(1);
+      expect(
+        await modelTrigger.locator('[data-testid="provider-brand-icon"][data-provider-brand="agy"]').count(),
+      ).toBe(1);
+      // Direct 1-click `+` in SideChat opens native file chooser with zero popover menu
+      const [scFileChooser] = await Promise.all([
+        page.waitForEvent("filechooser", { timeout: 5_000 }),
+        page.getByTestId("sidechat-plus-menu-btn").click(),
+      ]);
+      expect(scFileChooser.isMultiple()).toBe(true);
+      expect(await page.getByTestId("sidechat-plus-menu").count()).toBe(0);
       await scPicker.click();
       const scPopover = page.getByTestId("sidechat-model-popover");
       await scPopover.waitFor({ state: "visible" });

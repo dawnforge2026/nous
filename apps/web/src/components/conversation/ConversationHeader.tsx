@@ -877,8 +877,8 @@ export function ConversationHeader({
             onTriggerCompact={onTriggerCompact}
           />
 
-          {/* 1b. Quick Side Chat (旁聊) Toggle Button */}
-          {session.edgeKind !== "sidechat" && (
+          {/* 1b. Quick Side Chat (旁聊) Toggle Button (shown only when Right Inspector is closed to avoid duplicating RightInspectorHeader's SideChat tab) */}
+          {session.edgeKind !== "sidechat" && !inspectorOpen && (
             <button
               type="button"
               data-testid="header-sidechat-toggle"

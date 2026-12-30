@@ -485,8 +485,10 @@
   position: fixed;
   inset: 0;
   z-index: var(--z-modal-overlay, 60);
-  background: rgba(15, 23, 42, 0.36);
-  backdrop-filter: blur(2px);
+  background: transparent;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  pointer-events: none;
   display: flex;
   justify-content: flex-end;
 }
@@ -495,6 +497,7 @@
   width: min(680px, 100vw);
   max-width: 100vw;
   height: 100%;
+  pointer-events: auto;
   background: var(--bg-canvas);
   border-left: 1px solid var(--border-hairline);
   box-shadow: var(--shadow-float);
@@ -1361,11 +1364,83 @@
   border-color: color-mix(in srgb, var(--accent-primary) 42%, transparent);
 }
 
+.nous-model-picker-trigger {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 5px;
+  height: 28px;
+  min-height: 28px;
+  min-width: 0;
+  padding: 0 8px;
+  border-radius: 999px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-secondary);
+  font-family: var(--font-sans, inherit);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  overflow: hidden;
+  flex-shrink: 1;
+  transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+
+.nous-model-picker-trigger:hover:not(:disabled),
+.nous-model-picker-trigger[data-open="true"] {
+  background: var(--bg-hover);
+  border-color: var(--border-hairline);
+  color: var(--text-primary);
+}
+
+.nous-model-picker-trigger:disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
+}
+
+.nous-provider-brand-icon--agy {
+  color: #4285f4;
+}
+
+.nous-provider-brand-icon--codex {
+  color: #10a37f;
+}
+
+.nous-provider-brand-icon--claude {
+  color: #d97757;
+}
+
+.nous-provider-brand-icon--pi {
+  color: #8b5cf6;
+}
+
+.nous-provider-brand-icon--generic {
+  color: var(--text-muted);
+}
+
+[data-theme="dark"] .nous-provider-brand-icon--agy {
+  color: #5e9bff;
+}
+
+[data-theme="dark"] .nous-provider-brand-icon--codex {
+  color: #2dd4a8;
+}
+
+[data-theme="dark"] .nous-provider-brand-icon--claude {
+  color: #e88b6d;
+}
+
+[data-theme="dark"] .nous-provider-brand-icon--pi {
+  color: #a78bfa;
+}
+
 .nous-composer-model-pill {
   justify-content: flex-start;
   overflow: hidden;
   min-width: 0;
-  max-width: 284px;
+  max-width: 300px;
   flex-shrink: 1;
 }
 

@@ -582,9 +582,15 @@ describe("@nous/web real-browser Playwright E2E: ACP Native Slash Picker, Pure P
     );
     expect(receivedPrompts).toContain("/goal Ship PR 2 cleanly");
 
-    // 4. Unified `+` menu -> `指令与提示词模板 (/)` -> `/plan` toggle & `Shift+Tab` cycle `default <-> plan` cleanly
-    await page.getByTestId("composer-attach-btn").click();
-    await page.getByTestId("composer-menu-templates-btn").click();
+    // 4. Direct 1-click `+` file upload (no dropdown menu) + typing `/` -> `/plan` toggle & `Shift+Tab` cycle `default <-> plan` cleanly
+    const [fileChooser] = await Promise.all([
+      page.waitForEvent("filechooser", { timeout: 5_000 }),
+      page.getByTestId("composer-attach-btn").click(),
+    ]);
+    expect(fileChooser.isMultiple()).toBe(true);
+    expect(await page.getByTestId("composer-plus-menu").count()).toBe(0);
+
+    await promptInput.fill("/");
     const planMenuOption = page.getByTestId("native-slash-option-plan");
     await planMenuOption.waitFor({ state: "visible", timeout: 5_000 });
     expect(await planMenuOption.getAttribute("data-active")).toBe("false");
@@ -594,13 +600,13 @@ describe("@nous/web real-browser Playwright E2E: ACP Native Slash Picker, Pure P
     expect(await page.getByTestId("composer-card").getAttribute("data-plan-mode")).toBe("true");
     expect(receivedModes).toContain("plan");
 
-    // Re-opening `+` menu -> templates reflects active Plan checkmark/badge (`已开启`)
-    await page.getByTestId("composer-attach-btn").click();
-    await page.getByTestId("composer-menu-templates-btn").click();
+    // Re-opening `/` picker reflects active Plan checkmark/badge (`已开启`)
+    await promptInput.fill("/");
     await planMenuOption.waitFor({ state: "visible", timeout: 5_000 });
     expect(await planMenuOption.getAttribute("data-active")).toBe("true");
     expect((await planMenuOption.textContent()) ?? "").toContain("已开启");
     await page.keyboard.press("Escape");
+    await promptInput.fill("");
 
     // `Shift+Tab` cycles Plan -> Default cleanly
     await promptInput.click();
