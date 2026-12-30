@@ -1415,7 +1415,7 @@ export function BrowserTakeoverView({
                             title="复用现有租约与标签页重新连接画面流，不关闭登录/MFA 页面"
                           >
                             {connecting ? (
-                              <Loader2 size={13} className="animate-spin" />
+                              <Loader2 size={13} className="nous-spin" />
                             ) : (
                               <RotateCw size={13} />
                             )}
@@ -1432,7 +1432,7 @@ export function BrowserTakeoverView({
                           onClick={() => void handleOpenProfile(profileId, { initialUrl: urlInput })}
                         >
                           {connecting ? (
-                            <Loader2 size={13} className="animate-spin" />
+                            <Loader2 size={13} className="nous-spin" />
                           ) : (
                             <MonitorPlay size={13} />
                           )}
@@ -1539,7 +1539,7 @@ export function BrowserTakeoverView({
                     <div className="v2-browser-empty-card" data-testid="browser-calm-empty-state">
                       <div className="v2-browser-empty-icon">
                         {connecting ? (
-                          <Loader2 size={20} className="animate-spin" />
+                          <Loader2 size={20} className="nous-spin" />
                         ) : (
                           <Globe size={20} />
                         )}

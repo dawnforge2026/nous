@@ -213,6 +213,10 @@ describe("Wave 2D: Studios Modularization, Craft 3.0 Secondary Polish & Mobile C
     expect(retinaHtml).toContain('data-testid="cua-mode-switcher"');
     expect(retinaHtml).toContain("Desktop CUA");
     expect(retinaHtml).toContain("Mobile CUA");
+    // Topbar right controls must never wrap or let .ui-select expand to 100% inside 48px header
+    const cuaSrc = readSrc("views", "DesktopCuaView.tsx");
+    expect(cuaSrc).toContain('flexWrap: "nowrap", flexShrink: 0');
+    expect(cuaSrc).toContain('width: "auto", height: 28');
     expect(retinaHtml).toContain('viewBox="0 0 2880 1800"');
     expect(retinaHtml).toContain('font-size="34"');
     expect(retinaHtml).not.toContain('font-size="12"');

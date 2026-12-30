@@ -638,7 +638,7 @@ export function BotPromptPreviewDialog({
                 disabled={loading}
                 onClick={onReload}
               >
-                <RefreshCw size={12} className={loading ? "animate-spin" : ""} />
+                <RefreshCw size={12} className={loading ? "nous-spin" : ""} />
                 <span>刷新</span>
               </button>
               <button

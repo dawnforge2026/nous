@@ -343,7 +343,7 @@ export function BrowserSidebarPanel({
               disabled={!nodeOnline || !browserCapable || profilesLoading}
               title="刷新档案列表"
             >
-              <RefreshCw size={11} className={profilesLoading ? "animate-spin" : undefined} />
+              <RefreshCw size={11} className={profilesLoading ? "nous-spin" : undefined} />
             </button>
           </div>
 
@@ -443,7 +443,7 @@ export function BrowserSidebarPanel({
                     onClick={() => void handleSsoProbeProfile(p)}
                   >
                     {probingProfileId === p.profileId ? (
-                      <Loader2 size={11} className="animate-spin" />
+                      <Loader2 size={11} className="nous-spin" />
                     ) : (
                       <ShieldCheck size={11} />
                     )}
@@ -523,7 +523,7 @@ export function BrowserSidebarPanel({
                   style={{ flex: 1 }}
                   disabled={creatingProfile}
                 >
-                  {creatingProfile ? <Loader2 size={11} className="animate-spin" /> : <Check size={11} />}
+                  {creatingProfile ? <Loader2 size={11} className="nous-spin" /> : <Check size={11} />}
                   <span>保存</span>
                 </button>
                 <button

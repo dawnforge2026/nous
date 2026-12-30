@@ -607,12 +607,12 @@ export function DesktopCuaView({
           )}
         </div>
 
-        <div style={{ display: "flex", alignItems: "center", gap: 8, marginLeft: "auto", flexWrap: "wrap" }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 8, marginLeft: "auto", flexWrap: "nowrap", flexShrink: 0 }}>
           <select
             aria-label="选择目标节点"
             data-testid="cua-node-selector"
             className="ui-select"
-            style={{ height: 28, fontSize: 12, minWidth: 160, maxWidth: 240 }}
+            style={{ width: "auto", height: 28, fontSize: 12, minWidth: 160, maxWidth: 240, flexShrink: 0 }}
             value={selectedNodeId}
             onChange={(e) => {
               const nextId = e.target.value;
@@ -630,8 +630,9 @@ export function DesktopCuaView({
 
           <button
             type="button"
-            className="ui-btn ui-btn-xs"
+            className="ui-btn ui-btn-subtle ui-btn-xs"
             data-testid="cua-refresh-all-btn"
+            style={{ flexShrink: 0, whiteSpace: "nowrap" }}
             disabled={loadingDeck || !selectedNodeId}
             onClick={() => void loadNodeDeck(selectedNodeId, { refreshCaps: true })}
           >

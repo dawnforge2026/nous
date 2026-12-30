@@ -1029,7 +1029,7 @@ export function BotRuntimeConfigSection({
               disabled={loadingProviderHealth}
               onClick={() => void onReloadProviderHealth()}
             >
-              <RefreshCw size={11} className={loadingProviderHealth ? "animate-spin" : ""} />
+              <RefreshCw size={11} className={loadingProviderHealth ? "nous-spin" : ""} />
               <span>刷新</span>
             </button>
           </div>

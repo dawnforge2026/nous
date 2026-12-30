@@ -246,7 +246,7 @@ export function BrowserUnreadyDiagnostic({
                 onClick={() => void handleSyncBrowserEngine()}
               >
                 {syncingDoctor ? (
-                  <Loader2 size={13} className="animate-spin" />
+                  <Loader2 size={13} className="nous-spin" />
                 ) : (
                   <Wrench size={13} />
                 )}
@@ -475,7 +475,7 @@ export function BrowserContextBanners({
               onClick={() => void onCompleteTakeover()}
             >
               {resolvingTakeover === "complete" ? (
-                <Loader2 size={13} className="animate-spin" />
+                <Loader2 size={13} className="nous-spin" />
               ) : (
                 <CheckCircle2 size={13} />
               )}
@@ -526,7 +526,7 @@ export function BrowserContextBanners({
             onClick={() => void onInterruptBotAndTakeover()}
           >
             {interruptingBot ? (
-              <Loader2 size={13} className="animate-spin" />
+              <Loader2 size={13} className="nous-spin" />
             ) : (
               <Hand size={13} />
             )}

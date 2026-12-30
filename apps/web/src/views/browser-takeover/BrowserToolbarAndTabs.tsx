@@ -324,7 +324,7 @@ export function BrowserChromeToolbar({
             title="刷新页面"
             aria-label="刷新页面"
           >
-            <RotateCw size={13} className={navBusy ? "animate-spin" : undefined} />
+            <RotateCw size={13} className={navBusy ? "nous-spin" : undefined} />
           </button>
         </div>
 
