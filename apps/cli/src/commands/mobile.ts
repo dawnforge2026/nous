@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs";
 import {
+  CliError,
   parseBoundedIntOption,
   parseFiniteNumberOption,
   printOut,
@@ -17,6 +18,72 @@ export function registerMobileCommands(ctx: CliContext): void {
   const { program, hubApi } = ctx;
   const resolveMobileNodeId = (explicitNodeId?: string) =>
     resolveOnlineNodeId(hubApi, explicitNodeId, (caps) => Boolean(caps?.mobileCua?.available));
+
+  const resolveMobileNodeIdForDevice = async (
+    explicitNodeId: string | undefined,
+    deviceId: string | undefined,
+  ): Promise<string> => {
+    if (explicitNodeId?.trim()) return explicitNodeId.trim();
+    if (process.env.NOUS_NODE_ID?.trim()) return process.env.NOUS_NODE_ID.trim();
+
+    const cleanDeviceId = deviceId?.trim();
+    if (cleanDeviceId) {
+      const normTarget = cleanDeviceId.toLowerCase();
+      const lookupFleet = async (includeOffline: boolean): Promise<string[] | null> => {
+        try {
+          const resp = (await hubApi(
+            `/api/v1/mobile/devices?includeOffline=${includeOffline ? "true" : "false"}`,
+          )) as {
+            devices?: Array<{ deviceId?: unknown; nodeId?: unknown }>;
+          };
+          if (!resp || typeof resp !== "object" || !Array.isArray(resp.devices)) {
+            return null;
+          }
+          const matched = new Set<string>();
+          for (const entry of resp.devices) {
+            if (
+              entry &&
+              typeof entry.deviceId === "string" &&
+              entry.deviceId.trim().toLowerCase() === normTarget &&
+              typeof entry.nodeId === "string" &&
+              entry.nodeId.trim().length > 0
+            ) {
+              matched.add(entry.nodeId.trim());
+            }
+          }
+          return [...matched].sort();
+        } catch {
+          return null;
+        }
+      };
+
+      const onlineMatches = await lookupFleet(false);
+      if (onlineMatches && onlineMatches.length === 1) {
+        return onlineMatches[0]!;
+      }
+      if (onlineMatches && onlineMatches.length > 1) {
+        throw new CliError(
+          `AMBIGUOUS_DEVICE_NODE: Device "${cleanDeviceId}" matched multiple online nodes (${onlineMatches.join(", ")}). Pass --node <nodeId>.`,
+          { code: "AMBIGUOUS_DEVICE_NODE", exitCode: 2 },
+        );
+      }
+
+      if (onlineMatches !== null) {
+        const allMatches = await lookupFleet(true);
+        if (allMatches && allMatches.length === 1) {
+          return allMatches[0]!;
+        }
+        if (allMatches && allMatches.length > 1) {
+          throw new CliError(
+            `AMBIGUOUS_DEVICE_NODE: Device "${cleanDeviceId}" matched multiple nodes (${allMatches.join(", ")}). Pass --node <nodeId>.`,
+            { code: "AMBIGUOUS_DEVICE_NODE", exitCode: 2 },
+          );
+        }
+      }
+    }
+
+    return resolveMobileNodeId(undefined);
+  };
 
   const mobileCmd = program
     .command("mobile")
@@ -88,6 +155,7 @@ export function registerMobileCommands(ctx: CliContext): void {
     .option("--max-depth <n>", "Maximum accessibility tree traversal depth (1..24)")
     .option("--all-nodes", "Include non-interactive nodes (sets interactiveOnly=false)", false)
     .option("--delta", "Return incremental treeDiff against previous snapshot", false)
+    .option("--refresh", "Bypass short-TTL snapshot cache and force a fresh accessibility tree capture", false)
     .option("--base-snapshot <id>", "Optional base snapshot ID for delta diffing")
     .option("--role <role>", "Optional accessibility role filter (e.g. button, text_field)")
     .option("--text-contains <text>", "Optional case-insensitive text/contentDesc substring filter")
@@ -113,6 +181,7 @@ export function registerMobileCommands(ctx: CliContext): void {
           : {}),
         interactiveOnly: !opts.allNodes,
         delta: Boolean(opts.delta),
+        ...(opts.refresh ? { refresh: true } : {}),
         ...(opts.baseSnapshot !== undefined
           ? { baseSnapshotId: String(opts.baseSnapshot).trim() }
           : {}),
@@ -127,7 +196,7 @@ export function registerMobileCommands(ctx: CliContext): void {
           `Invalid mobile snapshot options: ${path}${issue?.message ?? parsed.error.message}`,
         );
       }
-      const nodeId = await resolveMobileNodeId(opts.node);
+      const nodeId = await resolveMobileNodeIdForDevice(opts.node, parsed.data.deviceId);
       printOut(
         await hubApi(`/api/v1/nodes/${encodeURIComponent(nodeId)}/mobile/snapshot`, {
           method: "POST",
@@ -166,7 +235,7 @@ export function registerMobileCommands(ctx: CliContext): void {
           `Invalid mobile screenshot options: ${path}${issue?.message ?? parsed.error.message}`,
         );
       }
-      const nodeId = await resolveMobileNodeId(opts.node);
+      const nodeId = await resolveMobileNodeIdForDevice(opts.node, parsed.data.deviceId);
       printOut(
         await hubApi(`/api/v1/nodes/${encodeURIComponent(nodeId)}/mobile/screenshot`, {
           method: "POST",
@@ -259,7 +328,7 @@ export function registerMobileCommands(ctx: CliContext): void {
           `Invalid mobile act options: ${path}${issue?.message ?? parsed.error.message}`,
         );
       }
-      const nodeId = await resolveMobileNodeId(opts.node);
+      const nodeId = await resolveMobileNodeIdForDevice(opts.node, parsed.data.deviceId);
       printOut(
         await hubApi(`/api/v1/nodes/${encodeURIComponent(nodeId)}/mobile/action`, {
           method: "POST",
@@ -357,7 +426,7 @@ export function registerMobileCommands(ctx: CliContext): void {
           `Invalid mobile script options: ${path}${issue?.message ?? parsed.error.message}`,
         );
       }
-      const nodeId = await resolveMobileNodeId(opts.node);
+      const nodeId = await resolveMobileNodeIdForDevice(opts.node, parsed.data.deviceId);
       printOut(
         await hubApi(`/api/v1/nodes/${encodeURIComponent(nodeId)}/mobile/script`, {
           method: "POST",
@@ -512,7 +581,7 @@ export function registerMobileCommands(ctx: CliContext): void {
           `Invalid mobile flow compile options: ${path}${issue?.message ?? parsed.error.message}`,
         );
       }
-      const nodeId = await resolveMobileNodeId(opts.node);
+      const nodeId = await resolveMobileNodeIdForDevice(opts.node, parsed.data.deviceId);
       printOut(
         await hubApi(`/api/v1/nodes/${encodeURIComponent(nodeId)}/mobile/flows/compile`, {
           method: "POST",
@@ -590,7 +659,7 @@ export function registerMobileCommands(ctx: CliContext): void {
           : {}),
         ...(opts.allNodes ? { snapshotInteractiveOnly: false } : {}),
       };
-      const nodeId = await resolveMobileNodeId(opts.node);
+      const nodeId = await resolveMobileNodeIdForDevice(opts.node, String(opts.device).trim());
       printOut(
         await hubApi(
           `/api/v1/nodes/${encodeURIComponent(nodeId)}/mobile/flows/${encodeURIComponent(slug.trim())}/run`,
@@ -683,7 +752,7 @@ export function registerMobileCommands(ctx: CliContext): void {
           `Invalid mobile flow heal options: ${path}${issue?.message ?? parsed.error.message}`,
         );
       }
-      const nodeId = await resolveMobileNodeId(opts.node);
+      const nodeId = await resolveMobileNodeIdForDevice(opts.node, parsed.data.deviceId);
       printOut(
         await hubApi(
           `/api/v1/nodes/${encodeURIComponent(nodeId)}/mobile/flows/${encodeURIComponent(slug.trim())}/heal`,

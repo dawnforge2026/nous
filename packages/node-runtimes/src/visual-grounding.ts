@@ -1,5 +1,17 @@
 import { spawn } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
+import {
+  accessSync,
+  chmodSync,
+  constants as fsConstants,
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -11,6 +23,7 @@ import {
   type VisualGroundingCropHint,
   type VisualGroundingErrorCode,
   type VisualGroundingErrorResult,
+  type VisualGroundingLocalOcrCapabilities,
   type VisualGroundingLogicalSize,
   type VisualGroundingNormBox,
   type VisualGroundingNormPoint,
@@ -75,11 +88,19 @@ export interface VisualGroundingEngineDeps {
   fetchImpl?: typeof fetch;
   credentials?: Record<string, string | undefined>;
   localOcrRunner?: LocalOcrRunner;
+  macOsVisionOcrRunner?: LocalOcrRunner;
+  tesseractOcrRunner?: LocalOcrRunner;
   imageCompactor?: VisualGroundingImageCompactor;
   imageCropper?: VisualGroundingImageCropper;
   platform?: NodeJS.Platform;
   now?: () => number;
 }
+
+export type VisualSubprocessRunner = (
+  bin: string,
+  args: readonly string[],
+  opts: { timeoutMs: number; signal?: AbortSignal },
+) => Promise<SubprocessResult>;
 
 export interface GroundVisualTargetInput {
   imageBytes: Buffer;
@@ -87,7 +108,7 @@ export interface GroundVisualTargetInput {
   request: VisualGroundingRequest;
 }
 
-interface SubprocessResult {
+export interface SubprocessResult {
   code: number | null;
   stdout: string;
   stderr: string;
@@ -589,9 +610,95 @@ if let json = String(data: data, encoding: .utf8) {
 }
 `.trim();
 
+const MACOS_VISION_OCR_HASH = createHash("sha256")
+  .update(MACOS_VISION_OCR_SWIFT_SOURCE)
+  .digest("hex")
+  .slice(0, 12);
+
+const macOsVisionCompileInFlight = new Map<string, Promise<string | null>>();
+
+function isExecutableFile(filePath: string): boolean {
+  if (!existsSync(filePath)) return false;
+  try {
+    accessSync(filePath, fsConstants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function getCachedMacOsVisionOcrBinaryPath(cacheDir = tmpdir()): string {
+  return join(cacheDir, `nous-vg-ocr-${MACOS_VISION_OCR_HASH}`);
+}
+
+async function ensureCompiledMacOsVisionOcrBinary(opts: {
+  swiftcBin: string;
+  scriptPath: string;
+  cacheDir: string;
+  timeoutMs: number;
+  signal?: AbortSignal;
+  runSubprocess: VisualSubprocessRunner;
+}): Promise<string | null> {
+  const targetBin = getCachedMacOsVisionOcrBinaryPath(opts.cacheDir);
+  if (isExecutableFile(targetBin)) {
+    return targetBin;
+  }
+  const existingPromise = macOsVisionCompileInFlight.get(targetBin);
+  if (existingPromise) {
+    return existingPromise;
+  }
+  const compilePromise = (async (): Promise<string | null> => {
+    const tmpBin = join(
+      opts.cacheDir,
+      `.nous-vg-ocr-${MACOS_VISION_OCR_HASH}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`,
+    );
+    try {
+      const compileRes = await opts.runSubprocess(
+        opts.swiftcBin,
+        ["-O", opts.scriptPath, "-o", tmpBin],
+        {
+          timeoutMs: Math.min(Math.max(opts.timeoutMs, 10_000), 30_000),
+          signal: opts.signal,
+        },
+      );
+      if (compileRes.code !== 0 || compileRes.timedOut || !existsSync(tmpBin)) {
+        return null;
+      }
+      if (process.platform !== "win32") {
+        try {
+          chmodSync(tmpBin, 0o755);
+        } catch {
+          // Best-effort chmod
+        }
+      }
+      try {
+        renameSync(tmpBin, targetBin);
+      } catch {
+        // Another process may have raced and installed targetBin first
+        if (!isExecutableFile(targetBin)) {
+          return null;
+        }
+      }
+      return isExecutableFile(targetBin) ? targetBin : null;
+    } catch {
+      return null;
+    } finally {
+      rmSync(tmpBin, { force: true });
+    }
+  })().finally(() => {
+    macOsVisionCompileInFlight.delete(targetBin);
+  });
+
+  macOsVisionCompileInFlight.set(targetBin, compilePromise);
+  return compilePromise;
+}
+
 /**
- * macOS zero-cost local Apple Vision OCR runner (returns `null` on non-macOS or if `swift`
- * is unavailable). Never leaks environment secrets and always removes temporary files.
+ * macOS zero-cost local Apple Vision OCR runner (returns `null` on non-macOS or if `swiftc`/`swift`
+ * is unavailable). Compiles the static Vision helper once via `swiftc -O` into a deterministic
+ * hash-keyed cached binary under `os.tmpdir()` (atomic rename) for sub-second repeat runs, falling
+ * back to `swift <script>` if `swiftc` is absent or compilation fails. Never leaks environment
+ * secrets and always removes temporary image/script files.
  */
 export async function runMacOsVisionOcr(input: {
   data: Buffer;
@@ -601,14 +708,21 @@ export async function runMacOsVisionOcr(input: {
   signal?: AbortSignal;
   platform?: NodeJS.Platform;
   findOnPath?: (bin: string) => string | null;
+  runSubprocess?: VisualSubprocessRunner;
+  cacheDir?: string;
 }): Promise<LocalOcrBox[] | null> {
   const platform = input.platform ?? process.platform;
   if (platform !== "darwin") {
     return null;
   }
   const findBin = input.findOnPath ?? findExecutableOnPath;
+  const runProc = input.runSubprocess ?? runSafeVisualSubprocess;
+  const cacheDir = input.cacheDir ?? tmpdir();
+  const cachedBinPath = getCachedMacOsVisionOcrBinaryPath(cacheDir);
+  const hasPrebuiltBin = isExecutableFile(cachedBinPath);
+  const swiftcBin = hasPrebuiltBin ? null : findBin("swiftc");
   const swiftBin = findBin("swift");
-  if (!swiftBin) {
+  if (!hasPrebuiltBin && !swiftcBin && !swiftBin) {
     return null;
   }
 
@@ -619,12 +733,37 @@ export async function runMacOsVisionOcr(input: {
   const scriptPath = join(workDir, "vision-ocr.swift");
   try {
     writeFileSync(imagePath, input.data, { mode: 0o600 });
-    writeFileSync(scriptPath, MACOS_VISION_OCR_SWIFT_SOURCE, { mode: 0o600 });
-    const res = await runSafeVisualSubprocess(swiftBin, [scriptPath, imagePath], {
-      timeoutMs: Math.min(input.timeoutMs, 8_000),
-      signal: input.signal,
-    });
-    if (res.code !== 0 || res.timedOut) {
+
+    let compiledBin: string | null = hasPrebuiltBin ? cachedBinPath : null;
+    if (!compiledBin && swiftcBin) {
+      writeFileSync(scriptPath, MACOS_VISION_OCR_SWIFT_SOURCE, { mode: 0o600 });
+      compiledBin = await ensureCompiledMacOsVisionOcrBinary({
+        swiftcBin,
+        scriptPath,
+        cacheDir,
+        timeoutMs: input.timeoutMs,
+        signal: input.signal,
+        runSubprocess: runProc,
+      });
+    }
+
+    let res: SubprocessResult | null = null;
+    if (compiledBin) {
+      res = await runProc(compiledBin, [imagePath], {
+        timeoutMs: Math.min(input.timeoutMs, 8_000),
+        signal: input.signal,
+      });
+    } else if (swiftBin) {
+      if (!existsSync(scriptPath)) {
+        writeFileSync(scriptPath, MACOS_VISION_OCR_SWIFT_SOURCE, { mode: 0o600 });
+      }
+      res = await runProc(swiftBin, [scriptPath, imagePath], {
+        timeoutMs: Math.min(input.timeoutMs, 8_000),
+        signal: input.signal,
+      });
+    }
+
+    if (!res || res.code !== 0 || res.timedOut) {
       return null;
     }
     const parsed = JSON.parse(res.stdout.trim()) as unknown;
@@ -663,6 +802,367 @@ export async function runMacOsVisionOcr(input: {
       });
     }
     return boxes;
+  } catch {
+    return null;
+  } finally {
+    rmSync(workDir, { recursive: true, force: true });
+  }
+}
+
+const CJK_TRAILING_CHAR_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]$/u;
+const CJK_LEADING_CHAR_RE = /^[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/u;
+
+function joinTesseractLineTokens(tokens: readonly string[]): string {
+  let out = "";
+  for (const raw of tokens) {
+    const token = raw.trim();
+    if (!token) continue;
+    if (!out) {
+      out = token;
+      continue;
+    }
+    if (CJK_TRAILING_CHAR_RE.test(out) && CJK_LEADING_CHAR_RE.test(token)) {
+      out += token;
+    } else {
+      out += ` ${token}`;
+    }
+  }
+  return out;
+}
+
+/**
+ * Parses Tesseract TSV output (`level`, `page_num`, `block_num`, `par_num`, `line_num`,
+ * `word_num`, `left`, `top`, `width`, `height`, `conf`, `text`) into normalized `[0, 1]`
+ * `LocalOcrBox` entries. Groups contiguous words on the same `(page, block, par, line)` into
+ * line-level boxes (smartly joining CJK characters without spaces and Latin words with spaces)
+ * while retaining individual word-level boxes so both multi-word/CJK phrases and single tokens
+ * match reliably via `matchLocalOcrQuery`.
+ */
+export function parseTesseractTsvOutput(
+  tsv: string,
+  imageSizePx: VisualGroundingSizePx,
+): LocalOcrBox[] {
+  const imgW = Math.max(1, Math.trunc(imageSizePx.width));
+  const imgH = Math.max(1, Math.trunc(imageSizePx.height));
+  if (!tsv || !tsv.trim()) return [];
+
+  const rawLines = tsv.split(/\r?\n/);
+  let colIdx = {
+    level: 0,
+    page: 1,
+    block: 2,
+    par: 3,
+    line: 4,
+    left: 6,
+    top: 7,
+    width: 8,
+    height: 9,
+    conf: 10,
+    text: 11,
+  };
+  let startRow = 0;
+
+  // Locate optional header row
+  for (let i = 0; i < rawLines.length; i++) {
+    const line = rawLines[i]!.trim();
+    if (!line) continue;
+    const cols = rawLines[i]!.split("\t").map((c) => c.trim().toLowerCase());
+    if (cols.includes("level") && cols.includes("left") && cols.includes("text")) {
+      colIdx = {
+        level: cols.indexOf("level"),
+        page: cols.indexOf("page_num"),
+        block: cols.indexOf("block_num"),
+        par: cols.indexOf("par_num"),
+        line: cols.indexOf("line_num"),
+        left: cols.indexOf("left"),
+        top: cols.indexOf("top"),
+        width: cols.indexOf("width"),
+        height: cols.indexOf("height"),
+        conf: cols.indexOf("conf"),
+        text: cols.indexOf("text"),
+      };
+      startRow = i + 1;
+    }
+    break;
+  }
+
+  interface ParsedWord {
+    lineKey: string;
+    left: number;
+    top: number;
+    right: number;
+    bottom: number;
+    confidence: number;
+    text: string;
+  }
+
+  const lineGroups = new Map<string, ParsedWord[]>();
+
+  for (let i = startRow; i < rawLines.length; i++) {
+    const row = rawLines[i]!;
+    if (!row) continue;
+    const cols = row.split("\t");
+    if (cols.length <= Math.max(colIdx.left, colIdx.top, colIdx.width, colIdx.height, colIdx.conf, colIdx.text)) {
+      continue;
+    }
+    const level = Number.parseInt(cols[colIdx.level] ?? "", 10);
+    if (level !== 5) continue;
+
+    // Preserve any tabs inside text column if present
+    const text = cols.slice(colIdx.text).join("\t").trim();
+    if (!text) continue;
+
+    const left = Number(cols[colIdx.left]);
+    const top = Number(cols[colIdx.top]);
+    const width = Number(cols[colIdx.width]);
+    const height = Number(cols[colIdx.height]);
+    const rawConf = Number(cols[colIdx.conf]);
+
+    if (
+      !Number.isFinite(left) ||
+      !Number.isFinite(top) ||
+      !Number.isFinite(width) ||
+      !Number.isFinite(height) ||
+      width <= 0 ||
+      height <= 0 ||
+      !Number.isFinite(rawConf) ||
+      rawConf < 0
+    ) {
+      continue;
+    }
+
+    const confidence = round4(clamp01(rawConf > 1 ? rawConf / 100 : rawConf));
+    const page = colIdx.page >= 0 ? (cols[colIdx.page] ?? "0") : "0";
+    const block = colIdx.block >= 0 ? (cols[colIdx.block] ?? "0") : "0";
+    const par = colIdx.par >= 0 ? (cols[colIdx.par] ?? "0") : "0";
+    const line = colIdx.line >= 0 ? (cols[colIdx.line] ?? "0") : "0";
+    const lineKey = `${page}:${block}:${par}:${line}`;
+
+    const word: ParsedWord = {
+      lineKey,
+      left,
+      top,
+      right: left + width,
+      bottom: top + height,
+      confidence,
+      text,
+    };
+    const bucket = lineGroups.get(lineKey);
+    if (bucket) {
+      bucket.push(word);
+    } else {
+      lineGroups.set(lineKey, [word]);
+    }
+  }
+
+  const toNormBox = (
+    left: number,
+    top: number,
+    right: number,
+    bottom: number,
+  ): VisualGroundingNormBox => {
+    const x = round4(clamp01(left / imgW));
+    const y = round4(clamp01(top / imgH));
+    const w = round4(clamp((right - left) / imgW, 0, 1 - x));
+    const h = round4(clamp((bottom - top) / imgH, 0, 1 - y));
+    return { x, y, width: w, height: h };
+  };
+
+  const boxes: LocalOcrBox[] = [];
+  for (const words of lineGroups.values()) {
+    if (words.length === 0) continue;
+    // Emit grouped line-level box when line has >= 2 words
+    if (words.length >= 2) {
+      let minLeft = Infinity;
+      let minTop = Infinity;
+      let maxRight = -Infinity;
+      let maxBottom = -Infinity;
+      let confSum = 0;
+      const tokens: string[] = [];
+      for (const w of words) {
+        if (w.left < minLeft) minLeft = w.left;
+        if (w.top < minTop) minTop = w.top;
+        if (w.right > maxRight) maxRight = w.right;
+        if (w.bottom > maxBottom) maxBottom = w.bottom;
+        confSum += w.confidence;
+        tokens.push(w.text);
+      }
+      const lineText = joinTesseractLineTokens(tokens);
+      if (lineText) {
+        boxes.push({
+          text: lineText,
+          confidence: round4(clamp01(confSum / words.length)),
+          boundingBoxNorm: toNormBox(minLeft, minTop, maxRight, maxBottom),
+        });
+      }
+    }
+    // Always keep individual word-level boxes as well
+    for (const w of words) {
+      boxes.push({
+        text: w.text,
+        confidence: w.confidence,
+        boundingBoxNorm: toNormBox(w.left, w.top, w.right, w.bottom),
+      });
+    }
+  }
+
+  return boxes;
+}
+
+const TESSERACT_LANG_CODE_RE = /^[a-zA-Z0-9_-]{2,32}$/;
+
+let cachedTesseractLangProbe: { bin: string | null; langs: string[] } | null = null;
+
+export function resetTesseractLangCacheForTests(): void {
+  cachedTesseractLangProbe = null;
+}
+
+export function parseTesseractListLangsOutput(stdout: string, stderr = ""): string[] {
+  const combined = `${stdout}\n${stderr}`;
+  const seen = new Set<string>();
+  for (const rawLine of combined.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    if (line.toLowerCase().startsWith("list of available languages")) continue;
+    if (TESSERACT_LANG_CODE_RE.test(line)) {
+      seen.add(line);
+    }
+  }
+  return [...seen].sort();
+}
+
+export function selectTesseractLangArg(installedLangs: readonly string[]): string | null {
+  const langSet = new Set(installedLangs);
+  if (langSet.has("chi_sim") && langSet.has("eng")) {
+    return "chi_sim+eng";
+  }
+  if (langSet.has("eng")) {
+    return "eng";
+  }
+  return null;
+}
+
+async function probeTesseractLangs(opts?: {
+  findOnPath?: (bin: string) => string | null;
+  runSubprocess?: VisualSubprocessRunner;
+  forceRefresh?: boolean;
+  signal?: AbortSignal;
+}): Promise<{ bin: string | null; langs: string[] }> {
+  const isCustomInjected = Boolean(opts?.findOnPath || opts?.runSubprocess);
+  if (!isCustomInjected && !opts?.forceRefresh && cachedTesseractLangProbe) {
+    return cachedTesseractLangProbe;
+  }
+
+  const findBin = opts?.findOnPath ?? findExecutableOnPath;
+  const runProc = opts?.runSubprocess ?? runSafeVisualSubprocess;
+  const bin = findBin("tesseract");
+  if (!bin) {
+    const miss = { bin: null, langs: [] as string[] };
+    if (!isCustomInjected) cachedTesseractLangProbe = miss;
+    return miss;
+  }
+
+  let langs: string[] = [];
+  try {
+    const res = await runProc(bin, ["--list-langs"], {
+      timeoutMs: 4_000,
+      signal: opts?.signal,
+    });
+    if (res.code === 0 && !res.timedOut) {
+      langs = parseTesseractListLangsOutput(res.stdout, res.stderr);
+    }
+  } catch {
+    langs = [];
+  }
+
+  const result = { bin, langs };
+  if (!isCustomInjected) {
+    cachedTesseractLangProbe = result;
+  }
+  return result;
+}
+
+/**
+ * Probes sanitized, read-only local zero-cost OCR readiness on the current Hub host
+ * (`darwinVision` on macOS, plus cross-platform `tesseract` and installed language codes).
+ * Never returns filesystem paths or secrets.
+ */
+export async function probeLocalOcrCapabilities(opts?: {
+  platform?: NodeJS.Platform;
+  findOnPath?: (bin: string) => string | null;
+  runSubprocess?: VisualSubprocessRunner;
+  forceRefresh?: boolean;
+  signal?: AbortSignal;
+}): Promise<VisualGroundingLocalOcrCapabilities> {
+  const platform = opts?.platform ?? process.platform;
+  const findBin = opts?.findOnPath ?? findExecutableOnPath;
+  const darwinVision =
+    platform === "darwin" && Boolean(findBin("swiftc") || findBin("swift"));
+  const tess = await probeTesseractLangs({
+    findOnPath: opts?.findOnPath,
+    runSubprocess: opts?.runSubprocess,
+    forceRefresh: opts?.forceRefresh,
+    signal: opts?.signal,
+  });
+  return {
+    darwinVision,
+    tesseract: Boolean(tess.bin),
+    tesseractLangs: [...tess.langs],
+  };
+}
+
+/**
+ * Cross-platform zero-cost local Tesseract OCR runner (`tesseract <image> stdout --psm 6 [-l ...] tsv`).
+ * Uses strict secret-free subprocess environment, caches installed language discovery once per
+ * process (`chi_sim+eng` > `eng` > default), and always cleans temporary files in `finally`.
+ */
+export async function runTesseractLocalOcr(input: {
+  data: Buffer;
+  mimeType: VisualGroundingImageMimeType;
+  imageSizePx: VisualGroundingSizePx;
+  timeoutMs: number;
+  signal?: AbortSignal;
+  findOnPath?: (bin: string) => string | null;
+  runSubprocess?: VisualSubprocessRunner;
+  langsOverride?: readonly string[];
+}): Promise<LocalOcrBox[] | null> {
+  const runProc = input.runSubprocess ?? runSafeVisualSubprocess;
+  const tess = input.langsOverride
+    ? {
+        bin: (input.findOnPath ?? findExecutableOnPath)("tesseract"),
+        langs: [...input.langsOverride],
+      }
+    : await probeTesseractLangs({
+        findOnPath: input.findOnPath,
+        runSubprocess: input.runSubprocess,
+        signal: input.signal,
+      });
+
+  if (!tess.bin) {
+    return null;
+  }
+
+  const workDir = realpathSync(mkdtempSync(join(tmpdir(), "nous-vg-tess-")));
+  const ext =
+    input.mimeType === "image/jpeg" ? "jpg" : input.mimeType === "image/webp" ? "webp" : "png";
+  const imagePath = join(workDir, `frame.${ext}`);
+  try {
+    writeFileSync(imagePath, input.data, { mode: 0o600 });
+    const selectedLang = selectTesseractLangArg(tess.langs);
+    const args: string[] = [imagePath, "stdout", "--psm", "6"];
+    if (selectedLang) {
+      args.push("-l", selectedLang);
+    }
+    args.push("tsv");
+
+    const res = await runProc(tess.bin, args, {
+      timeoutMs: Math.min(input.timeoutMs, 10_000),
+      signal: input.signal,
+    });
+    if (res.code !== 0 || res.timedOut) {
+      return null;
+    }
+    return parseTesseractTsvOutput(res.stdout, input.imageSizePx);
   } catch {
     return null;
   } finally {
@@ -1349,9 +1849,30 @@ export async function groundVisualTarget(
     // Stage 0: Zero-cost Local OCR fast-path
     const useLocalOcr = input.request.preferLocalOcr ?? config.preferLocalOcr;
     if (useLocalOcr) {
+      const effectivePlatform = deps.platform ?? process.platform;
+      const macOsRunner: LocalOcrRunner =
+        deps.macOsVisionOcrRunner ??
+        ((ocrInput) => runMacOsVisionOcr({ ...ocrInput, platform: effectivePlatform }));
+      const tesseractRunner: LocalOcrRunner =
+        deps.tesseractOcrRunner ?? ((ocrInput) => runTesseractLocalOcr(ocrInput));
+
       const ocrRunner: LocalOcrRunner =
         deps.localOcrRunner ??
-        ((ocrInput) => runMacOsVisionOcr({ ...ocrInput, platform: deps.platform }));
+        (async (ocrInput) => {
+          if (effectivePlatform === "darwin") {
+            const macBoxes = await macOsRunner(ocrInput).catch(() => null);
+            if (macBoxes && macBoxes.length > 0) {
+              return macBoxes;
+            }
+            if (ocrInput.signal?.aborted) return null;
+            return await tesseractRunner({
+              ...ocrInput,
+              timeoutMs: remainingMs(),
+            }).catch(() => null);
+          }
+          // On Linux / Windows, run cross-platform Tesseract local OCR directly
+          return await tesseractRunner(ocrInput).catch(() => null);
+        });
       const ocrBoxes = await ocrRunner({
         data: input.imageBytes,
         mimeType: inspected.mimeType,

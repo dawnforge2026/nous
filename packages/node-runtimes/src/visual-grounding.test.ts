@@ -1,16 +1,26 @@
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   computeCropWindowNorm,
   cropNormToPixelRect,
+  getCachedMacOsVisionOcrBinaryPath,
   groundVisualTarget,
   inspectVisualGroundingImage,
   matchLocalOcrQuery,
   normToLogicalPoint,
+  parseTesseractListLangsOutput,
+  parseTesseractTsvOutput,
   parseVlmGroundingOutput,
+  probeLocalOcrCapabilities,
   projectCropBoxToFullFrame,
   projectCropPointToFullFrame,
+  runMacOsVisionOcr,
+  runTesseractLocalOcr,
   scrubVisualGroundingSecrets,
+  selectTesseractLangArg,
   type VisualGroundingPixelRect,
 } from "./visual-grounding.js";
 
@@ -437,5 +447,264 @@ describe("System 1 Visual Grounding Engine", () => {
     expect(scrubVisualGroundingSecrets(`Bearer ${leakedKey}`, [leakedKey])).not.toContain(
       leakedKey,
     );
+  });
+
+  it("parses Tesseract TSV output with CJK + Latin line grouping, word retention, and confidence normalization", () => {
+    const sampleTsv = [
+      "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext",
+      "1\t1\t0\t0\t0\t0\t0\t0\t1000\t2000\t-1\t",
+      "4\t1\t1\t1\t1\t0\t100\t200\t300\t60\t-1\t",
+      // Latin multi-word line: "Confirm Order"
+      "5\t1\t1\t1\t1\t1\t100\t200\t140\t60\t96.5\tConfirm",
+      "5\t1\t1\t1\t1\t2\t260\t200\t140\t60\t93.5\tOrder",
+      // CJK per-character tokens on same line: "确 认 提 交" -> grouped as "确认提交"
+      "5\t1\t2\t1\t1\t1\t200\t1000\t50\t80\t92\t确",
+      "5\t1\t2\t1\t1\t2\t250\t1000\t50\t80\t94\t认",
+      "5\t1\t2\t1\t1\t3\t300\t1000\t50\t80\t96\t提",
+      "5\t1\t2\t1\t1\t4\t350\t1000\t50\t80\t90\t交",
+      // Single-word line
+      "5\t1\t3\t1\t1\t1\t500\t1500\t100\t50\t88\tSkip",
+    ].join("\n");
+
+    const boxes = parseTesseractTsvOutput(sampleTsv, { width: 1000, height: 2000 });
+
+    // Line-level Latin box
+    const latinLine = boxes.find((b) => b.text === "Confirm Order");
+    expect(latinLine).toBeDefined();
+    expect(latinLine?.boundingBoxNorm).toEqual({ x: 0.1, y: 0.1, width: 0.3, height: 0.03 });
+    expect(latinLine?.confidence).toBeCloseTo(0.95, 3);
+
+    // Individual Latin words retained
+    expect(boxes.some((b) => b.text === "Confirm")).toBe(true);
+    expect(boxes.some((b) => b.text === "Order")).toBe(true);
+
+    // Line-level CJK phrase box joined without spurious spaces
+    const cjkLine = boxes.find((b) => b.text === "确认提交");
+    expect(cjkLine).toBeDefined();
+    expect(cjkLine?.boundingBoxNorm).toEqual({ x: 0.2, y: 0.5, width: 0.2, height: 0.04 });
+    expect(cjkLine?.confidence).toBeCloseTo(0.93, 3);
+
+    // Both Latin and CJK queries match accurately via matchLocalOcrQuery
+    const latinMatch = matchLocalOcrQuery(boxes, "Confirm Order button");
+    expect(latinMatch?.matchedText).toBe("Confirm Order");
+    expect(latinMatch?.pointNorm).toEqual({ x: 0.25, y: 0.115 });
+
+    const cjkMatch = matchLocalOcrQuery(boxes, "确认提交");
+    expect(cjkMatch?.matchedText).toBe("确认提交");
+    expect(cjkMatch?.pointNorm).toEqual({ x: 0.3, y: 0.52 });
+
+    const singleWordMatch = matchLocalOcrQuery(boxes, "Skip");
+    expect(singleWordMatch?.matchedText).toBe("Skip");
+  });
+
+  it("probes Tesseract languages and selects chi_sim+eng > eng > default cleanly across Linux/Windows", async () => {
+    expect(
+      parseTesseractListLangsOutput(
+        'List of available languages in "/usr/share/tesseract-ocr/5/tessdata/" (3):\nchi_sim\neng\nosd\n',
+      ),
+    ).toEqual(["chi_sim", "eng", "osd"]);
+    expect(selectTesseractLangArg(["chi_sim", "eng", "osd"])).toBe("chi_sim+eng");
+    expect(selectTesseractLangArg(["eng", "osd"])).toBe("eng");
+    expect(selectTesseractLangArg(["fra"])).toBeNull();
+
+    const calls: Array<{ bin: string; args: readonly string[] }> = [];
+    const png = makeSyntheticPng(1000, 1000);
+    const tsvReply = [
+      "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext",
+      "5\t1\t1\t1\t1\t1\t400\t450\t200\t100\t95\tDeploy",
+    ].join("\n");
+
+    const boxes = await runTesseractLocalOcr({
+      data: png,
+      mimeType: "image/png",
+      imageSizePx: { width: 1000, height: 1000 },
+      timeoutMs: 5_000,
+      findOnPath: (bin) => (bin === "tesseract" ? "/usr/bin/tesseract" : null),
+      runSubprocess: async (bin, args) => {
+        calls.push({ bin, args });
+        if (args[0] === "--list-langs") {
+          return {
+            code: 0,
+            stdout: "List of available languages (2):\nchi_sim\neng\n",
+            stderr: "",
+            timedOut: false,
+          };
+        }
+        return { code: 0, stdout: tsvReply, stderr: "", timedOut: false };
+      },
+    });
+
+    expect(calls).toHaveLength(2);
+    expect(calls[0]!.args).toEqual(["--list-langs"]);
+    expect(calls[1]!.args).toContain("--psm");
+    expect(calls[1]!.args).toContain("6");
+    expect(calls[1]!.args).toContain("-l");
+    expect(calls[1]!.args).toContain("chi_sim+eng");
+    expect(calls[1]!.args[calls[1]!.args.length - 1]).toBe("tsv");
+    expect(boxes).toHaveLength(1);
+    expect(boxes![0]!.text).toBe("Deploy");
+
+    // Linux & Windows groundVisualTarget succeed with backend: "local_ocr" and estimatedMicroUsd: 0
+    for (const plat of ["linux", "win32"] as const) {
+      let macCalled = false;
+      const res = await groundVisualTarget(
+        {
+          imageBytes: png,
+          mimeType: "image/png",
+          request: {
+            artifactId: `art_${plat}_ocr`,
+            query: "Deploy button",
+            logicalScreenSize: { width: 500, height: 500 },
+            a11yNodeCount: 0,
+            force: false,
+            twoStageZoom: true,
+          },
+        },
+        { enabled: true, preferLocalOcr: true },
+        {
+          platform: plat,
+          macOsVisionOcrRunner: async () => {
+            macCalled = true;
+            return null;
+          },
+          tesseractOcrRunner: async () => boxes,
+        },
+      );
+      expect(macCalled).toBe(false);
+      expect(res.ok).toBe(true);
+      if (res.ok) {
+        expect(res.backend).toBe("local_ocr");
+        expect(res.estimatedMicroUsd).toBe(0);
+        expect(res.pointNorm).toEqual({ x: 0.5, y: 0.5 });
+        expect(res.pointLogical).toEqual({ x: 250, y: 250 });
+      }
+    }
+
+    // On darwin, tries Apple Vision first and falls back to Tesseract when empty/null
+    let darwinVisionTried = false;
+    const darwinFallback = await groundVisualTarget(
+      {
+        imageBytes: png,
+        mimeType: "image/png",
+        request: {
+          artifactId: "art_darwin_fallback",
+          query: "Deploy",
+          a11yNodeCount: 0,
+          force: false,
+          twoStageZoom: true,
+        },
+      },
+      { enabled: true, preferLocalOcr: true },
+      {
+        platform: "darwin",
+        macOsVisionOcrRunner: async () => {
+          darwinVisionTried = true;
+          return [];
+        },
+        tesseractOcrRunner: async () => boxes,
+      },
+    );
+    expect(darwinVisionTried).toBe(true);
+    expect(darwinFallback.ok).toBe(true);
+    if (darwinFallback.ok) {
+      expect(darwinFallback.backend).toBe("local_ocr");
+      expect(darwinFallback.estimatedMicroUsd).toBe(0);
+    }
+
+    // probeLocalOcrCapabilities returns read-only capabilities with zero paths
+    const caps = await probeLocalOcrCapabilities({
+      platform: "linux",
+      findOnPath: (b) => (b === "tesseract" ? "/usr/bin/tesseract" : null),
+      runSubprocess: async () => ({
+        code: 0,
+        stdout: "List of available languages (2):\nchi_sim\neng\n",
+        stderr: "",
+        timedOut: false,
+      }),
+    });
+    expect(caps).toEqual({
+      darwinVision: false,
+      tesseract: true,
+      tesseractLangs: ["chi_sim", "eng"],
+    });
+    expect(JSON.stringify(caps)).not.toContain("/usr/bin");
+  });
+
+  it("compiles macOS Vision OCR helper once via swiftc -O into a deterministic cached binary and falls back to swift if swiftc is absent", async () => {
+    const cacheDir = mkdtempSync(join(tmpdir(), "nous-vg-swiftc-test-"));
+    const png = makeSyntheticPng(800, 600);
+    try {
+      const invoked: Array<{ bin: string; args: readonly string[] }> = [];
+      const mockVisionJson = JSON.stringify([
+        { text: "Continue", confidence: 0.99, x: 0.25, y: 0.75, width: 0.5, height: 0.1 },
+      ]);
+      const fakeRun = async (bin: string, args: readonly string[]) => {
+        invoked.push({ bin, args });
+        if (bin === "/usr/bin/swiftc") {
+          const outIdx = args.indexOf("-o");
+          const outFile = args[outIdx + 1]!;
+          writeFileSync(outFile, "#!/bin/sh\necho ok\n", "utf-8");
+          if (process.platform !== "win32") chmodSync(outFile, 0o755);
+          return { code: 0, stdout: "", stderr: "", timedOut: false };
+        }
+        return { code: 0, stdout: mockVisionJson, stderr: "", timedOut: false };
+      };
+
+      // Call 1: compiles with swiftc -O, installs cached binary, executes cached binary
+      const r1 = await runMacOsVisionOcr({
+        data: png,
+        mimeType: "image/png",
+        imageSizePx: { width: 800, height: 600 },
+        timeoutMs: 5_000,
+        platform: "darwin",
+        cacheDir,
+        findOnPath: (b) => (b === "swiftc" ? "/usr/bin/swiftc" : b === "swift" ? "/usr/bin/swift" : null),
+        runSubprocess: fakeRun,
+      });
+      expect(r1).toHaveLength(1);
+      expect(r1![0]!.text).toBe("Continue");
+      const expectedBin = getCachedMacOsVisionOcrBinaryPath(cacheDir);
+      expect(invoked.map((c) => c.bin)).toEqual(["/usr/bin/swiftc", expectedBin]);
+      expect(invoked[0]!.args[0]).toBe("-O");
+
+      // Call 2: reuses cached binary directly with ZERO swiftc re-invocation!
+      invoked.length = 0;
+      const r2 = await runMacOsVisionOcr({
+        data: png,
+        mimeType: "image/png",
+        imageSizePx: { width: 800, height: 600 },
+        timeoutMs: 5_000,
+        platform: "darwin",
+        cacheDir,
+        findOnPath: (b) => (b === "swiftc" ? "/usr/bin/swiftc" : b === "swift" ? "/usr/bin/swift" : null),
+        runSubprocess: fakeRun,
+      });
+      expect(r2).toHaveLength(1);
+      expect(invoked.map((c) => c.bin)).toEqual([expectedBin]);
+
+      // Call 3: empty cache dir + swiftc absent -> cleanly falls back to `swift <script> <image>`
+      const fallbackCacheDir = mkdtempSync(join(tmpdir(), "nous-vg-swift-fb-"));
+      try {
+        invoked.length = 0;
+        const r3 = await runMacOsVisionOcr({
+          data: png,
+          mimeType: "image/png",
+          imageSizePx: { width: 800, height: 600 },
+          timeoutMs: 5_000,
+          platform: "darwin",
+          cacheDir: fallbackCacheDir,
+          findOnPath: (b) => (b === "swift" ? "/usr/bin/swift" : null),
+          runSubprocess: fakeRun,
+        });
+        expect(r3).toHaveLength(1);
+        expect(invoked).toHaveLength(1);
+        expect(invoked[0]!.bin).toBe("/usr/bin/swift");
+        expect(invoked[0]!.args[0]).toMatch(/vision-ocr\.swift$/);
+      } finally {
+        rmSync(fallbackCacheDir, { recursive: true, force: true });
+      }
+    } finally {
+      rmSync(cacheDir, { recursive: true, force: true });
+    }
   });
 });

@@ -866,6 +866,7 @@ export const MobileCuaSnapshotParamsSchema = z.object({
   maxDepth: z.number().int().min(1).max(24).default(12),
   interactiveOnly: z.boolean().default(true),
   delta: z.boolean().default(false),
+  refresh: z.boolean().optional(),
   baseSnapshotId: z.string().trim().min(1).optional(),
   filter: MobileCuaSnapshotFilterSchema.optional(),
   policyAssumedTier: MobileCuaPolicyAssumedTierSchema.optional(),

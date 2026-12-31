@@ -21,6 +21,7 @@ import {
   configurePiAcpHttpProxyDispatcher,
   convertAcpMcpServerToPiConfig,
   createPiAcpServer,
+  DEFAULT_DEFERRED_DIRECT_MCP_TOOLS,
   DEFAULT_HUB_MCP_TIMEOUT_SECONDS,
   escapePiConfigLiteral,
   findPersistedSessionFile,
@@ -537,7 +538,7 @@ afterEach(() => {
 });
 
 describe("provider-pi-acp (nous-pi-acp) deterministic integration suite", () => {
-  it("exits 0 immediately on --version without blocking on stdin", async () => {
+  it("exits 0 immediately on --version without blocking on stdin, keeps dist/cli.js executable on POSIX, and exposes nous_cua_ground_visual directly in deferred mode", async () => {
     const startedAt = Date.now();
     const { stdout } = await execFileAsync(process.execPath, [PI_ACP_CLI_DIST, "--version"], {
       timeout: 5_000,
@@ -545,6 +546,13 @@ describe("provider-pi-acp (nous-pi-acp) deterministic integration suite", () => 
     const elapsedMs = Date.now() - startedAt;
     expect(stdout.trim()).toMatch(/^nous-pi-acp \d+\.\d+\.\d+/);
     expect(elapsedMs).toBeLessThan(3_000);
+
+    if (process.platform !== "win32") {
+      const mode = statSync(PI_ACP_CLI_DIST).mode;
+      expect(mode & 0o111).not.toBe(0);
+    }
+
+    expect(DEFAULT_DEFERRED_DIRECT_MCP_TOOLS).toContain("nous_cua_ground_visual");
   });
 
   it("supports cold start, warm reuse, canary $HOME/.pi isolation, streaming thinking/text/tools/diffs, and exact StepUsageEvent + costUsd", async () => {

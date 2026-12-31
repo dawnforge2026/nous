@@ -178,8 +178,8 @@ nous session commands <sessionId> --json                          # GET /api/v1/
 nous session mode <sessionId> <modeId> --json                     # POST /api/v1/sessions/:id/mode (403 on L0 write modes)
 nous session config-option <sessionId> <configId> <value> --json  # POST /api/v1/sessions/:id/config-option
 nous session compact <sessionId> --json                           # POST /api/v1/sessions/:id/compact (202; syncs occupancy with rollover)
-# Recover from `ROOT_TOKEN_BUDGET_EXCEEDED` or wait/stream turns (optional --cwd, positional <sessionId> or --session)
-nous session send <sessionId> [--cwd <absPath>] --prompt "Continue in fresh root" [--client-message-id <id>] --allow-new-root --wait --request-id req_new_root --json
+# Recover from `ROOT_TOKEN_BUDGET_EXCEEDED`, apply per-turn `--effort`/`--fast`, or wait/stream turns (optional --cwd, positional <sessionId> or --session)
+nous session send <sessionId> [--cwd <absPath>] --prompt "Continue in fresh root" [--effort off|minimal|low|medium|high|xhigh|max] [--fast] [--client-message-id <id>] --allow-new-root --wait --request-id req_new_root --json
 nous session send <sessionId> --prompt-file ./prompt.txt --stream
 # Non-interrupting Session Follow-Up Prompt Queue (up to 20 FIFO staged turns; auto-dispatches on clean completion, safely pauses on error/cancel/budget)
 nous session send <sessionId> --prompt "Run full test suite next" --queue --json

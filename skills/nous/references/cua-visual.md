@@ -4,7 +4,9 @@ Use System 1 visual grounding **only** as an optional fallback when normal acces
 
 ## Architecture & Guardrails
 - **Zero Cost / Zero Latency on Normal Workflows**: Disabled by default (`enabled: false`). When enabled, calls passing `a11yNodeCount >= 4` without `force: true` fail fast with `VISUAL_GROUNDING_GATED_A11Y_SUFFICIENT` (`estimatedMicroUsd: 0`).
-- **Stage 0 — Zero-Cost Local OCR**: When `preferLocalOcr` is enabled (default `true`) on macOS, runs native Apple Vision OCR (`~60ms`, `estimatedMicroUsd: 0`) first and short-circuits the VLM if a high-confidence text box matches `query`.
+- **Stage 0 — Zero-Cost Cross-Platform Local OCR**: When `preferLocalOcr` is enabled (default `true`):
+  - On **macOS**, compiles the static Apple Vision OCR helper once via `swiftc -O` into a deterministic hash-keyed cached binary under `os.tmpdir()` (falling back to `swift` if `swiftc` is absent) for sub-second zero-cost runs (`estimatedMicroUsd: 0`), falling back to Tesseract if Vision is unavailable or returns no text.
+  - On **Linux / Windows**, invokes `tesseract <image> stdout --psm 6 [-l chi_sim+eng|eng] tsv` directly (auto-probing installed languages once per process and grouping contiguous line tokens including CJK phrases + word boxes) to short-circuit the VLM at zero cost.
 - **Stage 1 + Stage 2 — 2-Stage Crop-Zoom VLM**: When local OCR does not match (e.g. unlabeled icons), compacts the image (`<= 512 KiB`) and queries any user-configured OpenAI-compatible 7B grounding VLM (such as local vLLM/Ollama `Holo1.5-7B`, `UI-TARS-1.5-7B`, or `Qwen-VL`), then crops a bounded `~35%` ROI around the Stage 1 coordinate, re-queries the VLM for fine offset refinement, and projects back to full-frame `pointNorm` and `pointLogical`.
 - **Security & Secret Isolation**:
   - Reads screenshot bytes strictly from Hub `ArtifactStore` by `artifactId` (never arbitrary local filesystem paths).
@@ -51,7 +53,7 @@ nous cua ground-visual \
 - **MCP Tool**: `nous_cua_ground_visual` (`level: "L0"`, `group: "browser"` — enabled in default `all` and `ops-cua` presets, excluded from pure-coder/readonly bots to keep KV prefix caches compact)
 - **REST Endpoints**:
   - `POST /api/v1/cua/ground-visual` — accepts `VisualGroundingRequest` JSON and returns `VisualGroundingResult` (`pointNorm`, `pointLogical`, `boundingBoxNorm`, `confidence`, `backend`, `durationMs`, `estimatedMicroUsd`, `untrustedVisualHint: true`).
-  - `GET /api/v1/cua/ground-visual/config` — returns sanitized Hub configuration metadata (zero secrets).
+  - `GET /api/v1/cua/ground-visual/config` — returns sanitized Hub configuration metadata including read-only `localOcrCapabilities` (`{ darwinVision, tesseract, tesseractLangs }`, zero secrets or host paths).
 
 ## Passing Grounded Coordinates to CUA Actions
 - **Mobile CUA**: pass `pointNorm` with `pointSpace: "screen_norm"` to `nous_mobile_act(action="tap", point={ x: pointNorm.x, y: pointNorm.y, space: "screen_norm" })` (or `pointLogical` when targeting logical points).

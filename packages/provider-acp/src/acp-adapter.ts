@@ -89,9 +89,14 @@ import {
   NEUTRAL_WARM_POOL_CWD_KEY,
   computeCwdHashOrNeutral,
   computeEnvFingerprint,
+  resolveRunnableProviderCommand,
   type AcpWarmPoolKey,
   type WarmAcpClientRouter,
   type WarmAcpHandle,
+} from "./acp-warm-pool.js";
+export {
+  resolveRunnableProviderCommand,
+  type ResolveRunnableCommandOptions,
 } from "./acp-warm-pool.js";
 
 export interface AcpServerLaunchConfig {
@@ -3727,7 +3732,10 @@ export class AcpProviderAdapter {
     let childClosed: Promise<void> = Promise.resolve();
 
     try {
-      child = spawn(this.config.command, spawnArgs, {
+      const runnable = resolveRunnableProviderCommand(this.config.command, spawnArgs, {
+        cwd: probeCwd,
+      });
+      child = spawn(runnable.command, runnable.args, {
         cwd: probeCwd,
         detached: process.platform !== "win32",
         stdio: ["pipe", "pipe", "pipe"],
@@ -5703,11 +5711,12 @@ export class AcpProviderAdapter {
       }
     }
 
+    const runnable = resolveRunnableProviderCommand(this.config.command, spawnArgs, { cwd });
     const prepared = effectiveSandbox
-      ? prepareSandboxedCommand(this.config.command, spawnArgs, effectiveSandbox)
+      ? prepareSandboxedCommand(runnable.command, runnable.args, effectiveSandbox)
       : {
-          executable: this.config.command,
-          args: spawnArgs,
+          executable: runnable.command,
+          args: runnable.args,
           cleanup: () => undefined,
           sandboxed: false,
         };

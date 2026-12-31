@@ -1,6 +1,7 @@
 import * as acp from "@agentclientprotocol/sdk";
 import { spawn, type ChildProcessByStdio } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
+import { accessSync, constants as fsConstants, existsSync } from "node:fs";
 import { isAbsolute, relative, resolve } from "node:path";
 import { Readable, Writable } from "node:stream";
 import {
@@ -19,6 +20,56 @@ export const DEFAULT_WARM_POOL_MAX_CONCURRENT_PREWARMS = 2;
 export const DEFAULT_WARM_POOL_INIT_TIMEOUT_MS = 35_000;
 export const DEFAULT_WARM_POOL_KILL_GRACE_MS = 500;
 export const NEUTRAL_WARM_POOL_CWD_KEY = "neutral";
+
+export interface ResolveRunnableCommandOptions {
+  cwd?: string;
+  platform?: NodeJS.Platform;
+  execPath?: string;
+  existsSyncFn?: (path: string) => boolean;
+  accessSyncFn?: (path: string, mode?: number) => void;
+}
+
+const JS_SCRIPT_EXT_RE = /\.(?:m|c)?js$/i;
+
+/**
+ * Defense-in-depth wrapper for configured ACP provider commands pointing to `.js`/`.mjs`/`.cjs`
+ * entrypoints:
+ * - On Windows (`win32`), `.js` files cannot be spawned directly without an interpreter, so wrap
+ *   with `process.execPath` (`node`).
+ * - On POSIX, if the target script exists on disk without execute permission (`X_OK` throws
+ *   `EACCES`), automatically wrap with `process.execPath` so missing `chmod +x` never breaks turns.
+ */
+export function resolveRunnableProviderCommand(
+  command: string,
+  args: readonly string[],
+  opts?: ResolveRunnableCommandOptions,
+): { command: string; args: string[] } {
+  const trimmed = command.trim();
+  const clonedArgs = [...args];
+  if (!JS_SCRIPT_EXT_RE.test(trimmed)) {
+    return { command: trimmed, args: clonedArgs };
+  }
+  const platform = opts?.platform ?? process.platform;
+  const execPath = opts?.execPath ?? process.execPath;
+  if (platform === "win32") {
+    return { command: execPath, args: [trimmed, ...clonedArgs] };
+  }
+  const existsFn = opts?.existsSyncFn ?? existsSync;
+  const accessFn = opts?.accessSyncFn ?? accessSync;
+  const resolvedPath =
+    !isAbsolute(trimmed) && opts?.cwd ? resolve(opts.cwd, trimmed) : trimmed;
+  if (existsFn(resolvedPath)) {
+    try {
+      accessFn(resolvedPath, fsConstants.X_OK);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | null)?.code;
+      if (!code || code === "EACCES" || code === "EPERM") {
+        return { command: execPath, args: [trimmed, ...clonedArgs] };
+      }
+    }
+  }
+  return { command: trimmed, args: clonedArgs };
+}
 
 export interface AcpWarmPoolKey {
   providerId: string;
@@ -751,19 +802,22 @@ export class AcpWarmPool {
       extraEnv: { NO_BROWSER: "1", ...spec.extraEnv },
     });
 
+    const runnable = resolveRunnableProviderCommand(spec.command, spawnArgs, {
+      cwd: resolvedCwd,
+    });
     const derivedParentProxy =
       spec.sandbox && !spec.sandbox.parentProxy
         ? deriveSandboxParentProxyFromEnv(cleanEnv)
         : undefined;
     const prepared = spec.sandbox
-      ? prepareSandboxedCommand(spec.command, spawnArgs, {
+      ? prepareSandboxedCommand(runnable.command, runnable.args, {
           ...spec.sandbox,
           cwd: spec.sandbox.cwd ?? resolvedCwd,
           ...(derivedParentProxy ? { parentProxy: derivedParentProxy } : {}),
         })
       : {
-          executable: spec.command,
-          args: spawnArgs,
+          executable: runnable.command,
+          args: runnable.args,
           cleanup: () => undefined,
           sandboxed: false,
         };
