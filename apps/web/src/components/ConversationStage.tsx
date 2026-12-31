@@ -25,7 +25,7 @@ import {
 } from "./conversation/helpers.js";
 import { useConversationActions } from "./conversation/useConversationActions.js";
 import { useConversationStream } from "./conversation/useConversationStream.js";
-import { useSessionNativeCapabilities } from "./conversation/useSessionNativeCapabilities.js";
+import { normalizeProviderKey, useSessionNativeCapabilities } from "./conversation/useSessionNativeCapabilities.js";
 import { useSessionQueue } from "./conversation/useSessionQueue.js";
 
 export * from "../lib/rollback-ux.js";
@@ -109,6 +109,7 @@ function ConversationStageInner({
   });
   const sessionQueue = useSessionQueue({ hubUrl, sessionId: stream.activeStreamSessionId, effectiveCwd, supportsSteer: nativeCaps.supportsSteer, reconnectTick, onRefresh });
 
+  const liveCapMatched = normalizeProviderKey(nativeCaps.capabilities?.provider) === normalizeProviderKey(session.provider);
   const actions = useConversationActions({
     hubUrl, session, bot, node, bots, effectiveCwd, isFocusedPane, isMobileViewport,
     isViewingOlderSegment: stream.rolloverChainInfo.isViewingOlderSegment,
@@ -123,9 +124,9 @@ function ConversationStageInner({
     onConsumeLiveRollover, onOpenSession, onRefresh, onOpenInspector, onCreateNewSessionForBot,
     busySendMode: sessionQueue.busySendMode, onEnqueueTurn: sessionQueue.handleEnqueueTurn,
     nativeCommands: nativeCaps.capabilities?.availableCommands,
-    liveAvailableModels: nativeCaps.capabilities?.provider === session.provider ? nativeCaps.capabilities?.availableModels : undefined,
-    liveAvailableEfforts: nativeCaps.capabilities?.provider === session.provider ? nativeCaps.capabilities?.availableEfforts : undefined,
-    liveSupportsEffort: nativeCaps.capabilities?.provider === session.provider ? nativeCaps.capabilities?.supportsEffort : undefined,
+    liveAvailableModels: liveCapMatched ? nativeCaps.capabilities?.availableModels : undefined,
+    liveAvailableEfforts: liveCapMatched ? nativeCaps.capabilities?.availableEfforts : undefined,
+    liveSupportsEffort: liveCapMatched ? nativeCaps.capabilities?.supportsEffort : undefined,
     reconnectTick, cronEventTick, supportsCompact: nativeCaps.supportsCompact, supportsSteer: nativeCaps.supportsSteer,
     hasPlanMode: nativeCaps.hasPlanMode, onTriggerCompact: nativeCaps.handleTriggerCompact,
     onTogglePlanMode: nativeCaps.handleTogglePlanMode, onSetMode: nativeCaps.handleSetMode,

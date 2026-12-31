@@ -758,6 +758,63 @@ describe("@nous/web real-browser Playwright E2E: SideChat Selection Scroll Ancho
     await checkPopoverAndSidechatInTheme("light");
     await checkPopoverAndSidechatInTheme("dark");
 
+    // 5a. Main composer Radix permission dropdown (no native <select>) + parent-cap gating in SideChat
+    const mainPermTrigger = page.getByTestId("composer-permission-trigger");
+    expect(await mainPermTrigger.evaluate((el) => el.tagName)).toBe("BUTTON");
+    expect(await page.locator('[data-testid="composer-card"] select').count()).toBe(0);
+    await mainPermTrigger.click();
+    const mainPermMenu = page.getByTestId("session-permission-mode-select");
+    await mainPermMenu.waitFor({ state: "visible" });
+    expect((await mainPermMenu.textContent()) ?? "").toContain("Full Access · 完全访问");
+    expect((await mainPermMenu.textContent()) ?? "").toContain("Auto Edit · 自动编辑");
+    expect((await mainPermMenu.textContent()) ?? "").toContain("Ask · 每次确认");
+    expect((await mainPermMenu.textContent()) ?? "").toContain("Read Only · 只读");
+    await page.getByTestId("composer-permission-option-auto_edit").click();
+    await page.waitForFunction(
+      () =>
+        document
+          .querySelector('[data-testid="composer-permission-trigger"]')
+          ?.getAttribute("data-permission-mode") === "auto_edit",
+      undefined,
+      { timeout: 5_000 },
+    );
+    expect((await mainPermTrigger.textContent()) ?? "").toContain("Auto Edit");
+
+    // Verify SideChat trigger pill immediately tracks Follow Parent -> Auto Edit (no stale Full Access)
+    // and dropdown disables full_access when parent is auto_edit
+    const scPermTriggerCapCheck = page.getByTestId("sidechat-permission-trigger");
+    await page.waitForFunction(
+      () =>
+        document
+          .querySelector('[data-testid="sidechat-permission-trigger"]')
+          ?.getAttribute("data-effective-permission-mode") === "auto_edit",
+      undefined,
+      { timeout: 5_000 },
+    );
+    expect((await scPermTriggerCapCheck.textContent()) ?? "").toContain("Auto Edit");
+    await scPermTriggerCapCheck.click();
+    await page.getByTestId("sidechat-permission-menu").waitFor({ state: "visible" });
+    expect(
+      await page.getByTestId("sidechat-permission-option-full_access").getAttribute("data-exceeds-parent"),
+    ).toBe("true");
+    expect(
+      await page.getByTestId("sidechat-permission-option-full_access").getAttribute("aria-disabled"),
+    ).toBe("true");
+    await page.keyboard.press("Escape");
+    await page.getByTestId("sidechat-permission-menu").waitFor({ state: "hidden" });
+
+    // Restore Main composer back to full_access for subsequent checks
+    await mainPermTrigger.click();
+    await page.getByTestId("composer-permission-option-full_access").click();
+    await page.waitForFunction(
+      () =>
+        document
+          .querySelector('[data-testid="composer-permission-trigger"]')
+          ?.getAttribute("data-permission-mode") === "full_access",
+      undefined,
+      { timeout: 5_000 },
+    );
+
     // 5b. Interactive SideChat permission mode pill toggle (inherit -> read_only -> inherit) + empty textarea height stability across resize & reopen
     const scPermTriggerInteractive = page.getByTestId("sidechat-permission-trigger");
     await scPermTriggerInteractive.click();

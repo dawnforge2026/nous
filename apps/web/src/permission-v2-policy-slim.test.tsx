@@ -234,12 +234,10 @@ describe("Permission V2 Policy Slim UI", () => {
         isNonOwnerLocked={false}
       />,
     );
-    expect(ownerHtml).toContain('data-testid="session-permission-mode-select"');
+    expect(ownerHtml).toContain('data-testid="composer-permission-trigger"');
     expect(ownerHtml).toContain('data-permission-mode="full_access"');
     expect(ownerHtml).toContain("Full Access");
-    expect(ownerHtml).toContain("Auto Edit");
-    expect(ownerHtml).toContain("Ask");
-    expect(ownerHtml).toContain("Read Only");
+    expect(ownerHtml).not.toContain("<select");
     expect(ownerHtml).not.toContain('data-testid="session-permission-locked-readonly"');
 
     const guestHtml = renderToStaticMarkup(
@@ -253,7 +251,7 @@ describe("Permission V2 Policy Slim UI", () => {
     );
     expect(guestHtml).toContain('data-testid="session-permission-locked-readonly"');
     expect(guestHtml).toContain("Read Only");
-    expect(guestHtml).not.toContain('data-testid="session-permission-mode-select"');
+    expect(guestHtml).not.toContain('data-testid="composer-permission-trigger"');
 
     // Legacy fallback resolution helper
     expect(resolveBotPermissionMode(makeBot({ permissionMode: undefined, permissionPolicy: "L0" }))).toBe("read_only");

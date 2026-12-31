@@ -1144,17 +1144,11 @@ function ConversationStreamListInner({
           {showOptimisticBubble && optimisticMsg && (
             <div className="nous-user-turn-group" data-testid="optimistic-user-turn-group">
               <div
+                className="nous-user-message-bubble"
                 data-testid="optimistic-user-message-bubble"
-                style={{
-                  maxWidth: "88%",
-                  background: "var(--bg-user-bubble)",
-                  border: "1px solid var(--border-hairline)",
-                  borderRadius: "14px 14px 4px 14px",
-                  padding: "10px 14px",
-                  opacity: 0.88,
-                }}
+                style={{ opacity: 0.88 }}
               >
-                <div style={{ whiteSpace: "pre-wrap", wordBreak: "break-word", fontSize: 14, lineHeight: 1.6 }}>
+                <div className="nous-user-message-text">
                   {optimisticMsg.text}
                 </div>
               </div>

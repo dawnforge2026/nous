@@ -26,7 +26,6 @@ import {
   ImageOff,
   ListPlus,
   Loader2,
-  Lock,
   Mic,
   MicOff,
   Paperclip,
@@ -35,7 +34,6 @@ import {
   RotateCcw,
   Search,
   Server,
-  Shield,
   Square,
   Star,
   Terminal,
@@ -49,8 +47,6 @@ import {
   formatNodeDisplay,
   isSessionNonOwnerLocked,
   refreshArtifactDownloadUrl,
-  SESSION_PERMISSION_MODE_META,
-  SESSION_PERMISSION_MODES,
   type BotSummary,
   type NodeSummary,
   type PermissionCapability,
@@ -67,9 +63,10 @@ import {
   formatProviderShortBadge,
   getCustomWorkflowModes,
   hasActiveExtraConfigOption,
+  normalizeProviderKey,
   reconcileEffortForProvider,
+  resolveComposerEffortContext,
   resolveCurrentProviderMode,
-  resolveModelEffortState,
   resolveProviderSupportsSteer,
 } from "./useSessionNativeCapabilities.js";
 import type { ConversationTurn } from "../../lib/chat-stream.js";
@@ -125,6 +122,7 @@ import {
   insertVoiceTextAtCursor,
   useVoiceDictation,
 } from "./useVoiceDictation.js";
+import { PermissionModePicker } from "../ui/PermissionModePicker.js";
 import { ProviderBrandIcon } from "../ui/ProviderBrandIcon.js";
 
 export const SEND_SHORTCUT_CHANGED_EVENT = "nous:send-shortcut-changed";
@@ -152,11 +150,6 @@ export interface UninstalledProviderItem {
   providerId: string;
   providerLabel: string;
   shortBadge: string;
-}
-
-function normalizeProviderKey(id?: string | null): string {
-  const t = (id ?? "").trim();
-  return t === "claude-code-acp" ? "claude-acp" : t;
 }
 
 /**
@@ -883,47 +876,6 @@ export function ConversationComposer({
     return modelGroups.primary.find((m) => m.id === session.model);
   }, [currentProviderGroup, modelGroups.primary, session.model]);
 
-  const activeSessionEffortState = useMemo(() => {
-    const capMatchesProvider =
-      nativeCapabilities &&
-      normalizeProviderKey(nativeCapabilities.provider) === normalizeProviderKey(session.provider);
-    return resolveModelEffortState({
-      provider: session.provider,
-      currentEffort: session.effort,
-      modelSupportedEfforts: activeSessionModelMeta?.supportedEfforts,
-      modelSupportsEffort: activeSessionModelMeta?.supportsEffort,
-      sessionAvailableEfforts: capMatchesProvider ? nativeCapabilities?.availableEfforts : undefined,
-      sessionSupportsEffort: capMatchesProvider ? nativeCapabilities?.supportsEffort : undefined,
-      providerAvailableEfforts: currentProviderGroup?.availableEfforts,
-      providerSupportsEffort: currentProviderGroup?.supportsEffort,
-      includeCurrentEffort: false,
-    });
-  }, [
-    session.provider,
-    session.effort,
-    activeSessionModelMeta?.supportedEfforts,
-    activeSessionModelMeta?.supportsEffort,
-    nativeCapabilities,
-    currentProviderGroup?.availableEfforts,
-    currentProviderGroup?.supportsEffort,
-  ]);
-
-  const displayedSessionEffort = useMemo(() => {
-    if (!activeSessionEffortState.supportsEffort || activeSessionEffortState.choices.length === 0) {
-      return session.effort;
-    }
-    return reconcileEffortForProvider(
-      session.effort,
-      session.provider,
-      activeSessionEffortState.choices,
-    );
-  }, [
-    activeSessionEffortState.supportsEffort,
-    activeSessionEffortState.choices,
-    session.effort,
-    session.provider,
-  ]);
-
   const activeTabGroup = useMemo<ProviderModelGroup | undefined>(() => {
     const normSelected = normalizeProviderKey(selectedProviderTab);
     return (
@@ -934,58 +886,39 @@ export function ConversationComposer({
   }, [effectiveProviderGroups, selectedProviderTab]);
 
   const activeTabProviderId = activeTabGroup?.providerId ?? session.provider;
-  const isCrossProviderPreview =
-    normalizeProviderKey(activeTabProviderId) !== normalizeProviderKey(session.provider);
 
-  const activeTabEffortState = useMemo(() => {
-    if (!isCrossProviderPreview) return activeSessionEffortState;
-    const allModelsExplicitlyUnsupported =
-      Boolean(activeTabGroup?.models.length) &&
-      activeTabGroup!.models.every(
-        (m) =>
-          m.supportsEffort === false ||
-          (Array.isArray(m.supportedEfforts) && m.supportedEfforts.length === 0),
-      );
-    return resolveModelEffortState({
-      provider: activeTabProviderId,
-      currentEffort: pendingEffortByProvider[activeTabProviderId] ?? null,
-      providerAvailableEfforts: activeTabGroup?.availableEfforts,
-      providerSupportsEffort:
-        activeTabGroup?.supportsEffort !== undefined
-          ? activeTabGroup.supportsEffort
-          : allModelsExplicitlyUnsupported
-            ? false
-            : undefined,
-      includeCurrentEffort: false,
-    });
-  }, [
-    isCrossProviderPreview,
-    activeSessionEffortState,
-    activeTabGroup,
-    activeTabProviderId,
-    pendingEffortByProvider,
-  ]);
-
-  const activeTabEffortChoices = activeTabEffortState.choices;
-
-  const activeTabEffortValue = useMemo(() => {
-    if (!isCrossProviderPreview) return displayedSessionEffort;
-    return (
-      pendingEffortByProvider[activeTabProviderId] ??
-      reconcileEffortForProvider(
-        displayedSessionEffort,
+  const composerEffortContext = useMemo(
+    () =>
+      resolveComposerEffortContext({
+        currentProvider: session.provider,
+        currentModel: session.model,
+        currentEffort: session.effort,
+        currentModelMeta: activeSessionModelMeta,
+        currentProviderMeta: currentProviderGroup,
+        nativeCapabilities,
         activeTabProviderId,
-        activeTabEffortState.supportsEffort ? activeTabEffortChoices : [],
-      )
-    );
-  }, [
-    isCrossProviderPreview,
-    displayedSessionEffort,
-    pendingEffortByProvider,
-    activeTabProviderId,
-    activeTabEffortState.supportsEffort,
-    activeTabEffortChoices,
-  ]);
+        activeTabProviderMeta: activeTabGroup,
+        pendingEffortForActiveTab: pendingEffortByProvider[activeTabProviderId] ?? null,
+      }),
+    [
+      session.provider,
+      session.model,
+      session.effort,
+      activeSessionModelMeta,
+      currentProviderGroup,
+      nativeCapabilities,
+      activeTabProviderId,
+      activeTabGroup,
+      pendingEffortByProvider,
+    ],
+  );
+
+  const isCrossProviderPreview = composerEffortContext.isCrossProviderTab;
+  const activeSessionEffortState = composerEffortContext.currentEffortState;
+  const displayedSessionEffort = composerEffortContext.displayedCurrentEffort;
+  const activeTabEffortState = composerEffortContext.activeTabEffortState;
+  const activeTabEffortChoices = activeTabEffortState.choices;
+  const activeTabEffortValue = composerEffortContext.activeTabEffortValue;
 
   const visibleModelGroups = useMemo<ProviderModelGroup[]>(() => {
     const q = modelSearchQuery.trim().toLowerCase();
@@ -1545,10 +1478,6 @@ export function ConversationComposer({
         : permissionLevel === "L0"
           ? "read_only"
           : "full_access");
-  const effectivePermissionMeta = SESSION_PERMISSION_MODE_META[effectivePermissionMode];
-  const permissionTooltip = effectiveNonOwnerLocked
-    ? "Read Only（访客锁定）：非 Owner 外部会话已强制锁定为只读，无法切换写权限"
-    : `${effectivePermissionMeta.label} — ${effectivePermissionMeta.description}`;
   const handleSelectPermissionMode = (nextMode: SessionPermissionMode) => {
     if (effectiveNonOwnerLocked) return;
     if (onChangePermissionMode) {
@@ -2267,7 +2196,7 @@ export function ConversationComposer({
                 data-command-name={resolvedActiveNativeCommand.name}
                 title={resolvedActiveNativeCommand.description || `/${resolvedActiveNativeCommand.name}`}
               >
-                <span>⚡ /{resolvedActiveNativeCommand.name}</span>
+                <span className="nous-composer-native-cmd-chip-label">⚡ /{resolvedActiveNativeCommand.name}</span>
                 <button
                   type="button"
                   className="nous-composer-native-cmd-chip-dismiss"
@@ -3165,62 +3094,23 @@ export function ConversationComposer({
                 </DropdownMenu.Root>
               )}
 
-              {/* Group 1c: 4-Mode Session Permission Selector (orthogonal to /plan) */}
-              {effectiveNonOwnerLocked ? (
-                <span
-                  data-testid="session-permission-locked-readonly"
-                  data-permission-mode="read_only"
-                  data-locked="true"
-                  className="nous-composer-pill nous-composer-permission-locked"
-                  title={permissionTooltip}
-                  aria-label="只读（访客锁定）"
-                >
-                  <Lock size={12} style={{ flexShrink: 0 }} />
-                  <span className="nous-composer-permission-label">
-                    <span>Read Only</span>
-                    <span className="nous-composer-permission-desc"> · 已锁定</span>
-                  </span>
-                </span>
-              ) : (
-                <span
-                  data-testid="composer-permission-trigger"
-                  data-permission-mode={effectivePermissionMode}
-                  className="nous-composer-pill"
-                  title={permissionTooltip}
-                >
-                  <Shield
-                    size={13}
-                    color={
-                      session.status === "awaiting_approval"
-                        ? "var(--status-warn)"
-                        : effectivePermissionMode === "read_only"
-                          ? "var(--text-muted)"
-                          : "var(--accent-teal)"
-                    }
-                    style={{ flexShrink: 0 }}
-                  />
-                  <select
-                    data-testid="session-permission-mode-select"
-                    aria-label="会话权限模式"
-                    className="nous-composer-permission-select"
-                    value={effectivePermissionMode}
-                    onChange={(e) =>
-                      handleSelectPermissionMode(e.target.value as SessionPermissionMode)
-                    }
-                  >
-                    {SESSION_PERMISSION_MODES.map((mode) => (
-                      <option key={mode} value={mode}>
-                        {SESSION_PERMISSION_MODE_META[mode].shortLabel}
-                      </option>
-                    ))}
-                  </select>
-                  <ChevronDown
-                    size={12}
-                    className="nous-composer-pill-chevron"
-                    style={{ pointerEvents: "none" }}
-                  />
-                </span>
-              )}
+              {/* Group 1c: 4-Mode Session Permission Selector (orthogonal to /plan, shared Radix DropdownMenu) */}
+              <PermissionModePicker
+                value={effectivePermissionMode}
+                effectiveMode={effectivePermissionMode}
+                onChange={(next) => {
+                  if (next) handleSelectPermissionMode(next);
+                }}
+                lockedReadOnly={effectiveNonOwnerLocked}
+                lockedBehavior="badge"
+                disabled={isViewingOlderSegment}
+                awaitingApproval={session.status === "awaiting_approval"}
+                menuHeader="会话权限模式"
+                triggerTestId="composer-permission-trigger"
+                lockedTestId="session-permission-locked-readonly"
+                menuTestId="session-permission-mode-select"
+                optionTestIdPrefix="composer-permission-option"
+              />
             </div>
 
             {/* Right Action Group: Voice Dictation + Stop + Primary Send / Split Busy Action Button */}

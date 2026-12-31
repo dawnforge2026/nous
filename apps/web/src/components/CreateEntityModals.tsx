@@ -7,6 +7,8 @@ import {
   formatByteSize,
   formatNodeDisplay,
   hubFetch,
+  SESSION_PERMISSION_MODE_META,
+  SESSION_PERMISSION_MODES,
   utf8ByteLength,
   WORKSTREAM_BRIEF_MAX_BYTES,
   WORKSTREAM_PHASE_LABELS,
@@ -352,11 +354,16 @@ export function CreateBotDialog({
                 value={permissionMode}
                 onChange={(e) => setPermissionMode(e.target.value as SessionPermissionMode)}
               >
-                <option value="full_access">Full Access · 完全访问（默认）</option>
-                <option value="auto_edit">Auto Edit · 自动编辑，命令需确认</option>
-                <option value="ask">Ask · 文件修改与命令均需确认</option>
-                <option value="read_only">Read Only · 严格只读</option>
+                {SESSION_PERMISSION_MODES.map((mode) => (
+                  <option key={mode} value={mode}>
+                    {SESSION_PERMISSION_MODE_META[mode].label}
+                    {mode === "full_access" ? "（默认）" : ""}
+                  </option>
+                ))}
               </select>
+              <div className="nous-field-hint" style={{ marginTop: 4 }}>
+                {SESSION_PERMISSION_MODE_META[permissionMode].description}
+              </div>
             </div>
 
             <label

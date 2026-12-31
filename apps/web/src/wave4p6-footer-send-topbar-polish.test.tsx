@@ -349,13 +349,17 @@ describe("Wave 4.6 — Item 2: Zero-Jump User Bubble & Composer Baseline Stabili
     expect(optBubbleIdx).toBeGreaterThan(optGroupIdx);
     expect(optFooterIdx).toBeGreaterThan(optBubbleIdx);
 
-    const optBubbleSlice = streamHtml.slice(optBubbleIdx, optFooterIdx);
-    expect(optBubbleSlice).toContain("padding:10px 14px");
-    expect(optBubbleSlice).toContain("border-radius:14px 14px 4px 14px");
-    expect(optBubbleSlice).toContain("max-width:88%");
-    expect(optBubbleSlice).toContain("font-size:14px");
-    expect(optBubbleSlice).toContain("line-height:1.6");
-    expect(optBubbleSlice).not.toContain("已发送…");
+    const optBubbleTagSlice = streamHtml.slice(optGroupIdx, optFooterIdx);
+    expect(optBubbleTagSlice).toContain('class="nous-user-message-bubble"');
+    expect(optBubbleTagSlice).toContain('class="nous-user-message-text"');
+    expect(optBubbleTagSlice).not.toContain("已发送…");
+
+    const craftCss = readSrc("styles/stage-composer-craft3.css");
+    expect(craftCss).toContain("padding: 10px 14px;");
+    expect(craftCss).toContain("border-radius: 14px 14px 4px 14px;");
+    expect(craftCss).toContain("max-width: 88%;");
+    expect(craftCss).toContain("font-size: 14px;");
+    expect(craftCss).toContain("line-height: 1.6;");
 
     const optFooterSlice = streamHtml.slice(optFooterIdx);
     expect(optFooterSlice).toContain("已发送…");

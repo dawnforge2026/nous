@@ -47,6 +47,11 @@ export function dispatchCompactionUpdateEvent(detail: CompactionUpdateEventDetai
   );
 }
 
+export function normalizeProviderKey(provider?: string | null): string {
+  const trimmed = (provider ?? "").trim();
+  return trimmed === "claude-code-acp" ? "claude-acp" : trimmed;
+}
+
 export function formatProviderShortBadge(provider?: string | null): string {
   const norm = (provider ?? "").trim().toLowerCase();
   if (!norm) return "ACP";
@@ -405,6 +410,223 @@ export function resolveModelEffortState(params: {
     choices: resolveEffortChoices(params.provider, cur),
     supportsEffort: true,
   };
+}
+
+export interface ResolveComposerEffortContextParams {
+  currentProvider: string;
+  currentModel: string;
+  currentEffort?: string | null;
+  currentModelMeta?: {
+    supportedEfforts?: readonly string[] | null;
+    supportsEffort?: boolean;
+  } | null;
+  currentProviderMeta?: {
+    availableEfforts?: readonly string[] | null;
+    supportsEffort?: boolean;
+  } | null;
+  nativeCapabilities?: Pick<
+    ProviderNativeCapabilitiesSnapshot,
+    "provider" | "availableEfforts" | "supportsEffort" | "availableModels"
+  > | null;
+  activeTabProviderId: string;
+  activeTabProviderMeta?: {
+    availableEfforts?: readonly string[] | null;
+    supportsEffort?: boolean;
+    models?: ReadonlyArray<{
+      supportedEfforts?: readonly string[] | null;
+      supportsEffort?: boolean;
+    }>;
+  } | null;
+  pendingEffortForActiveTab?: string | null;
+}
+
+export interface ResolvedComposerEffortContext {
+  isCrossProviderTab: boolean;
+  currentEffortState: ResolvedModelEffortState;
+  displayedCurrentEffort: string;
+  activeTabEffortState: ResolvedModelEffortState;
+  activeTabEffortValue: string;
+}
+
+/**
+ * Shared effort-state resolver for both Main Composer and SideChat Composer.
+ * Keeps trigger-pill effort display and popover effort controls 100% consistent by
+ * combining per-model metadata, live session `nativeCapabilities` (when provider matches),
+ * and provider catalog capabilities through one canonical pipeline.
+ */
+export function resolveComposerEffortContext(
+  params: ResolveComposerEffortContextParams,
+): ResolvedComposerEffortContext {
+  const normCurrentProv = normalizeProviderKey(params.currentProvider);
+  const normTabProv = normalizeProviderKey(params.activeTabProviderId);
+  const isCrossProviderTab = normTabProv !== normCurrentProv;
+
+  const capMatchesProvider = Boolean(
+    params.nativeCapabilities &&
+      normalizeProviderKey(params.nativeCapabilities.provider) === normCurrentProv,
+  );
+  const liveModelMeta = capMatchesProvider
+    ? params.nativeCapabilities?.availableModels?.find((m) => m.id === params.currentModel)
+    : undefined;
+
+  const modelSupportedEfforts =
+    liveModelMeta?.supportedEfforts !== undefined
+      ? liveModelMeta.supportedEfforts
+      : params.currentModelMeta?.supportedEfforts;
+  const modelSupportsEffort =
+    liveModelMeta?.supportsEffort !== undefined
+      ? liveModelMeta.supportsEffort
+      : params.currentModelMeta?.supportsEffort;
+
+  const currentEffortState = resolveModelEffortState({
+    provider: params.currentProvider,
+    currentEffort: params.currentEffort,
+    modelSupportedEfforts,
+    modelSupportsEffort,
+    sessionAvailableEfforts: capMatchesProvider
+      ? params.nativeCapabilities?.availableEfforts
+      : undefined,
+    sessionSupportsEffort: capMatchesProvider
+      ? params.nativeCapabilities?.supportsEffort
+      : undefined,
+    providerAvailableEfforts: params.currentProviderMeta?.availableEfforts,
+    providerSupportsEffort: params.currentProviderMeta?.supportsEffort,
+    includeCurrentEffort: false,
+  });
+
+  const displayedCurrentEffort =
+    !currentEffortState.supportsEffort || currentEffortState.choices.length === 0
+      ? (params.currentEffort ?? "")
+      : reconcileEffortForProvider(
+          params.currentEffort,
+          params.currentProvider,
+          currentEffortState.choices,
+        );
+
+  let activeTabEffortState: ResolvedModelEffortState;
+  if (!isCrossProviderTab) {
+    activeTabEffortState = currentEffortState;
+  } else {
+    const tabModels = params.activeTabProviderMeta?.models;
+    const allModelsExplicitlyUnsupported =
+      Boolean(tabModels?.length) &&
+      tabModels!.every(
+        (m) =>
+          m.supportsEffort === false ||
+          (Array.isArray(m.supportedEfforts) && m.supportedEfforts.length === 0),
+      );
+    activeTabEffortState = resolveModelEffortState({
+      provider: params.activeTabProviderId,
+      currentEffort: params.pendingEffortForActiveTab ?? null,
+      providerAvailableEfforts: params.activeTabProviderMeta?.availableEfforts,
+      providerSupportsEffort:
+        params.activeTabProviderMeta?.supportsEffort !== undefined
+          ? params.activeTabProviderMeta.supportsEffort
+          : allModelsExplicitlyUnsupported
+            ? false
+            : undefined,
+      includeCurrentEffort: false,
+    });
+  }
+
+  const activeTabEffortValue = !isCrossProviderTab
+    ? displayedCurrentEffort
+    : (params.pendingEffortForActiveTab ??
+      reconcileEffortForProvider(
+        displayedCurrentEffort,
+        params.activeTabProviderId,
+        activeTabEffortState.supportsEffort ? activeTabEffortState.choices : [],
+      ));
+
+  return {
+    isCrossProviderTab,
+    currentEffortState,
+    displayedCurrentEffort,
+    activeTabEffortState,
+    activeTabEffortValue,
+  };
+}
+
+export interface UseSessionNativeCapabilitiesSnapshotParams {
+  hubUrl: string;
+  sessionId?: string | null;
+  nodeId?: string | null;
+  provider?: string | null;
+  model?: string | null;
+  active?: boolean;
+  reconnectTick?: number;
+}
+
+/**
+ * Lightweight live `ProviderNativeCapabilitiesSnapshot` hook shared by SideChat and secondary
+ * composers. Fetches `/api/v1/sessions/:id/native-capabilities` (gated on `active`) and subscribes
+ * to live `SESSION_NATIVE_META_EVENT` updates so SideChat effort/capability display stays in lockstep
+ * with Main Composer and the actual runtime harness.
+ */
+export function useSessionNativeCapabilitiesSnapshot({
+  hubUrl,
+  sessionId,
+  nodeId,
+  provider,
+  model,
+  active = true,
+  reconnectTick = 0,
+}: UseSessionNativeCapabilitiesSnapshotParams): ProviderNativeCapabilitiesSnapshot | null {
+  const [snapshot, setSnapshot] = useState<ProviderNativeCapabilitiesSnapshot | null>(null);
+  const targetRef = useRef({
+    sessionId: sessionId ?? "",
+    nodeId: nodeId ?? "",
+    provider: provider ?? "",
+  });
+  targetRef.current = {
+    sessionId: sessionId ?? "",
+    nodeId: nodeId ?? "",
+    provider: provider ?? "",
+  };
+
+  useEffect(() => {
+    if (!active || !hubUrl || !sessionId) {
+      setSnapshot(null);
+      return;
+    }
+    let cancelled = false;
+    const ctrl = new AbortController();
+    void fetchSessionNativeCapabilities(hubUrl, sessionId, ctrl.signal)
+      .then((res) => {
+        if (!cancelled) setSnapshot(res);
+      })
+      .catch(() => {
+        // Gracefully ignore when Hub is older or offline
+      });
+    return () => {
+      cancelled = true;
+      ctrl.abort();
+    };
+  }, [active, hubUrl, sessionId, nodeId, provider, model, reconnectTick]);
+
+  useEffect(() => {
+    if (typeof window === "undefined" || !active || !sessionId) return;
+    const onNativeMeta = (evt: Event) => {
+      const detail = (evt as CustomEvent<SessionNativeMetaEventDetail>).detail;
+      if (!detail?.snapshot) return;
+      const cur = targetRef.current;
+      if (!cur.sessionId) return;
+      if (
+        !matchesNativeMetaEvent(detail, {
+          id: cur.sessionId,
+          nodeId: cur.nodeId,
+          provider: cur.provider,
+        })
+      ) {
+        return;
+      }
+      setSnapshot((prev) => mergeLiveNativeSnapshot(prev, detail.snapshot));
+    };
+    window.addEventListener(SESSION_NATIVE_META_EVENT, onNativeMeta);
+    return () => window.removeEventListener(SESSION_NATIVE_META_EVENT, onNativeMeta);
+  }, [active, sessionId]);
+
+  return snapshot;
 }
 
 export interface UseProviderModelCatalogOptions {

@@ -239,6 +239,12 @@ export const SESSION_PERMISSION_MODE_META: Readonly<
   },
 };
 
+export const SESSION_PERMISSION_INHERIT_META = {
+  shortLabel: "跟随",
+  label: "跟随主会话 (Follow Parent)",
+  description: "动态跟随主会话权限，主会话切换权限时实时同步。",
+} as const;
+
 export function resolveBotPermissionMode(
   bot?: Pick<BotSummary, "permissionMode" | "permissionPolicy" | "acpPermissionPolicy"> | null,
 ): SessionPermissionMode {
@@ -284,6 +290,22 @@ export function resolveSessionEffectivePermissionMode(
     return raw;
   }
   return resolveBotPermissionMode(bot);
+}
+
+/**
+ * Resolves a SideChat's live effective permission mode monotonically against its parent
+ * session's current effective permission mode (`null` = Follow Parent; explicit modes are
+ * always clamped to `parentEffectiveMode`).
+ */
+export function resolveSidechatEffectivePermissionMode(
+  permissionMode: SessionPermissionMode | null | undefined,
+  parentEffectiveMode: SessionPermissionMode,
+): SessionPermissionMode {
+  if (!permissionMode) return parentEffectiveMode;
+  return SESSION_PERMISSION_MODE_RANK[permissionMode] <=
+    SESSION_PERMISSION_MODE_RANK[parentEffectiveMode]
+    ? permissionMode
+    : parentEffectiveMode;
 }
 
 export function formatPermissionModeBadge(mode: SessionPermissionMode): {
