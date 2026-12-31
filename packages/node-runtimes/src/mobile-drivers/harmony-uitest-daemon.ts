@@ -106,6 +106,11 @@ export interface HarmonyDaemonSubprocessResult {
   stderr: string;
 }
 
+function parseRemoteSha256Digest(stdout: string): string | null {
+  const match = stdout.trim().match(/^([0-9a-fA-F]{64})(?:\s|$)/);
+  return match ? match[1]!.toLowerCase() : null;
+}
+
 function isExistingRegularFile(filePath: string): boolean {
   try {
     return existsSync(filePath) && statSync(filePath).isFile();
@@ -870,30 +875,81 @@ export class HarmonyUitestDaemonClient {
         signal: opts?.signal,
       });
 
-      // 2. Push `agent.so` and mark executable (`chmod +x`) if not already pushed with the same SHA-256
+      // 2. Ensure `/data/local/tmp/agent.so` matches the local SHA-256 and is executable (`chmod +x`).
+      //    On real HarmonyOS devices, overwriting an already-executable `/data/local/tmp/agent.so`
+      //    via `hdc file send` fails with EPERM ("operation not permitted") after node restarts.
+      //    Check the remote digest first (skipping re-upload when unchanged) and otherwise remove
+      //    the remote file before `hdc file send`. Pass `sha256sum ...` and `rm -f ...` as single
+      //    shell arguments so host `hdc` does not interpret `-f` as its own CLI flag.
       if (this.pushedAgentHashByKey.get(cleanKey) !== sha256) {
-        const pushRes = await this.runSubprocess(
+        let needsPush = true;
+        const shaRes = await this.runSubprocess(
           this.hdcBin,
-          ["-t", cleanKey, "file", "send", this.agentSoPath!, DEFAULT_HARMONY_AGENT_REMOTE_PATH],
-          { timeoutMs: Math.max(timeoutMs, 10_000), signal: opts?.signal },
-        );
-        if (pushRes.exitCode !== 0 || /\[Fail\]/i.test(`${pushRes.stdout}\n${pushRes.stderr}`)) {
-          throw new MobileCuaError(
-            "DRIVER_UNAVAILABLE",
-            `hdc file send agent.so failed: ${pushRes.stderr.trim() || pushRes.stdout.trim() || `exit ${pushRes.exitCode}`}`,
-          );
+          ["-t", cleanKey, "shell", `sha256sum ${DEFAULT_HARMONY_AGENT_REMOTE_PATH}`],
+          { timeoutMs: Math.min(timeoutMs, 4_000), signal: opts?.signal },
+        ).catch(() => null);
+        if (opts?.signal?.aborted) {
+          throw new MobileCuaError("DRIVER_UNAVAILABLE", "HarmonyOS daemon connect aborted");
         }
 
-        const chmodRes = await this.runSubprocess(
-          this.hdcBin,
-          ["-t", cleanKey, "shell", "chmod", "+x", DEFAULT_HARMONY_AGENT_REMOTE_PATH],
-          { timeoutMs: Math.max(timeoutMs, 5_000), signal: opts?.signal },
-        );
-        if (chmodRes.exitCode !== 0 || /\[Fail\]/i.test(`${chmodRes.stdout}\n${chmodRes.stderr}`)) {
-          throw new MobileCuaError(
-            "DRIVER_UNAVAILABLE",
-            `hdc chmod +x agent.so failed: ${chmodRes.stderr.trim() || chmodRes.stdout.trim() || `exit ${chmodRes.exitCode}`}`,
+        const remoteSha =
+          shaRes &&
+          shaRes.exitCode === 0 &&
+          !/\[Fail\]/i.test(`${shaRes.stdout}\n${shaRes.stderr}`)
+            ? parseRemoteSha256Digest(shaRes.stdout)
+            : null;
+
+        if (remoteSha && remoteSha === sha256.toLowerCase()) {
+          const chmodRes = await this.runSubprocess(
+            this.hdcBin,
+            ["-t", cleanKey, "shell", "chmod", "+x", DEFAULT_HARMONY_AGENT_REMOTE_PATH],
+            { timeoutMs: Math.max(timeoutMs, 5_000), signal: opts?.signal },
+          ).catch(() => null);
+          if (opts?.signal?.aborted) {
+            throw new MobileCuaError("DRIVER_UNAVAILABLE", "HarmonyOS daemon connect aborted");
+          }
+          if (
+            chmodRes &&
+            chmodRes.exitCode === 0 &&
+            !/\[Fail\]/i.test(`${chmodRes.stdout}\n${chmodRes.stderr}`)
+          ) {
+            needsPush = false;
+          }
+        }
+
+        if (needsPush) {
+          await this.runSubprocess(
+            this.hdcBin,
+            ["-t", cleanKey, "shell", `rm -f ${DEFAULT_HARMONY_AGENT_REMOTE_PATH}`],
+            { timeoutMs: Math.min(timeoutMs, 4_000), signal: opts?.signal },
+          ).catch(() => undefined);
+          if (opts?.signal?.aborted) {
+            throw new MobileCuaError("DRIVER_UNAVAILABLE", "HarmonyOS daemon connect aborted");
+          }
+
+          const pushRes = await this.runSubprocess(
+            this.hdcBin,
+            ["-t", cleanKey, "file", "send", this.agentSoPath!, DEFAULT_HARMONY_AGENT_REMOTE_PATH],
+            { timeoutMs: Math.max(timeoutMs, 10_000), signal: opts?.signal },
           );
+          if (pushRes.exitCode !== 0 || /\[Fail\]/i.test(`${pushRes.stdout}\n${pushRes.stderr}`)) {
+            throw new MobileCuaError(
+              "DRIVER_UNAVAILABLE",
+              `hdc file send agent.so failed: ${pushRes.stderr.trim() || pushRes.stdout.trim() || `exit ${pushRes.exitCode}`}`,
+            );
+          }
+
+          const chmodRes = await this.runSubprocess(
+            this.hdcBin,
+            ["-t", cleanKey, "shell", "chmod", "+x", DEFAULT_HARMONY_AGENT_REMOTE_PATH],
+            { timeoutMs: Math.max(timeoutMs, 5_000), signal: opts?.signal },
+          );
+          if (chmodRes.exitCode !== 0 || /\[Fail\]/i.test(`${chmodRes.stdout}\n${chmodRes.stderr}`)) {
+            throw new MobileCuaError(
+              "DRIVER_UNAVAILABLE",
+              `hdc chmod +x agent.so failed: ${chmodRes.stderr.trim() || chmodRes.stdout.trim() || `exit ${chmodRes.exitCode}`}`,
+            );
+          }
         }
 
         this.pushedAgentHashByKey.set(cleanKey, sha256);

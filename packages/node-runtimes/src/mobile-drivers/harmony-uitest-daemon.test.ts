@@ -354,6 +354,8 @@ describe("HarmonyUitestDaemonClient (:8012 JSON-RPC) & Stale PID Reaper", () => 
     expect(hdcCalls).toEqual([
       ["-t", "HMOS-1", "shell", "ps", "-ef"],
       ["-t", "HMOS-1", "shell", "kill", "-9", "9876"],
+      ["-t", "HMOS-1", "shell", "sha256sum /data/local/tmp/agent.so"],
+      ["-t", "HMOS-1", "shell", "rm -f /data/local/tmp/agent.so"],
       ["-t", "HMOS-1", "file", "send", agentPath, "/data/local/tmp/agent.so"],
       ["-t", "HMOS-1", "shell", "chmod", "+x", "/data/local/tmp/agent.so"],
       ["-t", "HMOS-1", "fport", `tcp:${mock.port}`, "tcp:8012"],
@@ -386,6 +388,8 @@ describe("HarmonyUitestDaemonClient (:8012 JSON-RPC) & Stale PID Reaper", () => 
     await daemonizeClient.click("HMOS-BG", 50, 80);
     expect(daemonizeCalls).toEqual([
       ["-t", "HMOS-BG", "shell", "ps", "-ef"],
+      ["-t", "HMOS-BG", "shell", "sha256sum /data/local/tmp/agent.so"],
+      ["-t", "HMOS-BG", "shell", "rm -f /data/local/tmp/agent.so"],
       ["-t", "HMOS-BG", "file", "send", agentPath, "/data/local/tmp/agent.so"],
       ["-t", "HMOS-BG", "shell", "chmod", "+x", "/data/local/tmp/agent.so"],
       ["-t", "HMOS-BG", "fport", `tcp:${daemonizeMock.port}`, "tcp:8012"],
@@ -421,6 +425,158 @@ describe("HarmonyUitestDaemonClient (:8012 JSON-RPC) & Stale PID Reaper", () => 
     expect(immediateClient.isConnected("HMOS-EXIT0")).toBe(true);
     await immediateClient.dispose();
     expect(immediateKilled).toEqual([]);
+  });
+
+  it("skips file send on remote sha256sum hit and runs single-arg rm -f before send on miss or chmod failure", async () => {
+    const tmp = realpathSync(mkdtempSync(join(tmpdir(), "nous-hmos-agent-sync-")));
+    tempDirs.push(tmp);
+    const agentPath = join(tmp, "agent.so");
+    const agentBytes = Buffer.from("harmony-agent-so-restart-test");
+    writeFileSync(agentPath, agentBytes);
+    const goodSha = createHash("sha256").update(agentBytes).digest("hex");
+
+    // 1. Remote sha256sum matches local hash -> skip `file send` & `rm -f`, only ensure `chmod +x`
+    const hitMock = await startMockUitestDaemon({ echoId: false, trailingNewline: false });
+    const hitCalls: string[][] = [];
+    const hitClient = new HarmonyUitestDaemonClient({
+      hdcBin: "/opt/hdc/hdc",
+      agentSoPath: agentPath,
+      localPort: hitMock.port,
+      runSubprocess: async (_cmd, args) => {
+        hitCalls.push([...args]);
+        if (args[2] === "shell" && args[3] === "sha256sum /data/local/tmp/agent.so") {
+          return {
+            exitCode: 0,
+            stdout: `${goodSha.toUpperCase()}  /data/local/tmp/agent.so\n`,
+            stderr: "",
+          };
+        }
+        return { exitCode: 0, stdout: "ok\n", stderr: "" };
+      },
+    });
+    daemons.push(hitClient);
+
+    await hitClient.click("HMOS-HIT", 10, 20);
+    expect(hitCalls).toEqual([
+      ["-t", "HMOS-HIT", "shell", "ps", "-ef"],
+      ["-t", "HMOS-HIT", "shell", "sha256sum /data/local/tmp/agent.so"],
+      ["-t", "HMOS-HIT", "shell", "chmod", "+x", "/data/local/tmp/agent.so"],
+      ["-t", "HMOS-HIT", "fport", `tcp:${hitMock.port}`, "tcp:8012"],
+      ["-t", "HMOS-HIT", "shell", "uitest", "start-daemon", "singleness"],
+    ]);
+    expect(hitCalls.some((a) => a[2] === "file" && a[3] === "send")).toBe(false);
+    expect(hitCalls.some((a) => a[3]?.startsWith("rm -f"))).toBe(false);
+
+    // 2. Remote sha256sum mismatch -> single-arg `shell "rm -f /data/local/tmp/agent.so"` then `file send` + `chmod +x`
+    const mismatchMock = await startMockUitestDaemon({ echoId: false, trailingNewline: false });
+    const mismatchCalls: string[][] = [];
+    const mismatchClient = new HarmonyUitestDaemonClient({
+      hdcBin: "/opt/hdc/hdc",
+      agentSoPath: agentPath,
+      localPort: mismatchMock.port,
+      runSubprocess: async (_cmd, args) => {
+        mismatchCalls.push([...args]);
+        if (args[2] === "shell" && args[3] === "sha256sum /data/local/tmp/agent.so") {
+          return {
+            exitCode: 0,
+            stdout: `${"0".repeat(64)}  /data/local/tmp/agent.so\n`,
+            stderr: "",
+          };
+        }
+        return { exitCode: 0, stdout: "ok\n", stderr: "" };
+      },
+    });
+    daemons.push(mismatchClient);
+
+    await mismatchClient.click("HMOS-MISMATCH", 30, 40);
+    expect(mismatchCalls).toEqual([
+      ["-t", "HMOS-MISMATCH", "shell", "ps", "-ef"],
+      ["-t", "HMOS-MISMATCH", "shell", "sha256sum /data/local/tmp/agent.so"],
+      ["-t", "HMOS-MISMATCH", "shell", "rm -f /data/local/tmp/agent.so"],
+      ["-t", "HMOS-MISMATCH", "file", "send", agentPath, "/data/local/tmp/agent.so"],
+      ["-t", "HMOS-MISMATCH", "shell", "chmod", "+x", "/data/local/tmp/agent.so"],
+      ["-t", "HMOS-MISMATCH", "fport", `tcp:${mismatchMock.port}`, "tcp:8012"],
+      ["-t", "HMOS-MISMATCH", "shell", "uitest", "start-daemon", "singleness"],
+    ]);
+
+    // 3. Remote file missing & `rm -f` returns non-zero exit -> does not block `file send` + `chmod +x`
+    const missingMock = await startMockUitestDaemon({ echoId: false, trailingNewline: false });
+    const missingCalls: string[][] = [];
+    const missingClient = new HarmonyUitestDaemonClient({
+      hdcBin: "/opt/hdc/hdc",
+      agentSoPath: agentPath,
+      localPort: missingMock.port,
+      runSubprocess: async (_cmd, args) => {
+        missingCalls.push([...args]);
+        if (args[2] === "shell" && args[3] === "sha256sum /data/local/tmp/agent.so") {
+          return {
+            exitCode: 1,
+            stdout: "",
+            stderr: "sha256sum: /data/local/tmp/agent.so: No such file or directory\n",
+          };
+        }
+        if (args[2] === "shell" && args[3] === "rm -f /data/local/tmp/agent.so") {
+          return {
+            exitCode: 1,
+            stdout: "",
+            stderr: "rm: /data/local/tmp/agent.so: No such file or directory\n",
+          };
+        }
+        return { exitCode: 0, stdout: "ok\n", stderr: "" };
+      },
+    });
+    daemons.push(missingClient);
+
+    await missingClient.click("HMOS-MISSING", 50, 60);
+    expect(missingCalls).toEqual([
+      ["-t", "HMOS-MISSING", "shell", "ps", "-ef"],
+      ["-t", "HMOS-MISSING", "shell", "sha256sum /data/local/tmp/agent.so"],
+      ["-t", "HMOS-MISSING", "shell", "rm -f /data/local/tmp/agent.so"],
+      ["-t", "HMOS-MISSING", "file", "send", agentPath, "/data/local/tmp/agent.so"],
+      ["-t", "HMOS-MISSING", "shell", "chmod", "+x", "/data/local/tmp/agent.so"],
+      ["-t", "HMOS-MISSING", "fport", `tcp:${missingMock.port}`, "tcp:8012"],
+      ["-t", "HMOS-MISSING", "shell", "uitest", "start-daemon", "singleness"],
+    ]);
+
+    // 4. Remote sha256sum matches but initial `chmod +x` fails -> falls back to `rm -f` + `file send` + `chmod +x`
+    const chmodFallbackMock = await startMockUitestDaemon({ echoId: false, trailingNewline: false });
+    const chmodFallbackCalls: string[][] = [];
+    let chmodAttempts = 0;
+    const chmodFallbackClient = new HarmonyUitestDaemonClient({
+      hdcBin: "/opt/hdc/hdc",
+      agentSoPath: agentPath,
+      localPort: chmodFallbackMock.port,
+      runSubprocess: async (_cmd, args) => {
+        chmodFallbackCalls.push([...args]);
+        if (args[2] === "shell" && args[3] === "sha256sum /data/local/tmp/agent.so") {
+          return {
+            exitCode: 0,
+            stdout: `${goodSha}  /data/local/tmp/agent.so\n`,
+            stderr: "",
+          };
+        }
+        if (args[2] === "shell" && args[3] === "chmod") {
+          chmodAttempts += 1;
+          if (chmodAttempts === 1) {
+            return { exitCode: 1, stdout: "", stderr: "chmod: Operation not permitted\n" };
+          }
+        }
+        return { exitCode: 0, stdout: "ok\n", stderr: "" };
+      },
+    });
+    daemons.push(chmodFallbackClient);
+
+    await chmodFallbackClient.click("HMOS-CHMOD-FB", 70, 80);
+    expect(chmodFallbackCalls).toEqual([
+      ["-t", "HMOS-CHMOD-FB", "shell", "ps", "-ef"],
+      ["-t", "HMOS-CHMOD-FB", "shell", "sha256sum /data/local/tmp/agent.so"],
+      ["-t", "HMOS-CHMOD-FB", "shell", "chmod", "+x", "/data/local/tmp/agent.so"],
+      ["-t", "HMOS-CHMOD-FB", "shell", "rm -f /data/local/tmp/agent.so"],
+      ["-t", "HMOS-CHMOD-FB", "file", "send", agentPath, "/data/local/tmp/agent.so"],
+      ["-t", "HMOS-CHMOD-FB", "shell", "chmod", "+x", "/data/local/tmp/agent.so"],
+      ["-t", "HMOS-CHMOD-FB", "fport", `tcp:${chmodFallbackMock.port}`, "tcp:8012"],
+      ["-t", "HMOS-CHMOD-FB", "shell", "uitest", "start-daemon", "singleness"],
+    ]);
   });
 
   it("falls back transparently to hdc shell uitest uiInput when agent.so is unset and always enforces PASSWORD_FIELD_BLOCKED", async () => {
