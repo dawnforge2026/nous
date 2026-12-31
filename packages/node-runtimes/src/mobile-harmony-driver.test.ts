@@ -891,4 +891,57 @@ Focus window: 42
 
     await bridge.dispose();
   });
+
+  it("uses HarmonyUitestDaemonClient.captureLayout() fast path in dumpLayout() with transparent fallback to hdc shell uitest dumpLayout", async () => {
+    const tmp = realpathSync(mkdtempSync(join(tmpdir(), "nous-hmos-fast-layout-")));
+    tempDirs.push(tmp);
+    const agentPath = join(tmp, "agent.so");
+    writeFileSync(agentPath, "agent-so");
+
+    const fastLayout = makeSampleHarmonyLayout({ buttonText: "FastDaemonBtn" });
+    const daemonCaptureMock = vi.fn(async () => fastLayout);
+    const fakeDaemon = {
+      isEnabled: () => true,
+      captureLayout: daemonCaptureMock,
+      dispose: async () => undefined,
+    } as unknown as import("./mobile-harmony-driver.js").HarmonyUitestDaemonClient;
+
+    const hdcCalls: string[][] = [];
+    const adapter = new HarmonyHdcAdapter({
+      hdcBin: "/opt/hdc/hdc",
+      daemonClient: fakeDaemon,
+      runSubprocess: async (_cmd, args): Promise<SafeSubprocessResult> => {
+        hdcCalls.push([...args]);
+        if (args[2] === "shell" && args[3] === "uitest" && args[4] === "dumpLayout") {
+          return { exitCode: 0, stdout: "DumpLayout ok\n", stderr: "" };
+        }
+        if (args[2] === "file" && args[3] === "recv") {
+          writeFileSync(
+            args[5]!,
+            JSON.stringify(makeSampleHarmonyLayout({ buttonText: "FallbackHdcBtn" })),
+            "utf8",
+          );
+          return { exitCode: 0, stdout: "FileTransfer finish\n", stderr: "" };
+        }
+        return { exitCode: 0, stdout: "", stderr: "" };
+      },
+    });
+
+    // 1. Fast path succeeds -> zero hdc shell uitest dumpLayout / file recv calls!
+    const fastRes = await adapter.dumpLayout("HMOS-FAST");
+    expect(daemonCaptureMock).toHaveBeenCalledTimes(1);
+    expect(hdcCalls).toHaveLength(0);
+    expect(fastRes.foregroundApp).toBe("com.example.hmos.shop");
+    expect(fastRes.screenSize).toEqual({ width: 1260, height: 2720 });
+    expect(JSON.stringify(fastRes.layout)).toContain("FastDaemonBtn");
+
+    // 2. Daemon throws -> transparent zero-regression fallback to `hdc shell uitest dumpLayout` + `hdc file recv`
+    daemonCaptureMock.mockRejectedValueOnce(new Error("daemon disconnected"));
+    const fbRes = await adapter.dumpLayout("HMOS-FAST");
+    expect(daemonCaptureMock).toHaveBeenCalledTimes(2);
+    expect(hdcCalls.some((a) => a.includes("dumpLayout"))).toBe(true);
+    expect(hdcCalls.some((a) => a.includes("recv"))).toBe(true);
+    expect(fbRes.foregroundApp).toBe("com.example.hmos.shop");
+    expect(JSON.stringify(fbRes.layout)).toContain("FallbackHdcBtn");
+  });
 });

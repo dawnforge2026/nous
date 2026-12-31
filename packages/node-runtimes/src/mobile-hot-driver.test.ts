@@ -126,8 +126,8 @@ describe("Mobile Loopback Hot Drivers (SSRF Guard + WDA HTTP + Android Hot HTTP)
       if (req.url === "/wda/activeAppInfo") {
         return reply(200, { value: { bundleId: "com.example.ios", name: "Example", pid: 42 } });
       }
-      // Simulate WDA session expiration once on /wda/tap/0
-      if (req.url === `/session/${activeSession}/wda/tap/0` && !expiredOnce) {
+      // Simulate WDA session expiration once on /wda/tap
+      if (req.url === `/session/${activeSession}/wda/tap` && !expiredOnce) {
         expiredOnce = true;
         return reply(404, { value: { error: "invalid session id", message: "Session does not exist" } });
       }
@@ -162,6 +162,96 @@ describe("Mobile Loopback Hot Drivers (SSRF Guard + WDA HTTP + Android Hot HTTP)
     expect(sessionSeq).toBe(2);
     expect(calls.some((c) => c.includes("/wda/dragfromtoforduration"))).toBe(true);
     expect(calls.some((c) => c.includes("/wda/apps/launch"))).toBe(true);
+  });
+
+  it("uses modern Appium WDA POST /wda/tap first and falls back once to legacy /wda/tap/0 on HTTP 404 / Unhandled endpoint", async () => {
+    // 1. Modern Appium WDA (v7+ / v11+): only /wda/tap exists, /wda/tap/0 is unhandled
+    const modernCalls: Array<{ url: string; body: Record<string, unknown> }> = [];
+    const modernUrl = await startHttpMock((req, reply) => {
+      if (req.method === "POST" && req.url === "/session") {
+        return reply(200, { sessionId: "wda-modern-1", value: { sessionId: "wda-modern-1" } });
+      }
+      if (req.method === "POST" && req.url === "/session/wda-modern-1/wda/tap") {
+        modernCalls.push({ url: req.url, body: req.body });
+        return reply(200, { value: null });
+      }
+      if (req.url.endsWith("/wda/tap/0")) {
+        return reply(404, { value: `Unhandled endpoint: ${req.url}` });
+      }
+      return reply(200, { value: null });
+    });
+
+    const modernWda = new WdaHttpClient({ baseUrl: modernUrl });
+    await modernWda.tap(142, 318);
+    expect(modernCalls).toEqual([{ url: "/session/wda-modern-1/wda/tap", body: { x: 142, y: 318 } }]);
+
+    // 2. Legacy WDA returning 404 "Unhandled endpoint" for /wda/tap -> falls back to /wda/tap/0 without recreating session
+    let legacySessionSeq = 0;
+    const legacyCalls: Array<{ url: string; body: Record<string, unknown> }> = [];
+    const legacyUnhandledUrl = await startHttpMock((req, reply) => {
+      if (req.method === "POST" && req.url === "/session") {
+        legacySessionSeq += 1;
+        return reply(200, {
+          sessionId: `wda-legacy-${legacySessionSeq}`,
+          value: { sessionId: `wda-legacy-${legacySessionSeq}` },
+        });
+      }
+      if (req.url.endsWith("/wda/tap")) {
+        legacyCalls.push({ url: req.url, body: req.body });
+        return reply(404, { value: `Unhandled endpoint: ${req.url}` });
+      }
+      if (req.url.endsWith("/wda/tap/0")) {
+        legacyCalls.push({ url: req.url, body: req.body });
+        return reply(200, { value: null });
+      }
+      return reply(200, { value: null });
+    });
+
+    const legacyUnhandledWda = new WdaHttpClient({ baseUrl: legacyUnhandledUrl });
+    await legacyUnhandledWda.tap(88, 199);
+    expect(legacySessionSeq).toBe(1);
+    expect(legacyCalls).toEqual([
+      { url: "/session/wda-legacy-1/wda/tap", body: { x: 88, y: 199 } },
+      { url: "/session/wda-legacy-1/wda/tap/0", body: { x: 88, y: 199 } },
+    ]);
+
+    // 3. Minimal legacy mock returning generic 404 for /wda/tap -> still falls back to /wda/tap/0
+    const minimalCalls: string[] = [];
+    const minimalLegacyUrl = await startHttpMock((req, reply) => {
+      if (req.method === "POST" && req.url === "/session") {
+        return reply(200, { sessionId: "wda-min-1", value: { sessionId: "wda-min-1" } });
+      }
+      minimalCalls.push(`${req.method} ${req.url}`);
+      if (req.url.endsWith("/wda/tap/0")) {
+        return reply(200, { value: null });
+      }
+      if (req.url.endsWith("/wda/tap")) {
+        return reply(404, { value: { error: "not found" } });
+      }
+      return reply(200, { value: null });
+    });
+
+    const minimalLegacyWda = new WdaHttpClient({ baseUrl: minimalLegacyUrl });
+    await minimalLegacyWda.tap(20, 40);
+    expect(minimalCalls.some((c) => c === "POST /session/wda-min-1/wda/tap")).toBe(true);
+    expect(minimalCalls.some((c) => c === "POST /session/wda-min-1/wda/tap/0")).toBe(true);
+
+    // 4. Non-404 non-unhandled server error (500) surfaces error without falling back to /wda/tap/0
+    const errCalls: string[] = [];
+    const errUrl = await startHttpMock((req, reply) => {
+      if (req.method === "POST" && req.url === "/session") {
+        return reply(200, { sessionId: "wda-err-1", value: { sessionId: "wda-err-1" } });
+      }
+      errCalls.push(`${req.method} ${req.url}`);
+      if (req.url.endsWith("/wda/tap")) {
+        return reply(500, { value: { error: "unknown error", message: "springboard crashed" } });
+      }
+      return reply(200, { value: null });
+    });
+
+    const errWda = new WdaHttpClient({ baseUrl: errUrl });
+    await expect(errWda.tap(10, 20)).rejects.toThrow(/springboard crashed/);
+    expect(errCalls.some((c) => c.endsWith("/wda/tap/0"))).toBe(false);
   });
 
   it("drives loopback Android Hot HTTP endpoints cleanly", async () => {
@@ -422,7 +512,7 @@ describe("Mobile Loopback Hot Drivers (SSRF Guard + WDA HTTP + Android Hot HTTP)
       y: 80,
     });
     expect(wdaTap.driverUsed).toBe("ios_wda_http");
-    expect(wdaCalls.some((c) => c.includes("/wda/tap/0"))).toBe(true);
+    expect(wdaCalls.some((c) => c.endsWith("/wda/tap"))).toBe(true);
 
     // Without WDA and without idb, simulator UI action fails cleanly with DRIVER_UNAVAILABLE
     const noIdbCli = new IosCliAdapter({

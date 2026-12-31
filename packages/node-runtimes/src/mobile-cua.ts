@@ -72,7 +72,11 @@ import {
 } from "@nous/protocol";
 import { redactBrowserText } from "./browser-bridge.js";
 import { sleepAbortable } from "./desktop-cua-script-runner.js";
-import { AdbWireClient } from "./mobile-adb-wire.js";
+import {
+  AdbWireClient,
+  AndroidScrcpyHotDriver,
+  resolveScrcpyServerJarPath,
+} from "./mobile-adb-wire.js";
 import { extractMobileCuaErrorCodeFromUnknown, MobileCuaError } from "./mobile-cua-error.js";
 import {
   compileMobileCuaFlow,
@@ -837,6 +841,7 @@ export interface MobileCuaDriverBackend {
     payload: MobileCuaBackendActionPayload,
     opts?: { signal?: AbortSignal },
   ): Promise<MobileCuaBackendActionResponse>;
+  dispose?(): Promise<void> | void;
 }
 
 const ANDROID_KEYCODES: Record<string, number> = {
@@ -929,10 +934,19 @@ export class DefaultMobileCuaDriverBackend implements MobileCuaDriverBackend {
   private readonly harmonyHdc: HarmonyHdcAdapter;
   private readonly wdaClients = new Map<string, WdaHttpClient>();
   private readonly androidHotClients = new Map<string, AndroidHotHttpClient>();
+  private readonly androidScrcpyDrivers = new Map<string, AndroidScrcpyHotDriver>();
+  private readonly androidScreenSizeCache = new Map<string, MobileCuaScreenSize>();
   private readonly iosLogicalScreenSizeCache = new Map<string, MobileCuaScreenSize>();
   private readonly harmonyScreenSizeCache = new Map<string, MobileCuaScreenSize>();
   private readonly fetchImpl?: typeof fetch;
   private readonly transcodeImage?: MobileImageTranscodeFn;
+  private readonly env?: NodeJS.ProcessEnv;
+  private readonly scrcpyServerPath?: string | null;
+  private readonly scrcpyServerVersion?: string;
+  private readonly createScrcpyDriver?: (opts: {
+    serial: string;
+    screenSize?: MobileCuaScreenSize;
+  }) => AndroidScrcpyHotDriver;
 
   constructor(
     private readonly getPolicy: () => MobileCuaPolicy,
@@ -942,6 +956,13 @@ export class DefaultMobileCuaDriverBackend implements MobileCuaDriverBackend {
       harmonyHdc?: HarmonyHdcAdapter;
       fetchImpl?: typeof fetch;
       transcodeImage?: MobileImageTranscodeFn;
+      env?: NodeJS.ProcessEnv;
+      scrcpyServerPath?: string | null;
+      scrcpyServerVersion?: string;
+      createScrcpyDriver?: (opts: {
+        serial: string;
+        screenSize?: MobileCuaScreenSize;
+      }) => AndroidScrcpyHotDriver;
     } = {},
   ) {
     const policy = getPolicy();
@@ -952,9 +973,61 @@ export class DefaultMobileCuaDriverBackend implements MobileCuaDriverBackend {
         port: policy.adbPort,
       });
     this.iosCli = opts.iosCli ?? new IosCliAdapter();
-    this.harmonyHdc = opts.harmonyHdc ?? new HarmonyHdcAdapter();
+    this.harmonyHdc = opts.harmonyHdc ?? new HarmonyHdcAdapter({ env: opts.env });
     this.fetchImpl = opts.fetchImpl;
     this.transcodeImage = opts.transcodeImage;
+    this.env = opts.env;
+    this.scrcpyServerPath = opts.scrcpyServerPath;
+    this.scrcpyServerVersion = opts.scrcpyServerVersion;
+    this.createScrcpyDriver = opts.createScrcpyDriver;
+  }
+
+  private getAndroidScrcpyDriver(device: MobileCuaDeviceInfo): AndroidScrcpyHotDriver | null {
+    const key = normalizeMobileCuaDeviceId(device.deviceId);
+    const knownSize = device.screenSize ?? this.androidScreenSizeCache.get(key);
+    let driver = this.androidScrcpyDrivers.get(key);
+    if (driver) {
+      if (knownSize) {
+        driver.setScreenSize(knownSize.width, knownSize.height);
+      }
+      return driver;
+    }
+
+    if (this.createScrcpyDriver) {
+      driver = this.createScrcpyDriver({
+        serial: device.deviceId,
+        ...(knownSize ? { screenSize: knownSize } : {}),
+      });
+      this.androidScrcpyDrivers.set(key, driver);
+      return driver;
+    }
+
+    const jarPath = resolveScrcpyServerJarPath({
+      scrcpyServerPath: this.scrcpyServerPath,
+      env: this.env,
+    });
+    if (!jarPath) {
+      return null;
+    }
+
+    driver = new AndroidScrcpyHotDriver({
+      serial: device.deviceId,
+      scrcpyServerPath: jarPath,
+      ...(this.scrcpyServerVersion ? { scrcpyVersion: this.scrcpyServerVersion } : {}),
+      ...(knownSize ? { screenSize: knownSize } : {}),
+      env: this.env,
+    });
+    this.androidScrcpyDrivers.set(key, driver);
+    return driver;
+  }
+
+  public async dispose(): Promise<void> {
+    const scrcpyDrivers = [...this.androidScrcpyDrivers.values()];
+    this.androidScrcpyDrivers.clear();
+    await Promise.all([
+      ...scrcpyDrivers.map((driver) => driver.dispose().catch(() => undefined)),
+      this.harmonyHdc.dispose().catch(() => undefined),
+    ]);
   }
 
   private getHotDriverUrl(deviceId: string): string | undefined {
@@ -1457,6 +1530,9 @@ export class DefaultMobileCuaDriverBackend implements MobileCuaDriverBackend {
       this.getForegroundApp(device, opts),
     ]);
     const screenSize = parseAndroidWmSize(wmOut) ?? device.screenSize;
+    if (screenSize) {
+      this.androidScreenSizeCache.set(normalizeMobileCuaDeviceId(device.deviceId), screenSize);
+    }
     return {
       driverUsed: "adb_wire",
       ...(fg ? { foregroundApp: fg } : {}),
@@ -1807,10 +1883,22 @@ export class DefaultMobileCuaDriverBackend implements MobileCuaDriverBackend {
       return { driverUsed: "android_hot_http" };
     }
 
-    // Android zero-spawn ADB wire protocol!
+    // Android optional binary scrcpy hot channel (`NOUS_SCRCPY_SERVER_PATH`) with
+    // transparent fallback to `adb_wire` on any error or unsupported action
     const serial = device.deviceId;
     const x = Math.round(payload.x ?? 0);
     const y = Math.round(payload.y ?? 0);
+
+    const scrcpyHandled = await this.tryExecuteViaAndroidScrcpy(device, payload, {
+      x,
+      y,
+      signal: opts?.signal,
+    });
+    if (scrcpyHandled) {
+      return { driverUsed: "android_scrcpy" };
+    }
+
+    // Android zero-spawn ADB wire protocol!
     switch (action) {
       case "tap":
         await this.adbWire.shell(serial, `input tap ${x} ${y}`, opts);
@@ -1875,6 +1963,92 @@ export class DefaultMobileCuaDriverBackend implements MobileCuaDriverBackend {
       }
     }
   }
+
+  private async tryExecuteViaAndroidScrcpy(
+    device: MobileCuaDeviceInfo,
+    payload: MobileCuaBackendActionPayload,
+    ctx: { x: number; y: number; signal?: AbortSignal },
+  ): Promise<boolean> {
+    const action = payload.action;
+    if (action === "launch_app" || action === "stop_app" || action === "open_url") {
+      return false;
+    }
+
+    const scrcpy = this.getAndroidScrcpyDriver(device);
+    if (!scrcpy || (!scrcpy.isConnected() && !scrcpy.isAvailable())) {
+      return false;
+    }
+
+    const key = normalizeMobileCuaDeviceId(device.deviceId);
+    let knownSize = device.screenSize ?? this.androidScreenSizeCache.get(key);
+    if (
+      !knownSize &&
+      (action === "tap" || action === "double_tap" || action === "long_press" || action === "swipe")
+    ) {
+      const wmOut = await this.adbWire
+        .shell(device.deviceId, "wm size", { timeoutMs: 2_000, signal: ctx.signal })
+        .catch(() => "");
+      const parsed = parseAndroidWmSize(wmOut);
+      if (parsed) {
+        this.androidScreenSizeCache.set(key, parsed);
+        knownSize = parsed;
+      }
+    }
+    if (knownSize) {
+      scrcpy.setScreenSize(knownSize.width, knownSize.height);
+    }
+
+    const rpcOpts = { signal: ctx.signal };
+    try {
+      switch (action) {
+        case "tap":
+          await scrcpy.tap(ctx.x, ctx.y, rpcOpts);
+          return true;
+        case "double_tap":
+          await scrcpy.doubleTap(ctx.x, ctx.y, rpcOpts);
+          return true;
+        case "long_press": {
+          const dur = Math.max(200, Math.min(5_000, Math.round(payload.durationMs ?? 800)));
+          await scrcpy.longPress(ctx.x, ctx.y, dur, rpcOpts);
+          return true;
+        }
+        case "swipe": {
+          const ex = Math.round(payload.endX ?? ctx.x);
+          const ey = Math.round(payload.endY ?? ctx.y);
+          const dur = Math.max(50, Math.min(5_000, Math.round(payload.durationMs ?? 300)));
+          await scrcpy.swipe(ctx.x, ctx.y, ex, ey, dur, rpcOpts);
+          return true;
+        }
+        case "type_text":
+          await scrcpy.typeText(payload.text ?? "", rpcOpts);
+          return true;
+        case "press_key": {
+          const rawKey = (payload.key ?? "").trim().toLowerCase();
+          const code = ANDROID_KEYCODES[rawKey] ?? Number.parseInt(rawKey, 10);
+          if (!Number.isInteger(code) || code <= 0) {
+            throw new MobileCuaError("UNSUPPORTED_ACTION", `Unknown Android key "${payload.key}"`);
+          }
+          await scrcpy.pressKey(code, rpcOpts);
+          return true;
+        }
+        case "back":
+          await scrcpy.pressKey(ANDROID_KEYCODES.back!, rpcOpts);
+          return true;
+        case "home":
+          await scrcpy.pressKey(ANDROID_KEYCODES.home!, rpcOpts);
+          return true;
+        default:
+          return false;
+      }
+    } catch (err) {
+      if (ctx.signal?.aborted) throw err;
+      if (err instanceof MobileCuaError && err.code === "UNSUPPORTED_ACTION") {
+        throw err;
+      }
+      // Transparent zero-regression fallback to `adb_wire`
+      return false;
+    }
+  }
 }
 
 interface StoredSnapshotRecord {
@@ -1904,6 +2078,13 @@ export interface MobileCuaBridgeOptions {
   harmonyHdc?: HarmonyHdcAdapter;
   fetchImpl?: typeof fetch;
   transcodeImage?: MobileImageTranscodeFn;
+  env?: NodeJS.ProcessEnv;
+  scrcpyServerPath?: string | null;
+  scrcpyServerVersion?: string;
+  createScrcpyDriver?: (opts: {
+    serial: string;
+    screenSize?: MobileCuaScreenSize;
+  }) => AndroidScrcpyHotDriver;
   /** TTL (ms) for discovered device metadata cache (default 12_000 ms; 0 disables). */
   deviceCacheTtlMs?: number;
   /** Short-TTL (ms) for read-only snapshot cache (`0` disables; defaults to 2_500 ms general / 4_000 ms for `harmony_hdc`). */
@@ -2088,6 +2269,10 @@ export class MobileCuaBridge {
         harmonyHdc: opts.harmonyHdc,
         fetchImpl: opts.fetchImpl,
         transcodeImage: opts.transcodeImage,
+        env: opts.env,
+        scrcpyServerPath: opts.scrcpyServerPath,
+        scrcpyServerVersion: opts.scrcpyServerVersion,
+        createScrcpyDriver: opts.createScrcpyDriver,
       });
   }
 
@@ -4671,6 +4856,7 @@ export class MobileCuaBridge {
   public async dispose(): Promise<void> {
     this.stopAllStreams("bridge_disposed");
     await this.replPool.dispose();
+    await this.backend.dispose?.();
     this.trajectoryStore.clearAll();
     this.snapshotsByDevice.clear();
     this.snapshotCache.clear();

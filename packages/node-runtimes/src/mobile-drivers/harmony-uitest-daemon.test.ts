@@ -8,6 +8,8 @@ import { PassThrough } from "node:stream";
 import type { ChildProcess } from "node:child_process";
 import { afterEach, describe, expect, it } from "vitest";
 import {
+  extractJsonObjectMessages,
+  HARMONY_HYPIUM_HELPER_MODULE,
   HarmonyHdcAdapter,
   HarmonyUitestDaemonClient,
   parseStaleHarmonyUitestPids,
@@ -60,10 +62,29 @@ describe("HarmonyUitestDaemonClient (:8012 JSON-RPC) & Stale PID Reaper", () => 
     }
   });
 
-  async function startMockUitestDaemon(
-    onRpc?: (req: { id: number; method: string; params: { this: string | null; args: unknown[] } }) => unknown,
-  ): Promise<{ port: number; requests: Array<{ id: number; method: string; params: { this: string | null; args: unknown[] } }> }> {
-    const requests: Array<{ id: number; method: string; params: { this: string | null; args: unknown[] } }> = [];
+  interface MockHypiumRequest {
+    module: string;
+    method: string;
+    params: {
+      api: string;
+      this?: string | null;
+      args: unknown[];
+      message_type?: string;
+    };
+    request_id: string;
+  }
+
+  async function startMockUitestDaemon(opts?: {
+    onRpc?: (req: MockHypiumRequest) => { result?: unknown; exception?: unknown; error?: unknown };
+    echoId?: boolean;
+    trailingNewline?: boolean;
+    fragmentResponse?: boolean;
+  }): Promise<{ port: number; requests: MockHypiumRequest[] }> {
+    const requests: MockHypiumRequest[] = [];
+    const echoId = opts?.echoId ?? true;
+    const trailingNewline = opts?.trailingNewline ?? true;
+    const fragmentResponse = opts?.fragmentResponse ?? true;
+
     const server = createServer((socket: Socket) => {
       let buf = "";
       socket.on("data", (chunk) => {
@@ -73,24 +94,44 @@ describe("HarmonyUitestDaemonClient (:8012 JSON-RPC) & Stale PID Reaper", () => 
           const line = buf.slice(0, idx).trim();
           buf = buf.slice(idx + 1);
           if (line) {
-            const req = JSON.parse(line) as {
-              id: number;
-              method: string;
-              params: { this: string | null; args: unknown[] };
-            };
+            const req = JSON.parse(line) as MockHypiumRequest;
             requests.push(req);
-            const result = onRpc
-              ? onRpc(req)
-              : req.method === "Driver.create"
-                ? "Driver#0"
-                : { ok: true };
-            const resp = `${JSON.stringify({ id: req.id, result })}\n`;
-            // Fragment across 2 TCP writes to verify line framing
-            const half = Math.max(1, Math.floor(resp.length / 2));
-            socket.write(resp.slice(0, half));
-            setTimeout(() => {
-              if (!socket.destroyed) socket.write(resp.slice(half));
-            }, 2);
+            const custom = opts?.onRpc?.(req);
+            let payload: Record<string, unknown>;
+            if (custom) {
+              payload = {
+                ...(echoId ? { request_id: req.request_id } : {}),
+                ...custom,
+              };
+            } else {
+              const result =
+                req.method === "callHypiumApi" && req.params.api === "Driver.create"
+                  ? "Driver#0"
+                  : req.method === "Captures" && req.params.api === "captureLayout"
+                    ? JSON.stringify({
+                        attributes: {
+                          type: "root",
+                          bundleName: "com.example.hmos.fast",
+                          bounds: "[0,0][1080,2406]",
+                        },
+                        children: [],
+                      })
+                    : { ok: true };
+              payload = {
+                ...(echoId ? { id: Number(req.request_id) } : {}),
+                result,
+              };
+            }
+            const resp = `${JSON.stringify(payload)}${trailingNewline ? "\n" : ""}`;
+            if (fragmentResponse) {
+              const half = Math.max(1, Math.floor(resp.length / 2));
+              socket.write(resp.slice(0, half));
+              setTimeout(() => {
+                if (!socket.destroyed) socket.write(resp.slice(half));
+              }, 2);
+            } else {
+              socket.write(resp);
+            }
           }
           idx = buf.indexOf("\n");
         }
@@ -137,11 +178,48 @@ describe("HarmonyUitestDaemonClient (:8012 JSON-RPC) & Stale PID Reaper", () => 
     ]);
   });
 
-  it("speaks newline-delimited JSON-RPC (Driver.create -> Driver#0 -> click/doubleClick/longClick/swipe/inputText/pressBack/pressHome) and auto-evicts on idle", async () => {
-    const mock = await startMockUitestDaemon();
+  it("speaks Hypium callHypiumApi & Captures/captureLayout wire envelopes, parses responses with or without id/newline, surfaces exception, and auto-evicts on idle", async () => {
+    // 1. Balanced JSON object framing (no trailing newline, nested braces in strings, back-to-back objects)
+    const framed = extractJsonObjectMessages(
+      '{"result":{"text":"a { } \\" \\\\ } b"}}{"result":"Driver#0"}{"partial":',
+    );
+    expect(framed.messages).toEqual([
+      '{"result":{"text":"a { } \\" \\\\ } b"}}',
+      '{"result":"Driver#0"}',
+    ]);
+    expect(framed.remainder).toBe('{"partial":');
+
+    // 2. Real-device style server: NO echoed id/request_id AND NO trailing newline
+    const mock = await startMockUitestDaemon({
+      echoId: false,
+      trailingNewline: false,
+      fragmentResponse: true,
+      onRpc: (req) => {
+        if (req.method === "callHypiumApi" && req.params.api === "Driver.create") {
+          return { result: "Driver#0" };
+        }
+        if (req.method === "callHypiumApi" && req.params.api === "Driver.getDisplaySize") {
+          return { result: { x: 1080, y: 2406 } };
+        }
+        if (req.method === "Captures" && req.params.api === "captureLayout") {
+          return {
+            result: JSON.stringify({
+              attributes: {
+                type: "root",
+                bundleName: "com.example.hmos.live",
+                bounds: "[0,0][1080,2406]",
+                text: "中文 {braces} \"quoted\"",
+              },
+              children: [],
+            }),
+          };
+        }
+        return { result: true };
+      },
+    });
     const daemon = new HarmonyUitestDaemonClient({
       host: "127.0.0.1",
-      idleTtlMs: 100,
+      idleTtlMs: 120,
     });
     daemons.push(daemon);
 
@@ -150,28 +228,72 @@ describe("HarmonyUitestDaemonClient (:8012 JSON-RPC) & Stale PID Reaper", () => 
     expect(daemon.isConnected("FMR-001")).toBe(true);
     expect(daemon.getDriverRef("FMR-001")).toBe("Driver#0");
 
-    await daemon.click("FMR-001", 100, 200);
-    await daemon.doubleClick("FMR-001", 120, 220);
-    await daemon.longClick("FMR-001", 140, 240);
-    await daemon.swipe("FMR-001", 500, 1500, 500, 500, 2000);
-    await daemon.inputText("FMR-001", 200, 400, "你好 Harmony");
-    await daemon.pressBack("FMR-001");
-    await daemon.pressHome("FMR-001");
+    // Concurrent calls are serialized per session so FIFO matching without request_id stays exact
+    const [, , , , , , , displaySize, layout] = await Promise.all([
+      daemon.click("FMR-001", 100, 200),
+      daemon.doubleClick("FMR-001", 120, 220),
+      daemon.longClick("FMR-001", 140, 240),
+      daemon.swipe("FMR-001", 500, 1500, 500, 500, 2000),
+      daemon.inputText("FMR-001", 200, 400, "你好 Harmony"),
+      daemon.pressBack("FMR-001"),
+      daemon.pressHome("FMR-001"),
+      daemon.getDisplaySize("FMR-001"),
+      daemon.captureLayout("FMR-001"),
+    ]);
 
-    expect(mock.requests.map((r) => ({ method: r.method, target: r.params.this, args: r.params.args }))).toEqual([
-      { method: "Driver.create", target: null, args: [] },
-      { method: "Driver.click", target: "Driver#0", args: [100, 200] },
-      { method: "Driver.doubleClick", target: "Driver#0", args: [120, 220] },
-      { method: "Driver.longClick", target: "Driver#0", args: [140, 240] },
-      { method: "Driver.swipe", target: "Driver#0", args: [500, 1500, 500, 500, 2000] },
-      { method: "Driver.inputText", target: "Driver#0", args: [{ x: 200, y: 400 }, "你好 Harmony"] },
-      { method: "Driver.pressBack", target: "Driver#0", args: [] },
-      { method: "Driver.pressHome", target: "Driver#0", args: [] },
+    expect(displaySize).toEqual({ width: 1080, height: 2406 });
+    expect(layout).toMatchObject({
+      attributes: {
+        type: "root",
+        bundleName: "com.example.hmos.live",
+        text: '中文 {braces} "quoted"',
+      },
+    });
+
+    // Verify exact Hypium helper envelopes on the wire
+    expect(mock.requests.every((r) => r.module === HARMONY_HYPIUM_HELPER_MODULE)).toBe(true);
+    expect(
+      mock.requests.map((r) => ({
+        method: r.method,
+        api: r.params.api,
+        target: r.params.this,
+        args: r.params.args,
+        messageType: r.params.message_type,
+      })),
+    ).toEqual([
+      { method: "callHypiumApi", api: "Driver.create", target: null, args: [], messageType: "hypium" },
+      { method: "callHypiumApi", api: "Driver.click", target: "Driver#0", args: [100, 200], messageType: "hypium" },
+      { method: "callHypiumApi", api: "Driver.doubleClick", target: "Driver#0", args: [120, 220], messageType: "hypium" },
+      { method: "callHypiumApi", api: "Driver.longClick", target: "Driver#0", args: [140, 240], messageType: "hypium" },
+      { method: "callHypiumApi", api: "Driver.swipe", target: "Driver#0", args: [500, 1500, 500, 500, 2000], messageType: "hypium" },
+      { method: "callHypiumApi", api: "Driver.inputText", target: "Driver#0", args: [{ x: 200, y: 400 }, "你好 Harmony"], messageType: "hypium" },
+      { method: "callHypiumApi", api: "Driver.pressBack", target: "Driver#0", args: [], messageType: "hypium" },
+      { method: "callHypiumApi", api: "Driver.pressHome", target: "Driver#0", args: [], messageType: "hypium" },
+      { method: "callHypiumApi", api: "Driver.getDisplaySize", target: "Driver#0", args: [], messageType: "hypium" },
+      { method: "Captures", api: "captureLayout", target: undefined, args: [], messageType: undefined },
     ]);
 
     // Idle eviction closes socket cleanly
-    await new Promise((r) => setTimeout(r, 150));
+    await new Promise((r) => setTimeout(r, 170));
     expect(daemon.isConnected("FMR-001")).toBe(false);
+
+    // 3. `{"exception": ...}` without id/newline surfaces as DRIVER_UNAVAILABLE
+    const excMock = await startMockUitestDaemon({
+      echoId: false,
+      trailingNewline: false,
+      fragmentResponse: false,
+      onRpc: (req) =>
+        req.params.api === "Driver.create"
+          ? { result: "Driver#0" }
+          : { exception: { code: 17000002, message: "uitest remote exception" } },
+    });
+    const excDaemon = new HarmonyUitestDaemonClient({ host: "127.0.0.1" });
+    daemons.push(excDaemon);
+    await excDaemon.connectToLoopbackPort("FMR-EXC", excMock.port);
+    await expect(excDaemon.click("FMR-EXC", 10, 20)).rejects.toMatchObject({
+      code: "DRIVER_UNAVAILABLE",
+      message: expect.stringContaining("uitest remote exception"),
+    });
   });
 
   it("runs full agent.so SHA-256 verification, stale PID reap, push, fport, start-daemon, and clean teardown", async () => {
@@ -233,16 +355,72 @@ describe("HarmonyUitestDaemonClient (:8012 JSON-RPC) & Stale PID Reaper", () => 
       ["-t", "HMOS-1", "shell", "ps", "-ef"],
       ["-t", "HMOS-1", "shell", "kill", "-9", "9876"],
       ["-t", "HMOS-1", "file", "send", agentPath, "/data/local/tmp/agent.so"],
+      ["-t", "HMOS-1", "shell", "chmod", "+x", "/data/local/tmp/agent.so"],
       ["-t", "HMOS-1", "fport", `tcp:${mock.port}`, "tcp:8012"],
       ["-t", "HMOS-1", "shell", "uitest", "start-daemon", "singleness"],
     ]);
-    expect(mock.requests.map((r) => r.method)).toEqual(["Driver.create", "Driver.click"]);
+    expect(mock.requests.map((r) => r.params.api)).toEqual(["Driver.create", "Driver.click"]);
 
     await daemon.dispose();
     expect(killedPids).toEqual([91_001]);
     expect(
       hdcCalls.some((a) => a.join(" ") === `-t HMOS-1 fport rm tcp:${mock.port} tcp:8012`),
     ).toBe(true);
+
+    // 3. Default real-device lifecycle (no custom spawnProcess): `uitest start-daemon singleness`
+    //    runs via `runSubprocess`, exits 0 immediately after daemonizing, and connects cleanly!
+    const daemonizeMock = await startMockUitestDaemon({ echoId: false, trailingNewline: false });
+    const daemonizeCalls: string[][] = [];
+    const daemonizeClient = new HarmonyUitestDaemonClient({
+      hdcBin: "/opt/hdc/hdc",
+      agentSoPath: agentPath,
+      expectedAgentSha256: goodSha,
+      localPort: daemonizeMock.port,
+      runSubprocess: async (_cmd, args) => {
+        daemonizeCalls.push([...args]);
+        return { exitCode: 0, stdout: "ok\n", stderr: "" };
+      },
+    });
+    daemons.push(daemonizeClient);
+
+    await daemonizeClient.click("HMOS-BG", 50, 80);
+    expect(daemonizeCalls).toEqual([
+      ["-t", "HMOS-BG", "shell", "ps", "-ef"],
+      ["-t", "HMOS-BG", "file", "send", agentPath, "/data/local/tmp/agent.so"],
+      ["-t", "HMOS-BG", "shell", "chmod", "+x", "/data/local/tmp/agent.so"],
+      ["-t", "HMOS-BG", "fport", `tcp:${daemonizeMock.port}`, "tcp:8012"],
+      ["-t", "HMOS-BG", "shell", "uitest", "start-daemon", "singleness"],
+    ]);
+    expect(daemonizeClient.isConnected("HMOS-BG")).toBe(true);
+    expect(daemonizeMock.requests.map((r) => r.params.api)).toEqual([
+      "Driver.create",
+      "Driver.click",
+    ]);
+
+    // 4. Custom spawnProcess exiting 0 immediately (daemonizing) is tolerated cleanly without teardown
+    const immediateExitMock = await startMockUitestDaemon({ echoId: false, trailingNewline: false });
+    const immediateKilled: number[] = [];
+    const immediateClient = new HarmonyUitestDaemonClient({
+      hdcBin: "/opt/hdc/hdc",
+      agentSoPath: agentPath,
+      localPort: immediateExitMock.port,
+      runSubprocess: async () => ({ exitCode: 0, stdout: "", stderr: "" }),
+      spawnProcess: () => {
+        const m = createMockChild(91_002);
+        // Simulate immediate exit 0 upon daemonizing
+        m.markClosed();
+        return m.child;
+      },
+      killTree: async (pid) => {
+        immediateKilled.push(pid);
+      },
+    });
+    daemons.push(immediateClient);
+
+    await immediateClient.click("HMOS-EXIT0", 70, 90);
+    expect(immediateClient.isConnected("HMOS-EXIT0")).toBe(true);
+    await immediateClient.dispose();
+    expect(immediateKilled).toEqual([]);
   });
 
   it("falls back transparently to hdc shell uitest uiInput when agent.so is unset and always enforces PASSWORD_FIELD_BLOCKED", async () => {
@@ -299,7 +477,7 @@ describe("HarmonyUitestDaemonClient (:8012 JSON-RPC) & Stale PID Reaper", () => 
 
     expect(adapter.hasUitestDaemon()).toBe(true);
     await adapter.executeAction("HMOS-HOT", { action: "tap", x: 111, y: 222 });
-    expect(mock.requests.map((r) => r.method)).toEqual(["Driver.create", "Driver.click"]);
+    expect(mock.requests.map((r) => r.params.api)).toEqual(["Driver.create", "Driver.click"]);
     expect(adapterCalls).toHaveLength(0);
 
     // Password field block MUST fire before daemon or hdc

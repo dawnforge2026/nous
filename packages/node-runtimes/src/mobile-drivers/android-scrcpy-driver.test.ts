@@ -301,6 +301,46 @@ describe("AndroidScrcpyHotDriver & adb_wire Wave 3 Enhancements", () => {
         (a) => a.join(" ") === `-s SER-MANAGED forward --remove tcp:${mockPort}`,
       ),
     ).toBe(true);
+
+    // 4. NOUS_SCRCPY_SERVER_VERSION env var support (scrcpy 3.x / 4.x) + explicit override + default fallback
+    const v3Port = await startScrcpyMockServer(() => undefined, true);
+    const v3SpawnArgs: string[][] = [];
+    let v3Child: { markClosed: () => void } | null = null;
+    const v3Driver = new AndroidScrcpyHotDriver({
+      serial: "SER-V3",
+      env: { NOUS_SCRCPY_SERVER_PATH: jarPath, NOUS_SCRCPY_SERVER_VERSION: "3.1" },
+      localPort: v3Port,
+      adbBin: "/usr/bin/adb",
+      runSubprocess: async () => ({ exitCode: 0, stdout: "ok\n", stderr: "" }),
+      spawnProcess: (_cmd, args) => {
+        v3SpawnArgs.push([...args]);
+        const m = createMockChild(81_002);
+        v3Child = m;
+        return m.child;
+      },
+      killTree: async () => {
+        v3Child?.markClosed();
+      },
+    });
+    drivers.push(v3Driver);
+    expect(v3Driver.getServerVersion()).toBe("3.1");
+    await v3Driver.connect();
+    expect(v3SpawnArgs[0]?.[3]).toContain("com.genymobile.scrcpy.Server 3.1 ");
+
+    const overrideDriver = new AndroidScrcpyHotDriver({
+      serial: "SER-V4",
+      scrcpyVersion: "4.0",
+      env: { NOUS_SCRCPY_SERVER_VERSION: "3.1" },
+    });
+    drivers.push(overrideDriver);
+    expect(overrideDriver.getServerVersion()).toBe("4.0");
+
+    const defaultVerDriver = new AndroidScrcpyHotDriver({
+      serial: "SER-DEF",
+      env: {},
+    });
+    drivers.push(defaultVerDriver);
+    expect(defaultVerDriver.getServerVersion()).toBe("2.7");
   });
 
   it("builds single-shell overlapped doubleTap and safe Unicode clipboard/broadcast commands in AdbWireClient", async () => {
