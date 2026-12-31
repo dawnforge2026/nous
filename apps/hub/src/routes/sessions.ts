@@ -3145,6 +3145,8 @@ export function registerSessionRoutes(app: Hono, ctx: HubContext): void {
               ? "vs_base"
               : "working_tree";
         const explicitBase = baseParam?.trim() || undefined;
+        const preferRemoteQuery =
+          c.req.query("preferRemoteBase") === "true" || c.req.query("preferRemoteBase") === "1";
         const rawBaseRef =
           mode === "vs_base"
             ? explicitBase ||
@@ -3156,10 +3158,18 @@ export function registerSessionRoutes(app: Hono, ctx: HubContext): void {
           rawBaseRef !== undefined && rawBaseRef !== ""
             ? assertSafeGitRef(rawBaseRef, "baseRef")
             : undefined;
+        const preferRemoteBase =
+          mode === "vs_base" &&
+          (preferRemoteQuery || (!explicitBase && !(fromRef && fromRef !== "HEAD")));
         const res = await ctx.nodeBridge.callNodeRpc<WorktreeLiveDiffResult>(
           targetNodeId,
           "worktree.live_diff",
-          { worktreePath, mode, ...(baseRef ? { baseRef } : {}) },
+          {
+            worktreePath,
+            mode,
+            ...(baseRef ? { baseRef } : {}),
+            ...(preferRemoteBase ? { preferRemoteBase: true } : {}),
+          },
           { priority: "normal", timeoutMs: 20_000 },
         );
         return c.json({

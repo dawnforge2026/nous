@@ -9,6 +9,7 @@ export const SIDEBAR_EXPANDED_BOTS_STORAGE_KEY = "nous.sidebar.expandedBots";
 export const SIDEBAR_EXPANDED_PROJECTS_STORAGE_KEY = "nous.sidebar.expandedProjects";
 export const INSPECTOR_OPEN_STORAGE_KEY = "nous.inspector.open";
 export const INSPECTOR_TAB_STORAGE_KEY = "nous.inspector.tab";
+export const INSPECTOR_DIFF_BASE_REF_STORAGE_KEY = "nous.inspector.diffBaseRefByScope";
 export const WORKSTREAM_LAST_SUBTAB_STORAGE_KEY = "nous.workstream.lastSubTab";
 
 const MAX_PERSISTED_MAP_KEYS = 200;
@@ -343,6 +344,7 @@ export interface InspectorSessionPaneState {
   diffMode?: InspectorDiffMode;
   diffSelectedWorkspaceKey?: string | null;
   diffSelectedCommitSha?: string | null;
+  diffBaseRefOverrides?: Record<string, string>;
   webPreviewHistory?: { entries: string[]; index: number };
   sidechatActiveTabId?: string;
   sidechatShowDraftTab?: boolean;
@@ -387,4 +389,240 @@ export function patchInspectorPaneState(
 
 export function clearInspectorPaneStates(): void {
   inspectorPaneStateMap.clear();
+  persistedDiffBaseRefMemory.clear();
+}
+
+// ---------------------------------------------------------------------------
+// Persistent Per-Session / Repo+Branch Compare Base Ref Overrides
+// (Global In-Memory Store + localStorage, bounded LRU)
+// ---------------------------------------------------------------------------
+
+const persistedDiffBaseRefMemory = new Map<string, string>();
+
+export function normalizeDiffBaseRefWorkspaceKey(nodeId: string, worktreePath: string): string {
+  const cleanNode = nodeId.trim();
+  const rawPath = worktreePath.trim();
+  const stripped = rawPath.replace(/[\\/]+$/, "");
+  const cleanPath = stripped.length > 0 ? stripped : rawPath;
+  return `${cleanNode}::${cleanPath}`;
+}
+
+export function buildDiffBaseRefRepoBranchKey(
+  nodeId: string,
+  repoPath: string,
+  branchName: string,
+): string {
+  const cleanBranch = branchName.trim();
+  return `repo::${normalizeDiffBaseRefWorkspaceKey(nodeId, repoPath)}::${cleanBranch}`;
+}
+
+function resolveDiffBaseRefStorage(
+  storage?: Pick<Storage, "getItem" | "setItem" | "removeItem"> | null,
+): Pick<Storage, "getItem" | "setItem" | "removeItem"> | null {
+  if (storage !== undefined) return storage;
+  return typeof localStorage !== "undefined" ? localStorage : null;
+}
+
+function readRawPersistedDiffBaseRefMap(
+  storage?: Pick<Storage, "getItem"> | null,
+): Record<string, string> {
+  const out: Record<string, string> = {};
+  try {
+    const target =
+      storage !== undefined
+        ? storage
+        : typeof localStorage !== "undefined"
+          ? localStorage
+          : null;
+    if (target) {
+      const raw = target.getItem(INSPECTOR_DIFF_BASE_REF_STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw) as unknown;
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          let count = 0;
+          for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+            if (typeof v === "string" && k.trim().length > 0 && v.trim().length > 0) {
+              out[k] = v.trim();
+              count += 1;
+              if (count >= MAX_PERSISTED_MAP_KEYS) break;
+            }
+          }
+        }
+      }
+    }
+  } catch {
+    // Ignore restricted storage environments
+  }
+  // When using default storage, overlay in-memory writes (supports restricted/SSR environments too)
+  if (storage === undefined) {
+    for (const [k, v] of persistedDiffBaseRefMemory.entries()) {
+      out[k] = v;
+    }
+  }
+  return out;
+}
+
+function writeRawPersistedDiffBaseRefMap(
+  map: Readonly<Record<string, string>>,
+  storage?: Pick<Storage, "setItem"> | null,
+): void {
+  const entries = Object.entries(map).filter(
+    ([k, v]) => k.trim().length > 0 && typeof v === "string" && v.trim().length > 0,
+  );
+  const bounded =
+    entries.length > MAX_PERSISTED_MAP_KEYS
+      ? entries.slice(entries.length - MAX_PERSISTED_MAP_KEYS)
+      : entries;
+
+  if (storage === undefined) {
+    persistedDiffBaseRefMemory.clear();
+    for (const [k, v] of bounded) {
+      persistedDiffBaseRefMemory.set(k, v.trim());
+    }
+  }
+
+  try {
+    const target =
+      storage !== undefined
+        ? storage
+        : typeof localStorage !== "undefined"
+          ? localStorage
+          : null;
+    if (!target) return;
+    target.setItem(INSPECTOR_DIFF_BASE_REF_STORAGE_KEY, JSON.stringify(Object.fromEntries(bounded)));
+  } catch {
+    // Ignore restricted storage environments
+  }
+}
+
+/**
+ * Reads all persisted Compare Base Ref overrides scoped to `sessionId` (plus repo+branch fallbacks),
+ * hydrating from both global in-memory store and `localStorage`.
+ */
+export function readSavedDiffBaseRefOverrides(
+  sessionId: string | null | undefined,
+  storage?: Pick<Storage, "getItem"> | null,
+): Record<string, string> {
+  const sessionPrefix = `${normalizeInspectorStateKey(sessionId)}::`;
+  const rawMap = readRawPersistedDiffBaseRefMap(storage);
+  const scoped: Record<string, string> = {};
+
+  for (const [fullKey, ref] of Object.entries(rawMap)) {
+    if (fullKey.startsWith(sessionPrefix)) {
+      const innerKey = fullKey.slice(sessionPrefix.length);
+      if (innerKey) scoped[innerKey] = ref;
+    } else if (fullKey.startsWith("repo::")) {
+      scoped[fullKey] = ref;
+    }
+  }
+
+  // Merge in-memory InspectorSessionPaneState overrides when using default storage
+  if (storage === undefined) {
+    const mem = getInspectorPaneState(sessionId)?.diffBaseRefOverrides;
+    if (mem) {
+      for (const [k, v] of Object.entries(mem)) {
+        if (k.trim() && v.trim()) {
+          scoped[k] = v.trim();
+        }
+      }
+    }
+  }
+
+  return scoped;
+}
+
+/**
+ * Persists a user-selected Compare Base Ref override synchronously into both the global in-memory
+ * store and `localStorage` so switching Diff sub-tabs, switching Inspector panels, closing/reopening
+ * the Inspector, or reloading the page preserves the chosen baseline.
+ */
+export function saveDiffBaseRefOverride(
+  sessionId: string | null | undefined,
+  workspaceKey: string,
+  baseRef: string,
+  opts?: {
+    repoBranchKey?: string | null;
+    storage?: Pick<Storage, "getItem" | "setItem"> | null;
+  },
+): Record<string, string> {
+  const cleanKey = workspaceKey.trim();
+  const cleanRef = baseRef.trim();
+  const storage = opts?.storage;
+  if (!cleanKey || !cleanRef) {
+    return readSavedDiffBaseRefOverrides(sessionId, storage);
+  }
+
+  const sessionPrefix = `${normalizeInspectorStateKey(sessionId)}::`;
+  const fullKey = `${sessionPrefix}${cleanKey}`;
+  const rawMap = readRawPersistedDiffBaseRefMap(storage);
+  // Refresh LRU position by deleting and re-inserting
+  delete rawMap[fullKey];
+  rawMap[fullKey] = cleanRef;
+
+  const repoBranchKey = opts?.repoBranchKey?.trim();
+  if (repoBranchKey && repoBranchKey.startsWith("repo::")) {
+    delete rawMap[repoBranchKey];
+    rawMap[repoBranchKey] = cleanRef;
+  }
+
+  writeRawPersistedDiffBaseRefMap(rawMap, storage);
+
+  const nextScoped = readSavedDiffBaseRefOverrides(sessionId, storage);
+  if (storage === undefined) {
+    patchInspectorPaneState(sessionId, { diffBaseRefOverrides: nextScoped });
+  }
+  return nextScoped;
+}
+
+/**
+ * Removes an invalidated Compare Base Ref override from both the global in-memory store
+ * and `localStorage` so the UI cleanly falls back to the repository's default baseline.
+ */
+export function removeDiffBaseRefOverride(
+  sessionId: string | null | undefined,
+  workspaceKey: string,
+  opts?: {
+    repoBranchKey?: string | null;
+    storage?: Pick<Storage, "getItem" | "setItem"> | null;
+  },
+): Record<string, string> {
+  const cleanKey = workspaceKey.trim();
+  const storage = opts?.storage;
+  const sessionPrefix = `${normalizeInspectorStateKey(sessionId)}::`;
+  const rawMap = readRawPersistedDiffBaseRefMap(storage);
+
+  if (cleanKey) {
+    delete rawMap[`${sessionPrefix}${cleanKey}`];
+  }
+  const repoBranchKey = opts?.repoBranchKey?.trim();
+  if (repoBranchKey && repoBranchKey.startsWith("repo::")) {
+    delete rawMap[repoBranchKey];
+  }
+
+  writeRawPersistedDiffBaseRefMap(rawMap, storage);
+
+  if (storage === undefined) {
+    const prevPane = getInspectorPaneState(sessionId);
+    if (prevPane?.diffBaseRefOverrides) {
+      const nextPaneMap = { ...prevPane.diffBaseRefOverrides };
+      if (cleanKey) delete nextPaneMap[cleanKey];
+      if (repoBranchKey) delete nextPaneMap[repoBranchKey];
+      patchInspectorPaneState(sessionId, { diffBaseRefOverrides: nextPaneMap });
+    }
+  }
+
+  return readSavedDiffBaseRefOverrides(sessionId, storage);
+}
+
+export function clearSavedDiffBaseRefOverrides(
+  storage?: Pick<Storage, "getItem" | "setItem" | "removeItem"> | null,
+): void {
+  if (storage === undefined) {
+    persistedDiffBaseRefMemory.clear();
+  }
+  try {
+    resolveDiffBaseRefStorage(storage)?.removeItem(INSPECTOR_DIFF_BASE_REF_STORAGE_KEY);
+  } catch {
+    // Ignore restricted storage environments
+  }
 }

@@ -11,7 +11,7 @@ import {
   commitWorktree,
   copyCheckpoints,
   createWorktree,
-  diffCheckpoints,
+  diffCheckpointsDetailed,
   discardWorktreeFiles,
   discoverGitRepos,
   getWorktreeCommitDiff,
@@ -3480,6 +3480,7 @@ export class NodeAgent {
             ...(parsed.repoPath ? { repoPath: parsed.repoPath } : {}),
             ...(parsed.baseRef ? { baseRef: parsed.baseRef } : {}),
             ...(parsed.includeRefs ? { includeRefs: true } : {}),
+            ...(parsed.preferRemoteBase ? { preferRemoteBase: true } : {}),
           });
           replyOk(status);
           return;
@@ -3491,6 +3492,7 @@ export class NodeAgent {
           const result = await getWorktreeLiveDiff(parsed.worktreePath, {
             mode: parsed.mode,
             baseRef: parsed.baseRef,
+            ...(parsed.preferRemoteBase ? { preferRemoteBase: true } : {}),
           });
           replyOk(result);
           return;
@@ -3727,8 +3729,12 @@ export class NodeAgent {
         case "worktree.diff": {
           const parsed = WorktreeDiffParamsSchema.parse(params);
           assertPathWithinAllowedRoots(parsed.worktreePath, this.allowedRoots);
-          const diff = await diffCheckpoints(parsed.worktreePath, parsed.fromRef, parsed.toRef);
-          replyOk({ diff });
+          const detailed = await diffCheckpointsDetailed(
+            parsed.worktreePath,
+            parsed.fromRef,
+            parsed.toRef,
+          );
+          replyOk(detailed);
           return;
         }
 

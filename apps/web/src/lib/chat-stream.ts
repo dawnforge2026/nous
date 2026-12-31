@@ -4088,6 +4088,12 @@ function parseDiffGitHeaderPaths(headerLine: string): { oldPath?: string; newPat
   return {};
 }
 
+const UNIFIED_DIFF_HUNK_HEADER_RE = /^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@/;
+
+function isUnifiedDiffHunkHeader(line: string): boolean {
+  return UNIFIED_DIFF_HUNK_HEADER_RE.test(line) || line.startsWith("@@ ");
+}
+
 /**
  * Splits a multi-file `git diff` string into per-file patches compatible with `@git-diff-view/react`.
  * Supports `.ets`/`.kts`/`.gradle`/`.m`/`.mm`/`.vue`, spaces/CJK/quoted paths, renames, and binary files (P1-13).
@@ -4112,7 +4118,7 @@ export function splitUnifiedDiffByFile(rawDiff: string): UnifiedDiffFile[] {
     let isDeleted = false;
     let isBinary = false;
 
-    const hunkStartIdx = lines.findIndex((l) => l.startsWith("@@"));
+    const hunkStartIdx = lines.findIndex((l) => isUnifiedDiffHunkHeader(l));
     const metaLines = hunkStartIdx >= 0 ? lines.slice(1, hunkStartIdx) : lines.slice(1);
 
     let plusPath: string | undefined;
@@ -4158,8 +4164,12 @@ export function splitUnifiedDiffByFile(rawDiff: string): UnifiedDiffFile[] {
     let deletions = 0;
     const bodyLines = !isBinary && hunkStartIdx >= 0 ? lines.slice(hunkStartIdx) : [];
     for (const line of bodyLines) {
-      if (line.startsWith("+") && !line.startsWith("+++")) additions += 1;
-      else if (line.startsWith("-") && !line.startsWith("---")) deletions += 1;
+      if (isUnifiedDiffHunkHeader(line)) continue;
+      // Inside a hunk (strictly after `---`/`+++` file headers), EVERY line starting with
+      // `+` or `-` is a genuine added/deleted content line — including lines whose content
+      // begins with `++` (producing `+++...`) or `--` (producing `---...`).
+      if (line.startsWith("+")) additions += 1;
+      else if (line.startsWith("-")) deletions += 1;
     }
 
     // `@git-diff-view/core` DiffParser requires the `---` / `+++` file headers preceding `@@` hunks.

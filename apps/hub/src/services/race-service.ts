@@ -69,6 +69,7 @@ export function parseUnifiedDiffFiles(rawDiff: string): {
   let currentAdd = 0;
   let currentDel = 0;
   let currentLines: string[] = [];
+  let inHunk = false;
   let totalAdd = 0;
   let totalDel = 0;
 
@@ -86,6 +87,7 @@ export function parseUnifiedDiffFiles(rawDiff: string): {
     currentAdd = 0;
     currentDel = 0;
     currentLines = [];
+    inHunk = false;
   };
 
   for (const line of lines) {
@@ -98,18 +100,27 @@ export function parseUnifiedDiffFiles(rawDiff: string): {
     }
     if (!currentPath) continue;
     currentLines.push(line);
-    if (line.startsWith("new file mode")) {
-      currentStatus = "added";
-    } else if (line.startsWith("deleted file mode")) {
-      currentStatus = "deleted";
-    } else if (line.startsWith("rename to ")) {
-      currentStatus = "renamed";
-      const renamed = line.slice("rename to ".length).trim();
-      if (renamed) currentPath = renamed;
-    } else if (line.startsWith("+") && !line.startsWith("+++")) {
+    if (!inHunk) {
+      if (/^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@/.test(line) || line.startsWith("@@ ")) {
+        inHunk = true;
+      } else if (line.startsWith("new file mode")) {
+        currentStatus = "added";
+      } else if (line.startsWith("deleted file mode")) {
+        currentStatus = "deleted";
+      } else if (line.startsWith("rename to ")) {
+        currentStatus = "renamed";
+        const renamed = line.slice("rename to ".length).trim();
+        if (renamed) currentPath = renamed;
+      }
+      continue;
+    }
+    if (/^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@/.test(line) || line.startsWith("@@ ")) {
+      continue;
+    }
+    if (line.startsWith("+")) {
       currentAdd += 1;
       totalAdd += 1;
-    } else if (line.startsWith("-") && !line.startsWith("---")) {
+    } else if (line.startsWith("-")) {
       currentDel += 1;
       totalDel += 1;
     }

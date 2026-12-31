@@ -103,7 +103,7 @@ export function registerWorktreesGitPtyRoutes(app: Hono, ctx: HubContext): void 
         const node = nodesById.get(rec.nodeId) ?? null;
         const nodeOnline = Boolean(node && ctx.nodeBridge.isNodeConnected(node.id));
         const ownerBot = cand.ownerSession ? botsById.get(cand.ownerSession.botId) ?? null : null;
-        const effectiveBaseRef =
+        const configuredBaseRef =
           cand.resolvedBaseRef ?? cand.projectRecord?.defaultBranch ?? null;
 
         let liveStatus: WorktreeStatus | null = null;
@@ -123,13 +123,17 @@ export function registerWorktreesGitPtyRoutes(app: Hono, ctx: HubContext): void 
               {
                 worktreePath: rec.worktreePath,
                 ...(rec.repoPath ? { repoPath: rec.repoPath } : {}),
-                ...(effectiveBaseRef ? { baseRef: effectiveBaseRef } : {}),
+                ...(configuredBaseRef ? { baseRef: configuredBaseRef } : {}),
                 includeRefs: true,
+                preferRemoteBase: true,
               },
               { priority: "normal", timeoutMs: 8_000 },
             )
             .catch(() => null);
         }
+
+        const effectiveBaseRef =
+          liveStatus?.defaultBaseRef?.trim() || configuredBaseRef || null;
 
         const effectiveRepoPath = liveStatus?.repoPath?.trim() || rec.repoPath;
         const repoName =
@@ -159,6 +163,7 @@ export function registerWorktreesGitPtyRoutes(app: Hono, ctx: HubContext): void 
           : 0;
         const availableBaseRefs = dedupRefs([
           effectiveBaseRef,
+          configuredBaseRef,
           "HEAD",
           cand.projectRecord?.defaultBranch,
           liveStatus?.upstream,
@@ -177,6 +182,7 @@ export function registerWorktreesGitPtyRoutes(app: Hono, ctx: HubContext): void 
               behindOfBase: liveStatus.behindOfBase ?? null,
               mergedIntoBase: liveStatus.mergedIntoBase ?? null,
               baseRef: effectiveBaseRef ?? "HEAD",
+              ...(liveStatus.defaultBaseRef ? { defaultBaseRef: liveStatus.defaultBaseRef } : {}),
               dirtyCount,
               stagedCount: liveStatus.stagedCount ?? 0,
               unstagedCount: liveStatus.unstagedCount ?? 0,
@@ -203,6 +209,7 @@ export function registerWorktreesGitPtyRoutes(app: Hono, ctx: HubContext): void 
           worktreeId: rec.worktreeId,
           branchName: rec.branchName,
           baseRef: effectiveBaseRef ?? "HEAD",
+          ...(liveStatus?.defaultBaseRef ? { defaultBaseRef: liveStatus.defaultBaseRef } : {}),
           isPrimary: cand.origin === "session" && rec.isPrimary,
           source: rec.source,
           firstSeenAt: rec.firstSeenAt,
@@ -294,6 +301,8 @@ export function registerWorktreesGitPtyRoutes(app: Hono, ctx: HubContext): void 
       const baseRef = c.req.query("baseRef")?.trim() || undefined;
       const includeRefs =
         c.req.query("includeRefs") === "true" || c.req.query("includeRefs") === "1";
+      const preferRemoteBase =
+        c.req.query("preferRemoteBase") === "true" || c.req.query("preferRemoteBase") === "1";
       const res = await ctx.nodeBridge.callNodeRpc(
         nodeId,
         "worktree.status",
@@ -302,6 +311,7 @@ export function registerWorktreesGitPtyRoutes(app: Hono, ctx: HubContext): void 
           ...(repoPath ? { repoPath } : {}),
           ...(baseRef ? { baseRef } : {}),
           ...(includeRefs ? { includeRefs: true } : {}),
+          ...(preferRemoteBase ? { preferRemoteBase: true } : {}),
         },
         { priority: "normal", timeoutMs: 15_000 },
       );
@@ -345,6 +355,8 @@ export function registerWorktreesGitPtyRoutes(app: Hono, ctx: HubContext): void 
       }
       const mode = WorktreeLiveDiffModeSchema.parse(c.req.query("mode") ?? "working_tree");
       const rawBase = c.req.query("base") ?? c.req.query("baseRef");
+      const preferRemoteBase =
+        c.req.query("preferRemoteBase") === "true" || c.req.query("preferRemoteBase") === "1";
       const baseRef =
         rawBase !== undefined && rawBase !== ""
           ? assertSafeGitRef(rawBase, "baseRef")
@@ -352,7 +364,12 @@ export function registerWorktreesGitPtyRoutes(app: Hono, ctx: HubContext): void 
       const res = await ctx.nodeBridge.callNodeRpc<WorktreeLiveDiffResult>(
         nodeId,
         "worktree.live_diff",
-        { worktreePath, mode, ...(baseRef ? { baseRef } : {}) },
+        {
+          worktreePath,
+          mode,
+          ...(baseRef ? { baseRef } : {}),
+          ...(preferRemoteBase ? { preferRemoteBase: true } : {}),
+        },
         { priority: "normal", timeoutMs: 20_000 },
       );
       return c.json({

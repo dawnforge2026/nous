@@ -22,9 +22,11 @@ import {
   type SessionWorkspaceOrigin,
   type SessionWorkspaceSummary,
   type SessionWorkspacesResponse,
+  type WorktreeCheckpointDiffResponse,
   type WorktreeCommitDiffResponse,
   type WorktreeCommitEntry,
   type WorktreeCommitLogResponse,
+  type WorktreeDiffStats,
   type WorktreeLiveDiffResponse,
   type WorktreeStageAction,
   type WorktreeStatus,
@@ -33,7 +35,15 @@ import { resolveCheckpointDiffRefs } from "../../lib/chat-stream.js";
 import type { DiffReviewDispatchMode } from "../../lib/diff-review.js";
 import { useImeCompositionGuard } from "../../lib/ime.js";
 import { isSessionTurnActive } from "../../lib/rollback-ux.js";
-import { getInspectorPaneState, patchInspectorPaneState } from "../../lib/ui-prefs.js";
+import {
+  buildDiffBaseRefRepoBranchKey,
+  getInspectorPaneState,
+  normalizeDiffBaseRefWorkspaceKey,
+  patchInspectorPaneState,
+  readSavedDiffBaseRefOverrides,
+  removeDiffBaseRefOverride,
+  saveDiffBaseRefOverride,
+} from "../../lib/ui-prefs.js";
 import { DiffViewerPanel } from "../DiffViewerPanel.js";
 import { Tooltip } from "../ui/Tooltip.js";
 import {
@@ -182,30 +192,100 @@ export function resolveActiveDiffWorkspace(params: {
   return null;
 }
 
-export function resolveEffectiveBaseRefForWorkspace(params: {
+const INVALID_GIT_BASE_REF_ERROR_RE =
+  /invalid\s+(?:baseRef|git\s+ref|refName|branch|reference)|unknown\s+revision|bad\s+revision|ambiguous\s+argument|not\s+a\s+valid\s+object\s+name|not\s+a\s+tree\s+object/i;
+
+export function isInvalidGitBaseRefError(err: unknown): boolean {
+  const message = err instanceof Error ? err.message : typeof err === "string" ? err : "";
+  return Boolean(message && INVALID_GIT_BASE_REF_ERROR_RE.test(message));
+}
+
+export function resolveDefaultBaseRefForWorkspace(params: {
   workspace: SessionWorkspaceSummary | null;
-  baseRefOverrides: Readonly<Record<string, string>>;
+  worktreeStatus?: WorktreeStatus | null;
   fallbackBaseRef: string;
 }): string {
-  const { workspace, baseRefOverrides, fallbackBaseRef } = params;
-  if (workspace) {
-    const key = workspaceSelectionKey(workspace.nodeId, workspace.worktreePath);
-    const override = baseRefOverrides[key]?.trim();
-    if (override) return override;
-    const wtBase = workspace.baseRef?.trim();
-    if (wtBase) return wtBase;
-  }
+  const { workspace, worktreeStatus, fallbackBaseRef } = params;
+  const liveDefault =
+    workspace?.defaultBaseRef?.trim() ||
+    workspace?.liveGit?.defaultBaseRef?.trim() ||
+    worktreeStatus?.defaultBaseRef?.trim();
+  if (liveDefault) return liveDefault;
+  const wtBase = workspace?.baseRef?.trim();
+  if (wtBase) return wtBase;
   const fb = fallbackBaseRef?.trim();
   return fb || "HEAD";
 }
 
+export function findBaseRefOverrideForWorkspace(params: {
+  workspace: SessionWorkspaceSummary | null;
+  baseRefOverrides: Readonly<Record<string, string>>;
+  branchName?: string | null;
+}): string | null {
+  const { workspace, baseRefOverrides, branchName } = params;
+  if (!workspace) return null;
+  const rawKey = workspaceSelectionKey(workspace.nodeId, workspace.worktreePath);
+  const direct = baseRefOverrides[rawKey]?.trim();
+  if (direct) return direct;
+
+  const normKey = normalizeDiffBaseRefWorkspaceKey(workspace.nodeId, workspace.worktreePath);
+  if (normKey !== rawKey) {
+    const normalized = baseRefOverrides[normKey]?.trim();
+    if (normalized) return normalized;
+  }
+
+  const resolvedBranch =
+    branchName?.trim() ||
+    workspace.currentBranch?.trim() ||
+    workspace.liveGit?.currentBranch?.trim() ||
+    workspace.branchName?.trim() ||
+    "";
+  const resolvedRepoPath = workspace.repoPath?.trim() || workspace.worktreePath.trim();
+  if (resolvedBranch && resolvedRepoPath) {
+    const repoBranchKey = buildDiffBaseRefRepoBranchKey(
+      workspace.nodeId,
+      resolvedRepoPath,
+      resolvedBranch,
+    );
+    const byRepoBranch = baseRefOverrides[repoBranchKey]?.trim();
+    if (byRepoBranch) return byRepoBranch;
+  }
+  return null;
+}
+
+export function resolveEffectiveBaseRefForWorkspace(params: {
+  workspace: SessionWorkspaceSummary | null;
+  baseRefOverrides: Readonly<Record<string, string>>;
+  fallbackBaseRef: string;
+  worktreeStatus?: WorktreeStatus | null;
+  branchName?: string | null;
+}): string {
+  const { workspace, baseRefOverrides, fallbackBaseRef, worktreeStatus, branchName } = params;
+  const override = findBaseRefOverrideForWorkspace({
+    workspace,
+    baseRefOverrides,
+    branchName,
+  });
+  if (override) return override;
+  return resolveDefaultBaseRefForWorkspace({
+    workspace,
+    worktreeStatus,
+    fallbackBaseRef,
+  });
+}
+
 export function buildBaseRefOptions(params: {
   workspace: SessionWorkspaceSummary | null;
+  worktreeStatus?: WorktreeStatus | null;
   fallbackBaseRef: string;
   activeBaseRef: string;
 }): Array<{ value: string; label: string }> {
-  const { workspace, fallbackBaseRef, activeBaseRef } = params;
-  const defaultRef = workspace?.baseRef?.trim() || fallbackBaseRef?.trim() || "HEAD";
+  const { workspace, worktreeStatus, fallbackBaseRef, activeBaseRef } = params;
+  const defaultRef = resolveDefaultBaseRefForWorkspace({
+    workspace,
+    worktreeStatus,
+    fallbackBaseRef,
+  });
   const options: Array<{ value: string; label: string }> = [];
   const seen = new Set<string>();
 
@@ -223,10 +303,17 @@ export function buildBaseRefOptions(params: {
   pushRef(activeBaseRef, false);
   pushRef("HEAD", false);
 
-  const liveRefs =
-    workspace?.availableBaseRefs && workspace.availableBaseRefs.length > 0
-      ? workspace.availableBaseRefs
-      : workspace?.liveGit?.availableBaseRefs ?? [];
+  const liveRefs: string[] = [];
+  if (workspace?.availableBaseRefs && workspace.availableBaseRefs.length > 0) {
+    liveRefs.push(...workspace.availableBaseRefs);
+  }
+  if (workspace?.liveGit?.availableBaseRefs && workspace.liveGit.availableBaseRefs.length > 0) {
+    liveRefs.push(...workspace.liveGit.availableBaseRefs);
+  }
+  if (worktreeStatus?.availableBaseRefs && worktreeStatus.availableBaseRefs.length > 0) {
+    liveRefs.push(...worktreeStatus.availableBaseRefs);
+  }
+
   if (liveRefs.length > 0) {
     for (const ref of liveRefs) {
       pushRef(ref, false);
@@ -281,7 +368,10 @@ export function InspectorDiffPane({
   const [selectedWorkspaceKey, setSelectedWorkspaceKey] = useState<string | null>(() =>
     initialWorktreePath ? null : (savedDiffState?.diffSelectedWorkspaceKey ?? null),
   );
-  const [baseRefOverrides, setBaseRefOverrides] = useState<Record<string, string>>({});
+  const [baseRefOverrides, setBaseRefOverrides] = useState<Record<string, string>>(() =>
+    readSavedDiffBaseRefOverrides(session?.id),
+  );
+  const [worktreeStatus, setWorktreeStatus] = useState<WorktreeStatus | null>(null);
   const [switcherOpen, setSwitcherOpen] = useState(false);
   const [bindPanelOpen, setBindPanelOpen] = useState(false);
   const [projects, setProjects] = useState<ProjectSummary[]>([]);
@@ -327,6 +417,38 @@ export function InspectorDiffPane({
     targetNodeId && targetWorktreePath
       ? workspaceSelectionKey(targetNodeId, targetWorktreePath)
       : null;
+  const normalizedTargetWorkspaceKey =
+    targetNodeId && targetWorktreePath
+      ? normalizeDiffBaseRefWorkspaceKey(targetNodeId, targetWorktreePath)
+      : null;
+
+  const liveBranchName =
+    activeWorkspace?.currentBranch ??
+    activeWorkspace?.liveGit?.currentBranch ??
+    worktreeStatus?.branch ??
+    activeWorkspace?.branchName ??
+    session?.branchName ??
+    null;
+
+  const targetRepoBranchKey =
+    targetNodeId && liveBranchName
+      ? buildDiffBaseRefRepoBranchKey(
+          targetNodeId,
+          activeWorkspace?.repoPath || worktreeStatus?.repoPath || targetWorktreePath || "",
+          liveBranchName,
+        )
+      : null;
+
+  const activeBaseRefOverride = useMemo(
+    () =>
+      findBaseRefOverrideForWorkspace({
+        workspace: activeWorkspace,
+        baseRefOverrides,
+        branchName: liveBranchName,
+      }),
+    [activeWorkspace, baseRefOverrides, liveBranchName],
+  );
+  const hasManualBaseRefOverride = Boolean(activeBaseRefOverride);
 
   const activeBaseRef = useMemo(
     () =>
@@ -334,26 +456,23 @@ export function InspectorDiffPane({
         workspace: activeWorkspace,
         baseRefOverrides,
         fallbackBaseRef: effectiveBaseRef,
+        worktreeStatus,
+        branchName: liveBranchName,
       }),
-    [activeWorkspace, baseRefOverrides, effectiveBaseRef],
+    [activeWorkspace, baseRefOverrides, effectiveBaseRef, worktreeStatus, liveBranchName],
   );
 
   const baseRefOptions = useMemo(
     () =>
       buildBaseRefOptions({
         workspace: activeWorkspace,
+        worktreeStatus,
         fallbackBaseRef: effectiveBaseRef,
         activeBaseRef,
       }),
-    [activeWorkspace, effectiveBaseRef, activeBaseRef],
+    [activeWorkspace, worktreeStatus, effectiveBaseRef, activeBaseRef],
   );
 
-  const liveBranchName =
-    activeWorkspace?.currentBranch ??
-    activeWorkspace?.liveGit?.currentBranch ??
-    activeWorkspace?.branchName ??
-    session?.branchName ??
-    null;
   const liveAhead = activeWorkspace?.liveGit?.ahead ?? activeWorkspace?.ahead ?? 0;
   const liveBehind = activeWorkspace?.liveGit?.behind ?? activeWorkspace?.behind ?? 0;
   const liveDirtyCount = activeWorkspace?.liveGit?.dirtyCount ?? activeWorkspace?.dirtyCount ?? 0;
@@ -388,11 +507,13 @@ export function InspectorDiffPane({
   const [toRef, setToRef] = useState<string>("");
   const [rawDiff, setRawDiff] = useState<string>("");
   const [liveDiffMergeBaseOid, setLiveDiffMergeBaseOid] = useState<string | null>(null);
+  const [resolvedLiveDiffBaseRef, setResolvedLiveDiffBaseRef] = useState<string | null>(null);
+  const [checkpointDiffStats, setCheckpointDiffStats] = useState<WorktreeDiffStats | null>(null);
+  const [diffTruncated, setDiffTruncated] = useState(false);
   const [diffLoading, setDiffLoading] = useState(false);
   const [diffRefreshing, setDiffRefreshing] = useState(false);
   const [diffError, setDiffError] = useState<string | null>(null);
   const [rollingBack, setRollingBack] = useState(false);
-  const [worktreeStatus, setWorktreeStatus] = useState<WorktreeStatus | null>(null);
   const [stagingPaths, setStagingPaths] = useState<Set<string>>(() => new Set());
   const [discardingPaths, setDiscardingPaths] = useState<Set<string>>(() => new Set());
   const [commits, setCommits] = useState<WorktreeCommitEntry[]>([]);
@@ -422,9 +543,19 @@ export function InspectorDiffPane({
   const toRefRef = useRef(toRef);
   toRefRef.current = toRef;
   const prevInitialDiffRangeRef = useRef(initialDiffRange);
+  const activeBaseRefRef = useRef(activeBaseRef);
+  activeBaseRefRef.current = activeBaseRef;
+  const hasManualBaseRefOverrideRef = useRef(hasManualBaseRefOverride);
+  hasManualBaseRefOverrideRef.current = hasManualBaseRefOverride;
+  const normalizedTargetWorkspaceKeyRef = useRef(normalizedTargetWorkspaceKey);
+  normalizedTargetWorkspaceKeyRef.current = normalizedTargetWorkspaceKey;
+  const targetRepoBranchKeyRef = useRef(targetRepoBranchKey);
+  targetRepoBranchKeyRef.current = targetRepoBranchKey;
 
-  // Sync per-session workspace switcher & baseRef overrides when switching sessions
+  // Sync per-session workspace switcher & persisted baseRef overrides when switching sessions
   const currentDiffSessionId = session?.id ?? null;
+  const currentDiffSessionIdRef = useRef<string | null>(currentDiffSessionId);
+  currentDiffSessionIdRef.current = currentDiffSessionId;
   const [hydratedDiffSessionId, setHydratedDiffSessionId] = useState<string | null>(
     currentDiffSessionId,
   );
@@ -439,7 +570,7 @@ export function InspectorDiffPane({
     if (!initialDiffMode && !initialDiffRange?.toRef) {
       setDiffMode(saved?.diffMode ?? "working_tree");
     }
-    setBaseRefOverrides({});
+    setBaseRefOverrides(readSavedDiffBaseRefOverrides(currentDiffSessionId));
     setBindPanelOpen(false);
     setSwitcherOpen(false);
     setCustomRefOpen(false);
@@ -447,15 +578,23 @@ export function InspectorDiffPane({
     setHydratedDiffSessionId(currentDiffSessionId);
   }, [currentDiffSessionId, initialWorktreePath, initialDiffMode, initialDiffRange?.toRef]);
 
-  // Persist diff mode / workspace / commit selection across Cmd+. toggles within the same session
+  // Persist diff mode / workspace / commit / baseRef selections across toggles & reloads
   useEffect(() => {
     if (hydratedDiffSessionId !== currentDiffSessionId) return;
     patchInspectorPaneState(currentDiffSessionId, {
       diffMode,
       diffSelectedWorkspaceKey: selectedWorkspaceKey,
       diffSelectedCommitSha: selectedCommitSha,
+      diffBaseRefOverrides: baseRefOverrides,
     });
-  }, [currentDiffSessionId, hydratedDiffSessionId, diffMode, selectedWorkspaceKey, selectedCommitSha]);
+  }, [
+    currentDiffSessionId,
+    hydratedDiffSessionId,
+    diffMode,
+    selectedWorkspaceKey,
+    selectedCommitSha,
+    baseRefOverrides,
+  ]);
 
   // Reset selectedWorkspaceKey if caller opens a specific initialWorktreePath
   useEffect(() => {
@@ -548,6 +687,9 @@ export function InspectorDiffPane({
     loadedDiffTargetRef.current = "";
     setRawDiff("");
     setLiveDiffMergeBaseOid(null);
+    setResolvedLiveDiffBaseRef(null);
+    setCheckpointDiffStats(null);
+    setDiffTruncated(false);
     setCheckpoints([]);
     setWorktreeStatus(null);
     setCommits([]);
@@ -565,11 +707,29 @@ export function InspectorDiffPane({
   useEffect(() => {
     if (diffMode !== "vs_base") {
       setLiveDiffMergeBaseOid(null);
+      setResolvedLiveDiffBaseRef(null);
     }
     if (diffMode !== "commits") {
       setSelectedCommitMeta(null);
     }
+    if (diffMode !== "checkpoint") {
+      setCheckpointDiffStats(null);
+    }
   }, [diffMode]);
+
+  const fallbackInvalidatedBaseRefOverride = useCallback((staleRef: string) => {
+    const normKey = normalizedTargetWorkspaceKeyRef.current;
+    if (!normKey || !hasManualBaseRefOverrideRef.current) return;
+    if (activeBaseRefRef.current !== staleRef) return;
+    // Flip refs synchronously so concurrent status + live-diff failures are idempotent
+    hasManualBaseRefOverrideRef.current = false;
+    activeBaseRefRef.current = "";
+    const nextOverrides = removeDiffBaseRefOverride(currentDiffSessionIdRef.current, normKey, {
+      repoBranchKey: targetRepoBranchKeyRef.current,
+    });
+    setBaseRefOverrides(nextOverrides);
+    toast.info(`对比基线 "${staleRef}" 已失效，已自动回退默认基线`);
+  }, []);
 
   const loadCheckpointDiff = useCallback(
     async (
@@ -591,17 +751,21 @@ export function InspectorDiffPane({
       setLiveDiffMergeBaseOid(null);
       try {
         const wtParam = worktreePath ? `&worktreePath=${encodeURIComponent(worktreePath)}` : "";
-        const res = await hubFetch<{ diff: string }>(
+        const res = await hubFetch<WorktreeCheckpointDiffResponse>(
           hubUrl,
           `/api/v1/sessions/${encodeURIComponent(sessionId)}/diff?from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}${wtParam}`,
         );
         if (seq !== diffReqSeqRef.current) return;
         const nextDiff = res.diff ?? "";
         setRawDiff((prev) => (prev === nextDiff ? prev : nextDiff));
+        setCheckpointDiffStats(res.stats ?? null);
+        setDiffTruncated(Boolean(res.truncated));
       } catch (err) {
         if (seq !== diffReqSeqRef.current) return;
         if (!silent) {
           setRawDiff("");
+          setCheckpointDiffStats(null);
+          setDiffTruncated(false);
         }
         setDiffError(err instanceof Error ? err.message : "读取 Diff 失败");
       } finally {
@@ -620,7 +784,12 @@ export function InspectorDiffPane({
       worktreePathArg: string,
       mode: "working_tree" | "staged" | "vs_base",
       baseRef?: string,
-      opts?: { silent?: boolean; sessionId?: string | null },
+      opts?: {
+        silent?: boolean;
+        sessionId?: string | null;
+        preferRemoteBase?: boolean;
+        isExplicitOverride?: boolean;
+      },
     ) => {
       const silent = Boolean(opts?.silent);
       const seq = ++diffReqSeqRef.current;
@@ -630,10 +799,12 @@ export function InspectorDiffPane({
         setDiffLoading(true);
       }
       setDiffError(null);
+      setCheckpointDiffStats(null);
       try {
         const qs = new URLSearchParams({ worktreePath: worktreePathArg, mode });
-        if (mode === "vs_base" && baseRef) {
-          qs.set("baseRef", baseRef);
+        if (mode === "vs_base") {
+          if (baseRef) qs.set("baseRef", baseRef);
+          if (opts?.preferRemoteBase) qs.set("preferRemoteBase", "1");
         }
         let endpoint: string;
         if (opts?.sessionId) {
@@ -649,12 +820,25 @@ export function InspectorDiffPane({
         if (seq !== diffReqSeqRef.current) return;
         const nextDiff = res.diff ?? "";
         setRawDiff((prev) => (prev === nextDiff ? prev : nextDiff));
+        setDiffTruncated(Boolean(res.truncated));
         setLiveDiffMergeBaseOid(mode === "vs_base" ? (res.mergeBaseOid ?? null) : null);
+        setResolvedLiveDiffBaseRef(mode === "vs_base" ? (res.baseRef ?? baseRef ?? null) : null);
       } catch (err) {
         if (seq !== diffReqSeqRef.current) return;
+        if (
+          mode === "vs_base" &&
+          opts?.isExplicitOverride &&
+          baseRef &&
+          isInvalidGitBaseRefError(err)
+        ) {
+          fallbackInvalidatedBaseRefOverride(baseRef);
+          return;
+        }
         if (!silent) {
           setRawDiff("");
+          setDiffTruncated(false);
           setLiveDiffMergeBaseOid(null);
+          setResolvedLiveDiffBaseRef(null);
         }
         setDiffError(err instanceof Error ? err.message : "读取工作区实时 Diff 失败");
       } finally {
@@ -664,26 +848,41 @@ export function InspectorDiffPane({
         }
       }
     },
-    [hubUrl],
+    [hubUrl, fallbackInvalidatedBaseRefOverride],
   );
 
   const loadWorktreeStatus = useCallback(
-    async (nodeIdArg: string, worktreePathArg: string, baseRef?: string) => {
+    async (
+      nodeIdArg: string,
+      worktreePathArg: string,
+      baseRef?: string,
+      opts?: { preferRemoteBase?: boolean; isExplicitOverride?: boolean },
+    ) => {
       const seq = ++statusReqSeqRef.current;
       try {
         const qs = new URLSearchParams({ worktreePath: worktreePathArg, includeRefs: "1" });
         if (baseRef && baseRef !== "HEAD") qs.set("baseRef", baseRef);
+        if (opts?.preferRemoteBase) qs.set("preferRemoteBase", "1");
         const res = await hubFetch<WorktreeStatus>(
           hubUrl,
           `/api/v1/nodes/${encodeURIComponent(nodeIdArg)}/worktrees/status?${qs.toString()}`,
         );
         if (seq !== statusReqSeqRef.current) return;
         setWorktreeStatus(res);
+        if (
+          opts?.isExplicitOverride &&
+          baseRef &&
+          res.exists !== false &&
+          res.baseRefValid === false &&
+          (Boolean(res.headOid) || baseRef !== "HEAD")
+        ) {
+          fallbackInvalidatedBaseRefOverride(baseRef);
+        }
       } catch {
         // Non-fatal: stage buttons gracefully default to stage/unstage based on diffMode
       }
     },
-    [hubUrl],
+    [hubUrl, fallbackInvalidatedBaseRefOverride],
   );
 
   const loadCommitDiff = useCallback(
@@ -714,6 +913,8 @@ export function InspectorDiffPane({
         if (seq !== diffReqSeqRef.current) return;
         const nextDiff = res.diff ?? "";
         setRawDiff((prev) => (prev === nextDiff ? prev : nextDiff));
+        setCheckpointDiffStats(null);
+        setDiffTruncated(Boolean(res.truncated));
         setSelectedCommitMeta({
           commitSha: res.commitSha,
           subject: res.subject,
@@ -813,11 +1014,14 @@ export function InspectorDiffPane({
     let cancelled = false;
     const effectiveMode: InspectorDiffMode =
       diffMode === "checkpoint" && !hasSessionCheckpointsSupport ? "working_tree" : diffMode;
-    const targetKey = `${session?.id ?? ""}|${targetNodeId}|${targetWorktreePath}|${effectiveMode}|${effectiveMode === "vs_base" || effectiveMode === "commits" ? activeBaseRef : ""}`;
+    const targetKey = `${session?.id ?? ""}|${targetNodeId}|${targetWorktreePath}|${effectiveMode}|${effectiveMode === "vs_base" || effectiveMode === "commits" ? `${activeBaseRef}|${hasManualBaseRefOverride ? "1" : "0"}` : ""}`;
     const silent = loadedDiffTargetRef.current === targetKey;
     loadedDiffTargetRef.current = targetKey;
 
-    void loadWorktreeStatus(targetNodeId, targetWorktreePath, activeBaseRef);
+    void loadWorktreeStatus(targetNodeId, targetWorktreePath, activeBaseRef, {
+      preferRemoteBase: !hasManualBaseRefOverride,
+      isExplicitOverride: hasManualBaseRefOverride,
+    });
 
     if (effectiveMode === "commits") {
       void loadCommitLog(targetNodeId, targetWorktreePath, activeBaseRef, { silent });
@@ -830,6 +1034,8 @@ export function InspectorDiffPane({
       void loadLiveWorktreeDiff(targetNodeId, targetWorktreePath, effectiveMode, activeBaseRef, {
         silent,
         sessionId: session?.id ?? null,
+        preferRemoteBase: effectiveMode === "vs_base" && !hasManualBaseRefOverride,
+        isExplicitOverride: effectiveMode === "vs_base" && hasManualBaseRefOverride,
       });
       if (hasSessionCheckpointsSupport && session) {
         void hubFetch<{ checkpoints: CheckpointItem[] }>(
@@ -900,6 +1106,7 @@ export function InspectorDiffPane({
     targetNodeId,
     targetWorktreePath,
     activeBaseRef,
+    hasManualBaseRefOverride,
     hasSessionCheckpointsSupport,
     hubUrl,
     initialDiffRange,
@@ -944,6 +1151,20 @@ export function InspectorDiffPane({
     }
   }
 
+  function persistBaseRefSelection(cleanRef: string) {
+    if (!cleanRef || !normalizedTargetWorkspaceKey) return;
+    const nextOverrides = saveDiffBaseRefOverride(
+      currentDiffSessionId,
+      normalizedTargetWorkspaceKey,
+      cleanRef,
+      { repoBranchKey: targetRepoBranchKey },
+    );
+    setBaseRefOverrides(nextOverrides);
+    if (diffMode !== "vs_base") {
+      setDiffMode("vs_base");
+    }
+  }
+
   function handleSelectBaseRef(nextRef: string) {
     if (nextRef === CUSTOM_REF_SENTINEL) {
       setCustomRefDraft(activeBaseRef);
@@ -951,22 +1172,16 @@ export function InspectorDiffPane({
       return;
     }
     const clean = nextRef.trim();
-    if (!clean || !targetWorkspaceKey) return;
+    if (!clean || !normalizedTargetWorkspaceKey) return;
     setCustomRefOpen(false);
-    setBaseRefOverrides((prev) => ({ ...prev, [targetWorkspaceKey]: clean }));
-    if (diffMode !== "vs_base") {
-      setDiffMode("vs_base");
-    }
+    persistBaseRefSelection(clean);
   }
 
   function handleApplyCustomRef() {
     const clean = customRefDraft.trim();
-    if (!clean || !targetWorkspaceKey) return;
-    setBaseRefOverrides((prev) => ({ ...prev, [targetWorkspaceKey]: clean }));
+    if (!clean || !normalizedTargetWorkspaceKey) return;
     setCustomRefOpen(false);
-    if (diffMode !== "vs_base") {
-      setDiffMode("vs_base");
-    }
+    persistBaseRefSelection(clean);
   }
 
   async function handleRollbackToRef() {
@@ -998,7 +1213,10 @@ export function InspectorDiffPane({
       void loadSessionWorkspaces(session.id);
     }
     if (!targetWorktreePath || !targetNodeId) return;
-    void loadWorktreeStatus(targetNodeId, targetWorktreePath, activeBaseRef);
+    void loadWorktreeStatus(targetNodeId, targetWorktreePath, activeBaseRef, {
+      preferRemoteBase: !hasManualBaseRefOverride,
+      isExplicitOverride: hasManualBaseRefOverride,
+    });
     const silent = loadedDiffTargetRef.current !== "";
     if (diffMode === "commits") {
       void loadCommitLog(targetNodeId, targetWorktreePath, activeBaseRef, { silent });
@@ -1011,6 +1229,8 @@ export function InspectorDiffPane({
       void loadLiveWorktreeDiff(targetNodeId, targetWorktreePath, liveMode, activeBaseRef, {
         silent,
         sessionId: session?.id ?? null,
+        preferRemoteBase: liveMode === "vs_base" && !hasManualBaseRefOverride,
+        isExplicitOverride: liveMode === "vs_base" && hasManualBaseRefOverride,
       });
     }
   }
@@ -2011,7 +2231,13 @@ export function InspectorDiffPane({
               error={diffError}
               emptyMessage={emptyDiffMessage}
               mergeBaseOid={diffMode === "vs_base" ? liveDiffMergeBaseOid : null}
-              baseRefLabel={diffMode === "vs_base" ? activeBaseRef : null}
+              baseRefLabel={
+                diffMode === "vs_base"
+                  ? (hasManualBaseRefOverride ? activeBaseRef : (resolvedLiveDiffBaseRef || activeBaseRef))
+                  : null
+              }
+              authoritativeStats={diffMode === "checkpoint" ? checkpointDiffStats : null}
+              truncated={diffTruncated}
               targetTurnIndex={canRollbackCurrent ? rollbackTargetTurnIndex : null}
               targetRefName={canRollbackCurrent ? toRef : null}
               onRollback={canRollbackCurrent ? handleRollbackToRef : undefined}

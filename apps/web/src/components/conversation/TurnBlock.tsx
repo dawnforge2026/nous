@@ -1961,6 +1961,7 @@ function ConversationTurnBlockInner({
               {/* Inline Per-Turn Diff Bar (Codex / T3 Code style) */}
               {turn.checkpoint && (
                 <div
+                  data-testid="turn-checkpoint-summary"
                   style={{
                     display: "flex",
                     alignItems: "center",
@@ -1982,18 +1983,26 @@ function ConversationTurnBlockInner({
                       </span>
                     ) : (
                       <>
-                        <span style={{ fontWeight: 500 }}>
+                        <span data-testid="turn-checkpoint-files" style={{ fontWeight: 500 }}>
                           {turn.checkpoint.filesChanged !== undefined
                             ? `变更 ${turn.checkpoint.filesChanged} 个文件`
                             : `第 ${turn.checkpoint.turnIndex} 轮代码快照`}
                         </span>
                         {turn.checkpoint.additions !== undefined && (
-                          <span className="mono" style={{ color: "var(--status-ok)", fontWeight: 600 }}>
+                          <span
+                            data-testid="turn-checkpoint-additions"
+                            className="mono"
+                            style={{ color: "var(--status-ok)", fontWeight: 600 }}
+                          >
                             +{turn.checkpoint.additions}
                           </span>
                         )}
                         {turn.checkpoint.deletions !== undefined && (
-                          <span className="mono" style={{ color: "var(--status-danger)", fontWeight: 600 }}>
+                          <span
+                            data-testid="turn-checkpoint-deletions"
+                            className="mono"
+                            style={{ color: "var(--status-danger)", fontWeight: 600 }}
+                          >
                             -{turn.checkpoint.deletions}
                           </span>
                         )}
