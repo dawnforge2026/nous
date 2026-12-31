@@ -56,6 +56,7 @@ import {
   type CheckpointSummary,
   type ConversationTurn,
   type ParsedQuotedChannelMessage,
+  type TurnSteerItem,
 } from "../../lib/chat-stream.js";
 import { parseSystemTurnEnvelope } from "../../lib/system-turn-envelopes.js";
 import { DecisionCard } from "../DecisionCard.js";
@@ -597,6 +598,7 @@ export interface ConversationTurnBlockProps {
   copiedKey: string | null;
   cancellingTakeoverId: string | null;
   busyDecisionId: string | null;
+  interruptingSteerId?: string | null;
   liveTakeoverStatusById: Map<string, BrowserTakeoverRecord["status"]>;
   liveDecisionById: Map<string, DecisionRequestRecord>;
   resolveBotIdForChildReport: (rep: GroupedChildReport) => string | undefined;
@@ -627,6 +629,7 @@ export interface ConversationTurnBlockProps {
     actionLabel: string,
     artifacts?: UploadedArtifactRef[],
   ) => Promise<void>;
+  onInterruptQueuedSteer?: (steer: TurnSteerItem) => Promise<void>;
 }
 
 const RACE_ID_SCAN_RE = /\brace_[a-zA-Z0-9_-]{6,32}\b/g;
@@ -748,6 +751,7 @@ export function areConversationTurnBlockPropsEqual(
     prev.onInlineRollback !== next.onInlineRollback ||
     prev.onForkFromTurn !== next.onForkFromTurn ||
     prev.onRollbackAndResend !== next.onRollbackAndResend ||
+    prev.onInterruptQueuedSteer !== next.onInterruptQueuedSteer ||
     Boolean(prev.isBookmarked) !== Boolean(next.isBookmarked) ||
     prev.onToggleBookmark !== next.onToggleBookmark
   ) {
@@ -796,6 +800,10 @@ export function areConversationTurnBlockPropsEqual(
     }
   }
 
+  if (prev.turn.steers.length > 0 && prev.interruptingSteerId !== next.interruptingSteerId) {
+    return false;
+  }
+
   return true;
 }
 
@@ -842,6 +850,7 @@ function ConversationTurnBlockInner({
   copiedKey,
   cancellingTakeoverId,
   busyDecisionId,
+  interruptingSteerId = null,
   liveTakeoverStatusById,
   liveDecisionById,
   resolveBotIdForChildReport,
@@ -861,6 +870,7 @@ function ConversationTurnBlockInner({
   onInlineRollback,
   onForkFromTurn,
   onRollbackAndResend,
+  onInterruptQueuedSteer,
 }: ConversationTurnBlockProps) {
   const userRawText = turn.userEvent?.text ?? "";
   const hasUserEvent = Boolean(turn.userEvent);
@@ -1308,16 +1318,33 @@ function ConversationTurnBlockInner({
       {turn.steers.map((st) => {
         const isRecovered = st.status === "recovered";
         const isQueued = st.status === "queued";
+        const isCancelRedirect = st.mode === "cancel_redirect";
+        const steerKey = st.steerId ?? st.eventId;
+        const isInterruptingThis = interruptingSteerId === steerKey;
+        const canInterruptNow = Boolean(
+          isQueued &&
+            !isCancelRedirect &&
+            isRunning &&
+            isCurrentSegment &&
+            !readOnly &&
+            !turn.assistantFinal &&
+            onInterruptQueuedSteer,
+        );
         const statusLabel = isRecovered
           ? "中断后已自动补发"
           : isQueued
-            ? "排队中"
-            : "已送达";
+            ? isCancelRedirect
+              ? "正在打断并切换…"
+              : "本轮结束后生效"
+            : isCancelRedirect
+              ? "已打断并送达"
+              : "已送达";
         return (
           <div
             key={st.eventId}
             data-testid="turn-steer-pill"
             data-steer-status={st.status}
+            data-steer-mode={st.mode ?? "prompt_followup"}
             style={{
               alignSelf: "flex-end",
               maxWidth: "80%",
@@ -1346,6 +1373,31 @@ function ConversationTurnBlockInner({
               >
                 {statusLabel}
               </span>
+              {canInterruptNow && (
+                <button
+                  type="button"
+                  data-testid="turn-steer-interrupt-btn"
+                  data-steer-id={steerKey}
+                  className="ui-btn ui-btn-xs"
+                  disabled={isInterruptingThis}
+                  onClick={() => void onInterruptQueuedSteer!(st)}
+                  title="立即中止当前步骤并执行该纠偏指令（保留会话上下文）"
+                  style={{
+                    fontSize: 10.5,
+                    padding: "1px 7px",
+                    height: 20,
+                    gap: 3,
+                    flexShrink: 0,
+                  }}
+                >
+                  {isInterruptingThis ? (
+                    <Loader2 size={10} className="nous-spin" />
+                  ) : (
+                    <Zap size={10} />
+                  )}
+                  <span>立即打断执行</span>
+                </button>
+              )}
             </div>
             {st.artifacts && st.artifacts.length > 0 && (
               <ArtifactGallery

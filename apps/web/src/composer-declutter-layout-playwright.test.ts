@@ -307,12 +307,16 @@ describe("@nous/web real-browser Playwright E2E: Composer Declutter, Split Busy 
         }
         if (msg.method === "session.steer" && msg.id && msg.params) {
           const text = String(msg.params.text ?? msg.params.prompt ?? msg.params.userPrompt ?? "");
-          receivedSteers.push(text);
+          const strategy = String(msg.params.strategy ?? "auto");
+          receivedSteers.push(`${strategy}:${text}`);
           nodeWs.send(
             JSON.stringify({
               jsonrpc: "2.0",
               id: msg.id,
-              result: { delivered: true, mode: "prompt_followup" },
+              result: {
+                delivered: true,
+                mode: strategy === "interrupt" ? "cancel_redirect" : "prompt_followup",
+              },
             }),
           );
           return;
@@ -606,13 +610,17 @@ describe("@nous/web real-browser Playwright E2E: Composer Declutter, Split Busy 
     await page.getByTestId("composer-busy-mode-menu").waitFor({ state: "visible", timeout: 5_000 });
     await page.getByTestId("composer-busy-mode-steer").click();
     expect(await page.locator("#send-turn-btn").getAttribute("data-busy-mode")).toBe("steer");
-    expect((await page.locator("#send-turn-btn").textContent())?.trim()).toBe("插话纠偏");
+    expect(await page.locator("#send-turn-btn").getAttribute("data-supports-steer")).toBe("false");
+    expect((await page.locator("#send-turn-btn").textContent())?.trim()).toBe("立即打断并纠偏");
 
     await promptInput.fill("Live steer instruction");
     await page.locator("#send-turn-btn").click();
     await expect
-      .poll(() => receivedSteers.some((s) => s.includes("Live steer instruction")), { timeout: 8_000 })
+      .poll(() => receivedSteers.some((s) => s.includes("interrupt:Live steer instruction")), {
+        timeout: 8_000,
+      })
       .toBe(true);
+    await page.getByTestId("turn-steer-pill").first().waitFor({ state: "visible", timeout: 5_000 });
 
     // Stop the active turn cleanly
     await page.getByTestId("composer-stop-btn").click();

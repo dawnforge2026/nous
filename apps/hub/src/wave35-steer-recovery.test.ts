@@ -603,4 +603,163 @@ describe("Wave 3.5 — Unconsumed user_steer Recovery & Usage Telemetry", () => 
     expect(String(receivedTurns[1]!.userPrompt)).toContain("Still unconsumed steer");
     expect(String(receivedTurns[1]!.userPrompt)).not.toContain("Already consumed steer");
   });
+
+  it("forwards strategy='interrupt', upgrades existing queued steerId without duplicate user_steer events, and recovers crashed cancel_redirect steers", async () => {
+    const dir = makeTempDir("nous-hub-cancel-redirect-");
+    const hub = new HubServer({
+      dbPath: join(dir, "hub.sqlite"),
+      knowledgeDir: join(dir, "knowledge"),
+      port: 0,
+      outboxPollMs: 25,
+    });
+    cleanupHubs.push(hub);
+    await hub.start();
+
+    const keys = generateEd25519KeyPair();
+    const receivedTurns: Array<Record<string, unknown>> = [];
+    const receivedSteers: Array<Record<string, unknown>> = [];
+    const node1 = await connectMockNode({
+      wsUrl: hub.wsNodeUrl,
+      nodeId: "node-cr-1",
+      allowedRoots: [dir],
+      keys,
+      onTurn: (p) => receivedTurns.push(p),
+      onSteer: (p) => {
+        receivedSteers.push(p);
+        return {
+          delivered: true,
+          mode: p.strategy === "interrupt" ? "cancel_redirect" : "prompt_followup",
+        };
+      },
+    });
+
+    const bot = hub.orchestrator.createBot({
+      id: "bot-cr",
+      name: "CancelRedirectBot",
+      defaultNodeId: "node-cr-1",
+      defaultProvider: "codex-acp",
+      defaultModel: "gpt-5.4",
+      defaultEffort: "medium",
+      homeDir: dir,
+    });
+    const session = hub.orchestrator.createSession({ botId: bot.id, title: "Cancel Redirect Test" });
+
+    // Check native capabilities surfaces honest supportsSteer: false for codex-acp
+    const capRes = await fetch(`${hub.baseUrl}/api/v1/sessions/${session.id}/native-capabilities`, {
+      headers: { authorization: `Bearer ${hub.apiToken}` },
+    });
+    expect(capRes.status).toBe(200);
+    const capJson = (await capRes.json()) as { supportsSteer?: boolean };
+    expect(capJson.supportsSteer).toBe(false);
+
+    // Start active turn
+    await fetch(`${hub.baseUrl}/api/v1/sessions/${session.id}/turns`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${hub.apiToken}`,
+      },
+      body: JSON.stringify({ userPrompt: "Long step", cwd: dir }),
+    });
+    await waitFor(() => receivedTurns.length === 1);
+    const turn1 = receivedTurns[0]!;
+
+    // 1. Send initial prompt_followup steer
+    const steer1Res = await fetch(`${hub.baseUrl}/api/v1/sessions/${session.id}/steer`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${hub.apiToken}`,
+      },
+      body: JSON.stringify({ text: "Redirect now please" }),
+    });
+    expect(steer1Res.status).toBe(200);
+    const steer1 = (await steer1Res.json()) as { ok: boolean; steerId: string; mode: string };
+    expect(steer1.mode).toBe("prompt_followup");
+
+    // 2. Upgrade the existing queued steerId to strategy="interrupt" -> NO duplicate user_steer event!
+    const upgradeRes = await fetch(`${hub.baseUrl}/api/v1/sessions/${session.id}/steer`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${hub.apiToken}`,
+      },
+      body: JSON.stringify({ steerId: steer1.steerId, strategy: "interrupt" }),
+    });
+    expect(upgradeRes.status).toBe(200);
+    const upgradeJson = (await upgradeRes.json()) as {
+      ok: boolean;
+      steerId: string;
+      mode: string;
+      upgraded?: boolean;
+    };
+    expect(upgradeJson.ok).toBe(true);
+    expect(upgradeJson.steerId).toBe(steer1.steerId);
+    expect(upgradeJson.mode).toBe("cancel_redirect");
+    expect(upgradeJson.upgraded).toBe(true);
+    expect(receivedSteers[1]).toMatchObject({
+      steerId: steer1.steerId,
+      text: "Redirect now please",
+      strategy: "interrupt",
+    });
+
+    const steerEventsAfterUpgrade = hub.orchestrator
+      .listSessionEvents(session.id, 50)
+      .filter((e) => e.kind === "user_steer");
+    expect(steerEventsAfterUpgrade).toHaveLength(1);
+
+    // 3. Emit steer_consumed for steer1 -> subsequent upgrade attempt must return 409 STEER_ALREADY_CONSUMED
+    node1.sendEvent({
+      sessionId: session.id,
+      runId: String(turn1.runId),
+      generation: Number(turn1.generation),
+      seq: 1,
+      event: {
+        type: "steer_consumed",
+        steerId: steer1.steerId,
+        mode: "cancel_redirect",
+        consumedAt: Date.now(),
+      },
+    });
+    await waitFor(() =>
+      hub.orchestrator.listSessionEvents(session.id, 50).some((e) => e.kind === "steer_consumed"),
+    );
+
+    const dupUpgrade = await fetch(`${hub.baseUrl}/api/v1/sessions/${session.id}/steer`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${hub.apiToken}`,
+      },
+      body: JSON.stringify({ steerId: steer1.steerId, strategy: "interrupt" }),
+    });
+    expect(dupUpgrade.status).toBe(409);
+
+    // 4. Send a direct cancel_redirect steer and abruptly disconnect before steer_consumed -> MUST recover!
+    const directRes = await fetch(`${hub.baseUrl}/api/v1/sessions/${session.id}/steer`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${hub.apiToken}`,
+      },
+      body: JSON.stringify({ text: "Recoverable cancel redirect", strategy: "interrupt" }),
+    });
+    expect(directRes.status).toBe(200);
+    const directJson = (await directRes.json()) as { mode: string };
+    expect(directJson.mode).toBe("cancel_redirect");
+
+    await node1.close();
+    await connectMockNode({
+      wsUrl: hub.wsNodeUrl,
+      nodeId: "node-cr-1",
+      allowedRoots: [dir],
+      keys,
+      activeRuns: [],
+      onTurn: (p) => receivedTurns.push(p),
+    });
+
+    await waitFor(() => receivedTurns.length === 2);
+    expect(String(receivedTurns[1]!.userPrompt)).toContain("Recoverable cancel redirect");
+    expect(String(receivedTurns[1]!.userPrompt)).not.toContain("Redirect now please");
+  });
 });

@@ -834,12 +834,20 @@ export function registerSessionCommands(ctx: CliContext): void {
   queueCmd
     .command("promote <sessionId> <itemId>")
     .description("Atomically remove a queued follow-up item and inject it into the active run via live steer")
-    .action(async (sessionId: string, itemId: string) => {
+    .option("--strategy <strategy>", "Steer strategy: auto | interrupt | followup")
+    .action(async (sessionId: string, itemId: string, opts) => {
       const g = program.opts<{ json: boolean }>();
+      const strategy = typeof opts.strategy === "string" ? opts.strategy.trim() : undefined;
+      if (strategy && !["auto", "interrupt", "followup"].includes(strategy)) {
+        throw new Error(`Invalid --strategy "${strategy}" (expected auto | interrupt | followup)`);
+      }
       printOut(
         await hubApi(
           `/api/v1/sessions/${encodeURIComponent(sessionId.trim())}/queue/${encodeURIComponent(itemId.trim())}/promote-steer`,
-          { method: "POST" },
+          {
+            method: "POST",
+            ...(strategy ? { body: JSON.stringify({ strategy }) } : {}),
+          },
         ),
         g.json,
       );
@@ -850,10 +858,17 @@ export function registerSessionCommands(ctx: CliContext): void {
     .description("Send live mid-turn steering instruction (and optional artifacts) to an in-flight session run")
     .option("--session <sessionId>", "Session ID (alternative to positional <sessionId>)")
     .option("--text <text>", "Steering instruction text")
+    .option("--strategy <strategy>", "Steer strategy: auto | interrupt | followup", "auto")
+    .option("--steer-id <steerId>", "Existing queued steerId to upgrade (e.g. with --strategy interrupt)")
     .option("--artifact <artifactIds...>", "Optional Hub Artifact IDs to attach")
     .action(async (sessionId: string | undefined, opts) => {
       const g = program.opts<{ json: boolean }>();
       const resolvedId = resolveSessionIdArg(sessionId, opts.session, "steer");
+      const strategy = typeof opts.strategy === "string" ? opts.strategy.trim() : "auto";
+      if (!["auto", "interrupt", "followup"].includes(strategy)) {
+        throw new Error(`Invalid --strategy "${strategy}" (expected auto | interrupt | followup)`);
+      }
+      const steerId = typeof opts.steerId === "string" && opts.steerId.trim() ? opts.steerId.trim() : undefined;
       const artifacts = Array.isArray(opts.artifact)
         ? (opts.artifact as string[]).map((artifactId) => ({ artifactId }))
         : undefined;
@@ -862,6 +877,8 @@ export function registerSessionCommands(ctx: CliContext): void {
           method: "POST",
           body: JSON.stringify({
             ...(opts.text ? { text: opts.text } : {}),
+            ...(strategy !== "auto" ? { strategy } : {}),
+            ...(steerId ? { steerId } : {}),
             ...(artifacts && artifacts.length > 0 ? { artifacts } : {}),
           }),
         }),

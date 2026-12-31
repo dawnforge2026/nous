@@ -2205,9 +2205,119 @@ export class TurnService {
     };
   }
 
+  public findSteerEventById(
+    sessionId: string,
+    steerId: string,
+  ): {
+    eventId: string;
+    steerId: string;
+    runId: string;
+    turnIndex: number;
+    generation: number;
+    text: string;
+    mode: string;
+    artifacts: ArtifactRef[];
+    consumed: boolean;
+  } | null {
+    const cleanSteerId = steerId.trim();
+    if (!cleanSteerId) return null;
+    const rows = this.ctx.coreDb.db
+      .prepare(
+        `SELECT seq, event_id, turn_index, generation, kind, payload_json
+         FROM session_events
+         WHERE session_id = ?
+           AND superseded = 0
+           AND kind IN ('user_steer', 'steer', 'steer_consumed', 'assistant_final')
+         ORDER BY seq ASC`,
+      )
+      .all(sessionId) as Array<{
+      seq: number;
+      event_id: string;
+      turn_index: number;
+      generation: number;
+      kind: string;
+      payload_json: string;
+    }>;
+
+    let found: {
+      seq: number;
+      eventId: string;
+      steerId: string;
+      runId: string;
+      turnIndex: number;
+      generation: number;
+      text: string;
+      mode: string;
+      artifacts: ArtifactRef[];
+      consumed: boolean;
+    } | null = null;
+
+    for (const row of rows) {
+      let payload: Record<string, unknown> = {};
+      try {
+        const parsed = JSON.parse(row.payload_json);
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          payload = parsed as Record<string, unknown>;
+        }
+      } catch {
+        payload = {};
+      }
+
+      if ((row.kind === "user_steer" || row.kind === "steer") && !found) {
+        const rowSteerId =
+          typeof payload.steerId === "string" && payload.steerId.trim()
+            ? payload.steerId.trim()
+            : row.event_id;
+        if (rowSteerId === cleanSteerId || row.event_id === cleanSteerId) {
+          const mode = typeof payload.mode === "string" ? payload.mode : "prompt_followup";
+          found = {
+            seq: Number(row.seq),
+            eventId: row.event_id,
+            steerId: rowSteerId,
+            runId: typeof payload.runId === "string" ? payload.runId : "",
+            turnIndex: Number(row.turn_index),
+            generation: Number(row.generation),
+            text: typeof payload.text === "string" ? payload.text : "",
+            mode,
+            artifacts: this.parseStoredArtifacts(payload.artifacts),
+            consumed: mode === "native_steer",
+          };
+        }
+        continue;
+      }
+
+      if (!found || Number(row.seq) <= found.seq) continue;
+
+      if (row.kind === "steer_consumed") {
+        const consumedSteerId =
+          typeof payload.steerId === "string" && payload.steerId.trim()
+            ? payload.steerId.trim()
+            : null;
+        const consumedRunId = typeof payload.runId === "string" ? payload.runId : null;
+        if (
+          (consumedSteerId && consumedSteerId === found.steerId) ||
+          (!consumedSteerId &&
+            (consumedRunId ? consumedRunId === found.runId : Number(row.turn_index) === found.turnIndex))
+        ) {
+          found.consumed = true;
+        }
+      } else if (
+        row.kind === "assistant_final" &&
+        Number(row.turn_index) === found.turnIndex &&
+        Number(row.generation) === found.generation
+      ) {
+        found.consumed = true;
+      }
+    }
+
+    if (!found) return null;
+    const { seq: _seq, ...result } = found;
+    return result;
+  }
+
   /**
    * Inspects durable `session_events` for `sessionId` and returns all unconsumed `prompt_followup`
-   * `user_steer` events (optionally filtered to `runId`) that have neither a matching
+   * and `cancel_redirect` `user_steer` events (optionally filtered to `runId`) that have neither a matching
    * `steer_consumed` event nor a subsequent `assistant_final` on the same `(turn_index, generation)`
    * nor an existing recovery entry.
    */
@@ -2260,7 +2370,7 @@ export class TurnService {
 
       if (row.kind === "user_steer" || row.kind === "steer") {
         const mode = typeof payload.mode === "string" ? payload.mode : "prompt_followup";
-        if (mode !== "prompt_followup") continue;
+        if (mode !== "prompt_followup" && mode !== "cancel_redirect") continue;
         const runId = typeof payload.runId === "string" ? payload.runId : "";
         if (opts?.runId && runId && runId !== opts.runId) continue;
         const steerId =

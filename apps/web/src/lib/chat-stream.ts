@@ -2513,6 +2513,8 @@ export function buildConversationTimeline(
           typeof p.steerId === "string" && p.steerId.trim() ? p.steerId.trim() : null;
         const consumedRunId =
           typeof p.runId === "string" && p.runId.trim() ? p.runId.trim() : null;
+        const consumedMode =
+          typeof p.mode === "string" && p.mode.trim() ? p.mode.trim() : undefined;
         const consumedAt =
           typeof p.consumedAt === "number" && Number.isFinite(p.consumedAt)
             ? p.consumedAt
@@ -2527,6 +2529,9 @@ export function buildConversationTimeline(
         if (match) {
           match.status = "consumed";
           match.consumedAt = consumedAt;
+          if (consumedMode) {
+            match.mode = consumedMode;
+          }
         }
         break;
       }

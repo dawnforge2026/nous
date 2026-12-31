@@ -206,9 +206,11 @@ describe("@nous/cli session follow-up prompt queue commands", () => {
     }
   });
 
-  it("keeps CLI skills manual and ops.md reference synchronized with session queue commands", () => {
+  it("keeps CLI skills manual and ops.md reference synchronized with session queue and steer strategy commands", () => {
     expect(CLI_SKILLS_MANUAL).toContain("nous session queue list|add|edit|remove|clear|resume|promote");
     expect(CLI_SKILLS_MANUAL).toContain("[--queue]");
+    expect(CLI_SKILLS_MANUAL).toContain("[--strategy auto|interrupt|followup]");
+    expect(CLI_SKILLS_MANUAL).toContain("[--steer-id <steerId>]");
     const opsMd = readFileSync(
       resolve(process.cwd(), "../../skills/nous/references/ops.md"),
       "utf-8",
@@ -216,5 +218,106 @@ describe("@nous/cli session follow-up prompt queue commands", () => {
     expect(opsMd).toContain("nous session queue list");
     expect(opsMd).toContain("nous session queue resume");
     expect(opsMd).toContain("nous session queue promote");
+    expect(opsMd).toContain("[--strategy auto|interrupt|followup]");
+    expect(opsMd).toContain("[--steer-id <steerId>]");
+  });
+
+  it("supports session steer --strategy interrupt and --steer-id upgrade via CLI", async () => {
+    const requests: Array<{ method: string; url: string; body: Record<string, unknown> }> = [];
+    const server = createServer((req, res) => {
+      let body = "";
+      req.on("data", (chunk) => {
+        body += chunk.toString("utf-8");
+      });
+      req.on("end", () => {
+        const parsed = body ? (JSON.parse(body) as Record<string, unknown>) : {};
+        requests.push({ method: req.method ?? "GET", url: req.url ?? "", body: parsed });
+        res.setHeader("content-type", "application/json");
+        if (req.method === "POST" && req.url === "/api/v1/sessions/sess_1/steer") {
+          res.end(
+            JSON.stringify({
+              ok: true,
+              delivered: true,
+              steerId: parsed.steerId ?? "str_cli_1",
+              mode: parsed.strategy === "interrupt" ? "cancel_redirect" : "prompt_followup",
+            }),
+          );
+          return;
+        }
+        res.statusCode = 404;
+        res.end(JSON.stringify({ error: "NOT_FOUND" }));
+      });
+    });
+
+    await new Promise<void>((resolveListen) => server.listen(0, "127.0.0.1", resolveListen));
+    const addr = server.address();
+    if (!addr || typeof addr === "string") throw new Error("Failed to bind mock server");
+    const hubUrl = `http://127.0.0.1:${addr.port}`;
+
+    const logs: string[] = [];
+    vi.spyOn(console, "log").mockImplementation((msg: unknown) => {
+      logs.push(String(msg));
+    });
+
+    try {
+      const cli1 = buildCli();
+      await cli1.parseAsync([
+        "node",
+        "nous",
+        "--hub",
+        hubUrl,
+        "--token",
+        "tok",
+        "--json",
+        "session",
+        "steer",
+        "--session",
+        "sess_1",
+        "--text",
+        "Abort slow step and run tests",
+        "--strategy",
+        "interrupt",
+      ]);
+      expect(JSON.parse(logs.pop()!)).toMatchObject({ ok: true, mode: "cancel_redirect" });
+
+      const cli2 = buildCli();
+      await cli2.parseAsync([
+        "node",
+        "nous",
+        "--hub",
+        hubUrl,
+        "--token",
+        "tok",
+        "--json",
+        "session",
+        "steer",
+        "--session",
+        "sess_1",
+        "--steer-id",
+        "str_queued_1",
+        "--strategy",
+        "interrupt",
+      ]);
+      expect(JSON.parse(logs.pop()!)).toMatchObject({
+        ok: true,
+        steerId: "str_queued_1",
+        mode: "cancel_redirect",
+      });
+
+      expect(requests).toEqual([
+        {
+          method: "POST",
+          url: "/api/v1/sessions/sess_1/steer",
+          body: { text: "Abort slow step and run tests", strategy: "interrupt" },
+        },
+        {
+          method: "POST",
+          url: "/api/v1/sessions/sess_1/steer",
+          body: { steerId: "str_queued_1", strategy: "interrupt" },
+        },
+      ]);
+    } finally {
+      await new Promise<void>((resolveClose) => server.close(() => resolveClose()));
+    }
   });
 });

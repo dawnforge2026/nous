@@ -3174,6 +3174,7 @@ export class NodeAgent {
               : parsed.text;
           const steered = await adapter.steer(runState.runId, steerText, {
             ...(parsed.steerId ? { steerId: parsed.steerId } : {}),
+            ...(parsed.strategy ? { strategy: parsed.strategy } : {}),
           });
           replyOk(steered);
           return;

@@ -67,6 +67,7 @@ export const NativeMetaEventSchema = z.object({
   availableModels: z.array(ProviderCapabilityModelOptionSchema).optional(),
   availableEfforts: z.array(z.string().min(1)).optional(),
   supportsEffort: z.boolean().optional(),
+  supportsSteer: z.boolean().optional(),
   supportsCompact: z.boolean().optional(),
   goalState: SessionNativeGoalStateSchema.nullable().optional(),
   updatedAt: z.number().int().nonnegative(),
@@ -239,7 +240,7 @@ export type SubagentMessageEvent = z.infer<typeof SubagentMessageEventSchema>;
 export const SteerConsumedEventSchema = z.object({
   type: z.literal("steer_consumed"),
   steerId: z.string().min(1).optional(),
-  mode: z.enum(["native_steer", "prompt_followup"]).default("prompt_followup"),
+  mode: z.enum(["native_steer", "prompt_followup", "cancel_redirect"]).default("prompt_followup"),
   consumedAt: z.number().int().positive().optional(),
 });
 export type SteerConsumedEvent = z.infer<typeof SteerConsumedEventSchema>;

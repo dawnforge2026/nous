@@ -77,6 +77,8 @@ function mergeSnapshots(
       : incoming.availableEfforts !== undefined && incoming.availableEfforts.length > 0
         ? true
         : base?.supportsEffort;
+  const supportsSteer =
+    incoming.supportsSteer !== undefined ? incoming.supportsSteer : base?.supportsSteer;
   const availableEfforts =
     supportsEffort === false
       ? undefined
@@ -107,6 +109,7 @@ function mergeSnapshots(
     ...(availableModels && availableModels.length > 0 ? { availableModels } : {}),
     ...(availableEfforts && availableEfforts.length > 0 ? { availableEfforts } : {}),
     ...(supportsEffort !== undefined ? { supportsEffort } : {}),
+    ...(supportsSteer !== undefined ? { supportsSteer } : {}),
     supportsCompact,
     ...(goalState !== undefined ? { goalState } : {}),
     updatedAt: incoming.updatedAt,
@@ -312,6 +315,7 @@ export class HubNativeCapabilitiesService {
         ...(evt.availableModels !== undefined ? { availableModels: evt.availableModels } : {}),
         ...(evt.availableEfforts !== undefined ? { availableEfforts: evt.availableEfforts } : {}),
         ...(evt.supportsEffort !== undefined ? { supportsEffort: evt.supportsEffort } : {}),
+        ...(evt.supportsSteer !== undefined ? { supportsSteer: evt.supportsSteer } : {}),
         ...(evt.supportsCompact !== undefined ? { supportsCompact: evt.supportsCompact } : {}),
         ...(evt.goalState !== undefined ? { goalState: evt.goalState } : {}),
         updatedAt: evt.updatedAt,

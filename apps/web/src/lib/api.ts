@@ -7183,6 +7183,7 @@ export interface ProviderNativeCapabilitiesSnapshot {
   availableModels?: ProviderCapabilityModelOption[];
   availableEfforts?: string[];
   supportsEffort?: boolean;
+  supportsSteer?: boolean;
   supportsCompact: boolean;
   goalState?: SessionNativeGoalState | null;
   updatedAt: number;
@@ -8219,10 +8220,13 @@ export async function resumeSessionQueue(
   );
 }
 
+export type SteerStrategy = "auto" | "interrupt" | "followup";
+
 export async function promoteQueuedTurnToSteer(
   hubUrl: string,
   sessionId: string,
   itemId: string,
+  opts?: { strategy?: SteerStrategy },
 ): Promise<{
   ok: boolean;
   delivered: boolean;
@@ -8241,7 +8245,10 @@ export async function promoteQueuedTurnToSteer(
   }>(
     hubUrl,
     `/api/v1/sessions/${encodeURIComponent(sessionId)}/queue/${encodeURIComponent(itemId)}/promote-steer`,
-    { method: "POST" },
+    {
+      method: "POST",
+      ...(opts?.strategy ? { body: JSON.stringify({ strategy: opts.strategy }) } : {}),
+    },
   );
 }
 

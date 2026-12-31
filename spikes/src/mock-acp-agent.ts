@@ -95,7 +95,7 @@ await acp
         version: "0.4.2",
       },
       _meta: {
-        ...(process.env.MOCK_STEER_MODE === "notification"
+        ...(process.env.MOCK_STEER_MODE === "notification" || process.env.MOCK_STEER_MODE === "none"
           ? {}
           : { steering: { supported: true } }),
         ...(omitInitConfigCap || modelOnlyConfig ? {} : { supportsConfigOptions: true }),
@@ -399,7 +399,7 @@ await acp
           );
         });
       }
-      return { stopReason: abort.signal.aborted ? "cancelled" : "end_turn" };
+      return { stopReason: abort.signal.aborted ? "cancelled" : "end_turn", _meta: usageMeta };
     }
 
     if (promptText.includes("[NO_REPLY]")) {

@@ -1591,6 +1591,13 @@ export class CoreOrchestrator {
     return this.turns.recordSteerEvent(params);
   }
 
+  public findSteerEventById(
+    sessionId: string,
+    steerId: string,
+  ): ReturnType<TurnService["findSteerEventById"]> {
+    return this.turns.findSteerEventById(sessionId, steerId);
+  }
+
   public findUnconsumedSteersForSession(
     sessionId: string,
     opts?: { runId?: string; includeAlreadyQueued?: boolean },

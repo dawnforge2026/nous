@@ -103,11 +103,11 @@ function ConversationStageInner({
     onSeamlessSessionRollover, onClearHighlightTurn, onOpenSession, onRefresh, onCleanSessionResetRef,
   });
 
-  const sessionQueue = useSessionQueue({ hubUrl, sessionId: stream.activeStreamSessionId, effectiveCwd, reconnectTick, onRefresh });
   const nativeCaps = useSessionNativeCapabilities({
     hubUrl, session, activeStreamSessionId: stream.activeStreamSessionId, effectiveCwd,
     isRunning: stream.isRunning, reconnectTick, onRefresh,
   });
+  const sessionQueue = useSessionQueue({ hubUrl, sessionId: stream.activeStreamSessionId, effectiveCwd, supportsSteer: nativeCaps.supportsSteer, reconnectTick, onRefresh });
 
   const actions = useConversationActions({
     hubUrl, session, bot, node, bots, effectiveCwd, isFocusedPane, isMobileViewport,
@@ -126,7 +126,7 @@ function ConversationStageInner({
     liveAvailableModels: nativeCaps.capabilities?.provider === session.provider ? nativeCaps.capabilities?.availableModels : undefined,
     liveAvailableEfforts: nativeCaps.capabilities?.provider === session.provider ? nativeCaps.capabilities?.availableEfforts : undefined,
     liveSupportsEffort: nativeCaps.capabilities?.provider === session.provider ? nativeCaps.capabilities?.supportsEffort : undefined,
-    reconnectTick, cronEventTick, supportsCompact: nativeCaps.supportsCompact,
+    reconnectTick, cronEventTick, supportsCompact: nativeCaps.supportsCompact, supportsSteer: nativeCaps.supportsSteer,
     hasPlanMode: nativeCaps.hasPlanMode, onTriggerCompact: nativeCaps.handleTriggerCompact,
     onTogglePlanMode: nativeCaps.handleTogglePlanMode, onSetMode: nativeCaps.handleSetMode,
   });
@@ -256,7 +256,7 @@ function ConversationStageInner({
     onLiveStreamFrame: stream.notifyLiveStreamFrame, liveText: stream.effectiveLiveText,
     liveThinking: stream.effectiveLiveThinking, liveStreamRate: stream.effectiveLiveStreamRate,
     copiedKey: actions.copiedKey, cancellingTakeoverId: actions.cancellingTakeoverId,
-    busyDecisionId: actions.busyDecisionId, liveTakeoverStatusById, liveDecisionById,
+    busyDecisionId: actions.busyDecisionId, interruptingSteerId: actions.interruptingSteerId, liveTakeoverStatusById, liveDecisionById,
     resolveBotIdForChildReport, onOpenInspector, onOpenSession, onOpenFile: handleOpenFile,
     linkContext: sessionLinkContext, onOpenBrowserTakeover, onCopyText: actions.handleCopyText,
     onSaveAsTemplate: handleSaveMessageAsTemplate, onQuickCapture: handleQuickCapture,
@@ -264,6 +264,7 @@ function ConversationStageInner({
     onCancelTakeover: actions.handleCancelTakeover, onAnswerDecision: actions.handleAnswerDecision,
     onDismissDecision: actions.handleDismissDecision, onInlineRollback: actions.handleInlineRollback,
     onForkFromTurn: actions.openForkModal, onRollbackAndResend: actions.handleRollbackAndResend,
+    onInterruptQueuedSteer: actions.handleInterruptQueuedSteer,
   }), [
     hubUrl, theme, session, bot, bots, botById, nodeById, childSessionById, parentRaces,
     stream.activeStreamSessionId, stream.flashedTurn, stream.outlineFlashedTurn, stream.toggleBookmark, stream.liveAttachesToLastTurn,
@@ -272,10 +273,10 @@ function ConversationStageInner({
     stream.effectiveLiveText, stream.effectiveLiveThinking, stream.effectiveLiveStreamRate, actions.editingTurn,
     actions.setEditingTurn, actions.rollbackEdit?.turnIndex, actions.startRollbackEdit,
     actions.openRollbackOnlyFromTurn, actions.sending, actions.rollingBackTurn, actions.forking,
-    actions.copiedKey, actions.cancellingTakeoverId, actions.busyDecisionId,
+    actions.copiedKey, actions.cancellingTakeoverId, actions.busyDecisionId, actions.interruptingSteerId,
     actions.handleCopyText, actions.handleQuickReply, actions.handleResolveApproval,
     actions.handleCancelTakeover, actions.handleAnswerDecision, actions.handleDismissDecision,
-    actions.handleInlineRollback, actions.openForkModal, actions.handleRollbackAndResend,
+    actions.handleInlineRollback, actions.openForkModal, actions.handleRollbackAndResend, actions.handleInterruptQueuedSteer,
     liveTakeoverStatusById, liveDecisionById, resolveBotIdForChildReport, onOpenInspector, onOpenSession,
     handleOpenFile, sessionLinkContext, onOpenBrowserTakeover, handleSaveMessageAsTemplate, handleQuickCapture,
   ]);

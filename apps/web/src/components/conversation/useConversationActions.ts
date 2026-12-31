@@ -32,6 +32,7 @@ import {
   type SessionContextMode,
   type SessionExportFormat,
   type SessionSummary,
+  type SteerStrategy,
   type UploadArtifactProgress,
   type UploadedArtifactRef,
   type WorkstreamRecord,
@@ -41,6 +42,7 @@ import {
   parseChildReport,
   type CheckpointSummary,
   type ConversationTurn,
+  type TurnSteerItem,
 } from "../../lib/chat-stream.js";
 import { isSyntheticSystemTurn } from "../../lib/system-turn-envelopes.js";
 import {
@@ -546,6 +548,7 @@ export interface UseConversationActionsParams {
   reconnectTick?: number;
   cronEventTick?: number;
   supportsCompact?: boolean;
+  supportsSteer?: boolean;
   hasPlanMode?: boolean;
   onTriggerCompact?: () => void | Promise<void>;
   onTogglePlanMode?: (preferredTargetModeId?: string | null) => void | Promise<void>;
@@ -587,6 +590,7 @@ export function useConversationActions({
   reconnectTick = 0,
   cronEventTick = 0,
   supportsCompact = false,
+  supportsSteer = false,
   hasPlanMode = false,
   onTriggerCompact,
   onTogglePlanMode,
@@ -595,6 +599,7 @@ export function useConversationActions({
   const confirm = useConfirm();
   const [cancellingTakeoverId, setCancellingTakeoverId] = useState<string | null>(null);
   const [busyDecisionId, setBusyDecisionId] = useState<string | null>(null);
+  const [interruptingSteerId, setInterruptingSteerId] = useState<string | null>(null);
 
   const initialDraft = getSessionComposerDraft(activeStreamSessionId, hubUrl);
   const [prompt, setPromptState] = useState(() => initialDraft?.text ?? "");
@@ -1754,7 +1759,7 @@ export function useConversationActions({
     }
   }
 
-  async function handleSendOrSteer(opts?: { forceSteer?: boolean }) {
+  async function handleSendOrSteer(opts?: { forceSteer?: boolean; strategy?: SteerStrategy }) {
     const rawText = prompt.trim();
     const pendingNativeCmd = activeNativeCommandRef.current;
     const effectivePromptText = pendingNativeCmd
@@ -1897,6 +1902,8 @@ export function useConversationActions({
 
       if (isRunning) {
         onUserSubmittedMessage();
+        const effectiveStrategy: SteerStrategy =
+          opts?.strategy ?? (supportsSteer ? "auto" : "interrupt");
         const res = await hubFetch<{ ok: boolean; mode?: string }>(
           hubUrl,
           `/api/v1/sessions/${encodeURIComponent(targetSessionId)}/steer`,
@@ -1904,6 +1911,7 @@ export function useConversationActions({
             method: "POST",
             body: JSON.stringify({
               text: composedText,
+              strategy: effectiveStrategy,
               ...(artifactRefs.length > 0 ? { artifacts: artifactRefs } : {}),
             }),
           },
@@ -1914,10 +1922,16 @@ export function useConversationActions({
           clearAllAttachments({ revokeUrls: true });
           clearSessionComposerDraft(targetSessionId, { revokeUrls: true });
           onUserSubmittedMessage();
+          const attachNote =
+            artifactRefs.length > 0 ? `（附带 ${artifactRefs.length} 个附件）` : "";
           toast.success(
-            artifactRefs.length > 0
-              ? `已发送运行中实时纠偏指令（附带 ${artifactRefs.length} 个附件）`
-              : "已发送运行中实时纠偏指令 (Live Steer)",
+            res.mode === "cancel_redirect"
+              ? `已打断当前步骤并立即纠偏${attachNote}（保留上下文）`
+              : res.mode === "prompt_followup"
+                ? `已提交纠偏指令${attachNote}（将于本轮结束后生效）`
+                : artifactRefs.length > 0
+                  ? `已发送运行中实时纠偏指令（附带 ${artifactRefs.length} 个附件）`
+                  : "已发送运行中实时纠偏指令 (Live Steer)",
           );
           onRefresh();
           return;
@@ -1948,6 +1962,39 @@ export function useConversationActions({
       toast.error(err instanceof Error ? err.message : "发送失败");
     } finally {
       setSending(false);
+    }
+  }
+
+  async function handleInterruptQueuedSteer(steer: TurnSteerItem) {
+    const key = steer.steerId ?? steer.eventId;
+    if (interruptingSteerId === key) return;
+    setInterruptingSteerId(key);
+    try {
+      const res = await hubFetch<{ ok: boolean; mode?: string }>(
+        hubUrl,
+        `/api/v1/sessions/${encodeURIComponent(activeStreamSessionIdRef.current)}/steer`,
+        {
+          method: "POST",
+          body: JSON.stringify({
+            ...(steer.steerId ? { steerId: steer.steerId } : {}),
+            text: steer.text,
+            ...(steer.artifacts && steer.artifacts.length > 0
+              ? { artifacts: steer.artifacts }
+              : {}),
+            strategy: "interrupt",
+          }),
+        },
+      );
+      if (res.ok) {
+        toast.success("已打断当前步骤，正在立即执行该纠偏指令");
+      } else {
+        toast.warning("当前步骤已结束或该纠偏已生效");
+      }
+      onRefresh();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "立即打断执行失败");
+    } finally {
+      setInterruptingSteerId(null);
     }
   }
 
@@ -2448,6 +2495,7 @@ export function useConversationActions({
     handleDismissDecision,
     handleInlineRollback,
     handleRollbackAndResend,
+    handleInterruptQueuedSteer,
     handleCopyText,
   });
   latestTurnActionsRef.current = {
@@ -2458,6 +2506,7 @@ export function useConversationActions({
     handleDismissDecision,
     handleInlineRollback,
     handleRollbackAndResend,
+    handleInterruptQueuedSteer,
     handleCopyText,
   };
 
@@ -2491,6 +2540,8 @@ export function useConversationActions({
           actionLabel,
           artifacts,
         ),
+      handleInterruptQueuedSteer: (steer: TurnSteerItem) =>
+        latestTurnActionsRef.current.handleInterruptQueuedSteer(steer),
       handleCopyText: (key: string, text: string) =>
         latestTurnActionsRef.current.handleCopyText(key, text),
     }),
@@ -2500,6 +2551,7 @@ export function useConversationActions({
   return {
     cancellingTakeoverId,
     busyDecisionId,
+    interruptingSteerId,
     prompt,
     setPromptState,
     attachments,
@@ -2604,6 +2656,7 @@ export function useConversationActions({
     handleDismissDecision: stableTurnActions.handleDismissDecision,
     handleInlineRollback: stableTurnActions.handleInlineRollback,
     handleRollbackAndResend: stableTurnActions.handleRollbackAndResend,
+    handleInterruptQueuedSteer: stableTurnActions.handleInterruptQueuedSteer,
     handleCopyText: stableTurnActions.handleCopyText,
   };
 }

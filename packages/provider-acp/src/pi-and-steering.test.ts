@@ -365,4 +365,230 @@ describe("AcpProviderAdapter steering protocol negotiation (_session/steering Re
       await adapter.dispose();
     }
   }, 20_000);
+
+  it("executes cancel_redirect on non-native-steer providers, reuses nativeSessionRef & warm PID, emits steer_consumed(cancel_redirect), and accumulates usage", async () => {
+    const adapter = new AcpProviderAdapter({
+      id: "mock-non-steer",
+      command: process.execPath,
+      args: [tsxCli, MOCK_AGENT],
+      extraEnv: { MOCK_STEER_MODE: "none" },
+      idleTimeoutMs: 30_000,
+    });
+    try {
+      const events: CanonicalTurnEvent[] = [];
+      let steerResult: { delivered: boolean; mode: string } | undefined;
+      let sent = false;
+      const res = await adapter.runTurn({
+        runId: "run-cancel-redirect-1",
+        cwd: process.cwd(),
+        prompt: "[SLOW_TASK]",
+        onEvent: (e) => {
+          events.push(e);
+          if (e.type === "text_delta" && !sent) {
+            sent = true;
+            void adapter
+              .steer("run-cancel-redirect-1", "[INSPECT_STATE]", {
+                steerId: "str_redirect_1",
+                strategy: "interrupt",
+              })
+              .then((r) => {
+                steerResult = r;
+              });
+          }
+        },
+      });
+
+      expect(steerResult).toEqual({ delivered: true, mode: "cancel_redirect" });
+      expect(res.stopReason).toBe("end_turn");
+      expect(res.capabilities.supportsSteer).toBe(false);
+      expect(res.nativeCapabilities?.supportsSteer).toBe(false);
+
+      // Parse [INSPECT_STATE] JSON appended after the cancelled round's initial text
+      const jsonStart = res.finalText.indexOf("{");
+      expect(jsonStart).toBeGreaterThan(-1);
+      const inspected = JSON.parse(res.finalText.slice(jsonStart)) as {
+        pid: number;
+        sessionId: string;
+        turnCount: number;
+      };
+      // Exact same warm process & nativeSessionRef reused seamlessly (turnCount incremented to 2 in-session)
+      expect(adapter.warmProcessCount).toBe(1);
+      expect(inspected.sessionId).toBe(res.sessionId);
+      expect(inspected.turnCount).toBe(2);
+
+      // Subsequent turn on the same nativeSessionRef reuses the exact same warm process & inner PID
+      const res2 = await adapter.runTurn({
+        runId: "run-cancel-redirect-2",
+        cwd: process.cwd(),
+        nativeSessionRef: res.sessionId,
+        prompt: "[INSPECT_STATE]",
+        onEvent: () => undefined,
+      });
+      const inspected2 = JSON.parse(res2.finalText) as { pid: number; sessionId: string; turnCount: number };
+      expect(res2.pid).toBe(res.pid);
+      expect(res2.resumed).toBe(true);
+      expect(inspected2.pid).toBe(inspected.pid);
+      expect(inspected2.sessionId).toBe(res.sessionId);
+      expect(inspected2.turnCount).toBe(3);
+
+      // steer_consumed emitted exactly once with mode: "cancel_redirect"
+      const consumedEvents = events.filter((e) => e.type === "steer_consumed");
+      expect(consumedEvents).toHaveLength(1);
+      expect(consumedEvents[0]).toMatchObject({
+        type: "steer_consumed",
+        steerId: "str_redirect_1",
+        mode: "cancel_redirect",
+      });
+
+      // Multi-round usage accumulated across the cancelled round (1200 in, 150 out) + redirected round (1400 in, 150 out)
+      expect(res.usage).toBeDefined();
+      expect(res.usage!.inputTokens).toBeGreaterThan(2000);
+      expect(res.usage!.outputTokens).toBe(300);
+      // Peak context tokens must NOT be the cumulative sum across both rounds
+      expect(res.usage!.peakContextTokens).toBeLessThan(res.usage!.inputTokens);
+    } finally {
+      await adapter.dispose();
+    }
+  }, 20_000);
+
+  it("upgrades an already-queued prompt_followup steer to cancel_redirect without double-consuming steerId and preserves other queued steers", async () => {
+    const adapter = new AcpProviderAdapter({
+      id: "mock-non-steer-upgrade",
+      command: process.execPath,
+      args: [tsxCli, MOCK_AGENT],
+      extraEnv: { MOCK_STEER_MODE: "none" },
+      idleTimeoutMs: 30_000,
+    });
+    try {
+      const events: CanonicalTurnEvent[] = [];
+      let followupRes: { delivered: boolean; mode: string } | undefined;
+      let secondFollowupRes: { delivered: boolean; mode: string } | undefined;
+      let upgradeRes: { delivered: boolean; mode: string } | undefined;
+      let triggered = false;
+      const res = await adapter.runTurn({
+        runId: "run-upgrade-1",
+        cwd: process.cwd(),
+        prompt: "[SLOW_TASK]",
+        onEvent: (e) => {
+          events.push(e);
+          if (e.type === "text_delta" && !triggered) {
+            triggered = true;
+            void (async () => {
+              followupRes = await adapter.steer("run-upgrade-1", "[PLAIN_REPLY:FIRST_UPGRADED]", {
+                steerId: "str_upg_1",
+                strategy: "auto",
+              });
+              secondFollowupRes = await adapter.steer("run-upgrade-1", "[PLAIN_REPLY:SECOND_KEPT]", {
+                steerId: "str_upg_2",
+                strategy: "followup",
+              });
+              upgradeRes = await adapter.steer("run-upgrade-1", "[PLAIN_REPLY:FIRST_UPGRADED]", {
+                steerId: "str_upg_1",
+                strategy: "interrupt",
+              });
+            })();
+          }
+        },
+      });
+
+      expect(followupRes).toEqual({ delivered: true, mode: "prompt_followup" });
+      expect(secondFollowupRes).toEqual({ delivered: true, mode: "prompt_followup" });
+      expect(upgradeRes).toEqual({ delivered: true, mode: "cancel_redirect" });
+      expect(res.stopReason).toBe("end_turn");
+
+      const consumedEvents = events.filter((e) => e.type === "steer_consumed");
+      expect(consumedEvents).toHaveLength(2);
+      expect(consumedEvents[0]).toMatchObject({
+        type: "steer_consumed",
+        steerId: "str_upg_1",
+        mode: "cancel_redirect",
+      });
+      expect(consumedEvents[1]).toMatchObject({
+        type: "steer_consumed",
+        steerId: "str_upg_2",
+        mode: "prompt_followup",
+      });
+      expect(res.finalText).toContain("FIRST_UPGRADED");
+      expect(res.finalText).toContain("SECOND_KEPT");
+      expect(res.finalText.indexOf("FIRST_UPGRADED")).toBeLessThan(
+        res.finalText.indexOf("SECOND_KEPT"),
+      );
+    } finally {
+      await adapter.dispose();
+    }
+  }, 20_000);
+
+  it("always respects external AbortSignal cancel and NEVER triggers a redirect follow-up", async () => {
+    const adapter = new AcpProviderAdapter({
+      id: "mock-non-steer-abort",
+      command: process.execPath,
+      args: [tsxCli, MOCK_AGENT],
+      extraEnv: { MOCK_STEER_MODE: "none" },
+      idleTimeoutMs: 30_000,
+    });
+    try {
+      const ac = new AbortController();
+      const events: CanonicalTurnEvent[] = [];
+      let triggered = false;
+      const res = await adapter.runTurn({
+        runId: "run-ext-abort-1",
+        cwd: process.cwd(),
+        prompt: "[SLOW_TASK]",
+        signal: ac.signal,
+        onEvent: (e) => {
+          events.push(e);
+          if (e.type === "text_delta" && !triggered) {
+            triggered = true;
+            void (async () => {
+              await adapter.steer("run-ext-abort-1", "[PLAIN_REPLY:MUST_NOT_RUN]", {
+                steerId: "str_aborted_1",
+                strategy: "followup",
+              });
+              ac.abort();
+            })();
+          }
+        },
+      });
+
+      expect(res.stopReason).toBe("cancelled");
+      expect(res.finalText).not.toContain("MUST_NOT_RUN");
+      expect(events.some((e) => e.type === "steer_consumed")).toBe(false);
+    } finally {
+      await adapter.dispose();
+    }
+  }, 20_000);
+
+  it("enforces bounded interruptCancelGraceMs timeout when a wedged subprocess ignores session/cancel", async () => {
+    const adapter = new AcpProviderAdapter({
+      id: "mock-non-steer-wedged",
+      command: process.execPath,
+      args: [tsxCli, MOCK_AGENT],
+      extraEnv: { MOCK_STEER_MODE: "none" },
+      interruptCancelGraceMs: 300,
+      idleTimeoutMs: 30_000,
+    });
+    try {
+      let triggered = false;
+      await expect(
+        adapter.runTurn({
+          runId: "run-wedged-1",
+          cwd: process.cwd(),
+          prompt: "[IGNORE_CANCEL]",
+          onEvent: (e) => {
+            if (e.type === "text_delta" && !triggered) {
+              triggered = true;
+              void adapter.steer("run-wedged-1", "[PLAIN_REPLY:WONT_WAIT_FOREVER]", {
+                steerId: "str_wedged_1",
+                strategy: "interrupt",
+              });
+            }
+          },
+        }),
+      ).rejects.toThrow(/interrupt steer cancel grace timeout/i);
+      // Wedged warm process must be evicted cleanly
+      expect(adapter.warmProcessCount).toBe(0);
+    } finally {
+      await adapter.dispose();
+    }
+  }, 15_000);
 });

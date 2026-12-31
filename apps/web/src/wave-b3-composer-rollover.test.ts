@@ -677,7 +677,21 @@ describe("Wave B3: Composer Rollback-Edit Mode, Send Shortcut Preference & Phase
       ),
     );
     expect(runningModHtml).toContain("Ctrl+Enter");
-    expect(runningModHtml).toContain("中途插话纠偏");
+    expect(runningModHtml).toContain("立即打断并纠偏");
+
+    const runningNativeModHtml = renderToStaticMarkup(
+      createElement(
+        ConversationComposer,
+        makeComposerProps({
+          session: { ...makeComposerProps({}).session, provider: "pi-acp" },
+          sendShortcut: "mod_enter",
+          isRunning: true,
+          isMac: false,
+        }),
+      ),
+    );
+    expect(runningNativeModHtml).toContain("Ctrl+Enter");
+    expect(runningNativeModHtml).toContain("中途插话纠偏");
   });
 
   // =========================================================================

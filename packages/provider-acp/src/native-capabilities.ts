@@ -540,6 +540,7 @@ export function buildNativeCapabilitiesSnapshot(params: {
   availableModels?: readonly ProviderCapabilityModelOption[];
   availableEfforts?: readonly string[];
   supportsEffort?: boolean;
+  supportsSteer?: boolean;
   goalState?: SessionNativeGoalState | null;
   updatedAt?: number;
 }): ProviderNativeCapabilitiesSnapshot {
@@ -572,6 +573,7 @@ export function buildNativeCapabilitiesSnapshot(params: {
     ...(availableModels ? { availableModels } : {}),
     ...(availableEfforts && supportsEffort !== false ? { availableEfforts } : {}),
     ...(supportsEffort !== undefined ? { supportsEffort } : {}),
+    ...(params.supportsSteer !== undefined ? { supportsSteer: params.supportsSteer } : {}),
     supportsCompact,
     ...(params.goalState !== undefined ? { goalState: params.goalState } : {}),
     updatedAt: params.updatedAt ?? Date.now(),

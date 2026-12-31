@@ -403,7 +403,9 @@ describe("Wave 4.6 — Item 2: Zero-Jump User Bubble & Composer Baseline Stabili
     const textareaMatch = /<textarea\b[^>]*>/.exec(queueHtml)?.[0] ?? "";
     expect(textareaMatch).toContain(`height:${COMPOSER_TEXTAREA_MIN_HEIGHT_PX}px`);
     expect(textareaMatch).toContain(`min-height:${COMPOSER_TEXTAREA_MIN_HEIGHT_PX}px`);
-    expect(textareaMatch).toContain('placeholder="运行中 · Enter 排队，Alt+Enter 立即插话…"');
+    expect(textareaMatch).toContain(
+      'placeholder="运行中 · Enter 排队（本轮结束后执行），Alt+Enter 立即打断并纠偏…"',
+    );
   });
 });
 

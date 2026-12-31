@@ -57,6 +57,7 @@ export interface UseSessionQueueParams {
   hubUrl: string;
   sessionId: string;
   effectiveCwd?: string;
+  supportsSteer?: boolean;
   reconnectTick?: number;
   onRefresh?: () => void;
 }
@@ -65,6 +66,7 @@ export function useSessionQueue({
   hubUrl,
   sessionId,
   effectiveCwd,
+  supportsSteer = false,
   reconnectTick = 0,
   onRefresh,
 }: UseSessionQueueParams) {
@@ -232,12 +234,23 @@ export function useSessionQueue({
       const targetSid = sessionIdRef.current;
       setBusyItemId(itemId);
       try {
-        const res = await promoteQueuedTurnToSteer(hubUrl, targetSid, itemId);
+        const res = await promoteQueuedTurnToSteer(
+          hubUrl,
+          targetSid,
+          itemId,
+          supportsSteer ? undefined : { strategy: "interrupt" },
+        );
         if (sessionIdRef.current === targetSid && res.queue) {
           setQueue(res.queue);
         }
         if (res.delivered) {
-          toast.success("已将该排队指令立即插话注入当前运行轮次");
+          toast.success(
+            res.mode === "cancel_redirect"
+              ? "已打断当前步骤并立即执行该指令（保留上下文）"
+              : res.mode === "prompt_followup"
+                ? "已转为本轮结束后立即执行"
+                : "已将该排队指令立即插话注入当前运行轮次",
+          );
           onRefresh?.();
         } else {
           toast.warning("当前轮次未接受插话，指令已保留在队列首位");
@@ -248,7 +261,7 @@ export function useSessionQueue({
         setBusyItemId(null);
       }
     },
-    [hubUrl, onRefresh],
+    [hubUrl, onRefresh, supportsSteer],
   );
 
   return {
