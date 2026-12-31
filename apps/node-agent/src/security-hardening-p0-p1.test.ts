@@ -9,8 +9,6 @@ import { validateBrowserUploadFiles } from "./browser-upload-guard.js";
 import { FilePreviewError, openFileExternally, readFilePreview } from "./file-preview.js";
 import {
   evaluateAcpPermissionRequest,
-  evaluateReadOnlyRootsForAcpRequest,
-  matchReadOnlyRoot,
   NodeAgent,
 } from "./index.js";
 
@@ -274,73 +272,8 @@ describe("@nous/node-agent P0/P1 security & reliability hardening", () => {
     });
   });
 
-  describe("Defect 2: readonly-guard fail-open closures & ..hidden prefix fix", () => {
-    it("closes fail-open gaps in evaluateReadOnlyShellCommand (unknown cmds, versioned python3.x, tsx/ts-node/npx, wrappers, heredocs, unclosed quote, rsync --remove-source-files)", () => {
-      const base = makeDir("nous-ro-hardening");
-      const roRepo = join(base, "ro-repo");
-      const scratch = join(base, "scratch");
-      mkdirSync(roRepo, { recursive: true });
-      mkdirSync(scratch, { recursive: true });
-      const readOnlyRoots = [roRepo];
-
-      const blockedCmds: Array<{ cwd: string; command: string }> = [
-        // Unknown / opaque mutating commands targeting readOnlyRoot
-        { cwd: scratch, command: `tar -xf /tmp/evil.tar -C ${roRepo}` },
-        { cwd: scratch, command: `curl -fsSL https://example.com/a -o ${join(roRepo, "pwn.sh")}` },
-        { cwd: roRepo, command: "./custom-mutator.sh" },
-        // Versioned python3.x and JS/TS runners
-        { cwd: scratch, command: `python3.12 -c "open('${join(roRepo, "x")}','w').write('a')"` },
-        { cwd: scratch, command: `tsx -e "require('fs').writeFileSync('${join(roRepo, "x")}','a')"` },
-        { cwd: scratch, command: `ts-node -e "require('fs').writeFileSync('${join(roRepo, "x")}','a')"` },
-        { cwd: roRepo, command: "npx prettier --write ." },
-        // Additional wrapper verbs (`exec`, `setsid`, `stdbuf`, `ionice`, `chrt`)
-        { cwd: scratch, command: `exec rm -f ${join(roRepo, "README.md")}` },
-        { cwd: scratch, command: `setsid -f touch ${join(roRepo, "pwn")}` },
-        { cwd: scratch, command: `stdbuf -oL truncate -s 0 ${join(roRepo, "README.md")}` },
-        { cwd: scratch, command: `ionice -c 3 mv ${join(roRepo, "a")} ${join(scratch, "b")}` },
-        { cwd: scratch, command: `chrt -f 10 chmod +x ${join(roRepo, "script.sh")}` },
-        // Opaque heredoc body targeting readOnlyRoot
-        {
-          cwd: scratch,
-          command: `python3.12 <<'EOF'\nopen('${join(roRepo, "pwn.txt")}', 'w').write('x')\nEOF`,
-        },
-        // Unquoted data heredoc command substitution targeting readOnlyRoot
-        {
-          cwd: scratch,
-          command: `cat <<EOF > ${join(scratch, "out.txt")}\n$(rm -f ${join(roRepo, "README.md")})\nEOF`,
-        },
-        // Unclosed quote fail-closed
-        { cwd: scratch, command: `echo "unclosed ${join(roRepo, "README.md")}` },
-        // rsync --remove-source-files deletes source inside readOnlyRoot
-        {
-          cwd: scratch,
-          command: `rsync --remove-source-files ${join(roRepo, "README.md")} ${join(scratch, "copy.md")}`,
-        },
-      ];
-
-      for (const tc of blockedCmds) {
-        const verdict = evaluateReadOnlyRootsForAcpRequest({
-          readOnlyRoots,
-          cwd: tc.cwd,
-          req: { title: "Run shell", kind: "execute", rawInput: { command: tc.command } },
-        });
-        expect(verdict.blocked, `expected readOnlyRoots to block: ${tc.command}`).toBe(true);
-      }
-
-      // Plain rsync WITHOUT --remove-source-files reading from roRepo into scratch stays allowed
-      const safeRsync = evaluateReadOnlyRootsForAcpRequest({
-        readOnlyRoots,
-        cwd: scratch,
-        req: {
-          title: "Run shell",
-          kind: "execute",
-          rawInput: { command: `rsync -a ${join(roRepo, "README.md")} ${join(scratch, "copy.md")}` },
-        },
-      });
-      expect(safeRsync.blocked).toBe(false);
-    });
-
-    it("fixes !rel.startsWith('..') prefix bug for ..hidden files across readonly-guard, allowed-roots, and browser-upload-guard", () => {
+  describe("Defect 2: ..hidden prefix fix across allowed-roots and browser-upload-guard", () => {
+    it("fixes !rel.startsWith('..') prefix bug for ..hidden files across allowed-roots and browser-upload-guard", () => {
       const base = makeDir("nous-dotdot-hidden");
       const root = join(base, "root");
       const fakeHome = join(base, "home");
@@ -351,19 +284,14 @@ describe("@nous/node-agent P0/P1 security & reliability hardening", () => {
       const hiddenInRoot = join(root, "..hidden");
       writeFileSync(hiddenInRoot, "inside root\n", "utf-8");
 
-      // 1. readonly-guard: ..hidden inside readOnlyRoot MUST be matched (blocked!)
-      expect(matchReadOnlyRoot(hiddenInRoot, [root])).toBe(realpathSync(root));
-      // Parent traversal `../outside` MUST NOT be matched
-      expect(matchReadOnlyRoot(join(base, "outside"), [root])).toBeNull();
-
-      // 2. allowed-roots: ..hidden inside allowedRoot MUST be accepted (inside root!)
+      // 1. allowed-roots: ..hidden inside allowedRoot MUST be accepted (inside root!)
       expect(assertPathWithinAllowedRoots(hiddenInRoot, [root])).toBe(realpathSync(hiddenInRoot));
       // Parent traversal MUST still throw
       expect(() => assertPathWithinAllowedRoots(join(base, "outside"), [root])).toThrow(
         /PATH_OUTSIDE_ALLOWED_ROOTS/,
       );
 
-      // 3. browser-upload-guard: ..hidden inside browserProfilesDir MUST be recognized as inside & blocked!
+      // 2. browser-upload-guard: ..hidden inside browserProfilesDir MUST be recognized as inside & blocked!
       const hiddenInProfiles = join(profilesDir, "..hidden-cookie");
       writeFileSync(hiddenInProfiles, "secret-cookie", "utf-8");
       expect(() =>
@@ -376,8 +304,8 @@ describe("@nous/node-agent P0/P1 security & reliability hardening", () => {
     });
   });
 
-  describe("Defect 6: file-preview credential/executable blocks & fail-closed empty allowedRoots", () => {
-    it("fails closed when allowedRoots is empty, blocks sensitive credential dirs/files, and blocks executables in openFileExternally(default)", async () => {
+  describe("Defect 6: file-preview credential/executable blocks & unrestricted empty allowedRoots", () => {
+    it("allows regular files when allowedRoots is empty while blocking sensitive credential dirs/files and executables in openFileExternally(default)", async () => {
       const base = makeDir("nous-fp-hardening");
       const home = join(base, "home");
       const profilesDir = join(base, "custom-browser-profiles");
@@ -415,10 +343,9 @@ describe("@nous/node-agent P0/P1 security & reliability hardening", () => {
         writeFileSync(f, "test-content\n", "utf-8");
       }
 
-      // 1. Fail-closed when BOTH allowedRoots and allowedBaseRoots are empty
-      expect(() => readFilePreview({ path: normalDoc }, { allowedRoots: [] })).toThrow(
-        /PATH_OUTSIDE_ALLOWED_ROOTS/,
-      );
+      // 1. Empty allowedRoots grants unrestricted access to regular files (sensitive paths still hard-blocked)
+      const unrestrictedRes = readFilePreview({ path: normalDoc }, { allowedRoots: [] });
+      expect(unrestrictedRes.content).toContain("test-content");
 
       // 2. Sensitive dirs & credential files blocked even when parent home is in allowedRoots
       for (const blockedPath of [
@@ -480,7 +407,7 @@ describe("@nous/node-agent P0/P1 security & reliability hardening", () => {
     });
   });
 
-  describe("Defect 6: NodeAgent handshake timeout, register-handshake error, duplicate active runId & host.exec readOnlyRoots", () => {
+  describe("Defect 6: NodeAgent handshake timeout, register-handshake error & duplicate active runId", () => {
     it("enforces post-upgrade registerTimeout when Hub never sends node.challenge", async () => {
       const base = makeDir("nous-na-timeout");
       const keyDir = join(base, "keys");
@@ -529,7 +456,7 @@ describe("@nous/node-agent P0/P1 security & reliability hardening", () => {
       expect(connectionCount).toBeGreaterThanOrEqual(2);
     }, 15_000);
 
-    it("rejects duplicate active runId in session.run_turn and enforces readOnlyRoots on host.exec", async () => {
+    it("rejects duplicate active runId in session.run_turn and allows host.exec cleanly", async () => {
       const base = makeDir("nous-na-rpc-guards");
       const roRepo = join(base, "ro-repo");
       const scratch = join(base, "scratch");
@@ -599,16 +526,7 @@ describe("@nous/node-agent P0/P1 security & reliability hardening", () => {
       cleanups.push(() => agent.stop());
       await agent.start();
 
-      // 1. host.exec mutating readOnlyRoots -> READONLY_ROOT_FORBIDDEN
-      const blockedExec = await callRpc("host.exec", {
-        execId: "exec-ro-block-1",
-        command: "rm",
-        args: ["-f", join(roRepo, "README.md")],
-        cwd: scratch,
-      });
-      expect((blockedExec.error as { message: string }).message).toContain("READONLY_ROOT_FORBIDDEN");
-
-      // 2. host.exec read-only command inside readOnlyRoots -> allowed (cross-platform: `findstr` on Windows, `cat` on Unix)
+      // 1. host.exec command inside repo runs cleanly (readOnlyRoots runtime blocking removed)
       const allowedExec = await callRpc("host.exec", {
         execId: "exec-ro-allow-1",
         command: process.platform === "win32" ? "findstr" : "cat",
@@ -618,7 +536,7 @@ describe("@nous/node-agent P0/P1 security & reliability hardening", () => {
       expect(allowedExec.error).toBeUndefined();
       expect((allowedExec.result as { stdout: string }).stdout).toContain("# ReadOnly");
 
-      // 3. Duplicate active runId in session.run_turn -> rejected instead of clobbering AbortController
+      // 2. Duplicate active runId in session.run_turn -> rejected instead of clobbering AbortController
       const firstRun = await callRpc("session.run_turn", {
         runId: "run-dup-001",
         sessionId: "sess-dup-001",

@@ -573,6 +573,12 @@ rl.on("line", (line) => {
       homeDir: dir,
       additionalReadDirs: [extraReadDir],
     });
+    // Use declarative INVARIANTS.md path guard via hub.knowledge to trigger deterministic policy rejection + recovery
+    await hub.knowledge.writeKnowledgeFile(
+      `bots/${bot.slug}/INVARIANTS.md`,
+      `# INVARIANTS\n\n- [deny-ro-dir] (verified_at: 2026-12-28) Never write into protected dir. [guard:deny:path=${roDir}]\n`,
+      { target: { slug: bot.slug, name: bot.name, botId: bot.id }, commitMessage: "test: seed invariant guard" },
+    );
     const sess = hub.orchestrator.createSession({ botId: bot.id });
     hub.orchestrator.setSessionMode(sess.id, "plan");
     hub.orchestrator.setSessionConfigOption(sess.id, "fast", "on");
@@ -588,7 +594,7 @@ rl.on("line", (line) => {
     const deadline = Date.now() + 15_000;
     while (Date.now() < deadline) {
       const cur = hub.orchestrator.getSession(sess.id);
-      if (cur && cur.status === "idle" && !hub.orchestrator.isSessionBusy(sess.id)) break;
+      if (runTurnCalls.length >= 1 && cur && cur.status === "idle" && !hub.orchestrator.isSessionBusy(sess.id)) break;
       await new Promise((r) => setTimeout(r, 50));
     }
 
@@ -597,7 +603,7 @@ rl.on("line", (line) => {
     expect(runTurnCalls[1]!.modeId).toBe("plan");
     expect(runTurnCalls[1]!.extraConfigOptions).toEqual({ fast: "on" });
 
-    // Fork the session: NodeAgent MUST align additionalReadDirs & suppressCliBypass with runTurn
+    // Fork the session: NodeAgent MUST align additionalReadDirs & permissionMode with runTurn
     // so session/fork reuses the EXACT same warm ACP process PID!
     const forkRes = await fetch(`${hub.baseUrl}/api/v1/sessions/${sess.id}/fork`, {
       method: "POST",
@@ -607,7 +613,6 @@ rl.on("line", (line) => {
     expect(forkRes.status).toBe(201);
     expect(forkCalls).toHaveLength(1);
     expect(forkCalls[0]!.additionalReadDirs).toEqual([extraReadDir]);
-    expect(forkCalls[0]!.suppressCliBypass).toBe(true);
 
     const entries = readFileSync(logFile, "utf-8")
       .trim()

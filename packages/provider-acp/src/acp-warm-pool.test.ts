@@ -605,6 +605,18 @@ describe("AcpWarmPool & AcpProviderAdapter warm-pool integration", () => {
       permissionLevel: "L2",
       acpPermissionPolicy: "auto_l1",
     });
+    const fpFullAccess = computeEnvFingerprint({
+      ...base,
+      permissionMode: "full_access",
+    });
+    const fpAutoEdit = computeEnvFingerprint({
+      ...base,
+      permissionMode: "auto_edit",
+    });
+    const fpAsk = computeEnvFingerprint({
+      ...base,
+      permissionMode: "ask",
+    });
     const fpL1Strict = computeEnvFingerprint({
       ...base,
       permissionLevel: "L1",
@@ -615,32 +627,19 @@ describe("AcpWarmPool & AcpProviderAdapter warm-pool integration", () => {
       permissionLevel: "L2",
       acpPermissionPolicy: "strict_ask",
     });
-    const fpUnspecifiedAuto = computeEnvFingerprint({
-      ...base,
-      permissionLevel: undefined,
-      acpPermissionPolicy: "auto_l1",
-    });
-    const fpUnspecifiedStrict = computeEnvFingerprint({
-      ...base,
-      permissionLevel: undefined,
-      acpPermissionPolicy: "strict_ask",
-    });
-    const fpL1SuppressedBypass = computeEnvFingerprint({
-      ...base,
-      permissionLevel: "L1",
-      acpPermissionPolicy: "bypass",
-      suppressCliBypass: true,
-    });
 
-    // Safe sharing: L1/L2/unspecified + auto_l1/strict_ask/suppressed-bypass produce the exact same child process
-    expect(fpL2Auto).toBe(fpL1Auto);
-    expect(fpL1Strict).toBe(fpL1Auto);
-    expect(fpL2Strict).toBe(fpL1Auto);
-    expect(fpUnspecifiedAuto).toBe(fpL1Auto);
-    expect(fpUnspecifiedStrict).toBe(fpL1Auto);
-    expect(fpL1SuppressedBypass).toBe(fpL1Auto);
+    // 3-tier trust isolation:
+    // - full_access (and legacy L1/L2 + auto_l1/bypass) share tier `full_access`
+    // - auto_edit & ask (and legacy strict_ask) share tier `interactive`
+    // - read_only / L0 is strictly isolated in tier `read_only`
+    expect(fpL1Auto).toBe(fpFullAccess);
+    expect(fpL2Auto).toBe(fpFullAccess);
+    expect(fpAutoEdit).toBe(fpAsk);
+    expect(fpL1Strict).toBe(fpAsk);
+    expect(fpL2Strict).toBe(fpAsk);
+    expect(fpAsk).not.toBe(fpFullAccess);
 
-    // L0 is STRICTLY isolated from read-write turns regardless of policy
+    // L0 / read_only is STRICTLY isolated from both full_access and interactive tiers
     const fpL0Strict = computeEnvFingerprint({
       ...base,
       permissionLevel: "L0",
@@ -656,7 +655,8 @@ describe("AcpWarmPool & AcpProviderAdapter warm-pool integration", () => {
       permissionLevel: "L0",
       acpPermissionPolicy: "bypass",
     });
-    expect(fpL0Strict).not.toBe(fpL1Auto);
+    expect(fpL0Strict).not.toBe(fpFullAccess);
+    expect(fpL0Strict).not.toBe(fpAsk);
     expect(fpL0Auto).toBe(fpL0Strict);
     expect(fpL0Bypass).toBe(fpL0Strict);
 
@@ -671,7 +671,8 @@ describe("AcpWarmPool & AcpProviderAdapter warm-pool integration", () => {
       permissionLevel: "L2",
       acpPermissionPolicy: "bypass",
     });
-    expect(fpL1Bypass).not.toBe(fpL1Auto);
+    expect(fpL1Bypass).toBe(fpL1Auto);
+    expect(fpL1Bypass).not.toBe(fpL1Strict);
     expect(fpL1Bypass).not.toBe(fpL0Strict);
     expect(fpL2Bypass).toBe(fpL1Bypass);
 
@@ -734,18 +735,18 @@ describe("AcpWarmPool & AcpProviderAdapter warm-pool integration", () => {
     });
     cleanups.push(() => adapter.dispose());
 
-    // Prewarm with default non-bypass neutral args (same as NodeAgent boot prewarm)
+    // Prewarm interactive tier (`ask` / `auto_edit`) and verify 3-tier isolation vs `read_only`
     expect(
       await adapter.prewarm({
         cwd: dir,
         neutralCwd: true,
         sandbox: null,
-        acpPermissionPolicy: "auto_l1",
+        permissionMode: "ask",
       }),
     ).toBe(true);
     const prewarmedPid = mock.readEvents().find((e) => e.event === "spawn")!.pid;
 
-    // 1. An L0 turn MUST NOT acquire the non-L0 warm handle
+    // 1. An L0 / read_only turn MUST NOT acquire the interactive warm handle
     const l0Result = await adapter.runTurn({
       cwd: dir,
       prompt: "l0 read-only turn",
@@ -757,7 +758,7 @@ describe("AcpWarmPool & AcpProviderAdapter warm-pool integration", () => {
     expect(warmPool.getStats().idleCount).toBe(1);
     expect(warmPool.getStats().hits).toBe(0);
 
-    // 2. An L1 + strict_ask turn MUST hit the non-L0 warm handle safely
+    // 2. An L1 + strict_ask (`ask`) turn MUST hit the interactive warm handle safely
     const l1StrictResult = await adapter.runTurn({
       cwd: dir,
       prompt: "l1 strict_ask turn",

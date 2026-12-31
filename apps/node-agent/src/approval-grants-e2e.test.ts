@@ -161,6 +161,7 @@ rl.on("line", async (line) => {
       defaultNodeId: "node-a1-e2e",
       defaultProvider: "mock-grants",
       defaultModel: "mock-model",
+      permissionMode: "auto_edit",
       homeDir: workspace,
     });
     const rootSess = hub.orchestrator.createSession({ botId: bot.id, title: "A1 E2E Session" });
@@ -303,10 +304,10 @@ rl.on("line", async (line) => {
     expect(t2.newApprovals).toHaveLength(0);
     expect(t2.outcomes[0]?.optionId).toBe("allow_once");
 
-    // 3. Soft L2 `git_push_feature` resolved with `allow_tree` -> propagates to delegated child session!
+    // 3. Soft L2 `git_push_feature` resolved with legacy `allow_tree` deserializes to lane-scoped `allow_session`
     const t3 = await runCommandsAndWait(
       successorId,
-      ["git push origin fix/wave-a1"],
+      ["git push origin fix/wave-a1", "git push origin fix/wave-a1"],
       ["allow_tree"],
     );
     expect(t3.newApprovals).toHaveLength(1);
@@ -322,12 +323,12 @@ rl.on("line", async (line) => {
       parentSessionId: successorId,
       title: "Delegated Child",
     });
-    // Child pushing same branch `fix/wave-a1` inherits tree grant -> 0 prompts!
-    const t4 = await runCommandsAndWait(childSess.id, ["git push origin fix/wave-a1"], []);
-    expect(t4.newApprovals).toHaveLength(0);
+    // Because legacy `allow_tree` deserializes to lane-scoped `allow_session`, a separate child lane prompts independently
+    const t4 = await runCommandsAndWait(childSess.id, ["git push origin fix/wave-a1"], ["allow_once"]);
+    expect(t4.newApprovals).toHaveLength(1);
     expect(t4.outcomes[0]?.optionId).toBe("allow_once");
 
-    // Child pushing a DIFFERENT branch `feat/other` is outside targetScope `fix/wave-a1` -> prompts!
+    // Child pushing a DIFFERENT branch `feat/other` also prompts with its targetScope
     const t5 = await runCommandsAndWait(childSess.id, ["git push origin feat/other"], ["allow_once"]);
     expect(t5.newApprovals).toHaveLength(1);
     expect(t5.newApprovals[0]).toMatchObject({
@@ -397,11 +398,11 @@ rl.on("line", async (line) => {
     );
     expect(okRulesRes.status).toBe(200);
 
-    // With Bot-level `git_push_feature: "allow_l1"`, pushing any feature branch runs with 0 prompts,
-    // while pushing `main` STILL demands Hard L2 approval!
+    // Under `auto_edit`, `git push origin feat/auto-l1-branch` prompts as Soft L2 `mode_auto_edit_shell`
+    // while `git push origin main` STILL demands Hard L2 approval (`denyAllowSession: true`)!
     const t8 = await runCommandsAndWait(
       successorId,
-      ["git push origin feat/auto-l1-branch", "git push origin main"],
+      ["git push origin main"],
       ["allow_once"],
     );
     expect(t8.newApprovals).toHaveLength(1);

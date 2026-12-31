@@ -188,6 +188,7 @@ export interface ParsedPiAcpCliArgs {
   mcpExposure: PiMcpExposure;
   directMcpTools: string[];
   bypassPermissions: boolean;
+  readOnly: boolean;
 }
 
 const VALID_EXPOSURES = new Set<string>(["deferred", "direct", "codemode"]);
@@ -202,6 +203,7 @@ export function parsePiAcpCliArgs(
   let mcpExposure: PiMcpExposure = "deferred";
   const directMcpTools: string[] = [];
   let bypassPermissions = false;
+  let readOnly = false;
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]!;
@@ -211,6 +213,10 @@ export function parsePiAcpCliArgs(
     }
     if (arg === "--bypass-permissions") {
       bypassPermissions = true;
+      continue;
+    }
+    if (arg === "--read-only") {
+      readOnly = true;
       continue;
     }
     if (arg === "--agent-dir" && i + 1 < argv.length) {
@@ -269,7 +275,9 @@ export function parsePiAcpCliArgs(
     ...(sessionDir ? { sessionDir: resolve(sessionDir) } : {}),
     mcpExposure,
     directMcpTools: [...new Set(directMcpTools)],
-    bypassPermissions,
+    // Fail-closed: --read-only always takes precedence over --bypass-permissions
+    bypassPermissions: readOnly ? false : bypassPermissions,
+    readOnly,
   };
 }
 
@@ -316,6 +324,7 @@ async function main(): Promise<void> {
     mcpExposure: parsed.mcpExposure,
     directMcpTools: parsed.directMcpTools,
     bypassPermissions: parsed.bypassPermissions,
+    readOnly: parsed.readOnly,
   });
 
   const output = Writable.toWeb(process.stdout);

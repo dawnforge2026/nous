@@ -1726,6 +1726,7 @@ export function registerSessionRoutes(app: Hono, ctx: HubContext): void {
           : {}),
         artifacts: resolvedArtifacts,
         permissionLevel: body.permissionLevel,
+        ...(body.permissionMode !== undefined ? { permissionMode: body.permissionMode } : {}),
         acpPermissionPolicy: body.acpPermissionPolicy,
         mcpServers: body.mcpServers && body.mcpServers.length > 0 ? body.mcpServers : undefined,
         ...(body.additionalReadDirs && body.additionalReadDirs.length > 0
@@ -2571,6 +2572,7 @@ export function registerSessionRoutes(app: Hono, ctx: HubContext): void {
     let liveReason: string | undefined;
     let rpcLiveSnapshot: SessionSetModeResult["snapshot"] | undefined;
     const effectivePermission = ctx.orchestrator.getSessionEffectivePermission(sessionId);
+    const effectivePermissionMode = ctx.orchestrator.getSessionEffectivePermissionMode(sessionId);
     if (updatedSession.nativeSessionRef && ctx.nodeBridge.isNodeConnected(updatedSession.nodeId)) {
       try {
         const rpcRes = await ctx.nodeBridge.callNodeRpc<SessionSetModeResult>(
@@ -2582,6 +2584,7 @@ export function registerSessionRoutes(app: Hono, ctx: HubContext): void {
             nativeSessionRef: updatedSession.nativeSessionRef,
             modeId,
             permissionLevel: effectivePermission,
+            permissionMode: effectivePermissionMode,
           },
           { priority: "control", timeoutMs: 10_000 },
         );
@@ -2691,6 +2694,7 @@ export function registerSessionRoutes(app: Hono, ctx: HubContext): void {
     let liveReason: string | undefined;
     let rpcLiveSnapshot: SessionSetConfigOptionResult["snapshot"] | undefined;
     const effectivePermission = ctx.orchestrator.getSessionEffectivePermission(sessionId);
+    const effectivePermissionMode = ctx.orchestrator.getSessionEffectivePermissionMode(sessionId);
     if (updatedSession.nativeSessionRef && ctx.nodeBridge.isNodeConnected(updatedSession.nodeId)) {
       try {
         const rpcRes = await ctx.nodeBridge.callNodeRpc<SessionSetConfigOptionResult>(
@@ -2703,6 +2707,7 @@ export function registerSessionRoutes(app: Hono, ctx: HubContext): void {
             configId,
             value,
             permissionLevel: effectivePermission,
+            permissionMode: effectivePermissionMode,
           },
           { priority: "control", timeoutMs: 10_000 },
         );

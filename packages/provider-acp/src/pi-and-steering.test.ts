@@ -161,23 +161,33 @@ describe("buildPiAcpLaunchConfig & discoverInstalledAcpProviders (pi-acp)", () =
     expect(cfg.args).not.toContain("--bypass-permissions");
     expect(cfg.cliBypassArgs).toEqual(["--bypass-permissions"]);
 
-    // Verify L0 NEVER receives --bypass-permissions even under bypass policy
+    // Verify L0 / read_only NEVER receives --bypass-permissions and ALWAYS receives --read-only
     const l0Args = resolveEffectiveSpawnArgs(cfg, "L0", "bypass");
     expect(l0Args).not.toContain("--bypass-permissions");
-    // Verify L1 + bypass receives --bypass-permissions when CLI bypass is NOT suppressed
-    const l1BypassArgs = resolveEffectiveSpawnArgs(cfg, "L1", "bypass");
-    expect(l1BypassArgs).toContain("--bypass-permissions");
-    // Verify L1 + bypass with suppressCliBypass: true strips --bypass-permissions and isolates poolKey
-    const l1SuppressedArgs = resolveEffectiveSpawnArgs(cfg, "L1", "bypass", undefined, {
-      suppressCliBypass: true,
+    expect(l0Args).toContain("--read-only");
+    // Verify full_access receives --bypass-permissions
+    const fullAccessArgs = resolveEffectiveSpawnArgs(cfg, "L1", undefined, undefined, {
+      permissionMode: "full_access",
     });
-    expect(l1SuppressedArgs).not.toContain("--bypass-permissions");
-    const poolWithBypass = computePoolKey("pi-acp", piDir, null, "L1", "bypass", undefined, false);
-    const poolSuppressed = computePoolKey("pi-acp", piDir, null, "L1", "bypass", undefined, true);
-    expect(poolSuppressed).not.toBe(poolWithBypass);
-    // Verify L1 + auto_l1 NEVER receives --bypass-permissions
-    const l1AutoArgs = resolveEffectiveSpawnArgs(cfg, "L1", "auto_l1");
-    expect(l1AutoArgs).not.toContain("--bypass-permissions");
+    expect(fullAccessArgs).toContain("--bypass-permissions");
+    expect(fullAccessArgs).not.toContain("--read-only");
+    // Verify auto_edit & ask omit both --bypass-permissions and --read-only, and share interactive pool tier
+    const autoEditArgs = resolveEffectiveSpawnArgs(cfg, "L1", undefined, undefined, {
+      permissionMode: "auto_edit",
+    });
+    expect(autoEditArgs).not.toContain("--bypass-permissions");
+    expect(autoEditArgs).not.toContain("--read-only");
+    const askArgs = resolveEffectiveSpawnArgs(cfg, "L1", "strict_ask");
+    expect(askArgs).not.toContain("--bypass-permissions");
+    expect(askArgs).not.toContain("--read-only");
+    const poolFullAccess = computePoolKey("pi-acp", piDir, null, "L1", undefined, undefined, "full_access");
+    const poolAutoEdit = computePoolKey("pi-acp", piDir, null, "L1", undefined, undefined, "auto_edit");
+    const poolAsk = computePoolKey("pi-acp", piDir, null, "L1", undefined, undefined, "ask");
+    const poolReadOnly = computePoolKey("pi-acp", piDir, null, "L0", undefined, undefined, "read_only");
+    expect(poolAutoEdit).toBe(poolAsk);
+    expect(poolFullAccess).not.toBe(poolAsk);
+    expect(poolReadOnly).not.toBe(poolFullAccess);
+    expect(poolReadOnly).not.toBe(poolAsk);
 
     const stripped = stripCliBypassFlags(["--agent-dir", piDir, "--bypass-permissions"]);
     expect(stripped.cleanArgs).toEqual(["--agent-dir", piDir]);

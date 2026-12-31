@@ -201,6 +201,7 @@ export async function startNodeRuntime(opts: StartNodeRuntimeOptions = {}) {
     enrollToken,
     keyDir: profileCfg?.paths.keysDir ?? join(defaultDataDir, "keys"),
     allowedRoots: profileCfg?.node.allowedRoots,
+    workspaceRoots: profileCfg?.node.workspaceRoots,
     readOnlyRoots: opts.readOnlyRoots ?? profileCfg?.node.readOnlyRoots,
     sandbox: opts.sandbox ?? profileCfg?.node.sandbox,
     acpPermissionPolicy: profileCfg?.node.acpPermissionPolicy,

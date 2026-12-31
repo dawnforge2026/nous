@@ -371,6 +371,7 @@ export class SessionForkService implements SessionForkServiceFacade {
             currentTurn: source.turnCount,
             ...(compiledSystemPrompt ? { systemPrompt: compiledSystemPrompt } : {}),
             permissionLevel: effectivePermission,
+            permissionMode: this.ctx.orchestrator.getSessionEffectivePermissionMode(source.id),
             ...(bot.acpPermissionPolicy ? { acpPermissionPolicy: bot.acpPermissionPolicy } : {}),
             useSandbox: this.ctx.defaultUseSandbox,
             mcpServers,

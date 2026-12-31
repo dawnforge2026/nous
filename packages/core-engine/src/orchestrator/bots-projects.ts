@@ -12,8 +12,11 @@ import {
   McpServerConfigSchema,
   McpToolGroupSchema,
   parseBotSoftRolloverSteps,
+  permissionModeToLegacyLevel,
   ProjectCreateInputSchema,
   ProjectUpdateInputSchema,
+  resolveLegacyPermissionMode,
+  SessionPermissionModeSchema,
   validateMcpServerUrl,
   validateStdioMcpCommand,
   type AcpPermissionPolicy,
@@ -28,6 +31,7 @@ import {
   type ProjectCreateInput,
   type ProjectRecord,
   type ProjectUpdateInput,
+  type SessionPermissionMode,
 } from "@nous/protocol";
 import type { OrchestratorContext } from "./context.js";
 import { mergeBotFailoverConfig, parseBotFailoverConfig } from "./failover.js";
@@ -151,6 +155,7 @@ export class BotProjectService {
     defaultModel: string;
     defaultEffort?: EffortLevel;
     permissionPolicy?: PermissionLevel;
+    permissionMode?: SessionPermissionMode;
     acpPermissionPolicy?: AcpPermissionPolicy;
     approvalRules?: ApprovalRulesConfigInput | null;
     maxDelegationDepth?: number;
@@ -192,6 +197,20 @@ export class BotProjectService {
       params.acpPermissionPolicy !== undefined
         ? AcpPermissionPolicySchema.parse(params.acpPermissionPolicy)
         : undefined;
+    const validatedPermissionMode =
+      params.permissionMode !== undefined
+        ? SessionPermissionModeSchema.parse(params.permissionMode)
+        : undefined;
+    const resolvedPermissionMode: SessionPermissionMode =
+      validatedPermissionMode ??
+      resolveLegacyPermissionMode({
+        permissionPolicy: params.permissionPolicy ?? "L1",
+        acpPermissionPolicy: validatedAcpPolicy,
+      });
+    const resolvedPermissionPolicy: PermissionLevel =
+      validatedPermissionMode !== undefined
+        ? permissionModeToLegacyLevel(validatedPermissionMode)
+        : (params.permissionPolicy ?? "L1");
     let validatedApprovalRules: ApprovalRulesConfig | undefined;
     if (params.approvalRules !== undefined && params.approvalRules !== null) {
       const parsedRules = ApprovalRulesConfigSchema.safeParse(params.approvalRules);
@@ -263,6 +282,7 @@ export class BotProjectService {
     const baseConfigObj: Record<string, unknown> = {
       slug,
       skillPacks: params.skillPacks ?? [],
+      permissionMode: resolvedPermissionMode,
       ...(validatedAcpPolicy ? { acpPermissionPolicy: validatedAcpPolicy } : {}),
       ...(validatedApprovalRules ? { approvalRules: validatedApprovalRules } : {}),
       ...(validatedMcpServers.length > 0 ? { mcpServers: validatedMcpServers } : {}),
@@ -296,7 +316,7 @@ export class BotProjectService {
         params.defaultProvider,
         params.defaultModel,
         params.defaultEffort ?? "medium",
-        params.permissionPolicy ?? "L1",
+        resolvedPermissionPolicy,
         params.maxDelegationDepth ?? 3,
         tokenBudgetPerRoot,
         params.homeDir,
@@ -319,6 +339,7 @@ export class BotProjectService {
       defaultModel?: string;
       defaultEffort?: EffortLevel;
       permissionPolicy?: PermissionLevel;
+      permissionMode?: SessionPermissionMode;
       acpPermissionPolicy?: AcpPermissionPolicy | null;
       approvalRules?: ApprovalRulesConfigInput | null;
       maxDelegationDepth?: number;
@@ -359,7 +380,7 @@ export class BotProjectService {
       throw new GuardrailError("INVALID_EFFORT", `Invalid effort level: ${String(nextEffort)}`);
     }
 
-    const nextPerm = patch.permissionPolicy ?? existing.permissionPolicy;
+    let nextPerm: PermissionLevel = patch.permissionPolicy ?? existing.permissionPolicy;
     if (!["L0", "L1", "L2"].includes(nextPerm)) {
       throw new GuardrailError("INVALID_PERMISSION_POLICY", `Invalid permission policy: ${String(nextPerm)}`);
     }
@@ -376,6 +397,25 @@ export class BotProjectService {
         );
       }
       nextAcpPolicy = parsed.data;
+    }
+
+    let nextPermissionMode: SessionPermissionMode = existing.permissionMode;
+    if (patch.permissionMode !== undefined) {
+      const parsedMode = SessionPermissionModeSchema.safeParse(patch.permissionMode);
+      if (!parsedMode.success) {
+        throw new GuardrailError(
+          "INVALID_PERMISSION_MODE",
+          `Invalid permissionMode: ${String(patch.permissionMode)}`,
+        );
+      }
+      nextPermissionMode = parsedMode.data;
+      // Keep legacy bots.permission_policy synced (`read_only -> 'L0'`, all others `-> 'L1'`)
+      nextPerm = permissionModeToLegacyLevel(nextPermissionMode);
+    } else if (patch.permissionPolicy !== undefined || patch.acpPermissionPolicy !== undefined) {
+      nextPermissionMode = resolveLegacyPermissionMode({
+        permissionPolicy: nextPerm,
+        acpPermissionPolicy: nextAcpPolicy,
+      });
     }
 
     let nextApprovalRules: ApprovalRulesConfig | undefined = existing.approvalRules;
@@ -493,6 +533,7 @@ export class BotProjectService {
     const baseConfigObj: Record<string, unknown> = {
       slug: nextSlug,
       skillPacks: nextSkillPacks,
+      permissionMode: nextPermissionMode,
       ...(nextAcpPolicy ? { acpPermissionPolicy: nextAcpPolicy } : {}),
       ...(nextApprovalRules ? { approvalRules: nextApprovalRules } : {}),
       ...(nextMcpServers.length > 0 ? { mcpServers: nextMcpServers } : {}),
@@ -640,6 +681,7 @@ export class BotProjectService {
     let parsedCfg: {
       slug?: string;
       skillPacks?: string[];
+      permissionMode?: SessionPermissionMode;
       acpPermissionPolicy?: AcpPermissionPolicy;
       approvalRules?: ApprovalRulesConfig;
       mcpServers?: McpServerConfig[];
@@ -662,6 +704,11 @@ export class BotProjectService {
     const acpPolicyParsed = parsedCfg.acpPermissionPolicy
       ? AcpPermissionPolicySchema.safeParse(parsedCfg.acpPermissionPolicy)
       : null;
+    const resolvedPermissionMode = resolveLegacyPermissionMode({
+      permissionMode: parsedCfg.permissionMode,
+      permissionPolicy: row.permission_policy,
+      acpPermissionPolicy: acpPolicyParsed?.success ? acpPolicyParsed.data : undefined,
+    });
     let approvalRules: ApprovalRulesConfig | undefined;
     if (parsedCfg.approvalRules && typeof parsedCfg.approvalRules === "object") {
       const parsedRules = ApprovalRulesConfigSchema.safeParse(parsedCfg.approvalRules);
@@ -725,6 +772,7 @@ export class BotProjectService {
       defaultModel: row.default_model,
       defaultEffort: row.default_effort,
       permissionPolicy: row.permission_policy,
+      permissionMode: resolvedPermissionMode,
       ...(acpPolicyParsed?.success ? { acpPermissionPolicy: acpPolicyParsed.data } : {}),
       ...(approvalRules ? { approvalRules } : {}),
       maxDelegationDepth: row.max_delegation_depth,

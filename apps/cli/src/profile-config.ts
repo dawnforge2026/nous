@@ -137,6 +137,7 @@ export function initProfile(opts: {
     dirname(cfg.paths.credentialsFile),
     cfg.paths.logsDir,
     join(cfg.paths.rootDir, "providers", "pi"),
+    ...cfg.node.workspaceRoots,
     ...cfg.node.allowedRoots,
   ]) {
     mkdirSync(dir, { recursive: true });
@@ -298,93 +299,10 @@ export function validateProfilesIsolation(
   const warnings: string[] = [];
   const readOnlyChecks: ProfileReadOnlyValidationEntry[] = [];
 
-  for (const prof of profiles) {
-    const rawRoRoots = prof.node.readOnlyRoots ?? [];
-    const canonicalRoRoots: string[] = [];
-    const seenCanonical = new Set<string>();
-
-    for (const raw of rawRoRoots) {
-      const trimmed = raw.trim();
-      if (!trimmed || !isRecognizedAbsolutePath(trimmed)) {
-        violations.push(
-          `[${prof.profile}] node.readOnlyRoots entry "${raw}" must be an absolute path`,
-        );
-        continue;
-      }
-      if (/(?:^|[\\/])\.\.(?:[\\/]|$)/.test(trimmed)) {
-        warnings.push(
-          `[${prof.profile}] node.readOnlyRoots entry "${raw}" contains ".." traversal segments; normalize to canonical path`,
-        );
-      }
-      const canonical = canonicalizeProfilePath(trimmed);
-      const dedupeKey =
-        process.platform === "win32" || process.platform === "darwin"
-          ? canonical.toLowerCase()
-          : canonical;
-      if (seenCanonical.has(dedupeKey)) {
-        warnings.push(
-          `[${prof.profile}] duplicate canonical node.readOnlyRoots entry "${canonical}"`,
-        );
-      } else {
-        seenCanonical.add(dedupeKey);
-        canonicalRoRoots.push(canonical);
-      }
-
-      const writableDirs = [
-        { label: "paths.rootDir", dir: prof.paths.rootDir },
-        { label: "paths.artifactDir", dir: prof.paths.artifactDir },
-        { label: "paths.logsDir", dir: prof.paths.logsDir },
-        { label: "paths.knowledgeDir", dir: prof.paths.knowledgeDir },
-        ...(prof.node.sandbox?.allowWriteDirs ?? []).map((dir) => ({
-          label: "node.sandbox.allowWriteDirs",
-          dir,
-        })),
-      ];
-      for (const wd of writableDirs) {
-        if (profilePathsOverlap(canonical, wd.dir)) {
-          warnings.push(
-            `[${prof.profile}] node.readOnlyRoots "${canonical}" overlaps writable ${wd.label} "${wd.dir}"`,
-          );
-        }
-      }
-
-      if (
-        prof.node.allowedRoots.length > 0 &&
-        !prof.node.allowedRoots.some((allowed) => isProfilePathInside(canonical, allowed))
-      ) {
-        warnings.push(
-          `[${prof.profile}] node.readOnlyRoots "${canonical}" is outside node.allowedRoots; agents cannot read it unless its parent is included in allowedRoots`,
-        );
-      }
-    }
-
-    readOnlyChecks.push({
-      profile: prof.profile,
-      readOnlyRoots: [...rawRoRoots],
-      canonicalReadOnlyRoots: canonicalRoRoots,
-    });
-  }
-
   for (let i = 0; i < profiles.length; i++) {
     for (let j = i + 1; j < profiles.length; j++) {
       const a = profiles[i]!;
       const b = profiles[j]!;
-      for (const rootA of a.node.allowedRoots) {
-        for (const rootB of b.node.allowedRoots) {
-          if (!profilePathsOverlap(rootA, rootB)) continue;
-          const aGuardsB = (a.node.readOnlyRoots ?? []).some((ro) =>
-            isProfilePathInside(rootB, ro) || isProfilePathInside(ro, rootB),
-          );
-          const bGuardsA = (b.node.readOnlyRoots ?? []).some((ro) =>
-            isProfilePathInside(rootA, ro) || isProfilePathInside(ro, rootA),
-          );
-          if (!aGuardsB && !bGuardsA) {
-            warnings.push(
-              `[${a.profile} <-> ${b.profile}] overlapping writable node.allowedRoots ("${rootA}" vs "${rootB}") with no readOnlyRoots boundary on either profile`,
-            );
-          }
-        }
-      }
 
       const aPointsToB = (a.hub.federationPeers ?? []).some(
         (p) =>

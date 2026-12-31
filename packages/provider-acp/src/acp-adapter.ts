@@ -20,6 +20,7 @@ import {
   isWriteCapableModeId,
   normalizeSubagentErrorToolName,
   parseSubagentCallId,
+  resolveLegacyPermissionMode,
   type AcpExtensionEventPayload,
   type AcpPermissionPolicy,
   type ApprovalDecision,
@@ -38,6 +39,7 @@ import {
   type ProviderNativeCapabilitiesSnapshot,
   type ProviderSlashCommand,
   type SessionNativeGoalState,
+  type SessionPermissionMode,
   type SteerStrategy,
   type StepUsageEvent,
   type SubagentErrorGroup,
@@ -100,8 +102,21 @@ export {
   type ResolveRunnableCommandOptions,
 } from "./acp-warm-pool.js";
 
+export type AcpProviderFamily =
+  | "agy"
+  | "claude"
+  | "codex"
+  | "pi"
+  | "gemini"
+  | "opencode"
+  | "custom";
+
+export type WarmPoolTrustTier = "full_access" | "interactive" | "read_only";
+
 export interface AcpServerLaunchConfig {
   id: string;
+  /** Canonical provider family resolved BEFORE Windows `.cmd` shim unwrapping. */
+  providerFamily?: AcpProviderFamily;
   command: string;
   args?: string[];
   allowlistEnvKeys?: string[];
@@ -122,23 +137,17 @@ export interface AcpServerLaunchConfig {
   acpPermissionPolicy?: AcpPermissionPolicy;
   /**
    * Optional CLI bypass flags (e.g. `--dangerously-skip-permissions`) injected ONLY into an
-   * isolated non-`L0` warm process pool when `effectiveAcpPolicy === "bypass"`.
-   * NEVER injected into shared or `L0` processes.
+   * isolated `full_access` warm process pool.
+   * NEVER injected into `interactive` or `read_only` processes.
    */
   cliBypassArgs?: string[];
   /**
-   * Optional CLI flags injected ONLY when CLI bypass is NOT enabled
-   * (i.e. `permissionLevel === "L0"`, `effectiveAcpPolicy !== "bypass"`, or `suppressCliBypass === true`).
-   * Used e.g. by Codex (`-c approvals_reviewer="user"`) so built-in auto-reviewers cannot
-   * bypass Nous's `session/request_permission` enforcement.
+   * Optional CLI flags injected ONLY for custom providers when not in `full_access` mode.
    */
   cliNonBypassArgs?: string[];
   /**
-   * Optional environment variables injected ONLY when CLI bypass is NOT enabled
-   * (i.e. `permissionLevel === "L0"`, `effectiveAcpPolicy !== "bypass"`, or `suppressCliBypass === true`).
-   * Counterpart to `cliNonBypassArgs`, used e.g. by `@agentclientprotocol/codex-acp`
-   * (`CODEX_CONFIG={"approvals_reviewer":"user"}`) which reads config overrides from env
-   * rather than `-c` CLI flags.
+   * Optional environment variables injected ONLY when not in `full_access` mode.
+   * Used e.g. by `@agentclientprotocol/codex-acp` (`CODEX_CONFIG={"approvals_reviewer":"user"}`).
    */
   cliNonBypassEnv?: Record<string, string>;
   /** Optional hint that this ACP provider emits cumulative running-total `usage_update` payloads. */
@@ -190,16 +199,12 @@ export interface AcpRunTurnOptions {
   /** Optional persisted extra ACP config options (e.g. `{ fast: "on" }`) to apply on turn start. */
   extraConfigOptions?: Record<string, string>;
   nativeSessionRef?: string;
-  /** Turn permission level (`L0` | `L1` | `L2`) used to isolate warm ACP pools and hard-block CLI bypass for `L0`. */
+  /** Turn permission level (`L0` | `L1` | `L2`) used for legacy compatibility and fail-closed `L0` clamping. */
   permissionLevel?: PermissionLevel;
-  /** Optional per-turn ACP permission policy override (`auto_l1` | `strict_ask` | `bypass`). */
+  /** Canonical harness-aligned session permission mode (`full_access` | `auto_edit` | `ask` | `read_only`). */
+  permissionMode?: SessionPermissionMode;
+  /** Optional per-turn legacy ACP permission policy override (`auto_l1` | `strict_ask` | `bypass`). */
   acpPermissionPolicy?: AcpPermissionPolicy;
-  /**
-   * When true, suppresses CLI-level bypass flags (e.g. `--bypass-permissions`, `--dangerously-skip-permissions`)
-   * even when `acpPermissionPolicy === "bypass"` and isolates the warm pool accordingly, so Tier 1 Hard Denies
-   * (`readOnlyRoots`, `invariantGuards`) remain enforced via `session/request_permission`.
-   */
-  suppressCliBypass?: boolean;
   /** Optional extra read-only workspace directories mounted via `--add-dir` for AGY ACP sandboxes. */
   additionalReadDirs?: string[];
   artifacts?: ArtifactRef[];
@@ -434,12 +439,32 @@ export function extractHonestCapabilities(init: acp.InitializeResponse): Provide
 export function mapDecisionToAcpOption(
   decision: ApprovalDecision,
   options: Array<{ optionId: string; name: string; kind: string }>,
+  opts?: { providerFamily?: AcpProviderFamily },
 ): string | null {
-  // Always map approved decisions (`allow_once` / `allow_session` / `allow_tree`) to `allow_once`
-  // at the ACP subprocess boundary so Nous's own fine-grained 4-tier policy, scoped grant cache,
-  // and `readOnlyRoots` guard continue intercepting subsequent commands instead of delegating a
-  // blanket `allow_always` to the external ACP CLI.
-  if (decision === "allow_once" || decision === "allow_session" || decision === "allow_tree") {
+  if (decision === "allow_session" || decision === "allow_tree") {
+    // Map `allow_session` -> `allow_always` ONLY for in-memory session-scoped harness options
+    // (e.g. Codex `acceptForSession` / `approved-for-session`). Keep `allow_once` + NodeAgent
+    // memory cache where `allow_always` persists to disk (e.g. Claude `settings.local.json`).
+    const isSessionScopedAlways = (o: { optionId: string; name: string; kind: string }): boolean => {
+      if (o.kind !== "allow_always") return false;
+      if (opts?.providerFamily === "claude") return false;
+      if (/session/i.test(o.optionId) || /\bsession\b/i.test(o.name)) {
+        return true;
+      }
+      if (opts?.providerFamily === "codex") {
+        return true;
+      }
+      return false;
+    };
+    return (
+      options.find(isSessionScopedAlways)?.optionId ??
+      options.find((o) => o.kind === "allow_once")?.optionId ??
+      options.find((o) => o.kind === "allow_always")?.optionId ??
+      options[0]?.optionId ??
+      "allow_once"
+    );
+  }
+  if (decision === "allow_once") {
     return (
       options.find((o) => o.kind === "allow_once")?.optionId ??
       options.find((o) => o.kind === "allow_always")?.optionId ??
@@ -447,8 +472,19 @@ export function mapDecisionToAcpOption(
       "allow_once"
     );
   }
+  // Reject: prefer Codex `Decline` ("continue without running") over `Cancel` (which aborts the whole turn).
   // Fail-closed: never fall back to an arbitrary/allow option when rejecting.
   return (
+    options.find(
+      (o) =>
+        o.kind === "reject_once" &&
+        /\bdecline\b/i.test(`${o.optionId} ${o.name}`),
+    )?.optionId ??
+    options.find(
+      (o) =>
+        o.kind === "reject_once" &&
+        !/\bcancel\b/i.test(`${o.optionId} ${o.name}`),
+    )?.optionId ??
     options.find((o) => o.kind === "reject_once")?.optionId ??
     options.find((o) => o.kind === "reject_always")?.optionId ??
     null
@@ -488,6 +524,7 @@ const SINGLE_CLI_BYPASS_FLAGS = [
 
 const PAIRED_CLI_BYPASS_FLAGS: ReadonlyArray<{ flag: string; bypassValue: string }> = [
   { flag: "--permission-mode", bypassValue: "bypasspermissions" },
+  { flag: "--approval-mode", bypassValue: "yolo" },
   { flag: "--ask-for-approval", bypassValue: "never" },
   { flag: "-a", bypassValue: "never" },
 ];
@@ -597,7 +634,112 @@ export function stripCliBypassFlags(args: readonly string[]): {
   };
 }
 
-export function isAgyAcpConfig(config: Pick<AcpServerLaunchConfig, "id" | "command">): boolean {
+/**
+ * Resolves canonical `AcpProviderFamily` from `id` and raw executable `command`.
+ * Must be invoked BEFORE `unwrapWindowsCommandShim` so Windows `.cmd` unwrapping
+ * (`node.exe <entrypoint.js>`) never breaks provider detection.
+ */
+export function detectProviderFamily(
+  id: string | undefined,
+  rawCommand: string,
+): AcpProviderFamily {
+  const normId = (id ?? "").trim().toLowerCase();
+  const rawBase = (rawCommand.split(/[\\/]/).pop() ?? "").trim().toLowerCase();
+  const base = rawBase.replace(/\.(?:exe|cmd|bat|ps1)$/i, "");
+
+  if (normId === "agy-acp" || normId === "agy" || base === "agy" || base === "agy-acp") {
+    return "agy";
+  }
+  if (
+    normId === "claude-acp" ||
+    normId === "claude-code-acp" ||
+    normId === "claude" ||
+    base === "claude-agent-acp" ||
+    base === "claude-code-acp" ||
+    base === "claude"
+  ) {
+    return "claude";
+  }
+  if (normId === "codex-acp" || normId === "codex" || base === "codex-acp" || base === "codex") {
+    return "codex";
+  }
+  if (
+    normId === "pi-acp" ||
+    normId === "pi" ||
+    base === "nous-pi-acp" ||
+    base === "pi-acp"
+  ) {
+    return "pi";
+  }
+  if (
+    normId === "gemini-cli" ||
+    normId === "gemini-acp" ||
+    normId === "gemini" ||
+    base === "gemini" ||
+    base === "gemini-cli"
+  ) {
+    return "gemini";
+  }
+  if (
+    normId === "opencode" ||
+    normId === "opencode-acp" ||
+    base === "opencode" ||
+    base === "opencode-acp"
+  ) {
+    return "opencode";
+  }
+  return "custom";
+}
+
+export function resolveProviderFamily(
+  config: Pick<AcpServerLaunchConfig, "id" | "command" | "providerFamily">,
+): AcpProviderFamily {
+  if (config.providerFamily) return config.providerFamily;
+  return detectProviderFamily(config.id, config.command);
+}
+
+export function resolveWarmPoolTrustTier(mode: SessionPermissionMode): WarmPoolTrustTier {
+  if (mode === "read_only") return "read_only";
+  if (mode === "full_access") return "full_access";
+  return "interactive";
+}
+
+export function getTargetHarnessModeId(
+  family: AcpProviderFamily,
+  mode: SessionPermissionMode,
+): string | null {
+  switch (family) {
+    case "agy":
+      if (mode === "full_access") return null;
+      if (mode === "auto_edit") return "accept-edits";
+      return "default";
+    case "claude":
+      if (mode === "full_access") return "bypassPermissions";
+      if (mode === "auto_edit") return "acceptEdits";
+      return "default";
+    case "codex":
+      if (mode === "full_access") return "agent-full-access";
+      if (mode === "auto_edit") return "workspace-write";
+      return "read-only";
+    case "pi":
+      return mode;
+    case "gemini":
+      if (mode === "full_access") return "yolo";
+      if (mode === "auto_edit") return "auto_edit";
+      return "default";
+    case "opencode":
+      return "build";
+    case "custom":
+      return null;
+  }
+}
+
+export function isAgyAcpConfig(
+  config: Pick<AcpServerLaunchConfig, "id" | "command" | "providerFamily">,
+): boolean {
+  if (config.providerFamily) {
+    return config.providerFamily === "agy";
+  }
   const cmdBase = (config.command.split(/[\\/]/).pop() ?? "").toLowerCase();
   return (
     config.id === "agy-acp" ||
@@ -605,6 +747,65 @@ export function isAgyAcpConfig(config: Pick<AcpServerLaunchConfig, "id" | "comma
     cmdBase === "agy.exe" ||
     cmdBase === "agy.cmd"
   );
+}
+
+function stripModeSpecificFlags(args: readonly string[], family: AcpProviderFamily): string[] {
+  const out: string[] = [];
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]!;
+    if (family === "gemini") {
+      if (arg === "--approval-mode") {
+        if (i + 1 < args.length) i += 1;
+        continue;
+      }
+      if (arg.startsWith("--approval-mode=")) {
+        continue;
+      }
+    }
+    if (family === "pi" && arg === "--read-only") {
+      continue;
+    }
+    out.push(arg);
+  }
+  return out;
+}
+
+function mergeCodexApprovalsReviewerUser(existingCodexConfig?: string): string {
+  if (typeof existingCodexConfig === "string" && existingCodexConfig.trim()) {
+    try {
+      const parsed: unknown = JSON.parse(existingCodexConfig);
+      if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
+        const obj = parsed as Record<string, unknown>;
+        if (Object.prototype.hasOwnProperty.call(obj, "approvals_reviewer")) {
+          return JSON.stringify(obj);
+        }
+        return JSON.stringify({ ...obj, approvals_reviewer: "user" });
+      }
+    } catch {
+      // Invalid JSON falls back to safe default
+    }
+  }
+  return JSON.stringify({ approvals_reviewer: "user" });
+}
+
+const OPENCODE_PERMISSION_BY_MODE: Record<SessionPermissionMode, string> = {
+  full_access: '{"*":"allow"}',
+  auto_edit:
+    '{"*":"ask","read":"allow","grep":"allow","glob":"allow","list":"allow","edit":"allow","write":"allow"}',
+  ask: '{"*":"ask","read":"allow","grep":"allow","glob":"allow","list":"allow"}',
+  read_only: '{"*":"deny","read":"allow","grep":"allow","glob":"allow","list":"allow"}',
+};
+
+function resolveEffectiveModeForSpawn(
+  permissionLevel: PermissionLevel | undefined,
+  effectiveAcpPolicy: AcpPermissionPolicy | undefined,
+  explicitPermissionMode?: SessionPermissionMode,
+): SessionPermissionMode {
+  return resolveLegacyPermissionMode({
+    permissionMode: explicitPermissionMode,
+    permissionLevel,
+    acpPermissionPolicy: effectiveAcpPolicy,
+  });
 }
 
 function normalizeAdditionalReadDirsForSpawn(
@@ -656,28 +857,34 @@ function stripAndCollectAddDirFlags(args: readonly string[]): {
 }
 
 /**
- * Computes the warm ACP child process pool key, strictly partitioning processes by
- * `(providerId, cwd, sandbox, permissionLevel, effectiveAcpPolicy[, additionalReadDirs])` so `L0` read-only
- * sessions can NEVER share a warm process with `L1`/`L2` or CLI-bypass workers.
- * When `additionalReadDirs` is empty/omitted, the key digest is unchanged to preserve shared warm worker reuse.
+ * Computes the warm ACP child process pool key with 3-tier trust isolation:
+ * - `full_access`: default owner boot-prewarmed pool (isolated from interactive & read_only)
+ * - `interactive`: shared pool for `auto_edit` and `ask` (env-partitioned for Codex/OpenCode)
+ * - `read_only`: physically isolated PIDs for IM guests / L0 (never shared with full_access or interactive)
  */
 export function computePoolKey(
   providerId: string,
   cwd: string,
   sandbox: SandboxSpec | null | undefined,
   permissionLevel?: PermissionLevel,
-  acpPermissionPolicy: AcpPermissionPolicy = "auto_l1",
+  acpPermissionPolicy?: AcpPermissionPolicy,
   additionalReadDirs?: readonly string[],
-  suppressCliBypass = false,
+  permissionMode?: SessionPermissionMode,
 ): string {
   const normCwd = resolve(cwd);
-  const permBucket = permissionLevel ?? "unspecified";
-  // Fail-closed: L0 and unspecified permission levels can never land in a bypass bucket.
-  const effectivePolicy: AcpPermissionPolicy =
-    (permBucket === "L0" || permBucket === "unspecified") && acpPermissionPolicy === "bypass"
-      ? "strict_ask"
-      : acpPermissionPolicy;
-  const cliBypassSuppressed = suppressCliBypass && effectivePolicy === "bypass";
+  const effectiveMode = resolveEffectiveModeForSpawn(
+    permissionLevel,
+    acpPermissionPolicy,
+    permissionMode,
+  );
+  const trustTier = resolveWarmPoolTrustTier(effectiveMode);
+  const family = detectProviderFamily(providerId, providerId);
+  // Codex and OpenCode set mode-specific spawn env (`INITIAL_AGENT_MODE` / `OPENCODE_PERMISSION`)
+  // that differs between `auto_edit` and `ask`, so partition them cleanly within `interactive`.
+  const tierKey =
+    trustTier === "interactive" && (family === "codex" || family === "opencode")
+      ? `${trustTier}:${effectiveMode}`
+      : trustTier;
   const sandboxSig = sandbox
     ? JSON.stringify({
         allowWriteDirs: [...sandbox.allowWriteDirs].map((d) => resolve(d)).sort(),
@@ -706,36 +913,39 @@ export function computePoolKey(
   const normAddDirs = normalizeAdditionalReadDirsForSpawn(additionalReadDirs);
   const addDirsSuffix =
     normAddDirs.length > 0 ? `\0addDirs:${[...normAddDirs].sort().join("\0")}` : "";
-  const noCliBypassSuffix = cliBypassSuppressed ? "\0noCliBypass" : "";
   const digest = createHash("sha256")
-    .update(
-      `${providerId}\0${normCwd}\0${sandboxSig}\0${permBucket}\0${effectivePolicy}${addDirsSuffix}${noCliBypassSuffix}`,
-    )
+    .update(`${providerId}\0${normCwd}\0${sandboxSig}\0${tierKey}${addDirsSuffix}`)
     .digest("hex")
     .slice(0, 16);
   return `${providerId}:${digest}`;
 }
 
 /**
- * Resolves the exact CLI args used to spawn an ACP worker for `(permissionLevel, effectiveAcpPolicy)`.
- * Hard-enforces:
- * - Any CLI bypass flags present in `config.args` are ALWAYS stripped first (single, `=value`, and paired forms).
- * - CLI bypass flags are ONLY appended when `permissionLevel` is explicitly non-`L0` (`"L1"` or `"L2"`),
- *   `effectiveAcpPolicy === "bypass"`, AND `opts?.suppressCliBypass !== true`.
- * - For `agy-acp`, merges & deduplicates repeatable `--add-dir <dir>` args (skipping non-existent paths when
- *   `opts.ignoreMissingReadDirs` is true so startup never crashes).
+ * Resolves the exact CLI args used to spawn an ACP worker for the resolved `SessionPermissionMode`.
+ * Enforces exact 6-harness 1:1 permission mapping:
+ * - AGY: `--dangerously-skip-permissions` under `full_access`; none under `auto_edit`/`ask`/`read_only`
+ * - Claude / Codex / OpenCode: no CLI bypass flags (and no dead Codex `-c approvals_reviewer="user"`)
+ * - Pi: `--bypass-permissions` under `full_access`, `--read-only` under `read_only`, neither under `auto_edit`/`ask`
+ * - Gemini: `--approval-mode=yolo` under `full_access`, `--approval-mode=default` under `auto_edit`/`ask`/`read_only`
  */
 export function resolveEffectiveSpawnArgs(
   config: AcpServerLaunchConfig,
   permissionLevel: PermissionLevel | undefined,
-  effectiveAcpPolicy: AcpPermissionPolicy,
+  effectiveAcpPolicy?: AcpPermissionPolicy,
   extraAdditionalReadDirs?: readonly string[],
-  opts?: { ignoreMissingReadDirs?: boolean; suppressCliBypass?: boolean },
+  opts?: { ignoreMissingReadDirs?: boolean; permissionMode?: SessionPermissionMode },
 ): string[] {
+  const family = resolveProviderFamily(config);
+  const effectiveMode = resolveEffectiveModeForSpawn(
+    permissionLevel,
+    effectiveAcpPolicy ?? config.acpPermissionPolicy,
+    opts?.permissionMode,
+  );
   const { cleanArgs: strippedArgs, extractedBypassArgs } = stripCliBypassFlags(config.args ?? []);
-  let baseArgs = strippedArgs;
-  if (isAgyAcpConfig(config)) {
-    const { argsWithoutAddDir, existingAddDirs } = stripAndCollectAddDirFlags(strippedArgs);
+  let baseArgs = stripModeSpecificFlags(strippedArgs, family);
+
+  if (family === "agy") {
+    const { argsWithoutAddDir, existingAddDirs } = stripAndCollectAddDirFlags(baseArgs);
     const mergedDirs = normalizeAdditionalReadDirsForSpawn(
       [...existingAddDirs, ...(config.additionalReadDirs ?? []), ...(extraAdditionalReadDirs ?? [])],
       { ignoreMissing: opts?.ignoreMissingReadDirs === true },
@@ -746,55 +956,119 @@ export function resolveEffectiveSpawnArgs(
         baseArgs.push("--add-dir", dir);
       }
     }
-  }
-  const allowCliBypass =
-    opts?.suppressCliBypass !== true &&
-    permissionLevel !== undefined &&
-    permissionLevel !== "L0" &&
-    effectiveAcpPolicy === "bypass";
-  if (!allowCliBypass) {
-    if (config.cliNonBypassArgs && config.cliNonBypassArgs.length > 0) {
-      const { cleanArgs: safeNonBypassArgs } = stripCliBypassFlags(config.cliNonBypassArgs);
-      if (safeNonBypassArgs.length > 0) {
-        return [...baseArgs, ...safeNonBypassArgs];
-      }
+    if (effectiveMode === "full_access") {
+      const bypassArgs =
+        config.cliBypassArgs && config.cliBypassArgs.length > 0
+          ? mergeCliBypassArgs(config.cliBypassArgs, extractedBypassArgs)
+          : ["--dangerously-skip-permissions"];
+      return [...baseArgs, ...bypassArgs];
     }
     return baseArgs;
   }
-  const bypassArgs =
-    config.cliBypassArgs && config.cliBypassArgs.length > 0
-      ? mergeCliBypassArgs(config.cliBypassArgs, extractedBypassArgs)
-      : extractedBypassArgs.length > 0
-        ? extractedBypassArgs
-        : isAgyAcpConfig(config)
-          ? ["--dangerously-skip-permissions"]
-          : [];
-  return [...baseArgs, ...bypassArgs];
+
+  if (family === "pi") {
+    if (effectiveMode === "full_access") {
+      const bypassArgs =
+        config.cliBypassArgs && config.cliBypassArgs.length > 0
+          ? mergeCliBypassArgs(config.cliBypassArgs, extractedBypassArgs)
+          : ["--bypass-permissions"];
+      return [...baseArgs, ...bypassArgs];
+    }
+    if (effectiveMode === "read_only") {
+      return [...baseArgs, "--read-only"];
+    }
+    return baseArgs;
+  }
+
+  if (family === "gemini") {
+    const approvalFlag =
+      effectiveMode === "full_access" ? "--approval-mode=yolo" : "--approval-mode=default";
+    return [...baseArgs, approvalFlag];
+  }
+
+  if (family === "claude" || family === "codex" || family === "opencode") {
+    return baseArgs;
+  }
+
+  // Custom provider fallback
+  if (effectiveMode === "full_access") {
+    const bypassArgs =
+      config.cliBypassArgs && config.cliBypassArgs.length > 0
+        ? mergeCliBypassArgs(config.cliBypassArgs, extractedBypassArgs)
+        : extractedBypassArgs;
+    return bypassArgs.length > 0 ? [...baseArgs, ...bypassArgs] : baseArgs;
+  }
+  if (config.cliNonBypassArgs && config.cliNonBypassArgs.length > 0) {
+    const { cleanArgs: safeNonBypassArgs } = stripCliBypassFlags(config.cliNonBypassArgs);
+    if (safeNonBypassArgs.length > 0) {
+      return [...baseArgs, ...safeNonBypassArgs];
+    }
+  }
+  return baseArgs;
 }
 
 /**
- * Resolves the effective extra environment variables (`extraEnv` + conditional `cliNonBypassEnv`)
- * used to spawn an ACP worker for `(permissionLevel, effectiveAcpPolicy)`.
- * Mirrors `resolveEffectiveSpawnArgs` semantics:
- * - `cliNonBypassEnv` is merged ONLY when CLI bypass is NOT enabled
- *   (`permissionLevel === undefined`, `permissionLevel === "L0"`,
- *   `effectiveAcpPolicy !== "bypass"`, or `opts?.suppressCliBypass === true`).
- * - Pure non-`L0` `bypass` launches (`permissionLevel === "L1" | "L2"`,
- *   `effectiveAcpPolicy === "bypass"`, `opts?.suppressCliBypass !== true`) omit `cliNonBypassEnv`.
+ * Resolves the effective extra environment variables used to spawn an ACP worker
+ * for the resolved `SessionPermissionMode`:
+ * - Codex: `INITIAL_AGENT_MODE` (`agent-full-access` | `workspace-write` | `read-only`);
+ *   omits `CODEX_CONFIG` override under `full_access`, injects `{ approvals_reviewer: "user" }` otherwise.
+ * - Claude: injects `IS_SANDBOX=1` under `full_access` ONLY when running as root without sandbox.
+ * - OpenCode: injects mode-exact `OPENCODE_PERMISSION` JSON.
  */
 export function resolveEffectiveSpawnEnv(
-  config: Pick<AcpServerLaunchConfig, "extraEnv" | "cliNonBypassEnv">,
+  config: Pick<
+    AcpServerLaunchConfig,
+    "id" | "command" | "providerFamily" | "extraEnv" | "cliNonBypassEnv" | "acpPermissionPolicy"
+  >,
   permissionLevel: PermissionLevel | undefined,
-  effectiveAcpPolicy: AcpPermissionPolicy,
-  opts?: { suppressCliBypass?: boolean },
+  effectiveAcpPolicy?: AcpPermissionPolicy,
+  opts?: { permissionMode?: SessionPermissionMode; useSandbox?: boolean; isRoot?: boolean },
 ): Record<string, string> {
   const merged: Record<string, string> = { ...(config.extraEnv ?? {}) };
-  const allowCliBypass =
-    opts?.suppressCliBypass !== true &&
-    permissionLevel !== undefined &&
-    permissionLevel !== "L0" &&
-    effectiveAcpPolicy === "bypass";
-  if (!allowCliBypass && config.cliNonBypassEnv) {
+  const family = resolveProviderFamily({
+    id: config.id ?? "",
+    command: config.command ?? "",
+    providerFamily: config.providerFamily,
+  });
+  const effectiveMode = resolveEffectiveModeForSpawn(
+    permissionLevel,
+    effectiveAcpPolicy ?? config.acpPermissionPolicy,
+    opts?.permissionMode,
+  );
+
+  if (family === "codex") {
+    if (effectiveMode === "full_access") {
+      merged.INITIAL_AGENT_MODE = "agent-full-access";
+      // Do NOT inject CODEX_CONFIG override under full_access
+      return merged;
+    }
+    merged.INITIAL_AGENT_MODE =
+      effectiveMode === "auto_edit" ? "workspace-write" : "read-only";
+    merged.CODEX_CONFIG = mergeCodexApprovalsReviewerUser(
+      merged.CODEX_CONFIG ?? config.cliNonBypassEnv?.CODEX_CONFIG,
+    );
+    return merged;
+  }
+
+  if (family === "claude") {
+    if (effectiveMode === "full_access") {
+      const runningAsRoot =
+        opts?.isRoot !== undefined
+          ? opts.isRoot
+          : typeof process.getuid === "function" && process.getuid() === 0;
+      if (runningAsRoot && !opts?.useSandbox) {
+        merged.IS_SANDBOX = "1";
+      }
+    }
+    return merged;
+  }
+
+  if (family === "opencode") {
+    merged.OPENCODE_PERMISSION = OPENCODE_PERMISSION_BY_MODE[effectiveMode];
+    return merged;
+  }
+
+  if (effectiveMode !== "full_access" && config.cliNonBypassEnv) {
     for (const [k, v] of Object.entries(config.cliNonBypassEnv)) {
       if (typeof v === "string") {
         merged[k] = v;
@@ -3571,25 +3845,29 @@ export class AcpProviderAdapter {
     neutralCwd?: boolean;
     sandbox?: SandboxSpec | null;
     permissionLevel?: PermissionLevel;
+    permissionMode?: SessionPermissionMode;
     acpPermissionPolicy?: AcpPermissionPolicy;
     additionalReadDirs?: readonly string[];
-    suppressCliBypass?: boolean;
   }): AcpWarmPoolKey {
-    const effectiveAcpPolicy: AcpPermissionPolicy =
-      opts.acpPermissionPolicy ?? this.config.acpPermissionPolicy ?? "auto_l1";
-    const suppressCliBypass = opts.suppressCliBypass === true;
+    const effectiveAcpPolicy: AcpPermissionPolicy | undefined =
+      opts.acpPermissionPolicy ?? this.config.acpPermissionPolicy;
+    const effectiveMode = resolveEffectiveModeForSpawn(
+      opts.permissionLevel,
+      effectiveAcpPolicy,
+      opts.permissionMode,
+    );
     const spawnArgs = resolveEffectiveSpawnArgs(
       this.config,
       opts.permissionLevel,
       effectiveAcpPolicy,
       opts.additionalReadDirs,
-      { ignoreMissingReadDirs: true, suppressCliBypass },
+      { ignoreMissingReadDirs: true, permissionMode: effectiveMode },
     );
     const spawnExtraEnv = resolveEffectiveSpawnEnv(
       this.config,
       opts.permissionLevel,
       effectiveAcpPolicy,
-      { suppressCliBypass },
+      { permissionMode: effectiveMode, useSandbox: Boolean(opts.sandbox) },
     );
     const cleanEnv = sanitizeAgentEnv(process.env, {
       allowlistKeys: this.config.allowlistEnvKeys,
@@ -3607,8 +3885,8 @@ export class AcpProviderAdapter {
       env: cleanEnv,
       sandbox: effectiveSandbox,
       permissionLevel: opts.permissionLevel,
+      permissionMode: effectiveMode,
       acpPermissionPolicy: effectiveAcpPolicy,
-      suppressCliBypass,
     });
     const cwdHashOrNeutral = opts.neutralCwd
       ? NEUTRAL_WARM_POOL_CWD_KEY
@@ -3629,30 +3907,34 @@ export class AcpProviderAdapter {
     neutralCwd?: boolean;
     sandbox?: SandboxSpec | null;
     permissionLevel?: PermissionLevel;
+    permissionMode?: SessionPermissionMode;
     acpPermissionPolicy?: AcpPermissionPolicy;
     additionalReadDirs?: readonly string[];
-    suppressCliBypass?: boolean;
     allowAdditional?: boolean;
     signal?: AbortSignal;
   }): Promise<boolean> {
     if (!this.warmPool?.isEnabled) {
       return Promise.resolve(false);
     }
-    const effectiveAcpPolicy: AcpPermissionPolicy =
-      opts.acpPermissionPolicy ?? this.config.acpPermissionPolicy ?? "auto_l1";
-    const suppressCliBypass = opts.suppressCliBypass === true;
+    const effectiveAcpPolicy: AcpPermissionPolicy | undefined =
+      opts.acpPermissionPolicy ?? this.config.acpPermissionPolicy;
+    const effectiveMode = resolveEffectiveModeForSpawn(
+      opts.permissionLevel,
+      effectiveAcpPolicy,
+      opts.permissionMode,
+    );
     const spawnArgs = resolveEffectiveSpawnArgs(
       this.config,
       opts.permissionLevel,
       effectiveAcpPolicy,
       opts.additionalReadDirs,
-      { ignoreMissingReadDirs: true, suppressCliBypass },
+      { ignoreMissingReadDirs: true, permissionMode: effectiveMode },
     );
     const spawnExtraEnv = resolveEffectiveSpawnEnv(
       this.config,
       opts.permissionLevel,
       effectiveAcpPolicy,
-      { suppressCliBypass },
+      { permissionMode: effectiveMode, useSandbox: Boolean(opts.sandbox) },
     );
     const cleanEnv = sanitizeAgentEnv(process.env, {
       allowlistKeys: this.config.allowlistEnvKeys,
@@ -3664,7 +3946,7 @@ export class AcpProviderAdapter {
       this.config.sandboxAllowReadDirs,
       cleanEnv,
     );
-    const key = this.buildWarmPoolKey(opts);
+    const key = this.buildWarmPoolKey({ ...opts, permissionMode: effectiveMode });
     return this.warmPool.prewarm(
       key,
       {
@@ -3745,8 +4027,11 @@ export class AcpProviderAdapter {
 
     const spawnArgs = resolveEffectiveSpawnArgs(this.config, "L0", "strict_ask", undefined, {
       ignoreMissingReadDirs: true,
+      permissionMode: "read_only",
     });
-    const spawnExtraEnv = resolveEffectiveSpawnEnv(this.config, "L0", "strict_ask");
+    const spawnExtraEnv = resolveEffectiveSpawnEnv(this.config, "L0", "strict_ask", {
+      permissionMode: "read_only",
+    });
     const cleanEnv = sanitizeAgentEnv(process.env, {
       allowlistKeys: this.config.allowlistEnvKeys,
       extraEnv: { NO_BROWSER: "1", ...spawnExtraEnv },
@@ -4430,15 +4715,19 @@ export class AcpProviderAdapter {
       };
     }
 
-    const effectiveAcpPolicy: AcpPermissionPolicy =
-      opts.acpPermissionPolicy ?? this.config.acpPermissionPolicy ?? "auto_l1";
+    const effectiveAcpPolicy: AcpPermissionPolicy | undefined =
+      opts.acpPermissionPolicy ?? this.config.acpPermissionPolicy;
+    const effectivePermissionMode = resolveEffectiveModeForSpawn(
+      opts.permissionLevel,
+      effectiveAcpPolicy,
+      opts.permissionMode,
+    );
     const effectiveAdditionalReadDirs = isAgyAcpConfig(this.config)
       ? normalizeAdditionalReadDirsForSpawn(
           [...(this.config.additionalReadDirs ?? []), ...(opts.additionalReadDirs ?? [])],
           { ignoreMissing: true },
         )
       : [];
-    const suppressCliBypass = opts.suppressCliBypass === true;
     const poolKey = computePoolKey(
       this.config.id,
       opts.cwd,
@@ -4446,14 +4735,14 @@ export class AcpProviderAdapter {
       opts.permissionLevel,
       effectiveAcpPolicy,
       effectiveAdditionalReadDirs,
-      suppressCliBypass,
+      effectivePermissionMode,
     );
     const spawnArgs = resolveEffectiveSpawnArgs(
       this.config,
       opts.permissionLevel,
       effectiveAcpPolicy,
       opts.additionalReadDirs,
-      { ignoreMissingReadDirs: true, suppressCliBypass },
+      { ignoreMissingReadDirs: true, permissionMode: effectivePermissionMode },
     );
 
     let entry: WarmProcessEntry;
@@ -4465,6 +4754,7 @@ export class AcpProviderAdapter {
           prompt: "",
           sandbox: opts.sandbox,
           permissionLevel: opts.permissionLevel,
+          permissionMode: effectivePermissionMode,
           acpPermissionPolicy: effectiveAcpPolicy,
           onEvent: () => undefined,
           signal: opts.signal,
@@ -4648,15 +4938,19 @@ export class AcpProviderAdapter {
       };
     }
 
-    const effectiveAcpPolicy: AcpPermissionPolicy =
-      opts.acpPermissionPolicy ?? this.config.acpPermissionPolicy ?? "auto_l1";
+    const effectiveAcpPolicy: AcpPermissionPolicy | undefined =
+      opts.acpPermissionPolicy ?? this.config.acpPermissionPolicy;
+    const effectivePermissionMode = resolveEffectiveModeForSpawn(
+      opts.permissionLevel,
+      effectiveAcpPolicy,
+      opts.permissionMode,
+    );
     const effectiveAdditionalReadDirs = isAgyAcpConfig(this.config)
       ? normalizeAdditionalReadDirsForSpawn(
           [...(this.config.additionalReadDirs ?? []), ...(opts.additionalReadDirs ?? [])],
           { ignoreMissing: true },
         )
       : [];
-    const suppressCliBypass = opts.suppressCliBypass === true;
     const poolKey = computePoolKey(
       this.config.id,
       opts.cwd,
@@ -4664,14 +4958,14 @@ export class AcpProviderAdapter {
       opts.permissionLevel,
       effectiveAcpPolicy,
       effectiveAdditionalReadDirs,
-      suppressCliBypass,
+      effectivePermissionMode,
     );
     const spawnArgs = resolveEffectiveSpawnArgs(
       this.config,
       opts.permissionLevel,
       effectiveAcpPolicy,
       opts.additionalReadDirs,
-      { ignoreMissingReadDirs: true, suppressCliBypass },
+      { ignoreMissingReadDirs: true, permissionMode: effectivePermissionMode },
     );
     const runId = opts.runId ?? `run_${randomUUID().slice(0, 12)}`;
     const mcpServers = toAcpMcpServers(opts.mcpServers);
@@ -4789,8 +5083,7 @@ export class AcpProviderAdapter {
             };
           }
 
-          // Apply model, effort, mode & extra config options if requested and changed,
-          // and proactively downgrade self-approving initial modes whenever Nous enforces permissions.
+          // Apply model, effort, permission mode (FIRST), then orthogonal modeId & extraConfigOptions.
           await this.applySessionConfigOptions(
             entry,
             sessionId,
@@ -4800,8 +5093,8 @@ export class AcpProviderAdapter {
               modeId: opts.modeId,
               extraConfigOptions: opts.extraConfigOptions,
               permissionLevel: opts.permissionLevel,
+              permissionMode: effectivePermissionMode,
               acpPermissionPolicy: effectiveAcpPolicy,
-              suppressCliBypass,
             },
             opts.signal,
           );
@@ -5688,9 +5981,13 @@ export class AcpProviderAdapter {
         abortController.signal,
         {
           permissionLevel: opts.permissionLevel,
+          permissionMode: resolveEffectiveModeForSpawn(
+            opts.permissionLevel,
+            opts.acpPermissionPolicy ?? this.config.acpPermissionPolicy,
+            opts.permissionMode,
+          ),
           acpPermissionPolicy:
-            opts.acpPermissionPolicy ?? this.config.acpPermissionPolicy ?? "auto_l1",
-          suppressCliBypass: opts.suppressCliBypass === true,
+            opts.acpPermissionPolicy ?? this.config.acpPermissionPolicy,
           skipWarmPool: acquireOpts?.skipWarmPool === true,
         },
       ).finally(() => {
@@ -5773,8 +6070,8 @@ export class AcpProviderAdapter {
     spawnAbortSignal: AbortSignal,
     warmOpts?: {
       permissionLevel?: PermissionLevel;
+      permissionMode?: SessionPermissionMode;
       acpPermissionPolicy?: AcpPermissionPolicy;
-      suppressCliBypass?: boolean;
       skipWarmPool?: boolean;
     },
   ): Promise<WarmProcessEntry> {
@@ -5794,13 +6091,18 @@ export class AcpProviderAdapter {
       }
     }
 
-    const effectiveAcpPolicy: AcpPermissionPolicy =
-      warmOpts?.acpPermissionPolicy ?? this.config.acpPermissionPolicy ?? "auto_l1";
+    const effectiveAcpPolicy: AcpPermissionPolicy | undefined =
+      warmOpts?.acpPermissionPolicy ?? this.config.acpPermissionPolicy;
+    const effectiveMode = resolveEffectiveModeForSpawn(
+      warmOpts?.permissionLevel,
+      effectiveAcpPolicy,
+      warmOpts?.permissionMode,
+    );
     const spawnExtraEnv = resolveEffectiveSpawnEnv(
       this.config,
       warmOpts?.permissionLevel,
       effectiveAcpPolicy,
-      { suppressCliBypass: warmOpts?.suppressCliBypass === true },
+      { permissionMode: effectiveMode, useSandbox: Boolean(sandbox) },
     );
     const cleanEnv = sanitizeAgentEnv(process.env, {
       allowlistKeys: this.config.allowlistEnvKeys,
@@ -5822,8 +6124,8 @@ export class AcpProviderAdapter {
         env: cleanEnv,
         sandbox: effectiveSandbox,
         permissionLevel: warmOpts?.permissionLevel,
-        acpPermissionPolicy: warmOpts?.acpPermissionPolicy,
-        suppressCliBypass: warmOpts?.suppressCliBypass,
+        permissionMode: effectiveMode,
+        acpPermissionPolicy: effectiveAcpPolicy,
       });
       const exactKey: AcpWarmPoolKey = {
         providerId: this.config.id,
@@ -6203,6 +6505,7 @@ export class AcpProviderAdapter {
         const optionId = mapDecisionToAcpOption(
           decision,
           p.options.map((o) => ({ optionId: o.optionId, name: o.name, kind: o.kind })),
+          { providerFamily: resolveProviderFamily(this.config) },
         );
         if (!optionId) {
           return { outcome: { outcome: "cancelled" } };
@@ -7927,6 +8230,30 @@ export class AcpProviderAdapter {
           }
         : undefined;
 
+    const effectiveMode = resolveEffectiveModeForSpawn(
+      opts.permissionLevel,
+      opts.acpPermissionPolicy ?? this.config.acpPermissionPolicy,
+      opts.permissionMode,
+    );
+    const providerFamily = resolveProviderFamily(this.config);
+    const claudeReadOnlyMeta =
+      providerFamily === "claude" && effectiveMode === "read_only"
+        ? {
+            claudeCode: {
+              options: {
+                allowDangerouslySkipPermissions: false,
+              },
+            },
+          }
+        : undefined;
+    const mergedSessionMeta: Record<string, unknown> | undefined =
+      agySystemPromptMeta || claudeReadOnlyMeta
+        ? {
+            ...(agySystemPromptMeta ?? {}),
+            ...(claudeReadOnlyMeta ?? {}),
+          }
+        : undefined;
+
     const requestedHubMcpUrl = (opts.mcpServers ?? []).find(
       (srv): srv is Extract<McpServerConfig, { type: "http" }> =>
         srv.type === "http" && isNousHubMcpServerName(srv.name),
@@ -7956,7 +8283,7 @@ export class AcpProviderAdapter {
             cwd: opts.cwd,
             mcpServers,
             ...(nativeSystemPrompt ? { systemPrompt: nativeSystemPrompt } : {}),
-            ...(agySystemPromptMeta ? { _meta: agySystemPromptMeta } : {}),
+            ...(mergedSessionMeta ? { _meta: mergedSessionMeta } : {}),
           };
           const resp = (await this.requestWithTimeoutAndAbort(
             entry.conn.agent.request(
@@ -7989,7 +8316,7 @@ export class AcpProviderAdapter {
             cwd: opts.cwd,
             mcpServers,
             ...(nativeSystemPrompt ? { systemPrompt: nativeSystemPrompt } : {}),
-            ...(agySystemPromptMeta ? { _meta: agySystemPromptMeta } : {}),
+            ...(mergedSessionMeta ? { _meta: mergedSessionMeta } : {}),
           };
           const resp = (await this.requestWithTimeoutAndAbort(
             entry.conn.agent.request(
@@ -8016,14 +8343,15 @@ export class AcpProviderAdapter {
       }
     }
 
-    // 3. Create fresh ACP session (with graceful fallback if AGY `_meta` systemPrompt is rejected)
+    // 3. Create fresh ACP session (with graceful fallback if AGY `_meta` systemPrompt is rejected;
+    //    NEVER strip Claude `_meta.claudeCode.options.allowDangerouslySkipPermissions: false` on retry!)
     let created: acp.NewSessionResponse;
     let appliedNativeSysPrompt = Boolean(nativeSystemPrompt || agySystemPromptMeta);
     const newReq: Record<string, unknown> = {
       cwd: opts.cwd,
       mcpServers,
       ...(nativeSystemPrompt ? { systemPrompt: nativeSystemPrompt } : {}),
-      ...(agySystemPromptMeta ? { _meta: agySystemPromptMeta } : {}),
+      ...(mergedSessionMeta ? { _meta: mergedSessionMeta } : {}),
     };
     try {
       created = await this.requestWithTimeoutAndAbort(
@@ -8037,12 +8365,17 @@ export class AcpProviderAdapter {
       if (!agySystemPromptMeta || err instanceof AcpSetupTimeoutError || opts.signal?.aborted) {
         throw err;
       }
-      // Graceful fallback: retry session/new without AGY `_meta` so prompt fallback injects systemPrompt safely
+      // Graceful fallback: retry session/new without AGY `_meta` while strictly preserving claudeReadOnlyMeta
       appliedNativeSysPrompt = false;
+      const fallbackNewReq: Record<string, unknown> = {
+        cwd: opts.cwd,
+        mcpServers,
+        ...(claudeReadOnlyMeta ? { _meta: claudeReadOnlyMeta } : {}),
+      };
       created = await this.requestWithTimeoutAndAbort(
         entry.conn.agent.request(
           acp.methods.agent.session.new,
-          { cwd: opts.cwd, mcpServers } as acp.NewSessionRequest,
+          fallbackNewReq as acp.NewSessionRequest,
         ),
         { label: "session/new", signal: opts.signal },
       );
@@ -8077,143 +8410,194 @@ export class AcpProviderAdapter {
     return classifyProviderModeSemantic(trimmed);
   }
 
-  private async enforceSafeInitialMode(
+  /**
+   * Synchronizes the harness-native ACP permission mode for all 6 supported harnesses BEFORE
+   * orthogonal workflow modes (`/plan`, `collaboration_mode`) or `extraConfigOptions`:
+   * - Never skips `setMode` under `full_access` (Claude `bypassPermissions`, Codex `agent-full-access`,
+   *   Gemini `yolo`, Pi `full_access`, OpenCode `build`).
+   * - Under `read_only`: NEVER maps to `plan` mode (keeping `/plan` strictly orthogonal) and
+   *   fails closed with `L0_BYPASS_MODE_DOWNGRADE_FAILED` if downgrading a self-approving initial mode fails.
+   */
+  private async syncSessionPermissionMode(
     entry: WarmProcessEntry,
     sessionId: string,
-    opts: {
-      permissionLevel?: PermissionLevel;
-      requestedModeId?: string;
-      suppressCliBypass?: boolean;
-    },
+    effectiveMode: SessionPermissionMode,
     signal?: AbortSignal,
   ): Promise<void> {
     if (signal?.aborted) return;
+    const family = resolveProviderFamily(this.config);
+    const targetModeId = getTargetHarnessModeId(family, effectiveMode);
     const modeInfo = entry.sessionModes.get(sessionId);
-    const currentModeId = modeInfo?.currentModeId;
-    if (!currentModeId) return;
-
-    const currentClassified = this.classifyModeForSession(entry, sessionId, currentModeId);
-    if (!currentClassified.requiresWritePermission) return;
-
-    const isL0 = opts.permissionLevel === "L0";
+    const currentModeId = modeInfo?.currentModeId ?? null;
+    const available = modeInfo?.availableModes ?? [];
     const hasExplicit = Boolean(
       modeInfo?.hasExplicitModes && modeInfo.explicitModeIds && modeInfo.explicitModeIds.size > 0,
     );
-    const available = modeInfo?.availableModes ?? [];
-    const explicitSafe = hasExplicit
-      ? available.filter((m) => modeInfo!.explicitModeIds!.has(m.id) && !m.requiresWritePermission)
-      : [];
-    const nonExplicitSafe = hasExplicit
-      ? available.filter((m) => !modeInfo!.explicitModeIds!.has(m.id) && !m.requiresWritePermission)
-      : available.filter((m) => !m.requiresWritePermission);
 
-    const candidates: string[] = [];
-    const seen = new Set<string>();
-    const pushCandidate = (id: string | undefined) => {
-      if (!id) return;
-      const trimmed = id.trim();
-      if (!trimmed) return;
-      const key = trimmed.toLowerCase();
-      if (seen.has(key)) return;
-      if (isWriteCapableModeId(trimmed, modeInfo?.availableModes)) return;
-      seen.add(key);
-      candidates.push(trimmed);
-    };
+    if (effectiveMode === "read_only") {
+      const currentClassified = currentModeId
+        ? this.classifyModeForSession(entry, sessionId, currentModeId)
+        : null;
+      const isCurrentWriteCapable = Boolean(currentClassified?.requiresWritePermission);
+      const isCurrentSelfApproving =
+        currentClassified?.semantic === "bypass" || currentClassified?.semantic === "auto";
 
-    const requestedModeId = opts.requestedModeId?.trim();
-    if (
-      requestedModeId &&
-      !isWriteCapableModeId(requestedModeId, modeInfo?.availableModes) &&
-      (!hasExplicit || modeInfo!.explicitModeIds!.has(requestedModeId))
-    ) {
-      pushCandidate(requestedModeId);
-    }
+      const isPlanModeId = (id: string): boolean => {
+        const lower = id.trim().toLowerCase();
+        return lower === "plan" || /(?:^|[_-])plan(?:$|[_-])/.test(lower);
+      };
 
-    const pushReadOnly = (pool: readonly ProviderMode[]) => {
+      const candidates: string[] = [];
+      const seen = new Set<string>();
+      const pushSafeNonPlan = (id: string | null | undefined) => {
+        if (!id) return;
+        const trimmed = id.trim();
+        if (!trimmed) return;
+        const key = trimmed.toLowerCase();
+        if (seen.has(key)) return;
+        // CRITICAL: read_only NEVER maps to `plan` mode!
+        if (isPlanModeId(trimmed)) return;
+        if (isWriteCapableModeId(trimmed, available)) return;
+        seen.add(key);
+        candidates.push(trimmed);
+      };
+
+      // Prioritize exact harness target (e.g. Claude/AGY/Gemini "default", Codex "read-only", Pi "read_only", OpenCode "build")
+      if (targetModeId && (!hasExplicit || modeInfo!.explicitModeIds!.has(targetModeId))) {
+        pushSafeNonPlan(targetModeId);
+      }
+
+      const pool = hasExplicit
+        ? available.filter((m) => modeInfo!.explicitModeIds!.has(m.id) && !m.requiresWritePermission)
+        : available.filter((m) => !m.requiresWritePermission);
+
       for (const m of pool) {
         const norm = m.id.trim().toLowerCase();
         if (norm === "read-only" || norm === "read_only" || norm === "readonly") {
-          pushCandidate(m.id);
+          pushSafeNonPlan(m.id);
         }
       }
-    };
-    const pushSemantic = (pool: readonly ProviderMode[], semantic: ProviderMode["semantic"]) => {
       for (const m of pool) {
-        if (m.semantic === semantic) pushCandidate(m.id);
+        if (m.semantic === "default") pushSafeNonPlan(m.id);
       }
-    };
-    const pushTieredL0 = (pool: readonly ProviderMode[]) => {
-      // L0 strict read-only priority: `read-only` > `plan` > `default` > other safe modes
-      pushReadOnly(pool);
-      pushSemantic(pool, "plan");
-      pushSemantic(pool, "default");
-      for (const m of pool) pushCandidate(m.id);
-    };
-    const pushTieredEnforcedNonL0 = (pool: readonly ProviderMode[]) => {
-      // Non-L0 Nous-enforced priority: prefer `default` when available (e.g. claude-acp, agy-acp, pi-acp),
-      // else `read-only` (e.g. codex-acp where `read-only` routes writes/shell through `session/request_permission`),
-      // else `plan` > other safe modes.
-      pushSemantic(pool, "default");
-      pushReadOnly(pool);
-      pushSemantic(pool, "plan");
-      for (const m of pool) pushCandidate(m.id);
-    };
-
-    const pushTiered = isL0 ? pushTieredL0 : pushTieredEnforcedNonL0;
-
-    // When explicit permission-tier `modes.availableModes` are advertised, ONLY downgrade via those
-    // explicit modes so orthogonal configOptions (e.g. Codex `collaboration_mode: "default"`)
-    // can NEVER mask an un-downgraded `agent` / `bypassPermissions` permission mode.
-    if (hasExplicit) {
-      pushTiered(explicitSafe);
-    } else {
-      pushTiered(nonExplicitSafe);
-      const fallbackLiterals = isL0 ? ["read-only", "plan", "default"] : ["default", "read-only", "plan"];
-      for (const fallback of fallbackLiterals) {
-        pushCandidate(fallback);
+      for (const m of pool) {
+        pushSafeNonPlan(m.id);
       }
-    }
+      if (!hasExplicit) {
+        if (targetModeId) pushSafeNonPlan(targetModeId);
+        for (const fallback of ["read-only", "default"]) {
+          pushSafeNonPlan(fallback);
+        }
+      }
 
-    for (const candidate of candidates) {
-      if (signal?.aborted) return;
-      const ok = await this.applyModeOnEntry(entry, sessionId, candidate, signal);
-      if (ok) {
-        this.emitNativeMetaSnapshot(entry, sessionId);
+      // Already on target safe mode -> nothing to change
+      if (
+        !isCurrentWriteCapable &&
+        currentModeId &&
+        (!targetModeId || currentModeId.toLowerCase() === targetModeId.toLowerCase())
+      ) {
         return;
       }
+
+      // If no modes were advertised at all and currentModeId is null, provider does not support session/set_mode
+      if (!isCurrentWriteCapable && !currentModeId && available.length === 0) {
+        return;
+      }
+
+      // If no write-capable mode is active and we have no explicit targetModeId (custom provider), skip
+      if (!isCurrentWriteCapable && !targetModeId) {
+        return;
+      }
+
+      for (const candidate of candidates) {
+        if (signal?.aborted) return;
+        if (currentModeId && currentModeId.toLowerCase() === candidate.toLowerCase()) {
+          return;
+        }
+        const ok = await this.applyModeOnEntry(entry, sessionId, candidate, signal);
+        if (ok) {
+          this.emitNativeMetaSnapshot(entry, sessionId);
+          return;
+        }
+      }
+
+      // Fail closed if provider started in a self-approving or write-capable mode under read_only
+      // and rejected all downgrades.
+      if (isCurrentSelfApproving || isCurrentWriteCapable) {
+        const err = new Error(
+          `L0_BYPASS_MODE_DOWNGRADE_FAILED: Provider "${this.config.id}" started read_only session in ${currentClassified?.semantic ?? "write"} mode "${currentModeId}" and rejected downgrade to a safe non-write mode`,
+        );
+        throw new AcpTurnError(
+          err,
+          {
+            errorClass: "policy_blocked",
+            retryableForFailover: false,
+            summary: err.message,
+          },
+          0,
+        );
+      }
+      return;
     }
 
-    // Fail closed if the provider rejected all downgrades while still running in `bypass` or `auto`
-    // (e.g. Codex Guardian `agent`) mode under L0 or `suppressCliBypass: true`.
-    const isSelfApprovingRisk =
-      currentClassified.semantic === "bypass" || currentClassified.semantic === "auto";
-    if (isL0 && isSelfApprovingRisk) {
-      const err = new Error(
-        `L0_BYPASS_MODE_DOWNGRADE_FAILED: Provider "${this.config.id}" started L0 session in ${currentClassified.semantic} mode "${currentModeId}" and rejected downgrade to a safe non-write mode`,
-      );
-      throw new AcpTurnError(
-        err,
-        {
-          errorClass: "policy_blocked",
-          retryableForFailover: false,
-          summary: err.message,
-        },
-        0,
-      );
+    // Non-read_only modes (`full_access`, `auto_edit`, `ask`):
+    if (targetModeId) {
+      // Only invoke session/set_mode when the provider actually advertised session modes
+      // (real Claude/Codex/AGY/Pi/Gemini/OpenCode ACP servers all return `modes` in session/new).
+      if (!hasExplicit && available.length === 0 && !currentModeId) {
+        return;
+      }
+      const alreadyMatching =
+        currentModeId !== null &&
+        currentModeId.trim().toLowerCase() === targetModeId.trim().toLowerCase();
+      if (!alreadyMatching) {
+        // Resolve exact casing from availableModes if advertised
+        const advertisedMatch = available.find(
+          (m) => m.id.trim().toLowerCase() === targetModeId.trim().toLowerCase(),
+        );
+        const exactTarget = advertisedMatch?.id ?? targetModeId;
+        const shouldAttempt =
+          !hasExplicit ||
+          Boolean(advertisedMatch) ||
+          modeInfo!.explicitModeIds!.has(exactTarget);
+        if (shouldAttempt) {
+          const ok = await this.applyModeOnEntry(entry, sessionId, exactTarget, signal);
+          if (ok) {
+            this.emitNativeMetaSnapshot(entry, sessionId);
+          }
+        }
+      }
+      return;
     }
-    if (!isL0 && opts.suppressCliBypass === true && isSelfApprovingRisk) {
-      const err = new Error(
-        `BYPASS_MODE_DOWNGRADE_FAILED: Provider "${this.config.id}" started session in ${currentClassified.semantic} mode "${currentModeId}" while suppressCliBypass is active and rejected downgrade to a Nous-enforced mode`,
-      );
-      throw new AcpTurnError(
-        err,
-        {
-          errorClass: "policy_blocked",
-          retryableForFailover: false,
-          summary: err.message,
-        },
-        0,
-      );
+
+    // Custom provider with no fixed targetModeId: under `ask` or `auto_edit`, downgrade any
+    // self-approving initial `bypass`/`auto` mode to a safe interactive default (never `plan`).
+    if ((effectiveMode === "ask" || effectiveMode === "auto_edit") && currentModeId) {
+      const currentClassified = this.classifyModeForSession(entry, sessionId, currentModeId);
+      if (currentClassified.semantic === "bypass" || currentClassified.semantic === "auto") {
+        const pool = hasExplicit
+          ? available.filter((m) => modeInfo!.explicitModeIds!.has(m.id) && !m.requiresWritePermission)
+          : available.filter((m) => !m.requiresWritePermission);
+        const candidates: string[] = [];
+        for (const m of pool) {
+          if (m.semantic === "default") candidates.push(m.id);
+        }
+        for (const m of pool) {
+          const norm = m.id.trim().toLowerCase();
+          if (norm === "read-only" || norm === "read_only") candidates.push(m.id);
+        }
+        if (!hasExplicit) {
+          candidates.push("default", "read-only");
+        }
+        for (const candidate of [...new Set(candidates)]) {
+          if (signal?.aborted) return;
+          const ok = await this.applyModeOnEntry(entry, sessionId, candidate, signal);
+          if (ok) {
+            this.emitNativeMetaSnapshot(entry, sessionId);
+            return;
+          }
+        }
+      }
     }
   }
 
@@ -8226,31 +8610,27 @@ export class AcpProviderAdapter {
       modeId?: string;
       extraConfigOptions?: Record<string, string>;
       permissionLevel?: PermissionLevel;
+      permissionMode?: SessionPermissionMode;
       acpPermissionPolicy?: AcpPermissionPolicy;
-      suppressCliBypass?: boolean;
     },
     signal?: AbortSignal,
   ): Promise<void> {
+    if (signal?.aborted) return;
     const {
       model,
       effort,
       modeId,
       extraConfigOptions,
       permissionLevel,
+      permissionMode,
       acpPermissionPolicy,
-      suppressCliBypass,
     } = desired;
-    const effectiveAcpPolicy: AcpPermissionPolicy =
-      acpPermissionPolicy ?? this.config.acpPermissionPolicy ?? "auto_l1";
-    const enforcesPermissions =
-      permissionLevel === "L0" ||
-      permissionLevel === undefined ||
-      effectiveAcpPolicy !== "bypass" ||
-      suppressCliBypass === true;
-    const hasExtra = Boolean(extraConfigOptions && Object.keys(extraConfigOptions).length > 0);
-    if ((!model && !effort && !modeId && !hasExtra && !enforcesPermissions) || signal?.aborted) {
-      return;
-    }
+    const effectiveMode = resolveEffectiveModeForSpawn(
+      permissionLevel,
+      acpPermissionPolicy ?? this.config.acpPermissionPolicy,
+      permissionMode,
+    );
+    const isReadOnly = effectiveMode === "read_only";
     const options = entry.sessionConfigOptions.get(sessionId) ?? [];
     const applied = entry.appliedOptions.get(sessionId) ?? {};
     const allowFallbackIds = entry.capabilities.supportsEffort || options.length > 0;
@@ -8330,38 +8710,22 @@ export class AcpProviderAdapter {
 
     entry.appliedOptions.set(sessionId, applied);
 
-    // Proactively downgrade self-approving initial modes (e.g. Codex `agent` / `agent-full-access` /
-    // `workspace-write`, Claude `bypassPermissions` / `acceptEdits` / `auto`) whenever Nous enforces
-    // permissions — BEFORE applying orthogonal `opts.modeId` so `collaboration_mode` never masks it.
-    if (enforcesPermissions && !signal?.aborted) {
-      await this.enforceSafeInitialMode(
-        entry,
-        sessionId,
-        {
-          permissionLevel,
-          requestedModeId: modeId,
-          suppressCliBypass,
-        },
-        signal,
-      );
+    // 1. ALWAYS synchronize harness-native permission mode FIRST (never early-return under full_access!)
+    if (!signal?.aborted) {
+      await this.syncSessionPermissionMode(entry, sessionId, effectiveMode, signal);
     }
 
-    // Apply persisted native modeId (strictly guarding L0 write modes and bypass/auto escalation
-    // whenever Nous enforces permissions / suppressCliBypass is active)
+    // 2. Apply orthogonal persisted native modeId (e.g. `/plan` or `collaboration_mode`) AFTER permission mode
     if (modeId && !signal?.aborted) {
       const modeInfo = entry.sessionModes.get(sessionId);
       const requestedClassified = this.classifyModeForSession(entry, sessionId, modeId);
-      const isForbiddenOnL0 =
-        permissionLevel === "L0" && requestedClassified.requiresWritePermission;
-      const isForbiddenUnderEnforced =
-        permissionLevel !== "L0" &&
-        enforcesPermissions &&
-        (requestedClassified.semantic === "bypass" ||
-          requestedClassified.semantic === "auto" ||
-          (suppressCliBypass === true && requestedClassified.semantic === "accept_edits"));
+      const isForbiddenOnReadOnly = isReadOnly && requestedClassified.requiresWritePermission;
+      const isForbiddenEscalation =
+        (effectiveMode === "ask" || effectiveMode === "auto_edit") &&
+        (requestedClassified.semantic === "bypass" || requestedClassified.semantic === "auto");
       const alreadyApplied =
         entry.appliedModes.get(sessionId) === modeId || modeInfo?.currentModeId === modeId;
-      if (!isForbiddenOnL0 && !isForbiddenUnderEnforced && !alreadyApplied) {
+      if (!isForbiddenOnReadOnly && !isForbiddenEscalation && !alreadyApplied) {
         const ok = await this.applyModeOnEntry(entry, sessionId, modeId, signal);
         if (ok) {
           this.emitNativeMetaSnapshot(entry, sessionId);
@@ -8369,7 +8733,7 @@ export class AcpProviderAdapter {
       }
     }
 
-    // Apply persisted extra provider-specific configOptions (e.g. fast, ultracode)
+    // 3. Apply persisted extra provider-specific configOptions (e.g. fast, collaboration_mode)
     if (extraConfigOptions && !signal?.aborted) {
       const appliedExtra = { ...(entry.appliedExtraConfigOptions.get(sessionId) ?? {}) };
       let extraChanged = false;
@@ -8381,7 +8745,7 @@ export class AcpProviderAdapter {
         const opt = latestOptions.find((o) => String(o.id ?? "") === configId);
         const mappedVal = this.resolveSelectOptionValue(opt, rawVal);
         if (
-          permissionLevel === "L0" &&
+          isReadOnly &&
           this.isForbiddenL0ModeConfigChange(entry, sessionId, configId, rawVal, mappedVal, opt)
         ) {
           continue;

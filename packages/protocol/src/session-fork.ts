@@ -8,6 +8,7 @@ import { McpServerConfigSchema } from "./knowledge.js";
 import {
   AcpPermissionPolicySchema,
   PermissionLevelSchema,
+  SessionPermissionModeSchema,
 } from "./policy.js";
 import { WorktreeRecordSchema } from "./workstream.js";
 
@@ -36,6 +37,7 @@ export const SessionForkRpcParamsSchema = z.object({
   currentTurn: z.number().int().nonnegative().optional(),
   systemPrompt: z.string().optional(),
   permissionLevel: PermissionLevelSchema.optional(),
+  permissionMode: SessionPermissionModeSchema.optional(),
   acpPermissionPolicy: AcpPermissionPolicySchema.optional(),
   useSandbox: z.boolean().default(false),
   allowedDomains: z.array(z.string()).default([]),

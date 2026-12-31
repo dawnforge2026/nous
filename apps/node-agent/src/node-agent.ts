@@ -136,6 +136,7 @@ import {
   PtyWriteParamsSchema,
   RepoListFilesParamsSchema,
   RepoReadFileParamsSchema,
+  resolveRpcPermissionMode,
   RunTurnParamsSchema,
   SessionCancelParamsSchema,
   SessionForkRpcParamsSchema,
@@ -201,10 +202,6 @@ import { validateBrowserUploadFiles } from "./browser-upload-guard.js";
 import { openFileExternally, readFilePreview } from "./file-preview.js";
 import { executeLocalHttpProxy } from "./http-proxy.js";
 import { loadOrCreateNodeIdentity, signNodeChallenge, type NodeIdentity } from "./identity.js";
-import {
-  assertPathNotInReadOnlyRoots,
-  evaluateReadOnlyRootsForAcpRequest,
-} from "./readonly-guard.js";
 import { ThinkingTimer } from "./thinking-timer.js";
 
 /** Current NodeAgent package/runtime version reported on `node.register` and `node.heartbeat`. */
@@ -226,7 +223,9 @@ export interface NodeAgentOptions {
   keyDir?: string;
   identity?: NodeIdentity;
   allowedRoots?: string[];
-  /** Optional profile-level read-only directories (reads allowed, writes/edits/worktree mutations hard-denied). */
+  /** Non-blocking workspace roots used for `git.discover_repos`, default PTY cwd, and capability probes. */
+  workspaceRoots?: string[];
+  /** @deprecated Legacy read-only directories kept optional for backward-compatible options. */
   readOnlyRoots?: string[];
   /** Optional extra sandbox allowlists merged when a turn explicitly enables useSandbox=true. */
   sandbox?: NodeSandboxAllowlistOptions;
@@ -689,10 +688,10 @@ export class NodeAgent {
   private readonly nativeRefToSessionId = new Map<string, string>();
   /** Tracks last known permission level per Hub session ID so `session.set_config_option` enforces L0 fail-closed. */
   private readonly sessionPermissionLevels = new Map<string, PermissionLevel>();
-  /** Tracks per-nativeSessionRef poolKey parameters (`additionalReadDirs`, `suppressCliBypass`) so `session.fork` reuses the exact warm worker pool. */
+  /** Tracks per-nativeSessionRef poolKey parameters (`additionalReadDirs`) so `session.fork` reuses the exact warm worker pool. */
   private readonly nativeRefPoolContext = new Map<
     string,
-    { additionalReadDirs?: string[]; suppressCliBypass: boolean }
+    { additionalReadDirs?: string[] }
   >();
   /** Providers that have already reported live native capabilities in this NodeAgent lifetime. */
   private readonly probedNativeProviders = new Set<string>();
@@ -720,6 +719,7 @@ export class NodeAgent {
   private readonly pendingApprovals = new Map<string, PendingApprovalEntry>();
   private readonly approvalGrants = new NodeApprovalGrantStore();
   private readonly allowedRoots: string[];
+  private readonly workspaceRoots: string[];
   private readonly readOnlyRoots: string[];
   private readonly sandboxPolicy: NodeSandboxAllowlistOptions;
   private readonly acpPermissionPolicy: AcpPermissionPolicy;
@@ -774,6 +774,16 @@ export class NodeAgent {
     this.enrollToken = opts.enrollToken?.trim() || undefined;
     this.profileRootDir = opts.profileRootDir;
     this.allowedRoots = opts.allowedRoots ?? [];
+    const explicitWorkspaceRoots = (opts.workspaceRoots ?? []).map((r) => r.trim()).filter(Boolean);
+    const explicitAllowedRoots = this.allowedRoots.map((r) => r.trim()).filter(Boolean);
+    this.workspaceRoots =
+      explicitWorkspaceRoots.length > 0
+        ? explicitWorkspaceRoots
+        : explicitAllowedRoots.length > 0
+          ? explicitAllowedRoots
+          : opts.profileRootDir?.trim()
+            ? [join(opts.profileRootDir.trim(), "workspaces")]
+            : [];
     this.readOnlyRoots = opts.readOnlyRoots ?? [];
     this.sandboxPolicy = {
       allowedDomains: [...(opts.sandbox?.allowedDomains ?? [])],
@@ -976,7 +986,7 @@ export class NodeAgent {
     this.bootPrewarmTriggered = true;
 
     const prewarmCwd =
-      this.allowedRoots.find((rootDir) => {
+      this.workspaceRoots.find((rootDir) => {
         try {
           return existsSync(rootDir);
         } catch {
@@ -999,8 +1009,7 @@ export class NodeAgent {
             cwd: prewarmCwd,
             neutralCwd: true,
             sandbox: null,
-            acpPermissionPolicy: "auto_l1",
-            suppressCliBypass: false,
+            permissionMode: "full_access",
             signal: this.shutdownAbort.signal,
           })
           .catch(() => false),
@@ -1171,7 +1180,14 @@ export class NodeAgent {
     this.probeInFlight = true;
 
     const run = (async () => {
-      const probeCwd = this.allowedRoots[0] ?? process.cwd();
+      const probeCwd =
+        this.workspaceRoots.find((rootDir) => {
+          try {
+            return existsSync(rootDir);
+          } catch {
+            return false;
+          }
+        }) ?? process.cwd();
       const entries = [...this.adapters.entries()];
       if (entries.length === 0) return;
 
@@ -2475,11 +2491,11 @@ export class NodeAgent {
           const isManagedWorktree = Boolean(parsed.worktreeId) && existsSync(join(parsed.cwd, ".git"));
           const effectiveAcpPolicy: AcpPermissionPolicy =
             parsed.acpPermissionPolicy ?? adapter.acpPermissionPolicy ?? this.acpPermissionPolicy;
-          // Suppress CLI-level permission bypass whenever Tier 1 Hard Denies (`readOnlyRoots` or
-          // `invariantGuards`) are active so every tool call is still evaluated via `session/request_permission`
-          // while `policy: "bypass"` continues to auto-allow all non-blocked L1/L2 actions.
-          const suppressCliBypass =
-            this.readOnlyRoots.length > 0 || (parsed.invariantGuards?.length ?? 0) > 0;
+          const effectivePermissionMode = resolveRpcPermissionMode({
+            permissionMode: parsed.permissionMode,
+            permissionLevel: parsed.permissionLevel,
+            acpPermissionPolicy: parsed.acpPermissionPolicy ?? adapter.acpPermissionPolicy,
+          });
           const mergedApprovalRules = mergeApprovalRulesConfig(
             this.approvalRules,
             parsed.approvalRules,
@@ -2701,10 +2717,11 @@ export class NodeAgent {
           }): Promise<ApprovalDecision> => {
             const verdict = evaluateAcpPermissionRequest({
               permissionLevel: parsed.permissionLevel,
+              permissionMode: parsed.permissionMode ?? (parsed.acpPermissionPolicy ? undefined : effectivePermissionMode),
               policy: effectiveAcpPolicy,
               req,
               cwd: parsed.cwd,
-              readOnlyRoots: this.readOnlyRoots,
+              profileRootDir: this.profileRootDir,
               customL2Patterns: this.l2CommandPatterns,
               approvalRules: mergedApprovalRules,
               invariantGuards: parsed.invariantGuards,
@@ -2828,7 +2845,6 @@ export class NodeAgent {
             ...(parsed.additionalReadDirs && parsed.additionalReadDirs.length > 0
               ? { additionalReadDirs: [...parsed.additionalReadDirs] }
               : {}),
-            suppressCliBypass,
           };
           const recordNativeRefContext = (ref: string | undefined) => {
             if (!ref || !ref.trim()) return;
@@ -2863,8 +2879,8 @@ export class NodeAgent {
               ...(parsed.extraConfigOptions ? { extraConfigOptions: parsed.extraConfigOptions } : {}),
               nativeSessionRef: parsed.nativeSessionRef,
               permissionLevel: parsed.permissionLevel,
+              permissionMode: effectivePermissionMode,
               acpPermissionPolicy: effectiveAcpPolicy,
-              suppressCliBypass,
               ...(parsed.additionalReadDirs && parsed.additionalReadDirs.length > 0
                 ? { additionalReadDirs: parsed.additionalReadDirs }
                 : {}),
@@ -2968,8 +2984,8 @@ export class NodeAgent {
                       : {}),
                     nativeSessionRef: nextNativeSessionRef,
                     permissionLevel: parsed.permissionLevel,
+                    permissionMode: effectivePermissionMode,
                     acpPermissionPolicy: effectiveAcpPolicy,
-                    suppressCliBypass,
                     ...(parsed.additionalReadDirs && parsed.additionalReadDirs.length > 0
                       ? { additionalReadDirs: parsed.additionalReadDirs }
                       : {}),
@@ -3085,11 +3101,11 @@ export class NodeAgent {
                   neutralCwd: !sandboxSpec,
                   sandbox: sandboxSpec,
                   permissionLevel: parsed.permissionLevel,
+                  permissionMode: effectivePermissionMode,
                   acpPermissionPolicy: effectiveAcpPolicy,
                   ...(parsed.additionalReadDirs && parsed.additionalReadDirs.length > 0
                     ? { additionalReadDirs: parsed.additionalReadDirs }
                     : {}),
-                  suppressCliBypass,
                   signal: this.shutdownAbort.signal,
                 })
                 .catch(() => undefined);
@@ -3240,6 +3256,11 @@ export class NodeAgent {
           }
           const effectiveAcpPolicy: AcpPermissionPolicy =
             parsed.acpPermissionPolicy ?? adapter.acpPermissionPolicy ?? this.acpPermissionPolicy;
+          const effectivePermissionMode = resolveRpcPermissionMode({
+            permissionMode: parsed.permissionMode,
+            permissionLevel: parsed.permissionLevel,
+            acpPermissionPolicy: parsed.acpPermissionPolicy ?? adapter.acpPermissionPolicy,
+          });
           const mergedMcpServers = mergeMcpServers(this.staticMcpServers, parsed.mcpServers);
           const rawForkParams =
             params && typeof params === "object" && !Array.isArray(params)
@@ -3257,14 +3278,6 @@ export class NodeAgent {
             rawAdditionalReadDirs && rawAdditionalReadDirs.length > 0
               ? rawAdditionalReadDirs
               : trackedPoolCtx?.additionalReadDirs;
-          const hasRawInvariantGuards =
-            Array.isArray(rawForkParams?.invariantGuards) &&
-            rawForkParams.invariantGuards.length > 0;
-          const effectiveSuppressCliBypass =
-            this.readOnlyRoots.length > 0 ||
-            hasRawInvariantGuards ||
-            rawForkParams?.suppressCliBypass === true ||
-            trackedPoolCtx?.suppressCliBypass === true;
           const forked = await adapter.forkSession({
             cwd: parsed.cwd,
             targetCwd: parsed.targetCwd,
@@ -3273,8 +3286,8 @@ export class NodeAgent {
             currentTurn: parsed.currentTurn,
             systemPrompt: parsed.systemPrompt,
             permissionLevel: parsed.permissionLevel,
+            permissionMode: effectivePermissionMode,
             acpPermissionPolicy: effectiveAcpPolicy,
-            suppressCliBypass: effectiveSuppressCliBypass,
             ...(effectiveAdditionalReadDirs && effectiveAdditionalReadDirs.length > 0
               ? { additionalReadDirs: effectiveAdditionalReadDirs }
               : {}),
@@ -3300,7 +3313,6 @@ export class NodeAgent {
               ...(effectiveAdditionalReadDirs && effectiveAdditionalReadDirs.length > 0
                 ? { additionalReadDirs: [...effectiveAdditionalReadDirs] }
                 : {}),
-              suppressCliBypass: effectiveSuppressCliBypass,
             });
           }
           replyOk(forked);
@@ -3405,13 +3417,11 @@ export class NodeAgent {
             !pending.denyAllowSession &&
             pending.riskTier !== "hard_l2" &&
             pending.matchedRule &&
-            (parsed.decision === "allow_session" || parsed.decision === "allow_tree")
+            parsed.decision === "allow_session"
           ) {
-            const scopeKind = parsed.decision === "allow_tree" ? "tree" : "lane";
+            const scopeKind = "lane";
             const scopeId =
-              scopeKind === "tree"
-                ? (parsed.rootSessionId ?? pending.rootSessionId ?? parsed.sessionId)
-                : (parsed.logicalLaneId ?? pending.logicalLaneId ?? parsed.sessionId);
+              parsed.logicalLaneId ?? pending.logicalLaneId ?? parsed.sessionId;
             this.approvalGrants.recordGrant({
               scopeKind,
               scopeId,
@@ -3431,27 +3441,6 @@ export class NodeAgent {
         case "host.exec": {
           const parsed = HostExecParamsSchema.parse(params);
           assertPathWithinAllowedRoots(parsed.cwd, this.allowedRoots);
-          if (this.readOnlyRoots.length > 0) {
-            const quoteForGuard = (tok: string) =>
-              /[\s"'`$\\;|&<>()]/.test(tok) ? `'${tok.replace(/'/g, `'\\''`)}'` : tok;
-            const syntheticCmd = [parsed.command, ...(parsed.args ?? [])]
-              .map(quoteForGuard)
-              .join(" ");
-            const roVerdict = evaluateReadOnlyRootsForAcpRequest({
-              cwd: parsed.cwd,
-              readOnlyRoots: this.readOnlyRoots,
-              req: {
-                title: "host.exec",
-                kind: "execute",
-                rawInput: { command: syntheticCmd },
-              },
-            });
-            if (roVerdict.blocked) {
-              throw new Error(
-                `READONLY_ROOT_FORBIDDEN: host.exec blocked by readOnlyRoots ("${roVerdict.matchedRoot}"): ${roVerdict.detail}`,
-              );
-            }
-          }
           const res = await hostExec({
             command: parsed.command,
             args: parsed.args,
@@ -3468,8 +3457,6 @@ export class NodeAgent {
           const parsed = WorktreeCreateParamsSchema.parse(params);
           assertPathWithinAllowedRoots(parsed.repoPath, this.allowedRoots);
           assertPathWithinAllowedRoots(parsed.worktreePath, this.allowedRoots);
-          assertPathNotInReadOnlyRoots(parsed.repoPath, this.readOnlyRoots);
-          assertPathNotInReadOnlyRoots(parsed.worktreePath, this.readOnlyRoots);
           const created = await createWorktree(parsed);
           replyOk(created);
           return;
@@ -3486,11 +3473,6 @@ export class NodeAgent {
             return;
           }
           assertPathWithinAllowedRoots(parsed.targetWorktreePath, this.allowedRoots);
-          assertPathNotInReadOnlyRoots(parsed.sourceWorktreePath, this.readOnlyRoots);
-          if (parsed.repoPath) {
-            assertPathNotInReadOnlyRoots(parsed.repoPath, this.readOnlyRoots);
-          }
-          assertPathNotInReadOnlyRoots(parsed.targetWorktreePath, this.readOnlyRoots);
           const cloned = await cloneWorktreeCow({
             repoPath: parsed.repoPath,
             sourceWorktreePath: parsed.sourceWorktreePath,
@@ -3536,8 +3518,6 @@ export class NodeAgent {
           const parsed = WorktreeRemoveParamsSchema.parse(params);
           assertPathWithinAllowedRoots(parsed.repoPath, this.allowedRoots);
           assertPathWithinAllowedRoots(parsed.worktreePath, this.allowedRoots);
-          assertPathNotInReadOnlyRoots(parsed.repoPath, this.readOnlyRoots);
-          assertPathNotInReadOnlyRoots(parsed.worktreePath, this.readOnlyRoots);
           await Promise.allSettled(
             [...this.adapters.values()].map((adapter) =>
               adapter.evictIdleWorkersForPath(parsed.worktreePath),
@@ -3609,12 +3589,6 @@ export class NodeAgent {
         case "worktree.stage": {
           const parsed = WorktreeStageParamsSchema.parse(params);
           assertPathWithinAllowedRoots(parsed.worktreePath, this.allowedRoots);
-          try {
-            assertPathNotInReadOnlyRoots(parsed.worktreePath, this.readOnlyRoots);
-          } catch (err) {
-            const detail = err instanceof Error ? err.message : String(err);
-            throw new Error(`READ_ONLY_ROOT: ${detail}`);
-          }
           const result = await stageOrUnstageWorktreeFiles({
             worktreePath: parsed.worktreePath,
             paths: parsed.paths,
@@ -3627,12 +3601,6 @@ export class NodeAgent {
         case "worktree.commit": {
           const parsed = WorktreeCommitParamsSchema.parse(params);
           assertPathWithinAllowedRoots(parsed.worktreePath, this.allowedRoots);
-          try {
-            assertPathNotInReadOnlyRoots(parsed.worktreePath, this.readOnlyRoots);
-          } catch (err) {
-            const detail = err instanceof Error ? err.message : String(err);
-            throw new Error(`READ_ONLY_ROOT: ${detail}`);
-          }
           const result = await commitWorktree({
             worktreePath: parsed.worktreePath,
             message: parsed.message,
@@ -3645,12 +3613,6 @@ export class NodeAgent {
         case "worktree.discard": {
           const parsed = WorktreeDiscardParamsSchema.parse(params);
           assertPathWithinAllowedRoots(parsed.worktreePath, this.allowedRoots);
-          try {
-            assertPathNotInReadOnlyRoots(parsed.worktreePath, this.readOnlyRoots);
-          } catch (err) {
-            const detail = err instanceof Error ? err.message : String(err);
-            throw new Error(`READ_ONLY_ROOT: ${detail}`);
-          }
           const result = await discardWorktreeFiles({
             worktreePath: parsed.worktreePath,
             paths: parsed.paths,
@@ -3663,12 +3625,6 @@ export class NodeAgent {
         case "worktree.checkout": {
           const parsed = WorktreeCheckoutParamsSchema.parse(params);
           assertPathWithinAllowedRoots(parsed.worktreePath, this.allowedRoots);
-          try {
-            assertPathNotInReadOnlyRoots(parsed.worktreePath, this.readOnlyRoots);
-          } catch (err) {
-            const detail = err instanceof Error ? err.message : String(err);
-            throw new Error(`READ_ONLY_ROOT: ${detail}`);
-          }
           const result = await checkoutBranch({
             worktreePath: parsed.worktreePath,
             branch: parsed.branch,
@@ -3682,12 +3638,6 @@ export class NodeAgent {
         case "worktree.push": {
           const parsed = WorktreePushParamsSchema.parse(params);
           assertPathWithinAllowedRoots(parsed.worktreePath, this.allowedRoots);
-          try {
-            assertPathNotInReadOnlyRoots(parsed.worktreePath, this.readOnlyRoots);
-          } catch (err) {
-            const detail = err instanceof Error ? err.message : String(err);
-            throw new Error(`READ_ONLY_ROOT: ${detail}`);
-          }
           const result = await pushWorktree({
             worktreePath: parsed.worktreePath,
             remote: parsed.remote,
@@ -3721,13 +3671,6 @@ export class NodeAgent {
           const parsed = WorktreePoolWarmupParamsSchema.parse(params);
           assertPathWithinAllowedRoots(parsed.repoPath, this.allowedRoots);
           assertPathWithinAllowedRoots(parsed.poolRoot, this.allowedRoots);
-          try {
-            assertPathNotInReadOnlyRoots(parsed.repoPath, this.readOnlyRoots);
-            assertPathNotInReadOnlyRoots(parsed.poolRoot, this.readOnlyRoots);
-          } catch (err) {
-            const detail = err instanceof Error ? err.message : String(err);
-            throw new Error(`READ_ONLY_ROOT: ${detail}`);
-          }
           const result = await warmupWorktreePool(parsed);
           replyOk(result);
           return;
@@ -3737,13 +3680,6 @@ export class NodeAgent {
           const parsed = WorktreePoolAcquireParamsSchema.parse(params);
           assertPathWithinAllowedRoots(parsed.repoPath, this.allowedRoots);
           assertPathWithinAllowedRoots(parsed.poolRoot, this.allowedRoots);
-          try {
-            assertPathNotInReadOnlyRoots(parsed.repoPath, this.readOnlyRoots);
-            assertPathNotInReadOnlyRoots(parsed.poolRoot, this.readOnlyRoots);
-          } catch (err) {
-            const detail = err instanceof Error ? err.message : String(err);
-            throw new Error(`READ_ONLY_ROOT: ${detail}`);
-          }
           const result = await acquirePooledWorktree(parsed);
           replyOk(result);
           return;
@@ -3755,16 +3691,6 @@ export class NodeAgent {
           assertPathWithinAllowedRoots(parsed.poolRoot, this.allowedRoots);
           if (isAbsolute(parsed.slotIdOrPath)) {
             assertPathWithinAllowedRoots(parsed.slotIdOrPath, this.allowedRoots);
-          }
-          try {
-            assertPathNotInReadOnlyRoots(parsed.repoPath, this.readOnlyRoots);
-            assertPathNotInReadOnlyRoots(parsed.poolRoot, this.readOnlyRoots);
-            if (isAbsolute(parsed.slotIdOrPath)) {
-              assertPathNotInReadOnlyRoots(parsed.slotIdOrPath, this.readOnlyRoots);
-            }
-          } catch (err) {
-            const detail = err instanceof Error ? err.message : String(err);
-            throw new Error(`READ_ONLY_ROOT: ${detail}`);
           }
           const targetSlotPath = isAbsolute(parsed.slotIdOrPath)
             ? parsed.slotIdOrPath
@@ -3781,7 +3707,7 @@ export class NodeAgent {
 
         case "git.discover_repos": {
           const parsed = GitDiscoverReposParamsSchema.parse(params ?? {});
-          const repos = await discoverGitRepos(this.allowedRoots, parsed.maxDepth);
+          const repos = await discoverGitRepos(this.workspaceRoots, parsed.maxDepth);
           replyOk({ repos });
           return;
         }
@@ -3826,6 +3752,7 @@ export class NodeAgent {
           const preview = readFilePreview(params, {
             allowedRoots: this.allowedRoots,
             browserProfilesDir: this.browserProfilesDir,
+            profileRootDir: this.profileRootDir,
           });
           replyOk(preview);
           return;
@@ -3835,6 +3762,7 @@ export class NodeAgent {
           const opened = await openFileExternally(params, {
             allowedRoots: this.allowedRoots,
             browserProfilesDir: this.browserProfilesDir,
+            profileRootDir: this.profileRootDir,
           });
           replyOk(opened);
           return;
@@ -3873,7 +3801,6 @@ export class NodeAgent {
         case "worktree.restore": {
           const parsed = WorktreeRestoreParamsSchema.parse(params);
           assertPathWithinAllowedRoots(parsed.worktreePath, this.allowedRoots);
-          assertPathNotInReadOnlyRoots(parsed.worktreePath, this.readOnlyRoots);
           const res = await restoreCheckpoint(parsed.worktreePath, parsed.refName);
           let prunedCheckpoints = 0;
           if (parsed.sessionId && parsed.pruneAfterTurn !== undefined) {
@@ -3944,7 +3871,7 @@ export class NodeAgent {
             backend: this.pty ? "herdr" : "builtin",
             herdrAvailable: Boolean(this.pty),
             defaultShell: getDefaultPtyShell(),
-            defaultCwd: getDefaultPtyCwd(this.allowedRoots),
+            defaultCwd: getDefaultPtyCwd(this.workspaceRoots),
             terminals: [...builtinList, ...herdrList],
           });
           return;
@@ -3952,7 +3879,7 @@ export class NodeAgent {
 
         case "pty.run": {
           const parsed = PtyRunParamsSchema.parse(params);
-          const cwd = parsed.cwd?.trim() || getDefaultPtyCwd(this.allowedRoots);
+          const cwd = parsed.cwd?.trim() || getDefaultPtyCwd(this.workspaceRoots);
           assertPathWithinAllowedRoots(cwd, this.allowedRoots);
           const command =
             parsed.command && parsed.command.length > 0 ? parsed.command : getDefaultPtyShell();
@@ -4062,7 +3989,7 @@ export class NodeAgent {
               existsInHerdr = existing.some((t) => (t.name ?? t.address) === parsed.name);
             }
             if (!existsInHerdr) {
-              const cwd = parsed.cwd?.trim() || getDefaultPtyCwd(this.allowedRoots);
+              const cwd = parsed.cwd?.trim() || getDefaultPtyCwd(this.workspaceRoots);
               assertPathWithinAllowedRoots(cwd, this.allowedRoots);
               this.interactivePty.start({
                 name: parsed.name,
@@ -4205,6 +4132,7 @@ export class NodeAgent {
                     files: validateBrowserUploadFiles(parsed.files, {
                       allowedRoots: this.allowedRoots,
                       browserProfilesDir: this.browserProfilesDir,
+                      profileRootDir: this.profileRootDir,
                     }),
                   }
                 : parsed;

@@ -6,6 +6,7 @@ import type {
   McpServerConfig,
   PermissionLevel,
   SessionForkStrategy,
+  SessionPermissionMode,
 } from "@nous/protocol";
 
 export interface AcpForkSessionOptions {
@@ -16,9 +17,8 @@ export interface AcpForkSessionOptions {
   currentTurn?: number;
   systemPrompt?: string;
   permissionLevel?: PermissionLevel;
+  permissionMode?: SessionPermissionMode;
   acpPermissionPolicy?: AcpPermissionPolicy;
-  /** When true, suppresses CLI-level permission bypass flags even when `acpPermissionPolicy === "bypass"`. */
-  suppressCliBypass?: boolean;
   additionalReadDirs?: string[];
   sandbox?: SandboxSpec | null;
   mcpServers?: McpServerConfig[];

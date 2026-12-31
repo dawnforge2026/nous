@@ -36,6 +36,7 @@ export interface SessionForkServiceDeps {
   getSession(sessionId: string): SessionRecord | null;
   getSessionEffectivePermission(sessionId: string): PermissionLevel;
   getWorkstream(id: string): WorkstreamRecord | null;
+  isNonOwnerLockedSession?(sessionId: string): boolean;
   isReadOnlyOrNonOwnerSession(sessionId: string): boolean;
 }
 
@@ -164,12 +165,19 @@ export class SessionForkService {
               )
             : source.contextWindowTokens;
 
-      // Monotonic privilege preservation: never escalate L0 -> L1 or expand frozen tool groups
+      // Monotonic privilege preservation: never escalate L0 -> L1 or unlock non-owner guest lock
+      const sourceNonOwnerLocked =
+        source.ownerLockedReadonly ||
+        Boolean(this.deps.isNonOwnerLockedSession?.(source.id));
       const sourcePerm = this.deps.getSessionEffectivePermission(source.id);
       const sourceIsL0 =
+        sourceNonOwnerLocked ||
         bot.permissionPolicy === "L0" ||
         sourcePerm === "L0" ||
         this.deps.isReadOnlyOrNonOwnerSession(source.id);
+      const inheritedPermissionMode = sourceNonOwnerLocked
+        ? "read_only"
+        : (source.permissionMode ?? (sourceIsL0 ? "read_only" : null));
 
       const botToolGroups = this.deps.computeEffectiveToolGroups(bot);
       const botGroupSet = new Set<McpToolGroup>(botToolGroups);
@@ -184,7 +192,7 @@ export class SessionForkService {
             )
           : ["core"];
 
-      const inheritedSourceTag = sourceIsL0
+      const inheritedSourceTag = sourceNonOwnerLocked
         ? source.source && NON_OWNER_SOURCE_RE.test(source.source)
           ? source.source
           : "fork:external_l0"
@@ -464,6 +472,7 @@ export class SessionForkService {
             native_session_ref, generation, status,
             turn_count, step_count, total_input_tokens, total_cached_tokens, total_output_tokens,
             continuity_brief, rolled_over_to, latest_plan_json, effective_tool_groups_json,
+            permission_mode, owner_locked_readonly,
             forked_from_session_id, forked_at_turn, first_user_preview, last_message_preview,
             archived, pinned, created_at, updated_at
           ) VALUES (
@@ -475,6 +484,7 @@ export class SessionForkService {
             ?, 1, 'idle',
             ?, ?, ?, ?, ?,
             ?, NULL, ?, ?,
+            ?, ?,
             ?, ?, ?, ?,
             0, 0, ?, ?
           )`,
@@ -513,6 +523,8 @@ export class SessionForkService {
           continuityBrief,
           restoredPlan ? JSON.stringify(restoredPlan) : null,
           JSON.stringify(normalizedToolGroups),
+          inheritedPermissionMode,
+          sourceNonOwnerLocked ? 1 : 0,
           source.id,
           effectiveTurn,
           firstUserPreview,

@@ -176,13 +176,12 @@ describe("@nous/node-agent Pre-Warmed Worktree Pool E2E (Hub <-> NodeAgent <-> G
       }),
     ).rejects.toThrow(/PATH_OUTSIDE_ALLOWED_ROOTS/);
 
-    // 5. readOnlyRoots rejected with 403 on Hub REST
+    // 5. Legacy readOnlyRoots no longer blocks worktree pool warmup (removed in PR 1)
     const roRes = await fetch(`${info.baseUrl}/api/v1/worktrees/pool/warmup`, {
       method: "POST",
       headers,
       body: JSON.stringify({ repoPath, poolRoot: roPool, slots: 1 }),
     });
-    expect(roRes.status).toBe(403);
-    expect(((await roRes.json()) as { error: string }).error).toBe("READ_ONLY_ROOT");
+    expect(roRes.status).toBe(200);
   }, 30_000);
 });

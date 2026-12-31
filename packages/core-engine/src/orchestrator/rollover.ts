@@ -30,6 +30,7 @@ export interface RolloverServiceDeps {
   getBot(botId: string): BotRecord | null;
   getSession(sessionId: string): SessionRecord | null;
   getWorkstream(id: string): WorkstreamRecord | null;
+  isNonOwnerLockedSession?(sessionId: string): boolean;
   listSessionEvents(sessionId: string, limitOrOpts?: number | ListSessionEventsOptions, beforeSeqArg?: number): DurableEventBroadcast[];
   maybeAutoEvolveTitleInTx?(params: {
     session: SessionRecord;
@@ -287,6 +288,13 @@ export class RolloverService {
             )
           : ["core"];
 
+    const nextOwnerLocked =
+      initialSess.ownerLockedReadonly ||
+      Boolean(this.deps.isNonOwnerLockedSession?.(initialSess.id));
+    const nextPermissionMode = nextOwnerLocked
+      ? "read_only"
+      : (initialSess.permissionMode ?? null);
+
     this.ctx.coreDb.db
       .prepare(
         `INSERT INTO sessions (
@@ -295,9 +303,10 @@ export class RolloverService {
           worktree_id, worktree_path, branch_name,
           provider, model, effort, context_window_tokens, peak_context_tokens,
           continuity_brief, latest_plan_json, effective_tool_groups_json, current_mode_id, extra_config_options_json,
+          permission_mode, owner_locked_readonly,
           queue_paused, queue_pause_reason,
           created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         nextSessionId,
@@ -330,6 +339,8 @@ export class RolloverService {
         initialSess.extraConfigOptions && Object.keys(initialSess.extraConfigOptions).length > 0
           ? JSON.stringify(initialSess.extraConfigOptions)
           : null,
+        nextPermissionMode,
+        nextOwnerLocked ? 1 : 0,
         initialSess.queuePaused ? 1 : 0,
         initialSess.queuePauseReason ?? null,
         now,

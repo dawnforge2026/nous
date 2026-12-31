@@ -551,49 +551,9 @@ export class WorkstreamService implements WorkstreamServiceFacade {
     if (node.allowedRoots.length > 0) {
       return { allowed: isUnderRemoteRoot(node.platform, cwd, node.allowedRoots) };
     }
-    // Fail-closed when allowedRoots is empty: never allow arbitrary filesystem reads.
-    // Permit only paths under a registered project repoPath, registered non-cleaned worktree,
-    // or active session worktreePath/cwd on this node — and return the matched base roots so
-    // NodeAgent / repo-files enforces canonical realpathSync containment against symlink escapes.
-    const knownRoots: string[] = [];
-    for (const project of this.ctx.orchestrator.listProjects()) {
-      if (project.nodeId === node.id && project.repoPath.trim()) {
-        knownRoots.push(project.repoPath);
-      }
-    }
-    for (const wt of this.ctx.orchestrator.listWorktrees()) {
-      if (wt.nodeId === node.id && wt.status !== "cleaned" && wt.worktreePath.trim()) {
-        knownRoots.push(wt.worktreePath);
-      }
-    }
-    for (const sess of this.ctx.orchestrator.listSessions()) {
-      if (sess.nodeId !== node.id || sess.archived || sess.status === "closed") continue;
-      if (sess.worktreePath?.trim()) {
-        knownRoots.push(sess.worktreePath);
-      }
-      const lastCwd = this.ctx.sessionLastCwd.get(sess.id);
-      if (lastCwd?.trim()) {
-        knownRoots.push(lastCwd);
-      }
-    }
-    if (knownRoots.length === 0) {
-      return { allowed: false };
-    }
-    const matchedRoots: string[] = [];
-    const seen = new Set<string>();
-    for (const root of knownRoots) {
-      if (!isUnderRemoteRoot(node.platform, cwd, [root])) continue;
-      const norm = normalizeRemotePath(node.platform, root);
-      const dedupeKey = node.platform === "win32" ? norm.toLowerCase() : norm;
-      if (norm && !seen.has(dedupeKey)) {
-        seen.add(dedupeKey);
-        matchedRoots.push(norm);
-      }
-    }
-    if (matchedRoots.length === 0) {
-      return { allowed: false };
-    }
-    return { allowed: true, baseRoots: matchedRoots };
+    // Unified semantics: empty node.allowedRoots (`[]`) means unrestricted full filesystem access
+    // (sensitive path denylist & `isSensitiveRepoFile` remain strictly enforced on the Node).
+    return { allowed: true };
   }
 
   public async probeWorktreeHealth(wt: WorktreeRecord): Promise<WorkstreamWorktreeHealth> {

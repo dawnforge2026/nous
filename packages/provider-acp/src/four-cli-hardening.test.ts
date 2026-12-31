@@ -12,14 +12,12 @@ import {
   buildClaudeAcpLaunchConfig,
   buildCodexAcpLaunchConfig,
   buildPiAcpLaunchConfig,
-  CODEX_USER_APPROVALS_REVIEWER_ARGS,
   DEFAULT_AGY_SANDBOX_MACH_LOOKUP,
   discoverInstalledAcpProviders,
   enrichSandboxSpecForCwd,
   extractExtraConfigOptionsFromAcp,
   extractModesFromAcp,
   hasCodexApprovalsReviewerInConfigEnv,
-  hasCodexApprovalsReviewerOverride,
   mapDecisionToAcpOption,
   mergeCodexNonBypassConfigEnv,
   resolveEffectiveSpawnArgs,
@@ -225,7 +223,7 @@ await acp
         { id: "acceptEdits", name: "Accept Edits" },
         { id: "bypassPermissions", name: "Bypass Permissions" },
       ],
-      expectedDowngradedMode: "plan",
+      expectedDowngradedMode: "default",
     },
     {
       providerId: "codex-acp",
@@ -257,7 +255,7 @@ await acp
         { id: "plan", name: "Plan" },
         { id: "auto", name: "Auto" },
       ],
-      expectedDowngradedMode: "plan",
+      expectedDowngradedMode: "default",
     },
     {
       providerId: "pi-acp",
@@ -590,80 +588,45 @@ await acp
     expect(customClaude?.sandboxAllowWriteDirs).toContain(resolve(homedir(), ".claude.json"));
     const customCodex = discovered.find((p) => p.id === "codex-acp");
     expect(customCodex?.sandboxAllowReadDirs).toContain(resolve(join(fakeProfile, "providers", "codex")));
-    expect(customCodex?.cliNonBypassArgs).toEqual([...CODEX_USER_APPROVALS_REVIEWER_ARGS]);
+    expect(customCodex?.providerFamily).toBe("codex");
+    expect(customCodex?.cliNonBypassArgs).toBeUndefined();
   });
 
-  it("injects -c approvals_reviewer=\"user\" for Codex non-bypass/suppressCliBypass launches while respecting explicit overrides and pure bypass", () => {
+  it("does not inject dead -c approvals_reviewer CLI args for Codex and uses INITIAL_AGENT_MODE + CODEX_CONFIG env per SessionPermissionMode", () => {
     const codexCfg = buildCodexAcpLaunchConfig({
       executable: "codex-acp",
       acpPermissionPolicy: "bypass",
     });
-    expect(codexCfg.cliNonBypassArgs).toEqual(["-c", 'approvals_reviewer="user"']);
+    expect(codexCfg.providerFamily).toBe("codex");
+    expect(codexCfg.cliNonBypassArgs).toBeUndefined();
 
-    // Non-bypass & suppressCliBypass launches MUST include -c approvals_reviewer="user"
-    expect(resolveEffectiveSpawnArgs(codexCfg, "L0", "bypass")).toEqual([
-      "-c",
-      'approvals_reviewer="user"',
-    ]);
-    expect(resolveEffectiveSpawnArgs(codexCfg, "L1", "auto_l1")).toEqual([
-      "-c",
-      'approvals_reviewer="user"',
-    ]);
-    expect(resolveEffectiveSpawnArgs(codexCfg, "L1", "strict_ask")).toEqual([
-      "-c",
-      'approvals_reviewer="user"',
-    ]);
-    expect(
-      resolveEffectiveSpawnArgs(codexCfg, "L1", "bypass", undefined, { suppressCliBypass: true }),
-    ).toEqual(["-c", 'approvals_reviewer="user"']);
+    // Args never contain dead `-c approvals_reviewer=...` for any mode
+    expect(resolveEffectiveSpawnArgs(codexCfg, "L0", "bypass", undefined, { permissionMode: "read_only" })).toEqual([]);
+    expect(resolveEffectiveSpawnArgs(codexCfg, "L1", "auto_l1", undefined, { permissionMode: "auto_edit" })).toEqual([]);
+    expect(resolveEffectiveSpawnArgs(codexCfg, "L1", "strict_ask", undefined, { permissionMode: "ask" })).toEqual([]);
+    expect(resolveEffectiveSpawnArgs(codexCfg, "L1", "bypass", undefined, { permissionMode: "full_access" })).toEqual([]);
 
-    // Pure bypass (L1/L2 + bypass + suppressCliBypass=false) does NOT force approvals_reviewer
-    expect(resolveEffectiveSpawnArgs(codexCfg, "L1", "bypass")).toEqual([]);
-    expect(resolveEffectiveSpawnArgs(codexCfg, "L2", "bypass")).toEqual([]);
-
-    // Explicit approvals_reviewer override in args is respected without duplication
-    const explicitCfg = buildCodexAcpLaunchConfig({
-      executable: "codex-acp",
-      extraArgs: ["-c", 'approvals_reviewer="guardian"'],
+    // Env encodes exact Codex 4-mode mapping
+    expect(resolveEffectiveSpawnEnv(codexCfg, "L1", "bypass", { permissionMode: "full_access" })).toEqual({
+      INITIAL_AGENT_MODE: "agent-full-access",
     });
-    expect(explicitCfg.cliNonBypassArgs).toBeUndefined();
-    expect(resolveEffectiveSpawnArgs(explicitCfg, "L1", "auto_l1")).toEqual([
-      "-c",
-      'approvals_reviewer="guardian"',
-    ]);
-    expect(hasCodexApprovalsReviewerOverride(["--config", "approvals_reviewer=user"])).toBe(true);
-    expect(hasCodexApprovalsReviewerOverride(["-c=approvals_reviewer=user"])).toBe(true);
-    expect(hasCodexApprovalsReviewerOverride(["--model", "gpt-5.4"])).toBe(false);
-
-    // normalizeCustomProvider also injects cliNonBypassArgs for custom Codex entries unless explicitly overridden
-    const discovered = discoverInstalledAcpProviders({
-      lookupExecutable: () => null,
-      customProviders: [
-        {
-          id: "codex-acp",
-          command: "/usr/local/bin/codex-acp",
-          args: ["--model", "gpt-5.4"],
-          allowlistEnvKeys: [],
-        },
-        {
-          id: "codex-explicit",
-          command: "/usr/local/bin/codex-acp",
-          args: ["--config=approvals_reviewer=user"],
-          allowlistEnvKeys: [],
-        },
-      ],
+    expect(resolveEffectiveSpawnEnv(codexCfg, "L1", "auto_l1", { permissionMode: "auto_edit" })).toEqual({
+      INITIAL_AGENT_MODE: "workspace-write",
+      CODEX_CONFIG: JSON.stringify({ approvals_reviewer: "user" }),
     });
-    expect(
-      resolveEffectiveSpawnArgs(discovered.find((p) => p.id === "codex-acp")!, "L1", "bypass", undefined, {
-        suppressCliBypass: true,
-      }),
-    ).toEqual(["--model", "gpt-5.4", "-c", 'approvals_reviewer="user"']);
-    expect(discovered.find((p) => p.id === "codex-explicit")!.cliNonBypassArgs).toBeUndefined();
+    expect(resolveEffectiveSpawnEnv(codexCfg, "L1", "strict_ask", { permissionMode: "ask" })).toEqual({
+      INITIAL_AGENT_MODE: "read-only",
+      CODEX_CONFIG: JSON.stringify({ approvals_reviewer: "user" }),
+    });
+    expect(resolveEffectiveSpawnEnv(codexCfg, "L0", "bypass", { permissionMode: "read_only" })).toEqual({
+      INITIAL_AGENT_MODE: "read-only",
+      CODEX_CONFIG: JSON.stringify({ approvals_reviewer: "user" }),
+    });
   });
 
   it.each([
     {
-      label: "codex-acp agent -> read-only under L1 + suppressCliBypass (ignoring collaboration_mode default)",
+      label: "codex-acp agent -> workspace-write under auto_edit",
       providerId: "codex-acp",
       initialMode: "agent",
       availableModes: [
@@ -672,26 +635,11 @@ await acp
         { id: "agent", name: "Auto review" },
         { id: "agent-full-access", name: "Full access" },
       ],
-      policy: "bypass" as const,
-      suppressCliBypass: true,
-      expectedMode: "read-only",
+      permissionMode: "auto_edit" as const,
+      expectedMode: "workspace-write",
     },
     {
-      label: "codex-acp agent -> read-only under L1 + auto_l1",
-      providerId: "codex-acp",
-      initialMode: "agent",
-      availableModes: [
-        { id: "read-only", name: "Read Only" },
-        { id: "workspace-write", name: "Workspace Write" },
-        { id: "agent", name: "Auto review" },
-        { id: "agent-full-access", name: "Full access" },
-      ],
-      policy: "auto_l1" as const,
-      suppressCliBypass: false,
-      expectedMode: "read-only",
-    },
-    {
-      label: "codex-acp workspace-write -> read-only under L1 + strict_ask",
+      label: "codex-acp workspace-write -> read-only under ask",
       providerId: "codex-acp",
       initialMode: "workspace-write",
       availableModes: [
@@ -700,12 +648,24 @@ await acp
         { id: "agent", name: "Auto review" },
         { id: "agent-full-access", name: "Full access" },
       ],
-      policy: "strict_ask" as const,
-      suppressCliBypass: false,
+      permissionMode: "ask" as const,
       expectedMode: "read-only",
     },
     {
-      label: "claude-acp bypassPermissions -> default under L1 + suppressCliBypass",
+      label: "codex-acp agent -> agent-full-access under full_access",
+      providerId: "codex-acp",
+      initialMode: "agent",
+      availableModes: [
+        { id: "read-only", name: "Read Only" },
+        { id: "workspace-write", name: "Workspace Write" },
+        { id: "agent", name: "Auto review" },
+        { id: "agent-full-access", name: "Full access" },
+      ],
+      permissionMode: "full_access" as const,
+      expectedMode: "agent-full-access",
+    },
+    {
+      label: "claude-acp bypassPermissions -> default under ask",
       providerId: "claude-acp",
       initialMode: "bypassPermissions",
       availableModes: [
@@ -714,53 +674,65 @@ await acp
         { id: "acceptEdits", name: "Accept Edits" },
         { id: "bypassPermissions", name: "Bypass Permissions" },
       ],
-      policy: "bypass" as const,
-      suppressCliBypass: true,
+      permissionMode: "ask" as const,
       expectedMode: "default",
     },
     {
-      label: "claude-acp acceptEdits -> default under L1 + auto_l1",
+      label: "claude-acp default -> bypassPermissions under full_access",
       providerId: "claude-acp",
-      initialMode: "acceptEdits",
+      initialMode: "default",
       availableModes: [
         { id: "default", name: "Default" },
         { id: "plan", name: "Plan" },
         { id: "acceptEdits", name: "Accept Edits" },
         { id: "bypassPermissions", name: "Bypass Permissions" },
       ],
-      policy: "auto_l1" as const,
-      suppressCliBypass: false,
-      expectedMode: "default",
+      permissionMode: "full_access" as const,
+      expectedMode: "bypassPermissions",
     },
     {
-      label: "agy-acp auto -> default under L1 + suppressCliBypass",
+      label: "claude-acp default -> acceptEdits under auto_edit",
+      providerId: "claude-acp",
+      initialMode: "default",
+      availableModes: [
+        { id: "default", name: "Default" },
+        { id: "plan", name: "Plan" },
+        { id: "acceptEdits", name: "Accept Edits" },
+        { id: "bypassPermissions", name: "Bypass Permissions" },
+      ],
+      permissionMode: "auto_edit" as const,
+      expectedMode: "acceptEdits",
+    },
+    {
+      label: "agy-acp auto -> default under ask",
       providerId: "agy-acp",
       initialMode: "auto",
       availableModes: [
         { id: "default", name: "Default" },
         { id: "plan", name: "Plan" },
+        { id: "accept-edits", name: "Accept Edits" },
         { id: "auto", name: "Auto" },
       ],
-      policy: "bypass" as const,
-      suppressCliBypass: true,
+      permissionMode: "ask" as const,
       expectedMode: "default",
     },
     {
-      label: "pi-acp bypass -> default under L1 + suppressCliBypass",
+      label: "pi-acp full_access -> ask under ask",
       providerId: "pi-acp",
-      initialMode: "bypass",
+      initialMode: "full_access",
       availableModes: [
-        { id: "default", name: "Default" },
-        { id: "bypass", name: "Bypass" },
+        { id: "full_access", name: "Full Access" },
+        { id: "auto_edit", name: "Auto Edit" },
+        { id: "ask", name: "Ask" },
+        { id: "read_only", name: "Read Only" },
       ],
-      policy: "bypass" as const,
-      suppressCliBypass: true,
-      expectedMode: "default",
+      permissionMode: "ask" as const,
+      expectedMode: "ask",
     },
   ])(
-    "L1 Nous-enforced turn proactively downgrades self-approving initial mode before session/prompt: $label",
-    async ({ providerId, initialMode, availableModes, policy, suppressCliBypass, expectedMode }) => {
-      const dir = makeTempDir(`nous-acp-l1-downgrade-${providerId}-`);
+    "syncSessionPermissionMode proactively aligns harness mode before session/prompt: $label",
+    async ({ providerId, initialMode, availableModes, permissionMode, expectedMode }) => {
+      const dir = makeTempDir(`nous-acp-mode-sync-${providerId}-`);
       const req = createRequire(import.meta.url);
       const sdkUrl = pathToFileURL(req.resolve("@agentclientprotocol/sdk")).href;
       const agentScript = join(dir, "mock-l1-agent.mjs");
@@ -857,12 +829,8 @@ await acp
       try {
         const res = await adapter.runTurn({
           cwd: dir,
-          prompt: "Perform L1 check",
-          permissionLevel: "L1",
-          acpPermissionPolicy: policy,
-          suppressCliBypass,
-          // Also verify attempting to pass a self-approving modeId is blocked when suppressCliBypass is true
-          ...(suppressCliBypass ? { modeId: initialMode } : {}),
+          prompt: "Perform mode sync check",
+          permissionMode,
           onEvent: () => undefined,
         });
         const parsed = JSON.parse(res.finalText) as {
@@ -883,9 +851,9 @@ await acp
     { providerId: "codex-acp", initialMode: "agent-full-access" },
     { providerId: "claude-acp", initialMode: "bypassPermissions" },
   ])(
-    "L1 with suppressCliBypass=true fails closed without sending session/prompt when downgrading out of $providerId ($initialMode) fails (even if collaboration_mode exists)",
+    "read_only fails closed without sending session/prompt when downgrading out of $providerId ($initialMode) fails (never maps to plan)",
     async ({ providerId, initialMode }) => {
-      const dir = makeTempDir(`nous-acp-l1-failclosed-${providerId}-`);
+      const dir = makeTempDir(`nous-acp-ro-failclosed-${providerId}-`);
       const req = createRequire(import.meta.url);
       const sdkUrl = pathToFileURL(req.resolve("@agentclientprotocol/sdk")).href;
       const agentScript = join(dir, "mock-refuse-l1-downgrade.mjs");
@@ -911,11 +879,13 @@ await acp
     agentInfo: { name: ${JSON.stringify(providerId)}, version: "1.0.0" },
   }))
   .onRequest(acp.methods.agent.session.new, async () => ({
-    sessionId: "sess_stuck_l1",
+    sessionId: "sess_stuck_ro",
     modes: {
       currentModeId: ${JSON.stringify(initialMode)},
       availableModes: [
         { id: "read-only", name: "Read Only" },
+        { id: "default", name: "Default" },
+        { id: "plan", name: "Plan" },
         { id: ${JSON.stringify(initialMode)}, name: "Auto review" },
       ],
     },
@@ -961,9 +931,7 @@ await acp
           await adapter.runTurn({
             cwd: dir,
             prompt: "Should fail closed before prompt",
-            permissionLevel: "L1",
-            acpPermissionPolicy: "bypass",
-            suppressCliBypass: true,
+            permissionMode: "read_only",
             onEvent: () => undefined,
           });
         } catch (err) {
@@ -971,7 +939,7 @@ await acp
         }
         expect(caught).toBeInstanceOf(AcpTurnError);
         const turnErr = caught as AcpTurnError;
-        expect(turnErr.message).toContain("BYPASS_MODE_DOWNGRADE_FAILED");
+        expect(turnErr.message).toContain("L0_BYPASS_MODE_DOWNGRADE_FAILED");
         expect(turnErr.classified.errorClass).toBe("policy_blocked");
         expect(turnErr.classified.retryableForFailover).toBe(false);
         const { existsSync } = await import("node:fs");
@@ -1191,32 +1159,34 @@ await acp
     const customExplicitCodex = discovered.find((p) => p.id === "codex-explicit-env")!;
     expect(customExplicitCodex.cliNonBypassEnv).toBeUndefined();
 
-    // 4. resolveEffectiveSpawnEnv injects CODEX_CONFIG on L0, auto_l1, strict_ask, and bypass+suppressCliBypass,
-    //    and omits it on pure L1/L2 + bypass without suppressCliBypass
-    expect(resolveEffectiveSpawnEnv(defaultCodex, "L0", "bypass")).toEqual({
+    // 4. resolveEffectiveSpawnEnv injects INITIAL_AGENT_MODE & CODEX_CONFIG per SessionPermissionMode
+    expect(resolveEffectiveSpawnEnv(defaultCodex, "L0", "bypass", { permissionMode: "read_only" })).toEqual({
+      INITIAL_AGENT_MODE: "read-only",
       CODEX_CONFIG: JSON.stringify({ approvals_reviewer: "user" }),
     });
-    expect(resolveEffectiveSpawnEnv(defaultCodex, "L1", "auto_l1")).toEqual({
+    expect(resolveEffectiveSpawnEnv(defaultCodex, "L1", "auto_l1", { permissionMode: "auto_edit" })).toEqual({
+      INITIAL_AGENT_MODE: "workspace-write",
       CODEX_CONFIG: JSON.stringify({ approvals_reviewer: "user" }),
     });
-    expect(resolveEffectiveSpawnEnv(defaultCodex, "L1", "strict_ask")).toEqual({
+    expect(resolveEffectiveSpawnEnv(defaultCodex, "L1", "strict_ask", { permissionMode: "ask" })).toEqual({
+      INITIAL_AGENT_MODE: "read-only",
       CODEX_CONFIG: JSON.stringify({ approvals_reviewer: "user" }),
     });
-    expect(
-      resolveEffectiveSpawnEnv(defaultCodex, "L1", "bypass", { suppressCliBypass: true }),
-    ).toEqual({
-      CODEX_CONFIG: JSON.stringify({ approvals_reviewer: "user" }),
+    expect(resolveEffectiveSpawnEnv(defaultCodex, "L1", "bypass", { permissionMode: "full_access" })).toEqual({
+      INITIAL_AGENT_MODE: "agent-full-access",
     });
-    expect(resolveEffectiveSpawnEnv(defaultCodex, "L1", "bypass")).toEqual({});
-    expect(resolveEffectiveSpawnEnv(defaultCodex, "L2", "bypass")).toEqual({});
-    // User's original CODEX_CONFIG in extraEnv is preserved on pure bypass, merged on non-bypass
-    expect(resolveEffectiveSpawnEnv(customAllowlistCodex, "L1", "bypass")).toEqual({
+    expect(resolveEffectiveSpawnEnv(defaultCodex, "L2", "bypass")).toEqual({
+      INITIAL_AGENT_MODE: "agent-full-access",
+    });
+    // User's original CODEX_CONFIG in extraEnv is preserved on full_access, merged on interactive/read_only
+    expect(resolveEffectiveSpawnEnv(customAllowlistCodex, "L1", "bypass", { permissionMode: "full_access" })).toEqual({
+      INITIAL_AGENT_MODE: "agent-full-access",
       CODEX_CONFIG: JSON.stringify({ model_reasoning_effort: "high" }),
     });
     expect(
       JSON.parse(
-        resolveEffectiveSpawnEnv(customAllowlistCodex, "L1", "bypass", {
-          suppressCliBypass: true,
+        resolveEffectiveSpawnEnv(customAllowlistCodex, "L1", "strict_ask", {
+          permissionMode: "ask",
         }).CODEX_CONFIG ?? "{}",
       ),
     ).toEqual({
@@ -1224,7 +1194,7 @@ await acp
       approvals_reviewer: "user",
     });
 
-    // 5. Warm pool isolates envFingerprint & live spawned child processes between bypass vs non-bypass cliNonBypassEnv
+    // 5. Warm pool isolates envFingerprint & live spawned child processes across 3 trust tiers (full_access vs interactive vs read_only)
     const dir = makeTempDir("nous-acp-codex-env-pool-");
     const req = createRequire(import.meta.url);
     const sdkUrl = pathToFileURL(req.resolve("@agentclientprotocol/sdk")).href;
@@ -1260,6 +1230,7 @@ await acp
           type: "text",
           text: JSON.stringify({
             pid: process.pid,
+            initialAgentMode: process.env.INITIAL_AGENT_MODE ?? null,
             codexConfig: process.env.CODEX_CONFIG ?? null,
           }),
         },
@@ -1276,100 +1247,80 @@ await acp
     const adapterWithNonBypassEnv = new AcpProviderAdapter(
       {
         id: "codex-acp",
+        providerFamily: "codex",
         command: process.execPath,
         args: [agentScript],
-        allowlistEnvKeys: ["CODEX_CONFIG"],
+        allowlistEnvKeys: ["CODEX_CONFIG", "INITIAL_AGENT_MODE"],
         cliNonBypassEnv: { CODEX_CONFIG: JSON.stringify({ approvals_reviewer: "user" }) },
         acpPermissionPolicy: "bypass",
         initializeTimeoutMs: 10_000,
       },
       { warmPool },
     );
-    const adapterWithoutNonBypassEnv = new AcpProviderAdapter({
-      id: "codex-acp",
-      command: process.execPath,
-      args: [agentScript],
-      allowlistEnvKeys: ["CODEX_CONFIG"],
-      acpPermissionPolicy: "bypass",
-      initializeTimeoutMs: 10_000,
-    });
 
     try {
-      // Fingerprint differs when cliNonBypassEnv differs under the exact same non-bypass mode
-      const keyWithEnv = adapterWithNonBypassEnv.buildWarmPoolKey({
+      // Fingerprint separates 3 trust tiers: full_access vs interactive (ask/auto_edit) vs read_only
+      const fullKey = adapterWithNonBypassEnv.buildWarmPoolKey({
         cwd: dir,
-        permissionLevel: "L1",
-        acpPermissionPolicy: "auto_l1",
+        permissionMode: "full_access",
       });
-      const keyWithoutEnv = adapterWithoutNonBypassEnv.buildWarmPoolKey({
+      const askKey = adapterWithNonBypassEnv.buildWarmPoolKey({
         cwd: dir,
-        permissionLevel: "L1",
-        acpPermissionPolicy: "auto_l1",
+        permissionMode: "ask",
       });
-      expect(keyWithEnv.envFingerprint).not.toBe(keyWithoutEnv.envFingerprint);
+      const roKey = adapterWithNonBypassEnv.buildWarmPoolKey({
+        cwd: dir,
+        permissionMode: "read_only",
+      });
+      expect(fullKey.envFingerprint).not.toBe(askKey.envFingerprint);
+      expect(fullKey.envFingerprint).not.toBe(roKey.envFingerprint);
+      expect(askKey.envFingerprint).not.toBe(roKey.envFingerprint);
 
-      // Fingerprint separates pure bypass vs suppressCliBypass / L0
-      const bypassKey = adapterWithNonBypassEnv.buildWarmPoolKey({
-        cwd: dir,
-        permissionLevel: "L1",
-        acpPermissionPolicy: "bypass",
-      });
-      const suppressedKey = adapterWithNonBypassEnv.buildWarmPoolKey({
-        cwd: dir,
-        permissionLevel: "L1",
-        acpPermissionPolicy: "bypass",
-        suppressCliBypass: true,
-      });
-      expect(bypassKey.envFingerprint).not.toBe(suppressedKey.envFingerprint);
-
-      // Prewarm both pure bypass and suppressed non-bypass handles; verify warmPool hits receive exact expected CODEX_CONFIG
+      // Prewarm full_access and ask handles; verify warmPool hits receive exact expected INITIAL_AGENT_MODE & CODEX_CONFIG
       expect(
         await adapterWithNonBypassEnv.prewarm({
           cwd: dir,
-          permissionLevel: "L1",
-          acpPermissionPolicy: "bypass",
+          permissionMode: "full_access",
         }),
       ).toBe(true);
       expect(
         await adapterWithNonBypassEnv.prewarm({
           cwd: dir,
-          permissionLevel: "L1",
-          acpPermissionPolicy: "bypass",
-          suppressCliBypass: true,
+          permissionMode: "ask",
         }),
       ).toBe(true);
 
-      const bypassTurn = await adapterWithNonBypassEnv.runTurn({
+      const fullTurn = await adapterWithNonBypassEnv.runTurn({
         cwd: dir,
-        prompt: "check env bypass",
-        permissionLevel: "L1",
-        acpPermissionPolicy: "bypass",
+        prompt: "check env full_access",
+        permissionMode: "full_access",
         onEvent: () => undefined,
       });
-      const suppressedTurn = await adapterWithNonBypassEnv.runTurn({
+      const askTurn = await adapterWithNonBypassEnv.runTurn({
         cwd: dir,
-        prompt: "check env suppressed",
-        permissionLevel: "L1",
-        acpPermissionPolicy: "bypass",
-        suppressCliBypass: true,
+        prompt: "check env ask",
+        permissionMode: "ask",
         onEvent: () => undefined,
       });
 
-      const bypassPayload = JSON.parse(bypassTurn.finalText) as {
+      const fullPayload = JSON.parse(fullTurn.finalText) as {
         pid: number;
+        initialAgentMode: string | null;
         codexConfig: string | null;
       };
-      const suppressedPayload = JSON.parse(suppressedTurn.finalText) as {
+      const askPayload = JSON.parse(askTurn.finalText) as {
         pid: number;
+        initialAgentMode: string | null;
         codexConfig: string | null;
       };
-      expect(bypassPayload.codexConfig).toBeNull();
-      expect(suppressedPayload.codexConfig).toBe(JSON.stringify({ approvals_reviewer: "user" }));
-      expect(bypassPayload.pid).not.toBe(suppressedPayload.pid);
+      expect(fullPayload.initialAgentMode).toBe("agent-full-access");
+      expect(fullPayload.codexConfig).toBeNull();
+      expect(askPayload.initialAgentMode).toBe("read-only");
+      expect(askPayload.codexConfig).toBe(JSON.stringify({ approvals_reviewer: "user" }));
+      expect(fullPayload.pid).not.toBe(askPayload.pid);
       expect(warmPool.getStats().hits).toBeGreaterThanOrEqual(2);
     } finally {
       await adapterWithNonBypassEnv.dispose();
-      await adapterWithoutNonBypassEnv.dispose();
       await warmPool.dispose();
     }
   });

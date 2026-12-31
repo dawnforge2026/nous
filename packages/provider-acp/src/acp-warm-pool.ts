@@ -10,7 +10,12 @@ import {
   prepareSandboxedCommand,
   type SandboxSpec,
 } from "@nous/node-runtimes";
-import type { AcpPermissionPolicy, PermissionLevel } from "@nous/protocol";
+import {
+  resolveLegacyPermissionMode,
+  type AcpPermissionPolicy,
+  type PermissionLevel,
+  type SessionPermissionMode,
+} from "@nous/protocol";
 import { sanitizeAgentEnv } from "./env-sanitizer.js";
 
 export const DEFAULT_WARM_POOL_MAX_IDLE_PER_PROVIDER = 3;
@@ -181,23 +186,26 @@ export function computeEnvFingerprint(params: {
   env: Record<string, string>;
   sandbox?: SandboxSpec | null;
   permissionLevel?: PermissionLevel;
+  permissionMode?: SessionPermissionMode;
   acpPermissionPolicy?: AcpPermissionPolicy;
-  suppressCliBypass?: boolean;
 }): string {
   const hash = createHash("sha256");
   hash.update(`cmd:${params.command}\0`);
   for (const arg of params.args ?? []) {
     hash.update(`arg:${arg}\0`);
   }
-  const isReadOnlyL0 = params.permissionLevel === "L0";
-  const effectivePolicy: AcpPermissionPolicy =
-    (isReadOnlyL0 || params.permissionLevel === undefined) &&
-    params.acpPermissionPolicy === "bypass"
-      ? "strict_ask"
-      : (params.acpPermissionPolicy ?? "auto_l1");
-  const cliBypassActive =
-    !isReadOnlyL0 && effectivePolicy === "bypass" && !params.suppressCliBypass;
-  hash.update(`l0:${isReadOnlyL0 ? "1" : "0"}\0cliBypass:${cliBypassActive ? "1" : "0"}\0`);
+  const effectiveMode = resolveLegacyPermissionMode({
+    permissionMode: params.permissionMode,
+    permissionLevel: params.permissionLevel,
+    acpPermissionPolicy: params.acpPermissionPolicy,
+  });
+  const poolTier =
+    effectiveMode === "read_only"
+      ? "read_only"
+      : effectiveMode === "full_access"
+        ? "full_access"
+        : "interactive";
+  hash.update(`tier:${poolTier}\0`);
   if (params.sandbox) {
     const sandboxSig = JSON.stringify({
       allowWriteDirs: [...params.sandbox.allowWriteDirs].map((d) => resolve(d)).sort(),

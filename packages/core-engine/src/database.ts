@@ -33,8 +33,9 @@ import { applyMigrationV42 } from "./migrations/v42-knowledge-v2-index-boards-se
 import { applyMigrationV43 } from "./migrations/v43-knowledge-v2-reflection-attribution.js";
 import { applyMigrationV44 } from "./migrations/v44-provider-quota-snapshots.js";
 import { applyMigrationV45 } from "./migrations/v45-wakeup-sync-triggers.js";
+import { applyMigrationV46 } from "./migrations/v46-permission-mode.js";
 
-export const SCHEMA_VERSION = 45;
+export const SCHEMA_VERSION = 46;
 
 export const CORE_SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -119,6 +120,8 @@ CREATE TABLE IF NOT EXISTS sessions (
   effective_tool_groups_json TEXT,
   current_mode_id          TEXT,
   extra_config_options_json TEXT,
+  permission_mode          TEXT,
+  owner_locked_readonly    INTEGER NOT NULL DEFAULT 0,
   forked_from_session_id   TEXT,
   forked_at_turn           INTEGER,
   archived                 INTEGER NOT NULL DEFAULT 0,
@@ -951,6 +954,8 @@ export class CoreDatabase {
     applyMigrationV44(this.db);
     // Idempotent v45 migration: sync_changelog triggers for one-shot wakeups (cron_jobs) and delegation wait tables
     applyMigrationV45(this.db);
+    // Idempotent v46 migration: sessions.{permission_mode,owner_locked_readonly} zero-downtime ALTER TABLE columns
+    applyMigrationV46(this.db);
 
     this.db
       .prepare("INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('schema_version', ?)")

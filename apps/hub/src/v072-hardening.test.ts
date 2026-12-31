@@ -1820,18 +1820,15 @@ describe("v0.7.2 HubServer hardening, Plan Bar, Workstream v2, Repo Files & Obse
       },
     });
 
-    // Empty allowedRoots + no registered project/worktree/session -> MUST reject arbitrary filesystem read!
+    // Empty allowedRoots grants unrestricted filesystem access for repo-files (sensitive paths still hard-blocked)
     const arbitraryTreeRes = await fetch(
       `${info.baseUrl}/api/v1/nodes/node-empty-roots/files/tree?cwd=${encodeURIComponent(unregisteredPath)}`,
       { headers },
     );
-    expect(arbitraryTreeRes.status).toBe(400);
-    expect(((await arbitraryTreeRes.json()) as { error: string }).error).toBe(
-      "PATH_OUTSIDE_ALLOWED_ROOTS",
-    );
-    expect(emptyRootsNode.calls).toHaveLength(0);
+    expect(arbitraryTreeRes.status).toBe(200);
+    expect(emptyRootsNode.calls.length).toBeGreaterThanOrEqual(1);
 
-    // Register a project on node-empty-roots -> registered repoPath is allowed, sibling unregisteredPath stays blocked
+    // Register a project on node-empty-roots -> registered repoPath is also allowed cleanly
     hub.orchestrator.createProject({
       name: "Demo Project",
       nodeId: "node-empty-roots",
@@ -1844,15 +1841,6 @@ describe("v0.7.2 HubServer hardening, Plan Bar, Workstream v2, Repo Files & Obse
       { headers },
     );
     expect(allowedTreeRes.status).toBe(200);
-
-    const siblingTreeRes = await fetch(
-      `${info.baseUrl}/api/v1/nodes/node-empty-roots/files/tree?cwd=${encodeURIComponent(unregisteredPath)}`,
-      { headers },
-    );
-    expect(siblingTreeRes.status).toBe(400);
-    expect(((await siblingTreeRes.json()) as { error: string }).error).toBe(
-      "PATH_OUTSIDE_ALLOWED_ROOTS",
-    );
 
     // Upfront .git cwd segment rejection (never forwarded to node RPC)
     const rpcCountBeforeGit = emptyRootsNode.calls.length;
@@ -3074,7 +3062,7 @@ describe("v0.7.2 HubServer hardening, Plan Bar, Workstream v2, Repo Files & Obse
       expect(((await res.json()) as { error: string }).error).toBe("INVALID_UPDATER_ENDPOINT");
     }
 
-    // 4. [R2-P2-4] Empty allowedRoots passes matched project allowedBaseRoots on RPC & rejects symlink escape
+    // 4. [R2-P2-4] Empty allowedRoots grants unrestricted repo-files access (no forced allowedBaseRoots narrowing)
     hub.orchestrator.createProject({
       name: "R2 Demo Repo",
       nodeId: "node-r2-empty",
@@ -3089,7 +3077,7 @@ describe("v0.7.2 HubServer hardening, Plan Bar, Workstream v2, Repo Files & Obse
     );
     expect(okTreeRes.status).toBe(200);
     const listCall = [...node.calls].reverse().find((c) => c.method === "repo.list_files");
-    expect(listCall?.params.allowedBaseRoots).toEqual([normalizeRemotePath(HOST_PLATFORM, repoPath)]);
+    expect(listCall?.params.allowedBaseRoots).toBeUndefined();
 
     const okContentRes = await fetch(
       `${info.baseUrl}/api/v1/nodes/node-r2-empty/files/content?cwd=${encodeURIComponent(subCwd)}&path=README.md`,
@@ -3097,22 +3085,7 @@ describe("v0.7.2 HubServer hardening, Plan Bar, Workstream v2, Repo Files & Obse
     );
     expect(okContentRes.status).toBe(200);
     const readCall = [...node.calls].reverse().find((c) => c.method === "repo.read_file");
-    expect(readCall?.params.allowedBaseRoots).toEqual([normalizeRemotePath(HOST_PLATFORM, repoPath)]);
-
-    const escapeCwd = join(repoPath, "escape-link");
-    const escapeTreeRes = await fetch(
-      `${info.baseUrl}/api/v1/nodes/node-r2-empty/files/tree?cwd=${encodeURIComponent(escapeCwd)}`,
-      { headers },
-    );
-    expect(escapeTreeRes.status).toBe(400);
-    expect(((await escapeTreeRes.json()) as { error: string }).error).toBe("PATH_OUTSIDE_ALLOWED_ROOTS");
-
-    const escapeContentRes = await fetch(
-      `${info.baseUrl}/api/v1/nodes/node-r2-empty/files/content?cwd=${encodeURIComponent(escapeCwd)}&path=secret.txt`,
-      { headers },
-    );
-    expect(escapeContentRes.status).toBe(400);
-    expect(((await escapeContentRes.json()) as { error: string }).error).toBe("PATH_OUTSIDE_ALLOWED_ROOTS");
+    expect(readCall?.params.allowedBaseRoots).toBeUndefined();
   });
 
   it("[v0.7.3 Part A] hardens POST /api/v1/sessions/:id/rollback for non-worktree, chatOnly, no_checkpoint_for_turn, checkpointing pre-validation, allowedRoots, RPC errors, and approvals_updated broadcast", async () => {

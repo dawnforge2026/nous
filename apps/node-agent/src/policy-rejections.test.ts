@@ -179,7 +179,7 @@ rl.on("line", async (line) => {
       throw new Error(`Timed out waiting for done event of ${runId}`);
     };
 
-    // 1. Trigger readonly_root_write_denied (with secret in command -> MUST be redacted!)
+    // 1. Trigger invariant_guard_denied (with secret in command -> MUST be redacted!)
     const roLaunch = await callRpc("session.run_turn", {
       runId: "run-ro-1",
       sessionId: "sess-ro-1",
@@ -190,6 +190,15 @@ rl.on("line", async (line) => {
       userPrompt: "TRIGGER_RO",
       permissionLevel: "L1",
       acpPermissionPolicy: "bypass",
+      invariantGuards: [
+        {
+          invariantId: "deny-ro-dir",
+          rule: "Never write to readonly-repo",
+          action: "deny",
+          matchKind: "path",
+          pattern: roDir,
+        },
+      ],
     });
     expect((roLaunch.result as { accepted: boolean }).accepted).toBe(true);
 
@@ -201,9 +210,9 @@ rl.on("line", async (line) => {
       expect(parsedRo.finalText).toBe("");
       expect(parsedRo.policyRejections).toHaveLength(1);
       const rej: PolicyRejectionRecord = parsedRo.policyRejections![0]!;
-      expect(rej.reason).toBe("readonly_root_write_denied");
+      expect(rej.reason).toBe("invariant_guard_denied");
       expect(rej.toolName).toBe("execute");
-      expect(rej.summary).toContain("[REDACTED_SECRET]");
+      expect(rej.summary).toContain("BLOCKED_BY_INVARIANT_GUARD");
       expect(rej.summary).not.toContain("sk-testsecretvalue1234567890");
       expect(rej.matchedPath).toContain("blocked.txt");
       expect(typeof rej.timestamp).toBe("number");
@@ -607,7 +616,7 @@ rl.on("line", async (line) => {
     // Recovery attempt #1 (prompt count === 2)
     if (count === 2) {
       if (mode === "recover_ok") {
-        const hasRecoveryTag = text.includes("[SYSTEM_POLICY_RECOVERY]") && text.includes("readonly_root_write_denied");
+        const hasRecoveryTag = text.includes("[SYSTEM_POLICY_RECOVERY]") && text.includes("invariant_guard_denied");
         send({
           jsonrpc: "2.0",
           method: "session/update",
@@ -834,6 +843,16 @@ rl.on("line", async (line) => {
         )
         .map((f) => (f.params as { event: Record<string, unknown> }).event);
 
+    const recoveryGuards = [
+      {
+        invariantId: "deny-ro-dir-recovery",
+        rule: "Never write to readonly-repo",
+        action: "deny" as const,
+        matchKind: "path" as const,
+        pattern: roDir,
+      },
+    ];
+
     // Case 1: Single policy rejection triggers 1 recovery -> recovered text + preserved policyRejection + aggregated usage
     await callRpc("session.run_turn", {
       runId: "run-rec-ok",
@@ -845,6 +864,7 @@ rl.on("line", async (line) => {
       userPrompt: "MODE_RECOVER_OK",
       permissionLevel: "L1",
       acpPermissionPolicy: "bypass",
+      invariantGuards: recoveryGuards,
     });
     await waitForTerminal("run-rec-ok");
     const okEvents = eventsForRun("run-rec-ok");
@@ -861,7 +881,7 @@ rl.on("line", async (line) => {
     expect(okDones[0]?.finalText).toBe("Recovered safely without writing to readonly root (prompts=2)");
     expect((okDones[0]?.policyRejections as PolicyRejectionRecord[]) ?? []).toHaveLength(1);
     expect((okDones[0]?.policyRejections as PolicyRejectionRecord[])[0]?.reason).toBe(
-      "readonly_root_write_denied",
+      "invariant_guard_denied",
     );
 
     // Case 2: Two DISTINCT policy rejections in one turn recover on attempt 2 (3 executions total),
@@ -876,6 +896,7 @@ rl.on("line", async (line) => {
       userPrompt: "MODE_TWO_DISTINCT_RECOVER",
       permissionLevel: "L1",
       acpPermissionPolicy: "bypass",
+      invariantGuards: recoveryGuards,
     });
     await waitForTerminal("run-rec-two-distinct");
     const twoEvents = eventsForRun("run-rec-two-distinct");
@@ -906,6 +927,7 @@ rl.on("line", async (line) => {
       userPrompt: "MODE_DUPLICATE_REJECT",
       permissionLevel: "L1",
       acpPermissionPolicy: "bypass",
+      invariantGuards: recoveryGuards,
     });
     await waitForTerminal("run-rec-dup");
     const dupEvents = eventsForRun("run-rec-dup");
@@ -935,6 +957,7 @@ rl.on("line", async (line) => {
       userPrompt: "MODE_THREE_DISTINCT_CAP",
       permissionLevel: "L1",
       acpPermissionPolicy: "bypass",
+      invariantGuards: recoveryGuards,
     });
     await waitForTerminal("run-rec-three-cap");
     const threeEvents = eventsForRun("run-rec-three-cap");
@@ -965,6 +988,7 @@ rl.on("line", async (line) => {
       userPrompt: "MODE_NONEMPTY",
       permissionLevel: "L1",
       acpPermissionPolicy: "bypass",
+      invariantGuards: recoveryGuards,
     });
     await waitForTerminal("run-rec-nonempty");
     const nonEmptyDones = eventsForRun("run-rec-nonempty").filter((e) => e.type === "done");
@@ -982,6 +1006,7 @@ rl.on("line", async (line) => {
       userPrompt: "MODE_ABORT_WAIT",
       permissionLevel: "L1",
       acpPermissionPolicy: "bypass",
+      invariantGuards: recoveryGuards,
     });
     await new Promise((r) => setTimeout(r, 80));
     await callRpc("session.cancel", {
@@ -1009,6 +1034,7 @@ rl.on("line", async (line) => {
       userPrompt: "MODE_ABORT_MID_RECOVERY",
       permissionLevel: "L1",
       acpPermissionPolicy: "bypass",
+      invariantGuards: recoveryGuards,
     });
     await new Promise((r) => setTimeout(r, 120));
     await callRpc("session.cancel", {
@@ -1091,6 +1117,7 @@ rl.on("line", async (line) => {
       userPrompt: "MODE_RECOVER_OK",
       permissionLevel: "L1",
       acpPermissionPolicy: "bypass",
+      invariantGuards: recoveryGuards,
     });
     const zeroDeadline = Date.now() + 12_000;
     while (Date.now() < zeroDeadline) {
@@ -1260,6 +1287,24 @@ rl.on("line", async (line) => {
           }
           if (msg.method === "node.register") {
             ws.send(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { ok: true } }));
+          } else if (msg.method === "policy.approval_request") {
+            const p = msg.params as { approvalId: string; sessionId: string; generation?: number };
+            ws.send(
+              JSON.stringify({
+                jsonrpc: "2.0",
+                id: `appr-res-${seq++}`,
+                priority: "control",
+                method: "policy.approval_resolve",
+                params: {
+                  approvalId: p.approvalId,
+                  sessionId: p.sessionId,
+                  generation: p.generation ?? 1,
+                  decision: "allow_once",
+                  resolvedBy: "mock-hub",
+                  resolvedAt: Date.now(),
+                },
+              }),
+            );
           }
         });
         ws.send(
@@ -1335,8 +1380,8 @@ rl.on("line", async (line) => {
       roOutcome: string;
       safeOutcome: string;
     };
-    expect(parsedA.bypassFlagPresent).toBe(false);
-    expect(parsedA.roOutcome).toBe("reject_once");
+    expect(parsedA.bypassFlagPresent).toBe(true);
+    expect(parsedA.roOutcome).toBe("allow_once");
     expect(parsedA.safeOutcome).toBe("allow_once");
     expect(hubA.frames.some((f) => f.method === "policy.approval_request")).toBe(false);
 
@@ -1388,10 +1433,39 @@ rl.on("line", async (line) => {
       invOutcome: string;
       safeOutcome: string;
     };
-    expect(parsedB1.bypassFlagPresent).toBe(false);
-    expect(parsedB1.invOutcome).toBe("reject_once");
+    // PR 1 deleted `suppressCliBypass`: under `full_access` (`bypass`), `--bypass-permissions` is NEVER stripped
+    // even when `invariantGuards` are configured; under `ask`, `--bypass-permissions` is omitted and guard denies cleanly!
+    expect(parsedB1.bypassFlagPresent).toBe(true);
+    expect(parsedB1.invOutcome).toBe("allow_once");
     expect(parsedB1.safeOutcome).toBe("allow_once");
     expect(hubB.frames.some((f) => f.method === "policy.approval_request")).toBe(false);
+
+    await hubB.callRpc("session.run_turn", {
+      runId: "run-inv-ask",
+      sessionId: "sess-inv-ask",
+      generation: 1,
+      provider: "mock-pi",
+      model: "mock-model",
+      cwd: workDir,
+      userPrompt: "CHECK_INV",
+      permissionMode: "ask",
+      invariantGuards: [
+        {
+          invariantId: "no-force-push",
+          rule: "Never force push",
+          action: "deny",
+          matchKind: "cmd",
+          pattern: "git push --force",
+        },
+      ],
+    });
+    const doneBAsk = await hubB.waitForDone("run-inv-ask");
+    const parsedBAsk = JSON.parse(String(doneBAsk.finalText)) as {
+      bypassFlagPresent: boolean;
+      invOutcome: string;
+    };
+    expect(parsedBAsk.bypassFlagPresent).toBe(false);
+    expect(parsedBAsk.invOutcome).toBe("reject_once");
 
     await hubB.callRpc("session.run_turn", {
       runId: "run-clean-bypass",

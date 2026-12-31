@@ -69,6 +69,7 @@ import type {
   RolloverChainResponse,
   SessionArchivePreview,
   SessionContextMode,
+  SessionPermissionMode,
   SessionQueueState,
   SessionRaceRecord,
   SessionRaceStatus,
@@ -551,6 +552,7 @@ export class CoreOrchestrator {
       getBot: (botId) => this.botsProjects.getBot(botId),
       getProject: (id) => this.botsProjects.getProject(id),
       getSessionEffectivePermission: (sessionId) => this.turns.getSessionEffectivePermission(sessionId),
+      getSessionEffectivePermissionMode: (sessionId) => this.turns.getSessionEffectivePermissionMode(sessionId),
       getWorkstream: (id) => this.workstreams.getWorkstream(id),
       getWorktree: (id) => this.workstreams.getWorktree(id),
       listChannelBindingsBySession: (sessionId) => this.channelsCronDrafts.listChannelBindingsBySession(sessionId),
@@ -585,6 +587,7 @@ export class CoreOrchestrator {
       getBot: (botId) => this.botsProjects.getBot(botId),
       getSession: (sessionId) => this.sessions.getSession(sessionId),
       getWorkstream: (id) => this.workstreams.getWorkstream(id),
+      isNonOwnerLockedSession: (sessionId) => this.sessions.isNonOwnerLockedSession(sessionId),
       listSessionEvents: (sessionId, limitOrOpts, beforeSeqArg) => this.historySearch.listSessionEvents(sessionId, limitOrOpts, beforeSeqArg),
       maybeAutoEvolveTitleInTx: (params) => this.sessionTitle.maybeAutoEvolveTitleInTx(params),
     });
@@ -596,6 +599,7 @@ export class CoreOrchestrator {
       getBot: (botId) => this.getBot(botId),
       getRootTreeTokenUsage: (rootSessionId) => this.getRootTreeTokenUsage(rootSessionId),
       getSession: (sessionId) => this.getSession(sessionId),
+      isNonOwnerLockedSession: (sessionId) => this.sessions.isNonOwnerLockedSession(sessionId),
       maybeAutoEvolveTitleInTx: (params) => this.sessionTitle.maybeAutoEvolveTitleInTx(params),
       prepareContinuityBrief: (sessionId, opts) => this.prepareContinuityBrief(sessionId, opts),
       recordAcpExtensionEvent: (params) => this.failover.recordAcpExtensionEvent(params),
@@ -617,6 +621,7 @@ export class CoreOrchestrator {
       getSession: (sessionId) => this.sessions.getSession(sessionId),
       getSessionEffectivePermission: (sessionId) => this.turns.getSessionEffectivePermission(sessionId),
       getWorkstream: (id) => this.workstreams.getWorkstream(id),
+      isNonOwnerLockedSession: (sessionId) => this.sessions.isNonOwnerLockedSession(sessionId),
       isReadOnlyOrNonOwnerSession: (sessionId) => this.sessions.isReadOnlyOrNonOwnerSession(sessionId),
     });
     this.sessionQueue = new SessionQueueService(this.ctx, {
@@ -799,6 +804,7 @@ export class CoreOrchestrator {
     defaultModel: string;
     defaultEffort?: EffortLevel;
     permissionPolicy?: PermissionLevel;
+    permissionMode?: SessionPermissionMode;
     acpPermissionPolicy?: AcpPermissionPolicy;
     approvalRules?: ApprovalRulesConfigInput | null;
     maxDelegationDepth?: number;
@@ -828,6 +834,7 @@ export class CoreOrchestrator {
       defaultModel?: string;
       defaultEffort?: EffortLevel;
       permissionPolicy?: PermissionLevel;
+      permissionMode?: SessionPermissionMode;
       acpPermissionPolicy?: AcpPermissionPolicy | null;
       approvalRules?: ApprovalRulesConfigInput | null;
       maxDelegationDepth?: number;
@@ -1069,6 +1076,8 @@ export class CoreOrchestrator {
     effort?: EffortLevel;
     contextWindowTokens?: number;
     continuityBrief?: string;
+    permissionMode?: SessionPermissionMode | null;
+    ownerLockedReadonly?: boolean;
   }): SessionRecord {
     const sess = this.sessions.createSession(params);
     this.emitSessionLifecycle({
@@ -1137,6 +1146,8 @@ export class CoreOrchestrator {
       baseRef?: string | null;
       currentModeId?: string | null;
       extraConfigOptions?: Record<string, string> | null;
+      permissionMode?: SessionPermissionMode | null;
+      ownerLockedReadonly?: boolean;
       tags?: string[];
     },
   ): SessionRecord | null {
@@ -1184,8 +1195,24 @@ export class CoreOrchestrator {
     return this.sessions.bindSessionToWorkstream(sessionId, workstreamId, opts);
   }
 
+  public isNonOwnerLockedSession(sessionId: string): boolean {
+    return this.sessions.isNonOwnerLockedSession(sessionId);
+  }
+
+  public isCurrentlyReadOnly(sessionId: string): boolean {
+    return this.sessions.isCurrentlyReadOnly(sessionId);
+  }
+
   public isReadOnlyOrNonOwnerSession(sessionId: string): boolean {
     return this.sessions.isReadOnlyOrNonOwnerSession(sessionId);
+  }
+
+  public lockSessionNonOwnerReadonly(sessionId: string): SessionRecord | null {
+    return this.sessions.lockSessionNonOwnerReadonly(sessionId);
+  }
+
+  public getSessionEffectivePermissionMode(sessionId: string): SessionPermissionMode {
+    return this.turns.getSessionEffectivePermissionMode(sessionId);
   }
 
   public deleteSession(

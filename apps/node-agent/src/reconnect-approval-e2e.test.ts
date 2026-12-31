@@ -136,6 +136,7 @@ describe("P0 E2E: Reconcile pendingApprovals across WS disconnects and Hub resta
       defaultNodeId: "node-appr-reconcile-1",
       defaultProvider: "controlled-acp",
       defaultModel: "mock-m1",
+      permissionMode: "ask",
       homeDir: workRoot,
     });
     const sess = hub1.orchestrator.createSession({ botId: bot.id });
@@ -324,6 +325,7 @@ describe("P0 E2E: Reconcile pendingApprovals across WS disconnects and Hub resta
       defaultNodeId: "node-appr-dedup-1",
       defaultProvider: "controlled-acp",
       defaultModel: "mock-m1",
+      permissionMode: "ask",
       homeDir: workRoot,
     });
     const sess = hub.orchestrator.createSession({ botId: bot.id });
@@ -436,6 +438,7 @@ describe("P0 E2E: Reconcile pendingApprovals across WS disconnects and Hub resta
       defaultNodeId: "node-appr-offline-res-1",
       defaultProvider: "controlled-acp",
       defaultModel: "mock-m1",
+      permissionMode: "ask",
       homeDir: workRoot,
     });
     const sess = hub.orchestrator.createSession({ botId: bot.id });

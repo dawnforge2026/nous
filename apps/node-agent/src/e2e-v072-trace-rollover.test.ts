@@ -586,6 +586,7 @@ describe("v0.7.2 Wave 2a E2E: live step_usage streaming, multi-bot delegation & 
       defaultNodeId: "node-live-trace",
       defaultProvider: "codex-acp",
       defaultModel: "gpt-5.4",
+      permissionMode: "ask",
       homeDir: dir,
       tokenBudgetPerRoot: 0,
     });
@@ -800,6 +801,7 @@ describe("v0.7.2 Wave 2a E2E: live step_usage streaming, multi-bot delegation & 
       defaultNodeId: "node-rollover-e2e",
       defaultProvider: "codex-acp",
       defaultModel: "gpt-5.4",
+      permissionMode: "ask",
       homeDir: dir,
       tokenBudgetPerRoot: 0,
     });
@@ -1107,6 +1109,7 @@ describe("v0.7.2 Wave 2a E2E: live step_usage streaming, multi-bot delegation & 
       defaultNodeId: "node-obs-e2e",
       defaultProvider: "claude-acp",
       defaultModel: "claude-sonnet-4-6",
+      permissionMode: "ask",
       homeDir: dir,
       tokenBudgetPerRoot: 0,
     });
@@ -1115,6 +1118,7 @@ describe("v0.7.2 Wave 2a E2E: live step_usage streaming, multi-bot delegation & 
       defaultNodeId: "node-obs-e2e",
       defaultProvider: "codex-acp",
       defaultModel: "gpt-5.4",
+      permissionMode: "ask",
       homeDir: dir,
       tokenBudgetPerRoot: 0,
     });

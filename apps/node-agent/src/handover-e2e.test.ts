@@ -202,6 +202,7 @@ describe("Dual-Generation NodeAgent Graceful Handover E2E", () => {
       defaultNodeId: nodeId,
       defaultProvider: "controlled-acp",
       defaultModel: "mock-model",
+      permissionMode: "ask",
       homeDir: workRoot,
     });
 

@@ -899,7 +899,8 @@ describe("@nous/hub PR-24: Auth, API Security, SSRF/Boundary & Input Validation 
     expect(devProjRes.status).toBe(403);
     expect(((await devProjRes.json()) as { error: string }).error).toBe("FORBIDDEN_SCOPE");
 
-    // 3. Even if a legacy DB row has repoPath="/", files-preview MUST NOT promote "/" into knownRoots
+    // 3. When node.allowedRoots is empty (unrestricted default), files-preview forwards to the node
+    //    (which is offline in this unit test -> 503 NODE_OFFLINE, while sensitive paths remain hard-blocked on node)
     hub.orchestrator.createProject({
       name: "Legacy Root Row",
       nodeId: "node-empty-roots",
@@ -910,9 +911,9 @@ describe("@nous/hub PR-24: Auth, API Security, SSRF/Boundary & Input Validation 
       `${info.baseUrl}/api/v1/nodes/node-empty-roots/files/preview?path=${encodeURIComponent("/etc/passwd")}`,
       { headers: adminHeaders },
     );
-    expect(rootBypassPreview.status).toBe(403);
+    expect(rootBypassPreview.status).toBe(503);
     expect(((await rootBypassPreview.json()) as { error: string }).error).toBe(
-      "PATH_OUTSIDE_ALLOWED_ROOTS",
+      "NODE_OFFLINE",
     );
 
     // 4. Relative cwd on /files/preview is rejected with 400 INVALID_PATH

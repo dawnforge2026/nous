@@ -332,16 +332,19 @@ export const NousProfileConfigSchema = z.object({
     hubWsUrl: z.string().min(1),
     /** Optional env var name holding a pairing/enroll token in 0600 credentials.env (defaults to NOUS_NODE_ENROLL_TOKEN / NOUS_API_TOKEN). */
     enrollTokenEnv: z.string().min(1).optional(),
+    /** Optional restrictive path allowlist; empty (`[]`) means unrestricted full filesystem access (default). */
     allowedRoots: z.array(z.string().min(1)).default([]),
-    /** Optional profile-level read-only directories: reads remain allowed while writes/edits/worktree mutations are hard-denied. */
-    readOnlyRoots: z.array(z.string().min(1)).default([]),
+    /** Non-blocking workspace roots used for `git.discover_repos`, default PTY cwd, and UI path suggestions (NEVER used to block file access). */
+    workspaceRoots: z.array(z.string().min(1)).default([]),
+    /** @deprecated Legacy read-only directories kept optional for backward-compatible `profile.json` parsing. */
+    readOnlyRoots: z.array(z.string().min(1)).optional().default([]),
     /** Extra sandbox allowlists merged when a turn explicitly enables useSandbox=true. */
     sandbox: NodeSandboxPolicySchema.default({ allowedDomains: [], allowWriteDirs: [] }),
-    /** Default Node-level ACP permission policy (`auto_l1` | `strict_ask` | `bypass`). */
-    acpPermissionPolicy: AcpPermissionPolicySchema.default("auto_l1"),
-    /** Optional additional high-risk shell patterns that trigger L2 approval under `auto_l1`. */
+    /** @deprecated Legacy Node-level ACP permission policy kept optional for backward-compatible `profile.json` parsing. */
+    acpPermissionPolicy: AcpPermissionPolicySchema.optional(),
+    /** Optional additional high-risk shell patterns that trigger L2 approval under legacy `auto_l1`. */
     l2CommandPatterns: z.array(z.string().min(1)).default([]),
-    /** Optional Node-level fine-grained approval rules (`safeCleanRoots`, `protectedBranchPatterns`, `ruleOverrides`). */
+    /** @deprecated Legacy Node-level fine-grained approval rules kept optional for backward-compatible `profile.json` parsing. */
     approvalRules: ApprovalRulesConfigSchema.optional(),
     /** Optional machine-local static MCP servers merged into ACP turns on this Node. */
     mcpServers: z.array(McpServerConfigSchema).default([]),
@@ -356,7 +359,7 @@ export const NousProfileConfigSchema = z.object({
   paths: NousProfilePathsSchema,
   channels: z.object({
     enabled: z.array(ChannelKindSchema).min(1),
-    nonOwnerMode: z.enum(["read_only_l0", "ignore"]).default("read_only_l0"),
+    nonOwnerMode: z.enum(["read_only", "read_only_l0", "ignore"]).default("read_only_l0"),
     instances: z.array(ProfileChannelInstanceSchema).default([]),
     routes: z.array(ChannelRouteRuleSchema).default([]),
   }),
@@ -486,7 +489,8 @@ export function buildDefaultProfileConfig(
       nodeId: opts.nodeId ?? `node-${safeName}-local`,
       name: `${safeName}-workstation`,
       hubWsUrl: `ws://${dialHost}:${port}/ws/node`,
-      allowedRoots: [join(rootDir, "workspaces")],
+      allowedRoots: [],
+      workspaceRoots: [join(rootDir, "workspaces")],
     },
     paths: {
       rootDir,
