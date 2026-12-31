@@ -2,6 +2,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { createConnection, type Socket } from "node:net";
+import { StringDecoder } from "node:string_decoder";
 import { MobileCuaError } from "../mobile-cua-error.js";
 import { killProcessTree } from "../platform/process-tree.js";
 import {
@@ -14,10 +15,90 @@ import {
 
 export const DEFAULT_HARMONY_UITEST_DAEMON_PORT = 8012;
 export const DEFAULT_HARMONY_AGENT_REMOTE_PATH = "/data/local/tmp/agent.so";
+export const HARMONY_HYPIUM_HELPER_MODULE = "com.ohos.devicetest.hypiumApiHelper";
 export const DEFAULT_HARMONY_DAEMON_IDLE_TTL_MS = 60_000;
 export const DEFAULT_HARMONY_DAEMON_REQUEST_TIMEOUT_MS = 8_000;
 export const DEFAULT_HARMONY_DAEMON_CONNECT_TIMEOUT_MS = 5_000;
-const MAX_DAEMON_RX_BUFFER_BYTES = 4 * 1024 * 1024;
+const MAX_DAEMON_RX_BUFFER_BYTES = 8 * 1024 * 1024;
+
+/**
+ * Extracts complete top-level JSON object messages from a streaming UTF-8 TCP buffer.
+ * Supports both newline-delimited responses (e.g. mock servers) AND non-newline-delimited
+ * raw JSON objects emitted by real HarmonyOS `uitest_agent` (`{"result":...}` / `{"exception":...}`).
+ */
+export function extractJsonObjectMessages(buffer: string): {
+  messages: string[];
+  remainder: string;
+} {
+  const messages: string[] = [];
+  let pos = 0;
+  const len = buffer.length;
+
+  while (pos < len) {
+    // Skip leading whitespace / CR / LF
+    while (pos < len && (buffer[pos] === " " || buffer[pos] === "\t" || buffer[pos] === "\r" || buffer[pos] === "\n")) {
+      pos += 1;
+    }
+    if (pos >= len) {
+      return { messages, remainder: "" };
+    }
+
+    // If stream starts with unexpected non-'{' data, skip to next '{' or newline
+    if (buffer[pos] !== "{") {
+      const nextBrace = buffer.indexOf("{", pos);
+      const nextNl = buffer.indexOf("\n", pos);
+      if (nextNl >= 0 && (nextBrace < 0 || nextNl < nextBrace)) {
+        pos = nextNl + 1;
+        continue;
+      }
+      if (nextBrace >= 0) {
+        pos = nextBrace;
+      } else {
+        return { messages, remainder: "" };
+      }
+    }
+
+    const start = pos;
+    let depth = 0;
+    let inString = false;
+    let escaped = false;
+    let closedAt = -1;
+
+    for (let i = start; i < len; i += 1) {
+      const ch = buffer[i]!;
+      if (inString) {
+        if (escaped) {
+          escaped = false;
+        } else if (ch === "\\") {
+          escaped = true;
+        } else if (ch === '"') {
+          inString = false;
+        }
+      } else {
+        if (ch === '"') {
+          inString = true;
+        } else if (ch === "{") {
+          depth += 1;
+        } else if (ch === "}") {
+          depth -= 1;
+          if (depth === 0) {
+            closedAt = i;
+            break;
+          }
+        }
+      }
+    }
+
+    if (closedAt < 0) {
+      return { messages, remainder: buffer.slice(start) };
+    }
+
+    messages.push(buffer.slice(start, closedAt + 1));
+    pos = closedAt + 1;
+  }
+
+  return { messages, remainder: "" };
+}
 
 export interface HarmonyDaemonSubprocessResult {
   exitCode: number;
@@ -194,10 +275,55 @@ interface ActiveDaemonSession {
   localPort: number;
   fportManaged: boolean;
   daemonChild: ChildProcess | null;
+  decoder: StringDecoder;
   rxBuffer: string;
   nextRpcId: number;
-  pending: Map<number, PendingRpcRequest>;
+  pending: Map<string, PendingRpcRequest>;
+  rpcChain: Promise<void>;
   idleTimer: NodeJS.Timeout | null;
+}
+
+type HarmonyDaemonRpcEnvelope =
+  | {
+      module: typeof HARMONY_HYPIUM_HELPER_MODULE;
+      method: "callHypiumApi";
+      params: {
+        api: string;
+        this: string | null;
+        args: unknown[];
+        message_type: "hypium";
+      };
+      request_id: string;
+    }
+  | {
+      module: typeof HARMONY_HYPIUM_HELPER_MODULE;
+      method: "Captures";
+      params: {
+        api: string;
+        args: unknown[];
+      };
+      request_id: string;
+    };
+
+function formatDaemonRpcError(rawErr: unknown): string {
+  if (typeof rawErr === "string" && rawErr.trim().length > 0) {
+    return rawErr.trim();
+  }
+  if (rawErr && typeof rawErr === "object" && !Array.isArray(rawErr)) {
+    const errObj = rawErr as Record<string, unknown>;
+    if (typeof errObj.message === "string" && errObj.message.trim().length > 0) {
+      return errObj.message.trim();
+    }
+    if (typeof errObj.msg === "string" && errObj.msg.trim().length > 0) {
+      return errObj.msg.trim();
+    }
+    try {
+      return JSON.stringify(rawErr);
+    } catch {
+      return "HarmonyOS uitest daemon RPC error";
+    }
+  }
+  return "HarmonyOS uitest daemon RPC error";
 }
 
 function extractDriverRef(result: unknown): string | null {
@@ -235,6 +361,7 @@ export class HarmonyUitestDaemonClient {
   private readonly platform: NodeJS.Platform;
   private readonly readFileBuffer: (filePath: string) => Buffer;
   private readonly runSubprocess?: HarmonyUitestDaemonClientOptions["runSubprocess"];
+  private readonly hasCustomSpawnProcess: boolean;
   private readonly spawnProcess: NonNullable<HarmonyUitestDaemonClientOptions["spawnProcess"]>;
   private readonly killTree: (pid: number, graceMs?: number) => Promise<void>;
 
@@ -276,6 +403,7 @@ export class HarmonyUitestDaemonClient {
     this.readFileBuffer = opts.readFileBuffer ?? ((p) => readFileSync(p));
     this.runSubprocess = opts.runSubprocess;
     this.killTree = opts.killTree ?? killProcessTree;
+    this.hasCustomSpawnProcess = opts.spawnProcess !== undefined;
     this.spawnProcess =
       opts.spawnProcess ??
       ((command, args, env) =>
@@ -343,27 +471,23 @@ export class HarmonyUitestDaemonClient {
   }
 
   private handleSessionData(session: ActiveDaemonSession, chunk: Buffer): void {
-    session.rxBuffer += chunk.toString("utf8");
+    session.rxBuffer += session.decoder.write(chunk);
     if (session.rxBuffer.length > MAX_DAEMON_RX_BUFFER_BYTES) {
       session.rxBuffer = "";
       void this.disconnect(session.connectKey);
       return;
     }
-    let nlIdx = session.rxBuffer.indexOf("\n");
-    while (nlIdx >= 0) {
-      const line = session.rxBuffer.slice(0, nlIdx).trim();
-      session.rxBuffer = session.rxBuffer.slice(nlIdx + 1);
-      if (line.length > 0) {
-        this.handleResponseLine(session, line);
-      }
-      nlIdx = session.rxBuffer.indexOf("\n");
+    const { messages, remainder } = extractJsonObjectMessages(session.rxBuffer);
+    session.rxBuffer = remainder;
+    for (const msg of messages) {
+      this.handleResponseMessage(session, msg);
     }
   }
 
-  private handleResponseLine(session: ActiveDaemonSession, line: string): void {
+  private handleResponseMessage(session: ActiveDaemonSession, message: string): void {
     let parsed: Record<string, unknown>;
     try {
-      const raw = JSON.parse(line) as unknown;
+      const raw = JSON.parse(message) as unknown;
       if (!raw || typeof raw !== "object" || Array.isArray(raw)) return;
       parsed = raw as Record<string, unknown>;
     } catch {
@@ -371,89 +495,161 @@ export class HarmonyUitestDaemonClient {
     }
 
     const rawId = parsed.id ?? parsed.request_id;
-    const id = typeof rawId === "number" ? rawId : Number(rawId);
-    if (!Number.isInteger(id)) return;
-    const req = session.pending.get(id);
+    let matchedKey: string | undefined;
+    if (rawId !== undefined && rawId !== null && String(rawId).trim().length > 0) {
+      const candidateKey = String(rawId).trim();
+      if (session.pending.has(candidateKey)) {
+        matchedKey = candidateKey;
+      } else {
+        return;
+      }
+    } else {
+      // Real HarmonyOS `uitest_agent` replies without echoing `id`/`request_id`: match FIFO head
+      const head = session.pending.keys().next();
+      if (head.done) return;
+      matchedKey = head.value;
+    }
+
+    const req = session.pending.get(matchedKey);
     if (!req) return;
-    session.pending.delete(id);
+    session.pending.delete(matchedKey);
     req.cleanup();
 
-    if (parsed.error !== undefined && parsed.error !== null) {
-      const errObj =
-        typeof parsed.error === "object"
-          ? (parsed.error as Record<string, unknown>)
+    const rawErr =
+      parsed.exception !== undefined && parsed.exception !== null
+        ? parsed.exception
+        : parsed.error !== undefined && parsed.error !== null
+          ? parsed.error
           : undefined;
-      const msg =
-        typeof errObj?.message === "string"
-          ? errObj.message
-          : typeof parsed.error === "string"
-            ? parsed.error
-            : "HarmonyOS uitest daemon RPC error";
-      req.reject(new MobileCuaError("DRIVER_UNAVAILABLE", msg));
+    if (rawErr !== undefined) {
+      req.reject(new MobileCuaError("DRIVER_UNAVAILABLE", formatDaemonRpcError(rawErr)));
       return;
     }
     req.resolve(parsed.result ?? parsed.value ?? null);
   }
 
-  private sendRpcOnSession(
+  private sendEnvelopeOnSession(
     session: ActiveDaemonSession,
-    method: string,
-    params: { this: string | null; args: unknown[] },
+    label: string,
+    buildEnvelope: (requestId: string) => HarmonyDaemonRpcEnvelope,
     opts?: { timeoutMs?: number; signal?: AbortSignal },
   ): Promise<unknown> {
     if (opts?.signal?.aborted) {
       return Promise.reject(
-        new MobileCuaError("DRIVER_UNAVAILABLE", `HarmonyOS daemon ${method} aborted`),
-      );
-    }
-    if (session.socket.destroyed) {
-      return Promise.reject(
-        new MobileCuaError("DRIVER_UNAVAILABLE", "HarmonyOS uitest daemon socket is closed"),
+        new MobileCuaError("DRIVER_UNAVAILABLE", `HarmonyOS daemon ${label} aborted`),
       );
     }
 
-    this.resetIdleTimer(session);
-    const id = session.nextRpcId++;
-    const timeoutMs = Math.max(100, opts?.timeoutMs ?? this.requestTimeoutMs);
-    const wire = `${JSON.stringify({ id, method, params })}\n`;
-
-    return new Promise<unknown>((resolveReq, rejectReq) => {
-      const cleanup = () => {
-        clearTimeout(timer);
-        opts?.signal?.removeEventListener("abort", onAbort);
-      };
-      const onAbort = () => {
-        if (!session.pending.delete(id)) return;
-        cleanup();
-        rejectReq(new MobileCuaError("DRIVER_UNAVAILABLE", `HarmonyOS daemon ${method} aborted`));
-      };
-      const timer = setTimeout(() => {
-        if (!session.pending.delete(id)) return;
-        cleanup();
-        rejectReq(
-          new MobileCuaError(
-            "DRIVER_UNAVAILABLE",
-            `HarmonyOS daemon ${method} timed out after ${timeoutMs}ms`,
-          ),
+    // Serialize RPCs per socket session so FIFO response matching is deterministic when
+    // real `uitest_agent` omits `id`/`request_id`.
+    const runSingle = (): Promise<unknown> => {
+      if (opts?.signal?.aborted) {
+        return Promise.reject(
+          new MobileCuaError("DRIVER_UNAVAILABLE", `HarmonyOS daemon ${label} aborted`),
         );
-      }, timeoutMs);
-      timer.unref?.();
+      }
+      if (session.socket.destroyed) {
+        return Promise.reject(
+          new MobileCuaError("DRIVER_UNAVAILABLE", "HarmonyOS uitest daemon socket is closed"),
+        );
+      }
 
-      session.pending.set(id, { resolve: resolveReq, reject: rejectReq, cleanup });
-      opts?.signal?.addEventListener("abort", onAbort, { once: true });
+      this.resetIdleTimer(session);
+      const idStr = String(session.nextRpcId++);
+      const timeoutMs = Math.max(100, opts?.timeoutMs ?? this.requestTimeoutMs);
+      const wire = `${JSON.stringify(buildEnvelope(idStr))}\n`;
 
-      session.socket.write(wire, "utf8", (err) => {
-        if (err && session.pending.delete(id)) {
+      return new Promise<unknown>((resolveReq, rejectReq) => {
+        const cleanup = () => {
+          clearTimeout(timer);
+          opts?.signal?.removeEventListener("abort", onAbort);
+        };
+        const onAbort = () => {
+          if (!session.pending.delete(idStr)) return;
+          cleanup();
+          rejectReq(new MobileCuaError("DRIVER_UNAVAILABLE", `HarmonyOS daemon ${label} aborted`));
+        };
+        const timer = setTimeout(() => {
+          if (!session.pending.delete(idStr)) return;
           cleanup();
           rejectReq(
             new MobileCuaError(
               "DRIVER_UNAVAILABLE",
-              `Failed writing to HarmonyOS daemon socket: ${err.message}`,
+              `HarmonyOS daemon ${label} timed out after ${timeoutMs}ms`,
             ),
           );
-        }
+        }, timeoutMs);
+        timer.unref?.();
+
+        session.pending.set(idStr, { resolve: resolveReq, reject: rejectReq, cleanup });
+        opts?.signal?.addEventListener("abort", onAbort, { once: true });
+
+        session.socket.write(wire, "utf8", (err) => {
+          if (err && session.pending.delete(idStr)) {
+            cleanup();
+            rejectReq(
+              new MobileCuaError(
+                "DRIVER_UNAVAILABLE",
+                `Failed writing to HarmonyOS daemon socket: ${err.message}`,
+              ),
+            );
+          }
+        });
       });
-    });
+    };
+
+    const next = session.rpcChain.then(runSingle, runSingle);
+    session.rpcChain = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
+  }
+
+  private sendHypiumApiOnSession(
+    session: ActiveDaemonSession,
+    api: string,
+    params: { this: string | null; args: unknown[] },
+    opts?: { timeoutMs?: number; signal?: AbortSignal },
+  ): Promise<unknown> {
+    return this.sendEnvelopeOnSession(
+      session,
+      api,
+      (requestId) => ({
+        module: HARMONY_HYPIUM_HELPER_MODULE,
+        method: "callHypiumApi",
+        params: {
+          api,
+          this: params.this,
+          args: params.args,
+          message_type: "hypium",
+        },
+        request_id: requestId,
+      }),
+      opts,
+    );
+  }
+
+  private sendCapturesOnSession(
+    session: ActiveDaemonSession,
+    api: string,
+    args: unknown[],
+    opts?: { timeoutMs?: number; signal?: AbortSignal },
+  ): Promise<unknown> {
+    return this.sendEnvelopeOnSession(
+      session,
+      `Captures.${api}`,
+      (requestId) => ({
+        module: HARMONY_HYPIUM_HELPER_MODULE,
+        method: "Captures",
+        params: {
+          api,
+          args,
+        },
+        request_id: requestId,
+      }),
+      opts,
+    );
   }
 
   private async openLoopbackTcpSocket(
@@ -532,7 +728,11 @@ export class HarmonyUitestDaemonClient {
     localPort: number,
     fportManaged: boolean,
     daemonChild: ChildProcess | null,
-    opts?: { timeoutMs?: number; signal?: AbortSignal },
+    opts?: {
+      timeoutMs?: number;
+      signal?: AbortSignal;
+      suppressChildTeardownOnFailure?: boolean;
+    },
   ): Promise<ActiveDaemonSession> {
     const session: ActiveDaemonSession = {
       connectKey,
@@ -541,9 +741,11 @@ export class HarmonyUitestDaemonClient {
       localPort,
       fportManaged,
       daemonChild,
+      decoder: new StringDecoder("utf8"),
       rxBuffer: "",
       nextRpcId: 1,
       pending: new Map(),
+      rpcChain: Promise.resolve(),
       idleTimer: null,
     };
 
@@ -562,7 +764,7 @@ export class HarmonyUitestDaemonClient {
     socket.once("close", () => onSocketClosed("HarmonyOS daemon socket closed"));
 
     try {
-      const createRes = await this.sendRpcOnSession(
+      const createRes = await this.sendHypiumApiOnSession(
         session,
         "Driver.create",
         { this: null, args: [] },
@@ -581,7 +783,7 @@ export class HarmonyUitestDaemonClient {
       return session;
     } catch (err) {
       socket.destroy();
-      if (daemonChild) {
+      if (daemonChild && !opts?.suppressChildTeardownOnFailure) {
         await terminateChildProcessSafely(daemonChild, { killTree: this.killTree });
       }
       throw err;
@@ -668,7 +870,7 @@ export class HarmonyUitestDaemonClient {
         signal: opts?.signal,
       });
 
-      // 2. Push `agent.so` if not already pushed with the same SHA-256
+      // 2. Push `agent.so` and mark executable (`chmod +x`) if not already pushed with the same SHA-256
       if (this.pushedAgentHashByKey.get(cleanKey) !== sha256) {
         const pushRes = await this.runSubprocess(
           this.hdcBin,
@@ -681,6 +883,19 @@ export class HarmonyUitestDaemonClient {
             `hdc file send agent.so failed: ${pushRes.stderr.trim() || pushRes.stdout.trim() || `exit ${pushRes.exitCode}`}`,
           );
         }
+
+        const chmodRes = await this.runSubprocess(
+          this.hdcBin,
+          ["-t", cleanKey, "shell", "chmod", "+x", DEFAULT_HARMONY_AGENT_REMOTE_PATH],
+          { timeoutMs: Math.max(timeoutMs, 5_000), signal: opts?.signal },
+        );
+        if (chmodRes.exitCode !== 0 || /\[Fail\]/i.test(`${chmodRes.stdout}\n${chmodRes.stderr}`)) {
+          throw new MobileCuaError(
+            "DRIVER_UNAVAILABLE",
+            `hdc chmod +x agent.so failed: ${chmodRes.stderr.trim() || chmodRes.stdout.trim() || `exit ${chmodRes.exitCode}`}`,
+          );
+        }
+
         this.pushedAgentHashByKey.set(cleanKey, sha256);
       }
 
@@ -699,30 +914,113 @@ export class HarmonyUitestDaemonClient {
         );
       }
 
-      // 4. Spawn persistent `uitest start-daemon singleness` daemon
-      const env = buildSanitizedMobileDriverEnv(process.env, { platform: this.platform });
-      const child = this.spawnProcess(
-        this.hdcBin,
-        ["-t", cleanKey, "shell", "uitest", "start-daemon", "singleness"],
-        env,
-      );
-      child.stderr?.resume();
+      // 4. Start `uitest start-daemon singleness`.
+      // On real HarmonyOS devices this command daemonizes on-device and exits 0 immediately.
+      // When no custom `spawnProcess` is injected, run cleanly via `runSubprocess`; when a
+      // custom `spawnProcess` is injected, tolerate an immediate exit 0 cleanly without tearing
+      // down the daemon while still failing fast on non-zero exit or spawn errors.
+      let child: ChildProcess | null = null;
+      const childState: { exitedCode: number | null; spawnError: Error | null } = {
+        exitedCode: null,
+        spawnError: null,
+      };
 
       try {
-        const socket = await this.openLoopbackTcpSocket(localPort, {
-          timeoutMs,
-          signal: opts?.signal,
-        });
-        return await this.registerSocketAndHandshake(
-          cleanKey,
-          socket,
-          localPort,
-          true,
-          child,
-          opts,
-        );
+        if (!this.hasCustomSpawnProcess) {
+          const startRes = await this.runSubprocess(
+            this.hdcBin,
+            ["-t", cleanKey, "shell", "uitest", "start-daemon", "singleness"],
+            { timeoutMs, signal: opts?.signal },
+          );
+          if (
+            startRes.exitCode !== 0 ||
+            /\[Fail\]/i.test(`${startRes.stdout}\n${startRes.stderr}`)
+          ) {
+            throw new MobileCuaError(
+              "DRIVER_UNAVAILABLE",
+              `hdc uitest start-daemon failed: ${startRes.stderr.trim() || startRes.stdout.trim() || `exit ${startRes.exitCode}`}`,
+            );
+          }
+        } else {
+          const env = buildSanitizedMobileDriverEnv(process.env, { platform: this.platform });
+          child = this.spawnProcess(
+            this.hdcBin,
+            ["-t", cleanKey, "shell", "uitest", "start-daemon", "singleness"],
+            env,
+          );
+          child.stderr?.resume();
+          child.once("error", (err) => {
+            childState.spawnError = err;
+          });
+          child.once("exit", (code) => {
+            childState.exitedCode = code ?? 0;
+          });
+        }
+
+        // Retry loopback TCP connect + initial `Driver.create` handshake while the newly
+        // daemonized on-device server finishes binding `:8012` (hdc fport accepts host TCP
+        // immediately and EOFs if the remote port is not listening yet).
+        const deadline = Date.now() + Math.max(200, timeoutMs);
+        let lastErr: unknown = null;
+        while (Date.now() < deadline) {
+          if (opts?.signal?.aborted) {
+            throw new MobileCuaError("DRIVER_UNAVAILABLE", "HarmonyOS daemon connect aborted");
+          }
+          if (childState.spawnError) {
+            throw new MobileCuaError(
+              "DRIVER_UNAVAILABLE",
+              `Failed to spawn hdc uitest start-daemon: ${childState.spawnError.message}`,
+            );
+          }
+          if (childState.exitedCode !== null && childState.exitedCode !== 0) {
+            throw new MobileCuaError(
+              "DRIVER_UNAVAILABLE",
+              `hdc uitest start-daemon exited with code ${childState.exitedCode}`,
+            );
+          }
+
+          const remaining = Math.max(100, deadline - Date.now());
+          const socket = await this.openLoopbackTcpSocket(localPort, {
+            timeoutMs: remaining,
+            signal: opts?.signal,
+          });
+          const liveChild =
+            child && child.exitCode === null && childState.exitedCode === null ? child : null;
+          try {
+            return await this.registerSocketAndHandshake(
+              cleanKey,
+              socket,
+              localPort,
+              true,
+              liveChild,
+              {
+                timeoutMs: Math.max(100, deadline - Date.now()),
+                signal: opts?.signal,
+                suppressChildTeardownOnFailure: true,
+              },
+            );
+          } catch (err) {
+            lastErr = err;
+            if (opts?.signal?.aborted) throw err;
+            const msg = err instanceof Error ? err.message : String(err);
+            const isTransientSocketClose =
+              msg.includes("socket closed") || msg.includes("socket error");
+            if (!isTransientSocketClose || Date.now() + 50 >= deadline) {
+              throw err;
+            }
+            await delayAbortable(50, opts?.signal);
+          }
+        }
+        throw lastErr instanceof Error
+          ? lastErr
+          : new MobileCuaError(
+              "DRIVER_UNAVAILABLE",
+              `Timed out connecting to HarmonyOS uitest daemon on ${this.host}:${localPort}`,
+            );
       } catch (err) {
-        await terminateChildProcessSafely(child, { killTree: this.killTree });
+        if (child && child.exitCode === null && childState.exitedCode === null) {
+          await terminateChildProcessSafely(child, { killTree: this.killTree });
+        }
         await this.runSubprocess(
           this.hdcBin,
           ["-t", cleanKey, "fport", "rm", `tcp:${localPort}`, `tcp:${this.remotePort}`],
@@ -767,7 +1065,7 @@ export class HarmonyUitestDaemonClient {
     opts?: { timeoutMs?: number; signal?: AbortSignal },
   ): Promise<void> {
     const sess = await this.ensureSession(connectKey, opts);
-    await this.sendRpcOnSession(
+    await this.sendHypiumApiOnSession(
       sess,
       "Driver.click",
       { this: sess.driverRef, args: [Math.max(0, Math.round(x)), Math.max(0, Math.round(y))] },
@@ -782,7 +1080,7 @@ export class HarmonyUitestDaemonClient {
     opts?: { timeoutMs?: number; signal?: AbortSignal },
   ): Promise<void> {
     const sess = await this.ensureSession(connectKey, opts);
-    await this.sendRpcOnSession(
+    await this.sendHypiumApiOnSession(
       sess,
       "Driver.doubleClick",
       { this: sess.driverRef, args: [Math.max(0, Math.round(x)), Math.max(0, Math.round(y))] },
@@ -797,7 +1095,7 @@ export class HarmonyUitestDaemonClient {
     opts?: { timeoutMs?: number; signal?: AbortSignal },
   ): Promise<void> {
     const sess = await this.ensureSession(connectKey, opts);
-    await this.sendRpcOnSession(
+    await this.sendHypiumApiOnSession(
       sess,
       "Driver.longClick",
       { this: sess.driverRef, args: [Math.max(0, Math.round(x)), Math.max(0, Math.round(y))] },
@@ -815,7 +1113,7 @@ export class HarmonyUitestDaemonClient {
     opts?: { timeoutMs?: number; signal?: AbortSignal },
   ): Promise<void> {
     const sess = await this.ensureSession(connectKey, opts);
-    await this.sendRpcOnSession(
+    await this.sendHypiumApiOnSession(
       sess,
       "Driver.swipe",
       {
@@ -840,7 +1138,7 @@ export class HarmonyUitestDaemonClient {
     opts?: { timeoutMs?: number; signal?: AbortSignal },
   ): Promise<void> {
     const sess = await this.ensureSession(connectKey, opts);
-    await this.sendRpcOnSession(
+    await this.sendHypiumApiOnSession(
       sess,
       "Driver.inputText",
       {
@@ -856,7 +1154,12 @@ export class HarmonyUitestDaemonClient {
     opts?: { timeoutMs?: number; signal?: AbortSignal },
   ): Promise<void> {
     const sess = await this.ensureSession(connectKey, opts);
-    await this.sendRpcOnSession(sess, "Driver.pressBack", { this: sess.driverRef, args: [] }, opts);
+    await this.sendHypiumApiOnSession(
+      sess,
+      "Driver.pressBack",
+      { this: sess.driverRef, args: [] },
+      opts,
+    );
   }
 
   public async pressHome(
@@ -864,7 +1167,73 @@ export class HarmonyUitestDaemonClient {
     opts?: { timeoutMs?: number; signal?: AbortSignal },
   ): Promise<void> {
     const sess = await this.ensureSession(connectKey, opts);
-    await this.sendRpcOnSession(sess, "Driver.pressHome", { this: sess.driverRef, args: [] }, opts);
+    await this.sendHypiumApiOnSession(
+      sess,
+      "Driver.pressHome",
+      { this: sess.driverRef, args: [] },
+      opts,
+    );
+  }
+
+  public async getDisplaySize(
+    connectKey: string,
+    opts?: { timeoutMs?: number; signal?: AbortSignal },
+  ): Promise<{ width: number; height: number } | null> {
+    const sess = await this.ensureSession(connectKey, opts);
+    const res = await this.sendHypiumApiOnSession(
+      sess,
+      "Driver.getDisplaySize",
+      { this: sess.driverRef, args: [] },
+      opts,
+    );
+    if (res && typeof res === "object" && !Array.isArray(res)) {
+      const rec = res as Record<string, unknown>;
+      const width = Number(rec.x ?? rec.width);
+      const height = Number(rec.y ?? rec.height);
+      if (Number.isFinite(width) && width > 0 && Number.isFinite(height) && height > 0) {
+        return { width: Math.round(width), height: Math.round(height) };
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Captures the live HarmonyOS UI layout JSON directly over the persistent `:8012` daemon
+   * (`Captures` / `captureLayout`), returning the parsed layout JSON object.
+   */
+  public async captureLayout(
+    connectKey: string,
+    opts?: { timeoutMs?: number; signal?: AbortSignal },
+  ): Promise<unknown> {
+    const sess = await this.ensureSession(connectKey, opts);
+    const raw = await this.sendCapturesOnSession(sess, "captureLayout", [], opts);
+    if (typeof raw === "string") {
+      const trimmed = raw.trim();
+      if (!trimmed) {
+        throw new MobileCuaError(
+          "DRIVER_UNAVAILABLE",
+          "HarmonyOS uitest daemon captureLayout returned empty layout string",
+        );
+      }
+      try {
+        const parsed = JSON.parse(trimmed) as unknown;
+        if (parsed && typeof parsed === "object") {
+          return parsed;
+        }
+      } catch (err) {
+        throw new MobileCuaError(
+          "DRIVER_UNAVAILABLE",
+          `HarmonyOS uitest daemon captureLayout returned invalid JSON: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
+    if (raw && typeof raw === "object") {
+      return raw;
+    }
+    throw new MobileCuaError(
+      "DRIVER_UNAVAILABLE",
+      "HarmonyOS uitest daemon captureLayout returned no layout object",
+    );
   }
 
   /**

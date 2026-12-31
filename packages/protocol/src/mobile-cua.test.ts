@@ -423,10 +423,11 @@ describe("Mobile CUA PR-1 Protocol Contracts", () => {
     expect(isToolCallMutating({ name: "nous_mobile_flow" })).toBe(true);
   });
 
-  it("supports HarmonyOS platform, harmony_hdc driver, and backward-compatible capability defaults", () => {
+  it("supports HarmonyOS platform, harmony_hdc driver, android_scrcpy driver, and backward-compatible capability defaults", () => {
     expect(MobileCuaPlatformSchema.parse("harmony")).toBe("harmony");
     expect(MobileCuaFlowPlatformSchema.parse("harmony")).toBe("harmony");
     expect(MobileCuaDriverKindSchema.parse("harmony_hdc")).toBe("harmony_hdc");
+    expect(MobileCuaDriverKindSchema.parse("android_scrcpy")).toBe("android_scrcpy");
 
     // Backward-compatible parsing when persisted/wire capabilities omit harmonyAvailable & hdcAvailable
     const legacyCaps = MobileCuaCapabilitiesSchema.parse({

@@ -229,7 +229,7 @@ export interface AndroidScrcpyHotDriverOptions {
   scrcpyServerPath?: string | null;
   /** Optional expected SHA-256 hex digest of `scrcpy-server` jar (or `NOUS_SCRCPY_SERVER_SHA256`). */
   expectedSha256?: string;
-  /** Scrcpy server version argument passed to `com.genymobile.scrcpy.Server` (default `"2.7"`). */
+  /** Scrcpy server version argument passed to `com.genymobile.scrcpy.Server` (or `NOUS_SCRCPY_SERVER_VERSION`, default `"2.7"`). */
   scrcpyVersion?: string;
   /** Loopback host for the forwarded scrcpy TCP control channel (default `"127.0.0.1"`). */
   host?: string;
@@ -371,14 +371,16 @@ export class AndroidScrcpyHotDriver {
     this.serial = cleanSerial;
     this.host = assertLoopbackDriverHost(opts.host ?? "127.0.0.1");
     this.platform = opts.platform ?? process.platform;
+    const env = opts.env ?? process.env;
     this.scrcpyServerPath = resolveScrcpyServerJarPath({
       scrcpyServerPath: opts.scrcpyServerPath,
-      env: opts.env,
+      env,
       fileExists: opts.fileExists,
     });
-    const rawSha = opts.expectedSha256 ?? (opts.env ?? process.env).NOUS_SCRCPY_SERVER_SHA256;
+    const rawSha = opts.expectedSha256 ?? env.NOUS_SCRCPY_SERVER_SHA256;
     this.expectedSha256 = rawSha?.trim() ? rawSha.trim().toLowerCase() : undefined;
-    this.scrcpyVersion = opts.scrcpyVersion?.trim() || DEFAULT_SCRCPY_SERVER_VERSION;
+    const rawVersion = opts.scrcpyVersion ?? env.NOUS_SCRCPY_SERVER_VERSION;
+    this.scrcpyVersion = rawVersion?.trim() || DEFAULT_SCRCPY_SERVER_VERSION;
     if (opts.localPort !== undefined && opts.localPort !== 0) {
       if (!Number.isInteger(opts.localPort) || opts.localPort < 1 || opts.localPort > 65535) {
         throw new MobileCuaError("DRIVER_UNAVAILABLE", `Invalid scrcpy localPort: ${opts.localPort}`);
@@ -420,6 +422,10 @@ export class AndroidScrcpyHotDriver {
 
   public getServerJarPath(): string | null {
     return this.scrcpyServerPath;
+  }
+
+  public getServerVersion(): string {
+    return this.scrcpyVersion;
   }
 
   public setScreenSize(width: number, height: number): void {

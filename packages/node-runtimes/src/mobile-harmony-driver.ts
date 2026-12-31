@@ -832,9 +832,11 @@ export class HarmonyHdcAdapter {
   }
 
   /**
-   * Dumps HarmonyOS `uitest` layout JSON to a unique remote temp file, pulls it to a local
-   * `mktemp` dir, parses the JSON, extracts authoritative layout `screenSize` and `foregroundApp`,
-   * and fires-and-forgets remote temp cleanup while unconditionally cleaning local temp files.
+   * Dumps HarmonyOS `uitest` layout JSON, preferring the persistent `:8012` daemon fast path
+   * (`Captures/captureLayout`) when `NOUS_HARMONY_AGENT_SO_PATH` is configured, with transparent
+   * zero-regression fallback to `hdc shell uitest dumpLayout` + `hdc file recv`.
+   * Extracts authoritative layout `screenSize` and `foregroundApp`, and fires-and-forgets remote
+   * temp cleanup while unconditionally cleaning local temp files on the fallback path.
    */
   public async dumpLayout(
     connectKey: string,
@@ -842,6 +844,26 @@ export class HarmonyHdcAdapter {
   ): Promise<{ layout: unknown; foregroundApp?: string; screenSize?: MobileCuaScreenSize }> {
     const target = this.assertSafeConnectKey(connectKey);
     const timeoutMs = opts?.timeoutMs ?? 12_000;
+
+    if (this.daemonClient.isEnabled()) {
+      try {
+        const layout = await this.daemonClient.captureLayout(target, {
+          timeoutMs,
+          signal: opts?.signal,
+        });
+        const foregroundApp = extractBundleNameFromLayout(layout);
+        const screenSize = extractHarmonyScreenSizeFromLayout(layout);
+        return {
+          layout,
+          ...(foregroundApp ? { foregroundApp } : {}),
+          ...(screenSize ? { screenSize } : {}),
+        };
+      } catch (err) {
+        if (opts?.signal?.aborted) throw err;
+        // Transparent zero-regression fallback to `hdc shell uitest dumpLayout` + `hdc file recv`
+      }
+    }
+
     const uid = randomUUID().replaceAll("-", "");
     const remotePath = `/data/local/tmp/nous_layout_${uid}.json`;
     const workDir = realpathSync(mkdtempSync(join(tmpdir(), "nous-hdc-layout-")));

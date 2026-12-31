@@ -10,6 +10,7 @@ export type MobileCuaDeviceKind = "emulator" | "simulator" | "real";
 export type MobileCuaDeviceState = "online" | "booted" | "offline" | "unauthorized" | "unknown";
 export type MobileCuaDriverKind =
   | "adb_wire"
+  | "android_scrcpy"
   | "android_hot_http"
   | "ios_wda_http"
   | "ios_idb"
