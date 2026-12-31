@@ -1,6 +1,6 @@
 import { readFileSync, writeFileSync } from "node:fs";
 import { Command } from "commander";
-import type { SessionBroadcastResponse } from "@nous/protocol";
+import { EffortLevelSchema, type EffortLevel, type SessionBroadcastResponse } from "@nous/protocol";
 import {
   CliError,
   parseBoundedIntOption,
@@ -409,6 +409,8 @@ export function registerSessionCommands(ctx: CliContext): void {
     .option("--queue", "Stage the prompt in the session follow-up queue instead of interrupting an active turn", false)
     .option("--request-id <id>", "Idempotency key")
     .option("--artifact <artifactIds...>", "Hub Artifact IDs to attach to this turn (e.g. images/files)")
+    .option("--effort <level>", "Optional per-turn effort override (off|minimal|low|medium|high|xhigh|max)")
+    .option("--fast", "Enable per-turn fast mode override (applies only to this turn)", false)
     .option("--acp-policy <policy>", "Optional per-turn ACP permission policy (auto_l1|strict_ask|bypass)")
     .option(
       "--allow-new-root",
@@ -468,6 +470,17 @@ export function registerSessionCommands(ctx: CliContext): void {
 
       const explicitSandbox =
         cmd.getOptionValueSource("sandbox") === "cli" ? Boolean(opts.sandbox) : undefined;
+      let validatedEffort: EffortLevel | undefined;
+      if (opts.effort !== undefined) {
+        const parsedEffort = EffortLevelSchema.safeParse(String(opts.effort).trim());
+        if (!parsedEffort.success) {
+          throw new CliError(
+            `Invalid --effort "${String(opts.effort)}". Expected one of: ${EffortLevelSchema.options.join(", ")}.`,
+            { code: "CLI_USAGE_ERROR", exitCode: 2 },
+          );
+        }
+        validatedEffort = parsedEffort.data;
+      }
       const turnResp = (await hubApi(`/api/v1/sessions/${encodedSessionId}/turns`, {
         method: "POST",
         headers: opts.requestId
@@ -478,6 +491,8 @@ export function registerSessionCommands(ctx: CliContext): void {
           ...(opts.clientMessageId ? { clientMessageId: String(opts.clientMessageId).trim() } : {}),
           ...(opts.cwd ? { cwd: normalizeRemotePathInput(String(opts.cwd)) } : {}),
           ...(artifacts && artifacts.length > 0 ? { artifacts } : {}),
+          ...(validatedEffort !== undefined ? { effort: validatedEffort } : {}),
+          ...(opts.fast ? { fast: true } : {}),
           ...(opts.acpPolicy ? { acpPermissionPolicy: opts.acpPolicy } : {}),
           ...(opts.allowNewRoot ? { allowNewRootOnBudgetExceeded: true } : {}),
           ...(explicitSandbox !== undefined ? { useSandbox: explicitSandbox } : {}),

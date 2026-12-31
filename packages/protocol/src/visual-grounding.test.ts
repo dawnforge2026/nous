@@ -174,10 +174,16 @@ describe("Visual Grounding Protocol Contracts", () => {
         apiKeyEnvVar: "VLM_API_KEY",
       }),
       true,
+      { darwinVision: false, tesseract: true, tesseractLangs: ["chi_sim", "eng"] },
     );
     expect(sanitized.hasBaseUrl).toBe(true);
     expect(sanitized.hasApiKey).toBe(true);
     expect(sanitized.apiKeyEnvVar).toBe("VLM_API_KEY");
+    expect(sanitized.localOcrCapabilities).toEqual({
+      darwinVision: false,
+      tesseract: true,
+      tesseractLangs: ["chi_sim", "eng"],
+    });
     expect(JSON.stringify(sanitized)).not.toContain("127.0.0.1");
   });
 });

@@ -23,6 +23,7 @@ export const DEFAULT_DEFERRED_DIRECT_MCP_TOOLS: readonly string[] = [
   "nous_browser_open",
   "nous_browser_act",
   "nous_browser_inspect",
+  "nous_cua_ground_visual",
 ];
 
 export const DEFAULT_CODEMODE_DIRECT_MCP_TOOLS: readonly string[] = [

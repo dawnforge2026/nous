@@ -106,6 +106,7 @@ describe("CLI `nous mobile` commands, schema & bundled skill reference", () => {
       "--device",
       "emulator-5554",
       "--delta",
+      "--refresh",
       "--role",
       "button",
       "--text-contains",
@@ -115,6 +116,7 @@ describe("CLI `nous mobile` commands, schema & bundled skill reference", () => {
     expect(JSON.parse(snap.stdout).received).toMatchObject({
       deviceId: "emulator-5554",
       delta: true,
+      refresh: true,
       filter: { role: "button", textContains: "OK" },
     });
 
@@ -305,5 +307,200 @@ describe("CLI `nous mobile` commands, schema & bundled skill reference", () => {
     expect(CLI_SKILLS_MANUAL).toContain("android|ios|harmony");
     expect(CLI_SKILLS_MANUAL).toContain("nous/mobile");
     expect(CLI_SKILLS_MANUAL).toContain("/api/v1/mobile/devices");
+  });
+
+  it("auto-routes unique --device across multi-node fleets, fails closed with AMBIGUOUS_DEVICE_NODE on collision, and forwards --effort/--fast on `nous session send`", async () => {
+    const requests: Array<{ method: string; url: string; body?: unknown }> = [];
+    const server = createServer((req, res) => {
+      let raw = "";
+      req.on("data", (c) => {
+        raw += c;
+      });
+      req.on("end", () => {
+        const body = raw.trim() ? JSON.parse(raw) : undefined;
+        requests.push({ method: req.method ?? "GET", url: req.url ?? "/", body });
+        res.writeHead(200, { "content-type": "application/json" });
+        if (req.url === "/api/v1/nodes") {
+          res.end(
+            JSON.stringify({
+              nodes: [
+                {
+                  id: "node-mac",
+                  status: "online",
+                  capabilities: { mobileCua: { available: true } },
+                },
+                {
+                  id: "node-linux",
+                  status: "online",
+                  capabilities: { mobileCua: { available: true } },
+                },
+              ],
+            }),
+          );
+          return;
+        }
+        if (req.url?.startsWith("/api/v1/mobile/devices")) {
+          const includeOffline = req.url.includes("includeOffline=true");
+          res.end(
+            JSON.stringify({
+              devices: [
+                { deviceId: "IOS-SIM-UNIQUE", nodeId: "node-mac", platform: "ios", state: "booted" },
+                { deviceId: "127.0.0.1:5555", nodeId: "node-linux", platform: "harmony", state: "online" },
+                { deviceId: "DUP-DEVICE-99", nodeId: "node-mac", platform: "android", state: "online" },
+                { deviceId: "DUP-DEVICE-99", nodeId: "node-linux", platform: "android", state: "online" },
+                ...(includeOffline
+                  ? [
+                      {
+                        deviceId: "OFFLINE-DEV-7",
+                        nodeId: "node-mac",
+                        platform: "android",
+                        state: "offline",
+                      },
+                    ]
+                  : []),
+              ],
+            }),
+          );
+          return;
+        }
+        res.end(JSON.stringify({ ok: true, endpoint: req.url, received: body }));
+      });
+    });
+    servers.push(server);
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()));
+    const hubUrl = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+    const common = ["--hub", hubUrl, "--token", "test-tok", "--json"];
+
+    const prevNodeEnv = process.env.NOUS_NODE_ID;
+    delete process.env.NOUS_NODE_ID;
+    try {
+      // 1. Unique device on node-mac auto-routes without --node (even with 2 online mobile nodes!)
+      const snapMac = await runCli([...common, "mobile", "snapshot", "--device", "ios-sim-unique"]);
+      expect(snapMac.code).toBe(0);
+      expect(JSON.parse(snapMac.stdout).endpoint).toBe("/api/v1/nodes/node-mac/mobile/snapshot");
+
+      // 2. Unique device on node-linux auto-routes across screenshot, act, script
+      const shotLinux = await runCli([...common, "mobile", "screenshot", "--device", "127.0.0.1:5555"]);
+      expect(shotLinux.code).toBe(0);
+      expect(JSON.parse(shotLinux.stdout).endpoint).toBe("/api/v1/nodes/node-linux/mobile/screenshot");
+
+      const actLinux = await runCli([
+        ...common,
+        "mobile",
+        "act",
+        "--device",
+        "127.0.0.1:5555",
+        "--action",
+        "back",
+      ]);
+      expect(actLinux.code).toBe(0);
+      expect(JSON.parse(actLinux.stdout).endpoint).toBe("/api/v1/nodes/node-linux/mobile/action");
+
+      const scriptLinux = await runCli([
+        ...common,
+        "mobile",
+        "script",
+        "--device",
+        "127.0.0.1:5555",
+        "--script",
+        "await dev.back();",
+      ]);
+      expect(scriptLinux.code).toBe(0);
+      expect(JSON.parse(scriptLinux.stdout).endpoint).toBe("/api/v1/nodes/node-linux/mobile/script");
+
+      // 3. Offline device falls back to includeOffline=true fleet query and auto-routes uniquely
+      const snapOffline = await runCli([...common, "mobile", "snapshot", "--device", "OFFLINE-DEV-7"]);
+      expect(snapOffline.code).toBe(0);
+      expect(JSON.parse(snapOffline.stdout).endpoint).toBe("/api/v1/nodes/node-mac/mobile/snapshot");
+
+      // 4. Ambiguous device present on >1 nodes fails closed with AMBIGUOUS_DEVICE_NODE
+      const ambig = await runCli([...common, "mobile", "snapshot", "--device", "DUP-DEVICE-99"]);
+      expect(ambig.code).toBe(2);
+      const ambigCombined = `${ambig.stdout}\n${ambig.stderr}`;
+      expect(ambigCombined).toContain("AMBIGUOUS_DEVICE_NODE");
+      expect(ambigCombined).toContain("node-linux");
+      expect(ambigCombined).toContain("node-mac");
+      expect(ambigCombined).toContain("--node");
+
+      // 5. Explicit --node overrides fleet auto-routing for ambiguous device
+      const explicitNode = await runCli([
+        ...common,
+        "mobile",
+        "snapshot",
+        "--device",
+        "DUP-DEVICE-99",
+        "--node",
+        "node-linux",
+      ]);
+      expect(explicitNode.code).toBe(0);
+      expect(JSON.parse(explicitNode.stdout).endpoint).toBe("/api/v1/nodes/node-linux/mobile/snapshot");
+
+      // 6. Unknown device falls back to existing multi-node Pass --node error
+      const unknown = await runCli([...common, "mobile", "snapshot", "--device", "UNKNOWN-999"]);
+      expect(unknown.code).toBe(2);
+      expect(`${unknown.stdout}\n${unknown.stderr}`).toMatch(
+        /Multiple online nodes available.*Pass --node/,
+      );
+
+      // 7. `nous session send --effort high --fast` forwards effort & fast cleanly
+      const sendRes = await runCli([
+        ...common,
+        "session",
+        "send",
+        "sess_parity_1",
+        "--prompt",
+        "Run fast verification",
+        "--effort",
+        "high",
+        "--fast",
+      ]);
+      expect(sendRes.code).toBe(0);
+      const sendJson = JSON.parse(sendRes.stdout) as {
+        endpoint: string;
+        received: Record<string, unknown>;
+      };
+      expect(sendJson.endpoint).toBe("/api/v1/sessions/sess_parity_1/turns");
+      expect(sendJson.received).toMatchObject({
+        userPrompt: "Run fast verification",
+        effort: "high",
+        fast: true,
+      });
+
+      // 8. Omitting --effort and --fast leaves both omitted from payload
+      const sendPlain = await runCli([
+        ...common,
+        "session",
+        "send",
+        "sess_parity_1",
+        "--prompt",
+        "Default turn",
+      ]);
+      expect(sendPlain.code).toBe(0);
+      const sendPlainBody = JSON.parse(sendPlain.stdout).received as Record<string, unknown>;
+      expect(sendPlainBody.effort).toBeUndefined();
+      expect(sendPlainBody.fast).toBeUndefined();
+
+      // 9. Invalid --effort fails fast with exit code 2 without hitting Hub
+      const reqCountBefore = requests.length;
+      const badEffort = await runCli([
+        ...common,
+        "session",
+        "send",
+        "sess_parity_1",
+        "--prompt",
+        "Bad effort",
+        "--effort",
+        "turbo",
+      ]);
+      expect(badEffort.code).toBe(2);
+      const badEffortErr = JSON.parse(badEffort.stderr.trim()) as { errorCode: string; error: string };
+      expect(badEffortErr.errorCode).toBe("CLI_USAGE_ERROR");
+      expect(badEffortErr.error).toContain('Invalid --effort "turbo"');
+      expect(requests.length).toBe(reqCountBefore);
+    } finally {
+      if (prevNodeEnv !== undefined) {
+        process.env.NOUS_NODE_ID = prevNodeEnv;
+      }
+    }
   });
 });

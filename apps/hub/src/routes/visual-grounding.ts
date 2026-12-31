@@ -11,10 +11,10 @@ import {
 } from "../mcp/visual-grounding.js";
 
 export function registerVisualGroundingRoutes(app: Hono, ctx: HubContext): void {
-  app.get("/api/v1/cua/ground-visual/config", (c) => {
+  app.get("/api/v1/cua/ground-visual/config", async (c) => {
     return c.json({
       ok: true,
-      config: getSanitizedHubVisualGroundingConfig(ctx),
+      config: await getSanitizedHubVisualGroundingConfig(ctx),
     });
   });
 

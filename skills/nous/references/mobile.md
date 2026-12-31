@@ -25,7 +25,7 @@ Agents running inside Nous sessions receive 7 lean Hub-controlled MCP tools unde
 - **Semantic Tree Diffs**: `delta: true` diffs by stable semantic identity (`resourceId` / `accessibilityId` / `role + normalizedText + quantizedBounds`) instead of ephemeral `@mN` index, so inserted banners/toasts produce minimal accurate diffs.
 - **Fast Mechanical CUA Turns & Lightweight Delegation**: For routine observe-tap-verify turns or mobile verification sub-tasks, avoid heavy reasoning tiers:
   - Delegate with `nous_bot_delegate({ targetBot, prompt, contextMode: "minimal", effort: "low", fast: true })`.
-  - Send per-turn overrides via `POST /api/v1/sessions/:id/turns` (`{ userPrompt, effort: "low", fast: true }`) or `nous_session_send({ sessionId, text, effort: "low", fast: true })` — overrides apply strictly to that single turn (model-clamped) and automatically restore the session's configured baseline on subsequent turns.
+  - Send per-turn overrides via `POST /api/v1/sessions/:id/turns` (`{ userPrompt, effort: "low", fast: true }`), `nous session send <sessionId> --prompt "..." --effort low --fast`, or `nous_session_send({ sessionId, text, effort: "low", fast: true })` — overrides apply strictly to that single turn (model-clamped) and automatically restore the session's configured baseline on subsequent turns.
 
 ## 0-LLM Compiled Flows, Stable Locators & Single-Point Self-Healing
 
@@ -59,8 +59,8 @@ Agents running inside Nous sessions receive 7 lean Hub-controlled MCP tools unde
 nous mobile capabilities [--node <nodeId>] [--refresh] --json
 nous mobile devices [--node <nodeId>|all] [--all-nodes] [--platform android|ios|harmony] [--include-offline] --json
 
-# 2. Capture unified @mN accessibility snapshot (with optional delta treeDiff & filter)
-nous mobile snapshot --device <deviceId> [--node <nodeId>] [--max-depth 12] [--all-nodes] [--delta] [--base-snapshot <id>] [--role button] [--text-contains "Submit"] [--resource-id "btn_ok"] [--accessibility-id "loginBtn"] [--max-nodes 50] --json
+# 2. Capture unified @mN accessibility snapshot (auto-routes unique --device across multi-node fleets when --node is omitted; fail-closed AMBIGUOUS_DEVICE_NODE on collision; --refresh bypasses short-TTL snapshot cache)
+nous mobile snapshot --device <deviceId> [--node <nodeId>] [--max-depth 12] [--all-nodes] [--delta] [--refresh] [--base-snapshot <id>] [--role button] [--text-contains "Submit"] [--resource-id "btn_ok"] [--accessibility-id "loginBtn"] [--max-nodes 50] --json
 
 # 3. Capture screenshot stored as 15m TTL ArtifactRef (zero raw base64)
 nous mobile screenshot --device <deviceId> [--node <nodeId>] [--format png|jpeg] [--max-width 1080] --json

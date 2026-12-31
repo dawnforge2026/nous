@@ -286,13 +286,31 @@ describe("Hub System 1 Visual Grounding (MCP nous_cua_ground_visual + REST /api/
     const cfgText = await cfgRes.text();
     expect(cfgText).not.toContain(secretApiKey);
     expect(cfgText).not.toContain(`127.0.0.1:${vlmPort}`);
-    expect(JSON.parse(cfgText).config).toMatchObject({
+    const cfgJson = JSON.parse(cfgText) as {
+      ok: boolean;
+      config: {
+        enabled: boolean;
+        model: string;
+        apiKeyEnvVar: string;
+        hasApiKey: boolean;
+        hasBaseUrl: boolean;
+        localOcrCapabilities: {
+          darwinVision: boolean;
+          tesseract: boolean;
+          tesseractLangs: string[];
+        };
+      };
+    };
+    expect(cfgJson.config).toMatchObject({
       enabled: true,
       model: "Holo1.5-7B",
       apiKeyEnvVar: "HUB_VG_SECRET_KEY",
       hasApiKey: true,
       hasBaseUrl: true,
     });
+    expect(typeof cfgJson.config.localOcrCapabilities.darwinVision).toBe("boolean");
+    expect(typeof cfgJson.config.localOcrCapabilities.tesseract).toBe("boolean");
+    expect(Array.isArray(cfgJson.config.localOcrCapabilities.tesseractLangs)).toBe(true);
 
     // 2. MCP local OCR fast-path (0 VLM calls, estimatedMicroUsd = 0, untrustedVisualHint = true)
     const ocrMcp = await callMcpTool(info.baseUrl, hub, sess.id, "nous_cua_ground_visual", {

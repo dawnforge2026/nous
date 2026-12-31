@@ -1,5 +1,6 @@
 import {
   groundVisualTarget,
+  probeLocalOcrCapabilities,
   type VisualGroundingEngineDeps,
 } from "@nous/node-runtimes";
 import {
@@ -114,16 +115,19 @@ export function resolveHubVisualGroundingConfig(
   return VisualGroundingConfigSchema.parse({ enabled: false });
 }
 
-export function getSanitizedHubVisualGroundingConfig(
+export async function getSanitizedHubVisualGroundingConfig(
   ctx: HubContext,
-): SanitizedVisualGroundingConfig {
+): Promise<SanitizedVisualGroundingConfig> {
   const cfg = ctx.visualGroundingConfig;
   const envVar = cfg.apiKeyEnvVar;
   const hasApiKey = Boolean(
     envVar &&
       (ctx.visualGroundingDeps.credentials?.[envVar]?.trim() || process.env[envVar]?.trim()),
   );
-  return sanitizeVisualGroundingConfig(cfg, hasApiKey);
+  const localOcrCapabilities = await probeLocalOcrCapabilities({
+    platform: ctx.visualGroundingDeps.platform,
+  });
+  return sanitizeVisualGroundingConfig(cfg, hasApiKey, localOcrCapabilities);
 }
 
 /**

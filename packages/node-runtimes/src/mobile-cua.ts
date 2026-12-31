@@ -1906,6 +1906,8 @@ export interface MobileCuaBridgeOptions {
   transcodeImage?: MobileImageTranscodeFn;
   /** TTL (ms) for discovered device metadata cache (default 12_000 ms; 0 disables). */
   deviceCacheTtlMs?: number;
+  /** Short-TTL (ms) for read-only snapshot cache (`0` disables; defaults to 2_500 ms general / 4_000 ms for `harmony_hdc`). */
+  snapshotCacheTtlMs?: number;
   /** Throttle interval (ms) for redundant foreground app checks on rapid actions (default 1_500 ms). */
   foregroundThrottleMs?: number;
   /** Idle eviction TTL (ms) for opt-in persistent `replSessionId` Workers (default 180_000 ms / 3 min). */
@@ -1917,6 +1919,9 @@ export interface MobileCuaBridgeOptions {
 }
 
 const DEFAULT_DEVICE_CACHE_TTL_MS = 12_000;
+const DEFAULT_SNAPSHOT_CACHE_TTL_MS = 2_500;
+const HARMONY_HDC_SNAPSHOT_CACHE_TTL_MS = 4_000;
+const MAX_SNAPSHOT_CACHE_ENTRIES = 64;
 const DEFAULT_FOREGROUND_THROTTLE_MS = 1_500;
 
 const APP_SWITCHING_ACTIONS = new Set<MobileCuaActionParams["action"]>([
@@ -1994,6 +1999,33 @@ interface CachedDeviceEntry {
   foregroundCheckedAt: number;
 }
 
+interface CachedSnapshotEntry {
+  deviceKey: string;
+  result: MobileCuaSnapshotResult;
+  cachedAt: number;
+  ttlMs: number;
+  driverUsed: MobileCuaDriverKind;
+  foregroundApp?: string;
+}
+
+function serializeSnapshotFilterKey(filter: MobileCuaSnapshotParams["filter"]): string {
+  if (!filter) return "";
+  return JSON.stringify({
+    accessibilityId: filter.accessibilityId ?? null,
+    maxNodes: filter.maxNodes ?? null,
+    resourceId: filter.resourceId ?? null,
+    role: filter.role ?? null,
+    textContains: filter.textContains ?? null,
+  });
+}
+
+function buildSnapshotCacheKey(
+  deviceId: string,
+  params: Pick<MobileCuaSnapshotParams, "interactiveOnly" | "maxDepth" | "filter">,
+): string {
+  return `${normalizeMobileCuaDeviceId(deviceId)}\0${params.interactiveOnly ? "1" : "0"}\0${params.maxDepth}\0${serializeSnapshotFilterKey(params.filter)}`;
+}
+
 function computeMobilePolicyRevision(policy: MobileCuaPolicy, generation: number): string {
   const hash = createHash("sha256")
     .update(JSON.stringify(policy))
@@ -2015,6 +2047,7 @@ export class MobileCuaBridge {
   private readonly backend: MobileCuaDriverBackend;
   private readonly deviceLocks = new Map<string, Promise<void>>();
   private readonly snapshotsByDevice = new Map<string, StoredSnapshotRecord[]>();
+  private readonly snapshotCache = new Map<string, CachedSnapshotEntry>();
   private readonly screenshotsByDevice = new Map<string, StoredScreenshotRecord[]>();
   private readonly deviceCache = new Map<string, CachedDeviceEntry>();
   private readonly trajectoryStore = new MobileCuaTrajectoryStore();
@@ -2022,6 +2055,7 @@ export class MobileCuaBridge {
   private readonly replPool: MobileCuaScriptReplPool;
   private readonly transcodeImage?: MobileImageTranscodeFn;
   private readonly deviceCacheTtlMs: number;
+  private readonly snapshotCacheTtlMs?: number;
   private readonly foregroundThrottleMs: number;
   private readonly now: () => number;
 
@@ -2029,6 +2063,8 @@ export class MobileCuaBridge {
     this.policy = MobileCuaPolicySchema.parse(opts.policy ?? {});
     this.policyRevision = computeMobilePolicyRevision(this.policy, this.policyGeneration);
     this.deviceCacheTtlMs = Math.max(0, opts.deviceCacheTtlMs ?? DEFAULT_DEVICE_CACHE_TTL_MS);
+    this.snapshotCacheTtlMs =
+      opts.snapshotCacheTtlMs !== undefined ? Math.max(0, opts.snapshotCacheTtlMs) : undefined;
     this.foregroundThrottleMs = Math.max(
       0,
       opts.foregroundThrottleMs ?? DEFAULT_FOREGROUND_THROTTLE_MS,
@@ -2081,13 +2117,29 @@ export class MobileCuaBridge {
     this.policyGeneration += 1;
     this.policyRevision = computeMobilePolicyRevision(this.policy, this.policyGeneration);
     this.deviceCache.clear();
+    this.snapshotCache.clear();
+  }
+
+  public invalidateSnapshotCache(deviceId?: string): void {
+    if (deviceId) {
+      const norm = normalizeMobileCuaDeviceId(deviceId);
+      for (const [key, entry] of this.snapshotCache.entries()) {
+        if (entry.deviceKey === norm) {
+          this.snapshotCache.delete(key);
+        }
+      }
+    } else {
+      this.snapshotCache.clear();
+    }
   }
 
   public invalidateDeviceCache(deviceId?: string): void {
     if (deviceId) {
       this.deviceCache.delete(normalizeMobileCuaDeviceId(deviceId));
+      this.invalidateSnapshotCache(deviceId);
     } else {
       this.deviceCache.clear();
+      this.invalidateSnapshotCache();
     }
   }
 
@@ -2250,6 +2302,7 @@ export class MobileCuaBridge {
     const code = extractMobileCuaErrorCodeFromUnknown(err);
     if (code && DEVICE_CACHE_INVALIDATING_ERRORS.has(code)) {
       this.deviceCache.delete(normalizeMobileCuaDeviceId(deviceId));
+      this.invalidateSnapshotCache(deviceId);
     }
   }
 
@@ -2535,12 +2588,66 @@ export class MobileCuaBridge {
     return list.find((s) => s.screenshotId === screenshotId);
   }
 
+  private resolveSnapshotCacheTtlMs(driver: MobileCuaDriverKind): number {
+    if (this.snapshotCacheTtlMs !== undefined) {
+      return this.snapshotCacheTtlMs;
+    }
+    return driver === "harmony_hdc"
+      ? HARMONY_HDC_SNAPSHOT_CACHE_TTL_MS
+      : DEFAULT_SNAPSHOT_CACHE_TTL_MS;
+  }
+
+  private putSnapshotCache(
+    cacheKey: string,
+    entry: CachedSnapshotEntry,
+  ): void {
+    if (entry.ttlMs <= 0) return;
+    // Refresh insertion order for bounded FIFO/LRU eviction
+    this.snapshotCache.delete(cacheKey);
+    this.snapshotCache.set(cacheKey, entry);
+    while (this.snapshotCache.size > MAX_SNAPSHOT_CACHE_ENTRIES) {
+      const oldestKey = this.snapshotCache.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.snapshotCache.delete(oldestKey);
+    }
+  }
+
   private async snapshotUnlocked(
     params: MobileCuaSnapshotParams,
     opts?: { signal?: AbortSignal; device?: MobileCuaDeviceInfo; onDriverCall?: () => void },
   ): Promise<MobileCuaSnapshotResult> {
     const device = opts?.device ?? (await this.resolveDevice(params.deviceId, { signal: opts?.signal }));
     this.assertOperationAllowed(device, "read", undefined, params.policyAssumedTier);
+
+    const cacheKey = buildSnapshotCacheKey(device.deviceId, params);
+    const canUseCache =
+      !params.delta &&
+      params.refresh !== true &&
+      this.snapshotCacheTtlMs !== 0;
+
+    if (canUseCache) {
+      const cached = this.snapshotCache.get(cacheKey);
+      if (cached) {
+        const ageMs = this.now() - cached.cachedAt;
+        const fgMismatch =
+          Boolean(device.foregroundApp) &&
+          Boolean(cached.foregroundApp) &&
+          normalizeMobileCuaAppId(device.foregroundApp!) !==
+            normalizeMobileCuaAppId(cached.foregroundApp!);
+        if (ageMs >= 0 && ageMs < cached.ttlMs && !fgMismatch) {
+          if (cached.foregroundApp) {
+            this.assertOperationAllowed(
+              { ...device, foregroundApp: cached.foregroundApp },
+              "read",
+              undefined,
+              params.policyAssumedTier,
+            );
+          }
+          return cached.result;
+        }
+        this.snapshotCache.delete(cacheKey);
+      }
+    }
 
     opts?.onDriverCall?.();
     let captured: MobileCuaBackendSnapshotPayload;
@@ -2636,7 +2743,7 @@ export class MobileCuaBridge {
     });
     this.trajectoryStore.recordSnapshot(fullSnapshotForIndex);
 
-    return MobileCuaSnapshotResultSchema.parse({
+    const snapshotResult = MobileCuaSnapshotResultSchema.parse({
       snapshotId,
       deviceId: device.deviceId,
       platform: device.platform,
@@ -2648,6 +2755,22 @@ export class MobileCuaBridge {
       redactedPasswordCount: parsed.redactedPasswordCount,
       nodeCount: params.filter ? filteredTree.length : parsed.nodeCount,
     });
+
+    if (!params.delta) {
+      const ttlMs = this.resolveSnapshotCacheTtlMs(captured.driverUsed);
+      if (ttlMs > 0) {
+        this.putSnapshotCache(cacheKey, {
+          deviceKey: normalizeMobileCuaDeviceId(device.deviceId),
+          result: snapshotResult,
+          cachedAt: this.now(),
+          ttlMs,
+          driverUsed: captured.driverUsed,
+          ...(liveFg ? { foregroundApp: liveFg } : {}),
+        });
+      }
+    }
+
+    return snapshotResult;
   }
 
   public async snapshot(
@@ -3024,7 +3147,8 @@ export class MobileCuaBridge {
       throw err;
     }
 
-    // Mark cached accessibility snapshot dirty after any mutating device action
+    // Strictly invalidate all cached snapshots for this device on every mutating action
+    this.invalidateSnapshotCache(device.deviceId);
     const latestCachedSnap = this.findSnapshotRecord(device.deviceId);
     if (latestCachedSnap) {
       latestCachedSnap.dirty = true;
@@ -3154,6 +3278,7 @@ export class MobileCuaBridge {
           maxDepth: obj.maxDepth ?? params.snapshotMaxDepth ?? 12,
           interactiveOnly: obj.interactiveOnly ?? params.snapshotInteractiveOnly ?? true,
           delta: Boolean(obj.delta),
+          refresh: obj.refresh === false ? false : true,
           ...(typeof obj.baseSnapshotId === "string"
             ? { baseSnapshotId: obj.baseSnapshotId }
             : obj.delta === true && lastSnapshotId
@@ -4136,6 +4261,8 @@ export class MobileCuaBridge {
           }
         }
         throw err;
+      } finally {
+        this.invalidateSnapshotCache(device.deviceId);
       }
     });
   }
@@ -4183,6 +4310,7 @@ export class MobileCuaBridge {
     return this.withDeviceLock(params.deviceId, async () => {
       const device = await this.resolveDevice(params.deviceId, { signal: opts?.signal });
       this.assertOperationAllowed(device, "write", undefined, params.policyAssumedTier);
+      this.invalidateSnapshotCache(device.deviceId);
 
       let driverCalls = 0;
       let lastDriverUsed: MobileCuaDriverKind = device.driver;
@@ -4205,88 +4333,93 @@ export class MobileCuaBridge {
         return new Error(redactWithSecrets(String(err), extraSecrets));
       };
 
-      return executeMobileCuaFlow(
-        params,
-        device,
-        {
-          takeSnapshot: async (snapParams) => {
-            const snap = await this.snapshotUnlocked(
-              {
-                ...snapParams,
-                ...(params.policyAssumedTier ? { policyAssumedTier: params.policyAssumedTier } : {}),
-              },
-              {
-                signal: opts?.signal,
-                device,
-                onDriverCall: () => {
-                  driverCalls += 1;
+      try {
+        return await executeMobileCuaFlow(
+          params,
+          device,
+          {
+            takeSnapshot: async (snapParams) => {
+              const snap = await this.snapshotUnlocked(
+                {
+                  ...snapParams,
+                  refresh: true,
+                  ...(params.policyAssumedTier ? { policyAssumedTier: params.policyAssumedTier } : {}),
                 },
-              },
-            );
-            lastDriverUsed = snap.driverUsed;
-            return snap;
-          },
-          takeScreenshot: async (shotParams) => {
-            const shot = await this.screenshotUnlocked(
-              {
-                ...shotParams,
-                ...(params.policyAssumedTier ? { policyAssumedTier: params.policyAssumedTier } : {}),
-              },
-              {
-                signal: opts?.signal,
-                device,
-                onDriverCall: () => {
-                  driverCalls += 1;
+                {
+                  signal: opts?.signal,
+                  device,
+                  onDriverCall: () => {
+                    driverCalls += 1;
+                  },
                 },
-              },
-            );
-            lastDriverUsed = shot.driverUsed;
-            return shot;
-          },
-          executeAction: async (actParams) => {
-            const res = await this.actionUnlocked(
-              {
-                ...actParams,
-                ...(params.policyAssumedTier ? { policyAssumedTier: params.policyAssumedTier } : {}),
-              },
-              {
-                signal: opts?.signal,
-                device,
-                recordTrajectory: false,
-                onDriverCall: () => {
-                  driverCalls += 1;
-                },
-              },
-            );
-            lastDriverUsed = res.driverUsed;
-            return res;
-          },
-          getForegroundApp: async () => {
-            if (!this.backend.getForegroundApp) {
-              return device.foregroundApp;
-            }
-            driverCalls += 1;
-            const fg = await this.backend
-              .getForegroundApp(device, { signal: opts?.signal })
-              .catch(() => device.foregroundApp);
-            if (fg) {
-              this.assertOperationAllowed(
-                { ...device, foregroundApp: fg },
-                "write",
-                undefined,
-                params.policyAssumedTier,
               );
-            }
-            return fg;
+              lastDriverUsed = snap.driverUsed;
+              return snap;
+            },
+            takeScreenshot: async (shotParams) => {
+              const shot = await this.screenshotUnlocked(
+                {
+                  ...shotParams,
+                  ...(params.policyAssumedTier ? { policyAssumedTier: params.policyAssumedTier } : {}),
+                },
+                {
+                  signal: opts?.signal,
+                  device,
+                  onDriverCall: () => {
+                    driverCalls += 1;
+                  },
+                },
+              );
+              lastDriverUsed = shot.driverUsed;
+              return shot;
+            },
+            executeAction: async (actParams) => {
+              const res = await this.actionUnlocked(
+                {
+                  ...actParams,
+                  ...(params.policyAssumedTier ? { policyAssumedTier: params.policyAssumedTier } : {}),
+                },
+                {
+                  signal: opts?.signal,
+                  device,
+                  recordTrajectory: false,
+                  onDriverCall: () => {
+                    driverCalls += 1;
+                  },
+                },
+              );
+              lastDriverUsed = res.driverUsed;
+              return res;
+            },
+            getForegroundApp: async () => {
+              if (!this.backend.getForegroundApp) {
+                return device.foregroundApp;
+              }
+              driverCalls += 1;
+              const fg = await this.backend
+                .getForegroundApp(device, { signal: opts?.signal })
+                .catch(() => device.foregroundApp);
+              if (fg) {
+                this.assertOperationAllowed(
+                  { ...device, foregroundApp: fg },
+                  "write",
+                  undefined,
+                  params.policyAssumedTier,
+                );
+              }
+              return fg;
+            },
+            getDriverCallCount: () => driverCalls,
+            getLastDriverUsed: () => lastDriverUsed,
+            redactText: redactWithSecrets,
+            scrubError: scrubFlowError,
+            extractErrorCode: extractMobileCuaErrorCodeFromUnknown,
           },
-          getDriverCallCount: () => driverCalls,
-          getLastDriverUsed: () => lastDriverUsed,
-          redactText: redactWithSecrets,
-          scrubError: scrubFlowError,
-          extractErrorCode: extractMobileCuaErrorCodeFromUnknown,
-        },
-        { signal: opts?.signal },
-      );
+          { signal: opts?.signal },
+        );
+      } finally {
+        this.invalidateSnapshotCache(device.deviceId);
+      }
     });
   }
 
@@ -4540,6 +4673,7 @@ export class MobileCuaBridge {
     await this.replPool.dispose();
     this.trajectoryStore.clearAll();
     this.snapshotsByDevice.clear();
+    this.snapshotCache.clear();
     this.screenshotsByDevice.clear();
     this.deviceCache.clear();
   }

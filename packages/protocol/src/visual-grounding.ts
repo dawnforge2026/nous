@@ -368,6 +368,21 @@ export const VisualGroundingResponseSchema = z.discriminatedUnion("ok", [
 ]);
 export type VisualGroundingResponse = z.infer<typeof VisualGroundingResponseSchema>;
 
+export const VisualGroundingLocalOcrCapabilitiesSchema = z.object({
+  darwinVision: z.boolean(),
+  tesseract: z.boolean(),
+  tesseractLangs: z.array(z.string().min(1).max(64)).default([]),
+});
+export type VisualGroundingLocalOcrCapabilities = z.infer<
+  typeof VisualGroundingLocalOcrCapabilitiesSchema
+>;
+
+export const DEFAULT_VISUAL_GROUNDING_LOCAL_OCR_CAPABILITIES: VisualGroundingLocalOcrCapabilities = {
+  darwinVision: false,
+  tesseract: false,
+  tesseractLangs: [],
+};
+
 export interface SanitizedVisualGroundingConfig {
   enabled: boolean;
   provider: VisualGroundingProvider;
@@ -382,12 +397,15 @@ export interface SanitizedVisualGroundingConfig {
   maxMicroUsdPerCall: number;
   minConfidence: number;
   autoTriggerMaxA11yNodes: number;
+  localOcrCapabilities: VisualGroundingLocalOcrCapabilities;
 }
 
 export function sanitizeVisualGroundingConfig(
   config: VisualGroundingConfig,
   hasApiKey = false,
+  localOcrCapabilities: VisualGroundingLocalOcrCapabilities = DEFAULT_VISUAL_GROUNDING_LOCAL_OCR_CAPABILITIES,
 ): SanitizedVisualGroundingConfig {
+  const safeCaps = VisualGroundingLocalOcrCapabilitiesSchema.parse(localOcrCapabilities);
   return {
     enabled: config.enabled,
     provider: config.provider,
@@ -402,5 +420,10 @@ export function sanitizeVisualGroundingConfig(
     maxMicroUsdPerCall: config.maxMicroUsdPerCall,
     minConfidence: config.minConfidence,
     autoTriggerMaxA11yNodes: config.autoTriggerMaxA11yNodes,
+    localOcrCapabilities: {
+      darwinVision: safeCaps.darwinVision,
+      tesseract: safeCaps.tesseract,
+      tesseractLangs: [...safeCaps.tesseractLangs],
+    },
   };
 }
